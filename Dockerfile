@@ -2,8 +2,6 @@
 # Canonical's official ECR image; fixed digest avoids mutable base tags.
 ARG BASE_IMAGE=public.ecr.aws/ubuntu/ubuntu:24.04@sha256:c7961894220d8080d1cfe3e885299049fe90eed4715f78ff9a9a784e5d800359
 FROM ${BASE_IMAGE}
-ARG SOURCE_REV=unknown
-LABEL org.opencontainers.image.revision=${SOURCE_REV}
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl make python3 git \
@@ -19,4 +17,6 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-ini
     && rm /tmp/rustup-init.sh
 WORKDIR /work
 COPY . .
+ARG SOURCE_REV=unknown
+LABEL org.opencontainers.image.revision=${SOURCE_REV}
 CMD ["make", "check"]
