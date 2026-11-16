@@ -31,9 +31,9 @@ Files: Cargo.toml、Cargo.lock、rust-toolchain.toml、.cargo/config.toml、kern
 
 接口：`make all` 产生 kernel-rv；`make run` 串口输出两条 boot 标志后关机。
 
-- [ ] 先执行缺失入口的 `make smoke` 记录失败。
-- [ ] 适配固定上游入口/布局，实现 SBI 输出与 reset，清 BSS、显式单 hart。
-- [ ] `make all`、readelf、实际 QEMU 启动，必须同时验证输出与退出码。
+- [x] 先执行缺失入口的 `make smoke` 记录失败。
+- [x] 适配固定上游入口/布局，实现 SBI 输出与 reset，清 BSS、显式单 hart。
+- [x] `make all`、readelf、实际 QEMU 启动，必须同时验证输出与退出码。
 
 ## Task 2: 冒烟与失败路径
 
@@ -41,15 +41,17 @@ Files: scripts/smoke.py、scripts/qemu.sh、tests/test_smoke.py、Makefile。
 
 接口：`python3 scripts/smoke.py --timeout 15 --log build/boot.log -- COMMAND...`；返回 0 仅在正常退出且标志完整时。
 
-- [ ] 写真实子进程测试，验证成功、缺标志、panic、非零退出、缺命令、超时；先观察失败。
-- [ ] 实现进程监督、日志、超时清理，执行 unittest 至通过。
-- [ ] 用真实 QEMU 注入内核 panic/hang，确认失败，然后恢复正常构建。
+- [x] 写真实子进程测试，验证成功、缺标志、panic、非零退出、缺命令、超时；先观察失败。
+- [x] 实现进程监督、日志、超时清理，执行 unittest 至通过。
+- [x] 用真实 QEMU 注入内核 panic/hang，确认失败，然后恢复正常构建。
 
 ## Task 3: 交付与复现
 
 Files: README.md、docs/environment.md、docs/research.md、docs/week1.md、docs/ai-usage.md、Dockerfile、.gitignore。
 
-- [ ] 记录本届原始资料、两个获奖作品代码阅读结果、版本与职责边界。
-- [ ] `make clean && make check`；独立干净源码导出后再次 smoke。
-- [ ] 独立代码 review，修复重要问题，检查 diff/无产物后提交。
-- [ ] 通过已授权 GitHub 连接器更新个人分支、创建 PR，保留完整正文；不猜 reviewer。
+- [x] 记录本届原始资料、两个获奖作品代码阅读结果、版本与职责边界。
+- [x] `make clean && make check`；独立干净源码导出后再次 smoke。
+- [x] 独立代码 review，修复重要问题，检查 diff/无产物后提交。
+- [x] 通过已授权 GitHub 连接器更新个人分支、创建 PR，保留完整正文；不猜 reviewer。
+
+执行中的补充：增加链接脚本依赖追踪、固定 Cargo 目标与输出目录，均有先失败后通过的构建回归。重要 review 问题已关闭。PR 与人工 review 状态见 docs/week1.md；计划完成不等于赛事正式提交或 PR 已合并。
