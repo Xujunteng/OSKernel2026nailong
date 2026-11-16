@@ -19,7 +19,9 @@ import subprocess
 import sys
 import time
 
-from validate import ROOT, source_identity
+from elfcheck import inspect_elf
+from smoke import run_boot
+from validate import ARCHES, ROOT, expected_failure, source_identity
 
 
 def record(out, hold):
@@ -40,7 +42,7 @@ def record(out, hold):
             sys.stdout.write(text)
             sys.stdout.flush()
 
-        def command(args, expect_fault=False):
+        def command(args):
             emit("\n$ " + shlex.join(args) + "\n")
             process = subprocess.Popen(args, cwd=ROOT, stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT, start_new_session=True)
@@ -68,26 +70,36 @@ def record(out, hold):
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
                 process.stdout.close()
-            text = captured.decode(errors="replace")
-            valid = (code != 0 and "PANIC: exception" in text and "timeout after" not in text
-                     if expect_fault else code == 0)
-            emit(f"[demo] exit={code}; " + ("expected exception rejected" if expect_fault
-                                          else "command completed") + "\n")
-            if not valid:
+            emit(f"[demo] exit={code}; command completed\n")
+            if code != 0:
                 raise RuntimeError("demo command did not produce the required actual result")
+            time.sleep(hold)
+
+        def fault(arch):
+            target, binary, runner = ARCHES[arch]
+            command(["make", target, "FEATURES=boot-fault"])
+            args = ["sh", str(ROOT / "scripts" / runner)]
+            emit("\n$ " + shlex.join(args) + "\n")
+            result = run_boot(args, 15, out / f"fault-{arch}.log", arch)
+            emit(result.output.decode(errors="replace"))
+            valid = expected_failure("fault", arch, result.output, result.timed_out,
+                                     result.returncode, inspect_elf(ROOT / binary, arch))
+            emit(f"[demo] QEMU exit={result.returncode}; expected illegal instruction: {valid}\n")
+            if not valid:
+                raise RuntimeError(f"unexpected fault result: {arch}")
             time.sleep(hold)
 
         emit("[demo] Actual command output replay. Local boot self-tests, not official scores.\n")
         emit(f"[demo] source commit={header['source']['commit']} dirty={header['source']['dirty']}\n")
         time.sleep(hold)
         try:
-            command(["make", "smoke"])
-            command(["make", "smoke-la"])
-            command(["make", "smoke", "FEATURES=boot-fault", "LOG=build/demo/fault-rv.log"], True)
-            command(["make", "smoke-la", "FEATURES=boot-fault", "LA_LOG=build/demo/fault-la.log"], True)
+            command(["make", "smoke", "FEATURES="])
+            command(["make", "smoke-la", "FEATURES="])
+            fault("riscv64")
+            fault("loongarch64")
         finally:
             # Do not leave fault binaries as the developer's default artifacts.
-            command(["make", "build", "build-la"])
+            command(["make", "smoke", "smoke-la", "FEATURES="])
         emit("[demo] Normal artifacts restored. Team review and official tests still required.\n")
         time.sleep(hold)
     return header, events, time.monotonic() - start

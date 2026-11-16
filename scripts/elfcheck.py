@@ -18,6 +18,8 @@ def inspect_elf(path, arch):
         raise ValueError(f"wrong ELF architecture: {machine}, expected {MACHINES[arch]}")
     if kind != 2 or version != 1:
         raise ValueError("expected an executable ELF, version 1")
+    if fields[7] != 64:
+        raise ValueError("invalid ELF header size")
     size, count = fields[8:10]
     if size != 56 or count == 0 or phoff < 64:
         raise ValueError("invalid ELF program header table")
@@ -29,6 +31,10 @@ def inspect_elf(path, arch):
             "<IIQQQQQQ", data, phoff + size * index)
         if typ != 1:
             continue
+        if va + memsz > 2**64 or pa + memsz > 2**64:
+            raise ValueError("ELF load address overflow")
+        if align > 1 and (align & (align - 1) or va % align != offset % align):
+            raise ValueError("invalid ELF load alignment")
         if filesz > memsz or offset + filesz > len(data):
             raise ValueError("truncated or invalid ELF load segment")
         if flags & 1 and flags & 2:

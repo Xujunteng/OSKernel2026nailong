@@ -144,9 +144,10 @@ def main():
                                 "timed_out": result.timed_out, "reason": result.reason,
                                 "elapsed_seconds": round(result.elapsed, 6), "log": log.name})
         print(f"{'PASS' if passed else 'FAIL'} {name}", flush=True)
+        return passed
 
     try:
-        build(["make", "check", "lint-la", "build-la"], "initial-check")
+        build(["make", "check", "lint-la", "build-la", "FEATURES="], "initial-check")
         for tool, command in (("rustc", ["rustc", "--version"]),
                               ("cargo", ["cargo", "--version"]),
                               ("qemu-rv", ["sh", "scripts/qemu.sh", "--version"]),
@@ -167,14 +168,15 @@ def main():
         report["errors"].append(f"{type(error).__name__}: {error}")
     finally:
         try:
-            build(["make", "build", "build-la"], "restore-normal")
-            report["restored"] = True
+            build(["make", "build", "build-la", "FEATURES="], "restore-normal")
+            restored_boots = []
             for arch in ARCHES:
                 restored = inspect_elf(ROOT / ARCHES[arch][1], arch)
                 original = report["artifacts"].get(arch)
                 if original and restored["sha256"] != original["sha256"]:
                     raise RuntimeError(f"restored ELF differs from initial normal artifact: {arch}")
-                boot(arch, f"{arch}-restored")
+                restored_boots.append(boot(arch, f"{arch}-restored"))
+            report["restored"] = all(restored_boots)
             report["source_after"] = source_identity(ROOT)
             if report["source_before"]["sha256"] != report["source_after"]["sha256"]:
                 report["errors"].append("source changed during verification")

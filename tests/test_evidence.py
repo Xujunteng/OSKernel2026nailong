@@ -6,6 +6,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -61,6 +62,24 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "truncated"):
             self.inspect(elf_fixture()[:80])
 
+    def test_rejects_invalid_header_size(self):
+        data = bytearray(elf_fixture())
+        struct.pack_into("<H", data, 52, 0)
+        with self.assertRaisesRegex(ValueError, "header size"):
+            self.inspect(data)
+
+    def test_rejects_invalid_load_alignment(self):
+        data = bytearray(elf_fixture())
+        struct.pack_into("<Q", data, 112, 3)
+        with self.assertRaisesRegex(ValueError, "alignment"):
+            self.inspect(data)
+
+    def test_rejects_load_address_overflow(self):
+        data = bytearray(elf_fixture(entry=2**64 - 8))
+        struct.pack_into("<Q", data, 80, 2**64 - 8)
+        with self.assertRaisesRegex(ValueError, "overflow"):
+            self.inspect(data)
+
     def test_fingerprint_tracks_actual_source_bytes(self):
         module = self.module("validate")
         with tempfile.TemporaryDirectory() as directory:
@@ -98,6 +117,25 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(module.expected_failure("hang", "loongarch64", b"", True, -9, {}))
         self.assertFalse(module.expected_failure("hang", "loongarch64", ready, False, 0, {}))
         self.assertFalse(module.expected_failure("hang", "loongarch64", ready, True, 0, {}))
+
+    def test_failed_restore_boot_is_not_reported_as_restored(self):
+        module = self.module("validate")
+        smoke = self.module("smoke")
+        failed = smoke.BootResult(b"", 1, False, 0.01, "no boot output")
+        identity = {"commit": None, "dirty": None, "sha256": "test", "file_count": 0}
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with patch.object(sys, "argv", ["validate.py", "--out", directory]), \
+                 patch.object(module, "source_identity", return_value=identity), \
+                 patch.object(module, "build_step", side_effect=[RuntimeError("initial failure"),
+                              {"passed": True, "log": "restore.log"}]), \
+                 patch.object(module, "inspect_elf", return_value={"sha256": "test"}), \
+                 patch.object(module, "run_boot", return_value=failed):
+                self.assertEqual(module.main(), 1)
+            import json
+            report = json.loads((out / "report.json").read_text())
+            self.assertFalse(report["restored"])
+            self.assertFalse(report["passed"])
 
 
 if __name__ == "__main__":
