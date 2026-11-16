@@ -31,14 +31,14 @@
 
 | 资料 | 实际读到的要求 | 适用性 |
 |---|---|---|
-| [pre-2025 README](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/README.md) | `make all` 生成 ELF `kernel-rv` 和 `kernel-la`；RV64 + LoongArch64；QEMU 9.2.1；EXT4 无分区镜像、测试脚本和分组标记；12 组测例；Rust nightly-2025-01-18；主动关机 | 明确为 **2025**，仅历史接口参考。本周仅采用 root Makefile、ELF 名称 kernel-rv、串口判定和主动关机；未声称已支持双架构 |
+| [pre-2025 README](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/README.md) | `make all` 生成 ELF `kernel-rv` 和 `kernel-la`；RV64 + LoongArch64；QEMU 9.2.1；EXT4 无分区镜像、测试脚本和分组标记；12 组测例；Rust nightly-2025-01-18；主动关机 | 明确为 **2025**，仅历史接口参考。采用 root Makefile、ELF 名称、串口判定和主动关机；LA 是本周可选启动探路，未宣称满足该完整评测要求 |
 | [testsuits main README](https://github.com/oscomp/testsuits-for-oskernel/blob/02ed4fcb056d114f8e3d8b39106b0f79fc2f9170/README.md) | RV64/K210、FAT32 与早期 syscall 测例 | 旧资料，不能将它当 2026 默认测试集 |
 | [final-2026](https://github.com/oscomp/testsuits-for-oskernel/tree/b5ec6ef8497e1818cbdec3b54bb722f036e57972) | 存在该全国决赛分支；官方分支列表中没有 pre-2026 | 分支存在不等于区域赛采用，不下载其大型镜像或提前实现决赛功能 |
 | [autotest README](https://github.com/oscomp/autotest-for-oskernel/blob/main/README.md) | 容器 `zhouzhouyi/os-contest:20260510`，却仍链接 `pre-20250615` 的 rv/la 镜像；从提交目录构建并监督串口 | 日期混用，未建立本区域赛绑定；本周不执行，也不默认安装 Docker |
 
 **待通过本届比赛平台/官方技术支持确认：**实际评测任务/测试仓库固定分支与提交；是否必须 RV64+LoongArch64、各架构计分方式；make 产物名与全套 QEMU 参数；固件、Rust、QEMU 版本；磁盘镜像格式/发布地址/校验值；是否联网构建、时限/内存/SMP 配置，以及最新公告覆盖关系。公开技术方案的 4.1 只描述托管、生成和加载基准程序，没有给出以上细节。官方支持入口见官网，QQ群 1043068079；本次未代用户发消息。
 
-本周实际覆盖 RV64 单 hart 启动。若平台确认双架构强制要求，应把 LoongArch 启动、目标工具链与独立冒烟列为后续共同排期事项，由团队原分工决定负责人；不能用复制/重命名 kernel-rv 产生 kernel-la。正式测试前重新锁定镜像与官方提交，不能把本周 PASS 当成系统调用或性能分数。
+本周实际覆盖 RV64 单 hart 主线，以及补充背景后 A 完成的 LA64 单核直接 ELF 启动探路（见 docs/background-alignment.md）。原讨论最后安排将统一双架构 make all 放在第二周；目前采用独立 build-la/smoke-la。官方是否强制双架构仍待平台确认，不能用本周启动 PASS 代替完整架构适配或系统调用/性能分数；kernel-la 是真实 LoongArch ELF，并非重命名 RV 文件。
 
 ## 两个可访问的优秀作品
 
@@ -64,6 +64,6 @@
 
 上游 [rCore-Tutorial-v3/ch1 固定提交](https://github.com/rcore-os/rCore-Tutorial-v3/tree/85fe952a04c4b671fef1beb2f470591ae7ea5123)，提交日期 2026-07-03。先阅读完整的入口、链接脚本、main、console、SBI、panic，再在 `/tmp` 对该提交独立编译并用相同 OpenSBI/QEMU 启动，实际看到 `[kernel] Hello, world!` 并正常关机。随后仅适配最小骨架到团队仓库，实际再次验证。没有直接依赖会漂移的 `ch1` 或 `master`。
 
-选择 ch1 是因为本周目标是 boot 链和工程基础；ch8/完整获奖内核会提前引入队友模块。上游稳定编译器已可工作，故固定到本机现有 Rust 1.99.1；移除 log/sbi-rt 依赖并按 [SBI 原始 ABI](https://github.com/riscv-non-isa/riscv-sbi-doc/blob/master/src/ext-sys-reset.adoc) 实现两个调用。修改明细见 THIRD_PARTY.md。
+选择 ch1 是因为本周 A 目标是 boot 链和工程基础；完整后续章节/获奖内核会提前引入队友模块。补充记录显示历史最终建议团队从 ch5 发展程序功能，本次保留已验证的 ch1 启动支线，并明确与 B 的程序运行工作衔接，不伪称已导入或运行完整 ch5。上游稳定编译器已可工作，故固定到本机现有 Rust 1.99.1；移除 log/sbi-rt 依赖并按 [SBI 原始 ABI](https://github.com/riscv-non-isa/riscv-sbi-doc/blob/master/src/ext-sys-reset.adoc) 实现两个调用。修改明细见 THIRD_PARTY.md。
 
-教学 ch1 只有 S-mode 入口、段初始化和输出/关机。竞赛仍需补齐用户态 ELF/ABI、异常与系统调用、地址空间/页帧、任务/进程、文件与设备、测试集要求的语义及可能的第二架构。教学 easy-fs 也不能未经核对就替代历史评测的 EXT4 镜像。本周不把高级功能提前导入，不输出冒充官方评分标记的假测例结果。
+教学 ch1 只有 S-mode 入口、段初始化和输出/关机。竞赛仍需补齐用户态 ELF/ABI、异常与系统调用、地址空间/页帧、任务/进程、文件与设备、测试集要求的语义和 LA 后续完整平台适配。教学 easy-fs 也不能未经核对就替代历史评测的 EXT4 镜像。本周不把高级功能提前导入，不输出冒充官方评分标记的假测例结果。

@@ -10,12 +10,13 @@ GOOD = "[boot] rust_main\n[boot] ready\n"
 
 
 class SmokeTests(unittest.TestCase):
-    def run_child(self, code, timeout="2", command=None):
+    def run_child(self, code, timeout="2", command=None, arch=None):
         with tempfile.TemporaryDirectory() as directory:
             log = pathlib.Path(directory) / "nested/boot.log"
             result = subprocess.run(
                 [sys.executable, str(ROOT / "scripts/smoke.py"),
-                 "--timeout", timeout, "--log", str(log), "--"]
+                 "--timeout", timeout, "--log", str(log)]
+                + (["--arch", arch] if arch else []) + ["--"]
                 + (command if command is not None else [sys.executable, "-c", code]),
                 capture_output=True, text=True, timeout=5,
             )
@@ -27,6 +28,17 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("PASS", result.stdout)
         self.assertIn(GOOD, log)
+
+    def test_requires_the_requested_architecture(self):
+        result, _ = self.run_child(
+            f"print({GOOD!r}); print('[boot] arch=riscv64')", arch="loongarch64")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("architecture", result.stderr)
+
+    def test_accepts_the_matching_architecture(self):
+        result, _ = self.run_child(
+            f"print({GOOD!r}); print('[boot] arch=loongarch64')", arch="loongarch64")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_rejects_missing_kernel_output(self):
         result, log = self.run_child("print('OpenSBI firmware only')")

@@ -16,6 +16,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout", type=float, default=15)
     parser.add_argument("--log", type=Path, default=Path("build/boot.log"))
+    parser.add_argument("--arch", choices=("riscv64", "loongarch64"))
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -65,6 +66,8 @@ def main():
         reason = "missing kernel boot markers"
     elif output.index(MARKERS[0]) >= output.index(MARKERS[1]):
         reason = "boot marker order is invalid"
+    elif args.arch and f"[boot] arch={args.arch}".encode() not in output.splitlines():
+        reason = f"missing or mismatched architecture marker: {args.arch}"
     if reason:
         print(f"FAIL: {reason}; log: {args.log}", file=sys.stderr)
         return 1

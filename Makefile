@@ -5,8 +5,10 @@ FEATURES ?=
 TIMEOUT ?= 15
 LOG ?= build/boot.log
 GDB ?= gdb-multiarch
+LA_TARGET := loongarch64-unknown-none
+LA_LOG ?= build/boot-la.log
 
-.PHONY: all build run clean debug gdb smoke test check env fmt lint
+.PHONY: all build run clean debug gdb smoke test check env fmt lint build-la run-la smoke-la debug-la gdb-la lint-la
 all: build
 
 # Always let Cargo check its inputs; never trust a stale kernel-rv timestamp.
@@ -18,7 +20,27 @@ run: build
 	sh scripts/qemu.sh
 
 smoke: build
-	python3 scripts/smoke.py --timeout $(TIMEOUT) --log $(LOG) -- sh scripts/qemu.sh
+	python3 scripts/smoke.py --arch riscv64 --timeout $(TIMEOUT) --log $(LOG) -- sh scripts/qemu.sh
+
+# Optional first-week probe; unified dual-architecture all is a week-two task.
+build-la:
+	cargo build --target $(LA_TARGET) --target-dir target --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
+	cp target/$(LA_TARGET)/release/nailong-kernel kernel-la
+
+run-la: build-la
+	sh scripts/qemu-la.sh
+
+smoke-la: build-la
+	python3 scripts/smoke.py --arch loongarch64 --timeout $(TIMEOUT) --log $(LA_LOG) -- sh scripts/qemu-la.sh
+
+lint-la:
+	cargo clippy --target $(LA_TARGET) --target-dir target --release --locked --offline -- -D warnings
+
+debug-la: build-la
+	sh scripts/qemu-la.sh -S -gdb tcp:127.0.0.1:1235
+
+gdb-la:
+	$(GDB) kernel-la -ex 'target remote 127.0.0.1:1235' -ex 'break rust_main'
 
 test:
 	python3 -m unittest discover -s tests -v
@@ -46,5 +68,5 @@ env:
 
 clean:
 	cargo clean --target-dir target
-	rm -f kernel-rv
+	rm -f kernel-rv kernel-la
 	rm -rf build

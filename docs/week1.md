@@ -1,15 +1,15 @@
 # 第一周 A 交接记录
 
-日期：2026-11-16。用户授权的第一周启动/公共基础目标已经实施；原讨论中 A/B/C 具体分工尚未取得，不能宣称覆盖了原讨论里所有 A 职责。
+日期：2026-11-16。已依据用户补充的完整背景记录，按最后四周表核对 A 第一周职责：跑通 RV64、当周尝试 LA 第一行、记录可复现步骤。现已补齐 LA 实际编译、启动和关机；B/C 的程序与磁盘任务保持原分工。详情见 [背景对齐](background-alignment.md)。全队复跑和首题选择仍需三人一起验收。
 
 ## 目标与完成情况
 
 | 验收项 | 实际结果 |
 |---|---|
-| 可复现 Rust/rCore 环境 | Rust 1.99.1、RISC-V 目标、固定上游提交；Ubuntu QEMU/OpenSBI/GDB 版本及包 SHA-256；原生用户目录工具准备已执行 |
+| 可复现 Rust/rCore 环境 | Rust 1.99.1、RV64/LA64 目标、固定上游提交；Ubuntu QEMU/OpenSBI/GDB 版本及包 SHA-256；原生用户目录工具准备已执行 |
 | 清晰的最小工程 | kernel/、scripts/、tests/、tools/、docs/；GPL LICENSE、THIRD_PARTY 与源文件头 |
-| 编译与真实启动 | ELF64 RISC-V、入口 0x80200000；串口进入 rust_main，自检通过、ready、正常退出 |
-| 统一入口 | 根 Makefile 提供 all/build/run/clean/debug/gdb/env/check/test/smoke |
+| 编译与真实启动 | RV64 ELF 入口 0x80200000；可选 LA64 ELF 入口 0x200000；两边进入 rust_main、自检、ready、正常退出 |
+| 构建/运行入口 | 根 Makefile 默认 all/build/run/clean/debug/gdb/env/check/test/smoke 保持 RV64；新增可选 build-la/run-la/smoke-la/lint-la/debug-la/gdb-la |
 | 最小冒烟 | 检查启动标记及顺序、panic、非零退出、启动错误和超时；日志落盘；超时清理进程组 |
 | 交接与文档 | README、环境/排错、规则调研、获奖作品阅读、AI 使用说明与本记录 |
 | 协作 | 独立个人分支，提交后开 PR，等待人工 review；不更新 main、不自行合并 |
@@ -24,7 +24,8 @@
 |---|---|
 | 固定上游：在 ch1/os 执行 `cargo +1.99.1 build --release` 后以相同 QEMU/OpenSBI 运行其 ELF | 成功，`[kernel] Hello, world!`，正常关机；初次 offline 因尚无 sbi-rt 缓存失败，联网准备后通过 |
 | `python3 scripts/setup_ubuntu.py` | 12 个固定 Ubuntu 包逐个 SHA 校验后解压；无 sudo，无系统包升级 |
-| `make check` | rustfmt、Clippy（-D warnings）、10 个冒烟器子进程测试、链接布局和 Cargo 环境覆盖共 2 个构建回归、实际 QEMU 启动均通过 |
+| `make check` | rustfmt、Clippy（-D warnings）、12 个冒烟器子进程测试、两架构链接布局和 Cargo 环境覆盖共 3 个构建回归、实际 RV QEMU 启动均通过（共 15 项测试） |
+| `make lint-la smoke-la` | LA Clippy、真实 UART 架构标志/自检、GED 正常退出均通过 |
 | 干净 Git 源码导出后 `make check` | 在独立 /tmp 目录重新编译，无原 target、Git 元数据或构建日志；显式复用已验证 QEMU/SBI，正常通过 |
 | `readelf -h -l kernel-rv` | ELF64 / RISC-V，入口 0x80200000，RX/R/RW 段；不是把 raw bin 冒充 ELF |
 | `make smoke FEATURES=boot-panic LOG=build/panic.log` | 预期失败，实际输出 `[boot] PANIC`；make 返回 2、冒烟器返回 1 |
@@ -33,11 +34,15 @@
 | `make smoke SBI=/nonexistent/week1-sbi LOG=build/missing-firmware.log` | 预期失败，明确提示固件不可读 |
 | 正常 `make check` 恢复 | 再次通过，未遗留失败 feature 的 kernel-rv |
 | `make debug` 等效 QEMU `-S -gdb tcp:127.0.0.1:1234` + GDB batch | 命中 rust_main：pc=0x802003b6，a0=0，a1=0x87e00000；detach 后 QEMU 返回 0 |
+| `make smoke-la FEATURES=boot-panic` / `FEATURES=boot-hang TIMEOUT=1` | 两者都按预期失败；LA 即使 panic 后 QEMU 正常关机，仍因 PANIC 日志被拒绝 |
+| `make smoke-la QEMU_LA=/nonexistent/week1-la-qemu` | 按预期失败并明确缺少工具，随后不带注入选项恢复正常通过 |
+| LA GDB，127.0.0.1:1235 | 命中 rust_main（pc=0x200358），detach 后正常退出；target-description 警告与限制见背景对齐文档 |
 
 实测正常串口末尾：
 
 ```text
 [boot] rust_main hart=0 dtb=0x87e00000
+[boot] arch=riscv64
 [boot] bss/data ok
 [boot] ready
 PASS: kernel booted and shut down; log: build/boot.log
@@ -49,16 +54,16 @@ PASS: kernel booted and shut down; log: build/boot.log
 
 独立 AI 代码 review 检查了完整分支，未发现 Critical；发现一个 Important：继承 `CARGO_TARGET_DIR` 或 `CARGO_BUILD_TARGET` 时，Cargo 输出可能与 Makefile 复制路径不一致，造成成功构建却发布旧内核。已用先失败的回归实证，再显式固定 Cargo `--target` / `--target-dir`（包括清理目录），12 项测试及真实 QEMU 重新通过。该 review 只作额外质量检查，不替代队友人工 review。Docker 实跑、官方平台成绩/补充规则、后续子系统和不可读原分工不在该审查结论内，仍保留上述限制。
 
-- 已提供且可依赖：`make all` → 根 kernel-rv；`make smoke` → 退出码/真实串口日志；rust_main(hart_id, dtb) 为裸机入口；console 输出/SBI 关机为最小平台接口。
+- 已提供且可依赖：`make all` → 根 kernel-rv；`make build-la` → 独立可选 kernel-la；`make smoke` / `make smoke-la` → 架构匹配、退出码与真实串口日志。rust_main(hart_id, dtb) 为共用裸机入口；platform::console_putchar/shutdown 按架构选择 RV SBI 或 LA UART/GED。
 - 启动栈区间在 sbss 之前，清 BSS 不触碰当前栈；单 hart，尚无并发输出保证。以后加入多核须重新设计栈、初始化同步及控制台锁，不能直接扩大 -smp。
 - kernel/linker.ld 与 .cargo/config.toml 是当前构建接口；改地址/布局需一起 review 与重跑 smoke/GDB。禁止悄悄改变根目录产物名、feature 默认值或工具链版本。
-- 页表、trap、任务、syscall、FS 等模块不在本周实现。由团队按原分工确定所属人，本记录不指定给 B/C。
+- 已从背景核对：B 第一周负责教学小程序和首题所需功能分析，C 第一周在 Ubuntu 检查 EXT4 镜像和选定文件；本次不代做或重新分配。A 的架构异常入口工作仍在后续启动到用户态阶段衔接，本周没有实现 trap/用户态处理。
 - reviewer 账号未知，不能根据仓库 owner 猜测其就是负责 review 的队友。发布 PR 后等待团队指定并进行 review。
 
 ## 当前限制与下一周建议
 
 1. 先在本届区域赛平台确认实际赛道报名及评测规格，特别是测试分支/镜像、架构组合、Rust/QEMU/SBI 版本与 make 入口。Github PR 不能替代规定的赛事 GitLab 提交。
-2. 如双架构是强制项，由团队排期增加独立 LoongArch 启动；当前没有 kernel-la，未运行任何 LoongArch 测试。
+2. LA 本周探路已启动，但仅为 PLV0 直接地址、无固件/分页的最小内核。按最后四周表，第二周再统一双架构 make all，并根据实际评测启动协议补足平台支持；不把启动通过当作全部双架构要求已满足。
 3. 取得测试集后，把内核进入用户态、trap/基础 syscall 的最小闭环列为下一周候选；由已有团队分工确定负责人和接口，避免各自重复做同一子系统。
 4. 未有比赛功能/性能分数，未读取 EXT4/FAT 镜像，未录制视频，未公开仓库，未接入赛事 GitLab。Dockerfile 已提供但未在本机构建，基础镜像 digest 与完整依赖锁定需实测后完善。
-5. 背景分享页通过网页抓取、宿主 HTTP 与浏览器重试，始终无可读对话正文。请团队在 review 时补充原讨论 A 的职责与约定；补充前本周范围限定于用户明确授权的基础目标。
+5. 背景正文现已通过用户本地文件完整取得；此前“分工缺失”的限制已解除。review 重点变为 ch1 启动支线与历史 ch5 功能建议的衔接、默认 make all 的第二周安排，以及队友实际复跑；reviewer 账号仍未知。完整私人对话未入库。

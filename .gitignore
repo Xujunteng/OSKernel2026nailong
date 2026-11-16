@@ -1,6 +1,7 @@
 /target/
 /build/
 /kernel-rv
+/kernel-la
 /.tools/
 /.superpowers/
 __pycache__/

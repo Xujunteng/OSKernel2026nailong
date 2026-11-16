@@ -3,6 +3,8 @@
 //! 2026-11-16 without sbi-rt. See THIRD_PARTY.md and docs/research.md.
 use core::arch::asm;
 
+pub const NAME: &str = "riscv64";
+
 pub fn console_putchar(byte: u8) {
     // SAFETY: OpenSBI provides legacy console extension 0x1. No memory is
     // passed; a0/a1 are declared clobbered and remaining registers preserved.

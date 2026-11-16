@@ -11,12 +11,23 @@ use core::panic::PanicInfo;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 
 mod console;
-mod sbi;
+#[cfg(target_arch = "loongarch64")]
+#[path = "loongarch64.rs"]
+mod platform;
+#[cfg(target_arch = "riscv64")]
+#[path = "sbi.rs"]
+mod platform;
 
+#[cfg(target_arch = "riscv64")]
 global_asm!(include_str!("entry.S"));
+#[cfg(target_arch = "loongarch64")]
+global_asm!(include_str!("entry-loongarch64.S"));
 // Make rustc dep-info track layout edits, so Cargo relinks on linker-only changes.
 // An anonymous unused constant adds no bytes to the kernel image.
+#[cfg(target_arch = "riscv64")]
 const _: &[u8] = include_bytes!("../linker.ld");
+#[cfg(target_arch = "loongarch64")]
+const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
 
 #[cfg(all(feature = "boot-panic", feature = "boot-hang"))]
 compile_error!("boot-panic and boot-hang must be tested separately");
@@ -46,6 +57,7 @@ fn clear_bss() {
 pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
     clear_bss();
     println!("[boot] rust_main hart={} dtb={:#x}", hart_id, dtb);
+    println!("[boot] arch={}", platform::NAME);
     // SAFETY: boot is single-hart, and both probes are valid static storage.
     unsafe {
         assert_eq!(read_volatile(addr_of!(BSS_PROBE)), 0);
@@ -64,12 +76,12 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
             core::hint::spin_loop();
         }
         #[cfg(not(feature = "boot-hang"))]
-        sbi::shutdown(false)
+        platform::shutdown(false)
     }
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     println!("[boot] PANIC: {}", info);
-    sbi::shutdown(true)
+    platform::shutdown(true)
 }

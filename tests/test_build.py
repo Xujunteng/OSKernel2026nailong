@@ -10,6 +10,28 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BuildTests(unittest.TestCase):
+    def test_loongarch_elf_and_linker_change(self):
+        with tempfile.TemporaryDirectory(prefix="nailong-la-linker-test-") as directory:
+            root = Path(directory)
+            for name in ("kernel", ".cargo"):
+                shutil.copytree(ROOT / name, root / name)
+            for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "Makefile"):
+                shutil.copyfile(ROOT / name, root / name)
+
+            def build_entry():
+                result = subprocess.run(["make", "build-la"], cwd=root, capture_output=True,
+                                        text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                data = (root / "kernel-la").read_bytes()
+                self.assertEqual(data[:6], b"\x7fELF\x02\x01")
+                self.assertEqual(int.from_bytes(data[18:20], "little"), 258)
+                return int.from_bytes(data[24:32], "little")
+
+            self.assertEqual(build_entry(), 0x200000)
+            linker = root / "kernel/linker-loongarch64.ld"
+            linker.write_text(linker.read_text().replace("0x200000", "0x400000"))
+            self.assertEqual(build_entry(), 0x400000)
+
     def test_cargo_environment_cannot_redirect_published_artifact(self):
         with tempfile.TemporaryDirectory(prefix="nailong-cargo-env-test-") as directory:
             root = Path(directory)

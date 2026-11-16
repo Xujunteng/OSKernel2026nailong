@@ -9,14 +9,14 @@ struct Stdout;
 impl Write for Stdout {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for byte in text.bytes() {
-            crate::sbi::console_putchar(byte);
+            crate::platform::console_putchar(byte);
         }
         Ok(())
     }
 }
 
 pub fn print(args: fmt::Arguments<'_>) {
-    // The SBI byte writer has no formatting failure path.
+    // The platform byte writer has no formatting failure path.
     let _ = Stdout.write_fmt(args);
 }
 

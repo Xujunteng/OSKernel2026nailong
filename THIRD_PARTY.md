@@ -11,9 +11,12 @@
 | kernel/src/console.rs | os/src/console.rs | fmt::Write 与输出宏骨架；逐 UTF-8 字节输出，移除多余宏 |
 | kernel/src/main.rs | os/src/main.rs、os/src/lang_items.rs | no_std 入口、清 BSS 和 panic 组织方式；重写启动协议、自检、失败注入 |
 | kernel/src/sbi.rs | os/src/sbi.rs | 沿用 console_putchar/shutdown 接口思路；重新实现 ecall，移除 sbi-rt 依赖 |
+| kernel/src/entry-loongarch64.S、loongarch64.rs、kernel/linker-loongarch64.ld | 本团队新增平台探路 | 保留共用 rCore 衍生段/栈结构；自行实现 PLV0 直接地址入口、UART 与 GED。仅依据 QEMU v8.2.2 和 ISA 的硬件 ABI，未复制 QEMU 或获奖内核实现；原始资料及验证见 docs/background-alignment.md |
 
 新写的 Makefile、Python/启动脚本、测试与文档同样采用 GPL-3.0-only。Cargo.lock 只有本工程，无第三方 Rust crate。SBI ABI 依据 [RISC-V SBI 原始规范](https://github.com/riscv-non-isa/riscv-sbi-doc)，不是复制其实现。
 
 QEMU、OpenSBI、GDB 和系统动态库来自 Ubuntu 官方软件源，仅用于开发环境；它们的二进制和许可证包未复制入 Git。下载包的固定版本与 SHA-256 在 tools/ubuntu-packages.lock，`.tools/` 完全忽略。
 
 UMI 和 Maturin 只做工程/设计阅读，未复制代码、依赖库、镜像或固件，阅读范围见 docs/research.md。以后导入任何第三方模块，应同时更新本表、源文件头与设计文档，说明基础版本、许可证、实际修改及其作用。
+
+补充背景后已知历史团队功能建议为 ch5；本启动 PR 仍明确以已验证 ch1 为基础，不伪称导入完整 ch5，原因与 B/C 边界见 docs/background-alignment.md。用户完整对话记录未上传到仓库。
