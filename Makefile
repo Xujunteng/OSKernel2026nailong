@@ -11,7 +11,7 @@ all: build
 
 # Always let Cargo check its inputs; never trust a stale kernel-rv timestamp.
 build:
-	cargo build --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
+	cargo build --target $(TARGET) --target-dir target --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
 	cp $(ELF) kernel-rv
 
 run: build
@@ -27,7 +27,7 @@ fmt:
 	cargo fmt --all -- --check
 
 lint:
-	cargo clippy --release --locked --offline -- -D warnings
+	cargo clippy --target $(TARGET) --target-dir target --release --locked --offline -- -D warnings
 
 check: fmt lint test smoke
 
@@ -45,6 +45,6 @@ env:
 	@command -v qemu-system-riscv64 || test -x .tools/usr/bin/qemu-system-riscv64
 
 clean:
-	cargo clean
+	cargo clean --target-dir target
 	rm -f kernel-rv
 	rm -rf build
