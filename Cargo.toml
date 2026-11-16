@@ -14,6 +14,7 @@ bench = false
 [features]
 boot-panic = []
 boot-hang = []
+boot-fault = []
 
 [profile.dev]
 panic = "abort"

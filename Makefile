@@ -8,7 +8,7 @@ GDB ?= gdb-multiarch
 LA_TARGET := loongarch64-unknown-none
 LA_LOG ?= build/boot-la.log
 
-.PHONY: all build run clean debug gdb smoke test check env fmt lint build-la run-la smoke-la debug-la gdb-la lint-la
+.PHONY: all build run clean debug gdb smoke test check env fmt lint build-la run-la smoke-la debug-la gdb-la lint-la validate demo
 all: build
 
 # Always let Cargo check its inputs; never trust a stale kernel-rv timestamp.
@@ -52,6 +52,12 @@ lint:
 	cargo clippy --target $(TARGET) --target-dir target --release --locked --offline -- -D warnings
 
 check: fmt lint test smoke
+
+validate:
+	python3 scripts/validate.py
+
+demo:
+	python3 scripts/record_demo.py
 
 debug: build
 	sh scripts/qemu.sh -S -gdb tcp:127.0.0.1:1234
