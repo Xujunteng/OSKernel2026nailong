@@ -99,7 +99,7 @@ def record(out, hold):
             fault("loongarch64")
         finally:
             # Do not leave fault binaries as the developer's default artifacts.
-            command(["make", "smoke", "smoke-la", "FEATURES="])
+            command(["make", "-k", "smoke", "smoke-la", "FEATURES="])
         emit("[demo] Normal artifacts restored. Team review and official tests still required.\n")
         time.sleep(hold)
     return header, events, time.monotonic() - start

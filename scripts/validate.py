@@ -168,7 +168,7 @@ def main():
         report["errors"].append(f"{type(error).__name__}: {error}")
     finally:
         try:
-            build(["make", "build", "build-la", "FEATURES="], "restore-normal")
+            build(["make", "-k", "build", "build-la", "FEATURES="], "restore-normal")
             restored_boots = []
             for arch in ARCHES:
                 restored = inspect_elf(ROOT / ARCHES[arch][1], arch)
