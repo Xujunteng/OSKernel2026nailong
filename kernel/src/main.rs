@@ -14,6 +14,9 @@ mod console;
 mod sbi;
 
 global_asm!(include_str!("entry.S"));
+// Make rustc dep-info track layout edits, so Cargo relinks on linker-only changes.
+// An anonymous unused constant adds no bytes to the kernel image.
+const _: &[u8] = include_bytes!("../linker.ld");
 
 #[cfg(all(feature = "boot-panic", feature = "boot-hang"))]
 compile_error!("boot-panic and boot-hang must be tested separately");

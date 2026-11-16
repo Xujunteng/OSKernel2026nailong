@@ -22,7 +22,8 @@
 |---|---|
 | 固定上游：在 ch1/os 执行 `cargo +1.99.1 build --release` 后以相同 QEMU/OpenSBI 运行其 ELF | 成功，`[kernel] Hello, world!`，正常关机；初次 offline 因尚无 sbi-rt 缓存失败，联网准备后通过 |
 | `python3 scripts/setup_ubuntu.py` | 12 个固定 Ubuntu 包逐个 SHA 校验后解压；无 sudo，无系统包升级 |
-| `make check` | rustfmt、Clippy（-D warnings）、10 个 Python 子进程测试、实际 QEMU 启动均通过 |
+| `make check` | rustfmt、Clippy（-D warnings）、10 个冒烟器子进程测试、1 个链接布局重建回归、实际 QEMU 启动均通过 |
+| 干净 Git 源码导出后 `make check` | 在独立 /tmp 目录重新编译，无原 target、Git 元数据或构建日志；显式复用已验证 QEMU/SBI，正常通过 |
 | `readelf -h -l kernel-rv` | ELF64 / RISC-V，入口 0x80200000，RX/R/RW 段；不是把 raw bin 冒充 ELF |
 | `make smoke FEATURES=boot-panic LOG=build/panic.log` | 预期失败，实际输出 `[boot] PANIC`；make 返回 2、冒烟器返回 1 |
 | `make smoke FEATURES=boot-hang TIMEOUT=1 LOG=build/hang.log` | 预期失败，即使已有 ready 也因 1 秒超时拒绝，终止 QEMU |
@@ -40,7 +41,7 @@
 PASS: kernel booted and shut down; log: build/boot.log
 ```
 
-实际排错：沙箱无法访问宿主代理/DNS、禁止 GDB 本机 socket，获准宿主执行后可用；sudo 需要密码，故仅解压官方包。首次 GDB 验证脚本期待错误的提示文本，改为实际 `Breakpoint 1,` 后确认成功，没有将该脚本失败算作内核通过。私有 Git 本机无 HTTPS/SSH 认证，但连接器可读取真实 tree/commit；通过 GitHub Git Data 导出原始提交并核对 SHA，建立以 `e5846829283169a136849d49e98608ac44dbf203` 为基线的精确浅检出，不创造替代的 main 历史。原工作目录没有源码和修改。
+实际排错：沙箱无法访问宿主代理/DNS、禁止 GDB 本机 socket，获准宿主执行后可用；sudo 需要密码，故仅解压官方包。首次 GDB 验证脚本期待错误的提示文本，改为实际 `Breakpoint 1,` 后确认成功，没有将该脚本失败算作内核通过。还在独立目录复现了 Cargo 未追踪 linker.ld 导致旧 ELF 被复用的问题；新增先失败的回归测试，以匿名 include_bytes 常量加入 rustc dep-info，修复后仅改链接地址即可触发重链接且测试通过，没有新增宿主构建依赖。私有 Git 本机无 HTTPS/SSH 认证，但连接器可读取真实 tree/commit；通过 GitHub Git Data 导出原始提交并核对 SHA，建立以 `e5846829283169a136849d49e98608ac44dbf203` 为基线的精确浅检出，不创造替代的 main 历史。原工作目录没有源码和修改。
 
 ## 与队友的接口
 

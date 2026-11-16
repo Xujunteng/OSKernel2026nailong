@@ -36,7 +36,7 @@ DTB 地址可能随固件/内存配置变化；单纯看到 OpenSBI 标题不算
 | `make` / `make all` / `make build` | 离线 release 编译，生成根目录 ELF `kernel-rv` |
 | `make run` | 构建并直接运行 QEMU，内核自检后关机 |
 | `make smoke` | 构建、15 秒超时、检查标志/顺序/panic/退出码，保存日志 |
-| `make test` | 真实子进程驱动的冒烟器测试 |
+| `make test` | 冒烟器测试及修改链接布局后重链接的回归测试 |
 | `make check` | rustfmt、Clippy、测试、真实 QEMU 冒烟 |
 | `make debug` | 构建并暂停 QEMU，GDB 只绑定 127.0.0.1:1234 |
 | `make gdb` | 在另一终端连接，设置 rust_main 断点；输入 `continue` |
