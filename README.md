@@ -10,7 +10,7 @@
 ```bash
 git clone https://github.com/Xujunteng/OSKernel2026nailong.git
 cd OSKernel2026nailong
-git switch feat/a-week1-bootstrap
+git switch feat/a-week1-quality
 rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --target riscv64gc-unknown-none-elf,loongarch64-unknown-none
 python3 scripts/setup_ubuntu.py
 make check
@@ -38,8 +38,10 @@ DTB 地址可能随固件/内存配置变化；单纯看到 OpenSBI 标题不算
 | `make` / `make all` / `make build` | 离线 release 编译，生成根目录 ELF `kernel-rv` |
 | `make run` | 构建并直接运行 QEMU，内核自检后关机 |
 | `make smoke` | 构建、15 秒超时、检查标志/顺序/panic/退出码，保存日志 |
-| `make test` | 冒烟器、两架构链接布局重建及 Cargo 环境覆盖回归（15 项） |
+| `make test` | 冒烟器、链接布局、故障诊断、ELF/证据与环境覆盖回归（28 项） |
 | `make check` | rustfmt、Clippy、测试、真实 QEMU 冒烟 |
+| `make validate` | 两架构 14 项运行矩阵、失败归因、恢复正常内核，生成 build/evidence 报告 |
+| `make demo` | 捕获真实命令并导出终端回放视频（需可选 Pillow/FFmpeg/字体） |
 | `make debug` | 构建并暂停 QEMU，GDB 只绑定 127.0.0.1:1234 |
 | `make gdb` | 在另一终端连接，设置 rust_main 断点；输入 `continue` |
 | `make env` | 打印 Rust、目标、Python 与 QEMU 路径信息 |
@@ -61,17 +63,20 @@ LD_LIBRARY_PATH="$PWD/.tools/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIB
 ## 验证失败路径
 
 ```bash
+make smoke FEATURES=boot-fault LOG=build/fault.log
 make smoke FEATURES=boot-panic LOG=build/panic.log
 make smoke FEATURES=boot-hang TIMEOUT=1 LOG=build/hang.log
 make smoke QEMU=/nonexistent/qemu LOG=build/missing-qemu.log
 make smoke SBI=/nonexistent/firmware LOG=build/missing-firmware.log
 make smoke-la FEATURES=boot-panic LA_LOG=build/la-panic.log
 make smoke-la FEATURES=boot-hang TIMEOUT=1 LA_LOG=build/la-hang.log
-make check
-make lint-la smoke-la
+make check FEATURES=
+make lint-la smoke-la FEATURES=
 ```
 
-前六条必须失败；最后两条恢复并验证正常内核。`ready` 后未正常退出仍判失败，超时会终止整个被监督进程组。失败注入 feature 不用于赛事提交。
+前七条必须失败；最后两条恢复并验证正常内核。`ready` 后未正常退出仍判失败，超时会终止整个被监督进程组。失败注入 feature 不用于赛事提交。`boot-fault` 输出真实 cause/PC/addr/SP 后失败关机；这是早期致命异常诊断，不是用户态 trap。
+
+新增的 [质量拓展与验收说明](docs/week1-quality.md) 包含评分依据、异常路径、失败修复与交接边界。`make validate` 自动清空继承的故障 FEATURES；报告核对源码/工具/ELF，任何失败仍保留日志。视频目前是本地第一周片段，尚未上传百度网盘，不虚构正式演示链接。
 
 ## 工程与协作
 
@@ -81,6 +86,6 @@ make lint-la smoke-la
 - [第一周交接](docs/week1.md)：完成证据、接口、限制和下一周建议。
 - [背景对齐](docs/background-alignment.md)：从补充记录提取的 A/B/C 职责、ch5 调整与 LA 实际探路记录。
 - [AI 使用说明](docs/ai-usage.md)：按本届区域赛技术方案要求留档。
-- `Dockerfile`：可选容器配置材料；本周验证走原生 Ubuntu，容器尚未实测。
+- `Dockerfile`：固定官方 Ubuntu digest 与关键工具版本，容器复现及实际验证记录见环境说明；原生开发仍可独立使用。
 
 所有改动走“个人任务分支 → PR → 队友 review → 合并”。禁止直接 push main、提交密钥/产物/镜像或自动合并。遵循已从背景核对的 A/B/C 边界；本周接口变更及待确认问题写在交接文档。

@@ -20,3 +20,5 @@ QEMU、OpenSBI、GDB 和系统动态库来自 Ubuntu 官方软件源，仅用于
 UMI 和 Maturin 只做工程/设计阅读，未复制代码、依赖库、镜像或固件，阅读范围见 docs/research.md。以后导入任何第三方模块，应同时更新本表、源文件头与设计文档，说明基础版本、许可证、实际修改及其作用。
 
 补充背景后已知历史团队功能建议为 ch5；本启动 PR 仍明确以已验证 ch1 为基础，不伪称导入完整 ch5，原因与 B/C 边界见 docs/background-alignment.md。用户完整对话记录未上传到仓库。
+
+质量拓展：两架构致命异常入口/独立应急栈、共用诊断、ELF/验收/演示工具为本次新增。CSR 与异常编号依据 [RISC-V supervisor ISA](https://docs.riscv.org/reference/isa/v20260120/priv/supervisor.html)、[LoongArch Volume 1](https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html)；未复制其文本或实现。asciicast 输出格式依据官方 v2 规范，视频字体和 FFmpeg/Pillow 仅是宿主可选依赖，不打包入 Git。Docker 基础镜像为 Canonical 官方 ECR 发布物，digest 与来源见环境文档。
