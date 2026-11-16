@@ -41,7 +41,7 @@ docker run --rm nailong-week1
 - **找不到 QEMU**：准备环境，或设置 QEMU 路径。默认脚本先找 PATH，缺失时找 `.tools/`。自定义绝对路径到解压包时需同时设置 LD_LIBRARY_PATH。
 - **找不到固件**：系统 QEMU 可用 `SBI=default`；解压工具路径默认使用 `.tools/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin`，也可显式设置 SBI。
 - **LA 首次报 efi-virtio.rom 缺失**：启动实验不使用网络，qemu-la.sh 已带 `-nic none`，无需额外 ROM；这不表示竞赛网络测例已支持。LA 采用 `-m 1G`，较小内存会被 QEMU 8.2.2 拒绝；直接 ELF 路径不传 `-bios`。
-- **目标 core 缺失**：执行 `rustup target add --toolchain 1.99.1 riscv64gc-unknown-none-elf`。避免修改团队统一版本来绕过安装错误。
+- **目标 core 缺失**：执行 `rustup target add --toolchain 1.99.1 riscv64gc-unknown-none-elf loongarch64-unknown-none`，同时补齐 RV 与 LA。避免修改团队统一版本来绕过安装错误。
 - **下载连接 localhost 代理失败 / DNS 失败**：检查本机代理是否运行、执行环境是否允许联网。不要把代理凭据写入仓库。本次沙箱不能联网，环境准备在获准的宿主网络执行。
 - **GDB Operation not permitted**：本次沙箱禁止本机 socket；在已授权宿主终端连接 127.0.0.1:1234 即可。端口被占用时停止自己的旧调试实例，不杀其他成员进程。
 - **LA 调试**：使用 `make debug-la` 与 `make gdb-la`，端口为 1235。本机 GDB 15.1 会提示 target-description 被拒绝，但实测 rust_main 断点、PC 和恢复退出可用；不宣称完整寄存器描述已验证。解压版 GDB 的 LD_LIBRARY_PATH 设置同 README。

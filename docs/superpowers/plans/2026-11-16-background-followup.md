@@ -8,8 +8,8 @@
 
 技术证据：Rust 1.99.1 已提供 loongarch64-unknown-none；既有 qemu-system-misc 包包含 qemu-system-loongarch64。核对 QEMU v8.2.2 官方 virt.c、cpu.c、tests/tcg/loongarch64/system/boot.S；采用物理入口 0x200000、至少 1 GiB、UART 0x1fe001e0、GED 0x100e001c 写 0x34。不下载往届完整内核或镜像。
 
-- [ ] 先写并观察失败：LoongArch ELF 的 e_machine/入口与布局变更重建；冒烟需要匹配架构标志。
-- [ ] 增加架构入口/平台/链接布局及可选 Make/运行入口，实际编译并运行。失败先定位，再修复；保留首次失败证据。
-- [ ] RV64 完整 check、LA 真机模拟启动/正常退出、panic/hang/缺工具拒绝路径；干净源码复现。
-- [ ] 提取背景职责，更新来源、README、交接及 PR 描述，不上传完整私人对话。
-- [ ] 独立 review，修复重要问题，个人分支提交/发布并更新现有 PR，禁止合并。
+- [x] 先写并观察失败：LoongArch ELF 的 e_machine/入口与布局变更重建；冒烟需要匹配架构标志。
+- [x] 增加架构入口/平台/链接布局及可选 Make/运行入口，实际编译并运行。失败先定位，再修复；保留首次失败证据。
+- [x] RV64 完整 check、LA 真机模拟启动/正常退出、panic/hang/缺工具拒绝路径；干净源码复现。
+- [x] 提取背景职责，更新来源、README、交接及 PR 描述，不上传完整私人对话。
+- [x] 独立 review，修复重要问题，个人分支提交/发布并更新现有 PR，禁止合并。

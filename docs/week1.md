@@ -16,6 +16,8 @@
 
 交付分支：`feat/a-week1-bootstrap`；[PR #1：完成 A 第一周 Rust/rCore 启动基线](https://github.com/Xujunteng/OSKernel2026nailong/pull/1)，已创建，等待队友人工 review，未合并。实现提交 [`49328ec`](https://github.com/Xujunteng/OSKernel2026nailong/commit/49328ec9c31c60820e15e5cf4412082234e7b020)、链接脚本重建修复 [`6a5265c`](https://github.com/Xujunteng/OSKernel2026nailong/commit/6a5265ca0b12466b80357b14086b60aff67483bd)、Cargo 输出目录修复 [`5636af6`](https://github.com/Xujunteng/OSKernel2026nailong/commit/5636af68a59f2556949a73bf6c176e98f8247c42)。使用 GitHub 连接器发布，远程各提交源码 tree SHA 与本地已验证版本逐一一致；本地任务分支已对齐远端提交，原 review 提交保留在本地备份分支。没有修改 main，未猜测 reviewer 或开启自动合并。
 
+补充完整背景后的 LA 探路及职责对齐提交：[`878c519`](https://github.com/Xujunteng/OSKernel2026nailong/commit/878c519739282d751b5a60d5d62400093a61e05f)。PR 标题和正文已按 RV64 主线 + LA 当周探路重写，不再将分工缺失或“没有尝试 LA”列作现状。独立增量 review 无 Critical/Important；在临时干净导出中复现了 15 项测试、双架构正常启动与 LA 失败路径，并检查了栈、LP64D 和 Cargo 环境覆盖；唯一排错文档的 Minor 已补齐双目标安装命令。AI review 不替代队友人工验收。
+
 ## 实际验证与证据
 
 以下为实际运行记录摘要，未编辑/伪造内核日志。运行产物仅保存在忽略的 build/；队友可执行相同命令重新生成。
