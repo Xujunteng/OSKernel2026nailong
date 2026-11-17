@@ -50,7 +50,7 @@ trap的sepc加4仅用于跳过该ecall，不是所有异常统一加4。
 - 本机实跑：Rust 1.99.1 / QEMU 8.2.2 / OpenSBI 1.7；格式、Clippy、43项测试和双架构默认 smoke 通过。B 日志真实记录两次 write、hello_b exit=0、exit_b exit=7、父进程 exit=0 与自动关机。原版教学测试亦通过。
 - 证据：build/b-environment.log、build/b-check.log、build/b-user.log、build/ch5-usertests.log、build/b-restore-command.log（本地保存，构建产物不提交）。
 - 尚待队友独立复跑。
-- 待集成：C的ch5读文件接口、真正比赛ELF的装载/初始栈、LA用户态。见b-first-case.md。
+- 已集成并实跑：C的ch5只读桥接、真实历史镜像write程序和初始栈；见b-first-case.md。LA用户态、整组赛题和官方平台成绩仍待完成。
 
 ## 给初学者的三个检查点
 

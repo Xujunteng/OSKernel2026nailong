@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Exercise the disk ELF loader with an explicitly synthetic argc/argv probe.
+
+This is a loader regression, not an official testcase or score. No mounts or
+external images are needed. It rebuilds kernel-rv with FEATURES=disk-firstcase;
+run `make build` afterwards to return to the default teaching profile.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+def run(args: list[str], root: Path) -> None:
+    subprocess.run(args, cwd=root, check=True)
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parents[1]
+    work = root / "build" / "stack-probe"
+    source = root / "tests" / "fixtures" / "firstcase_stack.rs"
+    firmware = Path(os.environ.get("SBI", "/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin"))
+    for tool in ["rustc", "mke2fs", "make"]:
+        if shutil.which(tool) is None:
+            raise RuntimeError(f"required tool not found: {tool}")
+    if not firmware.is_file():
+        raise RuntimeError(f"set SBI to a real OpenSBI firmware file: {firmware}")
+    work.mkdir(parents=True, exist_ok=True)
+    filesystem = work / "root"
+    basic = filesystem / "musl" / "basic"
+    basic.mkdir(parents=True, exist_ok=True)
+    elf = work / "stack-probe.elf"
+    run(["rustc", "--edition=2024", "--target", "riscv64gc-unknown-none-elf",
+         "-C", "panic=abort", "-C", "opt-level=2", "-C", "relocation-model=static",
+         "-C", "link-arg=--entry=_start", str(source), "-o", str(elf)], root)
+    shutil.copyfile(elf, basic / "write")
+    # C's sample API requires 154 bytes. These deliberately synthetic bytes are
+    # solely for this local fixture; the official-image smoke uses its real hash.
+    sample = b"SYNTHETIC STACK PROBE FIXTURE; NOT AN OFFICIAL TEST SCRIPT.\n"
+    (filesystem / "musl" / "basic_testcode.sh").write_bytes(sample.ljust(154, b"#"))
+    image = work / "stack-probe.img"
+    with image.open("wb") as output:
+        output.truncate(16 * 1024 * 1024)
+    run(["mke2fs", "-F", "-q", "-t", "ext4", "-b", "4096", "-O",
+         "^metadata_csum,^64bit", "-d", str(filesystem), str(image)], root)
+    run(["make", "build", "FEATURES=disk-firstcase"], root)
+    command = ["sh", "scripts/qemu.sh", "-global", "virtio-mmio.force-legacy=true",
+               "-drive", f"file={image},if=none,format=raw,id=x0,readonly=on",
+               "-device", "virtio-blk-device,drive=x0"]
+    env = dict(os.environ, SBI=str(firmware))
+    result = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=20)
+    log = work / "stack-probe.log"
+    log.write_bytes(result.stdout)
+    text = result.stdout.decode("utf-8", errors="replace").replace("\r", "")
+    required = ["STACK PROBE PASS\n", "[firstcase] user exited code=0\n",
+                "#### OS COMP TEST GROUP END basic-musl ####\n",
+                "[ch5] init exited code=0\n"]
+    if result.returncode != 0 or any(text.count(marker) != 1 for marker in required):
+        raise RuntimeError(f"stack probe failed (QEMU={result.returncode}); inspect {log}")
+    diagnostics = text.replace("[disk] missing path rejected: NotFound", "")
+    if any(bad in diagnostics.lower() for bad in ["panic", "rejected", "failed:"]):
+        raise RuntimeError(f"stack probe emitted a failure diagnostic; inspect {log}")
+    print(f"PASS: synthetic U-mode argc/argv/stack + write/exit probe; log: {log}")
+    print("This is not an official testcase result. Default profile: make build")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        raise SystemExit(1)

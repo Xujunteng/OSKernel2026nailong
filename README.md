@@ -7,7 +7,7 @@
 | RV64 | ch5的Sv39、trap、内嵌用户ELF、fork/exec/wait/exit；默认执行原版forkexec→hello_world→wait→正常关机 |
 | LA64 | 原有单核串口/自检/早期异常/关机探路；**尚未移植ch5用户态与内存管理** |
 
-没有EXT4/比赛盘加载或官方测例成绩。教学程序是上游复用，不算本队新写的比赛适配或B/C已完成任务。
+B分支新增可选的真实磁盘首题：C只读VirtIO/EXT4接入ch5，加载pre-20250615盘内 /musl/basic/write，执行write/exit并关机；见[B首题与限制](docs/b-first-case.md)。这是历史镜像本地验证，尚无2026官方平台成绩。教学程序仍是上游复用。
 
 赛事为2026中西部与华南区域赛；内核实现入口为[26OS_ZXHNK](https://os.xtnl.org.cn/#/index?TYPE=26OS_ZXHNK)。原26OS_ZXHNF是功能挑战。规则已确认/历史参考/待确认见[调研](docs/research.md)；GitHub协作不替代赛事GitLab接入。
 
@@ -16,7 +16,7 @@
 ```bash
 git clone https://github.com/Xujunteng/OSKernel2026nailong.git
 cd OSKernel2026nailong
-git switch feat/a-ch5-baseline
+git switch feat/b-week1-user-programs
 rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --target riscv64gc-unknown-none-elf,loongarch64-unknown-none
 python3 scripts/setup_ubuntu.py
 make all
@@ -47,6 +47,8 @@ pid 1: got child info:: pid 2, exit code: 0
 | `make build` / `make build-la` | 分别构建RV ch5 / LA探路，保留单架构入口 |
 | `make run` / `make run-la` | 默认RV自动forkexec后关机；LA自检关机 |
 | `make smoke` / `make smoke-la` | 真实运行、15秒超时、架构/顺序/PANIC/退出码核对；RV还要求用户执行/等待/退出 |
+| `make smoke-b` | B的两次write、串行子进程和退出码0/7回归 |
+| `make smoke-firstcase SD_IMAGE=/absolute/path/sdcard-rv.img` | 核对固定历史镜像SHA，真实读盘/装载/运行首题；显式SBI路径见B文档 |
 | `make smoke-ch5-tests` | 运行上游完整usertests（11项正常+1项预期失败），不是官方赛题 |
 | `make run CH5_INIT_APP=initproc` | 原版initproc+交互shell，手动输入程序名；手动停止QEMU |
 | `make test` / `make check` | 回归；check另含格式、两架构Clippy和真实冒烟 |
@@ -69,6 +71,7 @@ pid 1: got child info:: pid 2, exit code: 0
 - scripts/、tests/：宿主构建监督与真实回归；tools/：环境包锁、固定上游和原始文件哈希。
 - [THIRD_PARTY](THIRD_PARTY.md)、[LICENSE](LICENSE)：来源、修改与许可。
 - [项目约定](docs/project-contract.md)、[AGENTS](AGENTS.md)：后续开发必须持续遵循的基线/分工/验收边界。
+- [B在Windows上复跑](docs/b-windows.md)、[B用户实验](docs/b-user-programs.md)、[首题设计与两周交接](docs/b-first-case.md)。
 - [AI使用说明](docs/ai-usage.md)：本次工具、输入和实际修改范围。
 
 A继续负责平台/构建，B负责首题需求和比赛程序/syscall适配，C负责比赛盘/文件；本次导入教学能力不重新分工。个人分支→PR→队友review→合并；不直接push共享分支、自批、自合并或猜测reviewer。

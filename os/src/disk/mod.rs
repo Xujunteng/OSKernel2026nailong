@@ -1,0 +1,126 @@
+//! Team B/C bridge to C's read-only EXT4 reader on the ch5 RV kernel.
+//!
+//! Only call this API on the single boot hart, after paging initialization and
+//! before scheduling/timer interrupts. The driver owns static DMA buffers in
+//! identity-mapped RAM, and the board maps all eight VirtIO MMIO windows.
+//! Reads use the 64 KiB boot stack; this is not a syscall/VFS implementation.
+
+mod ext4;
+mod virtio_blk;
+
+use crate::sync::UPSafeCell;
+use lazy_static::lazy_static;
+use virtio_blk::BlockDevice;
+
+/// Errors preserve transport/filesystem failures for loader diagnostics.
+#[derive(Debug)]
+pub enum Error {
+    NotInitialized,
+    AlreadyInitialized,
+    Device(virtio_blk::Error),
+    Filesystem(ext4::Error),
+    SampleLength { actual: usize },
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotInitialized => write!(f, "disk not initialized"),
+            Self::AlreadyInitialized => write!(f, "disk already initialized"),
+            Self::Device(error) => write!(f, "block device: {:?}", error),
+            Self::Filesystem(error) => write!(f, "EXT4: {:?}", error),
+            Self::SampleLength { actual } => write!(f, "sample size {}, expected 154", actual),
+        }
+    }
+}
+
+lazy_static! {
+    // SAFETY: callers are restricted to boot on the single hart, before the
+    // scheduler and timer are enabled; no interrupt handler accesses DISK.
+    static ref DISK: UPSafeCell<Option<BlockDevice>> = unsafe { UPSafeCell::new(None) };
+}
+
+/// Discover one read-only legacy MMIO disk, once per boot.
+pub fn init() -> Result<(), Error> {
+    let mut storage = DISK.exclusive_access();
+    if storage.is_some() {
+        return Err(Error::AlreadyInitialized);
+    }
+    *storage = Some(BlockDevice::discover().map_err(Error::Device)?);
+    Ok(())
+}
+
+impl ext4::ReadAt for BlockDevice {
+    fn size_bytes(&self) -> u64 {
+        self.capacity().saturating_mul(512)
+    }
+
+    fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<(), ext4::Error> {
+        if offset
+            .checked_add(output.len() as u64)
+            .is_none_or(|end| end > self.size_bytes())
+        {
+            return Err(ext4::Error::Io);
+        }
+        let mut sector = [0; 512];
+        let mut done = 0;
+        while done < output.len() {
+            let position = offset + done as u64;
+            self.read_sector(position / 512, &mut sector)
+                .map_err(|_| ext4::Error::Io)?;
+            let start = (position % 512) as usize;
+            let count = core::cmp::min(512 - start, output.len() - done);
+            output[done..done + count].copy_from_slice(&sector[start..start + count]);
+            done += count;
+        }
+        Ok(())
+    }
+}
+
+/// Fill caller-owned bytes with an entire regular file; return the valid length.
+/// A too-small buffer is an explicit Filesystem(BufferTooSmall), never a short
+/// success. A failed read may have partially written output: callers must ignore
+/// all of its contents unless this function succeeds.
+pub fn read_file(path: &str, output: &mut [u8]) -> Result<usize, Error> {
+    let mut storage = DISK.exclusive_access();
+    let disk = storage.as_mut().ok_or(Error::NotInitialized)?;
+    let mut filesystem = ext4::Ext4::open(disk).map_err(Error::Filesystem)?;
+    let (inode, length) = filesystem
+        .read_file(path, output)
+        .map_err(Error::Filesystem)?;
+    crate::println!(
+        "[disk] read_file path={} inode={} len={}",
+        path,
+        inode,
+        length
+    );
+    Ok(length)
+}
+
+/// Export C's actual sample bytes for the independent host SHA-256 check.
+/// No expected script content is supplied to or substituted by the guest.
+pub fn validate_sample() -> Result<(), Error> {
+    let mut bytes = [0; 4096];
+    let length = read_file("/musl/basic_testcode.sh", &mut bytes)?;
+    if length != 154 {
+        return Err(Error::SampleLength { actual: length });
+    }
+    crate::println!("[disk] file begin len={}", length);
+    for (index, chunk) in bytes[..length].chunks(32).enumerate() {
+        crate::print!("[disk] file hex offset={:08x} ", index * 32);
+        for byte in chunk {
+            crate::print!("{:02x}", byte);
+        }
+        crate::println!("");
+    }
+    crate::println!("[disk] file end");
+    match read_file("/musl/__nailong_missing_file__", &mut bytes) {
+        Err(Error::Filesystem(ext4::Error::NotFound)) => {
+            crate::println!("[disk] missing path rejected: NotFound");
+        }
+        Err(error) => return Err(error),
+        Ok(_) => return Err(Error::Filesystem(ext4::Error::CorruptMetadata)),
+    }
+    crate::println!("[disk] sample export complete");
+    Ok(())
+}

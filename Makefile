@@ -13,10 +13,10 @@ LA_LOG ?= build/boot-la.log
 GDB ?= gdb-multiarch
 CH5_ENV = CH5_INIT_APP="$(CH5_INIT_APP)" CH5_APP_DIR="$(TARGET_DIR)/$(TARGET)/release"
 
-.PHONY: all apps build build-la run run-la smoke smoke-la smoke-ch5-tests smoke-b check test fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
+.PHONY: all apps build build-la run run-la smoke smoke-la smoke-ch5-tests smoke-b smoke-firstcase check test test-elf fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
 # These workflows replace the RV image or change its user profile. Keep mixed
 # goals sequential within one invocation; plain make -j all remains parallel.
-ifneq ($(filter smoke-ch5-tests smoke-b validate demo,$(MAKECMDGOALS)),)
+ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase validate demo,$(MAKECMDGOALS)),)
 .NOTPARALLEL:
 endif
 all: build build-la
@@ -45,16 +45,24 @@ smoke-ch5-tests:
 	$(MAKE) smoke CH5_INIT_APP=usertests SMOKE_PROFILE=ch5-usertests LOG=build/ch5-usertests.log FEATURES=
 smoke-b:
 	$(MAKE) smoke CH5_INIT_APP=b_user_tests SMOKE_PROFILE=b-user LOG=build/b-user.log FEATURES=
-test:
+smoke-firstcase:
+	@test -n "$(SD_IMAGE)" || (echo 'Set SD_IMAGE to the pre-20250615 sdcard-rv.img path' >&2; exit 1)
+	$(MAKE) build FEATURES=disk-firstcase CH5_INIT_APP=forkexec
+	python3 scripts/firstcase.py --image "$(SD_IMAGE)" --timeout 30
+test-elf:
+	mkdir -p build
+	rustc --edition=2024 --test os/src/mm/linux_elf.rs -o build/linux-elf-tests
+	build/linux-elf-tests
+test: test-elf
 	python3 -m unittest discover -s tests -v
 fmt:
 	cargo fmt --all -- --check
 	cargo fmt --manifest-path os/Cargo.toml --all -- --check
 	cargo fmt --manifest-path user/Cargo.toml --all -- --check
 lint: apps
-	cd os && $(CH5_ENV) $(CARGO) clippy --target $(TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline -- -D warnings
+	cd os && $(CH5_ENV) $(CARGO) clippy --target $(TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline $(if $(FEATURES),--features $(FEATURES)) -- -D warnings
 lint-la:
-	$(CARGO) clippy --target $(LA_TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline -- -D warnings
+	$(CARGO) clippy --target $(LA_TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline $(if $(FEATURES),--features $(FEATURES)) -- -D warnings
 check: fmt lint lint-la test smoke smoke-la
 validate:
 	python3 scripts/validate.py

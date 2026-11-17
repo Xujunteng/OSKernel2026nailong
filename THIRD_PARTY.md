@@ -34,3 +34,11 @@ SBI/ISA事实依据[RISC-V SBI规范](https://github.com/riscv-non-isa/riscv-sbi
 ## 工程与工具
 
 团队新增Make/Python/测试/文档采用GPL-3.0-only；AGENTS与project-contract记录用户选择和分工。QEMU/OpenSBI/GDB来自Ubuntu官方包，只用于环境，不把其二进制入Git。Docker使用Canonical官方Ubuntu镜像摘要；视频只回放实际捕获输出，字体/FFmpeg/Pillow不打包。私人对话全文、构建缓存、ELF、镜像、日志和视频均不入Git。
+
+## B 的用户实验及 C 读盘桥接（2026-11-17）
+
+- B新增hello_b/exit_b/b_user_tests、日志监督与初始栈/受限ELF解析属于本队适配，GPL-3.0-only；原ch5进程/trap/syscall仍属上游复用。
+- os/src/disk/ext4.rs、virtio_blk.rs复用本队C分支881fa4f5b7d1fdeb55b04516b2e002cdc16c8f4b，保留模块来源。只增加ch5路径说明、单次DMA所有权Send说明等集成适配；不更换文件系统实现或称B重新实现。
+- os/src/disk/mod.rs与board映射为ch5桥接；memory_set/task/main增加可选磁盘首题入口和检查。默认教学路径不替换，LA无用户态移植。
+- scripts/firstcase.py的串口hex解码改自同一C提交scripts/disk_smoke.py；先核原盘SHA，再验证guest实际读取字节与执行过程。
+- 历史官方镜像仅作为本地输入，原始ELF未修改且不提交二进制；地址/哈希见tools/firstcase-fixture.json。自建栈探针源码在tests/fixtures/firstcase_stack.rs，明确不是官方程序或成绩。

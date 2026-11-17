@@ -69,6 +69,13 @@ pub fn exit_current_and_run_next(exit_code: i32) {
 
     let pid = task.getpid();
     if pid == IDLE_PID {
+        #[cfg(feature = "disk-firstcase")]
+        {
+            println!("[firstcase] user exited code={}", exit_code);
+            if exit_code == 0 {
+                println!("#### OS COMP TEST GROUP END basic-musl ####");
+            }
+        }
         println!("[ch5] init exited code={}", exit_code);
         println!(
             "[kernel] Idle process exit with exit_code {} ...",
@@ -123,4 +130,15 @@ lazy_static! {
 ///Add init process to the manager
 pub fn add_initproc() {
     add_task(INITPROC.clone());
+}
+
+/// Queue the static disk ELF as PID 1 without instantiating the teaching init.
+#[cfg(feature = "disk-firstcase")]
+pub(crate) fn add_firstcase(data: &[u8], argv0: &str) -> Result<(), &'static str> {
+    let task = TaskControlBlock::new_linux_static(data, argv0)?;
+    if task.getpid() != IDLE_PID {
+        return Err("disk first case must be PID 1");
+    }
+    add_task(Arc::new(task));
+    Ok(())
 }

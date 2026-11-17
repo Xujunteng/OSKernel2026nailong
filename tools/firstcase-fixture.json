@@ -1,0 +1,25 @@
+{
+  "purpose": "Historical fixture agreed with member C; not a 2026 platform result",
+  "release": "https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615",
+  "asset": "https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-rv.img.xz",
+  "compressed_bytes": 284247048,
+  "compressed_sha256": "2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087",
+  "image_bytes": 4294967296,
+  "image_sha256": "95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8",
+  "sample": {
+    "path": "/musl/basic_testcode.sh",
+    "bytes": 154,
+    "sha256": "640d684a236f2c72c5ff26bbe0a3872a508e98fb28faaa8e462edbc2813619f7"
+  },
+  "program": {
+    "path": "/musl/basic/write",
+    "bytes": 57152,
+    "sha256": "aa0a6577d698fe1e3fa361f19d5f4abf0e944cb639e3cda3f4da380352883fb9",
+    "elf": "ELF64 little-endian RV64 ET_DYN, entry 0x1000",
+    "interp": "/lib/ld-linux-riscv64-lp64d.so.1",
+    "load": "offset=0 vaddr=0 filesz=memsz=0x2128 flags=RWE align=0x1000",
+    "dependencies": [],
+    "relocations": [],
+    "dynamic_symbols": "null and local section .text only"
+  }
+}
