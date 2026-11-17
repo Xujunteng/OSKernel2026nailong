@@ -7,8 +7,10 @@ LOG ?= build/boot.log
 GDB ?= gdb-multiarch
 LA_TARGET := loongarch64-unknown-none
 LA_LOG ?= build/boot-la.log
+DISK_IMAGE ?= $(HOME)/images/pre-20250615/sdcard-rv.img
+DISK_LOG ?= build/disk-readonly
 
-.PHONY: all build run clean debug gdb smoke test check env fmt lint build-la run-la smoke-la debug-la gdb-la lint-la
+.PHONY: all build run clean debug gdb smoke test check env fmt lint build-la run-la smoke-la debug-la gdb-la lint-la smoke-disk-sector smoke-disk
 all: build
 
 # Always let Cargo check its inputs; never trust a stale kernel-rv timestamp.
@@ -21,6 +23,14 @@ run: build
 
 smoke: build
 	python3 scripts/smoke.py --arch riscv64 --timeout $(TIMEOUT) --log $(LOG) -- sh scripts/qemu.sh
+
+smoke-disk-sector: FEATURES := disk-sector
+smoke-disk-sector: build
+	python3 scripts/disk_smoke.py --sector-only --image "$(DISK_IMAGE)" --output "$(DISK_LOG)-sector" --timeout $(TIMEOUT)
+
+smoke-disk: FEATURES := disk-readonly
+smoke-disk: build
+	python3 scripts/disk_smoke.py --image "$(DISK_IMAGE)" --output "$(DISK_LOG)" --timeout $(TIMEOUT)
 
 # Optional first-week probe; unified dual-architecture all is a week-two task.
 build-la:

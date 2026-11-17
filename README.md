@@ -1,7 +1,9 @@
 # OSKernel2026nailong
 
 第一周 A 的 Rust/rCore 启动基线：RISC-V64 主线，加上 LoongArch64 可选启动探路；均为单 hart、QEMU virt、串口输出后关机。
-目前没有用户态、syscall、页表、调度器或文件系统，尚未运行比赛测试，也不代表已经满足全部赛事要求。
+目前没有用户态、syscall、页表或调度器，尚未运行比赛测试，也不代表已经满足全部赛事要求。
+
+C 分支新增 RISC-V 只读 VirtIO/EXT4 样本验证：`make smoke-disk-sector` 逐字节核对扇区，`make smoke-disk` 从串口还原 `/musl/basic_testcode.sh` 并核对 154 字节及 SHA-256。默认 `make smoke` 保留无盘入口。支持范围、复跑与日志见 [只读读盘验证](docs/rv-readonly.md)。
 
 赛事为 **2026 中西部与华南区域赛**。原链接 `26OS_ZXHNF` 是功能挑战；与当前内核路线对应的入口是 [26OS_ZXHNK](https://os.xtnl.org.cn/#/index?TYPE=26OS_ZXHNK)。规则、历史参考和待确认事项见 [调研记录](docs/research.md)。GitHub 用于团队协作，正式赛事要求的 GitLab 提交需另行接入。
 

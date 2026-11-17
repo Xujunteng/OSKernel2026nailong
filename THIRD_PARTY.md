@@ -15,6 +15,8 @@
 
 新写的 Makefile、Python/启动脚本、测试与文档同样采用 GPL-3.0-only。Cargo.lock 只有本工程，无第三方 Rust crate。SBI ABI 依据 [RISC-V SBI 原始规范](https://github.com/riscv-non-isa/riscv-sbi-doc)，不是复制其实现。
 
+2026-11-17 C 分支新增 `kernel/src/virtio_blk.rs`、`ext4.rs`、`disk_validation.rs` 和对应宿主验收/测试，均依据 OASIS VirtIO 1.2 与 Linux EXT4 格式文档独立实现，未复制其他驱动或文件系统源码，未增加第三方 crate。资料链接、支持范围与实际验收见 [只读读盘验证](docs/rv-readonly.md)。
+
 QEMU、OpenSBI、GDB 和系统动态库来自 Ubuntu 官方软件源，仅用于开发环境；它们的二进制和许可证包未复制入 Git。下载包的固定版本与 SHA-256 在 tools/ubuntu-packages.lock，`.tools/` 完全忽略。
 
 UMI 和 Maturin 只做工程/设计阅读，未复制代码、依赖库、镜像或固件，阅读范围见 docs/research.md。以后导入任何第三方模块，应同时更新本表、源文件头与设计文档，说明基础版本、许可证、实际修改及其作用。

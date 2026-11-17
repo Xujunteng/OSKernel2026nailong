@@ -1,0 +1,248 @@
+//! Read-only, synchronous VirtIO MMIO v1 block transport for QEMU virt.
+//! ABI: OASIS VirtIO 1.2, sections 2.7, 4.2.4 and 5.2. No imported driver.
+//! Single hart, bare addressing and coherent QEMU RAM; no allocator or IRQs.
+use core::arch::asm;
+use core::ptr::{addr_of_mut, read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+pub const SECTOR_SIZE: usize = 512;
+const QUEUE_SIZE: u16 = 8;
+const AVAIL: usize = 16 * QUEUE_SIZE as usize;
+const USED: usize = 4096;
+const READ_ONLY: u32 = 1 << 5;
+static TAKEN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug)]
+pub enum Error {
+    NotFound,
+    AlreadyInitialized,
+    UnsupportedVersion,
+    DiskNotReadOnly,
+    BadQueue,
+    OutOfRange,
+    Timeout,
+    BadCompletion,
+    Io,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Descriptor {
+    address: u64,
+    length: u32,
+    flags: u16,
+    next: u16,
+}
+
+#[repr(C)]
+struct Request {
+    kind: u32,
+    reserved: u32,
+    sector: u64,
+}
+
+#[repr(C, align(4096))]
+struct Dma {
+    queue: [u8; 8192],
+    request: Request,
+    data: [u8; SECTOR_SIZE],
+    status: u8,
+}
+
+static mut DMA: Dma = Dma {
+    queue: [0; 8192],
+    request: Request {
+        kind: 0,
+        reserved: 0,
+        sector: 0,
+    },
+    data: [0; SECTOR_SIZE],
+    status: 0xff,
+};
+
+pub struct BlockDevice {
+    base: usize,
+    dma: *mut Dma,
+    capacity: u64,
+    completed: u16,
+    failed: bool,
+}
+
+fn barrier() {
+    // Orders normal DMA memory and MMIO, also serving as a compiler barrier.
+    unsafe { asm!("fence iorw, iorw", options(nostack)) };
+}
+
+fn ticks() -> u64 {
+    let value: u64;
+    // QEMU virt's timebase is 10 MHz, independent of instruction throughput.
+    unsafe { asm!("rdtime {}", out(reg) value, options(nomem, nostack)) };
+    value
+}
+
+impl BlockDevice {
+    fn reg(&self, offset: usize) -> u32 {
+        // SAFETY: discovery restricts base to QEMU virt's mapped MMIO slots.
+        unsafe { read_volatile((self.base + offset) as *const u32) }
+    }
+
+    fn set_reg(&self, offset: usize, value: u32) {
+        // SAFETY: register offsets come from the legacy VirtIO MMIO ABI.
+        unsafe { write_volatile((self.base + offset) as *mut u32, value) };
+    }
+
+    pub fn discover() -> Result<Self, Error> {
+        if TAKEN.swap(true, Ordering::AcqRel) {
+            return Err(Error::AlreadyInitialized);
+        }
+        let base = (1..=8)
+            .map(|slot| 0x1000_0000 + slot * 0x1000)
+            .find(|base| {
+                // SAFETY: these eight QEMU virt MMIO windows always exist.
+                unsafe {
+                    read_volatile(*base as *const u32) == 0x7472_6976
+                        && read_volatile((*base + 8) as *const u32) == 2
+                }
+            })
+            .ok_or(Error::NotFound)?;
+        let mut disk = Self {
+            base,
+            dma: addr_of_mut!(DMA),
+            capacity: 0,
+            completed: 0,
+            failed: false,
+        };
+        if disk.reg(4) != 1 {
+            return Err(Error::UnsupportedVersion);
+        }
+        disk.set_reg(0x70, 0);
+        barrier();
+        if disk.reg(0x70) != 0 {
+            return Err(Error::BadQueue);
+        }
+        disk.set_reg(0x70, 1); // ACKNOWLEDGE
+        disk.set_reg(0x70, 3); // DRIVER
+        disk.set_reg(0x14, 0);
+        let offered = disk.reg(0x10);
+        if offered & READ_ONLY == 0 {
+            disk.set_reg(0x70, 0x83);
+            return Err(Error::DiskNotReadOnly);
+        }
+        disk.set_reg(0x24, 0);
+        disk.set_reg(0x20, READ_ONLY); // No indirect/event_idx/ring features.
+        disk.set_reg(0x28, 4096);
+        disk.set_reg(0x30, 0);
+        if disk.reg(0x34) < u32::from(QUEUE_SIZE) || disk.reg(0x40) != 0 {
+            return Err(Error::BadQueue);
+        }
+        // SAFETY: TAKEN grants exclusive access to this static DMA allocation.
+        // The linker places it in bare, identity-addressed RAM for its lifetime.
+        unsafe { write_volatile(addr_of_mut!((*disk.dma).queue), [0; 8192]) };
+        disk.set_reg(0x38, u32::from(QUEUE_SIZE));
+        disk.set_reg(0x3c, 4096);
+        barrier();
+        disk.set_reg(0x40, (disk.dma as usize >> 12) as u32);
+        disk.capacity = u64::from(disk.reg(0x100)) | (u64::from(disk.reg(0x104)) << 32);
+        disk.set_reg(0x70, 7); // DRIVER_OK; legacy MMIO has no FEATURES_OK step.
+        crate::println!(
+            "[disk] virtio-blk mmio={:#x} version=1 readonly=true sectors={}",
+            base,
+            disk.capacity
+        );
+        Ok(disk)
+    }
+
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    pub fn read_sector(
+        &mut self,
+        sector: u64,
+        output: &mut [u8; SECTOR_SIZE],
+    ) -> Result<(), Error> {
+        if sector >= self.capacity {
+            return Err(Error::OutOfRange);
+        }
+        if self.failed {
+            return Err(Error::Io);
+        }
+        // SAFETY: &mut self serializes the one outstanding request. All DMA
+        // pointers belong to our static allocation and remain live on timeout.
+        unsafe {
+            let memory = self.dma;
+            let queue = addr_of_mut!((*memory).queue).cast::<u8>();
+            write_volatile(
+                addr_of_mut!((*memory).request),
+                Request {
+                    kind: 0,
+                    reserved: 0,
+                    sector,
+                },
+            );
+            write_volatile(addr_of_mut!((*memory).status), 0xff);
+            let descriptors = [
+                Descriptor {
+                    address: addr_of_mut!((*memory).request) as u64,
+                    length: 16,
+                    flags: 1,
+                    next: 1,
+                },
+                Descriptor {
+                    address: addr_of_mut!((*memory).data) as u64,
+                    length: SECTOR_SIZE as u32,
+                    flags: 3,
+                    next: 2,
+                },
+                Descriptor {
+                    address: addr_of_mut!((*memory).status) as u64,
+                    length: 1,
+                    flags: 2,
+                    next: 0,
+                },
+            ];
+            for (index, descriptor) in descriptors.into_iter().enumerate() {
+                write_volatile(queue.cast::<Descriptor>().add(index), descriptor);
+            }
+            write_volatile(
+                queue
+                    .add(AVAIL + 4 + usize::from(self.completed % QUEUE_SIZE) * 2)
+                    .cast::<u16>(),
+                0,
+            );
+            barrier();
+            let next = self.completed.wrapping_add(1);
+            write_volatile(queue.add(AVAIL + 2).cast::<u16>(), next);
+            barrier();
+            self.set_reg(0x50, 0);
+            let start = ticks();
+            while read_volatile(queue.add(USED + 2).cast::<u16>()) == self.completed {
+                if ticks().wrapping_sub(start) > 50_000_000 {
+                    self.failed = true;
+                    self.set_reg(0x70, self.reg(0x70) | 0x80);
+                    return Err(Error::Timeout);
+                }
+                core::hint::spin_loop();
+            }
+            barrier();
+            let used = USED + 4 + usize::from(self.completed % QUEUE_SIZE) * 8;
+            let id = read_volatile(queue.add(used).cast::<u32>());
+            let used_index = read_volatile(queue.add(USED + 2).cast::<u16>());
+            // The legacy VirtIO block ABI does not guarantee used.length.
+            if id != 0 || used_index != next {
+                self.failed = true;
+                return Err(Error::BadCompletion);
+            }
+            self.completed = next;
+            let status = read_volatile(addr_of_mut!((*memory).status));
+            self.set_reg(0x64, self.reg(0x60));
+            if status != 0 {
+                return Err(Error::Io);
+            }
+            for (i, byte) in output.iter_mut().enumerate() {
+                *byte = read_volatile(addr_of_mut!((*memory).data).cast::<u8>().add(i));
+            }
+        }
+        Ok(())
+    }
+}

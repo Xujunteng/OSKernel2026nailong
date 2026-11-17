@@ -11,6 +11,15 @@ use core::panic::PanicInfo;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 
 mod console;
+#[cfg(all(feature = "disk-sector", target_arch = "riscv64"))]
+mod disk_validation;
+#[cfg(all(feature = "disk-readonly", target_arch = "riscv64"))]
+mod ext4;
+#[cfg(all(feature = "disk-sector", target_arch = "riscv64"))]
+mod virtio_blk;
+
+#[cfg(all(feature = "disk-sector", not(target_arch = "riscv64")))]
+compile_error!("disk validation currently supports RISC-V QEMU virt only");
 #[cfg(target_arch = "loongarch64")]
 #[path = "loongarch64.rs"]
 mod platform;
@@ -71,6 +80,8 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
     #[cfg(not(feature = "boot-panic"))]
     {
         println!("[boot] ready");
+        #[cfg(all(feature = "disk-sector", target_arch = "riscv64"))]
+        disk_validation::run();
         #[cfg(feature = "boot-hang")]
         loop {
             core::hint::spin_loop();
