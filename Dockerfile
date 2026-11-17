@@ -19,6 +19,8 @@ WORKDIR /work
 # ch5 host procedural macros require a C linker, unlike the old boot-only crate.
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
+# QEMU's bundled default is OpenSBI 1.3; use the explicitly pinned 1.7 package.
+ENV SBI=/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin
 COPY . .
 ARG SOURCE_REV=unknown
 LABEL org.opencontainers.image.revision=${SOURCE_REV}
