@@ -1,0 +1,10 @@
+/target/
+/build/
+/kernel-rv
+/kernel-la
+/.tools/
+/.superpowers/
+__pycache__/
+*.pyc
+*.img
+*.img.*
