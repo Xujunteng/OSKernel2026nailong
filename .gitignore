@@ -2,9 +2,13 @@
 /build/
 /kernel-rv
 /kernel-la
-/.tools/
+/.tools
 /.superpowers/
 __pycache__/
 *.pyc
 *.img
 *.img.*
+
+/os/target/
+/user/target/
+/os/src/link_app.S

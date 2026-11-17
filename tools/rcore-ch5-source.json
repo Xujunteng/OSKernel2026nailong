@@ -1,0 +1,267 @@
+{
+  "repository": "https://github.com/rcore-os/rCore-Tutorial-v3",
+  "branch": "ch5",
+  "commit": "a55bd5598a19cd5878af9bd8211540cff48dd4d1",
+  "files": [
+    {
+      "path": "os/.cargo/config.toml",
+      "upstream_sha256": "8ece30c5a2694711794df4ece819acbeb05a18de31a9b6082bc1b0f720d5662f"
+    },
+    {
+      "path": "os/Cargo.toml",
+      "upstream_sha256": "14f84a3898bd614709029b3be0c0a2cc9acd3cb4725ddc0f77283d530d432d66"
+    },
+    {
+      "path": "os/Makefile",
+      "upstream_sha256": "459b8e831e333e47f98d62a509a53d176a0a24da7e0d2a980b9ac6eab670bcaa"
+    },
+    {
+      "path": "os/build.rs",
+      "upstream_sha256": "ed55f7f6c3de79f47533bd5d0e6e39aa4ca06a3e1f993c8c51184ee2bf257a83"
+    },
+    {
+      "path": "os/scripts/qemu-ver-check.sh",
+      "upstream_sha256": "00bd5334aaab0cbb0d74302a0c7017d2c812ce30f166ad7bab85eca7fc68897e"
+    },
+    {
+      "path": "os/src/boards/qemu.rs",
+      "upstream_sha256": "91adfca24f550a97476cdedf6f54cb748aca66f3fd2b5bb9c72972a8550b8392"
+    },
+    {
+      "path": "os/src/config.rs",
+      "upstream_sha256": "2228b7151b649b209bbadab98cad36782edfd740a6f3e681e27d70f8384dcd84"
+    },
+    {
+      "path": "os/src/console.rs",
+      "upstream_sha256": "c177391488d8f74ab593f61b14a3b754692217795826ec5be508681b6230f6a2"
+    },
+    {
+      "path": "os/src/device_tree.rs",
+      "upstream_sha256": "e0c19d2065c597f6c170c8d56d911a7ceff164222984bdc0d81e604f27176d52"
+    },
+    {
+      "path": "os/src/entry.asm",
+      "upstream_sha256": "c86e167613520c3f050d56d206048c1933697810260bc9403d3d40a104b409b5"
+    },
+    {
+      "path": "os/src/lang_items.rs",
+      "upstream_sha256": "374fb59b199dda450a2afcb0185e9d0e144db86ac7d4ef72ece97683c8a43422"
+    },
+    {
+      "path": "os/src/linker-qemu.ld",
+      "upstream_sha256": "64c7f4ce1e0708fb374e575dfc440bdae94daa73135eec417b8321f02ea766ce"
+    },
+    {
+      "path": "os/src/loader.rs",
+      "upstream_sha256": "60183bdf3e34d6f4925b5a322e17b3fbbf949464d020dc4d5489f654b823dded"
+    },
+    {
+      "path": "os/src/logging.rs",
+      "upstream_sha256": "acf934ee0765cbed8399266a5ff538a309f04d9836f08a5ca504acd0ced8ee93"
+    },
+    {
+      "path": "os/src/main.rs",
+      "upstream_sha256": "89d29a075cb744c7061b4c9e951972b901878fc7119f13b23e093f388321d6c7"
+    },
+    {
+      "path": "os/src/mm/address.rs",
+      "upstream_sha256": "e756adddfa2ef098c95cd44cd4fadad838cfd9907e953f2817b6fd9f9f4df434"
+    },
+    {
+      "path": "os/src/mm/frame_allocator.rs",
+      "upstream_sha256": "b77e7d7c7f39efd145fc0784c92ce2b5fb71a4acef040982864369d1c974bf1c"
+    },
+    {
+      "path": "os/src/mm/heap_allocator.rs",
+      "upstream_sha256": "e52acd9712a396c450e46c75199316a48669aff14a2c9256bd8255a0795065f9"
+    },
+    {
+      "path": "os/src/mm/memory_set.rs",
+      "upstream_sha256": "fc2a1c70a774f8600f32aed0065ab31fb61ab5ac75520752d11a0833e24a7587"
+    },
+    {
+      "path": "os/src/mm/mod.rs",
+      "upstream_sha256": "a0501e1be42a2b201142887b0fb00118ffa649853dc32a8222d6b975ba13063b"
+    },
+    {
+      "path": "os/src/mm/page_table.rs",
+      "upstream_sha256": "f0c1a56897e64d38e16ae998423a0de9b09cd5260a2a3d60658f318dbb821796"
+    },
+    {
+      "path": "os/src/sbi.rs",
+      "upstream_sha256": "75ef54779b592c0d311b3d89b6bb8e389879b30a3de0b83827930a54f77244af"
+    },
+    {
+      "path": "os/src/sync/mod.rs",
+      "upstream_sha256": "cb8d5712fb066cdfaf450056ce29f2e292fb4148dc1307750038f51a970dcc4a"
+    },
+    {
+      "path": "os/src/sync/up.rs",
+      "upstream_sha256": "dbfb80c5f2b098015edf087ce0a34b60d7337e454243327318a967fe4b74b5b3"
+    },
+    {
+      "path": "os/src/syscall/fs.rs",
+      "upstream_sha256": "a6c17762ee2be83afc159f038cf16ca5246df483304886c1aed76a80bb84b6a7"
+    },
+    {
+      "path": "os/src/syscall/mod.rs",
+      "upstream_sha256": "75b92e8c315c2512cb9cb414615969d3ef09f8c6b887d3a9c628e65154f69642"
+    },
+    {
+      "path": "os/src/syscall/process.rs",
+      "upstream_sha256": "6d2d2aa68442197f4b49a49edf31f65c2bbbff6b5d762207c3c3a94ecc4152f3"
+    },
+    {
+      "path": "os/src/task/context.rs",
+      "upstream_sha256": "581b89e09bc9acdeb3c6ab9a6f8c0b55b42dd3a18e8cd54319b473f53bbcf4f8"
+    },
+    {
+      "path": "os/src/task/manager.rs",
+      "upstream_sha256": "e0309384243c13be1492042c3b13603b43b7c14ae1aa77b9bf5cc21544c1d6eb"
+    },
+    {
+      "path": "os/src/task/mod.rs",
+      "upstream_sha256": "00392e89cd4b1acb14a35a6c6f17d0f577923e823d296dea83714cfcd86da845"
+    },
+    {
+      "path": "os/src/task/pid.rs",
+      "upstream_sha256": "4c3a0d017bd349a1102bcd8c817fc6aa4eb3c0c70d51d948fc38ce0b5107ef96"
+    },
+    {
+      "path": "os/src/task/processor.rs",
+      "upstream_sha256": "569b61113502a4c9eab665f2f90dbc63bfa7c996e0bf39d87666a8b8b0d2ca57"
+    },
+    {
+      "path": "os/src/task/switch.S",
+      "upstream_sha256": "ac00015ead278c6253625161a285a930b521b96f46d3a9533e9b84527ca9c4d3"
+    },
+    {
+      "path": "os/src/task/switch.rs",
+      "upstream_sha256": "682d40049ba1f13f7d19ee9913a5b36797370708e93fd3166ce449999487f75e"
+    },
+    {
+      "path": "os/src/task/task.rs",
+      "upstream_sha256": "a0f6d58b6698a8651b87508039b6fe54ca7302695b8a899f7bc811fd6853e75d"
+    },
+    {
+      "path": "os/src/timer.rs",
+      "upstream_sha256": "518246041150f4a62d5a2e8bc0f38b9af63d0dc04773fb5f6351904108a620f8"
+    },
+    {
+      "path": "os/src/trap/context.rs",
+      "upstream_sha256": "9e66759192ed13c7f3c7b32ccf6bdea66ac9fc82ae6959ea73c81fc0c2225c29"
+    },
+    {
+      "path": "os/src/trap/mod.rs",
+      "upstream_sha256": "42e2718d4174f6128c175efda33d7324367a87610a7939d7b2ad09e02296a50b"
+    },
+    {
+      "path": "os/src/trap/trap.S",
+      "upstream_sha256": "52fd02ed8e449cc4f9c68ce66ba17b4f604f568a4fa68f2ca692fe7abce14f90"
+    },
+    {
+      "path": "user/.cargo/config.toml",
+      "upstream_sha256": "15dc682caa0290cfccb1f8eed343c4a449c0e6c903984c64cd4a37da3216851a"
+    },
+    {
+      "path": "user/.gitignore",
+      "upstream_sha256": "f2ead2d161f2bc5cae12ce82e478d7dea361b16e858c5082dd75df4f103224a1"
+    },
+    {
+      "path": "user/Cargo.toml",
+      "upstream_sha256": "d87b615ee8bf8da39532cc7156b506a05fd32e025e99d1ad64062e03aa8e2d5f"
+    },
+    {
+      "path": "user/Makefile",
+      "upstream_sha256": "6245cda79618ceb98db7d7173ce46783865b204334deb43c9d68691da5e72a89"
+    },
+    {
+      "path": "user/src/bin/exit.rs",
+      "upstream_sha256": "211ac92b0ffad0de33706d5c461a33486afc0ee5a67a1a53635140503a8b5617"
+    },
+    {
+      "path": "user/src/bin/fantastic_text.rs",
+      "upstream_sha256": "b608a18060b96051b2ce49a9575801ba96a6858c4dc43c27678820d5c9b50fed"
+    },
+    {
+      "path": "user/src/bin/forkexec.rs",
+      "upstream_sha256": "ffa1c6da4abc0ca9d1eb33db7fee4511fc1058c3cefc0140d2159bf2c87662bb"
+    },
+    {
+      "path": "user/src/bin/forktest.rs",
+      "upstream_sha256": "f9e818bee098e78e3f8af27f7cfe2970a1bcff1328eb5f405b1b0cfb797cba9a"
+    },
+    {
+      "path": "user/src/bin/forktest2.rs",
+      "upstream_sha256": "ba9f589cb3b5ccaa0f897f62ae78e9da4c4473f4619c94b0dc1710a6f73cc8fb"
+    },
+    {
+      "path": "user/src/bin/forktest_simple.rs",
+      "upstream_sha256": "880ece267442cd969425ad501f94e0d2966fea6009b3e837ddabcd086c594b9c"
+    },
+    {
+      "path": "user/src/bin/forktree.rs",
+      "upstream_sha256": "a254a3449c7c2a04d32aa6a6b36035e1637346360e25a805c6e860ac69db8cd7"
+    },
+    {
+      "path": "user/src/bin/hello_world.rs",
+      "upstream_sha256": "76d2896580af3602cd836e55dcf5df565bc5e208175de216bb29d8dc212fd234"
+    },
+    {
+      "path": "user/src/bin/initproc.rs",
+      "upstream_sha256": "c69c7b9821727f4f7f33f081d375f451f698455d3211426d02d22f26f3a6e38d"
+    },
+    {
+      "path": "user/src/bin/matrix.rs",
+      "upstream_sha256": "0a0a67f80dcb26f9bfd418d8c5956f9d5d7e5cbf643e6b2f48edc6b8dc592852"
+    },
+    {
+      "path": "user/src/bin/sleep.rs",
+      "upstream_sha256": "7697b44fe4c83635e8bdd9bf84983743b90c275055744c1ea2bb7a95ec33bfd6"
+    },
+    {
+      "path": "user/src/bin/sleep_simple.rs",
+      "upstream_sha256": "6b990b9a9cd258b851838386c5053d02f6f82313f775c18afdbc0a3564d98e4b"
+    },
+    {
+      "path": "user/src/bin/stack_overflow.rs",
+      "upstream_sha256": "e232a3ec26f805185f222fde5d9e027101f6cfa4ea535f0fa962d1789d0a29b7"
+    },
+    {
+      "path": "user/src/bin/user_shell.rs",
+      "upstream_sha256": "955df0c8bdeb7638129010642052d6339497ba3871b883f0b02293320353d5a2"
+    },
+    {
+      "path": "user/src/bin/usertests-simple.rs",
+      "upstream_sha256": "51f604581ce4362536a4a9a071f8c53f2c777cacfe6ca8e170dcfd2a41cd5d2c"
+    },
+    {
+      "path": "user/src/bin/usertests.rs",
+      "upstream_sha256": "70325dfffd28a8f6f9e3b1ac6bccbbb178c1a9c46e20f17fd60b43df74d544d2"
+    },
+    {
+      "path": "user/src/bin/yield.rs",
+      "upstream_sha256": "1bc277cc0a6977850ece8d7389b016a1cc0469f731509c72c9d4abc2de11e012"
+    },
+    {
+      "path": "user/src/console.rs",
+      "upstream_sha256": "f7962d076a0599af543a0a37331d470907b83ac9a03a3b14bf7dca02b29e8aed"
+    },
+    {
+      "path": "user/src/lang_items.rs",
+      "upstream_sha256": "dfc30cbafdad04fc43860492b53e626ec492236f763830ef19e770f38c65a14b"
+    },
+    {
+      "path": "user/src/lib.rs",
+      "upstream_sha256": "09b87dc15b19dd493d7ca66962ff445ab647834a6f848f30fbfa580a102750ad"
+    },
+    {
+      "path": "user/src/linker.ld",
+      "upstream_sha256": "2f0fdf8f8b02c4d3197ecc1d0e8ac688050931589f257208bf9d898af21f8fc2"
+    },
+    {
+      "path": "user/src/syscall.rs",
+      "upstream_sha256": "c18e9551ec583ddd4bf6938d4ca6a80d7833d01c043bae602eaa420825c7f804"
+    }
+  ]
+}
