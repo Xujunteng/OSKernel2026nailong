@@ -13,10 +13,10 @@ LA_LOG ?= build/boot-la.log
 GDB ?= gdb-multiarch
 CH5_ENV = CH5_INIT_APP="$(CH5_INIT_APP)" CH5_APP_DIR="$(TARGET_DIR)/$(TARGET)/release"
 
-.PHONY: all apps build build-la run run-la smoke smoke-la smoke-ch5-tests check test fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
+.PHONY: all apps build build-la run run-la smoke smoke-la smoke-ch5-tests smoke-b check test fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
 # These workflows replace the RV image or change its user profile. Keep mixed
 # goals sequential within one invocation; plain make -j all remains parallel.
-ifneq ($(filter smoke-ch5-tests validate demo,$(MAKECMDGOALS)),)
+ifneq ($(filter smoke-ch5-tests smoke-b validate demo,$(MAKECMDGOALS)),)
 .NOTPARALLEL:
 endif
 all: build build-la
@@ -43,6 +43,8 @@ smoke-la: build-la
 	python3 scripts/smoke.py --arch loongarch64 --timeout $(TIMEOUT) --log $(LA_LOG) -- sh scripts/qemu-la.sh
 smoke-ch5-tests:
 	$(MAKE) smoke CH5_INIT_APP=usertests SMOKE_PROFILE=ch5-usertests LOG=build/ch5-usertests.log FEATURES=
+smoke-b:
+	$(MAKE) smoke CH5_INIT_APP=b_user_tests SMOKE_PROFILE=b-user LOG=build/b-user.log FEATURES=
 test:
 	python3 -m unittest discover -s tests -v
 fmt:

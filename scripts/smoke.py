@@ -13,6 +13,10 @@ import time
 
 MARKERS = (b"[boot] rust_main", b"[boot] ready")
 CH5_PROFILES = {
+    "b-user": (b"[b-child] first write", b"[b-child] second write",
+               b"[b-user] reaped hello_b", b"[b-child] exiting with 7",
+               b"[b-user] reaped exit_b", b"[b-user] all cases passed",
+               b"[ch5] init exited code=0"),
     "ch5-forkexec": (b"[boot] baseline=rcore-ch5@", b"[boot] ready",
                      b"Hello world from user mode program!", b"got child info::",
                      b"[ch5] init exited code=0"),
@@ -33,6 +37,8 @@ def ch5_reason(output, profile):
         return "ch5 needs unique baseline, ready and init-exit records"
     if exits[0][1] != b"[ch5] init exited code=0":
         return "ch5 init did not exit with exact code 0"
+    if profile == "b-user":
+        return b_user_reason(lines, headers[0], ready[0], exits[0][0])
     hellos = [(i, re.fullmatch(rb"pid ([0-9]+): Hello world from user mode program!", line))
               for i, line in enumerate(lines) if b"Hello world from user mode program!" in line]
     if len(hellos) != 1 or hellos[0][1] is None:
@@ -56,6 +62,35 @@ def ch5_reason(output, profile):
         middle = passed[0]
     if not headers[0] < ready[0] < hellos[0][0] < middle < exits[0][0]:
         return "ch5 user lifecycle order is invalid"
+    return None
+
+
+def b_user_reason(lines, baseline, ready, init_exit):
+    """Require both actual child outputs and their checked exit records."""
+    if any(b"[b-user] FAIL" in line for line in lines):
+        return "B parent reported a failed child"
+    markers = (b"[b-child] first write", b"[b-child] second write",
+               b"[b-child] exiting with 7", b"[b-user] all cases passed")
+    positions = []
+    for marker in markers:
+        found = [i for i, line in enumerate(lines) if line == marker]
+        if len(found) != 1:
+            return "B needs unique child-output and completion records"
+        positions.append(found[0])
+    waits = []
+    for name, status in ((b"hello_b", b"0"), (b"exit_b", b"7")):
+        prefix = b"[b-user] reaped " + name + b" "
+        records = [(i, line) for i, line in enumerate(lines) if line.startswith(prefix)]
+        if len(records) != 1:
+            return "B needs one wait record for each child"
+        index, line = records[0]
+        match = re.fullmatch(rb"\[b-user\] reaped " + name + rb" pid=([0-9]+) exit=(-?[0-9]+)", line)
+        if match is None or int(match[1]) <= 1 or match[2] != status:
+            return "B child PID or exit status is invalid"
+        waits.append(index)
+    first, second, explicit_exit, completed = positions
+    if not baseline < ready < first < second < waits[0] < explicit_exit < waits[1] < completed < init_exit:
+        return "B user lifecycle order is invalid"
     return None
 
 
