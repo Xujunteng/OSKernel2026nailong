@@ -22,6 +22,43 @@ CH5_PROFILES = {
 }
 
 
+def ch5_reason(output, profile):
+    """Require one coherent user lifecycle; do not combine conflicting lines."""
+    lines = output.splitlines()
+    headers = [i for i, line in enumerate(lines) if line.startswith(b"[boot] baseline=rcore-ch5@")]
+    ready = [i for i, line in enumerate(lines) if line == b"[boot] ready"]
+    exits = [(i, line) for i, line in enumerate(lines)
+             if line.startswith(b"[ch5] init exited code=")]
+    if len(headers) != 1 or len(ready) != 1 or len(exits) != 1:
+        return "ch5 needs unique baseline, ready and init-exit records"
+    if exits[0][1] != b"[ch5] init exited code=0":
+        return "ch5 init did not exit with exact code 0"
+    hellos = [(i, re.fullmatch(rb"pid ([0-9]+): Hello world from user mode program!", line))
+              for i, line in enumerate(lines) if b"Hello world from user mode program!" in line]
+    if len(hellos) != 1 or hellos[0][1] is None:
+        return "missing or ambiguous ch5 user Hello record"
+    child_pid = int(hellos[0][1][1])
+    if child_pid <= 1:
+        return "ch5 Hello must execute in a child process"
+    if profile == "ch5-forkexec":
+        waits = [(i, re.fullmatch(rb"pid ([0-9]+): got child info:: pid ([0-9]+), exit code: (-?[0-9]+)", line))
+                 for i, line in enumerate(lines) if b"got child info::" in line]
+        if len(waits) != 1 or waits[0][1] is None:
+            return "missing or ambiguous ch5 child-wait record"
+        match = waits[0][1]
+        if int(match[1]) != 1 or int(match[2]) != child_pid or match[3] != b"0":
+            return "ch5 wait did not confirm the actual child's successful exit"
+        middle = waits[0][0]
+    else:
+        passed = [i for i, line in enumerate(lines) if line == b"Usertests passed!"]
+        if len(passed) != 1 or b"Usertests failed!" in output:
+            return "ch5 teaching suite did not pass uniquely"
+        middle = passed[0]
+    if not headers[0] < ready[0] < hellos[0][0] < middle < exits[0][0]:
+        return "ch5 user lifecycle order is invalid"
+    return None
+
+
 @dataclass
 class BootResult:
     output: bytes
@@ -88,15 +125,7 @@ def run_boot(command, timeout, log_path, arch=None, profile=None):
     elif arch and f"[boot] arch={arch}".encode() not in output.splitlines():
         reason = f"missing or mismatched architecture marker: {arch}"
     elif profile:
-        cursor = 0
-        for marker in CH5_PROFILES[profile]:
-            position = output.find(marker, cursor)
-            if position < 0:
-                reason = f"missing or unordered ch5 user lifecycle marker: {marker.decode()}"
-                break
-            cursor = position + len(marker)
-        if reason is None and output.splitlines().count(b"[ch5] init exited code=0") != 1:
-            reason = "ch5 init must exit exactly once with code 0"
+        reason = ch5_reason(output, profile)
     return BootResult(output, code, timed_out, time.monotonic() - started, reason)
 
 

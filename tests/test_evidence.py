@@ -117,11 +117,17 @@ class EvidenceTests(unittest.TestCase):
 
     def test_expected_hang_requires_ready_and_timeout(self):
         module = self.module("validate")
-        ready = b"[boot] rust_main\n[boot] arch=loongarch64\n[boot] ready\n"
+        ready = (b"[boot] rust_main\n[boot] arch=loongarch64\n[boot] ready\n"
+                 b"[boot] injected hang\n")
         self.assertTrue(module.expected_failure("hang", "loongarch64", ready, True, -9, {}))
         self.assertFalse(module.expected_failure("hang", "loongarch64", b"", True, -9, {}))
         self.assertFalse(module.expected_failure("hang", "loongarch64", ready, False, 0, {}))
         self.assertFalse(module.expected_failure("hang", "loongarch64", ready, True, 0, {}))
+        self.assertFalse(module.expected_failure("hang", "loongarch64",
+                                                ready.replace(b"[boot] injected hang\n", b""),
+                                                True, -9, {}))
+        self.assertFalse(module.expected_failure("hang", "loongarch64",
+                                                ready + b"[kernel] Panicked\n", True, -9, {}))
 
     def test_failed_restore_boot_is_not_reported_as_restored(self):
         module = self.module("validate")

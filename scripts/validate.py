@@ -54,7 +54,9 @@ def expected_failure(kind, arch, output, timed_out, returncode, meta):
         return False
     if kind == "hang":
         return (timed_out and returncode is not None and returncode < 0
-                and b"[boot] ready" in lines and b"PANIC" not in output)
+                and b"[boot] ready" in lines and b"[boot] injected hang" in lines
+                and output.index(b"[boot] ready") < output.index(b"[boot] injected hang")
+                and not re.search(rb"panic|panicked|fatal", output, re.IGNORECASE))
     if timed_out or returncode not in (0, 1) or b"[boot] ready" in lines:
         return False
     if kind == "panic":
@@ -149,7 +151,7 @@ def main():
         return passed
 
     try:
-        build(["make", "all", "check", "FEATURES=", "CH5_INIT_APP=forkexec"], "initial-check")
+        build(["make", "all", "check", "FEATURES=", "CH5_INIT_APP=forkexec", "SMOKE_PROFILE=ch5-forkexec"], "initial-check")
         for tool, command in (("rustc", ["rustc", "--version"]),
                               ("cargo", ["cargo", "--version"]),
                               ("qemu-rv", ["sh", "scripts/qemu.sh", "--version"]),
@@ -163,14 +165,15 @@ def main():
         for kind in ("panic", "fault", "hang"):
             for arch, (target, binary, _) in ARCHES.items():
                 name = f"{arch}-{kind}"
-                build(["make", target, f"FEATURES=boot-{kind}"], f"build-{name}")
+                build(["make", target, f"FEATURES=boot-{kind}", "CH5_INIT_APP=forkexec",
+                       "SMOKE_PROFILE=ch5-forkexec"], f"build-{name}")
                 meta = inspect_elf(ROOT / binary, arch)
                 boot(arch, name, kind, meta)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         report["errors"].append(f"{type(error).__name__}: {error}")
     finally:
         try:
-            build(["make", "-k", "all", "FEATURES=", "CH5_INIT_APP=forkexec"], "restore-normal")
+            build(["make", "-k", "all", "FEATURES=", "CH5_INIT_APP=forkexec", "SMOKE_PROFILE=ch5-forkexec"], "restore-normal")
             restored_boots = []
             for arch in ARCHES:
                 restored = inspect_elf(ROOT / ARCHES[arch][1], arch)

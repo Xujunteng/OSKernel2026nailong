@@ -74,8 +74,11 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
     {
         println!("[boot] ready");
         #[cfg(feature = "boot-hang")]
-        loop {
-            core::hint::spin_loop();
+        {
+            println!("[boot] injected hang");
+            loop {
+                core::hint::spin_loop();
+            }
         }
         #[cfg(not(feature = "boot-hang"))]
         platform::shutdown(false)

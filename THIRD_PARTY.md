@@ -15,9 +15,11 @@
 | os/src/entry.asm、linker-qemu.ld | 基于ch5布局，带回已有A的gp/屏蔽中断/16KiB应急栈/早期异常向量补丁，保留trampoline；正常后ch5 trap接管stvec |
 | os/src/lang_items.rs、task/mod.rs | 统一PANIC诊断，真实PID1退出时记录退出码后沿用SBI关机；未伪造用户测试输出 |
 | os/src/mm/address.rs、frame_allocator.rs、memory_set.rs；sync/up.rs；task/pid.rs、processor.rs；trap/mod.rs | 当前Clippy的文档/contains/自动解引用/同型转换等兼容修正；schedule标为unsafe并明确调用前提；只允许上游教学构造器new_without_default风格，Rust warnings仍deny |
-| os/.cargo、os/Makefile、user/Makefile | 明确链接脚本与根入口；取消编译时自动安装工具；依赖锁定/离线；保留原有user程序源码 |
+| os/.cargo、os/Makefile、user/Makefile | 明确链接脚本与根入口；取消编译时自动安装工具；依赖锁定/离线；用户库include链接脚本使布局变化触发重建；保留原有user程序源码 |
 
 各Rust/汇编/链接脚本文件头记录完整ch5提交及本次适配时间。逐文件原始哈希可用于对照原版；后续改动以Git diff为准，不伪称仍是原样源码。
+
+额外兼容修正：os/src/syscall/fs.rs按SBI legacy规范把usize::MAX（-1）识别为无输入，保留有效NUL，修复OpenSBI1.7下交互shell空闲时喷出0xff并分配失败。应用枚举只取.rs及main.rs目录，与Cargo自动发现一致。监督器/恢复显式固定入口和profile；混合运行工作流在同一make内串行，普通双架构all保持并行。以上均有实际失败回归与修复记录。
 
 ## Cargo依赖
 

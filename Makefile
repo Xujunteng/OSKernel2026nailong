@@ -4,8 +4,8 @@ LA_TARGET := loongarch64-unknown-none
 TARGET_DIR := $(CURDIR)/target
 # Inherited flags must not replace the checked-in per-package linker scripts.
 CARGO := env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS -u CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS cargo
-CH5_INIT_APP ?= forkexec
-SMOKE_PROFILE ?= ch5-forkexec
+CH5_INIT_APP := forkexec
+SMOKE_PROFILE := ch5-forkexec
 FEATURES ?=
 TIMEOUT ?= 15
 LOG ?= build/boot.log
@@ -14,6 +14,11 @@ GDB ?= gdb-multiarch
 CH5_ENV = CH5_INIT_APP="$(CH5_INIT_APP)" CH5_APP_DIR="$(TARGET_DIR)/$(TARGET)/release"
 
 .PHONY: all apps build build-la run run-la smoke smoke-la smoke-ch5-tests check test fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
+# These workflows replace the RV image or change its user profile. Keep mixed
+# goals sequential within one invocation; plain make -j all remains parallel.
+ifneq ($(filter smoke-ch5-tests validate demo,$(MAKECMDGOALS)),)
+.NOTPARALLEL:
+endif
 all: build build-la
 
 apps:

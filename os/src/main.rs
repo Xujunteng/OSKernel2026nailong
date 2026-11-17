@@ -103,8 +103,11 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
     panic!("intentional boot-panic validation");
     println!("[boot] ready");
     #[cfg(feature = "boot-hang")]
-    loop {
-        core::hint::spin_loop();
+    {
+        println!("[boot] injected hang");
+        loop {
+            core::hint::spin_loop();
+        }
     }
     logging::init();
     device_tree::init(dtb_pa);

@@ -59,3 +59,20 @@ A交付构建、平台与已验证教学链路；B可从os/trap/syscall/task及u
 原生启动、完整教学测试、双架构故障矩阵和干净Docker的最终结果据实际日志写入PR与本地证据。历史week1/week1-quality只代表当时ch1，不据其旧能力清单解释当前ch5。二者的早期致命异常重复异常限制也未升级为生产级保证。
 
 review重点为来源/许可、应用重建与入口切换、编译环境隔离、ch5 trap与早期向量/栈衔接、失败归因/正常恢复，以及文档是否过度声称LA或比赛能力。人工review通过前不自行合并。
+
+## 独立审查后的修复
+
+独立审查针对7027fb3复现6项Important。修复前将对应8项回归一起执行，观察到10个预期失败（包含生命周期表中的多个反例）；一次修复后8项全通过，再执行完整37项回归、两架构Clippy/实际启动及14项矩阵均通过。
+
+| 复现问题 | 修复与验证 |
+|---|---|
+| 改用户链接基址仍发布旧ELF | 用户库include链接脚本加入dep-info；真实从0x10000改到0x20000，用户ELF入口与嵌入内核同时变化 |
+| 矛盾/错误退出日志被接受 | 按唯一完整行核对init退出0、真实Hello子PID、PID1的wait与退出0；验证重复退出、code01、回收另一PID、退出7及错误顺序都拒绝 |
+| 导出的入口/profile污染正常和故障构建 | Make默认忽略环境选择，保留显式命令行选择；validate/demo每个子构建/恢复都固定forkexec/profile。带invalid入口、错误profile及boot-fault父参数的完整14项仍PASS |
+| 混合并行目标覆盖RV镜像 | smoke-ch5-tests/validate/demo在同一make内串行，普通make -j all仍可并行；带真实QEMU延迟/启动屏障的混合目标回归通过 |
+| shell空闲把无输入-1当0xff | 正确识别usize::MAX；真实shell提示后空闲250ms再输入hello_world，正常执行和回收，无0xff或panic |
+| 普通超时/Panicked被误归因为挂起注入 | 两架构只在显式boot-hang路径输出专属标记；要求ready→注入点顺序，拒绝任何大小写panic/fatal |
+
+另修复应用目录README/说明文件被当ELF的问题，并验证Cargo main.rs子目录布局。该发现原标Minor；因会阻塞B正常添加说明文件的构建，按实际影响提升为需修的构建兼容问题。完整审查记录见reviews/ch5-baseline-2026-11-17.md。
+
+同一个工作树不要在不同终端并发运行不同profile的构建/演示/验收；它们会替换根RV产物。独立流程使用独立worktree。同一make混合目标已经串行化，尚未提供跨进程发布事务或全局锁，不作这方面保证。Docker最终源码与运行报告以PR/导出证据为准。

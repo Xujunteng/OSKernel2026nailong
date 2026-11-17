@@ -12,18 +12,15 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-env-changed=CH5_APP_DIR");
     let init = env::var("CH5_INIT_APP").unwrap_or_else(|_| "forkexec".into());
     let app_dir = PathBuf::from(env::var("CH5_APP_DIR").expect("use root make build"));
-    let mut apps: Vec<String> = fs::read_dir("../user/src/bin")?
-        .map(|entry| {
-            entry
-                .unwrap()
-                .path()
-                .file_stem()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect();
+    let mut apps = Vec::new();
+    for entry in fs::read_dir("../user/src/bin")? {
+        let path = entry?.path();
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            apps.push(path.file_stem().unwrap().to_str().unwrap().to_owned());
+        } else if path.is_dir() && path.join("main.rs").is_file() {
+            apps.push(path.file_name().unwrap().to_str().unwrap().to_owned());
+        }
+    }
     apps.sort();
     assert!(apps.contains(&init), "unknown CH5_INIT_APP: {init}");
     let mut output =

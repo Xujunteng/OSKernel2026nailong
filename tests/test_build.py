@@ -11,6 +11,37 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BuildTests(unittest.TestCase):
+    def test_user_linker_change_rebuilds_entry_and_embedded_image(self):
+        with tempfile.TemporaryDirectory(prefix="nailong-user-layout-") as directory:
+            root = Path(directory)
+            copy_build_tree(root)
+            before = None
+            for address in (0x10000, 0x20000):
+                linker = root / "user/src/linker.ld"
+                original = (ROOT / "user/src/linker.ld").read_text()
+                linker.write_text(original.replace("0x10000", hex(address)))
+                result = subprocess.run(["make", "build"], cwd=root,
+                                        capture_output=True, text=True, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                user = (root / "target/riscv64gc-unknown-none-elf/release/hello_world").read_bytes()
+                self.assertEqual(int.from_bytes(user[24:32], "little"), address)
+                kernel = (root / "kernel-rv").read_bytes()
+                if before is not None:
+                    self.assertNotEqual(before, kernel)
+                before = kernel
+
+    def test_application_discovery_ignores_notes(self):
+        with tempfile.TemporaryDirectory(prefix="nailong-bin-notes-") as directory:
+            root = Path(directory)
+            copy_build_tree(root)
+            (root / "user/src/bin/NOTES.md").write_text("Program design notes, not an ELF target.")
+            nested = root / "user/src/bin/probe_app"
+            nested.mkdir()
+            shutil.copyfile(root / "user/src/bin/hello_world.rs", nested / "main.rs")
+            result = subprocess.run(["make", "build", "CH5_INIT_APP=probe_app"], cwd=root,
+                                    capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_parallel_default_build_produces_two_real_architectures(self):
         with tempfile.TemporaryDirectory(prefix="nailong-dual-build-") as directory:
             root = Path(directory)

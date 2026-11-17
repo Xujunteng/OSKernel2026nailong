@@ -1,11 +1,16 @@
 """Keep the selected ch5 baseline executable, not just a README claim."""
 import os
 from pathlib import Path
+import re
+import selectors
+import signal
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from support import copy_build_tree, qemu_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,6 +26,12 @@ class Ch5Tests(unittest.TestCase):
                              (good.replace("got child info::", "not waited"), 1),
                              (good.replace("init exited code=0", "init exited code=7"), 1),
                              (good.replace("init exited code=0", "init exited code=01"), 1),
+                             (good + "[ch5] init exited code=9\n", 1),
+                             (good.replace("exit code: 0", "exit code: 7"), 1),
+                             (good.replace("info:: pid 2", "info:: pid 3"), 1),
+                             (good.replace("[ch5] init exited code=0\n", "")
+                              .replace("pid 1: got", "[ch5] init exited code=0\npid 1: got")
+                              + "[ch5] init exited code=01\n", 1),
                              (good.replace("[boot] ready\n", "") + "[boot] ready\n", 1)]:
             with self.subTest(output=output), tempfile.TemporaryDirectory() as directory:
                 result = subprocess.run([
@@ -52,7 +63,9 @@ class Ch5Tests(unittest.TestCase):
                                     ignore=shutil.ignore_patterns("target", "__pycache__"))
             for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "Makefile"):
                 shutil.copyfile(ROOT / name, root / name)
-            built = subprocess.run(["make", "build", "FEATURES="], cwd=root,
+            build_env = qemu_environment()
+            build_env.update(CH5_INIT_APP="invalid", SMOKE_PROFILE="ch5-usertests")
+            built = subprocess.run(["make", "smoke", "FEATURES="], cwd=root, env=build_env,
                                    capture_output=True, text=True, timeout=120)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             env = os.environ.copy()
@@ -67,6 +80,78 @@ class Ch5Tests(unittest.TestCase):
             self.assertIn("Hello world from user mode program!", boot.stdout)
             self.assertIn("got child info::", boot.stdout)
             self.assertIn("[ch5] init exited code=0", boot.stdout)
+
+    def test_idle_shell_accepts_input_without_spurious_bytes_or_panic(self):
+        if not Path(qemu_environment()["QEMU"]).is_file():
+            self.skipTest("actual QEMU required")
+        with tempfile.TemporaryDirectory(prefix="nailong-shell-") as directory:
+            root = Path(directory)
+            copy_build_tree(root)
+            built = subprocess.run(["make", "build", "CH5_INIT_APP=initproc"], cwd=root,
+                                   capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            process = subprocess.Popen(["sh", "scripts/qemu.sh"], cwd=root,
+                                       env=qemu_environment(), stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+            selector = selectors.DefaultSelector()
+            selector.register(process.stdout, selectors.EVENT_READ)
+            output = bytearray()
+
+            def collect_until(marker, seconds):
+                deadline = time.monotonic() + seconds
+                while marker not in output and time.monotonic() < deadline:
+                    for key, _ in selector.select(.05):
+                        data = os.read(key.fileobj.fileno(), 16384)
+                        if not data:
+                            return
+                        output.extend(data)
+
+            try:
+                collect_until(b">> ", 5)
+                self.assertIn(b">> ", output)
+                time.sleep(.25)
+                try:
+                    process.stdin.write(b"hello_world\r")
+                    process.stdin.flush()
+                except BrokenPipeError:
+                    pass
+                collect_until(b"exited with code 0", 5)
+                self.assertIn(b"Hello world from user mode program!", output)
+                self.assertIn(b"exited with code 0", output)
+                self.assertNotIn(b"\xff", output)
+                self.assertIsNone(re.search(rb"panic|fatal", output, re.IGNORECASE))
+            finally:
+                selector.close()
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                process.stdin.close()
+                process.stdout.close()
+
+    def test_mixed_parallel_profiles_do_not_overwrite_running_kernel(self):
+        env = qemu_environment()
+        if not Path(env["QEMU"]).is_file():
+            self.skipTest("actual QEMU required")
+        with tempfile.TemporaryDirectory(prefix="nailong-mixed-profiles-") as directory:
+            root = Path(directory)
+            copy_build_tree(root)
+            wrapper = root / "qemu-delay.py"
+            wrapper.write_text(
+                "#!/usr/bin/env python3\nimport fcntl,os,sys,time\nfrom pathlib import Path\n"
+                f"counter=Path({str(root / 'starts')!r})\n"
+                "with counter.open('a+') as stream:\n"
+                " fcntl.flock(stream,fcntl.LOCK_EX);stream.write('start\\n');stream.flush()\n"
+                "deadline=time.monotonic()+5\n"
+                "while counter.read_text().count('start')<2 and time.monotonic()<deadline:time.sleep(.02)\n"
+                f"os.execv({env['QEMU']!r}, ['qemu-system-riscv64', *sys.argv[1:]])\n")
+            wrapper.chmod(0o755)
+            env["QEMU"] = str(wrapper)
+            result = subprocess.run(["make", "-j4", "smoke", "smoke-ch5-tests"],
+                                    cwd=root, env=env, capture_output=True, text=True, timeout=150)
+            self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-1000:])
+            self.assertIn("got child info::", result.stdout)
+            self.assertIn("Usertests passed!", result.stdout)
 
 
 if __name__ == "__main__":

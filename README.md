@@ -56,7 +56,9 @@ pid 1: got child info:: pid 2, exit code: 0
 | `make debug-la` / `make gdb-la` | LA探路调试，127.0.0.1:1235 |
 | `make clean` | 清理本工程target/build和根ELF，保留vendor与.tools |
 
-正常配置明确恢复：`make smoke smoke-la FEATURES= CH5_INIT_APP=forkexec`。boot-panic、boot-fault、boot-hang为互斥失败注入，只用于验收；不能用于比赛提交。validate会清空继承故障参数并固定默认入口；故障后只有两边正常启动/哈希核对通过才报告restored=true。
+正常配置明确恢复：`make smoke smoke-la FEATURES= CH5_INIT_APP=forkexec`。boot-panic、boot-fault、boot-hang为互斥失败注入，只用于验收；不能用于比赛提交。挂起注入必须到达专属标记，普通超时或Panicked不会被算作预期挂起。validate会清空继承故障参数并固定默认入口；故障后只有两边正常启动/哈希核对通过才报告restored=true。
+
+同一make混合演示/完整教学/验收目标会串行，普通`make -j all`仍可并行；不同终端的独立流程请用各自worktree。
 
 可覆盖QEMU、QEMU_LA、SBI、TIMEOUT、LOG、LA_LOG。RUSTFLAGS及编码版本在Make内清空以保护版本化链接配置；目标和输出目录显式固定。直接cargo构建RV时请从根Make进入，否则缺少应用ELF/入口选择会明确失败。
 

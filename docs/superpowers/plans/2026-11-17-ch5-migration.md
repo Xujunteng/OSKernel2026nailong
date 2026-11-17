@@ -27,19 +27,19 @@
 
 ## Task 1: 导入固定基线与依赖
 
-- [ ] 运行新ch5回归，观察旧内核只有boot且错误被放行的RED。
-- [ ] 原样导入os/user、锁定依赖/vendor，记录源文件哈希与GPL；写AGENTS/contract及纠偏设计。
-- [ ] 单独提交上游来源与初始导入，保留原有历史，不覆盖共享分支。
+- [x] 运行新ch5回归，观察旧内核只有boot且错误被放行的RED。
+- [x] 原样导入os/user、锁定依赖/vendor，记录源文件哈希与GPL；写AGENTS/contract及纠偏设计。
+- [x] 单独提交上游来源与初始导入，保留原有历史，不覆盖共享分支。
 
 ## Task 2: 默认构建与运行迁移
 
-- [ ] 改造OUT_DIR应用表、默认forkexec入口、Make目标/编译环境；LA保留独立启动。
-- [ ] 加强RV冒烟用户生命周期要求，保留故障注入与恢复；先RED再GREEN。
-- [ ] 修正构建/故障回归，验证两ELF、用户ELF更新、链接变化和继承环境。
-- [ ] 更新README/来源/背景/环境/AI及历史文档说明；运行完整check、14项validate、usertests。
+- [x] 改造OUT_DIR应用表、默认forkexec入口、Make目标/编译环境；LA保留独立启动。
+- [x] 加强RV冒烟用户生命周期要求，保留故障注入与恢复；先RED再GREEN。
+- [x] 修正构建/故障回归，验证两ELF、用户ELF更新、链接变化和继承环境。
+- [x] 更新README/来源/背景/环境/AI及历史文档说明；运行完整check、14项validate、usertests。
 
 ## Task 3: 交付
 
 - [ ] 干净导出、空Cargo缓存与禁网Docker复现，原生/容器源码指纹一致。
-- [ ] 独立整分支review，修复Important/Critical并跑覆盖回归。
+- [x] 独立整分支review，修复Important/Critical并跑覆盖回归。
 - [ ] 推送个人分支，PR写明ch1纠偏、ch5复用、实际结果和LA/B/C边界；不自行合并。
