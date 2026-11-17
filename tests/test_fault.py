@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from support import copy_build_tree
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,10 +23,7 @@ class FaultTests(unittest.TestCase):
     def test_illegal_instruction_has_cause_pc_and_emergency_handler(self):
         with tempfile.TemporaryDirectory(prefix="nailong-fault-test-") as directory:
             root = Path(directory)
-            for name in ("kernel", ".cargo", "scripts"):
-                shutil.copytree(ROOT / name, root / name)
-            for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "Makefile"):
-                shutil.copyfile(ROOT / name, root / name)
+            copy_build_tree(root)
             env = os.environ.copy()
             env["LD_LIBRARY_PATH"] = str(ROOT / ".tools/usr/lib/x86_64-linux-gnu") + (
                 ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
@@ -40,7 +38,7 @@ class FaultTests(unittest.TestCase):
             ):
                 with self.subTest(arch=arch):
                     built = subprocess.run(["make", target, "FEATURES=boot-fault"], cwd=root,
-                                           env=env, capture_output=True, text=True, timeout=30)
+                                           env=env, capture_output=True, text=True, timeout=120)
                     self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
                     script = "qemu.sh" if arch == "riscv64" else "qemu-la.sh"
                     result = subprocess.run([

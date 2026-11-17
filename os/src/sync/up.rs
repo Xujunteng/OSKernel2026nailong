@@ -1,3 +1,5 @@
+//! Source: rCore-Tutorial-v3/ch5@a55bd5598a19cd5878af9bd8211540cff48dd4d1, GPL-3.0.
+//! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //! Uniprocessor interior mutability primitives
 use core::cell::{RefCell, RefMut};
 
@@ -18,6 +20,10 @@ unsafe impl<T> Sync for UPSafeCell<T> {}
 impl<T> UPSafeCell<T> {
     /// User is responsible to guarantee that inner struct is only used in
     /// uniprocessor.
+    ///
+    /// # Safety
+    /// Callers must enforce single-hart access; interrupt/reentrant accesses
+    /// must also obey the RefCell exclusive-borrow contract.
     pub unsafe fn new(value: T) -> Self {
         Self {
             inner: RefCell::new(value),

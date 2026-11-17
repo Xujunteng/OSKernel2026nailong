@@ -1,3 +1,5 @@
+//! Source: rCore-Tutorial-v3/ch5@a55bd5598a19cd5878af9bd8211540cff48dd4d1, GPL-3.0.
+//! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //! Memory management implementation
 //!
 //! SV39 page-based virtual-memory architecture for RV64 systems, and

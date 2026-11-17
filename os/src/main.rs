@@ -1,3 +1,5 @@
+//! Source: rCore-Tutorial-v3/ch5@a55bd5598a19cd5878af9bd8211540cff48dd4d1, GPL-3.0.
+//! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //! The main module and entrypoint
 //!
 //! Various facilities of the kernels are implemented as submodules. The most
@@ -19,6 +21,8 @@
 
 #![deny(missing_docs)]
 #![deny(warnings)]
+// Preserve the upstream teaching constructors without adding unused API.
+#![allow(clippy::new_without_default)]
 #![no_std]
 #![no_main]
 
@@ -56,7 +60,15 @@ pub mod trap;
 use core::arch::global_asm;
 
 global_asm!(include_str!("entry.asm"));
-global_asm!(include_str!("link_app.S"));
+global_asm!(include_str!(concat!(env!("OUT_DIR"), "/link_app.S")));
+const _: &[u8] = include_bytes!("linker-qemu.ld");
+
+#[cfg(any(
+    all(feature = "boot-panic", feature = "boot-hang"),
+    all(feature = "boot-panic", feature = "boot-fault"),
+    all(feature = "boot-hang", feature = "boot-fault")
+))]
+compile_error!("boot-panic, boot-hang and boot-fault must be tested separately");
 /// clear BSS segment
 fn clear_bss() {
     unsafe extern "C" {
@@ -74,8 +86,26 @@ fn clear_bss() {
 
 /// the rust entry-point of os
 #[unsafe(no_mangle)]
-pub fn rust_main(_hart_id: usize, dtb_pa: usize) -> ! {
+#[cfg_attr(
+    any(feature = "boot-panic", feature = "boot-fault", feature = "boot-hang"),
+    allow(unreachable_code)
+)]
+pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
     clear_bss();
+    println!("[boot] rust_main hart={} dtb={:#x}", hart_id, dtb_pa);
+    println!("[boot] arch=riscv64");
+    println!("[boot] baseline=rcore-ch5@a55bd5598a19cd5878af9bd8211540cff48dd4d1");
+    #[cfg(feature = "boot-fault")]
+    unsafe {
+        core::arch::asm!(".word 0", options(noreturn));
+    }
+    #[cfg(feature = "boot-panic")]
+    panic!("intentional boot-panic validation");
+    println!("[boot] ready");
+    #[cfg(feature = "boot-hang")]
+    loop {
+        core::hint::spin_loop();
+    }
     logging::init();
     device_tree::init(dtb_pa);
     info!("[kernel] Hello, world!");
@@ -90,4 +120,14 @@ pub fn rust_main(_hart_id: usize, dtb_pa: usize) -> ! {
     loader::list_apps();
     task::run_tasks();
     panic!("Unreachable in rust_main!");
+}
+
+/// Fatal early exception diagnostic; ch5 trap initialization later owns stvec.
+#[unsafe(no_mangle)]
+pub extern "C" fn boot_exception(cause: usize, pc: usize, addr: usize, sp: usize) -> ! {
+    println!(
+        "[boot] PANIC: exception arch=riscv64 cause={:#x} pc={:#x} addr={:#x} sp={:#x}",
+        cause, pc, addr, sp
+    );
+    sbi::shutdown(true)
 }

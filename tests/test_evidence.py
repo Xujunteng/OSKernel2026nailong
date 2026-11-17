@@ -89,6 +89,11 @@ class EvidenceTests(unittest.TestCase):
             (root / "build").mkdir()
             (root / "build/log").write_text("generated")
             self.assertEqual(before, module.source_identity(root)["sha256"])
+            (root / ".git").write_text("gitdir: /some/managed/worktree")
+            with patch.object(module.subprocess, "check_output", side_effect=["fixture\n", b""]):
+                self.assertEqual(before, module.source_identity(root)["sha256"],
+                                 "A linked worktree pointer is metadata, not source")
+            (root / ".git").unlink()
             (root / "Cargo.toml").write_text("new")
             self.assertNotEqual(before, module.source_identity(root)["sha256"])
 

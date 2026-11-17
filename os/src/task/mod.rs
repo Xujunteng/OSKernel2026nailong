@@ -1,3 +1,5 @@
+//! Source: rCore-Tutorial-v3/ch5@a55bd5598a19cd5878af9bd8211540cff48dd4d1, GPL-3.0.
+//! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //! Task management implementation
 //!
 //! Everything about task management, like starting and switching tasks is
@@ -53,7 +55,8 @@ pub fn suspend_current_and_run_next() {
     // push back to ready queue.
     add_task(task);
     // jump to scheduling cycle
-    schedule(task_cx_ptr);
+    // SAFETY: the saved context belongs to the queued, live task.
+    unsafe { schedule(task_cx_ptr) };
 }
 
 /// pid of usertests app in make run TEST=1
@@ -66,6 +69,7 @@ pub fn exit_current_and_run_next(exit_code: i32) {
 
     let pid = task.getpid();
     if pid == IDLE_PID {
+        println!("[ch5] init exited code={}", exit_code);
         println!(
             "[kernel] Idle process exit with exit_code {} ...",
             exit_code
@@ -106,7 +110,8 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     drop(task);
     // we do not have to save task context
     let mut _unused = TaskContext::zero_init();
-    schedule(&mut _unused as *mut _);
+    // SAFETY: this exiting task never resumes; the local context lives through switch.
+    unsafe { schedule(&mut _unused as *mut _) };
 }
 
 lazy_static! {

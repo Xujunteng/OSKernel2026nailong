@@ -1,3 +1,5 @@
+//! Source: rCore-Tutorial-v3/ch5@a55bd5598a19cd5878af9bd8211540cff48dd4d1, GPL-3.0.
+//! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //! Trap handling functionality
 //!
 //! For rCore, we have a single trap entry point, namely `__alltraps`. At
@@ -40,7 +42,7 @@ fn set_kernel_trap_entry() {
 
 fn set_user_trap_entry() {
     unsafe {
-        stvec::write(stvec::Stvec::new(TRAMPOLINE as usize, TrapMode::Direct));
+        stvec::write(stvec::Stvec::new(TRAMPOLINE, TrapMode::Direct));
     }
 }
 /// enable timer interrupt in sie CSR

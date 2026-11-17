@@ -12,6 +12,14 @@ import sys
 import time
 
 MARKERS = (b"[boot] rust_main", b"[boot] ready")
+CH5_PROFILES = {
+    "ch5-forkexec": (b"[boot] baseline=rcore-ch5@", b"[boot] ready",
+                     b"Hello world from user mode program!", b"got child info::",
+                     b"[ch5] init exited code=0"),
+    "ch5-usertests": (b"[boot] baseline=rcore-ch5@", b"[boot] ready",
+                      b"Hello world from user mode program!", b"Usertests passed!",
+                      b"[ch5] init exited code=0"),
+}
 
 
 @dataclass
@@ -27,10 +35,14 @@ class BootResult:
         return self.reason is None
 
 
-def run_boot(command, timeout, log_path, arch=None):
+def run_boot(command, timeout, log_path, arch=None, profile=None):
     """Supervise one actual process group; never infer success from compilation."""
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
+    if profile is not None and profile not in CH5_PROFILES:
+        raise ValueError("unknown ch5 validation profile")
+    if profile is None and arch == "riscv64":
+        profile = "ch5-forkexec"
     started = time.monotonic()
     output, code, timed_out, interrupted = b"", None, False, False
     try:
@@ -75,6 +87,16 @@ def run_boot(command, timeout, log_path, arch=None):
         reason = "boot marker order is invalid"
     elif arch and f"[boot] arch={arch}".encode() not in output.splitlines():
         reason = f"missing or mismatched architecture marker: {arch}"
+    elif profile:
+        cursor = 0
+        for marker in CH5_PROFILES[profile]:
+            position = output.find(marker, cursor)
+            if position < 0:
+                reason = f"missing or unordered ch5 user lifecycle marker: {marker.decode()}"
+                break
+            cursor = position + len(marker)
+        if reason is None and output.splitlines().count(b"[ch5] init exited code=0") != 1:
+            reason = "ch5 init must exit exactly once with code 0"
     return BootResult(output, code, timed_out, time.monotonic() - started, reason)
 
 
@@ -83,6 +105,7 @@ def main():
     parser.add_argument("--timeout", type=float, default=15)
     parser.add_argument("--log", type=Path, default=Path("build/boot.log"))
     parser.add_argument("--arch", choices=("riscv64", "loongarch64"))
+    parser.add_argument("--profile", choices=tuple(CH5_PROFILES))
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -90,7 +113,7 @@ def main():
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("a boot command is required after --")
-    result = run_boot(command, args.timeout, args.log, args.arch)
+    result = run_boot(command, args.timeout, args.log, args.arch, args.profile)
     sys.stdout.write(result.output.decode("utf-8", errors="replace"))
     if not result.passed:
         print(f"FAIL: {result.reason}; log: {args.log}", file=sys.stderr)

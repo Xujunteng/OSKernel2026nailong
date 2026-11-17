@@ -30,6 +30,8 @@ def source_identity(root):
     for directory, folders, files in os.walk(root):
         folders[:] = sorted(f for f in folders if f not in IGNORED)
         for name in sorted(files):
+            if name in IGNORED:
+                continue
             path = Path(directory) / name
             if name in ("kernel-rv", "kernel-la") or name.endswith(".pyc"):
                 continue
@@ -99,7 +101,7 @@ def write_report(out, report):
     for arch, artifact in report["artifacts"].items():
         lines.append(f"- {arch}: machine={artifact['machine']}, entry={artifact['entry']:#x}, "
                      f"bytes={artifact['size_bytes']}, SHA-256 `{artifact['sha256']}`")
-    lines += ["", "## Limits", "", "Boot self-tests only; no user programs, disk or official scores.",
+    lines += ["", "## Limits", "", "RV: ch5 teaching user processes; LA: boot-only. No disk or official scores.",
               "Elapsed time is host/QEMU wall time, not kernel performance.",
               f"Normal artifacts restored: {report['restored']}"]
     lines += ["", *[f"- ERROR: {error}" for error in report["errors"]]]
@@ -147,7 +149,7 @@ def main():
         return passed
 
     try:
-        build(["make", "check", "lint-la", "build-la", "FEATURES="], "initial-check")
+        build(["make", "all", "check", "FEATURES=", "CH5_INIT_APP=forkexec"], "initial-check")
         for tool, command in (("rustc", ["rustc", "--version"]),
                               ("cargo", ["cargo", "--version"]),
                               ("qemu-rv", ["sh", "scripts/qemu.sh", "--version"]),
@@ -168,7 +170,7 @@ def main():
         report["errors"].append(f"{type(error).__name__}: {error}")
     finally:
         try:
-            build(["make", "-k", "build", "build-la", "FEATURES="], "restore-normal")
+            build(["make", "-k", "all", "FEATURES=", "CH5_INIT_APP=forkexec"], "restore-normal")
             restored_boots = []
             for arch in ARCHES:
                 restored = inspect_elf(ROOT / ARCHES[arch][1], arch)

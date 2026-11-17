@@ -93,13 +93,13 @@ def record(out, hold):
         emit(f"[demo] source commit={header['source']['commit']} dirty={header['source']['dirty']}\n")
         time.sleep(hold)
         try:
-            command(["make", "smoke", "FEATURES="])
+            command(["make", "smoke", "FEATURES=", "CH5_INIT_APP=forkexec"])
             command(["make", "smoke-la", "FEATURES="])
             fault("riscv64")
             fault("loongarch64")
         finally:
             # Do not leave fault binaries as the developer's default artifacts.
-            command(["make", "-k", "smoke", "smoke-la", "FEATURES="])
+            command(["make", "-k", "smoke", "smoke-la", "FEATURES=", "CH5_INIT_APP=forkexec"])
         emit("[demo] Normal artifacts restored. Team review and official tests still required.\n")
         time.sleep(hold)
     return header, events, time.monotonic() - start

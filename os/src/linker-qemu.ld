@@ -1,3 +1,5 @@
+/* Source: rCore-Tutorial-v3/ch5@a55bd5598a19cd5878af9bd8211540cff48dd4d1, GPL-3.0.
+ * Imported/adapted 2026-11-17; see THIRD_PARTY.md. */
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 BASE_ADDRESS = 0x80200000;
@@ -9,7 +11,7 @@ SECTIONS
 
     stext = .;
     .text : {
-        *(.text.entry)
+        KEEP(*(.text.entry))
         . = ALIGN(4K);
         strampoline = .;
         *(.text.trampoline);
@@ -30,13 +32,14 @@ SECTIONS
     sdata = .;
     .data : {
         *(.data .data.*)
+        __global_pointer$ = . + 0x800;
         *(.sdata .sdata.*)
     }
 
     . = ALIGN(4K);
     edata = .;
     sbss_with_stack = .;
-    .bss : {
+    .bss (NOLOAD) : {
         *(.bss.stack)
         sbss = .;
         *(.bss .bss.*)

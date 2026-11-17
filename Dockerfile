@@ -16,6 +16,9 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-ini
        --component rustfmt,clippy --target riscv64gc-unknown-none-elf,loongarch64-unknown-none \
     && rm /tmp/rustup-init.sh
 WORKDIR /work
+# ch5 host procedural macros require a C linker, unlike the old boot-only crate.
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
 COPY . .
 ARG SOURCE_REV=unknown
 LABEL org.opencontainers.image.revision=${SOURCE_REV}

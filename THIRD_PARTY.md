@@ -1,24 +1,34 @@
-# 第三方来源与本次修改
+# 第三方来源、固定版本与团队适配
 
-查阅日期：2026-11-16。首次导入即记录基础版本，不将上游工作算作团队独创。
+更新：2026-11-17。当前功能基线为 **rCore-Tutorial-v3/ch5**；此前ch1启动验收保留为Git历史，不继续充当默认RV功能底座。
 
-上游：[rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，分支 `ch1`，固定提交 [`85fe952a04c4b671fef1beb2f470591ae7ea5123`](https://github.com/rcore-os/rCore-Tutorial-v3/tree/85fe952a04c4b671fef1beb2f470591ae7ea5123)。上游 LICENSE 原文保留于根目录；本次衍生代码采用 GPL-3.0-only。上游作者及各文件原贡献者的权利保留。本次修改日期为 2026-11-16。
+## rCore ch5
 
-| 本仓库 | 上游文件（相对于固定提交） | 使用方式与修改 |
-|---|---|---|
-| kernel/src/entry.S | os/src/entry.asm | 入口与 64 KiB 栈布局；增加 gp 初始化、屏蔽中断和返回兜底 |
-| kernel/linker.ld | os/src/linker-qemu.ld | 0x80200000、段布局与栈/BSS 边界；增加 KEEP、gp 符号、NOLOAD 与精确 ebss |
-| kernel/src/console.rs | os/src/console.rs | fmt::Write 与输出宏骨架；逐 UTF-8 字节输出，移除多余宏 |
-| kernel/src/main.rs | os/src/main.rs、os/src/lang_items.rs | no_std 入口、清 BSS 和 panic 组织方式；重写启动协议、自检、失败注入 |
-| kernel/src/sbi.rs | os/src/sbi.rs | 沿用 console_putchar/shutdown 接口思路；重新实现 ecall，移除 sbi-rt 依赖 |
-| kernel/src/entry-loongarch64.S、loongarch64.rs、kernel/linker-loongarch64.ld | 本团队新增平台探路 | 保留共用 rCore 衍生段/栈结构；自行实现 PLV0 直接地址入口、UART 与 GED。仅依据 QEMU v8.2.2 和 ISA 的硬件 ABI，未复制 QEMU 或获奖内核实现；原始资料及验证见 docs/background-alignment.md |
+- 上游：[rcore-os/rCore-Tutorial-v3](https://github.com/rcore-os/rCore-Tutorial-v3)，分支ch5，固定提交 [`a55bd5598a19cd5878af9bd8211540cff48dd4d1`](https://github.com/rcore-os/rCore-Tutorial-v3/tree/a55bd5598a19cd5878af9bd8211540cff48dd4d1)，2026-07-03。
+- 原样导入范围：上游跟踪的os/和user/，65个源码/配置文件；原文件SHA-256及路径见tools/rcore-ch5-source.json。上游固件、IDE/CI配置与构建产物未导入。根LICENSE保留GPLv3原文，rCore衍生代码采用GPL-3.0-only，原作者权利保留。
+- 独立原版验证：现有Rust1.99.1编译，QEMU8.2.2/OpenSBI1.7执行官方TEST=1对应教学程序，11项正常和1项预期失败均正确，退出0。不是本届比赛成绩。
 
-新写的 Makefile、Python/启动脚本、测试与文档同样采用 GPL-3.0-only。Cargo.lock 只有本工程，无第三方 Rust crate。SBI ABI 依据 [RISC-V SBI 原始规范](https://github.com/riscv-non-isa/riscv-sbi-doc)，不是复制其实现。
+| 文件范围 | 实际适配 |
+|---|---|
+| os/src/mm、task、trap、syscall、sync；user/src | 完整保留ch5教学逻辑：Sv39、ELF、用户态、进程和原有syscall；加来源头。程序均是上游复用，不记作本队新写的比赛功能 |
+| os/build.rs、os/src/main.rs | 应用表生成改到OUT_DIR；从根target读取实际ELF，initproc别名选择forkexec/usertests/原initproc；跟踪环境与每个ELF，不覆盖原程序；启动标志和故障注入，include链接脚本使改布局触发重链 |
+| os/src/entry.asm、linker-qemu.ld | 基于ch5布局，带回已有A的gp/屏蔽中断/16KiB应急栈/早期异常向量补丁，保留trampoline；正常后ch5 trap接管stvec |
+| os/src/lang_items.rs、task/mod.rs | 统一PANIC诊断，真实PID1退出时记录退出码后沿用SBI关机；未伪造用户测试输出 |
+| os/src/mm/address.rs、frame_allocator.rs、memory_set.rs；sync/up.rs；task/pid.rs、processor.rs；trap/mod.rs | 当前Clippy的文档/contains/自动解引用/同型转换等兼容修正；schedule标为unsafe并明确调用前提；只允许上游教学构造器new_without_default风格，Rust warnings仍deny |
+| os/.cargo、os/Makefile、user/Makefile | 明确链接脚本与根入口；取消编译时自动安装工具；依赖锁定/离线；保留原有user程序源码 |
 
-QEMU、OpenSBI、GDB 和系统动态库来自 Ubuntu 官方软件源，仅用于开发环境；它们的二进制和许可证包未复制入 Git。下载包的固定版本与 SHA-256 在 tools/ubuntu-packages.lock，`.tools/` 完全忽略。
+各Rust/汇编/链接脚本文件头记录完整ch5提交及本次适配时间。逐文件原始哈希可用于对照原版；后续改动以Git diff为准，不伪称仍是原样源码。
 
-UMI 和 Maturin 只做工程/设计阅读，未复制代码、依赖库、镜像或固件，阅读范围见 docs/research.md。以后导入任何第三方模块，应同时更新本表、源文件头与设计文档，说明基础版本、许可证、实际修改及其作用。
+## Cargo依赖
 
-补充背景后已知历史团队功能建议为 ch5；本启动 PR 仍明确以已验证 ch1 为基础，不伪称导入完整 ch5，原因与 B/C 边界见 docs/background-alignment.md。用户完整对话记录未上传到仓库。
+os/Cargo.lock与user/Cargo.lock固定22个第三方包版本和registry checksum；vendor/为cargo vendor原样副本，保留各包Cargo.toml、.cargo-checksum.json和许可证。没有修改或重新宣称其代码作者；.gitattributes仅把vendor标为第三方，仍可查看全部源码。首次解析锁文件后，实际构建使用--locked --offline，不需要crates.io缓存。包清单与许可证见docs/dependencies.md。
 
-质量拓展：两架构致命异常入口/独立应急栈、共用诊断、ELF/验收/演示工具为本次新增。CSR 与异常编号依据 [RISC-V supervisor ISA](https://docs.riscv.org/reference/isa/v20260120/priv/supervisor.html)、[LoongArch Volume 1](https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html)；未复制其文本或实现。asciicast 输出格式依据官方 v2 规范，视频字体和 FFmpeg/Pillow 仅是宿主可选依赖，不打包入 Git。Docker 基础镜像为 Canonical 官方 ECR 发布物，digest 与来源见环境文档。
+## 早期LA启动探路
+
+kernel/仅为LoongArch单核启动、UART/GED、早期致命异常与关机，尚非完整ch5移植。共用启动组织曾衍生自[rCore ch1@85fe952](https://github.com/rcore-os/rCore-Tutorial-v3/tree/85fe952a04c4b671fef1beb2f470591ae7ea5123)，GPL；平台硬件ABI依据QEMU8.2.2/LoongArch原始规范自写，未复制完整获奖内核。旧RV ch1的entry/SBI/linker已从当前默认工程删除。
+
+SBI/ISA事实依据[RISC-V SBI规范](https://github.com/riscv-non-isa/riscv-sbi-doc)、[RISC-V supervisor ISA](https://docs.riscv.org/reference/isa/v20260120/priv/supervisor.html)、[LoongArch Volume1](https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html)。旧来源与实验见历史周报及background-alignment；UMI、Maturin仅阅读，未复制。
+
+## 工程与工具
+
+团队新增Make/Python/测试/文档采用GPL-3.0-only；AGENTS与project-contract记录用户选择和分工。QEMU/OpenSBI/GDB来自Ubuntu官方包，只用于环境，不把其二进制入Git。Docker使用Canonical官方Ubuntu镜像摘要；视频只回放实际捕获输出，字体/FFmpeg/Pillow不打包。私人对话全文、构建缓存、ELF、镜像、日志和视频均不入Git。

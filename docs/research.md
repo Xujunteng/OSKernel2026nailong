@@ -60,12 +60,12 @@
 
 **本周采用：**构建/运行分层、SBI 可替换、保留串口和 GDB 证据，fmt/lint/test/smoke 的统一检查入口。**不采用：**整套异步框架、任务窃取或大量外部模块。两项目的任何源码均未复制。
 
-## rCore 教学基线选择与差距
+## rCore 教学基线选择与差距（2026-11-17更正）
 
-上游 [rCore-Tutorial-v3/ch1 固定提交](https://github.com/rcore-os/rCore-Tutorial-v3/tree/85fe952a04c4b671fef1beb2f470591ae7ea5123)，提交日期 2026-07-03。先阅读完整的入口、链接脚本、main、console、SBI、panic，再在 `/tmp` 对该提交独立编译并用相同 OpenSBI/QEMU 启动，实际看到 `[kernel] Hello, world!` 并正常关机。随后仅适配最小骨架到团队仓库，实际再次验证。没有直接依赖会漂移的 `ch1` 或 `master`。
+团队在完整背景第5、6轮已选择ch5。最初A在分享页不可读时采用ch1@85fe952作启动支线，后来仍保留默认ch1，没有实际落实该选择；这属于本次纠正的偏差，不能继续以“启动范围”代替功能基线。
 
-选择 ch1 是因为本周 A 目标是 boot 链和工程基础；完整后续章节/获奖内核会提前引入队友模块。补充记录显示历史最终建议团队从 ch5 发展程序功能，本次保留已验证的 ch1 启动支线，并明确与 B 的程序运行工作衔接，不伪称已导入或运行完整 ch5。上游稳定编译器已可工作，故固定到本机现有 Rust 1.99.1；移除 log/sbi-rt 依赖并按 [SBI 原始 ABI](https://github.com/riscv-non-isa/riscv-sbi-doc/blob/master/src/ext-sys-reset.adoc) 实现两个调用。修改明细见 THIRD_PARTY.md。
+当前采用[官方ch5固定提交a55bd5598a19cd5878af9bd8211540cff48dd4d1](https://github.com/rcore-os/rCore-Tutorial-v3/tree/a55bd5598a19cd5878af9bd8211540cff48dd4d1)，先在/tmp独立验证原版完整教学测试（11个正常+1个预期失败，均正确，退出0），再导入团队仓库。沿用已工作的Rust1.99.1，不切换nightly；22个crate锁定版本/校验，原样vendor随源码交付，保留各许可证。完整os/user及实际适配见THIRD_PARTY.md。
 
-教学 ch1 只有 S-mode 入口、段初始化和输出/关机。竞赛仍需补齐用户态 ELF/ABI、异常与系统调用、地址空间/页帧、任务/进程、文件与设备、测试集要求的语义和 LA 后续完整平台适配。教学 easy-fs 也不能未经核对就替代历史评测的 EXT4 镜像。本周不把高级功能提前导入，不输出冒充官方评分标记的假测例结果。
+默认RV已有ch5继承的Sv39、trap、ELF装载与fork/exec/wait/exit链路；默认自动运行上游forkexec并执行hello_world、等待退出，支持可选完整usertests和交互shell。它们均是教学程序，不是比赛测例成绩。LA仍是独立启动探路，尚无用户态/页表完整移植。比赛EXT4、磁盘程序装载、Linux ABI覆盖、官方测试脚本/镜像和完整LA仍需按A/B/C分工推进，不能把教学内嵌ELF或easy-fs当比赛盘。
 
-同日质量拓展再次读取官网页签/公告及技术方案，PDF 与首次下载一致（SHA 见 docs/week1-quality.md）。未找到任意功能自动加分条款；依据上述实际权重补强材料与可靠性，不把本地异常测试当官方通过率。
+完整背景已重新读取，其他口径更正和持久约定见project-contract.md；旧周报仅作当时的ch1历史验收。官方规则已确认/历史参考/待确认的分类保持前文，不因为本次迁移而虚构本届绑定。

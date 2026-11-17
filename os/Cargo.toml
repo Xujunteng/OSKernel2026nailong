@@ -18,3 +18,8 @@ fdt = "0.2.0-alpha2"
 
 [profile.release]
 debug = true
+
+[features]
+boot-panic = []
+boot-hang = []
+boot-fault = []

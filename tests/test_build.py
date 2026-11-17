@@ -5,22 +5,46 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from support import copy_build_tree, qemu_environment, qemu_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class BuildTests(unittest.TestCase):
+    def test_parallel_default_build_produces_two_real_architectures(self):
+        with tempfile.TemporaryDirectory(prefix="nailong-dual-build-") as directory:
+            root = Path(directory)
+            copy_build_tree(root)
+            result = subprocess.run(["make", "-j2", "all"], cwd=root,
+                                    capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for name, machine, entry in (("kernel-rv", 243, 0x80200000),
+                                         ("kernel-la", 258, 0x200000)):
+                data = (root / name).read_bytes()
+                self.assertEqual(int.from_bytes(data[18:20], "little"), machine)
+                self.assertEqual(int.from_bytes(data[24:32], "little"), entry)
+
+    def test_changed_user_elf_is_reembedded_in_kernel(self):
+        with tempfile.TemporaryDirectory(prefix="nailong-user-rebuild-") as directory:
+            root = Path(directory)
+            copy_build_tree(root)
+            for marker in ("first-user-version", "second-user-version"):
+                source = root / "user/src/bin/hello_world.rs"
+                original = (ROOT / "user/src/bin/hello_world.rs").read_text()
+                source.write_text(original.replace("Hello world from user mode program!", marker))
+                result = subprocess.run(["make", "build"], cwd=root,
+                                        capture_output=True, text=True, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(marker.encode(), (root / "kernel-rv").read_bytes())
+
     def test_loongarch_elf_and_linker_change(self):
         with tempfile.TemporaryDirectory(prefix="nailong-la-linker-test-") as directory:
             root = Path(directory)
-            for name in ("kernel", ".cargo"):
-                shutil.copytree(ROOT / name, root / name)
-            for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "Makefile"):
-                shutil.copyfile(ROOT / name, root / name)
+            copy_build_tree(root)
 
             def build_entry():
                 result = subprocess.run(["make", "build-la"], cwd=root, capture_output=True,
-                                        text=True, timeout=30)
+                                        text=True, timeout=120)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 data = (root / "kernel-la").read_bytes()
                 self.assertEqual(data[:6], b"\x7fELF\x02\x01")
@@ -32,18 +56,19 @@ class BuildTests(unittest.TestCase):
             linker.write_text(linker.read_text().replace("0x200000", "0x400000"))
             self.assertEqual(build_entry(), 0x400000)
 
+    @unittest.skipUnless(all(Path(qemu_tool(a)).is_file() for a in ("riscv64", "loongarch64")),
+                         "real QEMU tools required for artifact execution")
     def test_cargo_environment_cannot_redirect_published_artifact(self):
         with tempfile.TemporaryDirectory(prefix="nailong-cargo-env-test-") as directory:
             root = Path(directory)
-            for name in ("kernel", ".cargo"):
-                shutil.copytree(ROOT / name, root / name)
-            for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "Makefile"):
-                shutil.copyfile(ROOT / name, root / name)
+            copy_build_tree(root)
             first = subprocess.run(["make", "all"], cwd=root, capture_output=True,
-                                   text=True, timeout=30)
+                                   text=True, timeout=120)
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-            source = root / "kernel/src/main.rs"
+            source = root / "os/src/main.rs"
             original = source.read_text()
+            la_source = root / "kernel/src/main.rs"
+            la_original = la_source.read_text()
             for index, override in enumerate((
                 {"CARGO_TARGET_DIR": str(root / "alternate-target")},
                 {"CARGO_BUILD_TARGET": "x86_64-unknown-linux-gnu"},
@@ -51,25 +76,28 @@ class BuildTests(unittest.TestCase):
                 with self.subTest(override=override):
                     marker = f"[boot] ready rebuilt-{index}"
                     source.write_text(original.replace("[boot] ready", marker))
-                    env = os.environ.copy()
+                    la_source.write_text(la_original.replace("[boot] ready", marker))
+                    env = qemu_environment()
                     env.update(override)
                     result = subprocess.run(["make", "all"], cwd=root, env=env,
-                                            capture_output=True, text=True, timeout=30)
+                                            capture_output=True, text=True, timeout=120)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertTrue(marker.encode() in (root / "kernel-rv").read_bytes(),
-                                    "Published kernel-rv does not contain the rebuilt marker")
+                    # ch5's constant console text can be optimized into immediate
+                    # instructions; execute each ELF rather than grep its bytes.
+                    for runner in ("qemu.sh", "qemu-la.sh"):
+                        boot = subprocess.run(["sh", f"scripts/{runner}"], cwd=root, env=env,
+                                              capture_output=True, text=True, timeout=15)
+                        self.assertEqual(boot.returncode, 0, boot.stdout + boot.stderr)
+                        self.assertIn(marker, boot.stdout, "Published ELF is stale")
 
     def test_linker_change_rebuilds_kernel_entry(self):
         with tempfile.TemporaryDirectory(prefix="nailong-linker-test-") as directory:
             root = Path(directory)
-            for name in ("kernel", ".cargo"):
-                shutil.copytree(ROOT / name, root / name)
-            for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "Makefile"):
-                shutil.copyfile(ROOT / name, root / name)
+            copy_build_tree(root)
 
             def build_entry():
                 result = subprocess.run(["make", "all"], cwd=root, capture_output=True,
-                                        text=True, timeout=30)
+                                        text=True, timeout=120)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 # ELF64 little-endian e_entry; no host readelf dependency.
                 data = (root / "kernel-rv").read_bytes()
@@ -77,7 +105,7 @@ class BuildTests(unittest.TestCase):
                 return int.from_bytes(data[24:32], "little")
 
             self.assertEqual(build_entry(), 0x80200000)
-            linker = root / "kernel/linker.ld"
+            linker = root / "os/src/linker-qemu.ld"
             linker.write_text(linker.read_text().replace("0x80200000", "0x80400000"))
             self.assertEqual(build_entry(), 0x80400000)
 

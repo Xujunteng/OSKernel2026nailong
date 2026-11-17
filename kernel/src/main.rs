@@ -1,4 +1,4 @@
-//! Week-one bootstrap. Entry/BSS pattern adapted from rCore-Tutorial-v3/ch1,
+//! LoongArch boot-only probe. Entry/BSS pattern adapted from rCore-Tutorial-v3/ch1,
 //! commit 85fe952a04c4b671fef1beb2f470591ae7ea5123, GPL-3.0.
 //! Modified 2026-11-16: boot protocol, self-checks and failure injection.
 //! See THIRD_PARTY.md. This is a single-hart teaching baseline.
@@ -14,18 +14,13 @@ mod console;
 #[cfg(target_arch = "loongarch64")]
 #[path = "loongarch64.rs"]
 mod platform;
-#[cfg(target_arch = "riscv64")]
-#[path = "sbi.rs"]
-mod platform;
+#[cfg(not(target_arch = "loongarch64"))]
+compile_error!("The RV ch5 kernel is built from os/: use make build");
 
-#[cfg(target_arch = "riscv64")]
-global_asm!(include_str!("entry.S"));
 #[cfg(target_arch = "loongarch64")]
 global_asm!(include_str!("entry-loongarch64.S"));
 // Make rustc dep-info track layout edits, so Cargo relinks on linker-only changes.
 // An anonymous unused constant adds no bytes to the kernel image.
-#[cfg(target_arch = "riscv64")]
-const _: &[u8] = include_bytes!("../linker.ld");
 #[cfg(target_arch = "loongarch64")]
 const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
 
