@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run a boot process to completion; validate output and preserve its log."""
 import argparse
+from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
@@ -8,8 +9,73 @@ import re
 import signal
 import subprocess
 import sys
+import time
 
 MARKERS = (b"[boot] rust_main", b"[boot] ready")
+
+
+@dataclass
+class BootResult:
+    output: bytes
+    returncode: int | None
+    timed_out: bool
+    elapsed: float
+    reason: str | None
+
+    @property
+    def passed(self):
+        return self.reason is None
+
+
+def run_boot(command, timeout, log_path, arch=None):
+    """Supervise one actual process group; never infer success from compilation."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be finite and positive")
+    started = time.monotonic()
+    output, code, timed_out, interrupted = b"", None, False, False
+    try:
+        log_path = Path(log_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        # Open before starting the child so an unwritable log cannot leave it running.
+        with log_path.open("wb") as log:
+            try:
+                process = subprocess.Popen(command, stdout=subprocess.PIPE,
+                                           stderr=subprocess.STDOUT, start_new_session=True)
+            except OSError as error:
+                return BootResult(output, code, False, time.monotonic() - started,
+                                  f"cannot start boot command: {error}")
+            try:
+                output, _ = process.communicate(timeout=timeout)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+                timed_out = isinstance(error, subprocess.TimeoutExpired)
+                interrupted = not timed_out
+                # Kill the whole group, including a launcher shell's child QEMU.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                output, _ = process.communicate()
+            code = process.returncode
+            log.write(output)
+    except OSError as error:
+        return BootResult(output, code, timed_out, time.monotonic() - started,
+                          f"cannot write boot log: {error}")
+    reason = None
+    if interrupted:
+        reason = "interrupted"
+    elif timed_out:
+        reason = f"timeout after {timeout:g}s"
+    elif re.search(rb"panic|panicked|fatal", output, re.IGNORECASE):
+        reason = "panic/fatal output"
+    elif code != 0:
+        reason = f"boot command exit {code}"
+    elif any(marker not in output for marker in MARKERS):
+        reason = "missing kernel boot markers"
+    elif output.index(MARKERS[0]) >= output.index(MARKERS[1]):
+        reason = "boot marker order is invalid"
+    elif arch and f"[boot] arch={arch}".encode() not in output.splitlines():
+        reason = f"missing or mismatched architecture marker: {arch}"
+    return BootResult(output, code, timed_out, time.monotonic() - started, reason)
 
 
 def main():
@@ -24,53 +90,11 @@ def main():
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("a boot command is required after --")
-    try:
-        args.log.parent.mkdir(parents=True, exist_ok=True)
-        # Open before starting the child so an unwritable log cannot leave it running.
-        with args.log.open("wb") as log:
-            try:
-                process = subprocess.Popen(command, stdout=subprocess.PIPE,
-                                           stderr=subprocess.STDOUT, start_new_session=True)
-            except OSError as error:
-                print(f"FAIL: cannot start boot command: {error}", file=sys.stderr)
-                return 1
-            timed_out = False
-            try:
-                output, _ = process.communicate(timeout=args.timeout)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
-                timed_out = isinstance(error, subprocess.TimeoutExpired)
-                # Kill the whole group, including a launcher shell's child QEMU.
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                output, _ = process.communicate()
-                if not timed_out:
-                    log.write(output)
-                    print("FAIL: interrupted", file=sys.stderr)
-                    return 130
-            log.write(output)
-    except OSError as error:
-        print(f"FAIL: cannot write boot log: {error}", file=sys.stderr)
-        return 1
-
-    sys.stdout.write(output.decode("utf-8", errors="replace"))
-    reason = None
-    if timed_out:
-        reason = f"timeout after {args.timeout:g}s"
-    elif re.search(rb"panic|panicked|fatal", output, re.IGNORECASE):
-        reason = "panic/fatal output"
-    elif process.returncode != 0:
-        reason = f"boot command exit {process.returncode}"
-    elif any(marker not in output for marker in MARKERS):
-        reason = "missing kernel boot markers"
-    elif output.index(MARKERS[0]) >= output.index(MARKERS[1]):
-        reason = "boot marker order is invalid"
-    elif args.arch and f"[boot] arch={args.arch}".encode() not in output.splitlines():
-        reason = f"missing or mismatched architecture marker: {args.arch}"
-    if reason:
-        print(f"FAIL: {reason}; log: {args.log}", file=sys.stderr)
-        return 1
+    result = run_boot(command, args.timeout, args.log, args.arch)
+    sys.stdout.write(result.output.decode("utf-8", errors="replace"))
+    if not result.passed:
+        print(f"FAIL: {result.reason}; log: {args.log}", file=sys.stderr)
+        return 130 if result.reason == "interrupted" else 1
     print(f"PASS: kernel booted and shut down; log: {args.log}")
     return 0
 

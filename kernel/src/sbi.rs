@@ -5,6 +5,12 @@ use core::arch::asm;
 
 pub const NAME: &str = "riscv64";
 
+#[cfg(feature = "boot-fault")]
+pub fn inject_fault() -> ! {
+    // SAFETY: intentional illegal instruction, handled by our fatal boot vector.
+    unsafe { asm!(".word 0", options(noreturn)) }
+}
+
 pub fn console_putchar(byte: u8) {
     // SAFETY: OpenSBI provides legacy console extension 0x1. No memory is
     // passed; a0/a1 are declared clobbered and remaining registers preserved.

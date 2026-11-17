@@ -11,6 +11,8 @@ _start:
     la gp, __global_pointer$
     .option pop
     la sp, boot_stack_top
+    la t0, __boot_exception
+    csrw stvec, t0
     # a0 = boot hart ID, a1 = device tree address, supplied by OpenSBI.
     call rust_main
 1:
@@ -24,3 +26,26 @@ boot_stack_lower_bound:
     .space 4096 * 16
     .globl boot_stack_top
 boot_stack_top:
+
+    # A fatal boot exception never returns to the interrupted context.
+    .section .text.boot_exception
+    .balign 4
+    .globl __boot_exception
+__boot_exception:
+    mv a3, sp
+    la sp, boot_fault_stack_top
+    csrr a0, scause
+    csrr a1, sepc
+    csrr a2, stval
+    call boot_exception
+2:
+    wfi
+    j 2b
+
+    .section .bss.stack
+    .balign 16
+    .globl boot_fault_stack_lower_bound
+boot_fault_stack_lower_bound:
+    .space 4096 * 4
+    .globl boot_fault_stack_top
+boot_fault_stack_top:

@@ -12,6 +12,10 @@ _start:
     ori $t0, $zero, 1
     csrwr $t0, 0x2
     la.local $sp, boot_stack_top
+    # One aligned entry for all general exceptions (ECFG.VS=0, IRQs off).
+    csrwr $zero, 0x4
+    la.local $t0, __boot_exception
+    csrwr $t0, 0xc
     csrrd $a0, 0x20
     # QEMU v8.2.2 virt places the FDT at physical 1 MiB; not parsed yet.
     li.d $a1, 0x100000
@@ -27,3 +31,28 @@ boot_stack_lower_bound:
     .space 4096 * 16
     .globl boot_stack_top
 boot_stack_top:
+
+    .section .text.boot_exception
+    # EENTRY alignment: conservatively use a full page across ISA revisions.
+    .balign 4096
+    .globl __boot_exception
+__boot_exception:
+    move $a3, $sp
+    la.local $sp, boot_fault_stack_top
+    csrrd $a0, 0x5
+    srli.d $a0, $a0, 16
+    andi $a0, $a0, 0x3f
+    csrrd $a1, 0x6
+    csrrd $a2, 0x7
+    bl boot_exception
+.Lfault_park:
+    idle 0
+    b .Lfault_park
+
+    .section .bss.stack
+    .balign 16
+    .globl boot_fault_stack_lower_bound
+boot_fault_stack_lower_bound:
+    .space 4096 * 4
+    .globl boot_fault_stack_top
+boot_fault_stack_top:
