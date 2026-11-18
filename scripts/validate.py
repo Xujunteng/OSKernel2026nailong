@@ -23,6 +23,17 @@ ARCHES = {
 IGNORED = {".git", ".tools", ".superpowers", "target", "build", "__pycache__"}
 
 
+def root_make(*args):
+    """Pin builds that inspect and restore the public root artifacts."""
+    return ["make", *args, "RV_KERNEL=kernel-rv", f"RV_TARGET_DIR={ROOT / 'target'}"]
+
+
+def root_boot(arch):
+    _, binary, script = ARCHES[arch]
+    kernel_var = "KERNEL" if arch == "riscv64" else "KERNEL_LA"
+    return ["env", f"{kernel_var}={ROOT / binary}", "sh", str(ROOT / "scripts" / script)]
+
+
 def source_identity(root):
     root = Path(root)
     digest = hashlib.sha256()
@@ -139,7 +150,7 @@ def main():
 
     def boot(arch, name, kind=None, meta=None):
         log = out / f"{name}.log"
-        result = run_boot(["sh", str(ROOT / "scripts" / ARCHES[arch][2])],
+        result = run_boot(root_boot(arch),
                           min(args.timeout, 2) if kind == "hang" else args.timeout, log, arch)
         passed = (expected_failure(kind, arch, result.output, result.timed_out,
                                    result.returncode, meta or {}) if kind else result.passed)
@@ -151,11 +162,12 @@ def main():
         return passed
 
     try:
-        build(["make", "all", "check", "FEATURES=", "CH5_INIT_APP=forkexec", "SMOKE_PROFILE=ch5-forkexec"], "initial-check")
+        build(root_make("all", "check", "FEATURES=", "CH5_INIT_APP=forkexec",
+                        "SMOKE_PROFILE=ch5-forkexec"), "initial-check")
         for tool, command in (("rustc", ["rustc", "--version"]),
                               ("cargo", ["cargo", "--version"]),
-                              ("qemu-rv", ["sh", "scripts/qemu.sh", "--version"]),
-                              ("qemu-la", ["sh", "scripts/qemu-la.sh", "--version"])):
+                              ("qemu-rv", [*root_boot("riscv64"), "--version"]),
+                              ("qemu-la", [*root_boot("loongarch64"), "--version"])):
             report["tool_versions"][tool] = subprocess.check_output(
                 command, cwd=ROOT, text=True, stderr=subprocess.STDOUT, timeout=10).splitlines()[0]
         for arch, (_, binary, _) in ARCHES.items():
@@ -165,15 +177,16 @@ def main():
         for kind in ("panic", "fault", "hang"):
             for arch, (target, binary, _) in ARCHES.items():
                 name = f"{arch}-{kind}"
-                build(["make", target, f"FEATURES=boot-{kind}", "CH5_INIT_APP=forkexec",
-                       "SMOKE_PROFILE=ch5-forkexec"], f"build-{name}")
+                build(root_make(target, f"FEATURES=boot-{kind}", "CH5_INIT_APP=forkexec",
+                                "SMOKE_PROFILE=ch5-forkexec"), f"build-{name}")
                 meta = inspect_elf(ROOT / binary, arch)
                 boot(arch, name, kind, meta)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         report["errors"].append(f"{type(error).__name__}: {error}")
     finally:
         try:
-            build(["make", "-k", "all", "FEATURES=", "CH5_INIT_APP=forkexec", "SMOKE_PROFILE=ch5-forkexec"], "restore-normal")
+            build(root_make("-k", "all", "FEATURES=", "CH5_INIT_APP=forkexec",
+                            "SMOKE_PROFILE=ch5-forkexec"), "restore-normal")
             restored_boots = []
             for arch in ARCHES:
                 restored = inspect_elf(ROOT / ARCHES[arch][1], arch)

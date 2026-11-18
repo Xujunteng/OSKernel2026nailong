@@ -21,6 +21,8 @@
 
 额外兼容修正：os/src/syscall/fs.rs按SBI legacy规范把usize::MAX（-1）识别为无输入，保留有效NUL，修复OpenSBI1.7下交互shell空闲时喷出0xff并分配失败。应用枚举只取.rs及main.rs目录，与Cargo自动发现一致。监督器/恢复显式固定入口和profile；混合运行工作流在同一make内串行，普通双架构all保持并行。以上均有实际失败回归与修复记录。
 
+2026-11-18 A 第二周修复。RV 用户缓冲区转换增加 Sv39 用户地址范围、叶页表项和读写权限检查。现有 `read`、`write` 对无效缓冲区返回 `-EFAULT`。教学套件使用自己的 Cargo 内核输出与 ELF，避免覆盖默认启动产物。
+
 ## Cargo依赖
 
 os/Cargo.lock与user/Cargo.lock固定22个第三方包版本和registry checksum；vendor/为cargo vendor原样副本，保留各包Cargo.toml、.cargo-checksum.json和许可证。没有修改或重新宣称其代码作者；.gitattributes仅把vendor标为第三方，仍可查看全部源码。首次解析锁文件后，实际构建使用--locked --offline，不需要crates.io缓存。包清单与许可证见docs/dependencies.md。

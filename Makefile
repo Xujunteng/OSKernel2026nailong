@@ -2,6 +2,8 @@
 TARGET := riscv64gc-unknown-none-elf
 LA_TARGET := loongarch64-unknown-none
 TARGET_DIR := $(CURDIR)/target
+RV_TARGET_DIR ?= $(TARGET_DIR)
+RV_KERNEL ?= kernel-rv
 # Inherited flags must not replace the checked-in per-package linker scripts.
 CARGO := env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS -u CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS cargo
 CH5_INIT_APP := forkexec
@@ -25,8 +27,9 @@ apps:
 	cd user && $(CARGO) build --target $(TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline
 
 build: apps
-	cd os && $(CH5_ENV) $(CARGO) build --target $(TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
-	cp "$(TARGET_DIR)/$(TARGET)/release/os" kernel-rv
+	cd os && $(CH5_ENV) $(CARGO) build --target $(TARGET) --target-dir "$(abspath $(RV_TARGET_DIR))" --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
+	mkdir -p "$(dir $(RV_KERNEL))"
+	cp "$(RV_TARGET_DIR)/$(TARGET)/release/os" "$(RV_KERNEL)"
 
 # LA remains a boot-only platform probe; full ch5 userspace is not ported yet.
 build-la:
@@ -34,15 +37,17 @@ build-la:
 	cp "$(TARGET_DIR)/$(LA_TARGET)/release/nailong-kernel" kernel-la
 
 run: build
-	sh scripts/qemu.sh
+	KERNEL="$${KERNEL:-$(abspath $(RV_KERNEL))}" sh scripts/qemu.sh
 run-la: build-la
 	sh scripts/qemu-la.sh
 smoke: build
-	python3 scripts/smoke.py --arch riscv64 --profile $(SMOKE_PROFILE) --timeout $(TIMEOUT) --log $(LOG) -- sh scripts/qemu.sh
+	KERNEL="$(abspath $(RV_KERNEL))" python3 scripts/smoke.py --arch riscv64 --profile $(SMOKE_PROFILE) --timeout $(TIMEOUT) --log $(LOG) -- sh scripts/qemu.sh
 smoke-la: build-la
-	python3 scripts/smoke.py --arch loongarch64 --timeout $(TIMEOUT) --log $(LA_LOG) -- sh scripts/qemu-la.sh
+	KERNEL_LA="$(CURDIR)/kernel-la" python3 scripts/smoke.py --arch loongarch64 --timeout $(TIMEOUT) --log $(LA_LOG) -- sh scripts/qemu-la.sh
 smoke-ch5-tests:
-	$(MAKE) smoke CH5_INIT_APP=usertests SMOKE_PROFILE=ch5-usertests LOG=build/ch5-usertests.log FEATURES=
+	$(MAKE) smoke CH5_INIT_APP=usertests SMOKE_PROFILE=ch5-usertests \
+		RV_TARGET_DIR="$(TARGET_DIR)/ch5-usertests" RV_KERNEL=build/kernels/ch5-usertests.elf \
+		LOG=build/ch5-usertests.log FEATURES=
 test:
 	python3 -m unittest discover -s tests -v
 fmt:
@@ -59,11 +64,11 @@ validate:
 demo:
 	python3 scripts/record_demo.py
 debug: build
-	sh scripts/qemu.sh -S -gdb tcp:127.0.0.1:1234
+	KERNEL="$${KERNEL:-$(abspath $(RV_KERNEL))}" sh scripts/qemu.sh -S -gdb tcp:127.0.0.1:1234
 debug-la: build-la
 	sh scripts/qemu-la.sh -S -gdb tcp:127.0.0.1:1235
 gdb:
-	$(GDB) kernel-rv -ex 'target remote 127.0.0.1:1234' -ex 'break rust_main'
+	$(GDB) "$(RV_KERNEL)" -ex 'target remote 127.0.0.1:1234' -ex 'break rust_main'
 gdb-la:
 	$(GDB) kernel-la -ex 'target remote 127.0.0.1:1235' -ex 'break rust_main'
 env:
@@ -75,3 +80,10 @@ clean:
 	cargo clean --target-dir "$(TARGET_DIR)"
 	rm -f kernel-rv kernel-la
 	rm -rf build
+
+.PHONY: test-user-buffer
+test: test-user-buffer
+test-user-buffer:
+	mkdir -p build
+	rustc --edition=2024 --test os/src/mm/user_buffer.rs -o build/user-buffer-tests
+	build/user-buffer-tests

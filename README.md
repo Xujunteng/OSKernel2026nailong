@@ -47,7 +47,7 @@ pid 1: got child info:: pid 2, exit code: 0
 | `make build` / `make build-la` | 分别构建RV ch5 / LA探路，保留单架构入口 |
 | `make run` / `make run-la` | 默认RV自动forkexec后关机；LA自检关机 |
 | `make smoke` / `make smoke-la` | 真实运行、15秒超时、架构/顺序/PANIC/退出码核对；RV还要求用户执行/等待/退出 |
-| `make smoke-ch5-tests` | 运行上游完整usertests（11项正常+1项预期失败），不是官方赛题 |
+| `make smoke-ch5-tests` | 用独立的 `build/kernels/ch5-usertests.elf` 运行上游教学套件（11 项正常、1 项预期失败） |
 | `make run CH5_INIT_APP=initproc` | 原版initproc+交互shell，手动输入程序名；手动停止QEMU |
 | `make test` / `make check` | 回归；check另含格式、两架构Clippy和真实冒烟 |
 | `make validate` | 两架构14项运行矩阵、源码/工具/ELF证据，恢复默认forkexec和LA正常内核 |
@@ -58,7 +58,7 @@ pid 1: got child info:: pid 2, exit code: 0
 
 正常配置明确恢复：`make smoke smoke-la FEATURES= CH5_INIT_APP=forkexec`。boot-panic、boot-fault、boot-hang为互斥失败注入，只用于验收；不能用于比赛提交。挂起注入必须到达专属标记，普通超时或Panicked不会被算作预期挂起。validate会清空继承故障参数并固定默认入口；故障后只有两边正常启动/哈希核对通过才报告restored=true。
 
-同一make混合演示/完整教学/验收目标会串行，普通`make -j all`仍可并行；不同终端的独立流程请用各自worktree。
+可组合运行 `make build smoke-ch5-tests smoke`，最后的 `smoke` 会使用默认 RV 内核。其他专用 RV 验收目标可通过 `RV_TARGET_DIR` 和 `RV_KERNEL` 分开指定 Cargo 输出和内核 ELF，并把同一 ELF 路径传给启动器。完整演示与故障矩阵会写根目录产物，独立运行这些流程时请使用各自的 worktree。
 
 可覆盖QEMU、QEMU_LA、SBI、TIMEOUT、LOG、LA_LOG。RUSTFLAGS及编码版本在Make内清空以保护版本化链接配置；目标和输出目录显式固定。直接cargo构建RV时请从根Make进入，否则缺少应用ELF/入口选择会明确失败。
 
