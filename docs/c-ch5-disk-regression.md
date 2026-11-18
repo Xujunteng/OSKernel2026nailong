@@ -1,10 +1,18 @@
 # C 的 ch5 只读磁盘回归
 
-基线为 PR #5 的 `b779321c6c54d28deafd0c6b6576047c9dd2ea69`。EXT4 宿主测试从 PR #3 的 `881fa4f5b7d1fdeb55b04516b2e002cdc16c8f4b` 迁入，经 `#[path]` 编译 `os/src/disk/ext4.rs`。磁盘验收沿用 #5 的 legacy VirtIO MMIO `virtio-mmio-bus.0` 只读挂盘方式、串口 hex 解析和 QEMU 监督器。测试和脚本沿用仓库的 GPL-3.0-only。
+读盘回归最初基于 PR #5 的 `b779321c6c54d28deafd0c6b6576047c9dd2ea69`，产物隔离沿用目标分支 `feat/b-week1-user-programs` 的 `7d79356d93f341b43e78abdee90fce3571c6bb93`。EXT4 宿主测试从 PR #3 的 `881fa4f5b7d1fdeb55b04516b2e002cdc16c8f4b` 迁入，经 `#[path]` 编译 `os/src/disk/ext4.rs`。磁盘验收沿用 #5 的 legacy VirtIO MMIO `virtio-mmio-bus.0` 只读挂盘方式、串口 hex 解析和 QEMU 监督器。测试和脚本沿用仓库的 GPL-3.0-only。
 
 ## 复跑
 
-在 Ubuntu 的仓库根目录用 Bash 顺序运行。以下命令用独立目录保存 C 的复跑结果。`make check` 和默认 `make smoke` 构建无盘的 `forkexec`，`make smoke-disk` 构建 `disk-readonly` 加 `forkexec`，`make smoke-firstcase` 构建 `disk-firstcase` 后由盘内 `/musl/basic/write` 作为用户入口。每个启动目标都会重新发布对应的 `kernel-rv`，因此在一个工作树中串行运行。
+在 Ubuntu 的仓库根目录用 Bash 顺序运行。三个入口共用 `target/riscv64gc-unknown-none-elf/release` 下的用户程序，内核构建目录和 QEMU 启动路径如下。
+
+| 启动目标 | Cargo 内核构建目录 | QEMU 启动的 ELF | 用户入口 |
+|---|---|---|---|
+| `smoke` | `target/` | `kernel-rv` | 无盘 `forkexec` |
+| `smoke-disk` | `target/disk-readonly/` | `build/kernels/disk-readonly.elf` | 读盘验收后运行 `forkexec` |
+| `smoke-firstcase` | `target/disk-firstcase/` | `build/kernels/disk-firstcase.elf` | 盘内 `/musl/basic/write` |
+
+`make check` 中的宿主测试检查组合命令的构建、复制和启动路径。QEMU 回归在同一次 Make 调用中运行 `build smoke-disk smoke`，末尾的无盘启动必须完成 `forkexec` 并关机。
 
 ```bash
 (
@@ -18,7 +26,10 @@ mkdir -p "$out"
 test ! -e "$missing"
 
 make check > "$out/check.log" 2>&1
-make smoke-disk SD_IMAGE="$image" DISK_OUTPUT="$out/disk" > "$out/disk-pass.log" 2>&1
+make -n build smoke-disk smoke SD_IMAGE="$image" DISK_OUTPUT="$out/disk" \
+    LOG="$out/no-disk-serial.log" > "$out/combined-dry-run.log" 2>&1
+make build smoke-disk smoke SD_IMAGE="$image" DISK_OUTPUT="$out/disk" \
+    LOG="$out/no-disk-serial.log" > "$out/combined.log" 2>&1
 mkdir -p "$out/disk-success"
 cp "$out/disk/"* "$out/disk-success/"
 dd if="$image" of="$out/direct-lba2.bin" bs=512 skip=2 count=1 status=none
@@ -44,7 +55,6 @@ assert sorted(path.name for path in (out / 'disk').iterdir()) == ['result.json']
 PY
 
 make smoke-firstcase SD_IMAGE="$image" > "$out/firstcase.log" 2>&1
-make smoke LOG="$out/no-disk-serial.log" > "$out/no-disk.log" 2>&1
 )
 ```
 
@@ -52,4 +62,6 @@ C 的通过报告记录镜像、实际 QEMU 命令、内核 SHA-256 和逐字节
 
 B 的首题证据保存在 `build/firstcase/serial.log` 和 `build/firstcase/result.json`。默认无盘启动应看到 `forkexec` 子进程的 Hello、PID 1 成功回收子进程和 `init exited code=0`。
 
-本机联调记录位于 `build/ch5-disk-regression/`。启动命令、标准输出和退出码分别存为 `*.command`、`*.log`、`*.exit`，每次发布的 `kernel-rv` 哈希存为 `*.kernel-sha256`。镜像和日志保存在本地。
+组合命令的读盘串口归档在 `$out/disk-success/serial.log`，末尾无盘串口保存在 `$out/no-disk-serial.log`。
+
+首次迁移的本机联调记录位于 `build/ch5-disk-regression/`。启动命令、标准输出和退出码分别存为 `*.command`、`*.log`、`*.exit`，当时发布的 `kernel-rv` 哈希存为 `*.kernel-sha256`。镜像、构建产物和日志保存在本地。

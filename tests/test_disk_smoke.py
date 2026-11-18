@@ -1,5 +1,6 @@
-"""Host tests for serial framing and failure report replacement."""
+"""Host tests for disk kernel selection, serial framing and failure report replacement."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,6 +14,35 @@ EXPORT = (b'[disk] sector begin len=4\r\n'
           b'[disk] sector hex offset=00000000 000a\r\n'
           b'[disk] sector hex offset=00000002 fffe\r\n'
           b'[disk] sector end\r\n')
+
+
+class DiskBuildTests(unittest.TestCase):
+    def test_combined_make_publishes_and_boots_separate_kernels(self):
+        proc = subprocess.run(
+            ['make', '--no-print-directory', '-n', 'build', 'smoke-disk', 'smoke',
+             'SD_IMAGE=unused.img'],
+            cwd=ROOT, env={'PATH': os.environ['PATH']},
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        default_target = ROOT / 'target'
+        disk_target = default_target / 'disk-readonly'
+        disk_kernel = ROOT / 'build/kernels/disk-readonly.elf'
+        cargo_elf = Path('riscv64gc-unknown-none-elf/release/os')
+        lines = proc.stdout.splitlines()
+        builds = [line for line in lines if line.startswith('cd os &&')]
+        self.assertEqual(len(builds), 2, proc.stdout)
+        self.assertIn(f'--target-dir "{default_target}"', builds[0])
+        self.assertNotIn('--features disk-readonly', builds[0])
+        self.assertIn(f'--target-dir "{disk_target}"', builds[1])
+        self.assertIn('--features disk-readonly', builds[1])
+        self.assertEqual([line for line in lines if line.startswith('cp ')], [
+            f'cp "{default_target / cargo_elf}" "kernel-rv"',
+            f'cp "{disk_target / cargo_elf}" "{disk_kernel}"',
+        ])
+        boots = [line for line in lines if line.startswith('KERNEL=')]
+        self.assertEqual(len(boots), 2, proc.stdout)
+        self.assertTrue(boots[0].startswith(f'KERNEL="{disk_kernel}" python3 scripts/disk_smoke.py '), boots[0])
+        self.assertTrue(boots[1].startswith(f'KERNEL="{ROOT / "kernel-rv"}" python3 scripts/smoke.py '), boots[1])
 
 
 class DiskExportTests(unittest.TestCase):

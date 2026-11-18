@@ -5,6 +5,7 @@ TARGET_DIR := $(CURDIR)/target
 RV_TARGET_DIR ?= $(TARGET_DIR)
 RV_KERNEL ?= kernel-rv
 FIRSTCASE_KERNEL := $(CURDIR)/build/kernels/disk-firstcase.elf
+DISK_KERNEL := $(CURDIR)/build/kernels/disk-readonly.elf
 # Inherited flags must not replace the checked-in per-package linker scripts.
 CARGO := env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS -u CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS cargo
 CH5_INIT_APP := forkexec
@@ -59,8 +60,9 @@ smoke-firstcase:
 		RV_TARGET_DIR="$(TARGET_DIR)/disk-firstcase" RV_KERNEL="$(FIRSTCASE_KERNEL)"
 	KERNEL="$(FIRSTCASE_KERNEL)" python3 scripts/firstcase.py --image "$(SD_IMAGE)" --timeout 30
 smoke-disk:
-	$(MAKE) build FEATURES=disk-readonly CH5_INIT_APP=forkexec
-	KERNEL="$(CURDIR)/kernel-rv" python3 scripts/disk_smoke.py --image "$(SD_IMAGE)" --output "$(or $(DISK_OUTPUT),build/disk-readonly)" --timeout $(TIMEOUT)
+	$(MAKE) build FEATURES=disk-readonly CH5_INIT_APP=forkexec \
+		RV_TARGET_DIR="$(TARGET_DIR)/disk-readonly" RV_KERNEL="$(DISK_KERNEL)"
+	KERNEL="$(DISK_KERNEL)" python3 scripts/disk_smoke.py --image "$(SD_IMAGE)" --output "$(or $(DISK_OUTPUT),build/disk-readonly)" --timeout $(TIMEOUT)
 test-elf:
 	mkdir -p build
 	rustc --edition=2024 --test os/src/mm/linux_elf.rs -o build/linux-elf-tests
