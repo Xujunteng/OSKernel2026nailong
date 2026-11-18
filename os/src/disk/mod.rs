@@ -19,7 +19,11 @@ pub enum Error {
     AlreadyInitialized,
     Device(virtio_blk::Error),
     Filesystem(ext4::Error),
-    SampleLength { actual: usize },
+    SampleLength {
+        actual: usize,
+    },
+    #[cfg(not(feature = "disk-firstcase"))]
+    UnexpectedSectorRead,
 }
 
 impl core::fmt::Display for Error {
@@ -30,6 +34,8 @@ impl core::fmt::Display for Error {
             Self::Device(error) => write!(f, "block device: {:?}", error),
             Self::Filesystem(error) => write!(f, "EXT4: {:?}", error),
             Self::SampleLength { actual } => write!(f, "sample size {}, expected 154", actual),
+            #[cfg(not(feature = "disk-firstcase"))]
+            Self::UnexpectedSectorRead => write!(f, "out-of-range sector read succeeded"),
         }
     }
 }
@@ -97,6 +103,36 @@ pub fn read_file(path: &str, output: &mut [u8]) -> Result<usize, Error> {
     Ok(length)
 }
 
+fn export_bytes(label: &str, bytes: &[u8]) {
+    crate::println!("[disk] {} begin len={}", label, bytes.len());
+    for (index, chunk) in bytes.chunks(32).enumerate() {
+        crate::print!("[disk] {} hex offset={:08x} ", label, index * 32);
+        for byte in chunk {
+            crate::print!("{:02x}", byte);
+        }
+        crate::println!("");
+    }
+    crate::println!("[disk] {} end", label);
+}
+
+/// Read and export all 512 bytes at LBA 2 through the ch5 block driver.
+#[cfg(not(feature = "disk-firstcase"))]
+pub fn validate_sector() -> Result<(), Error> {
+    let mut storage = DISK.exclusive_access();
+    let disk = storage.as_mut().ok_or(Error::NotInitialized)?;
+    let mut sector = [0; 512];
+    disk.read_sector(2, &mut sector).map_err(Error::Device)?;
+    export_bytes("sector", &sector);
+    match disk.read_sector(disk.capacity(), &mut sector) {
+        Err(virtio_blk::Error::OutOfRange) => {
+            crate::println!("[disk] out-of-range read rejected: OutOfRange");
+            Ok(())
+        }
+        Err(error) => Err(Error::Device(error)),
+        Ok(()) => Err(Error::UnexpectedSectorRead),
+    }
+}
+
 /// Export C's actual sample bytes for the independent host SHA-256 check.
 /// No expected script content is supplied to or substituted by the guest.
 pub fn validate_sample() -> Result<(), Error> {
@@ -105,15 +141,7 @@ pub fn validate_sample() -> Result<(), Error> {
     if length != 154 {
         return Err(Error::SampleLength { actual: length });
     }
-    crate::println!("[disk] file begin len={}", length);
-    for (index, chunk) in bytes[..length].chunks(32).enumerate() {
-        crate::print!("[disk] file hex offset={:08x} ", index * 32);
-        for byte in chunk {
-            crate::print!("{:02x}", byte);
-        }
-        crate::println!("");
-    }
-    crate::println!("[disk] file end");
+    export_bytes("file", &bytes[..length]);
     match read_file("/musl/__nailong_missing_file__", &mut bytes) {
         Err(Error::Filesystem(ext4::Error::NotFound)) => {
             crate::println!("[disk] missing path rejected: NotFound");

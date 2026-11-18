@@ -13,10 +13,10 @@ LA_LOG ?= build/boot-la.log
 GDB ?= gdb-multiarch
 CH5_ENV = CH5_INIT_APP="$(CH5_INIT_APP)" CH5_APP_DIR="$(TARGET_DIR)/$(TARGET)/release"
 
-.PHONY: all apps build build-la run run-la smoke smoke-la smoke-ch5-tests smoke-b smoke-firstcase check test test-elf fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
+.PHONY: all apps build build-la run run-la smoke smoke-la smoke-ch5-tests smoke-b smoke-firstcase smoke-disk check test test-elf fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
 # These workflows replace the RV image or change its user profile. Keep mixed
 # goals sequential within one invocation; plain make -j all remains parallel.
-ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase validate demo,$(MAKECMDGOALS)),)
+ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase smoke-disk validate demo,$(MAKECMDGOALS)),)
 .NOTPARALLEL:
 endif
 all: build build-la
@@ -49,6 +49,9 @@ smoke-firstcase:
 	@test -n "$(SD_IMAGE)" || (echo 'Set SD_IMAGE to the pre-20250615 sdcard-rv.img path' >&2; exit 1)
 	$(MAKE) build FEATURES=disk-firstcase CH5_INIT_APP=forkexec
 	python3 scripts/firstcase.py --image "$(SD_IMAGE)" --timeout 30
+smoke-disk:
+	$(MAKE) build FEATURES=disk-readonly CH5_INIT_APP=forkexec
+	KERNEL="$(CURDIR)/kernel-rv" python3 scripts/disk_smoke.py --image "$(SD_IMAGE)" --output "$(or $(DISK_OUTPUT),build/disk-readonly)" --timeout $(TIMEOUT)
 test-elf:
 	mkdir -p build
 	rustc --edition=2024 --test os/src/mm/linux_elf.rs -o build/linux-elf-tests

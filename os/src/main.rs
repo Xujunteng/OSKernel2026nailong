@@ -123,6 +123,11 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
             sbi::shutdown(true);
         }
     }
+    #[cfg(all(feature = "disk-readonly", not(feature = "disk-firstcase")))]
+    if let Err(error) = disk::validate_sector() {
+        println!("[disk] sector read failed: {:?}", error);
+        sbi::shutdown(true);
+    }
     #[cfg(feature = "disk-readonly")]
     if let Err(error) = disk::validate_sample() {
         println!("[disk] sample read failed: {:?}", error);
