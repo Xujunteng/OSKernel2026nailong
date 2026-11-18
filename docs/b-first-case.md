@@ -13,6 +13,8 @@ make smoke-firstcase SD_IMAGE="$HOME/images/pre-20250615/sdcard-rv.img"
 make smoke smoke-la FEATURES= CH5_INIT_APP=forkexec
 ```
 
+内核在调用 ELF 装载器前对实读的同一段字节计算 SHA-256，并在串口报告路径、长度和摘要。宿主从 tools/firstcase-fixture.json 的 program 项读取期望值，三项须完全一致。通过时 result.json 的 elf_bytes 和 elf_sha256 记录串口实测值。
+
 首题日志、机器可读结果和内核读出的脚本分别保存为 build/firstcase/serial.log、result.json、kernel-basic_testcode.sh。监督器先核对整张镜像 SHA-256，再挂为只读；从串口重建脚本字节、核对154字节及SHA-256，要求真实用户输出和唯一退出码0，拒绝超时、panic、缺失/重复/乱序输出。
 
 默认 make all 仍构建教学 forkexec 入口和 LA 启动探路；磁盘首题是显式 disk-firstcase 配置。正式评测入口/接盘参数尚须 A/C 结合本届平台集成，不能直接把当前默认教学输出当作比赛成绩。

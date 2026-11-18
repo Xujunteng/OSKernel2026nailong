@@ -53,6 +53,8 @@ mod loader;
 mod logging;
 pub mod mm;
 mod sbi;
+#[cfg(feature = "disk-firstcase")]
+mod sha256;
 pub mod sync;
 pub mod syscall;
 pub mod task;
@@ -140,8 +142,18 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
                 sbi::shutdown(true);
             }
         };
-        println!("[firstcase] loaded path={} bytes={}", PATH, count);
-        if let Err(error) = task::add_firstcase(&bytes[..count], PATH) {
+        // Hash the exact file slice passed to the loader, excluding unused capacity.
+        let elf = &bytes[..count];
+        print!(
+            "[firstcase] loaded path={} bytes={} sha256=",
+            PATH,
+            elf.len()
+        );
+        for byte in sha256::digest(elf) {
+            print!("{:02x}", byte);
+        }
+        println!("");
+        if let Err(error) = task::add_firstcase(elf, PATH) {
             println!("[firstcase] ELF rejected: {}", error);
             sbi::shutdown(true);
         }

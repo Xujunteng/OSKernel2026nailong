@@ -53,6 +53,8 @@ test-elf:
 	mkdir -p build
 	rustc --edition=2024 --test os/src/mm/linux_elf.rs -o build/linux-elf-tests
 	build/linux-elf-tests
+	rustc --edition=2024 --test os/src/sha256.rs -o build/sha256-tests
+	build/sha256-tests
 test: test-elf
 	python3 -m unittest discover -s tests -v
 fmt:

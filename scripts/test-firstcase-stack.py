@@ -8,6 +8,7 @@ run `make build` afterwards to return to the default teaching profile.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -57,6 +58,14 @@ def main() -> int:
     log = work / "stack-probe.log"
     log.write_bytes(result.stdout)
     text = result.stdout.decode("utf-8", errors="replace").replace("\r", "")
+    # This probe has different bytes from the contest ELF at the same disk path.
+    # Hash the local compiled binary independently of the kernel implementation.
+    probe_bytes = elf.read_bytes()
+    digest = hashlib.sha256(probe_bytes).hexdigest()
+    load_records = [line for line in text.splitlines() if line.startswith("[firstcase] loaded ")]
+    expected_load = f"[firstcase] loaded path=/musl/basic/write bytes={len(probe_bytes)} sha256={digest}"
+    if load_records != [expected_load]:
+        raise RuntimeError(f"stack probe ELF length or digest differs from its build; inspect {log}")
     required = ["STACK PROBE PASS\n", "[firstcase] user exited code=0\n",
                 "#### OS COMP TEST GROUP END basic-musl ####\n",
                 "[ch5] init exited code=0\n"]
