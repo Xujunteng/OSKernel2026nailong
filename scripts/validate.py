@@ -25,7 +25,10 @@ IGNORED = {".git", ".tools", ".superpowers", "target", "build", "__pycache__"}
 
 def root_make(*args):
     """Pin builds that inspect and restore the public root artifacts."""
-    return ["make", *args, "RV_KERNEL=kernel-rv", f"RV_TARGET_DIR={ROOT / 'target'}"]
+    # Use relative paths so nested builds in test checkouts use their own tree.
+    # Their launchers should also discover kernels local to those checkouts.
+    return ["make", *args, "RV_KERNEL=kernel-rv", "RV_TARGET_DIR=target",
+            "KERNEL=", "KERNEL_LA="]
 
 
 def root_boot(arch):
