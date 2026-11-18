@@ -7,6 +7,7 @@ GOOD = b"""[boot] baseline=rcore-ch5@test-fixture
 [boot] ready
 [b-child] first write
 [b-child] second write
+[b-child] buffers null_read=-14 null_write=-14 empty_read=0 empty_write=0 readonly_read=-14
 [b-user] reaped hello_b pid=2 exit=0
 [b-child] exiting with 7
 [b-user] reaped exit_b pid=2 exit=7
@@ -31,6 +32,15 @@ class BUserLogTests(unittest.TestCase):
         ):
             with self.subTest(output=output):
                 self.assertIsNotNone(ch5_reason(output, "b-user"))
+
+    def test_requires_observed_buffer_results(self):
+        record = next(line for line in GOOD.splitlines(keepends=True) if line.startswith(b"[b-child] buffers "))
+        for wrong in (b"", record.replace(b"null_read=-14", b"null_read=0"),
+                      record.replace(b"null_write=-14", b"null_write=1"),
+                      record.replace(b"empty_read=0", b"empty_read=-14"),
+                      record.replace(b"readonly_read=-14", b"readonly_read=1"), record + record):
+            with self.subTest(wrong=wrong):
+                self.assertIsNotNone(ch5_reason(GOOD.replace(record, wrong), "b-user"))
 
     def test_rejects_duplicate_or_out_of_order_records(self):
         for output in (

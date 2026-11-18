@@ -55,6 +55,8 @@ test-elf:
 	build/linux-elf-tests
 	rustc --edition=2024 --test os/src/sha256.rs -o build/sha256-tests
 	build/sha256-tests
+	rustc --edition=2024 --test os/src/mm/user_buffer_policy.rs -o build/user-buffer-tests
+	build/user-buffer-tests
 test: test-elf
 	python3 -m unittest discover -s tests -v
 fmt:
