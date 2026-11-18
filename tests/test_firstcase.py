@@ -1,6 +1,17 @@
 """First-case acceptance tests. Synthetic logs are not QEMU execution evidence."""
+import hashlib
+import io
+import json
+import os
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+from scripts import firstcase
 from scripts.firstcase import validate_firstcase
+from scripts.smoke import BootResult
 
 SAMPLE = (b'./busybox echo "#### OS COMP TEST GROUP START basic-musl ####"\n'
           b'cd ./basic\n./run-all.sh\ncd ..\n'
@@ -23,6 +34,44 @@ GOOD = (b'[boot] arch=riscv64\n[boot] baseline=rcore-ch5@' + b'a' * 40 +
 class FirstcaseTests(unittest.TestCase):
     def test_accepts_only_complete_lifecycle(self):
         self.assertEqual(validate_firstcase(GOOD), (SAMPLE, 57152, PROGRAM_SHA))
+
+    def test_missing_image_after_success_removes_previous_evidence(self):
+        def boot_fixture(command, timeout, log_path):
+            log_path.write_bytes(GOOD)
+            return BootResult(GOOD, 0, False, 0.01, None)
+
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            image = work / 'fixture.img'
+            image.write_bytes(b'test disk image')
+            kernel = work / 'kernel.elf'
+            kernel.write_bytes(b'test kernel')
+            out = work / 'results'
+            out.mkdir()
+            notes = out / 'notes.txt'
+            notes.write_text('keep')
+            args = ['--image', str(image), '--output', str(out)]
+            with (
+                patch.object(firstcase, 'IMAGE_SHA256', hashlib.sha256(image.read_bytes()).hexdigest()),
+                patch.dict(os.environ, KERNEL=str(kernel)),
+                patch.object(firstcase.subprocess, 'check_output', side_effect=['test-revision', '']),
+                patch.object(firstcase, 'run_boot', side_effect=boot_fixture) as boot,
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(firstcase.main(args), 0)
+                self.assertTrue(json.loads((out / 'result.json').read_text())['pass'])
+                self.assertEqual((out / 'serial.log').read_bytes(), GOOD)
+                self.assertEqual((out / 'kernel-basic_testcode.sh').read_bytes(), SAMPLE)
+
+                image.unlink()
+                self.assertEqual(firstcase.main(args), 1)
+                report = json.loads((out / 'result.json').read_text())
+                self.assertFalse(report['pass'])
+                self.assertIn(image.name, report['error'])
+                self.assertFalse((out / 'serial.log').exists())
+                self.assertFalse((out / 'kernel-basic_testcode.sh').exists())
+                self.assertEqual(notes.read_text(), 'keep')
+                boot.assert_called_once()
 
     def test_rejects_incorrect_or_ambiguous_loaded_elf(self):
         records = {

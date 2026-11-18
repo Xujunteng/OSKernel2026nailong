@@ -94,16 +94,22 @@ def validate_firstcase(log):
     return sample, elf_bytes, elf_sha256
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image', type=Path, required=True)
     parser.add_argument('--output', type=Path, default=Path('build/firstcase'))
     parser.add_argument('--timeout', type=float, default=30)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    serial_log = out / 'serial.log'
+    exported_script = out / 'kernel-basic_testcode.sh'
+    report = out / 'result.json'
     result = {'pass': False, 'fixture': 'pre-20250615', 'official_score': False}
     try:
+        # Even a pre-boot failure must leave only evidence from the current run.
+        for artifact in (report, serial_log, exported_script):
+            artifact.unlink(missing_ok=True)
         image = args.image.expanduser().resolve(strict=True)
         before = image.stat()
         with image.open('rb') as stream:
@@ -123,14 +129,14 @@ def main():
         result['source_dirty'] = bool(subprocess.check_output(
             ['git', 'status', '--porcelain'], cwd=ROOT, text=True).strip())
         result['firmware'] = os.environ.get('SBI', 'default')
-        boot = run_boot(command, args.timeout, out / 'serial.log')
+        boot = run_boot(command, args.timeout, serial_log)
         result.update(qemu_returncode=boot.returncode, timed_out=boot.timed_out)
         sys.stdout.write(boot.output.decode(errors='replace'))
         if not boot.passed:
             raise ValueError(boot.reason)
         sample, elf_bytes, elf_sha256 = validate_firstcase(boot.output)
         result.update(elf_bytes=elf_bytes, elf_sha256=elf_sha256)
-        (out / 'kernel-basic_testcode.sh').write_bytes(sample)
+        exported_script.write_bytes(sample)
         result.update(sample_bytes=len(sample), sample_sha256=hashlib.sha256(sample).hexdigest())
         after = image.stat()
         if any(getattr(before, key) != getattr(after, key)
@@ -145,7 +151,7 @@ def main():
         print(f'FAIL: {error}', file=sys.stderr)
         return 1
     finally:
-        (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+        report.write_text(json.dumps(result, indent=2) + '\n')
 
 
 if __name__ == '__main__':

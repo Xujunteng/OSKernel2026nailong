@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Exercise the disk ELF loader with an explicitly synthetic argc/argv probe.
 
-This is a loader regression, not an official testcase or score. No mounts or
-external images are needed. It rebuilds kernel-rv with FEATURES=disk-firstcase;
-run `make build` afterwards to return to the default teaching profile.
+This loader regression builds a dedicated kernel with FEATURES=disk-firstcase
+and boots it against a local synthetic disk. No mounts or external images
+are needed.
 """
 
 from __future__ import annotations
@@ -48,11 +48,14 @@ def main() -> int:
         output.truncate(16 * 1024 * 1024)
     run(["mke2fs", "-F", "-q", "-t", "ext4", "-b", "4096", "-O",
          "^metadata_csum,^64bit", "-d", str(filesystem), str(image)], root)
-    run(["make", "build", "FEATURES=disk-firstcase"], root)
+    kernel = root / "build" / "kernels" / "stack-probe.elf"
+    target_dir = root / "target" / "stack-probe"
+    run(["make", "build", "FEATURES=disk-firstcase", "CH5_INIT_APP=forkexec",
+         f"RV_TARGET_DIR={target_dir}", f"RV_KERNEL={kernel}"], root)
     command = ["sh", "scripts/qemu.sh", "-global", "virtio-mmio.force-legacy=true",
                "-drive", f"file={image},if=none,format=raw,id=x0,readonly=on",
                "-device", "virtio-blk-device,drive=x0"]
-    env = dict(os.environ, SBI=str(firmware))
+    env = dict(os.environ, SBI=str(firmware), KERNEL=str(kernel))
     result = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, timeout=20)
     log = work / "stack-probe.log"
@@ -75,7 +78,7 @@ def main() -> int:
     if any(bad in diagnostics.lower() for bad in ["panic", "rejected", "failed:"]):
         raise RuntimeError(f"stack probe emitted a failure diagnostic; inspect {log}")
     print(f"PASS: synthetic U-mode argc/argv/stack + write/exit probe; log: {log}")
-    print("This is not an official testcase result. Default profile: make build")
+    print(f"Probe kernel: {kernel}")
     return 0
 
 
