@@ -56,7 +56,7 @@ def disk_command(image):
 
 
 def validate_firstcase(log):
-    """Require one complete read/load/user/exit sequence, with exact sample bytes."""
+    """Validate the lifecycle and return the exported script, guest ELF size and digest."""
     if any(marker in log for marker in (
         b'[firstcase] ELF rejected:', b'[firstcase] disk read rejected:',
         b'[disk] initialization failed:', b'[disk] sample read failed:'
@@ -77,10 +77,17 @@ def validate_firstcase(log):
     ready, _ = unique(rb'\[boot\] ready')
     exported, _ = unique(rb'\[disk\] sample export complete')
     unique(rb'\[disk\] missing path rejected: NotFound')
-    loaded, loaded_match = unique(rb'\[firstcase\] loaded path=/musl/basic/write bytes=([0-9]+)')
+    program = json.loads((ROOT / 'tools/firstcase-fixture.json').read_text())['program']
+    if sum(line.startswith(b'[firstcase] loaded ') for line in lines) != 1:
+        raise ValueError('expected a single disk ELF load record')
+    loaded, loaded_match = unique(
+        rb'\[firstcase\] loaded path=' + re.escape(program['path'].encode()) +
+        rb' bytes=([0-9]+) sha256=([0-9a-f]{64})')
+    elf_bytes = int(loaded_match[1])
+    elf_sha256 = loaded_match[2].decode('ascii')
+    if elf_bytes != program['bytes'] or elf_sha256 != program['sha256']:
+        raise ValueError(f'guest ELF differs from fixture: bytes={elf_bytes} sha256={elf_sha256}')
     entry, entry_match = unique(rb'\[firstcase\] entry=0x([0-9a-f]+) sp=0x([0-9a-f]+) argc=1 argv0=/musl/basic/write')
-    if not 64 <= int(loaded_match[1]) <= 1024 * 1024:
-        raise ValueError('invalid loaded ELF size')
     if int(entry_match[1], 16) == 0 or int(entry_match[2], 16) % 16:
         raise ValueError('invalid entry or stack alignment')
     group_start, _ = unique(rb'#### OS COMP TEST GROUP START basic-musl ####')
@@ -98,7 +105,7 @@ def validate_firstcase(log):
                  hello, test_end, exit_ok, group_end, init_exit]
     if positions != sorted(positions) or len(set(positions)) != len(positions):
         raise ValueError('first-case lifecycle is out of order')
-    return sample
+    return sample, elf_bytes, elf_sha256
 
 
 def main():
@@ -133,7 +140,8 @@ def main():
         sys.stdout.write(boot.output.decode(errors='replace'))
         if not boot.passed:
             raise ValueError(boot.reason)
-        sample = validate_firstcase(boot.output)
+        sample, elf_bytes, elf_sha256 = validate_firstcase(boot.output)
+        result.update(elf_bytes=elf_bytes, elf_sha256=elf_sha256)
         (out / 'kernel-basic_testcode.sh').write_bytes(sample)
         result.update(sample_bytes=len(sample), sample_sha256=hashlib.sha256(sample).hexdigest())
         after = image.stat()
@@ -141,7 +149,8 @@ def main():
                for key in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns')):
             raise ValueError('read-only image changed during the test')
         result['pass'] = True
-        print('PASS: ch5 read exact sample bytes, ran disk write ELF in user mode, and shut down')
+        print(f'PASS: verified guest write ELF ({elf_bytes} bytes, SHA-256 {elf_sha256}), '
+              'ran it in user mode, and shut down')
         return 0
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         result['error'] = str(error)

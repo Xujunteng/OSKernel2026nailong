@@ -12,9 +12,10 @@ import sys
 import time
 
 MARKERS = (b"[boot] rust_main", b"[boot] ready")
+B_BUFFER_RESULTS = b"[b-child] buffers null_read=-14 null_write=-14 empty_read=0 empty_write=0 readonly_read=-14"
 CH5_PROFILES = {
     "b-user": (b"[b-child] first write", b"[b-child] second write",
-               b"[b-user] reaped hello_b", b"[b-child] exiting with 7",
+               B_BUFFER_RESULTS, b"[b-user] reaped hello_b", b"[b-child] exiting with 7",
                b"[b-user] reaped exit_b", b"[b-user] all cases passed",
                b"[ch5] init exited code=0"),
     "ch5-forkexec": (b"[boot] baseline=rcore-ch5@", b"[boot] ready",
@@ -77,6 +78,10 @@ def b_user_reason(lines, baseline, ready, init_exit):
         if len(found) != 1:
             return "B needs unique child-output and completion records"
         positions.append(found[0])
+    buffer_results = [(i, line) for i, line in enumerate(lines) if line.startswith(b"[b-child] buffers ")]
+    if len(buffer_results) != 1 or buffer_results[0][1] != B_BUFFER_RESULTS:
+        return "B needs the observed read/write results for null and empty buffers"
+    buffer_index = buffer_results[0][0]
     waits = []
     for name, status in ((b"hello_b", b"0"), (b"exit_b", b"7")):
         prefix = b"[b-user] reaped " + name + b" "
@@ -89,7 +94,7 @@ def b_user_reason(lines, baseline, ready, init_exit):
             return "B child PID or exit status is invalid"
         waits.append(index)
     first, second, explicit_exit, completed = positions
-    if not baseline < ready < first < second < waits[0] < explicit_exit < waits[1] < completed < init_exit:
+    if not baseline < ready < first < second < buffer_index < waits[0] < explicit_exit < waits[1] < completed < init_exit:
         return "B user lifecycle order is invalid"
     return None
 

@@ -147,11 +147,13 @@ class Ch5Tests(unittest.TestCase):
                 f"os.execv({env['QEMU']!r}, ['qemu-system-riscv64', *sys.argv[1:]])\n")
             wrapper.chmod(0o755)
             env["QEMU"] = str(wrapper)
-            result = subprocess.run(["make", "-j4", "smoke", "smoke-ch5-tests"],
+            result = subprocess.run(["make", "-j4", "build", "smoke-ch5-tests", "smoke"],
                                     cwd=root, env=env, capture_output=True, text=True, timeout=150)
             self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-1000:])
             self.assertIn("got child info::", result.stdout)
             self.assertIn("Usertests passed!", result.stdout)
+            self.assertNotEqual((root / "kernel-rv").read_bytes(),
+                                (root / "build/kernels/ch5-usertests.elf").read_bytes())
 
 
 if __name__ == "__main__":
