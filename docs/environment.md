@@ -57,4 +57,4 @@ docker build --network=host --build-arg HTTPS_PROXY --build-arg HTTP_PROXY --bui
 
 可选make demo需要已有Pillow/FFmpeg/libx264/fontconfig/Noto CJK字体，cast-only仅标准库。视频是实际输出回放，不是桌面录屏或官方跑分。make clean只清本工程target/build/ELF；vendor是源码，.tools是环境，不删除。
 
-构建工作流并发：make -j all的两个架构可并行；同一make里包含smoke-ch5-tests/validate/demo时按顺序执行以保护RV入口切换。不同终端的独立命令没有全局事务锁，需要各自worktree，不能共享根产物同时验收不同profile。
+普通 `make -j all` 可并行构建两个架构。教学套件使用独立的内核构建目录和 ELF，适用于 `make build smoke-ch5-tests smoke`。故障矩阵和演示会检查并恢复根目录 ELF，两者显式固定产物路径。不同终端运行共享根产物的工作流时，请使用独立 worktree。

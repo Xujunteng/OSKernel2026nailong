@@ -41,7 +41,7 @@ pub fn main() -> i32 {
     let empty_read = raw_io(READ, 0, 0, 0);
     let empty_write = raw_io(WRITE, 1, 0, 0);
     // The same .rodata previously accepted as a write source is read-only.
-    let readonly_read = raw_io(READ, 0, first.as_ptr() as usize, 1);
+    let readonly_read = raw_io(READ, 0, first.as_ptr() as usize, first.len());
     user_lib::println!(
         "[b-child] buffers null_read={} null_write={} empty_read={} empty_write={} readonly_read={}",
         read_error,

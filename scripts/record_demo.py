@@ -21,7 +21,7 @@ import time
 
 from elfcheck import inspect_elf
 from smoke import run_boot
-from validate import ARCHES, ROOT, expected_failure, source_identity
+from validate import ARCHES, ROOT, expected_failure, root_boot, root_make, source_identity
 
 
 def record(out, hold):
@@ -76,10 +76,10 @@ def record(out, hold):
             time.sleep(hold)
 
         def fault(arch):
-            target, binary, runner = ARCHES[arch]
-            command(["make", target, "FEATURES=boot-fault", "CH5_INIT_APP=forkexec",
-                     "SMOKE_PROFILE=ch5-forkexec"])
-            args = ["sh", str(ROOT / "scripts" / runner)]
+            target, binary, _ = ARCHES[arch]
+            command(root_make(target, "FEATURES=boot-fault", "CH5_INIT_APP=forkexec",
+                              "SMOKE_PROFILE=ch5-forkexec"))
+            args = root_boot(arch)
             emit("\n$ " + shlex.join(args) + "\n")
             result = run_boot(args, 15, out / f"fault-{arch}.log", arch)
             emit(result.output.decode(errors="replace"))
@@ -94,13 +94,14 @@ def record(out, hold):
         emit(f"[demo] source commit={header['source']['commit']} dirty={header['source']['dirty']}\n")
         time.sleep(hold)
         try:
-            command(["make", "smoke", "FEATURES=", "CH5_INIT_APP=forkexec", "SMOKE_PROFILE=ch5-forkexec"])
-            command(["make", "smoke-la", "FEATURES="])
+            command(root_make("smoke", "FEATURES=", "CH5_INIT_APP=forkexec", "SMOKE_PROFILE=ch5-forkexec"))
+            command(root_make("smoke-la", "FEATURES="))
             fault("riscv64")
             fault("loongarch64")
         finally:
             # Do not leave fault binaries as the developer's default artifacts.
-            command(["make", "-k", "smoke", "smoke-la", "FEATURES=", "CH5_INIT_APP=forkexec", "SMOKE_PROFILE=ch5-forkexec"])
+            command(root_make("-k", "smoke", "smoke-la", "FEATURES=", "CH5_INIT_APP=forkexec",
+                              "SMOKE_PROFILE=ch5-forkexec"))
         emit("[demo] Normal artifacts restored. Team review and official tests still required.\n")
         time.sleep(hold)
     return header, events, time.monotonic() - start

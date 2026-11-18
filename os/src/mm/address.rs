@@ -7,8 +7,6 @@ use core::fmt::{self, Debug, Formatter};
 /// physical address
 const PA_WIDTH_SV39: usize = 56;
 const VA_WIDTH_SV39: usize = 39;
-/// Exclusive end of the low canonical Sv39 user address range.
-pub(super) const USER_ADDRESS_END: usize = 1 << (VA_WIDTH_SV39 - 1);
 const PPN_WIDTH_SV39: usize = PA_WIDTH_SV39 - PAGE_SIZE_BITS;
 const VPN_WIDTH_SV39: usize = VA_WIDTH_SV39 - PAGE_SIZE_BITS;
 

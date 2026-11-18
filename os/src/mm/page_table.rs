@@ -2,7 +2,9 @@
 //! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //! Implementation of [`PageTableEntry`] and [`PageTable`].
 
+use super::user_buffer::{READ, USER, UserAccess, VALID, WRITE, user_buffer_end};
 use super::{FrameTracker, PhysAddr, PhysPageNum, VirtAddr, VirtPageNum, frame_alloc};
+use crate::config::PAGE_SIZE;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -10,11 +12,11 @@ use bitflags::*;
 
 bitflags! {
     pub struct PTEFlags: u8 {
-        const V = 1 << 0;
-        const R = 1 << 1;
-        const W = 1 << 2;
+        const V = VALID;
+        const R = READ;
+        const W = WRITE;
         const X = 1 << 3;
-        const U = 1 << 4;
+        const U = USER;
         const G = 1 << 5;
         const A = 1 << 6;
         const D = 1 << 7;
@@ -116,11 +118,11 @@ impl PageTable {
                 result = Some(pte);
                 break;
             }
-            // This kernel maps 4 KiB leaves. A leaf (or malformed directory
-            // entry) at an intermediate level is not a pointer to another table.
-            let forbidden =
-                PTEFlags::R | PTEFlags::W | PTEFlags::X | PTEFlags::U | PTEFlags::A | PTEFlags::D;
-            if !pte.is_valid() || pte.flags().intersects(forbidden) {
+            if !pte.is_valid()
+                || pte
+                    .flags()
+                    .intersects(PTEFlags::R | PTEFlags::W | PTEFlags::X)
+            {
                 return None;
             }
             ppn = pte.ppn();
@@ -142,6 +144,14 @@ impl PageTable {
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
         self.find_pte(vpn).map(|pte| *pte)
     }
+    fn user_byte_address(&self, va: VirtAddr, access: UserAccess) -> Option<*mut u8> {
+        let pte = self.translate(va.floor())?;
+        if !access.allows(pte.flags().bits()) {
+            return None;
+        }
+        let page: PhysAddr = pte.ppn().into();
+        Some((usize::from(page) + va.page_offset()) as *mut u8)
+    }
     pub fn translate_va(&self, va: VirtAddr) -> Option<PhysAddr> {
         self.find_pte(va.clone().floor()).map(|pte| {
             //println!("translate_va:va = {:?}", va);
@@ -155,6 +165,34 @@ impl PageTable {
     pub fn token(&self) -> usize {
         8usize << 60 | self.root_ppn.0
     }
+}
+/// Resolve the complete user buffer before the caller accesses any of its bytes.
+/// Returned raw pointers are usable only while the same process mapping is live.
+pub(crate) fn translated_byte_buffer(
+    token: usize,
+    ptr: *const u8,
+    len: usize,
+    access: UserAccess,
+) -> Option<Vec<(*mut u8, usize)>> {
+    let page_table = PageTable::from_token(token);
+    let mut start = ptr as usize;
+    let end = user_buffer_end(start, len)?;
+    let mut chunks = Vec::new();
+    while start < end {
+        let va = VirtAddr::from(start);
+        let address = page_table.user_byte_address(va, access)?;
+        let length = (end - start).min(PAGE_SIZE - va.page_offset());
+        chunks.try_reserve(1).ok()?;
+        chunks.push((address, length));
+        start += length;
+    }
+    Some(chunks)
+}
+
+/// Resolve one writable user byte without allocating a buffer list.
+pub(crate) fn writable_user_byte(token: usize, ptr: *const u8) -> Option<*mut u8> {
+    user_buffer_end(ptr as usize, 1)?;
+    PageTable::from_token(token).user_byte_address(VirtAddr::from(ptr as usize), UserAccess::Write)
 }
 /// translate a pointer to a mutable u8 Vec end with `\0` through page table to a `String`
 pub fn translated_str(token: usize, ptr: *const u8) -> String {

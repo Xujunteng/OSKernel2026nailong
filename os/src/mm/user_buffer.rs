@@ -1,71 +1,79 @@
-//! Checked access to the current task's user buffers for console I/O.
-// SPDX-License-Identifier: GPL-3.0-only
+//! Bounds and leaf permissions for user buffers in the ch5 Sv39 address space.
 
-use super::address::USER_ADDRESS_END;
-use super::user_buffer_policy::{UserAccess, UserBufferError, checked_end};
-use super::{MemorySet, PTEFlags, PhysAddr, VirtAddr};
-use crate::config::PAGE_SIZE;
+pub(crate) const VALID: u8 = 1 << 0;
+pub(crate) const READ: u8 = 1 << 1;
+pub(crate) const WRITE: u8 = 1 << 2;
+pub(crate) const USER: u8 = 1 << 4;
 
-impl MemorySet {
-    // Caller holds the task's address space throughout this walk. All user
-    // frames have a kernel identity mapping; each callback stays within one.
-    fn visit_user_chunks(
-        &self,
-        mut addr: usize,
-        len: usize,
-        access: UserAccess,
-        mut visit: impl FnMut(usize, usize),
-    ) -> Result<(), UserBufferError> {
-        let end = checked_end(addr, len, USER_ADDRESS_END)?;
-        while addr < end {
-            let va = VirtAddr::from(addr);
-            let pte = self
-                .translate(va.floor())
-                .filter(|pte| {
-                    access.allowed(
-                        pte.is_valid(),
-                        pte.flags().contains(PTEFlags::U),
-                        pte.readable(),
-                        pte.writable(),
-                    )
-                })
-                .ok_or(UserBufferError)?;
-            let offset = va.page_offset();
-            let size = (PAGE_SIZE - offset).min(end - addr);
-            let page = PhysAddr::from(pte.ppn()).0;
-            visit(page + offset, size);
-            addr += size;
+// The lower half of Sv39 is reserved for the current ch5 user's mappings.
+const USER_END: usize = 1 << 38;
+
+/// Permission required by the kernel's access to a user buffer.
+#[derive(Clone, Copy)]
+pub(crate) enum UserAccess {
+    /// Read bytes from the user's buffer, as in write(2).
+    Read,
+    /// Store bytes in the user's buffer, as in read(2).
+    Write,
+}
+
+impl UserAccess {
+    pub(crate) fn allows(self, flags: u8) -> bool {
+        // A Sv39 writable leaf must be readable as well.
+        let required = VALID
+            | USER
+            | READ
+            | if matches!(self, Self::Write) {
+                WRITE
+            } else {
+                0
+            };
+        flags & required == required
+    }
+}
+
+pub(crate) fn user_buffer_end(start: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(start);
+    }
+    let end = start.checked_add(len)?;
+    (end <= USER_END).then_some(end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_the_untruncated_range_and_allows_empty_buffers() {
+        assert_eq!(user_buffer_end(0x1fff, 2), Some(0x2001));
+        assert_eq!(user_buffer_end(USER_END - 1, 1), Some(USER_END));
+        assert_eq!(user_buffer_end(USER_END - 1, 2), None);
+        assert_eq!(user_buffer_end(USER_END, 1), None);
+        // The loader may map page zero for a fixed ELF, so require its PTE
+        // permissions just as for every other low address.
+        assert_eq!(user_buffer_end(0, 1), Some(1));
+        assert_eq!(user_buffer_end(1, usize::MAX), None);
+        assert_eq!(user_buffer_end(usize::MAX, 0), Some(usize::MAX));
+    }
+
+    #[test]
+    fn requires_valid_user_leaf_with_directional_permission() {
+        let read_only = VALID | USER | READ;
+        assert!(UserAccess::Read.allows(read_only));
+        assert!(!UserAccess::Write.allows(read_only));
+        let read_write = read_only | WRITE;
+        assert!(UserAccess::Read.allows(read_write));
+        assert!(UserAccess::Write.allows(read_write));
+        for flags in [
+            USER | READ | WRITE,
+            VALID | READ | WRITE,
+            VALID | USER,
+            VALID | USER | WRITE,
+            VALID | USER | (1 << 3),
+        ] {
+            assert!(!UserAccess::Read.allows(flags));
+            assert!(!UserAccess::Write.allows(flags));
         }
-        Ok(())
-    }
-
-    /// Call the consumer only after every page is known to be user-readable.
-    pub(crate) fn read_user_buffer(
-        &self,
-        addr: usize,
-        len: usize,
-        mut consume: impl FnMut(&[u8]),
-    ) -> Result<(), UserBufferError> {
-        self.visit_user_chunks(addr, len, UserAccess::Read, |_, _| {})?;
-        self.visit_user_chunks(addr, len, UserAccess::Read, |data, size| {
-            // SAFETY: the address space owns the checked frame. On this
-            // single hart the current task is stopped for the syscall. The
-            // console consumer cannot outlive the slice or modify its mapping.
-            consume(unsafe { core::slice::from_raw_parts(data as *const u8, size) });
-        })
-    }
-
-    /// Check the entire destination before polling for input or yielding.
-    pub(crate) fn check_user_write(&self, addr: usize, len: usize) -> Result<(), UserBufferError> {
-        self.visit_user_chunks(addr, len, UserAccess::Write, |_, _| {})
-    }
-
-    /// Revalidate the destination while delivering a single console byte.
-    pub(crate) fn put_user_byte(&mut self, addr: usize, byte: u8) -> Result<(), UserBufferError> {
-        self.visit_user_chunks(addr, 1, UserAccess::Write, |data, _| {
-            // SAFETY: one byte lies inside a live writable user frame. The
-            // caller has exclusive access to the current task's address space.
-            unsafe { (data as *mut u8).write(byte) };
-        })
     }
 }
