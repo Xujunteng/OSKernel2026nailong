@@ -40,6 +40,32 @@ pub(crate) fn user_buffer_end(start: usize, len: usize) -> Option<usize> {
     (end <= USER_END).then_some(end)
 }
 
+/// Reason a bounded user string could not be read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UserStringError {
+    /// The address range or a page on the path is unreadable.
+    Fault,
+    /// No terminator fits in the supplied buffer.
+    TooLong,
+}
+
+pub(crate) fn read_c_string(
+    start: usize,
+    destination: &mut [u8],
+    mut read_byte: impl FnMut(usize) -> Option<u8>,
+) -> Result<&[u8], UserStringError> {
+    for (offset, byte) in destination.iter_mut().enumerate() {
+        let address = start.checked_add(offset).ok_or(UserStringError::Fault)?;
+        user_buffer_end(address, 1).ok_or(UserStringError::Fault)?;
+        let value = read_byte(address).ok_or(UserStringError::Fault)?;
+        if value == 0 {
+            return Ok(&destination[..offset]);
+        }
+        *byte = value;
+    }
+    Err(UserStringError::TooLong)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +101,43 @@ mod tests {
             assert!(!UserAccess::Read.allows(flags));
             assert!(!UserAccess::Write.allows(flags));
         }
+    }
+
+    #[test]
+    fn string_stops_at_nul_and_can_cross_a_readable_page_boundary() {
+        let start = 0x0ffe;
+        let data = b"demo\0";
+        let mut destination = [0; 8];
+        let bytes = read_c_string(start, &mut destination, |address| {
+            data.get(address - start).copied()
+        });
+        assert_eq!(bytes, Ok(&b"demo"[..]));
+
+        let short = read_c_string(start, &mut destination, |address| match address - start {
+            0 => Some(b'x'),
+            1 => Some(0),
+            _ => panic!("read after terminator"),
+        });
+        assert_eq!(short, Ok(&b"x"[..]));
+    }
+
+    #[test]
+    fn string_distinguishes_an_unreadable_byte_from_missing_terminator() {
+        let start = 0x0fff;
+        let mut destination = [0; 4];
+        assert_eq!(
+            read_c_string(start, &mut destination, |address| {
+                (address == start).then_some(b'x')
+            }),
+            Err(UserStringError::Fault)
+        );
+        assert_eq!(
+            read_c_string(start, &mut destination, |_| Some(b'x')),
+            Err(UserStringError::TooLong)
+        );
+        assert_eq!(
+            read_c_string(USER_END, &mut destination, |_| panic!("outside user range")),
+            Err(UserStringError::Fault)
+        );
     }
 }

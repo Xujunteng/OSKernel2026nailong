@@ -23,6 +23,8 @@
 
 2026-11-18 A 第二周修复。RV 用户缓冲区转换增加 Sv39 用户地址范围、叶页表项和读写权限检查。现有 `read`、`write` 对无效缓冲区返回 `-EFAULT`。教学套件使用自己的 Cargo 内核输出与 ELF，避免覆盖默认启动产物。
 
+2026-11-21 处理 ch5 评审意见。`exec` 用有界缓冲区读取用户程序名。`waitpid` 检查完整退出码缓冲区并写回后才回收子进程。两条路径复用 Sv39 用户页权限检查。
+
 ## Cargo依赖
 
 os/Cargo.lock与user/Cargo.lock固定22个第三方包版本和registry checksum；vendor/为cargo vendor原样副本，保留各包Cargo.toml、.cargo-checksum.json和许可证。没有修改或重新宣称其代码作者；.gitattributes仅把vendor标为第三方，仍可查看全部源码。首次解析锁文件后，实际构建使用--locked --offline，不需要crates.io缓存。包清单与许可证见docs/dependencies.md。

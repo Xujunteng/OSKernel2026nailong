@@ -19,10 +19,12 @@ use address::{StepByOne, VPNRange};
 pub use frame_allocator::{FrameTracker, frame_alloc};
 pub use memory_set::remap_test;
 pub use memory_set::{KERNEL_SPACE, MapPermission, MemorySet};
+pub use page_table::PageTableEntry;
 use page_table::{PTEFlags, PageTable};
-pub use page_table::{PageTableEntry, translated_refmut, translated_str};
-pub(crate) use page_table::{translated_byte_buffer, writable_user_byte};
-pub(crate) use user_buffer::UserAccess;
+pub(crate) use page_table::{
+    copy_to_user, read_user_c_string, translated_byte_buffer, writable_user_byte,
+};
+pub(crate) use user_buffer::{UserAccess, UserStringError};
 
 /// initiate heap allocator, frame allocator and kernel space
 pub fn init() {

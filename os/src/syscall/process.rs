@@ -1,13 +1,19 @@
 //! Source: rCore-Tutorial-v3/ch5@a55bd5598a19cd5878af9bd8211540cff48dd4d1, GPL-3.0.
 //! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 use crate::loader::get_app_data_by_name;
-use crate::mm::{translated_refmut, translated_str};
+use crate::mm::{UserStringError, copy_to_user, read_user_c_string};
 use crate::task::{
     add_task, current_task, current_user_token, exit_current_and_run_next,
     suspend_current_and_run_next,
 };
 use crate::timer::get_time_ms;
 use alloc::sync::Arc;
+
+const EFAULT: isize = -14;
+const EINVAL: isize = -22;
+const ENAMETOOLONG: isize = -36;
+// ch5 resolves an embedded application name. Include space for its NUL.
+const APP_PATH_CAPACITY: usize = 256;
 
 pub fn sys_exit(exit_code: i32) -> ! {
     exit_current_and_run_next(exit_code);
@@ -43,8 +49,16 @@ pub fn sys_fork() -> isize {
 
 pub fn sys_exec(path: *const u8) -> isize {
     let token = current_user_token();
-    let path = translated_str(token, path);
-    if let Some(data) = get_app_data_by_name(path.as_str()) {
+    let mut path_buffer = [0; APP_PATH_CAPACITY];
+    let bytes = match read_user_c_string(token, path, &mut path_buffer) {
+        Ok(bytes) => bytes,
+        Err(UserStringError::Fault) => return EFAULT,
+        Err(UserStringError::TooLong) => return ENAMETOOLONG,
+    };
+    let Ok(path) = core::str::from_utf8(bytes) else {
+        return EINVAL;
+    };
+    if let Some(data) = get_app_data_by_name(path) {
         let task = current_task().unwrap();
         task.exec(data);
         0
@@ -74,15 +88,24 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32) -> isize {
         p.inner_exclusive_access().is_zombie() && (pid == -1 || pid as usize == p.getpid())
         // ++++ release child PCB
     });
-    if let Some((idx, _)) = pair {
-        let child = inner.children.remove(idx);
-        // confirm that child will be deallocated after removing from children list
-        assert_eq!(Arc::strong_count(&child), 1);
+    if let Some((idx, child)) = pair {
         let found_pid = child.getpid();
         // ++++ temporarily access child TCB exclusively
         let exit_code = child.inner_exclusive_access().exit_code;
         // ++++ release child PCB
-        *translated_refmut(inner.memory_set.token(), exit_code_ptr) = exit_code;
+        // Keep the child waitable until the full status has been copied.
+        if copy_to_user(
+            inner.memory_set.token(),
+            exit_code_ptr.cast(),
+            &exit_code.to_ne_bytes(),
+        )
+        .is_none()
+        {
+            return EFAULT;
+        }
+        let child = inner.children.remove(idx);
+        // confirm that child will be deallocated after removing from children list
+        assert_eq!(Arc::strong_count(&child), 1);
         found_pid as isize
     } else {
         -2

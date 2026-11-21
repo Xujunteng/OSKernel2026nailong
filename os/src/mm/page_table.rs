@@ -2,10 +2,11 @@
 //! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //! Implementation of [`PageTableEntry`] and [`PageTable`].
 
-use super::user_buffer::{READ, USER, UserAccess, VALID, WRITE, user_buffer_end};
+use super::user_buffer::{
+    READ, USER, UserAccess, UserStringError, VALID, WRITE, read_c_string, user_buffer_end,
+};
 use super::{FrameTracker, PhysAddr, PhysPageNum, VirtAddr, VirtPageNum, frame_alloc};
 use crate::config::PAGE_SIZE;
-use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use bitflags::*;
@@ -152,16 +153,6 @@ impl PageTable {
         let page: PhysAddr = pte.ppn().into();
         Some((usize::from(page) + va.page_offset()) as *mut u8)
     }
-    pub fn translate_va(&self, va: VirtAddr) -> Option<PhysAddr> {
-        self.find_pte(va.clone().floor()).map(|pte| {
-            //println!("translate_va:va = {:?}", va);
-            let aligned_pa: PhysAddr = pte.ppn().into();
-            //println!("translate_va:pa_align = {:?}", aligned_pa);
-            let offset = va.page_offset();
-            let aligned_pa_usize: usize = aligned_pa.into();
-            (aligned_pa_usize + offset).into()
-        })
-    }
     pub fn token(&self) -> usize {
         8usize << 60 | self.root_ppn.0
     }
@@ -194,33 +185,29 @@ pub(crate) fn writable_user_byte(token: usize, ptr: *const u8) -> Option<*mut u8
     user_buffer_end(ptr as usize, 1)?;
     PageTable::from_token(token).user_byte_address(VirtAddr::from(ptr as usize), UserAccess::Write)
 }
-/// translate a pointer to a mutable u8 Vec end with `\0` through page table to a `String`
-pub fn translated_str(token: usize, ptr: *const u8) -> String {
+/// Copy a bounded C string using the active task's readable user mappings.
+pub(crate) fn read_user_c_string(
+    token: usize,
+    ptr: *const u8,
+    destination: &mut [u8],
+) -> Result<&[u8], UserStringError> {
     let page_table = PageTable::from_token(token);
-    let mut string = String::new();
-    let mut va = ptr as usize;
-    loop {
-        let ch: u8 = *(page_table
-            .translate_va(VirtAddr::from(va))
-            .unwrap()
-            .get_mut());
-        if ch == 0 {
-            break;
-        } else {
-            string.push(ch as char);
-            va += 1;
-        }
-    }
-    string
+    read_c_string(ptr as usize, destination, |address| {
+        let byte = page_table.user_byte_address(VirtAddr::from(address), UserAccess::Read)?;
+        // The validated mapping is live for this non-scheduling copy.
+        Some(unsafe { byte.read_volatile() })
+    })
 }
-///translate a generic through page table and return a mutable reference
-pub fn translated_refmut<T>(token: usize, ptr: *mut T) -> &'static mut T {
-    //println!("into translated_refmut!");
-    let page_table = PageTable::from_token(token);
-    let va = ptr as usize;
-    //println!("translated_refmut: before translate_va");
-    page_table
-        .translate_va(VirtAddr::from(va))
-        .unwrap()
-        .get_mut()
+
+/// Write kernel bytes into the active task after checking every destination page.
+pub(crate) fn copy_to_user(token: usize, ptr: *mut u8, mut bytes: &[u8]) -> Option<()> {
+    let chunks = translated_byte_buffer(token, ptr.cast_const(), bytes.len(), UserAccess::Write)?;
+    for (address, length) in chunks {
+        let (part, remaining) = bytes.split_at(length);
+        // Part resides in kernel memory and the checked writable user span is
+        // disjoint. No scheduling occurs while those mappings are in use.
+        unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), address, length) };
+        bytes = remaining;
+    }
+    Some(())
 }
