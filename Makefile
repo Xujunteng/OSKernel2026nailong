@@ -4,6 +4,8 @@ LA_TARGET := loongarch64-unknown-none
 TARGET_DIR := $(CURDIR)/target
 RV_TARGET_DIR ?= $(TARGET_DIR)
 RV_KERNEL ?= kernel-rv
+FIRSTCASE_KERNEL := $(CURDIR)/build/kernels/disk-firstcase.elf
+DISK_KERNEL := $(CURDIR)/build/kernels/disk-readonly.elf
 # Inherited flags must not replace the checked-in per-package linker scripts.
 CARGO := env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS -u CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS cargo
 CH5_INIT_APP := forkexec
@@ -15,10 +17,10 @@ LA_LOG ?= build/boot-la.log
 GDB ?= gdb-multiarch
 CH5_ENV = CH5_INIT_APP="$(CH5_INIT_APP)" CH5_APP_DIR="$(TARGET_DIR)/$(TARGET)/release"
 
-.PHONY: all apps build build-la run run-la smoke smoke-la smoke-ch5-tests check test fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
+.PHONY: all apps build build-la run run-la smoke smoke-la smoke-ch5-tests smoke-b smoke-firstcase smoke-disk check test test-elf fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
 # These workflows replace the RV image or change its user profile. Keep mixed
 # goals sequential within one invocation; plain make -j all remains parallel.
-ifneq ($(filter smoke-ch5-tests validate demo,$(MAKECMDGOALS)),)
+ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase smoke-disk validate demo,$(MAKECMDGOALS)),)
 .NOTPARALLEL:
 endif
 all: build build-la
@@ -48,16 +50,35 @@ smoke-ch5-tests:
 	$(MAKE) smoke CH5_INIT_APP=usertests SMOKE_PROFILE=ch5-usertests \
 		RV_TARGET_DIR="$(TARGET_DIR)/ch5-usertests" RV_KERNEL=build/kernels/ch5-usertests.elf \
 		LOG=build/ch5-usertests.log FEATURES=
-test:
+smoke-b:
+	$(MAKE) smoke CH5_INIT_APP=b_user_tests SMOKE_PROFILE=b-user \
+		RV_TARGET_DIR="$(TARGET_DIR)/b-user" RV_KERNEL=build/kernels/b-user.elf \
+		LOG=build/b-user.log FEATURES=
+smoke-firstcase:
+	@test -n "$(SD_IMAGE)" || (echo 'Set SD_IMAGE to the pre-20250615 sdcard-rv.img path' >&2; exit 1)
+	$(MAKE) build FEATURES=disk-firstcase CH5_INIT_APP=forkexec \
+		RV_TARGET_DIR="$(TARGET_DIR)/disk-firstcase" RV_KERNEL="$(FIRSTCASE_KERNEL)"
+	KERNEL="$(FIRSTCASE_KERNEL)" python3 scripts/firstcase.py --image "$(SD_IMAGE)" --timeout 30
+smoke-disk:
+	$(MAKE) build FEATURES=disk-readonly CH5_INIT_APP=forkexec \
+		RV_TARGET_DIR="$(TARGET_DIR)/disk-readonly" RV_KERNEL="$(DISK_KERNEL)"
+	KERNEL="$(DISK_KERNEL)" python3 scripts/disk_smoke.py --image "$(SD_IMAGE)" --output "$(or $(DISK_OUTPUT),build/disk-readonly)" --timeout $(TIMEOUT)
+test-elf:
+	mkdir -p build
+	rustc --edition=2024 --test os/src/mm/linux_elf.rs -o build/linux-elf-tests
+	build/linux-elf-tests
+	rustc --edition=2024 --test os/src/sha256.rs -o build/sha256-tests
+	build/sha256-tests
+test: test-elf
 	python3 -m unittest discover -s tests -v
 fmt:
 	cargo fmt --all -- --check
 	cargo fmt --manifest-path os/Cargo.toml --all -- --check
 	cargo fmt --manifest-path user/Cargo.toml --all -- --check
 lint: apps
-	cd os && $(CH5_ENV) $(CARGO) clippy --target $(TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline -- -D warnings
+	cd os && $(CH5_ENV) $(CARGO) clippy --target $(TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline $(if $(FEATURES),--features $(FEATURES)) -- -D warnings
 lint-la:
-	$(CARGO) clippy --target $(LA_TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline -- -D warnings
+	$(CARGO) clippy --target $(LA_TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline $(if $(FEATURES),--features $(FEATURES)) -- -D warnings
 check: fmt lint lint-la test smoke smoke-la
 validate:
 	python3 scripts/validate.py

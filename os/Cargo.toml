@@ -23,3 +23,5 @@ debug = true
 boot-panic = []
 boot-hang = []
 boot-fault = []
+disk-readonly = []
+disk-firstcase = ["disk-readonly"]

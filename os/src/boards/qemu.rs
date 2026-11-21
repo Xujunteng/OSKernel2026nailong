@@ -5,5 +5,9 @@
 pub const MEMORY_END: usize = 0x8800_0000;
 
 pub const MMIO: &[(usize, usize)] = &[
-    (0x0010_0000, 0x00_2000), // VIRT_TEST/RTC  in virt machine
+    (0x0010_0000, 0x00_2000), // VIRT_TEST/RTC in virt machine
+    // Team C's discovery scans all eight legacy VirtIO MMIO windows. Kernel
+    // page tables must map the whole interval before touching any of them.
+    #[cfg(feature = "disk-readonly")]
+    (0x1000_1000, 0x8000),
 ];

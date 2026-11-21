@@ -58,6 +58,20 @@ impl TaskControlBlock {
     pub fn new(elf_data: &[u8]) -> Self {
         // memory_set with elf program headers/trampoline/trap context/user stack
         let (memory_set, user_sp, entry_point) = MemorySet::from_elf(elf_data);
+        Self::from_address_space(memory_set, user_sp, entry_point)
+    }
+
+    #[cfg(feature = "disk-firstcase")]
+    pub(crate) fn new_linux_static(elf_data: &[u8], argv0: &str) -> Result<Self, &'static str> {
+        let (memory_set, user_sp, entry_point) = MemorySet::from_linux_elf(elf_data, argv0)?;
+        println!(
+            "[firstcase] entry={:#x} sp={:#x} argc=1 argv0={}",
+            entry_point, user_sp, argv0
+        );
+        Ok(Self::from_address_space(memory_set, user_sp, entry_point))
+    }
+
+    fn from_address_space(memory_set: MemorySet, user_sp: usize, entry_point: usize) -> Self {
         let trap_cx_ppn = memory_set
             .translate(VirtAddr::from(TRAP_CONTEXT).into())
             .unwrap()

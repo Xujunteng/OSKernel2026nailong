@@ -46,11 +46,15 @@ mod board;
 mod console;
 mod config;
 mod device_tree;
+#[cfg(feature = "disk-readonly")]
+mod disk;
 mod lang_items;
 mod loader;
 mod logging;
 pub mod mm;
 mod sbi;
+#[cfg(feature = "disk-firstcase")]
+mod sha256;
 pub mod sync;
 pub mod syscall;
 pub mod task;
@@ -114,6 +118,54 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
     info!("[kernel] Hello, world!");
     mm::init();
     mm::remap_test();
+    #[cfg(feature = "disk-readonly")]
+    {
+        if let Err(error) = disk::init() {
+            println!("[disk] initialization failed: {:?}", error);
+            sbi::shutdown(true);
+        }
+    }
+    #[cfg(all(feature = "disk-readonly", not(feature = "disk-firstcase")))]
+    if let Err(error) = disk::validate_sector() {
+        println!("[disk] sector read failed: {:?}", error);
+        sbi::shutdown(true);
+    }
+    #[cfg(feature = "disk-readonly")]
+    if let Err(error) = disk::validate_sample() {
+        println!("[disk] sample read failed: {:?}", error);
+        sbi::shutdown(true);
+    }
+    #[cfg(feature = "disk-firstcase")]
+    {
+        const PATH: &str = "/musl/basic/write";
+        // Bounded input buffer is freed before entering the first user process.
+        let mut bytes = alloc::vec![0u8; 1024 * 1024];
+        let count = match disk::read_file(PATH, &mut bytes) {
+            Ok(count) => count,
+            Err(error) => {
+                println!("[firstcase] disk read rejected: {:?}", error);
+                sbi::shutdown(true);
+            }
+        };
+        // Hash the exact file slice passed to the loader, excluding unused capacity.
+        let elf = &bytes[..count];
+        print!(
+            "[firstcase] loaded path={} bytes={} sha256=",
+            PATH,
+            elf.len()
+        );
+        for byte in sha256::digest(elf) {
+            print!("{:02x}", byte);
+        }
+        println!("");
+        if let Err(error) = task::add_firstcase(elf, PATH) {
+            println!("[firstcase] ELF rejected: {}", error);
+            sbi::shutdown(true);
+        }
+        drop(bytes);
+        println!("#### OS COMP TEST GROUP START basic-musl ####");
+    }
+    #[cfg(not(feature = "disk-firstcase"))]
     task::add_initproc();
     println!("after initproc!");
     trap::init();

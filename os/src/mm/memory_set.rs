@@ -248,6 +248,105 @@ impl MemorySet {
             elf.header.pt2.entry_point() as usize,
         )
     }
+    /// Load the bounded ET_EXEC or verified self-contained PIE disk case.
+    /// Construct argc/argv, empty envp and auxv without a dynamic interpreter.
+    #[cfg(feature = "disk-firstcase")]
+    pub(crate) fn from_linux_elf(
+        data: &[u8],
+        argv0: &str,
+    ) -> Result<(Self, usize, usize), &'static str> {
+        let image = super::linux_elf::parse(data)?;
+        println!(
+            "[firstcase] ELF mode={} load_bias=0",
+            if image.self_contained_pie {
+                "verified-self-contained-pie"
+            } else {
+                "static-exec"
+            }
+        );
+        let initial_stack = image.initial_stack(argv0, USER_STACK_SIZE)?;
+        let mut memory = Self::new_bare();
+        memory.map_trampoline();
+        for segment in &image.segments[..image.count] {
+            let mut permission = MapPermission::U;
+            if segment.flags & 4 != 0 {
+                permission |= MapPermission::R;
+            }
+            if segment.flags & 2 != 0 {
+                permission |= MapPermission::W;
+            }
+            if segment.flags & 1 != 0 {
+                permission |= MapPermission::X;
+            }
+            memory.push(
+                MapArea::new(
+                    segment.vaddr.into(),
+                    (segment.vaddr + segment.memsz).into(),
+                    MapType::Framed,
+                    permission,
+                ),
+                None,
+            );
+            // A PT_LOAD may start in the middle of a page; the original teaching
+            // copy_data starts at the page boundary and must not be used here.
+            memory.write_mapped(
+                segment.vaddr,
+                &data[segment.offset..segment.offset + segment.filesz],
+            )?;
+            // FrameTracker zeroes every allocated page, including the BSS tail.
+        }
+        let top = image.stack_bottom + USER_STACK_SIZE;
+        memory.push(
+            MapArea::new(
+                image.stack_bottom.into(),
+                top.into(),
+                MapType::Framed,
+                MapPermission::R | MapPermission::W | MapPermission::U,
+            ),
+            None,
+        );
+        memory.push(
+            MapArea::new(
+                TRAP_CONTEXT.into(),
+                TRAMPOLINE.into(),
+                MapType::Framed,
+                MapPermission::R | MapPermission::W,
+            ),
+            None,
+        );
+        let arg_address = initial_stack.arg_address;
+        memory.write_mapped(arg_address, argv0.as_bytes())?;
+        memory.write_mapped(arg_address + argv0.len(), &[0])?;
+        for (index, value) in initial_stack.words[..initial_stack.count]
+            .iter()
+            .enumerate()
+        {
+            memory.write_mapped(initial_stack.sp + index * 8, &value.to_le_bytes())?;
+        }
+        let sp = initial_stack.sp;
+        Ok((memory, sp, image.entry))
+    }
+
+    #[cfg(feature = "disk-firstcase")]
+    fn write_mapped(&self, mut address: usize, mut data: &[u8]) -> Result<(), &'static str> {
+        address
+            .checked_add(data.len())
+            .ok_or("user copy overflow")?;
+        while !data.is_empty() {
+            let va = VirtAddr::from(address);
+            let pte = self
+                .translate(va.floor())
+                .filter(|pte| pte.is_valid())
+                .ok_or("user copy destination not mapped")?;
+            let offset = va.page_offset();
+            let len = data.len().min(PAGE_SIZE - offset);
+            pte.ppn().get_bytes_array()[offset..offset + len].copy_from_slice(&data[..len]);
+            address += len;
+            data = &data[len..];
+        }
+        Ok(())
+    }
+
     ///Clone a same `MemorySet`
     pub fn from_existed_user(user_space: &Self) -> Self {
         let mut memory_set = Self::new_bare();

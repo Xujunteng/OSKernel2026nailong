@@ -7,51 +7,55 @@ use crate::task::{current_user_token, suspend_current_and_run_next};
 
 const FD_STDIN: usize = 0;
 const FD_STDOUT: usize = 1;
+const EBADF: isize = -9;
 const EFAULT: isize = -14;
 
 pub fn sys_write(fd: usize, buf: *const u8, len: usize) -> isize {
-    match fd {
-        FD_STDOUT => {
-            let Some(chunks) =
-                translated_byte_buffer(current_user_token(), buf, len, UserAccess::Read)
-            else {
-                return EFAULT;
-            };
-            for (address, length) in chunks {
-                for offset in 0..length {
-                    // The whole range was checked and this path cannot schedule.
-                    let byte = unsafe { address.add(offset).read_volatile() };
-                    console_putchar(byte as usize);
-                }
-            }
-            len as isize
-        }
-        _ => {
-            panic!("Unsupported fd in sys_write!");
+    if fd != FD_STDOUT {
+        return EBADF;
+    }
+    if len == 0 {
+        return 0;
+    }
+    let Some(chunks) = translated_byte_buffer(current_user_token(), buf, len, UserAccess::Read)
+    else {
+        return EFAULT;
+    };
+    for (address, length) in chunks {
+        for offset in 0..length {
+            // SAFETY: A's helper validated the complete range. On this single
+            // hart no task switch occurs between translation and output.
+            let byte = unsafe { address.add(offset).read_volatile() };
+            console_putchar(usize::from(byte));
         }
     }
+    len as isize
 }
 
 pub fn sys_read(fd: usize, buf: *const u8, len: usize) -> isize {
-    match fd {
-        FD_STDIN => {
-            assert_eq!(len, 1, "Only support len = 1 in sys_read!");
-            loop {
-                let Some(address) = writable_user_byte(current_user_token(), buf) else {
-                    return EFAULT;
-                };
-                let c = console_getchar();
-                if c == usize::MAX {
-                    suspend_current_and_run_next();
-                    continue;
-                }
-                // The checked mapping is still current and the byte fits this page.
-                unsafe { address.write_volatile(c as u8) };
-                return 1;
-            }
+    if fd != FD_STDIN {
+        return EBADF;
+    }
+    if len == 0 {
+        return 0;
+    }
+    // The console short-reads one byte. Validate a longer request in full
+    // before polling, then resolve the byte afresh on each scheduler resume.
+    if len > 1
+        && translated_byte_buffer(current_user_token(), buf, len, UserAccess::Write).is_none()
+    {
+        return EFAULT;
+    }
+    loop {
+        let Some(address) = writable_user_byte(current_user_token(), buf) else {
+            return EFAULT;
+        };
+        let c = console_getchar();
+        if c != usize::MAX {
+            // SAFETY: just checked as writable, with no intervening scheduling point.
+            unsafe { address.write_volatile(c as u8) };
+            return 1;
         }
-        _ => {
-            panic!("Unsupported fd in sys_read!");
-        }
+        suspend_current_and_run_next();
     }
 }
