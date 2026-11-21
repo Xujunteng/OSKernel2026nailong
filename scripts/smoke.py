@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run a boot process to completion; validate output and preserve its log."""
 import argparse
+from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
@@ -8,8 +9,124 @@ import re
 import signal
 import subprocess
 import sys
+import time
 
 MARKERS = (b"[boot] rust_main", b"[boot] ready")
+CH5_PROFILES = {
+    "ch5-forkexec": (b"[boot] baseline=rcore-ch5@", b"[boot] ready",
+                     b"Hello world from user mode program!", b"got child info::",
+                     b"[ch5] init exited code=0"),
+    "ch5-usertests": (b"[boot] baseline=rcore-ch5@", b"[boot] ready",
+                      b"Hello world from user mode program!", b"Usertests passed!",
+                      b"[ch5] init exited code=0"),
+}
+
+
+def ch5_reason(output, profile):
+    """Require one coherent user lifecycle; do not combine conflicting lines."""
+    lines = output.splitlines()
+    headers = [i for i, line in enumerate(lines) if line.startswith(b"[boot] baseline=rcore-ch5@")]
+    ready = [i for i, line in enumerate(lines) if line == b"[boot] ready"]
+    exits = [(i, line) for i, line in enumerate(lines)
+             if line.startswith(b"[ch5] init exited code=")]
+    if len(headers) != 1 or len(ready) != 1 or len(exits) != 1:
+        return "ch5 needs unique baseline, ready and init-exit records"
+    if exits[0][1] != b"[ch5] init exited code=0":
+        return "ch5 init did not exit with exact code 0"
+    hellos = [(i, re.fullmatch(rb"pid ([0-9]+): Hello world from user mode program!", line))
+              for i, line in enumerate(lines) if b"Hello world from user mode program!" in line]
+    if len(hellos) != 1 or hellos[0][1] is None:
+        return "missing or ambiguous ch5 user Hello record"
+    child_pid = int(hellos[0][1][1])
+    if child_pid <= 1:
+        return "ch5 Hello must execute in a child process"
+    if profile == "ch5-forkexec":
+        waits = [(i, re.fullmatch(rb"pid ([0-9]+): got child info:: pid ([0-9]+), exit code: (-?[0-9]+)", line))
+                 for i, line in enumerate(lines) if b"got child info::" in line]
+        if len(waits) != 1 or waits[0][1] is None:
+            return "missing or ambiguous ch5 child-wait record"
+        match = waits[0][1]
+        if int(match[1]) != 1 or int(match[2]) != child_pid or match[3] != b"0":
+            return "ch5 wait did not confirm the actual child's successful exit"
+        middle = waits[0][0]
+    else:
+        passed = [i for i, line in enumerate(lines) if line == b"Usertests passed!"]
+        if len(passed) != 1 or b"Usertests failed!" in output:
+            return "ch5 teaching suite did not pass uniquely"
+        middle = passed[0]
+    if not headers[0] < ready[0] < hellos[0][0] < middle < exits[0][0]:
+        return "ch5 user lifecycle order is invalid"
+    return None
+
+
+@dataclass
+class BootResult:
+    output: bytes
+    returncode: int | None
+    timed_out: bool
+    elapsed: float
+    reason: str | None
+
+    @property
+    def passed(self):
+        return self.reason is None
+
+
+def run_boot(command, timeout, log_path, arch=None, profile=None):
+    """Supervise one actual process group; never infer success from compilation."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be finite and positive")
+    if profile is not None and profile not in CH5_PROFILES:
+        raise ValueError("unknown ch5 validation profile")
+    if profile is None and arch == "riscv64":
+        profile = "ch5-forkexec"
+    started = time.monotonic()
+    output, code, timed_out, interrupted = b"", None, False, False
+    try:
+        log_path = Path(log_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        # Open before starting the child so an unwritable log cannot leave it running.
+        with log_path.open("wb") as log:
+            try:
+                process = subprocess.Popen(command, stdout=subprocess.PIPE,
+                                           stderr=subprocess.STDOUT, start_new_session=True)
+            except OSError as error:
+                return BootResult(output, code, False, time.monotonic() - started,
+                                  f"cannot start boot command: {error}")
+            try:
+                output, _ = process.communicate(timeout=timeout)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+                timed_out = isinstance(error, subprocess.TimeoutExpired)
+                interrupted = not timed_out
+                # Kill the whole group, including a launcher shell's child QEMU.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                output, _ = process.communicate()
+            code = process.returncode
+            log.write(output)
+    except OSError as error:
+        return BootResult(output, code, timed_out, time.monotonic() - started,
+                          f"cannot write boot log: {error}")
+    reason = None
+    if interrupted:
+        reason = "interrupted"
+    elif timed_out:
+        reason = f"timeout after {timeout:g}s"
+    elif re.search(rb"panic|panicked|fatal", output, re.IGNORECASE):
+        reason = "panic/fatal output"
+    elif code != 0:
+        reason = f"boot command exit {code}"
+    elif any(marker not in output for marker in MARKERS):
+        reason = "missing kernel boot markers"
+    elif output.index(MARKERS[0]) >= output.index(MARKERS[1]):
+        reason = "boot marker order is invalid"
+    elif arch and f"[boot] arch={arch}".encode() not in output.splitlines():
+        reason = f"missing or mismatched architecture marker: {arch}"
+    elif profile:
+        reason = ch5_reason(output, profile)
+    return BootResult(output, code, timed_out, time.monotonic() - started, reason)
 
 
 def main():
@@ -17,6 +134,7 @@ def main():
     parser.add_argument("--timeout", type=float, default=15)
     parser.add_argument("--log", type=Path, default=Path("build/boot.log"))
     parser.add_argument("--arch", choices=("riscv64", "loongarch64"))
+    parser.add_argument("--profile", choices=tuple(CH5_PROFILES))
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -24,53 +142,11 @@ def main():
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("a boot command is required after --")
-    try:
-        args.log.parent.mkdir(parents=True, exist_ok=True)
-        # Open before starting the child so an unwritable log cannot leave it running.
-        with args.log.open("wb") as log:
-            try:
-                process = subprocess.Popen(command, stdout=subprocess.PIPE,
-                                           stderr=subprocess.STDOUT, start_new_session=True)
-            except OSError as error:
-                print(f"FAIL: cannot start boot command: {error}", file=sys.stderr)
-                return 1
-            timed_out = False
-            try:
-                output, _ = process.communicate(timeout=args.timeout)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
-                timed_out = isinstance(error, subprocess.TimeoutExpired)
-                # Kill the whole group, including a launcher shell's child QEMU.
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                output, _ = process.communicate()
-                if not timed_out:
-                    log.write(output)
-                    print("FAIL: interrupted", file=sys.stderr)
-                    return 130
-            log.write(output)
-    except OSError as error:
-        print(f"FAIL: cannot write boot log: {error}", file=sys.stderr)
-        return 1
-
-    sys.stdout.write(output.decode("utf-8", errors="replace"))
-    reason = None
-    if timed_out:
-        reason = f"timeout after {args.timeout:g}s"
-    elif re.search(rb"panic|panicked|fatal", output, re.IGNORECASE):
-        reason = "panic/fatal output"
-    elif process.returncode != 0:
-        reason = f"boot command exit {process.returncode}"
-    elif any(marker not in output for marker in MARKERS):
-        reason = "missing kernel boot markers"
-    elif output.index(MARKERS[0]) >= output.index(MARKERS[1]):
-        reason = "boot marker order is invalid"
-    elif args.arch and f"[boot] arch={args.arch}".encode() not in output.splitlines():
-        reason = f"missing or mismatched architecture marker: {args.arch}"
-    if reason:
-        print(f"FAIL: {reason}; log: {args.log}", file=sys.stderr)
-        return 1
+    result = run_boot(command, args.timeout, args.log, args.arch, args.profile)
+    sys.stdout.write(result.output.decode("utf-8", errors="replace"))
+    if not result.passed:
+        print(f"FAIL: {result.reason}; log: {args.log}", file=sys.stderr)
+        return 130 if result.reason == "interrupted" else 1
     print(f"PASS: kernel booted and shut down; log: {args.log}")
     return 0
 

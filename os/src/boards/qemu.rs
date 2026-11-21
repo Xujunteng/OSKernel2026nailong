@@ -1,0 +1,9 @@
+//! Source: rCore-Tutorial-v3/ch5@a55bd5598a19cd5878af9bd8211540cff48dd4d1, GPL-3.0.
+//! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
+//! Constants used in rCore for qemu
+
+pub const MEMORY_END: usize = 0x8800_0000;
+
+pub const MMIO: &[(usize, usize)] = &[
+    (0x0010_0000, 0x00_2000), // VIRT_TEST/RTC  in virt machine
+];

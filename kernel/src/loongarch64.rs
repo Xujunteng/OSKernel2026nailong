@@ -10,6 +10,12 @@ pub const NAME: &str = "loongarch64";
 const UART: usize = 0x1fe0_01e0;
 const GED_SLEEP_CONTROL: usize = 0x100e_001c;
 
+#[cfg(feature = "boot-fault")]
+pub fn inject_fault() -> ! {
+    // SAFETY: intentional INE, handled by EENTRY on the emergency stack.
+    unsafe { asm!(".word 0", options(noreturn)) }
+}
+
 pub fn console_putchar(byte: u8) {
     // SAFETY: QEMU virt maps a byte-wide 16550 UART here. The probe runs
     // without translation or interrupts; no other hart uses the device.

@@ -1,4 +1,4 @@
-//! Week-one bootstrap. Entry/BSS pattern adapted from rCore-Tutorial-v3/ch1,
+//! LoongArch boot-only probe. Entry/BSS pattern adapted from rCore-Tutorial-v3/ch1,
 //! commit 85fe952a04c4b671fef1beb2f470591ae7ea5123, GPL-3.0.
 //! Modified 2026-11-16: boot protocol, self-checks and failure injection.
 //! See THIRD_PARTY.md. This is a single-hart teaching baseline.
@@ -14,23 +14,22 @@ mod console;
 #[cfg(target_arch = "loongarch64")]
 #[path = "loongarch64.rs"]
 mod platform;
-#[cfg(target_arch = "riscv64")]
-#[path = "sbi.rs"]
-mod platform;
+#[cfg(not(target_arch = "loongarch64"))]
+compile_error!("The RV ch5 kernel is built from os/: use make build");
 
-#[cfg(target_arch = "riscv64")]
-global_asm!(include_str!("entry.S"));
 #[cfg(target_arch = "loongarch64")]
 global_asm!(include_str!("entry-loongarch64.S"));
 // Make rustc dep-info track layout edits, so Cargo relinks on linker-only changes.
 // An anonymous unused constant adds no bytes to the kernel image.
-#[cfg(target_arch = "riscv64")]
-const _: &[u8] = include_bytes!("../linker.ld");
 #[cfg(target_arch = "loongarch64")]
 const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
 
-#[cfg(all(feature = "boot-panic", feature = "boot-hang"))]
-compile_error!("boot-panic and boot-hang must be tested separately");
+#[cfg(any(
+    all(feature = "boot-panic", feature = "boot-hang"),
+    all(feature = "boot-panic", feature = "boot-fault"),
+    all(feature = "boot-hang", feature = "boot-fault")
+))]
+compile_error!("boot-panic, boot-hang and boot-fault must be tested separately");
 
 static mut BSS_PROBE: usize = 0;
 static mut DATA_PROBE: usize = 0x4e41_494c_4f4e_4701;
@@ -65,19 +64,39 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
     }
     println!("[boot] bss/data ok");
 
+    #[cfg(feature = "boot-fault")]
+    platform::inject_fault();
+
     #[cfg(feature = "boot-panic")]
     panic!("intentional boot-panic validation");
 
-    #[cfg(not(feature = "boot-panic"))]
+    #[cfg(not(any(feature = "boot-panic", feature = "boot-fault")))]
     {
         println!("[boot] ready");
         #[cfg(feature = "boot-hang")]
-        loop {
-            core::hint::spin_loop();
+        {
+            println!("[boot] injected hang");
+            loop {
+                core::hint::spin_loop();
+            }
         }
         #[cfg(not(feature = "boot-hang"))]
         platform::shutdown(false)
     }
+}
+
+/// Fatal startup-only diagnostic; not a user-context/syscall trap handler.
+#[unsafe(no_mangle)]
+pub extern "C" fn boot_exception(cause: usize, pc: usize, addr: usize, sp: usize) -> ! {
+    println!(
+        "[boot] PANIC: exception arch={} cause={:#x} pc={:#x} addr={:#x} sp={:#x}",
+        platform::NAME,
+        cause,
+        pc,
+        addr,
+        sp
+    );
+    platform::shutdown(true)
 }
 
 #[panic_handler]

@@ -1,86 +1,76 @@
 # OSKernel2026nailong
 
-第一周 A 的 Rust/rCore 启动基线：RISC-V64 主线，加上 LoongArch64 可选启动探路；均为单 hart、QEMU virt、串口输出后关机。
-目前没有用户态、syscall、页表、调度器或文件系统，尚未运行比赛测试，也不代表已经满足全部赛事要求。
+团队选择的功能基线为 **rCore-Tutorial-v3/ch5**，固定提交 [`a55bd5598a19cd5878af9bd8211540cff48dd4d1`](https://github.com/rcore-os/rCore-Tutorial-v3/tree/a55bd5598a19cd5878af9bd8211540cff48dd4d1)。默认RV内核现在实际来自完整ch5；此前默认ch1启动骨架已纠正，详见[迁移与背景复核](docs/ch5-migration.md)。
 
-赛事为 **2026 中西部与华南区域赛**。原链接 `26OS_ZXHNF` 是功能挑战；与当前内核路线对应的入口是 [26OS_ZXHNK](https://os.xtnl.org.cn/#/index?TYPE=26OS_ZXHNK)。规则、历史参考和待确认事项见 [调研记录](docs/research.md)。GitHub 用于团队协作，正式赛事要求的 GitLab 提交需另行接入。
+| 架构 | 当前实际能力 |
+|---|---|
+| RV64 | ch5的Sv39、trap、内嵌用户ELF、fork/exec/wait/exit；默认执行原版forkexec→hello_world→wait→正常关机 |
+| LA64 | 原有单核串口/自检/早期异常/关机探路；**尚未移植ch5用户态与内存管理** |
 
-## 快速复现（Ubuntu 24.04）
+没有EXT4/比赛盘加载或官方测例成绩。教学程序是上游复用，不算本队新写的比赛适配或B/C已完成任务。
+
+赛事为2026中西部与华南区域赛；内核实现入口为[26OS_ZXHNK](https://os.xtnl.org.cn/#/index?TYPE=26OS_ZXHNK)。原26OS_ZXHNF是功能挑战。规则已确认/历史参考/待确认见[调研](docs/research.md)；GitHub协作不替代赛事GitLab接入。
+
+## Ubuntu快速复现
 
 ```bash
 git clone https://github.com/Xujunteng/OSKernel2026nailong.git
 cd OSKernel2026nailong
-git switch feat/a-week1-bootstrap
+git switch feat/a-ch5-baseline
 rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --target riscv64gc-unknown-none-elf,loongarch64-unknown-none
 python3 scripts/setup_ubuntu.py
+make all
 make check
-make lint-la smoke-la
+make validate
 ```
 
-私有仓库需使用团队已授权的 GitHub 认证。`setup_ubuntu.py` 仅下载并校验 Ubuntu 官方包到 `.tools/`，不需要 sudo、不升级系统；已有可用 QEMU/OpenSBI 时可跳过。首次准备环境需要网络，之后构建为 `--locked --offline`，没有 crates.io 依赖。其他安装方式、版本表和排错见 [环境说明](docs/environment.md)。
+私有仓库使用已有团队认证。已有可用QEMU/OpenSBI可跳过helper；helper仅解压校验后的Ubuntu包到.tools，不升级系统。工具准备需要网络，之后依赖源码已在vendor，构建locked/offline。ch5宿主过程宏还需要已有C链接器（Ubuntu可安装gcc/libc6-dev）；不需要cargo-binutils、rust-src或开发虚拟机。完整版本、Docker和排错见[环境说明](docs/environment.md)。
 
-成功时应看到真实内核输出，然后 QEMU 退出且冒烟器显示 PASS：
+RV成功日志必须包含真实用户生命周期，单有ready不再通过：
 
 ```text
-[boot] rust_main hart=0 dtb=0x87e00000
 [boot] arch=riscv64
-[boot] bss/data ok
+[boot] baseline=rcore-ch5@a55bd5598a19cd5878af9bd8211540cff48dd4d1
 [boot] ready
-PASS: kernel booted and shut down; log: build/boot.log
+pid 2: Hello world from user mode program!
+pid 1: got child info:: pid 2, exit code: 0
+[ch5] init exited code=0
+[kernel] Idle process exit with exit_code 0 ...
 ```
 
-DTB 地址可能随固件/内存配置变化；单纯看到 OpenSBI 标题不算内核启动成功。LoongArch 应输出 `arch=loongarch64`；冒烟器按架构核对，不能用另一个内核的日志充数。LoongArch 用直接 ELF 启动，不使用 OpenSBI。
-
-## 常用入口
+## 构建、运行和验证
 
 | 命令 | 行为 |
 |---|---|
-| `make` / `make all` / `make build` | 离线 release 编译，生成根目录 ELF `kernel-rv` |
-| `make run` | 构建并直接运行 QEMU，内核自检后关机 |
-| `make smoke` | 构建、15 秒超时、检查标志/顺序/panic/退出码，保存日志 |
-| `make test` | 冒烟器、两架构链接布局重建及 Cargo 环境覆盖回归（15 项） |
-| `make check` | rustfmt、Clippy、测试、真实 QEMU 冒烟 |
-| `make debug` | 构建并暂停 QEMU，GDB 只绑定 127.0.0.1:1234 |
-| `make gdb` | 在另一终端连接，设置 rust_main 断点；输入 `continue` |
-| `make env` | 打印 Rust、目标、Python 与 QEMU 路径信息 |
-| `make clean` | 删除本工程构建产物和 build 日志，保留 `.tools/` |
-| `make build-la` / `make run-la` | 可选 LA64 编译/直接运行，生成 ELF `kernel-la` |
-| `make lint-la smoke-la` | LA64 Clippy、真实启动及关机，默认日志 build/boot-la.log |
-| `make debug-la` / `make gdb-la` | LA64 暂停/调试，使用 127.0.0.1:1235 |
+| `make` / `make all` | 生成RV ch5的kernel-rv和LA启动探路的kernel-la，均为正确架构ELF |
+| `make apps` | 构建全部原版ch5教学用户ELF到target，源码不被生成文件覆盖 |
+| `make build` / `make build-la` | 分别构建RV ch5 / LA探路，保留单架构入口 |
+| `make run` / `make run-la` | 默认RV自动forkexec后关机；LA自检关机 |
+| `make smoke` / `make smoke-la` | 真实运行、15秒超时、架构/顺序/PANIC/退出码核对；RV还要求用户执行/等待/退出 |
+| `make smoke-ch5-tests` | 用独立的 `build/kernels/ch5-usertests.elf` 运行上游教学套件（11 项正常、1 项预期失败） |
+| `make run CH5_INIT_APP=initproc` | 原版initproc+交互shell，手动输入程序名；手动停止QEMU |
+| `make test` / `make check` | 回归；check另含格式、两架构Clippy和真实冒烟 |
+| `make validate` | 两架构14项运行矩阵、源码/工具/ELF证据，恢复默认forkexec和LA正常内核 |
+| `make demo` | 捕获实际命令，导出终端回放视频；可选依赖见环境文档 |
+| `make debug` / `make gdb` | RV暂停/连接GDB，127.0.0.1:1234 |
+| `make debug-la` / `make gdb-la` | LA探路调试，127.0.0.1:1235 |
+| `make clean` | 清理本工程target/build和根ELF，保留vendor与.tools |
 
-按背景最终四周表，本周先探路 LA；默认 `make all` 仍只生成 kernel-rv。第二周再按官方评测规格与团队接口统一双架构入口，不将本周可选探路宣称为完成该后续任务。
+正常配置明确恢复：`make smoke smoke-la FEATURES= CH5_INIT_APP=forkexec`。boot-panic、boot-fault、boot-hang为互斥失败注入，只用于验收；不能用于比赛提交。挂起注入必须到达专属标记，普通超时或Panicked不会被算作预期挂起。validate会清空继承故障参数并固定默认入口；故障后只有两边正常启动/哈希核对通过才报告restored=true。
 
-本机用户目录的调试器可用：
+可组合运行 `make build smoke-ch5-tests smoke`，最后的 `smoke` 会使用默认 RV 内核。其他专用 RV 验收目标可通过 `RV_TARGET_DIR` 和 `RV_KERNEL` 分开指定 Cargo 输出和内核 ELF，并把同一 ELF 路径传给启动器。完整演示与故障矩阵会写根目录产物，独立运行这些流程时请使用各自的 worktree。
 
-```bash
-LD_LIBRARY_PATH="$PWD/.tools/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" make gdb GDB="$PWD/.tools/usr/bin/gdb-multiarch"
-```
+可覆盖QEMU、QEMU_LA、SBI、TIMEOUT、LOG、LA_LOG。RUSTFLAGS及编码版本在Make内清空以保护版本化链接配置；目标和输出目录显式固定。直接cargo构建RV时请从根Make进入，否则缺少应用ELF/入口选择会明确失败。
 
-可覆盖 `QEMU=/path/to/qemu-system-riscv64`、`SBI=/path/to/fw_dynamic.bin`、`TIMEOUT=30`、`LOG=build/custom.log`；`SBI=default` 交由系统 QEMU 寻找固件。运行器固定单 hart；不支持以改一个参数声称支持 SMP。
+## 工程和协作
 
-## 验证失败路径
+- os/、user/：完整ch5及明确适配；kernel/：LA启动探路。
+- vendor/、各Cargo.lock：[依赖来源与许可证](docs/dependencies.md)。
+- scripts/、tests/：宿主构建监督与真实回归；tools/：环境包锁、固定上游和原始文件哈希。
+- [THIRD_PARTY](THIRD_PARTY.md)、[LICENSE](LICENSE)：来源、修改与许可。
+- [项目约定](docs/project-contract.md)、[AGENTS](AGENTS.md)：后续开发必须持续遵循的基线/分工/验收边界。
+- [AI使用说明](docs/ai-usage.md)：本次工具、输入和实际修改范围。
 
-```bash
-make smoke FEATURES=boot-panic LOG=build/panic.log
-make smoke FEATURES=boot-hang TIMEOUT=1 LOG=build/hang.log
-make smoke QEMU=/nonexistent/qemu LOG=build/missing-qemu.log
-make smoke SBI=/nonexistent/firmware LOG=build/missing-firmware.log
-make smoke-la FEATURES=boot-panic LA_LOG=build/la-panic.log
-make smoke-la FEATURES=boot-hang TIMEOUT=1 LA_LOG=build/la-hang.log
-make check
-make lint-la smoke-la
-```
+A继续负责平台/构建，B负责首题需求和比赛程序/syscall适配，C负责比赛盘/文件；本次导入教学能力不重新分工。个人分支→PR→队友review→合并；不直接push共享分支、自批、自合并或猜测reviewer。
 
-前六条必须失败；最后两条恢复并验证正常内核。`ready` 后未正常退出仍判失败，超时会终止整个被监督进程组。失败注入 feature 不用于赛事提交。
-
-## 工程与协作
-
-- `kernel/`：两架构入口/布局、RV SBI 或 LA UART/GED 平台、共用控制台和 rust_main。
-- `scripts/`、`tests/`：宿主运行与冒烟监督；`tools/`：环境包版本和校验值。
-- [上游声明](THIRD_PARTY.md)、[许可证](LICENSE)：固定基础版本与逐文件修改。
-- [第一周交接](docs/week1.md)：完成证据、接口、限制和下一周建议。
-- [背景对齐](docs/background-alignment.md)：从补充记录提取的 A/B/C 职责、ch5 调整与 LA 实际探路记录。
-- [AI 使用说明](docs/ai-usage.md)：按本届区域赛技术方案要求留档。
-- `Dockerfile`：可选容器配置材料；本周验证走原生 Ubuntu，容器尚未实测。
-
-所有改动走“个人任务分支 → PR → 队友 review → 合并”。禁止直接 push main、提交密钥/产物/镜像或自动合并。遵循已从背景核对的 A/B/C 边界；本周接口变更及待确认问题写在交接文档。
+历史week1/week1-quality文档仅保留当时ch1验收。当前演示视频尚未代传百度网盘，正式测试、GitLab留痕与最终材料由团队继续完成。

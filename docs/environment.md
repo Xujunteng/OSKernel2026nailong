@@ -1,51 +1,60 @@
-# 开发环境与排错
+# 当前开发环境与复现
 
-查阅及实测：2026-11-16，Ubuntu 24.04.5 LTS，x86_64，Git 2.43.0，初始可用磁盘约 128 GiB。没有安装开发虚拟机或 Docker。
+更新2026-11-17，原生Ubuntu24.04.5 x86_64。沿用已有环境，不安装开发虚拟机；现有Docker29.9.3仅用于独立复现。
 
-| 组件 | 本周固定/实测版本 | 说明 |
+| 组件 | 固定/实测版本 | 说明 |
 |---|---|---|
-| Rust / Cargo | 1.99.1 / 1.99.1 | rustc `58cf8f9c3`；与机器已有 stable 相同，额外安装明确版本名供 rustup 复现 |
-| 目标 | riscv64gc-unknown-none-elf、loongarch64-unknown-none | Rust 自带 core 与 rust-lld，无需交叉 GCC、rust-src 或 cargo-binutils |
-| QEMU | 8.2.2，Ubuntu `1:8.2.2+ds-0ubuntu1.18` | RV virt 128 MiB、LA virt 1 GiB、单 hart；仅本地基线，不声称是本届评测固定版本 |
-| OpenSBI | 1.7，Ubuntu `1.7-1~24.04.1` | 使用 generic/fw_dynamic.bin；串口确认版本、SRST 与 legacy 可用 |
-| GDB | gdb-multiarch 15.1 | Ubuntu `15.1-1ubuntu1~24.04.1`，命中 rust_main 断点 |
-| Make / Python | GNU Make 4.3 / Python 3.12.3 | 标准库脚本，不需 pip |
+| Rust/Cargo | 1.99.1 | 当前ch5上游采用stable，本版本已实际构建，无需换nightly |
+| Rust目标 | riscv64gc-unknown-none-elf、loongarch64-unknown-none | 自带core与rust-lld，不需交叉GCC、rust-src或cargo-binutils |
+| QEMU | 8.2.2，Ubuntu1:8.2.2+ds-0ubuntu1.18 | RV128MiB、LA1GiB、单hart；本地基线，不冒称本届官方固定版本 |
+| OpenSBI | 1.7，Ubuntu1.7-1~24.04.1 | RV generic/fw_dynamic.bin；LA直接ELF，无SBI |
+| C链接器 | Ubuntu gcc13.3（宿主已有） | ch5依赖中的宿主过程宏需要cc；裸机链接仍用rust-lld |
+| GDB | gdb-multiarch15.1 | RV/LA基本断点已验证，LA完整寄存器描述有历史警告 |
+| Make/Python | 4.3 / 3.12.3 | Python监督器为标准库 |
 
-内核构建无第三方 crate，Cargo.lock 随源码提交。上游 ch1 独立编译验证时才下载过 log/sbi-rt 等依赖，它们不是本工程构建前提。rustup 安装固定编译器时工具自身自动从 1.29.2 更新到 1.29.3；没有切换系统默认 stable 或升级编译器。
+## 准备
 
-## 安装选择
+README的rustup命令安装明确1.99.1及两个目标，保留系统默认配置。已有QEMU/OpenSBI可跳过helper；否则`python3 scripts/setup_ubuntu.py`从Ubuntu官方源下载固定版本/校验包到.tools，普通构建不下载。首次工具准备需要网络，vendor和三个Cargo.lock已固定实际依赖源码，后续构建locked/offline，不需要registry缓存。
 
-优先复用已工作的 Rust、QEMU 与 OpenSBI。先运行 README 的 rustup 命令，再选一种宿主工具准备方式：
+helper仅支持Ubuntu24.04 amd64并复用宿主基本动态库。缺工具可在团队授权系统安装时使用Ubuntu的make/python3/git/qemu-system-misc/opensbi/gdb-multiarch/gcc/libc6-dev；先复用已有可用版本，不自动升级。固定旧包被归档后helper明确失败，不能静默换到未知固件或镜像。
 
-1. `python3 scripts/setup_ubuntu.py`：本次采用。版本与 SHA-256 来自实际下载的 Ubuntu 官方 `.deb`，在 tools/ubuntu-packages.lock。包仅解压到 `.tools/`；已有缓存仍逐包校验。仅支持 Ubuntu 24.04 amd64。依赖 apt 本地索引仍包含固定版本，且复用宿主已有基础动态库。
-2. 团队机器允许系统安装时：`sudo apt-get update`，再 `sudo apt-get install --no-install-recommends make python3 git qemu-system-misc opensbi gdb-multiarch`。这会采用其软件源当时版本；用 `qemu-system-riscv64 --version` 与实际串口输出记录差异后跑 `make check`。
+## 根构建接口
 
-固定旧版被软件源清理时，helper 会明确失败，不静默换包；使用 Ubuntu 官方归档找相同 SHA 的包，或由团队另开 PR 更新版本与验证记录。新机器如仍缺动态库，可用 `ldd .tools/usr/bin/qemu-system-riscv64` 定位，优先采用上面的 apt 系统安装方式；不要盲目下载第三方固件。
+make all生成RV ch5和LA探路两个ELF；build仍仅RV，build-la仅LA。os/user有各自RV链接配置，根Cargo只用于LA。Make显式目标/target-dir并清空RUSTFLAGS、CARGO_ENCODED_RUSTFLAGS和对应target flags，防止继承环境替换链接脚本。应用表只写target的OUT_DIR，每个用户ELF/CH5_INIT_APP变化会重链；不沿用上游安装工具或覆盖initproc产物的做法。
 
-`.tools/`、`target/`、`build/` 与 kernel-rv 均不提交。首次工具准备需网络，`make` 本身不联网。
+正常配置为`FEATURES= CH5_INIT_APP=forkexec`。完整教学套件用`make smoke-ch5-tests`，交互shell用`make run CH5_INIT_APP=initproc`；交互不自动关机，不能拿它跑默认15秒冒烟。验证/演示显式固定入口和SMOKE_PROFILE；Make默认选择使用版本化赋值，环境export不会静默改默认，命令行CH5_INIT_APP仍可选交互。validate固定默认入口，故障结束后重建并实际核对两边正常启动/哈希，才写restored=true；断电/SIGKILL不能保证finally执行。
 
-## 容器配置
+## 容器
 
-本届技术方案要求提供 Docker 配置文件，因此包含 Dockerfile；日常开发不依赖 Docker。预期操作为：
+Dockerfile使用[Canonical官方ECR](https://gallery.ecr.aws/ubuntu/ubuntu)的Ubuntu24.04固定摘要：`sha256:c7961894220d8080d1cfe3e885299049fe90eed4715f78ff9a9a784e5d800359`。Rust/QEMU/OpenSBI/GDB固定，基础库/宿主gcc按Ubuntu安全更新，不宣称整镜像位级一致。旧镜像缺cc已实证，新配置只补过程宏必需的gcc/libc6-dev。另实测QEMU默认固件banner是OpenSBI1.3，虽然已安装1.7包；Docker现用SBI环境变量显式指定1.7的generic/fw_dynamic.bin，最终版本以串口banner核对。此前1.3的通过记录只作额外兼容证据，不与最终固定环境混称。
 
 ```bash
-docker build -t nailong-week1 .
-docker run --rm nailong-week1
+git archive HEAD -o /tmp/nailong-ch5-context.tar
+docker build --build-arg SOURCE_REV="$(git rev-parse HEAD)" -t nailong-ch5 - < /tmp/nailong-ch5-context.tar
+docker run --rm --network=none nailong-ch5 make validate
 ```
 
-默认 CMD 为 `make check`。本机没有 Docker，以上容器构建/运行未执行，不能据此声称比赛容器可用。Dockerfile 固定 Rust/QEMU/OpenSBI，但 Ubuntu 基础镜像标签和基础依赖尚未固定 digest；正式提交前需在团队环境实测并锁定，同时按区域赛实际评测工具链调整。
+镜像构建需网络，验收容器不需要网络、宿主挂载或额外设备。源码导出无.git、.tools和target，以源码指纹及镜像revision标签识别；vendor提供全部依赖，空registry缓存仍应离线构建。
+
+本机DockerHub镜像代理此前返回insufficient_scope，故采用Canonical官方ECR，未修改daemon配置或权限。已有localhost代理用于Rust下载时可仅在构建附加：
+
+```bash
+docker build --network=host --build-arg HTTPS_PROXY --build-arg HTTP_PROXY --build-arg ALL_PROXY \
+  --build-arg SOURCE_REV="$(git rev-parse HEAD)" -t nailong-ch5 - < /tmp/nailong-ch5-context.tar
+```
+
+代理值不写文件/镜像ENV，正常网络无需这些附加选项；测试仍--network=none。实际容器结果以本次PR/导出报告为准，不沿用旧ch1镜像成绩。
 
 ## 常见问题
 
-- **只有 OpenSBI、没有 boot 标志**：确认 `kernel-rv` 是 RISC-V ELF，`readelf -h kernel-rv` 的入口为 0x80200000。用 `make clean && make smoke`；保留 build/boot.log 和错误，不把固件输出当成功。
-- **找不到 QEMU**：准备环境，或设置 QEMU 路径。默认脚本先找 PATH，缺失时找 `.tools/`。自定义绝对路径到解压包时需同时设置 LD_LIBRARY_PATH。
-- **找不到固件**：系统 QEMU 可用 `SBI=default`；解压工具路径默认使用 `.tools/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin`，也可显式设置 SBI。
-- **LA 首次报 efi-virtio.rom 缺失**：启动实验不使用网络，qemu-la.sh 已带 `-nic none`，无需额外 ROM；这不表示竞赛网络测例已支持。LA 采用 `-m 1G`，较小内存会被 QEMU 8.2.2 拒绝；直接 ELF 路径不传 `-bios`。
-- **目标 core 缺失**：执行 `rustup target add --toolchain 1.99.1 riscv64gc-unknown-none-elf loongarch64-unknown-none`，同时补齐 RV 与 LA。避免修改团队统一版本来绕过安装错误。
-- **下载连接 localhost 代理失败 / DNS 失败**：检查本机代理是否运行、执行环境是否允许联网。不要把代理凭据写入仓库。本次沙箱不能联网，环境准备在获准的宿主网络执行。
-- **GDB Operation not permitted**：本次沙箱禁止本机 socket；在已授权宿主终端连接 127.0.0.1:1234 即可。端口被占用时停止自己的旧调试实例，不杀其他成员进程。
-- **LA 调试**：使用 `make debug-la` 与 `make gdb-la`，端口为 1235。本机 GDB 15.1 会提示 target-description 被拒绝，但实测 rust_main 断点、PC 和恢复退出可用；不宣称完整寄存器描述已验证。解压版 GDB 的 LD_LIBRARY_PATH 设置同 README。
-- **运行不退出**：冒烟超时会保留串口并返回失败。`boot-hang` 是显式测试选项；恢复不带 FEATURES 的 `make check`。调试运行手动停止可 Ctrl+C。
-- **私有 GitHub 克隆被要求认证**：配置团队已有的 HTTPS 凭据或 GitHub CLI。连接器认证不会自动变成本机 Git 凭据；禁止把 token 写进远程 URL 或文档。
+- **只有OpenSBI或ready**：不是ch5程序验收通过。默认RV必须出现用户Hello、父进程wait及init退出0；保留build/boot.log。旧ch1内核会被拒绝。
+- **找不到QEMU/库/固件**：helper解压后先检查ldd；默认运行器能发现.tools并设置库路径。自定义QEMU需自行配置LD_LIBRARY_PATH，SBI可指定固件或default。Ubuntu包hash见tools/ubuntu-packages.lock。
+- **cc/linker not found**：先检查`cc --version`；这是宿主过程宏链接依赖，安装gcc/libc6-dev即可，不应改成另一套裸机内核编译器。
+- **LA缺efi-virtio.rom**：探路没有网络需求，运行器固定-nic none；不代表已支持竞赛网络。LA8.2.2最低1GiB，直接ELF不使用OpenSBI。
+- **build.rs缺用户ELF/入口**：运行根make build；不要绕过apps步骤直接cargo构建os。错误入口明确失败，不复制旧initproc冒充。
+- **私有Git认证**：本地Git与连接器认证分开；用团队已有凭据，不把token写URL或仓库。
+- **GDB受沙箱socket限制**：获准宿主终端连接127.0.0.1:1234/1235，不开放公共监听，不杀其他成员进程。
 
-清理只针对本工程产物，`make clean` 保留下载工具。需要回收工具占用时在确认路径后自行删除本仓库 `.tools/`。
+可选make demo需要已有Pillow/FFmpeg/libx264/fontconfig/Noto CJK字体，cast-only仅标准库。视频是实际输出回放，不是桌面录屏或官方跑分。make clean只清本工程target/build/ELF；vendor是源码，.tools是环境，不删除。
+
+普通 `make -j all` 可并行构建两个架构。教学套件使用独立的内核构建目录和 ELF，适用于 `make build smoke-ch5-tests smoke`。故障矩阵和演示会检查并恢复根目录 ELF，两者显式固定产物路径。不同终端运行共享根产物的工作流时，请使用独立 worktree。
