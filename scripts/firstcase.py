@@ -17,28 +17,42 @@ IMAGE_SHA256 = '95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8
 SAMPLE_SHA256 = '640d684a236f2c72c5ff26bbe0a3872a508e98fb28faaa8e462edbc2813619f7'
 
 
-def decode_export(log):
+def decode_hex_export(log, label, expected_size):
     """Adapted from C's disk_smoke.py at 881fa4f; GPL-3.0-only."""
+    prefix = b'[disk] ' + label.encode()
     lines = log.splitlines()
-    starts = [i for i, line in enumerate(lines) if line.startswith(b'[disk] file begin')]
-    ends = [i for i, line in enumerate(lines) if line == b'[disk] file end']
+    starts = [i for i, line in enumerate(lines) if line.startswith(prefix + b' begin')]
+    ends = [i for i, line in enumerate(lines) if line == prefix + b' end']
     if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
-        raise ValueError('missing/duplicate file export boundaries')
+        raise ValueError(f'missing/duplicate {label} export boundaries')
     start, end = starts[0], ends[0]
-    if lines[start] != b'[disk] file begin len=154':
-        raise ValueError('unexpected sample length')
+    if lines[start] != prefix + f' begin len={expected_size}'.encode():
+        raise ValueError(f'unexpected {label} length header')
     data = bytearray()
+    record = re.compile(re.escape(prefix) + rb' hex offset=([0-9a-f]{8}) ([0-9a-f]{2,64})')
     for line in lines[start + 1:end]:
-        match = re.fullmatch(rb'\[disk\] file hex offset=([0-9a-f]{8}) ([0-9a-f]+)', line)
-        if match is None or int(match[1], 16) != len(data):
-            raise ValueError('malformed/noncontiguous sample export')
-        chunk = bytes.fromhex(match[2].decode())
-        if not 1 <= len(chunk) <= 32:
-            raise ValueError('invalid sample chunk length')
-        data.extend(chunk)
-    if len(data) != 154 or hashlib.sha256(data).hexdigest() != SAMPLE_SHA256:
-        raise ValueError('sample bytes do not match the reference SHA-256')
+        match = record.fullmatch(line)
+        if match is None or int(match[1], 16) != len(data) or len(match[2]) % 2:
+            raise ValueError(f'malformed/noncontiguous {label} export')
+        data.extend(bytes.fromhex(match[2].decode()))
+    if len(data) != expected_size:
+        raise ValueError(f'invalid {label} export length')
     return bytes(data)
+
+
+def decode_export(log):
+    sample = decode_hex_export(log, 'file', 154)
+    if hashlib.sha256(sample).hexdigest() != SAMPLE_SHA256:
+        raise ValueError('sample bytes do not match the reference SHA-256')
+    return sample
+
+
+def disk_command(image):
+    """Attach the same read-only legacy VirtIO MMIO disk in both boot profiles."""
+    drive = str(image).replace(',', ',,')
+    return ['sh', str(ROOT / 'scripts/qemu.sh'), '-global', 'virtio-mmio.force-legacy=true',
+            '-drive', f'file={drive},format=raw,if=none,id=firstcase,readonly=on',
+            '-device', 'virtio-blk-device,drive=firstcase,bus=virtio-mmio-bus.0']
 
 
 def validate_firstcase(log):
@@ -117,9 +131,7 @@ def main(argv=None):
         result.update(image=str(image), image_sha256=sha)
         if sha != IMAGE_SHA256:
             raise ValueError('image SHA-256 differs from the agreed pre-20250615 fixture')
-        command = ['sh', 'scripts/qemu.sh', '-global', 'virtio-mmio.force-legacy=true',
-                   '-drive', f'file={str(image).replace(",", ",,")},format=raw,if=none,id=firstcase,readonly=on',
-                   '-device', 'virtio-blk-device,drive=firstcase,bus=virtio-mmio-bus.0']
+        command = disk_command(image)
         result['command'] = command
         kernel = Path(os.environ.get('KERNEL', ROOT / 'kernel-rv')).resolve(strict=True)
         with kernel.open('rb') as stream:
