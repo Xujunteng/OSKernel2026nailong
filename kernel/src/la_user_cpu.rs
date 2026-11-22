@@ -37,6 +37,7 @@ pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
             path,
             &mut *addr_of_mut!(IMAGE.0),
             &mut *addr_of_mut!(STACK.0),
+            PAGE_SIZE,
         )
     }
     .unwrap_or_else(|reason| panic!("LoongArch user ELF: {reason}"));

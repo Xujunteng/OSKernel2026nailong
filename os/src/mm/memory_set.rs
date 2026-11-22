@@ -264,7 +264,7 @@ impl MemorySet {
                 "static-exec"
             }
         );
-        let initial_stack = image.initial_stack(argv0, USER_STACK_SIZE)?;
+        let initial_stack = image.initial_stack(argv0, USER_STACK_SIZE, PAGE_SIZE)?;
         let mut memory = Self::new_bare();
         memory.map_trampoline();
         for segment in &image.segments[..image.count] {
