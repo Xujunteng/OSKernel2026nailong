@@ -1,8 +1,39 @@
-# LoongArch PLV3 entry and synchronous trap for the single-process firstcase.
+# LoongArch PLV3 entry and synchronous trap for a serially dispatched user program.
 # Original team code, GPL-3.0-only. See LoongArch ISA Vol. 1 §§4.2, 5.4, 7.5.
     .section .text
     .globl la_enter_user
 la_enter_user:
+    # This routine is a normal LP64D function to its kernel caller. Keep its
+    # continuation on the kernel stack above the per-syscall trap frames.
+    # The boot kernel enters in direct mode with interrupts off, no live TLB.
+    addi.d  $sp, $sp, -272
+    st.d    $ra, $sp, 0
+    st.d    $tp, $sp, 8
+    .irp n, 21,22,23,24,25,26,27,28,29,30,31
+        st.d $r\n, $sp, 16 + 8 * (\n - 21)
+    .endr
+    .irp n, 24,25,26,27,28,29,30,31
+        fst.d $f\n, $sp, 104 + 8 * (\n - 24)
+    .endr
+    movfcsr2gr $t0, $fcsr0
+    st.w    $t0, $sp, 168
+    .macro save_csr csr, offset
+        csrrd $t0, \csr
+        st.d  $t0, $sp, \offset
+    .endm
+    save_csr 0x0,   176   # CRMD
+    save_csr 0x1,   184   # PRMD
+    save_csr 0xc,   192   # EENTRY
+    save_csr 0x88,  200   # TLBRENTRY
+    save_csr 0x30,  208   # SAVE0
+    save_csr 0x31,  216   # SAVE1
+    save_csr 0x180, 224   # DMW0..3
+    save_csr 0x181, 232
+    save_csr 0x182, 240
+    save_csr 0x183, 248
+    save_csr 0x1e,  256   # STLBPS
+    save_csr 0x18,  264   # ASID
+
     # The current kernel runs at low physical addresses with paging disabled.
     # Make the same low addresses an identity window *only* when in PLV0.
     li.w    $t0, 1
@@ -34,7 +65,7 @@ la_enter_user:
     csrwr   $t0, 0xc                    # EENTRY
     la.local $t0, la_user_refill
     csrwr   $t0, 0x88                   # TLBRENTRY (physical address)
-    la.local $t0, boot_stack_top
+    move    $t0, $sp
     csrwr   $t0, 0x30                   # SAVE0 holds the trusted trap SP
     csrwr   $a0, 0x6                    # ERA=validated ELF entry
     li.w    $t0, 3
@@ -95,6 +126,7 @@ la_user_exception:
     csrrd   $a6, 0x6
     csrrd   $a7, 0x7
     bl      la_user_dispatch
+    bnez    $a1, .Lreturn_to_kernel
 
     csrrd   $t0, 0x6
     addi.d  $t0, $t0, 4                 # resume past the SYSCALL instruction
@@ -114,6 +146,41 @@ la_user_exception:
     addi.d  $sp, $sp, 512
     csrwr   $sp, 0x30
     ertn
+
+# Exit ends this user context. a0 is the sign-extended user exit status.
+# Discard user registers, restore the kernel ABI, and return to run().
+.Lreturn_to_kernel:
+    addi.d  $sp, $sp, 512
+    .macro restore_csr csr, offset
+        ld.d  $t0, $sp, \offset
+        csrwr $t0, \csr
+    .endm
+    dbar    0
+    restore_csr 0x0,   176    # back to direct addressing before removing mappings
+    invtlb  0, $zero, $zero
+    restore_csr 0x1,   184
+    restore_csr 0xc,   192
+    restore_csr 0x88,  200
+    restore_csr 0x30,  208
+    restore_csr 0x31,  216
+    restore_csr 0x180, 224
+    restore_csr 0x181, 232
+    restore_csr 0x182, 240
+    restore_csr 0x183, 248
+    restore_csr 0x1e,  256
+    restore_csr 0x18,  264
+    ld.wu   $t0, $sp, 168
+    movgr2fcsr $fcsr0, $t0
+    .irp n, 24,25,26,27,28,29,30,31
+        fld.d $f\n, $sp, 104 + 8 * (\n - 24)
+    .endr
+    .irp n, 21,22,23,24,25,26,27,28,29,30,31
+        ld.d $r\n, $sp, 16 + 8 * (\n - 21)
+    .endr
+    ld.d    $tp, $sp, 8
+    ld.d    $ra, $sp, 0
+    addi.d  $sp, $sp, 272
+    jr      $ra
 
     .balign 4096
 la_user_refill:

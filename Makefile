@@ -38,13 +38,13 @@ build-la:
 	$(CARGO) build --target $(LA_TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
 	cp "$(TARGET_DIR)/$(LA_TARGET)/release/nailong-kernel" kernel-la
 
-.PHONY: build-la-firstcase smoke-la-firstcase
-LA_FIRSTCASE_DIR := $(TARGET_DIR)/la-firstcase
-build-la-firstcase:
-	$(CARGO) build --target $(LA_TARGET) --target-dir "$(LA_FIRSTCASE_DIR)" --release --locked --offline --features la-firstcase
+# Separate Cargo artifacts let both guest profiles run in one make invocation.
+.PHONY: build-la-firstcase build-la-two-cases smoke-la-firstcase smoke-la-two-cases
+build-la-firstcase build-la-two-cases: build-la-%:
+	$(CARGO) build --target $(LA_TARGET) --target-dir "$(TARGET_DIR)/la-$*" --release --locked --offline --features la-$*
 
-smoke-la-firstcase: build-la-firstcase
-	KERNEL_LA="$(LA_FIRSTCASE_DIR)/$(LA_TARGET)/release/nailong-kernel" python3 scripts/la_firstcase.py --image "$(LA_IMAGE)" --timeout $(TIMEOUT)
+smoke-la-firstcase smoke-la-two-cases: smoke-la-%: build-la-%
+	KERNEL_LA="$(TARGET_DIR)/la-$*/$(LA_TARGET)/release/nailong-kernel" python3 scripts/la_firstcase.py --image "$(LA_IMAGE)" --timeout $(TIMEOUT) $(if $(filter two-cases,$*),--two-cases)
 
 run: build
 	KERNEL="$${KERNEL:-$(abspath $(RV_KERNEL))}" sh scripts/qemu.sh

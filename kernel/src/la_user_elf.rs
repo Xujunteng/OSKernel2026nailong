@@ -1,4 +1,4 @@
-//! First LoongArch user image for the historical /musl/basic/write case.
+//! Load one of the audited LoongArch disk programs into private user pages.
 //! Reuses the ch5 disk ELF validator and Linux argc/argv/auxiliary-vector builder.
 //! A single image TLB page and a separate, non-executable stack page are available.
 
@@ -8,7 +8,6 @@ mod linux_elf;
 pub const USER_REGION_BYTES: usize = 0x4000;
 pub const IMAGE_BASE: usize = 0x10000;
 pub const STACK_BASE: usize = 0x20000;
-const PROGRAM: &str = "/musl/basic/write";
 
 pub struct UserStart {
     pub entry: usize,
@@ -18,7 +17,12 @@ pub struct UserStart {
 /// Populate the private RAM that the platform will map at IMAGE_BASE and STACK_BASE.
 /// Validation precedes any writes. This mode deliberately accepts the single RWE
 /// PT_LOAD layout of the audited self-contained PIE, with no dynamic linker work.
-pub fn prepare(elf: &[u8], image: &mut [u8], stack: &mut [u8]) -> Result<UserStart, &'static str> {
+pub fn prepare(
+    elf: &[u8],
+    path: &str,
+    image: &mut [u8],
+    stack: &mut [u8],
+) -> Result<UserStart, &'static str> {
     if image.len() != USER_REGION_BYTES || stack.len() != USER_REGION_BYTES {
         return Err("wrong size for LoongArch user memory");
     }
@@ -38,13 +42,13 @@ pub fn prepare(elf: &[u8], image: &mut [u8], stack: &mut [u8]) -> Result<UserSta
     layout.entry += IMAGE_BASE;
     layout.phdr += IMAGE_BASE;
     layout.stack_bottom = STACK_BASE;
-    let initial = layout.initial_stack(PROGRAM, stack.len())?;
+    let initial = layout.initial_stack(path, stack.len())?;
 
     image.fill(0);
     image[..load.filesz].copy_from_slice(&elf[load.offset..load.offset + load.filesz]);
     stack.fill(0);
     let arg_offset = initial.arg_address - STACK_BASE;
-    stack[arg_offset..arg_offset + PROGRAM.len()].copy_from_slice(PROGRAM.as_bytes());
+    stack[arg_offset..arg_offset + path.len()].copy_from_slice(path.as_bytes());
     let offset = initial.sp - STACK_BASE;
     for (dst, word) in stack[offset..]
         .as_chunks_mut::<8>()
@@ -70,7 +74,7 @@ mod tests {
         let elf = pie_fixture_for(ElfAbi::LoongArch64);
         let mut image = [0xaa; USER_REGION_BYTES];
         let mut stack = [0xaa; USER_REGION_BYTES];
-        let start = prepare(&elf, &mut image, &mut stack).unwrap();
+        let start = prepare(&elf, "/musl/basic/write", &mut image, &mut stack).unwrap();
         assert_eq!(start.entry, IMAGE_BASE + 0x100);
         assert_eq!(&image[..elf.len()], &elf[..]);
         assert!(image[elf.len()..].iter().all(|&b| b == 0));
@@ -95,6 +99,23 @@ mod tests {
     }
 
     #[test]
+    fn next_program_gets_clean_pages_and_its_own_argv0() {
+        let elf = pie_fixture_for(ElfAbi::LoongArch64);
+        let mut image = [0; USER_REGION_BYTES];
+        let mut stack = [0; USER_REGION_BYTES];
+        prepare(&elf, "/musl/basic/write", &mut image, &mut stack).unwrap();
+        image[USER_REGION_BYTES - 1] = 0x42;
+        stack[0] = 0x42;
+
+        let start = prepare(&elf, "/musl/basic/getpid", &mut image, &mut stack).unwrap();
+        assert_eq!(image[USER_REGION_BYTES - 1], 0);
+        assert_eq!(stack[0], 0);
+        let argv0_slot = start.sp - STACK_BASE + 8;
+        let argv0 = usize::from_le_bytes(stack[argv0_slot..argv0_slot + 8].try_into().unwrap());
+        assert_eq!(&stack[argv0 - STACK_BASE..], b"/musl/basic/getpid\0");
+    }
+
+    #[test]
     fn rejects_wrong_arch_or_linker_work_before_touching_user_ram() {
         let mut image = [0xaa; USER_REGION_BYTES];
         let mut stack = [0xcc; USER_REGION_BYTES];
@@ -103,7 +124,7 @@ mod tests {
             elf[512..520].copy_from_slice(&1u64.to_le_bytes()); // DT_NEEDED
             elf
         }] {
-            assert!(prepare(&input, &mut image, &mut stack).is_err());
+            assert!(prepare(&input, "/musl/basic/write", &mut image, &mut stack).is_err());
             assert!(image.iter().all(|&b| b == 0xaa));
             assert!(stack.iter().all(|&b| b == 0xcc));
         }

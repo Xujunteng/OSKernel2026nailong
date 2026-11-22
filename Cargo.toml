@@ -16,6 +16,7 @@ boot-panic = []
 boot-hang = []
 boot-fault = []
 la-firstcase = []
+la-two-cases = ["la-firstcase"]
 
 [profile.dev]
 panic = "abort"

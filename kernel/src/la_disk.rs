@@ -1,8 +1,7 @@
-//! Single-hart, read-only disk source for B's LoongArch first case.
+//! Single-hart, read-only source for LoongArch contest programs.
 //! The filesystem parser is team C's shared ch5 EXT4 module. The PCI
 //! transport uses VirtIO 1.2 split queues and VIRTIO_BLK_T_IN only.
 use core::arch::asm;
-use core::fmt;
 use core::mem::size_of;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -17,20 +16,6 @@ const SECTOR: usize = 512;
 const QSIZE: usize = 8;
 const RO: u32 = 1 << 5; // VIRTIO_BLK_F_RO
 static TAKEN: AtomicBool = AtomicBool::new(false);
-
-pub enum Error {
-    Transport(&'static str),
-    Filesystem(ext4::Error),
-}
-
-impl fmt::Debug for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Transport(message) => f.write_str(message),
-            Self::Filesystem(cause) => write!(f, "EXT4: {cause:?}"),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -80,7 +65,7 @@ fn barrier() {
     unsafe { asm!("dbar 0", options(nostack)) }
 }
 
-struct Disk {
+pub(super) struct Disk {
     pci: Pci,
     notify: u32,
     sectors: u64,
@@ -88,7 +73,7 @@ struct Disk {
 }
 
 impl Disk {
-    fn open() -> Result<Self, &'static str> {
+    pub(super) fn open() -> Result<Self, &'static str> {
         if TAKEN.swap(true, Ordering::AcqRel) {
             return Err("disk source has already been opened");
         }
@@ -174,6 +159,11 @@ impl Disk {
         })
     }
 
+    /// Keep this filesystem and its single PCI queue alive across user exits.
+    pub(super) fn mount(&mut self) -> Result<ext4::Ext4<'_, Self>, ext4::Error> {
+        ext4::Ext4::open(self)
+    }
+
     fn read_sector(
         &mut self,
         sector: u64,
@@ -236,15 +226,4 @@ impl ext4::ReadAt for Disk {
         }
         Ok(())
     }
-}
-
-/// Read the program through C's on-disk directory/extent and checksum checks.
-/// Called once during boot while kernel pointers still equal physical addresses.
-pub fn read_write(output: &mut [u8]) -> Result<usize, Error> {
-    let mut disk = Disk::open().map_err(Error::Transport)?;
-    let mut fs = ext4::Ext4::open(&mut disk).map_err(Error::Filesystem)?;
-    let (_, count) = fs
-        .read_file("/musl/basic/write", output)
-        .map_err(Error::Filesystem)?;
-    Ok(count)
 }
