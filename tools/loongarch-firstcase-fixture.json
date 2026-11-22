@@ -1,0 +1,83 @@
+{
+  "purpose": "Historical LoongArch image and original first-case bytes for host-side verification",
+  "release": "https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615",
+  "asset": "https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-la.img.xz",
+  "compressed_path": "$HOME/images/pre-20250615/sdcard-la.img.xz",
+  "compressed_bytes": 293268140,
+  "compressed_sha256": "3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b",
+  "image_path": "$HOME/images/pre-20250615/sdcard-la.img",
+  "image_bytes": 4294967296,
+  "image_sha256": "1aa79d03cf41e2a80ae4ed43771101c1e67ec8db41c3c20b77792fe6b1b85b50",
+  "filesystem": {
+    "type": "ext4",
+    "offset_bytes": 0,
+    "partition_table": null,
+    "uuid": "7514f5e4-89e2-4223-b78f-70e718c9acf6",
+    "state": "clean",
+    "block_size": 4096,
+    "block_count": 1048576,
+    "inode_size": 256,
+    "group_descriptor_size": 64,
+    "checksum_type": "crc32c",
+    "features": [
+      "has_journal", "ext_attr", "resize_inode", "dir_index", "filetype", "extent",
+      "64bit", "flex_bg", "sparse_super", "large_file", "huge_file", "dir_nlink",
+      "extra_isize", "metadata_csum"
+    ],
+    "feature_masks": {
+      "compat": "0x3c",
+      "incompat": "0x2c2",
+      "ro_compat": "0x46b"
+    }
+  },
+  "sample": {
+    "path": "/musl/basic_testcode.sh",
+    "export_path": "build/c-la-fixture/basic_testcode.sh",
+    "bytes": 154,
+    "sha256": "640d684a236f2c72c5ff26bbe0a3872a508e98fb28faaa8e462edbc2813619f7"
+  },
+  "program": {
+    "path": "/musl/basic/write",
+    "export_path": "build/c-la-fixture/write",
+    "bytes": 60224,
+    "sha256": "2c8f2f4ec7c5e0d8a9889001d738d8dc745ee11e778f3b9844e3779c2c7cd846",
+    "elf": {
+      "class": "ELF64",
+      "endianness": "little",
+      "machine": "LoongArch",
+      "e_machine": 258,
+      "type": "ET_DYN",
+      "pie": true,
+      "entry": "0x1000",
+      "flags": "0x43",
+      "flags_description": "DOUBLE-FLOAT, OBJ-v1",
+      "interp": "/lib64/ld-linux-loongarch-lp64d.so.1",
+      "load_segments": [
+        {
+          "offset": "0x0",
+          "vaddr": "0x0",
+          "paddr": "0x0",
+          "filesz": "0x2800",
+          "memsz": "0x2800",
+          "flags": "RWE",
+          "align": "0x4000"
+        }
+      ],
+      "dependencies": [],
+      "relocations": [],
+      "dynamic_rela": {
+        "address": "0x0",
+        "bytes": 0,
+        "entry_bytes": 24
+      },
+      "dynamic_symbols": "Null symbol and local section symbols .text, .rodata.str1.8 and .data"
+    }
+  },
+  "sector": {
+    "lba": 2,
+    "offset_bytes": 1024,
+    "bytes": 512,
+    "export_path": "build/c-la-fixture/lba2.bin",
+    "sha256": "6feb01e7ca7820a4db2efa1a3138d9416f55caa8174dc59522db58cbc16b71cf"
+  }
+}
