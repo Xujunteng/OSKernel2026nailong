@@ -10,6 +10,12 @@ use core::arch::global_asm;
 use core::panic::PanicInfo;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 
+#[cfg(all(
+    feature = "la-platform",
+    not(any(feature = "boot-panic", feature = "boot-fault"))
+))]
+mod la;
+
 mod console;
 #[cfg(target_arch = "loongarch64")]
 #[path = "loongarch64.rs"]
@@ -72,6 +78,11 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
 
     #[cfg(not(any(feature = "boot-panic", feature = "boot-fault")))]
     {
+        #[cfg(feature = "la-platform")]
+        {
+            la::init();
+            la::verify();
+        }
         println!("[boot] ready");
         #[cfg(feature = "boot-hang")]
         {

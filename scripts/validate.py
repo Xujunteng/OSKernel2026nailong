@@ -28,7 +28,7 @@ def root_make(*args):
     # Use relative paths so nested builds in test checkouts use their own tree.
     # Their launchers should also discover kernels local to those checkouts.
     return ["make", *args, "RV_KERNEL=kernel-rv", "RV_TARGET_DIR=target",
-            "KERNEL=", "KERNEL_LA="]
+            "KERNEL=", "KERNEL_LA=", "LA_KERNEL=kernel-la", "LA_TARGET_DIR=target/la"]
 
 
 def root_boot(arch):
@@ -89,7 +89,8 @@ def build_step(command, log):
         process = subprocess.Popen(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT,
                                    start_new_session=True)
         try:
-            code = process.wait(timeout=180)
+            # The host suite builds several clean offline copies with Cargo.
+            code = process.wait(timeout=360)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()

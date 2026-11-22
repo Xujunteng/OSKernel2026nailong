@@ -1,0 +1,147 @@
+# GPL-3.0-only. LoongArch Vol. 1, PLV, DMW, TLB refill and ERTN.
+# SAVE0 holds a trusted kernel stack, SAVE1 and SAVE2 are trap scratch.
+    .section .text.la_platform_trap, "ax"
+    .globl __la_enter
+__la_enter:
+    addi.d  $sp, $sp, -192
+    st.d    $a0, $sp, 0
+    st.d    $ra, $sp, 8
+    st.d    $tp, $sp, 16
+    .irp n, 21,22,23,24,25,26,27,28,29,30,31
+        st.d $r\n, $sp, 24 + 8 * (\n - 21)
+    .endr
+    .irp n, 24,25,26,27,28,29,30,31
+        fst.d $f\n, $sp, 112 + 8 * (\n - 24)
+    .endr
+    movfcsr2gr $t0, $fcsr0
+    st.w    $t0, $sp, 176
+    move    $t0, $sp
+    csrwr   $t0, 0x30
+    la.local $t0, __la_exception
+    csrwr   $t0, 0x0c
+
+    move    $t0, $a0
+    ld.d    $t1, $t0, {pc}
+    csrwr   $t1, 0x06
+    li.w    $t1, 3
+    csrwr   $t1, 0x01
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        fld.d $f\n, $t0, {fp} + 8 * \n
+    .endr
+    .irp n, 0,1,2,3,4,5,6,7
+        ld.bu $t1, $t0, {fcc} + \n
+        movgr2cf $fcc\n, $t1
+    .endr
+    ld.wu   $t1, $t0, {fcsr}
+    movgr2fcsr $fcsr0, $t1
+    .irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        .if \n != 12
+            ld.d $r\n, $t0, 8 * \n
+        .endif
+    .endr
+    ld.d    $t0, $t0, 8 * 12
+    ertn
+
+    .balign 4096
+__la_exception:
+    csrwr   $t0, 0x31
+    csrrd   $t0, 0x01
+    andi    $t0, $t0, 3
+    beqz    $t0, __boot_exception
+    csrwr   $t1, 0x32
+    csrrd   $t0, 0x30
+    ld.d    $t0, $t0, 0
+    .irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        .if \n != 12 && \n != 13
+            st.d $r\n, $t0, 8 * \n
+        .endif
+    .endr
+    csrrd   $t1, 0x31
+    st.d    $t1, $t0, 8 * 12
+    csrrd   $t1, 0x32
+    st.d    $t1, $t0, 8 * 13
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        fst.d $f\n, $t0, {fp} + 8 * \n
+    .endr
+    .irp n, 0,1,2,3,4,5,6,7
+        movcf2gr $t1, $fcc\n
+        st.b $t1, $t0, {fcc} + \n
+    .endr
+    movfcsr2gr $t1, $fcsr0
+    st.w    $t1, $t0, {fcsr}
+    csrrd   $t1, 0x06
+    st.d    $t1, $t0, {pc}
+    csrrd   $t1, 0x07
+    st.d    $t1, $t0, {badv}
+    csrrd   $t1, 0x05
+    st.d    $t1, $t0, {estat}
+    csrrd   $t1, 0x01
+    andi    $t1, $t1, 3
+    st.d    $t1, $t0, {plv}
+
+    csrrd   $sp, 0x30
+    ld.d    $ra, $sp, 8
+    ld.d    $tp, $sp, 16
+    .irp n, 21,22,23,24,25,26,27,28,29,30,31
+        ld.d $r\n, $sp, 24 + 8 * (\n - 21)
+    .endr
+    .irp n, 24,25,26,27,28,29,30,31
+        fld.d $f\n, $sp, 112 + 8 * (\n - 24)
+    .endr
+    ld.wu   $t0, $sp, 176
+    movgr2fcsr $fcsr0, $t0
+    addi.d  $sp, $sp, 192
+    ret
+
+    .balign 4096
+    .globl __la_refill
+__la_refill:
+    # TLB refill enters DA mode; the code and table addresses are physical.
+    csrwr   $t0, 0x8b
+    csrwr   $t1, 0x32
+    csrrd   $t0, 0x1b
+    beqz    $t0, .Linvalid
+    lddir   $t0, $t0, 2
+    beqz    $t0, .Linvalid
+    lddir   $t0, $t0, 1
+    beqz    $t0, .Linvalid
+    # Load the pair directly: QEMU 8.2.2 LDPTE masks the high NX/NR bits.
+    csrrd   $t1, 0x89
+    srli.d  $t1, $t1, 12
+    andi    $t1, $t1, 0x1fe
+    alsl.d  $t0, $t1, $t0, 3
+    ld.d    $t1, $t0, 0
+    csrwr   $t1, 0x8c
+    ld.d    $t1, $t0, 8
+    csrwr   $t1, 0x8d
+    b       .Lfill
+.Linvalid:
+    csrwr   $zero, 0x8c
+    csrwr   $zero, 0x8d
+.Lfill:
+    csrrd   $t0, 0x8e
+    li.w    $t1, 12
+    bstrins.d $t0, $t1, 5, 0
+    csrwr   $t0, 0x8e
+    tlbfill
+    csrrd   $t1, 0x32
+    csrrd   $t0, 0x8b
+    ertn
+
+    # Position-independent program copied into its own PLV3 text page.
+    .balign 4
+    .globl __la_probe_start
+    .globl __la_probe_end
+__la_probe_start:
+    li.w    $a0, 17
+    st.d    $a0, $sp, -16
+    movgr2fr.d $f0, $a0
+    li.w    $a7, 81
+    syscall 0
+    ld.d    $a1, $sp, -16
+    movfr2gr.d $a2, $f0
+    add.d   $a0, $a0, $a1
+    add.d   $a0, $a0, $a2
+    li.w    $a7, 82
+    syscall 0
+__la_probe_end:
