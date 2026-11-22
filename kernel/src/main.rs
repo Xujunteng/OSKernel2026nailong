@@ -11,7 +11,7 @@ use core::panic::PanicInfo;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 
 #[cfg(all(
-    feature = "la-platform",
+    any(feature = "la-platform", feature = "la-firstcase"),
     not(any(feature = "boot-panic", feature = "boot-fault"))
 ))]
 mod la;
@@ -89,11 +89,10 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
 
     #[cfg(not(any(feature = "boot-panic", feature = "boot-fault")))]
     {
-        #[cfg(feature = "la-platform")]
-        {
-            la::init();
-            la::verify();
-        }
+        #[cfg(any(feature = "la-platform", feature = "la-firstcase"))]
+        la::init();
+        #[cfg(all(feature = "la-platform", not(feature = "la-firstcase")))]
+        la::verify();
         println!("[boot] ready");
         #[cfg(feature = "boot-hang")]
         {

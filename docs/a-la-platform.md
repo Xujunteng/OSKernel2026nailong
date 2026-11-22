@@ -31,3 +31,13 @@ make validate
 - `mm::dma_address` 接受低地址 RAM 下连续缓冲区的内核指针和长度，返回 PCI 可用的物理总线地址。当前采用无 IOMMU 的 QEMU virt 低 RAM，设备 MMIO、空范围和越界会被拒绝。驱动负责持有实际缓冲区、描述符和队列直到设备结束 DMA，并处理顺序屏障。
 
 平台寄存器依据 [LoongArch Volume 1](https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html)、[QEMU v8.2.2 地址表](https://github.com/qemu/qemu/blob/v8.2.2/include/hw/pci-host/ls7a.h) 和 [VirtIO 1.2 规范](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)。接入 [B 的首题分支](https://github.com/Xujunteng/OSKernel2026nailong/pull/9) 时，B 可保留 ELF 与 syscall 逻辑并改用 `trap::resume`，C 可通过 BAR/DMA 接口接管磁盘驱动。
+
+## 本地平台接入预览
+
+预览基于 A 的 `3754e60` 与 B 的 `99466ee`。真实盘测例通过共享的 4 KiB 用户映射和 `trap::resume` 执行。原样本的单个 RWE 装载段仍按 B 的 ELF 约定映射，用户栈单独映射为可写且不可执行。磁盘驱动使用共享的 PCI 枚举与 BAR 分配，通过 MMIO 访问 VirtIO 寄存器，DMA 环和缓冲区均经低 RAM 地址检查。B/C 的测例、退出条件和串口验收保持原样。
+
+```sh
+make lint-la FEATURES=la-two-cases
+make smoke-la-platform smoke-la-firstcase smoke-la-two-cases smoke-la \
+  LA_IMAGE=/path/to/sdcard-la.img TIMEOUT=30
+```

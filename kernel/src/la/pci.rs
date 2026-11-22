@@ -15,6 +15,7 @@ pub struct Function {
 }
 
 impl Function {
+    #[cfg(all(feature = "la-platform", not(feature = "la-firstcase")))]
     pub fn bdf(self) -> (u8, u8) {
         (self.slot, self.function)
     }

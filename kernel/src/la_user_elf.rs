@@ -1,6 +1,6 @@
 //! Load one of the audited LoongArch disk programs into private user pages.
 //! Reuses the ch5 disk ELF validator and Linux argc/argv/auxiliary-vector builder.
-//! A single image TLB page and a separate, non-executable stack page are available.
+//! The platform backs a 16 KiB image region and a separate, non-executable stack.
 
 #[path = "../../os/src/mm/linux_elf.rs"]
 mod linux_elf;

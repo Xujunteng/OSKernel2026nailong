@@ -1,9 +1,10 @@
 //! Single-hart, read-only source for LoongArch contest programs.
 //! The filesystem parser is team C's shared ch5 EXT4 module. The PCI
 //! transport uses VirtIO 1.2 split queues and VIRTIO_BLK_T_IN only.
+use crate::la::mm::dma_address;
 use core::arch::asm;
 use core::mem::size_of;
-use core::ptr::{addr_of_mut, read_volatile, write_volatile};
+use core::ptr::{NonNull, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "../../os/src/disk/ext4.rs"]
@@ -60,6 +61,11 @@ struct Dma {
 // Zero is valid for all integer fields of the DMA ring and request.
 static mut DMA: Dma = unsafe { core::mem::zeroed() };
 
+fn dma<T>(ptr: *mut T) -> Result<u64, &'static str> {
+    let ptr = NonNull::new(ptr.cast()).ok_or("null DMA buffer")?;
+    dma_address(ptr, size_of::<T>()).ok_or("DMA buffer lies outside low RAM")
+}
+
 fn barrier() {
     // Order DMA memory and PCI accesses. Omit nomem so this also orders the compiler.
     unsafe { asm!("dbar 0", options(nostack)) }
@@ -106,13 +112,13 @@ impl Disk {
         }
         pci.write(24, QSIZE as u16);
         let memory = addr_of_mut!(DMA);
-        // SAFETY: TAKEN serializes access; static storage has identity-mapped
-        // physical DMA addresses and persists through completion or timeout.
+        // SAFETY: TAKEN serializes access; the static storage persists through
+        // completion or timeout. Each full allocation is checked by dma().
         unsafe {
             for (reg, addr) in [
-                (32, addr_of_mut!((*memory).descriptors) as u64),
-                (40, addr_of_mut!((*memory).avail) as u64),
-                (48, addr_of_mut!((*memory).used) as u64),
+                (32, dma(addr_of_mut!((*memory).descriptors))?),
+                (40, dma(addr_of_mut!((*memory).avail))?),
+                (48, dma(addr_of_mut!((*memory).used))?),
             ] {
                 pci.write(reg, addr as u32);
                 pci.write(reg + 4, (addr >> 32) as u32);
@@ -120,13 +126,13 @@ impl Disk {
             // One permanent split chain: IN header -> writable sector -> writable status.
             let chain = [
                 (
-                    addr_of_mut!((*memory).request) as u64,
+                    dma(addr_of_mut!((*memory).request))?,
                     size_of::<Request>() as u32,
                     1,
                     1,
                 ),
-                (addr_of_mut!((*memory).data) as u64, SECTOR as u32, 3, 2),
-                (addr_of_mut!((*memory).status) as u64, 1, 2, 0),
+                (dma(addr_of_mut!((*memory).data))?, SECTOR as u32, 3, 2),
+                (dma(addr_of_mut!((*memory).status))?, 1, 2, 0),
             ];
             for (i, (address, length, flags, next)) in chain.into_iter().enumerate() {
                 write_volatile(

@@ -1,37 +1,22 @@
-//! Single-hart LoongArch user context for serial disk programs. The kernel keeps a PLV0-only
-//! identity window; PLV3 has only the two mappings installed by la_enter_user.
-//! See the LoongArch Architecture Reference Manual, Vol. 1, §§5.4 and 7.5.
+//! Connect the serial disk runner to the shared LoongArch 4 KiB user mappings
+//! and synchronous trap entry. The ELF loader and syscall policy stay here.
+use crate::la::mm::{AddressSpace, PAGE_SIZE, Table};
+use crate::la::trap::{self, Context, Trap};
 use crate::la_user_elf::{self, IMAGE_BASE, STACK_BASE, USER_REGION_BYTES};
 use crate::platform;
-use core::arch::global_asm;
-use core::ptr::{addr_of, addr_of_mut};
+use core::ptr::{NonNull, addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-global_asm!(include_str!("la_user_cpu.S"), options(raw));
 
 #[repr(align(16384))]
 struct UserPage([u8; USER_REGION_BYTES]);
 
-// Each mapping uses only the even 16 KiB page of a paired TLB entry.
-const _: () = assert!(USER_REGION_BYTES == 16384);
-const _: () = assert!(IMAGE_BASE.is_multiple_of(2 * USER_REGION_BYTES));
-const _: () = assert!(STACK_BASE.is_multiple_of(2 * USER_REGION_BYTES));
+const _: () = assert!(USER_REGION_BYTES.is_multiple_of(PAGE_SIZE));
 static mut IMAGE: UserPage = UserPage([0; USER_REGION_BYTES]);
 static mut STACK: UserPage = UserPage([0; USER_REGION_BYTES]);
-// Zero denotes the dispatcher. A positive PID owns both user pages until its exit.
+static mut TABLES: [Table; 4] = [const { Table::EMPTY }; 4];
+// Zero denotes the dispatcher. A positive PID owns the image and stack until exit.
 static ACTIVE_PID: AtomicUsize = AtomicUsize::new(0);
 static WROTE: AtomicBool = AtomicBool::new(false);
-
-unsafe extern "C" {
-    fn la_enter_user(
-        entry: usize,
-        sp: usize,
-        image: usize,
-        stack: usize,
-        image_va: usize,
-        stack_va: usize,
-    ) -> i32;
-}
 
 pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
     assert!(
@@ -60,17 +45,34 @@ pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
         user.entry,
         user.sp
     );
-    // SAFETY: low-linked kernel addresses are guest physical addresses at boot;
-    // these statics each reserve one aligned page for the life of the kernel.
-    let code = unsafe {
-        la_enter_user(
-            user.entry,
-            user.sp,
-            addr_of!(IMAGE) as usize,
-            addr_of!(STACK) as usize,
-            IMAGE_BASE,
-            STACK_BASE,
-        )
+    // SAFETY: the active PID owns the static aligned pages. The fixture's
+    // single load segment is RWE; the separate stack is writable and NX.
+    let space = unsafe {
+        let mut space = AddressSpace::new(&mut *addr_of_mut!(TABLES)).expect("LA user tables");
+        for (base, backing, executable) in [
+            (IMAGE_BASE, addr_of_mut!(IMAGE).cast::<u8>(), true),
+            (STACK_BASE, addr_of_mut!(STACK).cast::<u8>(), false),
+        ] {
+            for offset in (0..USER_REGION_BYTES).step_by(PAGE_SIZE) {
+                let page = NonNull::new(backing.add(offset)).unwrap();
+                space
+                    .map_user(base + offset, page, true, executable)
+                    .expect("LA user mapping");
+            }
+        }
+        space
+    };
+    let mut context = Context::new(user.entry, user.sp);
+    let code = loop {
+        // SAFETY: this hart exclusively owns the context and address space,
+        // and the platform was initialized before dispatching disk programs.
+        let event = unsafe { trap::resume(&space, &mut context) };
+        let outcome = la_user_dispatch(&context, &event);
+        if outcome.exited {
+            break outcome.value as i32;
+        }
+        context.pc += 4;
+        context.regs[4] = outcome.value as usize;
     };
     ACTIVE_PID.store(0, Ordering::Release);
     code
@@ -107,34 +109,23 @@ fn sys_write(fd: usize, ptr: usize, len: usize, previous_plv: usize) -> isize {
     -14 // EFAULT
 }
 
-// Two integer ABI return registers. a0 holds the syscall result/exit status;
-// a1 selects user ERTN (0) or resumption of the saved kernel caller (1).
-#[repr(C)]
 struct TrapResult {
     value: isize,
-    exited: usize,
+    exited: bool,
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn la_user_dispatch(
-    nr: usize,
-    arg0: usize,
-    arg1: usize,
-    arg2: usize,
-    plv: usize,
-    cause: usize,
-    pc: usize,
-    badv: usize,
-) -> TrapResult {
+fn la_user_dispatch(context: &Context, trap: &Trap) -> TrapResult {
+    let (plv, cause, badv) = (trap.plv, trap.code, trap.badv);
+    let pc = context.pc;
     // PRMD.PPLV and ESTAT.Ecode are provided by the CPU on exception entry.
     assert!(
         plv == 3 && cause == 11,
         "user trap plv={plv} ecode={cause} pc={pc:#x} badv={badv:#x}"
     );
-    let value = match nr {
-        64 => sys_write(arg0, arg1, arg2, plv),
+    let value = match context.regs[11] {
+        64 => sys_write(context.regs[4], context.regs[5], context.regs[6], plv),
         93 | 94 => {
-            let status = arg0 as i32;
+            let status = context.regs[4] as i32;
             crate::println!(
                 "[la-firstcase] syscall=exit from_plv={} code={}",
                 plv,
@@ -142,7 +133,7 @@ extern "C" fn la_user_dispatch(
             );
             return TrapResult {
                 value: status as isize,
-                exited: 1,
+                exited: true,
             };
         }
         172 => {
@@ -152,5 +143,8 @@ extern "C" fn la_user_dispatch(
         }
         _ => -38, // ENOSYS
     };
-    TrapResult { value, exited: 0 }
+    TrapResult {
+        value,
+        exited: false,
+    }
 }
