@@ -3,13 +3,16 @@
 #![no_std]
 #![no_main]
 
-#[macro_use]
+extern crate alloc;
 extern crate user_lib;
 
-use user_lib::getpid;
+use alloc::format;
+use user_lib::{getpid, write};
 
 #[unsafe(no_mangle)]
 pub fn main() -> i32 {
-    println!("pid {}: Hello world from user mode program!", getpid());
+    // One syscall keeps the PID and message together across task switches.
+    let line = format!("pid {}: Hello world from user mode program!\n", getpid());
+    write(1, line.as_bytes());
     0
 }

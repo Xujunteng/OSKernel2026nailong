@@ -1,0 +1,218 @@
+//! Root-bus PCI discovery and memory BAR allocation for the QEMU virt host.
+use super::mm::{ECAM, PCI_MMIO, PCI_MMIO_END, device_address};
+use core::ptr::{NonNull, read_volatile, write_volatile};
+
+const BAR_COUNT: usize = 6;
+const COMMAND: usize = 4;
+const COMMAND_IO: u16 = 1;
+const COMMAND_MEMORY: u16 = 2;
+const COMMAND_MASTER: u16 = 4;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Function {
+    slot: u8,
+    function: u8,
+}
+
+impl Function {
+    pub fn bdf(self) -> (u8, u8) {
+        (self.slot, self.function)
+    }
+
+    fn config(self, offset: usize, width: usize) -> NonNull<u8> {
+        assert!(offset.is_multiple_of(width) && offset + width <= 4096);
+        device_address(
+            ECAM + (usize::from(self.slot) << 15) + (usize::from(self.function) << 12) + offset,
+            width,
+        )
+        .unwrap()
+    }
+
+    pub fn read32(self, offset: usize) -> u32 {
+        // SAFETY: config() bounds the aligned access to this ECAM function.
+        unsafe { read_volatile(self.config(offset, 4).as_ptr().cast()) }
+    }
+
+    fn write32(self, offset: usize, value: u32) {
+        // SAFETY: same address constraints as read32; used during PCI setup.
+        unsafe { write_volatile(self.config(offset, 4).as_ptr().cast(), value) }
+    }
+
+    /// Write the command halfword, preserving the adjacent status register.
+    ///
+    /// # Safety
+    /// Caller owns the device and must provision its DMA mappings and buffers
+    /// before enabling bus mastering. Quiesce the device before disabling it.
+    pub unsafe fn write_command(self, command: u16) {
+        // SAFETY: use the command halfword to avoid clearing status W1C bits.
+        unsafe { write_volatile(self.config(COMMAND, 2).as_ptr().cast(), command) }
+    }
+
+    fn header(self) -> u8 {
+        (self.read32(0x0c) >> 16) as u8
+    }
+
+    pub fn id(self) -> (u16, u16) {
+        let id = self.read32(0);
+        (id as u16, (id >> 16) as u16)
+    }
+}
+
+pub fn root_devices() -> impl Iterator<Item = Function> {
+    (0..32).flat_map(|slot| {
+        let first = Function { slot, function: 0 };
+        let count = if first.id().0 == 0xffff {
+            0
+        } else if first.header() & 0x80 != 0 {
+            8
+        } else {
+            1
+        };
+        (0..count)
+            .map(move |function| Function { slot, function })
+            .filter(|device| device.id().0 != 0xffff)
+    })
+}
+
+#[derive(Clone, Copy)]
+pub struct Bar {
+    pub base: usize,
+    pub bytes: usize,
+}
+
+impl Bar {
+    pub fn region(self, offset: usize, bytes: usize) -> Option<NonNull<u8>> {
+        if offset.checked_add(bytes)? > self.bytes {
+            return None;
+        }
+        device_address(self.base.checked_add(offset)?, bytes)
+    }
+}
+
+pub struct Resources {
+    next: usize,
+}
+
+impl Resources {
+    pub const fn new() -> Self {
+        Self { next: PCI_MMIO }
+    }
+
+    /// Configure a type-0 endpoint's memory BARs. Bus mastering stays off.
+    ///
+    /// # Safety
+    /// Call once per inactive endpoint during single-hart initialization,
+    /// using the same allocator for all endpoints in the aperture.
+    pub unsafe fn assign(
+        &mut self,
+        device: Function,
+    ) -> Result<[Option<Bar>; BAR_COUNT], &'static str> {
+        if device.header() & 0x7f != 0 {
+            return Err("expected a type-0 PCI endpoint");
+        }
+        let command = device.read32(COMMAND) as u16;
+        let disabled = command & !(COMMAND_IO | COMMAND_MEMORY | COMMAND_MASTER);
+        unsafe { device.write_command(disabled) };
+        let result = self.plan(device);
+        let (bars, next) = match result {
+            Ok(plan) => plan,
+            Err(error) => {
+                unsafe { device.write_command(command) };
+                return Err(error);
+            }
+        };
+        for (index, bar) in bars.iter().enumerate() {
+            if let Some(bar) = bar {
+                let offset = 0x10 + 4 * index;
+                let flags = device.read32(offset) & 0xf;
+                device.write32(offset, bar.base as u32 | flags);
+                if flags & 6 == 4 {
+                    device.write32(offset + 4, (bar.base as u64 >> 32) as u32);
+                }
+            }
+        }
+        unsafe { device.write_command(disabled | COMMAND_MEMORY) };
+        self.next = next;
+        Ok(bars)
+    }
+
+    fn plan(&self, device: Function) -> Result<([Option<Bar>; BAR_COUNT], usize), &'static str> {
+        let mut index = 0;
+        let mut next = self.next;
+        let mut bars = [None; BAR_COUNT];
+        while index < BAR_COUNT {
+            let offset = 0x10 + 4 * index;
+            let low = device.read32(offset);
+            if low & 1 != 0 {
+                index += 1; // I/O BARs remain disabled.
+                continue;
+            }
+            let wide = low & 6 == 4;
+            if (wide && index + 1 == BAR_COUNT) || (low & 6 != 0 && !wide) {
+                return Err("unsupported PCI memory BAR type");
+            }
+            let high = if wide { device.read32(offset + 4) } else { 0 };
+            device.write32(offset, u32::MAX);
+            if wide {
+                device.write32(offset + 4, u32::MAX);
+            }
+            let low_mask = device.read32(offset) & !0xf;
+            let mask = if wide {
+                (u64::from(device.read32(offset + 4)) << 32) | u64::from(low_mask)
+            } else {
+                u64::from(low_mask)
+            };
+            device.write32(offset, low);
+            if wide {
+                device.write32(offset + 4, high);
+            }
+            if mask != 0 {
+                let size = if wide {
+                    mask.wrapping_neg()
+                } else {
+                    u64::from(low_mask.wrapping_neg())
+                } as usize;
+                if !size.is_power_of_two() || size > PCI_MMIO_END - PCI_MMIO {
+                    return Err("invalid or oversized PCI BAR");
+                }
+                let base = (next + (size - 1)) & !(size - 1);
+                next = base + size;
+                if next > PCI_MMIO_END {
+                    return Err("PCI MMIO aperture exhausted");
+                }
+                bars[index] = Some(Bar { base, bytes: size });
+            }
+            index += if wide { 2 } else { 1 };
+        }
+        Ok((bars, next))
+    }
+}
+
+/// Locate the virtio 1.2 common configuration without programming queues.
+pub fn virtio_common(device: Function, bars: &[Option<Bar>; BAR_COUNT]) -> Option<NonNull<u8>> {
+    const COMMON_BYTES: usize = 56;
+    if device.read32(COMMAND) & (1 << 20) == 0 {
+        return None; // PCI Status.Capabilities List.
+    }
+    let mut cap = (device.read32(0x34) & 0xfc) as usize;
+    for _ in 0..48 {
+        if !(0x40..=0xfc).contains(&cap) {
+            return None;
+        }
+        let header = device.read32(cap);
+        if header as u8 == 9 && (header >> 24) as u8 == 1 {
+            if cap > 0xf0 || ((header >> 16) as u8) < 16 {
+                return None;
+            }
+            let index = device.read32(cap + 4) as u8 as usize;
+            let offset = device.read32(cap + 8) as usize;
+            let bytes = device.read32(cap + 12) as usize;
+            if !offset.is_multiple_of(4) || bytes < COMMON_BYTES {
+                return None;
+            }
+            return bars.get(index).copied().flatten()?.region(offset, bytes);
+        }
+        cap = ((header >> 8) & 0xfc) as usize;
+    }
+    None
+}

@@ -4,6 +4,8 @@ LA_TARGET := loongarch64-unknown-none
 TARGET_DIR := $(CURDIR)/target
 RV_TARGET_DIR ?= $(TARGET_DIR)
 RV_KERNEL ?= kernel-rv
+LA_TARGET_DIR ?= $(TARGET_DIR)/la
+LA_KERNEL ?= kernel-la
 FIRSTCASE_KERNEL := $(CURDIR)/build/kernels/disk-firstcase.elf
 DISK_KERNEL := $(CURDIR)/build/kernels/disk-readonly.elf
 # Inherited flags must not replace the checked-in per-package linker scripts.
@@ -17,7 +19,7 @@ LA_LOG ?= build/boot-la.log
 GDB ?= gdb-multiarch
 CH5_ENV = CH5_INIT_APP="$(CH5_INIT_APP)" CH5_APP_DIR="$(TARGET_DIR)/$(TARGET)/release"
 
-.PHONY: all apps build build-la run run-la smoke smoke-la smoke-ch5-tests smoke-b smoke-firstcase smoke-disk check test test-elf fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
+.PHONY: all apps build build-la run run-la smoke smoke-la smoke-la-platform smoke-ch5-tests smoke-b smoke-firstcase smoke-disk check test test-elf fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
 # These workflows replace the RV image or change its user profile. Keep mixed
 # goals sequential within one invocation; plain make -j all remains parallel.
 ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase smoke-disk validate demo,$(MAKECMDGOALS)),)
@@ -35,8 +37,9 @@ build: apps
 
 # Default LA boot image. Keep the disk-firstcase variant in its own target directory.
 build-la:
-	$(CARGO) build --target $(LA_TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
-	cp "$(TARGET_DIR)/$(LA_TARGET)/release/nailong-kernel" kernel-la
+	$(CARGO) build --target $(LA_TARGET) --target-dir "$(abspath $(LA_TARGET_DIR))" --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
+	mkdir -p "$(dir $(LA_KERNEL))"
+	cp "$(LA_TARGET_DIR)/$(LA_TARGET)/release/nailong-kernel" "$(LA_KERNEL)"
 
 # Separate Cargo artifacts let both guest profiles run in one make invocation.
 .PHONY: build-la-firstcase build-la-two-cases smoke-la-firstcase smoke-la-two-cases
@@ -49,11 +52,14 @@ smoke-la-firstcase smoke-la-two-cases: smoke-la-%: build-la-%
 run: build
 	KERNEL="$${KERNEL:-$(abspath $(RV_KERNEL))}" sh scripts/qemu.sh
 run-la: build-la
-	sh scripts/qemu-la.sh
+	KERNEL_LA="$${KERNEL_LA:-$(abspath $(LA_KERNEL))}" sh scripts/qemu-la.sh
 smoke: build
 	KERNEL="$(abspath $(RV_KERNEL))" python3 scripts/smoke.py --arch riscv64 --profile $(SMOKE_PROFILE) --timeout $(TIMEOUT) --log $(LOG) -- sh scripts/qemu.sh
 smoke-la: build-la
-	KERNEL_LA="$(CURDIR)/kernel-la" python3 scripts/smoke.py --arch loongarch64 --timeout $(TIMEOUT) --log $(LA_LOG) -- sh scripts/qemu-la.sh
+	KERNEL_LA="$(abspath $(LA_KERNEL))" python3 scripts/smoke.py --arch loongarch64 --timeout $(TIMEOUT) --log $(LA_LOG) -- sh scripts/qemu-la.sh
+smoke-la-platform:
+	$(MAKE) build-la FEATURES=la-platform LA_TARGET_DIR="$(TARGET_DIR)/la-platform" LA_KERNEL=build/kernels/la-platform.elf
+	KERNEL_LA="$(CURDIR)/build/kernels/la-platform.elf" python3 scripts/la_platform.py --timeout $(TIMEOUT) $(if $(LA_IMAGE),--image "$(LA_IMAGE)")
 smoke-ch5-tests:
 	$(MAKE) smoke CH5_INIT_APP=usertests SMOKE_PROFILE=ch5-usertests \
 		RV_TARGET_DIR="$(TARGET_DIR)/ch5-usertests" RV_KERNEL=build/kernels/ch5-usertests.elf \
@@ -86,7 +92,7 @@ fmt:
 lint: apps
 	cd os && $(CH5_ENV) $(CARGO) clippy --target $(TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline $(if $(FEATURES),--features $(FEATURES)) -- -D warnings
 lint-la:
-	$(CARGO) clippy --target $(LA_TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline $(if $(FEATURES),--features $(FEATURES)) -- -D warnings
+	$(CARGO) clippy --target $(LA_TARGET) --target-dir "$(LA_TARGET_DIR)" --release --locked --offline $(if $(FEATURES),--features $(FEATURES)) -- -D warnings
 check: fmt lint lint-la test smoke smoke-la
 validate:
 	python3 scripts/validate.py
@@ -95,11 +101,11 @@ demo:
 debug: build
 	KERNEL="$${KERNEL:-$(abspath $(RV_KERNEL))}" sh scripts/qemu.sh -S -gdb tcp:127.0.0.1:1234
 debug-la: build-la
-	sh scripts/qemu-la.sh -S -gdb tcp:127.0.0.1:1235
+	KERNEL_LA="$${KERNEL_LA:-$(abspath $(LA_KERNEL))}" sh scripts/qemu-la.sh -S -gdb tcp:127.0.0.1:1235
 gdb:
 	$(GDB) "$(RV_KERNEL)" -ex 'target remote 127.0.0.1:1234' -ex 'break rust_main'
 gdb-la:
-	$(GDB) kernel-la -ex 'target remote 127.0.0.1:1235' -ex 'break rust_main'
+	$(GDB) "$(LA_KERNEL)" -ex 'target remote 127.0.0.1:1235' -ex 'break rust_main'
 env:
 	rustc --version --verbose
 	cargo --version
