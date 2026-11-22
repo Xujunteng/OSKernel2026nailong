@@ -2,6 +2,7 @@
 """Boot the LoongArch platform probe, optionally with a read-only raw disk."""
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -15,7 +16,8 @@ DISK = re.compile(
     rb"\[la-pci\] virtio-blk-pci bdf=00:[0-1][0-9a-f]\.[0-7] id=1af4:1042 "
     rb"common_mmio=0x80000000[4-7][0-9a-f]{7} queues=[1-9][0-9]* status=0"
 )
-TRAP = b"[la-trap] plv=3 first=17 kernel_reply=8 second=42"
+TRAP = (b"[la-trap] plv=3 first=17 kernel_reply=8 second=42 "
+        b"text_va=0x10000 stack_va=0x201000 stack_word=17")
 READY = b"[boot] ready"
 
 
@@ -49,6 +51,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=15)
     parser.add_argument("--image", type=Path, help="raw disk image")
     args = parser.parse_args()
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("timeout must be finite and positive")
     if args.image is not None and not args.image.is_file():
         parser.error(f"disk image does not exist or is not a regular file: {args.image}")
     evidence = Path("build/la-platform")

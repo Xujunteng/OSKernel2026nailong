@@ -68,7 +68,9 @@ fn verify_pci() {
 
 fn verify_user() {
     const TEXT_VA: usize = 0x1_0000;
-    const STACK_VA: usize = 0x20_0000;
+    // Keep the text on an even page and the stack on an odd page in a
+    // different leaf table. The probe stores and reloads a word on the stack.
+    const STACK_VA: usize = 0x20_0000 + PAGE_SIZE;
     let text = NonNull::new(addr_of_mut!(TEXT).cast::<u8>()).unwrap();
     let stack = NonNull::new(addr_of_mut!(STACK).cast::<u8>()).unwrap();
     let start = addr_of!(__la_probe_start);
@@ -111,5 +113,14 @@ fn verify_user() {
         (3, 11, 82, 42),
         "{second:?}"
     );
-    crate::println!("[la-trap] plv=3 first=17 kernel_reply=8 second=42");
+    // SAFETY: both traps have returned and this aligned word is within the
+    // dedicated stack page. The probe stores it at SP - 16.
+    let stack_word = unsafe { read_volatile(stack.as_ptr().add(PAGE_SIZE - 16).cast::<u64>()) };
+    assert_eq!(stack_word, 17);
+    crate::println!(
+        "[la-trap] plv=3 first=17 kernel_reply=8 second=42 text_va={:#x} stack_va={:#x} stack_word={}",
+        TEXT_VA,
+        STACK_VA,
+        stack_word
+    );
 }

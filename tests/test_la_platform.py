@@ -1,6 +1,7 @@
 """Reject stale or contradictory device and user-trap lines."""
 import json
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -21,6 +22,10 @@ class LoongArchPlatformTests(unittest.TestCase):
             self.assertIsNone(platform_reason(output, attached))
             self.assertIsNotNone(platform_reason(output, not attached))
 
+    def test_requires_odd_stack_page_evidence(self):
+        legacy = b"[la-trap] plv=3 first=17 kernel_reply=8 second=42"
+        self.assertIsNotNone(platform_reason(b"\n".join((PAGING, NO_DISK, legacy, READY)), False))
+
     def test_rejects_missing_repeated_or_out_of_order_evidence(self):
         for lines in ((PAGING, TRAP, PCI, READY), (PAGING, PCI, READY),
                       (PAGING, PCI, NO_DISK, TRAP, READY)):
@@ -32,6 +37,19 @@ class LoongArchPlatformTests(unittest.TestCase):
         self.assertEqual(json.loads(args[1])["filename"], str(path))
         self.assertTrue(json.loads(args[1])["read-only"])
         self.assertTrue(json.loads(args[3])["read-only"])
+
+    def test_invalid_timeout_does_not_create_evidence(self):
+        launcher = Path(__file__).resolve().parents[1] / "scripts/la_platform.py"
+        with TemporaryDirectory() as directory:
+            for timeout in ("0", "-1", "nan", "inf", "-inf"):
+                with self.subTest(timeout=timeout):
+                    result = subprocess.run(
+                        [sys.executable, str(launcher), f"--timeout={timeout}"],
+                        cwd=directory, capture_output=True, text=True, timeout=5
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("timeout must be finite and positive", result.stderr)
+                    self.assertFalse((Path(directory) / "build").exists())
 
     def test_interrupt_does_not_start_the_disk_case(self):
         interrupted = BootResult(b"", -9, False, 0.0, "interrupted")
