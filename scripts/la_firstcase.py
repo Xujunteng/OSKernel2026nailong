@@ -38,6 +38,8 @@ def validate(serial, fixture, second=None, *, backend_readonly=True):
     expect("[boot] ready")
     readonly = "true" if backend_readonly else "false"
     expect(f"[la-disk] virtio-blk-pci readonly={readonly} sectors={fixture['image_bytes'] // 512}")
+    if second is not None:
+        expect("#### OS COMP TEST GROUP START basic-musl ####")
     cases = []
     programs = [fixture["program"]] if second is None else [fixture["program"], second]
     for pid, program in enumerate(programs, start=1):
@@ -53,7 +55,6 @@ def validate(serial, fixture, second=None, *, backend_readonly=True):
         if name == "write":
             expect("Hello operating system contest.")
         elif name == "getpid":
-            expect(f"[la-firstcase] syscall=getpid from_plv=3 pid={pid}")
             expect("getpid success.")
             expect(f"pid = {pid}")
         else:
@@ -62,6 +63,8 @@ def validate(serial, fixture, second=None, *, backend_readonly=True):
         plv, code = capture(r"\[la-firstcase\] syscall=exit from_plv=(\d+) code=(-?\d+)")
         if (int(plv), int(code)) != (3, 0):
             raise ValueError(f"{path} exited from PLV {plv} with code {code}")
+        if name == "getpid":
+            expect(f"[la-firstcase] syscall=getpid from_plv=3 pid={pid}")
         case = {"path": path, "elf_bytes": int(length), "sha256": digest,
                 "entry": entry, "sp": sp, "user_plv": int(plv), "exit_code": int(code)}
         if second is not None:
@@ -71,6 +74,7 @@ def validate(serial, fixture, second=None, *, backend_readonly=True):
             case["pid"] = int(child)
         cases.append(case)
     if second is not None:
+        expect("#### OS COMP TEST GROUP END basic-musl ####")
         expect("[la-batch] shutdown after 2 cases")
     if (extra := next(records, None)) is not None:
         raise ValueError(f"unexpected serial record after completion: {extra!r}")

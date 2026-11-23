@@ -24,6 +24,8 @@ BOOT = [
     "[la-disk] virtio-blk-pci readonly=true sectors=8",
 ]
 EXIT = "[la-firstcase] syscall=exit from_plv=3 code=0"
+GROUP_START = "#### OS COMP TEST GROUP START basic-musl ####"
+GROUP_END = "#### OS COMP TEST GROUP END basic-musl ####"
 END = "[la-batch] shutdown after 2 cases"
 
 
@@ -41,11 +43,13 @@ def program_trace(program, output):
 
 
 FIRST = program_trace(WRITE, ["Hello operating system contest."])
-SECOND = program_trace(GETPID, ["[la-firstcase] syscall=getpid from_plv=3 pid=2",
-                                "getpid success.", "pid = 2"])
+GETPID_TRAP = "[la-firstcase] syscall=getpid from_plv=3 pid=2"
+SECOND = program_trace(GETPID, ["getpid success.", "pid = 2"]) + [GETPID_TRAP]
 REAP1 = "[la-batch] reaped pid=1 path=/musl/basic/write code=0"
 REAP2 = "[la-batch] reaped pid=2 path=/musl/basic/getpid code=0"
-TRACE = BOOT + FIRST + [REAP1] + SECOND + [REAP2, END]
+BATCH_BOOT = BOOT + [GROUP_START]
+BATCH_END = [REAP2, GROUP_END, END]
+TRACE = BATCH_BOOT + FIRST + [REAP1] + SECOND + BATCH_END
 
 
 def serial(lines):
@@ -97,11 +101,13 @@ class LaTwoCasesTests(unittest.TestCase):
 
     def test_truncated_overlapping_and_rebooted_runs_fail(self):
         invalid = [
-            BOOT + FIRST + [REAP1, END],
-            BOOT + FIRST[:-1] + SECOND + [EXIT, REAP1, REAP2, END],
-            BOOT + SECOND + [REAP2] + FIRST + [REAP1, END],
-            BOOT + FIRST + [REAP1] + BOOT + SECOND + [REAP2, END],
+            BATCH_BOOT + FIRST + [REAP1, END],
+            BATCH_BOOT + FIRST[:-1] + SECOND + [EXIT, REAP1] + BATCH_END,
+            BATCH_BOOT + SECOND + [REAP2] + FIRST + [REAP1, GROUP_END, END],
+            BATCH_BOOT + FIRST + [REAP1] + BATCH_BOOT + SECOND + BATCH_END,
             TRACE + [END],
+            [record for record in TRACE if record != GROUP_START],
+            [record for record in TRACE if record != GROUP_END],
         ]
         for trace in invalid:
             with self.subTest(trace=trace), self.assertRaises(ValueError):
@@ -115,6 +121,7 @@ class LaTwoCasesTests(unittest.TestCase):
             (REAP2, REAP2.replace("code=0", "code=3")),
             ("pid = 2", "pid = 1"),
             ("syscall=getpid from_plv=3", "syscall=getpid from_plv=0"),
+            ("getpid success.", GETPID_TRAP + "\ngetpid success."),
             (GETPID["sha256"], WRITE["sha256"]),
         ]:
             with self.subTest(old=old, new=new), self.assertRaises(ValueError):

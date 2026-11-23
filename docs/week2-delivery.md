@@ -62,3 +62,5 @@ include Makefile
 ```
 
 两种 VirtIO 驱动只发读请求，设备提供 `VIRTIO_BLK_F_RO` 时才协商该特性。`readonly=` 串口字段记录设备特性。两架构用公开脚本启动参数和历史原盘副本在断网 QEMU 8.2.2 环境中完成双题，启动前后整盘 SHA-256 一致。RV 的 `-bios default` 串口显示 OpenSBI 1.3。`make smoke-week2` 继续验证设备只读挂载。公开 LA 参数添加 VirtIO 网卡，精简 Ubuntu 环境需单独提供 `ipxe-qemu` 的 `efi-virtio.rom`。该 ROM 只供 QEMU 加载，源码包不包含它。 [Ubuntu ipxe-qemu](https://packages.ubuntu.com/noble/ipxe-qemu)
+
+LA 双题按公开解析器的格式界定 `basic-musl` 组，内核的 `getpid` 陷入诊断在用户输出结束后记录。对两架构的真实分组串口运行固定版 BASIC 脚本，`write` 与 `getpid` 各自通过其检查，覆盖范围为已经执行的两个程序。 [分组解析](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/run.py#L221-L254) · [BASIC 判题脚本](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/judge_basic-musl.py)
