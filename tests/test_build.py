@@ -55,6 +55,28 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual(int.from_bytes(data[18:20], "little"), machine)
                 self.assertEqual(int.from_bytes(data[24:32], "little"), entry)
 
+    @unittest.skipUnless(Path(qemu_tool("riscv64")).is_file(), "real RV QEMU required")
+    def test_rv_custom_paths_with_spaces_boot_the_published_kernel(self):
+        with tempfile.TemporaryDirectory(prefix="nailong-rv-path-") as directory:
+            root = Path(directory)
+            copy_build_tree(root)
+            cargo_dir = Path("target/cargo with space")
+            kernel = Path("build/elf with space/kernel-rv")
+            log = kernel.with_name("serial output.log")
+            for cargo_path in (cargo_dir, root / cargo_dir):
+                with self.subTest(cargo_path=cargo_path):
+                    result = subprocess.run(
+                        ["make", "smoke", f"RV_TARGET_DIR={cargo_path}",
+                         f"RV_KERNEL={kernel}", f"LOG={log}"],
+                        cwd=root, env=qemu_environment(), capture_output=True,
+                        text=True, timeout=120,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((root / kernel).read_bytes(),
+                                     (root / cargo_dir / "riscv64gc-unknown-none-elf/release/os").read_bytes())
+                    self.assertIn("Hello world from user mode program!", (root / log).read_text())
+                    self.assertFalse((root / "kernel-rv").exists())
+
     def test_changed_user_elf_is_reembedded_in_kernel(self):
         with tempfile.TemporaryDirectory(prefix="nailong-user-rebuild-") as directory:
             root = Path(directory)

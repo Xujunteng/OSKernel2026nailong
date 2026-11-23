@@ -48,6 +48,7 @@ pid 1: got child info:: pid 2, exit code: 0
 | `make smoke-la-platform` | 用独立 LA ELF 实测 PLV3 陷入、返回及无盘关机。附 `LA_IMAGE=/path/sdcard-la.img` 时再检查只读 VirtIO PCI 接盘 |
 | `make smoke-week2 SD_IMAGE=… LA_IMAGE=… TIMEOUT=30` | 只读挂载固定历史镜像，验收 RV 读盘和两架构盘内双题、退出码与关机 |
 | `make build-disk-kernels` | 在 `build/disk-kernels/` 构建 RV、LA 双题内核 ELF |
+| `make smoke-disk-kernels SD_IMAGE=… LA_IMAGE=… TIMEOUT=30` | 直接启动 `build/disk-kernels/` 中的两个交付 ELF，验收盘内双题和关机 |
 | `make run` / `make run-la` | 默认RV自动forkexec后关机；LA自检关机 |
 | `make smoke` / `make smoke-la` | 真实运行、15秒超时、架构/顺序/PANIC/退出码核对；RV还要求用户执行/等待/退出 |
 | `make smoke-b` | B的两次write、串行子进程和退出码0/7回归 |

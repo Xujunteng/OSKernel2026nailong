@@ -23,7 +23,7 @@ make validate
 make smoke-week2 SD_IMAGE=/path/sdcard-rv.img LA_IMAGE=/path/sdcard-la.img TIMEOUT=30
 ```
 
-`make all` 保留默认教学与平台启动入口。双题 ELF 位于 `build/disk-kernels/kernel-rv` 和 `build/disk-kernels/kernel-la`。`make smoke-week2` 先复跑 RV 扇区/文件和两架构双题，再确认默认启动路径。团队容器可按环境说明建立；工具链预备完成后，Cargo 构建使用 vendor 与锁文件。 [容器与环境说明](environment.md)
+`make all` 保留默认教学与平台启动入口。双题 ELF 位于 `build/disk-kernels/kernel-rv` 和 `build/disk-kernels/kernel-la`。`make smoke-disk-kernels` 直接启动这两个交付文件，并在报告中记录实际启动 ELF 的 SHA-256。`make smoke-week2` 同时复跑 RV 扇区和文件读取、两架构双题、LA 平台探针和默认启动。团队容器可按环境说明建立。工具链预备完成后，Cargo 构建使用 vendor 与锁文件。 [容器与环境说明](environment.md)
 
 两架构双题验收都应显示 PID 1 的 `write` 和 PID 2 的 `getpid`，各自退出 0 后再关机。RV 双题结果位于 `build/rv-two-cases/`。LA 双题命令输出该次独立目录 `build/la-two-cases-*/`。选择同一干净提交的两份报告制作本地演示。
 
@@ -35,6 +35,12 @@ python3 scripts/record_demo.py --rv-run build/rv-two-cases \
 ```
 
 演示目录包含 `demo.mp4`、`session.cast` 和元数据。视频展示真实串口选段和实测退出，字幕时间为回放时间。正式网盘链接由上传后生成。
+
+## 合并演练
+
+2026-11-23 以 `main@271e428`、#9 的 `fb607ee`、#11 的 `309aa4b` 和 #10 的 `99466ee` 做了本地演练。#9 和 #11 的合并树通过双架构默认启动、LA PCI/PLV3 和真实磁盘首题验收。加入 #10 后，LA 首题、双题和默认启动仍通过。保留提交祖先时，继续加入 #12 可得到现有集成分支的同一源码树。
+
+另用相同源码模拟压缩上游提交。后续合并在 `Cargo.toml`、LA 平台及用户态相关文件出现冲突。团队确定合并方式后，应按新的上游提交重新核对差异并复跑。 [PR #9](https://github.com/Xujunteng/OSKernel2026nailong/pull/9) · [PR #10](https://github.com/Xujunteng/OSKernel2026nailong/pull/10) · [PR #11](https://github.com/Xujunteng/OSKernel2026nailong/pull/11) · [PR #12](https://github.com/Xujunteng/OSKernel2026nailong/pull/12)
 
 ## 本届区域赛材料
 
