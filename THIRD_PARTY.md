@@ -39,6 +39,8 @@ SBI/ISA事实依据[RISC-V SBI规范](https://github.com/riscv-non-isa/riscv-sbi
 
 RV 教学回归仍核对原来的 PID 和输出。把 `forkexec` 父子并发时的行和 `hello_world` 问候行各通过一次 `write` 提交，避免任务切换将 PID 和正文分开。
 
+第二周双题集成沿用本队 B 的 ELF 校验、系统调用与串行运行策略，以及 C 的只读块设备和 EXT4。RV 的引导批次复用 rCore ch5 进程与调度接口，LA 的磁盘执行复用 A 的共享 trap、分页和 BAR/DMA。两架构的 ELF 均从固定历史原盘读取，镜像和样本的摘要见 `tools/*fixture.json`。
+
 ## 工程与工具
 
 团队新增Make/Python/测试/文档采用GPL-3.0-only；AGENTS与project-contract记录用户选择和分工。QEMU/OpenSBI/GDB来自Ubuntu官方包，只用于环境，不把其二进制入Git。Docker使用Canonical官方Ubuntu镜像摘要；视频只回放实际捕获输出，字体/FFmpeg/Pillow不打包。私人对话全文、构建缓存、ELF、镜像、日志和视频均不入Git。

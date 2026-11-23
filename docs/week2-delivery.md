@@ -1,0 +1,39 @@
+# 第二周双架构联测与交付
+
+同一源码可生成默认 RV ch5 和 LA 基础启动 ELF，也可显式构建从固定历史原盘运行 `write`、`getpid` 的双题内核。
+
+## 设计与分工
+
+| 路径 | 文件与验证 |
+| --- | --- |
+| RV | `os/src/task/disk_batch.rs` 在引导栈上复用 C 的 EXT4 读入两份已审计 ELF，校验长度和 SHA-256，再用 rCore ch5 的任务构造器准备两个地址空间。每次只入队一个任务。PID 1 退出 0 后才启动 PID 2，第二题退出 0 后关机。两个内核栈保持到关机，避免释放正在切换的栈。 |
+| LA | `kernel/src/la/` 提供 4 KiB 页表、地址范围检查、同步 trap、BAR/MMIO 和 DMA。B 的装载、syscall 和串行退出策略沿用，其初始栈根据运行页大小写入 `AT_PAGESZ`。C 的 EXT4 仍经只读块设备读取。 |
+| 宿主 | `scripts/firstcase.py` 和 `scripts/la_firstcase.py` 校验原盘和来宾读取的 ELF，匹配真实用户输出、两个退出码和最终关机。回归脚本分别保留串口和 JSON。 |
+
+当前只运行两题固定样本。真实镜像验收覆盖单核、读盘、用户态运行和关机。Linux 完整 ABI、其他测例组和正式成绩按后续赛事评测确认。
+
+## 构建和复跑
+
+Ubuntu 原生环境使用仓库固定的 Rust 与 QEMU。历史原盘 `pre-20250615` 的来源与摘要分别记录在 `tools/firstcase-fixture.json` 和 `tools/loongarch-firstcase-fixture.json`。压缩包解压后各为 4 GiB。 [历史镜像发行页](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)
+
+```sh
+make -j2 all
+make build-disk-kernels
+make validate
+make smoke-week2 SD_IMAGE=/path/sdcard-rv.img LA_IMAGE=/path/sdcard-la.img TIMEOUT=30
+```
+
+`make all` 保留默认教学与平台启动入口。双题 ELF 位于 `build/disk-kernels/kernel-rv` 和 `build/disk-kernels/kernel-la`。`make smoke-week2` 先复跑 RV 扇区/文件和两架构双题，再确认默认启动路径。团队容器可按环境说明建立；工具链预备完成后，Cargo 构建使用 vendor 与锁文件。 [容器与环境说明](environment.md)
+
+两架构双题验收都应显示 PID 1 的 `write` 和 PID 2 的 `getpid`，各自退出 0 后再关机。RV 双题结果位于 `build/rv-two-cases/`。LA 双题命令输出该次独立目录 `build/la-two-cases-*/`。选择同一干净提交的两份报告制作本地演示。
+
+```sh
+python3 scripts/record_demo.py --rv-run build/rv-two-cases \
+  --la-run build/la-two-cases-实际目录 --out build/disk-demo
+```
+
+演示目录包含 `demo.mp4`、`session.cast` 和元数据。视频展示真实串口选段和实测退出，字幕时间为回放时间。正式网盘链接由上传后生成。
+
+## 本届区域赛材料
+
+2026-11-23 核对公开入口 `26OS_ZXHNK`，对应中西部与华南区域赛内核实现初赛，公开页面显示提交期至 12 月 27 日。本仓库提供源代码、环境配置、设计、复用声明、AI 说明和本地演示。项目的正式 GitLab 地址、平台实际测试版本与成绩，以及演示网盘链接，依赖参赛账号和上传。 [赛事官网](https://os.xtnl.org.cn/#/index?TYPE=26OS_ZXHNK) · [希冀赛道页](https://course.educg.net/pages/contest/contest.jsp?contestCID=0&contestID=z0ZUSt-KKQQ&my=false&tabDocID=9365475)

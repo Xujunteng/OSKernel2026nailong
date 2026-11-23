@@ -6,6 +6,7 @@ Pillow and FFmpeg are optional host dependencies; the cast uses only stdlib.
 """
 import argparse
 import codecs
+import hashlib
 import json
 import math
 import os
@@ -107,6 +108,82 @@ def record(out, hold):
     return header, events, time.monotonic() - start
 
 
+def record_disk_runs(out, rv_run, la_run):
+    """Replay excerpts from independently validated, same-source RV/LA boots."""
+    reports = []
+    for run, arch, batch, exited in (
+        (rv_run, "riscv64", "rv-batch", "exited"),
+        (la_run, "loongarch64", "la-batch", "reaped"),
+    ):
+        report = json.loads((run / "result.json").read_text(encoding="utf-8"))
+        source = report.get("source_revision", "")
+        cases = report.get("cases", [])
+        if (report.get("pass") is not True or report.get("qemu_returncode") != 0
+                or report.get("timed_out") is not False or report.get("source_dirty") is not False
+                or not re.fullmatch("[0-9a-f]{40}", source)
+                or [(case["path"], case["pid"], case["exit_code"]) for case in cases]
+                != [("/musl/basic/write", 1, 0), ("/musl/basic/getpid", 2, 0)]):
+            raise ValueError(f"{arch} requires two successful cases from a clean source revision")
+        raw = (run / "serial.log").read_bytes()
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        expected = (
+            f"[boot] arch={arch}",
+            "========== START test_write ==========",
+            "Hello operating system contest.",
+            "========== END test_write ==========",
+            f"[{batch}] {exited} pid=1 path=/musl/basic/write code=0",
+            "========== START test_getpid ==========",
+            "getpid success.", "pid = 2",
+            "========== END test_getpid ==========",
+            f"[{batch}] {exited} pid=2 path=/musl/basic/getpid code=0",
+            f"[{batch}] shutdown after 2 cases",
+        )
+        if any(lines.count(line) != 1 for line in expected):
+            raise ValueError(f"{arch} is missing unique serial evidence")
+        indexes = [lines.index(line) for line in expected]
+        if indexes != sorted(indexes):
+            raise ValueError(f"{arch} serial evidence is out of order")
+        command = report["command"].copy()
+        command[1] = "scripts/" + Path(command[1]).name
+        image = report["image"]
+        command = [arg.replace(image.replace(",", ",,"), Path(image).name.replace(",", ",,"))
+                   for arg in command]
+        reports.append((arch, source, tuple(lines[i] for i in indexes), command, {
+            "serial_sha256": hashlib.sha256(raw).hexdigest(),
+            "qemu_returncode": report["qemu_returncode"],
+            "cases": cases,
+        }))
+    if reports[0][1] != reports[1][1]:
+        raise ValueError("RV and LA results must use the same source revision")
+
+    header = {"version": 2, "width": 120, "height": 33, "timestamp": int(time.time()),
+              "title": "Nailong | dual-architecture disk tests",
+              "subtitle": "Local QEMU disk tests | selected serial lines | replay time",
+              "source": {"commit": reports[0][1], "dirty": False},
+              "evidence": {arch: evidence for arch, _, _, _, evidence in reports}}
+    events = [[0.0, "o", f"NAILONG | Historical disk tests | source {reports[0][1][:12]}\n"]]
+    elapsed = 2.0
+    for arch, _, lines, command, evidence in reports:
+        events.append([elapsed, "o", f"\n{arch} | captured QEMU command (local paths shortened)\n"])
+        elapsed += 1
+        events.append([elapsed, "o", "$ " + shlex.join(command) + "\n"])
+        elapsed += 1
+        for line in lines:
+            events.append([elapsed, "o", line + "\n"])
+            elapsed += .65
+        events.append([elapsed, "o", f"[demo] QEMU process exit={evidence['qemu_returncode']}\n"])
+        elapsed += 3
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / "session.cast").open("w", encoding="utf-8") as stream:
+        for row in (header, *events):
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    (out / "metadata.json").write_text(json.dumps(
+        {"source": header["source"], "evidence": header["evidence"], "is_official_score": False,
+         "kind": "actual-disk-test-output-replay", "duration_seconds": elapsed}, indent=2
+    ) + "\n", encoding="utf-8")
+    return header, events, elapsed
+
+
 def render(out, header, events, duration):
     from PIL import Image, ImageDraw, ImageFont
     ffmpeg = shutil.which("ffmpeg")
@@ -141,7 +218,8 @@ def render(out, header, events, duration):
                 draw = ImageDraw.Draw(image)
                 draw.rectangle((0, 0, 1280, 66), fill="#1c293b")
                 draw.text((24, 12), "NAILONG | REAL QEMU OUTPUT REPLAY", font=title_font, fill="#e7edf5")
-                draw.text((24, 42), f"{now:5.1f}s  |  Local boot self-tests; no official score", font=font,
+                subtitle = header.get("subtitle", "Local boot self-tests; no official score")
+                draw.text((24, 42), f"{now:5.1f}s  |  {subtitle}", font=font,
                           fill="#a6b6cc")
                 for row, line in enumerate(wrapped[-33:]):
                     color = "#e7edf5"
@@ -160,30 +238,41 @@ def render(out, header, events, duration):
             if process.poll() is None:
                 process.kill()
                 process.wait()
-    (out / "metadata.json").write_text(json.dumps({"source": header["source"],
+    metadata = {"source": header["source"],
         "duration_seconds": duration, "frames_per_second": fps,
-        "kind": "actual-command-output-replay", "is_official_score": False}, indent=2) + "\n")
+        "kind": "actual-command-output-replay", "is_official_score": False}
+    if "evidence" in header:
+        metadata.update(kind="actual-disk-test-output-replay", evidence=header["evidence"])
+    (out / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     return movie
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=ROOT / "build/demo")
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--hold", type=float, default=2.5)
     parser.add_argument("--cast-only", action="store_true")
+    parser.add_argument("--rv-run", type=Path, help="a successful RV two-case evidence directory")
+    parser.add_argument("--la-run", type=Path, help="a successful LA two-case evidence directory")
     args = parser.parse_args()
     if not math.isfinite(args.hold) or not 0 <= args.hold <= 10:
         parser.error("hold must be between 0 and 10 seconds")
-    out = args.out.resolve()
-    if out != ROOT / "build/demo":
-        parser.error("demo output is fixed under build/demo to avoid source/provenance changes")
-    out.mkdir(parents=True, exist_ok=True)
+    if bool(args.rv_run) != bool(args.la_run):
+        parser.error("--rv-run and --la-run must be used together")
+    out = (args.out or (ROOT / ("build/disk-demo" if args.rv_run else "build/demo"))).resolve()
+    if (args.rv_run and out.parent != ROOT / "build") or (not args.rv_run and out != ROOT / "build/demo"):
+        parser.error("use build/demo for boot replay or a directory directly under build/ for disk replay")
     try:
-        header, events, duration = record(out, args.hold)
+        if args.rv_run:
+            header, events, duration = record_disk_runs(out, args.rv_run, args.la_run)
+        else:
+            out.mkdir(parents=True, exist_ok=True)
+            header, events, duration = record(out, args.hold)
         result = out / "session.cast" if args.cast_only else render(out, header, events, duration)
         print(f"Demo captured: {result}")
         return 0
-    except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError, ImportError) as error:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, TimeoutError,
+            subprocess.SubprocessError, ImportError) as error:
         print(f"Demo failed: {error}; any captured output remains in {out}", file=sys.stderr)
         return 1
 
