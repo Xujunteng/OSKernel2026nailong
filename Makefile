@@ -37,8 +37,8 @@ build: apps
 
 # Default LA boot image. Keep the disk-firstcase variant in its own target directory.
 build-la:
-	$(CARGO) build --target $(LA_TARGET) --target-dir "$(abspath $(LA_TARGET_DIR))" --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
-	mkdir -p "$(dir $(LA_KERNEL))"
+	$(CARGO) build --target $(LA_TARGET) --target-dir "$(LA_TARGET_DIR)" --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
+	mkdir -p "$$(dirname -- "$(LA_KERNEL)")"
 	cp "$(LA_TARGET_DIR)/$(LA_TARGET)/release/nailong-kernel" "$(LA_KERNEL)"
 
 # Separate Cargo artifacts let both guest profiles run in one make invocation.
@@ -52,11 +52,11 @@ smoke-la-firstcase smoke-la-two-cases: smoke-la-%: build-la-%
 run: build
 	KERNEL="$${KERNEL:-$(abspath $(RV_KERNEL))}" sh scripts/qemu.sh
 run-la: build-la
-	KERNEL_LA="$${KERNEL_LA:-$(abspath $(LA_KERNEL))}" sh scripts/qemu-la.sh
+	KERNEL_LA="$${KERNEL_LA:-$(LA_KERNEL)}" sh scripts/qemu-la.sh
 smoke: build
 	KERNEL="$(abspath $(RV_KERNEL))" python3 scripts/smoke.py --arch riscv64 --profile $(SMOKE_PROFILE) --timeout $(TIMEOUT) --log $(LOG) -- sh scripts/qemu.sh
 smoke-la: build-la
-	KERNEL_LA="$(abspath $(LA_KERNEL))" python3 scripts/smoke.py --arch loongarch64 --timeout $(TIMEOUT) --log $(LA_LOG) -- sh scripts/qemu-la.sh
+	KERNEL_LA="$(LA_KERNEL)" python3 scripts/smoke.py --arch loongarch64 --timeout $(TIMEOUT) --log "$(LA_LOG)" -- sh scripts/qemu-la.sh
 smoke-la-platform:
 	$(MAKE) build-la FEATURES=la-platform LA_TARGET_DIR="$(TARGET_DIR)/la-platform" LA_KERNEL=build/kernels/la-platform.elf
 	KERNEL_LA="$(CURDIR)/build/kernels/la-platform.elf" python3 scripts/la_platform.py --timeout $(TIMEOUT) $(if $(LA_IMAGE),--image "$(LA_IMAGE)")
@@ -101,7 +101,7 @@ demo:
 debug: build
 	KERNEL="$${KERNEL:-$(abspath $(RV_KERNEL))}" sh scripts/qemu.sh -S -gdb tcp:127.0.0.1:1234
 debug-la: build-la
-	KERNEL_LA="$${KERNEL_LA:-$(abspath $(LA_KERNEL))}" sh scripts/qemu-la.sh -S -gdb tcp:127.0.0.1:1235
+	KERNEL_LA="$${KERNEL_LA:-$(LA_KERNEL)}" sh scripts/qemu-la.sh -S -gdb tcp:127.0.0.1:1235
 gdb:
 	$(GDB) "$(RV_KERNEL)" -ex 'target remote 127.0.0.1:1234' -ex 'break rust_main'
 gdb-la:

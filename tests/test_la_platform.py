@@ -1,6 +1,7 @@
 """Reject stale or contradictory device and user-trap lines."""
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -16,6 +17,19 @@ PCI = (b"[la-pci] virtio-blk-pci bdf=00:01.0 id=1af4:1042 "
 
 
 class LoongArchPlatformTests(unittest.TestCase):
+    def test_refill_rejects_out_of_range_addresses_before_walking(self):
+        source = Path(__file__).resolve().parents[1] / "kernel/src/la"
+        assembly = (source / "trap.S").read_text()
+        refill = assembly.split("__la_refill:", 1)[1]
+        guard = re.compile(
+            r"csrrd\s+\$t1, 0x89\s+srli\.d\s+\$t1, \$t1, \{user_va_bits\}\s+"
+            r"bnez\s+\$t1, \.Linvalid"
+        )
+        self.assertRegex(refill.split("lddir", 1)[0], guard)
+        self.assertRegex((source / "trap.rs").read_text(),
+                         r"user_va_bits\s*=\s*const\s+USER_VA_BITS")
+        self.assertRegex(refill, r"\.Linvalid:\s*csrwr\s+\$zero, 0x8c\s+csrwr\s+\$zero, 0x8d")
+
     def test_requires_the_device_selected_by_the_launcher(self):
         for line, attached in ((PCI, True), (NO_DISK, False)):
             output = b"\n".join((PAGING, line, TRAP, READY))
