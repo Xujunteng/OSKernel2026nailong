@@ -52,3 +52,5 @@ RV 教学回归仍核对原来的 PID 和输出。把 `forkexec` 父子并发时
 - os/src/disk/mod.rs与board映射为ch5桥接；memory_set/task/main增加可选磁盘首题入口和检查。默认教学路径不替换，LA无用户态移植。
 - scripts/firstcase.py的串口hex解码改自同一C提交scripts/disk_smoke.py；先核原盘SHA，再验证guest实际读取字节与执行过程。
 - 历史官方镜像仅作为本地输入，原始ELF未修改且不提交二进制；地址/哈希见tools/firstcase-fixture.json。自建栈探针源码在tests/fixtures/firstcase_stack.rs，明确不是官方程序或成绩。
+
+2026-11-23，按公开评测脚本的挂盘参数适配 RV legacy MMIO 与 LA PCI 传输。驱动在设备提供 `VIRTIO_BLK_F_RO` 时才协商此特性，只暴露原有读取接口并只提交 `VIRTIO_BLK_T_IN`。启动参数依据 oscomp/autotest-for-oskernel 固定提交 `d1bb3a3c`，未导入评测器实现。试验使用从 Ubuntu 软件包提取的 iPXE ROM，仓库不分发固件。 [公开脚本](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339)

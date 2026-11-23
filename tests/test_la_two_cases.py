@@ -88,6 +88,13 @@ class LaTwoCasesTests(unittest.TestCase):
         self.assertEqual([(c["path"], c["pid"], c["exit_code"]) for c in cases],
                          [(WRITE["path"], 1, 0), (GETPID["path"], 2, 0)])
 
+    def test_writable_device_trace_requires_explicit_expectation(self):
+        writable = serial(TRACE).replace(b"readonly=true", b"readonly=false")
+        with self.assertRaisesRegex(ValueError, "readonly=true"):
+            validate(writable, FIXTURE, GETPID)
+        cases = validate(writable, FIXTURE, GETPID, backend_readonly=False)
+        self.assertEqual([(case["pid"], case["exit_code"]) for case in cases], [(1, 0), (2, 0)])
+
     def test_truncated_overlapping_and_rebooted_runs_fail(self):
         invalid = [
             BOOT + FIRST + [REAP1, END],

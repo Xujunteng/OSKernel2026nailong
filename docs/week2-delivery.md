@@ -45,3 +45,20 @@ python3 scripts/record_demo.py --rv-run build/rv-two-cases \
 ## 本届区域赛材料
 
 2026-11-23 核对公开入口 `26OS_ZXHNK`，对应中西部与华南区域赛内核实现初赛，公开页面显示提交期至 12 月 27 日。本仓库提供源代码、环境配置、设计、复用声明、AI 说明和本地演示。项目的正式 GitLab 地址、平台实际测试版本与成绩，以及演示网盘链接，依赖参赛账号和上传。 [赛事官网](https://os.xtnl.org.cn/#/index?TYPE=26OS_ZXHNK) · [希冀赛道页](https://course.educg.net/pages/contest/contest.jsp?contestCID=0&contestID=z0ZUSt-KKQQ&my=false&tabDocID=9365475)
+
+## 公开脚本接口演练
+
+公开仓库固定版本 `d1bb3a3c` 执行根目录的 `make all`，使用根目录的 `kernel-rv`、`kernel-la`。它挂载从测试镜像解出的可写后端，RV 采用 QEMU 的 `-bios default`。此接口用于本地演练，本届区域赛实际配置待参赛平台确认。 [构建入口](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/prework.py#L40-L62) · [QEMU 启动](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/run_qemu.py#L56-L135)
+
+```sh
+NAILONG_BUILD_PROFILE=historical-disk make all
+```
+
+这一构建配置把两份固定历史盘双题 ELF 发布到根目录。若在独立的源码导出目录中复现评测器的裸 `make all`，可在该目录添加以下 `GNUmakefile`。开发默认配置仍用 `make all NAILONG_BUILD_PROFILE=development`。
+
+```make
+NAILONG_BUILD_PROFILE ?= historical-disk
+include Makefile
+```
+
+两种 VirtIO 驱动只发读请求，设备提供 `VIRTIO_BLK_F_RO` 时才协商该特性。`readonly=` 串口字段记录设备特性。两架构用公开脚本启动参数和历史原盘副本在断网 QEMU 8.2.2 环境中完成双题，启动前后整盘 SHA-256 一致。RV 的 `-bios default` 串口显示 OpenSBI 1.3。`make smoke-week2` 继续验证设备只读挂载。公开 LA 参数添加 VirtIO 网卡，精简 Ubuntu 环境需单独提供 `ipxe-qemu` 的 `efi-virtio.rom`。该 ROM 只供 QEMU 加载，源码包不包含它。 [Ubuntu ipxe-qemu](https://packages.ubuntu.com/noble/ipxe-qemu)

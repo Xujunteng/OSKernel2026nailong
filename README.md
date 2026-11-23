@@ -43,6 +43,7 @@ pid 1: got child info:: pid 2, exit code: 0
 | 命令 | 行为 |
 |---|---|
 | `make` / `make all` | 生成RV ch5的kernel-rv和LA启动探路的kernel-la，均为正确架构ELF |
+| `NAILONG_BUILD_PROFILE=historical-disk make all` | 在仓库根目录生成两架构历史盘双题 ELF，供公开脚本接口演练 |
 | `make apps` | 构建全部原版ch5教学用户ELF到target，源码不被生成文件覆盖 |
 | `make build` / `make build-la` | 分别构建RV ch5 / LA探路，保留单架构入口 |
 | `make smoke-la-platform` | 用独立 LA ELF 实测 PLV3 陷入、返回及无盘关机。附 `LA_IMAGE=/path/sdcard-la.img` 时再检查只读 VirtIO PCI 接盘 |

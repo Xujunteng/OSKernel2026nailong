@@ -95,10 +95,9 @@ impl Disk {
             return Err("device lacks VIRTIO_F_VERSION_1");
         }
         pci.write(0, 0u32);
-        if pci.read::<u32>(4) & RO == 0 {
-            return Err("attach the image readonly=on");
-        }
-        for (page, features) in [(0u32, RO), (1, 1)] {
+        // The only available request is IN, including on a writable backend.
+        let readonly = pci.read::<u32>(4) & RO;
+        for (page, features) in [(0u32, readonly), (1, 1)] {
             pci.write(8, page);
             pci.write(12, features);
         }
@@ -156,7 +155,11 @@ impl Disk {
         if sectors == 0 || sectors > u64::MAX / SECTOR as u64 {
             return Err("invalid block capacity");
         }
-        crate::println!("[la-disk] virtio-blk-pci readonly=true sectors={}", sectors);
+        crate::println!(
+            "[la-disk] virtio-blk-pci readonly={} sectors={}",
+            readonly != 0,
+            sectors
+        );
         Ok(Self {
             pci,
             notify,

@@ -55,6 +55,28 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual(int.from_bytes(data[18:20], "little"), machine)
                 self.assertEqual(int.from_bytes(data[24:32], "little"), entry)
 
+    def test_historical_disk_build_profile_publishes_the_judge_root_elfs(self):
+        with tempfile.TemporaryDirectory(prefix="nailong-historical-profile-") as directory:
+            root = Path(directory)
+            copy_build_tree(root)
+            env = {**os.environ, "NAILONG_BUILD_PROFILE": "historical-disk"}
+            result = subprocess.run(["make", "-j2", "all"], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            published = {}
+            for name, machine in (("kernel-rv", 243), ("kernel-la", 258)):
+                exported = root / "build/disk-kernels" / name
+                self.assertTrue(exported.is_file(), result.stdout + result.stderr)
+                published[name] = (root / name).read_bytes()
+                self.assertEqual(published[name], exported.read_bytes())
+                self.assertEqual(int.from_bytes(published[name][18:20], "little"), machine)
+
+            result = subprocess.run(["make", "-j2", "all", "NAILONG_BUILD_PROFILE=development"],
+                                    cwd=root, env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for name, historical in published.items():
+                self.assertNotEqual((root / name).read_bytes(), historical)
+
     @unittest.skipUnless(Path(qemu_tool("riscv64")).is_file(), "real RV QEMU required")
     def test_rv_custom_paths_with_spaces_boot_the_published_kernel(self):
         with tempfile.TemporaryDirectory(prefix="nailong-rv-path-") as directory:

@@ -26,7 +26,7 @@ def root_make(*args):
     """Pin builds that inspect and restore the public root artifacts."""
     # Use relative paths so nested builds in test checkouts use their own tree.
     # Their launchers should also discover kernels local to those checkouts.
-    return ["make", *args, "RV_KERNEL=kernel-rv", "RV_TARGET_DIR=target",
+    return ["make", *args, "NAILONG_BUILD_PROFILE=development", "RV_KERNEL=kernel-rv", "RV_TARGET_DIR=target",
             "KERNEL=", "KERNEL_LA=", "LA_KERNEL=kernel-la", "LA_TARGET_DIR=target/la"]
 
 

@@ -14,6 +14,7 @@ CARGO := env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u
 CH5_INIT_APP := forkexec
 SMOKE_PROFILE := ch5-forkexec
 FEATURES ?=
+NAILONG_BUILD_PROFILE ?= development
 TIMEOUT ?= 15
 LOG ?= build/boot.log
 LA_LOG ?= build/boot-la.log
@@ -23,10 +24,18 @@ CH5_ENV = CH5_INIT_APP="$(CH5_INIT_APP)" CH5_APP_DIR="$(TARGET_DIR)/$(TARGET)/re
 .PHONY: all apps build build-la run run-la smoke smoke-la smoke-la-platform smoke-ch5-tests smoke-b smoke-firstcase smoke-disk check test test-elf fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
 # These workflows replace the RV image or change its user profile. Keep mixed
 # goals sequential within one invocation; plain make -j all remains parallel.
-ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase smoke-disk smoke-rv-two-cases smoke-disk-kernels smoke-week2 validate demo,$(MAKECMDGOALS)),)
+ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase smoke-disk smoke-rv-two-cases smoke-disk-kernels smoke-week2 validate demo,$(MAKECMDGOALS))$(filter historical-disk,$(NAILONG_BUILD_PROFILE)),)
 .NOTPARALLEL:
 endif
+
+ifeq ($(NAILONG_BUILD_PROFILE),historical-disk)
+all: build-disk-kernels
+	cp build/disk-kernels/kernel-rv build/disk-kernels/kernel-la .
+else ifeq ($(NAILONG_BUILD_PROFILE),development)
 all: build build-la
+else
+$(error NAILONG_BUILD_PROFILE must be development or historical-disk)
+endif
 
 apps:
 	cd user && $(CARGO) build --target $(TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline

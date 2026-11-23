@@ -16,7 +16,7 @@ from scripts.smoke import run_boot
 from scripts.source_identity import source_identity
 
 
-def validate(serial, fixture, second=None):
+def validate(serial, fixture, second=None, *, backend_readonly=True):
     """Consume one boot transcript in order, binding each exit to the ELF that ran."""
     lines = serial.decode("ascii", errors="backslashreplace").splitlines()
     records = iter(line for line in lines if line and line != "[boot] bss/data ok"
@@ -36,7 +36,8 @@ def validate(serial, fixture, second=None):
 
     expect("[boot] arch=loongarch64")
     expect("[boot] ready")
-    expect(f"[la-disk] virtio-blk-pci readonly=true sectors={fixture['image_bytes'] // 512}")
+    readonly = "true" if backend_readonly else "false"
+    expect(f"[la-disk] virtio-blk-pci readonly={readonly} sectors={fixture['image_bytes'] // 512}")
     cases = []
     programs = [fixture["program"]] if second is None else [fixture["program"], second]
     for pid, program in enumerate(programs, start=1):
