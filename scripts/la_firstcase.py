@@ -13,6 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.smoke import run_boot
+from scripts.source_identity import source_identity
 
 
 def validate(serial, fixture, second=None):
@@ -106,10 +107,11 @@ def main():
         service = "file=" + str(image).replace(",", ",,") + ",if=none,format=raw,readonly=on,id=firstcase"
         command = ["sh", str(ROOT / "scripts/qemu-la.sh"), "-drive", service,
                    "-device", "virtio-blk-pci,drive=firstcase,disable-legacy=on"]
+        source = source_identity(ROOT)
         report.update(image=str(image), image_sha256=fixture["image_sha256"],
                       kernel=str(kernel), kernel_sha256=sha256(kernel), command=command,
-                      source_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-                      source_dirty=bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT)))
+                      source_revision=source["commit"], source_dirty=source["dirty"],
+                      source_sha256=source["sha256"])
         result = run_boot(command, args.timeout, out / "serial.log", arch="loongarch64")
         sys.stdout.buffer.write(result.output)
         sys.stdout.buffer.flush()

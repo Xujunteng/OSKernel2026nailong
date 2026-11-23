@@ -2,7 +2,6 @@
 """Generate reproducible local boot evidence, never an official contest score."""
 import argparse
 from datetime import datetime, timezone
-import hashlib
 import json
 import math
 import os
@@ -14,13 +13,13 @@ import time
 
 from elfcheck import inspect_elf
 from smoke import run_boot
+from source_identity import source_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHES = {
     "riscv64": ("build", "kernel-rv", "qemu.sh"),
     "loongarch64": ("build-la", "kernel-la", "qemu-la.sh"),
 }
-IGNORED = {".git", ".tools", ".superpowers", "target", "build", "__pycache__"}
 
 
 def root_make(*args):
@@ -35,31 +34,6 @@ def root_boot(arch):
     _, binary, script = ARCHES[arch]
     kernel_var = "KERNEL" if arch == "riscv64" else "KERNEL_LA"
     return ["env", f"{kernel_var}={ROOT / binary}", "sh", str(ROOT / "scripts" / script)]
-
-
-def source_identity(root):
-    root = Path(root)
-    digest = hashlib.sha256()
-    paths = []
-    for directory, folders, files in os.walk(root):
-        folders[:] = sorted(f for f in folders if f not in IGNORED)
-        for name in sorted(files):
-            if name in IGNORED:
-                continue
-            path = Path(directory) / name
-            if name in ("kernel-rv", "kernel-la") or name.endswith(".pyc"):
-                continue
-            paths.append(path)
-    for path in sorted(paths):
-        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
-        digest.update(os.readlink(path).encode() if path.is_symlink() else path.read_bytes())
-        digest.update(b"\0")
-    commit, dirty = None, None
-    if (root / ".git").exists():
-        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root))
-    return {"commit": commit, "dirty": dirty, "sha256": digest.hexdigest(),
-            "file_count": len(paths)}
 
 
 def expected_failure(kind, arch, output, timed_out, returncode, meta):

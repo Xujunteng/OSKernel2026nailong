@@ -27,6 +27,8 @@ make smoke-week2 SD_IMAGE=/path/sdcard-rv.img LA_IMAGE=/path/sdcard-la.img TIMEO
 
 两架构双题验收都应显示 PID 1 的 `write` 和 PID 2 的 `getpid`，各自退出 0 后再关机。RV 双题结果位于 `build/rv-two-cases/`。LA 双题命令输出该次独立目录 `build/la-two-cases-*/`。选择同一干净提交的两份报告制作本地演示。
 
+源码归档和 Docker 镜像可直接运行带盘联测。无 Git 元数据时，验收报告记录实际源码 SHA-256，提交与工作区状态留空。演示脚本需要同一干净 Git 提交的两份原生报告。
+
 ```sh
 python3 scripts/record_demo.py --rv-run build/rv-two-cases \
   --la-run build/la-two-cases-实际目录 --out build/disk-demo

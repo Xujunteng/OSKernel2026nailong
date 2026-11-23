@@ -13,6 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.smoke import run_boot
+from scripts.source_identity import source_identity
 
 IMAGE_SHA256 = '95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8'
 SAMPLE_SHA256 = '640d684a236f2c72c5ff26bbe0a3872a508e98fb28faaa8e462edbc2813619f7'
@@ -203,10 +204,9 @@ def main(argv=None):
         kernel = Path(os.environ.get('KERNEL', ROOT / 'kernel-rv')).resolve(strict=True)
         with kernel.open('rb') as stream:
             result['kernel_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
-        result['source_revision'] = subprocess.check_output(
-            ['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-        result['source_dirty'] = bool(subprocess.check_output(
-            ['git', 'status', '--porcelain'], cwd=ROOT, text=True).strip())
+        source = source_identity(ROOT)
+        result.update(source_revision=source['commit'], source_dirty=source['dirty'],
+                      source_sha256=source['sha256'])
         result['firmware'] = os.environ.get('SBI', 'default')
         boot = run_boot(command, args.timeout, serial_log)
         result.update(qemu_returncode=boot.returncode, timed_out=boot.timed_out)

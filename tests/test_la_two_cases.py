@@ -1,7 +1,18 @@
 """Acceptance parser regressions. These traces exercise sequencing, not guest execution."""
+import hashlib
+import io
+import json
+import os
+import sys
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from scripts import la_firstcase
 from scripts.la_firstcase import validate
+from scripts.smoke import BootResult
 
 
 WRITE = {"path": "/musl/basic/write", "bytes": 60224, "sha256": "a" * 64}
@@ -42,6 +53,36 @@ def serial(lines):
 
 
 class LaTwoCasesTests(unittest.TestCase):
+    def test_runs_from_a_source_export(self):
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            source = work / "export"
+            (source / "tools").mkdir(parents=True)
+            image = work / "sdcard-la.img"
+            image.write_bytes(b"\0" * FIXTURE["image_bytes"])
+            fixture = {**FIXTURE, "image_sha256": hashlib.sha256(image.read_bytes()).hexdigest()}
+            (source / "tools/loongarch-firstcase-fixture.json").write_text(json.dumps(fixture))
+            (source / "tools/loongarch-secondcase-fixture.json").write_text(json.dumps(GETPID))
+            kernel = work / "kernel-la"
+            kernel.write_bytes(b"test kernel")
+            output = serial(TRACE)
+            args = ["la_firstcase.py", "--image", str(image), "--two-cases"]
+            with (
+                patch.object(la_firstcase, "ROOT", source),
+                patch.object(la_firstcase, "run_boot", return_value=BootResult(output, 0, False, 0.01, None)),
+                patch.dict(os.environ, KERNEL_LA=str(kernel)),
+                patch.object(sys, "argv", args),
+                redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="utf-8")),
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(la_firstcase.main(), 0)
+            report_path, = (source / "build").glob("la-two-cases-*/result.json")
+            report = json.loads(report_path.read_text())
+            self.assertTrue(report["pass"])
+            self.assertIsNone(report["source_revision"])
+            self.assertIsNone(report["source_dirty"])
+            self.assertRegex(report["source_sha256"], r"^[0-9a-f]{64}$")
+
     def test_each_status_is_bound_to_the_process_that_just_ran(self):
         cases = validate(serial(TRACE), FIXTURE, GETPID)
         self.assertEqual([(c["path"], c["pid"], c["exit_code"]) for c in cases],
