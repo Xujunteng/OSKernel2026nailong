@@ -99,6 +99,10 @@ __la_refill:
     # TLB refill enters DA mode; the code and table addresses are physical.
     csrwr   $t0, 0x8b
     csrwr   $t1, 0x32
+    # Match map_user's address width before inspecting any directory.
+    csrrd   $t1, 0x89
+    srli.d  $t1, $t1, {user_va_bits}
+    bnez    $t1, .Linvalid
     csrrd   $t0, 0x1b
     beqz    $t0, .Linvalid
     lddir   $t0, $t0, 2

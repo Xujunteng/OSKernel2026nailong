@@ -98,6 +98,10 @@ fn verify_user() {
         unsafe { space.map_user(TEXT_VA, text, true, false) },
         Err(mm::MapError::AlreadyMapped)
     );
+    assert_eq!(
+        unsafe { space.map_user(mm::USER_END, stack, true, false) },
+        Err(mm::MapError::Address)
+    );
     let mut frame = Context::new(TEXT_VA, STACK_VA + PAGE_SIZE);
     let first = unsafe { trap::resume(&space, &mut frame) };
     assert_eq!(

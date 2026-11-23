@@ -1,5 +1,5 @@
 //! Synchronous PLV3 entry and exception return on the boot hart.
-use super::mm::{AddressSpace, PAGE_SIZE};
+use super::mm::{AddressSpace, PAGE_SIZE, USER_VA_BITS};
 use core::arch::{asm, global_asm};
 use core::mem::offset_of;
 
@@ -11,6 +11,7 @@ global_asm!(include_str!("trap.S"),
     badv = const offset_of!(Context, badv),
     estat = const offset_of!(Context, estat),
     plv = const offset_of!(Context, plv),
+    user_va_bits = const USER_VA_BITS,
 );
 
 #[repr(C)]
