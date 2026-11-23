@@ -59,7 +59,10 @@ class BuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="nailong-historical-profile-") as directory:
             root = Path(directory)
             copy_build_tree(root)
+            # Isolate this standalone judge build from validation's Make overrides.
             env = {**os.environ, "NAILONG_BUILD_PROFILE": "historical-disk"}
+            env.pop("MAKEFLAGS", None)
+            env.pop("MFLAGS", None)
             result = subprocess.run(["make", "-j2", "all"], cwd=root, env=env,
                                     capture_output=True, text=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
