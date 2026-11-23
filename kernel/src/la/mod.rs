@@ -1,6 +1,15 @@
 //! LoongArch platform handoff and self-check; disk and process policy live elsewhere.
+// The disk probe uses the device mappings and refill entry, with no user context.
+#[cfg_attr(
+    not(any(feature = "la-platform", feature = "la-firstcase")),
+    allow(dead_code)
+)]
 pub mod mm;
 pub mod pci;
+#[cfg_attr(
+    not(any(feature = "la-platform", feature = "la-firstcase")),
+    allow(dead_code)
+)]
 pub mod trap;
 
 pub fn init() {

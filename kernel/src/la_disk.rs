@@ -12,6 +12,10 @@ mod ext4;
 #[path = "la_disk/pci.rs"]
 mod pci;
 use pci::Pci;
+#[cfg(all(feature = "la-disk", not(feature = "la-firstcase")))]
+mod probe;
+#[cfg(all(feature = "la-disk", not(feature = "la-firstcase")))]
+pub(super) use probe::run as verify;
 
 const SECTOR: usize = 512;
 const QSIZE: usize = 8;

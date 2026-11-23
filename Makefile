@@ -9,6 +9,7 @@ LA_KERNEL ?= kernel-la
 FIRSTCASE_KERNEL := $(CURDIR)/build/kernels/disk-firstcase.elf
 RV_BATCH_KERNEL := $(CURDIR)/build/kernels/rv-two-cases.elf
 DISK_KERNEL := $(CURDIR)/build/kernels/disk-readonly.elf
+LA_DISK_KERNEL := $(CURDIR)/build/kernels/la-disk-readonly.elf
 # Inherited flags must not replace the checked-in per-package linker scripts.
 CARGO := env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS -u CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS cargo
 CH5_INIT_APP := forkexec
@@ -24,7 +25,7 @@ CH5_ENV = CH5_INIT_APP="$(CH5_INIT_APP)" CH5_APP_DIR="$(TARGET_DIR)/$(TARGET)/re
 .PHONY: all apps build build-la run run-la smoke smoke-la smoke-la-platform smoke-ch5-tests smoke-b smoke-firstcase smoke-disk check test test-elf fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
 # These workflows replace the RV image or change its user profile. Keep mixed
 # goals sequential within one invocation; plain make -j all remains parallel.
-ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase smoke-disk smoke-rv-two-cases smoke-disk-kernels smoke-week2 validate demo,$(MAKECMDGOALS))$(filter historical-disk,$(NAILONG_BUILD_PROFILE)),)
+ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase smoke-disk smoke-la-disk smoke-rv-two-cases smoke-disk-kernels smoke-week2 validate demo,$(MAKECMDGOALS))$(filter historical-disk,$(NAILONG_BUILD_PROFILE)),)
 .NOTPARALLEL:
 endif
 
@@ -88,6 +89,10 @@ smoke-disk:
 	$(MAKE) build FEATURES=disk-readonly CH5_INIT_APP=forkexec \
 		RV_TARGET_DIR="$(TARGET_DIR)/disk-readonly" RV_KERNEL="$(DISK_KERNEL)"
 	KERNEL="$(DISK_KERNEL)" python3 scripts/disk_smoke.py --image "$(SD_IMAGE)" --output "$(or $(DISK_OUTPUT),build/disk-readonly)" --timeout $(TIMEOUT)
+.PHONY: smoke-la-disk
+smoke-la-disk:
+	$(MAKE) build-la FEATURES=la-disk LA_TARGET_DIR="$(TARGET_DIR)/la-disk-readonly" LA_KERNEL="$(LA_DISK_KERNEL)"
+	KERNEL_LA="$(LA_DISK_KERNEL)" python3 scripts/la_disk_smoke.py --image "$(LA_IMAGE)" --timeout $(TIMEOUT)
 .PHONY: build-rv-two-cases smoke-rv-two-cases build-disk-kernels smoke-disk-kernels smoke-week2
 build-rv-two-cases:
 	$(MAKE) build FEATURES=disk-two-cases CH5_INIT_APP=forkexec \
@@ -101,7 +106,7 @@ build-disk-kernels: build-rv-two-cases build-la-two-cases
 smoke-disk-kernels: build-disk-kernels
 	KERNEL=build/disk-kernels/kernel-rv python3 scripts/firstcase.py --two-cases --image "$(SD_IMAGE)" --timeout $(TIMEOUT)
 	KERNEL_LA=build/disk-kernels/kernel-la python3 scripts/la_firstcase.py --two-cases --image "$(LA_IMAGE)" --timeout $(TIMEOUT)
-smoke-week2: smoke-disk smoke-disk-kernels smoke-la-platform smoke smoke-la
+smoke-week2: smoke-disk smoke-la-disk smoke-disk-kernels smoke-la-platform smoke smoke-la
 test-elf:
 	mkdir -p build
 	rustc --edition=2024 --test kernel/src/la_user_elf.rs -o build/linux-elf-tests
