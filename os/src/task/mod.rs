@@ -17,6 +17,8 @@
 //! Be careful when you see `__switch` ASM function in `switch.S`. Control flow around this function
 //! might not be what you expect.
 mod context;
+#[cfg(feature = "disk-two-cases")]
+pub(crate) mod disk_batch;
 mod manager;
 mod pid;
 mod processor;
@@ -25,6 +27,7 @@ mod switch;
 mod task;
 
 use crate::loader::get_app_data_by_name;
+#[cfg(not(feature = "disk-two-cases"))]
 use crate::sbi::shutdown;
 use alloc::sync::Arc;
 use lazy_static::*;
@@ -63,6 +66,7 @@ pub fn suspend_current_and_run_next() {
 pub const IDLE_PID: usize = 1;
 
 /// Exit the current 'Running' task and run the next task in task list.
+#[cfg(not(feature = "disk-two-cases"))]
 pub fn exit_current_and_run_next(exit_code: i32) {
     // take from Processor
     let task = take_current_task().unwrap();
@@ -121,6 +125,12 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     unsafe { schedule(&mut _unused as *mut _) };
 }
 
+/// Exit the current disk test and dispatch the next audited fixture.
+#[cfg(feature = "disk-two-cases")]
+pub fn exit_current_and_run_next(exit_code: i32) {
+    disk_batch::exit(take_current_task().unwrap(), exit_code);
+}
+
 lazy_static! {
     ///Globle process that init user shell
     pub static ref INITPROC: Arc<TaskControlBlock> = Arc::new(TaskControlBlock::new(
@@ -133,7 +143,7 @@ pub fn add_initproc() {
 }
 
 /// Queue the static disk ELF as PID 1 without instantiating the teaching init.
-#[cfg(feature = "disk-firstcase")]
+#[cfg(all(feature = "disk-firstcase", not(feature = "disk-two-cases")))]
 pub(crate) fn add_firstcase(data: &[u8], argv0: &str) -> Result<(), &'static str> {
     let task = TaskControlBlock::new_linux_static(data, argv0)?;
     if task.getpid() != IDLE_PID {

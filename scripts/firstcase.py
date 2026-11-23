@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Verify the fixed historical fixture, then run its real disk-loaded RV write ELF."""
+"""Verify the historical fixture and run one or two real RV disk programs."""
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -108,13 +109,79 @@ def validate_firstcase(log):
     return sample, elf_bytes, elf_sha256
 
 
+def validate_two_cases(log):
+    """Bind both prepared ELFs, runtime output and exit to the same QEMU boot."""
+    sample = decode_export(log)
+    relevant = (
+        b"[boot] arch=", b"[boot] baseline=", b"[boot] ready",
+        b"[disk] sample export complete", b"[firstcase] entry=",
+        b"[rv-batch] ", b"#### OS COMP TEST GROUP ", b"========== START ",
+        b"========== END ", b"Hello operating system contest.",
+        b"getpid success.", b"pid = ",
+    )
+    records = iter(line for line in log.splitlines() if line.startswith(relevant))
+
+    def expect(line):
+        actual = next(records, None)
+        if actual != line:
+            raise ValueError(f"expected {line!r}, got {actual!r}")
+
+    expect(b"[boot] arch=riscv64")
+    baseline = next(records, b"")
+    if not re.fullmatch(rb"\[boot\] baseline=rcore-ch5@[0-9a-f]{40}", baseline):
+        raise ValueError("missing RV ch5 baseline")
+    expect(b"[boot] ready")
+    expect(b"[disk] sample export complete")
+    fixtures = ROOT / "tools"
+    programs = (
+        json.loads((fixtures / "firstcase-fixture.json").read_text())["program"],
+        json.loads((fixtures / "riscv-secondcase-fixture.json").read_text()),
+    )
+    for pid, program in enumerate(programs, 1):
+        path = program["path"].encode()
+        entry = re.fullmatch(
+            rb"\[firstcase\] entry=0x([0-9a-f]+) sp=0x([0-9a-f]+) argc=1 argv0="
+            + re.escape(path),
+            next(records, b""),
+        )
+        if entry is None or not int(entry[1], 16) or not int(entry[2], 16) or int(entry[2], 16) % 16:
+            raise ValueError(f"invalid RV entry or stack for {path!r}")
+        expect(f"[rv-batch] prepared pid={pid} path={program['path']} "
+               f"bytes={program['bytes']} sha256={program['sha256']}".encode())
+
+    expect(b"#### OS COMP TEST GROUP START basic-musl ####")
+    cases = []
+    for pid, program in enumerate(programs, 1):
+        path = program["path"]
+        name = Path(path).name
+        expect(f"[rv-batch] running pid={pid} path={path}".encode())
+        expect(f"========== START test_{name} ==========".encode())
+        if name == "write":
+            expect(b"Hello operating system contest.")
+        else:
+            expect(b"getpid success.")
+            expect(f"pid = {pid}".encode())
+        expect(f"========== END test_{name} ==========".encode())
+        expect(f"[rv-batch] exited pid={pid} path={path} code=0".encode())
+        cases.append({"pid": pid, "path": path, "exit_code": 0,
+                      "elf_bytes": program["bytes"], "sha256": program["sha256"]})
+    expect(b"#### OS COMP TEST GROUP END basic-musl ####")
+    expect(b"[rv-batch] shutdown after 2 cases")
+    if next(records, None) is not None:
+        raise ValueError("unexpected RV batch record after completion")
+    return sample, cases
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image', type=Path, required=True)
-    parser.add_argument('--output', type=Path, default=Path('build/firstcase'))
+    parser.add_argument('--output', type=Path)
     parser.add_argument('--timeout', type=float, default=30)
+    parser.add_argument('--two-cases', action='store_true', help='run write then getpid')
     args = parser.parse_args(argv)
-    out = args.output.resolve()
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error('timeout must be finite and positive')
+    out = (args.output or Path('build/rv-two-cases' if args.two_cases else 'build/firstcase')).resolve()
     out.mkdir(parents=True, exist_ok=True)
     serial_log = out / 'serial.log'
     exported_script = out / 'kernel-basic_testcode.sh'
@@ -146,8 +213,12 @@ def main(argv=None):
         sys.stdout.write(boot.output.decode(errors='replace'))
         if not boot.passed:
             raise ValueError(boot.reason)
-        sample, elf_bytes, elf_sha256 = validate_firstcase(boot.output)
-        result.update(elf_bytes=elf_bytes, elf_sha256=elf_sha256)
+        if args.two_cases:
+            sample, cases = validate_two_cases(boot.output)
+            result['cases'] = cases
+        else:
+            sample, elf_bytes, elf_sha256 = validate_firstcase(boot.output)
+            result.update(elf_bytes=elf_bytes, elf_sha256=elf_sha256)
         exported_script.write_bytes(sample)
         result.update(sample_bytes=len(sample), sample_sha256=hashlib.sha256(sample).hexdigest())
         after = image.stat()
@@ -155,8 +226,11 @@ def main(argv=None):
                for key in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns')):
             raise ValueError('read-only image changed during the test')
         result['pass'] = True
-        print(f'PASS: verified guest write ELF ({elf_bytes} bytes, SHA-256 {elf_sha256}), '
-              'ran it in user mode, and shut down')
+        if args.two_cases:
+            print('PASS: RV write and getpid exited 0 in order, then QEMU shut down')
+        else:
+            print(f'PASS: verified guest write ELF ({elf_bytes} bytes, SHA-256 {elf_sha256}), '
+                  'ran it in user mode, and shut down')
         return 0
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         result['error'] = str(error)

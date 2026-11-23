@@ -7,6 +7,7 @@ RV_KERNEL ?= kernel-rv
 LA_TARGET_DIR ?= $(TARGET_DIR)/la
 LA_KERNEL ?= kernel-la
 FIRSTCASE_KERNEL := $(CURDIR)/build/kernels/disk-firstcase.elf
+RV_BATCH_KERNEL := $(CURDIR)/build/kernels/rv-two-cases.elf
 DISK_KERNEL := $(CURDIR)/build/kernels/disk-readonly.elf
 # Inherited flags must not replace the checked-in per-package linker scripts.
 CARGO := env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS -u CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS cargo
@@ -22,7 +23,7 @@ CH5_ENV = CH5_INIT_APP="$(CH5_INIT_APP)" CH5_APP_DIR="$(TARGET_DIR)/$(TARGET)/re
 .PHONY: all apps build build-la run run-la smoke smoke-la smoke-la-platform smoke-ch5-tests smoke-b smoke-firstcase smoke-disk check test test-elf fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
 # These workflows replace the RV image or change its user profile. Keep mixed
 # goals sequential within one invocation; plain make -j all remains parallel.
-ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase smoke-disk validate demo,$(MAKECMDGOALS)),)
+ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase smoke-disk smoke-rv-two-cases smoke-week2 validate demo,$(MAKECMDGOALS)),)
 .NOTPARALLEL:
 endif
 all: build build-la
@@ -77,6 +78,17 @@ smoke-disk:
 	$(MAKE) build FEATURES=disk-readonly CH5_INIT_APP=forkexec \
 		RV_TARGET_DIR="$(TARGET_DIR)/disk-readonly" RV_KERNEL="$(DISK_KERNEL)"
 	KERNEL="$(DISK_KERNEL)" python3 scripts/disk_smoke.py --image "$(SD_IMAGE)" --output "$(or $(DISK_OUTPUT),build/disk-readonly)" --timeout $(TIMEOUT)
+.PHONY: build-rv-two-cases smoke-rv-two-cases build-disk-kernels smoke-week2
+build-rv-two-cases:
+	$(MAKE) build FEATURES=disk-two-cases CH5_INIT_APP=forkexec \
+		RV_TARGET_DIR="$(TARGET_DIR)/disk-two-cases" RV_KERNEL="$(RV_BATCH_KERNEL)"
+smoke-rv-two-cases: build-rv-two-cases
+	KERNEL="$(RV_BATCH_KERNEL)" python3 scripts/firstcase.py --two-cases --image "$(SD_IMAGE)" --timeout $(TIMEOUT)
+build-disk-kernels: build-rv-two-cases build-la-two-cases
+	mkdir -p build/disk-kernels
+	cp "$(RV_BATCH_KERNEL)" build/disk-kernels/kernel-rv
+	cp "$(TARGET_DIR)/la-two-cases/$(LA_TARGET)/release/nailong-kernel" build/disk-kernels/kernel-la
+smoke-week2: smoke-disk smoke-rv-two-cases smoke-la-platform smoke-la-two-cases smoke smoke-la
 test-elf:
 	mkdir -p build
 	rustc --edition=2024 --test kernel/src/la_user_elf.rs -o build/linux-elf-tests
