@@ -1,6 +1,6 @@
 //! Load one of the audited LoongArch disk programs into private user pages.
 //! Reuses the ch5 disk ELF validator and Linux argc/argv/auxiliary-vector builder.
-//! A single image TLB page and a separate, non-executable stack page are available.
+//! The platform backs a 16 KiB image region and a separate, non-executable stack.
 
 #[path = "../../os/src/mm/linux_elf.rs"]
 mod linux_elf;
@@ -22,6 +22,7 @@ pub fn prepare(
     path: &str,
     image: &mut [u8],
     stack: &mut [u8],
+    page_size: usize,
 ) -> Result<UserStart, &'static str> {
     if image.len() != USER_REGION_BYTES || stack.len() != USER_REGION_BYTES {
         return Err("wrong size for LoongArch user memory");
@@ -42,7 +43,7 @@ pub fn prepare(
     layout.entry += IMAGE_BASE;
     layout.phdr += IMAGE_BASE;
     layout.stack_bottom = STACK_BASE;
-    let initial = layout.initial_stack(path, stack.len())?;
+    let initial = layout.initial_stack(path, stack.len(), page_size)?;
 
     image.fill(0);
     image[..load.filesz].copy_from_slice(&elf[load.offset..load.offset + load.filesz]);
@@ -74,7 +75,7 @@ mod tests {
         let elf = pie_fixture_for(ElfAbi::LoongArch64);
         let mut image = [0xaa; USER_REGION_BYTES];
         let mut stack = [0xaa; USER_REGION_BYTES];
-        let start = prepare(&elf, "/musl/basic/write", &mut image, &mut stack).unwrap();
+        let start = prepare(&elf, "/musl/basic/write", &mut image, &mut stack, 4096).unwrap();
         assert_eq!(start.entry, IMAGE_BASE + 0x100);
         assert_eq!(&image[..elf.len()], &elf[..]);
         assert!(image[elf.len()..].iter().all(|&b| b == 0));
@@ -94,7 +95,7 @@ mod tests {
         let end = pairs.iter().position(|item| *item == [0, 0]).unwrap();
         let auxv = &pairs[..end];
         assert!(auxv.contains(&[3, IMAGE_BASE + 64])); // AT_PHDR
-        assert!(auxv.contains(&[6, 16384])); // AT_PAGESZ
+        assert!(auxv.contains(&[6, 4096])); // AT_PAGESZ comes from translation, not p_align.
         assert!(auxv.contains(&[9, start.entry])); // AT_ENTRY
     }
 
@@ -103,11 +104,11 @@ mod tests {
         let elf = pie_fixture_for(ElfAbi::LoongArch64);
         let mut image = [0; USER_REGION_BYTES];
         let mut stack = [0; USER_REGION_BYTES];
-        prepare(&elf, "/musl/basic/write", &mut image, &mut stack).unwrap();
+        prepare(&elf, "/musl/basic/write", &mut image, &mut stack, 4096).unwrap();
         image[USER_REGION_BYTES - 1] = 0x42;
         stack[0] = 0x42;
 
-        let start = prepare(&elf, "/musl/basic/getpid", &mut image, &mut stack).unwrap();
+        let start = prepare(&elf, "/musl/basic/getpid", &mut image, &mut stack, 4096).unwrap();
         assert_eq!(image[USER_REGION_BYTES - 1], 0);
         assert_eq!(stack[0], 0);
         let argv0_slot = start.sp - STACK_BASE + 8;
@@ -124,7 +125,7 @@ mod tests {
             elf[512..520].copy_from_slice(&1u64.to_le_bytes()); // DT_NEEDED
             elf
         }] {
-            assert!(prepare(&input, "/musl/basic/write", &mut image, &mut stack).is_err());
+            assert!(prepare(&input, "/musl/basic/write", &mut image, &mut stack, 4096).is_err());
             assert!(image.iter().all(|&b| b == 0xaa));
             assert!(stack.iter().all(|&b| b == 0xcc));
         }

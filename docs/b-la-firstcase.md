@@ -12,8 +12,8 @@ make smoke-la-firstcase LA_IMAGE="$HOME/images/pre-20250615/sdcard-la.img"
 
 1. `kernel/src/la_disk.rs` 通过 QEMU 的 VirtIO PCI 块设备读扇区，复用 C 的 `os/src/disk/ext4.rs` 按路径找到 `/musl/basic/write`。`kernel/src/la_firstcase.rs` 对内核实际收到的 60,224 字节计算 SHA-256，并将同一个缓冲区交给装载器。
 2. `kernel/src/la_user_elf.rs` 复用 ch5 工程的 ELF 校验和 Linux 初始栈构造。首题是自包含的 PIE，只有一个装载段，文件内偏移为 0。把该段的 10,240 字节复制到用户虚拟基址 `0x10000` 后，程序自身的第一条指令位于 `0x11000`。独立的用户栈含 `argc=1`、程序路径、环境结束标记和辅助向量。
-3. `kernel/src/la_user_cpu.S` 设置用户映射、栈和异常返回地址，用 `ertn` 进入 PLV3。执行 `syscall` 时，CPU 进入内核并把先前特权级存入 `PRMD.PPLV`。汇编切换到内核栈，把这一值、异常原因和寄存器参数交给 Rust。
-4. `kernel/src/la_user_cpu.rs` 从 `a7` 取得系统调用号。对 `write`（64），它检查文件描述符和用户缓冲区，将用户提供的字节写入串口，返回实际写出的长度。对 `exit` 或 `exit_group`（93、94），它取出程序传入的退出码，恢复内核栈并返回给运行循环。循环记录退出码，运行完选定的程序后请求关机。验收脚本分别检查用户程序退出码、串口文本和 QEMU 进程的结束状态。
+3. `kernel/src/la_user_cpu.rs` 建立 4 KiB 用户映射。初始栈的 `AT_PAGESZ` 与运行页大小一致，镜像装载仍遵守 ELF 段对齐。`kernel/src/la/trap.S` 用 `ertn` 进入 PLV3，并在异常入口保存寄存器、异常原因和 `PRMD.PPLV`，返回到 Rust。
+4. Rust 从 `a7` 取得系统调用号。对 `write`（64），它检查文件描述符和用户缓冲区，将用户提供的字节写入串口，返回实际写出的长度。对 `exit` 或 `exit_group`（93、94），它把退出码交给运行循环。循环记录退出码，运行完选定的程序后请求关机。验收脚本分别检查用户程序退出码、串口文本和 QEMU 进程的结束状态。
 
 目标程序的固定摘要为 `2c8f2f4ec7c5e0d8a9889001d738d8dc745ee11e778f3b9844e3779c2c7cd846`。验收依次要求读到匹配的 ELF、系统调用来自 PLV3、用户打印首题开始行、问候语和结束行，再由 PLV3 调用退出并给出 0。默认无盘 `make smoke-la` 和磁盘首题各自构建并运行独立的内核文件。
 

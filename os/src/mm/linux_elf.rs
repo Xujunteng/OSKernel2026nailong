@@ -17,7 +17,7 @@ impl ElfAbi {
         }
     }
 
-    fn page_size(self) -> usize {
+    fn load_alignment(self) -> usize {
         match self {
             Self::Riscv64 => 4096,
             Self::LoongArch64 => 16384,
@@ -72,10 +72,13 @@ pub(crate) struct InitialStack {
 }
 
 impl Image {
+    /// The auxiliary vector describes the kernel's runtime page size.
+    /// ELF segment alignment is checked separately during parsing.
     pub(crate) fn initial_stack(
         &self,
         argv0: &str,
         size: usize,
+        runtime_page_size: usize,
     ) -> Result<InitialStack, &'static str> {
         if argv0.is_empty() || argv0.len() > 255 || argv0.as_bytes().contains(&0) || size < 1024 {
             return Err("invalid first-case argv or stack size");
@@ -99,7 +102,7 @@ impl Image {
         }
         let aux = [
             6,
-            self.abi.page_size(),
+            runtime_page_size,
             7,
             0,
             9,
@@ -172,7 +175,7 @@ pub(crate) fn parse_for(
     if abi != expected || !matches!(kind, 2 | 3) || u32_at(input, 20)? != 1 {
         return Err("invalid ELF machine, type or version");
     }
-    let page = abi.page_size();
+    let page = abi.load_alignment();
     let mut interpreter = None;
     let mut dynamic = None;
     if u16_at(input, 52)? != 64 || u16_at(input, 54)? != 56 {
@@ -612,7 +615,9 @@ pub(crate) mod tests {
     #[test]
     fn stack_has_argc_argv_and_terminators() {
         let image = parse(&fixture()).unwrap();
-        let stack = image.initial_stack("/musl/basic/write", 8192).unwrap();
+        let stack = image
+            .initial_stack("/musl/basic/write", 8192, 4096)
+            .unwrap();
         assert_eq!(stack.sp % 16, 0);
         assert_eq!(&stack.words[..4], &[1, stack.arg_address, 0, 0]);
         assert_eq!(&stack.words[stack.count - 2..stack.count], &[0, 0]);
@@ -626,10 +631,10 @@ pub(crate) mod tests {
     fn bad_initial_args_are_rejected() {
         let image = parse(&fixture()).unwrap();
         for arg in ["", "a\0b"] {
-            assert!(image.initial_stack(arg, 8192).is_err());
+            assert!(image.initial_stack(arg, 8192, 4096).is_err());
         }
-        assert!(image.initial_stack("write", 0).is_err());
-        assert!(image.initial_stack("write", usize::MAX).is_err());
+        assert!(image.initial_stack("write", 0, 4096).is_err());
+        assert!(image.initial_stack("write", usize::MAX, 4096).is_err());
     }
     #[test]
     fn static_exec_is_valid() {
@@ -670,7 +675,7 @@ pub(crate) mod tests {
         put64(
             &mut v,
             104,
-            (MAX_MAPPED + ElfAbi::Riscv64.page_size()) as u64,
+            (MAX_MAPPED + ElfAbi::Riscv64.load_alignment()) as u64,
         );
         assert!(parse(&v).is_err());
     }
