@@ -1,0 +1,7 @@
+{
+  "release": "pre-20250615",
+  "image": "sdcard-rv.img",
+  "path": "/musl/basic/getpid",
+  "bytes": 57024,
+  "sha256": "1ccbca7716ca6f636c2515acded448b565c73897021a11eb55089ce98e928c38"
+}

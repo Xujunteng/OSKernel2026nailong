@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -28,21 +29,26 @@ class DiskBuildTests(unittest.TestCase):
         disk_target = default_target / 'disk-readonly'
         disk_kernel = ROOT / 'build/kernels/disk-readonly.elf'
         cargo_elf = Path('riscv64gc-unknown-none-elf/release/os')
-        lines = proc.stdout.splitlines()
-        builds = [line for line in lines if line.startswith('cd os &&')]
+        lines = proc.stdout.replace('\\\n', ' ').splitlines()
+        builds = [line for line in lines if 'cd os &&' in line and 'cargo build' in line]
         self.assertEqual(len(builds), 2, proc.stdout)
-        self.assertIn(f'--target-dir "{default_target}"', builds[0])
+        for build, target in zip(builds, (default_target, disk_target), strict=True):
+            self.assertIn(f'realpath -ms -- "{target}"', build)
+            self.assertIn('--target-dir "$rv_target_dir"', build)
         self.assertNotIn('--features disk-readonly', builds[0])
-        self.assertIn(f'--target-dir "{disk_target}"', builds[1])
         self.assertIn('--features disk-readonly', builds[1])
         self.assertEqual([line for line in lines if line.startswith('cp ')], [
             f'cp "{default_target / cargo_elf}" "kernel-rv"',
             f'cp "{disk_target / cargo_elf}" "{disk_kernel}"',
         ])
-        boots = [line for line in lines if line.startswith('KERNEL=')]
+        boots = [shlex.split(line) for line in lines if line.startswith('KERNEL=')]
         self.assertEqual(len(boots), 2, proc.stdout)
-        self.assertTrue(boots[0].startswith(f'KERNEL="{disk_kernel}" python3 scripts/disk_smoke.py '), boots[0])
-        self.assertTrue(boots[1].startswith(f'KERNEL="{ROOT / "kernel-rv"}" python3 scripts/smoke.py '), boots[1])
+        for boot, kernel, script in zip(
+            boots, (disk_kernel, ROOT / 'kernel-rv'),
+            ('scripts/disk_smoke.py', 'scripts/smoke.py'), strict=True,
+        ):
+            self.assertEqual((ROOT / boot[0].removeprefix('KERNEL=')).resolve(), kernel)
+            self.assertEqual(boot[1:3], ['python3', script])
 
 
 class DiskExportTests(unittest.TestCase):

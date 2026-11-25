@@ -7,12 +7,14 @@ RV_KERNEL ?= kernel-rv
 LA_TARGET_DIR ?= $(TARGET_DIR)/la
 LA_KERNEL ?= kernel-la
 FIRSTCASE_KERNEL := $(CURDIR)/build/kernels/disk-firstcase.elf
+RV_BATCH_KERNEL := $(CURDIR)/build/kernels/rv-two-cases.elf
 DISK_KERNEL := $(CURDIR)/build/kernels/disk-readonly.elf
 # Inherited flags must not replace the checked-in per-package linker scripts.
 CARGO := env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS -u CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS cargo
 CH5_INIT_APP := forkexec
 SMOKE_PROFILE := ch5-forkexec
 FEATURES ?=
+NAILONG_BUILD_PROFILE ?= development
 TIMEOUT ?= 15
 LOG ?= build/boot.log
 LA_LOG ?= build/boot-la.log
@@ -22,17 +24,26 @@ CH5_ENV = CH5_INIT_APP="$(CH5_INIT_APP)" CH5_APP_DIR="$(TARGET_DIR)/$(TARGET)/re
 .PHONY: all apps build build-la run run-la smoke smoke-la smoke-la-platform smoke-ch5-tests smoke-b smoke-firstcase smoke-disk check test test-elf fmt lint lint-la validate demo debug debug-la gdb gdb-la env clean
 # These workflows replace the RV image or change its user profile. Keep mixed
 # goals sequential within one invocation; plain make -j all remains parallel.
-ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase smoke-disk validate demo,$(MAKECMDGOALS)),)
+ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase smoke-disk smoke-rv-two-cases smoke-disk-kernels smoke-week2 validate demo,$(MAKECMDGOALS))$(filter historical-disk,$(NAILONG_BUILD_PROFILE)),)
 .NOTPARALLEL:
 endif
+
+ifeq ($(NAILONG_BUILD_PROFILE),historical-disk)
+all: build-disk-kernels
+	cp build/disk-kernels/kernel-rv build/disk-kernels/kernel-la .
+else ifeq ($(NAILONG_BUILD_PROFILE),development)
 all: build build-la
+else
+$(error NAILONG_BUILD_PROFILE must be development or historical-disk)
+endif
 
 apps:
 	cd user && $(CARGO) build --target $(TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline
 
 build: apps
-	cd os && $(CH5_ENV) $(CARGO) build --target $(TARGET) --target-dir "$(abspath $(RV_TARGET_DIR))" --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
-	mkdir -p "$(dir $(RV_KERNEL))"
+	rv_target_dir=$$(realpath -ms -- "$(RV_TARGET_DIR)") && cd os && \
+		$(CH5_ENV) $(CARGO) build --target $(TARGET) --target-dir "$$rv_target_dir" --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
+	mkdir -p "$$(dirname -- "$(RV_KERNEL)")"
 	cp "$(RV_TARGET_DIR)/$(TARGET)/release/os" "$(RV_KERNEL)"
 
 # Default LA boot image. Keep the disk-firstcase variant in its own target directory.
@@ -50,11 +61,11 @@ smoke-la-firstcase smoke-la-two-cases: smoke-la-%: build-la-%
 	KERNEL_LA="$(TARGET_DIR)/la-$*/$(LA_TARGET)/release/nailong-kernel" python3 scripts/la_firstcase.py --image "$(LA_IMAGE)" --timeout $(TIMEOUT) $(if $(filter two-cases,$*),--two-cases)
 
 run: build
-	KERNEL="$${KERNEL:-$(abspath $(RV_KERNEL))}" sh scripts/qemu.sh
+	KERNEL="$${KERNEL:-$(RV_KERNEL)}" sh scripts/qemu.sh
 run-la: build-la
 	KERNEL_LA="$${KERNEL_LA:-$(LA_KERNEL)}" sh scripts/qemu-la.sh
 smoke: build
-	KERNEL="$(abspath $(RV_KERNEL))" python3 scripts/smoke.py --arch riscv64 --profile $(SMOKE_PROFILE) --timeout $(TIMEOUT) --log $(LOG) -- sh scripts/qemu.sh
+	KERNEL="$(RV_KERNEL)" python3 scripts/smoke.py --arch riscv64 --profile $(SMOKE_PROFILE) --timeout $(TIMEOUT) --log "$(LOG)" -- sh scripts/qemu.sh
 smoke-la: build-la
 	KERNEL_LA="$(LA_KERNEL)" python3 scripts/smoke.py --arch loongarch64 --timeout $(TIMEOUT) --log "$(LA_LOG)" -- sh scripts/qemu-la.sh
 smoke-la-platform:
@@ -77,6 +88,20 @@ smoke-disk:
 	$(MAKE) build FEATURES=disk-readonly CH5_INIT_APP=forkexec \
 		RV_TARGET_DIR="$(TARGET_DIR)/disk-readonly" RV_KERNEL="$(DISK_KERNEL)"
 	KERNEL="$(DISK_KERNEL)" python3 scripts/disk_smoke.py --image "$(SD_IMAGE)" --output "$(or $(DISK_OUTPUT),build/disk-readonly)" --timeout $(TIMEOUT)
+.PHONY: build-rv-two-cases smoke-rv-two-cases build-disk-kernels smoke-disk-kernels smoke-week2
+build-rv-two-cases:
+	$(MAKE) build FEATURES=disk-two-cases CH5_INIT_APP=forkexec \
+		RV_TARGET_DIR="$(TARGET_DIR)/disk-two-cases" RV_KERNEL="$(RV_BATCH_KERNEL)"
+smoke-rv-two-cases: build-rv-two-cases
+	KERNEL="$(RV_BATCH_KERNEL)" python3 scripts/firstcase.py --two-cases --image "$(SD_IMAGE)" --timeout $(TIMEOUT)
+build-disk-kernels: build-rv-two-cases build-la-two-cases
+	mkdir -p build/disk-kernels
+	cp "$(RV_BATCH_KERNEL)" build/disk-kernels/kernel-rv
+	cp "$(TARGET_DIR)/la-two-cases/$(LA_TARGET)/release/nailong-kernel" build/disk-kernels/kernel-la
+smoke-disk-kernels: build-disk-kernels
+	KERNEL=build/disk-kernels/kernel-rv python3 scripts/firstcase.py --two-cases --image "$(SD_IMAGE)" --timeout $(TIMEOUT)
+	KERNEL_LA=build/disk-kernels/kernel-la python3 scripts/la_firstcase.py --two-cases --image "$(LA_IMAGE)" --timeout $(TIMEOUT)
+smoke-week2: smoke-disk smoke-disk-kernels smoke-la-platform smoke smoke-la
 test-elf:
 	mkdir -p build
 	rustc --edition=2024 --test kernel/src/la_user_elf.rs -o build/linux-elf-tests
@@ -99,7 +124,7 @@ validate:
 demo:
 	python3 scripts/record_demo.py
 debug: build
-	KERNEL="$${KERNEL:-$(abspath $(RV_KERNEL))}" sh scripts/qemu.sh -S -gdb tcp:127.0.0.1:1234
+	KERNEL="$${KERNEL:-$(RV_KERNEL)}" sh scripts/qemu.sh -S -gdb tcp:127.0.0.1:1234
 debug-la: build-la
 	KERNEL_LA="$${KERNEL_LA:-$(LA_KERNEL)}" sh scripts/qemu-la.sh -S -gdb tcp:127.0.0.1:1235
 gdb:

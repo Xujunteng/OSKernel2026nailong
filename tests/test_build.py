@@ -55,6 +55,53 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual(int.from_bytes(data[18:20], "little"), machine)
                 self.assertEqual(int.from_bytes(data[24:32], "little"), entry)
 
+    def test_historical_disk_build_profile_publishes_the_judge_root_elfs(self):
+        with tempfile.TemporaryDirectory(prefix="nailong-historical-profile-") as directory:
+            root = Path(directory)
+            copy_build_tree(root)
+            # Isolate this standalone judge build from validation's Make overrides.
+            env = {**os.environ, "NAILONG_BUILD_PROFILE": "historical-disk"}
+            env.pop("MAKEFLAGS", None)
+            env.pop("MFLAGS", None)
+            result = subprocess.run(["make", "-j2", "all"], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            published = {}
+            for name, machine in (("kernel-rv", 243), ("kernel-la", 258)):
+                exported = root / "build/disk-kernels" / name
+                self.assertTrue(exported.is_file(), result.stdout + result.stderr)
+                published[name] = (root / name).read_bytes()
+                self.assertEqual(published[name], exported.read_bytes())
+                self.assertEqual(int.from_bytes(published[name][18:20], "little"), machine)
+
+            result = subprocess.run(["make", "-j2", "all", "NAILONG_BUILD_PROFILE=development"],
+                                    cwd=root, env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for name, historical in published.items():
+                self.assertNotEqual((root / name).read_bytes(), historical)
+
+    @unittest.skipUnless(Path(qemu_tool("riscv64")).is_file(), "real RV QEMU required")
+    def test_rv_custom_paths_with_spaces_boot_the_published_kernel(self):
+        with tempfile.TemporaryDirectory(prefix="nailong-rv-path-") as directory:
+            root = Path(directory)
+            copy_build_tree(root)
+            cargo_dir = Path("target/cargo with space")
+            kernel = Path("build/elf with space/kernel-rv")
+            log = kernel.with_name("serial output.log")
+            for cargo_path in (cargo_dir, root / cargo_dir):
+                with self.subTest(cargo_path=cargo_path):
+                    result = subprocess.run(
+                        ["make", "smoke", f"RV_TARGET_DIR={cargo_path}",
+                         f"RV_KERNEL={kernel}", f"LOG={log}"],
+                        cwd=root, env=qemu_environment(), capture_output=True,
+                        text=True, timeout=120,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((root / kernel).read_bytes(),
+                                     (root / cargo_dir / "riscv64gc-unknown-none-elf/release/os").read_bytes())
+                    self.assertIn("Hello world from user mode program!", (root / log).read_text())
+                    self.assertFalse((root / "kernel-rv").exists())
+
     def test_changed_user_elf_is_reembedded_in_kernel(self):
         with tempfile.TemporaryDirectory(prefix="nailong-user-rebuild-") as directory:
             root = Path(directory)

@@ -39,6 +39,8 @@ SBI/ISA事实依据[RISC-V SBI规范](https://github.com/riscv-non-isa/riscv-sbi
 
 RV 教学回归仍核对原来的 PID 和输出。把 `forkexec` 父子并发时的行和 `hello_world` 问候行各通过一次 `write` 提交，避免任务切换将 PID 和正文分开。
 
+第二周双题集成沿用本队 B 的 ELF 校验、系统调用与串行运行策略，以及 C 的只读块设备和 EXT4。RV 的引导批次复用 rCore ch5 进程与调度接口，LA 的磁盘执行复用 A 的共享 trap、分页和 BAR/DMA。两架构的 ELF 均从固定历史原盘读取，镜像和样本的摘要见 `tools/*fixture.json`。
+
 ## 工程与工具
 
 团队新增Make/Python/测试/文档采用GPL-3.0-only；AGENTS与project-contract记录用户选择和分工。QEMU/OpenSBI/GDB来自Ubuntu官方包，只用于环境，不把其二进制入Git。Docker使用Canonical官方Ubuntu镜像摘要；视频只回放实际捕获输出，字体/FFmpeg/Pillow不打包。私人对话全文、构建缓存、ELF、镜像、日志和视频均不入Git。
@@ -50,3 +52,5 @@ RV 教学回归仍核对原来的 PID 和输出。把 `forkexec` 父子并发时
 - os/src/disk/mod.rs与board映射为ch5桥接；memory_set/task/main增加可选磁盘首题入口和检查。默认教学路径不替换，LA无用户态移植。
 - scripts/firstcase.py的串口hex解码改自同一C提交scripts/disk_smoke.py；先核原盘SHA，再验证guest实际读取字节与执行过程。
 - 历史官方镜像仅作为本地输入，原始ELF未修改且不提交二进制；地址/哈希见tools/firstcase-fixture.json。自建栈探针源码在tests/fixtures/firstcase_stack.rs，明确不是官方程序或成绩。
+
+2026-11-23，按公开评测脚本的挂盘参数适配 RV legacy MMIO 与 LA PCI 传输。驱动在设备提供 `VIRTIO_BLK_F_RO` 时才协商此特性，只暴露原有读取接口并只提交 `VIRTIO_BLK_T_IN`。启动参数依据 oscomp/autotest-for-oskernel 固定提交 `d1bb3a3c`，未导入评测器实现。试验使用从 Ubuntu 软件包提取的 iPXE ROM，仓库不分发固件。 [公开脚本](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339)

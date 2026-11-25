@@ -135,7 +135,7 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
         println!("[disk] sample read failed: {:?}", error);
         sbi::shutdown(true);
     }
-    #[cfg(feature = "disk-firstcase")]
+    #[cfg(all(feature = "disk-firstcase", not(feature = "disk-two-cases")))]
     {
         const PATH: &str = "/musl/basic/write";
         // Bounded input buffer is freed before entering the first user process.
@@ -165,6 +165,8 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
         drop(bytes);
         println!("#### OS COMP TEST GROUP START basic-musl ####");
     }
+    #[cfg(feature = "disk-two-cases")]
+    task::disk_batch::start();
     #[cfg(not(feature = "disk-firstcase"))]
     task::add_initproc();
     println!("after initproc!");

@@ -88,6 +88,7 @@ class EvidenceTests(unittest.TestCase):
             before = module.source_identity(root)["sha256"]
             (root / "build").mkdir()
             (root / "build/log").write_text("generated")
+            (root / "sdcard-rv.img").write_bytes(b"downloaded disk")
             self.assertEqual(before, module.source_identity(root)["sha256"])
             (root / ".git").write_text("gitdir: /some/managed/worktree")
             with patch.object(module.subprocess, "check_output", side_effect=["fixture\n", b""]):

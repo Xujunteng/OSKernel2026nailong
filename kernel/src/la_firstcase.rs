@@ -41,6 +41,8 @@ pub fn run() -> ! {
     // copies in separate user pages, and never sees this reusable buffer.
     let buffer = unsafe { &mut *addr_of_mut!(DISK_ELF) };
     let mut statuses = [0; CASES.len()];
+    #[cfg(feature = "la-two-cases")]
+    crate::println!("#### OS COMP TEST GROUP START basic-musl ####");
     for (index, case) in CASES.iter().enumerate() {
         let (_, size) = fs
             .read_file(case.path, buffer)
@@ -73,6 +75,9 @@ pub fn run() -> ! {
         );
     }
     #[cfg(feature = "la-two-cases")]
-    crate::println!("[la-batch] shutdown after {} cases", statuses.len());
+    {
+        crate::println!("#### OS COMP TEST GROUP END basic-musl ####");
+        crate::println!("[la-batch] shutdown after {} cases", statuses.len());
+    }
     platform::shutdown(statuses.iter().any(|&code| code != 0))
 }

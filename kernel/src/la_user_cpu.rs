@@ -64,17 +64,22 @@ pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
         space
     };
     let mut context = Context::new(user.entry, user.sp);
+    let mut getpid_from_plv = None;
     let code = loop {
         // SAFETY: this hart exclusively owns the context and address space,
         // and the platform was initialized before dispatching disk programs.
         let event = unsafe { trap::resume(&space, &mut context) };
-        let outcome = la_user_dispatch(&context, &event);
+        let outcome = la_user_dispatch(&context, &event, &mut getpid_from_plv);
         if outcome.exited {
             break outcome.value as i32;
         }
         context.pc += 4;
         context.regs[4] = outcome.value as usize;
     };
+    // Keep kernel diagnostics outside the guest's test output frame.
+    if let Some(plv) = getpid_from_plv {
+        crate::println!("[la-firstcase] syscall=getpid from_plv={} pid={}", plv, pid);
+    }
     ACTIVE_PID.store(0, Ordering::Release);
     code
 }
@@ -115,7 +120,11 @@ struct TrapResult {
     exited: bool,
 }
 
-fn la_user_dispatch(context: &Context, trap: &Trap) -> TrapResult {
+fn la_user_dispatch(
+    context: &Context,
+    trap: &Trap,
+    getpid_from_plv: &mut Option<usize>,
+) -> TrapResult {
     let (plv, cause, badv) = (trap.plv, trap.code, trap.badv);
     let pc = context.pc;
     // PRMD.PPLV and ESTAT.Ecode are provided by the CPU on exception entry.
@@ -138,9 +147,8 @@ fn la_user_dispatch(context: &Context, trap: &Trap) -> TrapResult {
             };
         }
         172 => {
-            let pid = ACTIVE_PID.load(Ordering::Acquire);
-            crate::println!("[la-firstcase] syscall=getpid from_plv={} pid={}", plv, pid);
-            pid as isize
+            *getpid_from_plv = Some(plv);
+            ACTIVE_PID.load(Ordering::Acquire) as isize
         }
         _ => -38, // ENOSYS
     };

@@ -43,9 +43,13 @@ pid 1: got child info:: pid 2, exit code: 0
 | 命令 | 行为 |
 |---|---|
 | `make` / `make all` | 生成RV ch5的kernel-rv和LA启动探路的kernel-la，均为正确架构ELF |
+| `NAILONG_BUILD_PROFILE=historical-disk make all` | 在仓库根目录生成两架构历史盘双题 ELF，供公开脚本接口演练 |
 | `make apps` | 构建全部原版ch5教学用户ELF到target，源码不被生成文件覆盖 |
 | `make build` / `make build-la` | 分别构建RV ch5 / LA探路，保留单架构入口 |
 | `make smoke-la-platform` | 用独立 LA ELF 实测 PLV3 陷入、返回及无盘关机。附 `LA_IMAGE=/path/sdcard-la.img` 时再检查只读 VirtIO PCI 接盘 |
+| `make smoke-week2 SD_IMAGE=… LA_IMAGE=… TIMEOUT=30` | 只读挂载固定历史镜像，验收 RV 读盘和两架构盘内双题、退出码与关机 |
+| `make build-disk-kernels` | 在 `build/disk-kernels/` 构建 RV、LA 双题内核 ELF |
+| `make smoke-disk-kernels SD_IMAGE=… LA_IMAGE=… TIMEOUT=30` | 直接启动 `build/disk-kernels/` 中的两个交付 ELF，验收盘内双题和关机 |
 | `make run` / `make run-la` | 默认RV自动forkexec后关机；LA自检关机 |
 | `make smoke` / `make smoke-la` | 真实运行、15秒超时、架构/顺序/PANIC/退出码核对；RV还要求用户执行/等待/退出 |
 | `make smoke-b` | B的两次write、串行子进程和退出码0/7回归 |
@@ -64,6 +68,8 @@ pid 1: got child info:: pid 2, exit code: 0
 可组合运行 `make build smoke-ch5-tests smoke`，最后的 `smoke` 会使用默认 RV 内核。其他专用 RV 验收目标可通过 `RV_TARGET_DIR` 和 `RV_KERNEL` 分开指定 Cargo 输出和内核 ELF，并把同一 ELF 路径传给启动器。完整演示与故障矩阵会写根目录产物，独立运行这些流程时请使用各自的 worktree。
 
 可覆盖QEMU、QEMU_LA、SBI、TIMEOUT、LOG、LA_LOG。RUSTFLAGS及编码版本在Make内清空以保护版本化链接配置；目标和输出目录显式固定。直接cargo构建RV时请从根Make进入，否则缺少应用ELF/入口选择会明确失败。LA 的构建目录、PCI、映射和 trap 接口见[平台交接说明](docs/a-la-platform.md)。
+
+双架构盘内运行的设计、复跑和演示见[第二周联测与交付](docs/week2-delivery.md)。
 
 ## 工程和协作
 

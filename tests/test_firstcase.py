@@ -46,6 +46,10 @@ class FirstcaseTests(unittest.TestCase):
             image.write_bytes(b'test disk image')
             kernel = work / 'kernel.elf'
             kernel.write_bytes(b'test kernel')
+            source = work / 'export'
+            (source / 'tools').mkdir(parents=True)
+            fixture = 'tools/firstcase-fixture.json'
+            (source / fixture).write_bytes((firstcase.ROOT / fixture).read_bytes())
             out = work / 'results'
             out.mkdir()
             notes = out / 'notes.txt'
@@ -54,12 +58,16 @@ class FirstcaseTests(unittest.TestCase):
             with (
                 patch.object(firstcase, 'IMAGE_SHA256', hashlib.sha256(image.read_bytes()).hexdigest()),
                 patch.dict(os.environ, KERNEL=str(kernel)),
-                patch.object(firstcase.subprocess, 'check_output', side_effect=['test-revision', '']),
+                patch.object(firstcase, 'ROOT', source),
                 patch.object(firstcase, 'run_boot', side_effect=boot_fixture) as boot,
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
             ):
                 self.assertEqual(firstcase.main(args), 0)
-                self.assertTrue(json.loads((out / 'result.json').read_text())['pass'])
+                report = json.loads((out / 'result.json').read_text())
+                self.assertTrue(report['pass'])
+                self.assertIsNone(report['source_revision'])
+                self.assertIsNone(report['source_dirty'])
+                self.assertRegex(report['source_sha256'], r'^[0-9a-f]{64}$')
                 self.assertEqual((out / 'serial.log').read_bytes(), GOOD)
                 self.assertEqual((out / 'kernel-basic_testcode.sh').read_bytes(), SAMPLE)
 

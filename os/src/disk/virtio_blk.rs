@@ -19,7 +19,6 @@ pub enum Error {
     NotFound,
     AlreadyInitialized,
     UnsupportedVersion,
-    DiskNotReadOnly,
     BadQueue,
     OutOfRange,
     Timeout,
@@ -131,13 +130,11 @@ impl BlockDevice {
         disk.set_reg(0x70, 1); // ACKNOWLEDGE
         disk.set_reg(0x70, 3); // DRIVER
         disk.set_reg(0x14, 0);
-        let offered = disk.reg(0x10);
-        if offered & READ_ONLY == 0 {
-            disk.set_reg(0x70, 0x83);
-            return Err(Error::DiskNotReadOnly);
-        }
+        // This transport submits only IN requests. Also accept a writable
+        // backend, while negotiating device-enforced read-only if offered.
+        let readonly = disk.reg(0x10) & READ_ONLY;
         disk.set_reg(0x24, 0);
-        disk.set_reg(0x20, READ_ONLY); // No indirect/event_idx/ring features.
+        disk.set_reg(0x20, readonly); // No indirect/event_idx/ring features.
         disk.set_reg(0x28, 4096);
         disk.set_reg(0x30, 0);
         if disk.reg(0x34) < u32::from(QUEUE_SIZE) || disk.reg(0x40) != 0 {
@@ -153,8 +150,9 @@ impl BlockDevice {
         disk.capacity = u64::from(disk.reg(0x100)) | (u64::from(disk.reg(0x104)) << 32);
         disk.set_reg(0x70, 7); // DRIVER_OK; legacy MMIO has no FEATURES_OK step.
         crate::println!(
-            "[disk] virtio-blk mmio={:#x} version=1 readonly=true sectors={}",
+            "[disk] virtio-blk mmio={:#x} version=1 readonly={} sectors={}",
             base,
+            readonly != 0,
             disk.capacity
         );
         Ok(disk)
