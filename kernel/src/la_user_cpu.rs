@@ -1,11 +1,11 @@
-//! Single-hart LoongArch firstcase user context. The kernel keeps a PLV0-only
+//! Single-hart LoongArch user context for serial disk programs. The kernel keeps a PLV0-only
 //! identity window; PLV3 has only the two mappings installed by la_enter_user.
 //! See the LoongArch Architecture Reference Manual, Vol. 1, §§5.4 and 7.5.
 use crate::la_user_elf::{self, IMAGE_BASE, STACK_BASE, USER_REGION_BYTES};
 use crate::platform;
 use core::arch::global_asm;
 use core::ptr::{addr_of, addr_of_mut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 global_asm!(include_str!("la_user_cpu.S"), options(raw));
 
@@ -18,7 +18,8 @@ const _: () = assert!(IMAGE_BASE.is_multiple_of(2 * USER_REGION_BYTES));
 const _: () = assert!(STACK_BASE.is_multiple_of(2 * USER_REGION_BYTES));
 static mut IMAGE: UserPage = UserPage([0; USER_REGION_BYTES]);
 static mut STACK: UserPage = UserPage([0; USER_REGION_BYTES]);
-static STARTED: AtomicBool = AtomicBool::new(false);
+// Zero denotes the dispatcher. A positive PID owns both user pages until its exit.
+static ACTIVE_PID: AtomicUsize = AtomicUsize::new(0);
 static WROTE: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
@@ -29,19 +30,26 @@ unsafe extern "C" {
         stack: usize,
         image_va: usize,
         stack_va: usize,
-    ) -> !;
+    ) -> i32;
 }
 
-pub fn run(elf: &[u8]) -> ! {
+pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
     assert!(
-        !STARTED.swap(true, Ordering::AcqRel),
-        "firstcase already running"
+        pid != 0 && pid <= i32::MAX as usize,
+        "invalid disk process PID"
     );
+    assert_eq!(
+        ACTIVE_PID.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire),
+        Ok(0),
+        "disk process already running"
+    );
+    WROTE.store(false, Ordering::Relaxed);
     // SAFETY: run owns these pages until the first ERTN. After that a single
     // user runs and Rust accesses them only during a synchronous system call.
     let user = unsafe {
         la_user_elf::prepare(
             elf,
+            path,
             &mut *addr_of_mut!(IMAGE.0),
             &mut *addr_of_mut!(STACK.0),
         )
@@ -54,7 +62,7 @@ pub fn run(elf: &[u8]) -> ! {
     );
     // SAFETY: low-linked kernel addresses are guest physical addresses at boot;
     // these statics each reserve one aligned page for the life of the kernel.
-    unsafe {
+    let code = unsafe {
         la_enter_user(
             user.entry,
             user.sp,
@@ -63,7 +71,9 @@ pub fn run(elf: &[u8]) -> ! {
             IMAGE_BASE,
             STACK_BASE,
         )
-    }
+    };
+    ACTIVE_PID.store(0, Ordering::Release);
+    code
 }
 
 /// PLV0 sees identity-mapped physical addresses, so it must translate a
@@ -97,6 +107,14 @@ fn sys_write(fd: usize, ptr: usize, len: usize, previous_plv: usize) -> isize {
     -14 // EFAULT
 }
 
+// Two integer ABI return registers. a0 holds the syscall result/exit status;
+// a1 selects user ERTN (0) or resumption of the saved kernel caller (1).
+#[repr(C)]
+struct TrapResult {
+    value: isize,
+    exited: usize,
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn la_user_dispatch(
     nr: usize,
@@ -107,13 +125,13 @@ extern "C" fn la_user_dispatch(
     cause: usize,
     pc: usize,
     badv: usize,
-) -> isize {
+) -> TrapResult {
     // PRMD.PPLV and ESTAT.Ecode are provided by the CPU on exception entry.
     assert!(
         plv == 3 && cause == 11,
         "user trap plv={plv} ecode={cause} pc={pc:#x} badv={badv:#x}"
     );
-    match nr {
+    let value = match nr {
         64 => sys_write(arg0, arg1, arg2, plv),
         93 | 94 => {
             let status = arg0 as i32;
@@ -122,8 +140,17 @@ extern "C" fn la_user_dispatch(
                 plv,
                 status
             );
-            platform::shutdown(status != 0)
+            return TrapResult {
+                value: status as isize,
+                exited: 1,
+            };
+        }
+        172 => {
+            let pid = ACTIVE_PID.load(Ordering::Acquire);
+            crate::println!("[la-firstcase] syscall=getpid from_plv={} pid={}", plv, pid);
+            pid as isize
         }
         _ => -38, // ENOSYS
-    }
+    };
+    TrapResult { value, exited: 0 }
 }
