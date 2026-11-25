@@ -23,11 +23,11 @@ make validate
 make smoke-week2 SD_IMAGE=/path/sdcard-rv.img LA_IMAGE=/path/sdcard-la.img TIMEOUT=30
 ```
 
-`make all` 保留默认教学与平台启动入口。双题 ELF 位于 `build/disk-kernels/kernel-rv` 和 `build/disk-kernels/kernel-la`。`make smoke-disk-kernels` 直接启动这两个交付文件，并在报告中记录实际启动 ELF 的 SHA-256。`make smoke-week2` 同时复跑 RV 扇区和文件读取、两架构双题、LA 平台探针和默认启动。团队容器可按环境说明建立。工具链预备完成后，Cargo 构建使用 vendor 与锁文件。 [容器与环境说明](environment.md)
+`make all` 保留默认教学与平台启动入口。双题 ELF 位于 `build/disk-kernels/kernel-rv` 和 `build/disk-kernels/kernel-la`。`make smoke-disk-kernels` 直接启动这两个交付文件，并在报告中记录实际启动 ELF 的 SHA-256。`make smoke-week2` 同时复跑 RV 和 LA 独立读盘、两架构双题、LA 平台探针和默认启动。LA 读盘需要宿主 `debugfs`，参见 [C 的读盘回归](c-week2-dual-disk-regression.md)。团队容器可按环境说明建立。工具链预备完成后，Cargo 构建使用 vendor 与锁文件。 [容器与环境说明](environment.md)
 
 两架构双题验收都应显示 PID 1 的 `write` 和 PID 2 的 `getpid`，各自退出 0 后再关机。RV 双题结果位于 `build/rv-two-cases/`。LA 双题命令输出该次独立目录 `build/la-two-cases-*/`。选择同一干净提交的两份报告制作本地演示。
 
-源码归档和 Docker 镜像可直接运行带盘联测。无 Git 元数据时，验收报告记录实际源码 SHA-256，提交与工作区状态留空。演示脚本需要同一干净 Git 提交的两份原生报告。
+源码归档和 Docker 镜像运行带盘联测时需要 QEMU、两张外部原盘及宿主 `debugfs`。无 Git 元数据时，验收报告记录实际源码 SHA-256，提交与工作区状态留空。演示脚本需要同一干净 Git 提交的两份原生报告。
 
 ```sh
 python3 scripts/record_demo.py --rv-run build/rv-two-cases \

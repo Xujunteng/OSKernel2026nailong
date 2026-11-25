@@ -13,6 +13,7 @@ bench = false
 
 [features]
 la-platform = []
+la-disk = []
 boot-panic = []
 boot-hang = []
 boot-fault = []

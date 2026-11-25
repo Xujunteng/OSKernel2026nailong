@@ -11,13 +11,23 @@ use core::panic::PanicInfo;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 
 #[cfg(all(
-    any(feature = "la-platform", feature = "la-firstcase"),
+    any(
+        feature = "la-platform",
+        feature = "la-firstcase",
+        all(feature = "la-disk", not(feature = "boot-hang"))
+    ),
     not(any(feature = "boot-panic", feature = "boot-fault"))
 ))]
 mod la;
 
 mod console;
-#[cfg(feature = "la-firstcase")]
+#[cfg(any(
+    feature = "la-firstcase",
+    all(
+        feature = "la-disk",
+        not(any(feature = "boot-panic", feature = "boot-fault", feature = "boot-hang"))
+    )
+))]
 mod la_disk;
 #[cfg(feature = "la-firstcase")]
 mod la_firstcase;
@@ -89,7 +99,11 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
 
     #[cfg(not(any(feature = "boot-panic", feature = "boot-fault")))]
     {
-        #[cfg(any(feature = "la-platform", feature = "la-firstcase"))]
+        #[cfg(any(
+            feature = "la-platform",
+            feature = "la-firstcase",
+            all(feature = "la-disk", not(feature = "boot-hang"))
+        ))]
         la::init();
         #[cfg(all(feature = "la-platform", not(feature = "la-firstcase")))]
         la::verify();
@@ -103,6 +117,11 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
         }
         #[cfg(all(not(feature = "boot-hang"), feature = "la-firstcase"))]
         la_firstcase::run();
+        #[cfg(all(
+            feature = "la-disk",
+            not(any(feature = "boot-hang", feature = "la-firstcase"))
+        ))]
+        la_disk::verify();
         #[cfg(not(any(feature = "boot-hang", feature = "la-firstcase")))]
         platform::shutdown(false)
     }
