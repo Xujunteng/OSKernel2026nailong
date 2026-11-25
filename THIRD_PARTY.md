@@ -35,6 +35,10 @@ kernel/仅为LoongArch单核启动、UART/GED、早期致命异常与关机，�
 
 SBI/ISA事实依据[RISC-V SBI规范](https://github.com/riscv-non-isa/riscv-sbi-doc)、[RISC-V supervisor ISA](https://docs.riscv.org/reference/isa/v20260120/priv/supervisor.html)、[LoongArch Volume1](https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html)。旧来源与实验见历史周报及background-alignment；UMI、Maturin仅阅读，未复制。
 
+2026-11-23 A 增加 `kernel/src/la/`。PCI 地址表按 QEMU v8.2.2 `include/hw/pci-host/ls7a.h`，分页、直接映射窗口和异常 ABI 按 LoongArch Volume 1，VirtIO capability 按 OASIS VirtIO 1.2。参考队友 PR #9 的 PLV0 直接映射与 PLV3 入口设计，本实现使用独立的 4 KiB 页表、BAR 分配器及可返回 Rust 的 trap 上下文。镜像仅作为外部复现输入。
+
+RV 教学回归仍核对原来的 PID 和输出。把 `forkexec` 父子并发时的行和 `hello_world` 问候行各通过一次 `write` 提交，避免任务切换将 PID 和正文分开。
+
 ## 工程与工具
 
 团队新增Make/Python/测试/文档采用GPL-3.0-only；AGENTS与project-contract记录用户选择和分工。QEMU/OpenSBI/GDB来自Ubuntu官方包，只用于环境，不把其二进制入Git。Docker使用Canonical官方Ubuntu镜像摘要；视频只回放实际捕获输出，字体/FFmpeg/Pillow不打包。私人对话全文、构建缓存、ELF、镜像、日志和视频均不入Git。

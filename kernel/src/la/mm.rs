@@ -1,0 +1,153 @@
+//! Single-hart LoongArch paging and device address translation for QEMU virt.
+use core::arch::asm;
+use core::ptr::NonNull;
+
+pub const PAGE_SIZE: usize = 4096;
+pub const ECAM: usize = 0x2000_0000;
+pub const PCI_MMIO: usize = 0x4000_0000;
+pub const PCI_MMIO_END: usize = 0x8000_0000;
+const MMIO_WINDOW: usize = 0x8000_0000_0000_0000;
+const LOW_RAM_START: usize = 0x20_0000;
+const LOW_RAM_END: usize = 0x1000_0000;
+const ENTRIES: usize = PAGE_SIZE / size_of::<u64>();
+const PAGE_MASK: usize = PAGE_SIZE - 1;
+pub(super) const USER_VA_BITS: usize = 39; // Three 9-bit levels and a 12-bit offset.
+pub(super) const USER_END: usize = 1 << USER_VA_BITS;
+const PTE_VALID_USER: u64 = 1 | (3 << 2); // MAT=0, matching the kernel RAM window.
+const PTE_DIRTY: u64 = 1 << 1;
+const PTE_NX: u64 = 1 << 62;
+
+/// Map a range from the host bridge's ECAM or PCI MMIO aperture through DMW1.
+pub fn device_address(physical: usize, bytes: usize) -> Option<NonNull<u8>> {
+    let end = physical.checked_add(bytes)?;
+    if bytes == 0
+        || !((physical >= ECAM && end <= ECAM + 0x0800_0000)
+            || (physical >= PCI_MMIO && end <= PCI_MMIO_END))
+    {
+        return None;
+    }
+    NonNull::new((MMIO_WINDOW | physical) as *mut u8)
+}
+
+/// Translate a range in the low RAM identity window to a PCI DMA address.
+/// The owner must reserve the whole contiguous allocation until DMA stops.
+pub fn dma_address(kernel: NonNull<u8>, bytes: usize) -> Option<u64> {
+    let start = kernel.as_ptr().addr();
+    let end = start.checked_add(bytes)?;
+    (bytes != 0 && start >= LOW_RAM_START && end <= LOW_RAM_END).then_some(start as u64)
+}
+
+#[repr(C, align(4096))]
+pub struct Table([u64; ENTRIES]);
+
+impl Table {
+    pub const EMPTY: Self = Self([0; ENTRIES]);
+}
+
+/// Tables remain at stable physical addresses in caller-owned low RAM.
+pub struct AddressSpace<'a> {
+    tables: &'a mut [Table],
+    physical: usize,
+    used: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MapError {
+    Address,
+    AlreadyMapped,
+    OutOfTables,
+}
+
+impl<'a> AddressSpace<'a> {
+    pub fn new(tables: &'a mut [Table]) -> Result<Self, MapError> {
+        let bytes = core::mem::size_of_val(tables);
+        let start = NonNull::new(tables.as_mut_ptr().cast()).ok_or(MapError::Address)?;
+        let physical = dma_address(start, bytes).ok_or(MapError::Address)? as usize;
+        tables[0] = Table::EMPTY;
+        Ok(Self {
+            tables,
+            physical,
+            used: 1,
+        })
+    }
+
+    pub(super) fn root(&self) -> usize {
+        self.physical
+    }
+
+    /// Map one PLV3 page. Kernel aliases for the same backing use MAT=0.
+    ///
+    /// # Safety
+    /// The caller exclusively owns a full, aligned backing page for as long as
+    /// this mapping is used, and keeps Rust references out of user execution.
+    pub unsafe fn map_user(
+        &mut self,
+        va: usize,
+        backing: NonNull<u8>,
+        writable: bool,
+        executable: bool,
+    ) -> Result<(), MapError> {
+        let pa = dma_address(backing, PAGE_SIZE).ok_or(MapError::Address)?;
+        if va == 0 || va >= USER_END || (va | pa as usize) & PAGE_MASK != 0 {
+            return Err(MapError::Address);
+        }
+        let directory = self.tables[0].0[(va >> 30) & (ENTRIES - 1)] as usize;
+        let needed = if directory == 0 {
+            2
+        } else {
+            let index = (va >> 21) & (ENTRIES - 1);
+            usize::from(self.tables[(directory - self.physical) / PAGE_SIZE].0[index] == 0)
+        };
+        if needed > self.tables.len() - self.used {
+            return Err(MapError::OutOfTables);
+        }
+        let mut table = 0;
+        for shift in [30, 21] {
+            let index = (va >> shift) & (ENTRIES - 1);
+            let entry = self.tables[table].0[index] as usize;
+            if entry == 0 {
+                let next = self.used;
+                self.tables[next].0.fill(0);
+                self.tables[table].0[index] = (self.physical + next * PAGE_SIZE) as u64;
+                self.used += 1;
+                table = next;
+            } else {
+                table = (entry - self.physical) / PAGE_SIZE;
+            }
+        }
+        let index = (va >> 12) & (ENTRIES - 1);
+        let entry = &mut self.tables[table].0[index];
+        if *entry != 0 {
+            return Err(MapError::AlreadyMapped);
+        }
+        *entry = pa
+            | PTE_VALID_USER
+            | if writable { PTE_DIRTY } else { 0 }
+            | if executable { 0 } else { PTE_NX };
+        Ok(())
+    }
+}
+
+/// Enable the PLV0 RAM/uncached-device windows and 4 KiB page translation.
+/// Called once at boot before publishing any mapped pointers.
+pub(super) fn enable() {
+    const WALK: usize = 12 | (9 << 5) | (21 << 10) | (9 << 15) | (30 << 20) | (9 << 25);
+    // SAFETY: the image, stack and early exception vector remain accessible
+    // at the same aliases through DMW0. CRMD leaves interrupts disabled.
+    unsafe {
+        asm!(
+            "csrwr {ram}, 0x180", "csrwr {mmio}, 0x181",
+            "csrwr $zero, 0x182", "csrwr $zero, 0x183",
+            "csrwr {walk}, 0x1c", "csrwr $zero, 0x1d",
+            "csrwr {page_shift}, 0x1e", "csrwr $zero, 0x18",
+            "csrwr $zero, 0x19", "csrwr $zero, 0x1a",
+            "la.local {tmp}, __la_refill", "csrwr {tmp}, 0x88",
+            "invtlb 0, $zero, $zero", "dbar 0", "ibar 0",
+            "csrwr {mode}, 0x0", "ibar 0",
+            ram = inout(reg) 1usize => _, mmio = inout(reg) (MMIO_WINDOW | 1) => _,
+            walk = inout(reg) WALK => _, page_shift = inout(reg) 12usize => _,
+            tmp = out(reg) _, mode = inout(reg) 16usize => _,
+            options(nostack),
+        );
+    }
+}

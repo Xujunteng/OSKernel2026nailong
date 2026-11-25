@@ -147,7 +147,9 @@ class Ch5Tests(unittest.TestCase):
                 f"os.execv({env['QEMU']!r}, ['qemu-system-riscv64', *sys.argv[1:]])\n")
             wrapper.chmod(0o755)
             env["QEMU"] = str(wrapper)
-            result = subprocess.run(["make", "-j4", "build", "smoke-ch5-tests", "smoke"],
+            # The launcher can deliberately wait for up to five seconds,
+            # which must not eat into the teaching suite's usual boot window.
+            result = subprocess.run(["make", "-j4", "build", "smoke-ch5-tests", "smoke", "TIMEOUT=30"],
                                     cwd=root, env=env, capture_output=True, text=True, timeout=150)
             self.assertEqual(result.returncode, 0, result.stdout[-3000:] + result.stderr[-1000:])
             self.assertIn("got child info::", result.stdout)

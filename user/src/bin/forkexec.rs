@@ -5,8 +5,10 @@
 
 #[macro_use]
 extern crate user_lib;
+extern crate alloc;
 
-use user_lib::{exec, fork, getpid, wait};
+use alloc::format;
+use user_lib::{exec, fork, getpid, wait, write};
 
 #[unsafe(no_mangle)]
 pub fn main() -> i32 {
@@ -14,16 +16,18 @@ pub fn main() -> i32 {
     let pid = fork();
     if pid == 0 {
         // child process
-        println!(
-            "pid {}: forked child start execing hello_world app ... ",
+        let line = format!(
+            "pid {}: forked child start execing hello_world app ... \n",
             getpid()
         );
+        write(1, line.as_bytes());
         exec("hello_world\0");
         100
     } else {
         // parent process
         let mut exit_code: i32 = 0;
-        println!("pid {}: ready waiting child ...", getpid());
+        let line = format!("pid {}: ready waiting child ...\n", getpid());
+        write(1, line.as_bytes());
         assert_eq!(pid, wait(&mut exit_code));
         assert_eq!(exit_code, 0);
         println!(
