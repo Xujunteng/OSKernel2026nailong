@@ -1,0 +1,111 @@
+//! First LoongArch user image for the historical /musl/basic/write case.
+//! Reuses the ch5 disk ELF validator and Linux argc/argv/auxiliary-vector builder.
+//! A single image TLB page and a separate, non-executable stack page are available.
+
+#[path = "../../os/src/mm/linux_elf.rs"]
+mod linux_elf;
+
+pub const USER_REGION_BYTES: usize = 0x4000;
+pub const IMAGE_BASE: usize = 0x10000;
+pub const STACK_BASE: usize = 0x20000;
+const PROGRAM: &str = "/musl/basic/write";
+
+pub struct UserStart {
+    pub entry: usize,
+    pub sp: usize,
+}
+
+/// Populate the private RAM that the platform will map at IMAGE_BASE and STACK_BASE.
+/// Validation precedes any writes. This mode deliberately accepts the single RWE
+/// PT_LOAD layout of the audited self-contained PIE, with no dynamic linker work.
+pub fn prepare(elf: &[u8], image: &mut [u8], stack: &mut [u8]) -> Result<UserStart, &'static str> {
+    if image.len() != USER_REGION_BYTES || stack.len() != USER_REGION_BYTES {
+        return Err("wrong size for LoongArch user memory");
+    }
+    let mut layout = linux_elf::parse_for(elf, linux_elf::ElfAbi::LoongArch64, IMAGE_BASE)?;
+    if !layout.self_contained_pie || layout.count != 1 || layout.phdr == 0 {
+        return Err(
+            "expected a self-contained PIE with one load segment and mapped program headers",
+        );
+    }
+    let load = layout.segments[0];
+    if load.vaddr != 0 || load.flags != 7 || load.memsz > image.len() {
+        return Err("unsupported LoongArch first-case segment layout");
+    }
+
+    // parse_for bounds entry and phdr to file-backed PT_LOAD data. These
+    // addresses in AT_ENTRY and AT_PHDR must include our nonzero load bias.
+    layout.entry += IMAGE_BASE;
+    layout.phdr += IMAGE_BASE;
+    layout.stack_bottom = STACK_BASE;
+    let initial = layout.initial_stack(PROGRAM, stack.len())?;
+
+    image.fill(0);
+    image[..load.filesz].copy_from_slice(&elf[load.offset..load.offset + load.filesz]);
+    stack.fill(0);
+    let arg_offset = initial.arg_address - STACK_BASE;
+    stack[arg_offset..arg_offset + PROGRAM.len()].copy_from_slice(PROGRAM.as_bytes());
+    let offset = initial.sp - STACK_BASE;
+    for (dst, word) in stack[offset..]
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(&initial.words[..initial.count])
+    {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    Ok(UserStart {
+        entry: layout.entry,
+        sp: initial.sp,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linux_elf::{ElfAbi, tests::pie_fixture_for};
+
+    #[test]
+    fn loads_pie_and_builds_rebased_linux_stack() {
+        let elf = pie_fixture_for(ElfAbi::LoongArch64);
+        let mut image = [0xaa; USER_REGION_BYTES];
+        let mut stack = [0xaa; USER_REGION_BYTES];
+        let start = prepare(&elf, &mut image, &mut stack).unwrap();
+        assert_eq!(start.entry, IMAGE_BASE + 0x100);
+        assert_eq!(&image[..elf.len()], &elf[..]);
+        assert!(image[elf.len()..].iter().all(|&b| b == 0));
+        assert_eq!(start.sp % 16, 0);
+
+        let words: Vec<_> = stack[start.sp - STACK_BASE..]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(usize::from_le_bytes)
+            .collect();
+        assert_eq!(words[0], 1);
+        assert_eq!(&words[2..4], &[0, 0]); // argv terminator and empty envp
+        assert_eq!(&stack[words[1] - STACK_BASE..], b"/musl/basic/write\0");
+        let pairs = words[4..].as_chunks::<2>().0;
+        let end = pairs.iter().position(|item| *item == [0, 0]).unwrap();
+        let auxv = &pairs[..end];
+        assert!(auxv.contains(&[3, IMAGE_BASE + 64])); // AT_PHDR
+        assert!(auxv.contains(&[6, 16384])); // AT_PAGESZ
+        assert!(auxv.contains(&[9, start.entry])); // AT_ENTRY
+    }
+
+    #[test]
+    fn rejects_wrong_arch_or_linker_work_before_touching_user_ram() {
+        let mut image = [0xaa; USER_REGION_BYTES];
+        let mut stack = [0xcc; USER_REGION_BYTES];
+        for input in [pie_fixture_for(ElfAbi::Riscv64), {
+            let mut elf = pie_fixture_for(ElfAbi::LoongArch64);
+            elf[512..520].copy_from_slice(&1u64.to_le_bytes()); // DT_NEEDED
+            elf
+        }] {
+            assert!(prepare(&input, &mut image, &mut stack).is_err());
+            assert!(image.iter().all(|&b| b == 0xaa));
+            assert!(stack.iter().all(|&b| b == 0xcc));
+        }
+    }
+}

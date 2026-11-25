@@ -1,4 +1,4 @@
-//! LoongArch boot-only probe. Entry/BSS pattern adapted from rCore-Tutorial-v3/ch1,
+//! LoongArch kernel entry. Entry/BSS pattern adapted from rCore-Tutorial-v3/ch1,
 //! commit 85fe952a04c4b671fef1beb2f470591ae7ea5123, GPL-3.0.
 //! Modified 2026-11-16: boot protocol, self-checks and failure injection.
 //! See THIRD_PARTY.md. This is a single-hart teaching baseline.
@@ -11,9 +11,20 @@ use core::panic::PanicInfo;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 
 mod console;
+#[cfg(feature = "la-firstcase")]
+mod la_disk;
+#[cfg(feature = "la-firstcase")]
+mod la_firstcase;
+#[cfg(feature = "la-firstcase")]
+mod la_user_cpu;
+#[cfg(feature = "la-firstcase")]
+mod la_user_elf;
 #[cfg(target_arch = "loongarch64")]
 #[path = "loongarch64.rs"]
 mod platform;
+#[cfg(feature = "la-firstcase")]
+#[path = "../../os/src/sha256.rs"]
+mod sha256;
 #[cfg(not(target_arch = "loongarch64"))]
 compile_error!("The RV ch5 kernel is built from os/: use make build");
 
@@ -80,7 +91,9 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
                 core::hint::spin_loop();
             }
         }
-        #[cfg(not(feature = "boot-hang"))]
+        #[cfg(all(not(feature = "boot-hang"), feature = "la-firstcase"))]
+        la_firstcase::run();
+        #[cfg(not(any(feature = "boot-hang", feature = "la-firstcase")))]
         platform::shutdown(false)
     }
 }

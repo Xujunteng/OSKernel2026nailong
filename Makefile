@@ -33,10 +33,18 @@ build: apps
 	mkdir -p "$(dir $(RV_KERNEL))"
 	cp "$(RV_TARGET_DIR)/$(TARGET)/release/os" "$(RV_KERNEL)"
 
-# LA remains a boot-only platform probe; full ch5 userspace is not ported yet.
+# Default LA boot image. Keep the disk-firstcase variant in its own target directory.
 build-la:
 	$(CARGO) build --target $(LA_TARGET) --target-dir "$(TARGET_DIR)" --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
 	cp "$(TARGET_DIR)/$(LA_TARGET)/release/nailong-kernel" kernel-la
+
+.PHONY: build-la-firstcase smoke-la-firstcase
+LA_FIRSTCASE_DIR := $(TARGET_DIR)/la-firstcase
+build-la-firstcase:
+	$(CARGO) build --target $(LA_TARGET) --target-dir "$(LA_FIRSTCASE_DIR)" --release --locked --offline --features la-firstcase
+
+smoke-la-firstcase: build-la-firstcase
+	KERNEL_LA="$(LA_FIRSTCASE_DIR)/$(LA_TARGET)/release/nailong-kernel" python3 scripts/la_firstcase.py --image "$(LA_IMAGE)" --timeout $(TIMEOUT)
 
 run: build
 	KERNEL="$${KERNEL:-$(abspath $(RV_KERNEL))}" sh scripts/qemu.sh
@@ -65,7 +73,7 @@ smoke-disk:
 	KERNEL="$(DISK_KERNEL)" python3 scripts/disk_smoke.py --image "$(SD_IMAGE)" --output "$(or $(DISK_OUTPUT),build/disk-readonly)" --timeout $(TIMEOUT)
 test-elf:
 	mkdir -p build
-	rustc --edition=2024 --test os/src/mm/linux_elf.rs -o build/linux-elf-tests
+	rustc --edition=2024 --test kernel/src/la_user_elf.rs -o build/linux-elf-tests
 	build/linux-elf-tests
 	rustc --edition=2024 --test os/src/sha256.rs -o build/sha256-tests
 	build/sha256-tests

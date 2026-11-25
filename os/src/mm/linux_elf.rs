@@ -1,8 +1,43 @@
-//! Checked ELF64/RISC-V loader policy for the opt-in first disk case.
-//! ET_EXEC and a strictly verified self-contained PIE subset load at bias zero.
+//! Shared checked ELF64 and initial-stack logic for the opt-in disk cases.
+//! The RISC-V and LoongArch ABIs accept different toolchain markers and flags.
 //! No dynamic linker, relocations, imported symbols, or TLS are implemented.
 
-const PAGE: usize = 4096;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElfAbi {
+    Riscv64,
+    LoongArch64,
+}
+
+impl ElfAbi {
+    fn from_machine(machine: u16) -> Result<Self, &'static str> {
+        match machine {
+            243 => Ok(Self::Riscv64),
+            258 => Ok(Self::LoongArch64),
+            _ => Err("unsupported ELF machine"),
+        }
+    }
+
+    fn page_size(self) -> usize {
+        match self {
+            Self::Riscv64 => 4096,
+            Self::LoongArch64 => 16384,
+        }
+    }
+
+    fn interpreter(self) -> &'static [u8] {
+        match self {
+            Self::Riscv64 => b"/lib/ld-linux-riscv64-lp64d.so.1\0",
+            Self::LoongArch64 => b"/lib64/ld-linux-loongarch-lp64d.so.1\0",
+        }
+    }
+
+    fn pie_flags(self) -> usize {
+        match self {
+            Self::Riscv64 => 0x0800_0001,     // DF_1_PIE | DF_1_NOW
+            Self::LoongArch64 => 0x0800_0000, // DF_1_PIE
+        }
+    }
+}
 const USER_LIMIT: usize = 1usize << 38;
 const MAX_PH: usize = 32;
 const MAX_LOAD: usize = 16;
@@ -19,6 +54,7 @@ pub(crate) struct Segment {
 
 #[derive(Debug)]
 pub(crate) struct Image {
+    abi: ElfAbi,
     pub(crate) entry: usize,
     pub(crate) segments: [Segment; MAX_LOAD],
     pub(crate) count: usize,
@@ -63,7 +99,7 @@ impl Image {
         }
         let aux = [
             6,
-            PAGE,
+            self.abi.page_size(),
             7,
             0,
             9,
@@ -109,12 +145,22 @@ fn u32_at(input: &[u8], offset: usize) -> Result<u32, &'static str> {
 fn word(input: &[u8], offset: usize) -> Result<usize, &'static str> {
     usize::try_from(u64::from_le_bytes(bytes(input, offset)?)).map_err(|_| "ELF integer too large")
 }
-fn page_end(end: usize) -> Result<usize, &'static str> {
-    Ok(end.checked_add(PAGE - 1).ok_or("ELF address overflow")? & !(PAGE - 1))
+fn page_end(end: usize, page: usize) -> Result<usize, &'static str> {
+    Ok(end.checked_add(page - 1).ok_or("ELF address overflow")? & !(page - 1))
+}
+
+#[cfg(any(not(target_arch = "loongarch64"), test))]
+pub(crate) fn parse(input: &[u8]) -> Result<Image, &'static str> {
+    parse_for(input, ElfAbi::Riscv64, 0)
 }
 
 /// Validate all externally supplied fields before allocating or mapping memory.
-pub(crate) fn parse(input: &[u8]) -> Result<Image, &'static str> {
+/// Segment/entry addresses in the result are still relative to the load bias.
+pub(crate) fn parse_for(
+    input: &[u8],
+    expected: ElfAbi,
+    bias: usize,
+) -> Result<Image, &'static str> {
     if input.len() < 64 || input.get(..7) != Some(&b"\x7fELF\x02\x01\x01"[..]) {
         return Err("expected ELF64 little-endian version 1");
     }
@@ -122,16 +168,21 @@ pub(crate) fn parse(input: &[u8]) -> Result<Image, &'static str> {
         return Err("unsupported ELF OS ABI");
     }
     let kind = u16_at(input, 16)?;
-    if !matches!(kind, 2 | 3) || u16_at(input, 18)? != 243 || u32_at(input, 20)? != 1 {
-        return Err("expected RV64 ET_EXEC or verified self-contained PIE");
+    let abi = ElfAbi::from_machine(u16_at(input, 18)?)?;
+    if abi != expected || !matches!(kind, 2 | 3) || u32_at(input, 20)? != 1 {
+        return Err("invalid ELF machine, type or version");
     }
+    let page = abi.page_size();
     let mut interpreter = None;
     let mut dynamic = None;
     if u16_at(input, 52)? != 64 || u16_at(input, 54)? != 56 {
         return Err("invalid ELF header size");
     }
-    if u32_at(input, 48)? & !7 != 0 {
-        return Err("unsupported RISC-V ELF flags");
+    let flags = u32_at(input, 48)?;
+    match abi {
+        ElfAbi::Riscv64 if flags & !7 != 0 => return Err("unsupported RISC-V ELF flags"),
+        ElfAbi::LoongArch64 if flags != 0x43 => return Err("expected LoongArch LP64D object v1"),
+        _ => {}
     }
     let phoff = word(input, 32)?;
     let phnum = usize::from(u16_at(input, 56)?);
@@ -146,6 +197,7 @@ pub(crate) fn parse(input: &[u8]) -> Result<Image, &'static str> {
     }
     let entry = word(input, 24)?;
     let mut image = Image {
+        abi,
         entry,
         segments: [Segment::default(); MAX_LOAD],
         count: 0,
@@ -212,22 +264,25 @@ pub(crate) fn parse(input: &[u8]) -> Result<Image, &'static str> {
             }
             continue;
         }
-        if (seg.vaddr < PAGE && !image.self_contained_pie) || end >= USER_LIMIT {
+        if (seg.vaddr < page && !image.self_contained_pie) || end >= USER_LIMIT {
             return Err("ELF load range outside low user addresses");
         }
-        if (align > 1 && (!align.is_power_of_two() || seg.vaddr % align != seg.offset % align))
-            || seg.vaddr % PAGE != seg.offset % PAGE
+        if (align > 1
+            && (!align.is_power_of_two()
+                || !bias.is_multiple_of(align)
+                || seg.vaddr % align != seg.offset % align))
+            || seg.vaddr % page != seg.offset % page
         {
             return Err("ELF load alignment mismatch");
         }
         if seg.flags & !7 != 0 || seg.flags & 5 == 0 || (seg.flags & 2 != 0 && seg.flags & 4 == 0) {
             return Err("unsupported ELF load permissions");
         }
-        let start_page = seg.vaddr & !(PAGE - 1);
-        let end_page = page_end(end)?;
+        let start_page = seg.vaddr & !(page - 1);
+        let end_page = page_end(end, page)?;
         for other in &image.segments[..image.count] {
-            let other_start = other.vaddr & !(PAGE - 1);
-            let other_end = page_end(other.vaddr + other.memsz)?;
+            let other_start = other.vaddr & !(page - 1);
+            let other_end = page_end(other.vaddr + other.memsz, page)?;
             if start_page < other_end && other_start < end_page {
                 return Err("overlapping ELF load pages unsupported");
             }
@@ -242,7 +297,10 @@ pub(crate) fn parse(input: &[u8]) -> Result<Image, &'static str> {
         executable_entry |= seg.flags & 1 != 0
             && entry >= seg.vaddr
             && entry < seg.vaddr + seg.filesz
-            && entry % 2 == 0;
+            && entry.is_multiple_of(match abi {
+                ElfAbi::Riscv64 => 2,
+                ElfAbi::LoongArch64 => 4,
+            });
         if phoff >= seg.offset && phend <= file_end {
             image.phdr = seg.vaddr + (phoff - seg.offset);
         }
@@ -257,7 +315,7 @@ pub(crate) fn parse(input: &[u8]) -> Result<Image, &'static str> {
     } else if dynamic.is_some() || interpreter.is_some() {
         return Err("interpreted ET_EXEC is unsupported");
     }
-    image.stack_bottom = highest.checked_add(PAGE).ok_or("ELF stack overflow")?;
+    image.stack_bottom = highest.checked_add(page).ok_or("ELF stack overflow")?;
     if image
         .stack_bottom
         .checked_add(8192)
@@ -290,7 +348,7 @@ fn verify_self_contained_pie(
 ) -> Result<(), &'static str> {
     let (interp, size) =
         interpreter.ok_or("PIE requires the audited toolchain interpreter marker")?;
-    if input.get(interp..interp + size) != Some(b"/lib/ld-linux-riscv64-lp64d.so.1\0") {
+    if input.get(interp..interp + size) != Some(image.abi.interpreter()) {
         return Err("unsupported PIE interpreter marker");
     }
     let (offset, address, size) = dynamic.ok_or("PIE has no dynamic metadata")?;
@@ -321,7 +379,11 @@ fn verify_self_contained_pie(
             21 | 7 | 8 if value == 0 => {} // DEBUG, RELA, RELASZ: no runtime work.
             9 if value == 24 => {}
             30 if value == 8 => {} // DF_BIND_NOW, harmless with no imports.
-            0x6fff_fffb if flags1.replace(value).is_none() && value == 0x0800_0001 => {}
+            0x6fff_fffb if flags1.replace(value).is_none() && value == image.abi.pie_flags() => {}
+            4 if image.abi == ElfAbi::LoongArch64 => {
+                // The LA sample also has a SysV hash table. No symbol lookup is needed.
+                file_range(image, value, 8)?;
+            }
             0x6fff_fef5 => {
                 file_range(image, value, 16)?;
             } // Unused GNU hash metadata.
@@ -330,7 +392,11 @@ fn verify_self_contained_pie(
             }
         }
     }
-    if !terminated || strsz != Some(1) || syment != Some(24) || flags1 != Some(0x0800_0001) {
+    if !terminated
+        || strsz != Some(1)
+        || syment != Some(24)
+        || flags1 != Some(image.abi.pie_flags())
+    {
         return Err("incomplete self-contained PIE metadata");
     }
     let strings = file_range(image, strtab.ok_or("PIE missing string table")?, 1)?;
@@ -396,7 +462,7 @@ fn verify_self_contained_pie(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     fn fixture() -> Vec<u8> {
         let mut v = vec![0u8; 4096];
@@ -427,7 +493,22 @@ mod tests {
         v[o..o + 8].copy_from_slice(&x.to_le_bytes());
     }
     fn pie_fixture() -> Vec<u8> {
+        pie_fixture_for(ElfAbi::Riscv64)
+    }
+    pub(crate) fn pie_fixture_for(abi: ElfAbi) -> Vec<u8> {
         let mut v = fixture();
+        let base = match abi {
+            ElfAbi::Riscv64 => 0x10000,
+            ElfAbi::LoongArch64 => {
+                put16(&mut v, 18, 258);
+                put32(&mut v, 48, 0x43);
+                put32(&mut v, 68, 7);
+                put64(&mut v, 112, 0x4000);
+                0
+            }
+        };
+        put64(&mut v, 24, base + 0x100);
+        put64(&mut v, 80, base);
         put16(&mut v, 16, 3);
         put16(&mut v, 56, 3);
         put64(&mut v, 40, 2048);
@@ -436,25 +517,28 @@ mod tests {
         // PT_DYNAMIC; all pointers refer to the existing file-backed load.
         put32(&mut v, 120, 2);
         put64(&mut v, 128, 512);
-        put64(&mut v, 136, 0x10200);
+        put64(&mut v, 136, base + 0x200);
         put64(&mut v, 152, 176);
         put64(&mut v, 160, 176);
         put64(&mut v, 168, 8);
         put32(&mut v, 176, 3);
         put64(&mut v, 184, 704);
-        let interp = b"/lib/ld-linux-riscv64-lp64d.so.1\0";
+        let interp = abi.interpreter();
         put64(&mut v, 208, interp.len() as u64);
         v[704..704 + interp.len()].copy_from_slice(interp);
         let dynamic = [
-            (5, 0x10330),
-            (6, 0x10300),
+            (5, base + 0x330),
+            (6, base + 0x300),
             (10, 1),
             (11, 24),
             (7, 0),
             (8, 0),
             (9, 24),
-            (30, 8),
-            (0x6fff_fffb, 0x0800_0001),
+            match abi {
+                ElfAbi::Riscv64 => (30, 8),               // DT_FLAGS: BIND_NOW
+                ElfAbi::LoongArch64 => (4, base + 0x380), // DT_HASH
+            },
+            (0x6fff_fffb, abi.pie_flags() as u64),
             (0, 0),
         ];
         for (i, (tag, value)) in dynamic.into_iter().enumerate() {
@@ -464,9 +548,9 @@ mod tests {
         // The one non-null dynamic symbol is local SECTION and defined.
         v[796] = 3;
         put16(&mut v, 798, 1);
-        put64(&mut v, 800, 0x10100);
+        put64(&mut v, 800, base + 0x100);
         put32(&mut v, 2116, 11);
-        put64(&mut v, 2128, 0x10300);
+        put64(&mut v, 2128, base + 0x300);
         put64(&mut v, 2136, 768);
         put64(&mut v, 2144, 48);
         put64(&mut v, 2168, 24);
@@ -583,7 +667,11 @@ mod tests {
         let mut v = fixture();
         put64(&mut v, 104, u64::MAX);
         assert!(parse(&v).is_err());
-        put64(&mut v, 104, (MAX_MAPPED + PAGE) as u64);
+        put64(
+            &mut v,
+            104,
+            (MAX_MAPPED + ElfAbi::Riscv64.page_size()) as u64,
+        );
         assert!(parse(&v).is_err());
     }
     #[test]
