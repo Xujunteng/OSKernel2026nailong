@@ -59,6 +59,7 @@ pid 1: got child info:: pid 2, exit code: 0
 | `make run CH5_INIT_APP=initproc` | 原版initproc+交互shell，手动输入程序名；手动停止QEMU |
 | `make test` / `make check` | 回归；check另含格式、两架构Clippy和真实冒烟 |
 | `make validate` | 两架构14项运行矩阵、源码/工具/ELF证据，恢复默认forkexec和LA正常内核 |
+| `python3 scripts/export_release.py` | 从干净 Git 提交导出开发源码、历史盘演练源码和校验清单。[四周交付](docs/four-week-release.md) |
 | `make demo` | 捕获实际命令，导出终端回放视频；可选依赖见环境文档 |
 | `make debug` / `make gdb` | RV暂停/连接GDB，127.0.0.1:1234 |
 | `make debug-la` / `make gdb-la` | LA探路调试，127.0.0.1:1235 |
