@@ -1,4 +1,5 @@
 """A linker-only change must rebuild the ELF instead of copying stale output."""
+import json
 from pathlib import Path
 import os
 import shutil
@@ -11,6 +12,47 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BuildTests(unittest.TestCase):
+    def test_judge_cargo_snapshot_matches_tracked_configs_and_checksums(self):
+        snapshot = json.loads((ROOT / "tools/judge-cargo-files.json").read_text())
+        for name, content in snapshot["configs"].items():
+            self.assertEqual(content, (ROOT / name).read_text(), name)
+        vendor = {
+            path.parent.name: json.loads(path.read_text())
+            for path in (ROOT / "vendor").glob("*/.cargo-checksum.json")
+        }
+        self.assertEqual(snapshot["vendor"], vendor)
+
+    def test_filtered_judge_checkout_builds_offline_and_republishes_disk_kernels(self):
+        with tempfile.TemporaryDirectory(prefix="nailong-filtered-judge-") as directory:
+            root = Path(directory)
+            copy_build_tree(root)
+            for path in sorted(root.rglob(".*"), key=lambda item: -len(item.parts)):
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+            cargo_home = root / "judge-cargo-home"
+            cargo_home.mkdir()
+            (cargo_home / "config").write_text(
+                '[source.crates-io]\nreplace-with = "aliyun"\n'
+                '[source.aliyun]\nregistry = "sparse+https://mirrors.aliyun.com/crates.io-index/"\n'
+            )
+            env = {**os.environ, "CARGO_HOME": str(cargo_home)}
+            for flag in ("NAILONG_BUILD_PROFILE", "MAKEFLAGS", "MFLAGS"):
+                env.pop(flag, None)
+
+            for attempt in range(2):
+                result = subprocess.run(["make", "all"], cwd=root, env=env,
+                                        capture_output=True, text=True, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for name, machine in (("kernel-rv", 243), ("kernel-la", 258)):
+                    disk_kernel = (root / "build/disk-kernels" / name).read_bytes()
+                    published = root / name
+                    self.assertEqual(published.read_bytes(), disk_kernel)
+                    self.assertEqual(int.from_bytes(disk_kernel[18:20], "little"), machine)
+                    if attempt == 0:
+                        published.unlink()
+
     def test_user_linker_change_rebuilds_entry_and_embedded_image(self):
         with tempfile.TemporaryDirectory(prefix="nailong-user-layout-") as directory:
             root = Path(directory)
