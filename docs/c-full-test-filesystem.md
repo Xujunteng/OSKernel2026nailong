@@ -105,7 +105,7 @@ BusyBox、Lua、libctest 的 RV musl 启动期还观察到 `set_tid_address`（9
 
 ## PR 准备
 
-分支为 `feat/c-full-test-filesystem`，拟以 GitHub 的 `main` 为目标。阶段提交为 `5568838` 台账、`57edef6` 调度、`d21eb27` EXT4、`087ab07` 只读 VFS、`f4aed48` RAM 写入、`d9f2f56` 真实参数与组回归、`22e8027` 管道及轮询、`b0bc0e8` 判分报告修复。最终的本地文档提交提供台账范围、结果和复现步骤。GitHub PR 尚待发起并由队友审阅。
+分支为 `feat/c-full-test-filesystem`，拟以 GitHub 的 `main` 为目标。阶段提交为 `5568838` 台账、`57edef6` 调度、`d21eb27` EXT4、`087ab07` 只读 VFS、`f4aed48` RAM 写入、`d9f2f56` 真实参数与组回归、`22e8027` 管道及轮询、`b0bc0e8` 判分报告修复。最终的本地文档提交提供台账范围、结果和复现步骤。交接内容随草稿 PR 提交，待后续迭代与队友审阅。 [PR #17](https://github.com/Xujunteng/OSKernel2026nailong/pull/17)
 
 下次同步后先接入新的 ELF、clone/exec/wait、用户计时和阻塞唤醒接口。按 RV musl BusyBox 原脚本重跑，用首错补齐文件权限、rename 和有状态的重定向。随后复跑 Lua 文件脚本、iozone 和上述 LTP 样本，依据真实写入量和失败的 syscall 更新可写实现。LA 在多段 ELF 和 TLS 接口接通后复跑同样的组合。
 
@@ -119,4 +119,4 @@ BusyBox、Lua、libctest 的 RV musl 启动期还观察到 `set_tid_address`（9
 - `build/c-suite/accepted/result.json` 保存完整批次指标、实际 QEMU 命令、每次启动和原始串口索引。
 - `build/c-suite/la-ltp-pread-retry/result.json` 保存单项复验结果。
 - `build/c-suite/week2.log` 保存两架构只读盘、原 write/getpid 双题、LA 平台和默认启动回归，均通过。
-- 固定 `b0bc0e8` 源码快照上的 `make -j2 all` 与 `make check` 已通过，后者包含隐藏文件过滤后的离线评测构建和 86 项 Python 测试。两种扩展配置另行通过目标架构的 Clippy 检查。
+- 固定 `b0bc0e8` 源码快照上的 `make -j2 all` 、`make check` 与 `make validate` 已通过。`make check` 包含隐藏文件过滤后的离线评测构建和 86 项 Python 测试。两种扩展配置另行通过目标架构的 Clippy 检查。
