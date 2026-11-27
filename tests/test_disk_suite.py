@@ -7,7 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from run_disk_suite import capture, manifest, observe, remaining_cases
+from run_disk_suite import capture, manifest, observe, remaining_cases, stand_alone
 
 
 class DiskSuiteTests(unittest.TestCase):
@@ -19,7 +19,13 @@ class DiskSuiteTests(unittest.TestCase):
         self.assertIn("workspace: None", source)
         case["shared_workspace"] = True
         case["cwd"] = "/"
+        case["rv_user_timeout_ms"] = 1234
         self.assertIn('workspace: Some("basic-musl")', manifest([("basic-musl", case)]))
+        self.assertIn("user_timeout_ms: 1234", manifest([("basic-musl", case)]))
+        case["rv_user_timeout_ms"] = 0
+        with self.assertRaisesRegex(ValueError, "invalid RV user timeout"):
+            manifest([("basic-musl", case)])
+        del case["rv_user_timeout_ms"]
         case["path"] = "/musl/../write"
         with self.assertRaises(ValueError):
             manifest([("basic-musl", case)])
@@ -86,6 +92,14 @@ class DiskSuiteTests(unittest.TestCase):
                                    ("lua-musl", [ready])])
         self.assertEqual(pending, [("busybox-musl", [isolated]), ("lua-musl", [ready])])
         self.assertEqual(lost["status"], "blocked")
+
+    def test_only_explicit_literal_echo_redirections_use_busybox_shell(self):
+        case = {"kind": "elf", "background": False, "shell_command": './busybox echo "hello world" > test.txt'}
+        self.assertFalse(stand_alone("busybox", case, True))
+        self.assertTrue(stand_alone("busybox", case, True, True))
+        self.assertEqual(case["argv"], ["sh", "-c", "echo 'hello world' > test.txt"])
+        case["shell_command"] = './busybox echo "$(date)" > test.txt'
+        self.assertFalse(stand_alone("busybox", case, True, True))
 
     def test_exit_requires_verified_identity(self):
         transcript = [b"#### OS COMP TEST GROUP START basic-musl ####",

@@ -13,6 +13,8 @@ pub(crate) struct Case {
     pub(crate) args: &'static [&'static str],
     pub(crate) cwd: &'static str,
     pub(crate) workspace: Option<&'static str>,
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) user_timeout_ms: usize,
 }
 
 pub(crate) const CASES: &[Case] = include!(env!("NAILONG_CASES_RS"));

@@ -8,7 +8,6 @@ use alloc::sync::Arc;
 use core::ptr::addr_of_mut;
 use lazy_static::lazy_static;
 
-const CASE_TIMEOUT_MS: usize = 3_000;
 static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
 
 #[derive(Default)]
@@ -54,7 +53,7 @@ fn run_case(case: &Case) -> Outcome {
     };
     {
         let mut state = RUN.exclusive_access();
-        state.deadline_ms = timer::get_time_ms().saturating_add(CASE_TIMEOUT_MS);
+        state.deadline_ms = timer::get_time_ms().saturating_add(case.user_timeout_ms);
         state.missing = MissingSyscalls::default();
     }
     if disk::start_case(case.cwd, case.workspace).is_err() {

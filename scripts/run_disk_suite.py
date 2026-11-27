@@ -31,15 +31,17 @@ OWNER = {
     43: ("C", "statfs"), 48: ("C", "faccessat"), 49: ("C", "chdir"),
     56: ("C", "openat"), 57: ("C", "close"), 59: ("C/B", "pipe2"),
     61: ("C", "getdents64"), 62: ("C", "lseek"), 63: ("C", "read"),
-    66: ("C", "writev"), 69: ("C", "preadv"), 70: ("C", "pwritev"),
+    66: ("C", "writev"), 69: ("C", "preadv"), 70: ("C", "pwritev"), 71: ("C", "sendfile"),
     79: ("C", "fstatat"), 80: ("C", "fstat"), 82: ("C", "fsync"), 83: ("C", "fdatasync"),
     88: ("A/C", "utimensat and realtime source"), 96: ("B", "set_tid_address"),
     98: ("B", "futex"), 113: ("A/B", "clock_gettime"), 101: ("A/B", "nanosleep"),
     129: ("B", "kill"), 134: ("B", "rt_sigaction"), 135: ("B", "rt_sigprocmask"),
     137: ("B", "rt_sigtimedwait"), 153: ("B", "times"), 163: ("B", "getrlimit"),
+    144: ("B", "setgid"), 146: ("B", "setuid"),
     160: ("B", "uname"), 169: ("B", "gettimeofday ABI"), 173: ("B", "getppid"),
+    174: ("B", "getuid"), 176: ("B", "getgid"), 178: ("B", "gettid"),
     214: ("B", "brk"), 215: ("B", "munmap"), 220: ("B", "Linux clone"),
-    221: ("B", "disk execve"), 222: ("B", "mmap"), 260: ("B", "Linux wait4"),
+    221: ("B", "disk execve"), 222: ("B", "mmap"), 260: ("B", "Linux wait4"), 261: ("B", "prlimit64"),
     276: ("C", "renameat2"), 291: ("C", "statx"),
 }
 
@@ -52,16 +54,29 @@ ORCHESTRATION = {
 }
 
 
-def stand_alone(group, case, explicit):
+def stand_alone(group, case, explicit, builtin_redirections=False):
     if case["kind"] != "elf" or case["background"] or group in ORCHESTRATION:
         return False
     if group == "busybox":
-        # An explicit, shell-free applet is an independent probe. The actual
-        # BusyBox script also evaluates compound commands and controls pipes.
+        # Run a selected literal echo under the real BusyBox shell so the guest
+        # handles its file redirection. This probes the shell builtin without
+        # attempting the original script's exec of the separate echo applet.
         shell = case["shell_command"]
-        if not explicit or not shell or re.search(r"[|&;<>$()`]", shell):
+        if not explicit or not shell:
             return False
-        case["argv"] = shlex.split(shell)[1:]
+        if re.search(r"[|&;<>$()`]", shell):
+            if not builtin_redirections:
+                return False
+            tokens = shlex.split(shell)
+            if not (len(tokens) == 5 and tokens[:2] == ["./busybox", "echo"]
+                    and tokens[3] in {">", ">>"} and re.fullmatch(r"[-\w.]+", tokens[4])
+                    and not re.search(r"[|&;<>$()`\\]", tokens[2]) and not tokens[2].startswith("-")):
+                return False
+            _, echo, argument, operator, target = tokens
+            case["argv"] = ["sh", "-c", f"{shlex.join([echo, argument])} {operator} {shlex.quote(target)}"]
+            case["invocation_mode"] = "busybox-shell-builtin-redirection"
+        else:
+            case["argv"] = shlex.split(shell)[1:]
     if group == "ltp" and not explicit:
         return False
     return True
@@ -89,10 +104,14 @@ def manifest(cases):
             raise ValueError("invalid program identity")
         arguments = ", ".join(rust_string(value) for value in case["argv"])
         workspace = f'Some("{group}")' if case.get("shared_workspace") else "None"
+        guest_timeout = case.get("rv_user_timeout_ms", 3000)
+        if type(guest_timeout) is not int or not 0 < guest_timeout <= 300_000:
+            raise ValueError("invalid RV user timeout in manifest")
         lines.append(f'Case {{ sequence: {sequence}, group: "{group}",'
                      f' path: "{case["path"]}", cwd: "{case["cwd"]}",'
                      f' bytes: {case["bytes"]}, digest: {list(digest)}, args: &[{arguments}],'
-                     f' workspace: {workspace} }},')
+                     f' workspace: {workspace}, #[cfg(target_arch = "riscv64")]'
+                     f' user_timeout_ms: {guest_timeout} }},')
     return "&[\n" + "\n".join(lines) + "\n]\n"
 
 
@@ -401,6 +420,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=90)
     parser.add_argument("--case-timeout", type=float,
                         help="host wall-clock limit per case, including ELF load")
+    parser.add_argument("--rv-user-timeout-ms", type=int, default=3000,
+                        help="RV guest execution deadline per case (default: 3000 ms)")
     parser.add_argument("--resume-timeouts", action="store_true",
                         help="start a new boot for remaining cases after a host timeout")
     parser.add_argument("--arch", choices=("rv", "la"), action="append")
@@ -409,6 +430,8 @@ def main():
     parser.add_argument("--case", action="append", metavar="[GROUP:]CASE")
     parser.add_argument("--busybox-script", action="store_true",
                         help="also invoke the actual historical BusyBox script with BusyBox sh")
+    parser.add_argument("--busybox-builtin-redirections", action="store_true",
+                        help="probe explicitly selected literal echo redirections in BusyBox sh")
     parser.add_argument("--share-workspace", choices=("busybox", "lua"), action="append", default=[],
                         help="retain RAM files across selected direct cases in this group and boot")
     args = parser.parse_args()
@@ -416,6 +439,8 @@ def main():
         parser.error("--timeout must be positive and finite")
     if args.case_timeout is not None and not 0 < args.case_timeout < float("inf"):
         parser.error("--case-timeout must be positive and finite")
+    if not 0 < args.rv_user_timeout_ms <= 300_000:
+        parser.error("--rv-user-timeout-ms must be between 1 and 300000")
     if args.judge:
         try:
             args.judge = verify_judge(args.judge)
@@ -448,7 +473,7 @@ def main():
                 continue
             names = global_cases | group_cases.get(group["group"], set())
             selection = [case for case in group["cases"] if (not names or case["name"] in names)
-                         and stand_alone(group["group"], case, bool(names))]
+                         and stand_alone(group["group"], case, bool(names), args.busybox_builtin_redirections)]
             for case in selection:
                 case["shared_workspace"] = group["group"] in args.share_workspace
             if args.busybox_script and group["group"] == "busybox":
@@ -463,6 +488,9 @@ def main():
                 )
                 selection.append(group["script_probe"])
             if selection:
+                if arch == "rv":
+                    for case in selection:
+                        case["rv_user_timeout_ms"] = args.rv_user_timeout_ms
                 selected.append((group, selection))
             elif group["group"] in ORCHESTRATION:
                 owner, interface = ORCHESTRATION[group["group"]]
