@@ -7,6 +7,7 @@ use pipe::{PIPE_BUF, Pipes};
 #[path = "vfs/ram.rs"]
 mod ram;
 use ram::{FIRST_INODE, Ram};
+pub(crate) use ram::{FilePage, FilePages};
 
 type Result<T> = core::result::Result<T, isize>;
 
@@ -107,12 +108,12 @@ pub(crate) struct FileState {
 }
 
 impl FileState {
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(pool: &'static mut FilePages) -> Self {
         Self {
             processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
             active: 0,
             files: [None; MAX_FDS],
-            ram: Ram::new(),
+            ram: Ram::new(pool),
             pipes: Pipes::new(),
         }
     }
@@ -255,6 +256,57 @@ impl FileState {
     fn open_file(&self, fd: usize) -> Result<(usize, OpenFile)> {
         let slot = self.fd(fd)?.slot;
         Ok((slot, self.files[slot].expect("open description")))
+    }
+
+    /// Take a reference to one file page without changing the open-file offset.
+    /// The last partial page is zero-padded; whole pages beyond EOF cannot be
+    /// installed by this eager pager. Historical EXT4 media stay read-only.
+    pub(crate) fn map_file_page<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        offset: usize,
+        writable: bool,
+    ) -> Result<FilePage> {
+        if !offset.is_multiple_of(ram::BLOCK) {
+            return Err(EINVAL);
+        }
+        let (_, file) = self.open_file(fd)?;
+        let Object::Node(inode) = file.object else {
+            return Err(-19);
+        }; // ENODEV
+        let access = file.flags & 3;
+        if access == 1 || (writable && access != 2) {
+            return Err(-13); // EACCES
+        }
+        let meta = self.metadata(fs, inode)?;
+        if !meta.is_file() {
+            return Err(-19);
+        }
+        if offset as u64 >= meta.size {
+            return Err(-6); // ENXIO
+        }
+        if inode >= FIRST_INODE {
+            return self.ram.map_ram(inode, offset);
+        }
+        if writable {
+            return Err(EROFS);
+        }
+        self.ram.map_disk(inode, offset as u64, |data| {
+            let size = fs.read_file_at(inode, offset as u64, data).map_err(errno)?;
+            let expected = (meta.size - offset as u64).min(data.len() as u64) as usize;
+            (size == expected).then_some(()).ok_or(EIO)
+        })
+    }
+
+    pub(crate) fn retain_file_page(&mut self, page: FilePage) {
+        self.ram.retain(page);
+    }
+
+    pub(crate) fn release_file_page(&mut self, page: FilePage) {
+        if let Some(inode) = self.ram.release(page) {
+            self.collect(inode);
+        }
     }
 
     fn next_fd(&self, minimum: usize) -> Result<usize> {

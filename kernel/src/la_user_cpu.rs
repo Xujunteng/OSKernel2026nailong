@@ -14,13 +14,12 @@ mod suite_process;
 #[path = "la_suite_vm.rs"]
 mod suite_vm;
 
-/// Operations on per-process file descriptors while running an EXT4 suite.
+/// The mounted disk and the current suite's descriptor table also supply
+/// the physical file pages retained by a shared mapping.
 #[cfg(feature = "la-suite")]
-pub(crate) enum FileEvent {
-    Select(usize),
-    Fork(usize, usize),
-    Exit(usize),
-    Syscall(usize, [usize; 6]),
+pub(crate) struct SuiteFiles<'a, 'disk> {
+    pub descriptors: &'a mut crate::vfs::FileState,
+    pub disk: &'a mut crate::ext4::Ext4<'disk, crate::la_disk::Disk>,
 }
 
 #[repr(align(16384))]
@@ -78,7 +77,7 @@ impl SuiteSupervisor {
         elf: &[u8],
         path: &str,
         args: &[&str],
-        filesystem: impl FnMut(FileEvent) -> Option<isize>,
+        filesystem: &mut SuiteFiles<'_, '_>,
     ) -> Result<Stop, &'static str> {
         let process = ProcessIdentity {
             pid: self.next_child,
@@ -95,7 +94,7 @@ fn try_run(
     args: &[&str],
     process: ProcessIdentity,
     #[cfg(feature = "la-suite")] next_pid: &mut usize,
-    #[cfg(feature = "la-suite")] filesystem: impl FnMut(FileEvent) -> Option<isize>,
+    #[cfg(feature = "la-suite")] filesystem: &mut SuiteFiles<'_, '_>,
 ) -> Result<Stop, &'static str> {
     let pid = process.pid;
     assert!(

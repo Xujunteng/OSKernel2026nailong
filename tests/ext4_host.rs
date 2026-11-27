@@ -209,7 +209,13 @@ thread_local! {
 
 struct HostUser;
 
-static FILES: std::sync::Mutex<vfs::FileState> = std::sync::Mutex::new(vfs::FileState::new());
+static mut FILE_PAGES: vfs::FilePages = vfs::FilePages::new();
+// SAFETY: this pool is transferred only to FILES. All tests serialize file
+// operations and direct accesses to pinned pages through this mutex.
+static FILES: std::sync::Mutex<vfs::FileState> =
+    std::sync::Mutex::new(vfs::FileState::new(unsafe {
+        &mut *core::ptr::addr_of_mut!(FILE_PAGES)
+    }));
 
 impl vfs::User for HostUser {
     fn check(address: usize, len: usize, _write: bool) -> bool {
@@ -245,6 +251,131 @@ impl vfs::User for HostUser {
     }
 
     fn console_write(_: &[u8]) {}
+}
+
+#[test]
+fn shared_file_pages_alias_syscalls_and_outlive_unlink_and_close() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(2);
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"mapped\0").unwrap();
+    HostUser::store(16, b"abc").unwrap();
+    let open = [cwd, 0, 0o102, 0o600, 0, 0];
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open), 3);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 3, 0, 0, 0]),
+        3
+    );
+    let first = files.map_file_page(&mut fs, 3, 0, true).unwrap();
+    let alias = files.map_file_page(&mut fs, 3, 0, false).unwrap();
+    assert_eq!(first.address() % 4096, 0);
+    assert_eq!(first.address(), alias.address());
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]),
+        3
+    );
+    let page = first.address() as *mut u8;
+    // SAFETY: these independent pins keep this page live under the test mutex.
+    unsafe {
+        assert_eq!(page.add(1).read(), b'b');
+        assert_eq!(page.add(3).read(), 0);
+        page.add(1).write(b'Z');
+    }
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 67, [3, 24, 3, 0, 0, 0]),
+        3
+    );
+    USER.with_borrow(|user| assert_eq!(&user[24..27], b"aZc"));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 68, [3, 16, 1, 2, 0, 0]),
+        1
+    );
+    assert_eq!(unsafe { page.add(2).read() }, b'a');
+    // A write to mapping padding cannot silently extend the file or populate
+    // a gap subsequently created through ftruncate/pwrite.
+    unsafe { page.add(3).write(77) };
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 46, [3, 4, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(unsafe { page.add(3).read() }, 0);
+    unsafe { page.add(4).write(77) };
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 68, [3, 16, 1, 5, 0, 0]),
+        1
+    );
+    assert_eq!(unsafe { page.add(4).read() }, 0);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 46, [3, 0, 0, 0, 0, 0]),
+        -16
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 35, [cwd, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open), 3);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 3, 0, 0, 0]),
+        3
+    );
+    let new_file = files.map_file_page(&mut fs, 3, 0, true).unwrap();
+    assert_ne!(new_file.address(), first.address());
+    files.retain_file_page(first);
+    files.release_file_page(first);
+    files.release_file_page(alias);
+    assert_eq!(unsafe { page.add(1).read() }, b'Z');
+    files.release_file_page(first);
+    files.release_file_page(new_file);
+}
+
+#[test]
+fn mapped_disk_pages_check_access_keep_offsets_and_zero_pad_eof() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(2);
+    HostUser::store(0, b"file\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [-100isize as usize, 0, 0, 0, 0, 0]),
+        3
+    );
+    assert_eq!(files.map_file_page(&mut fs, 3, 0, true).unwrap_err(), -13);
+    assert_eq!(files.map_file_page(&mut fs, 42, 0, false).unwrap_err(), -9);
+    assert_eq!(files.map_file_page(&mut fs, 1, 0, false).unwrap_err(), -19);
+    assert_eq!(files.map_file_page(&mut fs, 3, 8, false).unwrap_err(), -22);
+    assert_eq!(
+        files.map_file_page(&mut fs, 3, 8192, false).unwrap_err(),
+        -6
+    );
+    let tail = files.map_file_page(&mut fs, 3, 4096, false).unwrap();
+    let second = files.map_file_page(&mut fs, 3, 4096, false).unwrap();
+    assert_eq!(tail.address(), second.address());
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]),
+        0
+    );
+    files.release_file_page(second);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    // SAFETY: this read-only pointer remains pinned even though fd 3 is closed.
+    unsafe {
+        let p = tail.address() as *const u8;
+        assert_eq!(p.read(), (4096 % 251) as u8);
+        assert_eq!(p.add(903).read(), (4999 % 251) as u8);
+        assert_eq!(p.add(904).read(), 0);
+        assert_eq!(p.add(4095).read(), 0);
+    }
+    files.release_file_page(tail);
 }
 
 #[test]

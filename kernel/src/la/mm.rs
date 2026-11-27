@@ -78,8 +78,9 @@ impl<'a> AddressSpace<'a> {
     /// Map one PLV3 page. Kernel aliases for the same backing use MAT=0.
     ///
     /// # Safety
-    /// The caller exclusively owns a full, aligned backing page for as long as
-    /// this mapping is used, and keeps Rust references out of user execution.
+    /// The caller keeps a full aligned backing page alive while mapped, using
+    /// ownership or a shared pin. No conflicting Rust references may remain
+    /// live while a user can write the page through any mapping.
     pub unsafe fn map_user(
         &mut self,
         va: usize,

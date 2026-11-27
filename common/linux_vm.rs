@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Linux process break and anonymous mappings for the two disk-suite kernels.
+//! Linux process break and memory mappings for the two disk-suite kernels.
 //! Backends receive page-aligned byte ranges. An allocation or replacement must
 //! either install the entire range or leave its prior backing intact.
 
@@ -16,11 +16,18 @@ const EINVAL: isize = -22;
 const ENOMEM: isize = -12;
 const EEXIST: isize = -17;
 const EOPNOTSUPP: isize = -95;
+const EOVERFLOW: isize = -75;
 const MAP_SHARED: usize = 1;
 const MAP_PRIVATE: usize = 2;
 const MAP_FIXED: usize = 0x10;
 const MAP_ANONYMOUS: usize = 0x20;
 const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileMapping {
+    pub fd: usize,
+    pub offset: usize,
+}
 
 #[derive(Clone, Copy)]
 pub struct VmLayout {
@@ -85,14 +92,11 @@ impl VmLayout {
     pub fn mmap(
         &mut self,
         args: [usize; 6],
-        map: impl FnOnce(Range<usize>, u8, bool) -> Result<(), isize>,
+        map: impl FnOnce(Range<usize>, u8, Option<FileMapping>) -> Result<(), isize>,
     ) -> isize {
-        let [addr, length, prot, flags, _fd, offset] = args;
+        let [addr, length, prot, flags, fd, offset] = args;
         if length == 0 || !offset.is_multiple_of(PAGE) || prot & !7 != 0 {
             return EINVAL;
-        }
-        if flags & MAP_ANONYMOUS == 0 {
-            return EOPNOTSUPP;
         }
         let shared = match flags & 3 {
             MAP_SHARED => true,
@@ -106,6 +110,17 @@ impl VmLayout {
         if count > PAGES - HEAP_PAGES {
             return ENOMEM;
         }
+        let file = if flags & MAP_ANONYMOUS != 0 {
+            None
+        } else {
+            if !shared {
+                return EOPNOTSUPP;
+            }
+            if offset.checked_add(count * PAGE).is_none() {
+                return EOVERFLOW;
+            }
+            Some(FileMapping { fd, offset })
+        };
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
         if fixed && !addr.is_multiple_of(PAGE) {
             return EINVAL;
@@ -141,7 +156,7 @@ impl VmLayout {
             page
         };
         let address = self.base + start * PAGE;
-        if let Err(errno) = map(address..address + count * PAGE, prot as u8, shared) {
+        if let Err(errno) = map(address..address + count * PAGE, prot as u8, file) {
             return errno;
         }
         self.pages[start..start + count]
@@ -202,6 +217,48 @@ mod tests {
                 Ok(())
             }),
             BASE
+        );
+    }
+
+    #[test]
+    fn file_request_preserves_descriptor_offset_and_previous_mapping_on_failure() {
+        let mut vm = VmLayout::new(BASE);
+        let req = [0, PAGE + 1, 3, MAP_SHARED, 7, 2 * PAGE];
+        let addr = vm.mmap(req, |range, prot, file| {
+            assert_eq!(range.len(), 2 * PAGE);
+            assert_eq!(prot, 3);
+            assert_eq!(
+                file,
+                Some(FileMapping {
+                    fd: 7,
+                    offset: 2 * PAGE
+                })
+            );
+            Ok(())
+        }) as usize;
+        assert!(vm.page_shared(addr + PAGE));
+        assert_eq!(
+            vm.mmap(
+                [addr, PAGE, 1, MAP_SHARED | MAP_FIXED, 8, 0],
+                |_, _, _| Err(-9)
+            ),
+            -9
+        );
+        assert_eq!(vm.page_prot(addr), Some(3));
+        assert_eq!(
+            vm.mmap([0, PAGE, 3, MAP_PRIVATE, 7, 0], |_, _, _| panic!()),
+            EOPNOTSUPP
+        );
+        assert_eq!(
+            vm.mmap([0, PAGE, 1, MAP_SHARED, 7, 1], |_, _, _| panic!()),
+            EINVAL
+        );
+        assert_eq!(
+            vm.mmap(
+                [0, PAGE, 1, MAP_SHARED, 7, usize::MAX & !(PAGE - 1)],
+                |_, _, _| panic!()
+            ),
+            EOVERFLOW
         );
     }
 

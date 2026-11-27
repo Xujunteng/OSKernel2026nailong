@@ -81,7 +81,7 @@ impl Tasks {
         &mut self,
         slot: usize,
         space: &mut AddressSpace<'_>,
-        fs: &mut impl FnMut(FileEvent) -> Option<isize>,
+        fs: &mut crate::vfs::FileState,
     ) {
         if self.active != slot {
             if matches!(self.slots[self.active].state, State::Ready | State::Waiting) {
@@ -98,7 +98,8 @@ impl Tasks {
         }
         let pid = self.slots[slot].id.pid;
         // Only slots whose descriptor state was created successfully are runnable.
-        assert_eq!(fs(FileEvent::Select(pid)), Some(0));
+        fs.select_process(pid)
+            .expect("runnable task has descriptors");
     }
 
     fn next_ready(&self) -> Option<usize> {
@@ -111,7 +112,7 @@ impl Tasks {
         &mut self,
         args: [usize; 6],
         next_pid: &mut usize,
-        fs: &mut impl FnMut(FileEvent) -> Option<isize>,
+        fs: &mut crate::vfs::FileState,
     ) -> Result<usize, isize> {
         if args[0] != SIGCHLD {
             return Err(-22); // no thread, shared-VM or namespace clones
@@ -130,13 +131,10 @@ impl Tasks {
             return Err(-11);
         }
         let parent = self.slots[self.active].id.pid;
-        suite_vm::fork(child)?;
-        match fs(FileEvent::Fork(parent, pid)) {
-            Some(0) => {}
-            error => {
-                suite_vm::discard(child);
-                return Err(error.unwrap_or(-38));
-            }
+        suite_vm::fork(child, fs)?;
+        if let Err(error) = fs.fork_process(parent, pid) {
+            suite_vm::discard(child, fs);
+            return Err(error);
         }
         *next_pid += 1;
         self.save(child);
@@ -206,9 +204,9 @@ impl Tasks {
         }
     }
 
-    fn finish(&mut self, wait_status: i32, fs: &mut impl FnMut(FileEvent) -> Option<isize>) {
+    fn finish(&mut self, wait_status: i32, fs: &mut crate::vfs::FileState) {
         let id = self.slots[self.active].id;
-        fs(FileEvent::Exit(id.pid));
+        fs.exit_process(id.pid);
         self.slots[self.active].state = if id.parent_pid == 1 {
             State::Free
         } else {
@@ -236,12 +234,11 @@ pub(super) fn run(
     context: Context,
     root: ProcessIdentity,
     next_pid: &mut usize,
-    mut fs: impl FnMut(FileEvent) -> Option<isize>,
+    fs: &mut SuiteFiles<'_, '_>,
 ) -> Stop {
-    if fs(FileEvent::Select(root.pid)) != Some(0) {
+    if fs.descriptors.select_process(root.pid).is_err() {
         return Stop::Fault;
     }
-    suite_vm::start();
     let mut tasks = Tasks::new(root, context);
     let mut root_stop = None;
     let mut first_enosys = None;
@@ -277,18 +274,18 @@ pub(super) fn run(
             if task.id.pid == root.pid {
                 root_stop = Some(stop);
             }
-            suite_vm::exit(space);
-            tasks.finish(status, &mut fs);
+            suite_vm::exit(space, fs.descriptors);
+            tasks.finish(status, fs.descriptors);
         } else {
             match id {
                 214 | 215 | 222 => {
-                    task.complete_syscall(suite_vm::syscall(id, args, space));
+                    task.complete_syscall(suite_vm::syscall(id, args, space, fs));
                     continue;
                 }
-                220 => match tasks.fork(args, next_pid, &mut fs) {
+                220 => match tasks.fork(args, next_pid, fs.descriptors) {
                     Ok(child) => {
                         forked += 1;
-                        tasks.switch(child, space, &mut fs);
+                        tasks.switch(child, space, fs.descriptors);
                         continue;
                     }
                     Err(error) => {
@@ -308,11 +305,13 @@ pub(super) fn run(
                 }
                 124 => task.complete_syscall(0), // sched_yield
                 _ => {
-                    let value = fs(FileEvent::Syscall(id, args)).unwrap_or_else(|| {
+                    let value = if crate::vfs::FileState::handles(id) {
+                        fs.descriptors.syscall::<UserMemory, _>(fs.disk, id, args)
+                    } else {
                         let outcome = la_user_dispatch(&task.context, &event, task.id, &mut None);
                         debug_assert!(!outcome.exited);
                         outcome.value
-                    });
+                    };
                     if value == -38 {
                         first_enosys.get_or_insert(id);
                     }
@@ -322,10 +321,11 @@ pub(super) fn run(
             }
         }
         match tasks.next_ready() {
-            Some(next) => tasks.switch(next, space, &mut fs),
+            Some(next) => tasks.switch(next, space, fs.descriptors),
             None => break,
         }
     }
+    suite_vm::finish(space, fs.descriptors);
     if let Some(id) = first_enosys {
         crate::println!("[c-suite] first enosys {}", id);
     }

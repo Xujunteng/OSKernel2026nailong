@@ -96,6 +96,9 @@ pub(super) fn finish_child(task: &Arc<TaskControlBlock>, code: i32) {
     }
     inner.task_status = TaskStatus::Zombie;
     inner.exit_code = code;
+    // wait4 needs the exit status only. Release this child's file-page pins
+    // and address space now, even if its parent waits much later.
+    inner.memory_set.recycle_data_pages();
     for orphan in inner.children.drain(..) {
         orphan.inner_exclusive_access().parent = None;
     }

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Physical backing for the disk suite's per-process Linux heap and anonymous VMAs.
-use super::linux_vm::{ARENA_PAGES, PAGE, VmLayout};
-use super::{FrameTracker, PTEFlags, PageTable, VirtAddr, frame_alloc};
+//! Physical backing for the disk suite's heap, anonymous VMAs and shared files.
+use super::linux_vm::{ARENA_PAGES, FileMapping, PAGE, VmLayout};
+use super::{FrameTracker, PTEFlags, PageTable, PhysPageNum, VirtAddr, frame_alloc};
+use crate::disk::PinnedFilePage;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -14,10 +15,48 @@ pub(super) struct GuestVm {
     pages: UserPages,
 }
 
-// Only accessible pages own a frame. PROT_NONE reservations are kept in the
-// layout without installing an Sv39 PTE.
+#[derive(Clone)]
+enum Backing {
+    Anonymous(Arc<FrameTracker>),
+    File(PinnedFilePage),
+}
+
+impl Backing {
+    fn ppn(&self) -> PhysPageNum {
+        match self {
+            Self::Anonymous(frame) => frame.ppn,
+            Self::File(page) => page.ppn(),
+        }
+    }
+}
+
+struct UserPage {
+    addr: usize,
+    backing: Backing,
+    prot: u8,
+}
+
+impl UserPage {
+    fn map(&self, table: &mut PageTable) {
+        if self.prot != 0 {
+            table.map(
+                VirtAddr::from(self.addr).floor(),
+                self.backing.ppn(),
+                leaf_flags(self.prot),
+            );
+        }
+    }
+
+    fn unmap(&self, table: &mut PageTable) {
+        if self.prot != 0 {
+            table.unmap(VirtAddr::from(self.addr).floor());
+        }
+    }
+}
+
+// PROT_NONE files retain their inode/page pin without installing a leaf.
 #[derive(Default)]
-struct UserPages(Vec<(usize, Arc<FrameTracker>)>);
+struct UserPages(Vec<UserPage>);
 
 fn leaf_flags(prot: u8) -> PTEFlags {
     let mut flags = PTEFlags::U;
@@ -36,9 +75,9 @@ fn leaf_flags(prot: u8) -> PTEFlags {
 
 impl UserPages {
     fn remove(&mut self, table: &mut PageTable, range: Range<usize>) {
-        self.0.retain(|(addr, _)| {
-            if range.contains(addr) {
-                table.unmap(VirtAddr::from(*addr).floor());
+        self.0.retain(|page| {
+            if range.contains(&page.addr) {
+                page.unmap(table);
                 false
             } else {
                 true
@@ -51,8 +90,9 @@ impl UserPages {
         table: &mut PageTable,
         range: Range<usize>,
         prot: u8,
+        file: Option<FileMapping>,
     ) -> Result<(), isize> {
-        if prot == 0 {
+        if prot == 0 && file.is_none() {
             self.remove(table, range);
             return Ok(());
         }
@@ -63,18 +103,31 @@ impl UserPages {
         let mut fresh = Vec::new();
         fresh.try_reserve_exact(count).map_err(|_| ENOMEM)?;
         self.0.try_reserve(count).map_err(|_| ENOMEM)?;
-        for addr in range.clone().step_by(PAGE) {
-            let frame = frame_alloc().ok_or(ENOMEM)?;
-            table
-                .prepare_leaf(VirtAddr::from(addr).floor())
-                .ok_or(ENOMEM)?;
-            fresh.push((addr, Arc::new(frame)));
+        if let Some(file) = file {
+            PinnedFilePage::pin_range(file.fd, file.offset, count, prot & 2 != 0, |page| {
+                fresh.push(Backing::File(page));
+            })?;
+        } else {
+            for _ in 0..count {
+                fresh.push(Backing::Anonymous(Arc::new(frame_alloc().ok_or(ENOMEM)?)));
+            }
         }
-        self.remove(table, range);
-        let flags = leaf_flags(prot);
-        for (addr, frame) in fresh {
-            table.map(VirtAddr::from(addr).floor(), frame.ppn, flags);
-            self.0.push((addr, frame));
+        if prot != 0 {
+            for addr in range.clone().step_by(PAGE) {
+                table
+                    .prepare_leaf(VirtAddr::from(addr).floor())
+                    .ok_or(ENOMEM)?;
+            }
+        }
+        self.remove(table, range.clone());
+        for (addr, backing) in range.step_by(PAGE).zip(fresh) {
+            let page = UserPage {
+                addr,
+                backing,
+                prot,
+            };
+            page.map(table);
+            self.0.push(page);
         }
         Ok(())
     }
@@ -98,26 +151,34 @@ impl GuestVm {
         self.pages
             .0
             .iter()
-            .filter(|(addr, _)| !self.layout.page_shared(*addr))
+            .filter(|page| !self.layout.page_shared(page.addr))
             .count()
     }
 
     pub(super) fn fork(&self, child: &mut PageTable) -> Self {
         let mut pages = Vec::with_capacity(self.pages.0.len());
-        for (addr, parent_frame) in &self.pages.0 {
-            let frame = if self.layout.page_shared(*addr) {
-                Arc::clone(parent_frame)
+        for parent in &self.pages.0 {
+            let backing = if self.layout.page_shared(parent.addr) {
+                parent.backing.clone()
             } else {
                 let frame = frame_alloc().expect("fork frame budget checked");
                 frame
                     .ppn
                     .get_bytes_array()
-                    .copy_from_slice(parent_frame.ppn.get_bytes_array());
-                Arc::new(frame)
+                    .copy_from_slice(parent.backing.ppn().get_bytes_array());
+                Backing::Anonymous(Arc::new(frame))
             };
-            let prot = self.layout.page_prot(*addr).expect("backed Linux VM page");
-            child.map(VirtAddr::from(*addr).floor(), frame.ppn, leaf_flags(prot));
-            pages.push((*addr, frame));
+            let prot = self
+                .layout
+                .page_prot(parent.addr)
+                .expect("reserved Linux VM page");
+            let page = UserPage {
+                addr: parent.addr,
+                backing,
+                prot,
+            };
+            page.map(child);
+            pages.push(page);
         }
         Self {
             layout: self.layout,
@@ -126,8 +187,8 @@ impl GuestVm {
     }
 
     pub(super) fn release(&self, table: &mut PageTable) {
-        for (addr, _) in &self.pages.0 {
-            table.unmap(VirtAddr::from(*addr).floor());
+        for page in &self.pages.0 {
+            page.unmap(table);
         }
     }
 
@@ -135,7 +196,7 @@ impl GuestVm {
         let pages = &mut self.pages;
         match id {
             214 => self.layout.brk(args[0], |range, prot| match prot {
-                Some(prot) => pages.replace(table, range, prot),
+                Some(prot) => pages.replace(table, range, prot, None),
                 None => {
                     pages.remove(table, range);
                     Ok(())
@@ -144,8 +205,8 @@ impl GuestVm {
             215 => self
                 .layout
                 .munmap(args[0], args[1], |range| pages.remove(table, range)),
-            222 => self.layout.mmap(args, |range, prot, _shared| {
-                pages.replace(table, range, prot)
+            222 => self.layout.mmap(args, |range, prot, file| {
+                pages.replace(table, range, prot, file)
             }),
             _ => -38,
         }

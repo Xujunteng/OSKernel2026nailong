@@ -89,7 +89,13 @@ pub fn run() -> ! {
 }
 
 #[cfg(feature = "la-suite")]
-static mut SUITE_FILES: crate::vfs::FileState = crate::vfs::FileState::new();
+static mut SUITE_FILE_PAGES: crate::vfs::FilePages = crate::vfs::FilePages::new();
+
+// SAFETY: the static pool is exclusively assigned to this FileState at
+// initialization and is never borrowed independently by the suite.
+#[cfg(feature = "la-suite")]
+static mut SUITE_FILES: crate::vfs::FileState =
+    crate::vfs::FileState::new(unsafe { &mut *addr_of_mut!(SUITE_FILE_PAGES) });
 
 #[cfg(feature = "la-suite")]
 static mut SUITE_ELF: [u8; crate::suite::MAX_ELF_BYTES] = [0; crate::suite::MAX_ELF_BYTES];
@@ -128,19 +134,11 @@ pub fn run() -> ! {
             _ => return Outcome::Load("cannot open case cwd"),
         };
         files.reset(cwd.inode);
-        use la_user_cpu::FileEvent;
-        match supervisor.run_child(elf, case.path, case.args, |event| match event {
-            FileEvent::Select(pid) => Some(files.select_process(pid).map_or_else(|e| e, |()| 0)),
-            FileEvent::Fork(parent, child) => {
-                Some(files.fork_process(parent, child).map_or_else(|e| e, |()| 0))
-            }
-            FileEvent::Exit(pid) => {
-                files.exit_process(pid);
-                Some(0)
-            }
-            FileEvent::Syscall(id, args) => crate::vfs::FileState::handles(id)
-                .then(|| files.syscall::<la_user_cpu::UserMemory, _>(&mut fs, id, args)),
-        }) {
+        let mut suite_files = la_user_cpu::SuiteFiles {
+            descriptors: files,
+            disk: &mut fs,
+        };
+        match supervisor.run_child(elf, case.path, case.args, &mut suite_files) {
             Ok(la_user_cpu::Stop::Exit(code)) => Outcome::Exit(code),
             Ok(la_user_cpu::Stop::Fault) => Outcome::Fault,
             Err(reason) => Outcome::Load(reason),

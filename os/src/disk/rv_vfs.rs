@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Single-hart adapter for Linux file syscalls in the RV disk profile.
 use super::{
-    DISK, ext4,
-    vfs::{FileState, User},
+    BlockDevice, DISK, ext4,
+    vfs::{FilePage, FilePages, FileState, User},
 };
 use crate::mm::{self, UserAccess, UserStringError};
 use crate::sync::UPSafeCell;
 use crate::task::current_user_token;
-// SAFETY: only this hart's boot runner and synchronous syscalls access FILES.
-static FILES: UPSafeCell<FileState> = unsafe { UPSafeCell::new(FileState::new()) };
+static mut FILE_PAGES: FilePages = FilePages::new();
+// SAFETY: FILES exclusively owns the static page pool. Only this hart's boot
+// runner and synchronous syscalls operate on FILES, with the user task stopped.
+static FILES: UPSafeCell<FileState> =
+    unsafe { UPSafeCell::new(FileState::new(&mut *core::ptr::addr_of_mut!(FILE_PAGES))) };
 
 pub(crate) fn set_cwd(path: &str) -> Result<(), ext4::Error> {
     let mut disk = DISK.exclusive_access();
@@ -24,21 +27,21 @@ pub(crate) fn set_cwd(path: &str) -> Result<(), ext4::Error> {
     Ok(())
 }
 
+fn with_files<T>(
+    op: impl FnOnce(&mut FileState, &mut ext4::Ext4<'_, BlockDevice>) -> Result<T, isize>,
+) -> Result<T, isize> {
+    let mut disk = DISK.exclusive_access();
+    let mut fs = ext4::Ext4::open_quiet(disk.as_mut().ok_or(-5isize)?).map_err(|_| -5isize)?;
+    let mut files = FILES.exclusive_access();
+    let task = crate::task::current_task().expect("running disk process");
+    files.select_process(task.getpid())?;
+    op(&mut files, &mut fs)
+}
+
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     FileState::handles(id).then(|| {
-        let mut disk = DISK.exclusive_access();
-        let Some(device) = disk.as_mut() else {
-            return -5;
-        };
-        let Ok(mut fs) = ext4::Ext4::open_quiet(device) else {
-            return -5;
-        };
-        let mut files = FILES.exclusive_access();
-        let task = crate::task::current_task().expect("running disk process");
-        if let Err(error) = files.select_process(task.getpid()) {
-            return error;
-        }
-        files.syscall::<UserMemory, _>(&mut fs, id, args)
+        with_files(|files, fs| Ok(files.syscall::<UserMemory, _>(fs, id, args)))
+            .unwrap_or_else(|error| error)
     })
 }
 
@@ -48,6 +51,52 @@ pub(crate) fn fork_files(parent: usize, child: usize) -> Result<(), isize> {
 
 pub(crate) fn exit_files(pid: usize) {
     FILES.exclusive_access().exit_process(pid);
+}
+
+/// Owns one pin on the VFS backing page, independently of the fd's lifetime.
+pub(crate) struct PinnedFilePage(FilePage);
+
+impl PinnedFilePage {
+    /// Keep disk and file-table lookups outside the per-page loop. The caller
+    /// owns any pages accepted before an error and drops them after we return.
+    pub(crate) fn pin_range(
+        fd: usize,
+        offset: usize,
+        count: usize,
+        writable: bool,
+        mut accept: impl FnMut(Self),
+    ) -> Result<(), isize> {
+        with_files(|files, fs| {
+            for index in 0..count {
+                let page = files.map_file_page(
+                    fs,
+                    fd,
+                    offset + index * crate::config::PAGE_SIZE,
+                    writable,
+                )?;
+                accept(Self(page));
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn ppn(&self) -> mm::PhysPageNum {
+        // RV directly maps the kernel's static RAM and read-only page caches.
+        mm::PhysAddr::from(self.0.address()).into()
+    }
+}
+
+impl Clone for PinnedFilePage {
+    fn clone(&self) -> Self {
+        FILES.exclusive_access().retain_file_page(self.0);
+        Self(self.0)
+    }
+}
+
+impl Drop for PinnedFilePage {
+    fn drop(&mut self) {
+        FILES.exclusive_access().release_file_page(self.0);
+    }
 }
 
 struct UserMemory;

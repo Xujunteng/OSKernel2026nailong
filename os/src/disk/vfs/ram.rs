@@ -2,14 +2,54 @@
 //! Bounded, volatile workspace for newly created files and directories.
 use super::Metadata;
 use super::{EINVAL, ENOENT, Result};
+use core::cell::UnsafeCell;
 
-const BLOCK: usize = 4096;
+pub(super) const BLOCK: usize = 4096;
 const PAGE_COUNT: usize = 2048;
 const MAX_FILE_PAGES: usize = 1024;
 pub(super) const SLOTS: usize = 32;
 pub(super) const FIRST_INODE: u32 = u32::MAX - SLOTS as u32 + 1;
 const ENOSPC: isize = -28;
 const EFBIG: isize = -27;
+
+#[repr(C, align(4096))]
+struct Block(UnsafeCell<[u8; BLOCK]>);
+
+/// Stable backing independent of the file tables. Each kernel transfers a
+/// distinct static pool into its FileState once, before running any guest.
+pub(crate) struct FilePages([Block; PAGE_COUNT]);
+
+// SAFETY: a Ram owns exclusive access to the pool at construction; all later
+// host access is serialized by its FileState, and the single guest hart is
+// stopped while the kernel reads or writes a file. No slice escapes an I/O call.
+unsafe impl Sync for FilePages {}
+
+impl FilePages {
+    pub(crate) const fn new() -> Self {
+        Self([const { Block(UnsafeCell::new([0; BLOCK])) }; PAGE_COUNT])
+    }
+
+    fn edit<T>(&self, slot: usize, f: impl FnOnce(&mut [u8; BLOCK]) -> T) -> T {
+        // SAFETY: the serialized access rule above covers the entire closure.
+        unsafe { f(&mut *self.0[slot].0.get()) }
+    }
+}
+
+/// One reference to a file's physical page. The VM either retains a second
+/// reference on fork or shares ownership of this one until the final unmap.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FilePage {
+    inode: u32,
+    slot: u16,
+    generation: u64,
+    address: usize,
+}
+
+impl FilePage {
+    pub(crate) fn address(self) -> usize {
+        self.address
+    }
+}
 
 struct Node {
     live: bool,
@@ -38,24 +78,57 @@ impl Node {
     fn name(&self) -> &[u8] {
         &self.name[..usize::from(self.name_len)]
     }
+
+    // A mapped writer can touch bytes after EOF in the final partial page.
+    // If ftruncate or a sparse write later exposes those bytes, the new file
+    // region must read as zero regardless of what its old padding held.
+    fn zero_growth_gap(&self, pool: &FilePages, end: usize) {
+        let within = self.size % BLOCK;
+        if within == 0 || end <= self.size {
+            return;
+        }
+        let page = self.pages[self.size / BLOCK];
+        if page != 0 {
+            let count = (end - self.size).min(BLOCK - within);
+            pool.edit(usize::from(page - 1), |data| {
+                data[within..within + count].fill(0)
+            });
+        }
+    }
 }
 
 pub(super) struct Ram {
     nodes: [Node; SLOTS],
     allocated: [bool; PAGE_COUNT],
-    data: [[u8; BLOCK]; PAGE_COUNT],
+    pool: &'static FilePages,
+    pins: [u16; PAGE_COUNT],
+    // Only immutable disk pages use this cache. Writable temporary files use
+    // their native node page table for both syscalls and hardware mappings.
+    disk_keys: [Option<(u32, u64)>; PAGE_COUNT],
+    generation: u64,
 }
 
 impl Ram {
-    pub(super) const fn new() -> Self {
+    pub(super) const fn new(pool: &'static mut FilePages) -> Self {
         Self {
             nodes: [const { Node::EMPTY }; SLOTS],
             allocated: [false; PAGE_COUNT],
-            data: [[0; BLOCK]; PAGE_COUNT],
+            pool,
+            pins: [0; PAGE_COUNT],
+            disk_keys: [None; PAGE_COUNT],
+            generation: 0,
         }
     }
 
     pub(super) fn reset(&mut self) {
+        // The suite stops the previous address space before a new case.
+        // A delayed unpin from a retired VM must never affect the next case.
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("file suite generation");
+        self.pins.fill(0);
+        self.disk_keys.fill(None);
         self.allocated.fill(false);
         for node in &mut self.nodes {
             *node = Node::EMPTY;
@@ -146,6 +219,13 @@ impl Ram {
         }
         let node = &mut self.nodes[index];
         if node.live && !node.linked {
+            if node
+                .pages
+                .iter()
+                .any(|&p| p != 0 && self.pins[usize::from(p - 1)] != 0)
+            {
+                return None;
+            }
             let parent = node.parent;
             for &page in &node.pages {
                 if page != 0 {
@@ -196,7 +276,9 @@ impl Ram {
             if page == 0 {
                 bytes.fill(0);
             } else {
-                bytes.copy_from_slice(&self.data[usize::from(page - 1)][within..within + count]);
+                self.pool.edit(usize::from(page - 1), |data| {
+                    bytes.copy_from_slice(&data[within..within + count])
+                });
             }
             done += count;
         }
@@ -224,6 +306,7 @@ impl Ram {
         if self.allocated.iter().filter(|&&used| !used).count() < needed {
             return Err(ENOSPC);
         }
+        node.zero_growth_gap(self.pool, offset);
         let mut done = 0;
         while done < input.len() {
             let position = offset + done;
@@ -233,11 +316,12 @@ impl Ram {
             if *page == 0 {
                 let index = self.allocated.iter().position(|&used| !used).unwrap();
                 self.allocated[index] = true;
-                self.data[index].fill(0);
+                self.pool.edit(index, |data| data.fill(0));
                 *page = index as u16 + 1;
             }
-            self.data[usize::from(*page - 1)][within..within + count]
-                .copy_from_slice(&input[done..done + count]);
+            self.pool.edit(usize::from(*page - 1), |data| {
+                data[within..within + count].copy_from_slice(&input[done..done + count])
+            });
             done += count;
         }
         node.size = node.size.max(end);
@@ -252,6 +336,14 @@ impl Ram {
         let size = size as usize;
         let node = &mut self.nodes[Self::index(inode)?];
         if size < node.size {
+            // Without cross-address-space PTE invalidation, removing an entire
+            // pinned page would let an old mapping address a recycled frame.
+            if node.pages[size.div_ceil(BLOCK)..]
+                .iter()
+                .any(|&p| p != 0 && self.pins[usize::from(p - 1)] != 0)
+            {
+                return Err(-16); // EBUSY
+            }
             for page in &mut node.pages[size.div_ceil(BLOCK)..] {
                 if *page != 0 {
                     self.allocated[usize::from(*page - 1)] = false;
@@ -261,11 +353,84 @@ impl Ram {
             if !size.is_multiple_of(BLOCK) {
                 let page = node.pages[size / BLOCK];
                 if page != 0 {
-                    self.data[usize::from(page - 1)][size % BLOCK..].fill(0);
+                    self.pool
+                        .edit(usize::from(page - 1), |data| data[size % BLOCK..].fill(0));
                 }
             }
         }
+        node.zero_growth_gap(self.pool, size);
         node.size = size;
         Ok(())
+    }
+
+    fn pin(&mut self, inode: u32, slot: usize) -> FilePage {
+        // The number of live PTEs is bounded by the suite VM arenas/tasks.
+        self.pins[slot] = self.pins[slot].checked_add(1).expect("file map refcount");
+        FilePage {
+            inode,
+            slot: slot as u16,
+            generation: self.generation,
+            address: self.pool.0[slot].0.get().expose_provenance(),
+        }
+    }
+
+    pub(super) fn map_ram(&mut self, inode: u32, position: usize) -> Result<FilePage> {
+        let entry = &mut self.nodes[Self::index(inode)?].pages[position / BLOCK];
+        if *entry == 0 {
+            let slot = self
+                .allocated
+                .iter()
+                .position(|&used| !used)
+                .ok_or(ENOSPC)?;
+            self.pool.edit(slot, |data| data.fill(0));
+            self.allocated[slot] = true;
+            *entry = slot as u16 + 1;
+        }
+        let slot = usize::from(*entry - 1);
+        Ok(self.pin(inode, slot))
+    }
+
+    pub(super) fn map_disk(
+        &mut self,
+        inode: u32,
+        position: u64,
+        read: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<FilePage> {
+        let key = Some((inode, position));
+        if let Some(slot) = self.disk_keys.iter().position(|&entry| entry == key) {
+            return Ok(self.pin(inode, slot));
+        }
+        let slot = self
+            .allocated
+            .iter()
+            .position(|&used| !used)
+            .ok_or(-12isize)?;
+        self.pool.edit(slot, |data| {
+            data.fill(0);
+            read(data)
+        })?;
+        self.allocated[slot] = true;
+        self.disk_keys[slot] = key;
+        Ok(self.pin(inode, slot))
+    }
+
+    pub(super) fn retain(&mut self, page: FilePage) {
+        assert_eq!(self.generation, page.generation);
+        self.pin(page.inode, usize::from(page.slot));
+    }
+
+    pub(super) fn release(&mut self, page: FilePage) -> Option<u32> {
+        if page.generation != self.generation {
+            return None;
+        }
+        let slot = usize::from(page.slot);
+        self.pins[slot] = self.pins[slot].checked_sub(1).expect("mapped file page");
+        if self.pins[slot] != 0 {
+            return None;
+        }
+        if self.disk_keys[slot].take().is_some() {
+            self.allocated[slot] = false;
+        }
+        Some(page.inode)
     }
 }
