@@ -102,9 +102,8 @@ impl Ram {
     }
 
     pub(super) fn add(&mut self, parent: u32, name: &[u8], mode: u16) -> Result<u32> {
-        if parent >= FIRST_INODE && !self.get(parent)?.linked {
-            return Err(ENOENT);
-        }
+        self.check_parent(parent)?;
+        let name_len = u8::try_from(name.len()).map_err(|_| EINVAL)?;
         let index = self
             .nodes
             .iter()
@@ -115,13 +114,41 @@ impl Ram {
         node.linked = true;
         node.parent = parent;
         node.mode = mode;
-        node.name_len = u8::try_from(name.len()).map_err(|_| EINVAL)?;
+        node.name_len = name_len;
         node.name[..name.len()].copy_from_slice(name);
         Ok(Self::inode(index))
     }
 
     pub(super) fn parent(&self, inode: u32) -> Result<u32> {
         Ok(self.get(inode)?.parent)
+    }
+
+    fn check_parent(&self, inode: u32) -> Result<()> {
+        if inode >= FIRST_INODE && !self.get(inode)?.linked {
+            return Err(ENOENT);
+        }
+        Ok(())
+    }
+
+    pub(super) fn rename(
+        &mut self,
+        inode: u32,
+        parent: u32,
+        name: &[u8],
+        replaced: Option<u32>,
+    ) -> Result<()> {
+        self.check_parent(parent)?;
+        self.get(inode)?;
+        let source = Self::index(inode)?;
+        let name_len = u8::try_from(name.len()).map_err(|_| EINVAL)?;
+        if let Some(target) = replaced {
+            self.detach(target)?;
+        }
+        let node = &mut self.nodes[source];
+        node.parent = parent;
+        node.name_len = name_len;
+        node.name[..name.len()].copy_from_slice(name);
+        Ok(())
     }
 
     pub(super) fn linked_name(&self, inode: u32) -> Result<&[u8]> {

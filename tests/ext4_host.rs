@@ -303,6 +303,49 @@ fn temporary_file_writes_append_sparse_truncate_and_survive_unlink() {
 }
 
 #[test]
+fn rename_preserves_open_files_cwd_and_lower_namespace() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(2);
+    for (address, name) in [
+        (0, &b"from\0"[..]),
+        (16, b"to\0"),
+        (32, b"from/child\0"),
+        (48, b"file\0"),
+        (64, b"/moved\0"),
+        (80, b"/to\0"),
+    ] {
+        HostUser::store(address, name).unwrap();
+    }
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 0, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(56, [cwd, 16, 0o102, 0o600, 0, 0]), 4);
+    assert_eq!(call(64, [4, 48, 4, 0, 0, 0]), 4);
+    assert_eq!(call(276, [cwd, 0, cwd, 16, 1, 0]), -17);
+    assert_eq!(call(38, [cwd, 0, cwd, 48, 0, 0]), -30);
+    assert_eq!(call(38, [cwd, 0, cwd, 16, 0, 0]), 0);
+    assert_eq!(call(56, [cwd, 0, 0, 0, 0, 0]), -2);
+    assert_eq!(call(56, [cwd, 16, 0, 0, 0, 0]), 5);
+    assert_eq!(call(63, [5, 96, 4, 0, 0, 0]), 0);
+    assert_eq!(call(67, [4, 96, 4, 0, 0, 0]), 4);
+    USER.with_borrow(|user| assert_eq!(&user[96..100], b"file"));
+
+    assert_eq!(call(34, [cwd, 0, 0o700, 0, 0, 0]), 0);
+    assert_eq!(call(34, [cwd, 32, 0o700, 0, 0, 0]), 0);
+    assert_eq!(call(276, [cwd, 0, cwd, 32, 0, 0]), -22);
+    assert_eq!(call(49, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(38, [cwd, 64, cwd, 80, 0, 0]), -2);
+    HostUser::store(112, b"/from\0").unwrap();
+    assert_eq!(call(38, [cwd, 112, cwd, 80, 0, 0]), -20);
+    assert_eq!(call(38, [cwd, 112, cwd, 64, 0, 0]), 0);
+    assert_eq!(call(17, [128, 32, 0, 0, 0, 0]), 13);
+    USER.with_borrow(|user| assert_eq!(&user[128..141], b"/moved/child\0"));
+}
+
+#[test]
 fn nonblocking_pipe_poll_and_duplicate_writer_lifetime() {
     use vfs::User;
     let mut image = sample();

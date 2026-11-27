@@ -6,6 +6,8 @@ mod pipe;
 use pipe::{PIPE_BUF, Pipes};
 #[path = "vfs/ram.rs"]
 mod ram;
+#[path = "vfs/rename.rs"]
+mod rename;
 use ram::{FIRST_INODE, Ram};
 
 type Result<T> = core::result::Result<T, isize>;
@@ -118,7 +120,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 34 | 35 | 46 | 49 | 56 | 57 | 59 | 61..=68 | 73 | 78..=80 | 291)
+        matches!(id, 17 | 23..=25 | 34 | 35 | 38 | 46 | 49 | 56 | 57 | 59 | 61..=68 | 73 | 78..=80 | 276 | 291)
     }
 
     pub(crate) fn syscall<U: User, R: ReadAt>(
@@ -136,6 +138,7 @@ impl FileState {
             25 => self.fcntl(a, b, c),
             34 => self.mkdir::<U, R>(fs, a, b, c as u16),
             35 => self.unlink::<U, R>(fs, a, b, c),
+            38 | 276 => self.rename::<U, R>(fs, a, b, c, d, if id == 38 { 0 } else { e }),
             46 => self.truncate(a, b as i64),
             49 => self.chdir::<U, R>(fs, a),
             56 => self.open::<U, R>(fs, a, b, c, d as u16),
