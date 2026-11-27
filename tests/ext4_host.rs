@@ -310,6 +310,37 @@ fn temporary_file_writes_append_sparse_truncate_and_survive_unlink() {
 }
 
 #[test]
+fn directory_index_checks_all_blocks_before_serving_a_lookup() {
+    use vfs::User;
+    for corrupt in [false, true] {
+        let mut image = sample();
+        let root = &mut image.0[8192 + 256..][..256];
+        put32(root, 4, 8192);
+        put16(root, 0x38, 2);
+        put32(root, 0x3c, 8);
+        image.0.copy_within(3 * 4096..4 * 4096, 8 * 4096);
+        let second = &mut image.0[9 * 4096..][..4096];
+        put32(second, 0, 3);
+        put16(second, 4, if corrupt { 0 } else { 4096 });
+        second[6..12].copy_from_slice(b"\x04\x01more");
+        let mut fs = Ext4::open(&mut image).unwrap();
+        let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+        files.reset(2);
+        HostUser::store(0, b"file\0").unwrap();
+        HostUser::store(8, b"more\0").unwrap();
+        let cwd = -100isize as usize;
+        let mut open = |ptr| files.syscall::<HostUser, _>(&mut fs, 56, [cwd, ptr, 0, 0, 0, 0]);
+        if corrupt {
+            assert_eq!(open(0), -5);
+            assert_eq!(open(8), -5);
+        } else {
+            assert_eq!(open(0), 3);
+            assert_eq!(open(8), 4);
+        }
+    }
+}
+
+#[test]
 fn utimensat_requires_realtime_and_preserves_omitted_fields() {
     use vfs::User;
     let mut image = sample();

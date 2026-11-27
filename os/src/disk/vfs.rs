@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Filesystem and Linux fd operations shared by the single-process suite runners.
 use super::ext4::{self, Ext4, Metadata, ReadAt};
+use core::cell::RefCell;
+#[path = "vfs/dir_index.rs"]
+mod dir_index;
+use dir_index::DirIndex;
 #[path = "vfs/pipe.rs"]
 mod pipe;
 use pipe::{PIPE_BUF, Pipes};
@@ -95,6 +99,7 @@ pub(crate) struct FileState {
     files: [Option<OpenFile>; MAX_FDS],
     ram: Ram,
     pipes: Pipes,
+    directory_index: RefCell<DirIndex>,
 }
 
 impl FileState {
@@ -106,6 +111,7 @@ impl FileState {
             files: [None; MAX_FDS],
             ram: Ram::new(),
             pipes: Pipes::new(),
+            directory_index: RefCell::new(DirIndex::new()),
         }
     }
 
@@ -114,6 +120,7 @@ impl FileState {
     }
 
     pub(crate) fn start_case(&mut self, cwd: u32, workspace: Option<&'static str>) {
+        self.directory_index.get_mut().invalidate();
         if workspace.is_some() && workspace == self.workspace {
             let old = core::mem::replace(&mut self.cwd, cwd);
             for fd in 0..MAX_FDS {
@@ -428,6 +435,13 @@ impl FileState {
         }
         if parent >= FIRST_INODE {
             return Err(ENOENT);
+        }
+        // A single EXT4 block is cheaper to scan than to index.
+        if directory.size > 4096 {
+            let indexed = self.directory_index.borrow_mut().lookup(fs, parent, name)?;
+            if let Some(inode) = indexed {
+                return fs.metadata(inode.ok_or(ENOENT)?).map_err(errno);
+            }
         }
         fs.child(parent, name).map_err(errno)
     }
