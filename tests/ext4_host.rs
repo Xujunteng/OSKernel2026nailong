@@ -303,6 +303,42 @@ fn temporary_file_writes_append_sparse_truncate_and_survive_unlink() {
 }
 
 #[test]
+fn positional_vectors_write_real_bytes_without_changing_shared_offset() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(2);
+    HostUser::store(0, b"vectors\0").unwrap();
+    HostUser::store(32, b"abc").unwrap();
+    HostUser::store(48, b"defg").unwrap();
+    let put_vector = |at, address: usize, len: usize| {
+        HostUser::store(at, &address.to_le_bytes()).unwrap();
+        HostUser::store(at + 8, &len.to_le_bytes()).unwrap();
+    };
+    put_vector(64, 32, 3);
+    put_vector(80, 48, 4);
+    put_vector(96, 160, 2);
+    put_vector(112, 176, 12);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 0, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(23, [3, 0, 0, 0, 0, 0]), 4);
+    assert_eq!(call(62, [3, 27, 0, 0, 0, 0]), 27);
+    assert_eq!(call(70, [4, 64, 2, 4094, 0, 0]), 7);
+    assert_eq!(call(82, [4, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(83, [1, 0, 0, 0, 0, 0]), -22);
+    assert_eq!(call(69, [4, 96, 2, 4094, 0, 0]), 7);
+    assert_eq!(call(69, [4, 96, 2, 1 << 32, 0, 0]), 0);
+    assert_eq!(call(70, [4, 64, 2, usize::MAX, 0, 0]), -22);
+    assert_eq!(call(62, [3, 0, 1, 0, 0, 0]), 27);
+    USER.with_borrow(|user| {
+        assert_eq!(&user[160..162], b"ab");
+        assert_eq!(&user[176..181], b"cdefg");
+    });
+}
+
+#[test]
 fn workspace_retains_linked_files_only_in_matching_scope() {
     use vfs::User;
     let mut image = sample();

@@ -138,7 +138,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 34 | 35 | 38 | 46 | 49 | 56 | 57 | 59 | 61..=68 | 73 | 78..=80 | 276 | 291)
+        matches!(id, 17 | 23..=25 | 34 | 35 | 38 | 46 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 276 | 291)
     }
 
     pub(crate) fn syscall<U: User, R: ReadAt>(
@@ -172,13 +172,22 @@ impl FileState {
                 id == 64 || id == 68,
                 (id >= 67).then_some(d as i64),
             ),
-            65 | 66 => self.vector::<U, R>(fs, a, b, c, id == 66),
+            // On the native 64-bit Linux ABI, pos_l contains the full offset.
+            65 | 66 | 69 | 70 => self.vector::<U, R>(
+                fs,
+                a,
+                b,
+                c,
+                id == 66 || id == 70,
+                (id >= 69).then_some(d as i64),
+            ),
             73 => self.poll::<U>(a, b, c, d),
             78 => self.read_link::<U, R>(fs, a, b, c, d),
             79 => self.stat_at::<U, R>(fs, a, b, c, d),
             80 => self
                 .fd_metadata(fs, a)
                 .and_then(|meta| write_stat::<U>(b, meta)),
+            82 | 83 => self.sync_file(a),
             291 if d & 0x8000_0000 == 0 => self
                 .metadata_at::<U, R>(fs, a, b, c)
                 .and_then(|meta| write_statx::<U>(e, meta)),
@@ -862,13 +871,20 @@ impl FileState {
         ptr: usize,
         vectors: usize,
         write: bool,
+        offset: Option<i64>,
     ) -> Result<usize> {
+        if offset.is_some_and(|position| position < 0) {
+            return Err(EINVAL);
+        }
         let (_, file) = self.open_file(fd)?;
         if (write && file.flags & 3 == 0) || (!write && file.flags & 3 == 1) {
             return Err(EBADF);
         }
         if vectors > 1024 {
             return Err(EINVAL);
+        }
+        if offset.is_some() && !matches!(file.object, Object::Node(_)) {
+            return Err(ESPIPE);
         }
         if !U::check(ptr, vectors * 16, false) {
             return Err(EFAULT);
@@ -901,7 +917,15 @@ impl FileState {
             if len == 0 {
                 continue;
             }
-            match self.io::<U, R>(fs, fd, base, len, write, None) {
+            let position = match offset {
+                Some(start) => match start.checked_add(total as i64) {
+                    Some(position) => Some(position),
+                    None if total != 0 => break,
+                    None => return Err(EINVAL),
+                },
+                None => None,
+            };
+            match self.io::<U, R>(fs, fd, base, len, write, position) {
                 Ok(count) => {
                     total += count;
                     if count < len {
@@ -913,6 +937,15 @@ impl FileState {
             }
         }
         Ok(total)
+    }
+
+    fn sync_file(&self, fd: usize) -> Result<usize> {
+        // Disk nodes are immutable and RAM writes already reach the volatile
+        // backing pages before returning. Neither has pending storage I/O.
+        match self.open_file(fd)?.1.object {
+            Object::Node(_) => Ok(0),
+            _ => Err(EINVAL),
+        }
     }
 
     fn getdents<U: User, R: ReadAt>(
