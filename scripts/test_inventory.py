@@ -30,6 +30,26 @@ def json_write(path, value):
     temporary.replace(path)
 
 
+def verify_judge(directory):
+    root = directory.resolve(strict=True)
+    head = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
+    dirty = subprocess.check_output(["git", "-C", root, "status", "--porcelain", "--untracked-files=no"])
+    if head != JUDGE_COMMIT or dirty:
+        raise ValueError(f"judge must be a clean checkout of {JUDGE_COMMIT}")
+    return root
+
+
+def judge_script(directory, name):
+    return directory / "kernel" / "judge" / f"judge_{name}.py"
+
+
+def score(directory, name, serial):
+    import sys
+    result = subprocess.run([sys.executable, str(judge_script(directory, name))],
+                            input=serial, capture_output=True, check=True, timeout=30)
+    return json.loads(result.stdout)
+
+
 class Image:
     def __init__(self, path, arch):
         self.path = path.resolve(strict=True)
@@ -233,8 +253,23 @@ def main():
     parser.add_argument("--rv-image", type=Path, required=True)
     parser.add_argument("--la-image", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--judge", type=Path, help="pinned public judge checkout")
     args = parser.parse_args()
     combinations, images = [], {}
+    judge = verify_judge(args.judge) if args.judge else None
+    judges = {}
+    if judge:
+        for libc in ("musl", "glibc"):
+            for group in GROUPS:
+                if group == "libctest" and libc == "glibc":
+                    continue
+                name = f"{group}-{libc}"
+                path = judge_script(judge, name)
+                judges[name] = {
+                    "path": str(path.relative_to(judge)),
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "names": [item["name"] for item in score(judge, name, b"")],
+                }
     for arch, path in (("rv", args.rv_image), ("la", args.la_image)):
         image = Image(path, arch)
         with image.path.open("rb") as raw:
@@ -249,7 +284,8 @@ def main():
                     print(arch, libc, group, len(group_data["cases"]), flush=True)
     json_write(args.output, {"schema": 1, "scope": "historical-image",
                              "public_judge_commit": JUDGE_COMMIT,
-                             "images": images, "combinations": combinations})
+                             "images": images, "public_judge_catalog": judges,
+                             "combinations": combinations})
 
 
 if __name__ == "__main__":

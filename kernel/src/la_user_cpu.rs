@@ -20,7 +20,7 @@ static WROTE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(not(feature = "la-suite"))]
 pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
-    match try_run(elf, path, pid, |_, _| None) {
+    match try_run(elf, path, &[], pid, |_, _| None) {
         Ok(Stop::Exit(code)) => code,
         Ok(Stop::Fault) => panic!("LoongArch disk user fault"),
         Err(reason) => panic!("LoongArch user ELF: {reason}"),
@@ -35,6 +35,7 @@ pub enum Stop {
 pub fn try_run(
     elf: &[u8],
     path: &str,
+    args: &[&str],
     pid: usize,
     mut filesystem: impl FnMut(usize, [usize; 6]) -> Option<isize>,
 ) -> Result<Stop, &'static str> {
@@ -54,6 +55,7 @@ pub fn try_run(
         la_user_elf::prepare(
             elf,
             path,
+            args,
             &mut *addr_of_mut!(IMAGE.0),
             &mut *addr_of_mut!(STACK.0),
             PAGE_SIZE,

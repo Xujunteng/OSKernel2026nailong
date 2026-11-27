@@ -67,7 +67,7 @@ pub(crate) struct Image {
 pub(crate) struct InitialStack {
     pub(crate) sp: usize,
     pub(crate) arg_address: usize,
-    pub(crate) words: [usize; 32],
+    pub(crate) words: [usize; 64],
     pub(crate) count: usize,
 }
 
@@ -77,6 +77,7 @@ impl Image {
     pub(crate) fn initial_stack(
         &self,
         argv0: &str,
+        args: &[&str],
         size: usize,
         runtime_page_size: usize,
     ) -> Result<InitialStack, &'static str> {
@@ -88,17 +89,37 @@ impl Image {
             .checked_add(size)
             .filter(|top| *top < USER_LIMIT)
             .ok_or("first-case stack address overflow")?;
-        let arg_address = top - argv0.len() - 1;
+        if args.len() > 32
+            || args
+                .iter()
+                .any(|arg| arg.len() > 4095 || arg.as_bytes().contains(&0))
+        {
+            return Err("too many or invalid Linux arguments");
+        }
+        let length = argv0.len() + 1 + args.iter().map(|arg| arg.len() + 1).sum::<usize>();
+        if length > size {
+            return Err("first-case stack overflow");
+        }
+        let arg_address = top - length;
         let mut stack = InitialStack {
             sp: 0,
             arg_address,
-            words: [0; 32],
-            count: 4,
+            words: [0; 64],
+            count: args.len() + 4,
         };
-        stack.words[..4].copy_from_slice(&[1, arg_address, 0, 0]);
+        stack.words[0] = args.len() + 1;
+        let mut address = arg_address;
+        for (index, arg) in core::iter::once(argv0)
+            .chain(args.iter().copied())
+            .enumerate()
+        {
+            stack.words[index + 1] = address;
+            address += arg.len() + 1;
+        }
         if self.phdr != 0 {
-            stack.words[4..10].copy_from_slice(&[3, self.phdr, 4, 56, 5, self.phnum]);
-            stack.count = 10;
+            stack.words[stack.count..stack.count + 6]
+                .copy_from_slice(&[3, self.phdr, 4, 56, 5, self.phnum]);
+            stack.count += 6;
         }
         let aux = [
             6,
@@ -124,7 +145,10 @@ impl Image {
         ];
         stack.words[stack.count..stack.count + aux.len()].copy_from_slice(&aux);
         stack.count += aux.len();
-        stack.sp = (arg_address - stack.count * 8) & !15;
+        stack.sp = arg_address
+            .checked_sub(stack.count * 8)
+            .ok_or("first-case stack overflow")?
+            & !15;
         if stack.sp < self.stack_bottom {
             return Err("first-case stack overflow");
         }
@@ -616,7 +640,7 @@ pub(crate) mod tests {
     fn stack_has_argc_argv_and_terminators() {
         let image = parse(&fixture()).unwrap();
         let stack = image
-            .initial_stack("/musl/basic/write", 8192, 4096)
+            .initial_stack("/musl/basic/write", &[], 8192, 4096)
             .unwrap();
         assert_eq!(stack.sp % 16, 0);
         assert_eq!(&stack.words[..4], &[1, stack.arg_address, 0, 0]);
@@ -628,13 +652,33 @@ pub(crate) mod tests {
         assert!(stack.sp >= image.stack_bottom && stack.sp + stack.count * 8 <= stack.arg_address);
     }
     #[test]
+    fn stack_preserves_multiple_arguments_and_alignment() {
+        let data = pie_fixture_for(ElfAbi::Riscv64);
+        let image = parse_for(&data, ElfAbi::Riscv64, 0).unwrap();
+        let stack = image
+            .initial_stack("iozone", &["-r", "1k", ""], 8192, 4096)
+            .unwrap();
+        let first = stack.arg_address;
+        assert_eq!(
+            &stack.words[..7],
+            &[4, first, first + 7, first + 10, first + 13, 0, 0]
+        );
+        assert_eq!(stack.sp % 16, 0);
+        assert!(
+            image
+                .initial_stack("iozone", &["x"; 33], 8192, 4096)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn bad_initial_args_are_rejected() {
         let image = parse(&fixture()).unwrap();
         for arg in ["", "a\0b"] {
-            assert!(image.initial_stack(arg, 8192, 4096).is_err());
+            assert!(image.initial_stack(arg, &[], 8192, 4096).is_err());
         }
-        assert!(image.initial_stack("write", 0, 4096).is_err());
-        assert!(image.initial_stack("write", usize::MAX, 4096).is_err());
+        assert!(image.initial_stack("write", &[], 0, 4096).is_err());
+        assert!(image.initial_stack("write", &[], usize::MAX, 4096).is_err());
     }
     #[test]
     fn static_exec_is_valid() {

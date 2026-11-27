@@ -127,7 +127,7 @@ pub fn run() -> ! {
             _ => return Outcome::Load("cannot open case cwd"),
         };
         files.reset(cwd.inode);
-        match la_user_cpu::try_run(elf, case.path, case.sequence, |id, args| {
+        match la_user_cpu::try_run(elf, case.path, case.args, case.sequence, |id, args| {
             crate::vfs::FileState::handles(id)
                 .then(|| files.syscall::<la_user_cpu::UserMemory, _>(&mut fs, id, args))
         }) {

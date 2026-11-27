@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Build and supervise isolated, digest-checked historical disk cases in QEMU."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import re
 import selectors
+import shlex
 import signal
 import subprocess
 import sys
@@ -14,7 +16,8 @@ import time
 from pathlib import Path
 
 from firstcase import disk_command
-from test_inventory import JUDGE_COMMIT, SAFE_PATH, json_write
+from source_identity import source_identity
+from test_inventory import GROUPS, SAFE_PATH, json_write, score, verify_judge
 
 ROOT = Path(__file__).resolve().parents[1]
 START = re.compile(rb"#### OS COMP TEST GROUP START ([a-zA-Z0-9-]+) ####")
@@ -27,11 +30,41 @@ OWNER = {
     49: ("C", "chdir"), 56: ("C", "openat"), 57: ("C", "close"), 59: ("C/B", "pipe2"),
     61: ("C", "getdents64"), 62: ("C", "lseek"), 63: ("C", "read"),
     66: ("C", "writev"), 79: ("C", "fstatat"), 80: ("C", "fstat"),
-    98: ("B", "futex"), 101: ("A/B", "nanosleep"), 153: ("B", "times"),
+    96: ("B", "set_tid_address"), 98: ("B", "futex"), 113: ("A/B", "clock_gettime"), 101: ("A/B", "nanosleep"), 153: ("B", "times"),
     160: ("B", "uname"), 169: ("B", "gettimeofday ABI"), 173: ("B", "getppid"),
     214: ("B", "brk"), 215: ("B", "munmap"), 220: ("B", "Linux clone"),
     221: ("B", "disk execve"), 222: ("B", "mmap"), 260: ("B", "Linux wait4"),
+    291: ("C", "statx"),
 }
+
+
+ORCHESTRATION = {
+    "cyclictest": ("A/B", "timer, scheduling policy, process groups and signals"),
+    "iperf": ("A/B", "loopback TCP/UDP, server process and signal handling"),
+    "netperf": ("A/B", "loopback TCP/UDP, server process and signal handling"),
+    "lmbench": ("C/B", "script-driven file setup, process and mmap support"),
+}
+
+
+def stand_alone(group, case, explicit):
+    if case["kind"] != "elf" or case["background"] or group in ORCHESTRATION:
+        return False
+    if group == "busybox":
+        # An explicit, shell-free applet is an independent probe. The actual
+        # BusyBox script also evaluates compound commands and controls pipes.
+        shell = case["shell_command"]
+        if not explicit or not shell or re.search(r"[|&;<>$()`]", shell):
+            return False
+        case["argv"] = shlex.split(shell)[1:]
+    if group == "ltp" and not explicit:
+        return False
+    return True
+
+
+def rust_string(value):
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("control character in manifest argument")
+    return json.dumps(value, ensure_ascii=False)
 
 
 def manifest(cases):
@@ -40,14 +73,15 @@ def manifest(cases):
         for value in (case["path"], case["cwd"]):
             if not SAFE_PATH.fullmatch(value) or ".." in value.split("/"):
                 raise ValueError(f"invalid manifest path {value}")
-        if not re.fullmatch(r"[a-z0-9]+-(musl|glibc)", group):
+        if not re.fullmatch(r"(?:probe-)?[a-z0-9]+-(musl|glibc)", group):
             raise ValueError(f"invalid group {group}")
         digest = bytes.fromhex(case["sha256"])
         if len(digest) != 32 or not 0 < case["bytes"] < 2**31:
             raise ValueError("invalid program identity")
+        arguments = ", ".join(rust_string(value) for value in case["argv"])
         lines.append(f'Case {{ sequence: {sequence}, group: "{group}",'
                      f' path: "{case["path"]}", cwd: "{case["cwd"]}",'
-                     f' bytes: {case["bytes"]}, digest: {list(digest)} }},')
+                     f' bytes: {case["bytes"]}, digest: {list(digest)}, args: &[{arguments}] }},')
     return "&[\n" + "\n".join(lines) + "\n]\n"
 
 
@@ -62,7 +96,10 @@ def build(arch, cases, directory):
     else:
         args = ["build-la", "FEATURES=la-suite", f"LA_TARGET_DIR={target}", f"LA_KERNEL={kernel}"]
     env = {**os.environ, "NAILONG_CASES_RS": str(source)}
-    with (directory / "build.log").open("wb") as log:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with (target.with_suffix(".lock").open("a") as lock,
+          (directory / "build.log").open("wb") as log):
+        fcntl.flock(lock, fcntl.LOCK_EX)
         subprocess.run(["make", *args], cwd=ROOT, env=env,
                        stdout=log, stderr=subprocess.STDOUT, check=True)
     return kernel
@@ -96,7 +133,10 @@ def capture(command, env, log, timeout):
             returncode = process.wait(timeout=max(0.01, limit - time.monotonic()))
             timed_out = False
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             returncode = process.wait()
             timed_out = True
         if pending:
@@ -130,18 +170,38 @@ def observe(cases, records, out, qemu_timed_out, total):
                     if case["first_failure"] is None:
                         case["first_failure"] = f"ENOSYS {number} ({interface})"
                 break
+        if status == "exit_failure":
+            diagnostic = next((line.decode(errors="replace") for line in stream
+                               if b": can't open " in line or b": can't create " in line), None)
+            if diagnostic:
+                case.update(first_failure=diagnostic)
         if status != "exit_ok" and case["first_failure"] is None:
             case["first_failure"] = f"guest exit {exit_code}"
+        if status == "load_error":
+            if failure.startswith("[c-suite] disk error"):
+                case.update(owner="C", required_interface="EXT4 lookup or read support")
+            elif failure == "identity mismatch":
+                case.update(owner="C", required_interface="verify source image and regenerate manifest")
+            else:
+                case.update(owner="B/A" if "LoongArch" in failure else "B",
+                            required_interface="Linux ELF loader, interpreter, TLS or segment mapping")
+        elif status in {"timeout", "host_timeout", "interrupted"}:
+            case.update(owner="A/B", required_interface="user deadline, recoverable trap and scheduler")
+        elif status == "fault" and not case.get("required_interface"):
+            case.update(owner="A/B", required_interface="user exception and Linux mappings")
 
     for now, line in records:
-        if match := START.fullmatch(line):
+        # A shell probe can emit the real group markers inside the diagnostic
+        # frame. Preserve them as guest output for the original judge.
+        nested = active is not None and case.get("script_probe", False)
+        if not nested and (match := START.fullmatch(line)):
             if active is not None or current_group is not None:
                 raise ValueError("overlapping group markers")
             current_group = match[1].decode()
             if current_group in groups:
                 raise ValueError("repeated group marker")
             groups[current_group] = []
-        elif line.startswith(b"#### OS COMP TEST GROUP END "):
+        elif not nested and line.startswith(b"#### OS COMP TEST GROUP END "):
             if active is not None or current_group is None or line != (
                     f"#### OS COMP TEST GROUP END {current_group} ####".encode()):
                 raise ValueError("unbalanced group end")
@@ -172,7 +232,7 @@ def observe(cases, records, out, qemu_timed_out, total):
                 failure = match[4].decode() if match[4] else status
                 if status in {"load_error", "fault"}:
                     diagnostic = next((item.decode(errors="replace") for item in stream
-                                       if item.startswith((b"[c-suite] disk error ",
+                                       if any(prefix in item for prefix in (b"[c-suite] disk error ",
                                                            b"[la-firstcase] user fault ",
                                                            b"[kernel] IllegalInstruction",
                                                            b"[kernel] Exception"))), None)
@@ -196,10 +256,12 @@ def observe(cases, records, out, qemu_timed_out, total):
 
 def run(arch, combinations, image_meta, output, timeout, judge):
     image = Path(image_meta["path"]).resolve(strict=True)
+    before = image.stat()
     with image.open("rb") as raw:
         if hashlib.file_digest(raw, "sha256").hexdigest() != image_meta["sha256"]:
             raise ValueError(f"image changed after inventory: {image}")
-    cases = [(f'{group["group"]}-{group["libc"]}', case)
+    cases = [(f'probe-{group["group"]}-{group["libc"]}' if case.get("script_probe")
+              else f'{group["group"]}-{group["libc"]}', case)
              for group, selection in combinations for case in selection]
     kernel = build(arch, cases, output)
     env = dict(os.environ)
@@ -214,18 +276,29 @@ def run(arch, combinations, image_meta, output, timeout, judge):
                    "-device", "virtio-blk-pci,drive=suite,disable-legacy=on"]
     log = output / "serial.log"
     records, returncode, timed_out, elapsed = capture(command, env, log, timeout)
+    after = image.stat()
+    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    if any(getattr(before, attr) != getattr(after, attr) for attr in fields):
+        raise ValueError(f"image was modified during QEMU: {image}")
     groups, completed = observe(cases, records, output, timed_out, elapsed)
     for group, selection in combinations:
         name = f'{group["group"]}-{group["libc"]}'
         observed = [case for case in selection if case["status"] != "not_run"]
+        probes = [case for case in observed if case.get("script_probe")]
+        for case in probes:
+            content = Path(case["raw_output"]).read_bytes()
+            start = f"#### OS COMP TEST GROUP START {name} ####".encode()
+            end = f"#### OS COMP TEST GROUP END {name} ####".encode()
+            if judge and start in content and end in content:
+                framed = content.partition(start)[2].partition(end)[0]
+                case["judge_result"] = score(judge, name, framed)
+        observed = [case for case in observed if not case.get("script_probe")]
         if observed:
-            group["status"] = "executed" if len(observed) == len(group["cases"]) else "partial"
+            finished = sum(case["status"] != "not_run" for case in group["cases"])
+            group["status"] = "executed" if finished == len(group["cases"]) else "partial"
         if judge is None or name not in groups:
             continue
-        result = subprocess.run([sys.executable, str(judge / "kernel" / "judge" / f"judge_{name}.py")],
-                                input=b"\n".join(groups[name]) + b"\n", capture_output=True,
-                                check=True, timeout=30)
-        outcome = json.loads(result.stdout)
+        outcome = score(judge, name, b"\n".join(groups[name]) + b"\n")
         group["judge_result"] = outcome
         if group["group"] == "basic":
             by_name = {item["name"]: item for item in outcome}
@@ -235,9 +308,16 @@ def run(arch, combinations, image_meta, output, timeout, judge):
                 if frame:
                     case["judge_result"] = by_name.get(frame[1].decode())
                     score = case["judge_result"]
-                    if (score is not None and score["pass"] < score["all"]
-                            and case["first_failure"] is None):
-                        case["first_failure"] = "public judge did not award all assertions"
+                    if score is not None and score["pass"] < score["all"] and case["first_failure"] is None:
+                        if "first_enosys" in case:
+                            number = case["first_enosys"]
+                            owner, interface = OWNER.get(number, ("A/B/C", f"Linux syscall {number}"))
+                            case.update(first_failure=f"ENOSYS {number} ({interface})",
+                                        owner=owner, required_interface=interface)
+                        else:
+                            case["first_failure"] = "public judge did not award all assertions"
+        elif group["group"] == "libcbench" and len(observed) == 1:
+            observed[0]["judge_result"] = outcome
     return {"command": command, "log": str(log), "host_timeout": timed_out,
             "qemu_exit_code": returncode, "completed": completed,
             "elapsed_seconds": round(elapsed, 6),
@@ -249,37 +329,85 @@ def main():
     parser.add_argument("inventory", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--judge", type=Path)
+    parser.add_argument("--rv-image", type=Path, help="optional verified copy of the inventoried RV disk")
+    parser.add_argument("--la-image", type=Path, help="optional verified copy of the inventoried LA disk")
     parser.add_argument("--timeout", type=float, default=90)
+    parser.add_argument("--resume-timeouts", action="store_true",
+                        help="start a new boot for remaining cases after a host timeout")
     parser.add_argument("--arch", choices=("rv", "la"), action="append")
     parser.add_argument("--libc", choices=("musl", "glibc"), action="append")
-    parser.add_argument("--group", choices=("basic", "libcbench"), action="append")
-    parser.add_argument("--case", action="append")
+    parser.add_argument("--group", choices=GROUPS, action="append")
+    parser.add_argument("--case", action="append", metavar="[GROUP:]CASE")
+    parser.add_argument("--busybox-script", action="store_true",
+                        help="also invoke the actual historical BusyBox script with BusyBox sh")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     if args.judge:
-        args.judge = args.judge.resolve(strict=True)
-        pinned = subprocess.check_output(["git", "-C", args.judge, "rev-parse", "HEAD"], text=True).strip()
-        if pinned != JUDGE_COMMIT or subprocess.check_output(
-                ["git", "-C", args.judge, "status", "--porcelain", "--untracked-files=no"]):
-            parser.error("--judge must be a clean checkout of " + JUDGE_COMMIT)
+        try:
+            args.judge = verify_judge(args.judge)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            parser.error(str(exc))
+    global_cases, group_cases = set(), {}
+    for selector in args.case or ():
+        prefix, colon, name = selector.partition(":")
+        if colon and prefix in GROUPS:
+            group_cases.setdefault(prefix, set()).add(name)
+        else:
+            global_cases.add(selector)
     report = json.loads(args.inventory.read_text())
+    for arch, override in (("rv", args.rv_image), ("la", args.la_image)):
+        if override is not None:
+            report["images"][arch]["path"] = str(override.resolve(strict=True))
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     report["runs"] = {}
+    report["source"] = source_identity(ROOT)
     report["run_mode"] = "isolated direct ELF, read-only historical disk"
     for arch in args.arch or ("rv", "la"):
-        selected = [(group, [case for case in group["cases"]
-                             if not args.case or case["name"] in args.case])
-                    for group in report["combinations"] if group["arch"] == arch
-                    and group["libc"] in (args.libc or ("musl", "glibc"))
-                    and group["group"] in (args.group or ("basic",))]
-        selected = [(group, cases) for group, cases in selected if cases]
+        selected = []
+        for group in report["combinations"]:
+            if (group["arch"] != arch or group["libc"] not in (args.libc or ("musl", "glibc"))
+                    or group["group"] not in (args.group or ("basic",))):
+                continue
+            names = global_cases | group_cases.get(group["group"], set())
+            selection = [case for case in group["cases"] if (not names or case["name"] in names)
+                         and stand_alone(group["group"], case, bool(names))]
+            if args.busybox_script and group["group"] == "busybox":
+                identity = group["cases"][0]
+                group["script_probe"] = {
+                    key: identity[key] for key in ("path", "cwd", "bytes", "sha256", "kind")
+                }
+                group["script_probe"].update(
+                    name="busybox_testcode.sh", script_probe=True, owner="C/B",
+                    argv=["sh", group["scripts"][0]["path"]], status="not_run",
+                    exit_code=None, judge_result=None, required_interface=None,
+                )
+                selection.append(group["script_probe"])
+            if selection:
+                selected.append((group, selection))
+            elif group["group"] in ORCHESTRATION:
+                owner, interface = ORCHESTRATION[group["group"]]
+                group.update(status="blocked", owner=owner, required_interface=interface)
         if not selected:
-            parser.error(f"no selected {arch} cases")
+            report["runs"][arch] = {"completed": False, "error": "no selected direct ELF cases"}
+            json_write(root / "result.json", report)
+            continue
         try:
-            report["runs"][arch] = run(arch, selected, report["images"][arch],
-                                       root / arch, args.timeout, args.judge)
+            output = root / arch
+            attempt = run(arch, selected, report["images"][arch], output, args.timeout, args.judge)
+            attempts = [attempt]
+            while args.resume_timeouts and attempts[-1]["host_timeout"]:
+                remaining = [(group, [case for case in cases if case["status"] == "not_run"])
+                             for group, cases in selected]
+                remaining = [(group, cases) for group, cases in remaining if cases]
+                count = sum(len(cases) for _, cases in remaining)
+                if not remaining or count == sum(len(cases) for _, cases in selected):
+                    break
+                selected = remaining
+                attempts.append(run(arch, selected, report["images"][arch],
+                                    output / f"resume-{len(attempts) + 1}", args.timeout, args.judge))
+            report["runs"][arch] = {**attempts[-1], "boots": attempts}
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             report["runs"][arch] = {"completed": False, "error": str(exc)}
             print(f"{arch}: {exc}", file=sys.stderr)

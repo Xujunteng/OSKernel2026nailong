@@ -254,6 +254,7 @@ impl MemorySet {
     pub(crate) fn from_linux_elf(
         data: &[u8],
         argv0: &str,
+        args: &[&str],
     ) -> Result<(Self, usize, usize), &'static str> {
         let image = super::linux_elf::parse(data)?;
         println!(
@@ -264,7 +265,7 @@ impl MemorySet {
                 "static-exec"
             }
         );
-        let initial_stack = image.initial_stack(argv0, USER_STACK_SIZE, PAGE_SIZE)?;
+        let initial_stack = image.initial_stack(argv0, args, USER_STACK_SIZE, PAGE_SIZE)?;
         let mut memory = Self::new_bare();
         memory.map_trampoline();
         for segment in &image.segments[..image.count] {
@@ -314,9 +315,15 @@ impl MemorySet {
             ),
             None,
         );
-        let arg_address = initial_stack.arg_address;
-        memory.write_mapped(arg_address, argv0.as_bytes())?;
-        memory.write_mapped(arg_address + argv0.len(), &[0])?;
+        for (index, arg) in core::iter::once(argv0)
+            .chain(args.iter().copied())
+            .enumerate()
+        {
+            let address = initial_stack.words[index + 1];
+            memory.write_mapped(address, arg.as_bytes())?;
+            memory.write_mapped(address + arg.len(), &[0])?;
+        }
+        debug_assert_eq!(initial_stack.arg_address, initial_stack.words[1]);
         for (index, value) in initial_stack.words[..initial_stack.count]
             .iter()
             .enumerate()

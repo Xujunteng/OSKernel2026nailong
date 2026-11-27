@@ -156,7 +156,7 @@ pub fn add_initproc() {
     not(any(feature = "disk-two-cases", feature = "disk-suite"))
 ))]
 pub(crate) fn add_firstcase(data: &[u8], argv0: &str) -> Result<(), &'static str> {
-    let task = TaskControlBlock::new_linux_static(data, argv0)?;
+    let task = TaskControlBlock::new_linux_static(data, argv0, &[])?;
     if task.getpid() != IDLE_PID {
         return Err("disk first case must be PID 1");
     }

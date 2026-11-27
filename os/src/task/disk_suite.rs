@@ -4,10 +4,12 @@ use super::{TaskContext, TaskControlBlock, add_task, processor, schedule, take_c
 use crate::suite::{self, Case, Outcome};
 use crate::sync::UPSafeCell;
 use crate::{disk, sbi, timer, trap};
-use alloc::{sync::Arc, vec};
+use alloc::sync::Arc;
+use core::ptr::addr_of_mut;
 use lazy_static::lazy_static;
 
 const CASE_TIMEOUT_MS: usize = 3_000;
+static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
 
 #[derive(Default)]
 struct Run {
@@ -33,8 +35,9 @@ fn run_case(case: &Case) -> Outcome {
     if case.bytes > suite::MAX_ELF_BYTES {
         return Outcome::Load("ELF exceeds suite input limit");
     }
-    let mut buffer = vec![0; case.bytes];
-    let length = match disk::read_file(case.path, &mut buffer) {
+    // SAFETY: only called on the boot stack. The task receives copied user pages.
+    let buffer = &mut unsafe { &mut *addr_of_mut!(ELF) }[..case.bytes];
+    let length = match disk::read_file(case.path, buffer) {
         Ok(length) => length,
         Err(error) => {
             println!("[c-suite] disk error {}", error);
@@ -45,11 +48,10 @@ fn run_case(case: &Case) -> Outcome {
         Ok(elf) => elf,
         Err(error) => return error,
     };
-    let task = match TaskControlBlock::new_linux_static(elf, case.path) {
+    let task = match TaskControlBlock::new_linux_static(elf, case.path, case.args) {
         Ok(task) => task,
         Err(error) => return Outcome::Load(error),
     };
-    drop(buffer);
     {
         let mut state = RUN.exclusive_access();
         state.deadline_ms = timer::get_time_ms().saturating_add(CASE_TIMEOUT_MS);

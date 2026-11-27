@@ -2,7 +2,7 @@
 //! Shared manifest and serial protocol for historical disk suite runs.
 use core::fmt::{self, Display, Formatter};
 
-pub(crate) const MAX_ELF_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_ELF_BYTES: usize = 12 * 1024 * 1024;
 
 pub(crate) struct Case {
     pub(crate) sequence: usize,
@@ -10,6 +10,7 @@ pub(crate) struct Case {
     pub(crate) path: &'static str,
     pub(crate) bytes: usize,
     pub(crate) digest: [u8; 32],
+    pub(crate) args: &'static [&'static str],
     pub(crate) cwd: &'static str,
 }
 

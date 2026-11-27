@@ -20,6 +20,7 @@ pub struct UserStart {
 pub fn prepare(
     elf: &[u8],
     path: &str,
+    args: &[&str],
     image: &mut [u8],
     stack: &mut [u8],
     page_size: usize,
@@ -43,13 +44,19 @@ pub fn prepare(
     layout.entry += IMAGE_BASE;
     layout.phdr += IMAGE_BASE;
     layout.stack_bottom = STACK_BASE;
-    let initial = layout.initial_stack(path, stack.len(), page_size)?;
+    let initial = layout.initial_stack(path, args, stack.len(), page_size)?;
 
     image.fill(0);
     image[..load.filesz].copy_from_slice(&elf[load.offset..load.offset + load.filesz]);
     stack.fill(0);
-    let arg_offset = initial.arg_address - STACK_BASE;
-    stack[arg_offset..arg_offset + path.len()].copy_from_slice(path.as_bytes());
+    debug_assert_eq!(initial.arg_address, initial.words[1]);
+    for (index, arg) in core::iter::once(path)
+        .chain(args.iter().copied())
+        .enumerate()
+    {
+        let offset = initial.words[index + 1] - STACK_BASE;
+        stack[offset..offset + arg.len()].copy_from_slice(arg.as_bytes());
+    }
     let offset = initial.sp - STACK_BASE;
     for (dst, word) in stack[offset..]
         .as_chunks_mut::<8>()
@@ -75,7 +82,7 @@ mod tests {
         let elf = pie_fixture_for(ElfAbi::LoongArch64);
         let mut image = [0xaa; USER_REGION_BYTES];
         let mut stack = [0xaa; USER_REGION_BYTES];
-        let start = prepare(&elf, "/musl/basic/write", &mut image, &mut stack, 4096).unwrap();
+        let start = prepare(&elf, "/musl/basic/write", &[], &mut image, &mut stack, 4096).unwrap();
         assert_eq!(start.entry, IMAGE_BASE + 0x100);
         assert_eq!(&image[..elf.len()], &elf[..]);
         assert!(image[elf.len()..].iter().all(|&b| b == 0));
@@ -104,11 +111,19 @@ mod tests {
         let elf = pie_fixture_for(ElfAbi::LoongArch64);
         let mut image = [0; USER_REGION_BYTES];
         let mut stack = [0; USER_REGION_BYTES];
-        prepare(&elf, "/musl/basic/write", &mut image, &mut stack, 4096).unwrap();
+        prepare(&elf, "/musl/basic/write", &[], &mut image, &mut stack, 4096).unwrap();
         image[USER_REGION_BYTES - 1] = 0x42;
         stack[0] = 0x42;
 
-        let start = prepare(&elf, "/musl/basic/getpid", &mut image, &mut stack, 4096).unwrap();
+        let start = prepare(
+            &elf,
+            "/musl/basic/getpid",
+            &[],
+            &mut image,
+            &mut stack,
+            4096,
+        )
+        .unwrap();
         assert_eq!(image[USER_REGION_BYTES - 1], 0);
         assert_eq!(stack[0], 0);
         let argv0_slot = start.sp - STACK_BASE + 8;
@@ -125,7 +140,17 @@ mod tests {
             elf[512..520].copy_from_slice(&1u64.to_le_bytes()); // DT_NEEDED
             elf
         }] {
-            assert!(prepare(&input, "/musl/basic/write", &mut image, &mut stack, 4096).is_err());
+            assert!(
+                prepare(
+                    &input,
+                    "/musl/basic/write",
+                    &[],
+                    &mut image,
+                    &mut stack,
+                    4096
+                )
+                .is_err()
+            );
             assert!(image.iter().all(|&b| b == 0xaa));
             assert!(stack.iter().all(|&b| b == 0xcc));
         }
