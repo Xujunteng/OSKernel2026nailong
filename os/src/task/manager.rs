@@ -26,9 +26,7 @@ impl TaskManager {
     pub fn add(&mut self, task: Arc<TaskControlBlock>) {
         self.ready_queue.push_back(task);
     }
-    ///Remove the first task and return it,or `None` if `TaskManager` is empty
-    pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
-        let now = timer::get_time();
+    fn wake_due(&mut self, now: usize) {
         while self
             .sleeping
             .front()
@@ -38,6 +36,11 @@ impl TaskManager {
             task.inner_exclusive_access().task_status = TaskStatus::Ready;
             self.add(task);
         }
+    }
+
+    ///Remove the first task and return it,or `None` if `TaskManager` is empty
+    pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
+        self.wake_due(timer::get_time());
         self.ready_queue.pop_front()
     }
 }
@@ -61,6 +64,10 @@ pub(super) fn sleep_task(deadline: usize, task: Arc<TaskControlBlock>) {
 ///Interface offered to pop the first task
 pub fn fetch_task() -> Option<Arc<TaskControlBlock>> {
     TASK_MANAGER.exclusive_access().fetch()
+}
+
+pub(crate) fn wake_sleepers() {
+    TASK_MANAGER.exclusive_access().wake_due(timer::get_time());
 }
 
 pub(super) fn next_deadline() -> Option<usize> {

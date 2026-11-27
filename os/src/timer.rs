@@ -3,7 +3,6 @@
 //! RISC-V timer-related functionality
 
 use crate::device_tree::clock_freq;
-use crate::sbi::set_timer;
 use riscv::register::time;
 
 const TICKS_PER_SEC: usize = 100;
@@ -20,9 +19,9 @@ pub fn get_time() -> usize {
 pub fn get_time_ms() -> usize {
     ((get_time() as u128 * MSEC_PER_SEC as u128) / clock_freq() as u128) as usize
 }
-/// set the next timer interrupt
-pub fn set_next_trigger() {
-    set_timer(get_time().saturating_add((clock_freq() / TICKS_PER_SEC).max(1)));
+/// Absolute timer deadline for a newly dispatched task's time slice.
+pub(crate) fn slice_deadline() -> usize {
+    get_time().saturating_add((frequency() / TICKS_PER_SEC).max(1))
 }
 
 #[cfg(feature = "timer-platform")]
@@ -67,6 +66,18 @@ mod wait_probe {
             QUEUE.park_if(|| CHILD.load(Ordering::Relaxed) == child);
             assert_eq!(CHILD.load(Ordering::Relaxed), usize::MAX);
             println!("[rv-wait] parent=1 child={} resumed=1", child);
+            if option_env!("CH5_INIT_APP") == Some("rv_timer_busy") {
+                let frequency = super::frequency();
+                let requested = frequency / 500;
+                let start = super::get_time();
+                crate::task::sleep_until(start + requested);
+                println!(
+                    "[rv-short-sleep] elapsed={} requested={} frequency={}",
+                    super::get_time() - start,
+                    requested,
+                    frequency
+                );
+            }
         }
     }
 

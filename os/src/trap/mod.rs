@@ -19,8 +19,8 @@ use crate::config::{TRAMPOLINE, TRAP_CONTEXT};
 use crate::syscall::syscall;
 use crate::task::{
     current_trap_cx, current_user_token, exit_current_and_run_next, suspend_current_and_run_next,
+    wake_sleepers,
 };
-use crate::timer::set_next_trigger;
 use core::arch::{asm, global_asm};
 use riscv::interrupt::{Exception, Interrupt, Trap};
 use riscv::register::{mtvec::TrapMode, scause, sie, stval, stvec};
@@ -103,7 +103,9 @@ pub fn trap_handler() -> ! {
             exit_current_and_run_next(-3);
         }
         Trap::Interrupt(Interrupt::SupervisorTimer) => {
-            set_next_trigger();
+            // Queue sleepers that reached their deadline before putting
+            // the interrupted task back at the tail of the ready queue.
+            wake_sleepers();
             suspend_current_and_run_next();
         }
         _ => {

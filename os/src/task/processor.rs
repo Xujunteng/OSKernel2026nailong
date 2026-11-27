@@ -57,6 +57,12 @@ pub fn run_tasks() {
             processor.current = Some(task);
             // release processor manually
             drop(processor);
+            // A task that adds a sleeper switches back here. Set the timer
+            // on dispatch so syscalls that keep running cannot extend the slice.
+            let slice_end = crate::timer::slice_deadline();
+            let interrupt_at = super::manager::next_deadline()
+                .map_or(slice_end, |sleep_end| sleep_end.min(slice_end));
+            crate::sbi::set_timer(interrupt_at);
             unsafe {
                 __switch(idle_task_cx_ptr, next_task_cx_ptr);
             }
