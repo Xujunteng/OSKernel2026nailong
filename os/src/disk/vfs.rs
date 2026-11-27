@@ -84,6 +84,7 @@ struct Fd {
 
 pub(crate) struct FileState {
     cwd: u32,
+    workspace: Option<&'static str>,
     descriptors: [Option<Fd>; MAX_FDS],
     files: [Option<OpenFile>; MAX_FDS],
     ram: Ram,
@@ -94,6 +95,7 @@ impl FileState {
     pub(crate) const fn new() -> Self {
         Self {
             cwd: 0,
+            workspace: None,
             descriptors: [None; MAX_FDS],
             files: [None; MAX_FDS],
             ram: Ram::new(),
@@ -105,18 +107,34 @@ impl FileState {
         fs.inode_limit() < FIRST_INODE
     }
 
-    pub(crate) fn reset(&mut self, cwd: u32) {
-        self.ram.reset();
+    pub(crate) fn start_case(&mut self, cwd: u32, workspace: Option<&'static str>) {
+        if workspace.is_some() && workspace == self.workspace {
+            let old = core::mem::replace(&mut self.cwd, cwd);
+            for fd in 0..MAX_FDS {
+                if self.descriptors[fd].is_some() {
+                    self.close(fd).expect("live descriptor");
+                }
+            }
+            self.collect(old);
+        } else {
+            self.ram.reset();
+            self.cwd = cwd;
+            self.descriptors.fill(None);
+            self.files.fill(None);
+        }
+        self.workspace = workspace;
         self.pipes.reset();
-        self.cwd = cwd;
-        self.descriptors.fill(None);
-        self.files.fill(None);
         for (fd, object) in [Object::Stdin, Object::Console, Object::Console]
             .into_iter()
             .enumerate()
         {
             self.install(fd, object, usize::from(fd != 0));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset(&mut self, cwd: u32) {
+        self.start_case(cwd, None);
     }
 
     pub(crate) fn handles(id: usize) -> bool {

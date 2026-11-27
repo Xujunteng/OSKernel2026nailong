@@ -7,7 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from run_disk_suite import capture, manifest, observe
+from run_disk_suite import capture, manifest, observe, remaining_cases
 
 
 class DiskSuiteTests(unittest.TestCase):
@@ -16,6 +16,9 @@ class DiskSuiteTests(unittest.TestCase):
                 "sha256": "12" * 32, "argv": ['quote"', r"back\slash"]}
         source = manifest([("basic-musl", case)])
         self.assertIn(r'args: &["quote\"", "back\\slash"]', source)
+        self.assertIn("workspace: None", source)
+        case["shared_workspace"] = True
+        self.assertIn('workspace: Some("basic-musl")', manifest([("basic-musl", case)]))
         case["path"] = "/musl/../write"
         with self.assertRaises(ValueError):
             manifest([("basic-musl", case)])
@@ -68,6 +71,16 @@ class DiskSuiteTests(unittest.TestCase):
         self.assertLess(code, 0)
         self.assertEqual(reason, "case")
         self.assertEqual(records[0][1], b"[c-suite] begin 1 /musl/basic/write")
+
+    def test_resume_skips_only_groups_with_lost_workspace(self):
+        started = {"status": "host_timeout", "shared_workspace": True}
+        lost = {"status": "not_run", "shared_workspace": True}
+        isolated = {"status": "not_run"}
+        ready = {"status": "not_run", "shared_workspace": True}
+        pending = remaining_cases([("busybox-musl", [started, lost, isolated]),
+                                   ("lua-musl", [ready])])
+        self.assertEqual(pending, [("busybox-musl", [isolated]), ("lua-musl", [ready])])
+        self.assertEqual(lost["status"], "blocked")
 
     def test_exit_requires_verified_identity(self):
         transcript = [b"#### OS COMP TEST GROUP START basic-musl ####",

@@ -303,6 +303,45 @@ fn temporary_file_writes_append_sparse_truncate_and_survive_unlink() {
 }
 
 #[test]
+fn workspace_retains_linked_files_only_in_matching_scope() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    HostUser::store(0, b"kept\0").unwrap();
+    HostUser::store(16, b"bytes").unwrap();
+    let cwd = -100isize as usize;
+    files.start_case(2, Some("group-musl"));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o600, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 5, 0, 0, 0]),
+        5
+    );
+    files.start_case(2, Some("group-musl"));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 63, [3, 32, 5, 0, 0, 0]),
+        -9
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 63, [3, 32, 5, 0, 0, 0]),
+        5
+    );
+    USER.with_borrow(|user| assert_eq!(&user[32..37], b"bytes"));
+    files.start_case(2, Some("group-glibc"));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]),
+        -2
+    );
+}
+
+#[test]
 fn rename_preserves_open_files_cwd_and_lower_namespace() {
     use vfs::User;
     let mut image = sample();

@@ -12,6 +12,7 @@ pub(crate) struct Case {
     pub(crate) digest: [u8; 32],
     pub(crate) args: &'static [&'static str],
     pub(crate) cwd: &'static str,
+    pub(crate) workspace: Option<&'static str>,
 }
 
 pub(crate) const CASES: &[Case] = include!(env!("NAILONG_CASES_RS"));

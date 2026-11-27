@@ -10,7 +10,7 @@ use crate::task::current_user_token;
 // SAFETY: only this hart's boot runner and synchronous syscalls access FILES.
 static FILES: UPSafeCell<FileState> = unsafe { UPSafeCell::new(FileState::new()) };
 
-pub(crate) fn set_cwd(path: &str) -> Result<(), ext4::Error> {
+pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<(), ext4::Error> {
     let mut disk = DISK.exclusive_access();
     let mut fs = ext4::Ext4::open_quiet(disk.as_mut().ok_or(ext4::Error::Io)?)?;
     if !FileState::supports(&fs) {
@@ -20,7 +20,7 @@ pub(crate) fn set_cwd(path: &str) -> Result<(), ext4::Error> {
     if !node.is_directory() {
         return Err(ext4::Error::NotDirectory);
     }
-    FILES.exclusive_access().reset(node.inode);
+    FILES.exclusive_access().start_case(node.inode, workspace);
     Ok(())
 }
 

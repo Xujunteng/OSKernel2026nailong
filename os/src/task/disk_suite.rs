@@ -57,7 +57,7 @@ fn run_case(case: &Case) -> Outcome {
         state.deadline_ms = timer::get_time_ms().saturating_add(CASE_TIMEOUT_MS);
         state.first_enosys = None;
     }
-    if disk::set_cwd(case.cwd).is_err() {
+    if disk::start_case(case.cwd, case.workspace).is_err() {
         return Outcome::Load("cannot open case cwd");
     }
     add_task(Arc::new(task));

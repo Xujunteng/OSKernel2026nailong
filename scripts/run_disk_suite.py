@@ -26,7 +26,7 @@ END = re.compile(rb"\[c-suite\] end (\d+) (exit (-?\d+)|load (.+)|fault|timeout)
 OWNER = {
     17: ("C", "getcwd"), 23: ("C", "dup"), 24: ("C", "dup3"),
     25: ("C", "fcntl"), 29: ("C", "ioctl"), 34: ("C", "mkdirat"),
-    35: ("C", "unlinkat"), 39: ("C", "umount2"), 40: ("C", "mount"),
+    35: ("C", "unlinkat"), 38: ("C", "renameat"), 39: ("C", "umount2"), 40: ("C", "mount"),
     49: ("C", "chdir"), 56: ("C", "openat"), 57: ("C", "close"), 59: ("C/B", "pipe2"),
     61: ("C", "getdents64"), 62: ("C", "lseek"), 63: ("C", "read"),
     66: ("C", "writev"), 79: ("C", "fstatat"), 80: ("C", "fstat"),
@@ -34,7 +34,7 @@ OWNER = {
     160: ("B", "uname"), 169: ("B", "gettimeofday ABI"), 173: ("B", "getppid"),
     214: ("B", "brk"), 215: ("B", "munmap"), 220: ("B", "Linux clone"),
     221: ("B", "disk execve"), 222: ("B", "mmap"), 260: ("B", "Linux wait4"),
-    291: ("C", "statx"),
+    276: ("C", "renameat2"), 291: ("C", "statx"),
 }
 
 
@@ -79,9 +79,11 @@ def manifest(cases):
         if len(digest) != 32 or not 0 < case["bytes"] < 2**31:
             raise ValueError("invalid program identity")
         arguments = ", ".join(rust_string(value) for value in case["argv"])
+        workspace = f'Some("{group}")' if case.get("shared_workspace") else "None"
         lines.append(f'Case {{ sequence: {sequence}, group: "{group}",'
                      f' path: "{case["path"]}", cwd: "{case["cwd"]}",'
-                     f' bytes: {case["bytes"]}, digest: {list(digest)}, args: &[{arguments}] }},')
+                     f' bytes: {case["bytes"]}, digest: {list(digest)}, args: &[{arguments}],'
+                     f' workspace: {workspace} }},')
     return "&[\n" + "\n".join(lines) + "\n]\n"
 
 
@@ -267,7 +269,8 @@ def observe(cases, records, out, qemu_timed_out, total):
         reason = "host_timeout" if qemu_timed_out else "interrupted"
         finish(case, reason, total - started, failure=reason)
     if current_group is not None:
-        # The public driver scores only frames with matching start and end.
+        # The public driver also scores at EOF. Keep interrupted frames out of
+        # this local replay's judge evidence so a resumed boot remains distinct.
         del groups[current_group]
     return groups, completed
 
@@ -301,7 +304,7 @@ def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=Non
     groups, completed = observe(cases, records, output, timeout_reason is not None, elapsed)
     for group, selection in combinations:
         name = f'{group["group"]}-{group["libc"]}'
-        observed = [case for case in selection if case["status"] != "not_run"]
+        observed = [case for case in selection if case.get("raw_output")]
         probes = [case for case in observed if case.get("script_probe")]
         for case in probes:
             content = Path(case["raw_output"]).read_bytes()
@@ -312,7 +315,7 @@ def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=Non
                 case["judge_result"] = score(judge, name, framed)
         observed = [case for case in observed if not case.get("script_probe")]
         if observed:
-            finished = sum(case["status"] != "not_run" for case in group["cases"])
+            finished = sum(bool(case.get("raw_output")) for case in group["cases"])
             group["status"] = "executed" if finished == len(group["cases"]) else "partial"
         if judge is None or name not in groups or group["group"] == "busybox":
             continue
@@ -354,6 +357,25 @@ def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=Non
             "kernel_sha256": hashlib.sha256(kernel.read_bytes()).hexdigest()}
 
 
+def remaining_cases(selection):
+    remaining = []
+    for group, cases in selection:
+        interrupted_workspace = any(case.get("shared_workspace") and case["status"] != "not_run"
+                                    for case in cases)
+        pending = []
+        for case in cases:
+            if case["status"] != "not_run":
+                continue
+            if interrupted_workspace and case.get("shared_workspace"):
+                case.update(status="blocked", first_failure="RAM workspace lost at host timeout",
+                            required_interface="run stateful sequence within a single boot")
+            else:
+                pending.append(case)
+        if pending:
+            remaining.append((group, pending))
+    return remaining
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
@@ -372,6 +394,8 @@ def main():
     parser.add_argument("--case", action="append", metavar="[GROUP:]CASE")
     parser.add_argument("--busybox-script", action="store_true",
                         help="also invoke the actual historical BusyBox script with BusyBox sh")
+    parser.add_argument("--share-workspace", choices=("busybox", "lua"), action="append", default=[],
+                        help="retain RAM files across selected direct cases in this group and boot")
     args = parser.parse_args()
     if not 0 < args.timeout < float("inf"):
         parser.error("--timeout must be positive and finite")
@@ -400,6 +424,7 @@ def main():
     report["runs"] = {}
     report["source"] = source_identity(ROOT)
     report["run_mode"] = "isolated direct ELF, read-only historical disk"
+    report["shared_workspace_groups"] = args.share_workspace
     for arch in args.arch or ("rv", "la"):
         selected = []
         for group in report["combinations"]:
@@ -409,6 +434,8 @@ def main():
             names = global_cases | group_cases.get(group["group"], set())
             selection = [case for case in group["cases"] if (not names or case["name"] in names)
                          and stand_alone(group["group"], case, bool(names))]
+            for case in selection:
+                case["shared_workspace"] = group["group"] in args.share_workspace
             if args.busybox_script and group["group"] == "busybox":
                 identity = group["cases"][0]
                 group["script_probe"] = {
@@ -430,14 +457,13 @@ def main():
             json_write(root / "result.json", report)
             continue
         attempts = []
+        requested = [case for _, cases in selected for case in cases]
         try:
             output = root / arch
             attempts.append(run(arch, selected, report["images"][arch], output,
                                 args.timeout, args.judge, args.case_timeout))
             while args.resume_timeouts and attempts[-1]["host_timeout"]:
-                remaining = [(group, [case for case in cases if case["status"] == "not_run"])
-                             for group, cases in selected]
-                remaining = [(group, cases) for group, cases in remaining if cases]
+                remaining = remaining_cases(selected)
                 count = sum(len(cases) for _, cases in remaining)
                 if not remaining or count == sum(len(cases) for _, cases in selected):
                     break
@@ -446,12 +472,14 @@ def main():
                                     output / f"resume-{len(attempts) + 1}",
                                     args.timeout, args.judge, args.case_timeout))
             report["runs"][arch] = {**attempts[-1], "boots": attempts,
-                                    "single_boot_completed": len(attempts) == 1 and attempts[0]["completed"]}
+                                    "single_boot_completed": len(attempts) == 1 and attempts[0]["completed"],
+                                    "all_selected_attempted": all(case.get("raw_output") for case in requested)}
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             report["runs"][arch] = {"completed": False, "boots": attempts, "error": str(exc)}
             print(f"{arch}: {exc}", file=sys.stderr)
         json_write(root / "result.json", report)
-    return 0 if all(run["completed"] for run in report["runs"].values()) else 1
+    return 0 if all(run["completed"] and run["all_selected_attempted"]
+                    for run in report["runs"].values()) else 1
 
 
 if __name__ == "__main__":
