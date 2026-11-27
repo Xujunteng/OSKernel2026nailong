@@ -18,6 +18,7 @@ class DiskSuiteTests(unittest.TestCase):
         self.assertIn(r'args: &["quote\"", "back\\slash"]', source)
         self.assertIn("workspace: None", source)
         case["shared_workspace"] = True
+        case["cwd"] = "/"
         self.assertIn('workspace: Some("basic-musl")', manifest([("basic-musl", case)]))
         case["path"] = "/musl/../write"
         with self.assertRaises(ValueError):

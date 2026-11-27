@@ -76,7 +76,10 @@ def rust_string(value):
 def manifest(cases):
     lines = []
     for sequence, (group, case) in enumerate(cases, 1):
-        for value in (case["path"], case["cwd"]):
+        for field in ("path", "cwd"):
+            value = case[field]
+            if field == "cwd" and value == "/":
+                continue
             if not SAFE_PATH.fullmatch(value) or ".." in value.split("/"):
                 raise ValueError(f"invalid manifest path {value}")
         if not re.fullmatch(r"(?:probe-)?[a-z0-9]+-(musl|glibc)", group):
