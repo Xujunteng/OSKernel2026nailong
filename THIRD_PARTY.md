@@ -56,3 +56,7 @@ RV 教学回归仍核对原来的 PID 和输出。把 `forkexec` 父子并发时
 2026-11-23，按公开评测脚本的挂盘参数适配 RV legacy MMIO 与 LA PCI 传输。驱动在设备提供 `VIRTIO_BLK_F_RO` 时才协商此特性，只暴露原有读取接口并只提交 `VIRTIO_BLK_T_IN`。启动参数依据 oscomp/autotest-for-oskernel 固定提交 `d1bb3a3c`，未导入评测器实现。试验使用从 Ubuntu 软件包提取的 iPXE ROM，仓库不分发固件。 [公开脚本](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339)
 
 C 的 LA 独立读盘探针以 GPL-3.0-only 提供。沿用本队 RV 探针的串口字节记录格式、现有 PCI/DMA/VirtIO/EXT4 实现和宿主解码逻辑。宿主调用 e2fsprogs 的 `debugfs` 作只读对照，本轮 Ubuntu 包为 `1.47.0-2.4~exp1ubuntu4.1`。工具与导出的盘内文件由运行环境提供。
+
+## C 的扩展磁盘验收
+
+新增共享 VFS、RAM 工作区、管道和宿主工具采用 GPL-3.0-only。EXT4 按 Linux 公开盘面格式扩展原团队实现。Linux syscall 数据布局按 RV/LA 使用的 UAPI 校对。两架构沿用原块设备驱动。公开评测器固定到 `d1bb3a3c4b27274e196a2648518525c1a304e339`，由宿主在独立 checkout 执行原脚本。镜像、评测器源码、构建产物和实跑日志均为外部输入或本地产物。 [EXT4 目录](https://www.kernel.org/doc/html/latest/filesystems/ext4/directory.html) · [Extent 格式](https://www.kernel.org/doc/html/latest/filesystems/ext4/ifork.html) · [Linux stat UAPI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/stat.h) · [公开评测器](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339)
