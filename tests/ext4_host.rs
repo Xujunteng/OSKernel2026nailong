@@ -248,6 +248,38 @@ impl vfs::User for HostUser {
 }
 
 #[test]
+fn fork_inherits_offsets_but_keeps_separate_fd_tables() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(2);
+    files.select_process(2).unwrap();
+    HostUser::store(0, b"file\0").unwrap();
+    let cwd = -100isize as usize;
+    let fd = files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]);
+    assert_eq!(fd, 3);
+    files.fork_process(2, 3).unwrap();
+    files.select_process(3).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 63, [3, 64, 1, 0, 0, 0]),
+        1
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    files.exit_process(3);
+    files.select_process(2).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]),
+        1
+    );
+    assert!(files.select_process(3).is_err());
+    files.exit_process(2);
+}
+
+#[test]
 fn dup_retains_shared_offset_and_uses_per_descriptor_cloexec() {
     use vfs::User;
     let mut image = sample();

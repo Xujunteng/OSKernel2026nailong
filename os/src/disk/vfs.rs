@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Filesystem and Linux fd operations shared by the single-process suite runners.
+//! Filesystem and Linux fd operations shared by the suite runners.
 use super::ext4::{self, Ext4, Metadata, ReadAt};
 #[path = "vfs/pipe.rs"]
 mod pipe;
@@ -39,6 +39,9 @@ const O_NOFOLLOW: usize = 0o400000;
 const O_CLOEXEC: usize = 0o2000000;
 const O_LARGEFILE: usize = 0o100000;
 const MAX_FDS: usize = 128;
+const MAX_FILE_TABLES: usize = 16;
+// reset() prepares standard I/O before the first case PID is known.
+const UNBOUND_PID: usize = usize::MAX;
 const MAX_PATH: usize = 4096;
 const IO_BYTES: usize = 4096;
 const POLLIN: u16 = 0x001;
@@ -80,9 +83,24 @@ struct Fd {
     cloexec: bool,
 }
 
-pub(crate) struct FileState {
+#[derive(Clone, Copy)]
+struct ProcessFiles {
+    pid: usize,
     cwd: u32,
     descriptors: [Option<Fd>; MAX_FDS],
+}
+
+impl ProcessFiles {
+    const EMPTY: Self = Self {
+        pid: 0,
+        cwd: 0,
+        descriptors: [None; MAX_FDS],
+    };
+}
+
+pub(crate) struct FileState {
+    processes: [ProcessFiles; MAX_FILE_TABLES],
+    active: usize,
     files: [Option<OpenFile>; MAX_FDS],
     ram: Ram,
     pipes: Pipes,
@@ -91,8 +109,8 @@ pub(crate) struct FileState {
 impl FileState {
     pub(crate) const fn new() -> Self {
         Self {
-            cwd: 0,
-            descriptors: [None; MAX_FDS],
+            processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
+            active: 0,
             files: [None; MAX_FDS],
             ram: Ram::new(),
             pipes: Pipes::new(),
@@ -106,8 +124,10 @@ impl FileState {
     pub(crate) fn reset(&mut self, cwd: u32) {
         self.ram.reset();
         self.pipes.reset();
-        self.cwd = cwd;
-        self.descriptors.fill(None);
+        self.processes.fill(ProcessFiles::EMPTY);
+        self.active = 0;
+        self.processes[0].pid = UNBOUND_PID;
+        self.processes[0].cwd = cwd;
         self.files.fill(None);
         for (fd, object) in [Object::Stdin, Object::Console, Object::Console]
             .into_iter()
@@ -115,6 +135,59 @@ impl FileState {
         {
             self.install(fd, object, usize::from(fd != 0));
         }
+    }
+
+    pub(crate) fn select_process(&mut self, pid: usize) -> Result<()> {
+        if pid == 0 || pid == UNBOUND_PID {
+            return Err(-3);
+        }
+        if self.processes[0].pid == UNBOUND_PID {
+            self.processes[0].pid = pid;
+        }
+        self.active = self
+            .processes
+            .iter()
+            .position(|p| p.pid == pid)
+            .ok_or(-3isize)?;
+        Ok(())
+    }
+
+    /// A fork copies descriptors, flags and cwd. The offset and pipe endpoint
+    /// remain in a shared open-file description until the final close.
+    pub(crate) fn fork_process(&mut self, parent: usize, child: usize) -> Result<()> {
+        self.select_process(parent)?;
+        if child == 0 || child == UNBOUND_PID || self.processes.iter().any(|p| p.pid == child) {
+            return Err(EINVAL);
+        }
+        let free = self
+            .processes
+            .iter()
+            .position(|p| p.pid == 0)
+            .ok_or(-11isize)?;
+        let mut table = self.processes[self.active];
+        table.pid = child;
+        for fd in table.descriptors.iter().flatten() {
+            self.files[fd.slot]
+                .as_mut()
+                .expect("open descriptor")
+                .references += 1;
+        }
+        self.processes[free] = table;
+        Ok(())
+    }
+
+    pub(crate) fn exit_process(&mut self, pid: usize) {
+        if self.select_process(pid).is_err() {
+            return;
+        }
+        for fd in 0..MAX_FDS {
+            if self.processes[self.active].descriptors[fd].is_some() {
+                self.close(fd).expect("live descriptor");
+            }
+        }
+        let cwd = self.processes[self.active].cwd;
+        self.processes[self.active] = ProcessFiles::EMPTY;
+        self.collect(cwd);
     }
 
     pub(crate) fn handles(id: usize) -> bool {
@@ -171,7 +244,12 @@ impl FileState {
     }
 
     fn fd(&self, fd: usize) -> Result<Fd> {
-        self.descriptors.get(fd).copied().flatten().ok_or(EBADF)
+        self.processes[self.active]
+            .descriptors
+            .get(fd)
+            .copied()
+            .flatten()
+            .ok_or(EBADF)
     }
 
     fn open_file(&self, fd: usize) -> Result<(usize, OpenFile)> {
@@ -181,7 +259,7 @@ impl FileState {
 
     fn next_fd(&self, minimum: usize) -> Result<usize> {
         (minimum..MAX_FDS)
-            .find(|&fd| self.descriptors[fd].is_none())
+            .find(|&fd| self.processes[self.active].descriptors[fd].is_none())
             .ok_or(EMFILE)
     }
 
@@ -197,7 +275,7 @@ impl FileState {
             offset: 0,
             references: 1,
         });
-        self.descriptors[fd] = Some(Fd {
+        self.processes[self.active].descriptors[fd] = Some(Fd {
             slot,
             cloexec: flags & O_CLOEXEC != 0,
         });
@@ -205,7 +283,7 @@ impl FileState {
 
     fn close(&mut self, fd: usize) -> Result<()> {
         let slot = self.fd(fd)?.slot;
-        self.descriptors[fd] = None;
+        self.processes[self.active].descriptors[fd] = None;
         let file = self.files[slot].as_mut().expect("open description");
         file.references -= 1;
         if file.references == 0 {
@@ -233,7 +311,7 @@ impl FileState {
             if target >= MAX_FDS {
                 return Err(EBADF);
             }
-            if self.descriptors[target].is_some() {
+            if self.processes[self.active].descriptors[target].is_some() {
                 self.close(target)?;
             }
             target
@@ -244,7 +322,7 @@ impl FileState {
             .as_mut()
             .expect("open description")
             .references += 1;
-        self.descriptors[target] = Some(Fd { slot, cloexec });
+        self.processes[self.active].descriptors[target] = Some(Fd { slot, cloexec });
         Ok(target)
     }
 
@@ -254,6 +332,16 @@ impl FileState {
         }
         let first = self.next_fd(0)?;
         let second = self.next_fd(first + 1)?;
+        if self
+            .files
+            .iter()
+            .filter(|slot| slot.is_none())
+            .take(2)
+            .count()
+            != 2
+        {
+            return Err(-23); // ENFILE
+        }
         let index = self.pipes.free().ok_or(-23isize)?;
         let mut result = [0; 8];
         result[..4].copy_from_slice(&(first as i32).to_le_bytes());
@@ -333,7 +421,7 @@ impl FileState {
             0 | 1030 if arg < MAX_FDS => self.dup(fd, None, arg, command == 1030),
             1 => Ok(usize::from(descriptor.cloexec)),
             2 => {
-                self.descriptors[fd] = Some(Fd {
+                self.processes[self.active].descriptors[fd] = Some(Fd {
                     cloexec: arg & 1 != 0,
                     ..descriptor
                 });
@@ -354,7 +442,7 @@ impl FileState {
             return Ok(ext4::ROOT);
         }
         if fd as isize == AT_FDCWD {
-            return Ok(self.cwd);
+            return Ok(self.processes[self.active].cwd);
         }
         match self.open_file(fd)?.1.object {
             Object::Node(inode) if self.metadata(fs, inode)?.is_directory() => Ok(inode),
@@ -496,7 +584,7 @@ impl FileState {
 
     fn collect(&mut self, mut inode: u32) {
         while inode >= FIRST_INODE
-            && self.cwd != inode
+            && !self.processes.iter().any(|p| p.pid != 0 && p.cwd == inode)
             && !self
                 .files
                 .iter()
@@ -602,6 +690,9 @@ impl FileState {
         let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
         let follow = flags & O_NOFOLLOW == 0 && !exclusive;
         let fd = self.next_fd(0)?;
+        if self.files.iter().all(Option::is_some) {
+            return Err(-23); // ENFILE
+        }
         let result = self.resolve(fs, base, path, follow);
         let file = match result {
             Ok(_) if exclusive => return Err(EEXIST),
@@ -649,12 +740,12 @@ impl FileState {
     fn chdir<U: User, R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, ptr: usize) -> Result<usize> {
         let mut path = [0; MAX_PATH];
         let path = U::path(ptr, &mut path)?;
-        let meta = self.resolve(fs, self.cwd, path, true)?;
+        let meta = self.resolve(fs, self.processes[self.active].cwd, path, true)?;
         if !meta.is_directory() {
             return Err(ENOTDIR);
         }
-        let old = self.cwd;
-        self.cwd = meta.inode;
+        let old = self.processes[self.active].cwd;
+        self.processes[self.active].cwd = meta.inode;
         self.collect(old);
         Ok(0)
     }
@@ -667,7 +758,7 @@ impl FileState {
     ) -> Result<usize> {
         let mut result = [0; MAX_PATH];
         let mut cursor = result.len() - 1;
-        let mut directory = self.cwd;
+        let mut directory = self.processes[self.active].cwd;
         while directory != ext4::ROOT {
             if directory >= FIRST_INODE {
                 let name = self.ram.linked_name(directory)?;
@@ -1032,7 +1123,7 @@ impl FileState {
                 return Err(ENOENT);
             }
             if fd as isize == AT_FDCWD {
-                return self.metadata(fs, self.cwd);
+                return self.metadata(fs, self.processes[self.active].cwd);
             }
             return self.fd_metadata(fs, fd);
         }

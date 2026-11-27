@@ -1,13 +1,19 @@
 //! Load one of the audited LoongArch disk programs into private user pages.
 //! Reuses the ch5 disk ELF validator and Linux argc/argv/auxiliary-vector builder.
-//! The platform backs a 16 KiB image region and a separate, non-executable stack.
+//! The platform backs an image region and a separate, non-executable stack.
 
 #[path = "../../os/src/mm/linux_elf.rs"]
 mod linux_elf;
 
+#[cfg(not(feature = "la-suite"))]
 pub const USER_REGION_BYTES: usize = 0x4000;
+// The historical BASIC clone ELF has a single 0x48d0-byte PT_LOAD.
+// Keep the larger private suite image and stack in disjoint virtual ranges.
+#[cfg(feature = "la-suite")]
+pub const USER_REGION_BYTES: usize = 0x8000;
 pub const IMAGE_BASE: usize = 0x10000;
 pub const STACK_BASE: usize = 0x20000;
+const _: () = assert!(IMAGE_BASE + USER_REGION_BYTES <= STACK_BASE);
 
 pub struct UserStart {
     pub entry: usize,

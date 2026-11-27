@@ -7,6 +7,19 @@ use crate::platform;
 use core::ptr::{NonNull, addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[cfg(feature = "la-suite")]
+#[path = "la_suite_process.rs"]
+mod suite_process;
+
+/// Operations on per-process file descriptors while running an EXT4 suite.
+#[cfg(feature = "la-suite")]
+pub(crate) enum FileEvent {
+    Select(usize),
+    Fork(usize, usize),
+    Exit(usize),
+    Syscall(usize, [usize; 6]),
+}
+
 #[repr(align(16384))]
 struct UserPage([u8; USER_REGION_BYTES]);
 
@@ -14,31 +27,74 @@ const _: () = assert!(USER_REGION_BYTES.is_multiple_of(PAGE_SIZE));
 static mut IMAGE: UserPage = UserPage([0; USER_REGION_BYTES]);
 static mut STACK: UserPage = UserPage([0; USER_REGION_BYTES]);
 static mut TABLES: [Table; 4] = [const { Table::EMPTY }; 4];
-// Zero denotes the dispatcher. A positive PID owns the image and stack until exit.
+// Zero denotes idle user mappings. A positive PID owns them until exit.
 static ACTIVE_PID: AtomicUsize = AtomicUsize::new(0);
 static WROTE: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone, Copy)]
+struct ProcessIdentity {
+    pid: usize,
+    parent_pid: usize,
+}
+
 #[cfg(not(feature = "la-suite"))]
 pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
-    match try_run(elf, path, &[], pid, |_, _| None) {
+    let process = ProcessIdentity { pid, parent_pid: 0 };
+    match try_run(elf, path, &[], process) {
         Ok(Stop::Exit(code)) => code,
         Ok(Stop::Fault) => panic!("LoongArch disk user fault"),
         Err(reason) => panic!("LoongArch user ELF: {reason}"),
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum Stop {
     Exit(i32),
     Fault,
 }
 
-pub fn try_run(
+/// The PID 1 kernel supervisor runs one child to completion before starting
+/// the next. Its process identity survives teardown of the child's mappings.
+#[cfg(feature = "la-suite")]
+pub struct SuiteSupervisor {
+    pid: usize,
+    next_child: usize,
+}
+
+#[cfg(feature = "la-suite")]
+impl SuiteSupervisor {
+    pub fn new() -> Self {
+        Self {
+            pid: 1,
+            next_child: 2,
+        }
+    }
+
+    pub fn run_child(
+        &mut self,
+        elf: &[u8],
+        path: &str,
+        args: &[&str],
+        filesystem: impl FnMut(FileEvent) -> Option<isize>,
+    ) -> Result<Stop, &'static str> {
+        let process = ProcessIdentity {
+            pid: self.next_child,
+            parent_pid: self.pid,
+        };
+        self.next_child += 1;
+        try_run(elf, path, args, process, &mut self.next_child, filesystem)
+    }
+}
+
+fn try_run(
     elf: &[u8],
     path: &str,
     args: &[&str],
-    pid: usize,
-    mut filesystem: impl FnMut(usize, [usize; 6]) -> Option<isize>,
+    process: ProcessIdentity,
+    #[cfg(feature = "la-suite")] next_pid: &mut usize,
+    #[cfg(feature = "la-suite")] filesystem: impl FnMut(FileEvent) -> Option<isize>,
 ) -> Result<Stop, &'static str> {
+    let pid = process.pid;
     assert!(
         pid != 0 && pid <= i32::MAX as usize,
         "invalid disk process PID"
@@ -90,14 +146,29 @@ pub fn try_run(
         }
         space
     };
-    let mut context = Context::new(user.entry, user.sp);
-    let mut getpid_from_plv = None;
+    let context = Context::new(user.entry, user.sp);
     #[cfg(feature = "la-suite")]
-    let mut first_enosys = None;
+    crate::println!(
+        "[c-suite] launch pid={} parent={} path={}",
+        pid,
+        process.parent_pid,
+        path
+    );
+    #[cfg(feature = "la-suite")]
+    let stop = suite_process::run(&space, context, process, next_pid, filesystem);
+    #[cfg(not(feature = "la-suite"))]
+    let stop = run_single(&space, context, process);
+    ACTIVE_PID.store(0, Ordering::Release);
+    Ok(stop)
+}
+
+#[cfg(not(feature = "la-suite"))]
+fn run_single(space: &AddressSpace<'_>, mut context: Context, process: ProcessIdentity) -> Stop {
+    let mut getpid_from_plv = None;
     let stop = loop {
         // SAFETY: this hart exclusively owns the context and address space,
         // and the platform was initialized before dispatching disk programs.
-        let event = unsafe { trap::resume(&space, &mut context) };
+        let event = unsafe { trap::resume(space, &mut context) };
         assert_eq!(event.plv, 3, "trap did not come from PLV3");
         if event.code != 11 {
             crate::println!(
@@ -108,37 +179,22 @@ pub fn try_run(
             );
             break Stop::Fault;
         }
-        let id = context.regs[11];
-        // LoongArch a0–a5 are r4–r9. a7 (r11) is the syscall selector.
-        let args = context.regs[4..10].try_into().unwrap();
-        let outcome = if let Some(value) = filesystem(id, args) {
-            TrapResult {
-                value,
-                exited: false,
-            }
-        } else {
-            la_user_dispatch(&context, &event, &mut getpid_from_plv)
-        };
+        let outcome = la_user_dispatch(&context, &event, process, &mut getpid_from_plv);
         if outcome.exited {
             break Stop::Exit(outcome.value as i32);
-        }
-        #[cfg(feature = "la-suite")]
-        if outcome.value == -38 {
-            first_enosys.get_or_insert(context.regs[11]);
         }
         context.pc += 4;
         context.regs[4] = outcome.value as usize;
     };
     // Keep kernel diagnostics outside the guest's test output frame.
     if let Some(plv) = getpid_from_plv {
-        crate::println!("[la-firstcase] syscall=getpid from_plv={} pid={}", plv, pid);
+        crate::println!(
+            "[la-firstcase] syscall=getpid from_plv={} pid={}",
+            plv,
+            process.pid
+        );
     }
-    ACTIVE_PID.store(0, Ordering::Release);
-    #[cfg(feature = "la-suite")]
-    if let Some(id) = first_enosys {
-        crate::println!("[c-suite] first enosys {}", id);
-    }
-    Ok(stop)
+    stop
 }
 
 /// PLV0 sees identity-mapped physical addresses, so it must translate a
@@ -180,13 +236,15 @@ struct TrapResult {
 fn la_user_dispatch(
     context: &Context,
     trap: &Trap,
+    process: ProcessIdentity,
     getpid_from_plv: &mut Option<usize>,
 ) -> TrapResult {
     let plv = trap.plv;
     let value = match context.regs[11] {
         64 => sys_write(context.regs[4], context.regs[5], context.regs[6], plv),
         93 | 94 => {
-            let status = context.regs[4] as i32;
+            // Linux exposes the low eight bits as the normal exit status.
+            let status = (context.regs[4] & 0xff) as i32;
             crate::println!(
                 "[la-firstcase] syscall=exit from_plv={} code={}",
                 plv,
@@ -197,10 +255,17 @@ fn la_user_dispatch(
                 exited: true,
             };
         }
+        #[cfg(feature = "la-suite")]
+        160 => {
+            let name = crate::linux_process_abi::utsname(b"loongarch64");
+            <UserMemory as crate::vfs::User>::store(context.regs[4], &name)
+                .map_or_else(|error| error, |()| 0)
+        }
         172 => {
             *getpid_from_plv = Some(plv);
-            ACTIVE_PID.load(Ordering::Acquire) as isize
+            process.pid as isize
         }
+        173 => process.parent_pid as isize,
         _ => -38, // ENOSYS
     };
     TrapResult {

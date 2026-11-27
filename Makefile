@@ -128,6 +128,8 @@ test-elf:
 	rustc --edition=2024 --test os/src/sha256.rs -o build/sha256-tests
 	build/sha256-tests
 test: test-elf
+	rustc --edition=2024 --test common/linux_process_abi.rs -o build/linux-process-abi-tests
+	build/linux-process-abi-tests
 	python3 -m unittest discover -s tests -v
 fmt:
 	cargo fmt --all -- --check

@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Cooperative processes for the single-hart disk suite. A switch saves the
+//! entire private image and stack into kernel-only backing and restores the next
+//! process before re-entering PLV3. CPU::resume invalidates the TLB and issues
+//! an instruction barrier. No user task can address another task's backing.
+use super::*;
+use crate::vfs::User;
+
+const LIMIT: usize = 8;
+const SIGCHLD: usize = 17;
+const PGID: i32 = 1; // Suite descendants inherit the supervisor's process group.
+struct Backing {
+    image: [u8; USER_REGION_BYTES],
+    stack: [u8; USER_REGION_BYTES],
+}
+
+static mut SAVED: [Backing; LIMIT] = [const {
+    Backing {
+        image: [0; USER_REGION_BYTES],
+        stack: [0; USER_REGION_BYTES],
+    }
+}; LIMIT];
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Free,
+    Ready,
+    Waiting,
+    Zombie(i32),
+}
+
+#[derive(Clone, Copy)]
+struct Task {
+    id: ProcessIdentity,
+    context: Context,
+    state: State,
+}
+
+impl Task {
+    const EMPTY: Self = Self {
+        id: ProcessIdentity {
+            pid: 0,
+            parent_pid: 0,
+        },
+        context: Context::new(0, 0),
+        state: State::Free,
+    };
+
+    fn complete_syscall(&mut self, value: isize) {
+        self.context.pc += 4;
+        self.context.regs[4] = value as usize;
+    }
+}
+
+struct Tasks {
+    slots: [Task; LIMIT],
+    active: usize,
+}
+
+impl Tasks {
+    fn new(id: ProcessIdentity, context: Context) -> Self {
+        let mut slots = [Task::EMPTY; LIMIT];
+        slots[0] = Task {
+            id,
+            context,
+            state: State::Ready,
+        };
+        Self { slots, active: 0 }
+    }
+
+    fn save(&self, slot: usize) {
+        // SAFETY: all users are stopped; SAVED is disjoint from PLV3 mappings,
+        // and only this synchronous suite loop can access these static arrays.
+        unsafe {
+            (*addr_of_mut!(SAVED[slot].image)).copy_from_slice(&*addr_of!(IMAGE.0));
+            (*addr_of_mut!(SAVED[slot].stack)).copy_from_slice(&*addr_of!(STACK.0));
+        }
+    }
+
+    fn switch(&mut self, slot: usize, fs: &mut impl FnMut(FileEvent) -> Option<isize>) {
+        if self.active != slot {
+            if matches!(self.slots[self.active].state, State::Ready | State::Waiting) {
+                self.save(self.active);
+            }
+            // SAFETY: the destination task previously saved its pages or
+            // received a full private snapshot at fork, and PLV3 is stopped.
+            unsafe {
+                (*addr_of_mut!(IMAGE.0)).copy_from_slice(&*addr_of!(SAVED[slot].image));
+                (*addr_of_mut!(STACK.0)).copy_from_slice(&*addr_of!(SAVED[slot].stack));
+            }
+            self.active = slot;
+        }
+        let pid = self.slots[slot].id.pid;
+        // Only slots whose descriptor state was created successfully are runnable.
+        assert_eq!(fs(FileEvent::Select(pid)), Some(0));
+    }
+
+    fn next_ready(&self) -> Option<usize> {
+        (1..=LIMIT)
+            .map(|step| (self.active + step) % LIMIT)
+            .find(|&slot| self.slots[slot].state == State::Ready)
+    }
+
+    fn fork(
+        &mut self,
+        args: [usize; 6],
+        next_pid: &mut usize,
+        fs: &mut impl FnMut(FileEvent) -> Option<isize>,
+    ) -> Result<usize, isize> {
+        if args[0] != SIGCHLD {
+            return Err(-22); // no thread, shared-VM or namespace clones
+        }
+        let sp = args[1];
+        if sp != 0 && (!sp.is_multiple_of(16) || !UserMemory::check(sp - 1, 1, true)) {
+            return Err(-14);
+        }
+        let child = self
+            .slots
+            .iter()
+            .position(|task| task.state == State::Free)
+            .ok_or(-11isize)?;
+        let pid = *next_pid;
+        if pid > i32::MAX as usize {
+            return Err(-11);
+        }
+        let parent = self.slots[self.active].id.pid;
+        match fs(FileEvent::Fork(parent, pid)) {
+            Some(0) => {}
+            Some(errno) => return Err(errno),
+            None => return Err(-38),
+        }
+        *next_pid += 1;
+        self.save(child);
+        let mut task = self.slots[self.active];
+        task.id = ProcessIdentity {
+            pid,
+            parent_pid: parent,
+        };
+        task.complete_syscall(0);
+        if sp != 0 {
+            task.context.regs[3] = sp;
+        }
+        self.slots[child] = task;
+        self.slots[self.active].complete_syscall(pid as isize);
+        Ok(child)
+    }
+
+    fn wait(&mut self, args: [usize; 6]) -> Option<isize> {
+        let [selector, status, options, usage, ..] = args;
+        // The shared check validates selector and option bits first.
+        if let Err(error) = crate::linux_process_abi::validate_wait4(selector, options) {
+            return Some(error);
+        }
+        let id = selector as i32;
+        let flags = options as u32;
+        // All supported children are SIGCHLD processes.
+        if flags & (1 << 31) != 0 && flags & (1 << 30) == 0 {
+            return Some(crate::linux_process_abi::wait4_without_children(
+                selector, options,
+            ));
+        }
+        let parent = self.slots[self.active].id.pid;
+        let mut matched = false;
+        for task in &mut self.slots {
+            if task.state == State::Free || task.id.parent_pid != parent {
+                continue;
+            }
+            let selected = match id {
+                -1 | 0 => true,
+                n if n > 0 => n as usize == task.id.pid,
+                n => -n == PGID,
+            };
+            if !selected {
+                continue;
+            }
+            matched = true;
+            if let State::Zombie(code) = task.state {
+                if usage != 0 {
+                    // Resource accounting awaits the platform timer interface.
+                    return Some(-95);
+                }
+                if status != 0
+                    && let Err(error) = UserMemory::store(status, &code.to_ne_bytes())
+                {
+                    return Some(error); // preserve the zombie for a later retry
+                }
+                task.state = State::Free;
+                return Some(task.id.pid as isize);
+            }
+        }
+        match (matched, flags & 1 != 0) {
+            (false, _) => Some(crate::linux_process_abi::wait4_without_children(
+                selector, options,
+            )),
+            (true, true) => Some(0),
+            (true, false) => None,
+        }
+    }
+
+    fn finish(&mut self, wait_status: i32, fs: &mut impl FnMut(FileEvent) -> Option<isize>) {
+        let id = self.slots[self.active].id;
+        fs(FileEvent::Exit(id.pid));
+        self.slots[self.active].state = if id.parent_pid == 1 {
+            State::Free
+        } else {
+            State::Zombie(wait_status)
+        };
+        for task in &mut self.slots {
+            if task.state == State::Free {
+                continue;
+            }
+            if task.id.parent_pid == id.pid {
+                task.id.parent_pid = 1; // suite supervisor adopts orphans
+                if matches!(task.state, State::Zombie(_)) {
+                    task.state = State::Free;
+                }
+            }
+            if task.id.pid == id.parent_pid && task.state == State::Waiting {
+                task.state = State::Ready; // retry the original wait selector
+            }
+        }
+    }
+}
+
+pub(super) fn run(
+    space: &AddressSpace<'_>,
+    context: Context,
+    root: ProcessIdentity,
+    next_pid: &mut usize,
+    mut fs: impl FnMut(FileEvent) -> Option<isize>,
+) -> Stop {
+    if fs(FileEvent::Select(root.pid)) != Some(0) {
+        return Stop::Fault;
+    }
+    let mut tasks = Tasks::new(root, context);
+    let mut root_stop = None;
+    let mut first_enosys = None;
+    let mut forked = 0;
+    let mut reaped = 0;
+    loop {
+        let task = &mut tasks.slots[tasks.active];
+        // SAFETY: the sole hart owns the active slot and its resident private pages.
+        let event = unsafe { trap::resume(space, &mut task.context) };
+        assert_eq!(event.plv, 3);
+        let id = task.context.regs[11];
+        let args: [usize; 6] = task.context.regs[4..10].try_into().unwrap();
+        if event.code != 11 || matches!(id, 93 | 94) {
+            let (stop, status) = if event.code == 11 {
+                let code = (args[0] & 0xff) as i32;
+                (Stop::Exit(code), code << 8)
+            } else {
+                crate::println!(
+                    "\n[la-firstcase] user fault ecode={} pc={:#x} badv={:#x}",
+                    event.code,
+                    task.context.pc,
+                    event.badv
+                );
+                let signal = match event.code {
+                    8 | 9 => 7,   // address/alignment error: SIGBUS
+                    12 => 5,      // breakpoint: SIGTRAP
+                    13 | 14 => 4, // illegal or privileged instruction: SIGILL
+                    18 => 8,      // floating-point exception: SIGFPE
+                    _ => 11,      // page or permission fault: SIGSEGV
+                };
+                (Stop::Fault, signal)
+            };
+            if task.id.pid == root.pid {
+                root_stop = Some(stop);
+            }
+            tasks.finish(status, &mut fs);
+        } else {
+            match id {
+                220 => match tasks.fork(args, next_pid, &mut fs) {
+                    Ok(child) => {
+                        forked += 1;
+                        tasks.switch(child, &mut fs);
+                        continue;
+                    }
+                    Err(error) => {
+                        tasks.slots[tasks.active].complete_syscall(error);
+                        continue;
+                    }
+                },
+                260 => {
+                    if let Some(result) = tasks.wait(args) {
+                        if result > 0 {
+                            reaped += 1;
+                        }
+                        tasks.slots[tasks.active].complete_syscall(result);
+                        continue;
+                    }
+                    tasks.slots[tasks.active].state = State::Waiting;
+                }
+                124 => task.complete_syscall(0), // sched_yield
+                _ => {
+                    let value = fs(FileEvent::Syscall(id, args)).unwrap_or_else(|| {
+                        let outcome = la_user_dispatch(&task.context, &event, task.id, &mut None);
+                        debug_assert!(!outcome.exited);
+                        outcome.value
+                    });
+                    if value == -38 {
+                        first_enosys.get_or_insert(id);
+                    }
+                    task.complete_syscall(value);
+                    continue;
+                }
+            }
+        }
+        match tasks.next_ready() {
+            Some(next) => tasks.switch(next, &mut fs),
+            None => break,
+        }
+    }
+    if let Some(id) = first_enosys {
+        crate::println!("[c-suite] first enosys {}", id);
+    }
+    if forked > 0 {
+        crate::println!("[c-suite] forks={} waits_reaped={}", forked, reaped);
+    }
+    root_stop.expect("no runnable disk process before root exit")
+}

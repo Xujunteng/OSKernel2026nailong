@@ -1,29 +1,47 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Run one Linux disk process at a time and reap it on the idle stack.
-use super::{TaskContext, TaskControlBlock, add_task, processor, schedule, take_current_task};
+//! Run one isolated process family at a time and reap it on the idle stack.
+use super::{
+    PidHandle, TaskContext, TaskControlBlock, add_task, current_task, pid_alloc, processor,
+    schedule, take_current_task,
+};
 use crate::suite::{self, Case, Outcome};
 use crate::sync::UPSafeCell;
 use crate::{disk, sbi, timer, trap};
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::ptr::addr_of_mut;
 use lazy_static::lazy_static;
+
+mod process;
+pub(crate) use process::{clone_process, wait4};
 
 const CASE_TIMEOUT_MS: usize = 3_000;
 static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
 
-#[derive(Default)]
 struct Run {
-    retired: Option<(Arc<TaskControlBlock>, Outcome)>,
+    // This boot-stack supervisor creates each disk process and owns it until reap.
+    pid: PidHandle,
+    child: Option<Arc<TaskControlBlock>>,
+    descendants: Vec<Arc<TaskControlBlock>>,
+    outcome: Option<Outcome>,
     deadline_ms: usize,
     first_enosys: Option<usize>,
 }
 
 lazy_static! {
     // SAFETY: the boot stack and this hart's trap handler take short, disjoint borrows.
-    static ref RUN: UPSafeCell<Run> = unsafe { UPSafeCell::new(Run::default()) };
+    static ref RUN: UPSafeCell<Run> = unsafe { UPSafeCell::new(Run {
+        pid: pid_alloc(),
+        child: None,
+        descendants: Vec::new(),
+        outcome: None,
+        deadline_ms: 0,
+        first_enosys: None,
+    }) };
 }
 
 pub(crate) fn run() -> ! {
+    println!("[rv-suite] supervisor pid={}", RUN.exclusive_access().pid.0);
     trap::init();
     trap::enable_timer_interrupt();
     timer::set_next_trigger();
@@ -52,27 +70,74 @@ fn run_case(case: &Case) -> Outcome {
         Ok(task) => task,
         Err(error) => return Outcome::Load(error),
     };
-    {
-        let mut state = RUN.exclusive_access();
-        state.deadline_ms = timer::get_time_ms().saturating_add(CASE_TIMEOUT_MS);
-        state.first_enosys = None;
-    }
     if disk::set_cwd(case.cwd).is_err() {
         return Outcome::Load("cannot open case cwd");
     }
-    add_task(Arc::new(task));
-    loop {
-        assert!(processor::run_next(), "suite lost its runnable task");
+    let task = Arc::new(task);
+    {
         let mut state = RUN.exclusive_access();
-        if let Some((task, outcome)) = state.retired.take() {
+        assert!(state.child.replace(Arc::clone(&task)).is_none());
+        println!(
+            "[rv-suite] spawn pid={} ppid={} path={}",
+            task.getpid(),
+            state.pid.0,
+            case.path
+        );
+        state.deadline_ms = timer::get_time_ms().saturating_add(CASE_TIMEOUT_MS);
+        state.first_enosys = None;
+    }
+    add_task(task);
+    loop {
+        let ran = processor::run_next();
+        let mut state = RUN.exclusive_access();
+        if !ran && state.outcome.is_none() {
+            // Only blocked processes remain, and no child can wake its parent.
+            state.outcome = Some(Outcome::Fault);
+        }
+        if let Some(outcome) = state.outcome.take() {
+            let task = state.child.take().expect("supervised child");
+            let remaining = core::mem::take(&mut state.descendants);
             if let Some(id) = state.first_enosys.take() {
                 println!("[c-suite] first enosys {}", id);
             }
             drop(state);
-            // Kernel stack and address space can be released only on the idle stack.
+            // This profile owns the queue. Abandon any remaining children from
+            // this case here, where none of their kernel stacks are executing.
+            while super::fetch_task().is_some() {}
+            for process in &remaining {
+                if !process.inner_exclusive_access().is_zombie() {
+                    disk::exit_files(process.getpid());
+                }
+            }
+            disk::exit_files(task.getpid());
+            drop(remaining);
+            println!("[rv-suite] reap pid={} {}", task.getpid(), outcome);
             drop(task);
             return outcome;
         }
+        // Reap finished orphans on the idle stack; nobody can wait for them.
+        state.descendants.retain(|p| {
+            let inner = p.inner_exclusive_access();
+            !(inner.is_zombie() && inner.parent.is_none())
+        });
+    }
+}
+
+pub(crate) fn parent_pid() -> isize {
+    let task = current_task().expect("active suite task");
+    if let Some(parent) = &task.inner_exclusive_access().parent {
+        return parent.upgrade().map_or(0, |p| p.getpid() as isize);
+    }
+    let supervisor = RUN.exclusive_access();
+    if supervisor
+        .child
+        .as_ref()
+        .is_some_and(|p| Arc::ptr_eq(p, &task))
+        || supervisor.descendants.iter().any(|p| Arc::ptr_eq(p, &task))
+    {
+        supervisor.pid.0 as isize
+    } else {
+        0
     }
 }
 
@@ -86,12 +151,17 @@ pub(crate) fn missing_syscall(id: usize) {
 
 pub(crate) fn exit(outcome: Outcome) -> ! {
     let task = take_current_task().expect("active suite task");
-    assert!(
-        RUN.exclusive_access()
-            .retired
-            .replace((task, outcome))
-            .is_none()
-    );
+    {
+        let mut state = RUN.exclusive_access();
+        let root = state.child.as_ref().is_some_and(|p| Arc::ptr_eq(p, &task));
+        if root || !matches!(outcome, Outcome::Exit(_)) {
+            state.outcome = Some(outcome);
+        } else if let Outcome::Exit(code) = outcome {
+            disk::exit_files(task.getpid());
+            process::finish_child(&task, code);
+        }
+    }
+    drop(task);
     let mut unused = TaskContext::zero_init();
     // SAFETY: RUN retains the outgoing stack until __switch returns to the idle stack.
     unsafe { schedule(&mut unused) };

@@ -40,6 +40,16 @@ pub struct MemorySet {
 }
 
 impl MemorySet {
+    /// The single-hart suite forks eagerly with interrupts masked. A child needs
+    /// the parent's data and page tables plus a fresh kernel stack. Three extra
+    /// frames cover new intermediate Sv39 tables for the small contiguous stack.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn can_clone_eagerly(&self) -> bool {
+        let data: usize = self.areas.iter().map(|area| area.data_frames.len()).sum();
+        let stack = crate::config::KERNEL_STACK_SIZE / PAGE_SIZE;
+        data + self.page_table.table_frames() + stack + 3 <= super::frame_allocator::free_frames()
+    }
+
     ///Create an empty `MemorySet`
     pub fn new_bare() -> Self {
         Self {

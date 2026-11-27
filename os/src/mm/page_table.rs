@@ -76,6 +76,11 @@ pub struct PageTable {
 
 /// Assume that it won't oom when creating/mapping.
 impl PageTable {
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn table_frames(&self) -> usize {
+        self.frames.len()
+    }
+
     pub fn new() -> Self {
         let frame = frame_alloc().unwrap();
         PageTable {

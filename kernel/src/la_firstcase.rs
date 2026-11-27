@@ -107,6 +107,7 @@ pub fn run() -> ! {
     );
     // SAFETY: same single-hart ownership as the ELF buffer.
     let files = unsafe { &mut *addr_of_mut!(SUITE_FILES) };
+    let mut supervisor = la_user_cpu::SuiteSupervisor::new();
     platform::shutdown(suite::run(|case| {
         if case.bytes > buffer.len() {
             return Outcome::Load("ELF exceeds suite input limit");
@@ -127,9 +128,18 @@ pub fn run() -> ! {
             _ => return Outcome::Load("cannot open case cwd"),
         };
         files.reset(cwd.inode);
-        match la_user_cpu::try_run(elf, case.path, case.args, case.sequence, |id, args| {
-            crate::vfs::FileState::handles(id)
-                .then(|| files.syscall::<la_user_cpu::UserMemory, _>(&mut fs, id, args))
+        use la_user_cpu::FileEvent;
+        match supervisor.run_child(elf, case.path, case.args, |event| match event {
+            FileEvent::Select(pid) => Some(files.select_process(pid).map_or_else(|e| e, |()| 0)),
+            FileEvent::Fork(parent, child) => {
+                Some(files.fork_process(parent, child).map_or_else(|e| e, |()| 0))
+            }
+            FileEvent::Exit(pid) => {
+                files.exit_process(pid);
+                Some(0)
+            }
+            FileEvent::Syscall(id, args) => crate::vfs::FileState::handles(id)
+                .then(|| files.syscall::<la_user_cpu::UserMemory, _>(&mut fs, id, args)),
         }) {
             Ok(la_user_cpu::Stop::Exit(code)) => Outcome::Exit(code),
             Ok(la_user_cpu::Stop::Fault) => Outcome::Fault,

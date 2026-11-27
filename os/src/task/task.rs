@@ -29,6 +29,8 @@ pub struct TaskControlBlockInner {
     pub parent: Option<Weak<TaskControlBlock>>,
     pub children: Vec<Arc<TaskControlBlock>>,
     pub exit_code: i32,
+    #[cfg(feature = "disk-suite")]
+    pub clear_child_tid: usize,
 }
 
 impl TaskControlBlockInner {
@@ -101,6 +103,8 @@ impl TaskControlBlock {
                     parent: None,
                     children: Vec::new(),
                     exit_code: 0,
+                    #[cfg(feature = "disk-suite")]
+                    clear_child_tid: 0,
                 })
             },
         };
@@ -168,6 +172,8 @@ impl TaskControlBlock {
                     parent: Some(Arc::downgrade(self)),
                     children: Vec::new(),
                     exit_code: 0,
+                    #[cfg(feature = "disk-suite")]
+                    clear_child_tid: 0,
                 })
             },
         });
@@ -191,5 +197,7 @@ impl TaskControlBlock {
 pub enum TaskStatus {
     Ready,
     Running,
+    #[cfg(feature = "disk-suite")]
+    WaitingForChild,
     Zombie,
 }

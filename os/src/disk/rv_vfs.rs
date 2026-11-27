@@ -33,10 +33,21 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
         let Ok(mut fs) = ext4::Ext4::open_quiet(device) else {
             return -5;
         };
-        FILES
-            .exclusive_access()
-            .syscall::<UserMemory, _>(&mut fs, id, args)
+        let mut files = FILES.exclusive_access();
+        let task = crate::task::current_task().expect("running disk process");
+        if let Err(error) = files.select_process(task.getpid()) {
+            return error;
+        }
+        files.syscall::<UserMemory, _>(&mut fs, id, args)
     })
+}
+
+pub(crate) fn fork_files(parent: usize, child: usize) -> Result<(), isize> {
+    FILES.exclusive_access().fork_process(parent, child)
+}
+
+pub(crate) fn exit_files(pid: usize) {
+    FILES.exclusive_access().exit_process(pid);
 }
 
 struct UserMemory;

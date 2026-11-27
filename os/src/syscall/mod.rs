@@ -22,6 +22,9 @@ const SYSCALL_EXEC: usize = 221;
 const SYSCALL_WAITPID: usize = 260;
 
 mod fs;
+#[cfg(feature = "disk-suite")]
+#[path = "../../../common/linux_process_abi.rs"]
+mod linux_process_abi;
 mod process;
 
 use fs::*;
@@ -50,9 +53,36 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         return result;
     }
     match id {
-        SYSCALL_EXIT | 94 => sys_exit(args[0] as i32),
+        SYSCALL_EXIT | 94 => sys_exit((args[0] & 0xff) as i32),
         SYSCALL_YIELD => sys_yield(),
+        160 => {
+            let uts = linux_process_abi::utsname(b"riscv64");
+            match crate::mm::copy_to_user(
+                crate::task::current_user_token(),
+                args[0] as *mut u8,
+                &uts,
+            ) {
+                Some(()) => 0,
+                None => -14,
+            }
+        }
         SYSCALL_GETPID => sys_getpid(),
+        173 => crate::task::disk_suite::parent_pid(),
+        SYSCALL_FORK => crate::task::disk_suite::clone_process(args),
+        SYSCALL_WAITPID => {
+            if crate::task::current_task()
+                .expect("suite task")
+                .inner_exclusive_access()
+                .children
+                .is_empty()
+            {
+                return linux_process_abi::wait4_without_children(args[0], args[2]);
+            }
+            if let Err(error) = linux_process_abi::validate_wait4(args[0], args[2]) {
+                return error;
+            }
+            crate::task::disk_suite::wait4(args)
+        }
         _ => {
             crate::task::disk_suite::missing_syscall(id);
             -38

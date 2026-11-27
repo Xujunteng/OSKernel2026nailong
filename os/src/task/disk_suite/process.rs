@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Fork-style Linux processes for the isolated RV suite.
+use super::{RUN, TaskControlBlock, add_task, current_task, disk, schedule, take_current_task};
+use crate::mm::{UserAccess, copy_to_user, translated_byte_buffer};
+use crate::task::{TaskContext, TaskStatus};
+use alloc::sync::Arc;
+
+const SIGCHLD: usize = 17;
+const CLONE_SETTLS: usize = 0x0008_0000;
+const CLONE_PARENT_SETTID: usize = 0x0010_0000;
+const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+const MAX_DESCENDANTS: usize = 8;
+
+pub(crate) fn clone_process(args: [usize; 6]) -> isize {
+    let [flags, stack, parent_tid, tls, child_tid, _] = args;
+    let supported = CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+    if flags & 0xff != SIGCHLD || flags & !(0xff | supported) != 0 {
+        super::missing_syscall(220);
+        return -38;
+    }
+    if RUN.exclusive_access().descendants.len() >= MAX_DESCENDANTS {
+        return -11;
+    }
+    let parent = current_task().expect("clone from a suite task");
+    let token = parent.inner_exclusive_access().get_user_token();
+    let writable = |addr, len| {
+        translated_byte_buffer(token, addr as *const u8, len, UserAccess::Write).is_some()
+    };
+    if (flags & CLONE_PARENT_SETTID != 0 && !writable(parent_tid, 4))
+        || (flags & CLONE_CHILD_SETTID != 0 && !writable(child_tid, 4))
+        || (stack != 0 && !writable(stack - 1, 1))
+    {
+        return -14;
+    }
+    if !parent
+        .inner_exclusive_access()
+        .memory_set
+        .can_clone_eagerly()
+    {
+        return -12;
+    }
+
+    // fork() copies the user pages and the trap frame after ecall advanced sepc.
+    let child = parent.fork();
+    let pid = child.getpid();
+    if let Err(error) = disk::fork_files(parent.getpid(), pid) {
+        parent
+            .inner_exclusive_access()
+            .children
+            .retain(|p| !Arc::ptr_eq(p, &child));
+        return error;
+    }
+    let tid = (pid as i32).to_ne_bytes();
+    let child_tid_written = {
+        let mut inner = child.inner_exclusive_access();
+        let cx = inner.get_trap_cx();
+        cx.x[10] = 0;
+        if stack != 0 {
+            cx.x[2] = stack;
+        }
+        if flags & CLONE_SETTLS != 0 {
+            cx.x[4] = tls;
+        }
+        if flags & CLONE_CHILD_CLEARTID != 0 {
+            inner.clear_child_tid = child_tid;
+        }
+        flags & CLONE_CHILD_SETTID == 0
+            || copy_to_user(inner.get_user_token(), child_tid as *mut u8, &tid).is_some()
+    };
+    if !child_tid_written
+        || (flags & CLONE_PARENT_SETTID != 0
+            && copy_to_user(token, parent_tid as *mut u8, &tid).is_none())
+    {
+        disk::exit_files(pid);
+        parent
+            .inner_exclusive_access()
+            .children
+            .retain(|p| !Arc::ptr_eq(p, &child));
+        return -14;
+    }
+    RUN.exclusive_access().descendants.push(Arc::clone(&child));
+    add_task(child);
+    pid as isize
+}
+
+pub(super) fn finish_child(task: &Arc<TaskControlBlock>, code: i32) {
+    let mut inner = task.inner_exclusive_access();
+    if inner.clear_child_tid != 0 {
+        // Separate address spaces only; no other thread shares this futex.
+        let _ = copy_to_user(
+            inner.get_user_token(),
+            inner.clear_child_tid as *mut u8,
+            &[0; 4],
+        );
+    }
+    inner.task_status = TaskStatus::Zombie;
+    inner.exit_code = code;
+    for orphan in inner.children.drain(..) {
+        orphan.inner_exclusive_access().parent = None;
+    }
+    if let Some(parent) = inner.parent.as_ref().and_then(|p| p.upgrade()) {
+        let mut waiting = parent.inner_exclusive_access();
+        if waiting.task_status == TaskStatus::WaitingForChild {
+            waiting.task_status = TaskStatus::Ready;
+            drop(waiting);
+            add_task(parent);
+        }
+    }
+}
+
+pub(crate) fn wait4(args: [usize; 6]) -> isize {
+    let [selector, status, options, usage, _, _] = args;
+    let selector = selector as i32;
+    let options = options as u32;
+    // Every supported clone sends SIGCHLD and inherits the supervisor's process group.
+    let group = RUN.exclusive_access().pid.0 as i32;
+    if selector < -1 && -selector != group || options & (3 << 30) == 1 << 31 {
+        return -10;
+    }
+    loop {
+        {
+            let parent = current_task().expect("wait4 from a suite task");
+            let mut inner = parent.inner_exclusive_access();
+            let matches =
+                |p: &Arc<TaskControlBlock>| selector <= 0 || p.getpid() == selector as usize;
+            if !inner.children.iter().any(matches) {
+                return -10;
+            }
+            if let Some(index) = inner
+                .children
+                .iter()
+                .position(|p| matches(p) && p.inner_exclusive_access().is_zombie())
+            {
+                if usage != 0 {
+                    // CPU/resource accounting is not implemented for disk children yet.
+                    return -95;
+                }
+                let child = &inner.children[index];
+                let encoded = (child.inner_exclusive_access().exit_code & 0xff) << 8;
+                if status != 0
+                    && copy_to_user(
+                        inner.get_user_token(),
+                        status as *mut u8,
+                        &encoded.to_ne_bytes(),
+                    )
+                    .is_none()
+                {
+                    return -14;
+                }
+                let pid = child.getpid();
+                RUN.exclusive_access()
+                    .descendants
+                    .retain(|p| !Arc::ptr_eq(p, child));
+                inner.children.remove(index);
+                return pid as isize;
+            }
+            if options & 1 != 0 {
+                return 0;
+            }
+        }
+        // Do not retain an Arc or a borrow across this switch. A timeout can
+        // cancel the whole case, including parked stacks that never resume.
+        let parent = take_current_task().expect("park current parent");
+        let mut inner = parent.inner_exclusive_access();
+        inner.task_status = TaskStatus::WaitingForChild;
+        let context: *mut TaskContext = &mut inner.task_cx;
+        drop(inner);
+        drop(parent);
+        // SAFETY: the runner owns the process and its kernel stack until reap.
+        unsafe { schedule(context) };
+    }
+}
