@@ -55,7 +55,9 @@ fn run_case(case: &Case) -> Outcome {
         state.deadline_ms = timer::get_time_ms().saturating_add(CASE_TIMEOUT_MS);
         state.first_enosys = None;
     }
-    println!("[c-suite] cwd {}", case.cwd);
+    if disk::set_cwd(case.cwd).is_err() {
+        return Outcome::Load("cannot open case cwd");
+    }
     add_task(Arc::new(task));
     loop {
         assert!(processor::run_next(), "suite lost its runnable task");

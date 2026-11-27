@@ -1,12 +1,16 @@
 //! Team B/C bridge to C's read-only EXT4 reader on the ch5 RV kernel.
 //!
-//! Only call this API on the single boot hart, after paging initialization and
-//! before scheduling/timer interrupts. The driver owns static DMA buffers in
-//! identity-mapped RAM, and the board maps all eight VirtIO MMIO windows.
-//! Reads use the 64 KiB boot stack; this is not a syscall/VFS implementation.
+//! The driver owns static DMA buffers in identity-mapped RAM. Calls run on
+//! one hart with no scheduling or interrupt-side disk access during a request.
 
 mod ext4;
+#[cfg(feature = "disk-suite")]
+mod rv_vfs;
+#[cfg(feature = "disk-suite")]
+mod vfs;
 mod virtio_blk;
+#[cfg(feature = "disk-suite")]
+pub(crate) use rv_vfs::{file_syscall, set_cwd};
 
 use crate::sync::UPSafeCell;
 use lazy_static::lazy_static;
@@ -43,8 +47,8 @@ impl core::fmt::Display for Error {
 }
 
 lazy_static! {
-    // SAFETY: callers are restricted to boot on the single hart, before the
-    // scheduler and timer are enabled; no interrupt handler accesses DISK.
+    // SAFETY: boot and user syscall handling use this on one hart, without
+    // scheduling during a device operation. No interrupt handler accesses DISK.
     static ref DISK: UPSafeCell<Option<BlockDevice>> = unsafe { UPSafeCell::new(None) };
 }
 

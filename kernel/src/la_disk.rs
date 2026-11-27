@@ -8,7 +8,7 @@ use core::ptr::{NonNull, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "../../os/src/disk/ext4.rs"]
-mod ext4;
+pub(crate) mod ext4;
 #[path = "la_disk/pci.rs"]
 mod pci;
 use pci::Pci;

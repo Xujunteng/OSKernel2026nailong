@@ -199,3 +199,72 @@ fn directory_cursor_and_fast_symlink() {
         Ok(4096)
     );
 }
+
+#[path = "../os/src/disk/vfs.rs"]
+mod vfs;
+
+thread_local! {
+    static USER: std::cell::RefCell<[u8; 1024]> = const { std::cell::RefCell::new([0; 1024]) };
+}
+
+struct HostUser;
+
+impl vfs::User for HostUser {
+    fn check(address: usize, len: usize, _write: bool) -> bool {
+        address.checked_add(len).is_some_and(|end| end <= 1024)
+    }
+
+    fn load(address: usize, out: &mut [u8]) -> Result<(), isize> {
+        if !Self::check(address, out.len(), false) {
+            return Err(-14);
+        }
+        USER.with_borrow(|user| out.copy_from_slice(&user[address..address + out.len()]));
+        Ok(())
+    }
+
+    fn store(address: usize, data: &[u8]) -> Result<(), isize> {
+        if !Self::check(address, data.len(), true) {
+            return Err(-14);
+        }
+        USER.with_borrow_mut(|user| user[address..address + data.len()].copy_from_slice(data));
+        Ok(())
+    }
+
+    fn path(address: usize, out: &mut [u8]) -> Result<&str, isize> {
+        let len = USER.with_borrow(|user| {
+            let rest = user.get(address..).ok_or(-14isize)?;
+            let len = rest.iter().position(|byte| *byte == 0).ok_or(-36isize)?;
+            out.get_mut(..len)
+                .ok_or(-36isize)?
+                .copy_from_slice(&rest[..len]);
+            Ok::<_, isize>(len)
+        })?;
+        core::str::from_utf8(&out[..len]).map_err(|_| -22)
+    }
+
+    fn console_write(_: &[u8]) {}
+}
+
+#[test]
+fn dup_retains_shared_offset_and_uses_per_descriptor_cloexec() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = vfs::FileState::new();
+    files.reset(2);
+    HostUser::store(0, b"file\0").unwrap();
+    let mut call = |id, a, b, c| {
+        assert!(vfs::FileState::handles(id));
+        files.syscall::<HostUser, _>(&mut fs, id, [a, b, c, 0, 0, 0])
+    };
+    assert_eq!(call(56, -100isize as usize, 0, 0), 3);
+    assert_eq!(call(24, 3, 100, 0o2000000), 100);
+    assert_eq!(call(25, 3, 1, 0), 0);
+    assert_eq!(call(25, 100, 1, 0), 1);
+    assert_eq!(call(62, 3, 250, 0), 250);
+    assert_eq!(call(63, 100, 1023, 2), -14);
+    assert_eq!(call(63, 100, 24, 2), 2);
+    assert_eq!(call(57, 100, 0, 0), 0);
+    assert_eq!(call(63, 3, 26, 1), 1);
+    USER.with_borrow(|user| assert_eq!(&user[24..27], &[250, 0, 1]));
+}

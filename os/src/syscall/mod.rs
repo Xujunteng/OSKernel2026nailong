@@ -46,8 +46,10 @@ pub fn syscall(syscall_id: usize, args: [usize; 3]) -> isize {
 /// ABI from the embedded teaching programs.
 #[cfg(feature = "disk-suite")]
 pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
+    if let Some(result) = crate::disk::file_syscall(id, args) {
+        return result;
+    }
     match id {
-        SYSCALL_WRITE => sys_write(args[0], args[1] as *const u8, args[2]),
         SYSCALL_EXIT | 94 => sys_exit(args[0] as i32),
         SYSCALL_YIELD => sys_yield(),
         SYSCALL_GETPID => sys_getpid(),

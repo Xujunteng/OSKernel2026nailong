@@ -20,7 +20,7 @@ static WROTE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(not(feature = "la-suite"))]
 pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
-    match try_run(elf, path, pid) {
+    match try_run(elf, path, pid, |_, _| None) {
         Ok(Stop::Exit(code)) => code,
         Ok(Stop::Fault) => panic!("LoongArch disk user fault"),
         Err(reason) => panic!("LoongArch user ELF: {reason}"),
@@ -32,7 +32,12 @@ pub enum Stop {
     Fault,
 }
 
-pub fn try_run(elf: &[u8], path: &str, pid: usize) -> Result<Stop, &'static str> {
+pub fn try_run(
+    elf: &[u8],
+    path: &str,
+    pid: usize,
+    mut filesystem: impl FnMut(usize, [usize; 6]) -> Option<isize>,
+) -> Result<Stop, &'static str> {
     assert!(
         pid != 0 && pid <= i32::MAX as usize,
         "invalid disk process PID"
@@ -101,7 +106,17 @@ pub fn try_run(elf: &[u8], path: &str, pid: usize) -> Result<Stop, &'static str>
             );
             break Stop::Fault;
         }
-        let outcome = la_user_dispatch(&context, &event, &mut getpid_from_plv);
+        let id = context.regs[11];
+        // LoongArch a0–a5 are r4–r9. a7 (r11) is the syscall selector.
+        let args = context.regs[4..10].try_into().unwrap();
+        let outcome = if let Some(value) = filesystem(id, args) {
+            TrapResult {
+                value,
+                exited: false,
+            }
+        } else {
+            la_user_dispatch(&context, &event, &mut getpid_from_plv)
+        };
         if outcome.exited {
             break Stop::Exit(outcome.value as i32);
         }
@@ -189,5 +204,72 @@ fn la_user_dispatch(
     TrapResult {
         value,
         exited: false,
+    }
+}
+
+#[cfg(feature = "la-suite")]
+pub(crate) struct UserMemory;
+
+#[cfg(feature = "la-suite")]
+impl UserMemory {
+    fn address(ptr: usize, len: usize) -> Option<*mut u8> {
+        for (base, backing) in [
+            (IMAGE_BASE, addr_of_mut!(IMAGE)),
+            (STACK_BASE, addr_of_mut!(STACK)),
+        ] {
+            if let Some(offset) = ptr.checked_sub(base)
+                && offset < USER_REGION_BYTES
+                && len <= USER_REGION_BYTES - offset
+            {
+                // SAFETY: offset and length are within the active mapping.
+                return Some(unsafe { backing.cast::<u8>().add(offset) });
+            }
+        }
+        None
+    }
+}
+
+#[cfg(feature = "la-suite")]
+impl crate::vfs::User for UserMemory {
+    fn check(address: usize, len: usize, _write: bool) -> bool {
+        len == 0 || Self::address(address, len).is_some()
+    }
+
+    fn load(address: usize, output: &mut [u8]) -> Result<(), isize> {
+        if !output.is_empty() {
+            let source = Self::address(address, output.len()).ok_or(-14isize)?;
+            // SAFETY: synchronous trap, checked PLV3 range and distinct kernel buffer.
+            unsafe { core::ptr::copy_nonoverlapping(source, output.as_mut_ptr(), output.len()) };
+        }
+        Ok(())
+    }
+
+    fn store(address: usize, input: &[u8]) -> Result<(), isize> {
+        if !input.is_empty() {
+            let target = Self::address(address, input.len()).ok_or(-14isize)?;
+            // SAFETY: the current LA loader maps both user regions writable.
+            unsafe { core::ptr::copy_nonoverlapping(input.as_ptr(), target, input.len()) };
+        }
+        Ok(())
+    }
+
+    fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
+        for i in 0..output.len() {
+            let source =
+                Self::address(address.checked_add(i).ok_or(-14isize)?, 1).ok_or(-14isize)?;
+            // SAFETY: synchronous trap and the single byte is mapped.
+            let byte = unsafe { source.read() };
+            if byte == 0 {
+                return core::str::from_utf8(&output[..i]).map_err(|_| -22);
+            }
+            output[i] = byte;
+        }
+        Err(-36)
+    }
+
+    fn console_write(bytes: &[u8]) {
+        for &byte in bytes {
+            platform::console_putchar(byte);
+        }
     }
 }

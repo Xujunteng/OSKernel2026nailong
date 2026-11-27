@@ -89,6 +89,9 @@ pub fn run() -> ! {
 }
 
 #[cfg(feature = "la-suite")]
+static mut SUITE_FILES: crate::vfs::FileState = crate::vfs::FileState::new();
+
+#[cfg(feature = "la-suite")]
 static mut SUITE_ELF: [u8; crate::suite::MAX_ELF_BYTES] = [0; crate::suite::MAX_ELF_BYTES];
 
 #[cfg(feature = "la-suite")]
@@ -98,6 +101,8 @@ pub fn run() -> ! {
     let mut fs = disk.mount().expect("cannot mount EXT4");
     // SAFETY: sole boot CPU, one program at a time, buffer never mapped into PLV3.
     let buffer = unsafe { &mut *addr_of_mut!(SUITE_ELF) };
+    // SAFETY: same single-hart ownership as the ELF buffer.
+    let files = unsafe { &mut *addr_of_mut!(SUITE_FILES) };
     platform::shutdown(suite::run(|case| {
         if case.bytes > buffer.len() {
             return Outcome::Load("ELF exceeds suite input limit");
@@ -113,8 +118,15 @@ pub fn run() -> ! {
             Ok(elf) => elf,
             Err(error) => return error,
         };
-        crate::println!("[c-suite] cwd {}", case.cwd);
-        match la_user_cpu::try_run(elf, case.path, case.sequence) {
+        let cwd = match fs.resolve(crate::ext4::ROOT, case.cwd, true) {
+            Ok(cwd) if cwd.is_directory() => cwd,
+            _ => return Outcome::Load("cannot open case cwd"),
+        };
+        files.reset(cwd.inode);
+        match la_user_cpu::try_run(elf, case.path, case.sequence, |id, args| {
+            crate::vfs::FileState::handles(id)
+                .then(|| files.syscall::<la_user_cpu::UserMemory, _>(&mut fs, id, args))
+        }) {
             Ok(la_user_cpu::Stop::Exit(code)) => Outcome::Exit(code),
             Ok(la_user_cpu::Stop::Fault) => Outcome::Fault,
             Err(reason) => Outcome::Load(reason),

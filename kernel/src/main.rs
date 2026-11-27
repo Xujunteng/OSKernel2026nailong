@@ -44,6 +44,11 @@ mod sha256;
 #[cfg(feature = "la-suite")]
 #[path = "../../os/src/disk/suite.rs"]
 mod suite;
+#[cfg(feature = "la-suite")]
+use la_disk::ext4;
+#[cfg(feature = "la-suite")]
+#[path = "../../os/src/disk/vfs.rs"]
+mod vfs;
 #[cfg(not(target_arch = "loongarch64"))]
 compile_error!("The RV ch5 kernel is built from os/: use make build");
 
