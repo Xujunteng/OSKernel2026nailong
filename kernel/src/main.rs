@@ -41,6 +41,9 @@ mod platform;
 #[cfg(feature = "la-firstcase")]
 #[path = "../../os/src/sha256.rs"]
 mod sha256;
+#[cfg(feature = "la-suite")]
+#[path = "../../os/src/disk/suite.rs"]
+mod suite;
 #[cfg(not(target_arch = "loongarch64"))]
 compile_error!("The RV ch5 kernel is built from os/: use make build");
 

@@ -16,10 +16,11 @@
 mod context;
 
 use crate::config::{TRAMPOLINE, TRAP_CONTEXT};
+#[cfg(not(feature = "disk-suite"))]
 use crate::syscall::syscall;
-use crate::task::{
-    current_trap_cx, current_user_token, exit_current_and_run_next, suspend_current_and_run_next,
-};
+#[cfg(not(feature = "disk-suite"))]
+use crate::task::exit_current_and_run_next;
+use crate::task::{current_trap_cx, current_user_token, suspend_current_and_run_next};
 use crate::timer::set_next_trigger;
 use core::arch::{asm, global_asm};
 use riscv::interrupt::{Exception, Interrupt, Trap};
@@ -72,7 +73,13 @@ pub fn trap_handler() -> ! {
             let mut cx = current_trap_cx();
             cx.sepc += 4;
             // get system call return value
+            #[cfg(not(feature = "disk-suite"))]
             let result = syscall(cx.x[17], [cx.x[10], cx.x[11], cx.x[12]]);
+            #[cfg(feature = "disk-suite")]
+            let result = crate::syscall::linux_syscall(
+                cx.x[17],
+                [cx.x[10], cx.x[11], cx.x[12], cx.x[13], cx.x[14], cx.x[15]],
+            );
             // cx is changed during sys_exec, so we have to call it again
             cx = current_trap_cx();
             cx.x[10] = result as usize;
@@ -90,15 +97,25 @@ pub fn trap_handler() -> ! {
                 current_trap_cx().sepc,
             );
             // page fault exit code
+            #[cfg(feature = "disk-suite")]
+            crate::task::disk_suite::exit(crate::suite::Outcome::Fault);
+            #[cfg(not(feature = "disk-suite"))]
             exit_current_and_run_next(-2);
         }
         Trap::Exception(Exception::IllegalInstruction) => {
             println!("[kernel] IllegalInstruction in application, kernel killed it.");
             // illegal instruction exit code
+            #[cfg(feature = "disk-suite")]
+            crate::task::disk_suite::exit(crate::suite::Outcome::Fault);
+            #[cfg(not(feature = "disk-suite"))]
             exit_current_and_run_next(-3);
         }
         Trap::Interrupt(Interrupt::SupervisorTimer) => {
             set_next_trigger();
+            #[cfg(feature = "disk-suite")]
+            if crate::task::disk_suite::expired() {
+                crate::task::disk_suite::exit(crate::suite::Outcome::Timeout);
+            }
             suspend_current_and_run_next();
         }
         _ => {

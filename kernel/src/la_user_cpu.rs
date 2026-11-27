@@ -18,7 +18,21 @@ static mut TABLES: [Table; 4] = [const { Table::EMPTY }; 4];
 static ACTIVE_PID: AtomicUsize = AtomicUsize::new(0);
 static WROTE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(not(feature = "la-suite"))]
 pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
+    match try_run(elf, path, pid) {
+        Ok(Stop::Exit(code)) => code,
+        Ok(Stop::Fault) => panic!("LoongArch disk user fault"),
+        Err(reason) => panic!("LoongArch user ELF: {reason}"),
+    }
+}
+
+pub enum Stop {
+    Exit(i32),
+    Fault,
+}
+
+pub fn try_run(elf: &[u8], path: &str, pid: usize) -> Result<Stop, &'static str> {
     assert!(
         pid != 0 && pid <= i32::MAX as usize,
         "invalid disk process PID"
@@ -39,8 +53,14 @@ pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
             &mut *addr_of_mut!(STACK.0),
             PAGE_SIZE,
         )
-    }
-    .unwrap_or_else(|reason| panic!("LoongArch user ELF: {reason}"));
+    };
+    let user = match user {
+        Ok(user) => user,
+        Err(reason) => {
+            ACTIVE_PID.store(0, Ordering::Release);
+            return Err(reason);
+        }
+    };
     crate::println!(
         "[la-firstcase] user entry={:#x} sp={:#x}",
         user.entry,
@@ -65,13 +85,29 @@ pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
     };
     let mut context = Context::new(user.entry, user.sp);
     let mut getpid_from_plv = None;
-    let code = loop {
+    #[cfg(feature = "la-suite")]
+    let mut first_enosys = None;
+    let stop = loop {
         // SAFETY: this hart exclusively owns the context and address space,
         // and the platform was initialized before dispatching disk programs.
         let event = unsafe { trap::resume(&space, &mut context) };
+        assert_eq!(event.plv, 3, "trap did not come from PLV3");
+        if event.code != 11 {
+            crate::println!(
+                "\n[la-firstcase] user fault ecode={} pc={:#x} badv={:#x}",
+                event.code,
+                context.pc,
+                event.badv
+            );
+            break Stop::Fault;
+        }
         let outcome = la_user_dispatch(&context, &event, &mut getpid_from_plv);
         if outcome.exited {
-            break outcome.value as i32;
+            break Stop::Exit(outcome.value as i32);
+        }
+        #[cfg(feature = "la-suite")]
+        if outcome.value == -38 {
+            first_enosys.get_or_insert(context.regs[11]);
         }
         context.pc += 4;
         context.regs[4] = outcome.value as usize;
@@ -81,7 +117,11 @@ pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
         crate::println!("[la-firstcase] syscall=getpid from_plv={} pid={}", plv, pid);
     }
     ACTIVE_PID.store(0, Ordering::Release);
-    code
+    #[cfg(feature = "la-suite")]
+    if let Some(id) = first_enosys {
+        crate::println!("[c-suite] first enosys {}", id);
+    }
+    Ok(stop)
 }
 
 /// PLV0 sees identity-mapped physical addresses, so it must translate a
@@ -125,13 +165,7 @@ fn la_user_dispatch(
     trap: &Trap,
     getpid_from_plv: &mut Option<usize>,
 ) -> TrapResult {
-    let (plv, cause, badv) = (trap.plv, trap.code, trap.badv);
-    let pc = context.pc;
-    // PRMD.PPLV and ESTAT.Ecode are provided by the CPU on exception entry.
-    assert!(
-        plv == 3 && cause == 11,
-        "user trap plv={plv} ecode={cause} pc={pc:#x} badv={badv:#x}"
-    );
+    let plv = trap.plv;
     let value = match context.regs[11] {
         64 => sys_write(context.regs[4], context.regs[5], context.regs[6], plv),
         93 | 94 => {

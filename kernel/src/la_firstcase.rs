@@ -1,8 +1,11 @@
 //! Run the selected contest cases in order using one read-only EXT4 mount.
 use core::ptr::addr_of_mut;
 
-use crate::{console, la_disk, la_user_cpu, platform, sha256};
+#[cfg(not(feature = "la-suite"))]
+use crate::{console, sha256};
+use crate::{la_disk, la_user_cpu, platform};
 
+#[cfg(not(feature = "la-suite"))]
 struct Case {
     path: &'static str,
     size: usize,
@@ -10,6 +13,7 @@ struct Case {
 }
 
 // Original on-disk ELF identities, measured on the host (see tools/*case-fixture.json).
+#[cfg(not(feature = "la-suite"))]
 const CASES: &[Case] = &[
     Case {
         path: "/musl/basic/write",
@@ -32,8 +36,10 @@ const CASES: &[Case] = &[
     },
 ];
 
+#[cfg(not(feature = "la-suite"))]
 static mut DISK_ELF: [u8; 64 * 1024] = [0; 64 * 1024];
 
+#[cfg(not(feature = "la-suite"))]
 pub fn run() -> ! {
     let mut disk = la_disk::Disk::open().expect("cannot open read-only virtio-blk-pci");
     let mut fs = disk.mount().expect("cannot mount EXT4");
@@ -80,4 +86,38 @@ pub fn run() -> ! {
         crate::println!("[la-batch] shutdown after {} cases", statuses.len());
     }
     platform::shutdown(statuses.iter().any(|&code| code != 0))
+}
+
+#[cfg(feature = "la-suite")]
+static mut SUITE_ELF: [u8; crate::suite::MAX_ELF_BYTES] = [0; crate::suite::MAX_ELF_BYTES];
+
+#[cfg(feature = "la-suite")]
+pub fn run() -> ! {
+    use crate::suite::{self, Outcome};
+    let mut disk = la_disk::Disk::open().expect("cannot open read-only virtio-blk-pci");
+    let mut fs = disk.mount().expect("cannot mount EXT4");
+    // SAFETY: sole boot CPU, one program at a time, buffer never mapped into PLV3.
+    let buffer = unsafe { &mut *addr_of_mut!(SUITE_ELF) };
+    platform::shutdown(suite::run(|case| {
+        if case.bytes > buffer.len() {
+            return Outcome::Load("ELF exceeds suite input limit");
+        }
+        let size = match fs.read_file(case.path, &mut buffer[..case.bytes]) {
+            Ok((_, size)) => size,
+            Err(error) => {
+                crate::println!("[c-suite] disk error {:?}", error);
+                return Outcome::Load("disk read");
+            }
+        };
+        let elf = match suite::verify(case, &buffer[..size]) {
+            Ok(elf) => elf,
+            Err(error) => return error,
+        };
+        crate::println!("[c-suite] cwd {}", case.cwd);
+        match la_user_cpu::try_run(elf, case.path, case.sequence) {
+            Ok(la_user_cpu::Stop::Exit(code)) => Outcome::Exit(code),
+            Ok(la_user_cpu::Stop::Fault) => Outcome::Fault,
+            Err(reason) => Outcome::Load(reason),
+        }
+    }))
 }

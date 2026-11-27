@@ -43,25 +43,28 @@ lazy_static! {
 }
 ///The main part of process execution and scheduling
 ///Loop `fetch_task` to get the process that needs to run, and switch the process through `__switch`
-pub fn run_tasks() {
+pub fn run_tasks() -> ! {
     loop {
-        let mut processor = PROCESSOR.exclusive_access();
-        if let Some(task) = fetch_task() {
-            let idle_task_cx_ptr = processor.get_idle_task_cx_ptr();
-            // access coming task TCB exclusively
-            let mut task_inner = task.inner_exclusive_access();
-            let next_task_cx_ptr = &task_inner.task_cx as *const TaskContext;
-            task_inner.task_status = TaskStatus::Running;
-            drop(task_inner);
-            // release coming task TCB manually
-            processor.current = Some(task);
-            // release processor manually
-            drop(processor);
-            unsafe {
-                __switch(idle_task_cx_ptr, next_task_cx_ptr);
-            }
-        }
+        run_next();
     }
+}
+
+/// Switch once, returning on the idle stack when the task suspends or exits.
+pub(super) fn run_next() -> bool {
+    let mut processor = PROCESSOR.exclusive_access();
+    let Some(task) = fetch_task() else {
+        return false;
+    };
+    let idle_task_cx_ptr = processor.get_idle_task_cx_ptr();
+    let mut task_inner = task.inner_exclusive_access();
+    let next_task_cx_ptr = &task_inner.task_cx as *const TaskContext;
+    task_inner.task_status = TaskStatus::Running;
+    drop(task_inner);
+    processor.current = Some(task);
+    drop(processor);
+    // The processor keeps the next task alive until control reaches its stack.
+    unsafe { __switch(idle_task_cx_ptr, next_task_cx_ptr) };
+    true
 }
 ///Take the current task,leaving a None in its place
 pub fn take_current_task() -> Option<Arc<TaskControlBlock>> {

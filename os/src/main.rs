@@ -55,6 +55,9 @@ pub mod mm;
 mod sbi;
 #[cfg(feature = "disk-firstcase")]
 mod sha256;
+#[cfg(feature = "disk-suite")]
+#[path = "disk/suite.rs"]
+mod suite;
 pub mod sync;
 pub mod syscall;
 pub mod task;
@@ -130,11 +133,19 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
         println!("[disk] sector read failed: {:?}", error);
         sbi::shutdown(true);
     }
-    #[cfg(feature = "disk-readonly")]
+    #[cfg(all(feature = "disk-readonly", not(feature = "disk-suite")))]
     if let Err(error) = disk::validate_sample() {
         println!("[disk] sample read failed: {:?}", error);
         sbi::shutdown(true);
     }
+    #[cfg(feature = "disk-suite")]
+    task::disk_suite::run();
+    #[cfg(not(feature = "disk-suite"))]
+    run_default();
+}
+
+#[cfg(not(feature = "disk-suite"))]
+fn run_default() -> ! {
     #[cfg(all(feature = "disk-firstcase", not(feature = "disk-two-cases")))]
     {
         const PATH: &str = "/musl/basic/write";
@@ -175,8 +186,7 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
     trap::enable_timer_interrupt();
     timer::set_next_trigger();
     loader::list_apps();
-    task::run_tasks();
-    panic!("Unreachable in rust_main!");
+    task::run_tasks()
 }
 
 /// Fatal early exception diagnostic; ch5 trap initialization later owns stvec.

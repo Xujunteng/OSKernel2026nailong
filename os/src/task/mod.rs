@@ -19,6 +19,8 @@
 mod context;
 #[cfg(feature = "disk-two-cases")]
 pub(crate) mod disk_batch;
+#[cfg(feature = "disk-suite")]
+pub(crate) mod disk_suite;
 mod manager;
 mod pid;
 mod processor;
@@ -27,7 +29,7 @@ mod switch;
 mod task;
 
 use crate::loader::get_app_data_by_name;
-#[cfg(not(feature = "disk-two-cases"))]
+#[cfg(not(any(feature = "disk-two-cases", feature = "disk-suite")))]
 use crate::sbi::shutdown;
 use alloc::sync::Arc;
 use lazy_static::*;
@@ -66,7 +68,7 @@ pub fn suspend_current_and_run_next() {
 pub const IDLE_PID: usize = 1;
 
 /// Exit the current 'Running' task and run the next task in task list.
-#[cfg(not(feature = "disk-two-cases"))]
+#[cfg(not(any(feature = "disk-two-cases", feature = "disk-suite")))]
 pub fn exit_current_and_run_next(exit_code: i32) {
     // take from Processor
     let task = take_current_task().unwrap();
@@ -125,6 +127,12 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     unsafe { schedule(&mut _unused as *mut _) };
 }
 
+/// End the active suite process and return to its boot-stack runner.
+#[cfg(feature = "disk-suite")]
+pub fn exit_current_and_run_next(exit_code: i32) {
+    disk_suite::exit(crate::suite::Outcome::Exit(exit_code));
+}
+
 /// Exit the current disk test and dispatch the next audited fixture.
 #[cfg(feature = "disk-two-cases")]
 pub fn exit_current_and_run_next(exit_code: i32) {
@@ -143,7 +151,10 @@ pub fn add_initproc() {
 }
 
 /// Queue the static disk ELF as PID 1 without instantiating the teaching init.
-#[cfg(all(feature = "disk-firstcase", not(feature = "disk-two-cases")))]
+#[cfg(all(
+    feature = "disk-firstcase",
+    not(any(feature = "disk-two-cases", feature = "disk-suite"))
+))]
 pub(crate) fn add_firstcase(data: &[u8], argv0: &str) -> Result<(), &'static str> {
     let task = TaskControlBlock::new_linux_static(data, argv0)?;
     if task.getpid() != IDLE_PID {

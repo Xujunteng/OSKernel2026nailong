@@ -19,6 +19,7 @@ pub enum Error {
     AlreadyInitialized,
     Device(virtio_blk::Error),
     Filesystem(ext4::Error),
+    #[cfg(not(feature = "disk-suite"))]
     SampleLength {
         actual: usize,
     },
@@ -33,6 +34,7 @@ impl core::fmt::Display for Error {
             Self::AlreadyInitialized => write!(f, "disk already initialized"),
             Self::Device(error) => write!(f, "block device: {:?}", error),
             Self::Filesystem(error) => write!(f, "EXT4: {:?}", error),
+            #[cfg(not(feature = "disk-suite"))]
             Self::SampleLength { actual } => write!(f, "sample size {}, expected 154", actual),
             #[cfg(not(feature = "disk-firstcase"))]
             Self::UnexpectedSectorRead => write!(f, "out-of-range sector read succeeded"),
@@ -103,6 +105,7 @@ pub fn read_file(path: &str, output: &mut [u8]) -> Result<usize, Error> {
     Ok(length)
 }
 
+#[cfg(not(feature = "disk-suite"))]
 fn export_bytes(label: &str, bytes: &[u8]) {
     crate::println!("[disk] {} begin len={}", label, bytes.len());
     for (index, chunk) in bytes.chunks(32).enumerate() {
@@ -135,6 +138,7 @@ pub fn validate_sector() -> Result<(), Error> {
 
 /// Export C's actual sample bytes for the independent host SHA-256 check.
 /// No expected script content is supplied to or substituted by the guest.
+#[cfg(not(feature = "disk-suite"))]
 pub fn validate_sample() -> Result<(), Error> {
     let mut bytes = [0; 4096];
     let length = read_file("/musl/basic_testcode.sh", &mut bytes)?;

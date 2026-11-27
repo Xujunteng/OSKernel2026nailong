@@ -41,3 +41,19 @@ pub fn syscall(syscall_id: usize, args: [usize; 3]) -> isize {
         _ => panic!("Unsupported syscall_id: {}", syscall_id),
     }
 }
+
+/// Linux ABI for the isolated disk suite. Linux clone/exec/wait use a different
+/// ABI from the embedded teaching programs.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
+    match id {
+        SYSCALL_WRITE => sys_write(args[0], args[1] as *const u8, args[2]),
+        SYSCALL_EXIT | 94 => sys_exit(args[0] as i32),
+        SYSCALL_YIELD => sys_yield(),
+        SYSCALL_GETPID => sys_getpid(),
+        _ => {
+            crate::task::disk_suite::missing_syscall(id);
+            -38
+        }
+    }
+}
