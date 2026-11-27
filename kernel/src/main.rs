@@ -42,6 +42,9 @@ mod linux_exec;
 #[path = "../../common/linux_process_abi.rs"]
 mod linux_process_abi;
 #[cfg(feature = "la-suite")]
+#[path = "../../common/linux_time_abi.rs"]
+mod linux_time_abi;
+#[cfg(feature = "la-suite")]
 #[path = "../../common/linux_vm.rs"]
 mod linux_vm;
 #[cfg(target_arch = "loongarch64")]

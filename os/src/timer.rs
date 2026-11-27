@@ -16,6 +16,19 @@ pub fn get_time() -> usize {
 pub fn get_time_ms() -> usize {
     time::read() / (clock_freq() / MSEC_PER_SEC)
 }
+/// Read nanoseconds since the Unix epoch from QEMU virt's Goldfish RTC.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn realtime_ns() -> u64 {
+    let base = crate::board::GOLDFISH_RTC_BASE as *const u32;
+    // Reading TIME_LOW latches TIME_HIGH on the device. Both words are in
+    // the board's supervisor MMIO mapping; order the two device reads.
+    unsafe {
+        let low = base.read_volatile();
+        core::arch::asm!("fence i, i", options(nostack));
+        let high = base.wrapping_add(1).read_volatile();
+        (u64::from(high) << 32) | u64::from(low)
+    }
+}
 /// set the next timer interrupt
 pub fn set_next_trigger() {
     set_timer(get_time() + clock_freq() / TICKS_PER_SEC);

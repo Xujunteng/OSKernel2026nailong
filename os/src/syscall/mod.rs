@@ -66,6 +66,18 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
                 None => -14,
             }
         }
+        SYSCALL_GET_TIME => crate::linux_time_abi::gettimeofday(
+            [args[0], args[1], args[2]],
+            || Some(crate::timer::realtime_ns()),
+            |address, bytes| {
+                crate::mm::copy_to_user(
+                    crate::task::current_user_token(),
+                    address as *mut u8,
+                    bytes,
+                )
+                .ok_or(-14)
+            },
+        ),
         SYSCALL_GETPID => sys_getpid(),
         173 => crate::task::disk_suite::parent_pid(),
         214 | 215 | 222 => crate::task::current_task()

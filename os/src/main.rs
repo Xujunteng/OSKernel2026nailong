@@ -52,6 +52,9 @@ mod lang_items;
 #[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_exec.rs"]
 mod linux_exec;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_time_abi.rs"]
+mod linux_time_abi;
 mod loader;
 mod logging;
 pub mod mm;

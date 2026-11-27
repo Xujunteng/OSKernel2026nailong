@@ -4,6 +4,11 @@
 
 pub const MEMORY_END: usize = 0x8800_0000;
 
+// QEMU virt places the Goldfish RTC in the second page of the VIRT_TEST/RTC
+// range identity-mapped by the kernel below.
+#[cfg(feature = "disk-suite")]
+pub(crate) const GOLDFISH_RTC_BASE: usize = 0x0010_1000;
+
 pub const MMIO: &[(usize, usize)] = &[
     (0x0010_0000, 0x00_2000), // VIRT_TEST/RTC in virt machine
     // Team C's discovery scans all eight legacy VirtIO MMIO windows. Kernel

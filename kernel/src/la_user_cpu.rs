@@ -275,6 +275,12 @@ fn la_user_dispatch(
             <UserMemory as crate::vfs::User>::store(context.regs[4], &name)
                 .map_or_else(|error| error, |()| 0)
         }
+        #[cfg(feature = "la-suite")]
+        169 => crate::linux_time_abi::gettimeofday(
+            [context.regs[4], context.regs[5], context.regs[6]],
+            crate::la::rtc::unix_nanoseconds,
+            <UserMemory as crate::vfs::User>::store,
+        ),
         172 => {
             *getpid_from_plv = Some(plv);
             process.pid as isize

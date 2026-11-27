@@ -6,6 +6,8 @@
 )]
 pub mod mm;
 pub mod pci;
+#[cfg(feature = "la-suite")]
+pub mod rtc;
 #[cfg_attr(
     not(any(feature = "la-platform", feature = "la-firstcase")),
     allow(dead_code)
@@ -14,6 +16,8 @@ pub mod trap;
 
 pub fn init() {
     mm::enable();
+    #[cfg(feature = "la-suite")]
+    rtc::init();
 }
 
 #[cfg(all(feature = "la-platform", not(feature = "la-firstcase")))]

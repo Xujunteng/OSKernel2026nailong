@@ -132,6 +132,8 @@ test: test-elf
 	build/linux-exec-tests
 	rustc --edition=2024 --test common/linux_process_abi.rs -o build/linux-process-abi-tests
 	build/linux-process-abi-tests
+	rustc --edition=2024 --test common/linux_time_abi.rs -o build/linux-time-abi-tests
+	build/linux-time-abi-tests
 	rustc --edition=2024 --test common/linux_vm.rs -o build/linux-vm-tests
 	build/linux-vm-tests
 	python3 -m unittest discover -s tests -v
