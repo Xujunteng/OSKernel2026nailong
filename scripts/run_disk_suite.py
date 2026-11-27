@@ -307,8 +307,9 @@ def run(arch, combinations, image_meta, output, timeout, judge):
                 frame = re.search(rb"========== START (\w+) ==========", body)
                 if frame:
                     case["judge_result"] = by_name.get(frame[1].decode())
-                    score = case["judge_result"]
-                    if score is not None and score["pass"] < score["all"] and case["first_failure"] is None:
+                    verdict = case["judge_result"]
+                    if (verdict is not None and verdict["pass"] < verdict["all"]
+                            and case["first_failure"] is None):
                         if "first_enosys" in case:
                             number = case["first_enosys"]
                             owner, interface = OWNER.get(number, ("A/B/C", f"Linux syscall {number}"))
@@ -358,7 +359,9 @@ def main():
     report = json.loads(args.inventory.read_text())
     for arch, override in (("rv", args.rv_image), ("la", args.la_image)):
         if override is not None:
-            report["images"][arch]["path"] = str(override.resolve(strict=True))
+            image = report["images"][arch]
+            image["inventory_path"] = image["path"]
+            image["path"] = str(override.resolve(strict=True))
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     report["runs"] = {}
