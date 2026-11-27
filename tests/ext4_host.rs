@@ -301,3 +301,36 @@ fn temporary_file_writes_append_sparse_truncate_and_survive_unlink() {
     assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call(57, [4, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn nonblocking_pipe_poll_and_duplicate_writer_lifetime() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(2);
+    HostUser::store(8, b"abcde").unwrap();
+    HostUser::store(32, &[3, 0, 0, 0, 1, 0, 0, 0]).unwrap();
+    HostUser::store(48, &[0; 16]).unwrap();
+    let mut call = |id, args| {
+        assert!(vfs::FileState::handles(id));
+        files.syscall::<HostUser, _>(&mut fs, id, args)
+    };
+    assert_eq!(call(59, [1020, 0o4000, 0, 0, 0, 0]), -14);
+    assert_eq!(call(59, [0, 0o4000, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| assert_eq!(&user[..8], &[3, 0, 0, 0, 4, 0, 0, 0]));
+    assert_eq!(call(63, [3, 64, 5, 0, 0, 0]), -11);
+    assert_eq!(call(73, [32, 1, 48, 0, 0, 0]), 0);
+    assert_eq!(call(23, [4, 0, 0, 0, 0, 0]), 5);
+    assert_eq!(call(57, [4, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(64, [5, 8, 5, 0, 0, 0]), 5);
+    assert_eq!(call(73, [32, 1, 48, 0, 0, 0]), 1);
+    USER.with_borrow(|user| assert_eq!(user[38], 1));
+    assert_eq!(call(63, [3, 1023, 5, 0, 0, 0]), -14);
+    assert_eq!(call(63, [3, 64, 5, 0, 0, 0]), 5);
+    USER.with_borrow(|user| assert_eq!(&user[64..69], b"abcde"));
+    assert_eq!(call(57, [5, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(73, [32, 1, 48, 0, 0, 0]), 1);
+    USER.with_borrow(|user| assert_eq!(user[38], 0x10));
+    assert_eq!(call(63, [3, 64, 5, 0, 0, 0]), 0);
+}

@@ -94,11 +94,10 @@ impl Ram {
             .iter()
             .enumerate()
             .skip(start)
-            .filter_map(move |(index, node)| {
-                (node.linked && node.parent == parent).then(|| {
-                    let kind = if node.mode & 0xf000 == 0x4000 { 4 } else { 8 };
-                    (index, Self::inode(index), kind, node.name())
-                })
+            .filter(move |(_, node)| node.linked && node.parent == parent)
+            .map(|(index, node)| {
+                let kind = if node.mode & 0xf000 == 0x4000 { 4 } else { 8 };
+                (index, Self::inode(index), kind, node.name())
             })
     }
 
@@ -259,7 +258,7 @@ impl Ram {
                     *page = 0;
                 }
             }
-            if size % BLOCK != 0 {
+            if !size.is_multiple_of(BLOCK) {
                 let page = node.pages[size / BLOCK];
                 if page != 0 {
                     self.data[usize::from(page - 1)][size % BLOCK..].fill(0);

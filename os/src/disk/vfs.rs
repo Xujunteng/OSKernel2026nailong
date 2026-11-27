@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Filesystem and Linux fd operations shared by the single-process suite runners.
 use super::ext4::{self, Ext4, Metadata, ReadAt};
+#[path = "vfs/pipe.rs"]
+mod pipe;
+use pipe::{PIPE_BUF, Pipes};
 #[path = "vfs/ram.rs"]
 mod ram;
 use ram::{FIRST_INODE, Ram};
@@ -38,6 +41,13 @@ const O_LARGEFILE: usize = 0o100000;
 const MAX_FDS: usize = 128;
 const MAX_PATH: usize = 4096;
 const IO_BYTES: usize = 4096;
+const POLLIN: u16 = 0x001;
+const POLLOUT: u16 = 0x004;
+const POLLERR: u16 = 0x008;
+const POLLHUP: u16 = 0x010;
+const POLLNVAL: u16 = 0x020;
+const POLLRDNORM: u16 = 0x040;
+const POLLWRNORM: u16 = 0x100;
 
 pub(crate) trait User {
     fn check(address: usize, len: usize, write: bool) -> bool;
@@ -51,6 +61,8 @@ pub(crate) trait User {
 enum Object {
     Stdin,
     Console,
+    PipeRead(usize),
+    PipeWrite(usize),
     Node(u32),
 }
 
@@ -73,6 +85,7 @@ pub(crate) struct FileState {
     descriptors: [Option<Fd>; MAX_FDS],
     files: [Option<OpenFile>; MAX_FDS],
     ram: Ram,
+    pipes: Pipes,
 }
 
 impl FileState {
@@ -82,6 +95,7 @@ impl FileState {
             descriptors: [None; MAX_FDS],
             files: [None; MAX_FDS],
             ram: Ram::new(),
+            pipes: Pipes::new(),
         }
     }
 
@@ -91,6 +105,7 @@ impl FileState {
 
     pub(crate) fn reset(&mut self, cwd: u32) {
         self.ram.reset();
+        self.pipes.reset();
         self.cwd = cwd;
         self.descriptors.fill(None);
         self.files.fill(None);
@@ -103,7 +118,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 34 | 35 | 46 | 49 | 56 | 57 | 61..=68 | 79 | 80 | 291)
+        matches!(id, 17 | 23..=25 | 34 | 35 | 46 | 49 | 56 | 57 | 59 | 61..=68 | 73 | 78..=80 | 291)
     }
 
     pub(crate) fn syscall<U: User, R: ReadAt>(
@@ -125,6 +140,7 @@ impl FileState {
             49 => self.chdir::<U, R>(fs, a),
             56 => self.open::<U, R>(fs, a, b, c, d as u16),
             57 => self.close(a).map(|()| 0),
+            59 => self.pipe::<U>(a, b),
             61 => self.getdents::<U, R>(fs, a, b, c),
             62 => self.seek(fs, a, b as i64, c),
             63 | 64 | 67 | 68 => self.io::<U, R>(
@@ -136,6 +152,8 @@ impl FileState {
                 (id >= 67).then_some(d as i64),
             ),
             65 | 66 => self.vector::<U, R>(fs, a, b, c, id == 66),
+            73 => self.poll::<U>(a, b, c, d),
+            78 => self.read_link::<U, R>(fs, a, b, c, d),
             79 => self.stat_at::<U, R>(fs, a, b, c, d),
             80 => self
                 .fd_metadata(fs, a)
@@ -193,8 +211,11 @@ impl FileState {
         if file.references == 0 {
             let object = file.object;
             self.files[slot] = None;
-            if let Object::Node(inode) = object {
-                self.collect(inode);
+            match object {
+                Object::Node(inode) => self.collect(inode),
+                Object::PipeRead(index) => self.pipes.close(index, true),
+                Object::PipeWrite(index) => self.pipes.close(index, false),
+                Object::Stdin | Object::Console => {}
             }
         }
         Ok(())
@@ -225,6 +246,82 @@ impl FileState {
             .references += 1;
         self.descriptors[target] = Some(Fd { slot, cloexec });
         Ok(target)
+    }
+
+    fn pipe<U: User>(&mut self, ptr: usize, flags: usize) -> Result<usize> {
+        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let first = self.next_fd(0)?;
+        let second = self.next_fd(first + 1)?;
+        let index = self.pipes.free().ok_or(-23isize)?;
+        let mut result = [0; 8];
+        result[..4].copy_from_slice(&(first as i32).to_le_bytes());
+        result[4..].copy_from_slice(&(second as i32).to_le_bytes());
+        U::store(ptr, &result)?;
+        self.pipes.activate(index);
+        self.install(first, Object::PipeRead(index), flags);
+        self.install(second, Object::PipeWrite(index), flags | 1);
+        Ok(0)
+    }
+
+    fn poll<U: User>(
+        &self,
+        ptr: usize,
+        nfds: usize,
+        timeout: usize,
+        sigmask: usize,
+    ) -> Result<usize> {
+        if sigmask != 0 {
+            return Err(ENOSYS);
+        }
+        if nfds > MAX_FDS {
+            return Err(EINVAL);
+        }
+        let immediate = if timeout != 0 {
+            let mut time = [0; 16];
+            U::load(timeout, &mut time)?;
+            let sec = i64::from_le_bytes(time[..8].try_into().unwrap());
+            let nano = i64::from_le_bytes(time[8..].try_into().unwrap());
+            if sec < 0 || !(0..1_000_000_000).contains(&nano) {
+                return Err(EINVAL);
+            }
+            sec == 0 && nano == 0
+        } else {
+            false
+        };
+        let mut frame = [0; MAX_FDS * 8];
+        let frame = &mut frame[..nfds * 8];
+        U::load(ptr, frame)?;
+        let mut count = 0;
+        for item in frame.as_chunks_mut::<8>().0 {
+            let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
+            let requested = u16::from_le_bytes(item[4..6].try_into().unwrap());
+            let events = if fd < 0 {
+                0
+            } else if let Ok((_, file)) = self.open_file(fd as usize) {
+                let (ready, always) = match file.object {
+                    Object::PipeRead(index) => self.pipes.events(index, true),
+                    Object::PipeWrite(index) => self.pipes.events(index, false),
+                    // Poll on a regular file completes immediately. Console
+                    // output is synchronous and suite input is always at EOF.
+                    Object::Node(_) | Object::Stdin | Object::Console => {
+                        (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM, 0)
+                    }
+                };
+                (requested & ready) | always
+            } else {
+                POLLNVAL
+            };
+            count += usize::from(events != 0);
+            item[6..8].copy_from_slice(&events.to_le_bytes());
+        }
+        if count == 0 && !immediate {
+            // A scheduler must register the wait and release this file state.
+            return Err(ENOSYS);
+        }
+        U::store(ptr, frame)?;
+        Ok(count)
     }
 
     fn fcntl(&mut self, fd: usize, command: usize, arg: usize) -> Result<usize> {
@@ -672,6 +769,7 @@ impl FileState {
             None => file.offset,
         };
         let mut buffer = [0; IO_BYTES];
+        let large = len > PIPE_BUF;
         let len = len.min(buffer.len());
         let bytes = &mut buffer[..len];
         let count = match file.object {
@@ -682,6 +780,23 @@ impl FileState {
                 len
             }
             Object::Stdin | Object::Console => return Err(ESPIPE),
+            Object::PipeRead(index) if offset.is_none() => {
+                let count = self
+                    .pipes
+                    .peek(index, bytes, file.flags & O_NONBLOCK != 0)
+                    .isolated()?;
+                U::store(ptr, &bytes[..count])?;
+                self.pipes.consume(index, count);
+                return Ok(count);
+            }
+            Object::PipeWrite(index) if offset.is_none() => {
+                U::load(ptr, bytes)?;
+                return self
+                    .pipes
+                    .push(index, bytes, file.flags & O_NONBLOCK != 0, large)
+                    .isolated();
+            }
+            Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ESPIPE),
             Object::Node(inode) => {
                 let meta = self.metadata(fs, inode)?;
                 if meta.is_directory() {
@@ -727,19 +842,41 @@ impl FileState {
         vectors: usize,
         write: bool,
     ) -> Result<usize> {
-        self.fd(fd)?;
+        let (_, file) = self.open_file(fd)?;
+        if (write && file.flags & 3 == 0) || (!write && file.flags & 3 == 1) {
+            return Err(EBADF);
+        }
         if vectors > 1024 {
             return Err(EINVAL);
         }
         if !U::check(ptr, vectors * 16, false) {
             return Err(EFAULT);
         }
+        // A writev of up to PIPE_BUF is one pipe write, even with many vectors.
+        if write && let Object::PipeWrite(index) = file.object {
+            let mut buffer = [0; PIPE_BUF];
+            let mut used = 0;
+            let mut large = false;
+            for vector in 0..vectors {
+                let (address, len) = read_iovec::<U>(ptr + vector * 16)?;
+                let copy = len.min(buffer.len() - used);
+                if copy > 0 {
+                    U::load(address, &mut buffer[used..used + copy])?;
+                }
+                used += copy;
+                if copy < len {
+                    large = true;
+                    break;
+                }
+            }
+            return self
+                .pipes
+                .push(index, &buffer[..used], file.flags & O_NONBLOCK != 0, large)
+                .isolated();
+        }
         let mut total = 0;
         for index in 0..vectors {
-            let mut entry = [0; 16];
-            U::load(ptr + index * 16, &mut entry)?;
-            let base = usize::from_le_bytes(entry[..8].try_into().unwrap());
-            let len = usize::from_le_bytes(entry[8..].try_into().unwrap());
+            let (base, len) = read_iovec::<U>(ptr + index * 16)?;
             if len == 0 {
                 continue;
             }
@@ -835,6 +972,32 @@ impl FileState {
         self.metadata(fs, inode)
     }
 
+    fn read_link<U: User, R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        path: usize,
+        output: usize,
+        capacity: usize,
+    ) -> Result<usize> {
+        if capacity == 0 {
+            return Err(EINVAL);
+        }
+        let mut buffer = [0; MAX_PATH];
+        let path = U::path(path, &mut buffer)?;
+        let base = self.base(fs, fd, path)?;
+        let meta = self.resolve(fs, base, path, false)?;
+        if !meta.is_symlink() {
+            return Err(EINVAL);
+        }
+        let count = fs
+            .read_link(meta.inode, &mut buffer)
+            .map_err(errno)?
+            .min(capacity);
+        U::store(output, &buffer[..count])?;
+        Ok(count)
+    }
+
     fn stat_at<U: User, R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
@@ -876,6 +1039,14 @@ impl FileState {
         let base = self.base(fs, fd, path)?;
         self.resolve(fs, base, path, flags & NOFOLLOW == 0)
     }
+}
+
+fn read_iovec<U: User>(address: usize) -> Result<(usize, usize)> {
+    let mut entry = [0; 16];
+    U::load(address, &mut entry)?;
+    let base = usize::from_le_bytes(entry[..8].try_into().unwrap());
+    let len = usize::from_le_bytes(entry[8..].try_into().unwrap());
+    Ok((base, len))
 }
 
 fn write_stat<U: User>(ptr: usize, meta: Metadata) -> Result<usize> {
