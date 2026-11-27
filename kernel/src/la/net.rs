@@ -43,7 +43,7 @@ impl Region {
     }
 }
 
-struct Pci {
+pub(crate) struct Pci {
     function: Function,
     command: u16,
     common: Region,
@@ -222,16 +222,30 @@ impl Transport for Pci {
     }
 }
 
-pub(crate) fn probe() {
+/// An exclusive, polled network link for the LA boot hart.
+pub(crate) type Link = driver::Device<Pci>;
+
+/// Open the mapped VirtIO NIC for use with the shared Ethernet adapter.
+///
+/// # Safety
+/// Enable platform mappings first and serialize all PCI provisioning and NIC
+/// hardware access on the boot hart. Do not reopen while the handle is live.
+pub(crate) unsafe fn open() -> Result<Option<Link>, &'static str> {
     let Some(function) =
         root_devices().find(|device| matches!(device.id(), (0x1af4, 0x1041 | 0x1000)))
     else {
-        crate::println!("[net-platform] no-device");
-        return;
+        return Ok(None);
     };
-    // SAFETY: boot-hart provisioning is sequential, and this probe owns the
-    // inactive network endpoint. Other PCI functions keep their assignments.
-    let bars = unsafe { Resources::new().assign(function) }.expect("network PCI BAR assignment");
-    driver::probe(Pci::open(function, &bars).expect("VirtIO network PCI registers"))
-        .expect("VirtIO network probe");
+    // SAFETY: boot-hart provisioning and ownership are caller requirements.
+    let bars = unsafe { Resources::new().assign(function) }?;
+    driver::Device::open(Pci::open(function, &bars)?).map(Some)
+}
+
+pub(crate) fn probe() {
+    // SAFETY: the boot hart owns the initialized address map and NIC.
+    if let Some(device) = unsafe { open() }.expect("VirtIO network initialization") {
+        driver::probe(device).expect("VirtIO network probe");
+    } else {
+        crate::println!("[net-platform] no-device");
+    }
 }

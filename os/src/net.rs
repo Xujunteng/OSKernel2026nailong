@@ -8,7 +8,7 @@ use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 use driver::{Addresses, QUEUE_SIZE, Transport};
 
-struct Mmio {
+pub(crate) struct Mmio {
     base: usize,
     version: u32,
 }
@@ -147,14 +147,29 @@ impl Transport for Mmio {
     }
 }
 
-pub(super) fn probe() {
+/// An exclusive, polled network link for the RV boot hart.
+pub(crate) type Link = driver::Device<Mmio>;
+
+/// Open the mapped VirtIO NIC for use with the shared Ethernet adapter.
+///
+/// # Safety
+/// Initialize the board address map first and serialize all hardware access on
+/// the boot hart. Keep this handle exclusive until it has been dropped.
+pub(crate) unsafe fn open() -> Result<Option<Link>, &'static str> {
     let Some(device) = Mmio::discover() else {
-        crate::println!("[net-platform] no-device");
-        return;
+        return Ok(None);
     };
-    assert!(
-        matches!(device.version, 1 | 2),
-        "unsupported VirtIO MMIO network version"
-    );
-    driver::probe(device).expect("VirtIO network probe");
+    if !matches!(device.version, 1 | 2) {
+        return Err("unsupported VirtIO MMIO network version");
+    }
+    driver::Device::open(device).map(Some)
+}
+
+pub(super) fn probe() {
+    // SAFETY: the boot hart owns the initialized address map and NIC.
+    if let Some(device) = unsafe { open() }.expect("VirtIO network initialization") {
+        driver::probe(device).expect("VirtIO network probe");
+    } else {
+        crate::println!("[net-platform] no-device");
+    }
 }

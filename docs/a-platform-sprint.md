@@ -12,7 +12,7 @@ RV 当前仍为 rCore ch5 单 hart 调度。LA 提供上下文切换原语，当
 
 可选的 `net-platform` 提供 RV VirtIO MMIO v1/v2 和 LA VirtIO PCI。LA 使用统一的 BAR 分配记录，重复查询同一设备返回原分配。DMA 缓冲区在驱动释放前保持固定，驱动只在确认设备已复位后允许再次打开。
 
-`common/net_wire.rs` 的 `Ethernet`、`DeviceBuffers`、`Device` 可供 B 的 socket 层按要求接入 smoltcp。接口维护方提供持久的 `Interface`、`SocketSet`、单调时间及缓冲区，同时在接口轮询后检查 `take_error()`。C 的文件描述符与 poll 接入使用 socket 的可读、可写状态。当前单 hart 驱动通过轮询收发。
+`net::open()`（RV）和 `la::net::open()`（LA）返回独占 `Link`（缺少网卡时返回 `Ok(None)`）。启动完成地址映射后在启动 hart 调用，保留句柄直到驱动关闭。用 `Link::mac()` 初始化 smoltcp 的以太网地址，把句柄接给 `common/net_wire.rs` 的 `Device`。接口维护方提供持久的 `Interface`、`SocketSet`、`DeviceBuffers` 和单调时间，并在接口轮询后检查 `take_error()`。C 的文件描述符与 poll 接入使用 socket 的可读、可写状态。当前单 hart 驱动通过轮询收发。
 
 ```sh
 PYTHONPATH=tests python3 -m unittest -v test_a_platform test_a_net_device test_a_net_wire

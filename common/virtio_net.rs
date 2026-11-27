@@ -19,13 +19,13 @@ const FEATURES_OK: u8 = 8;
 const FAILED_OR_RESET: u8 = 0x80 | 0x40;
 
 #[derive(Clone, Copy)]
-pub(super) struct Addresses {
+pub(crate) struct Addresses {
     pub desc: u64,
     pub avail: u64,
     pub used: u64,
 }
 
-pub(super) trait Transport {
+pub(crate) trait Transport {
     fn name(&self) -> &'static str;
     fn modern(&self) -> bool;
     fn status(&self) -> u8;
@@ -98,7 +98,7 @@ struct Dma {
 static mut DMA: Dma = unsafe { core::mem::zeroed() };
 static TAKEN: AtomicBool = AtomicBool::new(false);
 
-pub(super) struct Device<T: Transport> {
+pub(crate) struct Device<T: Transport> {
     transport: T,
     dma: *mut Dma,
     mac: [u8; 6],
@@ -131,6 +131,11 @@ impl<T: Transport> Device<T> {
         };
         device.initialize()?;
         Ok(device)
+    }
+
+    /// MAC read during VirtIO device initialization.
+    pub(crate) fn mac(&self) -> [u8; 6] {
+        self.mac
     }
 
     fn reset(&self) -> bool {
@@ -370,9 +375,8 @@ impl<T: Transport> crate::net_wire::Ethernet for Device<T> {
     }
 }
 
-pub(super) fn probe<T: Transport>(transport: T) -> Result<(), &'static str> {
-    let mut device = Device::open(transport)?;
-    let mac = device.mac;
+pub(super) fn probe<T: Transport>(mut device: Device<T>) -> Result<(), &'static str> {
+    let mac = device.mac();
     crate::println!(
         "[net-platform] transport={} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         device.transport.name(),
