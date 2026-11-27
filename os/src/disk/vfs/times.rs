@@ -23,7 +23,7 @@ impl FileState {
         if times != 0 {
             let mut bytes = [0; 32];
             U::load(times, &mut bytes)?;
-            for ((seconds, nanos), input) in values.iter_mut().zip(bytes.chunks_exact(16)) {
+            for ((seconds, nanos), input) in values.iter_mut().zip(bytes.as_chunks::<16>().0) {
                 *seconds = i64::from_le_bytes(input[..8].try_into().unwrap());
                 *nanos = i64::from_le_bytes(input[8..].try_into().unwrap());
             }
