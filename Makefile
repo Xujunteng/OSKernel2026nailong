@@ -15,7 +15,17 @@ CARGO := env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u
 CH5_INIT_APP := forkexec
 SMOKE_PROFILE := ch5-forkexec
 FEATURES ?=
+# The judge strips .gitignore but retains the recovery snapshot. Cargo
+# recovery recreates its own files only, so this selection survives a retry.
+JUDGE_CHECKOUT := $(if $(wildcard .gitignore),,$(wildcard tools/judge-cargo-files.json))
+ifneq ($(JUDGE_CHECKOUT),)
+NAILONG_BUILD_PROFILE ?= historical-disk
+.PHONY: restore-judge-cargo
+restore-judge-cargo:
+	python3 scripts/restore_judge_cargo.py
+else
 NAILONG_BUILD_PROFILE ?= development
+endif
 TIMEOUT ?= 15
 LOG ?= build/boot.log
 LA_LOG ?= build/boot-la.log
@@ -57,6 +67,10 @@ build-la:
 .PHONY: build-la-firstcase build-la-two-cases smoke-la-firstcase smoke-la-two-cases
 build-la-firstcase build-la-two-cases: build-la-%:
 	$(CARGO) build --target $(LA_TARGET) --target-dir "$(TARGET_DIR)/la-$*" --release --locked --offline --features la-$*
+
+ifneq ($(JUDGE_CHECKOUT),)
+apps build-la build-la-firstcase build-la-two-cases lint-la: | restore-judge-cargo
+endif
 
 smoke-la-firstcase smoke-la-two-cases: smoke-la-%: build-la-%
 	KERNEL_LA="$(TARGET_DIR)/la-$*/$(LA_TARGET)/release/nailong-kernel" python3 scripts/la_firstcase.py --image "$(LA_IMAGE)" --timeout $(TIMEOUT) $(if $(filter two-cases,$*),--two-cases)

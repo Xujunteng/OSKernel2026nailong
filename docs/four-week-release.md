@@ -33,3 +33,11 @@ python3 scripts/export_release.py
 本地基线为 Rust 1.99.1、QEMU 8.2.2。RV 原生复跑以串口固件 banner 为准。公开评测仓库固定在 `d1bb3a3c`，其构建入口执行裸 `make all`，启动器读取根目录的两个 ELF。历史环境复现和参数见 [第二周交付](week2-delivery.md)。
 
 本届核对入口是 2026 中西部与华南区域赛内核实现赛道。队伍实际评测配置、镜像版本和平台成绩待项目环境确认。当前阶段在 GitHub 完成评审与集成，GitLab 只核对环境。 [区域赛页面](https://course.educg.net/pages/contest/contest.jsp?contestCID=0&contestID=z0ZUSt-KKQQ&my=false&tabDocID=9365475) · [公开构建入口](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/prework.py)
+
+### 11 月 27 日评测构建兼容
+
+希冀提交说明指出，克隆时会过滤隐藏文件，随后在根目录运行 `make all`。本队线上日志显示 Rust 1.99.1 成功安装，Cargo 随即尝试从平台的 Aliyun 索引解析 `buddy_system_allocator`，在离线模式中失败。 [希冀提交页](https://course.educg.net/pages/contest/contest_submit.jsp?contestID=z0ZUSt-KKQQ&my=false&contestCID=0#contestSubAn)
+
+评测副本保留恢复清单且缺少 `.gitignore` 时，根目录 `make all` 恢复被过滤的 Cargo 配置和依赖校验文件，并生成带盘的 `kernel-rv`、`kernel-la`。Cargo 仍使用锁文件及 vendor 中的源码离线构建。恢复过程保留包校验和、所有可见文件的校验和，以及实际仍在的隐藏文件校验和。完整开发检出仍默认构建 RV ch5 教学与 LA 基础启动内核。评测默认的带盘版本目前覆盖 `write`、`getpid` 两题。
+
+修改 Cargo 配置或更新 vendor 后，在完整开发检出中运行 `python3 scripts/restore_judge_cargo.py --capture` 更新 `tools/judge-cargo-files.json`。用 `PYTHONPATH=tests python3 -m unittest -v test_build.BuildTests.test_filtered_judge_checkout_builds_offline_and_republishes_disk_kernels` 验证过滤后的空缓存构建及重试。
