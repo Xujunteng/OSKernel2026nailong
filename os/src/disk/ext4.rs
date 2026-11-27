@@ -36,12 +36,25 @@ fn u32le(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
 }
 
-fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
-    for byte in data {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0x82f6_3b78 & 0u32.wrapping_sub(crc & 1));
+const CRC32C: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut index = 0;
+    while index < table.len() {
+        let mut value = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            value = (value >> 1) ^ (0x82f6_3b78 & 0u32.wrapping_sub(value & 1));
+            bit += 1;
         }
+        table[index] = value;
+        index += 1;
+    }
+    table
+};
+
+fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
+    for &byte in data {
+        crc = (crc >> 8) ^ CRC32C[usize::from(crc as u8 ^ byte)];
     }
     crc
 }
@@ -711,5 +724,17 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
         }
         let count = self.read_file_at(metadata.inode, 0, output)?;
         Ok((metadata.inode, count))
+    }
+}
+
+#[cfg(test)]
+mod checksum_tests {
+    use super::crc32c;
+
+    #[test]
+    fn crc32c_known_vector_and_incremental_seed() {
+        assert_eq!(!crc32c(!0, b"123456789"), 0xe306_9283);
+        let seed = crc32c(!0, b"1234");
+        assert_eq!(!crc32c(seed, b"56789"), 0xe306_9283);
     }
 }
