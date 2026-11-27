@@ -5,6 +5,8 @@ macro_rules! println {
 }
 #[path = "../os/src/disk/ext4.rs"]
 mod ext4;
+#[path = "../os/src/disk/sector_cache.rs"]
+mod sector_cache;
 use ext4::{Error, Ext4, ReadAt};
 
 struct Image(Vec<u8>);

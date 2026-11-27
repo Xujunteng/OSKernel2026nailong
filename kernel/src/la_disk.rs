@@ -11,7 +11,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 pub(crate) mod ext4;
 #[path = "la_disk/pci.rs"]
 mod pci;
+#[path = "../../os/src/disk/sector_cache.rs"]
+mod sector_cache;
 use pci::Pci;
+use sector_cache::SectorCache;
 #[cfg(all(feature = "la-disk", not(feature = "la-firstcase")))]
 mod probe;
 #[cfg(all(feature = "la-disk", not(feature = "la-firstcase")))]
@@ -80,6 +83,8 @@ pub(super) struct Disk {
     notify: u32,
     sectors: u64,
     completed: u16,
+    failed: bool,
+    cache: SectorCache,
 }
 
 impl Disk {
@@ -169,6 +174,8 @@ impl Disk {
             notify,
             sectors,
             completed: 0,
+            failed: false,
+            cache: SectorCache::new(),
         })
     }
 
@@ -177,16 +184,26 @@ impl Disk {
         ext4::Ext4::open(self)
     }
 
-    fn read_sector(
-        &mut self,
-        sector: u64,
-        offset: usize,
-        dst: &mut [u8],
-    ) -> Result<(), ext4::Error> {
+    fn cached_sector(&mut self, sector: u64) -> Result<&[u8; SECTOR], ext4::Error> {
+        if self.failed {
+            return Err(ext4::Error::Io);
+        }
+        if self.cache.get(sector).is_none() {
+            let mut bytes = [0; SECTOR];
+            self.read_sector(sector, &mut bytes)?;
+            self.cache.insert(sector, bytes);
+        }
+        Ok(self.cache.get(sector).expect("cached sector"))
+    }
+
+    fn read_sector(&mut self, sector: u64, dst: &mut [u8; SECTOR]) -> Result<(), ext4::Error> {
         let next = self.completed.wrapping_add(1);
         let memory = addr_of_mut!(DMA);
-        // SAFETY: a single request is in flight. No DMA storage can move or be
-        // freed. Upon failure read_at propagates immediately and the driver is dropped.
+        // Once a request fails, keep the queue unusable. A timed-out request
+        // can still own the DMA buffer while subsequent suite cases run.
+        self.failed = true;
+        // SAFETY: cached_sector only calls this with an idle, usable queue.
+        // Static DMA remains valid even if the device is still active on return.
         unsafe {
             write_volatile(addr_of_mut!((*memory).request.sector), sector);
             write_volatile(addr_of_mut!((*memory).status), 0xff);
@@ -210,10 +227,11 @@ impl Disk {
                 return Err(ext4::Error::Io);
             }
             for (i, byte) in dst.iter_mut().enumerate() {
-                *byte = read_volatile(addr_of_mut!((*memory).data[offset + i]));
+                *byte = read_volatile(addr_of_mut!((*memory).data[i]));
             }
         }
         self.completed = next;
+        self.failed = false;
         Ok(())
     }
 }
@@ -233,7 +251,8 @@ impl ext4::ReadAt for Disk {
         while !dst.is_empty() {
             let start = offset as usize % SECTOR;
             let n = dst.len().min(SECTOR - start);
-            self.read_sector(offset / SECTOR as u64, start, &mut dst[..n])?;
+            let sector = self.cached_sector(offset / SECTOR as u64)?;
+            dst[..n].copy_from_slice(&sector[start..start + n]);
             offset += n as u64;
             dst = &mut dst[n..];
         }
