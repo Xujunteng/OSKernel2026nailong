@@ -8,6 +8,8 @@ use pipe::{PIPE_BUF, Pipes};
 mod ram;
 #[path = "vfs/rename.rs"]
 mod rename;
+#[path = "vfs/times.rs"]
+mod times;
 use ram::{FIRST_INODE, Ram};
 
 type Result<T> = core::result::Result<T, isize>;
@@ -57,6 +59,10 @@ pub(crate) trait User {
     fn store(address: usize, input: &[u8]) -> Result<()>;
     fn path(address: usize, output: &mut [u8]) -> Result<&str>;
     fn console_write(bytes: &[u8]);
+    /// Seconds since the Unix epoch and nanoseconds within that second.
+    fn realtime() -> Option<(i64, u32)> {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -138,7 +144,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 34 | 35 | 38 | 46 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 276 | 291)
+        matches!(id, 17 | 23..=25 | 34 | 35 | 38 | 46 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
     }
 
     pub(crate) fn syscall<U: User, R: ReadAt>(
@@ -188,6 +194,7 @@ impl FileState {
                 .fd_metadata(fs, a)
                 .and_then(|meta| write_stat::<U>(b, meta)),
             82 | 83 => self.sync_file(a),
+            88 => self.set_times::<U, R>(fs, a, b, c, d),
             291 if d & 0x8000_0000 == 0 => self
                 .metadata_at::<U, R>(fs, a, b, c)
                 .and_then(|meta| write_statx::<U>(e, meta)),

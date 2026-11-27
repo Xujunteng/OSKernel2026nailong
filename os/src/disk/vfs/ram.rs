@@ -19,6 +19,7 @@ struct Node {
     name_len: u8,
     name: [u8; 255],
     size: usize,
+    times: [(i64, u32); 3],
     // Zero is a hole. Nonzero entries are pool indices plus one.
     pages: [u16; MAX_FILE_PAGES],
 }
@@ -32,6 +33,7 @@ impl Node {
         name_len: 0,
         name: [0; 255],
         size: 0,
+        times: [(0, 0); 3],
         pages: [0; MAX_FILE_PAGES],
     };
 
@@ -203,10 +205,27 @@ impl Ram {
             gid: 0,
             links,
             blocks: node.pages.iter().filter(|&&page| page != 0).count() as u64 * 8,
-            atime: (0, 0),
-            mtime: (0, 0),
-            ctime: (0, 0),
+            atime: node.times[0],
+            mtime: node.times[1],
+            ctime: node.times[2],
         })
+    }
+
+    pub(super) fn set_times(
+        &mut self,
+        inode: u32,
+        updates: [Option<(i64, u32)>; 2],
+        changed: (i64, u32),
+    ) -> Result<()> {
+        self.get(inode)?;
+        let times = &mut self.nodes[Self::index(inode)?].times;
+        for (time, update) in times.iter_mut().zip(updates) {
+            if let Some(value) = update {
+                *time = value;
+            }
+        }
+        times[2] = changed;
+        Ok(())
     }
 
     pub(super) fn read(&self, inode: u32, offset: u64, output: &mut [u8]) -> Result<usize> {

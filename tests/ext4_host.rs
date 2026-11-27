@@ -207,6 +207,7 @@ mod vfs;
 
 thread_local! {
     static USER: std::cell::RefCell<[u8; 1024]> = const { std::cell::RefCell::new([0; 1024]) };
+    static REALTIME: std::cell::Cell<Option<(i64, u32)>> = const { std::cell::Cell::new(None) };
 }
 
 struct HostUser;
@@ -247,6 +248,10 @@ impl vfs::User for HostUser {
     }
 
     fn console_write(_: &[u8]) {}
+
+    fn realtime() -> Option<(i64, u32)> {
+        REALTIME.get()
+    }
 }
 
 #[test]
@@ -302,6 +307,41 @@ fn temporary_file_writes_append_sparse_truncate_and_survive_unlink() {
     USER.with_borrow(|user| assert_eq!(&user[64..69], b"abc\0\0"));
     assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call(57, [4, 0, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn utimensat_requires_realtime_and_preserves_omitted_fields() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(2);
+    HostUser::store(16, b"stamped\0").unwrap();
+    HostUser::store(32, b"file\0").unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(88, [cwd, 16, 0, 0, 0, 0]), -2);
+    assert_eq!(call(88, [cwd, 32, 0, 0, 0, 0]), -30);
+    assert_eq!(call(56, [cwd, 16, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(88, [cwd, 16, 0, 0, 0, 0]), -38);
+    assert_eq!(call(88, [cwd, 16, 1000, 0, 0, 0]), -14);
+    REALTIME.set(Some((1234, 567)));
+    let times = [2000i64, 42, 0, (1 << 30) - 2];
+    for (index, time) in times.into_iter().enumerate() {
+        HostUser::store(64 + index * 8, &time.to_le_bytes()).unwrap();
+    }
+    assert_eq!(call(88, [3, 0, 64, 0, 0, 0]), 0);
+    assert_eq!(call(80, [3, 128, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| {
+        let fields: Vec<_> = user[200..248]
+            .chunks_exact(8)
+            .map(|bytes| i64::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(fields, [2000, 42, 0, 0, 1234, 567]);
+    });
+    HostUser::store(72, &1_000_000_000i64.to_le_bytes()).unwrap();
+    assert_eq!(call(88, [cwd, 16, 64, 0, 0, 0]), -22);
+    REALTIME.set(None);
 }
 
 #[test]
