@@ -17,6 +17,42 @@ pub(crate) struct Case {
 
 pub(crate) const CASES: &[Case] = include!(env!("NAILONG_CASES_RS"));
 
+const MAX_MISSING_SYSCALLS: usize = 16;
+
+#[derive(Default)]
+pub(crate) struct MissingSyscalls {
+    ids: [usize; MAX_MISSING_SYSCALLS],
+    count: usize,
+    overflow: bool,
+}
+
+impl MissingSyscalls {
+    pub(crate) fn record(&mut self, id: usize) {
+        if self.ids[..self.count].contains(&id) {
+            return;
+        }
+        if self.count == self.ids.len() {
+            self.overflow = true;
+            return;
+        }
+        self.ids[self.count] = id;
+        self.count += 1;
+    }
+
+    pub(crate) fn report(&self) {
+        let Some((first, later)) = self.ids[..self.count].split_first() else {
+            return;
+        };
+        crate::println!("[c-suite] first enosys {}", first);
+        for id in later {
+            crate::println!("[c-suite] enosys {}", id);
+        }
+        if self.overflow {
+            crate::println!("[c-suite] enosys list truncated");
+        }
+    }
+}
+
 pub(crate) fn run(mut execute: impl FnMut(&Case) -> Outcome) -> bool {
     let mut active = None;
     let mut failed = false;

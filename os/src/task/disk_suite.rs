@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Run one Linux disk process at a time and reap it on the idle stack.
 use super::{TaskContext, TaskControlBlock, add_task, processor, schedule, take_current_task};
-use crate::suite::{self, Case, Outcome};
+use crate::suite::{self, Case, MissingSyscalls, Outcome};
 use crate::sync::UPSafeCell;
 use crate::{disk, sbi, timer, trap};
 use alloc::sync::Arc;
@@ -15,7 +15,7 @@ static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
 struct Run {
     retired: Option<(Arc<TaskControlBlock>, Outcome)>,
     deadline_ms: usize,
-    first_enosys: Option<usize>,
+    missing: MissingSyscalls,
 }
 
 lazy_static! {
@@ -55,7 +55,7 @@ fn run_case(case: &Case) -> Outcome {
     {
         let mut state = RUN.exclusive_access();
         state.deadline_ms = timer::get_time_ms().saturating_add(CASE_TIMEOUT_MS);
-        state.first_enosys = None;
+        state.missing = MissingSyscalls::default();
     }
     if disk::start_case(case.cwd, case.workspace).is_err() {
         return Outcome::Load("cannot open case cwd");
@@ -65,9 +65,7 @@ fn run_case(case: &Case) -> Outcome {
         assert!(processor::run_next(), "suite lost its runnable task");
         let mut state = RUN.exclusive_access();
         if let Some((task, outcome)) = state.retired.take() {
-            if let Some(id) = state.first_enosys.take() {
-                println!("[c-suite] first enosys {}", id);
-            }
+            state.missing.report();
             drop(state);
             // Kernel stack and address space can be released only on the idle stack.
             drop(task);
@@ -81,7 +79,7 @@ pub(crate) fn expired() -> bool {
 }
 
 pub(crate) fn missing_syscall(id: usize) {
-    RUN.exclusive_access().first_enosys.get_or_insert(id);
+    RUN.exclusive_access().missing.record(id);
 }
 
 pub(crate) fn exit(outcome: Outcome) -> ! {

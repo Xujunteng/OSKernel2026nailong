@@ -30,12 +30,13 @@ class DiskSuiteTests(unittest.TestCase):
         transcript = [
             start, b"[c-suite] begin 1 /musl/basic/first", b"[c-suite] end 1 load invalid ELF",
             b"[c-suite] begin 2 /musl/basic/second", b"[c-suite] verified 2",
-            b"[c-suite] first enosys 56", b"[c-suite] end 2 exit 1",
+            b"touch: test.txt: Function not implemented", b"[c-suite] first enosys 56",
+            b"[c-suite] enosys 88", b"[c-suite] enosys list truncated", b"[c-suite] end 2 exit 1",
             b"[c-suite] begin 3 /musl/basic/third", b"[c-suite] verified 3",
         ]
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
-            groups, completed = observe(fixtures, list(enumerate(transcript)), output, True, 10)
+            groups, completed = observe(fixtures, list(enumerate(transcript)), output, True, 15)
             self.assertFalse(completed)
             self.assertEqual(groups, {})
             first, second, third = [case for _, case in fixtures]
@@ -44,6 +45,9 @@ class DiskSuiteTests(unittest.TestCase):
             self.assertIsNone(first["exit_code"])
             self.assertEqual(second["status"], "exit_failure")
             self.assertEqual(second["required_interface"], "openat")
+            self.assertEqual(second["first_failure"], "touch: test.txt: Function not implemented")
+            self.assertEqual([entry["id"] for entry in second["missing_syscalls"]], [56, 88])
+            self.assertTrue(second["missing_syscalls_truncated"])
             self.assertEqual(third["status"], "host_timeout")
             self.assertTrue(third["timed_out"])
             self.assertTrue(third["elf_verified"])

@@ -23,15 +23,20 @@ ROOT = Path(__file__).resolve().parents[1]
 START = re.compile(rb"#### OS COMP TEST GROUP START ([a-zA-Z0-9-]+) ####")
 BEGIN = re.compile(rb"\[c-suite\] begin (\d+) (/[^\s]+)")
 END = re.compile(rb"\[c-suite\] end (\d+) (exit (-?\d+)|load (.+)|fault|timeout)")
+MISSING = re.compile(rb"\[c-suite\] (?:first )?enosys (\d+)")
 OWNER = {
     17: ("C", "getcwd"), 23: ("C", "dup"), 24: ("C", "dup3"),
     25: ("C", "fcntl"), 29: ("C", "ioctl"), 34: ("C", "mkdirat"),
     35: ("C", "unlinkat"), 38: ("C", "renameat"), 39: ("C", "umount2"), 40: ("C", "mount"),
-    49: ("C", "chdir"), 56: ("C", "openat"), 57: ("C", "close"), 59: ("C/B", "pipe2"),
+    43: ("C", "statfs"), 48: ("C", "faccessat"), 49: ("C", "chdir"),
+    56: ("C", "openat"), 57: ("C", "close"), 59: ("C/B", "pipe2"),
     61: ("C", "getdents64"), 62: ("C", "lseek"), 63: ("C", "read"),
     66: ("C", "writev"), 69: ("C", "preadv"), 70: ("C", "pwritev"),
     79: ("C", "fstatat"), 80: ("C", "fstat"), 82: ("C", "fsync"), 83: ("C", "fdatasync"),
-    96: ("B", "set_tid_address"), 98: ("B", "futex"), 113: ("A/B", "clock_gettime"), 101: ("A/B", "nanosleep"), 153: ("B", "times"),
+    88: ("A/C", "utimensat and realtime source"), 96: ("B", "set_tid_address"),
+    98: ("B", "futex"), 113: ("A/B", "clock_gettime"), 101: ("A/B", "nanosleep"),
+    129: ("B", "kill"), 134: ("B", "rt_sigaction"), 135: ("B", "rt_sigprocmask"),
+    137: ("B", "rt_sigtimedwait"), 153: ("B", "times"), 163: ("B", "getrlimit"),
     160: ("B", "uname"), 169: ("B", "gettimeofday ABI"), 173: ("B", "getppid"),
     214: ("B", "brk"), 215: ("B", "munmap"), 220: ("B", "Linux clone"),
     221: ("B", "disk execve"), 222: ("B", "mmap"), 260: ("B", "Linux wait4"),
@@ -177,20 +182,26 @@ def observe(cases, records, out, qemu_timed_out, total):
         case.update(status=status, elapsed_seconds=round(elapsed, 6), elf_verified=verified,
                     exit_code=exit_code, timed_out=status in {"timeout", "host_timeout"},
                     raw_output=str(path), first_failure=failure)
-        for line in stream:
-            missing = re.fullmatch(rb"\[c-suite\] first enosys (\d+)", line)
-            if missing:
-                number = int(missing[1])
-                owner, interface = OWNER.get(number, ("A/B/C", f"Linux syscall {number}"))
-                case.update(first_enosys=number)
-                if status != "exit_ok":
-                    case.update(owner=owner, required_interface=interface)
-                    if case["first_failure"] is None:
-                        case["first_failure"] = f"ENOSYS {number} ({interface})"
-                break
+        numbers = list(dict.fromkeys(int(match[1]) for line in stream
+                                     if (match := MISSING.fullmatch(line))))
+        case["missing_syscalls"] = [
+            {"id": number, "owner": owner, "interface": interface}
+            for number in numbers
+            for owner, interface in [OWNER.get(number, ("A/B/C", f"Linux syscall {number}"))]
+        ]
+        case["missing_syscalls_truncated"] = b"[c-suite] enosys list truncated" in stream
+        if numbers:
+            missing = case["missing_syscalls"][0]
+            case["first_enosys"] = missing["id"]
+            if status != "exit_ok":
+                case.update(owner=missing["owner"], required_interface=missing["interface"])
+                if case["first_failure"] is None:
+                    case["first_failure"] = f'ENOSYS {missing["id"]} ({missing["interface"]})'
         if status == "exit_failure":
             diagnostic = next((line.decode(errors="replace") for line in stream
-                               if b": can't open " in line or b": can't create " in line), None)
+                               if any(marker in line for marker in (
+                                   b": can't open ", b": can't create ", b": Function not implemented",
+                                   b"not enough memory", b"cannot create state"))), None)
             if diagnostic:
                 case.update(first_failure=diagnostic)
         if status != "exit_ok" and case["first_failure"] is None:

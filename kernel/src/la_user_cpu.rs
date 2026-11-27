@@ -93,7 +93,7 @@ pub fn try_run(
     let mut context = Context::new(user.entry, user.sp);
     let mut getpid_from_plv = None;
     #[cfg(feature = "la-suite")]
-    let mut first_enosys = None;
+    let mut missing = crate::suite::MissingSyscalls::default();
     let stop = loop {
         // SAFETY: this hart exclusively owns the context and address space,
         // and the platform was initialized before dispatching disk programs.
@@ -124,7 +124,7 @@ pub fn try_run(
         }
         #[cfg(feature = "la-suite")]
         if outcome.value == -38 {
-            first_enosys.get_or_insert(context.regs[11]);
+            missing.record(id);
         }
         context.pc += 4;
         context.regs[4] = outcome.value as usize;
@@ -135,9 +135,7 @@ pub fn try_run(
     }
     ACTIVE_PID.store(0, Ordering::Release);
     #[cfg(feature = "la-suite")]
-    if let Some(id) = first_enosys {
-        crate::println!("[c-suite] first enosys {}", id);
-    }
+    missing.report();
     Ok(stop)
 }
 
