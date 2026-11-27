@@ -105,9 +105,13 @@ def build(arch, cases, directory):
     return kernel
 
 
-def capture(command, env, log, timeout):
+def capture(command, env, log, timeout, case_timeout=None):
     start = time.monotonic()
     limit = start + timeout
+    case_limit = None
+    active_sequence = None
+    timeout_reason = None
+    deadline_kind = "boot"
     with (subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            start_new_session=True) as process,
@@ -117,9 +121,13 @@ def capture(command, env, log, timeout):
         pending = b""
         try:
             while selector.get_map():
-                events = selector.select(max(0, limit - time.monotonic()))
+                if case_limit is not None and case_limit < limit:
+                    deadline, deadline_kind = case_limit, "case"
+                else:
+                    deadline, deadline_kind = limit, "boot"
+                events = selector.select(max(0, deadline - time.monotonic()))
                 if not events:
-                    raise subprocess.TimeoutExpired(command, timeout)
+                    raise subprocess.TimeoutExpired(command, deadline - start)
                 data = os.read(process.stdout.fileno(), 65536)
                 if not data:
                     break
@@ -127,21 +135,28 @@ def capture(command, env, log, timeout):
                 lines = (pending + data).split(b"\n")
                 pending = lines.pop()
                 now = time.monotonic() - start
-                records.extend((now, line.rstrip(b"\r")) for line in lines)
-                if time.monotonic() > limit:
-                    raise subprocess.TimeoutExpired(command, timeout)
-            returncode = process.wait(timeout=max(0.01, limit - time.monotonic()))
-            timed_out = False
+                for line in lines:
+                    line = line.rstrip(b"\r")
+                    records.append((now, line))
+                    if case_timeout is not None:
+                        if active_sequence is None and (match := BEGIN.fullmatch(line)):
+                            active_sequence = match[1]
+                            case_limit = start + now + case_timeout
+                        elif (match := END.fullmatch(line)) and match[1] == active_sequence:
+                            active_sequence = case_limit = None
+                if time.monotonic() > deadline:
+                    raise subprocess.TimeoutExpired(command, deadline - start)
+            returncode = process.wait(timeout=max(0.01, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
+            timeout_reason = deadline_kind
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             returncode = process.wait()
-            timed_out = True
         if pending:
             records.append((time.monotonic() - start, pending))
-    return records, returncode, timed_out, time.monotonic() - start
+    return records, returncode, timeout_reason, time.monotonic() - start
 
 
 def observe(cases, records, out, qemu_timed_out, total):
@@ -156,7 +171,7 @@ def observe(cases, records, out, qemu_timed_out, total):
     def finish(case, status, elapsed, exit_code=None, failure=None):
         path = out / f"{active:04d}.serial"
         path.write_bytes(b"\n".join(stream) + b"\n")
-        case.update(status=status, elapsed_seconds=round(elapsed, 6),
+        case.update(status=status, elapsed_seconds=round(elapsed, 6), elf_verified=verified,
                     exit_code=exit_code, timed_out=status in {"timeout", "host_timeout"},
                     raw_output=str(path), first_failure=failure)
         for line in stream:
@@ -251,10 +266,13 @@ def observe(cases, records, out, qemu_timed_out, total):
     if active is not None:
         reason = "host_timeout" if qemu_timed_out else "interrupted"
         finish(case, reason, total - started, failure=reason)
+    if current_group is not None:
+        # The public driver scores only frames with matching start and end.
+        del groups[current_group]
     return groups, completed
 
 
-def run(arch, combinations, image_meta, output, timeout, judge):
+def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=None):
     image = Path(image_meta["path"]).resolve(strict=True)
     before = image.stat()
     with image.open("rb") as raw:
@@ -275,12 +293,12 @@ def run(arch, combinations, image_meta, output, timeout, judge):
                    f"file={drive},format=raw,if=none,id=suite,readonly=on",
                    "-device", "virtio-blk-pci,drive=suite,disable-legacy=on"]
     log = output / "serial.log"
-    records, returncode, timed_out, elapsed = capture(command, env, log, timeout)
+    records, returncode, timeout_reason, elapsed = capture(command, env, log, timeout, case_timeout)
     after = image.stat()
     fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
     if any(getattr(before, attr) != getattr(after, attr) for attr in fields):
         raise ValueError(f"image was modified during QEMU: {image}")
-    groups, completed = observe(cases, records, output, timed_out, elapsed)
+    groups, completed = observe(cases, records, output, timeout_reason is not None, elapsed)
     for group, selection in combinations:
         name = f'{group["group"]}-{group["libc"]}'
         observed = [case for case in selection if case["status"] != "not_run"]
@@ -296,10 +314,20 @@ def run(arch, combinations, image_meta, output, timeout, judge):
         if observed:
             finished = sum(case["status"] != "not_run" for case in group["cases"])
             group["status"] = "executed" if finished == len(group["cases"]) else "partial"
-        if judge is None or name not in groups:
+        if judge is None or name not in groups or group["group"] == "busybox":
             continue
-        outcome = score(judge, name, b"\n".join(groups[name]) + b"\n")
-        group["judge_result"] = outcome
+        complete_selection = len(observed) == len(group["cases"])
+        evidence = {"log": str(log), "orders": [case["order"] for case in observed],
+                    "covers_inventory": complete_selection}
+        group.setdefault("judge_attempts", []).append(evidence)
+        try:
+            outcome = score(judge, name, b"\n".join(groups[name]) + b"\n")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            evidence["error"] = str(exc)
+            continue
+        evidence["result"] = outcome
+        if complete_selection:
+            group["judge_result"] = outcome
         if group["group"] == "basic":
             by_name = {item["name"]: item for item in outcome}
             for case in observed:
@@ -319,7 +347,8 @@ def run(arch, combinations, image_meta, output, timeout, judge):
                             case["first_failure"] = "public judge did not award all assertions"
         elif group["group"] == "libcbench" and len(observed) == 1:
             observed[0]["judge_result"] = outcome
-    return {"command": command, "log": str(log), "host_timeout": timed_out,
+    return {"command": command, "log": str(log), "host_timeout": timeout_reason is not None,
+            "host_timeout_scope": timeout_reason,
             "qemu_exit_code": returncode, "completed": completed,
             "elapsed_seconds": round(elapsed, 6),
             "kernel_sha256": hashlib.sha256(kernel.read_bytes()).hexdigest()}
@@ -333,6 +362,8 @@ def main():
     parser.add_argument("--rv-image", type=Path, help="optional verified copy of the inventoried RV disk")
     parser.add_argument("--la-image", type=Path, help="optional verified copy of the inventoried LA disk")
     parser.add_argument("--timeout", type=float, default=90)
+    parser.add_argument("--case-timeout", type=float,
+                        help="host wall-clock limit per case, including ELF load")
     parser.add_argument("--resume-timeouts", action="store_true",
                         help="start a new boot for remaining cases after a host timeout")
     parser.add_argument("--arch", choices=("rv", "la"), action="append")
@@ -342,8 +373,10 @@ def main():
     parser.add_argument("--busybox-script", action="store_true",
                         help="also invoke the actual historical BusyBox script with BusyBox sh")
     args = parser.parse_args()
-    if args.timeout <= 0:
-        parser.error("--timeout must be positive")
+    if not 0 < args.timeout < float("inf"):
+        parser.error("--timeout must be positive and finite")
+    if args.case_timeout is not None and not 0 < args.case_timeout < float("inf"):
+        parser.error("--case-timeout must be positive and finite")
     if args.judge:
         try:
             args.judge = verify_judge(args.judge)
@@ -396,10 +429,11 @@ def main():
             report["runs"][arch] = {"completed": False, "error": "no selected direct ELF cases"}
             json_write(root / "result.json", report)
             continue
+        attempts = []
         try:
             output = root / arch
-            attempt = run(arch, selected, report["images"][arch], output, args.timeout, args.judge)
-            attempts = [attempt]
+            attempts.append(run(arch, selected, report["images"][arch], output,
+                                args.timeout, args.judge, args.case_timeout))
             while args.resume_timeouts and attempts[-1]["host_timeout"]:
                 remaining = [(group, [case for case in cases if case["status"] == "not_run"])
                              for group, cases in selected]
@@ -409,10 +443,12 @@ def main():
                     break
                 selected = remaining
                 attempts.append(run(arch, selected, report["images"][arch],
-                                    output / f"resume-{len(attempts) + 1}", args.timeout, args.judge))
-            report["runs"][arch] = {**attempts[-1], "boots": attempts}
+                                    output / f"resume-{len(attempts) + 1}",
+                                    args.timeout, args.judge, args.case_timeout))
+            report["runs"][arch] = {**attempts[-1], "boots": attempts,
+                                    "single_boot_completed": len(attempts) == 1 and attempts[0]["completed"]}
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
-            report["runs"][arch] = {"completed": False, "error": str(exc)}
+            report["runs"][arch] = {"completed": False, "boots": attempts, "error": str(exc)}
             print(f"{arch}: {exc}", file=sys.stderr)
         json_write(root / "result.json", report)
     return 0 if all(run["completed"] for run in report["runs"].values()) else 1

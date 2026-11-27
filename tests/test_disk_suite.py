@@ -1,12 +1,13 @@
 """Verify manifest data and strict run boundaries without claiming guest results."""
 from pathlib import Path
+import os
 import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from run_disk_suite import manifest, observe
+from run_disk_suite import capture, manifest, observe
 
 
 class DiskSuiteTests(unittest.TestCase):
@@ -31,16 +32,42 @@ class DiskSuiteTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
-            _, completed = observe(fixtures, list(enumerate(transcript)), output, True, 10)
+            groups, completed = observe(fixtures, list(enumerate(transcript)), output, True, 10)
             self.assertFalse(completed)
+            self.assertEqual(groups, {})
             first, second, third = [case for _, case in fixtures]
             self.assertEqual(first["status"], "load_error")
+            self.assertFalse(first["elf_verified"])
             self.assertIsNone(first["exit_code"])
             self.assertEqual(second["status"], "exit_failure")
             self.assertEqual(second["required_interface"], "openat")
             self.assertEqual(third["status"], "host_timeout")
             self.assertTrue(third["timed_out"])
+            self.assertTrue(third["elf_verified"])
             self.assertEqual(Path(second["raw_output"]).parent, output)
+
+    def test_preserves_closed_group_when_later_case_times_out(self):
+        fixtures = [(f"basic-{libc}", {"path": f"/{libc}/basic/write"})
+                    for libc in ("musl", "glibc")]
+        transcript = [b"#### OS COMP TEST GROUP START basic-musl ####",
+                      b"[c-suite] begin 1 /musl/basic/write", b"[c-suite] verified 1",
+                      b"[c-suite] end 1 exit 0", b"#### OS COMP TEST GROUP END basic-musl ####",
+                      b"#### OS COMP TEST GROUP START basic-glibc ####",
+                      b"[c-suite] begin 2 /glibc/basic/write"]
+        with tempfile.TemporaryDirectory() as tmp:
+            groups, completed = observe(fixtures, list(enumerate(transcript)), Path(tmp), True, 10)
+        self.assertFalse(completed)
+        self.assertEqual(list(groups), ["basic-musl"])
+        self.assertEqual(fixtures[-1][1]["status"], "host_timeout")
+
+    def test_case_watchdog_is_independent_of_boot_deadline(self):
+        command = [sys.executable, "-u", "-c",
+                   "import time; print('[c-suite] begin 1 /musl/basic/write'); time.sleep(10)"]
+        with tempfile.TemporaryDirectory() as tmp:
+            records, code, reason, _ = capture(command, os.environ, Path(tmp) / "serial", 5, 0.2)
+        self.assertLess(code, 0)
+        self.assertEqual(reason, "case")
+        self.assertEqual(records[0][1], b"[c-suite] begin 1 /musl/basic/write")
 
     def test_exit_requires_verified_identity(self):
         transcript = [b"#### OS COMP TEST GROUP START basic-musl ####",
