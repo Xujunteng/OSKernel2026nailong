@@ -10,6 +10,9 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(feature = "la-suite")]
 #[path = "la_suite_process.rs"]
 mod suite_process;
+#[cfg(feature = "la-suite")]
+#[path = "la_suite_vm.rs"]
+mod suite_vm;
 
 /// Operations on per-process file descriptors while running an EXT4 suite.
 #[cfg(feature = "la-suite")]
@@ -131,7 +134,7 @@ fn try_run(
     );
     // SAFETY: the active PID owns the static aligned pages. The fixture's
     // single load segment is RWE; the separate stack is writable and NX.
-    let space = unsafe {
+    let space = &mut unsafe {
         let mut space = AddressSpace::new(&mut *addr_of_mut!(TABLES)).expect("LA user tables");
         for (base, backing, executable) in [
             (IMAGE_BASE, addr_of_mut!(IMAGE).cast::<u8>(), true),
@@ -155,9 +158,9 @@ fn try_run(
         path
     );
     #[cfg(feature = "la-suite")]
-    let stop = suite_process::run(&space, context, process, next_pid, filesystem);
+    let stop = suite_process::run(space, context, process, next_pid, filesystem);
     #[cfg(not(feature = "la-suite"))]
-    let stop = run_single(&space, context, process);
+    let stop = run_single(space, context, process);
     ACTIVE_PID.store(0, Ordering::Release);
     Ok(stop)
 }
@@ -279,51 +282,83 @@ pub(crate) struct UserMemory;
 
 #[cfg(feature = "la-suite")]
 impl UserMemory {
-    fn address(ptr: usize, len: usize) -> Option<*mut u8> {
+    fn chunk(ptr: usize, write: bool) -> Option<(*mut u8, usize)> {
         for (base, backing) in [
             (IMAGE_BASE, addr_of_mut!(IMAGE)),
             (STACK_BASE, addr_of_mut!(STACK)),
         ] {
             if let Some(offset) = ptr.checked_sub(base)
                 && offset < USER_REGION_BYTES
-                && len <= USER_REGION_BYTES - offset
             {
-                // SAFETY: offset and length are within the active mapping.
-                return Some(unsafe { backing.cast::<u8>().add(offset) });
+                // SAFETY: image and stack each occupy one contiguous allocation.
+                return Some((
+                    unsafe { backing.cast::<u8>().add(offset) },
+                    USER_REGION_BYTES - offset,
+                ));
             }
         }
-        None
+        suite_vm::chunk(ptr, write)
+    }
+
+    fn walk(
+        ptr: usize,
+        len: usize,
+        write: bool,
+        mut visit: impl FnMut(*mut u8, usize, usize),
+    ) -> bool {
+        if ptr.checked_add(len).is_none() {
+            return false;
+        }
+        let mut done = 0;
+        while done < len {
+            let Some((physical, available)) = Self::chunk(ptr + done, write) else {
+                return false;
+            };
+            let count = available.min(len - done);
+            visit(physical, done, count);
+            done += count;
+        }
+        true
     }
 }
 
 #[cfg(feature = "la-suite")]
 impl crate::vfs::User for UserMemory {
-    fn check(address: usize, len: usize, _write: bool) -> bool {
-        len == 0 || Self::address(address, len).is_some()
+    fn check(address: usize, len: usize, write: bool) -> bool {
+        Self::walk(address, len, write, |_, _, _| {})
     }
 
     fn load(address: usize, output: &mut [u8]) -> Result<(), isize> {
-        if !output.is_empty() {
-            let source = Self::address(address, output.len()).ok_or(-14isize)?;
-            // SAFETY: synchronous trap, checked PLV3 range and distinct kernel buffer.
-            unsafe { core::ptr::copy_nonoverlapping(source, output.as_mut_ptr(), output.len()) };
+        if !Self::check(address, output.len(), false) {
+            return Err(-14);
         }
+        Self::walk(address, output.len(), false, |source, offset, len| {
+            // SAFETY: complete user range was validated and PLV3 is stopped.
+            unsafe { source.copy_to_nonoverlapping(output.as_mut_ptr().add(offset), len) };
+        });
         Ok(())
     }
 
     fn store(address: usize, input: &[u8]) -> Result<(), isize> {
-        if !input.is_empty() {
-            let target = Self::address(address, input.len()).ok_or(-14isize)?;
-            // SAFETY: the current LA loader maps both user regions writable.
-            unsafe { core::ptr::copy_nonoverlapping(input.as_ptr(), target, input.len()) };
+        if !Self::check(address, input.len(), true) {
+            return Err(-14);
         }
+        Self::walk(address, input.len(), true, |target, offset, len| {
+            // SAFETY: check verified writable backing for all bytes before the first store.
+            unsafe {
+                input
+                    .as_ptr()
+                    .add(offset)
+                    .copy_to_nonoverlapping(target, len)
+            };
+        });
         Ok(())
     }
 
     fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
         for i in 0..output.len() {
-            let source =
-                Self::address(address.checked_add(i).ok_or(-14isize)?, 1).ok_or(-14isize)?;
+            let (source, _) =
+                Self::chunk(address.checked_add(i).ok_or(-14isize)?, false).ok_or(-14isize)?;
             // SAFETY: synchronous trap and the single byte is mapped.
             let byte = unsafe { source.read() };
             if byte == 0 {

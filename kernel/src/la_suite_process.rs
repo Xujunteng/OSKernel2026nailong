@@ -6,7 +6,7 @@
 use super::*;
 use crate::vfs::User;
 
-const LIMIT: usize = 8;
+pub(super) const LIMIT: usize = 8;
 const SIGCHLD: usize = 17;
 const PGID: i32 = 1; // Suite descendants inherit the supervisor's process group.
 struct Backing {
@@ -77,7 +77,12 @@ impl Tasks {
         }
     }
 
-    fn switch(&mut self, slot: usize, fs: &mut impl FnMut(FileEvent) -> Option<isize>) {
+    fn switch(
+        &mut self,
+        slot: usize,
+        space: &mut AddressSpace<'_>,
+        fs: &mut impl FnMut(FileEvent) -> Option<isize>,
+    ) {
         if self.active != slot {
             if matches!(self.slots[self.active].state, State::Ready | State::Waiting) {
                 self.save(self.active);
@@ -89,6 +94,7 @@ impl Tasks {
                 (*addr_of_mut!(STACK.0)).copy_from_slice(&*addr_of!(SAVED[slot].stack));
             }
             self.active = slot;
+            suite_vm::select(slot, space);
         }
         let pid = self.slots[slot].id.pid;
         // Only slots whose descriptor state was created successfully are runnable.
@@ -124,10 +130,13 @@ impl Tasks {
             return Err(-11);
         }
         let parent = self.slots[self.active].id.pid;
+        suite_vm::fork(child)?;
         match fs(FileEvent::Fork(parent, pid)) {
             Some(0) => {}
-            Some(errno) => return Err(errno),
-            None => return Err(-38),
+            error => {
+                suite_vm::discard(child);
+                return Err(error.unwrap_or(-38));
+            }
         }
         *next_pid += 1;
         self.save(child);
@@ -223,7 +232,7 @@ impl Tasks {
 }
 
 pub(super) fn run(
-    space: &AddressSpace<'_>,
+    space: &mut AddressSpace<'_>,
     context: Context,
     root: ProcessIdentity,
     next_pid: &mut usize,
@@ -232,6 +241,7 @@ pub(super) fn run(
     if fs(FileEvent::Select(root.pid)) != Some(0) {
         return Stop::Fault;
     }
+    suite_vm::start();
     let mut tasks = Tasks::new(root, context);
     let mut root_stop = None;
     let mut first_enosys = None;
@@ -267,13 +277,18 @@ pub(super) fn run(
             if task.id.pid == root.pid {
                 root_stop = Some(stop);
             }
+            suite_vm::exit(space);
             tasks.finish(status, &mut fs);
         } else {
             match id {
+                214 | 215 | 222 => {
+                    task.complete_syscall(suite_vm::syscall(id, args, space));
+                    continue;
+                }
                 220 => match tasks.fork(args, next_pid, &mut fs) {
                     Ok(child) => {
                         forked += 1;
-                        tasks.switch(child, &mut fs);
+                        tasks.switch(child, space, &mut fs);
                         continue;
                     }
                     Err(error) => {
@@ -307,7 +322,7 @@ pub(super) fn run(
             }
         }
         match tasks.next_ready() {
-            Some(next) => tasks.switch(next, &mut fs),
+            Some(next) => tasks.switch(next, space, &mut fs),
             None => break,
         }
     }

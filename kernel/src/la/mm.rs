@@ -87,6 +87,20 @@ impl<'a> AddressSpace<'a> {
         writable: bool,
         executable: bool,
     ) -> Result<(), MapError> {
+        // SAFETY: same backing ownership and alignment contract as map_user_access.
+        unsafe { self.map_user_access(va, backing, true, writable, executable) }
+    }
+
+    /// Map one PLV3 page with independent read, write and execute permissions.
+    /// The backing must satisfy the same lifetime and alignment rules as map_user.
+    pub unsafe fn map_user_access(
+        &mut self,
+        va: usize,
+        backing: NonNull<u8>,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+    ) -> Result<(), MapError> {
         let pa = dma_address(backing, PAGE_SIZE).ok_or(MapError::Address)?;
         if va == 0 || va >= USER_END || (va | pa as usize) & PAGE_MASK != 0 {
             return Err(MapError::Address);
@@ -123,8 +137,25 @@ impl<'a> AddressSpace<'a> {
         *entry = pa
             | PTE_VALID_USER
             | if writable { PTE_DIRTY } else { 0 }
+            | if readable { 0 } else { 1 << 61 } // NR
             | if executable { 0 } else { PTE_NX };
         Ok(())
+    }
+
+    /// Remove a leaf while the hart is stopped. The next PLV3 entry flushes
+    /// the TLB. Empty directories remain reserved for this bounded address space.
+    #[cfg(feature = "la-suite")]
+    pub fn unmap_user(&mut self, va: usize) {
+        debug_assert!(va < USER_END && va.is_multiple_of(PAGE_SIZE));
+        let mut table = 0;
+        for shift in [30, 21] {
+            let entry = self.tables[table].0[(va >> shift) & (ENTRIES - 1)] as usize;
+            if entry == 0 {
+                return;
+            }
+            table = (entry - self.physical) / PAGE_SIZE;
+        }
+        self.tables[table].0[(va >> 12) & (ENTRIES - 1)] = 0;
     }
 }
 

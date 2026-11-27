@@ -81,6 +81,12 @@ impl PageTable {
         self.frames.len()
     }
 
+    /// Allocate intermediate tables before replacing any existing user mappings.
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn prepare_leaf(&mut self, vpn: VirtPageNum) -> Option<()> {
+        self.find_pte_create(vpn).map(|_| ())
+    }
+
     pub fn new() -> Self {
         let frame = frame_alloc().unwrap();
         PageTable {
@@ -106,7 +112,7 @@ impl PageTable {
                 break;
             }
             if !pte.is_valid() {
-                let frame = frame_alloc().unwrap();
+                let frame = frame_alloc()?;
                 *pte = PageTableEntry::new(frame.ppn, PTEFlags::V);
                 self.frames.push(frame);
             }

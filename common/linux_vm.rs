@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Linux process break and anonymous mappings for the two disk-suite kernels.
+//! Backends receive page-aligned byte ranges. An allocation or replacement must
+//! either install the entire range or leave its prior backing intact.
+
+use core::ops::Range;
+
+pub const PAGE: usize = 4096;
+const HEAP_PAGES: usize = 256;
+pub const ARENA_PAGES: usize = 512;
+const PAGES: usize = ARENA_PAGES;
+const OCCUPIED: u8 = 0x80;
+const SHARED: u8 = 0x40;
+const RW: u8 = 3;
+const EINVAL: isize = -22;
+const ENOMEM: isize = -12;
+const EEXIST: isize = -17;
+const EOPNOTSUPP: isize = -95;
+const MAP_SHARED: usize = 1;
+const MAP_PRIVATE: usize = 2;
+const MAP_FIXED: usize = 0x10;
+const MAP_ANONYMOUS: usize = 0x20;
+const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
+
+#[derive(Clone, Copy)]
+pub struct VmLayout {
+    base: usize,
+    program_break: usize,
+    pages: [u8; PAGES],
+}
+
+impl VmLayout {
+    pub const fn new(base: usize) -> Self {
+        assert!(base.is_multiple_of(PAGE) && base <= usize::MAX - PAGES * PAGE);
+        Self {
+            base,
+            program_break: base,
+            pages: [0; PAGES],
+        }
+    }
+
+    pub fn base(&self) -> usize {
+        self.base
+    }
+
+    pub fn page_prot(&self, addr: usize) -> Option<u8> {
+        let page = *self.pages.get(addr.checked_sub(self.base())? / PAGE)?;
+        (page & OCCUPIED != 0).then_some(page & 7)
+    }
+
+    pub fn page_shared(&self, addr: usize) -> bool {
+        addr.checked_sub(self.base())
+            .and_then(|off| self.pages.get(off / PAGE))
+            .is_some_and(|page| page & SHARED != 0)
+    }
+
+    /// Linux returns the old break on failure. Growth within the current page
+    /// changes the byte-granular break without discarding live bytes there.
+    pub fn brk(
+        &mut self,
+        want: usize,
+        change: impl FnOnce(Range<usize>, Option<u8>) -> Result<(), isize>,
+    ) -> usize {
+        let old = self.program_break;
+        if want < self.base || want > self.base + HEAP_PAGES * PAGE {
+            return old;
+        }
+        let old_end = (old - self.base).div_ceil(PAGE);
+        let new_end = (want - self.base).div_ceil(PAGE);
+        if new_end != old_end {
+            let pages = old_end.min(new_end)..old_end.max(new_end);
+            let range = self.base + pages.start * PAGE..self.base + pages.end * PAGE;
+            let grow = new_end > old_end;
+            if change(range, grow.then_some(RW)).is_err() {
+                return old;
+            }
+            self.pages[pages].fill(if grow { OCCUPIED | RW } else { 0 });
+        }
+        self.program_break = want;
+        want
+    }
+
+    /// Select a free range for a hint, or replace exactly the selected mmap
+    /// pages on MAP_FIXED. The lower half of the arena is reserved for brk.
+    pub fn mmap(
+        &mut self,
+        args: [usize; 6],
+        map: impl FnOnce(Range<usize>, u8, bool) -> Result<(), isize>,
+    ) -> isize {
+        let [addr, length, prot, flags, _fd, offset] = args;
+        if length == 0 || !offset.is_multiple_of(PAGE) || prot & !7 != 0 {
+            return EINVAL;
+        }
+        if flags & MAP_ANONYMOUS == 0 {
+            return EOPNOTSUPP;
+        }
+        let shared = match flags & 3 {
+            MAP_SHARED => true,
+            MAP_PRIVATE => false,
+            _ => return EINVAL,
+        };
+        if flags & !(3 | MAP_ANONYMOUS | MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
+            return EOPNOTSUPP;
+        }
+        let count = length.div_ceil(PAGE);
+        if count > PAGES - HEAP_PAGES {
+            return ENOMEM;
+        }
+        let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+        if fixed && !addr.is_multiple_of(PAGE) {
+            return EINVAL;
+        }
+        let hint = addr
+            .checked_sub(self.base)
+            .map(|off| off / PAGE)
+            .filter(|page| (HEAP_PAGES..=PAGES - count).contains(page));
+        let available = |page: usize| self.pages[page..page + count].iter().all(|&p| p == 0);
+        let start = if fixed {
+            let Some(page) = hint else {
+                return ENOMEM;
+            };
+            if flags & MAP_FIXED_NOREPLACE != 0 && !available(page) {
+                return EEXIST;
+            }
+            page
+        } else if let Some(page) = hint.filter(|&p| available(p)) {
+            page
+        } else {
+            let mut run = 0;
+            let mut start = None;
+            for i in HEAP_PAGES..PAGES {
+                run = if self.pages[i] == 0 { run + 1 } else { 0 };
+                if run == count {
+                    start = Some(i + 1 - count);
+                    break;
+                }
+            }
+            let Some(page) = start else {
+                return ENOMEM;
+            };
+            page
+        };
+        let address = self.base + start * PAGE;
+        if let Err(errno) = map(address..address + count * PAGE, prot as u8, shared) {
+            return errno;
+        }
+        self.pages[start..start + count]
+            .fill(OCCUPIED | prot as u8 | if shared { SHARED } else { 0 });
+        address as isize
+    }
+
+    /// Within the managed arena, holes are allowed and both ends may split
+    /// existing mappings. munmap never lowers the program break.
+    pub fn munmap(
+        &mut self,
+        addr: usize,
+        length: usize,
+        unmap: impl FnOnce(Range<usize>),
+    ) -> isize {
+        if length == 0 || !addr.is_multiple_of(PAGE) {
+            return EINVAL;
+        }
+        let Some(offset) = addr.checked_sub(self.base) else {
+            return EINVAL;
+        };
+        let start = offset / PAGE;
+        let count = length.div_ceil(PAGE);
+        if start >= PAGES || count > PAGES - start {
+            return EINVAL;
+        }
+        unmap(addr..addr + count * PAGE);
+        self.pages[start..start + count].fill(0);
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const BASE: usize = 0x0040_0000;
+    fn args(addr: usize, len: usize, flags: usize) -> [usize; 6] {
+        [addr, len, 3, flags | MAP_ANONYMOUS, usize::MAX, 0]
+    }
+
+    #[test]
+    fn break_is_byte_granular_and_allocation_failure_is_atomic() {
+        let mut vm = VmLayout::new(BASE);
+        assert_eq!(vm.brk(0, |_, _| panic!()), BASE);
+        assert_eq!(
+            vm.brk(BASE + 64, |r, p| {
+                assert_eq!((r, p), (BASE..BASE + PAGE, Some(RW)));
+                Ok(())
+            }),
+            BASE + 64
+        );
+        assert_eq!(vm.brk(BASE + 128, |_, _| panic!()), BASE + 128);
+        assert_eq!(vm.brk(BASE + PAGE + 1, |_, _| Err(ENOMEM)), BASE + 128);
+        assert_eq!(vm.page_prot(BASE + PAGE), None);
+        assert_eq!(
+            vm.brk(BASE, |r, p| {
+                assert_eq!((r, p), (BASE..BASE + PAGE, None));
+                Ok(())
+            }),
+            BASE
+        );
+    }
+
+    #[test]
+    fn split_replace_and_share_preserve_unaffected_pages_and_errors() {
+        let mut vm = VmLayout::new(BASE);
+        let addr = vm.mmap(args(0, 3 * PAGE, MAP_SHARED), |_, _, _| Ok(())) as usize;
+        assert!(vm.page_shared(addr + PAGE));
+        assert_eq!(
+            vm.munmap(addr + PAGE, 1, |r| assert_eq!(
+                r,
+                addr + PAGE..addr + 2 * PAGE
+            )),
+            0
+        );
+        assert_eq!(vm.page_prot(addr + PAGE), None);
+        assert!(vm.page_shared(addr + 2 * PAGE));
+        assert_eq!(
+            vm.mmap(
+                args(addr, PAGE, MAP_PRIVATE | MAP_FIXED_NOREPLACE),
+                |_, _, _| panic!()
+            ),
+            EEXIST
+        );
+        assert_eq!(
+            vm.mmap(args(addr, PAGE, MAP_PRIVATE | MAP_FIXED), |_, _, _| Err(
+                ENOMEM
+            )),
+            ENOMEM
+        );
+        assert!(vm.page_shared(addr));
+        assert_eq!(
+            vm.mmap(args(addr, PAGE, MAP_PRIVATE | MAP_FIXED), |_, _, _| Ok(())),
+            addr as isize
+        );
+        assert!(!vm.page_shared(addr));
+        assert_eq!(
+            vm.mmap(args(0, PAGE, MAP_PRIVATE), |_, _, _| Ok(())),
+            (addr + PAGE) as isize
+        );
+        assert_eq!(vm.munmap(addr, usize::MAX, |_| panic!()), EINVAL);
+    }
+}

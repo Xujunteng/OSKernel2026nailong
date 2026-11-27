@@ -12,6 +12,11 @@ mod frame_allocator;
 mod heap_allocator;
 #[cfg(feature = "disk-firstcase")]
 mod linux_elf;
+#[cfg(feature = "disk-suite")]
+#[path = "../../../common/linux_vm.rs"]
+mod linux_vm;
+#[cfg(feature = "disk-suite")]
+mod linux_vm_pages;
 mod memory_set;
 mod page_table;
 mod user_buffer;

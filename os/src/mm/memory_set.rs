@@ -14,6 +14,8 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use lazy_static::*;
 use riscv::register::satp;
+#[cfg(feature = "disk-suite")]
+use {super::linux_vm_pages::GuestVm, alloc::boxed::Box};
 
 unsafe extern "C" {
     safe fn stext();
@@ -37,6 +39,8 @@ lazy_static! {
 pub struct MemorySet {
     page_table: PageTable,
     areas: Vec<MapArea>,
+    #[cfg(feature = "disk-suite")]
+    guest_vm: Option<Box<GuestVm>>,
 }
 
 impl MemorySet {
@@ -46,8 +50,10 @@ impl MemorySet {
     #[cfg(feature = "disk-suite")]
     pub(crate) fn can_clone_eagerly(&self) -> bool {
         let data: usize = self.areas.iter().map(|area| area.data_frames.len()).sum();
+        let private_pages = self.guest_vm.as_deref().map_or(0, GuestVm::private_pages);
         let stack = crate::config::KERNEL_STACK_SIZE / PAGE_SIZE;
-        data + self.page_table.table_frames() + stack + 3 <= super::frame_allocator::free_frames()
+        data + private_pages + self.page_table.table_frames() + stack + 3
+            <= super::frame_allocator::free_frames()
     }
 
     ///Create an empty `MemorySet`
@@ -55,6 +61,8 @@ impl MemorySet {
         Self {
             page_table: PageTable::new(),
             areas: Vec::new(),
+            #[cfg(feature = "disk-suite")]
+            guest_vm: None,
         }
     }
     ///Get pagetable `root_ppn`
@@ -307,6 +315,10 @@ impl MemorySet {
             // FrameTracker zeroes every allocated page, including the BSS tail.
         }
         let top = image.stack_bottom + USER_STACK_SIZE;
+        #[cfg(feature = "disk-suite")]
+        {
+            memory.guest_vm = Some(Box::new(GuestVm::above_stack(top)?));
+        }
         memory.push(
             MapArea::new(
                 image.stack_bottom.into(),
@@ -382,6 +394,10 @@ impl MemorySet {
                     .copy_from_slice(src_ppn.get_bytes_array());
             }
         }
+        #[cfg(feature = "disk-suite")]
+        if let Some(vm) = user_space.guest_vm.as_deref() {
+            memory_set.guest_vm = Some(Box::new(vm.fork(&mut memory_set.page_table)));
+        }
         memory_set
     }
     ///Refresh TLB with `sfence.vma`
@@ -400,6 +416,18 @@ impl MemorySet {
     pub fn recycle_data_pages(&mut self) {
         //*self = Self::new_bare();
         self.areas.clear();
+        #[cfg(feature = "disk-suite")]
+        if let Some(vm) = self.guest_vm.take() {
+            vm.release(&mut self.page_table);
+        }
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn linux_vm_syscall(&mut self, id: usize, args: [usize; 6]) -> isize {
+        match self.guest_vm.as_deref_mut() {
+            Some(vm) => vm.syscall(&mut self.page_table, id, args),
+            None => -38,
+        }
     }
 }
 /// map area structure, controls a contiguous piece of virtual memory
