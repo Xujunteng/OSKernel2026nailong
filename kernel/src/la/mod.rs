@@ -5,7 +5,14 @@
     allow(dead_code)
 )]
 pub mod mm;
+#[cfg(feature = "net-platform")]
+pub mod net;
 pub mod pci;
+#[cfg_attr(
+    not(any(feature = "la-platform", feature = "la-firstcase")),
+    allow(dead_code)
+)]
+pub mod timer;
 #[cfg_attr(
     not(any(feature = "la-platform", feature = "la-firstcase")),
     allow(dead_code)

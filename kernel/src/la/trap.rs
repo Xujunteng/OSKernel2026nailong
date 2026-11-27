@@ -48,10 +48,17 @@ pub struct Trap {
     pub plv: usize,
     pub code: usize,
     pub badv: usize,
+    pub pending: usize,
+}
+
+impl Trap {
+    pub fn is_timer(&self) -> bool {
+        self.code == 0 && self.pending & super::timer::IRQ != 0
+    }
 }
 
 unsafe extern "C" {
-    fn __la_enter(context: *mut Context);
+    fn __la_enter(context: *mut Context, prmd: usize);
 }
 
 /// Enter PLV3 and return to the kernel caller on the next synchronous trap.
@@ -59,15 +66,37 @@ unsafe extern "C" {
 /// # Safety
 /// Paging must be initialized and the context and address space must belong to
 /// the caller, on the boot hart, with no concurrent use of the user mappings.
-/// Entry and SP must satisfy the loaded program's ABI. Interrupts stay masked.
+/// Entry and SP must satisfy the loaded program's ABI. With a timer quantum,
+/// PLV3 IRQ entry is enabled and a pending timer interrupt returns to the caller.
+/// The saved PC in that case is the interrupted instruction.
+#[cfg(feature = "la-platform")]
 pub unsafe fn resume(space: &AddressSpace<'_>, context: &mut Context) -> Trap {
+    unsafe { resume_for(space, context, None) }
+}
+
+/// Enter PLV3 with an optional boot-hart timer quantum in ticks.
+///
+/// # Safety
+/// Caller must own the context, live user mappings and boot-hart timer, with
+/// kernel interrupts disabled and entry and SP satisfying the user's ABI.
+pub unsafe fn resume_for(
+    space: &AddressSpace<'_>,
+    context: &mut Context,
+    ticks: Option<usize>,
+) -> Trap {
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
     // SAFETY: the tables are live and isolated from PLV3 writes. One ASID is
     // shared by sequential callers, so there are no stale translations.
     unsafe {
         asm!("csrwr {root}, 0x19", "dbar 0", "invtlb 0, $zero, $zero", "ibar 0",
             root = inout(reg) space.root() => _, options(nostack));
-        __la_enter(context);
+        if let Some(interval) = ticks {
+            super::timer::arm(interval);
+        }
+        __la_enter(context, if ticks.is_some() { 7 } else { 3 });
+        if ticks.is_some() {
+            super::timer::stop();
+        }
         asm!(
             "csrwr $zero, 0x19",
             "invtlb 0, $zero, $zero",
@@ -78,5 +107,6 @@ pub unsafe fn resume(space: &AddressSpace<'_>, context: &mut Context) -> Trap {
         plv: context.plv,
         code: (context.estat >> 16) & 0x3f,
         badv: context.badv,
+        pending: context.estat & 0x1fff,
     }
 }

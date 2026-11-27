@@ -13,6 +13,7 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 #[cfg(all(
     any(
         feature = "la-platform",
+        feature = "net-platform",
         feature = "la-firstcase",
         all(feature = "la-disk", not(feature = "boot-hang"))
     ),
@@ -35,6 +36,12 @@ mod la_firstcase;
 mod la_user_cpu;
 #[cfg(feature = "la-firstcase")]
 mod la_user_elf;
+#[cfg(feature = "net-platform")]
+#[path = "../../common/net_wire.rs"]
+mod net_wire;
+#[cfg(feature = "net-platform")]
+#[path = "../../common/net_wire_probe.rs"]
+mod net_wire_probe;
 #[cfg(target_arch = "loongarch64")]
 #[path = "loongarch64.rs"]
 mod platform;
@@ -101,12 +108,18 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
     {
         #[cfg(any(
             feature = "la-platform",
+            feature = "net-platform",
             feature = "la-firstcase",
             all(feature = "la-disk", not(feature = "boot-hang"))
         ))]
         la::init();
         #[cfg(all(feature = "la-platform", not(feature = "la-firstcase")))]
         la::verify();
+        #[cfg(feature = "net-platform")]
+        {
+            net_wire_probe::boot_probe();
+            la::net::probe();
+        }
         println!("[boot] ready");
         #[cfg(feature = "boot-hang")]
         {

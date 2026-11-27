@@ -60,6 +60,14 @@ pub fn run_tasks() {
             unsafe {
                 __switch(idle_task_cx_ptr, next_task_cx_ptr);
             }
+        } else {
+            drop(processor);
+            if let Some(deadline) = super::manager::next_deadline() {
+                crate::sbi::set_timer(deadline);
+                // SAFETY: STIE stays enabled. WFI can resume for a locally
+                // enabled pending timer even with global SIE masked.
+                unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+            }
         }
     }
 }

@@ -15,11 +15,14 @@ xmas-elf = "0.7.0"
 log = "0.4"
 sbi-rt = { version = "0.0.2", features = ["legacy"] }
 fdt = "0.2.0-alpha2"
+smoltcp = { version = "=0.12.0", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"], optional = true }
 
 [profile.release]
 debug = true
 
 [features]
+timer-platform = []
+net-platform = ["dep:smoltcp"]
 boot-panic = []
 boot-hang = []
 boot-fault = []

@@ -25,6 +25,7 @@ mod processor;
 mod switch;
 #[allow(clippy::module_inception)]
 mod task;
+mod wait;
 
 use crate::loader::get_app_data_by_name;
 #[cfg(not(feature = "disk-two-cases"))]
@@ -42,6 +43,7 @@ pub use processor::{
     Processor, current_task, current_trap_cx, current_user_token, run_tasks, schedule,
     take_current_task,
 };
+pub use wait::WaitQueue;
 /// Suspend the current 'Running' task and run the next task in task list.
 pub fn suspend_current_and_run_next() {
     // There must be an application running.
@@ -60,6 +62,25 @@ pub fn suspend_current_and_run_next() {
     // jump to scheduling cycle
     // SAFETY: the saved context belongs to the queued, live task.
     unsafe { schedule(task_cx_ptr) };
+}
+
+/// Block the running task until an absolute RISC-V time-counter deadline.
+///
+/// Call from task context with the kernel's normal interrupt state. An already
+/// expired deadline returns immediately. The scheduler wakes expired sleepers
+/// before picking the next ready task.
+pub fn sleep_until(deadline: usize) {
+    if crate::timer::get_time() >= deadline {
+        return;
+    }
+    let task = take_current_task().expect("sleep requires a running task");
+    let mut inner = task.inner_exclusive_access();
+    inner.task_status = TaskStatus::Sleeping;
+    let context = &mut inner.task_cx as *mut TaskContext;
+    drop(inner);
+    manager::sleep_task(deadline, task);
+    // SAFETY: the sleep queue keeps the task and its saved context alive.
+    unsafe { schedule(context) };
 }
 
 /// pid of usertests app in make run TEST=1

@@ -182,6 +182,10 @@ impl TaskControlBlock {
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum TaskStatus {
+    /// Awaiting a timer deadline.
+    Sleeping,
+    /// Awaiting an event on a scheduler wait queue.
+    Blocked,
     Ready,
     Running,
     Zombie,

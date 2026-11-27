@@ -1,14 +1,16 @@
 //! Source: rCore-Tutorial-v3/ch5@a55bd5598a19cd5878af9bd8211540cff48dd4d1, GPL-3.0.
 //! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //!Implementation of [`TaskManager`]
-use super::TaskControlBlock;
+use super::{TaskControlBlock, TaskStatus};
 use crate::sync::UPSafeCell;
+use crate::timer;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use lazy_static::*;
 ///A array of `TaskControlBlock` that is thread-safe
 pub struct TaskManager {
     ready_queue: VecDeque<Arc<TaskControlBlock>>,
+    sleeping: VecDeque<(usize, Arc<TaskControlBlock>)>,
 }
 
 /// A simple FIFO scheduler.
@@ -17,6 +19,7 @@ impl TaskManager {
     pub fn new() -> Self {
         Self {
             ready_queue: VecDeque::new(),
+            sleeping: VecDeque::new(),
         }
     }
     ///Add a task to `TaskManager`
@@ -25,6 +28,16 @@ impl TaskManager {
     }
     ///Remove the first task and return it,or `None` if `TaskManager` is empty
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
+        let now = timer::get_time();
+        while self
+            .sleeping
+            .front()
+            .is_some_and(|(deadline, _)| *deadline <= now)
+        {
+            let (_, task) = self.sleeping.pop_front().unwrap();
+            task.inner_exclusive_access().task_status = TaskStatus::Ready;
+            self.add(task);
+        }
         self.ready_queue.pop_front()
     }
 }
@@ -37,7 +50,23 @@ lazy_static! {
 pub fn add_task(task: Arc<TaskControlBlock>) {
     TASK_MANAGER.exclusive_access().add(task);
 }
+
+pub(super) fn sleep_task(deadline: usize, task: Arc<TaskControlBlock>) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    let index = manager
+        .sleeping
+        .partition_point(|(other, _)| *other <= deadline);
+    manager.sleeping.insert(index, (deadline, task));
+}
 ///Interface offered to pop the first task
 pub fn fetch_task() -> Option<Arc<TaskControlBlock>> {
     TASK_MANAGER.exclusive_access().fetch()
+}
+
+pub(super) fn next_deadline() -> Option<usize> {
+    TASK_MANAGER
+        .exclusive_access()
+        .sleeping
+        .front()
+        .map(|(deadline, _)| *deadline)
 }

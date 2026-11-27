@@ -1,7 +1,7 @@
 //! Connect the serial disk runner to the shared LoongArch 4 KiB user mappings
 //! and synchronous trap entry. The ELF loader and syscall policy stay here.
 use crate::la::mm::{AddressSpace, PAGE_SIZE, Table};
-use crate::la::trap::{self, Context, Trap};
+use crate::la::trap::{self, Context};
 use crate::la_user_elf::{self, IMAGE_BASE, STACK_BASE, USER_REGION_BYTES};
 use crate::platform;
 use core::ptr::{NonNull, addr_of, addr_of_mut};
@@ -48,7 +48,7 @@ pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
     );
     // SAFETY: the active PID owns the static aligned pages. The fixture's
     // single load segment is RWE; the separate stack is writable and NX.
-    let space = unsafe {
+    let mut space = unsafe {
         let mut space = AddressSpace::new(&mut *addr_of_mut!(TABLES)).expect("LA user tables");
         for (base, backing, executable) in [
             (IMAGE_BASE, addr_of_mut!(IMAGE).cast::<u8>(), true),
@@ -65,11 +65,26 @@ pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
     };
     let mut context = Context::new(user.entry, user.sp);
     let mut getpid_from_plv = None;
+    let quantum = super::la::timer::frequency().map(|hz| (hz / 100).max(4) as usize);
     let code = loop {
         // SAFETY: this hart exclusively owns the context and address space,
         // and the platform was initialized before dispatching disk programs.
-        let event = unsafe { trap::resume(&space, &mut context) };
-        let outcome = la_user_dispatch(&context, &event, &mut getpid_from_plv);
+        let event = unsafe { trap::resume_for(&space, &mut context, quantum) };
+        assert_eq!(event.plv, 3, "PLV3 resume returned to wrong mode");
+        if event.is_timer() {
+            continue;
+        }
+        if event.code != 11 {
+            crate::println!(
+                "[la-user-fault] pid={} ecode={} pc={:#x} badv={:#x}",
+                pid,
+                event.code,
+                context.pc,
+                event.badv,
+            );
+            break if event.code == 13 { -3 } else { -2 };
+        }
+        let outcome = la_user_dispatch(&context, event.plv, &mut getpid_from_plv);
         if outcome.exited {
             break outcome.value as i32;
         }
@@ -79,6 +94,11 @@ pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
     // Keep kernel diagnostics outside the guest's test output frame.
     if let Some(plv) = getpid_from_plv {
         crate::println!("[la-firstcase] syscall=getpid from_plv={} pid={}", plv, pid);
+    }
+    for base in [IMAGE_BASE, STACK_BASE] {
+        for offset in (0..USER_REGION_BYTES).step_by(PAGE_SIZE) {
+            space.unmap_user(base + offset).expect("LA user unmap");
+        }
     }
     ACTIVE_PID.store(0, Ordering::Release);
     code
@@ -122,16 +142,9 @@ struct TrapResult {
 
 fn la_user_dispatch(
     context: &Context,
-    trap: &Trap,
+    plv: usize,
     getpid_from_plv: &mut Option<usize>,
 ) -> TrapResult {
-    let (plv, cause, badv) = (trap.plv, trap.code, trap.badv);
-    let pc = context.pc;
-    // PRMD.PPLV and ESTAT.Ecode are provided by the CPU on exception entry.
-    assert!(
-        plv == 3 && cause == 11,
-        "user trap plv={plv} ecode={cause} pc={pc:#x} badv={badv:#x}"
-    );
     let value = match context.regs[11] {
         64 => sys_write(context.regs[4], context.regs[5], context.regs[6], plv),
         93 | 94 => {

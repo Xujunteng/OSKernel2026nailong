@@ -1,6 +1,6 @@
 //! Root-bus PCI discovery and memory BAR allocation for the QEMU virt host.
 use super::mm::{ECAM, PCI_MMIO, PCI_MMIO_END, device_address};
-use core::ptr::{NonNull, read_volatile, write_volatile};
+use core::ptr::{NonNull, addr_of_mut, read_volatile, write_volatile};
 
 const BAR_COUNT: usize = 6;
 const COMMAND: usize = 4;
@@ -90,20 +90,30 @@ impl Bar {
     }
 }
 
-pub struct Resources {
-    next: usize,
+struct Allocation {
+    bytes_used: usize,
+    bars: [[Option<Bar>; BAR_COUNT]; 32 * 8],
 }
+
+static mut ALLOCATION: Allocation = Allocation {
+    bytes_used: 0,
+    bars: [[None; BAR_COUNT]; 32 * 8],
+};
+
+pub struct Resources;
 
 impl Resources {
     pub const fn new() -> Self {
-        Self { next: PCI_MMIO }
+        Self
     }
 
-    /// Configure a type-0 endpoint's memory BARs. Bus mastering stays off.
+    /// Assign a type-0 endpoint's memory BARs or return its boot assignment.
+    /// A new assignment leaves bus mastering off.
     ///
     /// # Safety
-    /// Call once per inactive endpoint during single-hart initialization,
-    /// using the same allocator for all endpoints in the aperture.
+    /// Run on the boot hart with exclusive access to PCI provisioning.
+    /// A yet-unassigned endpoint must be inactive, and no other allocator
+    /// may rewrite bus addresses provisioned by this one.
     pub unsafe fn assign(
         &mut self,
         device: Function,
@@ -111,10 +121,18 @@ impl Resources {
         if device.header() & 0x7f != 0 {
             return Err("expected a type-0 PCI endpoint");
         }
+        // SAFETY: all instances share this boot allocator. Caller serializes
+        // BAR provisioning, so the borrow does not escape or overlap.
+        let allocation = unsafe { &mut *addr_of_mut!(ALLOCATION) };
+        let index = usize::from(device.slot) * 8 + usize::from(device.function);
+        let assigned = allocation.bars[index];
+        if assigned.iter().any(Option::is_some) {
+            return Ok(assigned);
+        }
         let command = device.read32(COMMAND) as u16;
         let disabled = command & !(COMMAND_IO | COMMAND_MEMORY | COMMAND_MASTER);
         unsafe { device.write_command(disabled) };
-        let result = self.plan(device);
+        let result = Self::plan(device, PCI_MMIO + allocation.bytes_used);
         let (bars, next) = match result {
             Ok(plan) => plan,
             Err(error) => {
@@ -133,13 +151,16 @@ impl Resources {
             }
         }
         unsafe { device.write_command(disabled | COMMAND_MEMORY) };
-        self.next = next;
+        allocation.bytes_used = next - PCI_MMIO;
+        allocation.bars[index] = bars;
         Ok(bars)
     }
 
-    fn plan(&self, device: Function) -> Result<([Option<Bar>; BAR_COUNT], usize), &'static str> {
+    fn plan(
+        device: Function,
+        mut next: usize,
+    ) -> Result<([Option<Bar>; BAR_COUNT], usize), &'static str> {
         let mut index = 0;
-        let mut next = self.next;
         let mut bars = [None; BAR_COUNT];
         while index < BAR_COUNT {
             let offset = 0x10 + 4 * index;
