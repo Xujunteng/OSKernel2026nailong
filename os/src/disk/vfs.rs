@@ -191,6 +191,40 @@ impl FileState {
         self.collect(cwd);
     }
 
+    /// Resolve against this process's cwd and read the complete image without
+    /// allocating a descriptor or changing any open file's offset.
+    pub(crate) fn read_exec<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        path: &str,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let file = self.resolve(fs, self.processes[self.active].cwd, path, true)?;
+        if !file.is_file() || file.mode & 0o111 == 0 {
+            return Err(-13); // EACCES
+        }
+        if file.size > output.len() as u64 {
+            return Err(-27); // EFBIG: this suite's image buffer cannot hold the file.
+        }
+        let size = file.size as usize;
+        let image = &mut output[..size];
+        let n = if file.inode >= FIRST_INODE {
+            self.ram.read(file.inode, 0, image)?
+        } else {
+            fs.read_file_at(file.inode, 0, image).map_err(errno)?
+        };
+        (n == size).then_some(n).ok_or(EIO)
+    }
+
+    /// Only called after the new image and stack have been validated.
+    pub(crate) fn close_on_exec(&mut self) {
+        for fd in 0..MAX_FDS {
+            if self.processes[self.active].descriptors[fd].is_some_and(|entry| entry.cloexec) {
+                self.close(fd).expect("live close-on-exec descriptor");
+            }
+        }
+    }
+
     pub(crate) fn handles(id: usize) -> bool {
         matches!(id, 17 | 23..=25 | 34 | 35 | 46 | 49 | 56 | 57 | 59 | 61..=68 | 73 | 78..=80 | 291)
     }
@@ -544,6 +578,9 @@ impl FileState {
     ) -> Result<Metadata> {
         if path.is_empty() {
             return Err(ENOENT);
+        }
+        if path.len() > MAX_PATH {
+            return Err(ENAMETOOLONG);
         }
         let mut pending = [0; MAX_PATH];
         pending[..path.len()].copy_from_slice(path.as_bytes());

@@ -49,6 +49,9 @@ mod device_tree;
 #[cfg(feature = "disk-readonly")]
 mod disk;
 mod lang_items;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_exec.rs"]
+mod linux_exec;
 mod loader;
 mod logging;
 pub mod mm;

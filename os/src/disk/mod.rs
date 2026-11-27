@@ -10,7 +10,10 @@ mod rv_vfs;
 mod vfs;
 mod virtio_blk;
 #[cfg(feature = "disk-suite")]
-pub(crate) use rv_vfs::{PinnedFilePage, exit_files, file_syscall, fork_files, set_cwd};
+pub(crate) use rv_vfs::{
+    PinnedFilePage, close_on_exec, exit_files, file_syscall, fork_files, load_user_bytes,
+    read_exec, set_cwd,
+};
 
 use crate::sync::UPSafeCell;
 use lazy_static::lazy_static;

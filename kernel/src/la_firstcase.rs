@@ -125,10 +125,9 @@ pub fn run() -> ! {
                 return Outcome::Load("disk read");
             }
         };
-        let elf = match suite::verify(case, &buffer[..size]) {
-            Ok(elf) => elf,
-            Err(error) => return error,
-        };
+        if let Err(error) = suite::verify(case, &buffer[..size]) {
+            return error;
+        }
         let cwd = match fs.resolve(crate::ext4::ROOT, case.cwd, true) {
             Ok(cwd) if cwd.is_directory() => cwd,
             _ => return Outcome::Load("cannot open case cwd"),
@@ -137,8 +136,9 @@ pub fn run() -> ! {
         let mut suite_files = la_user_cpu::SuiteFiles {
             descriptors: files,
             disk: &mut fs,
+            elf_buffer: buffer,
         };
-        match supervisor.run_child(elf, case.path, case.args, &mut suite_files) {
+        match supervisor.run_child(size, case.path, case.args, &mut suite_files) {
             Ok(la_user_cpu::Stop::Exit(code)) => Outcome::Exit(code),
             Ok(la_user_cpu::Stop::Fault) => Outcome::Fault,
             Err(reason) => Outcome::Load(reason),

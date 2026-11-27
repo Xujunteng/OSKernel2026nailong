@@ -17,6 +17,26 @@ pub(crate) use process::{clone_process, wait4};
 
 const CASE_TIMEOUT_MS: usize = 3_000;
 static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
+// SAFETY: exec does not schedule, and the suite activates a single guest hart.
+static EXEC_INPUT: UPSafeCell<crate::linux_exec::ExecInput> =
+    unsafe { UPSafeCell::new(crate::linux_exec::ExecInput::EMPTY) };
+
+pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
+    let mut input = EXEC_INPUT.exclusive_access();
+    input.capture(args, disk::load_user_bytes)?;
+    input.with_vectors(|path, argv, envp| {
+        // SAFETY: run_case finished copying the caller's ELF into user pages
+        // before scheduling it. Only one synchronous exec can now use ELF.
+        let buffer = unsafe { &mut *addr_of_mut!(ELF) };
+        let size = disk::read_exec(path, buffer)?;
+        let (image, sp, entry) =
+            crate::mm::MemorySet::from_linux_exec(&buffer[..size], path, argv, envp)?;
+        let task = current_task().expect("running disk process");
+        task.replace_image(image, sp, entry);
+        disk::close_on_exec();
+        Ok(())
+    })
+}
 
 struct Run {
     // This boot-stack supervisor creates each disk process and owns it until reap.

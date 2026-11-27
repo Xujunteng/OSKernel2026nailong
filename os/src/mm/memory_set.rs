@@ -284,6 +284,59 @@ impl MemorySet {
             }
         );
         let initial_stack = image.initial_stack(argv0, args, USER_STACK_SIZE, PAGE_SIZE)?;
+        let memory = Self::map_linux_image(data, &image, &initial_stack)?;
+        for (index, arg) in core::iter::once(argv0)
+            .chain(args.iter().copied())
+            .enumerate()
+        {
+            let address = initial_stack.words[index + 1];
+            memory.write_mapped(address, arg.as_bytes())?;
+            memory.write_mapped(address + arg.len(), &[0])?;
+        }
+        debug_assert_eq!(initial_stack.arg_address, initial_stack.words[1]);
+        Ok((memory, initial_stack.sp, image.entry))
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn from_linux_exec(
+        data: &[u8],
+        path: &str,
+        argv: &[&[u8]],
+        envp: &[&[u8]],
+    ) -> Result<(Self, usize, usize), isize> {
+        let image = super::linux_elf::parse(data).map_err(|_| -8isize)?;
+        let stack = image
+            .initial_exec_stack(path, argv, envp, USER_STACK_SIZE, PAGE_SIZE)
+            .map_err(|_| -7isize)?;
+        // The suite runs on a single hart. Preflight space for coexisting old
+        // and new images before the infallible Sv39 frame allocation path.
+        // Each segment can cross an L1 or L2 table boundary at either end.
+        let frames: usize = image.segments[..image.count]
+            .iter()
+            .map(|segment| {
+                let pages = (segment.vaddr % PAGE_SIZE + segment.memsz).div_ceil(PAGE_SIZE);
+                pages + pages.div_ceil(512) + pages.div_ceil(512 * 512) + 2
+            })
+            .sum();
+        // Root, trap context, stack data and intermediate tables.
+        if frames + USER_STACK_SIZE / PAGE_SIZE + 10 > super::frame_allocator::free_frames() {
+            return Err(-12);
+        }
+        let memory = Self::map_linux_image(data, &image, &stack).map_err(|_| -8isize)?;
+        stack
+            .write_exec_strings(path, argv, envp, |addr, bytes| {
+                memory.write_mapped(addr, bytes)
+            })
+            .map_err(|_| -8isize)?;
+        Ok((memory, stack.sp, image.entry))
+    }
+
+    #[cfg(feature = "disk-firstcase")]
+    fn map_linux_image(
+        data: &[u8],
+        image: &super::linux_elf::Image,
+        initial_stack: &super::linux_elf::InitialStack,
+    ) -> Result<Self, &'static str> {
         let mut memory = Self::new_bare();
         memory.map_trampoline();
         for segment in &image.segments[..image.count] {
@@ -337,23 +390,13 @@ impl MemorySet {
             ),
             None,
         );
-        for (index, arg) in core::iter::once(argv0)
-            .chain(args.iter().copied())
-            .enumerate()
-        {
-            let address = initial_stack.words[index + 1];
-            memory.write_mapped(address, arg.as_bytes())?;
-            memory.write_mapped(address + arg.len(), &[0])?;
-        }
-        debug_assert_eq!(initial_stack.arg_address, initial_stack.words[1]);
         for (index, value) in initial_stack.words[..initial_stack.count]
             .iter()
             .enumerate()
         {
             memory.write_mapped(initial_stack.sp + index * 8, &value.to_le_bytes())?;
         }
-        let sp = initial_stack.sp;
-        Ok((memory, sp, image.entry))
+        Ok(memory)
     }
 
     #[cfg(feature = "disk-firstcase")]

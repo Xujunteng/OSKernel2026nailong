@@ -84,11 +84,6 @@ impl Image {
         if argv0.is_empty() || argv0.len() > 255 || argv0.as_bytes().contains(&0) || size < 1024 {
             return Err("invalid first-case argv or stack size");
         }
-        let top = self
-            .stack_bottom
-            .checked_add(size)
-            .filter(|top| *top < USER_LIMIT)
-            .ok_or("first-case stack address overflow")?;
         if args.len() > 32
             || args
                 .iter()
@@ -96,7 +91,58 @@ impl Image {
         {
             return Err("too many or invalid Linux arguments");
         }
-        let length = argv0.len() + 1 + args.iter().map(|arg| arg.len() + 1).sum::<usize>();
+        let strings = core::iter::once(argv0.as_bytes()).chain(args.iter().map(|s| s.as_bytes()));
+        self.stack_for(strings, &[], None, size, runtime_page_size)
+    }
+
+    /// Stage a Linux stack with the caller's argv (including argv[0]), envp,
+    /// and an independent AT_EXECFN. Some boot-only profiles use initial_stack.
+    #[allow(dead_code)]
+    pub(crate) fn initial_exec_stack(
+        &self,
+        path: &str,
+        argv: &[&[u8]],
+        envp: &[&[u8]],
+        size: usize,
+        page_size: usize,
+    ) -> Result<InitialStack, &'static str> {
+        let argv = exec_argv(argv);
+        self.stack_for(
+            argv.iter().copied(),
+            envp,
+            Some(path.as_bytes()),
+            size,
+            page_size,
+        )
+    }
+
+    fn stack_for<'a>(
+        &self,
+        argv: impl Iterator<Item = &'a [u8]> + Clone,
+        envp: &[&'a [u8]],
+        path: Option<&'a [u8]>,
+        size: usize,
+        runtime_page_size: usize,
+    ) -> Result<InitialStack, &'static str> {
+        let top = self
+            .stack_bottom
+            .checked_add(size)
+            .filter(|top| *top < USER_LIMIT)
+            .ok_or("first-case stack address overflow")?;
+        let argc = argv.clone().count();
+        let slots = argc + envp.len() + 3;
+        let aux_words = 20 + if self.phdr != 0 { 6 } else { 0 };
+        if slots + aux_words > 64 {
+            return Err("too many initial stack entries");
+        }
+        let length = argv
+            .clone()
+            .chain(envp.iter().copied())
+            .chain(path)
+            .try_fold(0usize, |sum, item| {
+                sum.checked_add(item.len())?.checked_add(1)
+            })
+            .ok_or("initial stack size overflow")?;
         if length > size {
             return Err("first-case stack overflow");
         }
@@ -105,17 +151,19 @@ impl Image {
             sp: 0,
             arg_address,
             words: [0; 64],
-            count: args.len() + 4,
+            count: slots,
         };
-        stack.words[0] = args.len() + 1;
+        stack.words[0] = argc;
         let mut address = arg_address;
-        for (index, arg) in core::iter::once(argv0)
-            .chain(args.iter().copied())
-            .enumerate()
-        {
+        for (index, arg) in argv.enumerate() {
             stack.words[index + 1] = address;
             address += arg.len() + 1;
         }
+        for (index, var) in envp.iter().enumerate() {
+            stack.words[argc + 2 + index] = address;
+            address += var.len() + 1;
+        }
+        let execfn = if path.is_some() { address } else { arg_address };
         if self.phdr != 0 {
             stack.words[stack.count..stack.count + 6]
                 .copy_from_slice(&[3, self.phdr, 4, 56, 5, self.phnum]);
@@ -139,7 +187,7 @@ impl Image {
             23,
             0,
             31,
-            arg_address,
+            execfn,
             0,
             0,
         ];
@@ -153,6 +201,37 @@ impl Image {
             return Err("first-case stack overflow");
         }
         Ok(stack)
+    }
+}
+
+// Linux supplies an empty argv[0] when execve is called with argv == NULL
+// or with an empty pointer vector.
+fn exec_argv<'a>(argv: &'a [&'a [u8]]) -> &'a [&'a [u8]] {
+    if argv.is_empty() { &[b""] } else { argv }
+}
+
+impl InitialStack {
+    #[allow(dead_code)] // Boot-only profiles use their existing string copier.
+    pub(crate) fn write_exec_strings<E>(
+        &self,
+        path: &str,
+        argv: &[&[u8]],
+        envp: &[&[u8]],
+        mut write: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut addr = self.arg_address;
+        for bytes in exec_argv(argv)
+            .iter()
+            .chain(envp)
+            .copied()
+            .chain(core::iter::once(path.as_bytes()))
+        {
+            write(addr, bytes)?;
+            addr += bytes.len();
+            write(addr, &[0])?;
+            addr += 1;
+        }
+        Ok(())
     }
 }
 
@@ -667,6 +746,40 @@ pub(crate) mod tests {
         assert!(
             image
                 .initial_stack("iozone", &["x"; 33], 8192, 4096)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn exec_stack_separates_argv_envp_and_executable_path() {
+        let image = parse(&fixture()).unwrap();
+        let args: &[&[u8]] = &[b"alias", b"\xff"];
+        let env: &[&[u8]] = &[b"K=V"];
+        let stack = image
+            .initial_exec_stack("bin/echo", args, env, 8192, 4096)
+            .unwrap();
+        let base = stack.arg_address;
+        assert_eq!(&stack.words[..6], &[2, base, base + 6, 0, base + 8, 0]);
+        assert!(
+            stack.words[6..stack.count]
+                .chunks_exact(2)
+                .any(|pair| pair == [31, base + 12])
+        );
+        let mut buf = [0xeeu8; 21];
+        stack
+            .write_exec_strings("bin/echo", args, env, |addr, data| {
+                buf[addr - base..addr - base + data.len()].copy_from_slice(data);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(&buf, b"alias\0\xff\0K=V\0bin/echo\0");
+        let empty = image
+            .initial_exec_stack("echo", &[], &[], 8192, 4096)
+            .unwrap();
+        assert_eq!(&empty.words[..4], &[1, empty.arg_address, 0, 0]);
+        assert!(
+            image
+                .initial_exec_stack("echo", &[b"".as_slice(); 36], &[], 8192, 4096)
                 .is_err()
         );
     }

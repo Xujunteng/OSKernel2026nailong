@@ -74,6 +74,12 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
             .memory_set
             .linux_vm_syscall(id, args),
         SYSCALL_FORK => crate::task::disk_suite::clone_process(args),
+        SYSCALL_EXEC => match crate::task::disk_suite::execve([args[0], args[1], args[2]]) {
+            // The caller's continuation was replaced. Enter the pristine
+            // new CPU context without writing a syscall return value to it.
+            Ok(()) => crate::trap::trap_return(),
+            Err(errno) => errno,
+        },
         SYSCALL_WAITPID => {
             if crate::task::current_task()
                 .expect("suite task")

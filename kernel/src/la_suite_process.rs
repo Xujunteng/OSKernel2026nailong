@@ -36,6 +36,10 @@ struct Task {
     state: State,
 }
 
+// Only one active hart can copy old userspace arguments at a time. Keep the
+// bounded argument buffer in kernel BSS rather than on the trap stack.
+static mut EXEC_INPUT: crate::linux_exec::ExecInput = crate::linux_exec::ExecInput::EMPTY;
+
 impl Task {
     const EMPTY: Self = Self {
         id: ProcessIdentity {
@@ -49,6 +53,40 @@ impl Task {
     fn complete_syscall(&mut self, value: isize) {
         self.context.pc += 4;
         self.context.regs[4] = value as usize;
+    }
+
+    fn exec(
+        &mut self,
+        args: [usize; 6],
+        space: &mut AddressSpace<'_>,
+        fs: &mut SuiteFiles<'_, '_>,
+    ) -> Result<(), isize> {
+        // SAFETY: PLV3 is stopped, there are no concurrent users of the
+        // active task or EXEC_INPUT, and no input slice survives this call.
+        let input = unsafe { &mut *addr_of_mut!(EXEC_INPUT) };
+        input.capture([args[0], args[1], args[2]], UserMemory::load)?;
+        input.with_vectors(|path, argv, envp| {
+            let size = fs.descriptors.read_exec(fs.disk, path, fs.elf_buffer)?;
+            // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
+            // validates everything before touching the stopped task's pages.
+            let user = unsafe {
+                la_user_elf::prepare_exec(
+                    &fs.elf_buffer[..size],
+                    path,
+                    argv,
+                    envp,
+                    &mut *addr_of_mut!(IMAGE.0),
+                    &mut *addr_of_mut!(STACK.0),
+                )
+            }
+            .map_err(|_| -8isize)?;
+            // Commit to the new image only after the path, ELF and initial
+            // stack are valid. The current slot and parent/child IDs survive.
+            suite_vm::exit(space, fs.descriptors);
+            fs.descriptors.close_on_exec();
+            self.context = Context::new(user.entry, user.sp);
+            Ok(())
+        })
     }
 }
 
@@ -293,6 +331,13 @@ pub(super) fn run(
                         continue;
                     }
                 },
+                221 => {
+                    if let Err(error) = task.exec(args, space, fs) {
+                        task.complete_syscall(error);
+                    }
+                    // Success resumes at the new ELF entry, never at syscall+4.
+                    continue;
+                }
                 260 => {
                     if let Some(result) = tasks.wait(args) {
                         if result > 0 {

@@ -31,6 +31,66 @@ pub fn prepare(
     stack: &mut [u8],
     page_size: usize,
 ) -> Result<UserStart, &'static str> {
+    prepare_image(
+        elf,
+        image,
+        stack,
+        |layout| layout.initial_stack(path, args, USER_REGION_BYTES, page_size),
+        |initial, stack| {
+            debug_assert_eq!(initial.arg_address, initial.words[1]);
+            for (index, arg) in core::iter::once(path)
+                .chain(args.iter().copied())
+                .enumerate()
+            {
+                let offset = initial.words[index + 1] - STACK_BASE;
+                stack[offset..offset + arg.len()].copy_from_slice(arg.as_bytes());
+            }
+        },
+    )
+}
+
+/// execve preserves argv[0] exactly as supplied by the old image. AT_EXECFN
+/// points to the separate pathname, and environment entries follow argv.
+#[cfg(feature = "la-suite")]
+pub(super) fn prepare_exec(
+    elf: &[u8],
+    path: &str,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    image: &mut [u8],
+    stack: &mut [u8],
+) -> Result<UserStart, &'static str> {
+    prepare_image(
+        elf,
+        image,
+        stack,
+        |layout| {
+            layout.initial_exec_stack(
+                path,
+                argv,
+                envp,
+                USER_REGION_BYTES,
+                crate::la::mm::PAGE_SIZE,
+            )
+        },
+        |initial, stack| {
+            // initial_exec_stack already bounded every address to this stack.
+            let Ok(()) = initial.write_exec_strings(path, argv, envp, |va, bytes| {
+                let offset = va - STACK_BASE;
+                stack[offset..offset + bytes.len()].copy_from_slice(bytes);
+                Ok::<(), core::convert::Infallible>(())
+            });
+        },
+    )
+}
+
+fn prepare_image(
+    elf: &[u8],
+    image: &mut [u8],
+    stack: &mut [u8],
+    frame: impl FnOnce(&linux_elf::Image) -> Result<linux_elf::InitialStack, &'static str>,
+    put_strings: impl FnOnce(&linux_elf::InitialStack, &mut [u8]),
+) -> Result<UserStart, &'static str> {
     if image.len() != USER_REGION_BYTES || stack.len() != USER_REGION_BYTES {
         return Err("wrong size for LoongArch user memory");
     }
@@ -50,19 +110,12 @@ pub fn prepare(
     layout.entry += IMAGE_BASE;
     layout.phdr += IMAGE_BASE;
     layout.stack_bottom = STACK_BASE;
-    let initial = layout.initial_stack(path, args, stack.len(), page_size)?;
+    let initial = frame(&layout)?;
 
     image.fill(0);
     image[..load.filesz].copy_from_slice(&elf[load.offset..load.offset + load.filesz]);
     stack.fill(0);
-    debug_assert_eq!(initial.arg_address, initial.words[1]);
-    for (index, arg) in core::iter::once(path)
-        .chain(args.iter().copied())
-        .enumerate()
-    {
-        let offset = initial.words[index + 1] - STACK_BASE;
-        stack[offset..offset + arg.len()].copy_from_slice(arg.as_bytes());
-    }
+    put_strings(&initial, stack);
     let offset = initial.sp - STACK_BASE;
     for (dst, word) in stack[offset..]
         .as_chunks_mut::<8>()

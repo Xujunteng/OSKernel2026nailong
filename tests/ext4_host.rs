@@ -411,6 +411,111 @@ fn fork_inherits_offsets_but_keeps_separate_fd_tables() {
 }
 
 #[test]
+fn exec_reads_complete_images_from_cwd_and_preserves_state_on_failure() {
+    use vfs::User;
+    let mut image = sample();
+    // Mark inode 3 executable on this otherwise read-only test disk.
+    put16(&mut image.0, 8192 + 2 * 256, 0o100755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(2);
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"dir\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 49, [0; 6]), 0);
+    HostUser::store(0, b"program\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o2000102, 0o755, 0, 0]),
+        3
+    );
+    HostUser::store(16, b"test payload").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 12, 0, 0, 0]),
+        12
+    );
+    let mut out = [0xa5; 12];
+    assert_eq!(
+        files.read_exec(&mut fs, "program", &mut out[..11]),
+        Err(-27)
+    );
+    assert_eq!(files.read_exec(&mut fs, "missing", &mut out), Err(-2));
+    assert_eq!(files.read_exec(&mut fs, ".", &mut out), Err(-13));
+    assert_eq!(
+        files.read_exec(&mut fs, &"a".repeat(4097), &mut out),
+        Err(-36)
+    );
+    assert_eq!(out, [0xa5; 12]);
+    assert_eq!(files.read_exec(&mut fs, "program", &mut out), Ok(12));
+    assert_eq!(&out, b"test payload");
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]),
+        12
+    );
+    HostUser::store(0, b"data\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]),
+        4
+    );
+    assert_eq!(files.read_exec(&mut fs, "data", &mut out), Err(-13));
+    let mut disk_image = [0xa5; 5001];
+    assert_eq!(files.read_exec(&mut fs, "/file", &mut disk_image), Ok(5000));
+    assert!(
+        disk_image[..5000]
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == (i % 251) as u8)
+    );
+    assert_eq!(disk_image[5000], 0xa5);
+    // Losing an executable or rejecting its image must leave CLOEXEC intact.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [3, 1, 0, 0, 0, 0]),
+        1
+    );
+}
+
+#[test]
+fn successful_exec_closes_only_the_callers_flagged_descriptors() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(2);
+    files.select_process(2).unwrap();
+    HostUser::store(0, b"file\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [-100isize as usize, 0, 0, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 24, [3, 9, 0o2000000, 0, 0, 0]),
+        9
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 7, 0, 0, 0, 0]),
+        7
+    );
+    files.fork_process(2, 3).unwrap();
+    files.select_process(3).unwrap();
+    files.close_on_exec();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [9, 1, 0, 0, 0, 0]),
+        -9
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]),
+        7
+    );
+    files.select_process(2).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [9, 1, 0, 0, 0, 0]),
+        1
+    );
+}
+
+#[test]
 fn dup_retains_shared_offset_and_uses_per_descriptor_cloexec() {
     use vfs::User;
     let mut image = sample();

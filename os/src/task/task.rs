@@ -122,6 +122,12 @@ impl TaskControlBlock {
     pub fn exec(&self, elf_data: &[u8]) {
         // memory_set with elf program headers/trampoline/trap context/user stack
         let (memory_set, user_sp, entry_point) = MemorySet::from_elf(elf_data);
+        self.replace_image(memory_set, user_sp, entry_point);
+    }
+
+    /// Install a fully prepared image into this task; its PID, parent, children
+    /// and kernel stack remain owned by the same control block.
+    pub(super) fn replace_image(&self, memory_set: MemorySet, user_sp: usize, entry_point: usize) {
         let trap_cx_ppn = memory_set
             .translate(VirtAddr::from(TRAP_CONTEXT).into())
             .unwrap()
@@ -129,6 +135,10 @@ impl TaskControlBlock {
 
         // **** access inner exclusively
         let mut inner = self.inner_exclusive_access();
+        #[cfg(feature = "disk-suite")]
+        {
+            inner.clear_child_tid = 0;
+        }
         // substitute memory_set
         inner.memory_set = memory_set;
         // update trap_cx ppn

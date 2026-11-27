@@ -20,6 +20,8 @@ mod suite_vm;
 pub(crate) struct SuiteFiles<'a, 'disk> {
     pub descriptors: &'a mut crate::vfs::FileState,
     pub disk: &'a mut crate::ext4::Ext4<'disk, crate::la_disk::Disk>,
+    // First used by the supervisor and then reused by exec while PLV3 is stopped.
+    pub elf_buffer: &'a mut [u8],
 }
 
 #[repr(align(16384))]
@@ -74,7 +76,7 @@ impl SuiteSupervisor {
 
     pub fn run_child(
         &mut self,
-        elf: &[u8],
+        elf_size: usize,
         path: &str,
         args: &[&str],
         filesystem: &mut SuiteFiles<'_, '_>,
@@ -84,12 +86,20 @@ impl SuiteSupervisor {
             parent_pid: self.pid,
         };
         self.next_child += 1;
-        try_run(elf, path, args, process, &mut self.next_child, filesystem)
+        try_run(
+            elf_size,
+            path,
+            args,
+            process,
+            &mut self.next_child,
+            filesystem,
+        )
     }
 }
 
 fn try_run(
-    elf: &[u8],
+    #[cfg(not(feature = "la-suite"))] elf: &[u8],
+    #[cfg(feature = "la-suite")] elf_size: usize,
     path: &str,
     args: &[&str],
     process: ProcessIdentity,
@@ -107,6 +117,8 @@ fn try_run(
         "disk process already running"
     );
     WROTE.store(false, Ordering::Relaxed);
+    #[cfg(feature = "la-suite")]
+    let elf = &filesystem.elf_buffer[..elf_size];
     // SAFETY: run owns these pages until the first ERTN. After that a single
     // user runs and Rust accesses them only during a synchronous system call.
     let user = unsafe {

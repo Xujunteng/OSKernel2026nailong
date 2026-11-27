@@ -53,6 +53,19 @@ pub(crate) fn exit_files(pid: usize) {
     FILES.exclusive_access().exit_process(pid);
 }
 
+pub(crate) fn read_exec(path: &str, output: &mut [u8]) -> Result<usize, isize> {
+    with_files(|files, fs| files.read_exec(fs, path, output))
+}
+
+pub(crate) fn close_on_exec() {
+    // read_exec selected this PID and the syscall has not scheduled another task.
+    FILES.exclusive_access().close_on_exec();
+}
+
+pub(crate) fn load_user_bytes(address: usize, output: &mut [u8]) -> Result<(), isize> {
+    UserMemory::load(address, output)
+}
+
 /// Owns one pin on the VFS backing page, independently of the fd's lifetime.
 pub(crate) struct PinnedFilePage(FilePage);
 

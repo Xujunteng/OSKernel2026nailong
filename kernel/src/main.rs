@@ -36,6 +36,9 @@ mod la_user_cpu;
 #[cfg(feature = "la-firstcase")]
 mod la_user_elf;
 #[cfg(feature = "la-suite")]
+#[path = "../../common/linux_exec.rs"]
+mod linux_exec;
+#[cfg(feature = "la-suite")]
 #[path = "../../common/linux_process_abi.rs"]
 mod linux_process_abi;
 #[cfg(feature = "la-suite")]
