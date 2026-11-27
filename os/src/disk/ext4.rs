@@ -584,18 +584,8 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                 if links > 40 {
                     return Err(Error::SymlinkLoop);
                 }
-                let size = usize::try_from(node.metadata.size).map_err(|_| Error::InvalidPath)?;
-                if size == 0 || size > target.len() - (length - end) {
-                    return Err(Error::InvalidPath);
-                }
-                if node.flags & 0x80000 == 0 && size <= node.data.len() {
-                    target[..size].copy_from_slice(&node.data[..size]);
-                } else {
-                    self.read_data(&node, 0, &mut target[..size])?;
-                }
-                if target[..size].contains(&0) {
-                    return Err(Error::InvalidPath);
-                }
+                let space = target.len() - (length - end);
+                let size = self.link_data(&node, &mut target[..space])?;
                 pending.copy_within(end..length, size);
                 pending[..size].copy_from_slice(&target[..size]);
                 length = size + length - end;
@@ -611,6 +601,43 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
             directory = number;
             cursor = end + 1;
         }
+    }
+
+    #[allow(dead_code)] // Used by the optional writable workspace.
+    pub fn inode_limit(&self) -> u32 {
+        self.inodes
+    }
+
+    #[allow(dead_code)]
+    pub fn child(&mut self, parent: u32, name: &[u8]) -> Result<Metadata, Error> {
+        let directory = self.inode(parent)?;
+        let number = self.find(&directory, name)?;
+        self.metadata(number)
+    }
+
+    #[allow(dead_code)]
+    pub fn read_link(&mut self, inode: u32, output: &mut [u8]) -> Result<usize, Error> {
+        let node = self.inode(inode)?;
+        self.link_data(&node, output)
+    }
+
+    fn link_data(&mut self, node: &Inode, output: &mut [u8]) -> Result<usize, Error> {
+        if !node.metadata.is_symlink() {
+            return Err(Error::InvalidPath);
+        }
+        let size = usize::try_from(node.metadata.size).map_err(|_| Error::InvalidPath)?;
+        if size == 0 || size > output.len() {
+            return Err(Error::InvalidPath);
+        }
+        if node.flags & 0x80000 == 0 && size <= node.data.len() {
+            output[..size].copy_from_slice(&node.data[..size]);
+        } else {
+            self.read_data(node, 0, &mut output[..size])?;
+        }
+        if output[..size].contains(&0) {
+            return Err(Error::InvalidPath);
+        }
+        Ok(size)
     }
 
     pub fn metadata(&mut self, inode: u32) -> Result<Metadata, Error> {

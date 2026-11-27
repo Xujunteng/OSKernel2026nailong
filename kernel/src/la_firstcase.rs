@@ -101,6 +101,10 @@ pub fn run() -> ! {
     let mut fs = disk.mount().expect("cannot mount EXT4");
     // SAFETY: sole boot CPU, one program at a time, buffer never mapped into PLV3.
     let buffer = unsafe { &mut *addr_of_mut!(SUITE_ELF) };
+    assert!(
+        crate::vfs::FileState::supports(&fs),
+        "EXT4 inode range overlaps workspace"
+    );
     // SAFETY: same single-hart ownership as the ELF buffer.
     let files = unsafe { &mut *addr_of_mut!(SUITE_FILES) };
     platform::shutdown(suite::run(|case| {

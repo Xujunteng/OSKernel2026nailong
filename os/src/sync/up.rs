@@ -24,7 +24,7 @@ impl<T> UPSafeCell<T> {
     /// # Safety
     /// Callers must enforce single-hart access; interrupt/reentrant accesses
     /// must also obey the RefCell exclusive-borrow contract.
-    pub unsafe fn new(value: T) -> Self {
+    pub const unsafe fn new(value: T) -> Self {
         Self {
             inner: RefCell::new(value),
         }

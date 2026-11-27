@@ -7,16 +7,15 @@ use super::{
 use crate::mm::{self, UserAccess, UserStringError};
 use crate::sync::UPSafeCell;
 use crate::task::current_user_token;
-use lazy_static::lazy_static;
-
-lazy_static! {
-    // SAFETY: only this hart's boot runner and synchronous syscalls access FILES.
-    static ref FILES: UPSafeCell<FileState> = unsafe { UPSafeCell::new(FileState::new()) };
-}
+// SAFETY: only this hart's boot runner and synchronous syscalls access FILES.
+static FILES: UPSafeCell<FileState> = unsafe { UPSafeCell::new(FileState::new()) };
 
 pub(crate) fn set_cwd(path: &str) -> Result<(), ext4::Error> {
     let mut disk = DISK.exclusive_access();
     let mut fs = ext4::Ext4::open_quiet(disk.as_mut().ok_or(ext4::Error::Io)?)?;
+    if !FileState::supports(&fs) {
+        return Err(ext4::Error::UnsupportedLayout);
+    }
     let node = fs.resolve(ext4::ROOT, path, true)?;
     if !node.is_directory() {
         return Err(ext4::Error::NotDirectory);

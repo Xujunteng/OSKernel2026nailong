@@ -209,6 +209,8 @@ thread_local! {
 
 struct HostUser;
 
+static FILES: std::sync::Mutex<vfs::FileState> = std::sync::Mutex::new(vfs::FileState::new());
+
 impl vfs::User for HostUser {
     fn check(address: usize, len: usize, _write: bool) -> bool {
         address.checked_add(len).is_some_and(|end| end <= 1024)
@@ -250,7 +252,8 @@ fn dup_retains_shared_offset_and_uses_per_descriptor_cloexec() {
     use vfs::User;
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
-    let mut files = vfs::FileState::new();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    assert!(vfs::FileState::supports(&fs));
     files.reset(2);
     HostUser::store(0, b"file\0").unwrap();
     let mut call = |id, a, b, c| {
@@ -267,4 +270,34 @@ fn dup_retains_shared_offset_and_uses_per_descriptor_cloexec() {
     assert_eq!(call(57, 100, 0, 0), 0);
     assert_eq!(call(63, 3, 26, 1), 1);
     USER.with_borrow(|user| assert_eq!(&user[24..27], &[250, 0, 1]));
+}
+
+#[test]
+fn temporary_file_writes_append_sparse_truncate_and_survive_unlink() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(2);
+    HostUser::store(0, b"temp\0").unwrap();
+    HostUser::store(16, b"abcde").unwrap();
+    HostUser::store(32, b"file\0").unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 32, 2, 0, 0, 0]), -30); // Historical inode stays read-only.
+    assert_eq!(call(56, [cwd, 0, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(64, [3, 16, 3, 0, 0, 0]), 3);
+    assert_eq!(call(56, [cwd, 0, 0o2001, 0, 0, 0]), 4);
+    assert_eq!(call(64, [4, 19, 2, 0, 0, 0]), 2);
+    assert_eq!(call(68, [3, 16, 3, 4094, 0, 0]), 3);
+    assert_eq!(call(67, [3, 64, 6, 4091, 0, 0]), 6);
+    USER.with_borrow(|user| assert_eq!(&user[64..70], b"\0\0\0abc"));
+    assert_eq!(call(46, [3, 3, 0, 0, 0, 0]), 0);
+    assert_eq!(call(46, [3, 5, 0, 0, 0, 0]), 0);
+    assert_eq!(call(35, [cwd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(56, [cwd, 0, 0, 0, 0, 0]), -2);
+    assert_eq!(call(67, [3, 64, 5, 0, 0, 0]), 5);
+    USER.with_borrow(|user| assert_eq!(&user[64..69], b"abc\0\0"));
+    assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(57, [4, 0, 0, 0, 0, 0]), 0);
 }
