@@ -51,9 +51,10 @@ class DiskSuiteTests(unittest.TestCase):
             self.assertFalse(first["elf_verified"])
             self.assertIsNone(first["exit_code"])
             self.assertEqual(second["status"], "exit_failure")
-            self.assertEqual(second["required_interface"], "openat")
+            self.assertIsNone(second["required_interface"])
             self.assertEqual(second["first_failure"], "touch: test.txt: Function not implemented")
             self.assertEqual([entry["id"] for entry in second["missing_syscalls"]], [56, 88])
+            self.assertEqual(second["missing_syscalls"][0]["interface"], "openat")
             self.assertTrue(second["missing_syscalls_truncated"])
             self.assertEqual(third["status"], "host_timeout")
             self.assertTrue(third["timed_out"])
@@ -108,3 +109,14 @@ class DiskSuiteTests(unittest.TestCase):
         fixtures = [("basic-musl", {"path": "/musl/basic/write"})]
         with self.assertRaisesRegex(ValueError, "unverified"):
             observe(fixtures, list(enumerate(transcript)), Path("."), False, 3)
+
+    def test_transport_error_is_recorded_before_filesystem_wrapper(self):
+        case = {"path": "/musl/basic/write", "owner": "B"}
+        reason = b"[la-disk] request timeout sector=20 completed=1"
+        transcript = [b"#### OS COMP TEST GROUP START basic-musl ####",
+                      b"[c-suite] begin 1 /musl/basic/write", reason,
+                      b"[c-suite] disk error Io", b"[c-suite] end 1 load disk read"]
+        with tempfile.TemporaryDirectory() as tmp:
+            observe([("basic-musl", case)], list(enumerate(transcript)), Path(tmp), False, 5)
+        self.assertEqual(case["first_failure"], reason.decode())
+        self.assertEqual(case["required_interface"], "VirtIO block completion")

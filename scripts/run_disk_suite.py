@@ -199,6 +199,7 @@ def observe(cases, records, out, qemu_timed_out, total):
     last_sequence = 0
 
     def finish(case, status, elapsed, exit_code=None, failure=None):
+        default_owner = case.get("owner")
         path = out / f"{active:04d}.serial"
         path.write_bytes(b"\n".join(stream) + b"\n")
         case.update(status=status, elapsed_seconds=round(elapsed, 6), elf_verified=verified,
@@ -225,12 +226,18 @@ def observe(cases, records, out, qemu_timed_out, total):
                                    b": can't open ", b": can't create ", b": Function not implemented",
                                    b"not enough memory", b"cannot create state"))), None)
             if diagnostic:
-                case.update(first_failure=diagnostic)
+                case.update(first_failure=diagnostic, owner=default_owner, required_interface=None)
+                if "No such file or directory" in diagnostic:
+                    case.update(owner="C", required_interface="guest file setup or lookup")
         if status != "exit_ok" and case["first_failure"] is None:
             case["first_failure"] = f"guest exit {exit_code}"
         if status == "load_error":
-            if failure.startswith("[c-suite] disk error"):
+            if failure.startswith(("[la-disk] request timeout", "[la-disk] bad completion")):
+                case.update(owner="C", required_interface="VirtIO block completion")
+            elif failure.startswith("[c-suite] disk error") or failure == "cannot open case cwd":
                 case.update(owner="C", required_interface="EXT4 lookup or read support")
+            elif failure == "ELF exceeds suite input limit":
+                case.update(owner="C", required_interface="bounded runner ELF capacity")
             elif failure == "identity mismatch":
                 case.update(owner="C", required_interface="verify source image and regenerate manifest")
             else:
@@ -284,6 +291,8 @@ def observe(cases, records, out, qemu_timed_out, total):
                 if status in {"load_error", "fault"}:
                     diagnostic = next((item.decode(errors="replace") for item in stream
                                        if any(prefix in item for prefix in (b"[c-suite] disk error ",
+                                                           b"[la-disk] request timeout ",
+                                                           b"[la-disk] bad completion ",
                                                            b"[la-firstcase] user fault ",
                                                            b"[kernel] IllegalInstruction",
                                                            b"[kernel] Exception"))), None)
@@ -346,7 +355,10 @@ def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=Non
             end = f"#### OS COMP TEST GROUP END {name} ####".encode()
             if judge and start in content and end in content:
                 framed = content.partition(start)[2].partition(end)[0]
-                case["judge_result"] = score(judge, name, framed)
+                try:
+                    case["judge_result"] = score(judge, name, framed)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    case["judge_error"] = str(exc)
         observed = [case for case in observed if not case.get("script_probe")]
         if observed:
             finished = sum(bool(case.get("raw_output")) for case in group["cases"])

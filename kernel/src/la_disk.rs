@@ -214,16 +214,28 @@ impl Disk {
             if !(0..10_000_000)
                 .any(|_| read_volatile(addr_of_mut!((*memory).used.index)) != self.completed)
             {
+                crate::println!(
+                    "[la-disk] request timeout sector={} completed={}",
+                    sector,
+                    self.completed
+                );
                 return Err(ext4::Error::Io);
             }
             barrier();
             let index = usize::from(self.completed) % QSIZE;
-            if read_volatile(addr_of_mut!((*memory).used.index)) != next
-                || read_volatile(addr_of_mut!((*memory).used.entries[index][0])) != 0
-                || read_volatile(addr_of_mut!((*memory).used.entries[index][1]))
-                    != SECTOR as u32 + 1
-                || read_volatile(addr_of_mut!((*memory).status)) != 0
-            {
+            let observed = read_volatile(addr_of_mut!((*memory).used.index));
+            let [id, length] = read_volatile(addr_of_mut!((*memory).used.entries[index]));
+            let status = read_volatile(addr_of_mut!((*memory).status));
+            if observed != next || id != 0 || length != SECTOR as u32 + 1 || status != 0 {
+                crate::println!(
+                    "[la-disk] bad completion sector={} expected={} observed={} id={} len={} status={}",
+                    sector,
+                    next,
+                    observed,
+                    id,
+                    length,
+                    status
+                );
                 return Err(ext4::Error::Io);
             }
             for (i, byte) in dst.iter_mut().enumerate() {
