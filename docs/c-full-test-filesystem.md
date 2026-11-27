@@ -1,5 +1,7 @@
 # C 扩展验收
 
+11 月 28 日的续作、最新 42 组合状态、首错及复现见[续作验收](c-full-test-filesystem-followup.md)。
+
 2026-11-27 从已同步的 `origin/main@405db35` 建立 `feat/c-full-test-filesystem`。同步时 GitHub 没有开放 PR。验收输入为 RV、LA 的 `pre-20250615` 历史 EXT4 镜像，公开判分源码固定在 `d1bb3a3c4b27274e196a2648518525c1a304e339`。区域赛项目实际镜像、判分器和成绩仍待参赛平台确认。 [历史镜像](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615) · [公开评测源码](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339)
 
 本机 Rust 1.99.1、QEMU 8.2.2、debugfs 1.47.0。RV 本次启动采用 QEMU 自带固件，串口显示 OpenSBI 1.3。LA 使用 QEMU 直接引导。两张输入均挂成只读，扩展验收另用两份 SHA-256 匹配的独立副本。

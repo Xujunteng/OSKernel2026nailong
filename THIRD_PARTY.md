@@ -60,3 +60,5 @@ C 的 LA 独立读盘探针以 GPL-3.0-only 提供。沿用本队 RV 探针的�
 ## C 的扩展磁盘验收
 
 新增共享 VFS、RAM 工作区、管道和宿主工具采用 GPL-3.0-only。EXT4 按 Linux 公开盘面格式扩展原团队实现。Linux syscall 数据布局按 RV/LA 使用的 UAPI 校对。两架构沿用原块设备驱动。公开评测器固定到 `d1bb3a3c4b27274e196a2648518525c1a304e339`，由宿主在独立 checkout 执行原脚本。镜像、评测器源码、构建产物和实跑日志均为外部输入或本地产物。 [EXT4 目录](https://www.kernel.org/doc/html/latest/filesystems/ext4/directory.html) · [Extent 格式](https://www.kernel.org/doc/html/latest/filesystems/ext4/ifork.html) · [Linux stat UAPI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/stat.h) · [公开评测器](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339)
+
+11 月 28 日续作的 `kernel/src/la/constant_clock.rs` 复用 A #18 固定提交的 `frequency()` 和 `ticks()`。LA 块请求采用团队原有 RV 五秒期限。位置向量和时间戳实现在团队共享 VFS 中自写，ABI 对照 Linux v6.12。合成探针、目录索引和批量运行器采用 GPL-3.0-only。 [A 的时钟实现](https://github.com/Xujunteng/OSKernel2026nailong/blob/cd5a56b8ebd3e7a0eaad19a8b95b24f3a22cb169/kernel/src/la/timer.rs) · [Linux 位置向量 ABI](https://github.com/torvalds/linux/blob/v6.12/fs/read_write.c#L1060-L1145) · [Linux utimensat ABI](https://github.com/torvalds/linux/blob/v6.12/fs/utimes.c#L75-L155)
