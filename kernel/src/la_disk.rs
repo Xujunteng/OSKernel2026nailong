@@ -7,6 +7,8 @@ use core::mem::size_of;
 use core::ptr::{NonNull, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "la/constant_clock.rs"]
+mod clock;
 #[path = "../../os/src/disk/ext4.rs"]
 pub(crate) mod ext4;
 #[path = "la_disk/pci.rs"]
@@ -22,6 +24,7 @@ pub(super) use probe::run as verify;
 
 const SECTOR: usize = 512;
 const QSIZE: usize = 8;
+const REQUEST_TIMEOUT_SECONDS: u64 = 5;
 const RO: u32 = 1 << 5; // VIRTIO_BLK_F_RO
 static TAKEN: AtomicBool = AtomicBool::new(false);
 
@@ -83,6 +86,7 @@ pub(super) struct Disk {
     notify: u32,
     sectors: u64,
     completed: u16,
+    request_timeout: u64,
     failed: bool,
     cache: SectorCache,
 }
@@ -92,6 +96,9 @@ impl Disk {
         if TAKEN.swap(true, Ordering::AcqRel) {
             return Err("disk source has already been opened");
         }
+        let request_timeout = clock::frequency()
+            .and_then(|frequency| frequency.checked_mul(REQUEST_TIMEOUT_SECONDS))
+            .ok_or("invalid LoongArch constant clock")?;
         let pci = Pci::discover()?;
         pci.write(20, 0u8);
         if !(0..10_000).any(|_| pci.read::<u8>(20) == 0) {
@@ -174,6 +181,7 @@ impl Disk {
             notify,
             sectors,
             completed: 0,
+            request_timeout,
             failed: false,
             cache: SectorCache::new(),
         })
@@ -211,15 +219,17 @@ impl Disk {
             write_volatile(addr_of_mut!((*memory).avail.index), next);
             barrier();
             self.pci.kick(self.notify);
-            if !(0..10_000_000)
-                .any(|_| read_volatile(addr_of_mut!((*memory).used.index)) != self.completed)
-            {
-                crate::println!(
-                    "[la-disk] request timeout sector={} completed={}",
-                    sector,
-                    self.completed
-                );
-                return Err(ext4::Error::Io);
+            let start = clock::ticks();
+            while read_volatile(addr_of_mut!((*memory).used.index)) == self.completed {
+                if clock::ticks().wrapping_sub(start) >= self.request_timeout {
+                    crate::println!(
+                        "[la-disk] request timeout sector={} completed={}",
+                        sector,
+                        self.completed
+                    );
+                    return Err(ext4::Error::Io);
+                }
+                core::hint::spin_loop();
             }
             barrier();
             let index = usize::from(self.completed) % QSIZE;
