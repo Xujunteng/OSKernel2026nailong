@@ -1,8 +1,8 @@
 //! Reused from team C: Xujunteng/OSKernel2026nailong@881fa4f5b7d1fdeb55b04516b2e002cdc16c8f4b, kernel/src/ext4.rs.
 //! GPL-3.0-only; adapted 2026-11-17 for ch5 identity-mapped kernel RAM.
 //! Small read-only EXT4 subset, independently implemented from Linux's on-disk
-//! format documentation. Bare filesystem; 4 KiB blocks, 256-byte inodes,
-//! linear directories and inode-resident extent leaves. No journal replay.
+//! format documentation. Bare filesystem, 4 KiB blocks and 256-byte inodes.
+//! No journal replay.
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -20,6 +20,7 @@ pub enum Error {
     NotRegularFile,
     InvalidPath,
     BufferTooSmall,
+    SymlinkLoop,
 }
 
 pub trait ReadAt {
@@ -45,12 +46,61 @@ fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
+const BLOCK: usize = 4096;
+pub const ROOT: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Metadata {
+    pub inode: u32,
+    pub mode: u16,
+    pub size: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub links: u16,
+    pub blocks: u64,
+    pub atime: (i64, u32),
+    pub mtime: (i64, u32),
+    pub ctime: (i64, u32),
+}
+
+impl Metadata {
+    pub fn is_directory(self) -> bool {
+        self.mode & 0xf000 == 0x4000
+    }
+
+    pub fn is_file(self) -> bool {
+        self.mode & 0xf000 == 0x8000
+    }
+
+    pub fn is_symlink(self) -> bool {
+        self.mode & 0xf000 == 0xa000
+    }
+}
+
+pub struct DirEntry<'a> {
+    pub inode: u32,
+    #[allow(dead_code)] // Used by the optional runtime VFS.
+    pub kind: u8,
+    pub name: &'a [u8],
+    #[allow(dead_code)] // Used by the optional runtime VFS.
+    pub next: u64,
+}
+
 struct Inode {
-    number: u32,
-    mode: u16,
-    size: u64,
+    metadata: Metadata,
     generation: u32,
-    extents: [u8; 60],
+    flags: u32,
+    data: [u8; 60],
+}
+
+fn inode_time(raw: &[u8], seconds: usize, extra: usize) -> (i64, u32) {
+    let low = i64::from(u32le(raw, seconds) as i32);
+    let extra = if 128 + usize::from(u16le(raw, 0x80)) >= extra + 4 {
+        u32le(raw, extra)
+    } else {
+        0
+    };
+    (low + (i64::from(extra & 3) << 32), extra >> 2)
 }
 
 pub struct Ext4<'a, R> {
@@ -65,6 +115,15 @@ pub struct Ext4<'a, R> {
 
 impl<'a, R: ReadAt> Ext4<'a, R> {
     pub fn open(disk: &'a mut R) -> Result<Self, Error> {
+        Self::mount(disk, true)
+    }
+
+    #[allow(dead_code)] // Runtime VFS avoids interleaving mount logs with user output.
+    pub fn open_quiet(disk: &'a mut R) -> Result<Self, Error> {
+        Self::mount(disk, false)
+    }
+
+    fn mount(disk: &'a mut R, verbose: bool) -> Result<Self, Error> {
         let mut sb = [0; 1024];
         disk.read_at(1024, &mut sb)?;
         if u16le(&sb, 0x38) != 0xef53 {
@@ -130,18 +189,20 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
         {
             return Err(Error::CorruptMetadata);
         }
-        crate::println!(
-            "[ext4] offset=0 block_size=4096 inode_size=256 descriptor_size={} blocks={}",
-            descriptor_size,
-            blocks
-        );
-        crate::println!(
-            "[ext4] compat={:#x} incompat={:#x} ro_compat={:#x} metadata_csum={}",
-            compat,
-            incompat,
-            ro_compat,
-            metadata_csum
-        );
+        if verbose {
+            crate::println!(
+                "[ext4] offset=0 block_size=4096 inode_size=256 descriptor_size={} blocks={}",
+                descriptor_size,
+                blocks
+            );
+            crate::println!(
+                "[ext4] compat={:#x} incompat={:#x} ro_compat={:#x} metadata_csum={}",
+                compat,
+                incompat,
+                ro_compat,
+                metadata_csum
+            );
+        }
         Ok(Self {
             disk,
             blocks,
@@ -165,7 +226,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
 
     fn inode_seed(&self, inode: &Inode) -> u32 {
         crc32c(
-            crc32c(self.checksum_seed, &inode.number.to_le_bytes()),
+            crc32c(self.checksum_seed, &inode.metadata.inode.to_le_bytes()),
             &inode.generation.to_le_bytes(),
         )
     }
@@ -235,88 +296,199 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                 return Err(Error::Checksum);
             }
         }
-        // Indexed directories, symlinks, inline/encrypted data are deliberately
-        // unsupported here; do not mistake their payload for a linear extent.
-        if u32le(&raw, 0x20) != 0x80000 {
+        let flags = u32le(&raw, 0x20);
+        // Extents, directory index, and flags with no effect on reading.
+        if flags & !(0x80000 | 0x1000 | 0xf8) != 0 {
             return Err(Error::UnsupportedInode);
         }
-        let mut extents = [0; 60];
-        extents.copy_from_slice(&raw[0x28..0x64]);
+        let mode = u16le(&raw, 0);
+        let blocks = u64::from(u32le(&raw, 0x1c)) | (u64::from(u16le(&raw, 0x74)) << 32);
+        let data = raw[0x28..0x64].try_into().unwrap();
         Ok(Inode {
-            number,
-            mode: u16le(&raw, 0),
-            size: u64::from(u32le(&raw, 4)) | (u64::from(u32le(&raw, 0x6c)) << 32),
+            metadata: Metadata {
+                inode: number,
+                mode,
+                size: u64::from(u32le(&raw, 4)) | (u64::from(u32le(&raw, 0x6c)) << 32),
+                uid: u32::from(u16le(&raw, 2)) | (u32::from(u16le(&raw, 0x78)) << 16),
+                gid: u32::from(u16le(&raw, 0x18)) | (u32::from(u16le(&raw, 0x7a)) << 16),
+                links: u16le(&raw, 0x1a),
+                blocks,
+                atime: inode_time(&raw, 0x08, 0x8c),
+                mtime: inode_time(&raw, 0x10, 0x88),
+                ctime: inode_time(&raw, 0x0c, 0x84),
+            },
             generation,
-            extents,
+            flags,
+            data,
         })
     }
 
-    fn physical_block(&self, inode: &Inode, logical: u32) -> Result<u64, Error> {
-        let extents = &inode.extents;
-        if u16le(extents, 0) != 0xf30a {
-            return Err(Error::CorruptMetadata);
-        }
-        if u16le(extents, 6) != 0 {
+    fn physical_block(&mut self, inode: &Inode, logical: u32) -> Result<Option<u64>, Error> {
+        if inode.flags & 0x80000 == 0 {
             return Err(Error::UnsupportedLayout);
         }
-        let count = usize::from(u16le(extents, 2));
-        let max = usize::from(u16le(extents, 4));
-        if count == 0 || count > max || max > 4 {
-            return Err(Error::CorruptMetadata);
+        let mut disk_node = [0; BLOCK];
+        let mut depth = u16le(&inode.data, 6);
+        if depth > 5 {
+            return Err(Error::UnsupportedLayout);
         }
-        let mut previous_end = 0u64;
-        let mut found = None;
-        for index in 0..count {
-            let pos = 12 + index * 12;
-            let first = u64::from(u32le(extents, pos));
-            let length = u64::from(u16le(extents, pos + 4));
-            if length == 0 || length > 32768 {
-                return Err(Error::UnsupportedLayout);
-            }
-            let physical =
-                u64::from(u32le(extents, pos + 8)) | (u64::from(u16le(extents, pos + 6)) << 32);
-            if first < previous_end
-                || first + length > u64::from(u32::MAX) + 1
-                || physical == 0
-                || physical + length > self.blocks
+        let mut child = None;
+        loop {
+            let node = if let Some(block) = child {
+                self.read(block * BLOCK as u64, &mut disk_node)?;
+                &disk_node[..]
+            } else {
+                &inode.data[..]
+            };
+            let count = usize::from(u16le(node, 2));
+            let max = usize::from(u16le(node, 4));
+            let tail = 12 + max * 12;
+            let checksum = child.is_some() && self.metadata_csum;
+            if u16le(node, 0) != 0xf30a
+                || u16le(node, 6) != depth
+                || count > max
+                || max == 0
+                || tail + if checksum { 4 } else { 0 } > node.len()
+                || (count == 0 && (depth != 0 || child.is_some()))
             {
                 return Err(Error::CorruptMetadata);
             }
-            previous_end = first + length;
-            if (first..first + length).contains(&u64::from(logical)) {
-                found = Some(physical + u64::from(logical) - first);
+            if checksum && crc32c(self.inode_seed(inode), &node[..tail]) != u32le(node, tail) {
+                return Err(Error::Checksum);
             }
-        }
-        // This sample has neither holes nor unwritten extents.
-        found.ok_or(Error::UnsupportedLayout)
-    }
-
-    fn find(&mut self, directory: &Inode, name: &[u8]) -> Result<u32, Error> {
-        if directory.mode & 0xf000 != 0x4000 {
-            return Err(Error::NotDirectory);
-        }
-        if directory.size == 0 || !directory.size.is_multiple_of(4096) || directory.size > 4096 * 64
-        {
-            return Err(Error::UnsupportedLayout);
-        }
-        let mut data = [0; 4096];
-        for logical in 0..(directory.size / 4096) as u32 {
-            let physical = self.physical_block(directory, logical)?;
-            self.read(physical * 4096, &mut data)?;
-            let limit = if self.metadata_csum {
-                let tail = &data[4084..];
-                if u32le(tail, 0) != 0 || u16le(tail, 4) != 12 || tail[6] != 0 || tail[7] != 0xde {
+            let mut previous_end = 0u64;
+            let mut found = None;
+            for i in 0..count {
+                let pos = 12 + i * 12;
+                let first = u64::from(u32le(node, pos));
+                if first < previous_end {
                     return Err(Error::CorruptMetadata);
                 }
-                if crc32c(self.inode_seed(directory), &data[..4084]) != u32le(tail, 8) {
+                if depth != 0 {
+                    let block =
+                        u64::from(u32le(node, pos + 4)) | (u64::from(u16le(node, pos + 8)) << 32);
+                    if block == 0 || block >= self.blocks {
+                        return Err(Error::CorruptMetadata);
+                    }
+                    previous_end = first + 1;
+                    if first <= u64::from(logical) {
+                        found = Some(block);
+                    }
+                } else {
+                    let raw_length = u64::from(u16le(node, pos + 4));
+                    let unwritten = raw_length > 32768;
+                    let length = if unwritten {
+                        raw_length - 32768
+                    } else {
+                        raw_length
+                    };
+                    let block =
+                        u64::from(u32le(node, pos + 8)) | (u64::from(u16le(node, pos + 6)) << 32);
+                    if length == 0
+                        || first + length > u64::from(u32::MAX) + 1
+                        || block == 0
+                        || block + length > self.blocks
+                    {
+                        return Err(Error::CorruptMetadata);
+                    }
+                    previous_end = first + length;
+                    if !unwritten && (first..previous_end).contains(&u64::from(logical)) {
+                        found = Some(block + u64::from(logical) - first);
+                    }
+                }
+            }
+            if depth == 0 || found.is_none() {
+                return Ok(found);
+            }
+            child = found;
+            depth -= 1;
+        }
+    }
+
+    fn directory_limit(
+        &self,
+        inode: &Inode,
+        logical: u32,
+        data: &[u8; BLOCK],
+    ) -> Result<usize, Error> {
+        if logical == 0 && inode.flags & 0x1000 != 0 {
+            // One-level HTree root contains dot entries and a leaf index.
+            let limit = usize::from(u16le(data, 32));
+            let count = usize::from(u16le(data, 34));
+            let tail = 32 + limit * 8;
+            if u16le(data, 4) != 12
+                || usize::from(u16le(data, 16)) != BLOCK - 12
+                || u32le(data, 24) != 0
+                || data[29] != 8
+                || data[31] != 0
+                || limit != (BLOCK - 32 - if self.metadata_csum { 8 } else { 0 }) / 8
+                || count == 0
+                || count > limit
+            {
+                return Err(Error::CorruptMetadata);
+            }
+            if self.metadata_csum {
+                let prefix = crc32c(self.inode_seed(inode), &data[..32 + count * 8]);
+                let reserved = crc32c(prefix, &data[tail..tail + 4]);
+                if crc32c(reserved, &[0; 4]) != u32le(data, tail + 4) {
                     return Err(Error::Checksum);
                 }
-                4084
-            } else {
-                4096
-            };
+            }
+            if data[30] != 0 {
+                return Err(Error::UnsupportedLayout);
+            }
+            let leaves = inode.metadata.size / BLOCK as u64 - 1;
+            let mut seen = 0u64;
+            for entry in 0..count {
+                let block = u64::from(u32le(data, 36 + entry * 8) & 0x0fff_ffff);
+                if block == 0 || block > leaves || seen & (1 << (block - 1)) != 0 {
+                    return Err(Error::CorruptMetadata);
+                }
+                seen |= 1 << (block - 1);
+            }
+            if count as u64 != leaves {
+                return Err(Error::CorruptMetadata);
+            }
+            return Ok(BLOCK);
+        }
+        if !self.metadata_csum {
+            return Ok(BLOCK);
+        }
+        let tail = &data[BLOCK - 12..];
+        if u32le(tail, 0) != 0 || u16le(tail, 4) != 12 || tail[6] != 0 || tail[7] != 0xde {
+            return Err(Error::CorruptMetadata);
+        }
+        if crc32c(self.inode_seed(inode), &data[..BLOCK - 12]) != u32le(tail, 8) {
+            return Err(Error::Checksum);
+        }
+        Ok(BLOCK - 12)
+    }
+
+    fn walk_directory(
+        &mut self,
+        inode: &Inode,
+        mut offset: u64,
+        mut visit: impl FnMut(DirEntry<'_>) -> bool,
+    ) -> Result<u64, Error> {
+        if !inode.metadata.is_directory() {
+            return Err(Error::NotDirectory);
+        }
+        let size = inode.metadata.size;
+        if size == 0 || !size.is_multiple_of(BLOCK as u64) || size > BLOCK as u64 * 64 {
+            return Err(Error::UnsupportedLayout);
+        }
+        if offset > size {
+            return Err(Error::InvalidPath);
+        }
+        let mut data = [0; BLOCK];
+        for logical in (offset / BLOCK as u64) as u32..(size / BLOCK as u64) as u32 {
+            let physical = self
+                .physical_block(inode, logical)?
+                .ok_or(Error::CorruptMetadata)?;
+            self.read(physical * BLOCK as u64, &mut data)?;
+            let limit = self.directory_limit(inode, logical, &data)?;
+            let start = u64::from(logical) * BLOCK as u64;
             let mut cursor = 0;
-            let mut matched = None;
             while cursor < limit {
                 if limit - cursor < 8 {
                     return Err(Error::CorruptMetadata);
@@ -324,6 +496,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                 let number = u32le(&data, cursor);
                 let record = usize::from(u16le(&data, cursor + 4));
                 let length = usize::from(data[cursor + 6]);
+                let kind = data[cursor + 7];
                 if record < 8
                     || !record.is_multiple_of(4)
                     || record > limit - cursor
@@ -332,49 +505,184 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                 {
                     return Err(Error::CorruptMetadata);
                 }
-                if number != 0 && &data[cursor + 8..cursor + 8 + length] == name {
-                    matched = Some(number);
+                let next = if cursor + record < limit {
+                    start + (cursor + record) as u64
+                } else {
+                    start + BLOCK as u64
+                };
+                if number != 0 {
+                    let name = &data[cursor + 8..cursor + 8 + length];
+                    if name.is_empty() || name.contains(&0) || name.contains(&b'/') || kind > 7 {
+                        return Err(Error::CorruptMetadata);
+                    }
+                    if start + cursor as u64 >= offset
+                        && !visit(DirEntry {
+                            inode: number,
+                            kind,
+                            name,
+                            next,
+                        })
+                    {
+                        return Ok(start + cursor as u64);
+                    }
                 }
                 cursor += record;
             }
-            if let Some(number) = matched {
-                return Ok(number);
-            }
+            offset = start + BLOCK as u64;
         }
-        Err(Error::NotFound)
+        Ok(size)
+    }
+
+    fn find(&mut self, directory: &Inode, name: &[u8]) -> Result<u32, Error> {
+        let mut found = None;
+        // Continue checking the full block(s) through a matching entry.
+        self.walk_directory(directory, 0, |entry| {
+            if entry.name == name {
+                found = Some(entry.inode);
+            }
+            true
+        })?;
+        found.ok_or(Error::NotFound)
+    }
+
+    pub fn resolve(&mut self, base: u32, path: &str, follow: bool) -> Result<Metadata, Error> {
+        if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+            return Err(Error::InvalidPath);
+        }
+        let mut pending = [0; 4096];
+        let mut length = path.len();
+        pending[..length].copy_from_slice(path.as_bytes());
+        let mut directory = if path.starts_with('/') { ROOT } else { base };
+        let mut cursor = 0;
+        let mut links = 0;
+        let mut target = [0; 4096];
+        loop {
+            let mut end = cursor;
+            while end < length && pending[end] != b'/' {
+                end += 1;
+            }
+            if end == cursor {
+                if cursor == length {
+                    let metadata = self.metadata(directory)?;
+                    return metadata
+                        .is_directory()
+                        .then_some(metadata)
+                        .ok_or(Error::NotDirectory);
+                }
+                cursor += 1;
+                continue;
+            }
+            let name = &pending[cursor..end];
+            if name.len() > 255 {
+                return Err(Error::InvalidPath);
+            }
+            let parent = self.inode(directory)?;
+            let number = self.find(&parent, name)?;
+            let node = self.inode(number)?;
+            if node.metadata.is_symlink() && (follow || end < length) {
+                links += 1;
+                if links > 40 {
+                    return Err(Error::SymlinkLoop);
+                }
+                let size = usize::try_from(node.metadata.size).map_err(|_| Error::InvalidPath)?;
+                if size == 0 || size > target.len() - (length - end) {
+                    return Err(Error::InvalidPath);
+                }
+                if node.flags & 0x80000 == 0 && size <= node.data.len() {
+                    target[..size].copy_from_slice(&node.data[..size]);
+                } else {
+                    self.read_data(&node, 0, &mut target[..size])?;
+                }
+                if target[..size].contains(&0) {
+                    return Err(Error::InvalidPath);
+                }
+                pending.copy_within(end..length, size);
+                pending[..size].copy_from_slice(&target[..size]);
+                length = size + length - end;
+                cursor = 0;
+                if pending[0] == b'/' {
+                    directory = ROOT;
+                }
+                continue;
+            }
+            if end == length {
+                return Ok(node.metadata);
+            }
+            directory = number;
+            cursor = end + 1;
+        }
+    }
+
+    pub fn metadata(&mut self, inode: u32) -> Result<Metadata, Error> {
+        Ok(self.inode(inode)?.metadata)
+    }
+
+    #[allow(dead_code)] // Consumed by VFS callers and host tests.
+    pub fn read_directory(
+        &mut self,
+        inode: u32,
+        offset: u64,
+        visit: impl FnMut(DirEntry<'_>) -> bool,
+    ) -> Result<u64, Error> {
+        let directory = self.inode(inode)?;
+        self.walk_directory(&directory, offset, visit)
+    }
+
+    #[allow(dead_code)] // Consumed by VFS callers and host tests.
+    pub fn read_file_at(
+        &mut self,
+        inode: u32,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        let node = self.inode(inode)?;
+        if !node.metadata.is_file() {
+            return Err(Error::NotRegularFile);
+        }
+        self.read_data(&node, offset, output)
+    }
+
+    fn read_data(&mut self, inode: &Inode, offset: u64, output: &mut [u8]) -> Result<usize, Error> {
+        let count = inode
+            .metadata
+            .size
+            .saturating_sub(offset)
+            .min(output.len() as u64) as usize;
+        let mut done = 0;
+        while done < count {
+            let position = offset + done as u64;
+            let block =
+                u32::try_from(position / BLOCK as u64).map_err(|_| Error::UnsupportedLayout)?;
+            let within = (position % BLOCK as u64) as usize;
+            let span = (BLOCK - within).min(count - done);
+            let part = &mut output[done..done + span];
+            if let Some(physical) = self.physical_block(inode, block)? {
+                self.read(physical * BLOCK as u64 + within as u64, part)?;
+            } else {
+                part.fill(0);
+            }
+            done += span;
+        }
+        Ok(count)
     }
 
     pub fn read_file(&mut self, path: &str, output: &mut [u8]) -> Result<(u32, usize), Error> {
-        if !path.starts_with('/') || path.ends_with('/') || path.len() > 4096 {
+        if !path.starts_with('/')
+            || path.ends_with('/')
+            || path[1..]
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
             return Err(Error::InvalidPath);
         }
-        let mut inode = self.inode(2)?;
-        for component in path[1..].split('/') {
-            if component.is_empty()
-                || component == "."
-                || component == ".."
-                || component.len() > 255
-                || component.contains('\0')
-            {
-                return Err(Error::InvalidPath);
-            }
-            let number = self.find(&inode, component.as_bytes())?;
-            inode = self.inode(number)?;
-        }
-        if inode.mode & 0xf000 != 0x8000 {
+        let metadata = self.resolve(ROOT, path, true)?;
+        if !metadata.is_file() {
             return Err(Error::NotRegularFile);
         }
-        if inode.size > output.len() as u64 {
+        if metadata.size > output.len() as u64 {
             return Err(Error::BufferTooSmall);
         }
-        let size = inode.size as usize;
-        let mut data = [0; 4096];
-        for (logical, chunk) in output[..size].chunks_mut(4096).enumerate() {
-            let logical = u32::try_from(logical).map_err(|_| Error::UnsupportedLayout)?;
-            let physical = self.physical_block(&inode, logical)?;
-            self.read(physical * 4096, &mut data)?;
-            chunk.copy_from_slice(&data[..chunk.len()]);
-        }
-        Ok((inode.number, size))
+        let count = self.read_file_at(metadata.inode, 0, output)?;
+        Ok((metadata.inode, count))
     }
 }

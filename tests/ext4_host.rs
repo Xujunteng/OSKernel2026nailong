@@ -126,3 +126,76 @@ fn rejects_bad_directory_and_extent_bounds() {
         );
     }
 }
+
+#[test]
+fn range_reads_across_a_block_and_reports_eof() {
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let file = fs.resolve(ext4::ROOT, "file", true).unwrap();
+    assert!(file.is_file());
+    assert_eq!(file.size, 5000);
+    let mut out = [0; 32];
+    assert_eq!(fs.read_file_at(file.inode, 4090, &mut out), Ok(32));
+    for (i, byte) in out.iter().enumerate() {
+        assert_eq!(*byte, ((4090 + i) % 251) as u8);
+    }
+    assert_eq!(fs.read_file_at(file.inode, 4999, &mut out), Ok(1));
+    assert_eq!(fs.read_file_at(file.inode, u64::MAX, &mut out), Ok(0));
+}
+
+#[test]
+fn external_extent_node_and_sparse_file() {
+    let mut image = sample();
+    let root = &mut image.0[8192 + 2 * 256 + 0x28..][..60];
+    put16(root, 6, 1);
+    put32(root, 16, 6);
+    put32(root, 20, 0);
+    let leaf = &mut image.0[6 * 4096..][..4096];
+    put16(leaf, 0, 0xf30a);
+    put16(leaf, 2, 1);
+    put16(leaf, 4, 340);
+    put32(leaf, 12, 1);
+    put16(leaf, 16, 1);
+    put32(leaf, 20, 5);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut out = [0xff; 32];
+    assert_eq!(fs.read_file_at(3, 4090, &mut out), Ok(32));
+    assert_eq!(&out[..6], &[0; 6]);
+    assert_eq!(out[6], (4096 % 251) as u8);
+}
+
+#[test]
+fn directory_cursor_and_fast_symlink() {
+    let mut image = sample();
+    let dir = &mut image.0[3 * 4096..][..4096];
+    put16(dir, 4, 12);
+    put32(dir, 12, 4);
+    put16(dir, 16, 4084);
+    dir[18..24].copy_from_slice(b"\x04\x07link");
+    let link = &mut image.0[8192 + 3 * 256..][..256];
+    put16(link, 0, 0xa1ff);
+    put32(link, 4, 4);
+    link[0x28..0x2c].copy_from_slice(b"file");
+    let mut fs = Ext4::open(&mut image).unwrap();
+    assert!(fs.resolve(2, "link", false).unwrap().is_symlink());
+    assert_eq!(fs.resolve(2, "link", true).unwrap().inode, 3);
+    assert_eq!(fs.resolve(2, "link/", true), Err(Error::NotDirectory));
+    let mut names = vec![];
+    let cursor = fs
+        .read_directory(2, 0, |entry| {
+            if entry.name == b"link" {
+                return false;
+            }
+            names.push((entry.name.to_vec(), entry.next, entry.kind, entry.inode));
+            true
+        })
+        .unwrap();
+    assert_eq!(names, vec![(b"file".to_vec(), 12, 1, 3)]);
+    assert_eq!(
+        fs.read_directory(2, cursor, |entry| {
+            assert_eq!(entry.name, b"link");
+            true
+        }),
+        Ok(4096)
+    );
+}
