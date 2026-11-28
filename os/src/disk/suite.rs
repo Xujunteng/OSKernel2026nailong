@@ -13,7 +13,6 @@ pub(crate) struct Case {
     pub(crate) args: &'static [&'static str],
     pub(crate) cwd: &'static str,
     pub(crate) workspace: Option<&'static str>,
-    #[cfg(target_arch = "riscv64")]
     pub(crate) user_timeout_ms: usize,
 }
 
@@ -90,7 +89,6 @@ pub(crate) enum Outcome {
     Exit(i32),
     Load(&'static str),
     Fault,
-    #[cfg(target_arch = "riscv64")]
     Timeout,
 }
 
@@ -100,7 +98,6 @@ impl Display for Outcome {
             Self::Exit(code) => write!(f, "exit {code}"),
             Self::Load(error) => write!(f, "load {error}"),
             Self::Fault => f.write_str("fault"),
-            #[cfg(target_arch = "riscv64")]
             Self::Timeout => f.write_str("timeout"),
         }
     }

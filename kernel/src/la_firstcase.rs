@@ -137,10 +137,12 @@ pub fn run() -> ! {
             descriptors: files,
             disk: &mut fs,
             elf_buffer: buffer,
+            user_timeout_ms: case.user_timeout_ms,
         };
         match supervisor.run_child(size, case.path, case.args, &mut suite_files) {
             Ok(la_user_cpu::Stop::Exit(code)) => Outcome::Exit(code),
             Ok(la_user_cpu::Stop::Fault) => Outcome::Fault,
+            Ok(la_user_cpu::Stop::Timeout) => Outcome::Timeout,
             Err(reason) => Outcome::Load(reason),
         }
     }))

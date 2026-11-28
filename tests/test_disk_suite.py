@@ -26,6 +26,8 @@ class DiskSuiteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid RV user timeout"):
             manifest([("basic-musl", case)])
         del case["rv_user_timeout_ms"]
+        case["user_timeout_ms"] = 50_000
+        self.assertIn("user_timeout_ms: 50000", manifest([("basic-musl", case)]))
         case["path"] = "/musl/../write"
         with self.assertRaises(ValueError):
             manifest([("basic-musl", case)])

@@ -22,6 +22,7 @@ pub(crate) struct SuiteFiles<'a, 'disk> {
     pub disk: &'a mut crate::ext4::Ext4<'disk, crate::la_disk::Disk>,
     // First used by the supervisor and then reused by exec while PLV3 is stopped.
     pub elf_buffer: &'a mut [u8],
+    pub user_timeout_ms: usize,
 }
 
 #[repr(align(16384))]
@@ -55,6 +56,8 @@ pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
 pub enum Stop {
     Exit(i32),
     Fault,
+    #[cfg(feature = "la-suite")]
+    Timeout,
 }
 
 /// The PID 1 kernel supervisor runs one child to completion before starting

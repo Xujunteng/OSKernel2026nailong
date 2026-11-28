@@ -161,18 +161,25 @@ impl Tasks {
             .min()
     }
 
-    fn next_runnable(&mut self) -> Option<usize> {
+    fn wake_due(&mut self, now: u64) {
+        for task in &mut self.slots {
+            if matches!(task.state, State::Sleeping(end) if end <= now) {
+                task.state = State::Ready;
+            }
+        }
+    }
+
+    fn next_runnable(&mut self, case_limit: u64) -> Option<usize> {
         loop {
             let now = constant_clock::ticks();
-            for task in &mut self.slots {
-                if matches!(task.state, State::Sleeping(deadline) if deadline <= now) {
-                    task.state = State::Ready;
-                }
+            if now >= case_limit {
+                return None;
             }
+            self.wake_due(now);
             if let Some(next) = self.next_ready() {
                 return Some(next);
             }
-            timer::idle_until(self.next_deadline()?);
+            timer::idle_until(self.next_deadline()?.min(case_limit));
         }
     }
 
@@ -307,26 +314,32 @@ pub(super) fn run(
     if fs.descriptors.select_process(root.pid).is_err() {
         return Stop::Fault;
     }
+    let Some(hz) = constant_clock::frequency() else {
+        fs.descriptors.exit_process(root.pid);
+        return Stop::Fault;
+    };
+    let budget = (u128::from(hz) * fs.user_timeout_ms as u128).div_ceil(1000);
+    let case_limit = constant_clock::ticks().saturating_add(budget.min(u64::MAX.into()) as u64);
     let mut tasks = Tasks::new(root, context);
     let mut root_stop = None;
     let mut missing = crate::suite::MissingSyscalls::default();
     let mut forked = 0;
     let mut reaped = 0;
     loop {
-        // Arm a one-shot before entering PLV3 when another task is asleep.
-        // Recheck the absolute deadline after every syscall as well: a peer
-        // making rapid syscalls can return before every timer interrupt.
-        let interval = if let Some(deadline) = tasks.next_deadline() {
-            let left = deadline.saturating_sub(constant_clock::ticks());
-            if left == 0 {
-                let next = tasks.next_runnable().expect("expired sleeper is runnable");
-                tasks.switch(next, space, fs.descriptors);
-                continue;
-            }
-            Some(left as usize)
-        } else {
-            None
-        };
+        // A busy peer can run until a sleeper is due, but no user process
+        // or idle wait is allowed to outlive this case's hardware deadline.
+        let now = constant_clock::ticks();
+        if now >= case_limit {
+            break;
+        }
+        let deadline = tasks.next_deadline().unwrap_or(case_limit).min(case_limit);
+        if deadline <= now {
+            tasks.wake_due(now);
+            let next = tasks.next_ready().expect("expired sleeper is runnable");
+            tasks.switch(next, space, fs.descriptors);
+            continue;
+        }
+        let interval = Some((deadline - now) as usize);
         let task = &mut tasks.slots[tasks.active];
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
         let event = unsafe { trap::resume_for(space, &mut task.context, interval) };
@@ -365,9 +378,7 @@ pub(super) fn run(
             match id {
                 101 => {
                     let now = constant_clock::ticks();
-                    let deadline = constant_clock::frequency().ok_or(-5isize).and_then(|hz| {
-                        crate::linux_sleep::deadline(args[0], now, hz, UserMemory::load)
-                    });
+                    let deadline = crate::linux_sleep::deadline(args[0], now, hz, UserMemory::load);
                     match deadline {
                         Ok(end) => {
                             // No signal delivery in this runner; rem is untouched
@@ -434,9 +445,24 @@ pub(super) fn run(
                 }
             }
         }
-        match tasks.next_runnable() {
+        match tasks.next_runnable(case_limit) {
             Some(next) => tasks.switch(next, space, fs.descriptors),
             None => break,
+        }
+    }
+    // Includes sleeping orphans and live siblings of a timed-out process.
+    // Release every remaining descriptor and mapping before the next case
+    // can reuse this batch's shared RAM workspace.
+    let reached_limit = constant_clock::ticks() >= case_limit;
+    for task in &tasks.slots {
+        if matches!(
+            task.state,
+            State::Ready | State::Waiting | State::Sleeping(_)
+        ) {
+            fs.descriptors.exit_process(task.id.pid);
+            if reached_limit {
+                root_stop = Some(Stop::Timeout);
+            }
         }
     }
     suite_vm::finish(space, fs.descriptors);
@@ -444,5 +470,5 @@ pub(super) fn run(
     if forked > 0 {
         crate::println!("[c-suite] forks={} waits_reaped={}", forked, reaped);
     }
-    root_stop.expect("no runnable disk process before root exit")
+    root_stop.unwrap_or(Stop::Fault) // no runnable task before root exit
 }
