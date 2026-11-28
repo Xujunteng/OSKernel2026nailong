@@ -73,7 +73,7 @@ extern "C" fn _start() -> ! {
         finish(24);
     }
     let zero = zero as usize;
-    let mut zeros = [0xaa; 16];
+    let mut zeros = [0xaau8; 16];
     expect(
         syscall(63, [zero, zeros.as_mut_ptr() as usize, zeros.len(), 0, 0]),
         16,
