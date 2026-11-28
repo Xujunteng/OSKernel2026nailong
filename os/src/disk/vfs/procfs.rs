@@ -12,7 +12,7 @@ const MEMINFO: u32 = ROOT - 1;
 // suite boot, so an old fd cannot start referring to a later occupant of a slot.
 const STRIDE: u32 = 3;
 pub(super) const FIRST: u32 = if SLOTS == 0 {
-    ROOT // A kernel without a task provider reserves only /proc and mounts.
+    MEMINFO // The fixed proc entries also exist without per-process directories.
 } else {
     MEMINFO - STRIDE * PROC_PID_MAX as u32
 };
