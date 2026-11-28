@@ -165,7 +165,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < rtc::RTC0
+        fs.inode_limit() < rtc::NULL
     }
 
     pub(crate) fn start_case(&mut self, cwd: u32, workspace: Option<&'static str>) {
@@ -681,7 +681,7 @@ impl FileState {
     }
 
     fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
-        if matches!(inode, rtc::DEV | rtc::RTC0) {
+        if matches!(inode, rtc::DEV | rtc::RTC0 | rtc::NULL) {
             Ok(rtc::metadata(inode))
         } else if procfs::is_proc(inode) {
             self.proc.metadata(inode)
@@ -708,8 +708,11 @@ impl FileState {
         if parent == ext4::ROOT && name == b"proc" {
             return self.metadata(fs, procfs::ROOT);
         }
-        if let Some((inode, _, child)) = self.rtc.and_then(|rtc| rtc.entry(parent))
-            && name == child
+        let devices = self.device_entries(parent);
+        if let Some((inode, _, _)) = devices
+            .into_iter()
+            .flatten()
+            .find(|(_, _, child)| name == *child)
         {
             return Ok(rtc::metadata(inode));
         }
@@ -743,6 +746,10 @@ impl FileState {
             }
         }
         fs.child(parent, name).map_err(errno)
+    }
+
+    fn device_entries(&self, parent: u32) -> [Option<rtc::DeviceEntry>; 2] {
+        self.rtc.map_or([None; 2], |rtc| rtc.entries(parent))
     }
 
     fn resolve<R: ReadAt>(
@@ -1019,13 +1026,13 @@ impl FileState {
         if file.is_directory() && flags & (3 | O_TRUNC) != 0 {
             return Err(EISDIR);
         }
-        if file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
+        if file.inode != rtc::NULL && file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
             return Err(EROFS);
         }
-        if !file.is_file() && !file.is_directory() && file.inode != rtc::RTC0 {
+        if !file.is_file() && !file.is_directory() && rtc::device_number(file.inode).is_none() {
             return Err(EINVAL);
         }
-        if flags & O_TRUNC != 0 {
+        if flags & O_TRUNC != 0 && file.inode != rtc::NULL {
             self.ram.truncate(file.inode, 0)?;
         }
         self.install(
@@ -1134,6 +1141,9 @@ impl FileState {
         if inode == rtc::RTC0 {
             return Err(ESPIPE);
         }
+        if inode == rtc::NULL && whence <= 2 {
+            return Ok(0);
+        }
         let meta = self.metadata(fs, inode)?;
         if meta.is_directory() && !(whence == 0 && delta == 0) && !(whence == 1 && delta == 0) {
             return Err(EINVAL);
@@ -1171,6 +1181,14 @@ impl FileState {
             Some(value) => value as u64,
             None => file.offset,
         };
+        if matches!(file.object, Object::Node(rtc::NULL)) {
+            let count = if write { len.min(0x7fff_f000) } else { 0 };
+            return if count == 0 || U::check(ptr, count, false) {
+                Ok(count)
+            } else {
+                Err(EFAULT.into())
+            };
+        }
         let mut buffer = [0; IO_BYTES];
         let large = len > PIPE_BUF;
         let len = len.min(buffer.len());
@@ -1319,7 +1337,7 @@ impl FileState {
         // Disk nodes are immutable and RAM writes already reach the volatile
         // backing pages before returning. Neither has pending storage I/O.
         match self.open_file(fd)?.1.object {
-            Object::Node(inode) if inode != rtc::RTC0 => Ok(0),
+            Object::Node(inode) if rtc::device_number(inode).is_none() => Ok(0),
             _ => Err(EINVAL),
         }
     }
@@ -1360,9 +1378,9 @@ impl FileState {
         let mut next = file.offset;
         // Disk entries precede the root's mount point and then RAM entries.
         // The mount-point cookie is beyond the maximum EXT4 directory size.
-        const MOUNT_COOKIE: u64 = RAM_COOKIE - 2;
-        const DEVICE_COOKIE: u64 = RAM_COOKIE - 1;
-        let device_entry = self.rtc.and_then(|rtc| rtc.entry(inode));
+        const MOUNT_COOKIE: u64 = RAM_COOKIE - 3;
+        const DEVICE_COOKIE: u64 = RAM_COOKIE - 2;
+        let devices = self.device_entries(inode);
         if procfs::is_proc(inode) {
             next = self
                 .proc
@@ -1385,7 +1403,10 @@ impl FileState {
             next = fs
                 .read_directory(inode, next, |entry| {
                     if (inode == ext4::ROOT && entry.name == b"proc")
-                        || device_entry.is_some_and(|(_, _, name)| entry.name == name)
+                        || devices
+                            .iter()
+                            .flatten()
+                            .any(|(_, _, name)| entry.name == *name)
                     {
                         return true; // The mount point shadows any lower entry.
                     }
@@ -1402,10 +1423,12 @@ impl FileState {
         {
             next = DEVICE_COOKIE;
         }
-        if next == DEVICE_COOKIE
-            && device_entry.is_none_or(|(child, kind, name)| emit(child, kind, name, RAM_COOKIE))
-        {
-            next = RAM_COOKIE;
+        while (DEVICE_COOKIE..RAM_COOKIE).contains(&next) {
+            let slot = (next - DEVICE_COOKIE) as usize;
+            if devices[slot].is_some_and(|(child, kind, name)| !emit(child, kind, name, next + 1)) {
+                break;
+            }
+            next += 1;
         }
         if !procfs::is_proc(inode) && next >= RAM_COOKIE {
             for (index, child, kind, name) in self.ram.children(inode, (next - RAM_COOKIE) as usize)
@@ -1498,6 +1521,7 @@ impl FileState {
         // the RAM overlay. Existing lower files and the device/proc views are
         // read-only, matching open and parent_and_name.
         if mode & W_OK != 0
+            && node.inode != rtc::NULL
             && node.inode < FIRST_INODE
             && (!node.is_directory() || procfs::is_proc(node.inode) || node.inode == rtc::DEV)
         {
@@ -1559,9 +1583,9 @@ fn read_iovec<U: User>(address: usize) -> Result<(usize, usize)> {
 
 fn write_stat<U: User>(ptr: usize, meta: Metadata) -> Result<usize> {
     let mut bytes = [0; 128];
-    // Linux asm-generic 64-bit struct stat (minor zero for rtc0).
-    if meta.inode == rtc::RTC0 {
-        bytes[32..40].copy_from_slice(&(u64::from(rtc::MAJOR) << 8).to_le_bytes());
+    // The registered device numbers fit the low Linux major and minor fields.
+    if let Some((major, minor)) = rtc::device_number(meta.inode) {
+        bytes[32..40].copy_from_slice(&((u64::from(major) << 8) | u64::from(minor)).to_le_bytes());
     }
     for (offset, value) in [
         (8, meta.inode as u64),
@@ -1592,8 +1616,9 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata) -> Result<usize> {
 fn write_statx<U: User>(ptr: usize, meta: Metadata) -> Result<usize> {
     let mut bytes = [0; 256];
     // Linux statx writes the device major and minor as separate u32s.
-    if meta.inode == rtc::RTC0 {
-        bytes[128..132].copy_from_slice(&rtc::MAJOR.to_le_bytes());
+    if let Some((major, minor)) = rtc::device_number(meta.inode) {
+        bytes[128..132].copy_from_slice(&major.to_le_bytes());
+        bytes[132..136].copy_from_slice(&minor.to_le_bytes());
     }
     for (offset, value) in [
         (0, 0x07ffu32),

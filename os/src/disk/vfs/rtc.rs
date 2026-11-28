@@ -5,6 +5,7 @@ use super::{Ext4, ReadAt, errno};
 
 pub(super) const DEV: u32 = procfs::FIRST - 1;
 pub(super) const RTC0: u32 = DEV - 1;
+pub(super) const NULL: u32 = RTC0 - 1;
 pub(super) const MAJOR: u32 = 254; // Local character-device assignment, minor 0.
 const RTC_RD_TIME: u32 = 0x8024_7009; // _IOR('p', 9, struct rtc_time)
 const ENOTTY: isize = -25;
@@ -15,16 +16,26 @@ pub(super) struct Rtc {
     read_time: fn() -> Option<[u8; 36]>,
 }
 
+pub(super) type DeviceEntry = (u32, u8, &'static [u8]);
+
 impl Rtc {
-    /// Overlay one device in an existing /dev, or supply the missing directory.
-    pub(super) fn entry(self, parent: u32) -> Option<(u32, u8, &'static [u8])> {
+    // Overlay character devices in an existing /dev or supply the directory.
+    pub(super) fn entries(self, parent: u32) -> [Option<DeviceEntry>; 2] {
         if parent == self.directory {
-            Some((RTC0, 2, b"rtc0"))
+            [Some((RTC0, 2, b"rtc0")), Some((NULL, 2, b"null"))]
         } else if parent == ext4::ROOT && self.directory == DEV {
-            Some((DEV, 4, b"dev"))
+            [Some((DEV, 4, b"dev")), None]
         } else {
-            None
+            [None; 2]
         }
+    }
+}
+
+pub(super) fn device_number(inode: u32) -> Option<(u32, u32)> {
+    match inode {
+        RTC0 => Some((MAJOR, 0)),
+        NULL => Some((1, 3)),
+        _ => None,
     }
 }
 
@@ -67,7 +78,11 @@ pub(super) fn metadata(inode: u32) -> Metadata {
     let directory = inode == DEV;
     Metadata {
         inode,
-        mode: if directory { 0o40555 } else { 0o20444 },
+        mode: match inode {
+            DEV => 0o40555,
+            NULL => 0o20666,
+            _ => 0o20444,
+        },
         size: 0,
         uid: 0,
         gid: 0,
