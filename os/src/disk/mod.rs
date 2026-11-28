@@ -12,8 +12,8 @@ mod vfs;
 mod virtio_blk;
 #[cfg(feature = "disk-suite")]
 pub(crate) use rv_vfs::{
-    PinnedFilePage, close_on_exec, exit_files, file_syscall, fork_files, load_user_bytes,
-    read_exec, start_case,
+    PinnedFilePage, close_on_exec, discard_file_waiters, exit_files, file_syscall, fork_files,
+    load_user_bytes, read_exec, start_case,
 };
 
 use crate::sync::UPSafeCell;

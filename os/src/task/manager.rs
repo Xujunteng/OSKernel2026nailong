@@ -61,6 +61,14 @@ pub(super) fn sleep_task(deadline: usize, task: Arc<TaskControlBlock>) {
         .partition_point(|(other, _)| *other <= deadline);
     manager.sleeping.insert(index, (deadline, task));
 }
+/// Cancel the timer when an event wakes a timed waiter first.
+pub(super) fn cancel_sleep(task: &Arc<TaskControlBlock>) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    manager
+        .sleeping
+        .retain(|(_, sleeper)| !Arc::ptr_eq(task, sleeper));
+}
+
 ///Interface offered to pop the first task
 pub fn fetch_task() -> Option<Arc<TaskControlBlock>> {
     TASK_MANAGER.exclusive_access().fetch()

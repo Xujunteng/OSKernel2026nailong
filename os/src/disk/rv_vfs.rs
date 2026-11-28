@@ -6,7 +6,9 @@ use super::{
 };
 use crate::mm::{self, UserAccess, UserStringError};
 use crate::sync::UPSafeCell;
-use crate::task::current_user_token;
+use crate::task::{WaitQueue, current_user_token};
+use crate::timer;
+use lazy_static::lazy_static;
 static mut FILE_PAGES: FilePages = FilePages::new();
 // SAFETY: FILES exclusively owns the static page pool. Only this hart's boot
 // runner and synchronous syscalls operate on FILES, with the user task stopped.
@@ -38,11 +40,61 @@ fn with_files<T>(
     op(&mut files, &mut fs)
 }
 
+lazy_static! {
+    static ref PIPE_WAITERS: WaitQueue = WaitQueue::new();
+}
+
+fn notify_pipe_change(before: u64, after: u64) {
+    if before != after {
+        while PIPE_WAITERS.wake_one() {}
+    }
+}
+
+pub(crate) fn discard_file_waiters() {
+    PIPE_WAITERS.clear();
+}
+
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
-    FileState::handles(id).then(|| {
-        with_files(|files, fs| Ok(files.syscall::<UserMemory, _>(fs, id, args)))
-            .unwrap_or_else(|error| error)
-    })
+    FileState::handles(id).then(|| file_transfer(id, args).unwrap_or_else(|error| error))
+}
+
+fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
+    let [ptr, nfds, timeout, sigmask, ..] = args;
+    let deadline = if id == 73 {
+        let start = timer::get_time() as u128;
+        FileState::poll_timeout::<UserMemory>(timeout, sigmask)?.map(|duration| {
+            let ticks = (duration
+                .as_nanos()
+                .saturating_mul(timer::frequency() as u128))
+            .div_ceil(1_000_000_000);
+            start.saturating_add(ticks).min(usize::MAX as u128) as usize
+        })
+    } else {
+        None
+    };
+    loop {
+        let (result, before, after) = with_files(|files, fs| {
+            let before = files.pipe_generation();
+            let result = if id == 73 {
+                let expired = deadline.is_some_and(|end| timer::get_time() >= end);
+                files
+                    .poll_ready::<UserMemory>(ptr, nfds, expired)?
+                    .map(|count| count as isize)
+            } else {
+                files.syscall_may_block::<UserMemory, _>(fs, id, args)
+            };
+            Ok((result, before, files.pipe_generation()))
+        })?;
+        notify_pipe_change(before, after);
+        if let Some(value) = result {
+            return Ok(value);
+        }
+        // All VFS and disk borrows ended above. A checks and enqueues on the
+        // same hart with interrupts masked, then we rescan after waking.
+        PIPE_WAITERS.park_if_until(deadline, || {
+            FILES.exclusive_access().pipe_generation() == after
+        });
+    }
 }
 
 pub(crate) fn fork_files(parent: usize, child: usize) -> Result<(), isize> {
@@ -50,7 +102,12 @@ pub(crate) fn fork_files(parent: usize, child: usize) -> Result<(), isize> {
 }
 
 pub(crate) fn exit_files(pid: usize) {
-    FILES.exclusive_access().exit_process(pid);
+    let mut files = FILES.exclusive_access();
+    let before = files.pipe_generation();
+    files.exit_process(pid);
+    let after = files.pipe_generation();
+    drop(files);
+    notify_pipe_change(before, after);
 }
 
 pub(crate) fn read_exec(path: &str, output: &mut [u8]) -> Result<usize, isize> {
@@ -59,7 +116,12 @@ pub(crate) fn read_exec(path: &str, output: &mut [u8]) -> Result<usize, isize> {
 
 pub(crate) fn close_on_exec() {
     // read_exec selected this PID and the syscall has not scheduled another task.
-    FILES.exclusive_access().close_on_exec();
+    let mut files = FILES.exclusive_access();
+    let before = files.pipe_generation();
+    files.close_on_exec();
+    let after = files.pipe_generation();
+    drop(files);
+    notify_pipe_change(before, after);
 }
 
 pub(crate) fn load_user_bytes(address: usize, output: &mut [u8]) -> Result<(), isize> {

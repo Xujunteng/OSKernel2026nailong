@@ -144,6 +144,7 @@ fn run_case(case: &Case) -> Outcome {
             drop(state);
             // This profile owns the queue. Abandon any remaining children from
             // this case here, where none of their kernel stacks are executing.
+            disk::discard_file_waiters();
             super::manager::discard_case_tasks();
             for process in &remaining {
                 if !process.inner_exclusive_access().is_zombie() {

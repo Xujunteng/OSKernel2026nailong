@@ -16,18 +16,19 @@ CONFIG = {
 }
 
 
-def probe(arch, output):
+def probe(arch, output, *, name="c_vfs_probe", marker=b"C VFS probe verified bytes and offset"):
     target, interp, align, extra = CONFIG[arch]
     fixture = ROOT / "tests" / "fixtures"
     disk_root = output / "root"
     disk_root.mkdir(parents=True)
-    elf = disk_root / "c-vfs-probe"
+    path = "/" + name.replace("_", "-")
+    elf = disk_root / path[1:]
     flags = ["-pie", "-z", f"max-page-size={align}", "--hash-style=gnu",
              f"--dynamic-linker={interp}", f"-T{fixture / 'c_vfs_probe.ld'}", *extra]
     subprocess.run(["rustc", "--edition=2024", "--target", target, "-C", "panic=abort",
                     "-C", "opt-level=2", "-C", "relocation-model=pic",
                     *(f"-Clink-arg={flag}" for flag in flags),
-                    str(fixture / "c_vfs_probe.rs"), "-o", str(elf)], cwd=ROOT, check=True)
+                    str(fixture / f"{name}.rs"), "-o", str(elf)], cwd=ROOT, check=True)
     image = output / "probe.img"
     with image.open("wb") as stream:
         stream.truncate(16 * 1024 * 1024)
@@ -36,13 +37,13 @@ def probe(arch, output):
     with image.open("rb") as stream:
         media = {"path": str(image), "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
     binary = elf.read_bytes()
-    case = {"path": "/c-vfs-probe", "cwd": "/", "status": "not_run", "order": 1,
+    case = {"path": path, "cwd": "/", "status": "not_run", "order": 1,
             "argv": [], "bytes": len(binary), "sha256": hashlib.sha256(binary).hexdigest()}
     group = {"group": "basic", "libc": "musl", "cases": [case]}
     boot = run(arch, [(group, [case])], media, output / "boot", 30, None)
     passed = (boot["completed"] and boot["qemu_exit_code"] == 0 and case.get("elf_verified")
               and case["status"] == "exit_ok" and
-              b"C VFS probe verified bytes and offset" in Path(case["raw_output"]).read_bytes())
+              marker in Path(case["raw_output"]).read_bytes())
     return {"boot": boot, "case": case, "passed": bool(passed)}
 
 
@@ -53,13 +54,16 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     report = {"scope": "synthetic VFS probe", "source": source_identity(ROOT), "runs": {}}
-    for arch in CONFIG:
+    probes = [(arch, arch, {}) for arch in CONFIG]
+    probes.append(("rv-pipe", "rv", {"name": "c_rv_pipe_probe",
+                                     "marker": b"C RV pipe verified wake, timeout, and EOF"}))
+    for label, arch, options in probes:
         try:
-            result = probe(arch, output / arch)
+            result = probe(arch, output / label, **options)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             result = {"passed": False, "error": str(exc)}
-        report["runs"][arch] = result
-        print(f"{arch} {'PASS' if result['passed'] else 'FAIL'}: {output / arch}", flush=True)
+        report["runs"][label] = result
+        print(f"{label} {'PASS' if result['passed'] else 'FAIL'}: {output / label}", flush=True)
         json_write(output / "result.json", report)
     return 0 if all(result["passed"] for result in report["runs"].values()) else 1
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Filesystem and Linux fd operations shared by the suite runners.
 use super::ext4::{self, Ext4, Metadata, ReadAt};
-use core::cell::RefCell;
+use core::{cell::RefCell, time::Duration};
 #[path = "vfs/dir_index.rs"]
 mod dir_index;
 use dir_index::DirIndex;
@@ -300,19 +300,17 @@ impl FileState {
             || (id == 29 && cfg!(any(target_arch = "loongarch64", test)))
     }
 
-    #[cfg(any(target_arch = "riscv64", test))]
+    #[cfg(test)]
     pub(crate) fn syscall<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
         id: usize,
         args: [usize; 6],
     ) -> isize {
-        // The RV file adapter does not park callers on pipe readiness yet.
         self.syscall_may_block::<U, R>(fs, id, args)
             .unwrap_or(ENOSYS)
     }
 
-    #[cfg(any(target_arch = "loongarch64", test))]
     pub(crate) fn pipe_generation(&self) -> u64 {
         self.pipes.generation
     }
@@ -571,26 +569,52 @@ impl FileState {
         timeout: usize,
         sigmask: usize,
     ) -> Result<usize> {
+        let timeout = Self::poll_timeout::<U>(timeout, sigmask)?;
+        self.poll_ready::<U>(ptr, nfds, timeout.is_some_and(|limit| limit.is_zero()))?
+            .ok_or(ENOSYS)
+    }
+
+    /// Copy the relative timeout once before scheduling. Signal masks need
+    /// process-level signal support.
+    pub(crate) fn poll_timeout<U: User>(
+        timeout: usize,
+        sigmask: usize,
+    ) -> Result<Option<Duration>> {
         if sigmask != 0 {
             return Err(ENOSYS);
         }
+        if timeout == 0 {
+            return Ok(None);
+        }
+        let mut time = [0; 16];
+        U::load(timeout, &mut time)?;
+        let sec = i64::from_le_bytes(time[..8].try_into().unwrap());
+        let nano = i64::from_le_bytes(time[8..].try_into().unwrap());
+        if sec < 0 || !(0..1_000_000_000).contains(&nano) {
+            return Err(EINVAL);
+        }
+        Ok(Some(Duration::new(sec as u64, nano as u32)))
+    }
+
+    /// Snapshot readiness. None means the caller can release VFS state and
+    /// wait for an event. A zero timeout or an expired deadline returns zero.
+    pub(crate) fn poll_ready<U: User>(
+        &self,
+        ptr: usize,
+        nfds: usize,
+        expired: bool,
+    ) -> Result<Option<usize>> {
         if nfds > MAX_FDS {
             return Err(EINVAL);
         }
-        let immediate = if timeout != 0 {
-            let mut time = [0; 16];
-            U::load(timeout, &mut time)?;
-            let sec = i64::from_le_bytes(time[..8].try_into().unwrap());
-            let nano = i64::from_le_bytes(time[8..].try_into().unwrap());
-            if sec < 0 || !(0..1_000_000_000).contains(&nano) {
-                return Err(EINVAL);
-            }
-            sec == 0 && nano == 0
-        } else {
-            false
-        };
+        if nfds == 0 {
+            return Ok(expired.then_some(0));
+        }
         let mut frame = [0; MAX_FDS * 8];
         let frame = &mut frame[..nfds * 8];
+        if !U::check(ptr, frame.len(), true) {
+            return Err(EFAULT);
+        }
         U::load(ptr, frame)?;
         let mut count = 0;
         for item in frame.as_chunks_mut::<8>().0 {
@@ -616,12 +640,11 @@ impl FileState {
             count += usize::from(events != 0);
             item[6..8].copy_from_slice(&events.to_le_bytes());
         }
-        if count == 0 && !immediate {
-            // A scheduler must register the wait and release this file state.
-            return Err(ENOSYS);
+        if count == 0 && !expired {
+            return Ok(None);
         }
         U::store(ptr, frame)?;
-        Ok(count)
+        Ok(Some(count))
     }
 
     fn fcntl(&mut self, fd: usize, command: usize, arg: usize) -> Result<usize> {
