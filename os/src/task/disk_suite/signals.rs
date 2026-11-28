@@ -226,7 +226,8 @@ fn queue(inner: &mut TaskControlBlockInner, event: Event) -> Result<bool, isize>
     let blocked = inner.signals.blocked & bit(signo) != 0;
     let waited =
         matches!(inner.task_status, TaskStatus::WaitingForSignal(set) if set & bit(signo) != 0);
-    if action.handler == SIG_IGN || (action.ignored(signo) && !blocked && !waited) {
+    // A blocked thread-directed signal is still available to sigtimedwait.
+    if action.ignored(signo) && !blocked && !waited {
         return Ok(false);
     }
     // A thread-directed standard signal coalesces; real-time signals keep FIFO
@@ -247,6 +248,9 @@ pub(crate) fn queue_child(
     status: i32,
     times: CpuTimes,
 ) -> bool {
+    if inner.signals.action(SIGCHLD).handler == SIG_IGN {
+        return false;
+    }
     let hz = crate::timer::frequency() as u64;
     queue(
         inner,
