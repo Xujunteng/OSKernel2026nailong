@@ -3,7 +3,10 @@
 #![no_std]
 #![no_main]
 
-use core::arch::asm;
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 fn syscall(id: usize, [a, b, c, d, e]: [usize; 5]) -> isize {
     let result;
@@ -67,6 +70,53 @@ fn now_ms() -> i64 {
     let mut time = [0i64; 2];
     expect(syscall(169, [time.as_mut_ptr() as usize, 0, 0, 0, 0]), 0, 1);
     time[0] * 1_000 + time[1] / 1_000
+}
+
+static DELIVERED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn fp_signal_handler(_: usize) {
+    DELIVERED.store(true, Ordering::Relaxed);
+    // SAFETY: both FP temporaries and the user FP control CSR may be changed
+    // in the handler. The kernel must restore the interrupted context.
+    unsafe {
+        asm!("fmv.d.x f0, zero", "fmv.d.x f31, zero", "fscsr zero",
+             out("f0") _, out("f31") _, options(nostack));
+    }
+}
+
+fn check_signal_fp_state() {
+    let action = [fp_signal_handler as *const () as usize, 0, 0];
+    expect(syscall(134, [10, action.as_ptr() as usize, 0, 8, 0]), 0, 53);
+    let tid = syscall(178, [0; 5]);
+    let mut result = tid;
+    let mut first: u64;
+    let mut last: u64;
+    let mut fcsr: usize;
+    const FIRST: u64 = 0x3ff8_0000_0000_0000;
+    const LAST: u64 = 0xc005_0000_0000_0000;
+    // SAFETY: the ecall targets the installed handler on the current thread.
+    // All caller-visible register outputs are declared.
+    unsafe {
+        asm!(
+            "fmv.d.x f0, {first_value}", "fmv.d.x f31, {last_value}",
+            "fscsr {control}", "ecall",
+            "fmv.x.d {first}, f0", "fmv.x.d {last}, f31", "frcsr {fcsr}",
+            inlateout("a0") result, in("a1") 10usize, in("a7") 130usize,
+            first_value = in(reg) FIRST, last_value = in(reg) LAST, control = in(reg) 0x51usize,
+            first = lateout(reg) first, last = lateout(reg) last, fcsr = lateout(reg) fcsr,
+            out("f0") _, out("f31") _, options(nostack),
+        );
+    }
+    expect(result, 0, 54);
+    if !DELIVERED.load(Ordering::Relaxed) || (first, last, fcsr) != (FIRST, LAST, 0x51) {
+        finish(55);
+    }
+    let marker = b"C RV rt_sigreturn restored f0, f31 and fcsr\n";
+    expect(
+        syscall(64, [1, marker.as_ptr() as usize, marker.len(), 0, 0]),
+        marker.len() as isize,
+        56,
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -172,6 +222,7 @@ extern "C" fn _start() -> ! {
     if pending & sigpipe_mask == 0 {
         finish(52);
     }
+    check_signal_fp_state();
     let marker = b"C RV pipe verified wake, timeout, and EOF\n";
     expect(
         syscall(64, [1, marker.as_ptr() as usize, marker.len(), 0, 0]),
