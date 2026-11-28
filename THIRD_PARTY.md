@@ -68,3 +68,5 @@ C 的 LA 独立读盘探针以 GPL-3.0-only 提供。沿用本队 RV 探针的�
 ## C 的历史盘挂载续作
 
 新增的只读 FAT32 读取器和 MBR 分区检查为团队独立实现，遵循 Microsoft FAT 盘面规范。盘内探针、分区副本生成器及挂载生命周期管理采用 GPL-3.0-only。宿主使用现有的 dosfstools 和 util-linux 生成、核对镜像。历史原盘、FAT 分区、镜像副本与串口日志均为本地输入或产物。 [Microsoft FAT 盘面规范](https://www.pcjs.org/documents/papers/microsoft/MS_FAT_OVERVIEW_103-2000-12-06.pdf)
+
+C 第三轮在既有 GPL-3.0-only 块驱动增加 VirtIO 1.2 节 5.2 的 OUT/FLUSH 请求和缓存失效。FAT32 写入继续使用第二轮的盘面格式与分区解析，新增代码按 GPL-3.0-only 提供。原盘及公开判分器固定为第二轮版本，运行器只从原盘调用脚本。 [OASIS VirtIO 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
