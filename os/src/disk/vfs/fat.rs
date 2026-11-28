@@ -6,10 +6,10 @@ use super::{EINVAL, EIO, ENOENT, Metadata, ReadAt, Result, ext4::Partition, rtc}
 const SECTOR: u64 = 512;
 const ENTRY: usize = 32;
 const SLOTS: usize = 256;
-pub(super) const FIRST: u32 = rtc::RTC0 - SLOTS as u32;
+pub(super) const FIRST: u32 = rtc::NULL - SLOTS as u32;
 
 pub(super) fn contains(inode: u32) -> bool {
-    (FIRST..rtc::RTC0).contains(&inode)
+    (FIRST..rtc::NULL).contains(&inode)
 }
 
 fn le16(bytes: &[u8], offset: usize) -> u16 {
