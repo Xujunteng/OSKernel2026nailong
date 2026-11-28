@@ -90,14 +90,19 @@ def stand_alone(group, case, explicit, builtin_redirections=False):
     return True
 
 
-def installed_busybox_argv(case, prepare_tmp=False):
-    # The contest disk supplies the multi-call ELF without a Unix /bin tree.
-    # Let that ELF install its own applet table in the guest's RAM overlay.
-    # BusyBox reports individual link errors on stderr but can still exit 0.
-    setup = ('export PATH=/bin:/sbin:/usr/bin:/usr/sbin; '
-             '"$0" mkdir -p /bin /sbin /usr/bin /usr/sbin || exit 1; '
-             'messages=$("$0" --install -s 2>&1) && [ -z "$messages" ] '
-             '|| { echo "$messages" >&2; exit 1; }; ')
+def installed_busybox_argv(case, prepare_tmp=False, *, install_applets=True, link_interpreter=False):
+    # The contest disk supplies its multi-call ELF outside of /bin. Build the
+    # links in the guest's RAM overlay using the current libc's real BusyBox.
+    setup = ""
+    if install_applets:
+        # BusyBox may report individual link errors but still return success.
+        setup = ('export PATH=/bin:/sbin:/usr/bin:/usr/sbin; '
+                 '"$0" mkdir -p /bin /sbin /usr/bin /usr/sbin || exit 1; '
+                 'messages=$("$0" --install -s 2>&1) && [ -z "$messages" ] '
+                 '|| { echo "$messages" >&2; exit 1; }; ')
+    if link_interpreter:
+        setup += ('"$0" mkdir -p /bin || exit 1; '
+                  '[ -x /bin/busybox ] || "$0" ln -s "$0" /bin/busybox || exit 1; ')
     if prepare_tmp:
         setup += '"$0" mkdir -p /tmp || exit 1; '
     return ["sh", "-c", setup + 'exec "$0" "$@"', case["path"], *case["argv"]]
@@ -579,11 +584,14 @@ def main():
                         case["user_timeout_ms"] = args.rv_user_timeout_ms
                     else:
                         case["user_timeout_ms"] = args.la_user_timeout_ms
-                    advanced = group["group"] in args.original_script
-                    if ((arch == "la" or args.install_busybox_applets or advanced)
+                    install_applets = (arch == "la" or args.install_busybox_applets
+                                       or group["group"] in args.original_script)
+                    link_interpreter = arch == "rv" and group["group"] == "lua" and case.get("script_probe")
+                    if ((install_applets or link_interpreter)
                             and (group["group"] == "busybox" or case.get("script_probe"))):
                         case["launch_argv"] = installed_busybox_argv(
-                            case, prepare_tmp=group["group"] == "lmbench")
+                            case, prepare_tmp=group["group"] == "lmbench",
+                            install_applets=install_applets, link_interpreter=link_interpreter)
                 selected.append((group, selection))
             elif group["group"] in ORCHESTRATION:
                 owner, interface = ORCHESTRATION[group["group"]]
