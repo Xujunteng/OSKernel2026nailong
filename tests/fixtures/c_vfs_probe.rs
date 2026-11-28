@@ -36,6 +36,21 @@ fn expect(actual: isize, wanted: isize, step: usize) {
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let cwd = -100isize as usize;
+    let mut missing_stat = [0u64; 16];
+    expect(
+        syscall(
+            79,
+            [
+                cwd,
+                c"/etc/busybox.conf".as_ptr() as usize,
+                missing_stat.as_mut_ptr() as usize,
+                0,
+                0,
+            ],
+        ),
+        -2,
+        19,
+    );
     let old = c"probe-old".as_ptr() as usize;
     let new = c"probe-new".as_ptr() as usize;
     let fd = syscall(56, [cwd, old, 0o102, 0o600, 0]);

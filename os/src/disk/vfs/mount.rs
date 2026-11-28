@@ -6,6 +6,8 @@ use super::{
 };
 
 impl FileState {
+    // Keep the mount pathname buffer off the general syscall dispatch frame.
+    #[inline(never)]
     pub(super) fn mount<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -53,6 +55,7 @@ impl FileState {
         Ok(0)
     }
 
+    #[inline(never)]
     pub(super) fn unmount<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
