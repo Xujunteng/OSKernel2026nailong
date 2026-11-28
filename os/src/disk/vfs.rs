@@ -11,7 +11,7 @@ pub(crate) mod memory;
 mod pipe;
 #[path = "vfs/procfs.rs"]
 mod procfs;
-use pipe::{PIPE_BUF, Pipes};
+use pipe::{IoError, IoResult, PIPE_BUF, Pipes};
 #[path = "vfs/ram.rs"]
 mod ram;
 #[path = "vfs/rename.rs"]
@@ -300,14 +300,69 @@ impl FileState {
             || (id == 29 && cfg!(any(target_arch = "loongarch64", test)))
     }
 
+    #[cfg(any(target_arch = "riscv64", test))]
     pub(crate) fn syscall<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
         id: usize,
         args: [usize; 6],
     ) -> isize {
-        let [a, b, c, d, e, _] = args;
+        // The RV file adapter does not park callers on pipe readiness yet.
+        self.syscall_may_block::<U, R>(fs, id, args)
+            .unwrap_or(ENOSYS)
+    }
+
+    #[cfg(any(target_arch = "loongarch64", test))]
+    pub(crate) fn pipe_generation(&self) -> u64 {
+        self.pipes.generation
+    }
+
+    /// None requires a scheduler retry with the original arguments. An errno
+    /// (including nonblocking EAGAIN) and partial vector transfers are final.
+    pub(crate) fn syscall_may_block<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        id: usize,
+        args: [usize; 6],
+    ) -> Option<isize> {
+        let [a, b, c, d, ..] = args;
         let result = match id {
+            63 | 64 | 67 | 68 => self.io::<U, R>(
+                fs,
+                a,
+                b,
+                c,
+                id == 64 || id == 68,
+                (id >= 67).then_some(d as i64),
+            ),
+            // On the native 64-bit Linux ABI, pos_l contains the full offset.
+            65 | 66 | 69 | 70 => self.vector::<U, R>(
+                fs,
+                a,
+                b,
+                c,
+                id == 66 || id == 70,
+                (id >= 69).then_some(d as i64),
+            ),
+            _ => self
+                .ready_syscall::<U, R>(fs, id, args)
+                .map_err(IoError::from),
+        };
+        match result {
+            Ok(value) => Some(value as isize),
+            Err(IoError::Errno(error)) => Some(error),
+            Err(IoError::WouldBlock) => None,
+        }
+    }
+
+    fn ready_syscall<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        id: usize,
+        args: [usize; 6],
+    ) -> Result<usize> {
+        let [a, b, c, d, e, _] = args;
+        match id {
             17 => self.getcwd::<U, R>(fs, a, b),
             23 => self.dup(a, None, 0, false),
             24 if c & !O_CLOEXEC == 0 && a != b => self.dup(a, Some(b), 0, c != 0),
@@ -332,23 +387,6 @@ impl FileState {
             59 => self.pipe::<U>(a, b),
             61 => self.getdents::<U, R>(fs, a, b, c),
             62 => self.seek(fs, a, b as i64, c),
-            63 | 64 | 67 | 68 => self.io::<U, R>(
-                fs,
-                a,
-                b,
-                c,
-                id == 64 || id == 68,
-                (id >= 67).then_some(d as i64),
-            ),
-            // On the native 64-bit Linux ABI, pos_l contains the full offset.
-            65 | 66 | 69 | 70 => self.vector::<U, R>(
-                fs,
-                a,
-                b,
-                c,
-                id == 66 || id == 70,
-                (id >= 69).then_some(d as i64),
-            ),
             73 => self.poll::<U>(a, b, c, d),
             78 => self.read_link::<U, R>(fs, a, b, c, d),
             79 => self.stat_at::<U, R>(fs, a, b, c, d),
@@ -362,10 +400,6 @@ impl FileState {
                 .and_then(|meta| write_statx::<U>(e, meta)),
             291 => Err(EINVAL),
             _ => Err(ENOSYS),
-        };
-        match result {
-            Ok(value) => value as isize,
-            Err(errno) => errno,
         }
     }
 
@@ -1109,13 +1143,13 @@ impl FileState {
         len: usize,
         write: bool,
         offset: Option<i64>,
-    ) -> Result<usize> {
+    ) -> IoResult {
         let (slot, file) = self.open_file(fd)?;
         if (write && file.flags & 3 == 0) || (!write && file.flags & 3 == 1) {
-            return Err(EBADF);
+            return Err(EBADF.into());
         }
         let position = match offset {
-            Some(value) if value < 0 => return Err(EINVAL),
+            Some(value) if value < 0 => return Err(EINVAL.into()),
             Some(value) => value as u64,
             None => file.offset,
         };
@@ -1130,12 +1164,11 @@ impl FileState {
                 U::console_write(bytes);
                 len
             }
-            Object::Stdin | Object::Console => return Err(ESPIPE),
+            Object::Stdin | Object::Console => return Err(ESPIPE.into()),
             Object::PipeRead(index) if offset.is_none() => {
                 let count = self
                     .pipes
-                    .peek(index, bytes, file.flags & O_NONBLOCK != 0)
-                    .isolated()?;
+                    .peek(index, bytes, file.flags & O_NONBLOCK != 0)?;
                 U::store(ptr, &bytes[..count])?;
                 self.pipes.consume(index, count);
                 return Ok(count);
@@ -1144,22 +1177,21 @@ impl FileState {
                 U::load(ptr, bytes)?;
                 return self
                     .pipes
-                    .push(index, bytes, file.flags & O_NONBLOCK != 0, large)
-                    .isolated();
+                    .push(index, bytes, file.flags & O_NONBLOCK != 0, large);
             }
-            Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ESPIPE),
+            Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ESPIPE.into()),
             Object::Node(rtc::RTC0) => {
                 // Raw RTC reads wait for interrupts. Only calendar ioctls are supported.
-                return Err(if offset.is_some() { ESPIPE } else { -95 });
+                return Err((if offset.is_some() { ESPIPE } else { -95 }).into());
             }
             Object::Node(inode) => {
                 let meta = self.metadata(fs, inode)?;
                 if meta.is_directory() {
-                    return Err(EISDIR);
+                    return Err(EISDIR.into());
                 }
                 if write {
                     if inode < FIRST_INODE {
-                        return Err(EROFS);
+                        return Err(EROFS.into());
                     }
                     U::load(ptr, bytes)?;
                     let position = if file.flags & O_APPEND != 0 {
@@ -1199,22 +1231,22 @@ impl FileState {
         vectors: usize,
         write: bool,
         offset: Option<i64>,
-    ) -> Result<usize> {
+    ) -> IoResult {
         if offset.is_some_and(|position| position < 0) {
-            return Err(EINVAL);
+            return Err(EINVAL.into());
         }
         let (_, file) = self.open_file(fd)?;
         if (write && file.flags & 3 == 0) || (!write && file.flags & 3 == 1) {
-            return Err(EBADF);
+            return Err(EBADF.into());
         }
         if vectors > 1024 {
-            return Err(EINVAL);
+            return Err(EINVAL.into());
         }
         if offset.is_some() && !matches!(file.object, Object::Node(_)) {
-            return Err(ESPIPE);
+            return Err(ESPIPE.into());
         }
         if !U::check(ptr, vectors * 16, false) {
-            return Err(EFAULT);
+            return Err(EFAULT.into());
         }
         // A writev of up to PIPE_BUF is one pipe write, even with many vectors.
         if write && let Object::PipeWrite(index) = file.object {
@@ -1235,8 +1267,7 @@ impl FileState {
             }
             return self
                 .pipes
-                .push(index, &buffer[..used], file.flags & O_NONBLOCK != 0, large)
-                .isolated();
+                .push(index, &buffer[..used], file.flags & O_NONBLOCK != 0, large);
         }
         let mut total = 0;
         for index in 0..vectors {
@@ -1248,7 +1279,7 @@ impl FileState {
                 Some(start) => match start.checked_add(total as i64) {
                     Some(position) => Some(position),
                     None if total != 0 => break,
-                    None => return Err(EINVAL),
+                    None => return Err(EINVAL.into()),
                 },
                 None => None,
             };

@@ -833,6 +833,67 @@ fn nonblocking_pipe_poll_and_duplicate_writer_lifetime() {
 }
 
 #[test]
+fn blocking_pipe_retries_preserve_atomic_writes_and_signal_only_real_changes() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(ext4::ROOT);
+    let mut call = |id, fd, ptr, len| {
+        let before = files.pipe_generation();
+        let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0]);
+        (value, files.pipe_generation() != before)
+    };
+    assert_eq!(call(59, 0, 0, 0), (Some(0), false));
+    assert_eq!(call(63, 3, 0, 1), (None, false));
+    assert_eq!(call(64, 4, 0, 0), (Some(0), false));
+    // Leave one byte of space; a two-byte writev must wait as a unit.
+    for len in [1024, 1024, 1024, 1023] {
+        assert_eq!(call(64, 4, 0, len), (Some(len as isize), true));
+    }
+    for (addr, value) in [(32, 128usize), (40, 1), (48, 160), (56, 1)] {
+        HostUser::store(addr, &value.to_ne_bytes()).unwrap();
+    }
+    assert_eq!(call(66, 4, 32, 2), (None, false));
+    assert_eq!(call(63, 3, 1024, 1), (Some(-14), false)); // Fault after peek.
+    assert_eq!(call(63, 3, 0, 1), (Some(1), true));
+    assert_eq!(call(66, 4, 32, 2), (Some(2), true));
+    assert_eq!(call(64, 4, 0, 1), (None, false));
+    assert_eq!(call(25, 4, 4, 0o4000), (Some(0), false));
+    assert_eq!(call(64, 4, 0, 1), (Some(-11), false)); // O_NONBLOCK.
+    assert_eq!(call(57, 3, 0, 0), (Some(0), true));
+    assert_eq!(call(64, 4, 0, 1), (Some(-32), false)); // Reader closed.
+}
+
+#[test]
+fn pipe_readv_returns_partial_progress_and_retries_until_last_writer_closes() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(ext4::ROOT);
+    let mut call = |id, fd, ptr, len| {
+        let before = files.pipe_generation();
+        let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0]);
+        (value, files.pipe_generation() != before)
+    };
+    for (addr, value) in [(32, 128usize), (40, 2), (48, 160), (56, 3)] {
+        HostUser::store(addr, &value.to_ne_bytes()).unwrap();
+    }
+    HostUser::store(200, b"ok").unwrap();
+    assert_eq!(call(59, 0, 0, 0), (Some(0), false));
+    assert_eq!(call(23, 4, 0, 0), (Some(5), false));
+    assert_eq!(call(64, 4, 200, 2), (Some(2), true));
+    assert_eq!(call(65, 3, 32, 2), (Some(2), true));
+    USER.with_borrow(|user| assert_eq!(&user[128..130], b"ok"));
+    assert_eq!(call(65, 3, 32, 2), (None, false));
+    assert_eq!(call(57, 4, 0, 0), (Some(0), false));
+    assert_eq!(call(65, 3, 32, 2), (None, false));
+    assert_eq!(call(57, 5, 0, 0), (Some(0), true));
+    assert_eq!(call(65, 3, 32, 2), (Some(0), false)); // EOF is ready.
+}
+
+#[test]
 fn proc_mounts_is_a_read_only_file_with_normal_fd_offsets() {
     use vfs::User;
     let mut image = sample();

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Single-hart pipe queues. The scheduler consumes WouldBlock after releasing the fd lock.
-use super::Result;
 
 const EAGAIN: isize = -11;
 const EPIPE: isize = -32;
@@ -25,31 +24,34 @@ impl Queue {
     };
 }
 
-pub(super) struct Pipes([Queue; SLOTS]);
+pub(super) struct Pipes {
+    queues: [Queue; SLOTS],
+    pub(super) generation: u64,
+}
 
-pub(super) enum Transfer {
-    Ready(Result<usize>),
+pub(super) enum IoError {
+    Errno(isize),
     WouldBlock,
 }
 
-impl Transfer {
-    pub(super) fn isolated(self) -> Result<usize> {
-        match self {
-            Self::Ready(result) => result,
-            // This profile has one runnable Linux process. Sleeping needs
-            // registration and wake-up from the multi-process scheduler.
-            Self::WouldBlock => Err(super::ENOSYS),
-        }
+impl From<isize> for IoError {
+    fn from(value: isize) -> Self {
+        Self::Errno(value)
     }
 }
 
+pub(super) type IoResult = core::result::Result<usize, IoError>;
+
 impl Pipes {
     pub(super) const fn new() -> Self {
-        Self([const { Queue::EMPTY }; SLOTS])
+        Self {
+            queues: [const { Queue::EMPTY }; SLOTS],
+            generation: 0,
+        }
     }
 
     pub(super) fn reset(&mut self) {
-        for queue in &mut self.0 {
+        for queue in &mut self.queues {
             queue.reader = false;
             queue.writer = false;
             queue.count = 0;
@@ -58,13 +60,13 @@ impl Pipes {
     }
 
     pub(super) fn free(&self) -> Option<usize> {
-        self.0
+        self.queues
             .iter()
             .position(|queue| !queue.reader && !queue.writer)
     }
 
     pub(super) fn activate(&mut self, index: usize) {
-        let queue = &mut self.0[index];
+        let queue = &mut self.queues[index];
         assert!(!queue.reader && !queue.writer);
         queue.reader = true;
         queue.writer = true;
@@ -73,16 +75,20 @@ impl Pipes {
     }
 
     pub(super) fn close(&mut self, index: usize, reader: bool) {
-        let queue = &mut self.0[index];
-        if reader {
-            queue.reader = false;
+        let queue = &mut self.queues[index];
+        let open = if reader {
+            &mut queue.reader
         } else {
-            queue.writer = false;
+            &mut queue.writer
+        };
+        if *open {
+            *open = false;
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
     pub(super) fn events(&self, index: usize, read: bool) -> (u16, u16) {
-        let queue = &self.0[index];
+        let queue = &self.queues[index];
         if read {
             (
                 u16::from(queue.count != 0) * (super::POLLIN | super::POLLRDNORM),
@@ -96,26 +102,30 @@ impl Pipes {
         }
     }
 
-    pub(super) fn peek(&self, index: usize, output: &mut [u8], nonblock: bool) -> Transfer {
-        let queue = &self.0[index];
+    pub(super) fn peek(&self, index: usize, output: &mut [u8], nonblock: bool) -> IoResult {
+        let queue = &self.queues[index];
         let count = output.len().min(queue.count);
         if count == 0 && !output.is_empty() && queue.writer {
             return if nonblock {
-                Transfer::Ready(Err(EAGAIN))
+                Err(EAGAIN.into())
             } else {
-                Transfer::WouldBlock
+                Err(IoError::WouldBlock)
             };
         }
         let first = count.min(PIPE_BUF - queue.head);
         output[..first].copy_from_slice(&queue.bytes[queue.head..queue.head + first]);
         output[first..count].copy_from_slice(&queue.bytes[..count - first]);
-        Transfer::Ready(Ok(count))
+        Ok(count)
     }
 
     pub(super) fn consume(&mut self, index: usize, count: usize) {
-        let queue = &mut self.0[index];
+        let queue = &mut self.queues[index];
         assert!(count <= queue.count);
+        if count == 0 {
+            return;
+        }
         queue.count -= count;
+        self.generation = self.generation.wrapping_add(1);
         queue.head = (queue.head + count) % PIPE_BUF;
     }
 
@@ -125,20 +135,20 @@ impl Pipes {
         bytes: &[u8],
         nonblock: bool,
         large: bool,
-    ) -> Transfer {
+    ) -> IoResult {
         if bytes.is_empty() {
-            return Transfer::Ready(Ok(0));
+            return Ok(0);
         }
-        let queue = &mut self.0[index];
+        let queue = &mut self.queues[index];
         if !queue.reader {
-            return Transfer::Ready(Err(EPIPE));
+            return Err(EPIPE.into());
         }
         let count = bytes.len().min(PIPE_BUF - queue.count);
         if count == 0 || (!large && count != bytes.len()) {
             return if nonblock {
-                Transfer::Ready(Err(EAGAIN))
+                Err(EAGAIN.into())
             } else {
-                Transfer::WouldBlock
+                Err(IoError::WouldBlock)
             };
         }
         let end = (queue.head + queue.count) % PIPE_BUF;
@@ -146,6 +156,7 @@ impl Pipes {
         queue.bytes[end..end + first].copy_from_slice(&bytes[..first]);
         queue.bytes[..count - first].copy_from_slice(&bytes[first..count]);
         queue.count += count;
-        Transfer::Ready(Ok(count))
+        self.generation = self.generation.wrapping_add(1);
+        Ok(count)
     }
 }

@@ -29,7 +29,14 @@ enum State {
     Ready,
     Waiting,
     Sleeping(u64),
+    PipeWait(u64),
     Zombie(i32),
+}
+
+impl State {
+    fn is_live(self) -> bool {
+        !matches!(self, Self::Free | Self::Zombie(_))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -137,7 +144,7 @@ impl Tasks {
                     continue;
                 }
                 State::Ready => b'R',
-                State::Waiting | State::Sleeping(_) => b'S',
+                State::Waiting | State::Sleeping(_) | State::PipeWait(_) => b'S',
                 State::Zombie(_) => b'Z',
             };
             files.proc_task(
@@ -169,10 +176,7 @@ impl Tasks {
         fs: &mut crate::vfs::FileState,
     ) {
         if self.active != slot {
-            if matches!(
-                self.slots[self.active].state,
-                State::Ready | State::Waiting | State::Sleeping(_)
-            ) {
+            if self.slots[self.active].state.is_live() {
                 self.save(self.active);
             }
             let mapping = self.slots[slot].mapping;
@@ -210,21 +214,29 @@ impl Tasks {
             .min()
     }
 
-    fn wake_due(&mut self, now: u64) {
+    fn wake_waiters(&mut self, now: u64, pipe_generation: u64) -> bool {
+        let mut woke = false;
         for task in &mut self.slots {
-            if matches!(task.state, State::Sleeping(end) if end <= now) {
+            let ready = match task.state {
+                State::Sleeping(end) => end <= now,
+                State::PipeWait(seen) => seen != pipe_generation,
+                _ => false,
+            };
+            if ready {
                 task.state = State::Ready;
+                woke = true;
             }
         }
+        woke
     }
 
-    fn next_runnable(&mut self, case_limit: u64) -> Option<usize> {
+    fn next_runnable(&mut self, case_limit: u64, pipe_generation: u64) -> Option<usize> {
         loop {
             let now = constant_clock::ticks();
             if now >= case_limit {
                 return None;
             }
-            self.wake_due(now);
+            self.wake_waiters(now, pipe_generation);
             if let Some(next) = self.next_ready() {
                 return Some(next);
             }
@@ -385,13 +397,14 @@ pub(super) fn run(
         if now >= case_limit {
             break;
         }
-        let deadline = tasks.next_deadline().unwrap_or(case_limit).min(case_limit);
-        if deadline <= now {
-            tasks.wake_due(now);
-            let next = tasks.next_ready().expect("expired sleeper is runnable");
+        // Pipe endpoints can also close during exec, dup replacement or exit.
+        // Observe all such transitions before running another user instruction.
+        if tasks.wake_waiters(now, fs.descriptors.pipe_generation()) {
+            let next = tasks.next_ready().expect("a waiter became runnable");
             tasks.switch(next, space, fs.descriptors);
             continue;
         }
+        let deadline = tasks.next_deadline().unwrap_or(case_limit).min(case_limit);
         let interval = Some((deadline - now) as usize);
         let active = tasks.active;
         let task = &mut tasks.slots[active];
@@ -506,21 +519,27 @@ pub(super) fn run(
                 _ => {
                     let value = if crate::vfs::FileState::handles(id) {
                         tasks.publish_tasks(fs.descriptors, hz);
-                        fs.descriptors.syscall::<UserMemory, _>(fs.disk, id, args)
+                        fs.descriptors
+                            .syscall_may_block::<UserMemory, _>(fs.disk, id, args)
                     } else {
                         let outcome = la_user_dispatch(&task.context, &event, task.id, &mut None);
                         debug_assert!(!outcome.exited);
-                        outcome.value
+                        Some(outcome.value)
                     };
-                    if value == -38 {
-                        missing.record(id);
+                    if let Some(value) = value {
+                        if value == -38 {
+                            missing.record(id);
+                        }
+                        tasks.slots[active].complete_syscall(value);
+                        continue;
                     }
-                    tasks.slots[active].complete_syscall(value);
-                    continue;
+                    // No bytes transferred. Preserve both the syscall PC and
+                    // arguments so PLV3 retries after the pipe state changes.
+                    tasks.slots[active].state = State::PipeWait(fs.descriptors.pipe_generation());
                 }
             }
         }
-        match tasks.next_runnable(case_limit) {
+        match tasks.next_runnable(case_limit, fs.descriptors.pipe_generation()) {
             Some(next) => tasks.switch(next, space, fs.descriptors),
             None => break,
         }
@@ -530,14 +549,15 @@ pub(super) fn run(
     // can reuse this batch's shared RAM workspace.
     let reached_limit = constant_clock::ticks() >= case_limit;
     for task in &tasks.slots {
-        if matches!(
-            task.state,
-            State::Ready | State::Waiting | State::Sleeping(_)
-        ) {
+        if task.state.is_live() {
             fs.descriptors.exit_process(task.id.pid);
-            if reached_limit {
-                root_stop = Some(Stop::Timeout);
-            }
+            // With no runnable task and no timed wake, the remaining pipe/wait
+            // dependencies cannot progress. An earlier root exit is insufficient.
+            root_stop = Some(if reached_limit {
+                Stop::Timeout
+            } else {
+                Stop::Fault
+            });
         }
     }
     suite_vm::finish(space, fs.descriptors);
