@@ -61,6 +61,19 @@ pub(super) fn sleep_task(deadline: usize, task: Arc<TaskControlBlock>) {
         .partition_point(|(other, _)| *other <= deadline);
     manager.sleeping.insert(index, (deadline, task));
 }
+
+/// A signal satisfied a timed wait. Remove this task's timer before enqueueing
+/// it, so the old deadline cannot wake it a second time during a later wait.
+#[cfg(feature = "disk-suite")]
+pub(super) fn wake_before_deadline(task: Arc<TaskControlBlock>) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    manager
+        .sleeping
+        .retain(|(_, sleeper)| !Arc::ptr_eq(sleeper, &task));
+    task.inner_exclusive_access().task_status = TaskStatus::Ready;
+    manager.add(task);
+}
+
 ///Interface offered to pop the first task
 pub fn fetch_task() -> Option<Arc<TaskControlBlock>> {
     TASK_MANAGER.exclusive_access().fetch()

@@ -5,7 +5,7 @@ use crate::mm::{UserAccess, copy_to_user, translated_byte_buffer};
 use crate::task::{TaskContext, TaskStatus};
 use alloc::sync::Arc;
 
-const SIGCHLD: usize = 17;
+use super::child_signal::{self, SIGCHLD};
 const CLONE_SETTLS: usize = 0x0008_0000;
 const CLONE_PARENT_SETTID: usize = 0x0010_0000;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
@@ -104,7 +104,12 @@ pub(super) fn finish_child(task: &Arc<TaskControlBlock>, code: i32) {
     }
     if let Some(parent) = inner.parent.as_ref().and_then(|p| p.upgrade()) {
         let mut waiting = parent.inner_exclusive_access();
-        if waiting.task_status == TaskStatus::WaitingForChild {
+        let signal_waiter =
+            child_signal::notify_exit(&mut waiting, task.getpid(), code, inner.cpu_times);
+        if signal_waiter {
+            drop(waiting);
+            crate::task::manager::wake_before_deadline(parent);
+        } else if waiting.task_status == TaskStatus::WaitingForChild {
             waiting.task_status = TaskStatus::Ready;
             drop(waiting);
             add_task(parent);

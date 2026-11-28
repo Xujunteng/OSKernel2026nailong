@@ -36,6 +36,8 @@ pub struct TaskControlBlockInner {
     pub cpu_interval_start: u64,
     #[cfg(feature = "disk-suite")]
     pub clear_child_tid: usize,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) child_signals: super::disk_suite::child_signal::ChildSignals,
 }
 
 impl TaskControlBlockInner {
@@ -128,6 +130,8 @@ impl TaskControlBlock {
                     cpu_interval_start: 0,
                     #[cfg(feature = "disk-suite")]
                     clear_child_tid: 0,
+                    #[cfg(feature = "disk-suite")]
+                    child_signals: Default::default(),
                 })
             },
         };
@@ -211,6 +215,8 @@ impl TaskControlBlock {
                     cpu_interval_start: 0,
                     #[cfg(feature = "disk-suite")]
                     clear_child_tid: 0,
+                    #[cfg(feature = "disk-suite")]
+                    child_signals: parent_inner.child_signals.fork(),
                 })
             },
         });
@@ -238,5 +244,7 @@ pub enum TaskStatus {
     Running,
     #[cfg(feature = "disk-suite")]
     WaitingForChild,
+    #[cfg(feature = "disk-suite")]
+    WaitingForSignal(u64),
     Zombie,
 }

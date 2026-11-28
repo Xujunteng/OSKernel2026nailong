@@ -59,6 +59,8 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         101 => crate::task::disk_suite::nanosleep(args[0]),
         SYSCALL_EXIT | 94 => sys_exit((args[0] & 0xff) as i32),
         SYSCALL_YIELD => sys_yield(),
+        135 => crate::task::disk_suite::child_signal::sigprocmask(args),
+        137 => crate::task::disk_suite::child_signal::sigtimedwait(args),
         153 => crate::task::disk_suite::times(args[0]),
         160 => {
             let uts = linux_process_abi::utsname(b"riscv64");

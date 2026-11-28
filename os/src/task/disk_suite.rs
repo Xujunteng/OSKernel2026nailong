@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use core::ptr::addr_of_mut;
 use lazy_static::lazy_static;
 
+pub(crate) mod child_signal;
 mod process;
 pub(crate) use process::{clone_process, wait4};
 
