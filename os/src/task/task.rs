@@ -69,11 +69,8 @@ impl TaskControlBlockInner {
     pub fn get_user_token(&self) -> usize {
         self.memory_set.token()
     }
-    fn get_status(&self) -> TaskStatus {
-        self.task_status
-    }
     pub fn is_zombie(&self) -> bool {
-        self.get_status() == TaskStatus::Zombie
+        self.task_status == TaskStatus::Zombie
     }
 }
 
@@ -264,7 +261,7 @@ impl TaskControlBlock {
     }
 }
 
-#[derive(Copy, Clone, PartialEq)]
+#[derive(PartialEq)]
 pub enum TaskStatus {
     /// Awaiting a timer deadline.
     Sleeping,
@@ -275,7 +272,7 @@ pub enum TaskStatus {
     #[cfg(feature = "disk-suite")]
     WaitingForSignal(u64),
     #[cfg(feature = "disk-suite")]
-    WaitingForFutex((usize, usize)),
+    WaitingForFutex(crate::mm::FutexKey),
     #[cfg(feature = "disk-suite")]
     ExitedThread,
     Zombie,

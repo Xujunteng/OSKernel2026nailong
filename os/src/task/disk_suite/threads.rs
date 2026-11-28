@@ -18,8 +18,11 @@ fn clear_tid(task: &TaskControlBlock) {
     if address != 0 {
         let token = inner.get_user_token();
         if copy_to_user(token, address as *mut u8, &[0; 4]).is_some() {
+            let key = inner.memory_set.futex_key(address, false);
             drop(inner);
-            manager::wake_futex((token, address), 1);
+            if let Ok(key) = key {
+                manager::wake_futex(&key, 1);
+            }
         }
     }
 }

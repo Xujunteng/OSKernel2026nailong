@@ -2,6 +2,8 @@
 //! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //!Implementation of [`TaskManager`]
 use super::{TaskControlBlock, TaskStatus};
+#[cfg(feature = "disk-suite")]
+use crate::mm::FutexKey;
 use crate::sync::UPSafeCell;
 use crate::timer;
 use alloc::collections::VecDeque;
@@ -115,28 +117,60 @@ pub(super) fn discard_case_tasks() {
     manager.sleeping.clear();
 }
 
-/// Wake only parked waiters on this address space and word.
 #[cfg(feature = "disk-suite")]
-pub(super) fn wake_futex(key: (usize, usize), maximum: usize) -> usize {
-    let mut manager = TASK_MANAGER.exclusive_access();
-    let mut count = 0;
-    let mut i = 0;
-    while i < manager.sleeping.len() && count < maximum {
-        if manager.sleeping[i].1.inner_exclusive_access().task_status
-            != TaskStatus::WaitingForFutex(key)
-        {
-            i += 1;
-            continue;
+impl TaskManager {
+    fn wake_futex(&mut self, key: &FutexKey, maximum: usize) -> usize {
+        let mut count = 0;
+        let mut i = 0;
+        while i < self.sleeping.len() && count < maximum {
+            if !matches!(&self.sleeping[i].1.inner_exclusive_access().task_status,
+                         TaskStatus::WaitingForFutex(parked) if parked == key)
+            {
+                i += 1;
+                continue;
+            }
+            let (_, waiter) = self.sleeping.remove(i).unwrap();
+            let mut inner = waiter.inner_exclusive_access();
+            inner.task_status = TaskStatus::Ready;
+            inner.futex_woken = true;
+            drop(inner);
+            self.add(waiter);
+            count += 1;
         }
-        let (_, waiter) = manager.sleeping.remove(i).unwrap();
-        let mut inner = waiter.inner_exclusive_access();
-        inner.task_status = TaskStatus::Ready;
-        inner.futex_woken = true;
-        drop(inner);
-        manager.add(waiter);
-        count += 1;
+        count
     }
-    count
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn wake_futex(key: &FutexKey, maximum: usize) -> usize {
+    TASK_MANAGER.exclusive_access().wake_futex(key, maximum)
+}
+
+/// Change the wait key under the same scheduler borrow as the wake. A moved
+/// task keeps its original deadline and only becomes runnable on a later wake.
+#[cfg(feature = "disk-suite")]
+pub(super) fn requeue_futex(
+    source: &FutexKey,
+    destination: &FutexKey,
+    wake: usize,
+    requeue: usize,
+) -> usize {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    let woken = manager.wake_futex(source, wake);
+    let mut moved = 0;
+    for (_, waiter) in &manager.sleeping {
+        if moved == requeue {
+            break;
+        }
+        let mut inner = waiter.inner_exclusive_access();
+        if let TaskStatus::WaitingForFutex(key) = &mut inner.task_status
+            && key == source
+        {
+            *key = destination.clone();
+            moved += 1;
+        }
+    }
+    woken + moved
 }
 
 /// A terminated thread must never be dispatched by an old timer or ready entry.

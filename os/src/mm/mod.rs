@@ -17,6 +17,8 @@ mod linux_elf;
 mod linux_vm;
 #[cfg(feature = "disk-suite")]
 mod linux_vm_pages;
+#[cfg(feature = "disk-suite")]
+pub(crate) use linux_vm_pages::FutexKey;
 mod memory_set;
 mod page_table;
 mod user_buffer;

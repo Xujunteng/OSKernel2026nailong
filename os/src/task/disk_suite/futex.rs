@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The wait/wake pair used for musl thread synchronization and clear_child_tid.
+//! Wait, wake and requeue for musl synchronization and clear_child_tid.
 use super::super::{TaskContext, TaskStatus, current_task, manager, schedule, take_current_task};
 use super::signals;
-use crate::mm::{UserAccess, translated_byte_buffer};
+use crate::mm::{FutexKey, UserAccess, translated_byte_buffer};
 use crate::timer;
 
-// Non-private operations on shared mappings need an inode/offset or shared
-// anonymous backing key. Only address-space-local words are supported here.
-fn word(address: usize, private: bool) -> Result<((usize, usize), u32), isize> {
+fn word(address: usize, private: bool) -> Result<(FutexKey, *const u32), isize> {
     if !address.is_multiple_of(4) {
         return Err(-22);
     }
@@ -16,37 +14,48 @@ fn word(address: usize, private: bool) -> Result<((usize, usize), u32), isize> {
     let token = inner.get_user_token();
     let chunks =
         translated_byte_buffer(token, address as *const u8, 4, UserAccess::Read).ok_or(-14isize)?;
-    if !private && inner.memory_set.page_is_shared(address) {
-        return Err(-38);
-    }
-    // Aligned 32-bit words fit in one validated page. The single hart cannot
-    // run another user task between this load and registration of the waiter.
-    let value = unsafe { chunks[0].0.cast::<u32>().read_volatile() };
-    Ok(((token, address), value))
+    let key = inner.memory_set.futex_key(address, private)?;
+    // Four-byte alignment keeps the checked word on one page.
+    Ok((key, chunks[0].0.cast::<u32>()))
 }
 
-pub(crate) fn syscall([addr, op, val, timeout, ..]: [usize; 6]) -> isize {
+pub(crate) fn syscall([addr, op, val, arg4, addr2, _]: [usize; 6]) -> isize {
+    const WAIT: usize = 0;
+    const WAKE: usize = 1;
+    const REQUEUE: usize = 3;
     const PRIVATE: usize = 128;
     let command = op & !PRIVATE;
-    if !matches!(command, 0 | 1) {
+    if !matches!(command, WAIT | WAKE | REQUEUE) {
         super::missing_syscall(98);
         return -38;
     }
-    let (key, actual) = match word(addr, op & PRIVATE != 0) {
-        Ok(pair) => pair,
-        Err(e) => {
-            if e == -38 {
-                super::missing_syscall(98);
-            }
-            return e;
-        }
-    };
-    if command == 1 {
-        return manager::wake_futex(key, val as u32 as usize) as isize;
+    let private = op & PRIVATE != 0;
+    let nr_wake = val as i32;
+    let nr_requeue = arg4 as i32;
+    if command == REQUEUE && (nr_wake < 0 || nr_requeue < 0) {
+        return -22;
     }
-    if actual != val as u32 {
+    let (key, value_ptr) = match word(addr, private) {
+        Ok(pair) => pair,
+        Err(e) => return e,
+    };
+    if command == WAKE {
+        return manager::wake_futex(&key, val as u32 as usize) as isize;
+    }
+    if command == REQUEUE {
+        let (destination, _) = match word(addr2, private) {
+            Ok(pair) => pair,
+            Err(e) => return e,
+        };
+        return manager::requeue_futex(&key, &destination, nr_wake as usize, nr_requeue as usize)
+            as isize;
+    }
+    // The single hart cannot run another user task between the checked word
+    // load and registration of this waiter.
+    if unsafe { value_ptr.read_volatile() } != val as u32 {
         return -11; // EAGAIN
     }
+    let timeout = arg4;
     let deadline = if timeout == 0 {
         usize::MAX
     } else {

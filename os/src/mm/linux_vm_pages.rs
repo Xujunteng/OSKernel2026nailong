@@ -30,6 +30,53 @@ impl Backing {
     }
 }
 
+impl PartialEq for Backing {
+    fn eq(&self, other: &Self) -> bool {
+        self.ppn() == other.ppn()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum FutexMapping {
+    AddressSpace { token: usize, private: bool },
+    SharedPage(Backing),
+}
+
+/// For shared mappings the key pins the backing page and uses a byte offset.
+/// An unrelated mapping cannot acquire a blocked waiter's key by recycling a page.
+#[derive(Clone, PartialEq)]
+pub struct FutexKey {
+    mapping: FutexMapping,
+    position: usize,
+}
+
+impl FutexKey {
+    pub(super) fn for_word(
+        vm: Option<&GuestVm>,
+        token: usize,
+        address: usize,
+        private: bool,
+    ) -> Result<Self, isize> {
+        if !private && let Some(vm) = vm.filter(|vm| vm.layout.page_shared(address)) {
+            let offset = address % PAGE;
+            let page = vm
+                .pages
+                .0
+                .iter()
+                .find(|page| page.addr == address - offset)
+                .ok_or(-14isize)?;
+            return Ok(Self {
+                mapping: FutexMapping::SharedPage(page.backing.clone()),
+                position: offset,
+            });
+        }
+        Ok(Self {
+            mapping: FutexMapping::AddressSpace { token, private },
+            position: address,
+        })
+    }
+}
+
 struct UserPage {
     addr: usize,
     backing: Backing,
@@ -196,10 +243,6 @@ impl GuestVm {
             layout: VmLayout::new(base),
             pages: UserPages::default(),
         })
-    }
-
-    pub(super) fn page_is_shared(&self, addr: usize) -> bool {
-        self.layout.page_shared(addr)
     }
 
     pub(super) fn private_pages(&self) -> usize {

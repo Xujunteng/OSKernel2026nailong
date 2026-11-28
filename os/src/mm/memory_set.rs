@@ -132,12 +132,13 @@ impl TaskAddressSpace {
     }
 
     #[cfg(feature = "disk-suite")]
-    pub(crate) fn page_is_shared(&self, addr: usize) -> bool {
-        self.live()
-            .exclusive_access()
-            .guest_vm
-            .as_deref()
-            .is_some_and(|vm| vm.page_is_shared(addr))
+    pub(crate) fn futex_key(
+        &self,
+        address: usize,
+        private: bool,
+    ) -> Result<super::FutexKey, isize> {
+        let memory = self.live().exclusive_access();
+        super::FutexKey::for_word(memory.guest_vm.as_deref(), memory.token(), address, private)
     }
 
     pub(crate) fn recycle_data_pages(&mut self) {
