@@ -15,6 +15,7 @@ use lazy_static::lazy_static;
 pub(crate) mod child_signal;
 pub(crate) mod futex;
 mod process;
+pub(crate) mod rlimit;
 mod signal_frame;
 pub(crate) mod signals;
 mod threads;
@@ -38,8 +39,13 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         // before scheduling it. Only one synchronous exec can now use ELF.
         let buffer = unsafe { &mut *addr_of_mut!(ELF) };
         let size = disk::read_exec(path, buffer)?;
-        let (image, sp, entry) =
-            crate::mm::MemorySet::from_linux_exec(&buffer[..size], path, argv, envp)?;
+        let (image, sp, entry) = crate::mm::MemorySet::from_linux_exec(
+            &buffer[..size],
+            path,
+            argv,
+            envp,
+            rlimit::stack_soft_limit(),
+        )?;
         threads::stop_siblings(&RUN.exclusive_access(), &task);
         task.replace_image(image, sp, entry);
         disk::close_on_exec();

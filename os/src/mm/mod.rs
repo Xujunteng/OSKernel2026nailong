@@ -13,6 +13,8 @@ mod heap_allocator;
 #[cfg(feature = "disk-firstcase")]
 mod linux_elf;
 #[cfg(feature = "disk-suite")]
+pub(crate) use linux_elf::RV_DISK_STACK_SIZE;
+#[cfg(feature = "disk-suite")]
 #[path = "../../../common/linux_vm.rs"]
 mod linux_vm;
 #[cfg(feature = "disk-suite")]

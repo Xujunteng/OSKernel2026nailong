@@ -83,6 +83,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
                 None => -14,
             }
         }
+        163 | 164 | 261 => crate::task::disk_suite::rlimit::syscall(id, args),
         SYSCALL_GET_TIME => crate::linux_time_abi::gettimeofday(
             [args[0], args[1], args[2]],
             || Some(crate::timer::realtime_ns()),

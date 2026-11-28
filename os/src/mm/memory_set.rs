@@ -403,7 +403,7 @@ impl MemorySet {
             }
         );
         let initial_stack = image.initial_stack(argv0, args, RV_DISK_STACK_SIZE, PAGE_SIZE)?;
-        let memory = Self::map_linux_image(data, &image, &initial_stack)?;
+        let memory = Self::map_linux_image(data, &image, &initial_stack, RV_DISK_STACK_SIZE)?;
         for (index, arg) in core::iter::once(argv0)
             .chain(args.iter().copied())
             .enumerate()
@@ -422,10 +422,11 @@ impl MemorySet {
         path: &str,
         argv: &[&[u8]],
         envp: &[&[u8]],
+        stack_limit: usize,
     ) -> Result<(Self, usize, usize), isize> {
         let image = super::linux_elf::parse(data).map_err(|_| -8isize)?;
         let stack = image
-            .initial_exec_stack(path, argv, envp, RV_DISK_STACK_SIZE, PAGE_SIZE)
+            .initial_exec_stack(path, argv, envp, stack_limit, PAGE_SIZE)
             .map_err(|_| -7isize)?;
         // The suite runs on a single hart. Preflight space for coexisting old
         // and new images before the infallible Sv39 frame allocation path.
@@ -438,10 +439,14 @@ impl MemorySet {
             })
             .sum();
         // Root, trap context, stack data and intermediate tables.
-        if frames + RV_DISK_STACK_SIZE / PAGE_SIZE + 13 > super::frame_allocator::free_frames() {
+        // Size the initial data in bytes, then map just the pages covering it
+        // and the rest of the permitted stack. The guard page stays unmapped.
+        let stack_pages = stack_limit.div_ceil(PAGE_SIZE);
+        if frames + stack_pages + 13 > super::frame_allocator::free_frames() {
             return Err(-12);
         }
-        let memory = Self::map_linux_image(data, &image, &stack).map_err(|_| -8isize)?;
+        let memory = Self::map_linux_image(data, &image, &stack, stack_pages * PAGE_SIZE)
+            .map_err(|_| -8isize)?;
         stack
             .write_exec_strings(path, argv, envp, |addr, bytes| {
                 memory.write_mapped(addr, bytes)
@@ -455,6 +460,7 @@ impl MemorySet {
         data: &[u8],
         image: &super::linux_elf::Image,
         initial_stack: &super::linux_elf::InitialStack,
+        stack_size: usize,
     ) -> Result<Self, &'static str> {
         let mut memory = Self::new_bare();
         memory.map_trampoline();
@@ -486,7 +492,7 @@ impl MemorySet {
             )?;
             // FrameTracker zeroes every allocated page, including the BSS tail.
         }
-        let top = image.stack_bottom + RV_DISK_STACK_SIZE;
+        let top = image.stack_bottom + stack_size;
         #[cfg(feature = "disk-suite")]
         {
             memory.guest_vm = Some(Box::new(GuestVm::above_stack(top)?));
