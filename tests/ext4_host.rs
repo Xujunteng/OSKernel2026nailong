@@ -793,3 +793,110 @@ fn nonblocking_pipe_poll_and_duplicate_writer_lifetime() {
     USER.with_borrow(|user| assert_eq!(user[38], 0x10));
     assert_eq!(call(63, [3, 64, 5, 0, 0, 0]), 0);
 }
+
+#[test]
+fn proc_mounts_is_a_read_only_file_with_normal_fd_offsets() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"/proc\0").unwrap();
+    HostUser::store(16, b"mounts\0").unwrap();
+    HostUser::store(32, b"/proc/new\0").unwrap();
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    let dir = call(56, [cwd, 0, 0o200000, 0, 0, 0]);
+    assert!(dir >= 0);
+    let dir = dir as usize;
+    assert_eq!(call(56, [dir, 16, 1, 0, 0, 0]), -30);
+    assert_eq!(call(56, [cwd, 32, 0o101, 0o600, 0, 0]), -30);
+    let fd = call(56, [dir, 16, 0, 0, 0, 0]);
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    let expected = b"/dev/root / ext4 ro 0 0\nproc /proc proc ro 0 0\n";
+    assert_eq!(call(63, [fd, 256, 5, 0, 0, 0]), 5);
+    assert_eq!(
+        call(63, [fd, 261, 128, 0, 0, 0]),
+        (expected.len() - 5) as isize
+    );
+    assert_eq!(call(63, [fd, 400, 128, 0, 0, 0]), 0);
+    USER.with_borrow(|user| assert_eq!(&user[256..256 + expected.len()], expected));
+    assert_eq!(call(62, [fd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(63, [fd, 400, 128, 0, 0, 0]), expected.len() as isize);
+    assert_eq!(call(35, [dir, 16, 0, 0, 0, 0]), -30);
+}
+
+#[test]
+fn statfs_reports_the_mounted_ext4_capacity_separately_from_proc() {
+    use vfs::User;
+    let mut image = sample();
+    let sb = &mut image.0[1024..2048];
+    put32(sb, 0x08, 2); // Reserved blocks.
+    put32(sb, 0x0c, 6); // Free blocks, including reserved blocks.
+    put32(sb, 0x10, 4); // Free inodes.
+    put32(sb, 0x248, 3); // Metadata overhead in clusters. One cluster is one block here.
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(ext4::ROOT);
+    HostUser::store(0, b"/\0").unwrap();
+    HostUser::store(16, b"/proc/mounts\0").unwrap();
+    HostUser::store(32, b"/absent\0").unwrap();
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert!(vfs::FileState::handles(43));
+    assert_eq!(call(43, [0, 128, 0, 0, 0, 0]), 0);
+    assert_eq!(call(43, [16, 256, 0, 0, 0, 0]), 0);
+    let proc_fd = call(56, [(-100isize) as usize, 16, 0, 0, 0, 0]);
+    assert!(proc_fd >= 0);
+    assert_eq!(call(44, [proc_fd as usize, 512, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| assert_eq!(&user[256..376], &user[512..632]));
+    assert_eq!(call(44, [usize::MAX, 512, 0, 0, 0, 0]), -9);
+    assert_eq!(call(43, [32, 128, 0, 0, 0, 0]), -2);
+    assert_eq!(call(43, [0, 1020, 0, 0, 0, 0]), -14);
+    USER.with_borrow(|user| {
+        let word = |pos: usize| u64::from_le_bytes(user[pos..pos + 8].try_into().unwrap());
+        assert_eq!((word(128), word(136)), (0xef53, 4096));
+        assert_eq!((word(144), word(152), word(160)), (13, 6, 4));
+        assert_eq!((word(168), word(176)), (8, 4));
+        assert_eq!((word(256), word(272)), (0x9fa0, 0));
+    });
+}
+
+#[test]
+fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
+    use vfs::User;
+    let mut image = sample();
+    // Place a real file named "proc" in the synthetic EXT4 root.
+    image.0[3 * 4096 + 8..3 * 4096 + 12].copy_from_slice(b"proc");
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(ext4::ROOT);
+    HostUser::store(0, b"/\0").unwrap();
+    HostUser::store(16, b"proc\0").unwrap();
+
+    let root =
+        files.syscall::<HostUser, _>(&mut fs, 56, [(-100isize) as usize, 0, 0o200000, 0, 0, 0]);
+    assert!(root >= 0);
+    let dir = files.syscall::<HostUser, _>(&mut fs, 56, [root as usize, 16, 0o200000, 0, 0, 0]);
+    assert!(dir >= 0);
+
+    let mut entries = |fd: usize, expected: &[(&[u8], u8)]| {
+        for &(name, kind) in expected {
+            // Give each call exactly one record to exercise the directory cookie.
+            let capacity = (19 + name.len() + 1).next_multiple_of(8);
+            let n = files.syscall::<HostUser, _>(&mut fs, 61, [fd, 128, capacity, 0, 0, 0]);
+            assert_eq!(n, capacity as isize);
+            USER.with_borrow(|user| {
+                assert_eq!(user[128 + 18], kind);
+                assert_eq!(&user[128 + 19..128 + 19 + name.len()], name);
+            });
+        }
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 61, [fd, 128, 64, 0, 0, 0]),
+            0
+        );
+    };
+    entries(root as usize, &[(b"proc", 4)]);
+    entries(dir as usize, &[(b".", 4), (b"..", 4), (b"mounts", 8)]);
+}

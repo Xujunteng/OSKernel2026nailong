@@ -36,6 +36,12 @@ fn u32le(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
 }
 
+// EXT4 stores the high words of block counters separately on 64-bit volumes.
+fn block_count(sb: &[u8], low: usize, high: usize, wide: bool) -> u64 {
+    let high = if wide { u32le(sb, high) } else { 0 };
+    u64::from(u32le(sb, low)) | (u64::from(high) << 32)
+}
+
 const CRC32C: [u32; 256] = {
     let mut table = [0; 256];
     let mut index = 0;
@@ -116,9 +122,21 @@ fn inode_time(raw: &[u8], seconds: usize, extra: usize) -> (i64, u32) {
     (low + (i64::from(extra & 3) << 32), extra >> 2)
 }
 
+#[derive(Clone, Copy, Default)]
+#[allow(dead_code)] // Only the suite VFS serializes the Linux accounting fields.
+pub struct SpaceUsage {
+    pub blocks: u64,
+    pub free_blocks: u64,
+    pub available_blocks: u64,
+    pub inodes: u64,
+    pub free_inodes: u64,
+    pub fsid: u64,
+}
+
 pub struct Ext4<'a, R> {
     disk: &'a mut R,
     blocks: u64,
+    space_usage: Option<SpaceUsage>,
     inodes: u32,
     inodes_per_group: u32,
     descriptor_size: usize,
@@ -177,12 +195,8 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
         if metadata_csum && (sb[0x175] != 1 || crc32c(!0, &sb[..0x3fc]) != u32le(&sb, 0x3fc)) {
             return Err(Error::Checksum);
         }
-        let blocks = u64::from(u32le(&sb, 4))
-            | if incompat & 0x80 != 0 {
-                u64::from(u32le(&sb, 0x150)) << 32
-            } else {
-                0
-            };
+        let wide = incompat & 0x80 != 0;
+        let blocks = block_count(&sb, 4, 0x150, wide);
         let inodes = u32le(&sb, 0);
         let inodes_per_group = u32le(&sb, 0x28);
         let blocks_per_group = u32le(&sb, 0x20);
@@ -216,15 +230,42 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                 metadata_csum
             );
         }
+        // With bigalloc excluded, the recorded overhead is in filesystem blocks.
+        // Older volumes with a zero/unset cache use the raw total (minixdf style).
+        let overhead = u64::from(u32le(&sb, 0x248));
+        let free_blocks = block_count(&sb, 0x0c, 0x158, wide);
+        let reserved = block_count(&sb, 0x08, 0x154, wide);
+        let free_inodes = u32le(&sb, 0x10);
+        let fsid = u64::from_le_bytes(sb[0x68..0x70].try_into().unwrap())
+            ^ u64::from_le_bytes(sb[0x70..0x78].try_into().unwrap());
+        // A bad accounting snapshot makes statfs fail, while independently
+        // validated file data on a read-only volume remains accessible.
+        let space_usage = blocks
+            .checked_sub(overhead)
+            .filter(|&usable| free_blocks <= usable && reserved <= blocks && free_inodes <= inodes)
+            .map(|blocks| SpaceUsage {
+                blocks,
+                free_blocks,
+                available_blocks: free_blocks.saturating_sub(reserved),
+                inodes: u64::from(inodes),
+                free_inodes: u64::from(free_inodes),
+                fsid,
+            });
         Ok(Self {
             disk,
             blocks,
+            space_usage,
             inodes,
             inodes_per_group,
             descriptor_size,
             metadata_csum,
             checksum_seed: crc32c(!0, &sb[0x68..0x78]),
         })
+    }
+
+    #[allow(dead_code)] // Queried by the optional runtime VFS.
+    pub fn space_usage(&self) -> Result<SpaceUsage, Error> {
+        self.space_usage.ok_or(Error::CorruptMetadata)
     }
 
     fn read(&mut self, offset: u64, output: &mut [u8]) -> Result<(), Error> {

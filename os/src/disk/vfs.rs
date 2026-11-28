@@ -7,11 +7,15 @@ mod dir_index;
 use dir_index::DirIndex;
 #[path = "vfs/pipe.rs"]
 mod pipe;
+#[path = "vfs/procfs.rs"]
+mod procfs;
 use pipe::{PIPE_BUF, Pipes};
 #[path = "vfs/ram.rs"]
 mod ram;
 #[path = "vfs/rename.rs"]
 mod rename;
+#[path = "vfs/statfs.rs"]
+mod statfs;
 #[path = "vfs/times.rs"]
 mod times;
 use ram::{FIRST_INODE, Ram};
@@ -135,7 +139,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < FIRST_INODE
+        fs.inode_limit() < procfs::ROOT
     }
 
     pub(crate) fn start_case(&mut self, cwd: u32, workspace: Option<&'static str>) {
@@ -264,7 +268,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 34 | 35 | 38 | 46 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
+        matches!(id, 17 | 23..=25 | 34 | 35 | 38 | 43 | 44 | 46 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
     }
 
     pub(crate) fn syscall<U: User, R: ReadAt>(
@@ -283,6 +287,12 @@ impl FileState {
             34 => self.mkdir::<U, R>(fs, a, b, c as u16),
             35 => self.unlink::<U, R>(fs, a, b, c),
             38 | 276 => self.rename::<U, R>(fs, a, b, c, d, if id == 38 { 0 } else { e }),
+            43 => self
+                .metadata_at::<U, R>(fs, AT_FDCWD as usize, a, 0)
+                .and_then(|node| statfs::write::<U, R>(fs, node.inode, b)),
+            44 => self
+                .fd_metadata(fs, a)
+                .and_then(|node| statfs::write::<U, R>(fs, node.inode, b)),
             46 => self.truncate(a, b as i64),
             49 => self.chdir::<U, R>(fs, a),
             56 => self.open::<U, R>(fs, a, b, c, d as u16),
@@ -363,7 +373,7 @@ impl FileState {
             return Err(-13); // EACCES
         }
         let meta = self.metadata(fs, inode)?;
-        if !meta.is_file() {
+        if !meta.is_file() || procfs::is_proc(inode) {
             return Err(-19);
         }
         if offset as u64 >= meta.size {
@@ -586,7 +596,9 @@ impl FileState {
     }
 
     fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
-        if inode >= FIRST_INODE {
+        if let Some(node) = procfs::metadata(inode) {
+            Ok(node)
+        } else if inode >= FIRST_INODE {
             self.ram.metadata(inode)
         } else {
             fs.metadata(inode).map_err(errno)
@@ -605,6 +617,17 @@ impl FileState {
         }
         if name == b"." || (name == b".." && parent == ext4::ROOT) {
             return Ok(directory);
+        }
+        if parent == ext4::ROOT && name == b"proc" {
+            return self.metadata(fs, procfs::ROOT);
+        }
+        if parent == procfs::ROOT {
+            let inode = match name {
+                b".." => ext4::ROOT,
+                b"mounts" => procfs::MOUNTS,
+                _ => return Err(ENOENT),
+            };
+            return self.metadata(fs, inode);
         }
         if name == b".." && parent >= FIRST_INODE {
             return self.metadata(fs, self.ram.parent(parent)?);
@@ -723,6 +746,10 @@ impl FileState {
         }
         if name.len() > 255 {
             return Err(ENAMETOOLONG);
+        }
+        // Creation, unlink and rename all enter through this parent lookup.
+        if parent.inode == procfs::ROOT {
+            return Err(EROFS);
         }
         Ok((parent.inode, name.as_bytes()))
     }
@@ -905,8 +932,15 @@ impl FileState {
         let mut cursor = result.len() - 1;
         let mut directory = self.processes[self.active].cwd;
         while directory != ext4::ROOT {
-            if directory >= FIRST_INODE {
-                let name = self.ram.linked_name(directory)?;
+            if directory >= FIRST_INODE || directory == procfs::ROOT {
+                let (name, parent) = if directory == procfs::ROOT {
+                    (b"proc".as_slice(), ext4::ROOT)
+                } else {
+                    (
+                        self.ram.linked_name(directory)?,
+                        self.ram.parent(directory)?,
+                    )
+                };
                 if name.len() >= cursor {
                     return Err(ENAMETOOLONG);
                 }
@@ -914,7 +948,7 @@ impl FileState {
                 result[cursor..cursor + name.len()].copy_from_slice(name);
                 cursor -= 1;
                 result[cursor] = b'/';
-                directory = self.ram.parent(directory)?;
+                directory = parent;
                 continue;
             }
             let parent = self.lookup(fs, directory, b"..")?.inode;
@@ -1055,7 +1089,9 @@ impl FileState {
                     }
                     return Ok(count);
                 }
-                let count = if inode >= FIRST_INODE {
+                let count = if inode == procfs::MOUNTS {
+                    procfs::read_mounts(position, bytes)
+                } else if inode >= FIRST_INODE {
                     self.ram.read(inode, position, bytes)?
                 } else {
                     fs.read_file_at(inode, position, bytes).map_err(errno)?
@@ -1188,25 +1224,49 @@ impl FileState {
             true
         };
         let mut next = file.offset;
-        if inode >= FIRST_INODE {
+        // Disk entries precede the root's mount point and then RAM entries.
+        // The mount-point cookie is beyond the maximum EXT4 directory size.
+        const MOUNT_COOKIE: u64 = RAM_COOKIE - 1;
+        if inode == procfs::ROOT {
+            for (index, &(child, kind, name)) in
+                procfs::ENTRIES.iter().enumerate().skip(next as usize)
+            {
+                let cookie = index as u64 + 1;
+                if !emit(child, kind, name, cookie) {
+                    break;
+                }
+                next = cookie;
+            }
+        } else if inode >= FIRST_INODE {
             if next == 0 && emit(inode, 4, b".", 1) {
                 next = 1;
             }
             if next == 1 && emit(self.ram.parent(inode)?, 4, b"..", RAM_COOKIE) {
                 next = RAM_COOKIE;
             }
-        } else if next < RAM_COOKIE {
+        } else if next < MOUNT_COOKIE {
             next = fs
                 .read_directory(inode, next, |entry| {
+                    if inode == ext4::ROOT && entry.name == b"proc" {
+                        return true; // The mount point shadows any lower entry.
+                    }
                     let kind = [0, 8, 4, 2, 6, 1, 12, 10][usize::from(entry.kind)];
                     emit(entry.inode, kind, entry.name, entry.next)
                 })
                 .map_err(errno)?;
             if next == self.metadata(fs, inode)?.size {
-                next = RAM_COOKIE;
+                next = if inode == ext4::ROOT {
+                    MOUNT_COOKIE
+                } else {
+                    RAM_COOKIE
+                };
             }
         }
-        if next >= RAM_COOKIE {
+        if inode == ext4::ROOT && next == MOUNT_COOKIE && emit(procfs::ROOT, 4, b"proc", RAM_COOKIE)
+        {
+            next = RAM_COOKIE;
+        }
+        if inode != procfs::ROOT && next >= RAM_COOKIE {
             for (index, child, kind, name) in self.ram.children(inode, (next - RAM_COOKIE) as usize)
             {
                 let cookie = RAM_COOKIE + index as u64 + 1;
