@@ -23,8 +23,9 @@ pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<
     if !node.is_directory() {
         return Err(ext4::Error::NotDirectory);
     }
-    FILES.exclusive_access().start_case(node.inode, workspace);
-    Ok(())
+    FILES
+        .exclusive_access()
+        .start_case(&mut fs, node.inode, workspace)
 }
 
 fn with_files<T>(

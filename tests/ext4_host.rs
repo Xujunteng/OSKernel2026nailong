@@ -271,7 +271,7 @@ fn shared_file_pages_alias_syscalls_and_outlive_unlink_and_close() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
-    files.reset(2);
+    files.reset(&mut fs, 2);
     let cwd = -100isize as usize;
     HostUser::store(0, b"mapped\0").unwrap();
     HostUser::store(16, b"abc").unwrap();
@@ -353,7 +353,7 @@ fn mapped_disk_pages_check_access_keep_offsets_and_zero_pad_eof() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
-    files.reset(2);
+    files.reset(&mut fs, 2);
     HostUser::store(0, b"file\0").unwrap();
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 56, [-100isize as usize, 0, 0, 0, 0, 0]),
@@ -396,7 +396,7 @@ fn fork_inherits_offsets_but_keeps_separate_fd_tables() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(2);
+    files.reset(&mut fs, 2);
     files.select_process(2).unwrap();
     HostUser::store(0, b"file\0").unwrap();
     let cwd = -100isize as usize;
@@ -430,7 +430,7 @@ fn exec_reads_complete_images_from_cwd_and_preserves_state_on_failure() {
     put16(&mut image.0, 8192 + 2 * 256, 0o100755);
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(2);
+    files.reset(&mut fs, 2);
     let cwd = -100isize as usize;
     HostUser::store(0, b"dir\0").unwrap();
     assert_eq!(
@@ -494,7 +494,7 @@ fn successful_exec_closes_only_the_callers_flagged_descriptors() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(2);
+    files.reset(&mut fs, 2);
     files.select_process(2).unwrap();
     HostUser::store(0, b"file\0").unwrap();
     assert_eq!(
@@ -534,7 +534,7 @@ fn dup_retains_shared_offset_and_uses_per_descriptor_cloexec() {
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
     assert!(vfs::FileState::supports(&fs));
-    files.reset(2);
+    files.reset(&mut fs, 2);
     HostUser::store(0, b"file\0").unwrap();
     let mut call = |id, a, b, c| {
         assert!(vfs::FileState::handles(id));
@@ -558,7 +558,7 @@ fn faccessat_checks_real_files_permissions_and_directory_fds() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(ext4::ROOT);
+    files.reset(&mut fs, ext4::ROOT);
     let cwd = -100isize as usize;
     HostUser::store(0, b"file\0").unwrap();
     HostUser::store(16, b"/file\0").unwrap();
@@ -591,7 +591,7 @@ fn temporary_file_writes_append_sparse_truncate_and_survive_unlink() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(2);
+    files.reset(&mut fs, 2);
     HostUser::store(0, b"temp\0").unwrap();
     HostUser::store(16, b"abcde").unwrap();
     HostUser::store(32, b"file\0").unwrap();
@@ -631,7 +631,9 @@ fn directory_index_checks_all_blocks_before_serving_a_lookup() {
         second[6..12].copy_from_slice(b"\x04\x01more");
         let mut fs = Ext4::open(&mut image).unwrap();
         let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-        files.reset(2);
+        // Simulate a directory read failure after a successful workspace setup.
+        let mut initial = sample();
+        files.reset(&mut Ext4::open(&mut initial).unwrap(), ext4::ROOT);
         HostUser::store(0, b"file\0").unwrap();
         HostUser::store(8, b"more\0").unwrap();
         let cwd = -100isize as usize;
@@ -652,7 +654,7 @@ fn utimensat_requires_realtime_and_preserves_omitted_fields() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(2);
+    files.reset(&mut fs, 2);
     HostUser::store(16, b"stamped\0").unwrap();
     HostUser::store(32, b"file\0").unwrap();
     let cwd = -100isize as usize;
@@ -687,7 +689,7 @@ fn positional_vectors_write_real_bytes_without_changing_shared_offset() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(2);
+    files.reset(&mut fs, 2);
     HostUser::store(0, b"vectors\0").unwrap();
     HostUser::store(32, b"abc").unwrap();
     HostUser::store(48, b"defg").unwrap();
@@ -718,6 +720,91 @@ fn positional_vectors_write_real_bytes_without_changing_shared_offset() {
 }
 
 #[test]
+fn tmp_uses_ram_and_shares_the_case_workspace_lifetime() {
+    use vfs::User;
+    let mut image = sample();
+    let original = image.0.clone();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"/tmp\0").unwrap();
+    HostUser::store(16, b"/tmp/scratch\0").unwrap();
+    HostUser::store(40, b"hello").unwrap();
+    files
+        .start_case(&mut fs, ext4::ROOT, Some("tmp-test"))
+        .unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 79, [cwd, 0, 256, 0, 0, 0]),
+        0
+    );
+    USER.with_borrow(|mem| {
+        assert_eq!(
+            u32::from_le_bytes(mem[272..276].try_into().unwrap()),
+            0o041777
+        )
+    });
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 16, 0o302, 0o600, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 40, 5, 0, 0, 0]),
+        5
+    );
+    files
+        .start_case(&mut fs, ext4::ROOT, Some("tmp-test"))
+        .unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 16, 0, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 63, [3, 56, 5, 0, 0, 0]),
+        5
+    );
+    USER.with_borrow(|mem| assert_eq!(&mem[56..61], b"hello"));
+    files.reset(&mut fs, ext4::ROOT);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 16, 0, 0, 0, 0]),
+        -2
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o200000, 0, 0, 0]),
+        3
+    );
+    assert_eq!(image.0, original);
+}
+
+#[test]
+fn tmp_setup_keeps_lower_entries_and_propagates_lookup_errors() {
+    use vfs::User;
+    let mut image = sample();
+    let dir = 3 * 4096;
+    // A lower symlink named tmp can point to an existing workspace.
+    image.0[dir + 6..dir + 11].copy_from_slice(b"\x03\x07tmp");
+    let inode = 8192 + 2 * 256;
+    put16(&mut image.0, inode, 0o120777);
+    put32(&mut image.0, inode + 4, 1);
+    put32(&mut image.0, inode + 0x20, 0);
+    image.0[inode + 0x28] = b'/';
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    HostUser::store(0, b"/tmp\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 78, [(-100isize) as usize, 0, 32, 8, 0, 0]),
+        1
+    );
+    USER.with_borrow(|mem| assert_eq!(mem[32], b'/'));
+    put16(&mut image.0, dir + 4, 0);
+    let mut broken = Ext4::open(&mut image).unwrap();
+    assert_eq!(
+        files.start_case(&mut broken, ext4::ROOT, None),
+        Err(Error::CorruptMetadata)
+    );
+}
+
+#[test]
 fn workspace_retains_linked_files_only_in_matching_scope() {
     use vfs::User;
     let mut image = sample();
@@ -726,7 +813,7 @@ fn workspace_retains_linked_files_only_in_matching_scope() {
     HostUser::store(0, b"kept\0").unwrap();
     HostUser::store(16, b"bytes").unwrap();
     let cwd = -100isize as usize;
-    files.start_case(2, Some("group-musl"));
+    files.start_case(&mut fs, 2, Some("group-musl")).unwrap();
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o600, 0, 0]),
         3
@@ -735,7 +822,7 @@ fn workspace_retains_linked_files_only_in_matching_scope() {
         files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 5, 0, 0, 0]),
         5
     );
-    files.start_case(2, Some("group-musl"));
+    files.start_case(&mut fs, 2, Some("group-musl")).unwrap();
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 63, [3, 32, 5, 0, 0, 0]),
         -9
@@ -749,7 +836,7 @@ fn workspace_retains_linked_files_only_in_matching_scope() {
         5
     );
     USER.with_borrow(|user| assert_eq!(&user[32..37], b"bytes"));
-    files.start_case(2, Some("group-glibc"));
+    files.start_case(&mut fs, 2, Some("group-glibc")).unwrap();
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]),
         -2
@@ -762,7 +849,7 @@ fn rename_preserves_open_files_cwd_and_lower_namespace() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(2);
+    files.reset(&mut fs, 2);
     for (address, name) in [
         (0, &b"from\0"[..]),
         (16, b"to\0"),
@@ -805,7 +892,7 @@ fn nonblocking_pipe_poll_and_duplicate_writer_lifetime() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(2);
+    files.reset(&mut fs, 2);
     HostUser::store(8, b"abcde").unwrap();
     HostUser::store(32, &[3, 0, 0, 0, 1, 0, 0, 0]).unwrap();
     HostUser::store(48, &[0; 16]).unwrap();
@@ -838,7 +925,7 @@ fn blocking_pipe_retries_preserve_atomic_writes_and_signal_only_real_changes() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(ext4::ROOT);
+    files.reset(&mut fs, ext4::ROOT);
     let mut call = |id, fd, ptr, len| {
         let before = files.pipe_generation();
         let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0]);
@@ -871,7 +958,7 @@ fn pipe_readv_returns_partial_progress_and_retries_until_last_writer_closes() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(ext4::ROOT);
+    files.reset(&mut fs, ext4::ROOT);
     let mut call = |id, fd, ptr, len| {
         let before = files.pipe_generation();
         let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0]);
@@ -899,7 +986,7 @@ fn proc_mounts_is_a_read_only_file_with_normal_fd_offsets() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(ext4::ROOT);
+    files.reset(&mut fs, ext4::ROOT);
     let cwd = -100isize as usize;
     HostUser::store(0, b"/proc\0").unwrap();
     HostUser::store(16, b"mounts\0").unwrap();
@@ -938,7 +1025,7 @@ fn statfs_reports_the_mounted_ext4_capacity_separately_from_proc() {
     put32(sb, 0x248, 3); // Metadata overhead in clusters. One cluster is one block here.
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(ext4::ROOT);
+    files.reset(&mut fs, ext4::ROOT);
     HostUser::store(0, b"/\0").unwrap();
     HostUser::store(16, b"/proc/mounts\0").unwrap();
     HostUser::store(32, b"/absent\0").unwrap();
@@ -970,7 +1057,7 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
     image.0[3 * 4096 + 8..3 * 4096 + 12].copy_from_slice(b"proc");
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(ext4::ROOT);
+    files.reset(&mut fs, ext4::ROOT);
     HostUser::store(0, b"/\0").unwrap();
     HostUser::store(16, b"proc\0").unwrap();
 
@@ -996,7 +1083,7 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
             0
         );
     };
-    entries(root as usize, &[(b"proc", 4)]);
+    entries(root as usize, &[(b"proc", 4), (b"tmp", 4)]);
     entries(dir as usize, &[(b".", 4), (b"..", 4), (b"mounts", 8)]);
     HostUser::store(32, b"meminfo\0").unwrap();
     assert_eq!(
@@ -1012,7 +1099,7 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
-    files.reset(ext4::ROOT);
+    files.reset(&mut fs, ext4::ROOT);
     files.proc_exec(
         0,
         "/musl/busybox",
@@ -1090,7 +1177,7 @@ fn proc_meminfo_tracks_ram_file_pages_and_matches_sysinfo() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = LA_FILES.lock().unwrap_or_else(|err| err.into_inner());
-    files.reset(ext4::ROOT);
+    files.reset(&mut fs, ext4::ROOT);
     let mut call =
         |files: &mut vfs::FileState, id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
     HostUser::store(0, b"/proc/meminfo\0").unwrap();
@@ -1203,7 +1290,7 @@ fn rtc_reads_the_clock_through_real_descriptors_and_preserves_disk_children() {
         }
         let mut fs = Ext4::open(&mut image).unwrap();
         files.attach_rtc(&mut fs, read_clock).unwrap();
-        files.reset(ext4::ROOT);
+        files.reset(&mut fs, ext4::ROOT);
         let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
         HostUser::store(0, b"/dev/rtc0\0").unwrap();
         HostUser::store(32, b"/dev\0").unwrap();
@@ -1266,7 +1353,7 @@ fn ram_symlinkat_readlink_and_exec_follow_ext4_and_ram_names() {
     put16(&mut image.0, 8192 + 2 * 256, 0o100755);
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
-    files.reset(2);
+    files.reset(&mut fs, 2);
     let cwd = -100isize as usize;
     for (p, value) in [
         (0, b"tools\0".as_slice()),
@@ -1359,7 +1446,7 @@ fn failed_symlinkat_creation_does_not_publish_an_empty_link() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
-    files.reset(2);
+    files.reset(&mut fs, 2);
     let cwd = -100isize as usize;
     for (addr, name) in [(0, b"a\0"), (2, b"b\0"), (4, b"c\0")] {
         HostUser::store(addr, name).unwrap();

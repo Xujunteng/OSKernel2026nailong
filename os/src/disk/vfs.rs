@@ -169,7 +169,12 @@ impl FileState {
         fs.inode_limit() < rtc::RTC0
     }
 
-    pub(crate) fn start_case(&mut self, cwd: u32, workspace: Option<&'static str>) {
+    pub(crate) fn start_case<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        cwd: u32,
+        workspace: Option<&'static str>,
+    ) -> core::result::Result<(), ext4::Error> {
         self.directory_index.get_mut().invalidate();
         if workspace.is_some() && workspace == self.workspace {
             // Keep directory entries and file contents, but start the new case
@@ -181,7 +186,19 @@ impl FileState {
                 }
             }
         } else {
+            // Keep any image-supplied /tmp entry and its contents. Only a
+            // genuinely absent entry is supplied by the volatile workspace.
+            let need_tmp = match fs.child(ext4::ROOT, b"tmp") {
+                Ok(_) => false,
+                Err(ext4::Error::NotFound) => true,
+                Err(error) => return Err(error),
+            };
             self.ram.reset();
+            if need_tmp {
+                self.ram
+                    .add(ext4::ROOT, b"tmp", 0o041777)
+                    .expect("fresh RAM workspace has a free directory slot");
+            }
         }
         self.workspace = workspace;
         self.pipes.reset();
@@ -197,6 +214,7 @@ impl FileState {
         {
             self.install(fd, object, usize::from(fd != 0));
         }
+        Ok(())
     }
 
     pub(crate) fn select_process(&mut self, pid: usize) -> Result<()> {
@@ -291,8 +309,8 @@ impl FileState {
     }
 
     #[cfg(test)]
-    pub(crate) fn reset(&mut self, cwd: u32) {
-        self.start_case(cwd, None);
+    pub(crate) fn reset<R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, cwd: u32) {
+        self.start_case(fs, cwd, None).unwrap();
     }
 
     pub(crate) fn handles(id: usize) -> bool {

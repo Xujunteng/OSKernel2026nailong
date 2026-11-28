@@ -136,7 +136,10 @@ pub fn run() -> ! {
             Ok(cwd) if cwd.is_directory() => cwd,
             _ => return Outcome::Load("cannot open case cwd"),
         };
-        files.start_case(cwd.inode, case.workspace);
+        if let Err(error) = files.start_case(&mut fs, cwd.inode, case.workspace) {
+            crate::suite::reportln!("[c-suite] workspace: {:?}", error);
+            return Outcome::Load("cannot prepare case workspace");
+        }
         let mut suite_files = la_user_cpu::SuiteFiles {
             descriptors: files,
             disk: &mut fs,
