@@ -210,6 +210,10 @@ impl Drop for PinnedFilePage {
     }
 }
 
+pub(crate) fn read_syslog(action: i32, address: usize, len: i32) -> isize {
+    super::syslog::syslog::<UserMemory>(action, address, len, mm::USER_END)
+}
+
 struct UserMemory;
 
 impl User for UserMemory {

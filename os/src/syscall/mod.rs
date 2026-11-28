@@ -60,6 +60,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         101 => crate::task::disk_suite::nanosleep(args[0], args[1]),
         SYSCALL_EXIT | 94 => sys_exit((args[0] & 0xff) as i32),
         SYSCALL_YIELD => sys_yield(),
+        116 => crate::disk::read_syslog(args[0] as i32, args[1], args[2] as i32),
         129 | 130 => signals::send(args[0], args[1], id == 130),
         131 => {
             // This profile has one thread per process; TGID must match TID.

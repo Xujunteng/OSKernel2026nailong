@@ -320,10 +320,11 @@ fn la_user_dispatch(
             };
         }
         #[cfg(feature = "la-suite")]
-        116 => crate::la_syslog::syslog(
+        116 => crate::la_syslog::syslog::<UserMemory>(
             context.regs[4] as i32,
             context.regs[5],
             context.regs[6] as i32,
+            crate::la::mm::USER_END,
         ),
         #[cfg(feature = "la-suite")]
         160 => {

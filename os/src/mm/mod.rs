@@ -34,7 +34,10 @@ pub(crate) use page_table::{
 pub(crate) use user_buffer::{UserAccess, UserStringError};
 
 #[cfg(feature = "disk-suite")]
-pub(crate) const SIGNAL_RETURN_ADDR: usize = (1 << 38) - crate::config::PAGE_SIZE;
+pub(crate) use user_buffer::USER_END;
+
+#[cfg(feature = "disk-suite")]
+pub(crate) const SIGNAL_RETURN_ADDR: usize = USER_END - crate::config::PAGE_SIZE;
 
 #[cfg(feature = "disk-suite")]
 pub(crate) fn user_instruction(token: usize, address: usize) -> bool {

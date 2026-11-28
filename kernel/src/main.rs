@@ -22,8 +22,6 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 mod la;
 
 mod console;
-#[cfg(feature = "la-suite")]
-mod klog;
 #[cfg(any(
     feature = "la-firstcase",
     all(
@@ -37,6 +35,7 @@ mod la_firstcase;
 #[cfg(feature = "la-suite")]
 mod la_signals;
 #[cfg(feature = "la-suite")]
+#[path = "../../common/linux_syslog.rs"]
 mod la_syslog;
 #[cfg(feature = "la-firstcase")]
 mod la_user_cpu;
