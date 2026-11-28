@@ -16,6 +16,8 @@ use pipe::{PIPE_BUF, Pipes};
 mod ram;
 #[path = "vfs/rename.rs"]
 mod rename;
+#[path = "vfs/rtc.rs"]
+mod rtc;
 #[path = "vfs/statfs.rs"]
 mod statfs;
 #[path = "vfs/times.rs"]
@@ -125,6 +127,7 @@ pub(crate) struct FileState {
     files: [Option<OpenFile>; MAX_FDS],
     ram: Ram,
     vm_memory: Option<fn() -> memory::MemoryPages>,
+    rtc: Option<rtc::Rtc>,
     pipes: Pipes,
     proc: procfs::Processes,
     directory_index: RefCell<DirIndex>,
@@ -139,6 +142,7 @@ impl FileState {
             files: [None; MAX_FDS],
             ram: Ram::new(pool),
             vm_memory: None,
+            rtc: None,
             pipes: Pipes::new(),
             proc: procfs::Processes::EMPTY,
             directory_index: RefCell::new(DirIndex::new()),
@@ -162,7 +166,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < procfs::FIRST
+        fs.inode_limit() < rtc::RTC0
     }
 
     pub(crate) fn start_case(&mut self, cwd: u32, workspace: Option<&'static str>) {
@@ -293,6 +297,7 @@ impl FileState {
 
     pub(crate) fn handles(id: usize) -> bool {
         matches!(id, 17 | 23..=25 | 34 | 35 | 38 | 43 | 44 | 46 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
+            || (id == 29 && cfg!(any(target_arch = "loongarch64", test)))
     }
 
     pub(crate) fn syscall<U: User, R: ReadAt>(
@@ -308,6 +313,7 @@ impl FileState {
             24 if c & !O_CLOEXEC == 0 && a != b => self.dup(a, Some(b), 0, c != 0),
             24 => Err(EINVAL),
             25 => self.fcntl(a, b, c),
+            29 => self.ioctl::<U>(a, b, c),
             34 => self.mkdir::<U, R>(fs, a, b, c as u16),
             35 => self.unlink::<U, R>(fs, a, b, c),
             38 | 276 => self.rename::<U, R>(fs, a, b, c, d, if id == 38 { 0 } else { e }),
@@ -560,6 +566,7 @@ impl FileState {
                 let (ready, always) = match file.object {
                     Object::PipeRead(index) => self.pipes.events(index, true),
                     Object::PipeWrite(index) => self.pipes.events(index, false),
+                    Object::Node(rtc::RTC0) => (0, 0), // No RTC interrupt events.
                     // Poll on a regular file completes immediately. Console
                     // output is synchronous and suite input is always at EOF.
                     Object::Node(_) | Object::Stdin | Object::Console => {
@@ -620,7 +627,9 @@ impl FileState {
     }
 
     fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
-        if procfs::is_proc(inode) {
+        if matches!(inode, rtc::DEV | rtc::RTC0) {
+            Ok(rtc::metadata(inode))
+        } else if procfs::is_proc(inode) {
             self.proc.metadata(inode)
         } else if inode >= FIRST_INODE {
             self.ram.metadata(inode)
@@ -644,6 +653,18 @@ impl FileState {
         }
         if parent == ext4::ROOT && name == b"proc" {
             return self.metadata(fs, procfs::ROOT);
+        }
+        if let Some((inode, _, child)) = self.rtc.and_then(|rtc| rtc.entry(parent))
+            && name == child
+        {
+            return Ok(rtc::metadata(inode));
+        }
+        if parent == rtc::DEV {
+            return if name == b".." {
+                self.metadata(fs, ext4::ROOT)
+            } else {
+                Err(ENOENT)
+            };
         }
         if procfs::is_proc(parent) {
             return self.metadata(
@@ -770,7 +791,7 @@ impl FileState {
             return Err(ENAMETOOLONG);
         }
         // Creation, unlink and rename all enter through this parent lookup.
-        if procfs::is_proc(parent.inode) {
+        if procfs::is_proc(parent.inode) || parent.inode == rtc::DEV {
             return Err(EROFS);
         }
         Ok((parent.inode, name.as_bytes()))
@@ -917,7 +938,7 @@ impl FileState {
         if file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
             return Err(EROFS);
         }
-        if !file.is_file() && !file.is_directory() {
+        if !file.is_file() && !file.is_directory() && file.inode != rtc::RTC0 {
             return Err(EINVAL);
         }
         if flags & O_TRUNC != 0 {
@@ -954,9 +975,11 @@ impl FileState {
         let mut cursor = result.len() - 1;
         let mut directory = self.processes[self.active].cwd;
         while directory != ext4::ROOT {
-            if directory >= FIRST_INODE || procfs::is_proc(directory) {
+            if directory >= FIRST_INODE || procfs::is_proc(directory) || directory == rtc::DEV {
                 let mut pid_name = [0; 10];
-                let (name, parent) = if procfs::is_proc(directory) {
+                let (name, parent) = if directory == rtc::DEV {
+                    (b"dev".as_slice(), ext4::ROOT)
+                } else if procfs::is_proc(directory) {
                     self.proc.dir_name(directory, &mut pid_name)?
                 } else {
                     (
@@ -1024,6 +1047,9 @@ impl FileState {
         let Object::Node(inode) = file.object else {
             return Err(ESPIPE);
         };
+        if inode == rtc::RTC0 {
+            return Err(ESPIPE);
+        }
         let meta = self.metadata(fs, inode)?;
         if meta.is_directory() && !(whence == 0 && delta == 0) && !(whence == 1 && delta == 0) {
             return Err(EINVAL);
@@ -1090,6 +1116,10 @@ impl FileState {
                     .isolated();
             }
             Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ESPIPE),
+            Object::Node(rtc::RTC0) => {
+                // Raw RTC reads wait for interrupts. Only calendar ioctls are supported.
+                return Err(if offset.is_some() { ESPIPE } else { -95 });
+            }
             Object::Node(inode) => {
                 let meta = self.metadata(fs, inode)?;
                 if meta.is_directory() {
@@ -1208,7 +1238,7 @@ impl FileState {
         // Disk nodes are immutable and RAM writes already reach the volatile
         // backing pages before returning. Neither has pending storage I/O.
         match self.open_file(fd)?.1.object {
-            Object::Node(_) => Ok(0),
+            Object::Node(inode) if inode != rtc::RTC0 => Ok(0),
             _ => Err(EINVAL),
         }
     }
@@ -1249,11 +1279,20 @@ impl FileState {
         let mut next = file.offset;
         // Disk entries precede the root's mount point and then RAM entries.
         // The mount-point cookie is beyond the maximum EXT4 directory size.
-        const MOUNT_COOKIE: u64 = RAM_COOKIE - 1;
+        const MOUNT_COOKIE: u64 = RAM_COOKIE - 2;
+        const DEVICE_COOKIE: u64 = RAM_COOKIE - 1;
+        let device_entry = self.rtc.and_then(|rtc| rtc.entry(inode));
         if procfs::is_proc(inode) {
             next = self
                 .proc
                 .entries(inode, next, self.vm_memory.is_some(), &mut emit);
+        } else if inode == rtc::DEV {
+            if next == 0 && emit(inode, 4, b".", 1) {
+                next = 1;
+            }
+            if next == 1 && emit(ext4::ROOT, 4, b"..", DEVICE_COOKIE) {
+                next = DEVICE_COOKIE;
+            }
         } else if inode >= FIRST_INODE {
             if next == 0 && emit(inode, 4, b".", 1) {
                 next = 1;
@@ -1264,7 +1303,9 @@ impl FileState {
         } else if next < MOUNT_COOKIE {
             next = fs
                 .read_directory(inode, next, |entry| {
-                    if inode == ext4::ROOT && entry.name == b"proc" {
+                    if (inode == ext4::ROOT && entry.name == b"proc")
+                        || device_entry.is_some_and(|(_, _, name)| entry.name == name)
+                    {
                         return true; // The mount point shadows any lower entry.
                     }
                     let kind = [0, 8, 4, 2, 6, 1, 12, 10][usize::from(entry.kind)];
@@ -1272,14 +1313,16 @@ impl FileState {
                 })
                 .map_err(errno)?;
             if next == self.metadata(fs, inode)?.size {
-                next = if inode == ext4::ROOT {
-                    MOUNT_COOKIE
-                } else {
-                    RAM_COOKIE
-                };
+                next = MOUNT_COOKIE;
             }
         }
-        if inode == ext4::ROOT && next == MOUNT_COOKIE && emit(procfs::ROOT, 4, b"proc", RAM_COOKIE)
+        if next == MOUNT_COOKIE
+            && (inode != ext4::ROOT || emit(procfs::ROOT, 4, b"proc", DEVICE_COOKIE))
+        {
+            next = DEVICE_COOKIE;
+        }
+        if next == DEVICE_COOKIE
+            && device_entry.is_none_or(|(child, kind, name)| emit(child, kind, name, RAM_COOKIE))
         {
             next = RAM_COOKIE;
         }
@@ -1388,7 +1431,10 @@ fn read_iovec<U: User>(address: usize) -> Result<(usize, usize)> {
 
 fn write_stat<U: User>(ptr: usize, meta: Metadata) -> Result<usize> {
     let mut bytes = [0; 128];
-    // Linux asm-generic 64-bit struct stat. Pads and unsupported device fields are zero.
+    // Linux asm-generic 64-bit struct stat (minor zero for rtc0).
+    if meta.inode == rtc::RTC0 {
+        bytes[32..40].copy_from_slice(&(u64::from(rtc::MAJOR) << 8).to_le_bytes());
+    }
     for (offset, value) in [
         (8, meta.inode as u64),
         (48, meta.size),
@@ -1417,7 +1463,10 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata) -> Result<usize> {
 
 fn write_statx<U: User>(ptr: usize, meta: Metadata) -> Result<usize> {
     let mut bytes = [0; 256];
-    // Linux statx reports which fields are available, including basic timestamps.
+    // Linux statx writes the device major and minor as separate u32s.
+    if meta.inode == rtc::RTC0 {
+        bytes[128..132].copy_from_slice(&rtc::MAJOR.to_le_bytes());
+    }
     for (offset, value) in [
         (0, 0x07ffu32),
         (4, 4096),

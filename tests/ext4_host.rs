@@ -1065,3 +1065,97 @@ fn proc_meminfo_tracks_ram_file_pages_and_matches_sysinfo() {
         (before.free, before.shared, before.cached)
     );
 }
+
+#[test]
+fn rtc_reads_the_clock_through_real_descriptors_and_preserves_disk_children() {
+    use vfs::User;
+    const CWD: usize = (-100isize) as usize;
+    const RD_TIME: usize = 0x8024_7009;
+    thread_local! {
+        static SAMPLE: std::cell::Cell<Option<[u8;36]>> = const { std::cell::Cell::new(None) };
+    }
+    static mut POOL: vfs::FilePages = vfs::FilePages::new();
+    // SAFETY: only this test uses the pool and all access goes through this mutex.
+    static RTC_FILES: std::sync::Mutex<vfs::FileState> =
+        std::sync::Mutex::new(vfs::FileState::new(unsafe {
+            &mut *core::ptr::addr_of_mut!(POOL)
+        }));
+    let mut files = RTC_FILES.lock().unwrap_or_else(|err| err.into_inner());
+    let read_clock = || SAMPLE.with(std::cell::Cell::get);
+    for disk_has_dev in [false, true] {
+        let mut image = sample();
+        if disk_has_dev {
+            // Split the existing root entry, add /dev (inode 4, block 6) and
+            // place a link to the original file there under the name "note".
+            let root = 3 * 4096;
+            put16(&mut image.0, root + 4, 12);
+            put32(&mut image.0, root + 12, 4);
+            put16(&mut image.0, root + 16, 4084);
+            image.0[root + 18..root + 23].copy_from_slice(b"\x03\x02dev");
+            let table = 2 * 4096;
+            image
+                .0
+                .copy_within(table + 256..table + 512, table + 3 * 256);
+            put32(&mut image.0, table + 3 * 256 + 0x3c, 6);
+            let dir = 6 * 4096;
+            put32(&mut image.0, dir, 3);
+            put16(&mut image.0, dir + 4, 4096);
+            image.0[dir + 6..dir + 12].copy_from_slice(b"\x04\x01note");
+        }
+        let mut fs = Ext4::open(&mut image).unwrap();
+        files.attach_rtc(&mut fs, read_clock).unwrap();
+        files.reset(ext4::ROOT);
+        let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+        HostUser::store(0, b"/dev/rtc0\0").unwrap();
+        HostUser::store(32, b"/dev\0").unwrap();
+        HostUser::store(64, b"rtc0\0").unwrap();
+        HostUser::store(96, b"/file\0").unwrap();
+        HostUser::store(128, b"note\0").unwrap();
+        let dev = call(56, [CWD, 32, 0o200000, 0, 0, 0]);
+        assert!(dev >= 0);
+        let size = call(61, [dev as usize, 400, 512, 0, 0, 0]);
+        assert!(size > 0);
+        USER.with_borrow(|mem| {
+            let mut data = &mem[400..400 + size as usize];
+            let mut rtc_count = 0;
+            let mut notes = 0;
+            while !data.is_empty() {
+                let len = u16::from_le_bytes(data[16..18].try_into().unwrap()) as usize;
+                assert!((20..=data.len()).contains(&len));
+                let name = data[19..len].split(|&byte| byte == 0).next().unwrap();
+                if name == b"rtc0" {
+                    assert_eq!(data[18], 2); // DT_CHR
+                    rtc_count += 1;
+                }
+                notes += usize::from(name == b"note");
+                data = &data[len..];
+            }
+            assert_eq!((rtc_count, notes), (1, usize::from(disk_has_dev)));
+        });
+        if disk_has_dev {
+            assert!(call(56, [dev as usize, 128, 0, 0, 0, 0]) >= 0);
+        }
+        let abs = call(56, [CWD, 0, 0, 0, 0, 0]);
+        let rel = call(56, [dev as usize, 64, 0, 0, 0, 0]);
+        let plain = call(56, [CWD, 96, 0, 0, 0, 0]);
+        assert!(abs >= 0 && rel >= 0 && plain >= 0);
+        let copy = call(23, [abs as usize, 0, 0, 0, 0, 0]);
+        assert!(copy >= 0);
+        assert_eq!(call(57, [abs as usize, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(29, [abs as usize, RD_TIME, 256, 0, 0, 0]), -9);
+        assert_eq!(call(29, [plain as usize, RD_TIME, 256, 0, 0, 0]), -25);
+        assert_eq!(call(29, [copy as usize, 0xdead, 256, 0, 0, 0]), -25);
+        SAMPLE.set(Some([0x3c; 36]));
+        HostUser::store(255, &[0xa5; 38]).unwrap();
+        // The disk musl ioctl wrapper sign-extends the 32-bit request in $a1.
+        let musl_request = RD_TIME as i32 as isize as usize;
+        assert_eq!(call(29, [copy as usize, musl_request, 256, 0, 0, 0]), 0);
+        USER.with_borrow(|mem| {
+            assert_eq!((mem[255], mem[292]), (0xa5, 0xa5));
+            assert_eq!(&mem[256..292], &[0x3c; 36]);
+        });
+        assert_eq!(call(29, [rel as usize, RD_TIME, 1000, 0, 0, 0]), -14);
+        SAMPLE.set(None);
+        assert_eq!(call(29, [rel as usize, RD_TIME, 256, 0, 0, 0]), -5);
+    }
+}

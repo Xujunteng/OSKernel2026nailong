@@ -20,29 +20,87 @@ fn read(offset: usize) -> u32 {
     unsafe { read_volatile((BASE + offset) as *const u32) }
 }
 
-fn seconds_since_epoch(year: u32, calendar: u32) -> Option<u64> {
-    const MONTH_START: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-    let leap_years_before = |y: u32| (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400;
-    let month = calendar >> 26;
-    let day = (calendar >> 21) & 31;
-    if !(1970..=2554).contains(&year) || !(1..=12).contains(&month) || day == 0 {
-        return None;
-    }
-    let leap_day = month > 2 && leap_years_before(year + 1) != leap_years_before(year);
-    let days = (year - 1970) * 365 + leap_years_before(year) - leap_years_before(1970)
-        + MONTH_START[month as usize - 1]
-        + u32::from(leap_day)
-        + day
-        - 1;
-    Some(
-        u64::from(days) * 86_400
-            + u64::from((calendar >> 16) & 31) * 3600
-            + u64::from((calendar >> 10) & 63) * 60
-            + u64::from((calendar >> 4) & 63),
-    )
+/// One coherent reading of the LS7A time-of-year registers.
+struct Calendar {
+    year: u32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
 }
 
-fn sample() -> Option<(u64, u32)> {
+impl Calendar {
+    fn decode(year: u32, raw: u32) -> Option<Self> {
+        let date = Self {
+            year,
+            month: raw >> 26,
+            day: (raw >> 21) & 31,
+            hour: (raw >> 16) & 31,
+            minute: (raw >> 10) & 63,
+            second: (raw >> 4) & 63,
+        };
+        let days_in_month = match date.month {
+            2 => 28 + u32::from(date.is_leap_year()),
+            4 | 6 | 9 | 11 => 30,
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            _ => return None,
+        };
+        ((1970..=i32::MAX as u32).contains(&year)
+            && (1..=days_in_month).contains(&date.day)
+            && date.hour < 24
+            && date.minute < 60
+            && date.second < 60)
+            .then_some(date)
+    }
+
+    fn is_leap_year(&self) -> bool {
+        self.year.is_multiple_of(4)
+            && (!self.year.is_multiple_of(100) || self.year.is_multiple_of(400))
+    }
+
+    /// January 1 is day 1, as in Linux rtc_time64_to_tm's rtc_time.tm_yday.
+    fn day_of_year(&self) -> u32 {
+        const MONTH_START: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+        MONTH_START[(self.month - 1) as usize]
+            + self.day
+            + u32::from(self.month > 2 && self.is_leap_year())
+    }
+
+    fn days_since_epoch(&self) -> u64 {
+        let leaps_before = |y: u64| (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400;
+        (u64::from(self.year) - 1970) * 365 + leaps_before(u64::from(self.year))
+            - leaps_before(1970)
+            + u64::from(self.day_of_year() - 1)
+    }
+
+    fn unix_seconds(&self) -> u64 {
+        self.days_since_epoch() * 86_400
+            + u64::from(self.hour * 3600 + self.minute * 60 + self.second)
+    }
+
+    fn rtc_time(&self) -> [u8; 36] {
+        // Linux UAPI struct rtc_time has nine 32-bit ints. UTC has no DST;
+        // the Unix epoch was Thursday (weekday 4 when Sunday is 0).
+        let mut bytes = [0; 36];
+        for (out, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([
+            self.second,
+            self.minute,
+            self.hour,
+            self.day,
+            self.month - 1,
+            self.year - 1900,
+            ((self.days_since_epoch() + 4) % 7) as u32,
+            self.day_of_year(),
+            0,
+        ]) {
+            out.copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+fn sample() -> Option<(Calendar, u32)> {
     for _ in 0..8 {
         // The registers do not latch each other. A second transition also
         // covers month and year rollovers, so retry if the calendar changed.
@@ -50,7 +108,7 @@ fn sample() -> Option<(u64, u32)> {
         let year = 1900u32.checked_add(read(YEAR))?;
         let counter = read(COUNTER);
         if read(CALENDAR) == calendar {
-            return Some((seconds_since_epoch(year, calendar)?, counter));
+            return Some((Calendar::decode(year, calendar)?, counter));
         }
     }
     None
@@ -67,8 +125,8 @@ pub fn init() {
     // RTC the first new second arrives within 32768 counter ticks.
     for _ in 0..8_000_000 {
         if read(CALENDAR) != initial {
-            if let Some((seconds, counter)) = sample() {
-                let phase = counter.wrapping_sub((seconds as u32).wrapping_mul(HZ));
+            if let Some((date, counter)) = sample() {
+                let phase = counter.wrapping_sub((date.unix_seconds() as u32).wrapping_mul(HZ));
                 COUNTER_OFFSET.store(u64::from(phase), Ordering::Relaxed);
             }
             return;
@@ -80,8 +138,15 @@ pub fn init() {
     }
 }
 
+/// UTC calendar for RTC_RD_TIME, read directly from the enabled device.
+pub fn read_time() -> Option<[u8; 36]> {
+    let (date, _) = sample()?;
+    Some(date.rtc_time())
+}
+
 pub fn unix_nanoseconds() -> Option<u64> {
-    let (seconds, counter) = sample()?;
+    let (date, counter) = sample()?;
+    let seconds = date.unix_seconds();
     let ns = seconds.checked_mul(1_000_000_000)?;
     let Ok(offset) = u32::try_from(COUNTER_OFFSET.load(Ordering::Relaxed)) else {
         // Whole-second calendar time still works when calibration failed.
@@ -92,4 +157,66 @@ pub fn unix_nanoseconds() -> Option<u64> {
     // calibration skew at the second boundary instead of wrapping time back.
     let within_second = (counter.wrapping_sub(start) as i32).clamp(0, HZ as i32 - 1);
     ns.checked_add(within_second as u64 * 1_000_000_000 / u64::from(HZ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toy(month: u32, day: u32, hour: u32, minute: u32, second: u32) -> u32 {
+        month << 26 | day << 21 | hour << 16 | minute << 10 | second << 4
+    }
+
+    #[test]
+    fn calendar_and_epoch_agree_on_the_utc_leap_day_and_new_year() {
+        for (year, raw, epoch, fields) in [
+            (1970, toy(1, 1, 0, 0, 0), 0, [0, 0, 0, 1, 0, 70, 4, 1, 0]),
+            (
+                1999,
+                toy(12, 31, 23, 59, 59),
+                946684799,
+                [59, 59, 23, 31, 11, 99, 5, 365, 0],
+            ),
+            (
+                2000,
+                toy(1, 1, 0, 0, 0),
+                946684800,
+                [0, 0, 0, 1, 0, 100, 6, 1, 0],
+            ),
+            (
+                2000,
+                toy(2, 29, 12, 0, 0),
+                951825600,
+                [0, 0, 12, 29, 1, 100, 2, 60, 0],
+            ),
+            (
+                2100,
+                toy(3, 1, 0, 0, 0),
+                4107542400,
+                [0, 0, 0, 1, 2, 200, 1, 60, 0],
+            ),
+        ] {
+            let date = Calendar::decode(year, raw).unwrap();
+            assert_eq!(date.unix_seconds(), epoch);
+            for (bytes, expected) in date.rtc_time().as_chunks::<4>().0.iter().zip(fields) {
+                assert_eq!(i32::from_le_bytes(*bytes), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_calendar_words_are_rejected() {
+        for raw in [
+            toy(0, 1, 0, 0, 0),
+            toy(13, 1, 0, 0, 0),
+            toy(1, 0, 0, 0, 0),
+            toy(2, 29, 0, 0, 0),
+            toy(4, 31, 0, 0, 0),
+            toy(12, 1, 24, 0, 0),
+            toy(12, 1, 0, 60, 0),
+            toy(12, 1, 0, 0, 60),
+        ] {
+            assert!(Calendar::decode(2100, raw).is_none());
+        }
+    }
 }

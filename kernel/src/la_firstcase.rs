@@ -114,6 +114,9 @@ pub fn run() -> ! {
     );
     // SAFETY: same single-hart ownership as the ELF buffer.
     let files = unsafe { &mut *addr_of_mut!(SUITE_FILES) };
+    files
+        .attach_rtc(&mut fs, crate::la::rtc::read_time)
+        .expect("attach LoongArch RTC");
     let mut supervisor = la_user_cpu::SuiteSupervisor::new();
     platform::shutdown(suite::run(|case| {
         if case.bytes > buffer.len() {

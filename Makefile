@@ -128,6 +128,8 @@ test-elf:
 	rustc --edition=2024 --test os/src/sha256.rs -o build/sha256-tests
 	build/sha256-tests
 test: test-elf
+	rustc --edition=2024 --test kernel/src/la/rtc.rs -o build/la-rtc-tests
+	build/la-rtc-tests
 	rustc --edition=2024 --test common/linux_exec.rs -o build/linux-exec-tests
 	build/linux-exec-tests
 	rustc --edition=2024 --test common/linux_process_abi.rs -o build/linux-process-abi-tests
