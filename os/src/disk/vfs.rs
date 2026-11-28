@@ -164,7 +164,6 @@ impl FileState {
 
     /// The architecture supplies the user VM pool. Only publish memory totals
     /// when both that pool and the file-page pool can be accounted for.
-    #[cfg(any(target_arch = "loongarch64", test))]
     pub(crate) const fn with_vm_memory(mut self, provider: fn() -> memory::MemoryPages) -> Self {
         self.vm_memory = Some(provider);
         self
@@ -679,21 +678,18 @@ impl FileState {
         timeout: usize,
         sigmask: usize,
     ) -> Result<usize> {
-        let timeout = Self::poll_timeout::<U>(timeout, sigmask)?;
+        // The synchronous adapter has no process-level signal mask.
+        if sigmask != 0 {
+            return Err(ENOSYS);
+        }
+        let timeout = Self::poll_timeout::<U>(timeout)?;
         self.poll_ready::<U>(ptr, nfds, timeout.is_some_and(|limit| limit.is_zero()))?
             .0
             .ok_or(ENOSYS)
     }
 
-    /// Copy the relative timeout once before scheduling. Signal masks need
-    /// process-level signal support.
-    pub(crate) fn poll_timeout<U: User>(
-        timeout: usize,
-        sigmask: usize,
-    ) -> Result<Option<Duration>> {
-        if sigmask != 0 {
-            return Err(ENOSYS);
-        }
+    /// Copy the relative timeout before the calling task enters a wait queue.
+    pub(crate) fn poll_timeout<U: User>(timeout: usize) -> Result<Option<Duration>> {
         if timeout == 0 {
             return Ok(None);
         }

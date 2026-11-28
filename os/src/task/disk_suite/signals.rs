@@ -111,6 +111,7 @@ impl Event {
 pub(crate) struct ThreadSignals {
     pub(super) blocked: u64,
     actions: Arc<UPSafeCell<Dispositions>>,
+    restore_mask: Option<u64>,
     events: VecDeque<Event>,
 }
 
@@ -132,6 +133,7 @@ impl ThreadSignals {
         Self {
             blocked,
             actions: Arc::new(unsafe { UPSafeCell::new(table) }),
+            restore_mask: None,
             events: VecDeque::new(),
         }
     }
@@ -141,6 +143,7 @@ impl ThreadSignals {
             Self {
                 blocked: self.blocked,
                 actions: self.actions.clone(),
+                restore_mask: None,
                 events: VecDeque::new(),
             }
         } else {
@@ -266,9 +269,9 @@ pub(crate) fn queue_child(
     .unwrap_or(false)
 }
 
-/// A stream write on a closed connection raises SIGPIPE in the caller.
+/// A write to a closed pipe or stream raises SIGPIPE in the caller.
 pub(crate) fn broken_pipe() {
-    let task = current_task().expect("socket write from a task");
+    let task = current_task().expect("broken pipe in a disk task");
     let sender = task.tgid();
     let _ = queue(
         &mut task.inner_exclusive_access(),
@@ -283,22 +286,65 @@ pub(crate) fn broken_pipe() {
     );
 }
 
-pub(crate) fn tkill(tid: usize, signo: usize) -> isize {
+pub(crate) fn tkill(tgid: Option<i32>, tid: usize, signo: usize) -> isize {
     let tid = tid as i32;
     let signo = signo as i32;
-    if tid <= 0 || !(0..=64).contains(&signo) {
+    if tid <= 0 || tgid.is_some_and(|tgid| tgid <= 0) || !(0..=64).contains(&signo) {
         return -22;
     }
     let target = RUN
         .exclusive_access()
         .tasks()
-        .find(|t| t.getpid() == tid as usize)
+        .find(|t| t.getpid() == tid as usize && tgid.is_none_or(|id| t.tgid() == id as usize))
         .cloned();
     let Some(target) = target else {
         return -3;
     };
-    let sender = current_task().unwrap().tgid();
+    send_to(target, signo as usize, -6)
+}
+
+pub(crate) fn kill(pid: usize, signo: usize) -> isize {
+    let pid = pid as i32;
+    let signo = signo as i32;
+    if !(0..=64).contains(&signo) {
+        return -22;
+    }
     let signo = signo as usize;
+    let sender = current_task().unwrap().tgid();
+    let run = RUN.exclusive_access();
+    let group = run.pid.0 as i32;
+    let mut found = false;
+    for leader in run.tasks().filter(|t| t.getpid() == t.tgid()) {
+        let tgid = leader.tgid();
+        if !(match pid {
+            1.. => tgid == pid as usize,
+            -1 => tgid != sender,
+            0 => true,
+            _ => pid.checked_neg() == Some(group),
+        }) {
+            continue;
+        }
+        let target = run
+            .tasks()
+            .filter(|t| t.tgid() == tgid)
+            .find(|t| {
+                let inner = t.inner_exclusive_access();
+                signo == 0 || inner.signals.blocked & bit(signo) == 0
+            })
+            .unwrap_or(leader);
+        let result = send_to(target.clone(), signo, 0);
+        if result != -3 {
+            found = true;
+            if result != 0 {
+                return result;
+            }
+        }
+    }
+    if found { 0 } else { -3 }
+}
+
+fn send_to(target: Arc<crate::task::TaskControlBlock>, signo: usize, code: i32) -> isize {
+    let sender = current_task().unwrap().tgid();
     let mut inner = target.inner_exclusive_access();
     if matches!(
         inner.task_status,
@@ -317,7 +363,7 @@ pub(crate) fn tkill(tid: usize, signo: usize) -> isize {
         Event {
             signo,
             sender,
-            code: -6,
+            code,
             status: 0,
             user: 0,
             system: 0,
@@ -370,6 +416,56 @@ pub(crate) fn current_has_deliverable() -> bool {
     current_task().is_some_and(|task| has_deliverable(&task.inner_exclusive_access()))
 }
 
+/// The kernel ppoll ABI validates the sigset size only when a mask was supplied.
+pub(crate) fn begin_poll_mask(address: usize, size: usize) -> Result<Option<u64>, isize> {
+    if address == 0 {
+        return Ok(None);
+    }
+    if size != size_of::<u64>() {
+        return Err(-22);
+    }
+    let mut bytes = [0; 8];
+    load_user_bytes(address, &mut bytes)?;
+    let task = current_task().unwrap();
+    let mut inner = task.inner_exclusive_access();
+    let mask = u64::from_ne_bytes(bytes) & !UNMASKABLE;
+    Ok(Some(core::mem::replace(&mut inner.signals.blocked, mask)))
+}
+
+pub(crate) fn end_poll_mask(old: Option<u64>, interrupted: bool) {
+    let Some(old) = old else { return };
+    let task = current_task().unwrap();
+    let mut inner = task.inner_exclusive_access();
+    if interrupted {
+        // Deliver with the temporary mask still installed. rt_sigreturn restores
+        // the outer mask, even if that mask would block the delivered signal.
+        inner.signals.restore_mask = Some(old);
+    } else {
+        inner.signals.blocked = old;
+    }
+}
+
+/// Linux reports pending signals that are currently blocked by this process.
+pub(crate) fn sigpending(address: usize, size: usize) -> isize {
+    if size > size_of::<u64>() {
+        return -22;
+    }
+    let task = current_task().unwrap();
+    let inner = task.inner_exclusive_access();
+    let mask = inner
+        .signals
+        .events
+        .iter()
+        .fold(0, |mask, e| mask | bit(e.signo))
+        & inner.signals.blocked;
+    copy_to_user(
+        inner.get_user_token(),
+        address as *mut u8,
+        &mask.to_ne_bytes()[..size],
+    )
+    .map_or(-14, |_| 0)
+}
+
 pub(crate) fn restart_syscall() -> bool {
     let task = current_task().unwrap();
     let inner = task.inner_exclusive_access();
@@ -381,8 +477,10 @@ pub(crate) fn deliver_current() {
         let task = current_task().unwrap();
         let mut inner = task.inner_exclusive_access();
         let old_mask = inner.signals.blocked;
+        let outer_mask = inner.signals.restore_mask.take().unwrap_or(old_mask);
         loop {
             let Some(i) = inner.signals.next(!old_mask) else {
+                inner.signals.blocked = outer_mask;
                 return;
             };
             let event = inner.signals.events.remove(i).unwrap();
@@ -403,7 +501,7 @@ pub(crate) fn deliver_current() {
                 &event.info(),
                 action.handler,
                 restore,
-                old_mask,
+                outer_mask,
             )
             .is_err()
             {

@@ -6,14 +6,23 @@ use super::{
 };
 use crate::mm::{self, UserAccess, UserStringError};
 use crate::sync::UPSafeCell;
+use crate::task::disk_suite::signals;
 use crate::task::{WaitQueue, current_user_token};
 use crate::timer;
 use lazy_static::lazy_static;
+
+const PPOLL: usize = 73;
+const EINTR: isize = -4;
+const EPIPE: isize = -32;
+
 static mut FILE_PAGES: FilePages = FilePages::new();
 // SAFETY: FILES exclusively owns the static page pool. Only this hart's boot
 // runner and synchronous syscalls operate on FILES, with the user task stopped.
-static FILES: UPSafeCell<FileState> =
-    unsafe { UPSafeCell::new(FileState::new(&mut *core::ptr::addr_of_mut!(FILE_PAGES))) };
+static FILES: UPSafeCell<FileState> = unsafe {
+    UPSafeCell::new(
+        FileState::new(&mut *core::ptr::addr_of_mut!(FILE_PAGES)).with_vm_memory(mm::frame_memory),
+    )
+};
 
 pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<(), ext4::Error> {
     let mut disk = DISK.exclusive_access();
@@ -75,26 +84,49 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
 }
 
 fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
-    let [ptr, nfds, timeout, sigmask, ..] = args;
-    let deadline = if id == 73 {
-        let start = timer::get_time() as u128;
-        FileState::poll_timeout::<UserMemory>(timeout, sigmask)?.map(|duration| {
-            let ticks = (duration
-                .as_nanos()
-                .saturating_mul(timer::frequency() as u128))
-            .div_ceil(1_000_000_000);
-            start.saturating_add(ticks).min(usize::MAX as u128) as usize
-        })
-    } else {
-        None
-    };
+    if id != PPOLL {
+        return transfer_until(id, args, None);
+    }
+    let [_, _, timeout, sigmask, sigsetsize, _] = args;
+    let duration = FileState::poll_timeout::<UserMemory>(timeout)?;
+    let start = timer::get_time();
+    let frequency = timer::frequency() as u128;
+    let deadline = duration.map(|limit| {
+        let ticks = (limit.as_nanos() * frequency).div_ceil(1_000_000_000);
+        (start as u128 + ticks).min(usize::MAX as u128) as usize
+    });
+    let old_mask = signals::begin_poll_mask(sigmask, sigsetsize)?;
+    let result = transfer_until(id, args, deadline);
+    signals::end_poll_mask(old_mask, result == Err(EINTR));
+
+    if let Some(limit) = duration {
+        let elapsed_ticks = timer::get_time().saturating_sub(start) as u128;
+        let nanos = limit
+            .as_nanos()
+            .saturating_sub(elapsed_ticks * 1_000_000_000 / frequency);
+        let mut remaining = [0; 16];
+        remaining[..8].copy_from_slice(&((nanos / 1_000_000_000) as i64).to_le_bytes());
+        remaining[8..].copy_from_slice(&((nanos % 1_000_000_000) as i64).to_le_bytes());
+        // Raw Linux ppoll updates a writable timeout, including on EINTR. If
+        // the input was read-only, preserve the result of the poll itself.
+        let _ = UserMemory::store(timeout, &remaining);
+    }
+    result
+}
+
+fn transfer_until(id: usize, args: [usize; 6], deadline: Option<usize>) -> Result<isize, isize> {
     loop {
         let (result, before, after, sockets) = with_files(|files, fs| {
             let before = files.pipe_generation();
-            let (result, sockets) = if id == 73 {
+            let (result, sockets) = if id == PPOLL {
                 let expired = deadline.is_some_and(|end| timer::get_time() >= end);
-                let (result, sockets) = files.poll_ready::<UserMemory>(ptr, nfds, expired)?;
-                (result.map(|count| count as isize), sockets)
+                let interrupted = signals::current_has_deliverable();
+                let (ready, sockets) =
+                    files.poll_ready::<UserMemory>(args[0], args[1], expired || interrupted)?;
+                if ready == Some(0) && interrupted {
+                    return Err(EINTR);
+                }
+                (ready.map(|count| count as isize), sockets)
             } else {
                 (
                     files.syscall_may_block::<UserMemory, _>(fs, id, args),
@@ -105,28 +137,35 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         })?;
         notify_pipe_change(before, after);
         if let Some(value) = result {
+            if value == EPIPE {
+                signals::broken_pipe();
+            }
             return Ok(value);
         }
-        if sockets {
-            if crate::task::disk_suite::signals::current_has_deliverable() {
-                return Err(-4);
-            }
-            sleep_for_network(deadline);
-            continue;
+        if id != PPOLL && signals::current_has_deliverable() {
+            // trap return decides between restarting this transfer and EINTR
+            // according to the action of the signal actually delivered.
+            return Err(signals::ERESTARTSYS);
         }
+        let wake_at = if sockets {
+            Some(network_deadline(deadline))
+        } else {
+            deadline
+        };
         // All VFS and disk borrows ended above. A checks and enqueues on the
         // same hart with interrupts masked, then we rescan after waking.
-        PIPE_WAITERS.park_if_until(deadline, || {
+        PIPE_WAITERS.park_if_until(wake_at, || {
             FILES.exclusive_access().pipe_generation() == after
+                && !signals::current_has_deliverable()
         });
     }
 }
 
-fn sleep_for_network(deadline: Option<usize>) {
+fn network_deadline(deadline: Option<usize>) -> usize {
     // The VirtIO driver is polled; let other tasks run between polls.
     let now = crate::timer::get_time();
     let next = now.saturating_add((crate::timer::frequency() / 1000).max(1));
-    crate::task::sleep_until(deadline.unwrap_or(usize::MAX).min(next));
+    deadline.unwrap_or(usize::MAX).min(next)
 }
 
 /// Wait outside both the VFS and network borrows so another thread can send.
@@ -166,7 +205,7 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                     });
                 }
                 expected = Some(socket);
-                sleep_for_network(deadline);
+                task::sleep_until(network_deadline(deadline));
             }
         }
     }
@@ -251,6 +290,17 @@ impl Drop for PinnedFilePage {
     fn drop(&mut self) {
         FILES.exclusive_access().release_file_page(self.0);
     }
+}
+
+pub(crate) fn sysinfo(address: usize) -> isize {
+    let uptime = timer::get_time().div_ceil(timer::frequency()) as u64;
+    let tasks = crate::task::disk_suite::process_count();
+    let pages = FILES.exclusive_access().memory();
+    UserMemory::store(address, &pages.sysinfo(uptime, tasks)).map_or_else(|error| error, |()| 0)
+}
+
+pub(crate) fn read_syslog(action: i32, address: usize, len: i32) -> isize {
+    super::syslog::syslog::<UserMemory>(action, address, len, mm::USER_END)
 }
 
 struct UserMemory;

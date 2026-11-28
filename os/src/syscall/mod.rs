@@ -49,6 +49,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 3]) -> isize {
 /// ABI from the embedded teaching programs.
 #[cfg(feature = "disk-suite")]
 pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
+    use crate::task::disk_suite::{child_signal, signals};
     if let Some(result) = crate::disk::file_syscall(id, args) {
         if result == -38 {
             crate::task::disk_suite::missing_syscall(id);
@@ -66,11 +67,15 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         }
         98 => crate::task::disk_suite::futex::syscall(args),
         SYSCALL_YIELD => sys_yield(),
-        130 => crate::task::disk_suite::signals::tkill(args[0], args[1]),
-        134 => crate::task::disk_suite::signals::sigaction(args),
-        139 => crate::task::disk_suite::signals::sigreturn(),
-        135 => crate::task::disk_suite::child_signal::sigprocmask(args),
-        137 => crate::task::disk_suite::child_signal::sigtimedwait(args),
+        116 => crate::disk::read_syslog(args[0] as i32, args[1], args[2] as i32),
+        129 => signals::kill(args[0], args[1]),
+        130 => signals::tkill(None, args[0], args[1]),
+        131 => signals::tkill(Some(args[0] as i32), args[1], args[2]),
+        134 => signals::sigaction(args),
+        135 => child_signal::sigprocmask(args),
+        136 => signals::sigpending(args[0], args[1]),
+        137 => child_signal::sigtimedwait(args),
+        139 => signals::sigreturn(),
         153 => crate::task::disk_suite::times(args[0]),
         160 => {
             let uts = linux_process_abi::utsname(b"riscv64");
@@ -101,6 +106,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         177 => crate::mm::SUITE_GID as isize, // getegid
         178 => sys_getpid(),
         173 => crate::task::disk_suite::parent_pid(),
+        179 => crate::disk::sysinfo(args[0]),
         214 | 215 | 222 | 226 => crate::task::current_task()
             .expect("suite task")
             .inner_exclusive_access()

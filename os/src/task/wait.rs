@@ -56,12 +56,10 @@ impl WaitQueue {
         self.blocked.exclusive_access().push_back(task);
         // SAFETY: the event queue or scheduler retains the task across the switch.
         unsafe { schedule(context) };
-        if deadline.is_some() {
-            // The timer may have woken us before an event removed this entry.
-            self.blocked
-                .exclusive_access()
-                .retain(|task| Arc::as_ptr(task) != identity);
-        }
+        // A signal or timeout can wake us without consuming the event.
+        self.blocked
+            .exclusive_access()
+            .retain(|task| Arc::as_ptr(task) != identity);
     }
 
     /// Move the oldest waiter to the ready queue. Return whether one existed.

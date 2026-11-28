@@ -89,7 +89,8 @@ pub(super) fn wake_before_deadline(task: Arc<TaskControlBlock>) {
 pub(super) fn interrupt_for_signal(task: Arc<TaskControlBlock>) {
     let parked = matches!(
         task.inner_exclusive_access().task_status,
-        TaskStatus::Sleeping
+        TaskStatus::Blocked
+            | TaskStatus::Sleeping
             | TaskStatus::WaitingForChild
             | TaskStatus::WaitingForSignal(_)
             | TaskStatus::WaitingForFutex(_)

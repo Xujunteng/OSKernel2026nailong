@@ -793,12 +793,21 @@ fn rv_dev_lists_null_beside_shm_and_detaches_on_workspace_reset() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
-    files.start_rv_case(&mut fs, ext4::ROOT, None, || None).unwrap();
+    files
+        .start_rv_case(&mut fs, ext4::ROOT, None, || None)
+        .unwrap();
     HostUser::store(0, b"/dev\0").unwrap();
     let fd = files.syscall::<HostUser, _>(&mut fs, 56, [CWD, 0, 0o200000, 0, 0, 0]);
     assert_eq!(fd, 3);
     // A single dirent fits. Resume at each cookie through the device and RAM entries.
-    for (name, kind) in [(b".".as_slice(), 4), (b"..", 4), (b"rtc0", 2), (b"null", 2), (b"zero", 2), (b"shm", 4)] {
+    for (name, kind) in [
+        (b".".as_slice(), 4),
+        (b"..", 4),
+        (b"rtc0", 2),
+        (b"null", 2),
+        (b"zero", 2),
+        (b"shm", 4),
+    ] {
         assert_eq!(
             files.syscall::<HostUser, _>(&mut fs, 61, [3, 128, 24, 0, 0, 0]),
             24

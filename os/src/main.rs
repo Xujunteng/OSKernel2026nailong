@@ -140,6 +140,12 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
     }
     logging::init();
     device_tree::init(dtb_pa);
+    #[cfg(feature = "disk-suite")]
+    println!(
+        "[boot] monotonic ticks={} frequency={}",
+        timer::get_time(),
+        timer::frequency()
+    );
     info!("[kernel] Hello, world!");
     mm::init();
     mm::remap_test();

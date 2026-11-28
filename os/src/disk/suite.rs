@@ -4,16 +4,12 @@ use core::fmt::{self, Display, Formatter};
 
 // The supervisor's framing is a serial protocol. Replaying it through
 // a userspace dmesg would look like a second test to the host runner.
-#[cfg(not(target_arch = "loongarch64"))]
-use crate::console::print as serial;
-#[cfg(target_arch = "loongarch64")]
 pub(crate) use crate::console::serial;
 macro_rules! reportln {
     ($fmt:literal $(, $($arg:tt)+)?) => {
         $crate::suite::serial(format_args!(concat!($fmt, "\n") $(, $($arg)+)?))
     };
 }
-#[cfg(target_arch = "loongarch64")]
 pub(crate) use reportln;
 
 pub(crate) const MAX_ELF_BYTES: usize = 12 * 1024 * 1024;

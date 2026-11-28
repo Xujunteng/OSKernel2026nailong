@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Read-only Linux syslog access to the same records emitted by kernel printk.
-use crate::klog::KernelLog;
-use crate::la::mm::USER_END;
-use crate::la_user_cpu::UserMemory;
-use crate::vfs::User;
+#[path = "klog.rs"]
+mod klog;
+use self::klog::KernelLog;
+use super::vfs::User;
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -24,11 +24,11 @@ fn with_log<R>(f: impl FnOnce(&mut KernelLog<CAPACITY>) -> R) -> Option<R> {
     Some(value)
 }
 
-pub(super) fn append(bytes: &[u8]) {
+pub(crate) fn append(bytes: &[u8]) {
     with_log(|log| log.append(bytes));
 }
 
-pub(super) fn syslog(action: i32, address: usize, len: i32) -> isize {
+pub(super) fn syslog<U: User>(action: i32, address: usize, len: i32, user_end: usize) -> isize {
     match action {
         10 => return CAPACITY as isize, // SYSLOG_ACTION_SIZE_BUFFER
         3 => {}                         // SYSLOG_ACTION_READ_ALL (non-consuming)
@@ -44,20 +44,18 @@ pub(super) fn syslog(action: i32, address: usize, len: i32) -> isize {
     let len = len as usize;
     // access_ok on the requested range; only returned bytes need writable
     // backing. BusyBox can supply a buffer larger than the current history.
-    if address.checked_add(len).is_none_or(|end| end > USER_END) {
+    if address.checked_add(len).is_none_or(|end| end > user_end) {
         return -14;
     }
     with_log(|log| {
         let (first, second) = log.read_all(len);
         let count = first.len() + second.len();
         // Preflight the whole copy before exposing either half of a wrapped
-        // snapshot. PLV3 cannot change its mappings while this hart copies.
-        if !UserMemory::check(address, count, true) {
+        // snapshot. The task cannot change its mappings while this hart copies.
+        if !U::check(address, count, true) {
             return -14;
         }
-        match UserMemory::store(address, first)
-            .and_then(|()| UserMemory::store(address + first.len(), second))
-        {
+        match U::store(address, first).and_then(|()| U::store(address + first.len(), second)) {
             Ok(()) => count as isize,
             Err(error) => error,
         }

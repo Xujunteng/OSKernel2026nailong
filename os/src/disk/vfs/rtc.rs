@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Character devices in the disk suite's pathname namespace.
 use super::{EIO, FileState, Metadata, Result, User, ext4, procfs};
+#[cfg(any(target_arch = "loongarch64", test))]
 use super::{Ext4, ReadAt, errno};
 
 pub(super) const DEV: u32 = procfs::FIRST - 1;
@@ -51,6 +52,7 @@ pub(super) fn device_number(inode: u32) -> Option<(u32, u32)> {
 }
 
 impl FileState {
+    #[cfg(any(target_arch = "loongarch64", test))]
     pub(crate) fn attach_rtc<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,

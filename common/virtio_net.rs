@@ -447,6 +447,7 @@ pub(super) fn probe<T: Transport>(mut device: Device<T>) -> Result<(), &'static 
     Err("no ARP reply from QEMU virtual gateway")
 }
 
+#[cfg(any(target_arch = "loongarch64", feature = "net-platform"))]
 fn checksum(bytes: &[u8]) -> u16 {
     let sum = bytes.chunks(2).fold(0u32, |sum, part| {
         let word = u16::from_be_bytes([part[0], part.get(1).copied().unwrap_or(0)]);
@@ -456,6 +457,7 @@ fn checksum(bytes: &[u8]) -> u16 {
     !((folded + (folded >> 16)) as u16)
 }
 
+#[cfg(any(target_arch = "loongarch64", feature = "net-platform"))]
 fn echo_gateway<T: Transport>(
     device: &mut Device<T>,
     gateway_mac: [u8; 6],

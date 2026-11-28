@@ -13,6 +13,8 @@ use lazy_static::*;
 pub struct FrameTracker {
     /// Physical page owned by this tracker.
     pub ppn: PhysPageNum,
+    #[cfg(feature = "disk-suite")]
+    shared_anon: bool,
 }
 
 impl FrameTracker {
@@ -23,7 +25,11 @@ impl FrameTracker {
         for i in bytes_array {
             *i = 0;
         }
-        Self { ppn }
+        Self {
+            ppn,
+            #[cfg(feature = "disk-suite")]
+            shared_anon: false,
+        }
     }
 }
 
@@ -35,7 +41,12 @@ impl Debug for FrameTracker {
 
 impl Drop for FrameTracker {
     fn drop(&mut self) {
-        frame_dealloc(self.ppn);
+        let mut allocator = FRAME_ALLOCATOR.exclusive_access();
+        #[cfg(feature = "disk-suite")]
+        if self.shared_anon {
+            allocator.shared_anon -= 1;
+        }
+        allocator.dealloc(self.ppn);
     }
 }
 
@@ -46,6 +57,9 @@ trait FrameAllocator {
 }
 /// an implementation for frame allocator
 pub struct StackFrameAllocator {
+    start: usize,
+    #[cfg(feature = "disk-suite")]
+    shared_anon: usize,
     current: usize,
     end: usize,
     recycled: Vec<usize>,
@@ -53,6 +67,7 @@ pub struct StackFrameAllocator {
 
 impl StackFrameAllocator {
     pub fn init(&mut self, l: PhysPageNum, r: PhysPageNum) {
+        self.start = l.0;
         self.current = l.0;
         self.end = r.0;
         println!("last {} Physical Frames.", self.end - self.current);
@@ -61,6 +76,9 @@ impl StackFrameAllocator {
 impl FrameAllocator for StackFrameAllocator {
     fn new() -> Self {
         Self {
+            start: 0,
+            #[cfg(feature = "disk-suite")]
+            shared_anon: 0,
             current: 0,
             end: 0,
             recycled: Vec::new(),
@@ -79,7 +97,7 @@ impl FrameAllocator for StackFrameAllocator {
     fn dealloc(&mut self, ppn: PhysPageNum) {
         let ppn = ppn.0;
         // validity check
-        if ppn >= self.current || self.recycled.contains(&ppn) {
+        if !(self.start..self.current).contains(&ppn) || self.recycled.contains(&ppn) {
             panic!("Frame ppn={:#x} has not been allocated!", ppn);
         }
         // recycle
@@ -114,12 +132,28 @@ pub fn frame_alloc() -> Option<FrameTracker> {
 
 #[cfg(feature = "disk-suite")]
 pub(super) fn free_frames() -> usize {
-    let allocator = FRAME_ALLOCATOR.exclusive_access();
-    allocator.end - allocator.current + allocator.recycled.len()
+    frame_memory().free
 }
-/// deallocate a frame
-fn frame_dealloc(ppn: PhysPageNum) {
-    FRAME_ALLOCATOR.exclusive_access().dealloc(ppn);
+
+/// Count a MAP_SHARED anonymous page once for the full lifetime of its backing.
+/// Fork shares the Arc containing this tracker. Only its final drop subtracts it.
+#[cfg(feature = "disk-suite")]
+pub(super) fn alloc_shared_anon() -> Option<FrameTracker> {
+    let mut frame = frame_alloc()?;
+    frame.shared_anon = true;
+    FRAME_ALLOCATOR.exclusive_access().shared_anon += 1;
+    Some(frame)
+}
+
+#[cfg(feature = "disk-suite")]
+pub(crate) fn frame_memory() -> crate::disk::MemoryPages {
+    let a = FRAME_ALLOCATOR.exclusive_access();
+    crate::disk::MemoryPages {
+        total: a.end - a.start,
+        free: a.end - a.current + a.recycled.len(),
+        shared: a.shared_anon,
+        cached: a.shared_anon,
+    }
 }
 
 #[allow(unused)]

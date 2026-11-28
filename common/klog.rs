@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Bounded printk history for the LoongArch suite. The producer may split a
+//! Bounded printk history for the disk suites. The producer may split a
 //! line across formatting calls. Readers see only newline-terminated records.
 const INFO: &[u8] = b"<6>";
 

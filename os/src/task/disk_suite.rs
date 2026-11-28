@@ -101,7 +101,7 @@ lazy_static! {
 }
 
 pub(crate) fn run() -> ! {
-    println!("[rv-suite] supervisor pid={}", RUN.exclusive_access().pid.0);
+    suite::reportln!("[rv-suite] supervisor pid={}", RUN.exclusive_access().pid.0);
     trap::init();
     trap::enable_timer_interrupt();
     crate::loader::list_apps();
@@ -117,7 +117,7 @@ fn run_case(case: &Case) -> Outcome {
     let length = match disk::read_file(case.path, buffer) {
         Ok(length) => length,
         Err(error) => {
-            println!("[c-suite] disk error {}", error);
+            suite::reportln!("[c-suite] disk error {}", error);
             return Outcome::Load("disk read");
         }
     };
@@ -136,7 +136,7 @@ fn run_case(case: &Case) -> Outcome {
     {
         let mut state = RUN.exclusive_access();
         assert!(state.child.replace(Arc::clone(&task)).is_none());
-        println!(
+        suite::reportln!(
             "[rv-suite] spawn pid={} ppid={} path={}",
             task.getpid(),
             state.pid.0,
@@ -167,7 +167,7 @@ fn run_case(case: &Case) -> Outcome {
         }
         if let Some(outcome) = state.outcome.take() {
             if let Some((pid, start, deadline, woke)) = state.last_sleep.take() {
-                println!(
+                suite::reportln!(
                     "[rv-suite] nanosleep pid={} start={} deadline={} woke={} frequency={}",
                     pid,
                     start,
@@ -193,7 +193,7 @@ fn run_case(case: &Case) -> Outcome {
             }
             disk::exit_files(task.getpid());
             drop(remaining);
-            println!("[rv-suite] reap pid={} {}", task.getpid(), outcome);
+            suite::reportln!("[rv-suite] reap pid={} {}", task.getpid(), outcome);
             drop(task);
             return outcome;
         }
@@ -295,6 +295,12 @@ pub(crate) fn parent_pid() -> isize {
     } else {
         0
     }
+}
+
+/// The supervisor, the root user task and its live or unreaped descendants.
+pub(crate) fn process_count() -> u16 {
+    let run = RUN.exclusive_access();
+    (1 + usize::from(run.child.is_some()) + run.descendants.len()) as u16
 }
 
 pub(crate) fn expired() -> bool {

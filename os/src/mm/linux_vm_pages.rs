@@ -207,7 +207,12 @@ impl UserPages {
             })?;
         } else {
             for _ in 0..count {
-                fresh.push(Backing::Anonymous(Arc::new(frame_alloc().ok_or(ENOMEM)?)));
+                let frame = if shared {
+                    super::frame_allocator::alloc_shared_anon()
+                } else {
+                    frame_alloc()
+                };
+                fresh.push(Backing::Anonymous(Arc::new(frame.ok_or(ENOMEM)?)));
             }
         }
         if prot != 0 {
