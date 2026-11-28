@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#![no_std]
+#![no_main]
+#![allow(dead_code)]
+use core::arch::asm;
+use core::ptr::read_volatile;
+#[cfg(not(any(exec_parent, exec_child)))]
+use core::ptr::write_volatile;
+
+const CWD: usize = (-100isize) as usize;
+const PAGE: usize = 4096;
+
+fn sys(id: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
+    let result;
+    unsafe {
+        #[cfg(target_arch = "riscv64")]
+        asm!("ecall", in("a7") id, inlateout("a0") a => result,
+             in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f, options(nostack));
+        #[cfg(target_arch = "loongarch64")]
+        asm!("syscall 0", in("$a7") id, inlateout("$a0") a => result,
+             in("$a1") b, in("$a2") c, in("$a3") d, in("$a4") e, in("$a5") f, options(nostack));
+    }
+    result
+}
+
+fn finish(step: usize) -> ! {
+    sys(93, [step, 0, 0, 0, 0, 0]);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn expect(got: isize, want: isize, step: usize) {
+    if got != want {
+        finish(step);
+    }
+}
+
+fn open(path: &core::ffi::CStr, flags: usize) -> isize {
+    sys(56, [CWD, path.as_ptr() as usize, flags, 0o600, 0, 0])
+}
+
+fn file(path: &core::ffi::CStr, flags: usize, step: usize) -> usize {
+    let fd = open(path, flags);
+    if fd < 0 {
+        finish(step);
+    }
+    fd as usize
+}
+
+fn getcwd(want: &[u8], step: usize) {
+    let mut data = [0; 32];
+    expect(
+        sys(17, [data.as_mut_ptr() as usize, data.len(), 0, 0, 0, 0]),
+        want.len() as isize,
+        step,
+    );
+    if &data[..want.len()] != want {
+        finish(step);
+    }
+}
+
+fn chdir(path: &core::ffi::CStr, step: usize) {
+    expect(sys(49, [path.as_ptr() as usize, 0, 0, 0, 0, 0]), 0, step);
+}
+
+fn truncate(fd: usize, size: usize, step: usize) {
+    expect(sys(46, [fd, size, 0, 0, 0, 0]), 0, step);
+}
+
+fn map(fd: usize, length: usize, step: usize) -> usize {
+    let va = sys(222, [0, length, 3, 1, fd, 0]);
+    if va <= 0 {
+        finish(step);
+    }
+    va as usize
+}
+
+fn unmap(va: usize, len: usize, step: usize) {
+    expect(sys(215, [va, len, 0, 0, 0, 0]), 0, step);
+}
+
+fn close(fd: usize, step: usize) {
+    expect(sys(57, [fd, 0, 0, 0, 0, 0]), 0, step);
+}
+
+fn read(fd: usize, want: u8, step: usize) {
+    let mut byte = 0u8;
+    expect(
+        sys(63, [fd, &mut byte as *mut u8 as usize, 1, 0, 0, 0]),
+        1,
+        step,
+    );
+    if byte != want {
+        finish(step);
+    }
+}
+
+fn byte(va: usize, want: u8, step: usize) {
+    if unsafe { read_volatile(va as *const u8) } != want {
+        finish(step);
+    }
+}
+
+fn marker(marker: &[u8]) {
+    expect(
+        sys(64, [1, marker.as_ptr() as usize, marker.len(), 0, 0, 0]),
+        marker.len() as isize,
+        99,
+    );
+}
+
+#[cfg(not(any(exec_parent, exec_child)))]
+#[unsafe(no_mangle)]
+extern "C" fn _start() -> ! {
+    chdir(c"/parent", 1);
+    let fd = file(c"data", 0o102, 2);
+    expect(sys(64, [fd, b"abc".as_ptr() as usize, 3, 0, 0, 0]), 3, 3);
+    truncate(fd, 3 * PAGE, 4);
+    expect(sys(62, [fd, 0, 0, 0, 0, 0]), 0, 5);
+    let other = file(c"data", 2, 6);
+    let first = map(fd, 3 * PAGE, 7);
+    let second = map(other, 3 * PAGE, 8);
+    byte(first, b'a', 9);
+    unsafe {
+        write_volatile((first + PAGE) as *mut u8, b'x');
+    }
+    byte(second + PAGE, b'x', 10);
+    let mut value = 0u8;
+    expect(
+        sys(67, [other, &mut value as *mut u8 as usize, 1, PAGE, 0, 0]),
+        1,
+        11,
+    );
+    if value != b'x' {
+        finish(12);
+    }
+    expect(
+        sys(68, [other, b"z".as_ptr() as usize, 1, 2 * PAGE, 0, 0]),
+        1,
+        13,
+    );
+    byte(first + 2 * PAGE, b'z', 14);
+    read(fd, b'a', 15);
+
+    let child = sys(220, [17, 0, 0, 0, 0, 0]);
+    if child < 0 {
+        finish(16);
+    }
+    if child == 0 {
+        getcwd(b"/parent\0", 17);
+        read(fd, b'b', 18);
+        chdir(c"/child", 19);
+        getcwd(b"/child\0", 20);
+        unsafe {
+            write_volatile(second as *mut u8, b'm');
+        }
+        close(fd, 21);
+        close(other, 22);
+        // Both mappings remain intentionally installed at process exit.
+        finish(0);
+    }
+    let mut status = -1i32;
+    let status_ptr = &mut status as *mut i32 as usize;
+    expect(
+        sys(260, [child as usize, status_ptr, 0, 0, 0, 0]),
+        child,
+        23,
+    );
+    expect(status as isize, 0, 24);
+    getcwd(b"/parent\0", 25);
+    read(fd, b'c', 26);
+    byte(first, b'm', 27);
+
+    unmap(first + PAGE, PAGE, 28);
+    let middle = sys(222, [first + PAGE, PAGE, 3, 0x100022, usize::MAX, 0]);
+    expect(middle, (first + PAGE) as isize, 29);
+    byte(middle as usize, 0, 30);
+    byte(first + 2 * PAGE, b'z', 31);
+    byte(second + PAGE, b'x', 32);
+    unmap(middle as usize, PAGE, 33);
+    expect(
+        sys(
+            38,
+            [
+                CWD,
+                c"data".as_ptr() as usize,
+                CWD,
+                c"renamed".as_ptr() as usize,
+                0,
+                0,
+            ],
+        ),
+        0,
+        34,
+    );
+    expect(open(c"data", 0), -2, 35);
+    expect(
+        sys(35, [CWD, c"renamed".as_ptr() as usize, 0, 0, 0, 0]),
+        0,
+        36,
+    );
+    expect(open(c"renamed", 0), -2, 37);
+    expect(sys(62, [fd, 0, 0, 0, 0, 0]), 0, 38);
+    read(fd, b'm', 39);
+    close(fd, 40);
+    byte(first, b'm', 41);
+    unmap(first, PAGE, 42);
+    unmap(first + 2 * PAGE, PAGE, 43);
+    unmap(second, 3 * PAGE, 44);
+    // A leaked child pin makes this operation return EBUSY.
+    truncate(other, 0, 45);
+    close(other, 46);
+    marker(b"VFS review shared offsets cwd mappings and exit verified\n");
+    finish(0)
+}
+
+#[cfg(exec_parent)]
+#[unsafe(no_mangle)]
+extern "C" fn _start() -> ! {
+    chdir(c"/parent", 51);
+    let fd = file(c"exec-data", 0o102, 52);
+    expect(fd as isize, 3, 53);
+    expect(sys(64, [fd, b"q".as_ptr() as usize, 1, 0, 0, 0]), 1, 54);
+    expect(sys(62, [fd, 0, 0, 0, 0, 0]), 0, 55);
+    expect(file(c"exec-data", 0o2000000, 56) as isize, 4, 57);
+    let path = c"/exec-child";
+    let argv = [path.as_ptr() as usize, 0];
+    let envp = [0usize];
+    let failed = sys(
+        221,
+        [
+            c"/does-not-exist".as_ptr() as usize,
+            argv.as_ptr() as usize,
+            envp.as_ptr() as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    if failed == -38 {
+        marker(b"VFS review execve unavailable at this commit\n");
+        finish(0);
+    }
+    expect(failed, -2, 58);
+    expect(sys(25, [4, 1, 0, 0, 0, 0]), 1, 59);
+    getcwd(b"/parent\0", 60);
+    sys(
+        221,
+        [
+            path.as_ptr() as usize,
+            argv.as_ptr() as usize,
+            envp.as_ptr() as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    finish(61)
+}
+
+#[cfg(exec_child)]
+#[unsafe(no_mangle)]
+extern "C" fn _start() -> ! {
+    getcwd(b"/parent\0", 62);
+    read(3, b'q', 63);
+    expect(sys(25, [4, 1, 0, 0, 0, 0]), -9, 64);
+    marker(b"VFS review execve retained cwd and ordinary fd and closed CLOEXEC\n");
+    finish(0)
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    finish(98)
+}
