@@ -899,6 +899,11 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
     };
     entries(root as usize, &[(b"proc", 4)]);
     entries(dir as usize, &[(b".", 4), (b"..", 4), (b"mounts", 8)]);
+    HostUser::store(32, b"meminfo\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [dir as usize, 32, 0, 0, 0, 0]),
+        -2
+    );
 }
 
 #[test]
@@ -963,4 +968,100 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
     files.proc_task(1, 123, 11, b'R', 0, 75);
     assert_eq!(syscall(&mut files, 56, [CWD, 40, 0, 0, 0, 0]), -2);
     assert!(syscall(&mut files, 67, [args, 256, 128, 0, 0, 0]) <= 0);
+}
+
+#[test]
+fn proc_meminfo_tracks_ram_file_pages_and_matches_sysinfo() {
+    use vfs::User;
+    use vfs::memory::MemoryPages;
+    const CWD: usize = (-100isize) as usize;
+    // Keep a separate LA-like FileState; other host tests exercise the VFS
+    // without an architecture VM provider. Only this mutex accesses its pool.
+    static mut POOL: vfs::FilePages = vfs::FilePages::new();
+    static LA_FILES: std::sync::Mutex<vfs::FileState> = std::sync::Mutex::new(
+        vfs::FileState::new(unsafe { &mut *core::ptr::addr_of_mut!(POOL) }).with_vm_memory(|| {
+            MemoryPages {
+                total: 5,
+                free: 3,
+                shared: 1,
+                cached: 1,
+            }
+        }),
+    );
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = LA_FILES.lock().unwrap_or_else(|err| err.into_inner());
+    files.reset(ext4::ROOT);
+    let mut call =
+        |files: &mut vfs::FileState, id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    HostUser::store(0, b"/proc/meminfo\0").unwrap();
+    HostUser::store(20, b"/proc\0").unwrap();
+    HostUser::store(32, b"temporary\0").unwrap();
+    let before = files.memory();
+    assert_eq!(
+        (before.total - before.free, before.shared, before.cached),
+        (2, 1, 1)
+    );
+    let dir = call(&mut files, 56, [CWD, 20, 0o200000, 0, 0, 0]);
+    assert!(dir >= 0);
+    let n = call(&mut files, 61, [dir as usize, 256, 512, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|user| {
+        assert!(
+            user[256..256 + n as usize]
+                .windows(8)
+                .any(|s| s == b"meminfo\0")
+        )
+    });
+    assert_eq!(call(&mut files, 56, [CWD, 0, 1, 0, 0, 0]), -30);
+    let mem = call(&mut files, 56, [CWD, 0, 0, 0, 0, 0]);
+    let file = call(&mut files, 56, [CWD, 32, 0o102, 0o600, 0, 0]);
+    assert!(mem >= 0 && file >= 0);
+    let (mem, file) = (mem as usize, file as usize);
+    assert_eq!(call(&mut files, 64, [file, 32, 1, 0, 0, 0]), 1);
+    let pages = files.memory();
+    assert_eq!((pages.total, pages.free), (before.total, before.free - 1));
+    assert_eq!(
+        (pages.shared, pages.cached),
+        (before.shared + 1, before.cached + 1)
+    );
+
+    // BusyBox combines LP64 sysinfo page counts with KiB fields in meminfo.
+    let info = pages.sysinfo(19, 3);
+    let word = |offset| u64::from_le_bytes(info[offset..offset + 8].try_into().unwrap()) as usize;
+    assert_eq!(
+        (word(0), word(32), word(40), word(48)),
+        (19, pages.total, pages.free, pages.shared)
+    );
+    assert_eq!((word(56), word(64), word(72)), (0, 0, 0));
+    assert_eq!(u16::from_le_bytes(info[80..82].try_into().unwrap()), 3);
+    assert_eq!(u32::from_le_bytes(info[104..108].try_into().unwrap()), 4096);
+
+    assert_eq!(call(&mut files, 63, [mem, 256, 7, 0, 0, 0]), 7);
+    let n = call(&mut files, 63, [mem, 263, 512, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|user| {
+        let text = std::str::from_utf8(&user[256..263 + n as usize]).unwrap();
+        for (key, count) in [
+            ("MemTotal", pages.total),
+            ("MemFree", pages.free),
+            ("MemAvailable", pages.free),
+            ("Shmem", pages.shared),
+            ("Cached", pages.cached),
+        ] {
+            assert!(
+                text.lines()
+                    .any(|line| line == format!("{key}: {} kB", count * 4))
+            );
+        }
+    });
+    assert_eq!(call(&mut files, 63, [mem, 256, 1, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, 35, [CWD, 32, 0, 0, 0, 0]), 0);
+    assert_eq!(files.memory().free, pages.free); // Still open after unlink.
+    assert_eq!(call(&mut files, 57, [file, 0, 0, 0, 0, 0]), 0);
+    let after = files.memory();
+    assert_eq!(
+        (after.free, after.shared, after.cached),
+        (before.free, before.shared, before.cached)
+    );
 }

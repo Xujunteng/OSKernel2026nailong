@@ -95,6 +95,31 @@ fn free_count(refs: &[u8; FRAMES]) -> usize {
     refs.iter().filter(|&&n| n == 0).count()
 }
 
+/// Count physical frames in the anonymous allocator. File-backed mappings
+/// use the VFS pool, and the preallocated image and stack slots lie outside
+/// both allocators. A fork can give several tasks the same shared frame.
+pub(crate) fn memory() -> crate::vfs::memory::MemoryPages {
+    with_vm(|vm| {
+        let mut shared_frames = [false; FRAMES];
+        for (layout, pages) in vm.layouts.iter().zip(&vm.pages) {
+            for (index, &backing) in pages.0.iter().enumerate() {
+                if let Backing::Anon(id) = backing
+                    && layout.page_shared(BASE + index * PAGE)
+                {
+                    shared_frames[usize::from(id) - 1] = true;
+                }
+            }
+        }
+        let shared = shared_frames.iter().filter(|&&used| used).count();
+        crate::vfs::memory::MemoryPages {
+            total: FRAMES,
+            free: free_count(&vm.refs),
+            shared,
+            cached: shared, // Linux includes resident shmem pages in Cached.
+        }
+    })
+}
+
 fn install(space: &mut AddressSpace<'_>, va: usize, backing: Backing, prot: u8) {
     if prot != 0 {
         // SAFETY: both pools only hand out aligned, reserved low RAM pages.

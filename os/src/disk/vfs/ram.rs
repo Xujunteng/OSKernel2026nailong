@@ -122,6 +122,20 @@ impl Ram {
         }
     }
 
+    pub(super) fn memory(&self) -> super::memory::MemoryPages {
+        let used = self.allocated.iter().filter(|&&used| used).count();
+        // A disk-backed entry exists only while its physical page is pinned.
+        // The other allocated pages hold mutable RAM files, including unlinked
+        // files kept alive by descriptors or mappings.
+        let disk_pages = self.disk_keys.iter().filter(|key| key.is_some()).count();
+        super::memory::MemoryPages {
+            total: self.allocated.len(),
+            free: self.allocated.len() - used,
+            shared: used - disk_pages,
+            cached: used,
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         // The suite stops the previous address space before a new case.
         // A delayed unpin from a retired VM must never affect the next case.

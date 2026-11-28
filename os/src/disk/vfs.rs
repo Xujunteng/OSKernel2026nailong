@@ -5,6 +5,8 @@ use core::cell::RefCell;
 #[path = "vfs/dir_index.rs"]
 mod dir_index;
 use dir_index::DirIndex;
+#[path = "vfs/memory.rs"]
+pub(crate) mod memory;
 #[path = "vfs/pipe.rs"]
 mod pipe;
 #[path = "vfs/procfs.rs"]
@@ -122,6 +124,7 @@ pub(crate) struct FileState {
     active: usize,
     files: [Option<OpenFile>; MAX_FDS],
     ram: Ram,
+    vm_memory: Option<fn() -> memory::MemoryPages>,
     pipes: Pipes,
     proc: procfs::Processes,
     directory_index: RefCell<DirIndex>,
@@ -135,9 +138,26 @@ impl FileState {
             workspace: None,
             files: [None; MAX_FDS],
             ram: Ram::new(pool),
+            vm_memory: None,
             pipes: Pipes::new(),
             proc: procfs::Processes::EMPTY,
             directory_index: RefCell::new(DirIndex::new()),
+        }
+    }
+
+    /// The architecture supplies the user VM pool. Only publish memory totals
+    /// when both that pool and the file-page pool can be accounted for.
+    #[cfg(any(target_arch = "loongarch64", test))]
+    pub(crate) const fn with_vm_memory(mut self, provider: fn() -> memory::MemoryPages) -> Self {
+        self.vm_memory = Some(provider);
+        self
+    }
+
+    pub(crate) fn memory(&self) -> memory::MemoryPages {
+        let files = self.ram.memory();
+        match self.vm_memory {
+            Some(provider) => files.plus(provider()),
+            None => files,
         }
     }
 
@@ -626,7 +646,10 @@ impl FileState {
             return self.metadata(fs, procfs::ROOT);
         }
         if procfs::is_proc(parent) {
-            return self.metadata(fs, self.proc.lookup(parent, name)?);
+            return self.metadata(
+                fs,
+                self.proc.lookup(parent, name, self.vm_memory.is_some())?,
+            );
         }
         if name == b".." && parent >= FIRST_INODE {
             return self.metadata(fs, self.ram.parent(parent)?);
@@ -1090,7 +1113,7 @@ impl FileState {
                     return Ok(count);
                 }
                 let count = if procfs::is_proc(inode) {
-                    self.proc.read(inode, position, bytes)?
+                    self.proc.read(inode, position, bytes, || self.memory())?
                 } else if inode >= FIRST_INODE {
                     self.ram.read(inode, position, bytes)?
                 } else {
@@ -1228,7 +1251,9 @@ impl FileState {
         // The mount-point cookie is beyond the maximum EXT4 directory size.
         const MOUNT_COOKIE: u64 = RAM_COOKIE - 1;
         if procfs::is_proc(inode) {
-            next = self.proc.entries(inode, next, &mut emit);
+            next = self
+                .proc
+                .entries(inode, next, self.vm_memory.is_some(), &mut emit);
         } else if inode >= FIRST_INODE {
             if next == 0 && emit(inode, 4, b".", 1) {
                 next = 1;

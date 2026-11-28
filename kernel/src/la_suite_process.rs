@@ -456,6 +456,20 @@ pub(super) fn run(
                         }
                     }
                 }
+                179 => {
+                    // QEMU virt's constant clock advances from machine startup.
+                    // Linux sysinfo counts the supervisor and unreaped tasks.
+                    let uptime = constant_clock::ticks().div_ceil(hz);
+                    let procs = 1 + tasks
+                        .slots
+                        .iter()
+                        .filter(|t| t.state != State::Free)
+                        .count();
+                    let info = fs.descriptors.memory().sysinfo(uptime, procs as u16);
+                    let result = UserMemory::store(args[0], &info).map_or_else(|e| e, |()| 0);
+                    tasks.slots[active].complete_syscall(result);
+                    continue;
+                }
                 214 | 215 | 222 => {
                     task.complete_syscall(suite_vm::syscall(id, args, space, fs));
                     continue;

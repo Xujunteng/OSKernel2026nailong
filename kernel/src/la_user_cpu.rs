@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 mod suite_process;
 #[cfg(feature = "la-suite")]
 #[path = "la_suite_vm.rs"]
-mod suite_vm;
+pub(crate) mod suite_vm;
 
 /// The mounted disk and the current suite's descriptor table also supply
 /// the physical file pages retained by a shared mapping.

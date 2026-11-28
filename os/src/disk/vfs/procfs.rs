@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Read-only mount information and a view of the disk runner's live tasks.
+//! Read-only kernel views for mounts, managed memory and live tasks.
 #[cfg(any(target_arch = "loongarch64", test))]
 use super::FileState;
 use super::{ENOENT, FIRST_INODE, MAX_FILE_TABLES, Metadata, PROC_PID_MAX, Result, ext4};
@@ -7,13 +7,14 @@ use core::fmt::{self, Write};
 
 pub(super) const ROOT: u32 = FIRST_INODE - 2;
 const MOUNTS: u32 = FIRST_INODE - 1;
+const MEMINFO: u32 = ROOT - 1;
 // One inode per directory/stat/cmdline. PIDs increase without reuse during a
 // suite boot, so an old fd cannot start referring to a later occupant of a slot.
 const STRIDE: u32 = 3;
 pub(super) const FIRST: u32 = if SLOTS == 0 {
     ROOT // A kernel without a task provider reserves only /proc and mounts.
 } else {
-    ROOT - STRIDE * PROC_PID_MAX as u32
+    MEMINFO - STRIDE * PROC_PID_MAX as u32
 };
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
@@ -133,11 +134,12 @@ impl Processes {
             .ok_or(ENOENT)
     }
 
-    pub(super) fn lookup(&self, parent: u32, name: &[u8]) -> Result<u32> {
+    pub(super) fn lookup(&self, parent: u32, name: &[u8], has_memory: bool) -> Result<u32> {
         if parent == ROOT {
             return match name {
                 b".." => Ok(ext4::ROOT),
                 b"mounts" => Ok(MOUNTS),
+                b"meminfo" if has_memory => Ok(MEMINFO),
                 [b'1'..=b'9', ..] => {
                     let pid = core::str::from_utf8(name)
                         .ok()
@@ -174,6 +176,7 @@ impl Processes {
         let (mode, links, size) = match inode {
             ROOT => (0o40555, 2, 0),
             MOUNTS => (0o100444, 1, MOUNT_TABLE.len() as u64),
+            MEMINFO => (0o100444, 1, 0),
             _ => {
                 self.task((inode - FIRST) / STRIDE + 1)?;
                 if (inode - FIRST).is_multiple_of(STRIDE) {
@@ -197,16 +200,30 @@ impl Processes {
         })
     }
 
-    pub(super) fn read(&self, inode: u32, offset: u64, output: &mut [u8]) -> Result<usize> {
-        let mut stat = [0; 256]; // 52 fields, with bounded PID, two u64 ticks and comm.
+    pub(super) fn read(
+        &self,
+        inode: u32,
+        offset: u64,
+        output: &mut [u8],
+        memory: impl FnOnce() -> super::memory::MemoryPages,
+    ) -> Result<usize> {
+        let mut text = [0; 512]; // Bounded proc records: meminfo or one 52-field pid/stat.
         let data = if inode == MOUNTS {
             MOUNT_TABLE
+        } else if inode == MEMINFO {
+            let mut out = StatBuffer {
+                data: &mut text,
+                len: 0,
+            };
+            memory().write_meminfo(&mut out).unwrap();
+            let len = out.len;
+            &text[..len]
         } else {
             let task = self.task((inode - FIRST) / STRIDE + 1)?;
             match (inode - FIRST) % STRIDE {
                 STAT => {
-                    let len = task.stat(&mut stat);
-                    &stat[..len]
+                    let len = task.stat(&mut text);
+                    &text[..len]
                 }
                 CMDLINE if task.state == b'Z' => &[][..],
                 CMDLINE => &task.argv[..task.argv_len],
@@ -223,14 +240,21 @@ impl Processes {
         &self,
         dir: u32,
         mut next: u64,
+        has_memory: bool,
         mut emit: impl FnMut(u32, u8, &[u8], u64) -> bool,
     ) -> u64 {
         let entries: &[(u32, u8, &[u8])] = if dir == ROOT {
-            &[
+            const ROOT_ENTRIES: &[(u32, u8, &[u8])] = &[
                 (ROOT, 4, b"."),
                 (ext4::ROOT, 4, b".."),
                 (MOUNTS, 8, b"mounts"),
-            ]
+                (MEMINFO, 8, b"meminfo"),
+            ];
+            if has_memory {
+                ROOT_ENTRIES
+            } else {
+                &ROOT_ENTRIES[..3]
+            }
         } else {
             &[
                 (dir, 4, b"."),

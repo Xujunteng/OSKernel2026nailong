@@ -95,7 +95,8 @@ static mut SUITE_FILE_PAGES: crate::vfs::FilePages = crate::vfs::FilePages::new(
 // initialization and is never borrowed independently by the suite.
 #[cfg(feature = "la-suite")]
 static mut SUITE_FILES: crate::vfs::FileState =
-    crate::vfs::FileState::new(unsafe { &mut *addr_of_mut!(SUITE_FILE_PAGES) });
+    crate::vfs::FileState::new(unsafe { &mut *addr_of_mut!(SUITE_FILE_PAGES) })
+        .with_vm_memory(crate::la_user_cpu::suite_vm::memory);
 
 #[cfg(feature = "la-suite")]
 static mut SUITE_ELF: [u8; crate::suite::MAX_ELF_BYTES] = [0; crate::suite::MAX_ELF_BYTES];
