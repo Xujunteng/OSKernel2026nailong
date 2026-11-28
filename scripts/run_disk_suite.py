@@ -523,15 +523,14 @@ def main():
                 )
                 selection.append(group["script_probe"])
             if selection:
-                if arch == "rv":
-                    for case in selection:
+                for case in selection:
+                    if arch == "rv":
                         case["rv_user_timeout_ms"] = args.rv_user_timeout_ms
                         case["user_timeout_ms"] = args.rv_user_timeout_ms
-                else:
-                    for case in selection:
+                    else:
                         case["user_timeout_ms"] = args.la_user_timeout_ms
-                        if group["group"] == "busybox":
-                            case["launch_argv"] = installed_busybox_argv(case)
+                    if group["group"] == "busybox":
+                        case["launch_argv"] = installed_busybox_argv(case)
                 selected.append((group, selection))
             elif group["group"] in ORCHESTRATION:
                 owner, interface = ORCHESTRATION[group["group"]]
