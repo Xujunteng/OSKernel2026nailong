@@ -7,11 +7,16 @@ use core::mem::size_of;
 use core::ptr::{NonNull, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "la/constant_clock.rs"]
+mod clock;
 #[path = "../../os/src/disk/ext4.rs"]
 pub(crate) mod ext4;
 #[path = "la_disk/pci.rs"]
 mod pci;
+#[path = "../../os/src/disk/sector_cache.rs"]
+mod sector_cache;
 use pci::Pci;
+use sector_cache::SectorCache;
 #[cfg(all(feature = "la-disk", not(feature = "la-firstcase")))]
 mod probe;
 #[cfg(all(feature = "la-disk", not(feature = "la-firstcase")))]
@@ -19,6 +24,7 @@ pub(super) use probe::run as verify;
 
 const SECTOR: usize = 512;
 const QSIZE: usize = 8;
+const REQUEST_TIMEOUT_SECONDS: u64 = 5;
 const RO: u32 = 1 << 5; // VIRTIO_BLK_F_RO
 static TAKEN: AtomicBool = AtomicBool::new(false);
 
@@ -80,6 +86,9 @@ pub(super) struct Disk {
     notify: u32,
     sectors: u64,
     completed: u16,
+    request_timeout: u64,
+    failed: bool,
+    cache: SectorCache,
 }
 
 impl Disk {
@@ -87,6 +96,9 @@ impl Disk {
         if TAKEN.swap(true, Ordering::AcqRel) {
             return Err("disk source has already been opened");
         }
+        let request_timeout = clock::frequency()
+            .and_then(|frequency| frequency.checked_mul(REQUEST_TIMEOUT_SECONDS))
+            .ok_or("invalid LoongArch constant clock")?;
         let pci = Pci::discover()?;
         pci.write(20, 0u8);
         if !(0..10_000).any(|_| pci.read::<u8>(20) == 0) {
@@ -169,6 +181,9 @@ impl Disk {
             notify,
             sectors,
             completed: 0,
+            request_timeout,
+            failed: false,
+            cache: SectorCache::new(),
         })
     }
 
@@ -177,16 +192,26 @@ impl Disk {
         ext4::Ext4::open(self)
     }
 
-    fn read_sector(
-        &mut self,
-        sector: u64,
-        offset: usize,
-        dst: &mut [u8],
-    ) -> Result<(), ext4::Error> {
+    fn cached_sector(&mut self, sector: u64) -> Result<&[u8; SECTOR], ext4::Error> {
+        if self.failed {
+            return Err(ext4::Error::Io);
+        }
+        if self.cache.get(sector).is_none() {
+            let mut bytes = [0; SECTOR];
+            self.read_sector(sector, &mut bytes)?;
+            self.cache.insert(sector, bytes);
+        }
+        Ok(self.cache.get(sector).expect("cached sector"))
+    }
+
+    fn read_sector(&mut self, sector: u64, dst: &mut [u8; SECTOR]) -> Result<(), ext4::Error> {
         let next = self.completed.wrapping_add(1);
         let memory = addr_of_mut!(DMA);
-        // SAFETY: a single request is in flight. No DMA storage can move or be
-        // freed. Upon failure read_at propagates immediately and the driver is dropped.
+        // Once a request fails, keep the queue unusable. A timed-out request
+        // can still own the DMA buffer while subsequent suite cases run.
+        self.failed = true;
+        // SAFETY: cached_sector only calls this with an idle, usable queue.
+        // Static DMA remains valid even if the device is still active on return.
         unsafe {
             write_volatile(addr_of_mut!((*memory).request.sector), sector);
             write_volatile(addr_of_mut!((*memory).status), 0xff);
@@ -194,26 +219,41 @@ impl Disk {
             write_volatile(addr_of_mut!((*memory).avail.index), next);
             barrier();
             self.pci.kick(self.notify);
-            if !(0..10_000_000)
-                .any(|_| read_volatile(addr_of_mut!((*memory).used.index)) != self.completed)
-            {
-                return Err(ext4::Error::Io);
+            let start = clock::ticks();
+            while read_volatile(addr_of_mut!((*memory).used.index)) == self.completed {
+                if clock::ticks().wrapping_sub(start) >= self.request_timeout {
+                    crate::println!(
+                        "[la-disk] request timeout sector={} completed={}",
+                        sector,
+                        self.completed
+                    );
+                    return Err(ext4::Error::Io);
+                }
+                core::hint::spin_loop();
             }
             barrier();
             let index = usize::from(self.completed) % QSIZE;
-            if read_volatile(addr_of_mut!((*memory).used.index)) != next
-                || read_volatile(addr_of_mut!((*memory).used.entries[index][0])) != 0
-                || read_volatile(addr_of_mut!((*memory).used.entries[index][1]))
-                    != SECTOR as u32 + 1
-                || read_volatile(addr_of_mut!((*memory).status)) != 0
-            {
+            let observed = read_volatile(addr_of_mut!((*memory).used.index));
+            let [id, length] = read_volatile(addr_of_mut!((*memory).used.entries[index]));
+            let status = read_volatile(addr_of_mut!((*memory).status));
+            if observed != next || id != 0 || length != SECTOR as u32 + 1 || status != 0 {
+                crate::println!(
+                    "[la-disk] bad completion sector={} expected={} observed={} id={} len={} status={}",
+                    sector,
+                    next,
+                    observed,
+                    id,
+                    length,
+                    status
+                );
                 return Err(ext4::Error::Io);
             }
             for (i, byte) in dst.iter_mut().enumerate() {
-                *byte = read_volatile(addr_of_mut!((*memory).data[offset + i]));
+                *byte = read_volatile(addr_of_mut!((*memory).data[i]));
             }
         }
         self.completed = next;
+        self.failed = false;
         Ok(())
     }
 }
@@ -233,7 +273,8 @@ impl ext4::ReadAt for Disk {
         while !dst.is_empty() {
             let start = offset as usize % SECTOR;
             let n = dst.len().min(SECTOR - start);
-            self.read_sector(offset / SECTOR as u64, start, &mut dst[..n])?;
+            let sector = self.cached_sector(offset / SECTOR as u64)?;
+            dst[..n].copy_from_slice(&sector[start..start + n]);
             offset += n as u64;
             dst = &mut dst[n..];
         }

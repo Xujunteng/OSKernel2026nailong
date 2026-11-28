@@ -4,7 +4,7 @@ use super::{
     PidHandle, TaskContext, TaskControlBlock, add_task, current_task, pid_alloc, processor,
     schedule, take_current_task,
 };
-use crate::suite::{self, Case, Outcome};
+use crate::suite::{self, Case, MissingSyscalls, Outcome};
 use crate::sync::UPSafeCell;
 use crate::{disk, sbi, timer, trap};
 use alloc::sync::Arc;
@@ -15,7 +15,6 @@ use lazy_static::lazy_static;
 mod process;
 pub(crate) use process::{clone_process, wait4};
 
-const CASE_TIMEOUT_MS: usize = 3_000;
 static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
 // SAFETY: exec does not schedule, and the suite activates a single guest hart.
 static EXEC_INPUT: UPSafeCell<crate::linux_exec::ExecInput> =
@@ -45,7 +44,7 @@ struct Run {
     descendants: Vec<Arc<TaskControlBlock>>,
     outcome: Option<Outcome>,
     deadline_ms: usize,
-    first_enosys: Option<usize>,
+    missing: MissingSyscalls,
 }
 
 lazy_static! {
@@ -56,7 +55,7 @@ lazy_static! {
         descendants: Vec::new(),
         outcome: None,
         deadline_ms: 0,
-        first_enosys: None,
+        missing: MissingSyscalls::default(),
     }) };
 }
 
@@ -90,7 +89,7 @@ fn run_case(case: &Case) -> Outcome {
         Ok(task) => task,
         Err(error) => return Outcome::Load(error),
     };
-    if disk::set_cwd(case.cwd).is_err() {
+    if disk::start_case(case.cwd, case.workspace).is_err() {
         return Outcome::Load("cannot open case cwd");
     }
     let task = Arc::new(task);
@@ -103,8 +102,8 @@ fn run_case(case: &Case) -> Outcome {
             state.pid.0,
             case.path
         );
-        state.deadline_ms = timer::get_time_ms().saturating_add(CASE_TIMEOUT_MS);
-        state.first_enosys = None;
+        state.deadline_ms = timer::get_time_ms().saturating_add(case.user_timeout_ms);
+        state.missing = MissingSyscalls::default();
     }
     add_task(task);
     loop {
@@ -117,9 +116,7 @@ fn run_case(case: &Case) -> Outcome {
         if let Some(outcome) = state.outcome.take() {
             let task = state.child.take().expect("supervised child");
             let remaining = core::mem::take(&mut state.descendants);
-            if let Some(id) = state.first_enosys.take() {
-                println!("[c-suite] first enosys {}", id);
-            }
+            state.missing.report();
             drop(state);
             // This profile owns the queue. Abandon any remaining children from
             // this case here, where none of their kernel stacks are executing.
@@ -166,7 +163,7 @@ pub(crate) fn expired() -> bool {
 }
 
 pub(crate) fn missing_syscall(id: usize) {
-    RUN.exclusive_access().first_enosys.get_or_insert(id);
+    RUN.exclusive_access().missing.record(id);
 }
 
 pub(crate) fn exit(outcome: Outcome) -> ! {

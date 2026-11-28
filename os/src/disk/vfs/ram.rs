@@ -59,6 +59,7 @@ struct Node {
     name_len: u8,
     name: [u8; 255],
     size: usize,
+    times: [(i64, u32); 3],
     // Zero is a hole. Nonzero entries are pool indices plus one.
     pages: [u16; MAX_FILE_PAGES],
 }
@@ -72,6 +73,7 @@ impl Node {
         name_len: 0,
         name: [0; 255],
         size: 0,
+        times: [(0, 0); 3],
         pages: [0; MAX_FILE_PAGES],
     };
 
@@ -175,9 +177,8 @@ impl Ram {
     }
 
     pub(super) fn add(&mut self, parent: u32, name: &[u8], mode: u16) -> Result<u32> {
-        if parent >= FIRST_INODE && !self.get(parent)?.linked {
-            return Err(ENOENT);
-        }
+        self.check_parent(parent)?;
+        let name_len = u8::try_from(name.len()).map_err(|_| EINVAL)?;
         let index = self
             .nodes
             .iter()
@@ -188,13 +189,41 @@ impl Ram {
         node.linked = true;
         node.parent = parent;
         node.mode = mode;
-        node.name_len = u8::try_from(name.len()).map_err(|_| EINVAL)?;
+        node.name_len = name_len;
         node.name[..name.len()].copy_from_slice(name);
         Ok(Self::inode(index))
     }
 
     pub(super) fn parent(&self, inode: u32) -> Result<u32> {
         Ok(self.get(inode)?.parent)
+    }
+
+    fn check_parent(&self, inode: u32) -> Result<()> {
+        if inode >= FIRST_INODE && !self.get(inode)?.linked {
+            return Err(ENOENT);
+        }
+        Ok(())
+    }
+
+    pub(super) fn rename(
+        &mut self,
+        inode: u32,
+        parent: u32,
+        name: &[u8],
+        replaced: Option<u32>,
+    ) -> Result<()> {
+        self.check_parent(parent)?;
+        self.get(inode)?;
+        let source = Self::index(inode)?;
+        let name_len = u8::try_from(name.len()).map_err(|_| EINVAL)?;
+        if let Some(target) = replaced {
+            self.detach(target)?;
+        }
+        let node = &mut self.nodes[source];
+        node.parent = parent;
+        node.name_len = name_len;
+        node.name[..name.len()].copy_from_slice(name);
+        Ok(())
     }
 
     pub(super) fn linked_name(&self, inode: u32) -> Result<&[u8]> {
@@ -256,10 +285,27 @@ impl Ram {
             gid: 0,
             links,
             blocks: node.pages.iter().filter(|&&page| page != 0).count() as u64 * 8,
-            atime: (0, 0),
-            mtime: (0, 0),
-            ctime: (0, 0),
+            atime: node.times[0],
+            mtime: node.times[1],
+            ctime: node.times[2],
         })
+    }
+
+    pub(super) fn set_times(
+        &mut self,
+        inode: u32,
+        updates: [Option<(i64, u32)>; 2],
+        changed: (i64, u32),
+    ) -> Result<()> {
+        self.get(inode)?;
+        let times = &mut self.nodes[Self::index(inode)?].times;
+        for (time, update) in times.iter_mut().zip(updates) {
+            if let Some(value) = update {
+                *time = value;
+            }
+        }
+        times[2] = changed;
+        Ok(())
     }
 
     pub(super) fn read(&self, inode: u32, offset: u64, output: &mut [u8]) -> Result<usize> {

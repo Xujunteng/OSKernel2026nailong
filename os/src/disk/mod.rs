@@ -6,13 +6,14 @@
 mod ext4;
 #[cfg(feature = "disk-suite")]
 mod rv_vfs;
+mod sector_cache;
 #[cfg(feature = "disk-suite")]
 mod vfs;
 mod virtio_blk;
 #[cfg(feature = "disk-suite")]
 pub(crate) use rv_vfs::{
     PinnedFilePage, close_on_exec, exit_files, file_syscall, fork_files, load_user_bytes,
-    read_exec, set_cwd,
+    read_exec, start_case,
 };
 
 use crate::sync::UPSafeCell;
@@ -77,11 +78,11 @@ impl ext4::ReadAt for BlockDevice {
         {
             return Err(ext4::Error::Io);
         }
-        let mut sector = [0; 512];
         let mut done = 0;
         while done < output.len() {
             let position = offset + done as u64;
-            self.read_sector(position / 512, &mut sector)
+            let sector = self
+                .cached_sector(position / 512)
                 .map_err(|_| ext4::Error::Io)?;
             let start = (position % 512) as usize;
             let count = core::cmp::min(512 - start, output.len() - done);

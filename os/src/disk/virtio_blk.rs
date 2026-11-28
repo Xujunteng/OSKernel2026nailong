@@ -3,6 +3,7 @@
 //! Read-only, synchronous VirtIO MMIO v1 block transport for QEMU virt.
 //! ABI: OASIS VirtIO 1.2, sections 2.7, 4.2.4 and 5.2. No imported driver.
 //! Single hart, bare addressing and coherent QEMU RAM; no allocator or IRQs.
+use super::sector_cache::SectorCache;
 use core::arch::asm;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +68,7 @@ pub struct BlockDevice {
     capacity: u64,
     completed: u16,
     failed: bool,
+    cache: SectorCache,
 }
 
 // SAFETY: the single BlockDevice handle exclusively owns the static DMA area
@@ -118,6 +120,7 @@ impl BlockDevice {
             capacity: 0,
             completed: 0,
             failed: false,
+            cache: SectorCache::new(),
         };
         if disk.reg(4) != 1 {
             return Err(Error::UnsupportedVersion);
@@ -160,6 +163,18 @@ impl BlockDevice {
 
     pub fn capacity(&self) -> u64 {
         self.capacity
+    }
+
+    pub(super) fn cached_sector(&mut self, sector: u64) -> Result<&[u8; SECTOR_SIZE], Error> {
+        if self.failed {
+            return Err(Error::Io);
+        }
+        if self.cache.get(sector).is_none() {
+            let mut bytes = [0; SECTOR_SIZE];
+            self.read_sector(sector, &mut bytes)?;
+            self.cache.insert(sector, bytes);
+        }
+        Ok(self.cache.get(sector).expect("cached sector"))
     }
 
     pub fn read_sector(

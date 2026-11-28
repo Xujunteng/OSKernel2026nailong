@@ -50,6 +50,9 @@ pub fn syscall(syscall_id: usize, args: [usize; 3]) -> isize {
 #[cfg(feature = "disk-suite")]
 pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
     if let Some(result) = crate::disk::file_syscall(id, args) {
+        if result == -38 {
+            crate::task::disk_suite::missing_syscall(id);
+        }
         return result;
     }
     match id {

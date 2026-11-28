@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Filesystem and Linux fd operations shared by the suite runners.
 use super::ext4::{self, Ext4, Metadata, ReadAt};
+use core::cell::RefCell;
+#[path = "vfs/dir_index.rs"]
+mod dir_index;
+use dir_index::DirIndex;
 #[path = "vfs/pipe.rs"]
 mod pipe;
 use pipe::{PIPE_BUF, Pipes};
 #[path = "vfs/ram.rs"]
 mod ram;
+#[path = "vfs/rename.rs"]
+mod rename;
+#[path = "vfs/times.rs"]
+mod times;
 use ram::{FIRST_INODE, Ram};
 pub(crate) use ram::{FilePage, FilePages};
 
@@ -59,6 +67,10 @@ pub(crate) trait User {
     fn store(address: usize, input: &[u8]) -> Result<()>;
     fn path(address: usize, output: &mut [u8]) -> Result<&str>;
     fn console_write(bytes: &[u8]);
+    /// Seconds since the Unix epoch and nanoseconds within that second.
+    fn realtime() -> Option<(i64, u32)> {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -100,11 +112,13 @@ impl ProcessFiles {
 }
 
 pub(crate) struct FileState {
+    workspace: Option<&'static str>,
     processes: [ProcessFiles; MAX_FILE_TABLES],
     active: usize,
     files: [Option<OpenFile>; MAX_FDS],
     ram: Ram,
     pipes: Pipes,
+    directory_index: RefCell<DirIndex>,
 }
 
 impl FileState {
@@ -112,9 +126,11 @@ impl FileState {
         Self {
             processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
             active: 0,
+            workspace: None,
             files: [None; MAX_FDS],
             ram: Ram::new(pool),
             pipes: Pipes::new(),
+            directory_index: RefCell::new(DirIndex::new()),
         }
     }
 
@@ -122,8 +138,21 @@ impl FileState {
         fs.inode_limit() < FIRST_INODE
     }
 
-    pub(crate) fn reset(&mut self, cwd: u32) {
-        self.ram.reset();
+    pub(crate) fn start_case(&mut self, cwd: u32, workspace: Option<&'static str>) {
+        self.directory_index.get_mut().invalidate();
+        if workspace.is_some() && workspace == self.workspace {
+            // Keep directory entries and file contents, but start the new case
+            // with fresh task tables and release any remaining fd references.
+            for slot in 0..MAX_FILE_TABLES {
+                if self.processes[slot].pid != 0 {
+                    self.active = slot;
+                    self.close_active_process();
+                }
+            }
+        } else {
+            self.ram.reset();
+        }
+        self.workspace = workspace;
         self.pipes.reset();
         self.processes.fill(ProcessFiles::EMPTY);
         self.active = 0;
@@ -181,6 +210,10 @@ impl FileState {
         if self.select_process(pid).is_err() {
             return;
         }
+        self.close_active_process();
+    }
+
+    fn close_active_process(&mut self) {
         for fd in 0..MAX_FDS {
             if self.processes[self.active].descriptors[fd].is_some() {
                 self.close(fd).expect("live descriptor");
@@ -225,8 +258,13 @@ impl FileState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn reset(&mut self, cwd: u32) {
+        self.start_case(cwd, None);
+    }
+
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 34 | 35 | 46 | 49 | 56 | 57 | 59 | 61..=68 | 73 | 78..=80 | 291)
+        matches!(id, 17 | 23..=25 | 34 | 35 | 38 | 46 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
     }
 
     pub(crate) fn syscall<U: User, R: ReadAt>(
@@ -244,6 +282,7 @@ impl FileState {
             25 => self.fcntl(a, b, c),
             34 => self.mkdir::<U, R>(fs, a, b, c as u16),
             35 => self.unlink::<U, R>(fs, a, b, c),
+            38 | 276 => self.rename::<U, R>(fs, a, b, c, d, if id == 38 { 0 } else { e }),
             46 => self.truncate(a, b as i64),
             49 => self.chdir::<U, R>(fs, a),
             56 => self.open::<U, R>(fs, a, b, c, d as u16),
@@ -259,13 +298,23 @@ impl FileState {
                 id == 64 || id == 68,
                 (id >= 67).then_some(d as i64),
             ),
-            65 | 66 => self.vector::<U, R>(fs, a, b, c, id == 66),
+            // On the native 64-bit Linux ABI, pos_l contains the full offset.
+            65 | 66 | 69 | 70 => self.vector::<U, R>(
+                fs,
+                a,
+                b,
+                c,
+                id == 66 || id == 70,
+                (id >= 69).then_some(d as i64),
+            ),
             73 => self.poll::<U>(a, b, c, d),
             78 => self.read_link::<U, R>(fs, a, b, c, d),
             79 => self.stat_at::<U, R>(fs, a, b, c, d),
             80 => self
                 .fd_metadata(fs, a)
                 .and_then(|meta| write_stat::<U>(b, meta)),
+            82 | 83 => self.sync_file(a),
+            88 => self.set_times::<U, R>(fs, a, b, c, d),
             291 if d & 0x8000_0000 == 0 => self
                 .metadata_at::<U, R>(fs, a, b, c)
                 .and_then(|meta| write_statx::<U>(e, meta)),
@@ -565,6 +614,13 @@ impl FileState {
         }
         if parent >= FIRST_INODE {
             return Err(ENOENT);
+        }
+        // A single EXT4 block is cheaper to scan than to index.
+        if directory.size > 4096 {
+            let indexed = self.directory_index.borrow_mut().lookup(fs, parent, name)?;
+            if let Some(inode) = indexed {
+                return fs.metadata(inode.ok_or(ENOENT)?).map_err(errno);
+            }
         }
         fs.child(parent, name).map_err(errno)
     }
@@ -1021,13 +1077,20 @@ impl FileState {
         ptr: usize,
         vectors: usize,
         write: bool,
+        offset: Option<i64>,
     ) -> Result<usize> {
+        if offset.is_some_and(|position| position < 0) {
+            return Err(EINVAL);
+        }
         let (_, file) = self.open_file(fd)?;
         if (write && file.flags & 3 == 0) || (!write && file.flags & 3 == 1) {
             return Err(EBADF);
         }
         if vectors > 1024 {
             return Err(EINVAL);
+        }
+        if offset.is_some() && !matches!(file.object, Object::Node(_)) {
+            return Err(ESPIPE);
         }
         if !U::check(ptr, vectors * 16, false) {
             return Err(EFAULT);
@@ -1060,7 +1123,15 @@ impl FileState {
             if len == 0 {
                 continue;
             }
-            match self.io::<U, R>(fs, fd, base, len, write, None) {
+            let position = match offset {
+                Some(start) => match start.checked_add(total as i64) {
+                    Some(position) => Some(position),
+                    None if total != 0 => break,
+                    None => return Err(EINVAL),
+                },
+                None => None,
+            };
+            match self.io::<U, R>(fs, fd, base, len, write, position) {
                 Ok(count) => {
                     total += count;
                     if count < len {
@@ -1072,6 +1143,15 @@ impl FileState {
             }
         }
         Ok(total)
+    }
+
+    fn sync_file(&self, fd: usize) -> Result<usize> {
+        // Disk nodes are immutable and RAM writes already reach the volatile
+        // backing pages before returning. Neither has pending storage I/O.
+        match self.open_file(fd)?.1.object {
+            Object::Node(_) => Ok(0),
+            _ => Err(EINVAL),
+        }
     }
 
     fn getdents<U: User, R: ReadAt>(

@@ -5,6 +5,8 @@ macro_rules! println {
 }
 #[path = "../os/src/disk/ext4.rs"]
 mod ext4;
+#[path = "../os/src/disk/sector_cache.rs"]
+mod sector_cache;
 use ext4::{Error, Ext4, ReadAt};
 
 struct Image(Vec<u8>);
@@ -205,6 +207,7 @@ mod vfs;
 
 thread_local! {
     static USER: std::cell::RefCell<[u8; 1024]> = const { std::cell::RefCell::new([0; 1024]) };
+    static REALTIME: std::cell::Cell<Option<(i64, u32)>> = const { std::cell::Cell::new(None) };
 }
 
 struct HostUser;
@@ -251,6 +254,10 @@ impl vfs::User for HostUser {
     }
 
     fn console_write(_: &[u8]) {}
+
+    fn realtime() -> Option<(i64, u32)> {
+        REALTIME.get()
+    }
 }
 
 #[test]
@@ -568,6 +575,190 @@ fn temporary_file_writes_append_sparse_truncate_and_survive_unlink() {
     USER.with_borrow(|user| assert_eq!(&user[64..69], b"abc\0\0"));
     assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call(57, [4, 0, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn directory_index_checks_all_blocks_before_serving_a_lookup() {
+    use vfs::User;
+    for corrupt in [false, true] {
+        let mut image = sample();
+        let root = &mut image.0[8192 + 256..][..256];
+        put32(root, 4, 8192);
+        put16(root, 0x38, 2);
+        put32(root, 0x3c, 8);
+        image.0.copy_within(3 * 4096..4 * 4096, 8 * 4096);
+        let second = &mut image.0[9 * 4096..][..4096];
+        put32(second, 0, 3);
+        put16(second, 4, if corrupt { 0 } else { 4096 });
+        second[6..12].copy_from_slice(b"\x04\x01more");
+        let mut fs = Ext4::open(&mut image).unwrap();
+        let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+        files.reset(2);
+        HostUser::store(0, b"file\0").unwrap();
+        HostUser::store(8, b"more\0").unwrap();
+        let cwd = -100isize as usize;
+        let mut open = |ptr| files.syscall::<HostUser, _>(&mut fs, 56, [cwd, ptr, 0, 0, 0, 0]);
+        if corrupt {
+            assert_eq!(open(0), -5);
+            assert_eq!(open(8), -5);
+        } else {
+            assert_eq!(open(0), 3);
+            assert_eq!(open(8), 4);
+        }
+    }
+}
+
+#[test]
+fn utimensat_requires_realtime_and_preserves_omitted_fields() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(2);
+    HostUser::store(16, b"stamped\0").unwrap();
+    HostUser::store(32, b"file\0").unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(88, [cwd, 16, 0, 0, 0, 0]), -2);
+    assert_eq!(call(88, [cwd, 32, 0, 0, 0, 0]), -30);
+    assert_eq!(call(56, [cwd, 16, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(88, [cwd, 16, 0, 0, 0, 0]), -38);
+    assert_eq!(call(88, [cwd, 16, 1000, 0, 0, 0]), -14);
+    REALTIME.set(Some((1234, 567)));
+    let times = [2000i64, 42, 0, (1 << 30) - 2];
+    for (index, time) in times.into_iter().enumerate() {
+        HostUser::store(64 + index * 8, &time.to_le_bytes()).unwrap();
+    }
+    assert_eq!(call(88, [3, 0, 64, 0, 0, 0]), 0);
+    assert_eq!(call(80, [3, 128, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| {
+        let fields: Vec<_> = user[200..248]
+            .chunks_exact(8)
+            .map(|bytes| i64::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(fields, [2000, 42, 0, 0, 1234, 567]);
+    });
+    HostUser::store(72, &1_000_000_000i64.to_le_bytes()).unwrap();
+    assert_eq!(call(88, [cwd, 16, 64, 0, 0, 0]), -22);
+    REALTIME.set(None);
+}
+
+#[test]
+fn positional_vectors_write_real_bytes_without_changing_shared_offset() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(2);
+    HostUser::store(0, b"vectors\0").unwrap();
+    HostUser::store(32, b"abc").unwrap();
+    HostUser::store(48, b"defg").unwrap();
+    let put_vector = |at, address: usize, len: usize| {
+        HostUser::store(at, &address.to_le_bytes()).unwrap();
+        HostUser::store(at + 8, &len.to_le_bytes()).unwrap();
+    };
+    put_vector(64, 32, 3);
+    put_vector(80, 48, 4);
+    put_vector(96, 160, 2);
+    put_vector(112, 176, 12);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 0, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(23, [3, 0, 0, 0, 0, 0]), 4);
+    assert_eq!(call(62, [3, 27, 0, 0, 0, 0]), 27);
+    assert_eq!(call(70, [4, 64, 2, 4094, 0, 0]), 7);
+    assert_eq!(call(82, [4, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(83, [1, 0, 0, 0, 0, 0]), -22);
+    assert_eq!(call(69, [4, 96, 2, 4094, 0, 0]), 7);
+    assert_eq!(call(69, [4, 96, 2, 1 << 32, 0, 0]), 0);
+    assert_eq!(call(70, [4, 64, 2, usize::MAX, 0, 0]), -22);
+    assert_eq!(call(62, [3, 0, 1, 0, 0, 0]), 27);
+    USER.with_borrow(|user| {
+        assert_eq!(&user[160..162], b"ab");
+        assert_eq!(&user[176..181], b"cdefg");
+    });
+}
+
+#[test]
+fn workspace_retains_linked_files_only_in_matching_scope() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    HostUser::store(0, b"kept\0").unwrap();
+    HostUser::store(16, b"bytes").unwrap();
+    let cwd = -100isize as usize;
+    files.start_case(2, Some("group-musl"));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o600, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 5, 0, 0, 0]),
+        5
+    );
+    files.start_case(2, Some("group-musl"));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 63, [3, 32, 5, 0, 0, 0]),
+        -9
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 63, [3, 32, 5, 0, 0, 0]),
+        5
+    );
+    USER.with_borrow(|user| assert_eq!(&user[32..37], b"bytes"));
+    files.start_case(2, Some("group-glibc"));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]),
+        -2
+    );
+}
+
+#[test]
+fn rename_preserves_open_files_cwd_and_lower_namespace() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(2);
+    for (address, name) in [
+        (0, &b"from\0"[..]),
+        (16, b"to\0"),
+        (32, b"from/child\0"),
+        (48, b"file\0"),
+        (64, b"/moved\0"),
+        (80, b"/to\0"),
+    ] {
+        HostUser::store(address, name).unwrap();
+    }
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 0, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(56, [cwd, 16, 0o102, 0o600, 0, 0]), 4);
+    assert_eq!(call(64, [4, 48, 4, 0, 0, 0]), 4);
+    assert_eq!(call(276, [cwd, 0, cwd, 16, 1, 0]), -17);
+    assert_eq!(call(38, [cwd, 0, cwd, 48, 0, 0]), -30);
+    assert_eq!(call(38, [cwd, 0, cwd, 16, 0, 0]), 0);
+    assert_eq!(call(56, [cwd, 0, 0, 0, 0, 0]), -2);
+    assert_eq!(call(56, [cwd, 16, 0, 0, 0, 0]), 5);
+    assert_eq!(call(63, [5, 96, 4, 0, 0, 0]), 0);
+    assert_eq!(call(67, [4, 96, 4, 0, 0, 0]), 4);
+    USER.with_borrow(|user| assert_eq!(&user[96..100], b"file"));
+
+    assert_eq!(call(34, [cwd, 0, 0o700, 0, 0, 0]), 0);
+    assert_eq!(call(34, [cwd, 32, 0o700, 0, 0, 0]), 0);
+    assert_eq!(call(276, [cwd, 0, cwd, 32, 0, 0]), -22);
+    assert_eq!(call(49, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(38, [cwd, 64, cwd, 80, 0, 0]), -2);
+    HostUser::store(112, b"/from\0").unwrap();
+    assert_eq!(call(38, [cwd, 112, cwd, 80, 0, 0]), -20);
+    assert_eq!(call(38, [cwd, 112, cwd, 64, 0, 0]), 0);
+    assert_eq!(call(17, [128, 32, 0, 0, 0, 0]), 13);
+    USER.with_borrow(|user| assert_eq!(&user[128..141], b"/moved/child\0"));
 }
 
 #[test]
