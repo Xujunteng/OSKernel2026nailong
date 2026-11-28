@@ -5,6 +5,7 @@
 //! an instruction barrier. No user task can address another task's backing.
 use super::*;
 use crate::la::{constant_clock, timer};
+use crate::la_signals::{Actions, Signals, validate_kill};
 use crate::la_user_elf::{IMAGE_BYTES, ImageMapping};
 use crate::vfs::User;
 
@@ -23,7 +24,7 @@ static mut SAVED: [Backing; LIMIT] = [const {
     }
 }; LIMIT];
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
     Free,
     Ready,
@@ -45,6 +46,7 @@ struct Task {
     context: Context,
     mapping: ImageMapping,
     state: State,
+    signals: Signals,
     started_at: u64,
     user_time: u64,
 }
@@ -62,6 +64,7 @@ impl Task {
         context: Context::new(0, 0),
         mapping: ImageMapping::EMPTY,
         state: State::Free,
+        signals: Signals::EMPTY,
         started_at: 0,
         user_time: 0,
     };
@@ -113,23 +116,39 @@ impl Task {
     }
 }
 
-struct Tasks {
+// Keep the per-signal ABI data out of the kernel stack. run() borrows this
+// table exclusively for the duration of each single-hart suite case.
+static mut SIGNAL_ACTIONS: [Actions; LIMIT] = [Actions::EMPTY; LIMIT];
+
+struct Tasks<'a> {
     slots: [Task; LIMIT],
+    actions: &'a mut [Actions; LIMIT],
     active: usize,
 }
 
-impl Tasks {
-    fn new(id: ProcessIdentity, context: Context, mapping: ImageMapping) -> Self {
+impl<'a> Tasks<'a> {
+    fn new(
+        id: ProcessIdentity,
+        context: Context,
+        mapping: ImageMapping,
+        actions: &'a mut [Actions; LIMIT],
+    ) -> Self {
         let mut slots = [Task::EMPTY; LIMIT];
         slots[0] = Task {
             id,
             context,
             mapping,
             state: State::Ready,
+            signals: Signals::EMPTY,
             started_at: constant_clock::ticks(),
             user_time: 0,
         };
-        Self { slots, active: 0 }
+        actions[0] = Actions::EMPTY;
+        Self {
+            slots,
+            active: 0,
+            actions,
+        }
     }
 
     /// The single hart has stopped user execution, so every VFS operation
@@ -275,6 +294,8 @@ impl Tasks {
         *next_pid += 1;
         self.save(child);
         let mut task = self.slots[self.active];
+        task.signals = task.signals.fork();
+        self.actions[child] = self.actions[self.active];
         fs.proc_fork(self.active, child);
         task.started_at = constant_clock::ticks();
         task.user_time = 0;
@@ -330,6 +351,14 @@ impl Tasks {
                 {
                     return Some(error); // preserve the zombie for a later retry
                 }
+                if code & 0x7f != 0 {
+                    crate::suite::reportln!(
+                        "[la-signal] wait4 parent={} reaped={} status={:#x}",
+                        parent,
+                        task.id.pid,
+                        code
+                    );
+                }
                 task.state = State::Free;
                 return Some(task.id.pid as isize);
             }
@@ -343,10 +372,80 @@ impl Tasks {
         }
     }
 
-    fn finish(&mut self, wait_status: i32, fs: &mut crate::vfs::FileState) {
-        let id = self.slots[self.active].id;
+    fn kill(&mut self, selector: i32, signal: usize) -> Result<(), isize> {
+        validate_kill(signal)?;
+        if selector == 1 {
+            // The suite supervisor exists but has no userspace signal handler.
+            return if signal == 0 { Ok(()) } else { Err(-1) };
+        }
+        let sender = self.slots[self.active].id.pid;
+        let mut found = false;
+        for task in &mut self.slots {
+            let selected = match selector {
+                0 => true, // all tasks inherit the same process group
+                -1 => task.id.pid != sender,
+                n if n > 0 => task.id.pid == n as usize,
+                n => n.checked_neg() == Some(PGID),
+            };
+            if task.state == State::Free || !selected {
+                continue;
+            }
+            found = true; // unreaped zombies also exist for kill(pid, 0)
+            if task.state.is_live() {
+                task.signals.send(signal)?;
+            }
+        }
+        if found { Ok(()) } else { Err(-3) } // ESRCH
+    }
+
+    /// Default-fatal signals require no user frame. Release exactly the
+    /// recipient's mappings and descriptors, including when it is asleep.
+    fn deliver_fatal(
+        &mut self,
+        space: &mut AddressSpace<'_>,
+        fs: &mut crate::vfs::FileState,
+        root: usize,
+        root_stop: &mut Option<Stop>,
+    ) -> bool {
+        let mut terminated = false;
+        for slot in 0..LIMIT {
+            let task = &self.slots[slot];
+            if !task.state.is_live() {
+                continue;
+            }
+            let Some(signal) = task.signals.fatal() else {
+                continue;
+            };
+            crate::suite::reportln!(
+                "[la-signal] terminate pid={} parent={} signal={} state={:?}",
+                task.id.pid,
+                task.id.parent_pid,
+                signal,
+                task.state
+            );
+            if task.id.pid == root {
+                *root_stop = Some(Stop::Fault);
+            }
+            if slot == self.active {
+                suite_vm::exit(space, fs);
+            } else {
+                suite_vm::discard(slot, fs);
+            }
+            self.finish(slot, signal, fs);
+            terminated = true;
+        }
+        terminated
+    }
+
+    fn finish(&mut self, slot: usize, wait_status: i32, fs: &mut crate::vfs::FileState) {
+        let id = self.slots[slot].id;
         fs.exit_process(id.pid);
-        self.slots[self.active].state = if id.parent_pid == 1 {
+        self.slots[slot].state = if id.parent_pid == 1 {
+            crate::suite::reportln!(
+                "[la-process] supervisor reaped={} status={:#x}",
+                id.pid,
+                wait_status
+            );
             State::Free
         } else {
             State::Zombie(wait_status)
@@ -357,7 +456,13 @@ impl Tasks {
             }
             if task.id.parent_pid == id.pid {
                 task.id.parent_pid = 1; // suite supervisor adopts orphans
-                if matches!(task.state, State::Zombie(_)) {
+                crate::suite::reportln!("[la-process] adopted={} from={}", task.id.pid, id.pid);
+                if let State::Zombie(status) = task.state {
+                    crate::suite::reportln!(
+                        "[la-process] supervisor reaped={} status={:#x}",
+                        task.id.pid,
+                        status
+                    );
                     task.state = State::Free;
                 }
             }
@@ -385,7 +490,9 @@ pub(super) fn run(
     };
     let budget = (u128::from(hz) * fs.user_timeout_ms as u128).div_ceil(1000);
     let case_limit = constant_clock::ticks().saturating_add(budget.min(u64::MAX.into()) as u64);
-    let mut tasks = Tasks::new(root, context, mapping);
+    // SAFETY: only one case can own the boot hart and run PLV3 at a time.
+    let actions = unsafe { &mut *addr_of_mut!(SIGNAL_ACTIONS) };
+    let mut tasks = Tasks::new(root, context, mapping, actions);
     let mut root_stop = None;
     let mut missing = crate::suite::MissingSyscalls::default();
     let mut forked = 0;
@@ -446,7 +553,7 @@ pub(super) fn run(
                 root_stop = Some(stop);
             }
             suite_vm::exit(space, fs.descriptors);
-            tasks.finish(status, fs.descriptors);
+            tasks.finish(active, status, fs.descriptors);
         } else {
             match id {
                 101 => {
@@ -454,8 +561,7 @@ pub(super) fn run(
                     let deadline = crate::linux_sleep::deadline(args[0], now, hz, UserMemory::load);
                     match deadline {
                         Ok(end) => {
-                            // No signal delivery in this runner; rem is untouched
-                            // on ordinary completion, including a zero duration.
+                            // Ordinary completion leaves rem untouched.
                             task.complete_syscall(0);
                             if end > now {
                                 task.state = State::Sleeping(end);
@@ -467,6 +573,31 @@ pub(super) fn run(
                             task.complete_syscall(error);
                             continue;
                         }
+                    }
+                }
+                129 | 134 | 135 => {
+                    let result = match id {
+                        129 => tasks
+                            .kill(args[0] as i32, args[1] as u32 as usize)
+                            .map_or_else(|errno| errno, |()| 0),
+                        134 => task.signals.sigaction(
+                            &mut tasks.actions[active],
+                            args,
+                            UserMemory::load,
+                            UserMemory::store,
+                        ),
+                        _ => task
+                            .signals
+                            .sigprocmask(args, UserMemory::load, UserMemory::store),
+                    };
+                    tasks.slots[active].complete_syscall(result);
+                    if result != 0 {
+                        continue;
+                    }
+                    // A mask update can make an earlier delivery actionable.
+                    // After cleanup, switch() reselects the runnable task's fds.
+                    if !tasks.deliver_fatal(space, fs.descriptors, root.pid, &mut root_stop) {
+                        continue;
                     }
                 }
                 179 => {
@@ -499,8 +630,9 @@ pub(super) fn run(
                     }
                 },
                 221 => {
-                    if let Err(error) = task.exec(active, args, space, fs) {
-                        task.complete_syscall(error);
+                    match task.exec(active, args, space, fs) {
+                        Ok(()) => tasks.actions[active] = Actions::EMPTY,
+                        Err(error) => task.complete_syscall(error),
                     }
                     // Success resumes at the new ELF entry, never at syscall+4.
                     continue;

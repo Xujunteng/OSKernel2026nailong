@@ -34,6 +34,8 @@ mod la_disk;
 #[cfg(feature = "la-firstcase")]
 mod la_firstcase;
 #[cfg(feature = "la-suite")]
+mod la_signals;
+#[cfg(feature = "la-suite")]
 mod la_syslog;
 #[cfg(feature = "la-firstcase")]
 mod la_user_cpu;
