@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Physical backing for the disk suite's heap, anonymous VMAs and shared files.
-use super::linux_vm::{ARENA_PAGES, FileMapping, PAGE, VmLayout};
+use super::linux_vm::{ARENA_PAGES, FileMapping, MAP_SHARED, PAGE, VmLayout};
 use super::{FrameTracker, PTEFlags, PageTable, PhysPageNum, VirtAddr, frame_alloc};
 use crate::disk::PinnedFilePage;
 use alloc::sync::Arc;
@@ -90,6 +90,7 @@ impl UserPages {
         range: Range<usize>,
         prot: u8,
         file: Option<FileMapping>,
+        shared: bool,
     ) -> Result<(), isize> {
         if prot == 0 && file.is_none() {
             self.remove(table, range);
@@ -108,7 +109,12 @@ impl UserPages {
             })?;
         } else {
             for _ in 0..count {
-                fresh.push(Backing::Anonymous(Arc::new(frame_alloc().ok_or(ENOMEM)?)));
+                let frame = if shared {
+                    super::frame_allocator::alloc_shared_anon()
+                } else {
+                    frame_alloc()
+                };
+                fresh.push(Backing::Anonymous(Arc::new(frame.ok_or(ENOMEM)?)));
             }
         }
         if prot != 0 {
@@ -195,7 +201,7 @@ impl GuestVm {
         let pages = &mut self.pages;
         match id {
             214 => self.layout.brk(args[0], |range, prot| match prot {
-                Some(prot) => pages.replace(table, range, prot, None),
+                Some(prot) => pages.replace(table, range, prot, None, false),
                 None => {
                     pages.remove(table, range);
                     Ok(())
@@ -205,7 +211,7 @@ impl GuestVm {
                 .layout
                 .munmap(args[0], args[1], |range| pages.remove(table, range)),
             222 => self.layout.mmap(args, |range, prot, file| {
-                pages.replace(table, range, prot, file)
+                pages.replace(table, range, prot, file, args[3] & MAP_SHARED != 0)
             }),
             _ => -38,
         }

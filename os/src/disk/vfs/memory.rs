@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Physical 4 KiB pages owned by the disk runner's allocators. Fixed kernel,
-//! ELF, stack and page-table storage never enters either allocator.
+//! Physical 4 KiB pages managed by the disk runner. Each architecture supplies
+//! its own VM counters. The statically reserved VFS file pool is counted separately.
 use core::fmt;
 
 /// Counts are physical pages, not mapping references. Shared memory includes
@@ -40,7 +40,6 @@ impl MemoryPages {
         )
     }
 
-    #[cfg(any(target_arch = "loongarch64", test))]
     pub(crate) fn sysinfo(self, uptime: u64, procs: u16) -> [u8; 112] {
         // Linux LP64 struct sysinfo. A zeroed buffer also initializes every
         // padding byte, absent swap/highmem, and untracked load averages.

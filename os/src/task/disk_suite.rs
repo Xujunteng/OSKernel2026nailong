@@ -246,6 +246,12 @@ pub(crate) fn parent_pid() -> isize {
     }
 }
 
+/// The supervisor, the root user task and its live or unreaped descendants.
+pub(crate) fn process_count() -> u16 {
+    let run = RUN.exclusive_access();
+    (1 + usize::from(run.child.is_some()) + run.descendants.len()) as u16
+}
+
 pub(crate) fn expired() -> bool {
     timer::get_time_ms() >= RUN.exclusive_access().deadline_ms
 }

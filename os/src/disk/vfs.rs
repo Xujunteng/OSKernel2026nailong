@@ -151,7 +151,6 @@ impl FileState {
 
     /// The architecture supplies the user VM pool. Only publish memory totals
     /// when both that pool and the file-page pool can be accounted for.
-    #[cfg(any(target_arch = "loongarch64", test))]
     pub(crate) const fn with_vm_memory(mut self, provider: fn() -> memory::MemoryPages) -> Self {
         self.vm_memory = Some(provider);
         self

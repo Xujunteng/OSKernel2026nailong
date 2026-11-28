@@ -18,8 +18,11 @@ const EPIPE: isize = -32;
 static mut FILE_PAGES: FilePages = FilePages::new();
 // SAFETY: FILES exclusively owns the static page pool. Only this hart's boot
 // runner and synchronous syscalls operate on FILES, with the user task stopped.
-static FILES: UPSafeCell<FileState> =
-    unsafe { UPSafeCell::new(FileState::new(&mut *core::ptr::addr_of_mut!(FILE_PAGES))) };
+static FILES: UPSafeCell<FileState> = unsafe {
+    UPSafeCell::new(
+        FileState::new(&mut *core::ptr::addr_of_mut!(FILE_PAGES)).with_vm_memory(mm::frame_memory),
+    )
+};
 
 pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<(), ext4::Error> {
     let mut disk = DISK.exclusive_access();
@@ -208,6 +211,13 @@ impl Drop for PinnedFilePage {
     fn drop(&mut self) {
         FILES.exclusive_access().release_file_page(self.0);
     }
+}
+
+pub(crate) fn sysinfo(address: usize) -> isize {
+    let uptime = timer::get_time().div_ceil(timer::frequency()) as u64;
+    let tasks = crate::task::disk_suite::process_count();
+    let pages = FILES.exclusive_access().memory();
+    UserMemory::store(address, &pages.sysinfo(uptime, tasks)).map_or_else(|error| error, |()| 0)
 }
 
 pub(crate) fn read_syslog(action: i32, address: usize, len: i32) -> isize {

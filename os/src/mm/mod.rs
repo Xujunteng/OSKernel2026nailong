@@ -23,6 +23,8 @@ mod user_buffer;
 
 pub use address::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
 use address::{StepByOne, VPNRange};
+#[cfg(feature = "disk-suite")]
+pub(crate) use frame_allocator::frame_memory;
 pub use frame_allocator::{FrameTracker, frame_alloc};
 pub use memory_set::remap_test;
 pub use memory_set::{KERNEL_SPACE, MapPermission, MemorySet};

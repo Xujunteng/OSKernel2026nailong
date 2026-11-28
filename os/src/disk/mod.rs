@@ -16,8 +16,11 @@ mod virtio_blk;
 #[cfg(feature = "disk-suite")]
 pub(crate) use rv_vfs::{
     PinnedFilePage, close_on_exec, discard_file_waiters, exit_files, file_syscall, fork_files,
-    load_user_bytes, read_exec, read_syslog, start_case,
+    load_user_bytes, read_exec, read_syslog, start_case, sysinfo,
 };
+
+#[cfg(feature = "disk-suite")]
+pub(crate) use vfs::memory::MemoryPages;
 
 use crate::sync::UPSafeCell;
 use lazy_static::lazy_static;
