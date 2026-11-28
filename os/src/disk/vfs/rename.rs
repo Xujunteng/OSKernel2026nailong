@@ -28,6 +28,7 @@ impl FileState {
         if !directory && old_path.ends_with('/') {
             return Err(ENOTDIR);
         }
+        self.check_unmounted(source.inode)?;
         if source.inode < FIRST_INODE {
             return Err(EROFS);
         }
@@ -52,6 +53,7 @@ impl FileState {
             if target.is_directory() != directory {
                 return Err(if directory { ENOTDIR } else { EISDIR });
             }
+            self.check_unmounted(target.inode)?;
             if target.inode < FIRST_INODE {
                 return Err(EROFS);
             }

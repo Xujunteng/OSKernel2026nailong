@@ -41,6 +41,9 @@ impl ElfAbi {
 }
 /// Writable bytes above the unmapped guard page of a RISC-V disk process.
 pub(crate) const RV_DISK_STACK_SIZE: usize = 32 * 1024;
+// Disk-suite processes start with root credentials and cannot change IDs.
+pub(crate) const SUITE_UID: usize = 0;
+pub(crate) const SUITE_GID: usize = 0;
 const USER_LIMIT: usize = 1usize << 38;
 const MAX_PH: usize = 32;
 pub(crate) const MAX_LOAD: usize = 16;
@@ -180,13 +183,13 @@ impl Image {
             9,
             self.entry,
             11,
-            0,
+            SUITE_UID,
             12,
-            0,
+            SUITE_UID,
             13,
-            0,
+            SUITE_GID,
             14,
-            0,
+            SUITE_GID,
             23,
             0,
             31,

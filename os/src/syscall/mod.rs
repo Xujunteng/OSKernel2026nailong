@@ -97,6 +97,8 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
             },
         ),
         SYSCALL_GETPID => crate::task::current_task().unwrap().tgid() as isize,
+        175 => crate::mm::SUITE_UID as isize, // geteuid
+        177 => crate::mm::SUITE_GID as isize, // getegid
         178 => sys_getpid(),
         173 => crate::task::disk_suite::parent_pid(),
         214 | 215 | 222 | 226 => crate::task::current_task()

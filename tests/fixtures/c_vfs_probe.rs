@@ -36,6 +36,23 @@ fn expect(actual: isize, wanted: isize, step: usize) {
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let cwd = -100isize as usize;
+    let null = syscall(56, [cwd, c"/dev/null".as_ptr() as usize, 2, 0, 0]);
+    if null < 0 {
+        finish(20);
+    }
+    let null = null as usize;
+    let mut byte = b'x';
+    expect(
+        syscall(63, [null, &mut byte as *mut u8 as usize, 1, 0, 0]),
+        0,
+        21,
+    );
+    expect(
+        syscall(64, [null, &byte as *const u8 as usize, 1, 0, 0]),
+        1,
+        22,
+    );
+    expect(syscall(57, [null, 0, 0, 0, 0]), 0, 23);
     let old = c"probe-old".as_ptr() as usize;
     let new = c"probe-new".as_ptr() as usize;
     let fd = syscall(56, [cwd, old, 0o102, 0o600, 0]);

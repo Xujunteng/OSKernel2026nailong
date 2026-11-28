@@ -787,6 +787,51 @@ fn rv_shm_files_use_real_fd_and_page_lifetimes_on_a_readonly_image() {
 }
 
 #[test]
+fn rv_dev_lists_null_beside_shm_and_detaches_on_workspace_reset() {
+    use vfs::User;
+    const CWD: usize = -100isize as usize;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.start_rv_case(&mut fs, ext4::ROOT, None).unwrap();
+    HostUser::store(0, b"/dev\0").unwrap();
+    let fd = files.syscall::<HostUser, _>(&mut fs, 56, [CWD, 0, 0o200000, 0, 0, 0]);
+    assert_eq!(fd, 3);
+    // A single dirent fits. Resume at each cookie through the device and RAM entries.
+    for (name, kind) in [(b".".as_slice(), 4), (b"..", 4), (b"null", 2), (b"shm", 4)] {
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 61, [3, 128, 24, 0, 0, 0]),
+            24
+        );
+        USER.with_borrow(|mem| {
+            assert_eq!(mem[146], kind);
+            assert_eq!(&mem[147..147 + name.len()], name);
+            assert_eq!(mem[147 + name.len()], 0);
+        });
+    }
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 61, [3, 128, 24, 0, 0, 0]),
+        0
+    );
+
+    files.start_case(&mut fs, ext4::ROOT, None).unwrap();
+    HostUser::store(0, b"/other\0").unwrap();
+    HostUser::store(32, b"/other/null\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 34, [CWD, 0, 0o755, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 79, [CWD, 32, 128, 0, 0, 0]),
+        -2
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 35, [CWD, 0, 0x200, 0, 0, 0]),
+        0
+    );
+}
+
+#[test]
 fn tmp_uses_ram_and_shares_the_case_workspace_lifetime() {
     use vfs::User;
     let mut image = sample();
