@@ -11,6 +11,9 @@ global_asm!(include_str!("trap.S"),
     badv = const offset_of!(Context, badv),
     estat = const offset_of!(Context, estat),
     plv = const offset_of!(Context, plv),
+    account_cpu = const cfg!(feature = "la-suite") as u8,
+    user_enter = const offset_of!(Context, user_enter),
+    user_leave = const offset_of!(Context, user_leave),
     user_va_bits = const USER_VA_BITS,
 );
 
@@ -25,6 +28,8 @@ pub struct Context {
     badv: usize,
     estat: usize,
     plv: usize,
+    user_enter: u64,
+    user_leave: u64,
 }
 
 impl Context {
@@ -40,7 +45,14 @@ impl Context {
             badv: 0,
             estat: 0,
             plv: 0,
+            user_enter: 0,
+            user_leave: 0,
         }
+    }
+
+    #[cfg(feature = "la-suite")]
+    pub fn last_user_ticks(&self) -> u64 {
+        self.user_leave.wrapping_sub(self.user_enter)
     }
 }
 

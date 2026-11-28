@@ -136,7 +136,7 @@ pub(crate) fn wait4(args: [usize; 6]) -> isize {
                 .position(|p| matches(p) && p.inner_exclusive_access().is_zombie())
             {
                 if usage != 0 {
-                    // CPU/resource accounting is not implemented for disk children yet.
+                    // wait4 rusage has a separate ABI from times(2).
                     return -95;
                 }
                 let child = &inner.children[index];
@@ -155,7 +155,10 @@ pub(crate) fn wait4(args: [usize; 6]) -> isize {
                 RUN.exclusive_access()
                     .descendants
                     .retain(|p| !Arc::ptr_eq(p, child));
-                inner.children.remove(index);
+                let child = inner.children.remove(index);
+                inner
+                    .cpu_times
+                    .reap(child.inner_exclusive_access().cpu_times);
                 return pid as isize;
             }
             if options & 1 != 0 {

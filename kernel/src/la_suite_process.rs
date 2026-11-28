@@ -7,6 +7,7 @@ use super::*;
 use crate::la::{constant_clock, timer};
 use crate::la_signals::{Actions, Signals, validate_kill};
 use crate::la_user_elf::{IMAGE_BYTES, ImageMapping};
+use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::vfs::User;
 
 pub(super) const LIMIT: usize = 8;
@@ -48,7 +49,7 @@ struct Task {
     state: State,
     signals: Signals,
     started_at: u64,
-    user_time: u64,
+    cpu: CpuTimes,
 }
 
 // Only one active hart can copy old userspace arguments at a time. Keep the
@@ -66,7 +67,7 @@ impl Task {
         state: State::Free,
         signals: Signals::EMPTY,
         started_at: 0,
-        user_time: 0,
+        cpu: CpuTimes::ZERO,
     };
 
     fn complete_syscall(&mut self, value: isize) {
@@ -124,6 +125,8 @@ struct Tasks<'a> {
     slots: [Task; LIMIT],
     actions: &'a mut [Actions; LIMIT],
     active: usize,
+    // The slot whose trap is being serviced. Paused before any scheduler idle.
+    kernel_slice: Option<(usize, u64)>,
 }
 
 impl<'a> Tasks<'a> {
@@ -141,21 +144,28 @@ impl<'a> Tasks<'a> {
             state: State::Ready,
             signals: Signals::EMPTY,
             started_at: constant_clock::ticks(),
-            user_time: 0,
+            cpu: CpuTimes::ZERO,
         };
         actions[0] = Actions::EMPTY;
         Self {
             slots,
             active: 0,
+            kernel_slice: None,
             actions,
+        }
+    }
+
+    fn finish_kernel_slice(&mut self) {
+        if let Some((slot, start)) = self.kernel_slice.take() {
+            self.slots[slot]
+                .cpu
+                .add_system(constant_clock::ticks().wrapping_sub(start));
         }
     }
 
     /// The single hart has stopped user execution, so every VFS operation
     /// sees one coherent task table, including adopted children and zombies.
     fn publish_tasks(&self, files: &mut crate::vfs::FileState, hz: u64) {
-        // Linux /proc/PID/stat reports time in USER_HZ (100 on LoongArch).
-        let clock_ticks = |value: u64| (u128::from(value) * 100 / u128::from(hz)) as u64;
         for (slot, task) in self.slots.iter().enumerate() {
             let state = match task.state {
                 State::Free => {
@@ -171,8 +181,8 @@ impl<'a> Tasks<'a> {
                 task.id.pid,
                 task.id.parent_pid,
                 state,
-                clock_ticks(task.user_time),
-                clock_ticks(task.started_at),
+                clock_ticks(task.cpu.user, hz),
+                clock_ticks(task.started_at, hz),
             );
         }
     }
@@ -298,7 +308,7 @@ impl<'a> Tasks<'a> {
         self.actions[child] = self.actions[self.active];
         fs.proc_fork(self.active, child);
         task.started_at = constant_clock::ticks();
-        task.user_time = 0;
+        task.cpu = CpuTimes::ZERO;
         task.id = ProcessIdentity {
             pid,
             parent_pid: parent,
@@ -343,7 +353,7 @@ impl<'a> Tasks<'a> {
             matched = true;
             if let State::Zombie(code) = task.state {
                 if usage != 0 {
-                    // Resource accounting awaits the platform timer interface.
+                    // wait4 rusage also contains fields beyond the times(2) counters.
                     return Some(-95);
                 }
                 if status != 0
@@ -359,8 +369,12 @@ impl<'a> Tasks<'a> {
                         code
                     );
                 }
+                // Only a successful reap transfers the child and its waited descendants.
+                let pid = task.id.pid;
+                let child_cpu = task.cpu;
                 task.state = State::Free;
-                return Some(task.id.pid as isize);
+                self.slots[self.active].cpu.reap(child_cpu);
+                return Some(pid as isize);
             }
         }
         match (matched, flags & 1 != 0) {
@@ -498,6 +512,7 @@ pub(super) fn run(
     let mut forked = 0;
     let mut reaped = 0;
     loop {
+        tasks.finish_kernel_slice();
         // A busy peer can run until a sleeper is due, but no user process
         // or idle wait is allowed to outlive this case's hardware deadline.
         let now = constant_clock::ticks();
@@ -518,11 +533,13 @@ pub(super) fn run(
         let entered_at = constant_clock::ticks();
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
         let event = unsafe { trap::resume_for(space, &mut task.context, interval) };
-        // Accumulate the dispatch interval, excluding syscall work, blocked
-        // waits, and execution in other slots. execve preserves this counter.
-        task.user_time = task
-            .user_time
-            .saturating_add(constant_clock::ticks() - entered_at);
+        let trapped_at = constant_clock::ticks();
+        let user = task.context.last_user_ticks();
+        task.cpu.add_user(user);
+        // Setting up and restoring the trap context used the same hart in PLV0.
+        task.cpu
+            .add_system(trapped_at.wrapping_sub(entered_at).saturating_sub(user));
+        tasks.kernel_slice = Some((active, trapped_at));
         assert_eq!(event.plv, 3);
         let id = task.context.regs[11];
         let args: [usize; 6] = task.context.regs[4..10].try_into().unwrap();
@@ -600,6 +617,15 @@ pub(super) fn run(
                         continue;
                     }
                 }
+                153 => {
+                    let now = constant_clock::ticks();
+                    let mut usage = task.cpu;
+                    usage.add_system(now.wrapping_sub(trapped_at));
+                    let value =
+                        crate::linux_times::times(args[0], usage, now, hz, UserMemory::store);
+                    task.complete_syscall(value);
+                    continue;
+                }
                 179 => {
                     // QEMU virt's constant clock advances from machine startup.
                     // Linux sysinfo counts the supervisor and unreaped tasks.
@@ -671,6 +697,8 @@ pub(super) fn run(
                 }
             }
         }
+        // next_runnable may idle to a sleeping task's deadline.
+        tasks.finish_kernel_slice();
         match tasks.next_runnable(case_limit, fs.descriptors.pipe_generation()) {
             Some(next) => tasks.switch(next, space, fs.descriptors),
             None => break,

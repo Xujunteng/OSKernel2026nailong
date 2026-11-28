@@ -57,6 +57,11 @@ pub fn enable_timer_interrupt() {
 /// handle an interrupt, exception, or system call from user space
 pub fn trap_handler() -> ! {
     set_kernel_trap_entry();
+    #[cfg(feature = "disk-suite")]
+    crate::task::current_task()
+        .expect("trap from a running disk task")
+        .inner_exclusive_access()
+        .charge_user_until(crate::timer::get_time() as u64);
     let scause = scause::read();
     let stval = stval::read();
     let trap: Trap<Interrupt, Exception> = match scause.cause().try_into() {
@@ -143,6 +148,11 @@ pub fn trap_return() -> ! {
         unsafe fn __restore();
     }
     let restore_va = linker_symbol_addr!(__restore) - linker_symbol_addr!(__alltraps) + TRAMPOLINE;
+    #[cfg(feature = "disk-suite")]
+    crate::task::current_task()
+        .expect("return to a disk task")
+        .inner_exclusive_access()
+        .charge_kernel_until(crate::timer::get_time() as u64);
     unsafe {
         asm!(
             "fence.i",

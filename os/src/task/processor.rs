@@ -70,6 +70,11 @@ pub(super) fn run_next() -> bool {
     let mut task_inner = task.inner_exclusive_access();
     let next_task_cx_ptr = &task_inner.task_cx as *const TaskContext;
     task_inner.task_status = TaskStatus::Running;
+    #[cfg(feature = "disk-suite")]
+    {
+        // Exclude idle time and time spent running other processes.
+        task_inner.cpu_interval_start = crate::timer::get_time() as u64;
+    }
     drop(task_inner);
     processor.current = Some(task);
     drop(processor);
@@ -84,7 +89,13 @@ pub(super) fn run_next() -> bool {
 }
 ///Take the current task,leaving a None in its place
 pub fn take_current_task() -> Option<Arc<TaskControlBlock>> {
-    PROCESSOR.exclusive_access().take_current()
+    let task = PROCESSOR.exclusive_access().take_current();
+    #[cfg(feature = "disk-suite")]
+    if let Some(task) = &task {
+        task.inner_exclusive_access()
+            .charge_kernel_until(crate::timer::get_time() as u64);
+    }
+    task
 }
 ///Get running task
 pub fn current_task() -> Option<Arc<TaskControlBlock>> {

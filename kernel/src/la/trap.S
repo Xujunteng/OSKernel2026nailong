@@ -39,6 +39,12 @@ __la_enter:
             ld.d $r\n, $t0, 8 * \n
         .endif
     .endr
+    .if {account_cpu}
+        # Sample after restoring the user context, immediately before ERTN.
+        rdtime.d $t1, $zero
+        st.d     $t1, $t0, {user_enter}
+        ld.d     $t1, $t0, 8 * 13
+    .endif
     ld.d    $t0, $t0, 8 * 12
     ertn
 
@@ -51,6 +57,11 @@ __la_exception:
     csrwr   $t1, 0x32
     csrrd   $t0, 0x30
     ld.d    $t0, $t0, 0
+    .if {account_cpu}
+        # Both scratch registers are saved. Exclude register saves and syscall work.
+        rdtime.d $t1, $zero
+        st.d     $t1, $t0, {user_leave}
+    .endif
     .irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
         .if \n != 12 && \n != 13
             st.d $r\n, $t0, 8 * \n

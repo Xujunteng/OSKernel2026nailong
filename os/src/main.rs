@@ -58,6 +58,9 @@ mod linux_sleep;
 #[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_time_abi.rs"]
 mod linux_time_abi;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_times.rs"]
+mod linux_times;
 mod loader;
 mod logging;
 pub mod mm;

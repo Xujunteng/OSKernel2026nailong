@@ -185,6 +185,24 @@ pub(crate) fn nanosleep(request: usize) -> isize {
     0
 }
 
+/// Sample the active kernel interval as well as all completed CPU intervals.
+pub(crate) fn times(address: usize) -> isize {
+    let task = current_task().expect("times from a suite task");
+    let mut inner = task.inner_exclusive_access();
+    let now = timer::get_time() as u64;
+    inner.charge_kernel_until(now);
+    let usage = inner.cpu_times;
+    let token = inner.get_user_token();
+    drop(inner);
+    crate::linux_times::times(
+        address,
+        usage,
+        now,
+        timer::frequency() as u64,
+        |ptr, bytes| crate::mm::copy_to_user(token, ptr as *mut u8, bytes).ok_or(-14),
+    )
+}
+
 pub(crate) fn parent_pid() -> isize {
     let task = current_task().expect("active suite task");
     if let Some(parent) = &task.inner_exclusive_access().parent {

@@ -140,6 +140,8 @@ test: test-elf
 	build/linux-process-abi-tests
 	rustc --edition=2024 --test common/linux_time_abi.rs -o build/linux-time-abi-tests
 	build/linux-time-abi-tests
+	rustc --edition=2024 --test common/linux_times.rs -o build/linux-times-tests
+	build/linux-times-tests
 	rustc --edition=2024 --test common/linux_sleep.rs -o build/linux-sleep-tests
 	build/linux-sleep-tests
 	rustc --edition=2024 --test common/linux_vm.rs -o build/linux-vm-tests

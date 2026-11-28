@@ -54,6 +54,9 @@ mod linux_sleep;
 #[path = "../../common/linux_time_abi.rs"]
 mod linux_time_abi;
 #[cfg(feature = "la-suite")]
+#[path = "../../common/linux_times.rs"]
+mod linux_times;
+#[cfg(feature = "la-suite")]
 #[path = "../../common/linux_vm.rs"]
 mod linux_vm;
 #[cfg(target_arch = "loongarch64")]

@@ -30,10 +30,29 @@ pub struct TaskControlBlockInner {
     pub children: Vec<Arc<TaskControlBlock>>,
     pub exit_code: i32,
     #[cfg(feature = "disk-suite")]
+    pub cpu_times: crate::linux_times::CpuTimes,
+    // Dispatch starts a fresh interval; trap entry/return divide it by privilege.
+    #[cfg(feature = "disk-suite")]
+    pub cpu_interval_start: u64,
+    #[cfg(feature = "disk-suite")]
     pub clear_child_tid: usize,
 }
 
 impl TaskControlBlockInner {
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn charge_kernel_until(&mut self, now: u64) {
+        self.cpu_times
+            .add_system(now.wrapping_sub(self.cpu_interval_start));
+        self.cpu_interval_start = now;
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn charge_user_until(&mut self, now: u64) {
+        self.cpu_times
+            .add_user(now.wrapping_sub(self.cpu_interval_start));
+        self.cpu_interval_start = now;
+    }
+
     /*
     pub fn get_task_cx_ptr2(&self) -> *const usize {
         &self.task_cx_ptr as *const usize
@@ -103,6 +122,10 @@ impl TaskControlBlock {
                     parent: None,
                     children: Vec::new(),
                     exit_code: 0,
+                    #[cfg(feature = "disk-suite")]
+                    cpu_times: crate::linux_times::CpuTimes::ZERO,
+                    #[cfg(feature = "disk-suite")]
+                    cpu_interval_start: 0,
                     #[cfg(feature = "disk-suite")]
                     clear_child_tid: 0,
                 })
@@ -182,6 +205,10 @@ impl TaskControlBlock {
                     parent: Some(Arc::downgrade(self)),
                     children: Vec::new(),
                     exit_code: 0,
+                    #[cfg(feature = "disk-suite")]
+                    cpu_times: crate::linux_times::CpuTimes::ZERO,
+                    #[cfg(feature = "disk-suite")]
+                    cpu_interval_start: 0,
                     #[cfg(feature = "disk-suite")]
                     clear_child_tid: 0,
                 })
