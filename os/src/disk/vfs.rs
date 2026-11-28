@@ -787,7 +787,8 @@ impl FileState {
     }
 
     fn device_entries(&self, parent: u32) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS] {
-        self.rtc.map_or([None; rtc::DEVICE_SLOTS], |rtc| rtc.entries(parent))
+        self.rtc
+            .map_or([None; rtc::DEVICE_SLOTS], |rtc| rtc.entries(parent))
     }
 
     fn resolve<R: ReadAt>(
@@ -889,7 +890,9 @@ impl FileState {
             return Err(ENAMETOOLONG);
         }
         // Creation, unlink and rename all enter through this parent lookup.
-        if procfs::is_proc(parent.inode) || parent.inode == rtc::DEV || (!allow_fat && fat::contains(parent.inode))
+        if procfs::is_proc(parent.inode)
+            || parent.inode == rtc::DEV
+            || (!allow_fat && fat::contains(parent.inode))
         {
             return Err(EROFS);
         }
@@ -1006,7 +1009,12 @@ impl FileState {
         Ok(0)
     }
 
-    fn resize_node<R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, inode: u32, size: u64) -> Result<()> {
+    fn resize_node<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        size: u64,
+    ) -> Result<()> {
         if fat::contains(inode) {
             self.mount.get_mut().resize(fs.storage(), inode, size)
         } else if inode < FIRST_INODE {
@@ -1080,7 +1088,10 @@ impl FileState {
         if file.is_directory() && flags & (3 | O_TRUNC) != 0 {
             return Err(EISDIR);
         }
-        if !rtc::is_memory_device(file.inode) && file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
+        if !rtc::is_memory_device(file.inode)
+            && file.inode < FIRST_INODE
+            && flags & (3 | O_TRUNC) != 0
+        {
             if !fat::contains(file.inode) || !self.mount.get_mut().writable() {
                 return Err(EROFS);
             }
@@ -1334,7 +1345,9 @@ impl FileState {
                         position
                     };
                     let count = if fat::contains(inode) {
-                        self.mount.get_mut().write(fs.storage(), inode, position, bytes)?
+                        self.mount
+                            .get_mut()
+                            .write(fs.storage(), inode, position, bytes)?
                     } else {
                         self.ram.write(inode, position, bytes)?
                     };

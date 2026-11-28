@@ -225,7 +225,8 @@ impl Disk {
         sector: u64,
         input: Option<&[u8; SECTOR]>,
     ) -> Result<(), ext4::Error> {
-        if self.failed || (kind != READ && !self.writable)
+        if self.failed
+            || (kind != READ && !self.writable)
             || (kind != FLUSH && sector >= self.sectors)
         {
             return Err(ext4::Error::Io);
@@ -240,7 +241,10 @@ impl Disk {
         unsafe {
             let descriptor = match kind {
                 FLUSH => self.status,
-                WRITE => Descriptor { flags: 1, ..self.read_data },
+                WRITE => Descriptor {
+                    flags: 1,
+                    ..self.read_data
+                },
                 _ => self.read_data,
             };
             write_volatile(addr_of_mut!((*memory).descriptors[1]), descriptor);

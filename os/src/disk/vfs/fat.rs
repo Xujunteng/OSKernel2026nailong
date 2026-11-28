@@ -353,12 +353,18 @@ impl Node {
         let mode = if self.directory { 0o40555 } else { 0o100444 };
         Metadata {
             inode,
-            mode: mode | if writable && !self.read_only { 0o222 } else { 0 },
+            mode: mode
+                | if writable && !self.read_only {
+                    0o222
+                } else {
+                    0
+                },
             size: u64::from(self.size),
             uid: 0,
             gid: 0,
             links: if self.directory { 2 } else { 1 },
-            blocks: u64::from(self.size).div_ceil(volume.cluster_bytes) * (volume.cluster_bytes / SECTOR),
+            blocks: u64::from(self.size).div_ceil(volume.cluster_bytes)
+                * (volume.cluster_bytes / SECTOR),
             atime: (0, 0),
             mtime: (0, 0),
             ctime: (0, 0),
@@ -449,7 +455,9 @@ impl Mount {
     }
 
     pub(super) fn metadata(&self, inode: u32) -> Result<Metadata> {
-        Ok(self.node(inode)?.metadata(inode, self.volume.ok_or(ENOENT)?, self.writable()))
+        Ok(self
+            .node(inode)?
+            .metadata(inode, self.volume.ok_or(ENOENT)?, self.writable()))
     }
 
     pub(super) fn parent(&self, inode: u32) -> Result<u32> {

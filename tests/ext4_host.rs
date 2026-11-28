@@ -1234,7 +1234,10 @@ fn rtc_reads_the_clock_through_real_descriptors_and_preserves_disk_children() {
                 notes += usize::from(name == b"note");
                 data = &data[len..];
             }
-            assert_eq!((rtc_count, zero_count, notes), (1, 1, usize::from(disk_has_dev)));
+            assert_eq!(
+                (rtc_count, zero_count, notes),
+                (1, 1, usize::from(disk_has_dev))
+            );
         });
         if disk_has_dev {
             assert!(call(56, [dev as usize, 128, 0, 0, 0, 0]) >= 0);

@@ -139,7 +139,10 @@ impl BlockDevice {
         let readonly = features & READ_ONLY;
         disk.writable = readonly == 0 && features & FLUSH_FEATURE != 0;
         disk.set_reg(0x24, 0);
-        disk.set_reg(0x20, readonly | if disk.writable { FLUSH_FEATURE } else { 0 });
+        disk.set_reg(
+            0x20,
+            readonly | if disk.writable { FLUSH_FEATURE } else { 0 },
+        );
         disk.set_reg(0x28, 4096);
         disk.set_reg(0x30, 0);
         if disk.reg(0x34) < u32::from(QUEUE_SIZE) || disk.reg(0x40) != 0 {
@@ -194,7 +197,11 @@ impl BlockDevice {
         self.writable
     }
 
-    pub(super) fn write_sector(&mut self, sector: u64, data: &[u8; SECTOR_SIZE]) -> Result<(), Error> {
+    pub(super) fn write_sector(
+        &mut self,
+        sector: u64,
+        data: &[u8; SECTOR_SIZE],
+    ) -> Result<(), Error> {
         self.cache.invalidate(sector);
         self.request(WRITE, sector, Some(data))
     }
