@@ -26,6 +26,20 @@ def digest(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def partition_digest(path, offset, size):
+    checksum = hashlib.sha256()
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        remaining = size
+        while remaining > 0:
+            data = handle.read(min(remaining, 1024 * 1024))
+            if not data:
+                raise ValueError(f"short partition in {path}")
+            checksum.update(data)
+            remaining -= len(data)
+    return checksum.hexdigest()
+
+
 def make_fat(path):
     with path.open("wb") as image:
         image.truncate(64 * 1024 * 1024)
@@ -148,7 +162,10 @@ def main():
             if digest(disk) != source["sha256"]:
                 raise ValueError(f"history image identity mismatch: {disk}")
             image = combine(disk, fat, output / f"partitioned-{arch}.img")
-            source.update({**image, "partition_1_sha256": source["sha256"]})
+            root_sha = partition_digest(Path(image["path"]), ALIGN * SECTOR, source["bytes"])
+            if root_sha != source["sha256"]:
+                raise ValueError(f"partition copy differs from {disk}")
+            source.update({**image, "partition_1_sha256": root_sha})
         inventory["scope"] = "partitioned copies with intact historical EXT4 and added FAT32"
         json_write(output / "inventory.json", inventory)
         return 0
