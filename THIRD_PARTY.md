@@ -66,3 +66,5 @@ C 的 LA 独立读盘探针以 GPL-3.0-only 提供。沿用本队 RV 探针的�
 RISC-V 盘内 UDP 复用 A 的以太帧适配、VirtIO 队列和 MMIO 传输代码（GPL-3.0-only）。`os/Cargo.lock` 固定 smoltcp 0.12.0（0BSD）。此构建启用 IPv4、以太网、IP 回环、UDP 和动态缓冲区。系统使用 QEMU 用户网络的默认来宾地址 10.0.2.15/24 和网关 10.0.2.2。[A 的固定提交](https://github.com/Xujunteng/OSKernel2026nailong/tree/cd5a56b8ebd3e7a0eaad19a8b95b24f3a22cb169) · [smoltcp 上游](https://github.com/smoltcp-rs/smoltcp/tree/v0.12.0)
 
 网络依赖沿用 A 的原版 vendor（byteorder、cfg-if、hash32、heapless、managed 和 stable_deref_trait）。`alloc` 特性使 Cargo 额外解析可选的 defmt 依赖。对应发布包的版本和 SHA-256 来自 `vendor/smoltcp/Cargo.lock`，包括 defmt 0.3.8、defmt-macros 0.3.7、defmt-parser 0.3.4、proc-macro-error 和 proc-macro-error-attr 1.0.4、syn 1.0.109、thiserror 和 thiserror-impl 1.0.56、version_check 0.9.4。vendor 保留源码及许可证，原包 SHA-256 与逐文件 SHA-256 保存在各包的 `.cargo-checksum.json`，评测恢复清单由 `python3 scripts/restore_judge_cargo.py --capture` 生成。
+
+RISC-V 盘内 TCP 沿用同一版本 smoltcp 及上述网卡适配，启用 `socket-tcp`。回环与 VirtIO 使用相同的 TCP 状态机，本地接口为监听队列、文件描述符收发和关闭保留各连接的 smoltcp socket。

@@ -48,6 +48,8 @@ mod config;
 mod device_tree;
 #[cfg(feature = "disk-readonly")]
 mod disk;
+#[cfg(feature = "disk-suite")]
+mod ipv4;
 mod lang_items;
 #[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_exec.rs"]
@@ -80,8 +82,6 @@ pub mod syscall;
 pub mod task;
 mod timer;
 pub mod trap;
-#[cfg(feature = "disk-suite")]
-mod udp;
 
 use core::arch::global_asm;
 

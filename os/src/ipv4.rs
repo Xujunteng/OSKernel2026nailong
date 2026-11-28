@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! RISC-V disk-suite UDP endpoints on a local IPv4 interface and A's VirtIO Ethernet link.
+//! RISC-V disk-suite IPv4 UDP and TCP endpoints on a local IPv4 interface and A's VirtIO Ethernet link.
 use crate::{
     net,
     net_wire::{Device, DeviceBuffers},
@@ -9,13 +9,15 @@ use alloc::{vec, vec::Vec};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     phy::{Loopback, Medium},
-    socket::udp,
+    socket::udp as datagram,
     time::Instant,
     wire::{
         EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint,
         Ipv4Address,
     },
 };
+
+pub(crate) mod tcp;
 
 const LOCAL: [u8; 4] = [127, 0, 0, 1];
 const NIC: [u8; 4] = [10, 0, 2, 15]; // QEMU user networking default guest address
@@ -61,17 +63,17 @@ fn now() -> Instant {
 
 // Allocate on bind, not socket creation. A failed reservation is reported before
 // exposing the bind. The single-hart kernel has a bounded heap shared with the VFS.
-fn buffer(capacity: usize) -> Result<udp::PacketBuffer<'static>> {
+fn buffer(capacity: usize) -> Result<datagram::PacketBuffer<'static>> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(capacity).map_err(|_| -105isize)?; // ENOBUFS
     bytes.resize(capacity, 0);
-    Ok(udp::PacketBuffer::new(
-        vec![udp::PacketMetadata::EMPTY; 8],
+    Ok(datagram::PacketBuffer::new(
+        vec![datagram::PacketMetadata::EMPTY; 8],
         bytes,
     ))
 }
-fn bound_socket(local: Endpoint, capacity: usize) -> Result<udp::Socket<'static>> {
-    let mut s = udp::Socket::new(buffer(capacity)?, buffer(capacity)?);
+fn bound_socket(local: Endpoint, capacity: usize) -> Result<datagram::Socket<'static>> {
+    let mut s = datagram::Socket::new(buffer(capacity)?, buffer(capacity)?);
     s.bind(local.listen()).map_err(|_| -22isize)?;
     Ok(s)
 }
@@ -133,6 +135,7 @@ struct Network {
     sockets: SocketSet<'static>,
     wire: Option<Wire>,
     descriptors: Vec<Socket>,
+    tcp: tcp::Table,
     next_id: SocketId,
     next_port: u16,
 }
@@ -161,6 +164,7 @@ impl Network {
             sockets: SocketSet::new(Vec::new()),
             wire,
             descriptors: Vec::new(),
+            tcp: tcp::Table::default(),
             next_id: 1,
             next_port: FIRST_PORT,
         }
@@ -171,12 +175,16 @@ impl Network {
     fn get(&self, id: SocketId) -> Result<Socket> {
         Ok(self.descriptors[self.slot(id)?])
     }
-    fn create(&mut self) -> Result<SocketId> {
-        if self.descriptors.len() >= MAX_SOCKETS {
+    fn new_id(&mut self) -> Result<SocketId> {
+        if self.descriptors.len() + self.tcp.len() >= MAX_SOCKETS {
             return Err(-23);
         }
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(-23isize)?;
+        Ok(id)
+    }
+    fn create(&mut self) -> Result<SocketId> {
+        let id = self.new_id()?;
         self.descriptors.try_reserve(1).map_err(|_| -105isize)?;
         self.descriptors.push(Socket {
             id,
@@ -302,7 +310,7 @@ impl Network {
             self.bind(id, UNBOUND)?;
         }
         let s = self.get(id)?;
-        let mut meta = udp::UdpMetadata::from(IpEndpoint::new(to.ip(), to.port));
+        let mut meta = datagram::UdpMetadata::from(IpEndpoint::new(to.ip(), to.port));
         meta.local_address = Some(
             Ipv4Address::from(if s.local.addr == WILDCARD {
                 source
@@ -314,16 +322,17 @@ impl Network {
         let stamp = now();
         let socket = if is_local {
             self.poll_local(stamp);
-            self.sockets.get_mut::<udp::Socket>(s.local_handle.unwrap())
+            self.sockets
+                .get_mut::<datagram::Socket>(s.local_handle.unwrap())
         } else {
             let wire = self.wire.as_mut().ok_or(-101isize)?;
             wire.poll(stamp)?;
             wire.sockets
-                .get_mut::<udp::Socket>(s.wire_handle.ok_or(-101isize)?)
+                .get_mut::<datagram::Socket>(s.wire_handle.ok_or(-101isize)?)
         };
         socket.send_slice(data, meta).map_err(|e| match e {
-            udp::SendError::BufferFull => -11isize,
-            udp::SendError::Unaddressable => -22,
+            datagram::SendError::BufferFull => -11isize,
+            datagram::SendError::Unaddressable => -22,
         })?;
         if is_local {
             self.poll_local(stamp);
@@ -332,19 +341,19 @@ impl Network {
         }
         Ok(data.len())
     }
-    fn pending(&mut self, id: SocketId) -> Result<&mut udp::Socket<'static>> {
+    fn pending(&mut self, id: SocketId) -> Result<&mut datagram::Socket<'static>> {
         let s = self.get(id)?;
         let stamp = now();
         self.poll_local(stamp);
         if let Some(h) = s.local_handle {
-            let socket = self.sockets.get_mut::<udp::Socket>(h);
+            let socket = self.sockets.get_mut::<datagram::Socket>(h);
             if matching(socket, s.peer) {
                 return Ok(socket);
             }
         }
         if let (Some(h), Some(wire)) = (s.wire_handle, self.wire.as_mut()) {
             wire.poll(stamp)?;
-            let socket = wire.sockets.get_mut::<udp::Socket>(h);
+            let socket = wire.sockets.get_mut::<datagram::Socket>(h);
             if matching(socket, s.peer) {
                 return Ok(socket);
             }
@@ -352,7 +361,7 @@ impl Network {
         Err(-11)
     }
 }
-fn matching(socket: &mut udp::Socket<'_>, peer: Option<Endpoint>) -> bool {
+fn matching(socket: &mut datagram::Socket<'_>, peer: Option<Endpoint>) -> bool {
     while let Ok((_, m)) = socket.peek() {
         if peer.is_none_or(|p| p == endpoint(m.endpoint)) {
             return true;
@@ -365,14 +374,9 @@ static NETWORK: UPSafeCell<Option<Network>> = unsafe { UPSafeCell::new(None) };
 fn with<T>(f: impl FnOnce(&mut Network) -> T) -> T {
     f(NETWORK.exclusive_access().get_or_insert_with(Network::new))
 }
-pub(crate) fn open() -> Result<SocketId> {
-    with(Network::create)
-}
-pub(crate) fn close(id: SocketId) {
-    with(|n| n.close(id));
-}
 pub(crate) fn reset() {
     if let Some(n) = NETWORK.exclusive_access().as_mut() {
+        n.reset_tcp();
         while let Some(s) = n.descriptors.last().copied() {
             n.close(s.id);
         }
@@ -382,62 +386,72 @@ pub(crate) fn reset() {
         }
     }
 }
-pub(crate) fn bind(id: SocketId, local: Endpoint) -> Result<()> {
-    with(|n| n.bind(id, local))
-}
-pub(crate) fn local(id: SocketId) -> Result<Endpoint> {
-    with(|n| Ok(n.get(id)?.local))
-}
-pub(crate) fn connect(id: SocketId, to: Option<Endpoint>) -> Result<()> {
-    with(|n| n.connect(id, to))
-}
-pub(crate) fn peer(id: SocketId) -> Result<Endpoint> {
-    with(|n| n.get(id)?.peer.ok_or(-107))
-}
-pub(crate) fn send(id: SocketId, to: Endpoint, data: &[u8]) -> Result<usize> {
-    with(|n| n.send(id, to, data))
-}
-pub(crate) fn recv(id: SocketId, buf: &mut [u8], peek: bool) -> Result<(usize, Endpoint)> {
-    with(|n| {
-        let s = n.pending(id)?;
-        let (bytes, remote) = if peek {
-            s.peek().map(|(b, m)| (b, m.endpoint))
-        } else {
-            s.recv().map(|(b, m)| (b, m.endpoint))
-        }
-        .map_err(|_| -11isize)?;
-        let copied = buf.len().min(bytes.len());
-        buf[..copied].copy_from_slice(&bytes[..copied]);
-        Ok((bytes.len(), endpoint(remote)))
-    })
-}
-pub(crate) fn readable(id: SocketId) -> bool {
-    with(|n| n.pending(id).is_ok())
-}
-pub(crate) fn writable(id: SocketId) -> bool {
-    with(|n| {
-        let Ok(s) = n.get(id) else {
-            return false;
-        };
-        let stamp = now();
-        n.poll_local(stamp);
-        // A connected peer chooses the actual outbound interface. Unconnected
-        // UDP sockets are writable if a datagram can be queued on either.
-        let local_ready = s
-            .local_handle
-            .is_none_or(|h| n.sockets.get::<udp::Socket>(h).can_send());
-        if s.peer.is_some_and(|p| p.addr[0] == 127 || p.addr == NIC) {
-            return local_ready;
-        }
-        let wire_ready = if let (Some(h), Some(w)) = (s.wire_handle, n.wire.as_mut()) {
-            w.poll(stamp).is_ok() && w.sockets.get::<udp::Socket>(h).can_send()
-        } else {
-            false
-        };
-        if s.peer.is_some() {
-            wire_ready
-        } else {
-            local_ready || wire_ready
-        }
-    })
+
+pub(crate) mod udp {
+    use super::*;
+    pub(crate) fn open() -> Result<SocketId> {
+        with(Network::create)
+    }
+    pub(crate) fn close(id: SocketId) {
+        with(|n| n.close(id));
+    }
+    pub(crate) fn bind(id: SocketId, local: Endpoint) -> Result<()> {
+        with(|n| n.bind(id, local))
+    }
+    pub(crate) fn local(id: SocketId) -> Result<Endpoint> {
+        with(|n| Ok(n.get(id)?.local))
+    }
+    pub(crate) fn connect(id: SocketId, to: Option<Endpoint>) -> Result<()> {
+        with(|n| n.connect(id, to))
+    }
+    pub(crate) fn peer(id: SocketId) -> Result<Endpoint> {
+        with(|n| n.get(id)?.peer.ok_or(-107))
+    }
+    pub(crate) fn send(id: SocketId, to: Endpoint, data: &[u8]) -> Result<usize> {
+        with(|n| n.send(id, to, data))
+    }
+    pub(crate) fn recv(id: SocketId, buf: &mut [u8], peek: bool) -> Result<(usize, Endpoint)> {
+        with(|n| {
+            let s = n.pending(id)?;
+            let (bytes, remote) = if peek {
+                s.peek().map(|(b, m)| (b, m.endpoint))
+            } else {
+                s.recv().map(|(b, m)| (b, m.endpoint))
+            }
+            .map_err(|_| -11isize)?;
+            let copied = buf.len().min(bytes.len());
+            buf[..copied].copy_from_slice(&bytes[..copied]);
+            Ok((bytes.len(), endpoint(remote)))
+        })
+    }
+    pub(crate) fn readable(id: SocketId) -> bool {
+        with(|n| n.pending(id).is_ok())
+    }
+    pub(crate) fn writable(id: SocketId) -> bool {
+        with(|n| {
+            let Ok(s) = n.get(id) else {
+                return false;
+            };
+            let stamp = now();
+            n.poll_local(stamp);
+            // A connected peer chooses the actual outbound interface. Unconnected
+            // UDP sockets are writable if a datagram can be queued on either.
+            let local_ready = s
+                .local_handle
+                .is_none_or(|h| n.sockets.get::<datagram::Socket>(h).can_send());
+            if s.peer.is_some_and(|p| p.addr[0] == 127 || p.addr == NIC) {
+                return local_ready;
+            }
+            let wire_ready = if let (Some(h), Some(w)) = (s.wire_handle, n.wire.as_mut()) {
+                w.poll(stamp).is_ok() && w.sockets.get::<datagram::Socket>(h).can_send()
+            } else {
+                false
+            };
+            if s.peer.is_some() {
+                wire_ready
+            } else {
+                local_ready || wire_ready
+            }
+        })
+    }
 }

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! RV64 Linux IPv4 datagram ABI. Descriptors use the normal VFS open-file table.
+//! RV64 Linux IPv4 socket ABI. Descriptors use the normal VFS open-file table.
 use super::{
     EBADF, EFAULT, EINVAL, EMFILE, FileState, O_CLOEXEC, O_NONBLOCK, Object, Result, User,
     read_iovec,
 };
-use crate::udp::{self, Endpoint, SocketId};
+use crate::ipv4::{Endpoint, SocketId, tcp, udp};
 use alloc::vec::Vec;
 
 const AF_INET: u16 = 2;
+const SOCK_STREAM: usize = 1;
 const SOCK_DGRAM: usize = 2;
 const SOL_SOCKET: usize = 1;
 const SO_RCVTIMEO: usize = 20;
@@ -21,11 +22,189 @@ const EAGAIN: isize = -11;
 const EMSGSIZE: isize = -90;
 const EOPNOTSUPP: isize = -95;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Stream,
+    Datagram,
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::disk) struct SocketFile {
-    pub(in crate::disk) id: SocketId,
+    id: SocketId,
+    kind: Kind,
     receive_timeout_us: Option<u64>,
     send_timeout_us: Option<u64>,
+}
+
+impl SocketFile {
+    fn transfer<U: User>(
+        self,
+        call: usize,
+        [ptr, len, flags, addr, addr_len]: [usize; 5],
+        status_flags: usize,
+    ) -> Result<Option<Attempt>> {
+        let send = matches!(call, 64 | 66 | 206);
+        let flags = if matches!(call, 206 | 207) { flags } else { 0 };
+        let allowed = MSG_DONTWAIT
+            | if send {
+                MSG_NOSIGNAL
+            } else {
+                MSG_PEEK | MSG_TRUNC
+            };
+        if flags & !allowed != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let msg = Buffers::from_user::<U>(ptr, len, matches!(call, 65 | 66), send, self.kind)?;
+        let transfer = if send {
+            msg.send::<U>(
+                self,
+                if call == 206 && addr != 0 && self.kind == Kind::Datagram {
+                    Some(address::<U>(addr, addr_len)?)
+                } else {
+                    None
+                },
+            )
+        } else {
+            let from = if call == 207 && addr != 0 {
+                let size = if self.kind == Kind::Datagram { 16 } else { 0 };
+                Some(Output::check::<U>(addr, addr_len, size)?)
+            } else {
+                None
+            };
+            msg.receive::<U>(self, flags, from)
+        };
+        if transfer == Err(-32) && flags & MSG_NOSIGNAL == 0 && self.kind == Kind::Stream {
+            crate::task::disk_suite::signals::broken_pipe();
+        }
+        self.can_wait(
+            status_flags & O_NONBLOCK != 0 || flags & MSG_DONTWAIT != 0,
+            send,
+            transfer,
+        )
+    }
+    fn get_option<U: User>(self, level: usize, name: usize, ptr: usize, size: usize) -> Result<()> {
+        if level != SOL_SOCKET {
+            return Err(-92);
+        }
+        let len = match name {
+            3 | 4 | 30 | 38 | 39 => 4,
+            SO_RCVTIMEO | SO_SNDTIMEO => 16,
+            _ => return Err(-92),
+        };
+        let out = Output::check::<U>(ptr, size, len)?;
+        let mut raw = [0; 16];
+        if len == 4 {
+            let value: i32 = match name {
+                3 => {
+                    if self.kind == Kind::Stream {
+                        1
+                    } else {
+                        2
+                    }
+                } // SO_TYPE
+                4 if self.kind == Kind::Stream => tcp::error(self.id)?,
+                30 if self.kind == Kind::Stream => i32::from(tcp::listening(self.id)),
+                38 => {
+                    if self.kind == Kind::Stream {
+                        6
+                    } else {
+                        17
+                    }
+                } // SO_PROTOCOL
+                39 => i32::from(AF_INET),
+                _ => 0,
+            };
+            raw[..4].copy_from_slice(&value.to_ne_bytes());
+        } else {
+            let us = if name == SO_RCVTIMEO {
+                self.receive_timeout_us
+            } else {
+                self.send_timeout_us
+            }
+            .unwrap_or(0);
+            raw[..8].copy_from_slice(&((us / 1_000_000) as i64).to_ne_bytes());
+            raw[8..].copy_from_slice(&((us % 1_000_000) as i64).to_ne_bytes());
+        }
+        out.store::<U>(&raw, out.size)
+    }
+    fn set_timeout<U: User>(
+        &mut self,
+        level: usize,
+        name: usize,
+        ptr: usize,
+        size: usize,
+    ) -> Result<()> {
+        if level != SOL_SOCKET || !matches!(name, SO_RCVTIMEO | SO_SNDTIMEO) {
+            return Err(-92);
+        }
+        if (size as i32) < 16 {
+            return Err(EINVAL);
+        }
+        let mut raw = [0; 16];
+        U::load(ptr, &mut raw)?;
+        let sec = i64::from_ne_bytes(raw[..8].try_into().unwrap());
+        let us = i64::from_ne_bytes(raw[8..].try_into().unwrap());
+        if !(0..1_000_000).contains(&us) {
+            return Err(-33);
+        }
+        let timeout = if sec < 0 {
+            Some(0)
+        } else if sec == 0 && us == 0 {
+            None
+        } else {
+            Some(
+                (sec as u64)
+                    .saturating_mul(1_000_000)
+                    .saturating_add(us as u64),
+            )
+        };
+        if name == SO_RCVTIMEO {
+            self.receive_timeout_us = timeout;
+        } else {
+            self.send_timeout_us = timeout;
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn close(self) {
+        match self.kind {
+            Kind::Datagram => udp::close(self.id),
+            Kind::Stream => tcp::close(self.id),
+        }
+    }
+
+    pub(super) fn events(self) -> (u16, u16) {
+        let (read, write, hup, error) = match self.kind {
+            Kind::Datagram => (udp::readable(self.id), udp::writable(self.id), false, false),
+            Kind::Stream => tcp::events(self.id),
+        };
+        let ready = (u16::from(read) * (super::POLLIN | super::POLLRDNORM))
+            | (u16::from(write) * (super::POLLOUT | super::POLLWRNORM));
+        (
+            ready,
+            (u16::from(hup) * super::POLLHUP) | (u16::from(error) * super::POLLERR),
+        )
+    }
+
+    fn can_wait(
+        self,
+        nonblocking: bool,
+        send: bool,
+        result: Result<usize>,
+    ) -> Result<Option<Attempt>> {
+        match result {
+            Err(EAGAIN) if !nonblocking => Ok(Some(Attempt::Wait {
+                socket: self.id,
+                timeout_us: if send {
+                    self.send_timeout_us
+                } else {
+                    self.receive_timeout_us
+                },
+            })),
+            other => other.map(|count| Some(Attempt::Done(count))),
+        }
+    }
 }
 
 pub(in crate::disk) enum Attempt {
@@ -91,40 +270,93 @@ impl Output {
 }
 
 impl FileState {
-    pub(in crate::disk) fn udp_call<U: User>(
+    fn socket_fd(&self) -> Result<usize> {
+        if self.files.iter().all(Option::is_some) {
+            return Err(EMFILE);
+        }
+        self.next_fd(0)
+    }
+
+    fn new_socket(&mut self, family: usize, flags: usize, protocol: usize) -> Result<usize> {
+        if family != usize::from(AF_INET) {
+            return Err(-97);
+        } // EAFNOSUPPORT
+        if flags & !(0xf | O_NONBLOCK | O_CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let kind = match (flags & 0xf, protocol) {
+            (SOCK_DGRAM, 0 | 17) => Kind::Datagram,
+            (SOCK_STREAM, 0 | 6) => Kind::Stream,
+            _ => return Err(-93),
+        };
+        let number = self.socket_fd()?;
+        let socket = SocketFile {
+            id: match kind {
+                Kind::Datagram => udp::open()?,
+                Kind::Stream => tcp::open()?,
+            },
+            kind,
+            receive_timeout_us: None,
+            send_timeout_us: None,
+        };
+        self.install(
+            number,
+            Object::Socket(socket),
+            2 | (flags & (O_NONBLOCK | O_CLOEXEC)),
+        );
+        Ok(number)
+    }
+
+    fn accept<U: User>(
+        &mut self,
+        socket: SocketFile,
+        listener_flags: usize,
+        address: usize,
+        address_len: usize,
+        flags: usize,
+    ) -> Result<Option<Attempt>> {
+        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let dest = if address != 0 {
+            Some(Output::check::<U>(address, address_len, 16)?)
+        } else {
+            None
+        };
+        let number = self.socket_fd()?;
+        let accepted = tcp::accept(socket.id);
+        let (child, peer) = match accepted {
+            Ok(pair) => pair,
+            Err(e) => return socket.can_wait(listener_flags & O_NONBLOCK != 0, false, Err(e)),
+        };
+        if let Some(out) = dest
+            && let Err(e) = out.address::<U>(peer)
+        {
+            tcp::close(child);
+            return Err(e);
+        }
+        self.install(
+            number,
+            Object::Socket(SocketFile {
+                id: child,
+                ..socket
+            }),
+            2 | flags,
+        );
+        Ok(Some(Attempt::Done(number)))
+    }
+
+    pub(in crate::disk) fn socket_call<U: User>(
         &mut self,
         call: usize,
         [fd, b, c, d, e, f]: [usize; 6],
         expected: Option<SocketId>,
     ) -> Result<Option<Attempt>> {
         if call == 198 {
-            if fd != usize::from(AF_INET) {
-                return Err(-97);
-            } // EAFNOSUPPORT
-            if b & !(0xf | O_NONBLOCK | O_CLOEXEC) != 0 {
-                return Err(EINVAL);
-            }
-            if b & 0xf != SOCK_DGRAM || !matches!(c, 0 | 17) {
-                return Err(-93);
-            }
-            let number = self.next_fd(0)?;
-            if self.files.iter().all(Option::is_some) {
-                return Err(EMFILE);
-            }
-            let socket = SocketFile {
-                id: udp::open()?,
-                receive_timeout_us: None,
-                send_timeout_us: None,
-            };
-            self.install(
-                number,
-                Object::Udp(socket),
-                2 | (b & (O_NONBLOCK | O_CLOEXEC)),
-            );
-            return Ok(Some(Attempt::Done(number)));
+            return Ok(Some(Attempt::Done(self.new_socket(fd, b, c)?)));
         }
         let (slot, file) = self.open_file(fd)?;
-        let Object::Udp(socket) = file.object else {
+        let Object::Socket(socket) = file.object else {
             if expected.is_some() {
                 return Err(EBADF);
             }
@@ -138,49 +370,34 @@ impl FileState {
             return Err(EBADF);
         }
         if matches!(call, 63..=66 | 206 | 207) {
-            let send = matches!(call, 64 | 66 | 206);
-            let flags = if matches!(call, 206 | 207) { d } else { 0 };
-            let allowed = MSG_DONTWAIT
-                | if send {
-                    MSG_NOSIGNAL
-                } else {
-                    MSG_PEEK | MSG_TRUNC
-                };
-            if flags & !allowed != 0 {
-                return Err(EOPNOTSUPP);
-            }
-            let msg = Buffers::from_user::<U>(b, c, matches!(call, 65 | 66), send)?;
-            let transfer = if send {
-                let to = if call == 206 && e != 0 {
-                    address::<U>(e, f)?
-                } else {
-                    udp::peer(socket.id).map_err(|err| if err == -107 { -89 } else { err })?
-                };
-                msg.send::<U>(socket.id, to)
-            } else {
-                let from = if call == 207 && e != 0 {
-                    Some(Output::check::<U>(e, f, 16)?)
-                } else {
-                    None
-                };
-                msg.receive::<U>(socket.id, flags, from)
-            };
-            return match transfer {
-                Err(EAGAIN) if file.flags & O_NONBLOCK == 0 && flags & MSG_DONTWAIT == 0 => {
-                    Ok(Some(Attempt::Wait {
-                        socket: socket.id,
-                        timeout_us: if send {
-                            socket.send_timeout_us
-                        } else {
-                            socket.receive_timeout_us
-                        },
-                    }))
-                }
-                other => other.map(|count| Some(Attempt::Done(count))),
-            };
+            return socket.transfer::<U>(call, [b, c, d, e, f], file.flags);
         }
         match call {
-            200 => udp::bind(socket.id, address::<U>(b, c)?)?,
+            200 => {
+                let local = address::<U>(b, c)?;
+                match socket.kind {
+                    Kind::Stream => tcp::bind(socket.id, local)?,
+                    Kind::Datagram => udp::bind(socket.id, local)?,
+                }
+            }
+            201 if socket.kind == Kind::Stream => {
+                // Linux clamps a negative backlog to the implementation maximum.
+                tcp::listen(socket.id, b as i32 as u32 as usize)?;
+            }
+            202 | 242 if socket.kind == Kind::Stream => {
+                return self.accept::<U>(socket, file.flags, b, c, if call == 242 { d } else { 0 });
+            }
+            203 if socket.kind == Kind::Stream => {
+                let result = if expected.is_some() {
+                    tcp::connected(socket.id)
+                } else {
+                    tcp::connect(socket.id, address::<U>(b, c)?)
+                };
+                if file.flags & O_NONBLOCK == 0 && matches!(result, Err(-115 | EAGAIN)) {
+                    return socket.can_wait(false, true, Err(EAGAIN));
+                }
+                result?;
+            }
             203 => {
                 if (c as i32) < 2 {
                     return Err(EINVAL);
@@ -195,95 +412,44 @@ impl FileState {
                 udp::connect(socket.id, to)?;
             }
             204 | 205 => {
-                let endpoint = if call == 204 {
-                    udp::local(socket.id)?
-                } else {
-                    udp::peer(socket.id)?
+                let endpoint = match (call, socket.kind) {
+                    (204, Kind::Datagram) => udp::local(socket.id)?,
+                    (204, Kind::Stream) => tcp::local(socket.id)?,
+                    (_, Kind::Datagram) => udp::peer(socket.id)?,
+                    (_, Kind::Stream) => tcp::peer(socket.id)?,
                 };
                 Output::check::<U>(b, c, 16)?.address::<U>(endpoint)?;
             }
+            210 if socket.kind == Kind::Stream => tcp::shutdown(socket.id, b)?,
             208 => {
-                if b != SOL_SOCKET || !matches!(c, SO_RCVTIMEO | SO_SNDTIMEO) {
-                    return Err(-92);
-                }
-                if (e as i32) < 16 {
-                    return Err(EINVAL);
-                }
-                let mut raw = [0; 16];
-                U::load(d, &mut raw)?;
-                let sec = i64::from_ne_bytes(raw[..8].try_into().unwrap());
-                let us = i64::from_ne_bytes(raw[8..].try_into().unwrap());
-                if !(0..1_000_000).contains(&us) {
-                    return Err(-33);
-                }
-                let timeout = if sec < 0 {
-                    Some(0)
-                } else if sec == 0 && us == 0 {
-                    None
-                } else {
-                    Some(
-                        (sec as u64)
-                            .saturating_mul(1_000_000)
-                            .saturating_add(us as u64),
-                    )
-                };
-                let Object::Udp(ref mut stored) = self.files[slot].as_mut().unwrap().object else {
+                let Object::Socket(ref mut stored) = self.files[slot].as_mut().unwrap().object
+                else {
                     unreachable!()
                 };
-                if c == SO_RCVTIMEO {
-                    stored.receive_timeout_us = timeout;
-                } else {
-                    stored.send_timeout_us = timeout;
-                }
+                stored.set_timeout::<U>(b, c, d, e)?;
             }
-            209 => {
-                if b != SOL_SOCKET {
-                    return Err(-92);
-                }
-                let mut raw = [0; 16];
-                let len = match c {
-                    3 | 4 | 38 | 39 => {
-                        // SO_TYPE, SO_ERROR, SO_PROTOCOL, SO_DOMAIN
-                        let value: i32 = match c {
-                            3 => 2,
-                            4 => 0,
-                            38 => 17,
-                            _ => 2,
-                        };
-                        raw[..4].copy_from_slice(&value.to_ne_bytes());
-                        4
-                    }
-                    SO_RCVTIMEO | SO_SNDTIMEO => {
-                        let us = if c == SO_RCVTIMEO {
-                            socket.receive_timeout_us
-                        } else {
-                            socket.send_timeout_us
-                        }
-                        .unwrap_or(0);
-                        raw[..8].copy_from_slice(&((us / 1_000_000) as i64).to_ne_bytes());
-                        raw[8..].copy_from_slice(&((us % 1_000_000) as i64).to_ne_bytes());
-                        16
-                    }
-                    _ => return Err(-92),
-                };
-                let out = Output::check::<U>(d, e, len)?;
-                out.store::<U>(&raw, out.size)?;
-            }
+            209 => socket.get_option::<U>(b, c, d, e)?,
             _ => return Err(EOPNOTSUPP),
         }
         Ok(Some(Attempt::Done(0)))
     }
 }
 
-/// A vectored write or read is still exactly one datagram. Keep packet data
-/// off the kernel stack and validate all output before dequeuing a packet.
+/// Datagram writes must remain atomic. Streams may transfer a prefix. Validate
+/// the scatter/gather output before consuming bytes from either socket.
 struct Buffers {
     ranges: Vec<(usize, usize)>,
     capacity: usize,
 }
 
 impl Buffers {
-    fn from_user<U: User>(ptr: usize, len: usize, vectored: bool, send: bool) -> Result<Self> {
+    fn from_user<U: User>(
+        ptr: usize,
+        len: usize,
+        vectored: bool,
+        send: bool,
+        kind: Kind,
+    ) -> Result<Self> {
         let count = if vectored { len } else { 1 };
         if count > 1024 {
             return Err(EINVAL);
@@ -297,7 +463,7 @@ impl Buffers {
             } else {
                 (ptr, len)
             };
-            if send && size > MAX_DATAGRAM - capacity {
+            if send && kind == Kind::Datagram && size > MAX_DATAGRAM - capacity {
                 return Err(EMSGSIZE);
             }
             let part = size.min(MAX_DATAGRAM - capacity);
@@ -319,7 +485,7 @@ impl Buffers {
         Ok(bytes)
     }
 
-    fn send<U: User>(&self, id: SocketId, to: Endpoint) -> Result<usize> {
+    fn send<U: User>(&self, socket: SocketFile, to: Option<Endpoint>) -> Result<usize> {
         let mut bytes = self.buffer()?;
         let mut cursor = 0;
         for &(ptr, len) in &self.ranges {
@@ -328,12 +494,33 @@ impl Buffers {
             }
             cursor += len;
         }
-        udp::send(id, to, &bytes)
+        match socket.kind {
+            Kind::Stream => tcp::send(socket.id, &bytes),
+            Kind::Datagram => {
+                let dest = match to {
+                    Some(ep) => ep,
+                    None => udp::peer(socket.id).map_err(|e| if e == -107 { -89 } else { e })?,
+                };
+                udp::send(socket.id, dest, &bytes)
+            }
+        }
     }
 
-    fn receive<U: User>(&self, id: SocketId, flags: usize, from: Option<Output>) -> Result<usize> {
+    fn receive<U: User>(
+        &self,
+        socket: SocketFile,
+        flags: usize,
+        from: Option<Output>,
+    ) -> Result<usize> {
         let mut bytes = self.buffer()?;
-        let (full, sender) = udp::recv(id, &mut bytes, flags & MSG_PEEK != 0)?;
+        let peek = flags & MSG_PEEK != 0;
+        let (full, sender) = match socket.kind {
+            Kind::Stream => (tcp::recv(socket.id, &mut bytes, peek)?, None),
+            Kind::Datagram => {
+                let (n, ep) = udp::recv(socket.id, &mut bytes, peek)?;
+                (n, Some(ep))
+            }
+        };
         let copied = full.min(bytes.len());
         let mut cursor = 0;
         for &(ptr, len) in &self.ranges {
@@ -344,11 +531,17 @@ impl Buffers {
                 }
                 continue;
             }
-            U::store(ptr, &bytes[cursor..cursor + count])?;
+            if socket.kind == Kind::Datagram || flags & MSG_TRUNC == 0 {
+                U::store(ptr, &bytes[cursor..cursor + count])?;
+            }
             cursor += count;
         }
         if let Some(out) = from {
-            out.address::<U>(sender)?;
+            if let Some(peer) = sender {
+                out.address::<U>(peer)?;
+            } else {
+                out.store::<U>(&[], 0)?;
+            }
         }
         Ok(if flags & MSG_TRUNC != 0 { full } else { copied })
     }

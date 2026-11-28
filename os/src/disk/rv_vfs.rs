@@ -46,7 +46,10 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
 }
 
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
-    if matches!(id, 63..=66 | 198 | 200..=209)
+    if id == 73 && args[3] == 0 {
+        return Some(poll_socket_fds(args).unwrap_or_else(|error| error));
+    }
+    if matches!(id, 63..=66 | 198 | 200..=210 | 242)
         && let Some(value) = socket_call(id, args)
     {
         return Some(value);
@@ -57,6 +60,39 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     })
 }
 
+fn sleep_for_network(deadline: Option<usize>) {
+    // The VirtIO driver is polled; let other tasks run between polls.
+    let now = crate::timer::get_time();
+    let next = now.saturating_add((crate::timer::frequency() / 1000).max(1));
+    crate::task::sleep_until(deadline.unwrap_or(usize::MAX).min(next));
+}
+
+fn poll_socket_fds([ptr, nfds, timeout, ..]: [usize; 6]) -> Result<isize, isize> {
+    use crate::{task::disk_suite::signals, timer};
+    let deadline = if timeout == 0 {
+        None
+    } else {
+        Some(crate::linux_sleep::deadline(
+            timeout,
+            timer::get_time() as u64,
+            timer::frequency() as u64,
+            UserMemory::load,
+        )? as usize)
+    };
+    loop {
+        let expired = deadline.is_some_and(|end| timer::get_time() >= end);
+        match with_process_files(|files| files.poll_once::<UserMemory>(ptr, nfds, expired)) {
+            Err(-11) => {
+                if signals::current_has_deliverable() {
+                    return Err(-4);
+                }
+                sleep_for_network(deadline);
+            }
+            other => return other.map(|count| count as isize),
+        }
+    }
+}
+
 /// Wait outside both the VFS and network borrows so another thread can send.
 /// Check the original socket ID after waking in case its fd was closed/reused.
 fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
@@ -65,7 +101,8 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     let mut expected = None;
     let mut deadline = None;
     loop {
-        let result = with_process_files(|files| files.udp_call::<UserMemory>(id, args, expected));
+        let result =
+            with_process_files(|files| files.socket_call::<UserMemory>(id, args, expected));
         let attempt = match result {
             Ok(attempt) => attempt?,
             Err(e) => return Some(e),
@@ -83,7 +120,7 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                     deadline = Some(now.saturating_add(ticks));
                 }
                 if deadline.is_some_and(|end| now >= end) {
-                    return Some(-11);
+                    return Some(if id == 203 { -115 } else { -11 });
                 }
                 if task::disk_suite::signals::current_has_deliverable() {
                     return Some(if deadline.is_some() {
@@ -93,9 +130,7 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                     });
                 }
                 expected = Some(socket);
-                // The polled network driver has no IRQ wakeup yet.
-                let next_poll = now.saturating_add((timer::frequency() / 1000).max(1));
-                task::sleep_until(deadline.unwrap_or(usize::MAX).min(next_poll));
+                sleep_for_network(deadline);
             }
         }
     }

@@ -92,7 +92,7 @@ enum Object {
     PipeRead(usize),
     PipeWrite(usize),
     #[cfg(all(target_arch = "riscv64", feature = "disk-suite"))]
-    Udp(rv_socket::SocketFile),
+    Socket(rv_socket::SocketFile),
     Node(u32),
 }
 
@@ -263,7 +263,7 @@ impl FileState {
         self.processes[0].cwd = cwd;
         // Case boundaries discard all fd tables, including inherited sockets.
         #[cfg(all(target_arch = "riscv64", feature = "disk-suite"))]
-        crate::udp::reset();
+        crate::ipv4::reset();
         self.files.fill(None);
         for (fd, object) in [Object::Stdin, Object::Console, Object::Console]
             .into_iter()
@@ -580,7 +580,7 @@ impl FileState {
             match object {
                 Object::Node(inode) => self.collect(inode),
                 #[cfg(all(target_arch = "riscv64", feature = "disk-suite"))]
-                Object::Udp(socket) => crate::udp::close(socket.id),
+                Object::Socket(socket) => socket.close(),
                 Object::PipeRead(index) => self.pipes.close(index, true),
                 Object::PipeWrite(index) => self.pipes.close(index, false),
                 Object::Stdin | Object::Console => {}
@@ -653,9 +653,6 @@ impl FileState {
         if sigmask != 0 {
             return Err(ENOSYS);
         }
-        if nfds > MAX_FDS {
-            return Err(EINVAL);
-        }
         let immediate = if timeout != 0 {
             let mut time = [0; 16];
             U::load(timeout, &mut time)?;
@@ -668,6 +665,22 @@ impl FileState {
         } else {
             false
         };
+        self.poll_once::<U>(ptr, nfds, immediate)
+    }
+
+    pub(super) fn poll_once<U: User>(
+        &self,
+        ptr: usize,
+        nfds: usize,
+        immediate: bool,
+    ) -> Result<usize> {
+        if nfds > MAX_FDS {
+            return Err(EINVAL);
+        }
+        #[cfg(all(target_arch = "riscv64", feature = "disk-suite"))]
+        let mut wait_error = ENOSYS;
+        #[cfg(not(all(target_arch = "riscv64", feature = "disk-suite")))]
+        let wait_error = ENOSYS;
         let mut frame = [0; MAX_FDS * 8];
         let frame = &mut frame[..nfds * 8];
         U::load(ptr, frame)?;
@@ -680,11 +693,10 @@ impl FileState {
             } else if let Ok((_, file)) = self.open_file(fd as usize) {
                 let (ready, always) = match file.object {
                     #[cfg(all(target_arch = "riscv64", feature = "disk-suite"))]
-                    Object::Udp(socket) => (
-                        (u16::from(crate::udp::readable(socket.id)) * (POLLIN | POLLRDNORM))
-                            | (u16::from(crate::udp::writable(socket.id)) * (POLLOUT | POLLWRNORM)),
-                        0,
-                    ),
+                    Object::Socket(socket) => {
+                        wait_error = -11;
+                        socket.events()
+                    }
                     Object::PipeRead(index) => self.pipes.events(index, true),
                     Object::PipeWrite(index) => self.pipes.events(index, false),
                     Object::Node(rtc::RTC0) => (0, 0), // No RTC interrupt events.
@@ -702,8 +714,8 @@ impl FileState {
             item[6..8].copy_from_slice(&events.to_le_bytes());
         }
         if count == 0 && !immediate {
-            // A scheduler must register the wait and release this file state.
-            return Err(ENOSYS);
+            // The RV adapter polls network readiness again with the fd table released.
+            return Err(wait_error);
         }
         U::store(ptr, frame)?;
         Ok(count)
@@ -1244,7 +1256,7 @@ impl FileState {
         let bytes = &mut buffer[..len];
         let count = match file.object {
             #[cfg(all(target_arch = "riscv64", feature = "disk-suite"))]
-            Object::Udp(_) => return Err(ESPIPE.into()), // Positioned I/O; datagrams use rv_socket.
+            Object::Socket(_) => return Err(ESPIPE.into()), // Sockets do not support positioned I/O.
             Object::Stdin if offset.is_none() => 0, // Suite stdin is attached to /dev/null.
             Object::Console if offset.is_none() => {
                 U::load(ptr, bytes)?;

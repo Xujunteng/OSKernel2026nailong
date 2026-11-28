@@ -266,6 +266,23 @@ pub(crate) fn queue_child(
     .unwrap_or(false)
 }
 
+/// A stream write on a closed connection raises SIGPIPE in the caller.
+pub(crate) fn broken_pipe() {
+    let task = current_task().expect("socket write from a task");
+    let sender = task.tgid();
+    let _ = queue(
+        &mut task.inner_exclusive_access(),
+        Event {
+            signo: 13,
+            sender,
+            code: 0,
+            status: 0,
+            user: 0,
+            system: 0,
+        },
+    );
+}
+
 pub(crate) fn tkill(tid: usize, signo: usize) -> isize {
     let tid = tid as i32;
     let signo = signo as i32;
