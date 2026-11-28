@@ -27,3 +27,18 @@ RV 短睡眠回归用 QEMU 的指令计时模式运行 fork 测例。子进程�
 `smoke-net` 验证双架构无设备分支，以及 RV 两种 MMIO 和 LA PCI 的 ARP、ICMP 收发。`smoke-net-peer` 用一对匿名 Unix 数据报套接字直连 RV 和 LA 两台 QEMU，验证 TCP 双向有效载荷、UDP 双向有效载荷与来源，以及正常关机。执行环境须允许创建本地 Unix 套接字。两个探针使用独立 ELF，不覆盖评测的带盘输出。
 
 历史盘里的 cyclictest、lmbench、iperf、netperf 在两架构的 musl 和 glibc 目录都有测试脚本。要获得这些程序的真实分数仍需 B 的 Linux 线程、时钟、socket 调用以及 C 的 fd/poll 与运行器接入。这里的计时和数据收发结果用于平台回归，各正式基准需按脚本另行测量。
+
+## LoongArch VirtIO 熵源
+
+`la-entropy` 为 LoongArch QEMU virt 提供现代 PCI 熵设备接口。它复用平台 BAR 分配与 DMA 地址转换，在启动 hart 使用一条轮询队列。设备缺失、初始化失败、超时和无效完成分别返回错误，超时或无效完成后本次启动不再使用该设备的 DMA 队列。
+
+C 接入 VFS 时启用 `la-suite,la-entropy`，在平台初始化后、启动 hart 中断屏蔽且调用不重入时调用 `unsafe { crate::la::entropy::fill(buffer) }`，传入内核缓冲区。非空请求每次返回 1 至 256 个实际字节，允许短读。检查返回值，仅将已完成的前缀复制到用户空间。设备不可用和错误由调用方映射到文件接口的错误返回。此层未注册 `/dev/urandom` 或实现 `getrandom`。
+
+```sh
+PYTHONPATH=tests python3 -m unittest -v test_a_entropy
+make build-la FEATURES=la-entropy
+sh scripts/qemu-la.sh -object rng-random,id=entropy,filename=/dev/urandom \
+  -device virtio-rng-pci,rng=entropy,disable-legacy=on
+```
+
+回归分别启动无设备、默认配额和限速到 16 字节的虚拟机。限速用例验证短读、250 ms 硬件计时超时、未写入的缓冲区后缀及超时后的队列隔离。设备协议按 [VirtIO 1.2 §5.4](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 实现。

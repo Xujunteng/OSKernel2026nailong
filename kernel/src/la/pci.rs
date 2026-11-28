@@ -43,7 +43,8 @@ impl Function {
     ///
     /// # Safety
     /// Caller owns the device and must provision its DMA mappings and buffers
-    /// before enabling bus mastering. Quiesce the device before disabling it.
+    /// before enabling bus mastering. Quiesce the device before disabling it
+    /// or retain every outstanding DMA reservation if reset fails.
     pub unsafe fn write_command(self, command: u16) {
         // SAFETY: use the command halfword to avoid clearing status W1C bits.
         unsafe { write_volatile(self.config(COMMAND, 2).as_ptr().cast(), command) }
@@ -212,7 +213,39 @@ impl Resources {
 
 /// Locate the virtio 1.2 common configuration without programming queues.
 pub fn virtio_common(device: Function, bars: &[Option<Bar>; BAR_COUNT]) -> Option<NonNull<u8>> {
-    const COMMON_BYTES: usize = 56;
+    let (bar, offset, bytes, _) = virtio_region(device, bars, 1, 16)?;
+    if !offset.is_multiple_of(4) || bytes < 56 {
+        return None;
+    }
+    bar.region(offset, bytes)
+}
+
+/// Locate the two-byte doorbell for a selected split queue.
+#[cfg(feature = "la-entropy")]
+pub(super) fn virtio_notify(
+    device: Function,
+    bars: &[Option<Bar>; BAR_COUNT],
+    queue_offset: u16,
+) -> Option<NonNull<u16>> {
+    let (bar, offset, bytes, cap) = virtio_region(device, bars, 2, 20)?;
+    let multiplier = device.read32(cap + 16) as usize;
+    let doorbell = usize::from(queue_offset).checked_mul(multiplier)?;
+    if doorbell.checked_add(2)? > bytes {
+        return None;
+    }
+    let address = offset.checked_add(doorbell)?;
+    if !address.is_multiple_of(2) {
+        return None;
+    }
+    Some(bar.region(address, 2)?.cast())
+}
+
+fn virtio_region(
+    device: Function,
+    bars: &[Option<Bar>; BAR_COUNT],
+    kind: u8,
+    min_cap_bytes: usize,
+) -> Option<(Bar, usize, usize, usize)> {
     if device.read32(COMMAND) & (1 << 20) == 0 {
         return None; // PCI Status.Capabilities List.
     }
@@ -222,17 +255,17 @@ pub fn virtio_common(device: Function, bars: &[Option<Bar>; BAR_COUNT]) -> Optio
             return None;
         }
         let header = device.read32(cap);
-        if header as u8 == 9 && (header >> 24) as u8 == 1 {
-            if cap > 0xf0 || ((header >> 16) as u8) < 16 {
+        if header as u8 == 9 && (header >> 24) as u8 == kind {
+            let cap_bytes = ((header >> 16) as u8) as usize;
+            if cap_bytes < min_cap_bytes || cap + cap_bytes > 256 {
                 return None;
             }
             let index = device.read32(cap + 4) as u8 as usize;
             let offset = device.read32(cap + 8) as usize;
             let bytes = device.read32(cap + 12) as usize;
-            if !offset.is_multiple_of(4) || bytes < COMMON_BYTES {
-                return None;
-            }
-            return bars.get(index).copied().flatten()?.region(offset, bytes);
+            let bar = bars.get(index).copied().flatten()?;
+            bar.region(offset, bytes)?;
+            return Some((bar, offset, bytes, cap));
         }
         cap = ((header >> 8) & 0xfc) as usize;
     }

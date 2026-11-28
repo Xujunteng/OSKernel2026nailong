@@ -13,6 +13,7 @@ bench = false
 
 [features]
 la-platform = []
+la-entropy = []
 net-platform = ["dep:smoltcp"]
 la-disk = []
 boot-panic = []

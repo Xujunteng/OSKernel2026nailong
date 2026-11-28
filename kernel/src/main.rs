@@ -13,6 +13,7 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 #[cfg(all(
     any(
         feature = "la-platform",
+        feature = "la-entropy",
         feature = "net-platform",
         feature = "la-firstcase",
         all(feature = "la-disk", not(feature = "boot-hang"))
@@ -140,6 +141,7 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
     {
         #[cfg(any(
             feature = "la-platform",
+            feature = "la-entropy",
             feature = "net-platform",
             feature = "la-firstcase",
             all(feature = "la-disk", not(feature = "boot-hang"))
@@ -147,6 +149,8 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
         la::init();
         #[cfg(all(feature = "la-platform", not(feature = "la-firstcase")))]
         la::verify();
+        #[cfg(all(feature = "la-entropy", not(feature = "la-firstcase")))]
+        la::entropy::verify();
         #[cfg(feature = "net-platform")]
         {
             net_wire_probe::boot_probe();
