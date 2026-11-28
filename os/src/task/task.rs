@@ -205,6 +205,8 @@ impl TaskControlBlock {
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum TaskStatus {
+    /// Awaiting a timer deadline.
+    Sleeping,
     Ready,
     Running,
     #[cfg(feature = "disk-suite")]

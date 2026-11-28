@@ -4,6 +4,7 @@
 //! process before re-entering PLV3. CPU::resume invalidates the TLB and issues
 //! an instruction barrier. No user task can address another task's backing.
 use super::*;
+use crate::la::{constant_clock, timer};
 use crate::vfs::User;
 
 pub(super) const LIMIT: usize = 8;
@@ -26,6 +27,7 @@ enum State {
     Free,
     Ready,
     Waiting,
+    Sleeping(u64),
     Zombie(i32),
 }
 
@@ -122,7 +124,10 @@ impl Tasks {
         fs: &mut crate::vfs::FileState,
     ) {
         if self.active != slot {
-            if matches!(self.slots[self.active].state, State::Ready | State::Waiting) {
+            if matches!(
+                self.slots[self.active].state,
+                State::Ready | State::Waiting | State::Sleeping(_)
+            ) {
                 self.save(self.active);
             }
             // SAFETY: the destination task previously saved its pages or
@@ -144,6 +149,31 @@ impl Tasks {
         (1..=LIMIT)
             .map(|step| (self.active + step) % LIMIT)
             .find(|&slot| self.slots[slot].state == State::Ready)
+    }
+
+    fn next_deadline(&self) -> Option<u64> {
+        self.slots
+            .iter()
+            .filter_map(|task| match task.state {
+                State::Sleeping(deadline) => Some(deadline),
+                _ => None,
+            })
+            .min()
+    }
+
+    fn next_runnable(&mut self) -> Option<usize> {
+        loop {
+            let now = constant_clock::ticks();
+            for task in &mut self.slots {
+                if matches!(task.state, State::Sleeping(deadline) if deadline <= now) {
+                    task.state = State::Ready;
+                }
+            }
+            if let Some(next) = self.next_ready() {
+                return Some(next);
+            }
+            timer::idle_until(self.next_deadline()?);
+        }
     }
 
     fn fork(
@@ -283,13 +313,30 @@ pub(super) fn run(
     let mut forked = 0;
     let mut reaped = 0;
     loop {
+        // Arm a one-shot before entering PLV3 when another task is asleep.
+        // Recheck the absolute deadline after every syscall as well: a peer
+        // making rapid syscalls can return before every timer interrupt.
+        let interval = if let Some(deadline) = tasks.next_deadline() {
+            let left = deadline.saturating_sub(constant_clock::ticks());
+            if left == 0 {
+                let next = tasks.next_runnable().expect("expired sleeper is runnable");
+                tasks.switch(next, space, fs.descriptors);
+                continue;
+            }
+            Some(left as usize)
+        } else {
+            None
+        };
         let task = &mut tasks.slots[tasks.active];
-        // SAFETY: the sole hart owns the active slot and its resident private pages.
-        let event = unsafe { trap::resume(space, &mut task.context) };
+        // SAFETY: the sole hart owns the active slot, its pages and the timer.
+        let event = unsafe { trap::resume_for(space, &mut task.context, interval) };
         assert_eq!(event.plv, 3);
         let id = task.context.regs[11];
         let args: [usize; 6] = task.context.regs[4..10].try_into().unwrap();
-        if event.code != 11 || matches!(id, 93 | 94) {
+        if event.is_timer() {
+            // PC already identifies the interrupted instruction. The common
+            // dispatch path wakes due sleepers without advancing that PC.
+        } else if event.code != 11 || matches!(id, 93 | 94) {
             let (stop, status) = if event.code == 11 {
                 let code = (args[0] & 0xff) as i32;
                 (Stop::Exit(code), code << 8)
@@ -316,6 +363,28 @@ pub(super) fn run(
             tasks.finish(status, fs.descriptors);
         } else {
             match id {
+                101 => {
+                    let now = constant_clock::ticks();
+                    let deadline = constant_clock::frequency().ok_or(-5isize).and_then(|hz| {
+                        crate::linux_sleep::deadline(args[0], now, hz, UserMemory::load)
+                    });
+                    match deadline {
+                        Ok(end) => {
+                            // No signal delivery in this runner; rem is untouched
+                            // on ordinary completion, including a zero duration.
+                            task.complete_syscall(0);
+                            if end > now {
+                                task.state = State::Sleeping(end);
+                            } else {
+                                continue;
+                            }
+                        }
+                        Err(error) => {
+                            task.complete_syscall(error);
+                            continue;
+                        }
+                    }
+                }
                 214 | 215 | 222 => {
                     task.complete_syscall(suite_vm::syscall(id, args, space, fs));
                     continue;
@@ -365,7 +434,7 @@ pub(super) fn run(
                 }
             }
         }
-        match tasks.next_ready() {
+        match tasks.next_runnable() {
             Some(next) => tasks.switch(next, space, fs.descriptors),
             None => break,
         }

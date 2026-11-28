@@ -7,8 +7,7 @@ use core::mem::size_of;
 use core::ptr::{NonNull, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-#[path = "la/constant_clock.rs"]
-mod clock;
+use crate::la::constant_clock as clock;
 #[path = "../../os/src/disk/ext4.rs"]
 pub(crate) mod ext4;
 #[path = "la_disk/pci.rs"]

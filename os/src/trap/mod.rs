@@ -20,8 +20,8 @@ use crate::config::{TRAMPOLINE, TRAP_CONTEXT};
 use crate::syscall::syscall;
 #[cfg(not(feature = "disk-suite"))]
 use crate::task::exit_current_and_run_next;
+use crate::task::wake_sleepers;
 use crate::task::{current_trap_cx, current_user_token, suspend_current_and_run_next};
-use crate::timer::set_next_trigger;
 use core::arch::{asm, global_asm};
 use riscv::interrupt::{Exception, Interrupt, Trap};
 use riscv::register::{mtvec::TrapMode, scause, sie, stval, stvec};
@@ -111,7 +111,8 @@ pub fn trap_handler() -> ! {
             exit_current_and_run_next(-3);
         }
         Trap::Interrupt(Interrupt::SupervisorTimer) => {
-            set_next_trigger();
+            // Expired sleepers go ahead of the preempted task.
+            wake_sleepers();
             #[cfg(feature = "disk-suite")]
             if crate::task::disk_suite::expired() {
                 crate::task::disk_suite::exit(crate::suite::Outcome::Timeout);

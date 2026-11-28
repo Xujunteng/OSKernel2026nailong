@@ -39,6 +39,7 @@ use task::{TaskControlBlock, TaskStatus};
 
 pub use context::TaskContext;
 pub use manager::add_task;
+pub(crate) use manager::wake_sleepers;
 pub use pid::{KernelStack, PidAllocator, PidHandle, pid_alloc};
 pub use processor::{
     Processor, current_task, current_trap_cx, current_user_token, run_tasks, schedule,
@@ -62,6 +63,25 @@ pub fn suspend_current_and_run_next() {
     // jump to scheduling cycle
     // SAFETY: the saved context belongs to the queued, live task.
     unsafe { schedule(task_cx_ptr) };
+}
+
+/// Block the running task until an absolute RISC-V time-counter deadline.
+///
+/// Call from task context with the kernel's normal interrupt state. An already
+/// expired deadline returns immediately. The scheduler wakes expired sleepers
+/// before picking the next ready task.
+pub fn sleep_until(deadline: usize) {
+    if crate::timer::get_time() >= deadline {
+        return;
+    }
+    let task = take_current_task().expect("sleep requires a running task");
+    let mut inner = task.inner_exclusive_access();
+    inner.task_status = TaskStatus::Sleeping;
+    let context = &mut inner.task_cx as *mut TaskContext;
+    drop(inner);
+    manager::sleep_task(deadline, task);
+    // SAFETY: the sleep queue keeps the task and its saved context alive.
+    unsafe { schedule(context) };
 }
 
 /// pid of usertests app in make run TEST=1

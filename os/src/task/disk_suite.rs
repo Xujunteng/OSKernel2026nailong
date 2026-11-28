@@ -45,6 +45,8 @@ struct Run {
     outcome: Option<Outcome>,
     deadline_ms: usize,
     missing: MissingSyscalls,
+    // Last completed sleep is reported after the guest's own output frame.
+    last_sleep: Option<(usize, usize, usize, usize)>,
 }
 
 lazy_static! {
@@ -56,6 +58,7 @@ lazy_static! {
         outcome: None,
         deadline_ms: 0,
         missing: MissingSyscalls::default(),
+        last_sleep: None,
     }) };
 }
 
@@ -110,17 +113,39 @@ fn run_case(case: &Case) -> Outcome {
         let ran = processor::run_next();
         let mut state = RUN.exclusive_access();
         if !ran && state.outcome.is_none() {
-            // Only blocked processes remain, and no child can wake its parent.
-            state.outcome = Some(Outcome::Fault);
+            if let Some(sleep_end) = super::manager::next_deadline() {
+                let case_end = ((state.deadline_ms as u128 * timer::frequency() as u128)
+                    .div_ceil(1000))
+                .min(usize::MAX as u128) as usize;
+                if timer::get_time() < case_end {
+                    drop(state);
+                    processor::idle_until(sleep_end.min(case_end));
+                    continue;
+                }
+                state.outcome = Some(Outcome::Timeout);
+            } else {
+                // Only blocked processes remain, and no child can wake its parent.
+                state.outcome = Some(Outcome::Fault);
+            }
         }
         if let Some(outcome) = state.outcome.take() {
+            if let Some((pid, start, deadline, woke)) = state.last_sleep.take() {
+                println!(
+                    "[rv-suite] nanosleep pid={} start={} deadline={} woke={} frequency={}",
+                    pid,
+                    start,
+                    deadline,
+                    woke,
+                    timer::frequency()
+                );
+            }
             let task = state.child.take().expect("supervised child");
             let remaining = core::mem::take(&mut state.descendants);
             state.missing.report();
             drop(state);
             // This profile owns the queue. Abandon any remaining children from
             // this case here, where none of their kernel stacks are executing.
-            while super::fetch_task().is_some() {}
+            super::manager::discard_case_tasks();
             for process in &remaining {
                 if !process.inner_exclusive_access().is_zombie() {
                     disk::exit_files(process.getpid());
@@ -138,6 +163,26 @@ fn run_case(case: &Case) -> Outcome {
             !(inner.is_zombie() && inner.parent.is_none())
         });
     }
+}
+
+/// Sleep on the hardware monotonic timer. An uninterrupted Linux nanosleep
+/// leaves the optional remainder untouched (it may alias the request).
+pub(crate) fn nanosleep(request: usize) -> isize {
+    let start = timer::get_time();
+    let deadline = match crate::linux_sleep::deadline(
+        request,
+        start as u64,
+        timer::frequency() as u64,
+        disk::load_user_bytes,
+    ) {
+        Ok(deadline) => deadline as usize,
+        Err(errno) => return errno,
+    };
+    super::sleep_until(deadline);
+    let woke = timer::get_time();
+    let pid = current_task().expect("resumed suite process").getpid();
+    RUN.exclusive_access().last_sleep = Some((pid, start, deadline, woke));
+    0
 }
 
 pub(crate) fn parent_pid() -> isize {

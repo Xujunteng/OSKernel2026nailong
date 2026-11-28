@@ -56,6 +56,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         return result;
     }
     match id {
+        101 => crate::task::disk_suite::nanosleep(args[0]),
         SYSCALL_EXIT | 94 => sys_exit((args[0] & 0xff) as i32),
         SYSCALL_YIELD => sys_yield(),
         160 => {

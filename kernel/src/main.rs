@@ -42,6 +42,9 @@ mod linux_exec;
 #[path = "../../common/linux_process_abi.rs"]
 mod linux_process_abi;
 #[cfg(feature = "la-suite")]
+#[path = "../../common/linux_sleep.rs"]
+mod linux_sleep;
+#[cfg(feature = "la-suite")]
 #[path = "../../common/linux_time_abi.rs"]
 mod linux_time_abi;
 #[cfg(feature = "la-suite")]

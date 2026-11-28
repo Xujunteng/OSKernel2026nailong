@@ -45,8 +45,19 @@ lazy_static! {
 ///Loop `fetch_task` to get the process that needs to run, and switch the process through `__switch`
 pub fn run_tasks() -> ! {
     loop {
-        run_next();
+        if !run_next()
+            && let Some(deadline) = super::manager::next_deadline()
+        {
+            idle_until(deadline);
+        }
     }
+}
+
+/// The idle stack holds no task or scheduler borrows while waiting.
+pub(super) fn idle_until(deadline: usize) {
+    crate::sbi::set_timer(deadline);
+    // SAFETY: STIE is enabled. A pending local timer wakes WFI even with SIE masked.
+    unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
 }
 
 /// Switch once, returning on the idle stack when the task suspends or exits.
@@ -62,6 +73,11 @@ pub(super) fn run_next() -> bool {
     drop(task_inner);
     processor.current = Some(task);
     drop(processor);
+    // Each dispatch takes the earliest sleeper or the running task's time slice.
+    let slice_end = crate::timer::slice_deadline();
+    let interrupt_at =
+        super::manager::next_deadline().map_or(slice_end, |sleep_end| sleep_end.min(slice_end));
+    crate::sbi::set_timer(interrupt_at);
     // The processor keeps the next task alive until control reaches its stack.
     unsafe { __switch(idle_task_cx_ptr, next_task_cx_ptr) };
     true
