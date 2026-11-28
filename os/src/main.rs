@@ -48,6 +48,9 @@ mod config;
 mod device_tree;
 #[cfg(feature = "disk-readonly")]
 mod disk;
+#[cfg(feature = "rv-entropy")]
+#[cfg_attr(feature = "disk-suite", allow(dead_code))] // Used by the VFS integration.
+mod entropy;
 #[cfg(feature = "disk-suite")]
 mod ipv4;
 mod lang_items;
@@ -149,6 +152,8 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
     info!("[kernel] Hello, world!");
     mm::init();
     mm::remap_test();
+    #[cfg(all(feature = "rv-entropy", not(feature = "disk-suite")))]
+    entropy::verify();
     #[cfg(feature = "net-platform")]
     {
         net_wire_probe::boot_probe();

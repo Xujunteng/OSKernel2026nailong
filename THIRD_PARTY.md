@@ -80,3 +80,5 @@ RISC-V 盘内 UDP 复用 A 的以太帧适配、VirtIO 队列和 MMIO 传输代�
 RISC-V 盘内 TCP 沿用同一版本 smoltcp 及上述网卡适配，启用 `socket-tcp`。回环与 VirtIO 使用相同的 TCP 状态机，本地接口为监听队列、文件描述符收发和关闭保留各连接的 smoltcp socket。
 
 B 的盘内 stat 复用 C 在 #24 提交的 /dev/null 字符设备、设备号编码和原生读写测试。在 B 的 RISC-V 命名空间中将该设备与已有的 /dev/shm 注册到同一个目录；进程有效身份与 ELF 辅助向量使用相同的 UID 和 GID。[C 的原提交](https://github.com/Xujunteng/OSKernel2026nailong/commit/b0271cb93066e250e38626ca53cbe9eeeaac4d7e)
+
+2026-11-29，A 参照 [OASIS VirtIO 1.2 §4.2、§5.4](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 为 QEMU virt 的 RISC-V 平台适配 MMIO 熵设备。驱动沿用团队 #26 的单请求 DMA、短读和超时隔离思路，无新增第三方依赖。
