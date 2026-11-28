@@ -98,6 +98,17 @@ fn verify_file(fd: usize) {
     );
 }
 
+fn check_grown_directory(flags: usize) {
+    for index in 0..29u8 {
+        let mut path = *b"/mnt/item00.dat\0";
+        path[9] += index / 10;
+        path[10] += index % 10;
+        let fd = open(CStr::from_bytes_with_nul(&path).unwrap(), flags);
+        check(fd >= 0, 52);
+        close(fd as usize, 53);
+    }
+}
+
 #[cfg(not(verify_persistence))]
 fn run() {
     check(mount(Some(c"rw")) == 0, 1);
@@ -157,6 +168,11 @@ fn run() {
     );
     check(syscall(83, [fd, 0, 0, 0, 0]) == 0, 25);
     verify_file(fd);
+    check_grown_directory(0o100 | 0o200 | 2);
+    // Four original directory slots plus persist.dat and 29 entries span
+    // three 512-byte clusters. The growth consumes two additional clusters.
+    check(statfs(dir as usize, 54)[3] + 4 == free[3], 55);
+    check(syscall(82, [dir as usize, 0, 0, 0, 0]) == 0, 56);
     check(unmount() == -16, 36);
     close(fd, 37);
     close(dir as usize, 38);
@@ -178,6 +194,7 @@ fn run() {
     check(statfs(fd as usize, 45)[10] & 1 == 1, 46);
     verify_file(fd as usize);
     close(fd as usize, 47);
+    check_grown_directory(0);
     check(unmount() == 0, 48);
 }
 

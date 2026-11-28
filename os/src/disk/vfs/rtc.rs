@@ -8,7 +8,10 @@ pub(super) const DEV: u32 = procfs::FIRST - 1;
 pub(super) const RTC0: u32 = DEV - 1;
 pub(super) const NULL: u32 = RTC0 - 1;
 pub(super) const ZERO: u32 = NULL - 1;
-pub(super) const DEVICE_SLOTS: usize = 3;
+pub(super) const URANDOM: u32 = ZERO - 1;
+pub(super) const DEVICE_SLOTS: usize = 4;
+
+pub(crate) type EntropySource = fn(&mut [u8]) -> Result<usize>;
 
 pub(super) fn is_memory_device(inode: u32) -> bool {
     matches!(inode, NULL | ZERO)
@@ -21,6 +24,7 @@ const ENOTTY: isize = -25;
 pub(super) struct Rtc {
     pub(super) directory: u32,
     pub(super) read_time: fn() -> Option<[u8; 36]>,
+    pub(super) entropy: Option<EntropySource>,
 }
 
 pub(super) type DeviceEntry = (u32, u8, &'static [u8]);
@@ -33,9 +37,10 @@ impl Rtc {
                 Some((RTC0, 2, b"rtc0")),
                 Some((NULL, 2, b"null")),
                 Some((ZERO, 2, b"zero")),
+                self.entropy.map(|_| (URANDOM, 2, b"urandom".as_slice())),
             ]
         } else if parent == ext4::ROOT && self.directory == DEV {
-            [Some((DEV, 4, b"dev")), None, None]
+            [Some((DEV, 4, b"dev")), None, None, None]
         } else {
             [None; DEVICE_SLOTS]
         }
@@ -47,6 +52,7 @@ pub(super) fn device_number(inode: u32) -> Option<(u32, u32)> {
         RTC0 => Some((MAJOR, 0)),
         NULL => Some((1, 3)),
         ZERO => Some((1, 5)),
+        URANDOM => Some((1, 9)),
         _ => None,
     }
 }
@@ -62,15 +68,42 @@ impl FileState {
             Ok(dir) if dir.is_directory() => Some(Rtc {
                 directory: dir.inode,
                 read_time,
+                entropy: None,
             }),
             Ok(_) => None, // Preserve an existing non-directory.
             Err(ext4::Error::NotFound) => Some(Rtc {
                 directory: DEV,
                 read_time,
+                entropy: None,
             }),
             Err(error) => return Err(errno(error)),
         };
         Ok(())
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn attach_entropy(&mut self, source: EntropySource) {
+        if let Some(devices) = &mut self.rtc {
+            devices.entropy = Some(source);
+        }
+    }
+
+    pub(super) fn read_entropy<U: User>(&self, address: usize, len: usize) -> Result<usize> {
+        if len == 0 {
+            return Ok(0);
+        }
+        let fill = self
+            .rtc
+            .and_then(|devices| devices.entropy)
+            .ok_or(super::ENODEV)?;
+        let mut bytes = [0; 256];
+        let limit = len.min(bytes.len());
+        let count = fill(&mut bytes[..limit])?;
+        if count == 0 || count > limit {
+            return Err(EIO);
+        }
+        U::store(address, &bytes[..count])?;
+        Ok(count)
     }
 
     pub(super) fn ioctl<U: User>(&self, fd: usize, request: usize, arg: usize) -> Result<usize> {

@@ -9,10 +9,10 @@ mod write;
 const SECTOR: u64 = 512;
 const ENTRY: usize = 32;
 const SLOTS: usize = 256;
-pub(super) const FIRST: u32 = rtc::ZERO - SLOTS as u32;
+pub(super) const FIRST: u32 = rtc::URANDOM - SLOTS as u32;
 
 pub(super) fn contains(inode: u32) -> bool {
-    (FIRST..rtc::ZERO).contains(&inode)
+    (FIRST..rtc::URANDOM).contains(&inode)
 }
 
 fn le16(bytes: &[u8], offset: usize) -> u16 {

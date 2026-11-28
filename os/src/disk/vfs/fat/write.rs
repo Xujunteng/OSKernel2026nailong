@@ -14,6 +14,11 @@ const MASK: u32 = 0x0fff_ffff;
 const END: u32 = MASK;
 const SECTOR_BYTES: usize = SECTOR as usize;
 
+enum DirectorySlot {
+    Available { key: u64, end: Option<u64> },
+    Full { tail: u32 },
+}
+
 impl Volume {
     pub(super) fn count_free(self, disk: &mut impl ReadAt) -> Result<u32> {
         let mut free = 0;
@@ -139,7 +144,7 @@ impl Volume {
         self.write_bytes(disk, node.key, &entry)
     }
 
-    fn open_slot(self, disk: &mut impl ReadAt, mut cluster: u32) -> Result<(u64, Option<u64>)> {
+    fn open_slot(self, disk: &mut impl ReadAt, mut cluster: u32) -> Result<DirectorySlot> {
         let mut sector = [0; SECTOR_BYTES];
         for _ in 0..self.count {
             let base = self.cluster_offset(cluster)?;
@@ -149,7 +154,7 @@ impl Volume {
                 for (index, entry) in sector.as_chunks::<ENTRY>().0.iter().enumerate() {
                     let key = start + (index * ENTRY) as u64;
                     match entry[0] {
-                        0xe5 => return Ok((key, None)),
+                        0xe5 => return Ok(DirectorySlot::Available { key, end: None }),
                         0 => {
                             let after = key + ENTRY as u64;
                             let end = if after < base + self.cluster_bytes {
@@ -159,13 +164,16 @@ impl Volume {
                                     .map(|next| self.cluster_offset(next))
                                     .transpose()?
                             };
-                            return Ok((key, end));
+                            return Ok(DirectorySlot::Available { key, end });
                         }
                         _ => {}
                     }
                 }
             }
-            cluster = self.next(disk, cluster)?.ok_or(ENOSPC)?;
+            let Some(next) = self.next(disk, cluster)? else {
+                return Ok(DirectorySlot::Full { tail: cluster });
+            };
+            cluster = next;
         }
         Err(EIO)
     }
@@ -252,14 +260,31 @@ impl Mount {
         let volume = self.volume.ok_or(ENOENT)?;
         let dir = self.node(parent)?;
         let entry = short_entry(name)?;
-        let (key, end) = volume.open_slot(disk, dir.cluster)?;
         let result = (|| {
-            if let Some(end) = end {
-                volume.write_bytes(disk, end, &[0])?;
-            }
-            volume.write_bytes(disk, key, &entry)
+            let key = match volume.open_slot(disk, dir.cluster)? {
+                DirectorySlot::Available { key, end } => {
+                    if let Some(end) = end {
+                        volume.write_bytes(disk, end, &[0])?;
+                    }
+                    key
+                }
+                DirectorySlot::Full { tail } => {
+                    let free = self.free_clusters.ok_or(EROFS)?;
+                    if free == 0 {
+                        return Err(ENOSPC);
+                    }
+                    let cluster = self.allocate_zeroed_cluster(disk, volume)?;
+                    // An appended directory cluster starts with a zero end marker.
+                    volume.set_cell(disk, tail, cluster)?;
+                    volume.update_fsinfo(disk, free - 1, self.next_free)?;
+                    self.free_clusters = Some(free - 1);
+                    volume.cluster_offset(cluster)?
+                }
+            };
+            volume.write_bytes(disk, key, &entry)?;
+            Ok(key)
         })();
-        self.check_io(result)?;
+        let key = self.check_io(result)?;
         let mut node = Node { key, ..Node::EMPTY };
         node.short_len = short_name(&entry, &mut node.short);
         node.name_len = node.short_len;
@@ -272,6 +297,31 @@ impl Mount {
             self.failed = true;
         }
         result
+    }
+
+    fn allocate_zeroed_cluster(&mut self, disk: &mut impl ReadAt, volume: Volume) -> Result<u32> {
+        let start = self.next_free;
+        let mut cluster = start;
+        loop {
+            if volume.fat_cell(disk, cluster)? & MASK == 0 {
+                volume.zero(disk, volume.cluster_offset(cluster)?, volume.cluster_bytes)?;
+                volume.set_cell(disk, cluster, END)?;
+                self.next_free = if cluster == volume.count + 1 {
+                    2
+                } else {
+                    cluster + 1
+                };
+                return Ok(cluster);
+            }
+            cluster = if cluster == volume.count + 1 {
+                2
+            } else {
+                cluster + 1
+            };
+            if cluster == start {
+                return Err(EIO);
+            }
+        }
     }
 
     fn change_size(
@@ -304,34 +354,13 @@ impl Mount {
                 }
             }
             for _ in old..new {
-                let start = self.next_free;
-                let mut cluster = start;
-                loop {
-                    if volume.fat_cell(disk, cluster)? & MASK == 0 {
-                        break;
-                    }
-                    cluster = if cluster == volume.count + 1 {
-                        2
-                    } else {
-                        cluster + 1
-                    };
-                    if cluster == start {
-                        return Err(EIO);
-                    }
-                }
-                volume.zero(disk, volume.cluster_offset(cluster)?, volume.cluster_bytes)?;
-                volume.set_cell(disk, cluster, END)?;
+                let cluster = self.allocate_zeroed_cluster(disk, volume)?;
                 if tail == 0 {
                     node.cluster = cluster;
                 } else {
                     volume.set_cell(disk, tail, cluster)?;
                 }
                 tail = cluster;
-                self.next_free = if cluster == volume.count + 1 {
-                    2
-                } else {
-                    cluster + 1
-                };
             }
         } else if new < old {
             let old_head = node.cluster;

@@ -25,6 +25,9 @@ pub(super) mod rtc;
 #[cfg(target_arch = "riscv64")]
 #[path = "vfs/rv_socket.rs"]
 pub(super) mod rv_socket;
+
+#[cfg(target_arch = "loongarch64")]
+pub(crate) use rtc::EntropySource;
 #[path = "vfs/statfs.rs"]
 mod statfs;
 #[path = "vfs/times.rs"]
@@ -243,6 +246,7 @@ impl FileState {
         self.rtc = Some(rtc::Rtc {
             directory: dev,
             read_time,
+            entropy: None,
         });
         Ok(())
     }
@@ -1347,7 +1351,7 @@ impl FileState {
         let Object::Node(inode) = file.object else {
             return Err(ESPIPE);
         };
-        if inode == rtc::RTC0 {
+        if matches!(inode, rtc::RTC0 | rtc::URANDOM) {
             return Err(ESPIPE);
         }
         if rtc::is_memory_device(inode) && whence <= 2 {
@@ -1439,6 +1443,12 @@ impl FileState {
                     .push(index, bytes, file.flags & O_NONBLOCK != 0, large);
             }
             Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ESPIPE.into()),
+            Object::Node(rtc::URANDOM) => {
+                if offset.is_some() {
+                    return Err(ESPIPE.into());
+                }
+                return self.read_entropy::<U>(ptr, len).map_err(Into::into);
+            }
             Object::Node(rtc::RTC0) => {
                 // Raw RTC reads wait for interrupts. Only calendar ioctls are supported.
                 return Err((if offset.is_some() { ESPIPE } else { -95 }).into());
