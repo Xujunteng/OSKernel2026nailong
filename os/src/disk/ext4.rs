@@ -1,7 +1,7 @@
 //! Reused from team C: Xujunteng/OSKernel2026nailong@881fa4f5b7d1fdeb55b04516b2e002cdc16c8f4b, kernel/src/ext4.rs.
 //! GPL-3.0-only; adapted 2026-11-17 for ch5 identity-mapped kernel RAM.
 //! Small read-only EXT4 subset, independently implemented from Linux's on-disk
-//! format documentation. Bare filesystem, 4 KiB blocks and 256-byte inodes.
+//! format documentation. 4 KiB blocks and 256-byte inodes on a bare disk or MBR.
 //! No journal replay.
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,6 +26,85 @@ pub enum Error {
 pub trait ReadAt {
     fn size_bytes(&self) -> u64;
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<(), Error>;
+}
+
+/// A bounded primary partition on the suite's 512-byte-sector disk.
+#[derive(Clone, Copy)]
+pub(crate) struct Partition {
+    pub(crate) offset: u64,
+    pub(crate) bytes: u64,
+    kind: u8,
+}
+
+impl Partition {
+    pub(crate) fn read(disk: &mut impl ReadAt, index: usize) -> Result<Option<Self>, Error> {
+        if !(1..=4).contains(&index) {
+            return Ok(None);
+        }
+        let mut sector = [0; 512];
+        disk.read_at(0, &mut sector)?;
+        if sector[510..] != [0x55, 0xaa] {
+            return Ok(None);
+        }
+        let mut partitions = [None; 4];
+        for (slot, entry) in partitions
+            .iter_mut()
+            .zip(sector[446..510].as_chunks::<16>().0)
+        {
+            let kind = entry[4];
+            if kind == 0 {
+                continue;
+            }
+            // A protective or extended MBR needs its own partition parser.
+            if matches!(kind, 0xee | 0x05 | 0x0f | 0x85) {
+                return Err(Error::UnsupportedLayout);
+            }
+            let offset = u64::from(u32le(entry, 8)) * 512;
+            let bytes = u64::from(u32le(entry, 12)) * 512;
+            if entry[0] & 0x7f != 0
+                || offset == 0
+                || bytes == 0
+                || offset + bytes > disk.size_bytes()
+            {
+                return Err(Error::CorruptMetadata);
+            }
+            *slot = Some(Self {
+                offset,
+                bytes,
+                kind,
+            });
+        }
+        for (i, current) in partitions.iter().enumerate() {
+            if let Some(current) = current
+                && partitions[..i]
+                    .iter()
+                    .flatten()
+                    .any(|other| current.overlaps(*other))
+            {
+                return Err(Error::CorruptMetadata);
+            }
+        }
+        Ok(partitions[index - 1])
+    }
+
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        self.offset < other.offset + other.bytes && other.offset < self.offset + self.bytes
+    }
+
+    pub(crate) fn read_at(
+        self,
+        disk: &mut impl ReadAt,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        if offset
+            .checked_add(output.len() as u64)
+            .is_none_or(|end| end > self.bytes)
+        {
+            return Err(Error::CorruptMetadata);
+        }
+        disk.read_at(self.offset + offset, output)
+    }
 }
 
 fn u16le(data: &[u8], offset: usize) -> u16 {
@@ -135,6 +214,7 @@ pub struct SpaceUsage {
 
 pub struct Ext4<'a, R> {
     disk: &'a mut R,
+    volume: Partition,
     blocks: u64,
     space_usage: Option<SpaceUsage>,
     inodes: u32,
@@ -156,9 +236,22 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
 
     fn mount(disk: &'a mut R, verbose: bool) -> Result<Self, Error> {
         let mut sb = [0; 1024];
-        disk.read_at(1024, &mut sb)?;
+        let mut volume = Partition {
+            offset: 0,
+            bytes: disk.size_bytes(),
+            kind: 0,
+        };
+        volume.read_at(disk, 1024, &mut sb)?;
         if u16le(&sb, 0x38) != 0xef53 {
-            return Err(Error::BadMagic);
+            // A normal MBR disk can contain the test EXT4 volume in p1 and
+            // a separate filesystem in p2. The old bare input remains valid.
+            volume = Partition::read(disk, 1)?
+                .filter(|entry| entry.kind == 0x83)
+                .ok_or(Error::BadMagic)?;
+            volume.read_at(disk, 1024, &mut sb)?;
+            if u16le(&sb, 0x38) != 0xef53 {
+                return Err(Error::BadMagic);
+            }
         }
         let compat = u32le(&sb, 0x5c);
         let incompat = u32le(&sb, 0x60);
@@ -201,7 +294,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
         let inodes_per_group = u32le(&sb, 0x28);
         let blocks_per_group = u32le(&sb, 0x20);
         if blocks == 0
-            || blocks > disk.size_bytes() / 4096
+            || blocks > volume.bytes / 4096
             || inodes == 0
             || inodes_per_group == 0
             || inodes_per_group > 32768
@@ -218,7 +311,8 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
         }
         if verbose {
             crate::println!(
-                "[ext4] offset=0 block_size=4096 inode_size=256 descriptor_size={} blocks={}",
+                "[ext4] offset={} block_size=4096 inode_size=256 descriptor_size={} blocks={}",
+                volume.offset,
                 descriptor_size,
                 blocks
             );
@@ -253,6 +347,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
             });
         Ok(Self {
             disk,
+            volume,
             blocks,
             space_usage,
             inodes,
@@ -275,7 +370,21 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
         {
             return Err(Error::CorruptMetadata);
         }
-        self.disk.read_at(offset, output)
+        self.volume.read_at(self.disk, offset, output)
+    }
+
+    #[allow(dead_code)] // The disk suite's optional mounted filesystem.
+    pub(crate) fn other_partition(&mut self, index: usize) -> Result<Option<Partition>, Error> {
+        let owned = Partition {
+            bytes: self.blocks * 4096,
+            ..self.volume
+        };
+        Ok(Partition::read(self.disk, index)?.filter(|entry| !entry.overlaps(owned)))
+    }
+
+    #[allow(dead_code)] // The disk suite's optional mounted filesystem.
+    pub(crate) fn storage(&mut self) -> &mut R {
+        self.disk
     }
 
     fn inode_seed(&self, inode: &Inode) -> u32 {

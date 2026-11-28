@@ -5,8 +5,12 @@ use core::{cell::RefCell, time::Duration};
 #[path = "vfs/dir_index.rs"]
 mod dir_index;
 use dir_index::DirIndex;
+#[path = "vfs/fat.rs"]
+mod fat;
 #[path = "vfs/memory.rs"]
 pub(crate) mod memory;
+#[path = "vfs/mount.rs"]
+mod mount;
 #[path = "vfs/pipe.rs"]
 mod pipe;
 #[path = "vfs/procfs.rs"]
@@ -31,6 +35,8 @@ const ENOENT: isize = -2;
 const EIO: isize = -5;
 const EBADF: isize = -9;
 const EFAULT: isize = -14;
+const EBUSY: isize = -16;
+const ENODEV: isize = -19;
 const EEXIST: isize = -17;
 const ENOTDIR: isize = -20;
 const EISDIR: isize = -21;
@@ -128,6 +134,7 @@ pub(crate) struct FileState {
     ram: Ram,
     vm_memory: Option<fn() -> memory::MemoryPages>,
     rtc: Option<rtc::Rtc>,
+    mount: RefCell<fat::Mount>,
     pipes: Pipes,
     proc: procfs::Processes,
     directory_index: RefCell<DirIndex>,
@@ -143,6 +150,7 @@ impl FileState {
             ram: Ram::new(pool),
             vm_memory: None,
             rtc: None,
+            mount: RefCell::new(fat::Mount::EMPTY),
             pipes: Pipes::new(),
             proc: procfs::Processes::EMPTY,
             directory_index: RefCell::new(DirIndex::new()),
@@ -166,7 +174,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < rtc::RTC0
+        fs.inode_limit() < fat::FIRST
     }
 
     pub(crate) fn start_case(&mut self, cwd: u32, workspace: Option<&'static str>) {
@@ -184,6 +192,7 @@ impl FileState {
             self.ram.reset();
         }
         self.workspace = workspace;
+        self.mount.get_mut().clear();
         self.pipes.reset();
         self.proc.reset();
         self.processes.fill(ProcessFiles::EMPTY);
@@ -273,11 +282,7 @@ impl FileState {
         }
         let size = file.size as usize;
         let image = &mut output[..size];
-        let n = if file.inode >= FIRST_INODE {
-            self.ram.read(file.inode, 0, image)?
-        } else {
-            fs.read_file_at(file.inode, 0, image).map_err(errno)?
-        };
+        let n = self.read_node(fs, file.inode, 0, image)?;
         (n == size).then_some(n).ok_or(EIO)
     }
 
@@ -296,7 +301,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 34..=36 | 38 | 43 | 44 | 46 | 48 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
+        matches!(id, 17 | 23..=25 | 34..=36 | 38..=40 | 43 | 44 | 46 | 48 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
             || (id == 29 && cfg!(any(target_arch = "loongarch64", test)))
     }
 
@@ -371,12 +376,14 @@ impl FileState {
             35 => self.unlink::<U, R>(fs, a, b, c),
             36 => self.symlink_at::<U, R>(fs, a, b, c),
             38 | 276 => self.rename::<U, R>(fs, a, b, c, d, if id == 38 { 0 } else { e }),
+            39 => self.unmount::<U, R>(fs, a, b),
+            40 => self.mount::<U, R>(fs, a, b, c, d, e),
             43 => self
                 .metadata_at::<U, R>(fs, AT_FDCWD as usize, a, 0)
-                .and_then(|node| statfs::write::<U, R>(fs, node.inode, b)),
+                .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
             44 => self
                 .fd_metadata(fs, a)
-                .and_then(|node| statfs::write::<U, R>(fs, node.inode, b)),
+                .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
             46 => self.truncate(a, b as i64),
             48 => self.access_at::<U, R>(fs, a, b, c as u32),
             49 => self.chdir::<U, R>(fs, a),
@@ -437,7 +444,7 @@ impl FileState {
             return Err(-13); // EACCES
         }
         let meta = self.metadata(fs, inode)?;
-        if !meta.is_file() || procfs::is_proc(inode) {
+        if !meta.is_file() || procfs::is_proc(inode) || fat::contains(inode) {
             return Err(-19);
         }
         if offset as u64 >= meta.size {
@@ -686,7 +693,9 @@ impl FileState {
     }
 
     fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
-        if matches!(inode, rtc::DEV | rtc::RTC0) {
+        if fat::contains(inode) {
+            self.mount.borrow().metadata(inode)
+        } else if matches!(inode, rtc::DEV | rtc::RTC0) {
             Ok(rtc::metadata(inode))
         } else if procfs::is_proc(inode) {
             self.proc.metadata(inode)
@@ -698,6 +707,31 @@ impl FileState {
     }
 
     fn lookup<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        parent: u32,
+        name: &[u8],
+    ) -> Result<Metadata> {
+        if fat::contains(parent) {
+            return match name {
+                b"." => self.metadata(fs, parent),
+                b".." => {
+                    let parent = self.mounted_parent(fs, parent)?;
+                    self.metadata(fs, parent)
+                }
+                _ => self.mount.borrow_mut().lookup(fs.storage(), parent, name),
+            };
+        }
+        let node = self.lookup_underlying(fs, parent, name)?;
+        let mount = self.mount.borrow();
+        if !matches!(name, b"." | b"..") && node.inode == mount.covered {
+            mount.metadata(fat::FIRST)
+        } else {
+            Ok(node)
+        }
+    }
+
+    fn lookup_underlying<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
         parent: u32,
@@ -848,7 +882,8 @@ impl FileState {
             return Err(ENAMETOOLONG);
         }
         // Creation, unlink and rename all enter through this parent lookup.
-        if procfs::is_proc(parent.inode) || parent.inode == rtc::DEV {
+        if procfs::is_proc(parent.inode) || parent.inode == rtc::DEV || fat::contains(parent.inode)
+        {
             return Err(EROFS);
         }
         Ok((parent.inode, name.as_bytes()))
@@ -937,6 +972,9 @@ impl FileState {
         let meta = self.lookup(fs, parent, name)?;
         if meta.is_directory() != directory {
             return Err(if directory { ENOTDIR } else { EISDIR });
+        }
+        if meta.inode == fat::FIRST {
+            return Err(EBUSY);
         }
         if meta.inode < FIRST_INODE {
             return Err(EROFS);
@@ -1064,9 +1102,22 @@ impl FileState {
         let mut cursor = result.len() - 1;
         let mut directory = self.processes[self.active].cwd;
         while directory != ext4::ROOT {
-            if directory >= FIRST_INODE || procfs::is_proc(directory) || directory == rtc::DEV {
+            if directory == fat::FIRST {
+                directory = self.mount.borrow().covered;
+                continue;
+            }
+            if directory >= FIRST_INODE
+                || procfs::is_proc(directory)
+                || directory == rtc::DEV
+                || fat::contains(directory)
+            {
                 let mut pid_name = [0; 10];
-                let (name, parent) = if directory == rtc::DEV {
+                let mut fat_name = [0; 255];
+                let (name, parent) = if fat::contains(directory) {
+                    let mount = self.mount.borrow();
+                    let length = mount.name(directory, &mut fat_name)?;
+                    (&fat_name[..length], mount.parent(directory)?)
+                } else if directory == rtc::DEV {
                     (b"dev".as_slice(), ext4::ROOT)
                 } else if procfs::is_proc(directory) {
                     self.proc.dir_name(directory, &mut pid_name)?
@@ -1229,13 +1280,7 @@ impl FileState {
                     }
                     return Ok(count);
                 }
-                let count = if procfs::is_proc(inode) {
-                    self.proc.read(inode, position, bytes, || self.memory())?
-                } else if inode >= FIRST_INODE {
-                    self.ram.read(inode, position, bytes)?
-                } else {
-                    fs.read_file_at(inode, position, bytes).map_err(errno)?
-                };
+                let count = self.read_node(fs, inode, position, bytes)?;
                 U::store(ptr, &bytes[..count])?;
                 count
             }
@@ -1244,6 +1289,26 @@ impl FileState {
             self.files[slot].as_mut().expect("open description").offset = position + count as u64;
         }
         Ok(count)
+    }
+
+    fn read_node<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        if fat::contains(inode) {
+            self.mount
+                .borrow()
+                .read(fs.storage(), inode, offset, output)
+        } else if procfs::is_proc(inode) {
+            self.proc.read(inode, offset, output, || self.memory())
+        } else if inode >= FIRST_INODE {
+            self.ram.read(inode, offset, output)
+        } else {
+            fs.read_file_at(inode, offset, output).map_err(errno)
+        }
     }
 
     fn vector<U: User, R: ReadAt>(
@@ -1368,7 +1433,13 @@ impl FileState {
         const MOUNT_COOKIE: u64 = RAM_COOKIE - 2;
         const DEVICE_COOKIE: u64 = RAM_COOKIE - 1;
         let device_entry = self.rtc.and_then(|rtc| rtc.entry(inode));
-        if procfs::is_proc(inode) {
+        if fat::contains(inode) {
+            let parent = self.mounted_parent(fs, inode)?;
+            next =
+                self.mount
+                    .borrow_mut()
+                    .directory(fs.storage(), inode, next, parent, &mut emit)?;
+        } else if procfs::is_proc(inode) {
             next = self
                 .proc
                 .entries(inode, next, self.vm_memory.is_some(), &mut emit);
@@ -1412,7 +1483,7 @@ impl FileState {
         {
             next = RAM_COOKIE;
         }
-        if !procfs::is_proc(inode) && next >= RAM_COOKIE {
+        if !procfs::is_proc(inode) && !fat::contains(inode) && next >= RAM_COOKIE {
             for (index, child, kind, name) in self.ram.children(inode, (next - RAM_COOKIE) as usize)
             {
                 let cookie = RAM_COOKIE + index as u64 + 1;
@@ -1504,7 +1575,10 @@ impl FileState {
         // read-only, matching open and parent_and_name.
         if mode & W_OK != 0
             && node.inode < FIRST_INODE
-            && (!node.is_directory() || procfs::is_proc(node.inode) || node.inode == rtc::DEV)
+            && (!node.is_directory()
+                || procfs::is_proc(node.inode)
+                || node.inode == rtc::DEV
+                || fat::contains(node.inode))
         {
             return Err(EROFS);
         }
