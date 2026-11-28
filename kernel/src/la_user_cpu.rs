@@ -58,7 +58,7 @@ pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
     let process = ProcessIdentity { pid, parent_pid: 0 };
     match try_run(elf, path, &[], process) {
         Ok(Stop::Exit(code)) => code,
-        Ok(Stop::Fault) => panic!("LoongArch disk user fault"),
+        Ok(Stop::Fault) => -2,
         Err(reason) => panic!("LoongArch user ELF: {reason}"),
     }
 }
@@ -232,11 +232,15 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping) {
 #[cfg(not(feature = "la-suite"))]
 fn run_single(space: &AddressSpace<'_>, mut context: Context, process: ProcessIdentity) -> Stop {
     let mut getpid_from_plv = None;
+    let quantum = crate::la::constant_clock::frequency().map(|hz| (hz / 100).max(4) as usize);
     let stop = loop {
         // SAFETY: this hart exclusively owns the context and address space,
         // and the platform was initialized before dispatching disk programs.
-        let event = unsafe { trap::resume(space, &mut context) };
+        let event = unsafe { trap::resume_for(space, &mut context, quantum) };
         assert_eq!(event.plv, 3, "trap did not come from PLV3");
+        if event.is_timer() {
+            continue;
+        }
         if event.code != 11 {
             crate::println!(
                 "\n[la-firstcase] user fault ecode={} pc={:#x} badv={:#x}",

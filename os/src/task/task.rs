@@ -234,6 +234,8 @@ impl TaskControlBlock {
 pub enum TaskStatus {
     /// Awaiting a timer deadline.
     Sleeping,
+    /// Awaiting an event on a scheduler wait queue.
+    Blocked,
     Ready,
     Running,
     #[cfg(feature = "disk-suite")]

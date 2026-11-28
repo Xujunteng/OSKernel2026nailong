@@ -1,6 +1,9 @@
 //! Single-hart one-shot timer adapted from team A's #18 (cd5a56b).
 use core::arch::asm;
 
+#[cfg(any(feature = "la-platform", feature = "net-platform"))]
+pub use super::constant_clock::{frequency, ticks};
+
 pub(super) const IRQ: usize = 1 << 11;
 const MAX_TICKS: usize = (1 << 48) - 4;
 

@@ -13,6 +13,7 @@ bench = false
 
 [features]
 la-platform = []
+net-platform = ["dep:smoltcp"]
 la-disk = []
 boot-panic = []
 boot-hang = []
@@ -20,6 +21,9 @@ boot-fault = []
 la-firstcase = []
 la-two-cases = ["la-firstcase"]
 la-suite = ["la-firstcase"]
+
+[dependencies]
+smoltcp = { version = "=0.12.0", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"], optional = true }
 
 [profile.dev]
 panic = "abort"

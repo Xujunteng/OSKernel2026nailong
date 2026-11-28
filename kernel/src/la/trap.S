@@ -160,3 +160,20 @@ __la_probe_start:
     li.w    $a7, 82
     syscall 0
 __la_probe_end:
+
+    .balign 4
+    .globl __la_spinner_start
+    .globl __la_spinner_end
+    .globl __la_memory_store
+    .globl __la_memory_load
+__la_spinner_start:
+    st.d   $tp, $sp, -8
+    addi.d $a0, $a0, 1
+    b      __la_spinner_start
+__la_memory_store:
+    st.d   $a0, $sp, -16
+    break  0
+__la_memory_load:
+    ld.d   $a0, $sp, -16
+    break  0
+__la_spinner_end:

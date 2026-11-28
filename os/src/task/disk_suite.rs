@@ -66,7 +66,6 @@ pub(crate) fn run() -> ! {
     println!("[rv-suite] supervisor pid={}", RUN.exclusive_access().pid.0);
     trap::init();
     trap::enable_timer_interrupt();
-    timer::set_next_trigger();
     crate::loader::list_apps();
     sbi::shutdown(suite::run(run_case))
 }

@@ -86,6 +86,18 @@ smoke-la: build-la
 smoke-la-platform:
 	$(MAKE) build-la FEATURES=la-platform LA_TARGET_DIR="$(TARGET_DIR)/la-platform" LA_KERNEL=build/kernels/la-platform.elf
 	KERNEL_LA="$(CURDIR)/build/kernels/la-platform.elf" python3 scripts/la_platform.py --timeout $(TIMEOUT) $(if $(LA_IMAGE),--image "$(LA_IMAGE)")
+
+.PHONY: build-net smoke-net smoke-net-peer
+build-net:
+	$(MAKE) build FEATURES=net-platform RV_TARGET_DIR="$(TARGET_DIR)/rv-net" RV_KERNEL=build/kernels/rv-net.elf
+	$(MAKE) build-la FEATURES=net-platform LA_TARGET_DIR="$(TARGET_DIR)/la-net" LA_KERNEL=build/kernels/la-net.elf
+
+smoke-net: build-net
+	KERNEL=build/kernels/rv-net.elf python3 scripts/net_platform.py --arch riscv64 --timeout $(TIMEOUT)
+	KERNEL_LA=build/kernels/la-net.elf python3 scripts/net_platform.py --arch loongarch64 --timeout $(TIMEOUT)
+
+smoke-net-peer: build-net
+	KERNEL=build/kernels/rv-net.elf KERNEL_LA=build/kernels/la-net.elf python3 scripts/net_peer.py --timeout $(TIMEOUT)
 smoke-ch5-tests:
 	$(MAKE) smoke CH5_INIT_APP=usertests SMOKE_PROFILE=ch5-usertests \
 		RV_TARGET_DIR="$(TARGET_DIR)/ch5-usertests" RV_KERNEL=build/kernels/ch5-usertests.elf \

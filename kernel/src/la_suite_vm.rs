@@ -148,7 +148,7 @@ impl Pages {
         for va in range.step_by(PAGE) {
             let slot = &mut self.0[(va - BASE) / PAGE];
             if !matches!(slot, Backing::Empty) {
-                space.unmap_user(va);
+                let _ = space.unmap_user(va);
                 slot.release(refs, files);
             }
         }
@@ -195,7 +195,7 @@ impl Pages {
     fn detach(&self, space: &mut AddressSpace<'_>) {
         for (index, page) in self.0.iter().enumerate() {
             if !matches!(page, Backing::Empty) {
-                space.unmap_user(BASE + index * PAGE);
+                let _ = space.unmap_user(BASE + index * PAGE);
             }
         }
     }

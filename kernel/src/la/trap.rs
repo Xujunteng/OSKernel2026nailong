@@ -64,7 +64,6 @@ pub struct Trap {
     pub pending: usize,
 }
 
-#[cfg(feature = "la-suite")]
 impl Trap {
     pub fn is_timer(&self) -> bool {
         self.code == 0 && self.pending & super::timer::IRQ != 0
@@ -83,7 +82,7 @@ unsafe extern "C" {
 /// Entry and SP must satisfy the loaded program's ABI. With a timer quantum,
 /// PLV3 IRQ entry is enabled and a pending timer interrupt returns to the caller.
 /// The saved PC in that case is the interrupted instruction.
-#[cfg(any(not(feature = "la-suite"), feature = "la-platform"))]
+#[cfg(all(feature = "la-platform", not(feature = "la-firstcase")))]
 pub unsafe fn resume(space: &AddressSpace<'_>, context: &mut Context) -> Trap {
     unsafe { resume_for(space, context, None) }
 }

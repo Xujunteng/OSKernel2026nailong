@@ -64,6 +64,14 @@ mod linux_times;
 mod loader;
 mod logging;
 pub mod mm;
+#[cfg(feature = "net-platform")]
+mod net;
+#[cfg(feature = "net-platform")]
+#[path = "../../common/net_wire.rs"]
+mod net_wire;
+#[cfg(feature = "net-platform")]
+#[path = "../../common/net_wire_probe.rs"]
+mod net_wire_probe;
 mod sbi;
 #[cfg(feature = "disk-firstcase")]
 mod sha256;
@@ -73,7 +81,7 @@ mod suite;
 pub mod sync;
 pub mod syscall;
 pub mod task;
-mod timer;
+pub mod timer;
 pub mod trap;
 
 use core::arch::global_asm;
@@ -133,6 +141,11 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
     info!("[kernel] Hello, world!");
     mm::init();
     mm::remap_test();
+    #[cfg(feature = "net-platform")]
+    {
+        net_wire_probe::boot_probe();
+        net::probe();
+    }
     #[cfg(feature = "disk-readonly")]
     {
         if let Err(error) = disk::init() {
@@ -196,7 +209,6 @@ fn run_default() -> ! {
     trap::init();
     //trap::enable_interrupt();
     trap::enable_timer_interrupt();
-    timer::set_next_trigger();
     loader::list_apps();
     task::run_tasks()
 }

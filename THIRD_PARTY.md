@@ -29,6 +29,8 @@
 
 os/Cargo.lock与user/Cargo.lock固定22个第三方包版本和registry checksum；vendor/为cargo vendor原样副本，保留各包Cargo.toml、.cargo-checksum.json和许可证。没有修改或重新宣称其代码作者；.gitattributes仅把vendor标为第三方，仍可查看全部源码。首次解析锁文件后，实际构建使用--locked --offline，不需要crates.io缓存。包清单与许可证见docs/dependencies.md。
 
+2026-11-27 的可选 `net-platform` 启用 [smoltcp v0.12.0](https://github.com/smoltcp-rs/smoltcp/tree/v0.12.0)（0BSD）的以太网、IPv4、TCP、UDP。双架构锁文件固定同一版本。新增离线包为 smoltcp 0.12.0、byteorder 1.5.0（Unlicense/MIT）、cfg-if 1.0.5、hash32 0.3.1、heapless 0.8.0、stable_deref_trait 1.2.1（以上四项 MIT/Apache-2.0）和 managed 0.8.0（0BSD）。vendor 保留原始包源码、许可证和校验值，评测恢复清单从同一份 vendor 生成。双架构 VirtIO 网卡、队列与帧适配为团队 GPL-3.0-only 代码，寄存器及队列按 [OASIS VirtIO 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 实现。
+
 ## 早期LA启动探路
 
 kernel/仅为LoongArch单核启动、UART/GED、早期致命异常与关机，尚非完整ch5移植。共用启动组织曾衍生自[rCore ch1@85fe952](https://github.com/rcore-os/rCore-Tutorial-v3/tree/85fe952a04c4b671fef1beb2f470591ae7ea5123)，GPL；平台硬件ABI依据QEMU8.2.2/LoongArch原始规范自写，未复制完整获奖内核。旧RV ch1的entry/SBI/linker已从当前默认工程删除。

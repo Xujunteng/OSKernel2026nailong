@@ -27,6 +27,7 @@ mod processor;
 mod switch;
 #[allow(clippy::module_inception)]
 mod task;
+mod wait;
 
 use crate::loader::get_app_data_by_name;
 #[cfg(not(any(feature = "disk-two-cases", feature = "disk-suite")))]
@@ -45,6 +46,7 @@ pub use processor::{
     Processor, current_task, current_trap_cx, current_user_token, run_tasks, schedule,
     take_current_task,
 };
+pub use wait::WaitQueue;
 /// Suspend the current 'Running' task and run the next task in task list.
 pub fn suspend_current_and_run_next() {
     // There must be an application running.

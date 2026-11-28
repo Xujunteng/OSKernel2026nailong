@@ -77,17 +77,22 @@ pub fn trap_handler() -> ! {
             // jump to next instruction anyway
             let mut cx = current_trap_cx();
             cx.sepc += 4;
+            let id = cx.x[17];
             // get system call return value
             #[cfg(not(feature = "disk-suite"))]
-            let result = syscall(cx.x[17], [cx.x[10], cx.x[11], cx.x[12]]);
+            let result = syscall(id, [cx.x[10], cx.x[11], cx.x[12]]);
             #[cfg(feature = "disk-suite")]
             let result = crate::syscall::linux_syscall(
-                cx.x[17],
+                id,
                 [cx.x[10], cx.x[11], cx.x[12], cx.x[13], cx.x[14], cx.x[15]],
             );
             // cx is changed during sys_exec, so we have to call it again
             cx = current_trap_cx();
             cx.x[10] = result as usize;
+            #[cfg(all(feature = "timer-platform", not(feature = "disk-suite")))]
+            if id == crate::syscall::SYSCALL_FORK {
+                crate::timer::after_fork(result);
+            }
         }
         Trap::Exception(Exception::StoreFault)
         | Trap::Exception(Exception::StorePageFault)
@@ -140,6 +145,11 @@ pub fn trap_handler() -> ! {
 /// set the reg a0 = trap_cx_ptr, reg a1 = phy addr of usr page table,
 /// finally, jump to new addr of __restore asm function
 pub fn trap_return() -> ! {
+    #[cfg(all(feature = "timer-platform", not(feature = "disk-suite")))]
+    {
+        crate::timer::verify_sleep_once();
+        crate::timer::on_return();
+    }
     set_user_trap_entry();
     let trap_cx_ptr = TRAP_CONTEXT;
     let user_satp = current_user_token();

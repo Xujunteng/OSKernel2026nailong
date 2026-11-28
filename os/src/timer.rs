@@ -3,7 +3,6 @@
 //! RISC-V timer-related functionality
 
 use crate::device_tree::clock_freq;
-use crate::sbi::set_timer;
 use riscv::register::time;
 
 const TICKS_PER_SEC: usize = 100;
@@ -38,7 +37,72 @@ pub(crate) fn realtime_ns() -> u64 {
         (u64::from(high) << 32) | u64::from(low)
     }
 }
-/// set the next timer interrupt
-pub fn set_next_trigger() {
-    set_timer(slice_deadline());
+#[cfg(all(feature = "timer-platform", not(feature = "disk-suite")))]
+pub(super) fn verify_sleep_once() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static VERIFIED: AtomicBool = AtomicBool::new(false);
+    if VERIFIED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let start = get_time();
+    let frequency = frequency();
+    let deadline = start + (frequency / 500).max(1);
+    crate::task::sleep_until(deadline);
+    let woke = get_time();
+    assert!(woke >= deadline);
+    println!(
+        "[rv-timer] slept_ticks={} frequency={}",
+        woke - start,
+        frequency
+    );
 }
+
+#[cfg(all(feature = "timer-platform", not(feature = "disk-suite")))]
+mod wait_probe {
+    use crate::task::{WaitQueue, current_task};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    lazy_static::lazy_static! {
+        static ref QUEUE: WaitQueue = WaitQueue::new();
+    }
+    static CHILD: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn after_fork(result: isize) {
+        if result <= 0 || current_task().unwrap().getpid() != 1 {
+            return;
+        }
+        let child = result as usize;
+        if CHILD
+            .compare_exchange(0, child, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            QUEUE.park_if(|| CHILD.load(Ordering::Relaxed) == child);
+            assert_eq!(CHILD.load(Ordering::Relaxed), usize::MAX);
+            println!("[rv-wait] parent=1 child={} resumed=1", child);
+            if option_env!("CH5_INIT_APP") == Some("rv_timer_busy") {
+                let frequency = super::frequency();
+                let requested = frequency / 500;
+                let start = super::get_time();
+                crate::task::sleep_until(start + requested);
+                println!(
+                    "[rv-short-sleep] elapsed={} requested={} frequency={}",
+                    super::get_time() - start,
+                    requested,
+                    frequency
+                );
+            }
+        }
+    }
+
+    pub(crate) fn on_return() {
+        let child = CHILD.load(Ordering::Relaxed);
+        if child != 0 && child != usize::MAX && current_task().unwrap().getpid() == child {
+            CHILD.store(usize::MAX, Ordering::Relaxed);
+            assert!(QUEUE.wake_one());
+            assert!(!QUEUE.wake_one());
+        }
+    }
+}
+
+#[cfg(all(feature = "timer-platform", not(feature = "disk-suite")))]
+pub(crate) use wait_probe::{after_fork, on_return};

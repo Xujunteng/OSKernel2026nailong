@@ -1,15 +1,20 @@
 //! LoongArch platform handoff and self-check; disk and process policy live elsewhere.
 // The disk probe uses the device mappings and refill entry, with no user context.
-#[cfg(any(feature = "la-disk", feature = "la-firstcase"))]
 pub mod constant_clock;
 #[cfg_attr(
     not(any(feature = "la-platform", feature = "la-firstcase")),
     allow(dead_code)
 )]
 pub mod mm;
+#[cfg(feature = "net-platform")]
+pub mod net;
 pub mod pci;
 #[cfg(feature = "la-suite")]
 pub mod rtc;
+#[cfg_attr(
+    not(any(feature = "la-platform", feature = "la-firstcase")),
+    allow(dead_code)
+)]
 pub mod timer;
 #[cfg_attr(
     not(any(feature = "la-platform", feature = "la-firstcase")),

@@ -55,6 +55,7 @@ pub struct AddressSpace<'a> {
 pub enum MapError {
     Address,
     AlreadyMapped,
+    NotMapped,
     OutOfTables,
 }
 
@@ -151,20 +152,47 @@ impl<'a> AddressSpace<'a> {
         Ok(())
     }
 
-    /// Remove a leaf while the hart is stopped. The next PLV3 entry flushes
-    /// the TLB. Empty directories remain reserved for this bounded address space.
-    #[cfg(feature = "la-suite")]
-    pub fn unmap_user(&mut self, va: usize) {
-        debug_assert!(va < USER_END && va.is_multiple_of(PAGE_SIZE));
+    fn user_leaf(&mut self, va: usize) -> Result<&mut u64, MapError> {
+        if va == 0 || va >= USER_END || va & PAGE_MASK != 0 {
+            return Err(MapError::Address);
+        }
         let mut table = 0;
         for shift in [30, 21] {
-            let entry = self.tables[table].0[(va >> shift) & (ENTRIES - 1)] as usize;
+            let index = (va >> shift) & (ENTRIES - 1);
+            let entry = self.tables[table].0[index] as usize;
             if entry == 0 {
-                return;
+                return Err(MapError::NotMapped);
             }
             table = (entry - self.physical) / PAGE_SIZE;
         }
-        self.tables[table].0[(va >> 12) & (ENTRIES - 1)] = 0;
+        let entry = &mut self.tables[table].0[(va >> 12) & (ENTRIES - 1)];
+        if *entry == 0 {
+            return Err(MapError::NotMapped);
+        }
+        Ok(entry)
+    }
+
+    /// Change permissions while the address space is inactive; PLV3 resume
+    /// flushes the TLB before using the tables again.
+    #[allow(dead_code)] // Also used by future B address-space callers.
+    pub fn protect_user(
+        &mut self,
+        va: usize,
+        writable: bool,
+        executable: bool,
+    ) -> Result<(), MapError> {
+        let entry = self.user_leaf(va)?;
+        *entry = (*entry & !(PTE_DIRTY | PTE_NX))
+            | if writable { PTE_DIRTY } else { 0 }
+            | if executable { 0 } else { PTE_NX };
+        Ok(())
+    }
+
+    /// Remove an inactive mapping. The owner still owns the backing page.
+    #[allow(dead_code)] // Used by the suite VM and the platform probe.
+    pub fn unmap_user(&mut self, va: usize) -> Result<(), MapError> {
+        *self.user_leaf(va)? = 0;
+        Ok(())
     }
 }
 
