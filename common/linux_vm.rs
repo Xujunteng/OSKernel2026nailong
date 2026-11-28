@@ -7,7 +7,14 @@ use core::ops::Range;
 
 pub const PAGE: usize = 4096;
 const HEAP_PAGES: usize = 256;
-pub const ARENA_PAGES: usize = 512;
+// RISC-V backs mappings with frames from the general allocator. LoongArch
+// has a fixed 2 MiB arena shared between brk and mmap.
+const MMAP_PAGES: usize = if cfg!(target_arch = "riscv64") {
+    16 * 1024 * 1024 / PAGE
+} else {
+    256
+};
+pub const ARENA_PAGES: usize = HEAP_PAGES + MMAP_PAGES;
 const PAGES: usize = ARENA_PAGES;
 const OCCUPIED: u8 = 0x80;
 const SHARED: u8 = 0x40;
@@ -101,7 +108,7 @@ impl VmLayout {
     }
 
     /// Select a free range for a hint, or replace exactly the selected mmap
-    /// pages on MAP_FIXED. The lower half of the arena is reserved for brk.
+    /// pages on MAP_FIXED. The first HEAP_PAGES pages are reserved for brk.
     pub fn mmap(
         &mut self,
         args: [usize; 6],
@@ -271,6 +278,38 @@ mod tests {
             }),
             BASE
         );
+    }
+
+    #[test]
+    fn mmap_window_ends_at_the_arena_limit_and_can_be_reused() {
+        let mut vm = VmLayout::new(BASE);
+        let start = BASE + HEAP_PAGES * PAGE;
+        let end = BASE + ARENA_PAGES * PAGE;
+        let length = end - start;
+        let heap_end = vm.brk(start, |_, _| Ok(()));
+        assert_eq!(heap_end, start);
+        assert_eq!(
+            vm.mmap(args(0, length + 1, MAP_PRIVATE), |_, _, _| panic!()),
+            ENOMEM
+        );
+        assert_eq!(
+            vm.mmap(args(0, length, MAP_PRIVATE), |range, _, _| {
+                assert_eq!(range, start..end);
+                Ok(())
+            }),
+            start as isize
+        );
+        assert_eq!(
+            vm.mmap(args(0, PAGE, MAP_PRIVATE), |_, _, _| panic!()),
+            ENOMEM
+        );
+        assert_eq!(vm.munmap(end - PAGE, PAGE, |_| {}), 0);
+        assert_eq!(
+            vm.mmap(args(0, PAGE, MAP_PRIVATE), |_, _, _| Ok(())),
+            (end - PAGE) as isize
+        );
+        assert_eq!(vm.page_prot(start - PAGE), Some(RW));
+        assert_eq!(vm.page_prot(end), None);
     }
 
     #[test]

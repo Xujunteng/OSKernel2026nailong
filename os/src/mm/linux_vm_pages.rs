@@ -235,8 +235,11 @@ impl GuestVm {
     pub(super) fn above_stack(top: usize) -> Result<Self, &'static str> {
         // All ELF segments lie below the already rounded stack top. Keep one
         // more guard page before starting the dynamic arena.
-        let base = (top + PAGE).max(0x40_0000);
-        if base + ARENA_PAGES * PAGE > SIGNAL_RETURN_ADDR {
+        let base = top
+            .checked_add(PAGE)
+            .ok_or("Linux stack exceeds Sv39 user space")?
+            .max(0x40_0000);
+        if base > SIGNAL_RETURN_ADDR - ARENA_PAGES * PAGE {
             return Err("Linux VM arena exceeds Sv39 user space");
         }
         Ok(Self {
