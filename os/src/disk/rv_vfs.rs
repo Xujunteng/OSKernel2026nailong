@@ -35,7 +35,9 @@ fn with_files<T>(
     let mut fs = ext4::Ext4::open_quiet(disk.as_mut().ok_or(-5isize)?).map_err(|_| -5isize)?;
     let mut files = FILES.exclusive_access();
     let task = crate::task::current_task().expect("running disk process");
-    files.select_process(task.getpid())?;
+    // All supported CLONE_THREAD tasks also share CLONE_FILES and CLONE_FS:
+    // new descriptors, close and chdir operate on the same process slot.
+    files.select_process(task.tgid())?;
     op(&mut files, &mut fs)
 }
 

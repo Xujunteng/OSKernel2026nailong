@@ -198,6 +198,10 @@ impl GuestVm {
         })
     }
 
+    pub(super) fn page_is_shared(&self, addr: usize) -> bool {
+        self.layout.page_shared(addr)
+    }
+
     pub(super) fn private_pages(&self) -> usize {
         self.pages
             .0

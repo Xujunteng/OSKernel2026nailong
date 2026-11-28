@@ -57,7 +57,14 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
     }
     match id {
         101 => crate::task::disk_suite::nanosleep(args[0]),
-        SYSCALL_EXIT | 94 => sys_exit((args[0] & 0xff) as i32),
+        SYSCALL_EXIT => sys_exit((args[0] & 0xff) as i32),
+        94 => crate::task::disk_suite::exit_group((args[0] & 0xff) as i32),
+        96 => {
+            let task = crate::task::current_task().unwrap();
+            task.inner_exclusive_access().clear_child_tid = args[0];
+            task.getpid() as isize
+        }
+        98 => crate::task::disk_suite::futex::syscall(args),
         SYSCALL_YIELD => sys_yield(),
         135 => crate::task::disk_suite::child_signal::sigprocmask(args),
         137 => crate::task::disk_suite::child_signal::sigtimedwait(args),
@@ -85,7 +92,8 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
                 .ok_or(-14)
             },
         ),
-        SYSCALL_GETPID => sys_getpid(),
+        SYSCALL_GETPID => crate::task::current_task().unwrap().tgid() as isize,
+        178 => sys_getpid(),
         173 => crate::task::disk_suite::parent_pid(),
         214 | 215 | 222 | 226 => crate::task::current_task()
             .expect("suite task")
@@ -100,8 +108,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
             Err(errno) => errno,
         },
         SYSCALL_WAITPID => {
-            if crate::task::current_task()
-                .expect("suite task")
+            if crate::task::disk_suite::current_leader()
                 .inner_exclusive_access()
                 .children
                 .is_empty()

@@ -45,6 +45,122 @@ pub struct MemorySet {
     guest_vm: Option<Box<GuestVm>>,
 }
 
+/// A schedulable task's reference to its address space. A Linux thread shares
+/// the page tables and owns one supervisor-only trap page within them.
+pub struct TaskAddressSpace {
+    memory: Option<Arc<UPSafeCell<MemorySet>>>,
+    #[cfg(feature = "disk-suite")]
+    trap_address: usize,
+}
+
+impl TaskAddressSpace {
+    pub(crate) fn new(memory: MemorySet) -> Self {
+        Self {
+            // SAFETY: one hart is active and no borrow spans a context switch.
+            memory: Some(Arc::new(unsafe { UPSafeCell::new(memory) })),
+            #[cfg(feature = "disk-suite")]
+            trap_address: TRAP_CONTEXT,
+        }
+    }
+
+    fn live(&self) -> &Arc<UPSafeCell<MemorySet>> {
+        self.memory.as_ref().expect("task address space is live")
+    }
+
+    pub(crate) fn token(&self) -> usize {
+        self.live().exclusive_access().token()
+    }
+
+    pub(crate) fn fork(&self) -> Self {
+        Self::new(MemorySet::from_existed_user(
+            &self.live().exclusive_access(),
+        ))
+    }
+
+    pub(crate) fn trap_address(&self) -> usize {
+        #[cfg(feature = "disk-suite")]
+        {
+            self.trap_address
+        }
+        #[cfg(not(feature = "disk-suite"))]
+        {
+            TRAP_CONTEXT
+        }
+    }
+
+    pub(crate) fn trap_ppn(&self) -> PhysPageNum {
+        self.live()
+            .exclusive_access()
+            .translate(VirtAddr::from(self.trap_address()).floor())
+            .expect("mapped trap context")
+            .ppn()
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn can_clone_eagerly(&self) -> bool {
+        self.live().exclusive_access().can_clone_eagerly()
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn share_for_thread(&self, tid: usize) -> Result<Self, isize> {
+        // One trap frame and one kernel stack, plus up to two intermediate
+        // Sv39 tables for the trap page and four for a stack crossing a boundary.
+        if super::frame_allocator::free_frames()
+            < 1 + crate::config::KERNEL_STACK_SIZE / PAGE_SIZE + 6
+        {
+            return Err(-12);
+        }
+        let trap_address = tid
+            .checked_mul(PAGE_SIZE)
+            .and_then(|offset| TRAP_CONTEXT.checked_sub(offset))
+            .ok_or(-12isize)?;
+        let mut memory = self.live().exclusive_access();
+        memory.insert_framed_area(
+            trap_address.into(),
+            (trap_address + PAGE_SIZE).into(),
+            MapPermission::R | MapPermission::W,
+        );
+        Ok(Self {
+            memory: Some(Arc::clone(self.live())),
+            trap_address,
+        })
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn linux_vm_syscall(&self, id: usize, args: [usize; 6]) -> isize {
+        self.live().exclusive_access().linux_vm_syscall(id, args)
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn page_is_shared(&self, addr: usize) -> bool {
+        self.live()
+            .exclusive_access()
+            .guest_vm
+            .as_deref()
+            .is_some_and(|vm| vm.page_is_shared(addr))
+    }
+
+    pub(crate) fn recycle_data_pages(&mut self) {
+        if let Some(memory) = self.memory.take() {
+            #[cfg(feature = "disk-suite")]
+            if self.trap_address != TRAP_CONTEXT {
+                memory
+                    .exclusive_access()
+                    .remove_area_with_start_vpn(VirtAddr::from(self.trap_address).floor());
+            }
+            if Arc::strong_count(&memory) == 1 {
+                memory.exclusive_access().recycle_data_pages();
+            }
+        }
+    }
+}
+
+impl Drop for TaskAddressSpace {
+    fn drop(&mut self) {
+        self.recycle_data_pages();
+    }
+}
+
 impl MemorySet {
     /// The single-hart suite forks eagerly with interrupts masked. A child needs
     /// the parent's data and page tables plus a fresh kernel stack. Three extra
@@ -428,6 +544,14 @@ impl MemorySet {
         memory_set.map_trampoline();
         // copy data sections/trap_context/user_stack
         for area in user_space.areas.iter() {
+            // A process fork copies the caller's registers into its fixed trap
+            // page. No sibling thread or its private trap page survives the fork.
+            #[cfg(feature = "disk-suite")]
+            if !area.map_perm.contains(MapPermission::U)
+                && area.vpn_range.get_start() != VirtAddr::from(TRAP_CONTEXT).floor()
+            {
+                continue;
+            }
             let new_area = MapArea::from_another(area);
             memory_set.push(new_area, None);
             // copy data from another space

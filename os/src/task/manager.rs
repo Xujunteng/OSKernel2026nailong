@@ -98,3 +98,35 @@ pub(super) fn discard_case_tasks() {
     manager.ready_queue.clear();
     manager.sleeping.clear();
 }
+
+/// Wake only parked waiters on this address space and word.
+#[cfg(feature = "disk-suite")]
+pub(super) fn wake_futex(key: (usize, usize), maximum: usize) -> usize {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    let mut count = 0;
+    let mut i = 0;
+    while i < manager.sleeping.len() && count < maximum {
+        if manager.sleeping[i].1.inner_exclusive_access().task_status
+            != TaskStatus::WaitingForFutex(key)
+        {
+            i += 1;
+            continue;
+        }
+        let (_, waiter) = manager.sleeping.remove(i).unwrap();
+        let mut inner = waiter.inner_exclusive_access();
+        inner.task_status = TaskStatus::Ready;
+        inner.futex_woken = true;
+        drop(inner);
+        manager.add(waiter);
+        count += 1;
+    }
+    count
+}
+
+/// A terminated thread must never be dispatched by an old timer or ready entry.
+#[cfg(feature = "disk-suite")]
+pub(super) fn remove_group(tgid: usize) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    manager.ready_queue.retain(|p| p.tgid() != tgid);
+    manager.sleeping.retain(|(_, p)| p.tgid() != tgid);
+}

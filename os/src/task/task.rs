@@ -3,8 +3,7 @@
 //!Implementation of [`TaskControlBlock`]
 use super::TaskContext;
 use super::{KernelStack, PidHandle, pid_alloc};
-use crate::config::TRAP_CONTEXT;
-use crate::mm::{KERNEL_SPACE, MemorySet, PhysPageNum, VirtAddr};
+use crate::mm::{KERNEL_SPACE, MemorySet, PhysPageNum, TaskAddressSpace};
 use crate::sync::UPSafeCell;
 use crate::trap::{TrapContext, trap_handler};
 use alloc::sync::{Arc, Weak};
@@ -13,7 +12,9 @@ use core::cell::RefMut;
 
 pub struct TaskControlBlock {
     // immutable
-    pub pid: PidHandle,
+    pub pid: Arc<PidHandle>,
+    #[cfg(feature = "disk-suite")]
+    tgid: Arc<PidHandle>,
     pub kernel_stack: KernelStack,
     // mutable
     inner: UPSafeCell<TaskControlBlockInner>,
@@ -25,7 +26,7 @@ pub struct TaskControlBlockInner {
     pub base_size: usize,
     pub task_cx: TaskContext,
     pub task_status: TaskStatus,
-    pub memory_set: MemorySet,
+    pub memory_set: TaskAddressSpace,
     pub parent: Option<Weak<TaskControlBlock>>,
     pub children: Vec<Arc<TaskControlBlock>>,
     pub exit_code: i32,
@@ -36,6 +37,8 @@ pub struct TaskControlBlockInner {
     pub cpu_interval_start: u64,
     #[cfg(feature = "disk-suite")]
     pub clear_child_tid: usize,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) futex_woken: bool,
     #[cfg(feature = "disk-suite")]
     pub(crate) child_signals: super::disk_suite::child_signal::ChildSignals,
 }
@@ -102,16 +105,16 @@ impl TaskControlBlock {
     }
 
     fn from_address_space(memory_set: MemorySet, user_sp: usize, entry_point: usize) -> Self {
-        let trap_cx_ppn = memory_set
-            .translate(VirtAddr::from(TRAP_CONTEXT).into())
-            .unwrap()
-            .ppn();
+        let memory_set = TaskAddressSpace::new(memory_set);
+        let trap_cx_ppn = memory_set.trap_ppn();
         // alloc a pid and a kernel stack in kernel space
-        let pid_handle = pid_alloc();
+        let pid_handle = Arc::new(pid_alloc());
         let kernel_stack = KernelStack::new(&pid_handle);
         let kernel_stack_top = kernel_stack.get_top();
         // push a task context which goes to trap_return to the top of kernel stack
         let task_control_block = Self {
+            #[cfg(feature = "disk-suite")]
+            tgid: Arc::clone(&pid_handle),
             pid: pid_handle,
             kernel_stack,
             inner: unsafe {
@@ -130,6 +133,8 @@ impl TaskControlBlock {
                     cpu_interval_start: 0,
                     #[cfg(feature = "disk-suite")]
                     clear_child_tid: 0,
+                    #[cfg(feature = "disk-suite")]
+                    futex_woken: false,
                     #[cfg(feature = "disk-suite")]
                     child_signals: Default::default(),
                 })
@@ -155,10 +160,8 @@ impl TaskControlBlock {
     /// Install a fully prepared image into this task; its PID, parent, children
     /// and kernel stack remain owned by the same control block.
     pub(super) fn replace_image(&self, memory_set: MemorySet, user_sp: usize, entry_point: usize) {
-        let trap_cx_ppn = memory_set
-            .translate(VirtAddr::from(TRAP_CONTEXT).into())
-            .unwrap()
-            .ppn();
+        let memory_set = TaskAddressSpace::new(memory_set);
+        let trap_cx_ppn = memory_set.trap_ppn();
 
         // **** access inner exclusively
         let mut inner = self.inner_exclusive_access();
@@ -184,29 +187,60 @@ impl TaskControlBlock {
         // **** release inner automatically
     }
     pub fn fork(self: &Arc<Self>) -> Arc<Self> {
-        // ---- access parent PCB exclusively
-        let mut parent_inner = self.inner_exclusive_access();
-        // copy user space(include trap context)
-        let memory_set = MemorySet::from_existed_user(&parent_inner.memory_set);
-        let trap_cx_ppn = memory_set
-            .translate(VirtAddr::from(TRAP_CONTEXT).into())
-            .unwrap()
-            .ppn();
-        // alloc a pid and a kernel stack in kernel space
-        let pid_handle = pid_alloc();
-        let kernel_stack = KernelStack::new(&pid_handle);
-        let kernel_stack_top = kernel_stack.get_top();
-        let task_control_block = Arc::new(TaskControlBlock {
-            pid: pid_handle,
+        let mut parent = self.inner_exclusive_access();
+        let child = self.child_task(
+            &parent,
+            Arc::new(pid_alloc()),
+            parent.memory_set.fork(),
+            false,
+        );
+        parent.children.push(Arc::clone(&child));
+        child
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn tgid(&self) -> usize {
+        self.tgid.0
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn clone_thread(self: &Arc<Self>) -> Result<Arc<Self>, isize> {
+        let parent = self.inner_exclusive_access();
+        let pid = Arc::new(pid_alloc());
+        let space = parent.memory_set.share_for_thread(pid.0)?;
+        Ok(self.child_task(&parent, pid, space, true))
+    }
+
+    fn child_task(
+        self: &Arc<Self>,
+        parent: &TaskControlBlockInner,
+        pid: Arc<PidHandle>,
+        memory_set: TaskAddressSpace,
+        thread: bool,
+    ) -> Arc<Self> {
+        let trap_cx_ppn = memory_set.trap_ppn();
+        let kernel_stack = KernelStack::new(&pid);
+        let top = kernel_stack.get_top();
+        // fork by a worker copies its own registers, even though the new
+        // process resumes through the normal, fixed TRAP_CONTEXT address.
+        *trap_cx_ppn.get_mut::<TrapContext>() = TrapContext {
+            kernel_sp: top,
+            ..*parent.get_trap_cx()
+        };
+        Arc::new(Self {
+            #[cfg(feature = "disk-suite")]
+            tgid: Arc::clone(if thread { &self.tgid } else { &pid }),
+            pid,
             kernel_stack,
+            // SAFETY: tasks and their registers are accessed on a single hart.
             inner: unsafe {
                 UPSafeCell::new(TaskControlBlockInner {
                     trap_cx_ppn,
-                    base_size: parent_inner.base_size,
-                    task_cx: TaskContext::goto_trap_return(kernel_stack_top),
+                    base_size: parent.base_size,
+                    task_cx: TaskContext::goto_trap_return(top),
                     task_status: TaskStatus::Ready,
                     memory_set,
-                    parent: Some(Arc::downgrade(self)),
+                    parent: (!thread).then(|| Arc::downgrade(self)),
                     children: Vec::new(),
                     exit_code: 0,
                     #[cfg(feature = "disk-suite")]
@@ -216,21 +250,14 @@ impl TaskControlBlock {
                     #[cfg(feature = "disk-suite")]
                     clear_child_tid: 0,
                     #[cfg(feature = "disk-suite")]
-                    child_signals: parent_inner.child_signals.fork(),
+                    futex_woken: false,
+                    #[cfg(feature = "disk-suite")]
+                    child_signals: parent.child_signals.fork(),
                 })
             },
-        });
-        // add child
-        parent_inner.children.push(task_control_block.clone());
-        // modify kernel_sp in trap_cx
-        // **** access children PCB exclusively
-        let trap_cx = task_control_block.inner_exclusive_access().get_trap_cx();
-        trap_cx.kernel_sp = kernel_stack_top;
-        // return
-        task_control_block
-        // ---- release parent PCB automatically
-        // **** release children PCB automatically
+        })
     }
+
     pub fn getpid(&self) -> usize {
         self.pid.0
     }
@@ -246,5 +273,9 @@ pub enum TaskStatus {
     WaitingForChild,
     #[cfg(feature = "disk-suite")]
     WaitingForSignal(u64),
+    #[cfg(feature = "disk-suite")]
+    WaitingForFutex((usize, usize)),
+    #[cfg(feature = "disk-suite")]
+    ExitedThread,
     Zombie,
 }

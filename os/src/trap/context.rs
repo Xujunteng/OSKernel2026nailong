@@ -3,6 +3,7 @@
 //! Implementation of [`TrapContext`]
 use riscv::register::sstatus::{self, SPP, Sstatus};
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 ///trap context structure containing sstatus, sepc and registers
 pub struct TrapContext {

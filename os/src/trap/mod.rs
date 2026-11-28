@@ -15,13 +15,13 @@
 //! to [`syscall()`].
 mod context;
 
-use crate::config::{TRAMPOLINE, TRAP_CONTEXT};
+use crate::config::TRAMPOLINE;
 #[cfg(not(feature = "disk-suite"))]
 use crate::syscall::syscall;
 #[cfg(not(feature = "disk-suite"))]
 use crate::task::exit_current_and_run_next;
 use crate::task::wake_sleepers;
-use crate::task::{current_trap_cx, current_user_token, suspend_current_and_run_next};
+use crate::task::{current_task, current_trap_cx, suspend_current_and_run_next};
 use core::arch::{asm, global_asm};
 use riscv::interrupt::{Exception, Interrupt, Trap};
 use riscv::register::{mtvec::TrapMode, scause, sie, stval, stvec};
@@ -141,18 +141,20 @@ pub fn trap_handler() -> ! {
 /// finally, jump to new addr of __restore asm function
 pub fn trap_return() -> ! {
     set_user_trap_entry();
-    let trap_cx_ptr = TRAP_CONTEXT;
-    let user_satp = current_user_token();
+    let (trap_cx_ptr, user_satp) = {
+        let task = current_task().expect("return to a user task");
+        let inner = task.inner_exclusive_access();
+        #[cfg(feature = "disk-suite")]
+        let mut inner = inner;
+        #[cfg(feature = "disk-suite")]
+        inner.charge_kernel_until(crate::timer::get_time() as u64);
+        (inner.memory_set.trap_address(), inner.get_user_token())
+    };
     unsafe extern "C" {
         unsafe fn __alltraps();
         unsafe fn __restore();
     }
     let restore_va = linker_symbol_addr!(__restore) - linker_symbol_addr!(__alltraps) + TRAMPOLINE;
-    #[cfg(feature = "disk-suite")]
-    crate::task::current_task()
-        .expect("return to a disk task")
-        .inner_exclusive_access()
-        .charge_kernel_until(crate::timer::get_time() as u64);
     unsafe {
         asm!(
             "fence.i",
