@@ -53,6 +53,7 @@ const O_CLOEXEC: usize = 0o2000000;
 const O_LARGEFILE: usize = 0o100000;
 const MAX_FDS: usize = 128;
 const MAX_FILE_TABLES: usize = 16;
+pub(crate) const PROC_PID_MAX: usize = 1 << 22; // Linux PID_MAX_LIMIT on 64-bit targets.
 // reset() prepares standard I/O before the first case PID is known.
 const UNBOUND_PID: usize = usize::MAX;
 const MAX_PATH: usize = 4096;
@@ -122,6 +123,7 @@ pub(crate) struct FileState {
     files: [Option<OpenFile>; MAX_FDS],
     ram: Ram,
     pipes: Pipes,
+    proc: procfs::Processes,
     directory_index: RefCell<DirIndex>,
 }
 
@@ -134,12 +136,13 @@ impl FileState {
             files: [None; MAX_FDS],
             ram: Ram::new(pool),
             pipes: Pipes::new(),
+            proc: procfs::Processes::EMPTY,
             directory_index: RefCell::new(DirIndex::new()),
         }
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < procfs::ROOT
+        fs.inode_limit() < procfs::FIRST
     }
 
     pub(crate) fn start_case(&mut self, cwd: u32, workspace: Option<&'static str>) {
@@ -158,6 +161,7 @@ impl FileState {
         }
         self.workspace = workspace;
         self.pipes.reset();
+        self.proc.reset();
         self.processes.fill(ProcessFiles::EMPTY);
         self.active = 0;
         self.processes[0].pid = UNBOUND_PID;
@@ -596,8 +600,8 @@ impl FileState {
     }
 
     fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
-        if let Some(node) = procfs::metadata(inode) {
-            Ok(node)
+        if procfs::is_proc(inode) {
+            self.proc.metadata(inode)
         } else if inode >= FIRST_INODE {
             self.ram.metadata(inode)
         } else {
@@ -621,13 +625,8 @@ impl FileState {
         if parent == ext4::ROOT && name == b"proc" {
             return self.metadata(fs, procfs::ROOT);
         }
-        if parent == procfs::ROOT {
-            let inode = match name {
-                b".." => ext4::ROOT,
-                b"mounts" => procfs::MOUNTS,
-                _ => return Err(ENOENT),
-            };
-            return self.metadata(fs, inode);
+        if procfs::is_proc(parent) {
+            return self.metadata(fs, self.proc.lookup(parent, name)?);
         }
         if name == b".." && parent >= FIRST_INODE {
             return self.metadata(fs, self.ram.parent(parent)?);
@@ -748,7 +747,7 @@ impl FileState {
             return Err(ENAMETOOLONG);
         }
         // Creation, unlink and rename all enter through this parent lookup.
-        if parent.inode == procfs::ROOT {
+        if procfs::is_proc(parent.inode) {
             return Err(EROFS);
         }
         Ok((parent.inode, name.as_bytes()))
@@ -932,9 +931,10 @@ impl FileState {
         let mut cursor = result.len() - 1;
         let mut directory = self.processes[self.active].cwd;
         while directory != ext4::ROOT {
-            if directory >= FIRST_INODE || directory == procfs::ROOT {
-                let (name, parent) = if directory == procfs::ROOT {
-                    (b"proc".as_slice(), ext4::ROOT)
+            if directory >= FIRST_INODE || procfs::is_proc(directory) {
+                let mut pid_name = [0; 10];
+                let (name, parent) = if procfs::is_proc(directory) {
+                    self.proc.dir_name(directory, &mut pid_name)?
                 } else {
                     (
                         self.ram.linked_name(directory)?,
@@ -1089,8 +1089,8 @@ impl FileState {
                     }
                     return Ok(count);
                 }
-                let count = if inode == procfs::MOUNTS {
-                    procfs::read_mounts(position, bytes)
+                let count = if procfs::is_proc(inode) {
+                    self.proc.read(inode, position, bytes)?
                 } else if inode >= FIRST_INODE {
                     self.ram.read(inode, position, bytes)?
                 } else {
@@ -1227,16 +1227,8 @@ impl FileState {
         // Disk entries precede the root's mount point and then RAM entries.
         // The mount-point cookie is beyond the maximum EXT4 directory size.
         const MOUNT_COOKIE: u64 = RAM_COOKIE - 1;
-        if inode == procfs::ROOT {
-            for (index, &(child, kind, name)) in
-                procfs::ENTRIES.iter().enumerate().skip(next as usize)
-            {
-                let cookie = index as u64 + 1;
-                if !emit(child, kind, name, cookie) {
-                    break;
-                }
-                next = cookie;
-            }
+        if procfs::is_proc(inode) {
+            next = self.proc.entries(inode, next, &mut emit);
         } else if inode >= FIRST_INODE {
             if next == 0 && emit(inode, 4, b".", 1) {
                 next = 1;
@@ -1266,7 +1258,7 @@ impl FileState {
         {
             next = RAM_COOKIE;
         }
-        if inode != procfs::ROOT && next >= RAM_COOKIE {
+        if !procfs::is_proc(inode) && next >= RAM_COOKIE {
             for (index, child, kind, name) in self.ram.children(inode, (next - RAM_COOKIE) as usize)
             {
                 let cookie = RAM_COOKIE + index as u64 + 1;

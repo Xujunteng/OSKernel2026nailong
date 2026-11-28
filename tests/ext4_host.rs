@@ -900,3 +900,67 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
     entries(root as usize, &[(b"proc", 4)]);
     entries(dir as usize, &[(b".", 4), (b"..", 4), (b"mounts", 8)]);
 }
+
+#[test]
+fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot() {
+    use vfs::User;
+    const CWD: usize = (-100isize) as usize;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(ext4::ROOT);
+    files.proc_exec(
+        0,
+        "/musl/busybox",
+        [b"/musl/busybox".as_slice(), b"sh", b"a script.sh"],
+    );
+    files.proc_task(0, 11, 1, b'S', 34, 9);
+    files.proc_fork(0, 1);
+    files.proc_task(1, 17, 11, b'R', 0, 53);
+    HostUser::store(0, b"/proc/17/stat\0").unwrap();
+    HostUser::store(40, b"/proc/17/cmdline\0").unwrap();
+    HostUser::store(80, b"/proc/11/cmdline\0").unwrap();
+    let mut syscall =
+        |files: &mut vfs::FileState, id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    let stat = syscall(&mut files, 56, [CWD, 0, 0, 0, 0, 0]) as usize;
+    let args = syscall(&mut files, 56, [CWD, 40, 0, 0, 0, 0]) as usize;
+    let parent = syscall(&mut files, 56, [CWD, 80, 0, 0, 0, 0]) as usize;
+    let inherited = b"/musl/busybox\0sh\0a script.sh\0";
+    assert_eq!(syscall(&mut files, 63, [args, 256, 5, 0, 0, 0]), 5);
+    assert_eq!(
+        syscall(&mut files, 63, [args, 261, 128, 0, 0, 0]),
+        (inherited.len() - 5) as isize
+    );
+    USER.with_borrow(|user| assert_eq!(&user[256..256 + inherited.len()], inherited));
+
+    // Exec replaces the child's command, preserving its PID and its parent's argv.
+    files.proc_exec(1, "./busybox", [b"./busybox".as_slice(), b"ps"]);
+    let new_args = b"./busybox\0ps\0";
+    assert_eq!(
+        syscall(&mut files, 67, [args, 256, 128, 0, 0, 0]),
+        new_args.len() as isize
+    );
+    USER.with_borrow(|user| assert_eq!(&user[256..256 + new_args.len()], new_args));
+    assert_eq!(
+        syscall(&mut files, 63, [parent, 256, 128, 0, 0, 0]),
+        inherited.len() as isize
+    );
+    USER.with_borrow(|user| assert_eq!(&user[256..256 + inherited.len()], inherited));
+
+    files.proc_task(1, 17, 11, b'Z', 19, 53);
+    let n = syscall(&mut files, 63, [stat, 128, 800, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|user| {
+        let stat = std::str::from_utf8(&user[128..128 + n as usize]).unwrap();
+        let fields: Vec<_> = stat.split_ascii_whitespace().collect();
+        assert_eq!(&fields[..4], &["17", "(busybox)", "Z", "11"]);
+        assert_eq!((fields[13], fields[21]), ("19", "53"));
+    });
+    assert_eq!(syscall(&mut files, 67, [args, 256, 128, 0, 0, 0]), 0);
+
+    files.proc_task(1, 0, 0, 0, 0, 0);
+    files.proc_exec(1, "/new", [b"replacement".as_slice()]);
+    files.proc_task(1, 123, 11, b'R', 0, 75);
+    assert_eq!(syscall(&mut files, 56, [CWD, 40, 0, 0, 0, 0]), -2);
+    assert!(syscall(&mut files, 67, [args, 256, 128, 0, 0, 0]) <= 0);
+}

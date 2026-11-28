@@ -38,6 +38,8 @@ struct Task {
     context: Context,
     mapping: ImageMapping,
     state: State,
+    started_at: u64,
+    user_time: u64,
 }
 
 // Only one active hart can copy old userspace arguments at a time. Keep the
@@ -53,6 +55,8 @@ impl Task {
         context: Context::new(0, 0),
         mapping: ImageMapping::EMPTY,
         state: State::Free,
+        started_at: 0,
+        user_time: 0,
     };
 
     fn complete_syscall(&mut self, value: isize) {
@@ -62,6 +66,7 @@ impl Task {
 
     fn exec(
         &mut self,
+        slot: usize,
         args: [usize; 6],
         space: &mut AddressSpace<'_>,
         fs: &mut SuiteFiles<'_, '_>,
@@ -91,6 +96,10 @@ impl Task {
             self.mapping = user.mapping;
             activate_image(space, self.mapping);
             fs.descriptors.close_on_exec();
+            // The Linux initial-stack builder supplies one empty argv[0] for
+            // an empty vector. Publish the same bytes the new image received.
+            let argv: &[&[u8]] = if argv.is_empty() { &[b""] } else { argv };
+            fs.descriptors.proc_exec(slot, path, argv.iter().copied());
             self.context = Context::new(user.entry, user.sp);
             Ok(())
         })
@@ -110,8 +119,36 @@ impl Tasks {
             context,
             mapping,
             state: State::Ready,
+            started_at: constant_clock::ticks(),
+            user_time: 0,
         };
         Self { slots, active: 0 }
+    }
+
+    /// The single hart has stopped user execution, so every VFS operation
+    /// sees one coherent task table, including adopted children and zombies.
+    fn publish_tasks(&self, files: &mut crate::vfs::FileState, hz: u64) {
+        // Linux /proc/PID/stat reports time in USER_HZ (100 on LoongArch).
+        let clock_ticks = |value: u64| (u128::from(value) * 100 / u128::from(hz)) as u64;
+        for (slot, task) in self.slots.iter().enumerate() {
+            let state = match task.state {
+                State::Free => {
+                    files.proc_task(slot, 0, 0, 0, 0, 0);
+                    continue;
+                }
+                State::Ready => b'R',
+                State::Waiting | State::Sleeping(_) => b'S',
+                State::Zombie(_) => b'Z',
+            };
+            files.proc_task(
+                slot,
+                task.id.pid,
+                task.id.parent_pid,
+                state,
+                clock_ticks(task.user_time),
+                clock_ticks(task.started_at),
+            );
+        }
     }
 
     fn save(&self, slot: usize) {
@@ -214,7 +251,7 @@ impl Tasks {
             .position(|task| task.state == State::Free)
             .ok_or(-11isize)?;
         let pid = *next_pid;
-        if pid > i32::MAX as usize {
+        if pid > crate::vfs::PROC_PID_MAX {
             return Err(-11);
         }
         let parent = self.slots[self.active].id.pid;
@@ -226,6 +263,9 @@ impl Tasks {
         *next_pid += 1;
         self.save(child);
         let mut task = self.slots[self.active];
+        fs.proc_fork(self.active, child);
+        task.started_at = constant_clock::ticks();
+        task.user_time = 0;
         task.id = ProcessIdentity {
             pid,
             parent_pid: parent,
@@ -353,9 +393,16 @@ pub(super) fn run(
             continue;
         }
         let interval = Some((deadline - now) as usize);
-        let task = &mut tasks.slots[tasks.active];
+        let active = tasks.active;
+        let task = &mut tasks.slots[active];
+        let entered_at = constant_clock::ticks();
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
         let event = unsafe { trap::resume_for(space, &mut task.context, interval) };
+        // Accumulate the dispatch interval, excluding syscall work, blocked
+        // waits, and execution in other slots. execve preserves this counter.
+        task.user_time = task
+            .user_time
+            .saturating_add(constant_clock::ticks() - entered_at);
         assert_eq!(event.plv, 3);
         let id = task.context.regs[11];
         let args: [usize; 6] = task.context.regs[4..10].try_into().unwrap();
@@ -425,7 +472,7 @@ pub(super) fn run(
                     }
                 },
                 221 => {
-                    if let Err(error) = task.exec(args, space, fs) {
+                    if let Err(error) = task.exec(active, args, space, fs) {
                         task.complete_syscall(error);
                     }
                     // Success resumes at the new ELF entry, never at syscall+4.
@@ -444,6 +491,7 @@ pub(super) fn run(
                 124 => task.complete_syscall(0), // sched_yield
                 _ => {
                     let value = if crate::vfs::FileState::handles(id) {
+                        tasks.publish_tasks(fs.descriptors, hz);
                         fs.descriptors.syscall::<UserMemory, _>(fs.disk, id, args)
                     } else {
                         let outcome = la_user_dispatch(&task.context, &event, task.id, &mut None);
@@ -453,7 +501,7 @@ pub(super) fn run(
                     if value == -38 {
                         missing.record(id);
                     }
-                    task.complete_syscall(value);
+                    tasks.slots[active].complete_syscall(value);
                     continue;
                 }
             }

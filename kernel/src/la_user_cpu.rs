@@ -95,6 +95,9 @@ impl SuiteSupervisor {
         args: &[&str],
         filesystem: &mut SuiteFiles<'_, '_>,
     ) -> Result<Stop, &'static str> {
+        if self.next_child > crate::vfs::PROC_PID_MAX {
+            return Err("LoongArch suite PID limit reached");
+        }
         let process = ProcessIdentity {
             pid: self.next_child,
             parent_pid: self.pid,
@@ -163,21 +166,27 @@ fn try_run(
     activate_image(&mut space, user.mapping);
     let context = Context::new(user.entry, user.sp);
     #[cfg(feature = "la-suite")]
-    crate::println!(
-        "[c-suite] launch pid={} parent={} path={}",
-        pid,
-        process.parent_pid,
-        path
-    );
-    #[cfg(feature = "la-suite")]
-    let stop = suite_process::run(
-        &mut space,
-        context,
-        user.mapping,
-        process,
-        next_pid,
-        filesystem,
-    );
+    let stop = {
+        crate::println!(
+            "[c-suite] launch pid={} parent={} path={}",
+            pid,
+            process.parent_pid,
+            path
+        );
+        filesystem.descriptors.proc_exec(
+            0,
+            path,
+            core::iter::once(path.as_bytes()).chain(args.iter().map(|arg| arg.as_bytes())),
+        );
+        suite_process::run(
+            &mut space,
+            context,
+            user.mapping,
+            process,
+            next_pid,
+            filesystem,
+        )
+    };
     #[cfg(not(feature = "la-suite"))]
     let stop = run_single(&space, context, process);
     ACTIVE_PID.store(0, Ordering::Release);
