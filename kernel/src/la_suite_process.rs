@@ -5,19 +5,20 @@
 //! an instruction barrier. No user task can address another task's backing.
 use super::*;
 use crate::la::{constant_clock, timer};
+use crate::la_user_elf::{IMAGE_BYTES, ImageMapping};
 use crate::vfs::User;
 
 pub(super) const LIMIT: usize = 8;
 const SIGCHLD: usize = 17;
 const PGID: i32 = 1; // Suite descendants inherit the supervisor's process group.
 struct Backing {
-    image: [u8; USER_REGION_BYTES],
+    image: [u8; IMAGE_BYTES],
     stack: [u8; USER_REGION_BYTES],
 }
 
 static mut SAVED: [Backing; LIMIT] = [const {
     Backing {
-        image: [0; USER_REGION_BYTES],
+        image: [0; IMAGE_BYTES],
         stack: [0; USER_REGION_BYTES],
     }
 }; LIMIT];
@@ -35,6 +36,7 @@ enum State {
 struct Task {
     id: ProcessIdentity,
     context: Context,
+    mapping: ImageMapping,
     state: State,
 }
 
@@ -49,6 +51,7 @@ impl Task {
             parent_pid: 0,
         },
         context: Context::new(0, 0),
+        mapping: ImageMapping::EMPTY,
         state: State::Free,
     };
 
@@ -85,6 +88,8 @@ impl Task {
             // Commit to the new image only after the path, ELF and initial
             // stack are valid. The current slot and parent/child IDs survive.
             suite_vm::exit(space, fs.descriptors);
+            self.mapping = user.mapping;
+            activate_image(space, self.mapping);
             fs.descriptors.close_on_exec();
             self.context = Context::new(user.entry, user.sp);
             Ok(())
@@ -98,21 +103,24 @@ struct Tasks {
 }
 
 impl Tasks {
-    fn new(id: ProcessIdentity, context: Context) -> Self {
+    fn new(id: ProcessIdentity, context: Context, mapping: ImageMapping) -> Self {
         let mut slots = [Task::EMPTY; LIMIT];
         slots[0] = Task {
             id,
             context,
+            mapping,
             state: State::Ready,
         };
         Self { slots, active: 0 }
     }
 
     fn save(&self, slot: usize) {
+        let bytes = self.slots[self.active].mapping.used_bytes();
         // SAFETY: all users are stopped; SAVED is disjoint from PLV3 mappings,
         // and only this synchronous suite loop can access these static arrays.
         unsafe {
-            (*addr_of_mut!(SAVED[slot].image)).copy_from_slice(&*addr_of!(IMAGE.0));
+            (&mut *addr_of_mut!(SAVED[slot].image))[..bytes]
+                .copy_from_slice(&(&*addr_of!(IMAGE.0))[..bytes]);
             (*addr_of_mut!(SAVED[slot].stack)).copy_from_slice(&*addr_of!(STACK.0));
         }
     }
@@ -130,13 +138,17 @@ impl Tasks {
             ) {
                 self.save(self.active);
             }
+            let mapping = self.slots[slot].mapping;
+            let bytes = mapping.used_bytes();
             // SAFETY: the destination task previously saved its pages or
             // received a full private snapshot at fork, and PLV3 is stopped.
             unsafe {
-                (*addr_of_mut!(IMAGE.0)).copy_from_slice(&*addr_of!(SAVED[slot].image));
+                (&mut *addr_of_mut!(IMAGE.0))[..bytes]
+                    .copy_from_slice(&(&*addr_of!(SAVED[slot].image))[..bytes]);
                 (*addr_of_mut!(STACK.0)).copy_from_slice(&*addr_of!(SAVED[slot].stack));
             }
             self.active = slot;
+            activate_image(space, mapping);
             suite_vm::select(slot, space);
         }
         let pid = self.slots[slot].id.pid;
@@ -307,6 +319,7 @@ impl Tasks {
 pub(super) fn run(
     space: &mut AddressSpace<'_>,
     context: Context,
+    mapping: ImageMapping,
     root: ProcessIdentity,
     next_pid: &mut usize,
     fs: &mut SuiteFiles<'_, '_>,
@@ -320,7 +333,7 @@ pub(super) fn run(
     };
     let budget = (u128::from(hz) * fs.user_timeout_ms as u128).div_ceil(1000);
     let case_limit = constant_clock::ticks().saturating_add(budget.min(u64::MAX.into()) as u64);
-    let mut tasks = Tasks::new(root, context);
+    let mut tasks = Tasks::new(root, context, mapping);
     let mut root_stop = None;
     let mut missing = crate::suite::MissingSyscalls::default();
     let mut forked = 0;

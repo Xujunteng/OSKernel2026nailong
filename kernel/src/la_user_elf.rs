@@ -1,4 +1,4 @@
-//! Load one of the audited LoongArch disk programs into private user pages.
+//! Load a LoongArch disk executable into private user pages.
 //! Reuses the ch5 disk ELF validator and Linux argc/argv/auxiliary-vector builder.
 //! The platform backs an image region and a separate, non-executable stack.
 
@@ -15,14 +15,103 @@ pub const IMAGE_BASE: usize = 0x10000;
 pub const STACK_BASE: usize = 0x20000;
 const _: () = assert!(IMAGE_BASE + USER_REGION_BYTES <= STACK_BASE);
 
+// The suite has one bounded image store per process. Static executable segments
+// are packed in RAM independently of their linked VAs and their virtual holes.
+#[cfg(feature = "la-suite")]
+pub const IMAGE_BYTES: usize = 2 << 20;
+#[cfg(not(feature = "la-suite"))]
+pub const IMAGE_BYTES: usize = USER_REGION_BYTES;
+pub const VM_BASE: usize = 0x0040_0000;
+pub const VM_BYTES: usize = 2 << 20;
+pub const MAX_IMAGE_SEGMENTS: usize = linux_elf::MAX_LOAD;
+const PAGE: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoadRange {
+    // Page-aligned virtual interval, backing offset and ELF PF_R/PF_W/PF_X.
+    pub start: usize,
+    pub end: usize,
+    pub offset: usize,
+    pub flags: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct ImageMapping {
+    ranges: [LoadRange; MAX_IMAGE_SEGMENTS],
+    count: usize,
+    used: usize,
+}
+
+impl ImageMapping {
+    pub const EMPTY: Self = Self {
+        ranges: [LoadRange {
+            start: 0,
+            end: 0,
+            offset: 0,
+            flags: 0,
+        }; MAX_IMAGE_SEGMENTS],
+        count: 0,
+        used: 0,
+    };
+
+    pub fn segments(&self) -> &[LoadRange] {
+        &self.ranges[..self.count]
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used
+    }
+
+    fn from_elf(layout: &linux_elf::Image, bias: usize) -> Result<Self, &'static str> {
+        if layout.phdr == 0 {
+            return Err("LoongArch ELF program headers are not mapped");
+        }
+        let mut mapping = Self::EMPTY;
+        for load in &layout.segments[..layout.count] {
+            let va = bias + load.vaddr;
+            let start = va & !(PAGE - 1);
+            let mut end = (va + load.memsz).next_multiple_of(PAGE);
+            if layout.self_contained_pie {
+                // The small BASIC PIEs used the full image window, including
+                // scratch space beyond p_memsz. Retain that mapping for them.
+                if layout.count != 1
+                    || load.vaddr != 0
+                    || load.flags != 7
+                    || load.memsz > USER_REGION_BYTES
+                {
+                    return Err("unsupported LoongArch first-case segment layout");
+                }
+                end = start + USER_REGION_BYTES;
+            }
+            if (start < STACK_BASE + USER_REGION_BYTES && end > STACK_BASE)
+                || (start < VM_BASE + VM_BYTES && end > VM_BASE)
+            {
+                return Err("ELF load overlaps reserved LoongArch userspace");
+            }
+            let length = end - start;
+            if length > IMAGE_BYTES - mapping.used {
+                return Err("LoongArch ELF exceeds image backing");
+            }
+            mapping.ranges[mapping.count] = LoadRange {
+                start,
+                end,
+                offset: mapping.used,
+                flags: load.flags,
+            };
+            mapping.count += 1;
+            mapping.used += length;
+        }
+        Ok(mapping)
+    }
+}
+
 pub struct UserStart {
     pub entry: usize,
     pub sp: usize,
+    pub mapping: ImageMapping,
 }
 
-/// Populate the private RAM that the platform will map at IMAGE_BASE and STACK_BASE.
-/// Validation precedes any writes. This mode deliberately accepts the single RWE
-/// PT_LOAD layout of the audited self-contained PIE, with no dynamic linker work.
+/// Validate the ELF, its mappings and the Linux stack before replacing user RAM.
 pub fn prepare(
     elf: &[u8],
     path: &str,
@@ -91,29 +180,34 @@ fn prepare_image(
     frame: impl FnOnce(&linux_elf::Image) -> Result<linux_elf::InitialStack, &'static str>,
     put_strings: impl FnOnce(&linux_elf::InitialStack, &mut [u8]),
 ) -> Result<UserStart, &'static str> {
-    if image.len() != USER_REGION_BYTES || stack.len() != USER_REGION_BYTES {
+    if image.len() != IMAGE_BYTES || stack.len() != USER_REGION_BYTES {
         return Err("wrong size for LoongArch user memory");
     }
-    let mut layout = linux_elf::parse_for(elf, linux_elf::ElfAbi::LoongArch64, IMAGE_BASE)?;
-    if !layout.self_contained_pie || layout.count != 1 || layout.phdr == 0 {
-        return Err(
-            "expected a self-contained PIE with one load segment and mapped program headers",
-        );
-    }
-    let load = layout.segments[0];
-    if load.vaddr != 0 || load.flags != 7 || load.memsz > image.len() {
-        return Err("unsupported LoongArch first-case segment layout");
-    }
-
-    // parse_for bounds entry and phdr to file-backed PT_LOAD data. These
-    // addresses in AT_ENTRY and AT_PHDR must include our nonzero load bias.
-    layout.entry += IMAGE_BASE;
-    layout.phdr += IMAGE_BASE;
+    // ET_EXEC was already linked at its final VAs. Only the audited ET_DYN
+    // profile needs a bias, including when validating segment alignment.
+    let bias = if elf.get(16..18) == Some(&3u16.to_le_bytes()) {
+        IMAGE_BASE
+    } else {
+        0
+    };
+    let mut layout = linux_elf::parse_for(elf, linux_elf::ElfAbi::LoongArch64, bias)?;
+    let mapping = ImageMapping::from_elf(&layout, bias)?;
+    layout.entry += bias;
+    layout.phdr += bias;
     layout.stack_bottom = STACK_BASE;
     let initial = frame(&layout)?;
 
-    image.fill(0);
-    image[..load.filesz].copy_from_slice(&elf[load.offset..load.offset + load.filesz]);
+    // Clearing the whole mapped extent zeroes bss, partial first/last pages,
+    // and any private bytes left by the previous image in the same pool.
+    image[..mapping.used_bytes()].fill(0);
+    for (load, range) in layout.segments[..layout.count]
+        .iter()
+        .zip(mapping.segments())
+    {
+        let offset = range.offset + (bias + load.vaddr - range.start);
+        image[offset..offset + load.filesz]
+            .copy_from_slice(&elf[load.offset..load.offset + load.filesz]);
+    }
     stack.fill(0);
     put_strings(&initial, stack);
     let offset = initial.sp - STACK_BASE;
@@ -128,6 +222,7 @@ fn prepare_image(
     Ok(UserStart {
         entry: layout.entry,
         sp: initial.sp,
+        mapping,
     })
 }
 
@@ -215,3 +310,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "la_user_elf_tests.rs"]
+mod static_tests;

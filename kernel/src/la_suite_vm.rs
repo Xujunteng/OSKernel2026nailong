@@ -6,18 +6,17 @@
 use super::SuiteFiles;
 use super::suite_process::LIMIT;
 use crate::la::mm::{AddressSpace, PAGE_SIZE};
+use crate::la_user_elf::{VM_BASE as BASE, VM_BYTES};
 use crate::linux_vm::{ARENA_PAGES, FileMapping, PAGE, VmLayout};
 use crate::vfs::{FilePage, FileState};
 use core::ops::Range;
 use core::ptr::{NonNull, addr_of_mut};
 
-const BASE: usize = 0x0040_0000;
 const FRAMES: usize = ARENA_PAGES;
 const ENOMEM: isize = -12;
 const _: () = assert!(PAGE == PAGE_SIZE && FRAMES < u16::MAX as usize && LIMIT < u8::MAX as usize);
-// IMAGE and STACK share the low 2 MiB leaf directory. This arena needs just
-// one additional leaf directory under the same middle directory.
-const _: () = assert!(BASE.is_multiple_of(2 << 20) && ARENA_PAGES * PAGE <= 2 << 20);
+// The ELF validator reserves this entire interval for brk and mmap.
+const _: () = assert!(BASE.is_multiple_of(2 << 20) && ARENA_PAGES * PAGE == VM_BYTES);
 
 #[repr(C, align(4096))]
 struct Page([u8; PAGE]);

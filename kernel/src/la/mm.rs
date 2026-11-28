@@ -71,6 +71,14 @@ impl<'a> AddressSpace<'a> {
         })
     }
 
+    /// Recycle every directory after stopping the previous user context.
+    /// Each table is cleared when reused and resume_for flushes the old TLB.
+    #[cfg(feature = "la-firstcase")]
+    pub fn clear(&mut self) {
+        self.tables[0] = Table::EMPTY;
+        self.used = 1;
+    }
+
     pub(super) fn root(&self) -> usize {
         self.physical
     }

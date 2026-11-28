@@ -2,7 +2,9 @@
 //! and synchronous trap entry. The ELF loader and syscall policy stay here.
 use crate::la::mm::{AddressSpace, PAGE_SIZE, Table};
 use crate::la::trap::{self, Context, Trap};
-use crate::la_user_elf::{self, IMAGE_BASE, STACK_BASE, USER_REGION_BYTES};
+use crate::la_user_elf::{
+    self, IMAGE_BYTES, ImageMapping, MAX_IMAGE_SEGMENTS, STACK_BASE, USER_REGION_BYTES,
+};
 use crate::platform;
 use core::ptr::{NonNull, addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,12 +28,21 @@ pub(crate) struct SuiteFiles<'a, 'disk> {
 }
 
 #[repr(align(16384))]
-struct UserPage([u8; USER_REGION_BYTES]);
+struct UserPages<const N: usize>([u8; N]);
 
-const _: () = assert!(USER_REGION_BYTES.is_multiple_of(PAGE_SIZE));
-static mut IMAGE: UserPage = UserPage([0; USER_REGION_BYTES]);
-static mut STACK: UserPage = UserPage([0; USER_REGION_BYTES]);
-static mut TABLES: [Table; 4] = [const { Table::EMPTY }; 4];
+const _: () = assert!(
+    USER_REGION_BYTES.is_multiple_of(PAGE_SIZE)
+        && IMAGE_BYTES.is_multiple_of(PAGE_SIZE)
+        && IMAGE_BYTES <= 2 << 20
+);
+static mut IMAGE: UserPages<IMAGE_BYTES> = UserPages([0; IMAGE_BYTES]);
+static mut STACK: UserPages<USER_REGION_BYTES> = UserPages([0; USER_REGION_BYTES]);
+// Each <=2 MiB load range touches at most two 1 GiB directories and two
+// 2 MiB leaf tables. The root, low middle directory and two leaf tables
+// for the disjoint stack and VM arena take four more.
+const TABLE_COUNT: usize = 4 + 4 * MAX_IMAGE_SEGMENTS;
+static mut TABLES: [Table; TABLE_COUNT] = [const { Table::EMPTY }; TABLE_COUNT];
+static mut CURRENT_MAPPING: ImageMapping = ImageMapping::EMPTY;
 // Zero denotes idle user mappings. A positive PID owns them until exit.
 static ACTIVE_PID: AtomicUsize = AtomicUsize::new(0);
 static WROTE: AtomicBool = AtomicBool::new(false);
@@ -146,23 +157,10 @@ fn try_run(
         user.entry,
         user.sp
     );
-    // SAFETY: the active PID owns the static aligned pages. The fixture's
-    // single load segment is RWE; the separate stack is writable and NX.
-    let space = &mut unsafe {
-        let mut space = AddressSpace::new(&mut *addr_of_mut!(TABLES)).expect("LA user tables");
-        for (base, backing, executable) in [
-            (IMAGE_BASE, addr_of_mut!(IMAGE).cast::<u8>(), true),
-            (STACK_BASE, addr_of_mut!(STACK).cast::<u8>(), false),
-        ] {
-            for offset in (0..USER_REGION_BYTES).step_by(PAGE_SIZE) {
-                let page = NonNull::new(backing.add(offset)).unwrap();
-                space
-                    .map_user(base + offset, page, true, executable)
-                    .expect("LA user mapping");
-            }
-        }
-        space
-    };
+    // SAFETY: the sole hart has stopped PLV3 and owns the page-table pool.
+    let mut space =
+        unsafe { AddressSpace::new(&mut *addr_of_mut!(TABLES)) }.expect("LA user tables");
+    activate_image(&mut space, user.mapping);
     let context = Context::new(user.entry, user.sp);
     #[cfg(feature = "la-suite")]
     crate::println!(
@@ -172,11 +170,54 @@ fn try_run(
         path
     );
     #[cfg(feature = "la-suite")]
-    let stop = suite_process::run(space, context, process, next_pid, filesystem);
+    let stop = suite_process::run(
+        &mut space,
+        context,
+        user.mapping,
+        process,
+        next_pid,
+        filesystem,
+    );
     #[cfg(not(feature = "la-suite"))]
-    let stop = run_single(space, context, process);
+    let stop = run_single(&space, context, process);
     ACTIVE_PID.store(0, Ordering::Release);
     Ok(stop)
+}
+
+/// Install the hardware permissions and the matching kernel-side copy view.
+/// Call only when PLV3 is stopped. The process switch then reinstalls that
+/// slot's brk/mmap leaves before it can reenter user mode.
+fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping) {
+    space.clear();
+    for segment in mapping.segments() {
+        for va in (segment.start..segment.end).step_by(PAGE_SIZE) {
+            let offset = segment.offset + (va - segment.start);
+            // SAFETY: the loader packs page-aligned validated segments into
+            // IMAGE. The sole stopped task owns the backing for this run.
+            unsafe {
+                let page = NonNull::new(addr_of_mut!(IMAGE.0).cast::<u8>().add(offset)).unwrap();
+                space.map_user_access(
+                    va,
+                    page,
+                    segment.flags & 4 != 0,
+                    segment.flags & 2 != 0,
+                    segment.flags & 1 != 0,
+                )
+            }
+            .expect("validated LA image mapping");
+        }
+    }
+    for offset in (0..USER_REGION_BYTES).step_by(PAGE_SIZE) {
+        // SAFETY: STACK is static, page aligned and disjoint from the image.
+        unsafe {
+            let page = NonNull::new(addr_of_mut!(STACK.0).cast::<u8>().add(offset)).unwrap();
+            space.map_user(STACK_BASE + offset, page, true, false)
+        }
+        .expect("LA user stack mapping");
+    }
+    // SAFETY: the active image and its permission view switch together on
+    // the only hart, and user_chunk borrows the layout only during a syscall.
+    unsafe { addr_of_mut!(CURRENT_MAPPING).write(mapping) };
 }
 
 #[cfg(not(feature = "la-suite"))]
@@ -223,26 +264,19 @@ fn sys_write(fd: usize, ptr: usize, len: usize, previous_plv: usize) -> isize {
     if len == 0 {
         return 0;
     }
-    for (base, backing) in [(IMAGE_BASE, addr_of!(IMAGE)), (STACK_BASE, addr_of!(STACK))] {
-        let Some(offset) = ptr.checked_sub(base) else {
-            continue;
-        };
-        if offset < USER_REGION_BYTES && len <= USER_REGION_BYTES - offset {
-            if !WROTE.swap(true, Ordering::Relaxed) {
-                crate::println!("[la-firstcase] syscall=write from_plv={}", previous_plv);
-            }
-            // SAFETY: the full range belongs to a readable mapped page, the
-            // only user task is stopped in this trap, and the byte slice is
-            // dropped before returning to it.
-            let bytes =
-                unsafe { core::slice::from_raw_parts(backing.cast::<u8>().add(offset), len) };
-            for &byte in bytes {
-                platform::console_putchar(byte);
-            }
-            return len as isize;
-        }
+    if !walk_user(ptr, len, false, |_, _, _| {}) {
+        return -14;
     }
-    -14 // EFAULT
+    if !WROTE.swap(true, Ordering::Relaxed) {
+        crate::println!("[la-firstcase] syscall=write from_plv={}", previous_plv);
+    }
+    walk_user(ptr, len, false, |source, _, count| {
+        // SAFETY: the entire range was checked while PLV3 was stopped.
+        for &byte in unsafe { core::slice::from_raw_parts(source, count) } {
+            platform::console_putchar(byte);
+        }
+    });
+    len as isize
 }
 
 struct TrapResult {
@@ -300,59 +334,72 @@ fn la_user_dispatch(
 #[cfg(feature = "la-suite")]
 pub(crate) struct UserMemory;
 
-#[cfg(feature = "la-suite")]
-impl UserMemory {
-    fn chunk(ptr: usize, write: bool) -> Option<(*mut u8, usize)> {
-        for (base, backing) in [
-            (IMAGE_BASE, addr_of_mut!(IMAGE)),
-            (STACK_BASE, addr_of_mut!(STACK)),
-        ] {
-            if let Some(offset) = ptr.checked_sub(base)
-                && offset < USER_REGION_BYTES
-            {
-                // SAFETY: image and stack each occupy one contiguous allocation.
-                return Some((
-                    unsafe { backing.cast::<u8>().add(offset) },
-                    USER_REGION_BYTES - offset,
-                ));
+/// Translate exactly the pages exposed to the active user process. Apply the
+/// same ELF read/write permission bits as the hardware leaves above.
+fn user_chunk(ptr: usize, write: bool) -> Option<(*mut u8, usize)> {
+    // SAFETY: while this function runs the sole hart cannot switch mappings.
+    let mapping = unsafe { &*addr_of!(CURRENT_MAPPING) };
+    for segment in mapping.segments() {
+        if (segment.start..segment.end).contains(&ptr) {
+            let required = if write { 2 } else { 4 };
+            if segment.flags & required == 0 {
+                return None;
             }
+            let offset = segment.offset + (ptr - segment.start);
+            // SAFETY: the loader checked every segment's full backing interval.
+            return Some((
+                unsafe { addr_of_mut!(IMAGE.0).cast::<u8>().add(offset) },
+                segment.end - ptr,
+            ));
         }
-        suite_vm::chunk(ptr, write)
     }
+    if let Some(offset) = ptr.checked_sub(STACK_BASE)
+        && offset < USER_REGION_BYTES
+    {
+        // SAFETY: this offset falls within the contiguous user stack.
+        return Some((
+            unsafe { addr_of_mut!(STACK.0).cast::<u8>().add(offset) },
+            USER_REGION_BYTES - offset,
+        ));
+    }
+    #[cfg(feature = "la-suite")]
+    return suite_vm::chunk(ptr, write);
+    #[cfg(not(feature = "la-suite"))]
+    None
+}
 
-    fn walk(
-        ptr: usize,
-        len: usize,
-        write: bool,
-        mut visit: impl FnMut(*mut u8, usize, usize),
-    ) -> bool {
-        if ptr.checked_add(len).is_none() {
-            return false;
-        }
-        let mut done = 0;
-        while done < len {
-            let Some((physical, available)) = Self::chunk(ptr + done, write) else {
-                return false;
-            };
-            let count = available.min(len - done);
-            visit(physical, done, count);
-            done += count;
-        }
-        true
+fn walk_user(
+    ptr: usize,
+    len: usize,
+    write: bool,
+    mut visit: impl FnMut(*mut u8, usize, usize),
+) -> bool {
+    if ptr.checked_add(len).is_none() {
+        return false;
     }
+    let mut done = 0;
+    while done < len {
+        let Some((physical, available)) = user_chunk(ptr + done, write) else {
+            return false;
+        };
+        let count = available.min(len - done);
+        visit(physical, done, count);
+        done += count;
+    }
+    true
 }
 
 #[cfg(feature = "la-suite")]
 impl crate::vfs::User for UserMemory {
     fn check(address: usize, len: usize, write: bool) -> bool {
-        Self::walk(address, len, write, |_, _, _| {})
+        walk_user(address, len, write, |_, _, _| {})
     }
 
     fn load(address: usize, output: &mut [u8]) -> Result<(), isize> {
         if !Self::check(address, output.len(), false) {
             return Err(-14);
         }
-        Self::walk(address, output.len(), false, |source, offset, len| {
+        walk_user(address, output.len(), false, |source, offset, len| {
             // SAFETY: complete user range was validated and PLV3 is stopped.
             unsafe { source.copy_to_nonoverlapping(output.as_mut_ptr().add(offset), len) };
         });
@@ -363,7 +410,7 @@ impl crate::vfs::User for UserMemory {
         if !Self::check(address, input.len(), true) {
             return Err(-14);
         }
-        Self::walk(address, input.len(), true, |target, offset, len| {
+        walk_user(address, input.len(), true, |target, offset, len| {
             // SAFETY: check verified writable backing for all bytes before the first store.
             unsafe {
                 input
@@ -378,7 +425,7 @@ impl crate::vfs::User for UserMemory {
     fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
         for i in 0..output.len() {
             let (source, _) =
-                Self::chunk(address.checked_add(i).ok_or(-14isize)?, false).ok_or(-14isize)?;
+                user_chunk(address.checked_add(i).ok_or(-14isize)?, false).ok_or(-14isize)?;
             // SAFETY: synchronous trap and the single byte is mapped.
             let byte = unsafe { source.read() };
             if byte == 0 {

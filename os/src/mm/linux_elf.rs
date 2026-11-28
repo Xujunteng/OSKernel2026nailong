@@ -40,7 +40,7 @@ impl ElfAbi {
 }
 const USER_LIMIT: usize = 1usize << 38;
 const MAX_PH: usize = 32;
-const MAX_LOAD: usize = 16;
+pub(crate) const MAX_LOAD: usize = 16;
 const MAX_MAPPED: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default)]
