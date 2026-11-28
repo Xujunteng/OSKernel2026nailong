@@ -32,7 +32,7 @@ OWNER = {
     43: ("C", "statfs"), 48: ("C", "faccessat"), 49: ("C", "chdir"),
     56: ("C", "openat"), 57: ("C", "close"), 59: ("C/B", "pipe2"),
     61: ("C", "getdents64"), 62: ("C", "lseek"), 63: ("C", "read"),
-    66: ("C", "writev"), 69: ("C", "preadv"), 70: ("C", "pwritev"), 71: ("C", "sendfile"),
+    73: ("C/B", "ppoll"), 66: ("C", "writev"), 69: ("C", "preadv"), 70: ("C", "pwritev"), 71: ("C", "sendfile"),
     79: ("C", "fstatat"), 80: ("C", "fstat"), 82: ("C", "fsync"), 83: ("C", "fdatasync"),
     88: ("A/C", "utimensat and realtime source"), 96: ("B", "set_tid_address"),
     98: ("B", "futex"), 113: ("A/B", "clock_gettime"), 101: ("A/B", "nanosleep"),
@@ -45,6 +45,9 @@ OWNER = {
     221: ("B", "disk execve"), 222: ("B", "mmap"), 260: ("B", "Linux wait4"), 261: ("B", "prlimit64"),
     276: ("C", "renameat2"), 291: ("C", "statx"),
 }
+
+
+SCRIPT_PROBES = {"busybox": "busybox_testcode.sh", "lua": "lua_testcode.sh"}
 
 
 ORCHESTRATION = {
@@ -458,6 +461,10 @@ def main():
     parser.add_argument("--case", action="append", metavar="[GROUP:]CASE")
     parser.add_argument("--busybox-script", action="store_true",
                         help="also invoke the actual historical BusyBox script with BusyBox sh")
+    parser.add_argument("--lua-script", action="store_true",
+                        help="invoke the historical Lua test script with the disk's BusyBox sh")
+    parser.add_argument("--install-busybox-applets", action="store_true",
+                        help="install BusyBox applet symlinks in guest RAM before an RV script probe")
     parser.add_argument("--busybox-builtin-redirections", action="store_true",
                         help="probe explicitly selected literal echo redirections in BusyBox sh")
     parser.add_argument("--share-workspace", choices=("busybox", "lua"), action="append", default=[],
@@ -500,6 +507,10 @@ def main():
     report["source"] = source_identity(ROOT)
     report["run_mode"] = "isolated direct ELF, read-only historical disk"
     report["shared_workspace_groups"] = args.share_workspace
+    original_scripts = {group for group, enabled in
+                        (("busybox", args.busybox_script), ("lua", args.lua_script)) if enabled}
+    shells = {(group["arch"], group["libc"]): group["cases"][0]
+              for group in report["combinations"] if group["group"] == "busybox"}
     for arch in args.arch or ("rv", "la"):
         selected = []
         for group in report["combinations"]:
@@ -511,13 +522,13 @@ def main():
                          and stand_alone(group["group"], case, bool(names), args.busybox_builtin_redirections)]
             for case in selection:
                 case["shared_workspace"] = group["group"] in args.share_workspace
-            if args.busybox_script and group["group"] == "busybox":
-                identity = group["cases"][0]
+            if group["group"] in original_scripts:
+                identity = shells[arch, group["libc"]]
                 group["script_probe"] = {
                     key: identity[key] for key in ("path", "cwd", "bytes", "sha256", "kind")
                 }
                 group["script_probe"].update(
-                    name="busybox_testcode.sh", script_probe=True, owner="C/B",
+                    name=SCRIPT_PROBES[group["group"]], script_probe=True, owner="C/B",
                     argv=["sh", group["scripts"][0]["path"]], status="not_run",
                     exit_code=None, judge_result=None, required_interface=None,
                 )
@@ -530,8 +541,10 @@ def main():
                 else:
                     for case in selection:
                         case["user_timeout_ms"] = args.la_user_timeout_ms
-                        if group["group"] == "busybox":
-                            case["launch_argv"] = installed_busybox_argv(case)
+                    if ((arch == "la" and group["group"] == "busybox")
+                            or (case.get("script_probe") and
+                                (arch == "la" or args.install_busybox_applets))):
+                        case["launch_argv"] = installed_busybox_argv(case)
                 selected.append((group, selection))
             elif group["group"] in ORCHESTRATION:
                 owner, interface = ORCHESTRATION[group["group"]]
