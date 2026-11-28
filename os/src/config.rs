@@ -4,9 +4,10 @@
 pub const USER_STACK_SIZE: usize = 4096 * 2;
 #[cfg(not(feature = "disk-suite"))]
 pub const KERNEL_STACK_SIZE: usize = 4096 * 2;
-// VFS path resolution and checked EXT4 blocks use fixed syscall scratch buffers.
+// The disk suite can nest VFS path scratch with checked EXT4 directory
+// buffers during mount. Keep a guard page below the larger suite stack.
 #[cfg(feature = "disk-suite")]
-pub const KERNEL_STACK_SIZE: usize = 32 * 1024;
+pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
 /// Size of the kernel heap.
 pub const KERNEL_HEAP_SIZE: usize = 0x20_0000;
 
