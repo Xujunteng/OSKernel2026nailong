@@ -159,30 +159,40 @@ fn verify_preemption(
     for (index, context) in contexts.iter_mut().enumerate() {
         context.regs[2] = index + 0x1230; // Independent user TLS registers.
     }
+    let mut empty_slices = 0;
     for turn in 0..4 {
         let index = turn % 2;
         let context = &mut contexts[index];
         let previous = context.regs[4];
-        let before = timer::ticks();
         let (active, active_stack) = if index == 0 {
             (&*space, stack)
         } else {
             (&next_space, next_stack)
         };
-        let event = unsafe { trap::resume_for(active, context, Some(quantum)) };
-        assert!(event.is_timer() && event.plv == 3, "{event:?}");
-        assert!(timer::ticks().wrapping_sub(before) >= quantum as u64);
+        // A host pause can expire the virtual timer before this task
+        // executes the spinner. Still require a progressing slice per turn.
+        for _ in 0..16 {
+            let before = timer::ticks();
+            let event = unsafe { trap::resume_for(active, context, Some(quantum)) };
+            assert!(event.is_timer() && event.plv == 3, "{event:?}");
+            assert!(timer::ticks().wrapping_sub(before) >= quantum as u64);
+            assert_eq!(context.regs[2], index + 0x1230);
+            assert_eq!(context.regs[3], sp);
+            if context.regs[4] != previous {
+                break;
+            }
+            empty_slices += 1;
+        }
         assert!(context.regs[4] > previous);
-        assert_eq!(context.regs[2], index + 0x1230);
-        assert_eq!(context.regs[3], sp);
         // SAFETY: the inactive process wrote its TLS marker to this page.
         let tls_marker =
             unsafe { read_volatile(active_stack.as_ptr().add(PAGE_SIZE - 8).cast::<u64>()) };
         assert_eq!(tls_marker, (index + 0x1230) as u64);
     }
     crate::println!(
-        "[la-timer] plv=3 frequency={} slices=4 contexts=2",
-        frequency
+        "[la-timer] plv=3 frequency={} slices=4 contexts=2 empty_slices={}",
+        frequency,
+        empty_slices
     );
 
     // Confirm hardware sees permission changes and another context can run
