@@ -2,6 +2,8 @@
 //! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //!Implementation of [`TaskManager`]
 use super::{TaskControlBlock, TaskStatus};
+#[cfg(feature = "disk-suite")]
+use crate::mm::FutexKey;
 use crate::sync::UPSafeCell;
 use crate::timer;
 use alloc::collections::VecDeque;
@@ -69,6 +71,34 @@ pub(super) fn cancel_sleep(task: &Arc<TaskControlBlock>) {
         .retain(|(_, sleeper)| !Arc::ptr_eq(task, sleeper));
 }
 
+/// A signal satisfied a timed wait. Remove this task's timer before enqueueing
+/// it, so the old deadline cannot wake it a second time during a later wait.
+#[cfg(feature = "disk-suite")]
+pub(super) fn wake_before_deadline(task: Arc<TaskControlBlock>) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    manager
+        .sleeping
+        .retain(|(_, sleeper)| !Arc::ptr_eq(sleeper, &task));
+    task.inner_exclusive_access().task_status = TaskStatus::Ready;
+    manager.add(task);
+}
+
+/// Interrupt a blocked syscall after queueing a signal. A runnable task will
+/// see pending signals on its existing return path and must not be queued twice.
+#[cfg(feature = "disk-suite")]
+pub(super) fn interrupt_for_signal(task: Arc<TaskControlBlock>) {
+    let parked = matches!(
+        task.inner_exclusive_access().task_status,
+        TaskStatus::Sleeping
+            | TaskStatus::WaitingForChild
+            | TaskStatus::WaitingForSignal(_)
+            | TaskStatus::WaitingForFutex(_)
+    );
+    if parked {
+        wake_before_deadline(task);
+    }
+}
+
 ///Interface offered to pop the first task
 pub fn fetch_task() -> Option<Arc<TaskControlBlock>> {
     TASK_MANAGER.exclusive_access().fetch()
@@ -92,4 +122,68 @@ pub(super) fn discard_case_tasks() {
     let mut manager = TASK_MANAGER.exclusive_access();
     manager.ready_queue.clear();
     manager.sleeping.clear();
+}
+
+#[cfg(feature = "disk-suite")]
+impl TaskManager {
+    fn wake_futex(&mut self, key: &FutexKey, maximum: usize) -> usize {
+        let mut count = 0;
+        let mut i = 0;
+        while i < self.sleeping.len() && count < maximum {
+            if !matches!(&self.sleeping[i].1.inner_exclusive_access().task_status,
+                         TaskStatus::WaitingForFutex(parked) if parked == key)
+            {
+                i += 1;
+                continue;
+            }
+            let (_, waiter) = self.sleeping.remove(i).unwrap();
+            let mut inner = waiter.inner_exclusive_access();
+            inner.task_status = TaskStatus::Ready;
+            inner.futex_woken = true;
+            drop(inner);
+            self.add(waiter);
+            count += 1;
+        }
+        count
+    }
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn wake_futex(key: &FutexKey, maximum: usize) -> usize {
+    TASK_MANAGER.exclusive_access().wake_futex(key, maximum)
+}
+
+/// Change the wait key under the same scheduler borrow as the wake. A moved
+/// task keeps its original deadline and only becomes runnable on a later wake.
+#[cfg(feature = "disk-suite")]
+pub(super) fn requeue_futex(
+    source: &FutexKey,
+    destination: &FutexKey,
+    wake: usize,
+    requeue: usize,
+) -> usize {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    let woken = manager.wake_futex(source, wake);
+    let mut moved = 0;
+    for (_, waiter) in &manager.sleeping {
+        if moved == requeue {
+            break;
+        }
+        let mut inner = waiter.inner_exclusive_access();
+        if let TaskStatus::WaitingForFutex(key) = &mut inner.task_status
+            && key == source
+        {
+            *key = destination.clone();
+            moved += 1;
+        }
+    }
+    woken + moved
+}
+
+/// A terminated thread must never be dispatched by an old timer or ready entry.
+#[cfg(feature = "disk-suite")]
+pub(super) fn remove_group(tgid: usize) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    manager.ready_queue.retain(|p| p.tgid() != tgid);
+    manager.sleeping.retain(|(_, p)| p.tgid() != tgid);
 }

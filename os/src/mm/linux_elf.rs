@@ -1,6 +1,7 @@
 //! Shared checked ELF64 and initial-stack logic for the opt-in disk cases.
 //! The RISC-V and LoongArch ABIs accept different toolchain markers and flags.
-//! No dynamic linker, relocations, imported symbols, or TLS are implemented.
+//! A static RISC-V executable can initialize TLS from its mapped template.
+//! No dynamic linker, relocations or imported symbols are implemented.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ElfAbi {
@@ -38,6 +39,11 @@ impl ElfAbi {
         }
     }
 }
+/// Writable bytes above the unmapped guard page of a RISC-V disk process.
+pub(crate) const RV_DISK_STACK_SIZE: usize = 32 * 1024;
+// Disk-suite processes start with root credentials and cannot change IDs.
+pub(crate) const SUITE_UID: usize = 0;
+pub(crate) const SUITE_GID: usize = 0;
 const USER_LIMIT: usize = 1usize << 38;
 const MAX_PH: usize = 32;
 pub(crate) const MAX_LOAD: usize = 16;
@@ -177,13 +183,13 @@ impl Image {
             9,
             self.entry,
             11,
-            0,
+            SUITE_UID,
             12,
-            0,
+            SUITE_UID,
             13,
-            0,
+            SUITE_GID,
             14,
-            0,
+            SUITE_GID,
             23,
             0,
             31,
@@ -279,6 +285,7 @@ pub(crate) fn parse_for(
         return Err("invalid ELF machine, type or version");
     }
     let page = abi.load_alignment();
+    let mut tls_header = None;
     let mut interpreter = None;
     let mut dynamic = None;
     if u16_at(input, 52)? != 64 || u16_at(input, 54)? != 56 {
@@ -319,7 +326,13 @@ pub(crate) fn parse_for(
         let p = phoff + i * 56;
         let kind = u32_at(input, p)?;
         if kind == 7 {
-            return Err("TLS ELF is unsupported");
+            if abi != ElfAbi::Riscv64 || image.self_contained_pie {
+                return Err("TLS requires a static RISC-V executable");
+            }
+            if tls_header.replace(p).is_some() {
+                return Err("duplicate PT_TLS");
+            }
+            continue;
         }
         if kind == 2 || kind == 3 {
             let offset = word(input, p + 8)?;
@@ -421,16 +434,71 @@ pub(crate) fn parse_for(
     } else if dynamic.is_some() || interpreter.is_some() {
         return Err("interpreted ET_EXEC is unsupported");
     }
+    if let Some(header) = tls_header {
+        validate_static_tls(input, header, &image, phoff, phend - phoff)?;
+    }
+    // Leave the page immediately after the last load segment unmapped.
     image.stack_bottom = highest.checked_add(page).ok_or("ELF stack overflow")?;
+    let stack_reserve = match abi {
+        ElfAbi::Riscv64 => RV_DISK_STACK_SIZE,
+        // LA validates its actual stack at a separate fixed virtual address.
+        ElfAbi::LoongArch64 => 8192,
+    };
     if image
         .stack_bottom
-        .checked_add(8192)
+        .checked_add(stack_reserve)
         .ok_or("ELF stack overflow")?
         >= USER_LIMIT
     {
         return Err("ELF leaves no user stack space");
     }
     Ok(image)
+}
+
+/// A static libc discovers PT_TLS through AT_PHDR. It allocates its own
+/// thread block, copies the initializer, zeroes the tail and installs tp.
+fn validate_static_tls(
+    input: &[u8],
+    header: usize,
+    image: &Image,
+    phoff: usize,
+    phsize: usize,
+) -> Result<(), &'static str> {
+    let offset = word(input, header + 8)?;
+    let vaddr = word(input, header + 16)?;
+    let filesz = word(input, header + 32)?;
+    let memsz = word(input, header + 40)?;
+    let align = word(input, header + 48)?;
+    if u32_at(input, header + 4)? != 4 || filesz > memsz || memsz > MAX_MAPPED {
+        return Err("invalid TLS template");
+    }
+    if offset
+        .checked_add(filesz)
+        .is_none_or(|end| end > input.len())
+        || vaddr.checked_add(memsz).is_none_or(|end| end > USER_LIMIT)
+    {
+        return Err("TLS template out of bounds");
+    }
+    if align > 1 && (!align.is_power_of_two() || vaddr % align != offset % align) {
+        return Err("invalid TLS alignment");
+    }
+    // Only the initialized prefix is read from the image. In particular, a
+    // pure .tbss template needs no file-backed memory at its p_vaddr.
+    let readable_at = |va: usize, len, file_offset| {
+        image.segments[..image.count].iter().any(|s| {
+            s.flags & 4 != 0
+                && va >= s.vaddr
+                && va + len <= s.vaddr + s.filesz
+                && s.offset + (va - s.vaddr) == file_offset
+        })
+    };
+    if image.phdr == 0 || !readable_at(image.phdr, phsize, phoff) {
+        return Err("TLS requires readable mapped program headers");
+    }
+    if filesz != 0 && !readable_at(vaddr, filesz, offset) {
+        return Err("TLS initializer is not in readable load data");
+    }
+    Ok(())
 }
 
 // Resolve metadata through the validated file-backed PT_LOAD ranges.
@@ -800,6 +868,22 @@ pub(crate) mod tests {
         assert_eq!(x.stack_bottom, 0x12000);
     }
     #[test]
+    fn rv_disk_stack_and_guard_must_fit_below_user_limit() {
+        let mut elf = fixture();
+        // One load page and one guard page flank the low end of the stack.
+        let page = ElfAbi::Riscv64.load_alignment();
+        let base = (USER_LIMIT - 32 * 1024 - 2 * page) as u64;
+        put64(&mut elf, 24, base);
+        put64(&mut elf, 80, base);
+        assert_eq!(parse(&elf).unwrap_err(), "ELF leaves no user stack space");
+        put64(&mut elf, 24, base - page as u64);
+        put64(&mut elf, 80, base - page as u64);
+        let image = parse(&elf).unwrap();
+        assert_eq!(image.stack_bottom, base as usize + page);
+        assert_eq!(image.stack_bottom + RV_DISK_STACK_SIZE, USER_LIMIT - page);
+    }
+
+    #[test]
     fn truncated_inputs_do_not_panic() {
         let v = fixture();
         for n in 0..v.len() {
@@ -815,9 +899,77 @@ pub(crate) mod tests {
         put16(&mut v, 16, 3);
         assert!(parse(&v).is_err());
     }
+    fn tls_fixture() -> Vec<u8> {
+        let mut elf = fixture();
+        put16(&mut elf, 56, 2);
+        let tls = 120;
+        put32(&mut elf, tls, 7);
+        put32(&mut elf, tls + 4, 4);
+        put64(&mut elf, tls + 8, 512);
+        put64(&mut elf, tls + 16, 0x10200);
+        put64(&mut elf, tls + 32, 8);
+        put64(&mut elf, tls + 40, 32);
+        put64(&mut elf, tls + 48, 16);
+        elf
+    }
+
     #[test]
-    fn reject_interpreter_and_tls() {
-        for kind in [2, 3, 7] {
+    fn static_rv_tls_program_headers_reach_startup_and_exec() {
+        let elf = tls_fixture();
+        let image = parse(&elf).unwrap();
+        for stack in [
+            image.initial_stack("/tls", &[], 8192, 4096).unwrap(),
+            image
+                .initial_exec_stack("/tls", &[b"/tls"], &[], 8192, 4096)
+                .unwrap(),
+        ] {
+            let aux = stack.words[4..stack.count].as_chunks::<2>().0;
+            assert!(aux.contains(&[3, 0x10040]));
+            assert!(aux.contains(&[4, 56]));
+            assert!(aux.contains(&[5, 2]));
+        }
+        // A pure .tbss template need not have file-backed bytes.
+        let mut tbss = elf;
+        put64(&mut tbss, 152, 0);
+        put64(&mut tbss, 136, 0x11000);
+        assert!(parse(&tbss).is_ok());
+    }
+
+    #[test]
+    fn static_tls_rejects_unreadable_or_inconsistent_metadata() {
+        for (field, value) in [
+            (128, 4096),     // file range outside ELF
+            (136, 0x10400),  // readable bytes at the wrong file offset
+            (136, u64::MAX), // address overflow
+            (152, 33),       // more initialized bytes than template space
+            (168, 3),        // invalid TLS alignment
+        ] {
+            let mut elf = tls_fixture();
+            put64(&mut elf, field, value);
+            assert!(parse(&elf).is_err(), "accepted field {field}={value}");
+        }
+        let mut elf = tls_fixture();
+        put32(&mut elf, 68, 1); // execute-only load contains the header table
+        assert!(parse(&elf).is_err());
+        let mut elf = tls_fixture();
+        put64(&mut elf, 72, 0x100);
+        put64(&mut elf, 80, 0x10100);
+        put64(&mut elf, 96, 0x500);
+        // Template is readable, but the header table would be absent from auxv.
+        assert!(parse(&elf).is_err());
+        let mut elf = tls_fixture();
+        put16(&mut elf, 56, 3);
+        elf.copy_within(120..176, 176);
+        assert!(parse(&elf).is_err());
+        let mut elf = tls_fixture();
+        put16(&mut elf, 18, 258);
+        put32(&mut elf, 48, 0x43);
+        assert!(parse_for(&elf, ElfAbi::LoongArch64, 0).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_dynamic_headers() {
+        for kind in [2, 3] {
             let mut v = fixture();
             put16(&mut v, 56, 2);
             put32(&mut v, 120, kind);

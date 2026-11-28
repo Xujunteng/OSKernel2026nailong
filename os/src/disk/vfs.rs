@@ -22,6 +22,9 @@ mod ram;
 mod rename;
 #[path = "vfs/rtc.rs"]
 pub(super) mod rtc;
+#[cfg(target_arch = "riscv64")]
+#[path = "vfs/rv_socket.rs"]
+pub(super) mod rv_socket;
 #[path = "vfs/statfs.rs"]
 mod statfs;
 #[path = "vfs/times.rs"]
@@ -94,6 +97,8 @@ enum Object {
     Console,
     PipeRead(usize),
     PipeWrite(usize),
+    #[cfg(target_arch = "riscv64")]
+    Socket(rv_socket::SocketFile),
     Node(u32),
 }
 
@@ -177,7 +182,78 @@ impl FileState {
         fs.inode_limit() < fat::FIRST
     }
 
-    pub(crate) fn start_case(&mut self, cwd: u32, workspace: Option<&'static str>) {
+    /// Give RV Linux programs the POSIX shared-memory directory expected by
+    /// libc. Objects use ordinary RAM inodes, fds and shared file mappings.
+    #[cfg(any(target_arch = "riscv64", test))]
+    pub(crate) fn start_rv_case<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        cwd: u32,
+        workspace: Option<&'static str>,
+        read_time: fn() -> Option<[u8; 36]>,
+    ) -> core::result::Result<(), ext4::Error> {
+        if workspace.is_some() && workspace == self.workspace {
+            return self.start_case(fs, cwd, workspace);
+        }
+        // Resolve lower entries before changing the namespace. Keep an existing
+        // /dev (including a symlink), and install devices alongside /dev/shm.
+        use ext4::Error::NotFound;
+        enum DevDir {
+            Create,
+            Existing { inode: u32, need_shm: bool },
+            Unavailable,
+        }
+        let plan = match fs.child(ext4::ROOT, b"dev") {
+            Err(NotFound) => DevDir::Create,
+            Err(error) => return Err(error),
+            Ok(_) => match fs.resolve(ext4::ROOT, "/dev", true) {
+                Ok(dev) if dev.is_directory() => {
+                    let need_shm = match fs.child(dev.inode, b"shm") {
+                        Ok(_) => false,
+                        Err(NotFound) => true,
+                        Err(error) => return Err(error),
+                    };
+                    DevDir::Existing {
+                        inode: dev.inode,
+                        need_shm,
+                    }
+                }
+                Ok(_) | Err(NotFound) => DevDir::Unavailable,
+                Err(error) => return Err(error),
+            },
+        };
+        self.start_case(fs, cwd, workspace)?;
+        let (dev, need_shm) = match plan {
+            DevDir::Create => (
+                self.ram
+                    .add(ext4::ROOT, b"dev", 0o040755)
+                    .expect("free directory slot in fresh workspace"),
+                true,
+            ),
+            DevDir::Existing { inode, need_shm } => (inode, need_shm),
+            DevDir::Unavailable => {
+                self.rtc = None;
+                return Ok(());
+            }
+        };
+        if need_shm {
+            self.ram
+                .add(dev, b"shm", 0o041777)
+                .expect("free directory slot in fresh workspace");
+        }
+        self.rtc = Some(rtc::Rtc {
+            directory: dev,
+            read_time,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn start_case<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        cwd: u32,
+        workspace: Option<&'static str>,
+    ) -> core::result::Result<(), ext4::Error> {
         self.directory_index.get_mut().invalidate();
         if workspace.is_some() && workspace == self.workspace {
             // Keep directory entries and file contents, but start the new case
@@ -189,7 +265,27 @@ impl FileState {
                 }
             }
         } else {
+            // Keep any image-supplied /tmp entry and its contents. Only a
+            // genuinely absent entry is supplied by the volatile workspace.
+            let need_tmp = match fs.child(ext4::ROOT, b"tmp") {
+                Ok(_) => false,
+                Err(ext4::Error::NotFound) => true,
+                Err(error) => return Err(error),
+            };
+            // An overlay on a RAM directory belongs to this workspace. Its
+            // inode number can be reused for an unrelated file after reset.
+            if self
+                .rtc
+                .is_some_and(|devices| devices.directory >= FIRST_INODE)
+            {
+                self.rtc = None;
+            }
             self.ram.reset();
+            if need_tmp {
+                self.ram
+                    .add(ext4::ROOT, b"tmp", 0o041777)
+                    .expect("fresh RAM workspace has a free directory slot");
+            }
         }
         self.workspace = workspace;
         self.mount.get_mut().clear();
@@ -199,6 +295,9 @@ impl FileState {
         self.active = 0;
         self.processes[0].pid = UNBOUND_PID;
         self.processes[0].cwd = cwd;
+        // Case boundaries discard all fd tables, including inherited sockets.
+        #[cfg(target_arch = "riscv64")]
+        crate::ipv4::reset();
         self.files.fill(None);
         for (fd, object) in [Object::Stdin, Object::Console, Object::Console]
             .into_iter()
@@ -206,6 +305,7 @@ impl FileState {
         {
             self.install(fd, object, usize::from(fd != 0));
         }
+        Ok(())
     }
 
     pub(crate) fn select_process(&mut self, pid: usize) -> Result<()> {
@@ -296,8 +396,8 @@ impl FileState {
     }
 
     #[cfg(test)]
-    pub(crate) fn reset(&mut self, cwd: u32) {
-        self.start_case(cwd, None);
+    pub(crate) fn reset<R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, cwd: u32) {
+        self.start_case(fs, cwd, None).unwrap();
     }
 
     pub(crate) fn handles(id: usize) -> bool {
@@ -450,7 +550,9 @@ impl FileState {
             return Err(-6); // ENXIO
         }
         if inode >= FIRST_INODE {
-            return self.ram.map_ram(inode, offset);
+            let mut page = self.ram.map_ram(inode, offset)?;
+            page.may_write = access == 2;
+            return Ok(page);
         }
         if writable {
             return Err(EROFS);
@@ -506,6 +608,8 @@ impl FileState {
             self.files[slot] = None;
             match object {
                 Object::Node(inode) => self.collect(inode),
+                #[cfg(target_arch = "riscv64")]
+                Object::Socket(socket) => socket.close(),
                 Object::PipeRead(index) => self.pipes.close(index, true),
                 Object::PipeWrite(index) => self.pipes.close(index, false),
                 Object::Stdin | Object::Console => {}
@@ -577,6 +681,7 @@ impl FileState {
     ) -> Result<usize> {
         let timeout = Self::poll_timeout::<U>(timeout, sigmask)?;
         self.poll_ready::<U>(ptr, nfds, timeout.is_some_and(|limit| limit.is_zero()))?
+            .0
             .ok_or(ENOSYS)
     }
 
@@ -609,12 +714,12 @@ impl FileState {
         ptr: usize,
         nfds: usize,
         expired: bool,
-    ) -> Result<Option<usize>> {
+    ) -> Result<(Option<usize>, bool)> {
         if nfds > MAX_FDS {
             return Err(EINVAL);
         }
         if nfds == 0 {
-            return Ok(expired.then_some(0));
+            return Ok((expired.then_some(0), false));
         }
         let mut frame = [0; MAX_FDS * 8];
         let frame = &mut frame[..nfds * 8];
@@ -623,6 +728,10 @@ impl FileState {
         }
         U::load(ptr, frame)?;
         let mut count = 0;
+        #[cfg(target_arch = "riscv64")]
+        let mut sockets = false;
+        #[cfg(not(target_arch = "riscv64"))]
+        let sockets = false;
         for item in frame.as_chunks_mut::<8>().0 {
             let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
             let requested = u16::from_le_bytes(item[4..6].try_into().unwrap());
@@ -630,6 +739,11 @@ impl FileState {
                 0
             } else if let Ok((_, file)) = self.open_file(fd as usize) {
                 let (ready, always) = match file.object {
+                    #[cfg(target_arch = "riscv64")]
+                    Object::Socket(socket) => {
+                        sockets = true;
+                        socket.events()
+                    }
                     Object::PipeRead(index) => self.pipes.events(index, true),
                     Object::PipeWrite(index) => self.pipes.events(index, false),
                     Object::Node(rtc::RTC0) => (0, 0), // No RTC interrupt events.
@@ -647,10 +761,10 @@ impl FileState {
             item[6..8].copy_from_slice(&events.to_le_bytes());
         }
         if count == 0 && !expired {
-            return Ok(None);
+            return Ok((None, sockets));
         }
         U::store(ptr, frame)?;
-        Ok(Some(count))
+        Ok((Some(count), sockets))
     }
 
     fn fcntl(&mut self, fd: usize, command: usize, arg: usize) -> Result<usize> {
@@ -784,6 +898,13 @@ impl FileState {
             }
         }
         fs.child(parent, name).map_err(errno)
+    }
+
+    fn check_unmounted(&self, inode: u32) -> Result<()> {
+        if inode == fat::FIRST || self.rtc.is_some_and(|devices| devices.directory == inode) {
+            return Err(EBUSY);
+        }
+        Ok(())
     }
 
     fn device_entries(&self, parent: u32) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS] {
@@ -983,9 +1104,7 @@ impl FileState {
         if meta.is_directory() != directory {
             return Err(if directory { ENOTDIR } else { EISDIR });
         }
-        if meta.inode == fat::FIRST {
-            return Err(EBUSY);
-        }
+        self.check_unmounted(meta.inode)?;
         if meta.inode < FIRST_INODE {
             return Err(EROFS);
         }
@@ -1300,6 +1419,8 @@ impl FileState {
         let len = len.min(buffer.len());
         let bytes = &mut buffer[..len];
         let count = match file.object {
+            #[cfg(target_arch = "riscv64")]
+            Object::Socket(_) => return Err(ESPIPE.into()), // Sockets do not support positioned I/O.
             Object::Stdin if offset.is_none() => 0, // Suite stdin is attached to /dev/null.
             Object::Console if offset.is_none() => {
                 U::load(ptr, bytes)?;
@@ -1535,8 +1656,8 @@ impl FileState {
             if next == 0 && emit(inode, 4, b".", 1) {
                 next = 1;
             }
-            if next == 1 && emit(self.ram.parent(inode)?, 4, b"..", RAM_COOKIE) {
-                next = RAM_COOKIE;
+            if next == 1 && emit(self.ram.parent(inode)?, 4, b"..", DEVICE_COOKIE) {
+                next = DEVICE_COOKIE;
             }
         } else if next < MOUNT_COOKIE {
             next = fs

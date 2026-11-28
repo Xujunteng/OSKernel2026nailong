@@ -7,7 +7,14 @@ use core::ops::Range;
 
 pub const PAGE: usize = 4096;
 const HEAP_PAGES: usize = 256;
-pub const ARENA_PAGES: usize = 512;
+// RISC-V backs mappings with frames from the general allocator. LoongArch
+// has a fixed 2 MiB arena shared between brk and mmap.
+const MMAP_PAGES: usize = if cfg!(target_arch = "riscv64") {
+    16 * 1024 * 1024 / PAGE
+} else {
+    256
+};
+pub const ARENA_PAGES: usize = HEAP_PAGES + MMAP_PAGES;
 const PAGES: usize = ARENA_PAGES;
 const OCCUPIED: u8 = 0x80;
 const SHARED: u8 = 0x40;
@@ -22,6 +29,19 @@ const MAP_PRIVATE: usize = 2;
 const MAP_FIXED: usize = 0x10;
 const MAP_ANONYMOUS: usize = 0x20;
 const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
+
+/// Validate mprotect arguments and round the end up to the last affected page.
+#[cfg(any(target_arch = "riscv64", test))]
+pub fn protect_range(addr: usize, length: usize, prot: usize) -> Result<Range<usize>, isize> {
+    if !addr.is_multiple_of(PAGE) || prot & !7 != 0 {
+        return Err(EINVAL);
+    }
+    let end = addr
+        .checked_add(length)
+        .and_then(|end| end.checked_next_multiple_of(PAGE))
+        .ok_or(ENOMEM)?;
+    Ok(addr..end)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileMapping {
@@ -88,7 +108,7 @@ impl VmLayout {
     }
 
     /// Select a free range for a hint, or replace exactly the selected mmap
-    /// pages on MAP_FIXED. The lower half of the arena is reserved for brk.
+    /// pages on MAP_FIXED. The first HEAP_PAGES pages are reserved for brk.
     pub fn mmap(
         &mut self,
         args: [usize; 6],
@@ -164,6 +184,46 @@ impl VmLayout {
         address as isize
     }
 
+    /// Change access on whole pages while retaining their reservation and sharing.
+    /// The backend must keep backing and contents intact and reject any request
+    /// exceeding the file mapping's original access before changing any leaf.
+    #[cfg(any(target_arch = "riscv64", test))]
+    pub fn mprotect(
+        &mut self,
+        addr: usize,
+        length: usize,
+        prot: usize,
+        protect: impl FnOnce(Range<usize>, u8) -> Result<(), isize>,
+    ) -> isize {
+        let range = match protect_range(addr, length, prot) {
+            Ok(range) => range,
+            Err(errno) => return errno,
+        };
+        if range.is_empty() {
+            return 0;
+        }
+        let Some(offset) = addr.checked_sub(self.base) else {
+            return ENOMEM;
+        };
+        let start = offset / PAGE;
+        let count = range.len() / PAGE;
+        if start >= PAGES || count > PAGES - start {
+            return ENOMEM;
+        }
+        let entries = &mut self.pages[start..start + count];
+        if entries.iter().any(|page| page & OCCUPIED == 0) {
+            return ENOMEM;
+        }
+        let prot = prot as u8;
+        if let Err(errno) = protect(range, prot) {
+            return errno;
+        }
+        for page in entries {
+            *page = (*page & !7) | prot;
+        }
+        0
+    }
+
     /// Within the managed arena, holes are allowed and both ends may split
     /// existing mappings. munmap never lowers the program break.
     pub fn munmap(
@@ -221,6 +281,38 @@ mod tests {
     }
 
     #[test]
+    fn mmap_window_ends_at_the_arena_limit_and_can_be_reused() {
+        let mut vm = VmLayout::new(BASE);
+        let start = BASE + HEAP_PAGES * PAGE;
+        let end = BASE + ARENA_PAGES * PAGE;
+        let length = end - start;
+        let heap_end = vm.brk(start, |_, _| Ok(()));
+        assert_eq!(heap_end, start);
+        assert_eq!(
+            vm.mmap(args(0, length + 1, MAP_PRIVATE), |_, _, _| panic!()),
+            ENOMEM
+        );
+        assert_eq!(
+            vm.mmap(args(0, length, MAP_PRIVATE), |range, _, _| {
+                assert_eq!(range, start..end);
+                Ok(())
+            }),
+            start as isize
+        );
+        assert_eq!(
+            vm.mmap(args(0, PAGE, MAP_PRIVATE), |_, _, _| panic!()),
+            ENOMEM
+        );
+        assert_eq!(vm.munmap(end - PAGE, PAGE, |_| {}), 0);
+        assert_eq!(
+            vm.mmap(args(0, PAGE, MAP_PRIVATE), |_, _, _| Ok(())),
+            (end - PAGE) as isize
+        );
+        assert_eq!(vm.page_prot(start - PAGE), Some(RW));
+        assert_eq!(vm.page_prot(end), None);
+    }
+
+    #[test]
     fn file_request_preserves_descriptor_offset_and_previous_mapping_on_failure() {
         let mut vm = VmLayout::new(BASE);
         let req = [0, PAGE + 1, 3, MAP_SHARED, 7, 2 * PAGE];
@@ -260,6 +352,54 @@ mod tests {
             ),
             EOVERFLOW
         );
+    }
+
+    #[test]
+    fn mprotect_retains_guard_reservations_and_neighboring_permissions() {
+        let mut vm = VmLayout::new(BASE);
+        let addr = vm.mmap(args(0, 4 * PAGE, MAP_SHARED), |_, _, _| Ok(())) as usize;
+        let guard = addr + PAGE;
+        assert_eq!(
+            vm.mprotect(guard, PAGE + 1, 0, |range, prot| {
+                assert_eq!(range, guard..guard + 2 * PAGE);
+                assert_eq!(prot, 0);
+                Ok(())
+            }),
+            0
+        );
+        assert_eq!(vm.page_prot(addr), Some(3));
+        assert_eq!(vm.page_prot(guard), Some(0));
+        assert_eq!(vm.page_prot(guard + PAGE), Some(0));
+        assert_eq!(vm.page_prot(guard + 2 * PAGE), Some(3));
+        assert!(vm.page_shared(guard));
+        assert_eq!(
+            vm.mmap(
+                args(guard, PAGE, MAP_PRIVATE | MAP_FIXED_NOREPLACE),
+                |_, _, _| panic!()
+            ),
+            EEXIST
+        );
+        assert_eq!(vm.mprotect(guard + PAGE, PAGE, 3, |_, _| Ok(())), 0);
+        assert_eq!(vm.page_prot(guard), Some(0));
+        assert_eq!(vm.page_prot(guard + PAGE), Some(3));
+    }
+
+    #[test]
+    fn mprotect_rejects_unmapped_ranges_and_preserves_access_on_backend_error() {
+        let mut vm = VmLayout::new(BASE);
+        let addr = vm.mmap([0, PAGE, 1, MAP_SHARED, 3, 0], |_, _, _| Ok(())) as usize;
+        assert_eq!(vm.mprotect(addr, 0, 0, |_, _| panic!()), 0);
+        assert_eq!(protect_range(0, usize::MAX, 1), Err(ENOMEM));
+        assert_eq!(protect_range(addr, PAGE + 1, 3), Ok(addr..addr + 2 * PAGE));
+        assert_eq!(vm.mprotect(addr + 1, PAGE, 1, |_, _| panic!()), EINVAL);
+        assert_eq!(vm.mprotect(addr, PAGE, 8, |_, _| panic!()), EINVAL);
+        assert_eq!(vm.mprotect(BASE - PAGE, PAGE, 1, |_, _| panic!()), ENOMEM);
+        assert_eq!(vm.mprotect(addr, usize::MAX, 0, |_, _| panic!()), ENOMEM);
+        assert_eq!(vm.mprotect(addr, PAGE + 1, 0, |_, _| panic!()), ENOMEM);
+        assert_eq!(vm.mprotect(addr, PAGE, 3, |_, _| Err(-13)), -13);
+        assert_eq!(vm.page_prot(addr), Some(1));
+        assert!(vm.page_shared(addr));
+        assert_eq!(vm.page_prot(addr + PAGE), None);
     }
 
     #[test]

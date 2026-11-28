@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Rename entries within the per-run RAM namespace.
 use super::{
-    EBUSY, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, ENOTEMPTY, EROFS, Ext4, FIRST_INODE, FileState,
-    MAX_PATH, ReadAt, Result, User, fat,
+    EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, ENOTEMPTY, EROFS, Ext4, FIRST_INODE, FileState,
+    MAX_PATH, ReadAt, Result, User,
 };
 
 impl FileState {
@@ -28,9 +28,7 @@ impl FileState {
         if !directory && old_path.ends_with('/') {
             return Err(ENOTDIR);
         }
-        if source.inode == fat::FIRST {
-            return Err(EBUSY);
-        }
+        self.check_unmounted(source.inode)?;
         if source.inode < FIRST_INODE {
             return Err(EROFS);
         }
@@ -55,9 +53,7 @@ impl FileState {
             if target.is_directory() != directory {
                 return Err(if directory { ENOTDIR } else { EISDIR });
             }
-            if target.inode == fat::FIRST {
-                return Err(EBUSY);
-            }
+            self.check_unmounted(target.inode)?;
             if target.inode < FIRST_INODE {
                 return Err(EROFS);
             }

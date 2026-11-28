@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Thread exits clear a userspace word; only a completed process is waitable.
+use super::{Outcome, Run, TaskControlBlock, disk, process};
+use crate::mm::copy_to_user;
+use crate::task::{TaskStatus, manager};
+use alloc::sync::Arc;
+
+fn has_exited(task: &TaskControlBlock) -> bool {
+    matches!(
+        task.inner_exclusive_access().task_status,
+        TaskStatus::ExitedThread | TaskStatus::Zombie
+    )
+}
+
+fn clear_tid(task: &TaskControlBlock) {
+    let mut inner = task.inner_exclusive_access();
+    let address = core::mem::take(&mut inner.clear_child_tid);
+    if address != 0 {
+        let token = inner.get_user_token();
+        if copy_to_user(token, address as *mut u8, &[0; 4]).is_some() {
+            let key = inner.memory_set.futex_key(address, false);
+            drop(inner);
+            if let Ok(key) = key {
+                manager::wake_futex(&key, 1);
+            }
+        }
+    }
+}
+
+fn finish_worker(worker: &TaskControlBlock, leader: &TaskControlBlock) {
+    clear_tid(worker);
+    let mut inner = worker.inner_exclusive_access();
+    inner.task_status = TaskStatus::Zombie;
+    let mut group = leader.inner_exclusive_access();
+    group.cpu_times.add_user(inner.cpu_times.user);
+    group.cpu_times.add_system(inner.cpu_times.system);
+}
+
+/// Called by the current group on successful leader exec or a group exit.
+pub(super) fn stop_siblings(run: &Run, leader: &TaskControlBlock) {
+    // Remove timer and futex waiters before clearing TIDs can wake them.
+    manager::remove_group(leader.tgid());
+    for worker in run
+        .tasks()
+        .filter(|t| t.tgid() == leader.tgid() && t.getpid() != leader.tgid())
+    {
+        if !has_exited(worker) {
+            finish_worker(worker, leader);
+        }
+    }
+}
+
+pub(super) fn exit(run: &mut Run, task: &Arc<TaskControlBlock>, code: i32, whole_group: bool) {
+    let leader = run.leader(task.tgid());
+    if whole_group {
+        stop_siblings(run, &leader);
+    } else {
+        if task.getpid() == task.tgid() {
+            let mut inner = task.inner_exclusive_access();
+            inner.exit_code = code;
+            inner.task_status = TaskStatus::ExitedThread;
+        } else {
+            finish_worker(task, &leader);
+        }
+        if run
+            .tasks()
+            .any(|t| t.tgid() == task.tgid() && !has_exited(t))
+        {
+            if task.getpid() == task.tgid() {
+                clear_tid(task);
+            }
+            return;
+        }
+    }
+    clear_tid(&leader);
+    let status = if whole_group {
+        code
+    } else {
+        leader.inner_exclusive_access().exit_code
+    };
+    if run
+        .child
+        .as_ref()
+        .is_some_and(|root| Arc::ptr_eq(root, &leader))
+    {
+        run.outcome = Some(if status < 0 {
+            Outcome::Fault
+        } else {
+            Outcome::Exit(status)
+        });
+    } else {
+        disk::exit_files(leader.tgid());
+        process::finish_child(run, &leader, status);
+    }
+}

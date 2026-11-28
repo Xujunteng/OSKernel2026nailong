@@ -56,9 +56,21 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         return result;
     }
     match id {
-        101 => crate::task::disk_suite::nanosleep(args[0]),
-        SYSCALL_EXIT | 94 => sys_exit((args[0] & 0xff) as i32),
+        101 => crate::task::disk_suite::nanosleep(args[0], args[1]),
+        SYSCALL_EXIT => sys_exit((args[0] & 0xff) as i32),
+        94 => crate::task::disk_suite::exit_group((args[0] & 0xff) as i32),
+        96 => {
+            let task = crate::task::current_task().unwrap();
+            task.inner_exclusive_access().clear_child_tid = args[0];
+            task.getpid() as isize
+        }
+        98 => crate::task::disk_suite::futex::syscall(args),
         SYSCALL_YIELD => sys_yield(),
+        130 => crate::task::disk_suite::signals::tkill(args[0], args[1]),
+        134 => crate::task::disk_suite::signals::sigaction(args),
+        139 => crate::task::disk_suite::signals::sigreturn(),
+        135 => crate::task::disk_suite::child_signal::sigprocmask(args),
+        137 => crate::task::disk_suite::child_signal::sigtimedwait(args),
         153 => crate::task::disk_suite::times(args[0]),
         160 => {
             let uts = linux_process_abi::utsname(b"riscv64");
@@ -71,6 +83,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
                 None => -14,
             }
         }
+        163 | 164 | 261 => crate::task::disk_suite::rlimit::syscall(id, args),
         SYSCALL_GET_TIME => crate::linux_time_abi::gettimeofday(
             [args[0], args[1], args[2]],
             || Some(crate::timer::realtime_ns()),
@@ -83,9 +96,12 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
                 .ok_or(-14)
             },
         ),
-        SYSCALL_GETPID => sys_getpid(),
+        SYSCALL_GETPID => crate::task::current_task().unwrap().tgid() as isize,
+        175 => crate::mm::SUITE_UID as isize, // geteuid
+        177 => crate::mm::SUITE_GID as isize, // getegid
+        178 => sys_getpid(),
         173 => crate::task::disk_suite::parent_pid(),
-        214 | 215 | 222 => crate::task::current_task()
+        214 | 215 | 222 | 226 => crate::task::current_task()
             .expect("suite task")
             .inner_exclusive_access()
             .memory_set
@@ -98,8 +114,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
             Err(errno) => errno,
         },
         SYSCALL_WAITPID => {
-            if crate::task::current_task()
-                .expect("suite task")
+            if crate::task::disk_suite::current_leader()
                 .inner_exclusive_access()
                 .children
                 .is_empty()

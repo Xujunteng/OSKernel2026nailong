@@ -13,10 +13,14 @@ mod heap_allocator;
 #[cfg(feature = "disk-firstcase")]
 mod linux_elf;
 #[cfg(feature = "disk-suite")]
+pub(crate) use linux_elf::{RV_DISK_STACK_SIZE, SUITE_GID, SUITE_UID};
+#[cfg(feature = "disk-suite")]
 #[path = "../../../common/linux_vm.rs"]
 mod linux_vm;
 #[cfg(feature = "disk-suite")]
 mod linux_vm_pages;
+#[cfg(feature = "disk-suite")]
+pub(crate) use linux_vm_pages::FutexKey;
 mod memory_set;
 mod page_table;
 mod user_buffer;
@@ -25,13 +29,28 @@ pub use address::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
 use address::{StepByOne, VPNRange};
 pub use frame_allocator::{FrameTracker, frame_alloc};
 pub use memory_set::remap_test;
-pub use memory_set::{KERNEL_SPACE, MapPermission, MemorySet};
+pub use memory_set::{KERNEL_SPACE, MapPermission, MemorySet, TaskAddressSpace};
 pub use page_table::PageTableEntry;
 use page_table::{PTEFlags, PageTable};
 pub(crate) use page_table::{
     copy_to_user, read_user_c_string, translated_byte_buffer, writable_user_byte,
 };
 pub(crate) use user_buffer::{UserAccess, UserStringError};
+
+#[cfg(feature = "disk-suite")]
+pub(crate) const SIGNAL_RETURN_ADDR: usize = (1 << 38) - crate::config::PAGE_SIZE;
+
+#[cfg(feature = "disk-suite")]
+pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
+    address.is_multiple_of(2)
+        && user_buffer::user_buffer_end(address, 2).is_some()
+        && PageTable::from_token(token)
+            .translate(VirtAddr::from(address).floor())
+            .is_some_and(|pte| {
+                pte.flags()
+                    .contains(PTEFlags::V | PTEFlags::U | PTEFlags::X)
+            })
+}
 
 /// initiate heap allocator, frame allocator and kernel space
 pub fn init() {

@@ -48,6 +48,8 @@ mod config;
 mod device_tree;
 #[cfg(feature = "disk-readonly")]
 mod disk;
+#[cfg(feature = "disk-suite")]
+mod ipv4;
 mod lang_items;
 #[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_exec.rs"]
@@ -64,9 +66,9 @@ mod linux_times;
 mod loader;
 mod logging;
 pub mod mm;
-#[cfg(feature = "net-platform")]
+#[cfg(any(feature = "net-platform", feature = "disk-suite"))]
 mod net;
-#[cfg(feature = "net-platform")]
+#[cfg(any(feature = "net-platform", feature = "disk-suite"))]
 #[path = "../../common/net_wire.rs"]
 mod net_wire;
 #[cfg(feature = "net-platform")]

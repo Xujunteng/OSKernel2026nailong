@@ -45,6 +45,7 @@ impl Mmio {
 }
 
 impl Transport for Mmio {
+    #[cfg(feature = "net-platform")]
     fn name(&self) -> &'static str {
         if self.modern() { "mmio-v2" } else { "mmio-v1" }
     }
@@ -165,6 +166,7 @@ pub(crate) unsafe fn open() -> Result<Option<Link>, &'static str> {
     driver::Device::open(device).map(Some)
 }
 
+#[cfg(feature = "net-platform")]
 pub(super) fn probe() {
     // SAFETY: the boot hart owns the initialized address map and NIC.
     if let Some(device) = unsafe { open() }.expect("VirtIO network initialization") {

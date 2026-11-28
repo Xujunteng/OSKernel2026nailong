@@ -26,6 +26,7 @@ pub(crate) struct Addresses {
 }
 
 pub(crate) trait Transport {
+    #[cfg(any(target_arch = "loongarch64", feature = "net-platform"))]
     fn name(&self) -> &'static str;
     fn modern(&self) -> bool;
     fn status(&self) -> u8;
@@ -375,6 +376,7 @@ impl<T: Transport> crate::net_wire::Ethernet for Device<T> {
     }
 }
 
+#[cfg(any(target_arch = "loongarch64", feature = "net-platform"))]
 pub(super) fn probe<T: Transport>(mut device: Device<T>) -> Result<(), &'static str> {
     let mac = device.mac();
     crate::println!(

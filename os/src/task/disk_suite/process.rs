@@ -5,22 +5,36 @@ use crate::mm::{UserAccess, copy_to_user, translated_byte_buffer};
 use crate::task::{TaskContext, TaskStatus};
 use alloc::sync::Arc;
 
-const SIGCHLD: usize = 17;
+use super::child_signal::SIGCHLD;
 const CLONE_SETTLS: usize = 0x0008_0000;
 const CLONE_PARENT_SETTID: usize = 0x0010_0000;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+const CLONE_VM: usize = 0x100;
+const CLONE_FS: usize = 0x200;
+const CLONE_FILES: usize = 0x400;
+const CLONE_SIGHAND: usize = 0x800;
+const CLONE_THREAD: usize = 0x1_0000;
+const CLONE_SYSVSEM: usize = 0x4_0000;
+const CLONE_DETACHED: usize = 0x40_0000; // obsolete, ignored by Linux
+const THREAD_SHARING: usize = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
 const MAX_DESCENDANTS: usize = 8;
 
 pub(crate) fn clone_process(args: [usize; 6]) -> isize {
     let [flags, stack, parent_tid, tls, child_tid, _] = args;
     let supported = CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
-    if flags & 0xff != SIGCHLD || flags & !(0xff | supported) != 0 {
+    let thread = flags & THREAD_SHARING == THREAD_SHARING
+        && flags & !(THREAD_SHARING | CLONE_SYSVSEM | CLONE_DETACHED | supported) == 0;
+    let fork = flags & 0xff == SIGCHLD && flags & !(0xff | supported) == 0;
+    if !thread && !fork {
         super::missing_syscall(220);
         return -38;
     }
     if RUN.exclusive_access().descendants.len() >= MAX_DESCENDANTS {
         return -11;
+    }
+    if thread && stack == 0 {
+        return -22;
     }
     let parent = current_task().expect("clone from a suite task");
     let token = parent.inner_exclusive_access().get_user_token();
@@ -33,22 +47,30 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
     {
         return -14;
     }
-    if !parent
-        .inner_exclusive_access()
-        .memory_set
-        .can_clone_eagerly()
-    {
-        return -12;
-    }
-
-    // fork() copies the user pages and the trap frame after ecall advanced sepc.
-    let child = parent.fork();
+    let child = if thread {
+        match parent.clone_thread() {
+            Ok(task) => task,
+            Err(e) => return e,
+        }
+    } else {
+        if !parent
+            .inner_exclusive_access()
+            .memory_set
+            .can_clone_eagerly()
+        {
+            return -12;
+        }
+        parent.fork()
+    };
     let pid = child.getpid();
-    if let Err(error) = disk::fork_files(parent.getpid(), pid) {
+    let undo_fork = || {
         parent
             .inner_exclusive_access()
             .children
-            .retain(|p| !Arc::ptr_eq(p, &child));
+            .retain(|p| !Arc::ptr_eq(p, &child))
+    };
+    if !thread && let Err(error) = disk::fork_files(parent.tgid(), pid) {
+        undo_fork();
         return error;
     }
     let tid = (pid as i32).to_ne_bytes();
@@ -72,28 +94,29 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         || (flags & CLONE_PARENT_SETTID != 0
             && copy_to_user(token, parent_tid as *mut u8, &tid).is_none())
     {
-        disk::exit_files(pid);
-        parent
+        if !thread {
+            disk::exit_files(pid);
+            undo_fork();
+        }
+        return -14;
+    }
+    if !thread && parent.tgid() != parent.getpid() {
+        // wait4 and SIGCHLD belong to the creating process, even if a worker forked.
+        let leader = RUN.exclusive_access().leader(parent.tgid());
+        undo_fork();
+        child.inner_exclusive_access().parent = Some(Arc::downgrade(&leader));
+        leader
             .inner_exclusive_access()
             .children
-            .retain(|p| !Arc::ptr_eq(p, &child));
-        return -14;
+            .push(Arc::clone(&child));
     }
     RUN.exclusive_access().descendants.push(Arc::clone(&child));
     add_task(child);
     pid as isize
 }
 
-pub(super) fn finish_child(task: &Arc<TaskControlBlock>, code: i32) {
+pub(super) fn finish_child(run: &super::Run, task: &Arc<TaskControlBlock>, code: i32) {
     let mut inner = task.inner_exclusive_access();
-    if inner.clear_child_tid != 0 {
-        // Separate address spaces only; no other thread shares this futex.
-        let _ = copy_to_user(
-            inner.get_user_token(),
-            inner.clear_child_tid as *mut u8,
-            &[0; 4],
-        );
-    }
     inner.task_status = TaskStatus::Zombie;
     inner.exit_code = code;
     // wait4 needs the exit status only. Release this child's file-page pins
@@ -102,12 +125,28 @@ pub(super) fn finish_child(task: &Arc<TaskControlBlock>, code: i32) {
     for orphan in inner.children.drain(..) {
         orphan.inner_exclusive_access().parent = None;
     }
-    if let Some(parent) = inner.parent.as_ref().and_then(|p| p.upgrade()) {
+    let parent = inner.parent.as_ref().and_then(|p| p.upgrade());
+    let usage = inner.cpu_times;
+    drop(inner);
+    if let Some(parent) = parent {
+        let parent_pid = parent.tgid();
         let mut waiting = parent.inner_exclusive_access();
-        if waiting.task_status == TaskStatus::WaitingForChild {
-            waiting.task_status = TaskStatus::Ready;
-            drop(waiting);
-            add_task(parent);
+        if super::signals::auto_reap(&waiting) {
+            waiting.children.retain(|p| !Arc::ptr_eq(p, task));
+            task.inner_exclusive_access().parent = None;
+        }
+        let signal_waiter = super::signals::queue_child(&mut waiting, task.getpid(), code, usage);
+        drop(waiting);
+        if signal_waiter {
+            crate::task::manager::interrupt_for_signal(parent);
+        }
+        for waiter in run.tasks().filter(|p| p.tgid() == parent_pid) {
+            let mut inner = waiter.inner_exclusive_access();
+            if inner.task_status == TaskStatus::WaitingForChild {
+                inner.task_status = TaskStatus::Ready;
+                drop(inner);
+                add_task(Arc::clone(waiter));
+            }
         }
     }
 }
@@ -116,14 +155,14 @@ pub(crate) fn wait4(args: [usize; 6]) -> isize {
     let [selector, status, options, usage, _, _] = args;
     let selector = selector as i32;
     let options = options as u32;
-    // Every supported clone sends SIGCHLD and inherits the supervisor's process group.
+    // Only process leaders are waitable and inherit the supervisor's process group.
     let group = RUN.exclusive_access().pid.0 as i32;
     if selector < -1 && -selector != group || options & (3 << 30) == 1 << 31 {
         return -10;
     }
     loop {
         {
-            let parent = current_task().expect("wait4 from a suite task");
+            let parent = super::current_leader();
             let mut inner = parent.inner_exclusive_access();
             let matches =
                 |p: &Arc<TaskControlBlock>| selector <= 0 || p.getpid() == selector as usize;
@@ -140,7 +179,8 @@ pub(crate) fn wait4(args: [usize; 6]) -> isize {
                     return -95;
                 }
                 let child = &inner.children[index];
-                let encoded = (child.inner_exclusive_access().exit_code & 0xff) << 8;
+                let code = child.inner_exclusive_access().exit_code;
+                let encoded = if code < 0 { -code } else { (code & 0xff) << 8 };
                 if status != 0
                     && copy_to_user(
                         inner.get_user_token(),
@@ -164,6 +204,9 @@ pub(crate) fn wait4(args: [usize; 6]) -> isize {
             if options & 1 != 0 {
                 return 0;
             }
+        }
+        if super::signals::current_has_deliverable() {
+            return super::signals::ERESTARTSYS;
         }
         // Do not retain an Arc or a borrow across this switch. A timeout can
         // cancel the whole case, including parked stacks that never resume.

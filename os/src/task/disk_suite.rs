@@ -12,7 +12,13 @@ use alloc::vec::Vec;
 use core::ptr::addr_of_mut;
 use lazy_static::lazy_static;
 
+pub(crate) mod child_signal;
+pub(crate) mod futex;
 mod process;
+pub(crate) mod rlimit;
+mod signal_frame;
+pub(crate) mod signals;
+mod threads;
 pub(crate) use process::{clone_process, wait4};
 
 static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
@@ -21,6 +27,11 @@ static EXEC_INPUT: UPSafeCell<crate::linux_exec::ExecInput> =
     unsafe { UPSafeCell::new(crate::linux_exec::ExecInput::EMPTY) };
 
 pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
+    let task = current_task().expect("exec from a suite task");
+    // Changing a non-leader TID into the former leader PID requires de-threading.
+    if task.getpid() != task.tgid() {
+        return Err(-95);
+    }
     let mut input = EXEC_INPUT.exclusive_access();
     input.capture(args, disk::load_user_bytes)?;
     input.with_vectors(|path, argv, envp| {
@@ -28,9 +39,14 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         // before scheduling it. Only one synchronous exec can now use ELF.
         let buffer = unsafe { &mut *addr_of_mut!(ELF) };
         let size = disk::read_exec(path, buffer)?;
-        let (image, sp, entry) =
-            crate::mm::MemorySet::from_linux_exec(&buffer[..size], path, argv, envp)?;
-        let task = current_task().expect("running disk process");
+        let (image, sp, entry) = crate::mm::MemorySet::from_linux_exec(
+            &buffer[..size],
+            path,
+            argv,
+            envp,
+            rlimit::stack_soft_limit(),
+        )?;
+        threads::stop_siblings(&RUN.exclusive_access(), &task);
         task.replace_image(image, sp, entry);
         disk::close_on_exec();
         Ok(())
@@ -47,6 +63,28 @@ struct Run {
     missing: MissingSyscalls,
     // Last completed sleep is reported after the guest's own output frame.
     last_sleep: Option<(usize, usize, usize, usize)>,
+}
+
+impl Run {
+    fn tasks(&self) -> impl Iterator<Item = &Arc<TaskControlBlock>> {
+        self.child.iter().chain(&self.descendants)
+    }
+
+    fn leader(&self, tgid: usize) -> Arc<TaskControlBlock> {
+        self.tasks()
+            .find(|t| t.getpid() == tgid)
+            .cloned()
+            .expect("live thread group leader")
+    }
+}
+
+pub(crate) fn current_leader() -> Arc<TaskControlBlock> {
+    let task = current_task().expect("running process");
+    if task.tgid() == task.getpid() {
+        task
+    } else {
+        RUN.exclusive_access().leader(task.tgid())
+    }
 }
 
 lazy_static! {
@@ -147,7 +185,9 @@ fn run_case(case: &Case) -> Outcome {
             disk::discard_file_waiters();
             super::manager::discard_case_tasks();
             for process in &remaining {
-                if !process.inner_exclusive_access().is_zombie() {
+                if process.getpid() == process.tgid()
+                    && !process.inner_exclusive_access().is_zombie()
+                {
                     disk::exit_files(process.getpid());
                 }
             }
@@ -167,7 +207,7 @@ fn run_case(case: &Case) -> Outcome {
 
 /// Sleep on the hardware monotonic timer. An uninterrupted Linux nanosleep
 /// leaves the optional remainder untouched (it may alias the request).
-pub(crate) fn nanosleep(request: usize) -> isize {
+pub(crate) fn nanosleep(request: usize, remaining: usize) -> isize {
     let start = timer::get_time();
     let deadline = match crate::linux_sleep::deadline(
         request,
@@ -178,8 +218,30 @@ pub(crate) fn nanosleep(request: usize) -> isize {
         Ok(deadline) => deadline as usize,
         Err(errno) => return errno,
     };
-    super::sleep_until(deadline);
-    let woke = timer::get_time();
+    let woke = loop {
+        let now = timer::get_time();
+        if now >= deadline {
+            break now;
+        }
+        if signals::current_has_deliverable() {
+            if remaining != 0 {
+                let ticks = (deadline - now) as u64;
+                let hz = timer::frequency() as u64;
+                let seconds = (ticks / hz) as i64;
+                let nanos = (u128::from(ticks % hz) * 1_000_000_000 / u128::from(hz)) as i64;
+                let mut ts = [0u8; 16];
+                ts[..8].copy_from_slice(&seconds.to_le_bytes());
+                ts[8..].copy_from_slice(&nanos.to_le_bytes());
+                if crate::mm::copy_to_user(super::current_user_token(), remaining as *mut u8, &ts)
+                    .is_none()
+                {
+                    return -14;
+                }
+            }
+            return -4; // EINTR; Linux never automatically restarts nanosleep.
+        }
+        super::sleep_until(deadline);
+    };
     let pid = current_task().expect("resumed suite process").getpid();
     RUN.exclusive_access().last_sleep = Some((pid, start, deadline, woke));
     0
@@ -191,9 +253,23 @@ pub(crate) fn times(address: usize) -> isize {
     let mut inner = task.inner_exclusive_access();
     let now = timer::get_time() as u64;
     inner.charge_kernel_until(now);
-    let usage = inner.cpu_times;
     let token = inner.get_user_token();
     drop(inner);
+    let state = RUN.exclusive_access();
+    let leader = state.leader(task.tgid());
+    let mut usage = leader.inner_exclusive_access().cpu_times;
+    // Finished workers' ticks have already been transferred to the leader.
+    for worker in state
+        .tasks()
+        .filter(|p| p.tgid() == task.tgid() && p.getpid() != task.tgid())
+    {
+        let worker = worker.inner_exclusive_access();
+        if !worker.is_zombie() {
+            usage.add_user(worker.cpu_times.user);
+            usage.add_system(worker.cpu_times.system);
+        }
+    }
+    drop(state);
     crate::linux_times::times(
         address,
         usage,
@@ -204,7 +280,7 @@ pub(crate) fn times(address: usize) -> isize {
 }
 
 pub(crate) fn parent_pid() -> isize {
-    let task = current_task().expect("active suite task");
+    let task = current_leader();
     if let Some(parent) = &task.inner_exclusive_access().parent {
         return parent.upgrade().map_or(0, |p| p.getpid() as isize);
     }
@@ -229,16 +305,21 @@ pub(crate) fn missing_syscall(id: usize) {
     RUN.exclusive_access().missing.record(id);
 }
 
+pub(crate) fn exit_group(code: i32) -> ! {
+    exit_task(Outcome::Exit(code), true)
+}
+
 pub(crate) fn exit(outcome: Outcome) -> ! {
+    exit_task(outcome, false)
+}
+
+fn exit_task(outcome: Outcome, group: bool) -> ! {
     let task = take_current_task().expect("active suite task");
     {
         let mut state = RUN.exclusive_access();
-        let root = state.child.as_ref().is_some_and(|p| Arc::ptr_eq(p, &task));
-        if root || !matches!(outcome, Outcome::Exit(_)) {
-            state.outcome = Some(outcome);
-        } else if let Outcome::Exit(code) = outcome {
-            disk::exit_files(task.getpid());
-            process::finish_child(&task, code);
+        match outcome {
+            Outcome::Exit(code) => threads::exit(&mut state, &task, code, group),
+            failure => state.outcome = Some(failure),
         }
     }
     drop(task);

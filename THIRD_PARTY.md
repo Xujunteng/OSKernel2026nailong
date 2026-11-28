@@ -72,3 +72,11 @@ C 的 LA 独立读盘探针以 GPL-3.0-only 提供。沿用本队 RV 探针的�
 C 第三轮在既有 GPL-3.0-only 块驱动增加 VirtIO 1.2 节 5.2 的 OUT/FLUSH 请求和缓存失效。FAT32 写入继续使用第二轮的盘面格式与分区解析，新增代码按 GPL-3.0-only 提供。原盘及公开判分器固定为第二轮版本，运行器只从原盘调用脚本。 [OASIS VirtIO 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
 
 2026-11-28，A 按 [OASIS VirtIO 1.2 §4.1.4、§5.4](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 自行实现 LoongArch PCI 熵设备轮询驱动，复用本仓库的 BAR 与 DMA 接口。无新增第三方源码或依赖。
+
+RISC-V 盘内 UDP 复用 A 的以太帧适配、VirtIO 队列和 MMIO 传输代码（GPL-3.0-only）。`os/Cargo.lock` 固定 smoltcp 0.12.0（0BSD）。此构建启用 IPv4、以太网、IP 回环、UDP 和动态缓冲区。系统使用 QEMU 用户网络的默认来宾地址 10.0.2.15/24 和网关 10.0.2.2。[A 的固定提交](https://github.com/Xujunteng/OSKernel2026nailong/tree/cd5a56b8ebd3e7a0eaad19a8b95b24f3a22cb169) · [smoltcp 上游](https://github.com/smoltcp-rs/smoltcp/tree/v0.12.0)
+
+网络依赖沿用 A 的原版 vendor（byteorder、cfg-if、hash32、heapless、managed 和 stable_deref_trait）。`alloc` 特性使 Cargo 额外解析可选的 defmt 依赖。对应发布包的版本和 SHA-256 来自 `vendor/smoltcp/Cargo.lock`，包括 defmt 0.3.8、defmt-macros 0.3.7、defmt-parser 0.3.4、proc-macro-error 和 proc-macro-error-attr 1.0.4、syn 1.0.109、thiserror 和 thiserror-impl 1.0.56、version_check 0.9.4。vendor 保留源码及许可证，原包 SHA-256 与逐文件 SHA-256 保存在各包的 `.cargo-checksum.json`，评测恢复清单由 `python3 scripts/restore_judge_cargo.py --capture` 生成。
+
+RISC-V 盘内 TCP 沿用同一版本 smoltcp 及上述网卡适配，启用 `socket-tcp`。回环与 VirtIO 使用相同的 TCP 状态机，本地接口为监听队列、文件描述符收发和关闭保留各连接的 smoltcp socket。
+
+B 的盘内 stat 复用 C 在 #24 提交的 /dev/null 字符设备、设备号编码和原生读写测试。在 B 的 RISC-V 命名空间中将该设备与已有的 /dev/shm 注册到同一个目录；进程有效身份与 ELF 辅助向量使用相同的 UID 和 GID。[C 的原提交](https://github.com/Xujunteng/OSKernel2026nailong/commit/b0271cb93066e250e38626ca53cbe9eeeaac4d7e)

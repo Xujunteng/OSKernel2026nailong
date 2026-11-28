@@ -25,12 +25,9 @@ pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<
     if !node.is_directory() {
         return Err(ext4::Error::NotDirectory);
     }
-    let mut files = FILES.exclusive_access();
-    files
-        .attach_rtc(&mut fs, read_rtc)
-        .map_err(|_| ext4::Error::Io)?;
-    files.start_case(node.inode, workspace);
-    Ok(())
+    FILES
+        .exclusive_access()
+        .start_rv_case(&mut fs, node.inode, workspace, read_rtc)
 }
 
 fn read_rtc() -> Option<[u8; 36]> {
@@ -42,10 +39,16 @@ fn with_files<T>(
 ) -> Result<T, isize> {
     let mut disk = DISK.exclusive_access();
     let mut fs = ext4::Ext4::open_quiet(disk.as_mut().ok_or(-5isize)?).map_err(|_| -5isize)?;
+    with_process_files(|files| op(files, &mut fs))
+}
+
+fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) -> Result<T, isize> {
     let mut files = FILES.exclusive_access();
     let task = crate::task::current_task().expect("running disk process");
-    files.select_process(task.getpid())?;
-    op(&mut files, &mut fs)
+    // All supported CLONE_THREAD tasks also share CLONE_FILES and CLONE_FS:
+    // new descriptors, close and chdir operate on the same process slot.
+    files.select_process(task.tgid())?;
+    op(&mut files)
 }
 
 lazy_static! {
@@ -63,6 +66,11 @@ pub(crate) fn discard_file_waiters() {
 }
 
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
+    if matches!(id, 63..=66 | 198 | 200..=210 | 242)
+        && let Some(value) = socket_call(id, args)
+    {
+        return Some(value);
+    }
     FileState::handles(id).then(|| file_transfer(id, args).unwrap_or_else(|error| error))
 }
 
@@ -81,27 +89,86 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         None
     };
     loop {
-        let (result, before, after) = with_files(|files, fs| {
+        let (result, before, after, sockets) = with_files(|files, fs| {
             let before = files.pipe_generation();
-            let result = if id == 73 {
+            let (result, sockets) = if id == 73 {
                 let expired = deadline.is_some_and(|end| timer::get_time() >= end);
-                files
-                    .poll_ready::<UserMemory>(ptr, nfds, expired)?
-                    .map(|count| count as isize)
+                let (result, sockets) = files.poll_ready::<UserMemory>(ptr, nfds, expired)?;
+                (result.map(|count| count as isize), sockets)
             } else {
-                files.syscall_may_block::<UserMemory, _>(fs, id, args)
+                (
+                    files.syscall_may_block::<UserMemory, _>(fs, id, args),
+                    false,
+                )
             };
-            Ok((result, before, files.pipe_generation()))
+            Ok((result, before, files.pipe_generation(), sockets))
         })?;
         notify_pipe_change(before, after);
         if let Some(value) = result {
             return Ok(value);
+        }
+        if sockets {
+            if crate::task::disk_suite::signals::current_has_deliverable() {
+                return Err(-4);
+            }
+            sleep_for_network(deadline);
+            continue;
         }
         // All VFS and disk borrows ended above. A checks and enqueues on the
         // same hart with interrupts masked, then we rescan after waking.
         PIPE_WAITERS.park_if_until(deadline, || {
             FILES.exclusive_access().pipe_generation() == after
         });
+    }
+}
+
+fn sleep_for_network(deadline: Option<usize>) {
+    // The VirtIO driver is polled; let other tasks run between polls.
+    let now = crate::timer::get_time();
+    let next = now.saturating_add((crate::timer::frequency() / 1000).max(1));
+    crate::task::sleep_until(deadline.unwrap_or(usize::MAX).min(next));
+}
+
+/// Wait outside both the VFS and network borrows so another thread can send.
+/// Check the original socket ID after waking in case its fd was closed/reused.
+fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
+    use super::vfs::rv_socket::Attempt;
+    use crate::{task, timer};
+    let mut expected = None;
+    let mut deadline = None;
+    loop {
+        let result =
+            with_process_files(|files| files.socket_call::<UserMemory>(id, args, expected));
+        let attempt = match result {
+            Ok(attempt) => attempt?,
+            Err(e) => return Some(e),
+        };
+        match attempt {
+            Attempt::Done(count) => return Some(count as isize),
+            Attempt::Wait { socket, timeout_us } => {
+                let now = timer::get_time();
+                if expected.is_none()
+                    && let Some(timeout_us) = timeout_us
+                {
+                    let ticks = (u128::from(timeout_us) * timer::frequency() as u128)
+                        .div_ceil(1_000_000)
+                        .min(usize::MAX as u128) as usize;
+                    deadline = Some(now.saturating_add(ticks));
+                }
+                if deadline.is_some_and(|end| now >= end) {
+                    return Some(if id == 203 { -115 } else { -11 });
+                }
+                if task::disk_suite::signals::current_has_deliverable() {
+                    return Some(if deadline.is_some() {
+                        -4
+                    } else {
+                        task::disk_suite::signals::ERESTARTSYS
+                    });
+                }
+                expected = Some(socket);
+                sleep_for_network(deadline);
+            }
+        }
     }
 }
 
@@ -161,6 +228,10 @@ impl PinnedFilePage {
             }
             Ok(())
         })
+    }
+
+    pub(crate) fn may_write(&self) -> bool {
+        self.0.may_write
     }
 
     pub(crate) fn ppn(&self) -> mm::PhysPageNum {

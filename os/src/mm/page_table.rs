@@ -87,6 +87,49 @@ impl PageTable {
         self.find_pte_create(vpn).map(|_| ())
     }
 
+    /// Change permissions of already populated user image or main-stack pages.
+    /// A non-valid U-only entry retains its frame while PROT_NONE is in force.
+    /// Unmapped guard pages have no such entry and cannot gain permissions here.
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn protect_image(
+        &mut self,
+        range: core::ops::Range<usize>,
+        prot: u8,
+    ) -> Result<(), isize> {
+        let vpns = range
+            .step_by(PAGE_SIZE)
+            .map(|addr| VirtAddr::from(addr).floor());
+        for vpn in vpns.clone() {
+            if !self
+                .translate(vpn)
+                .is_some_and(|pte| pte.flags().contains(PTEFlags::U))
+            {
+                return Err(-12);
+            }
+        }
+        let flags = if prot == 0 {
+            PTEFlags::U
+        } else {
+            super::linux_vm_pages::leaf_flags(prot) | PTEFlags::V
+        };
+        for vpn in vpns {
+            let pte = self.find_pte(vpn).expect("validated user image page");
+            *pte = PageTableEntry::new(pte.ppn(), flags);
+        }
+        Ok(())
+    }
+
+    /// Copy a framed parent page into a newly allocated child frame. A single
+    /// area may contain pages whose permissions were changed after ELF loading.
+    pub(super) fn copy_framed_page(&mut self, parent: &Self, vpn: VirtPageNum) {
+        let src = parent.translate(vpn).expect("parent area lost its frame");
+        let dst = self.find_pte(vpn).expect("child area lost its frame");
+        let ppn = dst.ppn();
+        ppn.get_bytes_array()
+            .copy_from_slice(src.ppn().get_bytes_array());
+        *dst = PageTableEntry::new(ppn, src.flags());
+    }
+
     pub fn new() -> Self {
         let frame = frame_alloc().unwrap();
         PageTable {
@@ -144,13 +187,17 @@ impl PageTable {
     #[allow(unused)]
     pub fn map(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
         let pte = self.find_pte_create(vpn).unwrap();
-        assert!(!pte.is_valid(), "vpn {:?} is mapped before mapping", vpn);
+        assert_eq!(pte.bits, 0, "vpn {:?} is mapped before mapping", vpn);
         *pte = PageTableEntry::new(ppn, flags | PTEFlags::V);
     }
     #[allow(unused)]
     pub fn unmap(&mut self, vpn: VirtPageNum) {
         let pte = self.find_pte(vpn).unwrap();
-        assert!(pte.is_valid(), "vpn {:?} is invalid before unmapping", vpn);
+        assert!(
+            pte.is_valid() || pte.flags() == PTEFlags::U,
+            "vpn {:?} is unmapped before unmapping",
+            vpn
+        );
         *pte = PageTableEntry::empty();
     }
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {

@@ -18,8 +18,8 @@ const ENOTTY: isize = -25;
 
 #[derive(Clone, Copy)]
 pub(super) struct Rtc {
-    directory: u32,
-    read_time: fn() -> Option<[u8; 36]>,
+    pub(super) directory: u32,
+    pub(super) read_time: fn() -> Option<[u8; 36]>,
 }
 
 pub(super) type DeviceEntry = (u32, u8, &'static [u8]);
