@@ -17,7 +17,7 @@ mod ram;
 #[path = "vfs/rename.rs"]
 mod rename;
 #[path = "vfs/rtc.rs"]
-mod rtc;
+pub(super) mod rtc;
 #[path = "vfs/statfs.rs"]
 mod statfs;
 #[path = "vfs/times.rs"]
@@ -295,8 +295,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 34..=36 | 38 | 43 | 44 | 46 | 48 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
-            || (id == 29 && cfg!(any(target_arch = "loongarch64", test)))
+        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38 | 43 | 44 | 46 | 48 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
     }
 
     #[cfg(test)]

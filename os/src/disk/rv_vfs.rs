@@ -34,8 +34,16 @@ pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<
     if !node.is_directory() {
         return Err(ext4::Error::NotDirectory);
     }
-    FILES.exclusive_access().start_case(node.inode, workspace);
+    let mut files = FILES.exclusive_access();
+    files
+        .attach_rtc(&mut fs, read_rtc)
+        .map_err(|_| ext4::Error::Io)?;
+    files.start_case(node.inode, workspace);
     Ok(())
+}
+
+fn read_rtc() -> Option<[u8; 36]> {
+    super::vfs::rtc::calendar_from_epoch(timer::realtime_ns() / 1_000_000_000)
 }
 
 fn with_files<T>(
