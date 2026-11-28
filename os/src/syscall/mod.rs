@@ -49,6 +49,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 3]) -> isize {
 /// ABI from the embedded teaching programs.
 #[cfg(feature = "disk-suite")]
 pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
+    use crate::task::disk_suite::{child_signal, signals};
     if let Some(result) = crate::disk::file_syscall(id, args) {
         if result == -38 {
             crate::task::disk_suite::missing_syscall(id);
@@ -56,9 +57,25 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         return result;
     }
     match id {
-        101 => crate::task::disk_suite::nanosleep(args[0]),
+        101 => crate::task::disk_suite::nanosleep(args[0], args[1]),
         SYSCALL_EXIT | 94 => sys_exit((args[0] & 0xff) as i32),
         SYSCALL_YIELD => sys_yield(),
+        129 | 130 => signals::send(args[0], args[1], id == 130),
+        131 => {
+            // This profile has one thread per process; TGID must match TID.
+            if args[0] as i32 <= 0 || args[1] as i32 <= 0 {
+                -22
+            } else if args[0] as i32 != args[1] as i32 {
+                -3
+            } else {
+                signals::send(args[1], args[2], true)
+            }
+        }
+        134 => signals::sigaction(args),
+        135 => child_signal::sigprocmask(args),
+        136 => signals::sigpending(args[0], args[1]),
+        137 => child_signal::sigtimedwait(args),
+        139 => signals::sigreturn(),
         153 => crate::task::disk_suite::times(args[0]),
         160 => {
             let uts = linux_process_abi::utsname(b"riscv64");

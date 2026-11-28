@@ -102,12 +102,20 @@ pub(super) fn finish_child(task: &Arc<TaskControlBlock>, code: i32) {
     for orphan in inner.children.drain(..) {
         orphan.inner_exclusive_access().parent = None;
     }
-    if let Some(parent) = inner.parent.as_ref().and_then(|p| p.upgrade()) {
+    let parent = inner.parent.as_ref().and_then(|p| p.upgrade());
+    let usage = inner.cpu_times;
+    drop(inner);
+    if let Some(parent) = parent {
         let mut waiting = parent.inner_exclusive_access();
-        if waiting.task_status == TaskStatus::WaitingForChild {
-            waiting.task_status = TaskStatus::Ready;
-            drop(waiting);
-            add_task(parent);
+        if super::signals::auto_reap(&waiting) {
+            waiting.children.retain(|p| !Arc::ptr_eq(p, task));
+            task.inner_exclusive_access().parent = None;
+        }
+        let signal_wake = super::signals::queue_child(&mut waiting, task.getpid(), code, usage);
+        let wake = waiting.task_status == TaskStatus::WaitingForChild || signal_wake;
+        drop(waiting);
+        if wake {
+            crate::task::manager::interrupt_for_signal(parent);
         }
     }
 }
@@ -140,7 +148,8 @@ pub(crate) fn wait4(args: [usize; 6]) -> isize {
                     return -95;
                 }
                 let child = &inner.children[index];
-                let encoded = (child.inner_exclusive_access().exit_code & 0xff) << 8;
+                let code = child.inner_exclusive_access().exit_code;
+                let encoded = if code < 0 { -code } else { (code & 0xff) << 8 };
                 if status != 0
                     && copy_to_user(
                         inner.get_user_token(),
@@ -164,6 +173,9 @@ pub(crate) fn wait4(args: [usize; 6]) -> isize {
             if options & 1 != 0 {
                 return 0;
             }
+        }
+        if super::signals::interrupted() {
+            return super::signals::ERESTARTSYS;
         }
         // Do not retain an Arc or a borrow across this switch. A timeout can
         // cancel the whole case, including parked stacks that never resume.

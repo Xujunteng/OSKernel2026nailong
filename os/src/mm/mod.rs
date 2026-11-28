@@ -33,6 +33,21 @@ pub(crate) use page_table::{
 };
 pub(crate) use user_buffer::{UserAccess, UserStringError};
 
+#[cfg(feature = "disk-suite")]
+pub(crate) const SIGNAL_RETURN_ADDR: usize = (1 << 38) - crate::config::PAGE_SIZE;
+
+#[cfg(feature = "disk-suite")]
+pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
+    address.is_multiple_of(2)
+        && user_buffer::user_buffer_end(address, 2).is_some()
+        && PageTable::from_token(token)
+            .translate(VirtAddr::from(address).floor())
+            .is_some_and(|pte| {
+                pte.flags()
+                    .contains(PTEFlags::V | PTEFlags::U | PTEFlags::X)
+            })
+}
+
 /// initiate heap allocator, frame allocator and kernel space
 pub fn init() {
     heap_allocator::init_heap();

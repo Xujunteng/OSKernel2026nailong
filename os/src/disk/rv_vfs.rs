@@ -6,9 +6,15 @@ use super::{
 };
 use crate::mm::{self, UserAccess, UserStringError};
 use crate::sync::UPSafeCell;
+use crate::task::disk_suite::signals;
 use crate::task::{WaitQueue, current_user_token};
 use crate::timer;
 use lazy_static::lazy_static;
+
+const PPOLL: usize = 73;
+const EINTR: isize = -4;
+const EPIPE: isize = -32;
+
 static mut FILE_PAGES: FilePages = FilePages::new();
 // SAFETY: FILES exclusively owns the static page pool. Only this hart's boot
 // runner and synchronous syscalls operate on FILES, with the user task stopped.
@@ -59,27 +65,49 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
 }
 
 fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
-    let [ptr, nfds, timeout, sigmask, ..] = args;
-    let deadline = if id == 73 {
-        let start = timer::get_time() as u128;
-        FileState::poll_timeout::<UserMemory>(timeout, sigmask)?.map(|duration| {
-            let ticks = (duration
-                .as_nanos()
-                .saturating_mul(timer::frequency() as u128))
-            .div_ceil(1_000_000_000);
-            start.saturating_add(ticks).min(usize::MAX as u128) as usize
-        })
-    } else {
-        None
-    };
+    if id != PPOLL {
+        return transfer_until(id, args, None);
+    }
+    let [_, _, timeout, sigmask, sigsetsize, _] = args;
+    let duration = FileState::poll_timeout::<UserMemory>(timeout)?;
+    let start = timer::get_time();
+    let frequency = timer::frequency() as u128;
+    let deadline = duration.map(|limit| {
+        let ticks = (limit.as_nanos() * frequency).div_ceil(1_000_000_000);
+        (start as u128 + ticks).min(usize::MAX as u128) as usize
+    });
+    let old_mask = signals::begin_poll_mask(sigmask, sigsetsize)?;
+    let result = transfer_until(id, args, deadline);
+    signals::end_poll_mask(old_mask, result == Err(EINTR));
+
+    if let Some(limit) = duration {
+        let elapsed_ticks = timer::get_time().saturating_sub(start) as u128;
+        let nanos = limit
+            .as_nanos()
+            .saturating_sub(elapsed_ticks * 1_000_000_000 / frequency);
+        let mut remaining = [0; 16];
+        remaining[..8].copy_from_slice(&((nanos / 1_000_000_000) as i64).to_le_bytes());
+        remaining[8..].copy_from_slice(&((nanos % 1_000_000_000) as i64).to_le_bytes());
+        // Raw Linux ppoll updates a writable timeout, including on EINTR. If
+        // the input was read-only, preserve the result of the poll itself.
+        let _ = UserMemory::store(timeout, &remaining);
+    }
+    result
+}
+
+fn transfer_until(id: usize, args: [usize; 6], deadline: Option<usize>) -> Result<isize, isize> {
     loop {
         let (result, before, after) = with_files(|files, fs| {
             let before = files.pipe_generation();
-            let result = if id == 73 {
+            let result = if id == PPOLL {
                 let expired = deadline.is_some_and(|end| timer::get_time() >= end);
-                files
-                    .poll_ready::<UserMemory>(ptr, nfds, expired)?
-                    .map(|count| count as isize)
+                let interrupted = signals::interrupted();
+                let ready =
+                    files.poll_ready::<UserMemory>(args[0], args[1], expired || interrupted)?;
+                if ready == Some(0) && interrupted {
+                    return Err(EINTR);
+                }
+                ready.map(|count| count as isize)
             } else {
                 files.syscall_may_block::<UserMemory, _>(fs, id, args)
             };
@@ -87,12 +115,20 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         })?;
         notify_pipe_change(before, after);
         if let Some(value) = result {
+            if value == EPIPE {
+                signals::broken_pipe();
+            }
             return Ok(value);
+        }
+        if id != PPOLL && signals::interrupted() {
+            // trap return decides between restarting this transfer and EINTR
+            // according to the action of the signal actually delivered.
+            return Err(signals::ERESTARTSYS);
         }
         // All VFS and disk borrows ended above. A checks and enqueues on the
         // same hart with interrupts masked, then we rescan after waking.
         PIPE_WAITERS.park_if_until(deadline, || {
-            FILES.exclusive_access().pipe_generation() == after
+            FILES.exclusive_access().pipe_generation() == after && !signals::interrupted()
         });
     }
 }

@@ -26,7 +26,7 @@ use core::arch::{asm, global_asm};
 use riscv::interrupt::{Exception, Interrupt, Trap};
 use riscv::register::{mtvec::TrapMode, scause, sie, stval, stvec};
 
-global_asm!(include_str!("trap.S"));
+global_asm!(include_str!("trap.S"), disk_fp = const cfg!(feature = "disk-suite") as usize);
 /// initialize CSR `stvec` as the entry of `__alltraps`
 pub fn init() {
     set_kernel_trap_entry();
@@ -88,7 +88,20 @@ pub fn trap_handler() -> ! {
             );
             // cx is changed during sys_exec, so we have to call it again
             cx = current_trap_cx();
-            cx.x[10] = result as usize;
+            #[cfg(feature = "disk-suite")]
+            if result == crate::task::disk_suite::signals::ERESTARTSYS {
+                if crate::task::disk_suite::signals::restart_syscall() {
+                    cx.sepc -= 4;
+                } else {
+                    cx.x[10] = (-4isize) as usize;
+                }
+            } else {
+                cx.x[10] = result as usize;
+            }
+            #[cfg(not(feature = "disk-suite"))]
+            {
+                cx.x[10] = result as usize;
+            }
             #[cfg(all(feature = "timer-platform", not(feature = "disk-suite")))]
             if id == crate::syscall::SYSCALL_FORK {
                 crate::timer::after_fork(result);
@@ -150,6 +163,8 @@ pub fn trap_return() -> ! {
         crate::timer::verify_sleep_once();
         crate::timer::on_return();
     }
+    #[cfg(feature = "disk-suite")]
+    crate::task::disk_suite::signals::deliver_current();
     set_user_trap_entry();
     let trap_cx_ptr = TRAP_CONTEXT;
     let user_satp = current_user_token();

@@ -69,6 +69,20 @@ pub(super) fn cancel_sleep(task: &Arc<TaskControlBlock>) {
         .retain(|(_, sleeper)| !Arc::ptr_eq(task, sleeper));
 }
 
+/// Wake exactly once. A resumed file waiter removes its old event-queue entry.
+#[cfg(feature = "disk-suite")]
+pub(super) fn interrupt_for_signal(task: Arc<TaskControlBlock>) {
+    let mut inner = task.inner_exclusive_access();
+    match inner.task_status {
+        TaskStatus::Sleeping | TaskStatus::WaitingForSignal(_) => cancel_sleep(&task),
+        TaskStatus::Blocked | TaskStatus::WaitingForChild => {}
+        _ => return,
+    }
+    inner.task_status = TaskStatus::Ready;
+    drop(inner);
+    add_task(task);
+}
+
 ///Interface offered to pop the first task
 pub fn fetch_task() -> Option<Arc<TaskControlBlock>> {
     TASK_MANAGER.exclusive_access().fetch()

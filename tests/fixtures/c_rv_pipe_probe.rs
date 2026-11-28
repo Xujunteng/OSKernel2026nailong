@@ -36,8 +36,8 @@ struct PollFd {
     revents: u16,
 }
 
-fn poll(fd: &mut PollFd, timeout: Option<[i64; 2]>) -> isize {
-    let ptr = timeout.as_ref().map_or(0, |time| time.as_ptr() as usize);
+fn poll(fd: &mut PollFd, timeout: Option<&mut [i64; 2]>) -> isize {
+    let ptr = timeout.map_or(0, |time| time.as_mut_ptr() as usize);
     syscall(73, [fd as *mut PollFd as usize, 1, ptr, 0, 0])
 }
 
@@ -79,11 +79,15 @@ extern "C" fn _start() -> ! {
         events: 1,
         revents: !0,
     };
-    expect(poll(&mut pfd, Some([0, 0])), 0, 4);
+    expect(poll(&mut pfd, Some(&mut [0, 0])), 0, 4);
     expect(pfd.revents as isize, 0, 5);
-    expect(poll(&mut pfd, Some([0, 1_000_000_000])), -22, 6);
+    expect(poll(&mut pfd, Some(&mut [0, 1_000_000_000])), -22, 6);
     let start = now_ms();
-    expect(poll(&mut pfd, Some([0, 20_000_000])), 0, 7);
+    let mut limit = [0, 20_000_000];
+    expect(poll(&mut pfd, Some(&mut limit)), 0, 7);
+    if limit != [0, 0] {
+        finish(49);
+    }
     if now_ms() - start < 19 {
         finish(8);
     }
@@ -119,7 +123,11 @@ extern "C" fn _start() -> ! {
     close(ack_read, 29);
     pfd.fd = reader as i32;
     let start = now_ms();
-    expect(poll(&mut pfd, Some([2, 0])), 1, 30);
+    let mut limit = [2, 0];
+    expect(poll(&mut pfd, Some(&mut limit)), 1, 30);
+    if !(limit > [0, 0] && limit < [2, 0]) {
+        finish(50);
+    }
     if !(20..1_500).contains(&(now_ms() - start)) {
         finish(31);
     }
@@ -141,11 +149,28 @@ extern "C" fn _start() -> ! {
     expect(status as isize, 0, 39);
     close(ack_write, 40);
     close(reader, 41);
+    // Keep SIGPIPE pending so this process can observe EPIPE repeatedly
+    // while checking the pipe slots can be reused.
+    let sigpipe_mask = 1u64 << (13 - 1);
+    expect(
+        syscall(135, [0, &sigpipe_mask as *const u64 as usize, 0, 8, 0]),
+        0,
+        48,
+    );
     for _ in 0..9 {
         let [reader, writer] = pipe(0, 42);
         close(reader, 43);
         expect(write(writer), -32, 44);
         close(writer, 45);
+    }
+    let mut pending = 0u64;
+    expect(
+        syscall(136, [&mut pending as *mut u64 as usize, 8, 0, 0, 0]),
+        0,
+        51,
+    );
+    if pending & sigpipe_mask == 0 {
+        finish(52);
     }
     let marker = b"C RV pipe verified wake, timeout, and EOF\n";
     expect(
