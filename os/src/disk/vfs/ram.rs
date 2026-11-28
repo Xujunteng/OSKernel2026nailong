@@ -45,6 +45,9 @@ impl FilePages {
 /// reference on fork or shares ownership of this one until the final unmap.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FilePage {
+    // A shared mapping keeps the access mode of its original open description
+    // even after close, dup, or fork. The disk cache is always read-only.
+    pub(crate) may_write: bool,
     inode: u32,
     slot: u16,
     generation: u64,
@@ -433,6 +436,7 @@ impl Ram {
         // The number of live PTEs is bounded by the suite VM arenas/tasks.
         self.pins[slot] = self.pins[slot].checked_add(1).expect("file map refcount");
         FilePage {
+            may_write: false,
             inode,
             slot: slot as u16,
             generation: self.generation,

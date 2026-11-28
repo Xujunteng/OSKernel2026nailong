@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Physical backing for the disk suite's heap, anonymous VMAs and shared files.
-use super::linux_vm::{ARENA_PAGES, FileMapping, PAGE, VmLayout};
+use super::linux_vm::{ARENA_PAGES, FileMapping, PAGE, VmLayout, protect_range};
 use super::{FrameTracker, PTEFlags, PageTable, PhysPageNum, VirtAddr, frame_alloc};
 use crate::disk::PinnedFilePage;
 use alloc::sync::Arc;
@@ -58,7 +58,7 @@ impl UserPage {
 #[derive(Default)]
 struct UserPages(Vec<UserPage>);
 
-fn leaf_flags(prot: u8) -> PTEFlags {
+pub(super) fn leaf_flags(prot: u8) -> PTEFlags {
     let mut flags = PTEFlags::U;
     if prot & 3 != 0 {
         // Sv39 reserves W without R.
@@ -85,14 +85,65 @@ impl UserPages {
         });
     }
 
+    fn protect(
+        &mut self,
+        table: &mut PageTable,
+        range: Range<usize>,
+        prot: u8,
+    ) -> Result<(), isize> {
+        let existing = self.0.iter().filter(|p| range.contains(&p.addr));
+        if prot & 2 != 0
+            && existing
+                .clone()
+                .any(|p| matches!(&p.backing, Backing::File(f) if !f.may_write()))
+        {
+            return Err(-13); // EACCES
+        }
+
+        // Only previously untouched private PROT_NONE pages lack backing.
+        // Acquire *all* needed resources before changing any existing leaf.
+        if prot != 0 {
+            let missing = range.len() / PAGE - existing.count();
+            self.0.try_reserve(missing).map_err(|_| ENOMEM)?;
+            let mut fresh = Vec::new();
+            fresh.try_reserve_exact(missing).map_err(|_| ENOMEM)?;
+            for addr in range.clone().step_by(PAGE) {
+                table
+                    .prepare_leaf(VirtAddr::from(addr).floor())
+                    .ok_or(ENOMEM)?;
+                if missing != 0 && !self.0.iter().any(|p| p.addr == addr) {
+                    fresh.push(UserPage {
+                        addr,
+                        backing: Backing::Anonymous(Arc::new(frame_alloc().ok_or(ENOMEM)?)),
+                        prot: 0,
+                    });
+                }
+            }
+            self.0.append(&mut fresh);
+        }
+        for page in self
+            .0
+            .iter_mut()
+            .filter(|p| range.contains(&p.addr) && p.prot != prot)
+        {
+            page.unmap(table);
+            page.prot = prot;
+            page.map(table);
+        }
+        Ok(())
+    }
+
     fn replace(
         &mut self,
         table: &mut PageTable,
         range: Range<usize>,
         prot: u8,
         file: Option<FileMapping>,
+        shared: bool,
     ) -> Result<(), isize> {
-        if prot == 0 && file.is_none() {
+        // An untouched private reservation can acquire zeroed frames on demand.
+        // A shared anonymous mapping needs the same backing on both sides of fork.
+        if prot == 0 && file.is_none() && !shared {
             self.remove(table, range);
             return Ok(());
         }
@@ -196,7 +247,7 @@ impl GuestVm {
         let pages = &mut self.pages;
         match id {
             214 => self.layout.brk(args[0], |range, prot| match prot {
-                Some(prot) => pages.replace(table, range, prot, None),
+                Some(prot) => pages.replace(table, range, prot, None, false),
                 None => {
                     pages.remove(table, range);
                     Ok(())
@@ -206,8 +257,25 @@ impl GuestVm {
                 .layout
                 .munmap(args[0], args[1], |range| pages.remove(table, range)),
             222 => self.layout.mmap(args, |range, prot, file| {
-                pages.replace(table, range, prot, file)
+                pages.replace(table, range, prot, file, args[3] & 3 == 1)
             }),
+            226 if args[0] < self.layout.base() => {
+                protect_range(args[0], args[1], args[2])
+                    .and_then(|range| {
+                        // The ELF and initial stack are separated from the arena
+                        // by an unmapped page. Reject ranges crossing that hole.
+                        if range.end > self.layout.base() {
+                            return Err(ENOMEM);
+                        }
+                        table.protect_image(range, args[2] as u8)
+                    })
+                    .map_or_else(|e| e, |()| 0)
+            }
+            226 => self
+                .layout
+                .mprotect(args[0], args[1], args[2], |range, prot| {
+                    pages.protect(table, range, prot)
+                }),
             _ => -38,
         }
     }

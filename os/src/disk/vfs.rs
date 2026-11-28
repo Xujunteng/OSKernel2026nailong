@@ -464,7 +464,9 @@ impl FileState {
             return Err(-6); // ENXIO
         }
         if inode >= FIRST_INODE {
-            return self.ram.map_ram(inode, offset);
+            let mut page = self.ram.map_ram(inode, offset)?;
+            page.may_write = access == 2;
+            return Ok(page);
         }
         if writable {
             return Err(EROFS);

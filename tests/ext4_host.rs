@@ -283,6 +283,18 @@ fn shared_file_pages_alias_syscalls_and_outlive_unlink_and_close() {
     );
     let first = files.map_file_page(&mut fs, 3, 0, true).unwrap();
     let alias = files.map_file_page(&mut fs, 3, 0, false).unwrap();
+    assert!(first.may_write && alias.may_write);
+    // Opening the same RAM inode O_RDONLY limits this mapping alone.
+    let ro = files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]);
+    assert!(ro >= 0);
+    let readonly = files.map_file_page(&mut fs, ro as usize, 0, false).unwrap();
+    assert_eq!(readonly.address(), first.address());
+    assert!(!readonly.may_write);
+    files.release_file_page(readonly);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [ro as usize, 0, 0, 0, 0, 0]),
+        0
+    );
     assert_eq!(first.address() % 4096, 0);
     assert_eq!(first.address(), alias.address());
     assert_eq!(
@@ -369,6 +381,7 @@ fn mapped_disk_pages_check_access_keep_offsets_and_zero_pad_eof() {
     );
     let tail = files.map_file_page(&mut fs, 3, 4096, false).unwrap();
     let second = files.map_file_page(&mut fs, 3, 4096, false).unwrap();
+    assert!(!tail.may_write);
     assert_eq!(tail.address(), second.address());
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]),

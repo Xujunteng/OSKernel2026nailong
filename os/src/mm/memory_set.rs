@@ -432,11 +432,9 @@ impl MemorySet {
             memory_set.push(new_area, None);
             // copy data from another space
             for vpn in area.vpn_range {
-                let src_ppn = user_space.translate(vpn).unwrap().ppn();
-                let dst_ppn = memory_set.translate(vpn).unwrap().ppn();
-                dst_ppn
-                    .get_bytes_array()
-                    .copy_from_slice(src_ppn.get_bytes_array());
+                memory_set
+                    .page_table
+                    .copy_framed_page(&user_space.page_table, vpn);
             }
         }
         #[cfg(feature = "disk-suite")]

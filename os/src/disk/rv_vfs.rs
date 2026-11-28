@@ -94,6 +94,10 @@ impl PinnedFilePage {
         })
     }
 
+    pub(crate) fn may_write(&self) -> bool {
+        self.0.may_write
+    }
+
     pub(crate) fn ppn(&self) -> mm::PhysPageNum {
         // RV directly maps the kernel's static RAM and read-only page caches.
         mm::PhysAddr::from(self.0.address()).into()

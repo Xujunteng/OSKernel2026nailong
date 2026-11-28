@@ -87,7 +87,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         ),
         SYSCALL_GETPID => sys_getpid(),
         173 => crate::task::disk_suite::parent_pid(),
-        214 | 215 | 222 => crate::task::current_task()
+        214 | 215 | 222 | 226 => crate::task::current_task()
             .expect("suite task")
             .inner_exclusive_access()
             .memory_set
