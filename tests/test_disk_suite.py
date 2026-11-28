@@ -122,6 +122,18 @@ class DiskSuiteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "script path or shell cwd"):
             original_script_probe(group, shell)
 
+    def test_lua_interpreter_link_preserves_the_original_script_and_libc(self):
+        for libc in ("musl", "glibc"):
+            shell = {"path": f"/{libc}/busybox", "argv": ["sh", f"/{libc}/lua_testcode.sh"]}
+            for all_applets in (False, True):
+                with self.subTest(libc=libc, install_applets=all_applets):
+                    argv = installed_busybox_argv(shell, install_applets=all_applets, link_interpreter=True)
+                    self.assertEqual(argv[:2], ["sh", "-c"])
+                    self.assertEqual(argv[3:], [shell["path"], *shell["argv"]])
+                    self.assertIn('"$0" ln -s "$0" /bin/busybox', argv[2])
+                    self.assertEqual("--install -s" in argv[2], all_applets)
+                    self.assertTrue(argv[2].endswith('exec "$0" "$@"'))
+
     def test_exit_requires_verified_identity(self):
         transcript = [b"#### OS COMP TEST GROUP START basic-musl ####",
                       b"[c-suite] begin 1 /musl/basic/write",

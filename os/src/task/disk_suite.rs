@@ -27,9 +27,11 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         // SAFETY: run_case finished copying the caller's ELF into user pages
         // before scheduling it. Only one synchronous exec can now use ELF.
         let buffer = unsafe { &mut *addr_of_mut!(ELF) };
-        let size = disk::read_exec(path, buffer)?;
         let (image, sp, entry) =
-            crate::mm::MemorySet::from_linux_exec(&buffer[..size], path, argv, envp)?;
+            crate::linux_exec::shebang::load(path, argv, buffer, disk::read_exec, |elf, args| {
+                // AT_EXECFN names the original executable, also for scripts.
+                crate::mm::MemorySet::from_linux_exec(elf, path, args, envp)
+            })?;
         let task = current_task().expect("running disk process");
         task.replace_image(image, sp, entry);
         disk::close_on_exec();
