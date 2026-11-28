@@ -16,7 +16,8 @@ CONFIG = {
 }
 
 
-def probe(arch, output, *, name="c_vfs_probe", marker=b"C VFS probe verified bytes and offset"):
+def probe(arch, output, *, name="c_vfs_probe", marker=b"C VFS probe verified bytes and offset",
+          la_entropy=False, la_qemu_args=()):
     target, interp, align, extra = CONFIG[arch]
     fixture = ROOT / "tests" / "fixtures"
     disk_root = output / "root"
@@ -40,7 +41,8 @@ def probe(arch, output, *, name="c_vfs_probe", marker=b"C VFS probe verified byt
     case = {"path": path, "cwd": "/", "status": "not_run", "order": 1,
             "argv": [], "bytes": len(binary), "sha256": hashlib.sha256(binary).hexdigest()}
     group = {"group": "basic", "libc": "musl", "cases": [case]}
-    boot = run(arch, [(group, [case])], media, output / "boot", 30, None)
+    boot = run(arch, [(group, [case])], media, output / "boot", 30, None,
+               la_entropy=la_entropy, la_qemu_args=la_qemu_args)
     passed = (boot["completed"] and boot["qemu_exit_code"] == 0 and case.get("elf_verified")
               and case["status"] == "exit_ok" and
               marker in Path(case["raw_output"]).read_bytes())
@@ -50,6 +52,8 @@ def probe(arch, output, *, name="c_vfs_probe", marker=b"C VFS probe verified byt
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--la-entropy", action="store_true",
+                        help="verify LA urandom with missing, real and rate-limited RNGs")
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -57,6 +61,20 @@ def main():
     probes = [(arch, arch, {}) for arch in CONFIG]
     probes.append(("rv-pipe", "rv", {"name": "c_rv_pipe_probe",
                                      "marker": b"C RV pipe verified wake, timeout, and EOF"}))
+    if args.la_entropy:
+        backend = ("-object", "rng-random,id=entropy,filename=/dev/urandom")
+        device = "virtio-rng-pci,rng=entropy,disable-legacy=on"
+        probes = [
+            (f"la-entropy-{label}", "la", {
+                "name": "c_la_entropy_probe", "marker": f"C entropy {label}".encode(),
+                "la_entropy": True, "la_qemu_args": options,
+            })
+            for label, options in (
+                ("missing", ()),
+                ("full", (*backend, "-device", device)),
+                ("short", (*backend, "-device", f"{device},max-bytes=16,period=10000")),
+            )
+        ]
     for label, arch, options in probes:
         try:
             result = probe(arch, output / label, **options)
