@@ -23,18 +23,26 @@ ROOT = Path(__file__).resolve().parents[1]
 START = re.compile(rb"#### OS COMP TEST GROUP START ([a-zA-Z0-9-]+) ####")
 BEGIN = re.compile(rb"\[c-suite\] begin (\d+) (/[^\s]+)")
 END = re.compile(rb"\[c-suite\] end (\d+) (exit (-?\d+)|load (.+)|fault|timeout)")
+MISSING = re.compile(rb"\[c-suite\] (?:first )?enosys (\d+)")
 OWNER = {
     17: ("C", "getcwd"), 23: ("C", "dup"), 24: ("C", "dup3"),
     25: ("C", "fcntl"), 29: ("C", "ioctl"), 34: ("C", "mkdirat"),
-    35: ("C", "unlinkat"), 39: ("C", "umount2"), 40: ("C", "mount"),
-    49: ("C", "chdir"), 56: ("C", "openat"), 57: ("C", "close"), 59: ("C/B", "pipe2"),
+    35: ("C", "unlinkat"), 38: ("C", "renameat"), 39: ("C", "umount2"), 40: ("C", "mount"),
+    43: ("C", "statfs"), 48: ("C", "faccessat"), 49: ("C", "chdir"),
+    56: ("C", "openat"), 57: ("C", "close"), 59: ("C/B", "pipe2"),
     61: ("C", "getdents64"), 62: ("C", "lseek"), 63: ("C", "read"),
-    66: ("C", "writev"), 79: ("C", "fstatat"), 80: ("C", "fstat"),
-    96: ("B", "set_tid_address"), 98: ("B", "futex"), 113: ("A/B", "clock_gettime"), 101: ("A/B", "nanosleep"), 153: ("B", "times"),
+    66: ("C", "writev"), 69: ("C", "preadv"), 70: ("C", "pwritev"), 71: ("C", "sendfile"),
+    79: ("C", "fstatat"), 80: ("C", "fstat"), 82: ("C", "fsync"), 83: ("C", "fdatasync"),
+    88: ("A/C", "utimensat and realtime source"), 96: ("B", "set_tid_address"),
+    98: ("B", "futex"), 113: ("A/B", "clock_gettime"), 101: ("A/B", "nanosleep"),
+    129: ("B", "kill"), 134: ("B", "rt_sigaction"), 135: ("B", "rt_sigprocmask"),
+    137: ("B", "rt_sigtimedwait"), 153: ("B", "times"), 163: ("B", "getrlimit"),
+    144: ("B", "setgid"), 146: ("B", "setuid"),
     160: ("B", "uname"), 169: ("B", "gettimeofday ABI"), 173: ("B", "getppid"),
+    174: ("B", "getuid"), 176: ("B", "getgid"), 178: ("B", "gettid"),
     214: ("B", "brk"), 215: ("B", "munmap"), 220: ("B", "Linux clone"),
-    221: ("B", "disk execve"), 222: ("B", "mmap"), 260: ("B", "Linux wait4"),
-    291: ("C", "statx"),
+    221: ("B", "disk execve"), 222: ("B", "mmap"), 260: ("B", "Linux wait4"), 261: ("B", "prlimit64"),
+    276: ("C", "renameat2"), 291: ("C", "statx"),
 }
 
 
@@ -46,16 +54,29 @@ ORCHESTRATION = {
 }
 
 
-def stand_alone(group, case, explicit):
+def stand_alone(group, case, explicit, builtin_redirections=False):
     if case["kind"] != "elf" or case["background"] or group in ORCHESTRATION:
         return False
     if group == "busybox":
-        # An explicit, shell-free applet is an independent probe. The actual
-        # BusyBox script also evaluates compound commands and controls pipes.
+        # Run a selected literal echo under the real BusyBox shell so the guest
+        # handles its file redirection. This probes the shell builtin without
+        # attempting the original script's exec of the separate echo applet.
         shell = case["shell_command"]
-        if not explicit or not shell or re.search(r"[|&;<>$()`]", shell):
+        if not explicit or not shell:
             return False
-        case["argv"] = shlex.split(shell)[1:]
+        if re.search(r"[|&;<>$()`]", shell):
+            if not builtin_redirections:
+                return False
+            tokens = shlex.split(shell)
+            if not (len(tokens) == 5 and tokens[:2] == ["./busybox", "echo"]
+                    and tokens[3] in {">", ">>"} and re.fullmatch(r"[-\w.]+", tokens[4])
+                    and not re.search(r"[|&;<>$()`\\]", tokens[2]) and not tokens[2].startswith("-")):
+                return False
+            _, echo, argument, operator, target = tokens
+            case["argv"] = ["sh", "-c", f"{shlex.join([echo, argument])} {operator} {shlex.quote(target)}"]
+            case["invocation_mode"] = "busybox-shell-builtin-redirection"
+        else:
+            case["argv"] = shlex.split(shell)[1:]
     if group == "ltp" and not explicit:
         return False
     return True
@@ -70,7 +91,10 @@ def rust_string(value):
 def manifest(cases):
     lines = []
     for sequence, (group, case) in enumerate(cases, 1):
-        for value in (case["path"], case["cwd"]):
+        for field in ("path", "cwd"):
+            value = case[field]
+            if field == "cwd" and value == "/":
+                continue
             if not SAFE_PATH.fullmatch(value) or ".." in value.split("/"):
                 raise ValueError(f"invalid manifest path {value}")
         if not re.fullmatch(r"(?:probe-)?[a-z0-9]+-(musl|glibc)", group):
@@ -79,9 +103,15 @@ def manifest(cases):
         if len(digest) != 32 or not 0 < case["bytes"] < 2**31:
             raise ValueError("invalid program identity")
         arguments = ", ".join(rust_string(value) for value in case["argv"])
+        workspace = f'Some("{group}")' if case.get("shared_workspace") else "None"
+        guest_timeout = case.get("rv_user_timeout_ms", 3000)
+        if type(guest_timeout) is not int or not 0 < guest_timeout <= 300_000:
+            raise ValueError("invalid RV user timeout in manifest")
         lines.append(f'Case {{ sequence: {sequence}, group: "{group}",'
                      f' path: "{case["path"]}", cwd: "{case["cwd"]}",'
-                     f' bytes: {case["bytes"]}, digest: {list(digest)}, args: &[{arguments}] }},')
+                     f' bytes: {case["bytes"]}, digest: {list(digest)}, args: &[{arguments}],'
+                     f' workspace: {workspace}, #[cfg(target_arch = "riscv64")]'
+                     f' user_timeout_ms: {guest_timeout} }},')
     return "&[\n" + "\n".join(lines) + "\n]\n"
 
 
@@ -105,9 +135,13 @@ def build(arch, cases, directory):
     return kernel
 
 
-def capture(command, env, log, timeout):
+def capture(command, env, log, timeout, case_timeout=None):
     start = time.monotonic()
     limit = start + timeout
+    case_limit = None
+    active_sequence = None
+    timeout_reason = None
+    deadline_kind = "boot"
     with (subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            start_new_session=True) as process,
@@ -117,9 +151,13 @@ def capture(command, env, log, timeout):
         pending = b""
         try:
             while selector.get_map():
-                events = selector.select(max(0, limit - time.monotonic()))
+                if case_limit is not None and case_limit < limit:
+                    deadline, deadline_kind = case_limit, "case"
+                else:
+                    deadline, deadline_kind = limit, "boot"
+                events = selector.select(max(0, deadline - time.monotonic()))
                 if not events:
-                    raise subprocess.TimeoutExpired(command, timeout)
+                    raise subprocess.TimeoutExpired(command, deadline - start)
                 data = os.read(process.stdout.fileno(), 65536)
                 if not data:
                     break
@@ -127,21 +165,28 @@ def capture(command, env, log, timeout):
                 lines = (pending + data).split(b"\n")
                 pending = lines.pop()
                 now = time.monotonic() - start
-                records.extend((now, line.rstrip(b"\r")) for line in lines)
-                if time.monotonic() > limit:
-                    raise subprocess.TimeoutExpired(command, timeout)
-            returncode = process.wait(timeout=max(0.01, limit - time.monotonic()))
-            timed_out = False
+                for line in lines:
+                    line = line.rstrip(b"\r")
+                    records.append((now, line))
+                    if case_timeout is not None:
+                        if active_sequence is None and (match := BEGIN.fullmatch(line)):
+                            active_sequence = match[1]
+                            case_limit = start + now + case_timeout
+                        elif (match := END.fullmatch(line)) and match[1] == active_sequence:
+                            active_sequence = case_limit = None
+                if time.monotonic() > deadline:
+                    raise subprocess.TimeoutExpired(command, deadline - start)
+            returncode = process.wait(timeout=max(0.01, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
+            timeout_reason = deadline_kind
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             returncode = process.wait()
-            timed_out = True
         if pending:
             records.append((time.monotonic() - start, pending))
-    return records, returncode, timed_out, time.monotonic() - start
+    return records, returncode, timeout_reason, time.monotonic() - start
 
 
 def observe(cases, records, out, qemu_timed_out, total):
@@ -154,32 +199,45 @@ def observe(cases, records, out, qemu_timed_out, total):
     last_sequence = 0
 
     def finish(case, status, elapsed, exit_code=None, failure=None):
+        default_owner = case.get("owner")
         path = out / f"{active:04d}.serial"
         path.write_bytes(b"\n".join(stream) + b"\n")
-        case.update(status=status, elapsed_seconds=round(elapsed, 6),
+        case.update(status=status, elapsed_seconds=round(elapsed, 6), elf_verified=verified,
                     exit_code=exit_code, timed_out=status in {"timeout", "host_timeout"},
                     raw_output=str(path), first_failure=failure)
-        for line in stream:
-            missing = re.fullmatch(rb"\[c-suite\] first enosys (\d+)", line)
-            if missing:
-                number = int(missing[1])
-                owner, interface = OWNER.get(number, ("A/B/C", f"Linux syscall {number}"))
-                case.update(first_enosys=number)
-                if status != "exit_ok":
-                    case.update(owner=owner, required_interface=interface)
-                    if case["first_failure"] is None:
-                        case["first_failure"] = f"ENOSYS {number} ({interface})"
-                break
+        numbers = list(dict.fromkeys(int(match[1]) for line in stream
+                                     if (match := MISSING.fullmatch(line))))
+        case["missing_syscalls"] = [
+            {"id": number, "owner": owner, "interface": interface}
+            for number in numbers
+            for owner, interface in [OWNER.get(number, ("A/B/C", f"Linux syscall {number}"))]
+        ]
+        case["missing_syscalls_truncated"] = b"[c-suite] enosys list truncated" in stream
+        if numbers:
+            missing = case["missing_syscalls"][0]
+            case["first_enosys"] = missing["id"]
+            if status != "exit_ok":
+                case.update(owner=missing["owner"], required_interface=missing["interface"])
+                if case["first_failure"] is None:
+                    case["first_failure"] = f'ENOSYS {missing["id"]} ({missing["interface"]})'
         if status == "exit_failure":
             diagnostic = next((line.decode(errors="replace") for line in stream
-                               if b": can't open " in line or b": can't create " in line), None)
+                               if any(marker in line for marker in (
+                                   b": can't open ", b": can't create ", b": Function not implemented",
+                                   b"not enough memory", b"cannot create state"))), None)
             if diagnostic:
-                case.update(first_failure=diagnostic)
+                case.update(first_failure=diagnostic, owner=default_owner, required_interface=None)
+                if "No such file or directory" in diagnostic:
+                    case.update(owner="C", required_interface="guest file setup or lookup")
         if status != "exit_ok" and case["first_failure"] is None:
             case["first_failure"] = f"guest exit {exit_code}"
         if status == "load_error":
-            if failure.startswith("[c-suite] disk error"):
+            if failure.startswith(("[la-disk] request timeout", "[la-disk] bad completion")):
+                case.update(owner="C", required_interface="VirtIO block completion")
+            elif failure.startswith("[c-suite] disk error") or failure == "cannot open case cwd":
                 case.update(owner="C", required_interface="EXT4 lookup or read support")
+            elif failure == "ELF exceeds suite input limit":
+                case.update(owner="C", required_interface="bounded runner ELF capacity")
             elif failure == "identity mismatch":
                 case.update(owner="C", required_interface="verify source image and regenerate manifest")
             else:
@@ -233,6 +291,8 @@ def observe(cases, records, out, qemu_timed_out, total):
                 if status in {"load_error", "fault"}:
                     diagnostic = next((item.decode(errors="replace") for item in stream
                                        if any(prefix in item for prefix in (b"[c-suite] disk error ",
+                                                           b"[la-disk] request timeout ",
+                                                           b"[la-disk] bad completion ",
                                                            b"[la-firstcase] user fault ",
                                                            b"[kernel] IllegalInstruction",
                                                            b"[kernel] Exception"))), None)
@@ -251,10 +311,14 @@ def observe(cases, records, out, qemu_timed_out, total):
     if active is not None:
         reason = "host_timeout" if qemu_timed_out else "interrupted"
         finish(case, reason, total - started, failure=reason)
+    if current_group is not None:
+        # The public driver also scores at EOF. Keep interrupted frames out of
+        # this local replay's judge evidence so a resumed boot remains distinct.
+        del groups[current_group]
     return groups, completed
 
 
-def run(arch, combinations, image_meta, output, timeout, judge):
+def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=None):
     image = Path(image_meta["path"]).resolve(strict=True)
     before = image.stat()
     with image.open("rb") as raw:
@@ -275,15 +339,15 @@ def run(arch, combinations, image_meta, output, timeout, judge):
                    f"file={drive},format=raw,if=none,id=suite,readonly=on",
                    "-device", "virtio-blk-pci,drive=suite,disable-legacy=on"]
     log = output / "serial.log"
-    records, returncode, timed_out, elapsed = capture(command, env, log, timeout)
+    records, returncode, timeout_reason, elapsed = capture(command, env, log, timeout, case_timeout)
     after = image.stat()
     fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
     if any(getattr(before, attr) != getattr(after, attr) for attr in fields):
         raise ValueError(f"image was modified during QEMU: {image}")
-    groups, completed = observe(cases, records, output, timed_out, elapsed)
+    groups, completed = observe(cases, records, output, timeout_reason is not None, elapsed)
     for group, selection in combinations:
         name = f'{group["group"]}-{group["libc"]}'
-        observed = [case for case in selection if case["status"] != "not_run"]
+        observed = [case for case in selection if case.get("raw_output")]
         probes = [case for case in observed if case.get("script_probe")]
         for case in probes:
             content = Path(case["raw_output"]).read_bytes()
@@ -291,15 +355,28 @@ def run(arch, combinations, image_meta, output, timeout, judge):
             end = f"#### OS COMP TEST GROUP END {name} ####".encode()
             if judge and start in content and end in content:
                 framed = content.partition(start)[2].partition(end)[0]
-                case["judge_result"] = score(judge, name, framed)
+                try:
+                    case["judge_result"] = score(judge, name, framed)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    case["judge_error"] = str(exc)
         observed = [case for case in observed if not case.get("script_probe")]
         if observed:
-            finished = sum(case["status"] != "not_run" for case in group["cases"])
+            finished = sum(bool(case.get("raw_output")) for case in group["cases"])
             group["status"] = "executed" if finished == len(group["cases"]) else "partial"
-        if judge is None or name not in groups:
+        if judge is None or name not in groups or group["group"] == "busybox":
             continue
-        outcome = score(judge, name, b"\n".join(groups[name]) + b"\n")
-        group["judge_result"] = outcome
+        complete_selection = len(observed) == len(group["cases"])
+        evidence = {"log": str(log), "orders": [case["order"] for case in observed],
+                    "covers_inventory": complete_selection}
+        group.setdefault("judge_attempts", []).append(evidence)
+        try:
+            outcome = score(judge, name, b"\n".join(groups[name]) + b"\n")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            evidence["error"] = str(exc)
+            continue
+        evidence["result"] = outcome
+        if complete_selection:
+            group["judge_result"] = outcome
         if group["group"] == "basic":
             by_name = {item["name"]: item for item in outcome}
             for case in observed:
@@ -319,10 +396,30 @@ def run(arch, combinations, image_meta, output, timeout, judge):
                             case["first_failure"] = "public judge did not award all assertions"
         elif group["group"] == "libcbench" and len(observed) == 1:
             observed[0]["judge_result"] = outcome
-    return {"command": command, "log": str(log), "host_timeout": timed_out,
+    return {"command": command, "log": str(log), "host_timeout": timeout_reason is not None,
+            "host_timeout_scope": timeout_reason,
             "qemu_exit_code": returncode, "completed": completed,
             "elapsed_seconds": round(elapsed, 6),
             "kernel_sha256": hashlib.sha256(kernel.read_bytes()).hexdigest()}
+
+
+def remaining_cases(selection):
+    remaining = []
+    for group, cases in selection:
+        interrupted_workspace = any(case.get("shared_workspace") and case["status"] != "not_run"
+                                    for case in cases)
+        pending = []
+        for case in cases:
+            if case["status"] != "not_run":
+                continue
+            if interrupted_workspace and case.get("shared_workspace"):
+                case.update(status="blocked", first_failure="RAM workspace lost at host timeout",
+                            required_interface="run stateful sequence within a single boot")
+            else:
+                pending.append(case)
+        if pending:
+            remaining.append((group, pending))
+    return remaining
 
 
 def main():
@@ -333,6 +430,10 @@ def main():
     parser.add_argument("--rv-image", type=Path, help="optional verified copy of the inventoried RV disk")
     parser.add_argument("--la-image", type=Path, help="optional verified copy of the inventoried LA disk")
     parser.add_argument("--timeout", type=float, default=90)
+    parser.add_argument("--case-timeout", type=float,
+                        help="host wall-clock limit per case, including ELF load")
+    parser.add_argument("--rv-user-timeout-ms", type=int, default=3000,
+                        help="RV guest execution deadline per case (default: 3000 ms)")
     parser.add_argument("--resume-timeouts", action="store_true",
                         help="start a new boot for remaining cases after a host timeout")
     parser.add_argument("--arch", choices=("rv", "la"), action="append")
@@ -341,9 +442,17 @@ def main():
     parser.add_argument("--case", action="append", metavar="[GROUP:]CASE")
     parser.add_argument("--busybox-script", action="store_true",
                         help="also invoke the actual historical BusyBox script with BusyBox sh")
+    parser.add_argument("--busybox-builtin-redirections", action="store_true",
+                        help="probe explicitly selected literal echo redirections in BusyBox sh")
+    parser.add_argument("--share-workspace", choices=("busybox", "lua"), action="append", default=[],
+                        help="retain RAM files across selected direct cases in this group and boot")
     args = parser.parse_args()
-    if args.timeout <= 0:
-        parser.error("--timeout must be positive")
+    if not 0 < args.timeout < float("inf"):
+        parser.error("--timeout must be positive and finite")
+    if args.case_timeout is not None and not 0 < args.case_timeout < float("inf"):
+        parser.error("--case-timeout must be positive and finite")
+    if not 0 < args.rv_user_timeout_ms <= 300_000:
+        parser.error("--rv-user-timeout-ms must be between 1 and 300000")
     if args.judge:
         try:
             args.judge = verify_judge(args.judge)
@@ -367,6 +476,7 @@ def main():
     report["runs"] = {}
     report["source"] = source_identity(ROOT)
     report["run_mode"] = "isolated direct ELF, read-only historical disk"
+    report["shared_workspace_groups"] = args.share_workspace
     for arch in args.arch or ("rv", "la"):
         selected = []
         for group in report["combinations"]:
@@ -375,7 +485,9 @@ def main():
                 continue
             names = global_cases | group_cases.get(group["group"], set())
             selection = [case for case in group["cases"] if (not names or case["name"] in names)
-                         and stand_alone(group["group"], case, bool(names))]
+                         and stand_alone(group["group"], case, bool(names), args.busybox_builtin_redirections)]
+            for case in selection:
+                case["shared_workspace"] = group["group"] in args.share_workspace
             if args.busybox_script and group["group"] == "busybox":
                 identity = group["cases"][0]
                 group["script_probe"] = {
@@ -388,6 +500,9 @@ def main():
                 )
                 selection.append(group["script_probe"])
             if selection:
+                if arch == "rv":
+                    for case in selection:
+                        case["rv_user_timeout_ms"] = args.rv_user_timeout_ms
                 selected.append((group, selection))
             elif group["group"] in ORCHESTRATION:
                 owner, interface = ORCHESTRATION[group["group"]]
@@ -396,26 +511,30 @@ def main():
             report["runs"][arch] = {"completed": False, "error": "no selected direct ELF cases"}
             json_write(root / "result.json", report)
             continue
+        attempts = []
+        requested = [case for _, cases in selected for case in cases]
         try:
             output = root / arch
-            attempt = run(arch, selected, report["images"][arch], output, args.timeout, args.judge)
-            attempts = [attempt]
+            attempts.append(run(arch, selected, report["images"][arch], output,
+                                args.timeout, args.judge, args.case_timeout))
             while args.resume_timeouts and attempts[-1]["host_timeout"]:
-                remaining = [(group, [case for case in cases if case["status"] == "not_run"])
-                             for group, cases in selected]
-                remaining = [(group, cases) for group, cases in remaining if cases]
+                remaining = remaining_cases(selected)
                 count = sum(len(cases) for _, cases in remaining)
                 if not remaining or count == sum(len(cases) for _, cases in selected):
                     break
                 selected = remaining
                 attempts.append(run(arch, selected, report["images"][arch],
-                                    output / f"resume-{len(attempts) + 1}", args.timeout, args.judge))
-            report["runs"][arch] = {**attempts[-1], "boots": attempts}
+                                    output / f"resume-{len(attempts) + 1}",
+                                    args.timeout, args.judge, args.case_timeout))
+            report["runs"][arch] = {**attempts[-1], "boots": attempts,
+                                    "single_boot_completed": len(attempts) == 1 and attempts[0]["completed"],
+                                    "all_selected_attempted": all(case.get("raw_output") for case in requested)}
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
-            report["runs"][arch] = {"completed": False, "error": str(exc)}
+            report["runs"][arch] = {"completed": False, "boots": attempts, "error": str(exc)}
             print(f"{arch}: {exc}", file=sys.stderr)
         json_write(root / "result.json", report)
-    return 0 if all(run["completed"] for run in report["runs"].values()) else 1
+    return 0 if all(run["completed"] and run["all_selected_attempted"]
+                    for run in report["runs"].values()) else 1
 
 
 if __name__ == "__main__":

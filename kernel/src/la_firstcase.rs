@@ -133,7 +133,7 @@ pub fn run() -> ! {
             Ok(cwd) if cwd.is_directory() => cwd,
             _ => return Outcome::Load("cannot open case cwd"),
         };
-        files.reset(cwd.inode);
+        files.start_case(cwd.inode, case.workspace);
         let mut suite_files = la_user_cpu::SuiteFiles {
             descriptors: files,
             disk: &mut fs,

@@ -241,7 +241,7 @@ pub(super) fn run(
     }
     let mut tasks = Tasks::new(root, context);
     let mut root_stop = None;
-    let mut first_enosys = None;
+    let mut missing = crate::suite::MissingSyscalls::default();
     let mut forked = 0;
     let mut reaped = 0;
     loop {
@@ -313,7 +313,7 @@ pub(super) fn run(
                         outcome.value
                     };
                     if value == -38 {
-                        first_enosys.get_or_insert(id);
+                        missing.record(id);
                     }
                     task.complete_syscall(value);
                     continue;
@@ -326,9 +326,7 @@ pub(super) fn run(
         }
     }
     suite_vm::finish(space, fs.descriptors);
-    if let Some(id) = first_enosys {
-        crate::println!("[c-suite] first enosys {}", id);
-    }
+    missing.report();
     if forked > 0 {
         crate::println!("[c-suite] forks={} waits_reaped={}", forked, reaped);
     }

@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Linux utimensat for the volatile workspace.
+use super::{
+    AT_FDCWD, EFAULT, EINVAL, ENOSYS, EROFS, Ext4, FIRST_INODE, FileState, ReadAt, Result, User,
+};
+
+const NOW: i64 = (1 << 30) - 1;
+const OMIT: i64 = (1 << 30) - 2;
+const NS_PER_SECOND: i64 = 1_000_000_000;
+
+impl FileState {
+    pub(super) fn set_times<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        path: usize,
+        times: usize,
+        flags: usize,
+    ) -> Result<usize> {
+        const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+        const AT_EMPTY_PATH: usize = 0x1000;
+        let mut values = [(0, NOW); 2];
+        if times != 0 {
+            let mut bytes = [0; 32];
+            U::load(times, &mut bytes)?;
+            for ((seconds, nanos), input) in values.iter_mut().zip(bytes.as_chunks::<16>().0) {
+                *seconds = i64::from_le_bytes(input[..8].try_into().unwrap());
+                *nanos = i64::from_le_bytes(input[8..].try_into().unwrap());
+            }
+            if values.iter().all(|&(_, nanos)| nanos == OMIT) {
+                return Ok(0);
+            }
+        }
+        let node = if path == 0 {
+            if fd as isize == AT_FDCWD {
+                return Err(EFAULT);
+            }
+            if flags != 0 {
+                return Err(EINVAL);
+            }
+            self.fd_metadata(fs, fd)?
+        } else {
+            if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+                return Err(EINVAL);
+            }
+            self.metadata_at::<U, R>(fs, fd, path, flags)?
+        };
+        for (_, nanos) in values {
+            if !matches!(nanos, NOW | OMIT) && !(0..NS_PER_SECOND).contains(&nanos) {
+                return Err(EINVAL);
+            }
+        }
+        if node.inode < FIRST_INODE {
+            return Err(EROFS);
+        }
+        // Ctime also needs a real wall clock even when both times are explicit.
+        let now = U::realtime()
+            .filter(|&(_, nanos)| i64::from(nanos) < NS_PER_SECOND)
+            .ok_or(ENOSYS)?;
+        let updates = values.map(|(seconds, nanos)| match nanos {
+            NOW => Some(now),
+            OMIT => None,
+            _ => Some((seconds, nanos as u32)),
+        });
+        self.ram.set_times(node.inode, updates, now)?;
+        Ok(0)
+    }
+}

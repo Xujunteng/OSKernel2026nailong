@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Boot a synthetic VFS probe on RV and LA with independently built EXT4 images."""
+import argparse
+import hashlib
+from pathlib import Path
+import subprocess
+
+from run_disk_suite import ROOT, run
+from source_identity import source_identity
+from test_inventory import json_write
+
+CONFIG = {
+    "rv": ("riscv64gc-unknown-none-elf", "/lib/ld-linux-riscv64-lp64d.so.1", 4096, ["-z", "now"]),
+    "la": ("loongarch64-unknown-none", "/lib64/ld-linux-loongarch-lp64d.so.1", 16384, []),
+}
+
+
+def probe(arch, output):
+    target, interp, align, extra = CONFIG[arch]
+    fixture = ROOT / "tests" / "fixtures"
+    disk_root = output / "root"
+    disk_root.mkdir(parents=True)
+    elf = disk_root / "c-vfs-probe"
+    flags = ["-pie", "-z", f"max-page-size={align}", "--hash-style=gnu",
+             f"--dynamic-linker={interp}", f"-T{fixture / 'c_vfs_probe.ld'}", *extra]
+    subprocess.run(["rustc", "--edition=2024", "--target", target, "-C", "panic=abort",
+                    "-C", "opt-level=2", "-C", "relocation-model=pic",
+                    *(f"-Clink-arg={flag}" for flag in flags),
+                    str(fixture / "c_vfs_probe.rs"), "-o", str(elf)], cwd=ROOT, check=True)
+    image = output / "probe.img"
+    with image.open("wb") as stream:
+        stream.truncate(16 * 1024 * 1024)
+    subprocess.run(["mke2fs", "-F", "-q", "-t", "ext4", "-b", "4096", "-d", str(disk_root),
+                    str(image)], cwd=ROOT, check=True)
+    with image.open("rb") as stream:
+        media = {"path": str(image), "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
+    binary = elf.read_bytes()
+    case = {"path": "/c-vfs-probe", "cwd": "/", "status": "not_run", "order": 1,
+            "argv": [], "bytes": len(binary), "sha256": hashlib.sha256(binary).hexdigest()}
+    group = {"group": "basic", "libc": "musl", "cases": [case]}
+    boot = run(arch, [(group, [case])], media, output / "boot", 30, None)
+    passed = (boot["completed"] and boot["qemu_exit_code"] == 0 and case.get("elf_verified")
+              and case["status"] == "exit_ok" and
+              b"C VFS probe verified bytes and offset" in Path(case["raw_output"]).read_bytes())
+    return {"boot": boot, "case": case, "passed": bool(passed)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    report = {"scope": "synthetic VFS probe", "source": source_identity(ROOT), "runs": {}}
+    for arch in CONFIG:
+        try:
+            result = probe(arch, output / arch)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            result = {"passed": False, "error": str(exc)}
+        report["runs"][arch] = result
+        print(f"{arch} {'PASS' if result['passed'] else 'FAIL'}: {output / arch}", flush=True)
+        json_write(output / "result.json", report)
+    return 0 if all(result["passed"] for result in report["runs"].values()) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
