@@ -7,7 +7,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from run_disk_suite import capture, manifest, observe, remaining_cases, stand_alone
+from run_disk_suite import (capture, installed_busybox_argv, manifest, observe,
+                            original_script_probe, remaining_cases, stand_alone)
 
 
 class DiskSuiteTests(unittest.TestCase):
@@ -103,6 +104,23 @@ class DiskSuiteTests(unittest.TestCase):
         self.assertEqual(case["argv"], ["sh", "-c", "echo 'hello world' > test.txt"])
         case["shell_command"] = './busybox echo "$(date)" > test.txt'
         self.assertFalse(stand_alone("busybox", case, True, True))
+
+    def test_lmbench_runs_the_disk_script_after_guest_applet_setup(self):
+        script = {"path": "/musl/lmbench_testcode.sh", "sha256": "ab" * 32, "bytes": 100}
+        shell = {"path": "/musl/busybox", "cwd": "/musl", "kind": "elf",
+                 "sha256": "ac" * 32, "bytes": 200}
+        group = {"group": "lmbench", "libc": "musl", "scripts": [script],
+                 "cases": [{"owner": "C/B"}]}
+        probe = original_script_probe(group, shell)
+        self.assertEqual(probe["original_script"], script)
+        self.assertEqual(probe["cwd"], "/musl")
+        self.assertEqual(probe["argv"], ["sh", script["path"]])
+        launch = installed_busybox_argv(probe, prepare_tmp=True)
+        self.assertIn("mkdir -p /tmp", launch[2])
+        self.assertEqual(launch[3:], [shell["path"], "sh", script["path"]])
+        shell["cwd"] = "/glibc"
+        with self.assertRaisesRegex(ValueError, "script path or shell cwd"):
+            original_script_probe(group, shell)
 
     def test_exit_requires_verified_identity(self):
         transcript = [b"#### OS COMP TEST GROUP START basic-musl ####",

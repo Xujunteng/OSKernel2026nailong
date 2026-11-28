@@ -914,7 +914,7 @@ fn proc_mounts_is_a_read_only_file_with_normal_fd_offsets() {
     let fd = call(56, [dir, 16, 0, 0, 0, 0]);
     assert!(fd >= 0);
     let fd = fd as usize;
-    let expected = b"/dev/root / ext4 ro 0 0\nproc /proc proc ro 0 0\n";
+    let expected = b"/dev/vda / ext4 ro 0 0\nproc /proc proc ro 0 0\n";
     assert_eq!(call(63, [fd, 256, 5, 0, 0, 0]), 5);
     assert_eq!(
         call(63, [fd, 261, 128, 0, 0, 0]),
