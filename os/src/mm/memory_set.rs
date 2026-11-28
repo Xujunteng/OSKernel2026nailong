@@ -2,6 +2,8 @@
 //! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //! Implementation of [`MapArea`] and [`MemorySet`].
 
+#[cfg(feature = "disk-firstcase")]
+use super::linux_elf::RV_DISK_STACK_SIZE;
 use super::{FrameTracker, frame_alloc};
 use super::{PTEFlags, PageTable, PageTableEntry};
 use super::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
@@ -283,7 +285,7 @@ impl MemorySet {
                 "static-exec"
             }
         );
-        let initial_stack = image.initial_stack(argv0, args, USER_STACK_SIZE, PAGE_SIZE)?;
+        let initial_stack = image.initial_stack(argv0, args, RV_DISK_STACK_SIZE, PAGE_SIZE)?;
         let memory = Self::map_linux_image(data, &image, &initial_stack)?;
         for (index, arg) in core::iter::once(argv0)
             .chain(args.iter().copied())
@@ -306,7 +308,7 @@ impl MemorySet {
     ) -> Result<(Self, usize, usize), isize> {
         let image = super::linux_elf::parse(data).map_err(|_| -8isize)?;
         let stack = image
-            .initial_exec_stack(path, argv, envp, USER_STACK_SIZE, PAGE_SIZE)
+            .initial_exec_stack(path, argv, envp, RV_DISK_STACK_SIZE, PAGE_SIZE)
             .map_err(|_| -7isize)?;
         // The suite runs on a single hart. Preflight space for coexisting old
         // and new images before the infallible Sv39 frame allocation path.
@@ -319,7 +321,7 @@ impl MemorySet {
             })
             .sum();
         // Root, trap context, stack data and intermediate tables.
-        if frames + USER_STACK_SIZE / PAGE_SIZE + 10 > super::frame_allocator::free_frames() {
+        if frames + RV_DISK_STACK_SIZE / PAGE_SIZE + 10 > super::frame_allocator::free_frames() {
             return Err(-12);
         }
         let memory = Self::map_linux_image(data, &image, &stack).map_err(|_| -8isize)?;
@@ -367,7 +369,7 @@ impl MemorySet {
             )?;
             // FrameTracker zeroes every allocated page, including the BSS tail.
         }
-        let top = image.stack_bottom + USER_STACK_SIZE;
+        let top = image.stack_bottom + RV_DISK_STACK_SIZE;
         #[cfg(feature = "disk-suite")]
         {
             memory.guest_vm = Some(Box::new(GuestVm::above_stack(top)?));

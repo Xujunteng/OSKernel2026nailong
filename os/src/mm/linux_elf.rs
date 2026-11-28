@@ -39,6 +39,8 @@ impl ElfAbi {
         }
     }
 }
+/// Writable bytes above the unmapped guard page of a RISC-V disk process.
+pub(crate) const RV_DISK_STACK_SIZE: usize = 32 * 1024;
 const USER_LIMIT: usize = 1usize << 38;
 const MAX_PH: usize = 32;
 pub(crate) const MAX_LOAD: usize = 16;
@@ -432,10 +434,16 @@ pub(crate) fn parse_for(
     if let Some(header) = tls_header {
         validate_static_tls(input, header, &image, phoff, phend - phoff)?;
     }
+    // Leave the page immediately after the last load segment unmapped.
     image.stack_bottom = highest.checked_add(page).ok_or("ELF stack overflow")?;
+    let stack_reserve = match abi {
+        ElfAbi::Riscv64 => RV_DISK_STACK_SIZE,
+        // LA validates its actual stack at a separate fixed virtual address.
+        ElfAbi::LoongArch64 => 8192,
+    };
     if image
         .stack_bottom
-        .checked_add(8192)
+        .checked_add(stack_reserve)
         .ok_or("ELF stack overflow")?
         >= USER_LIMIT
     {
@@ -856,6 +864,22 @@ pub(crate) mod tests {
         assert_eq!(x.phdr, 0x10040);
         assert_eq!(x.stack_bottom, 0x12000);
     }
+    #[test]
+    fn rv_disk_stack_and_guard_must_fit_below_user_limit() {
+        let mut elf = fixture();
+        // One load page and one guard page flank the low end of the stack.
+        let page = ElfAbi::Riscv64.load_alignment();
+        let base = (USER_LIMIT - 32 * 1024 - 2 * page) as u64;
+        put64(&mut elf, 24, base);
+        put64(&mut elf, 80, base);
+        assert_eq!(parse(&elf).unwrap_err(), "ELF leaves no user stack space");
+        put64(&mut elf, 24, base - page as u64);
+        put64(&mut elf, 80, base - page as u64);
+        let image = parse(&elf).unwrap();
+        assert_eq!(image.stack_bottom, base as usize + page);
+        assert_eq!(image.stack_bottom + RV_DISK_STACK_SIZE, USER_LIMIT - page);
+    }
+
     #[test]
     fn truncated_inputs_do_not_panic() {
         let v = fixture();
