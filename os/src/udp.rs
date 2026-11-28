@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! RISC-V disk-suite UDP endpoints on a local IPv4 interface and A's VirtIO Ethernet link.
+use crate::{
+    net,
+    net_wire::{Device, DeviceBuffers},
+    sync::UPSafeCell,
+};
+use alloc::{vec, vec::Vec};
+use smoltcp::{
+    iface::{Config, Interface, SocketHandle, SocketSet},
+    phy::{Loopback, Medium},
+    socket::udp,
+    time::Instant,
+    wire::{
+        EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint,
+        Ipv4Address,
+    },
+};
+
+const LOCAL: [u8; 4] = [127, 0, 0, 1];
+const NIC: [u8; 4] = [10, 0, 2, 15]; // QEMU user networking default guest address
+const WILDCARD: [u8; 4] = [0; 4];
+const UDP_MAX: usize = 65_535 - 20 - 8;
+const WIRE_MAX: usize = 1500 - 20 - 8;
+const FIRST_PORT: u16 = 49152;
+const MAX_SOCKETS: usize = 32;
+pub(crate) type SocketId = usize;
+type Result<T> = core::result::Result<T, isize>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Endpoint {
+    pub addr: [u8; 4],
+    pub port: u16,
+}
+const UNBOUND: Endpoint = Endpoint {
+    addr: WILDCARD,
+    port: 0,
+};
+impl Endpoint {
+    fn ip(self) -> IpAddress {
+        IpAddress::Ipv4(Ipv4Address::from(self.addr))
+    }
+    fn listen(self) -> IpListenEndpoint {
+        IpListenEndpoint {
+            addr: (self.addr != WILDCARD).then(|| self.ip()),
+            port: self.port,
+        }
+    }
+}
+fn endpoint(remote: IpEndpoint) -> Endpoint {
+    let IpAddress::Ipv4(addr) = remote.addr;
+    Endpoint {
+        addr: addr.octets(),
+        port: remote.port,
+    }
+}
+fn now() -> Instant {
+    let ticks = crate::timer::get_time() as u64;
+    Instant::from_millis((ticks / (crate::timer::frequency() as u64 / 1_000).max(1)) as i64)
+}
+
+// Allocate on bind, not socket creation. A failed reservation is reported before
+// exposing the bind. The single-hart kernel has a bounded heap shared with the VFS.
+fn buffer(capacity: usize) -> Result<udp::PacketBuffer<'static>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity).map_err(|_| -105isize)?; // ENOBUFS
+    bytes.resize(capacity, 0);
+    Ok(udp::PacketBuffer::new(
+        vec![udp::PacketMetadata::EMPTY; 8],
+        bytes,
+    ))
+}
+fn bound_socket(local: Endpoint, capacity: usize) -> Result<udp::Socket<'static>> {
+    let mut s = udp::Socket::new(buffer(capacity)?, buffer(capacity)?);
+    s.bind(local.listen()).map_err(|_| -22isize)?;
+    Ok(s)
+}
+
+struct Wire {
+    link: net::Link,
+    buffers: DeviceBuffers,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+}
+impl Wire {
+    fn discover() -> Option<Self> {
+        // SAFETY: the boot hart owns the identity-mapped VirtIO windows.
+        // A's fixed driver claims its static DMA buffers exclusively.
+        let mut link = match unsafe { net::open() } {
+            Ok(nic) => nic?,
+            Err(e) => {
+                log::warn!("UDP NIC initialization: {}", e);
+                return None;
+            }
+        };
+        let mut buffers = DeviceBuffers::new();
+        let mut cfg = Config::new(EthernetAddress(link.mac()).into());
+        cfg.random_seed = crate::timer::get_time() as u64;
+        let mut iface = Interface::new(cfg, &mut Device::new(&mut link, &mut buffers), now());
+        iface.update_ip_addrs(|ips| {
+            ips.push(IpCidr::new(Ipv4Address::from(NIC).into(), 24))
+                .unwrap()
+        });
+        iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(10, 0, 2, 2))
+            .unwrap();
+        Some(Self {
+            link,
+            buffers,
+            iface,
+            sockets: SocketSet::new(Vec::new()),
+        })
+    }
+    fn poll(&mut self, timestamp: Instant) -> Result<()> {
+        let mut device = Device::new(&mut self.link, &mut self.buffers);
+        self.iface.poll(timestamp, &mut device, &mut self.sockets);
+        device.take_error().map_or(Ok(()), |_| Err(-5))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Socket {
+    id: SocketId,
+    local: Endpoint,
+    peer: Option<Endpoint>,
+    local_handle: Option<SocketHandle>,
+    wire_handle: Option<SocketHandle>,
+}
+struct Network {
+    loopback: Loopback,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    wire: Option<Wire>,
+    descriptors: Vec<Socket>,
+    next_id: SocketId,
+    next_port: u16,
+}
+impl Network {
+    fn new() -> Self {
+        let mut loopback = Loopback::new(Medium::Ip);
+        let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut loopback, now());
+        let wire = Wire::discover();
+        iface.update_ip_addrs(|ips| {
+            ips.push(IpCidr::new(Ipv4Address::from(LOCAL).into(), 8))
+                .unwrap();
+            if wire.is_some() {
+                ips.push(IpCidr::new(Ipv4Address::from(NIC).into(), 32))
+                    .unwrap();
+            }
+        });
+        // /8 local aliases use the same loopback device as 127.0.0.1.
+        iface.set_any_ip(true);
+        iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::from(LOCAL))
+            .unwrap();
+        Self {
+            loopback,
+            iface,
+            sockets: SocketSet::new(Vec::new()),
+            wire,
+            descriptors: Vec::new(),
+            next_id: 1,
+            next_port: FIRST_PORT,
+        }
+    }
+    fn slot(&self, id: SocketId) -> Result<usize> {
+        self.descriptors.iter().position(|s| s.id == id).ok_or(-9)
+    }
+    fn get(&self, id: SocketId) -> Result<Socket> {
+        Ok(self.descriptors[self.slot(id)?])
+    }
+    fn create(&mut self) -> Result<SocketId> {
+        if self.descriptors.len() >= MAX_SOCKETS {
+            return Err(-23);
+        }
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).ok_or(-23isize)?;
+        self.descriptors.try_reserve(1).map_err(|_| -105isize)?;
+        self.descriptors.push(Socket {
+            id,
+            local: UNBOUND,
+            peer: None,
+            local_handle: None,
+            wire_handle: None,
+        });
+        Ok(id)
+    }
+    fn close(&mut self, id: SocketId) {
+        if let Ok(i) = self.slot(id) {
+            let s = self.descriptors.swap_remove(i);
+            if let Some(h) = s.local_handle {
+                self.sockets.remove(h);
+            }
+            if let Some(h) = s.wire_handle {
+                self.wire.as_mut().unwrap().sockets.remove(h);
+            }
+        }
+    }
+    fn poll_local(&mut self, time: Instant) {
+        // smoltcp polls ingress before egress. Process outbound IP packets in a
+        // second pass so a local destination can receive now, including zero-length UDP.
+        self.iface.poll(time, &mut self.loopback, &mut self.sockets);
+        self.iface.poll(time, &mut self.loopback, &mut self.sockets);
+    }
+    fn available(&self, local: Endpoint) -> bool {
+        self.descriptors.iter().all(|s| {
+            s.local.port != local.port
+                || (s.local.addr != WILDCARD
+                    && local.addr != WILDCARD
+                    && s.local.addr != local.addr)
+        })
+    }
+    fn bind(&mut self, id: SocketId, mut local: Endpoint) -> Result<()> {
+        let index = self.slot(id)?;
+        if self.descriptors[index].local.port != 0 {
+            return Err(-22);
+        }
+        if local.addr != WILDCARD
+            && local.addr[0] != 127
+            && !(local.addr == NIC && self.wire.is_some())
+        {
+            return Err(-99);
+        }
+        if local.port == 0 {
+            let first = self.next_port;
+            loop {
+                local.port = self.next_port;
+                self.next_port = local.port.checked_add(1).unwrap_or(FIRST_PORT);
+                if self.available(local) {
+                    break;
+                }
+                if self.next_port == first {
+                    return Err(-98);
+                }
+            }
+        } else if !self.available(local) {
+            return Err(-98);
+        }
+        let loop_socket = bound_socket(local, UDP_MAX)?;
+        let wire_socket = if self.wire.is_some() && local.addr[0] != 127 {
+            Some(bound_socket(local, 2 * WIRE_MAX)?)
+        } else {
+            None
+        };
+        let s = &mut self.descriptors[index];
+        s.local_handle = Some(self.sockets.add(loop_socket));
+        s.wire_handle = wire_socket.map(|udp| self.wire.as_mut().unwrap().sockets.add(udp));
+        s.local = local;
+        Ok(())
+    }
+    fn source(&self, dest: Endpoint) -> Result<[u8; 4]> {
+        if dest.port == 0 {
+            return Err(-22);
+        }
+        if dest.addr[0] == 127 || dest.addr == WILDCARD {
+            return Ok(LOCAL);
+        }
+        if self.wire.is_some() {
+            Ok(NIC)
+        } else {
+            Err(-101)
+        }
+    }
+    fn connect(&mut self, id: SocketId, to: Option<Endpoint>) -> Result<()> {
+        let index = self.slot(id)?;
+        if let Some(dest) = to {
+            let source = self.source(dest)?;
+            if self.descriptors[index].local.port == 0 {
+                self.bind(
+                    id,
+                    Endpoint {
+                        addr: source,
+                        port: 0,
+                    },
+                )?;
+            }
+        }
+        self.descriptors[index].peer = to.map(|mut e| {
+            if e.addr == WILDCARD {
+                e.addr = LOCAL;
+            }
+            e
+        });
+        Ok(())
+    }
+    fn send(&mut self, id: SocketId, mut to: Endpoint, data: &[u8]) -> Result<usize> {
+        let before = self.get(id)?;
+        let source = self.source(to)?;
+        if to.addr == WILDCARD {
+            to.addr = LOCAL;
+        }
+        let is_local = to.addr[0] == 127 || to.addr == NIC;
+        if data.len() > if is_local { UDP_MAX } else { WIRE_MAX } {
+            return Err(-90);
+        }
+        if !is_local && before.local.addr[0] == 127 {
+            return Err(-101);
+        }
+        if before.local.port == 0 {
+            self.bind(id, UNBOUND)?;
+        }
+        let s = self.get(id)?;
+        let mut meta = udp::UdpMetadata::from(IpEndpoint::new(to.ip(), to.port));
+        meta.local_address = Some(
+            Ipv4Address::from(if s.local.addr == WILDCARD {
+                source
+            } else {
+                s.local.addr
+            })
+            .into(),
+        );
+        let stamp = now();
+        let socket = if is_local {
+            self.poll_local(stamp);
+            self.sockets.get_mut::<udp::Socket>(s.local_handle.unwrap())
+        } else {
+            let wire = self.wire.as_mut().ok_or(-101isize)?;
+            wire.poll(stamp)?;
+            wire.sockets
+                .get_mut::<udp::Socket>(s.wire_handle.ok_or(-101isize)?)
+        };
+        socket.send_slice(data, meta).map_err(|e| match e {
+            udp::SendError::BufferFull => -11isize,
+            udp::SendError::Unaddressable => -22,
+        })?;
+        if is_local {
+            self.poll_local(stamp);
+        } else {
+            self.wire.as_mut().unwrap().poll(stamp)?;
+        }
+        Ok(data.len())
+    }
+    fn pending(&mut self, id: SocketId) -> Result<&mut udp::Socket<'static>> {
+        let s = self.get(id)?;
+        let stamp = now();
+        self.poll_local(stamp);
+        if let Some(h) = s.local_handle {
+            let socket = self.sockets.get_mut::<udp::Socket>(h);
+            if matching(socket, s.peer) {
+                return Ok(socket);
+            }
+        }
+        if let (Some(h), Some(wire)) = (s.wire_handle, self.wire.as_mut()) {
+            wire.poll(stamp)?;
+            let socket = wire.sockets.get_mut::<udp::Socket>(h);
+            if matching(socket, s.peer) {
+                return Ok(socket);
+            }
+        }
+        Err(-11)
+    }
+}
+fn matching(socket: &mut udp::Socket<'_>, peer: Option<Endpoint>) -> bool {
+    while let Ok((_, m)) = socket.peek() {
+        if peer.is_none_or(|p| p == endpoint(m.endpoint)) {
+            return true;
+        }
+        let _ = socket.recv();
+    }
+    false
+}
+static NETWORK: UPSafeCell<Option<Network>> = unsafe { UPSafeCell::new(None) };
+fn with<T>(f: impl FnOnce(&mut Network) -> T) -> T {
+    f(NETWORK.exclusive_access().get_or_insert_with(Network::new))
+}
+pub(crate) fn open() -> Result<SocketId> {
+    with(Network::create)
+}
+pub(crate) fn close(id: SocketId) {
+    with(|n| n.close(id));
+}
+pub(crate) fn reset() {
+    if let Some(n) = NETWORK.exclusive_access().as_mut() {
+        while let Some(s) = n.descriptors.last().copied() {
+            n.close(s.id);
+        }
+        n.poll_local(now());
+        if let Some(w) = n.wire.as_mut() {
+            let _ = w.poll(now());
+        }
+    }
+}
+pub(crate) fn bind(id: SocketId, local: Endpoint) -> Result<()> {
+    with(|n| n.bind(id, local))
+}
+pub(crate) fn local(id: SocketId) -> Result<Endpoint> {
+    with(|n| Ok(n.get(id)?.local))
+}
+pub(crate) fn connect(id: SocketId, to: Option<Endpoint>) -> Result<()> {
+    with(|n| n.connect(id, to))
+}
+pub(crate) fn peer(id: SocketId) -> Result<Endpoint> {
+    with(|n| n.get(id)?.peer.ok_or(-107))
+}
+pub(crate) fn send(id: SocketId, to: Endpoint, data: &[u8]) -> Result<usize> {
+    with(|n| n.send(id, to, data))
+}
+pub(crate) fn recv(id: SocketId, buf: &mut [u8], peek: bool) -> Result<(usize, Endpoint)> {
+    with(|n| {
+        let s = n.pending(id)?;
+        let (bytes, remote) = if peek {
+            s.peek().map(|(b, m)| (b, m.endpoint))
+        } else {
+            s.recv().map(|(b, m)| (b, m.endpoint))
+        }
+        .map_err(|_| -11isize)?;
+        let copied = buf.len().min(bytes.len());
+        buf[..copied].copy_from_slice(&bytes[..copied]);
+        Ok((bytes.len(), endpoint(remote)))
+    })
+}
+pub(crate) fn readable(id: SocketId) -> bool {
+    with(|n| n.pending(id).is_ok())
+}
+pub(crate) fn writable(id: SocketId) -> bool {
+    with(|n| {
+        let Ok(s) = n.get(id) else {
+            return false;
+        };
+        let stamp = now();
+        n.poll_local(stamp);
+        // A connected peer chooses the actual outbound interface. Unconnected
+        // UDP sockets are writable if a datagram can be queued on either.
+        let local_ready = s
+            .local_handle
+            .is_none_or(|h| n.sockets.get::<udp::Socket>(h).can_send());
+        if s.peer.is_some_and(|p| p.addr[0] == 127 || p.addr == NIC) {
+            return local_ready;
+        }
+        let wire_ready = if let (Some(h), Some(w)) = (s.wire_handle, n.wire.as_mut()) {
+            w.poll(stamp).is_ok() && w.sockets.get::<udp::Socket>(h).can_send()
+        } else {
+            false
+        };
+        if s.peer.is_some() {
+            wire_ready
+        } else {
+            local_ready || wire_ready
+        }
+    })
+}

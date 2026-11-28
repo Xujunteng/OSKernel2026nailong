@@ -64,6 +64,11 @@ mod linux_times;
 mod loader;
 mod logging;
 pub mod mm;
+#[cfg(feature = "disk-suite")]
+mod net;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/net_wire.rs"]
+mod net_wire;
 mod sbi;
 #[cfg(feature = "disk-firstcase")]
 mod sha256;
@@ -75,6 +80,8 @@ pub mod syscall;
 pub mod task;
 mod timer;
 pub mod trap;
+#[cfg(feature = "disk-suite")]
+mod udp;
 
 use core::arch::global_asm;
 

@@ -18,6 +18,9 @@ mod ram;
 mod rename;
 #[path = "vfs/rtc.rs"]
 mod rtc;
+#[cfg(all(target_arch = "riscv64", feature = "disk-suite"))]
+#[path = "vfs/rv_socket.rs"]
+pub(super) mod rv_socket;
 #[path = "vfs/statfs.rs"]
 mod statfs;
 #[path = "vfs/times.rs"]
@@ -88,6 +91,8 @@ enum Object {
     Console,
     PipeRead(usize),
     PipeWrite(usize),
+    #[cfg(all(target_arch = "riscv64", feature = "disk-suite"))]
+    Udp(rv_socket::SocketFile),
     Node(u32),
 }
 
@@ -256,6 +261,9 @@ impl FileState {
         self.active = 0;
         self.processes[0].pid = UNBOUND_PID;
         self.processes[0].cwd = cwd;
+        // Case boundaries discard all fd tables, including inherited sockets.
+        #[cfg(all(target_arch = "riscv64", feature = "disk-suite"))]
+        crate::udp::reset();
         self.files.fill(None);
         for (fd, object) in [Object::Stdin, Object::Console, Object::Console]
             .into_iter()
@@ -571,6 +579,8 @@ impl FileState {
             self.files[slot] = None;
             match object {
                 Object::Node(inode) => self.collect(inode),
+                #[cfg(all(target_arch = "riscv64", feature = "disk-suite"))]
+                Object::Udp(socket) => crate::udp::close(socket.id),
                 Object::PipeRead(index) => self.pipes.close(index, true),
                 Object::PipeWrite(index) => self.pipes.close(index, false),
                 Object::Stdin | Object::Console => {}
@@ -669,6 +679,12 @@ impl FileState {
                 0
             } else if let Ok((_, file)) = self.open_file(fd as usize) {
                 let (ready, always) = match file.object {
+                    #[cfg(all(target_arch = "riscv64", feature = "disk-suite"))]
+                    Object::Udp(socket) => (
+                        (u16::from(crate::udp::readable(socket.id)) * (POLLIN | POLLRDNORM))
+                            | (u16::from(crate::udp::writable(socket.id)) * (POLLOUT | POLLWRNORM)),
+                        0,
+                    ),
                     Object::PipeRead(index) => self.pipes.events(index, true),
                     Object::PipeWrite(index) => self.pipes.events(index, false),
                     Object::Node(rtc::RTC0) => (0, 0), // No RTC interrupt events.
@@ -1227,6 +1243,8 @@ impl FileState {
         let len = len.min(buffer.len());
         let bytes = &mut buffer[..len];
         let count = match file.object {
+            #[cfg(all(target_arch = "riscv64", feature = "disk-suite"))]
+            Object::Udp(_) => return Err(ESPIPE.into()), // Positioned I/O; datagrams use rv_socket.
             Object::Stdin if offset.is_none() => 0, // Suite stdin is attached to /dev/null.
             Object::Console if offset.is_none() => {
                 U::load(ptr, bytes)?;

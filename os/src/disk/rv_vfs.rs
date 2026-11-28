@@ -33,19 +33,72 @@ fn with_files<T>(
 ) -> Result<T, isize> {
     let mut disk = DISK.exclusive_access();
     let mut fs = ext4::Ext4::open_quiet(disk.as_mut().ok_or(-5isize)?).map_err(|_| -5isize)?;
+    with_process_files(|files| op(files, &mut fs))
+}
+
+fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) -> Result<T, isize> {
     let mut files = FILES.exclusive_access();
     let task = crate::task::current_task().expect("running disk process");
     // All supported CLONE_THREAD tasks also share CLONE_FILES and CLONE_FS:
     // new descriptors, close and chdir operate on the same process slot.
     files.select_process(task.tgid())?;
-    op(&mut files, &mut fs)
+    op(&mut files)
 }
 
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
+    if matches!(id, 63..=66 | 198 | 200..=209)
+        && let Some(value) = socket_call(id, args)
+    {
+        return Some(value);
+    }
     FileState::handles(id).then(|| {
         with_files(|files, fs| Ok(files.syscall::<UserMemory, _>(fs, id, args)))
             .unwrap_or_else(|error| error)
     })
+}
+
+/// Wait outside both the VFS and network borrows so another thread can send.
+/// Check the original socket ID after waking in case its fd was closed/reused.
+fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
+    use super::vfs::rv_socket::Attempt;
+    use crate::{task, timer};
+    let mut expected = None;
+    let mut deadline = None;
+    loop {
+        let result = with_process_files(|files| files.udp_call::<UserMemory>(id, args, expected));
+        let attempt = match result {
+            Ok(attempt) => attempt?,
+            Err(e) => return Some(e),
+        };
+        match attempt {
+            Attempt::Done(count) => return Some(count as isize),
+            Attempt::Wait { socket, timeout_us } => {
+                let now = timer::get_time();
+                if expected.is_none()
+                    && let Some(timeout_us) = timeout_us
+                {
+                    let ticks = (u128::from(timeout_us) * timer::frequency() as u128)
+                        .div_ceil(1_000_000)
+                        .min(usize::MAX as u128) as usize;
+                    deadline = Some(now.saturating_add(ticks));
+                }
+                if deadline.is_some_and(|end| now >= end) {
+                    return Some(-11);
+                }
+                if task::disk_suite::signals::current_has_deliverable() {
+                    return Some(if deadline.is_some() {
+                        -4
+                    } else {
+                        task::disk_suite::signals::ERESTARTSYS
+                    });
+                }
+                expected = Some(socket);
+                // The polled network driver has no IRQ wakeup yet.
+                let next_poll = now.saturating_add((timer::frequency() / 1000).max(1));
+                task::sleep_until(deadline.unwrap_or(usize::MAX).min(next_poll));
+            }
+        }
+    }
 }
 
 pub(crate) fn fork_files(parent: usize, child: usize) -> Result<(), isize> {
