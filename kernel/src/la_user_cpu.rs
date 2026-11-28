@@ -167,7 +167,7 @@ fn try_run(
     let context = Context::new(user.entry, user.sp);
     #[cfg(feature = "la-suite")]
     let stop = {
-        crate::println!(
+        crate::suite::reportln!(
             "[c-suite] launch pid={} parent={} path={}",
             pid,
             process.parent_pid,
@@ -315,6 +315,12 @@ fn la_user_dispatch(
                 exited: true,
             };
         }
+        #[cfg(feature = "la-suite")]
+        116 => crate::la_syslog::syslog(
+            context.regs[4] as i32,
+            context.regs[5],
+            context.regs[6] as i32,
+        ),
         #[cfg(feature = "la-suite")]
         160 => {
             let name = crate::linux_process_abi::utsname(b"loongarch64");

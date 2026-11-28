@@ -2,6 +2,20 @@
 //! Shared manifest and serial protocol for historical disk suite runs.
 use core::fmt::{self, Display, Formatter};
 
+// The supervisor's framing is a serial protocol. Replaying it through
+// a userspace dmesg would look like a second test to the host runner.
+#[cfg(not(target_arch = "loongarch64"))]
+use crate::console::print as serial;
+#[cfg(target_arch = "loongarch64")]
+pub(crate) use crate::console::serial;
+macro_rules! reportln {
+    ($fmt:literal $(, $($arg:tt)+)?) => {
+        $crate::suite::serial(format_args!(concat!($fmt, "\n") $(, $($arg)+)?))
+    };
+}
+#[cfg(target_arch = "loongarch64")]
+pub(crate) use reportln;
+
 pub(crate) const MAX_ELF_BYTES: usize = 12 * 1024 * 1024;
 
 pub(crate) struct Case {
@@ -44,12 +58,12 @@ impl MissingSyscalls {
         let Some((first, later)) = self.ids[..self.count].split_first() else {
             return;
         };
-        crate::println!("[c-suite] first enosys {}", first);
+        reportln!("[c-suite] first enosys {}", first);
         for id in later {
-            crate::println!("[c-suite] enosys {}", id);
+            reportln!("[c-suite] enosys {}", id);
         }
         if self.overflow {
-            crate::println!("[c-suite] enosys list truncated");
+            reportln!("[c-suite] enosys list truncated");
         }
     }
 }
@@ -60,20 +74,20 @@ pub(crate) fn run(mut execute: impl FnMut(&Case) -> Outcome) -> bool {
     for case in CASES {
         if active != Some(case.group) {
             if let Some(group) = active {
-                crate::println!("\n#### OS COMP TEST GROUP END {} ####", group);
+                reportln!("\n#### OS COMP TEST GROUP END {} ####", group);
             }
             active = Some(case.group);
-            crate::println!("#### OS COMP TEST GROUP START {} ####", case.group);
+            reportln!("#### OS COMP TEST GROUP START {} ####", case.group);
         }
-        crate::println!("[c-suite] begin {} {}", case.sequence, case.path);
+        reportln!("[c-suite] begin {} {}", case.sequence, case.path);
         let result = execute(case);
-        crate::println!("\n[c-suite] end {} {}", case.sequence, result);
+        reportln!("\n[c-suite] end {} {}", case.sequence, result);
         failed |= !matches!(result, Outcome::Exit(0));
     }
     if let Some(group) = active {
-        crate::println!("#### OS COMP TEST GROUP END {} ####", group);
+        reportln!("#### OS COMP TEST GROUP END {} ####", group);
     }
-    crate::println!("[c-suite] complete {}", CASES.len());
+    reportln!("[c-suite] complete {}", CASES.len());
     failed
 }
 
@@ -81,7 +95,7 @@ pub(crate) fn verify<'a>(case: &Case, buffer: &'a [u8]) -> Result<&'a [u8], Outc
     if case.bytes != buffer.len() || crate::sha256::digest(buffer) != case.digest {
         return Err(Outcome::Load("identity mismatch"));
     }
-    crate::println!("[c-suite] verified {}", case.sequence);
+    reportln!("[c-suite] verified {}", case.sequence);
     Ok(buffer)
 }
 

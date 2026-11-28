@@ -125,7 +125,7 @@ pub fn run() -> ! {
         let size = match fs.read_file(case.path, &mut buffer[..case.bytes]) {
             Ok((_, size)) => size,
             Err(error) => {
-                crate::println!("[c-suite] disk error {:?}", error);
+                suite::reportln!("[c-suite] disk error {:?}", error);
                 return Outcome::Load("disk read");
             }
         };

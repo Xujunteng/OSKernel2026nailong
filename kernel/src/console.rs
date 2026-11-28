@@ -4,10 +4,14 @@
 //! See THIRD_PARTY.md.
 use core::fmt::{self, Write};
 
-struct Stdout;
+struct Stdout<const RECORD: bool>;
 
-impl Write for Stdout {
+impl<const RECORD: bool> Write for Stdout<RECORD> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
+        #[cfg(feature = "la-suite")]
+        if RECORD {
+            crate::la_syslog::append(text.as_bytes());
+        }
         for byte in text.bytes() {
             crate::platform::console_putchar(byte);
         }
@@ -16,8 +20,12 @@ impl Write for Stdout {
 }
 
 pub fn print(args: fmt::Arguments<'_>) {
-    // The platform byte writer has no formatting failure path.
-    let _ = Stdout.write_fmt(args);
+    let _ = Stdout::<true>.write_fmt(args);
+}
+
+#[cfg(feature = "la-suite")]
+pub(crate) fn serial(args: fmt::Arguments<'_>) {
+    let _ = Stdout::<false>.write_fmt(args);
 }
 
 #[macro_export]

@@ -12,7 +12,7 @@ const LOW_RAM_END: usize = 0x1000_0000;
 const ENTRIES: usize = PAGE_SIZE / size_of::<u64>();
 const PAGE_MASK: usize = PAGE_SIZE - 1;
 pub(super) const USER_VA_BITS: usize = 39; // Three 9-bit levels and a 12-bit offset.
-pub(super) const USER_END: usize = 1 << USER_VA_BITS;
+pub(crate) const USER_END: usize = 1 << USER_VA_BITS;
 const PTE_VALID_USER: u64 = 1 | (3 << 2); // MAT=0, matching the kernel RAM window.
 const PTE_DIRTY: u64 = 1 << 1;
 const PTE_NX: u64 = 1 << 62;

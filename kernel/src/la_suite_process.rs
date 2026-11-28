@@ -543,7 +543,7 @@ pub(super) fn run(
     suite_vm::finish(space, fs.descriptors);
     missing.report();
     if forked > 0 {
-        crate::println!("[c-suite] forks={} waits_reaped={}", forked, reaped);
+        crate::suite::reportln!("[c-suite] forks={} waits_reaped={}", forked, reaped);
     }
     root_stop.unwrap_or(Stop::Fault) // no runnable task before root exit
 }
