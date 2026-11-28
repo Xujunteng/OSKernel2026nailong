@@ -166,8 +166,7 @@ fn external_extent_node_and_sparse_file() {
     assert_eq!(out[6], (4096 % 251) as u8);
 }
 
-#[test]
-fn directory_cursor_and_fast_symlink() {
+fn sample_with_disk_link() -> Image {
     let mut image = sample();
     let dir = &mut image.0[3 * 4096..][..4096];
     put16(dir, 4, 12);
@@ -178,6 +177,12 @@ fn directory_cursor_and_fast_symlink() {
     put16(link, 0, 0xa1ff);
     put32(link, 4, 4);
     link[0x28..0x2c].copy_from_slice(b"file");
+    image
+}
+
+#[test]
+fn directory_cursor_and_fast_symlink() {
+    let mut image = sample_with_disk_link();
     let mut fs = Ext4::open(&mut image).unwrap();
     assert!(fs.resolve(2, "link", false).unwrap().is_symlink());
     assert_eq!(fs.resolve(2, "link", true).unwrap().inode, 3);
@@ -545,6 +550,39 @@ fn dup_retains_shared_offset_and_uses_per_descriptor_cloexec() {
     assert_eq!(call(57, 100, 0, 0), 0);
     assert_eq!(call(63, 3, 26, 1), 1);
     USER.with_borrow(|user| assert_eq!(&user[24..27], &[250, 0, 1]));
+}
+
+#[test]
+fn faccessat_checks_real_files_permissions_and_directory_fds() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"file\0").unwrap();
+    HostUser::store(16, b"/file\0").unwrap();
+    HostUser::store(32, b".\0").unwrap();
+    HostUser::store(48, b"missing\0").unwrap();
+    HostUser::store(64, b"executable\0").unwrap();
+    HostUser::store(80, b"/proc\0").unwrap();
+    let mut call = |id, a, b, c, d| files.syscall::<HostUser, _>(&mut fs, id, [a, b, c, d, 0, 0]);
+    assert!(vfs::FileState::handles(48));
+    let directory = call(56, cwd, 32, 0o200000, 0) as usize;
+    let regular = call(56, cwd, 0, 0, 0) as usize;
+    assert_eq!(call(48, directory, 0, 0, 0), 0); // F_OK, relative to an open directory.
+    assert_eq!(call(48, 999, 16, 4, 0), 0); // Absolute paths ignore dirfd.
+    assert_eq!(call(48, 999, 0, 0, 0), -9);
+    assert_eq!(call(48, regular, 0, 0, 0), -20);
+    assert_eq!(call(48, cwd, 48, 1, 0), -2);
+    assert_eq!(call(48, cwd, 1025, 1, 0), -14);
+    assert_eq!(call(48, cwd, 0, 8, 0), -22);
+    assert_eq!(call(48, cwd, 0, 1, 0), -13); // No execute bits on the disk file.
+    assert_eq!(call(48, cwd, 0, 2, 0), -30); // Lower file is read-only.
+    assert_eq!(call(48, cwd, 32, 3, 0), 0); // Root directory accepts overlay children.
+    assert_eq!(call(48, cwd, 80, 2, 0), -30);
+    assert!(call(56, cwd, 64, 0o102, 0o001) >= 0);
+    assert_eq!(call(48, directory, 64, 7, usize::MAX), 0); // Root, group/other execute bit.
 }
 
 #[test]
@@ -1158,4 +1196,139 @@ fn rtc_reads_the_clock_through_real_descriptors_and_preserves_disk_children() {
         SAMPLE.set(None);
         assert_eq!(call(29, [rel as usize, RD_TIME, 256, 0, 0, 0]), -5);
     }
+}
+
+#[test]
+fn ram_symlinkat_readlink_and_exec_follow_ext4_and_ram_names() {
+    use vfs::User;
+    let mut image = sample_with_disk_link();
+    put16(&mut image.0, 8192 + 2 * 256, 0o100755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(2);
+    let cwd = -100isize as usize;
+    for (p, value) in [
+        (0, b"tools\0".as_slice()),
+        (32, b"../link\0"),
+        (64, b"cmd\0"),
+        (96, b"/tools/cmd\0"),
+        (128, b"other\0"),
+        (160, b"missing\0"),
+        (192, b"/cycle\0"),
+    ] {
+        HostUser::store(p, value).unwrap();
+    }
+    assert!(vfs::FileState::handles(36));
+    // A relative target resolves from the directory containing the link.
+    // The second hop is a fast EXT4 link to the original executable inode.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o200000, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [32, 3, 64, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [32, 3, 64, 0, 0, 0]),
+        -17
+    );
+    HostUser::store(256, b"zzzz").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 78, [3, 64, 256, 3, 0, 0]),
+        3
+    );
+    USER.with_borrow(|m| assert_eq!(&m[256..260], b"../z"));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 78, [3, 64, 256, 0, 0, 0]),
+        -22
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 78, [3, 64, 1024, 3, 0, 0]),
+        -14
+    );
+    let count = files.syscall::<HostUser, _>(&mut fs, 61, [3, 256, 512, 0, 0, 0]);
+    assert!(count > 0);
+    USER.with_borrow(|m| {
+        let bytes = &m[256..256 + count as usize];
+        assert!(bytes.windows(5).any(|window| window == b"\x0acmd\0")); // DT_LNK
+    });
+    let mut direct = [0; 5000];
+    let mut via_link = [0; 5000];
+    assert_eq!(files.read_exec(&mut fs, "/file", &mut direct), Ok(5000));
+    assert_eq!(
+        files.read_exec(&mut fs, "/tools/cmd", &mut via_link),
+        Ok(5000)
+    );
+    assert_eq!(direct, via_link);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [96, cwd, 128, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.read_exec(&mut fs, "other", &mut via_link), Ok(5000));
+    // Dangling links still retain readable target bytes. Cycles stop at ELOOP.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 35, [3, 64, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.read_exec(&mut fs, "other", &mut via_link), Err(-2));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [160, 3, 64, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 78, [3, 64, 256, 128, 0, 0]),
+        7
+    );
+    USER.with_borrow(|m| assert_eq!(&m[256..263], b"missing"));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [192, cwd, 192, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.read_exec(&mut fs, "/cycle", &mut via_link), Err(-40));
+}
+
+#[test]
+fn failed_symlinkat_creation_does_not_publish_an_empty_link() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(2);
+    let cwd = -100isize as usize;
+    for (addr, name) in [(0, b"a\0"), (2, b"b\0"), (4, b"c\0")] {
+        HostUser::store(addr, name).unwrap();
+    }
+    for (name, fd) in [(0, 3), (2, 4)] {
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 56, [cwd, name, 0o102, 0o600, 0, 0]),
+            fd as isize
+        );
+        for page in 0..1024 {
+            assert_eq!(
+                files.syscall::<HostUser, _>(&mut fs, 68, [fd, 0, 1, 4096 * page, 0, 0]),
+                1
+            );
+        }
+    }
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [0, cwd, 4, 0, 0, 0]),
+        -28
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 78, [cwd, 4, 16, 4, 0, 0]),
+        -2
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 46, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [0, cwd, 4, 0, 0, 0]),
+        0
+    );
 }

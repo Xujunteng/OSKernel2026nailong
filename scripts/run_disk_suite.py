@@ -28,7 +28,7 @@ MISSING = re.compile(rb"\[c-suite\] (?:first )?enosys (\d+)")
 OWNER = {
     17: ("C", "getcwd"), 23: ("C", "dup"), 24: ("C", "dup3"),
     25: ("C", "fcntl"), 29: ("C", "ioctl"), 34: ("C", "mkdirat"),
-    35: ("C", "unlinkat"), 38: ("C", "renameat"), 39: ("C", "umount2"), 40: ("C", "mount"),
+    35: ("C", "unlinkat"), 36: ("C", "symlinkat"), 38: ("C", "renameat"), 39: ("C", "umount2"), 40: ("C", "mount"),
     43: ("C", "statfs"), 48: ("C", "faccessat"), 49: ("C", "chdir"),
     56: ("C", "openat"), 57: ("C", "close"), 59: ("C/B", "pipe2"),
     61: ("C", "getdents64"), 62: ("C", "lseek"), 63: ("C", "read"),
@@ -83,6 +83,16 @@ def stand_alone(group, case, explicit, builtin_redirections=False):
     return True
 
 
+def installed_busybox_argv(case):
+    # The contest disk supplies the multi-call ELF without a Unix /bin tree.
+    # Let that ELF install its own applet table in the guest's RAM overlay.
+    # BusyBox reports individual link errors on stderr but can still exit 0.
+    setup = ('"$0" mkdir -p /bin /sbin /usr/bin /usr/sbin || exit 1; '
+             'messages=$("$0" --install -s 2>&1) && [ -z "$messages" ] '
+             '|| { echo "$messages" >&2; exit 1; }; exec "$0" "$@"')
+    return ["sh", "-c", setup, case["path"], *case["argv"]]
+
+
 def rust_string(value):
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
         raise ValueError("control character in manifest argument")
@@ -103,7 +113,7 @@ def manifest(cases):
         digest = bytes.fromhex(case["sha256"])
         if len(digest) != 32 or not 0 < case["bytes"] < 2**31:
             raise ValueError("invalid program identity")
-        arguments = ", ".join(rust_string(value) for value in case["argv"])
+        arguments = ", ".join(rust_string(value) for value in case.get("launch_argv", case["argv"]))
         workspace = f'Some("{group}")' if case.get("shared_workspace") else "None"
         rv_timeout = case.get("rv_user_timeout_ms", 3000)
         if type(rv_timeout) is not int or not 0 < rv_timeout <= 300_000:
@@ -520,6 +530,8 @@ def main():
                 else:
                     for case in selection:
                         case["user_timeout_ms"] = args.la_user_timeout_ms
+                        if group["group"] == "busybox":
+                            case["launch_argv"] = installed_busybox_argv(case)
                 selected.append((group, selection))
             elif group["group"] in ORCHESTRATION:
                 owner, interface = ORCHESTRATION[group["group"]]

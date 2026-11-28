@@ -7,7 +7,13 @@ use core::cell::UnsafeCell;
 pub(super) const BLOCK: usize = 4096;
 const PAGE_COUNT: usize = 2048;
 const MAX_FILE_PAGES: usize = 1024;
-pub(super) const SLOTS: usize = 32;
+// A BusyBox applet installation can populate several hundred links in one
+// volatile workspace. Keep the existing footprint on the RV profile.
+pub(super) const SLOTS: usize = if cfg!(any(target_arch = "loongarch64", test)) {
+    512
+} else {
+    32
+};
 pub(super) const FIRST_INODE: u32 = u32::MAX - SLOTS as u32 + 1;
 const ENOSPC: isize = -28;
 const EFBIG: isize = -27;
@@ -185,7 +191,7 @@ impl Ram {
             .skip(start)
             .filter(move |(_, node)| node.linked && node.parent == parent)
             .map(|(index, node)| {
-                let kind = if node.mode & 0xf000 == 0x4000 { 4 } else { 8 };
+                let kind = (node.mode >> 12) as u8; // Linux DT_* matches the file-type nibble.
                 (index, Self::inode(index), kind, node.name())
             })
     }

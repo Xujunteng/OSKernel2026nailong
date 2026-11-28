@@ -296,7 +296,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 34 | 35 | 38 | 43 | 44 | 46 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
+        matches!(id, 17 | 23..=25 | 34..=36 | 38 | 43 | 44 | 46 | 48 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
             || (id == 29 && cfg!(any(target_arch = "loongarch64", test)))
     }
 
@@ -316,6 +316,7 @@ impl FileState {
             29 => self.ioctl::<U>(a, b, c),
             34 => self.mkdir::<U, R>(fs, a, b, c as u16),
             35 => self.unlink::<U, R>(fs, a, b, c),
+            36 => self.symlink_at::<U, R>(fs, a, b, c),
             38 | 276 => self.rename::<U, R>(fs, a, b, c, d, if id == 38 { 0 } else { e }),
             43 => self
                 .metadata_at::<U, R>(fs, AT_FDCWD as usize, a, 0)
@@ -324,6 +325,7 @@ impl FileState {
                 .fd_metadata(fs, a)
                 .and_then(|node| statfs::write::<U, R>(fs, node.inode, b)),
             46 => self.truncate(a, b as i64),
+            48 => self.access_at::<U, R>(fs, a, b, c as u32),
             49 => self.chdir::<U, R>(fs, a),
             56 => self.open::<U, R>(fs, a, b, c, d as u16),
             57 => self.close(a).map(|()| 0),
@@ -739,9 +741,7 @@ impl FileState {
                     return Err(ELOOP);
                 }
                 let space = target.len() - (len - end);
-                let size = fs
-                    .read_link(meta.inode, &mut target[..space])
-                    .map_err(errno)?;
+                let size = self.link_target(fs, meta, &mut target[..space])?;
                 pending.copy_within(end..len, size);
                 pending[..size].copy_from_slice(&target[..size]);
                 len = size + len - end;
@@ -828,6 +828,38 @@ impl FileState {
             Err(ENOENT) => self.ram.add(parent, name, 0x4000 | mode & 0o777).map(|_| 0),
             Err(error) => Err(error),
         }
+    }
+
+    fn symlink_at<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        target: usize,
+        dirfd: usize,
+        link: usize,
+    ) -> Result<usize> {
+        let mut target_buf = [0; MAX_PATH];
+        let target = U::path(target, &mut target_buf)?;
+        let mut name_buf = [0; MAX_PATH];
+        let path = U::path(link, &mut name_buf)?;
+        if target.is_empty() || path.is_empty() {
+            return Err(ENOENT);
+        }
+        let (parent, name) = self.parent_and_name(fs, dirfd, path, true)?;
+        match self.lookup(fs, parent, name) {
+            Ok(_) => return Err(EEXIST),
+            Err(ENOENT) if path.ends_with('/') => return Err(ENOENT),
+            Err(ENOENT) => (),
+            Err(error) => return Err(error),
+        }
+        let inode = self.ram.add(parent, name, 0o120777)?;
+        // Store the literal target. Relative paths resolve from the link's own
+        // directory and a currently missing target is valid.
+        if let Err(error) = self.ram.write(inode, 0, target.as_bytes()) {
+            self.ram.detach(inode)?;
+            self.collect(inode);
+            return Err(error);
+        }
+        Ok(0)
     }
 
     fn unlink<U: User, R: ReadAt>(
@@ -1352,6 +1384,27 @@ impl FileState {
         self.metadata(fs, inode)
     }
 
+    /// Read a complete target so that pathname expansion cannot silently follow
+    /// a truncated name. Only readlinkat truncates, at the userspace copy.
+    fn link_target<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        meta: Metadata,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        if !meta.is_symlink() {
+            return Err(EINVAL);
+        }
+        if meta.size > output.len() as u64 {
+            return Err(ENAMETOOLONG);
+        }
+        if meta.inode >= FIRST_INODE {
+            self.ram.read(meta.inode, 0, output)
+        } else {
+            fs.read_link(meta.inode, output).map_err(errno)
+        }
+    }
+
     fn read_link<U: User, R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
@@ -1367,15 +1420,41 @@ impl FileState {
         let path = U::path(path, &mut buffer)?;
         let base = self.base(fs, fd, path)?;
         let meta = self.resolve(fs, base, path, false)?;
-        if !meta.is_symlink() {
-            return Err(EINVAL);
-        }
-        let count = fs
-            .read_link(meta.inode, &mut buffer)
-            .map_err(errno)?
-            .min(capacity);
+        let count = self.link_target(fs, meta, &mut buffer)?.min(capacity);
         U::store(output, &buffer[..count])?;
         Ok(count)
+    }
+
+    // Linux faccessat takes three arguments and follows the final symlink.
+    fn access_at<U: User, R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        dirfd: usize,
+        path: usize,
+        mode: u32,
+    ) -> Result<usize> {
+        const X_OK: u32 = 1;
+        const W_OK: u32 = 2;
+        const R_OK: u32 = 4;
+        if mode & !(R_OK | W_OK | X_OK) != 0 {
+            return Err(EINVAL);
+        }
+        let node = self.metadata_at::<U, R>(fs, dirfd, path, 0)?;
+        // All suite tasks run as root. They bypass DAC for reads, writes and
+        // directory searches; executing a file still requires an execute bit.
+        if mode & X_OK != 0 && !node.is_directory() && node.mode & 0o111 == 0 {
+            return Err(-13); // EACCES
+        }
+        // RAM is writable and ordinary lower directories accept new names in
+        // the RAM overlay. Existing lower files and the device/proc views are
+        // read-only, matching open and parent_and_name.
+        if mode & W_OK != 0
+            && node.inode < FIRST_INODE
+            && (!node.is_directory() || procfs::is_proc(node.inode) || node.inode == rtc::DEV)
+        {
+            return Err(EROFS);
+        }
+        Ok(0)
     }
 
     fn stat_at<U: User, R: ReadAt>(
