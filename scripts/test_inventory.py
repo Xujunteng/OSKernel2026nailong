@@ -181,7 +181,8 @@ def group_inventory(image, libc, group):
         for line in source.splitlines():
             if line.startswith(f"./{executable}"):
                 binary, *args = shlex.split(line)
-                add(line, binary, args)
+                related = ("hello",) if group == "lmbench" and args[:1] == ["lat_proc"] else ()
+                add(line, binary, args, related=related)
             elif line and not line.startswith("#"):
                 orchestration.append(line)
     elif group == "cyclictest":

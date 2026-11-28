@@ -56,7 +56,7 @@ lazy_static! {
     static ref DISK: UPSafeCell<Option<BlockDevice>> = unsafe { UPSafeCell::new(None) };
 }
 
-/// Discover one read-only legacy MMIO disk, once per boot.
+/// Discover one legacy MMIO disk, once per boot.
 pub fn init() -> Result<(), Error> {
     let mut storage = DISK.exclusive_access();
     if storage.is_some() {
@@ -67,6 +67,18 @@ pub fn init() -> Result<(), Error> {
 }
 
 impl ext4::ReadAt for BlockDevice {
+    fn can_write(&self) -> bool {
+        self.can_write()
+    }
+
+    fn write_sector(&mut self, sector: u64, data: &[u8; 512]) -> Result<(), ext4::Error> {
+        self.write_sector(sector, data).map_err(|_| ext4::Error::Io)
+    }
+
+    fn flush(&mut self) -> Result<(), ext4::Error> {
+        self.flush().map_err(|_| ext4::Error::Io)
+    }
+
     fn size_bytes(&self) -> u64 {
         self.capacity().saturating_mul(512)
     }

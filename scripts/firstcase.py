@@ -49,11 +49,12 @@ def decode_export(log):
     return sample
 
 
-def disk_command(image):
-    """Attach the same read-only legacy VirtIO MMIO disk in both boot profiles."""
+def disk_command(image, *, writable=False):
+    """Attach a legacy VirtIO MMIO disk, read-only unless used by the write fixture."""
     drive = str(image).replace(',', ',,')
+    mode = "readonly=off,cache=writeback" if writable else "readonly=on"
     return ['sh', str(ROOT / 'scripts/qemu.sh'), '-global', 'virtio-mmio.force-legacy=true',
-            '-drive', f'file={drive},format=raw,if=none,id=firstcase,readonly=on',
+            '-drive', f'file={drive},format=raw,if=none,id=firstcase,{mode}',
             '-device', 'virtio-blk-device,drive=firstcase,bus=virtio-mmio-bus.0']
 
 

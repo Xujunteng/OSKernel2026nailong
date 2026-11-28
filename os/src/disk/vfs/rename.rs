@@ -22,7 +22,7 @@ impl FileState {
         }
         let mut buffer = [0; MAX_PATH];
         let old_path = U::path(old_ptr, &mut buffer)?;
-        let (old_parent, old_name) = self.parent_and_name(fs, old_fd, old_path, true)?;
+        let (old_parent, old_name) = self.parent_and_name(fs, old_fd, old_path, true, false)?;
         let source = self.lookup(fs, old_parent, old_name)?;
         let directory = source.is_directory();
         if !directory && old_path.ends_with('/') {
@@ -35,7 +35,7 @@ impl FileState {
             return Err(EROFS);
         }
         let path = U::path(new_ptr, &mut buffer)?;
-        let (parent, name) = self.parent_and_name(fs, new_fd, path, true)?;
+        let (parent, name) = self.parent_and_name(fs, new_fd, path, true, false)?;
         let target = match self.lookup(fs, parent, name) {
             Ok(target) => Some(target),
             Err(ENOENT) => None,

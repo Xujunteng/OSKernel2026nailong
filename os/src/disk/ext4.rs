@@ -26,6 +26,21 @@ pub enum Error {
 pub trait ReadAt {
     fn size_bytes(&self) -> u64;
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<(), Error>;
+
+    #[allow(dead_code)] // Writable mounted filesystems use this capability.
+    fn can_write(&self) -> bool {
+        false
+    }
+
+    #[allow(dead_code)]
+    fn write_sector(&mut self, _sector: u64, _data: &[u8; 512]) -> Result<(), Error> {
+        Err(Error::Io)
+    }
+
+    #[allow(dead_code)]
+    fn flush(&mut self) -> Result<(), Error> {
+        Err(Error::Io)
+    }
 }
 
 /// A bounded primary partition on the suite's 512-byte-sector disk.
@@ -373,13 +388,14 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
         self.volume.read_at(self.disk, offset, output)
     }
 
+    #[allow(dead_code)] // The disk suite's procfs mount table.
+    pub(crate) fn is_partitioned(&self) -> bool {
+        self.volume.offset != 0
+    }
+
     #[allow(dead_code)] // The disk suite's optional mounted filesystem.
     pub(crate) fn other_partition(&mut self, index: usize) -> Result<Option<Partition>, Error> {
-        let owned = Partition {
-            bytes: self.blocks * 4096,
-            ..self.volume
-        };
-        Ok(Partition::read(self.disk, index)?.filter(|entry| !entry.overlaps(owned)))
+        Ok(Partition::read(self.disk, index)?.filter(|entry| !entry.overlaps(self.volume)))
     }
 
     #[allow(dead_code)] // The disk suite's optional mounted filesystem.

@@ -6,7 +6,7 @@ use super::{ENOENT, FIRST_INODE, MAX_FILE_TABLES, Metadata, PROC_PID_MAX, Result
 use core::fmt::{self, Write};
 
 pub(super) const ROOT: u32 = FIRST_INODE - 2;
-const MOUNTS: u32 = FIRST_INODE - 1;
+pub(super) const MOUNTS: u32 = FIRST_INODE - 1;
 const MEMINFO: u32 = ROOT - 1;
 // One inode per directory/stat/cmdline. PIDs increase without reuse during a
 // suite boot, so an old fd cannot start referring to a later occupant of a slot.
@@ -18,7 +18,6 @@ pub(super) const FIRST: u32 = if SLOTS == 0 {
 };
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
-const MOUNT_TABLE: &[u8] = b"/dev/root / ext4 ro 0 0\nproc /proc proc ro 0 0\n";
 
 pub(super) fn is_proc(inode: u32) -> bool {
     (FIRST..=MOUNTS).contains(&inode)
@@ -175,8 +174,7 @@ impl Processes {
     pub(super) fn metadata(&self, inode: u32) -> Result<Metadata> {
         let (mode, links, size) = match inode {
             ROOT => (0o40555, 2, 0),
-            MOUNTS => (0o100444, 1, MOUNT_TABLE.len() as u64),
-            MEMINFO => (0o100444, 1, 0),
+            MOUNTS | MEMINFO => (0o100444, 1, 0),
             _ => {
                 self.task((inode - FIRST) / STRIDE + 1)?;
                 if (inode - FIRST).is_multiple_of(STRIDE) {
@@ -208,9 +206,7 @@ impl Processes {
         memory: impl FnOnce() -> super::memory::MemoryPages,
     ) -> Result<usize> {
         let mut text = [0; 512]; // Bounded proc records: meminfo or one 52-field pid/stat.
-        let data = if inode == MOUNTS {
-            MOUNT_TABLE
-        } else if inode == MEMINFO {
+        let data = if inode == MEMINFO {
             let mut out = StatBuffer {
                 data: &mut text,
                 len: 0,

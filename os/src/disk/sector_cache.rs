@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! A bounded cache for immutable block devices.
+//! A bounded sector cache for VirtIO block devices.
 
 pub(super) const SECTOR_BYTES: usize = 512;
+pub(super) const FLUSH_FEATURE: u32 = 1 << 9;
+pub(super) const READ: u32 = 0;
+pub(super) const WRITE: u32 = 1;
+pub(super) const FLUSH: u32 = 4;
 const SLOTS: usize = 16;
 
 #[derive(Clone, Copy)]
@@ -44,6 +48,13 @@ impl SectorCache {
     pub(super) fn get(&self, sector: u64) -> Option<&[u8; SECTOR_BYTES]> {
         let slot = &self.0[sector as usize % SLOTS];
         (slot.sector == Some(sector)).then_some(&slot.bytes)
+    }
+
+    pub(super) fn invalidate(&mut self, sector: u64) {
+        let slot = &mut self.0[sector as usize % SLOTS];
+        if slot.sector == Some(sector) {
+            slot.sector = None;
+        }
     }
 
     pub(super) fn insert(&mut self, sector: u64, bytes: [u8; SECTOR_BYTES]) {

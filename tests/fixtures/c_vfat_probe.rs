@@ -64,8 +64,46 @@ fn read_at(fd: usize, out: &mut [u8], offset: usize) -> isize {
     syscall(67, [fd, out.as_mut_ptr() as usize, out.len(), offset, 0])
 }
 
+fn mounts(expected: &[u8], step: usize) {
+    let fd = open(c"/proc/mounts", 0);
+    if fd < 0 {
+        finish(step);
+    }
+    let mut chunk = [0; 11];
+    for expected in expected.chunks(chunk.len()) {
+        expect(
+            syscall(
+                63,
+                [
+                    fd as usize,
+                    chunk.as_mut_ptr() as usize,
+                    expected.len(),
+                    0,
+                    0,
+                ],
+            ),
+            expected.len() as isize,
+            step,
+        );
+        if &chunk[..expected.len()] != expected {
+            finish(step);
+        }
+    }
+    expect(
+        syscall(
+            63,
+            [fd as usize, chunk.as_mut_ptr() as usize, chunk.len(), 0, 0],
+        ),
+        0,
+        step,
+    );
+    expect(syscall(57, [fd as usize, 0, 0, 0, 0]), 0, step);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
+    let root_mounts = b"/dev/vda1 / ext4 ro 0 0\nproc /proc proc ro 0 0\n";
+    mounts(root_mounts, 34);
     let lower = open(c"/mnt/lower", 0);
     if lower < 0 {
         finish(1);
@@ -73,6 +111,10 @@ extern "C" fn _start() -> ! {
     expect(mount(c"/dev/vda3", c"vfat"), -19, 2);
     expect(mount(c"/dev/vda2", c"ext4"), -19, 3);
     expect(mount(c"/dev/vda2", c"vfat"), 0, 4);
+    mounts(
+        b"/dev/vda1 / ext4 ro 0 0\nproc /proc proc ro 0 0\n/dev/vda2 /mnt vfat ro 0 0\n",
+        35,
+    );
     expect(mount(c"/dev/vda2", c"vfat"), -16, 5);
     expect(open(c"/mnt/lower", 0), -2, 6);
     let mut previous = [0; 5];
@@ -130,6 +172,7 @@ extern "C" fn _start() -> ! {
     expect(unmount(), -16, 22);
     expect(chdir(c"../.."), 0, 23);
     expect(unmount(), 0, 24);
+    mounts(root_mounts, 36);
     expect(unmount(), -22, 25);
     expect(open(c"/mnt/payload.txt", 0), -2, 26);
     let fd = open(c"/mnt/lower", 0);

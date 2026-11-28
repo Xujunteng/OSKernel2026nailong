@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import shutil
 import subprocess
 
 from run_disk_suite import ROOT, run
@@ -117,38 +118,87 @@ def combine(root, fat, path):
     return {"path": str(path), "bytes": path.stat().st_size, "sha256": digest(path)}
 
 
-def probe(arch, output, fat):
-    disk_root = output / "root"
-    (disk_root / "mnt").mkdir(parents=True)
-    (disk_root / "mnt/lower").write_bytes(b"lower")
+def build_probe(arch, source, elf, extra=()):
     fixture = ROOT / "tests" / "fixtures"
     target, align = ARCH[arch]
-    elf = disk_root / PROBE
     flags = ["-static", "-z", f"max-page-size={align}", f"-T{fixture / 'c_vfat_probe.ld'}"]
     subprocess.run(["rustc", "--edition=2024", "--target", target, "-C", "panic=abort",
                     "-C", "opt-level=2", "-C", "relocation-model=static",
-                    *(f"-Clink-arg={flag}" for flag in flags),
-                    str(fixture / "c_vfat_probe.rs"), "-o", str(elf)], check=True)
+                    *(f"-Clink-arg={flag}" for flag in flags), *extra,
+                    str(fixture / source), "-o", str(elf)], check=True)
+
+
+def root_image(output, disk_root):
     root = output / "root.img"
     with root.open("xb") as image:
         image.truncate(16 * 1024 * 1024)
     subprocess.run(["mke2fs", "-F", "-q", "-t", "ext4", "-b", "4096", "-d", str(disk_root),
                     str(root)], check=True)
-    media = combine(root, fat, output / "partitioned.img")
-    case = {"name": PROBE, "path": "/" + PROBE, "cwd": "/", "status": "not_run", "order": 1,
-            "argv": [], "bytes": elf.stat().st_size, "sha256": digest(elf)}
+    return root
+
+
+def run_probe(arch, elf, media, output, *, writable_fixture=False):
+    case = {"name": elf.name, "path": "/" + elf.name, "cwd": "/", "status": "not_run", "order": 1,
+            "argv": [], "bytes": elf.stat().st_size, "sha256": digest(elf), "user_timeout_ms": 20_000}
     group = {"group": "basic", "libc": "musl", "cases": [case]}
-    boot = run(arch, [(group, [case])], media, output / "boot", 45, None)
+    boot = run(arch, [(group, [case])], media, output, 45, None, writable_fixture=writable_fixture)
     passed = (boot["completed"] and boot["qemu_exit_code"] == 0 and case.get("elf_verified")
-              and case["status"] == "exit_ok" and
-              b"C VFAT verified data and mount lifetimes" in Path(case["raw_output"]).read_bytes())
+              and case["status"] == "exit_ok")
     return {"boot": boot, "case": case, "passed": bool(passed)}
+
+
+def probe(arch, output, fat):
+    disk_root = output / "root"
+    (disk_root / "mnt").mkdir(parents=True)
+    (disk_root / "mnt/lower").write_bytes(b"lower")
+    elf = disk_root / PROBE
+    build_probe(arch, "c_vfat_probe.rs", elf)
+    root = root_image(output, disk_root)
+    media = combine(root, fat, output / "partitioned.img")
+    result = run_probe(arch, elf, media, output / "boot")
+    marker = b"C VFAT verified data and mount lifetimes"
+    raw = result["case"].get("raw_output")
+    result["passed"] = result["passed"] and bool(raw and marker in Path(raw).read_bytes())
+    return result
+
+
+def persistence(arch, output, fat):
+    disk_root = output / "root"
+    (disk_root / "mnt").mkdir(parents=True)
+    writer, verifier = disk_root / "writer", disk_root / "verifier"
+    build_probe(arch, "c_vfat_write_probe.rs", writer)
+    build_probe(arch, "c_vfat_write_probe.rs", verifier, ("--cfg", "verify_persistence"))
+    root = root_image(output, disk_root)
+    image = output / "disposable.img"
+    media = combine(root, fat, image)
+    write_run = run_probe(arch, writer, media, output / "write", writable_fixture=True)
+    after = digest(image)
+    root_size = root.stat().st_size
+    root_intact = partition_digest(image, ALIGN * SECTOR, root_size) == digest(root)
+    extracted = output / "fat-after.img"
+    with image.open("rb") as source, extracted.open("xb") as target:
+        source.seek(image.stat().st_size - fat.stat().st_size)
+        shutil.copyfileobj(source, target)
+    with (output / "fsck.log").open("wb") as log:
+        checked = subprocess.run(["fsck.fat", "-n", "-v", str(extracted)],
+                                 stdout=log, stderr=subprocess.STDOUT).returncode
+    cold = run_probe(arch, verifier, {**media, "sha256": after}, output / "cold-read")
+    return {
+        "passed": write_run["passed"] and cold["passed"] and root_intact
+                  and checked == 0 and after != media["sha256"],
+        "write": write_run, "cold_read": cold, "root_intact": root_intact,
+        "before_sha256": media["sha256"], "after_sha256": after,
+        "fsck_exit_code": checked,
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--history-inventory", type=Path,
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--persistent", action="store_true",
+                       help="write only a newly generated synthetic image and verify it in a cold boot")
+    modes.add_argument("--history-inventory", type=Path,
                         help="prepare and identify separate partitioned historical copies")
     args = parser.parse_args()
     output = args.output.resolve()
@@ -171,7 +221,8 @@ def main():
         return 0
     report = {"source": source_identity(ROOT), "runs": {}}
     for arch in ARCH:
-        result = probe(arch, output / arch, fat)
+        test = persistence if args.persistent else probe
+        result = test(arch, output / arch, fat)
         report["runs"][arch] = result
         print(f"{arch} {'PASS' if result['passed'] else 'FAIL'}", flush=True)
         json_write(output / "result.json", report)

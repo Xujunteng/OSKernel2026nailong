@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Read-only FAT32 on a bounded MBR partition. BPB, FAT and directory records
+//! FAT32 on a bounded MBR partition. BPB, FAT and directory records
 //! follow the Microsoft FAT on-disk format specification.
 use super::{EINVAL, EIO, ENOENT, Metadata, ReadAt, Result, ext4::Partition, rtc};
+
+#[path = "fat/write.rs"]
+mod write;
 
 const SECTOR: u64 = 512;
 const ENTRY: usize = 32;
@@ -24,6 +27,11 @@ fn le32(bytes: &[u8], offset: usize) -> u32 {
 struct Volume {
     partition: Partition,
     fat: u64,
+    fat_bytes: u64,
+    write_copies: u64,
+    reserved: u64,
+    fsinfo: u64,
+    backup_boot: u64,
     data: u64,
     cluster_bytes: u64,
     count: u32,
@@ -72,6 +80,11 @@ impl Volume {
         let volume = Self {
             partition,
             fat: (reserved + active * fat_sectors) * SECTOR,
+            fat_bytes: fat_sectors * SECTOR,
+            write_copies: if flags & 0x80 == 0 { copies } else { 1 },
+            reserved,
+            fsinfo: u64::from(le16(&bpb, 48)),
+            backup_boot: u64::from(le16(&bpb, 50)),
             data: first_data * SECTOR,
             cluster_bytes: sectors_per_cluster * SECTOR,
             count: count as u32,
@@ -131,6 +144,7 @@ impl Volume {
                                 let mut node = Node {
                                     key: start + (index * ENTRY) as u64,
                                     directory: attr & 0x10 != 0,
+                                    read_only: attr & 1 != 0,
                                     cluster: (u32::from(le16(entry, 20) & 0x0fff) << 16)
                                         | u32::from(le16(entry, 26)),
                                     size: le32(entry, 28),
@@ -305,6 +319,7 @@ struct Node {
     key: u64,
     parent: u32,
     directory: bool,
+    read_only: bool,
     cluster: u32,
     size: u32,
     name: [u8; 255],
@@ -318,6 +333,7 @@ impl Node {
         key: 0,
         parent: 0,
         directory: false,
+        read_only: false,
         cluster: 0,
         size: 0,
         name: [0; 255],
@@ -333,15 +349,16 @@ impl Node {
         &self.name[..self.name_len]
     }
 
-    fn metadata(self, inode: u32) -> Metadata {
+    fn metadata(self, inode: u32, volume: Volume, writable: bool) -> Metadata {
+        let mode = if self.directory { 0o40555 } else { 0o100444 };
         Metadata {
             inode,
-            mode: if self.directory { 0o40555 } else { 0o100444 },
+            mode: mode | if writable && !self.read_only { 0o222 } else { 0 },
             size: u64::from(self.size),
             uid: 0,
             gid: 0,
             links: if self.directory { 2 } else { 1 },
-            blocks: u64::from(self.size).div_ceil(SECTOR),
+            blocks: u64::from(self.size).div_ceil(volume.cluster_bytes) * (volume.cluster_bytes / SECTOR),
             atime: (0, 0),
             mtime: (0, 0),
             ctime: (0, 0),
@@ -352,27 +369,42 @@ impl Node {
 pub(super) struct Mount {
     volume: Option<Volume>,
     pub(super) covered: u32,
+    pub(super) partition_number: u8,
     nodes: [Node; SLOTS],
     used: usize,
+    free_clusters: Option<u32>,
+    next_free: u32,
+    failed: bool,
 }
 
 impl Mount {
     pub(super) const EMPTY: Self = Self {
         volume: None,
         covered: 0,
+        partition_number: 0,
         nodes: [Node::EMPTY; SLOTS],
         used: 0,
+        free_clusters: None,
+        next_free: 2,
+        failed: false,
     };
 
     pub(super) fn attach(
         &mut self,
         covered: u32,
+        partition_number: u8,
         partition: Partition,
+        writable: bool,
         disk: &mut impl ReadAt,
     ) -> Result<()> {
         let (volume, cluster) = Volume::open(partition, disk)?;
+        let free_clusters = writable.then(|| volume.count_free(disk)).transpose()?;
         self.volume = Some(volume);
+        self.free_clusters = free_clusters;
+        self.failed = false;
+        self.next_free = 2;
         self.covered = covered;
+        self.partition_number = partition_number;
         self.used = 1;
         self.nodes[0] = Node {
             directory: true,
@@ -385,10 +417,16 @@ impl Mount {
     pub(super) fn clear(&mut self) {
         self.volume = None;
         self.covered = 0;
+        self.partition_number = 0;
         self.used = 0;
+        self.free_clusters = None;
+        self.failed = false;
     }
 
     fn node(&self, inode: u32) -> Result<Node> {
+        if self.failed {
+            return Err(EIO);
+        }
         let index = inode.checked_sub(FIRST).ok_or(ENOENT)? as usize;
         (index < self.used).then(|| self.nodes[index]).ok_or(ENOENT)
     }
@@ -411,7 +449,7 @@ impl Mount {
     }
 
     pub(super) fn metadata(&self, inode: u32) -> Result<Metadata> {
-        Ok(self.node(inode)?.metadata(inode))
+        Ok(self.node(inode)?.metadata(inode, self.volume.ok_or(ENOENT)?, self.writable()))
     }
 
     pub(super) fn parent(&self, inode: u32) -> Result<u32> {
@@ -447,7 +485,7 @@ impl Mount {
             })?;
         let node = found.ok_or(ENOENT)?;
         let inode = self.remember(node, parent)?;
-        Ok(node.metadata(inode))
+        self.metadata(inode)
     }
 
     pub(super) fn directory(
@@ -494,22 +532,14 @@ impl Mount {
     }
 
     pub(super) fn statfs(&self, disk: &mut impl ReadAt) -> Result<(u64, super::ext4::SpaceUsage)> {
-        let volume = self.volume.ok_or(ENOENT)?;
-        let mut free = 0;
-        let mut buffer = [0; SECTOR as usize];
-        let mut entries = u64::from(volume.count) + 2;
-        let mut offset = volume.fat;
-        while entries > 0 {
-            volume.read(disk, offset, &mut buffer)?;
-            let n = entries.min(SECTOR / 4) as usize;
-            let first = if offset == volume.fat { 2 } else { 0 };
-            free += buffer.as_chunks::<4>().0[first..n]
-                .iter()
-                .filter(|word| u32::from_le_bytes(**word) & 0x0fff_ffff == 0)
-                .count() as u64;
-            entries -= n as u64;
-            offset += SECTOR;
+        if self.failed {
+            return Err(EIO);
         }
+        let volume = self.volume.ok_or(ENOENT)?;
+        let free = u64::from(match self.free_clusters {
+            Some(free) => free,
+            None => volume.count_free(disk)?,
+        });
         Ok((
             volume.cluster_bytes,
             super::ext4::SpaceUsage {

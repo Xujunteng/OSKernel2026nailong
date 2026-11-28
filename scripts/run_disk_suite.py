@@ -29,25 +29,29 @@ OWNER = {
     17: ("C", "getcwd"), 23: ("C", "dup"), 24: ("C", "dup3"),
     25: ("C", "fcntl"), 29: ("C", "ioctl"), 34: ("C", "mkdirat"),
     35: ("C", "unlinkat"), 36: ("C", "symlinkat"), 38: ("C", "renameat"), 39: ("C", "umount2"), 40: ("C", "mount"),
-    43: ("C", "statfs"), 48: ("C", "faccessat"), 49: ("C", "chdir"),
+    43: ("C", "statfs"), 46: ("C", "ftruncate"), 48: ("C", "faccessat"), 49: ("C", "chdir"),
     56: ("C", "openat"), 57: ("C", "close"), 59: ("C/B", "pipe2"),
     61: ("C", "getdents64"), 62: ("C", "lseek"), 63: ("C", "read"),
     73: ("C/B", "ppoll"), 66: ("C", "writev"), 69: ("C", "preadv"), 70: ("C", "pwritev"), 71: ("C", "sendfile"),
     79: ("C", "fstatat"), 80: ("C", "fstat"), 82: ("C", "fsync"), 83: ("C", "fdatasync"),
     88: ("A/C", "utimensat and realtime source"), 96: ("B", "set_tid_address"),
     98: ("B", "futex"), 113: ("A/B", "clock_gettime"), 101: ("A/B", "nanosleep"),
+    116: ("B", "syslog"), 119: ("A/B", "sched_setscheduler"),
+    122: ("A/B", "sched_setaffinity"), 123: ("A/B", "sched_getaffinity"),
     129: ("B", "kill"), 134: ("B", "rt_sigaction"), 135: ("B", "rt_sigprocmask"),
     137: ("B", "rt_sigtimedwait"), 153: ("B", "times"), 163: ("B", "getrlimit"),
     144: ("B", "setgid"), 146: ("B", "setuid"),
     160: ("B", "uname"), 169: ("B", "gettimeofday ABI"), 173: ("B", "getppid"),
     174: ("B", "getuid"), 176: ("B", "getgid"), 178: ("B", "gettid"),
+    198: ("B/C", "socket"), 200: ("B/C", "bind"), 201: ("B/C", "listen"),
+    202: ("B/C", "accept"), 203: ("B/C", "connect"),
     214: ("B", "brk"), 215: ("B", "munmap"), 220: ("B", "Linux clone"),
     221: ("B", "disk execve"), 222: ("B", "mmap"), 260: ("B", "Linux wait4"), 261: ("B", "prlimit64"),
     276: ("C", "renameat2"), 291: ("C", "statx"),
 }
 
 
-SCRIPT_PROBES = {"busybox": "busybox_testcode.sh", "lua": "lua_testcode.sh"}
+
 
 
 ORCHESTRATION = {
@@ -86,15 +90,32 @@ def stand_alone(group, case, explicit, builtin_redirections=False):
     return True
 
 
-def installed_busybox_argv(case):
+def installed_busybox_argv(case, prepare_tmp=False):
     # The contest disk supplies the multi-call ELF without a Unix /bin tree.
     # Let that ELF install its own applet table in the guest's RAM overlay.
     # BusyBox reports individual link errors on stderr but can still exit 0.
     setup = ('export PATH=/bin:/sbin:/usr/bin:/usr/sbin; '
              '"$0" mkdir -p /bin /sbin /usr/bin /usr/sbin || exit 1; '
              'messages=$("$0" --install -s 2>&1) && [ -z "$messages" ] '
-             '|| { echo "$messages" >&2; exit 1; }; exec "$0" "$@"')
-    return ["sh", "-c", setup, case["path"], *case["argv"]]
+             '|| { echo "$messages" >&2; exit 1; }; ')
+    if prepare_tmp:
+        setup += '"$0" mkdir -p /tmp || exit 1; '
+    return ["sh", "-c", setup + 'exec "$0" "$@"', case["path"], *case["argv"]]
+
+
+def original_script_probe(group, shell):
+    script = group["scripts"][0]
+    name = f'{group["group"]}_testcode.sh'
+    cwd = Path(script["path"]).parent.as_posix()
+    if script["path"] != f'/{group["libc"]}/{name}' or shell["cwd"] != cwd:
+        raise ValueError(f"unexpected script path or shell cwd for {name}")
+    return {
+        **{key: shell[key] for key in ("path", "bytes", "sha256", "kind")},
+        "cwd": cwd, "name": name, "script_probe": True, "original_script": script,
+        "owner": group["cases"][0]["owner"], "argv": ["sh", script["path"]],
+        "status": "not_run", "exit_code": None, "judge_result": None,
+        "first_failure": None, "required_interface": None,
+    }
 
 
 def rust_string(value):
@@ -238,6 +259,14 @@ def observe(cases, records, out, qemu_timed_out, total):
                 case.update(owner=missing["owner"], required_interface=missing["interface"])
                 if case["first_failure"] is None:
                     case["first_failure"] = f'ENOSYS {missing["id"]} ({missing["interface"]})'
+        if case.get("script_probe") and status in {"exit_ok", "exit_failure"}:
+            diagnostic = next((line.decode(errors="replace") for line in stream
+                               if b": Exec format error" in line or b": not found" in line
+                               or b": can't execute " in line or b": can't open " in line), None)
+            if diagnostic:
+                case["first_failure"] = diagnostic
+                if "Exec format error" in diagnostic:
+                    case.update(owner="B", required_interface="guest execve and ELF or shebang loader")
         if status == "exit_failure":
             diagnostic = next((line.decode(errors="replace") for line in stream
                                if any(marker in line for marker in (
@@ -336,7 +365,8 @@ def observe(cases, records, out, qemu_timed_out, total):
     return groups, completed
 
 
-def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=None):
+def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=None,
+        *, writable_fixture=False):
     image = Path(image_meta["path"]).resolve(strict=True)
     before = image.stat()
     with image.open("rb") as raw:
@@ -349,17 +379,20 @@ def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=Non
     env = dict(os.environ)
     if arch == "rv":
         env["KERNEL"] = str(kernel)
-        command = disk_command(image) + ["-nic", "none"]
+        command = disk_command(image, writable=writable_fixture) + ["-nic", "none"]
     else:
         env["KERNEL_LA"] = str(kernel)
         drive = str(image).replace(",", ",,")
+        mode = "readonly=off,cache=writeback" if writable_fixture else "readonly=on"
         command = ["sh", str(ROOT / "scripts/qemu-la.sh"), "-drive",
-                   f"file={drive},format=raw,if=none,id=suite,readonly=on",
+                   f"file={drive},format=raw,if=none,id=suite,{mode}",
                    "-device", "virtio-blk-pci,drive=suite,disable-legacy=on"]
     log = output / "serial.log"
     records, returncode, timeout_reason, elapsed = capture(command, env, log, timeout, case_timeout)
     after = image.stat()
-    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    fields = ("st_dev", "st_ino", "st_size")
+    if not writable_fixture:
+        fields += ("st_mtime_ns", "st_ctime_ns")
     if any(getattr(before, attr) != getattr(after, attr) for attr in fields):
         raise ValueError(f"image was modified during QEMU: {image}")
     groups, completed = observe(cases, records, output, timeout_reason is not None, elapsed)
@@ -371,13 +404,18 @@ def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=Non
             content = Path(case["raw_output"]).read_bytes()
             start = f"#### OS COMP TEST GROUP START {name} ####".encode()
             end = f"#### OS COMP TEST GROUP END {name} ####".encode()
-            if judge and start in content and end in content:
-                framed = content.partition(start)[2].partition(end)[0]
+            lines = content.splitlines()
+            case["script_frame_complete"] = (lines.count(start) == lines.count(end) == 1
+                                             and lines.index(start) < lines.index(end))
+            if judge and case["script_frame_complete"]:
+                framed = b"\n".join(lines[lines.index(start) + 1:lines.index(end)]) + b"\n"
                 try:
                     case["judge_result"] = score(judge, name, framed)
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     case["judge_error"] = str(exc)
         observed = [case for case in observed if not case.get("script_probe")]
+        if probes and not observed:
+            group["status"] = "script_attempted"
         if observed:
             finished = sum(bool(case.get("raw_output")) for case in group["cases"])
             group["status"] = "executed" if finished == len(group["cases"]) else "partial"
@@ -464,6 +502,9 @@ def main():
                         help="also invoke the actual historical BusyBox script with BusyBox sh")
     parser.add_argument("--lua-script", action="store_true",
                         help="invoke the historical Lua test script with the disk's BusyBox sh")
+    parser.add_argument("--original-script", choices=(*ORCHESTRATION, "iozone"),
+                        action="append", default=[],
+                        help="run only the specified group's original shell entry for each selected architecture/libc")
     parser.add_argument("--install-busybox-applets", action="store_true",
                         help="install BusyBox applet symlinks in guest RAM before an RV BusyBox or Lua probe")
     parser.add_argument("--busybox-builtin-redirections", action="store_true",
@@ -508,31 +549,28 @@ def main():
     report["source"] = source_identity(ROOT)
     report["run_mode"] = "isolated direct ELF, read-only historical disk"
     report["shared_workspace_groups"] = args.share_workspace
-    original_scripts = {group for group, enabled in
+    report["original_script_groups"] = args.original_script
+    original_scripts = set(args.original_script) | {group for group, enabled in
                         (("busybox", args.busybox_script), ("lua", args.lua_script)) if enabled}
+    requested_groups = set(args.group or ()) | original_scripts
+    if not requested_groups:
+        requested_groups.add("basic")
     shells = {(group["arch"], group["libc"]): group["cases"][0]
               for group in report["combinations"] if group["group"] == "busybox"}
     for arch in args.arch or ("rv", "la"):
         selected = []
         for group in report["combinations"]:
             if (group["arch"] != arch or group["libc"] not in (args.libc or ("musl", "glibc"))
-                    or group["group"] not in (args.group or ("basic",))):
+                    or group["group"] not in requested_groups):
                 continue
             names = global_cases | group_cases.get(group["group"], set())
             selection = [case for case in group["cases"] if (not names or case["name"] in names)
+                         and group["group"] not in args.original_script
                          and stand_alone(group["group"], case, bool(names), args.busybox_builtin_redirections)]
             for case in selection:
                 case["shared_workspace"] = group["group"] in args.share_workspace
             if group["group"] in original_scripts:
-                identity = shells[arch, group["libc"]]
-                group["script_probe"] = {
-                    key: identity[key] for key in ("path", "cwd", "bytes", "sha256", "kind")
-                }
-                group["script_probe"].update(
-                    name=SCRIPT_PROBES[group["group"]], script_probe=True, owner="C/B",
-                    argv=["sh", group["scripts"][0]["path"]], status="not_run",
-                    exit_code=None, judge_result=None, required_interface=None,
-                )
+                group["script_probe"] = original_script_probe(group, shells[arch, group["libc"]])
                 selection.append(group["script_probe"])
             if selection:
                 for case in selection:
@@ -541,9 +579,11 @@ def main():
                         case["user_timeout_ms"] = args.rv_user_timeout_ms
                     else:
                         case["user_timeout_ms"] = args.la_user_timeout_ms
-                    if ((arch == "la" or args.install_busybox_applets)
+                    advanced = group["group"] in args.original_script
+                    if ((arch == "la" or args.install_busybox_applets or advanced)
                             and (group["group"] == "busybox" or case.get("script_probe"))):
-                        case["launch_argv"] = installed_busybox_argv(case)
+                        case["launch_argv"] = installed_busybox_argv(
+                            case, prepare_tmp=group["group"] == "lmbench")
                 selected.append((group, selection))
             elif group["group"] in ORCHESTRATION:
                 owner, interface = ORCHESTRATION[group["group"]]
