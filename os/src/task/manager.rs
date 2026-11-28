@@ -74,6 +74,22 @@ pub(super) fn wake_before_deadline(task: Arc<TaskControlBlock>) {
     manager.add(task);
 }
 
+/// Interrupt a blocked syscall after queueing a signal. A runnable task will
+/// see pending signals on its existing return path and must not be queued twice.
+#[cfg(feature = "disk-suite")]
+pub(super) fn interrupt_for_signal(task: Arc<TaskControlBlock>) {
+    let parked = matches!(
+        task.inner_exclusive_access().task_status,
+        TaskStatus::Sleeping
+            | TaskStatus::WaitingForChild
+            | TaskStatus::WaitingForSignal(_)
+            | TaskStatus::WaitingForFutex(_)
+    );
+    if parked {
+        wake_before_deadline(task);
+    }
+}
+
 ///Interface offered to pop the first task
 pub fn fetch_task() -> Option<Arc<TaskControlBlock>> {
     TASK_MANAGER.exclusive_access().fetch()

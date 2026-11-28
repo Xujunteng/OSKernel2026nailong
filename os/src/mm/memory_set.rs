@@ -437,7 +437,7 @@ impl MemorySet {
             })
             .sum();
         // Root, trap context, stack data and intermediate tables.
-        if frames + RV_DISK_STACK_SIZE / PAGE_SIZE + 10 > super::frame_allocator::free_frames() {
+        if frames + RV_DISK_STACK_SIZE / PAGE_SIZE + 13 > super::frame_allocator::free_frames() {
             return Err(-12);
         }
         let memory = Self::map_linux_image(data, &image, &stack).map_err(|_| -8isize)?;
@@ -489,6 +489,16 @@ impl MemorySet {
         #[cfg(feature = "disk-suite")]
         {
             memory.guest_vm = Some(Box::new(GuestVm::above_stack(top)?));
+            // A separate user RX page for handlers without a libc restorer.
+            // Normal fork copies this framed area. The VM arena ends below it.
+            let address = super::SIGNAL_RETURN_ADDR;
+            memory.insert_framed_area(
+                address.into(),
+                (address + PAGE_SIZE).into(),
+                MapPermission::U | MapPermission::R | MapPermission::X,
+            );
+            // addi a7, zero, __NR_rt_sigreturn (139); ecall
+            memory.write_mapped(address, &[0x93, 0x08, 0xb0, 0x08, 0x73, 0, 0, 0])?;
         }
         memory.push(
             MapArea::new(

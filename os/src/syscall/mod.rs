@@ -56,7 +56,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         return result;
     }
     match id {
-        101 => crate::task::disk_suite::nanosleep(args[0]),
+        101 => crate::task::disk_suite::nanosleep(args[0], args[1]),
         SYSCALL_EXIT => sys_exit((args[0] & 0xff) as i32),
         94 => crate::task::disk_suite::exit_group((args[0] & 0xff) as i32),
         96 => {
@@ -66,6 +66,9 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         }
         98 => crate::task::disk_suite::futex::syscall(args),
         SYSCALL_YIELD => sys_yield(),
+        130 => crate::task::disk_suite::signals::tkill(args[0], args[1]),
+        134 => crate::task::disk_suite::signals::sigaction(args),
+        139 => crate::task::disk_suite::signals::sigreturn(),
         135 => crate::task::disk_suite::child_signal::sigprocmask(args),
         137 => crate::task::disk_suite::child_signal::sigtimedwait(args),
         153 => crate::task::disk_suite::times(args[0]),

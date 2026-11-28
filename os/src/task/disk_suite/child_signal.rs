@@ -1,21 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Synchronous SIGCHLD notification for the single-hart Linux disk profile.
+use super::signals;
 use crate::disk::load_user_bytes;
-use crate::linux_times::{CpuTimes, clock_ticks};
+use crate::linux_times::CpuTimes;
 use crate::mm::copy_to_user;
 use crate::task::task::TaskControlBlockInner;
 use crate::task::{TaskContext, TaskStatus, current_task, manager, schedule, take_current_task};
 use crate::timer;
 
 pub(super) const SIGCHLD: usize = 17;
-const CHILD_BIT: u64 = 1 << (SIGCHLD - 1);
 const UNMASKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1)); // SIGKILL and SIGSTOP
 const SIGSET_SIZE: usize = size_of::<u64>();
 
 #[derive(Default)]
 pub(crate) struct ChildSignals {
-    blocked: u64,
-    pending: Option<ChildExit>,
+    pub(crate) blocked: u64,
 }
 
 impl ChildSignals {
@@ -23,55 +22,18 @@ impl ChildSignals {
     pub(crate) fn fork(&self) -> Self {
         Self {
             blocked: self.blocked,
-            pending: None,
         }
     }
 }
 
-struct ChildExit {
-    pid: i32,
-    status: i32,
-    user: u64,
-    system: u64,
-}
-
-impl ChildExit {
-    fn siginfo(&self) -> [u8; 128] {
-        // RV64 Linux siginfo_t: three ints, alignment padding, then the union.
-        // si_uid is zero for the suite's root user. si_status is unencoded.
-        let mut bytes = [0; 128];
-        bytes[0..4].copy_from_slice(&(SIGCHLD as i32).to_le_bytes());
-        bytes[8..12].copy_from_slice(&1i32.to_le_bytes()); // CLD_EXITED
-        bytes[16..20].copy_from_slice(&self.pid.to_le_bytes());
-        bytes[24..28].copy_from_slice(&self.status.to_le_bytes());
-        bytes[32..40].copy_from_slice(&self.user.to_le_bytes());
-        bytes[40..48].copy_from_slice(&self.system.to_le_bytes());
-        bytes
-    }
-}
-
-/// Called after the child's zombie status is visible. Standard signals coalesce,
-/// independently of wait4, which can still reap every child.
+/// A child exit is waitable independently of its SIGCHLD notification.
 pub(super) fn notify_exit(
     parent: &mut TaskControlBlockInner,
     pid: usize,
     code: i32,
     times: CpuTimes,
 ) -> bool {
-    let waiting =
-        matches!(parent.task_status, TaskStatus::WaitingForSignal(set) if set & CHILD_BIT != 0);
-    if waiting || parent.child_signals.blocked & CHILD_BIT != 0 {
-        parent.child_signals.pending.get_or_insert_with(|| {
-            let hz = timer::frequency() as u64;
-            ChildExit {
-                pid: pid as i32,
-                status: code,
-                user: clock_ticks(times.user, hz),
-                system: clock_ticks(times.system, hz),
-            }
-        });
-    }
-    waiting
+    signals::queue_child(parent, pid, code, times)
 }
 
 fn read_set(address: usize) -> Result<u64, isize> {
@@ -109,10 +71,6 @@ pub(crate) fn sigprocmask([how, set, old, size, ..]: [usize; 6]) -> isize {
         return -14;
     }
     task.child_signals.blocked = next;
-    // The default disposition ignores an unblocked, unwaited-for SIGCHLD.
-    if next & CHILD_BIT == 0 {
-        task.child_signals.pending = None;
-    }
     0
 }
 
@@ -141,16 +99,13 @@ pub(crate) fn sigtimedwait([set, info, timeout, size, ..]: [usize; 6]) -> isize 
         {
             let task = current_task().expect("sigtimedwait from a running task");
             let mut inner = task.inner_exclusive_access();
-            if set & CHILD_BIT != 0
-                && let Some(child) = inner.child_signals.pending.take()
-            {
-                if info != 0
-                    && copy_to_user(inner.get_user_token(), info as *mut u8, &child.siginfo())
-                        .is_none()
-                {
-                    return -14;
-                }
-                return SIGCHLD as isize;
+            match signals::dequeue_waited(&mut inner, set, info) {
+                Ok(Some(signal)) => return signal as isize,
+                Err(errno) => return errno,
+                Ok(None) => {}
+            }
+            if signals::has_deliverable(&inner) {
+                return -4; // EINTR for a caught signal outside the requested set
             }
         }
         if timer::get_time() >= deadline {

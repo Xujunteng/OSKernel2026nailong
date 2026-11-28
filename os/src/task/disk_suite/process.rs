@@ -131,10 +131,14 @@ pub(super) fn finish_child(run: &super::Run, task: &Arc<TaskControlBlock>, code:
     if let Some(parent) = parent {
         let parent_pid = parent.tgid();
         let mut waiting = parent.inner_exclusive_access();
+        if super::signals::auto_reap(&waiting) {
+            waiting.children.retain(|p| !Arc::ptr_eq(p, task));
+            task.inner_exclusive_access().parent = None;
+        }
         let signal_waiter = child_signal::notify_exit(&mut waiting, task.getpid(), code, usage);
         drop(waiting);
         if signal_waiter {
-            crate::task::manager::wake_before_deadline(parent);
+            crate::task::manager::interrupt_for_signal(parent);
         }
         for waiter in run.tasks().filter(|p| p.tgid() == parent_pid) {
             let mut inner = waiter.inner_exclusive_access();
@@ -175,7 +179,8 @@ pub(crate) fn wait4(args: [usize; 6]) -> isize {
                     return -95;
                 }
                 let child = &inner.children[index];
-                let encoded = (child.inner_exclusive_access().exit_code & 0xff) << 8;
+                let code = child.inner_exclusive_access().exit_code;
+                let encoded = if code < 0 { -code } else { (code & 0xff) << 8 };
                 if status != 0
                     && copy_to_user(
                         inner.get_user_token(),
@@ -199,6 +204,9 @@ pub(crate) fn wait4(args: [usize; 6]) -> isize {
             if options & 1 != 0 {
                 return 0;
             }
+        }
+        if super::signals::current_has_deliverable() {
+            return super::signals::ERESTARTSYS;
         }
         // Do not retain an Arc or a borrow across this switch. A timeout can
         // cancel the whole case, including parked stacks that never resume.

@@ -26,7 +26,7 @@ use core::arch::{asm, global_asm};
 use riscv::interrupt::{Exception, Interrupt, Trap};
 use riscv::register::{mtvec::TrapMode, scause, sie, stval, stvec};
 
-global_asm!(include_str!("trap.S"));
+global_asm!(include_str!("trap.S"), disk_fp = const cfg!(feature = "disk-suite") as usize);
 /// initialize CSR `stvec` as the entry of `__alltraps`
 pub fn init() {
     set_kernel_trap_entry();
@@ -87,7 +87,22 @@ pub fn trap_handler() -> ! {
             );
             // cx is changed during sys_exec, so we have to call it again
             cx = current_trap_cx();
-            cx.x[10] = result as usize;
+            #[cfg(feature = "disk-suite")]
+            if result == crate::task::disk_suite::signals::ERESTARTSYS {
+                if crate::task::disk_suite::signals::restart_syscall() {
+                    // In a cancellation point musl recognizes the ecall PC,
+                    // and may change it in ucontext before rt_sigreturn.
+                    cx.sepc -= 4;
+                } else {
+                    cx.x[10] = (-4isize) as usize; // EINTR
+                }
+            } else {
+                cx.x[10] = result as usize;
+            }
+            #[cfg(not(feature = "disk-suite"))]
+            {
+                cx.x[10] = result as usize;
+            }
         }
         Trap::Exception(Exception::StoreFault)
         | Trap::Exception(Exception::StorePageFault)
@@ -140,6 +155,8 @@ pub fn trap_handler() -> ! {
 /// set the reg a0 = trap_cx_ptr, reg a1 = phy addr of usr page table,
 /// finally, jump to new addr of __restore asm function
 pub fn trap_return() -> ! {
+    #[cfg(feature = "disk-suite")]
+    crate::task::disk_suite::signals::deliver_current();
     set_user_trap_entry();
     let (trap_cx_ptr, user_satp) = {
         let task = current_task().expect("return to a user task");

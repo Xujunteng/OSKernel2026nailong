@@ -15,6 +15,8 @@ use lazy_static::lazy_static;
 pub(crate) mod child_signal;
 pub(crate) mod futex;
 mod process;
+mod signal_frame;
+pub(crate) mod signals;
 mod threads;
 pub(crate) use process::{clone_process, wait4};
 
@@ -199,7 +201,7 @@ fn run_case(case: &Case) -> Outcome {
 
 /// Sleep on the hardware monotonic timer. An uninterrupted Linux nanosleep
 /// leaves the optional remainder untouched (it may alias the request).
-pub(crate) fn nanosleep(request: usize) -> isize {
+pub(crate) fn nanosleep(request: usize, remaining: usize) -> isize {
     let start = timer::get_time();
     let deadline = match crate::linux_sleep::deadline(
         request,
@@ -210,8 +212,30 @@ pub(crate) fn nanosleep(request: usize) -> isize {
         Ok(deadline) => deadline as usize,
         Err(errno) => return errno,
     };
-    super::sleep_until(deadline);
-    let woke = timer::get_time();
+    let woke = loop {
+        let now = timer::get_time();
+        if now >= deadline {
+            break now;
+        }
+        if signals::current_has_deliverable() {
+            if remaining != 0 {
+                let ticks = (deadline - now) as u64;
+                let hz = timer::frequency() as u64;
+                let seconds = (ticks / hz) as i64;
+                let nanos = (u128::from(ticks % hz) * 1_000_000_000 / u128::from(hz)) as i64;
+                let mut ts = [0u8; 16];
+                ts[..8].copy_from_slice(&seconds.to_le_bytes());
+                ts[8..].copy_from_slice(&nanos.to_le_bytes());
+                if crate::mm::copy_to_user(super::current_user_token(), remaining as *mut u8, &ts)
+                    .is_none()
+                {
+                    return -14;
+                }
+            }
+            return -4; // EINTR; Linux never automatically restarts nanosleep.
+        }
+        super::sleep_until(deadline);
+    };
     let pid = current_task().expect("resumed suite process").getpid();
     RUN.exclusive_access().last_sleep = Some((pid, start, deadline, woke));
     0

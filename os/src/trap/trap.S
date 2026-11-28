@@ -7,6 +7,12 @@
 .macro LOAD_GP n
     ld x\n, \n*8(sp)
 .endm
+    .macro SAVE_FP n
+    fsd f\n, (37+\n)*8(sp)
+    .endm
+    .macro LOAD_FP n
+    fld f\n, (37+\n)*8(sp)
+    .endm
     .section .text.trampoline
     .globl __alltraps
     .globl __restore
@@ -32,6 +38,20 @@ __alltraps:
     # read user stack from sscratch and save it in TrapContext
     csrr t2, sscratch
     sd t2, 2*8(sp)
+    .if {disk_fp}
+    # FS=Off makes FP instructions illegal, including reading fcsr.
+    li t2, 0x6000
+    and t2, t2, t0
+    beqz t2, 1f
+    .set n, 0
+    .rept 32
+        SAVE_FP %n
+        .set n, n+1
+    .endr
+    frcsr t2
+    sw t2, 69*8(sp)
+1:
+    .endif
     # load kernel_satp into t0
     ld t0, 34*8(sp)
     # load trap_handler into t1
@@ -57,6 +77,20 @@ __restore:
     ld t1, 33*8(sp)
     csrw sstatus, t0
     csrw sepc, t1
+    .if {disk_fp}
+    li t2, 0x6000
+    and t2, t2, t0
+    beqz t2, 2f
+    .set n, 0
+    .rept 32
+        LOAD_FP %n
+        .set n, n+1
+    .endr
+    lw t2, 69*8(sp)
+    fscsr t2
+    csrw sstatus, t0
+2:
+    .endif
     # Restore the user registers, including tp; sp is restored last.
     ld x1, 1*8(sp)
     ld x3, 3*8(sp)

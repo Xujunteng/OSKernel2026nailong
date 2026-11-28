@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The wait/wake pair used for musl thread synchronization and clear_child_tid.
 use super::super::{TaskContext, TaskStatus, current_task, manager, schedule, take_current_task};
+use super::signals;
 use crate::mm::{UserAccess, translated_byte_buffer};
 use crate::timer;
 
@@ -60,6 +61,14 @@ pub(crate) fn syscall([addr, op, val, timeout, ..]: [usize; 6]) -> isize {
             Err(e) => return e,
         }
     };
+    let interrupted = if timeout == 0 {
+        signals::ERESTARTSYS
+    } else {
+        -4
+    }; // EINTR
+    if signals::current_has_deliverable() {
+        return interrupted;
+    }
     let task = take_current_task().expect("park futex waiter");
     let mut inner = task.inner_exclusive_access();
     inner.futex_woken = false;
@@ -69,9 +78,17 @@ pub(crate) fn syscall([addr, op, val, timeout, ..]: [usize; 6]) -> isize {
     manager::sleep_task(deadline, task);
     // SAFETY: the scheduler owns the saved stack until resumption or group exit.
     unsafe { schedule(context) };
-    if current_task().unwrap().inner_exclusive_access().futex_woken {
+    let task = current_task().expect("resumed futex waiter");
+    let inner = task.inner_exclusive_access();
+    if inner.futex_woken {
         0
+    } else if signals::has_deliverable(&inner) {
+        interrupted
+    } else if timer::get_time() >= deadline {
+        -110 // ETIMEDOUT
     } else {
-        -110
+        // A signal can become ignored between wakeup and dispatch. Userspace
+        // rechecks its futex word after a spurious wake, as on Linux.
+        0
     }
 }

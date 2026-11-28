@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Linux signal dispositions are shared by a thread group. A tkill event and
+//! its blocked mask belong to the target TID, including across context switches.
+use super::{RUN, child_signal::SIGCHLD, signal_frame};
+use crate::disk::load_user_bytes;
+use crate::linux_times::{CpuTimes, clock_ticks};
+use crate::mm::copy_to_user;
+use crate::sync::UPSafeCell;
+use crate::task::task::TaskControlBlockInner;
+use crate::task::{TaskStatus, current_task, manager};
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+
+pub(crate) const ERESTARTSYS: isize = -512;
+const UNMASKABLE: u64 = bit(9) | bit(19);
+const SA_NOCLDWAIT: usize = 2;
+const SA_RESTORER: usize = 0x04000000;
+const SA_RESTART: usize = 0x10000000;
+const SA_NODEFER: usize = 0x40000000;
+const SA_RESETHAND: usize = 0x80000000;
+const SIG_IGN: usize = 1;
+
+const fn bit(n: usize) -> u64 {
+    1u64 << (n - 1)
+}
+
+#[derive(Copy, Clone, Default)]
+struct Action {
+    handler: usize,
+    flags: usize,
+    restorer: usize,
+    mask: u64,
+}
+
+impl Action {
+    fn ignored(self, signo: usize) -> bool {
+        self.handler == SIG_IGN || (self.handler == 0 && matches!(signo, 17 | 18 | 23 | 28))
+    }
+
+    // Native RV has three words. The historical musl identifies its four-word
+    // form with SA_RESTORER and places its trampoline before the mask.
+    fn read(address: usize) -> Result<Self, isize> {
+        let mut wire = [0u8; 24];
+        load_user_bytes(address, &mut wire)?;
+        let handler = usize::from_ne_bytes(wire[..8].try_into().unwrap());
+        let flags = usize::from_ne_bytes(wire[8..16].try_into().unwrap());
+        let third = usize::from_ne_bytes(wire[16..].try_into().unwrap());
+        let (restorer, mask) = if flags & SA_RESTORER != 0 {
+            let mut last = [0; 8];
+            load_user_bytes(address.checked_add(24).ok_or(-14isize)?, &mut last)?;
+            (third, u64::from_ne_bytes(last))
+        } else {
+            (0, third as u64)
+        };
+        Ok(Self {
+            handler,
+            flags: flags & 0xdc000007,
+            restorer,
+            mask: mask & !UNMASKABLE,
+        })
+    }
+
+    fn store(self, token: usize, address: usize, extended: bool) -> Result<(), isize> {
+        let mut wire = [0u8; 32];
+        let words = if extended {
+            [self.handler, self.flags, self.restorer, self.mask as usize]
+        } else {
+            [self.handler, self.flags, self.mask as usize, 0]
+        };
+        for (dst, value) in wire.chunks_exact_mut(8).zip(words) {
+            dst.copy_from_slice(&value.to_ne_bytes());
+        }
+        let length = if extended { 32 } else { 24 };
+        copy_to_user(token, address as *mut u8, &wire[..length]).ok_or(-14)
+    }
+}
+
+#[derive(Clone)]
+struct Dispositions {
+    actions: [Action; 64],
+    extended: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Event {
+    signo: usize,
+    sender: usize,
+    code: i32,
+    status: i32,
+    user: u64,
+    system: u64,
+}
+
+impl Event {
+    fn info(self) -> [u8; 128] {
+        let mut info = [0u8; 128];
+        info[0..4].copy_from_slice(&(self.signo as i32).to_ne_bytes());
+        info[8..12].copy_from_slice(&self.code.to_ne_bytes());
+        info[16..20].copy_from_slice(&(self.sender as i32).to_ne_bytes());
+        info[24..28].copy_from_slice(&self.status.to_ne_bytes());
+        info[32..40].copy_from_slice(&self.user.to_ne_bytes());
+        info[40..48].copy_from_slice(&self.system.to_ne_bytes());
+        info
+    }
+}
+
+pub(crate) struct ThreadSignals {
+    actions: Arc<UPSafeCell<Dispositions>>,
+    events: VecDeque<Event>,
+}
+
+impl Default for ThreadSignals {
+    fn default() -> Self {
+        Self::new(Dispositions {
+            actions: [Action::default(); 64],
+            extended: false,
+        })
+    }
+}
+
+impl ThreadSignals {
+    fn new(table: Dispositions) -> Self {
+        // SAFETY: only the active hart reads/writes this table, without scheduling.
+        Self {
+            actions: Arc::new(unsafe { UPSafeCell::new(table) }),
+            events: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn child(&self, thread: bool) -> Self {
+        if thread {
+            Self {
+                actions: self.actions.clone(),
+                events: VecDeque::new(),
+            }
+        } else {
+            Self::new(self.actions.exclusive_access().clone())
+        }
+    }
+
+    pub(crate) fn exec(&mut self) {
+        let mut table = self.actions.exclusive_access();
+        for a in &mut table.actions {
+            if a.handler != SIG_IGN {
+                *a = Action::default();
+            }
+        }
+        table.extended = false;
+    }
+
+    fn action(&self, signo: usize) -> Action {
+        self.actions.exclusive_access().actions[signo - 1]
+    }
+
+    fn next(&self, mask: u64) -> Option<usize> {
+        self.events
+            .iter()
+            .enumerate()
+            .filter(|(_, ev)| mask & bit(ev.signo) != 0)
+            .min_by_key(|(_, ev)| ev.signo)
+            .map(|(index, _)| index)
+    }
+}
+
+pub(crate) fn sigaction([signo, new, old, size, ..]: [usize; 6]) -> isize {
+    if size != 8 || !(1..=64).contains(&signo) || (new != 0 && matches!(signo, 9 | 19)) {
+        return -22;
+    }
+    let change = if new != 0 {
+        match Action::read(new) {
+            Ok(a) => Some(a),
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
+    let task = current_task().unwrap();
+    let ignored = {
+        let inner = task.inner_exclusive_access();
+        let mut table = inner.signals.actions.exclusive_access();
+        let extended = change.map_or(table.extended, |a| a.flags & SA_RESTORER != 0);
+        if old != 0
+            && let Err(e) = table.actions[signo - 1].store(inner.get_user_token(), old, extended)
+        {
+            return e;
+        }
+        let Some(action) = change else { return 0 };
+        table.actions[signo - 1] = action;
+        table.extended = extended;
+        action.ignored(signo)
+    };
+    if ignored {
+        for member in RUN
+            .exclusive_access()
+            .tasks()
+            .filter(|p| p.tgid() == task.tgid())
+        {
+            member
+                .inner_exclusive_access()
+                .signals
+                .events
+                .retain(|e| e.signo != signo);
+        }
+    }
+    0
+}
+
+pub(crate) fn auto_reap(parent: &TaskControlBlockInner) -> bool {
+    let a = parent.signals.action(SIGCHLD);
+    a.handler == SIG_IGN || a.flags & SA_NOCLDWAIT != 0
+}
+
+fn queue(inner: &mut TaskControlBlockInner, event: Event) -> Result<bool, isize> {
+    let signo = event.signo;
+    let action = inner.signals.action(signo);
+    let blocked = inner.child_signals.blocked & bit(signo) != 0;
+    let waited =
+        matches!(inner.task_status, TaskStatus::WaitingForSignal(set) if set & bit(signo) != 0);
+    if action.handler == SIG_IGN || (action.ignored(signo) && !blocked && !waited) {
+        return Ok(false);
+    }
+    // A thread-directed standard signal coalesces; real-time signals keep FIFO
+    // order within each signal number. Bound pending allocations on this kernel.
+    if signo >= 32 || !inner.signals.events.iter().any(|e| e.signo == signo) {
+        if signo >= 32 && inner.signals.events.len() >= 256 {
+            return Err(-11);
+        }
+        inner.signals.events.try_reserve(1).map_err(|_| -11isize)?;
+        inner.signals.events.push_back(event);
+    }
+    Ok(waited || (!blocked && !action.ignored(signo)))
+}
+
+pub(crate) fn queue_child(
+    inner: &mut TaskControlBlockInner,
+    pid: usize,
+    status: i32,
+    times: CpuTimes,
+) -> bool {
+    let hz = crate::timer::frequency() as u64;
+    queue(
+        inner,
+        Event {
+            signo: SIGCHLD,
+            sender: pid,
+            code: if status < 0 { 2 } else { 1 },
+            status: status.abs(),
+            user: clock_ticks(times.user, hz),
+            system: clock_ticks(times.system, hz),
+        },
+    )
+    .unwrap_or(false)
+}
+
+pub(crate) fn tkill(tid: usize, signo: usize) -> isize {
+    let tid = tid as i32;
+    let signo = signo as i32;
+    if tid <= 0 || !(0..=64).contains(&signo) {
+        return -22;
+    }
+    let target = RUN
+        .exclusive_access()
+        .tasks()
+        .find(|t| t.getpid() == tid as usize)
+        .cloned();
+    let Some(target) = target else {
+        return -3;
+    };
+    let sender = current_task().unwrap().tgid();
+    let signo = signo as usize;
+    let mut inner = target.inner_exclusive_access();
+    if matches!(
+        inner.task_status,
+        TaskStatus::ExitedThread | TaskStatus::Zombie
+    ) {
+        return -3;
+    }
+    if signo == 0 {
+        return 0;
+    }
+    if matches!(signo, 19..=22) && inner.signals.action(signo).handler == 0 {
+        return -95; // job-control stop/continue is outside the disk runner
+    }
+    match queue(
+        &mut inner,
+        Event {
+            signo,
+            sender,
+            code: -6,
+            status: 0,
+            user: 0,
+            system: 0,
+        },
+    ) {
+        Ok(true) => {
+            drop(inner);
+            manager::interrupt_for_signal(target);
+            0
+        }
+        Ok(false) => 0,
+        Err(e) => e,
+    }
+}
+
+pub(crate) fn dequeue_waited(
+    inner: &mut TaskControlBlockInner,
+    mask: u64,
+    address: usize,
+) -> Result<Option<usize>, isize> {
+    let Some(index) = inner.signals.next(mask) else {
+        return Ok(None);
+    };
+    let event = inner.signals.events[index];
+    if address != 0 {
+        copy_to_user(inner.get_user_token(), address as *mut u8, &event.info()).ok_or(-14isize)?;
+    }
+    inner.signals.events.remove(index);
+    Ok(Some(event.signo))
+}
+
+pub(crate) fn has_deliverable(inner: &TaskControlBlockInner) -> bool {
+    inner.signals.events.iter().any(|e| {
+        inner.child_signals.blocked & bit(e.signo) == 0
+            && !inner.signals.action(e.signo).ignored(e.signo)
+    })
+}
+
+pub(crate) fn current_has_deliverable() -> bool {
+    current_task().is_some_and(|task| has_deliverable(&task.inner_exclusive_access()))
+}
+
+pub(crate) fn restart_syscall() -> bool {
+    let task = current_task().unwrap();
+    let inner = task.inner_exclusive_access();
+    inner
+        .signals
+        .events
+        .iter()
+        .filter(|e| {
+            inner.child_signals.blocked & bit(e.signo) == 0
+                && !inner.signals.action(e.signo).ignored(e.signo)
+        })
+        .min_by_key(|e| e.signo)
+        .is_none_or(|e| inner.signals.action(e.signo).flags & SA_RESTART != 0)
+}
+
+pub(crate) fn deliver_current() {
+    let fatal = {
+        let task = current_task().unwrap();
+        let mut inner = task.inner_exclusive_access();
+        let old_mask = inner.child_signals.blocked;
+        loop {
+            let Some(i) = inner.signals.next(!old_mask) else {
+                return;
+            };
+            let event = inner.signals.events.remove(i).unwrap();
+            let action = inner.signals.action(event.signo);
+            if action.ignored(event.signo) {
+                continue;
+            }
+            if action.handler == 0 {
+                break event.signo;
+            }
+            let token = inner.get_user_token();
+            let cx = inner.get_trap_cx();
+            let restore = (action.flags & SA_RESTORER != 0).then_some(action.restorer);
+            if signal_frame::install(
+                cx,
+                token,
+                event.signo,
+                &event.info(),
+                action.handler,
+                restore,
+                old_mask,
+            )
+            .is_err()
+            {
+                break 11; // invalid handler, return trampoline or user stack
+            }
+            if action.flags & SA_RESETHAND != 0 {
+                inner.signals.actions.exclusive_access().actions[event.signo - 1] =
+                    Action::default();
+            }
+            inner.child_signals.blocked = (old_mask
+                | action.mask
+                | if action.flags & SA_NODEFER == 0 {
+                    bit(event.signo)
+                } else {
+                    0
+                })
+                & !UNMASKABLE;
+            return;
+        }
+    };
+    super::exit_group(-(fatal as i32));
+}
+
+pub(crate) fn sigreturn() -> ! {
+    let ok = {
+        let t = current_task().unwrap();
+        let mut inner = t.inner_exclusive_access();
+        let token = inner.get_user_token();
+        match signal_frame::restore(inner.get_trap_cx(), token) {
+            Ok(mask) => {
+                inner.child_signals.blocked = mask & !UNMASKABLE;
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    if !ok {
+        super::exit_group(-11);
+    }
+    crate::trap::trap_return()
+}

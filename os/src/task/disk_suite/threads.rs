@@ -80,7 +80,11 @@ pub(super) fn exit(run: &mut Run, task: &Arc<TaskControlBlock>, code: i32, whole
         .as_ref()
         .is_some_and(|root| Arc::ptr_eq(root, &leader))
     {
-        run.outcome = Some(Outcome::Exit(status));
+        run.outcome = Some(if status < 0 {
+            Outcome::Fault
+        } else {
+            Outcome::Exit(status)
+        });
     } else {
         disk::exit_files(leader.tgid());
         process::finish_child(run, &leader, status);

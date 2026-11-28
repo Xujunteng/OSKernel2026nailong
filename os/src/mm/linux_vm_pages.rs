@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 const ENOMEM: isize = -12;
-const SV39_USER_END: usize = 1 << 38;
+use super::SIGNAL_RETURN_ADDR;
 
 pub(super) struct GuestVm {
     layout: VmLayout,
@@ -189,7 +189,7 @@ impl GuestVm {
         // All ELF segments lie below the already rounded stack top. Keep one
         // more guard page before starting the dynamic arena.
         let base = (top + PAGE).max(0x40_0000);
-        if base + ARENA_PAGES * PAGE > SV39_USER_END {
+        if base + ARENA_PAGES * PAGE > SIGNAL_RETURN_ADDR {
             return Err("Linux VM arena exceeds Sv39 user space");
         }
         Ok(Self {
