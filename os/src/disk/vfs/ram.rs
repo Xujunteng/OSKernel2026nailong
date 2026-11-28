@@ -7,13 +7,8 @@ use core::cell::UnsafeCell;
 pub(super) const BLOCK: usize = 4096;
 const PAGE_COUNT: usize = 2048;
 const MAX_FILE_PAGES: usize = 1024;
-// A BusyBox applet installation can populate several hundred links in one
-// volatile workspace. Keep the existing footprint on the RV profile.
-pub(super) const SLOTS: usize = if cfg!(any(target_arch = "loongarch64", test)) {
-    512
-} else {
-    32
-};
+// A BusyBox applet installation populates several hundred directory entries.
+pub(super) const SLOTS: usize = 512;
 pub(super) const FIRST_INODE: u32 = u32::MAX - SLOTS as u32 + 1;
 const ENOSPC: isize = -28;
 const EFBIG: isize = -27;

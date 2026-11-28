@@ -90,7 +90,8 @@ def installed_busybox_argv(case):
     # The contest disk supplies the multi-call ELF without a Unix /bin tree.
     # Let that ELF install its own applet table in the guest's RAM overlay.
     # BusyBox reports individual link errors on stderr but can still exit 0.
-    setup = ('"$0" mkdir -p /bin /sbin /usr/bin /usr/sbin || exit 1; '
+    setup = ('export PATH=/bin:/sbin:/usr/bin:/usr/sbin; '
+             '"$0" mkdir -p /bin /sbin /usr/bin /usr/sbin || exit 1; '
              'messages=$("$0" --install -s 2>&1) && [ -z "$messages" ] '
              '|| { echo "$messages" >&2; exit 1; }; exec "$0" "$@"')
     return ["sh", "-c", setup, case["path"], *case["argv"]]
@@ -464,7 +465,7 @@ def main():
     parser.add_argument("--lua-script", action="store_true",
                         help="invoke the historical Lua test script with the disk's BusyBox sh")
     parser.add_argument("--install-busybox-applets", action="store_true",
-                        help="install BusyBox applet symlinks in guest RAM before an RV script probe")
+                        help="install BusyBox applet symlinks in guest RAM before an RV BusyBox or Lua probe")
     parser.add_argument("--busybox-builtin-redirections", action="store_true",
                         help="probe explicitly selected literal echo redirections in BusyBox sh")
     parser.add_argument("--share-workspace", choices=("busybox", "lua"), action="append", default=[],
@@ -534,16 +535,14 @@ def main():
                 )
                 selection.append(group["script_probe"])
             if selection:
-                if arch == "rv":
-                    for case in selection:
+                for case in selection:
+                    if arch == "rv":
                         case["rv_user_timeout_ms"] = args.rv_user_timeout_ms
                         case["user_timeout_ms"] = args.rv_user_timeout_ms
-                else:
-                    for case in selection:
+                    else:
                         case["user_timeout_ms"] = args.la_user_timeout_ms
-                    if ((arch == "la" and group["group"] == "busybox")
-                            or (case.get("script_probe") and
-                                (arch == "la" or args.install_busybox_applets))):
+                    if ((arch == "la" or args.install_busybox_applets)
+                            and (group["group"] == "busybox" or case.get("script_probe"))):
                         case["launch_argv"] = installed_busybox_argv(case)
                 selected.append((group, selection))
             elif group["group"] in ORCHESTRATION:
