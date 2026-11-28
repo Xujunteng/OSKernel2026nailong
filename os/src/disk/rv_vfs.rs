@@ -25,7 +25,7 @@ pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<
     }
     FILES
         .exclusive_access()
-        .start_case(&mut fs, node.inode, workspace)
+        .start_rv_case(&mut fs, node.inode, workspace)
 }
 
 fn with_files<T>(

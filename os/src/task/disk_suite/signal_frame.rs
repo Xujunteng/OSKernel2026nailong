@@ -44,7 +44,12 @@ pub(super) fn install(
     for reg in 1..32 {
         put_word(&mut frame, GREGS + 8 * reg, cx.x[reg]);
     }
-    for (dst, value) in frame[FPREGS..FCSR].chunks_exact_mut(8).zip(cx.fp) {
+    for (dst, value) in frame[FPREGS..FCSR]
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(cx.fp)
+    {
         dst.copy_from_slice(&value.to_ne_bytes());
     }
     frame[FCSR..FCSR + 4].copy_from_slice(&cx.fcsr.to_ne_bytes());
@@ -87,8 +92,8 @@ pub(super) fn restore(cx: &mut TrapContext, token: usize) -> Result<u64, isize> 
     for reg in 1..32 {
         cx.x[reg] = get_word(&frame, GREGS + 8 * reg);
     }
-    for (dst, bytes) in cx.fp.iter_mut().zip(frame[FPREGS..FCSR].chunks_exact(8)) {
-        *dst = u64::from_ne_bytes(bytes.try_into().unwrap());
+    for (dst, bytes) in cx.fp.iter_mut().zip(frame[FPREGS..FCSR].as_chunks::<8>().0) {
+        *dst = u64::from_ne_bytes(*bytes);
     }
     cx.fcsr = u32::from_ne_bytes(frame[FCSR..FCSR + 4].try_into().unwrap()) & 0xff;
     Ok(get_word(&frame, MASK) as u64)

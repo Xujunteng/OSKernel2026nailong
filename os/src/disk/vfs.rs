@@ -169,6 +169,55 @@ impl FileState {
         fs.inode_limit() < rtc::RTC0
     }
 
+    /// Give RV Linux programs the POSIX shared-memory directory expected by
+    /// libc. Objects use ordinary RAM inodes, fds and shared file mappings.
+    #[cfg(any(target_arch = "riscv64", test))]
+    pub(crate) fn start_rv_case<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        cwd: u32,
+        workspace: Option<&'static str>,
+    ) -> core::result::Result<(), ext4::Error> {
+        enum ShmParent {
+            CreateDev,
+            Existing(u32),
+        }
+        use ext4::Error::NotFound;
+        // Probe the lower filesystem before resetting the previous workspace.
+        // Preserve lower entries (including symlinks) and all lower read errors.
+        let mut missing = None;
+        if workspace.is_none() || workspace != self.workspace {
+            match fs.child(ext4::ROOT, b"dev") {
+                Err(NotFound) => missing = Some(ShmParent::CreateDev),
+                Err(e) => return Err(e),
+                Ok(_) => match fs.resolve(ext4::ROOT, "/dev", true) {
+                    Ok(dev) if dev.is_directory() => match fs.child(dev.inode, b"shm") {
+                        Err(NotFound) => missing = Some(ShmParent::Existing(dev.inode)),
+                        Err(e) => return Err(e),
+                        Ok(_) => {}
+                    },
+                    Ok(_) | Err(NotFound) => {}
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+        self.start_case(fs, cwd, workspace)?;
+        if let Some(parent) = missing {
+            // The fresh RAM namespace holds at most /tmp so far.
+            let dev = match parent {
+                ShmParent::CreateDev => self
+                    .ram
+                    .add(ext4::ROOT, b"dev", 0o040755)
+                    .expect("free directory slot in fresh workspace"),
+                ShmParent::Existing(inode) => inode,
+            };
+            self.ram
+                .add(dev, b"shm", 0o041777)
+                .expect("free directory slot in fresh workspace");
+        }
+        Ok(())
+    }
+
     pub(crate) fn start_case<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,

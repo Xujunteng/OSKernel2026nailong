@@ -12,13 +12,17 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 
 pub(crate) const ERESTARTSYS: isize = -512;
-const UNMASKABLE: u64 = bit(9) | bit(19);
+pub(super) const UNMASKABLE: u64 = bit(9) | bit(19);
 const SA_NOCLDWAIT: usize = 2;
 const SA_RESTORER: usize = 0x04000000;
 const SA_RESTART: usize = 0x10000000;
 const SA_NODEFER: usize = 0x40000000;
 const SA_RESETHAND: usize = 0x80000000;
 const SIG_IGN: usize = 1;
+// These also include SA_NOCLDSTOP (no job control), SA_SIGINFO and SA_ONSTACK
+// (the suite currently has no alternate stack to switch to).
+const SUPPORTED_FLAGS: usize =
+    1 | SA_NOCLDWAIT | 4 | SA_RESTORER | 0x08000000 | SA_RESTART | SA_NODEFER | SA_RESETHAND;
 
 const fn bit(n: usize) -> u64 {
     1u64 << (n - 1)
@@ -54,7 +58,7 @@ impl Action {
         };
         Ok(Self {
             handler,
-            flags: flags & 0xdc000007,
+            flags: flags & SUPPORTED_FLAGS,
             restorer,
             mask: mask & !UNMASKABLE,
         })
@@ -67,7 +71,7 @@ impl Action {
         } else {
             [self.handler, self.flags, self.mask as usize, 0]
         };
-        for (dst, value) in wire.chunks_exact_mut(8).zip(words) {
+        for (dst, value) in wire.as_chunks_mut::<8>().0.iter_mut().zip(words) {
             dst.copy_from_slice(&value.to_ne_bytes());
         }
         let length = if extended { 32 } else { 24 };
@@ -105,23 +109,28 @@ impl Event {
 }
 
 pub(crate) struct ThreadSignals {
+    pub(super) blocked: u64,
     actions: Arc<UPSafeCell<Dispositions>>,
     events: VecDeque<Event>,
 }
 
 impl Default for ThreadSignals {
     fn default() -> Self {
-        Self::new(Dispositions {
-            actions: [Action::default(); 64],
-            extended: false,
-        })
+        Self::new(
+            0,
+            Dispositions {
+                actions: [Action::default(); 64],
+                extended: false,
+            },
+        )
     }
 }
 
 impl ThreadSignals {
-    fn new(table: Dispositions) -> Self {
+    fn new(blocked: u64, table: Dispositions) -> Self {
         // SAFETY: only the active hart reads/writes this table, without scheduling.
         Self {
+            blocked,
             actions: Arc::new(unsafe { UPSafeCell::new(table) }),
             events: VecDeque::new(),
         }
@@ -130,11 +139,12 @@ impl ThreadSignals {
     pub(crate) fn child(&self, thread: bool) -> Self {
         if thread {
             Self {
+                blocked: self.blocked,
                 actions: self.actions.clone(),
                 events: VecDeque::new(),
             }
         } else {
-            Self::new(self.actions.exclusive_access().clone())
+            Self::new(self.blocked, self.actions.exclusive_access().clone())
         }
     }
 
@@ -213,7 +223,7 @@ pub(crate) fn auto_reap(parent: &TaskControlBlockInner) -> bool {
 fn queue(inner: &mut TaskControlBlockInner, event: Event) -> Result<bool, isize> {
     let signo = event.signo;
     let action = inner.signals.action(signo);
-    let blocked = inner.child_signals.blocked & bit(signo) != 0;
+    let blocked = inner.signals.blocked & bit(signo) != 0;
     let waited =
         matches!(inner.task_status, TaskStatus::WaitingForSignal(set) if set & bit(signo) != 0);
     if action.handler == SIG_IGN || (action.ignored(signo) && !blocked && !waited) {
@@ -318,11 +328,21 @@ pub(crate) fn dequeue_waited(
     Ok(Some(event.signo))
 }
 
+fn next_action(inner: &TaskControlBlockInner) -> Option<Action> {
+    inner
+        .signals
+        .events
+        .iter()
+        .filter(|e| {
+            inner.signals.blocked & bit(e.signo) == 0
+                && !inner.signals.action(e.signo).ignored(e.signo)
+        })
+        .min_by_key(|e| e.signo)
+        .map(|e| inner.signals.action(e.signo))
+}
+
 pub(crate) fn has_deliverable(inner: &TaskControlBlockInner) -> bool {
-    inner.signals.events.iter().any(|e| {
-        inner.child_signals.blocked & bit(e.signo) == 0
-            && !inner.signals.action(e.signo).ignored(e.signo)
-    })
+    next_action(inner).is_some()
 }
 
 pub(crate) fn current_has_deliverable() -> bool {
@@ -332,23 +352,14 @@ pub(crate) fn current_has_deliverable() -> bool {
 pub(crate) fn restart_syscall() -> bool {
     let task = current_task().unwrap();
     let inner = task.inner_exclusive_access();
-    inner
-        .signals
-        .events
-        .iter()
-        .filter(|e| {
-            inner.child_signals.blocked & bit(e.signo) == 0
-                && !inner.signals.action(e.signo).ignored(e.signo)
-        })
-        .min_by_key(|e| e.signo)
-        .is_none_or(|e| inner.signals.action(e.signo).flags & SA_RESTART != 0)
+    next_action(&inner).is_none_or(|a| a.flags & SA_RESTART != 0)
 }
 
 pub(crate) fn deliver_current() {
     let fatal = {
         let task = current_task().unwrap();
         let mut inner = task.inner_exclusive_access();
-        let old_mask = inner.child_signals.blocked;
+        let old_mask = inner.signals.blocked;
         loop {
             let Some(i) = inner.signals.next(!old_mask) else {
                 return;
@@ -381,7 +392,7 @@ pub(crate) fn deliver_current() {
                 inner.signals.actions.exclusive_access().actions[event.signo - 1] =
                     Action::default();
             }
-            inner.child_signals.blocked = (old_mask
+            inner.signals.blocked = (old_mask
                 | action.mask
                 | if action.flags & SA_NODEFER == 0 {
                     bit(event.signo)
@@ -402,7 +413,7 @@ pub(crate) fn sigreturn() -> ! {
         let token = inner.get_user_token();
         match signal_frame::restore(inner.get_trap_cx(), token) {
             Ok(mask) => {
-                inner.child_signals.blocked = mask & !UNMASKABLE;
+                inner.signals.blocked = mask & !UNMASKABLE;
                 true
             }
             Err(_) => false,

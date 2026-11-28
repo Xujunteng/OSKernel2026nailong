@@ -733,6 +733,60 @@ fn positional_vectors_write_real_bytes_without_changing_shared_offset() {
 }
 
 #[test]
+fn rv_shm_files_use_real_fd_and_page_lifetimes_on_a_readonly_image() {
+    use vfs::User;
+    let mut image = sample();
+    let original = image.0.clone();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let root = ext4::ROOT;
+    let cwd = -100isize as usize;
+    let scope = Some("shared-memory");
+    HostUser::store(0, b"/dev/shm/work-a\0").unwrap();
+    HostUser::store(32, b"/dev/shm/work-b\0").unwrap();
+    HostUser::store(64, b"V").unwrap();
+    files.start_rv_case(&mut fs, root, scope).unwrap();
+    for (path, fd) in [(0, 3), (32, 4)] {
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 56, [cwd, path, 0o302, 0o600, 0, 0]),
+            fd
+        );
+    }
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 64, 1, 0, 0, 0]),
+        1
+    );
+    let page = files.map_file_page(&mut fs, 3, 0, true).unwrap();
+    assert!(page.may_write);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 35, [cwd, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]),
+        -2
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    // SAFETY: the mutex serializes access and the pin outlives unlink and close.
+    assert_eq!(unsafe { *(page.address() as *const u8) }, b'V');
+    files.release_file_page(page);
+    files.start_rv_case(&mut fs, root, scope).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 32, 0, 0, 0, 0]),
+        3
+    );
+    files.start_rv_case(&mut fs, root, None).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 32, 0, 0, 0, 0]),
+        -2
+    );
+    assert_eq!(image.0, original);
+}
+
+#[test]
 fn tmp_uses_ram_and_shares_the_case_workspace_lifetime() {
     use vfs::User;
     let mut image = sample();

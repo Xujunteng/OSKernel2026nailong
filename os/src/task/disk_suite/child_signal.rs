@@ -2,44 +2,17 @@
 //! Synchronous SIGCHLD notification for the single-hart Linux disk profile.
 use super::signals;
 use crate::disk::load_user_bytes;
-use crate::linux_times::CpuTimes;
 use crate::mm::copy_to_user;
-use crate::task::task::TaskControlBlockInner;
 use crate::task::{TaskContext, TaskStatus, current_task, manager, schedule, take_current_task};
 use crate::timer;
 
 pub(super) const SIGCHLD: usize = 17;
-const UNMASKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1)); // SIGKILL and SIGSTOP
 const SIGSET_SIZE: usize = size_of::<u64>();
-
-#[derive(Default)]
-pub(crate) struct ChildSignals {
-    pub(crate) blocked: u64,
-}
-
-impl ChildSignals {
-    /// A fork inherits the blocked mask, but starts with no pending signals.
-    pub(crate) fn fork(&self) -> Self {
-        Self {
-            blocked: self.blocked,
-        }
-    }
-}
-
-/// A child exit is waitable independently of its SIGCHLD notification.
-pub(super) fn notify_exit(
-    parent: &mut TaskControlBlockInner,
-    pid: usize,
-    code: i32,
-    times: CpuTimes,
-) -> bool {
-    signals::queue_child(parent, pid, code, times)
-}
 
 fn read_set(address: usize) -> Result<u64, isize> {
     let mut bytes = [0; SIGSET_SIZE];
     load_user_bytes(address, &mut bytes)?;
-    Ok(u64::from_le_bytes(bytes) & !UNMASKABLE)
+    Ok(u64::from_le_bytes(bytes) & !signals::UNMASKABLE)
 }
 
 pub(crate) fn sigprocmask([how, set, old, size, ..]: [usize; 6]) -> isize {
@@ -57,7 +30,7 @@ pub(crate) fn sigprocmask([how, set, old, size, ..]: [usize; 6]) -> isize {
     };
     let task = current_task().expect("sigprocmask from a running task");
     let mut task = task.inner_exclusive_access();
-    let prev = task.child_signals.blocked;
+    let prev = task.signals.blocked;
     let next = match (change, how as u32) {
         (None, _) => prev,
         (Some(mask), 0) => prev | mask,
@@ -70,7 +43,7 @@ pub(crate) fn sigprocmask([how, set, old, size, ..]: [usize; 6]) -> isize {
     {
         return -14;
     }
-    task.child_signals.blocked = next;
+    task.signals.blocked = next;
     0
 }
 

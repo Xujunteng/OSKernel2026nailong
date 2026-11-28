@@ -40,8 +40,6 @@ pub struct TaskControlBlockInner {
     #[cfg(feature = "disk-suite")]
     pub(crate) futex_woken: bool,
     #[cfg(feature = "disk-suite")]
-    pub(crate) child_signals: super::disk_suite::child_signal::ChildSignals,
-    #[cfg(feature = "disk-suite")]
     pub(crate) signals: super::disk_suite::signals::ThreadSignals,
 }
 
@@ -137,8 +135,6 @@ impl TaskControlBlock {
                     clear_child_tid: 0,
                     #[cfg(feature = "disk-suite")]
                     futex_woken: false,
-                    #[cfg(feature = "disk-suite")]
-                    child_signals: Default::default(),
                     #[cfg(feature = "disk-suite")]
                     signals: Default::default(),
                 })
@@ -256,8 +252,6 @@ impl TaskControlBlock {
                     clear_child_tid: 0,
                     #[cfg(feature = "disk-suite")]
                     futex_woken: false,
-                    #[cfg(feature = "disk-suite")]
-                    child_signals: parent.child_signals.fork(),
                     #[cfg(feature = "disk-suite")]
                     signals: parent.signals.child(thread),
                 })
