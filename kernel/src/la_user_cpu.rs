@@ -455,6 +455,11 @@ impl crate::vfs::User for UserMemory {
         Err(-36)
     }
 
+    fn realtime() -> Option<(i64, u32)> {
+        let now = crate::la::rtc::unix_nanoseconds()?;
+        Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
+    }
+
     fn console_write(bytes: &[u8]) {
         for &byte in bytes {
             platform::console_putchar(byte);

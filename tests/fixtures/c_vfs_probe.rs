@@ -54,6 +54,24 @@ extern "C" fn _start() -> ! {
         3,
     );
     expect(syscall(82, [fd, 0, 0, 0, 0]), 0, 4);
+    let timestamps = [1_650_000_000i64, 123, 0, (1 << 30) - 1];
+    expect(
+        syscall(88, [cwd, old, timestamps.as_ptr() as usize, 0, 0]),
+        0,
+        14,
+    );
+    let mut stat = [0u64; 16];
+    expect(
+        syscall(80, [fd, stat.as_mut_ptr() as usize, 0, 0, 0]),
+        0,
+        15,
+    );
+    expect(stat[9] as isize, 1_650_000_000, 16);
+    expect(stat[10] as isize, 123, 17);
+    if stat[11] < stat[9] || stat[12] >= 1_000_000_000 || stat[13..15] != stat[11..13] {
+        finish(18);
+    }
+
     expect(syscall(276, [cwd, old, cwd, new, 1]), 0, 5);
     expect(syscall(56, [cwd, old, 0, 0, 0]), -2, 6);
     expect(syscall(35, [cwd, new, 0, 0, 0]), 0, 7);

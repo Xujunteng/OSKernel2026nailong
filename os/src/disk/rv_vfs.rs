@@ -218,6 +218,11 @@ impl User for UserMemory {
         core::str::from_utf8(bytes).map_err(|_| -22)
     }
 
+    fn realtime() -> Option<(i64, u32)> {
+        let now = timer::realtime_ns();
+        Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
+    }
+
     fn console_write(bytes: &[u8]) {
         for &byte in bytes {
             crate::sbi::console_putchar(usize::from(byte));
