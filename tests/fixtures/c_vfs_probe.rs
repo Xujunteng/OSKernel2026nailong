@@ -68,6 +68,34 @@ extern "C" fn _start() -> ! {
         22,
     );
     expect(syscall(57, [null, 0, 0, 0, 0]), 0, 23);
+    let zero = syscall(56, [cwd, c"/dev/zero".as_ptr() as usize, 2, 0, 0]);
+    if zero < 0 {
+        finish(24);
+    }
+    let zero = zero as usize;
+    let mut zeros = [0xaa; 16];
+    expect(
+        syscall(63, [zero, zeros.as_mut_ptr() as usize, zeros.len(), 0, 0]),
+        16,
+        25,
+    );
+    if zeros != [0; 16] {
+        finish(26);
+    }
+    expect(
+        syscall(64, [zero, zeros.as_mut_ptr() as usize, zeros.len(), 0, 0]),
+        16,
+        27,
+    );
+    expect(syscall(62, [zero, 12, 0, 0, 0]), 0, 28);
+    let mut zero_stat = [0u64; 16];
+    expect(
+        syscall(80, [zero, zero_stat.as_mut_ptr() as usize, 0, 0, 0]),
+        0,
+        29,
+    );
+    expect(zero_stat[4] as isize, 0x105, 30);
+    expect(syscall(57, [zero, 0, 0, 0, 0]), 0, 31);
     let old = c"probe-old".as_ptr() as usize;
     let new = c"probe-new".as_ptr() as usize;
     let fd = syscall(56, [cwd, old, 0o102, 0o600, 0]);

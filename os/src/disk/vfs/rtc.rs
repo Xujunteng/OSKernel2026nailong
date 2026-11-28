@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Read-only RTC character device in the disk suite's pathname namespace.
+//! Character devices in the disk suite's pathname namespace.
 use super::{EIO, FileState, Metadata, Result, User, ext4, procfs};
 use super::{Ext4, ReadAt, errno};
 
 pub(super) const DEV: u32 = procfs::FIRST - 1;
 pub(super) const RTC0: u32 = DEV - 1;
 pub(super) const NULL: u32 = RTC0 - 1;
+pub(super) const ZERO: u32 = NULL - 1;
+pub(super) const DEVICE_SLOTS: usize = 3;
+
+pub(super) fn is_memory_device(inode: u32) -> bool {
+    matches!(inode, NULL | ZERO)
+}
 pub(super) const MAJOR: u32 = 254; // Local character-device assignment, minor 0.
 const RTC_RD_TIME: u32 = 0x8024_7009; // _IOR('p', 9, struct rtc_time)
 const ENOTTY: isize = -25;
@@ -20,13 +26,17 @@ pub(super) type DeviceEntry = (u32, u8, &'static [u8]);
 
 impl Rtc {
     // Overlay character devices in an existing /dev or supply the directory.
-    pub(super) fn entries(self, parent: u32) -> [Option<DeviceEntry>; 2] {
+    pub(super) fn entries(self, parent: u32) -> [Option<DeviceEntry>; DEVICE_SLOTS] {
         if parent == self.directory {
-            [Some((RTC0, 2, b"rtc0")), Some((NULL, 2, b"null"))]
+            [
+                Some((RTC0, 2, b"rtc0")),
+                Some((NULL, 2, b"null")),
+                Some((ZERO, 2, b"zero")),
+            ]
         } else if parent == ext4::ROOT && self.directory == DEV {
-            [Some((DEV, 4, b"dev")), None]
+            [Some((DEV, 4, b"dev")), None, None]
         } else {
-            [None; 2]
+            [None; DEVICE_SLOTS]
         }
     }
 }
@@ -35,6 +45,7 @@ pub(super) fn device_number(inode: u32) -> Option<(u32, u32)> {
     match inode {
         RTC0 => Some((MAJOR, 0)),
         NULL => Some((1, 3)),
+        ZERO => Some((1, 5)),
         _ => None,
     }
 }
@@ -80,7 +91,7 @@ pub(super) fn metadata(inode: u32) -> Metadata {
         inode,
         mode: match inode {
             DEV => 0o40555,
-            NULL => 0o20666,
+            NULL | ZERO => 0o20666,
             _ => 0o20444,
         },
         size: 0,

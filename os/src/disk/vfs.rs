@@ -694,7 +694,7 @@ impl FileState {
     fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
         if fat::contains(inode) {
             self.mount.borrow().metadata(inode)
-        } else if matches!(inode, rtc::DEV | rtc::RTC0 | rtc::NULL) {
+        } else if inode == rtc::DEV || rtc::device_number(inode).is_some() {
             Ok(rtc::metadata(inode))
         } else if procfs::is_proc(inode) {
             self.proc.metadata(inode)
@@ -786,8 +786,8 @@ impl FileState {
         fs.child(parent, name).map_err(errno)
     }
 
-    fn device_entries(&self, parent: u32) -> [Option<rtc::DeviceEntry>; 2] {
-        self.rtc.map_or([None; 2], |rtc| rtc.entries(parent))
+    fn device_entries(&self, parent: u32) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS] {
+        self.rtc.map_or([None; rtc::DEVICE_SLOTS], |rtc| rtc.entries(parent))
     }
 
     fn resolve<R: ReadAt>(
@@ -1080,7 +1080,7 @@ impl FileState {
         if file.is_directory() && flags & (3 | O_TRUNC) != 0 {
             return Err(EISDIR);
         }
-        if file.inode != rtc::NULL && file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
+        if !rtc::is_memory_device(file.inode) && file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
             if !fat::contains(file.inode) || !self.mount.get_mut().writable() {
                 return Err(EROFS);
             }
@@ -1091,7 +1091,7 @@ impl FileState {
         if !file.is_file() && !file.is_directory() && rtc::device_number(file.inode).is_none() {
             return Err(EINVAL);
         }
-        if flags & O_TRUNC != 0 && file.inode != rtc::NULL {
+        if flags & O_TRUNC != 0 && !rtc::is_memory_device(file.inode) {
             self.resize_node(fs, file.inode, 0)?;
         }
         self.install(
@@ -1224,7 +1224,7 @@ impl FileState {
         if inode == rtc::RTC0 {
             return Err(ESPIPE);
         }
-        if inode == rtc::NULL && whence <= 2 {
+        if rtc::is_memory_device(inode) && whence <= 2 {
             return Ok(0);
         }
         let meta = self.metadata(fs, inode)?;
@@ -1264,13 +1264,25 @@ impl FileState {
             Some(value) => value as u64,
             None => file.offset,
         };
-        if matches!(file.object, Object::Node(rtc::NULL)) {
-            let count = if write { len.min(0x7fff_f000) } else { 0 };
-            return if count == 0 || U::check(ptr, count, false) {
-                Ok(count)
-            } else {
-                Err(EFAULT.into())
-            };
+        if let Object::Node(inode) = file.object
+            && rtc::is_memory_device(inode)
+        {
+            if write {
+                let count = len.min(0x7fff_f000);
+                return if count == 0 || U::check(ptr, count, false) {
+                    Ok(count)
+                } else {
+                    Err(EFAULT.into())
+                };
+            }
+            if inode == rtc::NULL {
+                return Ok(0);
+            }
+            let count = len.min(IO_BYTES);
+            if count != 0 {
+                U::store(ptr, &[0; IO_BYTES][..count])?;
+            }
+            return Ok(count);
         }
         let mut buffer = [0; IO_BYTES];
         let large = len > PIPE_BUF;
@@ -1486,8 +1498,8 @@ impl FileState {
         let mut next = file.offset;
         // Disk entries precede the root's mount point and then RAM entries.
         // The mount-point cookie is beyond the maximum EXT4 directory size.
-        const MOUNT_COOKIE: u64 = RAM_COOKIE - 3;
-        const DEVICE_COOKIE: u64 = RAM_COOKIE - 2;
+        const DEVICE_COOKIE: u64 = RAM_COOKIE - rtc::DEVICE_SLOTS as u64;
+        const MOUNT_COOKIE: u64 = DEVICE_COOKIE - 1;
         let devices = self.device_entries(inode);
         if fat::contains(inode) {
             let parent = self.mounted_parent(fs, inode)?;
@@ -1642,7 +1654,7 @@ impl FileState {
                 return Err(-13); // EACCES: FAT read-only attribute.
             }
         } else if mode & W_OK != 0
-            && node.inode != rtc::NULL
+            && !rtc::is_memory_device(node.inode)
             && node.inode < FIRST_INODE
             && (!node.is_directory() || procfs::is_proc(node.inode) || node.inode == rtc::DEV)
         {

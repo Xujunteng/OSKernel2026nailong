@@ -1217,6 +1217,7 @@ fn rtc_reads_the_clock_through_real_descriptors_and_preserves_disk_children() {
         USER.with_borrow(|mem| {
             let mut data = &mem[400..400 + size as usize];
             let mut rtc_count = 0;
+            let mut zero_count = 0;
             let mut notes = 0;
             while !data.is_empty() {
                 let len = u16::from_le_bytes(data[16..18].try_into().unwrap()) as usize;
@@ -1226,10 +1227,14 @@ fn rtc_reads_the_clock_through_real_descriptors_and_preserves_disk_children() {
                     assert_eq!(data[18], 2); // DT_CHR
                     rtc_count += 1;
                 }
+                if name == b"zero" {
+                    assert_eq!(data[18], 2); // DT_CHR
+                    zero_count += 1;
+                }
                 notes += usize::from(name == b"note");
                 data = &data[len..];
             }
-            assert_eq!((rtc_count, notes), (1, usize::from(disk_has_dev)));
+            assert_eq!((rtc_count, zero_count, notes), (1, 1, usize::from(disk_has_dev)));
         });
         if disk_has_dev {
             assert!(call(56, [dev as usize, 128, 0, 0, 0, 0]) >= 0);
