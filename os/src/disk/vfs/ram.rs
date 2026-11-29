@@ -244,6 +244,11 @@ impl Ram {
         Ok(())
     }
 
+    pub(super) fn entry_name(&self, inode: u32) -> Result<(&[u8], bool)> {
+        let node = self.get(inode)?;
+        Ok((node.name(), node.linked))
+    }
+
     pub(super) fn linked_name(&self, inode: u32) -> Result<&[u8]> {
         let node = self.get(inode)?;
         node.linked.then_some(node.name()).ok_or(ENOENT)

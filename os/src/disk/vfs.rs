@@ -119,6 +119,15 @@ struct Fd {
     cloexec: bool,
 }
 
+/// The resolved executable dentry, independent of argv, cwd and descriptors.
+#[derive(Clone, Copy)]
+pub(crate) struct ExecIdentity {
+    inode: u32,
+    parent: u32,
+    name: [u8; 255],
+    len: u8,
+}
+
 #[derive(Clone, Copy)]
 struct ProcessFiles {
     pid: usize,
@@ -225,6 +234,7 @@ impl FileState {
             },
         };
         self.start_case(fs, cwd, workspace)?;
+        self.install_rv_musl(fs)?;
         let (dev, need_shm) = match plan {
             DevDir::Create => (
                 self.ram
@@ -248,6 +258,59 @@ impl FileState {
             read_time,
             entropy: None,
         });
+        Ok(())
+    }
+
+    /// Expose a split musl installation at its conventional interpreter and
+    /// library search paths. All links live in the case's volatile namespace.
+    #[cfg(any(target_arch = "riscv64", test))]
+    fn install_rv_musl<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+    ) -> core::result::Result<(), ext4::Error> {
+        use ext4::Error::{NotDirectory, NotFound};
+        match fs.child(ext4::ROOT, b"lib") {
+            Ok(_) => return Ok(()),
+            Err(NotFound) => (),
+            Err(error) => return Err(error),
+        }
+        let lib = match fs.resolve(ext4::ROOT, "/musl/lib", true) {
+            Ok(dir) if dir.is_directory() => dir,
+            Ok(_) | Err(NotFound | NotDirectory) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let libc = match fs.resolve(lib.inode, "libc.so", true) {
+            Ok(file) if file.is_file() && file.mode & 0o111 != 0 => file,
+            Ok(_) | Err(NotFound | NotDirectory) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut hdr = [0; 64];
+        // Only install loader names for a 64-bit little-endian RISC-V shared object.
+        const ET_DYN: u16 = 3;
+        const EM_RISCV: u16 = 243;
+        const EF_RISCV_FLOAT_ABI: u8 = 6;
+        if fs.read_file_at(libc.inode, 0, &mut hdr)? != hdr.len()
+            || &hdr[..7] != b"\x7fELF\x02\x01\x01"
+            || u16::from_le_bytes([hdr[16], hdr[17]]) != ET_DYN
+            || u16::from_le_bytes([hdr[18], hdr[19]]) != EM_RISCV
+        {
+            return Ok(());
+        }
+        let loader: &[u8] = match hdr[48] & EF_RISCV_FLOAT_ABI {
+            0 => b"ld-musl-riscv64-sf.so.1",
+            4 => b"ld-musl-riscv64.so.1",
+            _ => return Ok(()),
+        };
+        match fs.child(lib.inode, loader) {
+            Ok(_) => (),
+            Err(NotFound) => {
+                self.add_symlink(lib.inode, loader, "libc.so")
+                    .map_err(|_| ext4::Error::Io)?;
+            }
+            Err(error) => return Err(error),
+        }
+        self.add_symlink(ext4::ROOT, b"lib", "/musl/lib")
+            .map_err(|_| ext4::Error::Io)?;
         Ok(())
     }
 
@@ -317,6 +380,7 @@ impl FileState {
         }
         if self.processes[0].pid == UNBOUND_PID {
             self.processes[0].pid = pid;
+            self.proc.bind_executable(0, pid);
         }
         self.active = self
             .processes
@@ -347,6 +411,7 @@ impl FileState {
                 .references += 1;
         }
         self.processes[free] = table;
+        self.proc.inherit_executable(self.active, free, child);
         Ok(())
     }
 
@@ -365,6 +430,9 @@ impl FileState {
         }
         let cwd = self.processes[self.active].cwd;
         self.processes[self.active] = ProcessFiles::EMPTY;
+        if let Some(exe) = self.proc.drop_executable(self.active) {
+            self.collect(exe.inode);
+        }
         self.collect(cwd);
     }
 
@@ -524,6 +592,27 @@ impl FileState {
         Ok((slot, self.files[slot].expect("open description")))
     }
 
+    pub(super) fn mapping_metadata<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        shared_write: bool,
+    ) -> Result<(Metadata, bool)> {
+        let (_, file) = self.open_file(fd)?;
+        let Object::Node(inode) = file.object else {
+            return Err(ENODEV);
+        };
+        let access = file.flags & 3;
+        if access == 1 || (shared_write && access != 2) {
+            return Err(-13); // EACCES
+        }
+        let meta = self.metadata(fs, inode)?;
+        if !meta.is_file() || procfs::is_proc(inode) || fat::contains(inode) {
+            return Err(ENODEV);
+        }
+        Ok((meta, access == 2))
+    }
+
     /// Take a reference to one file page without changing the open-file offset.
     /// The last partial page is zero-padded; whole pages beyond EOF cannot be
     /// installed by this eager pager. Historical EXT4 media stay read-only.
@@ -537,24 +626,14 @@ impl FileState {
         if !offset.is_multiple_of(ram::BLOCK) {
             return Err(EINVAL);
         }
-        let (_, file) = self.open_file(fd)?;
-        let Object::Node(inode) = file.object else {
-            return Err(-19);
-        }; // ENODEV
-        let access = file.flags & 3;
-        if access == 1 || (writable && access != 2) {
-            return Err(-13); // EACCES
-        }
-        let meta = self.metadata(fs, inode)?;
-        if !meta.is_file() || procfs::is_proc(inode) || fat::contains(inode) {
-            return Err(-19);
-        }
+        let (meta, may_write) = self.mapping_metadata(fs, fd, writable)?;
+        let inode = meta.inode;
         if offset as u64 >= meta.size {
             return Err(-6); // ENXIO
         }
         if inode >= FIRST_INODE {
             let mut page = self.ram.map_ram(inode, offset)?;
-            page.may_write = access == 2;
+            page.may_write = may_write;
             return Ok(page);
         }
         if writable {
@@ -878,7 +957,8 @@ impl FileState {
         if procfs::is_proc(parent) {
             return self.metadata(
                 fs,
-                self.proc.lookup(parent, name, self.vm_memory.is_some())?,
+                self.proc
+                    .lookup(parent, name, self.vm_memory.is_some(), self.active)?,
             );
         }
         if name == b".." && parent >= FIRST_INODE {
@@ -918,6 +998,42 @@ impl FileState {
         base: u32,
         path: &str,
         follow: bool,
+    ) -> Result<Metadata> {
+        self.resolve_entry(fs, base, path, follow, None)
+    }
+
+    #[cfg(any(target_arch = "riscv64", test))]
+    pub(crate) fn exec_identity<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        path: &str,
+    ) -> Result<ExecIdentity> {
+        let mut identity = ExecIdentity {
+            inode: 0,
+            parent: 0,
+            name: [0; 255],
+            len: 0,
+        };
+        let meta = self.resolve_entry(
+            fs,
+            self.processes[self.active].cwd,
+            path,
+            true,
+            Some(&mut identity),
+        )?;
+        if !meta.is_file() || meta.mode & 0o111 == 0 {
+            return Err(-13);
+        }
+        Ok(identity)
+    }
+
+    fn resolve_entry<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        base: u32,
+        path: &str,
+        follow: bool,
+        identity: Option<&mut ExecIdentity>,
     ) -> Result<Metadata> {
         if path.is_empty() {
             return Err(ENOENT);
@@ -959,6 +1075,17 @@ impl FileState {
                 if links > 40 {
                     return Err(ELOOP);
                 }
+                if let Some(exe) = self.proc.executable(meta.inode) {
+                    // A proc magic link refers to the held file, even when its
+                    // old pathname has been unlinked or now names a new inode.
+                    if end != len {
+                        return Err(ENOTDIR);
+                    }
+                    if let Some(identity) = identity {
+                        *identity = exe;
+                    }
+                    return self.metadata(fs, exe.inode);
+                }
                 let space = target.len() - (len - end);
                 let size = self.link_target(fs, meta, &mut target[..space])?;
                 pending.copy_within(end..len, size);
@@ -971,6 +1098,12 @@ impl FileState {
                 continue;
             }
             if end == len {
+                if let Some(identity) = identity {
+                    identity.inode = meta.inode;
+                    identity.parent = parent;
+                    identity.len = name.len() as u8;
+                    identity.name[..name.len()].copy_from_slice(name);
+                }
                 return Ok(meta);
             }
             parent = meta.inode;
@@ -1022,6 +1155,7 @@ impl FileState {
 
     fn collect(&mut self, mut inode: u32) {
         while inode >= FIRST_INODE
+            && !self.proc.keeps_image(|image| image == inode)
             && !self.processes.iter().any(|p| p.pid != 0 && p.cwd == inode)
             && !self
                 .files
@@ -1074,6 +1208,10 @@ impl FileState {
             Err(ENOENT) => (),
             Err(error) => return Err(error),
         }
+        self.add_symlink(parent, name, target)
+    }
+
+    fn add_symlink(&mut self, parent: u32, name: &[u8], target: &str) -> Result<usize> {
         let inode = self.ram.add(parent, name, 0o120777)?;
         // Store the literal target. Relative paths resolve from the link's own
         // directory and a currently missing target is valid.
@@ -1253,7 +1391,7 @@ impl FileState {
     ) -> Result<usize> {
         let mut result = [0; MAX_PATH];
         let cwd = self.processes[self.active].cwd;
-        let start = self.directory_path(fs, cwd, &mut result)?;
+        let start = self.directory_path(fs, cwd, &mut result, false)?;
         let bytes = &result[start..];
         if bytes.len() > capacity {
             return Err(ERANGE);
@@ -1268,6 +1406,7 @@ impl FileState {
         fs: &mut Ext4<'_, R>,
         mut directory: u32,
         result: &mut [u8; MAX_PATH],
+        allow_detached: bool,
     ) -> Result<usize> {
         let mut cursor = result.len() - 1;
         while directory != ext4::ROOT {
@@ -1292,7 +1431,11 @@ impl FileState {
                     self.proc.dir_name(directory, &mut pid_name)?
                 } else {
                     (
-                        self.ram.linked_name(directory)?,
+                        if allow_detached {
+                            self.ram.entry_name(directory)?.0
+                        } else {
+                            self.ram.linked_name(directory)?
+                        },
                         self.ram.parent(directory)?,
                     )
                 };
@@ -1495,7 +1638,7 @@ impl FileState {
         Ok(count)
     }
 
-    fn read_node<R: ReadAt>(
+    pub(super) fn read_node<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
         inode: u32,
@@ -1648,9 +1791,13 @@ impl FileState {
                     .borrow_mut()
                     .directory(fs.storage(), inode, next, parent, &mut emit)?;
         } else if procfs::is_proc(inode) {
-            next = self
-                .proc
-                .entries(inode, next, self.vm_memory.is_some(), &mut emit);
+            next = self.proc.entries(
+                inode,
+                next,
+                self.vm_memory.is_some(),
+                self.active,
+                &mut emit,
+            );
         } else if inode == rtc::DEV {
             if next == 0 && emit(inode, 4, b".", 1) {
                 next = 1;
@@ -1733,6 +1880,12 @@ impl FileState {
         if !meta.is_symlink() {
             return Err(EINVAL);
         }
+        if let Some(result) = self.proc.self_target(meta.inode, self.active, output) {
+            return result;
+        }
+        if let Some(exe) = self.proc.executable(meta.inode) {
+            return self.exe_path(fs, exe, output);
+        }
         if meta.size > output.len() as u64 {
             return Err(ENAMETOOLONG);
         }
@@ -1741,6 +1894,37 @@ impl FileState {
         } else {
             fs.read_link(meta.inode, output).map_err(errno)
         }
+    }
+
+    #[inline(never)]
+    fn exe_path<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        exe: ExecIdentity,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let (parent, name, linked) = if exe.inode >= FIRST_INODE {
+            let (name, linked) = self.ram.entry_name(exe.inode)?;
+            (self.ram.parent(exe.inode)?, name, linked)
+        } else {
+            (exe.parent, &exe.name[..usize::from(exe.len)], true)
+        };
+        let mut path = [0; MAX_PATH];
+        let start = self.directory_path(fs, parent, &mut path, true)?;
+        let directory = &path[start..path.len() - 1];
+        let sep = if parent == ext4::ROOT { &b""[..] } else { b"/" };
+        let suffix = if linked { &b""[..] } else { b" (deleted)" };
+        let parts = [directory, sep, name, suffix];
+        let mut offset = 0;
+        for part in parts {
+            let end = offset + part.len();
+            output
+                .get_mut(offset..end)
+                .ok_or(ENAMETOOLONG)?
+                .copy_from_slice(part);
+            offset = end;
+        }
+        Ok(offset)
     }
 
     fn read_link<U: User, R: ReadAt>(

@@ -514,7 +514,7 @@ def main():
                         help="also invoke the actual historical BusyBox script with BusyBox sh")
     parser.add_argument("--lua-script", action="store_true",
                         help="invoke the historical Lua test script with the disk's BusyBox sh")
-    parser.add_argument("--original-script", choices=(*ORCHESTRATION, "iozone"),
+    parser.add_argument("--original-script", choices=(*ORCHESTRATION, "iozone", "libctest"),
                         action="append", default=[],
                         help="run only the specified group's original shell entry for each selected architecture/libc")
     parser.add_argument("--install-busybox-applets", action="store_true",

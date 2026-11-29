@@ -733,6 +733,59 @@ fn positional_vectors_write_real_bytes_without_changing_shared_offset() {
 }
 
 #[test]
+fn rv_split_musl_install_follows_the_file_abi_and_preserves_existing_lib() {
+    fn directory_entry(block: &mut [u8], child: u32, kind: u8, name: &[u8]) {
+        put32(block, 0, child);
+        put16(block, 4, block.len() as u16);
+        block[6] = name.len() as u8;
+        block[7] = kind;
+        block[8..8 + name.len()].copy_from_slice(name);
+    }
+
+    for (flags, name, existing_lib) in [
+        (0, "ld-musl-riscv64-sf.so.1", false),
+        (4, "ld-musl-riscv64.so.1", false),
+        (0, "ld-musl-riscv64-sf.so.1", true),
+    ] {
+        let mut image = sample();
+        let data = &mut image.0;
+        // Lower image: /musl/lib/libc.so. Reuse the sample's directory and file inodes.
+        for (ino, block) in [(4, 8), (5, 9)] {
+            let start = 8192 + (ino - 1) * 256;
+            data.copy_within(8192 + 256..8192 + 512, start);
+            put32(data, start + 0x3c, block);
+        }
+        let root = &mut data[3 * 4096..4 * 4096];
+        directory_entry(root, 4, 2, b"musl");
+        if existing_lib {
+            put16(root, 4, 12);
+            directory_entry(&mut root[12..], 3, 1, b"lib");
+        }
+        directory_entry(&mut data[8 * 4096..9 * 4096], 5, 2, b"lib");
+        directory_entry(&mut data[9 * 4096..10 * 4096], 3, 1, b"libc.so");
+        put16(data, 8192 + 2 * 256, 0o100755);
+        let payload = &mut data[4 * 4096..4 * 4096 + 64];
+        payload[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        put16(payload, 16, 3);
+        put16(payload, 18, 243);
+        payload[48] = flags;
+        let original = image.0.clone();
+        let mut fs = Ext4::open(&mut image).unwrap();
+        let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        files.start_rv_case(&mut fs, 2, None, || None).unwrap();
+        let mut buffer = [0; 5000];
+        let loaded = files.read_exec(&mut fs, &format!("/lib/{name}"), &mut buffer);
+        if existing_lib {
+            assert_eq!(loaded, Err(-20)); // The existing regular /lib was preserved.
+        } else {
+            assert_eq!(loaded, Ok(5000));
+            assert_eq!(&buffer[..64], &original[4 * 4096..4 * 4096 + 64]);
+        }
+        assert_eq!(image.0, original);
+    }
+}
+
+#[test]
 fn rv_shm_files_use_real_fd_and_page_lifetimes_on_a_readonly_image() {
     use vfs::User;
     let mut image = sample();
@@ -1473,6 +1526,79 @@ fn rtc_reads_the_clock_through_real_descriptors_and_preserves_disk_children() {
         SAMPLE.set(None);
         assert_eq!(call(29, [rel as usize, RD_TIME, 256, 0, 0, 0]), -5);
     }
+}
+
+#[test]
+fn proc_exe_tracks_the_resolved_file_through_fork_rename_unlink_and_exec() {
+    use vfs::User;
+    let mut image = sample_with_disk_link();
+    put16(&mut image.0, 8192 + 2 * 256, 0o100755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    let cwd = -100isize as usize;
+    for (ptr, bytes) in [
+        (0, b"/tmp/live\0".as_slice()),
+        (40, b"/tmp/alias\0"),
+        (80, b"/tmp/moved\0"),
+        (120, b"/proc/self/exe\0"),
+        (160, b"/proc/52/exe\0"),
+        (200, b"/proc/self\0"),
+        (240, b"ELF-A"),
+        (280, b"/proc/self/exe/tail\0"),
+    ] {
+        HostUser::store(ptr, bytes).unwrap();
+    }
+    macro_rules! sys {
+        ($id:expr,$a:expr,$b:expr,$c:expr,$d:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $id, [$a, $b, $c, $d, 0, 0])
+        };
+    }
+    macro_rules! link {
+        ($ptr:expr,$target:expr) => {{
+            let want = $target;
+            assert_eq!(sys!(78, cwd, $ptr, 512, 128), want.len() as isize);
+            USER.with_borrow(|m| assert_eq!(&m[512..512 + want.len()], want));
+        }};
+    }
+    assert_eq!(sys!(56, cwd, 0, 66, 0o755), 3);
+    assert_eq!(sys!(64, 3, 240, 5, 0), 5);
+    assert_eq!(sys!(57, 3, 0, 0, 0), 0);
+    assert_eq!(sys!(36, 0, cwd, 40, 0), 0);
+    let exe = files.exec_identity(&mut fs, "/tmp/alias").unwrap();
+    // Initial executable registration can precede first process selection.
+    files.set_exec_identity(exe);
+    files.select_process(41).unwrap();
+    link!(200, b"41");
+    link!(120, b"/tmp/live");
+    assert_eq!(sys!(56, cwd, 280, 0, 0), -20);
+    files.fork_process(41, 52).unwrap();
+    link!(160, b"/tmp/live");
+    assert_eq!(sys!(38, cwd, 0, cwd, 80), 0);
+    link!(120, b"/tmp/moved");
+    link!(160, b"/tmp/moved");
+    assert_eq!(sys!(35, cwd, 80, 0, 0), 0);
+    link!(120, b"/tmp/moved (deleted)");
+    // Reusing the previous path must not change what execve opens via proc.
+    assert_eq!(sys!(56, cwd, 80, 66, 0o755), 3);
+    assert_eq!(sys!(57, 3, 0, 0, 0), 0);
+    let mut data = [0; 5];
+    assert_eq!(files.read_exec(&mut fs, "/proc/self/exe", &mut data), Ok(5));
+    assert_eq!(&data, b"ELF-A");
+    let held = files.exec_identity(&mut fs, "/proc/self/exe").unwrap();
+    files.set_exec_identity(held);
+    files.select_process(52).unwrap();
+    link!(200, b"52");
+    let replacement = files.exec_identity(&mut fs, "/link").unwrap();
+    files.set_exec_identity(replacement);
+    link!(120, b"/file");
+    files.select_process(41).unwrap();
+    link!(120, b"/tmp/moved (deleted)");
+    link!(160, b"/file");
+    files.exit_process(52);
+    files.select_process(41).unwrap();
+    assert_eq!(sys!(78, cwd, 160, 512, 128), -2);
+    files.exit_process(41);
 }
 
 #[test]

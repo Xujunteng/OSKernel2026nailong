@@ -89,12 +89,19 @@ impl TaskControlBlock {
     }
 
     #[cfg(feature = "disk-firstcase")]
-    pub(crate) fn new_linux_static(
+    pub(crate) fn new_linux_elf<#[cfg(feature = "disk-suite")] 'a>(
         elf_data: &[u8],
         argv0: &str,
         args: &[&str],
+        #[cfg(feature = "disk-suite")] read_interpreter: impl FnOnce(&str) -> Result<&'a [u8], isize>,
     ) -> Result<Self, &'static str> {
-        let (memory_set, user_sp, entry_point) = MemorySet::from_linux_elf(elf_data, argv0, args)?;
+        let (memory_set, user_sp, entry_point) = MemorySet::from_linux_elf(
+            elf_data,
+            argv0,
+            args,
+            #[cfg(feature = "disk-suite")]
+            read_interpreter,
+        )?;
         println!(
             "[firstcase] entry={:#x} sp={:#x} argc={} argv0={}",
             entry_point,

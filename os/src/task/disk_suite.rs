@@ -27,6 +27,11 @@ static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
 static EXEC_INPUT: UPSafeCell<crate::linux_exec::ExecInput> =
     unsafe { UPSafeCell::new(crate::linux_exec::ExecInput::EMPTY) };
 
+fn read_interpreter<'a>(name: &str, scratch: &'a mut [u8]) -> Result<&'a [u8], isize> {
+    let size = disk::read_exec(name, scratch)?;
+    Ok(&scratch[..size])
+}
+
 pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
     let task = current_task().expect("exec from a suite task");
     // Changing a non-leader TID into the former leader PID requires de-threading.
@@ -41,20 +46,25 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         let buffer = unsafe { &mut *addr_of_mut!(ELF) };
         let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
         let exe = headers.resolve(path, buffer, disk::read_exec)?;
+        // For a shebang this is the script interpreter; for a dynamic ELF
+        // it is the main program, independently of its requested PT_INTERP.
+        let identity = disk::exec_identity(exe.path)?;
+        let (program, scratch) = buffer.split_at_mut(exe.size);
         let (image, sp, entry) = exe.with_argv(argv, |args| {
             // AT_EXECFN names the original executable, also for scripts.
             crate::mm::MemorySet::from_linux_exec(
-                &buffer[..exe.size],
+                program,
                 path,
                 args,
                 envp,
                 rlimit::stack_soft_limit(),
+                |name| read_interpreter(name, scratch),
             )
         })?;
         threads::stop_siblings(&RUN.exclusive_access(), &task);
         robust::cleanup(&task);
         task.replace_image(image, sp, entry);
-        disk::close_on_exec();
+        disk::commit_exec(identity);
         Ok(())
     })
 }
@@ -119,7 +129,7 @@ fn run_case(case: &Case) -> Outcome {
         return Outcome::Load("ELF exceeds suite input limit");
     }
     // SAFETY: only called on the boot stack. The task receives copied user pages.
-    let buffer = &mut unsafe { &mut *addr_of_mut!(ELF) }[..case.bytes];
+    let (buffer, scratch) = unsafe { &mut *addr_of_mut!(ELF) }.split_at_mut(case.bytes);
     let length = match disk::read_file(case.path, buffer) {
         Ok(length) => length,
         Err(error) => {
@@ -131,13 +141,20 @@ fn run_case(case: &Case) -> Outcome {
         Ok(elf) => elf,
         Err(error) => return error,
     };
-    let task = match TaskControlBlock::new_linux_static(elf, case.path, case.args) {
-        Ok(task) => task,
-        Err(error) => return Outcome::Load(error),
-    };
     if disk::start_case(case.cwd, case.workspace).is_err() {
         return Outcome::Load("cannot open case cwd");
     }
+    let identity = match disk::exec_identity(case.path) {
+        Ok(identity) => identity,
+        Err(_) => return Outcome::Load("cannot resolve executable inode"),
+    };
+    let task = match TaskControlBlock::new_linux_elf(elf, case.path, case.args, |name| {
+        read_interpreter(name, scratch)
+    }) {
+        Ok(task) => task,
+        Err(error) => return Outcome::Load(error),
+    };
+    disk::commit_exec(identity);
     let task = Arc::new(task);
     {
         let mut state = RUN.exclusive_access();

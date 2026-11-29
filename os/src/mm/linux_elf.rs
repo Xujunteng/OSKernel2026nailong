@@ -1,7 +1,7 @@
 //! Shared checked ELF64 and initial-stack logic for the opt-in disk cases.
 //! The RISC-V and LoongArch ABIs accept different toolchain markers and flags.
 //! A static executable can initialize TLS from its mapped template.
-//! No dynamic linker, relocations or imported symbols are implemented.
+//! For an interpreted RV exec, relocation and symbol lookup run in the user ELF interpreter.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ElfAbi {
@@ -68,6 +68,7 @@ pub(crate) struct Image {
     pub(crate) phdr: usize,
     pub(crate) phnum: usize,
     pub(crate) self_contained_pie: bool,
+    pub(crate) interpreter_base: usize,
 }
 
 const STACK_WORDS: usize = 64;
@@ -183,7 +184,7 @@ impl Image {
             6,
             runtime_page_size,
             7,
-            0,
+            self.interpreter_base,
             9,
             self.entry,
             11,
@@ -302,18 +303,47 @@ pub(crate) fn parse_for(
     expected: ElfAbi,
     bias: usize,
 ) -> Result<Image, &'static str> {
+    decode(input, expected, bias, Role::Standalone).map(|(image, _)| image)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Standalone,
+    Program,
+    Interpreter,
+}
+
+#[allow(dead_code)] // Only the RV disk suite runs a user-space ELF interpreter.
+pub(crate) fn parse_program(input: &[u8]) -> Result<(Image, Option<&str>), &'static str> {
+    decode(input, ElfAbi::Riscv64, 0, Role::Program)
+}
+
+/// Place the ELF interpreter above the complete main program. The caller
+/// then places the stack, guard pages and brk/mmap arena above both images.
+#[allow(dead_code)]
+pub(crate) fn parse_interpreter(input: &[u8], minimum: usize) -> Result<Image, &'static str> {
+    decode(input, ElfAbi::Riscv64, minimum, Role::Interpreter).map(|(image, _)| image)
+}
+
+fn decode(
+    input: &[u8],
+    expected: ElfAbi,
+    bias: usize,
+    role: Role,
+) -> Result<(Image, Option<&str>), &'static str> {
     if input.len() < 64 || input.get(..7) != Some(&b"\x7fELF\x02\x01\x01"[..]) {
         return Err("expected ELF64 little-endian version 1");
     }
     if !matches!(input[7], 0 | 3) || input[8] != 0 {
         return Err("unsupported ELF OS ABI");
     }
-    let kind = u16_at(input, 16)?;
+    let elf_type = u16_at(input, 16)?;
     let abi = ElfAbi::from_machine(u16_at(input, 18)?)?;
-    if abi != expected || !matches!(kind, 2 | 3) || u32_at(input, 20)? != 1 {
+    if abi != expected || !matches!(elf_type, 2 | 3) || u32_at(input, 20)? != 1 {
         return Err("invalid ELF machine, type or version");
     }
     let page = abi.load_alignment();
+    let mut alignment = page;
     let mut tls_header = None;
     let mut interpreter = None;
     let mut dynamic = None;
@@ -346,7 +376,8 @@ pub(crate) fn parse_for(
         stack_bottom: 0,
         phdr: 0,
         phnum,
-        self_contained_pie: kind == 3,
+        self_contained_pie: false,
+        interpreter_base: 0,
     };
     let mut total = 0usize;
     let mut highest = 0usize;
@@ -355,9 +386,6 @@ pub(crate) fn parse_for(
         let p = phoff + i * 56;
         let kind = u32_at(input, p)?;
         if kind == 7 {
-            if image.self_contained_pie {
-                return Err("TLS requires a static executable");
-            }
             if tls_header.replace(p).is_some() {
                 return Err("duplicate PT_TLS");
             }
@@ -412,12 +440,12 @@ pub(crate) fn parse_for(
             }
             continue;
         }
-        if (seg.vaddr < page && !image.self_contained_pie) || end >= USER_LIMIT {
+        if (seg.vaddr < page && elf_type == 2) || end >= USER_LIMIT {
             return Err("ELF load range outside low user addresses");
         }
         if (align > 1
             && (!align.is_power_of_two()
-                || !bias.is_multiple_of(align)
+                || (role == Role::Standalone && !bias.is_multiple_of(align))
                 || seg.vaddr % align != seg.offset % align))
             || seg.vaddr % page != seg.offset % page
         {
@@ -426,6 +454,7 @@ pub(crate) fn parse_for(
         if seg.flags & !7 != 0 || seg.flags & 5 == 0 || (seg.flags & 2 != 0 && seg.flags & 4 == 0) {
             return Err("unsupported ELF load permissions");
         }
+        alignment = alignment.max(align);
         let start_page = seg.vaddr & !(page - 1);
         let end_page = page_end(end, page)?;
         for other in &image.segments[..image.count] {
@@ -449,7 +478,7 @@ pub(crate) fn parse_for(
                 ElfAbi::Riscv64 => 2,
                 ElfAbi::LoongArch64 => 4,
             });
-        if phoff >= seg.offset && phend <= file_end {
+        if seg.flags & 4 != 0 && phoff >= seg.offset && phend <= file_end {
             image.phdr = seg.vaddr + (phoff - seg.offset);
         }
         image.segments[image.count] = seg;
@@ -458,13 +487,70 @@ pub(crate) fn parse_for(
     if !executable_entry || image.count == 0 {
         return Err("entry is not in executable load data");
     }
-    if image.self_contained_pie {
-        verify_self_contained_pie(input, &image, dynamic, interpreter)?;
-    } else if dynamic.is_some() || interpreter.is_some() {
-        return Err("interpreted ET_EXEC is unsupported");
+    let self_contained = elf_type == 3
+        && role != Role::Interpreter
+        && tls_header.is_none()
+        && verify_self_contained_pie(input, &image, dynamic, interpreter).is_ok();
+    image.self_contained_pie = self_contained;
+    let path = match (role, interpreter) {
+        (Role::Program, Some((offset, size))) if !self_contained => {
+            let path = input[offset..offset + size]
+                .strip_suffix(&[0])
+                .filter(|p| !p.is_empty() && p.len() < 4096 && !p.contains(&0))
+                .and_then(|p| core::str::from_utf8(p).ok())
+                .ok_or("invalid ELF interpreter path")?;
+            if image.phdr == 0 {
+                return Err("interpreted program needs readable mapped headers");
+            }
+            Some(path)
+        }
+        (Role::Interpreter, None) if elf_type == 3 => None,
+        (Role::Interpreter, _) => return Err("expected an ET_DYN interpreter without PT_INTERP"),
+        _ if self_contained || (elf_type == 2 && dynamic.is_none() && interpreter.is_none()) => {
+            None
+        }
+        _ => return Err("ELF requires a dynamic interpreter"),
+    };
+    if let Some((offset, address, size)) =
+        dynamic.filter(|_| path.is_some() || role == Role::Interpreter)
+        && (!size.is_multiple_of(16)
+            || file_range(&image, address, size)? != offset
+            || !input[offset..offset + size]
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .any(|tag| tag[..8] == [0; 8]))
+    {
+        return Err("invalid PT_DYNAMIC mapping or terminator");
     }
     if let Some(header) = tls_header {
-        validate_static_tls(input, header, &image, phoff, phend - phoff)?;
+        validate_tls(input, header, &image, phoff, phend - phoff)?;
+    }
+    // A dynamic PIE must not occupy page zero. The interpreter is separately
+    // relocated, using a bias satisfying every PT_LOAD alignment.
+    let relocate = if role == Role::Interpreter {
+        bias
+    } else if elf_type == 3 && path.is_some() {
+        0x1_0000
+    } else {
+        0
+    };
+    if relocate != 0 {
+        let base = page_end(relocate, alignment)?;
+        highest = highest
+            .checked_add(base)
+            .filter(|end| *end < USER_LIMIT)
+            .ok_or("relocated ELF exceeds user address space")?;
+        for seg in &mut image.segments[..image.count] {
+            seg.vaddr += base;
+        }
+        image.entry += base;
+        if image.phdr != 0 {
+            image.phdr += base;
+        }
+        if role == Role::Interpreter {
+            image.interpreter_base = base;
+        }
     }
     // Leave the page immediately after the last load segment unmapped.
     image.stack_bottom = highest.checked_add(page).ok_or("ELF stack overflow")?;
@@ -481,12 +567,12 @@ pub(crate) fn parse_for(
     {
         return Err("ELF leaves no user stack space");
     }
-    Ok(image)
+    Ok((image, path))
 }
 
-/// A static libc discovers PT_TLS through AT_PHDR. It allocates its own
+/// The startup runtime discovers PT_TLS through AT_PHDR. It allocates its own
 /// thread block, copies the initializer, zeroes the tail and installs tp.
-fn validate_static_tls(
+fn validate_tls(
     input: &[u8],
     header: usize,
     image: &Image,
@@ -765,6 +851,48 @@ pub(crate) mod tests {
         assert!(image.self_contained_pie);
         assert_eq!(image.entry, 0x10100);
     }
+    #[test]
+    fn dynamic_program_and_interpreter_have_distinct_runtime_addresses() {
+        let mut data = pie_fixture();
+        // Replace only a dynamic tag; this PIE now needs the real interpreter.
+        put64(&mut data, 512, 1); // DT_NEEDED
+        let (mut main, requested) = parse_program(&data).unwrap();
+        assert_eq!(
+            requested.unwrap().as_bytes(),
+            ElfAbi::Riscv64.interpreter().strip_suffix(&[0]).unwrap()
+        );
+        assert!(!main.self_contained_pie);
+        let main_entry = main.entry;
+        let mut so = data.clone();
+        put32(&mut so, 176, 0); // The interpreter does not request another interpreter.
+        put64(&mut so, 112, 0x1_0000); // PT_LOAD alignment exceeds the page size.
+        let ld = parse_interpreter(&so, main.stack_bottom).unwrap();
+        assert!(ld.interpreter_base.is_multiple_of(0x1_0000));
+        assert!(ld.interpreter_base >= main.stack_bottom);
+        assert!(ld.segments[0].vaddr > main.segments[0].vaddr);
+        assert_ne!(ld.entry, main_entry);
+        main.interpreter_base = ld.interpreter_base;
+        main.stack_bottom = ld.stack_bottom;
+        let stack = main
+            .initial_exec_stack("/test", &[b"test"], &[], 8192, 4096)
+            .unwrap();
+        let aux: Vec<_> = stack.words[4..stack.count]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| (pair[0], pair[1]))
+            .collect();
+        assert!(aux.contains(&(3, main.phdr)));
+        assert!(aux.contains(&(7, ld.interpreter_base)));
+        assert!(aux.contains(&(9, main_entry)));
+        assert!(parse_interpreter(&data, main.stack_bottom).is_err());
+        assert!(parse_interpreter(&so, USER_LIMIT - 4096).is_err());
+        put64(&mut so, 112, 3);
+        assert!(parse_interpreter(&so, main.stack_bottom).is_err());
+        data[704] = 0;
+        assert!(parse_program(&data).is_err());
+    }
+
     #[test]
     fn pie_rejects_linker_work_and_unknown_tags() {
         for tag in [1, 12, 13, 17, 23, 25, 0x1234] {

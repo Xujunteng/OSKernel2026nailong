@@ -60,7 +60,7 @@ impl ScriptHeaders {
             if !image.starts_with(b"#!") {
                 return Ok(Executable {
                     size,
-                    next,
+                    path: next,
                     prefix,
                     count,
                 });
@@ -82,7 +82,7 @@ impl ScriptHeaders {
 
 pub(crate) struct Executable<'a> {
     pub(crate) size: usize,
-    next: &'a str,
+    pub(crate) path: &'a str,
     prefix: [&'a [u8]; 2 * MAX_SCRIPTS],
     count: usize,
 }
@@ -99,7 +99,7 @@ impl Executable<'_> {
         let tail = argv.get(1..).unwrap_or_default();
         let mut args: [&[u8]; 1 + 2 * MAX_SCRIPTS + super::MAX_STRINGS] =
             [&[]; 1 + 2 * MAX_SCRIPTS + super::MAX_STRINGS];
-        args[0] = self.next.as_bytes();
+        args[0] = self.path.as_bytes();
         for (out, value) in args[1..]
             .iter_mut()
             .zip(self.prefix[..self.count].iter().rev())

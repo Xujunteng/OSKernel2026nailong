@@ -89,7 +89,7 @@ impl FileState {
             .iter()
             .flatten()
             .any(|file| matches!(file.object, Object::Node(inode) if fat::contains(inode)));
-        if cwd_inside || open_inside {
+        if cwd_inside || open_inside || self.proc.keeps_image(fat::contains) {
             return Err(EBUSY);
         }
         self.mount.get_mut().flush(fs.storage())?;
@@ -118,7 +118,7 @@ impl FileState {
         let mount = self.mount.borrow();
         if mount.covered != 0 && view.len < view.output.len() {
             let mut path = [0; MAX_PATH];
-            let start = self.directory_path(fs, mount.covered, &mut path)?;
+            let start = self.directory_path(fs, mount.covered, &mut path, false)?;
             view.append(b"/dev/vda");
             view.append(&[b'0' + mount.partition_number, b' ']);
             for byte in &path[start..MAX_PATH - 1] {

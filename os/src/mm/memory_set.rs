@@ -385,15 +385,41 @@ impl MemorySet {
             elf.header.pt2.entry_point() as usize,
         )
     }
-    /// Load the bounded ET_EXEC or verified self-contained PIE disk case.
-    /// Construct argc/argv, empty envp and auxv without a dynamic interpreter.
+    /// Start a case from the suite manifest. Standalone disk programs keep
+    /// their original initial stack; interpreted programs use the exec loader.
     #[cfg(feature = "disk-firstcase")]
-    pub(crate) fn from_linux_elf(
+    pub(crate) fn from_linux_elf<#[cfg(feature = "disk-suite")] 'a>(
         data: &[u8],
         argv0: &str,
         args: &[&str],
+        #[cfg(feature = "disk-suite")] read_interpreter: impl FnOnce(&str) -> Result<&'a [u8], isize>,
     ) -> Result<(Self, usize, usize), &'static str> {
-        let image = super::linux_elf::parse(data)?;
+        let image = match super::linux_elf::parse(data) {
+            Ok(image) => image,
+            #[cfg(feature = "disk-suite")]
+            Err(_) => {
+                let argv: Vec<_> = core::iter::once(argv0.as_bytes())
+                    .chain(args.iter().map(|s| s.as_bytes()))
+                    .collect();
+                return Self::from_linux_exec(
+                    data,
+                    argv0,
+                    &argv,
+                    &[],
+                    RV_DISK_STACK_SIZE,
+                    read_interpreter,
+                )
+                .map_err(|err| match err {
+                    -2 => "initial ELF interpreter not found",
+                    -7 => "initial ELF arguments exceed stack",
+                    -12 => "initial ELF needs more memory",
+                    -80 => "invalid initial ELF interpreter",
+                    _ => "could not load initial ELF",
+                });
+            }
+            #[cfg(not(feature = "disk-suite"))]
+            Err(error) => return Err(error),
+        };
         println!(
             "[firstcase] ELF mode={} load_bias=0",
             if image.self_contained_pie {
@@ -420,14 +446,26 @@ impl MemorySet {
     }
 
     #[cfg(feature = "disk-suite")]
-    pub(crate) fn from_linux_exec(
+    pub(crate) fn from_linux_exec<'a>(
         data: &[u8],
         path: &str,
         argv: &[&[u8]],
         envp: &[&[u8]],
         stack_limit: usize,
+        read_interpreter: impl FnOnce(&str) -> Result<&'a [u8], isize>,
     ) -> Result<(Self, usize, usize), isize> {
-        let image = super::linux_elf::parse(data).map_err(|_| -8isize)?;
+        let (mut image, interpreter) =
+            super::linux_elf::parse_program(data).map_err(|_| -8isize)?;
+        let loader = if let Some(name) = interpreter {
+            let bytes = read_interpreter(name)?;
+            let ld = super::linux_elf::parse_interpreter(bytes, image.stack_bottom)
+                .map_err(|_| -80isize)?; // ELIBBAD
+            image.stack_bottom = ld.stack_bottom;
+            image.interpreter_base = ld.interpreter_base;
+            Some((ld, bytes))
+        } else {
+            None
+        };
         let stack = image
             .initial_exec_stack(path, argv, envp, stack_limit, PAGE_SIZE)
             .and_then(|stack| {
@@ -437,8 +475,9 @@ impl MemorySet {
         // The suite runs on a single hart. Preflight space for coexisting old
         // and new images before the infallible Sv39 frame allocation path.
         // Each segment can cross an L1 or L2 table boundary at either end.
-        let frames: usize = image.segments[..image.count]
-            .iter()
+        let frames: usize = core::iter::once(&image)
+            .chain(loader.iter().map(|(ld, _)| ld))
+            .flat_map(|elf| elf.segments[..elf.count].iter())
             .map(|segment| {
                 let pages = (segment.vaddr % PAGE_SIZE + segment.memsz).div_ceil(PAGE_SIZE);
                 pages + pages.div_ceil(512) + pages.div_ceil(512 * 512) + 2
@@ -451,14 +490,22 @@ impl MemorySet {
         if frames + stack_pages + 13 > super::frame_allocator::free_frames() {
             return Err(-12);
         }
-        let memory = Self::map_linux_image(data, &image, &stack, stack_pages * PAGE_SIZE)
+        let mut memory = Self::map_linux_image(data, &image, &stack, stack_pages * PAGE_SIZE)
             .map_err(|_| -8isize)?;
         stack
             .write_exec_strings(path, argv, envp, |addr, bytes| {
                 memory.write_mapped(addr, bytes)
             })
             .map_err(|_| -8isize)?;
-        Ok((memory, stack.sp, image.entry))
+        let entry = if let Some((ld, bytes)) = loader {
+            memory
+                .map_linux_segments(bytes, &ld)
+                .map_err(|_| -80isize)?;
+            ld.entry
+        } else {
+            image.entry
+        };
+        Ok((memory, stack.sp, entry))
     }
 
     #[cfg(feature = "disk-firstcase")]
@@ -470,34 +517,7 @@ impl MemorySet {
     ) -> Result<Self, &'static str> {
         let mut memory = Self::new_bare();
         memory.map_trampoline();
-        for segment in &image.segments[..image.count] {
-            let mut permission = MapPermission::U;
-            if segment.flags & 4 != 0 {
-                permission |= MapPermission::R;
-            }
-            if segment.flags & 2 != 0 {
-                permission |= MapPermission::W;
-            }
-            if segment.flags & 1 != 0 {
-                permission |= MapPermission::X;
-            }
-            memory.push(
-                MapArea::new(
-                    segment.vaddr.into(),
-                    (segment.vaddr + segment.memsz).into(),
-                    MapType::Framed,
-                    permission,
-                ),
-                None,
-            );
-            // A PT_LOAD may start in the middle of a page; the original teaching
-            // copy_data starts at the page boundary and must not be used here.
-            memory.write_mapped(
-                segment.vaddr,
-                &data[segment.offset..segment.offset + segment.filesz],
-            )?;
-            // FrameTracker zeroes every allocated page, including the BSS tail.
-        }
+        memory.map_linux_segments(data, image)?;
         let top = image.stack_bottom + stack_size;
         #[cfg(feature = "disk-suite")]
         {
@@ -538,6 +558,43 @@ impl MemorySet {
             memory.write_mapped(initial_stack.sp + index * 8, &value.to_le_bytes())?;
         }
         Ok(memory)
+    }
+
+    #[cfg(feature = "disk-firstcase")]
+    fn map_linux_segments(
+        &mut self,
+        data: &[u8],
+        image: &super::linux_elf::Image,
+    ) -> Result<(), &'static str> {
+        for segment in &image.segments[..image.count] {
+            let mut permission = MapPermission::U;
+            if segment.flags & 4 != 0 {
+                permission |= MapPermission::R;
+            }
+            if segment.flags & 2 != 0 {
+                permission |= MapPermission::W;
+            }
+            if segment.flags & 1 != 0 {
+                permission |= MapPermission::X;
+            }
+            self.push(
+                MapArea::new(
+                    segment.vaddr.into(),
+                    (segment.vaddr + segment.memsz).into(),
+                    MapType::Framed,
+                    permission,
+                ),
+                None,
+            );
+            // A PT_LOAD may start in the middle of a page; the original teaching
+            // copy_data starts at the page boundary and must not be used here.
+            self.write_mapped(
+                segment.vaddr,
+                &data[segment.offset..segment.offset + segment.filesz],
+            )?;
+            // FrameTracker zeroes every allocated page, including the BSS tail.
+        }
+        Ok(())
     }
 
     #[cfg(feature = "disk-firstcase")]

@@ -132,9 +132,6 @@ impl VmLayout {
         let file = if flags & MAP_ANONYMOUS != 0 {
             None
         } else {
-            if !shared {
-                return EOPNOTSUPP;
-            }
             if offset.checked_add(count * PAGE).is_none() {
                 return EOVERFLOW;
             }
@@ -336,9 +333,23 @@ mod tests {
         );
         assert_eq!(vm.page_prot(addr), Some(3));
         assert_eq!(
-            vm.mmap([0, PAGE, 3, MAP_PRIVATE, 7, 0], |_, _, _| panic!()),
-            EOPNOTSUPP
+            vm.mmap(
+                [addr, PAGE, 3, MAP_PRIVATE | MAP_FIXED, 7, PAGE],
+                |_, _, file| {
+                    assert_eq!(
+                        file,
+                        Some(FileMapping {
+                            fd: 7,
+                            offset: PAGE
+                        })
+                    );
+                    Ok(())
+                }
+            ),
+            addr as isize
         );
+        assert!(!vm.page_shared(addr));
+        assert!(vm.page_shared(addr + PAGE));
         assert_eq!(
             vm.mmap([0, PAGE, 1, MAP_SHARED, 7, 1], |_, _, _| panic!()),
             EINVAL

@@ -313,6 +313,9 @@ pub(super) fn syscall(
                         files.descriptors,
                     );
                 };
+                if args[3] & 3 != MAP_SHARED {
+                    return Err(-95); // EOPNOTSUPP: LA only has shared file pages.
+                }
                 // Pin the entire new interval before replacing anything. A
                 // MAP_FIXED request can retain the same file page it removes.
                 let pending = &mut vm.pending[..r.len() / PAGE];

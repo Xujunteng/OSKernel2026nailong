@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Read-only kernel views for mounts, managed memory and live tasks.
-#[cfg(any(target_arch = "loongarch64", test))]
-use super::FileState;
 use super::{ENOENT, FIRST_INODE, MAX_FILE_TABLES, Metadata, PROC_PID_MAX, Result, ext4};
+use super::{ExecIdentity, FileState};
 use core::fmt::{self, Write};
 
 pub(super) const ROOT: u32 = FIRST_INODE - 2;
@@ -10,12 +9,14 @@ pub(super) const MOUNTS: u32 = FIRST_INODE - 1;
 const MEMINFO: u32 = ROOT - 1;
 // One inode per directory/stat/cmdline. PIDs increase without reuse during a
 // suite boot, so an old fd cannot start referring to a later occupant of a slot.
-const STRIDE: u32 = 3;
-pub(super) const FIRST: u32 = if SLOTS == 0 {
-    MEMINFO // The fixed proc entries also exist without per-process directories.
+const STRIDE: u32 = if cfg!(any(target_arch = "riscv64", test)) {
+    4
 } else {
-    MEMINFO - STRIDE * PROC_PID_MAX as u32
+    3
 };
+const SELF: u32 = MEMINFO - 1;
+const EXE: u32 = 3;
+pub(super) const FIRST: u32 = MEMINFO - (STRIDE - 3) - STRIDE * PROC_PID_MAX as u32;
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
 
@@ -39,17 +40,18 @@ fn decimal(mut pid: u32, buf: &mut [u8; 10]) -> &[u8] {
     }
 }
 
-// No task provider on RV yet. Avoid reserving command storage in that kernel.
-const SLOTS: usize = if cfg!(any(target_arch = "loongarch64", test)) {
-    MAX_FILE_TABLES
-} else {
+// RV publishes executable links and needs no argv storage for LA's cmdline view.
+const SLOTS: usize = MAX_FILE_TABLES;
+const CMD_BYTES: usize = if cfg!(target_arch = "riscv64") {
     0
+} else {
+    32 * 1024
 };
-const CMD_BYTES: usize = 32 * 1024; // LA suite initial stack; execve input is smaller.
 
 struct Process {
     pid: u32,
     ppid: u32,
+    exe: Option<ExecIdentity>,
     state: u8,
     user_ticks: u64,
     start_ticks: u64,
@@ -63,6 +65,7 @@ impl Process {
     const EMPTY: Self = Self {
         pid: 0,
         ppid: 0,
+        exe: None,
         state: 0,
         user_ticks: 0,
         start_ticks: 0,
@@ -121,6 +124,7 @@ impl Processes {
     pub(super) fn reset(&mut self) {
         for task in &mut self.0 {
             task.pid = 0;
+            task.exe = None;
             task.argv_len = 0;
             task.comm_len = 0;
         }
@@ -133,11 +137,18 @@ impl Processes {
             .ok_or(ENOENT)
     }
 
-    pub(super) fn lookup(&self, parent: u32, name: &[u8], has_memory: bool) -> Result<u32> {
+    pub(super) fn lookup(
+        &self,
+        parent: u32,
+        name: &[u8],
+        has_memory: bool,
+        active: usize,
+    ) -> Result<u32> {
         if parent == ROOT {
             return match name {
                 b".." => Ok(ext4::ROOT),
                 b"mounts" => Ok(MOUNTS),
+                b"self" if self.0[active].exe.is_some() && self.0[active].pid != 0 => Ok(SELF),
                 b"meminfo" if has_memory => Ok(MEMINFO),
                 [b'1'..=b'9', ..] => {
                     let pid = core::str::from_utf8(name)
@@ -152,8 +163,10 @@ impl Processes {
         // lookup's caller already resolved the parent to a live directory.
         match name {
             b".." => Ok(ROOT),
-            b"stat" => Ok(parent + STAT),
-            b"cmdline" => Ok(parent + CMDLINE),
+            b"exe" if self.executable(parent + EXE).is_some() => Ok(parent + EXE),
+            b"stat" | b"cmdline" if self.task((parent - FIRST) / STRIDE + 1)?.state != 0 => {
+                Ok(parent + if name == b"stat" { STAT } else { CMDLINE })
+            }
             _ => Err(ENOENT),
         }
     }
@@ -171,16 +184,76 @@ impl Processes {
         Ok((decimal(pid, buf), ROOT))
     }
 
+    pub(super) fn executable(&self, inode: u32) -> Option<ExecIdentity> {
+        let index = inode.checked_sub(FIRST)?;
+        if inode >= SELF || STRIDE != 4 || index % STRIDE != EXE {
+            return None;
+        }
+        self.task(index / STRIDE + 1).ok()?.exe
+    }
+
+    pub(super) fn self_target(
+        &self,
+        inode: u32,
+        active: usize,
+        output: &mut [u8],
+    ) -> Option<Result<usize>> {
+        if STRIDE != 4 || inode != SELF {
+            return None;
+        }
+        let mut number = [0; 10];
+        let value = decimal(self.0[active].pid, &mut number);
+        Some(
+            output
+                .get_mut(..value.len())
+                .ok_or(super::ENAMETOOLONG)
+                .map(|dst| {
+                    dst.copy_from_slice(value);
+                    value.len()
+                }),
+        )
+    }
+
+    pub(super) fn keeps_image(&self, check: impl Fn(u32) -> bool) -> bool {
+        self.0
+            .iter()
+            .filter_map(|task| task.exe)
+            .any(|exe| check(exe.inode))
+    }
+
+    pub(super) fn inherit_executable(&mut self, parent: usize, child: usize, pid: usize) {
+        if let Some(exe) = self.0[parent].exe {
+            self.0[child].exe = Some(exe);
+            self.bind_executable(child, pid);
+        }
+    }
+
+    pub(super) fn bind_executable(&mut self, slot: usize, pid: usize) {
+        if self.0[slot].exe.is_some() && (1..=PROC_PID_MAX).contains(&pid) {
+            self.0[slot].pid = pid as u32;
+        }
+    }
+
+    pub(super) fn drop_executable(&mut self, slot: usize) -> Option<ExecIdentity> {
+        let exe = self.0[slot].exe.take()?;
+        self.0[slot].pid = 0;
+        Some(exe)
+    }
+
     pub(super) fn metadata(&self, inode: u32) -> Result<Metadata> {
         let (mode, links, size) = match inode {
             ROOT => (0o40555, 2, 0),
             MOUNTS | MEMINFO => (0o100444, 1, 0),
+            SELF if STRIDE == 4 => (0o120777, 1, 0),
+            _ if self.executable(inode).is_some() => (0o120777, 1, 0),
             _ => {
-                self.task((inode - FIRST) / STRIDE + 1)?;
+                let task = self.task((inode - FIRST) / STRIDE + 1)?;
                 if (inode - FIRST).is_multiple_of(STRIDE) {
                     (0o40555, 2, 0)
-                } else {
+                } else if task.state != 0 && matches!((inode - FIRST) % STRIDE, STAT | CMDLINE) {
                     (0o100444, 1, 0) // Linux proc process files report st_size 0.
+                } else {
+                    return Err(ENOENT);
                 }
             }
         };
@@ -237,31 +310,39 @@ impl Processes {
         dir: u32,
         mut next: u64,
         has_memory: bool,
+        active: usize,
         mut emit: impl FnMut(u32, u8, &[u8], u64) -> bool,
     ) -> u64 {
-        let entries: &[(u32, u8, &[u8])] = if dir == ROOT {
-            const ROOT_ENTRIES: &[(u32, u8, &[u8])] = &[
-                (ROOT, 4, b"."),
-                (ext4::ROOT, 4, b".."),
-                (MOUNTS, 8, b"mounts"),
-                (MEMINFO, 8, b"meminfo"),
-            ];
-            if has_memory {
-                ROOT_ENTRIES
-            } else {
-                &ROOT_ENTRIES[..3]
-            }
+        let task = if dir == ROOT {
+            None
+        } else {
+            self.task((dir - FIRST) / STRIDE + 1).ok()
+        };
+        let entries: &[(u32, u8, &[u8], bool)] = if dir == ROOT {
+            &[
+                (ROOT, 4, b".", true),
+                (ext4::ROOT, 4, b"..", true),
+                (MOUNTS, 8, b"mounts", true),
+                (MEMINFO, 8, b"meminfo", has_memory),
+                (SELF, 10, b"self", self.0[active].exe.is_some()),
+            ]
         } else {
             &[
-                (dir, 4, b"."),
-                (ROOT, 4, b".."),
-                (dir + STAT, 8, b"stat"),
-                (dir + CMDLINE, 8, b"cmdline"),
+                (dir, 4, b".", true),
+                (ROOT, 4, b"..", true),
+                (dir + STAT, 8, b"stat", task.is_some_and(|t| t.state != 0)),
+                (
+                    dir + CMDLINE,
+                    8,
+                    b"cmdline",
+                    task.is_some_and(|t| t.state != 0),
+                ),
+                (dir + EXE, 10, b"exe", task.is_some_and(|t| t.exe.is_some())),
             ]
         };
-        for (i, &(inode, kind, name)) in entries.iter().enumerate().skip(next as usize) {
+        for (i, &(inode, kind, name, enabled)) in entries.iter().enumerate().skip(next as usize) {
             let cookie = i as u64 + 1;
-            if !emit(inode, kind, name, cookie) {
+            if enabled && !emit(inode, kind, name, cookie) {
                 return next;
             }
             next = cookie;
@@ -285,6 +366,18 @@ impl Processes {
             }
         }
         next
+    }
+}
+
+#[cfg(any(target_arch = "riscv64", test))]
+impl FileState {
+    pub(crate) fn set_exec_identity(&mut self, identity: ExecIdentity) {
+        let slot = self.active;
+        let old = self.proc.0[slot].exe.replace(identity);
+        self.proc.bind_executable(slot, self.processes[slot].pid);
+        if let Some(old) = old {
+            self.collect(old.inode);
+        }
     }
 }
 

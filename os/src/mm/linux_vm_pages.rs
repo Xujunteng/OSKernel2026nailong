@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Physical backing for the disk suite's heap, anonymous VMAs and shared files.
+//! Physical backing for the disk suite's heap, anonymous VMAs and mapped files.
 use super::linux_vm::{ARENA_PAGES, FileMapping, PAGE, VmLayout, protect_range};
 use super::{FrameTracker, PTEFlags, PageTable, PhysPageNum, VirtAddr, frame_alloc};
-use crate::disk::PinnedFilePage;
+use crate::disk::{PinnedFilePage, private_file_pages};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -19,13 +19,15 @@ pub(super) struct GuestVm {
 enum Backing {
     Anonymous(Arc<FrameTracker>),
     File(PinnedFilePage),
+    PastEof,
 }
 
 impl Backing {
-    fn ppn(&self) -> PhysPageNum {
+    fn ppn(&self) -> Option<PhysPageNum> {
         match self {
-            Self::Anonymous(frame) => frame.ppn,
-            Self::File(page) => page.ppn(),
+            Self::Anonymous(frame) => Some(frame.ppn),
+            Self::File(page) => Some(page.ppn()),
+            Self::PastEof => None,
         }
     }
 }
@@ -85,17 +87,19 @@ struct UserPage {
 
 impl UserPage {
     fn map(&self, table: &mut PageTable) {
-        if self.prot != 0 {
+        if self.prot != 0
+            && let Some(ppn) = self.backing.ppn()
+        {
             table.map(
                 VirtAddr::from(self.addr).floor(),
-                self.backing.ppn(),
+                ppn,
                 leaf_flags(self.prot),
             );
         }
     }
 
     fn unmap(&self, table: &mut PageTable) {
-        if self.prot != 0 {
+        if self.prot != 0 && self.backing.ppn().is_some() {
             table.unmap(VirtAddr::from(self.addr).floor());
         }
     }
@@ -202,9 +206,17 @@ impl UserPages {
         fresh.try_reserve_exact(count).map_err(|_| ENOMEM)?;
         self.0.try_reserve(count).map_err(|_| ENOMEM)?;
         if let Some(file) = file {
-            PinnedFilePage::pin_range(file.fd, file.offset, count, prot & 2 != 0, |page| {
-                fresh.push(Backing::File(page));
-            })?;
+            if shared {
+                PinnedFilePage::pin_range(file.fd, file.offset, count, prot & 2 != 0, |page| {
+                    fresh.push(Backing::File(page));
+                })?;
+            } else {
+                private_file_pages(file.fd, file.offset, count, |page| {
+                    fresh.push(page.map_or(Backing::PastEof, |frame| {
+                        Backing::Anonymous(Arc::new(frame))
+                    }));
+                })?;
+            }
         } else {
             for _ in 0..count {
                 let frame = if shared {
@@ -257,7 +269,7 @@ impl GuestVm {
         self.pages
             .0
             .iter()
-            .filter(|page| !self.layout.page_shared(page.addr))
+            .filter(|page| !self.layout.page_shared(page.addr) && page.backing.ppn().is_some())
             .count()
     }
 
@@ -266,13 +278,15 @@ impl GuestVm {
         for parent in &self.pages.0 {
             let backing = if self.layout.page_shared(parent.addr) {
                 parent.backing.clone()
-            } else {
+            } else if let Some(ppn) = parent.backing.ppn() {
                 let frame = frame_alloc().expect("fork frame budget checked");
                 frame
                     .ppn
                     .get_bytes_array()
-                    .copy_from_slice(parent.backing.ppn().get_bytes_array());
+                    .copy_from_slice(ppn.get_bytes_array());
                 Backing::Anonymous(Arc::new(frame))
+            } else {
+                Backing::PastEof
             };
             let prot = self
                 .layout

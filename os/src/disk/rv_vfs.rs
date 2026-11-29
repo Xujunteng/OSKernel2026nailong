@@ -53,10 +53,11 @@ fn with_files<T>(
 
 fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) -> Result<T, isize> {
     let mut files = FILES.exclusive_access();
-    let task = crate::task::current_task().expect("running disk process");
-    // All supported CLONE_THREAD tasks also share CLONE_FILES and CLONE_FS:
-    // new descriptors, close and chdir operate on the same process slot.
-    files.select_process(task.tgid())?;
+    // While loading the first task, start_case has selected its fresh table.
+    // Once scheduled, threads share their leader's descriptors and cwd.
+    if let Some(task) = crate::task::current_task() {
+        files.select_process(task.tgid())?;
+    }
     op(&mut files)
 }
 
@@ -228,10 +229,17 @@ pub(crate) fn read_exec(path: &str, output: &mut [u8]) -> Result<usize, isize> {
     with_files(|files, fs| files.read_exec(fs, path, output))
 }
 
-pub(crate) fn close_on_exec() {
-    // read_exec selected this PID and the syscall has not scheduled another task.
+pub(crate) fn exec_identity(path: &str) -> Result<super::vfs::ExecIdentity, isize> {
+    with_files(|files, fs| files.exec_identity(fs, path))
+}
+
+pub(crate) fn commit_exec(identity: super::vfs::ExecIdentity) {
+    // Resolution selected the current PID (or the fresh boot table). Image
+    // preparation never schedules, so committing the identity and fd flags
+    // together cannot affect a different process.
     let mut files = FILES.exclusive_access();
     let before = files.pipe_generation();
+    files.set_exec_identity(identity);
     files.close_on_exec();
     let after = files.pipe_generation();
     drop(files);
@@ -240,6 +248,35 @@ pub(crate) fn close_on_exec() {
 
 pub(crate) fn load_user_bytes(address: usize, output: &mut [u8]) -> Result<(), isize> {
     UserMemory::load(address, output)
+}
+
+/// Copy directly into private frames so reading a sparse RAM file leaves its
+/// holes untouched. An entire page past EOF is reserved without a leaf.
+pub(crate) fn private_file_pages(
+    fd: usize,
+    offset: usize,
+    count: usize,
+    mut accept: impl FnMut(Option<mm::FrameTracker>),
+) -> Result<(), isize> {
+    with_files(|files, fs| {
+        let (meta, _) = files.mapping_metadata(fs, fd, false)?;
+        for index in 0..count {
+            let position = (offset + index * crate::config::PAGE_SIZE) as u64;
+            if position >= meta.size {
+                accept(None);
+                continue;
+            }
+            let frame = mm::frame_alloc().ok_or(-12isize)?;
+            let bytes = frame.ppn.get_bytes_array();
+            let length = (meta.size - position).min(bytes.len() as u64) as usize;
+            if files.read_node(fs, meta.inode, position, &mut bytes[..length])? != length {
+                return Err(-5); // EIO
+            }
+            // frame_alloc zeroed the tail of a partial final page.
+            accept(Some(frame));
+        }
+        Ok(())
+    })
 }
 
 /// Owns one pin on the VFS backing page, independently of the fd's lifetime.
