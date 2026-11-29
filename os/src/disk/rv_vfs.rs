@@ -343,6 +343,10 @@ pub(crate) fn read_syslog(action: i32, address: usize, len: i32) -> isize {
 struct UserMemory;
 
 impl User for UserMemory {
+    fn nofile_limit() -> usize {
+        crate::task::disk_suite::rlimit::nofile_soft_limit()
+    }
+
     fn check(address: usize, len: usize, write: bool) -> bool {
         let access = if write {
             UserAccess::Write

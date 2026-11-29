@@ -88,6 +88,10 @@ pub(crate) trait User {
     fn store(address: usize, input: &[u8]) -> Result<()>;
     fn path(address: usize, output: &mut [u8]) -> Result<&str>;
     fn console_write(bytes: &[u8]);
+    /// Exclusive upper bound for new descriptors in the calling process.
+    fn nofile_limit() -> usize {
+        MAX_FDS
+    }
     /// Seconds since the Unix epoch and nanoseconds within that second.
     fn realtime() -> Option<(i64, u32)> {
         None
@@ -537,10 +541,10 @@ impl FileState {
         let [a, b, c, d, e, _] = args;
         match id {
             17 => self.getcwd::<U, R>(fs, a, b),
-            23 => self.dup(a, None, 0, false),
-            24 if c & !O_CLOEXEC == 0 && a != b => self.dup(a, Some(b), 0, c != 0),
+            23 => self.dup::<U>(a, None, 0, false),
+            24 if c & !O_CLOEXEC == 0 && a != b => self.dup::<U>(a, Some(b), 0, c != 0),
             24 => Err(EINVAL),
-            25 => self.fcntl(a, b, c),
+            25 => self.fcntl::<U>(a, b, c),
             29 => self.ioctl::<U>(a, b, c),
             34 => self.mkdir::<U, R>(fs, a, b, c as u16),
             35 => self.unlink::<U, R>(fs, a, b, c),
@@ -656,8 +660,12 @@ impl FileState {
         }
     }
 
-    fn next_fd(&self, minimum: usize) -> Result<usize> {
-        (minimum..MAX_FDS)
+    fn fd_limit<U: User>() -> usize {
+        U::nofile_limit().min(MAX_FDS)
+    }
+
+    fn next_fd<U: User>(&self, minimum: usize) -> Result<usize> {
+        (minimum..Self::fd_limit::<U>())
             .find(|&fd| self.processes[self.active].descriptors[fd].is_none())
             .ok_or(EMFILE)
     }
@@ -700,7 +708,7 @@ impl FileState {
         Ok(())
     }
 
-    fn dup(
+    fn dup<U: User>(
         &mut self,
         fd: usize,
         exact: Option<usize>,
@@ -709,7 +717,7 @@ impl FileState {
     ) -> Result<usize> {
         let slot = self.fd(fd)?.slot;
         let target = if let Some(target) = exact {
-            if target >= MAX_FDS {
+            if target >= Self::fd_limit::<U>() {
                 return Err(EBADF);
             }
             if self.processes[self.active].descriptors[target].is_some() {
@@ -717,7 +725,7 @@ impl FileState {
             }
             target
         } else {
-            self.next_fd(minimum)?
+            self.next_fd::<U>(minimum)?
         };
         self.files[slot]
             .as_mut()
@@ -731,8 +739,8 @@ impl FileState {
         if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
             return Err(EINVAL);
         }
-        let first = self.next_fd(0)?;
-        let second = self.next_fd(first + 1)?;
+        let first = self.next_fd::<U>(0)?;
+        let second = self.next_fd::<U>(first + 1)?;
         if self
             .files
             .iter()
@@ -846,13 +854,15 @@ impl FileState {
         Ok((Some(count), sockets))
     }
 
-    fn fcntl(&mut self, fd: usize, command: usize, arg: usize) -> Result<usize> {
+    fn fcntl<U: User>(&mut self, fd: usize, command: usize, arg: usize) -> Result<usize> {
         let descriptor = self.fd(fd)?;
         let file = self.files[descriptor.slot]
             .as_mut()
             .expect("open description");
         match command {
-            0 | 1030 if arg < MAX_FDS => self.dup(fd, None, arg, command == 1030),
+            0 | 1030 if arg < Self::fd_limit::<U>() => {
+                self.dup::<U>(fd, None, arg, command == 1030)
+            }
             1 => Ok(usize::from(descriptor.cloexec)),
             2 => {
                 self.processes[self.active].descriptors[fd] = Some(Fd {
@@ -1310,7 +1320,7 @@ impl FileState {
         let base = self.base(fs, dirfd, path)?;
         let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
         let follow = flags & O_NOFOLLOW == 0 && !exclusive;
-        let fd = self.next_fd(0)?;
+        let fd = self.next_fd::<U>(0)?;
         if self.files.iter().all(Option::is_some) {
             return Err(-23); // ENFILE
         }

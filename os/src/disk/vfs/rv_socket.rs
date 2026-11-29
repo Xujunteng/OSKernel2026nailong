@@ -270,14 +270,19 @@ impl Output {
 }
 
 impl FileState {
-    fn socket_fd(&self) -> Result<usize> {
+    fn socket_fd<U: User>(&self) -> Result<usize> {
         if self.files.iter().all(Option::is_some) {
             return Err(EMFILE);
         }
-        self.next_fd(0)
+        self.next_fd::<U>(0)
     }
 
-    fn new_socket(&mut self, family: usize, flags: usize, protocol: usize) -> Result<usize> {
+    fn new_socket<U: User>(
+        &mut self,
+        family: usize,
+        flags: usize,
+        protocol: usize,
+    ) -> Result<usize> {
         if family != usize::from(AF_INET) {
             return Err(-97);
         } // EAFNOSUPPORT
@@ -289,7 +294,7 @@ impl FileState {
             (SOCK_STREAM, 0 | 6) => Kind::Stream,
             _ => return Err(-93),
         };
-        let number = self.socket_fd()?;
+        let number = self.socket_fd::<U>()?;
         let socket = SocketFile {
             id: match kind {
                 Kind::Datagram => udp::open()?,
@@ -323,7 +328,7 @@ impl FileState {
         } else {
             None
         };
-        let number = self.socket_fd()?;
+        let number = self.socket_fd::<U>()?;
         let accepted = tcp::accept(socket.id);
         let (child, peer) = match accepted {
             Ok(pair) => pair,
@@ -353,7 +358,7 @@ impl FileState {
         expected: Option<SocketId>,
     ) -> Result<Option<Attempt>> {
         if call == 198 {
-            return Ok(Some(Attempt::Done(self.new_socket(fd, b, c)?)));
+            return Ok(Some(Attempt::Done(self.new_socket::<U>(fd, b, c)?)));
         }
         let (slot, file) = self.open_file(fd)?;
         let Object::Socket(socket) = file.object else {
