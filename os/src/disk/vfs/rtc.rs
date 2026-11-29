@@ -143,13 +143,44 @@ pub(super) fn metadata(inode: u32) -> Metadata {
 /// Encode the RTC_RD_TIME calendar from an already sampled UTC clock.
 #[cfg(any(target_arch = "riscv64", test))]
 pub(crate) fn calendar_from_epoch(seconds: u64) -> Option<[u8; 36]> {
+    let mut bytes = [0; 36];
+    for (out, value) in bytes
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(utc_calendar(seconds)?)
+    {
+        out.copy_from_slice(&value.to_le_bytes());
+    }
+    Some(bytes)
+}
+
+pub(super) fn leap(year: u32) -> bool {
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+}
+
+pub(super) fn month_lengths(year: u32) -> [u32; 12] {
+    [
+        31,
+        28 + u32::from(leap(year)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ]
+}
+
+pub(super) fn utc_calendar(seconds: u64) -> Option<[u32; 9]> {
     let days_since_epoch = seconds / 86_400;
     let clock = seconds % 86_400;
     let mut day_of_year = days_since_epoch;
     let mut year = 1970u32;
-    let leap = |year: u32| {
-        year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
-    };
     // The RV counter is in u64 nanoseconds, through 2554. Bound the calendar
     // conversion as well so an invalid source cannot hold a syscall open.
     if days_since_epoch > 600 * 366 {
@@ -164,30 +195,18 @@ pub(crate) fn calendar_from_epoch(seconds: u64) -> Option<[u8; 36]> {
         year += 1;
     }
     let mut day = day_of_year;
-    let months = [
-        31,
-        28 + u64::from(leap(year)),
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let month = months.iter().position(|&days| {
-        if day < days {
-            true
-        } else {
-            day -= days;
-            false
-        }
-    })?;
-    let mut bytes = [0; 36];
-    for (out, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([
+    let month = month_lengths(year)
+        .into_iter()
+        .map(u64::from)
+        .position(|days| {
+            if day < days {
+                true
+            } else {
+                day -= days;
+                false
+            }
+        })?;
+    Some([
         (clock % 60) as u32,
         (clock / 60 % 60) as u32,
         (clock / 3600) as u32,
@@ -197,10 +216,7 @@ pub(crate) fn calendar_from_epoch(seconds: u64) -> Option<[u8; 36]> {
         ((days_since_epoch + 4) % 7) as u32,
         day_of_year as u32 + 1,
         0,
-    ]) {
-        out.copy_from_slice(&value.to_le_bytes());
-    }
-    Some(bytes)
+    ])
 }
 
 #[cfg(test)]

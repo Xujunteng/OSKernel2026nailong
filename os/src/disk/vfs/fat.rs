@@ -3,6 +3,8 @@
 //! follow the Microsoft FAT on-disk format specification.
 use super::{EINVAL, EIO, ENOENT, Metadata, ReadAt, Result, ext4::Partition, rtc};
 
+#[path = "fat/time.rs"]
+mod time;
 #[path = "fat/write.rs"]
 mod write;
 
@@ -148,6 +150,7 @@ impl Volume {
                                     cluster: (u32::from(le16(entry, 20) & 0x0fff) << 16)
                                         | u32::from(le16(entry, 26)),
                                     size: le32(entry, 28),
+                                    modified: time::Modified::read(entry),
                                     ..Node::EMPTY
                                 };
                                 node.short_len = short_name(entry, &mut node.short);
@@ -322,6 +325,7 @@ struct Node {
     read_only: bool,
     cluster: u32,
     size: u32,
+    modified: time::Modified,
     name: [u8; 255],
     name_len: usize,
     short: [u8; 12],
@@ -336,6 +340,7 @@ impl Node {
         read_only: false,
         cluster: 0,
         size: 0,
+        modified: time::Modified::UNSET,
         name: [0; 255],
         name_len: 0,
         short: [0; 12],
@@ -366,7 +371,7 @@ impl Node {
             blocks: u64::from(self.size).div_ceil(volume.cluster_bytes)
                 * (volume.cluster_bytes / SECTOR),
             atime: (0, 0),
-            mtime: (0, 0),
+            mtime: (self.modified.seconds(), 0),
             ctime: (0, 0),
         }
     }

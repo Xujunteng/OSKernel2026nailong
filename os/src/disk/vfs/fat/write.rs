@@ -139,6 +139,7 @@ impl Volume {
         entry[11] |= 0x20; // archive
         let high = (le16(&entry, 20) & 0xf000) | (node.cluster >> 16) as u16;
         entry[20..22].copy_from_slice(&high.to_le_bytes());
+        node.modified.write(&mut entry);
         entry[26..28].copy_from_slice(&(node.cluster as u16).to_le_bytes());
         entry[28..32].copy_from_slice(&node.size.to_le_bytes());
         self.write_bytes(disk, node.key, &entry)
@@ -402,9 +403,10 @@ impl Mount {
         disk: &mut impl ReadAt,
         inode: u32,
         size: u64,
+        now: Option<i64>,
     ) -> Result<()> {
         let size = size.try_into().map_err(|_| EFBIG)?;
-        self.modify(disk, inode, size, None)
+        self.modify(disk, inode, size, None, now)
     }
 
     pub(in super::super) fn write(
@@ -413,13 +415,14 @@ impl Mount {
         inode: u32,
         offset: u64,
         data: &[u8],
+        now: Option<i64>,
     ) -> Result<usize> {
         let end = offset.checked_add(data.len() as u64).ok_or(EFBIG)?;
         let size = end
             .max(u64::from(self.node(inode)?.size))
             .try_into()
             .map_err(|_| EFBIG)?;
-        self.modify(disk, inode, size, Some((offset, data)))?;
+        self.modify(disk, inode, size, Some((offset, data)), now)?;
         Ok(data.len())
     }
 
@@ -429,6 +432,7 @@ impl Mount {
         inode: u32,
         size: u32,
         write: Option<(u64, &[u8])>,
+        now: Option<i64>,
     ) -> Result<()> {
         if !self.writable() {
             return Err(EROFS);
@@ -445,6 +449,9 @@ impl Mount {
             self.change_size(disk, volume, &mut node, size)?;
             if let Some((offset, data)) = write {
                 volume.write_range(disk, node, offset, data)?;
+            }
+            if let Some(modified) = now.and_then(super::time::Modified::from_seconds) {
+                node.modified = modified;
             }
             volume.update_entry(disk, node)
         })();

@@ -558,7 +558,7 @@ impl FileState {
             44 => self
                 .fd_metadata(fs, a)
                 .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
-            46 => self.truncate(fs, a, b as i64),
+            46 => self.truncate::<U, R>(fs, a, b as i64),
             48 => self.access_at::<U, R>(fs, a, b, c as u32),
             49 => self.chdir::<U, R>(fs, a),
             56 => self.open::<U, R>(fs, a, b, c, d as u16),
@@ -1264,7 +1264,12 @@ impl FileState {
         Ok(0)
     }
 
-    fn truncate<R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, fd: usize, size: i64) -> Result<usize> {
+    fn truncate<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        size: i64,
+    ) -> Result<usize> {
         let (_, file) = self.open_file(fd)?;
         let Object::Node(inode) = file.object else {
             return Err(EINVAL);
@@ -1272,18 +1277,20 @@ impl FileState {
         if size < 0 || file.flags & 3 == 0 {
             return Err(EINVAL);
         }
-        self.resize_node(fs, inode, size as u64)?;
+        self.resize_node::<U, R>(fs, inode, size as u64)?;
         Ok(0)
     }
 
-    fn resize_node<R: ReadAt>(
+    fn resize_node<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
         inode: u32,
         size: u64,
     ) -> Result<()> {
         if fat::contains(inode) {
-            self.mount.get_mut().resize(fs.storage(), inode, size)
+            self.mount
+                .get_mut()
+                .resize(fs.storage(), inode, size, U::realtime().map(|time| time.0))
         } else if inode < FIRST_INODE {
             Err(EROFS)
         } else {
@@ -1370,7 +1377,7 @@ impl FileState {
             return Err(EINVAL);
         }
         if flags & O_TRUNC != 0 && !rtc::is_memory_device(file.inode) {
-            self.resize_node(fs, file.inode, 0)?;
+            self.resize_node::<U, R>(fs, file.inode, 0)?;
         }
         self.install(
             fd,
@@ -1625,9 +1632,13 @@ impl FileState {
                         position
                     };
                     let count = if fat::contains(inode) {
-                        self.mount
-                            .get_mut()
-                            .write(fs.storage(), inode, position, bytes)?
+                        self.mount.get_mut().write(
+                            fs.storage(),
+                            inode,
+                            position,
+                            bytes,
+                            U::realtime().map(|time| time.0),
+                        )?
                     } else {
                         self.ram.write(inode, position, bytes)?
                     };

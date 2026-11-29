@@ -76,14 +76,24 @@ fn statfs(fd: usize, step: usize) -> [u64; 15] {
     stat
 }
 
-fn verify_file(fd: usize) {
-    let mut data = [0xff; 925];
-    let mut stat = [0u64; 16];
+fn stat(fd: usize) -> [u64; 16] {
+    let mut result = [0; 16];
     check(
-        syscall(80, [fd, stat.as_mut_ptr() as usize, 0, 0, 0]) == 0,
+        syscall(80, [fd, result.as_mut_ptr() as usize, 0, 0, 0]) == 0,
         28,
     );
+    result
+}
+
+fn verify_file(fd: usize) {
+    let mut data = [0xff; 925];
+    let stat = stat(fd);
     check(stat[6] == 903 && stat[8] == 2, 29);
+    // Linux stat mtime is a timespec at byte 88. FAT stores even seconds.
+    check(
+        stat[11] >= 315_532_800 && stat[11] % 2 == 0 && stat[12] == 0,
+        57,
+    );
     check(
         syscall(63, [fd, data.as_mut_ptr() as usize, data.len(), 0, 0]) == 903,
         30,
@@ -138,9 +148,16 @@ fn run() {
     let fd = open(FILE, 0o100 | 0o200 | 2);
     check(fd >= 0, 9);
     let fd = fd as usize;
+    check(stat(fd)[11] == 0, 58);
     check(open(FILE, 0o100 | 0o200 | 2) == -17, 10);
     check(syscall(48, [CWD, FILE.as_ptr() as usize, 2, 0, 0]) == 0, 50);
+    let mut now = [0u64; 2];
+    check(
+        syscall(169, [now.as_mut_ptr() as usize, 0, 0, 0, 0]) == 0,
+        59,
+    );
     check(write(fd, &[b'B'; 1_100]) == 1_100, 11);
+    check(stat(fd)[11] >= now[0].saturating_sub(1), 60);
     check(statfs(fd, 12)[3] + 3 == free[3], 13);
     check(syscall(46, [fd, 513, 0, 0, 0]) == 0, 14);
     check(statfs(fd, 15)[3] + 2 == free[3], 16);
