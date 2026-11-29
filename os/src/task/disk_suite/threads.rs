@@ -33,8 +33,9 @@ fn finish_worker(worker: &TaskControlBlock, leader: &TaskControlBlock) {
     let mut inner = worker.inner_exclusive_access();
     inner.task_status = TaskStatus::Zombie;
     let mut group = leader.inner_exclusive_access();
-    group.cpu_times.add_user(inner.cpu_times.user);
-    group.cpu_times.add_system(inner.cpu_times.system);
+    let (user, system) = &mut group.retired_worker_ticks;
+    *user = user.saturating_add(inner.cpu_times.user);
+    *system = system.saturating_add(inner.cpu_times.system);
 }
 
 /// Called by the current group on successful leader exec or a group exit.

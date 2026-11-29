@@ -15,6 +15,7 @@ use lazy_static::lazy_static;
 pub(crate) mod child_signal;
 pub(crate) mod clock;
 pub(crate) mod futex;
+pub(crate) mod itimer;
 mod process;
 pub(crate) mod rlimit;
 pub(crate) mod robust;
@@ -22,6 +23,7 @@ pub(crate) mod sched;
 mod signal_frame;
 pub(crate) mod signals;
 mod threads;
+pub(crate) mod usage;
 pub(crate) use process::{clone_process, wait4};
 
 static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
@@ -207,6 +209,7 @@ fn run_case(case: &Case) -> Outcome {
             drop(state);
             // This profile owns the queue. Abandon any remaining children from
             // this case here, where none of their kernel stacks are executing.
+            itimer::clear();
             disk::discard_file_waiters();
             super::manager::discard_case_tasks();
             for process in &remaining {
@@ -228,38 +231,6 @@ fn run_case(case: &Case) -> Outcome {
             !(inner.is_zombie() && inner.parent.is_none())
         });
     }
-}
-
-/// Sample the active kernel interval as well as all completed CPU intervals.
-pub(crate) fn times(address: usize) -> isize {
-    let task = current_task().expect("times from a suite task");
-    let mut inner = task.inner_exclusive_access();
-    let now = timer::get_time() as u64;
-    inner.charge_kernel_until(now);
-    let token = inner.get_user_token();
-    drop(inner);
-    let state = RUN.exclusive_access();
-    let leader = state.leader(task.tgid());
-    let mut usage = leader.inner_exclusive_access().cpu_times;
-    // Finished workers' ticks have already been transferred to the leader.
-    for worker in state
-        .tasks()
-        .filter(|p| p.tgid() == task.tgid() && p.getpid() != task.tgid())
-    {
-        let worker = worker.inner_exclusive_access();
-        if !worker.is_zombie() {
-            usage.add_user(worker.cpu_times.user);
-            usage.add_system(worker.cpu_times.system);
-        }
-    }
-    drop(state);
-    crate::linux_times::times(
-        address,
-        usage,
-        now,
-        timer::frequency() as u64,
-        |ptr, bytes| crate::mm::copy_to_user(token, ptr as *mut u8, bytes).ok_or(-14),
-    )
 }
 
 pub(crate) fn parent_pid() -> isize {
@@ -292,6 +263,20 @@ pub(crate) fn expired() -> bool {
 
 pub(crate) fn missing_syscall(id: usize) {
     RUN.exclusive_access().missing.record(id);
+}
+
+/// Keep the supervisor's fault classification for the submitted root process.
+pub(crate) fn fatal_page_fault(signo: usize) -> ! {
+    let tgid = current_task().unwrap().tgid();
+    if RUN
+        .exclusive_access()
+        .child
+        .as_ref()
+        .is_some_and(|root| root.tgid() == tgid)
+    {
+        exit(Outcome::Fault);
+    }
+    exit_group(-(signo as i32))
 }
 
 pub(crate) fn exit_group(code: i32) -> ! {

@@ -133,6 +133,7 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
 
 pub(super) fn finish_child(run: &super::Run, task: &Arc<TaskControlBlock>, code: i32) {
     let mut inner = task.inner_exclusive_access();
+    super::itimer::cancel(task.tgid());
     inner.task_status = TaskStatus::Zombie;
     inner.exit_code = code;
     // wait4 needs the exit status only. Release this child's file-page pins
@@ -142,7 +143,7 @@ pub(super) fn finish_child(run: &super::Run, task: &Arc<TaskControlBlock>, code:
         orphan.inner_exclusive_access().parent = None;
     }
     let parent = inner.parent.as_ref().and_then(|p| p.upgrade());
-    let usage = inner.cpu_times;
+    let usage = inner.cpu_times_with_retired_workers();
     drop(inner);
     if let Some(parent) = parent {
         let parent_pid = parent.tgid();
@@ -212,9 +213,11 @@ pub(crate) fn wait4(args: [usize; 6]) -> isize {
                     .descendants
                     .retain(|p| !Arc::ptr_eq(p, child));
                 let child = inner.children.remove(index);
-                inner
-                    .cpu_times
-                    .reap(child.inner_exclusive_access().cpu_times);
+                inner.cpu_times.reap(
+                    child
+                        .inner_exclusive_access()
+                        .cpu_times_with_retired_workers(),
+                );
                 return pid as isize;
             }
             if options & 1 != 0 {

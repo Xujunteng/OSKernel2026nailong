@@ -36,6 +36,9 @@ pub struct TaskControlBlockInner {
     pub(crate) scheduling: super::disk_suite::sched::Scheduling,
     #[cfg(feature = "disk-suite")]
     pub cpu_times: crate::linux_times::CpuTimes,
+    /// User/system ticks from already-exited workers, owned by the group leader.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) retired_worker_ticks: (u64, u64),
     // Dispatch starts a fresh interval; trap entry/return divide it by privilege.
     #[cfg(feature = "disk-suite")]
     pub cpu_interval_start: u64,
@@ -50,6 +53,14 @@ pub struct TaskControlBlockInner {
 }
 
 impl TaskControlBlockInner {
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn cpu_times_with_retired_workers(&self) -> crate::linux_times::CpuTimes {
+        let mut result = self.cpu_times;
+        result.add_user(self.retired_worker_ticks.0);
+        result.add_system(self.retired_worker_ticks.1);
+        result
+    }
+
     #[cfg(feature = "disk-suite")]
     pub(crate) fn charge_kernel_until(&mut self, now: u64) {
         self.cpu_times
@@ -143,6 +154,8 @@ impl TaskControlBlock {
                     scheduling: Default::default(),
                     #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
+                    #[cfg(feature = "disk-suite")]
+                    retired_worker_ticks: (0, 0),
                     #[cfg(feature = "disk-suite")]
                     cpu_interval_start: 0,
                     #[cfg(feature = "disk-suite")]
@@ -263,6 +276,8 @@ impl TaskControlBlock {
                     scheduling: parent.scheduling.child(),
                     #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
+                    #[cfg(feature = "disk-suite")]
+                    retired_worker_ticks: (0, 0),
                     #[cfg(feature = "disk-suite")]
                     cpu_interval_start: 0,
                     #[cfg(feature = "disk-suite")]

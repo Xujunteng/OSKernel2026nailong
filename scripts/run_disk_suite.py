@@ -140,6 +140,10 @@ def rust_string(value):
     return json.dumps(value, ensure_ascii=False)
 
 
+# A Case deadline is a 64-bit millisecond value on both disk kernels.
+MAX_GUEST_TIMEOUT_MS = (1 << 64) - 1
+
+
 def manifest(cases):
     lines = []
     for sequence, (group, case) in enumerate(cases, 1):
@@ -157,10 +161,10 @@ def manifest(cases):
         arguments = ", ".join(rust_string(value) for value in case.get("launch_argv", case["argv"]))
         workspace = f'Some("{group}")' if case.get("shared_workspace") else "None"
         rv_timeout = case.get("rv_user_timeout_ms", 3000)
-        if type(rv_timeout) is not int or not 0 < rv_timeout <= 300_000:
+        if type(rv_timeout) is not int or not 0 < rv_timeout <= MAX_GUEST_TIMEOUT_MS:
             raise ValueError("invalid RV user timeout in manifest")
         guest_timeout = case.get("user_timeout_ms", rv_timeout)
-        if type(guest_timeout) is not int or not 0 < guest_timeout <= (1 << 64) - 1:
+        if type(guest_timeout) is not int or not 0 < guest_timeout <= MAX_GUEST_TIMEOUT_MS:
             raise ValueError("invalid user timeout in manifest")
         lines.append(f'Case {{ sequence: {sequence}, group: "{group}",'
                      f' path: "{case["path"]}", cwd: "{case["cwd"]}",'
@@ -541,14 +545,14 @@ def main():
         parser.error("--timeout must be positive and finite")
     if args.case_timeout is not None and not 0 < args.case_timeout < float("inf"):
         parser.error("--case-timeout must be positive and finite")
-    if not 0 < args.rv_user_timeout_ms <= 300_000:
-        parser.error("--rv-user-timeout-ms must be between 1 and 300000")
+    if not 0 < args.rv_user_timeout_ms <= MAX_GUEST_TIMEOUT_MS:
+        parser.error("--rv-user-timeout-ms must be a positive 64-bit millisecond count")
     if args.la_user_timeout_ms is None:
         # Preserve the budget previously available to LA workloads.
         seconds = min(args.timeout, args.case_timeout or args.timeout)
-        args.la_user_timeout_ms = ((1 << 64) - 1 if seconds >= (1 << 64) // 1000
+        args.la_user_timeout_ms = (MAX_GUEST_TIMEOUT_MS if seconds >= (1 << 64) // 1000
                                    else math.ceil(seconds * 1000))
-    if not 0 < args.la_user_timeout_ms <= (1 << 64) - 1:
+    if not 0 < args.la_user_timeout_ms <= MAX_GUEST_TIMEOUT_MS:
         parser.error("--la-user-timeout-ms must be a positive 64-bit millisecond count")
     if args.judge:
         try:

@@ -2,8 +2,11 @@
 """Build and boot static disk-suite userspace fixtures."""
 import hashlib
 import subprocess
+from pathlib import Path
 
 from run_disk_suite import LA_RNG_ARGS, ROOT, run
+from source_identity import source_identity
+from test_inventory import json_write
 
 ARCH = {
     "rv": ("riscv64gc-unknown-none-elf", 4096),
@@ -44,3 +47,24 @@ def run_probe(arch, elf, media, output, *, writable_fixture=False, la_entropy=Fa
     passed = (boot["completed"] and boot["qemu_exit_code"] == 0 and case.get("elf_verified")
               and case["status"] == "exit_ok")
     return {"boot": boot, "case": case, "passed": bool(passed)}
+
+
+def verify_probes(arch, probes, out):
+    """Build one fixture disk, then boot each probe and require its success marker."""
+    disk = out / "root"
+    disk.mkdir(parents=True, exist_ok=False)
+    for name, _ in probes:
+        build_probe(arch, name + ".rs", disk / name)
+    image = root_image(out, disk)
+    media = {"path": str(image), "sha256": digest(image)}
+    results = {}
+    for name, marker in probes:
+        result = run_probe(arch, disk / name, media, out / name)
+        raw = result["case"].get("raw_output")
+        result["passed"] = bool(result["passed"] and raw and marker in Path(raw).read_bytes().splitlines())
+        results[name] = result
+        print(name, "PASS" if result["passed"] else "FAIL")
+    passed = all(result["passed"] for result in results.values())
+    json_write(out / "result.json", {"source": source_identity(ROOT), "image": media,
+                                     "probes": results, "passed": passed})
+    return passed

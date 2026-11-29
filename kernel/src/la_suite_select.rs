@@ -2,9 +2,7 @@
 //! Linux pselect6 and ppoll for the LA single-hart disk kernel. Keep the original
 //! requests and deadline while the caller sleeps between readiness snapshots.
 use super::{State, Task, User, UserMemory, constant_clock};
-use crate::vfs::{FileState, MAX_FDS};
-
-const BYTES: usize = MAX_FDS.div_ceil(64) * 8;
+use crate::vfs::{FileState, select::Select};
 
 #[derive(Clone, Copy)]
 pub(super) struct Wait {
@@ -17,85 +15,24 @@ pub(super) struct Wait {
 
 #[derive(Clone, Copy)]
 enum Interest {
-    Select {
-        requested: [[u8; BYTES]; 3],
-        nfds: usize,
-        addresses: [usize; 3],
-    },
-    Poll {
-        fds: usize,
-        nfds: usize,
-    },
+    Select(Select),
+    Poll { fds: usize, nfds: usize },
 }
 
 impl Interest {
-    fn select(n: usize, addresses: [usize; 3]) -> Result<Self, isize> {
-        let nfds = usize::try_from(n as i32)
-            .map_err(|_| -22isize)?
-            .min(MAX_FDS);
-        let mut requested = [[0; BYTES]; 3];
-        let bytes = nfds.div_ceil(64) * 8;
-        for (set, addr) in requested.iter_mut().zip(addresses) {
-            if bytes != 0 && addr != 0 {
-                if !UserMemory::check(addr, bytes, true) {
-                    return Err(-14);
-                }
-                UserMemory::load(addr, &mut set[..bytes])?;
-            }
-        }
-        Ok(Self::Select {
-            requested,
-            nfds,
-            addresses,
-        })
-    }
-
     fn has_fds(&self) -> bool {
         match self {
-            Self::Select { requested, .. } => requested.iter().flatten().any(|&byte| byte != 0),
+            Self::Select(request) => request.has_fds(),
             Self::Poll { nfds, .. } => *nfds != 0,
         }
     }
 
     fn ready(&self, files: &FileState, expired: bool) -> Result<Option<usize>, isize> {
-        let (requested, nfds, addresses) = match self {
-            Self::Select {
-                requested,
-                nfds,
-                addresses,
-            } => (requested, *nfds, addresses),
-            Self::Poll { fds, nfds } => {
-                return files
-                    .poll_ready::<UserMemory>(*fds, *nfds, expired)
-                    .map(|(count, _)| count);
-            }
-        };
-        let mut result = [[0; BYTES]; 3];
-        let mut count = 0;
-        for fd in 0..nfds {
-            let index = fd / 8;
-            let bit = 1 << (fd % 8);
-            if !requested.iter().any(|set| set[index] & bit != 0) {
-                continue;
-            }
-            let events = files.select_events(fd)?;
-            for ((out, requested), ready) in result.iter_mut().zip(requested.iter()).zip(events) {
-                if ready && requested[index] & bit != 0 {
-                    out[index] |= bit;
-                    count += 1;
-                }
-            }
+        match self {
+            Self::Select(request) => request.ready::<UserMemory>(files, expired),
+            Self::Poll { fds, nfds } => files.poll_ready::<UserMemory>(*fds, *nfds, expired),
         }
-        if count == 0 && !expired {
-            return Ok(None);
-        }
-        let bytes = nfds.div_ceil(64) * 8;
-        for (set, addr) in result.iter().zip(*addresses) {
-            if bytes != 0 && addr != 0 {
-                UserMemory::store(addr, &set[..bytes])?;
-            }
-        }
-        Ok(Some(count))
+        .map(|(count, _)| count)
     }
 }
 impl Wait {
@@ -108,15 +45,12 @@ impl Wait {
     ) -> Result<Self, isize> {
         let (interest, timeout, mask, mask_size) = if id == 72 {
             let [nfds, r, w, e, timeout, sigarg] = args;
-            let mut arg = [0; 16];
-            if sigarg != 0 {
-                UserMemory::load(sigarg, &mut arg)?;
-            }
+            let (mask, size) = Select::signal_arg::<UserMemory>(sigarg)?;
             (
-                Interest::select(nfds, [r, w, e])?,
+                Interest::Select(Select::load::<UserMemory>(nfds, [r, w, e])?),
                 timeout,
-                usize::from_le_bytes(arg[..8].try_into().unwrap()),
-                usize::from_le_bytes(arg[8..].try_into().unwrap()),
+                mask,
+                size,
             )
         } else {
             let [fds, nfds, timeout, mask, size, _] = args;

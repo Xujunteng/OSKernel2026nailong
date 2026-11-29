@@ -15,8 +15,23 @@ pub fn console_getchar() -> usize {
     sbi_rt::legacy::console_getchar()
 }
 
+#[cfg(feature = "disk-suite")]
+use core::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "disk-suite")]
+static PROGRAMMED: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Arming an interval timer in a syscall must not postpone the active time slice.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn set_timer_earlier(deadline: usize) {
+    if deadline < PROGRAMMED.load(Ordering::Relaxed) {
+        set_timer(deadline);
+    }
+}
+
 /// use sbi call to set timer
 pub fn set_timer(timer: usize) {
+    #[cfg(feature = "disk-suite")]
+    PROGRAMMED.store(timer, Ordering::Relaxed);
     sbi_rt::set_timer(timer as _);
 }
 

@@ -98,6 +98,28 @@ impl TaskAddressSpace {
     }
 
     #[cfg(feature = "disk-suite")]
+    pub(crate) fn page_fault_signal(&self, address: usize, access: u8) -> (usize, i32) {
+        if address < super::USER_END {
+            let memory = self.live().exclusive_access();
+            if let Some(signal) = memory
+                .guest_vm
+                .as_ref()
+                .and_then(|vm| vm.page_fault_signal(address, access))
+            {
+                return signal;
+            }
+            // The ELF, its stack, and the signal trampoline are outside the mmap arena.
+            if memory
+                .translate(VirtAddr::from(address).floor())
+                .is_some_and(|p| p.flags().contains(PTEFlags::U))
+            {
+                return (11, 2); // SIGSEGV, SEGV_ACCERR
+            }
+        }
+        (11, 1) // SIGSEGV, SEGV_MAPERR
+    }
+
+    #[cfg(feature = "disk-suite")]
     pub(crate) fn can_clone_eagerly(&self) -> bool {
         self.live().exclusive_access().can_clone_eagerly()
     }

@@ -2,7 +2,7 @@
 //! Single-hart adapter for Linux file syscalls in the RV disk profile.
 use super::{
     BlockDevice, DISK, ext4,
-    vfs::{FilePage, FilePages, FileState, User},
+    vfs::{FilePage, FilePages, FileState, User, select::Select},
 };
 use crate::mm::{self, UserAccess, UserStringError};
 use crate::sync::UPSafeCell;
@@ -11,6 +11,7 @@ use crate::task::{WaitQueue, current_user_token};
 use crate::timer;
 use lazy_static::lazy_static;
 
+const PSELECT6: usize = 72;
 const PPOLL: usize = 73;
 const EINTR: isize = -4;
 const EPIPE: isize = -32;
@@ -100,14 +101,25 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     {
         return Some(value);
     }
+    if matches!(id, PSELECT6 | PPOLL) {
+        return Some(wait_fds(id, args).unwrap_or_else(|error| error));
+    }
     FileState::handles(id).then(|| file_transfer(id, args).unwrap_or_else(|error| error))
 }
 
-fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
-    if id != PPOLL {
-        return transfer_until(id, args, None);
-    }
-    let [_, _, timeout, sigmask, sigsetsize, _] = args;
+fn wait_fds(id: usize, args: [usize; 6]) -> Result<isize, isize> {
+    let [nfds, r, w, e, time, sigarg] = args;
+    let (select, timeout, sigmask, sigsetsize) = if id == PSELECT6 {
+        let (mask, size) = Select::signal_arg::<UserMemory>(sigarg)?;
+        (
+            Some(Select::load::<UserMemory>(nfds, [r, w, e])?),
+            time,
+            mask,
+            size,
+        )
+    } else {
+        (None, args[2], args[3], args[4])
+    };
     let duration = FileState::poll_timeout::<UserMemory>(timeout)?;
     let start = timer::get_time();
     let frequency = timer::frequency() as u128;
@@ -116,7 +128,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         (start as u128 + ticks).min(usize::MAX as u128) as usize
     });
     let old_mask = signals::begin_poll_mask(sigmask, sigsetsize)?;
-    let result = transfer_until(id, args, deadline);
+    let result = poll_until(select.as_ref(), args, deadline);
     signals::end_poll_mask(old_mask, result == Err(EINTR));
 
     if let Some(limit) = duration {
@@ -127,33 +139,51 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         let mut remaining = [0; 16];
         remaining[..8].copy_from_slice(&((nanos / 1_000_000_000) as i64).to_le_bytes());
         remaining[8..].copy_from_slice(&((nanos % 1_000_000_000) as i64).to_le_bytes());
-        // Raw Linux ppoll updates a writable timeout, including on EINTR. If
+        // Raw Linux pselect6/ppoll updates a writable timeout, including on EINTR. If
         // the input was read-only, preserve the result of the poll itself.
         let _ = UserMemory::store(timeout, &remaining);
     }
     result
 }
 
-fn transfer_until(id: usize, args: [usize; 6], deadline: Option<usize>) -> Result<isize, isize> {
+fn poll_until(
+    select: Option<&Select>,
+    args: [usize; 6],
+    deadline: Option<usize>,
+) -> Result<isize, isize> {
     loop {
-        let (result, before, after, sockets) = with_files(|files, fs| {
-            let before = files.pipe_generation();
-            let (result, sockets) = if id == PPOLL {
-                let expired = deadline.is_some_and(|end| timer::get_time() >= end);
-                let interrupted = signals::current_has_deliverable();
-                let (ready, sockets) =
-                    files.poll_ready::<UserMemory>(args[0], args[1], expired || interrupted)?;
-                if ready == Some(0) && interrupted {
-                    return Err(EINTR);
-                }
-                (ready.map(|count| count as isize), sockets)
+        let expired = deadline.is_some_and(|end| timer::get_time() >= end);
+        let interrupted = signals::current_has_deliverable();
+        let (ready, sockets, generation) = with_process_files(|files| {
+            let (ready, sockets) = if let Some(select) = select {
+                // Keep the supplied fd sets untouched on EINTR.
+                select.ready::<UserMemory>(files, expired && !interrupted)?
             } else {
-                (
-                    files.syscall_may_block::<UserMemory, _>(fs, id, args),
-                    false,
-                )
+                files.poll_ready::<UserMemory>(args[0], args[1], expired || interrupted)?
             };
-            Ok((result, before, files.pipe_generation(), sockets))
+            Ok((ready, sockets, files.pipe_generation()))
+        })?;
+        if ready.unwrap_or(0) == 0 && interrupted {
+            return Err(EINTR);
+        }
+        if let Some(count) = ready {
+            return Ok(count as isize);
+        }
+        let wake_at = if sockets {
+            Some(network_deadline(deadline))
+        } else {
+            deadline
+        };
+        park_file_waiter(generation, wake_at);
+    }
+}
+
+fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
+    loop {
+        let (result, before, after) = with_files(|files, fs| {
+            let before = files.pipe_generation();
+            let result = files.syscall_may_block::<UserMemory, _>(fs, id, args);
+            Ok((result, before, files.pipe_generation()))
         })?;
         notify_pipe_change(before, after);
         if let Some(value) = result {
@@ -162,23 +192,22 @@ fn transfer_until(id: usize, args: [usize; 6], deadline: Option<usize>) -> Resul
             }
             return Ok(value);
         }
-        if id != PPOLL && signals::current_has_deliverable() {
+        if signals::current_has_deliverable() {
             // trap return decides between restarting this transfer and EINTR
             // according to the action of the signal actually delivered.
             return Err(signals::ERESTARTSYS);
         }
-        let wake_at = if sockets {
-            Some(network_deadline(deadline))
-        } else {
-            deadline
-        };
-        // All VFS and disk borrows ended above. A checks and enqueues on the
-        // same hart with interrupts masked, then we rescan after waking.
-        PIPE_WAITERS.park_if_until(wake_at, || {
-            FILES.exclusive_access().pipe_generation() == after
-                && !signals::current_has_deliverable()
-        });
+        park_file_waiter(after, None);
     }
+}
+
+fn park_file_waiter(generation: u64, deadline: Option<usize>) {
+    // All VFS and disk borrows ended above. Check and enqueue on the same
+    // hart with interrupts masked, then rescan the process table after waking.
+    PIPE_WAITERS.park_if_until(deadline, || {
+        FILES.exclusive_access().pipe_generation() == generation
+            && !signals::current_has_deliverable()
+    });
 }
 
 fn network_deadline(deadline: Option<usize>) -> usize {

@@ -266,6 +266,23 @@ impl UserPages {
 }
 
 impl GuestVm {
+    /// Distinguish a protection violation from an access beyond a mapped file's EOF.
+    pub(super) fn page_fault_signal(&self, addr: usize, access: u8) -> Option<(usize, i32)> {
+        let prot = self.layout.page_prot(addr)?;
+        let page = addr & !(PAGE - 1);
+        if prot & access != 0
+            && self
+                .pages
+                .0
+                .iter()
+                .any(|p| p.addr == page && matches!(p.backing, Backing::PastEof))
+        {
+            Some((7, 2)) // SIGBUS, BUS_ADRERR
+        } else {
+            Some((11, 2)) // SIGSEGV, SEGV_ACCERR
+        }
+    }
+
     pub(super) fn above_stack(top: usize) -> Result<Self, &'static str> {
         // All ELF segments lie below the already rounded stack top. Keep one
         // more guard page before starting the dynamic arena.
