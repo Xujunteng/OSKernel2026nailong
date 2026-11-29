@@ -403,6 +403,9 @@ impl MemorySet {
             }
         );
         let initial_stack = image.initial_stack(argv0, args, RV_DISK_STACK_SIZE, PAGE_SIZE)?;
+        #[cfg(feature = "disk-suite")]
+        let initial_stack =
+            initial_stack.with_random(image.stack_bottom, crate::device_tree::exec_random())?;
         let memory = Self::map_linux_image(data, &image, &initial_stack, RV_DISK_STACK_SIZE)?;
         for (index, arg) in core::iter::once(argv0)
             .chain(args.iter().copied())
@@ -427,6 +430,9 @@ impl MemorySet {
         let image = super::linux_elf::parse(data).map_err(|_| -8isize)?;
         let stack = image
             .initial_exec_stack(path, argv, envp, stack_limit, PAGE_SIZE)
+            .and_then(|stack| {
+                stack.with_random(image.stack_bottom, crate::device_tree::exec_random())
+            })
             .map_err(|_| -7isize)?;
         // The suite runs on a single hart. Preflight space for coexisting old
         // and new images before the infallible Sv39 frame allocation path.

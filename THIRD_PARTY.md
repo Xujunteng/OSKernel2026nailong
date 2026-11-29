@@ -84,3 +84,5 @@ B 的盘内 stat 复用 C 在 #24 提交的 /dev/null 字符设备、设备号�
 2026-11-29，B 扩展既有 RV 资源限制模块，支持进程级 RLIMIT_NOFILE、fork 继承及线程共享。ABI 对照 [Linux v6.12 kernel/sys.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c) 和 [asm-generic/resource.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/resource.h)，未复制实现。新增独立用户态探针及运行脚本采用 GPL-3.0-only，无新增第三方依赖；比赛原盘与判分器不变。范围和 C 的分配接口见 [B 资源限制交接](docs/b-rlimit-nofile.md)。
 
 2026-11-29，B 在 RV 磁盘内核实现每线程的 robust futex 链表登记、查询和普通互斥锁的退出清理。内核和独立探针使用本项目的用户页检查、线程和 futex 等待队列，采用 GPL-3.0-only。ABI 参照 [Linux v6.12 系统调用](https://github.com/torvalds/linux/blob/v6.12/kernel/futex/syscalls.c) 和 [退出时的锁处理](https://github.com/torvalds/linux/blob/v6.12/kernel/futex/core.c)，未引入外部实现或依赖。
+
+2026-11-29，B 为 RV disk-suite 的首次装载和 exec 增加 Linux `AT_RANDOM`。本机 QEMU virt 通过设备树 `/chosen/rng-seed` 注入启动种子。内核复用项目内的 SHA-256，使用 HMAC-SHA-256 对每次装载的独立计数生成 16 字节。RV uname 分别报告目标 Linux ABI 版本和 Nailong 项目版本。内核改动及用户态回归探针采用 GPL-3.0-only，无新增依赖或外部实现代码。[Linux ELF 初始栈](https://github.com/torvalds/linux/blob/v6.12/fs/binfmt_elf.c) · [QEMU 8.2.2 的启动种子](https://github.com/qemu/qemu/blob/v8.2.2/hw/riscv/virt.c#L955-L981) · [HMAC 规范](https://www.rfc-editor.org/rfc/rfc2104)

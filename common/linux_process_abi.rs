@@ -6,9 +6,13 @@ const UTS_FIELD_LEN: usize = 65;
 /// Encode Linux new_utsname as six separately NUL-terminated byte arrays.
 pub fn utsname(machine: &[u8]) -> [u8; 6 * UTS_FIELD_LEN] {
     let mut result = [0; 6 * UTS_FIELD_LEN];
-    let fields: [&[u8]; 6] = [
-        b"Linux", b"nailong", b"0.1.0", b"Nailong", machine, b"(none)",
-    ];
+    // RISC-V Linux userspace starts at the 4.15 ABI. Keep the project's
+    // version in the version field, separate from the compatibility release.
+    let (release, version): (&[u8], &[u8]) = match machine {
+        b"riscv64" => (b"4.15.0-nailong", b"Nailong 0.1.0"),
+        _ => (b"0.1.0", b"Nailong"),
+    };
+    let fields: [&[u8]; 6] = [b"Linux", b"nailong", release, version, machine, b"(none)"];
     for (out, value) in result
         .as_chunks_mut::<UTS_FIELD_LEN>()
         .0
@@ -50,11 +54,13 @@ mod tests {
 
     #[test]
     fn uname_encodes_each_abi_field_including_padding() {
-        for machine in [b"riscv64".as_slice(), b"loongarch64".as_slice()] {
+        let profiles: [(&[u8], &[u8], &[u8]); 2] = [
+            (b"riscv64", b"4.15.0-nailong", b"Nailong 0.1.0"),
+            (b"loongarch64", b"0.1.0", b"Nailong"),
+        ];
+        for (machine, release, version) in profiles {
             let data = utsname(machine);
-            let expected: [&[u8]; 6] = [
-                b"Linux", b"nailong", b"0.1.0", b"Nailong", machine, b"(none)",
-            ];
+            let expected: [&[u8]; 6] = [b"Linux", b"nailong", release, version, machine, b"(none)"];
             assert_eq!(data.len(), 390);
             for (field, value) in data.as_chunks::<65>().0.iter().zip(expected) {
                 assert_eq!(&field[..value.len()], value);

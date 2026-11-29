@@ -70,10 +70,14 @@ pub(crate) struct Image {
     pub(crate) self_contained_pie: bool,
 }
 
+const STACK_WORDS: usize = 64;
+// AT_RANDOM adds one auxv pair and two words of random data after AT_NULL.
+const RANDOM_WORDS: usize = 4;
+
 pub(crate) struct InitialStack {
     pub(crate) sp: usize,
     pub(crate) arg_address: usize,
-    pub(crate) words: [usize; 64],
+    pub(crate) words: [usize; STACK_WORDS + RANDOM_WORDS],
     pub(crate) count: usize,
 }
 
@@ -138,7 +142,7 @@ impl Image {
         let argc = argv.clone().count();
         let slots = argc + envp.len() + 3;
         let aux_words = 20 + if self.phdr != 0 { 6 } else { 0 };
-        if slots + aux_words > 64 {
+        if slots + aux_words > STACK_WORDS {
             return Err("too many initial stack entries");
         }
         let length = argv
@@ -156,7 +160,7 @@ impl Image {
         let mut stack = InitialStack {
             sp: 0,
             arg_address,
-            words: [0; 64],
+            words: [0; STACK_WORDS + RANDOM_WORDS],
             count: slots,
         };
         stack.words[0] = argc;
@@ -217,6 +221,31 @@ fn exec_argv<'a>(argv: &'a [&'a [u8]]) -> &'a [&'a [u8]] {
 }
 
 impl InitialStack {
+    /// Insert AT_RANDOM before AT_NULL, keeping argv, envp and all strings at
+    /// their original addresses. The kernel writes the payload with the words.
+    #[allow(dead_code)] // Shared boot and LA profiles use the plain stack.
+    pub(crate) fn with_random(
+        mut self,
+        bottom: usize,
+        random: Option<[u8; 16]>,
+    ) -> Result<Self, &'static str> {
+        if let Some(bytes) = random {
+            self.sp = self
+                .sp
+                .checked_sub(RANDOM_WORDS * 8)
+                .filter(|sp| *sp >= bottom)
+                .ok_or("first-case stack overflow")?;
+            let payload = self.count + 2;
+            let address = self.sp + payload * 8;
+            self.words[self.count - 2..payload].copy_from_slice(&[25, address, 0, 0]);
+            for (i, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+                self.words[payload + i] = usize::from_le_bytes(*chunk);
+            }
+            self.count += RANDOM_WORDS;
+        }
+        Ok(self)
+    }
+
     #[allow(dead_code)] // Boot-only profiles use their existing string copier.
     pub(crate) fn write_exec_strings<E>(
         &self,
@@ -850,6 +879,37 @@ pub(crate) mod tests {
                 .initial_exec_stack("echo", &[b"".as_slice(); 36], &[], 8192, 4096)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn at_random_preserves_full_exec_arguments_and_respects_the_stack_limit() {
+        let image = parse(&fixture()).unwrap();
+        let args = [b"x".as_slice(); 35];
+        let layout = || {
+            image
+                .initial_exec_stack("x", &args, &[], 8192, 4096)
+                .unwrap()
+        };
+        let plain = layout().with_random(image.stack_bottom, None).unwrap();
+        assert_eq!(plain.count, STACK_WORDS);
+        let bytes = *b"0123456789abcdef";
+        let stack = layout()
+            .with_random(image.stack_bottom, Some(bytes))
+            .unwrap();
+        assert_eq!(stack.sp % 16, 0);
+        assert_eq!(
+            &stack.words[..plain.count - 2],
+            &plain.words[..plain.count - 2]
+        );
+        let payload = stack.count - 2;
+        assert_eq!(
+            &stack.words[plain.count - 2..payload],
+            &[25, stack.sp + payload * 8, 0, 0]
+        );
+        assert_eq!(stack.words[payload].to_le_bytes(), bytes[..8]);
+        assert_eq!(stack.words[payload + 1].to_le_bytes(), bytes[8..]);
+        assert!(stack.sp + stack.count * 8 <= stack.arg_address);
+        assert!(layout().with_random(stack.sp + 1, Some(bytes)).is_err());
     }
 
     #[test]
