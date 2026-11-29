@@ -13,6 +13,7 @@ use lazy_static::lazy_static;
 
 const PPOLL: usize = 73;
 const EINTR: isize = -4;
+const EINVAL: isize = -22;
 const EPIPE: isize = -32;
 
 static mut FILE_PAGES: FilePages = FilePages::new();
@@ -107,7 +108,11 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     if id != PPOLL {
         return transfer_until(id, args, None);
     }
-    let [_, _, timeout, sigmask, sigsetsize, _] = args;
+    let [fds, nfds, timeout, sigmask, sigsetsize, _] = args;
+    let nfds = nfds as u32 as usize;
+    if nfds > UserMemory::nofile_limit() {
+        return Err(EINVAL);
+    }
     let duration = FileState::poll_timeout::<UserMemory>(timeout)?;
     let start = timer::get_time();
     let frequency = timer::frequency() as u128;
@@ -116,7 +121,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         (start as u128 + ticks).min(usize::MAX as u128) as usize
     });
     let old_mask = signals::begin_poll_mask(sigmask, sigsetsize)?;
-    let result = transfer_until(id, args, deadline);
+    let result = transfer_until(id, [fds, nfds, timeout, sigmask, sigsetsize, 0], deadline);
     signals::end_poll_mask(old_mask, result == Err(EINTR));
 
     if let Some(limit) = duration {

@@ -49,6 +49,7 @@ const EEXIST: isize = -17;
 const ENOTDIR: isize = -20;
 const EISDIR: isize = -21;
 const EINVAL: isize = -22;
+const ENFILE: isize = -23;
 const EMFILE: isize = -24;
 const ESPIPE: isize = -29;
 const EROFS: isize = -30;
@@ -649,6 +650,14 @@ impl FileState {
             .ok_or(EMFILE)
     }
 
+    fn next_open_fd<U: User>(&self) -> Result<usize> {
+        let fd = self.next_fd::<U>(0)?;
+        if self.files.iter().all(Option::is_some) {
+            return Err(ENFILE);
+        }
+        Ok(fd)
+    }
+
     fn install(&mut self, fd: usize, object: Object, flags: usize) {
         let slot = self
             .files
@@ -728,9 +737,9 @@ impl FileState {
             .count()
             != 2
         {
-            return Err(-23); // ENFILE
+            return Err(ENFILE);
         }
-        let index = self.pipes.free().ok_or(-23isize)?;
+        let index = self.pipes.free().ok_or(ENFILE)?;
         let mut result = [0; 8];
         result[..4].copy_from_slice(&(first as i32).to_le_bytes());
         result[4..].copy_from_slice(&(second as i32).to_le_bytes());
@@ -1324,10 +1333,7 @@ impl FileState {
         let base = self.base(fs, dirfd, path)?;
         let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
         let follow = flags & O_NOFOLLOW == 0 && !exclusive;
-        let fd = self.next_fd::<U>(0)?;
-        if self.files.iter().all(Option::is_some) {
-            return Err(-23); // ENFILE
-        }
+        let fd = self.next_open_fd::<U>()?;
         let result = self.resolve(fs, base, path, follow);
         let file = match result {
             Ok(_) if exclusive => return Err(EEXIST),

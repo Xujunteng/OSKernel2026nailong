@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux IPv4 socket ABI. Descriptors use the normal VFS open-file table.
 use super::{
-    EBADF, EFAULT, EINVAL, EMFILE, FileState, O_CLOEXEC, O_NONBLOCK, Object, Result, User,
-    read_iovec,
+    EBADF, EFAULT, EINVAL, FileState, O_CLOEXEC, O_NONBLOCK, Object, Result, User, read_iovec,
 };
 use crate::ipv4::{Endpoint, SocketId, tcp, udp};
 use alloc::vec::Vec;
@@ -303,13 +302,6 @@ impl Output {
 }
 
 impl FileState {
-    fn socket_fd<U: User>(&self) -> Result<usize> {
-        if self.files.iter().all(Option::is_some) {
-            return Err(EMFILE);
-        }
-        self.next_fd::<U>(0)
-    }
-
     fn new_socket<U: User>(
         &mut self,
         family: usize,
@@ -327,7 +319,7 @@ impl FileState {
             (SOCK_STREAM, 0 | 6) => Kind::Stream,
             _ => return Err(-93),
         };
-        let number = self.socket_fd::<U>()?;
+        let number = self.next_open_fd::<U>()?;
         let socket = SocketFile {
             id: match kind {
                 Kind::Datagram => udp::open()?,
@@ -361,7 +353,7 @@ impl FileState {
         } else {
             None
         };
-        let number = self.socket_fd::<U>()?;
+        let number = self.next_open_fd::<U>()?;
         let accepted = tcp::accept(socket.id);
         let (child, peer) = match accepted {
             Ok(pair) => pair,

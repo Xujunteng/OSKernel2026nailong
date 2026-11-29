@@ -705,6 +705,7 @@ pub(super) fn run(
         let interval = Some(deadline.saturating_sub(now).max(1) as usize);
         let active = tasks.active;
         let limits = tasks.current_limits();
+        UserMemory::set_nofile_limit(limits.nofile.soft);
         let stack_limit = limits.stack.soft;
         if let Err(sig) = tasks.deliver_active() {
             if tasks.slots[tasks.slots[active].group].id.pid == root.pid {

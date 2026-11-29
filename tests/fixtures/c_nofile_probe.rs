@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Exercise the RV fd allocation syscalls against the live process limit.
+//! Exercise fd allocation and polling against the live process limit.
 #![no_std]
 #![no_main]
 
@@ -12,10 +12,14 @@ const CLOEXEC: usize = 0o2000000;
 
 fn sys(id: usize, [a, b, c, d]: [usize; 4]) -> isize {
     let result;
-    // SAFETY: the fixture passes Linux RV64 syscall arguments in the ABI registers.
+    // SAFETY: pass the Linux syscall arguments in each architecture's ABI registers.
     unsafe {
+        #[cfg(target_arch = "riscv64")]
         asm!("ecall", in("a7") id, inlateout("a0") a => result, in("a1") b,
-             in("a2") c, in("a3") d, options(nostack));
+             in("a2") c, in("a3") d, in("a4") 0usize, in("a5") 0usize, options(nostack));
+        #[cfg(target_arch = "loongarch64")]
+        asm!("syscall 0", in("$a7") id, inlateout("$a0") a => result, in("$a1") b,
+             in("$a2") c, in("$a3") d, in("$a4") 0usize, in("$a5") 0usize, options(nostack));
     }
     result
 }
@@ -49,6 +53,56 @@ fn close(fd: usize, step: usize) {
     expect(sys(57, [fd, 0, 0, 0]) == 0, step);
 }
 
+#[cfg(target_arch = "riscv64")]
+fn check_system_file_limit() {
+    const ENFILE: isize = -23;
+    let mut ready = [0i32; 2];
+    let mut release = [0i32; 2];
+    expect(sys(59, [ready.as_mut_ptr() as usize, 0, 0, 0]) == 0, 60);
+    expect(sys(59, [release.as_mut_ptr() as usize, 0, 0, 0]) == 0, 61);
+    let child = sys(220, [17, 0, 0, 0]);
+    expect(child >= 0, 62);
+    let mut byte = 1u8;
+    let buffer = &mut byte as *mut u8 as usize;
+    if child == 0 {
+        close(ready[0] as usize, 63);
+        close(release[1] as usize, 64);
+        close(70, 65);
+        loop {
+            let fd = open_zero();
+            if fd < 0 {
+                expect(fd == ENFILE, 66);
+                break;
+            }
+        }
+        expect(sys(64, [ready[1] as usize, buffer, 1, 0]) == 1, 67);
+        expect(sys(63, [release[0] as usize, buffer, 1, 0]) == 1, 68);
+        finish(0);
+    }
+    close(ready[1] as usize, 69);
+    close(release[0] as usize, 70);
+    expect(sys(63, [ready[0] as usize, buffer, 1, 0]) == 1, 71);
+    expect(open_zero() == ENFILE, 72);
+    expect(sys(198, [2, 2, 0, 0]) == ENFILE, 73);
+    expect(sys(202, [4, 0, 0, 0]) == ENFILE, 74);
+    expect(sys(242, [4, 0, 0, CLOEXEC]) == ENFILE, 75);
+    let dup = sys(23, [3, 0, 0, 0]);
+    expect(dup >= 0, 76);
+    close(dup as usize, 77);
+    expect(sys(64, [release[1] as usize, buffer, 1, 0]) == 1, 78);
+    let mut status = -1i32;
+    expect(
+        sys(
+            260,
+            [child as usize, &mut status as *mut i32 as usize, 0, 0],
+        ) == child
+            && status == 0,
+        79,
+    );
+    close(ready[0] as usize, 80);
+    close(release[1] as usize, 81);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     expect(open_zero() == 3, 1);
@@ -60,6 +114,9 @@ extern "C" fn _start() -> ! {
     expect(sys(200, [4, address, endpoint.len(), 0]) == 0, 5);
     expect(sys(201, [4, 2, 0, 0]) == 0, 6);
     expect(sys(203, [5, address, endpoint.len(), 0]) == 0, 7);
+
+    #[cfg(target_arch = "riscv64")]
+    check_system_file_limit();
 
     set_limit(42, 8);
     for fd in 6..42 {
@@ -120,6 +177,14 @@ extern "C" fn _start() -> ! {
     expect(sys(202, [4, 0, 0, 0]) == 40, 51);
     close(40, 52);
     expect(open_zero() == 40, 53);
+    set_limit(3, 58);
+    // Linux pollfd packs a negative i32 fd and two zero 16-bit event fields.
+    let mut pollfds = [u64::from(u32::MAX); 4];
+    let fds = pollfds.as_mut_ptr() as usize;
+    let timeout = [0i64; 2];
+    let timeout = timeout.as_ptr() as usize;
+    expect(sys(73, [fds, 4, timeout, 0]) == EINVAL, 59);
+    expect(sys(73, [fds, 3, timeout, 0]) == 0, 82);
     set_limit(0, 54);
     expect(sys(23, [3, 0, 0, 0]) == EMFILE, 55);
     expect(sys(25, [3, 0, 0, 0]) == EINVAL, 56);

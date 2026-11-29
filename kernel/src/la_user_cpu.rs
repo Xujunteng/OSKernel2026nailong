@@ -453,6 +453,18 @@ fn la_user_dispatch(
 #[cfg(feature = "la-suite")]
 pub(crate) struct UserMemory;
 
+// On the boot hart, suite_process supplies the calling thread group's limit
+// before dispatching syscalls through the shared VFS and socket adapters.
+#[cfg(feature = "la-suite")]
+static ACTIVE_NOFILE_LIMIT: AtomicUsize = AtomicUsize::new(crate::vfs::MAX_FDS);
+
+#[cfg(feature = "la-suite")]
+impl UserMemory {
+    fn set_nofile_limit(limit: usize) {
+        ACTIVE_NOFILE_LIMIT.store(limit, Ordering::Relaxed);
+    }
+}
+
 /// Translate exactly the pages exposed to the active user process. Apply the
 /// same ELF read/write permission bits as the hardware leaves above.
 fn user_chunk(ptr: usize, write: bool) -> Option<(*mut u8, usize)> {
@@ -501,6 +513,10 @@ fn walk_user(
 
 #[cfg(feature = "la-suite")]
 impl crate::vfs::User for UserMemory {
+    fn nofile_limit() -> usize {
+        ACTIVE_NOFILE_LIMIT.load(Ordering::Relaxed)
+    }
+
     fn check(address: usize, len: usize, write: bool) -> bool {
         walk_user(address, len, write, |_, _, _| {})
     }
