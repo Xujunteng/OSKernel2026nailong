@@ -87,32 +87,34 @@ impl Task {
         let input = unsafe { &mut *addr_of_mut!(EXEC_INPUT) };
         input.capture([args[0], args[1], args[2]], UserMemory::load)?;
         input.with_vectors(|path, argv, envp| {
-            let size = fs.descriptors.read_exec(fs.disk, path, fs.elf_buffer)?;
-            // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
-            // validates everything before touching the stopped task's pages.
-            let user = unsafe {
-                la_user_elf::prepare_exec(
-                    &fs.elf_buffer[..size],
-                    path,
-                    argv,
-                    envp,
-                    &mut *addr_of_mut!(IMAGE.0),
-                    &mut *addr_of_mut!(STACK.0),
-                )
-            }
-            .map_err(|_| -8isize)?;
-            // Commit to the new image only after the path, ELF and initial
-            // stack are valid. The current slot and parent/child IDs survive.
-            suite_vm::exit(space, fs.descriptors);
-            self.mapping = user.mapping;
-            activate_image(space, self.mapping);
-            fs.descriptors.close_on_exec();
-            // The Linux initial-stack builder supplies one empty argv[0] for
-            // an empty vector. Publish the same bytes the new image received.
-            let argv: &[&[u8]] = if argv.is_empty() { &[b""] } else { argv };
-            fs.descriptors.proc_exec(slot, path, argv.iter().copied());
-            self.context = Context::new(user.entry, user.sp);
-            Ok(())
+            let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
+            let exe = headers.resolve(path, fs.elf_buffer, |name, output| {
+                fs.descriptors.read_exec(fs.disk, name, output)
+            })?;
+            exe.with_argv(argv, |argv| {
+                // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
+                // validates everything before touching the stopped task's pages.
+                let user = unsafe {
+                    la_user_elf::prepare_exec(
+                        &fs.elf_buffer[..exe.size],
+                        path,
+                        argv,
+                        envp,
+                        &mut *addr_of_mut!(IMAGE.0),
+                        &mut *addr_of_mut!(STACK.0),
+                    )
+                }
+                .map_err(|_| -8isize)?;
+                // Commit to the new image only after the path, ELF and initial
+                // stack are valid. The current slot and parent/child IDs survive.
+                suite_vm::exit(space, fs.descriptors);
+                self.mapping = user.mapping;
+                activate_image(space, self.mapping);
+                fs.descriptors.close_on_exec();
+                fs.descriptors.proc_exec(slot, path, argv.iter().copied());
+                self.context = Context::new(user.entry, user.sp);
+                Ok(())
+            })
         })
     }
 }

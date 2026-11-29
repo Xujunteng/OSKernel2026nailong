@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Copy execve input while the caller's address space is still active.
-#[cfg(any(target_arch = "riscv64", test))]
 #[path = "linux_exec/shebang.rs"]
 pub(crate) mod shebang;
 

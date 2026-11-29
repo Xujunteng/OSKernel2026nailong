@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Resolve #! interpreters before the RV disk loader commits a new process image.
-extern crate alloc;
-
-use self::alloc::{borrow::Cow, vec::Vec};
+//! Resolve Linux script interpreters before either disk loader replaces the process image.
 
 const HEADER_BYTES: usize = 256;
 const MAX_SCRIPTS: usize = 4;
@@ -40,53 +37,99 @@ fn header(image: &[u8]) -> Result<Option<Interpreter<'_>>, isize> {
     Ok(Some(Interpreter { path, argument }))
 }
 
-pub(crate) fn load<T>(
-    path: &str,
-    argv: &[&[u8]],
-    buffer: &mut [u8],
-    mut read_exec: impl FnMut(&str, &mut [u8]) -> Result<usize, isize>,
-    build_image: impl FnOnce(&[u8], &[&[u8]]) -> Result<T, isize>,
-) -> Result<T, isize> {
-    let mut next = Cow::Borrowed(path);
-    let mut prefix = Vec::<Vec<u8>>::new();
-    let mut remaining = MAX_SCRIPTS;
-    loop {
-        let size = read_exec(&next, buffer)?;
-        let image = &buffer[..size];
-        let Some(Interpreter {
-            path: interpreter,
-            argument,
-        }) = header(image)?
-        else {
-            if prefix.is_empty() {
-                return build_image(image, argv);
+/// The next read reuses the ELF buffer. Keep each interpreter line alive
+/// until the loader has copied the rewritten argument vector to user memory.
+pub(crate) struct ScriptHeaders([[u8; HEADER_BYTES]; MAX_SCRIPTS]);
+
+impl ScriptHeaders {
+    pub(crate) const EMPTY: Self = Self([[0; HEADER_BYTES]; MAX_SCRIPTS]);
+
+    pub(crate) fn resolve<'a>(
+        &'a mut self,
+        path: &'a str,
+        buffer: &mut [u8],
+        mut read_exec: impl FnMut(&str, &mut [u8]) -> Result<usize, isize>,
+    ) -> Result<Executable<'a>, isize> {
+        let mut next = path;
+        let mut headers = self.0.iter_mut();
+        let mut prefix: [&[u8]; 2 * MAX_SCRIPTS] = [&[]; 2 * MAX_SCRIPTS];
+        let mut count = 0;
+        loop {
+            let size = read_exec(next, buffer)?;
+            let image = &buffer[..size];
+            if !image.starts_with(b"#!") {
+                return Ok(Executable {
+                    size,
+                    next,
+                    prefix,
+                    count,
+                });
             }
-            let arguments: Vec<_> = core::iter::once(next.as_bytes())
-                .chain(prefix.iter().rev().map(Vec::as_slice))
-                .chain(argv.iter().skip(1).copied())
-                .collect();
-            return build_image(image, &arguments);
-        };
-        if remaining == 0 {
-            return Err(ELOOP);
+            let saved = headers.next().ok_or(ELOOP)?;
+            let len = image.len().min(HEADER_BYTES);
+            saved[..len].copy_from_slice(&image[..len]);
+            let interpreter = header(&saved[..len])?.ok_or(ENOEXEC)?;
+            prefix[count] = next.as_bytes();
+            count += 1;
+            if let Some(argument) = interpreter.argument {
+                prefix[count] = argument;
+                count += 1;
+            }
+            next = interpreter.path;
         }
-        remaining -= 1;
-        // Own the header fields before reading the next file into the same buffer.
-        let interpreter = Cow::Owned(interpreter.into());
-        prefix.push(
-            core::mem::replace(&mut next, interpreter)
-                .into_owned()
-                .into_bytes(),
-        );
-        if let Some(argument) = argument {
-            prefix.push(argument.into());
+    }
+}
+
+pub(crate) struct Executable<'a> {
+    pub(crate) size: usize,
+    next: &'a str,
+    prefix: [&'a [u8]; 2 * MAX_SCRIPTS],
+    count: usize,
+}
+
+impl Executable<'_> {
+    pub(crate) fn with_argv<T>(
+        &self,
+        argv: &[&[u8]],
+        action: impl FnOnce(&[&[u8]]) -> Result<T, isize>,
+    ) -> Result<T, isize> {
+        if self.count == 0 {
+            return action(argv);
         }
+        let tail = argv.get(1..).unwrap_or_default();
+        let mut args: [&[u8]; 1 + 2 * MAX_SCRIPTS + super::MAX_STRINGS] =
+            [&[]; 1 + 2 * MAX_SCRIPTS + super::MAX_STRINGS];
+        args[0] = self.next.as_bytes();
+        for (out, value) in args[1..]
+            .iter_mut()
+            .zip(self.prefix[..self.count].iter().rev())
+        {
+            *out = value;
+        }
+        let start = 1 + self.count;
+        let end = start + tail.len();
+        args.get_mut(start..end)
+            .ok_or(super::E2BIG)?
+            .copy_from_slice(tail);
+        action(&args[..end])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load<T>(
+        path: &str,
+        argv: &[&[u8]],
+        buffer: &mut [u8],
+        read_exec: impl FnMut(&str, &mut [u8]) -> Result<usize, isize>,
+        build_image: impl FnOnce(&[u8], &[&[u8]]) -> Result<T, isize>,
+    ) -> Result<T, isize> {
+        let mut headers = ScriptHeaders::EMPTY;
+        let exe = headers.resolve(path, buffer, read_exec)?;
+        exe.with_argv(argv, |args| build_image(&buffer[..exe.size], args))
+    }
 
     #[test]
     fn preserves_script_path_optional_argument_and_original_tail() {

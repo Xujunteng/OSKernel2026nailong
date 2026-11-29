@@ -594,7 +594,7 @@ def main():
                         case["user_timeout_ms"] = args.la_user_timeout_ms
                     install_applets = (arch == "la" or args.install_busybox_applets
                                        or group["group"] in args.original_script)
-                    link_interpreter = arch == "rv" and group["group"] == "lua" and case.get("script_probe")
+                    link_interpreter = group["group"] == "lua" and case.get("script_probe")
                     if ((install_applets or link_interpreter)
                             and (group["group"] == "busybox" or case.get("script_probe"))):
                         case["launch_argv"] = installed_busybox_argv(

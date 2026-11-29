@@ -38,17 +38,18 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         // SAFETY: run_case finished copying the caller's ELF into user pages
         // before scheduling it. Only one synchronous exec can now use ELF.
         let buffer = unsafe { &mut *addr_of_mut!(ELF) };
-        let (image, sp, entry) =
-            crate::linux_exec::shebang::load(path, argv, buffer, disk::read_exec, |elf, args| {
-                // AT_EXECFN names the original executable, also for scripts.
-                crate::mm::MemorySet::from_linux_exec(
-                    elf,
-                    path,
-                    args,
-                    envp,
-                    rlimit::stack_soft_limit(),
-                )
-            })?;
+        let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
+        let exe = headers.resolve(path, buffer, disk::read_exec)?;
+        let (image, sp, entry) = exe.with_argv(argv, |args| {
+            // AT_EXECFN names the original executable, also for scripts.
+            crate::mm::MemorySet::from_linux_exec(
+                &buffer[..exe.size],
+                path,
+                args,
+                envp,
+                rlimit::stack_soft_limit(),
+            )
+        })?;
         threads::stop_siblings(&RUN.exclusive_access(), &task);
         task.replace_image(image, sp, entry);
         disk::close_on_exec();
