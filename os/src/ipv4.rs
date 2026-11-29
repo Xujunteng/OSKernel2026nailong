@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! RISC-V disk-suite IPv4 UDP and TCP endpoints on a local IPv4 interface and A's VirtIO Ethernet link.
+//! Disk-suite IPv4 UDP and TCP endpoints on a local IPv4 interface and A's VirtIO Ethernet link.
 use crate::{
     net,
     net_wire::{Device, DeviceBuffers},
@@ -17,6 +17,7 @@ use smoltcp::{
     },
 };
 
+#[path = "ipv4/tcp.rs"]
 pub(crate) mod tcp;
 
 const LOCAL: [u8; 4] = [127, 0, 0, 1];
@@ -57,8 +58,17 @@ fn endpoint(remote: IpEndpoint) -> Endpoint {
     }
 }
 fn now() -> Instant {
-    let ticks = crate::timer::get_time() as u64;
-    Instant::from_millis((ticks / (crate::timer::frequency() as u64 / 1_000).max(1)) as i64)
+    #[cfg(target_arch = "riscv64")]
+    let (ticks, frequency) = (
+        crate::timer::get_time() as u64,
+        crate::timer::frequency() as u64,
+    );
+    #[cfg(target_arch = "loongarch64")]
+    let (ticks, frequency) = (
+        crate::la::constant_clock::ticks(),
+        crate::la::constant_clock::frequency().expect("constant clock"),
+    );
+    Instant::from_millis((ticks / (frequency / 1_000).max(1)) as i64)
 }
 
 // Allocate on bind, not socket creation. A failed reservation is reported before
@@ -91,13 +101,23 @@ impl Wire {
         let mut link = match unsafe { net::open() } {
             Ok(nic) => nic?,
             Err(e) => {
+                #[cfg(target_arch = "loongarch64")]
+                crate::println!("[la-net] NIC initialization: {}", e);
+                #[cfg(target_arch = "riscv64")]
                 log::warn!("UDP NIC initialization: {}", e);
                 return None;
             }
         };
         let mut buffers = DeviceBuffers::new();
         let mut cfg = Config::new(EthernetAddress(link.mac()).into());
-        cfg.random_seed = crate::timer::get_time() as u64;
+        #[cfg(target_arch = "riscv64")]
+        {
+            cfg.random_seed = crate::timer::get_time() as u64;
+        }
+        #[cfg(target_arch = "loongarch64")]
+        {
+            cfg.random_seed = crate::la::constant_clock::ticks();
+        }
         let mut iface = Interface::new(cfg, &mut Device::new(&mut link, &mut buffers), now());
         iface.update_ip_addrs(|ips| {
             ips.push(IpCidr::new(Ipv4Address::from(NIC).into(), 24))

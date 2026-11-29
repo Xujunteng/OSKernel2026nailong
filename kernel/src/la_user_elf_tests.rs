@@ -149,3 +149,38 @@ fn packed_image_and_stack_have_disjoint_permission_slots() {
     );
     assert_eq!(map.private_offset(STACK_BASE + USER_REGION_BYTES), None);
 }
+
+#[test]
+fn dynamic_loader_starts_with_main_auxv_and_preserves_lookup_errors() {
+    let mut main = pie_fixture_for(ElfAbi::LoongArch64);
+    main[512..520].copy_from_slice(&1u64.to_le_bytes()); // DT_NEEDED
+    let mut loader = main.clone();
+    loader[176..180].fill(0); // interpreters have no PT_INTERP
+    let mut image = vec![0; IMAGE_BYTES];
+    let mut stack = vec![0; USER_REGION_BYTES];
+    let program = Program::load(&main, |name| {
+        assert_eq!(name, "/lib64/ld-linux-loongarch-lp64d.so.1");
+        Ok(&loader)
+    })
+    .unwrap();
+    let start = program
+        .start("/main", &[], &mut image, &mut stack, PAGE)
+        .unwrap();
+    let ranges = start.mapping.segments();
+    assert_eq!(ranges.len(), 2);
+    assert!(ranges[1].start >= ranges[0].end);
+    assert_eq!(start.entry, ranges[1].start + 0x100);
+    let words: Vec<_> = stack[start.sp - STACK_BASE..]
+        .chunks_exact(8)
+        .map(|w| usize::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    let aux: Vec<_> = words[4..]
+        .chunks_exact(2)
+        .take_while(|w| w[0] != 0)
+        .collect();
+    assert!(aux.contains(&[3, ranges[0].start + 64].as_slice()));
+    assert!(aux.contains(&[7, ranges[1].start].as_slice()));
+    assert!(aux.contains(&[9, ranges[0].start + 0x100].as_slice()));
+    assert_eq!(Program::load(&main, |_| Err(-2)).err(), Some(-2));
+    assert_eq!(Program::load(&main, |_| Ok(&[0; 64])).err(), Some(-80));
+}

@@ -55,6 +55,9 @@ mod lang_items;
 #[path = "../../common/linux_exec.rs"]
 mod linux_exec;
 #[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_rlimit.rs"]
+mod linux_rlimit;
+#[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_sleep.rs"]
 mod linux_sleep;
 #[cfg(feature = "disk-suite")]

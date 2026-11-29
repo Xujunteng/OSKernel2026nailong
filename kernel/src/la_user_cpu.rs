@@ -27,6 +27,17 @@ pub(crate) struct SuiteFiles<'a, 'disk> {
     pub user_timeout_ms: usize,
 }
 
+#[cfg(feature = "la-suite")]
+impl SuiteFiles<'_, '_> {
+    fn load_program(&mut self, size: usize) -> Result<la_user_elf::Program<'_>, isize> {
+        let (main, scratch) = self.elf_buffer.split_at_mut(size);
+        la_user_elf::Program::load(main, |path| {
+            let size = self.descriptors.read_exec(self.disk, path, scratch)?;
+            Ok(&scratch[..size])
+        })
+    }
+}
+
 #[repr(align(16384))]
 struct UserPages<const N: usize>([u8; N]);
 
@@ -41,7 +52,9 @@ static mut STACK: UserPages<USER_REGION_BYTES> = UserPages([0; USER_REGION_BYTES
 // 2 MiB leaf. Each segment also spans at most two 1 GiB directories. Add
 // the root, low directory, stack leaf and VM leaf for the fixed low mappings.
 const LEAF_TABLES_PER_SEGMENT: usize = IMAGE_BYTES.div_ceil(2 << 20) + 1;
-const TABLE_COUNT: usize = 4 + (2 + LEAF_TABLES_PER_SEGMENT) * MAX_IMAGE_SEGMENTS;
+const TABLE_COUNT: usize = 4
+    + crate::la_user_elf::VM_BYTES.div_ceil(2 << 20)
+    + (2 + LEAF_TABLES_PER_SEGMENT) * MAX_IMAGE_SEGMENTS;
 static mut TABLES: [Table; TABLE_COUNT] = [const { Table::EMPTY }; TABLE_COUNT];
 static mut CURRENT_MAPPING: ImageMapping = ImageMapping::EMPTY;
 // ELF PF_R/PF_W/PF_X per packed image or stack page. The active hart saves
@@ -128,6 +141,11 @@ fn try_run(
     #[cfg(feature = "la-suite")] next_pid: &mut usize,
     #[cfg(feature = "la-suite")] filesystem: &mut SuiteFiles<'_, '_>,
 ) -> Result<Stop, &'static str> {
+    #[cfg(feature = "la-suite")]
+    let identity = filesystem
+        .descriptors
+        .exec_identity(filesystem.disk, path)
+        .map_err(|_| "cannot resolve executable inode")?;
     let pid = process.pid;
     assert!(
         pid != 0 && pid <= i32::MAX as usize,
@@ -139,10 +157,29 @@ fn try_run(
         "disk process already running"
     );
     WROTE.store(false, Ordering::Relaxed);
-    #[cfg(feature = "la-suite")]
-    let elf = &filesystem.elf_buffer[..elf_size];
     // SAFETY: run owns these pages until the first ERTN. After that a single
     // user runs and Rust accesses them only during a synchronous system call.
+    #[cfg(feature = "la-suite")]
+    let user = filesystem
+        .load_program(elf_size)
+        .map_err(|err| match err {
+            -2 => "ELF interpreter not found",
+            -80 => "invalid ELF interpreter",
+            _ => "cannot load LoongArch executable",
+        })
+        .and_then(|program| {
+            // SAFETY: the sole hart owns the image and stack until entering PLV3.
+            unsafe {
+                program.start(
+                    path,
+                    args,
+                    &mut *addr_of_mut!(IMAGE.0),
+                    &mut *addr_of_mut!(STACK.0),
+                    PAGE_SIZE,
+                )
+            }
+        });
+    #[cfg(not(feature = "la-suite"))]
     let user = unsafe {
         la_user_elf::prepare(
             elf,
@@ -178,6 +215,7 @@ fn try_run(
             process.parent_pid,
             path
         );
+        filesystem.descriptors.set_exec_identity(identity);
         filesystem.descriptors.proc_exec(
             0,
             path,
@@ -213,6 +251,8 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, fresh: bo
         flags[IMAGE_BYTES / PAGE_SIZE..].fill(6); // PF_R | PF_W
     }
     space.clear();
+    #[cfg(feature = "la-suite")]
+    suite_process::map_sigreturn(space);
     for segment in mapping.segments() {
         for va in (segment.start..segment.end).step_by(PAGE_SIZE) {
             let offset = segment.offset + (va - segment.start);
@@ -226,7 +266,7 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, fresh: bo
             .expect("validated LA image mapping");
         }
     }
-    for offset in (0..USER_REGION_BYTES).step_by(PAGE_SIZE) {
+    for offset in (0..mapping.stack_bytes).step_by(PAGE_SIZE) {
         // SAFETY: STACK is static, page aligned and disjoint from the image.
         unsafe {
             let page = NonNull::new(addr_of_mut!(STACK.0).cast::<u8>().add(offset)).unwrap();
@@ -400,6 +440,8 @@ fn la_user_dispatch(
             process.pid as isize
         }
         173 => process.parent_pid as isize,
+        #[cfg(feature = "la-suite")]
+        174..=177 => 0, // Real and effective UID/GID match the suite's ELF auxv.
         _ => -38, // ENOSYS
     };
     TrapResult {

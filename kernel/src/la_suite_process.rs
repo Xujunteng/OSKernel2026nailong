@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Cooperative processes for the single-hart disk suite. A switch saves the
-//! entire private image and stack into kernel-only backing and restores the next
-//! process before re-entering PLV3. CPU::resume invalidates the TLB and issues
-//! an instruction barrier. No user task can address another task's backing.
+//! Single-hart disk-suite processes and threads. Switching address spaces saves
+//! the resident private image and stack in kernel-only backing. Members of the
+//! same thread group retain those mappings and restore their own GPR/FPU context.
 use super::*;
 use crate::la::{constant_clock, timer};
 use crate::la_signals::{Actions, Signals, validate_kill};
@@ -10,7 +9,15 @@ use crate::la_user_elf::{IMAGE_BYTES, ImageMapping};
 use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::vfs::User;
 
-pub(super) const LIMIT: usize = 8;
+pub(super) const LIMIT: usize = 8; // Number of independent address spaces.
+#[path = "la_suite_socket.rs"]
+mod socket;
+const TASKS: usize = 32;
+#[path = "la_suite_sigframe.rs"]
+mod sigframe;
+#[path = "la_suite_threads.rs"]
+mod threads;
+pub(super) use sigframe::map_sigreturn;
 const SIGCHLD: usize = 17;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
@@ -36,6 +43,15 @@ enum State {
     Waiting,
     Sleeping(u64),
     PipeWait(u64),
+    SignalWait {
+        mask: u64,
+        deadline: u64,
+    },
+    Futex {
+        key: threads::FutexKey,
+        deadline: u64,
+    },
+    Exited(i32), // A leader that called SYS_exit while workers are still alive.
     Zombie(i32),
 }
 
@@ -47,9 +63,15 @@ impl State {
 
 #[derive(Clone, Copy)]
 struct Task {
+    socket_wait: Option<(crate::ipv4::SocketId, u64)>,
     id: ProcessIdentity,
+    group: usize,
+    clear_tid: usize,
+    robust: usize,
+    child_info: [u8; 48],
     context: Context,
     mapping: ImageMapping,
+    limits: crate::linux_rlimit::Limits,
     state: State,
     signals: Signals,
     started_at: u64,
@@ -62,12 +84,18 @@ static mut EXEC_INPUT: crate::linux_exec::ExecInput = crate::linux_exec::ExecInp
 
 impl Task {
     const EMPTY: Self = Self {
+        socket_wait: None,
+        group: 0,
+        clear_tid: 0,
+        robust: 0,
+        child_info: [0; 48],
         id: ProcessIdentity {
             pid: 0,
             parent_pid: 0,
         },
         context: Context::new(0, 0),
         mapping: ImageMapping::EMPTY,
+        limits: crate::linux_rlimit::Limits::new(USER_REGION_BYTES, crate::vfs::MAX_FDS),
         state: State::Free,
         signals: Signals::EMPTY,
         started_at: 0,
@@ -82,6 +110,7 @@ impl Task {
     fn exec(
         &mut self,
         slot: usize,
+        stack_limit: usize,
         args: [usize; 6],
         space: &mut AddressSpace<'_>,
         fs: &mut SuiteFiles<'_, '_>,
@@ -95,25 +124,27 @@ impl Task {
             let exe = headers.resolve(path, fs.elf_buffer, |name, output| {
                 fs.descriptors.read_exec(fs.disk, name, output)
             })?;
+            let identity = fs.descriptors.exec_identity(fs.disk, exe.path)?;
             exe.with_argv(argv, |argv| {
                 // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
                 // validates everything before touching the stopped task's pages.
+                let program = fs.load_program(exe.size)?;
                 let user = unsafe {
-                    la_user_elf::prepare_exec(
-                        &fs.elf_buffer[..exe.size],
+                    program.exec(
                         path,
                         argv,
                         envp,
+                        stack_limit,
                         &mut *addr_of_mut!(IMAGE.0),
                         &mut *addr_of_mut!(STACK.0),
                     )
-                }
-                .map_err(|_| -8isize)?;
+                }?;
                 // Commit to the new image only after the path, ELF and initial
                 // stack are valid. The current slot and parent/child IDs survive.
                 suite_vm::exit(space, fs.descriptors);
                 self.mapping = user.mapping;
                 activate_image(space, self.mapping, true);
+                fs.descriptors.set_exec_identity(identity);
                 fs.descriptors.close_on_exec();
                 fs.descriptors.proc_exec(slot, path, argv.iter().copied());
                 self.context = Context::new(user.entry, user.sp);
@@ -128,7 +159,7 @@ impl Task {
 static mut SIGNAL_ACTIONS: [Actions; LIMIT] = [Actions::EMPTY; LIMIT];
 
 struct Tasks<'a> {
-    slots: [Task; LIMIT],
+    slots: &'a mut [Task; TASKS],
     actions: &'a mut [Actions; LIMIT],
     active: usize,
     // The slot whose trap is being serviced. Paused before any scheduler idle.
@@ -142,15 +173,19 @@ impl<'a> Tasks<'a> {
         mapping: ImageMapping,
         actions: &'a mut [Actions; LIMIT],
     ) -> Self {
-        let mut slots = [Task::EMPTY; LIMIT];
+        // Only the boot hart enters a case. Keep the saved GPR/FPU contexts out of the trap stack.
+        static mut SLOTS: [Task; TASKS] = [Task::EMPTY; TASKS];
+        let slots = unsafe { &mut *addr_of_mut!(SLOTS) };
+        slots.fill(Task::EMPTY);
         slots[0] = Task {
             id,
             context,
             mapping,
+            limits: Task::EMPTY.limits,
             state: State::Ready,
             signals: Signals::EMPTY,
             started_at: constant_clock::ticks(),
-            cpu: CpuTimes::ZERO,
+            ..Task::EMPTY
         };
         actions[0] = Actions::EMPTY;
         Self {
@@ -159,6 +194,11 @@ impl<'a> Tasks<'a> {
             kernel_slice: None,
             actions,
         }
+    }
+
+    /// Snapshot the running thread group's limits before entering the shared VFS.
+    fn current_limits(&self) -> crate::linux_rlimit::Limits {
+        self.slots[self.slots[self.active].group].limits
     }
 
     fn finish_kernel_slice(&mut self) {
@@ -172,14 +212,19 @@ impl<'a> Tasks<'a> {
     /// The single hart has stopped user execution, so every VFS operation
     /// sees one coherent task table, including adopted children and zombies.
     fn publish_tasks(&self, files: &mut crate::vfs::FileState, hz: u64) {
-        for (slot, task) in self.slots.iter().enumerate() {
+        for (slot, task) in self.slots[..LIMIT].iter().enumerate() {
             let state = match task.state {
                 State::Free => {
                     files.proc_task(slot, 0, 0, 0, 0, 0);
                     continue;
                 }
                 State::Ready => b'R',
-                State::Waiting | State::Sleeping(_) | State::PipeWait(_) => b'S',
+                State::Waiting
+                | State::Sleeping(_)
+                | State::PipeWait(_)
+                | State::SignalWait { .. }
+                | State::Futex { .. } => b'S',
+                State::Exited(_) => b'Z',
                 State::Zombie(_) => b'Z',
             };
             files.proc_task(
@@ -194,7 +239,9 @@ impl<'a> Tasks<'a> {
     }
 
     fn save(&self, slot: usize) {
-        let bytes = self.slots[self.active].mapping.used_bytes();
+        let bytes = self.slots[self.slots[self.active].group]
+            .mapping
+            .used_bytes();
         // SAFETY: all users are stopped; SAVED is disjoint from PLV3 mappings,
         // and only this synchronous suite loop can access these static arrays.
         unsafe {
@@ -211,11 +258,14 @@ impl<'a> Tasks<'a> {
         space: &mut AddressSpace<'_>,
         fs: &mut crate::vfs::FileState,
     ) {
-        if self.active != slot {
-            if self.slots[self.active].state.is_live() {
-                self.save(self.active);
+        let previous = self.slots[self.active].group;
+        let owner = self.slots[slot].group;
+        if previous != owner {
+            if self.slots[previous].state.is_live() {
+                self.save(previous);
             }
-            let mapping = self.slots[slot].mapping;
+            let slot = owner;
+            let mapping = self.slots[owner].mapping;
             let bytes = mapping.used_bytes();
             // SAFETY: the destination task previously saved its pages or
             // received a full private snapshot at fork, and PLV3 is stopped.
@@ -225,19 +275,19 @@ impl<'a> Tasks<'a> {
                 (*addr_of_mut!(STACK.0)).copy_from_slice(&*addr_of!(SAVED[slot].stack));
                 (*addr_of_mut!(PAGE_FLAGS)).copy_from_slice(&*addr_of!(SAVED[slot].flags));
             }
-            self.active = slot;
             activate_image(space, mapping, false);
             suite_vm::select(slot, space);
         }
-        let pid = self.slots[slot].id.pid;
+        self.active = slot;
+        let pid = self.slots[owner].id.pid;
         // Only slots whose descriptor state was created successfully are runnable.
         fs.select_process(pid)
             .expect("runnable task has descriptors");
     }
 
     fn next_ready(&self) -> Option<usize> {
-        (1..=LIMIT)
-            .map(|step| (self.active + step) % LIMIT)
+        (1..=TASKS)
+            .map(|step| (self.active + step) % TASKS)
             .find(|&slot| self.slots[slot].state == State::Ready)
     }
 
@@ -245,7 +295,9 @@ impl<'a> Tasks<'a> {
         self.slots
             .iter()
             .filter_map(|task| match task.state {
-                State::Sleeping(deadline) => Some(deadline),
+                State::Sleeping(deadline)
+                | State::SignalWait { deadline, .. }
+                | State::Futex { deadline, .. } => Some(deadline),
                 _ => None,
             })
             .min()
@@ -253,9 +305,23 @@ impl<'a> Tasks<'a> {
 
     fn wake_waiters(&mut self, now: u64, pipe_generation: u64) -> bool {
         let mut woke = false;
-        for task in &mut self.slots {
+        for task in self.slots.iter_mut() {
             let ready = match task.state {
                 State::Sleeping(end) => end <= now,
+                State::Futex { deadline, .. } if deadline <= now => {
+                    task.context.regs[4] = -110isize as usize;
+                    true
+                }
+                State::SignalWait { deadline, mask } => {
+                    if task.signals.waited(mask).is_some() {
+                        true // retry the syscall to copy into this process's active mapping
+                    } else if deadline <= now {
+                        task.complete_syscall(-11);
+                        true
+                    } else {
+                        false
+                    }
+                }
                 State::PipeWait(seen) => seen != pipe_generation,
                 _ => false,
             };
@@ -287,41 +353,75 @@ impl<'a> Tasks<'a> {
         next_pid: &mut usize,
         fs: &mut crate::vfs::FileState,
     ) -> Result<usize, isize> {
-        // No supported clone shares an mm. Linux clears and wakes a
-        // CHILD_CLEARTID address at mm_release only if mm_users > 1.
-        if args[0] & !(CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != SIGCHLD {
-            return Err(-22); // no thread, shared-VM or namespace clones
+        const THREAD: usize = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000;
+        const SETTLS: usize = 0x80000;
+        const PARENT_SETTID: usize = 0x100000;
+        let extra = CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SETTLS | PARENT_SETTID;
+        let thread =
+            args[0] & THREAD == THREAD && args[0] & !(THREAD | extra | 0x40000 | 0x400000) == 0;
+        if !thread && args[0] & !extra != SIGCHLD {
+            return Err(-22);
         }
         let sp = args[1];
-        if sp != 0 && (!sp.is_multiple_of(16) || !UserMemory::check(sp - 1, 1, true)) {
+        if (thread && sp == 0)
+            || (sp != 0 && (!sp.is_multiple_of(16) || !UserMemory::check(sp - 1, 1, true)))
+        {
             return Err(-14);
         }
-        let child = self
-            .slots
-            .iter()
-            .position(|task| task.state == State::Free)
+        if args[0] & PARENT_SETTID != 0 && !UserMemory::check(args[2], 4, true) {
+            return Err(-14);
+        }
+        // LoongArch raw clone takes child_tid before TLS (a3 then a4).
+        let (child_tid, tls) = (args[3], args[4]);
+        if args[0] & CLONE_CHILD_SETTID != 0 && !UserMemory::check(child_tid, 4, true) {
+            return Err(-14);
+        }
+        let child = (if thread { LIMIT..TASKS } else { 0..LIMIT })
+            .find(|&slot| self.slots[slot].state == State::Free)
             .ok_or(-11isize)?;
         let pid = *next_pid;
         if pid > crate::vfs::PROC_PID_MAX {
             return Err(-11);
         }
-        let parent = self.slots[self.active].id.pid;
-        suite_vm::fork(child, fs)?;
-        if let Err(error) = fs.fork_process(parent, pid) {
-            suite_vm::discard(child, fs);
-            return Err(error);
+        let group = self.slots[self.active].group;
+        let parent = self.slots[group].id.pid;
+        if !thread {
+            suite_vm::fork(child, fs)?;
+            if let Err(error) = fs.fork_process(parent, pid) {
+                suite_vm::discard(child, fs);
+                return Err(error);
+            }
+            self.save(child);
+            self.actions[child] = self.actions[group];
+            fs.proc_fork(group, child);
+        }
+        if args[0] & PARENT_SETTID != 0 {
+            UserMemory::store(args[2], &(pid as i32).to_le_bytes())?;
         }
         *next_pid += 1;
-        self.save(child);
         let mut task = self.slots[self.active];
         task.signals = task.signals.fork();
-        self.actions[child] = self.actions[self.active];
-        fs.proc_fork(self.active, child);
+        task.limits = self.slots[group].limits;
+        task.child_info = [0; 48];
+        task.robust = 0;
+        task.group = if thread { group } else { child };
+        task.clear_tid = if args[0] & CLONE_CHILD_CLEARTID != 0 {
+            child_tid
+        } else {
+            0
+        };
+        if args[0] & SETTLS != 0 {
+            task.context.regs[2] = tls;
+        }
         task.started_at = constant_clock::ticks();
         task.cpu = CpuTimes::ZERO;
         task.id = ProcessIdentity {
             pid,
-            parent_pid: parent,
+            parent_pid: if thread {
+                self.slots[group].id.parent_pid
+            } else {
+                parent
+            },
         };
         task.complete_syscall(0);
         if sp != 0 {
@@ -346,9 +446,9 @@ impl<'a> Tasks<'a> {
                 selector, options,
             ));
         }
-        let parent = self.slots[self.active].id.pid;
+        let parent = self.slots[self.slots[self.active].group].id.pid;
         let mut matched = false;
-        for task in &mut self.slots {
+        for task in self.slots[..LIMIT].iter_mut() {
             if task.state == State::Free || task.id.parent_pid != parent {
                 continue;
             }
@@ -402,63 +502,49 @@ impl<'a> Tasks<'a> {
             // The suite supervisor exists but has no userspace signal handler.
             return if signal == 0 { Ok(()) } else { Err(-1) };
         }
-        let sender = self.slots[self.active].id.pid;
+        let sender = self.slots[self.active].group;
         let mut found = false;
-        for task in &mut self.slots {
-            let selected = match selector {
-                0 => true, // all tasks inherit the same process group
-                -1 => task.id.pid != sender,
-                n if n > 0 => task.id.pid == n as usize,
-                n => n.checked_neg() == Some(PGID),
-            };
-            if task.state == State::Free || !selected {
+        for group in 0..LIMIT {
+            let leader = &self.slots[group];
+            if leader.state == State::Free {
                 continue;
             }
-            found = true; // unreaped zombies also exist for kill(pid, 0)
-            if task.state.is_live() {
-                task.signals.send(signal)?;
+            let selected = match selector {
+                0 => true, // all tasks inherit the same process group
+                -1 => group != sender,
+                n if n > 0 => leader.id.pid == n as usize,
+                n => n.checked_neg() == Some(PGID),
+            };
+            if !selected {
+                continue;
+            }
+            found = true; // kill(pid, 0) also observes unreaped zombies.
+            if signal == 0 || !leader.state.is_live() {
+                continue;
+            }
+            let bit = 1u64 << (signal as u32 - 1);
+            let mut fallback = None;
+            let mut target = None;
+            for (slot, member) in self.slots.iter().enumerate() {
+                if member.group != group
+                    || !member.state.is_live()
+                    || matches!(member.state, State::Exited(_))
+                {
+                    continue;
+                }
+                fallback.get_or_insert(slot);
+                if member.signals.blocked & bit == 0
+                    || matches!(member.state,State::SignalWait{mask,..} if mask & bit != 0)
+                {
+                    target = Some(slot);
+                    break;
+                }
+            }
+            if let Some(slot) = target.or(fallback) {
+                self.slots[slot].signals.send(signal)?;
             }
         }
         if found { Ok(()) } else { Err(-3) } // ESRCH
-    }
-
-    /// Default-fatal signals require no user frame. Release exactly the
-    /// recipient's mappings and descriptors, including when it is asleep.
-    fn deliver_fatal(
-        &mut self,
-        space: &mut AddressSpace<'_>,
-        fs: &mut crate::vfs::FileState,
-        root: usize,
-        root_stop: &mut Option<Stop>,
-    ) -> bool {
-        let mut terminated = false;
-        for slot in 0..LIMIT {
-            let task = &self.slots[slot];
-            if !task.state.is_live() {
-                continue;
-            }
-            let Some(signal) = task.signals.fatal() else {
-                continue;
-            };
-            crate::suite::reportln!(
-                "[la-signal] terminate pid={} parent={} signal={} state={:?}",
-                task.id.pid,
-                task.id.parent_pid,
-                signal,
-                task.state
-            );
-            if task.id.pid == root {
-                *root_stop = Some(Stop::Fault);
-            }
-            if slot == self.active {
-                suite_vm::exit(space, fs);
-            } else {
-                suite_vm::discard(slot, fs);
-            }
-            self.finish(slot, signal, fs);
-            terminated = true;
-        }
-        terminated
     }
 
     fn finish(&mut self, slot: usize, wait_status: i32, fs: &mut crate::vfs::FileState) {
@@ -474,9 +560,15 @@ impl<'a> Tasks<'a> {
         } else {
             State::Zombie(wait_status)
         };
-        for task in &mut self.slots {
+        let parent_group = self.slots[..LIMIT]
+            .iter()
+            .position(|t| t.state.is_live() && t.id.pid == id.parent_pid);
+        for task in self.slots.iter_mut() {
             if task.state == State::Free {
                 continue;
+            }
+            if Some(task.group) == parent_group && task.state == State::Waiting {
+                task.state = State::Ready;
             }
             if task.id.parent_pid == id.pid {
                 task.id.parent_pid = 1; // suite supervisor adopts orphans
@@ -490,10 +582,24 @@ impl<'a> Tasks<'a> {
                     task.state = State::Free;
                 }
             }
-            if task.id.pid == id.parent_pid && task.state == State::Waiting {
-                task.state = State::Ready; // retry the original wait selector
+            if task.id.pid == id.parent_pid && task.signals.child_pending() {
+                let info = &mut task.child_info;
+                info.fill(0);
+                info[..4].copy_from_slice(&(SIGCHLD as i32).to_le_bytes());
+                let signaled = wait_status & 127 != 0;
+                info[8..12].copy_from_slice(&(if signaled { 2i32 } else { 1 }).to_le_bytes());
+                info[16..20].copy_from_slice(&(id.pid as i32).to_le_bytes());
+                info[24..28].copy_from_slice(
+                    &(if signaled {
+                        wait_status & 127
+                    } else {
+                        wait_status >> 8
+                    })
+                    .to_le_bytes(),
+                );
             }
         }
+        self.wake_signaled();
     }
 }
 
@@ -537,8 +643,31 @@ pub(super) fn run(
             continue;
         }
         let deadline = tasks.next_deadline().unwrap_or(case_limit).min(case_limit);
-        let interval = Some((deadline - now) as usize);
+        let quantum = if tasks
+            .slots
+            .iter()
+            .filter(|task| task.state == State::Ready)
+            .nth(1)
+            .is_some()
+        {
+            (hz / 100).max(4)
+        } else {
+            u64::MAX
+        };
+        let interval = Some((deadline.saturating_sub(now)).min(quantum).max(1) as usize);
         let active = tasks.active;
+        let stack_limit = tasks.current_limits().stack.soft;
+        if let Err(sig) = tasks.deliver_active() {
+            if tasks.slots[tasks.slots[active].group].id.pid == root.pid {
+                root_stop = Some(Stop::Fault);
+            }
+            tasks.exit_task(active, sig, true, space, fs.descriptors);
+            if let Some(next) = tasks.next_runnable(case_limit, fs.descriptors.pipe_generation()) {
+                tasks.switch(next, space, fs.descriptors);
+                continue;
+            }
+            break;
+        }
         let task = &mut tasks.slots[active];
         let entered_at = constant_clock::ticks();
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
@@ -568,6 +697,7 @@ pub(super) fn run(
                     event.badv
                 );
                 let signal = match event.code {
+                    ecode if suite_vm::past_eof_fault(event.badv, ecode) => 7,
                     8 | 9 => 7,   // address/alignment error: SIGBUS
                     12 => 5,      // breakpoint: SIGTRAP
                     13 | 14 => 4, // illegal or privileged instruction: SIGILL
@@ -579,15 +709,31 @@ pub(super) fn run(
             if task.id.pid == root.pid {
                 root_stop = Some(stop);
             }
-            suite_vm::exit(space, fs.descriptors);
-            tasks.finish(active, status, fs.descriptors);
+            tasks.exit_task(
+                active,
+                status,
+                event.code != 11 || id == 94,
+                space,
+                fs.descriptors,
+            );
+        } else if let Some(runnable) = task.try_socket(fs.descriptors, id, args, hz) {
+            if runnable {
+                continue;
+            }
         } else {
             match id {
-                96 => {
-                    // set_tid_address returns the caller's TID without touching
-                    // userspace. Private-mm exit has no clear/wake observer.
+                96 | 178 => {
+                    if id == 96 {
+                        task.clear_tid = args[0];
+                    }
                     task.complete_syscall(task.id.pid as isize);
                     continue;
+                }
+                98..=100 | 113 | 137 => {
+                    if let Some(value) = tasks.thread_syscall(id, args, hz) {
+                        tasks.slots[active].complete_syscall(value);
+                        continue;
+                    }
                 }
                 101 => {
                     let now = constant_clock::ticks();
@@ -608,13 +754,33 @@ pub(super) fn run(
                         }
                     }
                 }
-                129 | 134 | 135 => {
+                129..=131 | 134 | 135 => {
                     let result = match id {
                         129 => tasks
                             .kill(args[0] as i32, args[1] as u32 as usize)
                             .map_or_else(|errno| errno, |()| 0),
+                        130 | 131 => {
+                            let (tid, sig) = if id == 130 {
+                                (args[0], args[1])
+                            } else {
+                                (args[1], args[2])
+                            };
+                            let found = tasks
+                                .slots
+                                .iter()
+                                .position(|t| t.state.is_live() && t.id.pid == tid);
+                            match found {
+                                Some(i)
+                                    if id == 130
+                                        || tasks.slots[tasks.slots[i].group].id.pid == args[0] =>
+                                {
+                                    tasks.slots[i].signals.send(sig).map_or_else(|e| e, |()| 0)
+                                }
+                                _ => -3,
+                            }
+                        }
                         134 => task.signals.sigaction(
-                            &mut tasks.actions[active],
+                            &mut tasks.actions[task.group],
                             args,
                             UserMemory::load,
                             UserMemory::store,
@@ -627,9 +793,26 @@ pub(super) fn run(
                     if result != 0 {
                         continue;
                     }
-                    // A mask update can make an earlier delivery actionable.
-                    // After cleanup, switch() reselects the runnable task's fds.
-                    if !tasks.deliver_fatal(space, fs.descriptors, root.pid, &mut root_stop) {
+                    if id == 134 && args[1] != 0 {
+                        let group = tasks.slots[active].group;
+                        for (slot, t) in tasks.slots.iter_mut().enumerate() {
+                            if slot != active && t.state.is_live() && t.group == group {
+                                t.signals
+                                    .apply(&tasks.actions[group], args[0] as u32 as usize);
+                            }
+                        }
+                    }
+                    tasks.wake_signaled();
+                    continue;
+                }
+                139 => {
+                    if task.restore_frame().is_err() {
+                        let signal = 11;
+                        if tasks.slots[tasks.slots[active].group].id.pid == root.pid {
+                            root_stop = Some(Stop::Fault);
+                        }
+                        tasks.exit_task(active, signal, true, space, fs.descriptors);
+                    } else {
                         continue;
                     }
                 }
@@ -640,6 +823,34 @@ pub(super) fn run(
                     let value =
                         crate::linux_times::times(args[0], usage, now, hz, UserMemory::store);
                     task.complete_syscall(value);
+                    continue;
+                }
+                163 | 164 | 261 => {
+                    let result = crate::linux_rlimit::syscall(
+                        id,
+                        args,
+                        UserMemory::load,
+                        UserMemory::store,
+                        |pid, resource, change| {
+                            let slot = if pid == 0 {
+                                active
+                            } else {
+                                tasks
+                                    .slots
+                                    .iter()
+                                    .position(|t| {
+                                        t.state != State::Free && t.id.pid == pid as usize
+                                    })
+                                    .ok_or(-3isize)?
+                            };
+                            let group = tasks.slots[slot].group;
+                            tasks.slots[group].limits.apply(resource, change)
+                        },
+                    );
+                    if result == Err(-38) {
+                        missing.record(id);
+                    }
+                    tasks.slots[active].complete_syscall(result.map_or_else(|e| e, |()| 0));
                     continue;
                 }
                 179 => {
@@ -679,8 +890,22 @@ pub(super) fn run(
                     }
                 },
                 221 => {
-                    match task.exec(active, args, space, fs) {
-                        Ok(()) => tasks.actions[active] = Actions::EMPTY,
+                    if active >= LIMIT {
+                        task.complete_syscall(-95); // de-threading a nonleader is not yet supported
+                        continue;
+                    }
+                    match task.exec(active, stack_limit, args, space, fs) {
+                        Ok(()) => {
+                            tasks.actions[active].reset_caught();
+                            task.signals.after_exec();
+                            task.robust = 0;
+                            task.clear_tid = 0;
+                            for worker in &mut tasks.slots[LIMIT..] {
+                                if worker.group == active {
+                                    worker.state = State::Free;
+                                }
+                            }
+                        }
                         Err(error) => task.complete_syscall(error),
                     }
                     // Success resumes at the new ELF entry, never at syscall+4.
@@ -695,6 +920,12 @@ pub(super) fn run(
                         continue;
                     }
                     tasks.slots[tasks.active].state = State::Waiting;
+                }
+                172 => {
+                    let owner = task.group;
+                    let pid = tasks.slots[owner].id.pid;
+                    tasks.slots[active].complete_syscall(pid as isize);
+                    continue;
                 }
                 124 => task.complete_syscall(0), // sched_yield
                 _ => {
@@ -731,9 +962,11 @@ pub(super) fn run(
     // Release every remaining descriptor and mapping before the next case
     // can reuse this batch's shared RAM workspace.
     let reached_limit = constant_clock::ticks() >= case_limit;
-    for task in &tasks.slots {
+    for task in tasks.slots.iter() {
         if task.state.is_live() {
-            fs.descriptors.exit_process(task.id.pid);
+            if task.id.pid == tasks.slots[task.group].id.pid {
+                fs.descriptors.exit_process(task.id.pid);
+            }
             // With no runnable task and no timed wake, the remaining pipe/wait
             // dependencies cannot progress. An earlier root exit is insufficient.
             root_stop = Some(if reached_limit {

@@ -118,10 +118,13 @@ def original_script_probe(group, shell):
     cwd = Path(script["path"]).parent.as_posix()
     if script["path"] != f'/{group["libc"]}/{name}' or shell["cwd"] != cwd:
         raise ValueError(f"unexpected script path or shell cwd for {name}")
+    # LA musl's executable run-*.sh files have no shebang. Its BusyBox ash
+    # follows ENOEXEC through /proc/self/exe and interprets those files.
+    applet = "ash" if (group.get("arch"), group["libc"], group["group"]) == ("la", "musl", "libctest") else "sh"
     return {
         **{key: shell[key] for key in ("path", "bytes", "sha256", "kind")},
         "cwd": cwd, "name": name, "script_probe": True, "original_script": script,
-        "owner": group["cases"][0]["owner"], "argv": ["sh", script["path"]],
+        "owner": group["cases"][0]["owner"], "argv": [applet, script["path"]],
         "status": "not_run", "exit_code": None, "judge_result": None,
         "first_failure": None, "required_interface": None,
     }

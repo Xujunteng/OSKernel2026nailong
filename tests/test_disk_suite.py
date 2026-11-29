@@ -122,6 +122,18 @@ class DiskSuiteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "script path or shell cwd"):
             original_script_probe(group, shell)
 
+    def test_la_musl_libctest_launches_original_script_with_disk_ash(self):
+        script = {"path": "/musl/libctest_testcode.sh"}
+        shell = {"path": "/musl/busybox", "cwd": "/musl", "kind": "elf",
+                 "sha256": "ac" * 32, "bytes": 200}
+        group = {"arch": "la", "libc": "musl", "group": "libctest",
+                 "scripts": [script], "cases": [{"owner": "B"}]}
+        probe = original_script_probe(group, shell)
+        self.assertEqual(installed_busybox_argv(probe)[3:],
+                         [shell["path"], "ash", script["path"]])
+        group["arch"] = "rv"
+        self.assertEqual(original_script_probe(group, shell)["argv"], ["sh", script["path"]])
+
     def test_lua_interpreter_link_preserves_the_original_script_and_libc(self):
         for libc in ("musl", "glibc"):
             shell = {"path": f"/{libc}/busybox", "argv": ["sh", f"/{libc}/lua_testcode.sh"]}

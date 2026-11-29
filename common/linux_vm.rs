@@ -7,9 +7,8 @@ use core::ops::Range;
 
 pub const PAGE: usize = 4096;
 const HEAP_PAGES: usize = 256;
-// RISC-V backs mappings with frames from the general allocator. LoongArch
-// has a fixed 2 MiB arena shared between brk and mmap.
-const MMAP_PAGES: usize = if cfg!(target_arch = "riscv64") {
+// Both disk kernels reserve a 16 MiB mmap window for user allocations.
+const MMAP_PAGES: usize = if cfg!(any(target_arch = "riscv64", target_arch = "loongarch64")) {
     16 * 1024 * 1024 / PAGE
 } else {
     256

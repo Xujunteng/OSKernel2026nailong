@@ -133,6 +133,7 @@ impl Drop for Pci {
 }
 
 impl Transport for Pci {
+    #[cfg(feature = "net-platform")]
     fn name(&self) -> &'static str {
         "pci"
     }
@@ -241,6 +242,7 @@ pub(crate) unsafe fn open() -> Result<Option<Link>, &'static str> {
     driver::Device::open(Pci::open(function, &bars)?).map(Some)
 }
 
+#[cfg(feature = "net-platform")]
 pub(crate) fn probe() {
     // SAFETY: the boot hart owns the initialized address map and NIC.
     if let Some(device) = unsafe { open() }.expect("VirtIO network initialization") {

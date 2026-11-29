@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! LoongArch64 Linux rt_sigframe and FPU extension. Only userspace register
+//! state is serialized. Kernel trap metadata and privilege stay kernel-owned.
+use super::*;
+
+const INFO: usize = 128;
+const MASK: usize = INFO + 40;
+const MCONTEXT: usize = INFO + 176;
+const EXT: usize = MCONTEXT + 272;
+const FPU: usize = EXT + 16;
+const END: usize = FPU + 272;
+const FRAME: usize = END + 16;
+const FPU_MAGIC: u32 = 0x4650_5501;
+const RESTORE: usize = STACK_BASE + USER_REGION_BYTES;
+
+#[repr(align(4096))]
+struct Restorer([u32; PAGE_SIZE / 4]);
+static RESTORER: Restorer = {
+    let mut page = [0; PAGE_SIZE / 4];
+    page[0] = 0x0280_000b | (139 << 10); // addi.w a7,zero,__NR_rt_sigreturn
+    page[1] = 0x002b_0000; // syscall 0
+    Restorer(page)
+};
+
+pub(in crate::la_user_cpu) fn map_sigreturn(space: &mut AddressSpace<'_>) {
+    // SAFETY: this dedicated page contains only the two instructions and
+    // padding; it is read/execute only and lives for the entire boot.
+    unsafe {
+        space.map_user_access(
+            RESTORE,
+            NonNull::from(&RESTORER.0).cast(),
+            true,
+            false,
+            true,
+        )
+    }
+    .expect("sigreturn trampoline mapping");
+}
+
+impl Task {
+    fn push_frame(
+        &mut self,
+        signal: usize,
+        action: crate::la_signals::Action,
+    ) -> Result<(), isize> {
+        let addr = self.context.regs[3].checked_sub(FRAME).ok_or(-14isize)? & !15;
+        let mut frame = [0; FRAME];
+        let ctx = &self.context;
+        frame[..4].copy_from_slice(&(signal as i32).to_le_bytes());
+        if signal == SIGCHLD {
+            frame[..48].copy_from_slice(&self.child_info);
+        }
+        frame[MASK..MASK + 8].copy_from_slice(&self.signals.blocked.to_le_bytes());
+        frame[INFO + 24..INFO + 28].copy_from_slice(&2u32.to_le_bytes()); // disabled alternate stack
+        frame[MCONTEXT..MCONTEXT + 8].copy_from_slice(&ctx.pc.to_le_bytes());
+        for (out, reg) in frame[MCONTEXT + 8..MCONTEXT + 264]
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(ctx.regs)
+        {
+            *out = reg.to_le_bytes();
+        }
+        frame[MCONTEXT + 264..MCONTEXT + 268].copy_from_slice(&1u32.to_le_bytes()); // SC_USED_FP
+        frame[EXT..EXT + 4].copy_from_slice(&FPU_MAGIC.to_le_bytes());
+        frame[EXT + 4..EXT + 8].copy_from_slice(&((END - EXT) as u32).to_le_bytes());
+        for (out, reg) in frame[FPU..FPU + 256]
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(ctx.fp)
+        {
+            *out = reg.to_le_bytes();
+        }
+        let fcc = ctx
+            .fcc
+            .iter()
+            .enumerate()
+            .fold(0u64, |bits, (i, b)| bits | (u64::from(*b & 1) << (i * 8)));
+        frame[FPU + 256..FPU + 264].copy_from_slice(&fcc.to_le_bytes());
+        frame[FPU + 264..FPU + 268].copy_from_slice(&ctx.fcsr.to_le_bytes());
+        UserMemory::store(addr, &frame)?;
+        self.signals.consume(signal);
+        let block = if action.flags & 0x4000_0000 != 0 {
+            0
+        } else {
+            1u64 << (signal - 1)
+        };
+        self.signals
+            .restore_mask(self.signals.blocked | action.mask | block);
+        self.context.pc = action.handler as usize;
+        self.context.regs[1] = RESTORE;
+        self.context.regs[3] = addr;
+        self.context.regs[4] = signal;
+        self.context.regs[5] = addr;
+        self.context.regs[6] = addr + INFO;
+        Ok(())
+    }
+
+    pub(super) fn restore_frame(&mut self) -> Result<(), isize> {
+        let mut frame = [0; FRAME];
+        let addr = self.context.regs[3];
+        if !addr.is_multiple_of(16) {
+            return Err(-14);
+        }
+        UserMemory::load(addr, &mut frame)?;
+        let word = |i: usize| u64::from_le_bytes(frame[i..i + 8].try_into().unwrap());
+        let u32_at = |i: usize| u32::from_le_bytes(frame[i..i + 4].try_into().unwrap());
+        let pc = word(MCONTEXT) as usize;
+        if pc >= crate::la::mm::USER_END
+            || !pc.is_multiple_of(4)
+            || u32_at(EXT) != FPU_MAGIC
+            || u32_at(EXT + 4) as usize != END - EXT
+            || u32_at(END) != 0
+            || u32_at(END + 4) != 0
+        {
+            return Err(-14);
+        }
+        for (i, reg) in self.context.regs.iter_mut().enumerate().skip(1) {
+            *reg = word(MCONTEXT + 8 + i * 8) as usize;
+        }
+        self.context.pc = pc;
+        for (i, reg) in self.context.fp.iter_mut().enumerate() {
+            *reg = word(FPU + i * 8);
+        }
+        self.context.fcc = word(FPU + 256).to_le_bytes().map(|b| b & 1);
+        self.context.fcsr = u32_at(FPU + 264);
+        self.signals.restore_mask(word(MASK));
+        Ok(())
+    }
+}
+
+impl Tasks<'_> {
+    pub(super) fn wake_signaled(&mut self) {
+        for task in self.slots.iter_mut() {
+            let fatal = task.signals.fatal().is_some();
+            let Some(signal) = task
+                .signals
+                .caught_ready()
+                .or(if fatal { Some(9) } else { None })
+            else {
+                continue;
+            };
+            match task.state {
+                State::Sleeping(_) if task.socket_wait.is_some() => {
+                    if self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0 {
+                        task.socket_wait = None;
+                        task.complete_syscall(-4);
+                    }
+                }
+                State::Futex { .. } | State::Sleeping(_) => task.context.regs[4] = -4isize as usize,
+                State::PipeWait(_) | State::Waiting => {
+                    if self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0 {
+                        task.complete_syscall(-4);
+                    }
+                }
+                State::SignalWait { mask, .. } if task.signals.waited(mask).is_none() => {
+                    task.complete_syscall(-4)
+                }
+                State::SignalWait { .. } => (),
+                _ => continue,
+            }
+            task.state = State::Ready;
+        }
+    }
+
+    pub(super) fn deliver_active(&mut self) -> Result<(), i32> {
+        let task = &mut self.slots[self.active];
+        if let Some(signal) = task.signals.fatal() {
+            crate::suite::reportln!(
+                "[la-signal] terminate pid={} parent={} signal={} state={:?}",
+                task.id.pid,
+                task.id.parent_pid,
+                signal,
+                task.state
+            );
+            return Err(signal);
+        }
+        if let Some(sig) = task.signals.caught_ready() {
+            let action = self.actions[task.group].0[sig - 1];
+            task.push_frame(sig, action).map_err(|_| 11)?;
+            if action.flags & 0x8000_0000 != 0 {
+                self.actions[task.group].0[sig - 1] = crate::la_signals::Action::default();
+                let group = task.group;
+                for peer in self.slots.iter_mut().filter(|t| t.group == group) {
+                    peer.signals.apply(&self.actions[group], sig);
+                }
+            }
+        }
+        Ok(())
+    }
+}
