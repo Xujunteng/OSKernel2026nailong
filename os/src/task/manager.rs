@@ -26,6 +26,11 @@ impl TaskManager {
     }
     ///Add a task to `TaskManager`
     pub fn add(&mut self, task: Arc<TaskControlBlock>) {
+        #[cfg(feature = "disk-suite")]
+        if task.inner_exclusive_access().scheduling.priority != 0 {
+            self.enqueue_rt(task, false);
+            return;
+        }
         self.ready_queue.push_back(task);
     }
     fn wake_due(&mut self, now: usize) {
@@ -127,6 +132,17 @@ pub(super) fn discard_case_tasks() {
 
 #[cfg(feature = "disk-suite")]
 impl TaskManager {
+    // Keep runnable tasks in descending priority order. A FIFO task preempted
+    // by a higher priority retains its place ahead of equal-priority peers.
+    fn enqueue_rt(&mut self, task: Arc<TaskControlBlock>, front_of_priority: bool) {
+        let priority = task.inner_exclusive_access().scheduling.priority;
+        let index = self.ready_queue.partition_point(|other| {
+            let other = other.inner_exclusive_access().scheduling.priority;
+            other > priority || (other == priority && !front_of_priority)
+        });
+        self.ready_queue.insert(index, task);
+    }
+
     fn wake_futex(&mut self, key: &FutexKey, maximum: usize) -> usize {
         let mut count = 0;
         let mut i = 0;
@@ -187,4 +203,42 @@ pub(super) fn remove_group(tgid: usize) {
     let mut manager = TASK_MANAGER.exclusive_access();
     manager.ready_queue.retain(|p| p.tgid() != tgid);
     manager.sleeping.retain(|(_, p)| p.tgid() != tgid);
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn has_higher_priority_ready(priority: i32) -> bool {
+    TASK_MANAGER
+        .exclusive_access()
+        .ready_queue
+        .front()
+        .is_some_and(|next| next.inner_exclusive_access().scheduling.priority > priority)
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn enqueue_preempted(task: Arc<TaskControlBlock>) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    if task.inner_exclusive_access().scheduling.priority != 0 {
+        manager.enqueue_rt(task, true);
+    } else {
+        manager.add(task);
+    }
+}
+
+/// Linux places a task whose real-time priority is lowered at the front of
+/// its new priority, and one whose priority is raised at the back.
+#[cfg(feature = "disk-suite")]
+pub(super) fn reprioritize(task: &Arc<TaskControlBlock>, old: i32, new: i32) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    if let Some(i) = manager
+        .ready_queue
+        .iter()
+        .position(|t| Arc::ptr_eq(t, task))
+    {
+        let task = manager.ready_queue.remove(i).unwrap();
+        if new == 0 {
+            manager.add(task);
+        } else {
+            manager.enqueue_rt(task, new < old);
+        }
+    }
 }

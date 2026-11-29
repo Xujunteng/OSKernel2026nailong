@@ -33,6 +33,8 @@ pub struct TaskControlBlockInner {
     pub children: Vec<Arc<TaskControlBlock>>,
     pub exit_code: i32,
     #[cfg(feature = "disk-suite")]
+    pub(crate) scheduling: super::disk_suite::sched::Scheduling,
+    #[cfg(feature = "disk-suite")]
     pub cpu_times: crate::linux_times::CpuTimes,
     // Dispatch starts a fresh interval; trap entry/return divide it by privilege.
     #[cfg(feature = "disk-suite")]
@@ -137,6 +139,8 @@ impl TaskControlBlock {
                     parent: None,
                     children: Vec::new(),
                     exit_code: 0,
+                    #[cfg(feature = "disk-suite")]
+                    scheduling: Default::default(),
                     #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
                     #[cfg(feature = "disk-suite")]
@@ -255,6 +259,8 @@ impl TaskControlBlock {
                     parent: (!thread).then(|| Arc::downgrade(self)),
                     children: Vec::new(),
                     exit_code: 0,
+                    #[cfg(feature = "disk-suite")]
+                    scheduling: parent.scheduling.child(),
                     #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
                     #[cfg(feature = "disk-suite")]

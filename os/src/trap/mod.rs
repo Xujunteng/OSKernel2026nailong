@@ -20,8 +20,10 @@ use crate::config::TRAMPOLINE;
 use crate::syscall::syscall;
 #[cfg(not(feature = "disk-suite"))]
 use crate::task::exit_current_and_run_next;
+#[cfg(not(feature = "disk-suite"))]
+use crate::task::suspend_current_and_run_next;
 use crate::task::wake_sleepers;
-use crate::task::{current_task, current_trap_cx, suspend_current_and_run_next};
+use crate::task::{current_task, current_trap_cx};
 use core::arch::{asm, global_asm};
 use riscv::interrupt::{Exception, Interrupt, Trap};
 use riscv::register::{mtvec::TrapMode, scause, sie, stval, stvec};
@@ -144,6 +146,9 @@ pub fn trap_handler() -> ! {
             if crate::task::disk_suite::expired() {
                 crate::task::disk_suite::exit(crate::suite::Outcome::Timeout);
             }
+            #[cfg(feature = "disk-suite")]
+            crate::task::preempt_current();
+            #[cfg(not(feature = "disk-suite"))]
             suspend_current_and_run_next();
         }
         _ => {
@@ -169,7 +174,10 @@ pub fn trap_return() -> ! {
     }
 
     #[cfg(feature = "disk-suite")]
-    crate::task::disk_suite::signals::deliver_current();
+    {
+        crate::task::preempt_for_ready_rt();
+        crate::task::disk_suite::signals::deliver_current();
+    }
     set_user_trap_entry();
     let (trap_cx_ptr, user_satp) = {
         let task = current_task().expect("return to a user task");

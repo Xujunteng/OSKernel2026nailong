@@ -49,6 +49,29 @@ pub use processor::{
 pub use wait::WaitQueue;
 /// Suspend the current 'Running' task and run the next task in task list.
 pub fn suspend_current_and_run_next() {
+    requeue_current_and_run_next(add_task);
+}
+
+#[cfg(feature = "disk-suite")]
+pub(crate) fn preempt_current() {
+    requeue_current_and_run_next(manager::enqueue_preempted);
+}
+
+/// A newly awakened RT task also preempts on the syscall return path, even
+/// when its wakeup was caused by user I/O or a futex and not a timer tick.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn preempt_for_ready_rt() {
+    let priority = current_task()
+        .unwrap()
+        .inner_exclusive_access()
+        .scheduling
+        .priority;
+    if manager::has_higher_priority_ready(priority) {
+        preempt_current();
+    }
+}
+
+fn requeue_current_and_run_next(enqueue: fn(Arc<TaskControlBlock>)) {
     // There must be an application running.
     let task = take_current_task().unwrap();
 
@@ -60,8 +83,7 @@ pub fn suspend_current_and_run_next() {
     drop(task_inner);
     // ---- release current PCB
 
-    // push back to ready queue.
-    add_task(task);
+    enqueue(task);
     // jump to scheduling cycle
     // SAFETY: the saved context belongs to the queued, live task.
     unsafe { schedule(task_cx_ptr) };

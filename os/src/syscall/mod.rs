@@ -57,7 +57,9 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         return result;
     }
     match id {
-        101 => crate::task::disk_suite::nanosleep(args[0], args[1]),
+        101 => crate::task::disk_suite::clock::sleep(1, 0, args[0], args[1]),
+        113 | 114 => crate::task::disk_suite::clock::read(args[0] as i32, id == 114, args[1]),
+        115 => crate::task::disk_suite::clock::sleep(args[0] as i32, args[1], args[2], args[3]),
         SYSCALL_EXIT => sys_exit((args[0] & 0xff) as i32),
         94 => crate::task::disk_suite::exit_group((args[0] & 0xff) as i32),
         96 => {
@@ -70,6 +72,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         100 => crate::task::disk_suite::robust::get(args[0] as i32, args[1], args[2]),
         SYSCALL_YIELD => sys_yield(),
         116 => crate::disk::read_syslog(args[0] as i32, args[1], args[2] as i32),
+        118..=123 | 125 | 126 => crate::task::disk_suite::sched::syscall(id, args),
         129 => signals::kill(args[0], args[1]),
         130 => signals::tkill(None, args[0], args[1]),
         131 => signals::tkill(Some(args[0] as i32), args[1], args[2]),
@@ -111,7 +114,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         179 => crate::disk::sysinfo(args[0]),
         194 => crate::mm::sysv_shm::get(args[0] as i32, args[1], args[2]),
         195 => crate::mm::sysv_shm::control(args[0] as i32, args[1], args[2]),
-        196 | 197 | 214 | 215 | 222 | 226 => crate::task::current_task()
+        196 | 197 | 214 | 215 | 222 | 226 | 228 | 229 => crate::task::current_task()
             .expect("suite task")
             .inner_exclusive_access()
             .memory_set

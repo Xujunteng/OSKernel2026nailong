@@ -96,6 +96,16 @@ impl PageTable {
         }
     }
 
+    /// Materialize private writable reservations without writing a byte or
+    /// changing read-only permissions. An existing exclusive PTE needs no work.
+    pub(in crate::mm) fn prefault_private_write(&self, vpn: VirtPageNum) -> bool {
+        self.find_pte(vpn).is_some_and(|pte| {
+            pte.bits & PRIVATE_WRITABLE != PRIVATE_WRITABLE
+                || pte.writable()
+                || pte.resolve_private_store()
+        })
+    }
+
     pub(in crate::mm) fn resolve_private_store(&self, vpn: VirtPageNum) -> bool {
         self.find_pte(vpn)
             .is_some_and(PageTableEntry::resolve_private_store)

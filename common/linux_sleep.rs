@@ -10,6 +10,15 @@ pub fn deadline(
     frequency: u64,
     read_user: impl FnOnce(usize, &mut [u8]) -> Result<(), isize>,
 ) -> Result<u64, isize> {
+    let interval = read_timespec(request, read_user)?;
+    Ok(now.saturating_add(ticks(interval, frequency)?))
+}
+
+/// Linux's signed, 64-bit timespec ABI. Reject malformed requests before waiting.
+pub fn read_timespec(
+    request: usize,
+    read_user: impl FnOnce(usize, &mut [u8]) -> Result<(), isize>,
+) -> Result<core::time::Duration, isize> {
     if request == 0 {
         return Err(-14); // EFAULT
     }
@@ -20,13 +29,18 @@ pub fn deadline(
     if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
         return Err(-22); // EINVAL
     }
+    Ok(core::time::Duration::new(seconds as u64, nanos as u32))
+}
+
+/// Round durations up to complete timer ticks, saturating distant deadlines.
+pub fn ticks(interval: core::time::Duration, frequency: u64) -> Result<u64, isize> {
     if frequency == 0 {
-        return Err(-5); // EIO: no usable timebase
+        return Err(-5);
     }
     let hz = u128::from(frequency);
-    let ticks = seconds as u128 * hz + (nanos as u128 * hz).div_ceil(1_000_000_000);
-    // An unrepresentably distant deadline must not wrap and wake the task now.
-    Ok(now.saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX)))
+    let ticks = u128::from(interval.as_secs()) * hz
+        + (u128::from(interval.subsec_nanos()) * hz).div_ceil(1_000_000_000);
+    Ok(u64::try_from(ticks).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]

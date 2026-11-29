@@ -494,7 +494,59 @@ impl GuestVm {
         Ok(())
     }
 
+    /// This single-hart suite runs with root credentials and has no swap or
+    /// eviction. Mappings own their frames until unmap/exec, so residency needs
+    /// no extra reference that could outlive a mapping. Private writable pages
+    /// still require a real prefault: a zero or shared COW leaf can allocate.
+    fn lock_memory(
+        &self,
+        table: &PageTable,
+        address: usize,
+        len: usize,
+        lock: bool,
+    ) -> Result<(), isize> {
+        let start = address & !(PAGE - 1);
+        let end = address
+            .checked_add(len)
+            .and_then(|end| end.checked_next_multiple_of(PAGE))
+            .ok_or(-22isize)?;
+        if start == end {
+            return Ok(());
+        }
+        if end > super::USER_END {
+            return Err(ENOMEM);
+        }
+        let range = (start..end).step_by(PAGE);
+        // Verify the whole range first. munlock accepts a reserved VMA even
+        // when PROT_NONE or a file's EOF leaves it without an accessible PTE.
+        for addr in range.clone() {
+            let vpn = VirtAddr::from(addr).floor();
+            let flags = table
+                .translate(vpn)
+                .map_or(PTEFlags::empty(), |p| p.flags());
+            let mapped = self.layout.page_prot(addr).is_some() || flags.contains(PTEFlags::U);
+            if !mapped || (lock && !flags.contains(PTEFlags::V | PTEFlags::U)) {
+                return Err(ENOMEM);
+            }
+        }
+        if lock {
+            for addr in range {
+                if !table.prefault_private_write(VirtAddr::from(addr).floor()) {
+                    // POSIX mlock reports EAGAIN if a valid mapping could not
+                    // be populated. Already populated pages keep their data.
+                    return Err(-11);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn syscall(&mut self, table: &mut PageTable, id: usize, args: [usize; 6]) -> isize {
+        if id == 228 || id == 229 {
+            return self
+                .lock_memory(table, args[0], args[1], id == 228)
+                .map_or_else(|e| e, |()| 0);
+        }
         if id == 196 {
             return self.shmat(table, args).unwrap_or_else(|e| e);
         }
