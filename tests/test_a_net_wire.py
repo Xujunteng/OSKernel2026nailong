@@ -20,22 +20,17 @@ class EthernetProtocolTests(unittest.TestCase):
                 '[source.vendored-sources]\n'
                 f'directory = {json.dumps(str(ROOT / "vendor"), ensure_ascii=False)}\n'
             )
-            dependency = next(
-                line for line in (ROOT / "Cargo.toml").read_text().splitlines()
-                if line.startswith("smoltcp = ")
-            ).replace(", optional = true", "")
-            (workspace / "Cargo.toml").write_text(
-                '[package]\nname = "nailong-kernel"\nversion = "0.1.0"\nedition = "2024"\n'
-                f'[lib]\npath = {json.dumps(str(ROOT / "tests/fixtures/a_net_wire.rs"), ensure_ascii=False)}\n'
-                f'[dependencies]\n{dependency}\n'
-            )
+            # Use the production dependency graph with the checked-in lockfile.
+            manifest = (ROOT / "Cargo.toml").read_text()
+            fixture = json.dumps(str(ROOT / "tests/fixtures/a_net_wire.rs"), ensure_ascii=False)
+            (workspace / "Cargo.toml").write_text(manifest + f'\n[lib]\npath = {fixture}\n')
             shutil.copyfile(ROOT / "Cargo.lock", workspace / "Cargo.lock")
             env = os.environ.copy()
             for name in ("CARGO_BUILD_TARGET", "CARGO_TARGET_DIR", "RUSTFLAGS",
                          "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"):
                 env.pop(name, None)
             result = subprocess.run(
-                ["cargo", "test", "--offline", "--locked", "--lib"],
+                ["cargo", "test", "--offline", "--locked", "--lib", "--features", "net-platform"],
                 cwd=workspace, env=env, capture_output=True, text=True, timeout=90,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

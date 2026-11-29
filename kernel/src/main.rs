@@ -138,6 +138,12 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
 
     #[cfg(not(any(feature = "boot-panic", feature = "boot-fault")))]
     {
+        #[cfg(feature = "la-suite")]
+        // SAFETY: direct physical addressing is still active. QEMU reserves
+        // the 1 MiB below the kernel exclusively for its boot device tree.
+        unsafe {
+            la::entropy::init_fdt_seed(dtb);
+        }
         #[cfg(any(
             feature = "la-platform",
             feature = "la-entropy",

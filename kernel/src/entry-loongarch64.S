@@ -17,7 +17,7 @@ _start:
     la.local $t0, __boot_exception
     csrwr $t0, 0xc
     csrrd $a0, 0x20
-    # QEMU v8.2.2 virt places the FDT at physical 1 MiB; not parsed yet.
+    # QEMU virt direct boot places the FDT at physical 1 MiB.
     li.d $a1, 0x100000
     bl rust_main
 .Lpark:

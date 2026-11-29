@@ -18,7 +18,9 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-ini
 WORKDIR /work
 # ch5 host procedural macros require a C linker, unlike the old boot-only crate.
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+    gcc-13-loongarch64-linux-gnu=13.3.0-6ubuntu2~24.04cross1 \
     && rm -rf /var/lib/apt/lists/*
+ENV LA_JITTER_CC=loongarch64-linux-gnu-gcc-13
 # QEMU's bundled default is OpenSBI 1.3; use the explicitly pinned 1.7 package.
 ENV SBI=/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin
 COPY . .

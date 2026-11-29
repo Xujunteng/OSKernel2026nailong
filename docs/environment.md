@@ -5,10 +5,11 @@
 | 组件 | 固定/实测版本 | 说明 |
 |---|---|---|
 | Rust/Cargo | 1.99.1 | 当前ch5上游采用stable，本版本已实际构建，无需换nightly |
-| Rust目标 | riscv64gc-unknown-none-elf、loongarch64-unknown-none | 自带core与rust-lld，不需交叉GCC、rust-src或cargo-binutils |
+| Rust目标 | riscv64gc-unknown-none-elf、loongarch64-unknown-none | 自带 core 与 rust-lld，LA 用户程序的 CPU 抖动采集器另用交叉 GCC |
 | QEMU | 8.2.2，Ubuntu1:8.2.2+ds-0ubuntu1.18 | RV128MiB、LA1GiB、单hart；本地基线，不冒称本届官方固定版本 |
 | OpenSBI | 1.7，Ubuntu1.7-1~24.04.1 | RV generic/fw_dynamic.bin；LA直接ELF，无SBI |
 | C链接器 | Ubuntu gcc13.3（宿主已有） | ch5依赖中的宿主过程宏需要cc；裸机链接仍用rust-lld |
+| LA 交叉 C 编译器 | Ubuntu GCC 13.3.0，binutils 2.42 | LA 的 CPU 抖动采集器按上游要求使用 `-O0`，与 Rust 内核链接 |
 | GDB | gdb-multiarch15.1 | RV/LA基本断点已验证，LA完整寄存器描述有历史警告 |
 | Make/Python | 4.3 / 3.12.3 | Python监督器为标准库 |
 
@@ -18,6 +19,10 @@ README的rustup命令安装明确1.99.1及两个目标，保留系统默认配�
 
 helper仅支持Ubuntu24.04 amd64并复用宿主基本动态库。缺工具可在团队授权系统安装时使用Ubuntu的make/python3/git/qemu-system-misc/opensbi/gdb-multiarch/gcc/libc6-dev；先复用已有可用版本，不自动升级。固定旧包被归档后helper明确失败，不能静默换到未知固件或镜像。
 
+LA 用户程序套件优先从 VirtIO RNG 取得 `AT_RANDOM`。按公开参数启动时没有这个设备，QEMU 9.2.1 在设备树 `/chosen/rng-seed` 提供宿主生成的种子。WSL 现有的 QEMU 8.2.2 缺少该字段，此时使用 Jitterentropy 测量执行时间抖动。采集器通过启动与连续健康检查后，内核才用该密钥为每次装载派生 16 字节。用 `python3 scripts/test-b-exec-random.py --arch la --no-la-rng --output build/exec-random-la` 可以比较两次冷启动和各自再次 exec 的结果。
+
+Ubuntu 24.04 可安装 `gcc-13-loongarch64-linux-gnu` 并设置 `export LA_JITTER_CC=loongarch64-linux-gnu-gcc-13`。公开工具链提供 `loongarch64-linux-gnu-gcc`，可以直接构建。
+
 ## 根构建接口
 
 make all生成RV ch5和LA探路两个ELF；build仍仅RV，build-la仅LA。os/user有各自RV链接配置，根Cargo只用于LA。Make显式目标/target-dir并清空RUSTFLAGS、CARGO_ENCODED_RUSTFLAGS和对应target flags，防止继承环境替换链接脚本。应用表只写target的OUT_DIR，每个用户ELF/CH5_INIT_APP变化会重链；不沿用上游安装工具或覆盖initproc产物的做法。
@@ -26,7 +31,7 @@ make all生成RV ch5和LA探路两个ELF；build仍仅RV，build-la仅LA。os/us
 
 ## 容器
 
-Dockerfile使用[Canonical官方ECR](https://gallery.ecr.aws/ubuntu/ubuntu)的Ubuntu24.04固定摘要：`sha256:c7961894220d8080d1cfe3e885299049fe90eed4715f78ff9a9a784e5d800359`。Rust/QEMU/OpenSBI/GDB固定，基础库/宿主gcc按Ubuntu安全更新，不宣称整镜像位级一致。旧镜像缺cc已实证，新配置只补过程宏必需的gcc/libc6-dev。另实测QEMU默认固件banner是OpenSBI1.3，虽然已安装1.7包；Docker现用SBI环境变量显式指定1.7的generic/fw_dynamic.bin，最终版本以串口banner核对。此前1.3的通过记录只作额外兼容证据，不与最终固定环境混称。
+Dockerfile使用[Canonical官方ECR](https://gallery.ecr.aws/ubuntu/ubuntu)的Ubuntu24.04固定摘要：`sha256:c7961894220d8080d1cfe3e885299049fe90eed4715f78ff9a9a784e5d800359`。Rust/QEMU/OpenSBI/GDB固定，基础库/宿主gcc按Ubuntu安全更新，不宣称整镜像位级一致。镜像提供过程宏所需的 gcc/libc6-dev 和编译 LA 抖动采集器的交叉 GCC。另实测QEMU默认固件banner是OpenSBI1.3，虽然已安装1.7包；Docker现用SBI环境变量显式指定1.7的generic/fw_dynamic.bin，最终版本以串口banner核对。此前1.3的通过记录只作额外兼容证据，不与最终固定环境混称。
 
 ```bash
 git archive HEAD -o /tmp/nailong-ch5-context.tar

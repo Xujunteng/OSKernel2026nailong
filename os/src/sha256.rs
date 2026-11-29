@@ -80,8 +80,7 @@ pub fn digest(bytes: &[u8]) -> [u8; 32] {
 
 /// HMAC-SHA-256 keyed by the private boot key, truncated to the AT_RANDOM size.
 /// The counter is unique within a boot and encoded in network byte order.
-#[cfg(any(target_arch = "riscv64", test))]
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)] // Boot-only profiles use the hashing code without an exec stack.
 pub(crate) fn exec_random_block(key: &[u8; 32], counter: u64) -> [u8; 16] {
     let mut inner = [0x36; 64 + 8];
     let mut outer = [0x5c; 64 + 32];

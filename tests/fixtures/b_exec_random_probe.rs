@@ -5,6 +5,33 @@
 
 use core::arch::{asm, global_asm};
 
+#[cfg(probe_fingerprints)]
+#[path = "../../os/src/sha256.rs"]
+mod sha256;
+
+/// Publish a domain-separated commitment only from this disposable test ELF.
+/// Identical samples at any of the four entries must have identical digests.
+#[cfg(probe_fingerprints)]
+fn report_fingerprint(sample: &[u8; 16]) {
+    const DOMAIN: &[u8] = b"nailong exec-random probe v1\0";
+    let mut input = [0u8; DOMAIN.len() + 16];
+    input[..DOMAIN.len()].copy_from_slice(DOMAIN);
+    input[DOMAIN.len()..].copy_from_slice(sample);
+    let digest = sha256::digest(&input);
+    const PREFIX: &[u8] = b"probe AT_RANDOM sha256 ";
+    let mut line = [b'\n'; PREFIX.len() + 64 + 1];
+    line[..PREFIX.len()].copy_from_slice(PREFIX);
+    let alphabet = b"0123456789abcdef";
+    for (pair, byte) in line[PREFIX.len()..].chunks_exact_mut(2).zip(digest) {
+        pair[0] = alphabet[usize::from(byte >> 4)];
+        pair[1] = alphabet[usize::from(byte & 15)];
+    }
+    check(
+        sys(64, 1, line.as_ptr() as usize, line.len()) == line.len() as isize,
+        23,
+    );
+}
+
 const PATH: &[u8] = b"/exec-random\0";
 const ARG0: &[u8] = b"second-image\0";
 const ARG1: &[u8] = b"check-auxv\0";
@@ -143,6 +170,11 @@ extern "C" fn inspect(stack: *const usize) -> ! {
         19,
     );
     check(saved != bytes && pid == isize::from_ne_bytes(saved_pid), 20);
+    #[cfg(probe_fingerprints)]
+    {
+        report_fingerprint(&saved);
+        report_fingerprint(&bytes);
+    }
     let msg = b"fresh 16-byte AT_RANDOM and argv/envp verified across execve\n";
     check(
         sys(64, 1, msg.as_ptr() as usize, msg.len()) == msg.len() as isize,

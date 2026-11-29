@@ -1,5 +1,5 @@
 //! SPDX-License-Identifier: GPL-3.0-only
-//! Polled VirtIO PCI entropy device for the LoongArch boot hart.
+//! Boot-hart entropy for LoongArch VirtIO and userspace exec.
 
 use super::constant_clock::{frequency, ticks};
 use super::mm::dma_address;
@@ -303,8 +303,100 @@ pub(crate) unsafe fn fill(output: &mut [u8]) -> Result<usize, Error> {
     }
 }
 
+#[cfg(feature = "la-suite")]
+enum BootKey {
+    Uninitialized,
+    Failed,
+    Ready { key: [u8; 32], sequence: u64 },
+}
+
+#[cfg(feature = "la-suite")]
+static mut BOOT_KEY: BootKey = BootKey::Uninitialized;
+
+#[cfg(feature = "la-suite")]
+/// Consume the host-provided device-tree seed before the kernel enables paging.
+///
+/// # Safety
+/// Called once in direct addressing mode on the boot hart, with exclusive access
+/// to QEMU virt's writable boot FDT slot (1 MiB immediately below the kernel).
+pub(crate) unsafe fn init_fdt_seed(dtb: usize) {
+    const SLOT_BYTES: usize = 1024 * 1024;
+    // SAFETY: the board reserves and initializes this slot in low RAM.
+    let slot = unsafe { core::slice::from_raw_parts_mut(dtb as *mut u8, SLOT_BYTES) };
+    if let Some(key) = take_fdt_key(slot) {
+        // SAFETY: the boot hart owns this state before the first ELF is loaded.
+        unsafe { *addr_of_mut!(BOOT_KEY) = BootKey::Ready { key, sequence: 0 } };
+        crate::println!("[la-entropy] exec seed ready: FDT /chosen/rng-seed");
+    }
+}
+
+#[cfg(feature = "la-suite")]
+fn take_fdt_key(slot: &mut [u8]) -> Option<[u8; 32]> {
+    // Bound every header-supplied range to the declared blob first. This also
+    // protects the vendored parser's u32 end-offset calculations from overflow.
+    let header = slot.get(..40)?;
+    let word = |offset| u32::from_be_bytes(header[offset..offset + 4].try_into().unwrap()) as usize;
+    let size = word(4);
+    if size < 40 || size > slot.len() || word(8) + word(36) > size || word(12) + word(32) > size {
+        return None;
+    }
+    let tree = fdt::Fdt::new_unaligned_fallible(&slot[..size]).ok()?;
+    let seed = tree
+        .find_node("/chosen")
+        .ok()??
+        .raw_property("rng-seed")
+        .ok()??
+        .value;
+    let key = (seed.len() >= 32 && seed.iter().any(|&byte| byte != 0))
+        .then(|| crate::sha256::digest(seed));
+    let offset = seed.as_ptr().addr() - slot.as_ptr().addr();
+    let end = offset + seed.len();
+    // The raw seed is no longer needed. The kernel's direct-map aliases are
+    // PLV0-only and the FDT slot is excluded from PLV3 backing pages.
+    for byte in &mut slot[offset..end] {
+        // SAFETY: each byte is in the validated property and exclusively owned.
+        unsafe { write_volatile(byte, 0) };
+    }
+    key
+}
+
+#[cfg(feature = "la-suite")]
+fn boot_random() -> Result<Option<[u8; 16]>, &'static str> {
+    unsafe extern "C" {
+        // Writes the entire kernel-private seed only after the startup and
+        // continuous health checks pass. Does not retain the output pointer.
+        fn nailong_jitter_seed(output: *mut u8) -> i32;
+    }
+    // SAFETY: the only caller constructs an ELF stack on the boot hart with
+    // PLV3 stopped. No interrupt handler or other hart accesses this state.
+    let state = unsafe { &mut *addr_of_mut!(BOOT_KEY) };
+    if matches!(state, BootKey::Uninitialized) {
+        let mut key = [0u8; 32];
+        // SAFETY: the collector has exclusive access to 32 writable bytes.
+        let error = unsafe { nailong_jitter_seed(key.as_mut_ptr()) };
+        *state = if error == 0 {
+            crate::println!("[la-entropy] exec seed ready: CPU jitter");
+            BootKey::Ready { key, sequence: 0 }
+        } else {
+            crate::println!("[la-entropy] CPU jitter unavailable ({})", error);
+            BootKey::Failed
+        };
+    }
+
+    let BootKey::Ready { key, sequence } = state else {
+        // As on machines without a seed, omit AT_RANDOM. Never emit
+        // predictable bytes or reset the sequence to service a failed read.
+        return Ok(None);
+    };
+    *sequence = sequence
+        .checked_add(1)
+        .ok_or("exec random counter exhausted")?;
+    Ok(Some(crate::sha256::exec_random_block(key, *sequence)))
+}
+
 /// The single-hart suite builds both initial and exec stacks while user
-/// execution is stopped. Only publish AT_RANDOM after a complete device read.
+/// execution is stopped. Prefer the device when present, otherwise use
+/// a boot key from the FDT seed or the CPU jitter collector.
 #[cfg(feature = "la-suite")]
 pub(crate) fn exec_random() -> Result<Option<[u8; 16]>, &'static str> {
     let mut bytes = [0; 16];
@@ -313,7 +405,7 @@ pub(crate) fn exec_random() -> Result<Option<[u8; 16]>, &'static str> {
         // SAFETY: the boot hart owns the queue and has interrupts masked here.
         match unsafe { fill(&mut bytes[offset..]) } {
             Ok(count) => offset += count, // fill rejects zero and oversized completions
-            Err(Error::Unavailable) => return Ok(None),
+            Err(Error::Unavailable) => return boot_random(),
             Err(_) => return Err("LoongArch exec entropy read failed"),
         }
     }

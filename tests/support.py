@@ -26,8 +26,8 @@ def qemu_environment():
 
 def copy_build_tree(destination):
     destination = Path(destination)
-    for name in ("kernel", "os", "user", "vendor", ".cargo", "scripts", "tools", "common"):
+    for name in ("kernel", "os", "user", "vendor", ".cargo", "scripts", "tools", "common", "third_party"):
         shutil.copytree(ROOT / name, destination / name,
                         ignore=shutil.ignore_patterns("target", "__pycache__"))
-    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "Makefile", ".gitignore"):
+    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "build.rs", "Makefile", ".gitignore"):
         shutil.copyfile(ROOT / name, destination / name)

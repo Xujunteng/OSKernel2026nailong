@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![no_std]
 
+extern crate std;
+pub(crate) use std::println;
+
 #[path = "../../common/net_wire.rs"]
 mod net_wire;
 #[path = "../../common/net_wire_probe.rs"]
