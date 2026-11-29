@@ -20,6 +20,8 @@ pub(crate) use rv_vfs::{
 };
 
 #[cfg(feature = "disk-suite")]
+pub(crate) use vfs::MAX_FDS;
+#[cfg(feature = "disk-suite")]
 pub(crate) use vfs::memory::MemoryPages;
 
 use crate::sync::UPSafeCell;

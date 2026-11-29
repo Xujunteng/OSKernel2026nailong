@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Resource limits for RISC-V disk processes. Threads share the process limit;
-//! fork copies it and exec uses the soft limit when building the next image.
+//! Resource limits for RISC-V disk processes. Threads share all process limits;
+//! fork copies them and exec retains them while applying the stack soft limit.
 use super::RUN;
 use crate::mm::{RV_DISK_STACK_SIZE, copy_to_user};
 use crate::sync::UPSafeCell;
@@ -8,15 +8,16 @@ use crate::task::{current_task, current_user_token};
 use alloc::sync::Arc;
 
 const RLIMIT_STACK: u32 = 3;
+const RLIMIT_NOFILE: u32 = 7;
 const RLIM_NLIMITS: u32 = 16;
 
 #[derive(Clone, Copy)]
-struct StackLimit {
+struct Limit {
     soft: usize,
     hard: usize,
 }
 
-impl StackLimit {
+impl Limit {
     fn read(address: usize) -> Result<Self, isize> {
         let mut bytes = [0; 16];
         crate::disk::load_user_bytes(address, &mut bytes)?;
@@ -34,19 +35,33 @@ impl StackLimit {
     }
 }
 
-pub(crate) struct ProcessStackLimit(Arc<UPSafeCell<StackLimit>>);
+#[derive(Clone, Copy)]
+struct Limits {
+    stack: Limit,
+    nofile: Limit,
+}
 
-impl Default for ProcessStackLimit {
+pub(crate) struct ProcessLimits(Arc<UPSafeCell<Limits>>);
+
+impl Default for ProcessLimits {
     fn default() -> Self {
-        Self::new(StackLimit {
-            soft: RV_DISK_STACK_SIZE,
-            hard: RV_DISK_STACK_SIZE,
+        Self::new(Limits {
+            stack: Limit {
+                soft: RV_DISK_STACK_SIZE,
+                hard: RV_DISK_STACK_SIZE,
+            },
+            // Match the current descriptor table capacity. No process in the
+            // disk suite holds CAP_SYS_RESOURCE to raise this hard ceiling.
+            nofile: Limit {
+                soft: crate::disk::MAX_FDS,
+                hard: crate::disk::MAX_FDS,
+            },
         })
     }
 }
 
-impl ProcessStackLimit {
-    fn new(value: StackLimit) -> Self {
+impl ProcessLimits {
+    fn new(value: Limits) -> Self {
         // SAFETY: one hart, no scheduling or user-memory copies during a borrow.
         Self(Arc::new(unsafe { UPSafeCell::new(value) }))
     }
@@ -63,17 +78,33 @@ impl ProcessStackLimit {
 pub(crate) fn stack_soft_limit() -> usize {
     current_task()
         .expect("stack limit of a running process")
-        .stack_limit
+        .resource_limits
         .0
         .exclusive_access()
+        .stack
+        .soft
+}
+
+/// Exclusive upper bound on newly allocated fd numbers for the calling process.
+/// C's allocation paths should snapshot this before allocating; lowering it
+/// does not invalidate descriptors that are already open. A value of zero is
+/// valid. Thread callers read the same process-owned state as their leader.
+#[allow(dead_code)] // Interface for C's follow-up descriptor allocation checks.
+pub(crate) fn nofile_soft_limit() -> usize {
+    current_task()
+        .expect("file descriptor limit of a running process")
+        .resource_limits
+        .0
+        .exclusive_access()
+        .nofile
         .soft
 }
 
 pub(crate) fn syscall(id: usize, [a, b, c, d, ..]: [usize; 6]) -> isize {
     let (pid, resource, new, old) = match id {
-        163 if b != 0 => (0, a, 0, b), // getrlimit
+        163 => (0, a, 0, b),           // getrlimit validates resource before output
         164 if b != 0 => (0, a, b, 0), // setrlimit
-        163 | 164 => return -14,
+        164 => return -14,
         261 => (a as i32, b, c, d), // prlimit64; either pointer may be NULL
         _ => unreachable!(),
     };
@@ -85,7 +116,7 @@ pub(crate) fn syscall(id: usize, [a, b, c, d, ..]: [usize; 6]) -> isize {
 
 fn prlimit(id: usize, pid: i32, resource: u32, new: usize, old: usize) -> Result<(), isize> {
     // Snapshot input before copying output; the pointers may alias.
-    let change = (new != 0).then(|| StackLimit::read(new)).transpose()?;
+    let change = (new != 0).then(|| Limit::read(new)).transpose()?;
     let task = if pid == 0 {
         current_task().expect("resource limit from a running process")
     } else {
@@ -100,12 +131,17 @@ fn prlimit(id: usize, pid: i32, resource: u32, new: usize, old: usize) -> Result
     if resource >= RLIM_NLIMITS {
         return Err(-22);
     }
-    if resource != RLIMIT_STACK {
+    if !matches!(resource, RLIMIT_STACK | RLIMIT_NOFILE) {
         super::missing_syscall(id);
         return Err(-38);
     }
     let prior = {
-        let mut limit = task.stack_limit.0.exclusive_access();
+        let mut limits = task.resource_limits.0.exclusive_access();
+        let limit = match resource {
+            RLIMIT_STACK => &mut limits.stack,
+            RLIMIT_NOFILE => &mut limits.nofile,
+            _ => unreachable!(),
+        };
         let prior = *limit;
         if let Some(next) = change {
             if next.soft > next.hard {
@@ -121,7 +157,7 @@ fn prlimit(id: usize, pid: i32, resource: u32, new: usize, old: usize) -> Result
         prior
     };
     // Linux installs a valid new limit even if writing old_limit then faults.
-    if old != 0 {
+    if old != 0 || id == 163 {
         prior.write(old)?;
     }
     Ok(())

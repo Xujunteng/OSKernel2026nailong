@@ -16,7 +16,7 @@ pub struct TaskControlBlock {
     #[cfg(feature = "disk-suite")]
     tgid: Arc<PidHandle>,
     #[cfg(feature = "disk-suite")]
-    pub(crate) stack_limit: super::disk_suite::rlimit::ProcessStackLimit,
+    pub(crate) resource_limits: super::disk_suite::rlimit::ProcessLimits,
     pub kernel_stack: KernelStack,
     // mutable
     inner: UPSafeCell<TaskControlBlockInner>,
@@ -115,7 +115,7 @@ impl TaskControlBlock {
             #[cfg(feature = "disk-suite")]
             tgid: Arc::clone(&pid_handle),
             #[cfg(feature = "disk-suite")]
-            stack_limit: Default::default(),
+            resource_limits: Default::default(),
             pid: pid_handle,
             kernel_stack,
             inner: unsafe {
@@ -233,7 +233,7 @@ impl TaskControlBlock {
             #[cfg(feature = "disk-suite")]
             tgid: Arc::clone(if thread { &self.tgid } else { &pid }),
             #[cfg(feature = "disk-suite")]
-            stack_limit: self.stack_limit.child(thread),
+            resource_limits: self.resource_limits.child(thread),
             pid,
             kernel_stack,
             // SAFETY: tasks and their registers are accessed on a single hart.

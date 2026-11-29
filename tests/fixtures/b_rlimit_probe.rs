@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Synthetic RV userspace checks; these are not contest test results.
+#![no_std]
+#![no_main]
+#![allow(dead_code)]
+
+use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
+
+const NOFILE: usize = 7;
+const STACK: usize = 3;
+const INITIAL: [usize; 2] = [128, 128];
+const INITIAL_STACK: [usize; 2] = [32768, 32768];
+static PHASE: AtomicUsize = AtomicUsize::new(0);
+static TID: AtomicI32 = AtomicI32::new(-1);
+
+global_asm!(
+    ".balign 4",
+    ".globl rlimit_clone",
+    "rlimit_clone:",
+    "li a7, 220",
+    "ecall",
+    "beqz a0, rlimit_thread",
+    "ret",
+);
+unsafe extern "C" {
+    fn rlimit_clone(flags: usize, sp: usize, ptid: usize, tls: usize, ctid: usize) -> isize;
+}
+
+fn sys(id: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
+    let result;
+    // SAFETY: this fixture invokes the RV64 Linux syscall ABI with explicit
+    // pointer arguments. Intentionally invalid pointers test kernel validation.
+    unsafe {
+        asm!("ecall", in("a7") id, inlateout("a0") a => result,
+             in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f,
+             options(nostack));
+    }
+    result
+}
+
+fn finish(code: usize) -> ! {
+    sys(93, [code, 0, 0, 0, 0, 0]);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn line(message: &[u8]) {
+    sys(64, [1, message.as_ptr() as usize, message.len(), 0, 0, 0]);
+}
+
+fn check(ok: bool, step: usize) {
+    if !ok {
+        line(b"B_RLIMIT_FAIL step=");
+        let mut number = step;
+        let mut bytes = [0; 20];
+        let mut start = bytes.len();
+        loop {
+            start -= 1;
+            bytes[start] = b'0' + (number % 10) as u8;
+            number /= 10;
+            if number == 0 {
+                break;
+            }
+        }
+        line(&bytes[start..]);
+        line(b"\n");
+        // Failure in any worker must fail the entire probe, not strand its
+        // parent in a synchronization loop until the runner's timeout.
+        sys(94, [step, 0, 0, 0, 0, 0]);
+        finish(step);
+    }
+}
+
+fn get(resource: usize, step: usize) -> [usize; 2] {
+    let mut value = [usize::MAX; 2];
+    check(
+        sys(163, [resource, value.as_mut_ptr() as usize, 0, 0, 0, 0]) == 0,
+        step,
+    );
+    value
+}
+
+fn set(resource: usize, value: [usize; 2], step: usize) {
+    check(
+        sys(164, [resource, value.as_ptr() as usize, 0, 0, 0, 0]) == 0,
+        step,
+    );
+}
+
+fn query(pid: usize, step: usize) -> [usize; 2] {
+    let mut value = [usize::MAX; 2];
+    check(
+        sys(261, [pid, NOFILE, 0, value.as_mut_ptr() as usize, 0, 0]) == 0,
+        step,
+    );
+    value
+}
+
+fn abi_checks() {
+    check(get(NOFILE, 1) == INITIAL, 2);
+    check(query(0, 3) == INITIAL, 4);
+    let pid = sys(172, [0; 6]);
+    check(pid > 0 && query(pid as usize, 5) == INITIAL, 6);
+    check(sys(163, [16, 0, 0, 0, 0, 0]) == -22, 120);
+    check(sys(163, [NOFILE, 0, 0, 0, 0, 0]) == -14, 7);
+    check(sys(164, [NOFILE, 0, 0, 0, 0, 0]) == -14, 8);
+    check(sys(163, [NOFILE, 1, 0, 0, 0, 0]) == -14, 9);
+    check(sys(164, [NOFILE, 1, 0, 0, 0, 0]) == -14, 10);
+    check(sys(261, [0, NOFILE, 1, 0, 0, 0]) == -14, 11);
+    check(sys(261, [0, NOFILE, 0, 1, 0, 0]) == -14, 12);
+    check(sys(261, [0, NOFILE, 0, 0, 0, 0]) == 0, 13);
+    check(sys(261, [0, 16, 0, 0, 0, 0]) == -22, 14);
+    check(sys(261, [0, usize::MAX, 0, 0, 0, 0]) == -22, 15);
+    check(sys(261, [0x7fff_ffff, NOFILE, 0, 0, 0, 0]) == -3, 16);
+    check(sys(261, [usize::MAX, NOFILE, 0, 0, 0, 0]) == -3, 17);
+    let invalid = [100usize, 99];
+    check(
+        sys(164, [NOFILE, invalid.as_ptr() as usize, 0, 0, 0, 0]) == -22,
+        18,
+    );
+    let raised = [42usize, 129];
+    check(
+        sys(164, [NOFILE, raised.as_ptr() as usize, 0, 0, 0, 0]) == -1,
+        19,
+    );
+    check(get(NOFILE, 20) == INITIAL, 21);
+    set(NOFILE, [42, 128], 22);
+    check(get(NOFILE, 23) == [42, 128], 24);
+    let change = [41usize, 128];
+    let mut old = [0usize; 2];
+    check(
+        sys(
+            261,
+            [
+                0,
+                NOFILE,
+                change.as_ptr() as usize,
+                old.as_mut_ptr() as usize,
+                0,
+                0,
+            ],
+        ) == 0,
+        25,
+    );
+    check(old == [42, 128] && get(NOFILE, 26) == change, 27);
+    let mut alias = [40usize, 128];
+    let alias_ptr = alias.as_mut_ptr() as usize;
+    check(sys(261, [0, NOFILE, alias_ptr, alias_ptr, 0, 0]) == 0, 28);
+    check(alias == change && get(NOFILE, 29) == [40, 128], 30);
+    let change = [39usize, 128];
+    check(
+        sys(261, [0, NOFILE, change.as_ptr() as usize, 1, 0, 0]) == -14,
+        31,
+    );
+    check(get(NOFILE, 32) == change, 33);
+    set(NOFILE, [0, 128], 34);
+    check(get(NOFILE, 35) == [0, 128], 36);
+    set(NOFILE, [42, 128], 37);
+    line(b"B_RLIMIT_ABI_PASS\n");
+}
+
+fn stack_checks() {
+    check(get(STACK, 40) == INITIAL_STACK, 41);
+    let changed = [24576usize, 32768];
+    set(STACK, changed, 42);
+    let mut old = [0usize; 2];
+    check(
+        sys(
+            261,
+            [
+                0,
+                STACK,
+                INITIAL_STACK.as_ptr() as usize,
+                old.as_mut_ptr() as usize,
+                0,
+                0,
+            ],
+        ) == 0,
+        43,
+    );
+    check(old == changed && get(STACK, 44) == INITIAL_STACK, 45);
+    check(get(NOFILE, 46) == [42, 128], 47);
+    line(b"B_RLIMIT_STACK_PASS\n");
+}
+
+fn pipe(step: usize) -> [usize; 2] {
+    let mut fds = [0i32; 2];
+    check(
+        sys(59, [fds.as_mut_ptr() as usize, 0, 0, 0, 0, 0]) == 0,
+        step,
+    );
+    fds.map(|fd| fd as usize)
+}
+
+fn send(fd: usize, step: usize) {
+    check(sys(64, [fd, b"x".as_ptr() as usize, 1, 0, 0, 0]) == 1, step);
+}
+
+fn receive(fd: usize, step: usize) {
+    let mut byte = 0u8;
+    check(
+        sys(63, [fd, &mut byte as *mut u8 as usize, 1, 0, 0, 0]) == 1 && byte == b'x',
+        step,
+    );
+}
+
+fn fork_checks() {
+    let ready = pipe(50);
+    let resume = pipe(51);
+    let child = sys(220, [17, 0, 0, 0, 0, 0]);
+    check(child >= 0, 52);
+    if child == 0 {
+        check(get(NOFILE, 53) == [42, 128], 54);
+        set(NOFILE, [11, 64], 55);
+        send(ready[1], 56);
+        receive(resume[0], 57);
+        check(get(NOFILE, 58) == [12, 64], 59);
+        let raised = [12usize, 65];
+        check(
+            sys(164, [NOFILE, raised.as_ptr() as usize, 0, 0, 0, 0]) == -1,
+            60,
+        );
+        finish(0);
+    }
+    receive(ready[0], 61);
+    check(get(NOFILE, 62) == [42, 128], 63);
+    check(query(child as usize, 64) == [11, 64], 65);
+    let change = [12usize, 64];
+    let mut old = [0usize; 2];
+    check(
+        sys(
+            261,
+            [
+                child as usize,
+                NOFILE,
+                change.as_ptr() as usize,
+                old.as_mut_ptr() as usize,
+                0,
+                0,
+            ],
+        ) == 0,
+        66,
+    );
+    check(old == [11, 64], 67);
+    set(NOFILE, [43, 128], 68);
+    send(resume[1], 69);
+    let mut status = -1i32;
+    check(
+        sys(
+            260,
+            [child as usize, &mut status as *mut i32 as usize, 0, 0, 0, 0],
+        ) == child
+            && status == 0,
+        70,
+    );
+    check(get(NOFILE, 71) == [43, 128], 72);
+    check(sys(261, [child as usize, NOFILE, 0, 0, 0, 0]) == -3, 73);
+    for fd in [ready[0], ready[1], resume[0], resume[1]] {
+        check(sys(57, [fd, 0, 0, 0, 0, 0]) == 0, 74);
+    }
+    line(b"B_RLIMIT_FORK_PASS\n");
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rlimit_thread() -> ! {
+    check(get(NOFILE, 80) == [43, 128], 81);
+    set(NOFILE, [40, 120], 82);
+    PHASE.store(1, SeqCst);
+    while PHASE.load(SeqCst) == 1 {
+        sys(124, [0; 6]);
+    }
+    check(get(NOFILE, 83) == [42, 120], 84);
+    PHASE.store(3, SeqCst);
+    finish(0)
+}
+
+fn thread_checks() {
+    let stack = sys(222, [0, 4 * 4096, 3, 0x22, usize::MAX, 0]);
+    check(stack > 0, 85);
+    let tidptr = TID.as_ptr() as usize;
+    // SAFETY: the mmap above supplies a writable, 16-byte-aligned child stack;
+    // the assembly jumps directly to a fresh Rust entry in the child. The
+    // clear-child-tid address stays alive until the worker has exited.
+    let tid = unsafe { rlimit_clone(0x31_0f00, stack as usize + 4 * 4096, tidptr, 0, tidptr) };
+    check(tid > 0, 86);
+    while PHASE.load(SeqCst) == 0 {
+        sys(124, [0; 6]);
+    }
+    check(
+        get(NOFILE, 87) == [40, 120] && query(tid as usize, 88) == [40, 120],
+        89,
+    );
+    let change = [41usize, 120];
+    let mut old = [0usize; 2];
+    check(
+        sys(
+            261,
+            [
+                tid as usize,
+                NOFILE,
+                change.as_ptr() as usize,
+                old.as_mut_ptr() as usize,
+                0,
+                0,
+            ],
+        ) == 0,
+        90,
+    );
+    check(old == [40, 120] && get(NOFILE, 91) == change, 92);
+    set(NOFILE, [42, 120], 93);
+    PHASE.store(2, SeqCst);
+    while TID.load(SeqCst) != 0 {
+        sys(124, [0; 6]);
+    }
+    check(PHASE.load(SeqCst) == 3 && get(NOFILE, 94) == [42, 120], 95);
+    let raised = [42usize, 121];
+    check(
+        sys(164, [NOFILE, raised.as_ptr() as usize, 0, 0, 0, 0]) == -1,
+        96,
+    );
+    check(sys(215, [stack as usize, 4 * 4096, 0, 0, 0, 0]) == 0, 97);
+    line(b"B_RLIMIT_THREAD_PASS\n");
+}
+
+#[cfg(not(exec_child))]
+#[unsafe(no_mangle)]
+extern "C" fn _start() -> ! {
+    abi_checks();
+    stack_checks();
+    fork_checks();
+    thread_checks();
+    let path = c"/rlimit-exec-child";
+    let argv = [path.as_ptr() as usize, 0];
+    let envp = [0usize];
+    check(
+        sys(
+            221,
+            [
+                c"/missing-rlimit-child".as_ptr() as usize,
+                argv.as_ptr() as usize,
+                envp.as_ptr() as usize,
+                0,
+                0,
+                0,
+            ],
+        ) == -2,
+        100,
+    );
+    check(get(NOFILE, 101) == [42, 120], 102);
+    sys(
+        221,
+        [
+            path.as_ptr() as usize,
+            argv.as_ptr() as usize,
+            envp.as_ptr() as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    check(false, 103);
+    finish(103)
+}
+
+#[cfg(exec_child)]
+#[unsafe(no_mangle)]
+extern "C" fn _start() -> ! {
+    check(get(NOFILE, 110) == [42, 120], 111);
+    check(query(0, 112) == [42, 120], 113);
+    check(get(STACK, 114) == INITIAL_STACK, 115);
+    line(b"B_RLIMIT_EXEC_PASS\n");
+    finish(0)
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    check(false, 125);
+    finish(125)
+}
