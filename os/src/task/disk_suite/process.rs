@@ -18,7 +18,11 @@ const CLONE_THREAD: usize = 0x1_0000;
 const CLONE_SYSVSEM: usize = 0x4_0000;
 const CLONE_DETACHED: usize = 0x40_0000; // obsolete, ignored by Linux
 const THREAD_SHARING: usize = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
-const MAX_DESCENDANTS: usize = 8;
+// Fork duplicates an address space and fd table; threads share both. Keep the
+// existing budget for child processes and separately cap all resident tasks
+// (including the case root) at 32, or 2 MiB of 64 KiB kernel stacks.
+const MAX_CHILD_PROCESSES: usize = 8;
+const MAX_CASE_TASKS: usize = 32;
 
 pub(crate) fn clone_process(args: [usize; 6]) -> isize {
     let [flags, stack, parent_tid, tls, child_tid, _] = args;
@@ -30,8 +34,17 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         super::missing_syscall(220);
         return -38;
     }
-    if RUN.exclusive_access().descendants.len() >= MAX_DESCENDANTS {
-        return -11;
+    {
+        let run = RUN.exclusive_access();
+        if 1 + run.descendants.len() >= MAX_CASE_TASKS {
+            return -11; // EAGAIN
+        }
+        if fork {
+            let processes = run.descendants.iter().filter(|t| t.getpid() == t.tgid());
+            if processes.count() >= MAX_CHILD_PROCESSES {
+                return -11;
+            }
+        }
     }
     if thread && stack == 0 {
         return -22;
