@@ -14,6 +14,7 @@ def main():
     probes = (
         ("b_rv_pselect", b"RV pselect6 fd sets, pipe wakeup, timeout and signal mask verified"),
         ("b_rv_page_signal", b"RV caught page fault, resumed store, SIGBUS and fatal wait status verified"),
+        ("b_rv_exec_stack", b"RV default stack, fork isolation, mprotect, 32 KiB exec and guard verified"),
         ("b_rv_rusage_probe", b"RV thread, process and reaped-child CPU usage verified"),
         ("b_rv_itimer_probe", b"RV ITIMER_REAL delivery, interval and process lifetime verified"),
     )

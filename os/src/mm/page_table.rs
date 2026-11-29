@@ -116,6 +116,10 @@ impl PageTable {
             super::linux_vm_pages::leaf_flags(prot) | PTEFlags::V
         };
         for vpn in vpns {
+            // Preserve the zero/COW ownership and logical rights on stack pages.
+            if self.protect_private(vpn, prot) {
+                continue;
+            }
             let pte = self.find_pte(vpn).expect("validated user image page");
             *pte = PageTableEntry::new(pte.ppn(), flags);
         }

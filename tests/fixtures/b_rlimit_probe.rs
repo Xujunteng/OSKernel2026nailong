@@ -10,7 +10,10 @@ use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
 const NOFILE: usize = 7;
 const STACK: usize = 3;
 const INITIAL: [usize; 2] = [128, 128];
-const INITIAL_STACK: [usize; 2] = [32768, 32768];
+#[cfg(target_arch = "riscv64")]
+const INITIAL_STACK: [usize; 2] = [256 * 1024; 2];
+#[cfg(target_arch = "loongarch64")]
+const INITIAL_STACK: [usize; 2] = [32 * 1024; 2];
 static PHASE: AtomicUsize = AtomicUsize::new(0);
 static TID: AtomicI32 = AtomicI32::new(-1);
 
@@ -182,7 +185,7 @@ fn abi_checks() {
 
 fn stack_checks() {
     check(get(STACK, 40) == INITIAL_STACK, 41);
-    let changed = [24576usize, 32768];
+    let changed = [24576usize, INITIAL_STACK[1]];
     set(STACK, changed, 42);
     let mut old = [0usize; 2];
     check(

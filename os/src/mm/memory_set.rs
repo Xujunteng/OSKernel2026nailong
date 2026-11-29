@@ -514,15 +514,15 @@ impl MemorySet {
                 pages + pages.div_ceil(512) + pages.div_ceil(512 * 512) + 2
             })
             .sum();
-        // Root, trap context, stack data and intermediate tables.
-        // Size the initial data in bytes, then map just the pages covering it
-        // and the rest of the permitted stack. The guard page stays unmapped.
-        let stack_pages = stack_limit.div_ceil(PAGE_SIZE);
-        if frames + stack_pages + 13 > super::frame_allocator::free_frames() {
+        // Untouched stack pages share the zero frame. Only the initial argv,
+        // envp and auxv need real pages, plus the page tables and trap context.
+        let stack_size = stack_limit.next_multiple_of(PAGE_SIZE);
+        let used_pages = (image.stack_bottom + stack_size - stack.sp).div_ceil(PAGE_SIZE);
+        if frames + used_pages + 13 > super::frame_allocator::free_frames() {
             return Err(-12);
         }
-        let mut memory = Self::map_linux_image(data, &image, &stack, stack_pages * PAGE_SIZE)
-            .map_err(|_| -8isize)?;
+        let mut memory =
+            Self::map_linux_image(data, &image, &stack, stack_size).map_err(|_| -8isize)?;
         stack
             .write_exec_strings(path, argv, envp, |addr, bytes| {
                 memory.write_mapped(addr, bytes)
@@ -552,7 +552,10 @@ impl MemorySet {
         let top = image.stack_bottom + stack_size;
         #[cfg(feature = "disk-suite")]
         {
-            memory.guest_vm = Some(Box::new(GuestVm::above_stack(top)?));
+            memory.guest_vm = Some(Box::new(GuestVm::with_stack(
+                image.stack_bottom..top,
+                &mut memory.page_table,
+            )?));
             // A separate user RX page for handlers without a libc restorer.
             // Normal fork copies this framed area. The VM arena ends below it.
             let address = super::SIGNAL_RETURN_ADDR;
@@ -564,6 +567,7 @@ impl MemorySet {
             // addi a7, zero, __NR_rt_sigreturn (139); ecall
             memory.write_mapped(address, &[0x93, 0x08, 0xb0, 0x08, 0x73, 0, 0, 0])?;
         }
+        #[cfg(not(feature = "disk-suite"))]
         memory.push(
             MapArea::new(
                 image.stack_bottom.into(),
@@ -635,6 +639,10 @@ impl MemorySet {
             .ok_or("user copy overflow")?;
         while !data.is_empty() {
             let va = VirtAddr::from(address);
+            #[cfg(feature = "disk-suite")]
+            if !self.page_table.prefault_private_write(va.floor()) {
+                return Err("could not populate initial user image");
+            }
             let pte = self
                 .translate(va.floor())
                 .filter(|pte| pte.is_valid())
