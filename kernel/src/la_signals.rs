@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Linux signal masks and default/ignored dispositions for single-threaded LA tasks.
+//! Linux signal dispositions shared by a thread group and per-thread pending masks.
 //! LoongArch uses asm-generic/signal.h: a 64-bit kernel sigset and no sa_restorer.
 
 const EINVAL: isize = -22;
@@ -8,6 +8,7 @@ const SIGKILL: u32 = 9;
 const SIGCHLD: u32 = 17;
 const SIGSTOP: u32 = 19;
 const UNMASKABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
+const SA_ONSTACK: u64 = 0x0800_0000; // Without an alternate stack Linux uses the current stack.
 const SA_RESTART: u64 = 0x1000_0000;
 
 const fn bit(number: u32) -> u64 {
@@ -16,8 +17,8 @@ const fn bit(number: u32) -> u64 {
 
 pub(crate) fn validate_kill(number: usize) -> Result<(), isize> {
     match number as u32 {
-        0..=17 | 23..=31 => Ok(()),
-        18..=22 | 32..=64 => Err(EOPNOTSUPP), // Job control and queued realtime signals.
+        0..=17 | 23..=64 => Ok(()),
+        18..=22 => Err(EOPNOTSUPP), // Job control.
         _ => Err(EINVAL),
     }
 }
@@ -28,24 +29,40 @@ fn default_ignored(number: u32) -> bool {
 
 /// Metadata returned on a later sigaction query. Kept in per-slot kernel
 /// backing so the scheduler does not copy these tables onto its trap stack.
-#[derive(Clone, Copy)]
-pub(crate) struct Actions {
-    masks: [u64; 31],
-    restart: u64,
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Action {
+    pub handler: u64,
+    pub flags: u64,
+    pub mask: u64,
 }
+#[derive(Clone, Copy)]
+pub(crate) struct Actions(pub [Action; 64]);
 
 impl Actions {
-    pub(crate) const EMPTY: Self = Self {
-        masks: [0; 31],
-        restart: 0,
-    };
+    pub(crate) const EMPTY: Self = Self(
+        [Action {
+            handler: 0,
+            flags: 0,
+            mask: 0,
+        }; 64],
+    );
+
+    pub(crate) fn reset_caught(&mut self) {
+        for action in &mut self.0 {
+            if action.handler > 1 {
+                *action = Action::default();
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Signals {
-    blocked: u64,
+    pub(crate) blocked: u64,
     pending: u64,
     ignored: u64,
+    caught: u64,
+    realtime: [u8; 33],
 }
 
 impl Signals {
@@ -53,29 +70,97 @@ impl Signals {
         blocked: 0,
         pending: 0,
         ignored: 0,
+        caught: 0,
+        realtime: [0; 33],
     };
 
+    pub(crate) fn apply(&mut self, actions: &Actions, number: usize) {
+        let signal = bit(number as u32);
+        let handler = actions.0[number - 1].handler;
+        self.ignored = (self.ignored & !signal) | (u64::from(handler == 1) * signal);
+        self.caught = (self.caught & !signal) | (u64::from(handler > 1) * signal);
+        if handler == 1 || (handler == 0 && default_ignored(number as u32)) {
+            self.pending &= !signal;
+            if number >= 32 {
+                self.realtime[number - 32] = 0;
+            }
+        }
+    }
+
+    pub(crate) fn caught_ready(&self) -> Option<usize> {
+        self.waited(!self.blocked & self.caught)
+    }
+
+    pub(crate) fn after_exec(&mut self) {
+        self.caught = 0;
+    }
+
+    pub(crate) fn restore_mask(&mut self, mask: u64) {
+        self.blocked = mask & !UNMASKABLE;
+    }
+    pub(crate) fn waited(&self, mask: u64) -> Option<usize> {
+        let available = self.pending & mask & !UNMASKABLE;
+        (available != 0).then(|| available.trailing_zeros() as usize + 1)
+    }
+
+    pub(crate) fn consume(&mut self, signal: usize) {
+        if signal >= 32 {
+            let count = &mut self.realtime[signal - 32];
+            *count = count.saturating_sub(1);
+            if *count != 0 {
+                return;
+            }
+        }
+        self.pending &= !bit(signal as u32);
+    }
+
+    /// SIGCHLD is observable by sigtimedwait when the caller has blocked it.
+    pub(crate) fn child_pending(&mut self) -> bool {
+        let sig = bit(SIGCHLD);
+        let post = (self.blocked | self.caught) & sig != 0
+            && self.ignored & sig == 0
+            && self.pending & sig == 0;
+        if post {
+            self.pending |= sig;
+        }
+        post
+    }
+
     pub(crate) fn fork(self) -> Self {
-        Self { pending: 0, ..self }
+        Self {
+            pending: 0,
+            realtime: [0; 33],
+            ..self
+        }
     }
 
     pub(crate) fn send(&mut self, number: usize) -> Result<(), isize> {
         validate_kill(number)?;
         let number = number as u32;
-        if number == 0 || default_ignored(number) {
+        if number == 0
+            || (default_ignored(number) && (self.caught | self.blocked) & bit(number) == 0)
+        {
             return Ok(());
         }
         let signal = bit(number);
         // Standard signals coalesce. Even an ignored disposition can change
         // while a signal is blocked; discard unblocked ignored signals now.
         if self.ignored & signal == 0 || self.blocked & signal != 0 {
+            if number >= 32 {
+                let count = &mut self.realtime[number as usize - 32];
+                *count = count.checked_add(1).ok_or(-11isize)?;
+            }
             self.pending |= signal;
         }
         Ok(())
     }
 
     pub(crate) fn fatal(&self) -> Option<i32> {
-        let ready = self.pending & !self.blocked & !self.ignored;
+        let ready = self.pending
+            & !self.blocked
+            & !self.ignored
+            & !self.caught
+            & !(bit(SIGCHLD) | bit(23) | bit(28));
         if ready & bit(SIGKILL) != 0 {
             return Some(SIGKILL as i32);
         }
@@ -112,7 +197,13 @@ impl Signals {
             return error;
         }
         self.blocked = next;
-        self.pending &= !(self.ignored & !next);
+        let discard = self.ignored & !next;
+        self.pending &= !discard;
+        for (index, count) in self.realtime.iter_mut().enumerate() {
+            if discard & bit(32 + index as u32) != 0 {
+                *count = 0;
+            }
+        }
         0
     }
 
@@ -147,35 +238,30 @@ impl Signals {
             handler = u64::from_le_bytes(wire[..8].try_into().unwrap());
             flags = u64::from_le_bytes(wire[8..16].try_into().unwrap());
             mask = u64::from_le_bytes(wire[16..].try_into().unwrap()) & !UNMASKABLE;
-            // Accept only behavior we implement. A caught signal needs a user
-            // signal frame. Explicit SIGCHLD ignore changes child reaping.
-            if handler > 1 || flags & !SA_RESTART != 0 || (handler == 1 && number == SIGCHLD) {
+            // Explicit SIGCHLD ignore and SA_NOCLDWAIT change child reaping.
+            if flags & !(SA_RESTART | SA_ONSTACK | 4 | 0x40000000 | 0x80000000) != 0
+                || (handler == 1 && number == SIGCHLD)
+            {
                 return EOPNOTSUPP;
             }
         }
         if old != 0 {
             let mut wire = [0; 24];
-            let ignored = u64::from(self.ignored & signal != 0);
-            let old_flags = if actions.restart & signal != 0 {
-                SA_RESTART
-            } else {
-                0
-            };
-            wire[..8].copy_from_slice(&ignored.to_le_bytes());
-            wire[8..16].copy_from_slice(&old_flags.to_le_bytes());
-            wire[16..]
-                .copy_from_slice(&actions.masks.get(index).copied().unwrap_or(0).to_le_bytes());
+            let old_action = actions.0[index];
+            wire[..8].copy_from_slice(&old_action.handler.to_le_bytes());
+            wire[8..16].copy_from_slice(&old_action.flags.to_le_bytes());
+            wire[16..].copy_from_slice(&old_action.mask.to_le_bytes());
             if let Err(error) = store(old, &wire) {
                 return error;
             }
         }
         if new != 0 {
-            actions.masks[index] = mask;
-            actions.restart = (actions.restart & !signal) | (u64::from(flags != 0) * signal);
-            self.ignored = (self.ignored & !signal) | (handler * signal);
-            if handler == 1 || default_ignored(number) {
-                self.pending &= !signal;
-            }
+            actions.0[index] = Action {
+                handler,
+                flags,
+                mask,
+            };
+            self.apply(actions, number as usize);
         }
         0
     }
@@ -237,7 +323,7 @@ mod tests {
         assert_eq!(state.fatal(), Some(15));
         assert_eq!(state.send(SIGKILL as usize), Ok(()));
         assert_eq!(state.fatal(), Some(SIGKILL as i32));
-        assert_eq!(state.send(64), Err(EOPNOTSUPP));
+        assert_eq!(state.send(64), Ok(()));
         assert_eq!(state.send(65), Err(EINVAL));
     }
 
@@ -295,13 +381,48 @@ mod tests {
     }
 
     #[test]
+    fn caught_realtime_signals_queue_and_fork_only_inherits_the_disposition() {
+        let mut signals = Signals::EMPTY;
+        let mut actions = Actions::EMPTY;
+        let sig = 33;
+        assert_eq!(
+            install(
+                &mut signals,
+                &mut actions,
+                sig,
+                action(0x4000, SA_ONSTACK | SA_RESTART | 4, 0)
+            ),
+            0
+        );
+        signals.restore_mask(bit(sig as u32));
+        signals.send(sig).unwrap();
+        signals.send(sig).unwrap();
+        assert_eq!(signals.caught_ready(), None);
+        assert_eq!(signals.waited(u64::MAX), Some(sig));
+        assert_eq!(signals.fork().waited(u64::MAX), None);
+        signals.restore_mask(0);
+        assert_eq!(signals.caught_ready(), Some(sig));
+        signals.consume(sig);
+        assert_eq!(signals.caught_ready(), Some(sig));
+        signals.consume(sig);
+        assert_eq!(signals.caught_ready(), None);
+        actions.reset_caught();
+        signals.after_exec();
+        signals.send(sig).unwrap();
+        assert_eq!(signals.fatal(), Some(sig as i32));
+        signals.restore_mask(bit(SIGCHLD));
+        assert!(signals.child_pending());
+        assert!(!signals.child_pending());
+    }
+
+    #[test]
     fn invalid_actions_masks_and_user_pointers_do_not_update_state() {
         let mut state = Signals::EMPTY;
         let mut table = Actions::EMPTY;
         for n in [0, 9, 19, 65] {
             assert_eq!(install(&mut state, &mut table, n, action(0, 0, 0)), EINVAL);
         }
-        for n in [18, 20, 21, 22, 32] {
+        for n in [18, 20, 21, 22] {
             assert_eq!(
                 install(&mut state, &mut table, n, action(0, 0, 0)),
                 EOPNOTSUPP
@@ -309,7 +430,7 @@ mod tests {
         }
         for (n, act) in [
             (17, action(1, 0, 0)),
-            (15, action(0x4000, 0, 0)),
+            (15, action(0x4000, 0x10, 0)),
             (15, action(1, 2, 0)),
         ] {
             assert_eq!(install(&mut state, &mut table, n, act), EOPNOTSUPP);

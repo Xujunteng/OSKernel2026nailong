@@ -12,7 +12,7 @@ pub mod entropy;
     allow(dead_code)
 )]
 pub mod mm;
-#[cfg(feature = "net-platform")]
+#[cfg(any(feature = "net-platform", feature = "la-suite"))]
 pub mod net;
 pub mod pci;
 #[cfg(feature = "la-suite")]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Synthetic RV userspace checks; these are not contest test results.
+//! Synthetic disk-suite userspace checks; these are not contest test results.
 #![no_std]
 #![no_main]
 #![allow(dead_code)]
@@ -14,6 +14,7 @@ const INITIAL_STACK: [usize; 2] = [32768, 32768];
 static PHASE: AtomicUsize = AtomicUsize::new(0);
 static TID: AtomicI32 = AtomicI32::new(-1);
 
+#[cfg(target_arch = "riscv64")]
 global_asm!(
     ".balign 4",
     ".globl rlimit_clone",
@@ -23,17 +24,35 @@ global_asm!(
     "beqz a0, rlimit_thread",
     "ret",
 );
+#[cfg(target_arch = "loongarch64")]
+global_asm!(
+    ".globl rlimit_clone",
+    "rlimit_clone:",
+    // Move the wrapper's (tls, ctid) into the LA syscall's (ctid, tls).
+    "move $t0, $a3",
+    "move $a3, $a4",
+    "move $a4, $t0",
+    "li.d $a7, 220",
+    "syscall 0",
+    "beqz $a0, rlimit_thread",
+    "jr $ra",
+);
 unsafe extern "C" {
     fn rlimit_clone(flags: usize, sp: usize, ptid: usize, tls: usize, ctid: usize) -> isize;
 }
 
 fn sys(id: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
     let result;
-    // SAFETY: this fixture invokes the RV64 Linux syscall ABI with explicit
+    // SAFETY: this fixture invokes the target Linux syscall ABI with explicit
     // pointer arguments. Intentionally invalid pointers test kernel validation.
     unsafe {
+        #[cfg(target_arch = "riscv64")]
         asm!("ecall", in("a7") id, inlateout("a0") a => result,
              in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f,
+             options(nostack));
+        #[cfg(target_arch = "loongarch64")]
+        asm!("syscall 0", in("$a7") id, inlateout("$a0") a => result,
+             in("$a1") b, in("$a2") c, in("$a3") d, in("$a4") e, in("$a5") f,
              options(nostack));
     }
     result

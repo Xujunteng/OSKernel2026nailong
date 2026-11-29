@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! RV64 Linux IPv4 socket ABI. Descriptors use the normal VFS open-file table.
+//! Linux IPv4 socket ABI. Descriptors use the normal VFS open-file table.
 use super::{
     EBADF, EFAULT, EINVAL, EMFILE, FileState, O_CLOEXEC, O_NONBLOCK, Object, Result, User,
     read_iovec,
@@ -29,7 +29,7 @@ enum Kind {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::disk) struct SocketFile {
+pub(crate) struct SocketFile {
     id: SocketId,
     kind: Kind,
     receive_timeout_us: Option<u64>,
@@ -73,6 +73,7 @@ impl SocketFile {
             };
             msg.receive::<U>(self, flags, from)
         };
+        #[cfg(target_arch = "riscv64")]
         if transfer == Err(-32) && flags & MSG_NOSIGNAL == 0 && self.kind == Kind::Stream {
             crate::task::disk_suite::signals::broken_pipe();
         }
@@ -207,7 +208,7 @@ impl SocketFile {
     }
 }
 
-pub(in crate::disk) enum Attempt {
+pub(crate) enum Attempt {
     Done(usize),
     Wait {
         socket: SocketId,
@@ -351,7 +352,7 @@ impl FileState {
         Ok(Some(Attempt::Done(number)))
     }
 
-    pub(in crate::disk) fn socket_call<U: User>(
+    pub(crate) fn socket_call<U: User>(
         &mut self,
         call: usize,
         [fd, b, c, d, e, f]: [usize; 6],

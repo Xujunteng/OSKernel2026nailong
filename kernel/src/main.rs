@@ -22,6 +22,19 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 ))]
 mod la;
 
+#[cfg(feature = "la-suite")]
+extern crate alloc;
+#[cfg(feature = "la-suite")]
+#[path = "../../os/src/ipv4.rs"]
+mod ipv4;
+#[cfg(feature = "la-suite")]
+use la::net;
+#[cfg(feature = "la-suite")]
+mod la_heap;
+#[cfg(feature = "la-suite")]
+#[path = "../../os/src/sync/up.rs"]
+mod sync;
+
 mod console;
 #[cfg(any(
     feature = "la-firstcase",
@@ -49,6 +62,9 @@ mod linux_exec;
 #[path = "../../common/linux_process_abi.rs"]
 mod linux_process_abi;
 #[cfg(feature = "la-suite")]
+#[path = "../../common/linux_rlimit.rs"]
+mod linux_rlimit;
+#[cfg(feature = "la-suite")]
 #[path = "../../common/linux_sleep.rs"]
 mod linux_sleep;
 #[cfg(feature = "la-suite")]
@@ -60,7 +76,7 @@ mod linux_times;
 #[cfg(feature = "la-suite")]
 #[path = "../../common/linux_vm.rs"]
 mod linux_vm;
-#[cfg(feature = "net-platform")]
+#[cfg(any(feature = "net-platform", feature = "la-suite"))]
 #[path = "../../common/net_wire.rs"]
 mod net_wire;
 #[cfg(feature = "net-platform")]
@@ -121,6 +137,8 @@ fn clear_bss() {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
     clear_bss();
+    #[cfg(feature = "la-suite")]
+    la_heap::init();
     println!("[boot] rust_main hart={} dtb={:#x}", hart_id, dtb);
     println!("[boot] arch={}", platform::NAME);
     // SAFETY: boot is single-hart, and both probes are valid static storage.

@@ -1,7 +1,7 @@
 //! Shared checked ELF64 and initial-stack logic for the opt-in disk cases.
 //! The RISC-V and LoongArch ABIs accept different toolchain markers and flags.
 //! A static executable can initialize TLS from its mapped template.
-//! For an interpreted RV exec, relocation and symbol lookup run in the user ELF interpreter.
+//! For an interpreted exec, relocation and symbol lookup run in the user ELF interpreter.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ElfAbi {
@@ -298,6 +298,7 @@ pub(crate) fn parse(input: &[u8]) -> Result<Image, &'static str> {
 
 /// Validate all externally supplied fields before allocating or mapping memory.
 /// Segment/entry addresses in the result are still relative to the load bias.
+#[cfg_attr(target_arch = "loongarch64", allow(dead_code))] // Used by standalone LoongArch profiles.
 pub(crate) fn parse_for(
     input: &[u8],
     expected: ElfAbi,
@@ -313,16 +314,34 @@ enum Role {
     Interpreter,
 }
 
-#[allow(dead_code)] // Only the RV disk suite runs a user-space ELF interpreter.
+#[allow(dead_code)] // Standalone/first-case builds do not run a dynamic ELF interpreter.
 pub(crate) fn parse_program(input: &[u8]) -> Result<(Image, Option<&str>), &'static str> {
-    decode(input, ElfAbi::Riscv64, 0, Role::Program)
+    parse_program_for(input, ElfAbi::Riscv64, 0x1_0000)
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_program_for(
+    input: &[u8],
+    abi: ElfAbi,
+    pie_base: usize,
+) -> Result<(Image, Option<&str>), &'static str> {
+    decode(input, abi, pie_base, Role::Program)
 }
 
 /// Place the ELF interpreter above the complete main program. The caller
 /// then places the stack, guard pages and brk/mmap arena above both images.
 #[allow(dead_code)]
 pub(crate) fn parse_interpreter(input: &[u8], minimum: usize) -> Result<Image, &'static str> {
-    decode(input, ElfAbi::Riscv64, minimum, Role::Interpreter).map(|(image, _)| image)
+    parse_interpreter_for(input, ElfAbi::Riscv64, minimum)
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_interpreter_for(
+    input: &[u8],
+    abi: ElfAbi,
+    minimum: usize,
+) -> Result<Image, &'static str> {
+    decode(input, abi, minimum, Role::Interpreter).map(|(image, _)| image)
 }
 
 fn decode(
@@ -528,10 +547,8 @@ fn decode(
     }
     // A dynamic PIE must not occupy page zero. The interpreter is separately
     // relocated, using a bias satisfying every PT_LOAD alignment.
-    let relocate = if role == Role::Interpreter {
+    let relocate = if role == Role::Interpreter || (elf_type == 3 && path.is_some()) {
         bias
-    } else if elf_type == 3 && path.is_some() {
-        0x1_0000
     } else {
         0
     };

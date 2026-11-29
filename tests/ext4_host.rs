@@ -1598,6 +1598,18 @@ fn proc_exe_tracks_the_resolved_file_through_fork_rename_unlink_and_exec() {
     files.exit_process(52);
     files.select_process(41).unwrap();
     assert_eq!(sys!(78, cwd, 160, 512, 128), -2);
+    // LA may reuse the dead child's descriptor-table slot while it still
+    // has a zombie in the scheduler. The next child's exe belongs to PID 53.
+    files.fork_process(41, 53).unwrap();
+    files.proc_task(0, 41, 1, b'R', 0, 0);
+    files.proc_task(1, 52, 41, b'Z', 0, 0);
+    files.proc_task(2, 53, 41, b'R', 0, 0);
+    files.select_process(53).unwrap();
+    HostUser::store(320, b"/proc/53/exe\0").unwrap();
+    link!(320, b"/tmp/moved (deleted)");
+    link!(200, b"53");
+    assert_eq!(sys!(78, cwd, 160, 512, 128), -2);
+    files.exit_process(53);
     files.exit_process(41);
 }
 

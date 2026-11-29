@@ -45,3 +45,11 @@ python3 scripts/run_disk_suite.py /path/to/inventory.json \
 基线原程序在设置/读回时返回 ENOSYS，并报告 fd=127 超过限制 42。接上进程侧后，设置和读回错误消失，仍报告 fd=127：这是 C 分配检查尚未接入的明确边界，**本轮不能声称 rlimit_open_files 已通过**。完整静态组和工程回归结果由对应提交的本地证据记录，不混用旧 B 分支分数。
 
 ABI 行为对照 [Linux v6.12 kernel/sys.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c) 与 [资源编号定义](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/resource.h)，未复制其实现。新增探针及适配采用 GPL-3.0-only，无新增依赖。
+
+## LA 进程侧接入
+
+RV 与 LA 的 64 位系统调用共用 `common/linux_rlimit.rs`。LA 调度器按线程组找到进程保存的限制。fork 复制父进程的值，线程读写同一份限制，exec 沿用当前进程的限制。C 可在 LA 调度器调用共享 VFS 之前读取 `tasks.current_limits().nofile.soft`，将上界作为参数传入。RV 继续使用上文的 `nofile_soft_limit()`。两边均在每次分配时取值。
+
+分配新 fd 时，`openat`、`dup`、`socket`、`accept/accept4` 在上界内找空位，空间用尽返回 EMFILE。`dup3` 的目标编号达到上界返回 EBADF。`fcntl(F_DUPFD/F_DUPFD_CLOEXEC)` 的起始编号达到上界返回 EINVAL，合法区间内无空位返回 EMFILE。`pipe2` 两端都须低于上界，失败应回滚两端。close 后低位编号可重新分配，降低上界后仍应允许操作已有高位 fd。
+
+运行 `python3 scripts/test-b-rlimit.py --arch la --output "$OUT"` 可单独验证 LA 进程所有权和系统调用，`--arch rv` 验证 RV。

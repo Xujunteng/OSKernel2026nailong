@@ -21,9 +21,9 @@ global_asm!(include_str!("trap.S"),
 #[derive(Clone, Copy)]
 pub struct Context {
     pub regs: [usize; 32],
-    fp: [u64; 32],
-    fcc: [u8; 8],
-    fcsr: u32,
+    pub(crate) fp: [u64; 32],
+    pub(crate) fcc: [u8; 8],
+    pub(crate) fcsr: u32,
     pub pc: usize,
     badv: usize,
     estat: usize,

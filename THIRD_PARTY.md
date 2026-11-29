@@ -94,5 +94,6 @@ B 的盘内 stat 复用 C 在 #24 提交的 /dev/null 字符设备、设备号�
 LA 与 RV 共用仓库里的 `fdt 0.2.0-alpha3`（MPL-2.0）解析设备树。QEMU 9.2.1 的 LoongArch virt 机型创建 `/chosen/rng-seed` 时调用宿主随机源。LA 分页前读取该属性并清除原始字节，后续沿用项目已有的 HMAC-SHA-256 派生函数。[fdt 源码](https://github.com/repnop/fdt) · [QEMU 9.2.1 的启动种子](https://github.com/qemu/qemu/blob/v9.2.1/hw/loongarch/virt.c#L314-L333)
 
 2026-11-29，B 在 RV 磁盘内核接入 ELF 程序请求的动态解释器。装载器将启动地址及辅助向量交给原盘 musl；共享库重定位、符号解析和动态 TLS 均由该用户态解释器完成。文件私有映射复用团队已有的 VFS 和 ch5 页框。新增适配及边界测试采用 GPL-3.0-only。历史盘的 musl 和测试程序仅用于只读运行，无新增第三方代码或依赖。[Linux ELF 装载与辅助向量](https://github.com/torvalds/linux/blob/v6.12/fs/binfmt_elf.c) · [RISC-V ELF ABI](https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-elf.adoc)
-
 2026-11-29，A 参照 [OASIS VirtIO 1.2 §4.2、§5.4](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 为 QEMU virt 的 RISC-V 平台适配 MMIO 熵设备。驱动沿用团队 #26 的单请求 DMA、短读和超时隔离思路，无新增第三方依赖。
+
+LA musl libctest 的装载、进程资源、线程和信号适配沿用本队的 RV 磁盘内核、LA 页表及用户态切换代码，团队新增部分采用 GPL-3.0-only。LA 套接字复用仓库已有的 smoltcp 0.12.0（0BSD）、buddy_system_allocator 0.6.0（MIT）和团队的 VirtIO PCI 网络驱动。原盘 BusyBox ash、musl 解释器和测试文件由只读镜像提供。Linux 原生 LoongArch 信号帧按用户态 ABI 布局实现。[LoongArch UAPI](https://github.com/torvalds/linux/tree/v6.12/arch/loongarch/include/uapi/asm) · [依赖许可证](docs/dependencies.md)

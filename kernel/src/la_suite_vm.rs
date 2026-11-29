@@ -25,6 +25,7 @@ static mut DATA: [Page; FRAMES] = [const { Page([0; PAGE]) }; FRAMES];
 #[derive(Clone, Copy)]
 enum Backing {
     Empty,
+    PastEof,
     // Nonzero frame ID in the private arena.
     Anon(u16),
     // One pin per mapping, independent of any descriptor's lifetime.
@@ -34,7 +35,7 @@ enum Backing {
 impl Backing {
     fn address(self) -> Option<NonNull<u8>> {
         match self {
-            Self::Empty => None,
+            Self::Empty | Self::PastEof => None,
             Self::Anon(id) => NonNull::new(data(id)),
             Self::File(file) => NonNull::new(file.address() as *mut u8),
         }
@@ -42,7 +43,7 @@ impl Backing {
 
     fn release(&mut self, refs: &mut [u8; FRAMES], files: &mut FileState) {
         match core::mem::replace(self, Self::Empty) {
-            Self::Empty => {}
+            Self::Empty | Self::PastEof => {}
             Self::Anon(id) => refs[usize::from(id) - 1] -= 1,
             Self::File(file) => files.release_file_page(file),
         }
@@ -57,8 +58,8 @@ struct Manager {
     layouts: [VmLayout; LIMIT],
     pages: [Pages; LIMIT],
     refs: [u8; FRAMES],
-    // Preflight pins without changing existing mappings or using trap stack.
-    pending: [Option<FilePage>; ARENA_PAGES],
+    // Stage all file pages before replacing any live mapping.
+    pending: [Backing; ARENA_PAGES],
 }
 
 static mut VM: Manager = Manager {
@@ -66,7 +67,7 @@ static mut VM: Manager = Manager {
     layouts: [VmLayout::new(BASE); LIMIT],
     pages: [Pages([Backing::Empty; ARENA_PAGES]); LIMIT],
     refs: [0; FRAMES],
-    pending: [None; ARENA_PAGES],
+    pending: [Backing::Empty; ARENA_PAGES],
 };
 
 fn with_vm<R>(f: impl FnOnce(&mut Manager) -> R) -> R {
@@ -121,19 +122,11 @@ pub(crate) fn memory() -> crate::vfs::memory::MemoryPages {
 }
 
 fn install(space: &mut AddressSpace<'_>, va: usize, backing: Backing, prot: u8) {
-    if prot != 0 {
+    if let Some(address) = backing.address().filter(|_| prot != 0) {
         // SAFETY: both pools only hand out aligned, reserved low RAM pages.
         // PLV3 is stopped, and TLB entries are invalidated before resuming it.
-        unsafe {
-            space.map_user_access(
-                va,
-                backing.address().expect("accessible page has backing"),
-                prot & 1 != 0,
-                prot & 2 != 0,
-                prot & 4 != 0,
-            )
-        }
-        .expect("bounded LA suite page tables");
+        unsafe { space.map_user_access(va, address, prot & 1 != 0, prot & 2 != 0, prot & 4 != 0) }
+            .expect("bounded LA suite page tables");
     }
 }
 
@@ -254,26 +247,48 @@ pub(super) fn finish(space: &mut AddressSpace<'_>, files: &mut FileState) {
     });
 }
 
-fn pin_file_pages(
+fn stage_file_pages(
     files: &mut SuiteFiles<'_, '_>,
     file: FileMapping,
-    writable: bool,
-    pending: &mut [Option<FilePage>],
+    shared: bool,
+    prot: u8,
+    pending: &mut [Backing],
+    refs: &mut [u8; FRAMES],
 ) -> Result<(), isize> {
-    for index in 0..pending.len() {
-        // VmLayout has checked alignment and overflow for the full interval.
-        let offset = file.offset + index * PAGE;
-        match files
+    let (meta, _) =
+        files
             .descriptors
-            .map_file_page(files.disk, file.fd, offset, writable)
-        {
-            Ok(page) => pending[index] = Some(page),
-            Err(error) => {
-                for pin in &mut pending[..index] {
-                    files.descriptors.release_file_page(pin.take().unwrap());
-                }
-                return Err(error);
+            .mapping_metadata(files.disk, file.fd, shared && prot & 2 != 0)?;
+    for (index, slot) in pending.iter_mut().enumerate() {
+        let offset = file.offset + index * PAGE;
+        if shared {
+            *slot = Backing::File(files.descriptors.map_file_page(
+                files.disk,
+                file.fd,
+                offset,
+                prot & 2 != 0,
+            )?);
+        } else if offset as u64 >= meta.size {
+            *slot = Backing::PastEof;
+        } else {
+            if !refs.contains(&0) {
+                return Err(ENOMEM);
             }
+            let id = allocate(refs);
+            *slot = Backing::Anon(id);
+            // SAFETY: this reserved frame is unpublished and exclusively owned by pending.
+            let dst = unsafe { &mut *data(id).cast::<[u8; PAGE]>() };
+            let count = (meta.size - offset as u64).min(PAGE as u64) as usize;
+            if files.descriptors.read_node(
+                files.disk,
+                meta.inode,
+                offset as u64,
+                &mut dst[..count],
+            )? != count
+            {
+                return Err(-5);
+            }
+            dst[count..].fill(0);
         }
     }
     Ok(())
@@ -313,16 +328,18 @@ pub(super) fn syscall(
                         files.descriptors,
                     );
                 };
-                if args[3] & 3 != MAP_SHARED {
-                    return Err(-95); // EOPNOTSUPP: LA only has shared file pages.
-                }
-                // Pin the entire new interval before replacing anything. A
-                // MAP_FIXED request can retain the same file page it removes.
                 let pending = &mut vm.pending[..r.len() / PAGE];
-                pin_file_pages(files, file, prot & 2 != 0, pending)?;
+                if let Err(err) =
+                    stage_file_pages(files, file, args[3] & 3 == MAP_SHARED, prot, pending, refs)
+                {
+                    for page in pending.iter_mut() {
+                        page.release(refs, files.descriptors);
+                    }
+                    return Err(err);
+                }
                 pages.reset_range(r.clone(), refs, space, files.descriptors);
-                for (va, pin) in r.step_by(PAGE).zip(pending) {
-                    let backing = Backing::File(pin.take().unwrap());
+                for (va, page) in r.step_by(PAGE).zip(pending) {
+                    let backing = core::mem::replace(page, Backing::Empty);
                     pages.0[(va - BASE) / PAGE] = backing;
                     install(space, va, backing, prot);
                 }
@@ -355,6 +372,7 @@ pub(super) fn fork(child: usize, files: &mut FileState) -> Result<(), isize> {
         for i in 0..ARENA_PAGES {
             vm.pages[child].0[i] = match vm.pages[parent].0[i] {
                 Backing::Empty => Backing::Empty,
+                Backing::PastEof => Backing::PastEof,
                 Backing::File(page) => {
                     files.retain_file_page(page);
                     Backing::File(page)
@@ -400,6 +418,27 @@ pub(super) fn discard(task: usize, files: &mut FileState) {
         debug_assert_ne!(task, vm.active);
         vm.discard(task, files);
     });
+}
+
+/// An otherwise permitted access to a file page wholly beyond EOF raises SIGBUS.
+pub(super) fn past_eof_fault(address: usize, ecode: usize) -> bool {
+    let access = match ecode {
+        1 => 1, // invalid page on load
+        2 => 2, // invalid page on store
+        3 => 4, // invalid page on fetch
+        _ => return false,
+    };
+    with_vm(|vm| {
+        let task = vm.active;
+        vm.layouts[task]
+            .page_prot(address)
+            .is_some_and(|prot| prot & access != 0)
+            && matches!(vm.pages[task].0[(address - BASE) / PAGE], Backing::PastEof)
+    })
+}
+
+pub(super) fn shared_page(address: usize) -> bool {
+    with_vm(|vm| vm.layouts[vm.active].page_shared(address))
 }
 
 /// Translate the current process's user pointer for a synchronous kernel copy.

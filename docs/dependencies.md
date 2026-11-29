@@ -21,10 +21,11 @@
 | sbi-spec | 0.0.4 | MulanPSL-2.0 OR MIT | vendor/sbi-spec |
 | spin | 0.9.9 | MIT | vendor/spin |
 | spin | 0.7.2 | MIT | vendor/spin-0.7.2 |
+| smoltcp | 0.12.0 | 0BSD | vendor/smoltcp |
 | static_assertions | 1.1.0 | MIT OR Apache-2.0 | vendor/static_assertions |
 | syn | 2.0.119 | MIT OR Apache-2.0 | vendor/syn |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | vendor/unicode-ident |
 | xmas-elf | 0.7.0 | Apache-2.0 OR MIT | vendor/xmas-elf |
 | zero | 0.1.3 | Apache-2.0 OR MIT | vendor/zero |
 
-这些依赖被实际编译入ch5或用于宿主过程宏；不是本队独创代码。root LA crate无外部依赖。首次固定锁文件后，正常构建无需网络或registry缓存。完整依赖文件保留原始校验；不得裁删后伪称仍是原包。
+这些依赖被实际编译入ch5或用于宿主过程宏；不是本队独创代码。LA 的磁盘套件使用同一份 vendor 中的 fdt、smoltcp 和 buddy_system_allocator，根目录 Cargo.lock 固定这些依赖。首次固定锁文件后，正常构建无需网络或registry缓存。完整依赖文件保留原始校验；不得裁删后伪称仍是原包。

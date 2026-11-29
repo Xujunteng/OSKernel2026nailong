@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Blocking Linux waits and lifetime of threads sharing one suite address space.
+use super::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FutexKey {
+    Process {
+        group: usize,
+        address: usize,
+        private: bool,
+    },
+    Shared(usize),
+}
+
+fn futex_key(group: usize, address: usize, private: bool) -> Result<FutexKey, isize> {
+    if !address.is_multiple_of(4) {
+        return Err(-22);
+    }
+    let (physical, _) = user_chunk(address, false).ok_or(-14isize)?;
+    if !private && suite_vm::shared_page(address) {
+        return Ok(FutexKey::Shared(physical as usize));
+    }
+    Ok(FutexKey::Process {
+        group,
+        address,
+        private,
+    })
+}
+
+fn word<const N: usize>(address: usize) -> Result<[u8; N], isize> {
+    let mut bytes = [0; N];
+    UserMemory::load(address, &mut bytes)?;
+    Ok(bytes)
+}
+
+impl Tasks<'_> {
+    fn wake_futex(
+        &mut self,
+        key: FutexKey,
+        count: usize,
+        requeue: Option<(FutexKey, usize)>,
+    ) -> usize {
+        let mut woken = 0;
+        let mut moved = 0;
+        for task in self.slots.iter_mut() {
+            if let State::Futex {
+                key: from,
+                deadline,
+            } = task.state
+                && from == key
+            {
+                if woken < count {
+                    task.state = State::Ready;
+                    woken += 1;
+                } else if let Some((to, limit)) = requeue
+                    && moved < limit
+                {
+                    task.state = State::Futex { key: to, deadline };
+                    moved += 1;
+                }
+            }
+        }
+        woken + moved
+    }
+
+    fn futex(&mut self, args: [usize; 6], hz: u64) -> Result<Option<isize>, isize> {
+        let [addr, op, val, arg4, addr2, _] = args;
+        let group = self.slots[self.active].group;
+        let private = op & 128 != 0;
+        let key = futex_key(group, addr, private)?;
+        match op & !128 {
+            1 => Ok(Some(
+                self.wake_futex(key, val as u32 as usize, None) as isize
+            )),
+            3 => {
+                if (val as i32) < 0 || (arg4 as i32) < 0 {
+                    return Err(-22);
+                }
+                let to = futex_key(group, addr2, private)?;
+                Ok(Some(
+                    self.wake_futex(key, val as u32 as usize, Some((to, arg4 as u32 as usize)))
+                        as isize,
+                ))
+            }
+            0 => {
+                if u32::from_le_bytes(word(addr)?) != val as u32 {
+                    return Err(-11);
+                }
+                let now = constant_clock::ticks();
+                let deadline = if arg4 == 0 {
+                    u64::MAX
+                } else {
+                    crate::linux_sleep::deadline(arg4, now, hz, UserMemory::load)?
+                };
+                if deadline <= now {
+                    return Err(-110);
+                }
+                let task = &mut self.slots[self.active];
+                task.complete_syscall(0);
+                task.state = State::Futex { key, deadline };
+                Ok(None)
+            }
+            _ => Err(-38),
+        }
+    }
+
+    fn sigtimedwait(&mut self, args: [usize; 6], hz: u64) -> Result<Option<isize>, isize> {
+        let [set, info, timeout, size, ..] = args;
+        if size != 8 {
+            return Err(-22);
+        }
+        let mask = u64::from_le_bytes(word(set)?);
+        let now = constant_clock::ticks();
+        let deadline = if timeout != 0 {
+            crate::linux_sleep::deadline(timeout, now, hz, UserMemory::load)?
+        } else {
+            u64::MAX
+        };
+        let task = &mut self.slots[self.active];
+        if let Some(sig) = task.signals.waited(mask) {
+            if info != 0 {
+                let mut bytes = [0; 128];
+                if sig == SIGCHLD {
+                    bytes[..48].copy_from_slice(&task.child_info);
+                } else {
+                    bytes[..4].copy_from_slice(&(sig as i32).to_le_bytes());
+                }
+                UserMemory::store(info, &bytes)?;
+            }
+            task.signals.consume(sig);
+            return Ok(Some(sig as isize));
+        }
+        if now >= deadline {
+            return Err(-11);
+        }
+        task.state = State::SignalWait { mask, deadline };
+        Ok(None)
+    }
+
+    pub(super) fn thread_syscall(&mut self, id: usize, args: [usize; 6], hz: u64) -> Option<isize> {
+        let task = &mut self.slots[self.active];
+        let result = match id {
+            98 => self.futex(args, hz),
+            99 if args[1] != 24 => Err(-22),
+            99 => {
+                task.robust = args[0];
+                Ok(Some(0))
+            }
+            100 => {
+                let tid = if args[0] == 0 { task.id.pid } else { args[0] };
+                let Some(other) = self
+                    .slots
+                    .iter()
+                    .find(|t| t.state.is_live() && t.id.pid == tid)
+                else {
+                    return Some(-3);
+                };
+                UserMemory::store(args[2], &24usize.to_le_bytes())
+                    .and_then(|()| UserMemory::store(args[1], &other.robust.to_le_bytes()))
+                    .map(|()| Some(0))
+            }
+            113 => {
+                let raw = match args[0] as i32 {
+                    0 | 5 => crate::la::rtc::unix_nanoseconds(),
+                    1 | 4 | 6 | 7 => Some(
+                        ((u128::from(constant_clock::ticks()) * 1_000_000_000) / u128::from(hz))
+                            as u64,
+                    ),
+                    2 | 3 => {
+                        let owner = task.group;
+                        let per_thread = args[0] == 3;
+                        let ticks: u128 = self
+                            .slots
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, t)| {
+                                t.state.is_live()
+                                    && t.group == owner
+                                    && (!per_thread || *i == self.active)
+                            })
+                            .map(|(_, t)| u128::from(t.cpu.user) + u128::from(t.cpu.system))
+                            .sum();
+                        Some((ticks * 1_000_000_000 / u128::from(hz)) as u64)
+                    }
+                    _ => return Some(-22),
+                };
+                let Some(ns) = raw else { return Some(-5) };
+                let mut ts = [0; 16];
+                ts[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+                ts[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
+                UserMemory::store(args[1], &ts).map(|()| Some(0))
+            }
+            137 => self.sigtimedwait(args, hz),
+            _ => unreachable!(),
+        };
+        result.unwrap_or_else(Some)
+    }
+
+    fn release_lock(
+        &mut self,
+        slot: usize,
+        link: usize,
+        offset: isize,
+        pending: bool,
+    ) -> Option<()> {
+        if link & 1 != 0 {
+            return Some(());
+        } // PI locks require a different ownership protocol.
+        let addr = link.checked_add_signed(offset)?;
+        let key = futex_key(self.slots[slot].group, addr, false).ok()?;
+        let value = u32::from_le_bytes(word(addr).ok()?);
+        let owner = value & 0x3fff_ffff;
+        if owner == self.slots[slot].id.pid as u32 {
+            let died = (value & 0x8000_0000) | 0x4000_0000;
+            UserMemory::store(addr, &died.to_le_bytes()).ok()?;
+            if value >> 31 == 0 {
+                return Some(());
+            }
+        } else if !(pending && owner == 0) {
+            return Some(());
+        }
+        self.wake_futex(key, 1, None);
+        Some(())
+    }
+
+    fn robust_exit(&mut self, slot: usize) -> Option<()> {
+        let head = core::mem::take(&mut self.slots[slot].robust);
+        if head == 0 {
+            return Some(());
+        }
+        let bytes = word::<24>(head).ok()?;
+        let mut link = usize::from_le_bytes(bytes[..8].try_into().ok()?);
+        let offset = isize::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let pending = usize::from_le_bytes(bytes[16..].try_into().ok()?);
+        for _ in 0..2048 {
+            let node = link & !1;
+            if node == head {
+                break;
+            }
+            if node == 0 {
+                return None;
+            }
+            let next = word(node).ok()?;
+            if node != pending & !1 {
+                self.release_lock(slot, link, offset, false)?;
+            }
+            link = usize::from_le_bytes(next);
+        }
+        if pending & !1 != 0 {
+            self.release_lock(slot, pending, offset, true)?;
+        }
+        Some(())
+    }
+
+    fn clear_worker(&mut self, slot: usize) {
+        let group = self.slots[slot].group;
+        self.robust_exit(slot);
+        let tid = core::mem::take(&mut self.slots[slot].clear_tid);
+        if tid != 0
+            && UserMemory::store(tid, &0u32.to_le_bytes()).is_ok()
+            && let Ok(key) = futex_key(group, tid, false)
+        {
+            self.wake_futex(key, 1, None);
+        }
+    }
+
+    pub(super) fn exit_task(
+        &mut self,
+        slot: usize,
+        status: i32,
+        whole_group: bool,
+        space: &mut AddressSpace<'_>,
+        files: &mut crate::vfs::FileState,
+    ) {
+        let group = self.slots[slot].group;
+        // Cleanup operates on the dying group's page tables. The caller enters
+        // with this group active, also for a signal delivered to a stopped task.
+        self.robust_exit(slot);
+        let shared = self.slots.iter().enumerate().any(|(i, t)| {
+            i != slot
+                && t.group == group
+                && t.state.is_live()
+                && !matches!(t.state, State::Exited(_))
+        });
+        if shared {
+            self.clear_worker(slot);
+        }
+        if whole_group {
+            for worker in LIMIT..TASKS {
+                if self.slots[worker].group == group && self.slots[worker].state.is_live() {
+                    self.clear_worker(worker);
+                    self.slots[worker].state = State::Free;
+                }
+            }
+        } else if slot == group && shared {
+            self.slots[group].state = State::Exited(status);
+            return;
+        } else if slot != group {
+            self.slots[slot].state = State::Free;
+            if shared {
+                return;
+            }
+        }
+        let final_status = match self.slots[group].state {
+            State::Exited(code) if !whole_group => code,
+            _ => status,
+        };
+        suite_vm::exit(space, files);
+        self.finish(group, final_status, files);
+    }
+}

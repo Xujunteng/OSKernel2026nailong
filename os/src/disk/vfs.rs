@@ -22,9 +22,9 @@ mod ram;
 mod rename;
 #[path = "vfs/rtc.rs"]
 pub(super) mod rtc;
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 #[path = "vfs/rv_socket.rs"]
-pub(super) mod rv_socket;
+pub(crate) mod rv_socket;
 
 #[cfg(target_arch = "loongarch64")]
 pub(crate) use rtc::EntropySource;
@@ -104,7 +104,7 @@ enum Object {
     Console,
     PipeRead(usize),
     PipeWrite(usize),
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     Socket(rv_socket::SocketFile),
     Node(u32),
 }
@@ -238,7 +238,7 @@ impl FileState {
             },
         };
         self.start_case(fs, cwd, workspace)?;
-        self.install_rv_musl(fs)?;
+        self.install_split_musl(fs, 243)?;
         let (dev, need_shm) = match plan {
             DevDir::Create => (
                 self.ram
@@ -267,16 +267,23 @@ impl FileState {
 
     /// Expose a split musl installation at its conventional interpreter and
     /// library search paths. All links live in the case's volatile namespace.
-    #[cfg(any(target_arch = "riscv64", test))]
-    fn install_rv_musl<R: ReadAt>(
+    fn install_split_musl<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
+        machine: u16,
     ) -> core::result::Result<(), ext4::Error> {
         use ext4::Error::{NotDirectory, NotFound};
-        match fs.child(ext4::ROOT, b"lib") {
-            Ok(_) => return Ok(()),
-            Err(NotFound) => (),
-            Err(error) => return Err(error),
+        const EM_RISCV: u16 = 243;
+        const EM_LOONGARCH: u16 = 258;
+        let missing_dir = |fs: &mut Ext4<'_, R>, name: &[u8]| match fs.child(ext4::ROOT, name) {
+            Ok(_) => Ok(false),
+            Err(NotFound) => Ok(true),
+            Err(error) => Err(error),
+        };
+        let need_lib = missing_dir(fs, b"lib")?;
+        let need_lib64 = machine == EM_LOONGARCH && missing_dir(fs, b"lib64")?;
+        if !need_lib && !need_lib64 {
+            return Ok(());
         }
         let lib = match fs.resolve(ext4::ROOT, "/musl/lib", true) {
             Ok(dir) if dir.is_directory() => dir,
@@ -289,20 +296,21 @@ impl FileState {
             Err(error) => return Err(error),
         };
         let mut hdr = [0; 64];
-        // Only install loader names for a 64-bit little-endian RISC-V shared object.
+        // The split root must contain an executable libc matching this guest ABI.
         const ET_DYN: u16 = 3;
-        const EM_RISCV: u16 = 243;
         const EF_RISCV_FLOAT_ABI: u8 = 6;
         if fs.read_file_at(libc.inode, 0, &mut hdr)? != hdr.len()
             || &hdr[..7] != b"\x7fELF\x02\x01\x01"
             || u16::from_le_bytes([hdr[16], hdr[17]]) != ET_DYN
-            || u16::from_le_bytes([hdr[18], hdr[19]]) != EM_RISCV
+            || u16::from_le_bytes([hdr[18], hdr[19]]) != machine
         {
             return Ok(());
         }
-        let loader: &[u8] = match hdr[48] & EF_RISCV_FLOAT_ABI {
-            0 => b"ld-musl-riscv64-sf.so.1",
-            4 => b"ld-musl-riscv64.so.1",
+        let flags = u32::from_le_bytes(hdr[48..52].try_into().unwrap());
+        let loader: &[u8] = match machine {
+            EM_RISCV if hdr[48] & EF_RISCV_FLOAT_ABI == 0 => b"ld-musl-riscv64-sf.so.1",
+            EM_RISCV if hdr[48] & EF_RISCV_FLOAT_ABI == 4 => b"ld-musl-riscv64.so.1",
+            EM_LOONGARCH if flags == 0x43 => b"ld-musl-loongarch-lp64d.so.1",
             _ => return Ok(()),
         };
         match fs.child(lib.inode, loader) {
@@ -313,8 +321,14 @@ impl FileState {
             }
             Err(error) => return Err(error),
         }
-        self.add_symlink(ext4::ROOT, b"lib", "/musl/lib")
-            .map_err(|_| ext4::Error::Io)?;
+        if need_lib {
+            self.add_symlink(ext4::ROOT, b"lib", "/musl/lib")
+                .map_err(|_| ext4::Error::Io)?;
+        }
+        if need_lib64 {
+            self.add_symlink(ext4::ROOT, b"lib64", "/musl/lib")
+                .map_err(|_| ext4::Error::Io)?;
+        }
         Ok(())
     }
 
@@ -351,6 +365,28 @@ impl FileState {
                 self.rtc = None;
             }
             self.ram.reset();
+            #[cfg(target_arch = "loongarch64")]
+            {
+                self.install_split_musl(fs, 258)?;
+                // POSIX shared-memory objects use ordinary files and mappings
+                // in the volatile /dev/shm directory of this workspace.
+                if let Some(dev) = self.rtc.map(|rtc| rtc.directory) {
+                    let missing = if dev == rtc::DEV {
+                        true
+                    } else {
+                        match fs.child(dev, b"shm") {
+                            Ok(_) => false,
+                            Err(ext4::Error::NotFound) => true,
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    if missing {
+                        self.ram
+                            .add(dev, b"shm", 0o041777)
+                            .map_err(|_| ext4::Error::Io)?;
+                    }
+                }
+            }
             if need_tmp {
                 self.ram
                     .add(ext4::ROOT, b"tmp", 0o041777)
@@ -366,7 +402,7 @@ impl FileState {
         self.processes[0].pid = UNBOUND_PID;
         self.processes[0].cwd = cwd;
         // Case boundaries discard all fd tables, including inherited sockets.
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         crate::ipv4::reset();
         self.files.fill(None);
         for (fd, object) in [Object::Stdin, Object::Console, Object::Console]
@@ -698,7 +734,7 @@ impl FileState {
             self.files[slot] = None;
             match object {
                 Object::Node(inode) => self.collect(inode),
-                #[cfg(target_arch = "riscv64")]
+                #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
                 Object::Socket(socket) => socket.close(),
                 Object::PipeRead(index) => self.pipes.close(index, true),
                 Object::PipeWrite(index) => self.pipes.close(index, false),
@@ -815,9 +851,9 @@ impl FileState {
         }
         U::load(ptr, frame)?;
         let mut count = 0;
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         let mut sockets = false;
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
         let sockets = false;
         for item in frame.as_chunks_mut::<8>().0 {
             let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
@@ -826,7 +862,7 @@ impl FileState {
                 0
             } else if let Ok((_, file)) = self.open_file(fd as usize) {
                 let (ready, always) = match file.object {
-                    #[cfg(target_arch = "riscv64")]
+                    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
                     Object::Socket(socket) => {
                         sockets = true;
                         socket.events()
@@ -957,12 +993,8 @@ impl FileState {
         {
             return Ok(rtc::metadata(inode));
         }
-        if parent == rtc::DEV {
-            return if name == b".." {
-                self.metadata(fs, ext4::ROOT)
-            } else {
-                Err(ENOENT)
-            };
+        if parent == rtc::DEV && name == b".." {
+            return self.metadata(fs, ext4::ROOT);
         }
         if procfs::is_proc(parent) {
             return self.metadata(
@@ -977,7 +1009,7 @@ impl FileState {
         if let Some(inode) = self.ram.child(parent, name) {
             return self.metadata(fs, inode);
         }
-        if parent >= FIRST_INODE {
+        if parent >= FIRST_INODE || parent == rtc::DEV {
             return Err(ENOENT);
         }
         // A single EXT4 block is cheaper to scan than to index.
@@ -1012,7 +1044,6 @@ impl FileState {
         self.resolve_entry(fs, base, path, follow, None)
     }
 
-    #[cfg(any(target_arch = "riscv64", test))]
     pub(crate) fn exec_identity<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
@@ -1579,7 +1610,7 @@ impl FileState {
         let len = len.min(buffer.len());
         let bytes = &mut buffer[..len];
         let count = match file.object {
-            #[cfg(target_arch = "riscv64")]
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             Object::Socket(_) => return Err(ESPIPE.into()), // Sockets do not support positioned I/O.
             Object::Stdin if offset.is_none() => 0, // Suite stdin is attached to /dev/null.
             Object::Console if offset.is_none() => {

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Verify RV process-owned resource limits in two boots of one synthetic kernel.
+"""Verify process-owned resource limits in two boots of one synthetic kernel.
 
 This is a userspace ABI regression on a separate read-only ext4 fixture. It does
 not alter historical contest media or claim the fd-allocation test has passed.
@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import subprocess
 
+from static_disk_probe import ARCH
 import run_disk_suite
 from source_identity import source_identity
 from test_inventory import json_write
@@ -34,7 +35,9 @@ def digest(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--arch", choices=("rv", "la"), default="rv")
     args = parser.parse_args()
+    target, alignment = ARCH[args.arch]
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     source = source_identity(ROOT)
@@ -45,10 +48,10 @@ def main():
     commands = []
     for name, cfg in (("rlimit-probe", None), ("rlimit-exec-child", "exec_child")):
         command = [
-            "rustc", "--edition=2024", "--target", "riscv64gc-unknown-none-elf",
+            "rustc", "--edition=2024", "--target", target,
             "-C", "panic=abort", "-C", "opt-level=2", "-C", "relocation-model=static",
             "-Clink-arg=-static", "-Clink-arg=--no-relax", "-Clink-arg=-z",
-            "-Clink-arg=max-page-size=4096",
+            f"-Clink-arg=max-page-size={alignment}",
             f"-Clink-arg=-T{linker}",
             *(["--cfg", cfg] if cfg else []), str(fixture), "-o", str(disk_root / name),
         ]
@@ -70,7 +73,8 @@ def main():
     }
     report = {
         "source": source,
-        "scope": "RV getrlimit/setrlimit/prlimit64, errors, fork independence, thread sharing and exec retention; synthetic fixture",
+        "arch": args.arch,
+        "scope": "getrlimit/setrlimit/prlimit64, errors, fork independence, thread sharing and exec retention; synthetic fixture",
         "commands": commands,
         "image": media,
         "programs": {name: digest(disk_root / name) for name in ("rlimit-probe", "rlimit-exec-child")},
@@ -90,7 +94,7 @@ def main():
             first_manifest = manifest
             compiled = original_build(arch, cases, directory, **kwargs)
         else:
-            if arch != "rv" or manifest != first_manifest:
+            if arch != args.arch or manifest != first_manifest:
                 raise ValueError("repeat manifest differs from the first cold boot")
             directory.mkdir(parents=True, exist_ok=False)
             (directory / "cases.rs").write_text(manifest)
@@ -102,7 +106,7 @@ def main():
             cases = [copy.deepcopy(case)]
             group = {"group": "basic", "libc": "musl", "cases": cases}
             directory = output / f"boot-{number}"
-            boot = run_disk_suite.run("rv", [(group, cases)], media, directory, 40, None)
+            boot = run_disk_suite.run(args.arch, [(group, cases)], media, directory, 40, None)
             raw = Path(cases[0]["raw_output"]).read_bytes() if cases[0].get("raw_output") else b""
             checks = {marker.decode(): raw.splitlines().count(marker) == 1 for marker in MARKERS}
             passed = bool(
@@ -113,7 +117,7 @@ def main():
             )
             report["boots"].append({"boot": boot, "cases": cases, "checks": checks, "passed": passed})
             json_write(output / "result.json", report)
-            print(f"RV resource limits cold boot {number}: {'PASS' if passed else 'FAIL'}")
+            print(f"{args.arch.upper()} resource limits cold boot {number}: {'PASS' if passed else 'FAIL'}")
     finally:
         run_disk_suite.build = original_build
     report["source_unchanged"] = source_identity(ROOT) == source
