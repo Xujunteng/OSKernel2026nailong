@@ -37,7 +37,10 @@ pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<
     let mut files = FILES.exclusive_access();
     files.start_rv_case(&mut fs, node.inode, workspace, read_rtc)?;
     #[cfg(feature = "rv-entropy")]
-    files.attach_entropy(read_entropy);
+    let entropy = Some(read_entropy as super::vfs::EntropySource);
+    #[cfg(not(feature = "rv-entropy"))]
+    let entropy = None;
+    files.attach_entropy(entropy);
     Ok(())
 }
 

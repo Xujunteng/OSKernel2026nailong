@@ -121,9 +121,7 @@ pub fn run() -> ! {
     let entropy = Some(read_entropy as crate::vfs::EntropySource);
     #[cfg(not(feature = "la-entropy"))]
     let entropy: Option<crate::vfs::EntropySource> = None;
-    if let Some(source) = entropy {
-        files.attach_entropy(source);
-    }
+    files.attach_entropy(entropy);
     let mut supervisor = la_user_cpu::SuiteSupervisor::new();
     platform::shutdown(suite::run(|case| {
         if case.bytes > buffer.len() {

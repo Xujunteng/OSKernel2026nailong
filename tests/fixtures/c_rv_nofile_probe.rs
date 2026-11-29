@@ -89,8 +89,9 @@ extern "C" fn _start() -> ! {
     expect(sys(59, [pair, 0, 0, 0]) == EMFILE && pipe == [-1, -2], 24);
     expect(sys(242, [4, 0, 0, CLOEXEC]) == 41, 25);
     expect(sys(25, [41, 1, 0, 0]) == 1, 26);
-    byte = 0x6b;
-    expect(sys(64, [5, pointer, 1, 0]) == 1, 27);
+    let payload = 0x6bu8;
+    let input = &raw const payload as usize;
+    expect(sys(64, [5, input, 1, 0]) == 1, 27);
     byte = 0;
     expect(sys(63, [41, pointer, 1, 0]) == 1 && byte == 0x6b, 28);
     close(41, 29);
@@ -104,7 +105,7 @@ extern "C" fn _start() -> ! {
     close(40, 37);
     expect(sys(59, [1, 0, 0, 0]) == -14, 38);
     expect(sys(59, [pair, CLOEXEC, 0, 0]) == 0 && pipe == [40, 41], 39);
-    expect(sys(64, [41, pointer, 1, 0]) == 1, 40);
+    expect(sys(64, [41, input, 1, 0]) == 1, 40);
     byte = 0;
     expect(sys(63, [40, pointer, 1, 0]) == 1 && byte == 0x6b, 41);
     close(40, 42);
