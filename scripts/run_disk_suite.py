@@ -21,6 +21,10 @@ from source_identity import source_identity
 from test_inventory import GROUPS, SAFE_PATH, json_write, score, verify_judge
 
 ROOT = Path(__file__).resolve().parents[1]
+LA_RNG_ARGS = (
+    "-object", "rng-random,id=entropy,filename=/dev/urandom",
+    "-device", "virtio-rng-pci,rng=entropy,disable-legacy=on",
+)
 START = re.compile(rb"#### OS COMP TEST GROUP START ([a-zA-Z0-9-]+) ####")
 BEGIN = re.compile(rb"\[c-suite\] begin (\d+) (/[^\s]+)")
 END = re.compile(rb"\[c-suite\] end (\d+) (exit (-?\d+)|load (.+)|fault|timeout)")
@@ -553,10 +557,7 @@ def main():
             image["path"] = str(override.resolve(strict=True))
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
-    rng = (
-        "-object", "rng-random,id=entropy,filename=/dev/urandom",
-        "-device", "virtio-rng-pci,rng=entropy,disable-legacy=on",
-    ) if args.la_entropy else ()
+    rng = LA_RNG_ARGS if args.la_entropy else ()
     report["la_entropy"] = args.la_entropy
     report["runs"] = {}
     report["source"] = source_identity(ROOT)

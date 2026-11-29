@@ -1,8 +1,11 @@
 //! LoongArch platform handoff and self-check; disk and process policy live elsewhere.
 // The disk probe uses the device mappings and refill entry, with no user context.
 pub mod constant_clock;
-#[cfg(feature = "la-entropy")]
-#[cfg_attr(feature = "la-firstcase", allow(dead_code))] // The VFS consumer is a separate change.
+#[cfg(any(feature = "la-entropy", feature = "la-suite"))]
+#[cfg_attr(
+    all(feature = "la-firstcase", not(feature = "la-suite")),
+    allow(dead_code)
+)]
 pub mod entropy;
 #[cfg_attr(
     not(any(feature = "la-platform", feature = "la-firstcase")),

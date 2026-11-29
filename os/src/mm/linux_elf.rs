@@ -1,6 +1,6 @@
 //! Shared checked ELF64 and initial-stack logic for the opt-in disk cases.
 //! The RISC-V and LoongArch ABIs accept different toolchain markers and flags.
-//! A static RISC-V executable can initialize TLS from its mapped template.
+//! A static executable can initialize TLS from its mapped template.
 //! No dynamic linker, relocations or imported symbols are implemented.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,7 +223,7 @@ fn exec_argv<'a>(argv: &'a [&'a [u8]]) -> &'a [&'a [u8]] {
 impl InitialStack {
     /// Insert AT_RANDOM before AT_NULL, keeping argv, envp and all strings at
     /// their original addresses. The kernel writes the payload with the words.
-    #[allow(dead_code)] // Shared boot and LA profiles use the plain stack.
+    #[allow(dead_code)] // Boot-only profiles use the plain stack.
     pub(crate) fn with_random(
         mut self,
         bottom: usize,
@@ -355,8 +355,8 @@ pub(crate) fn parse_for(
         let p = phoff + i * 56;
         let kind = u32_at(input, p)?;
         if kind == 7 {
-            if abi != ElfAbi::Riscv64 || image.self_contained_pie {
-                return Err("TLS requires a static RISC-V executable");
+            if image.self_contained_pie {
+                return Err("TLS requires a static executable");
             }
             if tls_header.replace(p).is_some() {
                 return Err("duplicate PT_TLS");
@@ -1021,10 +1021,6 @@ pub(crate) mod tests {
         put16(&mut elf, 56, 3);
         elf.copy_within(120..176, 176);
         assert!(parse(&elf).is_err());
-        let mut elf = tls_fixture();
-        put16(&mut elf, 18, 258);
-        put32(&mut elf, 48, 0x43);
-        assert!(parse_for(&elf, ElfAbi::LoongArch64, 0).is_err());
     }
 
     #[test]

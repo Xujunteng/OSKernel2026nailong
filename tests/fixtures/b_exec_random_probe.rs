@@ -11,14 +11,22 @@ const ARG1: &[u8] = b"check-auxv\0";
 const ENV: &[u8] = b"PROBE_STAGE=exec\0";
 const SAVED_FD: usize = 8;
 
+#[cfg(target_arch = "riscv64")]
 global_asm!(".globl _start", "_start:", "mv a0, sp", "tail inspect");
+
+#[cfg(target_arch = "loongarch64")]
+global_asm!(".globl _start", "_start:", "move $a0, $sp", "b inspect");
 
 fn sys(id: usize, a: usize, b: usize, c: usize) -> isize {
     let result;
-    // SAFETY: the fixture supplies the RV Linux syscall ABI and live buffers.
+    // SAFETY: the fixture supplies the Linux syscall ABI and live buffers.
     unsafe {
+        #[cfg(target_arch = "riscv64")]
         asm!("ecall", in("a7") id, inlateout("a0") a => result,
              in("a1") b, in("a2") c, options(nostack));
+        #[cfg(target_arch = "loongarch64")]
+        asm!("syscall 0", in("$a7") id, inlateout("$a0") a => result,
+             in("$a1") b, in("$a2") c, options(nostack));
     }
     result
 }

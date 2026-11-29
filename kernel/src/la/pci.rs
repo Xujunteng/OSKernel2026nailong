@@ -221,7 +221,7 @@ pub fn virtio_common(device: Function, bars: &[Option<Bar>; BAR_COUNT]) -> Optio
 }
 
 /// Locate the two-byte doorbell for a selected split queue.
-#[cfg(feature = "la-entropy")]
+#[cfg(any(feature = "la-entropy", feature = "la-suite"))]
 pub(super) fn virtio_notify(
     device: Function,
     bars: &[Option<Bar>; BAR_COUNT],

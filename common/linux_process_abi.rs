@@ -6,10 +6,11 @@ const UTS_FIELD_LEN: usize = 65;
 /// Encode Linux new_utsname as six separately NUL-terminated byte arrays.
 pub fn utsname(machine: &[u8]) -> [u8; 6 * UTS_FIELD_LEN] {
     let mut result = [0; 6 * UTS_FIELD_LEN];
-    // RISC-V Linux userspace starts at the 4.15 ABI. Keep the project's
+    // Report each port's Linux userspace baseline. Keep the project's
     // version in the version field, separate from the compatibility release.
     let (release, version): (&[u8], &[u8]) = match machine {
         b"riscv64" => (b"4.15.0-nailong", b"Nailong 0.1.0"),
+        b"loongarch64" => (b"5.19.0-nailong", b"Nailong 0.1.0"),
         _ => (b"0.1.0", b"Nailong"),
     };
     let fields: [&[u8]; 6] = [b"Linux", b"nailong", release, version, machine, b"(none)"];
@@ -56,7 +57,7 @@ mod tests {
     fn uname_encodes_each_abi_field_including_padding() {
         let profiles: [(&[u8], &[u8], &[u8]); 2] = [
             (b"riscv64", b"4.15.0-nailong", b"Nailong 0.1.0"),
-            (b"loongarch64", b"0.1.0", b"Nailong"),
+            (b"loongarch64", b"5.19.0-nailong", b"Nailong 0.1.0"),
         ];
         for (machine, release, version) in profiles {
             let data = utsname(machine);

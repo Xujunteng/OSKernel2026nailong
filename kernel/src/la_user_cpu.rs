@@ -33,16 +33,21 @@ struct UserPages<const N: usize>([u8; N]);
 const _: () = assert!(
     USER_REGION_BYTES.is_multiple_of(PAGE_SIZE)
         && IMAGE_BYTES.is_multiple_of(PAGE_SIZE)
-        && IMAGE_BYTES <= 2 << 20
+        && IMAGE_BYTES <= 1 << 30
 );
 static mut IMAGE: UserPages<IMAGE_BYTES> = UserPages([0; IMAGE_BYTES]);
 static mut STACK: UserPages<USER_REGION_BYTES> = UserPages([0; USER_REGION_BYTES]);
-// Each <=2 MiB load range touches at most two 1 GiB directories and two
-// 2 MiB leaf tables. The root, low middle directory and two leaf tables
-// for the disjoint stack and VM arena take four more.
-const TABLE_COUNT: usize = 4 + 4 * MAX_IMAGE_SEGMENTS;
+// A segment starting on the last page of a leaf table can span one extra
+// 2 MiB leaf. Each segment also spans at most two 1 GiB directories. Add
+// the root, low directory, stack leaf and VM leaf for the fixed low mappings.
+const LEAF_TABLES_PER_SEGMENT: usize = IMAGE_BYTES.div_ceil(2 << 20) + 1;
+const TABLE_COUNT: usize = 4 + (2 + LEAF_TABLES_PER_SEGMENT) * MAX_IMAGE_SEGMENTS;
 static mut TABLES: [Table; TABLE_COUNT] = [const { Table::EMPTY }; TABLE_COUNT];
 static mut CURRENT_MAPPING: ImageMapping = ImageMapping::EMPTY;
+// ELF PF_R/PF_W/PF_X per packed image or stack page. The active hart saves
+// this array alongside the private bytes at fork and context switch.
+const PRIVATE_PAGES: usize = (IMAGE_BYTES + USER_REGION_BYTES) / PAGE_SIZE;
+static mut PAGE_FLAGS: [u8; PRIVATE_PAGES] = [0; PRIVATE_PAGES];
 // Zero denotes idle user mappings. A positive PID owns them until exit.
 static ACTIVE_PID: AtomicUsize = AtomicUsize::new(0);
 static WROTE: AtomicBool = AtomicBool::new(false);
@@ -163,7 +168,7 @@ fn try_run(
     // SAFETY: the sole hart has stopped PLV3 and owns the page-table pool.
     let mut space =
         unsafe { AddressSpace::new(&mut *addr_of_mut!(TABLES)) }.expect("LA user tables");
-    activate_image(&mut space, user.mapping);
+    activate_image(&mut space, user.mapping, true);
     let context = Context::new(user.entry, user.sp);
     #[cfg(feature = "la-suite")]
     let stop = {
@@ -196,7 +201,17 @@ fn try_run(
 /// Install the hardware permissions and the matching kernel-side copy view.
 /// Call only when PLV3 is stopped. The process switch then reinstalls that
 /// slot's brk/mmap leaves before it can reenter user mode.
-fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping) {
+fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, fresh: bool) {
+    // SAFETY: only this hart owns the active slot and PLV3 has stopped.
+    let flags = unsafe { &mut *addr_of_mut!(PAGE_FLAGS) };
+    if fresh {
+        for segment in mapping.segments() {
+            let first = segment.offset / PAGE_SIZE;
+            let pages = (segment.end - segment.start) / PAGE_SIZE;
+            flags[first..first + pages].fill(segment.flags as u8);
+        }
+        flags[IMAGE_BYTES / PAGE_SIZE..].fill(6); // PF_R | PF_W
+    }
     space.clear();
     for segment in mapping.segments() {
         for va in (segment.start..segment.end).step_by(PAGE_SIZE) {
@@ -205,13 +220,8 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping) {
             // IMAGE. The sole stopped task owns the backing for this run.
             unsafe {
                 let page = NonNull::new(addr_of_mut!(IMAGE.0).cast::<u8>().add(offset)).unwrap();
-                space.map_user_access(
-                    va,
-                    page,
-                    segment.flags & 4 != 0,
-                    segment.flags & 2 != 0,
-                    segment.flags & 1 != 0,
-                )
+                let access = flags[offset / PAGE_SIZE];
+                space.map_user_access(va, page, access & 4 != 0, access & 2 != 0, access & 1 != 0)
             }
             .expect("validated LA image mapping");
         }
@@ -220,13 +230,60 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping) {
         // SAFETY: STACK is static, page aligned and disjoint from the image.
         unsafe {
             let page = NonNull::new(addr_of_mut!(STACK.0).cast::<u8>().add(offset)).unwrap();
-            space.map_user(STACK_BASE + offset, page, true, false)
+            let access = flags[(IMAGE_BYTES + offset) / PAGE_SIZE];
+            space.map_user_access(
+                STACK_BASE + offset,
+                page,
+                access & 4 != 0,
+                access & 2 != 0,
+                access & 1 != 0,
+            )
         }
         .expect("LA user stack mapping");
     }
     // SAFETY: the active image and its permission view switch together on
     // the only hart, and user_chunk borrows the layout only during a syscall.
     unsafe { addr_of_mut!(CURRENT_MAPPING).write(mapping) };
+}
+
+/// Return None when the address belongs to the brk/mmap backend.
+#[cfg(feature = "la-suite")]
+fn mprotect_image(
+    addr: usize,
+    len: usize,
+    prot: usize,
+    space: &mut AddressSpace<'_>,
+) -> Option<isize> {
+    let range = match crate::linux_vm::protect_range(addr, len, prot) {
+        Ok(range) => range,
+        Err(errno) => return Some(errno),
+    };
+    if range.is_empty() {
+        return Some(0);
+    }
+    // SAFETY: these views belong to the stopped task on the sole hart.
+    let mapping = unsafe { &*addr_of!(CURRENT_MAPPING) };
+    mapping.private_offset(addr)?;
+    if range
+        .clone()
+        .step_by(PAGE_SIZE)
+        .any(|va| mapping.private_offset(va).is_none())
+    {
+        return Some(-12); // ENOMEM, including holes between PT_LOAD segments.
+    }
+    let flags = unsafe { &mut *addr_of_mut!(PAGE_FLAGS) };
+    let (read, write, exec) = (prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
+    let access = (u8::from(read) << 2) | (u8::from(write) << 1) | u8::from(exec);
+    for va in range.step_by(PAGE_SIZE) {
+        let offset = mapping.private_offset(va).unwrap();
+        // activate_image installs a leaf even for PROT_NONE. No allocation
+        // is required to update it, and PLV3 resume flushes the old TLB.
+        space
+            .protect_user(va, read, write, exec)
+            .expect("active private page");
+        flags[offset / PAGE_SIZE] = access;
+    }
+    Some(0)
 }
 
 #[cfg(not(feature = "la-suite"))]
@@ -359,28 +416,19 @@ pub(crate) struct UserMemory;
 fn user_chunk(ptr: usize, write: bool) -> Option<(*mut u8, usize)> {
     // SAFETY: while this function runs the sole hart cannot switch mappings.
     let mapping = unsafe { &*addr_of!(CURRENT_MAPPING) };
-    for segment in mapping.segments() {
-        if (segment.start..segment.end).contains(&ptr) {
-            let required = if write { 2 } else { 4 };
-            if segment.flags & required == 0 {
-                return None;
-            }
-            let offset = segment.offset + (ptr - segment.start);
-            // SAFETY: the loader checked every segment's full backing interval.
-            return Some((
-                unsafe { addr_of_mut!(IMAGE.0).cast::<u8>().add(offset) },
-                segment.end - ptr,
-            ));
+    if let Some(offset) = mapping.private_offset(ptr) {
+        let required = if write { 2 } else { 4 };
+        // SAFETY: synchronous syscall on the sole hart. The loader and
+        // mprotect update these permission bits together with the hardware.
+        if unsafe { (*addr_of!(PAGE_FLAGS))[offset / PAGE_SIZE] } & required == 0 {
+            return None;
         }
-    }
-    if let Some(offset) = ptr.checked_sub(STACK_BASE)
-        && offset < USER_REGION_BYTES
-    {
-        // SAFETY: this offset falls within the contiguous user stack.
-        return Some((
-            unsafe { addr_of_mut!(STACK.0).cast::<u8>().add(offset) },
-            USER_REGION_BYTES - offset,
-        ));
+        let physical = if offset < IMAGE_BYTES {
+            unsafe { addr_of_mut!(IMAGE.0).cast::<u8>().add(offset) }
+        } else {
+            unsafe { addr_of_mut!(STACK.0).cast::<u8>().add(offset - IMAGE_BYTES) }
+        };
+        return Some((physical, PAGE_SIZE - offset % PAGE_SIZE));
     }
     #[cfg(feature = "la-suite")]
     return suite_vm::chunk(ptr, write);

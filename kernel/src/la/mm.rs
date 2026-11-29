@@ -15,6 +15,7 @@ pub(super) const USER_VA_BITS: usize = 39; // Three 9-bit levels and a 12-bit of
 pub(crate) const USER_END: usize = 1 << USER_VA_BITS;
 const PTE_VALID_USER: u64 = 1 | (3 << 2); // MAT=0, matching the kernel RAM window.
 const PTE_DIRTY: u64 = 1 << 1;
+const PTE_NR: u64 = 1 << 61;
 const PTE_NX: u64 = 1 << 62;
 
 /// Map a range from the host bridge's ECAM or PCI MMIO aperture through DMW1.
@@ -42,6 +43,12 @@ pub struct Table([u64; ENTRIES]);
 
 impl Table {
     pub const EMPTY: Self = Self([0; ENTRIES]);
+}
+
+fn access_bits(readable: bool, writable: bool, executable: bool) -> u64 {
+    (if readable { 0 } else { PTE_NR })
+        | (if writable { PTE_DIRTY } else { 0 })
+        | (if executable { 0 } else { PTE_NX })
 }
 
 /// Tables remain at stable physical addresses in caller-owned low RAM.
@@ -90,6 +97,7 @@ impl<'a> AddressSpace<'a> {
     /// The caller keeps a full aligned backing page alive while mapped, using
     /// ownership or a shared pin. No conflicting Rust references may remain
     /// live while a user can write the page through any mapping.
+    #[cfg(all(feature = "la-platform", not(feature = "la-firstcase")))]
     pub unsafe fn map_user(
         &mut self,
         va: usize,
@@ -144,11 +152,7 @@ impl<'a> AddressSpace<'a> {
         if *entry != 0 {
             return Err(MapError::AlreadyMapped);
         }
-        *entry = pa
-            | PTE_VALID_USER
-            | if writable { PTE_DIRTY } else { 0 }
-            | if readable { 0 } else { 1 << 61 } // NR
-            | if executable { 0 } else { PTE_NX };
+        *entry = pa | PTE_VALID_USER | access_bits(readable, writable, executable);
         Ok(())
     }
 
@@ -178,13 +182,13 @@ impl<'a> AddressSpace<'a> {
     pub fn protect_user(
         &mut self,
         va: usize,
+        readable: bool,
         writable: bool,
         executable: bool,
     ) -> Result<(), MapError> {
         let entry = self.user_leaf(va)?;
-        *entry = (*entry & !(PTE_DIRTY | PTE_NX))
-            | if writable { PTE_DIRTY } else { 0 }
-            | if executable { 0 } else { PTE_NX };
+        *entry =
+            (*entry & !(PTE_DIRTY | PTE_NR | PTE_NX)) | access_bits(readable, writable, executable);
         Ok(())
     }
 

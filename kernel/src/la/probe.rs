@@ -199,7 +199,9 @@ fn verify_preemption(
     // after a failed user access. The probe reuses the existing NX stack page.
     let store = va + (addr_of!(__la_memory_store).addr() - start.addr());
     let load = va + (addr_of!(__la_memory_load).addr() - start.addr());
-    space.protect_user(sp - PAGE_SIZE, false, false).unwrap();
+    space
+        .protect_user(sp - PAGE_SIZE, true, false, false)
+        .unwrap();
     let fault = unsafe { trap::resume(space, &mut Context::new(store, sp)) };
     assert_eq!(
         (fault.plv, fault.code, fault.badv),

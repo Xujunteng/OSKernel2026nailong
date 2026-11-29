@@ -17,8 +17,9 @@ const _: () = assert!(IMAGE_BASE + USER_REGION_BYTES <= STACK_BASE);
 
 // The suite has one bounded image store per process. Static executable segments
 // are packed in RAM independently of their linked VAs and their virtual holes.
+// The historical glibc shell needs 0x32e000 bytes of page-aligned load data.
 #[cfg(feature = "la-suite")]
-pub const IMAGE_BYTES: usize = 2 << 20;
+pub const IMAGE_BYTES: usize = 4 << 20;
 #[cfg(not(feature = "la-suite"))]
 pub const IMAGE_BYTES: usize = USER_REGION_BYTES;
 pub const VM_BASE: usize = 0x0040_0000;
@@ -60,6 +61,17 @@ impl ImageMapping {
 
     pub fn used_bytes(&self) -> usize {
         self.used
+    }
+
+    /// Byte offset in the packed private image followed by the user stack.
+    pub fn private_offset(&self, va: usize) -> Option<usize> {
+        if (STACK_BASE..STACK_BASE + USER_REGION_BYTES).contains(&va) {
+            return Some(IMAGE_BYTES + va - STACK_BASE);
+        }
+        self.segments()
+            .iter()
+            .find(|range| (range.start..range.end).contains(&va))
+            .map(|range| range.offset + (va - range.start))
     }
 
     fn from_elf(layout: &linux_elf::Image, bias: usize) -> Result<Self, &'static str> {
@@ -196,6 +208,8 @@ fn prepare_image(
     layout.phdr += bias;
     layout.stack_bottom = STACK_BASE;
     let initial = frame(&layout)?;
+    #[cfg(feature = "la-suite")]
+    let initial = initial.with_random(STACK_BASE, crate::la::entropy::exec_random()?)?;
 
     // Clearing the whole mapped extent zeroes bss, partial first/last pages,
     // and any private bytes left by the previous image in the same pool.

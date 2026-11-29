@@ -7,7 +7,7 @@ use super::SuiteFiles;
 use super::suite_process::LIMIT;
 use crate::la::mm::{AddressSpace, PAGE_SIZE};
 use crate::la_user_elf::{VM_BASE as BASE, VM_BYTES};
-use crate::linux_vm::{ARENA_PAGES, FileMapping, PAGE, VmLayout};
+use crate::linux_vm::{ARENA_PAGES, FileMapping, MAP_SHARED, PAGE, VmLayout};
 use crate::vfs::{FilePage, FileState};
 use core::ops::Range;
 use core::ptr::{NonNull, addr_of_mut};
@@ -158,15 +158,16 @@ impl Pages {
         &mut self,
         range: Range<usize>,
         prot: Option<u8>,
+        shared: bool,
         refs: &mut [u8; FRAMES],
         space: &mut AddressSpace<'_>,
         files: &mut FileState,
     ) -> Result<(), isize> {
         let first = (range.start - BASE) / PAGE;
         let last = (range.end - BASE) / PAGE;
-        // VmLayout retains a PROT_NONE reservation, including across fork.
-        // With no user access it needs neither RAM nor a hardware leaf.
-        let backed = prot.filter(|&access| access != 0);
+        // Keep a shared anonymous frame across fork even if both processes
+        // initially have PROT_NONE. Private inaccessible pages can be lazy.
+        let backed = prot.filter(|&access| shared || access != 0);
         // MAP_FIXED may reclaim private pages from the replaced interval.
         // Preflight before touching either backing or PTEs preserves the
         // former mapping on ENOMEM, including shared frames held by children.
@@ -188,6 +189,38 @@ impl Pages {
                 *slot = Backing::Anon(id);
                 install(space, range.start + offset * PAGE, *slot, prot);
             }
+        }
+        Ok(())
+    }
+
+    fn protect(
+        &mut self,
+        range: Range<usize>,
+        prot: u8,
+        refs: &mut [u8; FRAMES],
+        space: &mut AddressSpace<'_>,
+    ) -> Result<(), isize> {
+        let slots = &mut self.0[(range.start - BASE) / PAGE..(range.end - BASE) / PAGE];
+        if prot & 2 != 0
+            && slots
+                .iter()
+                .any(|s| matches!(s, Backing::File(f) if !f.may_write))
+        {
+            return Err(-13); // EACCES, including when the original fd has been closed.
+        }
+        let missing = slots.iter().filter(|s| matches!(s, Backing::Empty)).count();
+        if prot != 0 && free_count(refs) < missing {
+            return Err(ENOMEM);
+        }
+        for (va, slot) in range.step_by(PAGE).zip(slots) {
+            if prot != 0 && matches!(slot, Backing::Empty) {
+                let id = allocate(refs);
+                // SAFETY: a newly reserved anonymous frame has no live aliases.
+                unsafe { data(id).write_bytes(0, PAGE) };
+                *slot = Backing::Anon(id);
+            }
+            let _ = space.unmap_user(va);
+            install(space, va, *slot, prot);
         }
         Ok(())
     }
@@ -252,6 +285,11 @@ pub(super) fn syscall(
     space: &mut AddressSpace<'_>,
     files: &mut SuiteFiles<'_, '_>,
 ) -> isize {
+    if id == 226
+        && let Some(result) = super::mprotect_image(args[0], args[1], args[2], space)
+    {
+        return result;
+    }
     with_vm(|vm| {
         let task = vm.active;
         let pages = &mut vm.pages[task];
@@ -259,14 +297,21 @@ pub(super) fn syscall(
         let refs = &mut vm.refs;
         match id {
             214 => layout.brk(args[0], |r, p| {
-                pages.replace(r, p, refs, space, files.descriptors)
+                pages.replace(r, p, false, refs, space, files.descriptors)
             }) as isize,
             215 => layout.munmap(args[0], args[1], |r| {
                 pages.reset_range(r, refs, space, files.descriptors)
             }),
             222 => layout.mmap(args, |r, prot, file| {
                 let Some(file) = file else {
-                    return pages.replace(r, Some(prot), refs, space, files.descriptors);
+                    return pages.replace(
+                        r,
+                        Some(prot),
+                        args[3] & 3 == MAP_SHARED,
+                        refs,
+                        space,
+                        files.descriptors,
+                    );
                 };
                 // Pin the entire new interval before replacing anything. A
                 // MAP_FIXED request can retain the same file page it removes.
@@ -279,6 +324,9 @@ pub(super) fn syscall(
                     install(space, va, backing, prot);
                 }
                 Ok(())
+            }),
+            226 => layout.mprotect(args[0], args[1], args[2], |range, prot| {
+                pages.protect(range, prot, refs, space)
             }),
             _ => unreachable!(),
         }

@@ -12,14 +12,18 @@ use crate::vfs::User;
 
 pub(super) const LIMIT: usize = 8;
 const SIGCHLD: usize = 17;
+const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 const PGID: i32 = 1; // Suite descendants inherit the supervisor's process group.
 struct Backing {
+    flags: [u8; PRIVATE_PAGES],
     image: [u8; IMAGE_BYTES],
     stack: [u8; USER_REGION_BYTES],
 }
 
 static mut SAVED: [Backing; LIMIT] = [const {
     Backing {
+        flags: [0; PRIVATE_PAGES],
         image: [0; IMAGE_BYTES],
         stack: [0; USER_REGION_BYTES],
     }
@@ -109,7 +113,7 @@ impl Task {
                 // stack are valid. The current slot and parent/child IDs survive.
                 suite_vm::exit(space, fs.descriptors);
                 self.mapping = user.mapping;
-                activate_image(space, self.mapping);
+                activate_image(space, self.mapping, true);
                 fs.descriptors.close_on_exec();
                 fs.descriptors.proc_exec(slot, path, argv.iter().copied());
                 self.context = Context::new(user.entry, user.sp);
@@ -197,6 +201,7 @@ impl<'a> Tasks<'a> {
             (&mut *addr_of_mut!(SAVED[slot].image))[..bytes]
                 .copy_from_slice(&(&*addr_of!(IMAGE.0))[..bytes]);
             (*addr_of_mut!(SAVED[slot].stack)).copy_from_slice(&*addr_of!(STACK.0));
+            (*addr_of_mut!(SAVED[slot].flags)).copy_from_slice(&*addr_of!(PAGE_FLAGS));
         }
     }
 
@@ -218,9 +223,10 @@ impl<'a> Tasks<'a> {
                 (&mut *addr_of_mut!(IMAGE.0))[..bytes]
                     .copy_from_slice(&(&*addr_of!(SAVED[slot].image))[..bytes]);
                 (*addr_of_mut!(STACK.0)).copy_from_slice(&*addr_of!(SAVED[slot].stack));
+                (*addr_of_mut!(PAGE_FLAGS)).copy_from_slice(&*addr_of!(SAVED[slot].flags));
             }
             self.active = slot;
-            activate_image(space, mapping);
+            activate_image(space, mapping, false);
             suite_vm::select(slot, space);
         }
         let pid = self.slots[slot].id.pid;
@@ -281,7 +287,9 @@ impl<'a> Tasks<'a> {
         next_pid: &mut usize,
         fs: &mut crate::vfs::FileState,
     ) -> Result<usize, isize> {
-        if args[0] != SIGCHLD {
+        // No supported clone shares an mm. Linux clears and wakes a
+        // CHILD_CLEARTID address at mm_release only if mm_users > 1.
+        if args[0] & !(CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != SIGCHLD {
             return Err(-22); // no thread, shared-VM or namespace clones
         }
         let sp = args[1];
@@ -575,6 +583,12 @@ pub(super) fn run(
             tasks.finish(active, status, fs.descriptors);
         } else {
             match id {
+                96 => {
+                    // set_tid_address returns the caller's TID without touching
+                    // userspace. Private-mm exit has no clear/wake observer.
+                    task.complete_syscall(task.id.pid as isize);
+                    continue;
+                }
                 101 => {
                     let now = constant_clock::ticks();
                     let deadline = crate::linux_sleep::deadline(args[0], now, hz, UserMemory::load);
@@ -642,7 +656,7 @@ pub(super) fn run(
                     tasks.slots[active].complete_syscall(result);
                     continue;
                 }
-                214 | 215 | 222 => {
+                214 | 215 | 222 | 226 => {
                     task.complete_syscall(suite_vm::syscall(id, args, space, fs));
                     continue;
                 }
@@ -650,6 +664,13 @@ pub(super) fn run(
                     Ok(child) => {
                         forked += 1;
                         tasks.switch(child, space, fs.descriptors);
+                        if args[0] & CLONE_CHILD_SETTID != 0 {
+                            // LoongArch's raw clone takes child_tid in a3. Write
+                            // in the child's active mappings before its first
+                            // user instruction, as in Linux schedule_tail.
+                            let tid = tasks.slots[child].id.pid as i32;
+                            let _ = UserMemory::store(args[3], &tid.to_le_bytes());
+                        }
                         continue;
                     }
                     Err(error) => {

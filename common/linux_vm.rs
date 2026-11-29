@@ -31,7 +31,6 @@ const MAP_ANONYMOUS: usize = 0x20;
 const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
 
 /// Validate mprotect arguments and round the end up to the last affected page.
-#[cfg(any(target_arch = "riscv64", test))]
 pub fn protect_range(addr: usize, length: usize, prot: usize) -> Result<Range<usize>, isize> {
     if !addr.is_multiple_of(PAGE) || prot & !7 != 0 {
         return Err(EINVAL);
@@ -187,7 +186,6 @@ impl VmLayout {
     /// Change access on whole pages while retaining their reservation and sharing.
     /// The backend must keep backing and contents intact and reject any request
     /// exceeding the file mapping's original access before changing any leaf.
-    #[cfg(any(target_arch = "riscv64", test))]
     pub fn mprotect(
         &mut self,
         addr: usize,

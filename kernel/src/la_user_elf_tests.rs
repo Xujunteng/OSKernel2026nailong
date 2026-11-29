@@ -88,3 +88,64 @@ fn static_exec_rejects_reserved_or_oversized_segments_before_overwriting_old_ima
         assert!(stack.iter().all(|&byte| byte == 0xaa));
     }
 }
+
+#[test]
+fn static_tls_initializer_and_headers_are_visible_at_linked_addresses() {
+    let mut elf = two_segment_elf(DATA_PAGE, PAGE);
+    elf[56..58].copy_from_slice(&3u16.to_le_bytes());
+    let tls = &mut elf[176..232];
+    tls.fill(0);
+    tls[..4].copy_from_slice(&7u32.to_le_bytes()); // PT_TLS
+    tls[4..8].copy_from_slice(&4u32.to_le_bytes());
+    tls[8..16].copy_from_slice(&DATA_FILE.to_le_bytes());
+    tls[16..24].copy_from_slice(&(DATA_PAGE + 0x88).to_le_bytes());
+    tls[32..40].copy_from_slice(&PAYLOAD.len().to_le_bytes());
+    tls[40..48].copy_from_slice(&0x58u64.to_le_bytes()); // .tdata plus .tbss
+    tls[48..56].copy_from_slice(&8u64.to_le_bytes());
+
+    let mut image = vec![0xaa; IMAGE_BYTES];
+    let mut stack = vec![0xaa; USER_REGION_BYTES];
+    let start = prepare(&elf, "/tls", &[], &mut image, &mut stack, PAGE).unwrap();
+    let ranges = start.mapping.segments();
+    let data = ranges[1].offset + DATA_PAGE + 0x88 - ranges[1].start;
+    assert_eq!(&image[data..data + PAYLOAD.len()], PAYLOAD);
+    assert_eq!(&image[176..232], &elf[176..232]);
+    let words: Vec<_> = stack[start.sp - STACK_BASE..]
+        .chunks_exact(8)
+        .map(|word| usize::from_le_bytes(word.try_into().unwrap()))
+        .collect();
+    let aux: Vec<_> = words[4..]
+        .chunks_exact(2)
+        .take_while(|p| p[0] != 0)
+        .collect();
+    assert!(aux.contains(&[3, TEXT + 64].as_slice()));
+    assert!(aux.contains(&[4, 56].as_slice()));
+    assert!(aux.contains(&[5, 3].as_slice()));
+
+    // The initialization bytes must correspond to the same readable PT_LOAD.
+    elf[184..192].copy_from_slice(&(DATA_FILE - 8).to_le_bytes());
+    assert_eq!(
+        prepare(&elf, "/tls", &[], &mut image, &mut stack, PAGE).err(),
+        Some("TLS initializer is not in readable load data")
+    );
+}
+
+#[test]
+fn packed_image_and_stack_have_disjoint_permission_slots() {
+    let elf = two_segment_elf(DATA_PAGE, PAGE);
+    let layout = linux_elf::parse_for(&elf, ElfAbi::LoongArch64, 0).unwrap();
+    let map = ImageMapping::from_elf(&layout, 0).unwrap();
+    assert_eq!(map.private_offset(TEXT), Some(0));
+    assert_eq!(map.private_offset(TEXT + PAGE - 1), Some(PAGE - 1));
+    assert_eq!(map.private_offset(TEXT + PAGE), None); // virtual hole
+    assert_eq!(map.private_offset(DATA_PAGE), Some(PAGE));
+    assert_eq!(map.private_offset(DATA_PAGE + PAGE), Some(2 * PAGE));
+    assert_eq!(map.private_offset(DATA_PAGE + 2 * PAGE), None);
+    assert_eq!(map.private_offset(STACK_BASE - 1), None);
+    assert_eq!(map.private_offset(STACK_BASE), Some(IMAGE_BYTES));
+    assert_eq!(
+        map.private_offset(STACK_BASE + USER_REGION_BYTES - 1),
+        Some(IMAGE_BYTES + USER_REGION_BYTES - 1)
+    );
+    assert_eq!(map.private_offset(STACK_BASE + USER_REGION_BYTES), None);
+}

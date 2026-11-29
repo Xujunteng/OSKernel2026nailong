@@ -303,6 +303,23 @@ pub(crate) unsafe fn fill(output: &mut [u8]) -> Result<usize, Error> {
     }
 }
 
+/// The single-hart suite builds both initial and exec stacks while user
+/// execution is stopped. Only publish AT_RANDOM after a complete device read.
+#[cfg(feature = "la-suite")]
+pub(crate) fn exec_random() -> Result<Option<[u8; 16]>, &'static str> {
+    let mut bytes = [0; 16];
+    let mut offset = 0;
+    while offset < bytes.len() {
+        // SAFETY: the boot hart owns the queue and has interrupts masked here.
+        match unsafe { fill(&mut bytes[offset..]) } {
+            Ok(count) => offset += count, // fill rejects zero and oversized completions
+            Err(Error::Unavailable) => return Ok(None),
+            Err(_) => return Err("LoongArch exec entropy read failed"),
+        }
+    }
+    Ok(Some(bytes))
+}
+
 #[cfg(not(feature = "la-firstcase"))]
 pub(crate) fn verify() {
     let mut first = [0x55; CHUNK_BYTES + 1];

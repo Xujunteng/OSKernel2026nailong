@@ -3,7 +3,7 @@
 import hashlib
 import subprocess
 
-from run_disk_suite import ROOT, run
+from run_disk_suite import LA_RNG_ARGS, ROOT, run
 
 ARCH = {
     "rv": ("riscv64gc-unknown-none-elf", 4096),
@@ -35,11 +35,12 @@ def root_image(output, disk_root):
     return root
 
 
-def run_probe(arch, elf, media, output, *, writable_fixture=False):
+def run_probe(arch, elf, media, output, *, writable_fixture=False, la_entropy=False):
     case = {"name": elf.name, "path": "/" + elf.name, "cwd": "/", "status": "not_run", "order": 1,
             "argv": [], "bytes": elf.stat().st_size, "sha256": digest(elf), "user_timeout_ms": 20_000}
     group = {"group": "basic", "libc": "musl", "cases": [case]}
-    boot = run(arch, [(group, [case])], media, output, 45, None, writable_fixture=writable_fixture)
+    boot = run(arch, [(group, [case])], media, output, 45, None, writable_fixture=writable_fixture,
+               la_entropy=la_entropy, la_qemu_args=LA_RNG_ARGS if la_entropy else ())
     passed = (boot["completed"] and boot["qemu_exit_code"] == 0 and case.get("elf_verified")
               and case["status"] == "exit_ok")
     return {"boot": boot, "case": case, "passed": bool(passed)}
