@@ -34,9 +34,24 @@ pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<
     if !node.is_directory() {
         return Err(ext4::Error::NotDirectory);
     }
-    FILES
-        .exclusive_access()
-        .start_rv_case(&mut fs, node.inode, workspace, read_rtc)
+    let mut files = FILES.exclusive_access();
+    files.start_rv_case(&mut fs, node.inode, workspace, read_rtc)?;
+    #[cfg(feature = "rv-entropy")]
+    files.attach_entropy(read_entropy);
+    Ok(())
+}
+
+#[cfg(feature = "rv-entropy")]
+fn read_entropy(output: &mut [u8]) -> Result<usize, isize> {
+    use crate::entropy::{Error, fill};
+    // The disk suite dispatches reads on the boot hart with interrupts masked.
+    // The shared device code supplies a kernel buffer and consumes only the
+    // completed prefix.
+    unsafe { fill(output) }.map_err(|error| match error {
+        Error::Unavailable => -19,                     // ENODEV
+        Error::TimedOut => -110,                       // ETIMEDOUT
+        Error::Setup | Error::InvalidCompletion => -5, // EIO
+    })
 }
 
 fn read_rtc() -> Option<[u8; 36]> {

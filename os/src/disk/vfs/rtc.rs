@@ -81,7 +81,10 @@ impl FileState {
         Ok(())
     }
 
-    #[cfg(target_arch = "loongarch64")]
+    #[cfg(any(
+        target_arch = "loongarch64",
+        all(target_arch = "riscv64", feature = "rv-entropy")
+    ))]
     pub(crate) fn attach_entropy(&mut self, source: EntropySource) {
         if let Some(devices) = &mut self.rtc {
             devices.entropy = Some(source);

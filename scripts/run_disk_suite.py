@@ -25,6 +25,10 @@ LA_RNG_ARGS = (
     "-object", "rng-random,id=entropy,filename=/dev/urandom",
     "-device", "virtio-rng-pci,rng=entropy,disable-legacy=on",
 )
+RV_RNG_ARGS = (
+    "-object", "rng-random,id=entropy,filename=/dev/urandom",
+    "-device", "virtio-rng-device,rng=entropy",
+)
 START = re.compile(rb"#### OS COMP TEST GROUP START ([a-zA-Z0-9-]+) ####")
 BEGIN = re.compile(rb"\[c-suite\] begin (\d+) (/[^\s]+)")
 END = re.compile(rb"\[c-suite\] end (\d+) (exit (-?\d+)|load (.+)|fault|timeout)")
@@ -170,7 +174,7 @@ def build(arch, cases, directory, *, la_entropy=False):
     target = ROOT / "target" / f"c-suite-{arch}"
     kernel = directory / f"kernel-{arch}"
     if arch == "rv":
-        args = ["build", "FEATURES=disk-suite", f"RV_TARGET_DIR={target}", f"RV_KERNEL={kernel}"]
+        args = ["build", "FEATURES=disk-suite,rv-entropy", f"RV_TARGET_DIR={target}", f"RV_KERNEL={kernel}"]
     else:
         features = "la-suite,la-entropy" if la_entropy else "la-suite"
         args = ["build-la", f"FEATURES={features}", f"LA_TARGET_DIR={target}", f"LA_KERNEL={kernel}"]
@@ -376,7 +380,7 @@ def observe(cases, records, out, qemu_timed_out, total):
 
 
 def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=None,
-        *, writable_fixture=False, la_entropy=False, la_qemu_args=()):
+        *, writable_fixture=False, la_entropy=False, la_qemu_args=(), rv_qemu_args=()):
     image = Path(image_meta["path"]).resolve(strict=True)
     before = image.stat()
     with image.open("rb") as raw:
@@ -389,7 +393,7 @@ def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=Non
     env = dict(os.environ)
     if arch == "rv":
         env["KERNEL"] = str(kernel)
-        command = disk_command(image, writable=writable_fixture) + ["-nic", "none"]
+        command = disk_command(image, writable=writable_fixture) + ["-nic", "none", *rv_qemu_args]
     else:
         env["KERNEL_LA"] = str(kernel)
         drive = str(image).replace(",", ",,")
@@ -466,6 +470,10 @@ def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=Non
             "host_timeout_scope": timeout_reason,
             "qemu_exit_code": returncode, "completed": completed,
             "elapsed_seconds": round(elapsed, 6),
+            "image": {"path": str(image), "sha256": image_meta["sha256"],
+                      "writable": writable_fixture},
+            "qemu_environment": {key: env[key] for key in ("QEMU", "QEMU_LA", "SBI") if key in env},
+            "kernel": str(kernel),
             "kernel_sha256": hashlib.sha256(kernel.read_bytes()).hexdigest()}
 
 
@@ -510,6 +518,8 @@ def main():
     parser.add_argument("--case", action="append", metavar="[GROUP:]CASE")
     parser.add_argument("--la-entropy", action="store_true",
                         help="attach a VirtIO RNG to the isolated LoongArch guest")
+    parser.add_argument("--rv-entropy", action="store_true",
+                        help="attach a VirtIO RNG to the isolated RISC-V guest")
     parser.add_argument("--busybox-script", action="store_true",
                         help="also invoke the actual historical BusyBox script with BusyBox sh")
     parser.add_argument("--lua-script", action="store_true",
@@ -558,7 +568,9 @@ def main():
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     rng = LA_RNG_ARGS if args.la_entropy else ()
+    rv_rng = RV_RNG_ARGS if args.rv_entropy else ()
     report["la_entropy"] = args.la_entropy
+    report["rv_entropy"] = args.rv_entropy
     report["runs"] = {}
     report["source"] = source_identity(ROOT)
     report["run_mode"] = "isolated direct ELF, read-only historical disk"
@@ -615,7 +627,7 @@ def main():
             output = root / arch
             attempts.append(run(arch, selected, report["images"][arch], output,
                                 args.timeout, args.judge, args.case_timeout,
-                                la_entropy=args.la_entropy, la_qemu_args=rng))
+                                la_entropy=args.la_entropy, la_qemu_args=rng, rv_qemu_args=rv_rng))
             while args.resume_timeouts and attempts[-1]["host_timeout"]:
                 remaining = remaining_cases(selected)
                 count = sum(len(cases) for _, cases in remaining)
@@ -625,7 +637,7 @@ def main():
                 attempts.append(run(arch, selected, report["images"][arch],
                                     output / f"resume-{len(attempts) + 1}",
                                     args.timeout, args.judge, args.case_timeout,
-                                    la_entropy=args.la_entropy, la_qemu_args=rng))
+                                    la_entropy=args.la_entropy, la_qemu_args=rng, rv_qemu_args=rv_rng))
             report["runs"][arch] = {**attempts[-1], "boots": attempts,
                                     "single_boot_completed": len(attempts) == 1 and attempts[0]["completed"],
                                     "all_selected_attempted": all(case.get("raw_output") for case in requested)}

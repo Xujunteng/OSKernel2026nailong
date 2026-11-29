@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 import subprocess
 
-from run_disk_suite import ROOT, run
+from run_disk_suite import LA_RNG_ARGS, ROOT, RV_RNG_ARGS, run
 from source_identity import source_identity
 from test_inventory import json_write
 
@@ -17,7 +17,7 @@ CONFIG = {
 
 
 def probe(arch, output, *, name="c_vfs_probe", marker=b"C VFS probe verified bytes and offset",
-          la_entropy=False, la_qemu_args=()):
+          la_entropy=False, la_qemu_args=(), rv_qemu_args=()):
     target, interp, align, extra = CONFIG[arch]
     fixture = ROOT / "tests" / "fixtures"
     disk_root = output / "root"
@@ -42,7 +42,7 @@ def probe(arch, output, *, name="c_vfs_probe", marker=b"C VFS probe verified byt
             "argv": [], "bytes": len(binary), "sha256": hashlib.sha256(binary).hexdigest()}
     group = {"group": "basic", "libc": "musl", "cases": [case]}
     boot = run(arch, [(group, [case])], media, output / "boot", 30, None,
-               la_entropy=la_entropy, la_qemu_args=la_qemu_args)
+               la_entropy=la_entropy, la_qemu_args=la_qemu_args, rv_qemu_args=rv_qemu_args)
     passed = (boot["completed"] and boot["qemu_exit_code"] == 0 and case.get("elf_verified")
               and case["status"] == "exit_ok" and
               marker in Path(case["raw_output"]).read_bytes())
@@ -52,8 +52,11 @@ def probe(arch, output, *, name="c_vfs_probe", marker=b"C VFS probe verified byt
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--la-entropy", action="store_true",
-                        help="verify LA urandom with missing, real and rate-limited RNGs")
+    entropy = parser.add_mutually_exclusive_group()
+    entropy.add_argument("--la-entropy", action="store_true",
+                         help="verify LA urandom with missing, real and rate-limited RNGs")
+    entropy.add_argument("--rv-entropy", action="store_true",
+                         help="verify RV urandom with missing, real and rate-limited RNGs")
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -61,19 +64,16 @@ def main():
     probes = [(arch, arch, {}) for arch in CONFIG]
     probes.append(("rv-pipe", "rv", {"name": "c_rv_pipe_probe",
                                      "marker": b"C RV pipe verified wake, timeout, and EOF"}))
-    if args.la_entropy:
-        backend = ("-object", "rng-random,id=entropy,filename=/dev/urandom")
-        device = "virtio-rng-pci,rng=entropy,disable-legacy=on"
+    if args.la_entropy or args.rv_entropy:
+        arch = "la" if args.la_entropy else "rv"
+        device_args = LA_RNG_ARGS if args.la_entropy else RV_RNG_ARGS
+        limited = (*device_args[:-1], device_args[-1] + ",max-bytes=16,period=10000")
         probes = [
-            (f"la-entropy-{label}", "la", {
-                "name": "c_la_entropy_probe", "marker": f"C entropy {label}".encode(),
-                "la_entropy": True, "la_qemu_args": options,
+            (f"{arch}-entropy-{label}", arch, {
+                "name": "c_entropy_probe", "marker": f"C entropy {label}".encode(),
+                "la_entropy": args.la_entropy, f"{arch}_qemu_args": options,
             })
-            for label, options in (
-                ("missing", ()),
-                ("full", (*backend, "-device", device)),
-                ("short", (*backend, "-device", f"{device},max-bytes=16,period=10000")),
-            )
+            for label, options in (("missing", ()), ("full", device_args), ("short", limited))
         ]
     for label, arch, options in probes:
         try:

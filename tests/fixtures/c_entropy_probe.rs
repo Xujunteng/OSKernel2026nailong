@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Read the LA suite's character device through real Linux user descriptors.
+//! Read the suite's character device through real Linux user descriptors.
 #![no_main]
 #![no_std]
 
@@ -9,6 +9,10 @@ fn syscall(id: usize, [a, b, c, d]: [usize; 4]) -> isize {
     let result;
     // SAFETY: the suite checks the user pointers supplied to the syscall.
     unsafe {
+        #[cfg(target_arch = "riscv64")]
+        asm!("ecall", in("a7") id, inlateout("a0") a => result,
+             in("a1") b, in("a2") c, in("a3") d, options(nostack));
+        #[cfg(target_arch = "loongarch64")]
         asm!("syscall 0", in("$a7") id, inlateout("$a0") a => result,
              in("$a1") b, in("$a2") c, in("$a3") d, options(nostack));
     }
