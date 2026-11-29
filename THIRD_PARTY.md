@@ -97,3 +97,5 @@ LA 与 RV 共用仓库里的 `fdt 0.2.0-alpha3`（MPL-2.0）解析设备树。QE
 2026-11-29，A 参照 [OASIS VirtIO 1.2 §4.2、§5.4](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 为 QEMU virt 的 RISC-V 平台适配 MMIO 熵设备。驱动沿用团队 #26 的单请求 DMA、短读和超时隔离思路，无新增第三方依赖。
 
 LA musl libctest 的装载、进程资源、线程和信号适配沿用本队的 RV 磁盘内核、LA 页表及用户态切换代码，团队新增部分采用 GPL-3.0-only。LA 套接字复用仓库已有的 smoltcp 0.12.0（0BSD）、buddy_system_allocator 0.6.0（MIT）和团队的 VirtIO PCI 网络驱动。原盘 BusyBox ash、musl 解释器和测试文件由只读镜像提供。Linux 原生 LoongArch 信号帧按用户态 ABI 布局实现。[LoongArch UAPI](https://github.com/torvalds/linux/tree/v6.12/arch/loongarch/include/uapi/asm) · [依赖许可证](docs/dependencies.md)
+
+2026-11-29，B 在 RV 磁盘内核原有的 ch5 页表与页框分配器上实现私有匿名零页和 fork 写时复制，使用 Sv39 为内核保留的 RSW 位。System V 共享内存登记、映射和探针为团队新增代码，采用 GPL-3.0-only。接口与结构体布局对照 Linux v6.12，未引入第三方实现。历史盘内的 iozone 3.506 和 musl 仅作只读验证。[Linux shm 实现与 ABI](https://github.com/torvalds/linux/blob/v6.12/ipc/shm.c) · [RISC-V supervisor 规范](https://docs.riscv.org/reference/isa/priv/supervisor.html)

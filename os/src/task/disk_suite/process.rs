@@ -73,7 +73,10 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         {
             return -12;
         }
-        parent.fork()
+        match parent.fork() {
+            Ok(task) => task,
+            Err(error) => return error,
+        }
     };
     let pid = child.getpid();
     let undo_fork = || {

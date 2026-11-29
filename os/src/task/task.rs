@@ -199,16 +199,13 @@ impl TaskControlBlock {
         );
         // **** release inner automatically
     }
-    pub fn fork(self: &Arc<Self>) -> Arc<Self> {
+    pub fn fork(self: &Arc<Self>) -> Result<Arc<Self>, isize> {
         let mut parent = self.inner_exclusive_access();
-        let child = self.child_task(
-            &parent,
-            Arc::new(pid_alloc()),
-            parent.memory_set.fork(),
-            false,
-        );
+        let child_pid = Arc::new(pid_alloc());
+        let child_space = parent.memory_set.fork(child_pid.0)?;
+        let child = self.child_task(&parent, child_pid, child_space, false);
         parent.children.push(Arc::clone(&child));
-        child
+        Ok(child)
     }
 
     #[cfg(feature = "disk-suite")]

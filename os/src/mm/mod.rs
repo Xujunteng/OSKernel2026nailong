@@ -20,6 +20,8 @@ mod linux_vm;
 #[cfg(feature = "disk-suite")]
 mod linux_vm_pages;
 #[cfg(feature = "disk-suite")]
+pub(crate) mod sysv_shm;
+#[cfg(feature = "disk-suite")]
 pub(crate) use linux_vm_pages::FutexKey;
 mod memory_set;
 mod page_table;
@@ -57,6 +59,14 @@ pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
                 pte.flags()
                     .contains(PTEFlags::V | PTEFlags::U | PTEFlags::X)
             })
+}
+
+/// The guest is stopped and trap.S has already switched to the kernel page
+/// table. __restore performs an sfence.vma before retrying the user store.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn handle_private_store(token: usize, address: usize) -> bool {
+    user_buffer::user_buffer_end(address, 1).is_some()
+        && PageTable::from_token(token).resolve_private_store(VirtAddr::from(address).floor())
 }
 
 /// initiate heap allocator, frame allocator and kernel space

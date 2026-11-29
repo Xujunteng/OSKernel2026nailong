@@ -7,8 +7,11 @@ use core::ops::Range;
 
 pub const PAGE: usize = 4096;
 const HEAP_PAGES: usize = 256;
-// Both disk kernels reserve a 16 MiB mmap window for user allocations.
-const MMAP_PAGES: usize = if cfg!(any(target_arch = "riscv64", target_arch = "loongarch64")) {
+// RV keeps reservations in growable kernel metadata and backs private pages
+// on write. LA's window matches its fixed frame and per-process page pools.
+const MMAP_PAGES: usize = if cfg!(target_arch = "riscv64") {
+    64 * 1024 * 1024 / PAGE
+} else if cfg!(target_arch = "loongarch64") {
     16 * 1024 * 1024 / PAGE
 } else {
     256
@@ -17,6 +20,9 @@ pub const ARENA_PAGES: usize = HEAP_PAGES + MMAP_PAGES;
 const PAGES: usize = ARENA_PAGES;
 const OCCUPIED: u8 = 0x80;
 const SHARED: u8 = 0x40;
+const PRIVATE_ANON: u8 = 0x20;
+#[cfg(target_arch = "riscv64")]
+use alloc::vec::Vec;
 const RW: u8 = 3;
 const EINVAL: isize = -22;
 const ENOMEM: isize = -12;
@@ -25,9 +31,9 @@ const EOPNOTSUPP: isize = -95;
 const EOVERFLOW: isize = -75;
 pub const MAP_SHARED: usize = 1;
 const MAP_PRIVATE: usize = 2;
-const MAP_FIXED: usize = 0x10;
-const MAP_ANONYMOUS: usize = 0x20;
-const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
+pub const MAP_FIXED: usize = 0x10;
+pub const MAP_ANONYMOUS: usize = 0x20;
+pub const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
 
 /// Validate mprotect arguments and round the end up to the last affected page.
 pub fn protect_range(addr: usize, length: usize, prot: usize) -> Result<Range<usize>, isize> {
@@ -47,11 +53,14 @@ pub struct FileMapping {
     pub offset: usize,
 }
 
-#[derive(Clone, Copy)]
+#[cfg_attr(not(target_arch = "riscv64"), derive(Clone, Copy))]
 pub struct VmLayout {
     base: usize,
     program_break: usize,
+    #[cfg(not(target_arch = "riscv64"))]
     pages: [u8; PAGES],
+    #[cfg(target_arch = "riscv64")]
+    pages: Vec<u8>,
 }
 
 impl VmLayout {
@@ -60,8 +69,39 @@ impl VmLayout {
         Self {
             base,
             program_break: base,
+            #[cfg(not(target_arch = "riscv64"))]
             pages: [0; PAGES],
+            #[cfg(target_arch = "riscv64")]
+            pages: Vec::new(),
         }
+    }
+
+    fn ensure_metadata(&mut self, end: usize) -> Result<(), isize> {
+        debug_assert!(end <= PAGES);
+        #[cfg(target_arch = "riscv64")]
+        if end > self.pages.len() {
+            self.pages
+                .try_reserve_exact(end - self.pages.len())
+                .map_err(|_| ENOMEM)?;
+            self.pages.resize(end, 0);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub fn try_fork(&self) -> Result<Self, isize> {
+        let mut child = Self::new(self.base);
+        child.ensure_metadata(self.pages.len())?;
+        child.pages.copy_from_slice(&self.pages);
+        child.program_break = self.program_break;
+        Ok(child)
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub fn private_anon_addresses(&self) -> impl Iterator<Item = usize> + '_ {
+        self.pages.iter().enumerate().filter_map(|(index, flags)| {
+            (flags & PRIVATE_ANON != 0).then_some(self.base + index * PAGE)
+        })
     }
 
     pub fn base(&self) -> usize {
@@ -96,10 +136,16 @@ impl VmLayout {
             let pages = old_end.min(new_end)..old_end.max(new_end);
             let range = self.base + pages.start * PAGE..self.base + pages.end * PAGE;
             let grow = new_end > old_end;
-            if change(range, grow.then_some(RW)).is_err() {
+            if self.ensure_metadata(pages.end).is_err()
+                || change(range, grow.then_some(RW)).is_err()
+            {
                 return old;
             }
-            self.pages[pages].fill(if grow { OCCUPIED | RW } else { 0 });
+            self.pages[pages].fill(if grow {
+                OCCUPIED | PRIVATE_ANON | RW
+            } else {
+                0
+            });
         }
         self.program_break = want;
         want
@@ -144,7 +190,14 @@ impl VmLayout {
             .checked_sub(self.base)
             .map(|off| off / PAGE)
             .filter(|page| (HEAP_PAGES..=PAGES - count).contains(page));
-        let available = |page: usize| self.pages[page..page + count].iter().all(|&p| p == 0);
+        let available = |page: usize| {
+            self.pages
+                .get(page..)
+                .unwrap_or(&[])
+                .iter()
+                .take(count)
+                .all(|&p| p == 0)
+        };
         let start = if fixed {
             let Some(page) = hint else {
                 return ENOMEM;
@@ -159,7 +212,11 @@ impl VmLayout {
             let mut run = 0;
             let mut start = None;
             for i in HEAP_PAGES..PAGES {
-                run = if self.pages[i] == 0 { run + 1 } else { 0 };
+                run = if self.pages.get(i).copied().unwrap_or(0) == 0 {
+                    run + 1
+                } else {
+                    0
+                };
                 if run == count {
                     start = Some(i + 1 - count);
                     break;
@@ -170,12 +227,24 @@ impl VmLayout {
             };
             page
         };
+        if let Err(error) = self.ensure_metadata(start + count) {
+            return error;
+        }
         let address = self.base + start * PAGE;
         if let Err(errno) = map(address..address + count * PAGE, prot as u8, file) {
             return errno;
         }
-        self.pages[start..start + count]
-            .fill(OCCUPIED | prot as u8 | if shared { SHARED } else { 0 });
+        self.pages[start..start + count].fill(
+            OCCUPIED
+                | prot as u8
+                | if shared {
+                    SHARED
+                } else if file.is_none() {
+                    PRIVATE_ANON
+                } else {
+                    0
+                },
+        );
         address as isize
     }
 
@@ -204,7 +273,9 @@ impl VmLayout {
         if start >= PAGES || count > PAGES - start {
             return ENOMEM;
         }
-        let entries = &mut self.pages[start..start + count];
+        let Some(entries) = self.pages.get_mut(start..start + count) else {
+            return ENOMEM;
+        };
         if entries.iter().any(|page| page & OCCUPIED == 0) {
             return ENOMEM;
         }
@@ -238,7 +309,10 @@ impl VmLayout {
             return EINVAL;
         }
         unmap(addr..addr + count * PAGE);
-        self.pages[start..start + count].fill(0);
+        let end = (start + count).min(self.pages.len());
+        if start < end {
+            self.pages[start..end].fill(0);
+        }
         0
     }
 }

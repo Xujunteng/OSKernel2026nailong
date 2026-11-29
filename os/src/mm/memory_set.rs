@@ -71,10 +71,11 @@ impl TaskAddressSpace {
         self.live().exclusive_access().token()
     }
 
-    pub(crate) fn fork(&self) -> Self {
-        Self::new(MemorySet::from_existed_user(
+    pub(crate) fn fork(&self, child_pid: usize) -> Result<Self, isize> {
+        Ok(Self::new(MemorySet::from_existed_user(
             &self.live().exclusive_access(),
-        ))
+            child_pid,
+        )?))
     }
 
     pub(crate) fn trap_address(&self) -> usize {
@@ -159,6 +160,15 @@ impl TaskAddressSpace {
 impl Drop for TaskAddressSpace {
     fn drop(&mut self) {
         self.recycle_data_pages();
+    }
+}
+
+#[cfg(feature = "disk-suite")]
+impl Drop for MemorySet {
+    fn drop(&mut self) {
+        if let Some(vm) = self.guest_vm.take() {
+            vm.release(&mut self.page_table);
+        }
     }
 }
 
@@ -618,7 +628,7 @@ impl MemorySet {
     }
 
     ///Clone a same `MemorySet`
-    pub fn from_existed_user(user_space: &Self) -> Self {
+    pub fn from_existed_user(user_space: &Self, _child_pid: usize) -> Result<Self, isize> {
         let mut memory_set = Self::new_bare();
         // map trampoline
         memory_set.map_trampoline();
@@ -643,9 +653,13 @@ impl MemorySet {
         }
         #[cfg(feature = "disk-suite")]
         if let Some(vm) = user_space.guest_vm.as_deref() {
-            memory_set.guest_vm = Some(Box::new(vm.fork(&mut memory_set.page_table)));
+            memory_set.guest_vm = Some(Box::new(vm.fork(
+                &user_space.page_table,
+                &mut memory_set.page_table,
+                _child_pid,
+            )?));
         }
-        memory_set
+        Ok(memory_set)
     }
     ///Refresh TLB with `sfence.vma`
     pub fn activate(&self) {

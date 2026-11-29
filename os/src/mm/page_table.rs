@@ -11,6 +11,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use bitflags::*;
 
+#[cfg(feature = "disk-suite")]
+mod private;
+
 bitflags! {
     pub struct PTEFlags: u8 {
         const V = VALID;
@@ -155,6 +158,9 @@ impl PageTable {
                 break;
             }
             if !pte.is_valid() {
+                // Reserve tracking space before publishing the intermediate
+                // PTE, so callers can return ENOMEM without an unowned frame.
+                self.frames.try_reserve(1).ok()?;
                 let frame = frame_alloc()?;
                 *pte = PageTableEntry::new(frame.ppn, PTEFlags::V);
                 self.frames.push(frame);
@@ -204,7 +210,13 @@ impl PageTable {
         self.find_pte(vpn).map(|pte| *pte)
     }
     fn user_byte_address(&self, va: VirtAddr, access: UserAccess) -> Option<*mut u8> {
-        let pte = self.translate(va.floor())?;
+        let pte = self.find_pte(va.floor())?;
+        #[cfg(feature = "disk-suite")]
+        if matches!(access, UserAccess::Write) && !pte.writable() {
+            // Kernel copyout can target a sleeping thread or a fork child.
+            // Resolve its own PTE before exposing a writable physical address.
+            pte.resolve_private_store();
+        }
         if !access.allows(pte.flags().bits()) {
             return None;
         }
