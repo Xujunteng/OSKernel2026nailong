@@ -468,8 +468,7 @@ impl MemorySet {
             super::linux_elf::parse_program(data).map_err(|_| -8isize)?;
         let loader = if let Some(name) = interpreter {
             let bytes = read_interpreter(name)?;
-            let ld = super::linux_elf::parse_interpreter(bytes, image.stack_bottom)
-                .map_err(|_| -80isize)?; // ELIBBAD
+            let ld = super::linux_elf::parse_interpreter(bytes, &image).map_err(|_| -80isize)?; // ELIBBAD
             image.stack_bottom = ld.stack_bottom;
             image.interpreter_base = ld.interpreter_base;
             Some((ld, bytes))

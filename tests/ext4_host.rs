@@ -734,6 +734,9 @@ fn positional_vectors_write_real_bytes_without_changing_shared_offset() {
 
 #[test]
 fn rv_split_musl_install_follows_the_file_abi_and_preserves_existing_lib() {
+    use vfs::User;
+    const BUNDLED: &[u8] = b"bundled runtime fixture";
+    const HARD: &str = "/lib/ld-musl-riscv64.so.1";
     fn directory_entry(block: &mut [u8], child: u32, kind: u8, name: &[u8]) {
         put32(block, 0, child);
         put16(block, 4, block.len() as u16);
@@ -742,10 +745,13 @@ fn rv_split_musl_install_follows_the_file_abi_and_preserves_existing_lib() {
         block[8..8 + name.len()].copy_from_slice(name);
     }
 
-    for (flags, name, existing_lib) in [
-        (0, "ld-musl-riscv64-sf.so.1", false),
-        (4, "ld-musl-riscv64.so.1", false),
-        (0, "ld-musl-riscv64-sf.so.1", true),
+    for (flags, name, existing_lib, disk_link) in [
+        (0, "ld-musl-riscv64-sf.so.1", false, None),
+        (0, "ld-musl-riscv64-sf.so.1", false, Some("libc.so")),
+        (0, "ld-musl-riscv64-sf.so.1", false, Some("absent")),
+        (4, "ld-musl-riscv64.so.1", false, None),
+        (4, "ld-musl-riscv64.so.1", false, Some("libc.so")),
+        (0, "ld-musl-riscv64-sf.so.1", true, None),
     ] {
         let mut image = sample();
         let data = &mut image.0;
@@ -763,6 +769,15 @@ fn rv_split_musl_install_follows_the_file_abi_and_preserves_existing_lib() {
         }
         directory_entry(&mut data[8 * 4096..9 * 4096], 5, 2, b"lib");
         directory_entry(&mut data[9 * 4096..10 * 4096], 3, 1, b"libc.so");
+        if let Some(target) = disk_link {
+            let libdir = &mut data[9 * 4096..10 * 4096];
+            put16(libdir, 4, 16);
+            directory_entry(&mut libdir[16..], 6, 7, b"ld-musl-riscv64.so.1");
+            let link = &mut data[8192 + 5 * 256..][..256];
+            put16(link, 0, 0o120777);
+            put32(link, 4, target.len() as u32);
+            link[0x28..0x28 + target.len()].copy_from_slice(target.as_bytes());
+        }
         put16(data, 8192 + 2 * 256, 0o100755);
         let payload = &mut data[4 * 4096..4 * 4096 + 64];
         payload[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -772,7 +787,11 @@ fn rv_split_musl_install_follows_the_file_abi_and_preserves_existing_lib() {
         let original = image.0.clone();
         let mut fs = Ext4::open(&mut image).unwrap();
         let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
-        files.start_rv_case(&mut fs, 2, None, || None).unwrap();
+        files.reset(&mut fs, 2); // The next iteration supplies a different lower image.
+        let scope = Some("loader-probe");
+        files
+            .start_rv_case(&mut fs, 2, scope, || None, Some(BUNDLED))
+            .unwrap();
         let mut buffer = [0; 5000];
         let loaded = files.read_exec(&mut fs, &format!("/lib/{name}"), &mut buffer);
         if existing_lib {
@@ -780,6 +799,70 @@ fn rv_split_musl_install_follows_the_file_abi_and_preserves_existing_lib() {
         } else {
             assert_eq!(loaded, Ok(5000));
             assert_eq!(&buffer[..64], &original[4 * 4096..4 * 4096 + 64]);
+        }
+        if existing_lib {
+            assert_eq!(files.read_exec(&mut fs, HARD, &mut buffer), Err(-20));
+        } else if disk_link == Some("absent") {
+            assert_eq!(files.read_exec(&mut fs, HARD, &mut buffer), Err(-2));
+        } else if flags == 4 || disk_link.is_some() {
+            // The actual disk target wins even if it is a soft-float ELF.
+            // The ELF parser reports ELIBBAD for an incompatible interpreter.
+            assert_eq!(files.read_exec(&mut fs, HARD, &mut buffer), Ok(5000));
+            assert_eq!(&buffer[..64], &original[4 * 4096..4 * 4096 + 64]);
+        } else {
+            let read_runtime =
+                |files: &vfs::FileState, fs: &mut Ext4<'_, Image>, buf: &mut [u8]| {
+                    assert_eq!(files.read_exec(fs, HARD, buf), Ok(BUNDLED.len()));
+                };
+            read_runtime(&files, &mut fs, &mut buffer);
+            assert_eq!(&buffer[..BUNDLED.len()], BUNDLED);
+            HostUser::store(0, format!("{HARD}\0").as_bytes()).unwrap();
+            let cwd = -100isize as usize;
+            HostUser::store(64, b"/tmp/newname\0").unwrap();
+            let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+            assert_eq!(call(56, [cwd, 0, 2, 0, 0, 0]), -30); // open read-write
+            assert_eq!(call(35, [cwd, 0, 0, 0, 0, 0]), -30); // unlinkat
+            assert_eq!(call(276, [cwd, 0, cwd, 64, 0, 0]), -30); // renameat2
+            let fd = call(56, [cwd, 0, 0, 0, 0, 0]);
+            assert_eq!(fd, 3);
+            HostUser::store(64, b"/lib\0").unwrap();
+            assert_eq!(call(56, [cwd, 64, 0o200000, 0, 0, 0]), 4);
+            let n = call(61, [4, 128, 512, 0, 0, 0]);
+            assert!(n > 0);
+            USER.with_borrow(|mem| {
+                let mut at = 128;
+                let mut matches = 0;
+                while at < 128 + n as usize {
+                    let len = u16::from_le_bytes([mem[at + 16], mem[at + 17]]) as usize;
+                    let name = mem[at + 19..at + len].split(|c| *c == 0).next().unwrap();
+                    if name == b"ld-musl-riscv64.so.1" {
+                        assert_eq!(mem[at + 18], 8); // DT_REG
+                        matches += 1;
+                    }
+                    at += len;
+                }
+                assert_eq!(matches, 1);
+            });
+            let page = files.map_file_page(&mut fs, fd as usize, 0, false).unwrap();
+            // SAFETY: the pinned test page lives until release_file_page.
+            let bytes = unsafe { core::slice::from_raw_parts(page.address() as *const u8, 4096) };
+            assert_eq!(&bytes[..BUNDLED.len()], BUNDLED);
+            assert!(bytes[BUNDLED.len()..].iter().all(|b| *b == 0));
+            files.release_file_page(page);
+            // A shared workspace keeps the same runtime. Reset releases it;
+            // another fresh boot with the runtime supplied restores its path.
+            files
+                .start_rv_case(&mut fs, 2, scope, || None, None)
+                .unwrap();
+            read_runtime(&files, &mut fs, &mut buffer);
+            files
+                .start_rv_case(&mut fs, 2, None, || None, None)
+                .unwrap();
+            assert_eq!(files.read_exec(&mut fs, HARD, &mut buffer), Err(-2));
+            files
+                .start_rv_case(&mut fs, 2, None, || None, Some(BUNDLED))
+                .unwrap();
+            read_runtime(&files, &mut fs, &mut buffer);
         }
         assert_eq!(image.0, original);
     }
@@ -798,7 +881,9 @@ fn rv_shm_files_use_real_fd_and_page_lifetimes_on_a_readonly_image() {
     HostUser::store(0, b"/dev/shm/work-a\0").unwrap();
     HostUser::store(32, b"/dev/shm/work-b\0").unwrap();
     HostUser::store(64, b"V").unwrap();
-    files.start_rv_case(&mut fs, root, scope, || None).unwrap();
+    files
+        .start_rv_case(&mut fs, root, scope, || None, None)
+        .unwrap();
     for (path, fd) in [(0, 3), (32, 4)] {
         assert_eq!(
             files.syscall::<HostUser, _>(&mut fs, 56, [cwd, path, 0o302, 0o600, 0, 0]),
@@ -826,12 +911,16 @@ fn rv_shm_files_use_real_fd_and_page_lifetimes_on_a_readonly_image() {
     // SAFETY: the mutex serializes access and the pin outlives unlink and close.
     assert_eq!(unsafe { *(page.address() as *const u8) }, b'V');
     files.release_file_page(page);
-    files.start_rv_case(&mut fs, root, scope, || None).unwrap();
+    files
+        .start_rv_case(&mut fs, root, scope, || None, None)
+        .unwrap();
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 32, 0, 0, 0, 0]),
         3
     );
-    files.start_rv_case(&mut fs, root, None, || None).unwrap();
+    files
+        .start_rv_case(&mut fs, root, None, || None, None)
+        .unwrap();
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 32, 0, 0, 0, 0]),
         -2
@@ -847,7 +936,7 @@ fn rv_dev_lists_null_beside_shm_and_detaches_on_workspace_reset() {
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
     files
-        .start_rv_case(&mut fs, ext4::ROOT, None, || None)
+        .start_rv_case(&mut fs, ext4::ROOT, None, || None, None)
         .unwrap();
     HostUser::store(0, b"/dev\0").unwrap();
     let fd = files.syscall::<HostUser, _>(&mut fs, 56, [CWD, 0, 0o200000, 0, 0, 0]);

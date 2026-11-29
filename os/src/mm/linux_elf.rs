@@ -61,6 +61,7 @@ pub(crate) struct Segment {
 #[derive(Debug)]
 pub(crate) struct Image {
     abi: ElfAbi,
+    flags: u32,
     pub(crate) entry: usize,
     pub(crate) segments: [Segment; MAX_LOAD],
     pub(crate) count: usize,
@@ -331,8 +332,13 @@ pub(crate) fn parse_program_for(
 /// Place the ELF interpreter above the complete main program. The caller
 /// then places the stack, guard pages and brk/mmap arena above both images.
 #[allow(dead_code)]
-pub(crate) fn parse_interpreter(input: &[u8], minimum: usize) -> Result<Image, &'static str> {
-    parse_interpreter_for(input, ElfAbi::Riscv64, minimum)
+pub(crate) fn parse_interpreter(input: &[u8], program: &Image) -> Result<Image, &'static str> {
+    const EF_RISCV_FLOAT_ABI: u32 = 6;
+    let ld = parse_interpreter_for(input, ElfAbi::Riscv64, program.stack_bottom)?;
+    if (ld.flags ^ program.flags) & EF_RISCV_FLOAT_ABI != 0 {
+        return Err("RISC-V interpreter floating-point ABI mismatch");
+    }
+    Ok(ld)
 }
 
 #[allow(dead_code)]
@@ -389,6 +395,7 @@ fn decode(
     let entry = word(input, 24)?;
     let mut image = Image {
         abi,
+        flags,
         entry,
         segments: [Segment::default(); MAX_LOAD],
         count: 0,
@@ -883,7 +890,7 @@ pub(crate) mod tests {
         let mut so = data.clone();
         put32(&mut so, 176, 0); // The interpreter does not request another interpreter.
         put64(&mut so, 112, 0x1_0000); // PT_LOAD alignment exceeds the page size.
-        let ld = parse_interpreter(&so, main.stack_bottom).unwrap();
+        let ld = parse_interpreter(&so, &main).unwrap();
         assert!(ld.interpreter_base.is_multiple_of(0x1_0000));
         assert!(ld.interpreter_base >= main.stack_bottom);
         assert!(ld.segments[0].vaddr > main.segments[0].vaddr);
@@ -902,10 +909,20 @@ pub(crate) mod tests {
         assert!(aux.contains(&(3, main.phdr)));
         assert!(aux.contains(&(7, ld.interpreter_base)));
         assert!(aux.contains(&(9, main_entry)));
-        assert!(parse_interpreter(&data, main.stack_bottom).is_err());
-        assert!(parse_interpreter(&so, USER_LIMIT - 4096).is_err());
+        assert!(parse_interpreter(&data, &main).is_err());
+        assert!(parse_interpreter_for(&so, ElfAbi::Riscv64, USER_LIMIT - 4096).is_err());
+        // LP64 and LP64D have incompatible calling conventions. RVC alone
+        // changes instruction encoding, not the ABI of function calls.
+        put32(&mut so, 48, main.flags ^ 1);
+        assert!(parse_interpreter(&so, &main).is_ok());
+        put32(&mut so, 48, main.flags ^ 4);
+        assert_eq!(
+            parse_interpreter(&so, &main).unwrap_err(),
+            "RISC-V interpreter floating-point ABI mismatch"
+        );
+        put32(&mut so, 48, main.flags);
         put64(&mut so, 112, 3);
-        assert!(parse_interpreter(&so, main.stack_bottom).is_err());
+        assert!(parse_interpreter(&so, &main).is_err());
         data[704] = 0;
         assert!(parse_program(&data).is_err());
     }

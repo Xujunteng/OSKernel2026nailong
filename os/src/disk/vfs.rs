@@ -11,6 +11,8 @@ mod fat;
 pub(crate) mod memory;
 #[path = "vfs/mount.rs"]
 mod mount;
+#[path = "vfs/musl.rs"]
+mod musl;
 #[path = "vfs/pipe.rs"]
 mod pipe;
 #[path = "vfs/procfs.rs"]
@@ -155,6 +157,7 @@ pub(crate) struct FileState {
     ram: Ram,
     vm_memory: Option<fn() -> memory::MemoryPages>,
     rtc: Option<rtc::Rtc>,
+    runtime: Option<musl::RuntimeFile>,
     mount: RefCell<fat::Mount>,
     pipes: Pipes,
     proc: procfs::Processes,
@@ -171,6 +174,7 @@ impl FileState {
             ram: Ram::new(pool),
             vm_memory: None,
             rtc: None,
+            runtime: None,
             mount: RefCell::new(fat::Mount::EMPTY),
             pipes: Pipes::new(),
             proc: procfs::Processes::EMPTY,
@@ -194,7 +198,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < fat::FIRST
+        fs.inode_limit() < musl::INODE
     }
 
     /// Give RV Linux programs the POSIX shared-memory directory expected by
@@ -206,6 +210,7 @@ impl FileState {
         cwd: u32,
         workspace: Option<&'static str>,
         read_time: fn() -> Option<[u8; 36]>,
+        lp64d: Option<&'static [u8]>,
     ) -> core::result::Result<(), ext4::Error> {
         if workspace.is_some() && workspace == self.workspace {
             return self.start_case(fs, cwd, workspace);
@@ -238,7 +243,7 @@ impl FileState {
             },
         };
         self.start_case(fs, cwd, workspace)?;
-        self.install_split_musl(fs, 243)?;
+        self.install_split_musl(fs, 243, lp64d)?;
         let (dev, need_shm) = match plan {
             DevDir::Create => (
                 self.ram
@@ -262,73 +267,6 @@ impl FileState {
             read_time,
             entropy: None,
         });
-        Ok(())
-    }
-
-    /// Expose a split musl installation at its conventional interpreter and
-    /// library search paths. All links live in the case's volatile namespace.
-    fn install_split_musl<R: ReadAt>(
-        &mut self,
-        fs: &mut Ext4<'_, R>,
-        machine: u16,
-    ) -> core::result::Result<(), ext4::Error> {
-        use ext4::Error::{NotDirectory, NotFound};
-        const EM_RISCV: u16 = 243;
-        const EM_LOONGARCH: u16 = 258;
-        let missing_dir = |fs: &mut Ext4<'_, R>, name: &[u8]| match fs.child(ext4::ROOT, name) {
-            Ok(_) => Ok(false),
-            Err(NotFound) => Ok(true),
-            Err(error) => Err(error),
-        };
-        let need_lib = missing_dir(fs, b"lib")?;
-        let need_lib64 = machine == EM_LOONGARCH && missing_dir(fs, b"lib64")?;
-        if !need_lib && !need_lib64 {
-            return Ok(());
-        }
-        let lib = match fs.resolve(ext4::ROOT, "/musl/lib", true) {
-            Ok(dir) if dir.is_directory() => dir,
-            Ok(_) | Err(NotFound | NotDirectory) => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let libc = match fs.resolve(lib.inode, "libc.so", true) {
-            Ok(file) if file.is_file() && file.mode & 0o111 != 0 => file,
-            Ok(_) | Err(NotFound | NotDirectory) => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let mut hdr = [0; 64];
-        // The split root must contain an executable libc matching this guest ABI.
-        const ET_DYN: u16 = 3;
-        const EF_RISCV_FLOAT_ABI: u8 = 6;
-        if fs.read_file_at(libc.inode, 0, &mut hdr)? != hdr.len()
-            || &hdr[..7] != b"\x7fELF\x02\x01\x01"
-            || u16::from_le_bytes([hdr[16], hdr[17]]) != ET_DYN
-            || u16::from_le_bytes([hdr[18], hdr[19]]) != machine
-        {
-            return Ok(());
-        }
-        let flags = u32::from_le_bytes(hdr[48..52].try_into().unwrap());
-        let loader: &[u8] = match machine {
-            EM_RISCV if hdr[48] & EF_RISCV_FLOAT_ABI == 0 => b"ld-musl-riscv64-sf.so.1",
-            EM_RISCV if hdr[48] & EF_RISCV_FLOAT_ABI == 4 => b"ld-musl-riscv64.so.1",
-            EM_LOONGARCH if flags == 0x43 => b"ld-musl-loongarch-lp64d.so.1",
-            _ => return Ok(()),
-        };
-        match fs.child(lib.inode, loader) {
-            Ok(_) => (),
-            Err(NotFound) => {
-                self.add_symlink(lib.inode, loader, "libc.so")
-                    .map_err(|_| ext4::Error::Io)?;
-            }
-            Err(error) => return Err(error),
-        }
-        if need_lib {
-            self.add_symlink(ext4::ROOT, b"lib", "/musl/lib")
-                .map_err(|_| ext4::Error::Io)?;
-        }
-        if need_lib64 {
-            self.add_symlink(ext4::ROOT, b"lib64", "/musl/lib")
-                .map_err(|_| ext4::Error::Io)?;
-        }
         Ok(())
     }
 
@@ -365,9 +303,10 @@ impl FileState {
                 self.rtc = None;
             }
             self.ram.reset();
+            self.runtime = None;
             #[cfg(target_arch = "loongarch64")]
             {
-                self.install_split_musl(fs, 258)?;
+                self.install_split_musl(fs, 258, None)?;
                 // POSIX shared-memory objects use ordinary files and mappings
                 // in the volatile /dev/shm directory of this workspace.
                 if let Some(dev) = self.rtc.map(|rtc| rtc.directory) {
@@ -679,8 +618,12 @@ impl FileState {
         if writable {
             return Err(EROFS);
         }
+        let runtime = self.runtime.filter(|_| inode == musl::INODE);
         self.ram.map_disk(inode, offset as u64, |data| {
-            let size = fs.read_file_at(inode, offset as u64, data).map_err(errno)?;
+            let size = match runtime {
+                Some(file) => file.read(offset as u64, data),
+                None => fs.read_file_at(inode, offset as u64, data).map_err(errno)?,
+            };
             let expected = (meta.size - offset as u64).min(data.len() as u64) as usize;
             (size == expected).then_some(()).ok_or(EIO)
         })
@@ -933,6 +876,8 @@ impl FileState {
     fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
         if fat::contains(inode) {
             self.mount.borrow().metadata(inode)
+        } else if inode == musl::INODE {
+            Ok(self.runtime.ok_or(ENOENT)?.metadata())
         } else if inode == rtc::DEV || rtc::device_number(inode).is_some() {
             Ok(rtc::metadata(inode))
         } else if procfs::is_proc(inode) {
@@ -985,13 +930,13 @@ impl FileState {
         if parent == ext4::ROOT && name == b"proc" {
             return self.metadata(fs, procfs::ROOT);
         }
-        let devices = self.device_entries(parent);
-        if let Some((inode, _, _)) = devices
+        if let Some((inode, _, _)) = self
+            .overlay_entries(parent)
             .into_iter()
             .flatten()
             .find(|(_, _, child)| name == *child)
         {
-            return Ok(rtc::metadata(inode));
+            return self.metadata(fs, inode);
         }
         if parent == rtc::DEV && name == b".." {
             return self.metadata(fs, ext4::ROOT);
@@ -1029,9 +974,16 @@ impl FileState {
         Ok(())
     }
 
-    fn device_entries(&self, parent: u32) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS] {
-        self.rtc
-            .map_or([None; rtc::DEVICE_SLOTS], |rtc| rtc.entries(parent))
+    fn overlay_entries(&self, parent: u32) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS + 1] {
+        let mut entries = [None; rtc::DEVICE_SLOTS + 1];
+        if let Some(rtc) = self.rtc {
+            entries[..rtc::DEVICE_SLOTS].copy_from_slice(&rtc.entries(parent));
+        }
+        entries[rtc::DEVICE_SLOTS] = self
+            .runtime
+            .filter(|file| file.parent == parent)
+            .map(|_| (musl::INODE, 8, musl::LP64D_NAME));
+        entries
     }
 
     fn resolve<R: ReadAt>(
@@ -1701,6 +1653,8 @@ impl FileState {
             self.mount
                 .borrow()
                 .read(fs.storage(), inode, offset, output)
+        } else if inode == musl::INODE {
+            Ok(self.runtime.ok_or(ENOENT)?.read(offset, output))
         } else if inode == procfs::MOUNTS {
             self.read_mounts(fs, offset, output)
         } else if procfs::is_proc(inode) {
@@ -1833,9 +1787,9 @@ impl FileState {
         let mut next = file.offset;
         // Disk entries precede the root's mount point and then RAM entries.
         // The mount-point cookie is beyond the maximum EXT4 directory size.
-        const DEVICE_COOKIE: u64 = RAM_COOKIE - rtc::DEVICE_SLOTS as u64;
+        const DEVICE_COOKIE: u64 = RAM_COOKIE - (rtc::DEVICE_SLOTS + 1) as u64;
         const MOUNT_COOKIE: u64 = DEVICE_COOKIE - 1;
-        let devices = self.device_entries(inode);
+        let devices = self.overlay_entries(inode);
         if fat::contains(inode) {
             let parent = self.mounted_parent(fs, inode)?;
             next =

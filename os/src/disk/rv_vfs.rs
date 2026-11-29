@@ -35,7 +35,8 @@ pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<
         return Err(ext4::Error::NotDirectory);
     }
     let mut files = FILES.exclusive_access();
-    files.start_rv_case(&mut fs, node.inode, workspace, read_rtc)?;
+    let lp64d = include_bytes!(concat!(env!("OUT_DIR"), "/ld-musl-riscv64.so.1"));
+    files.start_rv_case(&mut fs, node.inode, workspace, read_rtc, Some(lp64d))?;
     #[cfg(feature = "rv-entropy")]
     let entropy = Some(read_entropy as super::vfs::rtc::EntropySource);
     #[cfg(not(feature = "rv-entropy"))]
