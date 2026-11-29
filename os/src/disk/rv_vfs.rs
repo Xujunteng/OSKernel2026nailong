@@ -316,22 +316,8 @@ impl User for UserMemory {
             .is_some()
     }
 
-    fn load(address: usize, mut output: &mut [u8]) -> Result<(), isize> {
-        let chunks = mm::translated_byte_buffer(
-            current_user_token(),
-            address as *const u8,
-            output.len(),
-            UserAccess::Read,
-        )
-        .ok_or(-14isize)?;
-        for (source, count) in chunks {
-            let (part, rest) = output.split_at_mut(count);
-            // SAFETY: the whole input was checked for readability and the active
-            // mappings cannot change during a synchronous, non-scheduling syscall.
-            unsafe { core::ptr::copy_nonoverlapping(source, part.as_mut_ptr(), count) };
-            output = rest;
-        }
-        Ok(())
+    fn load(address: usize, output: &mut [u8]) -> Result<(), isize> {
+        mm::copy_from_user(current_user_token(), address as *const u8, output).ok_or(-14)
     }
 
     fn store(address: usize, input: &[u8]) -> Result<(), isize> {

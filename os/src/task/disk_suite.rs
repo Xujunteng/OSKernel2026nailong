@@ -16,6 +16,7 @@ pub(crate) mod child_signal;
 pub(crate) mod futex;
 mod process;
 pub(crate) mod rlimit;
+pub(crate) mod robust;
 mod signal_frame;
 pub(crate) mod signals;
 mod threads;
@@ -51,6 +52,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
             )
         })?;
         threads::stop_siblings(&RUN.exclusive_access(), &task);
+        robust::cleanup(&task);
         task.replace_image(image, sp, entry);
         disk::close_on_exec();
         Ok(())

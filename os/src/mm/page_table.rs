@@ -257,6 +257,20 @@ pub(crate) fn read_user_c_string(
     })
 }
 
+/// Read from a live user mapping. Exit handlers may be visiting another TID.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn copy_from_user(token: usize, ptr: *const u8, mut output: &mut [u8]) -> Option<()> {
+    let chunks = translated_byte_buffer(token, ptr, output.len(), UserAccess::Read)?;
+    for (source, count) in chunks {
+        let (part, rest) = output.split_at_mut(count);
+        // SAFETY: translation checked every page for user read access. This
+        // single hart does not schedule while copying into the kernel buffer.
+        unsafe { core::ptr::copy_nonoverlapping(source, part.as_mut_ptr(), count) };
+        output = rest;
+    }
+    Some(())
+}
+
 /// Write kernel bytes into the active task after checking every destination page.
 pub(crate) fn copy_to_user(token: usize, ptr: *mut u8, mut bytes: &[u8]) -> Option<()> {
     let chunks = translated_byte_buffer(token, ptr.cast_const(), bytes.len(), UserAccess::Write)?;

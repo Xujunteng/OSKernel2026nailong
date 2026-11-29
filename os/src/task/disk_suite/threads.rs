@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Thread exits clear a userspace word; only a completed process is waitable.
-use super::{Outcome, Run, TaskControlBlock, disk, process};
+use super::{Outcome, Run, TaskControlBlock, disk, process, robust};
 use crate::mm::copy_to_user;
 use crate::task::{TaskStatus, manager};
 use alloc::sync::Arc;
@@ -28,6 +28,7 @@ fn clear_tid(task: &TaskControlBlock) {
 }
 
 fn finish_worker(worker: &TaskControlBlock, leader: &TaskControlBlock) {
+    robust::cleanup(worker);
     clear_tid(worker);
     let mut inner = worker.inner_exclusive_access();
     inner.task_status = TaskStatus::Zombie;
@@ -67,11 +68,13 @@ pub(super) fn exit(run: &mut Run, task: &Arc<TaskControlBlock>, code: i32, whole
             .any(|t| t.tgid() == task.tgid() && !has_exited(t))
         {
             if task.getpid() == task.tgid() {
+                robust::cleanup(task);
                 clear_tid(task);
             }
             return;
         }
     }
+    robust::cleanup(&leader);
     clear_tid(&leader);
     let status = if whole_group {
         code
