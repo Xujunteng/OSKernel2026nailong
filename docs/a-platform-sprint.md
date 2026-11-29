@@ -42,3 +42,16 @@ sh scripts/qemu-la.sh -object rng-random,id=entropy,filename=/dev/urandom \
 ```
 
 回归分别启动无设备、默认配额和限速到 16 字节的虚拟机。限速用例验证短读、250 ms 硬件计时超时、未写入的缓冲区后缀及超时后的队列隔离。设备协议按 [VirtIO 1.2 §5.4](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 实现。
+
+## RISC-V VirtIO 熵源
+
+`rv-entropy` 在 rCore ch5 内核启用 QEMU virt 的 VirtIO MMIO 熵设备。支持旧版 MMIO v1 和现代 MMIO v2，原历史盘用的 legacy 参数可以继续使用。协议参照 [VirtIO 1.2 §4.2、§5.4](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)。
+
+C 接入 VFS 时启用 `disk-suite,rv-entropy`，在启动 hart 完成内存映射和定时器初始化后、内核中断屏蔽的上下文中调用 `unsafe { crate::entropy::fill(buffer) }`，其中 `buffer` 位于内核。与 LA 接口一致，每次最多读 256 字节，允许短读。只将实际完成的前缀复制给用户；空缓冲区返回 0。没有设备、设备初始化失败、超时和异常完成分别可辨。请求限时约 250 ms；失败后执行有界复位，固定的 DMA 区留到本次启动结束。此变更交付底层设备，VFS 节点由 C 接入。
+
+```sh
+PYTHONPATH=tests python3 -m unittest -v test_a_rv_entropy
+make build FEATURES=rv-entropy
+sh scripts/qemu.sh -nic none -object rng-random,id=entropy,filename=/dev/urandom \
+  -device virtio-rng-device,rng=entropy
+```
