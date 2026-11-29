@@ -11,6 +11,11 @@ const AF_INET: u16 = 2;
 const SOCK_STREAM: usize = 1;
 const SOCK_DGRAM: usize = 2;
 const SOL_SOCKET: usize = 1;
+const SO_REUSEADDR: usize = 2;
+const SO_SNDBUF: usize = 7;
+const SO_RCVBUF: usize = 8;
+const IPPROTO_TCP: usize = 6;
+const TCP_NODELAY: usize = 1;
 const SO_RCVTIMEO: usize = 20;
 const SO_SNDTIMEO: usize = 21;
 const MSG_PEEK: usize = 0x02;
@@ -84,11 +89,15 @@ impl SocketFile {
         )
     }
     fn get_option<U: User>(self, level: usize, name: usize, ptr: usize, size: usize) -> Result<()> {
+        if level == IPPROTO_TCP && name == TCP_NODELAY && self.kind == Kind::Stream {
+            let out = Output::check::<U>(ptr, size, 4)?;
+            return out.store::<U>(&i32::from(tcp::nodelay(self.id)?).to_ne_bytes(), out.size);
+        }
         if level != SOL_SOCKET {
             return Err(-92);
         }
         let len = match name {
-            3 | 4 | 30 | 38 | 39 => 4,
+            SO_REUSEADDR | 3 | 4 | SO_SNDBUF | SO_RCVBUF | 30 | 38 | 39 => 4,
             SO_RCVTIMEO | SO_SNDTIMEO => 16,
             _ => return Err(-92),
         };
@@ -96,6 +105,14 @@ impl SocketFile {
         let mut raw = [0; 16];
         if len == 4 {
             let value: i32 = match name {
+                SO_REUSEADDR => i32::from(match self.kind {
+                    Kind::Stream => tcp::reuse_address(self.id)?,
+                    Kind::Datagram => udp::reuse_address(self.id)?,
+                }),
+                SO_SNDBUF | SO_RCVBUF => match self.kind {
+                    Kind::Stream => tcp::RING as i32,
+                    Kind::Datagram => udp::buffer_capacity(self.id, name == SO_SNDBUF)? as i32,
+                },
                 3 => {
                     if self.kind == Kind::Stream {
                         1
@@ -128,13 +145,28 @@ impl SocketFile {
         }
         out.store::<U>(&raw, out.size)
     }
-    fn set_timeout<U: User>(
+    fn set_option<U: User>(
         &mut self,
         level: usize,
         name: usize,
         ptr: usize,
         size: usize,
     ) -> Result<()> {
+        if (level == SOL_SOCKET && name == SO_REUSEADDR)
+            || (level == IPPROTO_TCP && name == TCP_NODELAY && self.kind == Kind::Stream)
+        {
+            if (size as i32) < 4 {
+                return Err(EINVAL);
+            }
+            let mut raw = [0; 4];
+            U::load(ptr, &mut raw)?;
+            let enabled = i32::from_ne_bytes(raw) != 0;
+            return match (level, self.kind) {
+                (IPPROTO_TCP, _) => tcp::set_nodelay(self.id, enabled),
+                (_, Kind::Stream) => tcp::set_reuse_address(self.id, enabled),
+                (_, Kind::Datagram) => udp::set_reuse_address(self.id, enabled),
+            };
+        }
         if level != SOL_SOCKET || !matches!(name, SO_RCVTIMEO | SO_SNDTIMEO) {
             return Err(-92);
         }
@@ -432,7 +464,7 @@ impl FileState {
                 else {
                     unreachable!()
                 };
-                stored.set_timeout::<U>(b, c, d, e)?;
+                stored.set_option::<U>(b, c, d, e)?;
             }
             209 => socket.get_option::<U>(b, c, d, e)?,
             _ => return Err(EOPNOTSUPP),

@@ -19,6 +19,8 @@ use smoltcp::{
 
 #[path = "ipv4/tcp.rs"]
 pub(crate) mod tcp;
+#[path = "ipv4/udp_rx.rs"]
+mod udp_rx;
 
 const LOCAL: [u8; 4] = [127, 0, 0, 1];
 const NIC: [u8; 4] = [10, 0, 2, 15]; // QEMU user networking default guest address
@@ -40,6 +42,10 @@ const UNBOUND: Endpoint = Endpoint {
     port: 0,
 };
 impl Endpoint {
+    fn overlaps(self, other: Self) -> bool {
+        self.port == other.port
+            && (self.addr == WILDCARD || other.addr == WILDCARD || self.addr == other.addr)
+    }
     fn ip(self) -> IpAddress {
         IpAddress::Ipv4(Ipv4Address::from(self.addr))
     }
@@ -146,6 +152,7 @@ struct Socket {
     id: SocketId,
     local: Endpoint,
     peer: Option<Endpoint>,
+    reuse_address: bool,
     local_handle: Option<SocketHandle>,
     wire_handle: Option<SocketHandle>,
 }
@@ -155,6 +162,7 @@ struct Network {
     sockets: SocketSet<'static>,
     wire: Option<Wire>,
     descriptors: Vec<Socket>,
+    received: udp_rx::Queue,
     tcp: tcp::Table,
     next_id: SocketId,
     next_port: u16,
@@ -184,6 +192,7 @@ impl Network {
             sockets: SocketSet::new(Vec::new()),
             wire,
             descriptors: Vec::new(),
+            received: udp_rx::Queue::default(),
             tcp: tcp::Table::default(),
             next_id: 1,
             next_port: FIRST_PORT,
@@ -210,6 +219,7 @@ impl Network {
             id,
             local: UNBOUND,
             peer: None,
+            reuse_address: false,
             local_handle: None,
             wire_handle: None,
         });
@@ -217,6 +227,8 @@ impl Network {
     }
     fn close(&mut self, id: SocketId) {
         if let Ok(i) = self.slot(id) {
+            self.drain_shared_port(self.descriptors[i].local.port);
+            self.received.discard(id);
             let s = self.descriptors.swap_remove(i);
             if let Some(h) = s.local_handle {
                 self.sockets.remove(h);
@@ -232,13 +244,10 @@ impl Network {
         self.iface.poll(time, &mut self.loopback, &mut self.sockets);
         self.iface.poll(time, &mut self.loopback, &mut self.sockets);
     }
-    fn available(&self, local: Endpoint) -> bool {
-        self.descriptors.iter().all(|s| {
-            s.local.port != local.port
-                || (s.local.addr != WILDCARD
-                    && local.addr != WILDCARD
-                    && s.local.addr != local.addr)
-        })
+    fn available(&self, local: Endpoint, reuse: bool) -> bool {
+        self.descriptors
+            .iter()
+            .all(|s| !s.local.overlaps(local) || (reuse && s.reuse_address))
     }
     fn bind(&mut self, id: SocketId, mut local: Endpoint) -> Result<()> {
         let index = self.slot(id)?;
@@ -256,14 +265,14 @@ impl Network {
             loop {
                 local.port = self.next_port;
                 self.next_port = local.port.checked_add(1).unwrap_or(FIRST_PORT);
-                if self.available(local) {
+                if self.available(local, false) {
                     break;
                 }
                 if self.next_port == first {
                     return Err(-98);
                 }
             }
-        } else if !self.available(local) {
+        } else if !self.available(local, self.descriptors[index].reuse_address) {
             return Err(-98);
         }
         let loop_socket = bound_socket(local, UDP_MAX)?;
@@ -272,6 +281,9 @@ impl Network {
         } else {
             None
         };
+        if self.descriptors.iter().any(|s| s.local.port == local.port) {
+            self.drain_port(local.port);
+        }
         let s = &mut self.descriptors[index];
         s.local_handle = Some(self.sockets.add(loop_socket));
         s.wire_handle = wire_socket.map(|udp| self.wire.as_mut().unwrap().sockets.add(udp));
@@ -305,6 +317,7 @@ impl Network {
                 )?;
             }
         }
+        self.drain_shared_port(self.descriptors[index].local.port);
         self.descriptors[index].peer = to.map(|mut e| {
             if e.addr == WILDCARD {
                 e.addr = LOCAL;
@@ -356,39 +369,12 @@ impl Network {
         })?;
         if is_local {
             self.poll_local(stamp);
+            self.drain_shared_port(to.port);
         } else {
             self.wire.as_mut().unwrap().poll(stamp)?;
         }
         Ok(data.len())
     }
-    fn pending(&mut self, id: SocketId) -> Result<&mut datagram::Socket<'static>> {
-        let s = self.get(id)?;
-        let stamp = now();
-        self.poll_local(stamp);
-        if let Some(h) = s.local_handle {
-            let socket = self.sockets.get_mut::<datagram::Socket>(h);
-            if matching(socket, s.peer) {
-                return Ok(socket);
-            }
-        }
-        if let (Some(h), Some(wire)) = (s.wire_handle, self.wire.as_mut()) {
-            wire.poll(stamp)?;
-            let socket = wire.sockets.get_mut::<datagram::Socket>(h);
-            if matching(socket, s.peer) {
-                return Ok(socket);
-            }
-        }
-        Err(-11)
-    }
-}
-fn matching(socket: &mut datagram::Socket<'_>, peer: Option<Endpoint>) -> bool {
-    while let Ok((_, m)) = socket.peek() {
-        if peer.is_none_or(|p| p == endpoint(m.endpoint)) {
-            return true;
-        }
-        let _ = socket.recv();
-    }
-    false
 }
 static NETWORK: UPSafeCell<Option<Network>> = unsafe { UPSafeCell::new(None) };
 fn with<T>(f: impl FnOnce(&mut Network) -> T) -> T {
@@ -409,6 +395,33 @@ pub(crate) fn reset() {
 
 pub(crate) mod udp {
     use super::*;
+    pub(crate) fn reuse_address(id: SocketId) -> Result<bool> {
+        with(|n| Ok(n.get(id)?.reuse_address))
+    }
+    pub(crate) fn set_reuse_address(id: SocketId, enable: bool) -> Result<()> {
+        with(|n| {
+            let i = n.slot(id)?;
+            n.descriptors[i].reuse_address = enable;
+            Ok(())
+        })
+    }
+    pub(crate) fn buffer_capacity(id: SocketId, send: bool) -> Result<usize> {
+        with(|n| {
+            let s = n.get(id)?;
+            if let Some(h) = s.wire_handle
+                && s.peer.is_some_and(|p| p.addr[0] != 127 && p.addr != NIC)
+            {
+                let socket = n.wire.as_ref().unwrap().sockets.get::<datagram::Socket>(h);
+                Ok(if send {
+                    socket.payload_send_capacity()
+                } else {
+                    socket.payload_recv_capacity()
+                })
+            } else {
+                Ok(UDP_MAX)
+            }
+        })
+    }
     pub(crate) fn open() -> Result<SocketId> {
         with(Network::create)
     }
@@ -431,18 +444,7 @@ pub(crate) mod udp {
         with(|n| n.send(id, to, data))
     }
     pub(crate) fn recv(id: SocketId, buf: &mut [u8], peek: bool) -> Result<(usize, Endpoint)> {
-        with(|n| {
-            let s = n.pending(id)?;
-            let (bytes, remote) = if peek {
-                s.peek().map(|(b, m)| (b, m.endpoint))
-            } else {
-                s.recv().map(|(b, m)| (b, m.endpoint))
-            }
-            .map_err(|_| -11isize)?;
-            let copied = buf.len().min(bytes.len());
-            buf[..copied].copy_from_slice(&bytes[..copied]);
-            Ok((bytes.len(), endpoint(remote)))
-        })
+        with(|n| n.receive(id, buf, peek))
     }
     pub(crate) fn readable(id: SocketId) -> bool {
         with(|n| n.pending(id).is_ok())

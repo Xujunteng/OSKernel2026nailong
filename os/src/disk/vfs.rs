@@ -794,31 +794,14 @@ impl FileState {
         }
         U::load(ptr, frame)?;
         let mut count = 0;
-        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         let mut sockets = false;
-        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-        let sockets = false;
         for item in frame.as_chunks_mut::<8>().0 {
             let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
             let requested = u16::from_le_bytes(item[4..6].try_into().unwrap());
             let events = if fd < 0 {
                 0
-            } else if let Ok((_, file)) = self.open_file(fd as usize) {
-                let (ready, always) = match file.object {
-                    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-                    Object::Socket(socket) => {
-                        sockets = true;
-                        socket.events()
-                    }
-                    Object::PipeRead(index) => self.pipes.events(index, true),
-                    Object::PipeWrite(index) => self.pipes.events(index, false),
-                    Object::Node(rtc::RTC0) => (0, 0), // No RTC interrupt events.
-                    // Poll on a regular file completes immediately. Console
-                    // output is synchronous and suite input is always at EOF.
-                    Object::Node(_) | Object::Stdin | Object::Console => {
-                        (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM, 0)
-                    }
-                };
+            } else if let Ok((ready, always, is_socket)) = self.fd_events(fd as usize) {
+                sockets |= is_socket;
                 (requested & ready) | always
             } else {
                 POLLNVAL
@@ -831,6 +814,37 @@ impl FileState {
         }
         U::store(ptr, frame)?;
         Ok((Some(count), sockets))
+    }
+
+    /// Readiness and unconditional poll flags from the same descriptor snapshot.
+    fn fd_events(&self, fd: usize) -> Result<(u16, u16, bool)> {
+        let file = self.open_file(fd)?.1;
+        let (ready, always) = match file.object {
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            Object::Socket(socket) => {
+                let (ready, always) = socket.events();
+                return Ok((ready, always, true));
+            }
+            Object::PipeRead(index) => self.pipes.events(index, true),
+            Object::PipeWrite(index) => self.pipes.events(index, false),
+            Object::Node(rtc::RTC0) => (0, 0),
+            // Regular files, console output and suite stdin (EOF) never block.
+            Object::Node(_) | Object::Stdin | Object::Console => {
+                (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM, 0)
+            }
+        };
+        Ok((ready, always, false))
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn select_events(&self, fd: usize) -> Result<[bool; 3]> {
+        let (ready, always, _) = self.fd_events(fd)?;
+        let events = ready | always;
+        Ok([
+            events & (POLLIN | POLLRDNORM | POLLHUP | POLLERR) != 0,
+            events & (POLLOUT | POLLWRNORM | POLLERR) != 0,
+            false, // No current file type signals exceptional/OOB data.
+        ])
     }
 
     fn fcntl<U: User>(&mut self, fd: usize, command: usize, arg: usize) -> Result<usize> {

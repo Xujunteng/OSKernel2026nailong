@@ -367,7 +367,7 @@ fn boot_random() -> Result<Option<[u8; 16]>, &'static str> {
         // continuous health checks pass. Does not retain the output pointer.
         fn nailong_jitter_seed(output: *mut u8) -> i32;
     }
-    // SAFETY: the only caller constructs an ELF stack on the boot hart with
+    // SAFETY: both ELF loading and VFS reads run on the boot hart with
     // PLV3 stopped. No interrupt handler or other hart accesses this state.
     let state = unsafe { &mut *addr_of_mut!(BOOT_KEY) };
     if matches!(state, BootKey::Uninitialized) {
@@ -392,6 +392,17 @@ fn boot_random() -> Result<Option<[u8; 16]>, &'static str> {
         .checked_add(1)
         .ok_or("exec random counter exhausted")?;
     Ok(Some(crate::sha256::exec_random_block(key, *sequence)))
+}
+
+/// Fill a VFS read from the boot key when the machine has no entropy device.
+/// Each block consumes a fresh counter shared with ELF stack construction.
+#[cfg(feature = "la-suite")]
+pub(crate) fn read_boot_random(output: &mut [u8]) -> Result<usize, isize> {
+    for chunk in output.chunks_mut(16) {
+        let block = boot_random().map_err(|_| -5isize)?.ok_or(-19isize)?;
+        chunk.copy_from_slice(&block[..chunk.len()]);
+    }
+    Ok(output.len())
 }
 
 /// The single-hart suite builds both initial and exec stacks while user

@@ -42,6 +42,7 @@ impl Task {
         &mut self,
         signal: usize,
         action: crate::la_signals::Action,
+        return_mask: u64,
     ) -> Result<(), isize> {
         let addr = self.context.regs[3].checked_sub(FRAME).ok_or(-14isize)? & !15;
         let mut frame = [0; FRAME];
@@ -50,7 +51,7 @@ impl Task {
         if signal == SIGCHLD {
             frame[..48].copy_from_slice(&self.child_info);
         }
-        frame[MASK..MASK + 8].copy_from_slice(&self.signals.blocked.to_le_bytes());
+        frame[MASK..MASK + 8].copy_from_slice(&return_mask.to_le_bytes());
         frame[INFO + 24..INFO + 28].copy_from_slice(&2u32.to_le_bytes()); // disabled alternate stack
         frame[MCONTEXT..MCONTEXT + 8].copy_from_slice(&ctx.pc.to_le_bytes());
         for (out, reg) in frame[MCONTEXT + 8..MCONTEXT + 264]
@@ -142,6 +143,8 @@ impl Tasks<'_> {
                 continue;
             };
             match task.state {
+                // Finish pselect only when this task's user pages are active.
+                State::Sleeping(_) if task.select_wait.is_some() => (),
                 State::Sleeping(_) if task.socket_wait.is_some() => {
                     if self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0 {
                         task.socket_wait = None;
@@ -178,7 +181,8 @@ impl Tasks<'_> {
         }
         if let Some(sig) = task.signals.caught_ready() {
             let action = self.actions[task.group].0[sig - 1];
-            task.push_frame(sig, action).map_err(|_| 11)?;
+            let return_mask = task.interrupt_select();
+            task.push_frame(sig, action, return_mask).map_err(|_| 11)?;
             if action.flags & 0x8000_0000 != 0 {
                 self.actions[task.group].0[sig - 1] = crate::la_signals::Action::default();
                 let group = task.group;

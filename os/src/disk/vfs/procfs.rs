@@ -46,6 +46,8 @@ const CMD_BYTES: usize = if cfg!(target_arch = "riscv64") {
 struct Process {
     pid: u32,
     ppid: u32,
+    pgid: i32,
+    sid: i32,
     state: u8,
     user_ticks: u64,
     start_ticks: u64,
@@ -59,6 +61,8 @@ impl Process {
     const EMPTY: Self = Self {
         pid: 0,
         ppid: 0,
+        pgid: 1,
+        sid: 1,
         state: 0,
         user_ticks: 0,
         start_ticks: 0,
@@ -77,8 +81,8 @@ impl Process {
         out.append(&self.comm[..self.comm_len]);
         write!(
             out,
-            ") {} {} 1 1 0 -1 0 0 0 0 0 {} 0 0 0 20 0 1 0 {}",
-            self.state as char, self.ppid, self.user_ticks, self.start_ticks
+            ") {} {} {} {} 0 -1 0 0 0 0 0 {} 0 0 0 20 0 1 0 {}",
+            self.state as char, self.ppid, self.pgid, self.sid, self.user_ticks, self.start_ticks
         )
         .unwrap();
         for field in 23..=52 {
@@ -445,8 +449,8 @@ impl FileState {
     pub(crate) fn proc_task(
         &mut self,
         slot: usize,
-        pid: usize,
-        ppid: usize,
+        (pid, ppid): (usize, usize),
+        (pgid, sid): (i32, i32),
         state: u8,
         user_ticks: u64,
         start_ticks: u64,
@@ -455,6 +459,8 @@ impl FileState {
         let task = &mut self.proc.tasks[slot];
         task.pid = pid as u32;
         task.ppid = ppid as u32;
+        task.pgid = pgid;
+        task.sid = sid;
         task.state = state;
         task.user_ticks = user_ticks;
         task.start_ticks = start_ticks;

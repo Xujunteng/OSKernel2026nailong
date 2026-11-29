@@ -117,11 +117,7 @@ pub fn run() -> ! {
     files
         .attach_rtc(&mut fs, crate::la::rtc::read_time)
         .expect("attach LoongArch RTC");
-    #[cfg(feature = "la-entropy")]
-    let entropy = Some(read_entropy as crate::vfs::EntropySource);
-    #[cfg(not(feature = "la-entropy"))]
-    let entropy: Option<crate::vfs::EntropySource> = None;
-    files.attach_entropy(entropy);
+    files.attach_entropy(Some(read_entropy as crate::vfs::EntropySource));
     let mut supervisor = la_user_cpu::SuiteSupervisor::new();
     platform::shutdown(suite::run(|case| {
         if case.bytes > buffer.len() {
@@ -160,14 +156,15 @@ pub fn run() -> ! {
     }))
 }
 
-#[cfg(all(feature = "la-suite", feature = "la-entropy"))]
+#[cfg(feature = "la-suite")]
 fn read_entropy(output: &mut [u8]) -> Result<usize, isize> {
     use crate::la::entropy::{Error, fill};
     // The suite dispatches syscalls on the boot hart after PLV3 returns to
     // the interrupt-masked platform context. No other caller shares the queue.
-    unsafe { fill(output) }.map_err(|error| match error {
-        Error::Unavailable => -19,                     // ENODEV
-        Error::TimedOut => -110,                       // ETIMEDOUT
-        Error::Setup | Error::InvalidCompletion => -5, // EIO
-    })
+    match unsafe { fill(output) } {
+        Ok(n) => Ok(n),
+        Err(Error::Unavailable) => crate::la::entropy::read_boot_random(output),
+        Err(Error::TimedOut) => Err(-110),
+        Err(Error::Setup | Error::InvalidCompletion) => Err(-5),
+    }
 }

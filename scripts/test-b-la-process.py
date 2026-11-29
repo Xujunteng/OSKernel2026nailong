@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Verify LoongArch fork TIDs and page protections in live disk processes."""
+"""Verify LoongArch process, pselect, scheduling and VM behavior in live disk processes."""
 import argparse
 from pathlib import Path
 
@@ -22,10 +22,14 @@ def main():
     result = run_probe("la", elf, media, out / "boot")
     result.update(source=source_identity(ROOT), image=media)
     raw = result["case"].get("raw_output")
-    marker = b"LA fork TIDs and image, anonymous and file page protections verified"
-    result["passed"] = bool(result["passed"] and raw and marker in Path(raw).read_bytes().splitlines())
+    lines = Path(raw).read_bytes().splitlines() if raw else []
+    markers = (
+        b"LA fork TIDs and image, anonymous and file page protections verified",
+        b"LA pselect readiness, signal mask, scheduling and sessions verified",
+    )
+    result["passed"] = bool(result["passed"] and all(marker in lines for marker in markers))
     json_write(out / "result.json", result)
-    print("LA fork and page protections:", "PASS" if result["passed"] else "FAIL")
+    print("LA process and page protections:", "PASS" if result["passed"] else "FAIL")
     return not result["passed"]
 
 

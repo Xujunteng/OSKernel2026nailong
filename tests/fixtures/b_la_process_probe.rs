@@ -114,6 +114,178 @@ fn mapping_permissions() {
     check(unsafe { (file as *const u8).read_volatile() } == 0x7f, 34);
 }
 
+fn monotonic_ns() -> u64 {
+    let mut time = [0u64; 2];
+    check(
+        sys(113, [1, time.as_mut_ptr() as usize, 0, 0, 0, 0]) == 0,
+        63,
+    );
+    time[0] * 1_000_000_000 + time[1]
+}
+
+// fork starts the child first. Even if it continuously calls clock_gettime,
+// the ready parent must run and update the shared word within a second.
+fn fair_syscalls(shared: *mut i32) {
+    unsafe { shared.write_volatile(0) };
+    let child = sys(220, [SIGCHLD, 0, 0, 0, 0, 0]);
+    if child == 0 {
+        let until = monotonic_ns() + 1_000_000_000;
+        while unsafe { shared.read_volatile() } == 0 {
+            check(monotonic_ns() < until, 64);
+        }
+        exit(0);
+    }
+    check(child > 0, 65);
+    unsafe { shared.write_volatile(1) };
+    wait_for(child, 0);
+}
+
+fn descriptor_waits() {
+    let mut fds = [-1i32; 2];
+    check(sys(59, [fds.as_mut_ptr() as usize, 0, 0, 0, 0, 0]) == 0, 40);
+    let read = fds[0] as usize;
+    let write = fds[1] as usize;
+    let mut rbits = 1u64 << read;
+    let mut wbits = 1u64 << write;
+    let mut timeout = [0u64; 2];
+    let r = (&raw mut rbits) as usize;
+    let w = (&raw mut wbits) as usize;
+    let t = timeout.as_mut_ptr() as usize;
+    check(
+        sys(72, [write + 1, r, w, 0, t, 0]) == 1 && rbits == 0 && wbits == 1 << write,
+        41,
+    );
+    rbits = 1 << read;
+    timeout[1] = 1_000_000;
+    check(
+        sys(72, [read + 1, r, 0, 0, t, 0]) == 0 && rbits == 0 && timeout == [0, 0],
+        42,
+    );
+    let child = sys(220, [SIGCHLD, 0, 0, 0, 0, 0]);
+    if child == 0 {
+        check(sys(157, [0; 6]) == sys(172, [0; 6]), 43);
+        check(sys(157, [0; 6]) == -1, 44);
+        check(sys(155, [0; 6]) == sys(156, [0; 6]), 45);
+        let fd = sys(
+            56,
+            [
+                (-100isize) as usize,
+                c"/proc/self/stat".as_ptr() as usize,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        check(fd >= 0, 67);
+        let mut buf = [0u8; 256];
+        let len = sys(
+            63,
+            [fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0],
+        );
+        check(len > 0, 68);
+        let mut fields = core::str::from_utf8(&buf[..len as usize])
+            .unwrap()
+            .split_ascii_whitespace();
+        let pid = fields.next().unwrap();
+        check(fields.nth(3) == Some(pid) && fields.next() == Some(pid), 69);
+        check(sys(57, [fd as usize, 0, 0, 0, 0, 0]) == 0, 70);
+        let tiny = [0u64, 2_000_000];
+        check(sys(101, [tiny.as_ptr() as usize, 0, 0, 0, 0, 0]) == 0, 46);
+        exit(
+            if sys(64, [write, b"x".as_ptr() as usize, 1, 0, 0, 0]) == 1 {
+                0
+            } else {
+                47
+            },
+        );
+    }
+    // Ash uses poll/ppoll to wait for a cat process feeding its read builtin.
+    let mut pollfd = read as u64 | (1u64 << 32); // events=POLLIN
+    let pollptr = (&raw mut pollfd) as usize;
+    check(
+        sys(73, [pollptr, 1, 0, 0, 0, 0]) == 1 && pollfd >> 48 == 1,
+        71,
+    );
+    check(sys(73, [pollptr, usize::MAX, 0, 0, 0, 0]) == -22, 72);
+    rbits = 1 << read;
+    check(
+        sys(72, [read + 1, r, 0, 0, 0, 0]) == 1 && rbits == 1 << read,
+        48,
+    );
+    wait_for(child, 0);
+    check(sys(57, [read, 0, 0, 0, 0, 0]) == 0, 49);
+    check(sys(72, [read + 1, r, 0, 0, t, 0]) == -9, 50);
+    check(sys(57, [write, 0, 0, 0, 0, 0]) == 0, 51);
+}
+
+extern "C" fn handled(_: usize) {}
+
+fn interrupted_select() {
+    // The temporary empty mask exposes a caught signal which had been blocked.
+    let mask = 1u64 << 9; // SIGUSR1
+    let action = [handled as *const () as usize, 0, 0];
+    check(
+        sys(134, [10, action.as_ptr() as usize, 0, 8, 0, 0]) == 0,
+        52,
+    );
+    check(
+        sys(135, [0, (&raw const mask) as usize, 0, 8, 0, 0]) == 0,
+        53,
+    );
+    check(
+        sys(129, [sys(172, [0; 6]) as usize, 10, 0, 0, 0, 0]) == 0,
+        54,
+    );
+    let empty = 0u64;
+    let kernel_mask = [(&raw const empty) as usize, 8];
+    let mut timeout = [1u64, 0];
+    check(
+        sys(
+            72,
+            [
+                0,
+                0,
+                0,
+                0,
+                timeout.as_mut_ptr() as usize,
+                kernel_mask.as_ptr() as usize,
+            ],
+        ) == -4,
+        55,
+    );
+    let mut current = 0u64;
+    check(
+        sys(135, [0, 0, (&raw mut current) as usize, 8, 0, 0]) == 0 && current == mask,
+        56,
+    );
+    check(timeout != [0, 0], 57);
+}
+
+// A detached service outlives its launching command. At the end of the
+// case, the supervisor must close it without overwriting the command's exit.
+fn detached_service() {
+    let mut fds = [-1i32; 2];
+    check(sys(59, [fds.as_mut_ptr() as usize, 0, 0, 0, 0, 0]) == 0, 58);
+    let child = sys(220, [SIGCHLD, 0, 0, 0, 0, 0]);
+    if child == 0 {
+        check(sys(157, [0; 6]) == sys(172, [0; 6]), 59);
+        check(
+            sys(64, [fds[1] as usize, b"D".as_ptr() as usize, 1, 0, 0, 0]) == 1,
+            60,
+        );
+        sys(72, [0; 6]); // sleep indefinitely, until the case is torn down
+        exit(61);
+    }
+    let mut byte = 0u8;
+    check(
+        child > 0
+            && sys(63, [fds[0] as usize, (&raw mut byte) as usize, 1, 0, 0, 0]) == 1
+            && byte == b'D',
+        62,
+    );
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let pid = sys(172, [0; 6]);
@@ -155,8 +327,17 @@ extern "C" fn _start() -> ! {
     wait_for(child, 0);
     // Even a shared page does not make a fork share the mm itself.
     check(unsafe { shared.read_volatile() } as isize == child, 10);
+    fair_syscalls(shared);
     check(sys(215, [shared as usize, 4096, 0, 0, 0, 0]) == 0, 11);
+    descriptor_waits();
+    interrupted_select();
     mapping_permissions();
+    detached_service();
+    let waits = b"LA pselect readiness, signal mask, scheduling and sessions verified\n";
+    check(
+        sys(64, [1, waits.as_ptr() as usize, waits.len(), 0, 0, 0]) == waits.len() as isize,
+        66,
+    );
     let marker = b"LA fork TIDs and image, anonymous and file page protections verified\n";
     check(
         sys(64, [1, marker.as_ptr() as usize, marker.len(), 0, 0, 0]) == marker.len() as isize,

@@ -10,6 +10,8 @@ use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::vfs::User;
 
 pub(super) const LIMIT: usize = 8; // Number of independent address spaces.
+#[path = "la_suite_select.rs"]
+mod select;
 #[path = "la_suite_socket.rs"]
 mod socket;
 const TASKS: usize = 32;
@@ -21,7 +23,7 @@ pub(super) use sigframe::map_sigreturn;
 const SIGCHLD: usize = 17;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
-const PGID: i32 = 1; // Suite descendants inherit the supervisor's process group.
+
 struct Backing {
     flags: [u8; PRIVATE_PAGES],
     image: [u8; IMAGE_BYTES],
@@ -63,9 +65,12 @@ impl State {
 
 #[derive(Clone, Copy)]
 struct Task {
+    select_wait: Option<select::Wait>,
     socket_wait: Option<(crate::ipv4::SocketId, u64)>,
     id: ProcessIdentity,
     group: usize,
+    sid: i32,
+    pgid: i32,
     clear_tid: usize,
     robust: usize,
     child_info: [u8; 48],
@@ -84,8 +89,11 @@ static mut EXEC_INPUT: crate::linux_exec::ExecInput = crate::linux_exec::ExecInp
 
 impl Task {
     const EMPTY: Self = Self {
+        select_wait: None,
         socket_wait: None,
         group: 0,
+        sid: 1, // New suite jobs inherit the supervisor’s session and process group.
+        pgid: 1,
         clear_tid: 0,
         robust: 0,
         child_info: [0; 48],
@@ -162,6 +170,8 @@ struct Tasks<'a> {
     slots: &'a mut [Task; TASKS],
     actions: &'a mut [Actions; LIMIT],
     active: usize,
+    // Start of the current CPU turn, shared by all syscalls in this turn.
+    scheduled_at: u64,
     // The slot whose trap is being serviced. Paused before any scheduler idle.
     kernel_slice: Option<(usize, u64)>,
 }
@@ -191,6 +201,7 @@ impl<'a> Tasks<'a> {
         Self {
             slots,
             active: 0,
+            scheduled_at: constant_clock::ticks(),
             kernel_slice: None,
             actions,
         }
@@ -215,7 +226,7 @@ impl<'a> Tasks<'a> {
         for (slot, task) in self.slots[..LIMIT].iter().enumerate() {
             let state = match task.state {
                 State::Free => {
-                    files.proc_task(slot, 0, 0, 0, 0, 0);
+                    files.proc_task(slot, (0, 0), (0, 0), 0, 0, 0);
                     continue;
                 }
                 State::Ready => b'R',
@@ -229,8 +240,8 @@ impl<'a> Tasks<'a> {
             };
             files.proc_task(
                 slot,
-                task.id.pid,
-                task.id.parent_pid,
+                (task.id.pid, task.id.parent_pid),
+                (task.pgid, task.sid),
                 state,
                 clock_ticks(task.cpu.user, hz),
                 clock_ticks(task.started_at, hz),
@@ -283,6 +294,7 @@ impl<'a> Tasks<'a> {
         // Only slots whose descriptor state was created successfully are runnable.
         fs.select_process(pid)
             .expect("runnable task has descriptors");
+        self.scheduled_at = constant_clock::ticks();
     }
 
     fn next_ready(&self) -> Option<usize> {
@@ -402,6 +414,8 @@ impl<'a> Tasks<'a> {
         let mut task = self.slots[self.active];
         task.signals = task.signals.fork();
         task.limits = self.slots[group].limits;
+        task.sid = self.slots[group].sid;
+        task.pgid = self.slots[group].pgid;
         task.child_info = [0; 48];
         task.robust = 0;
         task.group = if thread { group } else { child };
@@ -432,6 +446,38 @@ impl<'a> Tasks<'a> {
         Ok(child)
     }
 
+    fn session(&mut self, id: usize, pid: i32) -> isize {
+        let owner = self.slots[self.active].group;
+        if id == 157 {
+            let leader = &mut self.slots[owner];
+            let pid = leader.id.pid as i32;
+            if leader.pgid == pid {
+                return -1; // EPERM: a process group leader cannot call setsid().
+            }
+            leader.sid = pid;
+            leader.pgid = pid;
+            return pid as isize;
+        }
+        if pid == 1 {
+            return 1; // the suite supervisor
+        }
+        let slot = if pid == 0 {
+            Some(owner)
+        } else {
+            self.slots
+                .iter()
+                .find(|t| t.state != State::Free && t.id.pid as i32 == pid)
+                .map(|t| t.group)
+        };
+        slot.map_or(-3, |s| {
+            (if id == 155 {
+                self.slots[s].pgid
+            } else {
+                self.slots[s].sid
+            }) as isize
+        })
+    }
+
     fn wait(&mut self, args: [usize; 6]) -> Option<isize> {
         let [selector, status, options, usage, ..] = args;
         // The shared check validates selector and option bits first.
@@ -447,15 +493,17 @@ impl<'a> Tasks<'a> {
             ));
         }
         let parent = self.slots[self.slots[self.active].group].id.pid;
+        let parent_pgid = self.slots[self.slots[self.active].group].pgid;
         let mut matched = false;
         for task in self.slots[..LIMIT].iter_mut() {
             if task.state == State::Free || task.id.parent_pid != parent {
                 continue;
             }
             let selected = match id {
-                -1 | 0 => true,
+                -1 => true,
+                0 => task.pgid == parent_pgid,
                 n if n > 0 => n as usize == task.id.pid,
-                n => -n == PGID,
+                n => n.checked_neg() == Some(task.pgid),
             };
             if !selected {
                 continue;
@@ -510,10 +558,10 @@ impl<'a> Tasks<'a> {
                 continue;
             }
             let selected = match selector {
-                0 => true, // all tasks inherit the same process group
+                0 => leader.pgid == self.slots[sender].pgid,
                 -1 => group != sender,
                 n if n > 0 => leader.id.pid == n as usize,
-                n => n.checked_neg() == Some(PGID),
+                n => n.checked_neg() == Some(leader.pgid),
             };
             if !selected {
                 continue;
@@ -624,6 +672,8 @@ pub(super) fn run(
     let actions = unsafe { &mut *addr_of_mut!(SIGNAL_ACTIONS) };
     let mut tasks = Tasks::new(root, context, mapping, actions);
     let mut root_stop = None;
+    let mut root_session = tasks.slots[0].sid;
+    let mut release_detached = false;
     let mut missing = crate::suite::MissingSyscalls::default();
     let mut forked = 0;
     let mut reaped = 0;
@@ -637,26 +687,25 @@ pub(super) fn run(
         }
         // Pipe endpoints can also close during exec, dup replacement or exit.
         // Observe all such transitions before running another user instruction.
-        if tasks.wake_waiters(now, fs.descriptors.pipe_generation()) {
-            let next = tasks.next_ready().expect("a waiter became runnable");
+        let woke = tasks.wake_waiters(now, fs.descriptors.pipe_generation());
+        let peer = tasks.next_ready().filter(|&next| next != tasks.active);
+        let slice_end = tasks.scheduled_at.saturating_add((hz / 100).max(4));
+        if let Some(next) = peer
+            && (woke || now >= slice_end)
+        {
             tasks.switch(next, space, fs.descriptors);
             continue;
         }
-        let deadline = tasks.next_deadline().unwrap_or(case_limit).min(case_limit);
-        let quantum = if tasks
-            .slots
-            .iter()
-            .filter(|task| task.state == State::Ready)
-            .nth(1)
-            .is_some()
-        {
-            (hz / 100).max(4)
-        } else {
-            u64::MAX
-        };
-        let interval = Some((deadline.saturating_sub(now)).min(quantum).max(1) as usize);
+        let mut deadline = tasks.next_deadline().unwrap_or(case_limit).min(case_limit);
+        if peer.is_some() {
+            // Frequent syscalls do not grant a fresh quantum. A runnable peer
+            // must receive CPU even if user code never stays in PLV3 for 10 ms.
+            deadline = deadline.min(slice_end);
+        }
+        let interval = Some(deadline.saturating_sub(now).max(1) as usize);
         let active = tasks.active;
-        let stack_limit = tasks.current_limits().stack.soft;
+        let limits = tasks.current_limits();
+        let stack_limit = limits.stack.soft;
         if let Err(sig) = tasks.deliver_active() {
             if tasks.slots[tasks.slots[active].group].id.pid == root.pid {
                 root_stop = Some(Stop::Fault);
@@ -707,6 +756,7 @@ pub(super) fn run(
                 (Stop::Fault, signal)
             };
             if task.id.pid == root.pid {
+                root_session = task.sid;
                 root_stop = Some(stop);
             }
             tasks.exit_task(
@@ -722,6 +772,11 @@ pub(super) fn run(
             }
         } else {
             match id {
+                72 | 73 => {
+                    if task.wait_fds(fs.descriptors, id, args, limits.nofile.soft, hz) {
+                        continue;
+                    }
+                }
                 96 | 178 => {
                     if id == 96 {
                         task.clear_tid = args[0];
@@ -823,6 +878,11 @@ pub(super) fn run(
                     let value =
                         crate::linux_times::times(args[0], usage, now, hz, UserMemory::store);
                     task.complete_syscall(value);
+                    continue;
+                }
+                155..=157 => {
+                    let value = tasks.session(id, args[0] as i32);
+                    tasks.slots[active].complete_syscall(value);
                     continue;
                 }
                 163 | 164 | 261 => {
@@ -951,6 +1011,19 @@ pub(super) fn run(
                 }
             }
         }
+        // The suite owns the lifetime of all tasks in this case. Finish
+        // foreground and same-session background children normally. When the
+        // root job has exited and only detached services remain, reclaim
+        // those services before launching the next case.
+        if matches!(root_stop, Some(Stop::Exit(_)))
+            && !tasks
+                .slots
+                .iter()
+                .any(|t| t.state.is_live() && tasks.slots[t.group].sid == root_session)
+        {
+            release_detached = true;
+            break;
+        }
         // next_runnable may idle to a sleeping task's deadline.
         tasks.finish_kernel_slice();
         match tasks.next_runnable(case_limit, fs.descriptors.pipe_generation()) {
@@ -969,11 +1042,13 @@ pub(super) fn run(
             }
             // With no runnable task and no timed wake, the remaining pipe/wait
             // dependencies cannot progress. An earlier root exit is insufficient.
-            root_stop = Some(if reached_limit {
-                Stop::Timeout
-            } else {
-                Stop::Fault
-            });
+            if !release_detached {
+                root_stop = Some(if reached_limit {
+                    Stop::Timeout
+                } else {
+                    Stop::Fault
+                });
+            }
         }
     }
     suite_vm::finish(space, fs.descriptors);

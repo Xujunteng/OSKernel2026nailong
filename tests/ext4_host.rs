@@ -1368,9 +1368,9 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
         "/musl/busybox",
         [b"/musl/busybox".as_slice(), b"sh", b"a script.sh"],
     );
-    files.proc_task(0, 11, 1, b'S', 34, 9);
+    files.proc_task(0, (11, 1), (1, 1), b'S', 34, 9);
     files.proc_fork(0, 1);
-    files.proc_task(1, 17, 11, b'R', 0, 53);
+    files.proc_task(1, (17, 11), (1, 1), b'R', 0, 53);
     HostUser::store(0, b"/proc/17/stat\0").unwrap();
     HostUser::store(40, b"/proc/17/cmdline\0").unwrap();
     HostUser::store(80, b"/proc/11/cmdline\0").unwrap();
@@ -1401,20 +1401,20 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
     );
     USER.with_borrow(|user| assert_eq!(&user[256..256 + inherited.len()], inherited));
 
-    files.proc_task(1, 17, 11, b'Z', 19, 53);
+    files.proc_task(1, (17, 11), (17, 17), b'Z', 19, 53);
     let n = syscall(&mut files, 63, [stat, 128, 800, 0, 0, 0]);
     assert!(n > 0);
     USER.with_borrow(|user| {
         let stat = std::str::from_utf8(&user[128..128 + n as usize]).unwrap();
         let fields: Vec<_> = stat.split_ascii_whitespace().collect();
-        assert_eq!(&fields[..4], &["17", "(busybox)", "Z", "11"]);
+        assert_eq!(&fields[..6], &["17", "(busybox)", "Z", "11", "17", "17"]);
         assert_eq!((fields[13], fields[21]), ("19", "53"));
     });
     assert_eq!(syscall(&mut files, 67, [args, 256, 128, 0, 0, 0]), 0);
 
-    files.proc_task(1, 0, 0, 0, 0, 0);
+    files.proc_task(1, (0, 0), (1, 1), 0, 0, 0);
     files.proc_exec(1, "/new", [b"replacement".as_slice()]);
-    files.proc_task(1, 123, 11, b'R', 0, 75);
+    files.proc_task(1, (123, 11), (1, 1), b'R', 0, 75);
     assert_eq!(syscall(&mut files, 56, [CWD, 40, 0, 0, 0, 0]), -2);
     assert!(syscall(&mut files, 67, [args, 256, 128, 0, 0, 0]) <= 0);
 }
@@ -1690,9 +1690,9 @@ fn proc_exe_tracks_the_resolved_file_through_fork_rename_unlink_and_exec() {
     // LA may reuse the dead child's descriptor-table slot while it still
     // has a zombie in the scheduler. The next child's exe belongs to PID 53.
     files.fork_process(41, 53).unwrap();
-    files.proc_task(0, 41, 1, b'R', 0, 0);
-    files.proc_task(1, 52, 41, b'Z', 0, 0);
-    files.proc_task(2, 53, 41, b'R', 0, 0);
+    files.proc_task(0, (41, 1), (1, 1), b'R', 0, 0);
+    files.proc_task(1, (52, 41), (1, 1), b'Z', 0, 0);
+    files.proc_task(2, (53, 41), (1, 1), b'R', 0, 0);
     files.select_process(53).unwrap();
     HostUser::store(320, b"/proc/53/exe\0").unwrap();
     link!(320, b"/tmp/moved (deleted)");

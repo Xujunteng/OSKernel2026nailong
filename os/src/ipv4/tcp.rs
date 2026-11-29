@@ -14,7 +14,7 @@ use smoltcp::{
     wire::IpEndpoint,
 };
 
-const RING: usize = 8192;
+pub(crate) const RING: usize = 8192;
 const MAX_BACKLOG: usize = 8;
 const CONNECT_LIMIT_MS: i64 = 30_000;
 const EAGAIN: isize = -11;
@@ -47,6 +47,8 @@ struct Descriptor {
     write_shut: bool,
     peer_fin: bool,
     pending_error: i32,
+    reuse_address: bool,
+    nodelay: bool,
 }
 impl Descriptor {
     fn fresh(id: SocketId) -> Self {
@@ -59,20 +61,28 @@ impl Descriptor {
             write_shut: false,
             peer_fin: false,
             pending_error: 0,
+            reuse_address: false,
+            nodelay: false,
         }
     }
 }
+struct Closing {
+    handle: Handle,
+    local: Endpoint,
+    reuse_address: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Table {
     entries: Vec<Descriptor>,
-    closing: Vec<Handle>,
+    closing: Vec<Closing>,
 }
 impl Table {
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
 }
-fn tcp_socket() -> Result<tcp::Socket<'static>> {
+fn tcp_socket(nodelay: bool) -> Result<tcp::Socket<'static>> {
     fn buffer() -> Result<tcp::SocketBuffer<'static>> {
         let mut data = Vec::new();
         data.try_reserve_exact(RING).map_err(|_| ENOBUFS)?;
@@ -80,10 +90,10 @@ fn tcp_socket() -> Result<tcp::Socket<'static>> {
         Ok(tcp::SocketBuffer::new(data))
     }
     let mut s = tcp::Socket::new(buffer()?, buffer()?);
-    // The suite has a cooperative polling path and a small receive ring.
-    // Avoid intentionally delaying the final short write or its ACK.
+    // The cooperative polling path acknowledges received data promptly.
+    // TCP_NODELAY independently controls coalescing of small writes.
     s.set_ack_delay(None);
-    s.set_nagle_enabled(false);
+    s.set_nagle_enabled(!nodelay);
     Ok(s)
 }
 fn established(state: State) -> bool {
@@ -203,18 +213,23 @@ impl Network {
             }
         }
         for i in (0..self.tcp.closing.len()).rev() {
-            let h = self.tcp.closing[i];
+            let h = self.tcp.closing[i].handle;
             if self.sock(h).state() == State::Closed {
                 self.remove(h);
                 self.tcp.closing.swap_remove(i);
             }
         }
     }
-    fn tcp_available(&self, addr: Endpoint, except: SocketId) -> bool {
-        self.tcp.entries.iter().filter(|e| e.id != except).all(|e| {
-            e.local.port != addr.port
-                || (e.local.addr != WILDCARD && addr.addr != WILDCARD && addr.addr != e.local.addr)
-        })
+    fn tcp_available(&self, addr: Endpoint, id: SocketId, reuse: bool) -> bool {
+        self.tcp.entries.iter().all(|e| {
+            e.id == id
+                || !e.local.overlaps(addr)
+                || (reuse && e.reuse_address && !matches!(e.phase, Phase::Listener { .. }))
+        }) && self
+            .tcp
+            .closing
+            .iter()
+            .all(|e| !e.local.overlaps(addr) || (reuse && e.reuse_address))
     }
     fn tcp_bind(&mut self, id: SocketId, mut addr: Endpoint) -> Result<()> {
         let index = self.tcp_index(id)?;
@@ -233,21 +248,21 @@ impl Network {
             loop {
                 addr.port = self.next_port;
                 self.next_port = addr.port.checked_add(1).unwrap_or(FIRST_PORT);
-                if self.tcp_available(addr, id) {
+                if self.tcp_available(addr, id, false) {
                     break;
                 }
                 if start == self.next_port {
                     return Err(-98);
                 }
             }
-        } else if !self.tcp_available(addr, id) {
+        } else if !self.tcp_available(addr, id, e.reuse_address) {
             return Err(-98);
         }
         self.tcp.entries[index].local = addr;
         Ok(())
     }
-    fn passive(&mut self, device: Device, local: Endpoint) -> Result<Handle> {
-        let mut s = tcp_socket()?;
+    fn passive(&mut self, device: Device, local: Endpoint, nodelay: bool) -> Result<Handle> {
+        let mut s = tcp_socket(nodelay)?;
         s.listen(local.listen()).map_err(|_| -22isize)?;
         Ok(self.install(device, s))
     }
@@ -264,6 +279,12 @@ impl Network {
             self.tcp_bind(id, UNBOUND)?;
         }
         let local = self.tcp.entries[index].local;
+        if self.tcp.entries.iter().any(|e| {
+            e.id != id && e.local.overlaps(local) && matches!(e.phase, Phase::Listener { .. })
+        }) {
+            return Err(-98);
+        }
+        let nodelay = self.tcp.entries[index].nodelay;
         let target = backlog.clamp(1, MAX_BACKLOG);
         let mut new = Vec::new();
         new.try_reserve(2 * target).map_err(|_| ENOBUFS)?;
@@ -278,7 +299,7 @@ impl Network {
                 _ => 0,
             };
             for _ in existing..target {
-                match self.passive(device, local) {
+                match self.passive(device, local, nodelay) {
                     Ok(h) => new.push(h),
                     Err(e) => {
                         for h in new {
@@ -323,7 +344,11 @@ impl Network {
         let id = self.new_id()?;
         self.tcp.entries.try_reserve(1).map_err(|_| ENOBUFS)?;
         let new = if refill {
-            Some(self.passive(h.device, self.tcp.entries[i].local)?)
+            Some(self.passive(
+                h.device,
+                self.tcp.entries[i].local,
+                self.tcp.entries[i].nodelay,
+            )?)
         } else {
             None
         };
@@ -338,6 +363,9 @@ impl Network {
         let mut accepted = Descriptor::fresh(id);
         accepted.local = local;
         accepted.peer = Some(peer);
+        accepted.reuse_address = self.tcp.entries[i].reuse_address;
+        accepted.nodelay = self.tcp.entries[i].nodelay;
+        self.sock_mut(h).set_nagle_enabled(!accepted.nodelay);
         accepted.phase = Phase::Stream(h);
         self.tcp.entries.push(accepted);
         Ok((id, peer))
@@ -376,7 +404,17 @@ impl Network {
         if local.addr[0] == 127 && device == Device::Wire {
             return Err(-101);
         }
-        let mut s = tcp_socket()?;
+        if self.tcp.entries.iter().any(|other| {
+            other.id != id
+                && other.local == local
+                && other.peer == Some(to)
+                && matches!(other.phase, Phase::Stream(_) | Phase::Connecting { .. })
+        }) || self.tcp.closing.iter().any(|e| {
+            e.local == local && self.sock(e.handle).remote_endpoint().map(endpoint) == Some(to)
+        }) {
+            return Err(-99);
+        }
+        let mut s = tcp_socket(self.tcp.entries[i].nodelay)?;
         s.set_timeout(Some(Duration::from_millis(CONNECT_LIMIT_MS as u64)));
         let iface = match device {
             Device::Local => &mut self.iface,
@@ -421,7 +459,7 @@ impl Network {
             _ => Err(ENOTCONN),
         }
     }
-    fn retire(&mut self, h: Handle) {
+    fn retire(&mut self, h: Handle, local: Endpoint, reuse: bool) {
         self.sock_mut(h).close();
         if self.sock(h).state() == State::Closed {
             self.remove(h);
@@ -430,7 +468,7 @@ impl Network {
         // Keep the smoltcp socket after the last fd closes so queued payload
         // and FIN can be delivered and acknowledged. Bound detached resources.
         if self.tcp.closing.len() >= MAX_SOCKETS {
-            let old = self.tcp.closing.remove(0);
+            let old = self.tcp.closing.remove(0).handle;
             self.sock_mut(old).abort();
             self.poll_local(now());
             if let Some(wire) = self.wire.as_mut() {
@@ -438,13 +476,18 @@ impl Network {
             }
             self.remove(old);
         }
-        self.tcp.closing.push(h);
+        self.tcp.closing.push(Closing {
+            handle: h,
+            local,
+            reuse_address: reuse,
+        });
     }
     fn close_tcp(&mut self, id: SocketId) {
         let Ok(i) = self.tcp_index(id) else {
             return;
         };
-        match self.tcp.entries.swap_remove(i).phase {
+        let e = self.tcp.entries.swap_remove(i);
+        match e.phase {
             Phase::Listener { slots, .. } => {
                 // Queued connections already have a peer. smoltcp puts their
                 // RST on the interface during dispatch, after abort returns.
@@ -456,7 +499,9 @@ impl Network {
                     self.remove(h);
                 }
             }
-            Phase::Connecting { handle, .. } | Phase::Stream(handle) => self.retire(handle),
+            Phase::Connecting { handle, .. } | Phase::Stream(handle) => {
+                self.retire(handle, e.local, e.reuse_address)
+            }
             _ => {}
         }
         self.pump();
@@ -473,10 +518,36 @@ impl Network {
                 _ => {}
             }
         }
-        while let Some(h) = self.tcp.closing.pop() {
-            self.remove(h);
+        while let Some(entry) = self.tcp.closing.pop() {
+            self.remove(entry.handle);
         }
     }
+}
+pub(crate) fn reuse_address(id: SocketId) -> Result<bool> {
+    with(|n| Ok(n.tcp.entries[n.tcp_index(id)?].reuse_address))
+}
+pub(crate) fn set_reuse_address(id: SocketId, enable: bool) -> Result<()> {
+    with(|n| {
+        let i = n.tcp_index(id)?;
+        n.tcp.entries[i].reuse_address = enable;
+        Ok(())
+    })
+}
+pub(crate) fn nodelay(id: SocketId) -> Result<bool> {
+    with(|n| Ok(n.tcp.entries[n.tcp_index(id)?].nodelay))
+}
+pub(crate) fn set_nodelay(id: SocketId, enable: bool) -> Result<()> {
+    with(|n| {
+        let i = n.tcp_index(id)?;
+        n.tcp.entries[i].nodelay = enable;
+        // A listener has no user payload. Accept applies the inherited setting
+        // when a passive slot becomes a user-visible stream.
+        if let Phase::Connecting { handle, .. } | Phase::Stream(handle) = n.tcp.entries[i].phase {
+            n.sock_mut(handle).set_nagle_enabled(!enable);
+            n.pump();
+        }
+        Ok(())
+    })
 }
 pub(crate) fn open() -> Result<SocketId> {
     with(Network::tcp_fd)
