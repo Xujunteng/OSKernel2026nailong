@@ -29,7 +29,7 @@ fn install_rv_musl_loader() -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    if env::var_os("CARGO_FEATURE_DISK_SUITE").is_some() {
+    if env::var_os("CARGO_FEATURE_RV_MUSL_LP64D").is_some() {
         install_rv_musl_loader()?;
     }
     println!("cargo:rerun-if-changed=../user/src/bin");

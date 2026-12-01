@@ -4,14 +4,27 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from run_disk_suite import (capture, installed_busybox_argv, manifest, observe,
+from run_disk_suite import (build, capture, installed_busybox_argv, manifest, observe,
                             original_script_probe, remaining_cases, stand_alone)
 
 
 class DiskSuiteTests(unittest.TestCase):
+    def test_lp64d_loader_is_an_opt_in_rv_build_feature(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch("run_disk_suite.ROOT", root), patch("run_disk_suite.subprocess.run") as make:
+                build("rv", [], root / "rv")
+                self.assertIn("FEATURES=disk-suite,rv-entropy", make.call_args.args[0])
+                build("rv", [], root / "rv-lp64d", rv_musl_lp64d=True)
+                self.assertIn("FEATURES=disk-suite,rv-entropy,rv-musl-lp64d",
+                              make.call_args.args[0])
+                build("la", [], root / "la", la_entropy=True, rv_musl_lp64d=True)
+                self.assertIn("FEATURES=la-suite,la-entropy", make.call_args.args[0])
+
     def test_manifest_escapes_argument_and_rejects_unsafe_path(self):
         case = {"path": "/musl/basic/write", "cwd": "/musl/basic", "bytes": 16,
                 "sha256": "12" * 32, "argv": ['quote"', r"back\slash"]}
