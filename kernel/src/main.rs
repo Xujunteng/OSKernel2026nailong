@@ -13,12 +13,27 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 #[cfg(all(
     any(
         feature = "la-platform",
+        feature = "la-entropy",
+        feature = "net-platform",
         feature = "la-firstcase",
         all(feature = "la-disk", not(feature = "boot-hang"))
     ),
     not(any(feature = "boot-panic", feature = "boot-fault"))
 ))]
 mod la;
+
+#[cfg(feature = "la-suite")]
+extern crate alloc;
+#[cfg(feature = "la-suite")]
+#[path = "../../os/src/ipv4.rs"]
+mod ipv4;
+#[cfg(feature = "la-suite")]
+use la::net;
+#[cfg(feature = "la-suite")]
+mod la_heap;
+#[cfg(feature = "la-suite")]
+#[path = "../../os/src/sync/up.rs"]
+mod sync;
 
 mod console;
 #[cfg(any(
@@ -31,16 +46,56 @@ mod console;
 mod la_disk;
 #[cfg(feature = "la-firstcase")]
 mod la_firstcase;
+#[cfg(feature = "la-suite")]
+mod la_signals;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/linux_syslog.rs"]
+mod la_syslog;
 #[cfg(feature = "la-firstcase")]
 mod la_user_cpu;
 #[cfg(feature = "la-firstcase")]
 mod la_user_elf;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/linux_exec.rs"]
+mod linux_exec;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/linux_process_abi.rs"]
+mod linux_process_abi;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/linux_rlimit.rs"]
+mod linux_rlimit;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/linux_sleep.rs"]
+mod linux_sleep;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/linux_time_abi.rs"]
+mod linux_time_abi;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/linux_times.rs"]
+mod linux_times;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/linux_vm.rs"]
+mod linux_vm;
+#[cfg(any(feature = "net-platform", feature = "la-suite"))]
+#[path = "../../common/net_wire.rs"]
+mod net_wire;
+#[cfg(feature = "net-platform")]
+#[path = "../../common/net_wire_probe.rs"]
+mod net_wire_probe;
 #[cfg(target_arch = "loongarch64")]
 #[path = "loongarch64.rs"]
 mod platform;
 #[cfg(feature = "la-firstcase")]
 #[path = "../../os/src/sha256.rs"]
 mod sha256;
+#[cfg(feature = "la-suite")]
+#[path = "../../os/src/disk/suite.rs"]
+mod suite;
+#[cfg(feature = "la-suite")]
+use la_disk::ext4;
+#[cfg(feature = "la-suite")]
+#[path = "../../os/src/disk/vfs.rs"]
+mod vfs;
 #[cfg(not(target_arch = "loongarch64"))]
 compile_error!("The RV ch5 kernel is built from os/: use make build");
 
@@ -82,6 +137,8 @@ fn clear_bss() {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
     clear_bss();
+    #[cfg(feature = "la-suite")]
+    la_heap::init();
     println!("[boot] rust_main hart={} dtb={:#x}", hart_id, dtb);
     println!("[boot] arch={}", platform::NAME);
     // SAFETY: boot is single-hart, and both probes are valid static storage.
@@ -99,14 +156,29 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
 
     #[cfg(not(any(feature = "boot-panic", feature = "boot-fault")))]
     {
+        #[cfg(feature = "la-suite")]
+        // SAFETY: direct physical addressing is still active. QEMU reserves
+        // the 1 MiB below the kernel exclusively for its boot device tree.
+        unsafe {
+            la::entropy::init_fdt_seed(dtb);
+        }
         #[cfg(any(
             feature = "la-platform",
+            feature = "la-entropy",
+            feature = "net-platform",
             feature = "la-firstcase",
             all(feature = "la-disk", not(feature = "boot-hang"))
         ))]
         la::init();
         #[cfg(all(feature = "la-platform", not(feature = "la-firstcase")))]
         la::verify();
+        #[cfg(all(feature = "la-entropy", not(feature = "la-firstcase")))]
+        la::entropy::verify();
+        #[cfg(feature = "net-platform")]
+        {
+            net_wire_probe::boot_probe();
+            la::net::probe();
+        }
         println!("[boot] ready");
         #[cfg(feature = "boot-hang")]
         {

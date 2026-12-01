@@ -78,9 +78,35 @@ pub fn digest(bytes: &[u8]) -> [u8; 32] {
     hash
 }
 
+/// HMAC-SHA-256 keyed by the private boot key, truncated to the AT_RANDOM size.
+/// The counter is unique within a boot and encoded in network byte order.
+#[allow(dead_code)] // Boot-only profiles use the hashing code without an exec stack.
+pub(crate) fn exec_random_block(key: &[u8; 32], counter: u64) -> [u8; 16] {
+    let mut inner = [0x36; 64 + 8];
+    let mut outer = [0x5c; 64 + 32];
+    for (i, byte) in key.iter().enumerate() {
+        inner[i] ^= byte;
+        outer[i] ^= byte;
+    }
+    inner[64..].copy_from_slice(&counter.to_be_bytes());
+    outer[64..].copy_from_slice(&digest(&inner));
+    digest(&outer)[..16].try_into().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_block_matches_hmac_sha256() {
+        let key = core::array::from_fn(|i| i as u8);
+        assert_eq!(
+            exec_random_block(&key, 1),
+            [
+                196, 50, 224, 89, 195, 120, 238, 247, 254, 47, 17, 129, 164, 5, 8, 54
+            ]
+        );
+    }
 
     #[test]
     fn known_digests_at_padding_boundaries() {

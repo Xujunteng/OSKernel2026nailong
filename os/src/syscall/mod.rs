@@ -17,11 +17,14 @@ const SYSCALL_EXIT: usize = 93;
 const SYSCALL_YIELD: usize = 124;
 const SYSCALL_GET_TIME: usize = 169;
 const SYSCALL_GETPID: usize = 172;
-const SYSCALL_FORK: usize = 220;
+pub(crate) const SYSCALL_FORK: usize = 220;
 const SYSCALL_EXEC: usize = 221;
 const SYSCALL_WAITPID: usize = 260;
 
 mod fs;
+#[cfg(feature = "disk-suite")]
+#[path = "../../../common/linux_process_abi.rs"]
+mod linux_process_abi;
 mod process;
 
 use fs::*;
@@ -39,5 +42,106 @@ pub fn syscall(syscall_id: usize, args: [usize; 3]) -> isize {
         SYSCALL_EXEC => sys_exec(args[0] as *const u8),
         SYSCALL_WAITPID => sys_waitpid(args[0] as isize, args[1] as *mut i32),
         _ => panic!("Unsupported syscall_id: {}", syscall_id),
+    }
+}
+
+/// Linux ABI for the isolated disk suite. Linux clone/exec/wait use a different
+/// ABI from the embedded teaching programs.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
+    use crate::task::disk_suite::{child_signal, signals};
+    if let Some(result) = crate::disk::file_syscall(id, args) {
+        if result == -38 {
+            crate::task::disk_suite::missing_syscall(id);
+        }
+        return result;
+    }
+    match id {
+        101 => crate::task::disk_suite::clock::sleep(1, 0, args[0], args[1]),
+        113 | 114 => crate::task::disk_suite::clock::read(args[0] as i32, id == 114, args[1]),
+        115 => crate::task::disk_suite::clock::sleep(args[0] as i32, args[1], args[2], args[3]),
+        SYSCALL_EXIT => sys_exit((args[0] & 0xff) as i32),
+        94 => crate::task::disk_suite::exit_group((args[0] & 0xff) as i32),
+        96 => {
+            let task = crate::task::current_task().unwrap();
+            task.inner_exclusive_access().clear_child_tid = args[0];
+            task.getpid() as isize
+        }
+        98 => crate::task::disk_suite::futex::syscall(args),
+        99 => crate::task::disk_suite::robust::set(args[0], args[1]),
+        100 => crate::task::disk_suite::robust::get(args[0] as i32, args[1], args[2]),
+        SYSCALL_YIELD => sys_yield(),
+        116 => crate::disk::read_syslog(args[0] as i32, args[1], args[2] as i32),
+        118..=123 | 125 | 126 => crate::task::disk_suite::sched::syscall(id, args),
+        129 => signals::kill(args[0], args[1]),
+        130 => signals::tkill(None, args[0], args[1]),
+        131 => signals::tkill(Some(args[0] as i32), args[1], args[2]),
+        134 => signals::sigaction(args),
+        135 => child_signal::sigprocmask(args),
+        136 => signals::sigpending(args[0], args[1]),
+        137 => child_signal::sigtimedwait(args),
+        139 => signals::sigreturn(),
+        153 => crate::task::disk_suite::times(args[0]),
+        160 => {
+            let uts = linux_process_abi::utsname(b"riscv64");
+            match crate::mm::copy_to_user(
+                crate::task::current_user_token(),
+                args[0] as *mut u8,
+                &uts,
+            ) {
+                Some(()) => 0,
+                None => -14,
+            }
+        }
+        163 | 164 | 261 => crate::task::disk_suite::rlimit::syscall(id, args),
+        SYSCALL_GET_TIME => crate::linux_time_abi::gettimeofday(
+            [args[0], args[1], args[2]],
+            || Some(crate::timer::realtime_ns()),
+            |address, bytes| {
+                crate::mm::copy_to_user(
+                    crate::task::current_user_token(),
+                    address as *mut u8,
+                    bytes,
+                )
+                .ok_or(-14)
+            },
+        ),
+        SYSCALL_GETPID => crate::task::current_task().unwrap().tgid() as isize,
+        175 => crate::mm::SUITE_UID as isize,       // geteuid
+        176 | 177 => crate::mm::SUITE_GID as isize, // getgid, getegid
+        178 => sys_getpid(),
+        173 => crate::task::disk_suite::parent_pid(),
+        179 => crate::disk::sysinfo(args[0]),
+        194 => crate::mm::sysv_shm::get(args[0] as i32, args[1], args[2]),
+        195 => crate::mm::sysv_shm::control(args[0] as i32, args[1], args[2]),
+        196 | 197 | 214 | 215 | 222 | 226 | 228 | 229 => crate::task::current_task()
+            .expect("suite task")
+            .inner_exclusive_access()
+            .memory_set
+            .linux_vm_syscall(id, args),
+        SYSCALL_FORK => crate::task::disk_suite::clone_process(args),
+        SYSCALL_EXEC => match crate::task::disk_suite::execve([args[0], args[1], args[2]]) {
+            // The caller's continuation was replaced. Enter the pristine
+            // new CPU context without writing a syscall return value to it.
+            Ok(()) => crate::trap::trap_return(),
+            Err(errno) => errno,
+        },
+        SYSCALL_WAITPID => {
+            if crate::task::disk_suite::current_leader()
+                .inner_exclusive_access()
+                .children
+                .is_empty()
+            {
+                return linux_process_abi::wait4_without_children(args[0], args[2]);
+            }
+            if let Err(error) = linux_process_abi::validate_wait4(args[0], args[2]) {
+                return error;
+            }
+            crate::task::disk_suite::wait4(args)
+        }
+        _ => {
+            crate::task::disk_suite::missing_syscall(id);
+            -38
+        }
     }
 }

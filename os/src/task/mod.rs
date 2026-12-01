@@ -19,15 +19,18 @@
 mod context;
 #[cfg(feature = "disk-two-cases")]
 pub(crate) mod disk_batch;
+#[cfg(feature = "disk-suite")]
+pub(crate) mod disk_suite;
 mod manager;
 mod pid;
 mod processor;
 mod switch;
 #[allow(clippy::module_inception)]
 mod task;
+mod wait;
 
 use crate::loader::get_app_data_by_name;
-#[cfg(not(feature = "disk-two-cases"))]
+#[cfg(not(any(feature = "disk-two-cases", feature = "disk-suite")))]
 use crate::sbi::shutdown;
 use alloc::sync::Arc;
 use lazy_static::*;
@@ -37,13 +40,38 @@ use task::{TaskControlBlock, TaskStatus};
 
 pub use context::TaskContext;
 pub use manager::add_task;
+pub(crate) use manager::wake_sleepers;
 pub use pid::{KernelStack, PidAllocator, PidHandle, pid_alloc};
 pub use processor::{
     Processor, current_task, current_trap_cx, current_user_token, run_tasks, schedule,
     take_current_task,
 };
+pub use wait::WaitQueue;
 /// Suspend the current 'Running' task and run the next task in task list.
 pub fn suspend_current_and_run_next() {
+    requeue_current_and_run_next(add_task);
+}
+
+#[cfg(feature = "disk-suite")]
+pub(crate) fn preempt_current() {
+    requeue_current_and_run_next(manager::enqueue_preempted);
+}
+
+/// A newly awakened RT task also preempts on the syscall return path, even
+/// when its wakeup was caused by user I/O or a futex and not a timer tick.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn preempt_for_ready_rt() {
+    let priority = current_task()
+        .unwrap()
+        .inner_exclusive_access()
+        .scheduling
+        .priority;
+    if manager::has_higher_priority_ready(priority) {
+        preempt_current();
+    }
+}
+
+fn requeue_current_and_run_next(enqueue: fn(Arc<TaskControlBlock>)) {
     // There must be an application running.
     let task = take_current_task().unwrap();
 
@@ -55,18 +83,36 @@ pub fn suspend_current_and_run_next() {
     drop(task_inner);
     // ---- release current PCB
 
-    // push back to ready queue.
-    add_task(task);
+    enqueue(task);
     // jump to scheduling cycle
     // SAFETY: the saved context belongs to the queued, live task.
     unsafe { schedule(task_cx_ptr) };
+}
+
+/// Block the running task until an absolute RISC-V time-counter deadline.
+///
+/// Call from task context with the kernel's normal interrupt state. An already
+/// expired deadline returns immediately. The scheduler wakes expired sleepers
+/// before picking the next ready task.
+pub fn sleep_until(deadline: usize) {
+    if crate::timer::get_time() >= deadline {
+        return;
+    }
+    let task = take_current_task().expect("sleep requires a running task");
+    let mut inner = task.inner_exclusive_access();
+    inner.task_status = TaskStatus::Sleeping;
+    let context = &mut inner.task_cx as *mut TaskContext;
+    drop(inner);
+    manager::sleep_task(deadline, task);
+    // SAFETY: the sleep queue keeps the task and its saved context alive.
+    unsafe { schedule(context) };
 }
 
 /// pid of usertests app in make run TEST=1
 pub const IDLE_PID: usize = 1;
 
 /// Exit the current 'Running' task and run the next task in task list.
-#[cfg(not(feature = "disk-two-cases"))]
+#[cfg(not(any(feature = "disk-two-cases", feature = "disk-suite")))]
 pub fn exit_current_and_run_next(exit_code: i32) {
     // take from Processor
     let task = take_current_task().unwrap();
@@ -125,6 +171,12 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     unsafe { schedule(&mut _unused as *mut _) };
 }
 
+/// End the active suite process and return to its boot-stack runner.
+#[cfg(feature = "disk-suite")]
+pub fn exit_current_and_run_next(exit_code: i32) {
+    disk_suite::exit(crate::suite::Outcome::Exit(exit_code));
+}
+
 /// Exit the current disk test and dispatch the next audited fixture.
 #[cfg(feature = "disk-two-cases")]
 pub fn exit_current_and_run_next(exit_code: i32) {
@@ -143,9 +195,12 @@ pub fn add_initproc() {
 }
 
 /// Queue the static disk ELF as PID 1 without instantiating the teaching init.
-#[cfg(all(feature = "disk-firstcase", not(feature = "disk-two-cases")))]
+#[cfg(all(
+    feature = "disk-firstcase",
+    not(any(feature = "disk-two-cases", feature = "disk-suite"))
+))]
 pub(crate) fn add_firstcase(data: &[u8], argv0: &str) -> Result<(), &'static str> {
-    let task = TaskControlBlock::new_linux_static(data, argv0)?;
+    let task = TaskControlBlock::new_linux_elf(data, argv0, &[])?;
     if task.getpid() != IDLE_PID {
         return Err("disk first case must be PID 1");
     }

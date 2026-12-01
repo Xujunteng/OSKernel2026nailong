@@ -15,17 +15,20 @@
 //! to [`syscall()`].
 mod context;
 
-use crate::config::{TRAMPOLINE, TRAP_CONTEXT};
+use crate::config::TRAMPOLINE;
+#[cfg(not(feature = "disk-suite"))]
 use crate::syscall::syscall;
-use crate::task::{
-    current_trap_cx, current_user_token, exit_current_and_run_next, suspend_current_and_run_next,
-};
-use crate::timer::set_next_trigger;
+#[cfg(not(feature = "disk-suite"))]
+use crate::task::exit_current_and_run_next;
+#[cfg(not(feature = "disk-suite"))]
+use crate::task::suspend_current_and_run_next;
+use crate::task::wake_sleepers;
+use crate::task::{current_task, current_trap_cx};
 use core::arch::{asm, global_asm};
 use riscv::interrupt::{Exception, Interrupt, Trap};
 use riscv::register::{mtvec::TrapMode, scause, sie, stval, stvec};
 
-global_asm!(include_str!("trap.S"));
+global_asm!(include_str!("trap.S"), disk_fp = const cfg!(feature = "disk-suite") as usize);
 /// initialize CSR `stvec` as the entry of `__alltraps`
 pub fn init() {
     set_kernel_trap_entry();
@@ -56,6 +59,11 @@ pub fn enable_timer_interrupt() {
 /// handle an interrupt, exception, or system call from user space
 pub fn trap_handler() -> ! {
     set_kernel_trap_entry();
+    #[cfg(feature = "disk-suite")]
+    crate::task::current_task()
+        .expect("trap from a running disk task")
+        .inner_exclusive_access()
+        .charge_user_until(crate::timer::get_time() as u64);
     let scause = scause::read();
     let stval = stval::read();
     let trap: Trap<Interrupt, Exception> = match scause.cause().try_into() {
@@ -71,12 +79,40 @@ pub fn trap_handler() -> ! {
             // jump to next instruction anyway
             let mut cx = current_trap_cx();
             cx.sepc += 4;
+            let id = cx.x[17];
             // get system call return value
-            let result = syscall(cx.x[17], [cx.x[10], cx.x[11], cx.x[12]]);
+            #[cfg(not(feature = "disk-suite"))]
+            let result = syscall(id, [cx.x[10], cx.x[11], cx.x[12]]);
+            #[cfg(feature = "disk-suite")]
+            let result = crate::syscall::linux_syscall(
+                id,
+                [cx.x[10], cx.x[11], cx.x[12], cx.x[13], cx.x[14], cx.x[15]],
+            );
             // cx is changed during sys_exec, so we have to call it again
             cx = current_trap_cx();
-            cx.x[10] = result as usize;
+            #[cfg(feature = "disk-suite")]
+            if result == crate::task::disk_suite::signals::ERESTARTSYS {
+                if crate::task::disk_suite::signals::restart_syscall() {
+                    // musl recognizes the ecall PC in a cancellation point.
+                    cx.sepc -= 4;
+                } else {
+                    cx.x[10] = (-4isize) as usize;
+                }
+            } else {
+                cx.x[10] = result as usize;
+            }
+            #[cfg(not(feature = "disk-suite"))]
+            {
+                cx.x[10] = result as usize;
+                #[cfg(feature = "timer-platform")]
+                if id == crate::syscall::SYSCALL_FORK {
+                    crate::timer::after_fork(result);
+                }
+            }
         }
+        #[cfg(feature = "disk-suite")]
+        Trap::Exception(Exception::StorePageFault)
+            if crate::mm::handle_private_store(crate::task::current_user_token(), stval) => {}
         Trap::Exception(Exception::StoreFault)
         | Trap::Exception(Exception::StorePageFault)
         | Trap::Exception(Exception::InstructionFault)
@@ -90,15 +126,29 @@ pub fn trap_handler() -> ! {
                 current_trap_cx().sepc,
             );
             // page fault exit code
+            #[cfg(feature = "disk-suite")]
+            crate::task::disk_suite::exit(crate::suite::Outcome::Fault);
+            #[cfg(not(feature = "disk-suite"))]
             exit_current_and_run_next(-2);
         }
         Trap::Exception(Exception::IllegalInstruction) => {
             println!("[kernel] IllegalInstruction in application, kernel killed it.");
             // illegal instruction exit code
+            #[cfg(feature = "disk-suite")]
+            crate::task::disk_suite::exit(crate::suite::Outcome::Fault);
+            #[cfg(not(feature = "disk-suite"))]
             exit_current_and_run_next(-3);
         }
         Trap::Interrupt(Interrupt::SupervisorTimer) => {
-            set_next_trigger();
+            // Expired sleepers go ahead of the preempted task.
+            wake_sleepers();
+            #[cfg(feature = "disk-suite")]
+            if crate::task::disk_suite::expired() {
+                crate::task::disk_suite::exit(crate::suite::Outcome::Timeout);
+            }
+            #[cfg(feature = "disk-suite")]
+            crate::task::preempt_current();
+            #[cfg(not(feature = "disk-suite"))]
             suspend_current_and_run_next();
         }
         _ => {
@@ -117,9 +167,27 @@ pub fn trap_handler() -> ! {
 /// set the reg a0 = trap_cx_ptr, reg a1 = phy addr of usr page table,
 /// finally, jump to new addr of __restore asm function
 pub fn trap_return() -> ! {
+    #[cfg(all(feature = "timer-platform", not(feature = "disk-suite")))]
+    {
+        crate::timer::verify_sleep_once();
+        crate::timer::on_return();
+    }
+
+    #[cfg(feature = "disk-suite")]
+    {
+        crate::task::preempt_for_ready_rt();
+        crate::task::disk_suite::signals::deliver_current();
+    }
     set_user_trap_entry();
-    let trap_cx_ptr = TRAP_CONTEXT;
-    let user_satp = current_user_token();
+    let (trap_cx_ptr, user_satp) = {
+        let task = current_task().expect("return to a user task");
+        let inner = task.inner_exclusive_access();
+        #[cfg(feature = "disk-suite")]
+        let mut inner = inner;
+        #[cfg(feature = "disk-suite")]
+        inner.charge_kernel_until(crate::timer::get_time() as u64);
+        (inner.memory_set.trap_address(), inner.get_user_token())
+    };
     unsafe extern "C" {
         unsafe fn __alltraps();
         unsafe fn __restore();

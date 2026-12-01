@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Verify LoongArch process, pselect, scheduling and VM behavior in live disk processes."""
+import argparse
+from pathlib import Path
+
+from source_identity import source_identity
+from static_disk_probe import ROOT, build_probe, digest, root_image, run_probe
+from test_inventory import json_write
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    out = parser.parse_args().output.resolve()
+    disk = out / "root"
+    disk.mkdir(parents=True, exist_ok=False)
+    elf = disk / "process-probe"
+    build_probe("la", "b_la_process_probe.rs", elf)
+    image = root_image(out, disk)
+    media = {"path": str(image), "sha256": digest(image)}
+    result = run_probe("la", elf, media, out / "boot")
+    result.update(source=source_identity(ROOT), image=media)
+    raw = result["case"].get("raw_output")
+    lines = Path(raw).read_bytes().splitlines() if raw else []
+    markers = (
+        b"LA fork TIDs and image, anonymous and file page protections verified",
+        b"LA pselect readiness, signal mask, scheduling and sessions verified",
+    )
+    result["passed"] = bool(result["passed"] and all(marker in lines for marker in markers))
+    json_write(out / "result.json", result)
+    print("LA process and page protections:", "PASS" if result["passed"] else "FAIL")
+    return not result["passed"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

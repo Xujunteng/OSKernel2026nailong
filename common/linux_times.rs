@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Linux times(2) for the RISC-V and LoongArch 64-bit userspace ABIs.
+
+/// Keep hardware ticks until copyout so many short dispatches, or short-lived
+/// children, can contribute an entire userspace tick between them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuTimes {
+    /// Time spent executing user code in this task.
+    pub user: u64,
+    /// Time spent in the kernel on behalf of this task.
+    pub system: u64,
+    children_user: u64,
+    children_system: u64,
+}
+
+impl CpuTimes {
+    /// Both a new process and a newly forked child start with zero CPU time.
+    pub const ZERO: Self = Self {
+        user: 0,
+        system: 0,
+        children_user: 0,
+        children_system: 0,
+    };
+
+    pub fn add_user(&mut self, delta: u64) {
+        self.user = self.user.saturating_add(delta);
+    }
+
+    pub fn add_system(&mut self, delta: u64) {
+        self.system = self.system.saturating_add(delta);
+    }
+
+    /// Call once, when wait consumes the zombie. Include only descendants
+    /// that the child itself had already collected.
+    pub fn reap(&mut self, child: Self) {
+        self.children_user = self
+            .children_user
+            .saturating_add(child.user)
+            .saturating_add(child.children_user);
+        self.children_system = self
+            .children_system
+            .saturating_add(child.system)
+            .saturating_add(child.children_system);
+    }
+}
+
+/// Convert from a validated hardware frequency to the Linux USER_HZ of 100.
+pub fn clock_ticks(raw: u64, frequency: u64) -> u64 {
+    let ticks = u128::from(raw) * 100 / u128::from(frequency);
+    ticks.min(u128::from(u64::MAX)) as u64
+}
+
+/// A null tms pointer only requests elapsed monotonic ticks. A non-null
+/// pointer receives four little-endian clock_t values via checked copyout.
+pub fn times(
+    ptr: usize,
+    usage: CpuTimes,
+    now: u64,
+    frequency: u64,
+    copyout: impl FnOnce(usize, &[u8]) -> Result<(), isize>,
+) -> isize {
+    if frequency == 0 {
+        return -5; // EIO: no usable timebase
+    }
+    if ptr != 0 {
+        let mut buf = [0; 32];
+        let fields = [
+            usage.user,
+            usage.system,
+            usage.children_user,
+            usage.children_system,
+        ];
+        for (out, ticks) in buf.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
+            out.copy_from_slice(&clock_ticks(ticks, frequency).to_le_bytes());
+        }
+        if let Err(errno) = copyout(ptr, &buf) {
+            return errno;
+        }
+    }
+    clock_ticks(now, frequency) as isize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_own_and_reaped_descendants_in_user_ticks() {
+        let mut parent = CpuTimes::ZERO;
+        parent.add_user(42);
+        parent.add_system(31);
+        let mut child = CpuTimes::ZERO;
+        child.add_user(5);
+        child.add_system(19);
+        let mut grandchild = CpuTimes::ZERO;
+        grandchild.add_user(6);
+        grandchild.add_system(8);
+        child.reap(grandchild);
+        parent.reap(child);
+        let mut buf = [0; 32];
+        assert_eq!(
+            times(16, parent, 991, 1_000, |ptr, bytes| {
+                assert_eq!(ptr, 16);
+                buf.copy_from_slice(bytes);
+                Ok(())
+            }),
+            99
+        );
+        assert_eq!(
+            core::array::from_fn(|i| u64::from_le_bytes(buf[8 * i..8 * i + 8].try_into().unwrap())),
+            [4, 3, 1, 2]
+        );
+    }
+
+    #[test]
+    fn elapsed_only_and_invalid_copyout() {
+        assert_eq!(
+            times(0, CpuTimes::ZERO, 800, 400, |_, _| unreachable!()),
+            200
+        );
+        assert_eq!(times(1, CpuTimes::ZERO, 800, 400, |_, _| Err(-14)), -14);
+        assert_eq!(times(0, CpuTimes::ZERO, 0, 0, |_, _| unreachable!()), -5);
+    }
+}

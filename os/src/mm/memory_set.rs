@@ -2,6 +2,8 @@
 //! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //! Implementation of [`MapArea`] and [`MemorySet`].
 
+#[cfg(feature = "disk-firstcase")]
+use super::linux_elf::RV_DISK_STACK_SIZE;
 use super::{FrameTracker, frame_alloc};
 use super::{PTEFlags, PageTable, PageTableEntry};
 use super::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
@@ -14,6 +16,8 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use lazy_static::*;
 use riscv::register::satp;
+#[cfg(feature = "disk-suite")]
+use {super::linux_vm_pages::GuestVm, alloc::boxed::Box};
 
 unsafe extern "C" {
     safe fn stext();
@@ -37,14 +41,157 @@ lazy_static! {
 pub struct MemorySet {
     page_table: PageTable,
     areas: Vec<MapArea>,
+    #[cfg(feature = "disk-suite")]
+    guest_vm: Option<Box<GuestVm>>,
+}
+
+/// A schedulable task's reference to its address space. A Linux thread shares
+/// the page tables and owns one supervisor-only trap page within them.
+pub struct TaskAddressSpace {
+    memory: Option<Arc<UPSafeCell<MemorySet>>>,
+    #[cfg(feature = "disk-suite")]
+    trap_address: usize,
+}
+
+impl TaskAddressSpace {
+    pub(crate) fn new(memory: MemorySet) -> Self {
+        Self {
+            // SAFETY: one hart is active and no borrow spans a context switch.
+            memory: Some(Arc::new(unsafe { UPSafeCell::new(memory) })),
+            #[cfg(feature = "disk-suite")]
+            trap_address: TRAP_CONTEXT,
+        }
+    }
+
+    fn live(&self) -> &Arc<UPSafeCell<MemorySet>> {
+        self.memory.as_ref().expect("task address space is live")
+    }
+
+    pub(crate) fn token(&self) -> usize {
+        self.live().exclusive_access().token()
+    }
+
+    pub(crate) fn fork(&self, child_pid: usize) -> Result<Self, isize> {
+        Ok(Self::new(MemorySet::from_existed_user(
+            &self.live().exclusive_access(),
+            child_pid,
+        )?))
+    }
+
+    pub(crate) fn trap_address(&self) -> usize {
+        #[cfg(feature = "disk-suite")]
+        {
+            self.trap_address
+        }
+        #[cfg(not(feature = "disk-suite"))]
+        {
+            TRAP_CONTEXT
+        }
+    }
+
+    pub(crate) fn trap_ppn(&self) -> PhysPageNum {
+        self.live()
+            .exclusive_access()
+            .translate(VirtAddr::from(self.trap_address()).floor())
+            .expect("mapped trap context")
+            .ppn()
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn can_clone_eagerly(&self) -> bool {
+        self.live().exclusive_access().can_clone_eagerly()
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn share_for_thread(&self, tid: usize) -> Result<Self, isize> {
+        // One trap frame and one kernel stack, plus up to two intermediate
+        // Sv39 tables for the trap page and four for a stack crossing a boundary.
+        if super::frame_allocator::free_frames()
+            < 1 + crate::config::KERNEL_STACK_SIZE / PAGE_SIZE + 6
+        {
+            return Err(-12);
+        }
+        let trap_address = tid
+            .checked_mul(PAGE_SIZE)
+            .and_then(|offset| TRAP_CONTEXT.checked_sub(offset))
+            .ok_or(-12isize)?;
+        let mut memory = self.live().exclusive_access();
+        memory.insert_framed_area(
+            trap_address.into(),
+            (trap_address + PAGE_SIZE).into(),
+            MapPermission::R | MapPermission::W,
+        );
+        Ok(Self {
+            memory: Some(Arc::clone(self.live())),
+            trap_address,
+        })
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn linux_vm_syscall(&self, id: usize, args: [usize; 6]) -> isize {
+        self.live().exclusive_access().linux_vm_syscall(id, args)
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn futex_key(
+        &self,
+        address: usize,
+        private: bool,
+    ) -> Result<super::FutexKey, isize> {
+        let memory = self.live().exclusive_access();
+        super::FutexKey::for_word(memory.guest_vm.as_deref(), memory.token(), address, private)
+    }
+
+    pub(crate) fn recycle_data_pages(&mut self) {
+        if let Some(memory) = self.memory.take() {
+            #[cfg(feature = "disk-suite")]
+            if self.trap_address != TRAP_CONTEXT {
+                memory
+                    .exclusive_access()
+                    .remove_area_with_start_vpn(VirtAddr::from(self.trap_address).floor());
+            }
+            if Arc::strong_count(&memory) == 1 {
+                memory.exclusive_access().recycle_data_pages();
+            }
+        }
+    }
+}
+
+impl Drop for TaskAddressSpace {
+    fn drop(&mut self) {
+        self.recycle_data_pages();
+    }
+}
+
+#[cfg(feature = "disk-suite")]
+impl Drop for MemorySet {
+    fn drop(&mut self) {
+        if let Some(vm) = self.guest_vm.take() {
+            vm.release(&mut self.page_table);
+        }
+    }
 }
 
 impl MemorySet {
+    /// The single-hart suite forks eagerly with interrupts masked. A child needs
+    /// the parent's data and page tables plus a fresh kernel stack. Three extra
+    /// frames cover new intermediate Sv39 tables for the small contiguous stack.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn can_clone_eagerly(&self) -> bool {
+        let data: usize = self.areas.iter().map(|area| area.data_frames.len()).sum();
+        let private_pages = self.guest_vm.as_deref().map_or(0, GuestVm::private_pages);
+        let stack = crate::config::KERNEL_STACK_SIZE / PAGE_SIZE;
+        data + private_pages + self.page_table.table_frames() + stack + 3
+            <= super::frame_allocator::free_frames()
+    }
+
     ///Create an empty `MemorySet`
     pub fn new_bare() -> Self {
         Self {
             page_table: PageTable::new(),
             areas: Vec::new(),
+            #[cfg(feature = "disk-suite")]
+            guest_vm: None,
         }
     }
     ///Get pagetable `root_ppn`
@@ -248,14 +395,41 @@ impl MemorySet {
             elf.header.pt2.entry_point() as usize,
         )
     }
-    /// Load the bounded ET_EXEC or verified self-contained PIE disk case.
-    /// Construct argc/argv, empty envp and auxv without a dynamic interpreter.
+    /// Start a case from the suite manifest. Standalone disk programs keep
+    /// their original initial stack; interpreted programs use the exec loader.
     #[cfg(feature = "disk-firstcase")]
-    pub(crate) fn from_linux_elf(
+    pub(crate) fn from_linux_elf<#[cfg(feature = "disk-suite")] 'a>(
         data: &[u8],
         argv0: &str,
+        args: &[&str],
+        #[cfg(feature = "disk-suite")] read_interpreter: impl FnOnce(&str) -> Result<&'a [u8], isize>,
     ) -> Result<(Self, usize, usize), &'static str> {
-        let image = super::linux_elf::parse(data)?;
+        let image = match super::linux_elf::parse(data) {
+            Ok(image) => image,
+            #[cfg(feature = "disk-suite")]
+            Err(_) => {
+                let argv: Vec<_> = core::iter::once(argv0.as_bytes())
+                    .chain(args.iter().map(|s| s.as_bytes()))
+                    .collect();
+                return Self::from_linux_exec(
+                    data,
+                    argv0,
+                    &argv,
+                    &[],
+                    RV_DISK_STACK_SIZE,
+                    read_interpreter,
+                )
+                .map_err(|err| match err {
+                    -2 => "initial ELF interpreter not found",
+                    -7 => "initial ELF arguments exceed stack",
+                    -12 => "initial ELF needs more memory",
+                    -80 => "invalid initial ELF interpreter",
+                    _ => "could not load initial ELF",
+                });
+            }
+            #[cfg(not(feature = "disk-suite"))]
+            Err(error) => return Err(error),
+        };
         println!(
             "[firstcase] ELF mode={} load_bias=0",
             if image.self_contained_pie {
@@ -264,38 +438,110 @@ impl MemorySet {
                 "static-exec"
             }
         );
-        let initial_stack = image.initial_stack(argv0, USER_STACK_SIZE, PAGE_SIZE)?;
+        let initial_stack = image.initial_stack(argv0, args, RV_DISK_STACK_SIZE, PAGE_SIZE)?;
+        #[cfg(feature = "disk-suite")]
+        let initial_stack =
+            initial_stack.with_random(image.stack_bottom, crate::device_tree::exec_random())?;
+        let memory = Self::map_linux_image(data, &image, &initial_stack, RV_DISK_STACK_SIZE)?;
+        for (index, arg) in core::iter::once(argv0)
+            .chain(args.iter().copied())
+            .enumerate()
+        {
+            let address = initial_stack.words[index + 1];
+            memory.write_mapped(address, arg.as_bytes())?;
+            memory.write_mapped(address + arg.len(), &[0])?;
+        }
+        debug_assert_eq!(initial_stack.arg_address, initial_stack.words[1]);
+        Ok((memory, initial_stack.sp, image.entry))
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn from_linux_exec<'a>(
+        data: &[u8],
+        path: &str,
+        argv: &[&[u8]],
+        envp: &[&[u8]],
+        stack_limit: usize,
+        read_interpreter: impl FnOnce(&str) -> Result<&'a [u8], isize>,
+    ) -> Result<(Self, usize, usize), isize> {
+        let (mut image, interpreter) =
+            super::linux_elf::parse_program(data).map_err(|_| -8isize)?;
+        let loader = if let Some(name) = interpreter {
+            let bytes = read_interpreter(name)?;
+            let ld = super::linux_elf::parse_interpreter(bytes, &image).map_err(|_| -80isize)?; // ELIBBAD
+            image.stack_bottom = ld.stack_bottom;
+            image.interpreter_base = ld.interpreter_base;
+            Some((ld, bytes))
+        } else {
+            None
+        };
+        let stack = image
+            .initial_exec_stack(path, argv, envp, stack_limit, PAGE_SIZE)
+            .and_then(|stack| {
+                stack.with_random(image.stack_bottom, crate::device_tree::exec_random())
+            })
+            .map_err(|_| -7isize)?;
+        // The suite runs on a single hart. Preflight space for coexisting old
+        // and new images before the infallible Sv39 frame allocation path.
+        // Each segment can cross an L1 or L2 table boundary at either end.
+        let frames: usize = core::iter::once(&image)
+            .chain(loader.iter().map(|(ld, _)| ld))
+            .flat_map(|elf| elf.segments[..elf.count].iter())
+            .map(|segment| {
+                let pages = (segment.vaddr % PAGE_SIZE + segment.memsz).div_ceil(PAGE_SIZE);
+                pages + pages.div_ceil(512) + pages.div_ceil(512 * 512) + 2
+            })
+            .sum();
+        // Root, trap context, stack data and intermediate tables.
+        // Size the initial data in bytes, then map just the pages covering it
+        // and the rest of the permitted stack. The guard page stays unmapped.
+        let stack_pages = stack_limit.div_ceil(PAGE_SIZE);
+        if frames + stack_pages + 13 > super::frame_allocator::free_frames() {
+            return Err(-12);
+        }
+        let mut memory = Self::map_linux_image(data, &image, &stack, stack_pages * PAGE_SIZE)
+            .map_err(|_| -8isize)?;
+        stack
+            .write_exec_strings(path, argv, envp, |addr, bytes| {
+                memory.write_mapped(addr, bytes)
+            })
+            .map_err(|_| -8isize)?;
+        let entry = if let Some((ld, bytes)) = loader {
+            memory
+                .map_linux_segments(bytes, &ld)
+                .map_err(|_| -80isize)?;
+            ld.entry
+        } else {
+            image.entry
+        };
+        Ok((memory, stack.sp, entry))
+    }
+
+    #[cfg(feature = "disk-firstcase")]
+    fn map_linux_image(
+        data: &[u8],
+        image: &super::linux_elf::Image,
+        initial_stack: &super::linux_elf::InitialStack,
+        stack_size: usize,
+    ) -> Result<Self, &'static str> {
         let mut memory = Self::new_bare();
         memory.map_trampoline();
-        for segment in &image.segments[..image.count] {
-            let mut permission = MapPermission::U;
-            if segment.flags & 4 != 0 {
-                permission |= MapPermission::R;
-            }
-            if segment.flags & 2 != 0 {
-                permission |= MapPermission::W;
-            }
-            if segment.flags & 1 != 0 {
-                permission |= MapPermission::X;
-            }
-            memory.push(
-                MapArea::new(
-                    segment.vaddr.into(),
-                    (segment.vaddr + segment.memsz).into(),
-                    MapType::Framed,
-                    permission,
-                ),
-                None,
+        memory.map_linux_segments(data, image)?;
+        let top = image.stack_bottom + stack_size;
+        #[cfg(feature = "disk-suite")]
+        {
+            memory.guest_vm = Some(Box::new(GuestVm::above_stack(top)?));
+            // A separate user RX page for handlers without a libc restorer.
+            // Normal fork copies this framed area. The VM arena ends below it.
+            let address = super::SIGNAL_RETURN_ADDR;
+            memory.insert_framed_area(
+                address.into(),
+                (address + PAGE_SIZE).into(),
+                MapPermission::U | MapPermission::R | MapPermission::X,
             );
-            // A PT_LOAD may start in the middle of a page; the original teaching
-            // copy_data starts at the page boundary and must not be used here.
-            memory.write_mapped(
-                segment.vaddr,
-                &data[segment.offset..segment.offset + segment.filesz],
-            )?;
-            // FrameTracker zeroes every allocated page, including the BSS tail.
+            // addi a7, zero, __NR_rt_sigreturn (139); ecall
+            memory.write_mapped(address, &[0x93, 0x08, 0xb0, 0x08, 0x73, 0, 0, 0])?;
         }
-        let top = image.stack_bottom + USER_STACK_SIZE;
         memory.push(
             MapArea::new(
                 image.stack_bottom.into(),
@@ -314,17 +560,50 @@ impl MemorySet {
             ),
             None,
         );
-        let arg_address = initial_stack.arg_address;
-        memory.write_mapped(arg_address, argv0.as_bytes())?;
-        memory.write_mapped(arg_address + argv0.len(), &[0])?;
         for (index, value) in initial_stack.words[..initial_stack.count]
             .iter()
             .enumerate()
         {
             memory.write_mapped(initial_stack.sp + index * 8, &value.to_le_bytes())?;
         }
-        let sp = initial_stack.sp;
-        Ok((memory, sp, image.entry))
+        Ok(memory)
+    }
+
+    #[cfg(feature = "disk-firstcase")]
+    fn map_linux_segments(
+        &mut self,
+        data: &[u8],
+        image: &super::linux_elf::Image,
+    ) -> Result<(), &'static str> {
+        for segment in &image.segments[..image.count] {
+            let mut permission = MapPermission::U;
+            if segment.flags & 4 != 0 {
+                permission |= MapPermission::R;
+            }
+            if segment.flags & 2 != 0 {
+                permission |= MapPermission::W;
+            }
+            if segment.flags & 1 != 0 {
+                permission |= MapPermission::X;
+            }
+            self.push(
+                MapArea::new(
+                    segment.vaddr.into(),
+                    (segment.vaddr + segment.memsz).into(),
+                    MapType::Framed,
+                    permission,
+                ),
+                None,
+            );
+            // A PT_LOAD may start in the middle of a page; the original teaching
+            // copy_data starts at the page boundary and must not be used here.
+            self.write_mapped(
+                segment.vaddr,
+                &data[segment.offset..segment.offset + segment.filesz],
+            )?;
+            // FrameTracker zeroes every allocated page, including the BSS tail.
+        }
+        Ok(())
     }
 
     #[cfg(feature = "disk-firstcase")]
@@ -348,24 +627,38 @@ impl MemorySet {
     }
 
     ///Clone a same `MemorySet`
-    pub fn from_existed_user(user_space: &Self) -> Self {
+    pub fn from_existed_user(user_space: &Self, _child_pid: usize) -> Result<Self, isize> {
         let mut memory_set = Self::new_bare();
         // map trampoline
         memory_set.map_trampoline();
         // copy data sections/trap_context/user_stack
         for area in user_space.areas.iter() {
+            // A process fork copies the caller's registers into its fixed trap
+            // page. No sibling thread or its private trap page survives the fork.
+            #[cfg(feature = "disk-suite")]
+            if !area.map_perm.contains(MapPermission::U)
+                && area.vpn_range.get_start() != VirtAddr::from(TRAP_CONTEXT).floor()
+            {
+                continue;
+            }
             let new_area = MapArea::from_another(area);
             memory_set.push(new_area, None);
             // copy data from another space
             for vpn in area.vpn_range {
-                let src_ppn = user_space.translate(vpn).unwrap().ppn();
-                let dst_ppn = memory_set.translate(vpn).unwrap().ppn();
-                dst_ppn
-                    .get_bytes_array()
-                    .copy_from_slice(src_ppn.get_bytes_array());
+                memory_set
+                    .page_table
+                    .copy_framed_page(&user_space.page_table, vpn);
             }
         }
-        memory_set
+        #[cfg(feature = "disk-suite")]
+        if let Some(vm) = user_space.guest_vm.as_deref() {
+            memory_set.guest_vm = Some(Box::new(vm.fork(
+                &user_space.page_table,
+                &mut memory_set.page_table,
+                _child_pid,
+            )?));
+        }
+        Ok(memory_set)
     }
     ///Refresh TLB with `sfence.vma`
     pub fn activate(&self) {
@@ -383,6 +676,18 @@ impl MemorySet {
     pub fn recycle_data_pages(&mut self) {
         //*self = Self::new_bare();
         self.areas.clear();
+        #[cfg(feature = "disk-suite")]
+        if let Some(vm) = self.guest_vm.take() {
+            vm.release(&mut self.page_table);
+        }
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn linux_vm_syscall(&mut self, id: usize, args: [usize; 6]) -> isize {
+        match self.guest_vm.as_deref_mut() {
+            Some(vm) => vm.syscall(&mut self.page_table, id, args),
+            None => -38,
+        }
     }
 }
 /// map area structure, controls a contiguous piece of virtual memory

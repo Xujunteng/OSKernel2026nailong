@@ -5,6 +5,8 @@ macro_rules! println {
 }
 #[path = "../os/src/disk/ext4.rs"]
 mod ext4;
+#[path = "../os/src/disk/sector_cache.rs"]
+mod sector_cache;
 use ext4::{Error, Ext4, ReadAt};
 
 struct Image(Vec<u8>);
@@ -125,4 +127,1712 @@ fn rejects_bad_directory_and_extent_bounds() {
             Err(Error::CorruptMetadata)
         );
     }
+}
+
+#[test]
+fn range_reads_across_a_block_and_reports_eof() {
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let file = fs.resolve(ext4::ROOT, "file", true).unwrap();
+    assert!(file.is_file());
+    assert_eq!(file.size, 5000);
+    let mut out = [0; 32];
+    assert_eq!(fs.read_file_at(file.inode, 4090, &mut out), Ok(32));
+    for (i, byte) in out.iter().enumerate() {
+        assert_eq!(*byte, ((4090 + i) % 251) as u8);
+    }
+    assert_eq!(fs.read_file_at(file.inode, 4999, &mut out), Ok(1));
+    assert_eq!(fs.read_file_at(file.inode, u64::MAX, &mut out), Ok(0));
+}
+
+#[test]
+fn external_extent_node_and_sparse_file() {
+    let mut image = sample();
+    let root = &mut image.0[8192 + 2 * 256 + 0x28..][..60];
+    put16(root, 6, 1);
+    put32(root, 16, 6);
+    put32(root, 20, 0);
+    let leaf = &mut image.0[6 * 4096..][..4096];
+    put16(leaf, 0, 0xf30a);
+    put16(leaf, 2, 1);
+    put16(leaf, 4, 340);
+    put32(leaf, 12, 1);
+    put16(leaf, 16, 1);
+    put32(leaf, 20, 5);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut out = [0xff; 32];
+    assert_eq!(fs.read_file_at(3, 4090, &mut out), Ok(32));
+    assert_eq!(&out[..6], &[0; 6]);
+    assert_eq!(out[6], (4096 % 251) as u8);
+}
+
+fn sample_with_disk_link() -> Image {
+    let mut image = sample();
+    let dir = &mut image.0[3 * 4096..][..4096];
+    put16(dir, 4, 12);
+    put32(dir, 12, 4);
+    put16(dir, 16, 4084);
+    dir[18..24].copy_from_slice(b"\x04\x07link");
+    let link = &mut image.0[8192 + 3 * 256..][..256];
+    put16(link, 0, 0xa1ff);
+    put32(link, 4, 4);
+    link[0x28..0x2c].copy_from_slice(b"file");
+    image
+}
+
+#[test]
+fn directory_cursor_and_fast_symlink() {
+    let mut image = sample_with_disk_link();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    assert!(fs.resolve(2, "link", false).unwrap().is_symlink());
+    assert_eq!(fs.resolve(2, "link", true).unwrap().inode, 3);
+    assert_eq!(fs.resolve(2, "link/", true), Err(Error::NotDirectory));
+    let mut names = vec![];
+    let cursor = fs
+        .read_directory(2, 0, |entry| {
+            if entry.name == b"link" {
+                return false;
+            }
+            names.push((entry.name.to_vec(), entry.next, entry.kind, entry.inode));
+            true
+        })
+        .unwrap();
+    assert_eq!(names, vec![(b"file".to_vec(), 12, 1, 3)]);
+    assert_eq!(
+        fs.read_directory(2, cursor, |entry| {
+            assert_eq!(entry.name, b"link");
+            true
+        }),
+        Ok(4096)
+    );
+}
+
+#[path = "../os/src/disk/vfs.rs"]
+mod vfs;
+
+thread_local! {
+    static USER: std::cell::RefCell<[u8; 1024]> = const { std::cell::RefCell::new([0; 1024]) };
+    static REALTIME: std::cell::Cell<Option<(i64, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+struct HostUser;
+
+static mut FILE_PAGES: vfs::FilePages = vfs::FilePages::new();
+// SAFETY: this pool is transferred only to FILES. All tests serialize file
+// operations and direct accesses to pinned pages through this mutex.
+static FILES: std::sync::Mutex<vfs::FileState> =
+    std::sync::Mutex::new(vfs::FileState::new(unsafe {
+        &mut *core::ptr::addr_of_mut!(FILE_PAGES)
+    }));
+
+impl vfs::User for HostUser {
+    fn check(address: usize, len: usize, _write: bool) -> bool {
+        address.checked_add(len).is_some_and(|end| end <= 1024)
+    }
+
+    fn load(address: usize, out: &mut [u8]) -> Result<(), isize> {
+        if !Self::check(address, out.len(), false) {
+            return Err(-14);
+        }
+        USER.with_borrow(|user| out.copy_from_slice(&user[address..address + out.len()]));
+        Ok(())
+    }
+
+    fn store(address: usize, data: &[u8]) -> Result<(), isize> {
+        if !Self::check(address, data.len(), true) {
+            return Err(-14);
+        }
+        USER.with_borrow_mut(|user| user[address..address + data.len()].copy_from_slice(data));
+        Ok(())
+    }
+
+    fn path(address: usize, out: &mut [u8]) -> Result<&str, isize> {
+        let len = USER.with_borrow(|user| {
+            let rest = user.get(address..).ok_or(-14isize)?;
+            let len = rest.iter().position(|byte| *byte == 0).ok_or(-36isize)?;
+            out.get_mut(..len)
+                .ok_or(-36isize)?
+                .copy_from_slice(&rest[..len]);
+            Ok::<_, isize>(len)
+        })?;
+        core::str::from_utf8(&out[..len]).map_err(|_| -22)
+    }
+
+    fn console_write(_: &[u8]) {}
+
+    fn realtime() -> Option<(i64, u32)> {
+        REALTIME.get()
+    }
+}
+
+#[test]
+fn shared_file_pages_alias_syscalls_and_outlive_unlink_and_close() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"mapped\0").unwrap();
+    HostUser::store(16, b"abc").unwrap();
+    let open = [cwd, 0, 0o102, 0o600, 0, 0];
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open), 3);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 3, 0, 0, 0]),
+        3
+    );
+    let first = files.map_file_page(&mut fs, 3, 0, true).unwrap();
+    let alias = files.map_file_page(&mut fs, 3, 0, false).unwrap();
+    assert!(first.may_write && alias.may_write);
+    // Opening the same RAM inode O_RDONLY limits this mapping alone.
+    let ro = files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]);
+    assert!(ro >= 0);
+    let readonly = files.map_file_page(&mut fs, ro as usize, 0, false).unwrap();
+    assert_eq!(readonly.address(), first.address());
+    assert!(!readonly.may_write);
+    files.release_file_page(readonly);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [ro as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(first.address() % 4096, 0);
+    assert_eq!(first.address(), alias.address());
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]),
+        3
+    );
+    let page = first.address() as *mut u8;
+    // SAFETY: these independent pins keep this page live under the test mutex.
+    unsafe {
+        assert_eq!(page.add(1).read(), b'b');
+        assert_eq!(page.add(3).read(), 0);
+        page.add(1).write(b'Z');
+    }
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 67, [3, 24, 3, 0, 0, 0]),
+        3
+    );
+    USER.with_borrow(|user| assert_eq!(&user[24..27], b"aZc"));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 68, [3, 16, 1, 2, 0, 0]),
+        1
+    );
+    assert_eq!(unsafe { page.add(2).read() }, b'a');
+    // A write to mapping padding cannot silently extend the file or populate
+    // a gap subsequently created through ftruncate/pwrite.
+    unsafe { page.add(3).write(77) };
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 46, [3, 4, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(unsafe { page.add(3).read() }, 0);
+    unsafe { page.add(4).write(77) };
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 68, [3, 16, 1, 5, 0, 0]),
+        1
+    );
+    assert_eq!(unsafe { page.add(4).read() }, 0);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 46, [3, 0, 0, 0, 0, 0]),
+        -16
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 35, [cwd, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open), 3);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 3, 0, 0, 0]),
+        3
+    );
+    let new_file = files.map_file_page(&mut fs, 3, 0, true).unwrap();
+    assert_ne!(new_file.address(), first.address());
+    files.retain_file_page(first);
+    files.release_file_page(first);
+    files.release_file_page(alias);
+    assert_eq!(unsafe { page.add(1).read() }, b'Z');
+    files.release_file_page(first);
+    files.release_file_page(new_file);
+}
+
+#[test]
+fn mapped_disk_pages_check_access_keep_offsets_and_zero_pad_eof() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    HostUser::store(0, b"file\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [-100isize as usize, 0, 0, 0, 0, 0]),
+        3
+    );
+    assert_eq!(files.map_file_page(&mut fs, 3, 0, true).unwrap_err(), -13);
+    assert_eq!(files.map_file_page(&mut fs, 42, 0, false).unwrap_err(), -9);
+    assert_eq!(files.map_file_page(&mut fs, 1, 0, false).unwrap_err(), -19);
+    assert_eq!(files.map_file_page(&mut fs, 3, 8, false).unwrap_err(), -22);
+    assert_eq!(
+        files.map_file_page(&mut fs, 3, 8192, false).unwrap_err(),
+        -6
+    );
+    let tail = files.map_file_page(&mut fs, 3, 4096, false).unwrap();
+    let second = files.map_file_page(&mut fs, 3, 4096, false).unwrap();
+    assert!(!tail.may_write);
+    assert_eq!(tail.address(), second.address());
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]),
+        0
+    );
+    files.release_file_page(second);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    // SAFETY: this read-only pointer remains pinned even though fd 3 is closed.
+    unsafe {
+        let p = tail.address() as *const u8;
+        assert_eq!(p.read(), (4096 % 251) as u8);
+        assert_eq!(p.add(903).read(), (4999 % 251) as u8);
+        assert_eq!(p.add(904).read(), 0);
+        assert_eq!(p.add(4095).read(), 0);
+    }
+    files.release_file_page(tail);
+}
+
+#[test]
+fn fork_inherits_offsets_but_keeps_separate_fd_tables() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, 2);
+    files.select_process(2).unwrap();
+    HostUser::store(0, b"file\0").unwrap();
+    let cwd = -100isize as usize;
+    let fd = files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]);
+    assert_eq!(fd, 3);
+    files.fork_process(2, 3).unwrap();
+    files.select_process(3).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 63, [3, 64, 1, 0, 0, 0]),
+        1
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    files.exit_process(3);
+    files.select_process(2).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]),
+        1
+    );
+    assert!(files.select_process(3).is_err());
+    files.exit_process(2);
+}
+
+#[test]
+fn exec_reads_complete_images_from_cwd_and_preserves_state_on_failure() {
+    use vfs::User;
+    let mut image = sample();
+    // Mark inode 3 executable on this otherwise read-only test disk.
+    put16(&mut image.0, 8192 + 2 * 256, 0o100755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, 2);
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"dir\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 49, [0; 6]), 0);
+    HostUser::store(0, b"program\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o2000102, 0o755, 0, 0]),
+        3
+    );
+    HostUser::store(16, b"test payload").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 12, 0, 0, 0]),
+        12
+    );
+    let mut out = [0xa5; 12];
+    assert_eq!(
+        files.read_exec(&mut fs, "program", &mut out[..11]),
+        Err(-27)
+    );
+    assert_eq!(files.read_exec(&mut fs, "missing", &mut out), Err(-2));
+    assert_eq!(files.read_exec(&mut fs, ".", &mut out), Err(-13));
+    assert_eq!(
+        files.read_exec(&mut fs, &"a".repeat(4097), &mut out),
+        Err(-36)
+    );
+    assert_eq!(out, [0xa5; 12]);
+    assert_eq!(files.read_exec(&mut fs, "program", &mut out), Ok(12));
+    assert_eq!(&out, b"test payload");
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]),
+        12
+    );
+    HostUser::store(0, b"data\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]),
+        4
+    );
+    assert_eq!(files.read_exec(&mut fs, "data", &mut out), Err(-13));
+    let mut disk_image = [0xa5; 5001];
+    assert_eq!(files.read_exec(&mut fs, "/file", &mut disk_image), Ok(5000));
+    assert!(
+        disk_image[..5000]
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == (i % 251) as u8)
+    );
+    assert_eq!(disk_image[5000], 0xa5);
+    // Losing an executable or rejecting its image must leave CLOEXEC intact.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [3, 1, 0, 0, 0, 0]),
+        1
+    );
+}
+
+#[test]
+fn successful_exec_closes_only_the_callers_flagged_descriptors() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, 2);
+    files.select_process(2).unwrap();
+    HostUser::store(0, b"file\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [-100isize as usize, 0, 0, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 24, [3, 9, 0o2000000, 0, 0, 0]),
+        9
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 7, 0, 0, 0, 0]),
+        7
+    );
+    files.fork_process(2, 3).unwrap();
+    files.select_process(3).unwrap();
+    files.close_on_exec();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [9, 1, 0, 0, 0, 0]),
+        -9
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]),
+        7
+    );
+    files.select_process(2).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [9, 1, 0, 0, 0, 0]),
+        1
+    );
+}
+
+#[test]
+fn dup_retains_shared_offset_and_uses_per_descriptor_cloexec() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    assert!(vfs::FileState::supports(&fs));
+    files.reset(&mut fs, 2);
+    HostUser::store(0, b"file\0").unwrap();
+    let mut call = |id, a, b, c| {
+        assert!(vfs::FileState::handles(id));
+        files.syscall::<HostUser, _>(&mut fs, id, [a, b, c, 0, 0, 0])
+    };
+    assert_eq!(call(56, -100isize as usize, 0, 0), 3);
+    assert_eq!(call(24, 3, 100, 0o2000000), 100);
+    assert_eq!(call(25, 3, 1, 0), 0);
+    assert_eq!(call(25, 100, 1, 0), 1);
+    assert_eq!(call(62, 3, 250, 0), 250);
+    assert_eq!(call(63, 100, 1023, 2), -14);
+    assert_eq!(call(63, 100, 24, 2), 2);
+    assert_eq!(call(57, 100, 0, 0), 0);
+    assert_eq!(call(63, 3, 26, 1), 1);
+    USER.with_borrow(|user| assert_eq!(&user[24..27], &[250, 0, 1]));
+}
+
+#[test]
+fn faccessat_checks_real_files_permissions_and_directory_fds() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"file\0").unwrap();
+    HostUser::store(16, b"/file\0").unwrap();
+    HostUser::store(32, b".\0").unwrap();
+    HostUser::store(48, b"missing\0").unwrap();
+    HostUser::store(64, b"executable\0").unwrap();
+    HostUser::store(80, b"/proc\0").unwrap();
+    let mut call = |id, a, b, c, d| files.syscall::<HostUser, _>(&mut fs, id, [a, b, c, d, 0, 0]);
+    assert!(vfs::FileState::handles(48));
+    let directory = call(56, cwd, 32, 0o200000, 0) as usize;
+    let regular = call(56, cwd, 0, 0, 0) as usize;
+    assert_eq!(call(48, directory, 0, 0, 0), 0); // F_OK, relative to an open directory.
+    assert_eq!(call(48, 999, 16, 4, 0), 0); // Absolute paths ignore dirfd.
+    assert_eq!(call(48, 999, 0, 0, 0), -9);
+    assert_eq!(call(48, regular, 0, 0, 0), -20);
+    assert_eq!(call(48, cwd, 48, 1, 0), -2);
+    assert_eq!(call(48, cwd, 1025, 1, 0), -14);
+    assert_eq!(call(48, cwd, 0, 8, 0), -22);
+    assert_eq!(call(48, cwd, 0, 1, 0), -13); // No execute bits on the disk file.
+    assert_eq!(call(48, cwd, 0, 2, 0), -30); // Lower file is read-only.
+    assert_eq!(call(48, cwd, 32, 3, 0), 0); // Root directory accepts overlay children.
+    assert_eq!(call(48, cwd, 80, 2, 0), -30);
+    assert!(call(56, cwd, 64, 0o102, 0o001) >= 0);
+    assert_eq!(call(48, directory, 64, 7, usize::MAX), 0); // Root, group/other execute bit.
+}
+
+#[test]
+fn temporary_file_writes_append_sparse_truncate_and_survive_unlink() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, 2);
+    HostUser::store(0, b"temp\0").unwrap();
+    HostUser::store(16, b"abcde").unwrap();
+    HostUser::store(32, b"file\0").unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 32, 2, 0, 0, 0]), -30); // Historical inode stays read-only.
+    assert_eq!(call(56, [cwd, 0, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(64, [3, 16, 3, 0, 0, 0]), 3);
+    assert_eq!(call(56, [cwd, 0, 0o2001, 0, 0, 0]), 4);
+    assert_eq!(call(64, [4, 19, 2, 0, 0, 0]), 2);
+    assert_eq!(call(68, [3, 16, 3, 4094, 0, 0]), 3);
+    assert_eq!(call(67, [3, 64, 6, 4091, 0, 0]), 6);
+    USER.with_borrow(|user| assert_eq!(&user[64..70], b"\0\0\0abc"));
+    assert_eq!(call(46, [3, 3, 0, 0, 0, 0]), 0);
+    assert_eq!(call(46, [3, 5, 0, 0, 0, 0]), 0);
+    assert_eq!(call(35, [cwd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(56, [cwd, 0, 0, 0, 0, 0]), -2);
+    assert_eq!(call(67, [3, 64, 5, 0, 0, 0]), 5);
+    USER.with_borrow(|user| assert_eq!(&user[64..69], b"abc\0\0"));
+    assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(57, [4, 0, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn directory_index_checks_all_blocks_before_serving_a_lookup() {
+    use vfs::User;
+    for corrupt in [false, true] {
+        let mut image = sample();
+        let root = &mut image.0[8192 + 256..][..256];
+        put32(root, 4, 8192);
+        put16(root, 0x38, 2);
+        put32(root, 0x3c, 8);
+        image.0.copy_within(3 * 4096..4 * 4096, 8 * 4096);
+        let second = &mut image.0[9 * 4096..][..4096];
+        put32(second, 0, 3);
+        put16(second, 4, if corrupt { 0 } else { 4096 });
+        second[6..12].copy_from_slice(b"\x04\x01more");
+        let mut fs = Ext4::open(&mut image).unwrap();
+        let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+        // Simulate a directory read failure after a successful workspace setup.
+        let mut initial = sample();
+        files.reset(&mut Ext4::open(&mut initial).unwrap(), ext4::ROOT);
+        HostUser::store(0, b"file\0").unwrap();
+        HostUser::store(8, b"more\0").unwrap();
+        let cwd = -100isize as usize;
+        let mut open = |ptr| files.syscall::<HostUser, _>(&mut fs, 56, [cwd, ptr, 0, 0, 0, 0]);
+        if corrupt {
+            assert_eq!(open(0), -5);
+            assert_eq!(open(8), -5);
+        } else {
+            assert_eq!(open(0), 3);
+            assert_eq!(open(8), 4);
+        }
+    }
+}
+
+#[test]
+fn utimensat_requires_realtime_and_preserves_omitted_fields() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, 2);
+    HostUser::store(16, b"stamped\0").unwrap();
+    HostUser::store(32, b"file\0").unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(88, [cwd, 16, 0, 0, 0, 0]), -2);
+    assert_eq!(call(88, [cwd, 32, 0, 0, 0, 0]), -30);
+    assert_eq!(call(56, [cwd, 16, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(88, [cwd, 16, 0, 0, 0, 0]), -38);
+    assert_eq!(call(88, [cwd, 16, 1000, 0, 0, 0]), -14);
+    REALTIME.set(Some((1234, 567)));
+    let times = [2000i64, 42, 0, (1 << 30) - 2];
+    for (index, time) in times.into_iter().enumerate() {
+        HostUser::store(64 + index * 8, &time.to_le_bytes()).unwrap();
+    }
+    assert_eq!(call(88, [3, 0, 64, 0, 0, 0]), 0);
+    assert_eq!(call(80, [3, 128, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| {
+        let fields: Vec<_> = user[200..248]
+            .chunks_exact(8)
+            .map(|bytes| i64::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(fields, [2000, 42, 0, 0, 1234, 567]);
+    });
+    HostUser::store(72, &1_000_000_000i64.to_le_bytes()).unwrap();
+    assert_eq!(call(88, [cwd, 16, 64, 0, 0, 0]), -22);
+    REALTIME.set(None);
+}
+
+#[test]
+fn positional_vectors_write_real_bytes_without_changing_shared_offset() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, 2);
+    HostUser::store(0, b"vectors\0").unwrap();
+    HostUser::store(32, b"abc").unwrap();
+    HostUser::store(48, b"defg").unwrap();
+    let put_vector = |at, address: usize, len: usize| {
+        HostUser::store(at, &address.to_le_bytes()).unwrap();
+        HostUser::store(at + 8, &len.to_le_bytes()).unwrap();
+    };
+    put_vector(64, 32, 3);
+    put_vector(80, 48, 4);
+    put_vector(96, 160, 2);
+    put_vector(112, 176, 12);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 0, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(23, [3, 0, 0, 0, 0, 0]), 4);
+    assert_eq!(call(62, [3, 27, 0, 0, 0, 0]), 27);
+    assert_eq!(call(70, [4, 64, 2, 4094, 0, 0]), 7);
+    assert_eq!(call(82, [4, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(83, [1, 0, 0, 0, 0, 0]), -22);
+    assert_eq!(call(69, [4, 96, 2, 4094, 0, 0]), 7);
+    assert_eq!(call(69, [4, 96, 2, 1 << 32, 0, 0]), 0);
+    assert_eq!(call(70, [4, 64, 2, usize::MAX, 0, 0]), -22);
+    assert_eq!(call(62, [3, 0, 1, 0, 0, 0]), 27);
+    USER.with_borrow(|user| {
+        assert_eq!(&user[160..162], b"ab");
+        assert_eq!(&user[176..181], b"cdefg");
+    });
+}
+
+#[test]
+fn rv_split_musl_install_follows_the_file_abi_and_preserves_existing_lib() {
+    use vfs::User;
+    const BUNDLED: &[u8] = b"bundled runtime fixture";
+    const HARD: &str = "/lib/ld-musl-riscv64.so.1";
+    fn directory_entry(block: &mut [u8], child: u32, kind: u8, name: &[u8]) {
+        put32(block, 0, child);
+        put16(block, 4, block.len() as u16);
+        block[6] = name.len() as u8;
+        block[7] = kind;
+        block[8..8 + name.len()].copy_from_slice(name);
+    }
+
+    for (flags, name, existing_lib, disk_link) in [
+        (0, "ld-musl-riscv64-sf.so.1", false, None),
+        (0, "ld-musl-riscv64-sf.so.1", false, Some("libc.so")),
+        (0, "ld-musl-riscv64-sf.so.1", false, Some("absent")),
+        (4, "ld-musl-riscv64.so.1", false, None),
+        (4, "ld-musl-riscv64.so.1", false, Some("libc.so")),
+        (0, "ld-musl-riscv64-sf.so.1", true, None),
+    ] {
+        let mut image = sample();
+        let data = &mut image.0;
+        // Lower image: /musl/lib/libc.so. Reuse the sample's directory and file inodes.
+        for (ino, block) in [(4, 8), (5, 9)] {
+            let start = 8192 + (ino - 1) * 256;
+            data.copy_within(8192 + 256..8192 + 512, start);
+            put32(data, start + 0x3c, block);
+        }
+        let root = &mut data[3 * 4096..4 * 4096];
+        directory_entry(root, 4, 2, b"musl");
+        if existing_lib {
+            put16(root, 4, 12);
+            directory_entry(&mut root[12..], 3, 1, b"lib");
+        }
+        directory_entry(&mut data[8 * 4096..9 * 4096], 5, 2, b"lib");
+        directory_entry(&mut data[9 * 4096..10 * 4096], 3, 1, b"libc.so");
+        if let Some(target) = disk_link {
+            let libdir = &mut data[9 * 4096..10 * 4096];
+            put16(libdir, 4, 16);
+            directory_entry(&mut libdir[16..], 6, 7, b"ld-musl-riscv64.so.1");
+            let link = &mut data[8192 + 5 * 256..][..256];
+            put16(link, 0, 0o120777);
+            put32(link, 4, target.len() as u32);
+            link[0x28..0x28 + target.len()].copy_from_slice(target.as_bytes());
+        }
+        put16(data, 8192 + 2 * 256, 0o100755);
+        let payload = &mut data[4 * 4096..4 * 4096 + 64];
+        payload[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        put16(payload, 16, 3);
+        put16(payload, 18, 243);
+        payload[48] = flags;
+        let original = image.0.clone();
+        let mut fs = Ext4::open(&mut image).unwrap();
+        let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        files.reset(&mut fs, 2); // The next iteration supplies a different lower image.
+        let scope = Some("loader-probe");
+        files
+            .start_rv_case(&mut fs, 2, scope, || None, Some(BUNDLED))
+            .unwrap();
+        let mut buffer = [0; 5000];
+        let loaded = files.read_exec(&mut fs, &format!("/lib/{name}"), &mut buffer);
+        if existing_lib {
+            assert_eq!(loaded, Err(-20)); // The existing regular /lib was preserved.
+        } else {
+            assert_eq!(loaded, Ok(5000));
+            assert_eq!(&buffer[..64], &original[4 * 4096..4 * 4096 + 64]);
+        }
+        if existing_lib {
+            assert_eq!(files.read_exec(&mut fs, HARD, &mut buffer), Err(-20));
+        } else if disk_link == Some("absent") {
+            assert_eq!(files.read_exec(&mut fs, HARD, &mut buffer), Err(-2));
+        } else if flags == 4 || disk_link.is_some() {
+            // The actual disk target wins even if it is a soft-float ELF.
+            // The ELF parser reports ELIBBAD for an incompatible interpreter.
+            assert_eq!(files.read_exec(&mut fs, HARD, &mut buffer), Ok(5000));
+            assert_eq!(&buffer[..64], &original[4 * 4096..4 * 4096 + 64]);
+        } else {
+            let read_runtime =
+                |files: &vfs::FileState, fs: &mut Ext4<'_, Image>, buf: &mut [u8]| {
+                    assert_eq!(files.read_exec(fs, HARD, buf), Ok(BUNDLED.len()));
+                };
+            read_runtime(&files, &mut fs, &mut buffer);
+            assert_eq!(&buffer[..BUNDLED.len()], BUNDLED);
+            HostUser::store(0, format!("{HARD}\0").as_bytes()).unwrap();
+            let cwd = -100isize as usize;
+            HostUser::store(64, b"/tmp/newname\0").unwrap();
+            let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+            assert_eq!(call(56, [cwd, 0, 2, 0, 0, 0]), -30); // open read-write
+            assert_eq!(call(35, [cwd, 0, 0, 0, 0, 0]), -30); // unlinkat
+            assert_eq!(call(276, [cwd, 0, cwd, 64, 0, 0]), -30); // renameat2
+            let fd = call(56, [cwd, 0, 0, 0, 0, 0]);
+            assert_eq!(fd, 3);
+            HostUser::store(64, b"/lib\0").unwrap();
+            assert_eq!(call(56, [cwd, 64, 0o200000, 0, 0, 0]), 4);
+            let n = call(61, [4, 128, 512, 0, 0, 0]);
+            assert!(n > 0);
+            USER.with_borrow(|mem| {
+                let mut at = 128;
+                let mut matches = 0;
+                while at < 128 + n as usize {
+                    let len = u16::from_le_bytes([mem[at + 16], mem[at + 17]]) as usize;
+                    let name = mem[at + 19..at + len].split(|c| *c == 0).next().unwrap();
+                    if name == b"ld-musl-riscv64.so.1" {
+                        assert_eq!(mem[at + 18], 8); // DT_REG
+                        matches += 1;
+                    }
+                    at += len;
+                }
+                assert_eq!(matches, 1);
+            });
+            let page = files.map_file_page(&mut fs, fd as usize, 0, false).unwrap();
+            // SAFETY: the pinned test page lives until release_file_page.
+            let bytes = unsafe { core::slice::from_raw_parts(page.address() as *const u8, 4096) };
+            assert_eq!(&bytes[..BUNDLED.len()], BUNDLED);
+            assert!(bytes[BUNDLED.len()..].iter().all(|b| *b == 0));
+            files.release_file_page(page);
+            // A shared workspace keeps the same runtime. Reset releases it;
+            // another fresh boot with the runtime supplied restores its path.
+            files
+                .start_rv_case(&mut fs, 2, scope, || None, None)
+                .unwrap();
+            read_runtime(&files, &mut fs, &mut buffer);
+            files
+                .start_rv_case(&mut fs, 2, None, || None, None)
+                .unwrap();
+            assert_eq!(files.read_exec(&mut fs, HARD, &mut buffer), Err(-2));
+            files
+                .start_rv_case(&mut fs, 2, None, || None, Some(BUNDLED))
+                .unwrap();
+            read_runtime(&files, &mut fs, &mut buffer);
+        }
+        assert_eq!(image.0, original);
+    }
+}
+
+#[test]
+fn rv_shm_files_use_real_fd_and_page_lifetimes_on_a_readonly_image() {
+    use vfs::User;
+    let mut image = sample();
+    let original = image.0.clone();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let root = ext4::ROOT;
+    let cwd = -100isize as usize;
+    let scope = Some("shared-memory");
+    HostUser::store(0, b"/dev/shm/work-a\0").unwrap();
+    HostUser::store(32, b"/dev/shm/work-b\0").unwrap();
+    HostUser::store(64, b"V").unwrap();
+    files
+        .start_rv_case(&mut fs, root, scope, || None, None)
+        .unwrap();
+    for (path, fd) in [(0, 3), (32, 4)] {
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 56, [cwd, path, 0o302, 0o600, 0, 0]),
+            fd
+        );
+    }
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 64, 1, 0, 0, 0]),
+        1
+    );
+    let page = files.map_file_page(&mut fs, 3, 0, true).unwrap();
+    assert!(page.may_write);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 35, [cwd, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]),
+        -2
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    // SAFETY: the mutex serializes access and the pin outlives unlink and close.
+    assert_eq!(unsafe { *(page.address() as *const u8) }, b'V');
+    files.release_file_page(page);
+    files
+        .start_rv_case(&mut fs, root, scope, || None, None)
+        .unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 32, 0, 0, 0, 0]),
+        3
+    );
+    files
+        .start_rv_case(&mut fs, root, None, || None, None)
+        .unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 32, 0, 0, 0, 0]),
+        -2
+    );
+    assert_eq!(image.0, original);
+}
+
+#[test]
+fn rv_dev_lists_null_beside_shm_and_detaches_on_workspace_reset() {
+    use vfs::User;
+    const CWD: usize = -100isize as usize;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files
+        .start_rv_case(&mut fs, ext4::ROOT, None, || None, None)
+        .unwrap();
+    HostUser::store(0, b"/dev\0").unwrap();
+    let fd = files.syscall::<HostUser, _>(&mut fs, 56, [CWD, 0, 0o200000, 0, 0, 0]);
+    assert_eq!(fd, 3);
+    // A single dirent fits. Resume at each cookie through the device and RAM entries.
+    for (name, kind) in [
+        (b".".as_slice(), 4),
+        (b"..", 4),
+        (b"rtc0", 2),
+        (b"null", 2),
+        (b"zero", 2),
+        (b"shm", 4),
+    ] {
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 61, [3, 128, 24, 0, 0, 0]),
+            24
+        );
+        USER.with_borrow(|mem| {
+            assert_eq!(mem[146], kind);
+            assert_eq!(&mem[147..147 + name.len()], name);
+            assert_eq!(mem[147 + name.len()], 0);
+        });
+    }
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 61, [3, 128, 24, 0, 0, 0]),
+        0
+    );
+
+    files.start_case(&mut fs, ext4::ROOT, None).unwrap();
+    HostUser::store(0, b"/other\0").unwrap();
+    HostUser::store(32, b"/other/null\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 34, [CWD, 0, 0o755, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 79, [CWD, 32, 128, 0, 0, 0]),
+        -2
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 35, [CWD, 0, 0x200, 0, 0, 0]),
+        0
+    );
+}
+
+#[test]
+fn tmp_uses_ram_and_shares_the_case_workspace_lifetime() {
+    use vfs::User;
+    let mut image = sample();
+    let original = image.0.clone();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"/tmp\0").unwrap();
+    HostUser::store(16, b"/tmp/scratch\0").unwrap();
+    HostUser::store(40, b"hello").unwrap();
+    files
+        .start_case(&mut fs, ext4::ROOT, Some("tmp-test"))
+        .unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 79, [cwd, 0, 256, 0, 0, 0]),
+        0
+    );
+    USER.with_borrow(|mem| {
+        assert_eq!(
+            u32::from_le_bytes(mem[272..276].try_into().unwrap()),
+            0o041777
+        )
+    });
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 16, 0o302, 0o600, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 40, 5, 0, 0, 0]),
+        5
+    );
+    files
+        .start_case(&mut fs, ext4::ROOT, Some("tmp-test"))
+        .unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 16, 0, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 63, [3, 56, 5, 0, 0, 0]),
+        5
+    );
+    USER.with_borrow(|mem| assert_eq!(&mem[56..61], b"hello"));
+    files.reset(&mut fs, ext4::ROOT);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 16, 0, 0, 0, 0]),
+        -2
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o200000, 0, 0, 0]),
+        3
+    );
+    assert_eq!(image.0, original);
+}
+
+#[test]
+fn tmp_setup_keeps_lower_entries_and_propagates_lookup_errors() {
+    use vfs::User;
+    let mut image = sample();
+    let dir = 3 * 4096;
+    // A lower symlink named tmp can point to an existing workspace.
+    image.0[dir + 6..dir + 11].copy_from_slice(b"\x03\x07tmp");
+    let inode = 8192 + 2 * 256;
+    put16(&mut image.0, inode, 0o120777);
+    put32(&mut image.0, inode + 4, 1);
+    put32(&mut image.0, inode + 0x20, 0);
+    image.0[inode + 0x28] = b'/';
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    HostUser::store(0, b"/tmp\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 78, [(-100isize) as usize, 0, 32, 8, 0, 0]),
+        1
+    );
+    USER.with_borrow(|mem| assert_eq!(mem[32], b'/'));
+    put16(&mut image.0, dir + 4, 0);
+    let mut broken = Ext4::open(&mut image).unwrap();
+    assert_eq!(
+        files.start_case(&mut broken, ext4::ROOT, None),
+        Err(Error::CorruptMetadata)
+    );
+}
+
+#[test]
+fn workspace_retains_linked_files_only_in_matching_scope() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    HostUser::store(0, b"kept\0").unwrap();
+    HostUser::store(16, b"bytes").unwrap();
+    let cwd = -100isize as usize;
+    files.start_case(&mut fs, 2, Some("group-musl")).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o600, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 5, 0, 0, 0]),
+        5
+    );
+    files.start_case(&mut fs, 2, Some("group-musl")).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 63, [3, 32, 5, 0, 0, 0]),
+        -9
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 63, [3, 32, 5, 0, 0, 0]),
+        5
+    );
+    USER.with_borrow(|user| assert_eq!(&user[32..37], b"bytes"));
+    files.start_case(&mut fs, 2, Some("group-glibc")).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]),
+        -2
+    );
+}
+
+#[test]
+fn rename_preserves_open_files_cwd_and_lower_namespace() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, 2);
+    for (address, name) in [
+        (0, &b"from\0"[..]),
+        (16, b"to\0"),
+        (32, b"from/child\0"),
+        (48, b"file\0"),
+        (64, b"/moved\0"),
+        (80, b"/to\0"),
+    ] {
+        HostUser::store(address, name).unwrap();
+    }
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 0, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(56, [cwd, 16, 0o102, 0o600, 0, 0]), 4);
+    assert_eq!(call(64, [4, 48, 4, 0, 0, 0]), 4);
+    assert_eq!(call(276, [cwd, 0, cwd, 16, 1, 0]), -17);
+    assert_eq!(call(38, [cwd, 0, cwd, 48, 0, 0]), -30);
+    assert_eq!(call(38, [cwd, 0, cwd, 16, 0, 0]), 0);
+    assert_eq!(call(56, [cwd, 0, 0, 0, 0, 0]), -2);
+    assert_eq!(call(56, [cwd, 16, 0, 0, 0, 0]), 5);
+    assert_eq!(call(63, [5, 96, 4, 0, 0, 0]), 0);
+    assert_eq!(call(67, [4, 96, 4, 0, 0, 0]), 4);
+    USER.with_borrow(|user| assert_eq!(&user[96..100], b"file"));
+
+    assert_eq!(call(34, [cwd, 0, 0o700, 0, 0, 0]), 0);
+    assert_eq!(call(34, [cwd, 32, 0o700, 0, 0, 0]), 0);
+    assert_eq!(call(276, [cwd, 0, cwd, 32, 0, 0]), -22);
+    assert_eq!(call(49, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(38, [cwd, 64, cwd, 80, 0, 0]), -2);
+    HostUser::store(112, b"/from\0").unwrap();
+    assert_eq!(call(38, [cwd, 112, cwd, 80, 0, 0]), -20);
+    assert_eq!(call(38, [cwd, 112, cwd, 64, 0, 0]), 0);
+    assert_eq!(call(17, [128, 32, 0, 0, 0, 0]), 13);
+    USER.with_borrow(|user| assert_eq!(&user[128..141], b"/moved/child\0"));
+}
+
+#[test]
+fn nonblocking_pipe_poll_and_duplicate_writer_lifetime() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, 2);
+    HostUser::store(8, b"abcde").unwrap();
+    HostUser::store(32, &[3, 0, 0, 0, 1, 0, 0, 0]).unwrap();
+    HostUser::store(48, &[0; 16]).unwrap();
+    let mut call = |id, args| {
+        assert!(vfs::FileState::handles(id));
+        files.syscall::<HostUser, _>(&mut fs, id, args)
+    };
+    assert_eq!(call(59, [1020, 0o4000, 0, 0, 0, 0]), -14);
+    assert_eq!(call(59, [0, 0o4000, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| assert_eq!(&user[..8], &[3, 0, 0, 0, 4, 0, 0, 0]));
+    assert_eq!(call(63, [3, 64, 5, 0, 0, 0]), -11);
+    assert_eq!(call(73, [32, 1, 48, 0, 0, 0]), 0);
+    assert_eq!(call(23, [4, 0, 0, 0, 0, 0]), 5);
+    assert_eq!(call(57, [4, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(64, [5, 8, 5, 0, 0, 0]), 5);
+    assert_eq!(call(73, [32, 1, 48, 0, 0, 0]), 1);
+    USER.with_borrow(|user| assert_eq!(user[38], 1));
+    assert_eq!(call(63, [3, 1023, 5, 0, 0, 0]), -14);
+    assert_eq!(call(63, [3, 64, 5, 0, 0, 0]), 5);
+    USER.with_borrow(|user| assert_eq!(&user[64..69], b"abcde"));
+    assert_eq!(call(57, [5, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(73, [32, 1, 48, 0, 0, 0]), 1);
+    USER.with_borrow(|user| assert_eq!(user[38], 0x10));
+    assert_eq!(call(63, [3, 64, 5, 0, 0, 0]), 0);
+}
+
+#[test]
+fn blocking_pipe_retries_preserve_atomic_writes_and_signal_only_real_changes() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let mut call = |id, fd, ptr, len| {
+        let before = files.pipe_generation();
+        let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0]);
+        (value, files.pipe_generation() != before)
+    };
+    assert_eq!(call(59, 0, 0, 0), (Some(0), false));
+    assert_eq!(call(63, 3, 0, 1), (None, false));
+    assert_eq!(call(64, 4, 0, 0), (Some(0), false));
+    // Leave one byte of space; a two-byte writev must wait as a unit.
+    for len in [1024, 1024, 1024, 1023] {
+        assert_eq!(call(64, 4, 0, len), (Some(len as isize), true));
+    }
+    for (addr, value) in [(32, 128usize), (40, 1), (48, 160), (56, 1)] {
+        HostUser::store(addr, &value.to_ne_bytes()).unwrap();
+    }
+    assert_eq!(call(66, 4, 32, 2), (None, false));
+    assert_eq!(call(63, 3, 1024, 1), (Some(-14), false)); // Fault after peek.
+    assert_eq!(call(63, 3, 0, 1), (Some(1), true));
+    assert_eq!(call(66, 4, 32, 2), (Some(2), true));
+    assert_eq!(call(64, 4, 0, 1), (None, false));
+    assert_eq!(call(25, 4, 4, 0o4000), (Some(0), false));
+    assert_eq!(call(64, 4, 0, 1), (Some(-11), false)); // O_NONBLOCK.
+    assert_eq!(call(57, 3, 0, 0), (Some(0), true));
+    assert_eq!(call(64, 4, 0, 1), (Some(-32), false)); // Reader closed.
+}
+
+#[test]
+fn pipe_readv_returns_partial_progress_and_retries_until_last_writer_closes() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let mut call = |id, fd, ptr, len| {
+        let before = files.pipe_generation();
+        let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0]);
+        (value, files.pipe_generation() != before)
+    };
+    for (addr, value) in [(32, 128usize), (40, 2), (48, 160), (56, 3)] {
+        HostUser::store(addr, &value.to_ne_bytes()).unwrap();
+    }
+    HostUser::store(200, b"ok").unwrap();
+    assert_eq!(call(59, 0, 0, 0), (Some(0), false));
+    assert_eq!(call(23, 4, 0, 0), (Some(5), false));
+    assert_eq!(call(64, 4, 200, 2), (Some(2), true));
+    assert_eq!(call(65, 3, 32, 2), (Some(2), true));
+    USER.with_borrow(|user| assert_eq!(&user[128..130], b"ok"));
+    assert_eq!(call(65, 3, 32, 2), (None, false));
+    assert_eq!(call(57, 4, 0, 0), (Some(0), false));
+    assert_eq!(call(65, 3, 32, 2), (None, false));
+    assert_eq!(call(57, 5, 0, 0), (Some(0), true));
+    assert_eq!(call(65, 3, 32, 2), (Some(0), false)); // EOF is ready.
+}
+
+#[test]
+fn proc_mounts_is_a_read_only_file_with_normal_fd_offsets() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"/proc\0").unwrap();
+    HostUser::store(16, b"mounts\0").unwrap();
+    HostUser::store(32, b"/proc/new\0").unwrap();
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    let dir = call(56, [cwd, 0, 0o200000, 0, 0, 0]);
+    assert!(dir >= 0);
+    let dir = dir as usize;
+    assert_eq!(call(56, [dir, 16, 1, 0, 0, 0]), -30);
+    assert_eq!(call(56, [cwd, 32, 0o101, 0o600, 0, 0]), -30);
+    let fd = call(56, [dir, 16, 0, 0, 0, 0]);
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    let expected = b"/dev/vda / ext4 ro 0 0\nproc /proc proc ro 0 0\n";
+    assert_eq!(call(63, [fd, 256, 5, 0, 0, 0]), 5);
+    assert_eq!(
+        call(63, [fd, 261, 128, 0, 0, 0]),
+        (expected.len() - 5) as isize
+    );
+    assert_eq!(call(63, [fd, 400, 128, 0, 0, 0]), 0);
+    USER.with_borrow(|user| assert_eq!(&user[256..256 + expected.len()], expected));
+    assert_eq!(call(62, [fd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(63, [fd, 400, 128, 0, 0, 0]), expected.len() as isize);
+    assert_eq!(call(35, [dir, 16, 0, 0, 0, 0]), -30);
+}
+
+#[test]
+fn statfs_reports_the_mounted_ext4_capacity_separately_from_proc() {
+    use vfs::User;
+    let mut image = sample();
+    let sb = &mut image.0[1024..2048];
+    put32(sb, 0x08, 2); // Reserved blocks.
+    put32(sb, 0x0c, 6); // Free blocks, including reserved blocks.
+    put32(sb, 0x10, 4); // Free inodes.
+    put32(sb, 0x248, 3); // Metadata overhead in clusters. One cluster is one block here.
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    HostUser::store(0, b"/\0").unwrap();
+    HostUser::store(16, b"/proc/mounts\0").unwrap();
+    HostUser::store(32, b"/absent\0").unwrap();
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert!(vfs::FileState::handles(43));
+    assert_eq!(call(43, [0, 128, 0, 0, 0, 0]), 0);
+    assert_eq!(call(43, [16, 256, 0, 0, 0, 0]), 0);
+    let proc_fd = call(56, [(-100isize) as usize, 16, 0, 0, 0, 0]);
+    assert!(proc_fd >= 0);
+    assert_eq!(call(44, [proc_fd as usize, 512, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| assert_eq!(&user[256..376], &user[512..632]));
+    assert_eq!(call(44, [usize::MAX, 512, 0, 0, 0, 0]), -9);
+    assert_eq!(call(43, [32, 128, 0, 0, 0, 0]), -2);
+    assert_eq!(call(43, [0, 1020, 0, 0, 0, 0]), -14);
+    USER.with_borrow(|user| {
+        let word = |pos: usize| u64::from_le_bytes(user[pos..pos + 8].try_into().unwrap());
+        assert_eq!((word(128), word(136)), (0xef53, 4096));
+        assert_eq!((word(144), word(152), word(160)), (13, 6, 4));
+        assert_eq!((word(168), word(176)), (8, 4));
+        assert_eq!((word(256), word(272)), (0x9fa0, 0));
+    });
+}
+
+#[test]
+fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
+    use vfs::User;
+    let mut image = sample();
+    // Place a real file named "proc" in the synthetic EXT4 root.
+    image.0[3 * 4096 + 8..3 * 4096 + 12].copy_from_slice(b"proc");
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    HostUser::store(0, b"/\0").unwrap();
+    HostUser::store(16, b"proc\0").unwrap();
+
+    let root =
+        files.syscall::<HostUser, _>(&mut fs, 56, [(-100isize) as usize, 0, 0o200000, 0, 0, 0]);
+    assert!(root >= 0);
+    let dir = files.syscall::<HostUser, _>(&mut fs, 56, [root as usize, 16, 0o200000, 0, 0, 0]);
+    assert!(dir >= 0);
+
+    let mut entries = |fd: usize, expected: &[(&[u8], u8)]| {
+        for &(name, kind) in expected {
+            // Give each call exactly one record to exercise the directory cookie.
+            let capacity = (19 + name.len() + 1).next_multiple_of(8);
+            let n = files.syscall::<HostUser, _>(&mut fs, 61, [fd, 128, capacity, 0, 0, 0]);
+            assert_eq!(n, capacity as isize);
+            USER.with_borrow(|user| {
+                assert_eq!(user[128 + 18], kind);
+                assert_eq!(&user[128 + 19..128 + 19 + name.len()], name);
+            });
+        }
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 61, [fd, 128, 64, 0, 0, 0]),
+            0
+        );
+    };
+    entries(root as usize, &[(b"proc", 4), (b"tmp", 4)]);
+    entries(dir as usize, &[(b".", 4), (b"..", 4), (b"mounts", 8)]);
+    HostUser::store(32, b"meminfo\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [dir as usize, 32, 0, 0, 0, 0]),
+        -2
+    );
+}
+
+#[test]
+fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot() {
+    use vfs::User;
+    const CWD: usize = (-100isize) as usize;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.proc_exec(
+        0,
+        "/musl/busybox",
+        [b"/musl/busybox".as_slice(), b"sh", b"a script.sh"],
+    );
+    files.proc_task(0, (11, 1), (1, 1), b'S', 34, 9);
+    files.proc_fork(0, 1);
+    files.proc_task(1, (17, 11), (1, 1), b'R', 0, 53);
+    HostUser::store(0, b"/proc/17/stat\0").unwrap();
+    HostUser::store(40, b"/proc/17/cmdline\0").unwrap();
+    HostUser::store(80, b"/proc/11/cmdline\0").unwrap();
+    let mut syscall =
+        |files: &mut vfs::FileState, id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    let stat = syscall(&mut files, 56, [CWD, 0, 0, 0, 0, 0]) as usize;
+    let args = syscall(&mut files, 56, [CWD, 40, 0, 0, 0, 0]) as usize;
+    let parent = syscall(&mut files, 56, [CWD, 80, 0, 0, 0, 0]) as usize;
+    let inherited = b"/musl/busybox\0sh\0a script.sh\0";
+    assert_eq!(syscall(&mut files, 63, [args, 256, 5, 0, 0, 0]), 5);
+    assert_eq!(
+        syscall(&mut files, 63, [args, 261, 128, 0, 0, 0]),
+        (inherited.len() - 5) as isize
+    );
+    USER.with_borrow(|user| assert_eq!(&user[256..256 + inherited.len()], inherited));
+
+    // Exec replaces the child's command, preserving its PID and its parent's argv.
+    files.proc_exec(1, "./busybox", [b"./busybox".as_slice(), b"ps"]);
+    let new_args = b"./busybox\0ps\0";
+    assert_eq!(
+        syscall(&mut files, 67, [args, 256, 128, 0, 0, 0]),
+        new_args.len() as isize
+    );
+    USER.with_borrow(|user| assert_eq!(&user[256..256 + new_args.len()], new_args));
+    assert_eq!(
+        syscall(&mut files, 63, [parent, 256, 128, 0, 0, 0]),
+        inherited.len() as isize
+    );
+    USER.with_borrow(|user| assert_eq!(&user[256..256 + inherited.len()], inherited));
+
+    files.proc_task(1, (17, 11), (17, 17), b'Z', 19, 53);
+    let n = syscall(&mut files, 63, [stat, 128, 800, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|user| {
+        let stat = std::str::from_utf8(&user[128..128 + n as usize]).unwrap();
+        let fields: Vec<_> = stat.split_ascii_whitespace().collect();
+        assert_eq!(&fields[..6], &["17", "(busybox)", "Z", "11", "17", "17"]);
+        assert_eq!((fields[13], fields[21]), ("19", "53"));
+    });
+    assert_eq!(syscall(&mut files, 67, [args, 256, 128, 0, 0, 0]), 0);
+
+    files.proc_task(1, (0, 0), (1, 1), 0, 0, 0);
+    files.proc_exec(1, "/new", [b"replacement".as_slice()]);
+    files.proc_task(1, (123, 11), (1, 1), b'R', 0, 75);
+    assert_eq!(syscall(&mut files, 56, [CWD, 40, 0, 0, 0, 0]), -2);
+    assert!(syscall(&mut files, 67, [args, 256, 128, 0, 0, 0]) <= 0);
+}
+
+#[test]
+fn proc_meminfo_tracks_ram_file_pages_and_matches_sysinfo() {
+    use vfs::User;
+    use vfs::memory::MemoryPages;
+    const CWD: usize = (-100isize) as usize;
+    // Keep a separate LA-like FileState; other host tests exercise the VFS
+    // without an architecture VM provider. Only this mutex accesses its pool.
+    static mut POOL: vfs::FilePages = vfs::FilePages::new();
+    static LA_FILES: std::sync::Mutex<vfs::FileState> = std::sync::Mutex::new(
+        vfs::FileState::new(unsafe { &mut *core::ptr::addr_of_mut!(POOL) }).with_vm_memory(|| {
+            MemoryPages {
+                total: 5,
+                free: 3,
+                shared: 1,
+                cached: 1,
+            }
+        }),
+    );
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = LA_FILES.lock().unwrap_or_else(|err| err.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let mut call =
+        |files: &mut vfs::FileState, id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    HostUser::store(0, b"/proc/meminfo\0").unwrap();
+    HostUser::store(20, b"/proc\0").unwrap();
+    HostUser::store(32, b"temporary\0").unwrap();
+    let before = files.memory();
+    assert_eq!(
+        (before.total - before.free, before.shared, before.cached),
+        (2, 1, 1)
+    );
+    let dir = call(&mut files, 56, [CWD, 20, 0o200000, 0, 0, 0]);
+    assert!(dir >= 0);
+    let n = call(&mut files, 61, [dir as usize, 256, 512, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|user| {
+        assert!(
+            user[256..256 + n as usize]
+                .windows(8)
+                .any(|s| s == b"meminfo\0")
+        )
+    });
+    assert_eq!(call(&mut files, 56, [CWD, 0, 1, 0, 0, 0]), -30);
+    let mem = call(&mut files, 56, [CWD, 0, 0, 0, 0, 0]);
+    let file = call(&mut files, 56, [CWD, 32, 0o102, 0o600, 0, 0]);
+    assert!(mem >= 0 && file >= 0);
+    let (mem, file) = (mem as usize, file as usize);
+    assert_eq!(call(&mut files, 64, [file, 32, 1, 0, 0, 0]), 1);
+    let pages = files.memory();
+    assert_eq!((pages.total, pages.free), (before.total, before.free - 1));
+    assert_eq!(
+        (pages.shared, pages.cached),
+        (before.shared + 1, before.cached + 1)
+    );
+
+    // BusyBox combines LP64 sysinfo page counts with KiB fields in meminfo.
+    let info = pages.sysinfo(19, 3);
+    let word = |offset| u64::from_le_bytes(info[offset..offset + 8].try_into().unwrap()) as usize;
+    assert_eq!(
+        (word(0), word(32), word(40), word(48)),
+        (19, pages.total, pages.free, pages.shared)
+    );
+    assert_eq!((word(56), word(64), word(72)), (0, 0, 0));
+    assert_eq!(u16::from_le_bytes(info[80..82].try_into().unwrap()), 3);
+    assert_eq!(u32::from_le_bytes(info[104..108].try_into().unwrap()), 4096);
+
+    assert_eq!(call(&mut files, 63, [mem, 256, 7, 0, 0, 0]), 7);
+    let n = call(&mut files, 63, [mem, 263, 512, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|user| {
+        let text = std::str::from_utf8(&user[256..263 + n as usize]).unwrap();
+        for (key, count) in [
+            ("MemTotal", pages.total),
+            ("MemFree", pages.free),
+            ("MemAvailable", pages.free),
+            ("Shmem", pages.shared),
+            ("Cached", pages.cached),
+        ] {
+            assert!(
+                text.lines()
+                    .any(|line| line == format!("{key}: {} kB", count * 4))
+            );
+        }
+    });
+    assert_eq!(call(&mut files, 63, [mem, 256, 1, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, 35, [CWD, 32, 0, 0, 0, 0]), 0);
+    assert_eq!(files.memory().free, pages.free); // Still open after unlink.
+    assert_eq!(call(&mut files, 57, [file, 0, 0, 0, 0, 0]), 0);
+    let after = files.memory();
+    assert_eq!(
+        (after.free, after.shared, after.cached),
+        (before.free, before.shared, before.cached)
+    );
+}
+
+#[test]
+fn rtc_reads_the_clock_through_real_descriptors_and_preserves_disk_children() {
+    use vfs::User;
+    const CWD: usize = (-100isize) as usize;
+    const RD_TIME: usize = 0x8024_7009;
+    thread_local! {
+        static SAMPLE: std::cell::Cell<Option<[u8;36]>> = const { std::cell::Cell::new(None) };
+    }
+    static mut POOL: vfs::FilePages = vfs::FilePages::new();
+    // SAFETY: only this test uses the pool and all access goes through this mutex.
+    static RTC_FILES: std::sync::Mutex<vfs::FileState> =
+        std::sync::Mutex::new(vfs::FileState::new(unsafe {
+            &mut *core::ptr::addr_of_mut!(POOL)
+        }));
+    let mut files = RTC_FILES.lock().unwrap_or_else(|err| err.into_inner());
+    let read_clock = || SAMPLE.with(std::cell::Cell::get);
+    for disk_has_dev in [false, true] {
+        let mut image = sample();
+        if disk_has_dev {
+            // Split the existing root entry, add /dev (inode 4, block 6) and
+            // place a link to the original file there under the name "note".
+            let root = 3 * 4096;
+            put16(&mut image.0, root + 4, 12);
+            put32(&mut image.0, root + 12, 4);
+            put16(&mut image.0, root + 16, 4084);
+            image.0[root + 18..root + 23].copy_from_slice(b"\x03\x02dev");
+            let table = 2 * 4096;
+            image
+                .0
+                .copy_within(table + 256..table + 512, table + 3 * 256);
+            put32(&mut image.0, table + 3 * 256 + 0x3c, 6);
+            let dir = 6 * 4096;
+            put32(&mut image.0, dir, 3);
+            put16(&mut image.0, dir + 4, 4096);
+            image.0[dir + 6..dir + 12].copy_from_slice(b"\x04\x01note");
+        }
+        let mut fs = Ext4::open(&mut image).unwrap();
+        files.attach_rtc(&mut fs, read_clock).unwrap();
+        files.reset(&mut fs, ext4::ROOT);
+        let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+        HostUser::store(0, b"/dev/rtc0\0").unwrap();
+        HostUser::store(32, b"/dev\0").unwrap();
+        HostUser::store(64, b"rtc0\0").unwrap();
+        HostUser::store(96, b"/file\0").unwrap();
+        HostUser::store(128, b"note\0").unwrap();
+        let dev = call(56, [CWD, 32, 0o200000, 0, 0, 0]);
+        assert!(dev >= 0);
+        let size = call(61, [dev as usize, 400, 512, 0, 0, 0]);
+        assert!(size > 0);
+        USER.with_borrow(|mem| {
+            let mut data = &mem[400..400 + size as usize];
+            let mut rtc_count = 0;
+            let mut zero_count = 0;
+            let mut notes = 0;
+            while !data.is_empty() {
+                let len = u16::from_le_bytes(data[16..18].try_into().unwrap()) as usize;
+                assert!((20..=data.len()).contains(&len));
+                let name = data[19..len].split(|&byte| byte == 0).next().unwrap();
+                if name == b"rtc0" {
+                    assert_eq!(data[18], 2); // DT_CHR
+                    rtc_count += 1;
+                }
+                if name == b"zero" {
+                    assert_eq!(data[18], 2); // DT_CHR
+                    zero_count += 1;
+                }
+                notes += usize::from(name == b"note");
+                data = &data[len..];
+            }
+            assert_eq!(
+                (rtc_count, zero_count, notes),
+                (1, 1, usize::from(disk_has_dev))
+            );
+        });
+        if disk_has_dev {
+            assert!(call(56, [dev as usize, 128, 0, 0, 0, 0]) >= 0);
+        }
+        let abs = call(56, [CWD, 0, 0, 0, 0, 0]);
+        let rel = call(56, [dev as usize, 64, 0, 0, 0, 0]);
+        let plain = call(56, [CWD, 96, 0, 0, 0, 0]);
+        assert!(abs >= 0 && rel >= 0 && plain >= 0);
+        let copy = call(23, [abs as usize, 0, 0, 0, 0, 0]);
+        assert!(copy >= 0);
+        assert_eq!(call(57, [abs as usize, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(29, [abs as usize, RD_TIME, 256, 0, 0, 0]), -9);
+        assert_eq!(call(29, [plain as usize, RD_TIME, 256, 0, 0, 0]), -25);
+        assert_eq!(call(29, [copy as usize, 0xdead, 256, 0, 0, 0]), -25);
+        SAMPLE.set(Some([0x3c; 36]));
+        HostUser::store(255, &[0xa5; 38]).unwrap();
+        // The disk musl ioctl wrapper sign-extends the 32-bit request in $a1.
+        let musl_request = RD_TIME as i32 as isize as usize;
+        assert_eq!(call(29, [copy as usize, musl_request, 256, 0, 0, 0]), 0);
+        USER.with_borrow(|mem| {
+            assert_eq!((mem[255], mem[292]), (0xa5, 0xa5));
+            assert_eq!(&mem[256..292], &[0x3c; 36]);
+        });
+        assert_eq!(call(29, [rel as usize, RD_TIME, 1000, 0, 0, 0]), -14);
+        SAMPLE.set(None);
+        assert_eq!(call(29, [rel as usize, RD_TIME, 256, 0, 0, 0]), -5);
+    }
+}
+
+#[test]
+fn proc_exe_tracks_the_resolved_file_through_fork_rename_unlink_and_exec() {
+    use vfs::User;
+    let mut image = sample_with_disk_link();
+    put16(&mut image.0, 8192 + 2 * 256, 0o100755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    let cwd = -100isize as usize;
+    for (ptr, bytes) in [
+        (0, b"/tmp/live\0".as_slice()),
+        (40, b"/tmp/alias\0"),
+        (80, b"/tmp/moved\0"),
+        (120, b"/proc/self/exe\0"),
+        (160, b"/proc/52/exe\0"),
+        (200, b"/proc/self\0"),
+        (240, b"ELF-A"),
+        (280, b"/proc/self/exe/tail\0"),
+    ] {
+        HostUser::store(ptr, bytes).unwrap();
+    }
+    macro_rules! sys {
+        ($id:expr,$a:expr,$b:expr,$c:expr,$d:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $id, [$a, $b, $c, $d, 0, 0])
+        };
+    }
+    macro_rules! link {
+        ($ptr:expr,$target:expr) => {{
+            let want = $target;
+            assert_eq!(sys!(78, cwd, $ptr, 512, 128), want.len() as isize);
+            USER.with_borrow(|m| assert_eq!(&m[512..512 + want.len()], want));
+        }};
+    }
+    assert_eq!(sys!(56, cwd, 0, 66, 0o755), 3);
+    assert_eq!(sys!(64, 3, 240, 5, 0), 5);
+    assert_eq!(sys!(57, 3, 0, 0, 0), 0);
+    assert_eq!(sys!(36, 0, cwd, 40, 0), 0);
+    let exe = files.exec_identity(&mut fs, "/tmp/alias").unwrap();
+    // Initial executable registration can precede first process selection.
+    files.set_exec_identity(exe);
+    files.select_process(41).unwrap();
+    link!(200, b"41");
+    link!(120, b"/tmp/live");
+    assert_eq!(sys!(56, cwd, 280, 0, 0), -20);
+    files.fork_process(41, 52).unwrap();
+    link!(160, b"/tmp/live");
+    assert_eq!(sys!(38, cwd, 0, cwd, 80), 0);
+    link!(120, b"/tmp/moved");
+    link!(160, b"/tmp/moved");
+    assert_eq!(sys!(35, cwd, 80, 0, 0), 0);
+    link!(120, b"/tmp/moved (deleted)");
+    // Reusing the previous path must not change what execve opens via proc.
+    assert_eq!(sys!(56, cwd, 80, 66, 0o755), 3);
+    assert_eq!(sys!(57, 3, 0, 0, 0), 0);
+    let mut data = [0; 5];
+    assert_eq!(files.read_exec(&mut fs, "/proc/self/exe", &mut data), Ok(5));
+    assert_eq!(&data, b"ELF-A");
+    let held = files.exec_identity(&mut fs, "/proc/self/exe").unwrap();
+    files.set_exec_identity(held);
+    files.select_process(52).unwrap();
+    link!(200, b"52");
+    let replacement = files.exec_identity(&mut fs, "/link").unwrap();
+    files.set_exec_identity(replacement);
+    link!(120, b"/file");
+    files.select_process(41).unwrap();
+    link!(120, b"/tmp/moved (deleted)");
+    link!(160, b"/file");
+    files.exit_process(52);
+    files.select_process(41).unwrap();
+    assert_eq!(sys!(78, cwd, 160, 512, 128), -2);
+    // LA may reuse the dead child's descriptor-table slot while it still
+    // has a zombie in the scheduler. The next child's exe belongs to PID 53.
+    files.fork_process(41, 53).unwrap();
+    files.proc_task(0, (41, 1), (1, 1), b'R', 0, 0);
+    files.proc_task(1, (52, 41), (1, 1), b'Z', 0, 0);
+    files.proc_task(2, (53, 41), (1, 1), b'R', 0, 0);
+    files.select_process(53).unwrap();
+    HostUser::store(320, b"/proc/53/exe\0").unwrap();
+    link!(320, b"/tmp/moved (deleted)");
+    link!(200, b"53");
+    assert_eq!(sys!(78, cwd, 160, 512, 128), -2);
+    files.exit_process(53);
+    files.exit_process(41);
+}
+
+#[test]
+fn ram_symlinkat_readlink_and_exec_follow_ext4_and_ram_names() {
+    use vfs::User;
+    let mut image = sample_with_disk_link();
+    put16(&mut image.0, 8192 + 2 * 256, 0o100755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    let cwd = -100isize as usize;
+    for (p, value) in [
+        (0, b"tools\0".as_slice()),
+        (32, b"../link\0"),
+        (64, b"cmd\0"),
+        (96, b"/tools/cmd\0"),
+        (128, b"other\0"),
+        (160, b"missing\0"),
+        (192, b"/cycle\0"),
+    ] {
+        HostUser::store(p, value).unwrap();
+    }
+    assert!(vfs::FileState::handles(36));
+    // A relative target resolves from the directory containing the link.
+    // The second hop is a fast EXT4 link to the original executable inode.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o200000, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [32, 3, 64, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [32, 3, 64, 0, 0, 0]),
+        -17
+    );
+    HostUser::store(256, b"zzzz").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 78, [3, 64, 256, 3, 0, 0]),
+        3
+    );
+    USER.with_borrow(|m| assert_eq!(&m[256..260], b"../z"));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 78, [3, 64, 256, 0, 0, 0]),
+        -22
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 78, [3, 64, 1024, 3, 0, 0]),
+        -14
+    );
+    let count = files.syscall::<HostUser, _>(&mut fs, 61, [3, 256, 512, 0, 0, 0]);
+    assert!(count > 0);
+    USER.with_borrow(|m| {
+        let bytes = &m[256..256 + count as usize];
+        assert!(bytes.windows(5).any(|window| window == b"\x0acmd\0")); // DT_LNK
+    });
+    let mut direct = [0; 5000];
+    let mut via_link = [0; 5000];
+    assert_eq!(files.read_exec(&mut fs, "/file", &mut direct), Ok(5000));
+    assert_eq!(
+        files.read_exec(&mut fs, "/tools/cmd", &mut via_link),
+        Ok(5000)
+    );
+    assert_eq!(direct, via_link);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [96, cwd, 128, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.read_exec(&mut fs, "other", &mut via_link), Ok(5000));
+    // Dangling links still retain readable target bytes. Cycles stop at ELOOP.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 35, [3, 64, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.read_exec(&mut fs, "other", &mut via_link), Err(-2));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [160, 3, 64, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 78, [3, 64, 256, 128, 0, 0]),
+        7
+    );
+    USER.with_borrow(|m| assert_eq!(&m[256..263], b"missing"));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [192, cwd, 192, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.read_exec(&mut fs, "/cycle", &mut via_link), Err(-40));
+}
+
+#[test]
+fn failed_symlinkat_creation_does_not_publish_an_empty_link() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    let cwd = -100isize as usize;
+    for (addr, name) in [(0, b"a\0"), (2, b"b\0"), (4, b"c\0")] {
+        HostUser::store(addr, name).unwrap();
+    }
+    for (name, fd) in [(0, 3), (2, 4)] {
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 56, [cwd, name, 0o102, 0o600, 0, 0]),
+            fd as isize
+        );
+        for page in 0..1024 {
+            assert_eq!(
+                files.syscall::<HostUser, _>(&mut fs, 68, [fd, 0, 1, 4096 * page, 0, 0]),
+                1
+            );
+        }
+    }
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [0, cwd, 4, 0, 0, 0]),
+        -28
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 78, [cwd, 4, 16, 4, 0, 0]),
+        -2
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 46, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 36, [0, cwd, 4, 0, 0, 0]),
+        0
+    );
 }

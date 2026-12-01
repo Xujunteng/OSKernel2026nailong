@@ -1,6 +1,7 @@
 //! Shared checked ELF64 and initial-stack logic for the opt-in disk cases.
 //! The RISC-V and LoongArch ABIs accept different toolchain markers and flags.
-//! No dynamic linker, relocations, imported symbols, or TLS are implemented.
+//! A static executable can initialize TLS from its mapped template.
+//! For an interpreted exec, relocation and symbol lookup run in the user ELF interpreter.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ElfAbi {
@@ -38,9 +39,14 @@ impl ElfAbi {
         }
     }
 }
+/// Writable bytes above the unmapped guard page of a RISC-V disk process.
+pub(crate) const RV_DISK_STACK_SIZE: usize = 32 * 1024;
+// Disk-suite processes start with root credentials and cannot change IDs.
+pub(crate) const SUITE_UID: usize = 0;
+pub(crate) const SUITE_GID: usize = 0;
 const USER_LIMIT: usize = 1usize << 38;
 const MAX_PH: usize = 32;
-const MAX_LOAD: usize = 16;
+pub(crate) const MAX_LOAD: usize = 16;
 const MAX_MAPPED: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -55,6 +61,7 @@ pub(crate) struct Segment {
 #[derive(Debug)]
 pub(crate) struct Image {
     abi: ElfAbi,
+    flags: u32,
     pub(crate) entry: usize,
     pub(crate) segments: [Segment; MAX_LOAD],
     pub(crate) count: usize,
@@ -62,12 +69,17 @@ pub(crate) struct Image {
     pub(crate) phdr: usize,
     pub(crate) phnum: usize,
     pub(crate) self_contained_pie: bool,
+    pub(crate) interpreter_base: usize,
 }
+
+const STACK_WORDS: usize = 64;
+// AT_RANDOM adds one auxv pair and two words of random data after AT_NULL.
+const RANDOM_WORDS: usize = 4;
 
 pub(crate) struct InitialStack {
     pub(crate) sp: usize,
     pub(crate) arg_address: usize,
-    pub(crate) words: [usize; 32],
+    pub(crate) words: [usize; STACK_WORDS + RANDOM_WORDS],
     pub(crate) count: usize,
 }
 
@@ -77,58 +89,186 @@ impl Image {
     pub(crate) fn initial_stack(
         &self,
         argv0: &str,
+        args: &[&str],
         size: usize,
         runtime_page_size: usize,
     ) -> Result<InitialStack, &'static str> {
         if argv0.is_empty() || argv0.len() > 255 || argv0.as_bytes().contains(&0) || size < 1024 {
             return Err("invalid first-case argv or stack size");
         }
+        if args.len() > 32
+            || args
+                .iter()
+                .any(|arg| arg.len() > 4095 || arg.as_bytes().contains(&0))
+        {
+            return Err("too many or invalid Linux arguments");
+        }
+        let strings = core::iter::once(argv0.as_bytes()).chain(args.iter().map(|s| s.as_bytes()));
+        self.stack_for(strings, &[], None, size, runtime_page_size)
+    }
+
+    /// Stage a Linux stack with the caller's argv (including argv[0]), envp,
+    /// and an independent AT_EXECFN. Some boot-only profiles use initial_stack.
+    #[allow(dead_code)]
+    pub(crate) fn initial_exec_stack(
+        &self,
+        path: &str,
+        argv: &[&[u8]],
+        envp: &[&[u8]],
+        size: usize,
+        page_size: usize,
+    ) -> Result<InitialStack, &'static str> {
+        let argv = exec_argv(argv);
+        self.stack_for(
+            argv.iter().copied(),
+            envp,
+            Some(path.as_bytes()),
+            size,
+            page_size,
+        )
+    }
+
+    fn stack_for<'a>(
+        &self,
+        argv: impl Iterator<Item = &'a [u8]> + Clone,
+        envp: &[&'a [u8]],
+        path: Option<&'a [u8]>,
+        size: usize,
+        runtime_page_size: usize,
+    ) -> Result<InitialStack, &'static str> {
         let top = self
             .stack_bottom
             .checked_add(size)
             .filter(|top| *top < USER_LIMIT)
             .ok_or("first-case stack address overflow")?;
-        let arg_address = top - argv0.len() - 1;
+        let argc = argv.clone().count();
+        let slots = argc + envp.len() + 3;
+        let aux_words = 20 + if self.phdr != 0 { 6 } else { 0 };
+        if slots + aux_words > STACK_WORDS {
+            return Err("too many initial stack entries");
+        }
+        let length = argv
+            .clone()
+            .chain(envp.iter().copied())
+            .chain(path)
+            .try_fold(0usize, |sum, item| {
+                sum.checked_add(item.len())?.checked_add(1)
+            })
+            .ok_or("initial stack size overflow")?;
+        if length > size {
+            return Err("first-case stack overflow");
+        }
+        let arg_address = top - length;
         let mut stack = InitialStack {
             sp: 0,
             arg_address,
-            words: [0; 32],
-            count: 4,
+            words: [0; STACK_WORDS + RANDOM_WORDS],
+            count: slots,
         };
-        stack.words[..4].copy_from_slice(&[1, arg_address, 0, 0]);
+        stack.words[0] = argc;
+        let mut address = arg_address;
+        for (index, arg) in argv.enumerate() {
+            stack.words[index + 1] = address;
+            address += arg.len() + 1;
+        }
+        for (index, var) in envp.iter().enumerate() {
+            stack.words[argc + 2 + index] = address;
+            address += var.len() + 1;
+        }
+        let execfn = if path.is_some() { address } else { arg_address };
         if self.phdr != 0 {
-            stack.words[4..10].copy_from_slice(&[3, self.phdr, 4, 56, 5, self.phnum]);
-            stack.count = 10;
+            stack.words[stack.count..stack.count + 6]
+                .copy_from_slice(&[3, self.phdr, 4, 56, 5, self.phnum]);
+            stack.count += 6;
         }
         let aux = [
             6,
             runtime_page_size,
             7,
-            0,
+            self.interpreter_base,
             9,
             self.entry,
             11,
-            0,
+            SUITE_UID,
             12,
-            0,
+            SUITE_UID,
             13,
-            0,
+            SUITE_GID,
             14,
-            0,
+            SUITE_GID,
             23,
             0,
             31,
-            arg_address,
+            execfn,
             0,
             0,
         ];
         stack.words[stack.count..stack.count + aux.len()].copy_from_slice(&aux);
         stack.count += aux.len();
-        stack.sp = (arg_address - stack.count * 8) & !15;
+        stack.sp = arg_address
+            .checked_sub(stack.count * 8)
+            .ok_or("first-case stack overflow")?
+            & !15;
         if stack.sp < self.stack_bottom {
             return Err("first-case stack overflow");
         }
         Ok(stack)
+    }
+}
+
+// Linux supplies an empty argv[0] when execve is called with argv == NULL
+// or with an empty pointer vector.
+fn exec_argv<'a>(argv: &'a [&'a [u8]]) -> &'a [&'a [u8]] {
+    if argv.is_empty() { &[b""] } else { argv }
+}
+
+impl InitialStack {
+    /// Insert AT_RANDOM before AT_NULL, keeping argv, envp and all strings at
+    /// their original addresses. The kernel writes the payload with the words.
+    #[allow(dead_code)] // Boot-only profiles use the plain stack.
+    pub(crate) fn with_random(
+        mut self,
+        bottom: usize,
+        random: Option<[u8; 16]>,
+    ) -> Result<Self, &'static str> {
+        if let Some(bytes) = random {
+            self.sp = self
+                .sp
+                .checked_sub(RANDOM_WORDS * 8)
+                .filter(|sp| *sp >= bottom)
+                .ok_or("first-case stack overflow")?;
+            let payload = self.count + 2;
+            let address = self.sp + payload * 8;
+            self.words[self.count - 2..payload].copy_from_slice(&[25, address, 0, 0]);
+            for (i, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+                self.words[payload + i] = usize::from_le_bytes(*chunk);
+            }
+            self.count += RANDOM_WORDS;
+        }
+        Ok(self)
+    }
+
+    #[allow(dead_code)] // Boot-only profiles use their existing string copier.
+    pub(crate) fn write_exec_strings<E>(
+        &self,
+        path: &str,
+        argv: &[&[u8]],
+        envp: &[&[u8]],
+        mut write: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut addr = self.arg_address;
+        for bytes in exec_argv(argv)
+            .iter()
+            .chain(envp)
+            .copied()
+            .chain(core::iter::once(path.as_bytes()))
+        {
+            write(addr, bytes)?;
+            addr += bytes.len();
+            write(addr, &[0])?;
+            addr += 1;
+        }
+        Ok(())
     }
 }
 
@@ -159,23 +299,77 @@ pub(crate) fn parse(input: &[u8]) -> Result<Image, &'static str> {
 
 /// Validate all externally supplied fields before allocating or mapping memory.
 /// Segment/entry addresses in the result are still relative to the load bias.
+#[cfg_attr(target_arch = "loongarch64", allow(dead_code))] // Used by standalone LoongArch profiles.
 pub(crate) fn parse_for(
     input: &[u8],
     expected: ElfAbi,
     bias: usize,
 ) -> Result<Image, &'static str> {
+    decode(input, expected, bias, Role::Standalone).map(|(image, _)| image)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Standalone,
+    Program,
+    Interpreter,
+}
+
+#[allow(dead_code)] // Standalone/first-case builds do not run a dynamic ELF interpreter.
+pub(crate) fn parse_program(input: &[u8]) -> Result<(Image, Option<&str>), &'static str> {
+    parse_program_for(input, ElfAbi::Riscv64, 0x1_0000)
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_program_for(
+    input: &[u8],
+    abi: ElfAbi,
+    pie_base: usize,
+) -> Result<(Image, Option<&str>), &'static str> {
+    decode(input, abi, pie_base, Role::Program)
+}
+
+/// Place the ELF interpreter above the complete main program. The caller
+/// then places the stack, guard pages and brk/mmap arena above both images.
+#[allow(dead_code)]
+pub(crate) fn parse_interpreter(input: &[u8], program: &Image) -> Result<Image, &'static str> {
+    const EF_RISCV_FLOAT_ABI: u32 = 6;
+    let ld = parse_interpreter_for(input, ElfAbi::Riscv64, program.stack_bottom)?;
+    if (ld.flags ^ program.flags) & EF_RISCV_FLOAT_ABI != 0 {
+        return Err("RISC-V interpreter floating-point ABI mismatch");
+    }
+    Ok(ld)
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_interpreter_for(
+    input: &[u8],
+    abi: ElfAbi,
+    minimum: usize,
+) -> Result<Image, &'static str> {
+    decode(input, abi, minimum, Role::Interpreter).map(|(image, _)| image)
+}
+
+fn decode(
+    input: &[u8],
+    expected: ElfAbi,
+    bias: usize,
+    role: Role,
+) -> Result<(Image, Option<&str>), &'static str> {
     if input.len() < 64 || input.get(..7) != Some(&b"\x7fELF\x02\x01\x01"[..]) {
         return Err("expected ELF64 little-endian version 1");
     }
     if !matches!(input[7], 0 | 3) || input[8] != 0 {
         return Err("unsupported ELF OS ABI");
     }
-    let kind = u16_at(input, 16)?;
+    let elf_type = u16_at(input, 16)?;
     let abi = ElfAbi::from_machine(u16_at(input, 18)?)?;
-    if abi != expected || !matches!(kind, 2 | 3) || u32_at(input, 20)? != 1 {
+    if abi != expected || !matches!(elf_type, 2 | 3) || u32_at(input, 20)? != 1 {
         return Err("invalid ELF machine, type or version");
     }
     let page = abi.load_alignment();
+    let mut alignment = page;
+    let mut tls_header = None;
     let mut interpreter = None;
     let mut dynamic = None;
     if u16_at(input, 52)? != 64 || u16_at(input, 54)? != 56 {
@@ -201,13 +395,15 @@ pub(crate) fn parse_for(
     let entry = word(input, 24)?;
     let mut image = Image {
         abi,
+        flags,
         entry,
         segments: [Segment::default(); MAX_LOAD],
         count: 0,
         stack_bottom: 0,
         phdr: 0,
         phnum,
-        self_contained_pie: kind == 3,
+        self_contained_pie: false,
+        interpreter_base: 0,
     };
     let mut total = 0usize;
     let mut highest = 0usize;
@@ -216,7 +412,10 @@ pub(crate) fn parse_for(
         let p = phoff + i * 56;
         let kind = u32_at(input, p)?;
         if kind == 7 {
-            return Err("TLS ELF is unsupported");
+            if tls_header.replace(p).is_some() {
+                return Err("duplicate PT_TLS");
+            }
+            continue;
         }
         if kind == 2 || kind == 3 {
             let offset = word(input, p + 8)?;
@@ -267,12 +466,12 @@ pub(crate) fn parse_for(
             }
             continue;
         }
-        if (seg.vaddr < page && !image.self_contained_pie) || end >= USER_LIMIT {
+        if (seg.vaddr < page && elf_type == 2) || end >= USER_LIMIT {
             return Err("ELF load range outside low user addresses");
         }
         if (align > 1
             && (!align.is_power_of_two()
-                || !bias.is_multiple_of(align)
+                || (role == Role::Standalone && !bias.is_multiple_of(align))
                 || seg.vaddr % align != seg.offset % align))
             || seg.vaddr % page != seg.offset % page
         {
@@ -281,6 +480,7 @@ pub(crate) fn parse_for(
         if seg.flags & !7 != 0 || seg.flags & 5 == 0 || (seg.flags & 2 != 0 && seg.flags & 4 == 0) {
             return Err("unsupported ELF load permissions");
         }
+        alignment = alignment.max(align);
         let start_page = seg.vaddr & !(page - 1);
         let end_page = page_end(end, page)?;
         for other in &image.segments[..image.count] {
@@ -304,7 +504,7 @@ pub(crate) fn parse_for(
                 ElfAbi::Riscv64 => 2,
                 ElfAbi::LoongArch64 => 4,
             });
-        if phoff >= seg.offset && phend <= file_end {
+        if seg.flags & 4 != 0 && phoff >= seg.offset && phend <= file_end {
             image.phdr = seg.vaddr + (phoff - seg.offset);
         }
         image.segments[image.count] = seg;
@@ -313,21 +513,131 @@ pub(crate) fn parse_for(
     if !executable_entry || image.count == 0 {
         return Err("entry is not in executable load data");
     }
-    if image.self_contained_pie {
-        verify_self_contained_pie(input, &image, dynamic, interpreter)?;
-    } else if dynamic.is_some() || interpreter.is_some() {
-        return Err("interpreted ET_EXEC is unsupported");
+    let self_contained = elf_type == 3
+        && role != Role::Interpreter
+        && tls_header.is_none()
+        && verify_self_contained_pie(input, &image, dynamic, interpreter).is_ok();
+    image.self_contained_pie = self_contained;
+    let path = match (role, interpreter) {
+        (Role::Program, Some((offset, size))) if !self_contained => {
+            let path = input[offset..offset + size]
+                .strip_suffix(&[0])
+                .filter(|p| !p.is_empty() && p.len() < 4096 && !p.contains(&0))
+                .and_then(|p| core::str::from_utf8(p).ok())
+                .ok_or("invalid ELF interpreter path")?;
+            if image.phdr == 0 {
+                return Err("interpreted program needs readable mapped headers");
+            }
+            Some(path)
+        }
+        (Role::Interpreter, None) if elf_type == 3 => None,
+        (Role::Interpreter, _) => return Err("expected an ET_DYN interpreter without PT_INTERP"),
+        _ if self_contained || (elf_type == 2 && dynamic.is_none() && interpreter.is_none()) => {
+            None
+        }
+        _ => return Err("ELF requires a dynamic interpreter"),
+    };
+    if let Some((offset, address, size)) =
+        dynamic.filter(|_| path.is_some() || role == Role::Interpreter)
+        && (!size.is_multiple_of(16)
+            || file_range(&image, address, size)? != offset
+            || !input[offset..offset + size]
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .any(|tag| tag[..8] == [0; 8]))
+    {
+        return Err("invalid PT_DYNAMIC mapping or terminator");
     }
+    if let Some(header) = tls_header {
+        validate_tls(input, header, &image, phoff, phend - phoff)?;
+    }
+    // A dynamic PIE must not occupy page zero. The interpreter is separately
+    // relocated, using a bias satisfying every PT_LOAD alignment.
+    let relocate = if role == Role::Interpreter || (elf_type == 3 && path.is_some()) {
+        bias
+    } else {
+        0
+    };
+    if relocate != 0 {
+        let base = page_end(relocate, alignment)?;
+        highest = highest
+            .checked_add(base)
+            .filter(|end| *end < USER_LIMIT)
+            .ok_or("relocated ELF exceeds user address space")?;
+        for seg in &mut image.segments[..image.count] {
+            seg.vaddr += base;
+        }
+        image.entry += base;
+        if image.phdr != 0 {
+            image.phdr += base;
+        }
+        if role == Role::Interpreter {
+            image.interpreter_base = base;
+        }
+    }
+    // Leave the page immediately after the last load segment unmapped.
     image.stack_bottom = highest.checked_add(page).ok_or("ELF stack overflow")?;
+    let stack_reserve = match abi {
+        ElfAbi::Riscv64 => RV_DISK_STACK_SIZE,
+        // LA validates its actual stack at a separate fixed virtual address.
+        ElfAbi::LoongArch64 => 8192,
+    };
     if image
         .stack_bottom
-        .checked_add(8192)
+        .checked_add(stack_reserve)
         .ok_or("ELF stack overflow")?
         >= USER_LIMIT
     {
         return Err("ELF leaves no user stack space");
     }
-    Ok(image)
+    Ok((image, path))
+}
+
+/// The startup runtime discovers PT_TLS through AT_PHDR. It allocates its own
+/// thread block, copies the initializer, zeroes the tail and installs tp.
+fn validate_tls(
+    input: &[u8],
+    header: usize,
+    image: &Image,
+    phoff: usize,
+    phsize: usize,
+) -> Result<(), &'static str> {
+    let offset = word(input, header + 8)?;
+    let vaddr = word(input, header + 16)?;
+    let filesz = word(input, header + 32)?;
+    let memsz = word(input, header + 40)?;
+    let align = word(input, header + 48)?;
+    if u32_at(input, header + 4)? != 4 || filesz > memsz || memsz > MAX_MAPPED {
+        return Err("invalid TLS template");
+    }
+    if offset
+        .checked_add(filesz)
+        .is_none_or(|end| end > input.len())
+        || vaddr.checked_add(memsz).is_none_or(|end| end > USER_LIMIT)
+    {
+        return Err("TLS template out of bounds");
+    }
+    if align > 1 && (!align.is_power_of_two() || vaddr % align != offset % align) {
+        return Err("invalid TLS alignment");
+    }
+    // Only the initialized prefix is read from the image. In particular, a
+    // pure .tbss template needs no file-backed memory at its p_vaddr.
+    let readable_at = |va: usize, len, file_offset| {
+        image.segments[..image.count].iter().any(|s| {
+            s.flags & 4 != 0
+                && va >= s.vaddr
+                && va + len <= s.vaddr + s.filesz
+                && s.offset + (va - s.vaddr) == file_offset
+        })
+    };
+    if image.phdr == 0 || !readable_at(image.phdr, phsize, phoff) {
+        return Err("TLS requires readable mapped program headers");
+    }
+    if filesz != 0 && !readable_at(vaddr, filesz, offset) {
+        return Err("TLS initializer is not in readable load data");
+    }
+    Ok(())
 }
 
 // Resolve metadata through the validated file-backed PT_LOAD ranges.
@@ -566,6 +876,58 @@ pub(crate) mod tests {
         assert_eq!(image.entry, 0x10100);
     }
     #[test]
+    fn dynamic_program_and_interpreter_have_distinct_runtime_addresses() {
+        let mut data = pie_fixture();
+        // Replace only a dynamic tag; this PIE now needs the real interpreter.
+        put64(&mut data, 512, 1); // DT_NEEDED
+        let (mut main, requested) = parse_program(&data).unwrap();
+        assert_eq!(
+            requested.unwrap().as_bytes(),
+            ElfAbi::Riscv64.interpreter().strip_suffix(&[0]).unwrap()
+        );
+        assert!(!main.self_contained_pie);
+        let main_entry = main.entry;
+        let mut so = data.clone();
+        put32(&mut so, 176, 0); // The interpreter does not request another interpreter.
+        put64(&mut so, 112, 0x1_0000); // PT_LOAD alignment exceeds the page size.
+        let ld = parse_interpreter(&so, &main).unwrap();
+        assert!(ld.interpreter_base.is_multiple_of(0x1_0000));
+        assert!(ld.interpreter_base >= main.stack_bottom);
+        assert!(ld.segments[0].vaddr > main.segments[0].vaddr);
+        assert_ne!(ld.entry, main_entry);
+        main.interpreter_base = ld.interpreter_base;
+        main.stack_bottom = ld.stack_bottom;
+        let stack = main
+            .initial_exec_stack("/test", &[b"test"], &[], 8192, 4096)
+            .unwrap();
+        let aux: Vec<_> = stack.words[4..stack.count]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| (pair[0], pair[1]))
+            .collect();
+        assert!(aux.contains(&(3, main.phdr)));
+        assert!(aux.contains(&(7, ld.interpreter_base)));
+        assert!(aux.contains(&(9, main_entry)));
+        assert!(parse_interpreter(&data, &main).is_err());
+        assert!(parse_interpreter_for(&so, ElfAbi::Riscv64, USER_LIMIT - 4096).is_err());
+        // LP64 and LP64D have incompatible calling conventions. RVC alone
+        // changes instruction encoding, not the ABI of function calls.
+        put32(&mut so, 48, main.flags ^ 1);
+        assert!(parse_interpreter(&so, &main).is_ok());
+        put32(&mut so, 48, main.flags ^ 4);
+        assert_eq!(
+            parse_interpreter(&so, &main).unwrap_err(),
+            "RISC-V interpreter floating-point ABI mismatch"
+        );
+        put32(&mut so, 48, main.flags);
+        put64(&mut so, 112, 3);
+        assert!(parse_interpreter(&so, &main).is_err());
+        data[704] = 0;
+        assert!(parse_program(&data).is_err());
+    }
+
+    #[test]
     fn pie_rejects_linker_work_and_unknown_tags() {
         for tag in [1, 12, 13, 17, 23, 25, 0x1234] {
             let mut v = pie_fixture();
@@ -616,7 +978,7 @@ pub(crate) mod tests {
     fn stack_has_argc_argv_and_terminators() {
         let image = parse(&fixture()).unwrap();
         let stack = image
-            .initial_stack("/musl/basic/write", 8192, 4096)
+            .initial_stack("/musl/basic/write", &[], 8192, 4096)
             .unwrap();
         assert_eq!(stack.sp % 16, 0);
         assert_eq!(&stack.words[..4], &[1, stack.arg_address, 0, 0]);
@@ -628,13 +990,98 @@ pub(crate) mod tests {
         assert!(stack.sp >= image.stack_bottom && stack.sp + stack.count * 8 <= stack.arg_address);
     }
     #[test]
+    fn stack_preserves_multiple_arguments_and_alignment() {
+        let data = pie_fixture_for(ElfAbi::Riscv64);
+        let image = parse_for(&data, ElfAbi::Riscv64, 0).unwrap();
+        let stack = image
+            .initial_stack("iozone", &["-r", "1k", ""], 8192, 4096)
+            .unwrap();
+        let first = stack.arg_address;
+        assert_eq!(
+            &stack.words[..7],
+            &[4, first, first + 7, first + 10, first + 13, 0, 0]
+        );
+        assert_eq!(stack.sp % 16, 0);
+        assert!(
+            image
+                .initial_stack("iozone", &["x"; 33], 8192, 4096)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn exec_stack_separates_argv_envp_and_executable_path() {
+        let image = parse(&fixture()).unwrap();
+        let args: &[&[u8]] = &[b"alias", b"\xff"];
+        let env: &[&[u8]] = &[b"K=V"];
+        let stack = image
+            .initial_exec_stack("bin/echo", args, env, 8192, 4096)
+            .unwrap();
+        let base = stack.arg_address;
+        assert_eq!(&stack.words[..6], &[2, base, base + 6, 0, base + 8, 0]);
+        assert!(
+            stack.words[6..stack.count]
+                .chunks_exact(2)
+                .any(|pair| pair == [31, base + 12])
+        );
+        let mut buf = [0xeeu8; 21];
+        stack
+            .write_exec_strings("bin/echo", args, env, |addr, data| {
+                buf[addr - base..addr - base + data.len()].copy_from_slice(data);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(&buf, b"alias\0\xff\0K=V\0bin/echo\0");
+        let empty = image
+            .initial_exec_stack("echo", &[], &[], 8192, 4096)
+            .unwrap();
+        assert_eq!(&empty.words[..4], &[1, empty.arg_address, 0, 0]);
+        assert!(
+            image
+                .initial_exec_stack("echo", &[b"".as_slice(); 36], &[], 8192, 4096)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn at_random_preserves_full_exec_arguments_and_respects_the_stack_limit() {
+        let image = parse(&fixture()).unwrap();
+        let args = [b"x".as_slice(); 35];
+        let layout = || {
+            image
+                .initial_exec_stack("x", &args, &[], 8192, 4096)
+                .unwrap()
+        };
+        let plain = layout().with_random(image.stack_bottom, None).unwrap();
+        assert_eq!(plain.count, STACK_WORDS);
+        let bytes = *b"0123456789abcdef";
+        let stack = layout()
+            .with_random(image.stack_bottom, Some(bytes))
+            .unwrap();
+        assert_eq!(stack.sp % 16, 0);
+        assert_eq!(
+            &stack.words[..plain.count - 2],
+            &plain.words[..plain.count - 2]
+        );
+        let payload = stack.count - 2;
+        assert_eq!(
+            &stack.words[plain.count - 2..payload],
+            &[25, stack.sp + payload * 8, 0, 0]
+        );
+        assert_eq!(stack.words[payload].to_le_bytes(), bytes[..8]);
+        assert_eq!(stack.words[payload + 1].to_le_bytes(), bytes[8..]);
+        assert!(stack.sp + stack.count * 8 <= stack.arg_address);
+        assert!(layout().with_random(stack.sp + 1, Some(bytes)).is_err());
+    }
+
+    #[test]
     fn bad_initial_args_are_rejected() {
         let image = parse(&fixture()).unwrap();
         for arg in ["", "a\0b"] {
-            assert!(image.initial_stack(arg, 8192, 4096).is_err());
+            assert!(image.initial_stack(arg, &[], 8192, 4096).is_err());
         }
-        assert!(image.initial_stack("write", 0, 4096).is_err());
-        assert!(image.initial_stack("write", usize::MAX, 4096).is_err());
+        assert!(image.initial_stack("write", &[], 0, 4096).is_err());
+        assert!(image.initial_stack("write", &[], usize::MAX, 4096).is_err());
     }
     #[test]
     fn static_exec_is_valid() {
@@ -642,6 +1089,22 @@ pub(crate) mod tests {
         assert_eq!(x.phdr, 0x10040);
         assert_eq!(x.stack_bottom, 0x12000);
     }
+    #[test]
+    fn rv_disk_stack_and_guard_must_fit_below_user_limit() {
+        let mut elf = fixture();
+        // One load page and one guard page flank the low end of the stack.
+        let page = ElfAbi::Riscv64.load_alignment();
+        let base = (USER_LIMIT - 32 * 1024 - 2 * page) as u64;
+        put64(&mut elf, 24, base);
+        put64(&mut elf, 80, base);
+        assert_eq!(parse(&elf).unwrap_err(), "ELF leaves no user stack space");
+        put64(&mut elf, 24, base - page as u64);
+        put64(&mut elf, 80, base - page as u64);
+        let image = parse(&elf).unwrap();
+        assert_eq!(image.stack_bottom, base as usize + page);
+        assert_eq!(image.stack_bottom + RV_DISK_STACK_SIZE, USER_LIMIT - page);
+    }
+
     #[test]
     fn truncated_inputs_do_not_panic() {
         let v = fixture();
@@ -658,9 +1121,73 @@ pub(crate) mod tests {
         put16(&mut v, 16, 3);
         assert!(parse(&v).is_err());
     }
+    fn tls_fixture() -> Vec<u8> {
+        let mut elf = fixture();
+        put16(&mut elf, 56, 2);
+        let tls = 120;
+        put32(&mut elf, tls, 7);
+        put32(&mut elf, tls + 4, 4);
+        put64(&mut elf, tls + 8, 512);
+        put64(&mut elf, tls + 16, 0x10200);
+        put64(&mut elf, tls + 32, 8);
+        put64(&mut elf, tls + 40, 32);
+        put64(&mut elf, tls + 48, 16);
+        elf
+    }
+
     #[test]
-    fn reject_interpreter_and_tls() {
-        for kind in [2, 3, 7] {
+    fn static_rv_tls_program_headers_reach_startup_and_exec() {
+        let elf = tls_fixture();
+        let image = parse(&elf).unwrap();
+        for stack in [
+            image.initial_stack("/tls", &[], 8192, 4096).unwrap(),
+            image
+                .initial_exec_stack("/tls", &[b"/tls"], &[], 8192, 4096)
+                .unwrap(),
+        ] {
+            let aux = stack.words[4..stack.count].as_chunks::<2>().0;
+            assert!(aux.contains(&[3, 0x10040]));
+            assert!(aux.contains(&[4, 56]));
+            assert!(aux.contains(&[5, 2]));
+        }
+        // A pure .tbss template need not have file-backed bytes.
+        let mut tbss = elf;
+        put64(&mut tbss, 152, 0);
+        put64(&mut tbss, 136, 0x11000);
+        assert!(parse(&tbss).is_ok());
+    }
+
+    #[test]
+    fn static_tls_rejects_unreadable_or_inconsistent_metadata() {
+        for (field, value) in [
+            (128, 4096),     // file range outside ELF
+            (136, 0x10400),  // readable bytes at the wrong file offset
+            (136, u64::MAX), // address overflow
+            (152, 33),       // more initialized bytes than template space
+            (168, 3),        // invalid TLS alignment
+        ] {
+            let mut elf = tls_fixture();
+            put64(&mut elf, field, value);
+            assert!(parse(&elf).is_err(), "accepted field {field}={value}");
+        }
+        let mut elf = tls_fixture();
+        put32(&mut elf, 68, 1); // execute-only load contains the header table
+        assert!(parse(&elf).is_err());
+        let mut elf = tls_fixture();
+        put64(&mut elf, 72, 0x100);
+        put64(&mut elf, 80, 0x10100);
+        put64(&mut elf, 96, 0x500);
+        // Template is readable, but the header table would be absent from auxv.
+        assert!(parse(&elf).is_err());
+        let mut elf = tls_fixture();
+        put16(&mut elf, 56, 3);
+        elf.copy_within(120..176, 176);
+        assert!(parse(&elf).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_dynamic_headers() {
+        for kind in [2, 3] {
             let mut v = fixture();
             put16(&mut v, 56, 2);
             put32(&mut v, 120, kind);

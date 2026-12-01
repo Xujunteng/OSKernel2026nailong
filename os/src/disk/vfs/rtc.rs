@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Character devices in the disk suite's pathname namespace.
+use super::{EIO, FileState, Metadata, Result, User, ext4, procfs};
+#[cfg(any(target_arch = "loongarch64", test))]
+use super::{Ext4, ReadAt, errno};
+
+pub(super) const DEV: u32 = procfs::FIRST - 1;
+pub(super) const RTC0: u32 = DEV - 1;
+pub(super) const NULL: u32 = RTC0 - 1;
+pub(super) const ZERO: u32 = NULL - 1;
+pub(super) const URANDOM: u32 = ZERO - 1;
+pub(super) const DEVICE_SLOTS: usize = 4;
+
+pub(crate) type EntropySource = fn(&mut [u8]) -> Result<usize>;
+
+pub(super) fn is_memory_device(inode: u32) -> bool {
+    matches!(inode, NULL | ZERO)
+}
+pub(super) const MAJOR: u32 = 254; // Local character-device assignment, minor 0.
+const RTC_RD_TIME: u32 = 0x8024_7009; // _IOR('p', 9, struct rtc_time)
+const ENOTTY: isize = -25;
+
+#[derive(Clone, Copy)]
+pub(super) struct Rtc {
+    pub(super) directory: u32,
+    pub(super) read_time: fn() -> Option<[u8; 36]>,
+    pub(super) entropy: Option<EntropySource>,
+}
+
+pub(super) type DeviceEntry = (u32, u8, &'static [u8]);
+
+impl Rtc {
+    // Overlay character devices in an existing /dev or supply the directory.
+    pub(super) fn entries(self, parent: u32) -> [Option<DeviceEntry>; DEVICE_SLOTS] {
+        if parent == self.directory {
+            [
+                Some((RTC0, 2, b"rtc0")),
+                Some((NULL, 2, b"null")),
+                Some((ZERO, 2, b"zero")),
+                self.entropy.map(|_| (URANDOM, 2, b"urandom".as_slice())),
+            ]
+        } else if parent == ext4::ROOT && self.directory == DEV {
+            [Some((DEV, 4, b"dev")), None, None, None]
+        } else {
+            [None; DEVICE_SLOTS]
+        }
+    }
+}
+
+pub(super) fn device_number(inode: u32) -> Option<(u32, u32)> {
+    match inode {
+        RTC0 => Some((MAJOR, 0)),
+        NULL => Some((1, 3)),
+        ZERO => Some((1, 5)),
+        URANDOM => Some((1, 9)),
+        _ => None,
+    }
+}
+
+impl FileState {
+    #[cfg(any(target_arch = "loongarch64", test))]
+    pub(crate) fn attach_rtc<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        read_time: fn() -> Option<[u8; 36]>,
+    ) -> Result<()> {
+        self.rtc = match fs.resolve(ext4::ROOT, "/dev", true) {
+            Ok(dir) if dir.is_directory() => Some(Rtc {
+                directory: dir.inode,
+                read_time,
+                entropy: None,
+            }),
+            Ok(_) => None, // Preserve an existing non-directory.
+            Err(ext4::Error::NotFound) => Some(Rtc {
+                directory: DEV,
+                read_time,
+                entropy: None,
+            }),
+            Err(error) => return Err(errno(error)),
+        };
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
+    pub(crate) fn attach_entropy(&mut self, source: Option<EntropySource>) {
+        if let Some(devices) = &mut self.rtc {
+            devices.entropy = source;
+        }
+    }
+
+    pub(super) fn read_entropy<U: User>(&self, address: usize, len: usize) -> Result<usize> {
+        if len == 0 {
+            return Ok(0);
+        }
+        let fill = self
+            .rtc
+            .and_then(|devices| devices.entropy)
+            .ok_or(super::ENODEV)?;
+        let mut bytes = [0; 256];
+        let limit = len.min(bytes.len());
+        let count = fill(&mut bytes[..limit])?;
+        if count == 0 || count > limit {
+            return Err(EIO);
+        }
+        U::store(address, &bytes[..count])?;
+        Ok(count)
+    }
+
+    pub(super) fn ioctl<U: User>(&self, fd: usize, request: usize, arg: usize) -> Result<usize> {
+        let (_, file) = self.open_file(fd)?;
+        // Linux's command is unsigned int. musl may sign-extend its int when
+        // placing RTC_RD_TIME in a 64-bit syscall register.
+        if !matches!(file.object, super::Object::Node(RTC0)) || request as u32 != RTC_RD_TIME {
+            return Err(ENOTTY);
+        }
+        let device = self.rtc.ok_or(ENOTTY)?;
+        let time = (device.read_time)().ok_or(EIO)?;
+        U::store(arg, &time)?;
+        Ok(0)
+    }
+}
+
+pub(super) fn metadata(inode: u32) -> Metadata {
+    let directory = inode == DEV;
+    Metadata {
+        inode,
+        mode: match inode {
+            DEV => 0o40555,
+            NULL | ZERO => 0o20666,
+            _ => 0o20444,
+        },
+        size: 0,
+        uid: 0,
+        gid: 0,
+        links: if directory { 2 } else { 1 },
+        blocks: 0,
+        atime: (0, 0),
+        mtime: (0, 0),
+        ctime: (0, 0),
+    }
+}
+
+/// Encode the RTC_RD_TIME calendar from an already sampled UTC clock.
+#[cfg(any(target_arch = "riscv64", test))]
+pub(crate) fn calendar_from_epoch(seconds: u64) -> Option<[u8; 36]> {
+    let mut bytes = [0; 36];
+    for (out, value) in bytes
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(utc_calendar(seconds)?)
+    {
+        out.copy_from_slice(&value.to_le_bytes());
+    }
+    Some(bytes)
+}
+
+pub(super) fn leap(year: u32) -> bool {
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+}
+
+pub(super) fn month_lengths(year: u32) -> [u32; 12] {
+    [
+        31,
+        28 + u32::from(leap(year)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ]
+}
+
+pub(super) fn utc_calendar(seconds: u64) -> Option<[u32; 9]> {
+    let days_since_epoch = seconds / 86_400;
+    let clock = seconds % 86_400;
+    let mut day_of_year = days_since_epoch;
+    let mut year = 1970u32;
+    // The RV counter is in u64 nanoseconds, through 2554. Bound the calendar
+    // conversion as well so an invalid source cannot hold a syscall open.
+    if days_since_epoch > 600 * 366 {
+        return None;
+    }
+    loop {
+        let days = 365 + u64::from(leap(year));
+        if day_of_year < days {
+            break;
+        }
+        day_of_year -= days;
+        year += 1;
+    }
+    let mut day = day_of_year;
+    let month = month_lengths(year)
+        .into_iter()
+        .map(u64::from)
+        .position(|days| {
+            if day < days {
+                true
+            } else {
+                day -= days;
+                false
+            }
+        })?;
+    Some([
+        (clock % 60) as u32,
+        (clock / 60 % 60) as u32,
+        (clock / 3600) as u32,
+        day as u32 + 1,
+        month as u32,
+        year - 1900,
+        ((days_since_epoch + 4) % 7) as u32,
+        day_of_year as u32 + 1,
+        0,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calendar_from_epoch;
+
+    #[test]
+    fn encodes_the_utc_leap_day_for_rtc_read_time() {
+        let time = calendar_from_epoch(951_827_696).unwrap();
+        assert_eq!(
+            core::array::from_fn::<_, 9, _>(|i| u32::from_le_bytes(time.as_chunks::<4>().0[i])),
+            [56, 34, 12, 29, 1, 100, 2, 60, 0],
+        );
+    }
+}

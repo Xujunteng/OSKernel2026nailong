@@ -13,6 +13,8 @@ use lazy_static::*;
 pub struct FrameTracker {
     /// Physical page owned by this tracker.
     pub ppn: PhysPageNum,
+    #[cfg(feature = "disk-suite")]
+    shared_anon: bool,
 }
 
 impl FrameTracker {
@@ -23,7 +25,11 @@ impl FrameTracker {
         for i in bytes_array {
             *i = 0;
         }
-        Self { ppn }
+        Self {
+            ppn,
+            #[cfg(feature = "disk-suite")]
+            shared_anon: false,
+        }
     }
 }
 
@@ -35,7 +41,12 @@ impl Debug for FrameTracker {
 
 impl Drop for FrameTracker {
     fn drop(&mut self) {
-        frame_dealloc(self.ppn);
+        let mut allocator = FRAME_ALLOCATOR.exclusive_access();
+        #[cfg(feature = "disk-suite")]
+        if self.shared_anon {
+            allocator.shared_anon -= 1;
+        }
+        allocator.dealloc(self.ppn);
     }
 }
 
@@ -46,28 +57,49 @@ trait FrameAllocator {
 }
 /// an implementation for frame allocator
 pub struct StackFrameAllocator {
+    start: usize,
+    #[cfg(feature = "disk-suite")]
+    shared_anon: usize,
     current: usize,
     end: usize,
     recycled: Vec<usize>,
+    // Only private anonymous PTEs use positive reference counts. The free
+    // marker also keeps release of a large sparse mapping linear in its size.
+    #[cfg(feature = "disk-suite")]
+    private_refs: Vec<u32>,
 }
 
 impl StackFrameAllocator {
     pub fn init(&mut self, l: PhysPageNum, r: PhysPageNum) {
+        self.start = l.0;
         self.current = l.0;
         self.end = r.0;
+        #[cfg(feature = "disk-suite")]
+        self.private_refs.resize(self.end - self.start, 0);
         println!("last {} Physical Frames.", self.end - self.current);
     }
 }
 impl FrameAllocator for StackFrameAllocator {
     fn new() -> Self {
         Self {
+            start: 0,
+            #[cfg(feature = "disk-suite")]
+            shared_anon: 0,
             current: 0,
             end: 0,
             recycled: Vec::new(),
+            #[cfg(feature = "disk-suite")]
+            private_refs: Vec::new(),
         }
     }
     fn alloc(&mut self) -> Option<PhysPageNum> {
         if let Some(ppn) = self.recycled.pop() {
+            #[cfg(feature = "disk-suite")]
+            {
+                let count = &mut self.private_refs[ppn - self.start];
+                debug_assert_eq!(*count, u32::MAX);
+                *count = 0;
+            }
             Some(ppn.into())
         } else if self.current == self.end {
             None
@@ -79,9 +111,18 @@ impl FrameAllocator for StackFrameAllocator {
     fn dealloc(&mut self, ppn: PhysPageNum) {
         let ppn = ppn.0;
         // validity check
-        if ppn >= self.current || self.recycled.contains(&ppn) {
-            panic!("Frame ppn={:#x} has not been allocated!", ppn);
+        assert!(
+            (self.start..self.current).contains(&ppn),
+            "invalid frame {ppn:#x}"
+        );
+        #[cfg(feature = "disk-suite")]
+        {
+            let count = &mut self.private_refs[ppn - self.start];
+            assert_eq!(*count, 0, "frame is shared or already free");
+            *count = u32::MAX;
         }
+        #[cfg(not(feature = "disk-suite"))]
+        assert!(!self.recycled.contains(&ppn), "frame already free");
         // recycle
         self.recycled.push(ppn);
     }
@@ -111,9 +152,79 @@ pub fn frame_alloc() -> Option<FrameTracker> {
         .alloc()
         .map(FrameTracker::new)
 }
-/// deallocate a frame
-fn frame_dealloc(ppn: PhysPageNum) {
-    FRAME_ALLOCATOR.exclusive_access().dealloc(ppn);
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn free_frames() -> usize {
+    frame_memory().free
+}
+
+/// Resolve a write into private anonymous memory. Each resident leaf owns
+/// one reference. A missing source denotes the permanent read-only zero page.
+#[cfg(feature = "disk-suite")]
+pub(super) fn make_private_writable(source: Option<PhysPageNum>) -> Option<PhysPageNum> {
+    let mut allocator = FRAME_ALLOCATOR.exclusive_access();
+    let start = allocator.start;
+    if let Some(ppn) = source
+        && allocator.private_refs[ppn.0 - start] == 1
+    {
+        return Some(ppn);
+    }
+    let fresh = allocator.alloc()?;
+    allocator.private_refs[fresh.0 - start] = 1;
+    let bytes = fresh.get_bytes_array();
+    if let Some(ppn) = source {
+        let refs = &mut allocator.private_refs[ppn.0 - start];
+        assert!((2..u32::MAX).contains(refs));
+        bytes.copy_from_slice(ppn.get_bytes_array());
+        *refs -= 1;
+    } else {
+        bytes.fill(0);
+    }
+    Some(fresh)
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn retain_private(ppn: PhysPageNum) {
+    let mut allocator = FRAME_ALLOCATOR.exclusive_access();
+    let index = ppn.0 - allocator.start;
+    let refs = &mut allocator.private_refs[index];
+    // Each independent address space can own at most one reference to this
+    // frame per fork lineage; the suite's PID namespace is much smaller.
+    assert!((1..u32::MAX - 1).contains(refs));
+    *refs += 1;
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn release_private(ppn: PhysPageNum) {
+    let mut allocator = FRAME_ALLOCATOR.exclusive_access();
+    let index = ppn.0 - allocator.start;
+    let refs = &mut allocator.private_refs[index];
+    assert!((1..u32::MAX).contains(refs));
+    *refs -= 1;
+    if *refs == 0 {
+        allocator.dealloc(ppn);
+    }
+}
+
+/// Count a MAP_SHARED anonymous page once for the full lifetime of its backing.
+/// Fork shares the Arc containing this tracker. Only its final drop subtracts it.
+#[cfg(feature = "disk-suite")]
+pub(super) fn alloc_shared_anon() -> Option<FrameTracker> {
+    let mut frame = frame_alloc()?;
+    frame.shared_anon = true;
+    FRAME_ALLOCATOR.exclusive_access().shared_anon += 1;
+    Some(frame)
+}
+
+#[cfg(feature = "disk-suite")]
+pub(crate) fn frame_memory() -> crate::disk::MemoryPages {
+    let a = FRAME_ALLOCATOR.exclusive_access();
+    crate::disk::MemoryPages {
+        total: a.end - a.start,
+        free: a.end - a.current + a.recycled.len(),
+        shared: a.shared_anon,
+        cached: a.shared_anon,
+    }
 }
 
 #[allow(unused)]

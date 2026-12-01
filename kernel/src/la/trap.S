@@ -23,7 +23,7 @@ __la_enter:
     move    $t0, $a0
     ld.d    $t1, $t0, {pc}
     csrwr   $t1, 0x06
-    li.w    $t1, 3
+    move    $t1, $a1
     csrwr   $t1, 0x01
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
         fld.d $f\n, $t0, {fp} + 8 * \n
@@ -39,6 +39,12 @@ __la_enter:
             ld.d $r\n, $t0, 8 * \n
         .endif
     .endr
+    .if {account_cpu}
+        # Sample after restoring the user context, immediately before ERTN.
+        rdtime.d $t1, $zero
+        st.d     $t1, $t0, {user_enter}
+        ld.d     $t1, $t0, 8 * 13
+    .endif
     ld.d    $t0, $t0, 8 * 12
     ertn
 
@@ -51,6 +57,11 @@ __la_exception:
     csrwr   $t1, 0x32
     csrrd   $t0, 0x30
     ld.d    $t0, $t0, 0
+    .if {account_cpu}
+        # Both scratch registers are saved. Exclude register saves and syscall work.
+        rdtime.d $t1, $zero
+        st.d     $t1, $t0, {user_leave}
+    .endif
     .irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
         .if \n != 12 && \n != 13
             st.d $r\n, $t0, 8 * \n
@@ -149,3 +160,20 @@ __la_probe_start:
     li.w    $a7, 82
     syscall 0
 __la_probe_end:
+
+    .balign 4
+    .globl __la_spinner_start
+    .globl __la_spinner_end
+    .globl __la_memory_store
+    .globl __la_memory_load
+__la_spinner_start:
+    st.d   $tp, $sp, -8
+    addi.d $a0, $a0, 1
+    b      __la_spinner_start
+__la_memory_store:
+    st.d   $a0, $sp, -16
+    break  0
+__la_memory_load:
+    ld.d   $a0, $sp, -16
+    break  0
+__la_spinner_end:

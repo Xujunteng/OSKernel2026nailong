@@ -6,7 +6,7 @@ pub(crate) const WRITE: u8 = 1 << 2;
 pub(crate) const USER: u8 = 1 << 4;
 
 // The lower half of Sv39 is reserved for the current ch5 user's mappings.
-const USER_END: usize = 1 << 38;
+pub(crate) const USER_END: usize = 1 << 38;
 
 /// Permission required by the kernel's access to a user buffer.
 #[derive(Clone, Copy)]

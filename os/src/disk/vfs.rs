@@ -1,0 +1,2140 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Filesystem and Linux fd operations shared by the suite runners.
+use super::ext4::{self, Ext4, Metadata, ReadAt};
+use core::{cell::RefCell, time::Duration};
+#[path = "vfs/dir_index.rs"]
+mod dir_index;
+use dir_index::DirIndex;
+#[path = "vfs/fat.rs"]
+mod fat;
+#[path = "vfs/memory.rs"]
+pub(crate) mod memory;
+#[path = "vfs/mount.rs"]
+mod mount;
+#[path = "vfs/musl.rs"]
+mod musl;
+#[path = "vfs/pipe.rs"]
+mod pipe;
+#[path = "vfs/procfs.rs"]
+mod procfs;
+use pipe::{IoError, IoResult, PIPE_BUF, Pipes};
+#[path = "vfs/ram.rs"]
+mod ram;
+#[path = "vfs/rename.rs"]
+mod rename;
+#[path = "vfs/rtc.rs"]
+pub(super) mod rtc;
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[path = "vfs/rv_socket.rs"]
+pub(crate) mod rv_socket;
+
+#[cfg(target_arch = "loongarch64")]
+pub(crate) use rtc::EntropySource;
+#[path = "vfs/statfs.rs"]
+mod statfs;
+#[path = "vfs/times.rs"]
+mod times;
+use ram::{FIRST_INODE, Ram};
+pub(crate) use ram::{FilePage, FilePages};
+
+type Result<T> = core::result::Result<T, isize>;
+
+const ENOENT: isize = -2;
+const EIO: isize = -5;
+const EBADF: isize = -9;
+const EFAULT: isize = -14;
+const EBUSY: isize = -16;
+const ENODEV: isize = -19;
+const EEXIST: isize = -17;
+const ENOTDIR: isize = -20;
+const EISDIR: isize = -21;
+const EINVAL: isize = -22;
+const ENFILE: isize = -23;
+const EMFILE: isize = -24;
+const ESPIPE: isize = -29;
+const EROFS: isize = -30;
+const ERANGE: isize = -34;
+const ENAMETOOLONG: isize = -36;
+const ELOOP: isize = -40;
+const ENOTEMPTY: isize = -39;
+const RAM_COOKIE: u64 = 1 << 32;
+const ENOSYS: isize = -38;
+
+const AT_FDCWD: isize = -100;
+const O_CREAT: usize = 0o100;
+const O_EXCL: usize = 0o200;
+const O_TRUNC: usize = 0o1000;
+const O_APPEND: usize = 0o2000;
+const O_NONBLOCK: usize = 0o4000;
+const O_DIRECTORY: usize = 0o200000;
+const O_NOFOLLOW: usize = 0o400000;
+const O_CLOEXEC: usize = 0o2000000;
+const O_LARGEFILE: usize = 0o100000;
+pub(crate) const MAX_FDS: usize = 128;
+const MAX_FILE_TABLES: usize = 16;
+pub(crate) const PROC_PID_MAX: usize = 1 << 22; // Linux PID_MAX_LIMIT on 64-bit targets.
+// reset() prepares standard I/O before the first case PID is known.
+const UNBOUND_PID: usize = usize::MAX;
+const MAX_PATH: usize = 4096;
+const IO_BYTES: usize = 4096;
+const POLLIN: u16 = 0x001;
+const POLLOUT: u16 = 0x004;
+const POLLERR: u16 = 0x008;
+const POLLHUP: u16 = 0x010;
+const POLLNVAL: u16 = 0x020;
+const POLLRDNORM: u16 = 0x040;
+const POLLWRNORM: u16 = 0x100;
+
+pub(crate) trait User {
+    fn check(address: usize, len: usize, write: bool) -> bool;
+    fn load(address: usize, output: &mut [u8]) -> Result<()>;
+    fn store(address: usize, input: &[u8]) -> Result<()>;
+    fn path(address: usize, output: &mut [u8]) -> Result<&str>;
+    fn console_write(bytes: &[u8]);
+    /// Exclusive upper bound for new descriptors in the calling process.
+    fn nofile_limit() -> usize {
+        MAX_FDS
+    }
+    /// Seconds since the Unix epoch and nanoseconds within that second.
+    fn realtime() -> Option<(i64, u32)> {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Object {
+    Stdin,
+    Console,
+    PipeRead(usize),
+    PipeWrite(usize),
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    Socket(rv_socket::SocketFile),
+    Node(u32),
+}
+
+#[derive(Clone, Copy)]
+struct OpenFile {
+    object: Object,
+    flags: usize,
+    offset: u64,
+    references: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Fd {
+    slot: usize,
+    cloexec: bool,
+}
+
+/// The resolved executable dentry, independent of argv, cwd and descriptors.
+#[derive(Clone, Copy)]
+pub(crate) struct ExecIdentity {
+    inode: u32,
+    parent: u32,
+    name: [u8; 255],
+    len: u8,
+}
+
+#[derive(Clone, Copy)]
+struct ProcessFiles {
+    pid: usize,
+    cwd: u32,
+    descriptors: [Option<Fd>; MAX_FDS],
+}
+
+impl ProcessFiles {
+    const EMPTY: Self = Self {
+        pid: 0,
+        cwd: 0,
+        descriptors: [None; MAX_FDS],
+    };
+}
+
+pub(crate) struct FileState {
+    workspace: Option<&'static str>,
+    processes: [ProcessFiles; MAX_FILE_TABLES],
+    active: usize,
+    files: [Option<OpenFile>; MAX_FDS],
+    ram: Ram,
+    vm_memory: Option<fn() -> memory::MemoryPages>,
+    rtc: Option<rtc::Rtc>,
+    runtime: Option<musl::RuntimeFile>,
+    mount: RefCell<fat::Mount>,
+    pipes: Pipes,
+    proc: procfs::Processes,
+    directory_index: RefCell<DirIndex>,
+}
+
+impl FileState {
+    pub(crate) const fn new(pool: &'static mut FilePages) -> Self {
+        Self {
+            processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
+            active: 0,
+            workspace: None,
+            files: [None; MAX_FDS],
+            ram: Ram::new(pool),
+            vm_memory: None,
+            rtc: None,
+            runtime: None,
+            mount: RefCell::new(fat::Mount::EMPTY),
+            pipes: Pipes::new(),
+            proc: procfs::Processes::EMPTY,
+            directory_index: RefCell::new(DirIndex::new()),
+        }
+    }
+
+    /// The architecture supplies the user VM pool. Only publish memory totals
+    /// when both that pool and the file-page pool can be accounted for.
+    pub(crate) const fn with_vm_memory(mut self, provider: fn() -> memory::MemoryPages) -> Self {
+        self.vm_memory = Some(provider);
+        self
+    }
+
+    pub(crate) fn memory(&self) -> memory::MemoryPages {
+        let files = self.ram.memory();
+        match self.vm_memory {
+            Some(provider) => files.plus(provider()),
+            None => files,
+        }
+    }
+
+    pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
+        fs.inode_limit() < musl::INODE
+    }
+
+    /// Give RV Linux programs the POSIX shared-memory directory expected by
+    /// libc. Objects use ordinary RAM inodes, fds and shared file mappings.
+    #[cfg(any(target_arch = "riscv64", test))]
+    pub(crate) fn start_rv_case<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        cwd: u32,
+        workspace: Option<&'static str>,
+        read_time: fn() -> Option<[u8; 36]>,
+        lp64d: Option<&'static [u8]>,
+    ) -> core::result::Result<(), ext4::Error> {
+        if workspace.is_some() && workspace == self.workspace {
+            return self.start_case(fs, cwd, workspace);
+        }
+        // Resolve lower entries before changing the namespace. Keep an existing
+        // /dev (including a symlink), and install devices alongside /dev/shm.
+        use ext4::Error::NotFound;
+        enum DevDir {
+            Create,
+            Existing { inode: u32, need_shm: bool },
+            Unavailable,
+        }
+        let plan = match fs.child(ext4::ROOT, b"dev") {
+            Err(NotFound) => DevDir::Create,
+            Err(error) => return Err(error),
+            Ok(_) => match fs.resolve(ext4::ROOT, "/dev", true) {
+                Ok(dev) if dev.is_directory() => {
+                    let need_shm = match fs.child(dev.inode, b"shm") {
+                        Ok(_) => false,
+                        Err(NotFound) => true,
+                        Err(error) => return Err(error),
+                    };
+                    DevDir::Existing {
+                        inode: dev.inode,
+                        need_shm,
+                    }
+                }
+                Ok(_) | Err(NotFound) => DevDir::Unavailable,
+                Err(error) => return Err(error),
+            },
+        };
+        self.start_case(fs, cwd, workspace)?;
+        self.install_split_musl(fs, 243, lp64d)?;
+        let (dev, need_shm) = match plan {
+            DevDir::Create => (
+                self.ram
+                    .add(ext4::ROOT, b"dev", 0o040755)
+                    .expect("free directory slot in fresh workspace"),
+                true,
+            ),
+            DevDir::Existing { inode, need_shm } => (inode, need_shm),
+            DevDir::Unavailable => {
+                self.rtc = None;
+                return Ok(());
+            }
+        };
+        if need_shm {
+            self.ram
+                .add(dev, b"shm", 0o041777)
+                .expect("free directory slot in fresh workspace");
+        }
+        self.rtc = Some(rtc::Rtc {
+            directory: dev,
+            read_time,
+            entropy: None,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn start_case<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        cwd: u32,
+        workspace: Option<&'static str>,
+    ) -> core::result::Result<(), ext4::Error> {
+        self.directory_index.get_mut().invalidate();
+        if workspace.is_some() && workspace == self.workspace {
+            // Keep directory entries and file contents, but start the new case
+            // with fresh task tables and release any remaining fd references.
+            for slot in 0..MAX_FILE_TABLES {
+                if self.processes[slot].pid != 0 {
+                    self.active = slot;
+                    self.close_active_process();
+                }
+            }
+        } else {
+            // Keep any image-supplied /tmp entry and its contents. Only a
+            // genuinely absent entry is supplied by the volatile workspace.
+            let need_tmp = match fs.child(ext4::ROOT, b"tmp") {
+                Ok(_) => false,
+                Err(ext4::Error::NotFound) => true,
+                Err(error) => return Err(error),
+            };
+            // An overlay on a RAM directory belongs to this workspace. Its
+            // inode number can be reused for an unrelated file after reset.
+            if self
+                .rtc
+                .is_some_and(|devices| devices.directory >= FIRST_INODE)
+            {
+                self.rtc = None;
+            }
+            self.ram.reset();
+            self.runtime = None;
+            #[cfg(target_arch = "loongarch64")]
+            {
+                self.install_split_musl(fs, 258, None)?;
+                // POSIX shared-memory objects use ordinary files and mappings
+                // in the volatile /dev/shm directory of this workspace.
+                if let Some(dev) = self.rtc.map(|rtc| rtc.directory) {
+                    let missing = if dev == rtc::DEV {
+                        true
+                    } else {
+                        match fs.child(dev, b"shm") {
+                            Ok(_) => false,
+                            Err(ext4::Error::NotFound) => true,
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    if missing {
+                        self.ram
+                            .add(dev, b"shm", 0o041777)
+                            .map_err(|_| ext4::Error::Io)?;
+                    }
+                }
+            }
+            if need_tmp {
+                self.ram
+                    .add(ext4::ROOT, b"tmp", 0o041777)
+                    .expect("fresh RAM workspace has a free directory slot");
+            }
+        }
+        self.workspace = workspace;
+        self.mount.get_mut().clear();
+        self.pipes.reset();
+        self.proc.reset();
+        self.processes.fill(ProcessFiles::EMPTY);
+        self.active = 0;
+        self.processes[0].pid = UNBOUND_PID;
+        self.processes[0].cwd = cwd;
+        // Case boundaries discard all fd tables, including inherited sockets.
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        crate::ipv4::reset();
+        self.files.fill(None);
+        for (fd, object) in [Object::Stdin, Object::Console, Object::Console]
+            .into_iter()
+            .enumerate()
+        {
+            self.install(fd, object, usize::from(fd != 0));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn select_process(&mut self, pid: usize) -> Result<()> {
+        if pid == 0 || pid == UNBOUND_PID {
+            return Err(-3);
+        }
+        if self.processes[0].pid == UNBOUND_PID {
+            self.processes[0].pid = pid;
+            self.proc.bind_executable(0, pid);
+        }
+        self.active = self
+            .processes
+            .iter()
+            .position(|p| p.pid == pid)
+            .ok_or(-3isize)?;
+        Ok(())
+    }
+
+    /// A fork copies descriptors, flags and cwd. The offset and pipe endpoint
+    /// remain in a shared open-file description until the final close.
+    pub(crate) fn fork_process(&mut self, parent: usize, child: usize) -> Result<()> {
+        self.select_process(parent)?;
+        if child == 0 || child == UNBOUND_PID || self.processes.iter().any(|p| p.pid == child) {
+            return Err(EINVAL);
+        }
+        let free = self
+            .processes
+            .iter()
+            .position(|p| p.pid == 0)
+            .ok_or(-11isize)?;
+        let mut table = self.processes[self.active];
+        table.pid = child;
+        for fd in table.descriptors.iter().flatten() {
+            self.files[fd.slot]
+                .as_mut()
+                .expect("open descriptor")
+                .references += 1;
+        }
+        self.processes[free] = table;
+        self.proc.inherit_executable(self.active, free, child);
+        Ok(())
+    }
+
+    pub(crate) fn exit_process(&mut self, pid: usize) {
+        if self.select_process(pid).is_err() {
+            return;
+        }
+        self.close_active_process();
+    }
+
+    fn close_active_process(&mut self) {
+        for fd in 0..MAX_FDS {
+            if self.processes[self.active].descriptors[fd].is_some() {
+                self.close(fd).expect("live descriptor");
+            }
+        }
+        let cwd = self.processes[self.active].cwd;
+        self.processes[self.active] = ProcessFiles::EMPTY;
+        if let Some(exe) = self.proc.drop_executable(self.active) {
+            self.collect(exe.inode);
+        }
+        self.collect(cwd);
+    }
+
+    /// Resolve against this process's cwd and read the complete image without
+    /// allocating a descriptor or changing any open file's offset.
+    pub(crate) fn read_exec<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        path: &str,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let file = self.resolve(fs, self.processes[self.active].cwd, path, true)?;
+        if !file.is_file() || file.mode & 0o111 == 0 {
+            return Err(-13); // EACCES
+        }
+        if file.size > output.len() as u64 {
+            return Err(-27); // EFBIG: this suite's image buffer cannot hold the file.
+        }
+        let size = file.size as usize;
+        let image = &mut output[..size];
+        let n = self.read_node(fs, file.inode, 0, image)?;
+        (n == size).then_some(n).ok_or(EIO)
+    }
+
+    /// Only called after the new image and stack have been validated.
+    pub(crate) fn close_on_exec(&mut self) {
+        for fd in 0..MAX_FDS {
+            if self.processes[self.active].descriptors[fd].is_some_and(|entry| entry.cloexec) {
+                self.close(fd).expect("live close-on-exec descriptor");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset<R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, cwd: u32) {
+        self.start_case(fs, cwd, None).unwrap();
+    }
+
+    pub(crate) fn handles(id: usize) -> bool {
+        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43 | 44 | 46 | 48 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn syscall<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        id: usize,
+        args: [usize; 6],
+    ) -> isize {
+        self.syscall_may_block::<U, R>(fs, id, args)
+            .unwrap_or(ENOSYS)
+    }
+
+    pub(crate) fn pipe_generation(&self) -> u64 {
+        self.pipes.generation
+    }
+
+    /// None requires a scheduler retry with the original arguments. An errno
+    /// (including nonblocking EAGAIN) and partial vector transfers are final.
+    pub(crate) fn syscall_may_block<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        id: usize,
+        args: [usize; 6],
+    ) -> Option<isize> {
+        let [a, b, c, d, ..] = args;
+        let result = match id {
+            63 | 64 | 67 | 68 => self.io::<U, R>(
+                fs,
+                a,
+                b,
+                c,
+                id == 64 || id == 68,
+                (id >= 67).then_some(d as i64),
+            ),
+            // On the native 64-bit Linux ABI, pos_l contains the full offset.
+            65 | 66 | 69 | 70 => self.vector::<U, R>(
+                fs,
+                a,
+                b,
+                c,
+                id == 66 || id == 70,
+                (id >= 69).then_some(d as i64),
+            ),
+            _ => self
+                .ready_syscall::<U, R>(fs, id, args)
+                .map_err(IoError::from),
+        };
+        match result {
+            Ok(value) => Some(value as isize),
+            Err(IoError::Errno(error)) => Some(error),
+            Err(IoError::WouldBlock) => None,
+        }
+    }
+
+    fn ready_syscall<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        id: usize,
+        args: [usize; 6],
+    ) -> Result<usize> {
+        let [a, b, c, d, e, _] = args;
+        match id {
+            17 => self.getcwd::<U, R>(fs, a, b),
+            23 => self.dup::<U>(a, None, 0, false),
+            24 if c & !O_CLOEXEC == 0 && a != b => self.dup::<U>(a, Some(b), 0, c != 0),
+            24 => Err(EINVAL),
+            25 => self.fcntl::<U>(a, b, c),
+            29 => self.ioctl::<U>(a, b, c),
+            34 => self.mkdir::<U, R>(fs, a, b, c as u16),
+            35 => self.unlink::<U, R>(fs, a, b, c),
+            36 => self.symlink_at::<U, R>(fs, a, b, c),
+            38 | 276 => self.rename::<U, R>(fs, a, b, c, d, if id == 38 { 0 } else { e }),
+            39 => self.unmount::<U, R>(fs, a, b),
+            40 => self.mount::<U, R>(fs, a, b, c, d, e),
+            43 => self
+                .metadata_at::<U, R>(fs, AT_FDCWD as usize, a, 0)
+                .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
+            44 => self
+                .fd_metadata(fs, a)
+                .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
+            46 => self.truncate::<U, R>(fs, a, b as i64),
+            48 => self.access_at::<U, R>(fs, a, b, c as u32),
+            49 => self.chdir::<U, R>(fs, a),
+            56 => self.open::<U, R>(fs, a, b, c, d as u16),
+            57 => self.close(a).map(|()| 0),
+            59 => self.pipe::<U>(a, b),
+            61 => self.getdents::<U, R>(fs, a, b, c),
+            62 => self.seek(fs, a, b as i64, c),
+            73 => self.poll::<U>(a, b, c, d),
+            78 => self.read_link::<U, R>(fs, a, b, c, d),
+            79 => self.stat_at::<U, R>(fs, a, b, c, d),
+            80 => self
+                .fd_metadata(fs, a)
+                .and_then(|meta| write_stat::<U>(b, meta)),
+            82 | 83 => self.sync_file(fs, a),
+            88 => self.set_times::<U, R>(fs, a, b, c, d),
+            291 if d & 0x8000_0000 == 0 => self
+                .metadata_at::<U, R>(fs, a, b, c)
+                .and_then(|meta| write_statx::<U>(e, meta)),
+            291 => Err(EINVAL),
+            _ => Err(ENOSYS),
+        }
+    }
+
+    fn fd(&self, fd: usize) -> Result<Fd> {
+        self.processes[self.active]
+            .descriptors
+            .get(fd)
+            .copied()
+            .flatten()
+            .ok_or(EBADF)
+    }
+
+    fn open_file(&self, fd: usize) -> Result<(usize, OpenFile)> {
+        let slot = self.fd(fd)?.slot;
+        Ok((slot, self.files[slot].expect("open description")))
+    }
+
+    pub(super) fn mapping_metadata<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        shared_write: bool,
+    ) -> Result<(Metadata, bool)> {
+        let (_, file) = self.open_file(fd)?;
+        let Object::Node(inode) = file.object else {
+            return Err(ENODEV);
+        };
+        let access = file.flags & 3;
+        if access == 1 || (shared_write && access != 2) {
+            return Err(-13); // EACCES
+        }
+        let meta = self.metadata(fs, inode)?;
+        if !meta.is_file() || procfs::is_proc(inode) || fat::contains(inode) {
+            return Err(ENODEV);
+        }
+        Ok((meta, access == 2))
+    }
+
+    /// Take a reference to one file page without changing the open-file offset.
+    /// The last partial page is zero-padded; whole pages beyond EOF cannot be
+    /// installed by this eager pager. Historical EXT4 media stay read-only.
+    pub(crate) fn map_file_page<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        offset: usize,
+        writable: bool,
+    ) -> Result<FilePage> {
+        if !offset.is_multiple_of(ram::BLOCK) {
+            return Err(EINVAL);
+        }
+        let (meta, may_write) = self.mapping_metadata(fs, fd, writable)?;
+        let inode = meta.inode;
+        if offset as u64 >= meta.size {
+            return Err(-6); // ENXIO
+        }
+        if inode >= FIRST_INODE {
+            let mut page = self.ram.map_ram(inode, offset)?;
+            page.may_write = may_write;
+            return Ok(page);
+        }
+        if writable {
+            return Err(EROFS);
+        }
+        let runtime = self.runtime.filter(|_| inode == musl::INODE);
+        self.ram.map_disk(inode, offset as u64, |data| {
+            let size = match runtime {
+                Some(file) => file.read(offset as u64, data),
+                None => fs.read_file_at(inode, offset as u64, data).map_err(errno)?,
+            };
+            let expected = (meta.size - offset as u64).min(data.len() as u64) as usize;
+            (size == expected).then_some(()).ok_or(EIO)
+        })
+    }
+
+    pub(crate) fn retain_file_page(&mut self, page: FilePage) {
+        self.ram.retain(page);
+    }
+
+    pub(crate) fn release_file_page(&mut self, page: FilePage) {
+        if let Some(inode) = self.ram.release(page) {
+            self.collect(inode);
+        }
+    }
+
+    fn fd_limit<U: User>() -> usize {
+        U::nofile_limit().min(MAX_FDS)
+    }
+
+    fn next_fd<U: User>(&self, minimum: usize) -> Result<usize> {
+        (minimum..Self::fd_limit::<U>())
+            .find(|&fd| self.processes[self.active].descriptors[fd].is_none())
+            .ok_or(EMFILE)
+    }
+
+    fn next_open_fd<U: User>(&self) -> Result<usize> {
+        let fd = self.next_fd::<U>(0)?;
+        if self.files.iter().all(Option::is_some) {
+            return Err(ENFILE);
+        }
+        Ok(fd)
+    }
+
+    fn install(&mut self, fd: usize, object: Object, flags: usize) {
+        let slot = self
+            .files
+            .iter()
+            .position(Option::is_none)
+            .expect("free description");
+        self.files[slot] = Some(OpenFile {
+            object,
+            flags: flags & !O_CLOEXEC,
+            offset: 0,
+            references: 1,
+        });
+        self.processes[self.active].descriptors[fd] = Some(Fd {
+            slot,
+            cloexec: flags & O_CLOEXEC != 0,
+        });
+    }
+
+    fn close(&mut self, fd: usize) -> Result<()> {
+        let slot = self.fd(fd)?.slot;
+        self.processes[self.active].descriptors[fd] = None;
+        let file = self.files[slot].as_mut().expect("open description");
+        file.references -= 1;
+        if file.references == 0 {
+            let object = file.object;
+            self.files[slot] = None;
+            match object {
+                Object::Node(inode) => self.collect(inode),
+                #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+                Object::Socket(socket) => socket.close(),
+                Object::PipeRead(index) => self.pipes.close(index, true),
+                Object::PipeWrite(index) => self.pipes.close(index, false),
+                Object::Stdin | Object::Console => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn dup<U: User>(
+        &mut self,
+        fd: usize,
+        exact: Option<usize>,
+        minimum: usize,
+        cloexec: bool,
+    ) -> Result<usize> {
+        let slot = self.fd(fd)?.slot;
+        let target = if let Some(target) = exact {
+            if target >= Self::fd_limit::<U>() {
+                return Err(EBADF);
+            }
+            if self.processes[self.active].descriptors[target].is_some() {
+                self.close(target)?;
+            }
+            target
+        } else {
+            self.next_fd::<U>(minimum)?
+        };
+        self.files[slot]
+            .as_mut()
+            .expect("open description")
+            .references += 1;
+        self.processes[self.active].descriptors[target] = Some(Fd { slot, cloexec });
+        Ok(target)
+    }
+
+    fn pipe<U: User>(&mut self, ptr: usize, flags: usize) -> Result<usize> {
+        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let first = self.next_fd::<U>(0)?;
+        let second = self.next_fd::<U>(first + 1)?;
+        if self
+            .files
+            .iter()
+            .filter(|slot| slot.is_none())
+            .take(2)
+            .count()
+            != 2
+        {
+            return Err(ENFILE);
+        }
+        let index = self.pipes.free().ok_or(ENFILE)?;
+        let mut result = [0; 8];
+        result[..4].copy_from_slice(&(first as i32).to_le_bytes());
+        result[4..].copy_from_slice(&(second as i32).to_le_bytes());
+        U::store(ptr, &result)?;
+        self.pipes.activate(index);
+        self.install(first, Object::PipeRead(index), flags);
+        self.install(second, Object::PipeWrite(index), flags | 1);
+        Ok(0)
+    }
+
+    fn poll<U: User>(
+        &self,
+        ptr: usize,
+        nfds: usize,
+        timeout: usize,
+        sigmask: usize,
+    ) -> Result<usize> {
+        // The synchronous adapter has no process-level signal mask.
+        if sigmask != 0 {
+            return Err(ENOSYS);
+        }
+        let timeout = Self::poll_timeout::<U>(timeout)?;
+        self.poll_ready::<U>(ptr, nfds, timeout.is_some_and(|limit| limit.is_zero()))?
+            .0
+            .ok_or(ENOSYS)
+    }
+
+    /// Copy the relative timeout before the calling task enters a wait queue.
+    pub(crate) fn poll_timeout<U: User>(timeout: usize) -> Result<Option<Duration>> {
+        if timeout == 0 {
+            return Ok(None);
+        }
+        let mut time = [0; 16];
+        U::load(timeout, &mut time)?;
+        let sec = i64::from_le_bytes(time[..8].try_into().unwrap());
+        let nano = i64::from_le_bytes(time[8..].try_into().unwrap());
+        if sec < 0 || !(0..1_000_000_000).contains(&nano) {
+            return Err(EINVAL);
+        }
+        Ok(Some(Duration::new(sec as u64, nano as u32)))
+    }
+
+    /// Snapshot readiness. None means the caller can release VFS state and
+    /// wait for an event. A zero timeout or an expired deadline returns zero.
+    pub(crate) fn poll_ready<U: User>(
+        &self,
+        ptr: usize,
+        nfds: usize,
+        expired: bool,
+    ) -> Result<(Option<usize>, bool)> {
+        if nfds > MAX_FDS {
+            return Err(EINVAL);
+        }
+        if nfds == 0 {
+            return Ok((expired.then_some(0), false));
+        }
+        let mut frame = [0; MAX_FDS * 8];
+        let frame = &mut frame[..nfds * 8];
+        if !U::check(ptr, frame.len(), true) {
+            return Err(EFAULT);
+        }
+        U::load(ptr, frame)?;
+        let mut count = 0;
+        let mut sockets = false;
+        for item in frame.as_chunks_mut::<8>().0 {
+            let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
+            let requested = u16::from_le_bytes(item[4..6].try_into().unwrap());
+            let events = if fd < 0 {
+                0
+            } else if let Ok((ready, always, is_socket)) = self.fd_events(fd as usize) {
+                sockets |= is_socket;
+                (requested & ready) | always
+            } else {
+                POLLNVAL
+            };
+            count += usize::from(events != 0);
+            item[6..8].copy_from_slice(&events.to_le_bytes());
+        }
+        if count == 0 && !expired {
+            return Ok((None, sockets));
+        }
+        U::store(ptr, frame)?;
+        Ok((Some(count), sockets))
+    }
+
+    /// Readiness and unconditional poll flags from the same descriptor snapshot.
+    fn fd_events(&self, fd: usize) -> Result<(u16, u16, bool)> {
+        let file = self.open_file(fd)?.1;
+        let (ready, always) = match file.object {
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            Object::Socket(socket) => {
+                let (ready, always) = socket.events();
+                return Ok((ready, always, true));
+            }
+            Object::PipeRead(index) => self.pipes.events(index, true),
+            Object::PipeWrite(index) => self.pipes.events(index, false),
+            Object::Node(rtc::RTC0) => (0, 0),
+            // Regular files, console output and suite stdin (EOF) never block.
+            Object::Node(_) | Object::Stdin | Object::Console => {
+                (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM, 0)
+            }
+        };
+        Ok((ready, always, false))
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn select_events(&self, fd: usize) -> Result<[bool; 3]> {
+        let (ready, always, _) = self.fd_events(fd)?;
+        let events = ready | always;
+        Ok([
+            events & (POLLIN | POLLRDNORM | POLLHUP | POLLERR) != 0,
+            events & (POLLOUT | POLLWRNORM | POLLERR) != 0,
+            false, // No current file type signals exceptional/OOB data.
+        ])
+    }
+
+    fn fcntl<U: User>(&mut self, fd: usize, command: usize, arg: usize) -> Result<usize> {
+        let descriptor = self.fd(fd)?;
+        let file = self.files[descriptor.slot]
+            .as_mut()
+            .expect("open description");
+        match command {
+            0 | 1030 if arg < Self::fd_limit::<U>() => {
+                self.dup::<U>(fd, None, arg, command == 1030)
+            }
+            1 => Ok(usize::from(descriptor.cloexec)),
+            2 => {
+                self.processes[self.active].descriptors[fd] = Some(Fd {
+                    cloexec: arg & 1 != 0,
+                    ..descriptor
+                });
+                Ok(0)
+            }
+            3 => Ok(file.flags),
+            4 => {
+                let mask = O_APPEND | O_NONBLOCK;
+                file.flags = (file.flags & !mask) | (arg & mask);
+                Ok(0)
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn base<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize, path: &str) -> Result<u32> {
+        if path.starts_with('/') {
+            return Ok(ext4::ROOT);
+        }
+        if fd as isize == AT_FDCWD {
+            return Ok(self.processes[self.active].cwd);
+        }
+        match self.open_file(fd)?.1.object {
+            Object::Node(inode) if self.metadata(fs, inode)?.is_directory() => Ok(inode),
+            _ => Err(ENOTDIR),
+        }
+    }
+
+    fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
+        if fat::contains(inode) {
+            self.mount.borrow().metadata(inode)
+        } else if inode == musl::INODE {
+            Ok(self.runtime.ok_or(ENOENT)?.metadata())
+        } else if inode == rtc::DEV || rtc::device_number(inode).is_some() {
+            Ok(rtc::metadata(inode))
+        } else if procfs::is_proc(inode) {
+            self.proc.metadata(inode)
+        } else if inode >= FIRST_INODE {
+            self.ram.metadata(inode)
+        } else {
+            fs.metadata(inode).map_err(errno)
+        }
+    }
+
+    fn lookup<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        parent: u32,
+        name: &[u8],
+    ) -> Result<Metadata> {
+        if fat::contains(parent) {
+            return match name {
+                b"." => self.metadata(fs, parent),
+                b".." => {
+                    let parent = self.mounted_parent(fs, parent)?;
+                    self.metadata(fs, parent)
+                }
+                _ => self.mount.borrow_mut().lookup(fs.storage(), parent, name),
+            };
+        }
+        let node = self.lookup_underlying(fs, parent, name)?;
+        let mount = self.mount.borrow();
+        if !matches!(name, b"." | b"..") && node.inode == mount.covered {
+            mount.metadata(fat::FIRST)
+        } else {
+            Ok(node)
+        }
+    }
+
+    fn lookup_underlying<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        parent: u32,
+        name: &[u8],
+    ) -> Result<Metadata> {
+        let directory = self.metadata(fs, parent)?;
+        if !directory.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if name == b"." || (name == b".." && parent == ext4::ROOT) {
+            return Ok(directory);
+        }
+        if parent == ext4::ROOT && name == b"proc" {
+            return self.metadata(fs, procfs::ROOT);
+        }
+        if let Some((inode, _, _)) = self
+            .overlay_entries(parent)
+            .into_iter()
+            .flatten()
+            .find(|(_, _, child)| name == *child)
+        {
+            return self.metadata(fs, inode);
+        }
+        if parent == rtc::DEV && name == b".." {
+            return self.metadata(fs, ext4::ROOT);
+        }
+        if procfs::is_proc(parent) {
+            return self.metadata(
+                fs,
+                self.proc
+                    .lookup(parent, name, self.vm_memory.is_some(), self.active)?,
+            );
+        }
+        if name == b".." && parent >= FIRST_INODE {
+            return self.metadata(fs, self.ram.parent(parent)?);
+        }
+        if let Some(inode) = self.ram.child(parent, name) {
+            return self.metadata(fs, inode);
+        }
+        if parent >= FIRST_INODE || parent == rtc::DEV {
+            return Err(ENOENT);
+        }
+        // A single EXT4 block is cheaper to scan than to index.
+        if directory.size > 4096 {
+            let indexed = self.directory_index.borrow_mut().lookup(fs, parent, name)?;
+            if let Some(inode) = indexed {
+                return fs.metadata(inode.ok_or(ENOENT)?).map_err(errno);
+            }
+        }
+        fs.child(parent, name).map_err(errno)
+    }
+
+    fn check_unmounted(&self, inode: u32) -> Result<()> {
+        if inode == fat::FIRST || self.rtc.is_some_and(|devices| devices.directory == inode) {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    fn overlay_entries(&self, parent: u32) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS + 1] {
+        let mut entries = [None; rtc::DEVICE_SLOTS + 1];
+        if let Some(rtc) = self.rtc {
+            entries[..rtc::DEVICE_SLOTS].copy_from_slice(&rtc.entries(parent));
+        }
+        entries[rtc::DEVICE_SLOTS] = self
+            .runtime
+            .filter(|file| file.parent == parent)
+            .map(|_| (musl::INODE, 8, musl::LP64D_NAME));
+        entries
+    }
+
+    fn resolve<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        base: u32,
+        path: &str,
+        follow: bool,
+    ) -> Result<Metadata> {
+        self.resolve_entry(fs, base, path, follow, None)
+    }
+
+    pub(crate) fn exec_identity<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        path: &str,
+    ) -> Result<ExecIdentity> {
+        let mut identity = ExecIdentity {
+            inode: 0,
+            parent: 0,
+            name: [0; 255],
+            len: 0,
+        };
+        let meta = self.resolve_entry(
+            fs,
+            self.processes[self.active].cwd,
+            path,
+            true,
+            Some(&mut identity),
+        )?;
+        if !meta.is_file() || meta.mode & 0o111 == 0 {
+            return Err(-13);
+        }
+        Ok(identity)
+    }
+
+    fn resolve_entry<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        base: u32,
+        path: &str,
+        follow: bool,
+        identity: Option<&mut ExecIdentity>,
+    ) -> Result<Metadata> {
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
+        if path.len() > MAX_PATH {
+            return Err(ENAMETOOLONG);
+        }
+        let mut pending = [0; MAX_PATH];
+        pending[..path.len()].copy_from_slice(path.as_bytes());
+        let mut len = path.len();
+        let mut parent = if path.starts_with('/') {
+            ext4::ROOT
+        } else {
+            base
+        };
+        let mut cursor = 0;
+        let mut links = 0;
+        let mut target = [0; MAX_PATH];
+        loop {
+            let end = pending[cursor..len]
+                .iter()
+                .position(|&byte| byte == b'/')
+                .map_or(len, |index| cursor + index);
+            if end == cursor {
+                if end == len {
+                    let meta = self.metadata(fs, parent)?;
+                    return meta.is_directory().then_some(meta).ok_or(ENOTDIR);
+                }
+                cursor += 1;
+                continue;
+            }
+            let name = &pending[cursor..end];
+            if name.len() > 255 {
+                return Err(ENAMETOOLONG);
+            }
+            let meta = self.lookup(fs, parent, name)?;
+            if meta.is_symlink() && (follow || end < len) {
+                links += 1;
+                if links > 40 {
+                    return Err(ELOOP);
+                }
+                if let Some(exe) = self.proc.executable(meta.inode) {
+                    // A proc magic link refers to the held file, even when its
+                    // old pathname has been unlinked or now names a new inode.
+                    if end != len {
+                        return Err(ENOTDIR);
+                    }
+                    if let Some(identity) = identity {
+                        *identity = exe;
+                    }
+                    return self.metadata(fs, exe.inode);
+                }
+                let space = target.len() - (len - end);
+                let size = self.link_target(fs, meta, &mut target[..space])?;
+                pending.copy_within(end..len, size);
+                pending[..size].copy_from_slice(&target[..size]);
+                len = size + len - end;
+                cursor = 0;
+                if pending[0] == b'/' {
+                    parent = ext4::ROOT;
+                }
+                continue;
+            }
+            if end == len {
+                if let Some(identity) = identity {
+                    identity.inode = meta.inode;
+                    identity.parent = parent;
+                    identity.len = name.len() as u8;
+                    identity.name[..name.len()].copy_from_slice(name);
+                }
+                return Ok(meta);
+            }
+            parent = meta.inode;
+            cursor = end + 1;
+        }
+    }
+
+    fn parent_and_name<'a, R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        path: &'a str,
+        directory: bool,
+        allow_fat: bool,
+    ) -> Result<(u32, &'a [u8])> {
+        let base = self.base(fs, fd, path)?;
+        if !directory && path.ends_with('/') {
+            return Err(EISDIR);
+        }
+        let trimmed = path.trim_end_matches('/');
+        let (parent, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+        let parent = if parent.is_empty() {
+            self.metadata(fs, base)?
+        } else {
+            self.resolve(fs, base, parent, true)?
+        };
+        if !parent.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if name.is_empty() || matches!(name, "." | "..") {
+            return Err(if path.starts_with('/') && name.is_empty() {
+                EEXIST
+            } else {
+                EINVAL
+            });
+        }
+        if name.len() > 255 {
+            return Err(ENAMETOOLONG);
+        }
+        // Creation, unlink and rename all enter through this parent lookup.
+        if procfs::is_proc(parent.inode)
+            || parent.inode == rtc::DEV
+            || (!allow_fat && fat::contains(parent.inode))
+        {
+            return Err(EROFS);
+        }
+        Ok((parent.inode, name.as_bytes()))
+    }
+
+    fn collect(&mut self, mut inode: u32) {
+        while inode >= FIRST_INODE
+            && !self.proc.keeps_image(|image| image == inode)
+            && !self.processes.iter().any(|p| p.pid != 0 && p.cwd == inode)
+            && !self
+                .files
+                .iter()
+                .flatten()
+                .any(|file| matches!(file.object, Object::Node(number) if number == inode))
+        {
+            let Some(parent) = self.ram.collect(inode) else {
+                break;
+            };
+            inode = parent;
+        }
+    }
+
+    fn mkdir<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        ptr: usize,
+        mode: u16,
+    ) -> Result<usize> {
+        let mut buffer = [0; MAX_PATH];
+        let path = U::path(ptr, &mut buffer)?;
+        let (parent, name) = self.parent_and_name(fs, fd, path, true, false)?;
+        match self.lookup(fs, parent, name) {
+            Ok(_) => Err(EEXIST),
+            Err(ENOENT) => self.ram.add(parent, name, 0x4000 | mode & 0o777).map(|_| 0),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn symlink_at<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        target: usize,
+        dirfd: usize,
+        link: usize,
+    ) -> Result<usize> {
+        let mut target_buf = [0; MAX_PATH];
+        let target = U::path(target, &mut target_buf)?;
+        let mut name_buf = [0; MAX_PATH];
+        let path = U::path(link, &mut name_buf)?;
+        if target.is_empty() || path.is_empty() {
+            return Err(ENOENT);
+        }
+        let (parent, name) = self.parent_and_name(fs, dirfd, path, true, false)?;
+        match self.lookup(fs, parent, name) {
+            Ok(_) => return Err(EEXIST),
+            Err(ENOENT) if path.ends_with('/') => return Err(ENOENT),
+            Err(ENOENT) => (),
+            Err(error) => return Err(error),
+        }
+        self.add_symlink(parent, name, target)
+    }
+
+    fn add_symlink(&mut self, parent: u32, name: &[u8], target: &str) -> Result<usize> {
+        let inode = self.ram.add(parent, name, 0o120777)?;
+        // Store the literal target. Relative paths resolve from the link's own
+        // directory and a currently missing target is valid.
+        if let Err(error) = self.ram.write(inode, 0, target.as_bytes()) {
+            self.ram.detach(inode)?;
+            self.collect(inode);
+            return Err(error);
+        }
+        Ok(0)
+    }
+
+    fn unlink<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        ptr: usize,
+        flags: usize,
+    ) -> Result<usize> {
+        const AT_REMOVEDIR: usize = 0x200;
+        if flags & !AT_REMOVEDIR != 0 {
+            return Err(EINVAL);
+        }
+        let directory = flags == AT_REMOVEDIR;
+        let mut buffer = [0; MAX_PATH];
+        let path = U::path(ptr, &mut buffer)?;
+        let (parent, name) = self.parent_and_name(fs, fd, path, directory, false)?;
+        let meta = self.lookup(fs, parent, name)?;
+        if meta.is_directory() != directory {
+            return Err(if directory { ENOTDIR } else { EISDIR });
+        }
+        self.check_unmounted(meta.inode)?;
+        if meta.inode < FIRST_INODE {
+            return Err(EROFS);
+        }
+        if directory && self.ram.children(meta.inode, 0).next().is_some() {
+            return Err(ENOTEMPTY);
+        }
+        self.ram.detach(meta.inode)?;
+        self.collect(meta.inode);
+        Ok(0)
+    }
+
+    fn truncate<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        size: i64,
+    ) -> Result<usize> {
+        let (_, file) = self.open_file(fd)?;
+        let Object::Node(inode) = file.object else {
+            return Err(EINVAL);
+        };
+        if size < 0 || file.flags & 3 == 0 {
+            return Err(EINVAL);
+        }
+        self.resize_node::<U, R>(fs, inode, size as u64)?;
+        Ok(0)
+    }
+
+    fn resize_node<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        size: u64,
+    ) -> Result<()> {
+        if fat::contains(inode) {
+            self.mount
+                .get_mut()
+                .resize(fs.storage(), inode, size, U::realtime().map(|time| time.0))
+        } else if inode < FIRST_INODE {
+            Err(EROFS)
+        } else {
+            self.ram.truncate(inode, size)
+        }
+    }
+
+    fn open<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        dirfd: usize,
+        pointer: usize,
+        flags: usize,
+        mode: u16,
+    ) -> Result<usize> {
+        let known = 3
+            | O_CREAT
+            | O_EXCL
+            | O_TRUNC
+            | O_APPEND
+            | O_NONBLOCK
+            | O_DIRECTORY
+            | O_NOFOLLOW
+            | O_CLOEXEC
+            | O_LARGEFILE;
+        if flags & !known != 0
+            || flags & 3 == 3
+            || flags & (O_DIRECTORY | O_CREAT) == O_DIRECTORY | O_CREAT
+        {
+            return Err(EINVAL);
+        }
+        let mut path = [0; MAX_PATH];
+        let path = U::path(pointer, &mut path)?;
+        let base = self.base(fs, dirfd, path)?;
+        let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
+        let follow = flags & O_NOFOLLOW == 0 && !exclusive;
+        let fd = self.next_open_fd::<U>()?;
+        let result = self.resolve(fs, base, path, follow);
+        let file = match result {
+            Ok(_) if exclusive => return Err(EEXIST),
+            Ok(file) => file,
+            Err(ENOENT) if flags & O_CREAT != 0 && !path.is_empty() => {
+                let (parent, name) = self.parent_and_name(fs, dirfd, path, false, true)?;
+                // A dangling lower symlink may resolve to another parent. This
+                // profile does not create through it; it never shadows the link.
+                match self.lookup(fs, parent, name) {
+                    Ok(_) => return Err(ENOENT),
+                    Err(ENOENT) => (),
+                    Err(error) => return Err(error),
+                }
+                let inode = if fat::contains(parent) {
+                    self.mount.get_mut().create(fs.storage(), parent, name)?
+                } else {
+                    self.ram.add(parent, name, 0x8000 | mode & 0o777)?
+                };
+                self.metadata(fs, inode)?
+            }
+            Err(error) => return Err(error),
+        };
+        if file.is_symlink() {
+            return Err(ELOOP);
+        }
+        if flags & O_DIRECTORY != 0 && !file.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if file.is_directory() && flags & (3 | O_TRUNC) != 0 {
+            return Err(EISDIR);
+        }
+        if !rtc::is_memory_device(file.inode)
+            && file.inode < FIRST_INODE
+            && flags & (3 | O_TRUNC) != 0
+        {
+            if !fat::contains(file.inode) || !self.mount.get_mut().writable() {
+                return Err(EROFS);
+            }
+            if file.mode & 0o222 == 0 {
+                return Err(-13); // EACCES
+            }
+        }
+        if !file.is_file() && !file.is_directory() && rtc::device_number(file.inode).is_none() {
+            return Err(EINVAL);
+        }
+        if flags & O_TRUNC != 0 && !rtc::is_memory_device(file.inode) {
+            self.resize_node::<U, R>(fs, file.inode, 0)?;
+        }
+        self.install(
+            fd,
+            Object::Node(file.inode),
+            flags & !(O_CREAT | O_EXCL | O_TRUNC),
+        );
+        Ok(fd)
+    }
+
+    fn chdir<U: User, R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, ptr: usize) -> Result<usize> {
+        let mut path = [0; MAX_PATH];
+        let path = U::path(ptr, &mut path)?;
+        let meta = self.resolve(fs, self.processes[self.active].cwd, path, true)?;
+        if !meta.is_directory() {
+            return Err(ENOTDIR);
+        }
+        let old = self.processes[self.active].cwd;
+        self.processes[self.active].cwd = meta.inode;
+        self.collect(old);
+        Ok(0)
+    }
+
+    fn getcwd<U: User, R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        ptr: usize,
+        capacity: usize,
+    ) -> Result<usize> {
+        let mut result = [0; MAX_PATH];
+        let cwd = self.processes[self.active].cwd;
+        let start = self.directory_path(fs, cwd, &mut result, false)?;
+        let bytes = &result[start..];
+        if bytes.len() > capacity {
+            return Err(ERANGE);
+        }
+        U::store(ptr, bytes)?;
+        Ok(bytes.len())
+    }
+
+    #[inline(never)]
+    fn directory_path<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        mut directory: u32,
+        result: &mut [u8; MAX_PATH],
+        allow_detached: bool,
+    ) -> Result<usize> {
+        let mut cursor = result.len() - 1;
+        while directory != ext4::ROOT {
+            if directory == fat::FIRST {
+                directory = self.mount.borrow().covered;
+                continue;
+            }
+            if directory >= FIRST_INODE
+                || procfs::is_proc(directory)
+                || directory == rtc::DEV
+                || fat::contains(directory)
+            {
+                let mut pid_name = [0; 10];
+                let mut fat_name = [0; 255];
+                let (name, parent) = if fat::contains(directory) {
+                    let mount = self.mount.borrow();
+                    let length = mount.name(directory, &mut fat_name)?;
+                    (&fat_name[..length], mount.parent(directory)?)
+                } else if directory == rtc::DEV {
+                    (b"dev".as_slice(), ext4::ROOT)
+                } else if procfs::is_proc(directory) {
+                    self.proc.dir_name(directory, &mut pid_name)?
+                } else {
+                    (
+                        if allow_detached {
+                            self.ram.entry_name(directory)?.0
+                        } else {
+                            self.ram.linked_name(directory)?
+                        },
+                        self.ram.parent(directory)?,
+                    )
+                };
+                if name.len() >= cursor {
+                    return Err(ENAMETOOLONG);
+                }
+                cursor -= name.len();
+                result[cursor..cursor + name.len()].copy_from_slice(name);
+                cursor -= 1;
+                result[cursor] = b'/';
+                directory = parent;
+                continue;
+            }
+            let parent = self.lookup(fs, directory, b"..")?.inode;
+            let mut found = false;
+            let mut overflow = false;
+            fs.read_directory(parent, 0, |entry| {
+                if entry.inode != directory || matches!(entry.name, b"." | b"..") {
+                    return true;
+                }
+                if entry.name.len() >= cursor {
+                    overflow = true;
+                    return false;
+                }
+                cursor -= entry.name.len();
+                result[cursor..cursor + entry.name.len()].copy_from_slice(entry.name);
+                cursor -= 1;
+                result[cursor] = b'/';
+                found = true;
+                false
+            })
+            .map_err(errno)?;
+            if overflow {
+                return Err(ENAMETOOLONG);
+            }
+            if !found || parent == directory {
+                return Err(ENOENT);
+            }
+            directory = parent;
+        }
+        if cursor == result.len() - 1 {
+            cursor -= 1;
+            result[cursor] = b'/';
+        }
+        Ok(cursor)
+    }
+
+    fn seek<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        delta: i64,
+        whence: usize,
+    ) -> Result<usize> {
+        let (slot, file) = self.open_file(fd)?;
+        let Object::Node(inode) = file.object else {
+            return Err(ESPIPE);
+        };
+        if matches!(inode, rtc::RTC0 | rtc::URANDOM) {
+            return Err(ESPIPE);
+        }
+        if rtc::is_memory_device(inode) && whence <= 2 {
+            return Ok(0);
+        }
+        let meta = self.metadata(fs, inode)?;
+        if meta.is_directory() && !(whence == 0 && delta == 0) && !(whence == 1 && delta == 0) {
+            return Err(EINVAL);
+        }
+        let base = match whence {
+            0 => 0,
+            1 => file.offset,
+            2 => meta.size,
+            _ => return Err(EINVAL),
+        };
+        let offset = base
+            .checked_add_signed(delta)
+            .filter(|&value| value <= i64::MAX as u64)
+            .ok_or(EINVAL)?;
+        self.files[slot].as_mut().expect("open description").offset = offset;
+        Ok(offset as usize)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn io<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        ptr: usize,
+        len: usize,
+        write: bool,
+        offset: Option<i64>,
+    ) -> IoResult {
+        let (slot, file) = self.open_file(fd)?;
+        if (write && file.flags & 3 == 0) || (!write && file.flags & 3 == 1) {
+            return Err(EBADF.into());
+        }
+        let position = match offset {
+            Some(value) if value < 0 => return Err(EINVAL.into()),
+            Some(value) => value as u64,
+            None => file.offset,
+        };
+        if let Object::Node(inode) = file.object
+            && rtc::is_memory_device(inode)
+        {
+            if write {
+                let count = len.min(0x7fff_f000);
+                return if count == 0 || U::check(ptr, count, false) {
+                    Ok(count)
+                } else {
+                    Err(EFAULT.into())
+                };
+            }
+            if inode == rtc::NULL {
+                return Ok(0);
+            }
+            let count = len.min(IO_BYTES);
+            if count != 0 {
+                U::store(ptr, &[0; IO_BYTES][..count])?;
+            }
+            return Ok(count);
+        }
+        let mut buffer = [0; IO_BYTES];
+        let large = len > PIPE_BUF;
+        let len = len.min(buffer.len());
+        let bytes = &mut buffer[..len];
+        let count = match file.object {
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            Object::Socket(_) => return Err(ESPIPE.into()), // Sockets do not support positioned I/O.
+            Object::Stdin if offset.is_none() => 0, // Suite stdin is attached to /dev/null.
+            Object::Console if offset.is_none() => {
+                U::load(ptr, bytes)?;
+                U::console_write(bytes);
+                len
+            }
+            Object::Stdin | Object::Console => return Err(ESPIPE.into()),
+            Object::PipeRead(index) if offset.is_none() => {
+                let count = self
+                    .pipes
+                    .peek(index, bytes, file.flags & O_NONBLOCK != 0)?;
+                U::store(ptr, &bytes[..count])?;
+                self.pipes.consume(index, count);
+                return Ok(count);
+            }
+            Object::PipeWrite(index) if offset.is_none() => {
+                U::load(ptr, bytes)?;
+                return self
+                    .pipes
+                    .push(index, bytes, file.flags & O_NONBLOCK != 0, large);
+            }
+            Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ESPIPE.into()),
+            Object::Node(rtc::URANDOM) => {
+                if offset.is_some() {
+                    return Err(ESPIPE.into());
+                }
+                return self.read_entropy::<U>(ptr, len).map_err(Into::into);
+            }
+            Object::Node(rtc::RTC0) => {
+                // Raw RTC reads wait for interrupts. Only calendar ioctls are supported.
+                return Err((if offset.is_some() { ESPIPE } else { -95 }).into());
+            }
+            Object::Node(inode) => {
+                let meta = self.metadata(fs, inode)?;
+                if meta.is_directory() {
+                    return Err(EISDIR.into());
+                }
+                if write {
+                    if len == 0 {
+                        return Ok(0);
+                    }
+                    if !fat::contains(inode) && inode < FIRST_INODE {
+                        return Err(EROFS.into());
+                    }
+                    U::load(ptr, bytes)?;
+                    let position = if file.flags & O_APPEND != 0 {
+                        meta.size
+                    } else {
+                        position
+                    };
+                    let count = if fat::contains(inode) {
+                        self.mount.get_mut().write(
+                            fs.storage(),
+                            inode,
+                            position,
+                            bytes,
+                            U::realtime().map(|time| time.0),
+                        )?
+                    } else {
+                        self.ram.write(inode, position, bytes)?
+                    };
+                    if offset.is_none() {
+                        self.files[slot].as_mut().expect("open description").offset =
+                            position + count as u64;
+                    }
+                    return Ok(count);
+                }
+                let count = self.read_node(fs, inode, position, bytes)?;
+                U::store(ptr, &bytes[..count])?;
+                count
+            }
+        };
+        if offset.is_none() {
+            self.files[slot].as_mut().expect("open description").offset = position + count as u64;
+        }
+        Ok(count)
+    }
+
+    pub(super) fn read_node<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        if fat::contains(inode) {
+            self.mount
+                .borrow()
+                .read(fs.storage(), inode, offset, output)
+        } else if inode == musl::INODE {
+            Ok(self.runtime.ok_or(ENOENT)?.read(offset, output))
+        } else if inode == procfs::MOUNTS {
+            self.read_mounts(fs, offset, output)
+        } else if procfs::is_proc(inode) {
+            self.proc.read(inode, offset, output, || self.memory())
+        } else if inode >= FIRST_INODE {
+            self.ram.read(inode, offset, output)
+        } else {
+            fs.read_file_at(inode, offset, output).map_err(errno)
+        }
+    }
+
+    fn vector<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        ptr: usize,
+        vectors: usize,
+        write: bool,
+        offset: Option<i64>,
+    ) -> IoResult {
+        if offset.is_some_and(|position| position < 0) {
+            return Err(EINVAL.into());
+        }
+        let (_, file) = self.open_file(fd)?;
+        if (write && file.flags & 3 == 0) || (!write && file.flags & 3 == 1) {
+            return Err(EBADF.into());
+        }
+        if vectors > 1024 {
+            return Err(EINVAL.into());
+        }
+        if offset.is_some() && !matches!(file.object, Object::Node(_)) {
+            return Err(ESPIPE.into());
+        }
+        if !U::check(ptr, vectors * 16, false) {
+            return Err(EFAULT.into());
+        }
+        // A writev of up to PIPE_BUF is one pipe write, even with many vectors.
+        if write && let Object::PipeWrite(index) = file.object {
+            let mut buffer = [0; PIPE_BUF];
+            let mut used = 0;
+            let mut large = false;
+            for vector in 0..vectors {
+                let (address, len) = read_iovec::<U>(ptr + vector * 16)?;
+                let copy = len.min(buffer.len() - used);
+                if copy > 0 {
+                    U::load(address, &mut buffer[used..used + copy])?;
+                }
+                used += copy;
+                if copy < len {
+                    large = true;
+                    break;
+                }
+            }
+            return self
+                .pipes
+                .push(index, &buffer[..used], file.flags & O_NONBLOCK != 0, large);
+        }
+        let mut total = 0;
+        for index in 0..vectors {
+            let (base, len) = read_iovec::<U>(ptr + index * 16)?;
+            if len == 0 {
+                continue;
+            }
+            let position = match offset {
+                Some(start) => match start.checked_add(total as i64) {
+                    Some(position) => Some(position),
+                    None if total != 0 => break,
+                    None => return Err(EINVAL.into()),
+                },
+                None => None,
+            };
+            match self.io::<U, R>(fs, fd, base, len, write, position) {
+                Ok(count) => {
+                    total += count;
+                    if count < len {
+                        break;
+                    }
+                }
+                Err(_) if total != 0 => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(total)
+    }
+
+    fn sync_file<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<usize> {
+        match self.open_file(fd)?.1.object {
+            Object::Node(inode) if fat::contains(inode) => {
+                self.mount.borrow().flush(fs.storage())?;
+                Ok(0)
+            }
+            Object::Node(inode) if rtc::device_number(inode).is_none() => Ok(0),
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn getdents<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        ptr: usize,
+        capacity: usize,
+    ) -> Result<usize> {
+        let (slot, file) = self.open_file(fd)?;
+        let Object::Node(inode) = file.object else {
+            return Err(ENOTDIR);
+        };
+        if !self.metadata(fs, inode)?.is_directory() {
+            return Err(ENOTDIR);
+        }
+        let mut buffer = [0; IO_BYTES];
+        let capacity = capacity.min(buffer.len());
+        let mut used = 0;
+        let mut full = false;
+        let mut emit = |inode: u32, kind: u8, name: &[u8], next: u64| {
+            let length = (19 + name.len() + 1).next_multiple_of(8);
+            if length > capacity - used {
+                full = true;
+                return false;
+            }
+            let record = &mut buffer[used..used + length];
+            record[..8].copy_from_slice(&u64::from(inode).to_le_bytes());
+            record[8..16].copy_from_slice(&next.to_le_bytes());
+            record[16..18].copy_from_slice(&(length as u16).to_le_bytes());
+            record[18] = kind;
+            record[19..19 + name.len()].copy_from_slice(name);
+            used += length;
+            true
+        };
+        let mut next = file.offset;
+        // Disk entries precede the root's mount point and then RAM entries.
+        // The mount-point cookie is beyond the maximum EXT4 directory size.
+        const DEVICE_COOKIE: u64 = RAM_COOKIE - (rtc::DEVICE_SLOTS + 1) as u64;
+        const MOUNT_COOKIE: u64 = DEVICE_COOKIE - 1;
+        let devices = self.overlay_entries(inode);
+        if fat::contains(inode) {
+            let parent = self.mounted_parent(fs, inode)?;
+            next =
+                self.mount
+                    .borrow_mut()
+                    .directory(fs.storage(), inode, next, parent, &mut emit)?;
+        } else if procfs::is_proc(inode) {
+            next = self.proc.entries(
+                inode,
+                next,
+                self.vm_memory.is_some(),
+                self.active,
+                &mut emit,
+            );
+        } else if inode == rtc::DEV {
+            if next == 0 && emit(inode, 4, b".", 1) {
+                next = 1;
+            }
+            if next == 1 && emit(ext4::ROOT, 4, b"..", DEVICE_COOKIE) {
+                next = DEVICE_COOKIE;
+            }
+        } else if inode >= FIRST_INODE {
+            if next == 0 && emit(inode, 4, b".", 1) {
+                next = 1;
+            }
+            if next == 1 && emit(self.ram.parent(inode)?, 4, b"..", DEVICE_COOKIE) {
+                next = DEVICE_COOKIE;
+            }
+        } else if next < MOUNT_COOKIE {
+            next = fs
+                .read_directory(inode, next, |entry| {
+                    if (inode == ext4::ROOT && entry.name == b"proc")
+                        || devices
+                            .iter()
+                            .flatten()
+                            .any(|(_, _, name)| entry.name == *name)
+                    {
+                        return true; // The mount point shadows any lower entry.
+                    }
+                    let kind = [0, 8, 4, 2, 6, 1, 12, 10][usize::from(entry.kind)];
+                    emit(entry.inode, kind, entry.name, entry.next)
+                })
+                .map_err(errno)?;
+            if next == self.metadata(fs, inode)?.size {
+                next = MOUNT_COOKIE;
+            }
+        }
+        if next == MOUNT_COOKIE
+            && (inode != ext4::ROOT || emit(procfs::ROOT, 4, b"proc", DEVICE_COOKIE))
+        {
+            next = DEVICE_COOKIE;
+        }
+        while (DEVICE_COOKIE..RAM_COOKIE).contains(&next) {
+            let slot = (next - DEVICE_COOKIE) as usize;
+            if devices[slot].is_some_and(|(child, kind, name)| !emit(child, kind, name, next + 1)) {
+                break;
+            }
+            next += 1;
+        }
+        if !procfs::is_proc(inode) && !fat::contains(inode) && next >= RAM_COOKIE {
+            for (index, child, kind, name) in self.ram.children(inode, (next - RAM_COOKIE) as usize)
+            {
+                let cookie = RAM_COOKIE + index as u64 + 1;
+                if !emit(child, kind, name, cookie) {
+                    break;
+                }
+                next = cookie;
+            }
+        }
+        if full && used == 0 {
+            return Err(EINVAL);
+        }
+        U::store(ptr, &buffer[..used])?;
+        self.files[slot].as_mut().expect("open description").offset = next;
+        Ok(used)
+    }
+
+    fn fd_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Metadata> {
+        let (_, file) = self.open_file(fd)?;
+        let Object::Node(inode) = file.object else {
+            return Err(EBADF);
+        };
+        self.metadata(fs, inode)
+    }
+
+    /// Read a complete target so that pathname expansion cannot silently follow
+    /// a truncated name. Only readlinkat truncates, at the userspace copy.
+    fn link_target<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        meta: Metadata,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        if !meta.is_symlink() {
+            return Err(EINVAL);
+        }
+        if let Some(result) = self.proc.self_target(meta.inode, self.active, output) {
+            return result;
+        }
+        if let Some(exe) = self.proc.executable(meta.inode) {
+            return self.exe_path(fs, exe, output);
+        }
+        if meta.size > output.len() as u64 {
+            return Err(ENAMETOOLONG);
+        }
+        if meta.inode >= FIRST_INODE {
+            self.ram.read(meta.inode, 0, output)
+        } else {
+            fs.read_link(meta.inode, output).map_err(errno)
+        }
+    }
+
+    #[inline(never)]
+    fn exe_path<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        exe: ExecIdentity,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let (parent, name, linked) = if exe.inode >= FIRST_INODE {
+            let (name, linked) = self.ram.entry_name(exe.inode)?;
+            (self.ram.parent(exe.inode)?, name, linked)
+        } else {
+            (exe.parent, &exe.name[..usize::from(exe.len)], true)
+        };
+        let mut path = [0; MAX_PATH];
+        let start = self.directory_path(fs, parent, &mut path, true)?;
+        let directory = &path[start..path.len() - 1];
+        let sep = if parent == ext4::ROOT { &b""[..] } else { b"/" };
+        let suffix = if linked { &b""[..] } else { b" (deleted)" };
+        let parts = [directory, sep, name, suffix];
+        let mut offset = 0;
+        for part in parts {
+            let end = offset + part.len();
+            output
+                .get_mut(offset..end)
+                .ok_or(ENAMETOOLONG)?
+                .copy_from_slice(part);
+            offset = end;
+        }
+        Ok(offset)
+    }
+
+    fn read_link<U: User, R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        path: usize,
+        output: usize,
+        capacity: usize,
+    ) -> Result<usize> {
+        if capacity == 0 {
+            return Err(EINVAL);
+        }
+        let mut buffer = [0; MAX_PATH];
+        let path = U::path(path, &mut buffer)?;
+        let base = self.base(fs, fd, path)?;
+        let meta = self.resolve(fs, base, path, false)?;
+        let count = self.link_target(fs, meta, &mut buffer)?.min(capacity);
+        U::store(output, &buffer[..count])?;
+        Ok(count)
+    }
+
+    // Linux faccessat takes three arguments and follows the final symlink.
+    fn access_at<U: User, R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        dirfd: usize,
+        path: usize,
+        mode: u32,
+    ) -> Result<usize> {
+        const X_OK: u32 = 1;
+        const W_OK: u32 = 2;
+        const R_OK: u32 = 4;
+        if mode & !(R_OK | W_OK | X_OK) != 0 {
+            return Err(EINVAL);
+        }
+        let node = self.metadata_at::<U, R>(fs, dirfd, path, 0)?;
+        // All suite tasks run as root. They bypass DAC for reads, writes and
+        // directory searches; executing a file still requires an execute bit.
+        if mode & X_OK != 0 && !node.is_directory() && node.mode & 0o111 == 0 {
+            return Err(-13); // EACCES
+        }
+        // RAM is writable and ordinary lower directories accept new names in
+        // the RAM overlay. Existing lower files and the device/proc views are
+        // read-only, matching open and parent_and_name.
+        if mode & W_OK != 0 && fat::contains(node.inode) {
+            if !self.mount.borrow().writable() {
+                return Err(EROFS);
+            }
+            if node.mode & 0o222 == 0 {
+                return Err(-13); // EACCES: FAT read-only attribute.
+            }
+        } else if mode & W_OK != 0
+            && !rtc::is_memory_device(node.inode)
+            && node.inode < FIRST_INODE
+            && (!node.is_directory() || procfs::is_proc(node.inode) || node.inode == rtc::DEV)
+        {
+            return Err(EROFS);
+        }
+        Ok(0)
+    }
+
+    fn stat_at<U: User, R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        path: usize,
+        ptr: usize,
+        flags: usize,
+    ) -> Result<usize> {
+        write_stat::<U>(ptr, self.metadata_at::<U, R>(fs, fd, path, flags)?)
+    }
+
+    fn metadata_at<U: User, R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        path: usize,
+        flags: usize,
+    ) -> Result<Metadata> {
+        const NOFOLLOW: usize = 0x100;
+        const EMPTY_PATH: usize = 0x1000;
+        const NO_AUTOMOUNT: usize = 0x800;
+        const SYNC_TYPE: usize = 0x6000;
+        if flags & !(NOFOLLOW | EMPTY_PATH | NO_AUTOMOUNT | SYNC_TYPE) != 0
+            || flags & SYNC_TYPE == SYNC_TYPE
+        {
+            return Err(EINVAL);
+        }
+        let mut buffer = [0; MAX_PATH];
+        let path = U::path(path, &mut buffer)?;
+        if path.is_empty() {
+            if flags & EMPTY_PATH == 0 {
+                return Err(ENOENT);
+            }
+            if fd as isize == AT_FDCWD {
+                return self.metadata(fs, self.processes[self.active].cwd);
+            }
+            return self.fd_metadata(fs, fd);
+        }
+        let base = self.base(fs, fd, path)?;
+        self.resolve(fs, base, path, flags & NOFOLLOW == 0)
+    }
+}
+
+fn read_iovec<U: User>(address: usize) -> Result<(usize, usize)> {
+    let mut entry = [0; 16];
+    U::load(address, &mut entry)?;
+    let base = usize::from_le_bytes(entry[..8].try_into().unwrap());
+    let len = usize::from_le_bytes(entry[8..].try_into().unwrap());
+    Ok((base, len))
+}
+
+fn write_stat<U: User>(ptr: usize, meta: Metadata) -> Result<usize> {
+    let mut bytes = [0; 128];
+    // The registered device numbers fit the low Linux major and minor fields.
+    if let Some((major, minor)) = rtc::device_number(meta.inode) {
+        bytes[32..40].copy_from_slice(&((u64::from(major) << 8) | u64::from(minor)).to_le_bytes());
+    }
+    for (offset, value) in [
+        (8, meta.inode as u64),
+        (48, meta.size),
+        (64, meta.blocks),
+        (72, meta.atime.0 as u64),
+        (80, meta.atime.1 as u64),
+        (88, meta.mtime.0 as u64),
+        (96, meta.mtime.1 as u64),
+        (104, meta.ctime.0 as u64),
+        (112, meta.ctime.1 as u64),
+    ] {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    for (offset, value) in [
+        (16, u32::from(meta.mode)),
+        (20, u32::from(meta.links)),
+        (24, meta.uid),
+        (28, meta.gid),
+        (56, 4096u32),
+    ] {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    U::store(ptr, &bytes)?;
+    Ok(0)
+}
+
+fn write_statx<U: User>(ptr: usize, meta: Metadata) -> Result<usize> {
+    let mut bytes = [0; 256];
+    // Linux statx writes the device major and minor as separate u32s.
+    if let Some((major, minor)) = rtc::device_number(meta.inode) {
+        bytes[128..132].copy_from_slice(&major.to_le_bytes());
+        bytes[132..136].copy_from_slice(&minor.to_le_bytes());
+    }
+    for (offset, value) in [
+        (0, 0x07ffu32),
+        (4, 4096),
+        (16, u32::from(meta.links)),
+        (20, meta.uid),
+        (24, meta.gid),
+    ] {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[28..30].copy_from_slice(&meta.mode.to_le_bytes());
+    for (offset, value) in [
+        (32, u64::from(meta.inode)),
+        (40, meta.size),
+        (48, meta.blocks),
+    ] {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    for (offset, (seconds, nanos)) in [(64, meta.atime), (96, meta.ctime), (112, meta.mtime)] {
+        bytes[offset..offset + 8].copy_from_slice(&seconds.to_le_bytes());
+        bytes[offset + 8..offset + 12].copy_from_slice(&nanos.to_le_bytes());
+    }
+    U::store(ptr, &bytes)?;
+    Ok(0)
+}
+
+fn errno(error: ext4::Error) -> isize {
+    match error {
+        ext4::Error::NotFound => ENOENT,
+        ext4::Error::NotDirectory => ENOTDIR,
+        ext4::Error::NotRegularFile => EISDIR,
+        ext4::Error::InvalidPath => EINVAL,
+        ext4::Error::SymlinkLoop => ELOOP,
+        _ => EIO,
+    }
+}

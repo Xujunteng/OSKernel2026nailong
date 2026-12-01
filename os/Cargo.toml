@@ -15,14 +15,20 @@ xmas-elf = "0.7.0"
 log = "0.4"
 sbi-rt = { version = "0.0.2", features = ["legacy"] }
 fdt = "0.2.0-alpha2"
+smoltcp = { version = "=0.12.0", default-features = false, features = ["alloc", "medium-ip", "medium-ethernet", "proto-ipv4", "socket-udp", "socket-tcp"], optional = true }
 
 [profile.release]
 debug = true
 
 [features]
+rv-entropy = []
+timer-platform = []
+net-platform = ["dep:smoltcp"]
 boot-panic = []
 boot-hang = []
 boot-fault = []
 disk-readonly = []
 disk-firstcase = ["disk-readonly"]
 disk-two-cases = ["disk-firstcase"]
+disk-suite = ["disk-firstcase", "dep:smoltcp"]
+rv-musl-lp64d = ["disk-suite"]

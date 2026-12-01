@@ -1,8 +1,9 @@
 //! Reused from team C: Xujunteng/OSKernel2026nailong@881fa4f5b7d1fdeb55b04516b2e002cdc16c8f4b, kernel/src/virtio_blk.rs.
 //! GPL-3.0-only; adapted 2026-11-17 for ch5 identity-mapped kernel RAM.
-//! Read-only, synchronous VirtIO MMIO v1 block transport for QEMU virt.
+//! Synchronous VirtIO MMIO v1 block transport for QEMU virt.
 //! ABI: OASIS VirtIO 1.2, sections 2.7, 4.2.4 and 5.2. No imported driver.
 //! Single hart, bare addressing and coherent QEMU RAM; no allocator or IRQs.
+use super::sector_cache::{FLUSH, FLUSH_FEATURE, READ, SectorCache, WRITE};
 use core::arch::asm;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +68,8 @@ pub struct BlockDevice {
     capacity: u64,
     completed: u16,
     failed: bool,
+    writable: bool,
+    cache: SectorCache,
 }
 
 // SAFETY: the single BlockDevice handle exclusively owns the static DMA area
@@ -118,6 +121,8 @@ impl BlockDevice {
             capacity: 0,
             completed: 0,
             failed: false,
+            writable: false,
+            cache: SectorCache::new(),
         };
         if disk.reg(4) != 1 {
             return Err(Error::UnsupportedVersion);
@@ -130,11 +135,14 @@ impl BlockDevice {
         disk.set_reg(0x70, 1); // ACKNOWLEDGE
         disk.set_reg(0x70, 3); // DRIVER
         disk.set_reg(0x14, 0);
-        // This transport submits only IN requests. Also accept a writable
-        // backend, while negotiating device-enforced read-only if offered.
-        let readonly = disk.reg(0x10) & READ_ONLY;
+        let features = disk.reg(0x10);
+        let readonly = features & READ_ONLY;
+        disk.writable = readonly == 0 && features & FLUSH_FEATURE != 0;
         disk.set_reg(0x24, 0);
-        disk.set_reg(0x20, readonly); // No indirect/event_idx/ring features.
+        disk.set_reg(
+            0x20,
+            readonly | if disk.writable { FLUSH_FEATURE } else { 0 },
+        );
         disk.set_reg(0x28, 4096);
         disk.set_reg(0x30, 0);
         if disk.reg(0x34) < u32::from(QUEUE_SIZE) || disk.reg(0x40) != 0 {
@@ -162,12 +170,56 @@ impl BlockDevice {
         self.capacity
     }
 
+    pub(super) fn cached_sector(&mut self, sector: u64) -> Result<&[u8; SECTOR_SIZE], Error> {
+        if self.failed {
+            return Err(Error::Io);
+        }
+        if self.cache.get(sector).is_none() {
+            let mut bytes = [0; SECTOR_SIZE];
+            self.read_sector(sector, &mut bytes)?;
+            self.cache.insert(sector, bytes);
+        }
+        Ok(self.cache.get(sector).expect("cached sector"))
+    }
+
     pub fn read_sector(
         &mut self,
         sector: u64,
         output: &mut [u8; SECTOR_SIZE],
     ) -> Result<(), Error> {
-        if sector >= self.capacity {
+        self.request(READ, sector, None)?;
+        // SAFETY: the completed read returned ownership of the static DMA buffer.
+        unsafe { *output = read_volatile(addr_of_mut!((*self.dma).data)) };
+        Ok(())
+    }
+
+    pub(super) fn can_write(&self) -> bool {
+        self.writable
+    }
+
+    pub(super) fn write_sector(
+        &mut self,
+        sector: u64,
+        data: &[u8; SECTOR_SIZE],
+    ) -> Result<(), Error> {
+        self.cache.invalidate(sector);
+        self.request(WRITE, sector, Some(data))
+    }
+
+    pub(super) fn flush(&mut self) -> Result<(), Error> {
+        self.request(FLUSH, 0, None)
+    }
+
+    fn request(
+        &mut self,
+        kind: u32,
+        sector: u64,
+        input: Option<&[u8; SECTOR_SIZE]>,
+    ) -> Result<(), Error> {
+        if kind != READ && !self.writable {
+            return Err(Error::Io);
+        }
+        if kind != FLUSH && sector >= self.capacity {
             return Err(Error::OutOfRange);
         }
         if self.failed {
@@ -181,12 +233,15 @@ impl BlockDevice {
             write_volatile(
                 addr_of_mut!((*memory).request),
                 Request {
-                    kind: 0,
+                    kind,
                     reserved: 0,
                     sector,
                 },
             );
             write_volatile(addr_of_mut!((*memory).status), 0xff);
+            if let Some(data) = input {
+                write_volatile(addr_of_mut!((*memory).data), *data);
+            }
             let descriptors = [
                 Descriptor {
                     address: addr_of_mut!((*memory).request) as u64,
@@ -197,7 +252,7 @@ impl BlockDevice {
                 Descriptor {
                     address: addr_of_mut!((*memory).data) as u64,
                     length: SECTOR_SIZE as u32,
-                    flags: 3,
+                    flags: if kind == READ { 3 } else { 1 },
                     next: 2,
                 },
                 Descriptor {
@@ -207,9 +262,11 @@ impl BlockDevice {
                     next: 0,
                 },
             ];
-            for (index, descriptor) in descriptors.into_iter().enumerate() {
-                write_volatile(queue.cast::<Descriptor>().add(index), descriptor);
-            }
+            let [header, data, status] = descriptors;
+            let first = queue.cast::<Descriptor>();
+            write_volatile(first, header);
+            write_volatile(first.add(1), if kind == FLUSH { status } else { data });
+            write_volatile(first.add(2), status);
             write_volatile(
                 queue
                     .add(AVAIL + 4 + usize::from(self.completed % QUEUE_SIZE) * 2)
@@ -244,9 +301,6 @@ impl BlockDevice {
             self.set_reg(0x64, self.reg(0x60));
             if status != 0 {
                 return Err(Error::Io);
-            }
-            for (i, byte) in output.iter_mut().enumerate() {
-                *byte = read_volatile(addr_of_mut!((*memory).data).cast::<u8>().add(i));
             }
         }
         Ok(())

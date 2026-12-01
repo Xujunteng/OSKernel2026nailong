@@ -1,6 +1,6 @@
 //! Root-bus PCI discovery and memory BAR allocation for the QEMU virt host.
 use super::mm::{ECAM, PCI_MMIO, PCI_MMIO_END, device_address};
-use core::ptr::{NonNull, read_volatile, write_volatile};
+use core::ptr::{NonNull, addr_of_mut, read_volatile, write_volatile};
 
 const BAR_COUNT: usize = 6;
 const COMMAND: usize = 4;
@@ -43,7 +43,8 @@ impl Function {
     ///
     /// # Safety
     /// Caller owns the device and must provision its DMA mappings and buffers
-    /// before enabling bus mastering. Quiesce the device before disabling it.
+    /// before enabling bus mastering. Quiesce the device before disabling it
+    /// or retain every outstanding DMA reservation if reset fails.
     pub unsafe fn write_command(self, command: u16) {
         // SAFETY: use the command halfword to avoid clearing status W1C bits.
         unsafe { write_volatile(self.config(COMMAND, 2).as_ptr().cast(), command) }
@@ -90,20 +91,30 @@ impl Bar {
     }
 }
 
-pub struct Resources {
-    next: usize,
+struct Allocation {
+    bytes_used: usize,
+    bars: [[Option<Bar>; BAR_COUNT]; 32 * 8],
 }
+
+static mut ALLOCATION: Allocation = Allocation {
+    bytes_used: 0,
+    bars: [[None; BAR_COUNT]; 32 * 8],
+};
+
+pub struct Resources;
 
 impl Resources {
     pub const fn new() -> Self {
-        Self { next: PCI_MMIO }
+        Self
     }
 
-    /// Configure a type-0 endpoint's memory BARs. Bus mastering stays off.
+    /// Assign a type-0 endpoint's memory BARs or return its boot assignment.
+    /// A new assignment leaves bus mastering off.
     ///
     /// # Safety
-    /// Call once per inactive endpoint during single-hart initialization,
-    /// using the same allocator for all endpoints in the aperture.
+    /// Run on the boot hart with exclusive access to PCI provisioning.
+    /// A yet-unassigned endpoint must be inactive, and no other allocator
+    /// may rewrite bus addresses provisioned by this one.
     pub unsafe fn assign(
         &mut self,
         device: Function,
@@ -111,10 +122,18 @@ impl Resources {
         if device.header() & 0x7f != 0 {
             return Err("expected a type-0 PCI endpoint");
         }
+        // SAFETY: all instances share this boot allocator. Caller serializes
+        // BAR provisioning, so the borrow does not escape or overlap.
+        let allocation = unsafe { &mut *addr_of_mut!(ALLOCATION) };
+        let index = usize::from(device.slot) * 8 + usize::from(device.function);
+        let assigned = allocation.bars[index];
+        if assigned.iter().any(Option::is_some) {
+            return Ok(assigned);
+        }
         let command = device.read32(COMMAND) as u16;
         let disabled = command & !(COMMAND_IO | COMMAND_MEMORY | COMMAND_MASTER);
         unsafe { device.write_command(disabled) };
-        let result = self.plan(device);
+        let result = Self::plan(device, PCI_MMIO + allocation.bytes_used);
         let (bars, next) = match result {
             Ok(plan) => plan,
             Err(error) => {
@@ -133,13 +152,16 @@ impl Resources {
             }
         }
         unsafe { device.write_command(disabled | COMMAND_MEMORY) };
-        self.next = next;
+        allocation.bytes_used = next - PCI_MMIO;
+        allocation.bars[index] = bars;
         Ok(bars)
     }
 
-    fn plan(&self, device: Function) -> Result<([Option<Bar>; BAR_COUNT], usize), &'static str> {
+    fn plan(
+        device: Function,
+        mut next: usize,
+    ) -> Result<([Option<Bar>; BAR_COUNT], usize), &'static str> {
         let mut index = 0;
-        let mut next = self.next;
         let mut bars = [None; BAR_COUNT];
         while index < BAR_COUNT {
             let offset = 0x10 + 4 * index;
@@ -191,7 +213,39 @@ impl Resources {
 
 /// Locate the virtio 1.2 common configuration without programming queues.
 pub fn virtio_common(device: Function, bars: &[Option<Bar>; BAR_COUNT]) -> Option<NonNull<u8>> {
-    const COMMON_BYTES: usize = 56;
+    let (bar, offset, bytes, _) = virtio_region(device, bars, 1, 16)?;
+    if !offset.is_multiple_of(4) || bytes < 56 {
+        return None;
+    }
+    bar.region(offset, bytes)
+}
+
+/// Locate the two-byte doorbell for a selected split queue.
+#[cfg(any(feature = "la-entropy", feature = "la-suite"))]
+pub(super) fn virtio_notify(
+    device: Function,
+    bars: &[Option<Bar>; BAR_COUNT],
+    queue_offset: u16,
+) -> Option<NonNull<u16>> {
+    let (bar, offset, bytes, cap) = virtio_region(device, bars, 2, 20)?;
+    let multiplier = device.read32(cap + 16) as usize;
+    let doorbell = usize::from(queue_offset).checked_mul(multiplier)?;
+    if doorbell.checked_add(2)? > bytes {
+        return None;
+    }
+    let address = offset.checked_add(doorbell)?;
+    if !address.is_multiple_of(2) {
+        return None;
+    }
+    Some(bar.region(address, 2)?.cast())
+}
+
+fn virtio_region(
+    device: Function,
+    bars: &[Option<Bar>; BAR_COUNT],
+    kind: u8,
+    min_cap_bytes: usize,
+) -> Option<(Bar, usize, usize, usize)> {
     if device.read32(COMMAND) & (1 << 20) == 0 {
         return None; // PCI Status.Capabilities List.
     }
@@ -201,17 +255,17 @@ pub fn virtio_common(device: Function, bars: &[Option<Bar>; BAR_COUNT]) -> Optio
             return None;
         }
         let header = device.read32(cap);
-        if header as u8 == 9 && (header >> 24) as u8 == 1 {
-            if cap > 0xf0 || ((header >> 16) as u8) < 16 {
+        if header as u8 == 9 && (header >> 24) as u8 == kind {
+            let cap_bytes = ((header >> 16) as u8) as usize;
+            if cap_bytes < min_cap_bytes || cap + cap_bytes > 256 {
                 return None;
             }
             let index = device.read32(cap + 4) as u8 as usize;
             let offset = device.read32(cap + 8) as usize;
             let bytes = device.read32(cap + 12) as usize;
-            if !offset.is_multiple_of(4) || bytes < COMMON_BYTES {
-                return None;
-            }
-            return bars.get(index).copied().flatten()?.region(offset, bytes);
+            let bar = bars.get(index).copied().flatten()?;
+            bar.region(offset, bytes)?;
+            return Some((bar, offset, bytes, cap));
         }
         cap = ((header >> 8) & 0xfc) as usize;
     }

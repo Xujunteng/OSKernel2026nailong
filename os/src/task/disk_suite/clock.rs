@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! RV disk-suite clocks and interruptible, tick-rounded Linux sleeps.
+
+use super::{RUN, current_task, signals};
+use crate::{disk, linux_sleep, timer};
+use core::time::Duration;
+
+const REALTIME: i32 = 0;
+const MONOTONIC: i32 = 1;
+const MONOTONIC_RAW: i32 = 4;
+const BOOTTIME: i32 = 7;
+const TIMER_ABSTIME: usize = 1;
+const NS_PER_S: u64 = 1_000_000_000;
+
+fn tick_time(ticks: usize, hz: u64) -> Duration {
+    let ticks = ticks as u64;
+    let nanos = (u128::from(ticks % hz) * u128::from(NS_PER_S) / u128::from(hz)) as u32;
+    Duration::new(ticks / hz, nanos)
+}
+
+fn write_timespec(address: usize, value: Duration) -> Result<(), isize> {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&value.as_secs().to_le_bytes());
+    bytes[8..].copy_from_slice(&u64::from(value.subsec_nanos()).to_le_bytes());
+    crate::mm::copy_to_user(
+        crate::task::current_user_token(),
+        address as *mut u8,
+        &bytes,
+    )
+    .ok_or(-14)
+}
+
+pub(crate) fn read(clock: i32, resolution: bool, address: usize) -> isize {
+    let hz = timer::frequency() as u64;
+    let value = match (clock, resolution) {
+        (REALTIME, true) => Duration::from_nanos(1), // Goldfish RTC reports nanoseconds
+        (REALTIME, false) => Duration::from_nanos(timer::realtime_ns()),
+        (MONOTONIC | MONOTONIC_RAW | BOOTTIME, true) => Duration::from_nanos(NS_PER_S.div_ceil(hz)),
+        // The guest has neither suspend nor a frequency-adjustment interface.
+        (MONOTONIC | MONOTONIC_RAW | BOOTTIME, false) => tick_time(timer::get_time(), hz),
+        _ => return -22,
+    };
+    if resolution && address == 0 {
+        return 0; // clock_getres permits a null output.
+    }
+    write_timespec(address, value).map_or_else(|errno| errno, |()| 0)
+}
+
+pub(crate) fn sleep(clock: i32, flags: usize, request: usize, remaining: usize) -> isize {
+    match clock {
+        REALTIME | MONOTONIC | BOOTTIME => {}
+        MONOTONIC_RAW | 2 | 5 | 6 => return -95, // no timers on these clocks
+        _ => return -22,
+    }
+    let mut interval = match linux_sleep::read_timespec(request, disk::load_user_bytes) {
+        Ok(value) => value,
+        Err(errno) => return errno,
+    };
+    let absolute = flags & TIMER_ABSTIME != 0;
+    if absolute && clock == REALTIME {
+        // The RTC supplies the epoch. Once converted, the same scheduler waits
+        // on the hardware timer as for relative and monotonic absolute sleeps.
+        interval = interval.saturating_sub(Duration::from_nanos(timer::realtime_ns()));
+    }
+    let start = timer::get_time();
+    let hz = timer::frequency() as u64;
+    let ticks = match linux_sleep::ticks(interval, hz) {
+        Ok(ticks) => ticks as usize,
+        Err(errno) => return errno,
+    };
+    let deadline = if absolute && clock != REALTIME {
+        ticks
+    } else {
+        start.saturating_add(ticks)
+    };
+    let woke = loop {
+        let now = timer::get_time();
+        if now >= deadline {
+            break now;
+        }
+        if signals::current_has_deliverable() {
+            if !absolute
+                && remaining != 0
+                && let Err(errno) = write_timespec(remaining, tick_time(deadline - now, hz))
+            {
+                return errno;
+            }
+            return -4; // EINTR; Linux never automatically restarts nanosleep.
+        }
+        crate::task::sleep_until(deadline);
+    };
+    let pid = current_task().expect("resumed suite process").getpid();
+    RUN.exclusive_access().last_sleep = Some((pid, start, deadline, woke));
+    0
+}

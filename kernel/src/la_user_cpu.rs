@@ -2,23 +2,151 @@
 //! and synchronous trap entry. The ELF loader and syscall policy stay here.
 use crate::la::mm::{AddressSpace, PAGE_SIZE, Table};
 use crate::la::trap::{self, Context, Trap};
-use crate::la_user_elf::{self, IMAGE_BASE, STACK_BASE, USER_REGION_BYTES};
+use crate::la_user_elf::{
+    self, IMAGE_BYTES, ImageMapping, MAX_IMAGE_SEGMENTS, STACK_BASE, USER_REGION_BYTES,
+};
 use crate::platform;
 use core::ptr::{NonNull, addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-#[repr(align(16384))]
-struct UserPage([u8; USER_REGION_BYTES]);
+#[cfg(feature = "la-suite")]
+#[path = "la_suite_process.rs"]
+mod suite_process;
+#[cfg(feature = "la-suite")]
+#[path = "la_suite_vm.rs"]
+pub(crate) mod suite_vm;
 
-const _: () = assert!(USER_REGION_BYTES.is_multiple_of(PAGE_SIZE));
-static mut IMAGE: UserPage = UserPage([0; USER_REGION_BYTES]);
-static mut STACK: UserPage = UserPage([0; USER_REGION_BYTES]);
-static mut TABLES: [Table; 4] = [const { Table::EMPTY }; 4];
-// Zero denotes the dispatcher. A positive PID owns the image and stack until exit.
+/// The mounted disk and the current suite's descriptor table also supply
+/// the physical file pages retained by a shared mapping.
+#[cfg(feature = "la-suite")]
+pub(crate) struct SuiteFiles<'a, 'disk> {
+    pub descriptors: &'a mut crate::vfs::FileState,
+    pub disk: &'a mut crate::ext4::Ext4<'disk, crate::la_disk::Disk>,
+    // First used by the supervisor and then reused by exec while PLV3 is stopped.
+    pub elf_buffer: &'a mut [u8],
+    pub user_timeout_ms: usize,
+}
+
+#[cfg(feature = "la-suite")]
+impl SuiteFiles<'_, '_> {
+    fn load_program(&mut self, size: usize) -> Result<la_user_elf::Program<'_>, isize> {
+        let (main, scratch) = self.elf_buffer.split_at_mut(size);
+        la_user_elf::Program::load(main, |path| {
+            let size = self.descriptors.read_exec(self.disk, path, scratch)?;
+            Ok(&scratch[..size])
+        })
+    }
+}
+
+#[repr(align(16384))]
+struct UserPages<const N: usize>([u8; N]);
+
+const _: () = assert!(
+    USER_REGION_BYTES.is_multiple_of(PAGE_SIZE)
+        && IMAGE_BYTES.is_multiple_of(PAGE_SIZE)
+        && IMAGE_BYTES <= 1 << 30
+);
+static mut IMAGE: UserPages<IMAGE_BYTES> = UserPages([0; IMAGE_BYTES]);
+static mut STACK: UserPages<USER_REGION_BYTES> = UserPages([0; USER_REGION_BYTES]);
+// A segment starting on the last page of a leaf table can span one extra
+// 2 MiB leaf. Each segment also spans at most two 1 GiB directories. Add
+// the root, low directory, stack leaf and VM leaf for the fixed low mappings.
+const LEAF_TABLES_PER_SEGMENT: usize = IMAGE_BYTES.div_ceil(2 << 20) + 1;
+const TABLE_COUNT: usize = 4
+    + crate::la_user_elf::VM_BYTES.div_ceil(2 << 20)
+    + (2 + LEAF_TABLES_PER_SEGMENT) * MAX_IMAGE_SEGMENTS;
+static mut TABLES: [Table; TABLE_COUNT] = [const { Table::EMPTY }; TABLE_COUNT];
+static mut CURRENT_MAPPING: ImageMapping = ImageMapping::EMPTY;
+// ELF PF_R/PF_W/PF_X per packed image or stack page. The active hart saves
+// this array alongside the private bytes at fork and context switch.
+const PRIVATE_PAGES: usize = (IMAGE_BYTES + USER_REGION_BYTES) / PAGE_SIZE;
+static mut PAGE_FLAGS: [u8; PRIVATE_PAGES] = [0; PRIVATE_PAGES];
+// Zero denotes idle user mappings. A positive PID owns them until exit.
 static ACTIVE_PID: AtomicUsize = AtomicUsize::new(0);
 static WROTE: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone, Copy)]
+struct ProcessIdentity {
+    pid: usize,
+    parent_pid: usize,
+}
+
+#[cfg(not(feature = "la-suite"))]
 pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
+    let process = ProcessIdentity { pid, parent_pid: 0 };
+    match try_run(elf, path, &[], process) {
+        Ok(Stop::Exit(code)) => code,
+        Ok(Stop::Fault) => -2,
+        Err(reason) => panic!("LoongArch user ELF: {reason}"),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Stop {
+    Exit(i32),
+    Fault,
+    #[cfg(feature = "la-suite")]
+    Timeout,
+}
+
+/// The PID 1 kernel supervisor runs one child to completion before starting
+/// the next. Its process identity survives teardown of the child's mappings.
+#[cfg(feature = "la-suite")]
+pub struct SuiteSupervisor {
+    pid: usize,
+    next_child: usize,
+}
+
+#[cfg(feature = "la-suite")]
+impl SuiteSupervisor {
+    pub fn new() -> Self {
+        Self {
+            pid: 1,
+            next_child: 2,
+        }
+    }
+
+    pub fn run_child(
+        &mut self,
+        elf_size: usize,
+        path: &str,
+        args: &[&str],
+        filesystem: &mut SuiteFiles<'_, '_>,
+    ) -> Result<Stop, &'static str> {
+        if self.next_child > crate::vfs::PROC_PID_MAX {
+            return Err("LoongArch suite PID limit reached");
+        }
+        let process = ProcessIdentity {
+            pid: self.next_child,
+            parent_pid: self.pid,
+        };
+        self.next_child += 1;
+        try_run(
+            elf_size,
+            path,
+            args,
+            process,
+            &mut self.next_child,
+            filesystem,
+        )
+    }
+}
+
+fn try_run(
+    #[cfg(not(feature = "la-suite"))] elf: &[u8],
+    #[cfg(feature = "la-suite")] elf_size: usize,
+    path: &str,
+    args: &[&str],
+    process: ProcessIdentity,
+    #[cfg(feature = "la-suite")] next_pid: &mut usize,
+    #[cfg(feature = "la-suite")] filesystem: &mut SuiteFiles<'_, '_>,
+) -> Result<Stop, &'static str> {
+    #[cfg(feature = "la-suite")]
+    let identity = filesystem
+        .descriptors
+        .exec_identity(filesystem.disk, path)
+        .map_err(|_| "cannot resolve executable inode")?;
+    let pid = process.pid;
     assert!(
         pid != 0 && pid <= i32::MAX as usize,
         "invalid disk process PID"
@@ -31,57 +159,210 @@ pub fn run(elf: &[u8], path: &str, pid: usize) -> i32 {
     WROTE.store(false, Ordering::Relaxed);
     // SAFETY: run owns these pages until the first ERTN. After that a single
     // user runs and Rust accesses them only during a synchronous system call.
+    #[cfg(feature = "la-suite")]
+    let user = filesystem
+        .load_program(elf_size)
+        .map_err(|err| match err {
+            -2 => "ELF interpreter not found",
+            -80 => "invalid ELF interpreter",
+            _ => "cannot load LoongArch executable",
+        })
+        .and_then(|program| {
+            // SAFETY: the sole hart owns the image and stack until entering PLV3.
+            unsafe {
+                program.start(
+                    path,
+                    args,
+                    &mut *addr_of_mut!(IMAGE.0),
+                    &mut *addr_of_mut!(STACK.0),
+                    PAGE_SIZE,
+                )
+            }
+        });
+    #[cfg(not(feature = "la-suite"))]
     let user = unsafe {
         la_user_elf::prepare(
             elf,
             path,
+            args,
             &mut *addr_of_mut!(IMAGE.0),
             &mut *addr_of_mut!(STACK.0),
             PAGE_SIZE,
         )
-    }
-    .unwrap_or_else(|reason| panic!("LoongArch user ELF: {reason}"));
+    };
+    let user = match user {
+        Ok(user) => user,
+        Err(reason) => {
+            ACTIVE_PID.store(0, Ordering::Release);
+            return Err(reason);
+        }
+    };
     crate::println!(
         "[la-firstcase] user entry={:#x} sp={:#x}",
         user.entry,
         user.sp
     );
-    // SAFETY: the active PID owns the static aligned pages. The fixture's
-    // single load segment is RWE; the separate stack is writable and NX.
-    let space = unsafe {
-        let mut space = AddressSpace::new(&mut *addr_of_mut!(TABLES)).expect("LA user tables");
-        for (base, backing, executable) in [
-            (IMAGE_BASE, addr_of_mut!(IMAGE).cast::<u8>(), true),
-            (STACK_BASE, addr_of_mut!(STACK).cast::<u8>(), false),
-        ] {
-            for offset in (0..USER_REGION_BYTES).step_by(PAGE_SIZE) {
-                let page = NonNull::new(backing.add(offset)).unwrap();
-                space
-                    .map_user(base + offset, page, true, executable)
-                    .expect("LA user mapping");
-            }
-        }
-        space
+    // SAFETY: the sole hart has stopped PLV3 and owns the page-table pool.
+    let mut space =
+        unsafe { AddressSpace::new(&mut *addr_of_mut!(TABLES)) }.expect("LA user tables");
+    activate_image(&mut space, user.mapping, true);
+    let context = Context::new(user.entry, user.sp);
+    #[cfg(feature = "la-suite")]
+    let stop = {
+        crate::suite::reportln!(
+            "[c-suite] launch pid={} parent={} path={}",
+            pid,
+            process.parent_pid,
+            path
+        );
+        filesystem.descriptors.set_exec_identity(identity);
+        filesystem.descriptors.proc_exec(
+            0,
+            path,
+            core::iter::once(path.as_bytes()).chain(args.iter().map(|arg| arg.as_bytes())),
+        );
+        suite_process::run(
+            &mut space,
+            context,
+            user.mapping,
+            process,
+            next_pid,
+            filesystem,
+        )
     };
-    let mut context = Context::new(user.entry, user.sp);
+    #[cfg(not(feature = "la-suite"))]
+    let stop = run_single(&space, context, process);
+    ACTIVE_PID.store(0, Ordering::Release);
+    Ok(stop)
+}
+
+/// Install the hardware permissions and the matching kernel-side copy view.
+/// Call only when PLV3 is stopped. The process switch then reinstalls that
+/// slot's brk/mmap leaves before it can reenter user mode.
+fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, fresh: bool) {
+    // SAFETY: only this hart owns the active slot and PLV3 has stopped.
+    let flags = unsafe { &mut *addr_of_mut!(PAGE_FLAGS) };
+    if fresh {
+        for segment in mapping.segments() {
+            let first = segment.offset / PAGE_SIZE;
+            let pages = (segment.end - segment.start) / PAGE_SIZE;
+            flags[first..first + pages].fill(segment.flags as u8);
+        }
+        flags[IMAGE_BYTES / PAGE_SIZE..].fill(6); // PF_R | PF_W
+    }
+    space.clear();
+    #[cfg(feature = "la-suite")]
+    suite_process::map_sigreturn(space);
+    for segment in mapping.segments() {
+        for va in (segment.start..segment.end).step_by(PAGE_SIZE) {
+            let offset = segment.offset + (va - segment.start);
+            // SAFETY: the loader packs page-aligned validated segments into
+            // IMAGE. The sole stopped task owns the backing for this run.
+            unsafe {
+                let page = NonNull::new(addr_of_mut!(IMAGE.0).cast::<u8>().add(offset)).unwrap();
+                let access = flags[offset / PAGE_SIZE];
+                space.map_user_access(va, page, access & 4 != 0, access & 2 != 0, access & 1 != 0)
+            }
+            .expect("validated LA image mapping");
+        }
+    }
+    for offset in (0..mapping.stack_bytes).step_by(PAGE_SIZE) {
+        // SAFETY: STACK is static, page aligned and disjoint from the image.
+        unsafe {
+            let page = NonNull::new(addr_of_mut!(STACK.0).cast::<u8>().add(offset)).unwrap();
+            let access = flags[(IMAGE_BYTES + offset) / PAGE_SIZE];
+            space.map_user_access(
+                STACK_BASE + offset,
+                page,
+                access & 4 != 0,
+                access & 2 != 0,
+                access & 1 != 0,
+            )
+        }
+        .expect("LA user stack mapping");
+    }
+    // SAFETY: the active image and its permission view switch together on
+    // the only hart, and user_chunk borrows the layout only during a syscall.
+    unsafe { addr_of_mut!(CURRENT_MAPPING).write(mapping) };
+}
+
+/// Return None when the address belongs to the brk/mmap backend.
+#[cfg(feature = "la-suite")]
+fn mprotect_image(
+    addr: usize,
+    len: usize,
+    prot: usize,
+    space: &mut AddressSpace<'_>,
+) -> Option<isize> {
+    let range = match crate::linux_vm::protect_range(addr, len, prot) {
+        Ok(range) => range,
+        Err(errno) => return Some(errno),
+    };
+    if range.is_empty() {
+        return Some(0);
+    }
+    // SAFETY: these views belong to the stopped task on the sole hart.
+    let mapping = unsafe { &*addr_of!(CURRENT_MAPPING) };
+    mapping.private_offset(addr)?;
+    if range
+        .clone()
+        .step_by(PAGE_SIZE)
+        .any(|va| mapping.private_offset(va).is_none())
+    {
+        return Some(-12); // ENOMEM, including holes between PT_LOAD segments.
+    }
+    let flags = unsafe { &mut *addr_of_mut!(PAGE_FLAGS) };
+    let (read, write, exec) = (prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
+    let access = (u8::from(read) << 2) | (u8::from(write) << 1) | u8::from(exec);
+    for va in range.step_by(PAGE_SIZE) {
+        let offset = mapping.private_offset(va).unwrap();
+        // activate_image installs a leaf even for PROT_NONE. No allocation
+        // is required to update it, and PLV3 resume flushes the old TLB.
+        space
+            .protect_user(va, read, write, exec)
+            .expect("active private page");
+        flags[offset / PAGE_SIZE] = access;
+    }
+    Some(0)
+}
+
+#[cfg(not(feature = "la-suite"))]
+fn run_single(space: &AddressSpace<'_>, mut context: Context, process: ProcessIdentity) -> Stop {
     let mut getpid_from_plv = None;
-    let code = loop {
+    let quantum = crate::la::constant_clock::frequency().map(|hz| (hz / 100).max(4) as usize);
+    let stop = loop {
         // SAFETY: this hart exclusively owns the context and address space,
         // and the platform was initialized before dispatching disk programs.
-        let event = unsafe { trap::resume(&space, &mut context) };
-        let outcome = la_user_dispatch(&context, &event, &mut getpid_from_plv);
+        let event = unsafe { trap::resume_for(space, &mut context, quantum) };
+        assert_eq!(event.plv, 3, "trap did not come from PLV3");
+        if event.is_timer() {
+            continue;
+        }
+        if event.code != 11 {
+            crate::println!(
+                "\n[la-firstcase] user fault ecode={} pc={:#x} badv={:#x}",
+                event.code,
+                context.pc,
+                event.badv
+            );
+            break Stop::Fault;
+        }
+        let outcome = la_user_dispatch(&context, &event, process, &mut getpid_from_plv);
         if outcome.exited {
-            break outcome.value as i32;
+            break Stop::Exit(outcome.value as i32);
         }
         context.pc += 4;
         context.regs[4] = outcome.value as usize;
     };
     // Keep kernel diagnostics outside the guest's test output frame.
     if let Some(plv) = getpid_from_plv {
-        crate::println!("[la-firstcase] syscall=getpid from_plv={} pid={}", plv, pid);
+        crate::println!(
+            "[la-firstcase] syscall=getpid from_plv={} pid={}",
+            plv,
+            process.pid
+        );
     }
-    ACTIVE_PID.store(0, Ordering::Release);
-    code
+    stop
 }
 
 /// PLV0 sees identity-mapped physical addresses, so it must translate a
@@ -93,26 +374,19 @@ fn sys_write(fd: usize, ptr: usize, len: usize, previous_plv: usize) -> isize {
     if len == 0 {
         return 0;
     }
-    for (base, backing) in [(IMAGE_BASE, addr_of!(IMAGE)), (STACK_BASE, addr_of!(STACK))] {
-        let Some(offset) = ptr.checked_sub(base) else {
-            continue;
-        };
-        if offset < USER_REGION_BYTES && len <= USER_REGION_BYTES - offset {
-            if !WROTE.swap(true, Ordering::Relaxed) {
-                crate::println!("[la-firstcase] syscall=write from_plv={}", previous_plv);
-            }
-            // SAFETY: the full range belongs to a readable mapped page, the
-            // only user task is stopped in this trap, and the byte slice is
-            // dropped before returning to it.
-            let bytes =
-                unsafe { core::slice::from_raw_parts(backing.cast::<u8>().add(offset), len) };
-            for &byte in bytes {
-                platform::console_putchar(byte);
-            }
-            return len as isize;
-        }
+    if !walk_user(ptr, len, false, |_, _, _| {}) {
+        return -14;
     }
-    -14 // EFAULT
+    if !WROTE.swap(true, Ordering::Relaxed) {
+        crate::println!("[la-firstcase] syscall=write from_plv={}", previous_plv);
+    }
+    walk_user(ptr, len, false, |source, _, count| {
+        // SAFETY: the entire range was checked while PLV3 was stopped.
+        for &byte in unsafe { core::slice::from_raw_parts(source, count) } {
+            platform::console_putchar(byte);
+        }
+    });
+    len as isize
 }
 
 struct TrapResult {
@@ -123,19 +397,15 @@ struct TrapResult {
 fn la_user_dispatch(
     context: &Context,
     trap: &Trap,
+    process: ProcessIdentity,
     getpid_from_plv: &mut Option<usize>,
 ) -> TrapResult {
-    let (plv, cause, badv) = (trap.plv, trap.code, trap.badv);
-    let pc = context.pc;
-    // PRMD.PPLV and ESTAT.Ecode are provided by the CPU on exception entry.
-    assert!(
-        plv == 3 && cause == 11,
-        "user trap plv={plv} ecode={cause} pc={pc:#x} badv={badv:#x}"
-    );
+    let plv = trap.plv;
     let value = match context.regs[11] {
         64 => sys_write(context.regs[4], context.regs[5], context.regs[6], plv),
         93 | 94 => {
-            let status = context.regs[4] as i32;
+            // Linux exposes the low eight bits as the normal exit status.
+            let status = (context.regs[4] & 0xff) as i32;
             crate::println!(
                 "[la-firstcase] syscall=exit from_plv={} code={}",
                 plv,
@@ -146,14 +416,160 @@ fn la_user_dispatch(
                 exited: true,
             };
         }
+        #[cfg(feature = "la-suite")]
+        116 => crate::la_syslog::syslog::<UserMemory>(
+            context.regs[4] as i32,
+            context.regs[5],
+            context.regs[6] as i32,
+            crate::la::mm::USER_END,
+        ),
+        #[cfg(feature = "la-suite")]
+        160 => {
+            let name = crate::linux_process_abi::utsname(b"loongarch64");
+            <UserMemory as crate::vfs::User>::store(context.regs[4], &name)
+                .map_or_else(|error| error, |()| 0)
+        }
+        #[cfg(feature = "la-suite")]
+        169 => crate::linux_time_abi::gettimeofday(
+            [context.regs[4], context.regs[5], context.regs[6]],
+            crate::la::rtc::unix_nanoseconds,
+            <UserMemory as crate::vfs::User>::store,
+        ),
         172 => {
             *getpid_from_plv = Some(plv);
-            ACTIVE_PID.load(Ordering::Acquire) as isize
+            process.pid as isize
         }
+        173 => process.parent_pid as isize,
+        #[cfg(feature = "la-suite")]
+        174..=177 => 0, // Real and effective UID/GID match the suite's ELF auxv.
         _ => -38, // ENOSYS
     };
     TrapResult {
         value,
         exited: false,
+    }
+}
+
+#[cfg(feature = "la-suite")]
+pub(crate) struct UserMemory;
+
+// On the boot hart, suite_process supplies the calling thread group's limit
+// before dispatching syscalls through the shared VFS and socket adapters.
+#[cfg(feature = "la-suite")]
+static ACTIVE_NOFILE_LIMIT: AtomicUsize = AtomicUsize::new(crate::vfs::MAX_FDS);
+
+#[cfg(feature = "la-suite")]
+impl UserMemory {
+    fn set_nofile_limit(limit: usize) {
+        ACTIVE_NOFILE_LIMIT.store(limit, Ordering::Relaxed);
+    }
+}
+
+/// Translate exactly the pages exposed to the active user process. Apply the
+/// same ELF read/write permission bits as the hardware leaves above.
+fn user_chunk(ptr: usize, write: bool) -> Option<(*mut u8, usize)> {
+    // SAFETY: while this function runs the sole hart cannot switch mappings.
+    let mapping = unsafe { &*addr_of!(CURRENT_MAPPING) };
+    if let Some(offset) = mapping.private_offset(ptr) {
+        let required = if write { 2 } else { 4 };
+        // SAFETY: synchronous syscall on the sole hart. The loader and
+        // mprotect update these permission bits together with the hardware.
+        if unsafe { (*addr_of!(PAGE_FLAGS))[offset / PAGE_SIZE] } & required == 0 {
+            return None;
+        }
+        let physical = if offset < IMAGE_BYTES {
+            unsafe { addr_of_mut!(IMAGE.0).cast::<u8>().add(offset) }
+        } else {
+            unsafe { addr_of_mut!(STACK.0).cast::<u8>().add(offset - IMAGE_BYTES) }
+        };
+        return Some((physical, PAGE_SIZE - offset % PAGE_SIZE));
+    }
+    #[cfg(feature = "la-suite")]
+    return suite_vm::chunk(ptr, write);
+    #[cfg(not(feature = "la-suite"))]
+    None
+}
+
+fn walk_user(
+    ptr: usize,
+    len: usize,
+    write: bool,
+    mut visit: impl FnMut(*mut u8, usize, usize),
+) -> bool {
+    if ptr.checked_add(len).is_none() {
+        return false;
+    }
+    let mut done = 0;
+    while done < len {
+        let Some((physical, available)) = user_chunk(ptr + done, write) else {
+            return false;
+        };
+        let count = available.min(len - done);
+        visit(physical, done, count);
+        done += count;
+    }
+    true
+}
+
+#[cfg(feature = "la-suite")]
+impl crate::vfs::User for UserMemory {
+    fn nofile_limit() -> usize {
+        ACTIVE_NOFILE_LIMIT.load(Ordering::Relaxed)
+    }
+
+    fn check(address: usize, len: usize, write: bool) -> bool {
+        walk_user(address, len, write, |_, _, _| {})
+    }
+
+    fn load(address: usize, output: &mut [u8]) -> Result<(), isize> {
+        if !Self::check(address, output.len(), false) {
+            return Err(-14);
+        }
+        walk_user(address, output.len(), false, |source, offset, len| {
+            // SAFETY: complete user range was validated and PLV3 is stopped.
+            unsafe { source.copy_to_nonoverlapping(output.as_mut_ptr().add(offset), len) };
+        });
+        Ok(())
+    }
+
+    fn store(address: usize, input: &[u8]) -> Result<(), isize> {
+        if !Self::check(address, input.len(), true) {
+            return Err(-14);
+        }
+        walk_user(address, input.len(), true, |target, offset, len| {
+            // SAFETY: check verified writable backing for all bytes before the first store.
+            unsafe {
+                input
+                    .as_ptr()
+                    .add(offset)
+                    .copy_to_nonoverlapping(target, len)
+            };
+        });
+        Ok(())
+    }
+
+    fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
+        for i in 0..output.len() {
+            let (source, _) =
+                user_chunk(address.checked_add(i).ok_or(-14isize)?, false).ok_or(-14isize)?;
+            // SAFETY: synchronous trap and the single byte is mapped.
+            let byte = unsafe { source.read() };
+            if byte == 0 {
+                return core::str::from_utf8(&output[..i]).map_err(|_| -22);
+            }
+            output[i] = byte;
+        }
+        Err(-36)
+    }
+
+    fn realtime() -> Option<(i64, u32)> {
+        let now = crate::la::rtc::unix_nanoseconds()?;
+        Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
+    }
+
+    fn console_write(bytes: &[u8]) {
+        for &byte in bytes {
+            platform::console_putchar(byte);
+        }
     }
 }

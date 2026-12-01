@@ -1,12 +1,28 @@
 //! Team B/C bridge to C's read-only EXT4 reader on the ch5 RV kernel.
 //!
-//! Only call this API on the single boot hart, after paging initialization and
-//! before scheduling/timer interrupts. The driver owns static DMA buffers in
-//! identity-mapped RAM, and the board maps all eight VirtIO MMIO windows.
-//! Reads use the 64 KiB boot stack; this is not a syscall/VFS implementation.
+//! The driver owns static DMA buffers in identity-mapped RAM. Calls run on
+//! one hart with no scheduling or interrupt-side disk access during a request.
 
 mod ext4;
+#[cfg(feature = "disk-suite")]
+mod rv_vfs;
+mod sector_cache;
+#[cfg(feature = "disk-suite")]
+#[path = "../../../common/linux_syslog.rs"]
+pub(crate) mod syslog;
+#[cfg(feature = "disk-suite")]
+mod vfs;
 mod virtio_blk;
+#[cfg(feature = "disk-suite")]
+pub(crate) use rv_vfs::{
+    PinnedFilePage, commit_exec, discard_file_waiters, exec_identity, exit_files, file_syscall,
+    fork_files, load_user_bytes, private_file_pages, read_exec, read_syslog, start_case, sysinfo,
+};
+
+#[cfg(feature = "disk-suite")]
+pub(crate) use vfs::MAX_FDS;
+#[cfg(feature = "disk-suite")]
+pub(crate) use vfs::memory::MemoryPages;
 
 use crate::sync::UPSafeCell;
 use lazy_static::lazy_static;
@@ -19,6 +35,7 @@ pub enum Error {
     AlreadyInitialized,
     Device(virtio_blk::Error),
     Filesystem(ext4::Error),
+    #[cfg(not(feature = "disk-suite"))]
     SampleLength {
         actual: usize,
     },
@@ -33,6 +50,7 @@ impl core::fmt::Display for Error {
             Self::AlreadyInitialized => write!(f, "disk already initialized"),
             Self::Device(error) => write!(f, "block device: {:?}", error),
             Self::Filesystem(error) => write!(f, "EXT4: {:?}", error),
+            #[cfg(not(feature = "disk-suite"))]
             Self::SampleLength { actual } => write!(f, "sample size {}, expected 154", actual),
             #[cfg(not(feature = "disk-firstcase"))]
             Self::UnexpectedSectorRead => write!(f, "out-of-range sector read succeeded"),
@@ -41,12 +59,12 @@ impl core::fmt::Display for Error {
 }
 
 lazy_static! {
-    // SAFETY: callers are restricted to boot on the single hart, before the
-    // scheduler and timer are enabled; no interrupt handler accesses DISK.
+    // SAFETY: boot and user syscall handling use this on one hart, without
+    // scheduling during a device operation. No interrupt handler accesses DISK.
     static ref DISK: UPSafeCell<Option<BlockDevice>> = unsafe { UPSafeCell::new(None) };
 }
 
-/// Discover one read-only legacy MMIO disk, once per boot.
+/// Discover one legacy MMIO disk, once per boot.
 pub fn init() -> Result<(), Error> {
     let mut storage = DISK.exclusive_access();
     if storage.is_some() {
@@ -57,6 +75,18 @@ pub fn init() -> Result<(), Error> {
 }
 
 impl ext4::ReadAt for BlockDevice {
+    fn can_write(&self) -> bool {
+        self.can_write()
+    }
+
+    fn write_sector(&mut self, sector: u64, data: &[u8; 512]) -> Result<(), ext4::Error> {
+        self.write_sector(sector, data).map_err(|_| ext4::Error::Io)
+    }
+
+    fn flush(&mut self) -> Result<(), ext4::Error> {
+        self.flush().map_err(|_| ext4::Error::Io)
+    }
+
     fn size_bytes(&self) -> u64 {
         self.capacity().saturating_mul(512)
     }
@@ -68,11 +98,11 @@ impl ext4::ReadAt for BlockDevice {
         {
             return Err(ext4::Error::Io);
         }
-        let mut sector = [0; 512];
         let mut done = 0;
         while done < output.len() {
             let position = offset + done as u64;
-            self.read_sector(position / 512, &mut sector)
+            let sector = self
+                .cached_sector(position / 512)
                 .map_err(|_| ext4::Error::Io)?;
             let start = (position % 512) as usize;
             let count = core::cmp::min(512 - start, output.len() - done);
@@ -103,6 +133,7 @@ pub fn read_file(path: &str, output: &mut [u8]) -> Result<usize, Error> {
     Ok(length)
 }
 
+#[cfg(not(feature = "disk-suite"))]
 fn export_bytes(label: &str, bytes: &[u8]) {
     crate::println!("[disk] {} begin len={}", label, bytes.len());
     for (index, chunk) in bytes.chunks(32).enumerate() {
@@ -135,6 +166,7 @@ pub fn validate_sector() -> Result<(), Error> {
 
 /// Export C's actual sample bytes for the independent host SHA-256 check.
 /// No expected script content is supplied to or substituted by the guest.
+#[cfg(not(feature = "disk-suite"))]
 pub fn validate_sample() -> Result<(), Error> {
     let mut bytes = [0; 4096];
     let length = read_file("/musl/basic_testcode.sh", &mut bytes)?;

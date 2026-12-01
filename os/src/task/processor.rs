@@ -43,29 +43,59 @@ lazy_static! {
 }
 ///The main part of process execution and scheduling
 ///Loop `fetch_task` to get the process that needs to run, and switch the process through `__switch`
-pub fn run_tasks() {
+pub fn run_tasks() -> ! {
     loop {
-        let mut processor = PROCESSOR.exclusive_access();
-        if let Some(task) = fetch_task() {
-            let idle_task_cx_ptr = processor.get_idle_task_cx_ptr();
-            // access coming task TCB exclusively
-            let mut task_inner = task.inner_exclusive_access();
-            let next_task_cx_ptr = &task_inner.task_cx as *const TaskContext;
-            task_inner.task_status = TaskStatus::Running;
-            drop(task_inner);
-            // release coming task TCB manually
-            processor.current = Some(task);
-            // release processor manually
-            drop(processor);
-            unsafe {
-                __switch(idle_task_cx_ptr, next_task_cx_ptr);
-            }
+        if !run_next()
+            && let Some(deadline) = super::manager::next_deadline()
+        {
+            idle_until(deadline);
         }
     }
 }
+
+/// The idle stack holds no task or scheduler borrows while waiting.
+pub(super) fn idle_until(deadline: usize) {
+    crate::sbi::set_timer(deadline);
+    // SAFETY: STIE is enabled. A pending local timer wakes WFI even with SIE masked.
+    unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+}
+
+/// Switch once, returning on the idle stack when the task suspends or exits.
+pub(super) fn run_next() -> bool {
+    let mut processor = PROCESSOR.exclusive_access();
+    let Some(task) = fetch_task() else {
+        return false;
+    };
+    let idle_task_cx_ptr = processor.get_idle_task_cx_ptr();
+    let mut task_inner = task.inner_exclusive_access();
+    let next_task_cx_ptr = &task_inner.task_cx as *const TaskContext;
+    task_inner.task_status = TaskStatus::Running;
+    #[cfg(feature = "disk-suite")]
+    {
+        // Exclude idle time and time spent running other processes.
+        task_inner.cpu_interval_start = crate::timer::get_time() as u64;
+    }
+    drop(task_inner);
+    processor.current = Some(task);
+    drop(processor);
+    // Each dispatch takes the earliest sleeper or the running task's time slice.
+    let slice_end = crate::timer::slice_deadline();
+    let interrupt_at =
+        super::manager::next_deadline().map_or(slice_end, |sleep_end| sleep_end.min(slice_end));
+    crate::sbi::set_timer(interrupt_at);
+    // The processor keeps the next task alive until control reaches its stack.
+    unsafe { __switch(idle_task_cx_ptr, next_task_cx_ptr) };
+    true
+}
 ///Take the current task,leaving a None in its place
 pub fn take_current_task() -> Option<Arc<TaskControlBlock>> {
-    PROCESSOR.exclusive_access().take_current()
+    let task = PROCESSOR.exclusive_access().take_current();
+    #[cfg(feature = "disk-suite")]
+    if let Some(task) = &task {
+        task.inner_exclusive_access()
+            .charge_kernel_until(crate::timer::get_time() as u64);
+    }
+    task
 }
 ///Get running task
 pub fn current_task() -> Option<Arc<TaskControlBlock>> {

@@ -1,8 +1,11 @@
 //! Run the selected contest cases in order using one read-only EXT4 mount.
 use core::ptr::addr_of_mut;
 
-use crate::{console, la_disk, la_user_cpu, platform, sha256};
+#[cfg(not(feature = "la-suite"))]
+use crate::{console, sha256};
+use crate::{la_disk, la_user_cpu, platform};
 
+#[cfg(not(feature = "la-suite"))]
 struct Case {
     path: &'static str,
     size: usize,
@@ -10,6 +13,7 @@ struct Case {
 }
 
 // Original on-disk ELF identities, measured on the host (see tools/*case-fixture.json).
+#[cfg(not(feature = "la-suite"))]
 const CASES: &[Case] = &[
     Case {
         path: "/musl/basic/write",
@@ -32,8 +36,10 @@ const CASES: &[Case] = &[
     },
 ];
 
+#[cfg(not(feature = "la-suite"))]
 static mut DISK_ELF: [u8; 64 * 1024] = [0; 64 * 1024];
 
+#[cfg(not(feature = "la-suite"))]
 pub fn run() -> ! {
     let mut disk = la_disk::Disk::open().expect("cannot open read-only virtio-blk-pci");
     let mut fs = disk.mount().expect("cannot mount EXT4");
@@ -80,4 +86,85 @@ pub fn run() -> ! {
         crate::println!("[la-batch] shutdown after {} cases", statuses.len());
     }
     platform::shutdown(statuses.iter().any(|&code| code != 0))
+}
+
+#[cfg(feature = "la-suite")]
+static mut SUITE_FILE_PAGES: crate::vfs::FilePages = crate::vfs::FilePages::new();
+
+// SAFETY: the static pool is exclusively assigned to this FileState at
+// initialization and is never borrowed independently by the suite.
+#[cfg(feature = "la-suite")]
+static mut SUITE_FILES: crate::vfs::FileState =
+    crate::vfs::FileState::new(unsafe { &mut *addr_of_mut!(SUITE_FILE_PAGES) })
+        .with_vm_memory(crate::la_user_cpu::suite_vm::memory);
+
+#[cfg(feature = "la-suite")]
+static mut SUITE_ELF: [u8; crate::suite::MAX_ELF_BYTES] = [0; crate::suite::MAX_ELF_BYTES];
+
+#[cfg(feature = "la-suite")]
+pub fn run() -> ! {
+    use crate::suite::{self, Outcome};
+    let mut disk = la_disk::Disk::open().expect("cannot open read-only virtio-blk-pci");
+    let mut fs = disk.mount().expect("cannot mount EXT4");
+    // SAFETY: sole boot CPU, one program at a time, buffer never mapped into PLV3.
+    let buffer = unsafe { &mut *addr_of_mut!(SUITE_ELF) };
+    assert!(
+        crate::vfs::FileState::supports(&fs),
+        "EXT4 inode range overlaps workspace"
+    );
+    // SAFETY: same single-hart ownership as the ELF buffer.
+    let files = unsafe { &mut *addr_of_mut!(SUITE_FILES) };
+    files
+        .attach_rtc(&mut fs, crate::la::rtc::read_time)
+        .expect("attach LoongArch RTC");
+    files.attach_entropy(Some(read_entropy as crate::vfs::EntropySource));
+    let mut supervisor = la_user_cpu::SuiteSupervisor::new();
+    platform::shutdown(suite::run(|case| {
+        if case.bytes > buffer.len() {
+            return Outcome::Load("ELF exceeds suite input limit");
+        }
+        let size = match fs.read_file(case.path, &mut buffer[..case.bytes]) {
+            Ok((_, size)) => size,
+            Err(error) => {
+                suite::reportln!("[c-suite] disk error {:?}", error);
+                return Outcome::Load("disk read");
+            }
+        };
+        if let Err(error) = suite::verify(case, &buffer[..size]) {
+            return error;
+        }
+        let cwd = match fs.resolve(crate::ext4::ROOT, case.cwd, true) {
+            Ok(cwd) if cwd.is_directory() => cwd,
+            _ => return Outcome::Load("cannot open case cwd"),
+        };
+        if let Err(error) = files.start_case(&mut fs, cwd.inode, case.workspace) {
+            crate::suite::reportln!("[c-suite] workspace: {:?}", error);
+            return Outcome::Load("cannot prepare case workspace");
+        }
+        let mut suite_files = la_user_cpu::SuiteFiles {
+            descriptors: files,
+            disk: &mut fs,
+            elf_buffer: buffer,
+            user_timeout_ms: case.user_timeout_ms,
+        };
+        match supervisor.run_child(size, case.path, case.args, &mut suite_files) {
+            Ok(la_user_cpu::Stop::Exit(code)) => Outcome::Exit(code),
+            Ok(la_user_cpu::Stop::Fault) => Outcome::Fault,
+            Ok(la_user_cpu::Stop::Timeout) => Outcome::Timeout,
+            Err(reason) => Outcome::Load(reason),
+        }
+    }))
+}
+
+#[cfg(feature = "la-suite")]
+fn read_entropy(output: &mut [u8]) -> Result<usize, isize> {
+    use crate::la::entropy::{Error, fill};
+    // The suite dispatches syscalls on the boot hart after PLV3 returns to
+    // the interrupt-masked platform context. No other caller shares the queue.
+    match unsafe { fill(output) } {
+        Ok(n) => Ok(n),
+        Err(Error::Unavailable) => crate::la::entropy::read_boot_random(output),
+        Err(Error::TimedOut) => Err(-110),
+        Err(Error::Setup | Error::InvalidCompletion) => Err(-5),
+    }
 }

@@ -1,4 +1,4 @@
-use super::{mm, pci, trap};
+use super::{mm, pci, timer, trap};
 use core::ptr::{NonNull, addr_of, addr_of_mut, read_volatile};
 use mm::{AddressSpace, PAGE_SIZE, Table};
 use trap::Context;
@@ -9,10 +9,17 @@ struct Page([u8; PAGE_SIZE]);
 static mut TABLES: [Table; 4] = [const { Table::EMPTY }; 4];
 static mut TEXT: Page = Page([0; PAGE_SIZE]);
 static mut STACK: Page = Page([0; PAGE_SIZE]);
+static mut NEXT_TABLES: [Table; 4] = [const { Table::EMPTY }; 4];
+static mut NEXT_TEXT: Page = Page([0; PAGE_SIZE]);
+static mut NEXT_STACK: Page = Page([0; PAGE_SIZE]);
 
 unsafe extern "C" {
     static __la_probe_start: u8;
     static __la_probe_end: u8;
+    static __la_spinner_start: u8;
+    static __la_spinner_end: u8;
+    static __la_memory_store: u8;
+    static __la_memory_load: u8;
 }
 
 pub fn verify() {
@@ -119,4 +126,100 @@ fn verify_user() {
         STACK_VA,
         stack_word
     );
+    verify_preemption(&mut space, text, stack, TEXT_VA, STACK_VA + PAGE_SIZE);
+}
+
+fn verify_preemption(
+    space: &mut AddressSpace<'_>,
+    text: NonNull<u8>,
+    stack: NonNull<u8>,
+    va: usize,
+    sp: usize,
+) {
+    let start = addr_of!(__la_spinner_start);
+    let len = addr_of!(__la_spinner_end).addr() - start.addr();
+    assert!((1..=PAGE_SIZE).contains(&len));
+    let next_text = NonNull::new(addr_of_mut!(NEXT_TEXT).cast::<u8>()).unwrap();
+    let next_stack = NonNull::new(addr_of_mut!(NEXT_STACK).cast::<u8>()).unwrap();
+    // SAFETY: all probe pages are dedicated to this boot-hart test, and
+    // neither address space is active while it is configured.
+    let next_space = unsafe {
+        core::ptr::copy_nonoverlapping(start, text.as_ptr(), len);
+        core::ptr::copy_nonoverlapping(start, next_text.as_ptr(), len);
+        let mut next_space = AddressSpace::new(&mut *addr_of_mut!(NEXT_TABLES)).unwrap();
+        next_space.map_user(va, next_text, false, true).unwrap();
+        next_space
+            .map_user(sp - PAGE_SIZE, next_stack, true, false)
+            .unwrap();
+        next_space
+    };
+    let frequency = timer::frequency().expect("LA constant timer frequency");
+    let quantum = (frequency / 500).max(4) as usize;
+    let mut contexts = [Context::new(va, sp), Context::new(va, sp)];
+    for (index, context) in contexts.iter_mut().enumerate() {
+        context.regs[2] = index + 0x1230; // Independent user TLS registers.
+    }
+    let mut empty_slices = 0;
+    for turn in 0..4 {
+        let index = turn % 2;
+        let context = &mut contexts[index];
+        let previous = context.regs[4];
+        let (active, active_stack) = if index == 0 {
+            (&*space, stack)
+        } else {
+            (&next_space, next_stack)
+        };
+        // A host pause can expire the virtual timer before this task
+        // executes the spinner. Still require a progressing slice per turn.
+        for _ in 0..16 {
+            let before = timer::ticks();
+            let event = unsafe { trap::resume_for(active, context, Some(quantum)) };
+            assert!(event.is_timer() && event.plv == 3, "{event:?}");
+            assert!(timer::ticks().wrapping_sub(before) >= quantum as u64);
+            assert_eq!(context.regs[2], index + 0x1230);
+            assert_eq!(context.regs[3], sp);
+            if context.regs[4] != previous {
+                break;
+            }
+            empty_slices += 1;
+        }
+        assert!(context.regs[4] > previous);
+        // SAFETY: the inactive process wrote its TLS marker to this page.
+        let tls_marker =
+            unsafe { read_volatile(active_stack.as_ptr().add(PAGE_SIZE - 8).cast::<u64>()) };
+        assert_eq!(tls_marker, (index + 0x1230) as u64);
+    }
+    crate::println!(
+        "[la-timer] plv=3 frequency={} slices=4 contexts=2 empty_slices={}",
+        frequency,
+        empty_slices
+    );
+
+    // Confirm hardware sees permission changes and another context can run
+    // after a failed user access. The probe reuses the existing NX stack page.
+    let store = va + (addr_of!(__la_memory_store).addr() - start.addr());
+    let load = va + (addr_of!(__la_memory_load).addr() - start.addr());
+    space
+        .protect_user(sp - PAGE_SIZE, true, false, false)
+        .unwrap();
+    let fault = unsafe { trap::resume(space, &mut Context::new(store, sp)) };
+    assert_eq!(
+        (fault.plv, fault.code, fault.badv),
+        (3, 4, sp - 16),
+        "{fault:?}"
+    );
+    let resumed = unsafe { trap::resume_for(&next_space, &mut contexts[1], Some(quantum)) };
+    assert!(resumed.is_timer());
+    space.unmap_user(sp - PAGE_SIZE).unwrap();
+    let fault = unsafe { trap::resume(space, &mut Context::new(load, sp)) };
+    assert_eq!(
+        (fault.plv, fault.code, fault.badv),
+        (3, 1, sp - 16),
+        "{fault:?}"
+    );
+    assert_eq!(
+        space.unmap_user(sp - PAGE_SIZE),
+        Err(mm::MapError::NotMapped)
+    );
+    crate::println!("[la-mmu] protection-and-unmap verified");
 }

@@ -12,9 +12,10 @@ const LOW_RAM_END: usize = 0x1000_0000;
 const ENTRIES: usize = PAGE_SIZE / size_of::<u64>();
 const PAGE_MASK: usize = PAGE_SIZE - 1;
 pub(super) const USER_VA_BITS: usize = 39; // Three 9-bit levels and a 12-bit offset.
-pub(super) const USER_END: usize = 1 << USER_VA_BITS;
+pub(crate) const USER_END: usize = 1 << USER_VA_BITS;
 const PTE_VALID_USER: u64 = 1 | (3 << 2); // MAT=0, matching the kernel RAM window.
 const PTE_DIRTY: u64 = 1 << 1;
+const PTE_NR: u64 = 1 << 61;
 const PTE_NX: u64 = 1 << 62;
 
 /// Map a range from the host bridge's ECAM or PCI MMIO aperture through DMW1.
@@ -44,6 +45,12 @@ impl Table {
     pub const EMPTY: Self = Self([0; ENTRIES]);
 }
 
+fn access_bits(readable: bool, writable: bool, executable: bool) -> u64 {
+    (if readable { 0 } else { PTE_NR })
+        | (if writable { PTE_DIRTY } else { 0 })
+        | (if executable { 0 } else { PTE_NX })
+}
+
 /// Tables remain at stable physical addresses in caller-owned low RAM.
 pub struct AddressSpace<'a> {
     tables: &'a mut [Table],
@@ -55,6 +62,7 @@ pub struct AddressSpace<'a> {
 pub enum MapError {
     Address,
     AlreadyMapped,
+    NotMapped,
     OutOfTables,
 }
 
@@ -71,6 +79,14 @@ impl<'a> AddressSpace<'a> {
         })
     }
 
+    /// Recycle every directory after stopping the previous user context.
+    /// Each table is cleared when reused and resume_for flushes the old TLB.
+    #[cfg(feature = "la-firstcase")]
+    pub fn clear(&mut self) {
+        self.tables[0] = Table::EMPTY;
+        self.used = 1;
+    }
+
     pub(super) fn root(&self) -> usize {
         self.physical
     }
@@ -78,12 +94,28 @@ impl<'a> AddressSpace<'a> {
     /// Map one PLV3 page. Kernel aliases for the same backing use MAT=0.
     ///
     /// # Safety
-    /// The caller exclusively owns a full, aligned backing page for as long as
-    /// this mapping is used, and keeps Rust references out of user execution.
+    /// The caller keeps a full aligned backing page alive while mapped, using
+    /// ownership or a shared pin. No conflicting Rust references may remain
+    /// live while a user can write the page through any mapping.
+    #[cfg(all(feature = "la-platform", not(feature = "la-firstcase")))]
     pub unsafe fn map_user(
         &mut self,
         va: usize,
         backing: NonNull<u8>,
+        writable: bool,
+        executable: bool,
+    ) -> Result<(), MapError> {
+        // SAFETY: same backing ownership and alignment contract as map_user_access.
+        unsafe { self.map_user_access(va, backing, true, writable, executable) }
+    }
+
+    /// Map one PLV3 page with independent read, write and execute permissions.
+    /// The backing must satisfy the same lifetime and alignment rules as map_user.
+    pub unsafe fn map_user_access(
+        &mut self,
+        va: usize,
+        backing: NonNull<u8>,
+        readable: bool,
         writable: bool,
         executable: bool,
     ) -> Result<(), MapError> {
@@ -120,10 +152,50 @@ impl<'a> AddressSpace<'a> {
         if *entry != 0 {
             return Err(MapError::AlreadyMapped);
         }
-        *entry = pa
-            | PTE_VALID_USER
-            | if writable { PTE_DIRTY } else { 0 }
-            | if executable { 0 } else { PTE_NX };
+        *entry = pa | PTE_VALID_USER | access_bits(readable, writable, executable);
+        Ok(())
+    }
+
+    fn user_leaf(&mut self, va: usize) -> Result<&mut u64, MapError> {
+        if va == 0 || va >= USER_END || va & PAGE_MASK != 0 {
+            return Err(MapError::Address);
+        }
+        let mut table = 0;
+        for shift in [30, 21] {
+            let index = (va >> shift) & (ENTRIES - 1);
+            let entry = self.tables[table].0[index] as usize;
+            if entry == 0 {
+                return Err(MapError::NotMapped);
+            }
+            table = (entry - self.physical) / PAGE_SIZE;
+        }
+        let entry = &mut self.tables[table].0[(va >> 12) & (ENTRIES - 1)];
+        if *entry == 0 {
+            return Err(MapError::NotMapped);
+        }
+        Ok(entry)
+    }
+
+    /// Change permissions while the address space is inactive; PLV3 resume
+    /// flushes the TLB before using the tables again.
+    #[allow(dead_code)] // Also used by future B address-space callers.
+    pub fn protect_user(
+        &mut self,
+        va: usize,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+    ) -> Result<(), MapError> {
+        let entry = self.user_leaf(va)?;
+        *entry =
+            (*entry & !(PTE_DIRTY | PTE_NR | PTE_NX)) | access_bits(readable, writable, executable);
+        Ok(())
+    }
+
+    /// Remove an inactive mapping. The owner still owns the backing page.
+    #[allow(dead_code)] // Used by the suite VM and the platform probe.
+    pub fn unmap_user(&mut self, va: usize) -> Result<(), MapError> {
+        *self.user_leaf(va)? = 0;
         Ok(())
     }
 }

@@ -29,6 +29,8 @@
 
 os/Cargo.lock与user/Cargo.lock固定22个第三方包版本和registry checksum；vendor/为cargo vendor原样副本，保留各包Cargo.toml、.cargo-checksum.json和许可证。没有修改或重新宣称其代码作者；.gitattributes仅把vendor标为第三方，仍可查看全部源码。首次解析锁文件后，实际构建使用--locked --offline，不需要crates.io缓存。包清单与许可证见docs/dependencies.md。
 
+2026-11-27 的可选 `net-platform` 启用 [smoltcp v0.12.0](https://github.com/smoltcp-rs/smoltcp/tree/v0.12.0)（0BSD）的以太网、IPv4、TCP、UDP。双架构锁文件固定同一版本。新增离线包为 smoltcp 0.12.0、byteorder 1.5.0（Unlicense/MIT）、cfg-if 1.0.5、hash32 0.3.1、heapless 0.8.0、stable_deref_trait 1.2.1（以上四项 MIT/Apache-2.0）和 managed 0.8.0（0BSD）。vendor 保留原始包源码、许可证和校验值，评测恢复清单从同一份 vendor 生成。双架构 VirtIO 网卡、队列与帧适配为团队 GPL-3.0-only 代码，寄存器及队列按 [OASIS VirtIO 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 实现。
+
 ## 早期LA启动探路
 
 kernel/仅为LoongArch单核启动、UART/GED、早期致命异常与关机，尚非完整ch5移植。共用启动组织曾衍生自[rCore ch1@85fe952](https://github.com/rcore-os/rCore-Tutorial-v3/tree/85fe952a04c4b671fef1beb2f470591ae7ea5123)，GPL；平台硬件ABI依据QEMU8.2.2/LoongArch原始规范自写，未复制完整获奖内核。旧RV ch1的entry/SBI/linker已从当前默认工程删除。
@@ -56,3 +58,50 @@ RV 教学回归仍核对原来的 PID 和输出。把 `forkexec` 父子并发时
 2026-11-23，按公开评测脚本的挂盘参数适配 RV legacy MMIO 与 LA PCI 传输。驱动在设备提供 `VIRTIO_BLK_F_RO` 时才协商此特性，只暴露原有读取接口并只提交 `VIRTIO_BLK_T_IN`。启动参数依据 oscomp/autotest-for-oskernel 固定提交 `d1bb3a3c`，未导入评测器实现。试验使用从 Ubuntu 软件包提取的 iPXE ROM，仓库不分发固件。 [公开脚本](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339)
 
 C 的 LA 独立读盘探针以 GPL-3.0-only 提供。沿用本队 RV 探针的串口字节记录格式、现有 PCI/DMA/VirtIO/EXT4 实现和宿主解码逻辑。宿主调用 e2fsprogs 的 `debugfs` 作只读对照，本轮 Ubuntu 包为 `1.47.0-2.4~exp1ubuntu4.1`。工具与导出的盘内文件由运行环境提供。
+
+## C 的扩展磁盘验收
+
+新增共享 VFS、RAM 工作区、管道和宿主工具采用 GPL-3.0-only。EXT4 按 Linux 公开盘面格式扩展原团队实现。Linux syscall 数据布局按 RV/LA 使用的 UAPI 校对。两架构沿用原块设备驱动。公开评测器固定到 `d1bb3a3c4b27274e196a2648518525c1a304e339`，由宿主在独立 checkout 执行原脚本。镜像、评测器源码、构建产物和实跑日志均为外部输入或本地产物。 [EXT4 目录](https://www.kernel.org/doc/html/latest/filesystems/ext4/directory.html) · [Extent 格式](https://www.kernel.org/doc/html/latest/filesystems/ext4/ifork.html) · [Linux stat UAPI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/stat.h) · [公开评测器](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339)
+
+11 月 28 日续作的 `kernel/src/la/constant_clock.rs` 复用 A #18 固定提交的 `frequency()` 和 `ticks()`。LA 块请求采用团队原有 RV 五秒期限。位置向量和时间戳实现在团队共享 VFS 中自写，ABI 对照 Linux v6.12。合成探针、目录索引和批量运行器采用 GPL-3.0-only。 [A 的时钟实现](https://github.com/Xujunteng/OSKernel2026nailong/blob/cd5a56b8ebd3e7a0eaad19a8b95b24f3a22cb169/kernel/src/la/timer.rs) · [Linux 位置向量 ABI](https://github.com/torvalds/linux/blob/v6.12/fs/read_write.c#L1060-L1145) · [Linux utimensat ABI](https://github.com/torvalds/linux/blob/v6.12/fs/utimes.c#L75-L155)
+
+## C 的历史盘挂载续作
+
+新增的只读 FAT32 读取器和 MBR 分区检查为团队独立实现，遵循 Microsoft FAT 盘面规范。盘内探针、分区副本生成器及挂载生命周期管理采用 GPL-3.0-only。宿主使用现有的 dosfstools 和 util-linux 生成、核对镜像。历史原盘、FAT 分区、镜像副本与串口日志均为本地输入或产物。 [Microsoft FAT 盘面规范](https://www.pcjs.org/documents/papers/microsoft/MS_FAT_OVERVIEW_103-2000-12-06.pdf)
+
+C 第三轮在既有 GPL-3.0-only 块驱动增加 VirtIO 1.2 节 5.2 的 OUT/FLUSH 请求和缓存失效。FAT32 写入继续使用第二轮的盘面格式与分区解析，新增代码按 GPL-3.0-only 提供。原盘及公开判分器固定为第二轮版本，运行器只从原盘调用脚本。 [OASIS VirtIO 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
+
+2026-11-28，A 按 [OASIS VirtIO 1.2 §4.1.4、§5.4](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 自行实现 LoongArch PCI 熵设备轮询驱动，复用本仓库的 BAR 与 DMA 接口。无新增第三方源码或依赖。
+
+RISC-V 盘内 UDP 复用 A 的以太帧适配、VirtIO 队列和 MMIO 传输代码（GPL-3.0-only）。`os/Cargo.lock` 固定 smoltcp 0.12.0（0BSD）。此构建启用 IPv4、以太网、IP 回环、UDP 和动态缓冲区。系统使用 QEMU 用户网络的默认来宾地址 10.0.2.15/24 和网关 10.0.2.2。[A 的固定提交](https://github.com/Xujunteng/OSKernel2026nailong/tree/cd5a56b8ebd3e7a0eaad19a8b95b24f3a22cb169) · [smoltcp 上游](https://github.com/smoltcp-rs/smoltcp/tree/v0.12.0)
+
+网络依赖沿用 A 的原版 vendor（byteorder、cfg-if、hash32、heapless、managed 和 stable_deref_trait）。`alloc` 特性使 Cargo 额外解析可选的 defmt 依赖。对应发布包的版本和 SHA-256 来自 `vendor/smoltcp/Cargo.lock`，包括 defmt 0.3.8、defmt-macros 0.3.7、defmt-parser 0.3.4、proc-macro-error 和 proc-macro-error-attr 1.0.4、syn 1.0.109、thiserror 和 thiserror-impl 1.0.56、version_check 0.9.4。vendor 保留源码及许可证，原包 SHA-256 与逐文件 SHA-256 保存在各包的 `.cargo-checksum.json`，评测恢复清单由 `python3 scripts/restore_judge_cargo.py --capture` 生成。
+
+RISC-V 盘内 TCP 沿用同一版本 smoltcp 及上述网卡适配，启用 `socket-tcp`。回环与 VirtIO 使用相同的 TCP 状态机，本地接口为监听队列、文件描述符收发和关闭保留各连接的 smoltcp socket。
+
+B 的盘内 stat 复用 C 在 #24 提交的 /dev/null 字符设备、设备号编码和原生读写测试。在 B 的 RISC-V 命名空间中将该设备与已有的 /dev/shm 注册到同一个目录；进程有效身份与 ELF 辅助向量使用相同的 UID 和 GID。[C 的原提交](https://github.com/Xujunteng/OSKernel2026nailong/commit/b0271cb93066e250e38626ca53cbe9eeeaac4d7e)
+
+2026-11-29，B 扩展既有 RV 资源限制模块，支持进程级 RLIMIT_NOFILE、fork 继承及线程共享。ABI 对照 [Linux v6.12 kernel/sys.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c) 和 [asm-generic/resource.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/resource.h)，未复制实现。新增独立用户态探针及运行脚本采用 GPL-3.0-only，无新增第三方依赖；比赛原盘与判分器不变。范围和 C 的分配接口见 [B 资源限制交接](docs/b-rlimit-nofile.md)。
+
+2026-11-29，B 在 RV 磁盘内核实现每线程的 robust futex 链表登记、查询和普通互斥锁的退出清理。内核和独立探针使用本项目的用户页检查、线程和 futex 等待队列，采用 GPL-3.0-only。ABI 参照 [Linux v6.12 系统调用](https://github.com/torvalds/linux/blob/v6.12/kernel/futex/syscalls.c) 和 [退出时的锁处理](https://github.com/torvalds/linux/blob/v6.12/kernel/futex/core.c)，未引入外部实现或依赖。
+
+2026-11-29，B 为 RV disk-suite 的首次装载和 exec 增加 Linux `AT_RANDOM`。本机 QEMU virt 通过设备树 `/chosen/rng-seed` 注入启动种子。内核复用项目内的 SHA-256，使用 HMAC-SHA-256 对每次装载的独立计数生成 16 字节。RV uname 分别报告目标 Linux ABI 版本和 Nailong 项目版本。内核改动及用户态回归探针采用 GPL-3.0-only，无新增依赖或外部实现代码。[Linux ELF 初始栈](https://github.com/torvalds/linux/blob/v6.12/fs/binfmt_elf.c) · [QEMU 8.2.2 的启动种子](https://github.com/qemu/qemu/blob/v8.2.2/hw/riscv/virt.c#L955-L981) · [HMAC 规范](https://www.rfc-editor.org/rfc/rfc2104)
+
+2026-11-29，B 为 LoongArch 历史盘静态 glibc 程序接入原有 PT_TLS 模板校验、AT_PHDR 和 AT_RANDOM，扩展有界程序映像与页表，并实现按页 mprotect 和私有地址空间 fork 的子 TID 写回。AT_RANDOM 来自团队已有 VirtIO RNG 驱动。原盘 BusyBox 与 Lua 的 GNU ABI note 均为 Linux 5.19.0。新增代码与用户态边界探针由团队按 GPL-3.0-only 编写，无新增依赖。参考 [Linux ELF 栈布局](https://github.com/torvalds/linux/blob/v6.12/fs/binfmt_elf.c)、[Linux mprotect](https://github.com/torvalds/linux/blob/v6.12/mm/mprotect.c) 和 [Linux clone 与 mm_release](https://github.com/torvalds/linux/blob/v6.12/kernel/fork.c)。在本地 LA suite 用 `--la-entropy` 挂载随机数设备，运行 `scripts/test-b-exec-random.py --arch la` 和 `scripts/test-b-la-process.py` 可分别核对随机数据、进程与映射语义。
+
+2026-11-29，B 为 LoongArch 引入 Stephan Mueller 的 Jitterentropy Library 3.7.0，固定提交 `e783cf1c450bce4d72f95c9f9c84546a6094976a`。`third_party/jitterentropy/` 保留上游的公开头文件、采集与健康检查、GCD 校准和 SHA3/XDRBG 实现，源文件未经修改。本项目采用上游提供的 BSD 三条款选项，版权、条件和免责声明见该目录下的 LICENSE 和 LICENSE.bsd。团队以 GPL-3.0-only 编写的 `kernel/src/la/jitter/` 提供 LoongArch `rdtime.d` 读时钟、固定内存区和有界的单次启动采集。该时钟用于测量指令和内存访问的耗时变化。内核使用上游启动及连续健康检查，在 QEMU 环境中质量还须结合原始时间差的测量评估。所有采集源文件按上游要求关闭优化，由本地 GNU 交叉编译器离线构建。[上游版本、接口和虚拟化说明](https://github.com/smuellerDD/jitterentropy-library/tree/e783cf1c450bce4d72f95c9f9c84546a6094976a) · [上游许可证](https://github.com/smuellerDD/jitterentropy-library/blob/e783cf1c450bce4d72f95c9f9c84546a6094976a/LICENSE)
+
+LA 与 RV 共用仓库里的 `fdt 0.2.0-alpha3`（MPL-2.0）解析设备树。QEMU 9.2.1 的 LoongArch virt 机型创建 `/chosen/rng-seed` 时调用宿主随机源。LA 分页前读取该属性并清除原始字节，后续沿用项目已有的 HMAC-SHA-256 派生函数。[fdt 源码](https://github.com/repnop/fdt) · [QEMU 9.2.1 的启动种子](https://github.com/qemu/qemu/blob/v9.2.1/hw/loongarch/virt.c#L314-L333)
+
+2026-11-29，B 在 RV 磁盘内核接入 ELF 程序请求的动态解释器。装载器将启动地址及辅助向量交给原盘 musl；共享库重定位、符号解析和动态 TLS 均由该用户态解释器完成。文件私有映射复用团队已有的 VFS 和 ch5 页框。新增适配及边界测试采用 GPL-3.0-only。历史盘的 musl 和测试程序仅用于只读运行，无新增第三方代码或依赖。[Linux ELF 装载与辅助向量](https://github.com/torvalds/linux/blob/v6.12/fs/binfmt_elf.c) · [RISC-V ELF ABI](https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-elf.adoc)
+2026-11-29，A 参照 [OASIS VirtIO 1.2 §4.2、§5.4](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 为 QEMU virt 的 RISC-V 平台适配 MMIO 熵设备。驱动沿用团队 #26 的单请求 DMA、短读和超时隔离思路，无新增第三方依赖。
+
+LA musl libctest 的装载、进程资源、线程和信号适配沿用本队的 RV 磁盘内核、LA 页表及用户态切换代码，团队新增部分采用 GPL-3.0-only。LA 套接字复用仓库已有的 smoltcp 0.12.0（0BSD）、buddy_system_allocator 0.6.0（MIT）和团队的 VirtIO PCI 网络驱动。原盘 BusyBox ash、musl 解释器和测试文件由只读镜像提供。Linux 原生 LoongArch 信号帧按用户态 ABI 布局实现。[LoongArch UAPI](https://github.com/torvalds/linux/tree/v6.12/arch/loongarch/include/uapi/asm) · [依赖许可证](docs/dependencies.md)
+
+2026-11-29，B 在 RV 磁盘内核原有的 ch5 页表与页框分配器上实现私有匿名零页和 fork 写时复制，使用 Sv39 为内核保留的 RSW 位。System V 共享内存登记、映射和探针为团队新增代码，采用 GPL-3.0-only。接口与结构体布局对照 Linux v6.12，未引入第三方实现。历史盘内的 iozone 3.506 和 musl 仅作只读验证。[Linux shm 实现与 ABI](https://github.com/torvalds/linux/blob/v6.12/ipc/shm.c) · [RISC-V supervisor 规范](https://docs.riscv.org/reference/isa/priv/supervisor.html)
+
+2026-11-29，RV 磁盘内核为只读历史盘内的 LP64D musl 程序提供对应用户态解释器。运行库来自 musl.cc 的 riscv64-linux-musl-cross 工具链（GCC 11.2.1 20211120），随库标记为 musl 1.2.2-git-50-gb76f37fd。构建期从 SDK sysroot 原样提取 `libc.so` 并校验 SHA-256。对应 musl 源码固定于 `b76f37fd5625d038141b52184956fb4b7838e9a5`，完整上游快照和 COPYRIGHT 位于 `third_party/musl-rv64/`，快照 SHA-256 为 `b65870590770e068c41d6f19d04f65588d52c546360bba78a72d67ac17e62903`。musl 以 MIT 为主，其他组件条款见上游 COPYRIGHT。运行库供用户态执行，新增 VFS、ABI 校验和离线安装脚本由团队编写。比赛镜像、测试二进制和交叉编译器由本地环境提供。[上游 musl 源码](https://git.musl-libc.org/cgit/musl/commit/?id=b76f37fd5625d038141b52184956fb4b7838e9a5) · [SDK 校验清单](https://musl.cc/SHA512SUMS) · [复跑与 VFS 交接](docs/b-rv-musl-file-ltp.md)
+
+2026-11-29，LA musl iperf 适配沿用仓库已有的 smoltcp 0.12.0、回环设备、字符设备和启动熵源。socket 选项、UDP 分发、LA 会话与 pselect6/ppoll、调度时间片和探针由团队按 GPL-3.0-only 编写。历史盘中的 ESnet iperf3 作为未修改的用户程序运行；竞赛制盘代码固定于 `4b40ee92`，公开判分器固定于 `d1bb3a3c`。未新增第三方实现或构建依赖。[Linux socket 选项](https://man7.org/linux/man-pages/man7/socket.7.html) · [Linux pselect6](https://man7.org/linux/man-pages/man2/pselect.2.html) · [复现与判分口径](docs/b-la-musl-iperf.md)
+
+2026-11-29，RV cyclictest 的用户态 ABI、FIFO 派发、时钟与内存驻留适配及探针由团队按 GPL-3.0-only 编写，复用本仓 rCore ch5 调度入口、既有单 hart 定时器、RTC 和 Sv39 映射。历史盘 rt-tests、hackbench 与公开判分器只用于验证，均保持原样，未新增构建依赖。[Linux v6.12 调度接口](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/syscalls.c) · [Linux v6.12 内存锁定](https://github.com/torvalds/linux/blob/v6.12/mm/mlock.c) · [测试分工与复现命令](docs/b-rv-musl-cyclictest.md)

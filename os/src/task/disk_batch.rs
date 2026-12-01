@@ -61,7 +61,7 @@ fn prepare(index: usize, buffer: &mut [u8]) -> Arc<TaskControlBlock> {
         println!("[rv-batch] ELF differs from fixture: {}", case.path);
         shutdown(true);
     }
-    let task = TaskControlBlock::new_linux_static(elf, case.path).unwrap_or_else(|error| {
+    let task = TaskControlBlock::new_linux_elf(elf, case.path, &[]).unwrap_or_else(|error| {
         println!("[rv-batch] ELF rejected for {}: {}", case.path, error);
         shutdown(true);
     });

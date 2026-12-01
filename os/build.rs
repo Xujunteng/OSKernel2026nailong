@@ -5,8 +5,33 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{Result, Write};
 use std::path::PathBuf;
+use std::process::Command;
+
+fn install_rv_musl_loader() -> Result<()> {
+    let script = "../scripts/build-rv-musl-loader.py";
+    println!("cargo:rerun-if-changed={script}");
+    for variable in ["RV_MUSL_LIBC", "RV_MUSL_CC", "CROSS_COMPILE", "PATH"] {
+        println!("cargo:rerun-if-env-changed={variable}");
+    }
+    let destination = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("ld-musl-riscv64.so.1");
+    let run = Command::new("python3")
+        .arg(script)
+        .arg(destination)
+        .output()?;
+    if !run.status.success() {
+        return Err(std::io::Error::other(
+            String::from_utf8_lossy(&run.stderr).into_owned(),
+        ));
+    }
+    let source = String::from_utf8(run.stdout).map_err(std::io::Error::other)?;
+    println!("cargo:rerun-if-changed={}", source.trim_end());
+    Ok(())
+}
 
 fn main() -> Result<()> {
+    if env::var_os("CARGO_FEATURE_RV_MUSL_LP64D").is_some() {
+        install_rv_musl_loader()?;
+    }
     println!("cargo:rerun-if-changed=../user/src/bin");
     println!("cargo:rerun-if-env-changed=CH5_INIT_APP");
     println!("cargo:rerun-if-env-changed=CH5_APP_DIR");

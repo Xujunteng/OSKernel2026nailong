@@ -1,14 +1,18 @@
 //! Source: rCore-Tutorial-v3/ch5@a55bd5598a19cd5878af9bd8211540cff48dd4d1, GPL-3.0.
 //! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //!Implementation of [`TaskManager`]
-use super::TaskControlBlock;
+use super::{TaskControlBlock, TaskStatus};
+#[cfg(feature = "disk-suite")]
+use crate::mm::FutexKey;
 use crate::sync::UPSafeCell;
+use crate::timer;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use lazy_static::*;
 ///A array of `TaskControlBlock` that is thread-safe
 pub struct TaskManager {
     ready_queue: VecDeque<Arc<TaskControlBlock>>,
+    sleeping: VecDeque<(usize, Arc<TaskControlBlock>)>,
 }
 
 /// A simple FIFO scheduler.
@@ -17,14 +21,33 @@ impl TaskManager {
     pub fn new() -> Self {
         Self {
             ready_queue: VecDeque::new(),
+            sleeping: VecDeque::new(),
         }
     }
     ///Add a task to `TaskManager`
     pub fn add(&mut self, task: Arc<TaskControlBlock>) {
+        #[cfg(feature = "disk-suite")]
+        if task.inner_exclusive_access().scheduling.priority != 0 {
+            self.enqueue_rt(task, false);
+            return;
+        }
         self.ready_queue.push_back(task);
     }
+    fn wake_due(&mut self, now: usize) {
+        while self
+            .sleeping
+            .front()
+            .is_some_and(|(deadline, _)| *deadline <= now)
+        {
+            let (_, task) = self.sleeping.pop_front().unwrap();
+            task.inner_exclusive_access().task_status = TaskStatus::Ready;
+            self.add(task);
+        }
+    }
+
     ///Remove the first task and return it,or `None` if `TaskManager` is empty
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
+        self.wake_due(timer::get_time());
         self.ready_queue.pop_front()
     }
 }
@@ -37,7 +60,185 @@ lazy_static! {
 pub fn add_task(task: Arc<TaskControlBlock>) {
     TASK_MANAGER.exclusive_access().add(task);
 }
+
+pub(super) fn sleep_task(deadline: usize, task: Arc<TaskControlBlock>) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    let index = manager
+        .sleeping
+        .partition_point(|(other, _)| *other <= deadline);
+    manager.sleeping.insert(index, (deadline, task));
+}
+/// Cancel the timer when an event wakes a timed waiter first.
+pub(super) fn cancel_sleep(task: &Arc<TaskControlBlock>) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    manager
+        .sleeping
+        .retain(|(_, sleeper)| !Arc::ptr_eq(task, sleeper));
+}
+
+/// A signal satisfied a timed wait. Remove this task's timer before enqueueing
+/// it, so the old deadline cannot wake it a second time during a later wait.
+#[cfg(feature = "disk-suite")]
+pub(super) fn wake_before_deadline(task: Arc<TaskControlBlock>) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    manager
+        .sleeping
+        .retain(|(_, sleeper)| !Arc::ptr_eq(sleeper, &task));
+    task.inner_exclusive_access().task_status = TaskStatus::Ready;
+    manager.add(task);
+}
+
+/// Interrupt a blocked syscall after queueing a signal. A runnable task will
+/// see pending signals on its existing return path and must not be queued twice.
+#[cfg(feature = "disk-suite")]
+pub(super) fn interrupt_for_signal(task: Arc<TaskControlBlock>) {
+    let parked = matches!(
+        task.inner_exclusive_access().task_status,
+        TaskStatus::Blocked
+            | TaskStatus::Sleeping
+            | TaskStatus::WaitingForChild
+            | TaskStatus::WaitingForSignal(_)
+            | TaskStatus::WaitingForFutex(_)
+    );
+    if parked {
+        wake_before_deadline(task);
+    }
+}
+
 ///Interface offered to pop the first task
 pub fn fetch_task() -> Option<Arc<TaskControlBlock>> {
     TASK_MANAGER.exclusive_access().fetch()
+}
+
+pub(crate) fn wake_sleepers() {
+    TASK_MANAGER.exclusive_access().wake_due(timer::get_time());
+}
+
+pub(super) fn next_deadline() -> Option<usize> {
+    TASK_MANAGER
+        .exclusive_access()
+        .sleeping
+        .front()
+        .map(|(deadline, _)| *deadline)
+}
+
+/// Discard the previous process family before the suite reuses its PIDs.
+#[cfg(feature = "disk-suite")]
+pub(super) fn discard_case_tasks() {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    manager.ready_queue.clear();
+    manager.sleeping.clear();
+}
+
+#[cfg(feature = "disk-suite")]
+impl TaskManager {
+    // Keep runnable tasks in descending priority order. A FIFO task preempted
+    // by a higher priority retains its place ahead of equal-priority peers.
+    fn enqueue_rt(&mut self, task: Arc<TaskControlBlock>, front_of_priority: bool) {
+        let priority = task.inner_exclusive_access().scheduling.priority;
+        let index = self.ready_queue.partition_point(|other| {
+            let other = other.inner_exclusive_access().scheduling.priority;
+            other > priority || (other == priority && !front_of_priority)
+        });
+        self.ready_queue.insert(index, task);
+    }
+
+    fn wake_futex(&mut self, key: &FutexKey, maximum: usize) -> usize {
+        let mut count = 0;
+        let mut i = 0;
+        while i < self.sleeping.len() && count < maximum {
+            if !matches!(&self.sleeping[i].1.inner_exclusive_access().task_status,
+                         TaskStatus::WaitingForFutex(parked) if parked == key)
+            {
+                i += 1;
+                continue;
+            }
+            let (_, waiter) = self.sleeping.remove(i).unwrap();
+            let mut inner = waiter.inner_exclusive_access();
+            inner.task_status = TaskStatus::Ready;
+            inner.futex_woken = true;
+            drop(inner);
+            self.add(waiter);
+            count += 1;
+        }
+        count
+    }
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn wake_futex(key: &FutexKey, maximum: usize) -> usize {
+    TASK_MANAGER.exclusive_access().wake_futex(key, maximum)
+}
+
+/// Change the wait key under the same scheduler borrow as the wake. A moved
+/// task keeps its original deadline and only becomes runnable on a later wake.
+#[cfg(feature = "disk-suite")]
+pub(super) fn requeue_futex(
+    source: &FutexKey,
+    destination: &FutexKey,
+    wake: usize,
+    requeue: usize,
+) -> usize {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    let woken = manager.wake_futex(source, wake);
+    let mut moved = 0;
+    for (_, waiter) in &manager.sleeping {
+        if moved == requeue {
+            break;
+        }
+        let mut inner = waiter.inner_exclusive_access();
+        if let TaskStatus::WaitingForFutex(key) = &mut inner.task_status
+            && key == source
+        {
+            *key = destination.clone();
+            moved += 1;
+        }
+    }
+    woken + moved
+}
+
+/// A terminated thread must never be dispatched by an old timer or ready entry.
+#[cfg(feature = "disk-suite")]
+pub(super) fn remove_group(tgid: usize) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    manager.ready_queue.retain(|p| p.tgid() != tgid);
+    manager.sleeping.retain(|(_, p)| p.tgid() != tgid);
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn has_higher_priority_ready(priority: i32) -> bool {
+    TASK_MANAGER
+        .exclusive_access()
+        .ready_queue
+        .front()
+        .is_some_and(|next| next.inner_exclusive_access().scheduling.priority > priority)
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn enqueue_preempted(task: Arc<TaskControlBlock>) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    if task.inner_exclusive_access().scheduling.priority != 0 {
+        manager.enqueue_rt(task, true);
+    } else {
+        manager.add(task);
+    }
+}
+
+/// Linux places a task whose real-time priority is lowered at the front of
+/// its new priority, and one whose priority is raised at the back.
+#[cfg(feature = "disk-suite")]
+pub(super) fn reprioritize(task: &Arc<TaskControlBlock>, old: i32, new: i32) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    if let Some(i) = manager
+        .ready_queue
+        .iter()
+        .position(|t| Arc::ptr_eq(t, task))
+    {
+        let task = manager.ready_queue.remove(i).unwrap();
+        if new == 0 {
+            manager.add(task);
+        } else {
+            manager.enqueue_rt(task, new < old);
+        }
+    }
 }

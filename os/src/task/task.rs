@@ -3,8 +3,7 @@
 //!Implementation of [`TaskControlBlock`]
 use super::TaskContext;
 use super::{KernelStack, PidHandle, pid_alloc};
-use crate::config::TRAP_CONTEXT;
-use crate::mm::{KERNEL_SPACE, MemorySet, PhysPageNum, VirtAddr};
+use crate::mm::{KERNEL_SPACE, MemorySet, PhysPageNum, TaskAddressSpace};
 use crate::sync::UPSafeCell;
 use crate::trap::{TrapContext, trap_handler};
 use alloc::sync::{Arc, Weak};
@@ -13,7 +12,11 @@ use core::cell::RefMut;
 
 pub struct TaskControlBlock {
     // immutable
-    pub pid: PidHandle,
+    pub pid: Arc<PidHandle>,
+    #[cfg(feature = "disk-suite")]
+    tgid: Arc<PidHandle>,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) resource_limits: super::disk_suite::rlimit::ProcessLimits,
     pub kernel_stack: KernelStack,
     // mutable
     inner: UPSafeCell<TaskControlBlockInner>,
@@ -25,13 +28,42 @@ pub struct TaskControlBlockInner {
     pub base_size: usize,
     pub task_cx: TaskContext,
     pub task_status: TaskStatus,
-    pub memory_set: MemorySet,
+    pub memory_set: TaskAddressSpace,
     pub parent: Option<Weak<TaskControlBlock>>,
     pub children: Vec<Arc<TaskControlBlock>>,
     pub exit_code: i32,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) scheduling: super::disk_suite::sched::Scheduling,
+    #[cfg(feature = "disk-suite")]
+    pub cpu_times: crate::linux_times::CpuTimes,
+    // Dispatch starts a fresh interval; trap entry/return divide it by privilege.
+    #[cfg(feature = "disk-suite")]
+    pub cpu_interval_start: u64,
+    #[cfg(feature = "disk-suite")]
+    pub clear_child_tid: usize,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) robust_head: usize,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) futex_woken: bool,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) signals: super::disk_suite::signals::ThreadSignals,
 }
 
 impl TaskControlBlockInner {
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn charge_kernel_until(&mut self, now: u64) {
+        self.cpu_times
+            .add_system(now.wrapping_sub(self.cpu_interval_start));
+        self.cpu_interval_start = now;
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn charge_user_until(&mut self, now: u64) {
+        self.cpu_times
+            .add_user(now.wrapping_sub(self.cpu_interval_start));
+        self.cpu_interval_start = now;
+    }
+
     /*
     pub fn get_task_cx_ptr2(&self) -> *const usize {
         &self.task_cx_ptr as *const usize
@@ -43,11 +75,8 @@ impl TaskControlBlockInner {
     pub fn get_user_token(&self) -> usize {
         self.memory_set.token()
     }
-    fn get_status(&self) -> TaskStatus {
-        self.task_status
-    }
     pub fn is_zombie(&self) -> bool {
-        self.get_status() == TaskStatus::Zombie
+        self.task_status == TaskStatus::Zombie
     }
 }
 
@@ -62,26 +91,42 @@ impl TaskControlBlock {
     }
 
     #[cfg(feature = "disk-firstcase")]
-    pub(crate) fn new_linux_static(elf_data: &[u8], argv0: &str) -> Result<Self, &'static str> {
-        let (memory_set, user_sp, entry_point) = MemorySet::from_linux_elf(elf_data, argv0)?;
+    pub(crate) fn new_linux_elf<#[cfg(feature = "disk-suite")] 'a>(
+        elf_data: &[u8],
+        argv0: &str,
+        args: &[&str],
+        #[cfg(feature = "disk-suite")] read_interpreter: impl FnOnce(&str) -> Result<&'a [u8], isize>,
+    ) -> Result<Self, &'static str> {
+        let (memory_set, user_sp, entry_point) = MemorySet::from_linux_elf(
+            elf_data,
+            argv0,
+            args,
+            #[cfg(feature = "disk-suite")]
+            read_interpreter,
+        )?;
         println!(
-            "[firstcase] entry={:#x} sp={:#x} argc=1 argv0={}",
-            entry_point, user_sp, argv0
+            "[firstcase] entry={:#x} sp={:#x} argc={} argv0={}",
+            entry_point,
+            user_sp,
+            args.len() + 1,
+            argv0
         );
         Ok(Self::from_address_space(memory_set, user_sp, entry_point))
     }
 
     fn from_address_space(memory_set: MemorySet, user_sp: usize, entry_point: usize) -> Self {
-        let trap_cx_ppn = memory_set
-            .translate(VirtAddr::from(TRAP_CONTEXT).into())
-            .unwrap()
-            .ppn();
+        let memory_set = TaskAddressSpace::new(memory_set);
+        let trap_cx_ppn = memory_set.trap_ppn();
         // alloc a pid and a kernel stack in kernel space
-        let pid_handle = pid_alloc();
+        let pid_handle = Arc::new(pid_alloc());
         let kernel_stack = KernelStack::new(&pid_handle);
         let kernel_stack_top = kernel_stack.get_top();
         // push a task context which goes to trap_return to the top of kernel stack
         let task_control_block = Self {
+            #[cfg(feature = "disk-suite")]
+            tgid: Arc::clone(&pid_handle),
+            #[cfg(feature = "disk-suite")]
+            resource_limits: Default::default(),
             pid: pid_handle,
             kernel_stack,
             inner: unsafe {
@@ -94,6 +139,20 @@ impl TaskControlBlock {
                     parent: None,
                     children: Vec::new(),
                     exit_code: 0,
+                    #[cfg(feature = "disk-suite")]
+                    scheduling: Default::default(),
+                    #[cfg(feature = "disk-suite")]
+                    cpu_times: crate::linux_times::CpuTimes::ZERO,
+                    #[cfg(feature = "disk-suite")]
+                    cpu_interval_start: 0,
+                    #[cfg(feature = "disk-suite")]
+                    clear_child_tid: 0,
+                    #[cfg(feature = "disk-suite")]
+                    robust_head: 0,
+                    #[cfg(feature = "disk-suite")]
+                    futex_woken: false,
+                    #[cfg(feature = "disk-suite")]
+                    signals: Default::default(),
                 })
             },
         };
@@ -111,13 +170,22 @@ impl TaskControlBlock {
     pub fn exec(&self, elf_data: &[u8]) {
         // memory_set with elf program headers/trampoline/trap context/user stack
         let (memory_set, user_sp, entry_point) = MemorySet::from_elf(elf_data);
-        let trap_cx_ppn = memory_set
-            .translate(VirtAddr::from(TRAP_CONTEXT).into())
-            .unwrap()
-            .ppn();
+        self.replace_image(memory_set, user_sp, entry_point);
+    }
+
+    /// Install a fully prepared image into this task; its PID, parent, children
+    /// and kernel stack remain owned by the same control block.
+    pub(super) fn replace_image(&self, memory_set: MemorySet, user_sp: usize, entry_point: usize) {
+        let memory_set = TaskAddressSpace::new(memory_set);
+        let trap_cx_ppn = memory_set.trap_ppn();
 
         // **** access inner exclusively
         let mut inner = self.inner_exclusive_access();
+        #[cfg(feature = "disk-suite")]
+        {
+            inner.clear_child_tid = 0;
+            inner.signals.exec();
+        }
         // substitute memory_set
         inner.memory_set = memory_set;
         // update trap_cx ppn
@@ -135,54 +203,101 @@ impl TaskControlBlock {
         );
         // **** release inner automatically
     }
-    pub fn fork(self: &Arc<Self>) -> Arc<Self> {
-        // ---- access parent PCB exclusively
-        let mut parent_inner = self.inner_exclusive_access();
-        // copy user space(include trap context)
-        let memory_set = MemorySet::from_existed_user(&parent_inner.memory_set);
-        let trap_cx_ppn = memory_set
-            .translate(VirtAddr::from(TRAP_CONTEXT).into())
-            .unwrap()
-            .ppn();
-        // alloc a pid and a kernel stack in kernel space
-        let pid_handle = pid_alloc();
-        let kernel_stack = KernelStack::new(&pid_handle);
-        let kernel_stack_top = kernel_stack.get_top();
-        let task_control_block = Arc::new(TaskControlBlock {
-            pid: pid_handle,
+    pub fn fork(self: &Arc<Self>) -> Result<Arc<Self>, isize> {
+        let mut parent = self.inner_exclusive_access();
+        let child_pid = Arc::new(pid_alloc());
+        let child_space = parent.memory_set.fork(child_pid.0)?;
+        let child = self.child_task(&parent, child_pid, child_space, false);
+        parent.children.push(Arc::clone(&child));
+        Ok(child)
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn tgid(&self) -> usize {
+        self.tgid.0
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn clone_thread(self: &Arc<Self>) -> Result<Arc<Self>, isize> {
+        let parent = self.inner_exclusive_access();
+        let pid = Arc::new(pid_alloc());
+        let space = parent.memory_set.share_for_thread(pid.0)?;
+        Ok(self.child_task(&parent, pid, space, true))
+    }
+
+    fn child_task(
+        self: &Arc<Self>,
+        parent: &TaskControlBlockInner,
+        pid: Arc<PidHandle>,
+        memory_set: TaskAddressSpace,
+        thread: bool,
+    ) -> Arc<Self> {
+        let trap_cx_ppn = memory_set.trap_ppn();
+        let kernel_stack = KernelStack::new(&pid);
+        let top = kernel_stack.get_top();
+        // fork by a worker copies its own registers, even though the new
+        // process resumes through the normal, fixed TRAP_CONTEXT address.
+        *trap_cx_ppn.get_mut::<TrapContext>() = TrapContext {
+            kernel_sp: top,
+            ..*parent.get_trap_cx()
+        };
+        Arc::new(Self {
+            #[cfg(feature = "disk-suite")]
+            tgid: Arc::clone(if thread { &self.tgid } else { &pid }),
+            #[cfg(feature = "disk-suite")]
+            resource_limits: self.resource_limits.child(thread),
+            pid,
             kernel_stack,
+            // SAFETY: tasks and their registers are accessed on a single hart.
             inner: unsafe {
                 UPSafeCell::new(TaskControlBlockInner {
                     trap_cx_ppn,
-                    base_size: parent_inner.base_size,
-                    task_cx: TaskContext::goto_trap_return(kernel_stack_top),
+                    base_size: parent.base_size,
+                    task_cx: TaskContext::goto_trap_return(top),
                     task_status: TaskStatus::Ready,
                     memory_set,
-                    parent: Some(Arc::downgrade(self)),
+                    parent: (!thread).then(|| Arc::downgrade(self)),
                     children: Vec::new(),
                     exit_code: 0,
+                    #[cfg(feature = "disk-suite")]
+                    scheduling: parent.scheduling.child(),
+                    #[cfg(feature = "disk-suite")]
+                    cpu_times: crate::linux_times::CpuTimes::ZERO,
+                    #[cfg(feature = "disk-suite")]
+                    cpu_interval_start: 0,
+                    #[cfg(feature = "disk-suite")]
+                    clear_child_tid: 0,
+                    #[cfg(feature = "disk-suite")]
+                    robust_head: 0,
+                    #[cfg(feature = "disk-suite")]
+                    futex_woken: false,
+                    #[cfg(feature = "disk-suite")]
+                    signals: parent.signals.child(thread),
                 })
             },
-        });
-        // add child
-        parent_inner.children.push(task_control_block.clone());
-        // modify kernel_sp in trap_cx
-        // **** access children PCB exclusively
-        let trap_cx = task_control_block.inner_exclusive_access().get_trap_cx();
-        trap_cx.kernel_sp = kernel_stack_top;
-        // return
-        task_control_block
-        // ---- release parent PCB automatically
-        // **** release children PCB automatically
+        })
     }
+
     pub fn getpid(&self) -> usize {
         self.pid.0
     }
 }
 
-#[derive(Copy, Clone, PartialEq)]
+#[derive(PartialEq)]
 pub enum TaskStatus {
+    /// Awaiting a timer deadline.
+    Sleeping,
+    /// Awaiting an event on a scheduler wait queue.
+    Blocked,
     Ready,
     Running,
+    #[cfg(feature = "disk-suite")]
+    WaitingForChild,
+    #[cfg(feature = "disk-suite")]
+    WaitingForSignal(u64),
+    #[cfg(feature = "disk-suite")]
+    WaitingForFutex(crate::mm::FutexKey),
+    #[cfg(feature = "disk-suite")]
+    ExitedThread,
     Zombie,
 }

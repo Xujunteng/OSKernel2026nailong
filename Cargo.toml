@@ -13,12 +13,20 @@ bench = false
 
 [features]
 la-platform = []
+la-entropy = []
+net-platform = ["dep:smoltcp"]
 la-disk = []
 boot-panic = []
 boot-hang = []
 boot-fault = []
 la-firstcase = []
 la-two-cases = ["la-firstcase"]
+la-suite = ["la-firstcase", "dep:fdt", "dep:smoltcp", "smoltcp/alloc", "smoltcp/medium-ip", "dep:buddy_system_allocator"]
+
+[dependencies]
+buddy_system_allocator = { version = "=0.6.0", optional = true }
+fdt = { version = "=0.2.0-alpha3", optional = true }
+smoltcp = { version = "=0.12.0", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"], optional = true }
 
 [profile.dev]
 panic = "abort"

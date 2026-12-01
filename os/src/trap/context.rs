@@ -3,6 +3,7 @@
 //! Implementation of [`TrapContext`]
 use riscv::register::sstatus::{self, SPP, Sstatus};
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 ///trap context structure containing sstatus, sepc and registers
 pub struct TrapContext {
@@ -18,7 +19,19 @@ pub struct TrapContext {
     pub kernel_sp: usize,
     /// Addr of trap_handler function
     pub trap_handler: usize,
+    // RV64GC Linux user state, with the integer layout above kept stable for
+    // the trampoline. Each task retains its own FP registers across scheduling.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fp: [u64; 32],
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fcsr: u32,
 }
+
+#[cfg(feature = "disk-suite")]
+const _: () = {
+    assert!(core::mem::offset_of!(TrapContext, fp) == 37 * 8);
+    assert!(core::mem::offset_of!(TrapContext, fcsr) == 69 * 8);
+};
 
 impl TrapContext {
     ///set stack pointer to x_2 reg (sp)
@@ -43,6 +56,10 @@ impl TrapContext {
             kernel_satp,
             kernel_sp,
             trap_handler,
+            #[cfg(feature = "disk-suite")]
+            fp: [0; 32],
+            #[cfg(feature = "disk-suite")]
+            fcsr: 0,
         };
         cx.set_sp(sp);
         cx

@@ -1,68 +1,332 @@
-//! Load one of the audited LoongArch disk programs into private user pages.
+//! Load a LoongArch disk executable into private user pages.
 //! Reuses the ch5 disk ELF validator and Linux argc/argv/auxiliary-vector builder.
-//! The platform backs a 16 KiB image region and a separate, non-executable stack.
+//! The platform backs an image region and a separate, non-executable stack.
 
 #[path = "../../os/src/mm/linux_elf.rs"]
 mod linux_elf;
 
+#[cfg(not(feature = "la-suite"))]
 pub const USER_REGION_BYTES: usize = 0x4000;
+// The historical BASIC clone ELF has a single 0x48d0-byte PT_LOAD.
+// Keep the larger private suite image and stack in disjoint virtual ranges.
+#[cfg(feature = "la-suite")]
+pub const USER_REGION_BYTES: usize = 0x8000;
 pub const IMAGE_BASE: usize = 0x10000;
 pub const STACK_BASE: usize = 0x20000;
+const _: () = assert!(IMAGE_BASE + USER_REGION_BYTES <= STACK_BASE);
+
+// The suite has one bounded image store per process. Static executable segments
+// are packed in RAM independently of their linked VAs and their virtual holes.
+// The historical glibc shell needs 0x32e000 bytes of page-aligned load data.
+#[cfg(feature = "la-suite")]
+pub const IMAGE_BYTES: usize = 4 << 20;
+#[cfg(not(feature = "la-suite"))]
+pub const IMAGE_BYTES: usize = USER_REGION_BYTES;
+pub const VM_BASE: usize = 0x0040_0000;
+#[cfg(feature = "la-suite")]
+pub const VM_BYTES: usize = crate::linux_vm::ARENA_PAGES * PAGE;
+#[cfg(not(feature = "la-suite"))]
+pub const VM_BYTES: usize = 2 << 20;
+pub const MAX_IMAGE_SEGMENTS: usize = linux_elf::MAX_LOAD;
+const PAGE: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoadRange {
+    // Page-aligned virtual interval, backing offset and ELF PF_R/PF_W/PF_X.
+    pub start: usize,
+    pub end: usize,
+    pub offset: usize,
+    pub flags: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct ImageMapping {
+    ranges: [LoadRange; MAX_IMAGE_SEGMENTS],
+    count: usize,
+    used: usize,
+    pub stack_bytes: usize,
+}
+
+impl ImageMapping {
+    pub const EMPTY: Self = Self {
+        ranges: [LoadRange {
+            start: 0,
+            end: 0,
+            offset: 0,
+            flags: 0,
+        }; MAX_IMAGE_SEGMENTS],
+        count: 0,
+        used: 0,
+        stack_bytes: USER_REGION_BYTES,
+    };
+
+    pub fn segments(&self) -> &[LoadRange] {
+        &self.ranges[..self.count]
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used
+    }
+
+    /// Byte offset in the packed private image followed by the user stack.
+    pub fn private_offset(&self, va: usize) -> Option<usize> {
+        if (STACK_BASE..STACK_BASE + self.stack_bytes).contains(&va) {
+            return Some(IMAGE_BYTES + va - STACK_BASE);
+        }
+        self.segments()
+            .iter()
+            .find(|range| (range.start..range.end).contains(&va))
+            .map(|range| range.offset + (va - range.start))
+    }
+
+    fn from_elf(layout: &linux_elf::Image, bias: usize) -> Result<Self, &'static str> {
+        if layout.phdr == 0 {
+            return Err("LoongArch ELF program headers are not mapped");
+        }
+        let mut mapping = Self::EMPTY;
+        mapping.append(layout, bias)?;
+        Ok(mapping)
+    }
+
+    fn append(&mut self, layout: &linux_elf::Image, bias: usize) -> Result<(), &'static str> {
+        if self.count + layout.count > MAX_IMAGE_SEGMENTS {
+            return Err("too many combined LoongArch load segments");
+        }
+        for load in &layout.segments[..layout.count] {
+            let va = bias + load.vaddr;
+            let start = va & !(PAGE - 1);
+            let mut end = (va + load.memsz).next_multiple_of(PAGE);
+            if layout.self_contained_pie {
+                // The small BASIC PIEs used the full image window, including
+                // scratch space beyond p_memsz. Retain that mapping for them.
+                if layout.count != 1
+                    || load.vaddr != 0
+                    || load.flags != 7
+                    || load.memsz > USER_REGION_BYTES
+                {
+                    return Err("unsupported LoongArch first-case segment layout");
+                }
+                end = start + USER_REGION_BYTES;
+            }
+            // The suite installs its signal return code on the page after the stack.
+            let stack_end =
+                STACK_BASE + USER_REGION_BYTES + usize::from(cfg!(feature = "la-suite")) * PAGE;
+            if (start < stack_end && end > STACK_BASE)
+                || (start < VM_BASE + VM_BYTES && end > VM_BASE)
+            {
+                return Err("ELF load overlaps reserved LoongArch userspace");
+            }
+            let length = end - start;
+            if length > IMAGE_BYTES - self.used {
+                return Err("LoongArch ELF exceeds image backing");
+            }
+            self.ranges[self.count] = LoadRange {
+                start,
+                end,
+                offset: self.used,
+                flags: load.flags,
+            };
+            self.count += 1;
+            self.used += length;
+        }
+        Ok(())
+    }
+}
 
 pub struct UserStart {
     pub entry: usize,
     pub sp: usize,
+    pub mapping: ImageMapping,
 }
 
-/// Populate the private RAM that the platform will map at IMAGE_BASE and STACK_BASE.
-/// Validation precedes any writes. This mode deliberately accepts the single RWE
-/// PT_LOAD layout of the audited self-contained PIE, with no dynamic linker work.
+struct Object<'a> {
+    bytes: &'a [u8],
+    layout: linux_elf::Image,
+    bias: usize,
+}
+
+pub(crate) struct Program<'a> {
+    main: Object<'a>,
+    loader: Option<Object<'a>>,
+}
+
+#[cfg(not(feature = "la-suite"))]
 pub fn prepare(
     elf: &[u8],
     path: &str,
+    args: &[&str],
     image: &mut [u8],
     stack: &mut [u8],
     page_size: usize,
 ) -> Result<UserStart, &'static str> {
-    if image.len() != USER_REGION_BYTES || stack.len() != USER_REGION_BYTES {
-        return Err("wrong size for LoongArch user memory");
+    let bias = if elf.get(16..18) == Some(&3u16.to_le_bytes()) {
+        IMAGE_BASE
+    } else {
+        0
+    };
+    let layout = linux_elf::parse_for(elf, linux_elf::ElfAbi::LoongArch64, bias)?;
+    Program {
+        main: Object {
+            bytes: elf,
+            layout,
+            bias,
+        },
+        loader: None,
     }
-    let mut layout = linux_elf::parse_for(elf, linux_elf::ElfAbi::LoongArch64, IMAGE_BASE)?;
-    if !layout.self_contained_pie || layout.count != 1 || layout.phdr == 0 {
-        return Err(
-            "expected a self-contained PIE with one load segment and mapped program headers",
-        );
-    }
-    let load = layout.segments[0];
-    if load.vaddr != 0 || load.flags != 7 || load.memsz > image.len() {
-        return Err("unsupported LoongArch first-case segment layout");
+    .start(path, args, image, stack, page_size)
+}
+
+impl<'a> Program<'a> {
+    #[cfg(any(feature = "la-suite", test))]
+    pub(crate) fn load(
+        elf: &'a [u8],
+        read_interpreter: impl FnOnce(&str) -> Result<&'a [u8], isize>,
+    ) -> Result<Self, isize> {
+        let abi = linux_elf::ElfAbi::LoongArch64;
+        let (layout, interp) =
+            linux_elf::parse_program_for(elf, abi, VM_BASE + VM_BYTES).map_err(|_| -8isize)?; // ENOEXEC
+        let bias = if layout.self_contained_pie {
+            IMAGE_BASE
+        } else {
+            0
+        };
+        let loader = if let Some(name) = interp {
+            let bytes = read_interpreter(name)?;
+            let minimum = layout.stack_bottom.max(VM_BASE + VM_BYTES);
+            let ld = linux_elf::parse_interpreter_for(bytes, abi, minimum).map_err(|_| -80isize)?; // ELIBBAD
+            Some(Object {
+                bytes,
+                layout: ld,
+                bias: 0,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            main: Object {
+                bytes: elf,
+                layout,
+                bias,
+            },
+            loader,
+        })
     }
 
-    // parse_for bounds entry and phdr to file-backed PT_LOAD data. These
-    // addresses in AT_ENTRY and AT_PHDR must include our nonzero load bias.
-    layout.entry += IMAGE_BASE;
-    layout.phdr += IMAGE_BASE;
-    layout.stack_bottom = STACK_BASE;
-    let initial = layout.initial_stack(path, stack.len(), page_size)?;
-
-    image.fill(0);
-    image[..load.filesz].copy_from_slice(&elf[load.offset..load.offset + load.filesz]);
-    stack.fill(0);
-    let arg_offset = initial.arg_address - STACK_BASE;
-    stack[arg_offset..arg_offset + path.len()].copy_from_slice(path.as_bytes());
-    let offset = initial.sp - STACK_BASE;
-    for (dst, word) in stack[offset..]
-        .as_chunks_mut::<8>()
-        .0
-        .iter_mut()
-        .zip(&initial.words[..initial.count])
-    {
-        dst.copy_from_slice(&word.to_le_bytes());
+    pub(crate) fn start(
+        self,
+        path: &str,
+        args: &[&str],
+        image: &mut [u8],
+        stack: &mut [u8],
+        page_size: usize,
+    ) -> Result<UserStart, &'static str> {
+        self.prepare_image(
+            image,
+            stack,
+            USER_REGION_BYTES,
+            |layout| layout.initial_stack(path, args, USER_REGION_BYTES, page_size),
+            |initial, stack| {
+                debug_assert_eq!(initial.arg_address, initial.words[1]);
+                for (index, arg) in core::iter::once(path)
+                    .chain(args.iter().copied())
+                    .enumerate()
+                {
+                    let offset = initial.words[index + 1] - STACK_BASE;
+                    stack[offset..offset + arg.len()].copy_from_slice(arg.as_bytes());
+                }
+            },
+        )
     }
-    Ok(UserStart {
-        entry: layout.entry,
-        sp: initial.sp,
-    })
+
+    #[cfg(feature = "la-suite")]
+    pub(crate) fn exec(
+        self,
+        path: &str,
+        argv: &[&[u8]],
+        envp: &[&[u8]],
+        stack_limit: usize,
+        image: &mut [u8],
+        stack: &mut [u8],
+    ) -> Result<UserStart, isize> {
+        let bytes = stack_limit.min(USER_REGION_BYTES);
+        self.prepare_image(
+            image,
+            stack,
+            bytes.next_multiple_of(PAGE),
+            |layout| layout.initial_exec_stack(path, argv, envp, bytes, crate::la::mm::PAGE_SIZE),
+            |initial, stack| {
+                let Ok(()) = initial.write_exec_strings(path, argv, envp, |va, bytes| {
+                    let offset = va - STACK_BASE;
+                    stack[offset..offset + bytes.len()].copy_from_slice(bytes);
+                    Ok::<(), core::convert::Infallible>(())
+                });
+            },
+        )
+        .map_err(|err| match err {
+            "first-case stack overflow"
+            | "too many initial stack entries"
+            | "initial stack size overflow" => -7,
+            "LoongArch ELF exceeds image backing" => -12,
+            _ => -8,
+        })
+    }
+
+    fn prepare_image(
+        mut self,
+        image: &mut [u8],
+        stack: &mut [u8],
+        stack_bytes: usize,
+        frame: impl FnOnce(&linux_elf::Image) -> Result<linux_elf::InitialStack, &'static str>,
+        put_strings: impl FnOnce(&linux_elf::InitialStack, &mut [u8]),
+    ) -> Result<UserStart, &'static str> {
+        if image.len() != IMAGE_BYTES || stack.len() != USER_REGION_BYTES {
+            return Err("wrong size for LoongArch user memory");
+        }
+        let layout = &mut self.main.layout;
+        let mut mapping = ImageMapping::from_elf(layout, self.main.bias)?;
+        mapping.stack_bytes = stack_bytes;
+        layout.entry += self.main.bias;
+        layout.phdr += self.main.bias;
+        let entry = if let Some(ld) = &self.loader {
+            mapping.append(&ld.layout, 0)?;
+            layout.interpreter_base = ld.layout.interpreter_base;
+            ld.layout.entry
+        } else {
+            layout.entry
+        };
+        layout.stack_bottom = STACK_BASE;
+        let initial = frame(layout)?;
+        #[cfg(feature = "la-suite")]
+        let initial = initial.with_random(STACK_BASE, crate::la::entropy::exec_random()?)?;
+        // Clearing the whole mapped extent zeroes bss, partial first/last pages,
+        // and any private bytes left by the previous image in the same pool.
+        image[..mapping.used_bytes()].fill(0);
+        let mut ranges = mapping.segments().iter();
+        for object in core::iter::once(self.main).chain(self.loader) {
+            for load in &object.layout.segments[..object.layout.count] {
+                let range = ranges.next().expect("validated image mapping");
+                let offset = range.offset + (object.bias + load.vaddr - range.start);
+                image[offset..offset + load.filesz]
+                    .copy_from_slice(&object.bytes[load.offset..load.offset + load.filesz]);
+            }
+        }
+        stack.fill(0);
+        put_strings(&initial, stack);
+        let offset = initial.sp - STACK_BASE;
+        for (dst, word) in stack[offset..]
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(&initial.words[..initial.count])
+        {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        Ok(UserStart {
+            entry,
+            sp: initial.sp,
+            mapping,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -75,7 +339,7 @@ mod tests {
         let elf = pie_fixture_for(ElfAbi::LoongArch64);
         let mut image = [0xaa; USER_REGION_BYTES];
         let mut stack = [0xaa; USER_REGION_BYTES];
-        let start = prepare(&elf, "/musl/basic/write", &mut image, &mut stack, 4096).unwrap();
+        let start = prepare(&elf, "/musl/basic/write", &[], &mut image, &mut stack, 4096).unwrap();
         assert_eq!(start.entry, IMAGE_BASE + 0x100);
         assert_eq!(&image[..elf.len()], &elf[..]);
         assert!(image[elf.len()..].iter().all(|&b| b == 0));
@@ -104,11 +368,19 @@ mod tests {
         let elf = pie_fixture_for(ElfAbi::LoongArch64);
         let mut image = [0; USER_REGION_BYTES];
         let mut stack = [0; USER_REGION_BYTES];
-        prepare(&elf, "/musl/basic/write", &mut image, &mut stack, 4096).unwrap();
+        prepare(&elf, "/musl/basic/write", &[], &mut image, &mut stack, 4096).unwrap();
         image[USER_REGION_BYTES - 1] = 0x42;
         stack[0] = 0x42;
 
-        let start = prepare(&elf, "/musl/basic/getpid", &mut image, &mut stack, 4096).unwrap();
+        let start = prepare(
+            &elf,
+            "/musl/basic/getpid",
+            &[],
+            &mut image,
+            &mut stack,
+            4096,
+        )
+        .unwrap();
         assert_eq!(image[USER_REGION_BYTES - 1], 0);
         assert_eq!(stack[0], 0);
         let argv0_slot = start.sp - STACK_BASE + 8;
@@ -125,9 +397,23 @@ mod tests {
             elf[512..520].copy_from_slice(&1u64.to_le_bytes()); // DT_NEEDED
             elf
         }] {
-            assert!(prepare(&input, "/musl/basic/write", &mut image, &mut stack, 4096).is_err());
+            assert!(
+                prepare(
+                    &input,
+                    "/musl/basic/write",
+                    &[],
+                    &mut image,
+                    &mut stack,
+                    4096
+                )
+                .is_err()
+            );
             assert!(image.iter().all(|&b| b == 0xaa));
             assert!(stack.iter().all(|&b| b == 0xcc));
         }
     }
 }
+
+#[cfg(test)]
+#[path = "la_user_elf_tests.rs"]
+mod static_tests;

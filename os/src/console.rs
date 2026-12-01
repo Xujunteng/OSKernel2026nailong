@@ -4,10 +4,14 @@
 use crate::sbi::console_putchar;
 use core::fmt::{self, Write};
 
-struct Stdout;
+struct Stdout<const RECORD: bool>;
 
-impl Write for Stdout {
+impl<const RECORD: bool> Write for Stdout<RECORD> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        #[cfg(feature = "disk-suite")]
+        if RECORD {
+            crate::disk::syslog::append(s.as_bytes());
+        }
         for c in s.chars() {
             console_putchar(c as usize);
         }
@@ -16,7 +20,12 @@ impl Write for Stdout {
 }
 
 pub fn print(args: fmt::Arguments) {
-    Stdout.write_fmt(args).unwrap();
+    Stdout::<true>.write_fmt(args).unwrap();
+}
+
+#[cfg(feature = "disk-suite")]
+pub(crate) fn serial(args: fmt::Arguments<'_>) {
+    Stdout::<false>.write_fmt(args).unwrap();
 }
 
 #[macro_export]

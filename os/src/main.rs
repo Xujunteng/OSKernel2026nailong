@@ -48,17 +48,48 @@ mod config;
 mod device_tree;
 #[cfg(feature = "disk-readonly")]
 mod disk;
+#[cfg(feature = "rv-entropy")]
+#[cfg_attr(feature = "disk-suite", allow(dead_code))] // Used by the VFS integration.
+mod entropy;
+#[cfg(feature = "disk-suite")]
+mod ipv4;
 mod lang_items;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_exec.rs"]
+mod linux_exec;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_rlimit.rs"]
+mod linux_rlimit;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_sleep.rs"]
+mod linux_sleep;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_time_abi.rs"]
+mod linux_time_abi;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_times.rs"]
+mod linux_times;
 mod loader;
 mod logging;
 pub mod mm;
+#[cfg(any(feature = "net-platform", feature = "disk-suite"))]
+mod net;
+#[cfg(any(feature = "net-platform", feature = "disk-suite"))]
+#[path = "../../common/net_wire.rs"]
+mod net_wire;
+#[cfg(feature = "net-platform")]
+#[path = "../../common/net_wire_probe.rs"]
+mod net_wire_probe;
 mod sbi;
 #[cfg(feature = "disk-firstcase")]
 mod sha256;
+#[cfg(feature = "disk-suite")]
+#[path = "disk/suite.rs"]
+mod suite;
 pub mod sync;
 pub mod syscall;
 pub mod task;
-mod timer;
+pub mod timer;
 pub mod trap;
 
 use core::arch::global_asm;
@@ -115,9 +146,22 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
     }
     logging::init();
     device_tree::init(dtb_pa);
+    #[cfg(feature = "disk-suite")]
+    println!(
+        "[boot] monotonic ticks={} frequency={}",
+        timer::get_time(),
+        timer::frequency()
+    );
     info!("[kernel] Hello, world!");
     mm::init();
     mm::remap_test();
+    #[cfg(all(feature = "rv-entropy", not(feature = "disk-suite")))]
+    entropy::verify();
+    #[cfg(feature = "net-platform")]
+    {
+        net_wire_probe::boot_probe();
+        net::probe();
+    }
     #[cfg(feature = "disk-readonly")]
     {
         if let Err(error) = disk::init() {
@@ -130,11 +174,19 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
         println!("[disk] sector read failed: {:?}", error);
         sbi::shutdown(true);
     }
-    #[cfg(feature = "disk-readonly")]
+    #[cfg(all(feature = "disk-readonly", not(feature = "disk-suite")))]
     if let Err(error) = disk::validate_sample() {
         println!("[disk] sample read failed: {:?}", error);
         sbi::shutdown(true);
     }
+    #[cfg(feature = "disk-suite")]
+    task::disk_suite::run();
+    #[cfg(not(feature = "disk-suite"))]
+    run_default();
+}
+
+#[cfg(not(feature = "disk-suite"))]
+fn run_default() -> ! {
     #[cfg(all(feature = "disk-firstcase", not(feature = "disk-two-cases")))]
     {
         const PATH: &str = "/musl/basic/write";
@@ -173,10 +225,8 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
     trap::init();
     //trap::enable_interrupt();
     trap::enable_timer_interrupt();
-    timer::set_next_trigger();
     loader::list_apps();
-    task::run_tasks();
-    panic!("Unreachable in rust_main!");
+    task::run_tasks()
 }
 
 /// Fatal early exception diagnostic; ch5 trap initialization later owns stvec.

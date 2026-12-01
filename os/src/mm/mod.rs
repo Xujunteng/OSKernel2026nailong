@@ -12,21 +12,62 @@ mod frame_allocator;
 mod heap_allocator;
 #[cfg(feature = "disk-firstcase")]
 mod linux_elf;
+#[cfg(feature = "disk-suite")]
+pub(crate) use linux_elf::{RV_DISK_STACK_SIZE, SUITE_GID, SUITE_UID};
+#[cfg(feature = "disk-suite")]
+#[path = "../../../common/linux_vm.rs"]
+mod linux_vm;
+#[cfg(feature = "disk-suite")]
+mod linux_vm_pages;
+#[cfg(feature = "disk-suite")]
+pub(crate) mod sysv_shm;
+#[cfg(feature = "disk-suite")]
+pub(crate) use linux_vm_pages::FutexKey;
 mod memory_set;
 mod page_table;
 mod user_buffer;
 
 pub use address::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
 use address::{StepByOne, VPNRange};
+#[cfg(feature = "disk-suite")]
+pub(crate) use frame_allocator::frame_memory;
 pub use frame_allocator::{FrameTracker, frame_alloc};
 pub use memory_set::remap_test;
-pub use memory_set::{KERNEL_SPACE, MapPermission, MemorySet};
+pub use memory_set::{KERNEL_SPACE, MapPermission, MemorySet, TaskAddressSpace};
 pub use page_table::PageTableEntry;
+#[cfg(feature = "disk-suite")]
+pub(crate) use page_table::copy_from_user;
 use page_table::{PTEFlags, PageTable};
 pub(crate) use page_table::{
     copy_to_user, read_user_c_string, translated_byte_buffer, writable_user_byte,
 };
 pub(crate) use user_buffer::{UserAccess, UserStringError};
+
+#[cfg(feature = "disk-suite")]
+pub(crate) use user_buffer::USER_END;
+
+#[cfg(feature = "disk-suite")]
+pub(crate) const SIGNAL_RETURN_ADDR: usize = USER_END - crate::config::PAGE_SIZE;
+
+#[cfg(feature = "disk-suite")]
+pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
+    address.is_multiple_of(2)
+        && user_buffer::user_buffer_end(address, 2).is_some()
+        && PageTable::from_token(token)
+            .translate(VirtAddr::from(address).floor())
+            .is_some_and(|pte| {
+                pte.flags()
+                    .contains(PTEFlags::V | PTEFlags::U | PTEFlags::X)
+            })
+}
+
+/// The guest is stopped and trap.S has already switched to the kernel page
+/// table. __restore performs an sfence.vma before retrying the user store.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn handle_private_store(token: usize, address: usize) -> bool {
+    user_buffer::user_buffer_end(address, 1).is_some()
+        && PageTable::from_token(token).resolve_private_store(VirtAddr::from(address).floor())
+}
 
 /// initiate heap allocator, frame allocator and kernel space
 pub fn init() {
