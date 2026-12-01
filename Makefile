@@ -38,8 +38,12 @@ ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase smoke-disk smoke-la-disk
 endif
 
 ifeq ($(NAILONG_BUILD_PROFILE),official)
-.PHONY: official-rv official-la
+.PHONY: official-rv official-la official-build-dir
 all: official-rv official-la
+# Cargo stages each target directory next to its final path on a fresh checkout.
+official-rv official-la: | official-build-dir
+official-build-dir:
+	mkdir -p "$(TARGET_DIR)"
 ifneq ($(JUDGE_CHECKOUT),)
 official-rv official-la: | restore-judge-cargo
 endif
