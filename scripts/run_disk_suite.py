@@ -170,14 +170,17 @@ def manifest(cases):
     return "&[\n" + "\n".join(lines) + "\n]\n"
 
 
-def build(arch, cases, directory, *, la_entropy=False):
+def build(arch, cases, directory, *, la_entropy=False, rv_musl_lp64d=False):
     directory.mkdir(parents=True, exist_ok=True)
     source = directory / "cases.rs"
     source.write_text(manifest(cases))
     target = ROOT / "target" / f"c-suite-{arch}"
     kernel = directory / f"kernel-{arch}"
     if arch == "rv":
-        args = ["build", "FEATURES=disk-suite,rv-entropy", f"RV_TARGET_DIR={target}", f"RV_KERNEL={kernel}"]
+        features = "disk-suite,rv-entropy"
+        if rv_musl_lp64d:
+            features += ",rv-musl-lp64d"
+        args = ["build", f"FEATURES={features}", f"RV_TARGET_DIR={target}", f"RV_KERNEL={kernel}"]
     else:
         features = "la-suite,la-entropy" if la_entropy else "la-suite"
         args = ["build-la", f"FEATURES={features}", f"LA_TARGET_DIR={target}", f"LA_KERNEL={kernel}"]
@@ -383,7 +386,8 @@ def observe(cases, records, out, qemu_timed_out, total):
 
 
 def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=None,
-        *, writable_fixture=False, la_entropy=False, la_qemu_args=(), rv_qemu_args=()):
+        *, writable_fixture=False, la_entropy=False, rv_musl_lp64d=False,
+        la_qemu_args=(), rv_qemu_args=()):
     image = Path(image_meta["path"]).resolve(strict=True)
     before = image.stat()
     with image.open("rb") as raw:
@@ -392,7 +396,7 @@ def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=Non
     cases = [(f'probe-{group["group"]}-{group["libc"]}' if case.get("script_probe")
               else f'{group["group"]}-{group["libc"]}', case)
              for group, selection in combinations for case in selection]
-    kernel = build(arch, cases, output, la_entropy=la_entropy)
+    kernel = build(arch, cases, output, la_entropy=la_entropy, rv_musl_lp64d=rv_musl_lp64d)
     env = dict(os.environ)
     if arch == "rv":
         env["KERNEL"] = str(kernel)
@@ -475,6 +479,7 @@ def run(arch, combinations, image_meta, output, timeout, judge, case_timeout=Non
             "elapsed_seconds": round(elapsed, 6),
             "image": {"path": str(image), "sha256": image_meta["sha256"],
                       "writable": writable_fixture},
+            "rv_musl_lp64d": arch == "rv" and rv_musl_lp64d,
             "qemu_environment": {key: env[key] for key in ("QEMU", "QEMU_LA", "SBI") if key in env},
             "kernel": str(kernel),
             "kernel_sha256": hashlib.sha256(kernel.read_bytes()).hexdigest()}
@@ -523,6 +528,8 @@ def main():
                         help="attach a VirtIO RNG to the isolated LoongArch guest")
     parser.add_argument("--rv-entropy", action="store_true",
                         help="attach a VirtIO RNG to the isolated RISC-V guest")
+    parser.add_argument("--rv-musl-lp64d", action="store_true",
+                        help="embed the pinned SDK musl loader for RV LP64D programs such as file LTP")
     parser.add_argument("--busybox-script", action="store_true",
                         help="also invoke the actual historical BusyBox script with BusyBox sh")
     parser.add_argument("--lua-script", action="store_true",
@@ -574,6 +581,7 @@ def main():
     rv_rng = RV_RNG_ARGS if args.rv_entropy else ()
     report["la_entropy"] = args.la_entropy
     report["rv_entropy"] = args.rv_entropy
+    report["rv_musl_lp64d"] = args.rv_musl_lp64d
     report["runs"] = {}
     report["source"] = source_identity(ROOT)
     report["run_mode"] = "isolated direct ELF, read-only historical disk"
@@ -630,7 +638,8 @@ def main():
             output = root / arch
             attempts.append(run(arch, selected, report["images"][arch], output,
                                 args.timeout, args.judge, args.case_timeout,
-                                la_entropy=args.la_entropy, la_qemu_args=rng, rv_qemu_args=rv_rng))
+                                la_entropy=args.la_entropy, rv_musl_lp64d=args.rv_musl_lp64d,
+                                la_qemu_args=rng, rv_qemu_args=rv_rng))
             while args.resume_timeouts and attempts[-1]["host_timeout"]:
                 remaining = remaining_cases(selected)
                 count = sum(len(cases) for _, cases in remaining)
@@ -640,7 +649,8 @@ def main():
                 attempts.append(run(arch, selected, report["images"][arch],
                                     output / f"resume-{len(attempts) + 1}",
                                     args.timeout, args.judge, args.case_timeout,
-                                    la_entropy=args.la_entropy, la_qemu_args=rng, rv_qemu_args=rv_rng))
+                                    la_entropy=args.la_entropy, rv_musl_lp64d=args.rv_musl_lp64d,
+                                    la_qemu_args=rng, rv_qemu_args=rv_rng))
             report["runs"][arch] = {**attempts[-1], "boots": attempts,
                                     "single_boot_completed": len(attempts) == 1 and attempts[0]["completed"],
                                     "all_selected_attempted": all(case.get("raw_output") for case in requested)}

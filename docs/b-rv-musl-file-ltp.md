@@ -21,14 +21,16 @@ RV 磁盘内核在分离安装的 musl 根目录中补上缺失的硬浮点解�
 
 ## 离线复跑
 
-已有比赛工具链时，把 `riscv64-linux-musl-gcc` 加入 PATH 即可。也可将验证过的 SDK 运行库放到仓库忽略目录 `.tools/rv-musl/ld-musl-riscv64.so.1`，或通过 `RV_MUSL_LIBC` 指定它的绝对路径。首次准备环境的 SDK 下载和校验示例见 [Dockerfile](../Dockerfile)。Cargo 构建在本地读取固定运行库。
+普通 `disk-suite` 离线构建无需预装硬浮点运行库。复跑下面的 LTP 样本时，传入 `--rv-musl-lp64d` 以启用 RV 的 `rv-musl-lp64d` Cargo 特性。
+
+已有匹配的比赛工具链时，把 `riscv64-linux-musl-gcc` 加入 PATH。也可将验证过的 SDK 运行库放到仓库忽略目录 `.tools/rv-musl/ld-musl-riscv64.so.1`，或通过 `RV_MUSL_LIBC` 指定其绝对路径。使用 [Dockerfile](../Dockerfile) 复跑时，可在构建容器镜像时传 `--build-arg RV_MUSL_LP64D=1`，在容器内设置 `RV_MUSL_LIBC=/opt/rv-musl/libc.so`。Cargo 只读取并校验本地运行库。
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_NET_OFFLINE=true
 export SBI=/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin
 python3 scripts/run_disk_suite.py "$INVENTORY" --judge "$JUDGE" \
-  --arch rv --libc musl --group ltp \
+  --arch rv --libc musl --group ltp --rv-musl-lp64d \
   --case ltp:fsync01 --case ltp:ftruncate01 --case ltp:open01 --case ltp:preadv01 \
   --case ltp:pwritev01 --case ltp:read01 --case ltp:renameat201 --case ltp:utimensat01 \
   --rv-user-timeout-ms 45000 --case-timeout 60 --timeout 540 --output "$OUT"
