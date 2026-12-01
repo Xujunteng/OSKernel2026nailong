@@ -127,7 +127,7 @@ pub fn trap_handler() -> ! {
             );
             // page fault exit code
             #[cfg(feature = "disk-suite")]
-            crate::task::disk_suite::exit(crate::suite::Outcome::Fault);
+            crate::task::disk_suite::exit_group(-11); // SIGSEGV is observable by the parent.
             #[cfg(not(feature = "disk-suite"))]
             exit_current_and_run_next(-2);
         }
@@ -135,7 +135,7 @@ pub fn trap_handler() -> ! {
             println!("[kernel] IllegalInstruction in application, kernel killed it.");
             // illegal instruction exit code
             #[cfg(feature = "disk-suite")]
-            crate::task::disk_suite::exit(crate::suite::Outcome::Fault);
+            crate::task::disk_suite::exit_group(-4); // SIGILL.
             #[cfg(not(feature = "disk-suite"))]
             exit_current_and_run_next(-3);
         }

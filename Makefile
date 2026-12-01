@@ -15,16 +15,14 @@ CARGO := env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u
 CH5_INIT_APP := forkexec
 SMOKE_PROFILE := ch5-forkexec
 FEATURES ?=
-# The judge strips .gitignore but retains the recovery snapshot. Cargo
-# recovery recreates its own files only, so this selection survives a retry.
+# The contest source filter removes hidden Cargo files. Restore those files
+# without changing which kernel a plain make all publishes.
+NAILONG_BUILD_PROFILE ?= official
 JUDGE_CHECKOUT := $(if $(wildcard .gitignore),,$(wildcard tools/judge-cargo-files.json))
 ifneq ($(JUDGE_CHECKOUT),)
-NAILONG_BUILD_PROFILE ?= historical-disk
 .PHONY: restore-judge-cargo
 restore-judge-cargo:
 	python3 scripts/restore_judge_cargo.py
-else
-NAILONG_BUILD_PROFILE ?= development
 endif
 TIMEOUT ?= 15
 LOG ?= build/boot.log
@@ -39,13 +37,23 @@ ifneq ($(filter smoke-ch5-tests smoke-b smoke-firstcase smoke-disk smoke-la-disk
 .NOTPARALLEL:
 endif
 
-ifeq ($(NAILONG_BUILD_PROFILE),historical-disk)
+ifeq ($(NAILONG_BUILD_PROFILE),official)
+.PHONY: official-rv official-la
+all: official-rv official-la
+ifneq ($(JUDGE_CHECKOUT),)
+official-rv official-la: | restore-judge-cargo
+endif
+official-rv:
+	$(MAKE) build JUDGE_CHECKOUT= FEATURES=official RV_TARGET_DIR="$(TARGET_DIR)/official-rv" RV_KERNEL="$(RV_KERNEL)"
+official-la:
+	$(MAKE) build-la JUDGE_CHECKOUT= FEATURES=official LA_TARGET_DIR="$(TARGET_DIR)/official-la" LA_KERNEL="$(LA_KERNEL)"
+else ifeq ($(NAILONG_BUILD_PROFILE),historical-disk)
 all: build-disk-kernels
 	cp build/disk-kernels/kernel-rv build/disk-kernels/kernel-la .
 else ifeq ($(NAILONG_BUILD_PROFILE),development)
 all: build build-la
 else
-$(error NAILONG_BUILD_PROFILE must be development or historical-disk)
+$(error NAILONG_BUILD_PROFILE must be official, development or historical-disk)
 endif
 
 apps:

@@ -14,19 +14,28 @@ pub(crate) use reportln;
 
 pub(crate) const MAX_ELF_BYTES: usize = 12 * 1024 * 1024;
 
-pub(crate) struct Case {
+#[cfg(feature = "official")]
+#[path = "suite/official.rs"]
+pub(crate) mod official;
+
+pub(crate) struct Case<'a> {
+    #[cfg(not(feature = "official"))]
     pub(crate) sequence: usize,
+    #[cfg(not(feature = "official"))]
     pub(crate) group: &'static str,
-    pub(crate) path: &'static str,
+    pub(crate) path: &'a str,
+    #[cfg(not(feature = "official"))]
     pub(crate) bytes: usize,
+    #[cfg(not(feature = "official"))]
     pub(crate) digest: [u8; 32],
-    pub(crate) args: &'static [&'static str],
-    pub(crate) cwd: &'static str,
+    pub(crate) args: &'a [&'a str],
+    pub(crate) cwd: &'a str,
     pub(crate) workspace: Option<&'static str>,
     pub(crate) user_timeout_ms: usize,
 }
 
-pub(crate) const CASES: &[Case] = include!(env!("NAILONG_CASES_RS"));
+#[cfg(not(feature = "official"))]
+pub(crate) const CASES: &[Case<'static>] = include!(env!("NAILONG_CASES_RS"));
 
 const MAX_MISSING_SYSCALLS: usize = 16;
 
@@ -64,6 +73,7 @@ impl MissingSyscalls {
     }
 }
 
+#[cfg(not(feature = "official"))]
 pub(crate) fn run(mut execute: impl FnMut(&Case) -> Outcome) -> bool {
     let mut active = None;
     let mut failed = false;
@@ -87,6 +97,7 @@ pub(crate) fn run(mut execute: impl FnMut(&Case) -> Outcome) -> bool {
     failed
 }
 
+#[cfg(not(feature = "official"))]
 pub(crate) fn verify<'a>(case: &Case, buffer: &'a [u8]) -> Result<&'a [u8], Outcome> {
     if case.bytes != buffer.len() || crate::sha256::digest(buffer) != case.digest {
         return Err(Outcome::Load("identity mismatch"));

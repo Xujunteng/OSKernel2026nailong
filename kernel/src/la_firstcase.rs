@@ -118,18 +118,18 @@ pub fn run() -> ! {
         .attach_rtc(&mut fs, crate::la::rtc::read_time)
         .expect("attach LoongArch RTC");
     files.attach_entropy(Some(read_entropy as crate::vfs::EntropySource));
+    #[cfg(feature = "official")]
+    let scripts = suite::official::discover(&mut fs).expect("scan EXT4 for contest scripts");
     let mut supervisor = la_user_cpu::SuiteSupervisor::new();
-    platform::shutdown(suite::run(|case| {
-        if case.bytes > buffer.len() {
-            return Outcome::Load("ELF exceeds suite input limit");
-        }
-        let size = match fs.read_file(case.path, &mut buffer[..case.bytes]) {
+    let execute = |case: &suite::Case<'_>| {
+        let size = match fs.read_file(case.path, buffer) {
             Ok((_, size)) => size,
             Err(error) => {
                 suite::reportln!("[c-suite] disk error {:?}", error);
                 return Outcome::Load("disk read");
             }
         };
+        #[cfg(not(feature = "official"))]
         if let Err(error) = suite::verify(case, &buffer[..size]) {
             return error;
         }
@@ -153,7 +153,12 @@ pub fn run() -> ! {
             Ok(la_user_cpu::Stop::Timeout) => Outcome::Timeout,
             Err(reason) => Outcome::Load(reason),
         }
-    }))
+    };
+    #[cfg(feature = "official")]
+    let failed = suite::official::run(&scripts, execute);
+    #[cfg(not(feature = "official"))]
+    let failed = suite::run(execute);
+    platform::shutdown(failed)
 }
 
 #[cfg(feature = "la-suite")]

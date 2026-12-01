@@ -4,8 +4,8 @@
 
 | 架构 | 当前实际能力 |
 |---|---|
-| RV64 | ch5的Sv39、trap、内嵌用户ELF、fork/exec/wait/exit；默认执行原版forkexec→hello_world→wait→正常关机 |
-| LA64 | 原有单核串口/自检/早期异常/关机探路；**尚未移植ch5用户态与内存管理** |
+| RV64 | ch5的Sv39、trap、内嵌用户ELF、fork/exec/wait/exit；正式构建从比赛盘串行启动测试，教学构建可运行 forkexec |
+| LA64 | 使用独立的 LoongArch 用户态执行路径，从比赛盘启动测试 |
 
 B分支新增可选的真实磁盘首题：C只读VirtIO/EXT4接入ch5，加载pre-20250615盘内 /musl/basic/write，执行write/exit并关机；见[B首题与限制](docs/b-first-case.md)。这是历史镜像本地验证，尚无2026官方平台成绩。教学程序仍是上游复用。
 
@@ -16,7 +16,6 @@ B分支新增可选的真实磁盘首题：C只读VirtIO/EXT4接入ch5，加载p
 ```bash
 git clone https://github.com/Xujunteng/OSKernel2026nailong.git
 cd OSKernel2026nailong
-git switch feat/b-week1-user-programs
 rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --target riscv64gc-unknown-none-elf,loongarch64-unknown-none
 python3 scripts/setup_ubuntu.py
 make all
@@ -26,7 +25,7 @@ make validate
 
 私有仓库使用已有团队认证。已有可用QEMU/OpenSBI可跳过helper；helper仅解压校验后的Ubuntu包到.tools，不升级系统。工具准备需要网络，之后依赖源码已在vendor，构建locked/offline。ch5宿主过程宏还需要已有C链接器（Ubuntu可安装gcc/libc6-dev）；不需要cargo-binutils、rust-src或开发虚拟机。完整版本、Docker和排错见[环境说明](docs/environment.md)。
 
-RV成功日志必须包含真实用户生命周期，单有ready不再通过：
+RV 教学配置的启动日志示例：
 
 ```text
 [boot] arch=riscv64
@@ -42,7 +41,8 @@ pid 1: got child info:: pid 2, exit code: 0
 
 | 命令 | 行为 |
 |---|---|
-| `make` / `make all` | 生成RV ch5的kernel-rv和LA启动探路的kernel-la，均为正确架构ELF |
+| `make` / `make all` | 生成正式评测的 kernel-rv 和 kernel-la。启动后扫描比赛盘根目录、/musl、/glibc，依次运行盘上各组 *_testcode.sh，最后关机。构建时不需要比赛盘或用例清单。 |
+| `NAILONG_BUILD_PROFILE=development make all` | 构建无盘教学启动内核 |
 | `NAILONG_BUILD_PROFILE=historical-disk make all` | 在仓库根目录生成两架构历史盘双题 ELF，供公开脚本接口演练 |
 | `make apps` | 构建全部原版ch5教学用户ELF到target，源码不被生成文件覆盖 |
 | `make build` / `make build-la` | 分别构建RV ch5 / LA探路，保留单架构入口 |

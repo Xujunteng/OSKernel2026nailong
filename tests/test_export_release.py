@@ -20,7 +20,7 @@ class ReleaseExportTests(unittest.TestCase):
         self.git("init", "--quiet")
         (self.repo / ".gitignore").write_text("/build/\n")
         (self.repo / "Makefile").write_text(
-            "NAILONG_BUILD_PROFILE ?= development\nall:\n\t@echo $(NAILONG_BUILD_PROFILE)\n"
+            "NAILONG_BUILD_PROFILE ?= official\nall:\n\t@echo $(NAILONG_BUILD_PROFILE)\n"
         )
         self.commit()
         (self.repo / "build").mkdir()
@@ -45,9 +45,7 @@ class ReleaseExportTests(unittest.TestCase):
             self.assertEqual(manifest["archives"][name], hashlib.sha256(path.read_bytes()).hexdigest())
             extracted = self.temp / expected
             with tarfile.open(path) as archive:
-                expected_names = [".gitignore", "Makefile"]
-                if expected == "historical-disk":
-                    expected_names.append("GNUmakefile")
+                expected_names = [".gitignore", "Makefile", "GNUmakefile"]
                 self.assertCountEqual(archive.getnames(), expected_names)
                 archive.extractall(extracted, filter="data")
             result = subprocess.check_output(["make", "-s", "all"], cwd=extracted, text=True,
