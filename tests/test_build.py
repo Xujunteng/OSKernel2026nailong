@@ -45,12 +45,12 @@ class BuildTests(unittest.TestCase):
                 result = subprocess.run(["make", "all"], cwd=root, env=env,
                                         capture_output=True, text=True, timeout=120)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("--features official", result.stdout)
                 for name, machine, artifact in (
                     ("kernel-rv", 243, "official-rv/riscv64gc-unknown-none-elf/release/os"),
                     ("kernel-la", 258, "official-la/loongarch64-unknown-none/release/nailong-kernel"),
                 ):
                     disk_kernel = (root / "target" / artifact).read_bytes()
-                    self.assertIn(b"_testcode.sh", disk_kernel)
                     published = root / name
                     self.assertEqual(published.read_bytes(), disk_kernel)
                     self.assertEqual(int.from_bytes(disk_kernel[18:20], "little"), machine)
