@@ -38,15 +38,19 @@ class BuildTests(unittest.TestCase):
                 '[source.aliyun]\nregistry = "sparse+https://mirrors.aliyun.com/crates.io-index/"\n'
             )
             env = {**os.environ, "CARGO_HOME": str(cargo_home)}
-            for flag in ("NAILONG_BUILD_PROFILE", "MAKEFLAGS", "MFLAGS"):
+            for flag in ("NAILONG_BUILD_PROFILE", "MAKEFLAGS", "MFLAGS", "NAILONG_CASES_RS"):
                 env.pop(flag, None)
 
             for attempt in range(2):
                 result = subprocess.run(["make", "all"], cwd=root, env=env,
                                         capture_output=True, text=True, timeout=120)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                for name, machine in (("kernel-rv", 243), ("kernel-la", 258)):
-                    disk_kernel = (root / "build/disk-kernels" / name).read_bytes()
+                self.assertIn("--features official", result.stdout)
+                for name, machine, artifact in (
+                    ("kernel-rv", 243, "official-rv/riscv64gc-unknown-none-elf/release/os"),
+                    ("kernel-la", 258, "official-la/loongarch64-unknown-none/release/nailong-kernel"),
+                ):
+                    disk_kernel = (root / "target" / artifact).read_bytes()
                     published = root / name
                     self.assertEqual(published.read_bytes(), disk_kernel)
                     self.assertEqual(int.from_bytes(disk_kernel[18:20], "little"), machine)
@@ -182,7 +186,7 @@ class BuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="nailong-cargo-env-test-") as directory:
             root = Path(directory)
             copy_build_tree(root)
-            first = subprocess.run(["make", "all"], cwd=root, capture_output=True,
+            first = subprocess.run(["make", "all", "NAILONG_BUILD_PROFILE=development"], cwd=root, capture_output=True,
                                    text=True, timeout=120)
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
             source = root / "os/src/main.rs"
@@ -199,7 +203,7 @@ class BuildTests(unittest.TestCase):
                     la_source.write_text(la_original.replace("[boot] ready", marker))
                     env = qemu_environment()
                     env.update(override)
-                    result = subprocess.run(["make", "all"], cwd=root, env=env,
+                    result = subprocess.run(["make", "all", "NAILONG_BUILD_PROFILE=development"], cwd=root, env=env,
                                             capture_output=True, text=True, timeout=120)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     # ch5's constant console text can be optimized into immediate

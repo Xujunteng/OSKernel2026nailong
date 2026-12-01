@@ -13,7 +13,6 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DEVELOPMENT = "development-source.tar.gz"
 HISTORICAL = "historical-judge-source.tar.gz"
-SELECTOR = b"NAILONG_BUILD_PROFILE ?= historical-disk\ninclude Makefile\n"
 
 
 def export_release(root: Path, output: Path) -> Path:
@@ -31,21 +30,22 @@ def export_release(root: Path, output: Path) -> Path:
 
     with tempfile.TemporaryDirectory(dir=output, prefix=".release-") as directory:
         staged = Path(directory)
-        (staged / DEVELOPMENT).write_bytes(gzip.compress(source, mtime=0))
         with tarfile.open(fileobj=io.BytesIO(source)) as archive:
             if "GNUmakefile" in archive.getnames():
                 raise ValueError("Git already includes a GNUmakefile")
             if not archive.getmember("Makefile").isfile():
                 raise ValueError("source archive requires a root Makefile")
-            with (staged / HISTORICAL).open("wb") as stream:
-                with gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=0) as compressed:
-                    with tarfile.open(fileobj=compressed, mode="w", pax_headers=archive.pax_headers) as release:
-                        for member in archive:
-                            release.addfile(member, archive.extractfile(member) if member.isfile() else None)
-                        selector = tarfile.TarInfo("GNUmakefile")
-                        selector.size = len(SELECTOR)
-                        selector.mtime = timestamp
-                        release.addfile(selector, io.BytesIO(SELECTOR))
+            for name, profile in ((DEVELOPMENT, "development"), (HISTORICAL, "historical-disk")):
+                selector_body = f"NAILONG_BUILD_PROFILE ?= {profile}\ninclude Makefile\n".encode()
+                with (staged / name).open("wb") as stream:
+                    with gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=0) as compressed:
+                        with tarfile.open(fileobj=compressed, mode="w", pax_headers=archive.pax_headers) as release:
+                            for member in archive:
+                                release.addfile(member, archive.extractfile(member) if member.isfile() else None)
+                            selector = tarfile.TarInfo("GNUmakefile")
+                            selector.size = len(selector_body)
+                            selector.mtime = timestamp
+                            release.addfile(selector, io.BytesIO(selector_body))
         archives = {name: hashlib.sha256((staged / name).read_bytes()).hexdigest()
                     for name in (DEVELOPMENT, HISTORICAL)}
         manifest = {"commit": commit, "tree": tree, "archives": archives}

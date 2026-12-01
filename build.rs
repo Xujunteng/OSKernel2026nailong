@@ -12,14 +12,28 @@ fn main() {
     println!("cargo:rerun-if-changed={upstream}");
     println!("cargo:rerun-if-changed={port}");
     println!("cargo:rerun-if-env-changed=LA_JITTER_CC");
+    println!("cargo:rerun-if-env-changed=PATH");
     let cc = env::var_os("LA_JITTER_CC").unwrap_or_else(|| {
         let local =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tools/bin/loongarch64-linux-gnu-gcc");
         if local.is_file() {
-            local.into_os_string()
-        } else {
-            "loongarch64-linux-gnu-gcc".into()
+            return local.into_os_string();
         }
+        // The judge installs both GNU and musl cross toolchains on PATH.
+        // These freestanding objects use the same LoongArch LP64D ABI.
+        let path = env::var_os("PATH").unwrap_or_default();
+        env::split_paths(&path)
+            .flat_map(|directory| {
+                [
+                    "loongarch64-linux-gnu-gcc",
+                    "loongarch64-unknown-linux-gnu-gcc",
+                    "loongarch64-linux-musl-gcc",
+                ]
+                .map(|name| directory.join(name))
+            })
+            .find(|program| program.is_file())
+            .expect("install a LoongArch cross compiler or set LA_JITTER_CC")
+            .into_os_string()
     });
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let sources = ["base", "gcd", "health", "noise", "sha3"]

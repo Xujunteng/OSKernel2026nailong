@@ -123,15 +123,22 @@ pub(crate) fn run() -> ! {
     trap::init();
     trap::enable_timer_interrupt();
     crate::loader::list_apps();
-    sbi::shutdown(suite::run(run_case))
+    #[cfg(feature = "official")]
+    let failed = match disk::official_scripts() {
+        Ok(scripts) => suite::official::run(&scripts, run_case),
+        Err(error) => {
+            suite::reportln!("[rv-suite] cannot scan test disk: {}", error);
+            true
+        }
+    };
+    #[cfg(not(feature = "official"))]
+    let failed = suite::run(run_case);
+    sbi::shutdown(failed)
 }
 
 fn run_case(case: &Case) -> Outcome {
-    if case.bytes > suite::MAX_ELF_BYTES {
-        return Outcome::Load("ELF exceeds suite input limit");
-    }
     // SAFETY: only called on the boot stack. The task receives copied user pages.
-    let (buffer, scratch) = unsafe { &mut *addr_of_mut!(ELF) }.split_at_mut(case.bytes);
+    let buffer = unsafe { &mut *addr_of_mut!(ELF) };
     let length = match disk::read_file(case.path, buffer) {
         Ok(length) => length,
         Err(error) => {
@@ -139,7 +146,9 @@ fn run_case(case: &Case) -> Outcome {
             return Outcome::Load("disk read");
         }
     };
-    let elf = match suite::verify(case, &buffer[..length]) {
+    let (elf, scratch) = buffer.split_at_mut(length);
+    #[cfg(not(feature = "official"))]
+    let elf = match suite::verify(case, elf) {
         Ok(elf) => elf,
         Err(error) => return error,
     };

@@ -3,7 +3,7 @@
 //! The driver owns static DMA buffers in identity-mapped RAM. Calls run on
 //! one hart with no scheduling or interrupt-side disk access during a request.
 
-mod ext4;
+pub(crate) mod ext4;
 #[cfg(feature = "disk-suite")]
 mod rv_vfs;
 mod sector_cache;
@@ -72,6 +72,14 @@ pub fn init() -> Result<(), Error> {
     }
     *storage = Some(BlockDevice::discover().map_err(Error::Device)?);
     Ok(())
+}
+
+#[cfg(feature = "official")]
+pub(crate) fn official_scripts() -> Result<alloc::vec::Vec<crate::suite::official::Script>, Error> {
+    let mut storage = DISK.exclusive_access();
+    let device = storage.as_mut().ok_or(Error::NotInitialized)?;
+    let mut fs = ext4::Ext4::open_quiet(device).map_err(Error::Filesystem)?;
+    crate::suite::official::discover(&mut fs).map_err(Error::Filesystem)
 }
 
 impl ext4::ReadAt for BlockDevice {
