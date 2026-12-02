@@ -71,6 +71,7 @@ build: apps
 
 # Default LA boot image. Keep the disk-firstcase variant in its own target directory.
 build-la:
+	mkdir -p "$(LA_TARGET_DIR)"
 	$(CARGO) build --target $(LA_TARGET) --target-dir "$(LA_TARGET_DIR)" --release --locked --offline $(if $(FEATURES),--features $(FEATURES))
 	mkdir -p "$$(dirname -- "$(LA_KERNEL)")"
 	cp "$(LA_TARGET_DIR)/$(LA_TARGET)/release/nailong-kernel" "$(LA_KERNEL)"

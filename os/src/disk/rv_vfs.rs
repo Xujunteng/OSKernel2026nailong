@@ -44,7 +44,12 @@ pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<
     )));
     #[cfg(not(feature = "rv-musl-lp64d"))]
     let lp64d = None;
-    files.start_rv_case(&mut fs, node.inode, workspace, read_rtc, lp64d)?;
+    #[cfg(feature = "rv-glibc-runtime")]
+    let unwind: Option<&'static [u8]> =
+        Some(include_bytes!(concat!(env!("OUT_DIR"), "/libgcc_s.so.1")));
+    #[cfg(not(feature = "rv-glibc-runtime"))]
+    let unwind = None;
+    files.start_rv_case(&mut fs, node.inode, workspace, read_rtc, lp64d, unwind)?;
     #[cfg(feature = "rv-entropy")]
     let entropy = Some(read_entropy as super::vfs::rtc::EntropySource);
     #[cfg(not(feature = "rv-entropy"))]

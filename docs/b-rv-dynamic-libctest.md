@@ -56,3 +56,19 @@ python3 scripts/test-b-rv-sched.py --output "$PROBE_OUT"
 | `bee5ece` | 79/107 | 80/110 |
 | 仅支持线程栈映射 | 80/107 | 81/110 |
 | 加入按掩码等待和唤醒 | 89/107 | 91/110 |
+
+## RV glibc 的线程取消与退出
+
+历史盘的 RV glibc 2.35 在线程取消和线程退出时按需打开 `libgcc_s.so.1`，由它展开调用栈并执行清理函数。基线 `a314fa8` 上，三个动态用例都打印缺库提示，随后收到 SIGABRT。在诊断盘副本中只增加与 RV64 LP64D 匹配的系统库，原版 `pthread_cancel` 和 `pthread_exit_cancel` 即可通过。
+
+正式构建和包含 RV glibc 用例的定向构建需要 RISC-V GNU/Linux 交叉 GCC 与目标 glibc 开发头文件（Ubuntu 软件包 `gcc-riscv64-linux-gnu`、`libc6-dev-riscv64-cross`）。可通过 `RV_GLIBC_CC` 指定编译器。磁盘内核通过只读文件把运行库提供给拆分安装的 RV glibc。`/glibc/lib/libgcc_s.so.1` 与 glibc 的多架构搜索路径指向同一文件。盘内已有同名文件或符号链接时保留原目录项。可用下列命令在历史测试盘快照上启动完整跑分入口，QEMU 使用 9.2.1。
+
+```sh
+make all
+qemu-system-riscv64 -machine virt -kernel kernel-rv -m 1G -nographic \
+  -smp 1 -bios default -drive "file=$RV_IMAGE,if=none,format=raw,id=x0,snapshot=on" \
+  -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 -no-reboot \
+  -device virtio-net-device,netdev=net -netdev user,id=net -rtc base=utc
+```
+
+`pthread_cancel_points` 在补库后执行到原题第 141 行。用同一份原盘程序、解释器和 glibc 在普通 Linux 上通过 QEMU 用户态模拟复核，两个取消或退出用例退出 0，该题仍在同一行退出 1。该断言检查无需阻塞的 `pthread_join` 是否触发正在等待处理的取消请求。

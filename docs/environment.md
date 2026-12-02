@@ -9,6 +9,7 @@
 | QEMU | 8.2.2，Ubuntu1:8.2.2+ds-0ubuntu1.18 | RV128MiB、LA1GiB、单hart；本地基线，不冒称本届官方固定版本 |
 | OpenSBI | 1.7，Ubuntu1.7-1~24.04.1 | RV generic/fw_dynamic.bin；LA直接ELF，无SBI |
 | C链接器 | Ubuntu gcc13.3（宿主已有） | ch5依赖中的宿主过程宏需要cc；裸机链接仍用rust-lld |
+| RV 交叉 C 编译器 | riscv64-linux-gnu-gcc 与目标 glibc 开发头文件 | 正式跑分和 RV glibc 定向构建会离线编译用户态 libgcc_s，可用 RV_GLIBC_CC 指定工具链 |
 | LA 交叉 C 编译器 | Ubuntu GCC 13.3.0，binutils 2.42 | LA 的 CPU 抖动采集器按上游要求使用 `-O0`，与 Rust 内核链接 |
 | GDB | gdb-multiarch15.1 | RV/LA基本断点已验证，LA完整寄存器描述有历史警告 |
 | Make/Python | 4.3 / 3.12.3 | Python监督器为标准库 |

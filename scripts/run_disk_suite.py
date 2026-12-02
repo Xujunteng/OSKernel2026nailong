@@ -177,11 +177,14 @@ def manifest(cases):
 def build(arch, cases, directory, *, la_entropy=False, rv_musl_lp64d=False):
     directory.mkdir(parents=True, exist_ok=True)
     source = directory / "cases.rs"
+    cases = list(cases)
     source.write_text(manifest(cases))
     target = ROOT / "target" / f"c-suite-{arch}"
     kernel = directory / f"kernel-{arch}"
     if arch == "rv":
         features = "disk-suite,rv-entropy"
+        if any(group.endswith("-glibc") for group, _ in cases):
+            features += ",rv-glibc-runtime"
         if rv_musl_lp64d:
             features += ",rv-musl-lp64d"
         args = ["build", f"FEATURES={features}", f"RV_TARGET_DIR={target}", f"RV_KERNEL={kernel}"]

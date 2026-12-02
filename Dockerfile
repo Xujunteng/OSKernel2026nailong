@@ -18,6 +18,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-ini
 WORKDIR /work
 # ch5 host procedural macros require a C linker, unlike the old boot-only crate.
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+    gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
     gcc-13-loongarch64-linux-gnu=13.3.0-6ubuntu2~24.04cross1 \
     && rm -rf /var/lib/apt/lists/*
 # Install the historical RV LTP runtime only for an explicit LP64D image.

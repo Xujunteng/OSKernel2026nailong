@@ -41,6 +41,15 @@ class DiskSuiteTests(unittest.TestCase):
                 build("la", [], root / "la", la_entropy=True, rv_musl_lp64d=True)
                 self.assertIn("FEATURES=la-suite,la-entropy", make.call_args.args[0])
 
+    def test_rv_glibc_cases_build_the_shared_compiler_runtime(self):
+        case = {"path": "/glibc/entry", "cwd": "/glibc", "bytes": 16,
+                "sha256": "12" * 32, "argv": ["./entry"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch("run_disk_suite.ROOT", root), patch("run_disk_suite.subprocess.run") as make:
+                build("rv", [("libctest-glibc", case)], root / "rv")
+                self.assertIn("FEATURES=disk-suite,rv-entropy,rv-glibc-runtime", make.call_args.args[0])
+
     def test_manifest_escapes_argument_and_rejects_unsafe_path(self):
         case = {"path": "/musl/basic/write", "cwd": "/musl/basic", "bytes": 16,
                 "sha256": "12" * 32, "argv": ['quote"', r"back\slash"]}

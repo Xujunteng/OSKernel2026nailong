@@ -161,7 +161,7 @@ pub(crate) struct FileState {
     ram: Ram,
     vm_memory: Option<fn() -> memory::MemoryPages>,
     rtc: Option<rtc::Rtc>,
-    runtime: Option<runtime::RuntimeFile>,
+    runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
     mount: RefCell<fat::Mount>,
     pipes: Pipes,
     proc: procfs::Processes,
@@ -178,7 +178,7 @@ impl FileState {
             ram: Ram::new(pool),
             vm_memory: None,
             rtc: None,
-            runtime: None,
+            runtimes: [None; runtime::SLOTS],
             mount: RefCell::new(fat::Mount::EMPTY),
             pipes: Pipes::new(),
             proc: procfs::Processes::EMPTY,
@@ -202,7 +202,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < runtime::INODE
+        fs.inode_limit() < runtime::FIRST_INODE
     }
 
     /// Give RV Linux programs the POSIX shared-memory directory expected by
@@ -215,6 +215,7 @@ impl FileState {
         workspace: Option<&'static str>,
         read_time: fn() -> Option<[u8; 36]>,
         lp64d: Option<&'static [u8]>,
+        unwind: Option<&'static [u8]>,
     ) -> core::result::Result<(), ext4::Error> {
         if workspace.is_some() && workspace == self.workspace {
             return self.start_case(fs, cwd, workspace);
@@ -248,7 +249,7 @@ impl FileState {
         };
         self.start_case(fs, cwd, workspace)?;
         self.install_split_musl(fs, 243, lp64d)?;
-        self.install_split_rv_glibc(fs)?;
+        self.install_split_rv_glibc(fs, unwind)?;
         let (dev, need_shm) = match plan {
             DevDir::Create => (
                 self.ram
@@ -308,7 +309,7 @@ impl FileState {
                 self.rtc = None;
             }
             self.ram.reset();
-            self.runtime = None;
+            self.runtimes = [None; runtime::SLOTS];
             #[cfg(target_arch = "loongarch64")]
             {
                 self.install_split_musl(fs, 258, None)?;
@@ -623,7 +624,7 @@ impl FileState {
         if writable {
             return Err(EROFS);
         }
-        let runtime = self.runtime.filter(|_| inode == runtime::INODE);
+        let runtime = self.runtime_file(inode);
         self.ram.map_disk(inode, offset as u64, |data| {
             let size = match runtime {
                 Some(file) => file.read(offset as u64, data),
@@ -892,8 +893,8 @@ impl FileState {
     fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
         if fat::contains(inode) {
             self.mount.borrow().metadata(inode)
-        } else if inode == runtime::INODE {
-            Ok(self.runtime.ok_or(ENOENT)?.metadata())
+        } else if let Some(file) = self.runtime_file(inode) {
+            Ok(file.metadata(inode))
         } else if inode == rtc::DEV || rtc::device_number(inode).is_some() {
             Ok(rtc::metadata(inode))
         } else if procfs::is_proc(inode) {
@@ -990,15 +991,20 @@ impl FileState {
         Ok(())
     }
 
-    fn overlay_entries(&self, parent: u32) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS + 1] {
-        let mut entries = [None; rtc::DEVICE_SLOTS + 1];
+    fn overlay_entries(
+        &self,
+        parent: u32,
+    ) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS + runtime::SLOTS] {
+        let mut entries = [None; rtc::DEVICE_SLOTS + runtime::SLOTS];
         if let Some(rtc) = self.rtc {
             entries[..rtc::DEVICE_SLOTS].copy_from_slice(&rtc.entries(parent));
         }
-        entries[rtc::DEVICE_SLOTS] = self
-            .runtime
-            .filter(|file| file.parent == parent)
-            .map(|_| (runtime::INODE, 8, runtime::LP64D_NAME));
+        for (slot, file) in self.runtimes.iter().enumerate() {
+            if file.is_some_and(|file| file.parent == parent) {
+                entries[rtc::DEVICE_SLOTS + slot] =
+                    Some((runtime::FIRST_INODE + slot as u32, 8, runtime::NAMES[slot]));
+            }
+        }
         entries
     }
 
@@ -1666,8 +1672,8 @@ impl FileState {
             self.mount
                 .borrow()
                 .read(fs.storage(), inode, offset, output)
-        } else if inode == runtime::INODE {
-            Ok(self.runtime.ok_or(ENOENT)?.read(offset, output))
+        } else if let Some(file) = self.runtime_file(inode) {
+            Ok(file.read(offset, output))
         } else if inode == procfs::MOUNTS {
             self.read_mounts(fs, offset, output)
         } else if procfs::is_proc(inode) {
@@ -1800,7 +1806,7 @@ impl FileState {
         let mut next = file.offset;
         // Disk entries precede the root's mount point and then RAM entries.
         // The mount-point cookie is beyond the maximum EXT4 directory size.
-        const DEVICE_COOKIE: u64 = RAM_COOKIE - (rtc::DEVICE_SLOTS + 1) as u64;
+        const DEVICE_COOKIE: u64 = RAM_COOKIE - (rtc::DEVICE_SLOTS + runtime::SLOTS) as u64;
         const MOUNT_COOKIE: u64 = DEVICE_COOKIE - 1;
         let devices = self.overlay_entries(inode);
         if fat::contains(inode) {

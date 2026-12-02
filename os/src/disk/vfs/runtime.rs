@@ -2,8 +2,14 @@
 //! Expose split runtime directories through the normal file namespace.
 use super::{Ext4, FileState, Metadata, ReadAt, ext4, fat};
 
-pub(super) const LP64D_NAME: &[u8] = b"ld-musl-riscv64.so.1";
-pub(super) const INODE: u32 = fat::FIRST - 1;
+const LP64D_NAME: &[u8] = b"ld-musl-riscv64.so.1";
+const LIBGCC_NAME: &[u8] = b"libgcc_s.so.1";
+#[cfg(any(target_arch = "riscv64", test))]
+const GLIBC_UNWIND: usize = 0;
+const MUSL_LP64D: usize = 1;
+pub(super) const NAMES: [&[u8]; 2] = [LIBGCC_NAME, LP64D_NAME];
+pub(super) const SLOTS: usize = NAMES.len();
+pub(super) const FIRST_INODE: u32 = fat::FIRST - SLOTS as u32;
 
 /// Read-only boot runtime. Its contents stay in kernel rodata, outside the
 /// writable workspace; a regular file mapping uses the immutable page cache.
@@ -21,9 +27,9 @@ impl RuntimeFile {
         count
     }
 
-    pub(super) fn metadata(self) -> Metadata {
+    pub(super) fn metadata(self, inode: u32) -> Metadata {
         Metadata {
-            inode: INODE,
+            inode,
             mode: 0o100555,
             size: self.bytes.len() as u64,
             uid: 0,
@@ -60,6 +66,11 @@ fn loader_flags<R: ReadAt>(
 }
 
 impl FileState {
+    pub(super) fn runtime_file(&self, inode: u32) -> Option<RuntimeFile> {
+        let slot = inode.checked_sub(FIRST_INODE)? as usize;
+        self.runtimes.get(slot).copied().flatten()
+    }
+
     /// Expose a split musl installation at its conventional interpreter and
     /// library search paths. All links live in the case's volatile namespace.
     pub(super) fn install_split_musl<R: ReadAt>(
@@ -136,7 +147,7 @@ impl FileState {
             };
             match fs.child(directory.inode, LP64D_NAME) {
                 Err(NotFound) => {
-                    self.runtime = Some(RuntimeFile {
+                    self.runtimes[MUSL_LP64D] = Some(RuntimeFile {
                         parent: directory.inode,
                         bytes,
                     })
@@ -155,6 +166,7 @@ impl FileState {
     pub(super) fn install_split_rv_glibc<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
+        unwind: Option<&'static [u8]>,
     ) -> Result<(), ext4::Error> {
         use ext4::Error::{NotDirectory, NotFound, SymlinkLoop};
         const LOADER: &[u8] = b"ld-linux-riscv64-lp64d.so.1";
@@ -173,6 +185,17 @@ impl FileState {
         if !loader_flags(fs, loader, EM_RISCV)?.is_some_and(|flags| flags & EF_RISCV_FLOAT_ABI == 4)
         {
             return Ok(());
+        }
+        // Keep disk-supplied libraries and symlinks, including dangling ones.
+        // Install only in this ABI's lower directory. Both glibc aliases below
+        // resolve to the same inode; musl retains its own library directory.
+        if let Some(bytes) = unwind {
+            let parent = fs.resolve(ext4::ROOT, "/glibc/lib", true)?.inode;
+            match fs.child(parent, LIBGCC_NAME) {
+                Err(NotFound) => self.runtimes[GLIBC_UNWIND] = Some(RuntimeFile { parent, bytes }),
+                Ok(_) => (),
+                Err(error) => return Err(error),
+            }
         }
         // install_split_musl has already populated /lib if it found a musl
         // installation. Otherwise glibc can own the whole conventional path.
