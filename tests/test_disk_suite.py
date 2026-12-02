@@ -1,6 +1,7 @@
 """Verify manifest data and strict run boundaries without claiming guest results."""
 from pathlib import Path
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,21 @@ from run_disk_suite import (build, capture, installed_busybox_argv, manifest, ob
 
 
 class DiskSuiteTests(unittest.TestCase):
+    def test_system_shell_runs_the_disk_script_and_preserves_its_status(self):
+        setup = (ROOT / "os/src/disk/suite/run-test-group.sh").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "basic_testcode.sh"
+            (root / "basic").mkdir()
+            (root / "basic/run-all.sh").write_text("exit 42\n")
+            script.write_text('printf "%s\\n" "$0"\nexit 7\n')
+            result = subprocess.run(
+                ["/bin/sh", "-c", setup, "/bin/sh", "sh", str(script), "basic"],
+                cwd=root, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, 7, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [str(script)])
+
     def test_lp64d_loader_is_an_opt_in_rv_build_feature(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
