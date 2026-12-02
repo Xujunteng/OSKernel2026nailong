@@ -83,6 +83,56 @@ fn permissions(cwd: usize) {
     expect(syscall(57, [dirfd, 0, 0, 0, 0]), 0, 57);
 }
 
+fn exchange(cwd: usize) {
+    let left = c"meta-dir/file".as_ptr() as usize;
+    let right = c"exchange-file".as_ptr() as usize;
+    let dir = c"meta-dir".as_ptr() as usize;
+    let left_fd = syscall(56, [cwd, left, 2, 0, 0]);
+    let right_fd = syscall(56, [cwd, right, 0o102, 0o600, 0]);
+    if left_fd < 0 || right_fd < 0 {
+        finish(58);
+    }
+    let (left_fd, right_fd) = (left_fd as usize, right_fd as usize);
+    expect(
+        syscall(64, [left_fd, b"l".as_ptr() as usize, 1, 0, 0]),
+        1,
+        59,
+    );
+    expect(
+        syscall(64, [right_fd, b"r".as_ptr() as usize, 1, 0, 0]),
+        1,
+        60,
+    );
+    expect(syscall(276, [cwd, dir, cwd, left, 2]), -22, 61);
+    expect(syscall(276, [cwd, left, cwd, right, 2]), 0, 62);
+    expect(
+        syscall(276, [cwd, right, cwd, c"missing".as_ptr() as usize, 2]),
+        -2,
+        63,
+    );
+
+    for (path, before, after) in [(left, b'l', b'r'), (right, b'r', b'l')] {
+        let old_fd = if path == left { left_fd } else { right_fd };
+        let new_fd = syscall(56, [cwd, path, 0, 0, 0]);
+        if new_fd < 0 {
+            finish(64);
+        }
+        let new_fd = new_fd as usize;
+        for (fd, expected) in [(old_fd, before), (new_fd, after)] {
+            let mut byte = 0u8;
+            expect(
+                syscall(67, [fd, &mut byte as *mut u8 as usize, 1, 0, 0]),
+                1,
+                65,
+            );
+            if byte != expected {
+                finish(66);
+            }
+            expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 67);
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let cwd = -100isize as usize;
@@ -202,6 +252,7 @@ extern "C" fn _start() -> ! {
     expect(syscall(62, [fd, 0, 1, 0, 0]), 27, 10);
     expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 11);
     permissions(cwd);
+    exchange(cwd);
     let marker = b"C VFS probe verified bytes and offset\n";
     expect(
         syscall(64, [1, marker.as_ptr() as usize, marker.len(), 0, 0]),

@@ -74,7 +74,8 @@ const O_DIRECTORY: usize = 0o200000;
 const O_NOFOLLOW: usize = 0o400000;
 const O_CLOEXEC: usize = 0o2000000;
 const O_LARGEFILE: usize = 0o100000;
-pub(crate) const MAX_FDS: usize = 128;
+// A 96-channel lmbench ring needs 192 descriptors plus its control pipes.
+pub(crate) const MAX_FDS: usize = 256;
 const MAX_FILE_TABLES: usize = 16;
 pub(crate) const PROC_PID_MAX: usize = 1 << 22; // Linux PID_MAX_LIMIT on 64-bit targets.
 // reset() prepares standard I/O before the first case PID is known.

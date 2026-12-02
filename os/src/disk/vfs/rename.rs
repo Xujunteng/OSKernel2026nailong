@@ -17,7 +17,8 @@ impl FileState {
         flags: usize,
     ) -> Result<usize> {
         const RENAME_NOREPLACE: usize = 1;
-        if flags & !RENAME_NOREPLACE != 0 {
+        const RENAME_EXCHANGE: usize = 2;
+        if !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE) {
             return Err(EINVAL);
         }
         let mut buffer = [0; MAX_PATH];
@@ -39,6 +40,24 @@ impl FileState {
             Err(ENOENT) => None,
             Err(error) => return Err(error),
         };
+        if flags == RENAME_EXCHANGE {
+            let target = target.ok_or(ENOENT)?;
+            if !target.is_directory() && path.ends_with('/') {
+                return Err(ENOTDIR);
+            }
+            self.check_unmounted(target.inode)?;
+            if target.inode < FIRST_INODE {
+                return Err(EROFS);
+            }
+            if directory {
+                self.ram.check_rename_parent(source.inode, parent)?;
+            }
+            if target.is_directory() {
+                self.ram.check_rename_parent(target.inode, old_parent)?;
+            }
+            self.ram.exchange(source.inode, target.inode)?;
+            return Ok(0);
+        }
         let mut replaced = None;
         if let Some(target) = target {
             if flags == RENAME_NOREPLACE {
@@ -65,13 +84,7 @@ impl FileState {
             return Err(ENOTDIR);
         }
         if directory {
-            let mut ancestor = parent;
-            while ancestor >= FIRST_INODE {
-                if ancestor == source.inode {
-                    return Err(EINVAL);
-                }
-                ancestor = self.ram.parent(ancestor)?;
-            }
+            self.ram.check_rename_parent(source.inode, parent)?;
         }
         self.ram.rename(source.inode, parent, name, replaced)?;
         if let Some(inode) = replaced {

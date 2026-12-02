@@ -168,8 +168,17 @@ fn nonblocking() {
 }
 
 fn capacity() {
+    let pipes = core::array::from_fn::<_, 96, _>(|_| {
+        let mut fds = [-1i32; 2];
+        expect(sys(59, [fds.as_mut_ptr() as usize, 0, 0, 0, 0, 0]), 0, 55);
+        fds.map(|fd| fd as usize)
+    });
+    for [reader, writer] in pipes {
+        close(reader, 56);
+        close(writer, 57);
+    }
     for _ in 0..2 {
-        let pairs = core::array::from_fn::<_, 62, _>(|_| pair(0, 48));
+        let pairs = core::array::from_fn::<_, 126, _>(|_| pair(0, 48));
         let mut unchanged = [-1i32, -2];
         expect(
             sys(199, [1, 1, 0, unchanged.as_mut_ptr() as usize, 0, 0]),

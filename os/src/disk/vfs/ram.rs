@@ -248,6 +248,31 @@ impl Ram {
         Ok(())
     }
 
+    pub(super) fn check_rename_parent(&self, inode: u32, mut parent: u32) -> Result<()> {
+        while parent >= FIRST_INODE {
+            if parent == inode {
+                return Err(EINVAL);
+            }
+            parent = self.parent(parent)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn exchange(&mut self, source: u32, target: u32) -> Result<()> {
+        self.linked_name(source)?;
+        self.linked_name(target)?;
+        if source != target {
+            let [source, target] = self
+                .nodes
+                .get_disjoint_mut([Self::index(source)?, Self::index(target)?])
+                .map_err(|_| EINVAL)?;
+            core::mem::swap(&mut source.parent, &mut target.parent);
+            core::mem::swap(&mut source.name_len, &mut target.name_len);
+            core::mem::swap(&mut source.name, &mut target.name);
+        }
+        Ok(())
+    }
+
     pub(super) fn entry_name(&self, inode: u32) -> Result<(&[u8], bool)> {
         let node = self.get(inode)?;
         Ok((node.name(), node.linked))
