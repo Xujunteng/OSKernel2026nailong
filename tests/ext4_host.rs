@@ -911,29 +911,30 @@ fn rv_split_musl_install_follows_the_file_abi_and_preserves_existing_lib() {
     }
 }
 
-#[test]
-fn rv_split_glibc_paths_preserve_each_runtime_and_native_entries() {
-    const LOADER: &[u8] = b"ld-linux-riscv64-lp64d.so.1";
-    const LOAD_PATH: &str = "/lib/ld-linux-riscv64-lp64d.so.1";
-
-    fn directory(data: &mut [u8], block: usize, entries: &[(u32, u8, &[u8])]) {
-        let mut rest = &mut data[block * 4096..(block + 1) * 4096];
-        rest.fill(0);
-        for (i, &(ino, kind, name)) in entries.iter().enumerate() {
-            let size = if i + 1 == entries.len() {
-                rest.len()
-            } else {
-                (8 + name.len()).next_multiple_of(4)
-            };
-            put32(rest, 0, ino);
-            put16(rest, 4, size as u16);
-            rest[6] = name.len() as u8;
-            rest[7] = kind;
-            rest[8..8 + name.len()].copy_from_slice(name);
-            rest = &mut rest[size..];
-        }
+fn directory(data: &mut [u8], block: usize, entries: &[(u32, u8, &[u8])]) {
+    let mut rest = &mut data[block * 4096..(block + 1) * 4096];
+    rest.fill(0);
+    for (i, &(ino, kind, name)) in entries.iter().enumerate() {
+        let size = if i + 1 == entries.len() {
+            rest.len()
+        } else {
+            (8 + name.len()).next_multiple_of(4)
+        };
+        put32(rest, 0, ino);
+        put16(rest, 4, size as u16);
+        rest[6] = name.len() as u8;
+        rest[7] = kind;
+        rest[8..8 + name.len()].copy_from_slice(name);
+        rest = &mut rest[size..];
     }
+}
 
+fn split_runtime_disk(
+    machine: u16,
+    musl_flags: u8,
+    glibc_flags: u8,
+    glibc_loader: &[u8],
+) -> Vec<u8> {
     let mut base = sample().0;
     put32(&mut base, 1024, 16);
     put32(&mut base, 1024 + 0x28, 16);
@@ -942,7 +943,7 @@ fn rv_split_glibc_paths_preserve_each_runtime_and_native_entries() {
         base.copy_within(8192 + 256..8192 + 512, start);
         put32(&mut base, start + 0x3c, block);
     }
-    for (ino, block, float_flags) in [(3, 4, 0), (4, 6, 4)] {
+    for (ino, block, float_flags) in [(3, 4, musl_flags), (4, 6, glibc_flags)] {
         let start = 8192 + (ino - 1) * 256;
         base.copy_within(8192 + 2 * 256..8192 + 3 * 256, start);
         put16(&mut base, start, 0o100755);
@@ -951,8 +952,9 @@ fn rv_split_glibc_paths_preserve_each_runtime_and_native_entries() {
         let header = &mut base[block as usize * 4096..][..64];
         header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         put16(header, 16, 3);
-        put16(header, 18, 243);
-        header[48] = float_flags;
+        put16(header, 18, machine);
+        header[24] = ino as u8; // Distinguish the fixture files even when both ABIs use the same flags.
+        put32(header, 48, u32::from(float_flags));
     }
     let link = &mut base[8192 + 8 * 256..][..256];
     put16(link, 0, 0o120777);
@@ -963,9 +965,18 @@ fn rv_split_glibc_paths_preserve_each_runtime_and_native_entries() {
     directory(&mut base, 8, &[(6, 2, b"lib")]);
     directory(&mut base, 9, &[(3, 1, b"libc.so"), (3, 1, b"same.so")]);
     directory(&mut base, 10, &[(8, 2, b"lib")]);
-    directory(&mut base, 11, &[(4, 1, LOADER), (4, 1, b"same.so")]);
+    directory(&mut base, 11, &[(4, 1, glibc_loader), (4, 1, b"same.so")]);
     directory(&mut base, 12, &[(9, 7, b"existing")]);
 
+    base
+}
+
+#[test]
+fn rv_split_glibc_paths_preserve_each_runtime_and_native_entries() {
+    const LOADER: &[u8] = b"ld-linux-riscv64-lp64d.so.1";
+    const LOAD_PATH: &str = "/lib/ld-linux-riscv64-lp64d.so.1";
+
+    let mut base = split_runtime_disk(243, 0, 4, LOADER);
     let check = |mut image: Image, expected: &[(&str, Result<u8, isize>)]| {
         let original = image.0.clone();
         let mut fs = Ext4::open(&mut image).unwrap();
@@ -1105,6 +1116,93 @@ fn rv_split_glibc_paths_preserve_each_runtime_and_native_entries() {
             ("/lib/ld-musl-riscv64-sf.so.1", Ok(0)),
         ],
     );
+}
+
+#[test]
+fn la_split_glibc_exposes_the_interpreter_and_its_separate_system_search_path() {
+    const NAME: &[u8] = b"ld-linux-loongarch-lp64d.so.1";
+    const INTERP: &str = "/lib64/ld-linux-loongarch-lp64d.so.1";
+    const MUSL: &str = "/lib64/ld-musl-loongarch-lp64d.so.1";
+    const LIBRARY: &str = "/usr/lib64/same.so";
+    let base = split_runtime_disk(258, 0x43, 0x43, NAME);
+
+    let check = |mut image: Image, expected: &[(&str, Result<u8, isize>)]| {
+        let original = image.0.clone();
+        let mut fs = Ext4::open(&mut image).unwrap();
+        let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        files.start_case(&mut fs, 2, None).unwrap();
+        files.install_la_runtimes(&mut fs).unwrap();
+        for &(path, want) in expected {
+            let mut header = [0u8; 64];
+            let file = files
+                .read_exec(&mut fs, path, &mut header)
+                .map(|_| header[24]);
+            assert_eq!(file, want, "{path}");
+        }
+        assert_eq!(image.0, original);
+    };
+
+    check(
+        Image(base.clone()),
+        &[
+            (INTERP, Ok(4)),
+            (MUSL, Ok(3)),
+            (LIBRARY, Ok(4)),
+            ("/lib/same.so", Ok(3)),
+        ],
+    );
+    let mut only_glibc = base.clone();
+    directory(&mut only_glibc, 3, &[(7, 2, b"glibc")]);
+    check(
+        Image(only_glibc),
+        &[(INTERP, Ok(4)), (LIBRARY, Ok(4)), (MUSL, Err(-2))],
+    );
+
+    // The disk owns native /lib64 and any same-named loader under the split musl directory.
+    for (ino, kind) in [(10, 2), (9, 7)] {
+        let mut native = base.clone();
+        directory(&mut native, 3, &[(7, 2, b"glibc"), (ino, kind, b"lib64")]);
+        check(Image(native), &[(INTERP, Err(-2))]);
+    }
+    let mut occupied = base.clone();
+    directory(&mut occupied, 9, &[(3, 1, b"libc.so"), (9, 7, NAME)]);
+    check(
+        Image(occupied),
+        &[(INTERP, Err(-2)), (MUSL, Ok(3)), (LIBRARY, Ok(4))],
+    );
+
+    // Real /usr may accept an absent lib64 entry, but an existing directory or
+    // dangling symlink keeps its lookup result.
+    let mut usr = base.clone();
+    directory(
+        &mut usr,
+        3,
+        &[(5, 2, b"musl"), (7, 2, b"glibc"), (10, 2, b"usr")],
+    );
+    check(Image(usr.clone()), &[(LIBRARY, Ok(4))]);
+    for (ino, kind, want) in [(6, 2, Ok(3)), (9, 7, Err(-2))] {
+        let mut existing = usr.clone();
+        directory(&mut existing, 12, &[(ino, kind, b"lib64")]);
+        check(Image(existing), &[(LIBRARY, want), (INTERP, Ok(4))]);
+    }
+    let mut dangling_usr = base.clone();
+    directory(
+        &mut dangling_usr,
+        3,
+        &[(5, 2, b"musl"), (7, 2, b"glibc"), (9, 7, b"usr")],
+    );
+    check(Image(dangling_usr), &[(LIBRARY, Err(-2)), (INTERP, Ok(4))]);
+
+    // Machine and LA ELF ABI both need to match before publishing glibc paths.
+    for (machine, flags) in [(243, 0x43), (258, 0x41)] {
+        let mut incompatible = base.clone();
+        put16(&mut incompatible, 6 * 4096 + 18, machine);
+        incompatible[6 * 4096 + 48] = flags;
+        check(
+            Image(incompatible),
+            &[(INTERP, Err(-2)), (LIBRARY, Err(-2)), (MUSL, Ok(3))],
+        );
+    }
 }
 
 #[test]

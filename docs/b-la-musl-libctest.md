@@ -1,8 +1,8 @@
-# LoongArch musl libctest
+# LoongArch libctest
 
 在历史 LA 盘上，静态子脚本列出 107 个调用，动态子脚本列出 110 个调用。公开判分器另外列出静态 `crypt`、`pleval` 和动态 `crypt`。统计时分别核对每个调用的 START、END、程序输出和判分。保留判分器原有分母。
 
-## 原盘启动
+## musl 原盘启动
 
 `/musl/libctest_testcode.sh` 执行有权限但没有 shebang 的 `run-static.sh` 和 `run-dynamic.sh`。本盘 BusyBox 的默认 sh（hush）遇到 ENOEXEC 会跳过这两个子脚本。LA musl 的 libctest 入口显式选盘内 BusyBox ash，ash 通过 `/proc/self/exe` 再次执行自身来解释文本。磁盘内的三个脚本及所有子命令均直接取自镜像。
 
@@ -22,3 +22,20 @@ python3 scripts/run_disk_suite.py "$INVENTORY" --judge "$JUDGE" \
 在空的输出目录运行。原盘只读挂载，使用默认的无额外 RNG 设备配置。`$OUT/la/serial.log` 记录完整串口；`$OUT/result.json` 的 LA musl libctest 组合包含脚本和判分明细。每一轮冷启动可对照内核摘要及两个子脚本的逐题结果。
 
 `rlimit_open_files` 可设置并读回 42，仍能打开编号 127，原题报告越过软上限。C 的 fd 分配路径、返回值及回滚要求见[资源限制接口](b-rlimit-nofile.md)。
+
+## glibc 动态装载
+
+在 `d36217a` 上，历史 LA 盘依次调用了 110 个动态用例，均在执行 `entry-dynamic.exe` 时返回 ENOENT。盘内主程序的 ELF 头指定解释器 `/lib64/ld-linux-loongarch-lp64d.so.1`，原文件位于 `/glibc/lib/`。在诊断副本中仅使解释器可见，首题 `argv` 随即报缺少 `libm.so.6`。这个解释器的 `--help` 显示唯一的系统库搜索目录是 `/usr/lib64`。
+
+内核在易失工作区给拆分安装的 LA glibc LP64D 提供这两条路径。在混合盘上，两套 libc 的程序都从 `/lib64` 找到各自的解释器。musl 从 `/lib` 找库，glibc 从 `/usr/lib64` 找盘上 `/glibc/lib` 的库。盘上已有的目录项和符号链接优先。原盘定向复跑 `./runtest.exe -w entry-dynamic.exe argv` 和 `./runtest.exe -w entry-dynamic.exe dlopen` 均输出 `Pass!`。这两个用例的外层驱动退出 1，计分按原题输出和公开判分器核对。
+
+复跑完整的 glibc 组时，将上面的 `--libc musl` 改为 `--libc glibc`。正式跑分入口由 `make all` 生成的 `kernel-la` 自动扫描比赛盘上的脚本。
+
+| LA 历史盘 libctest | 基线 `d36217a` | 冷启动一 | 冷启动二 |
+| --- | ---: | ---: | ---: |
+| glibc 动态 | 0/110 | 85/110 | 85/110 |
+| glibc 静态 | 84/107 | 84/107 | 84/107 |
+| musl 动态 | 110/110 | 110/110 | 110/110 |
+| musl 静态 | 107/107 | 107/107 | 107/107 |
+
+两轮动态测试中第一个剩余失败均为 `clocale_mbfuncs` 第 28 行。使用同一程序和 glibc 在普通 Linux 上通过 QEMU 用户态模拟复核，也在该行失败。另两项 `pthread_cond`、`pthread_condattr_setclock` 的静态和动态版本在普通 Linux 都能通过。在 LA 内核上，这四个用例请求带掩码的 futex 等待并收到 ENOSYS。

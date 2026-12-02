@@ -109,3 +109,5 @@ LA musl libctest 的装载、进程资源、线程和信号适配沿用本队的
 RV lmbench 的 Linux pselect6、CPU 用量记账、ITIMER_REAL 和同步用户页故障适配及专项探针由团队按 GPL-3.0-only 编写，复用仓库已有 fd 就绪、定时器、进程与信号帧。未引入外部实现或依赖，比赛盘中的 lmbench 程序、脚本和独立的公开判分器用于只读验证。[Linux v6.12 select 实现](https://github.com/torvalds/linux/blob/v6.12/fs/select.c) · [RISC-V Linux 信号 ABI](https://github.com/torvalds/linux/tree/v6.12/arch/riscv/include/uapi/asm) · [复现与指标口径](docs/b-rv-lmbench.md)
 
 2026-12-02，RV glibc 用户态的 `libgcc_s.so.1` 从 GCC 11.4.0 源码随内核离线编译。原盘 `entry-dynamic.exe` 标记为 Ubuntu GCC 11.4.0，原盘 libc 与动态解释器为 glibc 2.35。构建使用 GNU/Linux RISC-V 交叉 GCC、配套的 glibc 开发头文件和链接器；可用 `RV_GLIBC_CC` 指定编译器。GCC 上游文件保留各自的版权声明，其运行库文件按文件头适用 GPLv3+ 及 GCC Runtime Library Exception 3.1 等条款。所有采用的源码、目标配置头和许可证均在 `third_party/rv-glibc-libgcc/` 的源码包内。项目编写的离线构建脚本及 VFS 接入采用 GPL-3.0-only。[源码与选取说明](third_party/rv-glibc-libgcc/README.md) · [GCC 11.4.0](https://gcc.gnu.org/gcc-11/) · [GCC 运行库例外](https://www.gnu.org/licenses/gcc-exception-3.1.html)
+
+2026-12-02，LA 拆分安装的 glibc 运行库适配复用团队已有的 EXT4 读取与易失工作区符号链接，按 GPL-3.0-only 编写。解释器、libc、libm 和测试程序均从比赛盘读取。[路径与复现](docs/b-la-musl-libctest.md)

@@ -44,6 +44,7 @@ impl RuntimeFile {
 }
 
 const EM_RISCV: u16 = 243;
+const EM_LOONGARCH: u16 = 258;
 const EF_RISCV_FLOAT_ABI: u32 = 6;
 
 /// Identify an executable ELF64 little-endian shared object for this machine.
@@ -80,7 +81,6 @@ impl FileState {
         lp64d: Option<&'static [u8]>,
     ) -> core::result::Result<(), ext4::Error> {
         use ext4::Error::{NotDirectory, NotFound};
-        const EM_LOONGARCH: u16 = 258;
         let missing_dir = |fs: &mut Ext4<'_, R>, name: &[u8]| match fs.child(ext4::ROOT, name) {
             Ok(_) => Ok(false),
             Err(NotFound) => Ok(true),
@@ -155,6 +155,72 @@ impl FileState {
                 Ok(_) => (),
                 Err(error) => return Err(error),
             }
+        }
+        Ok(())
+    }
+
+    /// The LA musl loader needs /lib64 for PT_INTERP and /lib for DSOs.
+    /// The glibc loader shares the interpreter directory but searches /usr/lib64.
+    #[cfg(any(target_arch = "loongarch64", test))]
+    pub(crate) fn install_la_runtimes<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+    ) -> Result<(), ext4::Error> {
+        use ext4::Error::{NotDirectory, NotFound, SymlinkLoop};
+        const LOADER: &[u8] = b"ld-linux-loongarch-lp64d.so.1";
+        const LOADER_PATH: &str = "/glibc/lib/ld-linux-loongarch-lp64d.so.1";
+        self.install_split_musl(fs, EM_LOONGARCH, None)?;
+        // A native interpreter directory (including a dangling entry) belongs
+        // to the disk. Only supply paths for the split installation.
+        match fs.child(ext4::ROOT, b"lib64") {
+            Ok(_) => return Ok(()),
+            Err(NotFound) => (),
+            Err(error) => return Err(error),
+        }
+        let loader = match fs.resolve(ext4::ROOT, LOADER_PATH, true) {
+            Ok(node) => node,
+            Err(NotFound | NotDirectory | SymlinkLoop) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if loader_flags(fs, loader, EM_LOONGARCH)? != Some(0x43) {
+            return Ok(());
+        }
+        if self.ram.child(ext4::ROOT, b"lib64").is_some() {
+            let musl = fs.resolve(ext4::ROOT, "/musl/lib", true)?;
+            match fs.child(musl.inode, LOADER) {
+                Ok(_) => (),
+                Err(NotFound) => {
+                    self.add_symlink(musl.inode, LOADER, LOADER_PATH)
+                        .map_err(|_| ext4::Error::Io)?;
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            self.add_symlink(ext4::ROOT, b"lib64", "/glibc/lib")
+                .map_err(|_| ext4::Error::Io)?;
+        }
+
+        let usr = match fs.child(ext4::ROOT, b"usr") {
+            Ok(_) => match fs.resolve(ext4::ROOT, "/usr", true) {
+                Ok(dir) if dir.is_directory() => dir.inode,
+                Ok(_) | Err(NotFound | NotDirectory | SymlinkLoop) => return Ok(()),
+                Err(error) => return Err(error),
+            },
+            Err(NotFound) => self
+                .ram
+                .add(ext4::ROOT, b"usr", 0o040755)
+                .map_err(|_| ext4::Error::Io)?,
+            Err(error) => return Err(error),
+        };
+        // lookup retains existing lower entries (including links) and sees
+        // volatile entries too, e.g. when /usr is a disk symlink to /.
+        match self.lookup(fs, usr, b"lib64") {
+            Ok(_) => (),
+            Err(super::ENOENT) => {
+                self.add_symlink(usr, b"lib64", "/glibc/lib")
+                    .map_err(|_| ext4::Error::Io)?;
+            }
+            Err(_) => return Err(ext4::Error::Io),
         }
         Ok(())
     }
