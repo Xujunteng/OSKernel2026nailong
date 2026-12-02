@@ -4,7 +4,6 @@ use super::{Ext4, FileState, Metadata, ReadAt, ext4, fat};
 
 const LP64D_NAME: &[u8] = b"ld-musl-riscv64.so.1";
 const LIBGCC_NAME: &[u8] = b"libgcc_s.so.1";
-#[cfg(any(target_arch = "riscv64", test))]
 const GLIBC_UNWIND: usize = 0;
 const MUSL_LP64D: usize = 1;
 pub(super) const NAMES: [&[u8]; 2] = [LIBGCC_NAME, LP64D_NAME];
@@ -159,12 +158,31 @@ impl FileState {
         Ok(())
     }
 
+    fn install_glibc_unwind<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        unwind: Option<&'static [u8]>,
+    ) -> Result<(), ext4::Error> {
+        if let Some(bytes) = unwind {
+            let parent = fs.resolve(ext4::ROOT, "/glibc/lib", true)?.inode;
+            match fs.child(parent, LIBGCC_NAME) {
+                Err(ext4::Error::NotFound) => {
+                    self.runtimes[GLIBC_UNWIND] = Some(RuntimeFile { parent, bytes })
+                }
+                Ok(_) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// The LA musl loader needs /lib64 for PT_INTERP and /lib for DSOs.
     /// The glibc loader shares the interpreter directory but searches /usr/lib64.
     #[cfg(any(target_arch = "loongarch64", test))]
     pub(crate) fn install_la_runtimes<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
+        unwind: Option<&'static [u8]>,
     ) -> Result<(), ext4::Error> {
         use ext4::Error::{NotDirectory, NotFound, SymlinkLoop};
         const LOADER: &[u8] = b"ld-linux-loongarch-lp64d.so.1";
@@ -185,6 +203,7 @@ impl FileState {
         if loader_flags(fs, loader, EM_LOONGARCH)? != Some(0x43) {
             return Ok(());
         }
+        self.install_glibc_unwind(fs, unwind)?;
         if self.ram.child(ext4::ROOT, b"lib64").is_some() {
             let musl = fs.resolve(ext4::ROOT, "/musl/lib", true)?;
             match fs.child(musl.inode, LOADER) {
@@ -255,14 +274,7 @@ impl FileState {
         // Keep disk-supplied libraries and symlinks, including dangling ones.
         // Install only in this ABI's lower directory. Both glibc aliases below
         // resolve to the same inode; musl retains its own library directory.
-        if let Some(bytes) = unwind {
-            let parent = fs.resolve(ext4::ROOT, "/glibc/lib", true)?.inode;
-            match fs.child(parent, LIBGCC_NAME) {
-                Err(NotFound) => self.runtimes[GLIBC_UNWIND] = Some(RuntimeFile { parent, bytes }),
-                Ok(_) => (),
-                Err(error) => return Err(error),
-            }
-        }
+        self.install_glibc_unwind(fs, unwind)?;
         // install_split_musl has already populated /lib if it found a musl
         // installation. Otherwise glibc can own the whole conventional path.
         if self.ram.child(ext4::ROOT, b"lib").is_none() {

@@ -312,7 +312,12 @@ impl FileState {
             self.runtimes = [None; runtime::SLOTS];
             #[cfg(target_arch = "loongarch64")]
             {
-                self.install_la_runtimes(fs)?;
+                #[cfg(feature = "la-glibc-runtime")]
+                let unwind: Option<&'static [u8]> =
+                    Some(include_bytes!(concat!(env!("OUT_DIR"), "/libgcc_s.so.1")));
+                #[cfg(not(feature = "la-glibc-runtime"))]
+                let unwind = None;
+                self.install_la_runtimes(fs, unwind)?;
                 // POSIX shared-memory objects use ordinary files and mappings
                 // in the volatile /dev/shm directory of this workspace.
                 if let Some(dev) = self.rtc.map(|rtc| rtc.directory) {

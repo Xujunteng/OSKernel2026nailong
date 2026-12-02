@@ -190,6 +190,8 @@ def build(arch, cases, directory, *, la_entropy=False, rv_musl_lp64d=False):
         args = ["build", f"FEATURES={features}", f"RV_TARGET_DIR={target}", f"RV_KERNEL={kernel}"]
     else:
         features = "la-suite,la-entropy" if la_entropy else "la-suite"
+        if any(group.endswith("-glibc") for group, _ in cases):
+            features += ",la-glibc-runtime"
         args = ["build-la", f"FEATURES={features}", f"LA_TARGET_DIR={target}", f"LA_KERNEL={kernel}"]
     env = {**os.environ, "NAILONG_CASES_RS": str(source)}
     target.parent.mkdir(parents=True, exist_ok=True)

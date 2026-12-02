@@ -36,6 +36,20 @@ fn main() {
             .into_os_string()
     });
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    if env::var_os("CARGO_FEATURE_LA_GLIBC_RUNTIME").is_some() {
+        println!("cargo:rerun-if-changed=third_party/la-glibc-libgcc");
+        println!("cargo:rerun-if-changed=scripts/build-la-glibc-runtime.py");
+        let status = Command::new("python3")
+            .arg("scripts/build-la-glibc-runtime.py")
+            .arg(&cc)
+            .arg(out.join("libgcc_s.so.1"))
+            .status()
+            .expect("run the LA glibc user runtime builder");
+        assert!(
+            status.success(),
+            "failed to build the LA glibc user runtime"
+        );
+    }
     let sources = ["base", "gcd", "health", "noise", "sha3"]
         .map(|name| format!("{upstream}/src/jitterentropy-{name}.c"));
     for source in sources.into_iter().chain([format!("{port}/port.c")]) {

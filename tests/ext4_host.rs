@@ -1131,7 +1131,7 @@ fn la_split_glibc_exposes_the_interpreter_and_its_separate_system_search_path() 
         let mut fs = Ext4::open(&mut image).unwrap();
         let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
         files.start_case(&mut fs, 2, None).unwrap();
-        files.install_la_runtimes(&mut fs).unwrap();
+        files.install_la_runtimes(&mut fs, Some(&[42; 64])).unwrap();
         for &(path, want) in expected {
             let mut header = [0u8; 64];
             let file = files
@@ -1148,6 +1148,9 @@ fn la_split_glibc_exposes_the_interpreter_and_its_separate_system_search_path() 
             (INTERP, Ok(4)),
             (MUSL, Ok(3)),
             (LIBRARY, Ok(4)),
+            ("/usr/lib64/libgcc_s.so.1", Ok(42)),
+            ("/glibc/lib/libgcc_s.so.1", Ok(42)),
+            ("/musl/lib/libgcc_s.so.1", Err(-2)),
             ("/lib/same.so", Ok(3)),
         ],
     );
@@ -1157,6 +1160,16 @@ fn la_split_glibc_exposes_the_interpreter_and_its_separate_system_search_path() 
         Image(only_glibc),
         &[(INTERP, Ok(4)), (LIBRARY, Ok(4)), (MUSL, Err(-2))],
     );
+
+    for (ino, kind, want) in [(4, 1, Ok(4)), (9, 7, Err(-2))] {
+        let mut image = base.clone();
+        directory(
+            &mut image,
+            11,
+            &[(4, 1, NAME), (ino, kind, b"libgcc_s.so.1")],
+        );
+        check(Image(image), &[("/usr/lib64/libgcc_s.so.1", want)]);
+    }
 
     // The disk owns native /lib64 and any same-named loader under the split musl directory.
     for (ino, kind) in [(10, 2), (9, 7)] {
