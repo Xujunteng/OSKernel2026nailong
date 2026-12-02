@@ -5,7 +5,8 @@
 use crate::device_tree::clock_freq;
 use riscv::register::time;
 
-const TICKS_PER_SEC: usize = 100;
+/// Scheduler tick rate used for time slices and coarse clock resolution.
+pub(crate) const TICKS_PER_SEC: usize = 100;
 const MSEC_PER_SEC: usize = 1000;
 /// Get the number of ticks per second from the boot device tree.
 pub fn frequency() -> usize {

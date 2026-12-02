@@ -8,9 +8,21 @@ use core::time::Duration;
 const REALTIME: i32 = 0;
 const MONOTONIC: i32 = 1;
 const MONOTONIC_RAW: i32 = 4;
+const REALTIME_COARSE: i32 = 5;
+const MONOTONIC_COARSE: i32 = 6;
 const BOOTTIME: i32 = 7;
 const TIMER_ABSTIME: usize = 1;
 const NS_PER_S: u64 = 1_000_000_000;
+
+// Round both coarse clocks down to the most recent scheduler-tick boundary.
+const COARSE_NS: u32 = (NS_PER_S / timer::TICKS_PER_SEC as u64) as u32;
+
+fn coarse(value: Duration) -> Duration {
+    Duration::new(
+        value.as_secs(),
+        value.subsec_nanos() / COARSE_NS * COARSE_NS,
+    )
+}
 
 fn tick_time(ticks: usize, hz: u64) -> Duration {
     let ticks = ticks as u64;
@@ -34,6 +46,9 @@ pub(crate) fn read(clock: i32, resolution: bool, address: usize) -> isize {
     let hz = timer::frequency() as u64;
     let value = match (clock, resolution) {
         (REALTIME, true) => Duration::from_nanos(1), // Goldfish RTC reports nanoseconds
+        (REALTIME_COARSE | MONOTONIC_COARSE, true) => Duration::from_nanos(u64::from(COARSE_NS)),
+        (REALTIME_COARSE, false) => coarse(Duration::from_nanos(timer::realtime_ns())),
+        (MONOTONIC_COARSE, false) => coarse(tick_time(timer::get_time(), hz)),
         (REALTIME, false) => Duration::from_nanos(timer::realtime_ns()),
         (MONOTONIC | MONOTONIC_RAW | BOOTTIME, true) => Duration::from_nanos(NS_PER_S.div_ceil(hz)),
         // The guest has neither suspend nor a frequency-adjustment interface.
@@ -49,7 +64,7 @@ pub(crate) fn read(clock: i32, resolution: bool, address: usize) -> isize {
 pub(crate) fn sleep(clock: i32, flags: usize, request: usize, remaining: usize) -> isize {
     match clock {
         REALTIME | MONOTONIC | BOOTTIME => {}
-        MONOTONIC_RAW | 2 | 5 | 6 => return -95, // no timers on these clocks
+        MONOTONIC_RAW | 2 | REALTIME_COARSE | MONOTONIC_COARSE => return -95, // no timers on these clocks
         _ => return -22,
     }
     let mut interval = match linux_sleep::read_timespec(request, disk::load_user_bytes) {
