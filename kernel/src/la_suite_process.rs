@@ -9,6 +9,9 @@ use crate::la_user_elf::{IMAGE_BYTES, ImageMapping};
 use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::vfs::User;
 
+#[path = "la_suite_clock.rs"]
+mod clock;
+
 pub(super) const LIMIT: usize = 8; // Number of independent address spaces.
 #[path = "la_suite_select.rs"]
 mod select;
@@ -44,6 +47,10 @@ enum State {
     Ready,
     Waiting,
     Sleeping(u64),
+    ClockSleep {
+        deadline: u64,
+        remaining: usize,
+    },
     PipeWait(u64),
     SignalWait {
         mask: u64,
@@ -230,6 +237,7 @@ impl<'a> Tasks<'a> {
                 State::Ready => b'R',
                 State::Waiting
                 | State::Sleeping(_)
+                | State::ClockSleep { .. }
                 | State::PipeWait(_)
                 | State::SignalWait { .. }
                 | State::Futex { .. } => b'S',
@@ -298,7 +306,13 @@ impl<'a> Tasks<'a> {
     fn next_ready(&self) -> Option<usize> {
         (1..=TASKS)
             .map(|step| (self.active + step) % TASKS)
-            .find(|&slot| self.slots[slot].state == State::Ready)
+            .find(|&slot| {
+                let task = &self.slots[slot];
+                task.state == State::Ready
+                    || (matches!(task.state, State::ClockSleep { .. })
+                        && (task.signals.caught_ready().is_some()
+                            || task.signals.fatal().is_some()))
+            })
     }
 
     fn next_deadline(&self) -> Option<u64> {
@@ -306,6 +320,7 @@ impl<'a> Tasks<'a> {
             .iter()
             .filter_map(|task| match task.state {
                 State::Sleeping(deadline)
+                | State::ClockSleep { deadline, .. }
                 | State::SignalWait { deadline, .. }
                 | State::Futex { deadline, .. } => Some(deadline),
                 _ => None,
@@ -317,7 +332,7 @@ impl<'a> Tasks<'a> {
         let mut woke = false;
         for task in self.slots.iter_mut() {
             let ready = match task.state {
-                State::Sleeping(end) => end <= now,
+                State::Sleeping(end) | State::ClockSleep { deadline: end, .. } => end <= now,
                 State::Futex { deadline, .. } if deadline <= now => {
                     task.context.regs[4] = -110isize as usize;
                     true
@@ -696,7 +711,7 @@ pub(super) fn run(
         let limits = tasks.current_limits();
         UserMemory::set_nofile_limit(limits.nofile.soft);
         let stack_limit = limits.stack.soft;
-        if let Err(sig) = tasks.deliver_active() {
+        if let Err(sig) = tasks.deliver_active(hz) {
             if tasks.slots[tasks.slots[active].group].id.pid == root.pid {
                 root_stop = Some(Stop::Fault);
             }
@@ -798,6 +813,11 @@ pub(super) fn run(
                             task.complete_syscall(error);
                             continue;
                         }
+                    }
+                }
+                115 => {
+                    if !task.clock_nanosleep(args, hz) {
+                        continue;
                     }
                 }
                 129..=131 | 134 | 135 => {

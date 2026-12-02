@@ -148,6 +148,8 @@ impl Tasks<'_> {
                         task.complete_syscall(-4);
                     }
                 }
+                // Keep its deadline until this task actually takes a signal.
+                State::ClockSleep { .. } => continue,
                 State::Futex { .. } | State::Sleeping(_) => task.context.regs[4] = -4isize as usize,
                 State::PipeWait(_) | State::Waiting => {
                     if self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0 {
@@ -164,7 +166,7 @@ impl Tasks<'_> {
         }
     }
 
-    pub(super) fn deliver_active(&mut self) -> Result<(), i32> {
+    pub(super) fn deliver_active(&mut self, hz: u64) -> Result<(), i32> {
         let task = &mut self.slots[self.active];
         if let Some(signal) = task.signals.fatal() {
             crate::suite::reportln!(
@@ -177,6 +179,7 @@ impl Tasks<'_> {
             return Err(signal);
         }
         if let Some(sig) = task.signals.caught_ready() {
+            task.interrupt_clock_sleep(hz);
             let action = self.actions[task.group].0[sig - 1];
             let return_mask = task.interrupt_select();
             task.push_frame(sig, action, return_mask).map_err(|_| 11)?;
