@@ -36,6 +36,8 @@ pub(crate) use rtc::EntropySource;
 mod statfs;
 #[path = "vfs/times.rs"]
 mod times;
+#[path = "vfs/unix.rs"]
+mod unix;
 use ram::{FIRST_INODE, Ram};
 pub(crate) use ram::{FilePage, FilePages};
 
@@ -87,6 +89,7 @@ const POLLHUP: u16 = 0x010;
 const POLLNVAL: u16 = 0x020;
 const POLLRDNORM: u16 = 0x040;
 const POLLWRNORM: u16 = 0x100;
+const POLLRDHUP: u16 = 0x2000;
 
 pub(crate) trait User {
     fn check(address: usize, len: usize, write: bool) -> bool;
@@ -110,6 +113,7 @@ enum Object {
     Console,
     PipeRead(usize),
     PipeWrite(usize),
+    UnixStream(unix::Stream),
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     Socket(rv_socket::SocketFile),
     Node(u32),
@@ -455,7 +459,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43 | 44 | 46 | 48 | 49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291 | 452)
+        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43 | 44 | 46 | 48 | 49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 199 | 276 | 291 | 452)
     }
 
     #[cfg(test)]
@@ -554,6 +558,7 @@ impl FileState {
                 .and_then(|meta| write_stat::<U>(b, meta)),
             82 | 83 => self.sync_file(fs, a),
             88 => self.set_times::<U, R>(fs, a, b, c, d),
+            199 => self.socket_pair::<U>(a as u32, b as u32 as usize, c as u32, d),
             291 if d & 0x8000_0000 == 0 => self
                 .metadata_at::<U, R>(fs, a, b, c)
                 .and_then(|meta| write_statx::<U>(e, meta)),
@@ -694,6 +699,7 @@ impl FileState {
                 Object::Socket(socket) => socket.close(),
                 Object::PipeRead(index) => self.pipes.close(index, true),
                 Object::PipeWrite(index) => self.pipes.close(index, false),
+                Object::UnixStream(stream) => stream.close(&mut self.pipes),
                 Object::Stdin | Object::Console => {}
             }
         }
@@ -727,10 +733,7 @@ impl FileState {
         Ok(target)
     }
 
-    fn pipe<U: User>(&mut self, ptr: usize, flags: usize) -> Result<usize> {
-        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
-            return Err(EINVAL);
-        }
+    fn next_fd_pair<U: User>(&self) -> Result<[usize; 2]> {
         let first = self.next_fd::<U>(0)?;
         let second = self.next_fd::<U>(first + 1)?;
         if self
@@ -743,11 +746,23 @@ impl FileState {
         {
             return Err(ENFILE);
         }
-        let index = self.pipes.free().ok_or(ENFILE)?;
+        Ok([first, second])
+    }
+
+    fn store_fd_pair<U: User>(ptr: usize, [first, second]: [usize; 2]) -> Result<()> {
         let mut result = [0; 8];
         result[..4].copy_from_slice(&(first as i32).to_le_bytes());
         result[4..].copy_from_slice(&(second as i32).to_le_bytes());
-        U::store(ptr, &result)?;
+        U::store(ptr, &result)
+    }
+
+    fn pipe<U: User>(&mut self, ptr: usize, flags: usize) -> Result<usize> {
+        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let [first, second] = self.next_fd_pair::<U>()?;
+        let index = self.pipes.free_slots().next().ok_or(ENFILE)?;
+        Self::store_fd_pair::<U>(ptr, [first, second])?;
         self.pipes.activate(index);
         self.install(first, Object::PipeRead(index), flags);
         self.install(second, Object::PipeWrite(index), flags | 1);
@@ -840,6 +855,7 @@ impl FileState {
             }
             Object::PipeRead(index) => self.pipes.events(index, true),
             Object::PipeWrite(index) => self.pipes.events(index, false),
+            Object::UnixStream(stream) => stream.events(&self.pipes),
             Object::Node(rtc::RTC0) => (0, 0),
             // Regular files, console output and suite stdin (EOF) never block.
             Object::Node(_) | Object::Stdin | Object::Console => {
@@ -1635,6 +1651,7 @@ impl FileState {
                     .push(index, bytes, file.flags & O_NONBLOCK != 0, large);
             }
             Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ESPIPE.into()),
+            Object::UnixStream(_) => return Err(ESPIPE.into()),
             Object::Node(rtc::URANDOM) => {
                 if offset.is_some() {
                     return Err(ESPIPE.into());

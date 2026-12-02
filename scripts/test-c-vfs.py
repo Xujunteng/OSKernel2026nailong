@@ -64,6 +64,11 @@ def main():
     probes = [(arch, arch, {}) for arch in CONFIG]
     probes.append(("rv-pipe", "rv", {"name": "c_rv_pipe_probe",
                                      "marker": b"C RV pipe verified wake, timeout, and EOF"}))
+    for arch in CONFIG:
+        probes.append((f"{arch}-unix", arch, {
+            "name": "c_unix_socket_probe",
+            "marker": b"C Unix socketpair verified I/O, readiness and capacity",
+        }))
     if args.la_entropy or args.rv_entropy:
         arch = "la" if args.la_entropy else "rv"
         device_args = LA_RNG_ARGS if args.la_entropy else RV_RNG_ARGS

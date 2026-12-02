@@ -3,10 +3,13 @@
 
 const EAGAIN: isize = -11;
 const EPIPE: isize = -32;
-const SLOTS: usize = 8;
+// A surviving Unix socket may retain two channels after its peer closes.
+// The open-file table still bounds the number of live endpoints.
+const SLOTS: usize = 2 * super::MAX_FDS;
 pub(super) const PIPE_BUF: usize = 4096;
 
 struct Queue {
+    members: u8,
     reader: bool,
     writer: bool,
     head: usize,
@@ -16,6 +19,7 @@ struct Queue {
 
 impl Queue {
     const EMPTY: Self = Self {
+        members: 0,
         reader: false,
         writer: false,
         head: 0,
@@ -52,6 +56,7 @@ impl Pipes {
 
     pub(super) fn reset(&mut self) {
         for queue in &mut self.queues {
+            queue.members = 0;
             queue.reader = false;
             queue.writer = false;
             queue.count = 0;
@@ -59,15 +64,17 @@ impl Pipes {
         }
     }
 
-    pub(super) fn free(&self) -> Option<usize> {
+    pub(super) fn free_slots(&self) -> impl Iterator<Item = usize> + '_ {
         self.queues
             .iter()
-            .position(|queue| !queue.reader && !queue.writer)
+            .enumerate()
+            .filter_map(|(index, queue)| (queue.members == 0).then_some(index))
     }
 
     pub(super) fn activate(&mut self, index: usize) {
         let queue = &mut self.queues[index];
-        assert!(!queue.reader && !queue.writer);
+        assert_eq!(queue.members, 0);
+        queue.members = 2;
         queue.reader = true;
         queue.writer = true;
         queue.head = 0;
@@ -75,6 +82,11 @@ impl Pipes {
     }
 
     pub(super) fn close(&mut self, index: usize, reader: bool) {
+        self.shutdown(index, reader);
+        self.queues[index].members -= 1;
+    }
+
+    pub(super) fn shutdown(&mut self, index: usize, reader: bool) {
         let queue = &mut self.queues[index];
         let open = if reader {
             &mut queue.reader
@@ -85,6 +97,19 @@ impl Pipes {
             *open = false;
             self.generation = self.generation.wrapping_add(1);
         }
+    }
+
+    pub(super) fn stream_events(&self, receive: usize, send: usize) -> (u16, u16) {
+        let rx = &self.queues[receive];
+        let tx = &self.queues[send];
+        let read_ended = !rx.reader || !rx.writer;
+        let write_ended = !tx.reader || !tx.writer;
+        let readable = u16::from(rx.count != 0 || read_ended) * (super::POLLIN | super::POLLRDNORM);
+        let writable =
+            u16::from(tx.count < PIPE_BUF || write_ended) * (super::POLLOUT | super::POLLWRNORM);
+        let half_closed = u16::from(read_ended) * super::POLLRDHUP;
+        let hung_up = u16::from(read_ended && write_ended) * super::POLLHUP;
+        (readable | writable | half_closed, hung_up)
     }
 
     pub(super) fn events(&self, index: usize, read: bool) -> (u16, u16) {
@@ -105,7 +130,7 @@ impl Pipes {
     pub(super) fn peek(&self, index: usize, output: &mut [u8], nonblock: bool) -> IoResult {
         let queue = &self.queues[index];
         let count = output.len().min(queue.count);
-        if count == 0 && !output.is_empty() && queue.writer {
+        if count == 0 && !output.is_empty() && queue.reader && queue.writer {
             return if nonblock {
                 Err(EAGAIN.into())
             } else {
@@ -140,7 +165,7 @@ impl Pipes {
             return Ok(0);
         }
         let queue = &mut self.queues[index];
-        if !queue.reader {
+        if !queue.reader || !queue.writer {
             return Err(EPIPE.into());
         }
         let count = bytes.len().min(PIPE_BUF - queue.count);
