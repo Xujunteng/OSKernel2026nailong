@@ -61,4 +61,23 @@ python3 scripts/test-b-futex.py --arch la --output "$PROBE_OUT"
 | musl 静态 | 107/107 | 107/107 | 107/107 |
 | musl 动态 | 110/110 | 110/110 | 110/110 |
 
-除上述四项外，`pthread_cond_smasher` 的静态和动态版本、静态 `pthread_cancel_sem_wait`、动态 `sem_init` 和动态 `tls_get_new_dtv` 也通过。两轮均完成盘上全部 107 个静态、110 个动态 glibc 原题。静态 `pthread_cancel` 仍触发单题时限，原版驱动回收子进程后继续下一题。
+除上述四项外，`pthread_cond_smasher` 的静态和动态版本、静态 `pthread_cancel_sem_wait`、动态 `sem_init` 和动态 `tls_get_new_dtv` 也通过。两轮均完成盘上全部 107 个静态、110 个动态 glibc 原题。`df7a75e` 的静态 `pthread_cancel` 仍触发单题时限，原版驱动回收子进程后继续下一题。
+
+## LoongArch glibc 的线程取消与清理
+
+在 `df7a75e` 上，静态 `pthread_cancel` 发出线程取消信号后，信号处理器看到的发送者 PID 和 `si_code` 都为 0。glibc 忽略这次信号，发起取消的线程停在 `pthread_join`，直到原题驱动超时。修复后，`tkill` 和 `tgkill` 携带发送者的进程 ID 和 `SI_TKILL`，`kill` 携带 `SI_USER`。信号在被屏蔽时保留来源，用户处理器和原始 `rt_sigtimedwait` 系统调用都能读取这些字段。[Linux 信号实现](https://github.com/torvalds/linux/blob/v6.4/kernel/signal.c)
+
+单独修复发送者后，静态原题执行到了有清理函数的取消场景，这里的 `sleep(3)` 调用 `clock_nanosleep`。组合使用 B 的信号修复 `9bc0a75` 与 A 的时钟实现 `d91d096` 后，静态原题输出 `Pass!`。[A 的 PR #34](https://github.com/Xujunteng/OSKernel2026nailong/pull/34)
+
+历史盘缺少 `libgcc_s.so.1`，glibc 的三个动态用例此前在加载线程清理所需的栈展开例程时中止。正式入口现从固定的 GCC 13.2.0 源码离线生成 LA LP64D 共享库。原盘存在同名库或符号链接时优先使用盘内目录项。定向验证中，`pthread_cancel` 和 `pthread_exit_cancel` 均输出 `Pass!`。[运行库来源与复现](../third_party/la-glibc-libgcc/README.md)
+
+`pthread_cancel_points` 的静态和动态版仍有时序差异。比赛内核串口显示，第 141 行所检查的辅助线程在执行 join 的线程创建前已经退出。完整 LoongArch Linux 上，挂载 `/dev/shm`、使用同一原盘程序和项目源码构建的运行库时，两个原题都能退出 0。另一个独立用例把辅助线程已经退出作为前提，在同一 glibc 上也观察到有待处理的取消请求时，非阻塞 `pthread_join` 仍能正常返回。
+
+| LA 原盘 libctest | `df7a75e` | 冷启动一 | 冷启动二 |
+| --- | ---: | ---: | ---: |
+| glibc 静态 | 88/107 | 89/107 | 89/107 |
+| glibc 动态 | 90/110 | 92/110 | 92/110 |
+| musl 静态 | 107/107 | 107/107 | 107/107 |
+| musl 动态 | 110/110 | 110/110 | 110/110 |
+
+以上两轮均使用 QEMU 9.2.1、同一份 LA 正式内核和原盘快照，内核 SHA-256 为 `e4b28f29f755eeb523373d5e01fa51096b4b39d2e43dbd4076f6883d295802c2`。未额外挂载 RNG 或辅助盘。
