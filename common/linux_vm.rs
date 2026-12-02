@@ -36,6 +36,8 @@ pub const MAP_ANONYMOUS: usize = 0x20;
 pub const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
 // Accepted and ignored by Linux; dynamic loaders use it for shared objects.
 const MAP_DENYWRITE: usize = 0x0800;
+// Thread libraries set this hint on an ordinary mapping and set guard pages with mprotect.
+const MAP_STACK: usize = 0x2_0000;
 
 /// Validate mprotect arguments and round the end up to the last affected page.
 pub fn protect_range(addr: usize, length: usize, prot: usize) -> Result<Range<usize>, isize> {
@@ -169,7 +171,9 @@ impl VmLayout {
             MAP_PRIVATE => false,
             _ => return EINVAL,
         };
-        if flags & !(3 | MAP_ANONYMOUS | MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_DENYWRITE) != 0 {
+        let supported =
+            3 | MAP_ANONYMOUS | MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_DENYWRITE | MAP_STACK;
+        if flags & !supported != 0 {
             return EOPNOTSUPP;
         }
         let count = length.div_ceil(PAGE);
@@ -434,6 +438,28 @@ mod tests {
             ),
             EOVERFLOW
         );
+    }
+
+    #[test]
+    fn stack_hint_preserves_guard_and_private_pages() {
+        let mut vm = VmLayout::new(BASE);
+        let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK;
+        let addr = vm.mmap(
+            [0, 3 * PAGE, 0, flags, usize::MAX, 0],
+            |range, prot, file| {
+                assert_eq!(range.len(), 3 * PAGE);
+                assert_eq!((prot, file), (0, None));
+                Ok(())
+            },
+        );
+        assert!(addr > 0);
+        let addr = addr as usize;
+        assert_eq!(vm.mprotect(addr + PAGE, 2 * PAGE, 3, |_, _| Ok(())), 0);
+        assert_eq!(vm.page_prot(addr), Some(0));
+        assert_eq!(vm.page_prot(addr + PAGE), Some(3));
+        assert!(!vm.page_shared(addr + PAGE));
+        assert_eq!(vm.munmap(addr, 3 * PAGE, |_| {}), 0);
+        assert_eq!(vm.page_prot(addr), None);
     }
 
     #[test]

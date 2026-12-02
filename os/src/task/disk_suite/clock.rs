@@ -61,32 +61,44 @@ pub(crate) fn read(clock: i32, resolution: bool, address: usize) -> isize {
     write_timespec(address, value).map_or_else(|errno| errno, |()| 0)
 }
 
+/// Convert a 64-bit userspace timespec to the RV scheduler's monotonic ticks.
+pub(super) enum Timeout {
+    Relative,
+    AbsoluteMonotonic,
+    AbsoluteRealtime,
+}
+
+impl Timeout {
+    pub(super) fn deadline(self, request: usize) -> Result<usize, isize> {
+        let mut value = linux_sleep::read_timespec(request, disk::load_user_bytes)?;
+        if matches!(self, Self::AbsoluteRealtime) {
+            value = value.saturating_sub(Duration::from_nanos(timer::realtime_ns()));
+        }
+        let ticks = linux_sleep::ticks(value, timer::frequency() as u64)? as usize;
+        Ok(match self {
+            Self::AbsoluteMonotonic => ticks,
+            _ => timer::get_time().saturating_add(ticks),
+        })
+    }
+}
+
 pub(crate) fn sleep(clock: i32, flags: usize, request: usize, remaining: usize) -> isize {
     match clock {
         REALTIME | MONOTONIC | BOOTTIME => {}
         MONOTONIC_RAW | 2 | REALTIME_COARSE | MONOTONIC_COARSE => return -95, // no timers on these clocks
         _ => return -22,
     }
-    let mut interval = match linux_sleep::read_timespec(request, disk::load_user_bytes) {
-        Ok(value) => value,
-        Err(errno) => return errno,
-    };
     let absolute = flags & TIMER_ABSTIME != 0;
-    if absolute && clock == REALTIME {
-        // The RTC supplies the epoch. Once converted, the same scheduler waits
-        // on the hardware timer as for relative and monotonic absolute sleeps.
-        interval = interval.saturating_sub(Duration::from_nanos(timer::realtime_ns()));
-    }
+    let timeout = match (absolute, clock) {
+        (false, _) => Timeout::Relative,
+        (true, REALTIME) => Timeout::AbsoluteRealtime,
+        (true, _) => Timeout::AbsoluteMonotonic,
+    };
     let start = timer::get_time();
     let hz = timer::frequency() as u64;
-    let ticks = match linux_sleep::ticks(interval, hz) {
-        Ok(ticks) => ticks as usize,
+    let deadline = match timeout.deadline(request) {
+        Ok(end) => end,
         Err(errno) => return errno,
-    };
-    let deadline = if absolute && clock != REALTIME {
-        ticks
-    } else {
-        start.saturating_add(ticks)
     };
     let woke = loop {
         let now = timer::get_time();

@@ -33,6 +33,26 @@ python3 scripts/run_disk_suite.py "$INVENTORY" --judge "$JUDGE" \
 
 定向复跑可沿用上面的命令，将 libc 改为 `--libc glibc`。第一题的成功依据是 `START entry-dynamic.exe argv` 与对应 END 之间出现原程序的 `Pass!`。整盘对照另使用 `make all` 生成的比赛内核，按默认时钟、原盘独立快照和正式入口的组时限运行。
 
-两次正式入口冷启动均完成 RV glibc 的 110 个动态用例。每轮动态通过 80/110（上版 0/110），静态通过 79/107。两轮 musl 静态均为 107/107、动态均为 110/110。
+提交 `bee5ece` 的两次正式入口冷启动均完成 RV glibc 的 110 个动态用例。每轮动态通过 80/110（上版 0/110），静态通过 79/107。两轮 musl 静态均为 107/107、动态均为 110/110。
 
-glibc 动态剩下 30 个失败，26 个在同盘 glibc 静态组也失败。首项 `clocale_mbfuncs` 从字节 0x80 起出现字符转换断言；在 Linux 上用 QEMU user 运行原盘程序和同一套 glibc 库，得到相同输出。另四项只在动态组执行，包括`sem_init`、`tls_init`、`tls_local_exec`、`tls_get_new_dtv`，日志分别指向 futex 或 pthread_create。
+该版 glibc 动态剩下 30 个失败，26 个在同盘 glibc 静态组也失败。首项 `clocale_mbfuncs` 从字节 0x80 起出现字符转换断言；在 Linux 上用 QEMU user 运行原盘程序和同一套 glibc 库，得到相同输出。另四项只在动态组执行，包括 `sem_init`、`tls_init`、`tls_local_exec`、`tls_get_new_dtv`，日志分别指向 futex 或 pthread_create。
+
+## glibc 线程栈和条件变量
+
+原盘动态 `pthread_cond` 用 `MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK` 预留 104 KiB，再用 `mprotect` 将后 100 KiB 设为读写，留下首个 4 KiB 保护页。在 `bee5ece` 上该 mmap 返回 EOPNOTSUPP。共享 mmap 现在接受 `MAP_STACK` 提示，沿用已有的映射和保护权限。只改映射时，glibc 已能创建线程，但第一条带掩码的 futex 等待返回 ENOSYS，原题随即中止。[Linux mmap(2)](https://man7.org/linux/man-pages/man2/mmap.2.html)
+
+RV 的 `FUTEX_WAIT_BITSET` 会记录等待者的 32 位掩码，`FUTEX_WAKE_BITSET` 只唤醒掩码相交的等待者。普通等待和唤醒使用全位掩码，重排等待队列保留原掩码。带掩码的等待使用绝对时限，默认采用单调时钟，设置 `FUTEX_CLOCK_REALTIME` 时采用实时时钟。普通 `FUTEX_WAIT` 继续使用相对时限。[Linux FUTEX_WAIT_BITSET](https://man7.org/linux/man-pages/man2/FUTEX_WAIT_BITSET.2const.html)
+
+最终内核上，原版动态 `pthread_cond` 的 7 次线程创建均成功，3 次条件等待和 3 次线程结束等待均返回 0，程序输出 `Pass!` 并退出 0。复跑掩码交集、重排、两种绝对时钟超时和错误参数专项使用以下命令。
+
+```sh
+python3 scripts/test-b-rv-sched.py --output "$PROBE_OUT"
+```
+
+定向运行完整原版 glibc 脚本，结果如下。最终版本的三个动态取消或退出用例仍报缺少 `libgcc_s.so.1`，只读盘目录扫描未找到该库。
+
+| RV 版本 | glibc 静态 | glibc 动态 |
+| --- | ---: | ---: |
+| `bee5ece` | 79/107 | 80/110 |
+| 仅支持线程栈映射 | 80/107 | 81/110 |
+| 加入按掩码等待和唤醒 | 89/107 | 91/110 |

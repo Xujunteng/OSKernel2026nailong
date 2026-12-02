@@ -311,7 +311,10 @@ pub enum TaskStatus {
     #[cfg(feature = "disk-suite")]
     WaitingForSignal(u64),
     #[cfg(feature = "disk-suite")]
-    WaitingForFutex(crate::mm::FutexKey),
+    WaitingForFutex {
+        key: crate::mm::FutexKey,
+        mask: u32,
+    },
     #[cfg(feature = "disk-suite")]
     ExitedThread,
     Zombie,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Wait, wake and requeue for musl synchronization and clear_child_tid.
+//! Linux futex waits, selective wakeups and requeues on the RV disk suite.
 use super::super::{TaskContext, TaskStatus, current_task, manager, schedule, take_current_task};
-use super::signals;
+use super::{clock::Timeout, signals};
 use crate::mm::{FutexKey, UserAccess, translated_byte_buffer};
 use crate::timer;
 
@@ -19,28 +19,55 @@ fn word(address: usize, private: bool) -> Result<(FutexKey, *const u32), isize> 
     Ok((key, chunks[0].0.cast::<u32>()))
 }
 
-pub(crate) fn syscall([addr, op, val, arg4, addr2, _]: [usize; 6]) -> isize {
+pub(crate) fn syscall([addr, op, val, arg4, addr2, val3]: [usize; 6]) -> isize {
     const WAIT: usize = 0;
     const WAKE: usize = 1;
     const REQUEUE: usize = 3;
+    const WAIT_BITSET: usize = 9;
+    const WAKE_BITSET: usize = 10;
     const PRIVATE: usize = 128;
-    let command = op & !PRIVATE;
-    if !matches!(command, WAIT | WAKE | REQUEUE) {
+    const CLOCK_REALTIME: usize = 256;
+    let command = op as u32 as usize & !(PRIVATE | CLOCK_REALTIME);
+    let realtime = op & CLOCK_REALTIME != 0;
+    if !matches!(command, WAIT | WAKE | REQUEUE | WAIT_BITSET | WAKE_BITSET)
+        || (realtime && command != WAIT_BITSET)
+    {
         super::missing_syscall(98);
         return -38;
     }
+    let mask = if matches!(command, WAIT_BITSET | WAKE_BITSET) {
+        val3 as u32
+    } else {
+        u32::MAX
+    };
     let private = op & PRIVATE != 0;
     let nr_wake = val as i32;
     let nr_requeue = arg4 as i32;
     if command == REQUEUE && (nr_wake < 0 || nr_requeue < 0) {
         return -22;
     }
+    let deadline = if matches!(command, WAIT | WAIT_BITSET) && arg4 != 0 {
+        let timeout = match (command, realtime) {
+            (WAIT, _) => Timeout::Relative,
+            (_, true) => Timeout::AbsoluteRealtime,
+            _ => Timeout::AbsoluteMonotonic,
+        };
+        match timeout.deadline(arg4) {
+            Ok(end) => end,
+            Err(errno) => return errno,
+        }
+    } else {
+        usize::MAX
+    };
+    if mask == 0 {
+        return -22;
+    }
     let (key, value_ptr) = match word(addr, private) {
         Ok(pair) => pair,
         Err(e) => return e,
     };
-    if command == WAKE {
-        return manager::wake_futex(&key, val as u32 as usize) as isize;
+    if matches!(command, WAKE | WAKE_BITSET) {
+        return manager::wake_futex(&key, val as u32 as usize, mask) as isize;
     }
     if command == REQUEUE {
         let (destination, _) = match word(addr2, private) {
@@ -55,33 +82,17 @@ pub(crate) fn syscall([addr, op, val, arg4, addr2, _]: [usize; 6]) -> isize {
     if unsafe { value_ptr.read_volatile() } != val as u32 {
         return -11; // EAGAIN
     }
-    let timeout = arg4;
-    let deadline = if timeout == 0 {
-        usize::MAX
-    } else {
-        match crate::linux_sleep::deadline(
-            timeout,
-            timer::get_time() as u64,
-            timer::frequency() as u64,
-            crate::disk::load_user_bytes,
-        ) {
-            Ok(end) if end > timer::get_time() as u64 => end as usize,
-            Ok(_) => return -110,
-            Err(e) => return e,
-        }
-    };
-    let interrupted = if timeout == 0 {
-        signals::ERESTARTSYS
-    } else {
-        -4
-    }; // EINTR
+    if timer::get_time() >= deadline {
+        return -110;
+    }
+    let interrupted = if arg4 == 0 { signals::ERESTARTSYS } else { -4 }; // EINTR
     if signals::current_has_deliverable() {
         return interrupted;
     }
     let task = take_current_task().expect("park futex waiter");
     let mut inner = task.inner_exclusive_access();
     inner.futex_woken = false;
-    inner.task_status = TaskStatus::WaitingForFutex(key);
+    inner.task_status = TaskStatus::WaitingForFutex { key, mask };
     let context: *mut TaskContext = &mut inner.task_cx;
     drop(inner);
     manager::sleep_task(deadline, task);

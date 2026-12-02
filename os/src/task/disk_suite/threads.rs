@@ -21,7 +21,7 @@ fn clear_tid(task: &TaskControlBlock) {
             let key = inner.memory_set.futex_key(address, false);
             drop(inner);
             if let Ok(key) = key {
-                manager::wake_futex(&key, 1);
+                manager::wake_futex(&key, 1, u32::MAX);
             }
         }
     }

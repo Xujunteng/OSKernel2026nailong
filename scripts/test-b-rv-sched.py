@@ -13,6 +13,7 @@ def main():
     out = parser.parse_args().output.resolve()
     probes = (
         ("b_rv_sched", b"RV affinity, FIFO priority, fork reset and dispatch order verified"),
+        ("b_rv_futex_bitset", b"RV futex bitset wake, requeue and absolute deadlines verified"),
         ("b_rv_clock_probe", b"RV clock sources, absolute deadlines and interrupted sleeps verified"),
         ("b_rv_mlock_probe", b"RV resident pages and fork isolation verified"),
     )
