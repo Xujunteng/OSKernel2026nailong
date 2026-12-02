@@ -11,12 +11,12 @@ mod fat;
 pub(crate) mod memory;
 #[path = "vfs/mount.rs"]
 mod mount;
-#[path = "vfs/musl.rs"]
-mod musl;
 #[path = "vfs/pipe.rs"]
 mod pipe;
 #[path = "vfs/procfs.rs"]
 mod procfs;
+#[path = "vfs/runtime.rs"]
+mod runtime;
 use pipe::{IoError, IoResult, PIPE_BUF, Pipes};
 #[path = "vfs/ram.rs"]
 mod ram;
@@ -161,7 +161,7 @@ pub(crate) struct FileState {
     ram: Ram,
     vm_memory: Option<fn() -> memory::MemoryPages>,
     rtc: Option<rtc::Rtc>,
-    runtime: Option<musl::RuntimeFile>,
+    runtime: Option<runtime::RuntimeFile>,
     mount: RefCell<fat::Mount>,
     pipes: Pipes,
     proc: procfs::Processes,
@@ -202,7 +202,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < musl::INODE
+        fs.inode_limit() < runtime::INODE
     }
 
     /// Give RV Linux programs the POSIX shared-memory directory expected by
@@ -248,6 +248,7 @@ impl FileState {
         };
         self.start_case(fs, cwd, workspace)?;
         self.install_split_musl(fs, 243, lp64d)?;
+        self.install_split_rv_glibc(fs)?;
         let (dev, need_shm) = match plan {
             DevDir::Create => (
                 self.ram
@@ -622,7 +623,7 @@ impl FileState {
         if writable {
             return Err(EROFS);
         }
-        let runtime = self.runtime.filter(|_| inode == musl::INODE);
+        let runtime = self.runtime.filter(|_| inode == runtime::INODE);
         self.ram.map_disk(inode, offset as u64, |data| {
             let size = match runtime {
                 Some(file) => file.read(offset as u64, data),
@@ -891,7 +892,7 @@ impl FileState {
     fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
         if fat::contains(inode) {
             self.mount.borrow().metadata(inode)
-        } else if inode == musl::INODE {
+        } else if inode == runtime::INODE {
             Ok(self.runtime.ok_or(ENOENT)?.metadata())
         } else if inode == rtc::DEV || rtc::device_number(inode).is_some() {
             Ok(rtc::metadata(inode))
@@ -997,7 +998,7 @@ impl FileState {
         entries[rtc::DEVICE_SLOTS] = self
             .runtime
             .filter(|file| file.parent == parent)
-            .map(|_| (musl::INODE, 8, musl::LP64D_NAME));
+            .map(|_| (runtime::INODE, 8, runtime::LP64D_NAME));
         entries
     }
 
@@ -1665,7 +1666,7 @@ impl FileState {
             self.mount
                 .borrow()
                 .read(fs.storage(), inode, offset, output)
-        } else if inode == musl::INODE {
+        } else if inode == runtime::INODE {
             Ok(self.runtime.ok_or(ENOENT)?.read(offset, output))
         } else if inode == procfs::MOUNTS {
             self.read_mounts(fs, offset, output)

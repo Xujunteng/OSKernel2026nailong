@@ -912,6 +912,129 @@ fn rv_split_musl_install_follows_the_file_abi_and_preserves_existing_lib() {
 }
 
 #[test]
+fn rv_split_glibc_paths_preserve_each_runtime_and_native_entries() {
+    const LOADER: &[u8] = b"ld-linux-riscv64-lp64d.so.1";
+    const LOAD_PATH: &str = "/lib/ld-linux-riscv64-lp64d.so.1";
+
+    fn directory(data: &mut [u8], block: usize, entries: &[(u32, u8, &[u8])]) {
+        let mut rest = &mut data[block * 4096..(block + 1) * 4096];
+        rest.fill(0);
+        for (i, &(ino, kind, name)) in entries.iter().enumerate() {
+            let size = if i + 1 == entries.len() {
+                rest.len()
+            } else {
+                (8 + name.len()).next_multiple_of(4)
+            };
+            put32(rest, 0, ino);
+            put16(rest, 4, size as u16);
+            rest[6] = name.len() as u8;
+            rest[7] = kind;
+            rest[8..8 + name.len()].copy_from_slice(name);
+            rest = &mut rest[size..];
+        }
+    }
+
+    let mut base = sample().0;
+    put32(&mut base, 1024, 16);
+    put32(&mut base, 1024 + 0x28, 16);
+    for (ino, block) in [(5, 8), (6, 9), (7, 10), (8, 11), (10, 12)] {
+        let start = 8192 + (ino - 1) * 256;
+        base.copy_within(8192 + 256..8192 + 512, start);
+        put32(&mut base, start + 0x3c, block);
+    }
+    for (ino, block, float_flags) in [(3, 4, 0), (4, 6, 4)] {
+        let start = 8192 + (ino - 1) * 256;
+        base.copy_within(8192 + 2 * 256..8192 + 3 * 256, start);
+        put16(&mut base, start, 0o100755);
+        put32(&mut base, start + 4, 64);
+        put32(&mut base, start + 0x3c, block);
+        let header = &mut base[block as usize * 4096..][..64];
+        header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        put16(header, 16, 3);
+        put16(header, 18, 243);
+        header[48] = float_flags;
+    }
+    let link = &mut base[8192 + 8 * 256..][..256];
+    put16(link, 0, 0o120777);
+    put32(link, 4, 6);
+    link[0x28..0x2e].copy_from_slice(b"absent");
+
+    directory(&mut base, 3, &[(5, 2, b"musl"), (7, 2, b"glibc")]);
+    directory(&mut base, 8, &[(6, 2, b"lib")]);
+    directory(&mut base, 9, &[(3, 1, b"libc.so"), (3, 1, b"same.so")]);
+    directory(&mut base, 10, &[(8, 2, b"lib")]);
+    directory(&mut base, 11, &[(4, 1, LOADER), (4, 1, b"same.so")]);
+    directory(&mut base, 12, &[(9, 7, b"existing")]);
+
+    let check = |mut image: Image, expected: &[(&str, Result<u8, isize>)]| {
+        let original = image.0.clone();
+        let mut fs = Ext4::open(&mut image).unwrap();
+        let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        files
+            .start_rv_case(&mut fs, 2, None, || None, None)
+            .unwrap();
+        for &(path, flags) in expected {
+            let mut header = [0u8; 64];
+            let actual = files
+                .read_exec(&mut fs, path, &mut header)
+                .map(|_| header[48]);
+            assert_eq!(actual, flags, "{path}");
+        }
+        assert_eq!(image.0, original);
+    };
+    check(
+        Image(base.clone()),
+        &[
+            (LOAD_PATH, Ok(4)),
+            ("/lib/ld-musl-riscv64-sf.so.1", Ok(0)),
+            ("/lib/same.so", Ok(0)),
+            ("/lib/riscv64-linux-gnu/same.so", Ok(4)),
+        ],
+    );
+
+    let mut only_glibc = base.clone();
+    directory(&mut only_glibc, 3, &[(7, 2, b"glibc")]);
+    check(
+        Image(only_glibc),
+        &[(LOAD_PATH, Ok(4)), ("/lib/same.so", Ok(4))],
+    );
+
+    for (ino, kind) in [(10, 2), (9, 7)] {
+        let mut native = base.clone();
+        directory(&mut native, 3, &[(ino, kind, b"lib"), (7, 2, b"glibc")]);
+        check(
+            Image(native),
+            &[(LOAD_PATH, Err(-2)), ("/lib/same.so", Err(-2))],
+        );
+    }
+    let mut occupied = base.clone();
+    directory(
+        &mut occupied,
+        9,
+        &[
+            (3, 1, b"libc.so"),
+            (9, 7, LOADER),
+            (9, 7, b"riscv64-linux-gnu"),
+        ],
+    );
+    check(
+        Image(occupied),
+        &[
+            (LOAD_PATH, Err(-2)),
+            ("/lib/riscv64-linux-gnu/same.so", Err(-2)),
+        ],
+    );
+    base[6 * 4096 + 48] = 0;
+    check(
+        Image(base),
+        &[
+            (LOAD_PATH, Err(-2)),
+            ("/lib/ld-musl-riscv64-sf.so.1", Ok(0)),
+        ],
+    );
+}
+
+#[test]
 fn rv_shm_files_use_real_fd_and_page_lifetimes_on_a_readonly_image() {
     use vfs::User;
     let mut image = sample();

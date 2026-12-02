@@ -1,4 +1,6 @@
-# RV musl 动态 libctest
+# RV 动态 libctest
+
+## musl 的装载路径
 
 历史盘的 `/musl/entry-dynamic.exe` 在 ELF 的 `PT_INTERP` 中请求 `/lib/ld-musl-riscv64-sf.so.1`。库实际安装在 `/musl/lib`。RV 磁盘内核在易失工作区提供对应的库目录和解释器链接，分别映射主程序和解释器。内核从解释器入口开始执行，`AT_BASE` 指向解释器的装载基址，`AT_ENTRY` 和 `AT_PHDR` 指向主程序。重定位、符号查找及动态 TLS 初始化均由盘内 musl 执行。
 
@@ -22,3 +24,15 @@ python3 scripts/run_disk_suite.py "$INVENTORY" --judge "$JUDGE" \
 完整串口位于 `$OUT/rv/serial.log`，原脚本的判分位于 `$OUT/result.json` 对应组合的 `script_probe.judge_result`。对照原盘每题的 START、END 和 Pass! 可区分真实运行、失败及缺题。当前历史盘静态 107 项、动态 110 项。固定公开判分器另列静态 `crypt`、`pleval` 及动态 `crypt`，需单列为原盘缺项。
 
 静态和动态的 `rlimit_open_files` 共用进程软上限接口，分配时由 C 在各 fd 入口执行上界。[进程资源限制接口](b-rlimit-nofile.md)
+
+## glibc 的解释器与共享库
+
+在 `6c289e4` 的两轮 RV 原盘冷启动中，110 个动态用例都在 exec 阶段返回 ENOENT。盘上已有 `/glibc/entry-dynamic.exe`，它的 PT_INTERP 指向 `/lib/ld-linux-riscv64-lp64d.so.1`。在同时安装 musl 和 glibc 的拆分镜像上，易失工作区现在将这个解释器链接到同名的 `/glibc/lib` 文件，并将 glibc 优先搜索的 `/lib/riscv64-linux-gnu` 链接到 `/glibc/lib`。这样两套 libc 各自加载与它匹配的库，盘上已有的 `/lib` 和已有目录项优先。
+
+单题对照中，仅让旧内核找到解释器后，原版加载器打开了 `libm.so.6`。它请求 `mmap(0, 458896, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_DENYWRITE, 3, 0)` 时收到 EOPNOTSUPP。内核现按 Linux 语义接受并忽略 `MAP_DENYWRITE`，继续按私有文件映射处理其余参数。原盘脚本和用户态程序均保持原样。[Linux mmap(2)](https://man7.org/linux/man-pages/man2/mmap.2.html)
+
+定向复跑可沿用上面的命令，将 libc 改为 `--libc glibc`。第一题的成功依据是 `START entry-dynamic.exe argv` 与对应 END 之间出现原程序的 `Pass!`。整盘对照另使用 `make all` 生成的比赛内核，按默认时钟、原盘独立快照和正式入口的组时限运行。
+
+两次正式入口冷启动均完成 RV glibc 的 110 个动态用例。每轮动态通过 80/110（上版 0/110），静态通过 79/107。两轮 musl 静态均为 107/107、动态均为 110/110。
+
+glibc 动态剩下 30 个失败，26 个在同盘 glibc 静态组也失败。首项 `clocale_mbfuncs` 从字节 0x80 起出现字符转换断言；在 Linux 上用 QEMU user 运行原盘程序和同一套 glibc 库，得到相同输出。另四项只在动态组执行，包括`sem_init`、`tls_init`、`tls_local_exec`、`tls_get_new_dtv`，日志分别指向 futex 或 pthread_create。

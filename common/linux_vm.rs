@@ -34,6 +34,8 @@ const MAP_PRIVATE: usize = 2;
 pub const MAP_FIXED: usize = 0x10;
 pub const MAP_ANONYMOUS: usize = 0x20;
 pub const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
+// Accepted and ignored by Linux; dynamic loaders use it for shared objects.
+const MAP_DENYWRITE: usize = 0x0800;
 
 /// Validate mprotect arguments and round the end up to the last affected page.
 pub fn protect_range(addr: usize, length: usize, prot: usize) -> Result<Range<usize>, isize> {
@@ -167,7 +169,7 @@ impl VmLayout {
             MAP_PRIVATE => false,
             _ => return EINVAL,
         };
-        if flags & !(3 | MAP_ANONYMOUS | MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
+        if flags & !(3 | MAP_ANONYMOUS | MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_DENYWRITE) != 0 {
             return EOPNOTSUPP;
         }
         let count = length.div_ceil(PAGE);
@@ -405,20 +407,18 @@ mod tests {
             -9
         );
         assert_eq!(vm.page_prot(addr), Some(3));
+        let flags = MAP_PRIVATE | MAP_FIXED | MAP_DENYWRITE;
         assert_eq!(
-            vm.mmap(
-                [addr, PAGE, 3, MAP_PRIVATE | MAP_FIXED, 7, PAGE],
-                |_, _, file| {
-                    assert_eq!(
-                        file,
-                        Some(FileMapping {
-                            fd: 7,
-                            offset: PAGE
-                        })
-                    );
-                    Ok(())
-                }
-            ),
+            vm.mmap([addr, PAGE, 3, flags, 7, PAGE], |_, _, file| {
+                assert_eq!(
+                    file,
+                    Some(FileMapping {
+                        fd: 7,
+                        offset: PAGE
+                    })
+                );
+                Ok(())
+            }),
             addr as isize
         );
         assert!(!vm.page_shared(addr));
