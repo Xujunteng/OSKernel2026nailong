@@ -28,7 +28,7 @@ static FILES: UPSafeCell<FileState> = unsafe {
 
 pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<(), ext4::Error> {
     let mut disk = DISK.exclusive_access();
-    let mut fs = ext4::Ext4::open_quiet(disk.as_mut().ok_or(ext4::Error::Io)?)?;
+    let mut fs = disk.as_mut().ok_or(ext4::Error::Io)?.remount()?;
     if !FileState::supports(&fs) {
         return Err(ext4::Error::UnsupportedLayout);
     }
@@ -74,7 +74,11 @@ fn with_files<T>(
     op: impl FnOnce(&mut FileState, &mut ext4::Ext4<'_, BlockDevice>) -> Result<T, isize>,
 ) -> Result<T, isize> {
     let mut disk = DISK.exclusive_access();
-    let mut fs = ext4::Ext4::open_quiet(disk.as_mut().ok_or(-5isize)?).map_err(|_| -5isize)?;
+    let mut fs = disk
+        .as_mut()
+        .ok_or(-5isize)?
+        .filesystem()
+        .map_err(|_| -5isize)?;
     with_process_files(|files| op(files, &mut fs))
 }
 

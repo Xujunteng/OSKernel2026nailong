@@ -69,6 +69,49 @@ fn sample() -> Image {
 }
 
 #[test]
+fn mounted_volume_revalidates_after_raw_access() {
+    struct CountedImage {
+        image: Image,
+        superblock_reads: usize,
+    }
+
+    impl ReadAt for CountedImage {
+        fn size_bytes(&self) -> u64 {
+            self.image.size_bytes()
+        }
+
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+            if offset == 1024 && out.len() == 1024 {
+                self.superblock_reads += 1;
+            }
+            self.image.read_at(offset, out)
+        }
+    }
+
+    let mut volume = ext4::MountedVolume::new(CountedImage {
+        image: sample(),
+        superblock_reads: 0,
+    });
+    let mut first = [0; 5000];
+    let mut second = [0; 5000];
+    assert_eq!(
+        volume.remount().unwrap().read_file("/file", &mut first),
+        Ok((3, 5000))
+    );
+    assert_eq!(
+        volume.filesystem().unwrap().read_file("/file", &mut second),
+        Ok((3, 5000))
+    );
+    assert_eq!(first, second);
+
+    let reader = volume.reader_mut();
+    assert_eq!(reader.superblock_reads, 1);
+    put32(&mut reader.image.0, 1024 + 0x64, 0x400);
+    assert!(matches!(volume.filesystem(), Err(Error::Checksum)));
+    assert!(matches!(volume.filesystem(), Err(Error::Checksum)));
+}
+
+#[test]
 fn reads_multiple_blocks_and_stops_at_eof() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
