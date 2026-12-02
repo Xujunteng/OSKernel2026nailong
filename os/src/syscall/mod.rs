@@ -57,6 +57,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         return result;
     }
     match id {
+        102 | 103 => crate::task::disk_suite::itimer::syscall(id, args),
         101 => crate::task::disk_suite::clock::sleep(1, 0, args[0], args[1]),
         113 | 114 => crate::task::disk_suite::clock::read(args[0] as i32, id == 114, args[1]),
         115 => crate::task::disk_suite::clock::sleep(args[0] as i32, args[1], args[2], args[3]),
@@ -81,7 +82,8 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         136 => signals::sigpending(args[0], args[1]),
         137 => child_signal::sigtimedwait(args),
         139 => signals::sigreturn(),
-        153 => crate::task::disk_suite::times(args[0]),
+        153 => crate::task::disk_suite::usage::times(args[0]),
+        165 => crate::task::disk_suite::usage::getrusage(args[0] as i32, args[1]),
         160 => {
             let uts = linux_process_abi::utsname(b"riscv64");
             match crate::mm::copy_to_user(

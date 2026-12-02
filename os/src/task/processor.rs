@@ -62,6 +62,8 @@ pub(super) fn idle_until(deadline: usize) {
 
 /// Switch once, returning on the idle stack when the task suspends or exits.
 pub(super) fn run_next() -> bool {
+    #[cfg(feature = "disk-suite")]
+    super::disk_suite::itimer::expire();
     let mut processor = PROCESSOR.exclusive_access();
     let Some(task) = fetch_task() else {
         return false;

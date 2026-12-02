@@ -49,9 +49,9 @@ class DiskSuiteTests(unittest.TestCase):
         self.assertIn("workspace: None", source)
         case["shared_workspace"] = True
         case["cwd"] = "/"
-        case["rv_user_timeout_ms"] = 1234
+        case["rv_user_timeout_ms"] = 900_000
         self.assertIn('workspace: Some("basic-musl")', manifest([("basic-musl", case)]))
-        self.assertIn("user_timeout_ms: 1234", manifest([("basic-musl", case)]))
+        self.assertIn("user_timeout_ms: 900000", manifest([("basic-musl", case)]))
         case["rv_user_timeout_ms"] = 0
         with self.assertRaisesRegex(ValueError, "invalid RV user timeout"):
             manifest([("basic-musl", case)])

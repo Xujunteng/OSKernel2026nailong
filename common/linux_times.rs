@@ -9,8 +9,8 @@ pub struct CpuTimes {
     pub user: u64,
     /// Time spent in the kernel on behalf of this task.
     pub system: u64,
-    children_user: u64,
-    children_system: u64,
+    pub children_user: u64,
+    pub children_system: u64,
 }
 
 impl CpuTimes {

@@ -16,6 +16,7 @@ use super::SIGNAL_RETURN_ADDR;
 
 pub(super) struct GuestVm {
     layout: VmLayout,
+    stack: Range<usize>,
     pages: UserPages,
     // Each shmat counts once even when only part of its mapping survives munmap.
     attachments: Vec<Option<ShmMapping>>,
@@ -266,21 +267,57 @@ impl UserPages {
 }
 
 impl GuestVm {
-    pub(super) fn above_stack(top: usize) -> Result<Self, &'static str> {
+    /// Distinguish a protection violation from an access beyond a mapped file's EOF.
+    pub(super) fn page_fault_signal(&self, addr: usize, access: u8) -> Option<(usize, i32)> {
+        let prot = self.layout.page_prot(addr)?;
+        let page = addr & !(PAGE - 1);
+        if prot & access != 0
+            && self
+                .pages
+                .0
+                .iter()
+                .any(|p| p.addr == page && matches!(p.backing, Backing::PastEof))
+        {
+            Some((7, 2)) // SIGBUS, BUS_ADRERR
+        } else {
+            Some((11, 2)) // SIGSEGV, SEGV_ACCERR
+        }
+    }
+
+    pub(super) fn with_stack(
+        stack: Range<usize>,
+        table: &mut PageTable,
+    ) -> Result<Self, &'static str> {
         // All ELF segments lie below the already rounded stack top. Keep one
         // more guard page before starting the dynamic arena.
-        let base = top
+        let base = stack
+            .end
             .checked_add(PAGE)
             .ok_or("Linux stack exceeds Sv39 user space")?
             .max(0x40_0000);
         if base > SIGNAL_RETURN_ADDR - ARENA_PAGES * PAGE {
             return Err("Linux VM arena exceeds Sv39 user space");
         }
+        for address in stack.clone().step_by(PAGE) {
+            let vpn = VirtAddr::from(address).floor();
+            table
+                .prepare_leaf(vpn)
+                .ok_or("no page table for user stack")?;
+            table.map_private_zero(vpn, 3);
+        }
         Ok(Self {
+            stack,
             layout: VmLayout::new(base),
             pages: UserPages::default(),
             attachments: Vec::new(),
         })
+    }
+
+    fn private_addresses(&self) -> impl Iterator<Item = usize> + '_ {
+        self.stack
+            .clone()
+            .step_by(PAGE)
+            .chain(self.layout.private_anon_addresses())
     }
 
     pub(super) fn private_pages(&self) -> usize {
@@ -306,7 +343,7 @@ impl GuestVm {
         pages
             .try_reserve_exact(self.pages.0.len())
             .map_err(|_| ENOMEM)?;
-        for addr in layout.private_anon_addresses() {
+        for addr in self.private_addresses() {
             child
                 .prepare_leaf(VirtAddr::from(addr).floor())
                 .ok_or(ENOMEM)?;
@@ -343,7 +380,7 @@ impl GuestVm {
             page.map(child);
             pages.push(page);
         }
-        for addr in layout.private_anon_addresses() {
+        for addr in self.private_addresses() {
             parent_table.fork_private(VirtAddr::from(addr).floor(), child);
         }
         attachments.extend(self.attachments.iter().map(|mapping| {
@@ -353,6 +390,7 @@ impl GuestVm {
             })
         }));
         Ok(Self {
+            stack: self.stack.clone(),
             layout,
             pages: UserPages(pages),
             attachments,
@@ -360,7 +398,7 @@ impl GuestVm {
     }
 
     pub(super) fn release(&self, table: &mut PageTable) {
-        for addr in self.layout.private_anon_addresses() {
+        for addr in self.private_addresses() {
             table.unmap_private(VirtAddr::from(addr).floor());
         }
         for page in &self.pages.0 {

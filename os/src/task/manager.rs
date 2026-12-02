@@ -111,15 +111,23 @@ pub fn fetch_task() -> Option<Arc<TaskControlBlock>> {
 }
 
 pub(crate) fn wake_sleepers() {
+    #[cfg(feature = "disk-suite")]
+    super::disk_suite::itimer::expire();
     TASK_MANAGER.exclusive_access().wake_due(timer::get_time());
 }
 
 pub(super) fn next_deadline() -> Option<usize> {
-    TASK_MANAGER
+    let sleep = TASK_MANAGER
         .exclusive_access()
         .sleeping
         .front()
-        .map(|(deadline, _)| *deadline)
+        .map(|(deadline, _)| *deadline);
+    #[cfg(feature = "disk-suite")]
+    let sleep = sleep
+        .into_iter()
+        .chain(super::disk_suite::itimer::next())
+        .min();
+    sleep
 }
 
 /// Discard the previous process family before the suite reuses its PIDs.

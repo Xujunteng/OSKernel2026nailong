@@ -30,6 +30,9 @@ pub(crate) mod rv_socket;
 
 #[cfg(target_arch = "loongarch64")]
 pub(crate) use rtc::EntropySource;
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[path = "vfs/select.rs"]
+pub(crate) mod select;
 #[path = "vfs/statfs.rs"]
 mod statfs;
 #[path = "vfs/times.rs"]
@@ -843,17 +846,6 @@ impl FileState {
             }
         };
         Ok((ready, always, false))
-    }
-
-    #[cfg(target_arch = "loongarch64")]
-    pub(crate) fn select_events(&self, fd: usize) -> Result<[bool; 3]> {
-        let (ready, always, _) = self.fd_events(fd)?;
-        let events = ready | always;
-        Ok([
-            events & (POLLIN | POLLRDNORM | POLLHUP | POLLERR) != 0,
-            events & (POLLOUT | POLLWRNORM | POLLERR) != 0,
-            false, // No current file type signals exceptional/OOB data.
-        ])
     }
 
     fn fcntl<U: User>(&mut self, fd: usize, command: usize, arg: usize) -> Result<usize> {

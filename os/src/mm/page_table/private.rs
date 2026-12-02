@@ -60,12 +60,14 @@ impl PageTable {
         pte.private_flags(prot);
     }
 
-    pub(in crate::mm) fn protect_private(&mut self, vpn: VirtPageNum, prot: u8) {
+    pub(in crate::mm) fn protect_private(&mut self, vpn: VirtPageNum, prot: u8) -> bool {
         if let Some(pte) = self.find_pte(vpn)
             && pte.bits & PRIVATE != 0
         {
             pte.private_flags(prot);
+            return true;
         }
+        false
     }
 
     pub(in crate::mm) fn unmap_private(&mut self, vpn: VirtPageNum) {
