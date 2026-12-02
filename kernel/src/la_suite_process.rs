@@ -51,6 +51,7 @@ enum State {
     },
     Futex {
         key: threads::FutexKey,
+        mask: u32,
         deadline: u64,
     },
     Exited(i32), // A leader that called SYS_exit while workers are still alive.

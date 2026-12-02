@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Exercise Linux futex mask selection, requeue, and absolute timeouts on RV64.
+//! Exercise Linux futex mask selection, requeue, and relative and absolute timeouts on RV64 and LoongArch64.
 #![no_std]
 #![no_main]
 
@@ -17,10 +17,14 @@ const SECOND: u64 = 1_000_000_000;
 
 fn sys(id: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
     let result;
-    // SAFETY: the kernel validates userspace addresses passed through the RV64 ABI.
+    // SAFETY: the kernel validates userspace addresses passed through the target syscall ABI.
     unsafe {
+        #[cfg(target_arch = "riscv64")]
         asm!("ecall", in("a7") id, inlateout("a0") a => result, in("a1") b,
              in("a2") c, in("a3") d, in("a4") e, in("a5") f, options(nostack));
+        #[cfg(target_arch = "loongarch64")]
+        asm!("syscall 0", in("$a7") id, inlateout("$a0") a => result, in("$a1") b,
+             in("$a2") c, in("$a3") d, in("$a4") e, in("$a5") f, options(nostack));
     }
     result
 }
@@ -88,6 +92,27 @@ fn join(pid: isize) {
     );
 }
 
+/// Legacy futex(2) tests the signed wake count after waking a matching
+/// waiter. REQUEUE uses its own wake count, where zero has its usual meaning.
+#[cfg(target_arch = "loongarch64")]
+fn legacy_wake_counts(queue: usize) {
+    for op in [WAKE, WAKE_BITSET] {
+        for count in [0, usize::MAX] {
+            let a = park(queue + 4, queue, WAIT_BITSET, 1);
+            let b = park(queue + 8, queue, WAIT_BITSET, 1);
+            check(sys(FUTEX, [queue, REQUEUE, 0, 0, queue + 12, 0]) == 0, 23);
+            if op == WAKE_BITSET {
+                check(sys(FUTEX, [queue, op, count, 0, 0, 2]) == 0, 24);
+            }
+            check(sys(FUTEX, [queue, op, count, 0, 0, 1]) == 1, 25);
+            check(sys(FUTEX, [queue, WAKE, 2, 0, 0, 0]) == 1, 26);
+            join(a);
+            join(b);
+            check(sys(FUTEX, [queue, op, count, 0, 0, 1]) == 0, 27);
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let page = sys(222, [0, 4096, 3, 0x21, usize::MAX, 0]); // shared, anonymous
@@ -148,7 +173,22 @@ extern "C" fn _start() -> ! {
         );
         check(now(clock) >= deadline, 17);
     }
-    let msg = b"RV futex bitset wake, requeue and absolute deadlines verified\n";
+    #[cfg(target_arch = "loongarch64")]
+    legacy_wake_counts(queue);
+
+    let start = now(1);
+    let duration = 20_000_000;
+    let relative = timespec(duration);
+    check(
+        sys(
+            FUTEX,
+            [queue, WAIT | PRIVATE, 0, relative.as_ptr() as usize, 0, 0],
+        ) == -110,
+        21,
+    );
+    check(now(1) >= start + duration, 22);
+
+    let msg = b"futex masks, requeue, relative and absolute deadlines verified\n";
     check(
         sys(64, [1, msg.as_ptr() as usize, msg.len(), 0, 0, 0]) == msg.len() as isize,
         18,

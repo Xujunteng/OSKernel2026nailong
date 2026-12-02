@@ -38,4 +38,27 @@ python3 scripts/run_disk_suite.py "$INVENTORY" --judge "$JUDGE" \
 | musl 动态 | 110/110 | 110/110 | 110/110 |
 | musl 静态 | 107/107 | 107/107 | 107/107 |
 
-两轮动态测试中第一个剩余失败均为 `clocale_mbfuncs` 第 28 行。使用同一程序和 glibc 在普通 Linux 上通过 QEMU 用户态模拟复核，也在该行失败。另两项 `pthread_cond`、`pthread_condattr_setclock` 的静态和动态版本在普通 Linux 都能通过。在 LA 内核上，这四个用例请求带掩码的 futex 等待并收到 ENOSYS。
+两轮动态测试中第一个剩余失败均为 `clocale_mbfuncs` 第 28 行。使用同一程序和 glibc 在普通 Linux 上通过 QEMU 用户态模拟复核，也在该行失败。另两项 `pthread_cond`、`pthread_condattr_setclock` 的静态和动态版本在普通 Linux 都能通过。在完成装载修复的候选中，这四个用例请求带掩码的 futex 等待并收到 ENOSYS。
+
+## glibc 条件变量的 futex 等待
+
+在 `19181bc` 的原盘上，静态和动态的 `pthread_cond`、`pthread_condattr_setclock` 都在 futex 系统调用 98 上使用操作码 393（`FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME`），掩码为 `0xffffffff`。前者传空超时指针，后者传绝对时限。内核返回 ENOSYS 后 glibc 中止。相同原程序在普通 Linux 上均退出 0。
+
+LA 等待队列现在保存每个等待者的 32 位掩码。`FUTEX_WAKE_BITSET` 只唤醒掩码相交的等待者，普通等待和唤醒使用全位掩码，重排保留原掩码和时限。普通 `FUTEX_WAIT` 的超时为相对时长。`FUTEX_WAIT_BITSET` 的时限为绝对时间，默认采用单调时钟，指定实时时钟时按 LA RTC 的当前值计算剩余时长。原版四个用例修复后都输出 `Pass!`。[Linux futex 系统调用](https://github.com/torvalds/linux/blob/v6.12/kernel/futex/syscalls.c)
+
+在传统 futex 系统调用中，普通和带掩码唤醒都在唤醒第一个匹配者后检查有符号数量。因此数量为 0 或负数时，有匹配等待者就唤醒一个，无匹配则返回 0。重排仍按各自指定的唤醒数与移动数执行。[Linux futex 等待和唤醒实现](https://github.com/torvalds/linux/blob/v6.12/kernel/futex/waitwake.c)
+
+专项探针通过共享映射和 fork 验证掩码相交、普通与带掩码唤醒互通、重排、空掩码、非法时间和超时。两种绝对时钟与普通相对等待均实际阻塞到未来时限。用以下命令在新的输出目录复跑。
+
+```sh
+python3 scripts/test-b-futex.py --arch la --output "$PROBE_OUT"
+```
+
+| LA 历史盘 libctest | 基线 `19181bc` | 冷启动一 | 冷启动二 |
+| --- | ---: | ---: | ---: |
+| glibc 静态 | 84/107 | 88/107 | 88/107 |
+| glibc 动态 | 85/110 | 90/110 | 90/110 |
+| musl 静态 | 107/107 | 107/107 | 107/107 |
+| musl 动态 | 110/110 | 110/110 | 110/110 |
+
+除上述四项外，`pthread_cond_smasher` 的静态和动态版本、静态 `pthread_cancel_sem_wait`、动态 `sem_init` 和动态 `tls_get_new_dtv` 也通过。两轮均完成盘上全部 107 个静态、110 个动态 glibc 原题。静态 `pthread_cancel` 仍触发单题时限，原版驱动回收子进程后继续下一题。
