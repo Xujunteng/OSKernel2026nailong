@@ -219,12 +219,19 @@ fn descriptor_waits() {
     check(sys(57, [write, 0, 0, 0, 0, 0]) == 0, 51);
 }
 
-extern "C" fn handled(_: usize) {}
+extern "C" fn handled(sig: usize, info: *const i32, _: usize) {
+    // The deferred kill() frame carries SI_USER and the sender's process ID.
+    let pid = sys(172, [0; 6]) as i32;
+    check(
+        sig == 10 && unsafe { *info == 10 && *info.add(2) == 0 && *info.add(4) == pid },
+        67,
+    );
+}
 
 fn interrupted_select() {
     // The temporary empty mask exposes a caught signal which had been blocked.
     let mask = 1u64 << 9; // SIGUSR1
-    let action = [handled as *const () as usize, 0, 0];
+    let action = [handled as *const () as usize, 4, 0]; // SA_SIGINFO
     check(
         sys(134, [10, action.as_ptr() as usize, 0, 8, 0, 0]) == 0,
         52,
@@ -260,6 +267,26 @@ fn interrupted_select() {
         56,
     );
     check(timeout != [0, 0], 57);
+
+    // Keep SIGUSR1 masked and verify the raw rt_sigtimedwait path as well.
+    let pid = sys(172, [0; 6]) as usize;
+    check(sys(131, [pid, pid, 10, 0, 0, 0]) == 0, 68);
+    let mut info = [0i32; 32];
+    check(
+        sys(
+            137,
+            [
+                &raw const mask as usize,
+                info.as_mut_ptr() as usize,
+                0,
+                8,
+                0,
+                0,
+            ],
+        ) == 10,
+        69,
+    );
+    check(info[0] == 10 && info[2] == -6 && info[4] == pid as i32, 70);
 }
 
 // A detached service outlives its launching command. At the end of the

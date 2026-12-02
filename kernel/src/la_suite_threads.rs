@@ -178,11 +178,7 @@ impl Tasks<'_> {
         if let Some(sig) = task.signals.waited(mask) {
             if info != 0 {
                 let mut bytes = [0; 128];
-                if sig == SIGCHLD {
-                    bytes[..48].copy_from_slice(&task.child_info);
-                } else {
-                    bytes[..4].copy_from_slice(&(sig as i32).to_le_bytes());
-                }
+                task.signals.info(sig).write(sig, &mut bytes);
                 UserMemory::store(info, &bytes)?;
             }
             task.signals.consume(sig);

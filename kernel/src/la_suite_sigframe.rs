@@ -47,10 +47,7 @@ impl Task {
         let addr = self.context.regs[3].checked_sub(FRAME).ok_or(-14isize)? & !15;
         let mut frame = [0; FRAME];
         let ctx = &self.context;
-        frame[..4].copy_from_slice(&(signal as i32).to_le_bytes());
-        if signal == SIGCHLD {
-            frame[..48].copy_from_slice(&self.child_info);
-        }
+        self.signals.info(signal).write(signal, &mut frame[..INFO]);
         frame[MASK..MASK + 8].copy_from_slice(&return_mask.to_le_bytes());
         frame[INFO + 24..INFO + 28].copy_from_slice(&2u32.to_le_bytes()); // disabled alternate stack
         frame[MCONTEXT..MCONTEXT + 8].copy_from_slice(&ctx.pc.to_le_bytes());

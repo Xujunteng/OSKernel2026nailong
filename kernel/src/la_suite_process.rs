@@ -4,7 +4,7 @@
 //! same thread group retain those mappings and restore their own GPR/FPU context.
 use super::*;
 use crate::la::{constant_clock, timer};
-use crate::la_signals::{Actions, Signals, validate_kill};
+use crate::la_signals::{Actions, SignalInfo, Signals, validate_kill};
 use crate::la_user_elf::{IMAGE_BYTES, ImageMapping};
 use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::vfs::User;
@@ -64,7 +64,6 @@ impl State {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Task {
     select_wait: Option<select::Wait>,
     socket_wait: Option<(crate::ipv4::SocketId, u64)>,
@@ -74,7 +73,6 @@ struct Task {
     pgid: i32,
     clear_tid: usize,
     robust: usize,
-    child_info: [u8; 48],
     context: Context,
     mapping: ImageMapping,
     limits: crate::linux_rlimit::Limits,
@@ -97,7 +95,6 @@ impl Task {
         pgid: 1,
         clear_tid: 0,
         robust: 0,
-        child_info: [0; 48],
         id: ProcessIdentity {
             pid: 0,
             parent_pid: 0,
@@ -185,9 +182,9 @@ impl<'a> Tasks<'a> {
         actions: &'a mut [Actions; LIMIT],
     ) -> Self {
         // Only the boot hart enters a case. Keep the saved GPR/FPU contexts out of the trap stack.
-        static mut SLOTS: [Task; TASKS] = [Task::EMPTY; TASKS];
+        static mut SLOTS: [Task; TASKS] = [const { Task::EMPTY }; TASKS];
         let slots = unsafe { &mut *addr_of_mut!(SLOTS) };
-        slots.fill(Task::EMPTY);
+        slots.fill_with(|| Task::EMPTY);
         slots[0] = Task {
             id,
             context,
@@ -412,12 +409,13 @@ impl<'a> Tasks<'a> {
             UserMemory::store(args[2], &(pid as i32).to_le_bytes())?;
         }
         *next_pid += 1;
-        let mut task = self.slots[self.active];
-        task.signals = task.signals.fork();
+        let mut task = Task {
+            signals: self.slots[self.active].signals.fork(),
+            ..self.slots[self.active]
+        };
         task.limits = self.slots[group].limits;
         task.sid = self.slots[group].sid;
         task.pgid = self.slots[group].pgid;
-        task.child_info = [0; 48];
         task.robust = 0;
         task.group = if thread { group } else { child };
         task.clear_tid = if args[0] & CLONE_CHILD_CLEARTID != 0 {
@@ -552,6 +550,7 @@ impl<'a> Tasks<'a> {
             return if signal == 0 { Ok(()) } else { Err(-1) };
         }
         let sender = self.slots[self.active].group;
+        let info = SignalInfo::process(self.slots[sender].id.pid);
         let mut found = false;
         for group in 0..LIMIT {
             let leader = &self.slots[group];
@@ -590,7 +589,7 @@ impl<'a> Tasks<'a> {
                 }
             }
             if let Some(slot) = target.or(fallback) {
-                self.slots[slot].signals.send(signal)?;
+                self.slots[slot].signals.send(signal, info)?;
             }
         }
         if found { Ok(()) } else { Err(-3) } // ESRCH
@@ -631,21 +630,10 @@ impl<'a> Tasks<'a> {
                     task.state = State::Free;
                 }
             }
-            if task.id.pid == id.parent_pid && task.signals.child_pending() {
-                let info = &mut task.child_info;
-                info.fill(0);
-                info[..4].copy_from_slice(&(SIGCHLD as i32).to_le_bytes());
-                let signaled = wait_status & 127 != 0;
-                info[8..12].copy_from_slice(&(if signaled { 2i32 } else { 1 }).to_le_bytes());
-                info[16..20].copy_from_slice(&(id.pid as i32).to_le_bytes());
-                info[24..28].copy_from_slice(
-                    &(if signaled {
-                        wait_status & 127
-                    } else {
-                        wait_status >> 8
-                    })
-                    .to_le_bytes(),
-                );
+            if task.id.pid == id.parent_pid {
+                let _ = task
+                    .signals
+                    .send(SIGCHLD, SignalInfo::child(id.pid, wait_status));
             }
         }
         self.wake_signaled();
@@ -719,6 +707,7 @@ pub(super) fn run(
             }
             break;
         }
+        let tgid = tasks.slots[tasks.slots[active].group].id.pid;
         let task = &mut tasks.slots[active];
         let entered_at = constant_clock::ticks();
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
@@ -768,7 +757,7 @@ pub(super) fn run(
                 space,
                 fs.descriptors,
             );
-        } else if let Some(runnable) = task.try_socket(fs.descriptors, id, args, hz) {
+        } else if let Some(runnable) = task.try_socket(fs.descriptors, id, args, hz, tgid) {
             if runnable {
                 continue;
             }
@@ -831,7 +820,10 @@ pub(super) fn run(
                                     if id == 130
                                         || tasks.slots[tasks.slots[i].group].id.pid == args[0] =>
                                 {
-                                    tasks.slots[i].signals.send(sig).map_or_else(|e| e, |()| 0)
+                                    tasks.slots[i]
+                                        .signals
+                                        .send(sig, SignalInfo::thread(tgid))
+                                        .map_or_else(|e| e, |()| 0)
                                 }
                                 _ => -3,
                             }

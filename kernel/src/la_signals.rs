@@ -2,6 +2,9 @@
 //! Linux signal dispositions shared by a thread group and per-thread pending masks.
 //! LoongArch uses asm-generic/signal.h: a 64-bit kernel sigset and no sa_restorer.
 
+extern crate alloc;
+use alloc::vec::Vec;
+
 const EINVAL: isize = -22;
 const EOPNOTSUPP: isize = -95;
 const SIGKILL: u32 = 9;
@@ -56,13 +59,56 @@ impl Actions {
     }
 }
 
-#[derive(Clone, Copy)]
+/// Linux siginfo fields shared by user sends and child notifications. The
+/// suite runs as uid 0, so the zero-initialized wire image already has si_uid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SignalInfo {
+    code: i32,
+    pid: i32,
+    status: i32,
+}
+
+impl SignalInfo {
+    pub(crate) const fn process(pid: usize) -> Self {
+        Self {
+            code: 0,
+            pid: pid as i32,
+            status: 0,
+        } // SI_USER
+    }
+
+    pub(crate) fn thread(pid: usize) -> Self {
+        Self {
+            code: -6,
+            ..Self::process(pid)
+        } // SI_TKILL
+    }
+
+    pub(crate) fn child(pid: usize, wait_status: i32) -> Self {
+        let sig = wait_status & 127;
+        Self {
+            code: if sig == 0 { 1 } else { 2 }, // CLD_EXITED / CLD_KILLED
+            pid: pid as i32,
+            status: if sig == 0 { wait_status >> 8 } else { sig },
+        }
+    }
+
+    pub(crate) fn write(self, signal: usize, wire: &mut [u8]) {
+        wire[..4].copy_from_slice(&(signal as i32).to_le_bytes());
+        wire[8..12].copy_from_slice(&self.code.to_le_bytes());
+        wire[16..20].copy_from_slice(&self.pid.to_le_bytes());
+        wire[24..28].copy_from_slice(&self.status.to_le_bytes());
+    }
+}
+
 pub(crate) struct Signals {
     pub(crate) blocked: u64,
     pending: u64,
     ignored: u64,
     caught: u64,
+    standard_info: [SignalInfo; 31],
     realtime: [u8; 33],
+    queued_info: Vec<(u8, SignalInfo)>,
 }
 
 impl Signals {
@@ -71,7 +117,9 @@ impl Signals {
         pending: 0,
         ignored: 0,
         caught: 0,
+        standard_info: [SignalInfo::process(0); 31],
         realtime: [0; 33],
+        queued_info: Vec::new(),
     };
 
     pub(crate) fn apply(&mut self, actions: &Actions, number: usize) {
@@ -83,6 +131,7 @@ impl Signals {
             self.pending &= !signal;
             if number >= 32 {
                 self.realtime[number - 32] = 0;
+                self.queued_info.retain(|&(n, _)| usize::from(n) != number);
             }
         }
     }
@@ -103,10 +152,28 @@ impl Signals {
         (available != 0).then(|| available.trailing_zeros() as usize + 1)
     }
 
+    pub(crate) fn info(&self, signal: usize) -> SignalInfo {
+        if signal < 32 {
+            self.standard_info[signal - 1]
+        } else {
+            self.queued_info
+                .iter()
+                .find(|&&(n, _)| usize::from(n) == signal)
+                .unwrap()
+                .1
+        }
+    }
+
     pub(crate) fn consume(&mut self, signal: usize) {
         if signal >= 32 {
+            let i = self
+                .queued_info
+                .iter()
+                .position(|&(n, _)| usize::from(n) == signal)
+                .unwrap();
+            self.queued_info.remove(i);
             let count = &mut self.realtime[signal - 32];
-            *count = count.saturating_sub(1);
+            *count -= 1;
             if *count != 0 {
                 return;
             }
@@ -114,27 +181,16 @@ impl Signals {
         self.pending &= !bit(signal as u32);
     }
 
-    /// SIGCHLD is observable by sigtimedwait when the caller has blocked it.
-    pub(crate) fn child_pending(&mut self) -> bool {
-        let sig = bit(SIGCHLD);
-        let post = (self.blocked | self.caught) & sig != 0
-            && self.ignored & sig == 0
-            && self.pending & sig == 0;
-        if post {
-            self.pending |= sig;
-        }
-        post
-    }
-
-    pub(crate) fn fork(self) -> Self {
+    pub(crate) fn fork(&self) -> Self {
         Self {
-            pending: 0,
-            realtime: [0; 33],
-            ..self
+            blocked: self.blocked,
+            ignored: self.ignored,
+            caught: self.caught,
+            ..Self::EMPTY
         }
     }
 
-    pub(crate) fn send(&mut self, number: usize) -> Result<(), isize> {
+    pub(crate) fn send(&mut self, number: usize, info: SignalInfo) -> Result<(), isize> {
         validate_kill(number)?;
         let number = number as u32;
         if number == 0
@@ -148,7 +204,12 @@ impl Signals {
         if self.ignored & signal == 0 || self.blocked & signal != 0 {
             if number >= 32 {
                 let count = &mut self.realtime[number as usize - 32];
-                *count = count.checked_add(1).ok_or(-11isize)?;
+                let next = count.checked_add(1).ok_or(-11isize)?;
+                self.queued_info.try_reserve(1).map_err(|_| -11isize)?;
+                self.queued_info.push((number as u8, info));
+                *count = next;
+            } else if self.pending & signal == 0 {
+                self.standard_info[number as usize - 1] = info;
             }
             self.pending |= signal;
         }
@@ -199,6 +260,10 @@ impl Signals {
         self.blocked = next;
         let discard = self.ignored & !next;
         self.pending &= !discard;
+        if discard != 0 {
+            self.queued_info
+                .retain(|&(n, _)| discard & bit(u32::from(n)) == 0);
+        }
         for (index, count) in self.realtime.iter_mut().enumerate() {
             if discard & bit(32 + index as u32) != 0 {
                 *count = 0;
@@ -311,9 +376,9 @@ mod tests {
         let mut state = Signals::EMPTY;
         assert_eq!(setmask(&mut state, 2, u64::MAX), 0);
         assert_eq!(state.blocked, !UNMASKABLE);
-        assert_eq!(state.send(0), Ok(()));
-        assert_eq!(state.send(15), Ok(()));
-        assert_eq!(state.send(15), Ok(()));
+        assert_eq!(state.send(0, SignalInfo::process(6)), Ok(()));
+        assert_eq!(state.send(15, SignalInfo::process(6)), Ok(()));
+        assert_eq!(state.send(15, SignalInfo::process(6)), Ok(()));
         assert_eq!(state.pending, bit(15));
         assert_eq!(state.fatal(), None);
         let child = state.fork();
@@ -321,10 +386,10 @@ mod tests {
         assert_eq!(child.pending, 0);
         assert_eq!(setmask(&mut state, 1, bit(15)), 0);
         assert_eq!(state.fatal(), Some(15));
-        assert_eq!(state.send(SIGKILL as usize), Ok(()));
+        assert_eq!(state.send(SIGKILL as usize, SignalInfo::process(6)), Ok(()));
         assert_eq!(state.fatal(), Some(SIGKILL as i32));
-        assert_eq!(state.send(64), Ok(()));
-        assert_eq!(state.send(65), Err(EINVAL));
+        assert_eq!(state.send(64, SignalInfo::process(6)), Ok(()));
+        assert_eq!(state.send(65, SignalInfo::process(6)), Err(EINVAL));
     }
 
     #[test]
@@ -336,7 +401,7 @@ mod tests {
             install(&mut state, &mut table, 15, action(1, SA_RESTART, musl_mask)),
             0
         );
-        assert_eq!(state.send(15), Ok(()));
+        assert_eq!(state.send(15, SignalInfo::process(6)), Ok(()));
         assert_eq!(state.pending, 0);
         let mut child = state.fork();
         let mut child_table = table;
@@ -356,7 +421,7 @@ mod tests {
             install(&mut child, &mut child_table, 15, action(0, 0, 0)),
             0
         );
-        assert_eq!(child.send(15), Ok(()));
+        assert_eq!(child.send(15, SignalInfo::process(6)), Ok(()));
         assert_eq!(child.fatal(), Some(15));
         assert_eq!(state.fatal(), None);
     }
@@ -366,16 +431,16 @@ mod tests {
         let mut state = Signals::EMPTY;
         let mut table = Actions::EMPTY;
         assert_eq!(setmask(&mut state, 0, bit(15)), 0);
-        state.send(15).unwrap();
+        state.send(15, SignalInfo::process(6)).unwrap();
         assert_eq!(install(&mut state, &mut table, 15, action(1, 0, 0)), 0);
         assert_eq!(state.pending, 0);
-        state.send(15).unwrap();
+        state.send(15, SignalInfo::process(6)).unwrap();
         assert_eq!(state.pending, bit(15));
         assert_eq!(setmask(&mut state, 1, bit(15)), 0);
         assert_eq!(state.pending, 0);
         assert_eq!(state.fatal(), None);
         for n in [17, 23, 28] {
-            state.send(n).unwrap();
+            state.send(n, SignalInfo::process(6)).unwrap();
             assert_eq!(state.pending, 0);
         }
     }
@@ -395,8 +460,8 @@ mod tests {
             0
         );
         signals.restore_mask(bit(sig as u32));
-        signals.send(sig).unwrap();
-        signals.send(sig).unwrap();
+        signals.send(sig, SignalInfo::process(6)).unwrap();
+        signals.send(sig, SignalInfo::process(6)).unwrap();
         assert_eq!(signals.caught_ready(), None);
         assert_eq!(signals.waited(u64::MAX), Some(sig));
         assert_eq!(signals.fork().waited(u64::MAX), None);
@@ -408,11 +473,44 @@ mod tests {
         assert_eq!(signals.caught_ready(), None);
         actions.reset_caught();
         signals.after_exec();
-        signals.send(sig).unwrap();
+        signals.send(sig, SignalInfo::process(6)).unwrap();
         assert_eq!(signals.fatal(), Some(sig as i32));
         signals.restore_mask(bit(SIGCHLD));
-        assert!(signals.child_pending());
-        assert!(!signals.child_pending());
+        let child = SignalInfo::child(7, 3 << 8);
+        signals.send(SIGCHLD as usize, child).unwrap();
+        signals
+            .send(SIGCHLD as usize, SignalInfo::child(8, 9))
+            .unwrap();
+        assert_eq!(signals.info(SIGCHLD as usize), child);
+    }
+
+    #[test]
+    fn signal_origin_coalesces_for_standard_signals_and_queues_for_realtime() {
+        let mut signals = Signals::EMPTY;
+        let process = SignalInfo::process(7);
+        let thread = SignalInfo::thread(12);
+        signals.send(10, thread).unwrap();
+        signals.send(10, process).unwrap();
+        assert_eq!(signals.info(10), thread);
+        signals.consume(10);
+        signals.send(10, process).unwrap();
+        assert_eq!(signals.info(10), process);
+
+        for (sig, sender) in [(33, thread), (34, process), (33, process)] {
+            signals.send(sig, sender).unwrap();
+        }
+        let mut info = [0; 128];
+        signals.info(33).write(33, &mut info);
+        let field = |i: usize| i32::from_le_bytes(info[i..i + 4].try_into().unwrap());
+        assert_eq!((field(0), field(8), field(16), field(20)), (33, -6, 12, 0));
+        signals.consume(33);
+        assert_eq!(signals.info(34), process);
+        assert_eq!(signals.info(33), process);
+        let mut actions = Actions::EMPTY;
+        assert_eq!(install(&mut signals, &mut actions, 33, action(1, 0, 0)), 0);
+        assert_eq!(signals.waited(bit(33)), None);
+        assert_eq!(signals.queued_info.len(), 1);
+        assert_eq!(signals.fork().waited(u64::MAX), None);
     }
 
     #[test]
