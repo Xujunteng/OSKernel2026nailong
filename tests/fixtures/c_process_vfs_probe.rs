@@ -111,9 +111,67 @@ fn marker(marker: &[u8]) {
 }
 
 #[cfg(not(any(exec_parent, exec_child)))]
+fn large_transfer() {
+    let fd = file(c"large", 0o102, 100);
+    let scratch = sys(222, [0, 4 * PAGE, 3, 0x22, usize::MAX, 0]);
+    if scratch <= 0 {
+        finish(101);
+    }
+    let scratch = scratch as usize;
+    let size = 2 * PAGE + 509;
+    for (offset, value) in [(0, b'a'), (PAGE, b'b'), (2 * PAGE, b'c'), (size - 1, b'd')] {
+        unsafe { write_volatile((scratch + offset) as *mut u8, value) };
+    }
+    expect(sys(64, [fd, scratch, size, 0, 0, 0]), size as isize, 102);
+    expect(sys(62, [fd, 0, 2, 0, 0, 0]), size as isize, 103);
+    let mapped = map(fd, size, 104);
+    byte(mapped + 2 * PAGE, b'c', 105);
+    byte(mapped + size - 1, b'd', 106);
+    unsafe { write_volatile((mapped + 2 * PAGE) as *mut u8, b'x') };
+    expect(
+        sys(67, [fd, scratch, 3 * PAGE, 0, 0, 0]),
+        size as isize,
+        107,
+    );
+    byte(scratch, b'a', 108);
+    byte(scratch + PAGE, b'b', 109);
+    byte(scratch + 2 * PAGE, b'x', 110);
+    byte(scratch + size - 1, b'd', 111);
+    expect(sys(62, [fd, 0, 1, 0, 0, 0]), size as isize, 112);
+
+    expect(sys(226, [scratch + PAGE, PAGE, 0, 0, 0, 0]), 0, 113);
+    expect(
+        sys(67, [fd, scratch, 2 * PAGE, 0, 0, 0]),
+        PAGE as isize,
+        114,
+    );
+    expect(
+        sys(64, [fd, scratch, 2 * PAGE, 0, 0, 0]),
+        PAGE as isize,
+        115,
+    );
+    expect(sys(64, [fd, scratch + PAGE, 1, 0, 0, 0]), -14, 116);
+    expect(sys(62, [fd, 0, 1, 0, 0, 0]), (size + PAGE) as isize, 117);
+    expect(sys(62, [fd, 0, 2, 0, 0, 0]), (size + PAGE) as isize, 118);
+    let limit = 4 * 1024 * 1024;
+    expect(sys(68, [fd, scratch, 2, limit - 1, 0, 0]), 1, 119);
+    expect(sys(68, [fd, scratch, 1, limit, 0, 0]), -27, 120);
+    expect(sys(62, [fd, 0, 2, 0, 0, 0]), limit as isize, 121);
+    unmap(mapped, size, 122);
+    unmap(scratch, 4 * PAGE, 123);
+    close(fd, 124);
+    expect(
+        sys(35, [CWD, c"large".as_ptr() as usize, 0, 0, 0, 0]),
+        0,
+        125,
+    );
+}
+
+#[cfg(not(any(exec_parent, exec_child)))]
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     chdir(c"/parent", 1);
+    large_transfer();
     let fd = file(c"data", 0o102, 2);
     expect(sys(64, [fd, b"abc".as_ptr() as usize, 3, 0, 0, 0]), 3, 3);
     truncate(fd, 3 * PAGE, 4);

@@ -79,6 +79,7 @@ pub(crate) const PROC_PID_MAX: usize = 1 << 22; // Linux PID_MAX_LIMIT on 64-bit
 const UNBOUND_PID: usize = usize::MAX;
 const MAX_PATH: usize = 4096;
 const IO_BYTES: usize = 4096;
+const MAX_RW_COUNT: usize = 0x7fff_f000;
 const POLLIN: u16 = 0x001;
 const POLLOUT: u16 = 0x004;
 const POLLERR: u16 = 0x008;
@@ -1564,7 +1565,7 @@ impl FileState {
             && rtc::is_memory_device(inode)
         {
             if write {
-                let count = len.min(0x7fff_f000);
+                let count = len.min(MAX_RW_COUNT);
                 return if count == 0 || U::check(ptr, count, false) {
                     Ok(count)
                 } else {
@@ -1577,6 +1578,31 @@ impl FileState {
             let count = len.min(IO_BYTES);
             if count != 0 {
                 U::store(ptr, &[0; IO_BYTES][..count])?;
+            }
+            return Ok(count);
+        }
+        if let Object::Node(inode) = file.object
+            && !matches!(inode, rtc::URANDOM | rtc::RTC0)
+        {
+            let meta = self.metadata(fs, inode)?;
+            if meta.is_directory() {
+                return Err(EISDIR.into());
+            }
+            if len == 0 {
+                return Ok(0);
+            }
+            if write && !fat::contains(inode) && inode < FIRST_INODE {
+                return Err(EROFS.into());
+            }
+            let position = if write && file.flags & O_APPEND != 0 {
+                meta.size
+            } else {
+                position
+            };
+            let count = self.transfer_file::<U, R>(fs, inode, position, ptr, len, write)?;
+            if offset.is_none() && count != 0 {
+                self.files[slot].as_mut().expect("open description").offset =
+                    position + count as u64;
             }
             return Ok(count);
         }
@@ -1619,50 +1645,73 @@ impl FileState {
                 // Raw RTC reads wait for interrupts. Only calendar ioctls are supported.
                 return Err((if offset.is_some() { ESPIPE } else { -95 }).into());
             }
-            Object::Node(inode) => {
-                let meta = self.metadata(fs, inode)?;
-                if meta.is_directory() {
-                    return Err(EISDIR.into());
-                }
-                if write {
-                    if len == 0 {
-                        return Ok(0);
-                    }
-                    if !fat::contains(inode) && inode < FIRST_INODE {
-                        return Err(EROFS.into());
-                    }
-                    U::load(ptr, bytes)?;
-                    let position = if file.flags & O_APPEND != 0 {
-                        meta.size
-                    } else {
-                        position
-                    };
-                    let count = if fat::contains(inode) {
-                        self.mount.get_mut().write(
-                            fs.storage(),
-                            inode,
-                            position,
-                            bytes,
-                            U::realtime().map(|time| time.0),
-                        )?
-                    } else {
-                        self.ram.write(inode, position, bytes)?
-                    };
-                    if offset.is_none() {
-                        self.files[slot].as_mut().expect("open description").offset =
-                            position + count as u64;
-                    }
-                    return Ok(count);
-                }
-                let count = self.read_node(fs, inode, position, bytes)?;
-                U::store(ptr, &bytes[..count])?;
-                count
-            }
+            Object::Node(_) => unreachable!("ordinary file transfers handled above"),
         };
         if offset.is_none() {
             self.files[slot].as_mut().expect("open description").offset = position + count as u64;
         }
         Ok(count)
+    }
+
+    fn transfer_file<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        position: u64,
+        ptr: usize,
+        len: usize,
+        write: bool,
+    ) -> Result<usize> {
+        let len = len.min(MAX_RW_COUNT);
+        let mut buffer = [0; IO_BYTES];
+        let mut done = 0;
+        let mut transfer = |done: usize, count: usize| -> Result<(usize, usize)> {
+            let address = ptr.checked_add(done).ok_or(EFAULT)?;
+            let offset = position + done as u64;
+            // A copy fault or exhausted RAM pages can stop the transfer at
+            // a page boundary while preserving all bytes already moved.
+            let count = count.min(ram::BLOCK - address % ram::BLOCK);
+            let count = if write {
+                count.min(ram::BLOCK - (offset % ram::BLOCK as u64) as usize)
+            } else {
+                count
+            };
+            let bytes = &mut buffer[..count];
+            let moved = if write {
+                U::load(address, bytes)?;
+                if fat::contains(inode) {
+                    self.mount.get_mut().write(
+                        fs.storage(),
+                        inode,
+                        offset,
+                        bytes,
+                        U::realtime().map(|time| time.0),
+                    )?
+                } else {
+                    self.ram.write(inode, offset, bytes)?
+                }
+            } else {
+                let moved = self.read_node(fs, inode, offset, bytes)?;
+                if moved != 0 {
+                    U::store(address, &bytes[..moved])?;
+                }
+                moved
+            };
+            Ok((moved, count))
+        };
+        while done < len {
+            match transfer(done, (len - done).min(IO_BYTES)) {
+                Ok((moved, count)) => {
+                    done += moved;
+                    if moved < count {
+                        break;
+                    }
+                }
+                Err(_) if done != 0 => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(done)
     }
 
     pub(super) fn read_node<R: ReadAt>(
@@ -1738,6 +1787,7 @@ impl FileState {
         let mut total = 0;
         for index in 0..vectors {
             let (base, len) = read_iovec::<U>(ptr + index * 16)?;
+            let len = len.min(MAX_RW_COUNT - total);
             if len == 0 {
                 continue;
             }
@@ -1752,7 +1802,7 @@ impl FileState {
             match self.io::<U, R>(fs, fd, base, len, write, position) {
                 Ok(count) => {
                     total += count;
-                    if count < len {
+                    if count < len || total == MAX_RW_COUNT {
                         break;
                     }
                 }
