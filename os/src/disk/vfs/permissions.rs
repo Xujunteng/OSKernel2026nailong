@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Linux chmod and chown for the RAM workspace.
+use super::{EFAULT, EINVAL, EROFS, Ext4, FIRST_INODE, FileState, ReadAt, Result, User, fat};
+
+const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+const AT_EMPTY_PATH: usize = 0x1000;
+const EOPNOTSUPP: isize = -95;
+
+impl FileState {
+    pub(super) fn change_permissions<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        id: usize,
+        [fd, path, third, fourth, fifth, _]: [usize; 6],
+    ) -> Result<usize> {
+        let fd = fd as i32 as isize as usize;
+        let node = if matches!(id, 52 | 55) {
+            self.fd_metadata(fs, fd)?
+        } else {
+            let flags = match id {
+                54 => fifth as u32 as usize,
+                452 => fourth as u32 as usize,
+                _ => 0, // The original fchmodat syscall has three arguments.
+            };
+            if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+                return Err(EINVAL);
+            }
+            if path == 0 {
+                if flags & AT_EMPTY_PATH == 0 {
+                    return Err(EFAULT);
+                }
+                self.empty_path_metadata(fs, fd)?
+            } else {
+                self.metadata_at::<U, R>(fs, fd, path, flags)?
+            }
+        };
+        if node.inode < FIRST_INODE {
+            // FAT has synthetic, mount-wide ownership and permission masks.
+            if fat::contains(node.inode) && self.mount.borrow().writable() {
+                return Err(EOPNOTSUPP);
+            }
+            return Err(EROFS);
+        }
+        let now = U::realtime();
+        // Both suites currently run with root credentials (UID/GID 0).
+        if matches!(id, 54 | 55) {
+            let (uid, gid) = if id == 54 {
+                (third, fourth)
+            } else {
+                (path, third)
+            };
+            self.ram.chown(node.inode, uid as u32, gid as u32, now)?;
+        } else {
+            if node.is_symlink() {
+                return Err(EOPNOTSUPP);
+            }
+            let mode = if id == 52 { path } else { third };
+            self.ram.chmod(node.inode, mode as u16, now)?;
+        }
+        Ok(0)
+    }
+}

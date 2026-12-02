@@ -33,6 +33,56 @@ fn expect(actual: isize, wanted: isize, step: usize) {
     }
 }
 
+fn permissions(cwd: usize) {
+    let dir = c"meta-dir".as_ptr() as usize;
+    let name = c"file".as_ptr() as usize;
+    let link = c"link".as_ptr() as usize;
+    let empty = c"".as_ptr() as usize;
+    let keep = u32::MAX as usize;
+    let nofollow = 0x100;
+    let empty_path = 0x1000;
+    let mut stat = [0u32; 32];
+    let output = stat.as_mut_ptr() as usize;
+    expect(syscall(34, [cwd, dir, 0o700, 0, 0]), 0, 32);
+    let dirfd = syscall(56, [cwd, dir, 0o200000, 0, 0]);
+    let fd = syscall(56, [dirfd as usize, name, 0o102, 0o600, 0]);
+    if dirfd < 0 || fd < 0 {
+        finish(33);
+    }
+    let (dirfd, fd) = (dirfd as usize, fd as usize);
+    expect(syscall(36, [name, dirfd, link, 0, 0]), 0, 34);
+    expect(syscall(53, [dirfd, link, 0o46751, 0, 0]), 0, 35);
+    expect(syscall(80, [fd, output, 0, 0, 0]), 0, 36);
+    expect(stat[4] as isize, 0o106751, 37);
+    expect(syscall(54, [dirfd, name, 1234, keep, 0]), 0, 38);
+    expect(syscall(54, [fd, empty, keep, 5678, empty_path]), 0, 39);
+    expect(syscall(80, [fd, output, 0, 0, 0]), 0, 40);
+    if stat[4] != 0o100751 || stat[6..8] != [1234, 5678] {
+        finish(41);
+    }
+    expect(syscall(54, [dirfd, link, keep, 100, nofollow]), 0, 42);
+    expect(syscall(79, [dirfd, link, output, nofollow, 0]), 0, 43);
+    if stat[4] != 0o120777 || stat[6..8] != [0, 100] {
+        finish(44);
+    }
+    expect(syscall(452, [dirfd, link, 0o600, nofollow, 0]), -95, 45);
+    expect(syscall(452, [fd, 0, 0o640, empty_path, 0]), 0, 46);
+    expect(syscall(80, [fd, output, 0, 0, 0]), 0, 47);
+    if stat[4] != 0o100640 || stat[6..8] != [1234, 5678] {
+        finish(48);
+    }
+    expect(syscall(53, [fd, name, 0o600, 0, 0]), -20, 49);
+    expect(syscall(53, [99, name, 0o600, 0, 0]), -9, 50);
+    expect(syscall(53, [dirfd, empty, 0o600, 0, 0]), -2, 51);
+    expect(syscall(53, [dirfd, 0, 0o600, 0, 0]), -14, 52);
+    expect(syscall(54, [dirfd, name, keep, keep, 1]), -22, 53);
+    let disk_file = c"/c-vfs-probe".as_ptr() as usize;
+    expect(syscall(53, [99, disk_file, 0o600, 0, 0]), -30, 54);
+    expect(syscall(54, [99, disk_file, keep, 0, 0]), -30, 55);
+    expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 56);
+    expect(syscall(57, [dirfd, 0, 0, 0, 0]), 0, 57);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let cwd = -100isize as usize;
@@ -151,6 +201,7 @@ extern "C" fn _start() -> ! {
     }
     expect(syscall(62, [fd, 0, 1, 0, 0]), 27, 10);
     expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 11);
+    permissions(cwd);
     let marker = b"C VFS probe verified bytes and offset\n";
     expect(
         syscall(64, [1, marker.as_ptr() as usize, marker.len(), 0, 0]),

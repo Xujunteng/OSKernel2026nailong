@@ -18,6 +18,8 @@ mod pipe;
 #[path = "vfs/procfs.rs"]
 mod procfs;
 use pipe::{IoError, IoResult, PIPE_BUF, Pipes};
+#[path = "vfs/permissions.rs"]
+mod permissions;
 #[path = "vfs/ram.rs"]
 mod ram;
 #[path = "vfs/rename.rs"]
@@ -452,7 +454,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43 | 44 | 46 | 48 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
+        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43 | 44 | 46 | 48 | 49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291 | 452)
     }
 
     #[cfg(test)]
@@ -537,6 +539,7 @@ impl FileState {
             46 => self.truncate::<U, R>(fs, a, b as i64),
             48 => self.access_at::<U, R>(fs, a, b, c as u32),
             49 => self.chdir::<U, R>(fs, a),
+            52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
             56 => self.open::<U, R>(fs, a, b, c, d as u16),
             57 => self.close(a).map(|()| 0),
             59 => self.pipe::<U>(a, b),
@@ -2046,13 +2049,17 @@ impl FileState {
             if flags & EMPTY_PATH == 0 {
                 return Err(ENOENT);
             }
-            if fd as isize == AT_FDCWD {
-                return self.metadata(fs, self.processes[self.active].cwd);
-            }
-            return self.fd_metadata(fs, fd);
+            return self.empty_path_metadata(fs, fd);
         }
         let base = self.base(fs, fd, path)?;
         self.resolve(fs, base, path, flags & NOFOLLOW == 0)
+    }
+
+    fn empty_path_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Metadata> {
+        if fd as isize == AT_FDCWD {
+            return self.metadata(fs, self.processes[self.active].cwd);
+        }
+        self.fd_metadata(fs, fd)
     }
 }
 

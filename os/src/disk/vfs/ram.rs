@@ -60,6 +60,8 @@ struct Node {
     linked: bool,
     parent: u32,
     mode: u16,
+    uid: u32,
+    gid: u32,
     name_len: u8,
     name: [u8; 255],
     size: usize,
@@ -74,6 +76,8 @@ impl Node {
         linked: false,
         parent: 0,
         mode: 0,
+        uid: 0,
+        gid: 0,
         name_len: 0,
         name: [0; 255],
         size: 0,
@@ -304,14 +308,51 @@ impl Ram {
             inode,
             mode: node.mode,
             size: node.size as u64,
-            uid: 0,
-            gid: 0,
+            uid: node.uid,
+            gid: node.gid,
             links,
             blocks: node.pages.iter().filter(|&&page| page != 0).count() as u64 * 8,
             atime: node.times[0],
             mtime: node.times[1],
             ctime: node.times[2],
         })
+    }
+
+    pub(super) fn chmod(&mut self, inode: u32, mode: u16, now: Option<(i64, u32)>) -> Result<()> {
+        self.get(inode)?;
+        let node = &mut self.nodes[Self::index(inode)?];
+        node.mode = (node.mode & !0o7777) | (mode & 0o7777);
+        if let Some(now) = now {
+            node.times[2] = now;
+        }
+        Ok(())
+    }
+
+    pub(super) fn chown(
+        &mut self,
+        inode: u32,
+        uid: u32,
+        gid: u32,
+        now: Option<(i64, u32)>,
+    ) -> Result<()> {
+        self.get(inode)?;
+        let node = &mut self.nodes[Self::index(inode)?];
+        if uid != u32::MAX {
+            node.uid = uid;
+        }
+        if gid != u32::MAX {
+            node.gid = gid;
+        }
+        if node.mode & 0xf000 != 0x4000 {
+            node.mode &= !0o4000;
+            if node.mode & 0o010 != 0 {
+                node.mode &= !0o2000;
+            }
+        }
+        if let Some(now) = now {
+            node.times[2] = now;
+        }
+        Ok(())
     }
 
     pub(super) fn set_times(
