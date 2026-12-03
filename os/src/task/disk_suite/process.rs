@@ -172,17 +172,55 @@ pub(crate) fn wait4(args: [usize; 6]) -> isize {
     let [selector, status, options, usage, _, _] = args;
     let selector = selector as i32;
     let options = options as u32;
-    // Only process leaders are waitable and inherit the supervisor's process group.
-    let group = RUN.exclusive_access().pid.0 as i32;
-    if selector < -1 && -selector != group || options & (3 << 30) == 1 << 31 {
+    if options & (3 << 30) == 1 << 31 {
         return -10;
     }
+    // Linux resolves pid=0 at syscall entry. Pin the selected group in the TCB,
+    // not on a parked kernel stack, which may be abandoned at the suite deadline.
+    let group = if selector == 0 || selector < -1 {
+        let parent = super::current_leader();
+        let wanted = if selector == 0 {
+            parent.membership.pgid()
+        } else {
+            selector.unsigned_abs() as usize
+        };
+        let inner = parent.inner_exclusive_access();
+        let Some(child) = inner
+            .children
+            .iter()
+            .find(|child| child.membership.pgid() == wanted)
+        else {
+            return -10;
+        };
+        let handle = child.membership.group_handle();
+        drop(inner);
+        current_task().unwrap().inner_exclusive_access().wait_group = Some(handle);
+        Some(wanted)
+    } else {
+        None
+    };
+    let result = wait_selected(selector, group, status, options, usage);
+    if group.is_some() {
+        current_task().unwrap().inner_exclusive_access().wait_group = None;
+    }
+    result
+}
+
+fn wait_selected(
+    selector: i32,
+    group: Option<usize>,
+    status: usize,
+    options: u32,
+    usage: usize,
+) -> isize {
     loop {
         {
             let parent = super::current_leader();
             let mut inner = parent.inner_exclusive_access();
-            let matches =
-                |p: &Arc<TaskControlBlock>| selector <= 0 || p.getpid() == selector as usize;
+            let matches = |p: &Arc<TaskControlBlock>| match group {
+                Some(pgid) => p.membership.pgid() == pgid,
+                None => selector == -1 || p.getpid() == selector as usize,
+            };
             if !inner.children.iter().any(matches) {
                 return -10;
             }

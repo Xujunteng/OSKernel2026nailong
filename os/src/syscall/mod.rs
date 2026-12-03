@@ -83,6 +83,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         137 => child_signal::sigtimedwait(args),
         139 => signals::sigreturn(),
         153 => crate::task::disk_suite::usage::times(args[0]),
+        154..=157 => crate::task::disk_suite::session::syscall(id, args[0] as i32, args[1] as i32),
         165 => crate::task::disk_suite::usage::getrusage(args[0] as i32, args[1]),
         160 => {
             let uts = linux_process_abi::utsname(b"riscv64");

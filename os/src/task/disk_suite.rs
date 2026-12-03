@@ -20,6 +20,7 @@ mod process;
 pub(crate) mod rlimit;
 pub(crate) mod robust;
 pub(crate) mod sched;
+pub(crate) mod session;
 mod signal_frame;
 pub(crate) mod signals;
 mod threads;
@@ -68,6 +69,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         threads::stop_siblings(&RUN.exclusive_access(), &task);
         robust::cleanup(&task);
         task.replace_image(image, sp, entry);
+        task.membership.did_exec();
         disk::commit_exec(identity);
         Ok(())
     })
@@ -75,7 +77,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
 
 struct Run {
     // This boot-stack supervisor creates each disk process and owns it until reap.
-    pid: PidHandle,
+    pid: Arc<PidHandle>,
     child: Option<Arc<TaskControlBlock>>,
     descendants: Vec<Arc<TaskControlBlock>>,
     outcome: Option<Outcome>,
@@ -110,7 +112,7 @@ pub(crate) fn current_leader() -> Arc<TaskControlBlock> {
 lazy_static! {
     // SAFETY: the boot stack and this hart's trap handler take short, disjoint borrows.
     static ref RUN: UPSafeCell<Run> = unsafe { UPSafeCell::new(Run {
-        pid: pid_alloc(),
+        pid: Arc::new(pid_alloc()),
         child: None,
         descendants: Vec::new(),
         outcome: None,

@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Check Linux process group identity, transitions and group selection from RV userspace.
+#![no_std]
+#![no_main]
+
+use core::arch::{asm, global_asm};
+
+global_asm!(
+    ".section .text.entry",
+    ".global _start",
+    "_start:",
+    "mv a0, sp",
+    "tail probe_main",
+    ".global spawn_thread",
+    "spawn_thread:",
+    "li a0, 0x10f00",
+    "li a7, 220",
+    "ecall",
+    "bnez a0, 1f",
+    "mv a0, a2",
+    "tail worker",
+    "1: ret",
+);
+unsafe extern "C" {
+    fn spawn_thread(unused: usize, stack: usize, ready: usize) -> isize;
+}
+
+fn sys(id: usize, a: isize, b: isize, c: isize) -> isize {
+    let rc;
+    // SAFETY: Linux RV64 ABI. Each pointer refers to the indicated user buffer.
+    unsafe {
+        asm!("ecall", in("a7") id, inlateout("a0") a => rc, in("a1") b, in("a2") c,
+            in("a3") 0, in("a4") 0, in("a5") 0, options(nostack));
+    }
+    rc
+}
+
+fn finish(code: isize) -> ! {
+    sys(93, code, 0, 0);
+    loop {
+        core::hint::spin_loop()
+    }
+}
+
+fn check(ok: bool, step: isize) {
+    if !ok {
+        finish(step)
+    }
+}
+
+fn fork() -> isize {
+    let child = sys(220, 17, 0, 0);
+    check(child >= 0, 1);
+    child
+}
+
+fn pid() -> isize {
+    sys(172, 0, 0, 0)
+}
+fn group(target: isize) -> isize {
+    sys(155, target, 0, 0)
+}
+fn set_group(target: isize, pgid: isize) -> isize {
+    sys(154, target, pgid, 0)
+}
+
+fn wait(selector: isize, flags: isize) -> (isize, i32) {
+    let mut status = -1i32;
+    let id = sys(260, selector, (&raw mut status) as isize, flags);
+    (id, status)
+}
+
+fn pipe() -> [i32; 2] {
+    let mut fds = [-1i32; 2];
+    check(sys(59, fds.as_mut_ptr() as isize, 0, 0) == 0, 2);
+    fds
+}
+
+fn send(fd: i32) {
+    check(sys(64, fd as isize, b"x".as_ptr() as isize, 1) == 1, 3)
+}
+fn receive(fd: i32) {
+    let mut byte = 0u8;
+    check(
+        sys(63, fd as isize, (&raw mut byte) as isize, 1) == 1 && byte == b'x',
+        4,
+    );
+}
+
+fn close(fd: i32) {
+    check(sys(57, fd as isize, 0, 0) == 0, 5);
+}
+
+#[repr(align(16))]
+struct Stack([u8; 8192]);
+static mut STACK: Stack = Stack([0; 8192]);
+
+#[unsafe(no_mangle)]
+extern "C" fn worker(ready: isize) -> ! {
+    let tid = sys(178, 0, 0, 0);
+    let process = pid();
+    let ok =
+        tid != process && group(tid) == group(0) && set_group(0, 0) == 0 && group(tid) == process;
+    let byte = if ok { b'x' } else { b'!' };
+    sys(64, ready, (&raw const byte) as isize, 1);
+    finish(0)
+}
+
+fn thread_group() {
+    let ready = pipe();
+    let top = unsafe { (&raw mut STACK.0).cast::<u8>().add(8192) } as usize;
+    check(unsafe { spawn_thread(0, top, ready[1] as usize) } > 0, 12);
+    receive(ready[0]);
+    check(group(0) == pid() && group(pid()) == pid(), 13);
+    ready.into_iter().for_each(close);
+}
+
+fn child_after_exec() {
+    let ready = pipe();
+    let gate = pipe();
+    let parent = pid();
+    let child = fork();
+    if child == 0 {
+        check(group(0) == parent && set_group(parent, 0) == -3, 20);
+        let path = c"/b_rv_pgroup";
+        let argv = [path.as_ptr() as isize, c"child".as_ptr() as isize, 0];
+        let env = [0isize];
+        // Use stdin/stdout for an explicit handshake across exec.
+        check(sys(24, ready[1] as isize, 1, 0) == 1, 21);
+        check(sys(24, gate[0] as isize, 0, 0) == 0, 22);
+        sys(
+            221,
+            path.as_ptr() as isize,
+            argv.as_ptr() as isize,
+            env.as_ptr() as isize,
+        );
+        finish(23)
+    }
+    close(ready[1]);
+    receive(ready[0]);
+    check(group(child) == parent && set_group(child, 0) == -13, 24);
+    send(gate[1]);
+    check(wait(child, 0) == (child, 0), 25);
+    close(ready[0]);
+    gate.into_iter().for_each(close);
+}
+
+fn separate_session() {
+    let ready = pipe();
+    let gate = pipe();
+    let child = fork();
+    if child == 0 {
+        check(sys(157, 0, 0, 0) == pid() && group(0) == pid(), 30);
+        check(set_group(0, 0) == -1, 31);
+        send(ready[1]);
+        receive(gate[0]);
+        finish(0)
+    }
+    close(ready[1]);
+    receive(ready[0]);
+    check(
+        set_group(child, pid()) == -1 && set_group(0, child) == -1,
+        32,
+    );
+    send(gate[1]);
+    check(wait(child, 0) == (child, 0), 33);
+    gate.into_iter().for_each(close);
+    close(ready[0]);
+}
+
+fn waiting_child(gate: [i32; 2]) -> isize {
+    let child = fork();
+    if child == 0 {
+        receive(gate[0]);
+        finish(0)
+    }
+    child
+}
+
+fn group_selection() {
+    let leader_gate = pipe();
+    let members_gate = pipe();
+    let outsider_gate = pipe();
+    let leader = waiting_child(leader_gate);
+    check(set_group(leader, 0) == 0 && group(leader) == leader, 40);
+    let member = waiting_child(members_gate);
+    check(
+        set_group(member, leader) == 0 && group(member) == leader,
+        41,
+    );
+    send(leader_gate[1]);
+    check(wait(leader, 0) == (leader, 0), 42);
+    let outsider = waiting_child(outsider_gate);
+    let newcomer = waiting_child(members_gate);
+    check(
+        set_group(newcomer, leader) == 0 && group(newcomer) == leader,
+        43,
+    );
+    check(
+        wait(-leader, 1).0 == 0 && wait(-0x7fff_ffff, 1).0 == -10,
+        44,
+    );
+    check(
+        sys(129, -leader, 0, 0) == 0 && sys(129, -leader, 15, 0) == 0,
+        45,
+    );
+    let (a, sa) = wait(-leader, 0);
+    let (b, sb) = wait(-leader, 0);
+    check(
+        sa == 15 && sb == 15 && ((a, b) == (member, newcomer) || (a, b) == (newcomer, member)),
+        46,
+    );
+    check(
+        wait(-leader, 1).0 == -10 && sys(129, -leader, 0, 0) == -3,
+        47,
+    );
+    check(wait(0, 1).0 == 0 && group(outsider) == pid(), 48);
+    send(outsider_gate[1]);
+    check(wait(0, 0) == (outsider, 0), 49);
+    leader_gate.into_iter().for_each(close);
+    members_gate.into_iter().for_each(close);
+    outsider_gate.into_iter().for_each(close);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn probe_main(sp: *const usize) -> ! {
+    // The second argument identifies the post-exec child.
+    if unsafe { sp.read() } == 2 {
+        send(1);
+        receive(0);
+        finish(0)
+    }
+    let subject = fork();
+    if subject == 0 {
+        check(group(0) > 0 && group(0) != pid(), 6);
+        check(
+            set_group(0, -1) == -22 && set_group(0, 0x7fff_ffff) == -1,
+            7,
+        );
+        check(
+            group(0x7fff_ffff) == -3 && set_group(0x7fff_ffff, 0) == -3,
+            8,
+        );
+        thread_group();
+        child_after_exec();
+        separate_session();
+        group_selection();
+        finish(0)
+    }
+    let (child, status) = wait(subject, 0);
+    check(child == subject && status & 0x7f == 0, 9);
+    if status != 0 {
+        finish((status >> 8) as isize);
+    }
+    let msg = b"RV process groups, thread sharing, exec permissions and group selection verified\n";
+    check(
+        sys(64, 1, msg.as_ptr() as isize, msg.len() as isize) == msg.len() as isize,
+        50,
+    );
+    finish(0)
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    finish(99)
+}

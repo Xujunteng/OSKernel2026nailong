@@ -381,28 +381,40 @@ pub(crate) fn kill(pid: usize, signo: usize) -> isize {
         return -22;
     }
     let signo = signo as usize;
-    let sender = current_task().unwrap().tgid();
+    let caller = current_task().unwrap();
+    let sender = caller.tgid();
+    let group = caller.membership.pgid();
     let run = RUN.exclusive_access();
-    let group = run.pid.0 as i32;
     let mut found = false;
-    for leader in run.tasks().filter(|t| t.getpid() == t.tgid()) {
+    for leader in run.visible_tasks().filter(|t| t.getpid() == t.tgid()) {
         let tgid = leader.tgid();
         if !(match pid {
             1.. => tgid == pid as usize,
             -1 => tgid != sender,
-            0 => true,
-            _ => pid.checked_neg() == Some(group),
+            0 => leader.membership.pgid() == group,
+            _ => pid.unsigned_abs() as usize == leader.membership.pgid(),
         }) {
             continue;
         }
-        let target = run
-            .tasks()
-            .filter(|t| t.tgid() == tgid)
-            .find(|t| {
-                let inner = t.inner_exclusive_access();
-                signo == 0 || inner.signals.blocked & bit(signo) == 0
-            })
-            .unwrap_or(leader);
+        let mut live = run.tasks().filter(|t| {
+            t.tgid() == tgid
+                && !matches!(
+                    t.inner_exclusive_access().task_status,
+                    TaskStatus::ExitedThread | TaskStatus::Zombie
+                )
+        });
+        let Some(first) = live.next() else {
+            // An unreaped zombie retains its PID, but has no thread to wake.
+            found = true;
+            continue;
+        };
+        let target =
+            if signo == 0 || first.inner_exclusive_access().signals.blocked & bit(signo) == 0 {
+                first
+            } else {
+                live.find(|t| t.inner_exclusive_access().signals.blocked & bit(signo) == 0)
+                    .unwrap_or(first)
+            };
         let result = send_to(target.clone(), signo, 0);
         if result != -3 {
             found = true;

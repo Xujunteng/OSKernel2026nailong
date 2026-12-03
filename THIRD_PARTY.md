@@ -115,3 +115,5 @@ RV lmbench 的 Linux pselect6、CPU 用量记账、ITIMER_REAL 和同步用户�
 2026-12-02，LA 的 futex 掩码等待和唤醒按 Linux 接口语义由团队编写，复用本仓的线程队列、timespec 检查、RTC 和单调计数器。双架构探针基于已有 RV 探针扩展。[原盘定位与复现](docs/b-la-musl-libctest.md)
 
 LoongArch 的 GNU 用户态 `libgcc_s.so.1` 从 GCC 13.2.0 源码随内核离线编译。源文件、目标配置、glibc 与 Linux 开发头、构建清单及各组件许可证位于 `third_party/la-glibc-libgcc/`。GCC 运行库适用各文件头声明的 GPL 条款与 GCC Runtime Library Exception 3.1，glibc 和 Linux 头文件保留各自的版权与使用条件。团队编写的构建脚本和 VFS 接入采用 GPL-3.0-only。原盘 glibc 负责加载和解析共享库。[来源、校验和复现](third_party/la-glibc-libgcc/README.md)
+
+2026-12-03，RISC-V 进程组和会话系统调用，以及按进程组发信号和等待子进程的逻辑，由团队按 Linux 接口语义编写，复用仓库的 PID 句柄、进程表、信号和等待队列。未增加第三方源码或依赖。[Linux 进程组和会话接口](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c) · [按组等待](https://github.com/torvalds/linux/blob/v6.12/kernel/exit.c)

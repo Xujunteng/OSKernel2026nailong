@@ -16,6 +16,8 @@ pub struct TaskControlBlock {
     #[cfg(feature = "disk-suite")]
     tgid: Arc<PidHandle>,
     #[cfg(feature = "disk-suite")]
+    pub(crate) membership: super::disk_suite::session::Membership,
+    #[cfg(feature = "disk-suite")]
     pub(crate) resource_limits: super::disk_suite::rlimit::ProcessLimits,
     pub kernel_stack: KernelStack,
     // mutable
@@ -48,6 +50,9 @@ pub struct TaskControlBlockInner {
     pub(crate) robust_head: usize,
     #[cfg(feature = "disk-suite")]
     pub(crate) futex_woken: bool,
+    /// Keep the identity selected by a sleeping wait4 alive even if its last member leaves.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) wait_group: Option<Arc<PidHandle>>,
     #[cfg(feature = "disk-suite")]
     pub(crate) signals: super::disk_suite::signals::ThreadSignals,
 }
@@ -137,6 +142,8 @@ impl TaskControlBlock {
             #[cfg(feature = "disk-suite")]
             tgid: Arc::clone(&pid_handle),
             #[cfg(feature = "disk-suite")]
+            membership: super::disk_suite::session::Membership::initial(),
+            #[cfg(feature = "disk-suite")]
             resource_limits: Default::default(),
             pid: pid_handle,
             kernel_stack,
@@ -164,6 +171,8 @@ impl TaskControlBlock {
                     robust_head: 0,
                     #[cfg(feature = "disk-suite")]
                     futex_woken: false,
+                    #[cfg(feature = "disk-suite")]
+                    wait_group: None,
                     #[cfg(feature = "disk-suite")]
                     signals: Default::default(),
                 })
@@ -258,6 +267,8 @@ impl TaskControlBlock {
             #[cfg(feature = "disk-suite")]
             tgid: Arc::clone(if thread { &self.tgid } else { &pid }),
             #[cfg(feature = "disk-suite")]
+            membership: self.membership.child(thread),
+            #[cfg(feature = "disk-suite")]
             resource_limits: self.resource_limits.child(thread),
             pid,
             kernel_stack,
@@ -286,6 +297,8 @@ impl TaskControlBlock {
                     robust_head: 0,
                     #[cfg(feature = "disk-suite")]
                     futex_woken: false,
+                    #[cfg(feature = "disk-suite")]
+                    wait_group: None,
                     #[cfg(feature = "disk-suite")]
                     signals: parent.signals.child(thread),
                 })
