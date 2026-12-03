@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Single-hart disk-suite processes and threads. Switching address spaces saves
-//! the resident private image and stack in kernel-only backing. Members of the
-//! same thread group retain those mappings and restore their own GPR/FPU context.
+//! Single-hart disk-suite processes and threads. Switching address spaces maps
+//! the target's resident image and stack. Threads in a group share that
+//! backing and save their GPR/FPU contexts independently.
 use super::*;
 use crate::la::{constant_clock, timer};
 use crate::la_signals::{Actions, Signals, validate_kill};
-use crate::la_user_elf::{IMAGE_BYTES, ImageMapping};
+use crate::la_user_elf::ImageMapping;
 use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::vfs::User;
 
@@ -28,19 +28,24 @@ const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 #[path = "la_suite_sched.rs"]
 mod sched;
 
-struct Backing {
-    flags: [u8; PRIVATE_PAGES],
-    image: [u8; IMAGE_BYTES],
-    stack: [u8; USER_REGION_BYTES],
-}
+// Each process owns a stable backing bank. Thread siblings use the bank of
+// their group leader; slot zero uses the loader's initial bank.
+static mut CHILD_BACKING: [PrivateBacking; LIMIT - 1] =
+    [const { PrivateBacking::EMPTY }; LIMIT - 1];
 
-static mut SAVED: [Backing; LIMIT] = [const {
-    Backing {
-        flags: [0; PRIVATE_PAGES],
-        image: [0; IMAGE_BYTES],
-        stack: [0; USER_REGION_BYTES],
+pub(super) fn backing_for(group: usize) -> *mut PrivateBacking {
+    if group == 0 {
+        return addr_of_mut!(ROOT_BACKING);
     }
-}; LIMIT];
+    assert!(group < LIMIT);
+    // SAFETY: group is a bounded process slot, and taking the raw pointer
+    // does not borrow pages that may be writable from PLV3.
+    unsafe {
+        addr_of_mut!(CHILD_BACKING)
+            .cast::<PrivateBacking>()
+            .add(group - 1)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
@@ -151,8 +156,8 @@ impl Task {
                         argv,
                         envp,
                         stack_limit,
-                        &mut *addr_of_mut!(IMAGE.0),
-                        &mut *addr_of_mut!(STACK.0),
+                        &mut (*active_backing()).image,
+                        &mut (*active_backing()).stack,
                     )
                 }?;
                 // Commit to the new image only after the path, ELF and initial
@@ -259,17 +264,18 @@ impl<'a> Tasks<'a> {
         }
     }
 
-    fn save(&self, slot: usize) {
-        let bytes = self.slots[self.slots[self.active].group]
-            .mapping
-            .used_bytes();
-        // SAFETY: all users are stopped; SAVED is disjoint from PLV3 mappings,
-        // and only this synchronous suite loop can access these static arrays.
+    fn copy_backing(&self, owner: usize, child: usize) {
+        let bytes = self.slots[owner].mapping.used_bytes();
+        let source = backing_for(owner);
+        let target = backing_for(child);
+        // SAFETY: PLV3 is stopped and the child slot is free. Its complete
+        // image prefix, stack and permission map are copied before dispatch.
         unsafe {
-            (&mut *addr_of_mut!(SAVED[slot].image))[..bytes]
-                .copy_from_slice(&(&*addr_of!(IMAGE.0))[..bytes]);
-            (*addr_of_mut!(SAVED[slot].stack)).copy_from_slice(&*addr_of!(STACK.0));
-            (*addr_of_mut!(SAVED[slot].flags)).copy_from_slice(&*addr_of!(PAGE_FLAGS));
+            addr_of!((*source).image)
+                .cast::<u8>()
+                .copy_to_nonoverlapping(addr_of_mut!((*target).image).cast(), bytes);
+            addr_of!((*source).stack).copy_to_nonoverlapping(addr_of_mut!((*target).stack), 1);
+            addr_of!((*source).flags).copy_to_nonoverlapping(addr_of_mut!((*target).flags), 1);
         }
     }
 
@@ -282,22 +288,9 @@ impl<'a> Tasks<'a> {
         let previous = self.slots[self.active].group;
         let owner = self.slots[slot].group;
         if previous != owner {
-            if self.slots[previous].state.is_live() {
-                self.save(previous);
-            }
-            let slot = owner;
-            let mapping = self.slots[owner].mapping;
-            let bytes = mapping.used_bytes();
-            // SAFETY: the destination task previously saved its pages or
-            // received a full private snapshot at fork, and PLV3 is stopped.
-            unsafe {
-                (&mut *addr_of_mut!(IMAGE.0))[..bytes]
-                    .copy_from_slice(&(&*addr_of!(SAVED[slot].image))[..bytes]);
-                (*addr_of_mut!(STACK.0)).copy_from_slice(&*addr_of!(SAVED[slot].stack));
-                (*addr_of_mut!(PAGE_FLAGS)).copy_from_slice(&*addr_of!(SAVED[slot].flags));
-            }
-            activate_image(space, mapping, false);
-            suite_vm::select(slot, space);
+            ACTIVE_GROUP.store(owner, Ordering::Relaxed);
+            activate_image(space, self.slots[owner].mapping, false);
+            suite_vm::select(owner, space);
         }
         self.active = slot;
         let child_tid = core::mem::take(&mut self.slots[slot].child_set_tid);
@@ -428,7 +421,7 @@ impl<'a> Tasks<'a> {
                 suite_vm::discard(child, fs);
                 return Err(error);
             }
-            self.save(child);
+            self.copy_backing(group, child);
             self.actions[child] = self.actions[group];
             fs.proc_fork(group, child);
         }

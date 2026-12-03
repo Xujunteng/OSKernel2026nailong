@@ -393,9 +393,9 @@ pub(super) fn fork(child: usize, files: &mut FileState) -> Result<(), isize> {
     })
 }
 
+/// Called after activate_image clears and rebuilds the user page tables.
 pub(super) fn select(task: usize, space: &mut AddressSpace<'_>) {
     with_vm(|vm| {
-        vm.pages[vm.active].detach(space);
         vm.active = task;
         for (i, &backing) in vm.pages[task].0.iter().enumerate() {
             if !matches!(backing, Backing::Empty) {

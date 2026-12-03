@@ -38,16 +38,36 @@ impl SuiteFiles<'_, '_> {
     }
 }
 
-#[repr(align(16384))]
-struct UserPages<const N: usize>([u8; N]);
+#[repr(C, align(4096))]
+struct PrivateBacking {
+    image: [u8; IMAGE_BYTES],
+    stack: [u8; USER_REGION_BYTES],
+    flags: [u8; PRIVATE_PAGES],
+}
+
+impl PrivateBacking {
+    const EMPTY: Self = Self {
+        image: [0; IMAGE_BYTES],
+        stack: [0; USER_REGION_BYTES],
+        flags: [0; PRIVATE_PAGES],
+    };
+}
 
 const _: () = assert!(
     USER_REGION_BYTES.is_multiple_of(PAGE_SIZE)
         && IMAGE_BYTES.is_multiple_of(PAGE_SIZE)
         && IMAGE_BYTES <= 1 << 30
 );
-static mut IMAGE: UserPages<IMAGE_BYTES> = UserPages([0; IMAGE_BYTES]);
-static mut STACK: UserPages<USER_REGION_BYTES> = UserPages([0; USER_REGION_BYTES]);
+static mut ROOT_BACKING: PrivateBacking = PrivateBacking::EMPTY;
+#[cfg(feature = "la-suite")]
+static ACTIVE_GROUP: AtomicUsize = AtomicUsize::new(0);
+
+fn active_backing() -> *mut PrivateBacking {
+    #[cfg(feature = "la-suite")]
+    return suite_process::backing_for(ACTIVE_GROUP.load(Ordering::Relaxed));
+    #[cfg(not(feature = "la-suite"))]
+    addr_of_mut!(ROOT_BACKING)
+}
 // A segment starting on the last page of a leaf table can span one extra
 // 2 MiB leaf. Each segment also spans at most two 1 GiB directories. Add
 // the root, low directory, stack leaf and VM leaf for the fixed low mappings.
@@ -57,10 +77,8 @@ const TABLE_COUNT: usize = 4
     + (2 + LEAF_TABLES_PER_SEGMENT) * MAX_IMAGE_SEGMENTS;
 static mut TABLES: [Table; TABLE_COUNT] = [const { Table::EMPTY }; TABLE_COUNT];
 static mut CURRENT_MAPPING: ImageMapping = ImageMapping::EMPTY;
-// ELF PF_R/PF_W/PF_X per packed image or stack page. The active hart saves
-// this array alongside the private bytes at fork and context switch.
+// ELF PF_R/PF_W/PF_X per packed image or stack page.
 const PRIVATE_PAGES: usize = (IMAGE_BYTES + USER_REGION_BYTES) / PAGE_SIZE;
-static mut PAGE_FLAGS: [u8; PRIVATE_PAGES] = [0; PRIVATE_PAGES];
 // Zero denotes idle user mappings. A positive PID owns them until exit.
 static ACTIVE_PID: AtomicUsize = AtomicUsize::new(0);
 static WROTE: AtomicBool = AtomicBool::new(false);
@@ -157,6 +175,8 @@ fn try_run(
         "disk process already running"
     );
     WROTE.store(false, Ordering::Relaxed);
+    #[cfg(feature = "la-suite")]
+    ACTIVE_GROUP.store(0, Ordering::Relaxed);
     // SAFETY: run owns these pages until the first ERTN. After that a single
     // user runs and Rust accesses them only during a synchronous system call.
     #[cfg(feature = "la-suite")]
@@ -173,8 +193,8 @@ fn try_run(
                 program.start(
                     path,
                     args,
-                    &mut *addr_of_mut!(IMAGE.0),
-                    &mut *addr_of_mut!(STACK.0),
+                    &mut (*active_backing()).image,
+                    &mut (*active_backing()).stack,
                     PAGE_SIZE,
                 )
             }
@@ -185,8 +205,8 @@ fn try_run(
             elf,
             path,
             args,
-            &mut *addr_of_mut!(IMAGE.0),
-            &mut *addr_of_mut!(STACK.0),
+            &mut (*active_backing()).image,
+            &mut (*active_backing()).stack,
             PAGE_SIZE,
         )
     };
@@ -236,12 +256,13 @@ fn try_run(
     Ok(stop)
 }
 
-/// Install the hardware permissions and the matching kernel-side copy view.
+/// Install hardware permissions for the selected private backing.
 /// Call only when PLV3 is stopped. The process switch then reinstalls that
 /// slot's brk/mmap leaves before it can reenter user mode.
 fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, fresh: bool) {
     // SAFETY: only this hart owns the active slot and PLV3 has stopped.
-    let flags = unsafe { &mut *addr_of_mut!(PAGE_FLAGS) };
+    let backing = active_backing();
+    let flags = unsafe { &mut (*backing).flags };
     if fresh {
         for segment in mapping.segments() {
             let first = segment.offset / PAGE_SIZE;
@@ -259,7 +280,8 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, fresh: bo
             // SAFETY: the loader packs page-aligned validated segments into
             // IMAGE. The sole stopped task owns the backing for this run.
             unsafe {
-                let page = NonNull::new(addr_of_mut!(IMAGE.0).cast::<u8>().add(offset)).unwrap();
+                let page =
+                    NonNull::new(addr_of_mut!((*backing).image).cast::<u8>().add(offset)).unwrap();
                 let access = flags[offset / PAGE_SIZE];
                 space.map_user_access(va, page, access & 4 != 0, access & 2 != 0, access & 1 != 0)
             }
@@ -269,7 +291,8 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, fresh: bo
     for offset in (0..mapping.stack_bytes).step_by(PAGE_SIZE) {
         // SAFETY: STACK is static, page aligned and disjoint from the image.
         unsafe {
-            let page = NonNull::new(addr_of_mut!(STACK.0).cast::<u8>().add(offset)).unwrap();
+            let page =
+                NonNull::new(addr_of_mut!((*backing).stack).cast::<u8>().add(offset)).unwrap();
             let access = flags[(IMAGE_BYTES + offset) / PAGE_SIZE];
             space.map_user_access(
                 STACK_BASE + offset,
@@ -311,7 +334,8 @@ fn mprotect_image(
     {
         return Some(-12); // ENOMEM, including holes between PT_LOAD segments.
     }
-    let flags = unsafe { &mut *addr_of_mut!(PAGE_FLAGS) };
+    let backing = active_backing();
+    let flags = unsafe { &mut (*backing).flags };
     let (read, write, exec) = (prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
     let access = (u8::from(read) << 2) | (u8::from(write) << 1) | u8::from(exec);
     for va in range.step_by(PAGE_SIZE) {
@@ -474,13 +498,18 @@ fn user_chunk(ptr: usize, write: bool) -> Option<(*mut u8, usize)> {
         let required = if write { 2 } else { 4 };
         // SAFETY: synchronous syscall on the sole hart. The loader and
         // mprotect update these permission bits together with the hardware.
-        if unsafe { (*addr_of!(PAGE_FLAGS))[offset / PAGE_SIZE] } & required == 0 {
+        let backing = active_backing();
+        if unsafe { (*backing).flags[offset / PAGE_SIZE] } & required == 0 {
             return None;
         }
         let physical = if offset < IMAGE_BYTES {
-            unsafe { addr_of_mut!(IMAGE.0).cast::<u8>().add(offset) }
+            unsafe { addr_of_mut!((*backing).image).cast::<u8>().add(offset) }
         } else {
-            unsafe { addr_of_mut!(STACK.0).cast::<u8>().add(offset - IMAGE_BYTES) }
+            unsafe {
+                addr_of_mut!((*backing).stack)
+                    .cast::<u8>()
+                    .add(offset - IMAGE_BYTES)
+            }
         };
         return Some((physical, PAGE_SIZE - offset % PAGE_SIZE));
     }
