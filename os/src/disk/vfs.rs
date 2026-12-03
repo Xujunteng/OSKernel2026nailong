@@ -76,7 +76,12 @@ const O_CLOEXEC: usize = 0o2000000;
 const O_LARGEFILE: usize = 0o100000;
 // A 96-channel lmbench ring needs 192 descriptors plus its control pipes.
 pub(crate) const MAX_FDS: usize = 256;
-const MAX_FILE_TABLES: usize = 16;
+// Workers inherit existing descriptions. Budget distinct descriptions across
+// all groups separately from the per-process RLIMIT_NOFILE ceiling.
+const MAX_OPEN_FILES: usize = 512;
+// Covers the 48-address-space LA integration configuration, with room for
+// its control processes. The architecture still governs how many can fork.
+const MAX_FILE_TABLES: usize = 64;
 pub(crate) const PROC_PID_MAX: usize = 1 << 22; // Linux PID_MAX_LIMIT on 64-bit targets.
 // reset() prepares standard I/O before the first case PID is known.
 const UNBOUND_PID: usize = usize::MAX;
@@ -162,7 +167,7 @@ pub(crate) struct FileState {
     workspace: Option<&'static str>,
     processes: [ProcessFiles; MAX_FILE_TABLES],
     active: usize,
-    files: [Option<OpenFile>; MAX_FDS],
+    files: [Option<OpenFile>; MAX_OPEN_FILES],
     ram: Ram,
     vm_memory: Option<fn() -> memory::MemoryPages>,
     rtc: Option<rtc::Rtc>,
@@ -179,7 +184,7 @@ impl FileState {
             processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
             active: 0,
             workspace: None,
-            files: [None; MAX_FDS],
+            files: [None; MAX_OPEN_FILES],
             ram: Ram::new(pool),
             vm_memory: None,
             rtc: None,

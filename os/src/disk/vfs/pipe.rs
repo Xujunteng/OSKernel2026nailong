@@ -5,7 +5,7 @@ const EAGAIN: isize = -11;
 const EPIPE: isize = -32;
 // A surviving Unix socket may retain two channels after its peer closes.
 // The open-file table still bounds the number of live endpoints.
-const SLOTS: usize = 2 * super::MAX_FDS;
+const SLOTS: usize = 2 * super::MAX_OPEN_FILES;
 pub(super) const PIPE_BUF: usize = 4096;
 
 struct Queue {
