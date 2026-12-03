@@ -172,6 +172,7 @@ struct Tasks<'a> {
     active: usize,
     // Start of the current CPU turn, shared by all syscalls in this turn.
     scheduled_at: u64,
+    reschedule_after_dispatch: bool,
     // The slot whose trap is being serviced. Paused before any scheduler idle.
     kernel_slice: Option<(usize, u64)>,
 }
@@ -202,6 +203,7 @@ impl<'a> Tasks<'a> {
             slots,
             active: 0,
             scheduled_at: constant_clock::ticks(),
+            reschedule_after_dispatch: false,
             kernel_slice: None,
             actions,
         }
@@ -295,6 +297,7 @@ impl<'a> Tasks<'a> {
         fs.select_process(pid)
             .expect("runnable task has descriptors");
         self.scheduled_at = constant_clock::ticks();
+        self.reschedule_after_dispatch = false;
     }
 
     fn next_ready(&self) -> Option<usize> {
@@ -678,6 +681,7 @@ pub(super) fn run(
     let mut forked = 0;
     let mut reaped = 0;
     loop {
+        let dispatched = matches!(tasks.kernel_slice, Some((slot, _)) if slot == tasks.active);
         tasks.finish_kernel_slice();
         // A busy peer can run until a sleeper is due, but no user process
         // or idle wait is allowed to outlive this case's hardware deadline.
@@ -690,8 +694,10 @@ pub(super) fn run(
         let woke = tasks.wake_waiters(now, fs.descriptors.pipe_generation());
         let peer = tasks.next_ready().filter(|&next| next != tasks.active);
         let slice_end = tasks.scheduled_at.saturating_add((hz / 100).max(4));
+        let preempt = woke || now >= slice_end || tasks.reschedule_after_dispatch;
         if let Some(next) = peer
-            && (woke || now >= slice_end)
+            && dispatched
+            && preempt
         {
             tasks.switch(next, space, fs.descriptors);
             continue;
@@ -700,7 +706,16 @@ pub(super) fn run(
         if peer.is_some() {
             // Frequent syscalls do not grant a fresh quantum. A runnable peer
             // must receive CPU even if user code never stays in PLV3 for 10 ms.
-            deadline = deadline.min(slice_end);
+            // Switching address spaces can itself consume the poll refresh
+            // interval. Allow one bounded dispatch attempt before rotating so
+            // the task that can make the polled fd ready gets CPU time.
+            let end = if !dispatched && preempt {
+                tasks.reschedule_after_dispatch = true;
+                now.saturating_add((hz / 10_000).max(4))
+            } else {
+                slice_end
+            };
+            deadline = deadline.min(end);
         }
         let interval = Some(deadline.saturating_sub(now).max(1) as usize);
         let active = tasks.active;
