@@ -163,7 +163,7 @@ impl Tasks<'_> {
                 State::SignalWait { .. } => (),
                 _ => continue,
             }
-            task.state = State::Ready;
+            task.make_ready();
         }
     }
 

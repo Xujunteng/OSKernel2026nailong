@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Validate LoongArch sched_attr and actual FIFO dispatch from PLV3.
+#![no_main]
+#![no_std]
+
+use core::{
+    arch::{asm, global_asm},
+    ptr,
+};
+
+const GET: usize = 275;
+const SET: usize = 274;
+const SIZE: usize = 56;
+
+fn call(nr: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
+    let ret;
+    unsafe {
+        asm!("syscall 0", in("$a7") nr, inlateout("$a0") a => ret,
+             in("$a1") b, in("$a2") c, in("$a3") d, in("$a4") e, in("$a5") f,
+             options(nostack))
+    }
+    ret
+}
+
+fn exit(code: usize) -> ! {
+    call(93, [code, 0, 0, 0, 0, 0]);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn check(ok: bool, code: usize) {
+    if !ok {
+        exit(code)
+    }
+}
+
+fn set(tid: usize, priority: u32, flags: u64) -> isize {
+    let mut b = [0; SIZE];
+    b[..4].copy_from_slice(&(SIZE as u32).to_le_bytes());
+    b[4..8].copy_from_slice(&u32::from(priority != 0).to_le_bytes());
+    b[8..16].copy_from_slice(&flags.to_le_bytes());
+    b[20..24].copy_from_slice(&priority.to_le_bytes());
+    call(SET, [tid, b.as_ptr() as usize, 0, 0, 0, 0])
+}
+
+fn get(tid: usize, expected: u32, code: usize) {
+    let mut b = [0; SIZE];
+    check(
+        call(GET, [tid, b.as_mut_ptr() as usize, SIZE, 0, 0, 0]) == 0,
+        code,
+    );
+    check(
+        u32::from_le_bytes(b[4..8].try_into().unwrap()) == u32::from(expected != 0),
+        code,
+    );
+    check(
+        u32::from_le_bytes(b[20..24].try_into().unwrap()) == expected,
+        code,
+    );
+}
+
+global_asm!(
+    ".global start_fifo_worker",
+    "start_fifo_worker:",
+    "li.w $a0, 0x10f00",
+    "li.w $a7, 220",
+    "syscall 0",
+    "bnez $a0, 1f",
+    "0: b 0b",
+    "1: ret",
+);
+unsafe extern "C" {
+    fn start_fifo_worker(stack_top: usize, child_stack: usize) -> isize;
+}
+
+fn monotonic_ns() -> u64 {
+    let mut t = [0u64; 2];
+    check(call(113, [1, t.as_mut_ptr() as usize, 0, 0, 0, 0]) == 0, 37);
+    t[0] * 1_000_000_000 + t[1]
+}
+
+fn fork() -> isize {
+    call(220, [17, 0, 0, 0, 0, 0])
+}
+
+fn wait(pid: isize, code: usize) {
+    let mut status = -1i32;
+    check(pid > 0, code);
+    check(
+        call(260, [pid as usize, (&raw mut status) as usize, 0, 0, 0, 0]) == pid,
+        code,
+    );
+    check(status == 0, code);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn _start() -> ! {
+    get(0, 0, 1);
+    check(call(GET, [0, 0, SIZE, 0, 0, 0]) == -22, 2);
+    check(call(GET, [0, 1, SIZE, 0, 0, 0]) == -14, 3);
+    check(call(GET, [0, 0x10, 47, 0, 0, 0]) == -22, 4);
+    check(set(0, 100, 0) == -22, 5);
+    check(set(0, 0, 1u64 << 63) == -22, 38);
+    let mut old_attr = [0u8; 48];
+    old_attr[..4].copy_from_slice(&48u32.to_le_bytes());
+    old_attr[8] = 0x20;
+    check(
+        call(SET, [0, old_attr.as_ptr() as usize, 0, 0, 0, 0]) == -22,
+        50,
+    );
+    let mut extra = [0xaau8; 64];
+    let addr = extra.as_mut_ptr() as usize;
+    check(call(GET, [0, addr, 48, 0, 0, 0]) == 0, 23);
+    check(
+        extra[..4] == 48u32.to_le_bytes() && extra[48..] == [0xaa; 16],
+        24,
+    );
+    extra[..4].copy_from_slice(&64u32.to_le_bytes());
+    check(call(SET, [0, addr, 0, 0, 0, 0]) == -7, 25);
+    check(extra[..4] == (SIZE as u32).to_le_bytes(), 26);
+    check(call(125, [1, 0, 0, 0, 0, 0]) == 99, 27);
+    check(call(126, [1, 0, 0, 0, 0, 0]) == 1, 28);
+
+    let address = call(222, [0, 4096, 3, 0x21, usize::MAX, 0]);
+    check(address > 0, 6);
+    let word = address as *mut u32;
+    check(set(0, 10, 0) == 0, 7);
+    let child = fork();
+    if child == 0 {
+        get(0, 10, 8);
+        unsafe { ptr::write_volatile(word, 1) };
+        exit(0);
+    }
+    check(child > 0 && unsafe { ptr::read_volatile(word) } == 0, 9);
+    check(call(124, [0; 6]) == 0, 10);
+    check(unsafe { ptr::read_volatile(word) } == 1, 11);
+    wait(child, 12);
+
+    let tid_word = unsafe { word.add(1) };
+    let cloned = call(220, [17 | 0x0100_0000, 0, 0, tid_word as usize, 0, 0]);
+    if cloned == 0 {
+        let tid = call(178, [0; 6]);
+        check(
+            tid > 0 && unsafe { ptr::read_volatile(tid_word) } == tid as u32,
+            29,
+        );
+        exit(0);
+    }
+    check(
+        cloned > 0 && unsafe { ptr::read_volatile(tid_word) } == 0,
+        30,
+    );
+    wait(cloned, 31);
+    check(unsafe { ptr::read_volatile(tid_word) } == cloned as u32, 32);
+
+    let higher = fork();
+    if higher == 0 {
+        get(0, 20, 13);
+        unsafe { ptr::write_volatile(word, 2) };
+        exit(0);
+    }
+    check(higher > 0 && unsafe { ptr::read_volatile(word) } == 1, 14);
+    check(set(higher as usize, 20, 0) == 0, 15);
+    check(unsafe { ptr::read_volatile(word) } == 2, 16);
+    wait(higher, 17);
+
+    let sleeping = fork();
+    if sleeping == 0 {
+        let request = [0u64, 2_000_000];
+        unsafe { ptr::write_volatile(word, 3) };
+        check(
+            call(101, [request.as_ptr() as usize, 0, 0, 0, 0, 0]) == 0,
+            33,
+        );
+        unsafe { ptr::write_volatile(word, 4) };
+        exit(0);
+    }
+    check(sleeping > 0 && set(sleeping as usize, 20, 0) == 0, 34);
+    let start = monotonic_ns();
+    while unsafe { ptr::read_volatile(word) } != 4 && monotonic_ns() - start < 200_000_000 {
+        for _ in 0..1024 {
+            core::hint::spin_loop();
+        }
+    }
+    check(unsafe { ptr::read_volatile(word) } == 4, 35);
+    wait(sleeping, 36);
+    check(set(0, 10, 1) == 0, 18);
+    let reset = fork();
+    if reset == 0 {
+        get(0, 0, 19);
+        exit(0);
+    }
+    wait(reset, 20);
+    check(set(0, 0, 0) == 0, 21);
+    get(0, 0, 22);
+    check(set(0, 30, 0) == 0, 39);
+    let parent = call(178, [0; 6]) as usize;
+    let leader = fork();
+    if leader == 0 {
+        let stack = call(222, [0, 4096, 3, 0x22, usize::MAX, 0]);
+        check(stack > 0, 40);
+        let tid = unsafe { start_fifo_worker(0, stack as usize + 4096) };
+        check(tid > 0, 41);
+        unsafe { ptr::write_volatile(word, tid as u32) };
+        check(set(parent, 50, 0) == 0, 47);
+        let request = [0u64, 1_000_000_000];
+        call(101, [request.as_ptr() as usize, 0, 0, 0, 0, 0]);
+        exit(42);
+    }
+    check(leader > 0 && set(leader as usize, 40, 0) == 0, 43);
+    // The leader blocks, then its inherited FIFO worker spins in PLV3.
+    // Keep a higher-priority parent runnable to send the fatal signal.
+    // The parent is raised by the leader before the leader can block.
+    check(unsafe { ptr::read_volatile(word) } > 4, 48);
+    // Lower the leader's priority before signalling it. Its FIFO worker is
+    // still queued ahead of it, but both must be reaped together.
+    check(set(leader as usize, 0, 0) == 0, 49);
+    check(call(129, [leader as usize, 9, 0, 0, 0, 0]) == 0, 44);
+    let mut status = -1i32;
+    check(
+        call(
+            260,
+            [leader as usize, (&raw mut status) as usize, 0, 0, 0, 0],
+        ) == leader,
+        45,
+    );
+    check(status == 9, 46);
+    let msg = b"LA sched_attr, FIFO dispatch and reset-on-fork verified\n";
+    call(64, [1, msg.as_ptr() as usize, msg.len(), 0, 0, 0]);
+    exit(0)
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    exit(100)
+}

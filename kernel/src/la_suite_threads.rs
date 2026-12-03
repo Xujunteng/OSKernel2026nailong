@@ -50,7 +50,7 @@ impl Tasks<'_> {
                 && from == key
             {
                 if woken < count {
-                    task.state = State::Ready;
+                    task.make_ready();
                     woken += 1;
                 } else if let Some((to, limit)) = requeue
                     && moved < limit

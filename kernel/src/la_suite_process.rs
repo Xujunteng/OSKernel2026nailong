@@ -19,10 +19,14 @@ const TASKS: usize = 32;
 mod sigframe;
 #[path = "la_suite_threads.rs"]
 mod threads;
+use sched::Scheduling;
 pub(super) use sigframe::map_sigreturn;
 const SIGCHLD: usize = 17;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+
+#[path = "la_suite_sched.rs"]
+mod sched;
 
 struct Backing {
     flags: [u8; PRIVATE_PAGES],
@@ -72,6 +76,8 @@ struct Task {
     sid: i32,
     pgid: i32,
     clear_tid: usize,
+    child_set_tid: usize,
+    scheduling: Scheduling,
     robust: usize,
     child_info: [u8; 48],
     context: Context,
@@ -95,6 +101,8 @@ impl Task {
         sid: 1, // New suite jobs inherit the supervisor’s session and process group.
         pgid: 1,
         clear_tid: 0,
+        child_set_tid: 0,
+        scheduling: Scheduling::NORMAL,
         robust: 0,
         child_info: [0; 48],
         id: ProcessIdentity {
@@ -292,6 +300,12 @@ impl<'a> Tasks<'a> {
             suite_vm::select(slot, space);
         }
         self.active = slot;
+        let child_tid = core::mem::take(&mut self.slots[slot].child_set_tid);
+        if child_tid != 0 {
+            // The new task now owns the active user mappings (schedule_tail).
+            let tid = self.slots[slot].id.pid as i32;
+            let _ = UserMemory::store(child_tid, &tid.to_le_bytes());
+        }
         let pid = self.slots[owner].id.pid;
         // Only slots whose descriptor state was created successfully are runnable.
         fs.select_process(pid)
@@ -301,6 +315,14 @@ impl<'a> Tasks<'a> {
     }
 
     fn next_ready(&self) -> Option<usize> {
+        // Fatal delivery does kernel-side group exit. A higher-priority
+        // thread must not prevent its group from being terminated.
+        if let Some(slot) = self.slots.iter().position(Task::has_fatal_signal) {
+            return Some(slot);
+        }
+        if let Some(slot) = self.next_fifo_ready() {
+            return Some(slot);
+        }
         (1..=TASKS)
             .map(|step| (self.active + step) % TASKS)
             .find(|&slot| self.slots[slot].state == State::Ready)
@@ -341,7 +363,7 @@ impl<'a> Tasks<'a> {
                 _ => false,
             };
             if ready {
-                task.state = State::Ready;
+                task.make_ready();
                 woke = true;
             }
         }
@@ -421,6 +443,12 @@ impl<'a> Tasks<'a> {
         task.pgid = self.slots[group].pgid;
         task.child_info = [0; 48];
         task.robust = 0;
+        task.scheduling = task.scheduling.child();
+        task.child_set_tid = if args[0] & CLONE_CHILD_SETTID != 0 {
+            child_tid
+        } else {
+            0
+        };
         task.group = if thread { group } else { child };
         task.clear_tid = if args[0] & CLONE_CHILD_CLEARTID != 0 {
             child_tid
@@ -619,7 +647,7 @@ impl<'a> Tasks<'a> {
                 continue;
             }
             if Some(task.group) == parent_group && task.state == State::Waiting {
-                task.state = State::Ready;
+                task.make_ready();
             }
             if task.id.parent_pid == id.pid {
                 task.id.parent_pid = 1; // suite supervisor adopts orphans
@@ -696,8 +724,9 @@ pub(super) fn run(
         let slice_end = tasks.scheduled_at.saturating_add((hz / 100).max(4));
         let preempt = woke || now >= slice_end || tasks.reschedule_after_dispatch;
         if let Some(next) = peer
-            && dispatched
-            && preempt
+            && (tasks.slots[next].has_fatal_signal()
+                || tasks.slots[next].scheduling.priority != 0
+                || (dispatched && preempt))
         {
             tasks.switch(next, space, fs.descriptors);
             continue;
@@ -950,13 +979,8 @@ pub(super) fn run(
                 220 => match tasks.fork(args, next_pid, fs.descriptors) {
                     Ok(child) => {
                         forked += 1;
-                        tasks.switch(child, space, fs.descriptors);
-                        if args[0] & CLONE_CHILD_SETTID != 0 {
-                            // LoongArch's raw clone takes child_tid in a3. Write
-                            // in the child's active mappings before its first
-                            // user instruction, as in Linux schedule_tail.
-                            let tid = tasks.slots[child].id.pid as i32;
-                            let _ = UserMemory::store(args[3], &tid.to_le_bytes());
+                        if tasks.slots[active].scheduling.priority == 0 {
+                            tasks.switch(child, space, fs.descriptors);
                         }
                         continue;
                     }
@@ -1003,7 +1027,15 @@ pub(super) fn run(
                     tasks.slots[active].complete_syscall(pid as isize);
                     continue;
                 }
-                124 => task.complete_syscall(0), // sched_yield
+                118..=121 | 125 | 126 | 274 | 275 => {
+                    let result = tasks.scheduler_call(id, args);
+                    tasks.slots[active].complete_syscall(result.unwrap_or_else(|error| error));
+                    continue;
+                }
+                124 => {
+                    task.scheduling.at_tail();
+                    task.complete_syscall(0);
+                }
                 _ => {
                     let value = if crate::vfs::FileState::handles(id) {
                         tasks.publish_tasks(fs.descriptors, hz);
