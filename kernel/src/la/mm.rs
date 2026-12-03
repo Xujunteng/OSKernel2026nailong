@@ -176,6 +176,11 @@ impl<'a> AddressSpace<'a> {
         Ok(entry)
     }
 
+    #[cfg(feature = "la-suite")]
+    pub(crate) fn contains_user_page(&mut self, va: usize) -> bool {
+        self.user_leaf(va).is_ok()
+    }
+
     /// Change permissions while the address space is inactive; PLV3 resume
     /// flushes the TLB before using the tables again.
     #[allow(dead_code)] // Also used by future B address-space callers.

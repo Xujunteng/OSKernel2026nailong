@@ -47,6 +47,37 @@ pub fn protect_range(addr: usize, length: usize, prot: usize) -> Result<Range<us
     Ok(addr..end)
 }
 
+/// Validate Linux msync arguments and the complete virtual address range.
+pub fn sync_mapped_range(
+    [addr, length, flags, ..]: [usize; 6],
+    mut mapped: impl FnMut(usize) -> bool,
+) -> isize {
+    const MS_ASYNC: u32 = 1;
+    const MS_INVALIDATE: u32 = 2;
+    const MS_SYNC: u32 = 4;
+    let flags = flags as u32;
+    if !addr.is_multiple_of(PAGE)
+        || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
+        || flags & (MS_ASYNC | MS_SYNC) == MS_ASYNC | MS_SYNC
+    {
+        return EINVAL;
+    }
+    let Some(end) = addr
+        .checked_add(length)
+        .and_then(|end| end.checked_next_multiple_of(PAGE))
+    else {
+        return ENOMEM;
+    };
+    if !(addr..end).step_by(PAGE).all(&mut mapped) {
+        return ENOMEM;
+    }
+
+    // The VFS shares a RAM file's native backing directly with every mapping.
+    // Its only disk-backed mappings are immutable. There is no dirty storage
+    // to flush or incoherent alias to invalidate for any of these mappings.
+    0
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileMapping {
     pub fd: usize,

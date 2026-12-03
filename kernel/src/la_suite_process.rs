@@ -928,7 +928,7 @@ pub(super) fn run(
                     tasks.slots[active].complete_syscall(result);
                     continue;
                 }
-                214 | 215 | 222 | 226 => {
+                214 | 215 | 222 | 226 | 227 => {
                     task.complete_syscall(suite_vm::syscall(id, args, space, fs));
                     continue;
                 }

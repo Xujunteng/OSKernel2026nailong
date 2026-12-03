@@ -2,7 +2,7 @@
 //! Physical backing for the disk suite's heap, anonymous VMAs and mapped files.
 use super::linux_vm::{
     ARENA_PAGES, FileMapping, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, PAGE,
-    VmLayout, protect_range,
+    VmLayout, protect_range, sync_mapped_range,
 };
 use super::sysv_shm::{Attachment, SegmentPage};
 use super::{FrameTracker, PTEFlags, PageTable, PhysPageNum, VirtAddr, frame_alloc};
@@ -542,6 +542,15 @@ impl GuestVm {
     }
 
     pub(super) fn syscall(&mut self, table: &mut PageTable, id: usize, args: [usize; 6]) -> isize {
+        if id == 227 {
+            return sync_mapped_range(args, |addr| {
+                addr < super::USER_END
+                    && (self.layout.page_prot(addr).is_some()
+                        || table
+                            .translate(VirtAddr::from(addr).floor())
+                            .is_some_and(|pte| pte.flags().contains(PTEFlags::U)))
+            });
+        }
         if id == 228 || id == 229 {
             return self
                 .lock_memory(table, args[0], args[1], id == 228)

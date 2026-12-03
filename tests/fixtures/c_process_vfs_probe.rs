@@ -183,6 +183,12 @@ extern "C" fn _start() -> ! {
     unsafe {
         write_volatile((first + PAGE) as *mut u8, b'x');
     }
+    expect(sys(227, [first, PAGE + 1, 4, 0, 0, 0]), 0, 126);
+    expect(sys(227, [second, PAGE, 3, 0, 0, 0]), 0, 127);
+    expect(sys(227, [first, PAGE, 5, 0, 0, 0]), -22, 128);
+    expect(sys(227, [first, PAGE, 8, 0, 0, 0]), -22, 129);
+    expect(sys(227, [first + 1, 0, 4, 0, 0, 0]), -22, 130);
+    expect(sys(227, [first, usize::MAX, 4, 0, 0, 0]), -12, 131);
     byte(second + PAGE, b'x', 10);
     let mut value = 0u8;
     expect(
@@ -230,7 +236,11 @@ extern "C" fn _start() -> ! {
     read(fd, b'c', 26);
     byte(first, b'm', 27);
 
+    expect(sys(226, [first + PAGE, PAGE, 0, 0, 0, 0]), 0, 132);
+    expect(sys(227, [first + PAGE, PAGE, 4, 0, 0, 0]), 0, 133);
     unmap(first + PAGE, PAGE, 28);
+    expect(sys(227, [first, 3 * PAGE, 4, 0, 0, 0]), -12, 134);
+    expect(sys(227, [first + PAGE, 0, 0, 0, 0, 0]), 0, 135);
     let middle = sys(222, [first + PAGE, PAGE, 3, 0x100022, usize::MAX, 0]);
     expect(middle, (first + PAGE) as isize, 29);
     byte(middle as usize, 0, 30);
@@ -262,6 +272,7 @@ extern "C" fn _start() -> ! {
     expect(sys(62, [fd, 0, 0, 0, 0, 0]), 0, 38);
     read(fd, b'm', 39);
     close(fd, 40);
+    expect(sys(227, [first, PAGE, 4, 0, 0, 0]), 0, 136);
     byte(first, b'm', 41);
     unmap(first, PAGE, 42);
     unmap(first + 2 * PAGE, PAGE, 43);
