@@ -144,6 +144,14 @@ pub fn read_time() -> Option<[u8; 36]> {
     Some(date.rtc_time())
 }
 
+pub fn unix_resolution_nanoseconds() -> u64 {
+    if COUNTER_OFFSET.load(Ordering::Relaxed) == u64::MAX {
+        1_000_000_000
+    } else {
+        1_000_000_000u64.div_ceil(u64::from(HZ))
+    }
+}
+
 pub fn unix_nanoseconds() -> Option<u64> {
     let (date, counter) = sample()?;
     let seconds = date.unix_seconds();

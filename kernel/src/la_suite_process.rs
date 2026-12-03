@@ -15,6 +15,8 @@ mod select;
 #[path = "la_suite_socket.rs"]
 mod socket;
 const TASKS: usize = 32;
+#[path = "la_suite_platform.rs"]
+mod platform;
 #[path = "la_suite_sigframe.rs"]
 mod sigframe;
 #[path = "la_suite_threads.rs"]
@@ -871,6 +873,16 @@ pub(super) fn run(
                     } else {
                         continue;
                     }
+                }
+                114 => {
+                    let result = platform::clock_resolution(args[0] as i32, args[1], hz);
+                    task.complete_syscall(result.unwrap_or_else(|error| error));
+                    continue;
+                }
+                122 | 123 => {
+                    let result = tasks.affinity(id, args);
+                    tasks.slots[active].complete_syscall(result.unwrap_or_else(|error| error));
+                    continue;
                 }
                 153 => {
                     let now = constant_clock::ticks();
