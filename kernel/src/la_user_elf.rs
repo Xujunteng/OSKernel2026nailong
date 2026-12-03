@@ -17,9 +17,9 @@ const _: () = assert!(IMAGE_BASE + USER_REGION_BYTES <= STACK_BASE);
 
 // The suite has one bounded image store per process. Static executable segments
 // are packed in RAM independently of their linked VAs and their virtual holes.
-// The historical glibc shell needs 0x32e000 bytes of page-aligned load data.
+// The largest verified program/interpreter pair uses 1157 packed 4 KiB pages.
 #[cfg(feature = "la-suite")]
-pub const IMAGE_BYTES: usize = 4 << 20;
+pub const IMAGE_BYTES: usize = 5 << 20;
 #[cfg(not(feature = "la-suite"))]
 pub const IMAGE_BYTES: usize = USER_REGION_BYTES;
 pub const VM_BASE: usize = 0x0040_0000;
@@ -27,6 +27,12 @@ pub const VM_BASE: usize = 0x0040_0000;
 pub const VM_BYTES: usize = crate::linux_vm::ARENA_PAGES * PAGE;
 #[cfg(not(feature = "la-suite"))]
 pub const VM_BYTES: usize = 2 << 20;
+// Preserve the original reserved hole for fixed-address ELF files. A fixed
+// segment inside the optional extension caps this image's VM below that segment.
+#[cfg(feature = "la-suite")]
+const RESERVED_VM_BYTES: usize = 17 << 20;
+#[cfg(not(feature = "la-suite"))]
+const RESERVED_VM_BYTES: usize = VM_BYTES;
 pub const MAX_IMAGE_SEGMENTS: usize = linux_elf::MAX_LOAD;
 const PAGE: usize = 4096;
 
@@ -112,7 +118,7 @@ impl ImageMapping {
             let stack_end =
                 STACK_BASE + USER_REGION_BYTES + usize::from(cfg!(feature = "la-suite")) * PAGE;
             if (start < stack_end && end > STACK_BASE)
-                || (start < VM_BASE + VM_BYTES && end > VM_BASE)
+                || (start < VM_BASE + RESERVED_VM_BYTES && end > VM_BASE)
             {
                 return Err("ELF load overlaps reserved LoongArch userspace");
             }

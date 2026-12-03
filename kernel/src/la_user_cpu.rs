@@ -243,6 +243,8 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, fresh: bo
     // SAFETY: only this hart owns the active slot and PLV3 has stopped.
     let flags = unsafe { &mut *addr_of_mut!(PAGE_FLAGS) };
     if fresh {
+        #[cfg(feature = "la-suite")]
+        suite_vm::start_image(&mapping);
         for segment in mapping.segments() {
             let first = segment.offset / PAGE_SIZE;
             let pages = (segment.end - segment.start) / PAGE_SIZE;

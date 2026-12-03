@@ -10,6 +10,10 @@ pub(super) enum FutexKey {
         private: bool,
     },
     Shared(usize),
+    Sysv {
+        id: i32,
+        offset: usize,
+    },
 }
 
 fn futex_key(group: usize, address: usize, private: bool) -> Result<FutexKey, isize> {
@@ -18,6 +22,9 @@ fn futex_key(group: usize, address: usize, private: bool) -> Result<FutexKey, is
     }
     let (physical, _) = user_chunk(address, false).ok_or(-14isize)?;
     if !private && suite_vm::shared_page(address) {
+        if let Some((id, offset)) = suite_vm::shm::futex_identity(address) {
+            return Ok(FutexKey::Sysv { id, offset });
+        }
         return Ok(FutexKey::Shared(physical as usize));
     }
     Ok(FutexKey::Process {

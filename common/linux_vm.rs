@@ -7,12 +7,11 @@ use core::ops::Range;
 
 pub const PAGE: usize = 4096;
 const HEAP_PAGES: usize = 256;
-// RV keeps reservations in growable kernel metadata and backs private pages
-// on write. LA's window matches its fixed frame and per-process page pools.
+// Both disk suites reserve private anonymous mappings before committing frames.
 const MMAP_PAGES: usize = if cfg!(target_arch = "riscv64") {
     64 * 1024 * 1024 / PAGE
 } else if cfg!(target_arch = "loongarch64") {
-    16 * 1024 * 1024 / PAGE
+    48 * 1024 * 1024 / PAGE
 } else {
     256
 };
@@ -61,6 +60,7 @@ pub struct FileMapping {
 pub struct VmLayout {
     base: usize,
     program_break: usize,
+    limit: usize,
     #[cfg(not(target_arch = "riscv64"))]
     pages: [u8; PAGES],
     #[cfg(target_arch = "riscv64")]
@@ -73,6 +73,7 @@ impl VmLayout {
         Self {
             base,
             program_break: base,
+            limit: PAGES,
             #[cfg(not(target_arch = "riscv64"))]
             pages: [0; PAGES],
             #[cfg(target_arch = "riscv64")]
@@ -80,8 +81,15 @@ impl VmLayout {
         }
     }
 
+    /// Install the available page count before the first mapping of a new image.
+    #[cfg(target_arch = "loongarch64")]
+    pub fn set_page_limit(&mut self, limit: usize) {
+        assert!((HEAP_PAGES..=PAGES).contains(&limit));
+        self.limit = limit;
+    }
+
     fn ensure_metadata(&mut self, end: usize) -> Result<(), isize> {
-        debug_assert!(end <= PAGES);
+        debug_assert!(end <= self.limit);
         #[cfg(target_arch = "riscv64")]
         if end > self.pages.len() {
             self.pages
@@ -177,7 +185,7 @@ impl VmLayout {
             return EOPNOTSUPP;
         }
         let count = length.div_ceil(PAGE);
-        if count > PAGES - HEAP_PAGES {
+        if count > self.limit - HEAP_PAGES {
             return ENOMEM;
         }
         let file = if flags & MAP_ANONYMOUS != 0 {
@@ -195,7 +203,7 @@ impl VmLayout {
         let hint = addr
             .checked_sub(self.base)
             .map(|off| off / PAGE)
-            .filter(|page| (HEAP_PAGES..=PAGES - count).contains(page));
+            .filter(|page| (HEAP_PAGES..=self.limit - count).contains(page));
         let available = |page: usize| {
             self.pages
                 .get(page..)
@@ -217,7 +225,7 @@ impl VmLayout {
         } else {
             let mut run = 0;
             let mut start = None;
-            for i in HEAP_PAGES..PAGES {
+            for i in HEAP_PAGES..self.limit {
                 run = if self.pages.get(i).copied().unwrap_or(0) == 0 {
                     run + 1
                 } else {
@@ -276,7 +284,7 @@ impl VmLayout {
         };
         let start = offset / PAGE;
         let count = range.len() / PAGE;
-        if start >= PAGES || count > PAGES - start {
+        if start >= self.limit || count > self.limit - start {
             return ENOMEM;
         }
         let Some(entries) = self.pages.get_mut(start..start + count) else {
@@ -311,7 +319,7 @@ impl VmLayout {
         };
         let start = offset / PAGE;
         let count = length.div_ceil(PAGE);
-        if start >= PAGES || count > PAGES - start {
+        if start >= self.limit || count > self.limit - start {
             return EINVAL;
         }
         unmap(addr..addr + count * PAGE);

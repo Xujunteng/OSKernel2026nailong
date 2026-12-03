@@ -2,7 +2,7 @@
 //! Anonymous and file-backed pages for the single-hart LoongArch disk suite.
 //! Only the selected process has hardware leaves. All processes retain their
 //! own page lists while stopped. Shared mappings retain reference-counted
-//! frames at fork; private ones receive distinct physical pages.
+//! frames across fork; private frames split on the first write.
 use super::SuiteFiles;
 use super::suite_process::LIMIT;
 use crate::la::mm::{AddressSpace, PAGE_SIZE};
@@ -12,22 +12,33 @@ use crate::vfs::{FilePage, FileState};
 use core::ops::Range;
 use core::ptr::{NonNull, addr_of_mut};
 
+#[path = "la_suite_shm.rs"]
+pub(super) mod shm;
+
+// The shared pool can back one complete VM arena. An isolated process may
+// populate an admitted private range even when a libc buffer is growing and
+// its previous allocation is still live. Untouched pages remain lazy.
 const FRAMES: usize = ARENA_PAGES;
 const ENOMEM: isize = -12;
-const _: () = assert!(PAGE == PAGE_SIZE && FRAMES < u16::MAX as usize && LIMIT < u8::MAX as usize);
-// The ELF validator reserves this entire interval for brk and mmap.
+const _: () = assert!(PAGE == PAGE_SIZE && FRAMES < u16::MAX as usize && LIMIT < 128);
+// Fixed-address images may shorten this per-process brk/mmap interval.
 const _: () = assert!(BASE.is_multiple_of(2 << 20) && ARENA_PAGES * PAGE == VM_BYTES);
 
 #[repr(C, align(4096))]
 struct Page([u8; PAGE]);
+static ZERO: Page = Page([0; PAGE]);
 static mut DATA: [Page; FRAMES] = [const { Page([0; PAGE]) }; FRAMES];
 
 #[derive(Clone, Copy)]
 enum Backing {
     Empty,
+    // A private anonymous page whose first hardware access was a read.
+    Zero,
     PastEof,
+    Shm(u16, u8),
     // Nonzero frame ID in the private arena.
     Anon(u16),
+    Shared(u16),
     // One pin per mapping, independent of any descriptor's lifetime.
     File(FilePage),
 }
@@ -36,37 +47,81 @@ impl Backing {
     fn address(self) -> Option<NonNull<u8>> {
         match self {
             Self::Empty | Self::PastEof => None,
-            Self::Anon(id) => NonNull::new(data(id)),
+            Self::Zero => NonNull::new(ZERO.0.as_ptr().cast_mut()),
+            Self::Anon(id) | Self::Shared(id) | Self::Shm(id, _) => NonNull::new(data(id)),
             Self::File(file) => NonNull::new(file.address() as *mut u8),
         }
     }
 
-    fn release(&mut self, refs: &mut [u8; FRAMES], files: &mut FileState) {
+    fn release(&mut self, refs: &mut FramePool, files: &mut FileState) {
         match core::mem::replace(self, Self::Empty) {
-            Self::Empty | Self::PastEof => {}
-            Self::Anon(id) => refs[usize::from(id) - 1] -= 1,
+            Self::Empty | Self::Zero | Self::Shm(_, _) | Self::PastEof => {}
+            Self::Anon(id) | Self::Shared(id) => refs.release(id),
             Self::File(file) => files.release_file_page(file),
         }
     }
 }
 
 #[derive(Clone, Copy)]
-struct Pages([Backing; ARENA_PAGES]);
+struct PageBits([u64; ARENA_PAGES.div_ceil(64)]);
+
+impl PageBits {
+    const EMPTY: Self = Self([0; ARENA_PAGES.div_ceil(64)]);
+
+    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(word, &bits)| {
+            let mut bits = bits;
+            core::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(word * 64 + bit)
+            })
+        })
+    }
+
+    fn insert(&mut self, i: usize) {
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+
+    fn remove(&mut self, i: usize) {
+        self.0[i / 64] &= !(1 << (i % 64));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pages([Backing; ARENA_PAGES], PageBits);
+
+struct Frames<'a> {
+    task: usize,
+    refs: &'a mut FramePool,
+    shm: &'a mut shm::Namespace,
+}
 
 struct Manager {
     active: usize,
+    shm: shm::Namespace,
+    // Kernel copy-out cannot borrow the active AddressSpace. Publish any new
+    // or separated frames just before PLV3 resumes, unless switch remaps them.
+    refresh: PageBits,
+    needs_refresh: bool,
     layouts: [VmLayout; LIMIT],
     pages: [Pages; LIMIT],
-    refs: [u8; FRAMES],
+    refs: FramePool,
     // Stage all file pages before replacing any live mapping.
     pending: [Backing; ARENA_PAGES],
 }
 
 static mut VM: Manager = Manager {
     active: 0,
+    shm: shm::Namespace::EMPTY,
+    refresh: PageBits::EMPTY,
+    needs_refresh: false,
     layouts: [VmLayout::new(BASE); LIMIT],
-    pages: [Pages([Backing::Empty; ARENA_PAGES]); LIMIT],
-    refs: [0; FRAMES],
+    pages: [Pages([Backing::Empty; ARENA_PAGES], PageBits::EMPTY); LIMIT],
+    refs: FramePool::EMPTY,
     pending: [Backing::Empty; ARENA_PAGES],
 };
 
@@ -83,41 +138,86 @@ fn data(id: u16) -> *mut u8 {
     unsafe { addr_of_mut!(DATA[usize::from(id) - 1].0).cast() }
 }
 
-fn allocate(refs: &mut [u8; FRAMES]) -> u16 {
-    let index = refs
-        .iter()
-        .position(|&n| n == 0)
-        .expect("VM capacity preflight");
-    refs[index] = 1;
-    (index + 1) as u16
+// IDs are one-based. Unissued IDs form the initial free range; recycled IDs
+// form a singly linked list, so first-write faults never scan occupied frames.
+struct FramePool {
+    users: [u8; FRAMES],
+    recycled: [u16; FRAMES],
+    head: u16,
+    issued: u16,
+    free: usize,
+    shared: usize,
 }
 
-fn free_count(refs: &[u8; FRAMES]) -> usize {
-    refs.iter().filter(|&&n| n == 0).count()
-}
+impl FramePool {
+    // Only private and MAP_SHARED anonymous frames retain one reference per
+    // process (bounded by LIMIT). A SysV segment holds its frames once.
+    const SHARED: u8 = 0x80;
+    const EMPTY: Self = Self {
+        users: [0; FRAMES],
+        recycled: [0; FRAMES],
+        head: 0,
+        issued: 0,
+        free: FRAMES,
+        shared: 0,
+    };
 
-/// Count physical frames in the anonymous allocator. File-backed mappings
-/// use the VFS pool, and the preallocated image and stack slots lie outside
-/// both allocators. A fork can give several tasks the same shared frame.
-pub(crate) fn memory() -> crate::vfs::memory::MemoryPages {
-    with_vm(|vm| {
-        let mut shared_frames = [false; FRAMES];
-        for (layout, pages) in vm.layouts.iter().zip(&vm.pages) {
-            for (index, &backing) in pages.0.iter().enumerate() {
-                if let Backing::Anon(id) = backing
-                    && layout.page_shared(BASE + index * PAGE)
-                {
-                    shared_frames[usize::from(id) - 1] = true;
-                }
+    fn allocate(&mut self) -> Option<u16> {
+        if self.free == 0 {
+            return None;
+        }
+        let id = if self.head != 0 {
+            let id = self.head;
+            self.head = self.recycled[usize::from(id) - 1];
+            id
+        } else {
+            self.issued += 1;
+            self.issued
+        };
+        self.free -= 1;
+        self.users[usize::from(id) - 1] = 1;
+        Some(id)
+    }
+
+    fn allocate_shared(&mut self) -> Option<u16> {
+        let id = self.allocate()?;
+        self.users[usize::from(id) - 1] |= Self::SHARED;
+        self.shared += 1;
+        Some(id)
+    }
+
+    fn users(&self, id: u16) -> u8 {
+        self.users[usize::from(id) - 1] & !Self::SHARED
+    }
+
+    fn retain(&mut self, id: u16) {
+        debug_assert!(self.users(id) > 0 && self.users(id) < LIMIT as u8);
+        self.users[usize::from(id) - 1] += 1;
+    }
+
+    fn release(&mut self, id: u16) {
+        let i = usize::from(id) - 1;
+        debug_assert_ne!(self.users(id), 0);
+        self.users[i] -= 1;
+        if self.users(id) == 0 {
+            if self.users[i] & Self::SHARED != 0 {
+                self.shared -= 1;
             }
+            self.users[i] = 0;
+            self.recycled[i] = self.head;
+            self.head = id;
+            self.free += 1;
         }
-        let shared = shared_frames.iter().filter(|&&used| used).count();
-        crate::vfs::memory::MemoryPages {
-            total: FRAMES,
-            free: free_count(&vm.refs),
-            shared,
-            cached: shared, // Linux includes resident shmem pages in Cached.
-        }
+    }
+}
+
+/// Physical anonymous frames. File cache, ELF images and stacks are separate.
+pub(crate) fn memory() -> crate::vfs::memory::MemoryPages {
+    with_vm(|vm| crate::vfs::memory::MemoryPages {
+        total: FRAMES,
+        free: vm.refs.free,
+        shared: vm.refs.shared,
+        cached: vm.refs.shared,
     })
 }
 
@@ -131,19 +231,34 @@ fn install(space: &mut AddressSpace<'_>, va: usize, backing: Backing, prot: u8) 
 }
 
 impl Pages {
+    fn set(&mut self, index: usize, backing: Backing) {
+        self.0[index] = backing;
+        if matches!(backing, Backing::Empty) {
+            self.1.remove(index);
+        } else {
+            self.1.insert(index);
+        }
+    }
+
     fn reset_range(
         &mut self,
         range: Range<usize>,
-        refs: &mut [u8; FRAMES],
+        frames: &mut Frames<'_>,
         space: &mut AddressSpace<'_>,
         files: &mut FileState,
     ) {
         for va in range.step_by(PAGE) {
-            let slot = &mut self.0[(va - BASE) / PAGE];
-            if !matches!(slot, Backing::Empty) {
-                let _ = space.unmap_user(va);
-                slot.release(refs, files);
+            let index = (va - BASE) / PAGE;
+            let slot = &mut self.0[index];
+            if matches!(slot, Backing::Empty) {
+                continue;
             }
+            let _ = space.unmap_user(va);
+            if let Backing::Shm(_, attach) = *slot {
+                frames.shm.unmap_page(frames.task, attach, frames.refs);
+            }
+            slot.release(frames.refs, files);
+            self.1.remove(index);
         }
     }
 
@@ -152,88 +267,183 @@ impl Pages {
         range: Range<usize>,
         prot: Option<u8>,
         shared: bool,
-        refs: &mut [u8; FRAMES],
+        frames: &mut Frames<'_>,
         space: &mut AddressSpace<'_>,
         files: &mut FileState,
     ) -> Result<(), isize> {
+        // Shared anonymous pages need an identity that survives fork even
+        // before access. Empty private pages are implicit in the VM layout.
         let first = (range.start - BASE) / PAGE;
         let last = (range.end - BASE) / PAGE;
-        // Keep a shared anonymous frame across fork even if both processes
-        // initially have PROT_NONE. Private inaccessible pages can be lazy.
-        let backed = prot.filter(|&access| shared || access != 0);
-        // MAP_FIXED may reclaim private pages from the replaced interval.
-        // Preflight before touching either backing or PTEs preserves the
-        // former mapping on ENOMEM, including shared frames held by children.
+        let backed = prot.filter(|_| shared);
         if backed.is_some() {
             let reclaimed = self.0[first..last]
                 .iter()
-                .filter(|slot| matches!(slot, Backing::Anon(id) if refs[usize::from(*id) - 1] == 1))
+                .filter(|slot| matches!(slot, Backing::Anon(id) | Backing::Shared(id) if frames.refs.users(*id) == 1))
                 .count();
-            if free_count(refs) + reclaimed < last - first {
+            if frames.refs.free + reclaimed < last - first {
                 return Err(ENOMEM);
             }
         }
-        self.reset_range(range.clone(), refs, space, files);
+        self.reset_range(range.clone(), frames, space, files);
         if let Some(prot) = backed {
-            for (offset, slot) in self.0[first..last].iter_mut().enumerate() {
-                let id = allocate(refs);
+            for (index, va) in (first..last).zip(range.step_by(PAGE)) {
+                let id = frames
+                    .refs
+                    .allocate_shared()
+                    .expect("shared range preflight");
                 // SAFETY: this freshly allocated page is exclusive and not yet mapped.
                 unsafe { data(id).write_bytes(0, PAGE) };
-                *slot = Backing::Anon(id);
-                install(space, range.start + offset * PAGE, *slot, prot);
+                self.set(index, Backing::Shared(id));
+                install(space, va, self.0[index], prot);
             }
         }
         Ok(())
     }
 
     fn protect(
-        &mut self,
+        &self,
         range: Range<usize>,
         prot: u8,
-        refs: &mut [u8; FRAMES],
+        frames: &Frames<'_>,
         space: &mut AddressSpace<'_>,
     ) -> Result<(), isize> {
-        let slots = &mut self.0[(range.start - BASE) / PAGE..(range.end - BASE) / PAGE];
-        if prot & 2 != 0
-            && slots
-                .iter()
-                .any(|s| matches!(s, Backing::File(f) if !f.may_write))
-        {
-            return Err(-13); // EACCES, including when the original fd has been closed.
+        let slots = &self.0[(range.start - BASE) / PAGE..(range.end - BASE) / PAGE];
+        if slots.iter().any(|slot| match slot {
+            Backing::File(f) => prot & 2 != 0 && !f.may_write,
+            Backing::Shm(_, attach) => !frames.shm.allows(frames.task, *attach, prot),
+            _ => false,
+        }) {
+            return Err(-13); // EACCES, without changing any page.
         }
-        let missing = slots.iter().filter(|s| matches!(s, Backing::Empty)).count();
-        if prot != 0 && free_count(refs) < missing {
-            return Err(ENOMEM);
-        }
-        for (va, slot) in range.step_by(PAGE).zip(slots) {
-            if prot != 0 && matches!(slot, Backing::Empty) {
-                let id = allocate(refs);
-                // SAFETY: a newly reserved anonymous frame has no live aliases.
-                unsafe { data(id).write_bytes(0, PAGE) };
-                *slot = Backing::Anon(id);
+        for (va, &slot) in range.step_by(PAGE).zip(slots) {
+            if !matches!(slot, Backing::Empty) {
+                let _ = space.unmap_user(va);
+                install(space, va, slot, physical_prot(slot, prot, frames.refs));
             }
-            let _ = space.unmap_user(va);
-            install(space, va, *slot, prot);
         }
         Ok(())
     }
 
     fn detach(&self, space: &mut AddressSpace<'_>) {
-        for (index, page) in self.0.iter().enumerate() {
-            if !matches!(page, Backing::Empty) {
-                let _ = space.unmap_user(BASE + index * PAGE);
-            }
+        for index in self.1.indices() {
+            let _ = space.unmap_user(BASE + index * PAGE);
         }
+    }
+}
+
+fn physical_prot(slot: Backing, prot: u8, refs: &FramePool) -> u8 {
+    match slot {
+        Backing::Zero => prot & !2,
+        Backing::Anon(id) if refs.users(id) > 1 => prot & !2,
+        _ => prot,
     }
 }
 
 impl Manager {
     fn discard(&mut self, task: usize, files: &mut FileState) {
-        for slot in &mut self.pages[task].0 {
-            slot.release(&mut self.refs, files);
+        self.shm.discard(task, &mut self.refs);
+        let pages = &mut self.pages[task];
+        for i in pages.1.indices() {
+            pages.0[i].release(&mut self.refs, files);
         }
+        pages.1 = PageBits::EMPTY;
         self.layouts[task] = VmLayout::new(BASE);
     }
+
+    fn mark_refresh(&mut self, index: usize) {
+        self.refresh.insert(index);
+        self.needs_refresh = true;
+    }
+
+    fn install_page(&self, index: usize, space: &mut AddressSpace<'_>) {
+        let va = BASE + index * PAGE;
+        let slot = self.pages[self.active].0[index];
+        if let Some(prot) = self.layouts[self.active].page_prot(va) {
+            install(space, va, slot, physical_prot(slot, prot, &self.refs));
+        }
+    }
+
+    /// Resolve permitted access to an already reserved page. Unwritten
+    /// private pages read as zero. Only a writer allocates a private frame.
+    fn materialize(&mut self, index: usize, write: bool) -> Option<Backing> {
+        let slot = self.pages[self.active].0[index];
+        let source = match slot {
+            Backing::Empty if !write => {
+                self.pages[self.active].set(index, Backing::Zero);
+                return Some(Backing::Zero);
+            }
+            Backing::Empty | Backing::Zero if write => None,
+            Backing::Anon(id) if write && self.refs.users(id) > 1 => Some(id),
+            Backing::PastEof => return None,
+            other => return Some(other),
+        };
+        let id = self.refs.allocate()?;
+        // SAFETY: the new frame is exclusive; any source remains pinned by
+        // another private mapping for the whole copy.
+        unsafe {
+            if let Some(source) = source {
+                data(source).copy_to_nonoverlapping(data(id), PAGE);
+                self.refs.release(source);
+            } else {
+                data(id).write_bytes(0, PAGE);
+            }
+        }
+        self.pages[self.active].set(index, Backing::Anon(id));
+        self.mark_refresh(index);
+        Some(Backing::Anon(id))
+    }
+}
+
+/// Fixed ELF segments above the historical VM window retain their addresses.
+pub(super) fn start_image(mapping: &crate::la_user_elf::ImageMapping) {
+    let end = mapping
+        .segments()
+        .iter()
+        .map(|s| s.start)
+        .filter(|va| (BASE..BASE + VM_BYTES).contains(va))
+        .min()
+        .unwrap_or(BASE + VM_BYTES);
+    with_vm(|vm| vm.layouts[vm.active].set_page_limit((end - BASE) / PAGE));
+}
+
+pub(super) fn refresh(space: &mut AddressSpace<'_>) {
+    with_vm(|vm| {
+        if vm.needs_refresh {
+            for i in vm.refresh.indices() {
+                let _ = space.unmap_user(BASE + i * PAGE);
+                vm.install_page(i, space);
+            }
+            vm.refresh = PageBits::EMPTY;
+            vm.needs_refresh = false;
+        }
+    });
+}
+
+/// Retry a permitted missing-page or write-protection fault. Illegal reads,
+/// writes and instruction fetches continue to the existing signal path.
+pub(super) fn resolve_fault(address: usize, ecode: usize, space: &mut AddressSpace<'_>) -> bool {
+    let access = match ecode {
+        1 => 1,
+        2 | 4 => 2,
+        3 => 4,
+        _ => return false,
+    };
+    with_vm(|vm| {
+        let Some(prot) = vm.layouts[vm.active].page_prot(address) else {
+            return false;
+        };
+        if prot & access == 0 {
+            return false;
+        }
+        let i = (address - BASE) / PAGE;
+        if vm.materialize(i, access == 2).is_none() {
+            return false;
+        }
+        let _ = space.unmap_user(BASE + i * PAGE);
+        vm.install_page(i, space);
+        true
+    })
 }
 
 pub(super) fn finish(space: &mut AddressSpace<'_>, files: &mut FileState) {
@@ -244,6 +454,9 @@ pub(super) fn finish(space: &mut AddressSpace<'_>, files: &mut FileState) {
             vm.discard(task, files);
         }
         vm.active = 0;
+        vm.refresh = PageBits::EMPTY;
+        vm.needs_refresh = false;
+        vm.shm.finish(&mut vm.refs);
     });
 }
 
@@ -253,7 +466,7 @@ fn stage_file_pages(
     shared: bool,
     prot: u8,
     pending: &mut [Backing],
-    refs: &mut [u8; FRAMES],
+    refs: &mut FramePool,
 ) -> Result<(), isize> {
     let (meta, _) =
         files
@@ -271,10 +484,7 @@ fn stage_file_pages(
         } else if offset as u64 >= meta.size {
             *slot = Backing::PastEof;
         } else {
-            if !refs.contains(&0) {
-                return Err(ENOMEM);
-            }
-            let id = allocate(refs);
+            let id = refs.allocate().ok_or(ENOMEM)?;
             *slot = Backing::Anon(id);
             // SAFETY: this reserved frame is unpublished and exclusively owned by pending.
             let dst = unsafe { &mut *data(id).cast::<[u8; PAGE]>() };
@@ -309,13 +519,17 @@ pub(super) fn syscall(
         let task = vm.active;
         let pages = &mut vm.pages[task];
         let layout = &mut vm.layouts[task];
-        let refs = &mut vm.refs;
+        let mut frames = Frames {
+            task,
+            refs: &mut vm.refs,
+            shm: &mut vm.shm,
+        };
         match id {
             214 => layout.brk(args[0], |r, p| {
-                pages.replace(r, p, false, refs, space, files.descriptors)
+                pages.replace(r, p, false, &mut frames, space, files.descriptors)
             }) as isize,
             215 => layout.munmap(args[0], args[1], |r| {
-                pages.reset_range(r, refs, space, files.descriptors)
+                pages.reset_range(r, &mut frames, space, files.descriptors)
             }),
             222 => layout.mmap(args, |r, prot, file| {
                 let Some(file) = file else {
@@ -323,85 +537,114 @@ pub(super) fn syscall(
                         r,
                         Some(prot),
                         args[3] & 3 == MAP_SHARED,
-                        refs,
+                        &mut frames,
                         space,
                         files.descriptors,
                     );
                 };
                 let pending = &mut vm.pending[..r.len() / PAGE];
-                if let Err(err) =
-                    stage_file_pages(files, file, args[3] & 3 == MAP_SHARED, prot, pending, refs)
-                {
+                if let Err(err) = stage_file_pages(
+                    files,
+                    file,
+                    args[3] & 3 == MAP_SHARED,
+                    prot,
+                    pending,
+                    frames.refs,
+                ) {
                     for page in pending.iter_mut() {
-                        page.release(refs, files.descriptors);
+                        page.release(frames.refs, files.descriptors);
                     }
                     return Err(err);
                 }
-                pages.reset_range(r.clone(), refs, space, files.descriptors);
+                pages.reset_range(r.clone(), &mut frames, space, files.descriptors);
                 for (va, page) in r.step_by(PAGE).zip(pending) {
                     let backing = core::mem::replace(page, Backing::Empty);
-                    pages.0[(va - BASE) / PAGE] = backing;
+                    pages.set((va - BASE) / PAGE, backing);
                     install(space, va, backing, prot);
                 }
                 Ok(())
             }),
             226 => layout.mprotect(args[0], args[1], args[2], |range, prot| {
-                pages.protect(range, prot, refs, space)
+                pages.protect(range, prot, &frames, space)
             }),
             _ => unreachable!(),
         }
     })
 }
 
-pub(super) fn fork(child: usize, files: &mut FileState) -> Result<(), isize> {
+/// The two optional TID writes can each straddle a page boundary.
+pub(super) struct ForkTidPages([usize; 4]);
+
+pub(super) fn fork_tid_pages(
+    parent_tid: Option<usize>,
+    child_tid: Option<usize>,
+) -> Result<ForkTidPages, isize> {
     with_vm(|vm| {
-        let parent = vm.active;
-        let layout = &vm.layouts[parent];
-        let needed = vm.pages[parent]
-            .0
-            .iter()
-            .enumerate()
-            .filter(|&(i, slot)| {
-                matches!(slot, Backing::Anon(_)) && !layout.page_shared(BASE + i * PAGE)
-            })
-            .count();
-        if free_count(&vm.refs) < needed {
-            return Err(ENOMEM);
+        let mut pages = [ARENA_PAGES; 4];
+        let mut count = 0;
+        for address in [parent_tid, child_tid].into_iter().flatten() {
+            let first = address / PAGE;
+            let last = (address + core::mem::size_of::<i32>() - 1) / PAGE;
+            for i in (first..=last).filter_map(|p| p.checked_sub(BASE / PAGE)) {
+                if matches!(vm.pages[vm.active].0.get(i), Some(Backing::Anon(_)))
+                    && !pages[..count].contains(&i)
+                {
+                    pages[count] = i;
+                    count += 1;
+                }
+            }
         }
-        vm.layouts[child] = vm.layouts[parent];
-        for i in 0..ARENA_PAGES {
-            vm.pages[child].0[i] = match vm.pages[parent].0[i] {
-                Backing::Empty => Backing::Empty,
-                Backing::PastEof => Backing::PastEof,
-                Backing::File(page) => {
-                    files.retain_file_page(page);
-                    Backing::File(page)
-                }
-                Backing::Anon(source) if vm.layouts[parent].page_shared(BASE + i * PAGE) => {
-                    vm.refs[usize::from(source) - 1] += 1;
-                    Backing::Anon(source)
-                }
-                Backing::Anon(source) => {
-                    let target = allocate(&mut vm.refs);
-                    // SAFETY: PLV3 is stopped. A new frame cannot alias a live source.
-                    unsafe { data(source).copy_to_nonoverlapping(data(target), PAGE) };
-                    Backing::Anon(target)
-                }
-            };
+        if count > vm.refs.free {
+            Err(ENOMEM)
+        } else {
+            Ok(ForkTidPages(pages))
         }
-        Ok(())
     })
 }
 
-pub(super) fn select(task: usize, space: &mut AddressSpace<'_>) {
+pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages, files: &mut FileState) {
     with_vm(|vm| {
-        vm.pages[vm.active].detach(space);
-        vm.active = task;
-        for (i, &backing) in vm.pages[task].0.iter().enumerate() {
-            if !matches!(backing, Backing::Empty) {
-                let va = BASE + i * PAGE;
-                install(space, va, backing, vm.layouts[task].page_prot(va).unwrap());
+        let parent = vm.active;
+        vm.layouts[child] = vm.layouts[parent];
+        let resident = vm.pages[parent].1;
+        for index in resident.indices() {
+            let slot = vm.pages[parent].0[index];
+            match slot {
+                Backing::Shared(id) => vm.refs.retain(id),
+                Backing::Anon(id) if tids.0.contains(&index) => {
+                    // Split both sides before publishing the child. Its first
+                    // dispatch can then deliver CHILD_SETTID even if another
+                    // process has consumed every remaining frame in the meantime.
+                    let frame = vm.refs.allocate().expect("fork TID pages preflight");
+                    // SAFETY: the new frame is exclusive and id remains pinned by the parent.
+                    unsafe { data(id).copy_to_nonoverlapping(data(frame), PAGE) };
+                    vm.pages[child].set(index, Backing::Anon(frame));
+                    continue;
+                }
+                Backing::Anon(id) => {
+                    vm.refs.retain(id);
+                    if vm.refs.users(id) == 2 {
+                        // Revoke the parent's writable leaf before it can run.
+                        vm.mark_refresh(index);
+                    }
+                }
+                Backing::File(page) => files.retain_file_page(page),
+                _ => {}
             }
+            vm.pages[child].set(index, slot);
+        }
+        vm.shm.fork(parent, child, pid as u32);
+    });
+}
+
+pub(super) fn select(task: usize, space: &mut AddressSpace<'_>) {
+    // The process switch has just cleared and rebuilt the image page tables.
+    with_vm(|vm| {
+        vm.active = task;
+        vm.refresh = PageBits::EMPTY;
+        vm.needs_refresh = false;
+        for i in vm.pages[task].1.indices() {
+            vm.install_page(i, space);
         }
     });
 }
@@ -410,13 +653,6 @@ pub(super) fn exit(space: &mut AddressSpace<'_>, files: &mut FileState) {
     with_vm(|vm| {
         vm.pages[vm.active].detach(space);
         vm.discard(vm.active, files);
-    });
-}
-
-pub(super) fn discard(task: usize, files: &mut FileState) {
-    with_vm(|vm| {
-        debug_assert_ne!(task, vm.active);
-        vm.discard(task, files);
     });
 }
 
@@ -452,7 +688,14 @@ pub(super) fn chunk(va: usize, write: bool) -> Option<(*mut u8, usize)> {
             return None;
         }
         let offset = va % PAGE;
-        let backing = vm.pages[task].0[(va - BASE) / PAGE].address()?;
+        let index = (va - BASE) / PAGE;
+        // Reading an untouched reservation needs neither a frame nor a leaf.
+        let backing = if !write && matches!(vm.pages[task].0[index], Backing::Empty) {
+            Backing::Zero
+        } else {
+            vm.materialize(index, write)?
+        }
+        .address()?;
         // SAFETY: page_prot succeeded and the offset is strictly within this page.
         Some((unsafe { backing.as_ptr().add(offset) }, PAGE - offset))
     })

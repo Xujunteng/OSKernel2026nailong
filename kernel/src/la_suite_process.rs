@@ -411,11 +411,12 @@ impl<'a> Tasks<'a> {
         let group = self.slots[self.active].group;
         let parent = self.slots[group].id.pid;
         if !thread {
-            suite_vm::fork(child, fs)?;
-            if let Err(error) = fs.fork_process(parent, pid) {
-                suite_vm::discard(child, fs);
-                return Err(error);
-            }
+            let tids = suite_vm::fork_tid_pages(
+                (args[0] & PARENT_SETTID != 0).then_some(args[2]),
+                (args[0] & CLONE_CHILD_SETTID != 0).then_some(child_tid),
+            )?;
+            fs.fork_process(parent, pid)?;
+            suite_vm::fork(child, pid, tids, fs);
             self.save(child);
             self.actions[child] = self.actions[group];
             fs.proc_fork(group, child);
@@ -724,6 +725,7 @@ pub(super) fn run(
         }
         let tgid = tasks.slots[tasks.slots[active].group].id.pid;
         let task = &mut tasks.slots[active];
+        suite_vm::refresh(space);
         let entered_at = constant_clock::ticks();
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
         let event = unsafe { trap::resume_for(space, &mut task.context, interval) };
@@ -740,6 +742,8 @@ pub(super) fn run(
         if event.is_timer() {
             // PC already identifies the interrupted instruction. The common
             // dispatch path wakes due sleepers without advancing that PC.
+        } else if suite_vm::resolve_fault(event.badv, event.code, space) {
+            continue; // Retry the instruction using the newly installed leaf.
         } else if event.code != 11 || matches!(id, 93 | 94) {
             let (stop, status) = if event.code == 11 {
                 let code = (args[0] & 0xff) as i32;
@@ -939,6 +943,10 @@ pub(super) fn run(
                     let info = fs.descriptors.memory().sysinfo(uptime, procs as u16);
                     let result = UserMemory::store(args[0], &info).map_or_else(|e| e, |()| 0);
                     tasks.slots[active].complete_syscall(result);
+                    continue;
+                }
+                194..=197 => {
+                    task.complete_syscall(suite_vm::shm::syscall(id, args, tgid, space, fs));
                     continue;
                 }
                 214 | 215 | 222 | 226 => {
