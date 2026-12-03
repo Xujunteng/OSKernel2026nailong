@@ -105,3 +105,5 @@ LA musl libctest 的装载、进程资源、线程和信号适配沿用本队的
 2026-11-29，LA musl iperf 适配沿用仓库已有的 smoltcp 0.12.0、回环设备、字符设备和启动熵源。socket 选项、UDP 分发、LA 会话与 pselect6/ppoll、调度时间片和探针由团队按 GPL-3.0-only 编写。历史盘中的 ESnet iperf3 作为未修改的用户程序运行；竞赛制盘代码固定于 `4b40ee92`，公开判分器固定于 `d1bb3a3c`。未新增第三方实现或构建依赖。[Linux socket 选项](https://man7.org/linux/man-pages/man7/socket.7.html) · [Linux pselect6](https://man7.org/linux/man-pages/man2/pselect.2.html) · [复现与判分口径](docs/b-la-musl-iperf.md)
 
 2026-11-29，RV cyclictest 的用户态 ABI、FIFO 派发、时钟与内存驻留适配及探针由团队按 GPL-3.0-only 编写，复用本仓 rCore ch5 调度入口、既有单 hart 定时器、RTC 和 Sv39 映射。历史盘 rt-tests、hackbench 与公开判分器只用于验证，均保持原样，未新增构建依赖。[Linux v6.12 调度接口](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/syscalls.c) · [Linux v6.12 内存锁定](https://github.com/torvalds/linux/blob/v6.12/mm/mlock.c) · [测试分工与复现命令](docs/b-rv-musl-cyclictest.md)
+
+2026-12-04，C 的 RAM 普通文件创建与双架构映射同步为团队 GPL-3.0-only 实现。创建权限掩码和 msync 参数、映射范围语义对照 Linux v6.12。探针为本队源码，原盘 LTP 未改动。 [Linux 文件创建](https://github.com/torvalds/linux/blob/v6.12/fs/namei.c) · [Linux 映射同步](https://github.com/torvalds/linux/blob/v6.12/mm/msync.c)
