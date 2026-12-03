@@ -83,6 +83,27 @@ fn permissions(cwd: usize) {
     expect(syscall(57, [dirfd, 0, 0, 0, 0]), 0, 57);
 }
 
+fn creation_mode(cwd: usize) {
+    let name = c"create-mode".as_ptr() as usize;
+    let mut stat = [0u32; 32];
+    let output = stat.as_mut_ptr() as usize;
+    let fd = syscall(56, [cwd, name, 0o302, 0o47744, 0]);
+    if fd < 0 {
+        finish(68);
+    }
+    expect(syscall(80, [fd as usize, output, 0, 0, 0]), 0, 69);
+    expect(stat[4] as isize, 0o107744, 70);
+    expect(syscall(57, [fd as usize, 0, 0, 0, 0]), 0, 71);
+    // O_CREAT on an existing inode does not apply the supplied mode.
+    let fd = syscall(56, [cwd, name, 0o100, 0o600, 0]);
+    if fd < 0 {
+        finish(72);
+    }
+    expect(syscall(80, [fd as usize, output, 0, 0, 0]), 0, 73);
+    expect(stat[4] as isize, 0o107744, 74);
+    expect(syscall(57, [fd as usize, 0, 0, 0, 0]), 0, 75);
+}
+
 fn exchange(cwd: usize) {
     let left = c"meta-dir/file".as_ptr() as usize;
     let right = c"exchange-file".as_ptr() as usize;
@@ -252,6 +273,7 @@ extern "C" fn _start() -> ! {
     expect(syscall(62, [fd, 0, 1, 0, 0]), 27, 10);
     expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 11);
     permissions(cwd);
+    creation_mode(cwd);
     exchange(cwd);
     let marker = b"C VFS probe verified bytes and offset\n";
     expect(

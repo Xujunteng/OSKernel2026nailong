@@ -1371,7 +1371,9 @@ impl FileState {
                 let inode = if fat::contains(parent) {
                     self.mount.get_mut().create(fs.storage(), parent, name)?
                 } else {
-                    self.ram.add(parent, name, 0x8000 | mode & 0o777)?
+                    // Linux keeps the requested special bits when the caller
+                    // has the suite's root credentials. The file type is fixed.
+                    self.ram.add(parent, name, 0o100000 | mode & 0o7777)?
                 };
                 self.metadata(fs, inode)?
             }
