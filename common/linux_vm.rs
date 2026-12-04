@@ -51,6 +51,7 @@ pub fn protect_range(addr: usize, length: usize, prot: usize) -> Result<Range<us
 pub fn sync_mapped_range(
     [addr, length, flags, ..]: [usize; 6],
     mut mapped: impl FnMut(usize) -> bool,
+    locked: impl FnOnce(Range<usize>) -> bool,
 ) -> isize {
     const MS_ASYNC: u32 = 1;
     const MS_INVALIDATE: u32 = 2;
@@ -68,6 +69,9 @@ pub fn sync_mapped_range(
     else {
         return ENOMEM;
     };
+    if flags & MS_INVALIDATE != 0 && locked(addr..end) {
+        return -16; // EBUSY
+    }
     if !(addr..end).step_by(PAGE).all(&mut mapped) {
         return ENOMEM;
     }

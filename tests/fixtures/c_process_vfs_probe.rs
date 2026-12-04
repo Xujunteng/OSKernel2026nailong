@@ -167,11 +167,38 @@ fn large_transfer() {
     );
 }
 
+#[cfg(all(target_arch = "riscv64", not(any(exec_parent, exec_child))))]
+fn locked_mapping() {
+    let map = sys(222, [0, 3 * PAGE, 3, 0x22, usize::MAX, 0]);
+    if map <= 0 {
+        finish(137);
+    }
+    let base = map as usize;
+    let middle = base + PAGE;
+    expect(sys(228, [base, 3 * PAGE, 0, 0, 0, 0]), 0, 138);
+    expect(sys(227, [base, 3 * PAGE, 6, 0, 0, 0]), -16, 139);
+    expect(sys(227, [base, 3 * PAGE, 4, 0, 0, 0]), 0, 140);
+    expect(sys(229, [middle + 1, 1, 0, 0, 0, 0]), 0, 141);
+    expect(sys(227, [middle, PAGE, 6, 0, 0, 0]), 0, 142);
+    expect(sys(227, [middle, PAGE + 1, 2, 0, 0, 0]), -16, 143);
+    expect(sys(226, [base, PAGE, 0, 0, 0, 0]), 0, 144);
+    expect(sys(227, [base, PAGE, 6, 0, 0, 0]), -16, 145);
+    unmap(base, PAGE, 146);
+    let tail = base + 2 * PAGE;
+    expect(sys(222, [tail, PAGE, 3, 0x32, usize::MAX, 0]), tail as isize, 147);
+    expect(sys(227, [middle, 2 * PAGE, 6, 0, 0, 0]), 0, 148);
+    expect(sys(222, [base, PAGE, 3, 0x100022, usize::MAX, 0]), map, 149);
+    expect(sys(227, [base, PAGE, 6, 0, 0, 0]), 0, 150);
+    unmap(base, 3 * PAGE, 151);
+}
+
 #[cfg(not(any(exec_parent, exec_child)))]
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     chdir(c"/parent", 1);
     large_transfer();
+    #[cfg(target_arch = "riscv64")]
+    locked_mapping();
     let fd = file(c"data", 0o102, 2);
     expect(sys(64, [fd, b"abc".as_ptr() as usize, 3, 0, 0, 0]), 3, 3);
     truncate(fd, 3 * PAGE, 4);
@@ -206,12 +233,20 @@ extern "C" fn _start() -> ! {
     );
     byte(first + 2 * PAGE, b'z', 14);
     read(fd, b'a', 15);
+    #[cfg(target_arch = "riscv64")]
+    {
+        expect(sys(228, [first, PAGE, 0, 0, 0, 0]), 0, 152);
+        expect(sys(227, [first, PAGE, 6, 0, 0, 0]), -16, 153);
+        expect(sys(227, [second, PAGE, 6, 0, 0, 0]), 0, 154);
+    }
 
     let child = sys(220, [17, 0, 0, 0, 0, 0]);
     if child < 0 {
         finish(16);
     }
     if child == 0 {
+        #[cfg(target_arch = "riscv64")]
+        expect(sys(227, [first, PAGE, 6, 0, 0, 0]), 0, 155);
         getcwd(b"/parent\0", 17);
         read(fd, b'b', 18);
         chdir(c"/child", 19);
@@ -235,6 +270,12 @@ extern "C" fn _start() -> ! {
     getcwd(b"/parent\0", 25);
     read(fd, b'c', 26);
     byte(first, b'm', 27);
+    #[cfg(target_arch = "riscv64")]
+    {
+        expect(sys(227, [first, PAGE, 6, 0, 0, 0]), -16, 156);
+        expect(sys(229, [first, PAGE, 0, 0, 0, 0]), 0, 157);
+        expect(sys(227, [first, PAGE, 6, 0, 0, 0]), 0, 158);
+    }
 
     expect(sys(226, [first + PAGE, PAGE, 0, 0, 0, 0]), 0, 132);
     expect(sys(227, [first + PAGE, PAGE, 4, 0, 0, 0]), 0, 133);
