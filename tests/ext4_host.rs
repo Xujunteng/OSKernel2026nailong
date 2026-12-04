@@ -1330,6 +1330,9 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
     let dir = files.syscall::<HostUser, _>(&mut fs, 56, [root as usize, 16, 0o200000, 0, 0, 0]);
     assert!(dir >= 0);
 
+    HostUser::store(48, b"sys/kernel\0").unwrap();
+    let kernel = files.syscall::<HostUser, _>(&mut fs, 56, [dir as usize, 48, 0o200000, 0, 0, 0]);
+    assert!(kernel >= 0);
     let mut entries = |fd: usize, expected: &[(&[u8], u8)]| {
         for &(name, kind) in expected {
             // Give each call exactly one record to exercise the directory cookie.
@@ -1347,7 +1350,14 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
         );
     };
     entries(root as usize, &[(b"proc", 4), (b"tmp", 4)]);
-    entries(dir as usize, &[(b".", 4), (b"..", 4), (b"mounts", 8)]);
+    entries(
+        dir as usize,
+        &[(b".", 4), (b"..", 4), (b"mounts", 8), (b"sys", 4)],
+    );
+    entries(
+        kernel as usize,
+        &[(b".", 4), (b"..", 4), (b"pid_max", 8), (b"tainted", 8)],
+    );
     HostUser::store(32, b"meminfo\0").unwrap();
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 56, [dir as usize, 32, 0, 0, 0, 0]),
