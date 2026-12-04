@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Check wait4's LP64 rusage against CPU time reported by times(2).
-use super::{check, close, finish, fork, pid, pipe, receive, send, start_thread, sys, sys4, wait};
-use core::fmt::{self, Write};
+use super::{
+    Stdout, check, close, finish, fork, pid, pipe, receive, send, start_thread, sys, sys4, wait,
+};
+use core::fmt::Write;
 
 fn times() -> [i64; 4] {
     let mut tms = [-1; 4];
@@ -28,17 +30,6 @@ extern "C" fn burn_cpu(_: isize) -> ! {
 fn timeval_us(seconds: i64, micros: i64) -> i64 {
     check(seconds >= 0 && (0..1_000_000).contains(&micros), 103);
     seconds * 1_000_000 + micros
-}
-
-struct Stdout;
-impl Write for Stdout {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        if sys(64, 1, s.as_ptr() as isize, s.len() as isize) == s.len() as isize {
-            Ok(())
-        } else {
-            Err(fmt::Error)
-        }
-    }
 }
 
 pub(super) fn verify() {

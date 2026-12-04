@@ -4,7 +4,8 @@
 use super::*;
 
 const INFO: usize = 128;
-const MASK: usize = INFO + 40;
+const UC_STACK: usize = INFO + 16;
+const MASK: usize = UC_STACK + altstack::WIRE_SIZE;
 const MCONTEXT: usize = INFO + 176;
 const EXT: usize = MCONTEXT + 272;
 const FPU: usize = EXT + 16;
@@ -44,12 +45,19 @@ impl Task {
         action: crate::la_signals::Action,
         return_mask: u64,
     ) -> Result<(), isize> {
-        let addr = self.context.regs[3].checked_sub(FRAME).ok_or(-14isize)? & !15;
+        let addr = self
+            .altstack
+            .frame_address(
+                self.context.regs[3],
+                action.flags & crate::la_signals::SA_ONSTACK != 0,
+                FRAME,
+            )
+            .ok_or(-14isize)?;
         let mut frame = [0; FRAME];
         let ctx = &self.context;
         self.signals.info(signal).write(signal, &mut frame[..INFO]);
         frame[MASK..MASK + 8].copy_from_slice(&return_mask.to_le_bytes());
-        frame[INFO + 24..INFO + 28].copy_from_slice(&2u32.to_le_bytes()); // disabled alternate stack
+        frame[UC_STACK..MASK].copy_from_slice(&self.altstack.encode());
         frame[MCONTEXT..MCONTEXT + 8].copy_from_slice(&ctx.pc.to_le_bytes());
         for (out, reg) in frame[MCONTEXT + 8..MCONTEXT + 264]
             .as_chunks_mut::<8>()
@@ -78,6 +86,7 @@ impl Task {
         frame[FPU + 256..FPU + 264].copy_from_slice(&fcc.to_le_bytes());
         frame[FPU + 264..FPU + 268].copy_from_slice(&ctx.fcsr.to_le_bytes());
         UserMemory::store(addr, &frame)?;
+        self.altstack.after_delivery();
         self.signals.consume(signal);
         let block = if action.flags & 0x4000_0000 != 0 {
             0
@@ -124,6 +133,12 @@ impl Task {
         self.context.fcc = word(FPU + 256).to_le_bytes().map(|b| b & 1);
         self.context.fcsr = u32_at(FPU + 264);
         self.signals.restore_mask(word(MASK));
+        // Linux sigreturn uses the restored SP and ignores configuration errors
+        // in a readable uc_stack, including EPERM when returning to an outer handler.
+        let _ = self.altstack.install(
+            frame[UC_STACK..MASK].try_into().unwrap(),
+            self.context.regs[3],
+        );
         Ok(())
     }
 }

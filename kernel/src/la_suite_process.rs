@@ -20,8 +20,11 @@ mod select;
 #[path = "la_suite_socket.rs"]
 mod socket;
 const TASKS: usize = 32;
+#[path = "la_suite_altstack.rs"]
+mod altstack;
 #[path = "la_suite_job_control.rs"]
 mod job_control;
+use altstack::AltStack;
 #[path = "la_suite_sigframe.rs"]
 mod sigframe;
 #[path = "la_suite_threads.rs"]
@@ -97,6 +100,7 @@ struct Task {
     limits: crate::linux_rlimit::Limits,
     state: State,
     signals: Signals,
+    altstack: AltStack,
     started_at: u64,
     thread_cpu_ticks: u64,
 }
@@ -128,6 +132,7 @@ impl Task {
         limits: crate::linux_rlimit::Limits::new(STACK_BYTES, crate::vfs::MAX_FDS),
         state: State::Free,
         signals: Signals::EMPTY,
+        altstack: AltStack::DISABLED,
         started_at: 0,
         thread_cpu_ticks: 0,
     };
@@ -460,6 +465,10 @@ impl<'a> Tasks<'a> {
             shared_jobs: job_control::SharedJobs::EMPTY,
             ..self.slots[self.active]
         };
+        if thread {
+            // CLONE_VM without CLONE_VFORK clears the inherited alternate stack.
+            task.altstack = AltStack::DISABLED;
+        }
         task.limits = self.slots[group].limits;
         task.sid = self.slots[group].sid;
         task.pgid = self.slots[group].pgid;
@@ -819,6 +828,13 @@ pub(super) fn run(
                         continue;
                     }
                 }
+                132 => {
+                    let value = task
+                        .altstack
+                        .syscall(args[0], args[1], task.context.regs[3]);
+                    task.complete_syscall(value.map_or_else(|error| error, |()| 0));
+                    continue;
+                }
                 129..=131 | 134 | 135 => {
                     let result = match id {
                         129 => tasks
@@ -986,6 +1002,7 @@ pub(super) fn run(
                         Ok(()) => {
                             tasks.actions[active].reset_caught();
                             task.signals.after_exec();
+                            task.altstack = AltStack::DISABLED;
                             task.robust = 0;
                             task.clear_tid = 0;
                             for worker in &mut tasks.slots[LIMIT..] {

@@ -15,7 +15,7 @@ const STOP_SIGNALS: u64 = bit(SIGSTOP) | bit(20) | bit(21) | bit(22);
 const DEFAULT_IGNORED: u64 = bit(SIGCHLD) | bit(SIGCONT) | bit(23) | bit(28);
 const UNMASKABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
 pub(crate) const SA_NOCLDSTOP: u64 = 1;
-const SA_ONSTACK: u64 = 0x0800_0000; // Without an alternate stack Linux uses the current stack.
+pub(crate) const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_RESTART: u64 = 0x1000_0000;
 
 const fn bit(number: u32) -> u64 {
