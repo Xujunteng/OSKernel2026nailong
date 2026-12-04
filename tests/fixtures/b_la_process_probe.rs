@@ -3,6 +3,7 @@
 #![no_main]
 #![no_std]
 
+mod b_la_core_dump;
 mod b_la_waitid;
 
 use core::arch::asm;
@@ -368,6 +369,7 @@ extern "C" fn _start() -> ! {
         sys(64, [1, waitid.as_ptr() as usize, waitid.len(), 0, 0, 0]) == waitid.len() as isize,
         96,
     );
+    b_la_core_dump::verify();
     detached_service();
     let waits = b"LA pselect readiness, signal mask, scheduling and sessions verified\n";
     check(

@@ -324,9 +324,20 @@ impl Tasks<'_> {
         status: i32,
         whole_group: bool,
         space: &mut AddressSpace<'_>,
-        files: &mut crate::vfs::FileState,
+        fs: &mut SuiteFiles<'_, '_>,
     ) {
         let group = self.slots[slot].group;
+        // An ordinary exit has its exit code in the high byte. For a fatal
+        // signal, set the core flag only after the complete file is visible.
+        let status = if matches!(status, 3 | 4 | 5 | 6 | 7 | 8 | 11 | 24 | 25 | 31)
+            && let Some(dump) = core_dump::encode(&self.slots[slot], &self.slots[group], status)
+            && fs.descriptors.write_core(fs.disk, &dump).is_ok()
+        {
+            status | 0x80
+        } else {
+            status
+        };
+        let files = &mut *fs.descriptors;
         // Cleanup operates on the dying group's page tables. The caller enters
         // with this group active, also for a signal delivered to a stopped task.
         self.robust_exit(slot);

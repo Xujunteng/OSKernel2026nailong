@@ -2285,3 +2285,42 @@ fn failed_symlinkat_creation_does_not_publish_an_empty_link() {
         0
     );
 }
+
+#[test]
+fn core_replacement_is_atomic_and_leaves_lower_files_and_open_inodes_alone() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o040755);
+    image.0[3 * 4096 + 8..3 * 4096 + 12].copy_from_slice(b"core");
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    assert_eq!(files.write_core(&mut fs, b"lower"), Err(-30));
+
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"work\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 34, [cwd, 0, 0o700, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 49, [0; 6]), 0);
+    files.write_core(&mut fs, b"first").unwrap();
+    HostUser::store(0, b"core\0").unwrap();
+    let open_core = [cwd, 0, 0, 0, 0, 0];
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open_core), 3);
+    // A staging write that exceeds the RAM file limit leaves the old pathname intact.
+    assert_eq!(
+        files.write_core(&mut fs, &vec![0; 4 * 1024 * 1024 + 1]),
+        Err(-27)
+    );
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open_core), 4);
+    files.write_core(&mut fs, b"new").unwrap();
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open_core), 5);
+    for (fd, expected) in [(3, &b"first"[..]), (4, &b"first"[..]), (5, &b"new"[..])] {
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 63, [fd, 32, 16, 0, 0, 0]),
+            expected.len() as isize
+        );
+        USER.with_borrow(|user| assert_eq!(&user[32..32 + expected.len()], expected));
+    }
+}

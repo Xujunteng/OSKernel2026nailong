@@ -9,6 +9,7 @@ pub(crate) struct Limit {
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
     pub stack: Limit,
+    pub core: Limit,
     pub nofile: Limit,
 }
 
@@ -18,6 +19,10 @@ impl Limits {
             stack: Limit {
                 soft: stack,
                 hard: stack,
+            },
+            core: Limit {
+                soft: 0,
+                hard: usize::MAX, // RLIM_INFINITY in the Linux LP64 ABI.
             },
             nofile: Limit {
                 soft: nofile,
@@ -29,6 +34,7 @@ impl Limits {
     pub(crate) fn apply(&mut self, resource: u32, change: Option<Limit>) -> Result<Limit, isize> {
         let current = match resource {
             3 => &mut self.stack,
+            4 => &mut self.core,
             7 => &mut self.nofile,
             0..16 => return Err(-38),
             _ => return Err(-22),

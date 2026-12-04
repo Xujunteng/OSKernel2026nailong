@@ -2,6 +2,9 @@
 //! Filesystem and Linux fd operations shared by the suite runners.
 use super::ext4::{self, Ext4, Metadata, ReadAt};
 use core::{cell::RefCell, time::Duration};
+#[cfg(any(test, target_arch = "loongarch64"))]
+#[path = "vfs/coredump.rs"]
+mod coredump;
 #[path = "vfs/dir_index.rs"]
 mod dir_index;
 use dir_index::DirIndex;

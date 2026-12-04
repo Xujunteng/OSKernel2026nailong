@@ -27,6 +27,7 @@ def main():
     raw = result["case"].get("raw_output")
     lines = Path(raw).read_bytes().splitlines() if raw else []
     markers = (
+        b"LA core ELF, SIGCHLD, saved registers, stack bytes and bounded output verified",
         b"LA waitid exit 123, EINVAL, WNOHANG, WNOWAIT, group and signal status verified",
         b"LA fork TIDs and image, anonymous and file page protections verified",
         b"LA pselect readiness, signal mask, scheduling and sessions verified",

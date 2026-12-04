@@ -11,6 +11,8 @@ use crate::vfs::User;
 
 #[path = "la_suite_clock.rs"]
 mod clock;
+#[path = "la_core_dump.rs"]
+mod core_dump;
 
 pub(super) const LIMIT: usize = 8; // Number of independent address spaces.
 #[path = "la_suite_select.rs"]
@@ -719,7 +721,7 @@ pub(super) fn run(
             if tasks.slots[tasks.slots[active].group].id.pid == root.pid {
                 root_stop = Some(Stop::Fault);
             }
-            tasks.exit_task(active, sig, true, space, fs.descriptors);
+            tasks.exit_task(active, sig, true, space, fs);
             if let Some(next) = tasks.next_runnable(case_limit, fs.descriptors.pipe_generation()) {
                 tasks.switch(next, space, fs.descriptors);
                 continue;
@@ -772,13 +774,7 @@ pub(super) fn run(
                 root_session = task.sid;
                 root_stop = Some(stop);
             }
-            tasks.exit_task(
-                active,
-                status,
-                event.code != 11 || id == 94,
-                space,
-                fs.descriptors,
-            );
+            tasks.exit_task(active, status, event.code != 11 || id == 94, space, fs);
         } else if let Some(runnable) = task.try_socket(fs.descriptors, id, args, hz, tgid) {
             if runnable {
                 continue;
@@ -887,7 +883,7 @@ pub(super) fn run(
                         if tasks.slots[tasks.slots[active].group].id.pid == root.pid {
                             root_stop = Some(Stop::Fault);
                         }
-                        tasks.exit_task(active, signal, true, space, fs.descriptors);
+                        tasks.exit_task(active, signal, true, space, fs);
                     } else {
                         continue;
                     }

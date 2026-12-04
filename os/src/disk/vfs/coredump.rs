@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Publish a completed process core in the volatile file workspace.
+use super::{AT_FDCWD, EINVAL, ENOENT, EROFS, Ext4, FIRST_INODE, FileState, ReadAt, Result};
+
+impl FileState {
+    pub(crate) fn write_core<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        bytes: &[u8],
+    ) -> Result<()> {
+        if bytes.is_empty() {
+            return Err(EINVAL);
+        }
+        let (dir, name) = self.parent_and_name(fs, AT_FDCWD as usize, "core", false, false)?;
+        if self.rtc.is_some_and(|devices| devices.directory == dir) {
+            return Err(EROFS);
+        }
+        let parent = self.metadata(fs, dir)?;
+        // Suite processes have UID/GID 0. Require write and search permission
+        // in the applicable class even for this kernel-initiated write.
+        let access = if parent.uid == 0 {
+            parent.mode >> 6
+        } else if parent.gid == 0 {
+            parent.mode >> 3
+        } else {
+            parent.mode
+        };
+        if access & 3 != 3 {
+            return Err(-13);
+        }
+        let replaced = match self.lookup(fs, dir, name) {
+            Ok(meta) if meta.inode < FIRST_INODE => return Err(EROFS),
+            Ok(meta) if meta.mode == 0o100600 && meta.links == 1 && meta.uid == 0 => {
+                Some(meta.inode)
+            }
+            Ok(_) => return Err(-13),
+            Err(ENOENT) => None,
+            Err(error) => return Err(error),
+        };
+
+        // An empty component cannot be opened by a pathname. The VFS stays
+        // exclusively borrowed until rename publishes the complete file.
+        let staged = self.ram.add(dir, b"", 0o100600)?;
+        let result = self
+            .ram
+            .write(staged, 0, bytes)
+            .and_then(|_| self.ram.rename(staged, dir, name, replaced));
+        if let Err(error) = result {
+            self.ram.detach(staged)?;
+            self.collect(staged);
+            return Err(error);
+        }
+        if let Some(previous) = replaced {
+            self.collect(previous);
+        }
+        Ok(())
+    }
+}

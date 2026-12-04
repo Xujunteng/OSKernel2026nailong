@@ -9,6 +9,9 @@ use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
 
 const NOFILE: usize = 7;
 const STACK: usize = 3;
+const CORE: usize = 4;
+const CORE_PARENT: [usize; 2] = [4096, 8192];
+const CORE_WORKER: [usize; 2] = [2048, CORE_PARENT[1]];
 const INITIAL: [usize; 2] = [128, 128];
 #[cfg(target_arch = "riscv64")]
 const INITIAL_STACK: [usize; 2] = [256 * 1024; 2];
@@ -246,6 +249,41 @@ fn stack_checks() {
     line(b"B_RLIMIT_STACK_PASS\n");
 }
 
+fn core_checks() {
+    let initial = [0, usize::MAX];
+    check(get(CORE, 130) == initial, 131);
+
+    // Keep high bits significant on both LP64 targets.
+    let large = [1usize << 33, usize::MAX];
+    let mut old = [1usize; 2];
+    check(
+        sys(
+            261,
+            [
+                0,
+                CORE,
+                large.as_ptr() as usize,
+                old.as_mut_ptr() as usize,
+                0,
+                0,
+            ],
+        ) == 0,
+        132,
+    );
+    check(old == initial && get(CORE, 133) == large, 134);
+    set(CORE, CORE_PARENT, 135);
+    let invalid = [CORE_PARENT[1] + 1, CORE_PARENT[1]];
+    check(
+        sys(164, [CORE, invalid.as_ptr() as usize, 0, 0, 0, 0]) == -22,
+        136,
+    );
+    check(
+        sys(164, [CORE, initial.as_ptr() as usize, 0, 0, 0, 0]) == -1,
+        137,
+    );
+    check(get(CORE, 138) == CORE_PARENT, 139);
+}
+
 fn pipe(step: usize) -> [usize; 2] {
     let mut fds = [0i32; 2];
     check(
@@ -275,6 +313,9 @@ fn fork_checks() {
     if child == 0 {
         check(get(NOFILE, 53) == [42, 128], 54);
         set(NOFILE, [11, 64], 55);
+        check(get(CORE, 140) == CORE_PARENT, 141);
+        set(CORE, [0, 4096], 142);
+        check(get(CORE, 143) == [0, 4096], 144);
         send(ready[1], 56);
         receive(resume[0], 57);
         check(get(NOFILE, 58) == [12, 64], 59);
@@ -287,6 +328,7 @@ fn fork_checks() {
     }
     receive(ready[0], 61);
     check(get(NOFILE, 62) == [42, 128], 63);
+    check(get(CORE, 145) == CORE_PARENT, 146);
     check(query(child as usize, 64) == [11, 64], 65);
     let change = [12usize, 64];
     let mut old = [0usize; 2];
@@ -328,6 +370,8 @@ fn fork_checks() {
 extern "C" fn rlimit_thread() -> ! {
     check(get(NOFILE, 80) == [43, 128], 81);
     set(NOFILE, [40, 120], 82);
+    check(get(CORE, 147) == CORE_PARENT, 148);
+    set(CORE, CORE_WORKER, 149);
     PHASE.store(1, SeqCst);
     while PHASE.load(SeqCst) == 1 {
         sys(124, [0; 6]);
@@ -353,6 +397,7 @@ fn thread_checks() {
         get(NOFILE, 87) == [40, 120] && query(tid as usize, 88) == [40, 120],
         89,
     );
+    check(get(CORE, 150) == CORE_WORKER, 151);
     let change = [41usize, 120];
     let mut old = [0usize; 2];
     check(
@@ -390,6 +435,7 @@ fn thread_checks() {
 extern "C" fn _start() -> ! {
     abi_checks();
     stack_checks();
+    core_checks();
     fork_checks();
     thread_checks();
     let path = c"/rlimit-exec-child";
@@ -435,6 +481,8 @@ extern "C" fn _start() -> ! {
     check(get(STACK, 114) == EXEC_STACK, 115);
     #[cfg(target_arch = "loongarch64")]
     stack_bounds(EXEC_STACK[0]);
+    check(get(CORE, 152) == CORE_WORKER, 153);
+    line(b"B_RLIMIT_CORE_PASS\n");
     line(b"B_RLIMIT_EXEC_PASS\n");
     finish(0)
 }

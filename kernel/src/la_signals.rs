@@ -87,7 +87,13 @@ impl SignalInfo {
     pub(crate) fn child(pid: usize, wait_status: i32) -> Self {
         let sig = wait_status & 127;
         Self {
-            code: if sig == 0 { 1 } else { 2 }, // CLD_EXITED / CLD_KILLED
+            code: if sig == 0 {
+                1 // CLD_EXITED
+            } else if wait_status & 0x80 != 0 {
+                3 // CLD_DUMPED
+            } else {
+                2 // CLD_KILLED
+            },
             pid: pid as i32,
             status: if sig == 0 { wait_status >> 8 } else { sig },
         }
