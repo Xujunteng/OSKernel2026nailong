@@ -3,7 +3,7 @@
 use crate::la::mm::{AddressSpace, PAGE_SIZE, Table};
 use crate::la::trap::{self, Context, Trap};
 use crate::la_user_elf::{
-    self, IMAGE_BYTES, ImageMapping, MAX_IMAGE_SEGMENTS, STACK_BASE, USER_REGION_BYTES,
+    self, IMAGE_BYTES, ImageMapping, MAX_IMAGE_SEGMENTS, STACK_BASE, STACK_BYTES,
 };
 use crate::platform;
 use core::ptr::{NonNull, addr_of, addr_of_mut};
@@ -45,12 +45,12 @@ impl SuiteFiles<'_, '_> {
 struct UserPages<const N: usize>([u8; N]);
 
 const _: () = assert!(
-    USER_REGION_BYTES.is_multiple_of(PAGE_SIZE)
+    STACK_BYTES.is_multiple_of(PAGE_SIZE)
         && IMAGE_BYTES.is_multiple_of(PAGE_SIZE)
         && IMAGE_BYTES <= 1 << 30
 );
 static mut IMAGE: UserPages<IMAGE_BYTES> = UserPages([0; IMAGE_BYTES]);
-static mut STACK: UserPages<USER_REGION_BYTES> = UserPages([0; USER_REGION_BYTES]);
+static mut STACK: UserPages<STACK_BYTES> = UserPages([0; STACK_BYTES]);
 // A segment starting on the last page of a leaf table can span one extra
 // 2 MiB leaf. Each segment also spans at most two 1 GiB directories. Add
 // the root, low directory, stack leaf and VM leaf for the fixed low mappings.
@@ -62,7 +62,7 @@ static mut TABLES: [Table; TABLE_COUNT] = [const { Table::EMPTY }; TABLE_COUNT];
 static mut CURRENT_MAPPING: ImageMapping = ImageMapping::EMPTY;
 // ELF PF_R/PF_W/PF_X per packed image or stack page. The active hart saves
 // this array alongside the private bytes at fork and context switch.
-const PRIVATE_PAGES: usize = (IMAGE_BYTES + USER_REGION_BYTES) / PAGE_SIZE;
+const PRIVATE_PAGES: usize = (IMAGE_BYTES + STACK_BYTES) / PAGE_SIZE;
 static mut PAGE_FLAGS: [u8; PRIVATE_PAGES] = [0; PRIVATE_PAGES];
 // Zero denotes idle user mappings. A positive PID owns them until exit.
 static ACTIVE_PID: AtomicUsize = AtomicUsize::new(0);

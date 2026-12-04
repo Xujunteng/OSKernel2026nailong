@@ -13,7 +13,11 @@ const INITIAL: [usize; 2] = [128, 128];
 #[cfg(target_arch = "riscv64")]
 const INITIAL_STACK: [usize; 2] = [256 * 1024; 2];
 #[cfg(target_arch = "loongarch64")]
-const INITIAL_STACK: [usize; 2] = [32 * 1024; 2];
+const INITIAL_STACK: [usize; 2] = [64 * 1024; 2];
+#[cfg(target_arch = "riscv64")]
+const EXEC_STACK: [usize; 2] = INITIAL_STACK;
+#[cfg(target_arch = "loongarch64")]
+const EXEC_STACK: [usize; 2] = [24 * 1024, INITIAL_STACK[1]];
 static PHASE: AtomicUsize = AtomicUsize::new(0);
 static TID: AtomicI32 = AtomicI32::new(-1);
 
@@ -183,8 +187,43 @@ fn abi_checks() {
     line(b"B_RLIMIT_ABI_PASS\n");
 }
 
+#[cfg(target_arch = "loongarch64")]
+#[inline(never)]
+fn deep_stack_frame() {
+    let mut frame = core::mem::MaybeUninit::<[u8; 40 * 1024]>::uninit();
+    let data = frame.as_mut_ptr().cast::<u8>();
+    // SAFETY: each offset is inside this frame. Volatile access actually
+    // exercises the user mappings, and every byte is initialized before reading.
+    for page in 0..10 {
+        unsafe { data.add(page * 4096).write_volatile(page as u8) };
+    }
+    for page in 0..10 {
+        check(
+            unsafe { data.add(page * 4096).read_volatile() } == page as u8,
+            116,
+        );
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn stack_bounds(bytes: usize) {
+    let sp: usize;
+    // Our tiny argv, empty envp and probe prologue fit in the topmost page.
+    unsafe { asm!("move {}, $sp", out(reg) sp, options(nomem, nostack)) };
+    let top = sp.next_multiple_of(4096);
+    let bottom = top - bytes;
+    check(sys(163, [STACK, bottom, 0, 0, 0, 0]) == 0, 117);
+    check(sys(163, [STACK, bottom - 16, 0, 0, 0, 0]) == -14, 118);
+    check(sys(163, [STACK, top, 0, 0, 0, 0]) == -14, 119);
+}
+
 fn stack_checks() {
     check(get(STACK, 40) == INITIAL_STACK, 41);
+    #[cfg(target_arch = "loongarch64")]
+    {
+        stack_bounds(INITIAL_STACK[0]);
+        deep_stack_frame();
+    }
     let changed = [24576usize, INITIAL_STACK[1]];
     set(STACK, changed, 42);
     let mut old = [0usize; 2];
@@ -371,6 +410,8 @@ extern "C" fn _start() -> ! {
         100,
     );
     check(get(NOFILE, 101) == [42, 120], 102);
+    #[cfg(target_arch = "loongarch64")]
+    set(STACK, EXEC_STACK, 104);
     sys(
         221,
         [
@@ -391,7 +432,9 @@ extern "C" fn _start() -> ! {
 extern "C" fn _start() -> ! {
     check(get(NOFILE, 110) == [42, 120], 111);
     check(query(0, 112) == [42, 120], 113);
-    check(get(STACK, 114) == INITIAL_STACK, 115);
+    check(get(STACK, 114) == EXEC_STACK, 115);
+    #[cfg(target_arch = "loongarch64")]
+    stack_bounds(EXEC_STACK[0]);
     line(b"B_RLIMIT_EXEC_PASS\n");
     finish(0)
 }

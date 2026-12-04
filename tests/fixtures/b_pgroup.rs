@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Check Linux process group identity, transitions and group selection from RV userspace.
+//! Check Linux process group identity, transitions and group selection from RV64 and LoongArch64 userspace.
 #![no_std]
 #![no_main]
 
 use core::arch::{asm, global_asm};
 
+#[cfg(target_arch = "riscv64")]
 global_asm!(
     ".section .text.entry",
     ".global _start",
@@ -13,24 +14,47 @@ global_asm!(
     "tail probe_main",
     ".global spawn_thread",
     "spawn_thread:",
+    "mv t0, a0",
     "li a0, 0x10f00",
     "li a7, 220",
     "ecall",
     "bnez a0, 1f",
     "mv a0, a2",
-    "tail worker",
+    "jr t0",
     "1: ret",
 );
+#[cfg(target_arch = "loongarch64")]
+global_asm!(
+    ".section .text.entry",
+    ".global _start",
+    "_start:",
+    "move $a0, $sp",
+    "b probe_main",
+    ".global spawn_thread",
+    "spawn_thread:",
+    "move $t0, $a0",
+    "li.w $a0, 0x10f00",
+    "li.w $a7, 220",
+    "syscall 0",
+    "bnez $a0, 1f",
+    "move $a0, $a2",
+    "jr $t0",
+    "1: jr $ra",
+);
 unsafe extern "C" {
-    fn spawn_thread(unused: usize, stack: usize, ready: usize) -> isize;
+    fn spawn_thread(entry: extern "C" fn(isize) -> !, stack: usize, arg: usize) -> isize;
 }
 
 fn sys(id: usize, a: isize, b: isize, c: isize) -> isize {
     let rc;
-    // SAFETY: Linux RV64 ABI. Each pointer refers to the indicated user buffer.
+    // SAFETY: Linux syscall ABI. Each pointer refers to the indicated user buffer.
     unsafe {
+        #[cfg(target_arch = "riscv64")]
         asm!("ecall", in("a7") id, inlateout("a0") a => rc, in("a1") b, in("a2") c,
             in("a3") 0, in("a4") 0, in("a5") 0, options(nostack));
+        #[cfg(target_arch = "loongarch64")]
+        asm!("syscall 0", in("$a7") id, inlateout("$a0") a => rc, in("$a1") b, in("$a2") c,
+            in("$a3") 0, in("$a4") 0, in("$a5") 0, options(nostack));
     }
     rc
 }
@@ -95,24 +119,92 @@ fn close(fd: i32) {
 struct Stack([u8; 8192]);
 static mut STACK: Stack = Stack([0; 8192]);
 
-#[unsafe(no_mangle)]
 extern "C" fn worker(ready: isize) -> ! {
     let tid = sys(178, 0, 0, 0);
     let process = pid();
-    let ok =
-        tid != process && group(tid) == group(0) && set_group(0, 0) == 0 && group(tid) == process;
+    let ok = tid != process
+        && group(tid) == group(0)
+        && set_group(tid, 0) == -22
+        && set_group(0, 0) == 0
+        && group(tid) == process;
     let byte = if ok { b'x' } else { b'!' };
     sys(64, ready, (&raw const byte) as isize, 1);
     finish(0)
 }
 
+fn start_thread(entry: extern "C" fn(isize) -> !, fd: i32) {
+    let top = unsafe { (&raw mut STACK.0).cast::<u8>().add(8192) } as usize;
+    check(unsafe { spawn_thread(entry, top, fd as usize) } > 0, 12);
+}
+
 fn thread_group() {
     let ready = pipe();
-    let top = unsafe { (&raw mut STACK.0).cast::<u8>().add(8192) } as usize;
-    check(unsafe { spawn_thread(0, top, ready[1] as usize) } > 0, 12);
+    start_thread(worker, ready[1]);
     receive(ready[0]);
     check(group(0) == pid() && group(pid()) == pid(), 13);
     ready.into_iter().for_each(close);
+}
+
+#[cfg(target_arch = "loongarch64")]
+mod la_wait {
+    use super::*;
+
+    // Observe the leader's published state before changing its process group.
+    // This orders the two syscalls without relying on a host timer or on which
+    // thread the scheduler runs after clone.
+    fn await_leader(state: u8) {
+        loop {
+            let fd = sys(56, -100, c"/proc/self/stat".as_ptr() as isize, 0);
+            check(fd >= 0, 60);
+            let mut bytes = [0u8; 256];
+            let count = sys(63, fd, bytes.as_mut_ptr() as isize, bytes.len() as isize);
+            check(count > 0, 61);
+            close(fd as i32);
+            if bytes[..count as usize]
+                .windows(4)
+                .any(|w| w == [b')', b' ', state, b' '])
+            {
+                return;
+            }
+            sys(124, 0, 0, 0);
+        }
+    }
+
+    extern "C" fn change_while_waiting(gate: isize) -> ! {
+        await_leader(b'S');
+        check(set_group(0, 0) == 0, 62);
+        send(gate as i32);
+        finish(0)
+    }
+
+    extern "C" fn change_after_leader_exit(ready: isize) -> ! {
+        await_leader(b'Z');
+        check(set_group(0, 0) == 0 && group(pid()) == pid(), 63);
+        send(ready as i32);
+        finish(0)
+    }
+
+    pub(super) fn verify() {
+        let subject = fork();
+        if subject == 0 {
+            let gate = pipe();
+            let child = waiting_child(gate);
+            start_thread(change_while_waiting, gate[1]);
+            check(wait(0, 0) == (child, 0) && group(0) == pid(), 64);
+            finish(0)
+        }
+        check(wait(subject, 0) == (subject, 0), 65);
+
+        let ready = pipe();
+        let child = fork();
+        if child == 0 {
+            start_thread(change_after_leader_exit, ready[1]);
+            finish(0)
+        }
+        receive(ready[0]);
+        check(wait(child, 0) == (child, 0), 66);
+        ready.into_iter().for_each(close);
+    }
 }
 
 fn child_after_exec() {
@@ -122,7 +214,7 @@ fn child_after_exec() {
     let child = fork();
     if child == 0 {
         check(group(0) == parent && set_group(parent, 0) == -3, 20);
-        let path = c"/b_rv_pgroup";
+        let path = c"/b_pgroup";
         let argv = [path.as_ptr() as isize, c"child".as_ptr() as isize, 0];
         let env = [0isize];
         // Use stdin/stdout for an explicit handshake across exec.
@@ -241,6 +333,8 @@ extern "C" fn probe_main(sp: *const usize) -> ! {
             group(0x7fff_ffff) == -3 && set_group(0x7fff_ffff, 0) == -3,
             8,
         );
+        #[cfg(target_arch = "loongarch64")]
+        la_wait::verify();
         thread_group();
         child_after_exec();
         separate_session();
@@ -252,7 +346,7 @@ extern "C" fn probe_main(sp: *const usize) -> ! {
     if status != 0 {
         finish((status >> 8) as isize);
     }
-    let msg = b"RV process groups, thread sharing, exec permissions and group selection verified\n";
+    let msg = b"process groups, thread sharing, exec permissions and group selection verified\n";
     check(
         sys(64, 1, msg.as_ptr() as isize, msg.len() as isize) == msg.len() as isize,
         50,

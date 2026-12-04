@@ -15,7 +15,7 @@ def main():
         ("b_rv_sched", b"RV affinity, FIFO priority, fork reset and dispatch order verified"),
         ("b_futex_bitset", b"futex masks, requeue, relative and absolute deadlines verified"),
         ("b_rv_clock_probe", b"RV clock sources, absolute deadlines and interrupted sleeps verified"),
-        ("b_rv_pgroup", b"RV process groups, thread sharing, exec permissions and group selection verified"),
+        ("b_pgroup", b"process groups, thread sharing, exec permissions and group selection verified"),
         ("b_rv_mlock_probe", b"RV resident pages and fork isolation verified"),
     )
     return not verify_probes("rv", probes, out)

@@ -30,14 +30,14 @@ const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 struct Backing {
     flags: [u8; PRIVATE_PAGES],
     image: [u8; IMAGE_BYTES],
-    stack: [u8; USER_REGION_BYTES],
+    stack: [u8; STACK_BYTES],
 }
 
 static mut SAVED: [Backing; LIMIT] = [const {
     Backing {
         flags: [0; PRIVATE_PAGES],
         image: [0; IMAGE_BYTES],
-        stack: [0; USER_REGION_BYTES],
+        stack: [0; STACK_BYTES],
     }
 }; LIMIT];
 
@@ -78,6 +78,8 @@ struct Task {
     group: usize,
     sid: i32,
     pgid: i32,
+    execed: bool,
+    wait_pgid: Option<i32>,
     clear_tid: usize,
     robust: usize,
     context: Context,
@@ -100,6 +102,8 @@ impl Task {
         group: 0,
         sid: 1, // New suite jobs inherit the supervisor’s session and process group.
         pgid: 1,
+        execed: false,
+        wait_pgid: None,
         clear_tid: 0,
         robust: 0,
         id: ProcessIdentity {
@@ -108,7 +112,7 @@ impl Task {
         },
         context: Context::new(0, 0),
         mapping: ImageMapping::EMPTY,
-        limits: crate::linux_rlimit::Limits::new(USER_REGION_BYTES, crate::vfs::MAX_FDS),
+        limits: crate::linux_rlimit::Limits::new(STACK_BYTES, crate::vfs::MAX_FDS),
         state: State::Free,
         signals: Signals::EMPTY,
         started_at: 0,
@@ -116,6 +120,7 @@ impl Task {
     };
 
     fn complete_syscall(&mut self, value: isize) {
+        self.wait_pgid = None;
         self.context.pc += 4;
         self.context.regs[4] = value as usize;
     }
@@ -162,6 +167,7 @@ impl Task {
                 fs.descriptors.close_on_exec();
                 fs.descriptors.proc_exec(slot, path, argv.iter().copied());
                 self.context = Context::new(user.entry, user.sp);
+                self.execed = true;
                 Ok(())
             })
         })
@@ -433,6 +439,7 @@ impl<'a> Tasks<'a> {
         task.limits = self.slots[group].limits;
         task.sid = self.slots[group].sid;
         task.pgid = self.slots[group].pgid;
+        task.execed = false;
         task.robust = 0;
         task.group = if thread { group } else { child };
         task.clear_tid = if args[0] & CLONE_CHILD_CLEARTID != 0 {
@@ -462,14 +469,60 @@ impl<'a> Tasks<'a> {
         Ok(child)
     }
 
+    // LA assigns monotonically increasing PIDs within a suite job. A group
+    // survives its original leader as long as another member still exists.
+    fn has_group(&self, pgid: i32, sid: i32) -> bool {
+        (pgid == 1 && sid == 1)
+            || self.slots[..LIMIT]
+                .iter()
+                .any(|t| t.state != State::Free && t.pgid == pgid && t.sid == sid)
+    }
+
+    fn setpgid(&mut self, pid: i32, pgid: i32) -> isize {
+        let caller = &self.slots[self.slots[self.active].group];
+        let pid = if pid == 0 { caller.id.pid as i32 } else { pid };
+        let pgid = if pgid == 0 { pid } else { pgid };
+        if pgid < 0 {
+            return -22;
+        }
+        let Some(slot) = self
+            .slots
+            .iter()
+            .position(|t| t.state != State::Free && t.id.pid as i32 == pid)
+        else {
+            return -3;
+        };
+        let target = &self.slots[slot];
+        if target.group != slot {
+            return -22; // setpgid takes a process leader, even when called by a worker.
+        }
+        if caller.id.pid != target.id.pid {
+            if target.id.parent_pid != caller.id.pid {
+                return -3;
+            }
+            if target.sid != caller.sid {
+                return -1;
+            }
+            if target.execed {
+                return -13;
+            }
+        }
+        if target.sid == pid || (pgid != pid && !self.has_group(pgid, caller.sid)) {
+            return -1;
+        }
+        self.slots[slot].pgid = pgid;
+        0
+    }
+
     fn session(&mut self, id: usize, pid: i32) -> isize {
         let owner = self.slots[self.active].group;
         if id == 157 {
-            let leader = &mut self.slots[owner];
+            let leader = &self.slots[owner];
             let pid = leader.id.pid as i32;
-            if leader.pgid == pid {
-                return -1; // EPERM: a process group leader cannot call setsid().
+            if leader.sid == pid || self.has_group(pid, leader.sid) {
+                return -1;
             }
+            let leader = &mut self.slots[owner];
             leader.sid = pid;
             leader.pgid = pid;
             return pid as isize;
@@ -509,7 +562,12 @@ impl<'a> Tasks<'a> {
             ));
         }
         let parent = self.slots[self.slots[self.active].group].id.pid;
-        let parent_pgid = self.slots[self.slots[self.active].group].pgid;
+        // Linux resolves wait4(0) at entry. A thread or the caller's parent
+        // can move this process to another group while the syscall sleeps.
+        let parent_pgid = self.slots[self.active]
+            .wait_pgid
+            .take()
+            .unwrap_or(self.slots[self.slots[self.active].group].pgid);
         let mut matched = false;
         for task in self.slots[..LIMIT].iter_mut() {
             if task.state == State::Free || task.id.parent_pid != parent {
@@ -556,7 +614,12 @@ impl<'a> Tasks<'a> {
                 selector, options,
             )),
             (true, true) => Some(0),
-            (true, false) => None,
+            (true, false) => {
+                if id == 0 {
+                    self.slots[self.active].wait_pgid = Some(parent_pgid);
+                }
+                None
+            }
         }
     }
 
@@ -897,6 +960,11 @@ pub(super) fn run(
                     let value =
                         crate::linux_times::times(args[0], usage, now, hz, UserMemory::store);
                     task.complete_syscall(value);
+                    continue;
+                }
+                154 => {
+                    let value = tasks.setpgid(args[0] as i32, args[1] as i32);
+                    tasks.slots[active].complete_syscall(value);
                     continue;
                 }
                 155..=157 => {

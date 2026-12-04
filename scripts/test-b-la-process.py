@@ -17,6 +17,8 @@ def main():
     disk.mkdir(parents=True, exist_ok=False)
     elf = disk / "process-probe"
     build_probe("la", "b_la_process_probe.rs", elf)
+    pgroup = disk / "b_pgroup"
+    build_probe("la", "b_pgroup.rs", pgroup)
     image = root_image(out, disk)
     media = {"path": str(image), "sha256": digest(image)}
     result = run_probe("la", elf, media, out / "boot")
@@ -28,6 +30,12 @@ def main():
         b"LA pselect readiness, signal mask, scheduling and sessions verified",
     )
     result["passed"] = bool(result["passed"] and all(marker in lines for marker in markers))
+    groups = run_probe("la", pgroup, media, out / "pgroup")
+    raw = groups["case"].get("raw_output")
+    marker = b"process groups, thread sharing, exec permissions and group selection verified"
+    groups["passed"] = bool(groups["passed"] and raw and marker in Path(raw).read_bytes().splitlines())
+    result["process_groups"] = groups
+    result["passed"] = result["passed"] and groups["passed"]
     json_write(out / "result.json", result)
     print("LA process and page protections:", "PASS" if result["passed"] else "FAIL")
     return not result["passed"]

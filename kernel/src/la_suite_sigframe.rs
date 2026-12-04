@@ -11,7 +11,7 @@ const FPU: usize = EXT + 16;
 const END: usize = FPU + 272;
 const FRAME: usize = END + 16;
 const FPU_MAGIC: u32 = 0x4650_5501;
-const RESTORE: usize = STACK_BASE + USER_REGION_BYTES;
+const RESTORE: usize = STACK_BASE + STACK_BYTES;
 
 #[repr(align(4096))]
 struct Restorer([u32; PAGE_SIZE / 4]);
@@ -179,6 +179,8 @@ impl Tasks<'_> {
             return Err(signal);
         }
         if let Some(sig) = task.signals.caught_ready() {
+            // A restarted wait after sigreturn resolves a fresh wait4(0) group.
+            task.wait_pgid = None;
             task.interrupt_clock_sleep(hz);
             let action = self.actions[task.group].0[sig - 1];
             let return_mask = task.interrupt_select();
