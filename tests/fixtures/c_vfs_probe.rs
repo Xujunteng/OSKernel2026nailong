@@ -154,6 +154,77 @@ fn exchange(cwd: usize) {
     }
 }
 
+fn kernel_sysctls(cwd: usize) {
+    let dirpath = c"/proc/sys/kernel".as_ptr() as usize;
+    let dir = syscall(56, [cwd, dirpath, 0o200000, 0, 0]);
+    if dir < 0 {
+        finish(76);
+    }
+    let dir = dir as usize;
+    expect(syscall(49, [dirpath, 0, 0, 0, 0]), 0, 77);
+    let mut text = [0; 64];
+    let ptr = text.as_mut_ptr() as usize;
+    let path_len = b"/proc/sys/kernel\0".len();
+    expect(syscall(17, [ptr, text.len(), 0, 0, 0]), path_len as isize, 78);
+    if &text[..path_len] != b"/proc/sys/kernel\0" {
+        finish(79);
+    }
+    expect(syscall(49, [c"/".as_ptr() as usize, 0, 0, 0, 0]), 0, 80);
+
+    let pid_max = c"../kernel/pid_max".as_ptr() as usize;
+    let fd = syscall(56, [dir, pid_max, 0, 0, 0]);
+    if fd < 0 {
+        finish(81);
+    }
+    let fd = fd as usize;
+    expect(syscall(63, [fd, ptr, 1, 0, 0]), 1, 82);
+    let tail = syscall(63, [fd, ptr + 1, text.len() - 1, 0, 0]);
+    if tail <= 0 || text.get(tail as usize) != Some(&b'\n') {
+        finish(83);
+    }
+    let mut max = 0u64;
+    for &digit in text.get(..tail as usize).unwrap_or_default() {
+        if !digit.is_ascii_digit() || max >= i32::MAX as u64 {
+            finish(84);
+        }
+        max = max * 10 + u64::from(digit - b'0');
+    }
+    if max <= syscall(172, [0; 5]) as u64 || max > i32::MAX as u64 {
+        finish(84);
+    }
+    expect(syscall(63, [fd, ptr, text.len(), 0, 0]), 0, 85);
+    expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 86);
+    expect(syscall(56, [dir, pid_max, 1, 0, 0]), -30, 87);
+
+    let tainted = c"tainted".as_ptr() as usize;
+    let fd = syscall(56, [dir, tainted, 2 | 0o1000, 0, 0]);
+    if fd < 0 {
+        finish(88);
+    }
+    let fd = fd as usize;
+    // Linux TAINT_USER. The second open sees the live, sticky boot value.
+    expect(syscall(64, [fd, b"64\n".as_ptr() as usize, 3, 0, 0]), 3, 89);
+    expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 90);
+    let fd = syscall(56, [dir, tainted, 2, 0, 0]);
+    if fd < 0 {
+        finish(91);
+    }
+    let fd = fd as usize;
+    expect(syscall(64, [fd, b"0\n".as_ptr() as usize, 2, 0, 0]), 2, 92);
+    expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 93);
+    let fd = syscall(56, [dir, tainted, 0, 0, 0]);
+    if fd < 0 {
+        finish(94);
+    }
+    let fd = fd as usize;
+    expect(syscall(63, [fd, ptr, text.len(), 0, 0]), 3, 95);
+    if &text[..3] != b"64\n" {
+        finish(96);
+    }
+    expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 97);
+    expect(syscall(57, [dir, 0, 0, 0, 0]), 0, 98);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let cwd = -100isize as usize;
@@ -275,6 +346,7 @@ extern "C" fn _start() -> ! {
     permissions(cwd);
     creation_mode(cwd);
     exchange(cwd);
+    kernel_sysctls(cwd);
     let marker = b"C VFS probe verified bytes and offset\n";
     expect(
         syscall(64, [1, marker.as_ptr() as usize, marker.len(), 0, 0]),

@@ -82,7 +82,8 @@ const MAX_OPEN_FILES: usize = 512;
 // Covers the 48-address-space LA integration configuration, with room for
 // its control processes. The architecture still governs how many can fork.
 const MAX_FILE_TABLES: usize = 64;
-pub(crate) const PROC_PID_MAX: usize = 1 << 22; // Linux PID_MAX_LIMIT on 64-bit targets.
+// Exclusive PID allocator limit shared by the disk-suite runners and procfs.
+pub(crate) const PROC_PID_MAX: usize = 1 << 22;
 // reset() prepares standard I/O before the first case PID is known.
 const UNBOUND_PID: usize = usize::MAX;
 const MAX_PATH: usize = 4096;
@@ -1397,6 +1398,7 @@ impl FileState {
             return Err(EISDIR);
         }
         if !rtc::is_memory_device(file.inode)
+            && file.inode != procfs::TAINTED
             && file.inode < FIRST_INODE
             && flags & (3 | O_TRUNC) != 0
         {
@@ -1410,7 +1412,10 @@ impl FileState {
         if !file.is_file() && !file.is_directory() && rtc::device_number(file.inode).is_none() {
             return Err(EINVAL);
         }
-        if flags & O_TRUNC != 0 && !rtc::is_memory_device(file.inode) {
+        if flags & O_TRUNC != 0
+            && !rtc::is_memory_device(file.inode)
+            && file.inode != procfs::TAINTED
+        {
             self.resize_node::<U, R>(fs, file.inode, 0)?;
         }
         self.install(
@@ -1617,6 +1622,13 @@ impl FileState {
             }
             if len == 0 {
                 return Ok(0);
+            }
+            if write && inode == procfs::TAINTED {
+                let count = procfs::write_tainted::<U>(ptr, len, position)?;
+                if offset.is_none() {
+                    self.files[slot].as_mut().expect("open description").offset += count as u64;
+                }
+                return Ok(count);
             }
             if write && !fat::contains(inode) && inode < FIRST_INODE {
                 return Err(EROFS.into());

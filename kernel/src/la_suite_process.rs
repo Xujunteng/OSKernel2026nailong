@@ -392,7 +392,7 @@ impl<'a> Tasks<'a> {
             .find(|&slot| self.slots[slot].state == State::Free)
             .ok_or(-11isize)?;
         let pid = *next_pid;
-        if pid > crate::vfs::PROC_PID_MAX {
+        if pid >= crate::vfs::PROC_PID_MAX {
             return Err(-11);
         }
         let group = self.slots[self.active].group;

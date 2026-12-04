@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Read-only kernel views for mounts, managed memory and live tasks.
+//! Kernel views for mounts, managed memory, live tasks and sysctls.
 use super::{ENOENT, FIRST_INODE, MAX_FILE_TABLES, Metadata, PROC_PID_MAX, Result, ext4};
 use super::{ExecIdentity, FileState};
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) const ROOT: u32 = FIRST_INODE - 2;
 pub(super) const MOUNTS: u32 = FIRST_INODE - 1;
 const MEMINFO: u32 = ROOT - 1;
 // Four inode numbers per PID: directory, stat, cmdline and exe.
 const STRIDE: u32 = 4;
-const SELF: u32 = MEMINFO - 1;
+const SYS: u32 = MEMINFO - 1;
+const KERNEL: u32 = SYS - 1;
+const PID_MAX: u32 = KERNEL - 1;
+pub(super) const TAINTED: u32 = PID_MAX - 1;
+const SELF: u32 = TAINTED - 1;
+// Boot-global sticky flags. Resetting the test workspace does not clear them.
+static TAINT: AtomicUsize = AtomicUsize::new(0);
 const EXE: u32 = 3;
-pub(super) const FIRST: u32 = SELF - STRIDE * PROC_PID_MAX as u32;
+pub(super) const FIRST: u32 = SELF - STRIDE * (PROC_PID_MAX as u32 - 1);
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
 
@@ -167,6 +174,7 @@ impl Processes {
             return match name {
                 b".." => Ok(ext4::ROOT),
                 b"mounts" => Ok(MOUNTS),
+                b"sys" => Ok(SYS),
                 b"self" if self.images[active].exe.is_some() && self.images[active].pid != 0 => {
                     Ok(SELF)
                 }
@@ -178,6 +186,21 @@ impl Processes {
                         .ok_or(ENOENT)?;
                     self.has_pid(pid).then(|| dir_inode(pid)).ok_or(ENOENT)
                 }
+                _ => Err(ENOENT),
+            };
+        }
+        if parent == SYS {
+            return match name {
+                b".." => Ok(ROOT),
+                b"kernel" => Ok(KERNEL),
+                _ => Err(ENOENT),
+            };
+        }
+        if parent == KERNEL {
+            return match name {
+                b".." => Ok(SYS),
+                b"pid_max" => Ok(PID_MAX),
+                b"tainted" => Ok(TAINTED),
                 _ => Err(ENOENT),
             };
         }
@@ -197,8 +220,11 @@ impl Processes {
         inode: u32,
         buf: &'a mut [u8; 10],
     ) -> Result<(&'a [u8], u32)> {
-        if inode == ROOT {
-            return Ok((b"proc", ext4::ROOT));
+        match inode {
+            ROOT => return Ok((b"proc", ext4::ROOT)),
+            SYS => return Ok((b"sys", ROOT)),
+            KERNEL => return Ok((b"kernel", SYS)),
+            _ => {}
         }
         let pid = (inode - FIRST) / STRIDE + 1;
         self.has_pid(pid).then_some(()).ok_or(ENOENT)?;
@@ -251,7 +277,7 @@ impl Processes {
     }
 
     pub(super) fn bind_executable(&mut self, slot: usize, pid: usize) {
-        if self.images[slot].exe.is_some() && (1..=PROC_PID_MAX).contains(&pid) {
+        if self.images[slot].exe.is_some() && (1..PROC_PID_MAX).contains(&pid) {
             self.images[slot].pid = pid as u32;
         }
     }
@@ -264,8 +290,10 @@ impl Processes {
 
     pub(super) fn metadata(&self, inode: u32) -> Result<Metadata> {
         let (mode, links, size) = match inode {
-            ROOT => (0o40555, 2, 0),
-            MOUNTS | MEMINFO => (0o100444, 1, 0),
+            ROOT | SYS => (0o40555, 3, 0),
+            KERNEL => (0o40555, 2, 0),
+            MOUNTS | MEMINFO | PID_MAX => (0o100444, 1, 0),
+            TAINTED => (0o100644, 1, 0),
             SELF => (0o120777, 1, 0),
             _ if self.executable(inode).is_some() => (0o120777, 1, 0),
             _ => {
@@ -311,6 +339,21 @@ impl Processes {
             memory().write_meminfo(&mut out).unwrap();
             let len = out.len;
             &text[..len]
+        } else if matches!(inode, PID_MAX | TAINTED) {
+            let value = if inode == PID_MAX {
+                PROC_PID_MAX
+            } else {
+                TAINT.load(Ordering::Relaxed)
+            };
+            let mut out = StatBuffer {
+                data: &mut text,
+                len: 0,
+            };
+            writeln!(out, "{value}").unwrap();
+            let len = out.len;
+            &text[..len]
+        } else if matches!(inode, ROOT | SYS | KERNEL) {
+            return Err(super::EISDIR);
         } else {
             let task = self.task((inode - FIRST) / STRIDE + 1)?;
             match (inode - FIRST) % STRIDE {
@@ -347,8 +390,22 @@ impl Processes {
                 (ROOT, 4, b".", true),
                 (ext4::ROOT, 4, b"..", true),
                 (MOUNTS, 8, b"mounts", true),
+                (SYS, 4, b"sys", true),
                 (MEMINFO, 8, b"meminfo", has_memory),
                 (SELF, 10, b"self", self.images[active].exe.is_some()),
+            ]
+        } else if dir == SYS {
+            &[
+                (SYS, 4, b".", true),
+                (ROOT, 4, b"..", true),
+                (KERNEL, 4, b"kernel", true),
+            ]
+        } else if dir == KERNEL {
+            &[
+                (KERNEL, 4, b".", true),
+                (SYS, 4, b"..", true),
+                (PID_MAX, 8, b"pid_max", true),
+                (TAINTED, 8, b"tainted", true),
             ]
         } else {
             &[
@@ -392,6 +449,22 @@ impl Processes {
         }
         next
     }
+}
+
+/// Store a complete numeric sysctl value from the suite's root process.
+pub(super) fn write_tainted<U: super::User>(ptr: usize, len: usize, offset: u64) -> Result<usize> {
+    // A numeric sysctl consumes a whole value at the start of the file.
+    let mut buf = [0; 64];
+    if offset != 0 || len > buf.len() {
+        return Err(super::EINVAL);
+    }
+    U::load(ptr, &mut buf[..len])?;
+    let value = core::str::from_utf8(&buf[..len])
+        .ok()
+        .and_then(|text| text.trim_ascii().parse::<usize>().ok())
+        .ok_or(super::EINVAL)?;
+    TAINT.fetch_or(value, Ordering::Relaxed);
+    Ok(len)
 }
 
 impl FileState {
@@ -455,7 +528,7 @@ impl FileState {
         user_ticks: u64,
         start_ticks: u64,
     ) {
-        debug_assert!(pid <= PROC_PID_MAX && ppid <= PROC_PID_MAX);
+        debug_assert!(pid < PROC_PID_MAX && ppid < PROC_PID_MAX);
         let task = &mut self.proc.tasks[slot];
         task.pid = pid as u32;
         task.ppid = ppid as u32;
