@@ -1,10 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Connected, unnamed Unix streams backed by two bounded VFS channels.
 use super::{
-    EFAULT, EINVAL, ENFILE, FileState, O_CLOEXEC, O_NONBLOCK, Object, Pipes, Result, User,
+    EFAULT, EINVAL, ENFILE, FileState, MAX_OPEN_FILES, Metadata, O_CLOEXEC, O_NONBLOCK, Object,
+    Pipes, Result, User, musl,
 };
 
 pub(super) const AF_UNIX: u16 = 1;
+
+pub(super) const FIRST_INODE: u32 = musl::INODE - MAX_OPEN_FILES as u32;
+
+pub(super) fn metadata(slot: usize) -> Metadata {
+    // dup and fork share the open-file slot for the lifetime of the endpoint.
+    Metadata {
+        inode: FIRST_INODE + slot as u32,
+        mode: 0o140777, // S_IFSOCK and the permissions of an unnamed Linux socket.
+        size: 0,
+        uid: 0,
+        gid: 0,
+        links: 1,
+        blocks: 0,
+        atime: (0, 0),
+        mtime: (0, 0),
+        ctime: (0, 0),
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Stream {

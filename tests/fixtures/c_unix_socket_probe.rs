@@ -235,6 +235,37 @@ fn abnormal_close() {
     close(b, 105);
 }
 
+fn stat_socket(fd: usize, buf: &mut [u8; 128], step: usize) -> u64 {
+    expect(sys(80, [fd, buf.as_mut_ptr() as usize, 0, 0, 0, 0]), 0, step);
+    let mode = u32::from_ne_bytes(buf[16..20].try_into().unwrap());
+    let links = u32::from_ne_bytes(buf[20..24].try_into().unwrap());
+    expect((mode & 0o170000) as isize, 0o140000, step);
+    expect(links as isize, 1, step);
+    u64::from_ne_bytes(buf[8..16].try_into().unwrap())
+}
+
+fn metadata() {
+    let [a, b] = pair(0, 106);
+    let mut buf = [0; 128];
+    let inode = stat_socket(a, &mut buf, 107);
+    if inode == 0 || stat_socket(b, &mut buf, 108) == inode {
+        finish(109);
+    }
+    let dup = sys(23, [a, 0, 0, 0, 0, 0]);
+    if dup < 0 {
+        finish(110);
+    }
+    close(a, 111);
+    expect(sys(80, [a, buf.as_mut_ptr() as usize, 0, 0, 0, 0]), -9, 112);
+    let dup = dup as usize;
+    if stat_socket(dup, &mut buf, 113) != inode {
+        finish(114);
+    }
+    expect(sys(80, [dup, usize::MAX, 0, 0, 0, 0]), -14, 115);
+    close(dup, 116);
+    close(b, 117);
+}
+
 fn capacity() {
     let pipes = core::array::from_fn::<_, 96, _>(|_| {
         let mut fds = [-1i32; 2];
@@ -268,6 +299,7 @@ extern "C" fn _start() -> ! {
     blocking();
     nonblocking();
     abnormal_close();
+    metadata();
     capacity();
     write(
         1,

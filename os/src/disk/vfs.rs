@@ -212,7 +212,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < musl::INODE
+        fs.inode_limit() < unix::FIRST_INODE
     }
 
     /// Give RV Linux programs the POSIX shared-memory directory expected by
@@ -544,9 +544,12 @@ impl FileState {
             43 => self
                 .metadata_at::<U, R>(fs, AT_FDCWD as usize, a, 0)
                 .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
-            44 => self
-                .fd_metadata(fs, a)
-                .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
+            44 => match self.open_file(a)?.1.object {
+                Object::Node(inode) => self
+                    .metadata(fs, inode)
+                    .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
+                _ => Err(EBADF),
+            },
             46 => self.truncate::<U, R>(fs, a, b as i64),
             48 => self.access_at::<U, R>(fs, a, b, c as u32),
             49 => self.chdir::<U, R>(fs, a),
@@ -1966,11 +1969,12 @@ impl FileState {
     }
 
     fn fd_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Metadata> {
-        let (_, file) = self.open_file(fd)?;
-        let Object::Node(inode) = file.object else {
-            return Err(EBADF);
-        };
-        self.metadata(fs, inode)
+        let (slot, file) = self.open_file(fd)?;
+        match file.object {
+            Object::Node(inode) => self.metadata(fs, inode),
+            Object::UnixStream(_) => Ok(unix::metadata(slot)),
+            _ => Err(EBADF),
+        }
     }
 
     /// Read a complete target so that pathname expansion cannot silently follow
