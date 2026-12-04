@@ -90,7 +90,7 @@ struct Task {
     state: State,
     signals: Signals,
     started_at: u64,
-    cpu: CpuTimes,
+    thread_cpu_ticks: u64,
 }
 
 // Only one active hart can copy old userspace arguments at a time. Keep the
@@ -118,7 +118,7 @@ impl Task {
         state: State::Free,
         signals: Signals::EMPTY,
         started_at: 0,
-        cpu: CpuTimes::ZERO,
+        thread_cpu_ticks: 0,
     };
 
     fn complete_syscall(&mut self, value: isize) {
@@ -184,6 +184,8 @@ struct Tasks<'a> {
     slots: &'a mut [Task; TASKS],
     actions: &'a mut [Actions; LIMIT],
     active: usize,
+    // A process owns this total across worker exits and exec, up to its final reap.
+    process_cpu: [CpuTimes; LIMIT],
     // Start of the current CPU turn, shared by all syscalls in this turn.
     scheduled_at: u64,
     // The slot whose trap is being serviced. Paused before any scheduler idle.
@@ -215,6 +217,7 @@ impl<'a> Tasks<'a> {
         Self {
             slots,
             active: 0,
+            process_cpu: [CpuTimes::ZERO; LIMIT],
             scheduled_at: constant_clock::ticks(),
             kernel_slice: None,
             actions,
@@ -226,11 +229,20 @@ impl<'a> Tasks<'a> {
         self.slots[self.slots[self.active].group].limits
     }
 
+    fn charge_cpu(&mut self, slot: usize, user: u64, system: u64) {
+        let thread = &mut self.slots[slot];
+        thread.thread_cpu_ticks = thread
+            .thread_cpu_ticks
+            .saturating_add(user)
+            .saturating_add(system);
+        let process = &mut self.process_cpu[thread.group];
+        process.add_user(user);
+        process.add_system(system);
+    }
+
     fn finish_kernel_slice(&mut self) {
         if let Some((slot, start)) = self.kernel_slice.take() {
-            self.slots[slot]
-                .cpu
-                .add_system(constant_clock::ticks().wrapping_sub(start));
+            self.charge_cpu(slot, 0, constant_clock::ticks().wrapping_sub(start));
         }
     }
 
@@ -258,7 +270,7 @@ impl<'a> Tasks<'a> {
                 (task.id.pid, task.id.parent_pid),
                 (task.pgid, task.sid),
                 state,
-                clock_ticks(task.cpu.user, hz),
+                clock_ticks(self.process_cpu[slot].user, hz),
                 clock_ticks(task.started_at, hz),
             );
         }
@@ -428,6 +440,7 @@ impl<'a> Tasks<'a> {
             suite_vm::fork(child, pid, tids, fs);
             self.save(child);
             self.actions[child] = self.actions[group];
+            self.process_cpu[child] = CpuTimes::ZERO;
             fs.proc_fork(group, child);
         }
         if args[0] & PARENT_SETTID != 0 {
@@ -453,7 +466,7 @@ impl<'a> Tasks<'a> {
             task.context.regs[2] = tls;
         }
         task.started_at = constant_clock::ticks();
-        task.cpu = CpuTimes::ZERO;
+        task.thread_cpu_ticks = 0;
         task.id = ProcessIdentity {
             pid,
             parent_pid: if thread {
@@ -721,12 +734,12 @@ pub(super) fn run(
         let event = unsafe { trap::resume_for(space, &mut task.context, interval) };
         let trapped_at = constant_clock::ticks();
         let user = task.context.last_user_ticks();
-        task.cpu.add_user(user);
         // Setting up and restoring the trap context used the same hart in PLV0.
-        task.cpu
-            .add_system(trapped_at.wrapping_sub(entered_at).saturating_sub(user));
+        let system = trapped_at.wrapping_sub(entered_at).saturating_sub(user);
+        tasks.charge_cpu(active, user, system);
         tasks.kernel_slice = Some((active, trapped_at));
         assert_eq!(event.plv, 3);
+        let task = &mut tasks.slots[active];
         let id = task.context.regs[11];
         let args: [usize; 6] = task.context.regs[4..10].try_into().unwrap();
         if event.is_timer() {
@@ -881,7 +894,7 @@ pub(super) fn run(
                 }
                 153 => {
                     let now = constant_clock::ticks();
-                    let mut usage = task.cpu;
+                    let mut usage = tasks.process_cpu[task.group];
                     usage.add_system(now.wrapping_sub(trapped_at));
                     let value =
                         crate::linux_times::times(args[0], usage, now, hz, UserMemory::store);
@@ -988,7 +1001,7 @@ pub(super) fn run(
                     // Success resumes at the new ELF entry, never at syscall+4.
                     continue;
                 }
-                95 | 260 => match tasks.wait_syscall(id, args, &mut reaped) {
+                95 | 260 => match tasks.wait_syscall(id, args, &mut reaped, hz) {
                     Ok(None) => tasks.slots[active].state = State::Waiting,
                     Ok(Some(result)) | Err(result) => {
                         tasks.slots[active].complete_syscall(result);

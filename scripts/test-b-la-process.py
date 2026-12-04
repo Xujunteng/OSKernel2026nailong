@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Verify LoongArch process, pselect, scheduling and VM behavior in live disk processes."""
 import argparse
+import re
 from pathlib import Path
 
 from source_identity import source_identity
@@ -34,7 +35,14 @@ def main():
     groups = run_probe("la", pgroup, media, out / "pgroup")
     raw = groups["case"].get("raw_output")
     marker = b"process groups, thread sharing, exec permissions and group selection verified"
-    groups["passed"] = bool(groups["passed"] and raw and marker in Path(raw).read_bytes().splitlines())
+    serial = Path(raw).read_bytes() if raw else b""
+    measurement = re.search(
+        rb"^LA wait4 rusage user_us=(\d+) system_us=(\d+) "
+        rb"children_user_ticks=(\d+) children_system_ticks=(\d+)$", serial, re.MULTILINE)
+    if measurement:
+        fields = ("user_us", "system_us", "children_user_ticks", "children_system_ticks")
+        groups["wait4_rusage"] = dict(zip(fields, map(int, measurement.groups())))
+    groups["passed"] = bool(groups["passed"] and marker in serial.splitlines() and measurement)
     result["process_groups"] = groups
     result["passed"] = result["passed"] and groups["passed"]
     json_write(out / "result.json", result)

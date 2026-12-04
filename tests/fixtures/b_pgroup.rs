@@ -3,6 +3,9 @@
 #![no_std]
 #![no_main]
 
+#[cfg(target_arch = "loongarch64")]
+mod b_la_wait4_usage;
+
 use core::arch::{asm, global_asm};
 
 #[cfg(target_arch = "riscv64")]
@@ -379,7 +382,10 @@ extern "C" fn probe_main(sp: *const usize) -> ! {
             8,
         );
         #[cfg(target_arch = "loongarch64")]
-        la_wait::verify();
+        {
+            la_wait::verify();
+            b_la_wait4_usage::verify();
+        }
         thread_group();
         child_after_exec();
         separate_session();

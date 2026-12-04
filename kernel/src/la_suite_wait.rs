@@ -75,35 +75,24 @@ impl Request {
 }
 
 impl Output {
-    fn report(&self, child: Option<(usize, i32)>) -> Result<isize, isize> {
-        match *self {
-            Output::WaitStatus(ptr) => {
-                let Some((pid, status)) = child else {
-                    return Ok(0);
-                };
-                if ptr != 0 {
-                    UserMemory::store(ptr, &status.to_ne_bytes())?;
-                }
-                Ok(pid as isize)
+    fn write_siginfo(&self, child: Option<(usize, i32)>) -> Result<(), isize> {
+        if let Output::SignalInfo(ptr) = *self
+            && ptr != 0
+        {
+            // Linux waitid writes only signo/errno/code and pid/uid/status.
+            // Leave the union padding and remaining siginfo_t fields untouched.
+            let data = ptr.checked_add(16).ok_or(-14isize)?;
+            if !UserMemory::check(ptr, 12, true) || !UserMemory::check(data, 12, true) {
+                return Err(-14);
             }
-            Output::SignalInfo(ptr) => {
-                if ptr != 0 {
-                    // Linux waitid writes only signo/errno/code and pid/uid/status.
-                    // Leave the union padding and remaining siginfo_t fields untouched.
-                    let data = ptr.checked_add(16).ok_or(-14isize)?;
-                    if !UserMemory::check(ptr, 12, true) || !UserMemory::check(data, 12, true) {
-                        return Err(-14);
-                    }
-                    let mut info = [0; 28];
-                    if let Some((pid, status)) = child {
-                        SignalInfo::child(pid, status).write(SIGCHLD, &mut info);
-                    }
-                    UserMemory::store(ptr, &info[..12])?;
-                    UserMemory::store(data, &info[16..])?;
-                }
-                Ok(0)
+            let mut info = [0; 28];
+            if let Some((pid, status)) = child {
+                SignalInfo::child(pid, status).write(SIGCHLD, &mut info);
             }
+            UserMemory::store(ptr, &info[..12])?;
+            UserMemory::store(data, &info[16..])?;
         }
+        Ok(())
     }
 }
 
@@ -113,21 +102,27 @@ impl Tasks<'_> {
         id: usize,
         args: [usize; 6],
         reaped: &mut usize,
+        hz: u64,
     ) -> Result<Option<isize>, isize> {
         if id == 260 {
-            return self.wait(Request::wait4(args)?, reaped);
+            return self.wait(Request::wait4(args)?, reaped, hz);
         }
-        let result = Request::waitid(args).and_then(|request| self.wait(request, reaped));
+        let result = Request::waitid(args).and_then(|request| self.wait(request, reaped, hz));
         if let Err(error) = result
             && error != -14
         {
             // Linux also clears the six waitid fields on selection or argument errors.
-            Output::SignalInfo(args[2]).report(None)?;
+            Output::SignalInfo(args[2]).write_siginfo(None)?;
         }
         result
     }
 
-    fn wait(&mut self, request: Request, reaped: &mut usize) -> Result<Option<isize>, isize> {
+    fn wait(
+        &mut self,
+        request: Request,
+        reaped: &mut usize,
+        hz: u64,
+    ) -> Result<Option<isize>, isize> {
         // All supported process children use SIGCHLD.
         if request.flags & (WCLONE | WALL) == WCLONE {
             return Err(-10);
@@ -157,14 +152,18 @@ impl Tasks<'_> {
             if request.flags & WEXITED == 0 {
                 continue;
             }
-            if request.usage != 0 {
-                return Err(-95); // Neither wait syscall has full struct rusage accounting.
-            }
-            let result = request.output.report(Some((child.id.pid, status)));
-            if matches!(request.output, Output::WaitStatus(_)) {
-                result?; // Preserve wait4's retry on a bad status pointer.
-            }
-            // A consuming waitid collects the child even if siginfo copyout faults.
+            let pid = child.id.pid;
+            let cpu = self.process_cpu[child.group];
+            let result = match request.output {
+                Output::WaitStatus(ptr) => {
+                    // Preserve wait4's retry on a bad status pointer.
+                    if ptr != 0 {
+                        UserMemory::store(ptr, &status.to_ne_bytes())?;
+                    }
+                    pid as isize
+                }
+                Output::SignalInfo(_) => 0,
+            };
             if request.flags & WNOWAIT == 0 {
                 if status & 0x7f != 0 && matches!(request.output, Output::WaitStatus(_)) {
                     crate::suite::reportln!(
@@ -174,18 +173,29 @@ impl Tasks<'_> {
                         status
                     );
                 }
-                let cpu = child.cpu;
                 child.state = State::Free;
-                self.slots[self.active].cpu.reap(cpu);
+                self.process_cpu[owner].reap(cpu);
                 *reaped += 1;
             }
-            return result.map(Some);
+            // Both syscalls copy rusage after collecting the child. A consuming
+            // wait therefore still reaps on a bad rusage or siginfo address.
+            if request.usage != 0 {
+                let bytes = crate::linux_times::rusage(
+                    cpu.user.saturating_add(cpu.children_user),
+                    cpu.system.saturating_add(cpu.children_system),
+                    hz,
+                );
+                UserMemory::store(request.usage, &bytes)?;
+            }
+            request.output.write_siginfo(Some((pid, status)))?;
+            return Ok(Some(result));
         }
         if !live_child {
             return Err(-10); // ECHILD even with WNOHANG
         }
         if request.flags & WNOHANG != 0 {
-            return request.output.report(None).map(Some);
+            request.output.write_siginfo(None)?;
+            return Ok(Some(0));
         }
         if request.flags & WEXITED == 0 {
             return Err(-95); // Blocking job-control waits require stop/continue delivery.

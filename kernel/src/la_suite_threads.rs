@@ -228,19 +228,12 @@ impl Tasks<'_> {
                             as u64,
                     ),
                     2 | 3 => {
-                        let owner = task.group;
-                        let per_thread = args[0] == 3;
-                        let ticks: u128 = self
-                            .slots
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, t)| {
-                                t.state.is_live()
-                                    && t.group == owner
-                                    && (!per_thread || *i == self.active)
-                            })
-                            .map(|(_, t)| u128::from(t.cpu.user) + u128::from(t.cpu.system))
-                            .sum();
+                        let ticks = if args[0] as i32 == 3 {
+                            u128::from(task.thread_cpu_ticks)
+                        } else {
+                            let cpu = self.process_cpu[task.group];
+                            u128::from(cpu.user) + u128::from(cpu.system)
+                        };
                         Some((ticks * 1_000_000_000 / u128::from(hz)) as u64)
                     }
                     _ => return Some(-22),

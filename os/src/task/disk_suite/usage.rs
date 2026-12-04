@@ -65,19 +65,6 @@ pub(crate) fn getrusage(who: i32, address: usize) -> isize {
         }
         _ => return -22,
     };
-    // Two 64-bit timevals followed by 14 long counters. This kernel currently
-    // maintains CPU accounting only; the non-CPU fields are returned zero.
-    let mut bytes = [0u8; 144];
-    let hz = timer::frequency() as u64;
-    for (tv, ticks) in bytes[..32]
-        .as_chunks_mut::<16>()
-        .0
-        .iter_mut()
-        .zip([user, system])
-    {
-        let micros = (u128::from(ticks % hz) * 1_000_000 / u128::from(hz)) as u64;
-        tv[..8].copy_from_slice(&(ticks / hz).to_ne_bytes());
-        tv[8..].copy_from_slice(&micros.to_ne_bytes());
-    }
+    let bytes = crate::linux_times::rusage(user, system, timer::frequency() as u64);
     copy_to_user(token, address as *mut u8, &bytes).map_or(-14, |()| 0)
 }
