@@ -130,7 +130,12 @@ impl Task {
 
 impl Tasks<'_> {
     pub(super) fn wake_signaled(&mut self) {
-        for task in self.slots.iter_mut() {
+        for slot in 0..TASKS {
+            let group = self.slots[slot].group;
+            if self.slots[group].stopped && !self.slots[slot].signals.kill_pending() {
+                continue;
+            }
+            let task = &mut self.slots[slot];
             let fatal = task.signals.fatal().is_some();
             let Some(signal) = task
                 .signals

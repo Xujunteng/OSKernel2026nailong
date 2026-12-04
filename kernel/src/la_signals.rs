@@ -9,8 +9,12 @@ const EINVAL: isize = -22;
 const EOPNOTSUPP: isize = -95;
 const SIGKILL: u32 = 9;
 const SIGCHLD: u32 = 17;
-const SIGSTOP: u32 = 19;
+pub(crate) const SIGCONT: u32 = 18;
+pub(crate) const SIGSTOP: u32 = 19;
+const STOP_SIGNALS: u64 = bit(SIGSTOP) | bit(20) | bit(21) | bit(22);
+const DEFAULT_IGNORED: u64 = bit(SIGCHLD) | bit(SIGCONT) | bit(23) | bit(28);
 const UNMASKABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
+pub(crate) const SA_NOCLDSTOP: u64 = 1;
 const SA_ONSTACK: u64 = 0x0800_0000; // Without an alternate stack Linux uses the current stack.
 const SA_RESTART: u64 = 0x1000_0000;
 
@@ -18,16 +22,23 @@ const fn bit(number: u32) -> u64 {
     1u64 << (number - 1)
 }
 
+pub(crate) fn job_opposite_mask(number: u32) -> u64 {
+    if number == SIGCONT {
+        STOP_SIGNALS
+    } else {
+        bit(SIGCONT)
+    }
+}
+
 pub(crate) fn validate_kill(number: usize) -> Result<(), isize> {
     match number as u32 {
-        0..=17 | 23..=64 => Ok(()),
-        18..=22 => Err(EOPNOTSUPP), // Job control.
+        0..=64 => Ok(()),
         _ => Err(EINVAL),
     }
 }
 
 fn default_ignored(number: u32) -> bool {
-    matches!(number, SIGCHLD | 23 | 28) // CHLD, URG, WINCH
+    bit(number) & DEFAULT_IGNORED != 0
 }
 
 /// Metadata returned on a later sigaction query. Kept in per-slot kernel
@@ -69,6 +80,12 @@ pub(crate) struct SignalInfo {
 }
 
 impl SignalInfo {
+    pub(crate) const KERNEL: Self = Self {
+        code: 0x80, // SI_KERNEL
+        pid: 0,
+        status: 0,
+    };
+
     pub(crate) const fn process(pid: usize) -> Self {
         Self {
             code: 0,
@@ -86,16 +103,21 @@ impl SignalInfo {
 
     pub(crate) fn child(pid: usize, wait_status: i32) -> Self {
         let sig = wait_status & 127;
+        let (code, status) = if wait_status == 0xffff {
+            (6, SIGCONT as i32) // CLD_CONTINUED
+        } else if wait_status & 0xff == 0x7f {
+            (5, wait_status >> 8) // CLD_STOPPED
+        } else if sig == 0 {
+            (1, wait_status >> 8) // CLD_EXITED
+        } else if wait_status & 0x80 != 0 {
+            (3, sig) // CLD_DUMPED
+        } else {
+            (2, sig) // CLD_KILLED
+        };
         Self {
-            code: if sig == 0 {
-                1 // CLD_EXITED
-            } else if wait_status & 0x80 != 0 {
-                3 // CLD_DUMPED
-            } else {
-                2 // CLD_KILLED
-            },
+            code,
             pid: pid as i32,
-            status: if sig == 0 { wait_status >> 8 } else { sig },
+            status,
         }
     }
 
@@ -152,6 +174,7 @@ impl Signals {
 
     pub(crate) fn restore_mask(&mut self, mask: u64) {
         self.blocked = mask & !UNMASKABLE;
+        self.pending &= !(DEFAULT_IGNORED & !self.caught & !self.blocked);
     }
     pub(crate) fn waited(&self, mask: u64) -> Option<usize> {
         let available = self.pending & mask & !UNMASKABLE;
@@ -222,12 +245,27 @@ impl Signals {
         Ok(())
     }
 
+    // Stop and continue cancel their opposite pending signals at generation
+    // time across all threads, regardless of the new signal's disposition.
+    pub(crate) fn cancel_job_opposite(&mut self, number: u32) {
+        self.pending &= !job_opposite_mask(number);
+    }
+
+    pub(crate) fn default_stop(&self) -> Option<usize> {
+        let ready = self.pending & STOP_SIGNALS & !(self.blocked | self.ignored | self.caught);
+        (ready != 0).then(|| ready.trailing_zeros() as usize + 1)
+    }
+
+    pub(crate) fn kill_pending(&self) -> bool {
+        self.pending & bit(SIGKILL) != 0
+    }
+
     pub(crate) fn fatal(&self) -> Option<i32> {
         let ready = self.pending
             & !self.blocked
             & !self.ignored
             & !self.caught
-            & !(bit(SIGCHLD) | bit(23) | bit(28));
+            & !(DEFAULT_IGNORED | STOP_SIGNALS);
         if ready & bit(SIGKILL) != 0 {
             return Some(SIGKILL as i32);
         }
@@ -263,7 +301,7 @@ impl Signals {
         {
             return error;
         }
-        self.blocked = next;
+        self.restore_mask(next);
         let discard = self.ignored & !next;
         self.pending &= !discard;
         if discard != 0 {
@@ -299,9 +337,6 @@ impl Signals {
             if signal & UNMASKABLE != 0 {
                 return EINVAL;
             }
-            if let Err(error) = validate_kill(number as usize) {
-                return error;
-            }
             let mut wire = [0; 24];
             if let Err(error) = load(new, &mut wire) {
                 return error;
@@ -310,7 +345,7 @@ impl Signals {
             flags = u64::from_le_bytes(wire[8..16].try_into().unwrap());
             mask = u64::from_le_bytes(wire[16..].try_into().unwrap()) & !UNMASKABLE;
             // Explicit SIGCHLD ignore and SA_NOCLDWAIT change child reaping.
-            if flags & !(SA_RESTART | SA_ONSTACK | 4 | 0x40000000 | 0x80000000) != 0
+            if flags & !(SA_RESTART | SA_ONSTACK | SA_NOCLDSTOP | 4 | 0x40000000 | 0x80000000) != 0
                 || (handler == 1 && number == SIGCHLD)
             {
                 return EOPNOTSUPP;
@@ -520,17 +555,42 @@ mod tests {
     }
 
     #[test]
+    fn job_signals_cancel_opposites_and_only_default_stop_is_waitable() {
+        let mut state = Signals::EMPTY;
+        let mut table = Actions::EMPTY;
+        let sender = SignalInfo::process(7);
+        assert_eq!(install(&mut state, &mut table, 20, action(0x4000, 0, 0)), 0);
+        state.send(20, sender).unwrap();
+        assert_eq!(state.caught_ready(), Some(20));
+        assert_eq!(state.default_stop(), None);
+
+        state.send(21, sender).unwrap();
+        state.send(19, sender).unwrap();
+        assert_eq!(state.fatal(), None);
+        assert_eq!(state.default_stop(), Some(19));
+        state.cancel_job_opposite(SIGCONT);
+        assert_eq!(state.pending, 0);
+
+        state.restore_mask(bit(SIGCONT));
+        state.send(SIGCONT as usize, sender).unwrap();
+        assert_eq!(state.pending, bit(SIGCONT));
+        state.cancel_job_opposite(22);
+        assert_eq!(state.pending, 0);
+        for (status, expected_code, expected_signal) in [(0x147f, 5, 20), (0xffff, 6, 18)] {
+            let info = SignalInfo::child(9, status);
+            assert_eq!(
+                (info.pid, info.code, info.status),
+                (9, expected_code, expected_signal)
+            );
+        }
+    }
+
+    #[test]
     fn invalid_actions_masks_and_user_pointers_do_not_update_state() {
         let mut state = Signals::EMPTY;
         let mut table = Actions::EMPTY;
         for n in [0, 9, 19, 65] {
             assert_eq!(install(&mut state, &mut table, n, action(0, 0, 0)), EINVAL);
-        }
-        for n in [18, 20, 21, 22] {
-            assert_eq!(
-                install(&mut state, &mut table, n, action(0, 0, 0)),
-                EOPNOTSUPP
-            );
         }
         for (n, act) in [
             (17, action(1, 0, 0)),

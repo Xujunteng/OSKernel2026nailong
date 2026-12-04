@@ -145,13 +145,19 @@ impl Tasks<'_> {
                 Children::Pgid(id) if id != 0 && child.pgid != id => continue,
                 _ => {}
             }
-            let State::Zombie(status) = child.state else {
+            let status = if let State::Zombie(status) = child.state {
+                if request.flags & WEXITED == 0 {
+                    continue;
+                }
+                status
+            } else {
                 live_child = true;
-                continue;
+                match child.job_event {
+                    Some(0xffff) if request.flags & WCONTINUED != 0 => 0xffff,
+                    Some(status) if status != 0xffff && request.flags & WSTOPPED != 0 => status,
+                    _ => continue,
+                }
             };
-            if request.flags & WEXITED == 0 {
-                continue;
-            }
             let pid = child.id.pid;
             let cpu = self.process_cpu[child.group];
             let result = match request.output {
@@ -165,17 +171,21 @@ impl Tasks<'_> {
                 Output::SignalInfo(_) => 0,
             };
             if request.flags & WNOWAIT == 0 {
-                if status & 0x7f != 0 && matches!(request.output, Output::WaitStatus(_)) {
-                    crate::suite::reportln!(
-                        "[la-signal] wait4 parent={} reaped={} status={:#x}",
-                        parent,
-                        child.id.pid,
-                        status
-                    );
+                if matches!(child.state, State::Zombie(_)) {
+                    if status & 0x7f != 0 && matches!(request.output, Output::WaitStatus(_)) {
+                        crate::suite::reportln!(
+                            "[la-signal] wait4 parent={} reaped={} status={:#x}",
+                            parent,
+                            pid,
+                            status
+                        );
+                    }
+                    child.state = State::Free;
+                    self.process_cpu[owner].reap(cpu);
+                    *reaped += 1;
+                } else {
+                    child.job_event = None;
                 }
-                child.state = State::Free;
-                self.process_cpu[owner].reap(cpu);
-                *reaped += 1;
             }
             // Both syscalls copy rusage after collecting the child. A consuming
             // wait therefore still reaps on a bad rusage or siginfo address.
@@ -196,9 +206,6 @@ impl Tasks<'_> {
         if request.flags & WNOHANG != 0 {
             request.output.write_siginfo(None)?;
             return Ok(Some(0));
-        }
-        if request.flags & WEXITED == 0 {
-            return Err(-95); // Blocking job-control waits require stop/continue delivery.
         }
         if matches!(request.children, Children::Pgid(0)) {
             self.slots[self.active].wait_pgid = Some(parent_pgid);

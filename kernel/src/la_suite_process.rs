@@ -4,7 +4,7 @@
 //! same thread group retain those mappings and restore their own GPR/FPU context.
 use super::*;
 use crate::la::{constant_clock, timer};
-use crate::la_signals::{Actions, SignalInfo, Signals, validate_kill};
+use crate::la_signals::{Actions, SIGCONT, SIGSTOP, SignalInfo, Signals, validate_kill};
 use crate::la_user_elf::{IMAGE_BYTES, ImageMapping};
 use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::vfs::User;
@@ -20,6 +20,8 @@ mod select;
 #[path = "la_suite_socket.rs"]
 mod socket;
 const TASKS: usize = 32;
+#[path = "la_suite_job_control.rs"]
+mod job_control;
 #[path = "la_suite_sigframe.rs"]
 mod sigframe;
 #[path = "la_suite_threads.rs"]
@@ -84,6 +86,10 @@ struct Task {
     pgid: i32,
     execed: bool,
     wait_pgid: Option<i32>,
+    // Group leader's scheduler gate and last unconsumed job-control transition.
+    stopped: bool,
+    job_event: Option<i32>,
+    shared_jobs: job_control::SharedJobs,
     clear_tid: usize,
     robust: usize,
     context: Context,
@@ -108,6 +114,9 @@ impl Task {
         pgid: 1,
         execed: false,
         wait_pgid: None,
+        stopped: false,
+        job_event: None,
+        shared_jobs: job_control::SharedJobs::EMPTY,
         clear_tid: 0,
         robust: 0,
         id: ProcessIdentity {
@@ -257,6 +266,7 @@ impl<'a> Tasks<'a> {
                     files.proc_task(slot, (0, 0), (0, 0), 0, 0, 0);
                     continue;
                 }
+                _ if task.stopped => b'T',
                 State::Ready => b'R',
                 State::Waiting
                 | State::Sleeping(_)
@@ -329,13 +339,7 @@ impl<'a> Tasks<'a> {
     fn next_ready(&self) -> Option<usize> {
         (1..=TASKS)
             .map(|step| (self.active + step) % TASKS)
-            .find(|&slot| {
-                let task = &self.slots[slot];
-                task.state == State::Ready
-                    || (matches!(task.state, State::ClockSleep { .. })
-                        && (task.signals.caught_ready().is_some()
-                            || task.signals.fatal().is_some()))
-            })
+            .find(|&slot| self.runnable(slot))
     }
 
     fn next_deadline(&self) -> Option<u64> {
@@ -451,6 +455,9 @@ impl<'a> Tasks<'a> {
         *next_pid += 1;
         let mut task = Task {
             signals: self.slots[self.active].signals.fork(),
+            stopped: false,
+            job_event: None,
+            shared_jobs: job_control::SharedJobs::EMPTY,
             ..self.slots[self.active]
         };
         task.limits = self.slots[group].limits;
@@ -591,32 +598,13 @@ impl<'a> Tasks<'a> {
             if signal == 0 || !leader.state.is_live() {
                 continue;
             }
-            let bit = 1u64 << (signal as u32 - 1);
-            let mut fallback = None;
-            let mut target = None;
-            for (slot, member) in self.slots.iter().enumerate() {
-                if member.group != group
-                    || !member.state.is_live()
-                    || matches!(member.state, State::Exited(_))
-                {
-                    continue;
-                }
-                fallback.get_or_insert(slot);
-                if member.signals.blocked & bit == 0
-                    || matches!(member.state,State::SignalWait{mask,..} if mask & bit != 0)
-                {
-                    target = Some(slot);
-                    break;
-                }
-            }
-            if let Some(slot) = target.or(fallback) {
-                self.slots[slot].signals.send(signal, info)?;
-            }
+            self.send_process_signal(group, signal, info)?;
         }
         if found { Ok(()) } else { Err(-3) } // ESRCH
     }
 
     fn finish(&mut self, slot: usize, wait_status: i32, fs: &mut crate::vfs::FileState) {
+        let stopped_groups = self.stopped_groups_with_parent();
         let id = self.slots[slot].id;
         fs.exit_process(id.pid);
         self.slots[slot].state = if id.parent_pid == 1 {
@@ -629,15 +617,12 @@ impl<'a> Tasks<'a> {
         } else {
             State::Zombie(wait_status)
         };
-        let parent_group = self.slots[..LIMIT]
-            .iter()
-            .position(|t| t.state.is_live() && t.id.pid == id.parent_pid);
+        self.slots[slot].stopped = false;
+        self.slots[slot].job_event = None;
+        self.notify_parent(slot, wait_status, false);
         for task in self.slots.iter_mut() {
             if task.state == State::Free {
                 continue;
-            }
-            if Some(task.group) == parent_group && task.state == State::Waiting {
-                task.state = State::Ready;
             }
             if task.id.parent_pid == id.pid {
                 task.id.parent_pid = 1; // suite supervisor adopts orphans
@@ -651,12 +636,8 @@ impl<'a> Tasks<'a> {
                     task.state = State::Free;
                 }
             }
-            if task.id.pid == id.parent_pid {
-                let _ = task
-                    .signals
-                    .send(SIGCHLD, SignalInfo::child(id.pid, wait_status));
-            }
         }
+        self.resume_new_orphans(stopped_groups);
         self.wake_signaled();
     }
 }
@@ -698,6 +679,21 @@ pub(super) fn run(
         // Pipe endpoints can also close during exec, dup replacement or exit.
         // Observe all such transitions before running another user instruction.
         let woke = tasks.wake_waiters(now, fs.descriptors.pipe_generation());
+        // A default stop may target a thread blocked in a syscall. Retain its
+        // original wait until another process continues the entire thread group.
+        let wanted = match tasks.slots[tasks.active].state {
+            State::SignalWait { mask, .. } => mask,
+            _ => 0,
+        };
+        tasks.claim_shared_jobs(wanted);
+        tasks.take_job_stop();
+        if !tasks.runnable(tasks.active) {
+            if let Some(next) = tasks.next_runnable(case_limit, fs.descriptors.pipe_generation()) {
+                tasks.switch(next, space, fs.descriptors);
+                continue;
+            }
+            break;
+        }
         let peer = tasks.next_ready().filter(|&next| next != tasks.active);
         let slice_end = tasks.scheduled_at.saturating_add((hz / 100).max(4));
         if let Some(next) = peer
@@ -843,9 +839,8 @@ pub(super) fn run(
                                     if id == 130
                                         || tasks.slots[tasks.slots[i].group].id.pid == args[0] =>
                                 {
-                                    tasks.slots[i]
-                                        .signals
-                                        .send(sig, SignalInfo::thread(tgid))
+                                    tasks
+                                        .send_signal(i, sig, SignalInfo::thread(tgid))
                                         .map_or_else(|e| e, |()| 0)
                                 }
                                 _ => -3,
@@ -867,6 +862,13 @@ pub(super) fn run(
                     }
                     if id == 134 && args[1] != 0 {
                         let group = tasks.slots[active].group;
+                        let signal = args[0] as u32;
+                        if (SIGCONT..=22).contains(&signal) {
+                            let handler = tasks.actions[group].0[signal as usize - 1].handler;
+                            if handler == 1 || (signal == SIGCONT && handler == 0) {
+                                tasks.slots[group].shared_jobs.drop_signal(signal);
+                            }
+                        }
                         for (slot, t) in tasks.slots.iter_mut().enumerate() {
                             if slot != active && t.state.is_live() && t.group == group {
                                 t.signals

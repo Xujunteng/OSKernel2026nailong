@@ -181,6 +181,7 @@ impl Tasks<'_> {
         } else {
             u64::MAX
         };
+        self.claim_shared_jobs(mask);
         let task = &mut self.slots[self.active];
         if let Some(sig) = task.signals.waited(mask) {
             if info != 0 {
