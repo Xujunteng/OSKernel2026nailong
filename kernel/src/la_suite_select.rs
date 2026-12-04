@@ -105,6 +105,7 @@ impl Task {
         args: [usize; 6],
         nofile: usize,
         hz: u64,
+        shared: u64,
     ) -> bool {
         let wait = match self
             .select_wait
@@ -124,7 +125,9 @@ impl Task {
         {
             Ok(None) => {
                 self.select_wait = Some(wait);
-                if self.signals.caught_ready().is_some() || self.signals.fatal().is_some() {
+                if self.signals.caught_ready(shared).is_some()
+                    || self.signals.fatal(shared).is_some()
+                {
                     return true;
                 }
                 let next = if wait.interest.has_fds() {

@@ -4,7 +4,7 @@
 //! same thread group retain those mappings and restore their own GPR/FPU context.
 use super::*;
 use crate::la::{constant_clock, timer};
-use crate::la_signals::{Actions, SIGCONT, SIGSTOP, SignalInfo, Signals, validate_kill};
+use crate::la_signals::{Actions, Pending, SIGCONT, SIGSTOP, SignalInfo, Signals, validate_kill};
 use crate::la_user_elf::{IMAGE_BYTES, ImageMapping};
 use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::vfs::User;
@@ -92,7 +92,7 @@ struct Task {
     // Group leader's scheduler gate and last unconsumed job-control transition.
     stopped: bool,
     job_event: Option<i32>,
-    shared_jobs: job_control::SharedJobs,
+    shared_pending: Pending,
     clear_tid: usize,
     robust: usize,
     context: Context,
@@ -120,7 +120,7 @@ impl Task {
         wait_pgid: None,
         stopped: false,
         job_event: None,
-        shared_jobs: job_control::SharedJobs::EMPTY,
+        shared_pending: Pending::EMPTY,
         clear_tid: 0,
         robust: 0,
         id: ProcessIdentity {
@@ -362,7 +362,9 @@ impl<'a> Tasks<'a> {
 
     fn wake_waiters(&mut self, now: u64, pipe_generation: u64) -> bool {
         let mut woke = false;
-        for task in self.slots.iter_mut() {
+        for slot in 0..TASKS {
+            let shared = self.slots[self.slots[slot].group].shared_pending.mask;
+            let task = &mut self.slots[slot];
             let ready = match task.state {
                 State::Sleeping(end) | State::ClockSleep { deadline: end, .. } => end <= now,
                 State::Futex { deadline, .. } if deadline <= now => {
@@ -370,9 +372,9 @@ impl<'a> Tasks<'a> {
                     true
                 }
                 State::SignalWait { deadline, mask } => {
-                    if task.signals.waited(mask).is_some() {
-                        true // retry the syscall to copy into this process's active mapping
-                    } else if deadline <= now {
+                    // A pending signal makes the waiter runnable. Keep the
+                    // original timeout until this thread actually takes it.
+                    if deadline <= now && task.signals.waited(mask, shared).is_none() {
                         task.complete_syscall(-11);
                         true
                     } else {
@@ -462,7 +464,7 @@ impl<'a> Tasks<'a> {
             signals: self.slots[self.active].signals.fork(),
             stopped: false,
             job_event: None,
-            shared_jobs: job_control::SharedJobs::EMPTY,
+            shared_pending: Pending::EMPTY,
             ..self.slots[self.active]
         };
         if thread {
@@ -647,7 +649,6 @@ impl<'a> Tasks<'a> {
             }
         }
         self.resume_new_orphans(stopped_groups);
-        self.wake_signaled();
     }
 }
 
@@ -690,11 +691,6 @@ pub(super) fn run(
         let woke = tasks.wake_waiters(now, fs.descriptors.pipe_generation());
         // A default stop may target a thread blocked in a syscall. Retain its
         // original wait until another process continues the entire thread group.
-        let wanted = match tasks.slots[tasks.active].state {
-            State::SignalWait { mask, .. } => mask,
-            _ => 0,
-        };
-        tasks.claim_shared_jobs(wanted);
         tasks.take_job_stop();
         if !tasks.runnable(tasks.active) {
             if let Some(next) = tasks.next_runnable(case_limit, fs.descriptors.pipe_generation()) {
@@ -746,6 +742,7 @@ pub(super) fn run(
         tasks.charge_cpu(active, user, system);
         tasks.kernel_slice = Some((active, trapped_at));
         assert_eq!(event.plv, 3);
+        let shared = tasks.slots[tasks.slots[active].group].shared_pending.mask;
         let task = &mut tasks.slots[active];
         let id = task.context.regs[11];
         let args: [usize; 6] = task.context.regs[4..10].try_into().unwrap();
@@ -787,7 +784,7 @@ pub(super) fn run(
         } else {
             match id {
                 72 | 73 => {
-                    if task.wait_fds(fs.descriptors, id, args, limits.nofile.soft, hz) {
+                    if task.wait_fds(fs.descriptors, id, args, limits.nofile.soft, hz, shared) {
                         continue;
                     }
                 }
@@ -879,11 +876,9 @@ pub(super) fn run(
                     if id == 134 && args[1] != 0 {
                         let group = tasks.slots[active].group;
                         let signal = args[0] as u32;
-                        if (SIGCONT..=22).contains(&signal) {
-                            let handler = tasks.actions[group].0[signal as usize - 1].handler;
-                            if handler == 1 || (signal == SIGCONT && handler == 0) {
-                                tasks.slots[group].shared_jobs.drop_signal(signal);
-                            }
+                        let bit = 1u64 << (signal - 1);
+                        if tasks.slots[active].signals.ignored_mask() & bit != 0 {
+                            tasks.slots[group].shared_pending.discard(bit);
                         }
                         for (slot, t) in tasks.slots.iter_mut().enumerate() {
                             if slot != active && t.state.is_live() && t.group == group {
@@ -892,7 +887,20 @@ pub(super) fn run(
                             }
                         }
                     }
-                    tasks.wake_signaled();
+                    continue;
+                }
+                136 => {
+                    let [address, size, ..] = args;
+                    let value = if size > size_of::<u64>() {
+                        -22
+                    } else if size == 0 {
+                        0
+                    } else {
+                        let pending = (task.signals.pending.mask | shared) & task.signals.blocked;
+                        UserMemory::store(address, &pending.to_le_bytes()[..size])
+                            .map_or_else(|error| error, |()| 0)
+                    };
+                    task.complete_syscall(value);
                     continue;
                 }
                 139 => {

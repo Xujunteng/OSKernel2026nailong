@@ -3,57 +3,33 @@
 //! sleep state. Only the group leader holds the parent's waitable event.
 use super::*;
 
-// If every thread blocks a process-directed job-control signal, it belongs
-// to the process until a member unmasks it or requests it via sigtimedwait.
-#[derive(Clone, Copy)]
-pub(super) struct SharedJobs {
-    mask: u64,
-    info: [SignalInfo; 5],
-}
-
-impl SharedJobs {
-    pub(super) const EMPTY: Self = Self {
-        mask: 0,
-        info: [SignalInfo::process(0); 5],
-    };
-    fn queue(&mut self, signal: u32, info: SignalInfo) {
-        let bit = 1u64 << (signal - 1);
-        if self.mask & bit == 0 {
-            self.mask |= bit;
-            self.info[(signal - SIGCONT) as usize] = info;
-        }
-    }
-    fn take(&mut self, signal: u32) -> Option<SignalInfo> {
-        let bit = 1u64 << (signal - 1);
-        if self.mask & bit == 0 {
-            return None;
-        }
-        self.mask &= !bit;
-        Some(self.info[(signal - SIGCONT) as usize])
-    }
-    pub(super) fn drop_signal(&mut self, signal: u32) {
-        self.mask &= !(1u64 << (signal - 1));
-    }
-}
-
 impl Tasks<'_> {
     pub(super) fn runnable(&self, slot: usize) -> bool {
         let task = &self.slots[slot];
         if !task.state.is_live() || matches!(task.state, State::Exited(_)) {
             return false;
         }
-        if self.slots[task.group].stopped {
-            return task.signals.kill_pending();
+        let group = &self.slots[task.group];
+        let shared = group.shared_pending.mask;
+        if group.stopped {
+            return task.signals.kill_pending(shared);
         }
-        let mask = match task.state {
-            State::SignalWait { mask, .. } => mask,
-            _ => 0,
-        };
         task.state == State::Ready
-            || self.slots[task.group].shared_jobs.mask & (!task.signals.blocked | mask) != 0
-            || task.signals.default_stop().is_some()
-            || (matches!(task.state, State::ClockSleep { .. })
-                && (task.signals.caught_ready().is_some() || task.signals.fatal().is_some()))
+            || task.signals.default_stop(shared).is_some()
+            || task.signals.caught_ready(shared).is_some()
+            || task.signals.fatal(shared).is_some()
+            || matches!(task.state, State::SignalWait { mask, .. }
+                if task.signals.waited(mask, shared).is_some())
+    }
+
+    pub(super) fn pending_queue(&mut self, slot: usize, signal: usize) -> &mut Pending {
+        let task = &self.slots[slot];
+        if task.signals.pending.mask & (1u64 << (signal - 1)) != 0 {
+            &mut self.slots[slot].signals.pending
+        } else {
+            let group = task.group;
+            &mut self.slots[group].shared_pending
+        }
     }
 
     fn prepare_job_signal(&mut self, group: usize, signal: u32) {
@@ -67,8 +43,9 @@ impl Tasks<'_> {
         {
             task.signals.cancel_job_opposite(signal);
         }
-        let pending = &mut self.slots[group].shared_jobs;
-        pending.mask &= !crate::la_signals::job_opposite_mask(signal);
+        self.slots[group]
+            .shared_pending
+            .discard(crate::la_signals::job_opposite_mask(signal));
         if signal == SIGCONT && self.slots[group].stopped {
             self.job_transition(group, false, 0xffff);
         }
@@ -82,7 +59,18 @@ impl Tasks<'_> {
     ) -> Result<(), isize> {
         let group = self.slots[slot].group;
         self.prepare_job_signal(group, number as u32);
-        self.slots[slot].signals.send(number, info)
+        self.slots[slot].signals.send(number, info)?;
+        // The recipient is already known for tkill/tgkill. A later disposition
+        // change can discard its pending handler after interrupting a blocked wait.
+        let task = &self.slots[slot];
+        if !self.slots[group].stopped
+            && let Some(sig) = task.signals.caught_ready(0)
+            && !matches!(task.state, State::SignalWait { mask, .. }
+                if task.signals.waited(mask, self.slots[group].shared_pending.mask).is_some())
+        {
+            self.wake_signal(slot, sig);
+        }
+        Ok(())
     }
 
     pub(super) fn send_process_signal(
@@ -93,57 +81,17 @@ impl Tasks<'_> {
     ) -> Result<(), isize> {
         let signal = number as u32;
         self.prepare_job_signal(group, signal);
-        let bit = 1u64 << (signal - 1);
-        let mut fallback = None;
-        for (slot, member) in self.slots.iter().enumerate() {
-            if member.group != group
-                || !member.state.is_live()
-                || matches!(member.state, State::Exited(_))
-            {
-                continue;
-            }
-            fallback.get_or_insert(slot);
-            if member.signals.blocked & bit == 0
-                || matches!(member.state, State::SignalWait { mask, .. } if mask & bit != 0)
-            {
-                let info = self.slots[group].shared_jobs.take(signal).unwrap_or(info);
-                return self.slots[slot].signals.send(number, info);
-            }
-        }
-        if let Some(slot) = fallback {
-            if (SIGCONT..=22).contains(&signal) {
-                self.slots[group].shared_jobs.queue(signal, info);
-            } else {
-                self.slots[slot].signals.send(number, info)?;
-            }
+        // The leader remains the owner even after its own thread has exited.
+        // Another member can dequeue a group signal until the last thread exits.
+        // Apply the ignore disposition using the addressed thread's mask.
+        // Group slots precede worker slots, including the live leader if present.
+        let target = self.slots.iter().find(|t| {
+            t.group == group && t.state.is_live() && !matches!(t.state, State::Exited(_))
+        });
+        if target.is_some_and(|t| t.signals.accepts(signal)) {
+            self.slots[group].shared_pending.queue(signal, info)?;
         }
         Ok(())
-    }
-
-    pub(super) fn claim_shared_jobs(&mut self, wanted: u64) {
-        let slot = self.active;
-        let task = &self.slots[slot];
-        let group = task.group;
-        let mut available = self.slots[group].shared_jobs.mask & (!task.signals.blocked | wanted);
-        if available == 0 {
-            return;
-        }
-        while available != 0 {
-            let signal = available.trailing_zeros() + 1;
-            let info = self.slots[group].shared_jobs.take(signal).unwrap();
-            // All are standard signals; enqueueing cannot need an allocation.
-            self.slots[slot]
-                .signals
-                .send(signal as usize, info)
-                .unwrap();
-            available &= available - 1;
-        }
-        if let State::SignalWait { mask, .. } = self.slots[slot].state
-            && self.slots[slot].signals.waited(mask).is_some()
-        {
-            self.slots[slot].state = State::Ready;
-        }
-        self.wake_signaled();
     }
 
     // A group is orphaned when no live member has a parent outside the group
@@ -165,14 +113,20 @@ impl Tasks<'_> {
     pub(super) fn take_job_stop(&mut self) {
         let slot = self.active;
         let group = self.slots[slot].group;
-        if self.slots[group].stopped || self.slots[slot].signals.kill_pending() {
+        if self.slots[group].stopped
+            || self.slots[slot]
+                .signals
+                .kill_pending(self.slots[group].shared_pending.mask)
+        {
             return;
         }
-        while let Some(signal) = self.slots[slot].signals.default_stop() {
-            self.slots[slot].signals.consume(signal);
+        while let Some(signal) = self.slots[slot]
+            .signals
+            .default_stop(self.slots[group].shared_pending.mask)
+        {
+            self.pending_queue(slot, signal).consume(signal);
             if signal == SIGSTOP as usize || !self.orphaned_pgroup(group) {
                 self.job_transition(group, true, (signal as i32) << 8 | 0x7f);
-                self.wake_signaled();
                 break;
             }
         }

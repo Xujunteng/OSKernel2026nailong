@@ -45,10 +45,17 @@ def main():
         groups["wait4_rusage"] = dict(zip(fields, map(int, measurement.groups())))
     job_control = b"LA job-control handlers, group stop, blocked and ignored continue, wait4 and waitid verified"
     altstack = b"LA altstack handler addresses, nesting, autodisarm, fork and thread state verified"
+    pending = b"LA sigpending private and shared signals, realtime queue and short copies verified"
+    masks = re.search(rb"^LA sigpending leader=(0x[0-9a-f]+) worker=(0x[0-9a-f]+)$",
+                      serial, re.MULTILINE)
+    if masks:
+        groups["sigpending_masks"] = dict(zip(("leader", "worker"),
+                                              (value.decode() for value in masks.groups())))
+    groups["sigpending"] = bool(masks and pending in serial.splitlines())
     groups["altstack"] = altstack in serial.splitlines()
     groups["job_control"] = job_control in serial.splitlines()
     groups["passed"] = bool(groups["passed"] and marker in serial.splitlines()
-                            and groups["job_control"] and groups["altstack"] and measurement)
+                            and groups["job_control"] and groups["altstack"] and groups["sigpending"] and measurement)
     result["process_groups"] = groups
     result["passed"] = result["passed"] and groups["passed"]
     json_write(out / "result.json", result)

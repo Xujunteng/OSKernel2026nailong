@@ -42,6 +42,7 @@ impl Task {
     fn push_frame(
         &mut self,
         signal: usize,
+        info: SignalInfo,
         action: crate::la_signals::Action,
         return_mask: u64,
     ) -> Result<(), isize> {
@@ -55,7 +56,7 @@ impl Task {
             .ok_or(-14isize)?;
         let mut frame = [0; FRAME];
         let ctx = &self.context;
-        self.signals.info(signal).write(signal, &mut frame[..INFO]);
+        info.write(signal, &mut frame[..INFO]);
         frame[MASK..MASK + 8].copy_from_slice(&return_mask.to_le_bytes());
         frame[UC_STACK..MASK].copy_from_slice(&self.altstack.encode());
         frame[MCONTEXT..MCONTEXT + 8].copy_from_slice(&ctx.pc.to_le_bytes());
@@ -87,7 +88,6 @@ impl Task {
         frame[FPU + 264..FPU + 268].copy_from_slice(&ctx.fcsr.to_le_bytes());
         UserMemory::store(addr, &frame)?;
         self.altstack.after_delivery();
-        self.signals.consume(signal);
         let block = if action.flags & 0x4000_0000 != 0 {
             0
         } else {
@@ -144,51 +144,50 @@ impl Task {
 }
 
 impl Tasks<'_> {
-    pub(super) fn wake_signaled(&mut self) {
-        for slot in 0..TASKS {
-            let group = self.slots[slot].group;
-            if self.slots[group].stopped && !self.slots[slot].signals.kill_pending() {
-                continue;
+    // A shared signal interrupts only the syscall of its eventual recipient.
+    pub(super) fn wake_signal(&mut self, slot: usize, signal: usize) {
+        let task = &mut self.slots[slot];
+        match task.state {
+            // Finish pselect only when this task's user pages are active.
+            State::Sleeping(_) if task.select_wait.is_some() => (),
+            State::Sleeping(_) if task.socket_wait.is_some() => {
+                if self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0 {
+                    task.socket_wait = None;
+                    task.complete_syscall(-4);
+                }
             }
-            let task = &mut self.slots[slot];
-            let fatal = task.signals.fatal().is_some();
-            let Some(signal) = task
-                .signals
-                .caught_ready()
-                .or(if fatal { Some(9) } else { None })
-            else {
-                continue;
-            };
-            match task.state {
-                // Finish pselect only when this task's user pages are active.
-                State::Sleeping(_) if task.select_wait.is_some() => (),
-                State::Sleeping(_) if task.socket_wait.is_some() => {
-                    if self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0 {
-                        task.socket_wait = None;
-                        task.complete_syscall(-4);
-                    }
+            // Keep its deadline until this task actually takes a signal.
+            State::ClockSleep { .. } => return,
+            State::Futex { .. } | State::Sleeping(_) => task.context.regs[4] = -4isize as usize,
+            State::PipeWait(_) | State::Waiting => {
+                if self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0 {
+                    task.complete_syscall(-4);
                 }
-                // Keep its deadline until this task actually takes a signal.
-                State::ClockSleep { .. } => continue,
-                State::Futex { .. } | State::Sleeping(_) => task.context.regs[4] = -4isize as usize,
-                State::PipeWait(_) | State::Waiting => {
-                    if self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0 {
-                        task.complete_syscall(-4);
-                    }
-                }
-                State::SignalWait { mask, .. } if task.signals.waited(mask).is_none() => {
-                    task.complete_syscall(-4)
-                }
-                State::SignalWait { .. } => (),
-                _ => continue,
             }
-            task.state = State::Ready;
+            State::SignalWait { .. } => task.complete_syscall(-4),
+            _ => return,
         }
+        task.state = State::Ready;
     }
 
     pub(super) fn deliver_active(&mut self, hz: u64) -> Result<(), i32> {
-        let task = &mut self.slots[self.active];
-        if let Some(signal) = task.signals.fatal() {
+        let slot = self.active;
+        let task = &self.slots[slot];
+        let group = task.group;
+        if let State::SignalWait { mask, .. } = task.state {
+            let address = task.context.regs[5];
+            if let Some(result) = self.take_waited(mask, address).transpose() {
+                let task = &mut self.slots[slot];
+                task.complete_syscall(result.unwrap_or_else(|error| error));
+                task.state = State::Ready;
+            }
+        }
+        let task = &self.slots[slot];
+        let ignored = task.signals.ignored_mask() & !task.signals.blocked;
+        self.slots[group].shared_pending.discard(ignored);
+        let shared = self.slots[group].shared_pending.mask;
+        let task = &self.slots[slot];
+        if let Some(signal) = task.signals.fatal(shared) {
             crate::suite::reportln!(
                 "[la-signal] terminate pid={} parent={} signal={} state={:?}",
                 task.id.pid,
@@ -198,16 +197,20 @@ impl Tasks<'_> {
             );
             return Err(signal);
         }
-        if let Some(sig) = task.signals.caught_ready() {
+        if let Some(sig) = task.signals.caught_ready(shared) {
+            self.wake_signal(slot, sig);
+            let info = self.pending_queue(slot, sig).info(sig);
+            let task = &mut self.slots[slot];
             // A restarted wait after sigreturn resolves a fresh wait4(0) group.
             task.wait_pgid = None;
             task.interrupt_clock_sleep(hz);
             let action = self.actions[task.group].0[sig - 1];
             let return_mask = task.interrupt_select();
-            task.push_frame(sig, action, return_mask).map_err(|_| 11)?;
+            task.push_frame(sig, info, action, return_mask)
+                .map_err(|_| 11)?;
+            self.pending_queue(slot, sig).consume(sig);
             if action.flags & 0x8000_0000 != 0 {
-                self.actions[task.group].0[sig - 1] = crate::la_signals::Action::default();
-                let group = task.group;
+                self.actions[group].0[sig - 1] = crate::la_signals::Action::default();
                 for peer in self.slots.iter_mut().filter(|t| t.group == group) {
                     peer.signals.apply(&self.actions[group], sig);
                 }

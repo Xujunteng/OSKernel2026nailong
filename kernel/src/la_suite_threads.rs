@@ -169,6 +169,25 @@ impl Tasks<'_> {
         }
     }
 
+    pub(super) fn take_waited(&mut self, mask: u64, info: usize) -> Result<Option<isize>, isize> {
+        let task = &self.slots[self.active];
+        if let Some(sig) = task
+            .signals
+            .waited(mask, self.slots[task.group].shared_pending.mask)
+        {
+            let queue = self.pending_queue(self.active, sig);
+            let sender = queue.info(sig);
+            queue.consume(sig);
+            if info != 0 {
+                let mut bytes = [0; 128];
+                sender.write(sig, &mut bytes);
+                UserMemory::store(info, &bytes)?;
+            }
+            return Ok(Some(sig as isize));
+        }
+        Ok(None)
+    }
+
     fn sigtimedwait(&mut self, args: [usize; 6], hz: u64) -> Result<Option<isize>, isize> {
         let [set, info, timeout, size, ..] = args;
         if size != 8 {
@@ -181,21 +200,13 @@ impl Tasks<'_> {
         } else {
             u64::MAX
         };
-        self.claim_shared_jobs(mask);
-        let task = &mut self.slots[self.active];
-        if let Some(sig) = task.signals.waited(mask) {
-            if info != 0 {
-                let mut bytes = [0; 128];
-                task.signals.info(sig).write(sig, &mut bytes);
-                UserMemory::store(info, &bytes)?;
-            }
-            task.signals.consume(sig);
-            return Ok(Some(sig as isize));
+        if let Some(signal) = self.take_waited(mask, info)? {
+            return Ok(Some(signal));
         }
         if now >= deadline {
             return Err(-11);
         }
-        task.state = State::SignalWait { mask, deadline };
+        self.slots[self.active].state = State::SignalWait { mask, deadline };
         Ok(None)
     }
 

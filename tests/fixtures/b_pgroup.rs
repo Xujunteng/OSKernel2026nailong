@@ -8,6 +8,8 @@ mod b_la_altstack;
 #[cfg(target_arch = "loongarch64")]
 mod b_la_job_control;
 #[cfg(target_arch = "loongarch64")]
+mod b_la_sigpending;
+#[cfg(target_arch = "loongarch64")]
 mod b_la_wait4_usage;
 
 use core::arch::{asm, global_asm};
@@ -404,6 +406,7 @@ extern "C" fn probe_main(sp: *const usize) -> ! {
         );
         #[cfg(target_arch = "loongarch64")]
         {
+            b_la_sigpending::verify();
             b_la_altstack::verify();
             b_la_job_control::verify();
             la_wait::verify();

@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Observe private and shared pending queues from two threads with blocked signals.
+use super::{Stdout, close, finish, pid, pipe, receive, send, start_thread, sys, sys4};
+use core::fmt::Write;
+use core::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+const USR1: isize = 10;
+const USR2: isize = 12;
+const RT: isize = 64;
+const TEST_SIGNALS: u64 = bit(USR1) | bit(USR2) | bit(RT);
+static TID: AtomicIsize = AtomicIsize::new(0);
+static WORKER_MASK: AtomicU64 = AtomicU64::new(0);
+static HANDLED: AtomicUsize = AtomicUsize::new(0);
+
+const fn bit(signal: isize) -> u64 {
+    1 << (signal - 1)
+}
+
+// Terminate the entire probe if a worker fails before notifying the waiting leader.
+fn require(ok: bool, step: isize) {
+    if !ok {
+        sys(94, step, 0, 0);
+        finish(step)
+    }
+}
+
+fn pending() -> u64 {
+    let mut set = u64::MAX;
+    require(sys(136, (&raw mut set) as isize, 8, 0) == 0, 200);
+    set
+}
+
+fn consume(signal: isize, code: i32) {
+    let set = bit(signal);
+    let timeout = [0u64; 2];
+    let mut info = [0i32; 32];
+    require(
+        sys4(
+            137,
+            (&raw const set) as isize,
+            info.as_mut_ptr() as isize,
+            timeout.as_ptr() as isize,
+            8,
+        ) == signal
+            && info[0] == signal as i32
+            && info[2] == code
+            && info[4] == pid() as i32,
+        201,
+    );
+}
+
+fn mask(how: isize) {
+    let set = TEST_SIGNALS;
+    require(sys4(135, how, (&raw const set) as isize, 0, 8) == 0, 202);
+}
+
+fn check_copy(expected: u64) {
+    for size in 0usize..=8 {
+        let mut buf = [0x5au8; 9];
+        require(
+            sys(136, buf.as_mut_ptr() as isize, size as isize, 0) == 0,
+            203,
+        );
+        require(
+            buf[..size] == expected.to_le_bytes()[..size] && buf[size..].iter().all(|&b| b == 0x5a),
+            204,
+        );
+    }
+    require(
+        sys(136, 0, 0, 0) == 0 && sys(136, 0, 8, 0) == -14 && sys(136, 0, 9, 0) == -22,
+        205,
+    );
+}
+
+extern "C" fn handler(_: i32) {
+    HANDLED.fetch_add(1, Relaxed);
+}
+
+extern "C" fn worker(fds: isize) -> ! {
+    let gate = fds as i32 & 0xffff;
+    let ready = (fds >> 16) as i32;
+    TID.store(sys(178, 0, 0, 0), Relaxed);
+    send(ready);
+    receive(gate);
+
+    let set = pending();
+    WORKER_MASK.store(set, Relaxed);
+    require(set == TEST_SIGNALS && pending() == set, 206);
+    // A thread-directed and a process-directed USR1 coexist. The private
+    // instance is dequeued first, and only the second wait removes the bit.
+    consume(USR1, -6); // SI_TKILL
+    require(pending() == set, 207);
+    consume(USR1, 0); // SI_USER
+    require(pending() == bit(USR2) | bit(RT), 208);
+    consume(USR2, -6);
+    consume(RT, 0);
+    require(pending() == bit(RT), 209);
+    send(ready);
+    finish(0)
+}
+
+pub(super) fn verify() {
+    require(pending() == 0, 210);
+    let action = [handler as *const () as usize, 0, 0];
+    require(sys4(134, USR1, action.as_ptr() as isize, 0, 8) == 0, 211);
+    mask(0); // SIG_BLOCK; the new thread inherits the mask.
+    let gate = pipe();
+    let ready = pipe();
+    start_thread(worker, (ready[1] << 16) | gate[0]);
+    receive(ready[0]);
+    let tid = TID.load(Relaxed);
+    require(tid > 0 && tid != pid(), 212);
+
+    for sig in [USR1, USR1, RT, RT] {
+        require(sys(129, pid(), sig, 0) == 0, 213);
+    }
+    for (target, sig) in [(tid, USR2), (tid, USR1), (pid(), USR1)] {
+        require(sys(131, pid(), target, sig) == 0, 214);
+    }
+    let leader = pending();
+    require(leader == bit(USR1) | bit(RT) && pending() == leader, 215);
+    check_copy(leader);
+    send(gate[1]);
+    receive(ready[0]);
+    // The worker consumed the process-wide USR1 and one of two RT entries.
+    // The leader still owns its private USR1 and can consume the last shared RT.
+    require(pending() == leader, 216);
+    consume(RT, 0);
+    require(pending() == bit(USR1) && HANDLED.load(Relaxed) == 0, 217);
+    mask(1); // SIG_UNBLOCK
+    require(pending() == 0 && HANDLED.load(Relaxed) == 1, 218);
+
+    // Changing disposition flushes both queues. A new ignored signal can
+    // still be observed while blocked, until unblocking discards it.
+    mask(0);
+    require(
+        sys(129, pid(), USR1, 0) == 0 && sys(131, pid(), pid(), USR1) == 0,
+        222,
+    );
+    require(pending() == bit(USR1), 223);
+    let ignore = [1usize, 0, 0];
+    require(
+        sys4(134, USR1, ignore.as_ptr() as isize, 0, 8) == 0 && pending() == 0,
+        224,
+    );
+    require(
+        sys(131, pid(), pid(), USR1) == 0 && pending() == bit(USR1),
+        225,
+    );
+    mask(1);
+    require(pending() == 0 && HANDLED.load(Relaxed) == 1, 226);
+
+    for fd in [gate[0], gate[1], ready[0], ready[1]] {
+        close(fd);
+    }
+    let reset = [0usize; 3];
+    require(sys4(134, USR1, reset.as_ptr() as isize, 0, 8) == 0, 219);
+    require(
+        writeln!(
+            Stdout,
+            "LA sigpending leader={leader:#018x} worker={:#018x}",
+            WORKER_MASK.load(Relaxed)
+        )
+        .is_ok(),
+        220,
+    );
+    require(
+        writeln!(
+            Stdout,
+            "LA sigpending private and shared signals, realtime queue and short copies verified"
+        )
+        .is_ok(),
+        221,
+    );
+}
