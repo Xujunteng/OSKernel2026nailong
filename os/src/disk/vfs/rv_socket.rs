@@ -495,7 +495,7 @@ impl FileState {
                 }
                 209 if ptr == SOL_SOCKET => {
                     let value: i32 = match len {
-                        3 | 39 => 1, // SO_TYPE and SO_DOMAIN
+                        3 | 39 => 1,             // SO_TYPE and SO_DOMAIN
                         SO_ERROR | 30 | 38 => 0, // SO_ACCEPTCONN and SO_PROTOCOL
                         SO_SNDBUF | SO_RCVBUF => PIPE_BUF as i32,
                         _ => return Err(-92), // ENOPROTOOPT
