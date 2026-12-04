@@ -45,6 +45,7 @@ pub fn validate_wait4(raw_pid: usize, raw_options: usize) -> Result<(), isize> {
 }
 
 /// With no child status to report, wait4 never writes to status or rusage.
+#[cfg(any(test, target_arch = "riscv64"))]
 pub fn wait4_without_children(raw_pid: usize, raw_options: usize) -> isize {
     validate_wait4(raw_pid, raw_options).err().unwrap_or(-10) // ECHILD
 }

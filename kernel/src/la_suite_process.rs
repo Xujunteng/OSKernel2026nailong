@@ -22,6 +22,8 @@ const TASKS: usize = 32;
 mod sigframe;
 #[path = "la_suite_threads.rs"]
 mod threads;
+#[path = "la_suite_wait.rs"]
+mod wait;
 pub(super) use sigframe::map_sigreturn;
 const SIGCHLD: usize = 17;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
@@ -547,82 +549,6 @@ impl<'a> Tasks<'a> {
         })
     }
 
-    fn wait(&mut self, args: [usize; 6]) -> Option<isize> {
-        let [selector, status, options, usage, ..] = args;
-        // The shared check validates selector and option bits first.
-        if let Err(error) = crate::linux_process_abi::validate_wait4(selector, options) {
-            return Some(error);
-        }
-        let id = selector as i32;
-        let flags = options as u32;
-        // All supported children are SIGCHLD processes.
-        if flags & (1 << 31) != 0 && flags & (1 << 30) == 0 {
-            return Some(crate::linux_process_abi::wait4_without_children(
-                selector, options,
-            ));
-        }
-        let parent = self.slots[self.slots[self.active].group].id.pid;
-        // Linux resolves wait4(0) at entry. A thread or the caller's parent
-        // can move this process to another group while the syscall sleeps.
-        let parent_pgid = self.slots[self.active]
-            .wait_pgid
-            .take()
-            .unwrap_or(self.slots[self.slots[self.active].group].pgid);
-        let mut matched = false;
-        for task in self.slots[..LIMIT].iter_mut() {
-            if task.state == State::Free || task.id.parent_pid != parent {
-                continue;
-            }
-            let selected = match id {
-                -1 => true,
-                0 => task.pgid == parent_pgid,
-                n if n > 0 => n as usize == task.id.pid,
-                n => n.checked_neg() == Some(task.pgid),
-            };
-            if !selected {
-                continue;
-            }
-            matched = true;
-            if let State::Zombie(code) = task.state {
-                if usage != 0 {
-                    // wait4 rusage also contains fields beyond the times(2) counters.
-                    return Some(-95);
-                }
-                if status != 0
-                    && let Err(error) = UserMemory::store(status, &code.to_ne_bytes())
-                {
-                    return Some(error); // preserve the zombie for a later retry
-                }
-                if code & 0x7f != 0 {
-                    crate::suite::reportln!(
-                        "[la-signal] wait4 parent={} reaped={} status={:#x}",
-                        parent,
-                        task.id.pid,
-                        code
-                    );
-                }
-                // Only a successful reap transfers the child and its waited descendants.
-                let pid = task.id.pid;
-                let child_cpu = task.cpu;
-                task.state = State::Free;
-                self.slots[self.active].cpu.reap(child_cpu);
-                return Some(pid as isize);
-            }
-        }
-        match (matched, flags & 1 != 0) {
-            (false, _) => Some(crate::linux_process_abi::wait4_without_children(
-                selector, options,
-            )),
-            (true, true) => Some(0),
-            (true, false) => {
-                if id == 0 {
-                    self.slots[self.active].wait_pgid = Some(parent_pgid);
-                }
-                None
-            }
-        }
-    }
-
     fn kill(&mut self, selector: i32, signal: usize) -> Result<(), isize> {
         validate_kill(signal)?;
         if selector == 1 {
@@ -1062,16 +988,13 @@ pub(super) fn run(
                     // Success resumes at the new ELF entry, never at syscall+4.
                     continue;
                 }
-                260 => {
-                    if let Some(result) = tasks.wait(args) {
-                        if result > 0 {
-                            reaped += 1;
-                        }
-                        tasks.slots[tasks.active].complete_syscall(result);
+                95 | 260 => match tasks.wait_syscall(id, args, &mut reaped) {
+                    Ok(None) => tasks.slots[active].state = State::Waiting,
+                    Ok(Some(result)) | Err(result) => {
+                        tasks.slots[active].complete_syscall(result);
                         continue;
                     }
-                    tasks.slots[tasks.active].state = State::Waiting;
-                }
+                },
                 172 => {
                     let owner = task.group;
                     let pid = tasks.slots[owner].id.pid;
