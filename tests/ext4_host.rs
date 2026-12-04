@@ -537,11 +537,110 @@ fn exec_reads_complete_images_from_cwd_and_preserves_state_on_failure() {
             .all(|(i, &b)| b == (i % 251) as u8)
     );
     assert_eq!(disk_image[5000], 0xa5);
+    // Reading a mutable inode into the shared staging buffer must retire the
+    // EXT4 key. An equal-length rewrite must also be visible on the next exec.
+    let mut cached = None;
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "/file", &mut disk_image, &mut cached),
+        Ok(5000)
+    );
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "program", &mut disk_image, &mut cached),
+        Ok(12)
+    );
+    assert_eq!(&disk_image[..12], b"test payload");
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    HostUser::store(16, b"new contents").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 12, 0, 0, 0]),
+        12
+    );
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "program", &mut disk_image, &mut cached),
+        Ok(12)
+    );
+    assert_eq!(&disk_image[..12], b"new contents");
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "/file", &mut disk_image, &mut cached),
+        Ok(5000)
+    );
+    assert_eq!(disk_image[0], 0);
     // Losing an executable or rejecting its image must leave CLOEXEC intact.
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 25, [3, 1, 0, 0, 0, 0]),
         1
     );
+}
+
+#[test]
+fn exec_reuses_only_complete_reads_of_the_same_disk_inode() {
+    struct Reader {
+        image: Image,
+        payload_reads: usize,
+        fail_sector: Option<u64>,
+    }
+    impl ReadAt for Reader {
+        fn size_bytes(&self) -> u64 {
+            self.image.size_bytes()
+        }
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+            if offset >= 4 * 4096 {
+                self.payload_reads += 1;
+            }
+            if Some(offset) == self.fail_sector {
+                return Err(Error::Io);
+            }
+            self.image.read_at(offset, out)
+        }
+    }
+
+    let mut image = sample();
+    let first = 8192 + 2 * 256;
+    put16(&mut image.0, first, 0o100755);
+    image.0.copy_within(first..first + 256, first + 256);
+    put32(&mut image.0, first + 256 + 0x3c, 6);
+    // /next has the same size but occupies other blocks than /file.
+    let root = 3 * 4096;
+    put16(&mut image.0, root + 4, 12);
+    put32(&mut image.0, root + 12, 4);
+    put16(&mut image.0, root + 16, 4096 - 12);
+    image.0[root + 18..root + 24].copy_from_slice(b"\x04\x01next");
+    image.0[6 * 4096..8 * 4096].fill(0xa5);
+    let mut reader = Reader {
+        image,
+        payload_reads: 0,
+        fail_sector: None,
+    };
+    let mut fs = Ext4::open(&mut reader).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|err| err.into_inner());
+    files.reset(&mut fs, 2);
+    let mut buf = [0; 5000];
+    let mut cached = None;
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "/file", &mut buf, &mut cached),
+        Ok(5000)
+    );
+    let reads = fs.storage().payload_reads;
+    assert!(reads >= 2);
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "./file", &mut buf, &mut cached),
+        Ok(5000)
+    );
+    assert_eq!(fs.storage().payload_reads, reads);
+    fs.storage().fail_sector = Some(7 * 4096);
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "/next", &mut buf, &mut cached),
+        Err(-5)
+    );
+    assert_eq!(buf[0], 0xa5); // The first block was replaced before the failure.
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "/file", &mut buf, &mut cached),
+        Ok(5000)
+    );
+    assert_eq!(buf[0], 0);
 }
 
 #[test]

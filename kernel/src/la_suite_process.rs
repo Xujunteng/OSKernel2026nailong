@@ -135,7 +135,8 @@ impl Task {
         input.with_vectors(|path, argv, envp| {
             let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
             let exe = headers.resolve(path, fs.elf_buffer, |name, output| {
-                fs.descriptors.read_exec(fs.disk, name, output)
+                fs.descriptors
+                    .read_exec_cached(fs.disk, name, output, &mut fs.cached_exec)
             })?;
             let identity = fs.descriptors.exec_identity(fs.disk, exe.path)?;
             exe.with_argv(argv, |argv| {

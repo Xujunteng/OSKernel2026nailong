@@ -434,6 +434,19 @@ impl FileState {
         path: &str,
         output: &mut [u8],
     ) -> Result<usize> {
+        self.read_exec_cached(fs, path, output, &mut None)
+    }
+
+    /// A single loader can keep the prefix of its private staging buffer across
+    /// execs within one mounted case. Always resolve the path and permissions.
+    /// Only the read-only EXT4 volume has stable file bytes and inode numbers.
+    pub(crate) fn read_exec_cached<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        path: &str,
+        output: &mut [u8],
+        cached: &mut Option<(u32, usize)>,
+    ) -> Result<usize> {
         let file = self.resolve(fs, self.processes[self.active].cwd, path, true)?;
         if !file.is_file() || file.mode & 0o111 == 0 {
             return Err(-13); // EACCES
@@ -442,9 +455,19 @@ impl FileState {
             return Err(-27); // EFBIG: this suite's image buffer cannot hold the file.
         }
         let size = file.size as usize;
-        let image = &mut output[..size];
-        let n = self.read_node(fs, file.inode, 0, image)?;
-        (n == size).then_some(n).ok_or(EIO)
+        // FileState::supports keeps synthetic and writable inodes above this
+        // bound. Writable VFAT partitions cannot overlap the EXT4 volume.
+        let key = (file.inode <= fs.inode_limit()).then_some((file.inode, size));
+        if key.is_some() && key == *cached {
+            return Ok(size);
+        }
+        // A short or failed read may already have overwritten the old prefix.
+        *cached = None;
+        if self.read_node(fs, file.inode, 0, &mut output[..size])? != size {
+            return Err(EIO);
+        }
+        *cached = key;
+        Ok(size)
     }
 
     /// Only called after the new image and stack have been validated.

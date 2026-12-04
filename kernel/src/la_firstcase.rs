@@ -145,6 +145,7 @@ pub fn run() -> ! {
             descriptors: files,
             disk: &mut fs,
             elf_buffer: buffer,
+            cached_exec: None,
             user_timeout_ms: case.user_timeout_ms,
         };
         match supervisor.run_child(size, case.path, case.args, &mut suite_files) {

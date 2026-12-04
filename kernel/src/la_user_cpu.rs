@@ -24,6 +24,9 @@ pub(crate) struct SuiteFiles<'a, 'disk> {
     pub disk: &'a mut crate::ext4::Ext4<'disk, crate::la_disk::Disk>,
     // First used by the supervisor and then reused by exec while PLV3 is stopped.
     pub elf_buffer: &'a mut [u8],
+    // Identifies the immutable main image at the start of elf_buffer. Any
+    // PT_INTERP reads use scratch after that prefix.
+    pub cached_exec: Option<(u32, usize)>,
     pub user_timeout_ms: usize,
 }
 
