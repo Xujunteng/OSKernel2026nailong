@@ -46,15 +46,19 @@ unsafe extern "C" {
 }
 
 fn sys(id: usize, a: isize, b: isize, c: isize) -> isize {
+    sys4(id, a, b, c, 0)
+}
+
+fn sys4(id: usize, a: isize, b: isize, c: isize, d: isize) -> isize {
     let rc;
     // SAFETY: Linux syscall ABI. Each pointer refers to the indicated user buffer.
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!("ecall", in("a7") id, inlateout("a0") a => rc, in("a1") b, in("a2") c,
-            in("a3") 0, in("a4") 0, in("a5") 0, options(nostack));
+            in("a3") d, in("a4") 0, in("a5") 0, options(nostack));
         #[cfg(target_arch = "loongarch64")]
         asm!("syscall 0", in("$a7") id, inlateout("$a0") a => rc, in("$a1") b, in("$a2") c,
-            in("$a3") 0, in("$a4") 0, in("$a5") 0, options(nostack));
+            in("$a3") d, in("$a4") 0, in("$a5") 0, options(nostack));
     }
     rc
 }
@@ -132,9 +136,9 @@ extern "C" fn worker(ready: isize) -> ! {
     finish(0)
 }
 
-fn start_thread(entry: extern "C" fn(isize) -> !, fd: i32) {
+fn start_thread(entry: extern "C" fn(isize) -> !, arg: i32) {
     let top = unsafe { (&raw mut STACK.0).cast::<u8>().add(8192) } as usize;
-    check(unsafe { spawn_thread(entry, top, fd as usize) } > 0, 12);
+    check(unsafe { spawn_thread(entry, top, arg as usize) } > 0, 12);
 }
 
 fn thread_group() {
@@ -184,7 +188,48 @@ mod la_wait {
         finish(0)
     }
 
+    extern "C" fn handler(_: i32) {}
+
+    fn sigaction(handler: usize, flags: usize) {
+        let action = [handler, flags, 0];
+        check(sys4(134, 10, action.as_ptr() as isize, 0, 8) == 0, 67);
+    }
+
+    extern "C" fn interrupt_wait(ignore_after_send: isize) -> ! {
+        await_leader(b'S');
+        check(set_group(0, 0) == 0, 68);
+        check(sys(131, pid(), pid(), 10) == 0, 69); // SIGUSR1 to the waiting leader.
+        if ignore_after_send != 0 {
+            // The signal may be discarded before the leader runs its handler.
+            sigaction(1, 0);
+        }
+        finish(0)
+    }
+
+    fn interrupted_wait(restart: bool) {
+        let waiter = fork();
+        if waiter == 0 {
+            let gate = pipe();
+            let child = waiting_child(gate);
+            sigaction(
+                handler as *const () as usize,
+                if restart { 0x1000_0000 } else { 0 },
+            );
+            start_thread(interrupt_wait, i32::from(!restart));
+            // Without SA_RESTART the old wait is interrupted. With it, the
+            // restarted syscall selects the caller's new group at entry.
+            check(wait(0, 0).0 == if restart { -10 } else { -4 }, 70);
+            check(wait(0, 1).0 == -10, 71);
+            send(gate[1]);
+            check(wait(child, 0) == (child, 0), 72);
+            finish(0)
+        }
+        check(wait(waiter, 0) == (waiter, 0), 73);
+    }
+
     pub(super) fn verify() {
+        interrupted_wait(false);
+        interrupted_wait(true);
         let subject = fork();
         if subject == 0 {
             let gate = pipe();
