@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Filesystem and Linux fd operations shared by the suite runners.
 use super::ext4::{self, Ext4, Metadata, ReadAt};
-use core::{cell::RefCell, time::Duration};
+use core::{cell::RefCell, num::NonZeroU16, time::Duration};
 #[path = "vfs/dir_index.rs"]
 mod dir_index;
 use dir_index::DirIndex;
@@ -134,10 +134,26 @@ struct OpenFile {
     references: usize,
 }
 
+// Keep each per-process descriptor entry two bytes, including the empty value.
+// Store a one-based open-file slot above the local close-on-exec flag.
 #[derive(Clone, Copy)]
-struct Fd {
-    slot: usize,
-    cloexec: bool,
+struct Fd(NonZeroU16);
+
+const _: () = assert!(MAX_OPEN_FILES <= (u16::MAX >> 1) as usize);
+
+impl Fd {
+    fn new(slot: usize, cloexec: bool) -> Self {
+        let bits = ((slot as u16 + 1) << 1) | u16::from(cloexec);
+        Self(NonZeroU16::new(bits).expect("one-based open-file slot"))
+    }
+
+    fn slot(self) -> usize {
+        usize::from(self.0.get() >> 1) - 1
+    }
+
+    fn cloexec(self) -> bool {
+        self.0.get() & 1 != 0
+    }
 }
 
 /// The resolved executable dentry, independent of argv, cwd and descriptors.
@@ -399,7 +415,7 @@ impl FileState {
         let mut table = self.processes[self.active];
         table.pid = child;
         for fd in table.descriptors.iter().flatten() {
-            self.files[fd.slot]
+            self.files[fd.slot()]
                 .as_mut()
                 .expect("open descriptor")
                 .references += 1;
@@ -454,7 +470,7 @@ impl FileState {
     /// Only called after the new image and stack have been validated.
     pub(crate) fn close_on_exec(&mut self) {
         for fd in 0..MAX_FDS {
-            if self.processes[self.active].descriptors[fd].is_some_and(|entry| entry.cloexec) {
+            if self.processes[self.active].descriptors[fd].is_some_and(|entry| entry.cloexec()) {
                 self.close(fd).expect("live close-on-exec descriptor");
             }
         }
@@ -587,7 +603,7 @@ impl FileState {
     }
 
     fn open_file(&self, fd: usize) -> Result<(usize, OpenFile)> {
-        let slot = self.fd(fd)?.slot;
+        let slot = self.fd(fd)?.slot();
         Ok((slot, self.files[slot].expect("open description")))
     }
 
@@ -689,14 +705,11 @@ impl FileState {
             offset: 0,
             references: 1,
         });
-        self.processes[self.active].descriptors[fd] = Some(Fd {
-            slot,
-            cloexec: flags & O_CLOEXEC != 0,
-        });
+        self.processes[self.active].descriptors[fd] = Some(Fd::new(slot, flags & O_CLOEXEC != 0));
     }
 
     fn close(&mut self, fd: usize) -> Result<()> {
-        let slot = self.fd(fd)?.slot;
+        let slot = self.fd(fd)?.slot();
         self.processes[self.active].descriptors[fd] = None;
         let file = self.files[slot].as_mut().expect("open description");
         file.references -= 1;
@@ -723,7 +736,7 @@ impl FileState {
         minimum: usize,
         cloexec: bool,
     ) -> Result<usize> {
-        let slot = self.fd(fd)?.slot;
+        let slot = self.fd(fd)?.slot();
         let target = if let Some(target) = exact {
             if target >= Self::fd_limit::<U>() {
                 return Err(EBADF);
@@ -739,7 +752,7 @@ impl FileState {
             .as_mut()
             .expect("open description")
             .references += 1;
-        self.processes[self.active].descriptors[target] = Some(Fd { slot, cloexec });
+        self.processes[self.active].descriptors[target] = Some(Fd::new(slot, cloexec));
         Ok(target)
     }
 
@@ -888,19 +901,17 @@ impl FileState {
 
     fn fcntl<U: User>(&mut self, fd: usize, command: usize, arg: usize) -> Result<usize> {
         let descriptor = self.fd(fd)?;
-        let file = self.files[descriptor.slot]
+        let file = self.files[descriptor.slot()]
             .as_mut()
             .expect("open description");
         match command {
             0 | 1030 if arg < Self::fd_limit::<U>() => {
                 self.dup::<U>(fd, None, arg, command == 1030)
             }
-            1 => Ok(usize::from(descriptor.cloexec)),
+            1 => Ok(usize::from(descriptor.cloexec())),
             2 => {
-                self.processes[self.active].descriptors[fd] = Some(Fd {
-                    cloexec: arg & 1 != 0,
-                    ..descriptor
-                });
+                self.processes[self.active].descriptors[fd] =
+                    Some(Fd::new(descriptor.slot(), arg & 1 != 0));
                 Ok(0)
             }
             3 => Ok(file.flags),
