@@ -9,12 +9,12 @@ use crate::la_user_elf::ImageMapping;
 use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::vfs::User;
 
-pub(super) const LIMIT: usize = 8; // Number of independent address spaces.
+pub(super) const LIMIT: usize = image_pool::PROCESSES; // Number of independent address spaces.
 #[path = "la_suite_select.rs"]
 mod select;
 #[path = "la_suite_socket.rs"]
 mod socket;
-const TASKS: usize = 32;
+const TASKS: usize = LIMIT + 24;
 #[path = "la_suite_sigframe.rs"]
 mod sigframe;
 #[path = "la_suite_threads.rs"]
@@ -27,25 +27,6 @@ const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 
 #[path = "la_suite_sched.rs"]
 mod sched;
-
-// Each process owns a stable backing bank. Thread siblings use the bank of
-// their group leader; slot zero uses the loader's initial bank.
-static mut CHILD_BACKING: [PrivateBacking; LIMIT - 1] =
-    [const { PrivateBacking::EMPTY }; LIMIT - 1];
-
-pub(super) fn backing_for(group: usize) -> *mut PrivateBacking {
-    if group == 0 {
-        return addr_of_mut!(ROOT_BACKING);
-    }
-    assert!(group < LIMIT);
-    // SAFETY: group is a bounded process slot, and taking the raw pointer
-    // does not borrow pages that may be writable from PLV3.
-    unsafe {
-        addr_of_mut!(CHILD_BACKING)
-            .cast::<PrivateBacking>()
-            .add(group - 1)
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
@@ -150,16 +131,7 @@ impl Task {
                 // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
                 // validates everything before touching the stopped task's pages.
                 let program = fs.load_program(exe.size)?;
-                let user = unsafe {
-                    program.exec(
-                        path,
-                        argv,
-                        envp,
-                        stack_limit,
-                        &mut (*active_backing()).image,
-                        &mut (*active_backing()).stack,
-                    )
-                }?;
+                let user = image_pool::exec(slot, path, argv, envp, stack_limit, program)?;
                 // Commit to the new image only after the path, ELF and initial
                 // stack are valid. The current slot and parent/child IDs survive.
                 suite_vm::exit(space, fs.descriptors);
@@ -201,6 +173,7 @@ impl<'a> Tasks<'a> {
         static mut SLOTS: [Task; TASKS] = [Task::EMPTY; TASKS];
         let slots = unsafe { &mut *addr_of_mut!(SLOTS) };
         slots.fill(Task::EMPTY);
+        image_pool::reset();
         slots[0] = Task {
             id,
             context,
@@ -261,21 +234,6 @@ impl<'a> Tasks<'a> {
                 clock_ticks(task.cpu.user, hz),
                 clock_ticks(task.started_at, hz),
             );
-        }
-    }
-
-    fn copy_backing(&self, owner: usize, child: usize) {
-        let bytes = self.slots[owner].mapping.used_bytes();
-        let source = backing_for(owner);
-        let target = backing_for(child);
-        // SAFETY: PLV3 is stopped and the child slot is free. Its complete
-        // image prefix, stack and permission map are copied before dispatch.
-        unsafe {
-            addr_of!((*source).image)
-                .cast::<u8>()
-                .copy_to_nonoverlapping(addr_of_mut!((*target).image).cast(), bytes);
-            addr_of!((*source).stack).copy_to_nonoverlapping(addr_of_mut!((*target).stack), 1);
-            addr_of!((*source).flags).copy_to_nonoverlapping(addr_of_mut!((*target).flags), 1);
         }
     }
 
@@ -406,9 +364,13 @@ impl<'a> Tasks<'a> {
         if args[0] & CLONE_CHILD_SETTID != 0 && !UserMemory::check(child_tid, 4, true) {
             return Err(-14);
         }
-        let child = (if thread { LIMIT..TASKS } else { 0..LIMIT })
-            .find(|&slot| self.slots[slot].state == State::Free)
-            .ok_or(-11isize)?;
+        let child = (if thread {
+            LIMIT..TASKS
+        } else {
+            0..image_pool::process_limit()
+        })
+        .find(|&slot| self.slots[slot].state == State::Free)
+        .ok_or(-11isize)?;
         let pid = *next_pid;
         if pid > crate::vfs::PROC_PID_MAX {
             return Err(-11);
@@ -416,12 +378,16 @@ impl<'a> Tasks<'a> {
         let group = self.slots[self.active].group;
         let parent = self.slots[group].id.pid;
         if !thread {
-            suite_vm::fork(child, fs)?;
-            if let Err(error) = fs.fork_process(parent, pid) {
-                suite_vm::discard(child, fs);
+            image_pool::fork(group, child, self.slots[group].mapping.used_bytes())?;
+            if let Err(error) = suite_vm::fork(child, fs) {
+                image_pool::release(child);
                 return Err(error);
             }
-            self.copy_backing(group, child);
+            if let Err(error) = fs.fork_process(parent, pid) {
+                suite_vm::discard(child, fs);
+                image_pool::release(child);
+                return Err(error);
+            }
             self.actions[child] = self.actions[group];
             fs.proc_fork(group, child);
         }
@@ -622,6 +588,7 @@ impl<'a> Tasks<'a> {
     fn finish(&mut self, slot: usize, wait_status: i32, fs: &mut crate::vfs::FileState) {
         let id = self.slots[slot].id;
         fs.exit_process(id.pid);
+        image_pool::release(slot);
         self.slots[slot].state = if id.parent_pid == 1 {
             crate::suite::reportln!(
                 "[la-process] supervisor reaped={} status={:#x}",

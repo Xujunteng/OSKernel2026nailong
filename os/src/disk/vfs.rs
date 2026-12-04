@@ -71,7 +71,17 @@ const O_NOFOLLOW: usize = 0o400000;
 const O_CLOEXEC: usize = 0o2000000;
 const O_LARGEFILE: usize = 0o100000;
 pub(crate) const MAX_FDS: usize = 128;
+#[cfg(target_arch = "loongarch64")]
+const MAX_FILE_TABLES: usize = crate::la_user_cpu::SUITE_PROCESSES;
+#[cfg(not(target_arch = "loongarch64"))]
 const MAX_FILE_TABLES: usize = 16;
+// A process can inherit all of its descriptors without allocating new open
+// descriptions. Keep this budget separate from the per-process limit.
+const MAX_OPEN_FILES: usize = if cfg!(target_arch = "loongarch64") {
+    544
+} else {
+    MAX_FDS
+};
 pub(crate) const PROC_PID_MAX: usize = 1 << 22; // Linux PID_MAX_LIMIT on 64-bit targets.
 // reset() prepares standard I/O before the first case PID is known.
 const UNBOUND_PID: usize = usize::MAX;
@@ -154,7 +164,7 @@ pub(crate) struct FileState {
     workspace: Option<&'static str>,
     processes: [ProcessFiles; MAX_FILE_TABLES],
     active: usize,
-    files: [Option<OpenFile>; MAX_FDS],
+    files: [Option<OpenFile>; MAX_OPEN_FILES],
     ram: Ram,
     vm_memory: Option<fn() -> memory::MemoryPages>,
     rtc: Option<rtc::Rtc>,
@@ -171,7 +181,7 @@ impl FileState {
             processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
             active: 0,
             workspace: None,
-            files: [None; MAX_FDS],
+            files: [None; MAX_OPEN_FILES],
             ram: Ram::new(pool),
             vm_memory: None,
             rtc: None,

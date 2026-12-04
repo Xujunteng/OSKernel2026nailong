@@ -14,7 +14,7 @@ use core::ptr::{NonNull, addr_of_mut};
 
 const FRAMES: usize = ARENA_PAGES;
 const ENOMEM: isize = -12;
-const _: () = assert!(PAGE == PAGE_SIZE && FRAMES < u16::MAX as usize && LIMIT < u8::MAX as usize);
+const _: () = assert!(PAGE == PAGE_SIZE && FRAMES < u16::MAX as usize && LIMIT < u16::MAX as usize);
 // The ELF validator reserves this entire interval for brk and mmap.
 const _: () = assert!(BASE.is_multiple_of(2 << 20) && ARENA_PAGES * PAGE == VM_BYTES);
 
@@ -41,7 +41,7 @@ impl Backing {
         }
     }
 
-    fn release(&mut self, refs: &mut [u8; FRAMES], files: &mut FileState) {
+    fn release(&mut self, refs: &mut [u16; FRAMES], files: &mut FileState) {
         match core::mem::replace(self, Self::Empty) {
             Self::Empty | Self::PastEof => {}
             Self::Anon(id) => refs[usize::from(id) - 1] -= 1,
@@ -57,7 +57,7 @@ struct Manager {
     active: usize,
     layouts: [VmLayout; LIMIT],
     pages: [Pages; LIMIT],
-    refs: [u8; FRAMES],
+    refs: [u16; FRAMES],
     // Stage all file pages before replacing any live mapping.
     pending: [Backing; ARENA_PAGES],
 }
@@ -83,7 +83,7 @@ fn data(id: u16) -> *mut u8 {
     unsafe { addr_of_mut!(DATA[usize::from(id) - 1].0).cast() }
 }
 
-fn allocate(refs: &mut [u8; FRAMES]) -> u16 {
+fn allocate(refs: &mut [u16; FRAMES]) -> u16 {
     let index = refs
         .iter()
         .position(|&n| n == 0)
@@ -92,7 +92,7 @@ fn allocate(refs: &mut [u8; FRAMES]) -> u16 {
     (index + 1) as u16
 }
 
-fn free_count(refs: &[u8; FRAMES]) -> usize {
+fn free_count(refs: &[u16; FRAMES]) -> usize {
     refs.iter().filter(|&&n| n == 0).count()
 }
 
@@ -134,7 +134,7 @@ impl Pages {
     fn reset_range(
         &mut self,
         range: Range<usize>,
-        refs: &mut [u8; FRAMES],
+        refs: &mut [u16; FRAMES],
         space: &mut AddressSpace<'_>,
         files: &mut FileState,
     ) {
@@ -152,7 +152,7 @@ impl Pages {
         range: Range<usize>,
         prot: Option<u8>,
         shared: bool,
-        refs: &mut [u8; FRAMES],
+        refs: &mut [u16; FRAMES],
         space: &mut AddressSpace<'_>,
         files: &mut FileState,
     ) -> Result<(), isize> {
@@ -190,7 +190,7 @@ impl Pages {
         &mut self,
         range: Range<usize>,
         prot: u8,
-        refs: &mut [u8; FRAMES],
+        refs: &mut [u16; FRAMES],
         space: &mut AddressSpace<'_>,
     ) -> Result<(), isize> {
         let slots = &mut self.0[(range.start - BASE) / PAGE..(range.end - BASE) / PAGE];
@@ -253,7 +253,7 @@ fn stage_file_pages(
     shared: bool,
     prot: u8,
     pending: &mut [Backing],
-    refs: &mut [u8; FRAMES],
+    refs: &mut [u16; FRAMES],
 ) -> Result<(), isize> {
     let (meta, _) =
         files
