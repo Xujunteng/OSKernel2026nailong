@@ -14,8 +14,7 @@ pub(super) struct Stream {
 
 impl Stream {
     pub(super) fn close(self, pipes: &mut Pipes) {
-        pipes.close(self.receive, true);
-        pipes.close(self.send, false);
+        pipes.close_stream(self.receive, self.send);
     }
 
     pub(super) fn events(self, pipes: &Pipes) -> (u16, u16) {

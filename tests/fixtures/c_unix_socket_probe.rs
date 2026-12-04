@@ -167,6 +167,74 @@ fn nonblocking() {
     close(b, 47);
 }
 
+fn socket_error(fd: usize, wanted: i32, step: usize) {
+    let mut option = -1i32;
+    let mut len = 4u32;
+    expect(
+        sys(209, [fd, 1, 4, &mut option as *mut i32 as usize, &mut len as *mut u32 as usize, 0]),
+        0,
+        step,
+    );
+    if option != wanted || len != 4 {
+        finish(step);
+    }
+}
+
+fn abnormal_close() {
+    let [a, b] = pair(NONBLOCK, 60);
+    let dup = sys(23, [b, 0, 0, 0, 0, 0]);
+    if dup < 0 {
+        finish(61);
+    }
+    let mut data = [0; 2];
+    write(a, b"x", 62);
+    close(b, 63);
+    expect(read(a, &mut data), -11, 64);
+    expect(poll(a, 0, false, 0, 65) as isize, 0, 66);
+
+    let b = dup as usize;
+    write(b, b"y", 67);
+    expect(sys(210, [b, 1, 0, 0, 0, 0]), 0, 68);
+    socket_error(a, 0, 69);
+    close(b, 70);
+    expect(poll(a, 0, false, 1, 71) as isize, 0x18, 72);
+    expect(read(a, &mut data), 1, 73);
+    expect(data[0] as isize, b'y' as isize, 74);
+    expect(read(a, &mut data), -104, 75);
+    expect(poll(a, 0, false, 1, 76) as isize, 0x10, 77);
+    expect(read(a, &mut data), 0, 78);
+    socket_error(a, 0, 79);
+    close(a, 80);
+
+    let [a, b] = pair(0, 81);
+    write(a, b"x", 82);
+    close(b, 83);
+    let recv = [a, data.as_mut_ptr() as usize, data.len(), 2, 0, 0];
+    expect(sys(207, recv), -104, 84);
+    expect(sys(207, recv), 0, 85);
+    close(a, 86);
+
+    let [a, b] = pair(0, 87);
+    write(a, b"x", 88);
+    close(b, 89);
+    socket_error(a, 104, 90);
+    socket_error(a, 0, 91);
+    expect(read(a, &mut data), 0, 92);
+    close(a, 93);
+
+    let [a, b] = pair(0, 94);
+    write(a, b"x", 95);
+    close(b, 96);
+    close(a, 97); // Leave the reset unconsumed and reuse both channels.
+    let [a, b] = pair(NONBLOCK, 98);
+    socket_error(a, 0, 99);
+    socket_error(b, 0, 100);
+    expect(read(a, &mut data), -11, 101);
+    expect(poll(a, 0, false, 0, 102) as isize, 0, 103);
+    close(a, 104);
+    close(b, 105);
+}
+
 fn capacity() {
     let pipes = core::array::from_fn::<_, 96, _>(|_| {
         let mut fds = [-1i32; 2];
@@ -199,6 +267,7 @@ fn capacity() {
 extern "C" fn _start() -> ! {
     blocking();
     nonblocking();
+    abnormal_close();
     capacity();
     write(
         1,

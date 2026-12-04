@@ -12,6 +12,7 @@ const SOCK_STREAM: usize = 1;
 const SOCK_DGRAM: usize = 2;
 const SOL_SOCKET: usize = 1;
 const SO_REUSEADDR: usize = 2;
+const SO_ERROR: usize = 4;
 const SO_SNDBUF: usize = 7;
 const SO_RCVBUF: usize = 8;
 const IPPROTO_TCP: usize = 6;
@@ -494,14 +495,18 @@ impl FileState {
                 }
                 209 if ptr == SOL_SOCKET => {
                     let value: i32 = match len {
-                        3 | 39 => 1,      // SO_TYPE and SO_DOMAIN
-                        4 | 30 | 38 => 0, // SO_ERROR, SO_ACCEPTCONN and SO_PROTOCOL
+                        3 | 39 => 1, // SO_TYPE and SO_DOMAIN
+                        SO_ERROR | 30 | 38 => 0, // SO_ACCEPTCONN and SO_PROTOCOL
                         SO_SNDBUF | SO_RCVBUF => PIPE_BUF as i32,
                         _ => return Err(-92), // ENOPROTOOPT
                     };
-                    let raw = value.to_ne_bytes();
-                    let output = Output::check::<U>(flags, addr, raw.len())?;
-                    output.store::<U>(&raw, output.size)?;
+                    let output = Output::check::<U>(flags, addr, size_of::<i32>())?;
+                    let value = if len == SO_ERROR {
+                        self.pipes.take_stream_error(stream.receive)
+                    } else {
+                        value
+                    };
+                    output.store::<U>(&value.to_ne_bytes(), output.size)?;
                 }
                 208 | 209 => return Err(-92),
                 210 => stream.shutdown(&mut self.pipes, ptr as u32)?,
@@ -532,7 +537,7 @@ impl FileState {
                 None
             };
             self.pipes
-                .peek(stream.receive, &mut bytes, nonblock)
+                .peek_stream(stream.receive, &mut bytes, nonblock)
                 .and_then(|count| {
                     buffers.scatter::<U>(&bytes[..count])?;
                     if let Some(from) = from {
