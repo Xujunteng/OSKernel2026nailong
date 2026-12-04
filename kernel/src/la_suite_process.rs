@@ -208,8 +208,8 @@ impl<'a> Tasks<'a> {
         }
     }
 
-    /// The single hart has stopped user execution, so every VFS operation
-    /// sees one coherent task table, including adopted children and zombies.
+    /// Publish adopted children and zombies while user execution is stopped
+    /// so procfs observes a coherent task table.
     fn publish_tasks(&self, files: &mut crate::vfs::FileState, hz: u64) {
         for (slot, task) in self.slots[..LIMIT].iter().enumerate() {
             let state = match task.state {
@@ -998,7 +998,9 @@ pub(super) fn run(
                 }
                 _ => {
                     let value = if crate::vfs::FileState::handles(id) {
-                        tasks.publish_tasks(fs.descriptors, hz);
+                        if fs.descriptors.needs_proc_snapshot(id, args[0]) {
+                            tasks.publish_tasks(fs.descriptors, hz);
+                        }
                         fs.descriptors
                             .syscall_may_block::<UserMemory, _>(fs.disk, id, args)
                     } else {

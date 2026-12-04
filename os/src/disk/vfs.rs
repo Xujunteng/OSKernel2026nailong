@@ -476,6 +476,20 @@ impl FileState {
             .unwrap_or(ENOSYS)
     }
 
+    /// The task table is copied on demand for calls that can inspect procfs.
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn needs_proc_snapshot(&self, syscall: usize, fd: usize) -> bool {
+        match syscall {
+            // Descriptor management and readiness do not inspect procfs.
+            23..=25 | 57 | 59 | 73 | 199 => false,
+            // Only regular and special nodes can route through procfs.
+            63..=70 => self
+                .open_file(fd)
+                .is_ok_and(|(_, file)| matches!(file.object, Object::Node(_))),
+            _ => true,
+        }
+    }
+
     pub(crate) fn pipe_generation(&self) -> u64 {
         self.pipes.generation
     }
