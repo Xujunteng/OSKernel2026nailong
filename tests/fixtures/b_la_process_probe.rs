@@ -117,6 +117,76 @@ fn mapping_permissions() {
     check(unsafe { (file as *const u8).read_volatile() } == 0x7f, 34);
 }
 
+fn shared_file_aliases() {
+    const AT_FDCWD: usize = (-100isize) as usize;
+    let path = c"/shared-file-alias-probe".as_ptr() as usize;
+    let writer = sys(56, [AT_FDCWD, path, 0o102, 0o600, 0, 0]); // O_CREAT | O_RDWR
+    check(writer >= 0, 200);
+    check(
+        sys(64, [writer as usize, b"P".as_ptr() as usize, 1, 0, 0, 0]) == 1,
+        201,
+    );
+    let reader = sys(56, [AT_FDCWD, path, 0, 0, 0, 0]);
+    check(reader >= 0, 202);
+
+    // Both aliases initially request PROT_READ and pin the same RAM file page.
+    let ro = sys(222, [0, PAGE, 1, 1, reader as usize, 0]);
+    let rw = sys(222, [0, PAGE, 1, 1, writer as usize, 0]);
+    check(ro > 0 && rw > 0 && ro != rw, 203);
+    let (ro, rw) = (ro as usize, rw as usize);
+    check(sys(57, [reader as usize, 0, 0, 0, 0, 0]) == 0, 204);
+    check(sys(57, [writer as usize, 0, 0, 0, 0, 0]) == 0, 205);
+    let read = |addr: usize| unsafe { (addr as *const u8).read_volatile() };
+    check(read(ro) == b'P' && read(rw) == b'P', 206);
+
+    let child = sys(220, [SIGCHLD, 0, 0, 0, 0, 0]);
+    if child == 0 {
+        check(read(ro) == b'P' && read(rw) == b'P', 207);
+        check(protect(ro, PAGE, 3) == -13, 208);
+        check(protect(rw, PAGE, 3) == 0, 209);
+        unsafe { (rw as *mut u8).write_volatile(b'C') };
+        check(read(ro) == b'C', 210);
+        check(sys(215, [rw, PAGE, 0, 0, 0, 0]) == 0, 211);
+        check(read(ro) == b'C' && protect(ro, PAGE, 3) == -13, 212);
+        exit(0);
+    }
+    let mut status = -1i32;
+    check(child > 0, 213);
+    check(
+        sys(
+            260,
+            [child as usize, (&raw mut status) as usize, 0, 0, 0, 0],
+        ) == child,
+        214,
+    );
+    if status & 0xff == 0 && status != 0 {
+        exit((status >> 8) as usize);
+    }
+    check(status == 0, 215);
+    check(read(ro) == b'C' && read(rw) == b'C', 216);
+    check(protect(ro, PAGE, 3) == -13, 217);
+    check(sys(215, [ro, PAGE, 0, 0, 0, 0]) == 0, 218);
+    check(protect(rw, PAGE, 3) == 0, 219);
+    unsafe { (rw as *mut u8).write_volatile(b'Z') };
+    check(read(rw) == b'Z', 220);
+    check(sys(215, [rw, PAGE, 0, 0, 0, 0]) == 0, 221);
+
+    let fd = sys(56, [AT_FDCWD, path, 0, 0, 0, 0]);
+    check(fd >= 0, 222);
+    let mut byte = 0u8;
+    check(
+        sys(63, [fd as usize, (&raw mut byte) as usize, 1, 0, 0, 0]) == 1 && byte == b'Z',
+        223,
+    );
+    check(sys(57, [fd as usize, 0, 0, 0, 0, 0]) == 0, 224);
+    check(sys(35, [AT_FDCWD, path, 0, 0, 0, 0]) == 0, 225);
+    let marker = b"LA shared file aliases preserve per-mapping write access across fork and unmap verified\n";
+    check(
+        sys(64, [1, marker.as_ptr() as usize, marker.len(), 0, 0, 0]) == marker.len() as isize,
+        226,
+    );
+}
+
 fn monotonic_ns() -> u64 {
     let mut time = [0u64; 2];
     check(
@@ -362,6 +432,7 @@ extern "C" fn _start() -> ! {
     descriptor_waits();
     interrupted_select();
     mapping_permissions();
+    shared_file_aliases();
     b_la_waitid::verify();
     let waitid =
         b"LA waitid exit 123, EINVAL, WNOHANG, WNOWAIT, group and signal status verified\n";

@@ -20,7 +20,7 @@ pub(super) mod shm;
 // its previous allocation is still live. Untouched pages remain lazy.
 const FRAMES: usize = ARENA_PAGES;
 const ENOMEM: isize = -12;
-const _: () = assert!(PAGE == PAGE_SIZE && FRAMES < u16::MAX as usize && LIMIT < 128);
+const _: () = assert!(PAGE == PAGE_SIZE && FRAMES < u16::MAX as usize && LIMIT < 32768);
 // Fixed-address images may shorten this per-process brk/mmap interval.
 const _: () = assert!(BASE.is_multiple_of(2 << 20) && ARENA_PAGES * PAGE == VM_BYTES);
 
@@ -40,16 +40,16 @@ enum Backing {
     Anon(u16),
     Shared(u16),
     // One pin per mapping, independent of any descriptor's lifetime.
-    File(FilePage),
+    File { slot: u16, may_write: bool },
 }
 
 impl Backing {
-    fn address(self) -> Option<NonNull<u8>> {
+    fn address(self, refs: &FramePool) -> Option<NonNull<u8>> {
         match self {
             Self::Empty | Self::PastEof => None,
             Self::Zero => NonNull::new(ZERO.0.as_ptr().cast_mut()),
             Self::Anon(id) | Self::Shared(id) | Self::Shm(id, _) => NonNull::new(data(id)),
-            Self::File(file) => NonNull::new(file.address() as *mut u8),
+            Self::File { slot, .. } => NonNull::new(refs.file_page(slot).address() as *mut u8),
         }
     }
 
@@ -57,7 +57,7 @@ impl Backing {
         match core::mem::replace(self, Self::Empty) {
             Self::Empty | Self::Zero | Self::Shm(_, _) | Self::PastEof => {}
             Self::Anon(id) | Self::Shared(id) => refs.release(id),
-            Self::File(file) => files.release_file_page(file),
+            Self::File { slot, .. } => files.release_file_page(refs.file_page(slot)),
         }
     }
 }
@@ -141,7 +141,11 @@ fn data(id: u16) -> *mut u8 {
 // IDs are one-based. Unissued IDs form the initial free range; recycled IDs
 // form a singly linked list, so first-write faults never scan occupied frames.
 struct FramePool {
-    users: [u8; FRAMES],
+    // A live VFS pin prevents reuse of its physical slot. All mappings of the
+    // slot share its address, inode and generation. Each owns one VFS reference
+    // and keeps its original open-description permissions in Backing::File.
+    file_pages: [Option<FilePage>; FilePage::SLOTS],
+    users: [u16; FRAMES],
     recycled: [u16; FRAMES],
     head: u16,
     issued: u16,
@@ -152,8 +156,9 @@ struct FramePool {
 impl FramePool {
     // Only private and MAP_SHARED anonymous frames retain one reference per
     // process (bounded by LIMIT). A SysV segment holds its frames once.
-    const SHARED: u8 = 0x80;
+    const SHARED: u16 = 0x8000;
     const EMPTY: Self = Self {
+        file_pages: [None; FilePage::SLOTS],
         users: [0; FRAMES],
         recycled: [0; FRAMES],
         head: 0,
@@ -161,6 +166,19 @@ impl FramePool {
         free: FRAMES,
         shared: 0,
     };
+
+    fn file_backing(&mut self, page: FilePage) -> Backing {
+        let slot = page.slot();
+        self.file_pages[usize::from(slot)] = Some(page);
+        Backing::File {
+            slot,
+            may_write: page.may_write,
+        }
+    }
+
+    fn file_page(&self, slot: u16) -> FilePage {
+        self.file_pages[usize::from(slot)].expect("live file mapping")
+    }
 
     fn allocate(&mut self) -> Option<u16> {
         if self.free == 0 {
@@ -186,12 +204,12 @@ impl FramePool {
         Some(id)
     }
 
-    fn users(&self, id: u16) -> u8 {
+    fn users(&self, id: u16) -> u16 {
         self.users[usize::from(id) - 1] & !Self::SHARED
     }
 
     fn retain(&mut self, id: u16) {
-        debug_assert!(self.users(id) > 0 && self.users(id) < LIMIT as u8);
+        debug_assert!(self.users(id) > 0 && self.users(id) < LIMIT as u16);
         self.users[usize::from(id) - 1] += 1;
     }
 
@@ -221,8 +239,9 @@ pub(crate) fn memory() -> crate::vfs::memory::MemoryPages {
     })
 }
 
-fn install(space: &mut AddressSpace<'_>, va: usize, backing: Backing, prot: u8) {
-    if let Some(address) = backing.address().filter(|_| prot != 0) {
+fn install(space: &mut AddressSpace<'_>, va: usize, backing: Backing, prot: u8, refs: &FramePool) {
+    let prot = physical_prot(backing, prot, refs);
+    if let Some(address) = backing.address(refs).filter(|_| prot != 0) {
         // SAFETY: both pools only hand out aligned, reserved low RAM pages.
         // PLV3 is stopped, and TLB entries are invalidated before resuming it.
         unsafe { space.map_user_access(va, address, prot & 1 != 0, prot & 2 != 0, prot & 4 != 0) }
@@ -295,7 +314,7 @@ impl Pages {
                 // SAFETY: this freshly allocated page is exclusive and not yet mapped.
                 unsafe { data(id).write_bytes(0, PAGE) };
                 self.set(index, Backing::Shared(id));
-                install(space, va, self.0[index], prot);
+                install(space, va, self.0[index], prot, frames.refs);
             }
         }
         Ok(())
@@ -310,7 +329,7 @@ impl Pages {
     ) -> Result<(), isize> {
         let slots = &self.0[(range.start - BASE) / PAGE..(range.end - BASE) / PAGE];
         if slots.iter().any(|slot| match slot {
-            Backing::File(f) => prot & 2 != 0 && !f.may_write,
+            Backing::File { may_write, .. } => prot & 2 != 0 && !may_write,
             Backing::Shm(_, attach) => !frames.shm.allows(frames.task, *attach, prot),
             _ => false,
         }) {
@@ -319,7 +338,7 @@ impl Pages {
         for (va, &slot) in range.step_by(PAGE).zip(slots) {
             if !matches!(slot, Backing::Empty) {
                 let _ = space.unmap_user(va);
-                install(space, va, slot, physical_prot(slot, prot, frames.refs));
+                install(space, va, slot, prot, frames.refs);
             }
         }
         Ok(())
@@ -360,7 +379,7 @@ impl Manager {
         let va = BASE + index * PAGE;
         let slot = self.pages[self.active].0[index];
         if let Some(prot) = self.layouts[self.active].page_prot(va) {
-            install(space, va, slot, physical_prot(slot, prot, &self.refs));
+            install(space, va, slot, prot, &self.refs);
         }
     }
 
@@ -457,6 +476,7 @@ pub(super) fn finish(space: &mut AddressSpace<'_>, files: &mut FileState) {
         vm.refresh = PageBits::EMPTY;
         vm.needs_refresh = false;
         vm.shm.finish(&mut vm.refs);
+        vm.refs.file_pages.fill(None);
     });
 }
 
@@ -475,7 +495,7 @@ fn stage_file_pages(
     for (index, slot) in pending.iter_mut().enumerate() {
         let offset = file.offset + index * PAGE;
         if shared {
-            *slot = Backing::File(files.descriptors.map_file_page(
+            *slot = refs.file_backing(files.descriptors.map_file_page(
                 files.disk,
                 file.fd,
                 offset,
@@ -560,7 +580,7 @@ pub(super) fn syscall(
                 for (va, page) in r.step_by(PAGE).zip(pending) {
                     let backing = core::mem::replace(page, Backing::Empty);
                     pages.set((va - BASE) / PAGE, backing);
-                    install(space, va, backing, prot);
+                    install(space, va, backing, prot, frames.refs);
                 }
                 Ok(())
             }),
@@ -628,7 +648,7 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages, files: &mut Fil
                         vm.mark_refresh(index);
                     }
                 }
-                Backing::File(page) => files.retain_file_page(page),
+                Backing::File { slot, .. } => files.retain_file_page(vm.refs.file_page(slot)),
                 _ => {}
             }
             vm.pages[child].set(index, slot);
@@ -695,7 +715,7 @@ pub(super) fn chunk(va: usize, write: bool) -> Option<(*mut u8, usize)> {
         } else {
             vm.materialize(index, write)?
         }
-        .address()?;
+        .address(&vm.refs)?;
         // SAFETY: page_prot succeeded and the offset is strictly within this page.
         Some((unsafe { backing.as_ptr().add(offset) }, PAGE - offset))
     })

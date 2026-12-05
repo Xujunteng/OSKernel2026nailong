@@ -29,5 +29,8 @@ SECTIONS
     }
     . = ALIGN(4K);
     ekernel = .;
+    /* virt low RAM ends here; the high bank is discontiguous and must be
+       allocated using the boot device tree after clear_bss. */
+    ASSERT(ekernel <= 0x10000000, "LoongArch kernel exceeds virt low RAM")
     /DISCARD/ : { *(.eh_frame) }
 }

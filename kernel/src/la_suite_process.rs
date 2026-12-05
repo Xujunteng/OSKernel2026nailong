@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Single-hart disk-suite processes and threads. Switching address spaces saves
-//! the resident private image and stack in kernel-only backing. Members of the
-//! same thread group retain those mappings and restore their own GPR/FPU context.
+//! Single-hart disk-suite processes and threads. Switching address spaces maps
+//! the target's resident image and stack. Threads in a group share that
+//! backing and save their GPR/FPU contexts independently.
 use super::*;
 use crate::la::{constant_clock, timer};
 use crate::la_signals::{Actions, Pending, SIGCONT, SIGSTOP, SignalInfo, Signals, validate_kill};
-use crate::la_user_elf::{IMAGE_BYTES, ImageMapping};
+use crate::la_user_elf::ImageMapping;
 use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::vfs::User;
 
@@ -14,12 +14,12 @@ mod clock;
 #[path = "la_core_dump.rs"]
 mod core_dump;
 
-pub(super) const LIMIT: usize = 8; // Number of independent address spaces.
+pub(super) const LIMIT: usize = image_pool::PROCESSES; // Number of independent address spaces.
 #[path = "la_suite_select.rs"]
 mod select;
 #[path = "la_suite_socket.rs"]
 mod socket;
-const TASKS: usize = 32;
+const TASKS: usize = LIMIT + 24;
 #[path = "la_suite_altstack.rs"]
 mod altstack;
 #[path = "la_suite_job_control.rs"]
@@ -31,24 +31,14 @@ mod sigframe;
 mod threads;
 #[path = "la_suite_wait.rs"]
 mod wait;
+use sched::Scheduling;
 pub(super) use sigframe::map_sigreturn;
 const SIGCHLD: usize = 17;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 
-struct Backing {
-    flags: [u8; PRIVATE_PAGES],
-    image: [u8; IMAGE_BYTES],
-    stack: [u8; STACK_BYTES],
-}
-
-static mut SAVED: [Backing; LIMIT] = [const {
-    Backing {
-        flags: [0; PRIVATE_PAGES],
-        image: [0; IMAGE_BYTES],
-        stack: [0; STACK_BYTES],
-    }
-}; LIMIT];
+#[path = "la_suite_sched.rs"]
+mod sched;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
@@ -94,6 +84,8 @@ struct Task {
     job_event: Option<i32>,
     shared_pending: Pending,
     clear_tid: usize,
+    child_set_tid: usize,
+    scheduling: Scheduling,
     robust: usize,
     context: Context,
     mapping: ImageMapping,
@@ -122,6 +114,8 @@ impl Task {
         job_event: None,
         shared_pending: Pending::EMPTY,
         clear_tid: 0,
+        child_set_tid: 0,
+        scheduling: Scheduling::NORMAL,
         robust: 0,
         id: ProcessIdentity {
             pid: 0,
@@ -166,16 +160,7 @@ impl Task {
                 // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
                 // validates everything before touching the stopped task's pages.
                 let program = fs.load_program(exe.size)?;
-                let user = unsafe {
-                    program.exec(
-                        path,
-                        argv,
-                        envp,
-                        stack_limit,
-                        &mut *addr_of_mut!(IMAGE.0),
-                        &mut *addr_of_mut!(STACK.0),
-                    )
-                }?;
+                let user = image_pool::exec(slot, path, argv, envp, stack_limit, program)?;
                 // Commit to the new image only after the path, ELF and initial
                 // stack are valid. The current slot and parent/child IDs survive.
                 suite_vm::exit(space, fs.descriptors);
@@ -204,6 +189,7 @@ struct Tasks<'a> {
     process_cpu: [CpuTimes; LIMIT],
     // Start of the current CPU turn, shared by all syscalls in this turn.
     scheduled_at: u64,
+    reschedule_after_dispatch: bool,
     // The slot whose trap is being serviced. Paused before any scheduler idle.
     kernel_slice: Option<(usize, u64)>,
 }
@@ -219,6 +205,7 @@ impl<'a> Tasks<'a> {
         static mut SLOTS: [Task; TASKS] = [const { Task::EMPTY }; TASKS];
         let slots = unsafe { &mut *addr_of_mut!(SLOTS) };
         slots.fill_with(|| Task::EMPTY);
+        image_pool::reset();
         slots[0] = Task {
             id,
             context,
@@ -235,6 +222,7 @@ impl<'a> Tasks<'a> {
             active: 0,
             process_cpu: [CpuTimes::ZERO; LIMIT],
             scheduled_at: constant_clock::ticks(),
+            reschedule_after_dispatch: false,
             kernel_slice: None,
             actions,
         }
@@ -262,8 +250,8 @@ impl<'a> Tasks<'a> {
         }
     }
 
-    /// The single hart has stopped user execution, so every VFS operation
-    /// sees one coherent task table, including adopted children and zombies.
+    /// Publish adopted children and zombies while user execution is stopped
+    /// so procfs observes a coherent task table.
     fn publish_tasks(&self, files: &mut crate::vfs::FileState, hz: u64) {
         for (slot, task) in self.slots[..LIMIT].iter().enumerate() {
             let state = match task.state {
@@ -293,20 +281,6 @@ impl<'a> Tasks<'a> {
         }
     }
 
-    fn save(&self, slot: usize) {
-        let bytes = self.slots[self.slots[self.active].group]
-            .mapping
-            .used_bytes();
-        // SAFETY: all users are stopped; SAVED is disjoint from PLV3 mappings,
-        // and only this synchronous suite loop can access these static arrays.
-        unsafe {
-            (&mut *addr_of_mut!(SAVED[slot].image))[..bytes]
-                .copy_from_slice(&(&*addr_of!(IMAGE.0))[..bytes]);
-            (*addr_of_mut!(SAVED[slot].stack)).copy_from_slice(&*addr_of!(STACK.0));
-            (*addr_of_mut!(SAVED[slot].flags)).copy_from_slice(&*addr_of!(PAGE_FLAGS));
-        }
-    }
-
     fn switch(
         &mut self,
         slot: usize,
@@ -316,32 +290,38 @@ impl<'a> Tasks<'a> {
         let previous = self.slots[self.active].group;
         let owner = self.slots[slot].group;
         if previous != owner {
-            if self.slots[previous].state.is_live() {
-                self.save(previous);
-            }
-            let slot = owner;
-            let mapping = self.slots[owner].mapping;
-            let bytes = mapping.used_bytes();
-            // SAFETY: the destination task previously saved its pages or
-            // received a full private snapshot at fork, and PLV3 is stopped.
-            unsafe {
-                (&mut *addr_of_mut!(IMAGE.0))[..bytes]
-                    .copy_from_slice(&(&*addr_of!(SAVED[slot].image))[..bytes]);
-                (*addr_of_mut!(STACK.0)).copy_from_slice(&*addr_of!(SAVED[slot].stack));
-                (*addr_of_mut!(PAGE_FLAGS)).copy_from_slice(&*addr_of!(SAVED[slot].flags));
-            }
-            activate_image(space, mapping, false);
-            suite_vm::select(slot, space);
+            ACTIVE_GROUP.store(owner, Ordering::Relaxed);
+            activate_image(space, self.slots[owner].mapping, false);
+            suite_vm::select(owner, space);
         }
         self.active = slot;
+        let child_tid = core::mem::take(&mut self.slots[slot].child_set_tid);
+        if child_tid != 0 {
+            // The new task now owns the active user mappings (schedule_tail).
+            let tid = self.slots[slot].id.pid as i32;
+            let _ = UserMemory::store(child_tid, &tid.to_le_bytes());
+        }
         let pid = self.slots[owner].id.pid;
         // Only slots whose descriptor state was created successfully are runnable.
         fs.select_process(pid)
             .expect("runnable task has descriptors");
         self.scheduled_at = constant_clock::ticks();
+        self.reschedule_after_dispatch = false;
     }
 
     fn next_ready(&self) -> Option<usize> {
+        // Fatal delivery does kernel-side group exit. A higher-priority
+        // thread must not prevent its group from being terminated.
+        if let Some(slot) = (0..TASKS).find(|&slot| {
+            self.slots[slot]
+                .has_fatal_signal(self.slots[self.slots[slot].group].shared_pending.mask)
+                && self.runnable(slot)
+        }) {
+            return Some(slot);
+        }
+        if let Some(slot) = self.next_fifo_ready() {
+            return Some(slot);
+        }
         (1..=TASKS)
             .map(|step| (self.active + step) % TASKS)
             .find(|&slot| self.runnable(slot))
@@ -385,7 +365,7 @@ impl<'a> Tasks<'a> {
                 _ => false,
             };
             if ready {
-                task.state = State::Ready;
+                task.make_ready();
                 woke = true;
             }
         }
@@ -435,9 +415,13 @@ impl<'a> Tasks<'a> {
         if args[0] & CLONE_CHILD_SETTID != 0 && !UserMemory::check(child_tid, 4, true) {
             return Err(-14);
         }
-        let child = (if thread { LIMIT..TASKS } else { 0..LIMIT })
-            .find(|&slot| self.slots[slot].state == State::Free)
-            .ok_or(-11isize)?;
+        let child = (if thread {
+            LIMIT..TASKS
+        } else {
+            0..image_pool::process_limit()
+        })
+        .find(|&slot| self.slots[slot].state == State::Free)
+        .ok_or(-11isize)?;
         let pid = *next_pid;
         if pid > crate::vfs::PROC_PID_MAX {
             return Err(-11);
@@ -449,9 +433,12 @@ impl<'a> Tasks<'a> {
                 (args[0] & PARENT_SETTID != 0).then_some(args[2]),
                 (args[0] & CLONE_CHILD_SETTID != 0).then_some(child_tid),
             )?;
-            fs.fork_process(parent, pid)?;
+            image_pool::fork(group, child, self.slots[group].mapping.used_bytes())?;
+            if let Err(error) = fs.fork_process(parent, pid) {
+                image_pool::release(child);
+                return Err(error);
+            }
             suite_vm::fork(child, pid, tids, fs);
-            self.save(child);
             self.actions[child] = self.actions[group];
             self.process_cpu[child] = CpuTimes::ZERO;
             fs.proc_fork(group, child);
@@ -476,6 +463,12 @@ impl<'a> Tasks<'a> {
         task.pgid = self.slots[group].pgid;
         task.execed = false;
         task.robust = 0;
+        task.scheduling = task.scheduling.child();
+        task.child_set_tid = if args[0] & CLONE_CHILD_SETTID != 0 {
+            child_tid
+        } else {
+            0
+        };
         task.group = if thread { group } else { child };
         task.clear_tid = if args[0] & CLONE_CHILD_CLEARTID != 0 {
             child_tid
@@ -618,6 +611,7 @@ impl<'a> Tasks<'a> {
         let stopped_groups = self.stopped_groups_with_parent();
         let id = self.slots[slot].id;
         fs.exit_process(id.pid);
+        image_pool::release(slot);
         self.slots[slot].state = if id.parent_pid == 1 {
             crate::suite::reportln!(
                 "[la-process] supervisor reaped={} status={:#x}",
@@ -679,6 +673,7 @@ pub(super) fn run(
     let mut forked = 0;
     let mut reaped = 0;
     loop {
+        let dispatched = matches!(tasks.kernel_slice, Some((slot, _)) if slot == tasks.active);
         tasks.finish_kernel_slice();
         // A busy peer can run until a sleeper is due, but no user process
         // or idle wait is allowed to outlive this case's hardware deadline.
@@ -701,8 +696,12 @@ pub(super) fn run(
         }
         let peer = tasks.next_ready().filter(|&next| next != tasks.active);
         let slice_end = tasks.scheduled_at.saturating_add((hz / 100).max(4));
+        let preempt = woke || now >= slice_end || tasks.reschedule_after_dispatch;
         if let Some(next) = peer
-            && (woke || now >= slice_end)
+            && (tasks.slots[next]
+                .has_fatal_signal(tasks.slots[tasks.slots[next].group].shared_pending.mask)
+                || tasks.slots[next].scheduling.priority != 0
+                || (dispatched && preempt))
         {
             tasks.switch(next, space, fs.descriptors);
             continue;
@@ -711,7 +710,16 @@ pub(super) fn run(
         if peer.is_some() {
             // Frequent syscalls do not grant a fresh quantum. A runnable peer
             // must receive CPU even if user code never stays in PLV3 for 10 ms.
-            deadline = deadline.min(slice_end);
+            // Switching address spaces can itself consume the poll refresh
+            // interval. Allow one bounded dispatch attempt before rotating so
+            // the task that can make the polled fd ready gets CPU time.
+            let end = if !dispatched && preempt {
+                tasks.reschedule_after_dispatch = true;
+                now.saturating_add((hz / 10_000).max(4))
+            } else {
+                slice_end
+            };
+            deadline = deadline.min(end);
         }
         let interval = Some(deadline.saturating_sub(now).max(1) as usize);
         let active = tasks.active;
@@ -986,13 +994,8 @@ pub(super) fn run(
                 220 => match tasks.fork(args, next_pid, fs.descriptors) {
                     Ok(child) => {
                         forked += 1;
-                        tasks.switch(child, space, fs.descriptors);
-                        if args[0] & CLONE_CHILD_SETTID != 0 {
-                            // LoongArch's raw clone takes child_tid in a3. Write
-                            // in the child's active mappings before its first
-                            // user instruction, as in Linux schedule_tail.
-                            let tid = tasks.slots[child].id.pid as i32;
-                            let _ = UserMemory::store(args[3], &tid.to_le_bytes());
+                        if tasks.slots[active].scheduling.priority == 0 {
+                            tasks.switch(child, space, fs.descriptors);
                         }
                         continue;
                     }
@@ -1037,10 +1040,20 @@ pub(super) fn run(
                     tasks.slots[active].complete_syscall(pid as isize);
                     continue;
                 }
-                124 => task.complete_syscall(0), // sched_yield
+                118..=121 | 125 | 126 | 274 | 275 => {
+                    let result = tasks.scheduler_call(id, args);
+                    tasks.slots[active].complete_syscall(result.unwrap_or_else(|error| error));
+                    continue;
+                }
+                124 => {
+                    task.scheduling.at_tail();
+                    task.complete_syscall(0);
+                }
                 _ => {
                     let value = if crate::vfs::FileState::handles(id) {
-                        tasks.publish_tasks(fs.descriptors, hz);
+                        if fs.descriptors.needs_proc_snapshot(id, args[0]) {
+                            tasks.publish_tasks(fs.descriptors, hz);
+                        }
                         fs.descriptors
                             .syscall_may_block::<UserMemory, _>(fs.disk, id, args)
                     } else {

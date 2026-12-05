@@ -167,7 +167,7 @@ impl Tasks<'_> {
             State::SignalWait { .. } => task.complete_syscall(-4),
             _ => return,
         }
-        task.state = State::Ready;
+        task.make_ready();
     }
 
     pub(super) fn deliver_active(&mut self, hz: u64) -> Result<(), i32> {
@@ -179,7 +179,7 @@ impl Tasks<'_> {
             if let Some(result) = self.take_waited(mask, address).transpose() {
                 let task = &mut self.slots[slot];
                 task.complete_syscall(result.unwrap_or_else(|error| error));
-                task.state = State::Ready;
+                task.make_ready();
             }
         }
         let task = &self.slots[slot];

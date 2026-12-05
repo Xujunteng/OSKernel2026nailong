@@ -161,6 +161,7 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
         // the 1 MiB below the kernel exclusively for its boot device tree.
         unsafe {
             la::entropy::init_fdt_seed(dtb);
+            la_user_cpu::init_image_pool(dtb);
         }
         #[cfg(any(
             feature = "la-platform",

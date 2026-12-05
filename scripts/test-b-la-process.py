@@ -30,6 +30,7 @@ def main():
         b"LA core ELF, SIGCHLD, saved registers, stack bytes and bounded output verified",
         b"LA waitid exit 123, EINVAL, WNOHANG, WNOWAIT, group and signal status verified",
         b"LA fork TIDs and image, anonymous and file page protections verified",
+        b"LA shared file aliases preserve per-mapping write access across fork and unmap verified",
         b"LA pselect readiness, signal mask, scheduling and sessions verified",
     )
     result["passed"] = bool(result["passed"] and all(marker in lines for marker in markers))

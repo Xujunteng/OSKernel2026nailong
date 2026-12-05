@@ -50,6 +50,14 @@ pub(crate) struct FilePage {
 }
 
 impl FilePage {
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) const SLOTS: usize = PAGE_COUNT;
+
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn slot(self) -> u16 {
+        self.slot
+    }
+
     pub(crate) fn address(self) -> usize {
         self.address
     }
@@ -107,7 +115,7 @@ pub(super) struct Ram {
     nodes: [Node; SLOTS],
     allocated: [bool; PAGE_COUNT],
     pool: &'static FilePages,
-    pins: [u16; PAGE_COUNT],
+    pins: [u32; PAGE_COUNT],
     // Only immutable disk pages use this cache. Writable temporary files use
     // their native node page table for both syscalls and hardware mappings.
     disk_keys: [Option<(u32, u64)>; PAGE_COUNT],

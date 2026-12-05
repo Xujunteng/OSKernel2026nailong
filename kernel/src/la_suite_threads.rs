@@ -88,7 +88,7 @@ impl Tasks<'_> {
                 && mask & wake_mask != 0
             {
                 if woken < count {
-                    task.state = State::Ready;
+                    task.make_ready();
                     woken += 1;
                 } else if let Some((to, limit)) = requeue
                     && moved < limit

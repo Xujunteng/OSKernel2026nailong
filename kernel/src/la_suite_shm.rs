@@ -292,7 +292,7 @@ fn attach(
             for va in range.clone().step_by(PAGE) {
                 let backing = Backing::Shm(frame, slot as u8);
                 pages.set((va - BASE) / PAGE, backing);
-                install(space, va, backing, prot);
+                install(space, va, backing, prot, frames.refs);
                 frame = frames.shm.next[usize::from(frame) - 1];
             }
             frames.shm.mappings[task][slot] = Attachment {
