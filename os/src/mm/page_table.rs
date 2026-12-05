@@ -238,20 +238,26 @@ pub(crate) fn translated_byte_buffer(
     ptr: *const u8,
     len: usize,
     access: UserAccess,
-) -> Option<Vec<(*mut u8, usize)>> {
+) -> Option<impl Iterator<Item = (*mut u8, usize)>> {
     let page_table = PageTable::from_token(token);
     let mut start = ptr as usize;
     let end = user_buffer_end(start, len)?;
-    let mut chunks = Vec::new();
+    // Scalar syscall arguments usually fit in a single page.
+    let mut first = None;
+    let mut rest = Vec::new();
     while start < end {
         let va = VirtAddr::from(start);
         let address = page_table.user_byte_address(va, access)?;
         let length = (end - start).min(PAGE_SIZE - va.page_offset());
-        chunks.try_reserve(1).ok()?;
-        chunks.push((address, length));
+        if first.is_none() {
+            first = Some((address, length));
+        } else {
+            rest.try_reserve(1).ok()?;
+            rest.push((address, length));
+        }
         start += length;
     }
-    Some(chunks)
+    Some(first.into_iter().chain(rest))
 }
 
 /// Resolve one writable user byte without allocating a buffer list.

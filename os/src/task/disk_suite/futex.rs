@@ -12,11 +12,11 @@ fn word(address: usize, private: bool) -> Result<(FutexKey, *const u32), isize> 
     let task = current_task().expect("futex from a running task");
     let inner = task.inner_exclusive_access();
     let token = inner.get_user_token();
-    let chunks =
+    let mut chunks =
         translated_byte_buffer(token, address as *const u8, 4, UserAccess::Read).ok_or(-14isize)?;
     let key = inner.memory_set.futex_key(address, private)?;
     // Four-byte alignment keeps the checked word on one page.
-    Ok((key, chunks[0].0.cast::<u32>()))
+    Ok((key, chunks.next().ok_or(-14isize)?.0.cast::<u32>()))
 }
 
 pub(crate) fn syscall([addr, op, val, arg4, addr2, val3]: [usize; 6]) -> isize {
