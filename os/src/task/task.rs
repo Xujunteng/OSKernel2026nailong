@@ -2,6 +2,7 @@
 //! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //!Implementation of [`TaskControlBlock`]
 use super::TaskContext;
+use super::pid::try_pid_alloc;
 use super::{KernelStack, PidHandle, pid_alloc};
 use crate::mm::{KERNEL_SPACE, MemorySet, PhysPageNum, TaskAddressSpace};
 use crate::sync::UPSafeCell;
@@ -227,7 +228,7 @@ impl TaskControlBlock {
     }
     pub fn fork(self: &Arc<Self>) -> Result<Arc<Self>, isize> {
         let mut parent = self.inner_exclusive_access();
-        let child_pid = Arc::new(pid_alloc());
+        let child_pid = Arc::new(try_pid_alloc()?);
         let child_space = parent.memory_set.fork(child_pid.0)?;
         let child = self.child_task(&parent, child_pid, child_space, false);
         parent.children.push(Arc::clone(&child));
@@ -242,7 +243,7 @@ impl TaskControlBlock {
     #[cfg(feature = "disk-suite")]
     pub(crate) fn clone_thread(self: &Arc<Self>) -> Result<Arc<Self>, isize> {
         let parent = self.inner_exclusive_access();
-        let pid = Arc::new(pid_alloc());
+        let pid = Arc::new(try_pid_alloc()?);
         let space = parent.memory_set.share_for_thread(pid.0)?;
         Ok(self.child_task(&parent, pid, space, true))
     }

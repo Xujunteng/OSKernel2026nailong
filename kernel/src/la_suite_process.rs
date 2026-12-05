@@ -423,7 +423,7 @@ impl<'a> Tasks<'a> {
         .find(|&slot| self.slots[slot].state == State::Free)
         .ok_or(-11isize)?;
         let pid = *next_pid;
-        if pid > crate::vfs::PROC_PID_MAX {
+        if pid >= crate::vfs::PROC_PID_MAX {
             return Err(-11);
         }
         let group = self.slots[self.active].group;
@@ -987,7 +987,7 @@ pub(super) fn run(
                     task.complete_syscall(suite_vm::shm::syscall(id, args, tgid, space, fs));
                     continue;
                 }
-                214 | 215 | 222 | 226 => {
+                214 | 215 | 222 | 226 | 227 => {
                     task.complete_syscall(suite_vm::syscall(id, args, space, fs));
                     continue;
                 }

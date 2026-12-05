@@ -60,45 +60,68 @@ fn check_system_file_limit() {
     let mut release = [0i32; 2];
     expect(sys(59, [ready.as_mut_ptr() as usize, 0, 0, 0]) == 0, 60);
     expect(sys(59, [release.as_mut_ptr() as usize, 0, 0, 0]) == 0, 61);
-    let child = sys(220, [17, 0, 0, 0]);
-    expect(child >= 0, 62);
     let mut byte = 1u8;
     let buffer = &mut byte as *mut u8 as usize;
-    if child == 0 {
-        close(ready[0] as usize, 63);
-        close(release[1] as usize, 64);
-        close(70, 65);
-        loop {
-            let fd = open_zero();
-            if fd < 0 {
-                expect(fd == ENFILE, 66);
-                break;
+    let mut children = [0; 2];
+    for pid in &mut children {
+        *pid = sys(220, [17, 0, 0, 0]);
+        expect(*pid >= 0, 62);
+        if *pid == 0 {
+            close(ready[0] as usize, 63);
+            close(release[1] as usize, 64);
+            for _ in 0..200 {
+                expect(open_zero() >= 0, 65);
             }
+            expect(sys(64, [ready[1] as usize, buffer, 1, 0]) == 1, 67);
+            expect(sys(63, [release[0] as usize, buffer, 1, 0]) == 1, 68);
+            finish(0);
         }
-        expect(sys(64, [ready[1] as usize, buffer, 1, 0]) == 1, 67);
-        expect(sys(63, [release[0] as usize, buffer, 1, 0]) == 1, 68);
-        finish(0);
+        expect(sys(63, [ready[0] as usize, buffer, 1, 0]) == 1, 71);
     }
     close(ready[1] as usize, 69);
     close(release[0] as usize, 70);
-    expect(sys(63, [ready[0] as usize, buffer, 1, 0]) == 1, 71);
+
+    let mut opened = [0; 256];
+    let mut count = 0;
+    loop {
+        let fd = open_zero();
+        if fd < 0 {
+            expect(fd == ENFILE, 66);
+            break;
+        }
+        opened[count] = fd;
+        count += 1;
+    }
     expect(open_zero() == ENFILE, 72);
     expect(sys(198, [2, 2, 0, 0]) == ENFILE, 73);
     expect(sys(202, [4, 0, 0, 0]) == ENFILE, 74);
     expect(sys(242, [4, 0, 0, CLOEXEC]) == ENFILE, 75);
+    let mut pair = [-1i32, -2];
+    let ptr = pair.as_mut_ptr() as usize;
+    expect(sys(59, [ptr, 0, 0, 0]) == ENFILE && pair == [-1, -2], 83);
+    expect(sys(199, [1, 1, 0, ptr]) == ENFILE && pair == [-1, -2], 84);
     let dup = sys(23, [3, 0, 0, 0]);
     expect(dup >= 0, 76);
     close(dup as usize, 77);
-    expect(sys(64, [release[1] as usize, buffer, 1, 0]) == 1, 78);
-    let mut status = -1i32;
+
+    let tokens = [1u8; 2];
     expect(
-        sys(
-            260,
-            [child as usize, &mut status as *mut i32 as usize, 0, 0],
-        ) == child
-            && status == 0,
-        79,
+        sys(64, [release[1] as usize, tokens.as_ptr() as usize, 2, 0]) == 2,
+        78,
     );
+    for pid in children {
+        let mut status = -1i32;
+        expect(
+            sys(260, [pid as usize, &mut status as *mut i32 as usize, 0, 0]) == pid && status == 0,
+            79,
+        );
+    }
+    let recovered = open_zero();
+    expect(recovered >= 0, 85);
+    close(recovered as usize, 86);
+    for &fd in &opened[..count] {
+        close(fd as usize, 87);
+    }
     close(ready[0] as usize, 80);
     close(release[1] as usize, 81);
 }

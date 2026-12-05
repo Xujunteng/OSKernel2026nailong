@@ -7,7 +7,7 @@ use super::SuiteFiles;
 use super::suite_process::LIMIT;
 use crate::la::mm::{AddressSpace, PAGE_SIZE};
 use crate::la_user_elf::{VM_BASE as BASE, VM_BYTES};
-use crate::linux_vm::{ARENA_PAGES, FileMapping, MAP_SHARED, PAGE, VmLayout};
+use crate::linux_vm::{ARENA_PAGES, FileMapping, MAP_SHARED, PAGE, VmLayout, sync_mapped_range};
 use crate::vfs::{FilePage, FileState};
 use core::ops::Range;
 use core::ptr::{NonNull, addr_of_mut};
@@ -584,6 +584,11 @@ pub(super) fn syscall(
                 }
                 Ok(())
             }),
+            227 => sync_mapped_range(
+                args,
+                |addr| layout.page_prot(addr).is_some() || space.contains_user_page(addr),
+                |_| false,
+            ),
             226 => layout.mprotect(args[0], args[1], args[2], |range, prot| {
                 pages.protect(range, prot, &frames, space)
             }),

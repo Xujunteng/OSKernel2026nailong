@@ -2,7 +2,7 @@
 //! Physical backing for the disk suite's heap, anonymous VMAs and mapped files.
 use super::linux_vm::{
     ARENA_PAGES, FileMapping, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, PAGE,
-    VmLayout, protect_range,
+    VmLayout, protect_range, sync_mapped_range,
 };
 use super::sysv_shm::{Attachment, SegmentPage};
 use super::{FrameTracker, PTEFlags, PageTable, PhysPageNum, VirtAddr, frame_alloc};
@@ -81,7 +81,7 @@ impl FutexKey {
             let offset = address % PAGE;
             let page = vm
                 .pages
-                .0
+                .entries
                 .iter()
                 .find(|page| page.addr == address - offset)
                 .ok_or(-14isize)?;
@@ -125,7 +125,11 @@ impl UserPage {
 
 // PROT_NONE files retain their inode/page pin without installing a leaf.
 #[derive(Default)]
-struct UserPages(Vec<UserPage>);
+struct UserPages {
+    entries: Vec<UserPage>,
+    // Sorted virtual page addresses. Locking a mapping does not lock its aliases.
+    locked: Vec<usize>,
+}
 
 pub(super) fn leaf_flags(prot: u8) -> PTEFlags {
     let mut flags = PTEFlags::U;
@@ -143,11 +147,18 @@ pub(super) fn leaf_flags(prot: u8) -> PTEFlags {
 }
 
 impl UserPages {
+    fn locked_indices(&self, range: &Range<usize>) -> Range<usize> {
+        self.locked.partition_point(|addr| *addr < range.start)
+            ..self.locked.partition_point(|addr| *addr < range.end)
+    }
+
     fn remove(&mut self, table: &mut PageTable, range: Range<usize>) {
         for addr in range.clone().step_by(PAGE) {
             table.unmap_private(VirtAddr::from(addr).floor());
         }
-        self.0.retain(|page| {
+        let locked = self.locked_indices(&range);
+        self.locked.drain(locked);
+        self.entries.retain(|page| {
             if range.contains(&page.addr) {
                 page.unmap(table);
                 false
@@ -165,7 +176,7 @@ impl UserPages {
     ) -> Result<(), isize> {
         if prot & 2 != 0
             && self
-                .0
+                .entries
                 .iter()
                 .filter(|page| range.contains(&page.addr))
                 .any(|page| match &page.backing {
@@ -187,7 +198,7 @@ impl UserPages {
             table.protect_private(VirtAddr::from(addr).floor(), prot);
         }
         for page in self
-            .0
+            .entries
             .iter_mut()
             .filter(|p| range.contains(&p.addr) && p.prot != prot)
         {
@@ -226,7 +237,7 @@ impl UserPages {
         let count = range.len() / PAGE;
         let mut fresh = Vec::new();
         fresh.try_reserve_exact(count).map_err(|_| ENOMEM)?;
-        self.0.try_reserve(count).map_err(|_| ENOMEM)?;
+        self.entries.try_reserve(count).map_err(|_| ENOMEM)?;
         if let Some(file) = file {
             if shared {
                 PinnedFilePage::pin_range(file.fd, file.offset, count, prot & 2 != 0, |page| {
@@ -260,7 +271,7 @@ impl UserPages {
                 prot,
             };
             page.map(table);
-            self.0.push(page);
+            self.entries.push(page);
         }
         Ok(())
     }
@@ -322,7 +333,7 @@ impl GuestVm {
 
     pub(super) fn private_pages(&self) -> usize {
         self.pages
-            .0
+            .entries
             .iter()
             .filter(|page| !self.layout.page_shared(page.addr) && page.backing.ppn().is_some())
             .count()
@@ -341,21 +352,21 @@ impl GuestVm {
             .map_err(|_| ENOMEM)?;
         let mut pages = Vec::new();
         pages
-            .try_reserve_exact(self.pages.0.len())
+            .try_reserve_exact(self.pages.entries.len())
             .map_err(|_| ENOMEM)?;
         for addr in self.private_addresses() {
             child
                 .prepare_leaf(VirtAddr::from(addr).floor())
                 .ok_or(ENOMEM)?;
         }
-        for page in &self.pages.0 {
+        for page in &self.pages.entries {
             if page.prot != 0 && page.backing.ppn().is_some() {
                 child
                     .prepare_leaf(VirtAddr::from(page.addr).floor())
                     .ok_or(ENOMEM)?;
             }
         }
-        for parent in &self.pages.0 {
+        for parent in &self.pages.entries {
             let backing = if self.layout.page_shared(parent.addr) {
                 parent.backing.clone()
             } else if let Some(ppn) = parent.backing.ppn() {
@@ -392,7 +403,11 @@ impl GuestVm {
         Ok(Self {
             stack: self.stack.clone(),
             layout,
-            pages: UserPages(pages),
+            // fork creates a new address space without inheriting mlock state.
+            pages: UserPages {
+                entries: pages,
+                locked: Vec::new(),
+            },
             attachments,
         })
     }
@@ -401,7 +416,7 @@ impl GuestVm {
         for addr in self.private_addresses() {
             table.unmap_private(VirtAddr::from(addr).floor());
         }
-        for page in &self.pages.0 {
+        for page in &self.pages.entries {
             page.unmap(table);
         }
     }
@@ -411,7 +426,7 @@ impl GuestVm {
             if mapping.is_some()
                 && !self
                     .pages
-                    .0
+                    .entries
                     .iter()
                     .any(|page| matches!(page.backing, Backing::Sysv { slot, .. } if slot == index))
             {
@@ -458,7 +473,7 @@ impl GuestVm {
         if slot == self.attachments.len() {
             self.attachments.try_reserve(1).map_err(|_| ENOMEM)?;
         }
-        self.pages.0.try_reserve(count).map_err(|_| ENOMEM)?;
+        self.pages.entries.try_reserve(count).map_err(|_| ENOMEM)?;
         let address = self.layout.mmap(
             [addr, count * PAGE, prot, mmap_flags, 0, 0],
             |range, _, _| {
@@ -479,7 +494,7 @@ impl GuestVm {
                         },
                     };
                     page.map(table);
-                    self.pages.0.push(page);
+                    self.pages.entries.push(page);
                 }
                 Ok(())
             },
@@ -507,7 +522,7 @@ impl GuestVm {
         // base. MAP_FIXED may have replaced its first or some interior pages.
         let slot = self
             .pages
-            .0
+            .entries
             .iter()
             .filter_map(|page| match page.backing {
                 Backing::Sysv { slot, .. } if self.attachments[slot].as_ref()?.address == addr => {
@@ -518,11 +533,15 @@ impl GuestVm {
             .min()
             .ok_or(-22isize)?
             .1;
-        self.pages.0.retain(|page| {
+        let locked = &mut self.pages.locked;
+        self.pages.entries.retain(|page| {
             if matches!(page.backing, Backing::Sysv { slot: owner, .. } if owner == slot) {
                 page.unmap(table);
                 let result = self.layout.munmap(page.addr, PAGE, |_| {});
                 debug_assert_eq!(result, 0);
+                if let Ok(index) = locked.binary_search(&page.addr) {
+                    locked.remove(index);
+                }
                 false
             } else {
                 true
@@ -537,7 +556,7 @@ impl GuestVm {
     /// no extra reference that could outlive a mapping. Private writable pages
     /// still require a real prefault: a zero or shared COW leaf can allocate.
     fn lock_memory(
-        &self,
+        &mut self,
         table: &PageTable,
         address: usize,
         len: usize,
@@ -554,10 +573,11 @@ impl GuestVm {
         if end > super::USER_END {
             return Err(ENOMEM);
         }
-        let range = (start..end).step_by(PAGE);
+        let range = start..end;
+        let addresses = range.clone().step_by(PAGE);
         // Verify the whole range first. munlock accepts a reserved VMA even
         // when PROT_NONE or a file's EOF leaves it without an accessible PTE.
-        for addr in range.clone() {
+        for addr in addresses.clone() {
             let vpn = VirtAddr::from(addr).floor();
             let flags = table
                 .translate(vpn)
@@ -567,8 +587,13 @@ impl GuestVm {
                 return Err(ENOMEM);
             }
         }
+        let locked = self.pages.locked_indices(&range);
         if lock {
-            for addr in range {
+            self.pages
+                .locked
+                .try_reserve(addresses.len() - locked.len())
+                .map_err(|_| ENOMEM)?;
+            for addr in addresses.clone() {
                 if !table.prefault_private_write(VirtAddr::from(addr).floor()) {
                     // POSIX mlock reports EAGAIN if a valid mapping could not
                     // be populated. Already populated pages keep their data.
@@ -576,10 +601,28 @@ impl GuestVm {
                 }
             }
         }
+        self.pages.locked.drain(locked);
+        if lock {
+            self.pages.locked.extend(addresses);
+            self.pages.locked.sort_unstable();
+        }
         Ok(())
     }
 
     pub(super) fn syscall(&mut self, table: &mut PageTable, id: usize, args: [usize; 6]) -> isize {
+        if id == 227 {
+            return sync_mapped_range(
+                args,
+                |addr| {
+                    addr < super::USER_END
+                        && (self.layout.page_prot(addr).is_some()
+                            || table
+                                .translate(VirtAddr::from(addr).floor())
+                                .is_some_and(|pte| pte.flags().contains(PTEFlags::U)))
+                },
+                |range| !self.pages.locked_indices(&range).is_empty(),
+            );
+        }
         if id == 228 || id == 229 {
             return self
                 .lock_memory(table, args[0], args[1], id == 228)

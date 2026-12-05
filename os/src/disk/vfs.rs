@@ -21,6 +21,8 @@ mod procfs;
 #[path = "vfs/runtime.rs"]
 mod runtime;
 use pipe::{IoError, IoResult, PIPE_BUF, Pipes};
+#[path = "vfs/permissions.rs"]
+mod permissions;
 #[path = "vfs/ram.rs"]
 mod ram;
 #[path = "vfs/rename.rs"]
@@ -40,6 +42,8 @@ pub(crate) mod select;
 mod statfs;
 #[path = "vfs/times.rs"]
 mod times;
+#[path = "vfs/unix.rs"]
+mod unix;
 use ram::{FIRST_INODE, Ram};
 pub(crate) use ram::{FilePage, FilePages};
 
@@ -76,23 +80,25 @@ const O_DIRECTORY: usize = 0o200000;
 const O_NOFOLLOW: usize = 0o400000;
 const O_CLOEXEC: usize = 0o2000000;
 const O_LARGEFILE: usize = 0o100000;
-pub(crate) const MAX_FDS: usize = 128;
+// One process can hold the channels for a 96-pipe ring.
+pub(crate) const MAX_FDS: usize = 256;
 #[cfg(target_arch = "loongarch64")]
 const MAX_FILE_TABLES: usize = crate::la_user_cpu::SUITE_PROCESSES;
 #[cfg(not(target_arch = "loongarch64"))]
-const MAX_FILE_TABLES: usize = 16;
-// A process can inherit all of its descriptors without allocating new open
-// descriptions. Keep this budget separate from the per-process limit.
+const MAX_FILE_TABLES: usize = 64;
+// fork shares descriptions; retain the architecture's separate open-file budget.
 const MAX_OPEN_FILES: usize = if cfg!(target_arch = "loongarch64") {
     544
 } else {
-    MAX_FDS
+    512
 };
-pub(crate) const PROC_PID_MAX: usize = 1 << 22; // Linux PID_MAX_LIMIT on 64-bit targets.
+// Exclusive PID allocator limit shared by the disk-suite runners and procfs.
+pub(crate) const PROC_PID_MAX: usize = 1 << 22;
 // reset() prepares standard I/O before the first case PID is known.
 const UNBOUND_PID: usize = usize::MAX;
 const MAX_PATH: usize = 4096;
 const IO_BYTES: usize = 4096;
+const MAX_RW_COUNT: usize = 0x7fff_f000;
 const POLLIN: u16 = 0x001;
 const POLLOUT: u16 = 0x004;
 const POLLERR: u16 = 0x008;
@@ -100,6 +106,7 @@ const POLLHUP: u16 = 0x010;
 const POLLNVAL: u16 = 0x020;
 const POLLRDNORM: u16 = 0x040;
 const POLLWRNORM: u16 = 0x100;
+const POLLRDHUP: u16 = 0x2000;
 
 pub(crate) trait User {
     fn check(address: usize, len: usize, write: bool) -> bool;
@@ -123,6 +130,7 @@ enum Object {
     Console,
     PipeRead(usize),
     PipeWrite(usize),
+    UnixStream(unix::Stream),
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     Socket(rv_socket::SocketFile),
     Node(u32),
@@ -215,7 +223,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < runtime::FIRST_INODE
+        fs.inode_limit() < unix::FIRST_INODE
     }
 
     /// Give RV Linux programs the POSIX shared-memory directory expected by
@@ -498,7 +506,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43 | 44 | 46 | 48 | 49 | 56 | 57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 276 | 291)
+        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43 | 44 | 46 | 48 | 49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 199 | 276 | 291 | 452)
     }
 
     #[cfg(test)]
@@ -591,12 +599,16 @@ impl FileState {
             43 => self
                 .metadata_at::<U, R>(fs, AT_FDCWD as usize, a, 0)
                 .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
-            44 => self
-                .fd_metadata(fs, a)
-                .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
+            44 => match self.open_file(a)?.1.object {
+                Object::Node(inode) => self
+                    .metadata(fs, inode)
+                    .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
+                _ => Err(EBADF),
+            },
             46 => self.truncate::<U, R>(fs, a, b as i64),
             48 => self.access_at::<U, R>(fs, a, b, c as u32),
             49 => self.chdir::<U, R>(fs, a),
+            52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
             56 => self.open::<U, R>(fs, a, b, c, d as u16),
             57 => self.close(a).map(|()| 0),
             59 => self.pipe::<U>(a, b),
@@ -610,6 +622,7 @@ impl FileState {
                 .and_then(|meta| write_stat::<U>(b, meta)),
             82 | 83 => self.sync_file(fs, a),
             88 => self.set_times::<U, R>(fs, a, b, c, d),
+            199 => self.socket_pair::<U>(a as u32, b as u32 as usize, c as u32, d),
             291 if d & 0x8000_0000 == 0 => self
                 .metadata_at::<U, R>(fs, a, b, c)
                 .and_then(|meta| write_statx::<U>(e, meta)),
@@ -750,6 +763,7 @@ impl FileState {
                 Object::Socket(socket) => socket.close(),
                 Object::PipeRead(index) => self.pipes.close(index, true),
                 Object::PipeWrite(index) => self.pipes.close(index, false),
+                Object::UnixStream(stream) => stream.close(&mut self.pipes),
                 Object::Stdin | Object::Console => {}
             }
         }
@@ -783,10 +797,7 @@ impl FileState {
         Ok(target)
     }
 
-    fn pipe<U: User>(&mut self, ptr: usize, flags: usize) -> Result<usize> {
-        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
-            return Err(EINVAL);
-        }
+    fn next_fd_pair<U: User>(&self) -> Result<[usize; 2]> {
         let first = self.next_fd::<U>(0)?;
         let second = self.next_fd::<U>(first + 1)?;
         if self
@@ -799,11 +810,23 @@ impl FileState {
         {
             return Err(ENFILE);
         }
-        let index = self.pipes.free().ok_or(ENFILE)?;
+        Ok([first, second])
+    }
+
+    fn store_fd_pair<U: User>(ptr: usize, [first, second]: [usize; 2]) -> Result<()> {
         let mut result = [0; 8];
         result[..4].copy_from_slice(&(first as i32).to_le_bytes());
         result[4..].copy_from_slice(&(second as i32).to_le_bytes());
-        U::store(ptr, &result)?;
+        U::store(ptr, &result)
+    }
+
+    fn pipe<U: User>(&mut self, ptr: usize, flags: usize) -> Result<usize> {
+        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let [first, second] = self.next_fd_pair::<U>()?;
+        let index = self.pipes.free_slots().next().ok_or(ENFILE)?;
+        Self::store_fd_pair::<U>(ptr, [first, second])?;
         self.pipes.activate(index);
         self.install(first, Object::PipeRead(index), flags);
         self.install(second, Object::PipeWrite(index), flags | 1);
@@ -896,6 +919,7 @@ impl FileState {
             }
             Object::PipeRead(index) => self.pipes.events(index, true),
             Object::PipeWrite(index) => self.pipes.events(index, false),
+            Object::UnixStream(stream) => stream.events(&self.pipes),
             Object::Node(rtc::RTC0) => (0, 0),
             // Regular files, console output and suite stdin (EOF) never block.
             Object::Node(_) | Object::Stdin | Object::Console => {
@@ -1404,7 +1428,9 @@ impl FileState {
                 let inode = if fat::contains(parent) {
                     self.mount.get_mut().create(fs.storage(), parent, name)?
                 } else {
-                    self.ram.add(parent, name, 0x8000 | mode & 0o777)?
+                    // Linux keeps the requested special bits when the caller
+                    // has the suite's root credentials. The file type is fixed.
+                    self.ram.add(parent, name, 0o100000 | mode & 0o7777)?
                 };
                 self.metadata(fs, inode)?
             }
@@ -1420,6 +1446,7 @@ impl FileState {
             return Err(EISDIR);
         }
         if !rtc::is_memory_device(file.inode)
+            && file.inode != procfs::TAINTED
             && file.inode < FIRST_INODE
             && flags & (3 | O_TRUNC) != 0
         {
@@ -1433,7 +1460,10 @@ impl FileState {
         if !file.is_file() && !file.is_directory() && rtc::device_number(file.inode).is_none() {
             return Err(EINVAL);
         }
-        if flags & O_TRUNC != 0 && !rtc::is_memory_device(file.inode) {
+        if flags & O_TRUNC != 0
+            && !rtc::is_memory_device(file.inode)
+            && file.inode != procfs::TAINTED
+        {
             self.resize_node::<U, R>(fs, file.inode, 0)?;
         }
         self.install(
@@ -1615,7 +1645,7 @@ impl FileState {
             && rtc::is_memory_device(inode)
         {
             if write {
-                let count = len.min(0x7fff_f000);
+                let count = len.min(MAX_RW_COUNT);
                 return if count == 0 || U::check(ptr, count, false) {
                     Ok(count)
                 } else {
@@ -1628,6 +1658,38 @@ impl FileState {
             let count = len.min(IO_BYTES);
             if count != 0 {
                 U::store(ptr, &[0; IO_BYTES][..count])?;
+            }
+            return Ok(count);
+        }
+        if let Object::Node(inode) = file.object
+            && !matches!(inode, rtc::URANDOM | rtc::RTC0)
+        {
+            let meta = self.metadata(fs, inode)?;
+            if meta.is_directory() {
+                return Err(EISDIR.into());
+            }
+            if len == 0 {
+                return Ok(0);
+            }
+            if write && inode == procfs::TAINTED {
+                let count = procfs::write_tainted::<U>(ptr, len, position)?;
+                if offset.is_none() {
+                    self.files[slot].as_mut().expect("open description").offset += count as u64;
+                }
+                return Ok(count);
+            }
+            if write && !fat::contains(inode) && inode < FIRST_INODE {
+                return Err(EROFS.into());
+            }
+            let position = if write && file.flags & O_APPEND != 0 {
+                meta.size
+            } else {
+                position
+            };
+            let count = self.transfer_file::<U, R>(fs, inode, position, ptr, len, write)?;
+            if offset.is_none() && count != 0 {
+                self.files[slot].as_mut().expect("open description").offset =
+                    position + count as u64;
             }
             return Ok(count);
         }
@@ -1660,6 +1722,7 @@ impl FileState {
                     .push(index, bytes, file.flags & O_NONBLOCK != 0, large);
             }
             Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ESPIPE.into()),
+            Object::UnixStream(_) => return Err(ESPIPE.into()),
             Object::Node(rtc::URANDOM) => {
                 if offset.is_some() {
                     return Err(ESPIPE.into());
@@ -1670,50 +1733,73 @@ impl FileState {
                 // Raw RTC reads wait for interrupts. Only calendar ioctls are supported.
                 return Err((if offset.is_some() { ESPIPE } else { -95 }).into());
             }
-            Object::Node(inode) => {
-                let meta = self.metadata(fs, inode)?;
-                if meta.is_directory() {
-                    return Err(EISDIR.into());
-                }
-                if write {
-                    if len == 0 {
-                        return Ok(0);
-                    }
-                    if !fat::contains(inode) && inode < FIRST_INODE {
-                        return Err(EROFS.into());
-                    }
-                    U::load(ptr, bytes)?;
-                    let position = if file.flags & O_APPEND != 0 {
-                        meta.size
-                    } else {
-                        position
-                    };
-                    let count = if fat::contains(inode) {
-                        self.mount.get_mut().write(
-                            fs.storage(),
-                            inode,
-                            position,
-                            bytes,
-                            U::realtime().map(|time| time.0),
-                        )?
-                    } else {
-                        self.ram.write(inode, position, bytes)?
-                    };
-                    if offset.is_none() {
-                        self.files[slot].as_mut().expect("open description").offset =
-                            position + count as u64;
-                    }
-                    return Ok(count);
-                }
-                let count = self.read_node(fs, inode, position, bytes)?;
-                U::store(ptr, &bytes[..count])?;
-                count
-            }
+            Object::Node(_) => unreachable!("ordinary file transfers handled above"),
         };
         if offset.is_none() {
             self.files[slot].as_mut().expect("open description").offset = position + count as u64;
         }
         Ok(count)
+    }
+
+    fn transfer_file<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        position: u64,
+        ptr: usize,
+        len: usize,
+        write: bool,
+    ) -> Result<usize> {
+        let len = len.min(MAX_RW_COUNT);
+        let mut buffer = [0; IO_BYTES];
+        let mut done = 0;
+        let mut transfer = |done: usize, count: usize| -> Result<(usize, usize)> {
+            let address = ptr.checked_add(done).ok_or(EFAULT)?;
+            let offset = position + done as u64;
+            // A copy fault or exhausted RAM pages can stop the transfer at
+            // a page boundary while preserving all bytes already moved.
+            let count = count.min(ram::BLOCK - address % ram::BLOCK);
+            let count = if write {
+                count.min(ram::BLOCK - (offset % ram::BLOCK as u64) as usize)
+            } else {
+                count
+            };
+            let bytes = &mut buffer[..count];
+            let moved = if write {
+                U::load(address, bytes)?;
+                if fat::contains(inode) {
+                    self.mount.get_mut().write(
+                        fs.storage(),
+                        inode,
+                        offset,
+                        bytes,
+                        U::realtime().map(|time| time.0),
+                    )?
+                } else {
+                    self.ram.write(inode, offset, bytes)?
+                }
+            } else {
+                let moved = self.read_node(fs, inode, offset, bytes)?;
+                if moved != 0 {
+                    U::store(address, &bytes[..moved])?;
+                }
+                moved
+            };
+            Ok((moved, count))
+        };
+        while done < len {
+            match transfer(done, (len - done).min(IO_BYTES)) {
+                Ok((moved, count)) => {
+                    done += moved;
+                    if moved < count {
+                        break;
+                    }
+                }
+                Err(_) if done != 0 => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(done)
     }
 
     pub(super) fn read_node<R: ReadAt>(
@@ -1789,6 +1875,7 @@ impl FileState {
         let mut total = 0;
         for index in 0..vectors {
             let (base, len) = read_iovec::<U>(ptr + index * 16)?;
+            let len = len.min(MAX_RW_COUNT - total);
             if len == 0 {
                 continue;
             }
@@ -1803,7 +1890,7 @@ impl FileState {
             match self.io::<U, R>(fs, fd, base, len, write, position) {
                 Ok(count) => {
                     total += count;
-                    if count < len {
+                    if count < len || total == MAX_RW_COUNT {
                         break;
                     }
                 }
@@ -1942,11 +2029,12 @@ impl FileState {
     }
 
     fn fd_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Metadata> {
-        let (_, file) = self.open_file(fd)?;
-        let Object::Node(inode) = file.object else {
-            return Err(EBADF);
-        };
-        self.metadata(fs, inode)
+        let (slot, file) = self.open_file(fd)?;
+        match file.object {
+            Object::Node(inode) => self.metadata(fs, inode),
+            Object::UnixStream(_) => Ok(unix::metadata(slot)),
+            _ => Err(EBADF),
+        }
     }
 
     /// Read a complete target so that pathname expansion cannot silently follow
@@ -2100,13 +2188,17 @@ impl FileState {
             if flags & EMPTY_PATH == 0 {
                 return Err(ENOENT);
             }
-            if fd as isize == AT_FDCWD {
-                return self.metadata(fs, self.processes[self.active].cwd);
-            }
-            return self.fd_metadata(fs, fd);
+            return self.empty_path_metadata(fs, fd);
         }
         let base = self.base(fs, fd, path)?;
         self.resolve(fs, base, path, flags & NOFOLLOW == 0)
+    }
+
+    fn empty_path_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Metadata> {
+        if fd as isize == AT_FDCWD {
+            return self.metadata(fs, self.processes[self.active].cwd);
+        }
+        self.fd_metadata(fs, fd)
     }
 }
 

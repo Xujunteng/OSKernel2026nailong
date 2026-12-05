@@ -246,14 +246,30 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     let mut expected = None;
     let mut deadline = None;
     loop {
-        let result =
-            with_process_files(|files| files.socket_call::<UserMemory>(id, args, expected));
+        let result = with_process_files(|files| {
+            let before = files.pipe_generation();
+            let attempt = files.socket_call::<UserMemory>(id, args, expected);
+            Ok((attempt, before, files.pipe_generation()))
+        })
+        .and_then(|(attempt, before, after)| {
+            notify_pipe_change(before, after);
+            attempt
+        });
         let attempt = match result {
             Ok(attempt) => attempt?,
             Err(e) => return Some(e),
         };
         match attempt {
             Attempt::Done(count) => return Some(count as isize),
+            Attempt::WaitLocal(generation) => {
+                if task::disk_suite::signals::current_has_deliverable() {
+                    return Some(task::disk_suite::signals::ERESTARTSYS);
+                }
+                PIPE_WAITERS.park_if_until(None, || {
+                    FILES.exclusive_access().pipe_generation() == generation
+                        && !signals::current_has_deliverable()
+                });
+            }
             Attempt::Wait { socket, timeout_us } => {
                 let now = timer::get_time();
                 if expected.is_none()

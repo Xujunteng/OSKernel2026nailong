@@ -162,7 +162,7 @@ impl SuiteSupervisor {
         args: &[&str],
         filesystem: &mut SuiteFiles<'_, '_>,
     ) -> Result<Stop, &'static str> {
-        if self.next_child > crate::vfs::PROC_PID_MAX {
+        if self.next_child >= crate::vfs::PROC_PID_MAX {
             return Err("LoongArch suite PID limit reached");
         }
         let process = ProcessIdentity {

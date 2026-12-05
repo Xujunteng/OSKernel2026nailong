@@ -117,7 +117,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         179 => crate::disk::sysinfo(args[0]),
         194 => crate::mm::sysv_shm::get(args[0] as i32, args[1], args[2]),
         195 => crate::mm::sysv_shm::control(args[0] as i32, args[1], args[2]),
-        196 | 197 | 214 | 215 | 222 | 226 | 228 | 229 => crate::task::current_task()
+        196 | 197 | 214 | 215 | 222 | 226..=229 => crate::task::current_task()
             .expect("suite task")
             .inner_exclusive_access()
             .memory_set

@@ -12,7 +12,7 @@ const STACK: usize = 3;
 const CORE: usize = 4;
 const CORE_PARENT: [usize; 2] = [4096, 8192];
 const CORE_WORKER: [usize; 2] = [2048, CORE_PARENT[1]];
-const INITIAL: [usize; 2] = [128, 128];
+const INITIAL: [usize; 2] = [256, 256];
 #[cfg(target_arch = "riscv64")]
 const INITIAL_STACK: [usize; 2] = [256 * 1024; 2];
 #[cfg(target_arch = "loongarch64")]
@@ -149,7 +149,7 @@ fn abi_checks() {
         sys(164, [NOFILE, invalid.as_ptr() as usize, 0, 0, 0, 0]) == -22,
         18,
     );
-    let raised = [42usize, 129];
+    let raised = [42usize, INITIAL[1] + 1];
     check(
         sys(164, [NOFILE, raised.as_ptr() as usize, 0, 0, 0, 0]) == -1,
         19,

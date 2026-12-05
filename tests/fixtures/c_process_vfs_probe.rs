@@ -111,9 +111,94 @@ fn marker(marker: &[u8]) {
 }
 
 #[cfg(not(any(exec_parent, exec_child)))]
+fn large_transfer() {
+    let fd = file(c"large", 0o102, 100);
+    let scratch = sys(222, [0, 4 * PAGE, 3, 0x22, usize::MAX, 0]);
+    if scratch <= 0 {
+        finish(101);
+    }
+    let scratch = scratch as usize;
+    let size = 2 * PAGE + 509;
+    for (offset, value) in [(0, b'a'), (PAGE, b'b'), (2 * PAGE, b'c'), (size - 1, b'd')] {
+        unsafe { write_volatile((scratch + offset) as *mut u8, value) };
+    }
+    expect(sys(64, [fd, scratch, size, 0, 0, 0]), size as isize, 102);
+    expect(sys(62, [fd, 0, 2, 0, 0, 0]), size as isize, 103);
+    let mapped = map(fd, size, 104);
+    byte(mapped + 2 * PAGE, b'c', 105);
+    byte(mapped + size - 1, b'd', 106);
+    unsafe { write_volatile((mapped + 2 * PAGE) as *mut u8, b'x') };
+    expect(
+        sys(67, [fd, scratch, 3 * PAGE, 0, 0, 0]),
+        size as isize,
+        107,
+    );
+    byte(scratch, b'a', 108);
+    byte(scratch + PAGE, b'b', 109);
+    byte(scratch + 2 * PAGE, b'x', 110);
+    byte(scratch + size - 1, b'd', 111);
+    expect(sys(62, [fd, 0, 1, 0, 0, 0]), size as isize, 112);
+
+    expect(sys(226, [scratch + PAGE, PAGE, 0, 0, 0, 0]), 0, 113);
+    expect(
+        sys(67, [fd, scratch, 2 * PAGE, 0, 0, 0]),
+        PAGE as isize,
+        114,
+    );
+    expect(
+        sys(64, [fd, scratch, 2 * PAGE, 0, 0, 0]),
+        PAGE as isize,
+        115,
+    );
+    expect(sys(64, [fd, scratch + PAGE, 1, 0, 0, 0]), -14, 116);
+    expect(sys(62, [fd, 0, 1, 0, 0, 0]), (size + PAGE) as isize, 117);
+    expect(sys(62, [fd, 0, 2, 0, 0, 0]), (size + PAGE) as isize, 118);
+    let limit = 4 * 1024 * 1024;
+    expect(sys(68, [fd, scratch, 2, limit - 1, 0, 0]), 1, 119);
+    expect(sys(68, [fd, scratch, 1, limit, 0, 0]), -27, 120);
+    expect(sys(62, [fd, 0, 2, 0, 0, 0]), limit as isize, 121);
+    unmap(mapped, size, 122);
+    unmap(scratch, 4 * PAGE, 123);
+    close(fd, 124);
+    expect(
+        sys(35, [CWD, c"large".as_ptr() as usize, 0, 0, 0, 0]),
+        0,
+        125,
+    );
+}
+
+#[cfg(all(target_arch = "riscv64", not(any(exec_parent, exec_child))))]
+fn locked_mapping() {
+    let map = sys(222, [0, 3 * PAGE, 3, 0x22, usize::MAX, 0]);
+    if map <= 0 {
+        finish(137);
+    }
+    let base = map as usize;
+    let middle = base + PAGE;
+    expect(sys(228, [base, 3 * PAGE, 0, 0, 0, 0]), 0, 138);
+    expect(sys(227, [base, 3 * PAGE, 6, 0, 0, 0]), -16, 139);
+    expect(sys(227, [base, 3 * PAGE, 4, 0, 0, 0]), 0, 140);
+    expect(sys(229, [middle + 1, 1, 0, 0, 0, 0]), 0, 141);
+    expect(sys(227, [middle, PAGE, 6, 0, 0, 0]), 0, 142);
+    expect(sys(227, [middle, PAGE + 1, 2, 0, 0, 0]), -16, 143);
+    expect(sys(226, [base, PAGE, 0, 0, 0, 0]), 0, 144);
+    expect(sys(227, [base, PAGE, 6, 0, 0, 0]), -16, 145);
+    unmap(base, PAGE, 146);
+    let tail = base + 2 * PAGE;
+    expect(sys(222, [tail, PAGE, 3, 0x32, usize::MAX, 0]), tail as isize, 147);
+    expect(sys(227, [middle, 2 * PAGE, 6, 0, 0, 0]), 0, 148);
+    expect(sys(222, [base, PAGE, 3, 0x100022, usize::MAX, 0]), map, 149);
+    expect(sys(227, [base, PAGE, 6, 0, 0, 0]), 0, 150);
+    unmap(base, 3 * PAGE, 151);
+}
+
+#[cfg(not(any(exec_parent, exec_child)))]
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     chdir(c"/parent", 1);
+    large_transfer();
+    #[cfg(target_arch = "riscv64")]
+    locked_mapping();
     let fd = file(c"data", 0o102, 2);
     expect(sys(64, [fd, b"abc".as_ptr() as usize, 3, 0, 0, 0]), 3, 3);
     truncate(fd, 3 * PAGE, 4);
@@ -125,6 +210,12 @@ extern "C" fn _start() -> ! {
     unsafe {
         write_volatile((first + PAGE) as *mut u8, b'x');
     }
+    expect(sys(227, [first, PAGE + 1, 4, 0, 0, 0]), 0, 126);
+    expect(sys(227, [second, PAGE, 3, 0, 0, 0]), 0, 127);
+    expect(sys(227, [first, PAGE, 5, 0, 0, 0]), -22, 128);
+    expect(sys(227, [first, PAGE, 8, 0, 0, 0]), -22, 129);
+    expect(sys(227, [first + 1, 0, 4, 0, 0, 0]), -22, 130);
+    expect(sys(227, [first, usize::MAX, 4, 0, 0, 0]), -12, 131);
     byte(second + PAGE, b'x', 10);
     let mut value = 0u8;
     expect(
@@ -142,12 +233,20 @@ extern "C" fn _start() -> ! {
     );
     byte(first + 2 * PAGE, b'z', 14);
     read(fd, b'a', 15);
+    #[cfg(target_arch = "riscv64")]
+    {
+        expect(sys(228, [first, PAGE, 0, 0, 0, 0]), 0, 152);
+        expect(sys(227, [first, PAGE, 6, 0, 0, 0]), -16, 153);
+        expect(sys(227, [second, PAGE, 6, 0, 0, 0]), 0, 154);
+    }
 
     let child = sys(220, [17, 0, 0, 0, 0, 0]);
     if child < 0 {
         finish(16);
     }
     if child == 0 {
+        #[cfg(target_arch = "riscv64")]
+        expect(sys(227, [first, PAGE, 6, 0, 0, 0]), 0, 155);
         getcwd(b"/parent\0", 17);
         read(fd, b'b', 18);
         chdir(c"/child", 19);
@@ -171,8 +270,18 @@ extern "C" fn _start() -> ! {
     getcwd(b"/parent\0", 25);
     read(fd, b'c', 26);
     byte(first, b'm', 27);
+    #[cfg(target_arch = "riscv64")]
+    {
+        expect(sys(227, [first, PAGE, 6, 0, 0, 0]), -16, 156);
+        expect(sys(229, [first, PAGE, 0, 0, 0, 0]), 0, 157);
+        expect(sys(227, [first, PAGE, 6, 0, 0, 0]), 0, 158);
+    }
 
+    expect(sys(226, [first + PAGE, PAGE, 0, 0, 0, 0]), 0, 132);
+    expect(sys(227, [first + PAGE, PAGE, 4, 0, 0, 0]), 0, 133);
     unmap(first + PAGE, PAGE, 28);
+    expect(sys(227, [first, 3 * PAGE, 4, 0, 0, 0]), -12, 134);
+    expect(sys(227, [first + PAGE, 0, 0, 0, 0, 0]), 0, 135);
     let middle = sys(222, [first + PAGE, PAGE, 3, 0x100022, usize::MAX, 0]);
     expect(middle, (first + PAGE) as isize, 29);
     byte(middle as usize, 0, 30);
@@ -204,6 +313,7 @@ extern "C" fn _start() -> ! {
     expect(sys(62, [fd, 0, 0, 0, 0, 0]), 0, 38);
     read(fd, b'm', 39);
     close(fd, 40);
+    expect(sys(227, [first, PAGE, 4, 0, 0, 0]), 0, 136);
     byte(first, b'm', 41);
     unmap(first, PAGE, 42);
     unmap(first + 2 * PAGE, PAGE, 43);
