@@ -103,13 +103,17 @@ extern "C" fn _start() -> ! {
     expect(byte(guard), 0, 14);
     expect(syscall(227, [untouched, PAGE, 4, 0, 0, 0]), 0, 15);
 
-    #[cfg(target_arch = "riscv64")]
-    {
-        expect(syscall(228, [untouched, PAGE, 0, 0, 0, 0]), 0, 16);
-        expect(syscall(227, [untouched, PAGE, 6, 0, 0, 0]), -16, 17);
-        expect(syscall(229, [untouched, PAGE, 0, 0, 0, 0]), 0, 18);
-        expect(syscall(227, [untouched, PAGE, 6, 0, 0, 0]), 0, 19);
-    }
+    expect(syscall(228, [untouched, PAGE, 0, 0, 0, 0]), 0, 16);
+    expect(syscall(227, [untouched, PAGE, 6, 0, 0, 0]), -16, 17);
+    expect(syscall(227, [shared, PAGE, 6, 0, 0, 0]), 0, 35);
+    child_status(
+        36,
+        || expect(syscall(227, [untouched, PAGE, 6, 0, 0, 0]), 0, 37),
+        0,
+    );
+    expect(syscall(229, [untouched, PAGE, 0, 0, 0, 0]), 0, 18);
+    expect(syscall(227, [untouched, PAGE, 6, 0, 0, 0]), 0, 19);
+    expect(syscall(228, [untouched, PAGE, 0, 0, 0, 0]), 0, 38);
 
     let mut pipe = [0i32; 2];
     expect(
@@ -151,6 +155,7 @@ extern "C" fn _start() -> ! {
         untouched as isize,
         32,
     );
+    expect(syscall(227, [untouched, PAGE, 6, 0, 0, 0]), 0, 39);
     store(untouched, 9);
     expect(byte(shared), 0, 33);
     for (address, length) in [

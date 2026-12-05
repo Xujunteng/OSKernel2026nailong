@@ -287,6 +287,7 @@ fn attach(
                 shm: &mut vm.shm,
             };
             let pages = &mut vm.pages[task];
+            vm.locks[task].remove(range.clone());
             pages.reset_range(range.clone(), &mut frames, space, files);
             let mut frame = seg.head;
             for va in range.clone().step_by(PAGE) {
@@ -339,6 +340,7 @@ fn detach(vm: &mut Manager, addr: usize, space: &mut AddressSpace<'_>) -> Result
             // PROT_NONE attachments retain backing without a present leaf.
             let _ = space.unmap_user(va);
             pages.set(index, Backing::Empty);
+            vm.locks[task].remove(va..va + PAGE);
             let result = vm.layouts[task].munmap(va, PAGE, |_| {});
             debug_assert_eq!(result, 0);
         }

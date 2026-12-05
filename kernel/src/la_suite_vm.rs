@@ -9,6 +9,7 @@ use crate::la::mm::{AddressSpace, PAGE_SIZE};
 use crate::la_user_elf::{VM_BASE as BASE, VM_BYTES};
 use crate::linux_vm::{ARENA_PAGES, FileMapping, MAP_SHARED, PAGE, VmLayout, sync_mapped_range};
 use crate::vfs::{FilePage, FileState};
+use alloc::vec::Vec;
 use core::ops::Range;
 use core::ptr::{NonNull, addr_of_mut};
 
@@ -107,6 +108,24 @@ struct Frames<'a> {
     shm: &'a mut shm::Namespace,
 }
 
+// VMAs own their frames until unmap: there is no swap. Keep only the locked
+// virtual page addresses, since locking one alias must not lock the others.
+struct MemoryLocks(Vec<usize>);
+
+impl MemoryLocks {
+    const EMPTY: Self = Self(Vec::new());
+
+    fn indices(&self, range: &Range<usize>) -> Range<usize> {
+        self.0.partition_point(|&addr| addr < range.start)
+            ..self.0.partition_point(|&addr| addr < range.end)
+    }
+
+    fn remove(&mut self, range: Range<usize>) {
+        let indices = self.indices(&range);
+        self.0.drain(indices);
+    }
+}
+
 struct Manager {
     active: usize,
     shm: shm::Namespace,
@@ -116,6 +135,7 @@ struct Manager {
     needs_refresh: bool,
     layouts: [VmLayout; LIMIT],
     pages: [Pages; LIMIT],
+    locks: [MemoryLocks; LIMIT],
     refs: FramePool,
     // Stage all file pages before replacing any live mapping.
     pending: [Backing; ARENA_PAGES],
@@ -128,6 +148,7 @@ static mut VM: Manager = Manager {
     needs_refresh: false,
     layouts: [VmLayout::new(BASE); LIMIT],
     pages: [Pages([Backing::Empty; ARENA_PAGES], PageBits::EMPTY); LIMIT],
+    locks: [const { MemoryLocks::EMPTY }; LIMIT],
     refs: FramePool::EMPTY,
     pending: [Backing::Empty; ARENA_PAGES],
 };
@@ -376,6 +397,70 @@ impl Manager {
         }
         pages.1 = PageBits::EMPTY;
         self.layouts[task] = VmLayout::new(BASE);
+        self.locks[task] = MemoryLocks::EMPTY;
+    }
+
+    fn lock_memory(
+        &mut self,
+        space: &mut AddressSpace<'_>,
+        address: usize,
+        length: usize,
+        lock: bool,
+    ) -> Result<(), isize> {
+        use crate::la::mm::USER_END;
+
+        let start = address & !(PAGE - 1);
+        let end = address
+            .checked_add(length)
+            .and_then(|end| end.checked_next_multiple_of(PAGE))
+            .ok_or(-22isize)?;
+        if start == end {
+            return Ok(());
+        }
+        if end > USER_END {
+            return Err(ENOMEM);
+        }
+        let range = start..end;
+        let task = self.active;
+        for va in range.clone().step_by(PAGE) {
+            if let Some(prot) = self.layouts[task].page_prot(va) {
+                if lock
+                    && (prot == 0
+                        || matches!(
+                            self.pages[task].0[(va - BASE) / PAGE],
+                            Backing::PastEof { .. }
+                        ))
+                {
+                    return Err(ENOMEM);
+                }
+            } else if !space.contains_user_page(va) {
+                return Err(ENOMEM);
+            }
+        }
+        let indices = self.locks[task].indices(&range);
+        if lock {
+            self.locks[task]
+                .0
+                .try_reserve(range.len() / PAGE - indices.len())
+                .map_err(|_| ENOMEM)?;
+            for va in range.clone().step_by(PAGE) {
+                if let Some(prot) = self.layouts[task].page_prot(va) {
+                    let index = (va - BASE) / PAGE;
+                    if self.materialize(index, prot & 2 != 0).is_none() {
+                        return Err(-11); // The valid range could not be populated.
+                    }
+                    let _ = space.unmap_user(va);
+                    self.install_page(index, space);
+                }
+            }
+        }
+        let locks = &mut self.locks[task].0;
+        locks.drain(indices);
+        if lock {
+            locks.extend(range.step_by(PAGE));
+            locks.sort_unstable();
+        }
+        Ok(())
     }
 
     fn mark_refresh(&mut self, index: usize) {
@@ -563,9 +648,15 @@ pub(super) fn syscall(
         return result;
     }
     with_vm(|vm| {
+        if matches!(id, 228 | 229) {
+            return vm
+                .lock_memory(space, args[0], args[1], id == 228)
+                .map_or_else(|e| e, |()| 0);
+        }
         let task = vm.active;
         let pages = &mut vm.pages[task];
         let layout = &mut vm.layouts[task];
+        let locks = &mut vm.locks[task];
         let mut frames = Frames {
             task,
             refs: &mut vm.refs,
@@ -573,21 +664,26 @@ pub(super) fn syscall(
         };
         match id {
             214 => layout.brk(args[0], |r, p| {
-                pages.replace(r, p, false, &mut frames, space, files.descriptors)
+                pages.replace(r.clone(), p, false, &mut frames, space, files.descriptors)?;
+                locks.remove(r);
+                Ok(())
             }) as isize,
             215 => layout.munmap(args[0], args[1], |r| {
-                pages.reset_range(r, &mut frames, space, files.descriptors)
+                locks.remove(r.clone());
+                pages.reset_range(r, &mut frames, space, files.descriptors);
             }),
             222 => layout.mmap(args, |r, prot, file| {
                 let Some(file) = file else {
-                    return pages.replace(
-                        r,
+                    pages.replace(
+                        r.clone(),
                         Some(prot),
                         args[3] & 3 == MAP_SHARED,
                         &mut frames,
                         space,
                         files.descriptors,
-                    );
+                    )?;
+                    locks.remove(r);
+                    return Ok(());
                 };
                 let pending = &mut vm.pending[..r.len() / PAGE];
                 if let Err(err) = stage_file_pages(
@@ -603,6 +699,7 @@ pub(super) fn syscall(
                     }
                     return Err(err);
                 }
+                locks.remove(r.clone());
                 pages.reset_range(r.clone(), &mut frames, space, files.descriptors);
                 for (va, page) in r.step_by(PAGE).zip(pending) {
                     let backing = core::mem::replace(page, Backing::Empty);
@@ -613,7 +710,7 @@ pub(super) fn syscall(
             227 => sync_mapped_range(
                 args,
                 |addr| layout.page_prot(addr).is_some() || space.contains_user_page(addr),
-                |_| false,
+                |range| !locks.indices(&range).is_empty(),
             ),
             226 => layout.mprotect(args[0], args[1], args[2], |range, prot| {
                 pages.protect(range, prot, &frames, space)

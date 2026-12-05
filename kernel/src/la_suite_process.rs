@@ -1010,7 +1010,7 @@ pub(super) fn run(
                     task.complete_syscall(suite_vm::shm::syscall(id, args, tgid, space, fs));
                     continue;
                 }
-                214 | 215 | 222 | 226 | 227 => {
+                214 | 215 | 222 | 226..=229 => {
                     task.complete_syscall(suite_vm::syscall(id, args, space, fs));
                     continue;
                 }
