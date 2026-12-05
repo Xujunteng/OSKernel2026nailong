@@ -44,6 +44,16 @@ const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 #[path = "la_suite_sched.rs"]
 mod sched;
 
+// Each diagnostic kernel records a host-supplied run ID. The trace is emitted
+// directly to serial so that only committed kernel operations appear in it.
+fn trace_process(event: core::fmt::Arguments<'_>) {
+    if !cfg!(feature = "official")
+        && let Some(run) = option_env!("NAILONG_LA_PROCESS_TRACE")
+    {
+        crate::suite::reportln!("\n[la-process-trace {}] {}", run, event);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
     Free,
@@ -179,6 +189,10 @@ impl Task {
                 fs.descriptors.proc_exec(slot, path, argv.iter().copied());
                 self.context = Context::new(user.entry, user.sp);
                 self.execed = true;
+                trace_process(format_args!(
+                    "exec pid={} parent={} path={:?}",
+                    self.id.pid, self.id.parent_pid, exe.path
+                ));
                 Ok(())
             })
         })
@@ -527,6 +541,9 @@ impl<'a> Tasks<'a> {
             task.context.regs[3] = sp;
         }
         self.slots[child] = task;
+        if !thread {
+            trace_process(format_args!("fork parent={} child={}", parent, pid));
+        }
         self.slots[self.active].complete_syscall(pid as isize);
         Ok(child)
     }
@@ -641,6 +658,10 @@ impl<'a> Tasks<'a> {
     fn finish(&mut self, slot: usize, wait_status: i32, fs: &mut crate::vfs::FileState) {
         let stopped_groups = self.stopped_groups_with_parent();
         let id = self.slots[slot].id;
+        trace_process(format_args!(
+            "exit pid={} status={:#x}",
+            id.pid, wait_status
+        ));
         fs.exit_process(id.pid);
         image_pool::release(slot);
         self.slots[slot].state = if id.parent_pid == 1 {
@@ -701,6 +722,7 @@ pub(super) fn run(
             &mut *addr_of_mut!(PROCESS_CPU),
         )
     };
+    trace_process(format_args!("begin root={}", root.pid));
     let mut tasks = Tasks::new(root, context, mapping, actions, process_cpu);
     let mut root_stop = None;
     let mut root_session = tasks.slots[0].sid;
@@ -1167,5 +1189,6 @@ pub(super) fn run(
     if forked > 0 {
         crate::suite::reportln!("[c-suite] forks={} waits_reaped={}", forked, reaped);
     }
+    trace_process(format_args!("end root={}", root.pid));
     root_stop.unwrap_or(Stop::Fault) // no runnable task before root exit
 }

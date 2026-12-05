@@ -181,6 +181,9 @@ impl Tasks<'_> {
                         );
                     }
                     child.state = State::Free;
+                    if matches!(request.output, Output::WaitStatus(_)) {
+                        trace_process(format_args!("wait4 parent={} child={}", parent, pid));
+                    }
                     self.process_cpu[owner].reap(cpu);
                     *reaped += 1;
                 } else {
