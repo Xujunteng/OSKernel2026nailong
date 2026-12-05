@@ -188,11 +188,8 @@ impl UserPages {
             return Err(-13); // EACCES
         }
 
-        for addr in range.clone().step_by(PAGE) {
-            let vpn = VirtAddr::from(addr).floor();
-            if prot != 0 {
-                table.prepare_leaf(vpn).ok_or(ENOMEM)?;
-            }
+        if prot != 0 {
+            table.prepare_user_range(&range).ok_or(ENOMEM)?;
         }
         for addr in range.clone().step_by(PAGE) {
             table.protect_private(VirtAddr::from(addr).floor(), prot);
@@ -215,17 +212,17 @@ impl UserPages {
         range: Range<usize>,
         prot: u8,
         file: Option<FileMapping>,
-        shared: bool,
+        flags: usize,
     ) -> Result<(), isize> {
+        let shared = flags & 3 == MAP_SHARED;
+        let replacing = flags & MAP_FIXED != 0;
         // Private anonymous reservations initially map the immutable zero page.
         // Reserve page tables first so a failed MAP_FIXED retains the old data.
         if file.is_none() && !shared {
-            for addr in range.clone().step_by(PAGE) {
-                table
-                    .prepare_leaf(VirtAddr::from(addr).floor())
-                    .ok_or(ENOMEM)?;
+            table.prepare_user_range(&range).ok_or(ENOMEM)?;
+            if replacing {
+                self.remove(table, range.clone());
             }
-            self.remove(table, range.clone());
             for addr in range.step_by(PAGE) {
                 table.map_private_zero(VirtAddr::from(addr).floor(), prot);
             }
@@ -257,13 +254,11 @@ impl UserPages {
             }
         }
         if prot != 0 {
-            for addr in range.clone().step_by(PAGE) {
-                table
-                    .prepare_leaf(VirtAddr::from(addr).floor())
-                    .ok_or(ENOMEM)?;
-            }
+            table.prepare_user_range(&range).ok_or(ENOMEM)?;
         }
-        self.remove(table, range.clone());
+        if replacing {
+            self.remove(table, range.clone());
+        }
         for (addr, backing) in range.step_by(PAGE).zip(fresh) {
             let page = UserPage {
                 addr,
@@ -637,7 +632,7 @@ impl GuestVm {
         let pages = &mut self.pages;
         let result = match id {
             214 => self.layout.brk(args[0], |range, prot| match prot {
-                Some(prot) => pages.replace(table, range, prot, None, false),
+                Some(prot) => pages.replace(table, range, prot, None, 0),
                 None => {
                     pages.remove(table, range);
                     Ok(())
@@ -647,7 +642,7 @@ impl GuestVm {
                 .layout
                 .munmap(args[0], args[1], |range| pages.remove(table, range)),
             222 => self.layout.mmap(args, |range, prot, file| {
-                pages.replace(table, range, prot, file, args[3] & 3 == MAP_SHARED)
+                pages.replace(table, range, prot, file, args[3])
             }),
             226 if args[0] < self.layout.base() => {
                 protect_range(args[0], args[1], args[2])

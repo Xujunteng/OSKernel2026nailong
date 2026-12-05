@@ -90,6 +90,17 @@ impl PageTable {
         self.find_pte_create(vpn).map(|_| ())
     }
 
+    /// Reserve the intermediate tables of a nonempty, page-aligned user range.
+    /// A single Sv39 level-0 table covers 512 consecutive leaf entries.
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn prepare_user_range(&mut self, range: &core::ops::Range<usize>) -> Option<()> {
+        const LEAF_SPAN: usize = PAGE_SIZE * (PAGE_SIZE / size_of::<PageTableEntry>());
+        for index in range.start / LEAF_SPAN..range.end.div_ceil(LEAF_SPAN) {
+            self.prepare_leaf(VirtAddr::from(index * LEAF_SPAN).floor())?;
+        }
+        Some(())
+    }
+
     /// Change permissions of already populated user image or main-stack pages.
     /// A non-valid U-only entry retains its frame while PROT_NONE is in force.
     /// Unmapped guard pages have no such entry and cannot gain permissions here.
