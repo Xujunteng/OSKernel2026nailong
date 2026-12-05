@@ -353,6 +353,7 @@ impl Tasks<'_> {
         // Cleanup operates on the dying group's page tables. The caller enters
         // with this group active, also for a signal delivered to a stopped task.
         self.robust_exit(slot);
+        self.slots[slot].signals.pending = Pending::EMPTY;
         let shared = self.slots.iter().enumerate().any(|(i, t)| {
             i != slot
                 && t.group == group
@@ -369,6 +370,7 @@ impl Tasks<'_> {
                     && self.slots[worker].state.is_live()
                 {
                     self.clear_worker(worker);
+                    self.slots[worker].signals.pending = Pending::EMPTY;
                     self.slots[worker].state = State::Free;
                 }
             }

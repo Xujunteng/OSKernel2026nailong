@@ -52,7 +52,9 @@ def main():
     if masks:
         groups["sigpending_masks"] = dict(zip(("leader", "worker"),
                                               (value.decode() for value in masks.groups())))
-    groups["sigpending"] = bool(masks and pending in serial.splitlines())
+    quota = b"LA sigpending UID quota, target limit, exit, dequeue and kill fallback verified"
+    groups["sigpending_quota"] = quota in serial.splitlines()
+    groups["sigpending"] = bool(masks and pending in serial.splitlines() and groups["sigpending_quota"])
     groups["altstack"] = altstack in serial.splitlines()
     groups["job_control"] = job_control in serial.splitlines()
     groups["passed"] = bool(groups["passed"] and marker in serial.splitlines()

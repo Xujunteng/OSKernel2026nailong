@@ -6,6 +6,29 @@ pub(crate) struct Limit {
     hard: usize,
 }
 
+impl Limit {
+    pub(crate) const fn fixed(value: usize) -> Self {
+        Self {
+            soft: value,
+            hard: value,
+        }
+    }
+
+    pub(crate) fn update(&mut self, change: Option<Self>) -> Result<Self, isize> {
+        let prior = *self;
+        if let Some(next) = change {
+            if next.soft > next.hard {
+                return Err(-22);
+            }
+            if next.hard > self.hard {
+                return Err(-1); // No suite task holds CAP_SYS_RESOURCE.
+            }
+            *self = next;
+        }
+        Ok(prior)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
     pub stack: Limit,
@@ -16,18 +39,12 @@ pub(crate) struct Limits {
 impl Limits {
     pub(crate) const fn new(stack: usize, nofile: usize) -> Self {
         Self {
-            stack: Limit {
-                soft: stack,
-                hard: stack,
-            },
+            stack: Limit::fixed(stack),
             core: Limit {
                 soft: 0,
                 hard: usize::MAX, // RLIM_INFINITY in the Linux LP64 ABI.
             },
-            nofile: Limit {
-                soft: nofile,
-                hard: nofile,
-            },
+            nofile: Limit::fixed(nofile),
         }
     }
 
@@ -39,17 +56,7 @@ impl Limits {
             0..16 => return Err(-38),
             _ => return Err(-22),
         };
-        let prior = *current;
-        if let Some(next) = change {
-            if next.soft > next.hard {
-                return Err(-22);
-            }
-            if next.hard > current.hard {
-                return Err(-1); // No suite task holds CAP_SYS_RESOURCE.
-            }
-            *current = next;
-        }
-        Ok(prior)
+        current.update(change)
     }
 }
 

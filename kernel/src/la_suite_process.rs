@@ -38,6 +38,7 @@ mod wait;
 use sched::Scheduling;
 pub(super) use sigframe::map_sigreturn;
 const SIGCHLD: usize = 17;
+const RLIMIT_SIGPENDING: u32 = 11;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 
@@ -94,6 +95,7 @@ struct Task {
     context: Context,
     mapping: ImageMapping,
     limits: crate::linux_rlimit::Limits,
+    sigpending_limit: crate::linux_rlimit::Limit,
     state: State,
     signals: Signals,
     altstack: AltStack,
@@ -128,6 +130,8 @@ impl Task {
         context: Context::new(0, 0),
         mapping: ImageMapping::EMPTY,
         limits: crate::linux_rlimit::Limits::new(STACK_BYTES, crate::vfs::MAX_FDS),
+        // As on Linux, size the initial per-user signal allowance from task capacity.
+        sigpending_limit: crate::linux_rlimit::Limit::fixed(TASKS / 2),
         state: State::Free,
         signals: Signals::EMPTY,
         altstack: AltStack::DISABLED,
@@ -489,6 +493,7 @@ impl<'a> Tasks<'a> {
             task.altstack = AltStack::DISABLED;
         }
         task.limits = self.slots[group].limits;
+        task.sigpending_limit = self.slots[group].sigpending_limit;
         task.sid = self.slots[group].sid;
         task.pgid = self.slots[group].pgid;
         task.execed = false;
@@ -639,6 +644,8 @@ impl<'a> Tasks<'a> {
         let id = self.slots[slot].id;
         fs.exit_process(id.pid);
         image_pool::release(slot);
+        self.slots[slot].signals.pending = Pending::EMPTY;
+        self.slots[slot].shared_pending = Pending::EMPTY;
         self.slots[slot].state = if id.parent_pid == 1 {
             crate::suite::reportln!(
                 "[la-process] supervisor reaped={} status={:#x}",
@@ -1004,7 +1011,12 @@ pub(super) fn run(
                                     .ok_or(-3isize)?
                             };
                             let group = tasks.slots[slot].group;
-                            tasks.slots[group].limits.apply(resource, change)
+                            let leader = &mut tasks.slots[group];
+                            if resource == RLIMIT_SIGPENDING {
+                                leader.sigpending_limit.update(change)
+                            } else {
+                                leader.limits.apply(resource, change)
+                            }
                         },
                     );
                     if result == Err(-38) {

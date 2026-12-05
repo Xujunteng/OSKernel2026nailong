@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Observe private and shared pending queues from two threads with blocked signals.
-use super::{Stdout, close, finish, pid, pipe, receive, send, start_thread, sys, sys4};
+use super::{Stdout, close, finish, fork, pid, pipe, receive, send, start_thread, sys, sys4, wait};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -99,6 +99,79 @@ extern "C" fn worker(fds: isize) -> ! {
     finish(0)
 }
 
+// The limit belongs to the receiving process, while pending records are
+// charged across all processes with the same real UID.
+fn check_quota() {
+    const SIGPENDING: isize = 11;
+    let mut original = [0usize; 2];
+    require(
+        sys(163, SIGPENDING, original.as_mut_ptr() as isize, 0) == 0,
+        227,
+    );
+    let set_soft = |soft| {
+        let limits = [soft, original[1]];
+        require(sys(164, SIGPENDING, limits.as_ptr() as isize, 0) == 0, 228);
+    };
+    let me = pid();
+    mask(0);
+    set_soft(1);
+    let gate = pipe();
+    let child = fork();
+    if child == 0 {
+        close(gate[1]);
+        receive(gate[0]);
+        finish(0);
+    }
+    close(gate[0]);
+    set_soft(0);
+    require(sys(131, child, child, RT) == 0, 229);
+    set_soft(1);
+    require(sys(131, me, me, RT) == -11, 230);
+    send(gate[1]);
+    close(gate[1]);
+    require(wait(child, 0) == (child, 0), 231);
+
+    // Exit freed the child's record. Dequeuing frees another record for tkill.
+    require(sys(131, me, me, RT) == 0 && sys(130, me, RT, 0) == -11, 232);
+    consume(RT, -6);
+    require(sys(130, me, RT, 0) == 0, 233);
+    consume(RT, -6);
+
+    set_soft(0);
+    require(sys(131, me, me, 0) == 0 && sys(131, me, me, RT) == -11, 234);
+    require(sys(131, me, me, USR1) == 0, 235);
+    for _ in 0..2 {
+        require(sys(129, me, RT, 0) == 0, 236);
+    }
+    require(pending() == bit(USR1) | bit(RT), 237);
+    // kill retains a pending RT notification even when no queue entry fits.
+    let timeout = [0u64; 2];
+    for sig in [USR1, RT] {
+        let set = bit(sig);
+        require(
+            sys4(
+                137,
+                (&raw const set) as isize,
+                0,
+                timeout.as_ptr() as isize,
+                8,
+            ) == sig,
+            238,
+        );
+    }
+    require(pending() == 0, 239);
+    set_soft(original[0]);
+    mask(1);
+    require(
+        writeln!(
+            Stdout,
+            "LA sigpending UID quota, target limit, exit, dequeue and kill fallback verified"
+        )
+        .is_ok(),
+        240,
+    );
+}
+
 pub(super) fn verify() {
     require(pending() == 0, 210);
     let action = [handler as *const () as usize, 0, 0];
@@ -153,6 +226,7 @@ pub(super) fn verify() {
     for fd in [gate[0], gate[1], ready[0], ready[1]] {
         close(fd);
     }
+    check_quota();
     let reset = [0usize; 3];
     require(sys4(134, USR1, reset.as_ptr() as isize, 0, 8) == 0, 219);
     require(
