@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux signal dispositions are shared by a thread group. A tkill event and
 //! its blocked mask belong to the target TID, including across context switches.
-use super::{RUN, child_signal::SIGCHLD, signal_frame};
+use super::{RUN, Run, child_signal::SIGCHLD, signal_frame};
 use crate::disk::load_user_bytes;
 use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::mm::copy_to_user;
@@ -87,7 +87,7 @@ struct Dispositions {
     alarm_pending: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Event {
     signo: usize,
     sender: usize,
@@ -110,11 +110,18 @@ impl Event {
     }
 }
 
+enum PendingSource {
+    Record(usize),
+    Bare(usize),
+    Alarm,
+}
+
 pub(crate) struct ThreadSignals {
     pub(super) blocked: u64,
     actions: Arc<UPSafeCell<Dispositions>>,
     restore_mask: Option<u64>,
     events: VecDeque<Event>,
+    bare: u64, // Signals pending without a siginfo allocation.
 }
 
 impl Default for ThreadSignals {
@@ -138,6 +145,7 @@ impl ThreadSignals {
             actions: Arc::new(unsafe { UPSafeCell::new(table) }),
             restore_mask: None,
             events: VecDeque::new(),
+            bare: 0,
         }
     }
 
@@ -148,6 +156,7 @@ impl ThreadSignals {
                 actions: self.actions.clone(),
                 restore_mask: None,
                 events: VecDeque::new(),
+                bare: 0,
             }
         } else {
             let mut dispositions = self.actions.exclusive_access().clone();
@@ -170,11 +179,11 @@ impl ThreadSignals {
         self.actions.exclusive_access().actions[signo - 1]
     }
 
-    fn pending(&self) -> impl Iterator<Item = (Option<usize>, Event)> + '_ {
+    fn pending(&self) -> impl Iterator<Item = (PendingSource, Event)> + '_ {
         // A process-directed timer signal is shared, including while every
         // thread blocks it. A later unmask or sigtimedwait can claim it.
         let alarm = self.actions.exclusive_access().alarm_pending.then_some((
-            None,
+            PendingSource::Alarm,
             Event {
                 signo: SIGALRM,
                 sender: 0,
@@ -184,26 +193,47 @@ impl ThreadSignals {
                 system: 0,
             },
         ));
+        let mut bits = self.bare;
+        let bare = core::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let signo = bits.trailing_zeros() as usize + 1;
+            bits &= bits - 1;
+            // A bit without siginfo yields SI_USER with pid zero.
+            Some((
+                PendingSource::Bare(signo),
+                Event {
+                    signo,
+                    ..Event::default()
+                },
+            ))
+        });
         self.events
             .iter()
             .copied()
             .enumerate()
-            .map(|(i, e)| (Some(i), e))
+            .map(|(i, e)| (PendingSource::Record(i), e))
+            .chain(bare)
             .chain(alarm)
     }
 
-    fn next(&self, mask: u64) -> Option<(Option<usize>, Event)> {
+    fn next(&self, mask: u64) -> Option<(PendingSource, Event)> {
         self.pending()
             .filter(|(_, ev)| mask & bit(ev.signo) != 0)
             .min_by_key(|(_, ev)| ev.signo)
     }
 
-    fn consume(&mut self, source: Option<usize>) {
-        if let Some(index) = source {
-            self.events.remove(index);
-        } else {
-            self.actions.exclusive_access().alarm_pending = false;
-            super::itimer::consumed(current_task().unwrap().tgid());
+    fn consume(&mut self, source: PendingSource) {
+        match source {
+            PendingSource::Record(index) => {
+                self.events.remove(index);
+            }
+            PendingSource::Bare(signo) => self.bare &= !bit(signo),
+            PendingSource::Alarm => {
+                self.actions.exclusive_access().alarm_pending = false;
+                super::itimer::consumed(current_task().unwrap().tgid());
+            }
         }
     }
 }
@@ -245,11 +275,9 @@ pub(crate) fn sigaction([signo, new, old, size, ..]: [usize; 6]) -> isize {
             .tasks()
             .filter(|p| p.tgid() == task.tgid())
         {
-            member
-                .inner_exclusive_access()
-                .signals
-                .events
-                .retain(|e| e.signo != signo);
+            let mut inner = member.inner_exclusive_access();
+            inner.signals.events.retain(|e| e.signo != signo);
+            inner.signals.bare &= !bit(signo);
         }
     }
     0
@@ -260,7 +288,7 @@ pub(crate) fn auto_reap(parent: &TaskControlBlockInner) -> bool {
     a.handler == SIG_IGN || a.flags & SA_NOCLDWAIT != 0
 }
 
-fn queue(inner: &mut TaskControlBlockInner, event: Event) -> Result<bool, isize> {
+fn queue(inner: &mut TaskControlBlockInner, event: Event, room: bool) -> Result<bool, isize> {
     let signo = event.signo;
     let action = inner.signals.action(signo);
     let blocked = inner.signals.blocked & bit(signo) != 0;
@@ -270,14 +298,19 @@ fn queue(inner: &mut TaskControlBlockInner, event: Event) -> Result<bool, isize>
     if action.ignored(signo) && !blocked && !waited {
         return Ok(false);
     }
-    // A thread-directed standard signal coalesces; real-time signals keep FIFO
-    // order within each signal number. Bound pending allocations on this kernel.
-    if signo >= 32 || !inner.signals.events.iter().any(|e| e.signo == signo) {
-        if signo >= 32 && inner.signals.events.len() >= 256 {
-            return Err(-11);
+    let signals = &mut inner.signals;
+    let already_recorded = signals.events.iter().any(|e| e.signo == signo);
+    if signo >= 32 || (!already_recorded && signals.bare & bit(signo) == 0) {
+        if signo != 9 && room && signals.events.try_reserve(1).is_ok() {
+            signals.events.push_back(event);
+            signals.bare &= !bit(signo);
+        } else if signo >= 32 && event.code < 0 {
+            return Err(-11); // Each directed real-time signal needs a record.
+        } else if !already_recorded {
+            // Standard signals coalesce. kill(2) can also leave a real-time
+            // signal pending without a record when the allowance is exhausted.
+            signals.bare |= bit(signo);
         }
-        inner.signals.events.try_reserve(1).map_err(|_| -11isize)?;
-        inner.signals.events.push_back(event);
     }
     Ok(waited || (!blocked && !action.ignored(signo)))
 }
@@ -336,6 +369,7 @@ pub(crate) fn queue_child(
             user: clock_ticks(times.user, hz),
             system: clock_ticks(times.system, hz),
         },
+        true, // Kernel child notifications can exceed the soft limit.
     )
     .unwrap_or(false)
 }
@@ -354,6 +388,7 @@ pub(crate) fn broken_pipe() {
             user: 0,
             system: 0,
         },
+        true,
     );
 }
 
@@ -363,15 +398,14 @@ pub(crate) fn tkill(tgid: Option<i32>, tid: usize, signo: usize) -> isize {
     if tid <= 0 || tgid.is_some_and(|tgid| tgid <= 0) || !(0..=64).contains(&signo) {
         return -22;
     }
-    let target = RUN
-        .exclusive_access()
+    let run = RUN.exclusive_access();
+    let target = run
         .tasks()
-        .find(|t| t.getpid() == tid as usize && tgid.is_none_or(|id| t.tgid() == id as usize))
-        .cloned();
+        .find(|t| t.getpid() == tid as usize && tgid.is_none_or(|id| t.tgid() == id as usize));
     let Some(target) = target else {
         return -3;
     };
-    send_to(target, signo as usize, -6)
+    send_to(&run, target, signo as usize, -6)
 }
 
 pub(crate) fn kill(pid: usize, signo: usize) -> isize {
@@ -415,7 +449,7 @@ pub(crate) fn kill(pid: usize, signo: usize) -> isize {
                 live.find(|t| t.inner_exclusive_access().signals.blocked & bit(signo) == 0)
                     .unwrap_or(first)
             };
-        let result = send_to(target.clone(), signo, 0);
+        let result = send_to(&run, target, signo, 0);
         if result != -3 {
             found = true;
             if result != 0 {
@@ -426,7 +460,32 @@ pub(crate) fn kill(pid: usize, signo: usize) -> isize {
     if found { 0 } else { -3 }
 }
 
-fn send_to(target: Arc<crate::task::TaskControlBlock>, signo: usize, code: i32) -> isize {
+fn send_to(
+    run: &Run,
+    target: &Arc<crate::task::TaskControlBlock>,
+    signo: usize,
+    code: i32,
+) -> isize {
+    // All RV disk tasks have real UID zero. Count its live siginfo records
+    // against the recipient's limit, including records held by other groups.
+    // The single active hart cannot change the queues between count and send.
+    let room = signo == 0 || (signo < 32 && code >= 0) || {
+        let used: usize = run
+            .tasks()
+            .map(|task| {
+                let inner = task.inner_exclusive_access();
+                if matches!(
+                    inner.task_status,
+                    TaskStatus::ExitedThread | TaskStatus::Zombie
+                ) {
+                    0
+                } else {
+                    inner.signals.events.len()
+                }
+            })
+            .sum();
+        used < target.resource_limits.sigpending_soft()
+    };
     let sender = current_task().unwrap().tgid();
     let mut inner = target.inner_exclusive_access();
     if matches!(
@@ -451,10 +510,11 @@ fn send_to(target: Arc<crate::task::TaskControlBlock>, signo: usize, code: i32) 
             user: 0,
             system: 0,
         },
+        room,
     ) {
         Ok(true) => {
             drop(inner);
-            manager::interrupt_for_signal(target);
+            manager::interrupt_for_signal(target.clone());
             0
         }
         Ok(false) => 0,

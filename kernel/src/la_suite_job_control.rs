@@ -58,7 +58,7 @@ impl Tasks<'_> {
         if info.bypasses_queue_limit(number) {
             return true;
         }
-        let limit = self.slots[group].sigpending_limit.soft;
+        let limit = self.slots[group].limits.sigpending.soft;
         let used: usize = self
             .slots
             .iter()

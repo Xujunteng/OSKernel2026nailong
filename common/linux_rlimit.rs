@@ -34,10 +34,11 @@ pub(crate) struct Limits {
     pub stack: Limit,
     pub core: Limit,
     pub nofile: Limit,
+    pub sigpending: Limit,
 }
 
 impl Limits {
-    pub(crate) const fn new(stack: usize, nofile: usize) -> Self {
+    pub(crate) const fn new(stack: usize, nofile: usize, sigpending: usize) -> Self {
         Self {
             stack: Limit::fixed(stack),
             core: Limit {
@@ -45,6 +46,7 @@ impl Limits {
                 hard: usize::MAX, // RLIM_INFINITY in the Linux LP64 ABI.
             },
             nofile: Limit::fixed(nofile),
+            sigpending: Limit::fixed(sigpending),
         }
     }
 
@@ -53,6 +55,7 @@ impl Limits {
             3 => &mut self.stack,
             4 => &mut self.core,
             7 => &mut self.nofile,
+            11 => &mut self.sigpending,
             0..16 => return Err(-38),
             _ => return Err(-22),
         };
