@@ -431,10 +431,10 @@ impl<'a> Tasks<'a> {
                 }
             }
         }
-        // A FIFO dispatch does not advance the ordinary run order.
+        // Resume the ordinary run order after the last ordinary dispatch.
         let active_is_rt = self.slots[self.active].scheduling.priority != 0;
         let first = if active_is_rt {
-            self.last_normal
+            self.last_normal + 1
         } else {
             self.active + 1
         };

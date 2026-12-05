@@ -6,6 +6,7 @@
 use core::{
     arch::{asm, global_asm},
     ptr,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
 const GET: usize = 275;
@@ -92,6 +93,110 @@ fn wait(pid: isize, code: usize) {
         code,
     );
     check(status == 0, code);
+}
+
+const FIFO_RAN: u32 = 4;
+
+#[repr(C)]
+struct RotationCounters {
+    progress: [AtomicU32; 3],
+    handoff: AtomicU32,
+    repeated: AtomicU32,
+    rotated: AtomicU32,
+}
+
+impl RotationCounters {
+    fn count_forever(&self, index: usize) -> ! {
+        let ordinary_id = index as u32 + 1;
+        loop {
+            if index == 2 {
+                self.handoff.fetch_or(FIFO_RAN, Relaxed);
+            } else {
+                let previous = self.handoff.swap(ordinary_id, Relaxed);
+                // Check the handoff at each FIFO-to-ordinary transition.
+                // A later switch inside the window could mask a repeated turn.
+                if previous > FIFO_RAN {
+                    let count = if previous == FIFO_RAN | ordinary_id {
+                        &self.repeated
+                    } else {
+                        &self.rotated
+                    };
+                    count.fetch_add(1, Relaxed);
+                }
+            }
+            self.progress[index].fetch_add(1, Relaxed);
+        }
+    }
+
+    fn sample(&self) -> [u32; 3] {
+        self.progress
+            .each_ref()
+            .map(|counter| counter.load(Relaxed))
+    }
+}
+
+fn check_ordinary_rotation(counters: &RotationCounters) {
+    check(set(0, 50, 1) == 0, 57); // The two forked children start as SCHED_OTHER.
+    let mut pids = [0; 3];
+    for index in 0..2 {
+        pids[index] = fork();
+        if pids[index] == 0 {
+            counters.count_forever(index);
+        }
+        check(pids[index] > 0, 58);
+        get(pids[index] as usize, 0, 67);
+    }
+    check(set(0, 20, 0) == 0, 59);
+    pids[2] = fork(); // This child inherits FIFO and stays runnable.
+    if pids[2] == 0 {
+        counters.count_forever(2);
+    }
+    check(pids[2] > 0 && set(0, 50, 0) == 0, 60);
+    get(pids[2] as usize, 20, 68);
+
+    // The higher-priority observer can wake even when an ordinary child starves.
+    // Step across the phases of the 20 ms period to avoid sampling only one phase.
+    let pause = || {
+        let interval = [0u64, 125_000_000];
+        check(
+            call(101, [interval.as_ptr() as usize, 0, 0, 0, 0, 0]) == 0,
+            61,
+        );
+    };
+    pause();
+    let mut previous = counters.sample();
+    let repeated = counters.repeated.load(Relaxed);
+    let rotated = counters.rotated.load(Relaxed);
+    let mut advanced = [true; 3];
+    for _ in 0..4 {
+        pause();
+        let current = counters.sample();
+        for index in 0..3 {
+            advanced[index] &= current[index] != previous[index];
+        }
+        previous = current;
+    }
+    let repeated = counters.repeated.load(Relaxed) - repeated;
+    let rotated = counters.rotated.load(Relaxed) - rotated;
+
+    for pid in pids {
+        check(call(129, [pid as usize, 9, 0, 0, 0, 0]) == 0, 62);
+    }
+    for pid in pids {
+        let mut status = -1i32;
+        check(
+            call(260, [pid as usize, (&raw mut status) as usize, 0, 0, 0, 0]) == pid && status == 9,
+            63,
+        );
+    }
+    for (index, done) in advanced.into_iter().enumerate() {
+        check(done, 64 + index);
+    }
+    // Allow occasional missed observations if a host timer expires before a
+    // dispatched child executes. Across many windows the next child should win.
+    check(rotated > repeated, 69);
+    let msg = b"Both ordinary processes progressed alongside FIFO across windows\n";
+    call(64, [1, msg.as_ptr() as usize, msg.len(), 0, 0, 0]);
 }
 
 #[unsafe(no_mangle)]
@@ -242,6 +347,9 @@ extern "C" fn _start() -> ! {
         call(260, [busy as usize, (&raw mut status) as usize, 0, 0, 0, 0]) == busy && status == 9,
         56,
     );
+    // The anonymous MAP_SHARED page starts zeroed. Use an untouched part of it
+    // to exchange progress and handoff observations across address spaces.
+    check_ordinary_rotation(unsafe { &*word.add(16).cast::<RotationCounters>() });
     let msg = b"LA sched_attr, FIFO dispatch and reset-on-fork verified\n";
     call(64, [1, msg.as_ptr() as usize, msg.len(), 0, 0, 0]);
     exit(0)
