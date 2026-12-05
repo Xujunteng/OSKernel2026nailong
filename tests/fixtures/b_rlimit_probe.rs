@@ -14,12 +14,9 @@ const CORE_PARENT: [usize; 2] = [4096, 8192];
 const CORE_WORKER: [usize; 2] = [2048, CORE_PARENT[1]];
 const INITIAL: [usize; 2] = [256, 256];
 #[cfg(target_arch = "riscv64")]
-const INITIAL_STACK: [usize; 2] = [256 * 1024; 2];
+const INITIAL_STACK: [usize; 2] = [512 * 1024; 2];
 #[cfg(target_arch = "loongarch64")]
 const INITIAL_STACK: [usize; 2] = [64 * 1024; 2];
-#[cfg(target_arch = "riscv64")]
-const EXEC_STACK: [usize; 2] = INITIAL_STACK;
-#[cfg(target_arch = "loongarch64")]
 const EXEC_STACK: [usize; 2] = [24 * 1024, INITIAL_STACK[1]];
 static PHASE: AtomicUsize = AtomicUsize::new(0);
 static TID: AtomicI32 = AtomicI32::new(-1);
@@ -208,10 +205,12 @@ fn deep_stack_frame() {
     }
 }
 
-#[cfg(target_arch = "loongarch64")]
 fn stack_bounds(bytes: usize) {
     let sp: usize;
     // Our tiny argv, empty envp and probe prologue fit in the topmost page.
+    #[cfg(target_arch = "riscv64")]
+    unsafe { asm!("mv {}, sp", out(reg) sp, options(nomem, nostack)) };
+    #[cfg(target_arch = "loongarch64")]
     unsafe { asm!("move {}, $sp", out(reg) sp, options(nomem, nostack)) };
     let top = sp.next_multiple_of(4096);
     let bottom = top - bytes;
@@ -222,11 +221,9 @@ fn stack_bounds(bytes: usize) {
 
 fn stack_checks() {
     check(get(STACK, 40) == INITIAL_STACK, 41);
+    stack_bounds(INITIAL_STACK[0]);
     #[cfg(target_arch = "loongarch64")]
-    {
-        stack_bounds(INITIAL_STACK[0]);
-        deep_stack_frame();
-    }
+    deep_stack_frame();
     let changed = [24576usize, INITIAL_STACK[1]];
     set(STACK, changed, 42);
     let mut old = [0usize; 2];
@@ -456,7 +453,6 @@ extern "C" fn _start() -> ! {
         100,
     );
     check(get(NOFILE, 101) == [42, 120], 102);
-    #[cfg(target_arch = "loongarch64")]
     set(STACK, EXEC_STACK, 104);
     sys(
         221,
@@ -479,7 +475,6 @@ extern "C" fn _start() -> ! {
     check(get(NOFILE, 110) == [42, 120], 111);
     check(query(0, 112) == [42, 120], 113);
     check(get(STACK, 114) == EXEC_STACK, 115);
-    #[cfg(target_arch = "loongarch64")]
     stack_bounds(EXEC_STACK[0]);
     check(get(CORE, 152) == CORE_WORKER, 153);
     line(b"B_RLIMIT_CORE_PASS\n");

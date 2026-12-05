@@ -40,7 +40,7 @@ impl ElfAbi {
     }
 }
 /// The disk-suite main stack reserves virtual space; untouched pages share a zero frame.
-pub(crate) const RV_DISK_STACK_SIZE: usize = 256 * 1024;
+pub(crate) const RV_DISK_STACK_SIZE: usize = 512 * 1024;
 // Disk-suite processes start with root credentials and cannot change IDs.
 pub(crate) const SUITE_UID: usize = 0;
 pub(crate) const SUITE_GID: usize = 0;
