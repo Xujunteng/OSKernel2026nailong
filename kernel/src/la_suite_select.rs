@@ -83,8 +83,9 @@ impl Wait {
             old_mask,
         })
     }
-    pub(super) fn local_change(&self, files: &FileState) -> bool {
+    pub(super) fn local_change(&mut self, files: &FileState) -> bool {
         self.local_events
+            .as_mut()
             .is_some_and(|events| events.changed(files))
     }
 
@@ -132,8 +133,13 @@ impl Task {
             Ok((None, network)) => {
                 // Local pipe and Unix stream transitions share the VFS generation.
                 // External network readiness still needs periodic device polling.
-                wait.local_events =
-                    (wait.interest.has_fds() && !network).then(|| files.local_fd_wait());
+                wait.local_events = match wait.interest {
+                    Interest::Poll { fds, nfds: 1 } if !network => {
+                        Some(files.local_poll_wait::<UserMemory>(fds))
+                    }
+                    interest if interest.has_fds() && !network => Some(files.local_fd_wait()),
+                    _ => None,
+                };
                 self.select_wait = Some(wait);
                 if self.signals.caught_ready(shared).is_some()
                     || self.signals.fatal(shared).is_some()

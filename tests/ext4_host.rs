@@ -1700,7 +1700,29 @@ fn local_poll_detects_close_and_dup_over_only_in_the_waiting_table() {
         files.poll_ready::<HostUser>(128, 1, false),
         Ok((None, false))
     );
-    let wait = files.local_fd_wait();
+    let mut wait = files.local_poll_wait::<HostUser>(128);
+
+    // Another pipe's transitions wake neither this fd nor its owning task.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 59, [16, 0, 0, 0, 0, 0]),
+        0
+    );
+    HostUser::store(200, b"r").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [7, 200, 1, 0, 0, 0]),
+        1
+    );
+    assert!(!wait.changed(&files));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [4, 200, 1, 0, 0, 0]),
+        1
+    );
+    assert!(wait.changed(&files));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 63, [3, 200, 1, 0, 0, 0]),
+        1
+    );
+    assert!(!wait.changed(&files));
 
     // A fork's close leaves the parent's table and the shared pipe unchanged.
     files.fork_process(2, 3).unwrap();
@@ -1733,7 +1755,7 @@ fn local_poll_detects_close_and_dup_over_only_in_the_waiting_table() {
         files.poll_ready::<HostUser>(128, 1, false),
         Ok((None, false))
     );
-    let wait = files.local_fd_wait();
+    let mut wait = files.local_poll_wait::<HostUser>(128);
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
         0

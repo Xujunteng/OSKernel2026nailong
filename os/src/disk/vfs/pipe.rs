@@ -35,6 +35,9 @@ impl Queue {
 pub(super) struct Pipes {
     queues: [Queue; SLOTS],
     pub(super) generation: u64,
+    // Poll observes readiness, including close and peer reset, rather than
+    // each successful transfer while the same endpoint remains ready.
+    pub(super) poll_generation: u64,
 }
 
 pub(super) enum IoError {
@@ -55,6 +58,7 @@ impl Pipes {
         Self {
             queues: [const { Queue::EMPTY }; SLOTS],
             generation: 0,
+            poll_generation: 0,
         }
     }
 
@@ -102,6 +106,7 @@ impl Pipes {
         if *open {
             *open = false;
             self.generation = self.generation.wrapping_add(1);
+            self.poll_generation = self.poll_generation.wrapping_add(1);
         }
     }
 
@@ -109,8 +114,9 @@ impl Pipes {
         let unread = self.queues[receive].count;
         if unread != 0 {
             // The send channel is the surviving endpoint's receive channel.
-            if self.queues[send].members == 2 {
+            if self.queues[send].members == 2 && !self.queues[send].peer_reset {
                 self.queues[send].peer_reset = true;
+                self.poll_generation = self.poll_generation.wrapping_add(1);
             }
             self.consume(receive, unread);
         }
@@ -121,6 +127,7 @@ impl Pipes {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(super) fn take_stream_error(&mut self, receive: usize) -> i32 {
         if core::mem::take(&mut self.queues[receive].peer_reset) {
+            self.poll_generation = self.poll_generation.wrapping_add(1);
             ECONNRESET
         } else {
             0
@@ -195,6 +202,9 @@ impl Pipes {
         if count == 0 {
             return;
         }
+        if queue.count == PIPE_BUF || queue.count == count {
+            self.poll_generation = self.poll_generation.wrapping_add(1);
+        }
         queue.count -= count;
         self.generation = self.generation.wrapping_add(1);
         queue.head = (queue.head + count) % PIPE_BUF;
@@ -226,6 +236,9 @@ impl Pipes {
         let first = count.min(PIPE_BUF - end);
         queue.bytes[end..end + first].copy_from_slice(&bytes[..first]);
         queue.bytes[..count - first].copy_from_slice(&bytes[first..count]);
+        if queue.count == 0 || queue.count + count == PIPE_BUF {
+            self.poll_generation = self.poll_generation.wrapping_add(1);
+        }
         queue.count += count;
         self.generation = self.generation.wrapping_add(1);
         Ok(count)

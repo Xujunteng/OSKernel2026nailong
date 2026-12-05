@@ -201,13 +201,30 @@ pub(crate) struct LocalFdWait {
     table: usize,
     closed: u64,
     pipes: u64,
+    poll: Option<(i32, u16)>,
 }
 
 #[cfg(any(test, target_arch = "loongarch64"))]
 impl LocalFdWait {
-    pub(crate) fn changed(self, files: &FileState) -> bool {
-        self.closed != files.processes[self.table].close_generation
-            || self.pipes != files.pipe_generation()
+    pub(crate) fn changed(&mut self, files: &FileState) -> bool {
+        if self.closed != files.processes[self.table].close_generation {
+            return true;
+        }
+        let generation = if self.poll.is_some() {
+            files.pipes.poll_generation
+        } else {
+            files.pipe_generation()
+        };
+        if self.pipes == generation {
+            return false;
+        }
+        self.pipes = generation;
+        self.poll.is_none_or(|(fd, requested)| {
+            fd >= 0
+                && files
+                    .fd_events_in(self.table, fd as usize)
+                    .is_ok_and(|(ready, always, _)| ((requested & ready) | always) != 0)
+        })
     }
 }
 
@@ -579,7 +596,22 @@ impl FileState {
             table: self.active,
             closed: self.processes[self.active].close_generation,
             pipes: self.pipe_generation(),
+            poll: None,
         }
+    }
+
+    #[cfg(any(test, target_arch = "loongarch64"))]
+    pub(crate) fn local_poll_wait<U: User>(&self, ptr: usize) -> LocalFdWait {
+        let mut wait = self.local_fd_wait();
+        let mut pollfd = [0; 8];
+        if U::load(ptr, &mut pollfd).is_ok() {
+            wait.poll = Some((
+                i32::from_le_bytes(pollfd[..4].try_into().unwrap()),
+                u16::from_le_bytes(pollfd[4..6].try_into().unwrap()),
+            ));
+            wait.pipes = self.pipes.poll_generation;
+        }
+        wait
     }
 
     pub(crate) fn pipe_generation(&self) -> u64 {
@@ -680,7 +712,11 @@ impl FileState {
     }
 
     fn fd(&self, fd: usize) -> Result<Fd> {
-        self.processes[self.active]
+        self.fd_in(self.active, fd)
+    }
+
+    fn fd_in(&self, table: usize, fd: usize) -> Result<Fd> {
+        self.processes[table]
             .descriptors
             .get(fd)
             .copied()
@@ -957,7 +993,12 @@ impl FileState {
 
     /// Readiness and unconditional poll flags from the same descriptor snapshot.
     fn fd_events(&self, fd: usize) -> Result<(u16, u16, bool)> {
-        let file = self.open_file(fd)?.1;
+        self.fd_events_in(self.active, fd)
+    }
+
+    fn fd_events_in(&self, table: usize, fd: usize) -> Result<(u16, u16, bool)> {
+        let slot = self.fd_in(table, fd)?.slot();
+        let file = self.files[slot].expect("open description");
         let (ready, always) = match file.object {
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             Object::Socket(socket) => {

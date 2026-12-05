@@ -352,7 +352,11 @@ impl<'a> Tasks<'a> {
             let task = &mut self.slots[slot];
             let ready = match task.state {
                 State::Sleeping(end) => {
-                    end <= now || task.select_wait.is_some_and(|w| w.local_change(files))
+                    end <= now
+                        || task
+                            .select_wait
+                            .as_mut()
+                            .is_some_and(|w| w.local_change(files))
                 }
                 State::ClockSleep { deadline: end, .. } => end <= now,
                 State::Futex { deadline, .. } if deadline <= now => {
