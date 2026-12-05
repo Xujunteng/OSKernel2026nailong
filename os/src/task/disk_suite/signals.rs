@@ -116,10 +116,15 @@ enum PendingSource {
     Alarm,
 }
 
+enum SavedMask {
+    Poll(u64),
+    Suspend(u64),
+}
+
 pub(crate) struct ThreadSignals {
     pub(super) blocked: u64,
     actions: Arc<UPSafeCell<Dispositions>>,
-    restore_mask: Option<u64>,
+    restore_mask: Option<SavedMask>,
     events: VecDeque<Event>,
     bare: u64, // Signals pending without a siginfo allocation.
 }
@@ -558,11 +563,7 @@ pub(crate) fn current_has_deliverable() -> bool {
     current_task().is_some_and(|task| has_deliverable(&task.inner_exclusive_access()))
 }
 
-/// The kernel ppoll ABI validates the sigset size only when a mask was supplied.
-pub(crate) fn begin_poll_mask(address: usize, size: usize) -> Result<Option<u64>, isize> {
-    if address == 0 {
-        return Ok(None);
-    }
+fn replace_user_mask(address: usize, size: usize) -> Result<u64, isize> {
     if size != size_of::<u64>() {
         return Err(-22);
     }
@@ -571,7 +572,30 @@ pub(crate) fn begin_poll_mask(address: usize, size: usize) -> Result<Option<u64>
     let task = current_task().unwrap();
     let mut inner = task.inner_exclusive_access();
     let mask = u64::from_ne_bytes(bytes) & !UNMASKABLE;
-    Ok(Some(core::mem::replace(&mut inner.signals.blocked, mask)))
+    Ok(core::mem::replace(&mut inner.signals.blocked, mask))
+}
+
+/// The kernel ppoll ABI validates the sigset size only when a mask was supplied.
+pub(crate) fn begin_poll_mask(address: usize, size: usize) -> Result<Option<u64>, isize> {
+    if address == 0 {
+        return Ok(None);
+    }
+    replace_user_mask(address, size).map(Some)
+}
+
+pub(crate) fn sigsuspend(address: usize, size: usize) -> isize {
+    let old = match replace_user_mask(address, size) {
+        Ok(mask) => mask,
+        Err(errno) => return errno,
+    };
+    // The return path waits for delivery before resuming user code. The
+    // handler's frame saves EINTR even if its disposition has SA_RESTART.
+    current_task()
+        .unwrap()
+        .inner_exclusive_access()
+        .signals
+        .restore_mask = Some(SavedMask::Suspend(old));
+    -4
 }
 
 pub(crate) fn end_poll_mask(old: Option<u64>, interrupted: bool) {
@@ -581,7 +605,7 @@ pub(crate) fn end_poll_mask(old: Option<u64>, interrupted: bool) {
     if interrupted {
         // Deliver with the temporary mask still installed. rt_sigreturn restores
         // the outer mask, even if that mask would block the delivered signal.
-        inner.signals.restore_mask = Some(old);
+        inner.signals.restore_mask = Some(SavedMask::Poll(old));
     } else {
         inner.signals.blocked = old;
     }
@@ -666,30 +690,45 @@ pub(crate) fn page_fault(address: usize, access: u8) -> Result<(), usize> {
 }
 
 pub(crate) fn deliver_current() {
-    let fatal = {
+    let fatal = loop {
         let task = current_task().unwrap();
         let mut inner = task.inner_exclusive_access();
-        let old_mask = inner.signals.blocked;
-        let outer_mask = inner.signals.restore_mask.take().unwrap_or(old_mask);
-        loop {
-            let Some((source, event)) = inner.signals.next(!old_mask) else {
-                inner.signals.blocked = outer_mask;
-                return;
-            };
-            inner.signals.consume(source);
-            let action = inner.signals.action(event.signo);
-            if action.ignored(event.signo) {
-                continue;
-            }
-            if action.handler == 0 {
-                break event.signo;
-            }
-            if install_handler(&mut inner, event.signo, &event.info(), action, outer_mask).is_err()
-            {
-                break 11; // invalid handler, return trampoline or user stack
+        let blocked = inner.signals.blocked;
+        let Some((source, event)) = inner.signals.next(!blocked) else {
+            match inner.signals.restore_mask {
+                Some(SavedMask::Suspend(_)) => {
+                    // On this hart no signal can arrive between the queue
+                    // check and parking. Recheck on wake: a sibling can take
+                    // a shared signal before this thread is scheduled again.
+                    drop(inner);
+                    drop(task);
+                    crate::task::sleep_until(usize::MAX);
+                    continue;
+                }
+                Some(SavedMask::Poll(old)) => {
+                    inner.signals.blocked = old;
+                    inner.signals.restore_mask = None;
+                }
+                None => {}
             }
             return;
+        };
+        inner.signals.consume(source);
+        let action = inner.signals.action(event.signo);
+        if action.ignored(event.signo) {
+            continue;
         }
+        if action.handler == 0 {
+            break event.signo;
+        }
+        let outer_mask = match inner.signals.restore_mask.take() {
+            Some(SavedMask::Poll(old) | SavedMask::Suspend(old)) => old,
+            None => blocked,
+        };
+        if install_handler(&mut inner, event.signo, &event.info(), action, outer_mask).is_err() {
+            break 11; // invalid handler, return trampoline or user stack
+        }
+        return;
     };
     super::exit_group(-(fatal as i32));
 }
