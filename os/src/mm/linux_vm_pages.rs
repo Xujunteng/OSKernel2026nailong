@@ -285,7 +285,7 @@ impl GuestVm {
         if prot & access != 0
             && self
                 .pages
-                .0
+                .entries
                 .iter()
                 .any(|p| p.addr == page && matches!(p.backing, Backing::PastEof))
         {
