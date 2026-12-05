@@ -18,6 +18,47 @@ const MAX_SIZE: usize = 4096;
 static HEAD: AtomicI64 = AtomicI64::new(-1);
 static TAIL: AtomicI64 = AtomicI64::new(0);
 
+// Bound how long FIFO tasks can delay ordinary work on this single hart.
+pub(super) struct RtWindow {
+    period: u64,
+    end: u64,
+}
+
+impl RtWindow {
+    pub(super) fn new(now: u64, hz: u64) -> Self {
+        let period = (hz / 50).max(20);
+        Self {
+            period,
+            end: now.saturating_add(period),
+        }
+    }
+
+    pub(super) fn advance(&mut self, now: u64) {
+        if now >= self.end {
+            let elapsed = now - self.end;
+            self.end = now.saturating_add(self.period - elapsed % self.period);
+        }
+    }
+
+    pub(super) fn local_turn(&self) -> u64 {
+        (self.period / 80).max(1)
+    }
+
+    /// Ordinary work gets the last 4 ms. Prefer ordinary threads sharing
+    /// the competing RT task's address space in the first 2 ms.
+    pub(super) fn phase(&self, now: u64) -> (bool, bool, u64) {
+        let ordinary_start = self.end - self.period / 5;
+        let preferred_end = self.end - self.period / 10;
+        if now < ordinary_start {
+            (false, false, ordinary_start)
+        } else if now < preferred_end {
+            (true, true, preferred_end)
+        } else {
+            (true, false, self.end)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Scheduling {
     pub(super) priority: u32,
@@ -82,17 +123,15 @@ impl Task {
 
 impl Tasks<'_> {
     pub(super) fn next_fifo_ready(&self) -> Option<usize> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter(|&(slot, t)| self.runnable(slot) && t.scheduling.priority != 0)
-            .min_by_key(|(_, t)| {
+        self.used_slots()
+            .filter(|&slot| self.slots[slot].scheduling.priority != 0 && self.runnable(slot))
+            .min_by_key(|&slot| {
+                let t = &self.slots[slot];
                 (
                     core::cmp::Reverse(t.scheduling.priority),
                     t.scheduling.order,
                 )
             })
-            .map(|(slot, _)| slot)
     }
 
     fn scheduling_slot(&self, pid: i32) -> Result<usize, isize> {

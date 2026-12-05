@@ -21,6 +21,8 @@ python3 scripts/check-la-cyclictest.py \
 
 历史原盘的 musl 调度包装曾直接返回 `ENOSYS`。联调版本从固定 musl 源码离线构建解释器，在原盘缺少标准解释器的拆分布局中提供真实调度系统调用。glibc 侧复用 B 的写时复制与 C 的文件页、Unix IPC 适配。两条路径均用原盘里的 Cyclictest、Hackbench 和原脚本。
 
+P8 的带载跟踪显示，首个 FIFO 线程先取得执行时间，普通创建线程在后台负载和频繁的定时唤醒中迟迟无法启动其余线程。LA 单核调度器缩小任务扫描范围，并在每 20 ms 周期为可运行的普通任务预留最后 4 ms。普通窗口的前 2 ms 优先在与实时任务共享地址空间的普通线程间轮转，随后恢复全局轮转。实时窗口内仍按 FIFO 优先级和顺序选择。没有可运行的普通任务时，实时任务可继续执行。用 `python3 scripts/test-a-la-sched.py --output /tmp/la-sched-probe` 复验普通任务能从持续占用 CPU 的 FIFO 子进程手中获得执行时间。
+
 在共同候选的 musl 对照中，400 个工作进程都发送了就绪通知，父进程在处理 SIGINT 前只读到了 171 个。单个本地 fd 的 `ppoll` 等待现在按该 fd 的事件决定是否唤醒。管道和 Unix 流只在可读、可写、关闭或错误状态变化时通知这类等待者。来宾期限与正式入口的 180 秒一致。运行 ID 用于检测混入另一轮冷启动的进程事件。
 
 验收失败时，先查看对应输出目录的 `result.json` 和 `la/serial.log`。两份报告引用的串口文件须保留在原处。要同时计算公开判分，可给运行器传入 `--judge` 和固定的判分器检出目录。 [公开判分器 d1bb3a3c](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339)

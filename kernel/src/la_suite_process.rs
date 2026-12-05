@@ -35,7 +35,7 @@ mod sigframe;
 mod threads;
 #[path = "la_suite_wait.rs"]
 mod wait;
-use sched::Scheduling;
+use sched::{RtWindow, Scheduling};
 pub(super) use sigframe::map_sigreturn;
 const SIGCHLD: usize = 17;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
@@ -204,10 +204,21 @@ impl Task {
 static mut SIGNAL_ACTIONS: [Actions; LIMIT] = [Actions::EMPTY; LIMIT];
 static mut PROCESS_CPU: [CpuTimes; LIMIT] = [CpuTimes::ZERO; LIMIT];
 
+#[derive(Clone, Copy)]
+struct Dispatch {
+    slot: usize,
+    preempt: bool,
+    deadline: u64,
+}
+
 struct Tasks<'a> {
     slots: &'a mut [Task; TASKS],
     actions: &'a mut [Actions; LIMIT],
     active: usize,
+    last_normal: usize,
+    rt_window: RtWindow,
+    process_end: usize,
+    thread_end: usize,
     // A process owns this total across worker exits and exec, up to its final reap.
     process_cpu: &'a mut [CpuTimes; LIMIT],
     // Start of the current CPU turn, shared by all syscalls in this turn.
@@ -222,6 +233,7 @@ impl<'a> Tasks<'a> {
         id: ProcessIdentity,
         context: Context,
         mapping: ImageMapping,
+        hz: u64,
         actions: &'a mut [Actions; LIMIT],
         process_cpu: &'a mut [CpuTimes; LIMIT],
     ) -> Self {
@@ -242,11 +254,16 @@ impl<'a> Tasks<'a> {
             ..Task::EMPTY
         };
         actions[0] = Actions::EMPTY;
+        let now = constant_clock::ticks();
         Self {
             slots,
             active: 0,
+            last_normal: 0,
+            rt_window: RtWindow::new(now, hz),
+            process_end: 1,
+            thread_end: LIMIT,
             process_cpu,
-            scheduled_at: constant_clock::ticks(),
+            scheduled_at: now,
             reschedule_after_dispatch: false,
             kernel_slice: None,
             actions,
@@ -334,6 +351,9 @@ impl<'a> Tasks<'a> {
             suite_vm::select(owner, space);
         }
         self.active = slot;
+        if self.slots[slot].scheduling.priority == 0 {
+            self.last_normal = slot;
+        }
         let child_tid = core::mem::take(&mut self.slots[slot].child_set_tid);
         if child_tid != 0 {
             // The new task now owns the active user mappings (schedule_tail).
@@ -348,28 +368,96 @@ impl<'a> Tasks<'a> {
         self.reschedule_after_dispatch = false;
     }
 
-    fn next_ready(&self) -> Option<usize> {
-        // Fatal delivery does kernel-side group exit. A higher-priority
-        // thread must not prevent its group from being terminated.
-        if let Some(slot) = (0..TASKS).find(|&slot| {
+    // Process and worker slots are separate. Avoid traversing the reserved
+    // slots between them when computing timer deadlines and runnable tasks.
+    fn used_slots(&self) -> impl Iterator<Item = usize> + use<> {
+        (0..self.process_end).chain(LIMIT..self.thread_end)
+    }
+
+    fn next_ready(&self, now: u64) -> Option<Dispatch> {
+        // A higher-priority thread must not prevent its group from being
+        // terminated. Fatal signals also bypass the class window.
+        if let Some(slot) = self.used_slots().find(|&slot| {
             self.slots[slot]
                 .has_fatal_signal(self.slots[self.slots[slot].group].shared_pending.mask)
                 && self.runnable(slot)
         }) {
-            return Some(slot);
+            return Some(Dispatch {
+                slot,
+                preempt: true,
+                deadline: u64::MAX,
+            });
         }
-        if let Some(slot) = self.next_fifo_ready() {
-            return Some(slot);
+
+        let realtime = self.next_fifo_ready();
+        let (ordinary, prefer_local, boundary) = self.rt_window.phase(now);
+        if let Some(rt) = realtime {
+            if !ordinary {
+                return Some(Dispatch {
+                    slot: rt,
+                    preempt: true,
+                    deadline: boundary,
+                });
+            }
+            if prefer_local {
+                let group = self.slots[rt].group;
+                let eligible = |slot: usize| {
+                    self.slots[slot].group == group
+                        && self.slots[slot].scheduling.priority == 0
+                        && self.runnable(slot)
+                };
+                let turn_end = self
+                    .scheduled_at
+                    .saturating_add(self.rt_window.local_turn());
+                if now < turn_end && eligible(self.active) {
+                    return Some(Dispatch {
+                        slot: self.active,
+                        preempt: false,
+                        deadline: boundary.min(turn_end),
+                    });
+                }
+                let first = self.active + 1;
+                let slot = self
+                    .used_slots()
+                    .skip_while(|&slot| slot < first)
+                    .chain(self.used_slots().take_while(|&slot| slot < first))
+                    .find(|&slot| eligible(slot));
+                if let Some(slot) = slot {
+                    return Some(Dispatch {
+                        slot,
+                        preempt: true,
+                        deadline: boundary,
+                    });
+                }
+            }
         }
-        (1..=TASKS)
-            .map(|step| (self.active + step) % TASKS)
-            .find(|&slot| self.runnable(slot))
+        // A FIFO dispatch does not advance the ordinary run order.
+        let active_is_rt = self.slots[self.active].scheduling.priority != 0;
+        let first = if active_is_rt {
+            self.last_normal
+        } else {
+            self.active + 1
+        };
+        let normal = self
+            .used_slots()
+            .skip_while(|&slot| slot < first)
+            .chain(self.used_slots().take_while(|&slot| slot < first))
+            .find(|&slot| self.slots[slot].scheduling.priority == 0 && self.runnable(slot));
+        let slot = normal.or(realtime)?;
+        Some(Dispatch {
+            slot,
+            preempt: normal.is_none() || active_is_rt,
+            deadline: if realtime.is_some() {
+                boundary
+            } else {
+                u64::MAX
+            },
+        })
     }
 
     fn next_deadline(&self) -> Option<u64> {
-        self.slots
-            .iter()
-            .filter_map(|task| match task.state {
+        self.used_slots()
+            .filter_map(|slot| match self.slots[slot].state {
                 State::Sleeping(deadline)
                 | State::ClockSleep { deadline, .. }
                 | State::SignalWait { deadline, .. }
@@ -381,8 +469,12 @@ impl<'a> Tasks<'a> {
 
     fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> bool {
         let mut woke = false;
-        for slot in 0..TASKS {
-            let shared = self.slots[self.slots[slot].group].shared_pending.mask;
+        let pipes = files.pipe_generation();
+        for slot in self.used_slots() {
+            let signal_mask = match self.slots[slot].state {
+                State::SignalWait { .. } => self.slots[self.slots[slot].group].shared_pending.mask,
+                _ => 0,
+            };
             let task = &mut self.slots[slot];
             let ready = match task.state {
                 State::Sleeping(end) => {
@@ -400,14 +492,14 @@ impl<'a> Tasks<'a> {
                 State::SignalWait { deadline, mask } => {
                     // A pending signal makes the waiter runnable. Keep the
                     // original timeout until this thread actually takes it.
-                    if deadline <= now && task.signals.waited(mask, shared).is_none() {
+                    if deadline <= now && task.signals.waited(mask, signal_mask).is_none() {
                         task.complete_syscall(-11);
                         true
                     } else {
                         false
                     }
                 }
-                State::PipeWait(seen) => seen != files.pipe_generation(),
+                State::PipeWait(seen) => seen != pipes,
                 _ => false,
             };
             if ready {
@@ -424,9 +516,10 @@ impl<'a> Tasks<'a> {
             if now >= case_limit {
                 return None;
             }
+            self.rt_window.advance(now);
             self.wake_waiters(now, files);
-            if let Some(next) = self.next_ready() {
-                return Some(next);
+            if let Some(next) = self.next_ready(now) {
+                return Some(next.slot);
             }
             timer::idle_until(self.next_deadline()?.min(case_limit));
         }
@@ -541,6 +634,11 @@ impl<'a> Tasks<'a> {
             task.context.regs[3] = sp;
         }
         self.slots[child] = task;
+        if child >= LIMIT {
+            self.thread_end = self.thread_end.max(child + 1);
+        } else {
+            self.process_end = self.process_end.max(child + 1);
+        }
         if !thread {
             trace_process(format_args!("fork parent={} child={}", parent, pid));
         }
@@ -723,7 +821,7 @@ pub(super) fn run(
         )
     };
     trace_process(format_args!("begin root={}", root.pid));
-    let mut tasks = Tasks::new(root, context, mapping, actions, process_cpu);
+    let mut tasks = Tasks::new(root, context, mapping, hz, actions, process_cpu);
     let mut root_stop = None;
     let mut root_session = tasks.slots[0].sid;
     let mut release_detached = false;
@@ -739,6 +837,7 @@ pub(super) fn run(
         if now >= case_limit {
             break;
         }
+        tasks.rt_window.advance(now);
         // Pipe endpoints can also close during exec, dup replacement or exit.
         // Observe all such transitions before running another user instruction.
         let woke = tasks.wake_waiters(now, fs.descriptors);
@@ -752,19 +851,20 @@ pub(super) fn run(
             }
             break;
         }
-        let peer = tasks.next_ready().filter(|&next| next != tasks.active);
+        let selection = tasks.next_ready(now);
+        let peer = selection.filter(|next| next.slot != tasks.active);
         let slice_end = tasks.scheduled_at.saturating_add((hz / 100).max(4));
         let preempt = woke || now >= slice_end || tasks.reschedule_after_dispatch;
         if let Some(next) = peer
-            && (tasks.slots[next]
-                .has_fatal_signal(tasks.slots[tasks.slots[next].group].shared_pending.mask)
-                || tasks.slots[next].scheduling.priority != 0
-                || (dispatched && preempt))
+            && (next.preempt || (dispatched && preempt))
         {
-            tasks.switch(next, space, fs.descriptors);
+            tasks.switch(next.slot, space, fs.descriptors);
             continue;
         }
         let mut deadline = tasks.next_deadline().unwrap_or(case_limit).min(case_limit);
+        if let Some(next) = selection {
+            deadline = deadline.min(next.deadline);
+        }
         if peer.is_some() {
             // Frequent syscalls do not grant a fresh quantum. A runnable peer
             // must receive CPU even if user code never stays in PLV3 for 10 ms.

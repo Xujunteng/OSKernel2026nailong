@@ -226,6 +226,22 @@ extern "C" fn _start() -> ! {
         45,
     );
     check(status == 9, 46);
+    check(set(0, 0, 0) == 0, 51);
+    let busy = fork();
+    if busy == 0 {
+        check(set(0, 20, 0) == 0, 52);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    // The FIFO child never yields. The ordinary parent must still resume.
+    check(busy > 0, 53);
+    get(busy as usize, 20, 54);
+    check(call(129, [busy as usize, 9, 0, 0, 0, 0]) == 0, 55);
+    check(
+        call(260, [busy as usize, (&raw mut status) as usize, 0, 0, 0, 0]) == busy && status == 9,
+        56,
+    );
     let msg = b"LA sched_attr, FIFO dispatch and reset-on-fork verified\n";
     call(64, [1, msg.as_ptr() as usize, msg.len(), 0, 0, 0]);
     exit(0)
