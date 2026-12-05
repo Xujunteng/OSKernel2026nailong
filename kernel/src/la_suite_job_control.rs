@@ -84,10 +84,12 @@ impl Tasks<'_> {
         // The leader remains the owner even after its own thread has exited.
         // Another member can dequeue a group signal until the last thread exits.
         // Apply the ignore disposition using the addressed thread's mask.
-        // Group slots precede worker slots, including the live leader if present.
-        let target = self.slots.iter().find(|t| {
-            t.group == group && t.state.is_live() && !matches!(t.state, State::Exited(_))
-        });
+        // Prefer the live leader even when a worker occupies a lower slot.
+        let target = core::iter::once(&self.slots[group])
+            .chain(self.slots.iter())
+            .find(|t| {
+                t.group == group && t.state.is_live() && !matches!(t.state, State::Exited(_))
+            });
         if target.is_some_and(|t| t.signals.accepts(signal)) {
             self.slots[group].shared_pending.queue(signal, info)?;
         }
@@ -98,10 +100,10 @@ impl Tasks<'_> {
     // in the same session. The implicit suite supervisor (PID 1) is init.
     pub(super) fn orphaned_pgroup(&self, group: usize) -> bool {
         let leader = &self.slots[group];
-        !self.slots[..LIMIT].iter().any(|member| {
+        !self.processes().any(|member| {
             member.state.is_live()
                 && member.pgid == leader.pgid
-                && self.slots[..LIMIT].iter().any(|parent| {
+                && self.processes().any(|parent| {
                     parent.state.is_live()
                         && parent.id.pid == member.id.parent_pid
                         && parent.pgid != leader.pgid
@@ -140,9 +142,10 @@ impl Tasks<'_> {
 
     pub(super) fn notify_parent(&mut self, child: usize, status: i32, job_control: bool) {
         let id = self.slots[child].id;
-        let Some(parent) = self.slots[..LIMIT]
-            .iter()
-            .position(|task| task.state.is_live() && task.id.pid == id.parent_pid)
+        let Some(parent) = self
+            .processes()
+            .find(|task| task.state.is_live() && task.id.pid == id.parent_pid)
+            .map(|task| task.group)
         else {
             return;
         };
@@ -172,7 +175,10 @@ impl Tasks<'_> {
                 for signal in [1, SIGCONT as usize] {
                     for slot in 0..LIMIT {
                         let process = &self.slots[slot];
-                        if process.pgid == pgid && process.state.is_live() {
+                        if process.is_process(slot)
+                            && process.pgid == pgid
+                            && process.state.is_live()
+                        {
                             let _ = self.send_process_signal(slot, signal, SignalInfo::KERNEL);
                         }
                     }

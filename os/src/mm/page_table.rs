@@ -100,6 +100,17 @@ impl PageTable {
         self.find_pte_create(vpn).map(|_| ())
     }
 
+    /// Reserve the intermediate tables of a nonempty, page-aligned user range.
+    /// A single Sv39 level-0 table covers 512 consecutive leaf entries.
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn prepare_user_range(&mut self, range: &core::ops::Range<usize>) -> Option<()> {
+        const LEAF_SPAN: usize = PAGE_SIZE * (PAGE_SIZE / size_of::<PageTableEntry>());
+        for index in range.start / LEAF_SPAN..range.end.div_ceil(LEAF_SPAN) {
+            self.prepare_leaf(VirtAddr::from(index * LEAF_SPAN).floor())?;
+        }
+        Some(())
+    }
+
     /// Change permissions of already populated user image or main-stack pages.
     /// A non-valid U-only entry retains its frame while PROT_NONE is in force.
     /// Unmapped guard pages have no such entry and cannot gain permissions here.
@@ -274,20 +285,26 @@ pub(crate) fn translated_byte_buffer(
     ptr: *const u8,
     len: usize,
     access: UserAccess,
-) -> Option<Vec<(*mut u8, usize)>> {
+) -> Option<impl Iterator<Item = (*mut u8, usize)>> {
     let page_table = PageTable::from_token(token);
     let mut start = ptr as usize;
     let end = user_buffer_end(start, len)?;
-    let mut chunks = Vec::new();
+    // Scalar syscall arguments usually fit in a single page.
+    let mut first = None;
+    let mut rest = Vec::new();
     while start < end {
         let va = VirtAddr::from(start);
         let address = page_table.user_byte_address(va, access)?;
         let length = (end - start).min(PAGE_SIZE - va.page_offset());
-        chunks.try_reserve(1).ok()?;
-        chunks.push((address, length));
+        if first.is_none() {
+            first = Some((address, length));
+        } else {
+            rest.try_reserve(1).ok()?;
+            rest.push((address, length));
+        }
         start += length;
     }
-    Some(chunks)
+    Some(first.into_iter().chain(rest))
 }
 
 /// Resolve one writable user byte without allocating a buffer list.

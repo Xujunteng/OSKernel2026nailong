@@ -10,7 +10,6 @@ use super::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
 use super::{StepByOne, VPNRange};
 use crate::config::{MEMORY_END, MMIO, PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT, USER_STACK_SIZE};
 use crate::sync::UPSafeCell;
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
@@ -723,7 +722,7 @@ impl MemorySet {
 /// map area structure, controls a contiguous piece of virtual memory
 pub struct MapArea {
     vpn_range: VPNRange,
-    data_frames: BTreeMap<VirtPageNum, FrameTracker>,
+    data_frames: Vec<FrameTracker>,
     map_type: MapType,
     map_perm: MapPermission,
 }
@@ -739,7 +738,7 @@ impl MapArea {
         let end_vpn: VirtPageNum = end_va.ceil();
         Self {
             vpn_range: VPNRange::new(start_vpn, end_vpn),
-            data_frames: BTreeMap::new(),
+            data_frames: Vec::new(),
             map_type,
             map_perm,
         }
@@ -747,41 +746,35 @@ impl MapArea {
     pub fn from_another(another: &Self) -> Self {
         Self {
             vpn_range: VPNRange::new(another.vpn_range.get_start(), another.vpn_range.get_end()),
-            data_frames: BTreeMap::new(),
+            data_frames: Vec::new(),
             map_type: another.map_type,
             map_perm: another.map_perm,
         }
     }
-    pub fn map_one(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) {
-        let ppn: PhysPageNum;
-        match self.map_type {
-            MapType::Identical => {
-                ppn = PhysPageNum(vpn.0);
-            }
-            MapType::Framed => {
-                let frame = frame_alloc().unwrap();
-                ppn = frame.ppn;
-                self.data_frames.insert(vpn, frame);
-            }
-        }
-        let pte_flags = PTEFlags::from_bits(self.map_perm.bits).unwrap();
-        page_table.map(vpn, ppn, pte_flags);
-    }
-    pub fn unmap_one(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) {
-        if self.map_type == MapType::Framed {
-            self.data_frames.remove(&vpn);
-        }
-        page_table.unmap(vpn);
-    }
     pub fn map(&mut self, page_table: &mut PageTable) {
+        if self.map_type == MapType::Framed {
+            let pages = self.vpn_range.get_end().0 - self.vpn_range.get_start().0;
+            self.data_frames.reserve_exact(pages);
+        }
+        let flags = PTEFlags::from_bits(self.map_perm.bits).unwrap();
         for vpn in self.vpn_range {
-            self.map_one(page_table, vpn);
+            let ppn = match self.map_type {
+                MapType::Identical => PhysPageNum(vpn.0),
+                MapType::Framed => {
+                    let frame = frame_alloc().unwrap();
+                    let ppn = frame.ppn;
+                    self.data_frames.push(frame);
+                    ppn
+                }
+            };
+            page_table.map(vpn, ppn, flags);
         }
     }
     pub fn unmap(&mut self, page_table: &mut PageTable) {
         for vpn in self.vpn_range {
-            self.unmap_one(page_table, vpn);
+            page_table.unmap(vpn);
         }
+        self.data_frames.clear();
     }
     /// data: start-aligned but maybe with shorter length
     /// assume that all frames were cleared before

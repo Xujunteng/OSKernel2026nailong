@@ -135,8 +135,8 @@ impl Tasks<'_> {
             .take()
             .unwrap_or(self.slots[owner].pgid);
         let mut live_child = false;
-        for child in &mut self.slots[..LIMIT] {
-            if child.state == State::Free || child.id.parent_pid != parent {
+        for (slot, child) in self.slots[..LIMIT].iter_mut().enumerate() {
+            if !child.is_process(slot) || child.id.parent_pid != parent {
                 continue;
             }
             match request.children {

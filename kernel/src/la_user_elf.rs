@@ -16,7 +16,7 @@ const BASIC_IMAGE_BYTES: usize = 0x8000;
 #[cfg(not(feature = "la-suite"))]
 pub const STACK_BYTES: usize = BASIC_IMAGE_BYTES;
 #[cfg(feature = "la-suite")]
-pub const STACK_BYTES: usize = 64 * 1024;
+pub const STACK_BYTES: usize = 512 * 1024;
 pub const IMAGE_BASE: usize = 0x10000;
 pub const STACK_BASE: usize = 0x20000;
 const STACK_GUARD: usize = STACK_BASE - PAGE;
@@ -143,6 +143,16 @@ impl ImageMapping {
             self.used += length;
         }
         Ok(())
+    }
+}
+
+/// Lowest page initialized by the ELF loader. In the suite, the rest of
+/// the stack is logically zero until its first access.
+pub(crate) fn initial_stack_offset(sp: usize) -> usize {
+    if cfg!(feature = "la-suite") {
+        (sp - STACK_BASE) & !(PAGE - 1)
+    } else {
+        0 // The single-program runner maps its entire stack eagerly.
     }
 }
 
@@ -323,7 +333,7 @@ impl<'a> Program<'a> {
                     .copy_from_slice(&object.bytes[load.offset..load.offset + load.filesz]);
             }
         }
-        stack.fill(0);
+        stack[initial_stack_offset(initial.sp)..stack_bytes].fill(0);
         put_strings(&initial, stack);
         let offset = initial.sp - STACK_BASE;
         for (dst, word) in stack[offset..]

@@ -19,6 +19,8 @@ pub(super) const LIMIT: usize = image_pool::PROCESSES; // Number of independent 
 mod select;
 #[path = "la_suite_socket.rs"]
 mod socket;
+// Leaders need an image-pool slot; workers only need a task context.
+// The extra contexts remain available even with a full process table.
 const TASKS: usize = LIMIT + 24;
 #[path = "la_suite_altstack.rs"]
 mod altstack;
@@ -133,6 +135,10 @@ impl Task {
         thread_cpu_ticks: 0,
     };
 
+    fn is_process(&self, slot: usize) -> bool {
+        self.group == slot && self.state != State::Free
+    }
+
     fn complete_syscall(&mut self, value: isize) {
         self.wait_pgid = None;
         self.context.pc += 4;
@@ -167,7 +173,7 @@ impl Task {
                 // stack are valid. The current slot and parent/child IDs survive.
                 suite_vm::exit(space, fs.descriptors);
                 self.mapping = user.mapping;
-                activate_image(space, self.mapping, true);
+                activate_image(space, self.mapping, Some(user.sp));
                 fs.descriptors.set_exec_identity(identity);
                 fs.descriptors.close_on_exec();
                 fs.descriptors.proc_exec(slot, path, argv.iter().copied());
@@ -233,6 +239,14 @@ impl<'a> Tasks<'a> {
         }
     }
 
+    fn processes(&self) -> impl Iterator<Item = &Task> {
+        self.slots[..LIMIT]
+            .iter()
+            .enumerate()
+            .filter(|(slot, task)| task.is_process(*slot))
+            .map(|(_, task)| task)
+    }
+
     /// Snapshot the running thread group's limits before entering the shared VFS.
     fn current_limits(&self) -> crate::linux_rlimit::Limits {
         self.slots[self.slots[self.active].group].limits
@@ -259,7 +273,13 @@ impl<'a> Tasks<'a> {
     /// so procfs observes a coherent task table.
     fn publish_tasks(&self, files: &mut crate::vfs::FileState, hz: u64) {
         for (slot, task) in self.slots[..LIMIT].iter().enumerate() {
-            let state = match task.state {
+            // A borrowed worker slot has no process of its own in this table.
+            let state = if task.group == slot {
+                task.state
+            } else {
+                State::Free
+            };
+            let state = match state {
                 State::Free => {
                     files.proc_task(slot, (0, 0), (0, 0), 0, 0, 0);
                     continue;
@@ -296,7 +316,7 @@ impl<'a> Tasks<'a> {
         let owner = self.slots[slot].group;
         if previous != owner {
             ACTIVE_GROUP.store(owner, Ordering::Relaxed);
-            activate_image(space, self.slots[owner].mapping, false);
+            activate_image(space, self.slots[owner].mapping, None);
             suite_vm::select(owner, space);
         }
         self.active = slot;
@@ -427,12 +447,14 @@ impl<'a> Tasks<'a> {
         if args[0] & CLONE_CHILD_SETTID != 0 && !UserMemory::check(child_tid, 4, true) {
             return Err(-14);
         }
-        let child = (if thread {
-            LIMIT..TASKS
+        let free = |&slot: &usize| self.slots[slot].state == State::Free;
+        let child = if thread {
+            // Prefer worker-only slots, then borrow unused slots from the
+            // opposite end of the table to fork. Workers share the leader's image.
+            (LIMIT..TASKS).chain((1..LIMIT).rev()).find(free)
         } else {
-            0..image_pool::process_limit()
-        })
-        .find(|&slot| self.slots[slot].state == State::Free)
+            (0..image_pool::process_limit()).find(free)
+        }
         .ok_or(-11isize)?;
         let pid = *next_pid;
         if pid >= crate::vfs::PROC_PID_MAX {
@@ -445,7 +467,7 @@ impl<'a> Tasks<'a> {
                 (args[0] & PARENT_SETTID != 0).then_some(args[2]),
                 (args[0] & CLONE_CHILD_SETTID != 0).then_some(child_tid),
             )?;
-            image_pool::fork(group, child, self.slots[group].mapping.used_bytes())?;
+            image_pool::fork(group, child, &self.slots[group].mapping)?;
             if let Err(error) = fs.fork_process(parent, pid) {
                 image_pool::release(child);
                 return Err(error);
@@ -512,10 +534,7 @@ impl<'a> Tasks<'a> {
     // LA assigns monotonically increasing PIDs within a suite job. A group
     // survives its original leader as long as another member still exists.
     fn has_group(&self, pgid: i32, sid: i32) -> bool {
-        (pgid == 1 && sid == 1)
-            || self.slots[..LIMIT]
-                .iter()
-                .any(|t| t.state != State::Free && t.pgid == pgid && t.sid == sid)
+        (pgid == 1 && sid == 1) || self.processes().any(|t| t.pgid == pgid && t.sid == sid)
     }
 
     fn setpgid(&mut self, pid: i32, pgid: i32) -> isize {
@@ -598,7 +617,7 @@ impl<'a> Tasks<'a> {
         let mut found = false;
         for group in 0..LIMIT {
             let leader = &self.slots[group];
-            if leader.state == State::Free {
+            if !leader.is_process(group) {
                 continue;
             }
             let selected = match selector {
@@ -774,7 +793,9 @@ pub(super) fn run(
         if event.is_timer() {
             // PC already identifies the interrupted instruction. The common
             // dispatch path wakes due sleepers without advancing that PC.
-        } else if suite_vm::resolve_fault(event.badv, event.code, space) {
+        } else if resolve_stack_fault(event.badv, event.code, space)
+            || suite_vm::resolve_fault(event.badv, event.code, space)
+        {
             continue; // Retry the instruction using the newly installed leaf.
         } else if event.code != 11 || matches!(id, 93 | 94) {
             let (stop, status) = if event.code == 11 {
@@ -1032,7 +1053,7 @@ pub(super) fn run(
                     }
                 },
                 221 => {
-                    if active >= LIMIT {
+                    if task.group != active {
                         task.complete_syscall(-95); // de-threading a nonleader is not yet supported
                         continue;
                     }
@@ -1043,8 +1064,8 @@ pub(super) fn run(
                             task.altstack = AltStack::DISABLED;
                             task.robust = 0;
                             task.clear_tid = 0;
-                            for worker in &mut tasks.slots[LIMIT..] {
-                                if worker.group == active {
+                            for (slot, worker) in tasks.slots.iter_mut().enumerate() {
+                                if slot != active && worker.group == active {
                                     worker.state = State::Free;
                                 }
                             }

@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Back resident process images with the QEMU virt high RAM bank when present.
-use super::{IMAGE_BYTES, PAGE_SIZE, PRIVATE_PAGES, PrivateBacking, ROOT_BACKING, STACK_BYTES};
-use core::ptr::{addr_of_mut, null_mut};
+use super::{
+    IMAGE_BYTES, ImageMapping, PAGE_SIZE, PRIVATE_PAGES, PrivateBacking, ROOT_BACKING, STACK_BYTES,
+    STACK_RESIDENT,
+};
+use core::ops::Range;
+use core::ptr::{addr_of_mut, slice_from_raw_parts_mut};
 
 pub(crate) const PROCESSES: usize = 416;
 const LOW_PROCESSES: usize = 8;
@@ -12,19 +16,26 @@ const MIN_POOL_BYTES: usize = (LOW_PROCESSES - 1) * IMAGE_BYTES;
 #[derive(Clone, Copy)]
 struct Extent {
     first: usize,
-    pages: usize,
+    image_pages: usize,
+    stack_pages: usize,
 }
 
 impl Extent {
-    const EMPTY: Self = Self { first: 0, pages: 0 };
+    const EMPTY: Self = Self {
+        first: 0,
+        image_pages: 0,
+        stack_pages: 0,
+    };
 
-    fn range(self) -> core::ops::Range<usize> {
-        self.first..self.first + self.pages
+    fn range(self) -> Range<usize> {
+        self.first..self.first + self.image_pages + self.stack_pages
     }
 }
 
 struct Pool {
     pages: usize,
+    // All pages below this hint are allocated. A freed extent can move it back.
+    first_free: usize,
     used: [u64; MAX_PAGES.div_ceil(64)],
     extents: [Extent; PROCESSES],
 }
@@ -32,12 +43,23 @@ struct Pool {
 impl Pool {
     const EMPTY: Self = Self {
         pages: 0,
+        first_free: 0,
         used: [0; MAX_PAGES.div_ceil(64)],
         extents: [Extent::EMPTY; PROCESSES],
     };
 
-    fn mark(&mut self, run: Extent, used: bool) {
-        for index in run.range() {
+    fn mark(&mut self, pages: Range<usize>, used: bool) {
+        if pages.is_empty() {
+            return;
+        }
+        if used {
+            if pages.contains(&self.first_free) {
+                self.first_free = pages.end;
+            }
+        } else {
+            self.first_free = self.first_free.min(pages.start);
+        }
+        for index in pages {
             let bit = 1 << (index % 64);
             let word = &mut self.used[index / 64];
             if used {
@@ -48,42 +70,49 @@ impl Pool {
         }
     }
 
-    fn reserve(&mut self, group: usize, bytes: usize) -> Result<(), isize> {
-        assert!((1..=IMAGE_BYTES).contains(&bytes));
-        let needed = bytes.div_ceil(PAGE_SIZE);
-        let old = self.extents[group];
-        if old.pages >= needed {
-            self.mark(
-                Extent {
-                    first: old.first + needed,
-                    pages: old.pages - needed,
-                },
-                false,
-            );
-            self.extents[group].pages = needed;
-            return Ok(());
-        }
-        // exec has already prepared all bytes in scratch. The old extent can
-        // help fit the new image, but it stays reserved until a full run fits.
-        let mut count = 0;
-        for index in 0..self.pages {
-            if old.range().contains(&index) || self.used[index / 64] & (1 << (index % 64)) == 0 {
-                count += 1;
-                if count == needed {
-                    let new = Extent {
-                        first: index + 1 - count,
-                        pages: count,
-                    };
-                    self.mark(old, false);
-                    self.mark(new, true);
-                    self.extents[group] = new;
-                    return Ok(());
-                }
+    fn reserve(&mut self, group: usize, mapping: &ImageMapping) -> Result<(), isize> {
+        // ImageMapping packs the ELF segments on whole pages and rounds the
+        // exec stack to pages, including when RLIMIT_STACK lowers its size.
+        let image_pages = mapping.used_bytes() / PAGE_SIZE;
+        let stack_pages = mapping.stack_bytes / PAGE_SIZE;
+        let needed = image_pages + stack_pages;
+        let old = self.extents[group].range();
+        let first = if needed <= old.len() {
+            self.mark(old.start + needed..old.end, false);
+            old.start
+        } else {
+            // exec staged both the ELF and stack in scratch. Its existing
+            // pages may help the new run fit, but remain intact on ENOMEM.
+            let mut count = 0;
+            let mut first = None;
+            // exec may reuse its own pages, including pages before the hint.
+            let begin = if old.is_empty() {
+                self.first_free
             } else {
-                count = 0;
+                self.first_free.min(old.start)
+            };
+            for index in begin..self.pages {
+                if old.contains(&index) || self.used[index / 64] & (1 << (index % 64)) == 0 {
+                    count += 1;
+                    if count == needed {
+                        first = Some(index + 1 - count);
+                        break;
+                    }
+                } else {
+                    count = 0;
+                }
             }
-        }
-        Err(-12) // ENOMEM
+            let first = first.ok_or(-12isize)?;
+            self.mark(old, false);
+            self.mark(first..first + needed, true);
+            first
+        };
+        self.extents[group] = Extent {
+            first,
+            image_pages,
+            stack_pages,
+        };
+        Ok(())
     }
 }
 
@@ -100,31 +129,22 @@ pub(super) fn process_limit() -> usize {
     }
 }
 
-#[repr(C, align(4096))]
-struct Tail {
-    stack: [u8; STACK_BYTES],
-    flags: [u8; PRIVATE_PAGES],
-}
-static mut TAILS: [Tail; PROCESSES - 1] = [const {
-    Tail {
-        stack: [0; STACK_BYTES],
-        flags: [0; PRIVATE_PAGES],
-    }
-}; PROCESSES - 1];
+static mut FLAGS: [[u8; PRIVATE_PAGES]; PROCESSES - LOW_PROCESSES] =
+    [[0; PRIVATE_PAGES]; PROCESSES - LOW_PROCESSES];
 
 #[derive(Clone, Copy)]
 pub(super) struct View {
     pub image: *mut u8,
-    pub stack: *mut [u8; STACK_BYTES],
+    pub stack: *mut [u8],
     pub flags: *mut [u8; PRIVATE_PAGES],
 }
 
 pub(super) fn view(group: usize) -> View {
-    if group == 0 || process_limit() == LOW_PROCESSES {
+    // The first slots already own their low-memory fallback, even on large guests.
+    if group < LOW_PROCESSES {
         let base = if group == 0 {
             addr_of_mut!(ROOT_BACKING)
         } else {
-            assert!(group < LOW_PROCESSES);
             // SAFETY: the group identifies a statically reserved low RAM slot.
             unsafe {
                 addr_of_mut!(LOW_IMAGES)
@@ -141,27 +161,24 @@ pub(super) fn view(group: usize) -> View {
             }
         };
     }
-    assert!(group < PROCESSES);
+    assert!(group < process_limit());
     // SAFETY: use raw component pointers while PLV3 is stopped.
     unsafe {
         let extent = (*addr_of_mut!(POOL)).extents[group];
-        let tail = addr_of_mut!(TAILS).cast::<Tail>().add(group - 1);
+        let image = START + extent.first * PAGE_SIZE;
+        let stack = image + extent.image_pages * PAGE_SIZE;
         View {
-            image: if extent.pages == 0 {
-                null_mut()
-            } else {
-                (START + extent.first * PAGE_SIZE) as *mut u8
-            },
-            stack: addr_of_mut!((*tail).stack),
-            flags: addr_of_mut!((*tail).flags),
+            image: image as *mut u8,
+            stack: slice_from_raw_parts_mut(stack as *mut u8, extent.stack_pages * PAGE_SIZE),
+            flags: addr_of_mut!(FLAGS[group - LOW_PROCESSES]),
         }
     }
 }
 
-fn ensure_image(group: usize, bytes: usize) -> Result<View, isize> {
-    if group != 0 && process_limit() == PROCESSES {
+fn ensure_image(group: usize, mapping: &ImageMapping) -> Result<View, isize> {
+    if group >= LOW_PROCESSES {
         // SAFETY: only the stopped suite touches the extents and bitmap.
-        unsafe { (&mut *addr_of_mut!(POOL)).reserve(group, bytes)? };
+        unsafe { (&mut *addr_of_mut!(POOL)).reserve(group, mapping)? };
     }
     Ok(view(group))
 }
@@ -170,23 +187,35 @@ pub(super) fn release(group: usize) {
     // SAFETY: the departing address space can no longer enter PLV3.
     let pool = unsafe { &mut *addr_of_mut!(POOL) };
     let old = core::mem::replace(&mut pool.extents[group], Extent::EMPTY);
-    pool.mark(old, false);
+    pool.mark(old.range(), false);
 }
 
 pub(super) fn reset() {
     // SAFETY: no task from a preceding case survives the runner.
     let pool = unsafe { &mut *addr_of_mut!(POOL) };
+    pool.first_free = 0;
     pool.used.fill(0);
     pool.extents.fill(Extent::EMPTY);
 }
 
-pub(super) fn fork(owner: usize, group: usize, bytes: usize) -> Result<(), isize> {
+pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result<(), isize> {
     let src = view(owner);
-    let dst = ensure_image(group, bytes)?;
+    let dst = ensure_image(group, mapping)?;
     // SAFETY: groups own disjoint extents. PLV3 remains stopped.
     unsafe {
-        src.image.copy_to_nonoverlapping(dst.image, bytes);
-        src.stack.copy_to_nonoverlapping(dst.stack, 1);
+        src.image
+            .copy_to_nonoverlapping(dst.image, mapping.used_bytes());
+        let stack_flags =
+            &(&*src.flags)[IMAGE_BYTES / PAGE_SIZE..][..mapping.stack_bytes / PAGE_SIZE];
+        for (i, &flags) in stack_flags.iter().enumerate() {
+            if flags & STACK_RESIDENT != 0 {
+                let offset = i * PAGE_SIZE;
+                src.stack
+                    .cast::<u8>()
+                    .add(offset)
+                    .copy_to_nonoverlapping(dst.stack.cast::<u8>().add(offset), PAGE_SIZE);
+            }
+        }
         src.flags.copy_to_nonoverlapping(dst.flags, 1);
     }
     Ok(())
@@ -208,10 +237,15 @@ pub(super) fn exec(
         let image = &mut *addr_of_mut!(EXEC_IMAGE);
         let stack = &mut *addr_of_mut!(EXEC_STACK);
         let start = program.exec(path, argv, envp, stack_limit, image, stack)?;
-        let len = start.mapping.used_bytes();
-        let dst = ensure_image(group, len)?;
-        image.as_ptr().copy_to_nonoverlapping(dst.image, len);
-        core::ptr::copy_nonoverlapping(stack, dst.stack, 1);
+        let dst = ensure_image(group, &start.mapping)?;
+        image
+            .as_ptr()
+            .copy_to_nonoverlapping(dst.image, start.mapping.used_bytes());
+        let first = super::la_user_elf::initial_stack_offset(start.sp);
+        stack.as_ptr().add(first).copy_to_nonoverlapping(
+            dst.stack.cast::<u8>().add(first),
+            start.mapping.stack_bytes - first,
+        );
         Ok(start)
     }
 }
@@ -255,7 +289,7 @@ pub(super) unsafe fn init(dtb: usize) {
     let Some(bytes) = usable_high_ram(&data[..len], bytes) else {
         return;
     };
-    // Retain the existing seven maximum-size child images on small guests.
+    // Keep the existing cutoff for enabling extra process slots on small guests.
     if bytes < MIN_POOL_BYTES {
         return;
     }

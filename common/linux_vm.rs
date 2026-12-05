@@ -95,6 +95,8 @@ pub struct FileMapping {
 pub struct VmLayout {
     base: usize,
     program_break: usize,
+    // Every mmap page before this cursor is occupied. It equals limit when full.
+    first_free: usize,
     limit: usize,
     #[cfg(not(target_arch = "riscv64"))]
     pages: [u8; PAGES],
@@ -108,6 +110,7 @@ impl VmLayout {
         Self {
             base,
             program_break: base,
+            first_free: HEAP_PAGES,
             limit: PAGES,
             #[cfg(not(target_arch = "riscv64"))]
             pages: [0; PAGES],
@@ -141,6 +144,7 @@ impl VmLayout {
         child.ensure_metadata(self.pages.len())?;
         child.pages.copy_from_slice(&self.pages);
         child.program_break = self.program_break;
+        child.first_free = self.first_free;
         Ok(child)
     }
 
@@ -260,7 +264,7 @@ impl VmLayout {
         } else {
             let mut run = 0;
             let mut start = None;
-            for i in HEAP_PAGES..self.limit {
+            for i in self.first_free..self.limit {
                 run = if self.pages.get(i).copied().unwrap_or(0) == 0 {
                     run + 1
                 } else {
@@ -294,6 +298,17 @@ impl VmLayout {
                     0
                 },
         );
+        let end = start + count;
+        if (start..end).contains(&self.first_free) {
+            // Fixed or hinted mappings may already occupy the pages after end.
+            let tracked_end = self.pages.len().min(self.limit);
+            let following = &self.pages[end..tracked_end];
+            self.first_free = end
+                + following
+                    .iter()
+                    .position(|&page| page == 0)
+                    .unwrap_or(following.len());
+        }
         address as isize
     }
 
@@ -361,6 +376,10 @@ impl VmLayout {
         let end = (start + count).min(self.pages.len());
         if start < end {
             self.pages[start..end].fill(0);
+            let first_mmap_page = start.max(HEAP_PAGES);
+            if first_mmap_page < end {
+                self.first_free = self.first_free.min(first_mmap_page);
+            }
         }
         0
     }
@@ -481,6 +500,37 @@ mod tests {
             ),
             EOVERFLOW
         );
+    }
+
+    #[test]
+    fn first_fit_reuses_the_earliest_hole_after_hinted_and_fixed_mappings() {
+        let mut vm = VmLayout::new(BASE);
+        let first = BASE + HEAP_PAGES * PAGE;
+        let private = MAP_PRIVATE;
+        let fixed = MAP_PRIVATE | MAP_FIXED;
+        let map = |vm: &mut VmLayout, addr, pages, flags| {
+            vm.mmap(args(addr, pages * PAGE, flags), |_, _, _| Ok(()))
+        };
+        assert_eq!(
+            map(&mut vm, first + 2 * PAGE, 2, private),
+            (first + 2 * PAGE) as isize
+        );
+        assert_eq!(map(&mut vm, 0, 1, private), first as isize);
+        // Replacing a live page above the hole must not move the free cursor.
+        assert_eq!(
+            map(&mut vm, first + 2 * PAGE, 1, fixed),
+            (first + 2 * PAGE) as isize
+        );
+        assert_eq!(
+            vm.mmap(args(0, PAGE, private), |_, _, _| Err(ENOMEM)),
+            ENOMEM
+        );
+        assert_eq!(map(&mut vm, 0, 2, private), (first + 4 * PAGE) as isize);
+        assert_eq!(map(&mut vm, 0, 1, private), (first + PAGE) as isize);
+        assert_eq!(map(&mut vm, 0, 1, private), (first + 6 * PAGE) as isize);
+        // An unmap can straddle the end of brk and the start of mmap.
+        assert_eq!(vm.munmap(first - PAGE, 2 * PAGE, |_| {}), 0);
+        assert_eq!(map(&mut vm, 0, 1, private), first as isize);
     }
 
     #[test]
