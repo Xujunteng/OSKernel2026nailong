@@ -1139,14 +1139,7 @@ impl FileState {
         if parent >= FIRST_INODE || parent == rtc::DEV {
             return Err(ENOENT);
         }
-        // A single EXT4 block is cheaper to scan than to index.
-        if directory.size > 4096 {
-            let indexed = self.directory_index.borrow_mut().lookup(fs, parent, name)?;
-            if let Some(inode) = indexed {
-                return fs.metadata(inode.ok_or(ENOENT)?).map_err(errno);
-            }
-        }
-        fs.child(parent, name).map_err(errno)
+        self.directory_index.borrow_mut().child(fs, directory, name)
     }
 
     fn check_unmounted(&self, inode: u32) -> Result<()> {
