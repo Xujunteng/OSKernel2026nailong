@@ -321,7 +321,7 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, fresh: bo
         }
     }
     for offset in (0..mapping.stack_bytes).step_by(PAGE_SIZE) {
-        // SAFETY: STACK is static, page aligned and disjoint from the image.
+        // SAFETY: the stopped group owns the page-aligned stack backing.
         unsafe {
             let page = NonNull::new(backing.stack.cast::<u8>().add(offset)).unwrap();
             let access = flags[(IMAGE_BYTES + offset) / PAGE_SIZE];

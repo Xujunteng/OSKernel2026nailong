@@ -441,7 +441,7 @@ impl<'a> Tasks<'a> {
                 (args[0] & PARENT_SETTID != 0).then_some(args[2]),
                 (args[0] & CLONE_CHILD_SETTID != 0).then_some(child_tid),
             )?;
-            image_pool::fork(group, child, self.slots[group].mapping.used_bytes())?;
+            image_pool::fork(group, child, &self.slots[group].mapping)?;
             if let Err(error) = fs.fork_process(parent, pid) {
                 image_pool::release(child);
                 return Err(error);
