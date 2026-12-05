@@ -362,9 +362,12 @@ impl Tasks<'_> {
         if shared {
             self.clear_worker(slot);
         }
-        if whole_group {
-            for worker in LIMIT..TASKS {
-                if self.slots[worker].group == group && self.slots[worker].state.is_live() {
+        if whole_group && shared {
+            for worker in 0..TASKS {
+                if worker != group
+                    && self.slots[worker].group == group
+                    && self.slots[worker].state.is_live()
+                {
                     self.clear_worker(worker);
                     self.slots[worker].state = State::Free;
                 }
