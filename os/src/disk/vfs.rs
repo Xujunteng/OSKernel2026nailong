@@ -1102,14 +1102,14 @@ impl FileState {
         parent: u32,
         name: &[u8],
     ) -> Result<Metadata> {
-        let directory = self.metadata(fs, parent)?;
-        if !directory.is_directory() {
-            return Err(ENOTDIR);
-        }
         if name == b"." || (name == b".." && parent == ext4::ROOT) {
-            return Ok(directory);
+            let directory = self.metadata(fs, parent)?;
+            return directory.is_directory().then_some(directory).ok_or(ENOTDIR);
         }
         if parent == ext4::ROOT && name == b"proc" {
+            if !self.metadata(fs, parent)?.is_directory() {
+                return Err(ENOTDIR);
+            }
             return self.metadata(fs, procfs::ROOT);
         }
         if let Some((inode, _, _)) = self
@@ -1124,22 +1124,37 @@ impl FileState {
             return self.metadata(fs, ext4::ROOT);
         }
         if procfs::is_proc(parent) {
+            if !self.metadata(fs, parent)?.is_directory() {
+                return Err(ENOTDIR);
+            }
             return self.metadata(
                 fs,
                 self.proc
                     .lookup(parent, name, self.vm_memory.is_some(), self.active)?,
             );
         }
-        if name == b".." && parent >= FIRST_INODE {
-            return self.metadata(fs, self.ram.parent(parent)?);
+        if parent >= FIRST_INODE
+            || parent == rtc::DEV
+            || rtc::device_number(parent).is_some()
+            || self.runtime_file(parent).is_some()
+        {
+            if !self.metadata(fs, parent)?.is_directory() {
+                return Err(ENOTDIR);
+            }
+            if name == b".." && parent >= FIRST_INODE {
+                return self.metadata(fs, self.ram.parent(parent)?);
+            }
+            if let Some(inode) = self.ram.child(parent, name) {
+                return self.metadata(fs, inode);
+            }
+            return Err(ENOENT);
         }
+        // These entries were created under a checked directory. Consult the
+        // live overlay before reusing any checked lower entry for this name.
         if let Some(inode) = self.ram.child(parent, name) {
             return self.metadata(fs, inode);
         }
-        if parent >= FIRST_INODE || parent == rtc::DEV {
-            return Err(ENOENT);
-        }
-        self.directory_index.borrow_mut().child(fs, directory, name)
+        self.directory_index.borrow_mut().child(fs, parent, name)
     }
 
     fn check_unmounted(&self, inode: u32) -> Result<()> {

@@ -804,6 +804,116 @@ fn directory_index_checks_all_blocks_before_serving_a_lookup() {
 }
 
 #[test]
+fn path_cache_checks_full_keys_and_tracks_workspace_and_volume_changes() {
+    use std::cell::Cell;
+    use vfs::User;
+
+    struct Counted<'a> {
+        image: Image,
+        reads: &'a Cell<usize>,
+    }
+    impl ReadAt for Counted<'_> {
+        fn size_bytes(&self) -> u64 {
+            self.image.size_bytes()
+        }
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+            self.reads.set(self.reads.get() + 1);
+            self.image.read_at(offset, out)
+        }
+    }
+
+    let mut image = sample().0;
+    let table = 8192;
+    for (inode, size, block, blocks) in [(4, 4096, 7, 1), (5, 8192, 8, 2)] {
+        let start = table + (inode - 1) * 256;
+        image.copy_within(table + 256..table + 512, start);
+        put32(&mut image, start + 4, size);
+        put16(&mut image, start + 0x38, blocks);
+        put32(&mut image, start + 0x3c, block);
+    }
+    image.copy_within(table + 512..table + 768, table + 5 * 256);
+    put32(&mut image, table + 5 * 256 + 4, 17);
+    directory(&mut image, 3, &[(4, 2, b"small"), (5, 2, b"large")]);
+    let long = [b'x'; 255];
+    // The two names have identical full FNV-1a hashes.
+    let same_hash = [(3, 1, b"k85l-331bt".as_slice()), (6, 1, b"k112f-1g6opkn")];
+    directory(
+        &mut image,
+        7,
+        &[(3, 1, b"file"), same_hash[0], same_hash[1]],
+    );
+    directory(
+        &mut image,
+        8,
+        &[(6, 1, b"file"), same_hash[0], same_hash[1]],
+    );
+    directory(&mut image, 9, &[(3, 1, &long)]);
+
+    let reads = Cell::new(0);
+    let mut disk = Counted {
+        image: Image(image.clone()),
+        reads: &reads,
+    };
+    let mut fs = Ext4::open(&mut disk).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.start_case(&mut fs, ext4::ROOT, None).unwrap();
+    let cwd = -100isize as usize;
+    let mut lookup = |name: &[u8]| {
+        HostUser::store(0, name).unwrap();
+        HostUser::store(name.len(), b"\0").unwrap();
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 48, [cwd, 0, 4, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 79, [cwd, 0, 320, 0, 0, 0]),
+            0
+        );
+        let fd = files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]);
+        assert_eq!(fd, 3);
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+            0
+        );
+        USER.with_borrow(|user| u64::from_le_bytes(user[328..336].try_into().unwrap()))
+    };
+    for (dir, inode) in [(b"/small/".as_slice(), 3), (b"/large/", 6)] {
+        let path = |name: &[u8]| [dir, name].concat();
+        assert_eq!(lookup(&path(b"file")), inode);
+        assert_eq!(lookup(&path(same_hash[0].2)), 3);
+        assert_eq!(lookup(&path(same_hash[1].2)), 6);
+        let warm_reads = reads.get();
+        for _ in 0..8 {
+            assert_eq!(lookup(&path(same_hash[0].2)), 3);
+            assert_eq!(lookup(&path(same_hash[1].2)), 6);
+        }
+        assert_eq!(reads.get(), warm_reads);
+    }
+    assert_eq!(lookup(&[b"/large/", long.as_slice()].concat()), 3);
+
+    HostUser::store(0, b"/small/work\0").unwrap();
+    HostUser::store(40, b"/large/moved\0").unwrap();
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 0, 0, 0, 0, 0]), -2);
+    assert_eq!(call(34, [cwd, 0, 0o700, 0, 0, 0]), 0);
+    assert_eq!(call(276, [cwd, 0, cwd, 40, 0, 0]), 0);
+    assert_eq!(call(56, [cwd, 0, 0, 0, 0, 0]), -2);
+    assert_eq!(call(35, [cwd, 40, 0x200, 0, 0, 0]), 0);
+    assert_eq!(call(56, [cwd, 40, 0, 0, 0, 0]), -2);
+
+    directory(&mut image, 7, &[(6, 1, b"file")]);
+    let mut replacement = Image(image);
+    let mut fs = Ext4::open(&mut replacement).unwrap();
+    files.start_case(&mut fs, ext4::ROOT, None).unwrap();
+    HostUser::store(0, b"/small/file\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 79, [cwd, 0, 320, 0, 0, 0]),
+        0
+    );
+    USER.with_borrow(|user| assert_eq!(&user[328..336], &6u64.to_le_bytes()));
+}
+
+#[test]
 fn utimensat_requires_realtime_and_preserves_omitted_fields() {
     use vfs::User;
     let mut image = sample();
