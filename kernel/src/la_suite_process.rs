@@ -348,7 +348,13 @@ impl<'a> Tasks<'a> {
             let shared = self.slots[self.slots[slot].group].shared_pending.mask;
             let task = &mut self.slots[slot];
             let ready = match task.state {
-                State::Sleeping(end) | State::ClockSleep { deadline: end, .. } => end <= now,
+                State::Sleeping(end) => {
+                    end <= now
+                        || task
+                            .select_wait
+                            .is_some_and(|w| w.local_change(pipe_generation))
+                }
+                State::ClockSleep { deadline: end, .. } => end <= now,
                 State::Futex { deadline, .. } if deadline <= now => {
                     task.context.regs[4] = -110isize as usize;
                     true

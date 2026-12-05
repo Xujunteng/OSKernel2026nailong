@@ -7,6 +7,7 @@ use crate::vfs::{FileState, select::Select};
 #[derive(Clone, Copy)]
 pub(super) struct Wait {
     interest: Interest,
+    local_generation: Option<u64>,
     timeout: usize,
     deadline: u64,
     hz: u64,
@@ -27,12 +28,11 @@ impl Interest {
         }
     }
 
-    fn ready(&self, files: &FileState, expired: bool) -> Result<Option<usize>, isize> {
+    fn ready(&self, files: &FileState, expired: bool) -> Result<(Option<usize>, bool), isize> {
         match self {
             Self::Select(request) => request.ready::<UserMemory>(files, expired),
             Self::Poll { fds, nfds } => files.poll_ready::<UserMemory>(*fds, *nfds, expired),
         }
-        .map(|(count, _)| count)
     }
 }
 impl Wait {
@@ -76,12 +76,17 @@ impl Wait {
         }
         Ok(Self {
             interest,
+            local_generation: None,
             timeout,
             deadline,
             hz,
             old_mask,
         })
     }
+    pub(super) fn local_change(&self, generation: u64) -> bool {
+        self.local_generation.is_some_and(|seen| seen != generation)
+    }
+
     /// Linux updates a writable raw timespec with time remaining. libc may
     /// supply its own copy. A read-only timeout does not invalidate the wait.
     fn write_remaining(&self) {
@@ -107,7 +112,7 @@ impl Task {
         hz: u64,
         shared: u64,
     ) -> bool {
-        let wait = match self
+        let mut wait = match self
             .select_wait
             .take()
             .map(Ok)
@@ -123,14 +128,18 @@ impl Task {
             .interest
             .ready(files, constant_clock::ticks() >= wait.deadline)
         {
-            Ok(None) => {
+            Ok((None, network)) => {
+                // Local pipe and Unix stream transitions share the VFS generation.
+                // External network readiness still needs periodic device polling.
+                wait.local_generation =
+                    (wait.interest.has_fds() && !network).then(|| files.pipe_generation());
                 self.select_wait = Some(wait);
                 if self.signals.caught_ready(shared).is_some()
                     || self.signals.fatal(shared).is_some()
                 {
                     return true;
                 }
-                let next = if wait.interest.has_fds() {
+                let next = if network {
                     let refresh = constant_clock::ticks().saturating_add((hz / 1000).max(1));
                     wait.deadline.min(refresh)
                 } else {
@@ -139,7 +148,7 @@ impl Task {
                 self.state = State::Sleeping(next);
                 return false;
             }
-            Ok(Some(count)) => count as isize,
+            Ok((Some(count), _)) => count as isize,
             Err(errno) => errno,
         };
         wait.write_remaining();
