@@ -3,6 +3,7 @@
 use super::Metadata;
 use super::{EINVAL, ENOENT, Result};
 use core::cell::UnsafeCell;
+use core::ops::Range;
 
 pub(super) const BLOCK: usize = 4096;
 const PAGE_COUNT: usize = 2048;
@@ -112,6 +113,34 @@ impl Node {
                 data[within..within + count].fill(0)
             });
         }
+    }
+
+    fn reserve_pages(
+        &mut self,
+        pages: Range<usize>,
+        allocated: &mut [bool; PAGE_COUNT],
+        pool: &FilePages,
+    ) -> Result<()> {
+        let missing = self.pages[pages.clone()]
+            .iter()
+            .filter(|&&page| page == 0)
+            .count();
+        if missing == 0 {
+            return Ok(());
+        }
+        // Check the entire request first. A failed reservation leaves file
+        // size, contents and existing page pins unchanged.
+        if allocated.iter().filter(|&&used| !used).count() < missing {
+            return Err(ENOSPC);
+        }
+        let mut free = allocated.iter_mut().enumerate().filter(|(_, used)| !**used);
+        for entry in self.pages[pages].iter_mut().filter(|page| **page == 0) {
+            let (slot, used) = free.next().expect("free pages counted above");
+            pool.edit(slot, |data| data.fill(0));
+            *used = true;
+            *entry = slot as u16 + 1;
+        }
+        Ok(())
     }
 }
 
@@ -442,33 +471,56 @@ impl Ram {
         let offset = offset as usize;
         let end = end as usize;
         let node = &mut self.nodes[Self::index(inode)?];
-        let needed = node.pages[offset / BLOCK..=(end - 1) / BLOCK]
-            .iter()
-            .filter(|&&page| page == 0)
-            .count();
-        if self.allocated.iter().filter(|&&used| !used).count() < needed {
-            return Err(ENOSPC);
-        }
+        node.reserve_pages(
+            offset / BLOCK..end.div_ceil(BLOCK),
+            &mut self.allocated,
+            self.pool,
+        )?;
         node.zero_growth_gap(self.pool, offset);
         let mut done = 0;
         while done < input.len() {
             let position = offset + done;
             let within = position % BLOCK;
             let count = (BLOCK - within).min(input.len() - done);
-            let page = &mut node.pages[position / BLOCK];
-            if *page == 0 {
-                let index = self.allocated.iter().position(|&used| !used).unwrap();
-                self.allocated[index] = true;
-                self.pool.edit(index, |data| data.fill(0));
-                *page = index as u16 + 1;
-            }
-            self.pool.edit(usize::from(*page - 1), |data| {
+            let page = node.pages[position / BLOCK];
+            self.pool.edit(usize::from(page - 1), |data| {
                 data[within..within + count].copy_from_slice(&input[done..done + count])
             });
             done += count;
         }
         node.size = node.size.max(end);
         Ok(input.len())
+    }
+
+    pub(super) fn fallocate(
+        &mut self,
+        inode: u32,
+        range: Range<u64>,
+        keep_size: bool,
+        now: Option<(i64, u32)>,
+    ) -> Result<()> {
+        if range.end > (MAX_FILE_PAGES * BLOCK) as u64 {
+            return Err(EFBIG);
+        }
+        self.get(inode)?;
+        let node = &mut self.nodes[Self::index(inode)?];
+        let end = range.end as usize;
+        node.reserve_pages(
+            range.start as usize / BLOCK..end.div_ceil(BLOCK),
+            &mut self.allocated,
+            self.pool,
+        )?;
+        if !keep_size && end > node.size {
+            node.zero_growth_gap(self.pool, end);
+            node.size = end;
+            if let Some(now) = now {
+                node.times[1] = now;
+            }
+        }
+        if let Some(now) = now {
+            node.times[2] = now;
+        }
+        Ok(())
     }
 
     pub(super) fn truncate(&mut self, inode: u32, size: u64) -> Result<()> {

@@ -37,3 +37,16 @@
 | lat_mmap，512 KiB 行的 µs | 501 → 560 | 1493 → 1222 |
 
 对应证据位于 `{before-pager,after-pager}-{rv,la}/`、`pager-regression/` 和 `{before-lmbench,after-lmbench}-{rv,la}/`。
+
+## RAM 文件预分配
+
+`fallocate` 支持默认模式和 `FALLOC_FL_KEEP_SIZE`。调用先检查整个区间的容量，再分配和清零缺少的页。普通写入重用同一分配逻辑。区间不足时保留原内容、长度和页计数，文件偏移不变。用户态回归在 RV 和 LA 验证了 `st_blocks`、保留长度、已有数据、零填充、用尽页池时的失败回滚，以及页池满后仍可写入此前预分配范围。接口对照 Linux，未引入第三方代码。[Linux fallocate](https://man7.org/linux/man-pages/man2/fallocate.2.html)
+
+| 原盘 musl LTP | RV，前 → 后 | LA，前 → 后 |
+| --- | --- | --- |
+| fallocate01 | ENOSYS / TCONF → 4 条 TPASS，退出 0 | ENOSYS / TCONF → 4 条 TPASS，退出 0 |
+| fallocate02 | ENOSYS / TCONF → 8 条 TPASS，退出 0 | ENOSYS / TCONF → 8 条 TPASS，退出 0 |
+
+四次修复后的原盘用例均由实际 ELF 执行，两次 QEMU 均退出 0。证据位于 `{before-fallocate,after-fallocate}-{rv,la}/` 及 `guest-preallocation-{rv,la}/`。
+
+原盘 `lat_ctx -P 1 -s 32 2 4 8 16 24 32 64 96` 在本轮私有 EXT4 映射候选上，RV 输出 2、4、8 进程行并退出 0，但后续子进程在 `cleanup_overhead` 的 `0x1bedc` 读取管道描述数组时发生页异常。原 ELF 反汇编确认该地址在 `close` 前解引用数组。LA 输出 4、8、16、24 进程行，达到 120 秒来宾期限。暂未证明这些缺项由文件后备数据导致。日志位于 `after-ctx-{rv,la}/`。

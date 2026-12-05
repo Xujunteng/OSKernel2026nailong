@@ -33,6 +33,66 @@ fn expect(actual: isize, wanted: isize, step: usize) {
     }
 }
 
+fn preallocation(cwd: usize) {
+    const PAGE: usize = 4096;
+    const CAP: usize = 4 * 1024 * 1024;
+    let name = c"allocate".as_ptr() as usize;
+    let fd = syscall(56, [cwd, name, 0o302, 0o600, 0]);
+    if fd < 0 {
+        finish(101);
+    }
+    let fd = fd as usize;
+    expect(syscall(64, [fd, b"x".as_ptr() as usize, 1, 0, 0]), 1, 102);
+    expect(syscall(47, [fd, 1, PAGE, 1, 0]), 0, 103);
+    let mut stat = [0u64; 16];
+    let ptr = stat.as_mut_ptr() as usize;
+    expect(syscall(80, [fd, ptr, 0, 0, 0]), 0, 104);
+    if stat[6] != 1 || stat[8] != 16 {
+        finish(105);
+    }
+    expect(syscall(47, [fd, 0, 0, PAGE + 1, 0]), 0, 106);
+    expect(syscall(62, [fd, 0, 1, 0, 0]), 1, 107);
+    let mut bytes = [1u8; 2];
+    expect(
+        syscall(67, [fd, bytes.as_mut_ptr() as usize, 2, 0, 0]),
+        2,
+        108,
+    );
+    if bytes != [b'x', 0] {
+        finish(109);
+    }
+
+    let first = c"reserve-a".as_ptr() as usize;
+    let second = c"reserve-b".as_ptr() as usize;
+    let a = syscall(56, [cwd, first, 0o302, 0o600, 0]);
+    let b = syscall(56, [cwd, second, 0o302, 0o600, 0]);
+    if a < 0 || b < 0 {
+        finish(110);
+    }
+    let (a, b) = (a as usize, b as usize);
+    expect(syscall(47, [a, 1, 0, CAP, 0]), 0, 111);
+    expect(syscall(47, [b, 0, 0, CAP, 0]), -28, 112);
+    expect(syscall(80, [b, ptr, 0, 0, 0]), 0, 113);
+    if stat[6] != 0 || stat[8] != 0 {
+        finish(114);
+    }
+    expect(syscall(47, [b, 1, 0, CAP - 2 * PAGE, 0]), 0, 115);
+    expect(
+        syscall(68, [fd, b"y".as_ptr() as usize, 1, PAGE, 0]),
+        1,
+        116,
+    );
+    expect(
+        syscall(68, [fd, b"z".as_ptr() as usize, 1, 2 * PAGE, 0]),
+        -28,
+        117,
+    );
+    for (handle, path) in [(fd, name), (a, first), (b, second)] {
+        expect(syscall(57, [handle, 0, 0, 0, 0]), 0, 118);
+        expect(syscall(35, [cwd, path, 0, 0, 0]), 0, 119);
+    }
+}
+
 fn permissions(cwd: usize) {
     let dir = c"meta-dir".as_ptr() as usize;
     let name = c"file".as_ptr() as usize;
@@ -165,7 +225,11 @@ fn kernel_sysctls(cwd: usize) {
     let mut text = [0; 64];
     let ptr = text.as_mut_ptr() as usize;
     let path_len = b"/proc/sys/kernel\0".len();
-    expect(syscall(17, [ptr, text.len(), 0, 0, 0]), path_len as isize, 78);
+    expect(
+        syscall(17, [ptr, text.len(), 0, 0, 0]),
+        path_len as isize,
+        78,
+    );
     if &text[..path_len] != b"/proc/sys/kernel\0" {
         finish(79);
     }
@@ -343,6 +407,9 @@ extern "C" fn _start() -> ! {
     }
     expect(syscall(62, [fd, 0, 1, 0, 0]), 27, 10);
     expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 11);
+    // The preallocation probe uses the full page pool, so all earlier file
+    // descriptions must be closed and their temporary entries removed.
+    preallocation(cwd);
     permissions(cwd);
     creation_mode(cwd);
     exchange(cwd);

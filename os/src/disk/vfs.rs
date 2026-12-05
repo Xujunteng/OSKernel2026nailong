@@ -562,7 +562,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43 | 44 | 46 | 48 | 49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 199 | 276 | 291 | 452)
+        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43 | 44 | 46..=49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 199 | 276 | 291 | 452)
     }
 
     #[cfg(test)]
@@ -686,6 +686,7 @@ impl FileState {
                 _ => Err(EBADF),
             },
             46 => self.truncate::<U, R>(fs, a, b as i64),
+            47 => self.fallocate::<U, R>(fs, a, b as u32, c as i64, d as i64),
             48 => self.access_at::<U, R>(fs, a, b, c as u32),
             49 => self.chdir::<U, R>(fs, a),
             52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
@@ -1487,6 +1488,52 @@ impl FileState {
         } else {
             self.ram.truncate(inode, size)
         }
+    }
+
+    fn fallocate<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        mode: u32,
+        offset: i64,
+        size: i64,
+    ) -> Result<usize> {
+        const KEEP_SIZE: u32 = 1;
+        let (_, file) = self.open_file(fd)?;
+        if offset < 0 || size <= 0 {
+            return Err(EINVAL);
+        }
+        if mode & !KEEP_SIZE != 0 {
+            return Err(-95); // EOPNOTSUPP
+        }
+        if file.flags & 3 == 0 {
+            return Err(EBADF);
+        }
+        let Object::Node(inode) = file.object else {
+            return Err(if matches!(file.object, Object::PipeWrite(_)) {
+                -29
+            } else {
+                ENODEV
+            });
+        };
+        let meta = self.metadata(fs, inode)?;
+        if !meta.is_file() {
+            return Err(if meta.is_directory() { EISDIR } else { ENODEV });
+        }
+        if fat::contains(inode) {
+            return Err(-95); // FAT has no preallocation support.
+        }
+        if inode < FIRST_INODE {
+            return Err(EROFS);
+        }
+        let end = offset.checked_add(size).ok_or(-27isize)?;
+        self.ram.fallocate(
+            inode,
+            offset as u64..end as u64,
+            mode == KEEP_SIZE,
+            U::realtime(),
+        )?;
+        Ok(0)
     }
 
     fn open<U: User, R: ReadAt>(
