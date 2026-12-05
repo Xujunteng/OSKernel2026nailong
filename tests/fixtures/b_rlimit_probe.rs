@@ -13,10 +13,7 @@ const CORE: usize = 4;
 const CORE_PARENT: [usize; 2] = [4096, 8192];
 const CORE_WORKER: [usize; 2] = [2048, CORE_PARENT[1]];
 const INITIAL: [usize; 2] = [256, 256];
-#[cfg(target_arch = "riscv64")]
 const INITIAL_STACK: [usize; 2] = [512 * 1024; 2];
-#[cfg(target_arch = "loongarch64")]
-const INITIAL_STACK: [usize; 2] = [64 * 1024; 2];
 const EXEC_STACK: [usize; 2] = [24 * 1024, INITIAL_STACK[1]];
 static PHASE: AtomicUsize = AtomicUsize::new(0);
 static TID: AtomicI32 = AtomicI32::new(-1);
@@ -190,14 +187,33 @@ fn abi_checks() {
 #[cfg(target_arch = "loongarch64")]
 #[inline(never)]
 fn deep_stack_frame() {
-    let mut frame = core::mem::MaybeUninit::<[u8; 40 * 1024]>::uninit();
+    const PAGES: usize = 80;
+    let mut frame = core::mem::MaybeUninit::<[u8; PAGES * 4096]>::uninit();
     let data = frame.as_mut_ptr().cast::<u8>();
-    // SAFETY: each offset is inside this frame. Volatile access actually
-    // exercises the user mappings, and every byte is initialized before reading.
-    for page in 0..10 {
+    // Touch 320 KiB of the main stack and keep it live across fork.
+    for page in 0..PAGES {
         unsafe { data.add(page * 4096).write_volatile(page as u8) };
     }
-    for page in 0..10 {
+    let child = sys(220, [17, 0, 0, 0, 0, 0]);
+    check(child >= 0, 154);
+    if child == 0 {
+        for page in 0..PAGES {
+            let byte = unsafe { data.add(page * 4096) };
+            check(unsafe { byte.read_volatile() } == page as u8, 155);
+            unsafe { byte.write_volatile(!(page as u8)) };
+        }
+        finish(0);
+    }
+    let mut status = -1i32;
+    check(
+        sys(
+            260,
+            [child as usize, (&raw mut status) as usize, 0, 0, 0, 0],
+        ) == child
+            && status == 0,
+        156,
+    );
+    for page in 0..PAGES {
         check(
             unsafe { data.add(page * 4096).read_volatile() } == page as u8,
             116,
@@ -209,14 +225,37 @@ fn stack_bounds(bytes: usize) {
     let sp: usize;
     // Our tiny argv, empty envp and probe prologue fit in the topmost page.
     #[cfg(target_arch = "riscv64")]
-    unsafe { asm!("mv {}, sp", out(reg) sp, options(nomem, nostack)) };
+    unsafe {
+        asm!("mv {}, sp", out(reg) sp, options(nomem, nostack))
+    };
     #[cfg(target_arch = "loongarch64")]
-    unsafe { asm!("move {}, $sp", out(reg) sp, options(nomem, nostack)) };
+    unsafe {
+        asm!("move {}, $sp", out(reg) sp, options(nomem, nostack))
+    };
     let top = sp.next_multiple_of(4096);
     let bottom = top - bytes;
     check(sys(163, [STACK, bottom, 0, 0, 0, 0]) == 0, 117);
     check(sys(163, [STACK, bottom - 16, 0, 0, 0, 0]) == -14, 118);
     check(sys(163, [STACK, top, 0, 0, 0, 0]) == -14, 119);
+    #[cfg(target_arch = "loongarch64")]
+    {
+        // Confirm the guard also faults on a store executed directly in user mode.
+        let child = sys(220, [17, 0, 0, 0, 0, 0]);
+        check(child >= 0, 157);
+        if child == 0 {
+            unsafe { asm!("st.b $zero, {}, 0", in(reg) (bottom - 1), options(nostack)) };
+            finish(1);
+        }
+        let mut status = 0i32;
+        check(
+            sys(
+                260,
+                [child as usize, (&raw mut status) as usize, 0, 0, 0, 0],
+            ) == child
+                && status & 0x7f == 11,
+            158,
+        );
+    }
 }
 
 fn stack_checks() {
