@@ -6,16 +6,20 @@
 use core::arch::asm;
 
 fn syscall(id: usize, [a, b, c, d, e]: [usize; 5]) -> isize {
+    syscall6(id, [a, b, c, d, e, 0])
+}
+
+fn syscall6(id: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
     let result;
-    // SAFETY: the probe uses the Linux userspace syscall ABI. The five
-    // arguments, including any user pointers, are validated by the guest.
+    // SAFETY: the probe uses the Linux userspace syscall ABI. Arguments,
+    // including any user pointers, are validated by the guest.
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!("ecall", in("a7") id, inlateout("a0") a => result,
-             in("a1") b, in("a2") c, in("a3") d, in("a4") e, options(nostack));
+             in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f, options(nostack));
         #[cfg(target_arch = "loongarch64")]
         asm!("syscall 0", in("$a7") id, inlateout("$a0") a => result,
-             in("$a1") b, in("$a2") c, in("$a3") d, in("$a4") e, options(nostack));
+             in("$a1") b, in("$a2") c, in("$a3") d, in("$a4") e, in("$a5") f, options(nostack));
     }
     result
 }
@@ -91,6 +95,59 @@ fn preallocation(cwd: usize) {
         expect(syscall(57, [handle, 0, 0, 0, 0]), 0, 118);
         expect(syscall(35, [cwd, path, 0, 0, 0]), 0, 119);
     }
+}
+
+fn vector_offsets(cwd: usize) {
+    let path = c"vectors-v2".as_ptr() as usize;
+    let fd = syscall(56, [cwd, path, 0o302, 0o600, 0]);
+    if fd < 0 {
+        finish(120);
+    }
+    let fd = fd as usize;
+    let source = [[b"ab".as_ptr() as usize, 2], [b"c".as_ptr() as usize, 1]];
+    let from = source.as_ptr() as usize;
+    expect(syscall(287, [fd, from, 2, 4095, 0]), 3, 121);
+    expect(syscall(62, [fd, 0, 1, 0, 0]), 0, 122);
+    expect(syscall(287, [fd, from, 2, usize::MAX, 0]), 3, 123);
+    expect(syscall(62, [fd, 0, 1, 0, 0]), 3, 124);
+    let mut a = [0u8; 1];
+    let mut b = [0u8; 2];
+    let output = [[a.as_mut_ptr() as usize, 1], [b.as_mut_ptr() as usize, 2]];
+    let to = output.as_ptr() as usize;
+    expect(syscall(286, [fd, to, 2, 4095, 0]), 3, 125);
+    if &a != b"a" || &b != b"bc" {
+        finish(126);
+    }
+    expect(syscall(62, [fd, 0, 1, 0, 0]), 3, 127);
+    expect(syscall(62, [fd, 4095, 0, 0, 0]), 4095, 128);
+    expect(syscall(286, [fd, to, 2, usize::MAX, 0]), 3, 129);
+    expect(syscall(62, [fd, 0, 1, 0, 0]), 4098, 130);
+    expect(
+        syscall6(286, [fd, to, 2, 0, 0, u32::MAX as usize]),
+        -95,
+        131,
+    );
+    expect(syscall(286, [fd, to, 2, usize::MAX - 1, 0]), -22, 132);
+    let invalid = [source[0], [source[1][0], usize::MAX]];
+    expect(
+        syscall(287, [fd, invalid.as_ptr() as usize, 2, usize::MAX, 0]),
+        -22,
+        135,
+    );
+    expect(syscall(62, [fd, 0, 1, 0, 0]), 4098, 136);
+    let mut overlapping = [[0usize; 2]; 2];
+    overlapping[0] = [overlapping[1].as_mut_ptr() as usize, 2];
+    overlapping[1] = [a.as_mut_ptr() as usize, 1];
+    expect(
+        syscall(286, [fd, overlapping.as_ptr() as usize, 2, 4095, 0]),
+        3,
+        137,
+    );
+    if a[0] != b'c' {
+        finish(138);
+    }
+    expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 133);
+    expect(syscall(35, [cwd, path, 0, 0, 0]), 0, 134);
 }
 
 fn permissions(cwd: usize) {
@@ -410,6 +467,7 @@ extern "C" fn _start() -> ! {
     // The preallocation probe uses the full page pool, so all earlier file
     // descriptions must be closed and their temporary entries removed.
     preallocation(cwd);
+    vector_offsets(cwd);
     permissions(cwd);
     creation_mode(cwd);
     exchange(cwd);

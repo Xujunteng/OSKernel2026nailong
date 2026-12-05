@@ -562,7 +562,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43 | 44 | 46..=49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 199 | 276 | 291 | 452)
+        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43 | 44 | 46..=49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 199 | 276 | 286 | 287 | 291 | 452)
     }
 
     #[cfg(test)]
@@ -626,7 +626,7 @@ impl FileState {
         id: usize,
         args: [usize; 6],
     ) -> Option<isize> {
-        let [a, b, c, d, ..] = args;
+        let [a, b, c, d, _, flags] = args;
         let result = match id {
             63 | 64 | 67 | 68 => self.io::<U, R>(
                 fs,
@@ -645,6 +645,16 @@ impl FileState {
                 id == 66 || id == 70,
                 (id >= 69).then_some(d as i64),
             ),
+            // The native ABI carries the full offset in pos_l and flags in
+            // argument six. Offset -1 selects the open description's cursor.
+            286 | 287 if flags as u32 != 0 => self
+                .open_file(a)
+                .and(Err(-95)) // No per-call RWF_* modes are supported.
+                .map_err(IoError::from),
+            286 | 287 => {
+                let offset = d as i64;
+                self.vector::<U, R>(fs, a, b, c, id == 287, (offset != -1).then_some(offset))
+            }
             _ => self
                 .ready_syscall::<U, R>(fs, id, args)
                 .map_err(IoError::from),
@@ -1993,25 +2003,46 @@ impl FileState {
             return Err(EINVAL.into());
         }
         let (_, file) = self.open_file(fd)?;
+        if offset.is_some() && !matches!(file.object, Object::Node(_)) {
+            return Err(ESPIPE.into());
+        }
         if (write && file.flags & 3 == 0) || (!write && file.flags & 3 == 1) {
             return Err(EBADF.into());
         }
         if vectors > 1024 {
             return Err(EINVAL.into());
         }
-        if offset.is_some() && !matches!(file.object, Object::Node(_)) {
-            return Err(ESPIPE.into());
+        if vectors == 0 {
+            return Ok(0);
         }
-        if !U::check(ptr, vectors * 16, false) {
-            return Err(EFAULT.into());
+        // Snapshot the descriptors before transferring any data. A read may
+        // copy over the user's iovec array and every length must be checked
+        // before a write can change the file or its cursor.
+        let mut inline = [0; 8 * 16];
+        let mut large = alloc::vec::Vec::new();
+        let bytes = vectors * 16;
+        let snapshot = if bytes <= inline.len() {
+            &mut inline[..bytes]
+        } else {
+            large.try_reserve_exact(bytes).map_err(|_| -12isize)?;
+            large.resize(bytes, 0);
+            &mut large
+        };
+        U::load(ptr, snapshot)?;
+        let entries = snapshot.as_chunks::<16>().0;
+        if entries
+            .iter()
+            .any(|entry| iovec(entry).1 > isize::MAX as usize)
+        {
+            return Err(EINVAL.into());
         }
         // A writev of up to PIPE_BUF is one pipe write, even with many vectors.
         if write && let Object::PipeWrite(index) = file.object {
             let mut buffer = [0; PIPE_BUF];
             let mut used = 0;
             let mut large = false;
-            for vector in 0..vectors {
-                let (address, len) = read_iovec::<U>(ptr + vector * 16)?;
+            for entry in entries {
+                let (address, len) = iovec(entry);
                 let copy = len.min(buffer.len() - used);
                 if copy > 0 {
                     U::load(address, &mut buffer[used..used + copy])?;
@@ -2027,8 +2058,8 @@ impl FileState {
                 .push(index, &buffer[..used], file.flags & O_NONBLOCK != 0, large);
         }
         let mut total = 0;
-        for index in 0..vectors {
-            let (base, len) = read_iovec::<U>(ptr + index * 16)?;
+        for entry in entries {
+            let (base, len) = iovec(entry);
             let len = len.min(MAX_RW_COUNT - total);
             if len == 0 {
                 continue;
@@ -2356,12 +2387,20 @@ impl FileState {
     }
 }
 
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 fn read_iovec<U: User>(address: usize) -> Result<(usize, usize)> {
     let mut entry = [0; 16];
     U::load(address, &mut entry)?;
+    let vector = iovec(&entry);
+    (vector.1 <= isize::MAX as usize)
+        .then_some(vector)
+        .ok_or(EINVAL)
+}
+
+fn iovec(entry: &[u8; 16]) -> (usize, usize) {
     let base = usize::from_le_bytes(entry[..8].try_into().unwrap());
     let len = usize::from_le_bytes(entry[8..].try_into().unwrap());
-    Ok((base, len))
+    (base, len)
 }
 
 fn write_stat<U: User>(ptr: usize, meta: Metadata) -> Result<usize> {

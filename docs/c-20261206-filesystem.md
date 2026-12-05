@@ -69,3 +69,16 @@ RV 和 LA 的单 VirtIO 队列读取完整 4 KiB 时可用一个请求，短区�
 原盘 iozone 顺序读写段 `-t 4 -i 0 -i 1 -r 1k -s 1m` 在预分配前后均打印四项正吞吐值，来宾和 QEMU 均退出 0。子进程累计吞吐中，RV 初次写入 22271.39 → 27966.28 KB/s、读取 26488.00 → 30383.68 KB/s，LA 初次写入 4044.55 → 6110.24 KB/s、读取 4295.63 → 6269.00 KB/s。这是单轮 RAM 文件结果。
 
 证据路径为 `{before-bulk,final-bulk,before-batch,final-batch}-{rv,la}/`、`batch-vfat-verified/`、`final-fallocate-glibc-{rv,la}/` 及 `{before-iozone,after-iozone}-{rv,la}/`。
+
+## preadv2 和 pwritev2
+
+在共享 VFS 接入原生 64 位 `preadv2`、`pwritev2` 的默认模式。偏移 `-1` 使用并推进打开描述的当前偏移，显式偏移保留当前游标，非零 RWF 标志返回 EOPNOTSUPP。定位向量对不可定位的 fd 先返回 ESPIPE。向量数组在传输前一次读入内核并逐项校验有符号长度，允许读缓冲区覆盖原用户 iovec 数组。双架构用户态探针验证跨页数据、游标、错误返回、整组长度校验及覆盖 iovec 场景。双架构官方配置 Clippy 通过。接口对照 Linux，未引入第三方代码。[Linux 向量 I/O](https://man7.org/linux/man-pages/man2/readv.2.html)
+
+| 原盘 musl LTP | RV，前 → 后 | LA，前 → 后 |
+| --- | --- | --- |
+| preadv201 | TCONF → 6/6 | 6/6 → 6/6 |
+| preadv202 | TCONF → 8/8 | 6/8 → 8/8 |
+| pwritev201 | TCONF → 6/6 | 6/6 → 6/6 |
+| pwritev202 | TCONF → 7/7 | 4/7 → 7/7 |
+
+候选八次原版 ELF 执行均退出 0。固定公开判分器对这组专项从 RV 0、LA 22 增至两架构各 27，合计增加 32 个公开判分点。判分输入以原盘脚本格式封装真实用例串口和真实退出码，保留在各专项的 `judge-input.log`。同一判分器对 `fallocate01/02` 的旧式 TPASS 日志给出零分，这两题记录实际通过和退出码。判分 JSON 为 `selected-ltp-d1bb3a3c.json`，综合评测总分待平台验收。

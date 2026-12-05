@@ -1,4 +1,6 @@
 //! Synthetic layouts test parser failure boundaries independently of QEMU.
+extern crate alloc;
+
 #[macro_export]
 macro_rules! println {
     ($($args:tt)*) => { std::println!($($args)*) };
