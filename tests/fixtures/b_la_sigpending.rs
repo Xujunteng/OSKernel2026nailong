@@ -172,6 +172,93 @@ fn check_quota() {
     );
 }
 
+// Check the suspended mask inside the handler and the original mask after
+// sigreturn, for both an already-pending signal and an expiring real timer.
+fn check_suspend() {
+    const ALRM: isize = 14;
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    static IN_HANDLER: AtomicU64 = AtomicU64::new(0);
+    fn blocked() -> u64 {
+        let mut set = 0;
+        require(sys4(135, 0, 0, (&raw mut set) as isize, 8) == 0, 240);
+        set
+    }
+    extern "C" fn alarm_handler(_: i32) {
+        IN_HANDLER.store(blocked(), Relaxed);
+        COUNT.fetch_add(1, Relaxed);
+    }
+
+    let base = bit(ALRM) | bit(USR1);
+    let temporary = bit(USR2);
+    let extra = bit(RT);
+    let action = [
+        alarm_handler as *const () as usize,
+        0x10000000,
+        extra as usize,
+    ]; // SA_RESTART
+    require(sys4(134, ALRM, action.as_ptr() as isize, 0, 8) == 0, 241);
+    let original = blocked();
+    require(sys4(135, 2, (&raw const base) as isize, 0, 8) == 0, 242);
+    require(
+        sys(133, (&raw const temporary) as isize, 7, 0) == -22
+            && sys(133, 0, 8, 0) == -14
+            && blocked() == base,
+        243,
+    );
+
+    // Verify readback and cancel while the first deadline is still far away.
+    let long = [0i64, 0, 60, 0];
+    let disarm = [0i64; 4];
+    let mut readback = [0i64; 4];
+    require(
+        sys(103, 0, long.as_ptr() as isize, 0) == 0
+            && sys(102, 0, readback.as_mut_ptr() as isize, 0) == 0
+            && readback[2] > 0
+            && readback[2] <= 60,
+        244,
+    );
+    require(
+        sys(
+            103,
+            0,
+            disarm.as_ptr() as isize,
+            readback.as_mut_ptr() as isize,
+        ) == 0
+            && readback[2] > 0
+            && sys(102, 0, readback.as_mut_ptr() as isize, 0) == 0
+            && readback == disarm,
+        245,
+    );
+
+    for round in 1..=2 {
+        if round == 1 {
+            require(
+                sys(129, pid(), ALRM, 0) == 0 && pending() & bit(ALRM) != 0,
+                246,
+            );
+        } else {
+            let short = [0i64, 0, 0, 30_000];
+            require(sys(103, 0, short.as_ptr() as isize, 0) == 0, 247);
+        }
+        require(
+            sys(133, (&raw const temporary) as isize, 8, 0) == -4
+                && COUNT.load(Relaxed) == round
+                && IN_HANDLER.load(Relaxed) == temporary | bit(ALRM) | extra
+                && blocked() == base,
+            248,
+        );
+    }
+    require(sys4(135, 2, (&raw const original) as isize, 0, 8) == 0, 249);
+    require(
+        writeln!(
+            Stdout,
+            "LA sigsuspend pending and timer EINTR, handler mask and restored mask verified"
+        )
+        .is_ok(),
+        250,
+    );
+}
+
 pub(super) fn verify() {
     require(pending() == 0, 210);
     let action = [handler as *const () as usize, 0, 0];
@@ -227,6 +314,7 @@ pub(super) fn verify() {
         close(fd);
     }
     check_quota();
+    check_suspend();
     let reset = [0usize; 3];
     require(sys4(134, USR1, reset.as_ptr() as isize, 0, 8) == 0, 219);
     require(

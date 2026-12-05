@@ -9,6 +9,9 @@ use crate::la_user_elf::ImageMapping;
 use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::vfs::User;
 
+#[path = "la_suite_itimer.rs"]
+mod itimer;
+
 #[path = "la_suite_clock.rs"]
 mod clock;
 #[path = "la_core_dump.rs"]
@@ -56,6 +59,9 @@ enum State {
         remaining: usize,
     },
     PipeWait(u64),
+    SignalSuspend {
+        old_mask: u64,
+    },
     SignalWait {
         mask: u64,
         deadline: u64,
@@ -200,6 +206,7 @@ struct Tasks<'a> {
     active: usize,
     // A process owns this total across worker exits and exec, up to its final reap.
     process_cpu: &'a mut [CpuTimes; LIMIT],
+    real_timers: alloc::vec::Vec<itimer::RealTimer>,
     // Start of the current CPU turn, shared by all syscalls in this turn.
     scheduled_at: u64,
     reschedule_after_dispatch: bool,
@@ -236,6 +243,7 @@ impl<'a> Tasks<'a> {
             slots,
             active: 0,
             process_cpu,
+            real_timers: alloc::vec::Vec::new(),
             scheduled_at: constant_clock::ticks(),
             reschedule_after_dispatch: false,
             kernel_slice: None,
@@ -294,6 +302,7 @@ impl<'a> Tasks<'a> {
                 | State::Sleeping(_)
                 | State::ClockSleep { .. }
                 | State::PipeWait(_)
+                | State::SignalSuspend { .. }
                 | State::SignalWait { .. }
                 | State::Futex { .. } => b'S',
                 State::Exited(_) => b'Z',
@@ -364,13 +373,17 @@ impl<'a> Tasks<'a> {
                 | State::ClockSleep { deadline, .. }
                 | State::SignalWait { deadline, .. }
                 | State::Futex { deadline, .. } => Some(deadline),
+                // With no alarm armed the caller still waits for a signal,
+                // up to the outer suite deadline.
+                State::SignalSuspend { .. } => Some(u64::MAX),
                 _ => None,
             })
+            .chain(self.next_alarm())
             .min()
     }
 
     fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> bool {
-        let mut woke = false;
+        let mut woke = self.expire_alarms(now);
         for slot in 0..TASKS {
             let shared = self.slots[self.slots[slot].group].shared_pending.mask;
             let task = &mut self.slots[slot];
@@ -643,6 +656,7 @@ impl<'a> Tasks<'a> {
         let stopped_groups = self.stopped_groups_with_parent();
         let id = self.slots[slot].id;
         fs.exit_process(id.pid);
+        self.real_timers.retain(|timer| timer.group != slot);
         image_pool::release(slot);
         self.slots[slot].signals.pending = Pending::EMPTY;
         self.slots[slot].shared_pending = Pending::EMPTY;
@@ -869,6 +883,11 @@ pub(super) fn run(
                         }
                     }
                 }
+                102 | 103 => {
+                    let result = tasks.itimer(id, args, hz);
+                    tasks.slots[active].complete_syscall(result.map_or_else(|error| error, |()| 0));
+                    continue;
+                }
                 115 => {
                     if !task.clock_nanosleep(args, hz) {
                         continue;
@@ -880,6 +899,12 @@ pub(super) fn run(
                         .syscall(args[0], args[1], task.context.regs[3]);
                     task.complete_syscall(value.map_or_else(|error| error, |()| 0));
                     continue;
+                }
+                133 => {
+                    if let Err(errno) = task.sigsuspend(args[0], args[1]) {
+                        task.complete_syscall(errno);
+                        continue;
+                    }
                 }
                 129..=131 | 134 | 135 => {
                     let result = match id {

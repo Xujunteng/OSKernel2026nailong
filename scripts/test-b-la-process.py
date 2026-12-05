@@ -55,10 +55,13 @@ def main():
     quota = b"LA sigpending UID quota, target limit, exit, dequeue and kill fallback verified"
     groups["sigpending_quota"] = quota in serial.splitlines()
     groups["sigpending"] = bool(masks and pending in serial.splitlines() and groups["sigpending_quota"])
+    suspend = b"LA sigsuspend pending and timer EINTR, handler mask and restored mask verified"
+    groups["sigsuspend"] = suspend in serial.splitlines()
     groups["altstack"] = altstack in serial.splitlines()
     groups["job_control"] = job_control in serial.splitlines()
     groups["passed"] = bool(groups["passed"] and marker in serial.splitlines()
-                            and groups["job_control"] and groups["altstack"] and groups["sigpending"] and measurement)
+                            and groups["job_control"] and groups["altstack"] and groups["sigpending"]
+                            and groups["sigsuspend"] and measurement)
     result["process_groups"] = groups
     result["passed"] = result["passed"] and groups["passed"]
     json_write(out / "result.json", result)

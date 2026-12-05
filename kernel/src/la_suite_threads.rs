@@ -175,9 +175,8 @@ impl Tasks<'_> {
             .signals
             .waited(mask, self.slots[task.group].shared_pending.mask)
         {
-            let queue = self.pending_queue(self.active, sig);
-            let sender = queue.info(sig);
-            queue.consume(sig);
+            let sender = self.pending_queue(self.active, sig).info(sig);
+            self.consume_pending(self.active, sig);
             if info != 0 {
                 let mut bytes = [0; 128];
                 sender.write(sig, &mut bytes);

@@ -39,6 +39,21 @@ pub(in crate::la_user_cpu) fn map_sigreturn(space: &mut AddressSpace<'_>) {
 }
 
 impl Task {
+    pub(super) fn sigsuspend(&mut self, address: usize, size: usize) -> Result<(), isize> {
+        if size != size_of::<u64>() {
+            return Err(-22);
+        }
+        let mut mask = [0; 8];
+        UserMemory::load(address, &mut mask)?;
+        // Install the temporary mask and sleep before another task runs. A
+        // signal already pending under the new mask makes this task runnable.
+        self.state = State::SignalSuspend {
+            old_mask: self.signals.blocked,
+        };
+        self.signals.restore_mask(u64::from_le_bytes(mask));
+        Ok(())
+    }
+
     fn push_frame(
         &mut self,
         signal: usize,
@@ -205,10 +220,19 @@ impl Tasks<'_> {
             task.wait_pgid = None;
             task.interrupt_clock_sleep(hz);
             let action = self.actions[task.group].0[sig - 1];
-            let return_mask = task.interrupt_select();
+            let return_mask = if let State::SignalSuspend { old_mask } = task.state {
+                // sigsuspend always returns EINTR, including for SA_RESTART.
+                // Keep the temporary mask active during the handler. sigreturn
+                // restores the mask from before sigsuspend from its user frame.
+                task.complete_syscall(-4);
+                task.make_ready();
+                old_mask
+            } else {
+                task.interrupt_select()
+            };
             task.push_frame(sig, info, action, return_mask)
                 .map_err(|_| 11)?;
-            self.pending_queue(slot, sig).consume(sig);
+            self.consume_pending(slot, sig);
             if action.flags & 0x8000_0000 != 0 {
                 self.actions[group].0[sig - 1] = crate::la_signals::Action::default();
                 for peer in self.slots.iter_mut().filter(|t| t.group == group) {
