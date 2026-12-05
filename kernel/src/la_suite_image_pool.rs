@@ -2,6 +2,7 @@
 //! Back resident process images with the QEMU virt high RAM bank when present.
 use super::{
     IMAGE_BYTES, ImageMapping, PAGE_SIZE, PRIVATE_PAGES, PrivateBacking, ROOT_BACKING, STACK_BYTES,
+    STACK_RESIDENT,
 };
 use core::ops::Range;
 use core::ptr::{addr_of_mut, slice_from_raw_parts_mut};
@@ -204,9 +205,17 @@ pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result
     unsafe {
         src.image
             .copy_to_nonoverlapping(dst.image, mapping.used_bytes());
-        src.stack
-            .cast::<u8>()
-            .copy_to_nonoverlapping(dst.stack.cast::<u8>(), mapping.stack_bytes);
+        let stack_flags =
+            &(&*src.flags)[IMAGE_BYTES / PAGE_SIZE..][..mapping.stack_bytes / PAGE_SIZE];
+        for (i, &flags) in stack_flags.iter().enumerate() {
+            if flags & STACK_RESIDENT != 0 {
+                let offset = i * PAGE_SIZE;
+                src.stack
+                    .cast::<u8>()
+                    .add(offset)
+                    .copy_to_nonoverlapping(dst.stack.cast::<u8>().add(offset), PAGE_SIZE);
+            }
+        }
         src.flags.copy_to_nonoverlapping(dst.flags, 1);
     }
     Ok(())
@@ -232,9 +241,11 @@ pub(super) fn exec(
         image
             .as_ptr()
             .copy_to_nonoverlapping(dst.image, start.mapping.used_bytes());
-        stack
-            .as_ptr()
-            .copy_to_nonoverlapping(dst.stack.cast::<u8>(), start.mapping.stack_bytes);
+        let first = super::la_user_elf::initial_stack_offset(start.sp);
+        stack.as_ptr().add(first).copy_to_nonoverlapping(
+            dst.stack.cast::<u8>().add(first),
+            start.mapping.stack_bytes - first,
+        );
         Ok(start)
     }
 }

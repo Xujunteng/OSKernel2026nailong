@@ -586,7 +586,11 @@ pub(super) fn syscall(
             }),
             227 => sync_mapped_range(
                 args,
-                |addr| layout.page_prot(addr).is_some() || space.contains_user_page(addr),
+                |addr| {
+                    layout.page_prot(addr).is_some()
+                        || super::stack_contains(addr)
+                        || space.contains_user_page(addr)
+                },
                 |_| false,
             ),
             226 => layout.mprotect(args[0], args[1], args[2], |range, prot| {

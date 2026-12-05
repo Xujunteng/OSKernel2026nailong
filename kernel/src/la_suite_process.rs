@@ -167,7 +167,7 @@ impl Task {
                 // stack are valid. The current slot and parent/child IDs survive.
                 suite_vm::exit(space, fs.descriptors);
                 self.mapping = user.mapping;
-                activate_image(space, self.mapping, true);
+                activate_image(space, self.mapping, Some(user.sp));
                 fs.descriptors.set_exec_identity(identity);
                 fs.descriptors.close_on_exec();
                 fs.descriptors.proc_exec(slot, path, argv.iter().copied());
@@ -296,7 +296,7 @@ impl<'a> Tasks<'a> {
         let owner = self.slots[slot].group;
         if previous != owner {
             ACTIVE_GROUP.store(owner, Ordering::Relaxed);
-            activate_image(space, self.slots[owner].mapping, false);
+            activate_image(space, self.slots[owner].mapping, None);
             suite_vm::select(owner, space);
         }
         self.active = slot;
@@ -770,7 +770,9 @@ pub(super) fn run(
         if event.is_timer() {
             // PC already identifies the interrupted instruction. The common
             // dispatch path wakes due sleepers without advancing that PC.
-        } else if suite_vm::resolve_fault(event.badv, event.code, space) {
+        } else if resolve_stack_fault(event.badv, event.code, space)
+            || suite_vm::resolve_fault(event.badv, event.code, space)
+        {
             continue; // Retry the instruction using the newly installed leaf.
         } else if event.code != 11 || matches!(id, 93 | 94) {
             let (stop, status) = if event.code == 11 {
