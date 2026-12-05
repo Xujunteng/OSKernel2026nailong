@@ -18,6 +18,10 @@ mod private;
 // COW uses bit 8 to distinguish its independent use of bit 9.
 #[cfg(feature = "disk-suite")]
 const DEFERRED_FILE: usize = 1 << 9;
+// Valid Sv39 leaves must not carry this bit. While V=0 it distinguishes a
+// pending source descriptor from a pre-populated deferred frame number.
+#[cfg(feature = "disk-suite")]
+const DEFERRED_EXT4: usize = 1 << 63;
 
 bitflags! {
     pub struct PTEFlags: u8 {
@@ -54,6 +58,26 @@ impl PageTableEntry {
     #[cfg(feature = "disk-suite")]
     fn deferred_file(&self) -> bool {
         !self.is_valid() && self.bits & (3 << 8) == DEFERRED_FILE
+    }
+
+    #[cfg(feature = "disk-suite")]
+    fn publish_file(&mut self) -> bool {
+        let ppn = if self.bits & DEFERRED_EXT4 != 0 {
+            let address = self.ppn().0;
+            // SAFETY: UserPage owns this stable descriptor until the leaf is
+            // cleared. Both hardware faults and user copies run on one hart.
+            let pending = unsafe {
+                &*core::ptr::with_exposed_provenance::<super::linux_vm_pages::PendingExt4>(address)
+            };
+            let Some(ppn) = pending.load() else {
+                return false;
+            };
+            ppn
+        } else {
+            self.ppn()
+        };
+        *self = Self::new(ppn, self.flags() | PTEFlags::V);
+        true
     }
 
     ///Return 44bit ppn
@@ -232,6 +256,22 @@ impl PageTable {
     }
 
     #[cfg(feature = "disk-suite")]
+    pub(super) fn defer_ext4(
+        &mut self,
+        vpn: VirtPageNum,
+        descriptor: &super::linux_vm_pages::PendingExt4,
+        flags: PTEFlags,
+    ) {
+        let address = core::ptr::from_ref(descriptor).expose_provenance();
+        assert!(
+            address < (1usize << 44),
+            "EXT4 descriptor outside Sv39 leaf payload"
+        );
+        self.defer_file(vpn, PhysPageNum::from(address), flags);
+        self.find_pte(vpn).expect("prepared file leaf").bits |= DEFERRED_EXT4;
+    }
+
+    #[cfg(feature = "disk-suite")]
     pub(super) fn resolve_file(&self, vpn: VirtPageNum, access: PTEFlags) -> bool {
         let Some(pte) = self.find_pte(vpn) else {
             return false;
@@ -239,8 +279,17 @@ impl PageTable {
         if !pte.deferred_file() || !pte.flags().contains(PTEFlags::U | access) {
             return false;
         }
-        pte.bits = (pte.bits & !DEFERRED_FILE) | usize::from(PTEFlags::V.bits());
-        true
+        pte.publish_file()
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn prefault_lock(&self, vpn: VirtPageNum) -> bool {
+        if let Some(pte) = self.find_pte(vpn)
+            && pte.deferred_file()
+        {
+            return pte.publish_file();
+        }
+        self.prefault_private_write(vpn)
     }
 
     #[allow(unused)]
@@ -261,8 +310,11 @@ impl PageTable {
         {
             // Kernel copies may target a sleeping thread or a fork child.
             // Resolve the leaf of the supplied address space before exposing it.
-            if pte.deferred_file() && access.allows((pte.flags() | PTEFlags::V).bits()) {
-                pte.bits = (pte.bits & !DEFERRED_FILE) | usize::from(PTEFlags::V.bits());
+            if pte.deferred_file()
+                && access.allows((pte.flags() | PTEFlags::V).bits())
+                && !pte.publish_file()
+            {
+                return None;
             }
             if matches!(access, UserAccess::Write) && !pte.writable() {
                 pte.resolve_private_store();

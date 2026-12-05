@@ -750,6 +750,19 @@ impl FileState {
         Ok((meta, access == 2))
     }
 
+    #[allow(dead_code)] // Used by the disk-suite pagers.
+    pub(crate) fn map_private_ext4<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+    ) -> Result<Option<ext4::MappedFile>> {
+        let (meta, _) = self.mapping_metadata(fs, fd, false)?;
+        if meta.inode >= FIRST_INODE || self.runtime_file(meta.inode).is_some() {
+            return Ok(None);
+        }
+        fs.mapped_file(meta.inode).map(Some).map_err(errno)
+    }
+
     /// Take a reference to one file page without changing the open-file offset.
     /// The last partial page is zero-padded; whole pages beyond EOF cannot be
     /// installed by this eager pager. Historical EXT4 media stay read-only.

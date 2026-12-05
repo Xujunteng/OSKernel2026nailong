@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Single-hart adapter for Linux file syscalls in the RV disk profile.
 use super::{
-    BlockDevice, DISK, ext4,
+    DISK, ext4,
     vfs::{FilePage, FilePages, FileState, User, select::Select},
 };
 use crate::mm::{self, UserAccess, UserStringError};
@@ -26,9 +26,51 @@ static FILES: UPSafeCell<FileState> = unsafe {
     )
 };
 
+use ext4::ReadAt;
+
+// The read-only EXT4 geometry is independent of the shared VirtIO queue. A
+// user buffer may itself require EXT4 page-in during a VFS syscall.
+struct DiskView;
+
+impl ReadAt for DiskView {
+    fn size_bytes(&self) -> u64 {
+        DISK.exclusive_access()
+            .as_ref()
+            .map_or(0, ReadAt::size_bytes)
+    }
+
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), ext4::Error> {
+        DISK.exclusive_access()
+            .as_mut()
+            .ok_or(ext4::Error::Io)?
+            .read_at(offset, out)
+    }
+
+    fn can_write(&self) -> bool {
+        DISK.exclusive_access()
+            .as_ref()
+            .is_some_and(ReadAt::can_write)
+    }
+
+    fn write_sector(&mut self, sector: u64, data: &[u8; 512]) -> Result<(), ext4::Error> {
+        let mut disk = DISK.exclusive_access();
+        ReadAt::write_sector(disk.as_mut().ok_or(ext4::Error::Io)?, sector, data)
+    }
+
+    fn flush(&mut self) -> Result<(), ext4::Error> {
+        let mut disk = DISK.exclusive_access();
+        ReadAt::flush(disk.as_mut().ok_or(ext4::Error::Io)?)
+    }
+}
+
+// SAFETY: the suite opens filesystem views on one hart and never schedules
+// while a view is used. Page-in borrows the device directly through DiskView.
+static VOLUME: UPSafeCell<ext4::MountedVolume<DiskView>> =
+    unsafe { UPSafeCell::new(ext4::MountedVolume::new(DiskView)) };
+
 pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<(), ext4::Error> {
-    let mut disk = DISK.exclusive_access();
-    let mut fs = disk.as_mut().ok_or(ext4::Error::Io)?.remount()?;
+    let mut volume = VOLUME.exclusive_access();
+    let mut fs = volume.remount()?;
     if !FileState::supports(&fs) {
         return Err(ext4::Error::UnsupportedLayout);
     }
@@ -76,14 +118,10 @@ fn read_rtc() -> Option<[u8; 36]> {
 }
 
 fn with_files<T>(
-    op: impl FnOnce(&mut FileState, &mut ext4::Ext4<'_, BlockDevice>) -> Result<T, isize>,
+    op: impl FnOnce(&mut FileState, &mut ext4::Ext4<'_, DiskView>) -> Result<T, isize>,
 ) -> Result<T, isize> {
-    let mut disk = DISK.exclusive_access();
-    let mut fs = disk
-        .as_mut()
-        .ok_or(-5isize)?
-        .filesystem()
-        .map_err(|_| -5isize)?;
+    let mut volume = VOLUME.exclusive_access();
+    let mut fs = volume.filesystem().map_err(|_| -5isize)?;
     with_process_files(|files| op(files, &mut fs))
 }
 
@@ -341,6 +379,18 @@ pub(crate) fn commit_exec(identity: super::vfs::ExecIdentity) {
 
 pub(crate) fn load_user_bytes(address: usize, output: &mut [u8]) -> Result<(), isize> {
     UserMemory::load(address, output)
+}
+
+pub(crate) fn map_private_ext4(fd: usize) -> Result<Option<ext4::MappedFile>, isize> {
+    with_files(|files, fs| files.map_private_ext4(fs, fd))
+}
+
+pub(crate) fn read_mapped_ext4(
+    file: &ext4::MappedFile,
+    offset: u64,
+    output: &mut [u8; crate::config::PAGE_SIZE],
+) -> Result<(), ext4::Error> {
+    file.read_page(&mut DiskView, offset, output)
 }
 
 /// Copy directly into private frames so reading a sparse RAM file leaves its

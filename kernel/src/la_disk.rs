@@ -3,11 +3,13 @@
 //! transport uses VirtIO 1.2 split queues.
 use crate::la::mm::dma_address;
 use core::arch::asm;
+use core::cell::RefCell;
 use core::mem::size_of;
 use core::ptr::{NonNull, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::la::constant_clock as clock;
+use ext4::ReadAt;
 #[path = "../../os/src/disk/ext4.rs"]
 pub(crate) mod ext4;
 #[path = "la_disk/pci.rs"]
@@ -80,7 +82,77 @@ fn barrier() {
     unsafe { asm!("dbar 0", options(nostack)) }
 }
 
-pub(super) struct Disk {
+/// A view of the one boot device. Each operation borrows the queue only for
+/// its own I/O, so paging in a user buffer can run inside a file syscall.
+pub(super) struct Disk(());
+
+struct DeviceCell(RefCell<Option<DiskDevice>>);
+
+// SAFETY: Only the boot hart executes the disk suite. Device operations poll
+// to completion with no user execution, interrupts touching the queue, or
+// scheduling, and all accesses use the same RefCell borrow checks.
+unsafe impl Sync for DeviceCell {}
+
+static DEVICE: DeviceCell = DeviceCell(RefCell::new(None));
+
+impl Disk {
+    pub(super) fn open() -> Result<Self, &'static str> {
+        *DEVICE.0.borrow_mut() = Some(DiskDevice::open()?);
+        Ok(Self(()))
+    }
+
+    pub(super) fn mount(&mut self) -> Result<ext4::Ext4<'_, Self>, ext4::Error> {
+        ext4::Ext4::open(self)
+    }
+
+    #[cfg(feature = "la-suite")]
+    pub(crate) fn read_mapped(
+        file: &ext4::MappedFile,
+        offset: u64,
+        page: &mut [u8; 4096],
+    ) -> Result<(), ext4::Error> {
+        file.read_page(&mut Self(()), offset, page)
+    }
+}
+
+impl ReadAt for Disk {
+    fn can_write(&self) -> bool {
+        DEVICE.0.borrow().as_ref().is_some_and(ReadAt::can_write)
+    }
+
+    fn write_sector(&mut self, sector: u64, data: &[u8; SECTOR]) -> Result<(), ext4::Error> {
+        DEVICE
+            .0
+            .borrow_mut()
+            .as_mut()
+            .ok_or(ext4::Error::Io)?
+            .write_sector(sector, data)
+    }
+
+    fn flush(&mut self) -> Result<(), ext4::Error> {
+        DEVICE
+            .0
+            .borrow_mut()
+            .as_mut()
+            .ok_or(ext4::Error::Io)?
+            .flush()
+    }
+
+    fn size_bytes(&self) -> u64 {
+        DEVICE.0.borrow().as_ref().map_or(0, ReadAt::size_bytes)
+    }
+
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), ext4::Error> {
+        DEVICE
+            .0
+            .borrow_mut()
+            .as_mut()
+            .ok_or(ext4::Error::Io)?
+            .read_at(offset, out)
+    }
+}
+
+struct DiskDevice {
     pci: Pci,
     notify: u32,
     sectors: u64,
@@ -93,8 +165,8 @@ pub(super) struct Disk {
     cache: SectorCache,
 }
 
-impl Disk {
-    pub(super) fn open() -> Result<Self, &'static str> {
+impl DiskDevice {
+    fn open() -> Result<Self, &'static str> {
         if TAKEN.swap(true, Ordering::AcqRel) {
             return Err("disk source has already been opened");
         }
@@ -195,11 +267,6 @@ impl Disk {
         })
     }
 
-    /// Keep this filesystem and its single PCI queue alive across user exits.
-    pub(super) fn mount(&mut self) -> Result<ext4::Ext4<'_, Self>, ext4::Error> {
-        ext4::Ext4::open(self)
-    }
-
     fn cached_sector(&mut self, sector: u64) -> Result<&[u8; SECTOR], ext4::Error> {
         if self.failed {
             return Err(ext4::Error::Io);
@@ -295,7 +362,7 @@ impl Disk {
     }
 }
 
-impl ext4::ReadAt for Disk {
+impl ReadAt for DiskDevice {
     fn can_write(&self) -> bool {
         self.writable
     }

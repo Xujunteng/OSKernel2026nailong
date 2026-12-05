@@ -244,24 +244,60 @@ pub struct Ext4<'a, R> {
     mount: MountInfo,
 }
 
+/// Validated inode and layout for page-in on the lifetime of this immutable
+/// volume. Holding it requires neither an fd nor a borrow of the disk queue.
+#[allow(dead_code)] // Used by the disk-suite pagers.
+pub(crate) struct MappedFile {
+    mount: MountInfo,
+    inode: Inode,
+}
+
+#[allow(dead_code)] // Used by the disk-suite pagers.
+impl MappedFile {
+    pub(crate) fn size(&self) -> u64 {
+        self.inode.metadata.size
+    }
+
+    pub(crate) fn read_page(
+        &self,
+        disk: &mut impl ReadAt,
+        offset: u64,
+        page: &mut [u8; BLOCK],
+    ) -> Result<(), Error> {
+        if offset >= self.size() || !offset.is_multiple_of(BLOCK as u64) {
+            return Err(Error::InvalidPath);
+        }
+        let mut fs = Ext4 {
+            disk,
+            mount: self.mount,
+        };
+        let done = fs.read_data(&self.inode, offset, page)?;
+        page[done..].fill(0);
+        Ok(())
+    }
+}
+
 /// Owns a reader and its verified primary EXT4 geometry. Writable secondary
 /// partitions are disjoint from the primary. Borrowing the reader through
 /// reader_mut invalidates the cached geometry before the next filesystem access.
 #[cfg(any(target_arch = "riscv64", test))]
+#[allow(dead_code)] // The mounted view is used by the RV suite profile.
 pub(crate) struct MountedVolume<R> {
     reader: R,
     geometry: Option<MountInfo>,
 }
 
 #[cfg(any(target_arch = "riscv64", test))]
+#[allow(dead_code)] // The mounted view is used by the RV suite profile.
 impl<R: ReadAt> MountedVolume<R> {
-    pub(crate) fn new(reader: R) -> Self {
+    pub(crate) const fn new(reader: R) -> Self {
         Self {
             reader,
             geometry: None,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn reader_mut(&mut self) -> &mut R {
         self.geometry = None;
         &mut self.reader
@@ -874,6 +910,18 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
 
     pub fn metadata(&mut self, inode: u32) -> Result<Metadata, Error> {
         Ok(self.inode(inode)?.metadata)
+    }
+
+    #[allow(dead_code)] // Used by the disk-suite pagers.
+    pub(crate) fn mapped_file(&mut self, inode: u32) -> Result<MappedFile, Error> {
+        let inode = self.inode(inode)?;
+        if !inode.metadata.is_file() {
+            return Err(Error::NotRegularFile);
+        }
+        Ok(MappedFile {
+            mount: self.mount,
+            inode,
+        })
     }
 
     #[allow(dead_code)] // Consumed by VFS callers and host tests.

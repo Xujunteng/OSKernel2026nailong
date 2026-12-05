@@ -16,3 +16,24 @@
 | LA | 6,230 → 5,297 | 13.319 s → 12.642 s |
 
 本地证据位于 `build/c-personal-20261206/{before-path,after-path}-{rv,la}/` 和 `path-mount-final/`，包括串口、生成的用例清单、QEMU 跟踪和结果。探针使用历史盘中的原 BusyBox，循环为定向工作负载。
+
+## 私有 EXT4 文件映射
+
+`mmap(MAP_PRIVATE)` 校验文件和 inode，保留已验证的只读 EXT4 来源。首次硬件访问、`mlock` 或内核用户缓冲区复制才分配页框和读取数据。文件来源独立于 fd，页框在读取成功后发布，读取失败时归还。LA fork 对已驻留私有页沿用 COW，RV 保留已驻留私有文件页的隔离复制，两边的未触页区域在 fork 时保持未触页。现有 RAM 文件及共享文件数据准备路径仍有待迁移。
+
+双架构 locked/offline 官方配置构建成功。文件映射用户态探针在两架构核对了仅建立后卸载的映射、实际 EXT4 数据、关闭 fd 后读、跨页 `pread` copyout、同时存在的 RAM 文件共享映射、fork 私有写入隔离、`mprotect`、`mlock`、`msync`、部分末页填零、EOF 的 SIGBUS、`MAP_FIXED` 失败回滚与替换。使用每架构完全相同的探针 ELF 和只读合成 EXT4 盘，基线和候选来宾及 QEMU 都退出 0。
+
+| 架构 | VirtIO 读请求，前 → 后 |
+| --- | ---: |
+| RV | 2,465 → 176 |
+| LA | 2,410 → 121 |
+
+同环境用原盘 BusyBox 准备工作目录并调用原版 lmbench 的三条文件命令。下表每项在两版均实际打印数值并退出 0。文件是 lmdd 新建的 RAM 文件，数值随来宾并行运行与宿主负载波动。
+
+| 原盘指标 | RV，前 → 后 | LA，前 → 后 |
+| --- | ---: | ---: |
+| lmdd，KB/s | 127100 → 44890 | 41447 → 40710 |
+| lat_pagefault，µs | 14.8094 → 15.6263 | 99.1729 → 114.4567 |
+| lat_mmap，512 KiB 行的 µs | 501 → 560 | 1493 → 1222 |
+
+对应证据位于 `{before-pager,after-pager}-{rv,la}/`、`pager-regression/` 和 `{before-lmbench,after-lmbench}-{rv,la}/`。

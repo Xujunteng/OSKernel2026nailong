@@ -76,8 +76,95 @@ fn child_status(step: usize, operation: impl FnOnce(), signal: i32) {
     expect((status & !0x80) as isize, signal as isize, step);
 }
 
+fn ext4_byte(offset: usize) -> isize {
+    ((37 * (offset / PAGE) + offset % PAGE) % 251) as isize
+}
+
+fn check_ext4_mapping() {
+    const LENGTH: usize = 130 * PAGE;
+    let fd = checked(
+        syscall(
+            56,
+            [
+                CWD,
+                c"/immutable-mapping-data".as_ptr() as usize,
+                0,
+                0,
+                0,
+                0,
+            ],
+        ),
+        40,
+    );
+    let untouched = map(fd, LENGTH, READ, PRIVATE, 41);
+    expect(syscall(215, [untouched, LENGTH, 0, 0, 0, 0]), 0, 42);
+
+    let image = map(fd, LENGTH, RW, PRIVATE, 43);
+    let target = checked(syscall(222, [0, 2 * PAGE, RW, PRIVATE, fd, 3 * PAGE]), 44);
+    // Populate a file-backed copyout buffer while a VFS read is in progress.
+    expect(syscall(67, [fd, target + PAGE - 1, 2, 23, 0, 0]), 2, 45);
+    expect(byte(target + PAGE - 1), ext4_byte(23), 46);
+    expect(byte(target + PAGE), ext4_byte(24), 47);
+    expect(syscall(57, [fd, 0, 0, 0, 0, 0]), 0, 48);
+
+    expect(syscall(226, [image + PAGE, PAGE, 0, 0, 0, 0]), 0, 49);
+    expect(syscall(226, [image + PAGE, PAGE, RW, 0, 0, 0]), 0, 50);
+    expect(syscall(228, [image + PAGE, PAGE, 0, 0, 0, 0]), 0, 51);
+    expect(syscall(227, [image + PAGE, PAGE, 6, 0, 0, 0]), -16, 52);
+    expect(syscall(229, [image + PAGE, PAGE, 0, 0, 0, 0]), 0, 53);
+    expect(byte(image + PAGE), ext4_byte(PAGE), 54);
+    child_status(
+        55,
+        || {
+            expect(byte(image + 2 * PAGE), ext4_byte(2 * PAGE), 56);
+            store(image + PAGE, 17);
+            store(image + 2 * PAGE, 18);
+        },
+        0,
+    );
+    expect(byte(image + PAGE), ext4_byte(PAGE), 57);
+    expect(byte(image + 2 * PAGE), ext4_byte(2 * PAGE), 58);
+    expect(byte(image + 128 * PAGE + 1), ext4_byte(128 * PAGE + 1), 59);
+    expect(byte(image + 128 * PAGE + 2), 0, 60);
+    child_status(
+        61,
+        || {
+            byte(image + 129 * PAGE);
+        },
+        7,
+    );
+    expect(
+        syscall(
+            222,
+            [image + 3 * PAGE, PAGE, RW, PRIVATE | 0x10, usize::MAX, 0],
+        ),
+        -9,
+        62,
+    );
+    expect(byte(image + 3 * PAGE), ext4_byte(3 * PAGE), 63);
+    expect(
+        syscall(
+            222,
+            [
+                image + 4 * PAGE,
+                PAGE,
+                RW,
+                FIXED_ANON_PRIVATE,
+                usize::MAX,
+                0,
+            ],
+        ),
+        (image + 4 * PAGE) as isize,
+        64,
+    );
+    expect(byte(image + 4 * PAGE), 0, 65);
+    expect(syscall(215, [image, LENGTH, 0, 0, 0, 0]), 0, 66);
+    expect(syscall(215, [target, 2 * PAGE, 0, 0, 0, 0]), 0, 67);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
+    check_ext4_mapping();
     let path = c"/mapping-data".as_ptr() as usize;
     let fd = checked(syscall(56, [CWD, path, 0o302, 0o600, 0, 0]), 1);
     expect(

@@ -6,7 +6,11 @@ use super::linux_vm::{
 };
 use super::sysv_shm::{Attachment, SegmentPage};
 use super::{FrameTracker, PTEFlags, PageTable, PhysPageNum, VirtAddr, frame_alloc};
-use crate::disk::{PinnedFilePage, private_file_pages};
+use crate::disk::{
+    PinnedFilePage, ext4::MappedFile, map_private_ext4, private_file_pages, read_mapped_ext4,
+};
+use crate::sync::UPSafeCell;
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -27,7 +31,6 @@ struct ShmMapping {
     _handle: Attachment,
 }
 
-#[derive(Clone)]
 enum Backing {
     Anonymous(Arc<FrameTracker>),
     Sysv {
@@ -36,9 +39,60 @@ enum Backing {
         writable: bool,
     },
     File(PinnedFilePage),
+    PendingExt4(Box<[PendingExt4; 1]>),
     PastEof {
         may_write: bool,
     },
+}
+
+pub(super) struct PendingExt4 {
+    file: Arc<MappedFile>,
+    offset: u64,
+    frame: UPSafeCell<Option<FrameTracker>>,
+}
+
+impl PendingExt4 {
+    fn reserve(file: Arc<MappedFile>, offset: u64) -> Result<Backing, isize> {
+        // The invalid leaf stores the address of this descriptor. Its storage
+        // must stay put when the VM records move and support fallible allocation.
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1).map_err(|_| ENOMEM)?;
+        storage.push(Self {
+            file,
+            offset,
+            // SAFETY: page-in runs synchronously on the sole user hart.
+            frame: unsafe { UPSafeCell::new(None) },
+        });
+        let slot = storage
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Ok(Backing::PendingExt4(slot))
+    }
+
+    fn fork_pending(&self) -> Result<Backing, isize> {
+        Self::reserve(Arc::clone(&self.file), self.offset)
+    }
+
+    fn ppn(&self) -> Option<PhysPageNum> {
+        self.frame
+            .exclusive_access()
+            .as_ref()
+            .map(|frame| frame.ppn)
+    }
+
+    pub(super) fn load(&self) -> Option<PhysPageNum> {
+        let mut slot = self.frame.exclusive_access();
+        if let Some(frame) = slot.as_ref() {
+            return Some(frame.ppn);
+        }
+        let frame = frame_alloc()?;
+        let bytes = frame.ppn.get_bytes_array().try_into().ok()?;
+        read_mapped_ext4(&self.file, self.offset, bytes).ok()?;
+        let ppn = frame.ppn;
+        *slot = Some(frame);
+        Some(ppn)
+    }
 }
 
 impl Backing {
@@ -47,7 +101,34 @@ impl Backing {
             Self::Anonymous(frame) => Some(frame.ppn),
             Self::Sysv { page, .. } => Some(page.ppn),
             Self::File(page) => Some(page.ppn()),
+            Self::PendingExt4(page) => page[0].ppn(),
             Self::PastEof { .. } => None,
+        }
+    }
+
+    fn has_leaf(&self) -> bool {
+        !matches!(self, Self::PastEof { .. })
+    }
+
+    fn retain_shared(&self) -> Self {
+        match self {
+            Self::Anonymous(frame) => Self::Anonymous(Arc::clone(frame)),
+            Self::Sysv {
+                page,
+                slot,
+                writable,
+            } => Self::Sysv {
+                page: page.clone(),
+                slot: *slot,
+                writable: *writable,
+            },
+            Self::File(page) => Self::File(page.clone()),
+            Self::PastEof { may_write } => Self::PastEof {
+                may_write: *may_write,
+            },
+            Self::PendingExt4(_) => {
+                unreachable!("private EXT4 mapping cannot share a pending page")
+            }
         }
     }
 }
@@ -58,10 +139,22 @@ impl PartialEq for Backing {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
 enum FutexMapping {
     AddressSpace { token: usize, private: bool },
     SharedPage(Backing),
+}
+
+impl Clone for FutexMapping {
+    fn clone(&self) -> Self {
+        match self {
+            Self::AddressSpace { token, private } => Self::AddressSpace {
+                token: *token,
+                private: *private,
+            },
+            Self::SharedPage(backing) => Self::SharedPage(backing.retain_shared()),
+        }
+    }
 }
 
 /// For shared mappings the key pins the backing page and uses a byte offset.
@@ -88,7 +181,7 @@ impl FutexKey {
                 .find(|page| page.addr == address - offset)
                 .ok_or(-14isize)?;
             return Ok(Self {
-                mapping: FutexMapping::SharedPage(page.backing.clone()),
+                mapping: FutexMapping::SharedPage(page.backing.retain_shared()),
                 position: offset,
             });
         }
@@ -108,21 +201,24 @@ struct UserPage {
 
 impl UserPage {
     fn map(&self, table: &mut PageTable, resident: bool) {
-        if self.prot != 0
-            && let Some(ppn) = self.backing.ppn()
-        {
-            let vpn = VirtAddr::from(self.addr).floor();
-            let flags = leaf_flags(self.prot);
+        if self.prot == 0 {
+            return;
+        }
+        let vpn = VirtAddr::from(self.addr).floor();
+        let flags = leaf_flags(self.prot);
+        if let Some(ppn) = self.backing.ppn() {
             if self.file_mapping && !resident {
                 table.defer_file(vpn, ppn, flags);
             } else {
                 table.map(vpn, ppn, flags);
             }
+        } else if let Backing::PendingExt4(page) = &self.backing {
+            table.defer_ext4(vpn, &page[0], flags);
         }
     }
 
     fn unmap(&self, table: &mut PageTable) {
-        if self.prot != 0 && self.backing.ppn().is_some() {
+        if self.prot != 0 && self.backing.has_leaf() {
             table.unmap(VirtAddr::from(self.addr).floor());
         }
     }
@@ -255,6 +351,16 @@ impl UserPages {
                         fresh.push(page.map_or(Backing::PastEof { may_write }, Backing::File));
                     },
                 )?;
+            } else if let Some(source) = map_private_ext4(file.fd)? {
+                let source = Arc::new(source);
+                for index in 0..count {
+                    let offset = (file.offset + index * PAGE) as u64;
+                    fresh.push(if offset < source.size() {
+                        PendingExt4::reserve(Arc::clone(&source), offset)?
+                    } else {
+                        Backing::PastEof { may_write: true }
+                    });
+                }
             } else {
                 private_file_pages(file.fd, file.offset, count, |page| {
                     fresh.push(page.map_or(Backing::PastEof { may_write: true }, |frame| {
@@ -294,11 +400,14 @@ impl GuestVm {
         let prot = self.layout.page_prot(addr)?;
         let page = addr & !(PAGE - 1);
         if prot & access != 0
-            && self
-                .pages
-                .entries
-                .iter()
-                .any(|p| p.addr == page && matches!(p.backing, Backing::PastEof { .. }))
+            && self.pages.entries.iter().any(|p| {
+                p.addr == page
+                    && match &p.backing {
+                        Backing::PastEof { .. } => true,
+                        Backing::PendingExt4(page) => page[0].ppn().is_none(),
+                        _ => false,
+                    }
+            })
         {
             Some((7, 2)) // SIGBUS, BUS_ADRERR
         } else {
@@ -371,7 +480,7 @@ impl GuestVm {
                 .ok_or(ENOMEM)?;
         }
         for page in &self.pages.entries {
-            if page.prot != 0 && page.backing.ppn().is_some() {
+            if page.prot != 0 && page.backing.has_leaf() {
                 child
                     .prepare_leaf(VirtAddr::from(page.addr).floor())
                     .ok_or(ENOMEM)?;
@@ -379,7 +488,7 @@ impl GuestVm {
         }
         for parent in &self.pages.entries {
             let backing = if self.layout.page_shared(parent.addr) {
-                parent.backing.clone()
+                parent.backing.retain_shared()
             } else if let Some(ppn) = parent.backing.ppn() {
                 let frame = frame_alloc().ok_or(ENOMEM)?;
                 frame
@@ -387,8 +496,10 @@ impl GuestVm {
                     .get_bytes_array()
                     .copy_from_slice(ppn.get_bytes_array());
                 Backing::Anonymous(Arc::new(frame))
+            } else if let Backing::PendingExt4(page) = &parent.backing {
+                page[0].fork_pending()?
             } else {
-                parent.backing.clone()
+                parent.backing.retain_shared()
             };
             let prot = self
                 .layout
@@ -615,8 +726,7 @@ impl GuestVm {
                 .map_err(|_| ENOMEM)?;
             for addr in addresses.clone() {
                 let vpn = VirtAddr::from(addr).floor();
-                table.resolve_file(vpn, PTEFlags::empty());
-                if !table.prefault_private_write(vpn) {
+                if !table.prefault_lock(vpn) {
                     // POSIX mlock reports EAGAIN if a valid mapping could not
                     // be populated. Already populated pages keep their data.
                     return Err(-11);

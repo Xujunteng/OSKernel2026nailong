@@ -16,8 +16,8 @@ mod virtio_blk;
 #[cfg(feature = "disk-suite")]
 pub(crate) use rv_vfs::{
     PinnedFilePage, commit_exec, discard_file_waiters, exec_identity, exit_files, file_syscall,
-    fork_files, load_user_bytes, private_file_pages, read_exec, read_exec_cached, read_syslog,
-    start_case, sysinfo,
+    fork_files, load_user_bytes, map_private_ext4, private_file_pages, read_exec, read_exec_cached,
+    read_mapped_ext4, read_syslog, start_case, sysinfo,
 };
 
 #[cfg(feature = "disk-suite")]
@@ -62,7 +62,7 @@ impl core::fmt::Display for Error {
 lazy_static! {
     // SAFETY: boot and user syscall handling use this on one hart, without
     // scheduling during a device operation. No interrupt handler accesses DISK.
-    static ref DISK: UPSafeCell<Option<ext4::MountedVolume<BlockDevice>>> = unsafe { UPSafeCell::new(None) };
+    static ref DISK: UPSafeCell<Option<BlockDevice>> = unsafe { UPSafeCell::new(None) };
 }
 
 /// Discover one legacy MMIO disk, once per boot.
@@ -71,16 +71,14 @@ pub fn init() -> Result<(), Error> {
     if storage.is_some() {
         return Err(Error::AlreadyInitialized);
     }
-    *storage = Some(ext4::MountedVolume::new(
-        BlockDevice::discover().map_err(Error::Device)?,
-    ));
+    *storage = Some(BlockDevice::discover().map_err(Error::Device)?);
     Ok(())
 }
 
 #[cfg(feature = "official")]
 pub(crate) fn official_scripts() -> Result<alloc::vec::Vec<crate::suite::official::Script>, Error> {
     let mut storage = DISK.exclusive_access();
-    let device = storage.as_mut().ok_or(Error::NotInitialized)?.reader_mut();
+    let device = storage.as_mut().ok_or(Error::NotInitialized)?;
     let mut fs = ext4::Ext4::open_quiet(device).map_err(Error::Filesystem)?;
     crate::suite::official::discover(&mut fs).map_err(Error::Filesystem)
 }
@@ -130,7 +128,7 @@ impl ext4::ReadAt for BlockDevice {
 /// all of its contents unless this function succeeds.
 pub fn read_file(path: &str, output: &mut [u8]) -> Result<usize, Error> {
     let mut storage = DISK.exclusive_access();
-    let disk = storage.as_mut().ok_or(Error::NotInitialized)?.reader_mut();
+    let disk = storage.as_mut().ok_or(Error::NotInitialized)?;
     let mut filesystem = ext4::Ext4::open(disk).map_err(Error::Filesystem)?;
     let (inode, length) = filesystem
         .read_file(path, output)
@@ -161,7 +159,7 @@ fn export_bytes(label: &str, bytes: &[u8]) {
 #[cfg(not(feature = "disk-firstcase"))]
 pub fn validate_sector() -> Result<(), Error> {
     let mut storage = DISK.exclusive_access();
-    let disk = storage.as_mut().ok_or(Error::NotInitialized)?.reader_mut();
+    let disk = storage.as_mut().ok_or(Error::NotInitialized)?;
     let mut sector = [0; 512];
     disk.read_sector(2, &mut sector).map_err(Error::Device)?;
     export_bytes("sector", &sector);

@@ -30,6 +30,9 @@ def probe(arch, output, *, name="c_vfs_probe", marker=b"C VFS probe verified byt
                     "-C", "opt-level=2", "-C", "relocation-model=pic",
                     *(f"-Clink-arg={flag}" for flag in flags),
                     str(fixture / f"{name}.rs"), "-o", str(elf)], cwd=ROOT, check=True)
+    if name == "c_file_mapping_probe":
+        (disk_root / "immutable-mapping-data").write_bytes(bytes(
+            (37 * (i // 4096) + i % 4096) % 251 for i in range(128 * 4096 + 2)))
     image = output / "probe.img"
     with image.open("wb") as stream:
         stream.truncate(16 * 1024 * 1024)
