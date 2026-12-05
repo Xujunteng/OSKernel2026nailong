@@ -50,3 +50,22 @@
 四次修复后的原盘用例均由实际 ELF 执行，两次 QEMU 均退出 0。证据位于 `{before-fallocate,after-fallocate}-{rv,la}/` 及 `guest-preallocation-{rv,la}/`。
 
 原盘 `lat_ctx -P 1 -s 32 2 4 8 16 24 32 64 96` 在本轮私有 EXT4 映射候选上，RV 输出 2、4、8 进程行并退出 0，但后续子进程在 `cleanup_overhead` 的 `0x1bedc` 读取管道描述数组时发生页异常。原 ELF 反汇编确认该地址在 `close` 前解引用数组。LA 输出 4、8、16、24 进程行，达到 120 秒来宾期限。暂未证明这些缺项由文件后备数据导致。日志位于 `after-ctx-{rv,la}/`。
+
+## 4 KiB 块读取
+
+RV 和 LA 的单 VirtIO 队列读取完整 4 KiB 时可用一个请求，短区间读写和 flush 继续使用原有协议。8 个扇区全命中时直接从现有 16 项扇区缓存复制。读缺失时发出一个块请求并更新各扇区条目，因而部分命中的块可能再读少量扇区。DMA 完成后直接复制到调用方缓冲区。
+
+前后均以原盘 BusyBox 执行 `sha256sum /musl/lmbench_all`，来宾摘要和宿主 debugfs 对照一致。两架构来宾与 QEMU 均退出 0。统计覆盖引导、程序加载和原文件读取。
+
+| 架构 | VirtIO 读请求，前 → 后 | 扇区数，前 → 后 | 墙钟，前 → 后 |
+| --- | ---: | ---: | ---: |
+| RV | 8,840 → 3,981 | 8,840 → 8,881 | 5.507 s → 1.642 s |
+| LA | 11,606 → 4,443 | 11,606 → 11,667 | 3.079 s → 2.836 s |
+
+相同路径循环的读请求也从 RV 28,372 降至 25,715、LA 5,297 降至 1,361。该循环的两次单轮墙钟分别为 RV 15.401 → 16.009 s 和 LA 10.910 → 12.733 s。单轮原盘 BusyBox 墙钟包含进程启动、文件装载和宿主负载变化。
+
+宿主 EXT4 与 VFS 共 50 项通过。双架构官方配置 locked/offline 构建通过。独立 VFAT 合成盘的写入和重启后复读在两架构均通过。最终配置下原盘 glibc 的 `fallocate01`、`fallocate02` 在 RV 和 LA 各打印 4、8 条 TPASS 并退出 0。
+
+原盘 iozone 顺序读写段 `-t 4 -i 0 -i 1 -r 1k -s 1m` 在预分配前后均打印四项正吞吐值，来宾和 QEMU 均退出 0。子进程累计吞吐中，RV 初次写入 22271.39 → 27966.28 KB/s、读取 26488.00 → 30383.68 KB/s，LA 初次写入 4044.55 → 6110.24 KB/s、读取 4295.63 → 6269.00 KB/s。这是单轮 RAM 文件结果。
+
+证据路径为 `{before-bulk,final-bulk,before-batch,final-batch}-{rv,la}/`、`batch-vfat-verified/`、`final-fallocate-glibc-{rv,la}/` 及 `{before-iozone,after-iozone}-{rv,la}/`。
