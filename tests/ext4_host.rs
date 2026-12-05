@@ -1813,7 +1813,10 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
         );
     };
     entries(root as usize, &[(b"proc", 4), (b"tmp", 4)]);
-    entries(dir as usize, &[(b".", 4), (b"..", 4), (b"mounts", 8)]);
+    entries(
+        dir as usize,
+        &[(b".", 4), (b"..", 4), (b"mounts", 8), (b"sys", 4)],
+    );
     HostUser::store(32, b"meminfo\0").unwrap();
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 56, [dir as usize, 32, 0, 0, 0, 0]),
