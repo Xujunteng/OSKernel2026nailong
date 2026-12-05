@@ -179,16 +179,17 @@ impl Task {
     }
 }
 
-// Keep the per-signal ABI data out of the kernel stack. run() borrows this
-// table exclusively for the duration of each single-hart suite case.
+// Keep per-process tables off the boot stack. run() borrows them exclusively
+// for one single-hart suite case at a time.
 static mut SIGNAL_ACTIONS: [Actions; LIMIT] = [Actions::EMPTY; LIMIT];
+static mut PROCESS_CPU: [CpuTimes; LIMIT] = [CpuTimes::ZERO; LIMIT];
 
 struct Tasks<'a> {
     slots: &'a mut [Task; TASKS],
     actions: &'a mut [Actions; LIMIT],
     active: usize,
     // A process owns this total across worker exits and exec, up to its final reap.
-    process_cpu: [CpuTimes; LIMIT],
+    process_cpu: &'a mut [CpuTimes; LIMIT],
     // Start of the current CPU turn, shared by all syscalls in this turn.
     scheduled_at: u64,
     reschedule_after_dispatch: bool,
@@ -202,7 +203,9 @@ impl<'a> Tasks<'a> {
         context: Context,
         mapping: ImageMapping,
         actions: &'a mut [Actions; LIMIT],
+        process_cpu: &'a mut [CpuTimes; LIMIT],
     ) -> Self {
+        process_cpu.fill(CpuTimes::ZERO);
         // Only the boot hart enters a case. Keep the saved GPR/FPU contexts out of the trap stack.
         static mut SLOTS: [Task; TASKS] = [const { Task::EMPTY }; TASKS];
         let slots = unsafe { &mut *addr_of_mut!(SLOTS) };
@@ -222,7 +225,7 @@ impl<'a> Tasks<'a> {
         Self {
             slots,
             active: 0,
-            process_cpu: [CpuTimes::ZERO; LIMIT],
+            process_cpu,
             scheduled_at: constant_clock::ticks(),
             reschedule_after_dispatch: false,
             kernel_slice: None,
@@ -672,8 +675,13 @@ pub(super) fn run(
     let budget = (u128::from(hz) * fs.user_timeout_ms as u128).div_ceil(1000);
     let case_limit = constant_clock::ticks().saturating_add(budget.min(u64::MAX.into()) as u64);
     // SAFETY: only one case can own the boot hart and run PLV3 at a time.
-    let actions = unsafe { &mut *addr_of_mut!(SIGNAL_ACTIONS) };
-    let mut tasks = Tasks::new(root, context, mapping, actions);
+    let (actions, process_cpu) = unsafe {
+        (
+            &mut *addr_of_mut!(SIGNAL_ACTIONS),
+            &mut *addr_of_mut!(PROCESS_CPU),
+        )
+    };
+    let mut tasks = Tasks::new(root, context, mapping, actions, process_cpu);
     let mut root_stop = None;
     let mut root_session = tasks.slots[0].sid;
     let mut release_detached = false;
