@@ -20,9 +20,9 @@ const CLONE_DETACHED: usize = 0x40_0000; // obsolete, ignored by Linux
 const THREAD_SHARING: usize = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
 // Fork duplicates an address space and fd table; threads share both. Keep the
 // existing budget for child processes and separately cap all resident tasks
-// (including the case root) at 32, or 2 MiB of 64 KiB kernel stacks.
+// (including the case root) to a 4 MiB budget for 64 KiB kernel stacks.
 const MAX_CHILD_PROCESSES: usize = 8;
-const MAX_CASE_TASKS: usize = 32;
+const MAX_CASE_TASKS: usize = (4 * 1024 * 1024) / crate::config::KERNEL_STACK_SIZE;
 
 pub(crate) fn clone_process(args: [usize; 6]) -> isize {
     let [flags, stack, parent_tid, tls, child_tid, _] = args;
