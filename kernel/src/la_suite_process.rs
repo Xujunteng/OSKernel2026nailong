@@ -25,11 +25,11 @@ mod socket;
 // Leaders need an image-pool slot; workers only need a task context.
 // The extra contexts remain available even with a full process table.
 const TASKS: usize = LIMIT + 24;
-#[path = "la_suite_altstack.rs"]
-mod altstack;
+use crate::linux_altstack as altstack;
 #[path = "la_suite_job_control.rs"]
 mod job_control;
-use altstack::AltStack;
+// arch/loongarch/include/uapi/asm/signal.h
+type AltStack = altstack::AltStack<4096>;
 #[path = "la_suite_platform.rs"]
 mod platform;
 #[path = "la_suite_sigframe.rs"]
@@ -889,9 +889,13 @@ pub(super) fn run(
                     }
                 }
                 132 => {
-                    let value = task
-                        .altstack
-                        .syscall(args[0], args[1], task.context.regs[3]);
+                    let value = task.altstack.syscall(
+                        args[0],
+                        args[1],
+                        task.context.regs[3],
+                        UserMemory::load,
+                        UserMemory::store,
+                    );
                     task.complete_syscall(value.map_or_else(|error| error, |()| 0));
                     continue;
                 }

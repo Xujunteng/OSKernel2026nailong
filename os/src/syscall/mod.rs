@@ -77,6 +77,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         129 => signals::kill(args[0], args[1]),
         130 => signals::tkill(None, args[0], args[1]),
         131 => signals::tkill(Some(args[0] as i32), args[1], args[2]),
+        132 => signals::sigaltstack(args[0], args[1]),
         133 => signals::sigsuspend(args[0], args[1]),
         134 => signals::sigaction(args),
         135 => child_signal::sigprocmask(args),

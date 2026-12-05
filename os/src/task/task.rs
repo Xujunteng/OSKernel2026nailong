@@ -11,6 +11,10 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::RefMut;
 
+// RV64 uses the asm-generic MINSIGSTKSZ.
+#[cfg(feature = "disk-suite")]
+pub(crate) type SignalStack = crate::linux_altstack::AltStack<2048>;
+
 pub struct TaskControlBlock {
     // immutable
     pub pid: Arc<PidHandle>,
@@ -56,6 +60,8 @@ pub struct TaskControlBlockInner {
     pub(crate) wait_group: Option<Arc<PidHandle>>,
     #[cfg(feature = "disk-suite")]
     pub(crate) signals: super::disk_suite::signals::ThreadSignals,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) altstack: SignalStack,
 }
 
 impl TaskControlBlockInner {
@@ -176,6 +182,8 @@ impl TaskControlBlock {
                     wait_group: None,
                     #[cfg(feature = "disk-suite")]
                     signals: Default::default(),
+                    #[cfg(feature = "disk-suite")]
+                    altstack: SignalStack::DISABLED,
                 })
             },
         };
@@ -208,6 +216,7 @@ impl TaskControlBlock {
         {
             inner.clear_child_tid = 0;
             inner.signals.exec();
+            inner.altstack = SignalStack::DISABLED;
         }
         // substitute memory_set
         inner.memory_set = memory_set;
@@ -302,6 +311,12 @@ impl TaskControlBlock {
                     wait_group: None,
                     #[cfg(feature = "disk-suite")]
                     signals: parent.signals.child(thread),
+                    #[cfg(feature = "disk-suite")]
+                    altstack: if thread {
+                        SignalStack::DISABLED
+                    } else {
+                        parent.altstack
+                    },
                 })
             },
         })

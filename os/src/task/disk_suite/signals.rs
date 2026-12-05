@@ -4,7 +4,7 @@
 use super::{RUN, Run, child_signal::SIGCHLD, signal_frame};
 use crate::disk::load_user_bytes;
 use crate::linux_times::{CpuTimes, clock_ticks};
-use crate::mm::copy_to_user;
+use crate::mm::{copy_from_user, copy_to_user};
 use crate::sync::UPSafeCell;
 use crate::task::task::TaskControlBlockInner;
 use crate::task::{TaskStatus, current_task, manager};
@@ -16,14 +16,14 @@ pub(super) const UNMASKABLE: u64 = bit(9) | bit(19);
 const SIGALRM: usize = 14;
 const SA_NOCLDWAIT: usize = 2;
 const SA_RESTORER: usize = 0x04000000;
+const SA_ONSTACK: usize = 0x08000000;
 const SA_RESTART: usize = 0x10000000;
 const SA_NODEFER: usize = 0x40000000;
 const SA_RESETHAND: usize = 0x80000000;
 const SIG_IGN: usize = 1;
-// These also include SA_NOCLDSTOP (no job control), SA_SIGINFO and SA_ONSTACK
-// (the suite currently has no alternate stack to switch to).
+// The remaining bits are SA_NOCLDSTOP and SA_SIGINFO.
 const SUPPORTED_FLAGS: usize =
-    1 | SA_NOCLDWAIT | 4 | SA_RESTORER | 0x08000000 | SA_RESTART | SA_NODEFER | SA_RESETHAND;
+    1 | SA_NOCLDWAIT | 4 | SA_RESTORER | SA_ONSTACK | SA_RESTART | SA_NODEFER | SA_RESETHAND;
 
 const fn bit(n: usize) -> u64 {
     1u64 << (n - 1)
@@ -583,6 +583,23 @@ pub(crate) fn begin_poll_mask(address: usize, size: usize) -> Result<Option<u64>
     replace_user_mask(address, size).map(Some)
 }
 
+pub(crate) fn sigaltstack(new: usize, old: usize) -> isize {
+    let task = current_task().unwrap();
+    let mut inner = task.inner_exclusive_access();
+    let token = inner.get_user_token();
+    let sp = inner.get_trap_cx().x[2];
+    inner
+        .altstack
+        .syscall(
+            new,
+            old,
+            sp,
+            |addr, bytes| copy_from_user(token, addr as *const u8, bytes).ok_or(-14),
+            |addr, bytes| copy_to_user(token, addr as *mut u8, bytes).ok_or(-14),
+        )
+        .map_or_else(|error| error, |()| 0)
+}
+
 pub(crate) fn sigsuspend(address: usize, size: usize) -> isize {
     let old = match replace_user_mask(address, size) {
         Ok(mask) => mask,
@@ -646,16 +663,15 @@ fn install_handler(
     action: Action,
     restore_mask: u64,
 ) -> Result<(), isize> {
-    let token = inner.get_user_token();
     let restore = (action.flags & SA_RESTORER != 0).then_some(action.restorer);
     signal_frame::install(
-        inner.get_trap_cx(),
-        token,
+        inner,
         signo,
         info,
         action.handler,
         restore,
         restore_mask,
+        action.flags & SA_ONSTACK != 0,
     )?;
     if action.flags & SA_RESETHAND != 0 {
         inner.signals.actions.exclusive_access().actions[signo - 1] = Action::default();
@@ -737,8 +753,7 @@ pub(crate) fn sigreturn() -> ! {
     let ok = {
         let t = current_task().unwrap();
         let mut inner = t.inner_exclusive_access();
-        let token = inner.get_user_token();
-        match signal_frame::restore(inner.get_trap_cx(), token) {
+        match signal_frame::restore(&mut inner) {
             Ok(mask) => {
                 inner.signals.blocked = mask & !UNMASKABLE;
                 true

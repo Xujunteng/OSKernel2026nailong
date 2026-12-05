@@ -3,8 +3,7 @@
 #![no_std]
 #![no_main]
 
-#[cfg(target_arch = "loongarch64")]
-mod b_la_altstack;
+mod b_altstack;
 #[cfg(target_arch = "loongarch64")]
 mod b_la_job_control;
 #[cfg(target_arch = "loongarch64")]
@@ -72,9 +71,7 @@ fn sys4(id: usize, a: isize, b: isize, c: isize, d: isize) -> isize {
     rc
 }
 
-#[cfg(target_arch = "loongarch64")]
 struct Stdout;
-#[cfg(target_arch = "loongarch64")]
 impl core::fmt::Write for Stdout {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         if sys(64, 1, s.as_ptr() as isize, s.len() as isize) == s.len() as isize {
@@ -281,8 +278,7 @@ fn child_after_exec() {
     let child = fork();
     if child == 0 {
         check(group(0) == parent && set_group(parent, 0) == -3, 20);
-        #[cfg(target_arch = "loongarch64")]
-        b_la_altstack::enable();
+        b_altstack::enable();
         let path = c"/b_pgroup";
         let argv = [path.as_ptr() as isize, c"child".as_ptr() as isize, 0];
         let env = [0isize];
@@ -387,8 +383,7 @@ fn group_selection() {
 extern "C" fn probe_main(sp: *const usize) -> ! {
     // The second argument identifies the post-exec child.
     if unsafe { sp.read() } == 2 {
-        #[cfg(target_arch = "loongarch64")]
-        b_la_altstack::expect_disabled();
+        b_altstack::expect_disabled();
         send(1);
         receive(0);
         finish(0)
@@ -405,9 +400,10 @@ extern "C" fn probe_main(sp: *const usize) -> ! {
             8,
         );
         #[cfg(target_arch = "loongarch64")]
+        b_la_sigpending::verify();
+        b_altstack::verify();
+        #[cfg(target_arch = "loongarch64")]
         {
-            b_la_sigpending::verify();
-            b_la_altstack::verify();
             b_la_job_control::verify();
             la_wait::verify();
             b_la_wait4_usage::verify();

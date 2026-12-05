@@ -55,6 +55,9 @@ mod entropy;
 mod ipv4;
 mod lang_items;
 #[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_altstack.rs"]
+mod linux_altstack;
+#[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_exec.rs"]
 mod linux_exec;
 #[cfg(feature = "disk-suite")]

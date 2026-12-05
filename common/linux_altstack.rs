@@ -1,22 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Per-thread LoongArch LP64 stack_t. The stack grows towards lower addresses.
-use super::{User, UserMemory};
+//! Linux LP64 alternate signal stacks on architectures with downward-growing stacks.
 
 const DISABLE: u32 = 2;
 const ONSTACK: u32 = 1;
 const AUTODISARM: u32 = 1 << 31;
-const MIN_SIZE: usize = 4096; // arch/loongarch/include/uapi/asm/signal.h
-pub(super) const WIRE_SIZE: usize = 24;
+pub(crate) const WIRE_SIZE: usize = 24;
 
 #[derive(Clone, Copy)]
-pub(super) struct AltStack {
+pub(crate) struct AltStack<const MIN_SIZE: usize> {
     base: usize,
     flags: u32,
     size: usize,
 }
 
-impl AltStack {
-    pub(super) const DISABLED: Self = Self {
+impl<const MIN_SIZE: usize> AltStack<MIN_SIZE> {
+    pub(crate) const DISABLED: Self = Self {
         base: 0,
         flags: DISABLE,
         size: 0,
@@ -35,7 +33,7 @@ impl AltStack {
         mode | (self.flags & AUTODISARM)
     }
 
-    pub(super) fn encode(self) -> [u8; WIRE_SIZE] {
+    pub(crate) fn encode(self) -> [u8; WIRE_SIZE] {
         let mut bytes = [0; WIRE_SIZE];
         bytes[..8].copy_from_slice(&self.base.to_le_bytes());
         bytes[8..12].copy_from_slice(&self.flags.to_le_bytes());
@@ -43,7 +41,7 @@ impl AltStack {
         bytes
     }
 
-    pub(super) fn install(&mut self, bytes: &[u8; WIRE_SIZE], sp: usize) -> Result<(), isize> {
+    pub(crate) fn install(&mut self, bytes: &[u8; WIRE_SIZE], sp: usize) -> Result<(), isize> {
         if self.on_stack(sp) {
             return Err(-1);
         }
@@ -65,23 +63,30 @@ impl AltStack {
         Ok(())
     }
 
-    pub(super) fn syscall(&mut self, new: usize, old: usize, sp: usize) -> Result<(), isize> {
+    pub(crate) fn syscall(
+        &mut self,
+        new: usize,
+        old: usize,
+        sp: usize,
+        load: impl FnOnce(usize, &mut [u8]) -> Result<(), isize>,
+        store: impl FnOnce(usize, &[u8]) -> Result<(), isize>,
+    ) -> Result<(), isize> {
         let previous = Self {
             flags: self.status(sp),
             ..*self
         };
         if new != 0 {
             let mut bytes = [0; WIRE_SIZE];
-            UserMemory::load(new, &mut bytes)?;
+            load(new, &mut bytes)?;
             self.install(&bytes, sp)?;
         }
         if old != 0 {
-            UserMemory::store(old, &previous.encode())?;
+            store(old, &previous.encode())?;
         }
         Ok(())
     }
 
-    pub(super) fn frame_address(
+    pub(crate) fn frame_address(
         self,
         sp: usize,
         use_alt: bool,
@@ -94,7 +99,7 @@ impl AltStack {
         } else {
             sp
         };
-        let address = (top & !15).checked_sub(frame_size)?;
+        let address = top.checked_sub(frame_size)? & !15;
         // A nested frame must fit even when this particular handler lacks SA_ONSTACK.
         if (nested || switch) && address <= self.base {
             return None;
@@ -102,7 +107,7 @@ impl AltStack {
         Some(address)
     }
 
-    pub(super) fn after_delivery(&mut self) {
+    pub(crate) fn after_delivery(&mut self) {
         if self.flags & AUTODISARM != 0 {
             *self = Self::DISABLED;
         }
