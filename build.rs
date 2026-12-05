@@ -36,6 +36,15 @@ fn main() {
             .into_os_string()
     });
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=third_party/la-musl");
+    println!("cargo:rerun-if-changed=scripts/build-la-musl-runtime.py");
+    let status = Command::new("python3")
+        .arg("scripts/build-la-musl-runtime.py")
+        .arg(&cc)
+        .arg(out.join("ld-musl-loongarch-lp64d.so.1"))
+        .status()
+        .expect("run the LA musl user runtime builder");
+    assert!(status.success(), "failed to build the LA musl interpreter");
     if env::var_os("CARGO_FEATURE_LA_GLIBC_RUNTIME").is_some() {
         println!("cargo:rerun-if-changed=third_party/la-glibc-libgcc");
         println!("cargo:rerun-if-changed=scripts/build-la-glibc-runtime.py");

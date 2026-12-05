@@ -3,10 +3,12 @@
 use super::{Ext4, FileState, Metadata, ReadAt, ext4, fat};
 
 const LP64D_NAME: &[u8] = b"ld-musl-riscv64.so.1";
+const LA_LP64D_NAME: &[u8] = b"ld-musl-loongarch-lp64d.so.1";
 const LIBGCC_NAME: &[u8] = b"libgcc_s.so.1";
 const GLIBC_UNWIND: usize = 0;
 const MUSL_LP64D: usize = 1;
-pub(super) const NAMES: [&[u8]; 2] = [LIBGCC_NAME, LP64D_NAME];
+const LA_MUSL_LP64D: usize = 2;
+pub(super) const NAMES: [&[u8]; 3] = [LIBGCC_NAME, LP64D_NAME, LA_LP64D_NAME];
 pub(super) const SLOTS: usize = NAMES.len();
 pub(super) const FIRST_INODE: u32 = fat::FIRST - SLOTS as u32;
 
@@ -106,12 +108,18 @@ impl FileState {
         let loader: &[u8] = match machine {
             EM_RISCV if flags & EF_RISCV_FLOAT_ABI == 0 => b"ld-musl-riscv64-sf.so.1",
             EM_RISCV if flags & EF_RISCV_FLOAT_ABI == 4 => LP64D_NAME,
-            EM_LOONGARCH if flags == 0x43 => b"ld-musl-loongarch-lp64d.so.1",
+            EM_LOONGARCH if flags == 0x43 => LA_LP64D_NAME,
             _ => return Ok(()),
         };
         if need_lib || need_lib64 {
             match fs.child(lib.inode, loader) {
                 Ok(_) => (),
+                Err(NotFound) if need_lib64 && lp64d.is_some() => {
+                    self.runtimes[LA_MUSL_LP64D] = lp64d.map(|bytes| RuntimeFile {
+                        parent: lib.inode,
+                        bytes,
+                    });
+                }
                 Err(NotFound) => {
                     self.add_symlink(lib.inode, loader, "libc.so")
                         .map_err(|_| ext4::Error::Io)?;
@@ -182,12 +190,13 @@ impl FileState {
     pub(crate) fn install_la_runtimes<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
+        musl: &'static [u8],
         unwind: Option<&'static [u8]>,
     ) -> Result<(), ext4::Error> {
         use ext4::Error::{NotDirectory, NotFound, SymlinkLoop};
         const LOADER: &[u8] = b"ld-linux-loongarch-lp64d.so.1";
         const LOADER_PATH: &str = "/glibc/lib/ld-linux-loongarch-lp64d.so.1";
-        self.install_split_musl(fs, EM_LOONGARCH, None)?;
+        self.install_split_musl(fs, EM_LOONGARCH, Some(musl))?;
         // A native interpreter directory (including a dangling entry) belongs
         // to the disk. Only supply paths for the split installation.
         match fs.child(ext4::ROOT, b"lib64") {

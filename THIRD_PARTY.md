@@ -121,3 +121,5 @@ LoongArch 的 GNU 用户态 `libgcc_s.so.1` 从 GCC 13.2.0 源码随内核离线
 2026-12-03，LA iozone 的用户映像、按需匿名页、写时复制与 System V 共享内存由团队在已有 LA 页表和 VM 实现上扩展，采用 GPL-3.0-only。RV 与 LA 共用原有 RV 的 asm-generic 64 位 IPC 元数据布局和验证，测试复用仓库的 RV 用户态探针。原盘 iozone 和解释器用于本地验证。[原盘复跑](docs/b-rv-musl-iozone.md) · [Linux 共享内存接口](https://man7.org/linux/man-pages/man2/shmat.2.html)
 
 2026-12-04，C 的 RAM 普通文件创建与双架构映射同步为团队 GPL-3.0-only 实现。创建权限掩码和 msync 参数、映射范围语义对照 Linux v6.12。探针为本队源码，原盘 LTP 未改动。 [Linux 文件创建](https://github.com/torvalds/linux/blob/v6.12/fs/namei.c) · [Linux 映射同步](https://github.com/torvalds/linux/blob/v6.12/mm/msync.c)
+
+LA 的分目录 musl 安装缺少标准 PT_INTERP 入口时，内核提供从 musl 1.2.5 源码离线构建的 LP64D 动态解释器。源包和 COPYRIGHT 位于 third_party/la-musl，与历史盘 libc 版本相同。依照 Linux 的按线程调度接口，四个 sched_* 包装函数通过 musl 的内部 syscall 宏调用内核并转换 errno。该适配沿用 musl 的 MIT 许可。原盘的程序、libc 文件和已有解释器条目均保留。源包 SHA-256 为 a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4。[musl 1.2.5 源码](https://musl.libc.org/releases/musl-1.2.5.tar.gz) · [发行说明](https://www.openwall.com/lists/musl/2024/03/01/2) · [Linux 调度接口](https://man7.org/linux/man-pages/man2/sched_setscheduler.2.html)

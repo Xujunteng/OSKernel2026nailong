@@ -1230,7 +1230,9 @@ fn la_split_glibc_exposes_the_interpreter_and_its_separate_system_search_path() 
         let mut fs = Ext4::open(&mut image).unwrap();
         let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
         files.start_case(&mut fs, 2, None).unwrap();
-        files.install_la_runtimes(&mut fs, Some(&[42; 64])).unwrap();
+        files
+            .install_la_runtimes(&mut fs, &[23; 64], Some(&[42; 64]))
+            .unwrap();
         for &(path, want) in expected {
             let mut header = [0u8; 64];
             let file = files
@@ -1245,7 +1247,7 @@ fn la_split_glibc_exposes_the_interpreter_and_its_separate_system_search_path() 
         Image(base.clone()),
         &[
             (INTERP, Ok(4)),
-            (MUSL, Ok(3)),
+            (MUSL, Ok(23)),
             (LIBRARY, Ok(4)),
             ("/usr/lib64/libgcc_s.so.1", Ok(42)),
             ("/glibc/lib/libgcc_s.so.1", Ok(42)),
@@ -1270,6 +1272,21 @@ fn la_split_glibc_exposes_the_interpreter_and_its_separate_system_search_path() 
         check(Image(image), &[("/usr/lib64/libgcc_s.so.1", want)]);
     }
 
+    // Both an explicit musl interpreter and a dangling link take precedence.
+    // The separate libc file on the read-only disk remains directly accessible.
+    for (ino, kind, want) in [(4, 1, Ok(4)), (9, 7, Err(-2))] {
+        let mut image = base.clone();
+        directory(
+            &mut image,
+            9,
+            &[
+                (3, 1, b"libc.so"),
+                (ino, kind, b"ld-musl-loongarch-lp64d.so.1"),
+            ],
+        );
+        check(Image(image), &[(MUSL, want), ("/musl/lib/libc.so", Ok(3))]);
+    }
+
     // The disk owns native /lib64 and any same-named loader under the split musl directory.
     for (ino, kind) in [(10, 2), (9, 7)] {
         let mut native = base.clone();
@@ -1280,7 +1297,7 @@ fn la_split_glibc_exposes_the_interpreter_and_its_separate_system_search_path() 
     directory(&mut occupied, 9, &[(3, 1, b"libc.so"), (9, 7, NAME)]);
     check(
         Image(occupied),
-        &[(INTERP, Err(-2)), (MUSL, Ok(3)), (LIBRARY, Ok(4))],
+        &[(INTERP, Err(-2)), (MUSL, Ok(23)), (LIBRARY, Ok(4))],
     );
 
     // Real /usr may accept an absent lib64 entry, but an existing directory or
@@ -1312,7 +1329,7 @@ fn la_split_glibc_exposes_the_interpreter_and_its_separate_system_search_path() 
         incompatible[6 * 4096 + 48] = flags;
         check(
             Image(incompatible),
-            &[(INTERP, Err(-2)), (LIBRARY, Err(-2)), (MUSL, Ok(3))],
+            &[(INTERP, Err(-2)), (LIBRARY, Err(-2)), (MUSL, Ok(23))],
         );
     }
 }
