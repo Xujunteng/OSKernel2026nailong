@@ -28,6 +28,9 @@ pub(crate) mod usage;
 pub(crate) use process::{clone_process, wait4};
 
 static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
+// SAFETY: only the boot supervisor and synchronous exec touch the staging
+// buffer. This key describes its main-image prefix, not interpreter scratch.
+static CACHED_ELF: UPSafeCell<Option<(u32, usize)>> = unsafe { UPSafeCell::new(None) };
 // SAFETY: exec does not schedule, and the suite activates a single guest hart.
 static EXEC_INPUT: UPSafeCell<crate::linux_exec::ExecInput> =
     unsafe { UPSafeCell::new(crate::linux_exec::ExecInput::EMPTY) };
@@ -50,7 +53,11 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         // before scheduling it. Only one synchronous exec can now use ELF.
         let buffer = unsafe { &mut *addr_of_mut!(ELF) };
         let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
-        let exe = headers.resolve(path, buffer, disk::read_exec)?;
+        let mut cached = CACHED_ELF.exclusive_access();
+        let exe = headers.resolve(path, buffer, |name, output| {
+            disk::read_exec_cached(name, output, &mut cached)
+        })?;
+        drop(cached);
         // For a shebang this is the script interpreter; for a dynamic ELF
         // it is the main program, independently of its requested PT_INTERP.
         let identity = disk::exec_identity(exe.path)?;
@@ -141,6 +148,7 @@ pub(crate) fn run() -> ! {
 }
 
 fn run_case(case: &Case) -> Outcome {
+    *CACHED_ELF.exclusive_access() = None;
     // SAFETY: only called on the boot stack. The task receives copied user pages.
     let buffer = unsafe { &mut *addr_of_mut!(ELF) };
     let length = match disk::read_file(case.path, buffer) {

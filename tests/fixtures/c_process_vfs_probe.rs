@@ -185,7 +185,11 @@ fn locked_mapping() {
     expect(sys(227, [base, PAGE, 6, 0, 0, 0]), -16, 145);
     unmap(base, PAGE, 146);
     let tail = base + 2 * PAGE;
-    expect(sys(222, [tail, PAGE, 3, 0x32, usize::MAX, 0]), tail as isize, 147);
+    expect(
+        sys(222, [tail, PAGE, 3, 0x32, usize::MAX, 0]),
+        tail as isize,
+        147,
+    );
     expect(sys(227, [middle, 2 * PAGE, 6, 0, 0, 0]), 0, 148);
     expect(sys(222, [base, PAGE, 3, 0x100022, usize::MAX, 0]), map, 149);
     expect(sys(227, [base, PAGE, 6, 0, 0, 0]), 0, 150);
@@ -355,18 +359,42 @@ extern "C" fn _start() -> ! {
     expect(failed, -2, 58);
     expect(sys(25, [4, 1, 0, 0, 0, 0]), 1, 59);
     getcwd(b"/parent\0", 60);
-    sys(
-        221,
-        [
-            path.as_ptr() as usize,
-            argv.as_ptr() as usize,
-            envp.as_ptr() as usize,
-            0,
-            0,
-            0,
-        ],
-    );
-    finish(61)
+    // Exec the immutable image twice from separate children in one case.
+    // The second child may reuse the staging bytes, but still gets a fresh
+    // address space and the same close-on-exec behavior.
+    for _ in 0..2 {
+        expect(sys(62, [fd, 0, 0, 0, 0, 0]), 0, 65);
+        let child = sys(220, [17, 0, 0, 0, 0, 0]);
+        if child < 0 {
+            finish(66);
+        }
+        if child == 0 {
+            sys(
+                221,
+                [
+                    path.as_ptr() as usize,
+                    argv.as_ptr() as usize,
+                    envp.as_ptr() as usize,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+            finish(61);
+        }
+        let mut status = -1i32;
+        expect(
+            sys(
+                260,
+                [child as usize, &mut status as *mut i32 as usize, 0, 0, 0, 0],
+            ),
+            child,
+            67,
+        );
+        expect(status as isize, 0, 68);
+        expect(sys(25, [4, 1, 0, 0, 0, 0]), 1, 69);
+    }
+    finish(0)
 }
 
 #[cfg(exec_child)]

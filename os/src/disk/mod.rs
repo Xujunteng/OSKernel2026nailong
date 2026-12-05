@@ -16,7 +16,8 @@ mod virtio_blk;
 #[cfg(feature = "disk-suite")]
 pub(crate) use rv_vfs::{
     PinnedFilePage, commit_exec, discard_file_waiters, exec_identity, exit_files, file_syscall,
-    fork_files, load_user_bytes, private_file_pages, read_exec, read_syslog, start_case, sysinfo,
+    fork_files, load_user_bytes, private_file_pages, read_exec, read_exec_cached, read_syslog,
+    start_case, sysinfo,
 };
 
 #[cfg(feature = "disk-suite")]
