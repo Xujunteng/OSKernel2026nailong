@@ -34,19 +34,26 @@ enum Backing {
     Empty,
     // A private anonymous page whose first hardware access was a read.
     Zero,
-    PastEof,
+    PastEof { may_write: bool },
     Shm(u16, u8),
     // Nonzero frame ID in the private arena.
     Anon(u16),
+    DeferredPrivateFile(u16),
     Shared(u16),
     // One pin per mapping, independent of any descriptor's lifetime.
-    File { slot: u16, may_write: bool },
+    File { slot: u16, flags: u8 },
 }
+
+const FILE_MAY_WRITE: u8 = 1;
+const FILE_DEFERRED: u8 = 2;
+// Keep the per-page representation compact for all 416 process slots.
+const _: () = assert!(core::mem::size_of::<Backing>() == 4);
 
 impl Backing {
     fn address(self, refs: &FramePool) -> Option<NonNull<u8>> {
         match self {
-            Self::Empty | Self::PastEof => None,
+            Self::Empty | Self::PastEof { .. } | Self::DeferredPrivateFile(_) => None,
+            Self::File { flags, .. } if flags & FILE_DEFERRED != 0 => None,
             Self::Zero => NonNull::new(ZERO.0.as_ptr().cast_mut()),
             Self::Anon(id) | Self::Shared(id) | Self::Shm(id, _) => NonNull::new(data(id)),
             Self::File { slot, .. } => NonNull::new(refs.file_page(slot).address() as *mut u8),
@@ -55,8 +62,8 @@ impl Backing {
 
     fn release(&mut self, refs: &mut FramePool, files: &mut FileState) {
         match core::mem::replace(self, Self::Empty) {
-            Self::Empty | Self::Zero | Self::Shm(_, _) | Self::PastEof => {}
-            Self::Anon(id) | Self::Shared(id) => refs.release(id),
+            Self::Empty | Self::Zero | Self::Shm(_, _) | Self::PastEof { .. } => {}
+            Self::Anon(id) | Self::DeferredPrivateFile(id) | Self::Shared(id) => refs.release(id),
             Self::File { slot, .. } => files.release_file_page(refs.file_page(slot)),
         }
     }
@@ -172,7 +179,7 @@ impl FramePool {
         self.file_pages[usize::from(slot)] = Some(page);
         Backing::File {
             slot,
-            may_write: page.may_write,
+            flags: FILE_DEFERRED | if page.may_write { FILE_MAY_WRITE } else { 0 },
         }
     }
 
@@ -298,7 +305,7 @@ impl Pages {
         if backed.is_some() {
             let reclaimed = self.0[first..last]
                 .iter()
-                .filter(|slot| matches!(slot, Backing::Anon(id) | Backing::Shared(id) if frames.refs.users(*id) == 1))
+                .filter(|slot| matches!(slot, Backing::Anon(id) | Backing::DeferredPrivateFile(id) | Backing::Shared(id) if frames.refs.users(*id) == 1))
                 .count();
             if frames.refs.free + reclaimed < last - first {
                 return Err(ENOMEM);
@@ -329,7 +336,8 @@ impl Pages {
     ) -> Result<(), isize> {
         let slots = &self.0[(range.start - BASE) / PAGE..(range.end - BASE) / PAGE];
         if slots.iter().any(|slot| match slot {
-            Backing::File { may_write, .. } => prot & 2 != 0 && !may_write,
+            Backing::File { flags, .. } => prot & 2 != 0 && flags & FILE_MAY_WRITE == 0,
+            Backing::PastEof { may_write } => prot & 2 != 0 && !may_write,
             Backing::Shm(_, attach) => !frames.shm.allows(frames.task, *attach, prot),
             _ => false,
         }) {
@@ -387,15 +395,32 @@ impl Manager {
     /// private pages read as zero. Only a writer allocates a private frame.
     fn materialize(&mut self, index: usize, write: bool) -> Option<Backing> {
         let slot = self.pages[self.active].0[index];
-        let source = match slot {
+        let (backing, deferred) = match slot {
+            Backing::DeferredPrivateFile(id) => (Backing::Anon(id), true),
+            Backing::File { slot, flags } if flags & FILE_DEFERRED != 0 => (
+                Backing::File {
+                    slot,
+                    flags: flags & !FILE_DEFERRED,
+                },
+                true,
+            ),
+            other => (other, false),
+        };
+        let source = match backing {
             Backing::Empty if !write => {
                 self.pages[self.active].set(index, Backing::Zero);
                 return Some(Backing::Zero);
             }
             Backing::Empty | Backing::Zero if write => None,
             Backing::Anon(id) if write && self.refs.users(id) > 1 => Some(id),
-            Backing::PastEof => return None,
-            other => return Some(other),
+            Backing::PastEof { .. } => return None,
+            other => {
+                if deferred {
+                    self.pages[self.active].set(index, other);
+                    self.mark_refresh(index);
+                }
+                return Some(other);
+            }
         };
         let id = self.refs.allocate()?;
         // SAFETY: the new frame is exclusive; any source remains pinned by
@@ -488,24 +513,26 @@ fn stage_file_pages(
     pending: &mut [Backing],
     refs: &mut FramePool,
 ) -> Result<(), isize> {
-    let (meta, _) =
+    let (meta, may_write) =
         files
             .descriptors
             .mapping_metadata(files.disk, file.fd, shared && prot & 2 != 0)?;
     for (index, slot) in pending.iter_mut().enumerate() {
         let offset = file.offset + index * PAGE;
-        if shared {
+        if offset as u64 >= meta.size {
+            *slot = Backing::PastEof {
+                may_write: !shared || may_write,
+            };
+        } else if shared {
             *slot = refs.file_backing(files.descriptors.map_file_page(
                 files.disk,
                 file.fd,
                 offset,
                 prot & 2 != 0,
             )?);
-        } else if offset as u64 >= meta.size {
-            *slot = Backing::PastEof;
         } else {
             let id = refs.allocate().ok_or(ENOMEM)?;
-            *slot = Backing::Anon(id);
+            *slot = Backing::DeferredPrivateFile(id);
             // SAFETY: this reserved frame is unpublished and exclusively owned by pending.
             let dst = unsafe { &mut *data(id).cast::<[u8; PAGE]>() };
             let count = (meta.size - offset as u64).min(PAGE as u64) as usize;
@@ -580,7 +607,6 @@ pub(super) fn syscall(
                 for (va, page) in r.step_by(PAGE).zip(pending) {
                     let backing = core::mem::replace(page, Backing::Empty);
                     pages.set((va - BASE) / PAGE, backing);
-                    install(space, va, backing, prot, frames.refs);
                 }
                 Ok(())
             }),
@@ -611,8 +637,10 @@ pub(super) fn fork_tid_pages(
             let first = address / PAGE;
             let last = (address + core::mem::size_of::<i32>() - 1) / PAGE;
             for i in (first..=last).filter_map(|p| p.checked_sub(BASE / PAGE)) {
-                if matches!(vm.pages[vm.active].0.get(i), Some(Backing::Anon(_)))
-                    && !pages[..count].contains(&i)
+                if matches!(
+                    vm.pages[vm.active].0.get(i),
+                    Some(Backing::Anon(_) | Backing::DeferredPrivateFile(_))
+                ) && !pages[..count].contains(&i)
                 {
                     pages[count] = i;
                     count += 1;
@@ -636,7 +664,7 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages, files: &mut Fil
             let slot = vm.pages[parent].0[index];
             match slot {
                 Backing::Shared(id) => vm.refs.retain(id),
-                Backing::Anon(id) if tids.0.contains(&index) => {
+                Backing::Anon(id) | Backing::DeferredPrivateFile(id) if tids.0.contains(&index) => {
                     // Split both sides before publishing the child. Its first
                     // dispatch can then deliver CHILD_SETTID even if another
                     // process has consumed every remaining frame in the meantime.
@@ -646,7 +674,7 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages, files: &mut Fil
                     vm.pages[child].set(index, Backing::Anon(frame));
                     continue;
                 }
-                Backing::Anon(id) => {
+                Backing::Anon(id) | Backing::DeferredPrivateFile(id) => {
                     vm.refs.retain(id);
                     if vm.refs.users(id) == 2 {
                         // Revoke the parent's writable leaf before it can run.
@@ -694,7 +722,10 @@ pub(super) fn past_eof_fault(address: usize, ecode: usize) -> bool {
         vm.layouts[task]
             .page_prot(address)
             .is_some_and(|prot| prot & access != 0)
-            && matches!(vm.pages[task].0[(address - BASE) / PAGE], Backing::PastEof)
+            && matches!(
+                vm.pages[task].0[(address - BASE) / PAGE],
+                Backing::PastEof { .. }
+            )
     })
 }
 

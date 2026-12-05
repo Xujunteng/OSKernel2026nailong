@@ -64,9 +64,20 @@ pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
 /// The guest is stopped and trap.S has already switched to the kernel page
 /// table. __restore performs an sfence.vma before retrying the user store.
 #[cfg(feature = "disk-suite")]
-pub(crate) fn handle_private_store(token: usize, address: usize) -> bool {
-    user_buffer::user_buffer_end(address, 1).is_some()
-        && PageTable::from_token(token).resolve_private_store(VirtAddr::from(address).floor())
+pub(crate) fn handle_user_page_fault(token: usize, address: usize, access: u8) -> bool {
+    if user_buffer::user_buffer_end(address, 1).is_none() {
+        return false;
+    }
+    let vpn = VirtAddr::from(address).floor();
+    let table = PageTable::from_token(token);
+    let required = match access {
+        1 => PTEFlags::R,
+        2 => PTEFlags::W,
+        4 => PTEFlags::X,
+        _ => return false,
+    };
+    table.resolve_file(vpn, required)
+        || (required == PTEFlags::W && table.resolve_private_store(vpn))
 }
 
 /// initiate heap allocator, frame allocator and kernel space

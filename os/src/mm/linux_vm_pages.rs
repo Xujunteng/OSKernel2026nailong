@@ -36,7 +36,9 @@ enum Backing {
         writable: bool,
     },
     File(PinnedFilePage),
-    PastEof,
+    PastEof {
+        may_write: bool,
+    },
 }
 
 impl Backing {
@@ -45,7 +47,7 @@ impl Backing {
             Self::Anonymous(frame) => Some(frame.ppn),
             Self::Sysv { page, .. } => Some(page.ppn),
             Self::File(page) => Some(page.ppn()),
-            Self::PastEof => None,
+            Self::PastEof { .. } => None,
         }
     }
 }
@@ -101,18 +103,21 @@ struct UserPage {
     addr: usize,
     backing: Backing,
     prot: u8,
+    file_mapping: bool,
 }
 
 impl UserPage {
-    fn map(&self, table: &mut PageTable) {
+    fn map(&self, table: &mut PageTable, resident: bool) {
         if self.prot != 0
             && let Some(ppn) = self.backing.ppn()
         {
-            table.map(
-                VirtAddr::from(self.addr).floor(),
-                ppn,
-                leaf_flags(self.prot),
-            );
+            let vpn = VirtAddr::from(self.addr).floor();
+            let flags = leaf_flags(self.prot);
+            if self.file_mapping && !resident {
+                table.defer_file(vpn, ppn, flags);
+            } else {
+                table.map(vpn, ppn, flags);
+            }
         }
     }
 
@@ -182,6 +187,7 @@ impl UserPages {
                 .any(|page| match &page.backing {
                     Backing::File(f) => !f.may_write(),
                     Backing::Sysv { writable, .. } => !writable,
+                    Backing::PastEof { may_write } => !may_write,
                     _ => false,
                 })
         {
@@ -202,9 +208,12 @@ impl UserPages {
             .iter_mut()
             .filter(|p| range.contains(&p.addr) && p.prot != prot)
         {
+            let resident = table
+                .translate(VirtAddr::from(page.addr).floor())
+                .is_some_and(|pte| pte.is_valid());
             page.unmap(table);
             page.prot = prot;
-            page.map(table);
+            page.map(table, resident);
         }
         Ok(())
     }
@@ -240,12 +249,18 @@ impl UserPages {
         self.entries.try_reserve(count).map_err(|_| ENOMEM)?;
         if let Some(file) = file {
             if shared {
-                PinnedFilePage::pin_range(file.fd, file.offset, count, prot & 2 != 0, |page| {
-                    fresh.push(Backing::File(page));
-                })?;
+                PinnedFilePage::pin_range(
+                    file.fd,
+                    file.offset,
+                    count,
+                    prot & 2 != 0,
+                    |page, may_write| {
+                        fresh.push(page.map_or(Backing::PastEof { may_write }, Backing::File));
+                    },
+                )?;
             } else {
                 private_file_pages(file.fd, file.offset, count, |page| {
-                    fresh.push(page.map_or(Backing::PastEof, |frame| {
+                    fresh.push(page.map_or(Backing::PastEof { may_write: true }, |frame| {
                         Backing::Anonymous(Arc::new(frame))
                     }));
                 })?;
@@ -269,8 +284,9 @@ impl UserPages {
                 addr,
                 backing,
                 prot,
+                file_mapping: file.is_some(),
             };
-            page.map(table);
+            page.map(table, false);
             self.entries.push(page);
         }
         Ok(())
@@ -287,7 +303,7 @@ impl GuestVm {
                 .pages
                 .entries
                 .iter()
-                .any(|p| p.addr == page && matches!(p.backing, Backing::PastEof))
+                .any(|p| p.addr == page && matches!(p.backing, Backing::PastEof { .. }))
         {
             Some((7, 2)) // SIGBUS, BUS_ADRERR
         } else {
@@ -377,7 +393,7 @@ impl GuestVm {
                     .copy_from_slice(ppn.get_bytes_array());
                 Backing::Anonymous(Arc::new(frame))
             } else {
-                Backing::PastEof
+                parent.backing.clone()
             };
             let prot = self
                 .layout
@@ -387,8 +403,12 @@ impl GuestVm {
                 addr: parent.addr,
                 backing,
                 prot,
+                file_mapping: parent.file_mapping,
             };
-            page.map(child);
+            let resident = parent_table
+                .translate(VirtAddr::from(parent.addr).floor())
+                .is_some_and(|pte| pte.is_valid());
+            page.map(child, resident);
             pages.push(page);
         }
         for addr in self.private_addresses() {
@@ -487,13 +507,14 @@ impl GuestVm {
                     let page = UserPage {
                         addr: va,
                         prot: prot as u8,
+                        file_mapping: false,
                         backing: Backing::Sysv {
                             page: shared_page,
                             slot,
                             writable: prot & 2 != 0,
                         },
                     };
-                    page.map(table);
+                    page.map(table, true);
                     self.pages.entries.push(page);
                 }
                 Ok(())
@@ -583,7 +604,11 @@ impl GuestVm {
                 .translate(vpn)
                 .map_or(PTEFlags::empty(), |p| p.flags());
             let mapped = self.layout.page_prot(addr).is_some() || flags.contains(PTEFlags::U);
-            if !mapped || (lock && !flags.contains(PTEFlags::V | PTEFlags::U)) {
+            // A deferred file leaf still carries its permitted access bits.
+            // PROT_NONE reservations and wholly past-EOF pages cannot be populated.
+            let populated_or_deferred = flags.contains(PTEFlags::U)
+                && flags.intersects(PTEFlags::R | PTEFlags::W | PTEFlags::X);
+            if !mapped || (lock && !populated_or_deferred) {
                 return Err(ENOMEM);
             }
         }
@@ -594,7 +619,9 @@ impl GuestVm {
                 .try_reserve(addresses.len() - locked.len())
                 .map_err(|_| ENOMEM)?;
             for addr in addresses.clone() {
-                if !table.prefault_private_write(VirtAddr::from(addr).floor()) {
+                let vpn = VirtAddr::from(addr).floor();
+                table.resolve_file(vpn, PTEFlags::empty());
+                if !table.prefault_private_write(vpn) {
                     // POSIX mlock reports EAGAIN if a valid mapping could not
                     // be populated. Already populated pages keep their data.
                     return Err(-11);

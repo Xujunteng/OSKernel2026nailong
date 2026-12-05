@@ -14,6 +14,11 @@ use bitflags::*;
 #[cfg(feature = "disk-suite")]
 mod private;
 
+// RSW bit 9 by itself marks a file leaf reserved by the VM. Anonymous
+// COW uses bit 8 to distinguish its independent use of bit 9.
+#[cfg(feature = "disk-suite")]
+const DEFERRED_FILE: usize = 1 << 9;
+
 bitflags! {
     pub struct PTEFlags: u8 {
         const V = VALID;
@@ -46,6 +51,11 @@ impl PageTableEntry {
     pub fn empty() -> Self {
         PageTableEntry { bits: 0 }
     }
+    #[cfg(feature = "disk-suite")]
+    fn deferred_file(&self) -> bool {
+        !self.is_valid() && self.bits & (3 << 8) == DEFERRED_FILE
+    }
+
     ///Return 44bit ppn
     pub fn ppn(&self) -> PhysPageNum {
         (self.bits >> 10 & ((1usize << 44) - 1)).into()
@@ -200,14 +210,35 @@ impl PageTable {
         assert_eq!(pte.bits, 0, "vpn {:?} is mapped before mapping", vpn);
         *pte = PageTableEntry::new(ppn, flags | PTEFlags::V);
     }
+    /// Record a pinned file frame in an invalid Sv39 leaf. The first allowed
+    /// access publishes this entry; its owner retains the pin until unmap.
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn defer_file(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
+        let pte = self.find_pte(vpn).expect("prepared file leaf");
+        assert_eq!(pte.bits, 0, "deferred file replaces a live PTE");
+        *pte = PageTableEntry::new(ppn, flags);
+        pte.bits |= DEFERRED_FILE;
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn resolve_file(&self, vpn: VirtPageNum, access: PTEFlags) -> bool {
+        let Some(pte) = self.find_pte(vpn) else {
+            return false;
+        };
+        if !pte.deferred_file() || !pte.flags().contains(PTEFlags::U | access) {
+            return false;
+        }
+        pte.bits = (pte.bits & !DEFERRED_FILE) | usize::from(PTEFlags::V.bits());
+        true
+    }
+
     #[allow(unused)]
     pub fn unmap(&mut self, vpn: VirtPageNum) {
         let pte = self.find_pte(vpn).unwrap();
-        assert!(
-            pte.is_valid() || pte.flags() == PTEFlags::U,
-            "vpn {:?} is unmapped before unmapping",
-            vpn
-        );
+        let mapped = pte.is_valid() || pte.flags() == PTEFlags::U;
+        #[cfg(feature = "disk-suite")]
+        let mapped = mapped || pte.deferred_file();
+        assert!(mapped, "vpn {:?} is unmapped before unmapping", vpn);
         *pte = PageTableEntry::empty();
     }
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
@@ -216,10 +247,15 @@ impl PageTable {
     fn user_byte_address(&self, va: VirtAddr, access: UserAccess) -> Option<*mut u8> {
         let pte = self.find_pte(va.floor())?;
         #[cfg(feature = "disk-suite")]
-        if matches!(access, UserAccess::Write) && !pte.writable() {
-            // Kernel copyout can target a sleeping thread or a fork child.
-            // Resolve its own PTE before exposing a writable physical address.
-            pte.resolve_private_store();
+        {
+            // Kernel copies may target a sleeping thread or a fork child.
+            // Resolve the leaf of the supplied address space before exposing it.
+            if pte.deferred_file() && access.allows((pte.flags() | PTEFlags::V).bits()) {
+                pte.bits = (pte.bits & !DEFERRED_FILE) | usize::from(PTEFlags::V.bits());
+            }
+            if matches!(access, UserAccess::Write) && !pte.writable() {
+                pte.resolve_private_store();
+            }
         }
         if !access.allows(pte.flags().bits()) {
             return None;

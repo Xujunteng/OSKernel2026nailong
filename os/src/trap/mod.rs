@@ -110,9 +110,6 @@ pub fn trap_handler() -> ! {
                 }
             }
         }
-        #[cfg(feature = "disk-suite")]
-        Trap::Exception(Exception::StorePageFault)
-            if crate::mm::handle_private_store(crate::task::current_user_token(), stval) => {}
         Trap::Exception(
             _cause @ (Exception::StoreFault
             | Exception::StorePageFault
@@ -129,6 +126,15 @@ pub fn trap_handler() -> ! {
                     Exception::InstructionPageFault => Some(4), // PROT_EXEC
                     _ => None,
                 };
+                if let Some(access) = access
+                    && crate::mm::handle_user_page_fault(
+                        crate::task::current_user_token(),
+                        stval,
+                        access,
+                    )
+                {
+                    trap_return();
+                }
                 access.map(|access| {
                     match crate::task::disk_suite::signals::page_fault(stval, access) {
                         Ok(()) => trap_return(),

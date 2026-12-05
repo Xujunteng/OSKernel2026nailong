@@ -69,6 +69,11 @@ def main():
             "name": "c_unix_socket_probe",
             "marker": b"C Unix socketpair verified I/O, readiness and capacity",
         }))
+    for arch in CONFIG:
+        probes.append((f"{arch}-file-mapping", arch, {
+            "name": "c_file_mapping_probe",
+            "marker": b"C file-backed faults, copyout, EOF and alias lifetime verified",
+        }))
     if args.la_entropy or args.rv_entropy:
         arch = "la" if args.la_entropy else "rv"
         device_args = LA_RNG_ARGS if args.la_entropy else RV_RNG_ARGS

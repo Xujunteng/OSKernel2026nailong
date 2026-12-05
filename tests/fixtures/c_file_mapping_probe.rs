@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! File-backed fault, copyout and alias lifetime regression on RV and LA.
+#![no_main]
+#![no_std]
+
+use core::arch::asm;
+
+const PAGE: usize = 4096;
+const READ: usize = 1;
+const RW: usize = 3;
+const SHARED: usize = 1;
+const PRIVATE: usize = 2;
+const FIXED_ANON_PRIVATE: usize = PRIVATE | 0x10 | 0x20;
+const CWD: usize = (-100isize) as usize;
+
+fn syscall(id: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
+    let result;
+    // SAFETY: both targets use the Linux six-argument userspace ABI.
+    unsafe {
+        #[cfg(target_arch = "riscv64")]
+        asm!("ecall", in("a7") id, inlateout("a0") a => result, in("a1") b,
+             in("a2") c, in("a3") d, in("a4") e, in("a5") f, options(nostack));
+        #[cfg(target_arch = "loongarch64")]
+        asm!("syscall 0", in("$a7") id, inlateout("$a0") a => result, in("$a1") b,
+             in("$a2") c, in("$a3") d, in("$a4") e, in("$a5") f, options(nostack));
+    }
+    result
+}
+
+fn finish(code: usize) -> ! {
+    syscall(93, [code, 0, 0, 0, 0, 0]);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn expect(actual: isize, want: isize, step: usize) {
+    if actual != want {
+        finish(step);
+    }
+}
+
+fn checked(value: isize, step: usize) -> usize {
+    if value < 0 {
+        finish(step);
+    }
+    value as usize
+}
+
+fn map(fd: usize, len: usize, prot: usize, flags: usize, step: usize) -> usize {
+    checked(syscall(222, [0, len, prot, flags, fd, 0]), step)
+}
+
+fn byte(address: usize) -> isize {
+    // SAFETY: intentional userspace memory access, including the signal probes.
+    unsafe { (address as *const u8).read_volatile().into() }
+}
+
+fn store(address: usize, value: u8) {
+    // SAFETY: intentional userspace store. A child exercises the read-only fault.
+    unsafe { (address as *mut u8).write_volatile(value) };
+}
+
+fn child_status(step: usize, operation: impl FnOnce(), signal: i32) {
+    let pid = checked(syscall(220, [17, 0, 0, 0, 0, 0]), step);
+    if pid == 0 {
+        operation();
+        finish(0);
+    }
+    let mut status = -1i32;
+    expect(
+        syscall(260, [pid, &mut status as *mut i32 as usize, 0, 0, 0, 0]),
+        pid as isize,
+        step,
+    );
+    expect((status & !0x80) as isize, signal as isize, step);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn _start() -> ! {
+    let path = c"/mapping-data".as_ptr() as usize;
+    let fd = checked(syscall(56, [CWD, path, 0o302, 0o600, 0, 0]), 1);
+    expect(
+        syscall(68, [fd, b"AB".as_ptr() as usize, 2, PAGE, 0, 0]),
+        2,
+        2,
+    );
+    let ro = checked(syscall(56, [CWD, path, 0, 0, 0, 0]), 3);
+    let shared = map(fd, 3 * PAGE, RW, SHARED, 4);
+    let readonly = map(ro, 3 * PAGE, READ, SHARED, 5);
+    let private = map(ro, 3 * PAGE, RW, PRIVATE, 6);
+    let untouched = map(fd, PAGE, RW, SHARED, 7);
+    let guard = map(ro, PAGE, 0, PRIVATE, 8);
+    expect(syscall(57, [fd, 0, 0, 0, 0, 0]), 0, 9);
+    expect(syscall(57, [ro, 0, 0, 0, 0, 0]), 0, 10);
+    expect(syscall(35, [CWD, path, 0, 0, 0, 0]), 0, 11);
+    expect(
+        syscall(226, [readonly + 2 * PAGE, PAGE, RW, 0, 0, 0]),
+        -13,
+        12,
+    );
+    expect(syscall(226, [guard, PAGE, READ, 0, 0, 0]), 0, 13);
+    expect(byte(guard), 0, 14);
+    expect(syscall(227, [untouched, PAGE, 4, 0, 0, 0]), 0, 15);
+
+    #[cfg(target_arch = "riscv64")]
+    {
+        expect(syscall(228, [untouched, PAGE, 0, 0, 0, 0]), 0, 16);
+        expect(syscall(227, [untouched, PAGE, 6, 0, 0, 0]), -16, 17);
+        expect(syscall(229, [untouched, PAGE, 0, 0, 0, 0]), 0, 18);
+        expect(syscall(227, [untouched, PAGE, 6, 0, 0, 0]), 0, 19);
+    }
+
+    let mut pipe = [0i32; 2];
+    expect(
+        syscall(59, [pipe.as_mut_ptr() as usize, 0, 0, 0, 0, 0]),
+        0,
+        20,
+    );
+    let [rx, tx] = pipe.map(|fd| fd as usize);
+    // Copy from an untouched two-page file mapping and into another untouched leaf.
+    expect(syscall(64, [tx, private + PAGE - 1, 3, 0, 0, 0]), 3, 21);
+    expect(syscall(63, [rx, shared + PAGE - 1, 3, 0, 0, 0]), 3, 22);
+    expect(byte(readonly + PAGE), b'A'.into(), 23);
+    expect(byte(readonly + PAGE + 2), 0, 24);
+    store(shared + PAGE, b'Z');
+    expect(byte(readonly + PAGE), b'Z'.into(), 25);
+    child_status(26, || store(private + PAGE + 1, b'C'), 0);
+    expect(byte(private + PAGE + 1), b'B'.into(), 27);
+    expect(byte(shared + PAGE + 1), b'B'.into(), 28);
+    child_status(
+        29,
+        || {
+            byte(shared + 2 * PAGE);
+        },
+        7,
+    );
+    child_status(
+        30,
+        || {
+            byte(private + 2 * PAGE);
+        },
+        7,
+    );
+    child_status(31, || store(readonly, 1), 11);
+    expect(
+        syscall(
+            222,
+            [untouched, PAGE, RW, FIXED_ANON_PRIVATE, usize::MAX, 0],
+        ),
+        untouched as isize,
+        32,
+    );
+    store(untouched, 9);
+    expect(byte(shared), 0, 33);
+    for (address, length) in [
+        (shared, 3 * PAGE),
+        (readonly, 3 * PAGE),
+        (private, 3 * PAGE),
+        (guard, PAGE),
+        (untouched, PAGE),
+    ] {
+        expect(syscall(215, [address, length, 0, 0, 0, 0]), 0, 34);
+    }
+    let message = b"C file-backed faults, copyout, EOF and alias lifetime verified\n";
+    syscall(64, [1, message.as_ptr() as usize, message.len(), 0, 0, 0]);
+    finish(0);
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    finish(99)
+}

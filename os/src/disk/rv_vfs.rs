@@ -375,17 +375,18 @@ impl PinnedFilePage {
         offset: usize,
         count: usize,
         writable: bool,
-        mut accept: impl FnMut(Self),
+        mut accept: impl FnMut(Option<Self>, bool),
     ) -> Result<(), isize> {
         with_files(|files, fs| {
+            let (meta, may_write) = files.mapping_metadata(fs, fd, writable)?;
             for index in 0..count {
-                let page = files.map_file_page(
-                    fs,
-                    fd,
-                    offset + index * crate::config::PAGE_SIZE,
-                    writable,
-                )?;
-                accept(Self(page));
+                let position = offset + index * crate::config::PAGE_SIZE;
+                let page = if (position as u64) < meta.size {
+                    Some(Self(files.map_file_page(fs, fd, position, writable)?))
+                } else {
+                    None
+                };
+                accept(page, may_write);
             }
             Ok(())
         })
