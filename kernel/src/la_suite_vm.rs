@@ -433,6 +433,10 @@ impl Manager {
                 {
                     return Err(ENOMEM);
                 }
+            } else if let Some(access) = super::stack_access(va) {
+                if lock && access == 0 {
+                    return Err(ENOMEM);
+                }
             } else if !space.contains_user_page(va) {
                 return Err(ENOMEM);
             }
@@ -451,6 +455,9 @@ impl Manager {
                     }
                     let _ = space.unmap_user(va);
                     self.install_page(index, space);
+                } else {
+                    // The image owns stack frames separately from this VM arena.
+                    super::install_stack_leaf(va, 7, space);
                 }
             }
         }

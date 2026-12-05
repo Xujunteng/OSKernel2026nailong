@@ -372,6 +372,32 @@ fn populate_stack_page(page: *mut u8, flags: &mut u8) {
 }
 
 #[cfg(feature = "la-suite")]
+fn stack_access(va: usize) -> Option<u8> {
+    if !stack_contains(va) {
+        return None;
+    }
+    let backing = active_view();
+    let index = (IMAGE_BYTES + va - STACK_BASE) / PAGE_SIZE;
+    // SAFETY: va lies inside the active group's stack on the only hart.
+    Some(unsafe { (*backing.flags)[index] } & 7)
+}
+
+#[cfg(feature = "la-suite")]
+fn install_stack_leaf(va: usize, access: u8, space: &mut AddressSpace<'_>) -> bool {
+    if !stack_access(va).is_some_and(|flags| flags & access != 0) || space.contains_user_page(va) {
+        return false;
+    }
+    let backing = active_view();
+    let offset = va - STACK_BASE;
+    // SAFETY: the validated offset lies inside the active group's reservation.
+    let flags = unsafe { &mut (*backing.flags)[(IMAGE_BYTES + offset) / PAGE_SIZE] };
+    let page = unsafe { backing.stack.cast::<u8>().add(offset) };
+    populate_stack_page(page, flags);
+    map_stack_page(space, va, page, *flags);
+    true
+}
+
+#[cfg(feature = "la-suite")]
 fn resolve_stack_fault(address: usize, ecode: usize, space: &mut AddressSpace<'_>) -> bool {
     let required = match ecode {
         1 => 4, // page invalid on load
@@ -379,21 +405,7 @@ fn resolve_stack_fault(address: usize, ecode: usize, space: &mut AddressSpace<'_
         3 => 1, // page invalid on instruction fetch
         _ => return false,
     };
-    let va = address & !(PAGE_SIZE - 1);
-    if !stack_contains(va) || space.contains_user_page(va) {
-        return false;
-    }
-    let backing = active_view();
-    let offset = va - STACK_BASE;
-    // SAFETY: the validated offset lies inside the active group's reservation.
-    let flags = unsafe { &mut (*backing.flags)[(IMAGE_BYTES + offset) / PAGE_SIZE] };
-    if *flags & required == 0 {
-        return false;
-    }
-    let page = unsafe { backing.stack.cast::<u8>().add(offset) };
-    populate_stack_page(page, flags);
-    map_stack_page(space, va, page, *flags);
-    true
+    install_stack_leaf(address & !(PAGE_SIZE - 1), required, space)
 }
 
 /// Return None when the address belongs to the brk/mmap backend.

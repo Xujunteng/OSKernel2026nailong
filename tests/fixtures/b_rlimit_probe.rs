@@ -234,6 +234,18 @@ fn stack_bounds(bytes: usize) {
     };
     let top = sp.next_multiple_of(4096);
     let bottom = top - bytes;
+    #[cfg(target_arch = "loongarch64")]
+    {
+        const PAGE: usize = 4096;
+        // The bottom stack page has a reservation and has never been touched.
+        check(sys(227, [bottom, PAGE, 6, 0, 0, 0]) == 0, 159);
+        check(sys(228, [bottom, PAGE, 0, 0, 0, 0]) == 0, 160);
+        check(sys(227, [bottom, PAGE, 6, 0, 0, 0]) == -16, 161);
+        check(sys(227, [bottom, PAGE, 4, 0, 0, 0]) == 0, 162);
+        check(sys(229, [bottom, PAGE, 0, 0, 0, 0]) == 0, 163);
+        check(sys(227, [bottom, PAGE, 6, 0, 0, 0]) == 0, 164);
+        check(sys(228, [bottom - PAGE, PAGE, 0, 0, 0, 0]) == -12, 165);
+    }
     check(sys(163, [STACK, bottom, 0, 0, 0, 0]) == 0, 117);
     check(sys(163, [STACK, bottom - 16, 0, 0, 0, 0]) == -14, 118);
     check(sys(163, [STACK, top, 0, 0, 0, 0]) == -14, 119);
