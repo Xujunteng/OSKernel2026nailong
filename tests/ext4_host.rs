@@ -1682,6 +1682,71 @@ fn blocking_pipe_retries_preserve_atomic_writes_and_signal_only_real_changes() {
 }
 
 #[test]
+fn local_poll_detects_close_and_dup_over_only_in_the_waiting_table() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(2).unwrap();
+    // Keep fd 5 as a second reference to the read end in fd 3.
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 59, [0; 6]), 0);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 23, [3, 0, 0, 0, 0, 0]),
+        5
+    );
+    HostUser::store(128, &[3, 0, 0, 0, 1, 0, 0, 0]).unwrap();
+    assert_eq!(
+        files.poll_ready::<HostUser>(128, 1, false),
+        Ok((None, false))
+    );
+    let wait = files.local_fd_wait();
+
+    // A fork's close leaves the parent's table and the shared pipe unchanged.
+    files.fork_process(2, 3).unwrap();
+    files.select_process(3).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert!(!wait.changed(&files));
+
+    // Replacing fd 3 in the shared table makes the previously blocked read ready.
+    files.select_process(2).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 24, [0, 3, 0, 0, 0, 0]),
+        3
+    );
+    assert!(wait.changed(&files));
+    assert_eq!(
+        files.poll_ready::<HostUser>(128, 1, false),
+        Ok((Some(1), false))
+    );
+    USER.with_borrow(|user| assert_eq!(&user[134..136], &1u16.to_le_bytes()));
+
+    // Restore the empty pipe and close just this number while fd 5 stays valid.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 24, [5, 3, 0, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.poll_ready::<HostUser>(128, 1, false),
+        Ok((None, false))
+    );
+    let wait = files.local_fd_wait();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert!(wait.changed(&files));
+    assert_eq!(
+        files.poll_ready::<HostUser>(128, 1, false),
+        Ok((Some(1), false))
+    );
+    USER.with_borrow(|user| assert_eq!(&user[134..136], &0x20u16.to_le_bytes()));
+}
+
+#[test]
 fn pipe_readv_returns_partial_progress_and_retries_until_last_writer_closes() {
     use vfs::User;
     let mut image = sample();

@@ -345,17 +345,14 @@ impl<'a> Tasks<'a> {
             .min()
     }
 
-    fn wake_waiters(&mut self, now: u64, pipe_generation: u64) -> bool {
+    fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> bool {
         let mut woke = false;
         for slot in 0..TASKS {
             let shared = self.slots[self.slots[slot].group].shared_pending.mask;
             let task = &mut self.slots[slot];
             let ready = match task.state {
                 State::Sleeping(end) => {
-                    end <= now
-                        || task
-                            .select_wait
-                            .is_some_and(|w| w.local_change(pipe_generation))
+                    end <= now || task.select_wait.is_some_and(|w| w.local_change(files))
                 }
                 State::ClockSleep { deadline: end, .. } => end <= now,
                 State::Futex { deadline, .. } if deadline <= now => {
@@ -372,7 +369,7 @@ impl<'a> Tasks<'a> {
                         false
                     }
                 }
-                State::PipeWait(seen) => seen != pipe_generation,
+                State::PipeWait(seen) => seen != files.pipe_generation(),
                 _ => false,
             };
             if ready {
@@ -383,13 +380,13 @@ impl<'a> Tasks<'a> {
         woke
     }
 
-    fn next_runnable(&mut self, case_limit: u64, pipe_generation: u64) -> Option<usize> {
+    fn next_runnable(&mut self, case_limit: u64, files: &crate::vfs::FileState) -> Option<usize> {
         loop {
             let now = constant_clock::ticks();
             if now >= case_limit {
                 return None;
             }
-            self.wake_waiters(now, pipe_generation);
+            self.wake_waiters(now, files);
             if let Some(next) = self.next_ready() {
                 return Some(next);
             }
@@ -699,12 +696,12 @@ pub(super) fn run(
         }
         // Pipe endpoints can also close during exec, dup replacement or exit.
         // Observe all such transitions before running another user instruction.
-        let woke = tasks.wake_waiters(now, fs.descriptors.pipe_generation());
+        let woke = tasks.wake_waiters(now, fs.descriptors);
         // A default stop may target a thread blocked in a syscall. Retain its
         // original wait until another process continues the entire thread group.
         tasks.take_job_stop();
         if !tasks.runnable(tasks.active) {
-            if let Some(next) = tasks.next_runnable(case_limit, fs.descriptors.pipe_generation()) {
+            if let Some(next) = tasks.next_runnable(case_limit, fs.descriptors) {
                 tasks.switch(next, space, fs.descriptors);
                 continue;
             }
@@ -747,7 +744,7 @@ pub(super) fn run(
                 root_stop = Some(Stop::Fault);
             }
             tasks.exit_task(active, sig, true, space, fs);
-            if let Some(next) = tasks.next_runnable(case_limit, fs.descriptors.pipe_generation()) {
+            if let Some(next) = tasks.next_runnable(case_limit, fs.descriptors) {
                 tasks.switch(next, space, fs.descriptors);
                 continue;
             }
@@ -1115,7 +1112,7 @@ pub(super) fn run(
         }
         // next_runnable may idle to a sleeping task's deadline.
         tasks.finish_kernel_slice();
-        match tasks.next_runnable(case_limit, fs.descriptors.pipe_generation()) {
+        match tasks.next_runnable(case_limit, fs.descriptors) {
             Some(next) => tasks.switch(next, space, fs.descriptors),
             None => break,
         }

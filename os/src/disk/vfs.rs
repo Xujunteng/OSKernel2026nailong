@@ -162,6 +162,7 @@ pub(crate) struct ExecIdentity {
 #[derive(Clone, Copy)]
 struct ProcessFiles {
     pid: usize,
+    close_generation: u64,
     cwd: u32,
     descriptors: [Option<Fd>; MAX_FDS],
 }
@@ -169,9 +170,28 @@ struct ProcessFiles {
 impl ProcessFiles {
     const EMPTY: Self = Self {
         pid: 0,
+        close_generation: 0,
         cwd: 0,
         descriptors: [None; MAX_FDS],
     };
+}
+
+/// A local wait observes changes to pipe endpoints and to the calling
+/// process's descriptor numbers (including replacement via dup3).
+#[cfg(any(test, target_arch = "loongarch64"))]
+#[derive(Clone, Copy)]
+pub(crate) struct LocalFdWait {
+    table: usize,
+    closed: u64,
+    pipes: u64,
+}
+
+#[cfg(any(test, target_arch = "loongarch64"))]
+impl LocalFdWait {
+    pub(crate) fn changed(self, files: &FileState) -> bool {
+        self.closed != files.processes[self.table].close_generation
+            || self.pipes != files.pipe_generation()
+    }
 }
 
 pub(crate) struct FileState {
@@ -536,6 +556,15 @@ impl FileState {
         }
     }
 
+    #[cfg(any(test, target_arch = "loongarch64"))]
+    pub(crate) fn local_fd_wait(&self) -> LocalFdWait {
+        LocalFdWait {
+            table: self.active,
+            closed: self.processes[self.active].close_generation,
+            pipes: self.pipe_generation(),
+        }
+    }
+
     pub(crate) fn pipe_generation(&self) -> u64 {
         self.pipes.generation
     }
@@ -753,7 +782,9 @@ impl FileState {
 
     fn close(&mut self, fd: usize) -> Result<()> {
         let slot = self.fd(fd)?.slot;
-        self.processes[self.active].descriptors[fd] = None;
+        let table = &mut self.processes[self.active];
+        table.descriptors[fd] = None;
+        table.close_generation = table.close_generation.wrapping_add(1);
         let file = self.files[slot].as_mut().expect("open description");
         file.references -= 1;
         if file.references == 0 {

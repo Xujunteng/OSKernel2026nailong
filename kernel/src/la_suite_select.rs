@@ -2,12 +2,12 @@
 //! Linux pselect6 and ppoll for the LA single-hart disk kernel. Keep the original
 //! requests and deadline while the caller sleeps between readiness snapshots.
 use super::{State, Task, User, UserMemory, constant_clock};
-use crate::vfs::{FileState, select::Select};
+use crate::vfs::{FileState, LocalFdWait, select::Select};
 
 #[derive(Clone, Copy)]
 pub(super) struct Wait {
     interest: Interest,
-    local_generation: Option<u64>,
+    local_events: Option<LocalFdWait>,
     timeout: usize,
     deadline: u64,
     hz: u64,
@@ -76,15 +76,16 @@ impl Wait {
         }
         Ok(Self {
             interest,
-            local_generation: None,
+            local_events: None,
             timeout,
             deadline,
             hz,
             old_mask,
         })
     }
-    pub(super) fn local_change(&self, generation: u64) -> bool {
-        self.local_generation.is_some_and(|seen| seen != generation)
+    pub(super) fn local_change(&self, files: &FileState) -> bool {
+        self.local_events
+            .is_some_and(|events| events.changed(files))
     }
 
     /// Linux updates a writable raw timespec with time remaining. libc may
@@ -131,8 +132,8 @@ impl Task {
             Ok((None, network)) => {
                 // Local pipe and Unix stream transitions share the VFS generation.
                 // External network readiness still needs periodic device polling.
-                wait.local_generation =
-                    (wait.interest.has_fds() && !network).then(|| files.pipe_generation());
+                wait.local_events =
+                    (wait.interest.has_fds() && !network).then(|| files.local_fd_wait());
                 self.select_wait = Some(wait);
                 if self.signals.caught_ready(shared).is_some()
                     || self.signals.fatal(shared).is_some()
