@@ -25,7 +25,9 @@ mod signal_frame;
 pub(crate) mod signals;
 mod threads;
 pub(crate) mod usage;
-pub(crate) use process::{clone_process, wait4};
+mod wait;
+pub(crate) use process::clone_process;
+pub(crate) use wait::{wait4, waitid};
 
 static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
 // SAFETY: exec does not schedule, and the suite activates a single guest hart.

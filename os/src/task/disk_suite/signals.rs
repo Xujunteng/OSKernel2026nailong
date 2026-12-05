@@ -98,6 +98,16 @@ struct Event {
 }
 
 impl Event {
+    fn child(pid: usize, status: i32) -> Self {
+        Self {
+            signo: SIGCHLD,
+            sender: pid,
+            code: if status < 0 { 2 } else { 1 }, // CLD_KILLED or CLD_EXITED
+            status: status.abs(),
+            ..Self::default()
+        }
+    }
+
     fn info(self) -> [u8; 128] {
         let mut info = [0u8; 128];
         info[0..4].copy_from_slice(&(self.signo as i32).to_ne_bytes());
@@ -354,6 +364,24 @@ pub(super) fn raise_alarm(tgid: usize) -> bool {
     true
 }
 
+/// The raw waitid ABI only writes signo/errno/code and pid/uid/status.
+pub(super) fn write_waitid_info(
+    token: usize,
+    address: usize,
+    child: Option<(usize, i32)>,
+) -> Result<(), isize> {
+    if address != 0 {
+        let data = address.checked_add(16).ok_or(-14isize)?;
+        let wire = child
+            .map(|(pid, code)| Event::child(pid, code))
+            .unwrap_or_default()
+            .info();
+        copy_to_user(token, address as *mut u8, &wire[..12]).ok_or(-14isize)?;
+        copy_to_user(token, data as *mut u8, &wire[16..28]).ok_or(-14isize)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn queue_child(
     inner: &mut TaskControlBlockInner,
     pid: usize,
@@ -367,12 +395,9 @@ pub(crate) fn queue_child(
     queue(
         inner,
         Event {
-            signo: SIGCHLD,
-            sender: pid,
-            code: if status < 0 { 2 } else { 1 },
-            status: status.abs(),
             user: clock_ticks(times.user, hz),
             system: clock_ticks(times.system, hz),
+            ..Event::child(pid, status)
         },
         true, // Kernel child notifications can exceed the soft limit.
     )

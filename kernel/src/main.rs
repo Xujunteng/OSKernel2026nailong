@@ -79,6 +79,9 @@ mod linux_times;
 #[cfg(feature = "la-suite")]
 #[path = "../../common/linux_vm.rs"]
 mod linux_vm;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/linux_wait.rs"]
+mod linux_wait;
 #[cfg(any(feature = "net-platform", feature = "la-suite"))]
 #[path = "../../common/net_wire.rs"]
 mod net_wire;

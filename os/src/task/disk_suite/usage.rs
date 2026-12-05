@@ -55,7 +55,7 @@ pub(crate) fn getrusage(who: i32, address: usize) -> isize {
         }
         1 => (current.user, current.system),
         -1 => {
-            // Only wait4 on a zombie transfers its usage to the parent group.
+            // Consuming a child exit transfers its usage to the parent group.
             let reaped = RUN
                 .exclusive_access()
                 .leader(task.tgid())

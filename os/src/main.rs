@@ -61,6 +61,9 @@ mod linux_altstack;
 #[path = "../../common/linux_exec.rs"]
 mod linux_exec;
 #[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_process_abi.rs"]
+mod linux_process_abi;
+#[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_rlimit.rs"]
 mod linux_rlimit;
 #[cfg(feature = "disk-suite")]
@@ -72,6 +75,9 @@ mod linux_time_abi;
 #[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_times.rs"]
 mod linux_times;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_wait.rs"]
+mod linux_wait;
 mod loader;
 mod logging;
 pub mod mm;

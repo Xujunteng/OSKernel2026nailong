@@ -2,77 +2,9 @@
 //! Child selection and exit collection for LoongArch wait4 and waitid.
 use super::*;
 
-const WNOHANG: u32 = 1;
-const WSTOPPED: u32 = 2;
-const WEXITED: u32 = 4;
-const WCONTINUED: u32 = 8;
-const WNOWAIT: u32 = 1 << 24;
-const WNOTHREAD: u32 = 1 << 29;
-const WALL: u32 = 1 << 30;
-const WCLONE: u32 = 1 << 31;
-
-enum Children {
-    All,
-    Pid(i32),
-    Pgid(i32),
-}
-
-enum Output {
-    WaitStatus(usize),
-    SignalInfo(usize),
-}
-
-struct Request {
-    children: Children,
-    flags: u32,
-    output: Output,
-    usage: usize,
-}
-
-impl Request {
-    fn wait4(args: [usize; 6]) -> Result<Self, isize> {
-        let [pid, status, options, usage, ..] = args;
-        crate::linux_process_abi::validate_wait4(pid, options)?;
-        let children = match pid as i32 {
-            -1 => Children::All,
-            n if n > 0 => Children::Pid(n),
-            n => Children::Pgid(-n), // validate_wait4 rejects i32::MIN
-        };
-        Ok(Self {
-            children,
-            flags: options as u32 | WEXITED,
-            output: Output::WaitStatus(status),
-            usage,
-        })
-    }
-
-    fn waitid(args: [usize; 6]) -> Result<Self, isize> {
-        let [which, id, info, options, usage, ..] = args;
-        let (id, flags) = (id as i32, options as u32);
-        let events = WSTOPPED | WEXITED | WCONTINUED;
-        if flags & events == 0
-            || flags & !(events | WNOHANG | WNOWAIT | WNOTHREAD | WALL | WCLONE) != 0
-        {
-            return Err(-22);
-        }
-        let children = match which as i32 {
-            0 => Children::All,
-            1 if id > 0 => Children::Pid(id),
-            2 if id >= 0 => Children::Pgid(id),
-            3 if id >= 0 => return Err(-9), // No suite descriptor is a pidfd.
-            _ => return Err(-22),
-        };
-        if flags & WNOTHREAD != 0 {
-            return Err(-95); // Fork records the parent process, not the creating thread.
-        }
-        Ok(Self {
-            children,
-            flags,
-            output: Output::SignalInfo(info),
-            usage,
-        })
-    }
-}
+use crate::linux_wait::{
+    Children, Output, Request, WALL, WCLONE, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED,
+};
 
 impl Output {
     fn write_siginfo(&self, child: Option<(usize, i32)>) -> Result<(), isize> {
