@@ -33,6 +33,8 @@ impl Extent {
 
 struct Pool {
     pages: usize,
+    // All pages below this hint are allocated. A freed extent can move it back.
+    first_free: usize,
     used: [u64; MAX_PAGES.div_ceil(64)],
     extents: [Extent; PROCESSES],
 }
@@ -40,11 +42,22 @@ struct Pool {
 impl Pool {
     const EMPTY: Self = Self {
         pages: 0,
+        first_free: 0,
         used: [0; MAX_PAGES.div_ceil(64)],
         extents: [Extent::EMPTY; PROCESSES],
     };
 
     fn mark(&mut self, pages: Range<usize>, used: bool) {
+        if pages.is_empty() {
+            return;
+        }
+        if used {
+            if pages.contains(&self.first_free) {
+                self.first_free = pages.end;
+            }
+        } else {
+            self.first_free = self.first_free.min(pages.start);
+        }
         for index in pages {
             let bit = 1 << (index % 64);
             let word = &mut self.used[index / 64];
@@ -71,7 +84,13 @@ impl Pool {
             // pages may help the new run fit, but remain intact on ENOMEM.
             let mut count = 0;
             let mut first = None;
-            for index in 0..self.pages {
+            // exec may reuse its own pages, including pages before the hint.
+            let begin = if old.is_empty() {
+                self.first_free
+            } else {
+                self.first_free.min(old.start)
+            };
+            for index in begin..self.pages {
                 if old.contains(&index) || self.used[index / 64] & (1 << (index % 64)) == 0 {
                     count += 1;
                     if count == needed {
@@ -173,6 +192,7 @@ pub(super) fn release(group: usize) {
 pub(super) fn reset() {
     // SAFETY: no task from a preceding case survives the runner.
     let pool = unsafe { &mut *addr_of_mut!(POOL) };
+    pool.first_free = 0;
     pool.used.fill(0);
     pool.extents.fill(Extent::EMPTY);
 }
