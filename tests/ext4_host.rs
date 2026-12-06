@@ -1769,7 +1769,7 @@ fn blocking_pipe_retries_preserve_atomic_writes_and_signal_only_real_changes() {
     files.reset(&mut fs, ext4::ROOT);
     let mut call = |id, fd, ptr, len| {
         let before = files.pipe_generation();
-        let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0]);
+        let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0], 0);
         (value, files.pipe_generation() != before)
     };
     assert_eq!(call(59, 0, 0, 0), (Some(0), false));
@@ -1889,7 +1889,7 @@ fn pipe_readv_returns_partial_progress_and_retries_until_last_writer_closes() {
     files.reset(&mut fs, ext4::ROOT);
     let mut call = |id, fd, ptr, len| {
         let before = files.pipe_generation();
-        let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0]);
+        let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0], 0);
         (value, files.pipe_generation() != before)
     };
     for (addr, value) in [(32, 128usize), (40, 2), (48, 160), (56, 3)] {

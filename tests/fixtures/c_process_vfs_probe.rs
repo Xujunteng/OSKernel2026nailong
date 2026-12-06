@@ -322,6 +322,8 @@ extern "C" fn _start() -> ! {
     chdir(c"/parent", 1);
     large_transfer();
     check_flock();
+    #[cfg(record_locks)]
+    check_record_locks();
     #[cfg(target_arch = "riscv64")]
     locked_mapping();
     let fd = file(c"data", 0o102, 2);
@@ -483,6 +485,8 @@ extern "C" fn _start() -> ! {
     expect(sys(64, [fd, b"q".as_ptr() as usize, 1, 0, 0, 0]), 1, 54);
     expect(sys(62, [fd, 0, 0, 0, 0, 0]), 0, 55);
     expect(file(c"exec-data", 0o2000000, 56) as isize, 4, 57);
+    #[cfg(record_locks)]
+    expect(file(c"exec-kept", 0o102, 212) as isize, 5, 212);
     let path = c"/exec-child";
     let argv = [path.as_ptr() as usize, 0];
     let envp = [0usize];
@@ -514,6 +518,10 @@ extern "C" fn _start() -> ! {
             finish(66);
         }
         if child == 0 {
+            #[cfg(record_locks)]
+            for lock_fd in [fd, 5] {
+                expect(record(lock_fd, 6, &mut Record::new(1, 0, 0, 0)), 0, 213);
+            }
             sys(
                 221,
                 [
@@ -548,8 +556,152 @@ extern "C" fn _start() -> ! {
     getcwd(b"/parent\0", 62);
     read(3, b'q', 63);
     expect(sys(25, [4, 1, 0, 0, 0, 0]), -9, 64);
+    #[cfg(record_locks)]
+    {
+        let child = sys(220, [17, 0, 0, 0, 0, 0]);
+        if child == 0 {
+            expect(record(3, 6, &mut Record::new(1, 0, 0, 0)), 0, 214);
+            expect(record(5, 6, &mut Record::new(1, 0, 0, 0)), -11, 215);
+            finish(0);
+        }
+        reap(child, 216);
+    }
     marker(b"VFS review execve retained cwd and ordinary fd and closed CLOEXEC\n");
     finish(0)
+}
+
+#[cfg(record_locks)]
+#[repr(C)]
+struct Record {
+    kind: i16,
+    whence: i16,
+    pad: i32,
+    start: i64,
+    len: i64,
+    pid: i32,
+    tail: i32,
+}
+
+#[cfg(record_locks)]
+impl Record {
+    fn new(kind: i16, whence: i16, start: i64, len: i64) -> Self {
+        Self {
+            kind,
+            whence,
+            pad: 0,
+            start,
+            len,
+            pid: 0,
+            tail: 0,
+        }
+    }
+}
+
+#[cfg(record_locks)]
+fn record(fd: usize, cmd: usize, lock: &mut Record) -> isize {
+    sys(25, [fd, cmd, lock as *mut Record as usize, 0, 0, 0])
+}
+
+#[cfg(record_locks)]
+fn reap(child: isize, step: usize) {
+    if child <= 0 {
+        finish(step);
+    }
+    let mut status = -1i32;
+    expect(
+        sys(
+            260,
+            [child as usize, &mut status as *mut i32 as usize, 0, 0, 0, 0],
+        ),
+        child,
+        step,
+    );
+    if status != 0 {
+        finish((status as usize >> 8).clamp(1, 255));
+    }
+}
+
+#[cfg(all(record_locks, not(any(exec_parent, exec_child))))]
+extern "C" fn lock_signal(_: usize) {}
+
+#[cfg(all(record_locks, not(any(exec_parent, exec_child))))]
+fn check_record_locks() {
+    let fd = file(c"record-data", 0o102, 220);
+    let other = file(c"record-data", 2, 221);
+    let read_only = file(c"record-data", 0, 222);
+    let dup = sys(23, [fd, 0, 0, 0, 0, 0]);
+    if dup < 0 {
+        finish(223);
+    }
+    close(read_only, 224);
+
+    truncate(fd, 64, 225);
+    expect(sys(62, [fd, 16, 0, 0, 0, 0]), 16, 226);
+    expect(record(fd, 6, &mut Record::new(0, 1, -16, 16)), 0, 227);
+    expect(record(fd, 6, &mut Record::new(0, 1, 0, 16)), 0, 228);
+    expect(record(fd, 6, &mut Record::new(2, 0, 20, -12)), 0, 229);
+    expect(record(fd, 6, &mut Record::new(1, 2, -16, 0)), 0, 230);
+    expect(record(fd, 6, &mut Record::new(1, 0, i64::MAX, 2)), -75, 231);
+    expect(record(fd, 6, &mut Record::new(1, 0, 0, -1)), -22, 232);
+    expect(sys(25, [fd, 5, usize::MAX, 0, 0, 0]), -14, 233);
+    expect(sys(25, [usize::MAX, 6, usize::MAX, 0, 0, 0]), -9, 234);
+    let owner = sys(172, [0; 6]) as i32;
+    let child = sys(220, [17, 0, 0, 0, 0, 0]);
+    if child == 0 {
+        close(dup as usize, 235);
+        for (at, start, len, kind) in [(0, 0, 8, 0), (20, 20, 12, 0), (72, 48, 0, 1)] {
+            let mut query = Record::new(1, 0, at, 1);
+            expect(record(other, 5, &mut query), 0, 236);
+            if (query.start, query.len, query.kind, query.pid) != (start, len, kind, owner) {
+                finish(237);
+            }
+        }
+        expect(record(other, 6, &mut Record::new(0, 0, 0, 8)), 0, 238);
+        expect(record(other, 6, &mut Record::new(1, 0, 8, 12)), 0, 239);
+        expect(record(other, 6, &mut Record::new(1, 0, 0, 1)), -11, 240);
+        finish(0);
+    }
+    reap(child, 241);
+    expect(record(fd, 6, &mut Record::new(1, 0, 8, 12)), 0, 242);
+    expect(record(fd, 6, &mut Record::new(1, 0, 0, 0)), 0, 243);
+    let read_only = file(c"record-data", 0, 244);
+    expect(record(read_only, 6, &mut Record::new(1, 0, 0, 0)), -9, 245);
+    let mut pipe = [0i32; 2];
+    expect(sys(59, [pipe.as_mut_ptr() as usize, 0, 0, 0, 0, 0]), 0, 246);
+    let [rx, tx] = pipe.map(|fd| fd as usize);
+
+    // The parent retains its write lock through the child's EINTR, then
+    // drops it by closing a separate read-only opening of the same inode.
+    for interrupt in [true, false] {
+        let child = sys(220, [17, 0, 0, 0, 0, 0]);
+        if child == 0 {
+            let action = [lock_signal as *const () as usize, 0, 0, 0];
+            expect(sys(134, [10, action.as_ptr() as usize, 0, 8, 0, 0]), 0, 247);
+            let mut lock = Record::new(1, 0, 0, 0);
+            expect(record(other, 6, &mut lock), -11, 248);
+            expect(sys(64, [tx, b"R".as_ptr() as usize, 1, 0, 0, 0]), 1, 249);
+            expect(
+                record(other, 7, &mut lock),
+                if interrupt { -4 } else { 0 },
+                250,
+            );
+            finish(0);
+        }
+        read(rx, b'R', 251);
+        let delay = [0i64, 20_000_000];
+        expect(sys(101, [delay.as_ptr() as usize, 0, 0, 0, 0, 0]), 0, 252);
+        if interrupt {
+            expect(sys(129, [child as usize, 10, 0, 0, 0, 0]), 0, 253);
+        } else {
+            close(read_only, 254);
+        }
+        reap(child, 255);
+    }
+    close(dup as usize, 224);
+    close(fd, 224);
+    close(other, 224);
+    close(rx, 224);
+    close(tx, 224);
 }
 
 #[panic_handler]

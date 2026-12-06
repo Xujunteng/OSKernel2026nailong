@@ -65,6 +65,7 @@ enum State {
         remaining: usize,
     },
     PipeWait(u64),
+    RecordLockWait(u64),
     SignalWait {
         mask: u64,
         deadline: u64,
@@ -304,6 +305,7 @@ impl<'a> Tasks<'a> {
                 | State::Sleeping(_)
                 | State::ClockSleep { .. }
                 | State::PipeWait(_)
+                | State::RecordLockWait(_)
                 | State::SignalWait { .. }
                 | State::Futex { .. } => b'S',
                 State::Exited(_) => b'Z',
@@ -407,7 +409,9 @@ impl<'a> Tasks<'a> {
                         false
                     }
                 }
-                State::PipeWait(seen) => seen != files.pipe_generation(),
+                State::PipeWait(seen) | State::RecordLockWait(seen) => {
+                    seen != files.pipe_generation()
+                }
                 _ => false,
             };
             if ready {
@@ -784,7 +788,7 @@ pub(super) fn run(
         let limits = tasks.current_limits();
         UserMemory::set_nofile_limit(limits.nofile.soft);
         let stack_limit = limits.stack.soft;
-        if let Err(sig) = tasks.deliver_active(hz) {
+        if let Err(sig) = tasks.deliver_active(hz, fs.descriptors) {
             if tasks.slots[tasks.slots[active].group].id.pid == root.pid {
                 root_stop = Some(Stop::Fault);
             }
@@ -1120,13 +1124,14 @@ pub(super) fn run(
                     task.complete_syscall(0);
                 }
                 _ => {
+                    let task_tid = task.id.pid;
                     let value = if crate::vfs::FileState::handles(id) {
                         if fs.descriptors.needs_proc_snapshot(id, args[0]) {
                             tasks.publish_tasks(fs.descriptors, hz);
                         }
                         let result = fs
                             .descriptors
-                            .syscall_may_block::<UserMemory, _>(fs.disk, id, args);
+                            .syscall_may_block::<UserMemory, _>(fs.disk, id, args, task_tid);
                         if let Some((file, first)) = fs.descriptors.take_file_truncation() {
                             suite_vm::invalidate_file(file, first, space);
                         }
@@ -1145,7 +1150,13 @@ pub(super) fn run(
                     }
                     // No bytes transferred. Preserve both the syscall PC and
                     // arguments so PLV3 retries after the pipe state changes.
-                    tasks.slots[active].state = State::PipeWait(fs.descriptors.pipe_generation());
+                    let generation = fs.descriptors.pipe_generation();
+                    tasks.slots[active].state =
+                        if id == 25 && args[1] as u32 == crate::vfs::F_SETLKW {
+                            State::RecordLockWait(generation)
+                        } else {
+                            State::PipeWait(generation)
+                        };
                 }
             }
         }

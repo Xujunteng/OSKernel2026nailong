@@ -165,12 +165,18 @@ impl Tasks<'_> {
                 }
             }
             State::SignalWait { .. } => task.complete_syscall(-4),
+            // Finish after selecting the signal that will actually be delivered.
+            State::RecordLockWait(_) => (),
             _ => return,
         }
         task.make_ready();
     }
 
-    pub(super) fn deliver_active(&mut self, hz: u64) -> Result<(), i32> {
+    pub(super) fn deliver_active(
+        &mut self,
+        hz: u64,
+        files: &mut crate::vfs::FileState,
+    ) -> Result<(), i32> {
         let slot = self.active;
         let task = &self.slots[slot];
         let group = task.group;
@@ -205,6 +211,9 @@ impl Tasks<'_> {
             task.wait_pgid = None;
             task.interrupt_clock_sleep(hz);
             let action = self.actions[task.group].0[sig - 1];
+            if files.cancel_record_lock_wait(task.id.pid) && action.flags & 0x1000_0000 == 0 {
+                task.complete_syscall(-4);
+            }
             let return_mask = task.interrupt_select();
             task.push_frame(sig, info, action, return_mask)
                 .map_err(|_| 11)?;

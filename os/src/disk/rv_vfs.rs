@@ -2,7 +2,7 @@
 //! Single-hart adapter for Linux file syscalls in the RV disk profile.
 use super::{
     DISK, ext4,
-    vfs::{FilePages, FileState, MappingSource, RamStorage, User, select::Select},
+    vfs::{F_SETLKW, FilePages, FileState, MappingSource, RamStorage, User, select::Select},
 };
 use crate::mm::{self, UserAccess, UserStringError};
 use crate::sync::UPSafeCell;
@@ -236,13 +236,19 @@ fn poll_until(
 }
 
 fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
+    let lock_wait = id == 25 && args[1] as u32 == F_SETLKW;
+    let tid = if lock_wait {
+        crate::task::current_task().unwrap().getpid()
+    } else {
+        0
+    };
     loop {
         let (result, before, after, truncation) = with_files(|files, fs| {
             let before = files.pipe_generation();
             if files.needs_proc_snapshot(id, args[0]) {
                 crate::task::disk_suite::publish_proc_tasks(files);
             }
-            let result = files.syscall_may_block::<UserMemory, _>(fs, id, args);
+            let result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
             Ok((
                 result,
                 before,
@@ -261,6 +267,9 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
             return Ok(value);
         }
         if signals::current_has_deliverable() {
+            if lock_wait {
+                FILES.exclusive_access().cancel_record_lock_wait(tid);
+            }
             // trap return decides between restarting this transfer and EINTR
             // according to the action of the signal actually delivered.
             return Err(signals::ERESTARTSYS);

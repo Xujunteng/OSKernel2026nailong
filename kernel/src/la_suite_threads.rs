@@ -354,6 +354,7 @@ impl Tasks<'_> {
             status
         };
         let files = &mut *fs.descriptors;
+        files.cancel_record_lock_wait(self.slots[slot].id.pid);
         // Cleanup operates on the dying group's page tables. The caller enters
         // with this group active, also for a signal delivered to a stopped task.
         self.robust_exit(slot);

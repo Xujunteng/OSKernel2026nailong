@@ -97,3 +97,24 @@ LA 使用原参数在 120 秒内产生 4、8、16 进程指标，来宾超时。
 C 的 procfs 提交 `2fd5b86` 推送后，B #33 更新到 `36084c0`。B 在 RV 也从真实监督器和组长发布进程快照，并用 `ProcStat` 提供线程数、进程及子进程的 CPU 时间。后续评审需对齐 `file_transfer` 的快照入口、任务的命令名和启动时间字段，以及 procfs 记录类型。C 的 LA 监督器来源、按 proc fd 筛选快照的逻辑和双架构原盘及用户态证据可与 B 的线程、记账字段配合。B 的 wait4 改动留在 #33。两支本轮只核对源码接口。A #43 仍为 `a33a6c1`。
 
 本轮新增通过原盘 musl 的 `getpgid01`、`truncate02`、`mmap20` 和 `flock01/02/03/04/06`，两架构各八个用例由失败转为退出 0。对这些专项，固定公开判分器 RV 增加 22、LA 增加 22。后续 C 工作包括 `mmap-corruption01`、fcntl 记录锁与原盘其余文件用例。辅助盘等待 A 的第二 VirtIO 设备、独立 DMA 队列与稳定设备标识，以及 B 的 `LTP_DEV` 传递。原盘 `fallocate04/05/06` 已确认在申请设备时 TBROK，当前保持原题日志。
+
+## POSIX 文件记录锁
+
+RV 和 LA 共用 `F_GETLK`、`F_SETLK` 与 `F_SETLKW`。记录锁按进程 fd 表和文件身份持有，关闭该进程指向同一文件的任意 fd 时释放，覆盖 dup3 替换、CLOEXEC 和退出。fork 共享父进程的打开描述，父进程的记录锁归父进程所有。已有 flock 仍随打开描述存续。阻塞请求保存归一化后的范围，使用已有 fd 等待和信号递送，检测锁等待环。 [Linux 记录锁 ABI](https://man7.org/linux/man-pages/man2/fcntl_locking.2.html)
+
+以 `f3f9e79` 为基线，使用原盘 musl ELF 和固定环境。下列 12 题在 RV 和 LA 均由非零退出转成退出 0。
+
+- `fcntl05/09/10/11/13/15/16/17/19/20/21/22`。
+- LA `fcntl14` 另有 96 条 TPASS，退出 0。RV 原题的 133 号 `rt_sigsuspend` 返回 ENOSYS，父进程提前解锁，需由 B 配合复验。
+- `fcntl18` 的前两项 EFAULT 断言在 RV、LA 各通过两条。随后原题的 `getpwnam("nobody")` 返回空指针，子进程解引用失败。LA 父进程仍退出 0，第三块按未通过记录。RV 报 TBROK、退出 5。 [原题 fcntl14](https://github.com/oscomp/testsuits-for-oskernel/blob/4b40ee92e8b594fb20e3957ebc2f79ad43aca538/ltp-full-20240524/testcases/kernel/syscalls/fcntl/fcntl14.c) · [原题 fcntl18](https://github.com/oscomp/testsuits-for-oskernel/blob/4b40ee92e8b594fb20e3957ebc2f79ad43aca538/ltp-full-20240524/testcases/kernel/syscalls/fcntl/fcntl18.c)
+
+固定公开判分器对上述 14 题专项在每架构从 7 增至 22，合计增加 30。判分输入用历史脚本格式封装实际串口和退出码，原题结果仍以真实断言为准。原盘核对了整盘和 ELF 摘要，相关 QEMU 启动均退出 0，RV 串口显示 OpenSBI 1.7。
+
+用户态探针在 RV 和 LA 核对三种 whence、负长度与到 EOF 区间、合并与拆分、读写冲突、EFAULT、EBADF、EINVAL、EOVERFLOW、阻塞和 EINTR，以及 fork、dup、独立描述关闭、退出和 exec 的锁生命周期。两架构来宾各两组均退出 0。复跑命令如下。
+
+```sh
+python3 scripts/test-c-process-vfs.py --checkout "$PWD" --expect-execve --record-locks \
+  --output "$OUT/record-lock-probe"
+```
+
+本地证据在 `build/c-final-20261206/` 的 `original-before/rv`、`la-original-before/la`、`record-lock-after/rv`、`la-record-lock-after/la`、`record-lock-probe` 和 `record-lock-score-d1bb3a3c.json`。LA 构建在独立 checkout 运行，避免嵌套 checkout 重复加载上层 Cargo 链接参数。

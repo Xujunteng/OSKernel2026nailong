@@ -30,6 +30,10 @@ use pipe::{IoError, IoResult, PIPE_BUF, Pipes};
 mod permissions;
 #[path = "vfs/ram.rs"]
 mod ram;
+#[path = "vfs/record_lock.rs"]
+mod record_lock;
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) use record_lock::F_SETLKW;
 #[path = "vfs/rename.rs"]
 mod rename;
 #[path = "vfs/rtc.rs"]
@@ -253,6 +257,7 @@ pub(crate) struct FileState {
     runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
     mount: RefCell<fat::Mount>,
     pipes: Pipes,
+    record_locks: record_lock::RecordLocks,
     proc: procfs::Processes,
     directory_index: RefCell<DirIndex>,
 }
@@ -271,6 +276,7 @@ impl FileState {
             runtimes: [None; runtime::SLOTS],
             mount: RefCell::new(fat::Mount::EMPTY),
             pipes: Pipes::new(),
+            record_locks: record_lock::RecordLocks::new(),
             proc: procfs::Processes::EMPTY,
             directory_index: RefCell::new(DirIndex::new()),
         }
@@ -442,6 +448,7 @@ impl FileState {
         self.workspace = workspace;
         self.mount.get_mut().clear();
         self.pipes.reset();
+        self.record_locks = record_lock::RecordLocks::new();
         self.proc.reset();
         self.processes.fill(ProcessFiles::EMPTY);
         self.active = 0;
@@ -509,6 +516,8 @@ impl FileState {
     }
 
     fn close_active_process(&mut self) {
+        self.record_locks
+            .discard_waiters(self.processes[self.active].pid);
         for fd in 0..MAX_FDS {
             if self.processes[self.active].descriptors[fd].is_some() {
                 self.close(fd).expect("live descriptor");
@@ -568,6 +577,8 @@ impl FileState {
 
     /// Only called after the new image and stack have been validated.
     pub(crate) fn close_on_exec(&mut self) {
+        self.record_locks
+            .discard_waiters(self.processes[self.active].pid);
         for fd in 0..MAX_FDS {
             if self.processes[self.active].descriptors[fd].is_some_and(|entry| entry.cloexec()) {
                 self.close(fd).expect("live close-on-exec descriptor");
@@ -591,7 +602,7 @@ impl FileState {
         id: usize,
         args: [usize; 6],
     ) -> isize {
-        self.syscall_may_block::<U, R>(fs, id, args)
+        self.syscall_may_block::<U, R>(fs, id, args, 0)
             .unwrap_or(ENOSYS)
     }
 
@@ -644,9 +655,13 @@ impl FileState {
         fs: &mut Ext4<'_, R>,
         id: usize,
         args: [usize; 6],
+        tid: usize,
     ) -> Option<isize> {
         let [a, b, c, d, _, flags] = args;
         let result = match id {
+            25 if record_lock::is_record_lock(b as u32) => {
+                self.record_lock::<U, R>(fs, a, b as u32, c, tid)
+            }
             32 => self.flock(a, b as u32),
             63 | 64 | 67 | 68 => self.io::<U, R>(
                 fs,
@@ -926,6 +941,14 @@ impl FileState {
         let table = &mut self.processes[self.active];
         table.descriptors[fd] = None;
         table.close_generation = table.close_generation.wrapping_add(1);
+        if self.record_locks.close(
+            table.pid,
+            fd,
+            slot,
+            self.files[slot].expect("open description"),
+        ) {
+            self.notify_lock_release();
+        }
         let file = self.files[slot].as_mut().expect("open description");
         file.references -= 1;
         if file.references == 0 {
