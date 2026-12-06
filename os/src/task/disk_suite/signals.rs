@@ -99,11 +99,18 @@ struct Event {
 
 impl Event {
     fn child(pid: usize, status: i32) -> Self {
+        let (code, status) = if status < 0 {
+            let signal_status = -status;
+            let code = if signal_status & 0x80 != 0 { 3 } else { 2 }; // CLD_DUMPED or CLD_KILLED
+            (code, signal_status & 0x7f)
+        } else {
+            (1, status) // CLD_EXITED
+        };
         Self {
             signo: SIGCHLD,
             sender: pid,
-            code: if status < 0 { 2 } else { 1 }, // CLD_KILLED or CLD_EXITED
-            status: status.abs(),
+            code,
+            status,
             ..Self::default()
         }
     }
@@ -771,7 +778,7 @@ pub(crate) fn deliver_current() {
         }
         return;
     };
-    super::exit_group(-(fatal as i32));
+    super::fatal_signal(fatal);
 }
 
 pub(crate) fn sigreturn() -> ! {
@@ -787,7 +794,7 @@ pub(crate) fn sigreturn() -> ! {
         }
     };
     if !ok {
-        super::exit_group(-11);
+        super::fatal_signal(11);
     }
     crate::trap::trap_return()
 }

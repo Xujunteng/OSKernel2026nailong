@@ -143,11 +143,7 @@ pub fn trap_handler() -> ! {
                 current_trap_cx().sepc,
             );
             #[cfg(feature = "disk-suite")]
-            if let Some(signo) = signal {
-                crate::task::disk_suite::fatal_page_fault(signo);
-            } else {
-                crate::task::disk_suite::exit_group(-11); // Preserve the child's SIGSEGV status.
-            }
+            crate::task::disk_suite::fatal_signal(signal.unwrap_or(11));
             #[cfg(not(feature = "disk-suite"))]
             exit_current_and_run_next(-2);
         }
@@ -155,7 +151,7 @@ pub fn trap_handler() -> ! {
             println!("[kernel] IllegalInstruction in application, kernel killed it.");
             // illegal instruction exit code
             #[cfg(feature = "disk-suite")]
-            crate::task::disk_suite::exit_group(-4); // SIGILL.
+            crate::task::disk_suite::fatal_signal(4); // SIGILL.
             #[cfg(not(feature = "disk-suite"))]
             exit_current_and_run_next(-3);
         }

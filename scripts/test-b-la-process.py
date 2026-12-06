@@ -27,7 +27,6 @@ def main():
     raw = result["case"].get("raw_output")
     lines = Path(raw).read_bytes().splitlines() if raw else []
     markers = (
-        b"LA core ELF, SIGCHLD, saved registers, stack bytes and bounded output verified",
         b"LA fork TIDs and image, anonymous and file page protections verified",
         b"LA shared file aliases preserve per-mapping write access across fork and unmap verified",
         b"LA pselect readiness, signal mask, scheduling and sessions verified",
@@ -58,11 +57,12 @@ def main():
     groups["sigsuspend"] = suspend in serial.splitlines()
     waitid = b"LA waitid exit 123, EINVAL, WNOHANG, WNOWAIT, group and signal status verified"
     groups["waitid"] = waitid in serial.splitlines()
+    groups["core_dump"] = b"LA core ELF, SIGCHLD, saved registers, stack bytes and bounded output verified" in serial.splitlines()
     groups["altstack"] = altstack in serial.splitlines()
     groups["job_control"] = job_control in serial.splitlines()
     groups["passed"] = bool(groups["passed"] and marker in serial.splitlines()
                             and groups["job_control"] and groups["altstack"] and groups["sigpending"]
-                            and groups["sigsuspend"] and groups["waitid"] and measurement)
+                            and groups["sigsuspend"] and groups["waitid"] and groups["core_dump"] and measurement)
     result["process_groups"] = groups
     result["passed"] = result["passed"] and groups["passed"]
     json_write(out / "result.json", result)

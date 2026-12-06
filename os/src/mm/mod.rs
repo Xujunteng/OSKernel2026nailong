@@ -49,6 +49,16 @@ pub(crate) use user_buffer::USER_END;
 #[cfg(feature = "disk-suite")]
 pub(crate) const SIGNAL_RETURN_ADDR: usize = USER_END - crate::config::PAGE_SIZE;
 
+/// Read a core file's stack excerpt and describe its logical ELF segment
+/// permissions. Observing a forked stack must not break copy-on-write.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn copy_core_stack(token: usize, address: usize, output: &mut [u8]) -> Option<u32> {
+    copy_from_user(token, address as *const u8, output)?;
+    let pte = PageTable::from_token(token).translate(VirtAddr::from(address).floor())?;
+    let writable = pte.writable() || pte.private_write_allowed();
+    Some(4 | (u32::from(writable) << 1) | u32::from(pte.executable()))
+}
+
 #[cfg(feature = "disk-suite")]
 pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
     address.is_multiple_of(2)

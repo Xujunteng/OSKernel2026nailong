@@ -340,7 +340,7 @@ impl Tasks<'_> {
         let group = self.slots[slot].group;
         // An ordinary exit has its exit code in the high byte. For a fatal
         // signal, set the core flag only after the complete file is visible.
-        let status = if matches!(status, 3 | 4 | 5 | 6 | 7 | 8 | 11 | 24 | 25 | 31)
+        let status = if crate::linux_core::dumps_core(status)
             && let Some(dump) = core_dump::encode(&self.slots[slot], &self.slots[group], status)
             && fs.descriptors.write_core(fs.disk, &dump).is_ok()
         {

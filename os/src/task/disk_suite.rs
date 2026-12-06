@@ -14,6 +14,7 @@ use lazy_static::lazy_static;
 
 pub(crate) mod child_signal;
 pub(crate) mod clock;
+mod core_dump;
 pub(crate) mod futex;
 pub(crate) mod itimer;
 mod process;
@@ -282,18 +283,15 @@ pub(crate) fn missing_syscall(id: usize) {
     RUN.exclusive_access().missing.record(id);
 }
 
-/// Keep the supervisor's fault classification for the submitted root process.
-pub(crate) fn fatal_page_fault(signo: usize) -> ! {
-    let tgid = current_task().unwrap().tgid();
-    if RUN
-        .exclusive_access()
-        .child
-        .as_ref()
-        .is_some_and(|root| root.tgid() == tgid)
-    {
-        exit(Outcome::Fault);
+/// A negative exit code carries the Linux signal status to wait4. The high
+/// bit records a completed core file. Snapshot the current thread before
+/// exit_group removes it from the processor or tears down its address space.
+pub(crate) fn fatal_signal(signo: usize) -> ! {
+    let mut status = signo as i32;
+    if core_dump::write_current(signo) {
+        status |= 0x80;
     }
-    exit_group(-(signo as i32))
+    exit_group(-status)
 }
 
 pub(crate) fn exit_group(code: i32) -> ! {

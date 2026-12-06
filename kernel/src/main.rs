@@ -59,6 +59,9 @@ mod la_user_elf;
 #[path = "../../common/linux_altstack.rs"]
 mod linux_altstack;
 #[cfg(feature = "la-suite")]
+#[path = "../../common/linux_core.rs"]
+mod linux_core;
+#[cfg(feature = "la-suite")]
 #[path = "../../common/linux_exec.rs"]
 mod linux_exec;
 #[cfg(feature = "la-suite")]

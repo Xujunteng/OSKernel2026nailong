@@ -313,6 +313,10 @@ pub(crate) fn exit_files(pid: usize) {
     notify_pipe_change(before, after);
 }
 
+pub(crate) fn write_core(bytes: &[u8]) -> Result<(), isize> {
+    with_files(|files, fs| files.write_core(fs, bytes))
+}
+
 pub(crate) fn read_exec(path: &str, output: &mut [u8]) -> Result<usize, isize> {
     with_files(|files, fs| files.read_exec(fs, path, output))
 }
