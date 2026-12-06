@@ -2,6 +2,9 @@
 //! Linux signal dispositions shared by a thread group and per-thread pending masks.
 //! LoongArch uses asm-generic/signal.h: a 64-bit kernel sigset and no sa_restorer.
 
+#[path = "../../common/linux_child_status.rs"]
+mod linux_child_status;
+
 extern crate alloc;
 use alloc::vec::Vec;
 
@@ -106,18 +109,7 @@ impl SignalInfo {
     }
 
     pub(crate) fn child(pid: usize, wait_status: i32) -> Self {
-        let sig = wait_status & 127;
-        let (code, status) = if wait_status == 0xffff {
-            (6, SIGCONT as i32) // CLD_CONTINUED
-        } else if wait_status & 0xff == 0x7f {
-            (5, wait_status >> 8) // CLD_STOPPED
-        } else if sig == 0 {
-            (1, wait_status >> 8) // CLD_EXITED
-        } else if wait_status & 0x80 != 0 {
-            (3, sig) // CLD_DUMPED
-        } else {
-            (2, sig) // CLD_KILLED
-        };
+        let (code, status) = linux_child_status::decode(wait_status);
         Self {
             code,
             pid: pid as i32,

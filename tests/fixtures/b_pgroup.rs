@@ -5,8 +5,7 @@
 
 mod b_altstack;
 mod b_core_dump;
-#[cfg(target_arch = "loongarch64")]
-mod b_la_job_control;
+mod b_job_control;
 #[cfg(target_arch = "loongarch64")]
 mod b_la_sigpending;
 #[cfg(target_arch = "riscv64")]
@@ -409,11 +408,9 @@ extern "C" fn probe_main(sp: *const usize) -> ! {
         b_altstack::verify();
         b_waitid::verify();
         b_core_dump::verify();
+        b_job_control::verify();
         #[cfg(target_arch = "loongarch64")]
-        {
-            b_la_job_control::verify();
-            la_wait::verify();
-        }
+        la_wait::verify();
         b_wait4_usage::verify();
         thread_group();
         child_after_exec();

@@ -136,34 +136,43 @@ pub(super) fn finish_child(run: &super::Run, task: &Arc<TaskControlBlock>, code:
     super::itimer::cancel(task.tgid());
     inner.task_status = TaskStatus::Zombie;
     inner.exit_code = code;
+    inner.job_event = None;
     // The wait calls only need exit status and usage. Release the child's file-page pins
     // and address space now, even if its parent waits much later.
     inner.memory_set.recycle_data_pages();
     for orphan in inner.children.drain(..) {
         orphan.inner_exclusive_access().parent = None;
     }
-    let parent = inner.parent.as_ref().and_then(|p| p.upgrade());
-    let usage = inner.cpu_times_with_retired_workers();
     drop(inner);
-    if let Some(parent) = parent {
-        let parent_pid = parent.tgid();
-        let mut waiting = parent.inner_exclusive_access();
-        if super::signals::auto_reap(&waiting) {
-            waiting.children.retain(|p| !Arc::ptr_eq(p, task));
-            task.inner_exclusive_access().parent = None;
-        }
-        let signal_waiter = super::signals::queue_child(&mut waiting, task.getpid(), code, usage);
-        drop(waiting);
-        if signal_waiter {
-            crate::task::manager::interrupt_for_signal(parent);
-        }
-        for waiter in run.tasks().filter(|p| p.tgid() == parent_pid) {
-            let mut inner = waiter.inner_exclusive_access();
-            if inner.task_status == TaskStatus::WaitingForChild {
-                inner.task_status = TaskStatus::Ready;
-                drop(inner);
-                add_task(Arc::clone(waiter));
-            }
+    notify_parent(run, task, super::wait::exit_status(code));
+}
+
+/// Wake child waiters after publishing the status, independently of whether
+/// SIGCHLD is enabled. A job-control event never reaps a living process.
+pub(super) fn notify_parent(run: &super::Run, task: &Arc<TaskControlBlock>, status: i32) {
+    let child = task.inner_exclusive_access();
+    let parent = child.parent.as_ref().and_then(|p| p.upgrade());
+    let exited = child.is_zombie();
+    drop(child);
+    let Some(parent) = parent else { return };
+    let parent_pid = parent.tgid();
+    let mut waiting = parent.inner_exclusive_access();
+    if exited && super::signals::auto_reap(&waiting) {
+        waiting.children.retain(|p| !Arc::ptr_eq(p, task));
+        task.inner_exclusive_access().parent = None;
+    }
+    let notify = exited || super::signals::notify_job_signal(&waiting);
+    drop(waiting);
+    if notify {
+        let usage = super::usage::process_usage(run, task).0;
+        super::signals::queue_child(run, parent_pid, task.getpid(), status, usage);
+    }
+    for waiter in run.tasks().filter(|p| p.tgid() == parent_pid) {
+        let mut inner = waiter.inner_exclusive_access();
+        if inner.task_status == TaskStatus::WaitingForChild {
+            inner.task_status = TaskStatus::Ready;
+            drop(inner);
+            add_task(Arc::clone(waiter));
         }
     }
 }

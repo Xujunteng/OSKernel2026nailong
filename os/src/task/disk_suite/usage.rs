@@ -6,7 +6,7 @@ use crate::linux_times::CpuTimes;
 use crate::mm::copy_to_user;
 use crate::task::TaskStatus;
 
-fn process_usage(run: &Run, leader: &TaskControlBlock) -> (CpuTimes, usize) {
+pub(super) fn process_usage(run: &Run, leader: &TaskControlBlock) -> (CpuTimes, usize) {
     let group = leader.tgid();
     let mut total = leader
         .inner_exclusive_access()
@@ -55,6 +55,7 @@ pub(crate) fn publish_proc_stats(files: &mut disk::FileState) {
             let (cpu, threads) = process_usage(&run, leader);
             let inner = leader.inner_exclusive_access();
             let state = match inner.task_status {
+                _ if !inner.is_zombie() && inner.signals.stopped() => b'T',
                 TaskStatus::Ready | TaskStatus::Running => b'R',
                 TaskStatus::Sleeping
                 | TaskStatus::Blocked

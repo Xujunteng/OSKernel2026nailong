@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Child selection, exit reporting and reaping for the RV disk suite.
 use super::{RUN, current_leader, current_task, schedule, signals, take_current_task};
-use crate::linux_wait::{Children, Output, Request, WALL, WCLONE, WEXITED, WNOHANG, WNOWAIT};
+use crate::linux_wait::{
+    Children, Output, Request, WALL, WCLONE, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED,
+};
 use crate::mm::copy_to_user;
 use crate::task::{TaskContext, TaskStatus, current_user_token};
 use alloc::sync::Arc;
@@ -53,6 +55,11 @@ fn wait(mut request: Request) -> Result<isize, isize> {
     result
 }
 
+/// Convert the runner's exit code (negative for signal termination) to Linux wait status.
+pub(super) fn exit_status(code: i32) -> i32 {
+    if code < 0 { -code } else { (code & 0xff) << 8 }
+}
+
 fn try_wait(request: &Request) -> Result<Option<isize>, isize> {
     let parent = current_leader();
     let mut inner = parent.inner_exclusive_access();
@@ -64,33 +71,42 @@ fn try_wait(request: &Request) -> Result<Option<isize>, isize> {
             Children::Pgid(id) if child.membership.pgid() != id as usize => continue,
             _ => {}
         }
-        let exited = child.inner_exclusive_access();
-        if !exited.is_zombie() {
+        let state = child.inner_exclusive_access();
+        let exited = state.is_zombie();
+        let status = if exited {
+            if request.flags & WEXITED == 0 {
+                continue;
+            }
+            exit_status(state.exit_code)
+        } else {
             live = true;
-            continue;
-        }
-        if request.flags & WEXITED == 0 {
-            continue;
-        }
+            match state.job_event {
+                Some(0xffff) if request.flags & WCONTINUED != 0 => 0xffff,
+                Some(stop) if stop & 0xff == 0x7f && request.flags & WSTOPPED != 0 => stop,
+                _ => continue,
+            }
+        };
+        drop(state);
         let pid = child.getpid();
-        let code = exited.exit_code;
-        let times = exited.cpu_times_with_retired_workers();
-        drop(exited);
+        let times = super::usage::process_usage(&RUN.exclusive_access(), child).0;
         if let Output::WaitStatus(address) = request.output
             && address != 0
         {
-            let encoded = if code < 0 { -code } else { (code & 0xff) << 8 };
-            copy_to_user(token, address as *mut u8, &encoded.to_ne_bytes()).ok_or(-14isize)?;
+            copy_to_user(token, address as *mut u8, &status.to_ne_bytes()).ok_or(-14isize)?;
         }
         if request.flags & WNOWAIT == 0 {
-            RUN.exclusive_access()
-                .descendants
-                .retain(|p| !Arc::ptr_eq(p, child));
-            inner.children.remove(index);
-            inner.cpu_times.reap(times);
+            if exited {
+                RUN.exclusive_access()
+                    .descendants
+                    .retain(|p| !Arc::ptr_eq(p, child));
+                inner.children.remove(index);
+                inner.cpu_times.reap(times);
+            } else {
+                child.inner_exclusive_access().job_event = None;
+            }
         }
-        // Both wait calls copy rusage after collecting the exit. WNOWAIT
-        // reports the same snapshot without charging the parent or reaping.
+        // Linux copies rusage and siginfo after collecting the event. WNOWAIT
+        // leaves it available even if the copy fails. Job events never reap.
         if request.usage != 0 {
             let bytes = crate::linux_times::rusage(
                 times.user.saturating_add(times.children_user),
@@ -100,7 +116,7 @@ fn try_wait(request: &Request) -> Result<Option<isize>, isize> {
             copy_to_user(token, request.usage as *mut u8, &bytes).ok_or(-14isize)?;
         }
         if let Output::SignalInfo(address) = request.output {
-            signals::write_waitid_info(token, address, Some((pid, code)))?;
+            signals::write_waitid_info(token, address, Some((pid, status)))?;
             return Ok(Some(0));
         }
         return Ok(Some(pid as isize));

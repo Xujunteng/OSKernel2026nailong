@@ -15,6 +15,10 @@ use pending::{Event, Pending, Slot};
 pub(crate) const ERESTARTSYS: isize = -512;
 pub(super) const UNMASKABLE: u64 = bit(9) | bit(19);
 const SIGALRM: usize = 14;
+const SIGCONT: usize = 18;
+const SIGSTOP: usize = 19;
+const SIGKILL: usize = 9;
+const SA_NOCLDSTOP: usize = 1;
 const SA_NOCLDWAIT: usize = 2;
 const SA_RESTORER: usize = 0x04000000;
 const SA_ONSTACK: usize = 0x08000000;
@@ -22,9 +26,15 @@ const SA_RESTART: usize = 0x10000000;
 const SA_NODEFER: usize = 0x40000000;
 const SA_RESETHAND: usize = 0x80000000;
 const SIG_IGN: usize = 1;
-// The remaining bits are SA_NOCLDSTOP and SA_SIGINFO.
-const SUPPORTED_FLAGS: usize =
-    1 | SA_NOCLDWAIT | 4 | SA_RESTORER | SA_ONSTACK | SA_RESTART | SA_NODEFER | SA_RESETHAND;
+// The value 4 is SA_SIGINFO.
+const SUPPORTED_FLAGS: usize = SA_NOCLDSTOP
+    | SA_NOCLDWAIT
+    | 4
+    | SA_RESTORER
+    | SA_ONSTACK
+    | SA_RESTART
+    | SA_NODEFER
+    | SA_RESETHAND;
 
 const fn bit(n: usize) -> u64 {
     1u64 << (n - 1)
@@ -85,6 +95,7 @@ struct ProcessSignals {
     actions: [Action; 64],
     extended: bool,
     pending: Pending,
+    stopped: bool,
 }
 
 enum PendingSource {
@@ -117,6 +128,7 @@ impl Default for ThreadSignals {
                 actions: [Action::default(); 64],
                 extended: false,
                 pending: Pending::default(),
+                stopped: false,
             },
         )
     }
@@ -149,6 +161,7 @@ impl ThreadSignals {
                     actions: parent.actions,
                     extended: parent.extended,
                     pending: Pending::default(),
+                    stopped: false,
                 },
             )
         }
@@ -162,6 +175,14 @@ impl ThreadSignals {
             }
         }
         table.extended = false;
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.shared.exclusive_access().stopped
+    }
+
+    pub(crate) fn can_dispatch(&self) -> bool {
+        !self.stopped() || self.next(bit(SIGKILL)).is_some()
     }
 
     fn action(&self, signo: usize) -> Action {
@@ -247,6 +268,10 @@ pub(crate) fn sigaction([signo, new, old, size, ..]: [usize; 6]) -> isize {
         }
     }
     0
+}
+
+pub(super) fn notify_job_signal(parent: &TaskControlBlockInner) -> bool {
+    parent.signals.action(SIGCHLD).flags & SA_NOCLDSTOP == 0
 }
 
 pub(crate) fn auto_reap(parent: &TaskControlBlockInner) -> bool {
@@ -341,28 +366,25 @@ pub(super) fn write_waitid_info(
     Ok(())
 }
 
-pub(crate) fn queue_child(
-    inner: &mut TaskControlBlockInner,
-    pid: usize,
-    status: i32,
-    times: CpuTimes,
-) -> bool {
-    if inner.signals.action(SIGCHLD).handler == SIG_IGN {
-        return false;
+pub(super) fn queue_child(run: &Run, parent_tgid: usize, pid: usize, status: i32, times: CpuTimes) {
+    if run
+        .leader(parent_tgid)
+        .inner_exclusive_access()
+        .signals
+        .action(SIGCHLD)
+        .handler
+        == SIG_IGN
+    {
+        return;
     }
     let hz = crate::timer::frequency() as u64;
-    queue(
-        inner,
-        Event::child(
-            pid,
-            status,
-            clock_ticks(times.user, hz),
-            clock_ticks(times.system, hz),
-        ),
-        true, // Kernel child notifications can exceed the soft limit.
-        Destination::Thread,
-    )
-    .unwrap_or(false)
+    let event = Event::child(
+        pid,
+        status,
+        clock_ticks(times.user, hz),
+        clock_ticks(times.system, hz),
+    );
+    send_group(run, parent_tgid, event);
 }
 
 /// A write to a closed pipe or stream raises SIGPIPE in the caller.
@@ -467,17 +489,65 @@ fn send_group(run: &Run, tgid: usize, event: Event) -> isize {
     if event.signo == 0 {
         return 0;
     }
-    let can_receive = |task: &Arc<crate::task::TaskControlBlock>| {
-        let inner = task.inner_exclusive_access();
-        inner.signals.blocked & bit(event.signo) == 0
-            || matches!(inner.task_status, TaskStatus::WaitingForSignal(set) if set & bit(event.signo) != 0)
-    };
-    let target = if can_receive(first) {
-        first
-    } else {
-        live.find(|t| can_receive(t)).unwrap_or(first)
-    };
+    let mask = bit(event.signo);
+    let ignored = first
+        .inner_exclusive_access()
+        .signals
+        .action(event.signo)
+        .ignored(event.signo);
+    let mut target = first;
+    for member in core::iter::once(first).chain(live) {
+        let inner = member.inner_exclusive_access();
+        let blocked = inner.signals.blocked & mask != 0;
+        let waited =
+            matches!(inner.task_status, TaskStatus::WaitingForSignal(set) if set & mask != 0);
+        if waited || (!blocked && !ignored) {
+            target = member;
+            break;
+        }
+        // With the default SIGCHLD disposition a blocked signal is still
+        // available to sigtimedwait, including in a different parent thread.
+        if ignored && blocked {
+            target = member;
+        }
+    }
     send_to(run, target, event, Destination::Process)
+}
+
+/// SIGSTOP and SIGCONT change the whole group on the boot hart. Keep
+/// scheduling eligibility separate from each thread's existing wait reason.
+fn job_signal(run: &Run, tgid: usize, signo: usize) {
+    let leader = run.leader(tgid);
+    let opposite = if signo == SIGCONT {
+        SIGSTOP..=22
+    } else {
+        SIGCONT..=SIGCONT
+    };
+    for member in run.tasks().filter(|t| t.tgid() == tgid) {
+        let mut inner = member.inner_exclusive_access();
+        for number in opposite.clone() {
+            inner.signals.private.discard(number);
+        }
+    }
+    let mut inner = leader.inner_exclusive_access();
+    let mut shared = inner.signals.shared.exclusive_access();
+    for number in opposite {
+        shared.pending.discard(number);
+    }
+    let stopped = signo == SIGSTOP;
+    if shared.stopped == stopped {
+        return;
+    }
+    shared.stopped = stopped;
+    drop(shared);
+    let status = if stopped {
+        ((SIGSTOP as i32) << 8) | 0x7f
+    } else {
+        0xffff
+    };
+    inner.job_event = Some(status);
+    drop(inner);
+    super::process::notify_parent(run, &leader, status);
 }
 
 fn send_to(
@@ -523,8 +593,18 @@ fn send_to(
     if signo == 0 {
         return 0;
     }
-    if matches!(signo, 19..=22) && inner.signals.action(signo).handler == 0 {
-        return -95; // job-control stop/continue is outside the disk runner
+    if matches!(signo, SIGSTOP | SIGCONT) {
+        drop(inner);
+        job_signal(run, target.tgid(), signo);
+        if signo == SIGSTOP {
+            return 0;
+        }
+        // CONT resumes the group even if blocked or ignored. Its disposition
+        // and mask still govern delivery to a user handler or signal waiter.
+        inner = target.inner_exclusive_access();
+    }
+    if matches!(signo, 20..=22) && inner.signals.action(signo).handler == 0 {
+        return -95; // Default terminal stops require orphaned-process-group handling.
     }
     match queue(&mut inner, event, room, destination) {
         Ok(true) => {
@@ -720,6 +800,17 @@ pub(crate) fn deliver_current() {
     let fatal = loop {
         let task = current_task().unwrap();
         let mut inner = task.inner_exclusive_access();
+        if inner.signals.stopped() {
+            if inner.signals.next(bit(SIGKILL)).is_some() {
+                break SIGKILL;
+            }
+            // A thread can stop its own group in a syscall. Yield before the
+            // first user instruction after that syscall, with no borrows held.
+            drop(inner);
+            drop(task);
+            crate::task::suspend_current_and_run_next();
+            continue;
+        }
         let blocked = inner.signals.blocked;
         let Some((source, event)) = inner.signals.next(!blocked) else {
             match inner.signals.restore_mask {

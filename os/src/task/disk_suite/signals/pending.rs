@@ -59,13 +59,7 @@ impl Event {
     }
 
     pub fn child(pid: usize, status: i32, user: u64, system: u64) -> Self {
-        let (code, status) = if status < 0 {
-            let signal_status = -status;
-            let code = if signal_status & 0x80 != 0 { 3 } else { 2 }; // CLD_DUMPED or CLD_KILLED
-            (code, signal_status & 0x7f)
-        } else {
-            (1, status) // CLD_EXITED
-        };
+        let (code, status) = crate::linux_child_status::decode(status);
         let mut ev = Self::new(SIGCHLD, code, pid);
         ev.fields[8..12].copy_from_slice(&status.to_ne_bytes());
         ev.fields[16..24].copy_from_slice(&user.to_ne_bytes());

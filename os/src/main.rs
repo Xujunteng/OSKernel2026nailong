@@ -58,6 +58,9 @@ mod lang_items;
 #[path = "../../common/linux_altstack.rs"]
 mod linux_altstack;
 #[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_child_status.rs"]
+mod linux_child_status;
+#[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_core.rs"]
 mod linux_core;
 #[cfg(feature = "disk-suite")]

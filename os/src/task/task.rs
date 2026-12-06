@@ -39,6 +39,9 @@ pub struct TaskControlBlockInner {
     pub parent: Option<Weak<TaskControlBlock>>,
     pub children: Vec<Arc<TaskControlBlock>>,
     pub exit_code: i32,
+    /// Last waitable stop/continue transition. Only used on the group leader.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) job_event: Option<i32>,
     #[cfg(feature = "disk-suite")]
     pub(crate) scheduling: super::disk_suite::sched::Scheduling,
     #[cfg(feature = "disk-suite")]
@@ -168,6 +171,8 @@ impl TaskControlBlock {
                     parent: None,
                     children: Vec::new(),
                     exit_code: 0,
+                    #[cfg(feature = "disk-suite")]
+                    job_event: None,
                     #[cfg(feature = "disk-suite")]
                     scheduling: Default::default(),
                     #[cfg(feature = "disk-suite")]
@@ -301,6 +306,8 @@ impl TaskControlBlock {
                     parent: (!thread).then(|| Arc::downgrade(self)),
                     children: Vec::new(),
                     exit_code: 0,
+                    #[cfg(feature = "disk-suite")]
+                    job_event: None,
                     #[cfg(feature = "disk-suite")]
                     scheduling: parent.scheduling.child(),
                     #[cfg(feature = "disk-suite")]
