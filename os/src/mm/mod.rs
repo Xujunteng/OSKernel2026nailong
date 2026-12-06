@@ -49,6 +49,16 @@ pub(crate) use user_buffer::USER_END;
 #[cfg(feature = "disk-suite")]
 pub(crate) const SIGNAL_RETURN_ADDR: usize = USER_END - crate::config::PAGE_SIZE;
 
+/// Read a core file's stack excerpt and describe its logical ELF segment
+/// permissions. Observing a forked stack must not break copy-on-write.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn copy_core_stack(token: usize, address: usize, output: &mut [u8]) -> Option<u32> {
+    copy_from_user(token, address as *const u8, output)?;
+    let pte = PageTable::from_token(token).translate(VirtAddr::from(address).floor())?;
+    let writable = pte.writable() || pte.private_write_allowed();
+    Some(4 | (u32::from(writable) << 1) | u32::from(pte.executable()))
+}
+
 #[cfg(feature = "disk-suite")]
 pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
     address.is_multiple_of(2)
@@ -64,9 +74,20 @@ pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
 /// The guest is stopped and trap.S has already switched to the kernel page
 /// table. __restore performs an sfence.vma before retrying the user store.
 #[cfg(feature = "disk-suite")]
-pub(crate) fn handle_private_store(token: usize, address: usize) -> bool {
-    user_buffer::user_buffer_end(address, 1).is_some()
-        && PageTable::from_token(token).resolve_private_store(VirtAddr::from(address).floor())
+pub(crate) fn handle_user_page_fault(token: usize, address: usize, access: u8) -> bool {
+    if user_buffer::user_buffer_end(address, 1).is_none() {
+        return false;
+    }
+    let vpn = VirtAddr::from(address).floor();
+    let table = PageTable::from_token(token);
+    let required = match access {
+        1 => PTEFlags::R,
+        2 => PTEFlags::W,
+        4 => PTEFlags::X,
+        _ => return false,
+    };
+    table.resolve_file(vpn, required)
+        || (required == PTEFlags::W && table.resolve_private_store(vpn))
 }
 
 /// initiate heap allocator, frame allocator and kernel space

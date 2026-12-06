@@ -1,6 +1,30 @@
 //! Single-hart LoongArch paging and device address translation for QEMU virt.
 use core::arch::asm;
 use core::ptr::NonNull;
+#[cfg(feature = "la-suite")]
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+#[cfg(feature = "la-suite")]
+static USER_RAM_BASE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "la-suite")]
+static USER_RAM_END: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "la-suite")]
+pub(crate) fn set_user_high_ram(base: usize, end: usize) {
+    USER_RAM_BASE.store(base, Relaxed);
+    USER_RAM_END.store(end, Relaxed);
+}
+
+fn user_page_address(backing: NonNull<u8>) -> Option<u64> {
+    #[cfg(feature = "la-suite")]
+    {
+        let start = backing.as_ptr().addr();
+        let end = start.checked_add(PAGE_SIZE)?;
+        if start >= USER_RAM_BASE.load(Relaxed) && end <= USER_RAM_END.load(Relaxed) {
+            return Some(start as u64);
+        }
+    }
+    dma_address(backing, PAGE_SIZE)
+}
 
 pub const PAGE_SIZE: usize = 4096;
 pub const ECAM: usize = 0x2000_0000;
@@ -119,7 +143,7 @@ impl<'a> AddressSpace<'a> {
         writable: bool,
         executable: bool,
     ) -> Result<(), MapError> {
-        let pa = dma_address(backing, PAGE_SIZE).ok_or(MapError::Address)?;
+        let pa = user_page_address(backing).ok_or(MapError::Address)?;
         if va == 0 || va >= USER_END || (va | pa as usize) & PAGE_MASK != 0 {
             return Err(MapError::Address);
         }
@@ -174,6 +198,11 @@ impl<'a> AddressSpace<'a> {
             return Err(MapError::NotMapped);
         }
         Ok(entry)
+    }
+
+    #[cfg(feature = "la-suite")]
+    pub(crate) fn contains_user_page(&mut self, va: usize) -> bool {
+        self.user_leaf(va).is_ok()
     }
 
     /// Change permissions while the address space is inactive; PLV3 resume

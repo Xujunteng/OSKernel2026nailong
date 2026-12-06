@@ -7,12 +7,11 @@ use core::ops::Range;
 
 pub const PAGE: usize = 4096;
 const HEAP_PAGES: usize = 256;
-// RV keeps reservations in growable kernel metadata and backs private pages
-// on write. LA's window matches its fixed frame and per-process page pools.
+// Both disk suites reserve private anonymous mappings before committing frames.
 const MMAP_PAGES: usize = if cfg!(target_arch = "riscv64") {
     64 * 1024 * 1024 / PAGE
 } else if cfg!(target_arch = "loongarch64") {
-    16 * 1024 * 1024 / PAGE
+    48 * 1024 * 1024 / PAGE
 } else {
     256
 };
@@ -31,9 +30,14 @@ const EOPNOTSUPP: isize = -95;
 const EOVERFLOW: isize = -75;
 pub const MAP_SHARED: usize = 1;
 const MAP_PRIVATE: usize = 2;
+const MAP_SHARED_VALIDATE: usize = 3;
 pub const MAP_FIXED: usize = 0x10;
 pub const MAP_ANONYMOUS: usize = 0x20;
 pub const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
+// Accepted and ignored by Linux; dynamic loaders use it for shared objects.
+const MAP_DENYWRITE: usize = 0x0800;
+// Thread libraries set this hint on an ordinary mapping and set guard pages with mprotect.
+const MAP_STACK: usize = 0x2_0000;
 
 /// Validate mprotect arguments and round the end up to the last affected page.
 pub fn protect_range(addr: usize, length: usize, prot: usize) -> Result<Range<usize>, isize> {
@@ -47,16 +51,55 @@ pub fn protect_range(addr: usize, length: usize, prot: usize) -> Result<Range<us
     Ok(addr..end)
 }
 
+/// Validate Linux msync arguments and the complete virtual address range.
+pub fn sync_mapped_range(
+    [addr, length, flags, ..]: [usize; 6],
+    mut mapped: impl FnMut(usize) -> bool,
+    locked: impl FnOnce(Range<usize>) -> bool,
+) -> isize {
+    const MS_ASYNC: u32 = 1;
+    const MS_INVALIDATE: u32 = 2;
+    const MS_SYNC: u32 = 4;
+    let flags = flags as u32;
+    if !addr.is_multiple_of(PAGE)
+        || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
+        || flags & (MS_ASYNC | MS_SYNC) == MS_ASYNC | MS_SYNC
+    {
+        return EINVAL;
+    }
+    let Some(end) = addr
+        .checked_add(length)
+        .and_then(|end| end.checked_next_multiple_of(PAGE))
+    else {
+        return ENOMEM;
+    };
+    if flags & MS_INVALIDATE != 0 && locked(addr..end) {
+        return -16; // EBUSY
+    }
+    if !(addr..end).step_by(PAGE).all(&mut mapped) {
+        return ENOMEM;
+    }
+
+    // The VFS shares a RAM file's native backing directly with every mapping.
+    // Its only disk-backed mappings are immutable. There is no dirty storage
+    // to flush or incoherent alias to invalidate for any of these mappings.
+    0
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileMapping {
     pub fd: usize,
     pub offset: usize,
+    pub shared: bool,
 }
 
 #[cfg_attr(not(target_arch = "riscv64"), derive(Clone, Copy))]
 pub struct VmLayout {
     base: usize,
     program_break: usize,
+    // Every mmap page before this cursor is occupied. It equals limit when full.
+    first_free: usize,
+    limit: usize,
     #[cfg(not(target_arch = "riscv64"))]
     pages: [u8; PAGES],
     #[cfg(target_arch = "riscv64")]
@@ -69,6 +112,8 @@ impl VmLayout {
         Self {
             base,
             program_break: base,
+            first_free: HEAP_PAGES,
+            limit: PAGES,
             #[cfg(not(target_arch = "riscv64"))]
             pages: [0; PAGES],
             #[cfg(target_arch = "riscv64")]
@@ -76,8 +121,15 @@ impl VmLayout {
         }
     }
 
+    /// Install the available page count before the first mapping of a new image.
+    #[cfg(target_arch = "loongarch64")]
+    pub fn set_page_limit(&mut self, limit: usize) {
+        assert!((HEAP_PAGES..=PAGES).contains(&limit));
+        self.limit = limit;
+    }
+
     fn ensure_metadata(&mut self, end: usize) -> Result<(), isize> {
-        debug_assert!(end <= PAGES);
+        debug_assert!(end <= self.limit);
         #[cfg(target_arch = "riscv64")]
         if end > self.pages.len() {
             self.pages
@@ -94,6 +146,7 @@ impl VmLayout {
         child.ensure_metadata(self.pages.len())?;
         child.pages.copy_from_slice(&self.pages);
         child.program_break = self.program_break;
+        child.first_free = self.first_free;
         Ok(child)
     }
 
@@ -164,14 +217,17 @@ impl VmLayout {
         }
         let shared = match flags & 3 {
             MAP_SHARED => true,
+            MAP_SHARED_VALIDATE if flags & MAP_ANONYMOUS == 0 => true,
             MAP_PRIVATE => false,
             _ => return EINVAL,
         };
-        if flags & !(3 | MAP_ANONYMOUS | MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
+        let supported =
+            3 | MAP_ANONYMOUS | MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_DENYWRITE | MAP_STACK;
+        if flags & !supported != 0 {
             return EOPNOTSUPP;
         }
         let count = length.div_ceil(PAGE);
-        if count > PAGES - HEAP_PAGES {
+        if count > self.limit - HEAP_PAGES {
             return ENOMEM;
         }
         let file = if flags & MAP_ANONYMOUS != 0 {
@@ -180,7 +236,7 @@ impl VmLayout {
             if offset.checked_add(count * PAGE).is_none() {
                 return EOVERFLOW;
             }
-            Some(FileMapping { fd, offset })
+            Some(FileMapping { fd, offset, shared })
         };
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
         if fixed && !addr.is_multiple_of(PAGE) {
@@ -189,7 +245,7 @@ impl VmLayout {
         let hint = addr
             .checked_sub(self.base)
             .map(|off| off / PAGE)
-            .filter(|page| (HEAP_PAGES..=PAGES - count).contains(page));
+            .filter(|page| (HEAP_PAGES..=self.limit - count).contains(page));
         let available = |page: usize| {
             self.pages
                 .get(page..)
@@ -211,7 +267,7 @@ impl VmLayout {
         } else {
             let mut run = 0;
             let mut start = None;
-            for i in HEAP_PAGES..PAGES {
+            for i in self.first_free..self.limit {
                 run = if self.pages.get(i).copied().unwrap_or(0) == 0 {
                     run + 1
                 } else {
@@ -245,6 +301,17 @@ impl VmLayout {
                     0
                 },
         );
+        let end = start + count;
+        if (start..end).contains(&self.first_free) {
+            // Fixed or hinted mappings may already occupy the pages after end.
+            let tracked_end = self.pages.len().min(self.limit);
+            let following = &self.pages[end..tracked_end];
+            self.first_free = end
+                + following
+                    .iter()
+                    .position(|&page| page == 0)
+                    .unwrap_or(following.len());
+        }
         address as isize
     }
 
@@ -270,7 +337,7 @@ impl VmLayout {
         };
         let start = offset / PAGE;
         let count = range.len() / PAGE;
-        if start >= PAGES || count > PAGES - start {
+        if start >= self.limit || count > self.limit - start {
             return ENOMEM;
         }
         let Some(entries) = self.pages.get_mut(start..start + count) else {
@@ -305,13 +372,17 @@ impl VmLayout {
         };
         let start = offset / PAGE;
         let count = length.div_ceil(PAGE);
-        if start >= PAGES || count > PAGES - start {
+        if start >= self.limit || count > self.limit - start {
             return EINVAL;
         }
         unmap(addr..addr + count * PAGE);
         let end = (start + count).min(self.pages.len());
         if start < end {
             self.pages[start..end].fill(0);
+            let first_mmap_page = start.max(HEAP_PAGES);
+            if first_mmap_page < end {
+                self.first_free = self.first_free.min(first_mmap_page);
+            }
         }
         0
     }
@@ -391,7 +462,8 @@ mod tests {
                 file,
                 Some(FileMapping {
                     fd: 7,
-                    offset: 2 * PAGE
+                    offset: 2 * PAGE,
+                    shared: true,
                 })
             );
             Ok(())
@@ -405,20 +477,19 @@ mod tests {
             -9
         );
         assert_eq!(vm.page_prot(addr), Some(3));
+        let flags = MAP_PRIVATE | MAP_FIXED | MAP_DENYWRITE;
         assert_eq!(
-            vm.mmap(
-                [addr, PAGE, 3, MAP_PRIVATE | MAP_FIXED, 7, PAGE],
-                |_, _, file| {
-                    assert_eq!(
-                        file,
-                        Some(FileMapping {
-                            fd: 7,
-                            offset: PAGE
-                        })
-                    );
-                    Ok(())
-                }
-            ),
+            vm.mmap([addr, PAGE, 3, flags, 7, PAGE], |_, _, file| {
+                assert_eq!(
+                    file,
+                    Some(FileMapping {
+                        fd: 7,
+                        offset: PAGE,
+                        shared: false,
+                    })
+                );
+                Ok(())
+            }),
             addr as isize
         );
         assert!(!vm.page_shared(addr));
@@ -434,6 +505,74 @@ mod tests {
             ),
             EOVERFLOW
         );
+    }
+
+    #[test]
+    fn shared_validate_keeps_shared_rights_and_rejects_unknown_flags() {
+        let mut vm = VmLayout::new(BASE);
+        let mut req = [0, PAGE, 3, MAP_SHARED_VALIDATE, 7, 0];
+        let addr = vm.mmap(req, |_, _, file| {
+            assert!(file.unwrap().shared);
+            Ok(())
+        }) as usize;
+        assert!(vm.page_shared(addr));
+        req[3] |= 1 << 10;
+        assert_eq!(vm.mmap(req, |_, _, _| panic!()), EOPNOTSUPP);
+        req[3] = MAP_SHARED_VALIDATE | MAP_ANONYMOUS;
+        assert_eq!(vm.mmap(req, |_, _, _| panic!()), EINVAL);
+    }
+
+    #[test]
+    fn first_fit_reuses_the_earliest_hole_after_hinted_and_fixed_mappings() {
+        let mut vm = VmLayout::new(BASE);
+        let first = BASE + HEAP_PAGES * PAGE;
+        let private = MAP_PRIVATE;
+        let fixed = MAP_PRIVATE | MAP_FIXED;
+        let map = |vm: &mut VmLayout, addr, pages, flags| {
+            vm.mmap(args(addr, pages * PAGE, flags), |_, _, _| Ok(()))
+        };
+        assert_eq!(
+            map(&mut vm, first + 2 * PAGE, 2, private),
+            (first + 2 * PAGE) as isize
+        );
+        assert_eq!(map(&mut vm, 0, 1, private), first as isize);
+        // Replacing a live page above the hole must not move the free cursor.
+        assert_eq!(
+            map(&mut vm, first + 2 * PAGE, 1, fixed),
+            (first + 2 * PAGE) as isize
+        );
+        assert_eq!(
+            vm.mmap(args(0, PAGE, private), |_, _, _| Err(ENOMEM)),
+            ENOMEM
+        );
+        assert_eq!(map(&mut vm, 0, 2, private), (first + 4 * PAGE) as isize);
+        assert_eq!(map(&mut vm, 0, 1, private), (first + PAGE) as isize);
+        assert_eq!(map(&mut vm, 0, 1, private), (first + 6 * PAGE) as isize);
+        // An unmap can straddle the end of brk and the start of mmap.
+        assert_eq!(vm.munmap(first - PAGE, 2 * PAGE, |_| {}), 0);
+        assert_eq!(map(&mut vm, 0, 1, private), first as isize);
+    }
+
+    #[test]
+    fn stack_hint_preserves_guard_and_private_pages() {
+        let mut vm = VmLayout::new(BASE);
+        let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK;
+        let addr = vm.mmap(
+            [0, 3 * PAGE, 0, flags, usize::MAX, 0],
+            |range, prot, file| {
+                assert_eq!(range.len(), 3 * PAGE);
+                assert_eq!((prot, file), (0, None));
+                Ok(())
+            },
+        );
+        assert!(addr > 0);
+        let addr = addr as usize;
+        assert_eq!(vm.mprotect(addr + PAGE, 2 * PAGE, 3, |_, _| Ok(())), 0);
+        assert_eq!(vm.page_prot(addr), Some(0));
+        assert_eq!(vm.page_prot(addr + PAGE), Some(3));
+        assert!(!vm.page_shared(addr + PAGE));
+        assert_eq!(vm.munmap(addr, 3 * PAGE, |_| {}), 0);
+        assert_eq!(vm.page_prot(addr), None);
     }
 
     #[test]

@@ -31,8 +31,12 @@ impl PageTableEntry {
         }
     }
 
+    pub(in crate::mm) fn private_write_allowed(&self) -> bool {
+        self.bits & PRIVATE_WRITABLE == PRIVATE_WRITABLE
+    }
+
     pub(super) fn resolve_private_store(&mut self) -> bool {
-        if self.bits & PRIVATE_WRITABLE != PRIVATE_WRITABLE
+        if !self.private_write_allowed()
             || !self
                 .flags()
                 .contains(PTEFlags::V | PTEFlags::U | PTEFlags::R)
@@ -60,12 +64,14 @@ impl PageTable {
         pte.private_flags(prot);
     }
 
-    pub(in crate::mm) fn protect_private(&mut self, vpn: VirtPageNum, prot: u8) {
+    pub(in crate::mm) fn protect_private(&mut self, vpn: VirtPageNum, prot: u8) -> bool {
         if let Some(pte) = self.find_pte(vpn)
             && pte.bits & PRIVATE != 0
         {
             pte.private_flags(prot);
+            return true;
         }
+        false
     }
 
     pub(in crate::mm) fn unmap_private(&mut self, vpn: VirtPageNum) {

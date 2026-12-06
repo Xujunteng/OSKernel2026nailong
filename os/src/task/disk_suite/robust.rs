@@ -87,7 +87,7 @@ fn release(
         .memory_set
         .futex_key(address, false)
         .ok()?;
-    manager::wake_futex(&key, 1);
+    manager::wake_futex(&key, 1, u32::MAX);
     Some(())
 }
 

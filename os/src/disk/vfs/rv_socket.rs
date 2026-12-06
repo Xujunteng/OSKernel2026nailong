@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Linux IPv4 socket ABI. Descriptors use the normal VFS open-file table.
+//! Linux socket ABI. Descriptors use the normal VFS open-file table.
 use super::{
-    EBADF, EFAULT, EINVAL, FileState, O_CLOEXEC, O_NONBLOCK, Object, Result, User, read_iovec,
+    EBADF, EFAULT, EINVAL, FileState, IoError, O_CLOEXEC, O_NONBLOCK, Object, PIPE_BUF, Result,
+    User, read_iovec, unix,
 };
 use crate::ipv4::{Endpoint, SocketId, tcp, udp};
 use alloc::vec::Vec;
@@ -11,6 +12,7 @@ const SOCK_STREAM: usize = 1;
 const SOCK_DGRAM: usize = 2;
 const SOL_SOCKET: usize = 1;
 const SO_REUSEADDR: usize = 2;
+const SO_ERROR: usize = 4;
 const SO_SNDBUF: usize = 7;
 const SO_RCVBUF: usize = 8;
 const IPPROTO_TCP: usize = 6;
@@ -58,7 +60,14 @@ impl SocketFile {
         if flags & !allowed != 0 {
             return Err(EOPNOTSUPP);
         }
-        let msg = Buffers::from_user::<U>(ptr, len, matches!(call, 65 | 66), send, self.kind)?;
+        let msg = Buffers::from_user::<U>(
+            ptr,
+            len,
+            matches!(call, 65 | 66),
+            send,
+            MAX_DATAGRAM,
+            send && self.kind == Kind::Datagram,
+        )?;
         let transfer = if send {
             msg.send::<U>(
                 self,
@@ -241,6 +250,7 @@ impl SocketFile {
 
 pub(crate) enum Attempt {
     Done(usize),
+    WaitLocal(u64),
     Wait {
         socket: SocketId,
         timeout_us: Option<u64>,
@@ -386,6 +396,12 @@ impl FileState {
             return Ok(Some(Attempt::Done(self.new_socket::<U>(fd, b, c)?)));
         }
         let (slot, file) = self.open_file(fd)?;
+        if let Object::UnixStream(stream) = file.object {
+            if expected.is_some() {
+                return Err(EBADF);
+            }
+            return self.local_socket::<U>(stream, call, [b, c, d, e, f], file.flags);
+        }
         let Object::Socket(socket) = file.object else {
             if expected.is_some() {
                 return Err(EBADF);
@@ -463,6 +479,88 @@ impl FileState {
         }
         Ok(Some(Attempt::Done(0)))
     }
+
+    fn local_socket<U: User>(
+        &mut self,
+        stream: unix::Stream,
+        call: usize,
+        [ptr, len, flags, addr, addr_len]: [usize; 5],
+        status_flags: usize,
+    ) -> Result<Option<Attempt>> {
+        if !matches!(call, 63..=66 | 206 | 207) {
+            match call {
+                204 | 205 => {
+                    let name = unix::AF_UNIX.to_ne_bytes();
+                    Output::check::<U>(ptr, len, name.len())?.store::<U>(&name, name.len())?;
+                }
+                209 if ptr == SOL_SOCKET => {
+                    let value: i32 = match len {
+                        3 | 39 => 1,             // SO_TYPE and SO_DOMAIN
+                        SO_ERROR | 30 | 38 => 0, // SO_ACCEPTCONN and SO_PROTOCOL
+                        SO_SNDBUF | SO_RCVBUF => PIPE_BUF as i32,
+                        _ => return Err(-92), // ENOPROTOOPT
+                    };
+                    let output = Output::check::<U>(flags, addr, size_of::<i32>())?;
+                    let value = if len == SO_ERROR {
+                        self.pipes.take_stream_error(stream.receive)
+                    } else {
+                        value
+                    };
+                    output.store::<U>(&value.to_ne_bytes(), output.size)?;
+                }
+                208 | 209 => return Err(-92),
+                210 => stream.shutdown(&mut self.pipes, ptr as u32)?,
+                _ => return Err(EOPNOTSUPP),
+            }
+            return Ok(Some(Attempt::Done(0)));
+        }
+        let send = matches!(call, 64 | 66 | 206);
+        let flags = if matches!(call, 206 | 207) { flags } else { 0 };
+        let allowed = MSG_DONTWAIT | if send { MSG_NOSIGNAL } else { MSG_PEEK };
+        if flags & !allowed != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        if call == 206 && addr != 0 {
+            return Err(-106); // EISCONN
+        }
+        let nonblock = status_flags & O_NONBLOCK != 0 || flags & MSG_DONTWAIT != 0;
+        let buffers =
+            Buffers::from_user::<U>(ptr, len, matches!(call, 65 | 66), send, PIPE_BUF, false)?;
+        let mut bytes = buffers.buffer()?;
+        let result = if send {
+            buffers.gather::<U>(&mut bytes)?;
+            self.pipes.push(stream.send, &bytes, nonblock, true)
+        } else {
+            let from = if call == 207 && addr != 0 {
+                Some(Output::check::<U>(addr, addr_len, 0)?)
+            } else {
+                None
+            };
+            self.pipes
+                .peek_stream(stream.receive, &mut bytes, nonblock)
+                .and_then(|count| {
+                    buffers.scatter::<U>(&bytes[..count])?;
+                    if let Some(from) = from {
+                        from.store::<U>(&[], 0)?;
+                    }
+                    if flags & MSG_PEEK == 0 {
+                        self.pipes.consume(stream.receive, count);
+                    }
+                    Ok(count)
+                })
+        };
+        match result {
+            Ok(count) => Ok(Some(Attempt::Done(count))),
+            Err(IoError::WouldBlock) => Ok(Some(Attempt::WaitLocal(self.pipe_generation()))),
+            Err(IoError::Errno(error)) => {
+                #[cfg(target_arch = "riscv64")]
+                if error == -32 && flags & MSG_NOSIGNAL == 0 {
+                    crate::task::disk_suite::signals::broken_pipe();
+                }
+                Err(error)
+            }
+        }
+    }
 }
 
 /// Datagram writes must remain atomic. Streams may transfer a prefix. Validate
@@ -478,7 +576,8 @@ impl Buffers {
         len: usize,
         vectored: bool,
         send: bool,
-        kind: Kind,
+        limit: usize,
+        atomic: bool,
     ) -> Result<Self> {
         let count = if vectored { len } else { 1 };
         if count > 1024 {
@@ -493,10 +592,10 @@ impl Buffers {
             } else {
                 (ptr, len)
             };
-            if send && kind == Kind::Datagram && size > MAX_DATAGRAM - capacity {
+            if atomic && size > limit - capacity {
                 return Err(EMSGSIZE);
             }
-            let part = size.min(MAX_DATAGRAM - capacity);
+            let part = size.min(limit - capacity);
             if part != 0 && !U::check(addr, part, !send) {
                 return Err(EFAULT);
             }
@@ -515,8 +614,7 @@ impl Buffers {
         Ok(bytes)
     }
 
-    fn send<U: User>(&self, socket: SocketFile, to: Option<Endpoint>) -> Result<usize> {
-        let mut bytes = self.buffer()?;
+    fn gather<U: User>(&self, bytes: &mut [u8]) -> Result<()> {
         let mut cursor = 0;
         for &(ptr, len) in &self.ranges {
             if len != 0 {
@@ -524,6 +622,26 @@ impl Buffers {
             }
             cursor += len;
         }
+        Ok(())
+    }
+
+    fn scatter<U: User>(&self, mut bytes: &[u8]) -> Result<()> {
+        for &(ptr, len) in &self.ranges {
+            let (chunk, rest) = bytes.split_at(len.min(bytes.len()));
+            if !chunk.is_empty() {
+                U::store(ptr, chunk)?;
+            }
+            bytes = rest;
+            if bytes.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn send<U: User>(&self, socket: SocketFile, to: Option<Endpoint>) -> Result<usize> {
+        let mut bytes = self.buffer()?;
+        self.gather::<U>(&mut bytes)?;
         match socket.kind {
             Kind::Stream => tcp::send(socket.id, &bytes),
             Kind::Datagram => {
@@ -552,19 +670,8 @@ impl Buffers {
             }
         };
         let copied = full.min(bytes.len());
-        let mut cursor = 0;
-        for &(ptr, len) in &self.ranges {
-            let count = len.min(copied - cursor);
-            if count == 0 {
-                if cursor == copied {
-                    break;
-                }
-                continue;
-            }
-            if socket.kind == Kind::Datagram || flags & MSG_TRUNC == 0 {
-                U::store(ptr, &bytes[cursor..cursor + count])?;
-            }
-            cursor += count;
+        if socket.kind == Kind::Datagram || flags & MSG_TRUNC == 0 {
+            self.scatter::<U>(&bytes[..copied])?;
         }
         if let Some(out) = from {
             if let Some(peer) = sender {

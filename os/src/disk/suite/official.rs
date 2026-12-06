@@ -12,7 +12,7 @@ pub(crate) struct Script {
     cwd: &'static str,
     group: String,
     path: String,
-    shell: String,
+    shell: Option<&'static str>,
 }
 
 const SUFFIX: &str = "_testcode.sh";
@@ -34,18 +34,38 @@ const ORDER: &[&str] = &[
     "unixbench",
 ];
 
+fn find_shell<R: ext4::ReadAt>(
+    fs: &mut ext4::Ext4<'_, R>,
+    local_busybox: &'static str,
+) -> Result<Option<&'static str>, ext4::Error> {
+    for path in [local_busybox, "/bin/busybox", "/bin/sh"] {
+        match fs.resolve(ext4::ROOT, path, true) {
+            Ok(entry) if entry.is_file() && entry.mode & 0o111 != 0 => return Ok(Some(path)),
+            Ok(_)
+            | Err(ext4::Error::NotFound | ext4::Error::NotDirectory | ext4::Error::SymlinkLoop) => {
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn discover<R: ext4::ReadAt>(
     fs: &mut ext4::Ext4<'_, R>,
 ) -> Result<Vec<Script>, ext4::Error> {
     let mut scripts = Vec::new();
-    for cwd in ["/", "/musl", "/glibc"] {
+    for (cwd, local_busybox) in [
+        ("/", "/busybox"),
+        ("/musl", "/musl/busybox"),
+        ("/glibc", "/glibc/busybox"),
+    ] {
         let directory = match fs.resolve(ext4::ROOT, cwd, true) {
             Ok(entry) if entry.is_directory() => entry,
             Ok(_) | Err(ext4::Error::NotFound) => continue,
             Err(error) => return Err(error),
         };
         let base = cwd.trim_end_matches('/');
-        let shell = format!("{base}/busybox");
+        let shell = find_shell(fs, local_busybox)?;
         fs.read_directory(directory.inode, 0, |entry| {
             if let Ok(name) = str::from_utf8(entry.name)
                 && let Some(group) = name.strip_suffix(SUFFIX)
@@ -56,7 +76,7 @@ pub(crate) fn discover<R: ext4::ReadAt>(
                     cwd,
                     group: String::from(group),
                     path: format!("{base}/{name}"),
-                    shell: shell.clone(),
+                    shell,
                 });
             }
             true
@@ -79,6 +99,16 @@ pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outc
     reportln!("[contest] discovered {} scripts", scripts.len());
     let mut failed = scripts.is_empty();
     for script in scripts {
+        reportln!("[contest] running {}", script.path);
+        let Some(shell) = script.shell else {
+            reportln!(
+                "[contest] finished {}: {}",
+                script.path,
+                Outcome::Load("no executable shell")
+            );
+            failed = true;
+            continue;
+        };
         let shell_applet = if cfg!(target_arch = "loongarch64")
             && script.cwd == "/musl"
             && script.group == "libctest"
@@ -92,20 +122,16 @@ pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outc
         } else {
             format!("{}-{}", script.group, script.cwd.trim_start_matches('/'))
         };
-        let args = [
-            "sh",
-            "-c",
-            SETUP,
-            &script.shell,
-            shell_applet,
-            &script.path,
-            &script.group,
-            &label,
-        ];
+        let args = ["sh", "-c", SETUP, shell, shell_applet, &script.path, &label];
         let case = Case {
-            path: &script.shell,
+            path: shell,
             cwd: script.cwd,
-            args: &args,
+            // /bin/sh is already a shell, even when it is a symlink to BusyBox.
+            args: if shell == "/bin/sh" {
+                &args[1..]
+            } else {
+                &args
+            },
             workspace: None,
             // A stalled script must release the guest for the next group.
             user_timeout_ms: match script.group.as_str() {
@@ -118,7 +144,6 @@ pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outc
                 _ => 60_000,
             },
         };
-        reportln!("[contest] running {}", script.path);
         let result = execute(&case);
         reportln!("[contest] finished {}: {}", script.path, result);
         failed |= !matches!(result, Outcome::Exit(0));

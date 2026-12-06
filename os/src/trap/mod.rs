@@ -110,24 +110,49 @@ pub fn trap_handler() -> ! {
                 }
             }
         }
-        #[cfg(feature = "disk-suite")]
-        Trap::Exception(Exception::StorePageFault)
-            if crate::mm::handle_private_store(crate::task::current_user_token(), stval) => {}
-        Trap::Exception(Exception::StoreFault)
-        | Trap::Exception(Exception::StorePageFault)
-        | Trap::Exception(Exception::InstructionFault)
-        | Trap::Exception(Exception::InstructionPageFault)
-        | Trap::Exception(Exception::LoadFault)
-        | Trap::Exception(Exception::LoadPageFault) => {
+        Trap::Exception(
+            _cause @ (Exception::StoreFault
+            | Exception::StorePageFault
+            | Exception::InstructionFault
+            | Exception::InstructionPageFault
+            | Exception::LoadFault
+            | Exception::LoadPageFault),
+        ) => {
+            #[cfg(feature = "disk-suite")]
+            let signal = {
+                let access = match _cause {
+                    Exception::LoadPageFault => Some(1),        // PROT_READ
+                    Exception::StorePageFault => Some(2),       // PROT_WRITE
+                    Exception::InstructionPageFault => Some(4), // PROT_EXEC
+                    _ => None,
+                };
+                if let Some(access) = access
+                    && crate::mm::handle_user_page_fault(
+                        crate::task::current_user_token(),
+                        stval,
+                        access,
+                    )
+                {
+                    trap_return();
+                }
+                access.map(|access| {
+                    match crate::task::disk_suite::signals::page_fault(stval, access) {
+                        Ok(()) => trap_return(),
+                        Err(signo) => signo,
+                    }
+                })
+            };
             println!(
                 "[kernel] {:?} in application, bad addr = {:#x}, bad instruction = {:#x}, kernel killed it.",
                 scause.cause(),
                 stval,
                 current_trap_cx().sepc,
             );
-            // page fault exit code
             #[cfg(feature = "disk-suite")]
-            crate::task::disk_suite::exit_group(-11); // SIGSEGV is observable by the parent.
+            match signal {
+                Some(signo) => crate::task::disk_suite::fatal_page_fault(signo),
+                None => crate::task::disk_suite::fatal_signal(11),
+            }
             #[cfg(not(feature = "disk-suite"))]
             exit_current_and_run_next(-2);
         }
@@ -135,7 +160,7 @@ pub fn trap_handler() -> ! {
             println!("[kernel] IllegalInstruction in application, kernel killed it.");
             // illegal instruction exit code
             #[cfg(feature = "disk-suite")]
-            crate::task::disk_suite::exit_group(-4); // SIGILL.
+            crate::task::disk_suite::fatal_signal(4); // SIGILL.
             #[cfg(not(feature = "disk-suite"))]
             exit_current_and_run_next(-3);
         }

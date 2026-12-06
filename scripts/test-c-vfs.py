@@ -30,6 +30,9 @@ def probe(arch, output, *, name="c_vfs_probe", marker=b"C VFS probe verified byt
                     "-C", "opt-level=2", "-C", "relocation-model=pic",
                     *(f"-Clink-arg={flag}" for flag in flags),
                     str(fixture / f"{name}.rs"), "-o", str(elf)], cwd=ROOT, check=True)
+    if name == "c_file_mapping_probe":
+        (disk_root / "immutable-mapping-data").write_bytes(bytes(
+            (37 * (i // 4096) + i % 4096) % 251 for i in range(128 * 4096 + 2)))
     image = output / "probe.img"
     with image.open("wb") as stream:
         stream.truncate(16 * 1024 * 1024)
@@ -64,6 +67,16 @@ def main():
     probes = [(arch, arch, {}) for arch in CONFIG]
     probes.append(("rv-pipe", "rv", {"name": "c_rv_pipe_probe",
                                      "marker": b"C RV pipe verified wake, timeout, and EOF"}))
+    for arch in CONFIG:
+        probes.append((f"{arch}-unix", arch, {
+            "name": "c_unix_socket_probe",
+            "marker": b"C Unix socketpair verified I/O, readiness and capacity",
+        }))
+    for arch in CONFIG:
+        probes.append((f"{arch}-file-mapping", arch, {
+            "name": "c_file_mapping_probe",
+            "marker": b"C file-backed faults, copyout, EOF and alias lifetime verified",
+        }))
     if args.la_entropy or args.rv_entropy:
         arch = "la" if args.la_entropy else "rv"
         device_args = LA_RNG_ARGS if args.la_entropy else RV_RNG_ARGS

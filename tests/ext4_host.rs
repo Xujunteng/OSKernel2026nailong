@@ -1,4 +1,6 @@
 //! Synthetic layouts test parser failure boundaries independently of QEMU.
+extern crate alloc;
+
 #[macro_export]
 macro_rules! println {
     ($($args:tt)*) => { std::println!($($args)*) };
@@ -66,6 +68,49 @@ fn sample() -> Image {
         data[4 * 4096 + i] = (i % 251) as u8;
     }
     Image(data)
+}
+
+#[test]
+fn mounted_volume_revalidates_after_raw_access() {
+    struct CountedImage {
+        image: Image,
+        superblock_reads: usize,
+    }
+
+    impl ReadAt for CountedImage {
+        fn size_bytes(&self) -> u64 {
+            self.image.size_bytes()
+        }
+
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+            if offset == 1024 && out.len() == 1024 {
+                self.superblock_reads += 1;
+            }
+            self.image.read_at(offset, out)
+        }
+    }
+
+    let mut volume = ext4::MountedVolume::new(CountedImage {
+        image: sample(),
+        superblock_reads: 0,
+    });
+    let mut first = [0; 5000];
+    let mut second = [0; 5000];
+    assert_eq!(
+        volume.remount().unwrap().read_file("/file", &mut first),
+        Ok((3, 5000))
+    );
+    assert_eq!(
+        volume.filesystem().unwrap().read_file("/file", &mut second),
+        Ok((3, 5000))
+    );
+    assert_eq!(first, second);
+
+    let reader = volume.reader_mut();
+    assert_eq!(reader.superblock_reads, 1);
+    put32(&mut reader.image.0, 1024 + 0x64, 0x400);
+    assert!(matches!(volume.filesystem(), Err(Error::Checksum)));
+    assert!(matches!(volume.filesystem(), Err(Error::Checksum)));
 }
 
 #[test]
@@ -220,10 +265,9 @@ struct HostUser;
 static mut FILE_PAGES: vfs::FilePages = vfs::FilePages::new();
 // SAFETY: this pool is transferred only to FILES. All tests serialize file
 // operations and direct accesses to pinned pages through this mutex.
-static FILES: std::sync::Mutex<vfs::FileState> =
-    std::sync::Mutex::new(vfs::FileState::new(unsafe {
-        &mut *core::ptr::addr_of_mut!(FILE_PAGES)
-    }));
+static RAM: vfs::RamStorage =
+    unsafe { vfs::RamStorage::new(&mut *core::ptr::addr_of_mut!(FILE_PAGES)) };
+static FILES: std::sync::Mutex<vfs::FileState> = std::sync::Mutex::new(vfs::FileState::new(&RAM));
 
 impl vfs::User for HostUser {
     fn check(address: usize, len: usize, _write: bool) -> bool {
@@ -334,8 +378,9 @@ fn shared_file_pages_alias_syscalls_and_outlive_unlink_and_close() {
     assert_eq!(unsafe { page.add(4).read() }, 0);
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 46, [3, 0, 0, 0, 0, 0]),
-        -16
+        0
     );
+    assert_eq!(files.map_file_page(&mut fs, 3, 0, true).unwrap_err(), -6);
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 35, [cwd, 0, 0, 0, 0, 0]),
         0
@@ -494,11 +539,110 @@ fn exec_reads_complete_images_from_cwd_and_preserves_state_on_failure() {
             .all(|(i, &b)| b == (i % 251) as u8)
     );
     assert_eq!(disk_image[5000], 0xa5);
+    // Reading a mutable inode into the shared staging buffer must retire the
+    // EXT4 key. An equal-length rewrite must also be visible on the next exec.
+    let mut cached = None;
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "/file", &mut disk_image, &mut cached),
+        Ok(5000)
+    );
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "program", &mut disk_image, &mut cached),
+        Ok(12)
+    );
+    assert_eq!(&disk_image[..12], b"test payload");
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    HostUser::store(16, b"new contents").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 12, 0, 0, 0]),
+        12
+    );
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "program", &mut disk_image, &mut cached),
+        Ok(12)
+    );
+    assert_eq!(&disk_image[..12], b"new contents");
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "/file", &mut disk_image, &mut cached),
+        Ok(5000)
+    );
+    assert_eq!(disk_image[0], 0);
     // Losing an executable or rejecting its image must leave CLOEXEC intact.
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 25, [3, 1, 0, 0, 0, 0]),
         1
     );
+}
+
+#[test]
+fn exec_reuses_only_complete_reads_of_the_same_disk_inode() {
+    struct Reader {
+        image: Image,
+        payload_reads: usize,
+        fail_sector: Option<u64>,
+    }
+    impl ReadAt for Reader {
+        fn size_bytes(&self) -> u64 {
+            self.image.size_bytes()
+        }
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+            if offset >= 4 * 4096 {
+                self.payload_reads += 1;
+            }
+            if Some(offset) == self.fail_sector {
+                return Err(Error::Io);
+            }
+            self.image.read_at(offset, out)
+        }
+    }
+
+    let mut image = sample();
+    let first = 8192 + 2 * 256;
+    put16(&mut image.0, first, 0o100755);
+    image.0.copy_within(first..first + 256, first + 256);
+    put32(&mut image.0, first + 256 + 0x3c, 6);
+    // /next has the same size but occupies other blocks than /file.
+    let root = 3 * 4096;
+    put16(&mut image.0, root + 4, 12);
+    put32(&mut image.0, root + 12, 4);
+    put16(&mut image.0, root + 16, 4096 - 12);
+    image.0[root + 18..root + 24].copy_from_slice(b"\x04\x01next");
+    image.0[6 * 4096..8 * 4096].fill(0xa5);
+    let mut reader = Reader {
+        image,
+        payload_reads: 0,
+        fail_sector: None,
+    };
+    let mut fs = Ext4::open(&mut reader).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|err| err.into_inner());
+    files.reset(&mut fs, 2);
+    let mut buf = [0; 5000];
+    let mut cached = None;
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "/file", &mut buf, &mut cached),
+        Ok(5000)
+    );
+    let reads = fs.storage().payload_reads;
+    assert!(reads >= 2);
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "./file", &mut buf, &mut cached),
+        Ok(5000)
+    );
+    assert_eq!(fs.storage().payload_reads, reads);
+    fs.storage().fail_sector = Some(7 * 4096);
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "/next", &mut buf, &mut cached),
+        Err(-5)
+    );
+    assert_eq!(buf[0], 0xa5); // The first block was replaced before the failure.
+    assert_eq!(
+        files.read_exec_cached(&mut fs, "/file", &mut buf, &mut cached),
+        Ok(5000)
+    );
+    assert_eq!(buf[0], 0);
 }
 
 #[test]
@@ -662,6 +806,116 @@ fn directory_index_checks_all_blocks_before_serving_a_lookup() {
 }
 
 #[test]
+fn path_cache_checks_full_keys_and_tracks_workspace_and_volume_changes() {
+    use std::cell::Cell;
+    use vfs::User;
+
+    struct Counted<'a> {
+        image: Image,
+        reads: &'a Cell<usize>,
+    }
+    impl ReadAt for Counted<'_> {
+        fn size_bytes(&self) -> u64 {
+            self.image.size_bytes()
+        }
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+            self.reads.set(self.reads.get() + 1);
+            self.image.read_at(offset, out)
+        }
+    }
+
+    let mut image = sample().0;
+    let table = 8192;
+    for (inode, size, block, blocks) in [(4, 4096, 7, 1), (5, 8192, 8, 2)] {
+        let start = table + (inode - 1) * 256;
+        image.copy_within(table + 256..table + 512, start);
+        put32(&mut image, start + 4, size);
+        put16(&mut image, start + 0x38, blocks);
+        put32(&mut image, start + 0x3c, block);
+    }
+    image.copy_within(table + 512..table + 768, table + 5 * 256);
+    put32(&mut image, table + 5 * 256 + 4, 17);
+    directory(&mut image, 3, &[(4, 2, b"small"), (5, 2, b"large")]);
+    let long = [b'x'; 255];
+    // The two names have identical full FNV-1a hashes.
+    let same_hash = [(3, 1, b"k85l-331bt".as_slice()), (6, 1, b"k112f-1g6opkn")];
+    directory(
+        &mut image,
+        7,
+        &[(3, 1, b"file"), same_hash[0], same_hash[1]],
+    );
+    directory(
+        &mut image,
+        8,
+        &[(6, 1, b"file"), same_hash[0], same_hash[1]],
+    );
+    directory(&mut image, 9, &[(3, 1, &long)]);
+
+    let reads = Cell::new(0);
+    let mut disk = Counted {
+        image: Image(image.clone()),
+        reads: &reads,
+    };
+    let mut fs = Ext4::open(&mut disk).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.start_case(&mut fs, ext4::ROOT, None).unwrap();
+    let cwd = -100isize as usize;
+    let mut lookup = |name: &[u8]| {
+        HostUser::store(0, name).unwrap();
+        HostUser::store(name.len(), b"\0").unwrap();
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 48, [cwd, 0, 4, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 79, [cwd, 0, 320, 0, 0, 0]),
+            0
+        );
+        let fd = files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]);
+        assert_eq!(fd, 3);
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+            0
+        );
+        USER.with_borrow(|user| u64::from_le_bytes(user[328..336].try_into().unwrap()))
+    };
+    for (dir, inode) in [(b"/small/".as_slice(), 3), (b"/large/", 6)] {
+        let path = |name: &[u8]| [dir, name].concat();
+        assert_eq!(lookup(&path(b"file")), inode);
+        assert_eq!(lookup(&path(same_hash[0].2)), 3);
+        assert_eq!(lookup(&path(same_hash[1].2)), 6);
+        let warm_reads = reads.get();
+        for _ in 0..8 {
+            assert_eq!(lookup(&path(same_hash[0].2)), 3);
+            assert_eq!(lookup(&path(same_hash[1].2)), 6);
+        }
+        assert_eq!(reads.get(), warm_reads);
+    }
+    assert_eq!(lookup(&[b"/large/", long.as_slice()].concat()), 3);
+
+    HostUser::store(0, b"/small/work\0").unwrap();
+    HostUser::store(40, b"/large/moved\0").unwrap();
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 0, 0, 0, 0, 0]), -2);
+    assert_eq!(call(34, [cwd, 0, 0o700, 0, 0, 0]), 0);
+    assert_eq!(call(276, [cwd, 0, cwd, 40, 0, 0]), 0);
+    assert_eq!(call(56, [cwd, 0, 0, 0, 0, 0]), -2);
+    assert_eq!(call(35, [cwd, 40, 0x200, 0, 0, 0]), 0);
+    assert_eq!(call(56, [cwd, 40, 0, 0, 0, 0]), -2);
+
+    directory(&mut image, 7, &[(6, 1, b"file")]);
+    let mut replacement = Image(image);
+    let mut fs = Ext4::open(&mut replacement).unwrap();
+    files.start_case(&mut fs, ext4::ROOT, None).unwrap();
+    HostUser::store(0, b"/small/file\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 79, [cwd, 0, 320, 0, 0, 0]),
+        0
+    );
+    USER.with_borrow(|user| assert_eq!(&user[328..336], &6u64.to_le_bytes()));
+}
+
+#[test]
 fn utimensat_requires_realtime_and_preserves_omitted_fields() {
     use vfs::User;
     let mut image = sample();
@@ -790,7 +1044,7 @@ fn rv_split_musl_install_follows_the_file_abi_and_preserves_existing_lib() {
         files.reset(&mut fs, 2); // The next iteration supplies a different lower image.
         let scope = Some("loader-probe");
         files
-            .start_rv_case(&mut fs, 2, scope, || None, Some(BUNDLED))
+            .start_rv_case(&mut fs, 2, scope, || None, Some(BUNDLED), None)
             .unwrap();
         let mut buffer = [0; 5000];
         let loaded = files.read_exec(&mut fs, &format!("/lib/{name}"), &mut buffer);
@@ -852,19 +1106,343 @@ fn rv_split_musl_install_follows_the_file_abi_and_preserves_existing_lib() {
             // A shared workspace keeps the same runtime. Reset releases it;
             // another fresh boot with the runtime supplied restores its path.
             files
-                .start_rv_case(&mut fs, 2, scope, || None, None)
+                .start_rv_case(&mut fs, 2, scope, || None, None, None)
                 .unwrap();
             read_runtime(&files, &mut fs, &mut buffer);
             files
-                .start_rv_case(&mut fs, 2, None, || None, None)
+                .start_rv_case(&mut fs, 2, None, || None, None, None)
                 .unwrap();
             assert_eq!(files.read_exec(&mut fs, HARD, &mut buffer), Err(-2));
             files
-                .start_rv_case(&mut fs, 2, None, || None, Some(BUNDLED))
+                .start_rv_case(&mut fs, 2, None, || None, Some(BUNDLED), None)
                 .unwrap();
             read_runtime(&files, &mut fs, &mut buffer);
         }
         assert_eq!(image.0, original);
+    }
+}
+
+fn directory(data: &mut [u8], block: usize, entries: &[(u32, u8, &[u8])]) {
+    let mut rest = &mut data[block * 4096..(block + 1) * 4096];
+    rest.fill(0);
+    for (i, &(ino, kind, name)) in entries.iter().enumerate() {
+        let size = if i + 1 == entries.len() {
+            rest.len()
+        } else {
+            (8 + name.len()).next_multiple_of(4)
+        };
+        put32(rest, 0, ino);
+        put16(rest, 4, size as u16);
+        rest[6] = name.len() as u8;
+        rest[7] = kind;
+        rest[8..8 + name.len()].copy_from_slice(name);
+        rest = &mut rest[size..];
+    }
+}
+
+fn split_runtime_disk(
+    machine: u16,
+    musl_flags: u8,
+    glibc_flags: u8,
+    glibc_loader: &[u8],
+) -> Vec<u8> {
+    let mut base = sample().0;
+    put32(&mut base, 1024, 16);
+    put32(&mut base, 1024 + 0x28, 16);
+    for (ino, block) in [(5, 8), (6, 9), (7, 10), (8, 11), (10, 12)] {
+        let start = 8192 + (ino - 1) * 256;
+        base.copy_within(8192 + 256..8192 + 512, start);
+        put32(&mut base, start + 0x3c, block);
+    }
+    for (ino, block, float_flags) in [(3, 4, musl_flags), (4, 6, glibc_flags)] {
+        let start = 8192 + (ino - 1) * 256;
+        base.copy_within(8192 + 2 * 256..8192 + 3 * 256, start);
+        put16(&mut base, start, 0o100755);
+        put32(&mut base, start + 4, 64);
+        put32(&mut base, start + 0x3c, block);
+        let header = &mut base[block as usize * 4096..][..64];
+        header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        put16(header, 16, 3);
+        put16(header, 18, machine);
+        header[24] = ino as u8; // Distinguish the fixture files even when both ABIs use the same flags.
+        put32(header, 48, u32::from(float_flags));
+    }
+    let link = &mut base[8192 + 8 * 256..][..256];
+    put16(link, 0, 0o120777);
+    put32(link, 4, 6);
+    link[0x28..0x2e].copy_from_slice(b"absent");
+
+    directory(&mut base, 3, &[(5, 2, b"musl"), (7, 2, b"glibc")]);
+    directory(&mut base, 8, &[(6, 2, b"lib")]);
+    directory(&mut base, 9, &[(3, 1, b"libc.so"), (3, 1, b"same.so")]);
+    directory(&mut base, 10, &[(8, 2, b"lib")]);
+    directory(&mut base, 11, &[(4, 1, glibc_loader), (4, 1, b"same.so")]);
+    directory(&mut base, 12, &[(9, 7, b"existing")]);
+
+    base
+}
+
+#[test]
+fn rv_split_glibc_paths_preserve_each_runtime_and_native_entries() {
+    const LOADER: &[u8] = b"ld-linux-riscv64-lp64d.so.1";
+    const LOAD_PATH: &str = "/lib/ld-linux-riscv64-lp64d.so.1";
+
+    let mut base = split_runtime_disk(243, 0, 4, LOADER);
+    let check = |mut image: Image, expected: &[(&str, Result<u8, isize>)]| {
+        let original = image.0.clone();
+        let mut fs = Ext4::open(&mut image).unwrap();
+        let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        files
+            .start_rv_case(&mut fs, 2, None, || None, None, None)
+            .unwrap();
+        for &(path, flags) in expected {
+            let mut header = [0u8; 64];
+            let actual = files
+                .read_exec(&mut fs, path, &mut header)
+                .map(|_| header[48]);
+            assert_eq!(actual, flags, "{path}");
+        }
+        assert_eq!(image.0, original);
+    };
+    check(
+        Image(base.clone()),
+        &[
+            (LOAD_PATH, Ok(4)),
+            ("/lib/ld-musl-riscv64-sf.so.1", Ok(0)),
+            ("/lib/same.so", Ok(0)),
+            ("/lib/riscv64-linux-gnu/same.so", Ok(4)),
+        ],
+    );
+
+    // Both read-only supplemental files coexist on a split soft-float musl/glibc disk.
+    // glibc and its multiarch alias must resolve the same unwind library.
+    const HARD_PATH: &str = "/lib/ld-musl-riscv64.so.1";
+    const UNWIND_PATH: &str = "/glibc/lib/libgcc_s.so.1";
+    const MULTIARCH_PATH: &str = "/lib/riscv64-linux-gnu/libgcc_s.so.1";
+    const HARD_RUNTIME: &[u8] = b"musl hard-float loader";
+    const UNWIND_RUNTIME: &[u8] = b"glibc unwind library";
+    let mut mixed = Image(base.clone());
+    {
+        use vfs::User;
+        let mut fs = Ext4::open(&mut mixed).unwrap();
+        let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        files
+            .start_rv_case(
+                &mut fs,
+                2,
+                None,
+                || None,
+                Some(HARD_RUNTIME),
+                Some(UNWIND_RUNTIME),
+            )
+            .unwrap();
+        for (path, payload) in [
+            (HARD_PATH, HARD_RUNTIME),
+            (UNWIND_PATH, UNWIND_RUNTIME),
+            (MULTIARCH_PATH, UNWIND_RUNTIME),
+        ] {
+            HostUser::store(0, format!("{path}\0").as_bytes()).unwrap();
+            let fd =
+                files.syscall::<HostUser, _>(&mut fs, 56, [(-100isize) as usize, 0, 0, 0, 0, 0]);
+            assert!(fd >= 0, "openat({path}) = {fd}");
+            let n = files.syscall::<HostUser, _>(&mut fs, 63, [fd as usize, 128, 64, 0, 0, 0]);
+            assert_eq!(n, payload.len() as isize, "{path}");
+            USER.with_borrow(|user| assert_eq!(&user[128..128 + payload.len()], payload));
+            let page = files.map_file_page(&mut fs, fd as usize, 0, false).unwrap();
+            // SAFETY: the mapping pins this test page until release_file_page.
+            let bytes = unsafe { core::slice::from_raw_parts(page.address() as *const u8, 4096) };
+            assert_eq!(&bytes[..payload.len()], payload, "{path}");
+            assert!(bytes[payload.len()..].iter().all(|&b| b == 0));
+            files.release_file_page(page);
+        }
+        files
+            .start_rv_case(&mut fs, 2, None, || None, None, None)
+            .unwrap();
+        let mut buf = [0u8; 64];
+        for path in [HARD_PATH, UNWIND_PATH, MULTIARCH_PATH] {
+            assert_eq!(files.read_exec(&mut fs, path, &mut buf), Err(-2), "{path}");
+        }
+    }
+    assert_eq!(mixed.0, base);
+
+    // An on-disk libgcc_s.so.1, including a dangling symlink, takes precedence.
+    for (ino, kind, expected) in [(4, 1, Ok(4)), (9, 7, Err(-2))] {
+        let mut image = Image(base.clone());
+        directory(
+            &mut image.0,
+            11,
+            &[(4, 1, LOADER), (ino, kind, b"libgcc_s.so.1")],
+        );
+        let original = image.0.clone();
+        let mut fs = Ext4::open(&mut image).unwrap();
+        let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        files
+            .start_rv_case(&mut fs, 2, None, || None, None, Some(UNWIND_RUNTIME))
+            .unwrap();
+        for path in [UNWIND_PATH, MULTIARCH_PATH] {
+            let mut buf = [0; 64];
+            let loaded = files.read_exec(&mut fs, path, &mut buf).map(|_| buf[48]);
+            assert_eq!(loaded, expected, "{path}");
+        }
+        assert_eq!(image.0, original);
+    }
+
+    let mut only_glibc = base.clone();
+    directory(&mut only_glibc, 3, &[(7, 2, b"glibc")]);
+    check(
+        Image(only_glibc),
+        &[(LOAD_PATH, Ok(4)), ("/lib/same.so", Ok(4))],
+    );
+
+    for (ino, kind) in [(10, 2), (9, 7)] {
+        let mut native = base.clone();
+        directory(&mut native, 3, &[(ino, kind, b"lib"), (7, 2, b"glibc")]);
+        check(
+            Image(native),
+            &[(LOAD_PATH, Err(-2)), ("/lib/same.so", Err(-2))],
+        );
+    }
+    let mut occupied = base.clone();
+    directory(
+        &mut occupied,
+        9,
+        &[
+            (3, 1, b"libc.so"),
+            (9, 7, LOADER),
+            (9, 7, b"riscv64-linux-gnu"),
+        ],
+    );
+    check(
+        Image(occupied),
+        &[
+            (LOAD_PATH, Err(-2)),
+            ("/lib/riscv64-linux-gnu/same.so", Err(-2)),
+        ],
+    );
+    base[6 * 4096 + 48] = 0;
+    check(
+        Image(base),
+        &[
+            (LOAD_PATH, Err(-2)),
+            ("/lib/ld-musl-riscv64-sf.so.1", Ok(0)),
+        ],
+    );
+}
+
+#[test]
+fn la_split_glibc_exposes_the_interpreter_and_its_separate_system_search_path() {
+    const NAME: &[u8] = b"ld-linux-loongarch-lp64d.so.1";
+    const INTERP: &str = "/lib64/ld-linux-loongarch-lp64d.so.1";
+    const MUSL: &str = "/lib64/ld-musl-loongarch-lp64d.so.1";
+    const LIBRARY: &str = "/usr/lib64/same.so";
+    let base = split_runtime_disk(258, 0x43, 0x43, NAME);
+
+    let check = |mut image: Image, expected: &[(&str, Result<u8, isize>)]| {
+        let original = image.0.clone();
+        let mut fs = Ext4::open(&mut image).unwrap();
+        let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        files.start_case(&mut fs, 2, None).unwrap();
+        files
+            .install_la_runtimes(&mut fs, &[23; 64], Some(&[42; 64]))
+            .unwrap();
+        for &(path, want) in expected {
+            let mut header = [0u8; 64];
+            let file = files
+                .read_exec(&mut fs, path, &mut header)
+                .map(|_| header[24]);
+            assert_eq!(file, want, "{path}");
+        }
+        assert_eq!(image.0, original);
+    };
+
+    check(
+        Image(base.clone()),
+        &[
+            (INTERP, Ok(4)),
+            (MUSL, Ok(23)),
+            (LIBRARY, Ok(4)),
+            ("/usr/lib64/libgcc_s.so.1", Ok(42)),
+            ("/glibc/lib/libgcc_s.so.1", Ok(42)),
+            ("/musl/lib/libgcc_s.so.1", Err(-2)),
+            ("/lib/same.so", Ok(3)),
+        ],
+    );
+    let mut only_glibc = base.clone();
+    directory(&mut only_glibc, 3, &[(7, 2, b"glibc")]);
+    check(
+        Image(only_glibc),
+        &[(INTERP, Ok(4)), (LIBRARY, Ok(4)), (MUSL, Err(-2))],
+    );
+
+    for (ino, kind, want) in [(4, 1, Ok(4)), (9, 7, Err(-2))] {
+        let mut image = base.clone();
+        directory(
+            &mut image,
+            11,
+            &[(4, 1, NAME), (ino, kind, b"libgcc_s.so.1")],
+        );
+        check(Image(image), &[("/usr/lib64/libgcc_s.so.1", want)]);
+    }
+
+    // Both an explicit musl interpreter and a dangling link take precedence.
+    // The separate libc file on the read-only disk remains directly accessible.
+    for (ino, kind, want) in [(4, 1, Ok(4)), (9, 7, Err(-2))] {
+        let mut image = base.clone();
+        directory(
+            &mut image,
+            9,
+            &[
+                (3, 1, b"libc.so"),
+                (ino, kind, b"ld-musl-loongarch-lp64d.so.1"),
+            ],
+        );
+        check(Image(image), &[(MUSL, want), ("/musl/lib/libc.so", Ok(3))]);
+    }
+
+    // The disk owns native /lib64 and any same-named loader under the split musl directory.
+    for (ino, kind) in [(10, 2), (9, 7)] {
+        let mut native = base.clone();
+        directory(&mut native, 3, &[(7, 2, b"glibc"), (ino, kind, b"lib64")]);
+        check(Image(native), &[(INTERP, Err(-2))]);
+    }
+    let mut occupied = base.clone();
+    directory(&mut occupied, 9, &[(3, 1, b"libc.so"), (9, 7, NAME)]);
+    check(
+        Image(occupied),
+        &[(INTERP, Err(-2)), (MUSL, Ok(23)), (LIBRARY, Ok(4))],
+    );
+
+    // Real /usr may accept an absent lib64 entry, but an existing directory or
+    // dangling symlink keeps its lookup result.
+    let mut usr = base.clone();
+    directory(
+        &mut usr,
+        3,
+        &[(5, 2, b"musl"), (7, 2, b"glibc"), (10, 2, b"usr")],
+    );
+    check(Image(usr.clone()), &[(LIBRARY, Ok(4))]);
+    for (ino, kind, want) in [(6, 2, Ok(3)), (9, 7, Err(-2))] {
+        let mut existing = usr.clone();
+        directory(&mut existing, 12, &[(ino, kind, b"lib64")]);
+        check(Image(existing), &[(LIBRARY, want), (INTERP, Ok(4))]);
+    }
+    let mut dangling_usr = base.clone();
+    directory(
+        &mut dangling_usr,
+        3,
+        &[(5, 2, b"musl"), (7, 2, b"glibc"), (9, 7, b"usr")],
+    );
+    check(Image(dangling_usr), &[(LIBRARY, Err(-2)), (INTERP, Ok(4))]);
+
+    // Machine and LA ELF ABI both need to match before publishing glibc paths.
+    for (machine, flags) in [(243, 0x43), (258, 0x41)] {
+        let mut incompatible = base.clone();
+        put16(&mut incompatible, 6 * 4096 + 18, machine);
+        incompatible[6 * 4096 + 48] = flags;
+        check(
+            Image(incompatible),
+            &[(INTERP, Err(-2)), (LIBRARY, Err(-2)), (MUSL, Ok(23))],
+        );
     }
 }
 
@@ -882,7 +1460,7 @@ fn rv_shm_files_use_real_fd_and_page_lifetimes_on_a_readonly_image() {
     HostUser::store(32, b"/dev/shm/work-b\0").unwrap();
     HostUser::store(64, b"V").unwrap();
     files
-        .start_rv_case(&mut fs, root, scope, || None, None)
+        .start_rv_case(&mut fs, root, scope, || None, None, None)
         .unwrap();
     for (path, fd) in [(0, 3), (32, 4)] {
         assert_eq!(
@@ -912,14 +1490,14 @@ fn rv_shm_files_use_real_fd_and_page_lifetimes_on_a_readonly_image() {
     assert_eq!(unsafe { *(page.address() as *const u8) }, b'V');
     files.release_file_page(page);
     files
-        .start_rv_case(&mut fs, root, scope, || None, None)
+        .start_rv_case(&mut fs, root, scope, || None, None, None)
         .unwrap();
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 32, 0, 0, 0, 0]),
         3
     );
     files
-        .start_rv_case(&mut fs, root, None, || None, None)
+        .start_rv_case(&mut fs, root, None, || None, None, None)
         .unwrap();
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 32, 0, 0, 0, 0]),
@@ -936,7 +1514,7 @@ fn rv_dev_lists_null_beside_shm_and_detaches_on_workspace_reset() {
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
     files
-        .start_rv_case(&mut fs, ext4::ROOT, None, || None, None)
+        .start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
         .unwrap();
     HostUser::store(0, b"/dev\0").unwrap();
     let fd = files.syscall::<HostUser, _>(&mut fs, 56, [CWD, 0, 0o200000, 0, 0, 0]);
@@ -1191,7 +1769,7 @@ fn blocking_pipe_retries_preserve_atomic_writes_and_signal_only_real_changes() {
     files.reset(&mut fs, ext4::ROOT);
     let mut call = |id, fd, ptr, len| {
         let before = files.pipe_generation();
-        let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0]);
+        let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0], 0);
         (value, files.pipe_generation() != before)
     };
     assert_eq!(call(59, 0, 0, 0), (Some(0), false));
@@ -1216,6 +1794,93 @@ fn blocking_pipe_retries_preserve_atomic_writes_and_signal_only_real_changes() {
 }
 
 #[test]
+fn local_poll_detects_close_and_dup_over_only_in_the_waiting_table() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(2).unwrap();
+    // Keep fd 5 as a second reference to the read end in fd 3.
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 59, [0; 6]), 0);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 23, [3, 0, 0, 0, 0, 0]),
+        5
+    );
+    HostUser::store(128, &[3, 0, 0, 0, 1, 0, 0, 0]).unwrap();
+    assert_eq!(
+        files.poll_ready::<HostUser>(128, 1, false),
+        Ok((None, false))
+    );
+    let mut wait = files.local_poll_wait::<HostUser>(128);
+
+    // Another pipe's transitions wake neither this fd nor its owning task.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 59, [16, 0, 0, 0, 0, 0]),
+        0
+    );
+    HostUser::store(200, b"r").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [7, 200, 1, 0, 0, 0]),
+        1
+    );
+    assert!(!wait.changed(&files));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [4, 200, 1, 0, 0, 0]),
+        1
+    );
+    assert!(wait.changed(&files));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 63, [3, 200, 1, 0, 0, 0]),
+        1
+    );
+    assert!(!wait.changed(&files));
+
+    // A fork's close leaves the parent's table and the shared pipe unchanged.
+    files.fork_process(2, 3).unwrap();
+    files.select_process(3).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert!(!wait.changed(&files));
+
+    // Replacing fd 3 in the shared table makes the previously blocked read ready.
+    files.select_process(2).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 24, [0, 3, 0, 0, 0, 0]),
+        3
+    );
+    assert!(wait.changed(&files));
+    assert_eq!(
+        files.poll_ready::<HostUser>(128, 1, false),
+        Ok((Some(1), false))
+    );
+    USER.with_borrow(|user| assert_eq!(&user[134..136], &1u16.to_le_bytes()));
+
+    // Restore the empty pipe and close just this number while fd 5 stays valid.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 24, [5, 3, 0, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.poll_ready::<HostUser>(128, 1, false),
+        Ok((None, false))
+    );
+    let mut wait = files.local_poll_wait::<HostUser>(128);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert!(wait.changed(&files));
+    assert_eq!(
+        files.poll_ready::<HostUser>(128, 1, false),
+        Ok((Some(1), false))
+    );
+    USER.with_borrow(|user| assert_eq!(&user[134..136], &0x20u16.to_le_bytes()));
+}
+
+#[test]
 fn pipe_readv_returns_partial_progress_and_retries_until_last_writer_closes() {
     use vfs::User;
     let mut image = sample();
@@ -1224,7 +1889,7 @@ fn pipe_readv_returns_partial_progress_and_retries_until_last_writer_closes() {
     files.reset(&mut fs, ext4::ROOT);
     let mut call = |id, fd, ptr, len| {
         let before = files.pipe_generation();
-        let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0]);
+        let value = files.syscall_may_block::<HostUser, _>(&mut fs, id, [fd, ptr, len, 0, 0, 0], 0);
         (value, files.pipe_generation() != before)
     };
     for (addr, value) in [(32, 128usize), (40, 2), (48, 160), (56, 3)] {
@@ -1330,6 +1995,9 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
     let dir = files.syscall::<HostUser, _>(&mut fs, 56, [root as usize, 16, 0o200000, 0, 0, 0]);
     assert!(dir >= 0);
 
+    HostUser::store(48, b"sys/kernel\0").unwrap();
+    let kernel = files.syscall::<HostUser, _>(&mut fs, 56, [dir as usize, 48, 0o200000, 0, 0, 0]);
+    assert!(kernel >= 0);
     let mut entries = |fd: usize, expected: &[(&[u8], u8)]| {
         for &(name, kind) in expected {
             // Give each call exactly one record to exercise the directory cookie.
@@ -1347,7 +2015,14 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
         );
     };
     entries(root as usize, &[(b"proc", 4), (b"tmp", 4)]);
-    entries(dir as usize, &[(b".", 4), (b"..", 4), (b"mounts", 8)]);
+    entries(
+        dir as usize,
+        &[(b".", 4), (b"..", 4), (b"mounts", 8), (b"sys", 4)],
+    );
+    entries(
+        kernel as usize,
+        &[(b".", 4), (b"..", 4), (b"pid_max", 8), (b"tainted", 8)],
+    );
     HostUser::store(32, b"meminfo\0").unwrap();
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 56, [dir as usize, 32, 0, 0, 0, 0]),
@@ -1427,16 +2102,15 @@ fn proc_meminfo_tracks_ram_file_pages_and_matches_sysinfo() {
     // Keep a separate LA-like FileState; other host tests exercise the VFS
     // without an architecture VM provider. Only this mutex accesses its pool.
     static mut POOL: vfs::FilePages = vfs::FilePages::new();
-    static LA_FILES: std::sync::Mutex<vfs::FileState> = std::sync::Mutex::new(
-        vfs::FileState::new(unsafe { &mut *core::ptr::addr_of_mut!(POOL) }).with_vm_memory(|| {
-            MemoryPages {
-                total: 5,
-                free: 3,
-                shared: 1,
-                cached: 1,
-            }
-        }),
-    );
+    static RAM: vfs::RamStorage =
+        unsafe { vfs::RamStorage::new(&mut *core::ptr::addr_of_mut!(POOL)) };
+    static LA_FILES: std::sync::Mutex<vfs::FileState> =
+        std::sync::Mutex::new(vfs::FileState::new(&RAM).with_vm_memory(|| MemoryPages {
+            total: 5,
+            free: 3,
+            shared: 1,
+            cached: 1,
+        }));
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = LA_FILES.lock().unwrap_or_else(|err| err.into_inner());
@@ -1525,10 +2199,10 @@ fn rtc_reads_the_clock_through_real_descriptors_and_preserves_disk_children() {
     }
     static mut POOL: vfs::FilePages = vfs::FilePages::new();
     // SAFETY: only this test uses the pool and all access goes through this mutex.
+    static RAM: vfs::RamStorage =
+        unsafe { vfs::RamStorage::new(&mut *core::ptr::addr_of_mut!(POOL)) };
     static RTC_FILES: std::sync::Mutex<vfs::FileState> =
-        std::sync::Mutex::new(vfs::FileState::new(unsafe {
-            &mut *core::ptr::addr_of_mut!(POOL)
-        }));
+        std::sync::Mutex::new(vfs::FileState::new(&RAM));
     let mut files = RTC_FILES.lock().unwrap_or_else(|err| err.into_inner());
     let read_clock = || SAMPLE.with(std::cell::Cell::get);
     for disk_has_dev in [false, true] {
@@ -1835,4 +2509,43 @@ fn failed_symlinkat_creation_does_not_publish_an_empty_link() {
         files.syscall::<HostUser, _>(&mut fs, 36, [0, cwd, 4, 0, 0, 0]),
         0
     );
+}
+
+#[test]
+fn core_replacement_is_atomic_and_leaves_lower_files_and_open_inodes_alone() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o040755);
+    image.0[3 * 4096 + 8..3 * 4096 + 12].copy_from_slice(b"core");
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    assert_eq!(files.write_core(&mut fs, b"lower"), Err(-30));
+
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"work\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 34, [cwd, 0, 0o700, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 49, [0; 6]), 0);
+    files.write_core(&mut fs, b"first").unwrap();
+    HostUser::store(0, b"core\0").unwrap();
+    let open_core = [cwd, 0, 0, 0, 0, 0];
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open_core), 3);
+    // A staging write that exceeds the RAM file limit leaves the old pathname intact.
+    assert_eq!(
+        files.write_core(&mut fs, &vec![0; 4 * 1024 * 1024 + 1]),
+        Err(-27)
+    );
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open_core), 4);
+    files.write_core(&mut fs, b"new").unwrap();
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open_core), 5);
+    for (fd, expected) in [(3, &b"first"[..]), (4, &b"first"[..]), (5, &b"new"[..])] {
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 63, [fd, 32, 16, 0, 0, 0]),
+            expected.len() as isize
+        );
+        USER.with_borrow(|user| assert_eq!(&user[32..32 + expected.len()], expected));
+    }
 }

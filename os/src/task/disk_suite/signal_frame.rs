@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The RV64 Linux rt_sigframe: siginfo followed by ucontext, as defined by the
 //! Linux RISC-V UAPI asm/{ucontext,sigcontext,ptrace}.h. All offsets are bytes.
-use crate::mm::{
-    SIGNAL_RETURN_ADDR, UserAccess, copy_to_user, translated_byte_buffer, user_instruction,
-};
-use crate::trap::TrapContext;
+use crate::linux_altstack::WIRE_SIZE;
+use crate::mm::{SIGNAL_RETURN_ADDR, copy_from_user, copy_to_user, user_instruction};
+use crate::task::task::TaskControlBlockInner;
 
 const UCONTEXT: usize = 128;
-const MASK: usize = UCONTEXT + 40;
+const UC_STACK: usize = UCONTEXT + 16;
+const MASK: usize = UC_STACK + WIRE_SIZE;
 const GREGS: usize = UCONTEXT + 176;
 const FPREGS: usize = GREGS + 32 * 8;
 const FCSR: usize = FPREGS + 32 * 8;
@@ -23,22 +23,27 @@ fn put_word(frame: &mut [u8], offset: usize, word: usize) {
 }
 
 pub(super) fn install(
-    cx: &mut TrapContext,
-    token: usize,
+    inner: &mut TaskControlBlockInner,
     signum: usize,
     info: &[u8; 128],
     handler: usize,
     restorer: Option<usize>,
     old_mask: u64,
+    use_altstack: bool,
 ) -> Result<(), isize> {
+    let token = inner.get_user_token();
+    let cx = inner.get_trap_cx();
     let restorer = restorer.unwrap_or(SIGNAL_RETURN_ADDR);
     if !user_instruction(token, handler) || !user_instruction(token, restorer) {
         return Err(EFAULT);
     }
-    let address = cx.x[2].checked_sub(FRAME_SIZE).ok_or(EFAULT)? & !15;
+    let address = inner
+        .altstack
+        .frame_address(cx.x[2], use_altstack, FRAME_SIZE)
+        .ok_or(EFAULT)?;
     let mut frame = [0u8; FRAME_SIZE];
     frame[..UCONTEXT].copy_from_slice(info);
-    frame[UCONTEXT + 24..UCONTEXT + 28].copy_from_slice(&2i32.to_ne_bytes()); // SS_DISABLE
+    frame[UC_STACK..MASK].copy_from_slice(&inner.altstack.encode());
     frame[MASK..MASK + 8].copy_from_slice(&old_mask.to_ne_bytes());
     put_word(&mut frame, GREGS, cx.sepc);
     for reg in 1..32 {
@@ -57,6 +62,7 @@ pub(super) fn install(
     // Validate all destination pages before publishing any bytes or changing
     // the interrupted context. The frame lives on the target thread's stack.
     copy_to_user(token, address as *mut u8, &frame).ok_or(EFAULT)?;
+    inner.altstack.after_delivery();
     cx.x[1] = restorer;
     cx.x[2] = address;
     cx.x[10] = signum;
@@ -66,22 +72,15 @@ pub(super) fn install(
     Ok(())
 }
 
-pub(super) fn restore(cx: &mut TrapContext, token: usize) -> Result<u64, isize> {
+pub(super) fn restore(inner: &mut TaskControlBlockInner) -> Result<u64, isize> {
+    let token = inner.get_user_token();
+    let cx = inner.get_trap_cx();
     let address = cx.x[2];
     if !address.is_multiple_of(16) {
         return Err(EFAULT);
     }
     let mut frame = [0u8; FRAME_SIZE];
-    let chunks = translated_byte_buffer(token, address as *const u8, FRAME_SIZE, UserAccess::Read)
-        .ok_or(EFAULT)?;
-    let mut output = frame.as_mut_slice();
-    for (source, len) in chunks {
-        let (bytes, remaining) = output.split_at_mut(len);
-        // SAFETY: translation checked the entire readable user range, disjoint
-        // from this kernel-local array. This single hart does not schedule here.
-        unsafe { core::ptr::copy_nonoverlapping(source, bytes.as_mut_ptr(), len) };
-        output = remaining;
-    }
+    copy_from_user(token, address as *const u8, &mut frame).ok_or(EFAULT)?;
     let pc = get_word(&frame, GREGS);
     if !user_instruction(token, pc) || frame[FPREGS + 516..].iter().any(|&b| b != 0) {
         return Err(EFAULT);
@@ -96,5 +95,10 @@ pub(super) fn restore(cx: &mut TrapContext, token: usize) -> Result<u64, isize> 
         *dst = u64::from_ne_bytes(*bytes);
     }
     cx.fcsr = u32::from_ne_bytes(frame[FCSR..FCSR + 4].try_into().unwrap()) & 0xff;
+    // Linux restores uc_stack using the interrupted SP. A readable but
+    // invalid configuration leaves the current alternate stack in place.
+    let _ = inner
+        .altstack
+        .install(frame[UC_STACK..MASK].try_into().unwrap(), cx.x[2]);
     Ok(get_word(&frame, MASK) as u64)
 }

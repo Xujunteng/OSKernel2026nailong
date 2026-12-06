@@ -2,6 +2,7 @@
 //! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //!Implementation of [`TaskControlBlock`]
 use super::TaskContext;
+use super::pid::try_pid_alloc;
 use super::{KernelStack, PidHandle, pid_alloc};
 use crate::mm::{KERNEL_SPACE, MemorySet, PhysPageNum, TaskAddressSpace};
 use crate::sync::UPSafeCell;
@@ -10,11 +11,17 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::RefMut;
 
+// RV64 uses the asm-generic MINSIGSTKSZ.
+#[cfg(feature = "disk-suite")]
+pub(crate) type SignalStack = crate::linux_altstack::AltStack<2048>;
+
 pub struct TaskControlBlock {
     // immutable
     pub pid: Arc<PidHandle>,
     #[cfg(feature = "disk-suite")]
     tgid: Arc<PidHandle>,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) membership: super::disk_suite::session::Membership,
     #[cfg(feature = "disk-suite")]
     pub(crate) resource_limits: super::disk_suite::rlimit::ProcessLimits,
     pub kernel_stack: KernelStack,
@@ -32,10 +39,20 @@ pub struct TaskControlBlockInner {
     pub parent: Option<Weak<TaskControlBlock>>,
     pub children: Vec<Arc<TaskControlBlock>>,
     pub exit_code: i32,
+    /// Last waitable stop/continue transition. Only used on the group leader.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) job_event: Option<i32>,
     #[cfg(feature = "disk-suite")]
     pub(crate) scheduling: super::disk_suite::sched::Scheduling,
     #[cfg(feature = "disk-suite")]
     pub cpu_times: crate::linux_times::CpuTimes,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) started_at: u64,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) comm: [u8; 15],
+    /// User/system ticks from already-exited workers, owned by the group leader.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) retired_worker_ticks: (u64, u64),
     // Dispatch starts a fresh interval; trap entry/return divide it by privilege.
     #[cfg(feature = "disk-suite")]
     pub cpu_interval_start: u64,
@@ -45,11 +62,24 @@ pub struct TaskControlBlockInner {
     pub(crate) robust_head: usize,
     #[cfg(feature = "disk-suite")]
     pub(crate) futex_woken: bool,
+    /// Keep the identity selected by a sleeping wait4 alive even if its last member leaves.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) wait_group: Option<Arc<PidHandle>>,
     #[cfg(feature = "disk-suite")]
     pub(crate) signals: super::disk_suite::signals::ThreadSignals,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) altstack: SignalStack,
 }
 
 impl TaskControlBlockInner {
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn cpu_times_with_retired_workers(&self) -> crate::linux_times::CpuTimes {
+        let mut result = self.cpu_times;
+        result.add_user(self.retired_worker_ticks.0);
+        result.add_system(self.retired_worker_ticks.1);
+        result
+    }
+
     #[cfg(feature = "disk-suite")]
     pub(crate) fn charge_kernel_until(&mut self, now: u64) {
         self.cpu_times
@@ -126,6 +156,8 @@ impl TaskControlBlock {
             #[cfg(feature = "disk-suite")]
             tgid: Arc::clone(&pid_handle),
             #[cfg(feature = "disk-suite")]
+            membership: super::disk_suite::session::Membership::initial(),
+            #[cfg(feature = "disk-suite")]
             resource_limits: Default::default(),
             pid: pid_handle,
             kernel_stack,
@@ -140,11 +172,19 @@ impl TaskControlBlock {
                     children: Vec::new(),
                     exit_code: 0,
                     #[cfg(feature = "disk-suite")]
+                    job_event: None,
+                    #[cfg(feature = "disk-suite")]
                     scheduling: Default::default(),
+                    #[cfg(feature = "disk-suite")]
+                    comm: [0; 15],
                     #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
                     #[cfg(feature = "disk-suite")]
+                    retired_worker_ticks: (0, 0),
+                    #[cfg(feature = "disk-suite")]
                     cpu_interval_start: 0,
+                    #[cfg(feature = "disk-suite")]
+                    started_at: crate::timer::get_time() as u64,
                     #[cfg(feature = "disk-suite")]
                     clear_child_tid: 0,
                     #[cfg(feature = "disk-suite")]
@@ -152,7 +192,11 @@ impl TaskControlBlock {
                     #[cfg(feature = "disk-suite")]
                     futex_woken: false,
                     #[cfg(feature = "disk-suite")]
+                    wait_group: None,
+                    #[cfg(feature = "disk-suite")]
                     signals: Default::default(),
+                    #[cfg(feature = "disk-suite")]
+                    altstack: SignalStack::DISABLED,
                 })
             },
         };
@@ -185,6 +229,7 @@ impl TaskControlBlock {
         {
             inner.clear_child_tid = 0;
             inner.signals.exec();
+            inner.altstack = SignalStack::DISABLED;
         }
         // substitute memory_set
         inner.memory_set = memory_set;
@@ -205,7 +250,7 @@ impl TaskControlBlock {
     }
     pub fn fork(self: &Arc<Self>) -> Result<Arc<Self>, isize> {
         let mut parent = self.inner_exclusive_access();
-        let child_pid = Arc::new(pid_alloc());
+        let child_pid = Arc::new(try_pid_alloc()?);
         let child_space = parent.memory_set.fork(child_pid.0)?;
         let child = self.child_task(&parent, child_pid, child_space, false);
         parent.children.push(Arc::clone(&child));
@@ -220,7 +265,7 @@ impl TaskControlBlock {
     #[cfg(feature = "disk-suite")]
     pub(crate) fn clone_thread(self: &Arc<Self>) -> Result<Arc<Self>, isize> {
         let parent = self.inner_exclusive_access();
-        let pid = Arc::new(pid_alloc());
+        let pid = Arc::new(try_pid_alloc()?);
         let space = parent.memory_set.share_for_thread(pid.0)?;
         Ok(self.child_task(&parent, pid, space, true))
     }
@@ -245,6 +290,8 @@ impl TaskControlBlock {
             #[cfg(feature = "disk-suite")]
             tgid: Arc::clone(if thread { &self.tgid } else { &pid }),
             #[cfg(feature = "disk-suite")]
+            membership: self.membership.child(thread),
+            #[cfg(feature = "disk-suite")]
             resource_limits: self.resource_limits.child(thread),
             pid,
             kernel_stack,
@@ -260,11 +307,19 @@ impl TaskControlBlock {
                     children: Vec::new(),
                     exit_code: 0,
                     #[cfg(feature = "disk-suite")]
+                    job_event: None,
+                    #[cfg(feature = "disk-suite")]
                     scheduling: parent.scheduling.child(),
+                    #[cfg(feature = "disk-suite")]
+                    comm: parent.comm,
                     #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
                     #[cfg(feature = "disk-suite")]
+                    retired_worker_ticks: (0, 0),
+                    #[cfg(feature = "disk-suite")]
                     cpu_interval_start: 0,
+                    #[cfg(feature = "disk-suite")]
+                    started_at: crate::timer::get_time() as u64,
                     #[cfg(feature = "disk-suite")]
                     clear_child_tid: 0,
                     #[cfg(feature = "disk-suite")]
@@ -272,7 +327,15 @@ impl TaskControlBlock {
                     #[cfg(feature = "disk-suite")]
                     futex_woken: false,
                     #[cfg(feature = "disk-suite")]
+                    wait_group: None,
+                    #[cfg(feature = "disk-suite")]
                     signals: parent.signals.child(thread),
+                    #[cfg(feature = "disk-suite")]
+                    altstack: if thread {
+                        SignalStack::DISABLED
+                    } else {
+                        parent.altstack
+                    },
                 })
             },
         })
@@ -296,7 +359,10 @@ pub enum TaskStatus {
     #[cfg(feature = "disk-suite")]
     WaitingForSignal(u64),
     #[cfg(feature = "disk-suite")]
-    WaitingForFutex(crate::mm::FutexKey),
+    WaitingForFutex {
+        key: crate::mm::FutexKey,
+        mask: u32,
+    },
     #[cfg(feature = "disk-suite")]
     ExitedThread,
     Zombie,

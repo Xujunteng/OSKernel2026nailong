@@ -56,6 +56,12 @@ mod la_user_cpu;
 #[cfg(feature = "la-firstcase")]
 mod la_user_elf;
 #[cfg(feature = "la-suite")]
+#[path = "../../common/linux_altstack.rs"]
+mod linux_altstack;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/linux_core.rs"]
+mod linux_core;
+#[cfg(feature = "la-suite")]
 #[path = "../../common/linux_exec.rs"]
 mod linux_exec;
 #[cfg(feature = "la-suite")]
@@ -76,6 +82,9 @@ mod linux_times;
 #[cfg(feature = "la-suite")]
 #[path = "../../common/linux_vm.rs"]
 mod linux_vm;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/linux_wait.rs"]
+mod linux_wait;
 #[cfg(any(feature = "net-platform", feature = "la-suite"))]
 #[path = "../../common/net_wire.rs"]
 mod net_wire;
@@ -161,6 +170,7 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
         // the 1 MiB below the kernel exclusively for its boot device tree.
         unsafe {
             la::entropy::init_fdt_seed(dtb);
+            la_user_cpu::init_image_pool(dtb);
         }
         #[cfg(any(
             feature = "la-platform",

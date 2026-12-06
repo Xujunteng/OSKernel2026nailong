@@ -36,7 +36,7 @@ fn two_segment_elf(data_page: usize, data_memsz: usize) -> Vec<u8> {
 fn static_exec_retains_virtual_addresses_permissions_and_bss() {
     let elf = two_segment_elf(DATA_PAGE, PAGE);
     let mut image = vec![0xa5; IMAGE_BYTES];
-    let mut stack = vec![0x5a; USER_REGION_BYTES];
+    let mut stack = vec![0x5a; STACK_BYTES];
     let start = prepare(&elf, "/musl/busybox", &["sh"], &mut image, &mut stack, PAGE).unwrap();
 
     assert_eq!(start.entry, TEXT + 0x100);
@@ -82,11 +82,31 @@ fn static_exec_rejects_reserved_or_oversized_segments_before_overwriting_old_ima
     ] {
         let elf = two_segment_elf(data_page, memsz);
         let mut image = vec![0x55; IMAGE_BYTES];
-        let mut stack = vec![0xaa; USER_REGION_BYTES];
+        let mut stack = vec![0xaa; STACK_BYTES];
         assert!(prepare(&elf, "/musl/busybox", &[], &mut image, &mut stack, PAGE).is_err());
         assert!(image.iter().all(|&byte| byte == 0x55));
         assert!(stack.iter().all(|&byte| byte == 0xaa));
     }
+}
+
+#[test]
+fn rejects_elf_segment_extending_into_the_stack_guard() {
+    let base = STACK_BASE - 4 * PAGE;
+    let mut elf = pie_fixture_for(ElfAbi::LoongArch64);
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[24..32].copy_from_slice(&(base + 0x100).to_le_bytes());
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // Only the header PT_LOAD.
+    elf[80..88].copy_from_slice(&base.to_le_bytes());
+    elf[104..112].copy_from_slice(&(3 * PAGE).to_le_bytes());
+    let layout = linux_elf::parse_for(&elf, ElfAbi::LoongArch64, 0).unwrap();
+    assert!(ImageMapping::from_elf(&layout, 0).is_ok());
+    // Adding one byte makes the final page overlap the guard.
+    elf[104..112].copy_from_slice(&(3 * PAGE + 1).to_le_bytes());
+    let layout = linux_elf::parse_for(&elf, ElfAbi::LoongArch64, 0).unwrap();
+    assert_eq!(
+        ImageMapping::from_elf(&layout, 0).err(),
+        Some("ELF load overlaps reserved LoongArch userspace")
+    );
 }
 
 #[test]
@@ -104,7 +124,7 @@ fn static_tls_initializer_and_headers_are_visible_at_linked_addresses() {
     tls[48..56].copy_from_slice(&8u64.to_le_bytes());
 
     let mut image = vec![0xaa; IMAGE_BYTES];
-    let mut stack = vec![0xaa; USER_REGION_BYTES];
+    let mut stack = vec![0xaa; STACK_BYTES];
     let start = prepare(&elf, "/tls", &[], &mut image, &mut stack, PAGE).unwrap();
     let ranges = start.mapping.segments();
     let data = ranges[1].offset + DATA_PAGE + 0x88 - ranges[1].start;
@@ -144,10 +164,10 @@ fn packed_image_and_stack_have_disjoint_permission_slots() {
     assert_eq!(map.private_offset(STACK_BASE - 1), None);
     assert_eq!(map.private_offset(STACK_BASE), Some(IMAGE_BYTES));
     assert_eq!(
-        map.private_offset(STACK_BASE + USER_REGION_BYTES - 1),
-        Some(IMAGE_BYTES + USER_REGION_BYTES - 1)
+        map.private_offset(STACK_BASE + STACK_BYTES - 1),
+        Some(IMAGE_BYTES + STACK_BYTES - 1)
     );
-    assert_eq!(map.private_offset(STACK_BASE + USER_REGION_BYTES), None);
+    assert_eq!(map.private_offset(STACK_BASE + STACK_BYTES), None);
 }
 
 #[test]
@@ -157,7 +177,7 @@ fn dynamic_loader_starts_with_main_auxv_and_preserves_lookup_errors() {
     let mut loader = main.clone();
     loader[176..180].fill(0); // interpreters have no PT_INTERP
     let mut image = vec![0; IMAGE_BYTES];
-    let mut stack = vec![0; USER_REGION_BYTES];
+    let mut stack = vec![0; STACK_BYTES];
     let program = Program::load(&main, |name| {
         assert_eq!(name, "/lib64/ld-linux-loongarch-lp64d.so.1");
         Ok(&loader)

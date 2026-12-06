@@ -18,6 +18,8 @@ def main():
     parser.add_argument("--checkout", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--expect-execve", action="store_true")
+    parser.add_argument("--record-locks", action="store_true")
+    parser.add_argument("--hard-links", action="store_true")
     args = parser.parse_args()
     root = args.checkout.resolve(strict=True)
     out = args.output.resolve()
@@ -44,7 +46,10 @@ def main():
             subprocess.run(["rustc", "--edition=2024", "--target", target, "-C", "panic=abort",
                             "-C", "opt-level=2", "-C", "relocation-model=pic",
                             *(f"-Clink-arg={flag}" for flag in flags),
-                            *(["--cfg", mode] if mode else []), str(fixture), "-o", str(elf)], check=True)
+                            *(["--cfg", mode] if mode else []),
+                            *(["--cfg", "record_locks"] if args.record_locks else []),
+                            *(["--cfg", "hard_links"] if args.hard_links else []),
+                            str(fixture), "-o", str(elf)], check=True)
             if mode != "exec_child":
                 data = elf.read_bytes()
                 cases.append({"path": "/" + name, "name": name, "cwd": "/", "status": "not_run",

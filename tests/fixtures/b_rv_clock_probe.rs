@@ -123,6 +123,30 @@ extern "C" fn _start() -> ! {
             9,
         );
     }
+    // The RV scheduler runs at 100 Hz; both coarse clocks expose its 10 ms quantum.
+    const COARSE_TICK: u64 = 10_000_000;
+    for (fine, coarse) in [(0, 5), (1, 6)] {
+        let mut resolution = [0u64; 2];
+        check(
+            sys(114, coarse, resolution.as_mut_ptr() as usize, 0, 0) == 0,
+            22,
+        );
+        check(resolution == [0, COARSE_TICK], 23);
+        let before = read(fine);
+        let value = read(coarse);
+        let after = read(fine);
+        check(
+            value.is_multiple_of(COARSE_TICK)
+                && before / COARSE_TICK * COARSE_TICK <= value
+                && value <= after,
+            24,
+        );
+        check(
+            sys(114, coarse, 0, 0, 0) == 0 && sys(113, coarse, 0, 0, 0) == -14,
+            25,
+        );
+        check(sleep(coarse, 0, &[0, 0], &mut remaining) == -95, 26);
+    }
     let start = read(1);
     check(
         sleep(1, 0, &[0, 2_000_000], &mut remaining) == 0 && read(1) >= start + 2_000_000,

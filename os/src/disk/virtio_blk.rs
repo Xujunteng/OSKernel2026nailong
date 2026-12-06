@@ -3,7 +3,7 @@
 //! Synchronous VirtIO MMIO v1 block transport for QEMU virt.
 //! ABI: OASIS VirtIO 1.2, sections 2.7, 4.2.4 and 5.2. No imported driver.
 //! Single hart, bare addressing and coherent QEMU RAM; no allocator or IRQs.
-use super::sector_cache::{FLUSH, FLUSH_FEATURE, READ, SectorCache, WRITE};
+use super::sector_cache::{BLOCK_BYTES, FLUSH, FLUSH_FEATURE, READ, SectorCache, WRITE};
 use core::arch::asm;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -47,7 +47,7 @@ struct Request {
 struct Dma {
     queue: [u8; 8192],
     request: Request,
-    data: [u8; SECTOR_SIZE],
+    data: [u8; BLOCK_BYTES],
     status: u8,
 }
 
@@ -58,7 +58,7 @@ static mut DMA: Dma = Dma {
         reserved: 0,
         sector: 0,
     },
-    data: [0; SECTOR_SIZE],
+    data: [0; BLOCK_BYTES],
     status: 0xff,
 };
 
@@ -187,9 +187,33 @@ impl BlockDevice {
         sector: u64,
         output: &mut [u8; SECTOR_SIZE],
     ) -> Result<(), Error> {
-        self.request(READ, sector, None)?;
+        self.request(READ, sector, SECTOR_SIZE, None)?;
         // SAFETY: the completed read returned ownership of the static DMA buffer.
-        unsafe { *output = read_volatile(addr_of_mut!((*self.dma).data)) };
+        unsafe { *output = read_volatile(addr_of_mut!((*self.dma).data).cast()) };
+        Ok(())
+    }
+
+    pub(super) fn read_block(
+        &mut self,
+        sector: u64,
+        out: &mut [u8; BLOCK_BYTES],
+    ) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Io);
+        }
+        if !self.cache.copy_block(sector, out) {
+            self.request(READ, sector, BLOCK_BYTES, None)?;
+            // SAFETY: completion and its memory barrier returned the full
+            // block to the driver. Copy directly into the caller's buffer.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    core::ptr::addr_of!((*self.dma).data).cast::<u8>(),
+                    out.as_mut_ptr(),
+                    BLOCK_BYTES,
+                )
+            };
+            self.cache.insert_block(sector, out);
+        }
         Ok(())
     }
 
@@ -203,23 +227,28 @@ impl BlockDevice {
         data: &[u8; SECTOR_SIZE],
     ) -> Result<(), Error> {
         self.cache.invalidate(sector);
-        self.request(WRITE, sector, Some(data))
+        self.request(WRITE, sector, SECTOR_SIZE, Some(data))
     }
 
     pub(super) fn flush(&mut self) -> Result<(), Error> {
-        self.request(FLUSH, 0, None)
+        self.request(FLUSH, 0, 0, None)
     }
 
     fn request(
         &mut self,
         kind: u32,
         sector: u64,
+        length: usize,
         input: Option<&[u8; SECTOR_SIZE]>,
     ) -> Result<(), Error> {
         if kind != READ && !self.writable {
             return Err(Error::Io);
         }
-        if kind != FLUSH && sector >= self.capacity {
+        if kind != FLUSH
+            && sector
+                .checked_add((length / SECTOR_SIZE) as u64)
+                .is_none_or(|end| end > self.capacity)
+        {
             return Err(Error::OutOfRange);
         }
         if self.failed {
@@ -240,7 +269,7 @@ impl BlockDevice {
             );
             write_volatile(addr_of_mut!((*memory).status), 0xff);
             if let Some(data) = input {
-                write_volatile(addr_of_mut!((*memory).data), *data);
+                write_volatile(addr_of_mut!((*memory).data).cast(), *data);
             }
             let descriptors = [
                 Descriptor {
@@ -251,7 +280,7 @@ impl BlockDevice {
                 },
                 Descriptor {
                     address: addr_of_mut!((*memory).data) as u64,
-                    length: SECTOR_SIZE as u32,
+                    length: length as u32,
                     flags: if kind == READ { 3 } else { 1 },
                     next: 2,
                 },

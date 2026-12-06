@@ -17,7 +17,8 @@ impl FileState {
         flags: usize,
     ) -> Result<usize> {
         const RENAME_NOREPLACE: usize = 1;
-        if flags & !RENAME_NOREPLACE != 0 {
+        const RENAME_EXCHANGE: usize = 2;
+        if !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE) {
             return Err(EINVAL);
         }
         let mut buffer = [0; MAX_PATH];
@@ -32,6 +33,7 @@ impl FileState {
         if source.inode < FIRST_INODE {
             return Err(EROFS);
         }
+        let source_entry = self.ram_entry(old_parent, old_name)?;
         let path = U::path(new_ptr, &mut buffer)?;
         let (parent, name) = self.parent_and_name(fs, new_fd, path, true, false)?;
         let target = match self.lookup(fs, parent, name) {
@@ -39,6 +41,29 @@ impl FileState {
             Err(ENOENT) => None,
             Err(error) => return Err(error),
         };
+        if flags == RENAME_EXCHANGE {
+            let target = target.ok_or(ENOENT)?;
+            if !target.is_directory() && path.ends_with('/') {
+                return Err(ENOTDIR);
+            }
+            self.check_unmounted(target.inode)?;
+            if target.inode < FIRST_INODE {
+                return Err(EROFS);
+            }
+            if directory {
+                self.ram
+                    .borrow()
+                    .check_rename_parent(source.inode, parent)?;
+            }
+            if target.is_directory() {
+                self.ram
+                    .borrow()
+                    .check_rename_parent(target.inode, old_parent)?;
+            }
+            let target_entry = self.ram_entry(parent, name)?;
+            self.ram.borrow_mut().exchange(source_entry, target_entry);
+            return Ok(0);
+        }
         let mut replaced = None;
         if let Some(target) = target {
             if flags == RENAME_NOREPLACE {
@@ -57,25 +82,26 @@ impl FileState {
             if target.inode < FIRST_INODE {
                 return Err(EROFS);
             }
-            if directory && self.ram.children(target.inode, 0).next().is_some() {
+            if directory && self.ram.borrow().children(target.inode, 0).next().is_some() {
                 return Err(ENOTEMPTY);
             }
-            replaced = Some(target.inode);
+            replaced = Some((self.ram_entry(parent, name)?, target.inode));
         } else if !directory && path.ends_with('/') {
             return Err(ENOTDIR);
         }
         if directory {
-            let mut ancestor = parent;
-            while ancestor >= FIRST_INODE {
-                if ancestor == source.inode {
-                    return Err(EINVAL);
-                }
-                ancestor = self.ram.parent(ancestor)?;
-            }
+            self.ram
+                .borrow()
+                .check_rename_parent(source.inode, parent)?;
         }
-        self.ram.rename(source.inode, parent, name, replaced)?;
-        if let Some(inode) = replaced {
-            self.collect(inode);
+        self.ram.borrow_mut().rename(
+            source_entry,
+            parent,
+            name,
+            replaced.map(|(entry, _)| entry),
+        )?;
+        if let Some((entry, inode)) = replaced {
+            self.collect_dentry(Some(entry), inode);
         }
         Ok(0)
     }

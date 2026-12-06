@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MARKERS = (
     b"B_RLIMIT_ABI_PASS",
     b"B_RLIMIT_STACK_PASS",
+    b"B_RLIMIT_CORE_PASS",
+    b"B_RLIMIT_SIGPENDING_PASS",
     b"B_RLIMIT_FORK_PASS",
     b"B_RLIMIT_THREAD_PASS",
     b"B_RLIMIT_EXEC_PASS",

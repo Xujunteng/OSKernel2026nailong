@@ -5,28 +5,41 @@
 #[path = "../../os/src/mm/linux_elf.rs"]
 mod linux_elf;
 
+// Early BASIC PIEs use scratch beyond p_memsz in their low image window.
 #[cfg(not(feature = "la-suite"))]
-pub const USER_REGION_BYTES: usize = 0x4000;
-// The historical BASIC clone ELF has a single 0x48d0-byte PT_LOAD.
-// Keep the larger private suite image and stack in disjoint virtual ranges.
+const BASIC_IMAGE_BYTES: usize = 0x4000;
 #[cfg(feature = "la-suite")]
-pub const USER_REGION_BYTES: usize = 0x8000;
+const BASIC_IMAGE_BYTES: usize = 0x8000;
+
+// The downward-growing process stack has its own backing and a guard page.
+// Size it independently of the low PIE window, including for fork and exec.
+#[cfg(not(feature = "la-suite"))]
+pub const STACK_BYTES: usize = BASIC_IMAGE_BYTES;
+#[cfg(feature = "la-suite")]
+pub const STACK_BYTES: usize = 512 * 1024;
 pub const IMAGE_BASE: usize = 0x10000;
 pub const STACK_BASE: usize = 0x20000;
-const _: () = assert!(IMAGE_BASE + USER_REGION_BYTES <= STACK_BASE);
+const STACK_GUARD: usize = STACK_BASE - PAGE;
+const _: () = assert!(IMAGE_BASE + BASIC_IMAGE_BYTES <= STACK_GUARD);
 
 // The suite has one bounded image store per process. Static executable segments
 // are packed in RAM independently of their linked VAs and their virtual holes.
-// The historical glibc shell needs 0x32e000 bytes of page-aligned load data.
+// The largest verified program/interpreter pair uses 1157 packed 4 KiB pages.
 #[cfg(feature = "la-suite")]
-pub const IMAGE_BYTES: usize = 4 << 20;
+pub const IMAGE_BYTES: usize = 5 << 20;
 #[cfg(not(feature = "la-suite"))]
-pub const IMAGE_BYTES: usize = USER_REGION_BYTES;
+pub const IMAGE_BYTES: usize = BASIC_IMAGE_BYTES;
 pub const VM_BASE: usize = 0x0040_0000;
 #[cfg(feature = "la-suite")]
 pub const VM_BYTES: usize = crate::linux_vm::ARENA_PAGES * PAGE;
 #[cfg(not(feature = "la-suite"))]
 pub const VM_BYTES: usize = 2 << 20;
+// Preserve the original reserved hole for fixed-address ELF files. A fixed
+// segment inside the optional extension caps this image's VM below that segment.
+#[cfg(feature = "la-suite")]
+const RESERVED_VM_BYTES: usize = 17 << 20;
+#[cfg(not(feature = "la-suite"))]
+const RESERVED_VM_BYTES: usize = VM_BYTES;
 pub const MAX_IMAGE_SEGMENTS: usize = linux_elf::MAX_LOAD;
 const PAGE: usize = 4096;
 
@@ -57,7 +70,7 @@ impl ImageMapping {
         }; MAX_IMAGE_SEGMENTS],
         count: 0,
         used: 0,
-        stack_bytes: USER_REGION_BYTES,
+        stack_bytes: STACK_BYTES,
     };
 
     pub fn segments(&self) -> &[LoadRange] {
@@ -102,17 +115,17 @@ impl ImageMapping {
                 if layout.count != 1
                     || load.vaddr != 0
                     || load.flags != 7
-                    || load.memsz > USER_REGION_BYTES
+                    || load.memsz > BASIC_IMAGE_BYTES
                 {
                     return Err("unsupported LoongArch first-case segment layout");
                 }
-                end = start + USER_REGION_BYTES;
+                end = start + BASIC_IMAGE_BYTES;
             }
             // The suite installs its signal return code on the page after the stack.
             let stack_end =
-                STACK_BASE + USER_REGION_BYTES + usize::from(cfg!(feature = "la-suite")) * PAGE;
-            if (start < stack_end && end > STACK_BASE)
-                || (start < VM_BASE + VM_BYTES && end > VM_BASE)
+                STACK_BASE + STACK_BYTES + usize::from(cfg!(feature = "la-suite")) * PAGE;
+            if (start < stack_end && end > STACK_GUARD)
+                || (start < VM_BASE + RESERVED_VM_BYTES && end > VM_BASE)
             {
                 return Err("ELF load overlaps reserved LoongArch userspace");
             }
@@ -130,6 +143,16 @@ impl ImageMapping {
             self.used += length;
         }
         Ok(())
+    }
+}
+
+/// Lowest page initialized by the ELF loader. In the suite, the rest of
+/// the stack is logically zero until its first access.
+pub(crate) fn initial_stack_offset(sp: usize) -> usize {
+    if cfg!(feature = "la-suite") {
+        (sp - STACK_BASE) & !(PAGE - 1)
+    } else {
+        0 // The single-program runner maps its entire stack eagerly.
     }
 }
 
@@ -223,8 +246,8 @@ impl<'a> Program<'a> {
         self.prepare_image(
             image,
             stack,
-            USER_REGION_BYTES,
-            |layout| layout.initial_stack(path, args, USER_REGION_BYTES, page_size),
+            STACK_BYTES,
+            |layout| layout.initial_stack(path, args, STACK_BYTES, page_size),
             |initial, stack| {
                 debug_assert_eq!(initial.arg_address, initial.words[1]);
                 for (index, arg) in core::iter::once(path)
@@ -248,7 +271,7 @@ impl<'a> Program<'a> {
         image: &mut [u8],
         stack: &mut [u8],
     ) -> Result<UserStart, isize> {
-        let bytes = stack_limit.min(USER_REGION_BYTES);
+        let bytes = stack_limit.min(STACK_BYTES);
         self.prepare_image(
             image,
             stack,
@@ -279,7 +302,7 @@ impl<'a> Program<'a> {
         frame: impl FnOnce(&linux_elf::Image) -> Result<linux_elf::InitialStack, &'static str>,
         put_strings: impl FnOnce(&linux_elf::InitialStack, &mut [u8]),
     ) -> Result<UserStart, &'static str> {
-        if image.len() != IMAGE_BYTES || stack.len() != USER_REGION_BYTES {
+        if image.len() != IMAGE_BYTES || stack.len() != STACK_BYTES {
             return Err("wrong size for LoongArch user memory");
         }
         let layout = &mut self.main.layout;
@@ -310,7 +333,7 @@ impl<'a> Program<'a> {
                     .copy_from_slice(&object.bytes[load.offset..load.offset + load.filesz]);
             }
         }
-        stack.fill(0);
+        stack[initial_stack_offset(initial.sp)..stack_bytes].fill(0);
         put_strings(&initial, stack);
         let offset = initial.sp - STACK_BASE;
         for (dst, word) in stack[offset..]
@@ -337,8 +360,8 @@ mod tests {
     #[test]
     fn loads_pie_and_builds_rebased_linux_stack() {
         let elf = pie_fixture_for(ElfAbi::LoongArch64);
-        let mut image = [0xaa; USER_REGION_BYTES];
-        let mut stack = [0xaa; USER_REGION_BYTES];
+        let mut image = [0xaa; IMAGE_BYTES];
+        let mut stack = [0xaa; STACK_BYTES];
         let start = prepare(&elf, "/musl/basic/write", &[], &mut image, &mut stack, 4096).unwrap();
         assert_eq!(start.entry, IMAGE_BASE + 0x100);
         assert_eq!(&image[..elf.len()], &elf[..]);
@@ -366,10 +389,10 @@ mod tests {
     #[test]
     fn next_program_gets_clean_pages_and_its_own_argv0() {
         let elf = pie_fixture_for(ElfAbi::LoongArch64);
-        let mut image = [0; USER_REGION_BYTES];
-        let mut stack = [0; USER_REGION_BYTES];
+        let mut image = [0; IMAGE_BYTES];
+        let mut stack = [0; STACK_BYTES];
         prepare(&elf, "/musl/basic/write", &[], &mut image, &mut stack, 4096).unwrap();
-        image[USER_REGION_BYTES - 1] = 0x42;
+        image[IMAGE_BYTES - 1] = 0x42;
         stack[0] = 0x42;
 
         let start = prepare(
@@ -381,7 +404,7 @@ mod tests {
             4096,
         )
         .unwrap();
-        assert_eq!(image[USER_REGION_BYTES - 1], 0);
+        assert_eq!(image[IMAGE_BYTES - 1], 0);
         assert_eq!(stack[0], 0);
         let argv0_slot = start.sp - STACK_BASE + 8;
         let argv0 = usize::from_le_bytes(stack[argv0_slot..argv0_slot + 8].try_into().unwrap());
@@ -390,8 +413,8 @@ mod tests {
 
     #[test]
     fn rejects_wrong_arch_or_linker_work_before_touching_user_ram() {
-        let mut image = [0xaa; USER_REGION_BYTES];
-        let mut stack = [0xcc; USER_REGION_BYTES];
+        let mut image = [0xaa; IMAGE_BYTES];
+        let mut stack = [0xcc; STACK_BYTES];
         for input in [pie_fixture_for(ElfAbi::Riscv64), {
             let mut elf = pie_fixture_for(ElfAbi::LoongArch64);
             elf[512..520].copy_from_slice(&1u64.to_le_bytes()); // DT_NEEDED

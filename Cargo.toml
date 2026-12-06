@@ -12,7 +12,8 @@ test = false
 bench = false
 
 [features]
-official = ["la-suite"]
+official = ["la-suite", "la-glibc-runtime"]
+la-glibc-runtime = ["la-suite"]
 la-platform = []
 la-entropy = []
 net-platform = ["dep:smoltcp"]

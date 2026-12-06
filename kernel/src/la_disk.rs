@@ -3,11 +3,13 @@
 //! transport uses VirtIO 1.2 split queues.
 use crate::la::mm::dma_address;
 use core::arch::asm;
+use core::cell::RefCell;
 use core::mem::size_of;
 use core::ptr::{NonNull, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::la::constant_clock as clock;
+use ext4::ReadAt;
 #[path = "../../os/src/disk/ext4.rs"]
 pub(crate) mod ext4;
 #[path = "la_disk/pci.rs"]
@@ -15,7 +17,7 @@ mod pci;
 #[path = "../../os/src/disk/sector_cache.rs"]
 mod sector_cache;
 use pci::Pci;
-use sector_cache::{FLUSH, FLUSH_FEATURE, READ, SectorCache, WRITE};
+use sector_cache::{BLOCK_BYTES, FLUSH, FLUSH_FEATURE, READ, SectorCache, WRITE};
 #[cfg(all(feature = "la-disk", not(feature = "la-firstcase")))]
 mod probe;
 #[cfg(all(feature = "la-disk", not(feature = "la-firstcase")))]
@@ -63,7 +65,7 @@ struct Dma {
     avail: Available,
     used: Used,
     request: Request,
-    data: [u8; SECTOR],
+    data: [u8; BLOCK_BYTES],
     status: u8,
 }
 
@@ -80,7 +82,77 @@ fn barrier() {
     unsafe { asm!("dbar 0", options(nostack)) }
 }
 
-pub(super) struct Disk {
+/// A view of the one boot device. Each operation borrows the queue only for
+/// its own I/O, so paging in a user buffer can run inside a file syscall.
+pub(super) struct Disk(());
+
+struct DeviceCell(RefCell<Option<DiskDevice>>);
+
+// SAFETY: Only the boot hart executes the disk suite. Device operations poll
+// to completion with no user execution, interrupts touching the queue, or
+// scheduling, and all accesses use the same RefCell borrow checks.
+unsafe impl Sync for DeviceCell {}
+
+static DEVICE: DeviceCell = DeviceCell(RefCell::new(None));
+
+impl Disk {
+    pub(super) fn open() -> Result<Self, &'static str> {
+        *DEVICE.0.borrow_mut() = Some(DiskDevice::open()?);
+        Ok(Self(()))
+    }
+
+    pub(super) fn mount(&mut self) -> Result<ext4::Ext4<'_, Self>, ext4::Error> {
+        ext4::Ext4::open(self)
+    }
+
+    #[cfg(feature = "la-suite")]
+    pub(crate) fn read_mapped(
+        file: &ext4::MappedFile,
+        offset: u64,
+        page: &mut [u8; 4096],
+    ) -> Result<(), ext4::Error> {
+        file.read_page(&mut Self(()), offset, page)
+    }
+}
+
+impl ReadAt for Disk {
+    fn can_write(&self) -> bool {
+        DEVICE.0.borrow().as_ref().is_some_and(ReadAt::can_write)
+    }
+
+    fn write_sector(&mut self, sector: u64, data: &[u8; SECTOR]) -> Result<(), ext4::Error> {
+        DEVICE
+            .0
+            .borrow_mut()
+            .as_mut()
+            .ok_or(ext4::Error::Io)?
+            .write_sector(sector, data)
+    }
+
+    fn flush(&mut self) -> Result<(), ext4::Error> {
+        DEVICE
+            .0
+            .borrow_mut()
+            .as_mut()
+            .ok_or(ext4::Error::Io)?
+            .flush()
+    }
+
+    fn size_bytes(&self) -> u64 {
+        DEVICE.0.borrow().as_ref().map_or(0, ReadAt::size_bytes)
+    }
+
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), ext4::Error> {
+        DEVICE
+            .0
+            .borrow_mut()
+            .as_mut()
+            .ok_or(ext4::Error::Io)?
+            .read_at(offset, out)
+    }
+}
+
+struct DiskDevice {
     pci: Pci,
     notify: u32,
     sectors: u64,
@@ -93,8 +165,8 @@ pub(super) struct Disk {
     cache: SectorCache,
 }
 
-impl Disk {
-    pub(super) fn open() -> Result<Self, &'static str> {
+impl DiskDevice {
+    fn open() -> Result<Self, &'static str> {
         if TAKEN.swap(true, Ordering::AcqRel) {
             return Err("disk source has already been opened");
         }
@@ -153,7 +225,7 @@ impl Disk {
             );
             let data = Descriptor {
                 address: dma(addr_of_mut!((*memory).data))?,
-                length: SECTOR as u32,
+                length: BLOCK_BYTES as u32,
                 flags: 3,
                 next: 2,
             };
@@ -195,11 +267,6 @@ impl Disk {
         })
     }
 
-    /// Keep this filesystem and its single PCI queue alive across user exits.
-    pub(super) fn mount(&mut self) -> Result<ext4::Ext4<'_, Self>, ext4::Error> {
-        ext4::Ext4::open(self)
-    }
-
     fn cached_sector(&mut self, sector: u64) -> Result<&[u8; SECTOR], ext4::Error> {
         if self.failed {
             return Err(ext4::Error::Io);
@@ -213,9 +280,29 @@ impl Disk {
     }
 
     fn read_sector(&mut self, sector: u64, dst: &mut [u8; SECTOR]) -> Result<(), ext4::Error> {
-        self.request(READ, sector, None)?;
+        self.request(READ, sector, SECTOR, None)?;
         // SAFETY: the completed read returned ownership of the static DMA buffer.
-        unsafe { *dst = read_volatile(addr_of_mut!(DMA.data)) };
+        unsafe { *dst = read_volatile(addr_of_mut!(DMA.data).cast()) };
+        Ok(())
+    }
+
+    fn read_block(&mut self, sector: u64, dst: &mut [u8; BLOCK_BYTES]) -> Result<(), ext4::Error> {
+        if self.failed {
+            return Err(ext4::Error::Io);
+        }
+        if !self.cache.copy_block(sector, dst) {
+            self.request(READ, sector, BLOCK_BYTES, None)?;
+            // SAFETY: completion and its memory barrier returned the full
+            // block to the driver. Copy directly into the caller's buffer.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    core::ptr::addr_of!(DMA.data).cast::<u8>(),
+                    dst.as_mut_ptr(),
+                    BLOCK_BYTES,
+                )
+            };
+            self.cache.insert_block(sector, dst);
+        }
         Ok(())
     }
 
@@ -223,11 +310,15 @@ impl Disk {
         &mut self,
         kind: u32,
         sector: u64,
+        length: usize,
         input: Option<&[u8; SECTOR]>,
     ) -> Result<(), ext4::Error> {
         if self.failed
             || (kind != READ && !self.writable)
-            || (kind != FLUSH && sector >= self.sectors)
+            || (kind != FLUSH
+                && sector
+                    .checked_add((length / SECTOR) as u64)
+                    .is_none_or(|end| end > self.sectors))
         {
             return Err(ext4::Error::Io);
         }
@@ -243,13 +334,17 @@ impl Disk {
                 FLUSH => self.status,
                 WRITE => Descriptor {
                     flags: 1,
+                    length: length as u32,
                     ..self.read_data
                 },
-                _ => self.read_data,
+                _ => Descriptor {
+                    length: length as u32,
+                    ..self.read_data
+                },
             };
             write_volatile(addr_of_mut!((*memory).descriptors[1]), descriptor);
             if let Some(data) = input {
-                write_volatile(addr_of_mut!((*memory).data), *data);
+                write_volatile(addr_of_mut!((*memory).data).cast(), *data);
             }
             write_volatile(addr_of_mut!((*memory).request.kind), kind);
             write_volatile(addr_of_mut!((*memory).request.sector), sector);
@@ -275,7 +370,11 @@ impl Disk {
             let observed = read_volatile(addr_of_mut!((*memory).used.index));
             let [id, length] = read_volatile(addr_of_mut!((*memory).used.entries[index]));
             let status = read_volatile(addr_of_mut!((*memory).status));
-            let expected_length = if kind == READ { SECTOR as u32 + 1 } else { 1 };
+            let expected_length = if kind == READ {
+                descriptor.length + 1
+            } else {
+                1
+            };
             if observed != next || id != 0 || length != expected_length || status != 0 {
                 crate::println!(
                     "[la-disk] bad completion sector={} expected={} observed={} id={} len={} status={}",
@@ -295,38 +394,46 @@ impl Disk {
     }
 }
 
-impl ext4::ReadAt for Disk {
+impl ReadAt for DiskDevice {
     fn can_write(&self) -> bool {
         self.writable
     }
 
     fn write_sector(&mut self, sector: u64, data: &[u8; SECTOR]) -> Result<(), ext4::Error> {
         self.cache.invalidate(sector);
-        self.request(WRITE, sector, Some(data))
+        self.request(WRITE, sector, SECTOR, Some(data))
     }
 
     fn flush(&mut self) -> Result<(), ext4::Error> {
-        self.request(FLUSH, 0, None)
+        self.request(FLUSH, 0, 0, None)
     }
 
     fn size_bytes(&self) -> u64 {
         self.sectors * SECTOR as u64
     }
 
-    fn read_at(&mut self, mut offset: u64, mut dst: &mut [u8]) -> Result<(), ext4::Error> {
+    fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), ext4::Error> {
         if offset
             .checked_add(dst.len() as u64)
             .is_none_or(|end| end > self.size_bytes())
         {
             return Err(ext4::Error::Io);
         }
-        while !dst.is_empty() {
-            let start = offset as usize % SECTOR;
-            let n = dst.len().min(SECTOR - start);
-            let sector = self.cached_sector(offset / SECTOR as u64)?;
-            dst[..n].copy_from_slice(&sector[start..start + n]);
-            offset += n as u64;
-            dst = &mut dst[n..];
+        let mut done = 0;
+        while done < dst.len() {
+            let position = offset + done as u64;
+            if position.is_multiple_of(SECTOR as u64)
+                && let Some((block, _)) = dst[done..].split_first_chunk_mut::<BLOCK_BYTES>()
+            {
+                self.read_block(position / SECTOR as u64, block)?;
+                done += BLOCK_BYTES;
+                continue;
+            }
+            let start = position as usize % SECTOR;
+            let count = (dst.len() - done).min(SECTOR - start);
+            let sector = self.cached_sector(position / SECTOR as u64)?;
+            dst[done..done + count].copy_from_slice(&sector[start..start + count]);
+            done += count;
         }
         Ok(())
     }

@@ -2,13 +2,12 @@
 //! Linux pselect6 and ppoll for the LA single-hart disk kernel. Keep the original
 //! requests and deadline while the caller sleeps between readiness snapshots.
 use super::{State, Task, User, UserMemory, constant_clock};
-use crate::vfs::{FileState, MAX_FDS};
-
-const BYTES: usize = MAX_FDS.div_ceil(64) * 8;
+use crate::vfs::{FileState, LocalFdWait, select::Select};
 
 #[derive(Clone, Copy)]
 pub(super) struct Wait {
     interest: Interest,
+    local_events: Option<LocalFdWait>,
     timeout: usize,
     deadline: u64,
     hz: u64,
@@ -17,85 +16,23 @@ pub(super) struct Wait {
 
 #[derive(Clone, Copy)]
 enum Interest {
-    Select {
-        requested: [[u8; BYTES]; 3],
-        nfds: usize,
-        addresses: [usize; 3],
-    },
-    Poll {
-        fds: usize,
-        nfds: usize,
-    },
+    Select(Select),
+    Poll { fds: usize, nfds: usize },
 }
 
 impl Interest {
-    fn select(n: usize, addresses: [usize; 3]) -> Result<Self, isize> {
-        let nfds = usize::try_from(n as i32)
-            .map_err(|_| -22isize)?
-            .min(MAX_FDS);
-        let mut requested = [[0; BYTES]; 3];
-        let bytes = nfds.div_ceil(64) * 8;
-        for (set, addr) in requested.iter_mut().zip(addresses) {
-            if bytes != 0 && addr != 0 {
-                if !UserMemory::check(addr, bytes, true) {
-                    return Err(-14);
-                }
-                UserMemory::load(addr, &mut set[..bytes])?;
-            }
-        }
-        Ok(Self::Select {
-            requested,
-            nfds,
-            addresses,
-        })
-    }
-
     fn has_fds(&self) -> bool {
         match self {
-            Self::Select { requested, .. } => requested.iter().flatten().any(|&byte| byte != 0),
+            Self::Select(request) => request.has_fds(),
             Self::Poll { nfds, .. } => *nfds != 0,
         }
     }
 
-    fn ready(&self, files: &FileState, expired: bool) -> Result<Option<usize>, isize> {
-        let (requested, nfds, addresses) = match self {
-            Self::Select {
-                requested,
-                nfds,
-                addresses,
-            } => (requested, *nfds, addresses),
-            Self::Poll { fds, nfds } => {
-                return files
-                    .poll_ready::<UserMemory>(*fds, *nfds, expired)
-                    .map(|(count, _)| count);
-            }
-        };
-        let mut result = [[0; BYTES]; 3];
-        let mut count = 0;
-        for fd in 0..nfds {
-            let index = fd / 8;
-            let bit = 1 << (fd % 8);
-            if !requested.iter().any(|set| set[index] & bit != 0) {
-                continue;
-            }
-            let events = files.select_events(fd)?;
-            for ((out, requested), ready) in result.iter_mut().zip(requested.iter()).zip(events) {
-                if ready && requested[index] & bit != 0 {
-                    out[index] |= bit;
-                    count += 1;
-                }
-            }
+    fn ready(&self, files: &FileState, expired: bool) -> Result<(Option<usize>, bool), isize> {
+        match self {
+            Self::Select(request) => request.ready::<UserMemory>(files, expired),
+            Self::Poll { fds, nfds } => files.poll_ready::<UserMemory>(*fds, *nfds, expired),
         }
-        if count == 0 && !expired {
-            return Ok(None);
-        }
-        let bytes = nfds.div_ceil(64) * 8;
-        for (set, addr) in result.iter().zip(*addresses) {
-            if bytes != 0 && addr != 0 {
-                UserMemory::store(addr, &set[..bytes])?;
-            }
-        }
-        Ok(Some(count))
     }
 }
 impl Wait {
@@ -108,15 +45,12 @@ impl Wait {
     ) -> Result<Self, isize> {
         let (interest, timeout, mask, mask_size) = if id == 72 {
             let [nfds, r, w, e, timeout, sigarg] = args;
-            let mut arg = [0; 16];
-            if sigarg != 0 {
-                UserMemory::load(sigarg, &mut arg)?;
-            }
+            let (mask, size) = Select::signal_arg::<UserMemory>(sigarg)?;
             (
-                Interest::select(nfds, [r, w, e])?,
+                Interest::Select(Select::load::<UserMemory>(nfds, [r, w, e])?),
                 timeout,
-                usize::from_le_bytes(arg[..8].try_into().unwrap()),
-                usize::from_le_bytes(arg[8..].try_into().unwrap()),
+                mask,
+                size,
             )
         } else {
             let [fds, nfds, timeout, mask, size, _] = args;
@@ -142,12 +76,19 @@ impl Wait {
         }
         Ok(Self {
             interest,
+            local_events: None,
             timeout,
             deadline,
             hz,
             old_mask,
         })
     }
+    pub(super) fn local_change(&mut self, files: &FileState) -> bool {
+        self.local_events
+            .as_mut()
+            .is_some_and(|events| events.changed(files))
+    }
+
     /// Linux updates a writable raw timespec with time remaining. libc may
     /// supply its own copy. A read-only timeout does not invalidate the wait.
     fn write_remaining(&self) {
@@ -171,8 +112,9 @@ impl Task {
         args: [usize; 6],
         nofile: usize,
         hz: u64,
+        shared: u64,
     ) -> bool {
-        let wait = match self
+        let mut wait = match self
             .select_wait
             .take()
             .map(Ok)
@@ -188,12 +130,23 @@ impl Task {
             .interest
             .ready(files, constant_clock::ticks() >= wait.deadline)
         {
-            Ok(None) => {
+            Ok((None, network)) => {
+                // Local pipe and Unix stream transitions share the VFS generation.
+                // External network readiness still needs periodic device polling.
+                wait.local_events = match wait.interest {
+                    Interest::Poll { fds, nfds: 1 } if !network => {
+                        Some(files.local_poll_wait::<UserMemory>(fds))
+                    }
+                    interest if interest.has_fds() && !network => Some(files.local_fd_wait()),
+                    _ => None,
+                };
                 self.select_wait = Some(wait);
-                if self.signals.caught_ready().is_some() || self.signals.fatal().is_some() {
+                if self.signals.caught_ready(shared).is_some()
+                    || self.signals.fatal(shared).is_some()
+                {
                     return true;
                 }
-                let next = if wait.interest.has_fds() {
+                let next = if network {
                     let refresh = constant_clock::ticks().saturating_add((hz / 1000).max(1));
                     wait.deadline.min(refresh)
                 } else {
@@ -202,7 +155,7 @@ impl Task {
                 self.state = State::Sleeping(next);
                 return false;
             }
-            Ok(Some(count)) => count as isize,
+            Ok((Some(count), _)) => count as isize,
             Err(errno) => errno,
         };
         wait.write_remaining();

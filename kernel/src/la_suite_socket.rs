@@ -10,6 +10,7 @@ impl Task {
         call: usize,
         args: [usize; 6],
         hz: u64,
+        tgid: usize,
     ) -> Option<bool> {
         if !matches!(call, 63..=66 | 198 | 200..=210 | 242) {
             return None;
@@ -19,9 +20,15 @@ impl Task {
         match result {
             Ok(None) => return None,
             Ok(Some(Attempt::Done(n))) => self.complete_syscall(n as isize),
+            Ok(Some(Attempt::WaitLocal(generation))) => {
+                self.state = State::PipeWait(generation);
+                return Some(false);
+            }
             Err(errno) => {
                 if errno == -32 && (call != 206 || args[3] & 0x4000 == 0) {
-                    let _ = self.signals.send(13);
+                    let _ = self
+                        .signals
+                        .send(13, super::SignalInfo::process(tgid), true);
                 }
                 self.complete_syscall(errno);
             }

@@ -10,7 +10,6 @@ use super::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
 use super::{StepByOne, VPNRange};
 use crate::config::{MEMORY_END, MMIO, PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT, USER_STACK_SIZE};
 use crate::sync::UPSafeCell;
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
@@ -98,6 +97,28 @@ impl TaskAddressSpace {
     }
 
     #[cfg(feature = "disk-suite")]
+    pub(crate) fn page_fault_signal(&self, address: usize, access: u8) -> (usize, i32) {
+        if address < super::USER_END {
+            let memory = self.live().exclusive_access();
+            if let Some(signal) = memory
+                .guest_vm
+                .as_ref()
+                .and_then(|vm| vm.page_fault_signal(address, access))
+            {
+                return signal;
+            }
+            // The ELF, its stack, and the signal trampoline are outside the mmap arena.
+            if memory
+                .translate(VirtAddr::from(address).floor())
+                .is_some_and(|p| p.flags().contains(PTEFlags::U))
+            {
+                return (11, 2); // SIGSEGV, SEGV_ACCERR
+            }
+        }
+        (11, 1) // SIGSEGV, SEGV_MAPERR
+    }
+
+    #[cfg(feature = "disk-suite")]
     pub(crate) fn can_clone_eagerly(&self) -> bool {
         self.live().exclusive_access().can_clone_eagerly()
     }
@@ -130,6 +151,21 @@ impl TaskAddressSpace {
     #[cfg(feature = "disk-suite")]
     pub(crate) fn linux_vm_syscall(&self, id: usize, args: [usize; 6]) -> isize {
         self.live().exclusive_access().linux_vm_syscall(id, args)
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn invalidate_file(&self, identity: u64, first: usize) {
+        if let Some(memory) = &self.memory {
+            let mut memory = memory.exclusive_access();
+            let MemorySet {
+                page_table,
+                guest_vm,
+                ..
+            } = &mut *memory;
+            if let Some(vm) = guest_vm {
+                vm.invalidate_file(page_table, identity, first);
+            }
+        }
     }
 
     #[cfg(feature = "disk-suite")]
@@ -492,15 +528,15 @@ impl MemorySet {
                 pages + pages.div_ceil(512) + pages.div_ceil(512 * 512) + 2
             })
             .sum();
-        // Root, trap context, stack data and intermediate tables.
-        // Size the initial data in bytes, then map just the pages covering it
-        // and the rest of the permitted stack. The guard page stays unmapped.
-        let stack_pages = stack_limit.div_ceil(PAGE_SIZE);
-        if frames + stack_pages + 13 > super::frame_allocator::free_frames() {
+        // Untouched stack pages share the zero frame. Only the initial argv,
+        // envp and auxv need real pages, plus the page tables and trap context.
+        let stack_size = stack_limit.next_multiple_of(PAGE_SIZE);
+        let used_pages = (image.stack_bottom + stack_size - stack.sp).div_ceil(PAGE_SIZE);
+        if frames + used_pages + 13 > super::frame_allocator::free_frames() {
             return Err(-12);
         }
-        let mut memory = Self::map_linux_image(data, &image, &stack, stack_pages * PAGE_SIZE)
-            .map_err(|_| -8isize)?;
+        let mut memory =
+            Self::map_linux_image(data, &image, &stack, stack_size).map_err(|_| -8isize)?;
         stack
             .write_exec_strings(path, argv, envp, |addr, bytes| {
                 memory.write_mapped(addr, bytes)
@@ -530,7 +566,10 @@ impl MemorySet {
         let top = image.stack_bottom + stack_size;
         #[cfg(feature = "disk-suite")]
         {
-            memory.guest_vm = Some(Box::new(GuestVm::above_stack(top)?));
+            memory.guest_vm = Some(Box::new(GuestVm::with_stack(
+                image.stack_bottom..top,
+                &mut memory.page_table,
+            )?));
             // A separate user RX page for handlers without a libc restorer.
             // Normal fork copies this framed area. The VM arena ends below it.
             let address = super::SIGNAL_RETURN_ADDR;
@@ -542,6 +581,7 @@ impl MemorySet {
             // addi a7, zero, __NR_rt_sigreturn (139); ecall
             memory.write_mapped(address, &[0x93, 0x08, 0xb0, 0x08, 0x73, 0, 0, 0])?;
         }
+        #[cfg(not(feature = "disk-suite"))]
         memory.push(
             MapArea::new(
                 image.stack_bottom.into(),
@@ -613,6 +653,10 @@ impl MemorySet {
             .ok_or("user copy overflow")?;
         while !data.is_empty() {
             let va = VirtAddr::from(address);
+            #[cfg(feature = "disk-suite")]
+            if !self.page_table.prefault_private_write(va.floor()) {
+                return Err("could not populate initial user image");
+            }
             let pte = self
                 .translate(va.floor())
                 .filter(|pte| pte.is_valid())
@@ -693,7 +737,7 @@ impl MemorySet {
 /// map area structure, controls a contiguous piece of virtual memory
 pub struct MapArea {
     vpn_range: VPNRange,
-    data_frames: BTreeMap<VirtPageNum, FrameTracker>,
+    data_frames: Vec<FrameTracker>,
     map_type: MapType,
     map_perm: MapPermission,
 }
@@ -709,7 +753,7 @@ impl MapArea {
         let end_vpn: VirtPageNum = end_va.ceil();
         Self {
             vpn_range: VPNRange::new(start_vpn, end_vpn),
-            data_frames: BTreeMap::new(),
+            data_frames: Vec::new(),
             map_type,
             map_perm,
         }
@@ -717,41 +761,35 @@ impl MapArea {
     pub fn from_another(another: &Self) -> Self {
         Self {
             vpn_range: VPNRange::new(another.vpn_range.get_start(), another.vpn_range.get_end()),
-            data_frames: BTreeMap::new(),
+            data_frames: Vec::new(),
             map_type: another.map_type,
             map_perm: another.map_perm,
         }
     }
-    pub fn map_one(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) {
-        let ppn: PhysPageNum;
-        match self.map_type {
-            MapType::Identical => {
-                ppn = PhysPageNum(vpn.0);
-            }
-            MapType::Framed => {
-                let frame = frame_alloc().unwrap();
-                ppn = frame.ppn;
-                self.data_frames.insert(vpn, frame);
-            }
-        }
-        let pte_flags = PTEFlags::from_bits(self.map_perm.bits).unwrap();
-        page_table.map(vpn, ppn, pte_flags);
-    }
-    pub fn unmap_one(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) {
-        if self.map_type == MapType::Framed {
-            self.data_frames.remove(&vpn);
-        }
-        page_table.unmap(vpn);
-    }
     pub fn map(&mut self, page_table: &mut PageTable) {
+        if self.map_type == MapType::Framed {
+            let pages = self.vpn_range.get_end().0 - self.vpn_range.get_start().0;
+            self.data_frames.reserve_exact(pages);
+        }
+        let flags = PTEFlags::from_bits(self.map_perm.bits).unwrap();
         for vpn in self.vpn_range {
-            self.map_one(page_table, vpn);
+            let ppn = match self.map_type {
+                MapType::Identical => PhysPageNum(vpn.0),
+                MapType::Framed => {
+                    let frame = frame_alloc().unwrap();
+                    let ppn = frame.ppn;
+                    self.data_frames.push(frame);
+                    ppn
+                }
+            };
+            page_table.map(vpn, ppn, flags);
         }
     }
     pub fn unmap(&mut self, page_table: &mut PageTable) {
         for vpn in self.vpn_range {
-            self.unmap_one(page_table, vpn);
+            page_table.unmap(vpn);
         }
+        self.data_frames.clear();
     }
     /// data: start-aligned but maybe with shorter length
     /// assume that all frames were cleared before

@@ -105,3 +105,21 @@ LA musl libctest 的装载、进程资源、线程和信号适配沿用本队的
 2026-11-29，LA musl iperf 适配沿用仓库已有的 smoltcp 0.12.0、回环设备、字符设备和启动熵源。socket 选项、UDP 分发、LA 会话与 pselect6/ppoll、调度时间片和探针由团队按 GPL-3.0-only 编写。历史盘中的 ESnet iperf3 作为未修改的用户程序运行；竞赛制盘代码固定于 `4b40ee92`，公开判分器固定于 `d1bb3a3c`。未新增第三方实现或构建依赖。[Linux socket 选项](https://man7.org/linux/man-pages/man7/socket.7.html) · [Linux pselect6](https://man7.org/linux/man-pages/man2/pselect.2.html) · [复现与判分口径](docs/b-la-musl-iperf.md)
 
 2026-11-29，RV cyclictest 的用户态 ABI、FIFO 派发、时钟与内存驻留适配及探针由团队按 GPL-3.0-only 编写，复用本仓 rCore ch5 调度入口、既有单 hart 定时器、RTC 和 Sv39 映射。历史盘 rt-tests、hackbench 与公开判分器只用于验证，均保持原样，未新增构建依赖。[Linux v6.12 调度接口](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/syscalls.c) · [Linux v6.12 内存锁定](https://github.com/torvalds/linux/blob/v6.12/mm/mlock.c) · [测试分工与复现命令](docs/b-rv-musl-cyclictest.md)
+
+RV lmbench 的 Linux pselect6、CPU 用量记账、ITIMER_REAL 和同步用户页故障适配及专项探针由团队按 GPL-3.0-only 编写，复用仓库已有 fd 就绪、定时器、进程与信号帧。未引入外部实现或依赖，比赛盘中的 lmbench 程序、脚本和独立的公开判分器用于只读验证。[Linux v6.12 select 实现](https://github.com/torvalds/linux/blob/v6.12/fs/select.c) · [RISC-V Linux 信号 ABI](https://github.com/torvalds/linux/tree/v6.12/arch/riscv/include/uapi/asm) · [复现与指标口径](docs/b-rv-lmbench.md)
+
+2026-12-02，RV glibc 用户态的 `libgcc_s.so.1` 从 GCC 11.4.0 源码随内核离线编译。原盘 `entry-dynamic.exe` 标记为 Ubuntu GCC 11.4.0，原盘 libc 与动态解释器为 glibc 2.35。构建使用 GNU/Linux RISC-V 交叉 GCC、配套的 glibc 开发头文件和链接器；可用 `RV_GLIBC_CC` 指定编译器。GCC 上游文件保留各自的版权声明，其运行库文件按文件头适用 GPLv3+ 及 GCC Runtime Library Exception 3.1 等条款。所有采用的源码、目标配置头和许可证均在 `third_party/rv-glibc-libgcc/` 的源码包内。项目编写的离线构建脚本及 VFS 接入采用 GPL-3.0-only。[源码与选取说明](third_party/rv-glibc-libgcc/README.md) · [GCC 11.4.0](https://gcc.gnu.org/gcc-11/) · [GCC 运行库例外](https://www.gnu.org/licenses/gcc-exception-3.1.html)
+
+2026-12-02，LA 拆分安装的 glibc 运行库适配复用团队已有的 EXT4 读取与易失工作区符号链接，按 GPL-3.0-only 编写。解释器、libc、libm 和测试程序均从比赛盘读取。[路径与复现](docs/b-la-musl-libctest.md)
+
+2026-12-02，LA 的 futex 掩码等待和唤醒按 Linux 接口语义由团队编写，复用本仓的线程队列、timespec 检查、RTC 和单调计数器。双架构探针基于已有 RV 探针扩展。[原盘定位与复现](docs/b-la-musl-libctest.md)
+
+LoongArch 的 GNU 用户态 `libgcc_s.so.1` 从 GCC 13.2.0 源码随内核离线编译。源文件、目标配置、glibc 与 Linux 开发头、构建清单及各组件许可证位于 `third_party/la-glibc-libgcc/`。GCC 运行库适用各文件头声明的 GPL 条款与 GCC Runtime Library Exception 3.1，glibc 和 Linux 头文件保留各自的版权与使用条件。团队编写的构建脚本和 VFS 接入采用 GPL-3.0-only。原盘 glibc 负责加载和解析共享库。[来源、校验和复现](third_party/la-glibc-libgcc/README.md)
+
+2026-12-03，RISC-V 进程组和会话系统调用，以及按进程组发信号和等待子进程的逻辑，由团队按 Linux 接口语义编写，复用仓库的 PID 句柄、进程表、信号和等待队列。未增加第三方源码或依赖。[Linux 进程组和会话接口](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c) · [按组等待](https://github.com/torvalds/linux/blob/v6.12/kernel/exit.c)
+
+2026-12-03，LA iozone 的用户映像、按需匿名页、写时复制与 System V 共享内存由团队在已有 LA 页表和 VM 实现上扩展，采用 GPL-3.0-only。RV 与 LA 共用原有 RV 的 asm-generic 64 位 IPC 元数据布局和验证，测试复用仓库的 RV 用户态探针。原盘 iozone 和解释器用于本地验证。[原盘复跑](docs/b-rv-musl-iozone.md) · [Linux 共享内存接口](https://man7.org/linux/man-pages/man2/shmat.2.html)
+
+2026-12-04，C 的 RAM 普通文件创建与双架构映射同步为团队 GPL-3.0-only 实现。创建权限掩码和 msync 参数、映射范围语义对照 Linux v6.12。探针为本队源码，原盘 LTP 未改动。 [Linux 文件创建](https://github.com/torvalds/linux/blob/v6.12/fs/namei.c) · [Linux 映射同步](https://github.com/torvalds/linux/blob/v6.12/mm/msync.c)
+
+LA 的分目录 musl 安装缺少标准 PT_INTERP 入口时，内核提供从 musl 1.2.5 源码离线构建的 LP64D 动态解释器。源包和 COPYRIGHT 位于 third_party/la-musl，与历史盘 libc 版本相同。依照 Linux 的按线程调度接口，四个 sched_* 包装函数通过 musl 的内部 syscall 宏调用内核并转换 errno。该适配沿用 musl 的 MIT 许可。原盘的程序、libc 文件和已有解释器条目均保留。源包 SHA-256 为 a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4。[musl 1.2.5 源码](https://musl.libc.org/releases/musl-1.2.5.tar.gz) · [发行说明](https://www.openwall.com/lists/musl/2024/03/01/2) · [Linux 调度接口](https://man7.org/linux/man-pages/man2/sched_setscheduler.2.html)

@@ -3,7 +3,7 @@
 //! Implementation of [`FrameAllocator`] which
 //! controls all the frames in the operating system.
 use super::{PhysAddr, PhysPageNum};
-use crate::config::MEMORY_END;
+use crate::config::{MEMORY_END, PAGE_SIZE};
 use crate::sync::UPSafeCell;
 use alloc::vec::Vec;
 use core::fmt::{self, Debug, Formatter};
@@ -17,14 +17,22 @@ pub struct FrameTracker {
     shared_anon: bool,
 }
 
+/// Zero the full page in aligned groups without a call to the generic byte fill.
+fn clear_frame(page: PhysPageNum) {
+    const { assert!(PAGE_SIZE.is_multiple_of(64)) };
+    for block in page.get_mut::<[[u64; 8]; PAGE_SIZE / 64]>() {
+        for word in block {
+            // SAFETY: this frame is exclusively owned and page-aligned. Volatile
+            // stores keep the RV compiler from folding the loop back into memset.
+            unsafe { core::ptr::write_volatile(word, 0) };
+        }
+    }
+}
+
 impl FrameTracker {
     ///Create an empty `FrameTracker`
     pub fn new(ppn: PhysPageNum) -> Self {
-        // page cleaning
-        let bytes_array = ppn.get_bytes_array();
-        for i in bytes_array {
-            *i = 0;
-        }
+        clear_frame(ppn);
         Self {
             ppn,
             #[cfg(feature = "disk-suite")]
@@ -171,14 +179,15 @@ pub(super) fn make_private_writable(source: Option<PhysPageNum>) -> Option<PhysP
     }
     let fresh = allocator.alloc()?;
     allocator.private_refs[fresh.0 - start] = 1;
-    let bytes = fresh.get_bytes_array();
     if let Some(ppn) = source {
         let refs = &mut allocator.private_refs[ppn.0 - start];
         assert!((2..u32::MAX).contains(refs));
-        bytes.copy_from_slice(ppn.get_bytes_array());
+        fresh
+            .get_bytes_array()
+            .copy_from_slice(ppn.get_bytes_array());
         *refs -= 1;
     } else {
-        bytes.fill(0);
+        clear_frame(fresh);
     }
     Some(fresh)
 }

@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Back resident process images with the QEMU virt high RAM bank when present.
+use super::{
+    IMAGE_BYTES, ImageMapping, PAGE_SIZE, PRIVATE_PAGES, PrivateBacking, ROOT_BACKING, STACK_BYTES,
+    STACK_RESIDENT,
+};
+use core::ops::Range;
+use core::ptr::{addr_of_mut, slice_from_raw_parts_mut};
+
+pub(crate) const PROCESSES: usize = 416;
+const LOW_PROCESSES: usize = 8;
+const START: usize = 0x8000_0000;
+const MAX_PAGES: usize = (704 << 20) / PAGE_SIZE;
+const MIN_POOL_BYTES: usize = (LOW_PROCESSES - 1) * IMAGE_BYTES;
+
+#[derive(Clone, Copy)]
+struct Extent {
+    first: usize,
+    image_pages: usize,
+    stack_pages: usize,
+}
+
+impl Extent {
+    const EMPTY: Self = Self {
+        first: 0,
+        image_pages: 0,
+        stack_pages: 0,
+    };
+
+    fn range(self) -> Range<usize> {
+        self.first..self.first + self.image_pages + self.stack_pages
+    }
+}
+
+struct Pool {
+    pages: usize,
+    // All pages below this hint are allocated. A freed extent can move it back.
+    first_free: usize,
+    used: [u64; MAX_PAGES.div_ceil(64)],
+    extents: [Extent; PROCESSES],
+}
+
+impl Pool {
+    const EMPTY: Self = Self {
+        pages: 0,
+        first_free: 0,
+        used: [0; MAX_PAGES.div_ceil(64)],
+        extents: [Extent::EMPTY; PROCESSES],
+    };
+
+    fn mark(&mut self, pages: Range<usize>, used: bool) {
+        if pages.is_empty() {
+            return;
+        }
+        if used {
+            if pages.contains(&self.first_free) {
+                self.first_free = pages.end;
+            }
+        } else {
+            self.first_free = self.first_free.min(pages.start);
+        }
+        for index in pages {
+            let bit = 1 << (index % 64);
+            let word = &mut self.used[index / 64];
+            if used {
+                *word |= bit;
+            } else {
+                *word &= !bit;
+            }
+        }
+    }
+
+    fn reserve(&mut self, group: usize, mapping: &ImageMapping) -> Result<(), isize> {
+        // ImageMapping packs the ELF segments on whole pages and rounds the
+        // exec stack to pages, including when RLIMIT_STACK lowers its size.
+        let image_pages = mapping.used_bytes() / PAGE_SIZE;
+        let stack_pages = mapping.stack_bytes / PAGE_SIZE;
+        let needed = image_pages + stack_pages;
+        let old = self.extents[group].range();
+        let first = if needed <= old.len() {
+            self.mark(old.start + needed..old.end, false);
+            old.start
+        } else {
+            // exec staged both the ELF and stack in scratch. Its existing
+            // pages may help the new run fit, but remain intact on ENOMEM.
+            let mut count = 0;
+            let mut first = None;
+            // exec may reuse its own pages, including pages before the hint.
+            let begin = if old.is_empty() {
+                self.first_free
+            } else {
+                self.first_free.min(old.start)
+            };
+            for index in begin..self.pages {
+                if old.contains(&index) || self.used[index / 64] & (1 << (index % 64)) == 0 {
+                    count += 1;
+                    if count == needed {
+                        first = Some(index + 1 - count);
+                        break;
+                    }
+                } else {
+                    count = 0;
+                }
+            }
+            let first = first.ok_or(-12isize)?;
+            self.mark(old, false);
+            self.mark(first..first + needed, true);
+            first
+        };
+        self.extents[group] = Extent {
+            first,
+            image_pages,
+            stack_pages,
+        };
+        Ok(())
+    }
+}
+
+static mut POOL: Pool = Pool::EMPTY;
+static mut LOW_IMAGES: [PrivateBacking; LOW_PROCESSES - 1] =
+    [const { PrivateBacking::EMPTY }; LOW_PROCESSES - 1];
+
+pub(super) fn process_limit() -> usize {
+    // SAFETY: only the boot hart owns the pool.
+    if unsafe { (*addr_of_mut!(POOL)).pages == 0 } {
+        LOW_PROCESSES
+    } else {
+        PROCESSES
+    }
+}
+
+static mut FLAGS: [[u8; PRIVATE_PAGES]; PROCESSES - LOW_PROCESSES] =
+    [[0; PRIVATE_PAGES]; PROCESSES - LOW_PROCESSES];
+
+#[derive(Clone, Copy)]
+pub(super) struct View {
+    pub image: *mut u8,
+    pub stack: *mut [u8],
+    pub flags: *mut [u8; PRIVATE_PAGES],
+}
+
+pub(super) fn view(group: usize) -> View {
+    // The first slots already own their low-memory fallback, even on large guests.
+    if group < LOW_PROCESSES {
+        let base = if group == 0 {
+            addr_of_mut!(ROOT_BACKING)
+        } else {
+            // SAFETY: the group identifies a statically reserved low RAM slot.
+            unsafe {
+                addr_of_mut!(LOW_IMAGES)
+                    .cast::<PrivateBacking>()
+                    .add(group - 1)
+            }
+        };
+        // SAFETY: use raw component pointers while PLV3 is stopped.
+        return unsafe {
+            View {
+                image: addr_of_mut!((*base).image).cast(),
+                stack: addr_of_mut!((*base).stack),
+                flags: addr_of_mut!((*base).flags),
+            }
+        };
+    }
+    assert!(group < process_limit());
+    // SAFETY: use raw component pointers while PLV3 is stopped.
+    unsafe {
+        let extent = (*addr_of_mut!(POOL)).extents[group];
+        let image = START + extent.first * PAGE_SIZE;
+        let stack = image + extent.image_pages * PAGE_SIZE;
+        View {
+            image: image as *mut u8,
+            stack: slice_from_raw_parts_mut(stack as *mut u8, extent.stack_pages * PAGE_SIZE),
+            flags: addr_of_mut!(FLAGS[group - LOW_PROCESSES]),
+        }
+    }
+}
+
+fn ensure_image(group: usize, mapping: &ImageMapping) -> Result<View, isize> {
+    if group >= LOW_PROCESSES {
+        // SAFETY: only the stopped suite touches the extents and bitmap.
+        unsafe { (&mut *addr_of_mut!(POOL)).reserve(group, mapping)? };
+    }
+    Ok(view(group))
+}
+
+pub(super) fn release(group: usize) {
+    // SAFETY: the departing address space can no longer enter PLV3.
+    let pool = unsafe { &mut *addr_of_mut!(POOL) };
+    let old = core::mem::replace(&mut pool.extents[group], Extent::EMPTY);
+    pool.mark(old.range(), false);
+}
+
+pub(super) fn reset() {
+    // SAFETY: no task from a preceding case survives the runner.
+    let pool = unsafe { &mut *addr_of_mut!(POOL) };
+    pool.first_free = 0;
+    pool.used.fill(0);
+    pool.extents.fill(Extent::EMPTY);
+}
+
+pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result<(), isize> {
+    let src = view(owner);
+    let dst = ensure_image(group, mapping)?;
+    // SAFETY: groups own disjoint extents. PLV3 remains stopped.
+    unsafe {
+        src.image
+            .copy_to_nonoverlapping(dst.image, mapping.used_bytes());
+        let stack_flags =
+            &(&*src.flags)[IMAGE_BYTES / PAGE_SIZE..][..mapping.stack_bytes / PAGE_SIZE];
+        for (i, &flags) in stack_flags.iter().enumerate() {
+            if flags & STACK_RESIDENT != 0 {
+                let offset = i * PAGE_SIZE;
+                src.stack
+                    .cast::<u8>()
+                    .add(offset)
+                    .copy_to_nonoverlapping(dst.stack.cast::<u8>().add(offset), PAGE_SIZE);
+            }
+        }
+        src.flags.copy_to_nonoverlapping(dst.flags, 1);
+    }
+    Ok(())
+}
+
+static mut EXEC_IMAGE: [u8; IMAGE_BYTES] = [0; IMAGE_BYTES];
+static mut EXEC_STACK: [u8; STACK_BYTES] = [0; STACK_BYTES];
+
+pub(super) fn exec(
+    group: usize,
+    path: &str,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    stack_limit: usize,
+    program: super::la_user_elf::Program<'_>,
+) -> Result<super::la_user_elf::UserStart, isize> {
+    // SAFETY: this synchronous exec exclusively owns the scratch buffers.
+    unsafe {
+        let image = &mut *addr_of_mut!(EXEC_IMAGE);
+        let stack = &mut *addr_of_mut!(EXEC_STACK);
+        let start = program.exec(path, argv, envp, stack_limit, image, stack)?;
+        let dst = ensure_image(group, &start.mapping)?;
+        image
+            .as_ptr()
+            .copy_to_nonoverlapping(dst.image, start.mapping.used_bytes());
+        let first = super::la_user_elf::initial_stack_offset(start.sp);
+        stack.as_ptr().add(first).copy_to_nonoverlapping(
+            dst.stack.cast::<u8>().add(first),
+            start.mapping.stack_bytes - first,
+        );
+        Ok(start)
+    }
+}
+
+pub(super) unsafe fn init(dtb: usize) {
+    const SLOT: usize = 1024 * 1024;
+    if dtb != 0x100000 {
+        return;
+    }
+    // SAFETY: QEMU virt reserves this low-memory FDT slot before kernel entry.
+    let data = unsafe { core::slice::from_raw_parts(dtb as *const u8, SLOT) };
+    let field = |n| u32::from_be_bytes(data[n..n + 4].try_into().unwrap()) as usize;
+    let len = field(4);
+    if !(40..=SLOT).contains(&len) || field(8) + field(36) > len || field(12) + field(32) > len {
+        return;
+    }
+    let Ok(tree) = fdt::Fdt::new_unaligned_fallible(&data[..len]) else {
+        return;
+    };
+    // Use the low slots for FDTs with named firmware reservations.
+    if !matches!(tree.find_node("/reserved-memory"), Ok(None)) {
+        return;
+    }
+    let Ok(Some(high)) = tree.find_node("/memory@80000000") else {
+        return;
+    };
+    let Ok(Some(reg)) = high.reg() else { return };
+    let Some(ent) = reg.iter_raw().next() else {
+        return;
+    };
+    let (Ok(addr), Ok(bytes)) = (
+        <[u8; 8]>::try_from(ent.address),
+        <[u8; 8]>::try_from(ent.len),
+    ) else {
+        return;
+    };
+    if u64::from_be_bytes(addr) as usize != START {
+        return;
+    }
+    let bytes = (u64::from_be_bytes(bytes) as usize).min(MAX_PAGES * PAGE_SIZE);
+    let Some(bytes) = usable_high_ram(&data[..len], bytes) else {
+        return;
+    };
+    // Keep the existing cutoff for enabling extra process slots on small guests.
+    if bytes < MIN_POOL_BYTES {
+        return;
+    }
+    let pages = bytes / PAGE_SIZE;
+    // SAFETY: init runs once on the boot hart before any user process.
+    unsafe { (*addr_of_mut!(POOL)).pages = pages };
+    crate::la::mm::set_user_high_ram(START, START + pages * PAGE_SIZE);
+    crate::println!("[la-image-pool] pages={}", pages);
+}
+
+/// Use the high-bank prefix before its first firmware reservation.
+fn usable_high_ram(dtb: &[u8], bytes: usize) -> Option<usize> {
+    let read = |offset: usize| {
+        Some(u32::from_be_bytes(dtb.get(offset..offset + 4)?.try_into().ok()?) as usize)
+    };
+    let offset = read(16)?;
+    if offset < 40 || !offset.is_multiple_of(8) {
+        return None;
+    }
+    let limit = read(8)?.min(read(12)?);
+    let (records, _) = dtb.get(offset..limit)?.as_chunks::<16>();
+    let mut end = START.checked_add(bytes)?;
+    for record in records {
+        let address = u64::from_be_bytes(record[..8].try_into().ok()?) as usize;
+        let length = u64::from_be_bytes(record[8..].try_into().ok()?) as usize;
+        if address == 0 && length == 0 {
+            return Some(end - START);
+        }
+        if length != 0 && address < end && address.saturating_add(length) > START {
+            end = address.max(START);
+        }
+    }
+    None
+}

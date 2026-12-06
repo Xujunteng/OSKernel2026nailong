@@ -227,8 +227,8 @@ pub struct SpaceUsage {
     pub fsid: u64,
 }
 
-pub struct Ext4<'a, R> {
-    disk: &'a mut R,
+#[derive(Clone, Copy)]
+struct MountInfo {
     volume: Partition,
     blocks: u64,
     space_usage: Option<SpaceUsage>,
@@ -237,6 +237,99 @@ pub struct Ext4<'a, R> {
     descriptor_size: usize,
     metadata_csum: bool,
     checksum_seed: u32,
+}
+
+pub struct Ext4<'a, R> {
+    disk: &'a mut R,
+    mount: MountInfo,
+}
+
+/// Validated inode and layout for page-in on the lifetime of this immutable
+/// volume. Holding it requires neither an fd nor a borrow of the disk queue.
+#[allow(dead_code)] // Used by the disk-suite pagers.
+pub(crate) struct MappedFile {
+    mount: MountInfo,
+    inode: Inode,
+}
+
+#[allow(dead_code)] // Used by the disk-suite pagers.
+impl MappedFile {
+    pub(crate) fn size(&self) -> u64 {
+        self.inode.metadata.size
+    }
+
+    pub(crate) fn read_at(
+        &self,
+        disk: &mut impl ReadAt,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        Ext4 {
+            disk,
+            mount: self.mount,
+        }
+        .read_data(&self.inode, offset, out)
+    }
+
+    pub(crate) fn read_page(
+        &self,
+        disk: &mut impl ReadAt,
+        offset: u64,
+        page: &mut [u8; BLOCK],
+    ) -> Result<(), Error> {
+        if offset >= self.size() || !offset.is_multiple_of(BLOCK as u64) {
+            return Err(Error::InvalidPath);
+        }
+        let done = self.read_at(disk, offset, page)?;
+        page[done..].fill(0);
+        Ok(())
+    }
+}
+
+/// Owns a reader and its verified primary EXT4 geometry. Writable secondary
+/// partitions are disjoint from the primary. Borrowing the reader through
+/// reader_mut invalidates the cached geometry before the next filesystem access.
+#[cfg(any(target_arch = "riscv64", test))]
+#[allow(dead_code)] // The mounted view is used by the RV suite profile.
+pub(crate) struct MountedVolume<R> {
+    reader: R,
+    geometry: Option<MountInfo>,
+}
+
+#[cfg(any(target_arch = "riscv64", test))]
+#[allow(dead_code)] // The mounted view is used by the RV suite profile.
+impl<R: ReadAt> MountedVolume<R> {
+    pub(crate) const fn new(reader: R) -> Self {
+        Self {
+            reader,
+            geometry: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reader_mut(&mut self) -> &mut R {
+        self.geometry = None;
+        &mut self.reader
+    }
+
+    #[allow(dead_code)] // Mounted access is used by the RV suite profile.
+    pub(crate) fn remount(&mut self) -> Result<Ext4<'_, R>, Error> {
+        self.geometry = None;
+        let fs = Ext4::open_quiet(&mut self.reader)?;
+        self.geometry = Some(fs.mount);
+        Ok(fs)
+    }
+
+    #[allow(dead_code)] // Mounted access is used by the RV suite profile.
+    pub(crate) fn filesystem(&mut self) -> Result<Ext4<'_, R>, Error> {
+        match self.geometry {
+            Some(mount) => Ok(Ext4 {
+                disk: &mut self.reader,
+                mount,
+            }),
+            None => self.remount(),
+        }
+    }
 }
 
 impl<'a, R: ReadAt> Ext4<'a, R> {
@@ -362,40 +455,42 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
             });
         Ok(Self {
             disk,
-            volume,
-            blocks,
-            space_usage,
-            inodes,
-            inodes_per_group,
-            descriptor_size,
-            metadata_csum,
-            checksum_seed: crc32c(!0, &sb[0x68..0x78]),
+            mount: MountInfo {
+                volume,
+                blocks,
+                space_usage,
+                inodes,
+                inodes_per_group,
+                descriptor_size,
+                metadata_csum,
+                checksum_seed: crc32c(!0, &sb[0x68..0x78]),
+            },
         })
     }
 
     #[allow(dead_code)] // Queried by the optional runtime VFS.
     pub fn space_usage(&self) -> Result<SpaceUsage, Error> {
-        self.space_usage.ok_or(Error::CorruptMetadata)
+        self.mount.space_usage.ok_or(Error::CorruptMetadata)
     }
 
     fn read(&mut self, offset: u64, output: &mut [u8]) -> Result<(), Error> {
         if offset
             .checked_add(output.len() as u64)
-            .is_none_or(|end| end > self.blocks * 4096)
+            .is_none_or(|end| end > self.mount.blocks * 4096)
         {
             return Err(Error::CorruptMetadata);
         }
-        self.volume.read_at(self.disk, offset, output)
+        self.mount.volume.read_at(self.disk, offset, output)
     }
 
     #[allow(dead_code)] // The disk suite's procfs mount table.
     pub(crate) fn is_partitioned(&self) -> bool {
-        self.volume.offset != 0
+        self.mount.volume.offset != 0
     }
 
     #[allow(dead_code)] // The disk suite's optional mounted filesystem.
     pub(crate) fn other_partition(&mut self, index: usize) -> Result<Option<Partition>, Error> {
-        Ok(Partition::read(self.disk, index)?.filter(|entry| !entry.overlaps(self.volume)))
+        Ok(Partition::read(self.disk, index)?.filter(|entry| !entry.overlaps(self.mount.volume)))
     }
 
     #[allow(dead_code)] // The disk suite's optional mounted filesystem.
@@ -405,51 +500,54 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
 
     fn inode_seed(&self, inode: &Inode) -> u32 {
         crc32c(
-            crc32c(self.checksum_seed, &inode.metadata.inode.to_le_bytes()),
+            crc32c(
+                self.mount.checksum_seed,
+                &inode.metadata.inode.to_le_bytes(),
+            ),
             &inode.generation.to_le_bytes(),
         )
     }
 
     fn inode(&mut self, number: u32) -> Result<Inode, Error> {
-        if number == 0 || number > self.inodes {
+        if number == 0 || number > self.mount.inodes {
             return Err(Error::BadInode);
         }
-        let group = (number - 1) / self.inodes_per_group;
-        let index = (number - 1) % self.inodes_per_group;
+        let group = (number - 1) / self.mount.inodes_per_group;
+        let index = (number - 1) % self.mount.inodes_per_group;
         let mut descriptor = [0; 64];
         self.read(
-            4096 + u64::from(group) * self.descriptor_size as u64,
-            &mut descriptor[..self.descriptor_size],
+            4096 + u64::from(group) * self.mount.descriptor_size as u64,
+            &mut descriptor[..self.mount.descriptor_size],
         )?;
-        if self.metadata_csum {
+        if self.mount.metadata_csum {
             let expected = u16le(&descriptor, 0x1e);
             descriptor[0x1e..0x20].fill(0);
             let actual = crc32c(
-                crc32c(self.checksum_seed, &group.to_le_bytes()),
-                &descriptor[..self.descriptor_size],
+                crc32c(self.mount.checksum_seed, &group.to_le_bytes()),
+                &descriptor[..self.mount.descriptor_size],
             );
             if actual as u16 != expected {
                 return Err(Error::Checksum);
             }
         }
         let table = u64::from(u32le(&descriptor, 8))
-            | if self.descriptor_size == 64 {
+            | if self.mount.descriptor_size == 64 {
                 u64::from(u32le(&descriptor, 0x28)) << 32
             } else {
                 0
             };
-        let table_blocks = (u64::from(self.inodes_per_group) * 256).div_ceil(4096);
+        let table_blocks = (u64::from(self.mount.inodes_per_group) * 256).div_ceil(4096);
         if table == 0
             || table
                 .checked_add(table_blocks)
-                .is_none_or(|end| end > self.blocks)
+                .is_none_or(|end| end > self.mount.blocks)
         {
             return Err(Error::CorruptMetadata);
         }
         let mut raw = [0; 256];
         self.read(table * 4096 + u64::from(index) * 256, &mut raw)?;
         let generation = u32le(&raw, 0x64);
-        if self.metadata_csum {
+        if self.mount.metadata_csum {
             let has_high = u16le(&raw, 0x80) >= 4;
             let expected = u32::from(u16le(&raw, 0x7c))
                 | if has_high {
@@ -462,7 +560,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                 raw[0x82..0x84].fill(0);
             }
             let seed = crc32c(
-                crc32c(self.checksum_seed, &number.to_le_bytes()),
+                crc32c(self.mount.checksum_seed, &number.to_le_bytes()),
                 &generation.to_le_bytes(),
             );
             let checksum = crc32c(seed, &raw);
@@ -522,7 +620,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
             let count = usize::from(u16le(node, 2));
             let max = usize::from(u16le(node, 4));
             let tail = 12 + max * 12;
-            let checksum = child.is_some() && self.metadata_csum;
+            let checksum = child.is_some() && self.mount.metadata_csum;
             if u16le(node, 0) != 0xf30a
                 || u16le(node, 6) != depth
                 || count > max
@@ -546,7 +644,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                 if depth != 0 {
                     let block =
                         u64::from(u32le(node, pos + 4)) | (u64::from(u16le(node, pos + 8)) << 32);
-                    if block == 0 || block >= self.blocks {
+                    if block == 0 || block >= self.mount.blocks {
                         return Err(Error::CorruptMetadata);
                     }
                     previous_end = first + 1;
@@ -566,7 +664,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                     if length == 0
                         || first + length > u64::from(u32::MAX) + 1
                         || block == 0
-                        || block + length > self.blocks
+                        || block + length > self.mount.blocks
                     {
                         return Err(Error::CorruptMetadata);
                     }
@@ -600,13 +698,13 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                 || u32le(data, 24) != 0
                 || data[29] != 8
                 || data[31] != 0
-                || limit != (BLOCK - 32 - if self.metadata_csum { 8 } else { 0 }) / 8
+                || limit != (BLOCK - 32 - if self.mount.metadata_csum { 8 } else { 0 }) / 8
                 || count == 0
                 || count > limit
             {
                 return Err(Error::CorruptMetadata);
             }
-            if self.metadata_csum {
+            if self.mount.metadata_csum {
                 let prefix = crc32c(self.inode_seed(inode), &data[..32 + count * 8]);
                 let reserved = crc32c(prefix, &data[tail..tail + 4]);
                 if crc32c(reserved, &[0; 4]) != u32le(data, tail + 4) {
@@ -630,7 +728,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
             }
             return Ok(BLOCK);
         }
-        if !self.metadata_csum {
+        if !self.mount.metadata_csum {
             return Ok(BLOCK);
         }
         let tail = &data[BLOCK - 12..];
@@ -680,7 +778,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                     || !record.is_multiple_of(4)
                     || record > limit - cursor
                     || length > record - 8
-                    || number > self.inodes
+                    || number > self.mount.inodes
                 {
                     return Err(Error::CorruptMetadata);
                 }
@@ -784,7 +882,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
 
     #[allow(dead_code)] // Used by the optional writable workspace.
     pub fn inode_limit(&self) -> u32 {
-        self.inodes
+        self.mount.inodes
     }
 
     #[allow(dead_code)]
@@ -821,6 +919,18 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
 
     pub fn metadata(&mut self, inode: u32) -> Result<Metadata, Error> {
         Ok(self.inode(inode)?.metadata)
+    }
+
+    #[allow(dead_code)] // Used by the disk-suite pagers.
+    pub(crate) fn mapped_file(&mut self, inode: u32) -> Result<MappedFile, Error> {
+        let inode = self.inode(inode)?;
+        if !inode.metadata.is_file() {
+            return Err(Error::NotRegularFile);
+        }
+        Ok(MappedFile {
+            mount: self.mount,
+            inode,
+        })
     }
 
     #[allow(dead_code)] // Consumed by VFS callers and host tests.

@@ -1,6 +1,7 @@
 """Verify manifest data and strict run boundaries without claiming guest results."""
 from pathlib import Path
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,21 @@ from run_disk_suite import (build, capture, installed_busybox_argv, manifest, ob
 
 
 class DiskSuiteTests(unittest.TestCase):
+    def test_system_shell_runs_the_disk_script_and_preserves_its_status(self):
+        setup = (ROOT / "os/src/disk/suite/run-test-group.sh").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "basic_testcode.sh"
+            (root / "basic").mkdir()
+            (root / "basic/run-all.sh").write_text("exit 42\n")
+            script.write_text('printf "%s\\n" "$0"\nexit 7\n')
+            result = subprocess.run(
+                ["/bin/sh", "-c", setup, "/bin/sh", "sh", str(script), "basic"],
+                cwd=root, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, 7, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [str(script)])
+
     def test_lp64d_loader_is_an_opt_in_rv_build_feature(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -25,6 +41,15 @@ class DiskSuiteTests(unittest.TestCase):
                 build("la", [], root / "la", la_entropy=True, rv_musl_lp64d=True)
                 self.assertIn("FEATURES=la-suite,la-entropy", make.call_args.args[0])
 
+    def test_rv_glibc_cases_build_the_shared_compiler_runtime(self):
+        case = {"path": "/glibc/entry", "cwd": "/glibc", "bytes": 16,
+                "sha256": "12" * 32, "argv": ["./entry"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch("run_disk_suite.ROOT", root), patch("run_disk_suite.subprocess.run") as make:
+                build("rv", [("libctest-glibc", case)], root / "rv")
+                self.assertIn("FEATURES=disk-suite,rv-entropy,rv-glibc-runtime", make.call_args.args[0])
+
     def test_manifest_escapes_argument_and_rejects_unsafe_path(self):
         case = {"path": "/musl/basic/write", "cwd": "/musl/basic", "bytes": 16,
                 "sha256": "12" * 32, "argv": ['quote"', r"back\slash"]}
@@ -33,9 +58,9 @@ class DiskSuiteTests(unittest.TestCase):
         self.assertIn("workspace: None", source)
         case["shared_workspace"] = True
         case["cwd"] = "/"
-        case["rv_user_timeout_ms"] = 1234
+        case["rv_user_timeout_ms"] = 900_000
         self.assertIn('workspace: Some("basic-musl")', manifest([("basic-musl", case)]))
-        self.assertIn("user_timeout_ms: 1234", manifest([("basic-musl", case)]))
+        self.assertIn("user_timeout_ms: 900000", manifest([("basic-musl", case)]))
         case["rv_user_timeout_ms"] = 0
         with self.assertRaisesRegex(ValueError, "invalid RV user timeout"):
             manifest([("basic-musl", case)])

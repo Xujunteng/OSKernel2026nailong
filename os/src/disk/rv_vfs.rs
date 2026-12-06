@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Single-hart adapter for Linux file syscalls in the RV disk profile.
 use super::{
-    BlockDevice, DISK, ext4,
-    vfs::{FilePage, FilePages, FileState, User},
+    DISK, ext4,
+    vfs::{F_SETLKW, FilePages, FileState, MappingSource, RamStorage, User, select::Select},
 };
 use crate::mm::{self, UserAccess, UserStringError};
 use crate::sync::UPSafeCell;
@@ -11,6 +11,7 @@ use crate::task::{WaitQueue, current_user_token};
 use crate::timer;
 use lazy_static::lazy_static;
 
+const PSELECT6: usize = 72;
 const PPOLL: usize = 73;
 const EINTR: isize = -4;
 const EINVAL: isize = -22;
@@ -19,15 +20,55 @@ const EPIPE: isize = -32;
 static mut FILE_PAGES: FilePages = FilePages::new();
 // SAFETY: FILES exclusively owns the static page pool. Only this hart's boot
 // runner and synchronous syscalls operate on FILES, with the user task stopped.
-static FILES: UPSafeCell<FileState> = unsafe {
-    UPSafeCell::new(
-        FileState::new(&mut *core::ptr::addr_of_mut!(FILE_PAGES)).with_vm_memory(mm::frame_memory),
-    )
-};
+static RAM: RamStorage = unsafe { RamStorage::new(&mut *core::ptr::addr_of_mut!(FILE_PAGES)) };
+static FILES: UPSafeCell<FileState> =
+    unsafe { UPSafeCell::new(FileState::new(&RAM).with_vm_memory(mm::frame_memory)) };
+
+use ext4::ReadAt;
+
+// The read-only EXT4 geometry is independent of the shared VirtIO queue. A
+// user buffer may itself require EXT4 page-in during a VFS syscall.
+struct DiskView;
+
+impl ReadAt for DiskView {
+    fn size_bytes(&self) -> u64 {
+        DISK.exclusive_access()
+            .as_ref()
+            .map_or(0, ReadAt::size_bytes)
+    }
+
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), ext4::Error> {
+        DISK.exclusive_access()
+            .as_mut()
+            .ok_or(ext4::Error::Io)?
+            .read_at(offset, out)
+    }
+
+    fn can_write(&self) -> bool {
+        DISK.exclusive_access()
+            .as_ref()
+            .is_some_and(ReadAt::can_write)
+    }
+
+    fn write_sector(&mut self, sector: u64, data: &[u8; 512]) -> Result<(), ext4::Error> {
+        let mut disk = DISK.exclusive_access();
+        ReadAt::write_sector(disk.as_mut().ok_or(ext4::Error::Io)?, sector, data)
+    }
+
+    fn flush(&mut self) -> Result<(), ext4::Error> {
+        let mut disk = DISK.exclusive_access();
+        ReadAt::flush(disk.as_mut().ok_or(ext4::Error::Io)?)
+    }
+}
+
+// SAFETY: the suite opens filesystem views on one hart and never schedules
+// while a view is used. Page-in borrows the device directly through DiskView.
+static VOLUME: UPSafeCell<ext4::MountedVolume<DiskView>> =
+    unsafe { UPSafeCell::new(ext4::MountedVolume::new(DiskView)) };
 
 pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<(), ext4::Error> {
-    let mut disk = DISK.exclusive_access();
-    let mut fs = ext4::Ext4::open_quiet(disk.as_mut().ok_or(ext4::Error::Io)?)?;
+    let mut volume = VOLUME.exclusive_access();
+    let mut fs = volume.remount()?;
     if !FileState::supports(&fs) {
         return Err(ext4::Error::UnsupportedLayout);
     }
@@ -43,7 +84,12 @@ pub(crate) fn start_case(path: &str, workspace: Option<&'static str>) -> Result<
     )));
     #[cfg(not(feature = "rv-musl-lp64d"))]
     let lp64d = None;
-    files.start_rv_case(&mut fs, node.inode, workspace, read_rtc, lp64d)?;
+    #[cfg(feature = "rv-glibc-runtime")]
+    let unwind: Option<&'static [u8]> =
+        Some(include_bytes!(concat!(env!("OUT_DIR"), "/libgcc_s.so.1")));
+    #[cfg(not(feature = "rv-glibc-runtime"))]
+    let unwind = None;
+    files.start_rv_case(&mut fs, node.inode, workspace, read_rtc, lp64d, unwind)?;
     #[cfg(feature = "rv-entropy")]
     let entropy = Some(read_entropy as super::vfs::rtc::EntropySource);
     #[cfg(not(feature = "rv-entropy"))]
@@ -70,10 +116,10 @@ fn read_rtc() -> Option<[u8; 36]> {
 }
 
 fn with_files<T>(
-    op: impl FnOnce(&mut FileState, &mut ext4::Ext4<'_, BlockDevice>) -> Result<T, isize>,
+    op: impl FnOnce(&mut FileState, &mut ext4::Ext4<'_, DiskView>) -> Result<T, isize>,
 ) -> Result<T, isize> {
-    let mut disk = DISK.exclusive_access();
-    let mut fs = ext4::Ext4::open_quiet(disk.as_mut().ok_or(-5isize)?).map_err(|_| -5isize)?;
+    let mut volume = VOLUME.exclusive_access();
+    let mut fs = volume.filesystem().map_err(|_| -5isize)?;
     with_process_files(|files| op(files, &mut fs))
 }
 
@@ -107,18 +153,30 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     {
         return Some(value);
     }
+    if matches!(id, PSELECT6 | PPOLL) {
+        return Some(wait_fds(id, args).unwrap_or_else(|error| error));
+    }
     FileState::handles(id).then(|| file_transfer(id, args).unwrap_or_else(|error| error))
 }
 
-fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
-    if id != PPOLL {
-        return transfer_until(id, args, None);
-    }
-    let [fds, nfds, timeout, sigmask, sigsetsize, _] = args;
-    let nfds = nfds as u32 as usize;
-    if nfds > UserMemory::nofile_limit() {
-        return Err(EINVAL);
-    }
+fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {
+    let [nfds, r, w, e, time, sigarg] = args;
+    let (select, timeout, sigmask, sigsetsize) = if id == PSELECT6 {
+        let (mask, size) = Select::signal_arg::<UserMemory>(sigarg)?;
+        (
+            Some(Select::load::<UserMemory>(nfds, [r, w, e])?),
+            time,
+            mask,
+            size,
+        )
+    } else {
+        // Linux ppoll takes an unsigned int count and checks it before user pointers.
+        args[1] = args[1] as u32 as usize;
+        if args[1] > UserMemory::nofile_limit() {
+            return Err(EINVAL);
+        }
+        (None, args[2], args[3], args[4])
+    };
     let duration = FileState::poll_timeout::<UserMemory>(timeout)?;
     let start = timer::get_time();
     let frequency = timer::frequency() as u128;
@@ -127,7 +185,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         (start as u128 + ticks).min(usize::MAX as u128) as usize
     });
     let old_mask = signals::begin_poll_mask(sigmask, sigsetsize)?;
-    let result = transfer_until(id, [fds, nfds, timeout, sigmask, sigsetsize, 0], deadline);
+    let result = poll_until(select.as_ref(), args, deadline);
     signals::end_poll_mask(old_mask, result == Err(EINTR));
 
     if let Some(limit) = duration {
@@ -138,34 +196,69 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         let mut remaining = [0; 16];
         remaining[..8].copy_from_slice(&((nanos / 1_000_000_000) as i64).to_le_bytes());
         remaining[8..].copy_from_slice(&((nanos % 1_000_000_000) as i64).to_le_bytes());
-        // Raw Linux ppoll updates a writable timeout, including on EINTR. If
+        // Raw Linux pselect6/ppoll updates a writable timeout, including on EINTR. If
         // the input was read-only, preserve the result of the poll itself.
         let _ = UserMemory::store(timeout, &remaining);
     }
     result
 }
 
-fn transfer_until(id: usize, args: [usize; 6], deadline: Option<usize>) -> Result<isize, isize> {
+fn poll_until(
+    select: Option<&Select>,
+    args: [usize; 6],
+    deadline: Option<usize>,
+) -> Result<isize, isize> {
     loop {
-        let (result, before, after, sockets) = with_files(|files, fs| {
-            let before = files.pipe_generation();
-            let (result, sockets) = if id == PPOLL {
-                let expired = deadline.is_some_and(|end| timer::get_time() >= end);
-                let interrupted = signals::current_has_deliverable();
-                let (ready, sockets) =
-                    files.poll_ready::<UserMemory>(args[0], args[1], expired || interrupted)?;
-                if ready == Some(0) && interrupted {
-                    return Err(EINTR);
-                }
-                (ready.map(|count| count as isize), sockets)
+        let expired = deadline.is_some_and(|end| timer::get_time() >= end);
+        let interrupted = signals::current_has_deliverable();
+        let (ready, sockets, generation) = with_process_files(|files| {
+            let (ready, sockets) = if let Some(select) = select {
+                // Keep the supplied fd sets untouched on EINTR.
+                select.ready::<UserMemory>(files, expired && !interrupted)?
             } else {
-                (
-                    files.syscall_may_block::<UserMemory, _>(fs, id, args),
-                    false,
-                )
+                files.poll_ready::<UserMemory>(args[0], args[1], expired || interrupted)?
             };
-            Ok((result, before, files.pipe_generation(), sockets))
+            Ok((ready, sockets, files.pipe_generation()))
         })?;
+        if ready.unwrap_or(0) == 0 && interrupted {
+            return Err(EINTR);
+        }
+        if let Some(count) = ready {
+            return Ok(count as isize);
+        }
+        let wake_at = if sockets {
+            Some(network_deadline(deadline))
+        } else {
+            deadline
+        };
+        park_file_waiter(generation, wake_at);
+    }
+}
+
+fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
+    let lock_wait = id == 25 && args[1] as u32 == F_SETLKW;
+    let tid = if lock_wait {
+        crate::task::current_task().unwrap().getpid()
+    } else {
+        0
+    };
+    loop {
+        let (result, before, after, truncation) = with_files(|files, fs| {
+            let before = files.pipe_generation();
+            if files.needs_proc_snapshot(id, args[0]) {
+                crate::task::disk_suite::usage::publish_proc_stats(files);
+            }
+            let result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
+            Ok((
+                result,
+                before,
+                files.pipe_generation(),
+                files.take_file_truncation(),
+            ))
+        })?;
+        if let Some((file, first)) = truncation {
+            crate::task::disk_suite::invalidate_file(file, first);
+        }
         notify_pipe_change(before, after);
         if let Some(value) = result {
             if value == EPIPE {
@@ -173,23 +266,25 @@ fn transfer_until(id: usize, args: [usize; 6], deadline: Option<usize>) -> Resul
             }
             return Ok(value);
         }
-        if id != PPOLL && signals::current_has_deliverable() {
+        if signals::current_has_deliverable() {
+            if lock_wait {
+                FILES.exclusive_access().cancel_record_lock_wait(tid);
+            }
             // trap return decides between restarting this transfer and EINTR
             // according to the action of the signal actually delivered.
             return Err(signals::ERESTARTSYS);
         }
-        let wake_at = if sockets {
-            Some(network_deadline(deadline))
-        } else {
-            deadline
-        };
-        // All VFS and disk borrows ended above. A checks and enqueues on the
-        // same hart with interrupts masked, then we rescan after waking.
-        PIPE_WAITERS.park_if_until(wake_at, || {
-            FILES.exclusive_access().pipe_generation() == after
-                && !signals::current_has_deliverable()
-        });
+        park_file_waiter(after, None);
     }
+}
+
+fn park_file_waiter(generation: u64, deadline: Option<usize>) {
+    // All VFS and disk borrows ended above. Check and enqueue on the same
+    // hart with interrupts masked, then rescan the process table after waking.
+    PIPE_WAITERS.park_if_until(deadline, || {
+        FILES.exclusive_access().pipe_generation() == generation
+            && !signals::current_has_deliverable()
+    });
 }
 
 fn network_deadline(deadline: Option<usize>) -> usize {
@@ -207,14 +302,30 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     let mut expected = None;
     let mut deadline = None;
     loop {
-        let result =
-            with_process_files(|files| files.socket_call::<UserMemory>(id, args, expected));
+        let result = with_process_files(|files| {
+            let before = files.pipe_generation();
+            let attempt = files.socket_call::<UserMemory>(id, args, expected);
+            Ok((attempt, before, files.pipe_generation()))
+        })
+        .and_then(|(attempt, before, after)| {
+            notify_pipe_change(before, after);
+            attempt
+        });
         let attempt = match result {
             Ok(attempt) => attempt?,
             Err(e) => return Some(e),
         };
         match attempt {
             Attempt::Done(count) => return Some(count as isize),
+            Attempt::WaitLocal(generation) => {
+                if task::disk_suite::signals::current_has_deliverable() {
+                    return Some(task::disk_suite::signals::ERESTARTSYS);
+                }
+                PIPE_WAITERS.park_if_until(None, || {
+                    FILES.exclusive_access().pipe_generation() == generation
+                        && !signals::current_has_deliverable()
+                });
+            }
             Attempt::Wait { socket, timeout_us } => {
                 let now = timer::get_time();
                 if expected.is_none()
@@ -255,8 +366,20 @@ pub(crate) fn exit_files(pid: usize) {
     notify_pipe_change(before, after);
 }
 
+pub(crate) fn write_core(bytes: &[u8]) -> Result<(), isize> {
+    with_files(|files, fs| files.write_core(fs, bytes))
+}
+
 pub(crate) fn read_exec(path: &str, output: &mut [u8]) -> Result<usize, isize> {
     with_files(|files, fs| files.read_exec(fs, path, output))
+}
+
+pub(crate) fn read_exec_cached(
+    path: &str,
+    output: &mut [u8],
+    cached: &mut Option<(u32, usize)>,
+) -> Result<usize, isize> {
+    with_files(|files, fs| files.read_exec_cached(fs, path, output, cached))
 }
 
 pub(crate) fn exec_identity(path: &str) -> Result<super::vfs::ExecIdentity, isize> {
@@ -280,83 +403,27 @@ pub(crate) fn load_user_bytes(address: usize, output: &mut [u8]) -> Result<(), i
     UserMemory::load(address, output)
 }
 
-/// Copy directly into private frames so reading a sparse RAM file leaves its
-/// holes untouched. An entire page past EOF is reserved without a leaf.
-pub(crate) fn private_file_pages(
-    fd: usize,
-    offset: usize,
-    count: usize,
-    mut accept: impl FnMut(Option<mm::FrameTracker>),
-) -> Result<(), isize> {
-    with_files(|files, fs| {
-        let (meta, _) = files.mapping_metadata(fs, fd, false)?;
-        for index in 0..count {
-            let position = (offset + index * crate::config::PAGE_SIZE) as u64;
-            if position >= meta.size {
-                accept(None);
-                continue;
-            }
-            let frame = mm::frame_alloc().ok_or(-12isize)?;
-            let bytes = frame.ppn.get_bytes_array();
-            let length = (meta.size - position).min(bytes.len() as u64) as usize;
-            if files.read_node(fs, meta.inode, position, &mut bytes[..length])? != length {
-                return Err(-5); // EIO
-            }
-            // frame_alloc zeroed the tail of a partial final page.
-            accept(Some(frame));
-        }
-        Ok(())
-    })
-}
+/// One open-file-independent reference shared by all pages of a mapping.
+pub(crate) struct MappedNode(pub(crate) MappingSource);
 
-/// Owns one pin on the VFS backing page, independently of the fd's lifetime.
-pub(crate) struct PinnedFilePage(FilePage);
-
-impl PinnedFilePage {
-    /// Keep disk and file-table lookups outside the per-page loop. The caller
-    /// owns any pages accepted before an error and drops them after we return.
-    pub(crate) fn pin_range(
-        fd: usize,
-        offset: usize,
-        count: usize,
-        writable: bool,
-        mut accept: impl FnMut(Self),
-    ) -> Result<(), isize> {
-        with_files(|files, fs| {
-            for index in 0..count {
-                let page = files.map_file_page(
-                    fs,
-                    fd,
-                    offset + index * crate::config::PAGE_SIZE,
-                    writable,
-                )?;
-                accept(Self(page));
-            }
-            Ok(())
-        })
-    }
-
-    pub(crate) fn may_write(&self) -> bool {
-        self.0.may_write
-    }
-
-    pub(crate) fn ppn(&self) -> mm::PhysPageNum {
-        // RV directly maps the kernel's static RAM and read-only page caches.
-        mm::PhysAddr::from(self.0.address()).into()
+impl MappedNode {
+    pub(crate) fn open(fd: usize, shared: bool, write: bool) -> Result<Self, isize> {
+        with_files(|files, fs| files.map_source(fs, fd, shared, write).map(Self))
     }
 }
 
-impl Clone for PinnedFilePage {
-    fn clone(&self) -> Self {
-        FILES.exclusive_access().retain_file_page(self.0);
-        Self(self.0)
-    }
-}
-
-impl Drop for PinnedFilePage {
+impl Drop for MappedNode {
     fn drop(&mut self) {
-        FILES.exclusive_access().release_file_page(self.0);
+        FILES.exclusive_access().release_mapping(&self.0);
     }
+}
+
+pub(crate) fn read_mapped_ext4(
+    file: &ext4::MappedFile,
+    offset: u64,
+    output: &mut [u8; crate::config::PAGE_SIZE],
+) -> Result<(), ext4::Error> {
+    file.read_page(&mut DiskView, offset, output)
 }
 
 pub(crate) fn sysinfo(address: usize) -> isize {

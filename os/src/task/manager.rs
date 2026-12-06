@@ -48,6 +48,17 @@ impl TaskManager {
     ///Remove the first task and return it,or `None` if `TaskManager` is empty
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
         self.wake_due(timer::get_time());
+        #[cfg(feature = "disk-suite")]
+        {
+            // Keep ready-but-stopped threads in order. A pipe, futex or timer
+            // can wake a stopped thread without letting it run before SIGCONT.
+            let next = self
+                .ready_queue
+                .iter()
+                .position(|t| t.inner_exclusive_access().signals.can_dispatch())?;
+            self.ready_queue.remove(next)
+        }
+        #[cfg(not(feature = "disk-suite"))]
         self.ready_queue.pop_front()
     }
 }
@@ -98,7 +109,7 @@ pub(super) fn interrupt_for_signal(task: Arc<TaskControlBlock>) {
             | TaskStatus::Sleeping
             | TaskStatus::WaitingForChild
             | TaskStatus::WaitingForSignal(_)
-            | TaskStatus::WaitingForFutex(_)
+            | TaskStatus::WaitingForFutex { .. }
     );
     if parked {
         wake_before_deadline(task);
@@ -111,15 +122,23 @@ pub fn fetch_task() -> Option<Arc<TaskControlBlock>> {
 }
 
 pub(crate) fn wake_sleepers() {
+    #[cfg(feature = "disk-suite")]
+    super::disk_suite::itimer::expire();
     TASK_MANAGER.exclusive_access().wake_due(timer::get_time());
 }
 
 pub(super) fn next_deadline() -> Option<usize> {
-    TASK_MANAGER
+    let sleep = TASK_MANAGER
         .exclusive_access()
         .sleeping
         .front()
-        .map(|(deadline, _)| *deadline)
+        .map(|(deadline, _)| *deadline);
+    #[cfg(feature = "disk-suite")]
+    let sleep = sleep
+        .into_iter()
+        .chain(super::disk_suite::itimer::next())
+        .min();
+    sleep
 }
 
 /// Discard the previous process family before the suite reuses its PIDs.
@@ -143,12 +162,12 @@ impl TaskManager {
         self.ready_queue.insert(index, task);
     }
 
-    fn wake_futex(&mut self, key: &FutexKey, maximum: usize) -> usize {
+    fn wake_futex(&mut self, key: &FutexKey, maximum: usize, mask: u32) -> usize {
         let mut count = 0;
         let mut i = 0;
         while i < self.sleeping.len() && count < maximum {
             if !matches!(&self.sleeping[i].1.inner_exclusive_access().task_status,
-                         TaskStatus::WaitingForFutex(parked) if parked == key)
+                         TaskStatus::WaitingForFutex { key: parked, mask: interest } if parked == key && interest & mask != 0)
             {
                 i += 1;
                 continue;
@@ -166,8 +185,10 @@ impl TaskManager {
 }
 
 #[cfg(feature = "disk-suite")]
-pub(super) fn wake_futex(key: &FutexKey, maximum: usize) -> usize {
-    TASK_MANAGER.exclusive_access().wake_futex(key, maximum)
+pub(super) fn wake_futex(key: &FutexKey, maximum: usize, mask: u32) -> usize {
+    TASK_MANAGER
+        .exclusive_access()
+        .wake_futex(key, maximum, mask)
 }
 
 /// Change the wait key under the same scheduler borrow as the wake. A moved
@@ -180,14 +201,14 @@ pub(super) fn requeue_futex(
     requeue: usize,
 ) -> usize {
     let mut manager = TASK_MANAGER.exclusive_access();
-    let woken = manager.wake_futex(source, wake);
+    let woken = manager.wake_futex(source, wake, u32::MAX);
     let mut moved = 0;
     for (_, waiter) in &manager.sleeping {
         if moved == requeue {
             break;
         }
         let mut inner = waiter.inner_exclusive_access();
-        if let TaskStatus::WaitingForFutex(key) = &mut inner.task_status
+        if let TaskStatus::WaitingForFutex { key, .. } = &mut inner.task_status
             && key == source
         {
             *key = destination.clone();
@@ -210,8 +231,9 @@ pub(super) fn has_higher_priority_ready(priority: i32) -> bool {
     TASK_MANAGER
         .exclusive_access()
         .ready_queue
-        .front()
-        .is_some_and(|next| next.inner_exclusive_access().scheduling.priority > priority)
+        .iter()
+        .take_while(|next| next.inner_exclusive_access().scheduling.priority > priority)
+        .any(|next| next.inner_exclusive_access().signals.can_dispatch())
 }
 
 #[cfg(feature = "disk-suite")]

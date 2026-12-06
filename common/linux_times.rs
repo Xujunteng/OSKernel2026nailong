@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Linux times(2) for the RISC-V and LoongArch 64-bit userspace ABIs.
+//! Linux CPU time accounting for the RISC-V and LoongArch 64-bit userspace ABIs.
 
 /// Keep hardware ticks until copyout so many short dispatches, or short-lived
 /// children, can contribute an entire userspace tick between them.
@@ -9,8 +9,8 @@ pub struct CpuTimes {
     pub user: u64,
     /// Time spent in the kernel on behalf of this task.
     pub system: u64,
-    children_user: u64,
-    children_system: u64,
+    pub children_user: u64,
+    pub children_system: u64,
 }
 
 impl CpuTimes {
@@ -48,6 +48,23 @@ impl CpuTimes {
 pub fn clock_ticks(raw: u64, frequency: u64) -> u64 {
     let ticks = u128::from(raw) * 100 / u128::from(frequency);
     ticks.min(u128::from(u64::MAX)) as u64
+}
+
+/// Encode the two CPU timevals in the Linux LP64 rusage. Neither port tracks
+/// the other 14 resource counters yet. The timebase has been validated at boot.
+pub fn rusage(user: u64, system: u64, hz: u64) -> [u8; 144] {
+    let mut bytes = [0; 144];
+    for (tv, ticks) in bytes[..32]
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip([user, system])
+    {
+        let micros = (u128::from(ticks % hz) * 1_000_000 / u128::from(hz)) as u64;
+        tv[..8].copy_from_slice(&(ticks / hz).to_le_bytes());
+        tv[8..].copy_from_slice(&micros.to_le_bytes());
+    }
+    bytes
 }
 
 /// A null tms pointer only requests elapsed monotonic ticks. A non-null

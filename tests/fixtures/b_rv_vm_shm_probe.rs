@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! RV Linux ABI probe on a separate, synthetic disk.
+//! Linux VM and SysV IPC ABI checks on a separate disk.
 #![no_std]
 #![no_main]
 
@@ -12,14 +12,30 @@ const MAP_FIXED: usize = 0x10;
 const SIGCHLD: usize = 17;
 const CHILD_SETTID: usize = 0x0100_0000;
 const PATH: &[u8] = b"/vm-shm-probe\0";
+#[cfg(target_arch = "riscv64")]
 const PASS: &[u8] = b"RV private mmap, COW copyout and SysV shm lifetime verified\n";
+#[cfg(target_arch = "loongarch64")]
+const PASS: &[u8] = b"LA private mmap, fork copyout and SysV shm lifetime verified\n";
 
+#[cfg(target_arch = "riscv64")]
 global_asm!(".global _start", "_start:", "mv a0, sp", "tail run");
+#[cfg(target_arch = "loongarch64")]
+global_asm!(
+    ".section .text.entry",
+    ".global _start",
+    "_start:",
+    "move $a0, $sp",
+    "b run"
+);
 
 fn sys(number: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
     let result;
     // SAFETY: direct register ABI. All pointed-to data remain live during the syscall.
     unsafe {
+        #[cfg(target_arch = "loongarch64")]
+        asm!("syscall 0", in("$a7") number, inlateout("$a0") a => result,
+             in("$a1") b, in("$a2") c, in("$a3") d, in("$a4") e, in("$a5") f, options(nostack));
+        #[cfg(target_arch = "riscv64")]
         asm!("ecall", in("a7") number, inlateout("a0") a => result,
              in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f, options(nostack));
     }
@@ -104,7 +120,16 @@ fn private_mapping() {
     protect(protected, 0);
     // CHILD_SETTID writes into the child's address space even while the
     // parent's page table is active on the hart.
-    let child = sys(220, [SIGCHLD | CHILD_SETTID, 0, 0, 0, tid, 0]);
+    let mut clone_args = [SIGCHLD | CHILD_SETTID, 0, 0, 0, 0, 0];
+    #[cfg(target_arch = "riscv64")]
+    {
+        clone_args[4] = tid;
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        clone_args[3] = tid;
+    }
+    let child = sys(220, clone_args);
     if child == 0 {
         check(read_word(tid) == sys(178, [0; 6]) as usize, 12);
         copyout_rlimit(data);
@@ -120,6 +145,16 @@ fn private_mapping() {
     check(read_word(data) == 123 && read_word(protected) == 456, 14);
     check(read_word(tid) == 0 && read_word(base + 6 * PAGE) == 0, 15);
     check(read_word(base + bytes - 8) == 0, 16);
+    #[cfg(target_arch = "loongarch64")]
+    {
+        // A single process can also populate the entire admitted range.
+        for offset in (0..bytes).step_by(PAGE) {
+            write_word(base + offset, offset + 1);
+        }
+        for offset in (0..bytes).step_by(PAGE) {
+            check(read_word(base + offset) == offset + 1, 18);
+        }
+    }
     check(sys(215, [base, bytes, 0, 0, 0, 0]) == 0, 17);
 }
 
@@ -228,7 +263,7 @@ fn keyed_permissions() {
     check(sys(196, [id, 0, 0, 0, 0, 0]) == -13, 43);
     let ro = sys(196, [id, 0, 0o10000, 0, 0, 0]);
     check(ro > 0, 44);
-    // RV64 shmid_ds as returned by IPC_STAT. shmid_ds.shm_segsz
+    // 64-bit asm-generic shmid_ds as returned by IPC_STAT. shmid_ds.shm_segsz
     // reports the byte length requested by shmget, prior to page rounding.
     let mut info = [0u8; 112];
     let buffer = info.as_mut_ptr() as usize;
@@ -266,6 +301,62 @@ fn keyed_permissions() {
     check_gone(id);
     remove(new_id as usize);
     detach(new_page);
+}
+
+/// A futex waiter may outlive all mappings of a System V segment. Requeue
+/// moves a child waiting on an anonymous page onto a segment that only its
+/// parent attached, so the parent's final detach really releases the segment.
+#[cfg(target_arch = "loongarch64")]
+fn shared_futex_identity() {
+    const FUTEX: usize = 98;
+    const REQUEUE: usize = 3;
+    const WAKE: usize = 1;
+    let gate = sys(222, [0, PAGE, 3, 0x21, usize::MAX, 0]); // MAP_SHARED | MAP_ANONYMOUS
+    check(gate > 0, 60);
+    let gate = gate as usize;
+    let child = sys(220, [SIGCHLD, 0, 0, 0, 0, 0]);
+    check(child >= 0, 61);
+    if child == 0 {
+        sys(FUTEX, [gate, 0, 0, 0, 0, 0]);
+        finish(62)
+    }
+    let id = sys(194, [0, PAGE, 0o600, 0, 0, 0]);
+    check(id >= 0, 63);
+    let id = id as usize;
+    let a = attach(id);
+    let b = attach(id);
+    let mut moved = 0;
+    for _ in 0..256 {
+        moved = sys(FUTEX, [gate, REQUEUE, 0, 1, a, 0]);
+        if moved != 0 {
+            break;
+        }
+        sys(124, [0; 6]);
+    }
+    check(moved == 1, 64);
+    check(sys(FUTEX, [b + 4, WAKE, 1, 0, 0, 0]) == 0, 65);
+    check(sys(FUTEX, [b, REQUEUE, 0, 1, gate, 0]) == 1, 66);
+    check(sys(FUTEX, [gate, REQUEUE, 0, 1, a, 0]) == 1, 67);
+    remove(id);
+    detach(a);
+    detach(b);
+    let new = sys(194, [0, PAGE, 0o600, 0, 0, 0]);
+    check(new >= 0 && new as usize != id, 68);
+    let page = attach(new as usize);
+    check(sys(FUTEX, [page, WAKE, 1, 0, 0, 0]) == 0, 69);
+    check(sys(129, [child as usize, 15, 0, 0, 0, 0]) == 0, 70);
+    let mut status = -1i32;
+    check(
+        sys(
+            260,
+            [child as usize, (&raw mut status) as usize, 0, 0, 0, 0],
+        ) == child
+            && status == 15,
+        71,
+    );
+    remove(new as usize);
+    detach(page);
+    check(sys(215, [gate, PAGE, 0, 0, 0, 0]) == 0, 72);
 }
 
 fn exec_attachment() {
@@ -322,6 +413,8 @@ extern "C" fn run(stack: *const usize) -> ! {
     private_mapping();
     shared_mapping();
     keyed_permissions();
+    #[cfg(target_arch = "loongarch64")]
+    shared_futex_identity();
     exec_attachment();
     sys(64, [1, PASS.as_ptr() as usize, PASS.len(), 0, 0, 0]);
     finish(0);

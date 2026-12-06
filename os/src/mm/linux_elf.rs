@@ -39,8 +39,8 @@ impl ElfAbi {
         }
     }
 }
-/// Writable bytes above the unmapped guard page of a RISC-V disk process.
-pub(crate) const RV_DISK_STACK_SIZE: usize = 32 * 1024;
+/// The disk-suite main stack reserves virtual space; untouched pages share a zero frame.
+pub(crate) const RV_DISK_STACK_SIZE: usize = 512 * 1024;
 // Disk-suite processes start with root credentials and cannot change IDs.
 pub(crate) const SUITE_UID: usize = 0;
 pub(crate) const SUITE_GID: usize = 0;
@@ -1094,7 +1094,7 @@ pub(crate) mod tests {
         let mut elf = fixture();
         // One load page and one guard page flank the low end of the stack.
         let page = ElfAbi::Riscv64.load_alignment();
-        let base = (USER_LIMIT - 32 * 1024 - 2 * page) as u64;
+        let base = (USER_LIMIT - RV_DISK_STACK_SIZE - 2 * page) as u64;
         put64(&mut elf, 24, base);
         put64(&mut elf, 80, base);
         assert_eq!(parse(&elf).unwrap_err(), "ELF leaves no user stack space");

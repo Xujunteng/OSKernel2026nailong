@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Index one checked, immutable EXT4 directory during a suite case.
-use super::{Ext4, ReadAt, Result, errno};
+//! Cache checked, immutable EXT4 entries during a suite case.
+use super::{Ext4, Metadata, ReadAt, Result, errno};
 
 const SLOTS: usize = 4096;
 const NAME_BYTES: usize = 128 * 1024;
+const LOOKUPS: usize = 64;
+const WAYS: usize = 2;
+const LOOKUP_NAME: usize = 48;
+
+struct Lookup {
+    directory: u32,
+    name: [u8; LOOKUP_NAME],
+    len: u8,
+    metadata: Metadata,
+}
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -28,6 +38,7 @@ pub(super) struct DirIndex {
     names: [u8; NAME_BYTES],
     used: usize,
     entries: [Entry; SLOTS],
+    recent: [Option<Lookup>; LOOKUPS],
 }
 
 impl DirIndex {
@@ -38,30 +49,83 @@ impl DirIndex {
             names: [0; NAME_BYTES],
             used: 0,
             entries: [Entry::EMPTY; SLOTS],
+            recent: [const { None }; LOOKUPS],
         }
     }
 
     pub(super) fn invalidate(&mut self) {
         self.directory = None;
+        self.recent.fill_with(|| None);
     }
 
-    /// Some(None) means the complete checked directory has no matching name.
-    /// None requests the original checked linear walk if the cache is too small.
-    pub(super) fn lookup<R: ReadAt>(
+    /// Reuse validated immutable lower entries across path walks, including
+    /// ancestor components in small directories. Overlays are resolved first.
+    pub(super) fn child<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
         directory: u32,
         name: &[u8],
+    ) -> Result<Metadata> {
+        let set = ((hash(name) as usize ^ directory as usize) % (LOOKUPS / WAYS)) * WAYS;
+        for index in set..set + WAYS {
+            if let Some(entry) = &self.recent[index]
+                && entry.directory == directory
+                && &entry.name[..usize::from(entry.len)] == name
+            {
+                let metadata = entry.metadata;
+                self.recent.swap(set, index);
+                return Ok(metadata);
+            }
+        }
+        // A hit already proves the parent was a checked directory. Only a
+        // miss needs to read it again to decide whether to index a large one.
+        let parent = fs.metadata(directory).map_err(errno)?;
+        if !parent.is_directory() {
+            return Err(super::ENOTDIR);
+        }
+        let indexed = if parent.size > 4096 {
+            self.lookup(fs, parent, name)?
+        } else {
+            None
+        };
+        let metadata = match indexed {
+            Some(inode) => fs.metadata(inode.ok_or(super::ENOENT)?),
+            None => fs.child(directory, name),
+        }
+        .map_err(errno)?;
+        if name.len() <= LOOKUP_NAME {
+            let mut saved = [0; LOOKUP_NAME];
+            saved[..name.len()].copy_from_slice(name);
+            self.recent[set + 1] = self.recent[set].take();
+            self.recent[set] = Some(Lookup {
+                directory,
+                name: saved,
+                len: name.len() as u8,
+                metadata,
+            });
+        }
+        Ok(metadata)
+    }
+
+    /// Some(None) means the complete checked directory has no matching name.
+    /// None requests the original checked linear walk if the cache is too small.
+    fn lookup<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        directory: Metadata,
+        name: &[u8],
     ) -> Result<Option<Option<u32>>> {
-        if self.directory != Some(directory) {
+        if self.directory != Some(directory.inode) {
             self.directory = None;
             self.entries.fill(Entry::EMPTY);
             self.used = 0;
             let end = fs
-                .read_directory(directory, 0, |entry| self.insert(entry.name, entry.inode))
+                .read_directory(directory.inode, 0, |entry| {
+                    self.insert(entry.name, entry.inode)
+                })
                 .map_err(errno)?;
-            self.complete = end == fs.metadata(directory).map_err(errno)?.size;
-            self.directory = Some(directory);
+            self.complete = end == directory.size;
+            self.directory = Some(directory.inode);
         }
         Ok(self.complete.then(|| self.find(name)))
     }

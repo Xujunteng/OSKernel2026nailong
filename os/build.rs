@@ -28,7 +28,24 @@ fn install_rv_musl_loader() -> Result<()> {
     Ok(())
 }
 
+fn build_rv_glibc_runtime() -> Result<()> {
+    let script = "../scripts/build-rv-glibc-runtime.py";
+    println!("cargo:rerun-if-changed={script}");
+    println!("cargo:rerun-if-changed=../third_party/rv-glibc-libgcc");
+    println!("cargo:rerun-if-env-changed=RV_GLIBC_CC");
+    println!("cargo:rerun-if-env-changed=PATH");
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("libgcc_s.so.1");
+    let status = Command::new("python3").arg(script).arg(output).status()?;
+    if !status.success() {
+        return Err(std::io::Error::other("RV glibc runtime build failed"));
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    if env::var_os("CARGO_FEATURE_RV_GLIBC_RUNTIME").is_some() {
+        build_rv_glibc_runtime()?;
+    }
     if env::var_os("CARGO_FEATURE_RV_MUSL_LP64D").is_some() {
         install_rv_musl_loader()?;
     }

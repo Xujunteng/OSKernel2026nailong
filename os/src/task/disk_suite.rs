@@ -14,17 +14,26 @@ use lazy_static::lazy_static;
 
 pub(crate) mod child_signal;
 pub(crate) mod clock;
+mod core_dump;
 pub(crate) mod futex;
+pub(crate) mod itimer;
 mod process;
 pub(crate) mod rlimit;
 pub(crate) mod robust;
 pub(crate) mod sched;
+pub(crate) mod session;
 mod signal_frame;
 pub(crate) mod signals;
 mod threads;
-pub(crate) use process::{clone_process, wait4};
+pub(crate) mod usage;
+mod wait;
+pub(crate) use process::clone_process;
+pub(crate) use wait::{wait4, waitid};
 
 static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
+// SAFETY: only the boot supervisor and synchronous exec touch the staging
+// buffer. This key describes its main-image prefix, not interpreter scratch.
+static CACHED_ELF: UPSafeCell<Option<(u32, usize)>> = unsafe { UPSafeCell::new(None) };
 // SAFETY: exec does not schedule, and the suite activates a single guest hart.
 static EXEC_INPUT: UPSafeCell<crate::linux_exec::ExecInput> =
     unsafe { UPSafeCell::new(crate::linux_exec::ExecInput::EMPTY) };
@@ -47,7 +56,11 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         // before scheduling it. Only one synchronous exec can now use ELF.
         let buffer = unsafe { &mut *addr_of_mut!(ELF) };
         let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
-        let exe = headers.resolve(path, buffer, disk::read_exec)?;
+        let mut cached = CACHED_ELF.exclusive_access();
+        let exe = headers.resolve(path, buffer, |name, output| {
+            disk::read_exec_cached(name, output, &mut cached)
+        })?;
+        drop(cached);
         // For a shebang this is the script interpreter; for a dynamic ELF
         // it is the main program, independently of its requested PT_INTERP.
         let identity = disk::exec_identity(exe.path)?;
@@ -66,6 +79,8 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         threads::stop_siblings(&RUN.exclusive_access(), &task);
         robust::cleanup(&task);
         task.replace_image(image, sp, entry);
+        task.inner_exclusive_access().comm = disk::ProcStat::command(path);
+        task.membership.did_exec();
         disk::commit_exec(identity);
         Ok(())
     })
@@ -73,7 +88,8 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
 
 struct Run {
     // This boot-stack supervisor creates each disk process and owns it until reap.
-    pid: PidHandle,
+    pid: Arc<PidHandle>,
+    started_at: u64,
     child: Option<Arc<TaskControlBlock>>,
     descendants: Vec<Arc<TaskControlBlock>>,
     outcome: Option<Outcome>,
@@ -108,7 +124,8 @@ pub(crate) fn current_leader() -> Arc<TaskControlBlock> {
 lazy_static! {
     // SAFETY: the boot stack and this hart's trap handler take short, disjoint borrows.
     static ref RUN: UPSafeCell<Run> = unsafe { UPSafeCell::new(Run {
-        pid: pid_alloc(),
+        pid: Arc::new(pid_alloc()),
+        started_at: timer::get_time() as u64,
         child: None,
         descendants: Vec::new(),
         outcome: None,
@@ -137,6 +154,7 @@ pub(crate) fn run() -> ! {
 }
 
 fn run_case(case: &Case) -> Outcome {
+    *CACHED_ELF.exclusive_access() = None;
     // SAFETY: only called on the boot stack. The task receives copied user pages.
     let buffer = unsafe { &mut *addr_of_mut!(ELF) };
     let length = match disk::read_file(case.path, buffer) {
@@ -165,6 +183,7 @@ fn run_case(case: &Case) -> Outcome {
         Ok(task) => task,
         Err(error) => return Outcome::Load(error),
     };
+    task.inner_exclusive_access().comm = disk::ProcStat::command(case.path);
     disk::commit_exec(identity);
     let task = Arc::new(task);
     {
@@ -216,6 +235,7 @@ fn run_case(case: &Case) -> Outcome {
             drop(state);
             // This profile owns the queue. Abandon any remaining children from
             // this case here, where none of their kernel stacks are executing.
+            itimer::clear();
             disk::discard_file_waiters();
             super::manager::discard_case_tasks();
             for process in &remaining {
@@ -239,38 +259,6 @@ fn run_case(case: &Case) -> Outcome {
     }
 }
 
-/// Sample the active kernel interval as well as all completed CPU intervals.
-pub(crate) fn times(address: usize) -> isize {
-    let task = current_task().expect("times from a suite task");
-    let mut inner = task.inner_exclusive_access();
-    let now = timer::get_time() as u64;
-    inner.charge_kernel_until(now);
-    let token = inner.get_user_token();
-    drop(inner);
-    let state = RUN.exclusive_access();
-    let leader = state.leader(task.tgid());
-    let mut usage = leader.inner_exclusive_access().cpu_times;
-    // Finished workers' ticks have already been transferred to the leader.
-    for worker in state
-        .tasks()
-        .filter(|p| p.tgid() == task.tgid() && p.getpid() != task.tgid())
-    {
-        let worker = worker.inner_exclusive_access();
-        if !worker.is_zombie() {
-            usage.add_user(worker.cpu_times.user);
-            usage.add_system(worker.cpu_times.system);
-        }
-    }
-    drop(state);
-    crate::linux_times::times(
-        address,
-        usage,
-        now,
-        timer::frequency() as u64,
-        |ptr, bytes| crate::mm::copy_to_user(token, ptr as *mut u8, bytes).ok_or(-14),
-    )
-}
-
 pub(crate) fn parent_pid() -> isize {
     let task = current_leader();
     if let Some(parent) = &task.inner_exclusive_access().parent {
@@ -289,6 +277,19 @@ pub(crate) fn parent_pid() -> isize {
     }
 }
 
+/// Shared thread address spaces may appear more than once in RUN. Revocation
+/// is idempotent, and this includes a live worker whose leader already exited.
+pub(crate) fn invalidate_file(file: u64, first: usize) {
+    let run = RUN.exclusive_access();
+    for task in run.tasks() {
+        task.inner_exclusive_access()
+            .memory_set
+            .invalidate_file(file, first);
+    }
+    // User SATP is inactive here. __restore flushes translations when it is
+    // installed, including for address spaces that are currently sleeping.
+}
+
 /// The supervisor, the root user task and its live or unreaped descendants.
 pub(crate) fn process_count() -> u16 {
     let run = RUN.exclusive_access();
@@ -301,6 +302,33 @@ pub(crate) fn expired() -> bool {
 
 pub(crate) fn missing_syscall(id: usize) {
     RUN.exclusive_access().missing.record(id);
+}
+
+/// Preserve the runner's fault outcome for a faulting root process. A child
+/// still reports its signal and completed core dump through wait4/waitid.
+pub(crate) fn fatal_page_fault(signo: usize) -> ! {
+    let tgid = current_task().unwrap().tgid();
+    if RUN
+        .exclusive_access()
+        .child
+        .as_ref()
+        .is_some_and(|root| root.tgid() == tgid)
+    {
+        core_dump::write_current(signo);
+        exit(Outcome::Fault);
+    }
+    fatal_signal(signo)
+}
+
+/// A negative exit code carries the Linux signal status to wait4. The high
+/// bit records a completed core file. Snapshot the current thread before
+/// exit_group removes it from the processor or tears down its address space.
+pub(crate) fn fatal_signal(signo: usize) -> ! {
+    let mut status = signo as i32;
+    if core_dump::write_current(signo) {
+        status |= 0x80;
+    }
+    exit_group(-status)
 }
 
 pub(crate) fn exit_group(code: i32) -> ! {

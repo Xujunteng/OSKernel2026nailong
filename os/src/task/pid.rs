@@ -22,12 +22,19 @@ impl PidAllocator {
     }
     ///Allocate a pid
     pub fn alloc(&mut self) -> PidHandle {
+        self.try_alloc().expect("boot PID")
+    }
+    fn try_alloc(&mut self) -> Option<PidHandle> {
         if let Some(pid) = self.recycled.pop() {
-            PidHandle(pid)
-        } else {
-            self.current += 1;
-            PidHandle(self.current - 1)
+            return Some(PidHandle(pid));
         }
+        #[cfg(feature = "disk-suite")]
+        if self.current >= crate::disk::PROC_PID_MAX {
+            return None;
+        }
+        let pid = self.current;
+        self.current += 1;
+        Some(PidHandle(pid))
     }
     ///Recycle a pid
     pub fn dealloc(&mut self, pid: usize) {
@@ -57,6 +64,11 @@ impl Drop for PidHandle {
 ///Allocate a pid from PID_ALLOCATOR
 pub fn pid_alloc() -> PidHandle {
     PID_ALLOCATOR.exclusive_access().alloc()
+}
+
+/// Allocate a child PID or report an exhausted process ID space.
+pub(super) fn try_pid_alloc() -> Result<PidHandle, isize> {
+    PID_ALLOCATOR.exclusive_access().try_alloc().ok_or(-11)
 }
 
 /// Return (bottom, top) of a kernel stack in kernel space.

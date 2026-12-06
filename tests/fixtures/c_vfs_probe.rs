@@ -6,16 +6,20 @@
 use core::arch::asm;
 
 fn syscall(id: usize, [a, b, c, d, e]: [usize; 5]) -> isize {
+    syscall6(id, [a, b, c, d, e, 0])
+}
+
+fn syscall6(id: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
     let result;
-    // SAFETY: the probe uses the Linux userspace syscall ABI. The five
-    // arguments, including any user pointers, are validated by the guest.
+    // SAFETY: the probe uses the Linux userspace syscall ABI. Arguments,
+    // including any user pointers, are validated by the guest.
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!("ecall", in("a7") id, inlateout("a0") a => result,
-             in("a1") b, in("a2") c, in("a3") d, in("a4") e, options(nostack));
+             in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f, options(nostack));
         #[cfg(target_arch = "loongarch64")]
         asm!("syscall 0", in("$a7") id, inlateout("$a0") a => result,
-             in("$a1") b, in("$a2") c, in("$a3") d, in("$a4") e, options(nostack));
+             in("$a1") b, in("$a2") c, in("$a3") d, in("$a4") e, in("$a5") f, options(nostack));
     }
     result
 }
@@ -31,6 +35,315 @@ fn expect(actual: isize, wanted: isize, step: usize) {
     if actual != wanted {
         finish(step);
     }
+}
+
+fn preallocation(cwd: usize) {
+    const PAGE: usize = 4096;
+    const CAP: usize = 4 * 1024 * 1024;
+    let name = c"allocate".as_ptr() as usize;
+    let fd = syscall(56, [cwd, name, 0o302, 0o600, 0]);
+    if fd < 0 {
+        finish(101);
+    }
+    let fd = fd as usize;
+    expect(syscall(64, [fd, b"x".as_ptr() as usize, 1, 0, 0]), 1, 102);
+    expect(syscall(47, [fd, 1, PAGE, 1, 0]), 0, 103);
+    let mut stat = [0u64; 16];
+    let ptr = stat.as_mut_ptr() as usize;
+    expect(syscall(80, [fd, ptr, 0, 0, 0]), 0, 104);
+    if stat[6] != 1 || stat[8] != 16 {
+        finish(105);
+    }
+    expect(syscall(47, [fd, 0, 0, PAGE + 1, 0]), 0, 106);
+    expect(syscall(62, [fd, 0, 1, 0, 0]), 1, 107);
+    let mut bytes = [1u8; 2];
+    expect(
+        syscall(67, [fd, bytes.as_mut_ptr() as usize, 2, 0, 0]),
+        2,
+        108,
+    );
+    if bytes != [b'x', 0] {
+        finish(109);
+    }
+
+    let first = c"reserve-a".as_ptr() as usize;
+    let second = c"reserve-b".as_ptr() as usize;
+    let a = syscall(56, [cwd, first, 0o302, 0o600, 0]);
+    let b = syscall(56, [cwd, second, 0o302, 0o600, 0]);
+    if a < 0 || b < 0 {
+        finish(110);
+    }
+    let (a, b) = (a as usize, b as usize);
+    expect(syscall(47, [a, 1, 0, CAP, 0]), 0, 111);
+    expect(syscall(47, [b, 0, 0, CAP, 0]), -28, 112);
+    expect(syscall(80, [b, ptr, 0, 0, 0]), 0, 113);
+    if stat[6] != 0 || stat[8] != 0 {
+        finish(114);
+    }
+    expect(syscall(47, [b, 1, 0, CAP - 2 * PAGE, 0]), 0, 115);
+    expect(
+        syscall(68, [fd, b"y".as_ptr() as usize, 1, PAGE, 0]),
+        1,
+        116,
+    );
+    expect(
+        syscall(68, [fd, b"z".as_ptr() as usize, 1, 2 * PAGE, 0]),
+        -28,
+        117,
+    );
+    for (handle, path) in [(fd, name), (a, first), (b, second)] {
+        expect(syscall(57, [handle, 0, 0, 0, 0]), 0, 118);
+        expect(syscall(35, [cwd, path, 0, 0, 0]), 0, 119);
+    }
+}
+
+fn vector_offsets(cwd: usize) {
+    let path = c"vectors-v2".as_ptr() as usize;
+    let fd = syscall(56, [cwd, path, 0o302, 0o600, 0]);
+    if fd < 0 {
+        finish(120);
+    }
+    let fd = fd as usize;
+    let source = [[b"ab".as_ptr() as usize, 2], [b"c".as_ptr() as usize, 1]];
+    let from = source.as_ptr() as usize;
+    expect(syscall(287, [fd, from, 2, 4095, 0]), 3, 121);
+    expect(syscall(62, [fd, 0, 1, 0, 0]), 0, 122);
+    expect(syscall(287, [fd, from, 2, usize::MAX, 0]), 3, 123);
+    expect(syscall(62, [fd, 0, 1, 0, 0]), 3, 124);
+    let mut a = [0u8; 1];
+    let mut b = [0u8; 2];
+    let output = [[a.as_mut_ptr() as usize, 1], [b.as_mut_ptr() as usize, 2]];
+    let to = output.as_ptr() as usize;
+    expect(syscall(286, [fd, to, 2, 4095, 0]), 3, 125);
+    if &a != b"a" || &b != b"bc" {
+        finish(126);
+    }
+    expect(syscall(62, [fd, 0, 1, 0, 0]), 3, 127);
+    expect(syscall(62, [fd, 4095, 0, 0, 0]), 4095, 128);
+    expect(syscall(286, [fd, to, 2, usize::MAX, 0]), 3, 129);
+    expect(syscall(62, [fd, 0, 1, 0, 0]), 4098, 130);
+    expect(
+        syscall6(286, [fd, to, 2, 0, 0, u32::MAX as usize]),
+        -95,
+        131,
+    );
+    expect(syscall(286, [fd, to, 2, usize::MAX - 1, 0]), -22, 132);
+    let invalid = [source[0], [source[1][0], usize::MAX]];
+    expect(
+        syscall(287, [fd, invalid.as_ptr() as usize, 2, usize::MAX, 0]),
+        -22,
+        135,
+    );
+    expect(syscall(62, [fd, 0, 1, 0, 0]), 4098, 136);
+    let mut overlapping = [[0usize; 2]; 2];
+    overlapping[0] = [overlapping[1].as_mut_ptr() as usize, 2];
+    overlapping[1] = [a.as_mut_ptr() as usize, 1];
+    expect(
+        syscall(286, [fd, overlapping.as_ptr() as usize, 2, 4095, 0]),
+        3,
+        137,
+    );
+    if a[0] != b'c' {
+        finish(138);
+    }
+    expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 133);
+    expect(syscall(35, [cwd, path, 0, 0, 0]), 0, 134);
+}
+
+fn permissions(cwd: usize) {
+    let dir = c"meta-dir".as_ptr() as usize;
+    let name = c"file".as_ptr() as usize;
+    let link = c"link".as_ptr() as usize;
+    let empty = c"".as_ptr() as usize;
+    let keep = u32::MAX as usize;
+    let nofollow = 0x100;
+    let empty_path = 0x1000;
+    let mut stat = [0u32; 32];
+    let output = stat.as_mut_ptr() as usize;
+    expect(syscall(34, [cwd, dir, 0o700, 0, 0]), 0, 32);
+    let dirfd = syscall(56, [cwd, dir, 0o200000, 0, 0]);
+    let fd = syscall(56, [dirfd as usize, name, 0o102, 0o600, 0]);
+    if dirfd < 0 || fd < 0 {
+        finish(33);
+    }
+    let (dirfd, fd) = (dirfd as usize, fd as usize);
+    expect(syscall(36, [name, dirfd, link, 0, 0]), 0, 34);
+    expect(syscall(53, [dirfd, link, 0o46751, 0, 0]), 0, 35);
+    expect(syscall(80, [fd, output, 0, 0, 0]), 0, 36);
+    expect(stat[4] as isize, 0o106751, 37);
+    expect(syscall(54, [dirfd, name, 1234, keep, 0]), 0, 38);
+    expect(syscall(54, [fd, empty, keep, 5678, empty_path]), 0, 39);
+    expect(syscall(80, [fd, output, 0, 0, 0]), 0, 40);
+    if stat[4] != 0o100751 || stat[6..8] != [1234, 5678] {
+        finish(41);
+    }
+    expect(syscall(54, [dirfd, link, keep, 100, nofollow]), 0, 42);
+    expect(syscall(79, [dirfd, link, output, nofollow, 0]), 0, 43);
+    if stat[4] != 0o120777 || stat[6..8] != [0, 100] {
+        finish(44);
+    }
+    expect(syscall(452, [dirfd, link, 0o600, nofollow, 0]), -95, 45);
+    expect(syscall(452, [fd, 0, 0o640, empty_path, 0]), 0, 46);
+    expect(syscall(80, [fd, output, 0, 0, 0]), 0, 47);
+    if stat[4] != 0o100640 || stat[6..8] != [1234, 5678] {
+        finish(48);
+    }
+    expect(syscall(53, [fd, name, 0o600, 0, 0]), -20, 49);
+    expect(syscall(53, [99, name, 0o600, 0, 0]), -9, 50);
+    expect(syscall(53, [dirfd, empty, 0o600, 0, 0]), -2, 51);
+    expect(syscall(53, [dirfd, 0, 0o600, 0, 0]), -14, 52);
+    expect(syscall(54, [dirfd, name, keep, keep, 1]), -22, 53);
+    let disk_file = c"/c-vfs-probe".as_ptr() as usize;
+    expect(syscall(53, [99, disk_file, 0o600, 0, 0]), -30, 54);
+    expect(syscall(54, [99, disk_file, keep, 0, 0]), -30, 55);
+    expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 56);
+    expect(syscall(57, [dirfd, 0, 0, 0, 0]), 0, 57);
+}
+
+fn creation_mode(cwd: usize) {
+    let name = c"create-mode".as_ptr() as usize;
+    let mut stat = [0u32; 32];
+    let output = stat.as_mut_ptr() as usize;
+    let fd = syscall(56, [cwd, name, 0o302, 0o47744, 0]);
+    if fd < 0 {
+        finish(68);
+    }
+    expect(syscall(80, [fd as usize, output, 0, 0, 0]), 0, 69);
+    expect(stat[4] as isize, 0o107744, 70);
+    expect(syscall(57, [fd as usize, 0, 0, 0, 0]), 0, 71);
+    // O_CREAT on an existing inode does not apply the supplied mode.
+    let fd = syscall(56, [cwd, name, 0o100, 0o600, 0]);
+    if fd < 0 {
+        finish(72);
+    }
+    expect(syscall(80, [fd as usize, output, 0, 0, 0]), 0, 73);
+    expect(stat[4] as isize, 0o107744, 74);
+    expect(syscall(57, [fd as usize, 0, 0, 0, 0]), 0, 75);
+}
+
+fn exchange(cwd: usize) {
+    let left = c"meta-dir/file".as_ptr() as usize;
+    let right = c"exchange-file".as_ptr() as usize;
+    let dir = c"meta-dir".as_ptr() as usize;
+    let left_fd = syscall(56, [cwd, left, 2, 0, 0]);
+    let right_fd = syscall(56, [cwd, right, 0o102, 0o600, 0]);
+    if left_fd < 0 || right_fd < 0 {
+        finish(58);
+    }
+    let (left_fd, right_fd) = (left_fd as usize, right_fd as usize);
+    expect(
+        syscall(64, [left_fd, b"l".as_ptr() as usize, 1, 0, 0]),
+        1,
+        59,
+    );
+    expect(
+        syscall(64, [right_fd, b"r".as_ptr() as usize, 1, 0, 0]),
+        1,
+        60,
+    );
+    expect(syscall(276, [cwd, dir, cwd, left, 2]), -22, 61);
+    expect(syscall(276, [cwd, left, cwd, right, 2]), 0, 62);
+    expect(
+        syscall(276, [cwd, right, cwd, c"missing".as_ptr() as usize, 2]),
+        -2,
+        63,
+    );
+
+    for (path, before, after) in [(left, b'l', b'r'), (right, b'r', b'l')] {
+        let old_fd = if path == left { left_fd } else { right_fd };
+        let new_fd = syscall(56, [cwd, path, 0, 0, 0]);
+        if new_fd < 0 {
+            finish(64);
+        }
+        let new_fd = new_fd as usize;
+        for (fd, expected) in [(old_fd, before), (new_fd, after)] {
+            let mut byte = 0u8;
+            expect(
+                syscall(67, [fd, &mut byte as *mut u8 as usize, 1, 0, 0]),
+                1,
+                65,
+            );
+            if byte != expected {
+                finish(66);
+            }
+            expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 67);
+        }
+    }
+}
+
+fn kernel_sysctls(cwd: usize) {
+    let dirpath = c"/proc/sys/kernel".as_ptr() as usize;
+    let dir = syscall(56, [cwd, dirpath, 0o200000, 0, 0]);
+    if dir < 0 {
+        finish(76);
+    }
+    let dir = dir as usize;
+    expect(syscall(49, [dirpath, 0, 0, 0, 0]), 0, 77);
+    let mut text = [0; 64];
+    let ptr = text.as_mut_ptr() as usize;
+    let path_len = b"/proc/sys/kernel\0".len();
+    expect(
+        syscall(17, [ptr, text.len(), 0, 0, 0]),
+        path_len as isize,
+        78,
+    );
+    if &text[..path_len] != b"/proc/sys/kernel\0" {
+        finish(79);
+    }
+    expect(syscall(49, [c"/".as_ptr() as usize, 0, 0, 0, 0]), 0, 80);
+
+    let pid_max = c"../kernel/pid_max".as_ptr() as usize;
+    let fd = syscall(56, [dir, pid_max, 0, 0, 0]);
+    if fd < 0 {
+        finish(81);
+    }
+    let fd = fd as usize;
+    expect(syscall(63, [fd, ptr, 1, 0, 0]), 1, 82);
+    let tail = syscall(63, [fd, ptr + 1, text.len() - 1, 0, 0]);
+    if tail <= 0 || text.get(tail as usize) != Some(&b'\n') {
+        finish(83);
+    }
+    let mut max = 0u64;
+    for &digit in text.get(..tail as usize).unwrap_or_default() {
+        if !digit.is_ascii_digit() || max >= i32::MAX as u64 {
+            finish(84);
+        }
+        max = max * 10 + u64::from(digit - b'0');
+    }
+    if max <= syscall(172, [0; 5]) as u64 || max > i32::MAX as u64 {
+        finish(84);
+    }
+    expect(syscall(63, [fd, ptr, text.len(), 0, 0]), 0, 85);
+    expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 86);
+    expect(syscall(56, [dir, pid_max, 1, 0, 0]), -30, 87);
+
+    let tainted = c"tainted".as_ptr() as usize;
+    let fd = syscall(56, [dir, tainted, 2 | 0o1000, 0, 0]);
+    if fd < 0 {
+        finish(88);
+    }
+    let fd = fd as usize;
+    // Linux TAINT_USER. The second open sees the live, sticky boot value.
+    expect(syscall(64, [fd, b"64\n".as_ptr() as usize, 3, 0, 0]), 3, 89);
+    expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 90);
+    let fd = syscall(56, [dir, tainted, 2, 0, 0]);
+    if fd < 0 {
+        finish(91);
+    }
+    let fd = fd as usize;
+    expect(syscall(64, [fd, b"0\n".as_ptr() as usize, 2, 0, 0]), 2, 92);
+    expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 93);
+    let fd = syscall(56, [dir, tainted, 0, 0, 0]);
+    if fd < 0 {
+        finish(94);
+    }
+    let fd = fd as usize;
+    expect(syscall(63, [fd, ptr, text.len(), 0, 0]), 3, 95);
+    if &text[..3] != b"64\n" {
+        finish(96);
+    }
+    expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 97);
+    expect(syscall(57, [dir, 0, 0, 0, 0]), 0, 98);
 }
 
 #[unsafe(no_mangle)]
@@ -151,6 +464,14 @@ extern "C" fn _start() -> ! {
     }
     expect(syscall(62, [fd, 0, 1, 0, 0]), 27, 10);
     expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 11);
+    // The preallocation probe uses the full page pool, so all earlier file
+    // descriptions must be closed and their temporary entries removed.
+    preallocation(cwd);
+    vector_offsets(cwd);
+    permissions(cwd);
+    creation_mode(cwd);
+    exchange(cwd);
+    kernel_sysctls(cwd);
     let marker = b"C VFS probe verified bytes and offset\n";
     expect(
         syscall(64, [1, marker.as_ptr() as usize, marker.len(), 0, 0]),

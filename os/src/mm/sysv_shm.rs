@@ -17,7 +17,10 @@ const SHM_RDONLY: usize = 0o10000;
 const SHM_EXEC: usize = 0o100000;
 const EINVAL: isize = -22;
 const ENOMEM: isize = -12;
-const EACCES: isize = -13;
+#[path = "../../../common/linux_shm.rs"]
+mod linux_shm;
+use linux_shm::Metadata;
+const CREDENTIALS: (u32, u32) = (super::SUITE_UID as u32, super::SUITE_GID as u32);
 
 fn seconds() -> u64 {
     crate::timer::realtime_ns() / 1_000_000_000
@@ -25,18 +28,6 @@ fn seconds() -> u64 {
 
 fn current_pid() -> Option<u32> {
     crate::task::current_task().map(|task| task.tgid() as u32)
-}
-
-struct Metadata {
-    key: i32,
-    uid: u32,
-    gid: u32,
-    mode: u32,
-    nattch: usize,
-    atime: u64,
-    dtime: u64,
-    ctime: u64,
-    last_pid: u32,
 }
 
 struct Segment {
@@ -53,36 +44,13 @@ impl Segment {
     }
 
     fn require(&self, permissions: u32) -> Result<(), isize> {
-        // All suite processes have the same effective UID and GID, and do not
-        // hold CAP_IPC_OWNER. Select owner permission bits for these segments.
-        let owner = (self.meta.exclusive_access().mode >> 6) & 7;
-        if permissions & !owner == 0 {
-            Ok(())
-        } else {
-            Err(EACCES)
-        }
+        self.meta.exclusive_access().require(permissions)
     }
 
     fn status(&self) -> [u8; 112] {
-        // RV64 asm-generic ipc64_perm + shmid64_ds. Reserved fields are zero.
-        let meta = self.meta.exclusive_access();
-        let mut buf = [0; 112];
-        buf[0..4].copy_from_slice(&meta.key.to_le_bytes());
-        let uid = (super::SUITE_UID as u32).to_le_bytes();
-        let gid = (super::SUITE_GID as u32).to_le_bytes();
-        buf[4..8].copy_from_slice(&meta.uid.to_le_bytes());
-        buf[8..12].copy_from_slice(&meta.gid.to_le_bytes());
-        buf[12..16].copy_from_slice(&uid);
-        buf[16..20].copy_from_slice(&gid);
-        buf[20..24].copy_from_slice(&meta.mode.to_le_bytes());
-        buf[48..56].copy_from_slice(&self.size.to_le_bytes());
-        buf[56..64].copy_from_slice(&meta.atime.to_le_bytes());
-        buf[64..72].copy_from_slice(&meta.dtime.to_le_bytes());
-        buf[72..80].copy_from_slice(&meta.ctime.to_le_bytes());
-        buf[80..84].copy_from_slice(&self.creator.to_le_bytes());
-        buf[84..88].copy_from_slice(&meta.last_pid.to_le_bytes());
-        buf[88..96].copy_from_slice(&meta.nattch.to_le_bytes());
-        buf
+        self.meta
+            .exclusive_access()
+            .status(self.size, self.creator, CREDENTIALS)
     }
 }
 
@@ -172,19 +140,7 @@ impl Namespace {
         }
         let id = self.next_id;
         // SAFETY: segment metadata is accessed only by the single disk-suite hart.
-        let meta = unsafe {
-            UPSafeCell::new(Metadata {
-                key,
-                uid: super::SUITE_UID as u32,
-                gid: super::SUITE_GID as u32,
-                mode: (flags & 0o777) as u32,
-                nattch: 0,
-                atime: 0,
-                dtime: 0,
-                ctime: seconds(),
-                last_pid: 0,
-            })
-        };
+        let meta = unsafe { UPSafeCell::new(Metadata::new(key, flags, CREDENTIALS, seconds())) };
         let creator = current_pid().expect("shmget from current task");
         self.entries.push(Entry::Live(Arc::new(Segment {
             id,
@@ -306,18 +262,7 @@ pub(crate) fn control(id: i32, cmd: usize, addr: usize) -> isize {
                     &mut buf,
                 )
                 .ok_or(-14isize)?;
-                let field =
-                    |offset| u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
-                let (uid, gid) = (field(4), field(8));
-                if uid == u32::MAX || gid == u32::MAX {
-                    return Err(EINVAL);
-                }
-                let mut meta = segment.meta.exclusive_access();
-                meta.uid = uid;
-                meta.gid = gid;
-                meta.mode = (meta.mode & !0o777) | (field(20) & 0o777);
-                meta.ctime = seconds();
-                Ok(())
+                segment.meta.exclusive_access().set(&buf, seconds())
             }
             2 => {
                 // IPC_STAT
