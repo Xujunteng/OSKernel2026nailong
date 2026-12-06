@@ -167,6 +167,70 @@ fn proc_stat(path: &core::ffi::CStr, comm: &str, ids: [isize; 4], step: usize) {
 }
 
 #[cfg(not(any(exec_parent, exec_child)))]
+fn check_flock() {
+    const LOCK_SH: usize = 1;
+    const LOCK_EX: usize = 2;
+    const LOCK_NB: usize = 4;
+    let first = file(c"/lock-file", 0o102, 184);
+    let independent = file(c"/lock-file", 2, 185);
+    expect(sys(32, [first, LOCK_SH, 0, 0, 0, 0]), 0, 186);
+    expect(sys(32, [independent, LOCK_SH, 0, 0, 0, 0]), 0, 187);
+    expect(sys(32, [first, LOCK_EX | LOCK_NB, 0, 0, 0, 0]), -11, 188);
+    expect(
+        sys(32, [independent, LOCK_EX | LOCK_NB, 0, 0, 0, 0]),
+        0,
+        189,
+    );
+    close(first, 190);
+    let duplicated = sys(23, [independent, 0, 0, 0, 0, 0]);
+    if duplicated < 0 {
+        finish(191);
+    }
+    let duplicate = duplicated as usize;
+    let mut pipe = [0i32; 2];
+    expect(sys(59, [pipe.as_mut_ptr() as usize, 0, 0, 0, 0, 0]), 0, 192);
+    let [rx, tx] = pipe.map(|fd| fd as usize);
+    let child = sys(220, [17, 0, 0, 0, 0, 0]);
+    if child < 0 {
+        finish(193);
+    }
+    if child == 0 {
+        close(independent, 194);
+        close(duplicate, 195);
+        let competing = file(c"/lock-file", 2, 196);
+        expect(
+            sys(32, [competing, LOCK_EX | LOCK_NB, 0, 0, 0, 0]),
+            -11,
+            197,
+        );
+        expect(sys(64, [tx, b"R".as_ptr() as usize, 1, 0, 0, 0]), 1, 198);
+        expect(sys(32, [competing, LOCK_EX, 0, 0, 0, 0]), 0, 199);
+        close(competing, 200);
+        finish(0);
+    }
+    read(rx, b'R', 201);
+    sys(124, [0; 6]);
+    close(independent, 202);
+    let probe = file(c"/lock-file", 0, 203);
+    expect(sys(32, [probe, LOCK_SH | LOCK_NB, 0, 0, 0, 0]), -11, 204);
+    close(duplicate, 205);
+    let mut status = -1i32;
+    expect(
+        sys(
+            260,
+            [child as usize, &mut status as *mut i32 as usize, 0, 0, 0, 0],
+        ),
+        child,
+        206,
+    );
+    expect(status as isize, 0, 207);
+    expect(sys(32, [probe, LOCK_EX | LOCK_NB, 0, 0, 0, 0]), 0, 208);
+    close(probe, 209);
+    close(rx, 210);
+    close(tx, 211);
+}
+
+#[cfg(not(any(exec_parent, exec_child)))]
 fn large_transfer() {
     let fd = file(c"large", 0o102, 100);
     let scratch = sys(222, [0, 4 * PAGE, 3, 0x22, usize::MAX, 0]);
@@ -257,6 +321,7 @@ fn locked_mapping() {
 extern "C" fn _start() -> ! {
     chdir(c"/parent", 1);
     large_transfer();
+    check_flock();
     #[cfg(target_arch = "riscv64")]
     locked_mapping();
     let fd = file(c"data", 0o102, 2);

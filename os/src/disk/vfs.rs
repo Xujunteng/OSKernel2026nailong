@@ -141,12 +141,20 @@ enum Object {
     Node(u32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdvisoryLock {
+    Unlocked,
+    Shared,
+    Exclusive,
+}
+
 #[derive(Clone, Copy)]
 struct OpenFile {
     object: Object,
     flags: usize,
     offset: u64,
     references: usize,
+    advisory_lock: AdvisoryLock,
 }
 
 // Keep each per-process descriptor entry two bytes, including the empty value.
@@ -573,7 +581,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43..=49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 199 | 276 | 286 | 287 | 291 | 452)
+        matches!(id, 17 | 23..=25 | 29 | 32 | 34..=36 | 38..=40 | 43..=49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 199 | 276 | 286 | 287 | 291 | 452)
     }
 
     #[cfg(test)]
@@ -592,7 +600,7 @@ impl FileState {
     pub(crate) fn needs_proc_snapshot(&self, syscall: usize, fd: usize) -> bool {
         match syscall {
             // Descriptor management and readiness do not inspect procfs.
-            23..=25 | 57 | 59 | 73 | 199 => false,
+            23..=25 | 32 | 57 | 59 | 73 | 199 => false,
             // Only regular and special nodes can route through procfs.
             61 | 63..=70 | 80 | 286 | 287 => self.open_file(fd).is_ok_and(
                 |(_, file)| matches!(file.object, Object::Node(inode) if procfs::is_proc(inode)),
@@ -639,6 +647,7 @@ impl FileState {
     ) -> Option<isize> {
         let [a, b, c, d, _, flags] = args;
         let result = match id {
+            32 => self.flock(a, b as u32),
             63 | 64 | 67 | 68 => self.io::<U, R>(
                 fs,
                 a,
@@ -855,8 +864,61 @@ impl FileState {
             flags: flags & !O_CLOEXEC,
             offset: 0,
             references: 1,
+            advisory_lock: AdvisoryLock::Unlocked,
         });
         self.processes[self.active].descriptors[fd] = Some(Fd::new(slot, flags & O_CLOEXEC != 0));
+    }
+
+    /// Linux flock belongs to the open description shared by dup and fork.
+    /// An incompatible lock on another description uses the existing wait loop.
+    fn flock(&mut self, fd: usize, operation: u32) -> IoResult {
+        const LOCK_NB: u32 = 4;
+        let (slot, file) = self.open_file(fd)?;
+        let requested = match operation & !LOCK_NB {
+            1 => AdvisoryLock::Shared,
+            2 => AdvisoryLock::Exclusive,
+            8 => AdvisoryLock::Unlocked,
+            _ => return Err(EINVAL.into()),
+        };
+        let Object::Node(inode) = file.object else {
+            return Err((-95).into()); // EOPNOTSUPP
+        };
+        if file.advisory_lock == requested {
+            return Ok(0);
+        }
+        if file.advisory_lock != AdvisoryLock::Unlocked {
+            // A conversion relinquishes the old lock before competing for
+            // the new mode, including when LOCK_NB subsequently fails.
+            self.files[slot]
+                .as_mut()
+                .expect("open description")
+                .advisory_lock = AdvisoryLock::Unlocked;
+            self.notify_lock_release();
+        }
+        if requested == AdvisoryLock::Unlocked {
+            return Ok(0);
+        }
+        if self.files.iter().flatten().any(|other| {
+            matches!(other.object, Object::Node(owner) if owner == inode)
+                && other.advisory_lock != AdvisoryLock::Unlocked
+                && (other.advisory_lock == AdvisoryLock::Exclusive
+                    || requested == AdvisoryLock::Exclusive)
+        }) {
+            return Err(if operation & LOCK_NB == 0 {
+                IoError::WouldBlock
+            } else {
+                IoError::Errno(-11) // EWOULDBLOCK
+            });
+        }
+        self.files[slot]
+            .as_mut()
+            .expect("open description")
+            .advisory_lock = requested;
+        Ok(0)
+    }
+
+    fn notify_lock_release(&mut self) {
+        self.pipes.generation = self.pipes.generation.wrapping_add(1);
     }
 
     fn close(&mut self, fd: usize) -> Result<()> {
@@ -868,7 +930,11 @@ impl FileState {
         file.references -= 1;
         if file.references == 0 {
             let object = file.object;
+            let locked = file.advisory_lock != AdvisoryLock::Unlocked;
             self.files[slot] = None;
+            if locked {
+                self.notify_lock_release();
+            }
             match object {
                 Object::Node(inode) => self.collect(inode),
                 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]

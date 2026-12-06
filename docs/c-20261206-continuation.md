@@ -50,3 +50,17 @@ mmap 保留文件来源、起始偏移和访问权限。首次硬件访问、内
 公共 VMA 解析接受文件的 `MAP_SHARED_VALIDATE`，并将共享类型传给双架构页映射层。未知或未支持的标志返回 `EOPNOTSUPP`。匿名映射使用该类型仍返回 `EINVAL`。宿主 VMA 9 项通过，双架构用户证据包含通过该类型建立的只读 EXT4 别名。 [Linux mmap](https://man7.org/linux/man-pages/man2/mmap.2.html)
 
 原盘 musl `mmap20` 在 RV、LA 各从 0 TPASS、1 TFAIL、退出 1 变为 1 TPASS、0 TFAIL、退出 0。四次执行的 TBROK 和 TCONF 均为 0。两架构 `mmap01/02` 各保留一条 TPASS，退出 0。固定公开判分器对三题每架构 1 → 2，合计增加 2 分。证据在 `mmapabi-{rv,la}/`、`mmapabi-guest/` 和 `mmapabi-score-d1bb3a3c.json`。
+
+## 文件描述上的 flock
+
+共享和独占锁由打开文件描述持有。dup 和 fork 共享同一个锁。不同描述按 inode 检查冲突，支持 `LOCK_NB`、显式解锁、锁模式转换和最后一个描述关闭时唤醒等待者。宿主 Linux 对照确认非阻塞升级失败会先释放原共享锁。双架构进程 VFS 探针验证失败升级、同 inode 不同描述冲突、dup 后中间关闭和最后关闭唤醒。 [Linux flock](https://man7.org/linux/man-pages/man2/flock.2.html)
+
+| 原盘 musl ELF | RV 和 LA 基线 TPASS / TFAIL / TBROK / TCONF，退出码 | RV 和 LA 候选 TPASS / TFAIL / TBROK / TCONF，退出码 |
+| --- | --- | --- |
+| flock01 | 0 / 3 / 0 / 0，1 | 3 / 0 / 0 / 0，0 |
+| flock02 | 0 / 3 / 0 / 0，1 | 3 / 0 / 0 / 0，0 |
+| flock03 | 0 / 2 / 1 / 0，3 | 3 / 0 / 0 / 0，0 |
+| flock04 | 0 / 2 / 0 / 0，1 | 6 / 0 / 0 / 0，0 |
+| flock06 | 1 / 3 / 0 / 0，1 | 4 / 0 / 0 / 0，0 |
+
+所有候选原版 ELF 和 QEMU 均退出 0。两架构公开判分各 1 → 19，合计增加 36 分。证据在 `flock-base-{rv,la}/`、`flock-{rv,la}/`、`flock-guest/` 和 `flock-score-d1bb3a3c.json`。
