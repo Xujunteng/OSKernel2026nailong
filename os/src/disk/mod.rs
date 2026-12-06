@@ -17,13 +17,13 @@ mod virtio_blk;
 pub(crate) use rv_vfs::{
     MappedNode, commit_exec, discard_file_waiters, exec_identity, exit_files, file_syscall,
     fork_files, load_user_bytes, read_exec, read_exec_cached, read_mapped_ext4, read_syslog,
-    start_case, sysinfo,
+    start_case, sysinfo, write_core,
 };
 
 #[cfg(feature = "disk-suite")]
 pub(crate) use vfs::memory::MemoryPages;
 #[cfg(feature = "disk-suite")]
-pub(crate) use vfs::{FileIdentity, FilePage, FileState, MAX_FDS, PROC_PID_MAX};
+pub(crate) use vfs::{FileIdentity, FilePage, FileState, MAX_FDS, PROC_PID_MAX, ProcStat};
 
 use crate::sync::UPSafeCell;
 use lazy_static::lazy_static;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Observe job-control transitions from a parent outside the child's process group.
+#[cfg(target_arch = "loongarch64")]
 #[path = "b_la_orphaned_group.rs"]
 mod orphaned;
 
@@ -38,6 +39,7 @@ fn mask(number: i32, how: isize) {
     check(sys4(135, how, (&raw const mask) as isize, 0, 8) == 0, 133);
 }
 
+#[cfg(target_arch = "loongarch64")]
 fn catch_signals() {
     let addr = handler as *const () as usize;
     for number in 20..=22 {
@@ -89,6 +91,7 @@ fn check_sigchld(child: isize, code: i32, status: i32, suppressed: bool) {
     }
 }
 
+#[cfg(target_arch = "loongarch64")]
 fn orphaned_group() {
     let child = fork();
     if child == 0 {
@@ -125,14 +128,14 @@ extern "C" fn worker(fds: isize) -> ! {
     finish(0)
 }
 
-fn worker_is_still_stopped(fd: i32) {
-    let mut pollfd = fd as u64 | (1u64 << 32); // POLLIN
+fn process_is_still_stopped(worker: i32, leader: i32) {
+    let mut pollfds = [worker, leader].map(|fd| fd as u64 | (1u64 << 32)); // POLLIN
     let timeout = [0u64, 10_000_000];
     check(
         sys4(
             73,
-            (&raw mut pollfd) as isize,
-            1,
+            pollfds.as_mut_ptr() as isize,
+            pollfds.len() as isize,
             timeout.as_ptr() as isize,
             0,
         ) == 0,
@@ -144,6 +147,7 @@ fn stop_continue(number: i32) {
     let input = pipe();
     let output = pipe();
     let gate = pipe();
+    let leader_progress = pipe();
     let suppress = number == 22;
     mask(SIGCHLD, 0);
     check(
@@ -169,6 +173,7 @@ fn stop_continue(number: i32) {
         start_thread(worker, (output[1] << 16) | input[0]);
         receive(output[0]);
         signal(pid(), number);
+        send(leader_progress[1]);
         receive(gate[0]);
         if number == 21 {
             check(LAST_SIGNAL.load(Ordering::Relaxed) == SIGCONT, 141);
@@ -176,7 +181,9 @@ fn stop_continue(number: i32) {
         finish(37)
     }
 
-    child_event(child, WSTOPPED | WNOWAIT, 5, number); // CLD_STOPPED
+    for _ in 0..2 {
+        child_event(child, WSTOPPED | WNOWAIT, 5, number); // CLD_STOPPED
+    }
     check_sigchld(child, 5, number, suppress);
     check(wait(child, WNOHANG).0 == 0, 142);
     if number == 22 {
@@ -186,7 +193,7 @@ fn stop_continue(number: i32) {
     }
     check(wait(child, WSTOPPED | WNOHANG).0 == 0, 144);
     send(input[1]);
-    worker_is_still_stopped(output[0]);
+    process_is_still_stopped(output[0], leader_progress[0]);
 
     signal(child, SIGCONT);
     child_event(child, WCONTINUED | WNOWAIT, 6, SIGCONT); // CLD_CONTINUED
@@ -198,21 +205,26 @@ fn stop_continue(number: i32) {
     }
     check(wait(child, WCONTINUED | WNOHANG).0 == 0, 146);
     receive(output[0]);
+    receive(leader_progress[0]);
     check(install(SIGCHLD, 0, 0) == 0, 156);
     mask(SIGCHLD, 1);
     send(gate[1]);
     check(wait(child, 0) == (child, 37 << 8), 147);
-    for ends in [input, output, gate] {
+    for ends in [input, output, gate, leader_progress] {
         ends.into_iter().for_each(close);
     }
 }
 
 pub(super) fn verify() {
-    catch_signals();
-    orphaned_group();
-    orphaned::verify();
-    for number in SIGSTOP..=22 {
-        stop_continue(number);
+    stop_continue(SIGSTOP);
+    #[cfg(target_arch = "loongarch64")]
+    {
+        catch_signals();
+        orphaned_group();
+        orphaned::verify();
+        for number in 20..=22 {
+            stop_continue(number);
+        }
     }
     let child = fork();
     if child == 0 {
@@ -223,6 +235,9 @@ pub(super) fn verify() {
     signal(child, 9);
     check(wait(child, 0) == (child, 9), 149);
 
+    #[cfg(target_arch = "riscv64")]
+    let message = b"RV job control: leader and worker stopped, WNOWAIT twice, consumed stop and continue, resumed and killed verified\n";
+    #[cfg(target_arch = "loongarch64")]
     let message = b"LA job-control handlers, group stop, blocked and ignored continue, wait4 and waitid verified\n";
     check(
         sys(64, 1, message.as_ptr() as isize, message.len() as isize) == message.len() as isize,

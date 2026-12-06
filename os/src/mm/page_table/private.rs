@@ -31,8 +31,12 @@ impl PageTableEntry {
         }
     }
 
+    pub(in crate::mm) fn private_write_allowed(&self) -> bool {
+        self.bits & PRIVATE_WRITABLE == PRIVATE_WRITABLE
+    }
+
     pub(super) fn resolve_private_store(&mut self) -> bool {
-        if self.bits & PRIVATE_WRITABLE != PRIVATE_WRITABLE
+        if !self.private_write_allowed()
             || !self
                 .flags()
                 .contains(PTEFlags::V | PTEFlags::U | PTEFlags::R)

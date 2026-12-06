@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Observe private and shared pending queues from two threads with blocked signals.
-use super::{Stdout, close, finish, pid, pipe, receive, send, start_thread, sys, sys4};
+use super::{Stdout, close, finish, fork, pid, pipe, receive, send, start_thread, sys, sys4, wait};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -99,6 +99,166 @@ extern "C" fn worker(fds: isize) -> ! {
     finish(0)
 }
 
+// The limit belongs to the receiving process, while pending records are
+// charged across all processes with the same real UID.
+fn check_quota() {
+    const SIGPENDING: isize = 11;
+    let mut original = [0usize; 2];
+    require(
+        sys(163, SIGPENDING, original.as_mut_ptr() as isize, 0) == 0,
+        227,
+    );
+    let set_soft = |soft| {
+        let limits = [soft, original[1]];
+        require(sys(164, SIGPENDING, limits.as_ptr() as isize, 0) == 0, 228);
+    };
+    let me = pid();
+    mask(0);
+    set_soft(1);
+    let gate = pipe();
+    let child = fork();
+    if child == 0 {
+        close(gate[1]);
+        receive(gate[0]);
+        finish(0);
+    }
+    close(gate[0]);
+    set_soft(0);
+    require(sys(131, child, child, RT) == 0, 229);
+    set_soft(1);
+    require(sys(131, me, me, RT) == -11, 230);
+    send(gate[1]);
+    close(gate[1]);
+    require(wait(child, 0) == (child, 0), 231);
+
+    // Exit freed the child's record. Dequeuing frees another record for tkill.
+    require(sys(131, me, me, RT) == 0 && sys(130, me, RT, 0) == -11, 232);
+    consume(RT, -6);
+    require(sys(130, me, RT, 0) == 0, 233);
+    consume(RT, -6);
+
+    set_soft(0);
+    require(sys(131, me, me, 0) == 0 && sys(131, me, me, RT) == -11, 234);
+    require(sys(131, me, me, USR1) == 0, 235);
+    for _ in 0..2 {
+        require(sys(129, me, RT, 0) == 0, 236);
+    }
+    require(pending() == bit(USR1) | bit(RT), 237);
+    // kill retains a pending RT notification even when no queue entry fits.
+    let timeout = [0u64; 2];
+    for sig in [USR1, RT] {
+        let set = bit(sig);
+        require(
+            sys4(
+                137,
+                (&raw const set) as isize,
+                0,
+                timeout.as_ptr() as isize,
+                8,
+            ) == sig,
+            238,
+        );
+    }
+    require(pending() == 0, 239);
+    set_soft(original[0]);
+    mask(1);
+    require(
+        writeln!(
+            Stdout,
+            "LA sigpending UID quota, target limit, exit, dequeue and kill fallback verified"
+        )
+        .is_ok(),
+        240,
+    );
+}
+
+// Check the suspended mask inside the handler and the original mask after
+// sigreturn, for both an already-pending signal and an expiring real timer.
+fn check_suspend() {
+    const ALRM: isize = 14;
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    static IN_HANDLER: AtomicU64 = AtomicU64::new(0);
+    fn blocked() -> u64 {
+        let mut set = 0;
+        require(sys4(135, 0, 0, (&raw mut set) as isize, 8) == 0, 240);
+        set
+    }
+    extern "C" fn alarm_handler(_: i32) {
+        IN_HANDLER.store(blocked(), Relaxed);
+        COUNT.fetch_add(1, Relaxed);
+    }
+
+    let base = bit(ALRM) | bit(USR1);
+    let temporary = bit(USR2);
+    let extra = bit(RT);
+    let action = [
+        alarm_handler as *const () as usize,
+        0x10000000,
+        extra as usize,
+    ]; // SA_RESTART
+    require(sys4(134, ALRM, action.as_ptr() as isize, 0, 8) == 0, 241);
+    let original = blocked();
+    require(sys4(135, 2, (&raw const base) as isize, 0, 8) == 0, 242);
+    require(
+        sys(133, (&raw const temporary) as isize, 7, 0) == -22
+            && sys(133, 0, 8, 0) == -14
+            && blocked() == base,
+        243,
+    );
+
+    // Verify readback and cancel while the first deadline is still far away.
+    let long = [0i64, 0, 60, 0];
+    let disarm = [0i64; 4];
+    let mut readback = [0i64; 4];
+    require(
+        sys(103, 0, long.as_ptr() as isize, 0) == 0
+            && sys(102, 0, readback.as_mut_ptr() as isize, 0) == 0
+            && readback[2] > 0
+            && readback[2] <= 60,
+        244,
+    );
+    require(
+        sys(
+            103,
+            0,
+            disarm.as_ptr() as isize,
+            readback.as_mut_ptr() as isize,
+        ) == 0
+            && readback[2] > 0
+            && sys(102, 0, readback.as_mut_ptr() as isize, 0) == 0
+            && readback == disarm,
+        245,
+    );
+
+    for round in 1..=2 {
+        if round == 1 {
+            require(
+                sys(129, pid(), ALRM, 0) == 0 && pending() & bit(ALRM) != 0,
+                246,
+            );
+        } else {
+            let short = [0i64, 0, 0, 30_000];
+            require(sys(103, 0, short.as_ptr() as isize, 0) == 0, 247);
+        }
+        require(
+            sys(133, (&raw const temporary) as isize, 8, 0) == -4
+                && COUNT.load(Relaxed) == round
+                && IN_HANDLER.load(Relaxed) == temporary | bit(ALRM) | extra
+                && blocked() == base,
+            248,
+        );
+    }
+    require(sys4(135, 2, (&raw const original) as isize, 0, 8) == 0, 249);
+    require(
+        writeln!(
+            Stdout,
+            "LA sigsuspend pending and timer EINTR, handler mask and restored mask verified"
+        )
+        .is_ok(),
+        250,
+    );
+}
+
 pub(super) fn verify() {
     require(pending() == 0, 210);
     let action = [handler as *const () as usize, 0, 0];
@@ -153,6 +313,8 @@ pub(super) fn verify() {
     for fd in [gate[0], gate[1], ready[0], ready[1]] {
         close(fd);
     }
+    check_quota();
+    check_suspend();
     let reset = [0usize; 3];
     require(sys4(134, USR1, reset.as_ptr() as isize, 0, 8) == 0, 219);
     require(

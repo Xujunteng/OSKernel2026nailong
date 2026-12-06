@@ -8,6 +8,9 @@ use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
 
 const NOFILE: usize = 7;
+const SIGPENDING: usize = 11;
+const USR1: usize = 10;
+const RT: usize = 64;
 const STACK: usize = 3;
 const CORE: usize = 4;
 const CORE_PARENT: [usize; 2] = [4096, 8192];
@@ -353,7 +356,29 @@ fn receive(fd: usize, step: usize) {
     );
 }
 
+fn poll_signal(signal: usize) -> isize {
+    let mask = 1u64 << (signal - 1);
+    let timeout = [0i64; 2];
+    sys(
+        137,
+        [
+            (&raw const mask) as usize,
+            0,
+            timeout.as_ptr() as usize,
+            8,
+            0,
+            0,
+        ],
+    )
+}
+
 fn fork_checks() {
+    let mask = (1u64 << (USR1 - 1)) | (1u64 << (RT - 1));
+    check(
+        sys(135, [0, (&raw const mask) as usize, 0, 8, 0, 0]) == 0,
+        160,
+    );
+    set(SIGPENDING, [2, 2], 161);
     let ready = pipe(50);
     let resume = pipe(51);
     let child = sys(220, [17, 0, 0, 0, 0, 0]);
@@ -361,6 +386,8 @@ fn fork_checks() {
     if child == 0 {
         check(get(NOFILE, 53) == [42, 128], 54);
         set(NOFILE, [11, 64], 55);
+        check(get(SIGPENDING, 162) == [2, 2], 163);
+        set(SIGPENDING, [1, 2], 164);
         check(get(CORE, 140) == CORE_PARENT, 141);
         set(CORE, [0, 4096], 142);
         check(get(CORE, 143) == [0, 4096], 144);
@@ -375,6 +402,15 @@ fn fork_checks() {
         finish(0);
     }
     receive(ready[0], 61);
+    // The sender and child share a real UID but independently own their limits.
+    let me = sys(172, [0; 6]) as usize;
+    let target = child as usize;
+    check(get(SIGPENDING, 165) == [2, 2], 166);
+    set(SIGPENDING, [0, 2], 167);
+    check(sys(131, [target, target, RT, 0, 0, 0]) == 0, 168);
+    check(sys(131, [target, target, RT, 0, 0, 0]) == -11, 169);
+    set(SIGPENDING, [1, 2], 170);
+    check(sys(131, [me, me, RT, 0, 0, 0]) == -11, 171);
     check(get(NOFILE, 62) == [42, 128], 63);
     check(get(CORE, 145) == CORE_PARENT, 146);
     check(query(child as usize, 64) == [11, 64], 65);
@@ -406,6 +442,21 @@ fn fork_checks() {
             && status == 0,
         70,
     );
+    // Child exit frees its charge, and consuming a signal frees the next one.
+    check(sys(131, [me, me, RT, 0, 0, 0]) == 0, 172);
+    check(sys(130, [me, RT, 0, 0, 0, 0]) == -11, 173);
+    check(poll_signal(RT) == RT as isize, 174);
+    check(sys(130, [me, RT, 0, 0, 0, 0]) == 0, 175);
+    check(poll_signal(RT) == RT as isize, 176);
+    // A queued standard signal also uses one record, even if sent twice.
+    for _ in 0..2 {
+        check(sys(131, [me, me, USR1, 0, 0, 0]) == 0, 192);
+    }
+    check(sys(130, [me, RT, 0, 0, 0, 0]) == -11, 193);
+    check(
+        poll_signal(USR1) == USR1 as isize && poll_signal(USR1) == -11,
+        194,
+    );
     check(get(NOFILE, 71) == [43, 128], 72);
     check(sys(261, [child as usize, NOFILE, 0, 0, 0, 0]) == -3, 73);
     for fd in [ready[0], ready[1], resume[0], resume[1]] {
@@ -420,11 +471,14 @@ extern "C" fn rlimit_thread() -> ! {
     set(NOFILE, [40, 120], 82);
     check(get(CORE, 147) == CORE_PARENT, 148);
     set(CORE, CORE_WORKER, 149);
+    check(get(SIGPENDING, 177) == [1, 2], 178);
+    set(SIGPENDING, [0, 2], 179);
     PHASE.store(1, SeqCst);
     while PHASE.load(SeqCst) == 1 {
         sys(124, [0; 6]);
     }
     check(get(NOFILE, 83) == [42, 120], 84);
+    check(get(SIGPENDING, 180) == [2, 2], 181);
     PHASE.store(3, SeqCst);
     finish(0)
 }
@@ -464,6 +518,22 @@ fn thread_checks() {
     );
     check(old == [40, 120] && get(NOFILE, 91) == change, 92);
     set(NOFILE, [42, 120], 93);
+    let me = sys(172, [0; 6]) as usize;
+    check(get(SIGPENDING, 182) == [0, 2], 183);
+    check(sys(131, [me, tid as usize, 0, 0, 0, 0]) == 0, 184);
+    check(sys(131, [me, tid as usize, RT, 0, 0, 0]) == -11, 185);
+    // Standard signals coalesce. kill may always leave one RT notification.
+    for _ in 0..2 {
+        check(sys(131, [me, me, USR1, 0, 0, 0]) == 0, 186);
+        check(sys(129, [me, RT, 0, 0, 0, 0]) == 0, 187);
+    }
+    for sig in [USR1, RT] {
+        check(
+            poll_signal(sig) == sig as isize && poll_signal(sig) == -11,
+            188,
+        );
+    }
+    set(SIGPENDING, [2, 2], 189);
     PHASE.store(2, SeqCst);
     while TID.load(SeqCst) != 0 {
         sys(124, [0; 6]);
@@ -528,6 +598,8 @@ extern "C" fn _start() -> ! {
     check(get(STACK, 114) == EXEC_STACK, 115);
     stack_bounds(EXEC_STACK[0]);
     check(get(CORE, 152) == CORE_WORKER, 153);
+    check(get(SIGPENDING, 190) == [2, 2], 191);
+    line(b"B_RLIMIT_SIGPENDING_PASS\n");
     line(b"B_RLIMIT_CORE_PASS\n");
     line(b"B_RLIMIT_EXEC_PASS\n");
     finish(0)

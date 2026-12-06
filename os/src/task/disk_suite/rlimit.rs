@@ -13,7 +13,8 @@ pub(crate) struct ProcessLimits(Arc<UPSafeCell<Limits>>);
 
 impl Default for ProcessLimits {
     fn default() -> Self {
-        Self::new(Limits::new(RV_DISK_STACK_SIZE, crate::disk::MAX_FDS))
+        // Preserve the existing RV queue capacity as the initial allowance.
+        Self::new(Limits::new(RV_DISK_STACK_SIZE, crate::disk::MAX_FDS, 256))
     }
 }
 
@@ -21,6 +22,14 @@ impl ProcessLimits {
     fn new(value: Limits) -> Self {
         // SAFETY: one hart, no scheduling or user-memory copies during a borrow.
         Self(Arc::new(unsafe { UPSafeCell::new(value) }))
+    }
+
+    pub(super) fn core_soft(&self) -> usize {
+        self.0.exclusive_access().core.soft
+    }
+
+    pub(super) fn sigpending_soft(&self) -> usize {
+        self.0.exclusive_access().sigpending.soft
     }
 
     pub(crate) fn child(&self, thread: bool) -> Self {

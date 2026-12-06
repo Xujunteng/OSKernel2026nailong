@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Fork-style Linux processes for the isolated RV suite.
-use super::{RUN, TaskControlBlock, add_task, current_task, disk, schedule, take_current_task};
+use super::{RUN, TaskControlBlock, add_task, current_task, disk};
 use crate::mm::{UserAccess, copy_to_user, translated_byte_buffer};
-use crate::task::{TaskContext, TaskStatus};
+use crate::task::TaskStatus;
 use alloc::sync::Arc;
 
 use super::child_signal::SIGCHLD;
@@ -136,144 +136,43 @@ pub(super) fn finish_child(run: &super::Run, task: &Arc<TaskControlBlock>, code:
     super::itimer::cancel(task.tgid());
     inner.task_status = TaskStatus::Zombie;
     inner.exit_code = code;
-    // wait4 needs the exit status only. Release this child's file-page pins
+    inner.job_event = None;
+    // The wait calls only need exit status and usage. Release the child's file-page pins
     // and address space now, even if its parent waits much later.
     inner.memory_set.recycle_data_pages();
     for orphan in inner.children.drain(..) {
         orphan.inner_exclusive_access().parent = None;
     }
-    let parent = inner.parent.as_ref().and_then(|p| p.upgrade());
-    let usage = inner.cpu_times_with_retired_workers();
     drop(inner);
-    if let Some(parent) = parent {
-        let parent_pid = parent.tgid();
-        let mut waiting = parent.inner_exclusive_access();
-        if super::signals::auto_reap(&waiting) {
-            waiting.children.retain(|p| !Arc::ptr_eq(p, task));
-            task.inner_exclusive_access().parent = None;
-        }
-        let signal_waiter = super::signals::queue_child(&mut waiting, task.getpid(), code, usage);
-        drop(waiting);
-        if signal_waiter {
-            crate::task::manager::interrupt_for_signal(parent);
-        }
-        for waiter in run.tasks().filter(|p| p.tgid() == parent_pid) {
-            let mut inner = waiter.inner_exclusive_access();
-            if inner.task_status == TaskStatus::WaitingForChild {
-                inner.task_status = TaskStatus::Ready;
-                drop(inner);
-                add_task(Arc::clone(waiter));
-            }
-        }
-    }
+    notify_parent(run, task, super::wait::exit_status(code));
 }
 
-pub(crate) fn wait4(args: [usize; 6]) -> isize {
-    let [selector, status, options, usage, _, _] = args;
-    let selector = selector as i32;
-    let options = options as u32;
-    if options & (3 << 30) == 1 << 31 {
-        return -10;
+/// Wake child waiters after publishing the status, independently of whether
+/// SIGCHLD is enabled. A job-control event never reaps a living process.
+pub(super) fn notify_parent(run: &super::Run, task: &Arc<TaskControlBlock>, status: i32) {
+    let child = task.inner_exclusive_access();
+    let parent = child.parent.as_ref().and_then(|p| p.upgrade());
+    let exited = child.is_zombie();
+    drop(child);
+    let Some(parent) = parent else { return };
+    let parent_pid = parent.tgid();
+    let mut waiting = parent.inner_exclusive_access();
+    if exited && super::signals::auto_reap(&waiting) {
+        waiting.children.retain(|p| !Arc::ptr_eq(p, task));
+        task.inner_exclusive_access().parent = None;
     }
-    // Linux resolves pid=0 at syscall entry. Pin the selected group in the TCB,
-    // not on a parked kernel stack, which may be abandoned at the suite deadline.
-    let group = if selector == 0 || selector < -1 {
-        let parent = super::current_leader();
-        let wanted = if selector == 0 {
-            parent.membership.pgid()
-        } else {
-            selector.unsigned_abs() as usize
-        };
-        let inner = parent.inner_exclusive_access();
-        let Some(child) = inner
-            .children
-            .iter()
-            .find(|child| child.membership.pgid() == wanted)
-        else {
-            return -10;
-        };
-        let handle = child.membership.group_handle();
-        drop(inner);
-        current_task().unwrap().inner_exclusive_access().wait_group = Some(handle);
-        Some(wanted)
-    } else {
-        None
-    };
-    let result = wait_selected(selector, group, status, options, usage);
-    if group.is_some() {
-        current_task().unwrap().inner_exclusive_access().wait_group = None;
+    let notify = exited || super::signals::notify_job_signal(&waiting);
+    drop(waiting);
+    if notify {
+        let usage = super::usage::process_usage(run, task).0;
+        super::signals::queue_child(run, parent_pid, task.getpid(), status, usage);
     }
-    result
-}
-
-fn wait_selected(
-    selector: i32,
-    group: Option<usize>,
-    status: usize,
-    options: u32,
-    usage: usize,
-) -> isize {
-    loop {
-        {
-            let parent = super::current_leader();
-            let mut inner = parent.inner_exclusive_access();
-            let matches = |p: &Arc<TaskControlBlock>| match group {
-                Some(pgid) => p.membership.pgid() == pgid,
-                None => selector == -1 || p.getpid() == selector as usize,
-            };
-            if !inner.children.iter().any(matches) {
-                return -10;
-            }
-            if let Some(index) = inner
-                .children
-                .iter()
-                .position(|p| matches(p) && p.inner_exclusive_access().is_zombie())
-            {
-                if usage != 0 {
-                    // wait4 rusage has a separate ABI from times(2).
-                    return -95;
-                }
-                let child = &inner.children[index];
-                let code = child.inner_exclusive_access().exit_code;
-                let encoded = if code < 0 { -code } else { (code & 0xff) << 8 };
-                if status != 0
-                    && copy_to_user(
-                        inner.get_user_token(),
-                        status as *mut u8,
-                        &encoded.to_ne_bytes(),
-                    )
-                    .is_none()
-                {
-                    return -14;
-                }
-                let pid = child.getpid();
-                RUN.exclusive_access()
-                    .descendants
-                    .retain(|p| !Arc::ptr_eq(p, child));
-                let child = inner.children.remove(index);
-                inner.cpu_times.reap(
-                    child
-                        .inner_exclusive_access()
-                        .cpu_times_with_retired_workers(),
-                );
-                return pid as isize;
-            }
-            if options & 1 != 0 {
-                return 0;
-            }
+    for waiter in run.tasks().filter(|p| p.tgid() == parent_pid) {
+        let mut inner = waiter.inner_exclusive_access();
+        if inner.task_status == TaskStatus::WaitingForChild {
+            inner.task_status = TaskStatus::Ready;
+            drop(inner);
+            add_task(Arc::clone(waiter));
         }
-        if super::signals::current_has_deliverable() {
-            return super::signals::ERESTARTSYS;
-        }
-        // Do not retain an Arc or a borrow across this switch. A timeout can
-        // cancel the whole case, including parked stacks that never resume.
-        let parent = take_current_task().expect("park current parent");
-        let mut inner = parent.inner_exclusive_access();
-        inner.task_status = TaskStatus::WaitingForChild;
-        let context: *mut TaskContext = &mut inner.task_cx;
-        drop(inner);
-        drop(parent);
-        // SAFETY: the runner owns the process and its kernel stack until reap.
-        unsafe { schedule(context) };
     }
 }

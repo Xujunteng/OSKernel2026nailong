@@ -55,8 +55,20 @@ mod entropy;
 mod ipv4;
 mod lang_items;
 #[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_altstack.rs"]
+mod linux_altstack;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_child_status.rs"]
+mod linux_child_status;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_core.rs"]
+mod linux_core;
+#[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_exec.rs"]
 mod linux_exec;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_process_abi.rs"]
+mod linux_process_abi;
 #[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_rlimit.rs"]
 mod linux_rlimit;
@@ -69,6 +81,9 @@ mod linux_time_abi;
 #[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_times.rs"]
 mod linux_times;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_wait.rs"]
+mod linux_wait;
 mod loader;
 mod logging;
 pub mod mm;

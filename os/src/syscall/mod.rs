@@ -23,8 +23,7 @@ const SYSCALL_WAITPID: usize = 260;
 
 mod fs;
 #[cfg(feature = "disk-suite")]
-#[path = "../../../common/linux_process_abi.rs"]
-mod linux_process_abi;
+use crate::linux_process_abi;
 mod process;
 
 use fs::*;
@@ -63,6 +62,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         115 => crate::task::disk_suite::clock::sleep(args[0] as i32, args[1], args[2], args[3]),
         SYSCALL_EXIT => sys_exit((args[0] & 0xff) as i32),
         94 => crate::task::disk_suite::exit_group((args[0] & 0xff) as i32),
+        95 => crate::task::disk_suite::waitid(args),
         96 => {
             let task = crate::task::current_task().unwrap();
             task.inner_exclusive_access().clear_child_tid = args[0];
@@ -77,10 +77,13 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         129 => signals::kill(args[0], args[1]),
         130 => signals::tkill(None, args[0], args[1]),
         131 => signals::tkill(Some(args[0] as i32), args[1], args[2]),
+        132 => signals::sigaltstack(args[0], args[1]),
+        133 => signals::sigsuspend(args[0], args[1]),
         134 => signals::sigaction(args),
         135 => child_signal::sigprocmask(args),
         136 => signals::sigpending(args[0], args[1]),
         137 => child_signal::sigtimedwait(args),
+        138 => signals::rt_sigqueueinfo(args),
         139 => signals::sigreturn(),
         153 => crate::task::disk_suite::usage::times(args[0]),
         154..=157 => crate::task::disk_suite::session::syscall(id, args[0] as i32, args[1] as i32),
@@ -110,7 +113,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
             },
         ),
         SYSCALL_GETPID => crate::task::current_task().unwrap().tgid() as isize,
-        175 => crate::mm::SUITE_UID as isize,       // geteuid
+        174 | 175 => crate::mm::SUITE_UID as isize, // getuid, geteuid
         176 | 177 => crate::mm::SUITE_GID as isize, // getgid, getegid
         178 => sys_getpid(),
         173 => crate::task::disk_suite::parent_pid(),
@@ -136,9 +139,6 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
                 .is_empty()
             {
                 return linux_process_abi::wait4_without_children(args[0], args[2]);
-            }
-            if let Err(error) = linux_process_abi::validate_wait4(args[0], args[2]) {
-                return error;
             }
             crate::task::disk_suite::wait4(args)
         }
