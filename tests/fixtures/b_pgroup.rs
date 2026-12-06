@@ -9,6 +9,8 @@ mod b_core_dump;
 mod b_la_job_control;
 #[cfg(target_arch = "loongarch64")]
 mod b_la_sigpending;
+#[cfg(target_arch = "riscv64")]
+mod b_rv_sigqueueinfo;
 mod b_wait4_usage;
 mod b_waitid;
 
@@ -402,6 +404,8 @@ extern "C" fn probe_main(sp: *const usize) -> ! {
         );
         #[cfg(target_arch = "loongarch64")]
         b_la_sigpending::verify();
+        #[cfg(target_arch = "riscv64")]
+        b_rv_sigqueueinfo::verify();
         b_altstack::verify();
         b_waitid::verify();
         b_core_dump::verify();

@@ -83,6 +83,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         135 => child_signal::sigprocmask(args),
         136 => signals::sigpending(args[0], args[1]),
         137 => child_signal::sigtimedwait(args),
+        138 => signals::rt_sigqueueinfo(args),
         139 => signals::sigreturn(),
         153 => crate::task::disk_suite::usage::times(args[0]),
         154..=157 => crate::task::disk_suite::session::syscall(id, args[0] as i32, args[1] as i32),
