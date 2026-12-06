@@ -179,9 +179,8 @@ impl Tasks<'_> {
             .signals
             .waited(mask, self.slots[task.group].shared_pending.mask)
         {
-            let queue = self.pending_queue(self.active, sig);
-            let sender = queue.info(sig);
-            queue.consume(sig);
+            let sender = self.pending_queue(self.active, sig).info(sig);
+            self.consume_pending(self.active, sig);
             if info != 0 {
                 let mut bytes = [0; 128];
                 sender.write(sig, &mut bytes);
@@ -345,7 +344,7 @@ impl Tasks<'_> {
         let group = self.slots[slot].group;
         // An ordinary exit has its exit code in the high byte. For a fatal
         // signal, set the core flag only after the complete file is visible.
-        let status = if matches!(status, 3 | 4 | 5 | 6 | 7 | 8 | 11 | 24 | 25 | 31)
+        let status = if crate::linux_core::dumps_core(status)
             && let Some(dump) = core_dump::encode(&self.slots[slot], &self.slots[group], status)
             && fs.descriptors.write_core(fs.disk, &dump).is_ok()
         {
@@ -358,6 +357,7 @@ impl Tasks<'_> {
         // Cleanup operates on the dying group's page tables. The caller enters
         // with this group active, also for a signal delivered to a stopped task.
         self.robust_exit(slot);
+        self.slots[slot].signals.pending = Pending::EMPTY;
         let shared = self.slots.iter().enumerate().any(|(i, t)| {
             i != slot
                 && t.group == group
@@ -374,6 +374,7 @@ impl Tasks<'_> {
                     && self.slots[worker].state.is_live()
                 {
                     self.clear_worker(worker);
+                    self.slots[worker].signals.pending = Pending::EMPTY;
                     self.slots[worker].state = State::Free;
                 }
             }

@@ -51,6 +51,23 @@ impl Tasks<'_> {
         }
     }
 
+    // All suite tasks have real UID 0. Count that user's queued records, but
+    // compare with the receiving thread group's limit. An exited leader can
+    // still own the shared queue on behalf of its surviving workers.
+    fn sigqueue_room(&self, group: usize, number: u32, info: SignalInfo) -> bool {
+        if info.bypasses_queue_limit(number) {
+            return true;
+        }
+        let limit = self.slots[group].limits.sigpending.soft;
+        let used: usize = self
+            .slots
+            .iter()
+            .filter(|t| t.state.is_live())
+            .map(|t| t.signals.pending.records() + t.shared_pending.records())
+            .sum();
+        used < limit
+    }
+
     pub(super) fn send_signal(
         &mut self,
         slot: usize,
@@ -59,7 +76,8 @@ impl Tasks<'_> {
     ) -> Result<(), isize> {
         let group = self.slots[slot].group;
         self.prepare_job_signal(group, number as u32);
-        self.slots[slot].signals.send(number, info)?;
+        let room = self.sigqueue_room(group, number as u32, info);
+        self.slots[slot].signals.send(number, info, room)?;
         // The recipient is already known for tkill/tgkill. A later disposition
         // change can discard its pending handler after interrupting a blocked wait.
         let task = &self.slots[slot];
@@ -91,7 +109,8 @@ impl Tasks<'_> {
                 t.group == group && t.state.is_live() && !matches!(t.state, State::Exited(_))
             });
         if target.is_some_and(|t| t.signals.accepts(signal)) {
-            self.slots[group].shared_pending.queue(signal, info)?;
+            let room = self.sigqueue_room(group, signal, info);
+            self.slots[group].shared_pending.queue(signal, info, room)?;
         }
         Ok(())
     }

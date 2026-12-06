@@ -11,6 +11,10 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::RefMut;
 
+// RV64 uses the asm-generic MINSIGSTKSZ.
+#[cfg(feature = "disk-suite")]
+pub(crate) type SignalStack = crate::linux_altstack::AltStack<2048>;
+
 pub struct TaskControlBlock {
     // immutable
     pub pid: Arc<PidHandle>,
@@ -35,14 +39,17 @@ pub struct TaskControlBlockInner {
     pub parent: Option<Weak<TaskControlBlock>>,
     pub children: Vec<Arc<TaskControlBlock>>,
     pub exit_code: i32,
+    /// Last waitable stop/continue transition. Only used on the group leader.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) job_event: Option<i32>,
     #[cfg(feature = "disk-suite")]
     pub(crate) scheduling: super::disk_suite::sched::Scheduling,
     #[cfg(feature = "disk-suite")]
     pub cpu_times: crate::linux_times::CpuTimes,
     #[cfg(feature = "disk-suite")]
-    pub(crate) proc_comm: [u8; 15],
+    pub(crate) started_at: u64,
     #[cfg(feature = "disk-suite")]
-    pub(crate) proc_started_at: u64,
+    pub(crate) comm: [u8; 15],
     /// User/system ticks from already-exited workers, owned by the group leader.
     #[cfg(feature = "disk-suite")]
     pub(crate) retired_worker_ticks: (u64, u64),
@@ -60,6 +67,8 @@ pub struct TaskControlBlockInner {
     pub(crate) wait_group: Option<Arc<PidHandle>>,
     #[cfg(feature = "disk-suite")]
     pub(crate) signals: super::disk_suite::signals::ThreadSignals,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) altstack: SignalStack,
 }
 
 impl TaskControlBlockInner {
@@ -132,19 +141,7 @@ impl TaskControlBlock {
             args.len() + 1,
             argv0
         );
-        let task = Self::from_address_space(memory_set, user_sp, entry_point);
-        #[cfg(feature = "disk-suite")]
-        task.set_proc_comm(argv0);
-        Ok(task)
-    }
-
-    #[cfg(feature = "disk-suite")]
-    pub(crate) fn set_proc_comm(&self, path: &str) {
-        let mut inner = self.inner_exclusive_access();
-        let name = path.rsplit('/').next().unwrap_or(path).as_bytes();
-        let len = name.len().min(inner.proc_comm.len());
-        inner.proc_comm.fill(0);
-        inner.proc_comm[..len].copy_from_slice(&name[..len]);
+        Ok(Self::from_address_space(memory_set, user_sp, entry_point))
     }
 
     fn from_address_space(memory_set: MemorySet, user_sp: usize, entry_point: usize) -> Self {
@@ -175,17 +172,19 @@ impl TaskControlBlock {
                     children: Vec::new(),
                     exit_code: 0,
                     #[cfg(feature = "disk-suite")]
+                    job_event: None,
+                    #[cfg(feature = "disk-suite")]
                     scheduling: Default::default(),
                     #[cfg(feature = "disk-suite")]
+                    comm: [0; 15],
+                    #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
-                    #[cfg(feature = "disk-suite")]
-                    proc_comm: [0; 15],
-                    #[cfg(feature = "disk-suite")]
-                    proc_started_at: crate::timer::get_time() as u64,
                     #[cfg(feature = "disk-suite")]
                     retired_worker_ticks: (0, 0),
                     #[cfg(feature = "disk-suite")]
                     cpu_interval_start: 0,
+                    #[cfg(feature = "disk-suite")]
+                    started_at: crate::timer::get_time() as u64,
                     #[cfg(feature = "disk-suite")]
                     clear_child_tid: 0,
                     #[cfg(feature = "disk-suite")]
@@ -196,6 +195,8 @@ impl TaskControlBlock {
                     wait_group: None,
                     #[cfg(feature = "disk-suite")]
                     signals: Default::default(),
+                    #[cfg(feature = "disk-suite")]
+                    altstack: SignalStack::DISABLED,
                 })
             },
         };
@@ -228,6 +229,7 @@ impl TaskControlBlock {
         {
             inner.clear_child_tid = 0;
             inner.signals.exec();
+            inner.altstack = SignalStack::DISABLED;
         }
         // substitute memory_set
         inner.memory_set = memory_set;
@@ -305,17 +307,19 @@ impl TaskControlBlock {
                     children: Vec::new(),
                     exit_code: 0,
                     #[cfg(feature = "disk-suite")]
+                    job_event: None,
+                    #[cfg(feature = "disk-suite")]
                     scheduling: parent.scheduling.child(),
                     #[cfg(feature = "disk-suite")]
+                    comm: parent.comm,
+                    #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
-                    #[cfg(feature = "disk-suite")]
-                    proc_comm: parent.proc_comm,
-                    #[cfg(feature = "disk-suite")]
-                    proc_started_at: crate::timer::get_time() as u64,
                     #[cfg(feature = "disk-suite")]
                     retired_worker_ticks: (0, 0),
                     #[cfg(feature = "disk-suite")]
                     cpu_interval_start: 0,
+                    #[cfg(feature = "disk-suite")]
+                    started_at: crate::timer::get_time() as u64,
                     #[cfg(feature = "disk-suite")]
                     clear_child_tid: 0,
                     #[cfg(feature = "disk-suite")]
@@ -326,6 +330,12 @@ impl TaskControlBlock {
                     wait_group: None,
                     #[cfg(feature = "disk-suite")]
                     signals: parent.signals.child(thread),
+                    #[cfg(feature = "disk-suite")]
+                    altstack: if thread {
+                        SignalStack::DISABLED
+                    } else {
+                        parent.altstack
+                    },
                 })
             },
         })

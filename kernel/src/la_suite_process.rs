@@ -9,6 +9,9 @@ use crate::la_user_elf::ImageMapping;
 use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::vfs::User;
 
+#[path = "la_suite_itimer.rs"]
+mod itimer;
+
 #[path = "la_suite_clock.rs"]
 mod clock;
 #[path = "la_core_dump.rs"]
@@ -22,11 +25,11 @@ mod socket;
 // Leaders need an image-pool slot; workers only need a task context.
 // The extra contexts remain available even with a full process table.
 const TASKS: usize = LIMIT + 24;
-#[path = "la_suite_altstack.rs"]
-mod altstack;
+use crate::linux_altstack as altstack;
 #[path = "la_suite_job_control.rs"]
 mod job_control;
-use altstack::AltStack;
+// arch/loongarch/include/uapi/asm/signal.h
+type AltStack = altstack::AltStack<4096>;
 #[path = "la_suite_platform.rs"]
 mod platform;
 #[path = "la_suite_sigframe.rs"]
@@ -66,6 +69,9 @@ enum State {
     },
     PipeWait(u64),
     RecordLockWait(u64),
+    SignalSuspend {
+        old_mask: u64,
+    },
     SignalWait {
         mask: u64,
         deadline: u64,
@@ -138,7 +144,7 @@ impl Task {
         },
         context: Context::new(0, 0),
         mapping: ImageMapping::EMPTY,
-        limits: crate::linux_rlimit::Limits::new(STACK_BYTES, crate::vfs::MAX_FDS),
+        limits: crate::linux_rlimit::Limits::new(STACK_BYTES, crate::vfs::MAX_FDS, TASKS / 2),
         state: State::Free,
         signals: Signals::EMPTY,
         altstack: AltStack::DISABLED,
@@ -231,6 +237,7 @@ struct Tasks<'a> {
     thread_end: usize,
     // A process owns this total across worker exits and exec, up to its final reap.
     process_cpu: &'a mut [CpuTimes; LIMIT],
+    real_timers: alloc::vec::Vec<itimer::RealTimer>,
     // Start of the current CPU turn, shared by all syscalls in this turn.
     scheduled_at: u64,
     reschedule_after_dispatch: bool,
@@ -274,6 +281,7 @@ impl<'a> Tasks<'a> {
             process_end: 1,
             thread_end: LIMIT,
             process_cpu,
+            real_timers: alloc::vec::Vec::new(),
             scheduled_at: now,
             reschedule_after_dispatch: false,
             kernel_slice: None,
@@ -333,6 +341,7 @@ impl<'a> Tasks<'a> {
                 | State::ClockSleep { .. }
                 | State::PipeWait(_)
                 | State::RecordLockWait(_)
+                | State::SignalSuspend { .. }
                 | State::SignalWait { .. }
                 | State::Futex { .. } => b'S',
                 State::Exited(_) => b'Z',
@@ -487,13 +496,17 @@ impl<'a> Tasks<'a> {
                 | State::ClockSleep { deadline, .. }
                 | State::SignalWait { deadline, .. }
                 | State::Futex { deadline, .. } => Some(deadline),
+                // With no alarm armed the caller still waits for a signal,
+                // up to the outer suite deadline.
+                State::SignalSuspend { .. } => Some(u64::MAX),
                 _ => None,
             })
+            .chain(self.next_alarm())
             .min()
     }
 
     fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> bool {
-        let mut woke = false;
+        let mut woke = self.expire_alarms(now);
         let io_generation = files.pipe_generation();
         for slot in self.used_slots() {
             let signal_mask = match self.slots[slot].state {
@@ -790,7 +803,10 @@ impl<'a> Tasks<'a> {
             id.pid, wait_status
         ));
         fs.exit_process(id.pid);
+        self.real_timers.retain(|timer| timer.group != slot);
         image_pool::release(slot);
+        self.slots[slot].signals.pending = Pending::EMPTY;
+        self.slots[slot].shared_pending = Pending::EMPTY;
         self.slots[slot].state = if id.parent_pid == 1 {
             crate::suite::reportln!(
                 "[la-process] supervisor reaped={} status={:#x}",
@@ -1022,17 +1038,32 @@ pub(super) fn run(
                         }
                     }
                 }
+                102 | 103 => {
+                    let result = tasks.itimer(id, args, hz);
+                    tasks.slots[active].complete_syscall(result.map_or_else(|error| error, |()| 0));
+                    continue;
+                }
                 115 => {
                     if !task.clock_nanosleep(args, hz) {
                         continue;
                     }
                 }
                 132 => {
-                    let value = task
-                        .altstack
-                        .syscall(args[0], args[1], task.context.regs[3]);
+                    let value = task.altstack.syscall(
+                        args[0],
+                        args[1],
+                        task.context.regs[3],
+                        UserMemory::load,
+                        UserMemory::store,
+                    );
                     task.complete_syscall(value.map_or_else(|error| error, |()| 0));
                     continue;
+                }
+                133 => {
+                    if let Err(errno) = task.sigsuspend(args[0], args[1]) {
+                        task.complete_syscall(errno);
+                        continue;
+                    }
                 }
                 129..=131 | 134 | 135 => {
                     let result = match id {

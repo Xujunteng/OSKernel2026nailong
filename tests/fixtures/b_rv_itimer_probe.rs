@@ -3,7 +3,7 @@
 #![no_std]
 #![no_main]
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering::SeqCst};
 
 type Itimer = [i64; 4];
 fn sys(id: usize, [a, b, c, d, e]: [usize; 5]) -> isize {
@@ -62,6 +62,89 @@ static CAUGHT: AtomicU32 = AtomicU32::new(0);
 static CLEAR_TID: AtomicI32 = AtomicI32::new(1);
 extern "C" fn handler(_: usize) {
     CAUGHT.fetch_add(1, SeqCst);
+}
+
+// SIGALRM is blocked in the caller and enabled only during sigsuspend.
+// Distinct bits distinguish the original, temporary and action masks.
+const ALARM: usize = 1 << 13;
+const ORIGINAL: usize = ALARM | (1 << 9);
+const TEMP: usize = 1 << 14;
+const ACTION_MASK: usize = 1 << 11;
+static HANDLER_MASK: AtomicUsize = AtomicUsize::new(0);
+static ALARM_CODE: AtomicI32 = AtomicI32::new(0);
+static SUSPEND_CALLS: AtomicU32 = AtomicU32::new(0);
+
+fn current_mask() -> usize {
+    let mut bits = 0;
+    check(sys(135, [0, 0, (&raw mut bits) as usize, 8, 0]) == 0, 28);
+    bits
+}
+
+extern "C" fn suspend_handler(signal: usize, info: &[i32; 32], _: usize) {
+    check(signal == 14 && info[0] == 14, 29);
+    HANDLER_MASK.store(current_mask(), SeqCst);
+    ALARM_CODE.store(info[2], SeqCst);
+    SUSPEND_CALLS.fetch_add(1, SeqCst);
+}
+
+fn suspend_checks() {
+    let initial = current_mask();
+    let orig = ORIGINAL;
+    let temp = TEMP | (1 << 8) | (1 << 18); // SIGKILL and SIGSTOP cannot be blocked.
+    let ptr = (&raw const temp) as usize;
+    let action = [
+        suspend_handler as *const () as usize,
+        4 | 0x10000000,
+        ACTION_MASK,
+    ];
+    let mut prior = [0usize; 3];
+    check(
+        sys(
+            134,
+            [
+                14,
+                action.as_ptr() as usize,
+                prior.as_mut_ptr() as usize,
+                8,
+                0,
+            ],
+        ) == 0,
+        30,
+    );
+    check(sys(135, [2, (&raw const orig) as usize, 0, 8, 0]) == 0, 31);
+    check(sys(133, [ptr, 7, 0, 0, 0]) == -22, 32);
+    check(
+        sys(133, [0, 8, 0, 0, 0]) == -14 && current_mask() == ORIGINAL,
+        33,
+    );
+
+    check(set(&[0, 0, 0, 80_000], &mut [0; 4]) == 0, 34);
+    check(read()[3] > 0, 35); // The real timer is still armed before sleeping.
+    let me = sys(172, [0; 5]) as usize;
+    for (calls, code) in [(1, 128), (2, -6)] {
+        if calls == 2 {
+            check(sys(131, [me, me, 14, 0, 0]) == 0, 36);
+            let mut bits = 0usize;
+            check(
+                sys(136, [(&raw mut bits) as usize, 8, 0, 0, 0]) == 0 && bits & ALARM != 0,
+                37,
+            );
+        }
+        check(sys(133, [ptr, 8, 0, 0, 0]) == -4, 38); // Even with SA_RESTART.
+        check(
+            SUSPEND_CALLS.load(SeqCst) == calls && ALARM_CODE.load(SeqCst) == code,
+            39,
+        );
+        check(HANDLER_MASK.load(SeqCst) == TEMP | ACTION_MASK | ALARM, 40);
+        check(current_mask() == ORIGINAL, 41);
+    }
+    check(sys(134, [14, prior.as_ptr() as usize, 0, 8, 0]) == 0, 42);
+    check(
+        sys(135, [2, (&raw const initial) as usize, 0, 8, 0]) == 0,
+        43,
+    );
+    let msg = b"RV rt_sigsuspend timer and pending sends: EINTR, handler and restored masks, EINVAL and EFAULT verified\n";
+    sys(64, [1, msg.as_ptr() as usize, msg.len(), 0, 0]);
 }
 
 global_asm!(
@@ -139,6 +222,7 @@ extern "C" fn run(argc: usize) -> ! {
     check(wait_signal() == 14 && wait_signal() == 14, 20);
     check(set(&[0; 4], &mut old) == 0 && old[..2] == [0, 10_000], 21);
     mask(1);
+    suspend_checks();
     check(set(&[0, 0, 3, 0], &mut old) == 0, 22);
     let stack = sys(222, [0, 16384, 3, 0x22, usize::MAX]);
     check(stack > 0, 23);

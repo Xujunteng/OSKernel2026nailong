@@ -2,7 +2,6 @@
 //! Filesystem and Linux fd operations shared by the suite runners.
 use super::ext4::{self, Ext4, Metadata, ReadAt};
 use core::{cell::RefCell, num::NonZeroU16, time::Duration};
-#[cfg(any(test, target_arch = "loongarch64"))]
 #[path = "vfs/coredump.rs"]
 mod coredump;
 #[path = "vfs/dir_index.rs"]
@@ -25,6 +24,8 @@ mod mount;
 mod pipe;
 #[path = "vfs/procfs.rs"]
 mod procfs;
+#[cfg(target_arch = "riscv64")]
+pub(crate) use procfs::ProcStat;
 #[path = "vfs/runtime.rs"]
 mod runtime;
 use pipe::{IoError, IoResult, PIPE_BUF, Pipes};
