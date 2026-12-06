@@ -204,9 +204,17 @@ impl Task {
 static mut SIGNAL_ACTIONS: [Actions; LIMIT] = [Actions::EMPTY; LIMIT];
 static mut PROCESS_CPU: [CpuTimes; LIMIT] = [CpuTimes::ZERO; LIMIT];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DispatchQueue {
+    GlobalOrdinary,
+    LocalOrdinary,
+    Other,
+}
+
 #[derive(Clone, Copy)]
 struct Dispatch {
     slot: usize,
+    queue: DispatchQueue,
     preempt: bool,
     deadline: u64,
 }
@@ -215,7 +223,8 @@ struct Tasks<'a> {
     slots: &'a mut [Task; TASKS],
     actions: &'a mut [Actions; LIMIT],
     active: usize,
-    last_normal: usize,
+    active_queue: DispatchQueue,
+    last_global_normal: usize,
     rt_window: RtWindow,
     process_end: usize,
     thread_end: usize,
@@ -258,7 +267,8 @@ impl<'a> Tasks<'a> {
         Self {
             slots,
             active: 0,
-            last_normal: 0,
+            active_queue: DispatchQueue::GlobalOrdinary,
+            last_global_normal: 0,
             rt_window: RtWindow::new(now, hz),
             process_end: 1,
             thread_end: LIMIT,
@@ -337,9 +347,17 @@ impl<'a> Tasks<'a> {
         }
     }
 
+    fn record_dispatch(&mut self, queue: DispatchQueue) {
+        self.active_queue = queue;
+        if queue == DispatchQueue::GlobalOrdinary {
+            self.last_global_normal = self.active;
+        }
+    }
+
     fn switch(
         &mut self,
         slot: usize,
+        queue: DispatchQueue,
         space: &mut AddressSpace<'_>,
         fs: &mut crate::vfs::FileState,
     ) {
@@ -351,9 +369,7 @@ impl<'a> Tasks<'a> {
             suite_vm::select(owner, space);
         }
         self.active = slot;
-        if self.slots[slot].scheduling.priority == 0 {
-            self.last_normal = slot;
-        }
+        self.record_dispatch(queue);
         let child_tid = core::mem::take(&mut self.slots[slot].child_set_tid);
         if child_tid != 0 {
             // The new task now owns the active user mappings (schedule_tail).
@@ -384,6 +400,7 @@ impl<'a> Tasks<'a> {
         }) {
             return Some(Dispatch {
                 slot,
+                queue: DispatchQueue::Other,
                 preempt: true,
                 deadline: u64::MAX,
             });
@@ -395,6 +412,7 @@ impl<'a> Tasks<'a> {
             if !ordinary {
                 return Some(Dispatch {
                     slot: rt,
+                    queue: DispatchQueue::Other,
                     preempt: true,
                     deadline: boundary,
                 });
@@ -412,6 +430,7 @@ impl<'a> Tasks<'a> {
                 if now < turn_end && eligible(self.active) {
                     return Some(Dispatch {
                         slot: self.active,
+                        queue: DispatchQueue::LocalOrdinary,
                         preempt: false,
                         deadline: boundary.min(turn_end),
                     });
@@ -425,19 +444,18 @@ impl<'a> Tasks<'a> {
                 if let Some(slot) = slot {
                     return Some(Dispatch {
                         slot,
+                        queue: DispatchQueue::LocalOrdinary,
                         preempt: true,
                         deadline: boundary,
                     });
                 }
             }
         }
-        // Resume the ordinary run order after the last ordinary dispatch.
-        let active_is_rt = self.slots[self.active].scheduling.priority != 0;
-        let first = if active_is_rt {
-            self.last_normal + 1
-        } else {
-            self.active + 1
-        };
+        // Resume after the last global ordinary turn. Preferred local turns
+        // keep their own order and yield at the boundary to the global queue.
+        let first = self.last_global_normal + 1;
+        let entering_global = self.active_queue != DispatchQueue::GlobalOrdinary
+            || self.slots[self.active].scheduling.priority != 0;
         let normal = self
             .used_slots()
             .skip_while(|&slot| slot < first)
@@ -446,7 +464,12 @@ impl<'a> Tasks<'a> {
         let slot = normal.or(realtime)?;
         Some(Dispatch {
             slot,
-            preempt: normal.is_none() || active_is_rt,
+            queue: if normal.is_some() {
+                DispatchQueue::GlobalOrdinary
+            } else {
+                DispatchQueue::Other
+            },
+            preempt: normal.is_none() || entering_global,
             deadline: if realtime.is_some() {
                 boundary
             } else {
@@ -510,7 +533,11 @@ impl<'a> Tasks<'a> {
         woke
     }
 
-    fn next_runnable(&mut self, case_limit: u64, files: &crate::vfs::FileState) -> Option<usize> {
+    fn next_runnable(
+        &mut self,
+        case_limit: u64,
+        files: &crate::vfs::FileState,
+    ) -> Option<Dispatch> {
         loop {
             let now = constant_clock::ticks();
             if now >= case_limit {
@@ -519,7 +546,7 @@ impl<'a> Tasks<'a> {
             self.rt_window.advance(now);
             self.wake_waiters(now, files);
             if let Some(next) = self.next_ready(now) {
-                return Some(next.slot);
+                return Some(next);
             }
             timer::idle_until(self.next_deadline()?.min(case_limit));
         }
@@ -846,7 +873,7 @@ pub(super) fn run(
         tasks.take_job_stop();
         if !tasks.runnable(tasks.active) {
             if let Some(next) = tasks.next_runnable(case_limit, fs.descriptors) {
-                tasks.switch(next, space, fs.descriptors);
+                tasks.switch(next.slot, next.queue, space, fs.descriptors);
                 continue;
             }
             break;
@@ -858,11 +885,16 @@ pub(super) fn run(
         if let Some(next) = peer
             && (next.preempt || (dispatched && preempt))
         {
-            tasks.switch(next.slot, space, fs.descriptors);
+            tasks.switch(next.slot, next.queue, space, fs.descriptors);
             continue;
         }
         let mut deadline = tasks.next_deadline().unwrap_or(case_limit).min(case_limit);
         if let Some(next) = selection {
+            if next.slot == tasks.active && next.queue != tasks.active_queue {
+                // The same task can continue under a different queue when a
+                // window ends. Record the turn without restarting its slice.
+                tasks.record_dispatch(next.queue);
+            }
             deadline = deadline.min(next.deadline);
         }
         if peer.is_some() {
@@ -890,7 +922,7 @@ pub(super) fn run(
             }
             tasks.exit_task(active, sig, true, space, fs);
             if let Some(next) = tasks.next_runnable(case_limit, fs.descriptors) {
-                tasks.switch(next, space, fs.descriptors);
+                tasks.switch(next.slot, next.queue, space, fs.descriptors);
                 continue;
             }
             break;
@@ -1164,8 +1196,15 @@ pub(super) fn run(
                 220 => match tasks.fork(args, next_pid, fs.descriptors) {
                     Ok(child) => {
                         forked += 1;
-                        if tasks.slots[active].scheduling.priority == 0 {
-                            tasks.switch(child, space, fs.descriptors);
+                        if tasks.slots[active].scheduling.priority == 0
+                            && tasks.active_queue == DispatchQueue::GlobalOrdinary
+                        {
+                            tasks.switch(
+                                child,
+                                DispatchQueue::GlobalOrdinary,
+                                space,
+                                fs.descriptors,
+                            );
                         }
                         continue;
                     }
@@ -1260,7 +1299,7 @@ pub(super) fn run(
         // next_runnable may idle to a sleeping task's deadline.
         tasks.finish_kernel_slice();
         match tasks.next_runnable(case_limit, fs.descriptors) {
-            Some(next) => tasks.switch(next, space, fs.descriptors),
+            Some(next) => tasks.switch(next.slot, next.queue, space, fs.descriptors),
             None => break,
         }
     }
