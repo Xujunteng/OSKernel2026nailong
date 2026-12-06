@@ -241,6 +241,9 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     loop {
         let (result, before, after) = with_files(|files, fs| {
             let before = files.pipe_generation();
+            if files.needs_proc_snapshot(id, args[0]) {
+                crate::task::disk_suite::publish_proc_tasks(files);
+            }
             let result = files.syscall_may_block::<UserMemory, _>(fs, id, args);
             Ok((result, before, files.pipe_generation()))
         })?;

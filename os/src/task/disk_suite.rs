@@ -76,6 +76,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         threads::stop_siblings(&RUN.exclusive_access(), &task);
         robust::cleanup(&task);
         task.replace_image(image, sp, entry);
+        task.set_proc_comm(path);
         task.membership.did_exec();
         disk::commit_exec(identity);
         Ok(())
@@ -85,6 +86,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
 struct Run {
     // This boot-stack supervisor creates each disk process and owns it until reap.
     pid: Arc<PidHandle>,
+    started_at: u64,
     child: Option<Arc<TaskControlBlock>>,
     descendants: Vec<Arc<TaskControlBlock>>,
     outcome: Option<Outcome>,
@@ -120,6 +122,7 @@ lazy_static! {
     // SAFETY: the boot stack and this hart's trap handler take short, disjoint borrows.
     static ref RUN: UPSafeCell<Run> = unsafe { UPSafeCell::new(Run {
         pid: Arc::new(pid_alloc()),
+        started_at: timer::get_time() as u64,
         child: None,
         descendants: Vec::new(),
         outcome: None,
@@ -268,6 +271,41 @@ pub(crate) fn parent_pid() -> isize {
     } else {
         0
     }
+}
+
+/// Publish the same process identities used by getppid, getpgid and getsid.
+pub(crate) fn publish_proc_tasks(files: &mut disk::FileState) {
+    use crate::linux_times::clock_ticks;
+    use crate::task::TaskStatus;
+
+    let run = RUN.exclusive_access();
+    let hz = timer::frequency() as u64;
+    files.proc_supervisor(run.pid.0, clock_ticks(run.started_at, hz));
+    let mut count = 0;
+    for task in run
+        .visible_tasks()
+        .filter(|task| task.getpid() == task.tgid())
+    {
+        let inner = task.inner_exclusive_access();
+        let parent = inner.parent.as_ref().and_then(|p| p.upgrade());
+        let ppid = parent.map_or(run.pid.0, |parent| parent.getpid());
+        let state = match inner.task_status {
+            TaskStatus::Running | TaskStatus::Ready => b'R',
+            TaskStatus::Zombie => b'Z',
+            _ => b'S',
+        };
+        files.proc_rv_names(count, &inner.proc_comm);
+        files.proc_task(
+            count,
+            (task.getpid(), ppid),
+            (task.membership.pgid() as i32, task.membership.sid() as i32),
+            state,
+            clock_ticks(inner.cpu_times_with_retired_workers().user, hz),
+            clock_ticks(inner.proc_started_at, hz),
+        );
+        count += 1;
+    }
+    files.proc_finish_snapshot(count);
 }
 
 /// The supervisor, the root user task and its live or unreaped descendants.

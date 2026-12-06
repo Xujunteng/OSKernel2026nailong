@@ -79,6 +79,12 @@ impl Process {
         argv_len: 0,
     };
 
+    fn set_comm(&mut self, path: &str) {
+        let basename = path.rsplit('/').next().unwrap_or(path).as_bytes();
+        self.comm_len = basename.len().min(self.comm.len());
+        self.comm[..self.comm_len].copy_from_slice(&basename[..self.comm_len]);
+    }
+
     fn stat(&self, data: &mut [u8]) -> usize {
         // Write the basename as bytes: the Linux comm limit may split a UTF-8
         // code point. Fields 14 and 22 are in USER_HZ; counters unavailable
@@ -132,12 +138,14 @@ impl RunningImage {
     const EMPTY: Self = Self { pid: 0, exe: None };
 }
 pub(super) struct Processes {
+    supervisor: Process,
     tasks: [Process; SLOTS],
     images: [RunningImage; MAX_FILE_TABLES],
 }
 
 impl Processes {
     pub(super) const EMPTY: Self = Self {
+        supervisor: Process::EMPTY,
         tasks: [const { Process::EMPTY }; SLOTS],
         images: [RunningImage::EMPTY; MAX_FILE_TABLES],
     };
@@ -152,15 +160,22 @@ impl Processes {
     }
 
     fn task(&self, pid: u32) -> Result<&Process> {
-        self.tasks
-            .iter()
+        self.processes()
             .find(|p| p.pid == pid && pid != 0)
             .ok_or(ENOENT)
     }
 
+    fn processes(&self) -> impl Iterator<Item = &Process> {
+        core::iter::once(&self.supervisor).chain(self.tasks.iter())
+    }
+
+    fn has_cmdline(&self, task: &Process) -> bool {
+        CMD_BYTES != 0 || task.pid == self.supervisor.pid
+    }
+
     fn has_pid(&self, pid: u32) -> bool {
         pid != 0
-            && (self.tasks.iter().any(|p| p.pid == pid) || self.images.iter().any(|p| p.pid == pid))
+            && (self.processes().any(|p| p.pid == pid) || self.images.iter().any(|p| p.pid == pid))
     }
 
     pub(super) fn lookup(
@@ -208,7 +223,11 @@ impl Processes {
         match name {
             b".." => Ok(ROOT),
             b"exe" if self.executable(parent + EXE).is_some() => Ok(parent + EXE),
-            b"stat" | b"cmdline" if self.task((parent - FIRST) / STRIDE + 1)?.state != 0 => {
+            b"stat" | b"cmdline"
+                if let Ok(task) = self.task((parent - FIRST) / STRIDE + 1)
+                    && task.state != 0
+                    && (name == b"stat" || self.has_cmdline(task)) =>
+            {
                 Ok(parent + if name == b"stat" { STAT } else { CMDLINE })
             }
             _ => Err(ENOENT),
@@ -300,9 +319,14 @@ impl Processes {
                 let pid = (inode - FIRST) / STRIDE + 1;
                 if (inode - FIRST).is_multiple_of(STRIDE) && self.has_pid(pid) {
                     (0o40555, 2, 0)
-                } else if self.task(pid).is_ok_and(|task| task.state != 0)
-                    && matches!((inode - FIRST) % STRIDE, STAT | CMDLINE)
-                {
+                } else if self.task(pid).is_ok_and(|task| {
+                    task.state != 0
+                        && match (inode - FIRST) % STRIDE {
+                            STAT => true,
+                            CMDLINE => self.has_cmdline(task),
+                            _ => false,
+                        }
+                }) {
                     (0o100444, 1, 0) // Linux proc process files report st_size 0.
                 } else {
                     return Err(ENOENT);
@@ -416,7 +440,7 @@ impl Processes {
                     dir + CMDLINE,
                     8,
                     b"cmdline",
-                    task.is_some_and(|t| t.state != 0),
+                    task.is_some_and(|t| t.state != 0 && self.has_cmdline(t)),
                 ),
                 (dir + EXE, 10, b"exe", self.executable(dir + EXE).is_some()),
             ]
@@ -433,8 +457,7 @@ impl Processes {
             // can resume even if a process exits between the two reads.
             let base = entries.len() as u64;
             while let Some(pid) = self
-                .tasks
-                .iter()
+                .processes()
                 .map(|p| p.pid)
                 .chain(self.images.iter().map(|p| p.pid))
                 .filter(|&pid| pid != 0 && base + u64::from(pid) > next)
@@ -468,6 +491,31 @@ pub(super) fn write_tainted<U: super::User>(ptr: usize, len: usize, offset: u64)
 }
 
 impl FileState {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn proc_supervisor(&mut self, pid: usize, start_ticks: u64) {
+        let task = &mut self.proc.supervisor;
+        task.pid = pid as u32;
+        task.pgid = pid as i32;
+        task.sid = pid as i32;
+        task.state = b'S'; // The supervisor waits on its boot stack during user execution.
+        task.start_ticks = start_ticks;
+        task.set_comm("suite-init");
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn proc_rv_names(&mut self, slot: usize, comm: &[u8; 15]) {
+        let task = &mut self.proc.tasks[slot];
+        task.comm = *comm;
+        task.comm_len = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn proc_finish_snapshot(&mut self, used: usize) {
+        for task in &mut self.proc.tasks[used..] {
+            task.pid = 0;
+        }
+    }
+
     pub(crate) fn set_exec_identity(&mut self, identity: ExecIdentity) {
         let slot = self.active;
         let old = self.proc.images[slot].exe.replace(identity);
@@ -488,9 +536,7 @@ impl FileState {
         argv: impl IntoIterator<Item = &'a [u8]>,
     ) {
         let task = &mut self.proc.tasks[slot];
-        let basename = path.rsplit('/').next().unwrap_or(path).as_bytes();
-        task.comm_len = basename.len().min(task.comm.len());
-        task.comm[..task.comm_len].copy_from_slice(&basename[..task.comm_len]);
+        task.set_comm(path);
         task.argv_len = 0;
         for arg in argv {
             // The complete initial stack (including all strings) fit in 32 KiB
@@ -518,7 +564,10 @@ impl FileState {
         dest.argv_len = src.argv_len;
         dest.argv[..src.argv_len].copy_from_slice(&src.argv[..src.argv_len]);
     }
+}
 
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+impl FileState {
     pub(crate) fn proc_task(
         &mut self,
         slot: usize,

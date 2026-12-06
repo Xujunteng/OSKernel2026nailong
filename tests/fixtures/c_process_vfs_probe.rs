@@ -111,6 +111,62 @@ fn marker(marker: &[u8]) {
 }
 
 #[cfg(not(any(exec_parent, exec_child)))]
+fn proc_stat(path: &core::ffi::CStr, comm: &str, ids: [isize; 4], step: usize) {
+    let fd = file(path, 0, step);
+    let mut buffer = [0; 512];
+    let n = sys(
+        63,
+        [fd, buffer.as_mut_ptr() as usize, buffer.len(), 0, 0, 0],
+    );
+    if n < 1 {
+        finish(step);
+    }
+    close(fd, step);
+    let Some(text) = buffer.get(..n as usize) else {
+        finish(step)
+    };
+    let Some(open) = text.iter().position(|&b| b == b'(') else {
+        finish(step)
+    };
+    let Some(end) = text.iter().rposition(|&b| b == b')') else {
+        finish(step)
+    };
+    if text.get(open + 1..end) != Some(comm.as_bytes()) {
+        finish(step);
+    }
+    let number = |field: &[u8]| -> isize {
+        let mut value = 0isize;
+        for &b in field {
+            if !b.is_ascii_digit() {
+                finish(step)
+            }
+            value = value
+                .wrapping_mul(10)
+                .wrapping_add(isize::from(b.wrapping_sub(b'0')));
+        }
+        value
+    };
+    let Some(pid) = text.get(..open.wrapping_sub(1)) else {
+        finish(step)
+    };
+    let Some(rest) = text.get(end + 4..) else {
+        finish(step)
+    };
+    let [pid_id, ppid, pgid, sid] = ids;
+    expect(number(pid), pid_id, step);
+    let mut fields = rest.split(|&b| b == b' ');
+    for want in [ppid, pgid, sid] {
+        let Some(field) = fields.next() else {
+            finish(step)
+        };
+        expect(number(field), want, step);
+    }
+    if fields.count() != 46 {
+        finish(step);
+    }
+}
+
+#[cfg(not(any(exec_parent, exec_child)))]
 fn large_transfer() {
     let fd = file(c"large", 0o102, 100);
     let scratch = sys(222, [0, 4 * PAGE, 3, 0x22, usize::MAX, 0]);
@@ -244,11 +300,35 @@ extern "C" fn _start() -> ! {
         expect(sys(227, [second, PAGE, 6, 0, 0, 0]), 0, 154);
     }
 
+    let pid = sys(172, [0; 6]);
+    let supervisor = sys(173, [0; 6]);
+    let group = |p| sys(155, [p as usize, 0, 0, 0, 0, 0]);
+    let session = |p| sys(156, [p as usize, 0, 0, 0, 0, 0]);
+    proc_stat(
+        c"/proc/1/stat",
+        "suite-init",
+        [supervisor, 0, group(supervisor), session(supervisor)],
+        181,
+    );
+    proc_stat(
+        c"/proc/self/stat",
+        "vfs-review",
+        [pid, supervisor, group(pid), session(pid)],
+        182,
+    );
+
     let child = sys(220, [17, 0, 0, 0, 0, 0]);
     if child < 0 {
         finish(16);
     }
     if child == 0 {
+        let child_pid = sys(172, [0; 6]);
+        proc_stat(
+            c"/proc/self/stat",
+            "vfs-review",
+            [child_pid, pid, group(child_pid), session(child_pid)],
+            183,
+        );
         #[cfg(target_arch = "riscv64")]
         expect(sys(227, [first, PAGE, 6, 0, 0, 0]), 0, 155);
         getcwd(b"/parent\0", 17);

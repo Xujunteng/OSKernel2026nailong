@@ -39,6 +39,10 @@ pub struct TaskControlBlockInner {
     pub(crate) scheduling: super::disk_suite::sched::Scheduling,
     #[cfg(feature = "disk-suite")]
     pub cpu_times: crate::linux_times::CpuTimes,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) proc_comm: [u8; 15],
+    #[cfg(feature = "disk-suite")]
+    pub(crate) proc_started_at: u64,
     /// User/system ticks from already-exited workers, owned by the group leader.
     #[cfg(feature = "disk-suite")]
     pub(crate) retired_worker_ticks: (u64, u64),
@@ -128,7 +132,19 @@ impl TaskControlBlock {
             args.len() + 1,
             argv0
         );
-        Ok(Self::from_address_space(memory_set, user_sp, entry_point))
+        let task = Self::from_address_space(memory_set, user_sp, entry_point);
+        #[cfg(feature = "disk-suite")]
+        task.set_proc_comm(argv0);
+        Ok(task)
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn set_proc_comm(&self, path: &str) {
+        let mut inner = self.inner_exclusive_access();
+        let name = path.rsplit('/').next().unwrap_or(path).as_bytes();
+        let len = name.len().min(inner.proc_comm.len());
+        inner.proc_comm.fill(0);
+        inner.proc_comm[..len].copy_from_slice(&name[..len]);
     }
 
     fn from_address_space(memory_set: MemorySet, user_sp: usize, entry_point: usize) -> Self {
@@ -162,6 +178,10 @@ impl TaskControlBlock {
                     scheduling: Default::default(),
                     #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
+                    #[cfg(feature = "disk-suite")]
+                    proc_comm: [0; 15],
+                    #[cfg(feature = "disk-suite")]
+                    proc_started_at: crate::timer::get_time() as u64,
                     #[cfg(feature = "disk-suite")]
                     retired_worker_ticks: (0, 0),
                     #[cfg(feature = "disk-suite")]
@@ -288,6 +308,10 @@ impl TaskControlBlock {
                     scheduling: parent.scheduling.child(),
                     #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
+                    #[cfg(feature = "disk-suite")]
+                    proc_comm: parent.proc_comm,
+                    #[cfg(feature = "disk-suite")]
+                    proc_started_at: crate::timer::get_time() as u64,
                     #[cfg(feature = "disk-suite")]
                     retired_worker_ticks: (0, 0),
                     #[cfg(feature = "disk-suite")]

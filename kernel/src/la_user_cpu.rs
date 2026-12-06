@@ -145,6 +145,7 @@ pub enum Stop {
 pub struct SuiteSupervisor {
     pid: usize,
     next_child: usize,
+    started_at: u64,
 }
 
 #[cfg(feature = "la-suite")]
@@ -153,6 +154,7 @@ impl SuiteSupervisor {
         Self {
             pid: 1,
             next_child: 2,
+            started_at: crate::la::constant_clock::ticks(),
         }
     }
 
@@ -166,6 +168,13 @@ impl SuiteSupervisor {
         if self.next_child >= crate::vfs::PROC_PID_MAX {
             return Err("LoongArch suite PID limit reached");
         }
+        filesystem.descriptors.proc_supervisor(
+            self.pid,
+            crate::linux_times::clock_ticks(
+                self.started_at,
+                crate::la::constant_clock::frequency().ok_or("invalid LoongArch constant clock")?,
+            ),
+        );
         let process = ProcessIdentity {
             pid: self.next_child,
             parent_pid: self.pid,
