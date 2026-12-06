@@ -4,6 +4,7 @@ use super::{
     EIO, EROFS, Ext4, FIRST_INODE, FilePage, FileState, RamStorage, ReadAt, Result, errno,
 };
 use super::{ext4, ram::BLOCK, runtime::RuntimeFile};
+use alloc::{boxed::Box, vec::Vec};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FileIdentity {
@@ -13,7 +14,7 @@ pub(crate) enum FileIdentity {
 
 enum Source {
     Ram,
-    Ext4(ext4::MappedFile),
+    Ext4(Box<[ext4::MappedFile; 1]>),
     Runtime(RuntimeFile, u64),
 }
 
@@ -38,7 +39,7 @@ impl MappingSource {
     pub(crate) fn size(&self) -> u64 {
         match &self.source {
             Source::Ram => self.ram.borrow().file_size(self.inode),
-            Source::Ext4(file) => file.size(),
+            Source::Ext4(file) => file[0].size(),
             Source::Runtime(_, size) => *size,
         }
     }
@@ -58,7 +59,7 @@ impl MappingSource {
             return Err(-6); // ENXIO: beyond EOF
         }
         if let Source::Ext4(file) = &self.source {
-            return read_ext4(file, offset as u64, bytes).map_err(errno);
+            return read_ext4(&file[0], offset as u64, bytes).map_err(errno);
         }
         let expected = (size - offset as u64).min(BLOCK as u64) as usize;
         let count = match self.source {
@@ -128,7 +129,16 @@ impl FileState {
             }
             let source = match self.runtime_file(inode) {
                 Some(file) => Source::Runtime(file, meta.size),
-                None => Source::Ext4(fs.mapped_file(inode).map_err(errno)?),
+                None => {
+                    let mut source = Vec::new();
+                    source.try_reserve_exact(1).map_err(|_| -12isize)?;
+                    source.push(fs.mapped_file(inode).map_err(errno)?);
+                    let source = source
+                        .into_boxed_slice()
+                        .try_into()
+                        .unwrap_or_else(|_| unreachable!());
+                    Source::Ext4(source)
+                }
             };
             (source, FileIdentity::Disk(inode))
         };

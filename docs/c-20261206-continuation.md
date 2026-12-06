@@ -77,3 +77,17 @@ mmap 保留文件来源、起始偏移和访问权限。首次硬件访问、内
 | LA | 4,443 → 1,846 | 11,667 → 11,667 | 2.910 / 2.974 s → 2.352 / 2.080 s |
 
 墙钟只描述这个工作负载。原盘 musl `readv01/02`、`preadv01/02`、`preadv201/202` 在 RV、LA 各为 10、5、3、8、6、8 条 TPASS，均零 TFAIL、TBROK、TCONF，退出 0。证据在 `io-alternating-summary.json`、`io-alternating-*/`、`io-ltp-{rv,la}/` 和 `io-guest/`。
+
+## 已驻留私有页的锁页行为
+
+宿主 Linux 的可写私有 RAM 映射先读入、再 mlock 时完成 COW。随后的原文件写入不会改变该私有页。RV 的锁页路径现在也在已建立只读硬件叶子的私有 RAM 映射上完成 COW。双架构文件映射探针按这一顺序通过。EXT4 已校验来源单独以可失败分配保存，RAM 与静态运行库映射只持有其较小的后备描述。
+
+原盘 musl `mlock01` 在 RV 和 LA 各 4 TPASS、零 TFAIL、TBROK、TCONF，退出 0。`mlock02` 各 1 TBROK、其余计数为零，退出 2，原因是测试初始化无法查到 nobody。两架构 `mmap01/02` 各 1 TPASS，退出 0。日志在 `mlock-file-probe/` 和 `mlock-ltp-{rv,la}/`。双架构正式构建、Clippy 与格式检查通过。LA 容量探针在 1 GiB、256 MiB 和 257 MiB 三个配置均通过，保持 416 进程槽使用的 4 字节页面记录。
+
+## lat_ctx 定位和交接
+
+RV 原盘完整参数在诊断内核上仍打印 2、4、8 进程的指标。此后每次异常前，PID 3 的 fork 均在已有 8 个子进程槽占用时返回 `-EAGAIN`，未观察到 pipe2 失败。故障时实际 Sv39 页表对 `0x400000000` 无叶子，`cleanup_overhead+0x34`（`0x1bedc`）在解引用管道描述数组前出错。回溯到二层返回地址 `0x6d67c`，反汇编显示原 ELF 的 `benchmp_child_sigchld` 把 `_benchmp_child_state`（`0xc90b8`）直接作为清理回调上下文，导致该值被按 `lat_ctx` 的状态结构解释。B #33 `78f9e20` 中也仍是 8 个子进程槽。
+
+最小复现为同一原盘 musl ELF 的 `lat_ctx -P 1 -N 1 -s 32 16`。原上限触发同样的 fork 失败和地址异常。只在临时对照内核上将上限调至 18 后，同一 ELF 打印 16 进程结果并正常退出。B 可用这条命令复核进程容量接口。记录在 `ctx-rv-diagnostic2/` 和 `ctx-rv-16-cap{8,18}/`，未提交的诊断补丁及构造专项的本地脚本在 `repro/`。 [上游计时框架](https://github.com/intel/lmbench/blob/master/src/lib_timing.c)
+
+LA 使用原参数在 120 秒内产生 4、8、16 进程指标，来宾超时。相同 ELF 仅将重复次数改为 `-N 1` 后，2、4、8、16、24、32、64、96 八组均有正指标，来宾与 QEMU 退出 0。较短重复次数只用于定位。两轮的来宾诊断均记录 syscall 165 和 103 的 ENOSYS。B #33 已接入 LA 的 103，可在后续共享接口复验时对照 165 和计时结果。A 可单独复核原重复次数下的调度耗时。当前证据只确定 LA 专项时限与重复次数的关系。日志在 `ctx-la-120s/` 和 `ctx-la-one-repetition/`。

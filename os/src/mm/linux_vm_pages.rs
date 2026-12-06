@@ -476,11 +476,10 @@ impl GuestVm {
     }
 
     pub(super) fn private_pages(&self) -> usize {
-        self.pages
-            .entries
-            .iter()
-            .filter(|page| !self.layout.page_shared(page.addr) && page.backing.ppn().is_some())
-            .count()
+        self.pages.entries.iter().filter(|entry| {
+            matches!(&entry.backing, Backing::File(page)
+                if matches!(page[0].resident.exclusive_access().as_ref(), Some(FileResidence::Private(_))))
+        }).count()
     }
 
     pub(super) fn fork(

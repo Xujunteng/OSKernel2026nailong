@@ -203,6 +203,12 @@ fn check_sparse_mapping() {
     store(shared + PAGE, 25);
     expect(byte(private + PAGE), 20, 84);
     expect(blocks(fd, 85), 8, 86);
+    let locked = private + 3 * PAGE;
+    expect(byte(locked), 0, 169);
+    expect(syscall(228, [locked, PAGE, 0, 0, 0, 0]), 0, 170);
+    store(shared + 3 * PAGE, 27);
+    expect(byte(locked), 0, 171);
+    expect(syscall(229, [locked, PAGE, 0, 0, 0, 0]), 0, 172);
     expect(
         syscall(
             38,

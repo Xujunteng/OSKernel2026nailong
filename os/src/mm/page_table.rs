@@ -101,6 +101,11 @@ impl PageTableEntry {
     }
 
     #[cfg(feature = "disk-suite")]
+    fn is_file_cow(&self) -> bool {
+        self.is_valid() && self.bits & (3 << 8) == DEFERRED_FILE
+    }
+
+    #[cfg(feature = "disk-suite")]
     fn file_cow_index(&mut self, pages: &[FileCow]) -> usize {
         let leaf = core::ptr::from_mut(self).expose_provenance();
         pages
@@ -111,7 +116,7 @@ impl PageTableEntry {
 
     #[cfg(feature = "disk-suite")]
     fn resolve_file_store(&mut self) -> bool {
-        if !self.is_valid() || self.bits & (3 << 8) != DEFERRED_FILE {
+        if !self.is_file_cow() {
             return false;
         }
         let mut pages = FILE_COW.exclusive_access();
@@ -327,10 +332,13 @@ impl PageTable {
 
     #[cfg(feature = "disk-suite")]
     pub(super) fn prefault_lock(&self, vpn: VirtPageNum) -> bool {
-        if let Some(pte) = self.find_pte(vpn)
-            && pte.deferred_file()
-        {
-            return pte.publish_file(pte.writable());
+        if let Some(pte) = self.find_pte(vpn) {
+            if pte.deferred_file() {
+                return pte.publish_file(pte.writable());
+            }
+            if pte.is_file_cow() {
+                return pte.resolve_file_store();
+            }
         }
         self.prefault_private_write(vpn)
     }
@@ -343,7 +351,7 @@ impl PageTable {
         let mapped = mapped || pte.deferred_file();
         assert!(mapped, "vpn {:?} is unmapped before unmapping", vpn);
         #[cfg(feature = "disk-suite")]
-        if pte.is_valid() && pte.bits & (3 << 8) == DEFERRED_FILE {
+        if pte.is_file_cow() {
             let mut pages = FILE_COW.exclusive_access();
             let index = pte.file_cow_index(&pages);
             pages.swap_remove(index);
