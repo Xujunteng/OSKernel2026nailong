@@ -44,3 +44,9 @@ mmap 保留文件来源、起始偏移和访问权限。首次硬件访问、内
 | ftruncate04 | 0 / 0 / 1 / 0，2 | 0 / 0 / 1 / 0，2，测试框架无法读取内核配置 |
 
 同组的 `mmap01`、`mmap02`、`ftruncate01`、`ftruncate03` 两架构分别保留 1、1、2、4 条 TPASS，均退出 0。固定公开判分器对此组每架构 7 → 9，合计增加 4 分。原盘证据在 `truncate-{rv,la}/`，探针、宿主 Linux 和公开判分别为 `truncate-vfs/`、`linux-truncate-native.log` 和 `truncate-score-d1bb3a3c.json`。
+
+## MAP_SHARED_VALIDATE
+
+公共 VMA 解析接受文件的 `MAP_SHARED_VALIDATE`，并将共享类型传给双架构页映射层。未知或未支持的标志返回 `EOPNOTSUPP`。匿名映射使用该类型仍返回 `EINVAL`。宿主 VMA 9 项通过，双架构用户证据包含通过该类型建立的只读 EXT4 别名。 [Linux mmap](https://man7.org/linux/man-pages/man2/mmap.2.html)
+
+原盘 musl `mmap20` 在 RV、LA 各从 0 TPASS、1 TFAIL、退出 1 变为 1 TPASS、0 TFAIL、退出 0。四次执行的 TBROK 和 TCONF 均为 0。两架构 `mmap01/02` 各保留一条 TPASS，退出 0。固定公开判分器对三题每架构 1 → 2，合计增加 2 分。证据在 `mmapabi-{rv,la}/`、`mmapabi-guest/` 和 `mmapabi-score-d1bb3a3c.json`。

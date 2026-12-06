@@ -809,7 +809,7 @@ pub(super) fn syscall(
                 let source = files.descriptors.map_source(
                     files.disk,
                     file.fd,
-                    args[3] & 3 == MAP_SHARED,
+                    file.shared,
                     prot & 2 != 0,
                 )?;
                 locks.remove(r.clone());

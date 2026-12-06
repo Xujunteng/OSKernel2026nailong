@@ -102,7 +102,7 @@ fn check_ext4_mapping() {
     let shared_unused = map(fd, LENGTH, READ, SHARED, 68);
     expect(syscall(215, [shared_unused, LENGTH, 0, 0, 0, 0]), 0, 69);
     let shared = map(fd, 3 * PAGE, READ, SHARED, 70);
-    let alias = map(fd, 3 * PAGE, READ, SHARED, 71);
+    let alias = map(fd, 3 * PAGE, READ, 3, 71);
     expect(byte(shared + PAGE), ext4_byte(PAGE), 72);
     expect(byte(alias + PAGE), ext4_byte(PAGE), 73);
     expect(syscall(215, [shared, 3 * PAGE, 0, 0, 0, 0]), 0, 74);

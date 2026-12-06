@@ -30,6 +30,7 @@ const EOPNOTSUPP: isize = -95;
 const EOVERFLOW: isize = -75;
 pub const MAP_SHARED: usize = 1;
 const MAP_PRIVATE: usize = 2;
+const MAP_SHARED_VALIDATE: usize = 3;
 pub const MAP_FIXED: usize = 0x10;
 pub const MAP_ANONYMOUS: usize = 0x20;
 pub const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
@@ -89,6 +90,7 @@ pub fn sync_mapped_range(
 pub struct FileMapping {
     pub fd: usize,
     pub offset: usize,
+    pub shared: bool,
 }
 
 #[cfg_attr(not(target_arch = "riscv64"), derive(Clone, Copy))]
@@ -215,6 +217,7 @@ impl VmLayout {
         }
         let shared = match flags & 3 {
             MAP_SHARED => true,
+            MAP_SHARED_VALIDATE if flags & MAP_ANONYMOUS == 0 => true,
             MAP_PRIVATE => false,
             _ => return EINVAL,
         };
@@ -233,7 +236,7 @@ impl VmLayout {
             if offset.checked_add(count * PAGE).is_none() {
                 return EOVERFLOW;
             }
-            Some(FileMapping { fd, offset })
+            Some(FileMapping { fd, offset, shared })
         };
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
         if fixed && !addr.is_multiple_of(PAGE) {
@@ -459,7 +462,8 @@ mod tests {
                 file,
                 Some(FileMapping {
                     fd: 7,
-                    offset: 2 * PAGE
+                    offset: 2 * PAGE,
+                    shared: true,
                 })
             );
             Ok(())
@@ -480,7 +484,8 @@ mod tests {
                     file,
                     Some(FileMapping {
                         fd: 7,
-                        offset: PAGE
+                        offset: PAGE,
+                        shared: false,
                     })
                 );
                 Ok(())
@@ -500,6 +505,21 @@ mod tests {
             ),
             EOVERFLOW
         );
+    }
+
+    #[test]
+    fn shared_validate_keeps_shared_rights_and_rejects_unknown_flags() {
+        let mut vm = VmLayout::new(BASE);
+        let mut req = [0, PAGE, 3, MAP_SHARED_VALIDATE, 7, 0];
+        let addr = vm.mmap(req, |_, _, file| {
+            assert!(file.unwrap().shared);
+            Ok(())
+        }) as usize;
+        assert!(vm.page_shared(addr));
+        req[3] |= 1 << 10;
+        assert_eq!(vm.mmap(req, |_, _, _| panic!()), EOPNOTSUPP);
+        req[3] = MAP_SHARED_VALIDATE | MAP_ANONYMOUS;
+        assert_eq!(vm.mmap(req, |_, _, _| panic!()), EINVAL);
     }
 
     #[test]

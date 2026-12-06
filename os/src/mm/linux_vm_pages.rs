@@ -386,7 +386,7 @@ impl UserPages {
         fresh.try_reserve_exact(count).map_err(|_| ENOMEM)?;
         self.entries.try_reserve(count).map_err(|_| ENOMEM)?;
         if let Some(file) = file {
-            let source = Arc::new(MappedNode::open(file.fd, shared, prot & 2 != 0)?);
+            let source = Arc::new(MappedNode::open(file.fd, file.shared, prot & 2 != 0)?);
             for index in 0..count {
                 let offset = file.offset + index * PAGE;
                 fresh.push(Backing::File(MappedPage::reserve(
