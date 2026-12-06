@@ -2020,6 +2020,11 @@ impl FileState {
         write: bool,
     ) -> Result<usize> {
         let len = len.min(MAX_RW_COUNT);
+        if !write && inode <= fs.inode_limit() {
+            let file = fs.mapped_file(inode).map_err(errno)?;
+            return Self::read_ext4::<U, R>(fs.storage(), &file, position, ptr, len);
+        }
+
         let mut buffer = [0; IO_BYTES];
         let mut done = 0;
         let mut transfer = |done: usize, count: usize| -> Result<(usize, usize)> {
@@ -2066,6 +2071,51 @@ impl FileState {
                 }
                 Err(_) if done != 0 => break,
                 Err(error) => return Err(error),
+            }
+        }
+        Ok(done)
+    }
+
+    fn read_ext4<U: User, R: ReadAt>(
+        disk: &mut R,
+        file: &ext4::MappedFile,
+        offset: u64,
+        ptr: usize,
+        len: usize,
+    ) -> Result<usize> {
+        let mut buffer = [0; IO_BYTES];
+        let length = len.min(file.size().saturating_sub(offset) as usize);
+        let mut done = 0;
+        while done < length {
+            let position = offset + done as u64;
+            // A user address and a disk offset need not have the same page
+            // alignment. Fetch each filesystem block once and commit each
+            // user page separately so a later fault preserves the prefix.
+            let span = (IO_BYTES - position as usize % IO_BYTES).min(length - done);
+            let bytes = &mut buffer[..span];
+            let read = match file.read_at(disk, position, bytes).map_err(errno) {
+                Ok(read) => read,
+                Err(_) if done != 0 => break,
+                Err(error) => return Err(error),
+            };
+            let mut bytes = &bytes[..read];
+            while !bytes.is_empty() {
+                let copy = ptr.checked_add(done).ok_or(EFAULT).and_then(|addr| {
+                    let count = bytes.len().min(IO_BYTES - addr % IO_BYTES);
+                    U::store(addr, &bytes[..count])?;
+                    Ok(count)
+                });
+                match copy {
+                    Ok(count) => {
+                        done += count;
+                        bytes = &bytes[count..];
+                    }
+                    Err(_) if done != 0 => return Ok(done),
+                    Err(error) => return Err(error),
+                }
+            }
+            if read < span {
+                break;
             }
         }
         Ok(done)

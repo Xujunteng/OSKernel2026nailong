@@ -258,6 +258,19 @@ impl MappedFile {
         self.inode.metadata.size
     }
 
+    pub(crate) fn read_at(
+        &self,
+        disk: &mut impl ReadAt,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        Ext4 {
+            disk,
+            mount: self.mount,
+        }
+        .read_data(&self.inode, offset, out)
+    }
+
     pub(crate) fn read_page(
         &self,
         disk: &mut impl ReadAt,
@@ -267,11 +280,7 @@ impl MappedFile {
         if offset >= self.size() || !offset.is_multiple_of(BLOCK as u64) {
             return Err(Error::InvalidPath);
         }
-        let mut fs = Ext4 {
-            disk,
-            mount: self.mount,
-        };
-        let done = fs.read_data(&self.inode, offset, page)?;
+        let done = self.read_at(disk, offset, page)?;
         page[done..].fill(0);
         Ok(())
     }

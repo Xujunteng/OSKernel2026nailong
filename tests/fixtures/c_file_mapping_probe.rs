@@ -110,6 +110,12 @@ fn check_ext4_mapping() {
 
     let image = map(fd, LENGTH, RW, PRIVATE, 43);
     let target = checked(syscall(222, [0, 2 * PAGE, RW, PRIVATE, fd, 3 * PAGE]), 44);
+    // An unaligned disk read that hits a guard must commit the first user
+    // page and report a one-byte short read.
+    expect(syscall(226, [target + PAGE, PAGE, 0, 0, 0, 0]), 0, 165);
+    expect(syscall(67, [fd, target + PAGE - 1, 2, 23, 0, 0]), 1, 166);
+    expect(byte(target + PAGE - 1), ext4_byte(23), 167);
+    expect(syscall(226, [target + PAGE, PAGE, RW, 0, 0, 0]), 0, 168);
     // Populate a file-backed copyout buffer while a VFS read is in progress.
     expect(syscall(67, [fd, target + PAGE - 1, 2, 23, 0, 0]), 2, 45);
     expect(byte(target + PAGE - 1), ext4_byte(23), 46);
