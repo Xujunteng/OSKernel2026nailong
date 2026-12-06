@@ -76,14 +76,11 @@ fn try_wait(request: &Request) -> Result<Option<isize>, isize> {
         let code = exited.exit_code;
         let times = exited.cpu_times_with_retired_workers();
         drop(exited);
-        if let Output::WaitStatus(address) = request.output {
-            if request.usage != 0 {
-                return Err(-95); // RV wait4 does not yet implement rusage.
-            }
-            if address != 0 {
-                let encoded = if code < 0 { -code } else { (code & 0xff) << 8 };
-                copy_to_user(token, address as *mut u8, &encoded.to_ne_bytes()).ok_or(-14isize)?;
-            }
+        if let Output::WaitStatus(address) = request.output
+            && address != 0
+        {
+            let encoded = if code < 0 { -code } else { (code & 0xff) << 8 };
+            copy_to_user(token, address as *mut u8, &encoded.to_ne_bytes()).ok_or(-14isize)?;
         }
         if request.flags & WNOWAIT == 0 {
             RUN.exclusive_access()
@@ -92,17 +89,17 @@ fn try_wait(request: &Request) -> Result<Option<isize>, isize> {
             inner.children.remove(index);
             inner.cpu_times.reap(times);
         }
+        // Both wait calls copy rusage after collecting the exit. WNOWAIT
+        // reports the same snapshot without charging the parent or reaping.
+        if request.usage != 0 {
+            let bytes = crate::linux_times::rusage(
+                times.user.saturating_add(times.children_user),
+                times.system.saturating_add(times.children_system),
+                crate::timer::frequency() as u64,
+            );
+            copy_to_user(token, request.usage as *mut u8, &bytes).ok_or(-14isize)?;
+        }
         if let Output::SignalInfo(address) = request.output {
-            // waitid consumes the child before copying to userspace, unless
-            // WNOWAIT was requested. A failed copy must preserve that ordering.
-            if request.usage != 0 {
-                let bytes = crate::linux_times::rusage(
-                    times.user.saturating_add(times.children_user),
-                    times.system.saturating_add(times.children_system),
-                    crate::timer::frequency() as u64,
-                );
-                copy_to_user(token, request.usage as *mut u8, &bytes).ok_or(-14isize)?;
-            }
             signals::write_waitid_info(token, address, Some((pid, code)))?;
             return Ok(Some(0));
         }

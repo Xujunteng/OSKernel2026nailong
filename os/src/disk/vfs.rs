@@ -18,6 +18,8 @@ mod mount;
 mod pipe;
 #[path = "vfs/procfs.rs"]
 mod procfs;
+#[cfg(target_arch = "riscv64")]
+pub(crate) use procfs::ProcStat;
 #[path = "vfs/runtime.rs"]
 mod runtime;
 use pipe::{IoError, IoResult, PIPE_BUF, Pipes};
@@ -543,15 +545,15 @@ impl FileState {
     }
 
     /// The task table is copied on demand for calls that can inspect procfs.
-    #[cfg(target_arch = "loongarch64")]
+    #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
     pub(crate) fn needs_proc_snapshot(&self, syscall: usize, fd: usize) -> bool {
         match syscall {
             // Descriptor management and readiness do not inspect procfs.
             23..=25 | 57 | 59 | 73 | 199 => false,
-            // Only regular and special nodes can route through procfs.
-            63..=70 => self
-                .open_file(fd)
-                .is_ok_and(|(_, file)| matches!(file.object, Object::Node(_))),
+            // Data transfers need fresh process data only for a procfs node.
+            63..=70 => self.open_file(fd).is_ok_and(
+                |(_, file)| matches!(file.object, Object::Node(inode) if procfs::is_proc(inode)),
+            ),
             _ => true,
         }
     }

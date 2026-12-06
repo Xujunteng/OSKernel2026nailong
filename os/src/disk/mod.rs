@@ -22,7 +22,7 @@ pub(crate) use rv_vfs::{
 #[cfg(feature = "disk-suite")]
 pub(crate) use vfs::memory::MemoryPages;
 #[cfg(feature = "disk-suite")]
-pub(crate) use vfs::{MAX_FDS, PROC_PID_MAX};
+pub(crate) use vfs::{FileState, MAX_FDS, PROC_PID_MAX, ProcStat};
 
 use crate::sync::UPSafeCell;
 use lazy_static::lazy_static;

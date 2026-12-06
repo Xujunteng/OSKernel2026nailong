@@ -43,6 +43,10 @@ pub struct TaskControlBlockInner {
     pub(crate) scheduling: super::disk_suite::sched::Scheduling,
     #[cfg(feature = "disk-suite")]
     pub cpu_times: crate::linux_times::CpuTimes,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) started_at: u64,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) comm: [u8; 15],
     /// User/system ticks from already-exited workers, owned by the group leader.
     #[cfg(feature = "disk-suite")]
     pub(crate) retired_worker_ticks: (u64, u64),
@@ -167,11 +171,15 @@ impl TaskControlBlock {
                     #[cfg(feature = "disk-suite")]
                     scheduling: Default::default(),
                     #[cfg(feature = "disk-suite")]
+                    comm: [0; 15],
+                    #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
                     #[cfg(feature = "disk-suite")]
                     retired_worker_ticks: (0, 0),
                     #[cfg(feature = "disk-suite")]
                     cpu_interval_start: 0,
+                    #[cfg(feature = "disk-suite")]
+                    started_at: crate::timer::get_time() as u64,
                     #[cfg(feature = "disk-suite")]
                     clear_child_tid: 0,
                     #[cfg(feature = "disk-suite")]
@@ -296,11 +304,15 @@ impl TaskControlBlock {
                     #[cfg(feature = "disk-suite")]
                     scheduling: parent.scheduling.child(),
                     #[cfg(feature = "disk-suite")]
+                    comm: parent.comm,
+                    #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
                     #[cfg(feature = "disk-suite")]
                     retired_worker_ticks: (0, 0),
                     #[cfg(feature = "disk-suite")]
                     cpu_interval_start: 0,
+                    #[cfg(feature = "disk-suite")]
+                    started_at: crate::timer::get_time() as u64,
                     #[cfg(feature = "disk-suite")]
                     clear_child_tid: 0,
                     #[cfg(feature = "disk-suite")]

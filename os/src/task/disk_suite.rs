@@ -71,6 +71,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         threads::stop_siblings(&RUN.exclusive_access(), &task);
         robust::cleanup(&task);
         task.replace_image(image, sp, entry);
+        task.inner_exclusive_access().comm = disk::ProcStat::command(path);
         task.membership.did_exec();
         disk::commit_exec(identity);
         Ok(())
@@ -80,6 +81,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
 struct Run {
     // This boot-stack supervisor creates each disk process and owns it until reap.
     pid: Arc<PidHandle>,
+    started_at: u64,
     child: Option<Arc<TaskControlBlock>>,
     descendants: Vec<Arc<TaskControlBlock>>,
     outcome: Option<Outcome>,
@@ -115,6 +117,7 @@ lazy_static! {
     // SAFETY: the boot stack and this hart's trap handler take short, disjoint borrows.
     static ref RUN: UPSafeCell<Run> = unsafe { UPSafeCell::new(Run {
         pid: Arc::new(pid_alloc()),
+        started_at: timer::get_time() as u64,
         child: None,
         descendants: Vec::new(),
         outcome: None,
@@ -171,6 +174,7 @@ fn run_case(case: &Case) -> Outcome {
         Ok(task) => task,
         Err(error) => return Outcome::Load(error),
     };
+    task.inner_exclusive_access().comm = disk::ProcStat::command(case.path);
     disk::commit_exec(identity);
     let task = Arc::new(task);
     {

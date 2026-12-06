@@ -32,9 +32,21 @@ fn timeval_us(seconds: i64, micros: i64) -> i64 {
     seconds * 1_000_000 + micros
 }
 
+#[cfg(target_arch = "riscv64")]
+fn children_usage_us() -> [i64; 2] {
+    let mut usage = [-1i64; 18];
+    check(sys(165, -1, usage.as_mut_ptr() as isize, 0) == 0, 119);
+    [
+        timeval_us(usage[0], usage[1]),
+        timeval_us(usage[2], usage[3]),
+    ]
+}
+
 pub(super) fn verify() {
     let gate = pipe();
     let before = times();
+    #[cfg(target_arch = "riscv64")]
+    let before_us = children_usage_us();
     let child = fork();
     if child == 0 {
         receive(gate[0]);
@@ -59,6 +71,13 @@ pub(super) fn verify() {
     check(status == -1 && usage == [-1; 19], 107);
     send(gate[1]);
 
+    // Observe the exit without transferring its usage to the waiting parent.
+    const WEXITED_WNOWAIT: isize = 4 | 0x0100_0000;
+    check(sys4(95, 1, child, 0, WEXITED_WNOWAIT) == 0, 120);
+    check(times()[2..] == before[2..], 121);
+    #[cfg(target_arch = "riscv64")]
+    check(children_usage_us() == before_us, 122);
+
     check(sys4(260, child, -1, 0, usage_ptr) == -14, 108);
     check(times()[2..] == before[2..], 109);
     check(
@@ -79,7 +98,19 @@ pub(super) fn verify() {
     check((user_ticks * 10_000 - user).abs() <= 10_000, 113);
     check((system_ticks * 10_000 - system).abs() <= 10_000, 114);
     check(wait(child, 0).0 == -10 && times()[2..] == after[2..], 115);
-    check(writeln!(Stdout, "LA wait4 rusage user_us={user} system_us={system} children_user_ticks={user_ticks} children_system_ticks={system_ticks}").is_ok(), 116);
+    #[cfg(target_arch = "riscv64")]
+    {
+        // Both interfaces round down to microseconds. Subtracting two cumulative
+        // values can therefore differ from this child's rounded value by one.
+        let after_us = children_usage_us();
+        check((after_us[0] - before_us[0] - user).abs() <= 1, 123);
+        check((after_us[1] - before_us[1] - system).abs() <= 1, 124);
+    }
+    #[cfg(target_arch = "riscv64")]
+    let arch = "RV";
+    #[cfg(target_arch = "loongarch64")]
+    let arch = "LA";
+    check(writeln!(Stdout, "{arch} wait4 rusage user_us={user} system_us={system} children_user_ticks={user_ticks} children_system_ticks={system_ticks}").is_ok(), 116);
     let bad_usage = fork();
     if bad_usage == 0 {
         finish(49);

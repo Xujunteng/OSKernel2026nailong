@@ -50,7 +50,7 @@ impl Membership {
         self.0.exclusive_access().pgid.0
     }
 
-    fn sid(&self) -> usize {
+    pub(super) fn sid(&self) -> usize {
         self.0.exclusive_access().sid.0
     }
 }
