@@ -19,6 +19,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--expect-execve", action="store_true")
     parser.add_argument("--record-locks", action="store_true")
+    parser.add_argument("--hard-links", action="store_true")
     args = parser.parse_args()
     root = args.checkout.resolve(strict=True)
     out = args.output.resolve()
@@ -47,6 +48,7 @@ def main():
                             *(f"-Clink-arg={flag}" for flag in flags),
                             *(["--cfg", mode] if mode else []),
                             *(["--cfg", "record_locks"] if args.record_locks else []),
+                            *(["--cfg", "hard_links"] if args.hard_links else []),
                             str(fixture), "-o", str(elf)], check=True)
             if mode != "exec_child":
                 data = elf.read_bytes()

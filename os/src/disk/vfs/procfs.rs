@@ -288,6 +288,13 @@ impl Processes {
             .any(|exe| check(exe.inode))
     }
 
+    pub(super) fn keeps_dentry(&self, entry: super::ram::Entry) -> bool {
+        self.images
+            .iter()
+            .filter_map(|task| task.exe)
+            .any(|exe| exe.entry == Some(entry))
+    }
+
     pub(super) fn inherit_executable(&mut self, parent: usize, child: usize, pid: usize) {
         if let Some(exe) = self.images[parent].exe {
             self.images[child].exe = Some(exe);
@@ -521,7 +528,7 @@ impl FileState {
         let old = self.proc.images[slot].exe.replace(identity);
         self.proc.bind_executable(slot, self.processes[slot].pid);
         if let Some(old) = old {
-            self.collect(old.inode);
+            self.collect_dentry(old.entry, old.inode);
         }
     }
 }

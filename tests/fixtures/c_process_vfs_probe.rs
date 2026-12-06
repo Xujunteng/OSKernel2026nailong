@@ -321,6 +321,8 @@ fn locked_mapping() {
 extern "C" fn _start() -> ! {
     chdir(c"/parent", 1);
     large_transfer();
+    #[cfg(hard_links)]
+    check_hard_links();
     check_flock();
     #[cfg(record_locks)]
     check_record_locks();
@@ -568,6 +570,82 @@ extern "C" fn _start() -> ! {
     }
     marker(b"VFS review execve retained cwd and ordinary fd and closed CLOEXEC\n");
     finish(0)
+}
+
+#[cfg(all(hard_links, not(any(exec_parent, exec_child))))]
+fn check_hard_links() {
+    let original = c"link-original";
+    let alias = c"link-alias";
+    let moved = c"/child/link-moved";
+    let symbolic = c"link-symbolic";
+    let copied_link = c"link-symbolic-copy";
+    let followed = c"link-followed";
+
+    let at = |path: &core::ffi::CStr| path.as_ptr() as usize;
+    let link = |old, new, flags| sys(37, [CWD, at(old), CWD, at(new), flags, 0]);
+    let unlink = |path| sys(35, [CWD, at(path), 0, 0, 0, 0]);
+    let stat = |fd| {
+        let mut stat = [0u8; 128];
+        expect(
+            sys(80, [fd, stat.as_mut_ptr() as usize, 0, 0, 0, 0]),
+            0,
+            212,
+        );
+        (
+            u64::from_le_bytes(stat[8..16].try_into().unwrap()),
+            u32::from_le_bytes(stat[20..24].try_into().unwrap()),
+        )
+    };
+
+    let fd = file(original, 0o102, 212);
+    expect(link(original, alias, 0), 0, 213);
+    let other = file(alias, 2, 213);
+    if stat(fd) != stat(other) || stat(fd).1 != 2 {
+        finish(214);
+    }
+    expect(sys(64, [fd, b"R".as_ptr() as usize, 1, 0, 0, 0]), 1, 215);
+    read(other, b'R', 215);
+    expect(sys(38, [CWD, at(alias), CWD, at(moved), 0, 0]), 0, 216);
+    expect(open(alias, 0), -2, 216);
+    expect(sys(38, [CWD, at(original), CWD, at(moved), 0, 0]), 0, 217);
+    if stat(fd).1 != 2 {
+        finish(217);
+    }
+    expect(sys(36, [at(original), CWD, at(symbolic), 0, 0, 0]), 0, 218);
+    expect(link(symbolic, followed, 0x400), 0, 218);
+    expect(link(symbolic, copied_link, 0), 0, 219);
+    let mut data = [0u8; 32];
+    expect(
+        sys(
+            78,
+            [
+                CWD,
+                at(copied_link),
+                data.as_mut_ptr() as usize,
+                data.len(),
+                0,
+                0,
+            ],
+        ),
+        original.to_bytes().len() as isize,
+        219,
+    );
+    if &data[..original.to_bytes().len()] != original.to_bytes() || stat(fd).1 != 3 {
+        finish(219);
+    }
+    expect(unlink(original), 0, 220);
+    expect(unlink(moved), 0, 220);
+    if stat(other).1 != 1 {
+        finish(220);
+    }
+    expect(unlink(followed), 0, 221);
+    if stat(fd).1 != 0 || stat(fd).0 != stat(other).0 {
+        finish(221);
+    }
+    expect(sys(62, [other, 0, 0, 0, 0, 0]), 0, 222);
+    read(other, b'R', 222);
+    close(fd, 222);
+    close(other, 222);
 }
 
 #[cfg(record_locks)]

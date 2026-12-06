@@ -31,7 +31,7 @@ impl FileState {
         let replaced = match self.lookup(fs, dir, name) {
             Ok(meta) if meta.inode < FIRST_INODE => return Err(EROFS),
             Ok(meta) if meta.mode == 0o100600 && meta.links == 1 && meta.uid == 0 => {
-                Some(meta.inode)
+                Some((self.ram_entry(dir, name)?, meta.inode))
             }
             Ok(_) => return Err(-13),
             Err(ENOENT) => None,
@@ -43,16 +43,24 @@ impl FileState {
         let staged = self.ram.borrow_mut().add(dir, b"", 0o100600)?;
         let result = {
             let mut ram = self.ram.borrow_mut();
-            ram.write(staged, 0, bytes)
-                .and_then(|_| ram.rename(staged, dir, name, replaced))
+            ram.write(staged, 0, bytes).and_then(|_| {
+                ram.rename(
+                    super::ram::Entry::node(staged),
+                    dir,
+                    name,
+                    replaced.map(|(entry, _)| entry),
+                )
+            })
         };
         if let Err(error) = result {
-            self.ram.borrow_mut().detach(staged)?;
+            self.ram
+                .borrow_mut()
+                .detach(super::ram::Entry::node(staged))?;
             self.collect(staged);
             return Err(error);
         }
-        if let Some(previous) = replaced {
-            self.collect(previous);
+        if let Some((entry, inode)) = replaced {
+            self.collect_dentry(Some(entry), inode);
         }
         Ok(())
     }

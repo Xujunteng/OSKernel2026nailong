@@ -7,6 +7,8 @@ use core::{cell::RefCell, num::NonZeroU16, time::Duration};
 mod coredump;
 #[path = "vfs/dir_index.rs"]
 mod dir_index;
+#[path = "vfs/link.rs"]
+mod link;
 use dir_index::DirIndex;
 #[path = "vfs/fat.rs"]
 mod fat;
@@ -188,6 +190,7 @@ impl Fd {
 #[derive(Clone, Copy)]
 pub(crate) struct ExecIdentity {
     inode: u32,
+    entry: Option<ram::Entry>,
     parent: u32,
     name: [u8; 255],
     len: u8,
@@ -526,7 +529,7 @@ impl FileState {
         let cwd = self.processes[self.active].cwd;
         self.processes[self.active] = ProcessFiles::EMPTY;
         if let Some(exe) = self.proc.drop_executable(self.active) {
-            self.collect(exe.inode);
+            self.collect_dentry(exe.entry, exe.inode);
         }
         self.collect(cwd);
     }
@@ -592,7 +595,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 29 | 32 | 34..=36 | 38..=40 | 43..=49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 199 | 276 | 286 | 287 | 291 | 452)
+        matches!(id, 17 | 23..=25 | 29 | 32 | 34..=40 | 43..=49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 199 | 276 | 286 | 287 | 291 | 452)
     }
 
     #[cfg(test)]
@@ -718,6 +721,7 @@ impl FileState {
             34 => self.mkdir::<U, R>(fs, a, b, c as u16),
             35 => self.unlink::<U, R>(fs, a, b, c),
             36 => self.symlink_at::<U, R>(fs, a, b, c),
+            37 => self.link_at::<U, R>(fs, a, b, c, d, e as u32),
             38 | 276 => self.rename::<U, R>(fs, a, b, c, d, if id == 38 { 0 } else { e }),
             39 => self.unmount::<U, R>(fs, a, b),
             40 => self.mount::<U, R>(fs, a, b, c, d, e),
@@ -1316,6 +1320,7 @@ impl FileState {
     ) -> Result<ExecIdentity> {
         let mut identity = ExecIdentity {
             inode: 0,
+            entry: None,
             parent: 0,
             name: [0; 255],
             len: 0,
@@ -1406,6 +1411,11 @@ impl FileState {
             if end == len {
                 if let Some(identity) = identity {
                     identity.inode = meta.inode;
+                    identity.entry = if meta.inode >= FIRST_INODE {
+                        Some(self.ram_entry(parent, name)?)
+                    } else {
+                        None
+                    };
                     identity.parent = parent;
                     identity.len = name.len() as u8;
                     identity.name[..name.len()].copy_from_slice(name);
@@ -1457,6 +1467,20 @@ impl FileState {
             return Err(EROFS);
         }
         Ok((parent.inode, name.as_bytes()))
+    }
+
+    fn ram_entry(&self, parent: u32, name: &[u8]) -> Result<ram::Entry> {
+        self.ram.borrow().entry(parent, name).ok_or(ENOENT)
+    }
+
+    fn collect_dentry(&mut self, entry: Option<ram::Entry>, inode: u32) {
+        if let Some(entry) = entry.filter(|entry| !self.proc.keeps_dentry(*entry)) {
+            let parent = self.ram.borrow_mut().collect_alias(entry);
+            if let Some(parent) = parent {
+                self.collect(parent);
+            }
+        }
+        self.collect(inode);
     }
 
     fn collect(&mut self, mut inode: u32) {
@@ -1527,7 +1551,7 @@ impl FileState {
         // directory and a currently missing target is valid.
         let written = self.ram.borrow_mut().write(inode, 0, target.as_bytes());
         if let Err(error) = written {
-            self.ram.borrow_mut().detach(inode)?;
+            self.ram.borrow_mut().detach(ram::Entry::node(inode))?;
             self.collect(inode);
             return Err(error);
         }
@@ -1560,8 +1584,9 @@ impl FileState {
         if directory && self.ram.borrow().children(meta.inode, 0).next().is_some() {
             return Err(ENOTEMPTY);
         }
-        self.ram.borrow_mut().detach(meta.inode)?;
-        self.collect(meta.inode);
+        let entry = self.ram_entry(parent, name)?;
+        self.ram.borrow_mut().detach(entry)?;
+        self.collect_dentry(Some(entry), meta.inode);
         Ok(0)
     }
 
@@ -2438,10 +2463,9 @@ impl FileState {
         output: &mut [u8],
     ) -> Result<usize> {
         let ram;
-        let (parent, name, linked) = if exe.inode >= FIRST_INODE {
+        let (parent, name, linked) = if let Some(entry) = exe.entry {
             ram = self.ram.borrow();
-            let (name, linked) = ram.entry_name(exe.inode)?;
-            (ram.parent(exe.inode)?, name, linked)
+            ram.entry_location(entry)
         } else {
             (exe.parent, &exe.name[..usize::from(exe.len)], true)
         };

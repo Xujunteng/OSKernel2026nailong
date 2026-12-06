@@ -2,6 +2,7 @@
 //! Bounded, volatile workspace for newly created files and directories.
 use super::Metadata;
 use super::{EINVAL, ENOENT, Result};
+use alloc::vec::Vec;
 use core::cell::{Ref, RefCell, RefMut, UnsafeCell};
 use core::ops::Range;
 
@@ -57,15 +58,60 @@ impl FilePage {
     }
 }
 
-struct Node {
-    live: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Entry(usize);
+
+impl Entry {
+    pub(super) fn node(inode: u32) -> Self {
+        debug_assert!(inode >= FIRST_INODE);
+        Self((inode - FIRST_INODE) as usize)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Dentry {
     linked: bool,
     parent: u32,
-    mode: u16,
-    uid: u32,
-    gid: u32,
     name_len: u8,
     name: [u8; 255],
+}
+
+impl Dentry {
+    const EMPTY: Self = Self {
+        linked: false,
+        parent: 0,
+        name_len: 0,
+        name: [0; 255],
+    };
+
+    fn new(parent: u32, name: &[u8]) -> Result<Self> {
+        let mut entry = Self {
+            linked: true,
+            parent,
+            ..Self::EMPTY
+        };
+        entry.name_len = name.len().try_into().map_err(|_| EINVAL)?;
+        entry.name[..name.len()].copy_from_slice(name);
+        Ok(entry)
+    }
+
+    fn name(&self) -> &[u8] {
+        &self.name[..usize::from(self.name_len)]
+    }
+}
+
+struct Alias {
+    inode: u32,
+    location: Dentry,
+}
+
+struct Node {
+    live: bool,
+    location: Dentry,
+    mode: u16,
+    links: u16,
+    uid: u32,
+    gid: u32,
     size: usize,
     mapping_id: u64,
     mappings: usize,
@@ -77,23 +123,17 @@ struct Node {
 impl Node {
     const EMPTY: Self = Self {
         live: false,
-        linked: false,
-        parent: 0,
+        location: Dentry::EMPTY,
         mode: 0,
+        links: 0,
         uid: 0,
         gid: 0,
-        name_len: 0,
-        name: [0; 255],
         size: 0,
         mapping_id: 0,
         mappings: 0,
         times: [(0, 0); 3],
         pages: [0; MAX_FILE_PAGES],
     };
-
-    fn name(&self) -> &[u8] {
-        &self.name[..usize::from(self.name_len)]
-    }
 
     // A mapped writer can touch bytes after EOF in the final partial page.
     // If ftruncate or a sparse write later exposes those bytes, the new file
@@ -166,6 +206,7 @@ impl RamStorage {
 
 pub(super) struct Ram {
     nodes: [Node; SLOTS],
+    aliases: Vec<Option<Alias>>,
     allocated: [bool; PAGE_COUNT],
     pool: &'static FilePages,
     pins: [u32; PAGE_COUNT],
@@ -181,6 +222,7 @@ impl Ram {
     pub(super) const fn new(pool: &'static mut FilePages) -> Self {
         Self {
             nodes: [const { Node::EMPTY }; SLOTS],
+            aliases: Vec::new(),
             allocated: [false; PAGE_COUNT],
             pool,
             pins: [0; PAGE_COUNT],
@@ -216,6 +258,7 @@ impl Ram {
         self.retired.fill(false);
         self.disk_keys.fill(None);
         self.allocated.fill(false);
+        self.aliases.clear();
         for node in &mut self.nodes {
             *node = Node::EMPTY;
         }
@@ -237,11 +280,28 @@ impl Ram {
         node.live.then_some(node).ok_or(ENOENT)
     }
 
-    pub(super) fn child(&self, parent: u32, name: &[u8]) -> Option<u32> {
+    pub(super) fn entry(&self, parent: u32, name: &[u8]) -> Option<Entry> {
+        let matches =
+            |entry: &Dentry| entry.linked && entry.parent == parent && entry.name() == name;
         self.nodes
             .iter()
-            .position(|node| node.linked && node.parent == parent && node.name() == name)
-            .map(Self::inode)
+            .position(|node| matches(&node.location))
+            .map(Entry)
+            .or_else(|| {
+                self.aliases
+                    .iter()
+                    .position(|alias| alias.as_ref().is_some_and(|alias| matches(&alias.location)))
+                    .map(|index| Entry(index + SLOTS))
+            })
+    }
+
+    pub(super) fn child(&self, parent: u32, name: &[u8]) -> Option<u32> {
+        let Entry(index) = self.entry(parent, name)?;
+        Some(if index < SLOTS {
+            Self::inode(index)
+        } else {
+            self.aliases[index - SLOTS].as_ref()?.inode
+        })
     }
 
     pub(super) fn children(
@@ -249,20 +309,31 @@ impl Ram {
         parent: u32,
         start: usize,
     ) -> impl Iterator<Item = (usize, u32, u8, &[u8])> {
-        self.nodes
+        let nodes = self
+            .nodes
             .iter()
             .enumerate()
             .skip(start)
-            .filter(move |(_, node)| node.linked && node.parent == parent)
-            .map(|(index, node)| {
-                let kind = (node.mode >> 12) as u8; // Linux DT_* matches the file-type nibble.
-                (index, Self::inode(index), kind, node.name())
-            })
+            .map(|(index, node)| (index, Self::inode(index), node.mode, &node.location));
+        let aliases = self
+            .aliases
+            .iter()
+            .enumerate()
+            .skip(start.saturating_sub(SLOTS))
+            .filter_map(|(index, alias)| {
+                let alias = alias.as_ref()?;
+                let mode = self.get(alias.inode).ok()?.mode;
+                Some((SLOTS + index, alias.inode, mode, &alias.location))
+            });
+        nodes
+            .chain(aliases)
+            .filter(move |(_, _, _, entry)| entry.linked && entry.parent == parent)
+            .map(|(index, inode, mode, entry)| (index, inode, (mode >> 12) as u8, entry.name()))
     }
 
     pub(super) fn add(&mut self, parent: u32, name: &[u8], mode: u16) -> Result<u32> {
         self.check_parent(parent)?;
-        let name_len = u8::try_from(name.len()).map_err(|_| EINVAL)?;
+        let location = Dentry::new(parent, name)?;
         let index = self
             .nodes
             .iter()
@@ -270,20 +341,49 @@ impl Ram {
             .ok_or(ENOSPC)?;
         let node = &mut self.nodes[index];
         node.live = true;
-        node.linked = true;
-        node.parent = parent;
+        node.location = location;
         node.mode = mode;
-        node.name_len = name_len;
-        node.name[..name.len()].copy_from_slice(name);
+        node.links = 1;
         Ok(Self::inode(index))
     }
 
+    pub(super) fn link(
+        &mut self,
+        inode: u32,
+        parent: u32,
+        name: &[u8],
+        now: Option<(i64, u32)>,
+    ) -> Result<()> {
+        self.check_parent(parent)?;
+        let links = self.get(inode)?.links;
+        if links == 0 {
+            return Err(ENOENT);
+        }
+        let links = links.checked_add(1).ok_or(-31isize)?; // EMLINK
+        let alias = Alias {
+            inode,
+            location: Dentry::new(parent, name)?,
+        };
+        let node = &mut self.nodes[Self::index(inode)?];
+        if let Some(slot) = self.aliases.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(alias);
+        } else {
+            self.aliases.try_reserve(1).map_err(|_| ENOSPC)?;
+            self.aliases.push(Some(alias));
+        }
+        node.links = links;
+        if let Some(now) = now {
+            node.times[2] = now;
+        }
+        Ok(())
+    }
+
     pub(super) fn parent(&self, inode: u32) -> Result<u32> {
-        Ok(self.get(inode)?.parent)
+        Ok(self.get(inode)?.location.parent)
     }
 
     fn check_parent(&self, inode: u32) -> Result<()> {
-        if inode >= FIRST_INODE && !self.get(inode)?.linked {
+        if inode >= FIRST_INODE && !self.get(inode)?.location.linked {
             return Err(ENOENT);
         }
         Ok(())
@@ -291,22 +391,17 @@ impl Ram {
 
     pub(super) fn rename(
         &mut self,
-        inode: u32,
+        entry: Entry,
         parent: u32,
         name: &[u8],
-        replaced: Option<u32>,
+        replaced: Option<Entry>,
     ) -> Result<()> {
         self.check_parent(parent)?;
-        self.get(inode)?;
-        let source = Self::index(inode)?;
-        let name_len = u8::try_from(name.len()).map_err(|_| EINVAL)?;
+        let location = Dentry::new(parent, name)?;
         if let Some(target) = replaced {
             self.detach(target)?;
         }
-        let node = &mut self.nodes[source];
-        node.parent = parent;
-        node.name_len = name_len;
-        node.name[..name.len()].copy_from_slice(name);
+        *self.entry_mut(entry) = location;
         Ok(())
     }
 
@@ -320,35 +415,74 @@ impl Ram {
         Ok(())
     }
 
-    pub(super) fn exchange(&mut self, source: u32, target: u32) -> Result<()> {
-        self.linked_name(source)?;
-        self.linked_name(target)?;
-        if source != target {
-            let [source, target] = self
-                .nodes
-                .get_disjoint_mut([Self::index(source)?, Self::index(target)?])
-                .map_err(|_| EINVAL)?;
-            core::mem::swap(&mut source.parent, &mut target.parent);
-            core::mem::swap(&mut source.name_len, &mut target.name_len);
-            core::mem::swap(&mut source.name, &mut target.name);
-        }
-        Ok(())
+    pub(super) fn exchange(&mut self, source: Entry, target: Entry) {
+        let source_name = *self.entry_mut(source);
+        let target_name = *self.entry_mut(target);
+        *self.entry_mut(source) = target_name;
+        *self.entry_mut(target) = source_name;
+    }
+
+    pub(super) fn entry_location(&self, Entry(index): Entry) -> (u32, &[u8], bool) {
+        let location = if index < SLOTS {
+            &self.nodes[index].location
+        } else {
+            &self.aliases[index - SLOTS]
+                .as_ref()
+                .expect("held alias")
+                .location
+        };
+        (location.parent, location.name(), location.linked)
     }
 
     pub(super) fn entry_name(&self, inode: u32) -> Result<(&[u8], bool)> {
-        let node = self.get(inode)?;
-        Ok((node.name(), node.linked))
+        let location = &self.get(inode)?.location;
+        Ok((location.name(), location.linked))
     }
 
     pub(super) fn linked_name(&self, inode: u32) -> Result<&[u8]> {
-        let node = self.get(inode)?;
-        node.linked.then_some(node.name()).ok_or(ENOENT)
+        let (name, linked) = self.entry_name(inode)?;
+        linked.then_some(name).ok_or(ENOENT)
     }
 
-    pub(super) fn detach(&mut self, inode: u32) -> Result<()> {
-        self.get(inode)?;
-        self.nodes[Self::index(inode)?].linked = false;
+    fn entry_mut(&mut self, Entry(index): Entry) -> &mut Dentry {
+        if index < SLOTS {
+            &mut self.nodes[index].location
+        } else {
+            &mut self.aliases[index - SLOTS]
+                .as_mut()
+                .expect("live alias")
+                .location
+        }
+    }
+
+    pub(super) fn detach(&mut self, entry: Entry) -> Result<()> {
+        let Entry(index) = entry;
+        let inode = if index < SLOTS {
+            Self::inode(index)
+        } else {
+            self.aliases[index - SLOTS]
+                .as_ref()
+                .expect("live alias")
+                .inode
+        };
+        let location = self.entry_mut(entry);
+        if !location.linked {
+            return Err(ENOENT);
+        }
+        location.linked = false;
+        self.nodes[Self::index(inode)?].links -= 1;
         Ok(())
+    }
+
+    pub(super) fn collect_alias(&mut self, Entry(index): Entry) -> Option<u32> {
+        let slot = self.aliases.get_mut(index.checked_sub(SLOTS)?)?;
+        let entry = &slot.as_ref()?.location;
+        if entry.linked {
+            return None;
+        }
+        let parent = entry.parent;
+        *slot = None;
+        Some(parent)
     }
 
     pub(super) fn collect(&mut self, inode: u32) -> Option<u32> {
@@ -356,12 +490,17 @@ impl Ram {
         if self
             .nodes
             .iter()
-            .any(|node| node.live && node.parent == inode)
+            .any(|node| node.live && node.location.parent == inode)
+            || self
+                .aliases
+                .iter()
+                .flatten()
+                .any(|alias| alias.location.parent == inode)
         {
             return None;
         }
         let node = &mut self.nodes[index];
-        if node.live && !node.linked && node.mappings == 0 {
+        if node.live && !node.location.linked && node.links == 0 && node.mappings == 0 {
             if node
                 .pages
                 .iter()
@@ -369,7 +508,7 @@ impl Ram {
             {
                 return None;
             }
-            let parent = node.parent;
+            let parent = node.location.parent;
             for &page in &node.pages {
                 if page != 0 {
                     self.allocated[usize::from(page - 1)] = false;
@@ -384,12 +523,10 @@ impl Ram {
     pub(super) fn metadata(&self, inode: u32) -> Result<Metadata> {
         let node = self.get(inode)?;
         let is_dir = node.mode & 0xf000 == 0x4000;
-        let links = if !node.linked {
-            0
-        } else if is_dir {
+        let links = if is_dir && node.location.linked {
             2 + self.children(inode, 0).filter(|entry| entry.2 == 4).count() as u16
         } else {
-            1
+            node.links
         };
         Ok(Metadata {
             inode,

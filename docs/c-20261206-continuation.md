@@ -118,3 +118,59 @@ python3 scripts/test-c-process-vfs.py --checkout "$PWD" --expect-execve --record
 ```
 
 本地证据在 `build/c-final-20261206/` 的 `original-before/rv`、`la-original-before/la`、`record-lock-after/rv`、`la-record-lock-after/la`、`record-lock-probe` 和 `record-lock-score-d1bb3a3c.json`。LA 构建在独立 checkout 运行，避免嵌套 checkout 重复加载上层 Cargo 链接参数。
+
+
+## RAM 硬链接
+
+双架构共享 `linkat`，按目标文件的 inode 共享内容、权限、锁、映射和链接数。额外名字用独立目录项存储，最后一个名称删除后，已有 fd、映射和执行文件引用仍按既有规则保留。移动、交换和删除按目录项定位。已打开的 fd 和 procfs 执行链接继续引用原对象。链接范围为可写 RAM；复用既有只读 EXT4 和 VFAT 路径。 [Linux linkat](https://man7.org/linux/man-pages/man2/link.2.html)
+
+| 原盘 musl ELF | RV | LA |
+| --- | --- | --- |
+| `link02` | ENOSYS → 2 TPASS，退出 0 | ENOSYS → 2 TPASS，退出 0 |
+| `link05` | ENOSYS → 新建 1,000 个硬链接，退出 0 | ENOSYS → 新建 1,000 个硬链接，退出 0 |
+| `fstat02` | 准备 TBROK → 5 TPASS，1 TFAIL，退出 1 | 准备 TBROK → 6 TPASS，退出 0 |
+
+RV `fstat02` 的 `st_nlink = 2` 断言通过。剩余断言将 174 号 `getuid` 的 ENOSYS 转成无符号 uid 后与 `st_uid` 比较，由 B 核对调用身份接口。LA 整题通过。`renameat201/202` 在两架构各保留 6/1 条 TPASS，退出 0。固定公开判分器对表内三题专项 RV 增加 8、LA 增加 9，包含 RV `fstat02` 已实际通过的部分断言。两项开发合计专项 RV +23、LA +24。
+
+独立用户态回归核对链接后的 inode、链接数、数据可见性、跨目录改名、同 inode 改名、符号链接的跟随选项和最后一个名称删除后的 fd 生命周期。与记录锁一起在 RV 和 LA 各两组均退出 0。宿主 EXT4/VFS 50 项、双架构正式配置 Clippy 和格式检查通过。原题与回归日志在 `links-before/`、`file-ltp/`、`links-confirmed/`、`links-probe-confirmed/`。公开判分记录为 `link-score-d1bb3a3c.json`。
+
+```sh
+python3 scripts/test-c-process-vfs.py --checkout "$PWD" --expect-execve --record-locks \
+  --hard-links --output "$OUT/links-probe"
+```
+
+原盘记录锁和硬链接的专项对照使用相同架构内存配置，两架构均为单核。LA 使用 1 GiB；RV 原盘 CLI 回放沿用该脚本默认的 128 MiB，独立容量探针使用 1 GiB。原盘在回放中按摘要核对，并以只读块设备打开。
+
+## mmap-corruption01 容量定位
+
+只读原盘 musl ELF 在 RV 和 LA 都复现访存异常，故障地址为 `0xffffffffffffffff`。原题对同一个新文件执行 `ftruncate(fd, 128 MiB)`，随后申请 128 MiB 的 `MAP_SHARED` 并直接 `memset`，中间没有检查两次返回值。原 ELF 的全局数据和调用点反汇编与该源码一致。 [原题 mmap-corruption01](https://github.com/oscomp/testsuits-for-oskernel/blob/4b40ee92e8b594fb20e3957ebc2f79ad43aca538/ltp-full-20240524/testcases/kernel/mem/mmapstress/mmap-corruption01.c)
+
+最小复现为新建 0600 的可写文件后调用以下接口。在固定工具链的独立容量探针中，RV 和 LA 得到同一组结果。
+
+| 调用 | RV 和 LA 实际结果 |
+| --- | --- |
+| `ftruncate(fd, 128UL << 20)` | `EFBIG` |
+| 任意有效可写 fd 上的 `mmap(NULL, 128UL << 20, PROT_READ \\| PROT_WRITE, MAP_SHARED, fd, 0)` | `ENOMEM` |
+| `mmap(NULL, 128UL << 20, PROT_READ \\| PROT_WRITE, MAP_PRIVATE \\| MAP_ANONYMOUS, -1, 0)` | `ENOMEM` |
+| 对同一文件截断到 4 KiB 并建立共享映射 | 成功，映射写入可立即由 `pread` 读出 |
+
+宿主 Linux 同样建立 128 MiB 共享映射，给每页写入哨兵，再从 fd 逐页读取对照。截断为零并增长后，逐页经旧映射读到零。双架构容量探针及 QEMU 均退出 0。证据在 `mmap-capacity-confirmed/` 和 `mmap-capacity-linux.log`，原题故障见 `original-before/rv/0034.serial`、`la-original-before/la/0034.serial`。原题退出前尚未取得有效 VMA，证据指向两层容量限制。
+
+- C 的 RAM 单文件上限为 4 MiB，全池为 8 MiB。该原题需要 128 MiB 的可写文件和足量驻留页。扩大后备容量须继续让 read/write、共享映射及截断使用同一页身份，并保留最后一个 pin 释放前的隔离。
+- B 的通用 mmap 窗口在 RV 为 64 MiB、LA 为 48 MiB。匿名探针独立确认同样上限。B 提供能容纳 128 MiB 单个 VMA 的接口后，C 可用同一探针核对文件后备容量。普通静态内存布局和物理内存边界由 A 配合核对。
+- LA 原 ELF 另记录 103 号 ENOSYS。B #33 的 `0af8ddc` 已分发相关定时器接口和双架构 133 号 `rt_sigsuspend`。候选 C 分支的故障、计时和信号结果分别保留，未把 B 的接口代码并入 #35。
+
+## 文件类剩余项及性能专项
+
+| 分类 | 原盘证据与负责人 |
+| --- | --- |
+| 原盘账户准备 | 两张原盘均无 `/etc/passwd`。`truncate03`、`mlock02`、`fchmod04`、`fchown03` 和 `fcntl18` 的后续块需要 `getpwnam("nobody")`。B 与测试准备方核对真实身份及凭据接口。 |
+| 原盘测试配置 | `ftruncate04` 和 `fcntl39` 找不到 `KCONFIG_PATH` 指定的配置、`/proc/config.gz` 或与 `uname` 版本匹配的模块目录或 boot 配置。 [LTP 配置查找](https://github.com/oscomp/testsuits-for-oskernel/blob/4b40ee92e8b594fb20e3957ebc2f79ad43aca538/ltp-full-20240524/lib/tst_kconfig.c) |
+| 原盘设备准备 | `fallocate04/05/06` 既有日志和本次 `chmod06`、`linkat02`、`sync01`、`utime01/05` 都止于设备准备。辅助盘已移出本轮。 |
+| 文件和平台接口 | `fcntl07`、`linkat01`、`fsync03` 需要命名 FIFO，`statx01` 先要求 `mknod`。这些是仍缺的文件接口。`fsync02` 先读取 `/proc/cpuinfo`，由 A 提供平台数据，VFS 再暴露真实视图。文件租约 `F_SETLEASE` 与 OFD 锁有各自 ABI，单独保留为后续扩题。 |
+| libc 行为 | RV 的固定 musl `readlinkat` 将用户传入的零长度改成 1 字节探测，随后把正返回值改成 0。原题的零长度断言因此失败。共享 VFS 的直接零长度请求走 EINVAL；原题其余五条断言在 RV、LA 都通过。 |
+| 已通过的文件接口回归 | 本次两架构原盘的 `chown01`、`fdatasync01/02`、`renameat202`、`unlinkat01` 退出 0。上轮已通过的默认和 KEEP_SIZE 预分配、向量 I/O、截断及映射回归见前文。 |
+
+BusyBox 原盘 musl 脚本两架构均退出 0，固定判分器各为 54/55。余项为 `kill 10`，本次路径、目录、重定向及管道的已执行评分项均通过。旧 RV 日志中停在文件命令中途的现象，在本次给原脚本留足来宾期限后未复现。
+
+既有 RV iozone 原脚本记录 20/20。LA musl 原脚本在 105 秒宿主单题限时内跑到 stride-read。将专项宿主单题限时设为 235 秒后，原脚本完整退出 0，QEMU 退出 0，固定判分器给 20/20，启动至关机墙钟 167.622 秒。两次保持原脚本及 ELF 参数，归为时限问题。日志在 `busybox/`、`iozone-la/` 和 `iozone-la-extended/`。本轮没有继续调整 I/O 性能。
