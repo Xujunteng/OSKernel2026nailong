@@ -154,6 +154,21 @@ impl TaskAddressSpace {
     }
 
     #[cfg(feature = "disk-suite")]
+    pub(crate) fn invalidate_file(&self, identity: u64, first: usize) {
+        if let Some(memory) = &self.memory {
+            let mut memory = memory.exclusive_access();
+            let MemorySet {
+                page_table,
+                guest_vm,
+                ..
+            } = &mut *memory;
+            if let Some(vm) = guest_vm {
+                vm.invalidate_file(page_table, identity, first);
+            }
+        }
+    }
+
+    #[cfg(feature = "disk-suite")]
     pub(crate) fn futex_key(
         &self,
         address: usize,

@@ -378,8 +378,9 @@ fn shared_file_pages_alias_syscalls_and_outlive_unlink_and_close() {
     assert_eq!(unsafe { page.add(4).read() }, 0);
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 46, [3, 0, 0, 0, 0, 0]),
-        -16
+        0
     );
+    assert_eq!(files.map_file_page(&mut fs, 3, 0, true).unwrap_err(), -6);
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 35, [cwd, 0, 0, 0, 0, 0]),
         0

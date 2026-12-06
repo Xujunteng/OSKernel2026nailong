@@ -273,6 +273,19 @@ pub(crate) fn parent_pid() -> isize {
     }
 }
 
+/// Shared thread address spaces may appear more than once in RUN. Revocation
+/// is idempotent, and this includes a live worker whose leader already exited.
+pub(crate) fn invalidate_file(file: u64, first: usize) {
+    let run = RUN.exclusive_access();
+    for task in run.tasks() {
+        task.inner_exclusive_access()
+            .memory_set
+            .invalidate_file(file, first);
+    }
+    // User SATP is inactive here. __restore flushes translations when it is
+    // installed, including for address spaces that are currently sleeping.
+}
+
 /// Publish the same process identities used by getppid, getpgid and getsid.
 pub(crate) fn publish_proc_tasks(files: &mut disk::FileState) {
     use crate::linux_times::clock_ticks;

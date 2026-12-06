@@ -169,6 +169,7 @@ pub(super) struct Ram {
     allocated: [bool; PAGE_COUNT],
     pool: &'static FilePages,
     pins: [u32; PAGE_COUNT],
+    retired: [bool; PAGE_COUNT],
     // Only immutable disk pages use this cache. Writable temporary files use
     // their native node page table for both syscalls and hardware mappings.
     disk_keys: [Option<(u32, u64)>; PAGE_COUNT],
@@ -183,6 +184,7 @@ impl Ram {
             allocated: [false; PAGE_COUNT],
             pool,
             pins: [0; PAGE_COUNT],
+            retired: [false; PAGE_COUNT],
             disk_keys: [None; PAGE_COUNT],
             generation: 0,
             next_mapping_id: 0,
@@ -211,6 +213,7 @@ impl Ram {
             .checked_add(1)
             .expect("file suite generation");
         self.pins.fill(0);
+        self.retired.fill(false);
         self.disk_keys.fill(None);
         self.allocated.fill(false);
         for node in &mut self.nodes {
@@ -545,25 +548,26 @@ impl Ram {
         Ok(())
     }
 
-    pub(super) fn truncate(&mut self, inode: u32, size: u64) -> Result<()> {
+    /// Return the mapped file identity and beginning of the invalidated
+    /// range. Detached pages with pins remain unavailable for reuse until
+    /// the VM has revoked each leaf and released its resident reference.
+    pub(super) fn truncate(&mut self, inode: u32, size: u64) -> Result<Option<(u64, usize)>> {
         self.get(inode)?;
         if size > (MAX_FILE_PAGES * BLOCK) as u64 {
             return Err(EFBIG);
         }
         let size = size as usize;
         let node = &mut self.nodes[Self::index(inode)?];
-        if size < node.size {
-            // Without cross-address-space PTE invalidation, removing an entire
-            // pinned page would let an old mapping address a recycled frame.
-            if node.pages[size.div_ceil(BLOCK)..]
-                .iter()
-                .any(|&p| p != 0 && self.pins[usize::from(p - 1)] != 0)
-            {
-                return Err(-16); // EBUSY
-            }
-            for page in &mut node.pages[size.div_ceil(BLOCK)..] {
+        let first = size.div_ceil(BLOCK);
+        let invalidation = if size < node.size {
+            for page in &mut node.pages[first..] {
                 if *page != 0 {
-                    self.allocated[usize::from(*page - 1)] = false;
+                    let slot = usize::from(*page - 1);
+                    if self.pins[slot] == 0 {
+                        self.allocated[slot] = false;
+                    } else {
+                        self.retired[slot] = true;
+                    }
                     *page = 0;
                 }
             }
@@ -574,10 +578,13 @@ impl Ram {
                         .edit(usize::from(page - 1), |data| data[size % BLOCK..].fill(0));
                 }
             }
-        }
+            (node.mappings != 0).then_some((node.mapping_id, first * BLOCK))
+        } else {
+            None
+        };
         node.zero_growth_gap(self.pool, size);
         node.size = size;
-        Ok(())
+        Ok(invalidation)
     }
 
     fn pin(&mut self, inode: u32, slot: usize) -> FilePage {
@@ -674,7 +681,8 @@ impl Ram {
         if self.pins[slot] != 0 {
             return None;
         }
-        if self.disk_keys[slot].take().is_some() {
+        let retired = core::mem::take(&mut self.retired[slot]);
+        if self.disk_keys[slot].take().is_some() || retired {
             self.allocated[slot] = false;
         }
         Some(page.inode)

@@ -30,3 +30,17 @@ mmap 保留文件来源、起始偏移和访问权限。首次硬件访问、内
 原盘 musl ELF `mmap01`、`mmap02`、`ftruncate01`、`ftruncate03` 在两架构分别为 1、1、2、4 条 TPASS，四项均为零 TFAIL、TBROK、TCONF，来宾退出 0。LA `mmap17` 1 条 TPASS，退出 0。RV `mmap17` 按版本检查 TCONF，退出 32，与基线一致。本组两次 QEMU 均退出 0，公开判分无变化。
 
 证据在 `pager-vfs/`、`pager-ltp-{rv,la}-final/`、`pager-host.log` 和 `pager-official-build-final.log`。双架构来宾探针可用 `python3 scripts/test-c-vfs.py --output "$OUT/pager"` 重跑。
+
+## RAM 文件截断
+
+`truncate`、`ftruncate` 和 `O_TRUNC` 共用大小变更。RAM 从文件索引摘下超出 EOF 的整页，仍有 pin 的页保持占用。RV 在监督器的各地址空间撤销相应 Sv39 叶子和私有副本。LA 撤销活动地址空间中的叶子，并更新其他进程的后备记录。复用旧物理页须等最后一个 pin 释放。两架构返回用户态时刷新 TLB。文件增长后，原 VMA 可在首次访问时以增长后的数据重新取页。
+
+宿主 Linux 7.0.0-44 的 memfd 对照确认锁页可截断，缩短后整页触发 SIGBUS，增长后整页按零读取。共享末页的截去部分清零，同一末页上已分离的私有写入保留。双架构用户态探针覆盖跨进程驻留映射、未触页、私有副本、mlock、跨 EOF copyout、共享 futex 在重增长度后的唤醒、`O_TRUNC`，以及交替占用两文件的 32 轮映射、截断和卸载。每架构累计测试 3,072 个被截断的共享页及另外一个文件中同规模的数据，逐页验证零值和哨兵。两架构来宾和 QEMU 均退出 0。宿主 EXT4/VFS 50 项和双架构正式功能构建通过。 [Linux 页缓存截断接口](https://www.kernel.org/doc/html/v6.12/core-api/mm-api.html)
+
+| 原盘 musl ELF | RV 和 LA 基线 TPASS / TFAIL / TBROK / TCONF，退出码 | RV 和 LA 候选 TPASS / TFAIL / TBROK / TCONF，退出码 |
+| --- | --- | --- |
+| truncate02 | 0 / 2 / 0 / 0，1 | 2 / 0 / 0 / 0，0 |
+| truncate03 | 0 / 0 / 1 / 0，2 | 0 / 0 / 1 / 0，2，缺少 nobody 账户 |
+| ftruncate04 | 0 / 0 / 1 / 0，2 | 0 / 0 / 1 / 0，2，测试框架无法读取内核配置 |
+
+同组的 `mmap01`、`mmap02`、`ftruncate01`、`ftruncate03` 两架构分别保留 1、1、2、4 条 TPASS，均退出 0。固定公开判分器对此组每架构 7 → 9，合计增加 4 分。原盘证据在 `truncate-{rv,la}/`，探针、宿主 Linux 和公开判分别为 `truncate-vfs/`、`linux-truncate-native.log` 和 `truncate-score-d1bb3a3c.json`。

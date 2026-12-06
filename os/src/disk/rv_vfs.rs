@@ -237,14 +237,22 @@ fn poll_until(
 
 fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     loop {
-        let (result, before, after) = with_files(|files, fs| {
+        let (result, before, after, truncation) = with_files(|files, fs| {
             let before = files.pipe_generation();
             if files.needs_proc_snapshot(id, args[0]) {
                 crate::task::disk_suite::publish_proc_tasks(files);
             }
             let result = files.syscall_may_block::<UserMemory, _>(fs, id, args);
-            Ok((result, before, files.pipe_generation()))
+            Ok((
+                result,
+                before,
+                files.pipe_generation(),
+                files.take_file_truncation(),
+            ))
         })?;
+        if let Some((file, first)) = truncation {
+            crate::task::disk_suite::invalidate_file(file, first);
+        }
         notify_pipe_change(before, after);
         if let Some(value) = result {
             if value == EPIPE {

@@ -239,6 +239,7 @@ pub(crate) struct FileState {
     active: usize,
     files: [Option<OpenFile>; MAX_OPEN_FILES],
     ram: &'static RamStorage,
+    file_truncation: Option<(u64, usize)>,
     vm_memory: Option<fn() -> memory::MemoryPages>,
     rtc: Option<rtc::Rtc>,
     runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
@@ -256,6 +257,7 @@ impl FileState {
             workspace: None,
             files: [None; MAX_OPEN_FILES],
             ram,
+            file_truncation: None,
             vm_memory: None,
             rtc: None,
             runtimes: [None; runtime::SLOTS],
@@ -571,7 +573,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43 | 44 | 46..=49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 199 | 276 | 286 | 287 | 291 | 452)
+        matches!(id, 17 | 23..=25 | 29 | 34..=36 | 38..=40 | 43..=49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 199 | 276 | 286 | 287 | 291 | 452)
     }
 
     #[cfg(test)]
@@ -704,7 +706,8 @@ impl FileState {
                     .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
                 _ => Err(EBADF),
             },
-            46 => self.truncate::<U, R>(fs, a, b as i64),
+            45 => self.truncate_path::<U, R>(fs, a, b as i64),
+            46 => self.truncate_file::<U, R>(fs, a, b as i64),
             47 => self.fallocate::<U, R>(fs, a, b as u32, c as i64, d as i64),
             48 => self.access_at::<U, R>(fs, a, b, c as u32),
             49 => self.chdir::<U, R>(fs, a),
@@ -1473,7 +1476,29 @@ impl FileState {
         Ok(0)
     }
 
-    fn truncate<U: User, R: ReadAt>(
+    fn truncate_path<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        ptr: usize,
+        size: i64,
+    ) -> Result<usize> {
+        if size < 0 {
+            return Err(EINVAL);
+        }
+        let meta = self.metadata_at::<U, R>(fs, AT_FDCWD as usize, ptr, 0)?;
+        if !meta.is_file() {
+            return Err(if meta.is_directory() { EISDIR } else { EINVAL });
+        }
+        self.resize_node::<U, R>(fs, meta.inode, size as u64)?;
+        Ok(0)
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn take_file_truncation(&mut self) -> Option<(u64, usize)> {
+        self.file_truncation.take()
+    }
+
+    fn truncate_file<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
         fd: usize,
@@ -1503,7 +1528,10 @@ impl FileState {
         } else if inode < FIRST_INODE {
             Err(EROFS)
         } else {
-            self.ram.borrow_mut().truncate(inode, size)
+            // Exactly one inode can be resized by a syscall. Both runners
+            // consume this event before running user code or another syscall.
+            self.file_truncation = self.ram.borrow_mut().truncate(inode, size)?;
+            Ok(())
         }
     }
 

@@ -217,10 +217,165 @@ fn check_sparse_mapping() {
     expect(syscall(215, [private, LENGTH, 0, 0, 0, 0]), 0, 93);
 }
 
+fn check_truncate_mapping() {
+    const LEN: usize = 4 * PAGE;
+    let path = c"/truncate-map".as_ptr() as usize;
+    let fd = checked(syscall(56, [CWD, path, 0o302, 0o600, 0, 0]), 100);
+    expect(syscall(46, [fd, LEN, 0, 0, 0, 0]), 0, 101);
+    let shared = map(fd, LEN, RW, SHARED, 102);
+    let clean = map(fd, LEN, RW, PRIVATE, 103);
+    let dirty = map(fd, LEN, RW, PRIVATE, 104);
+    let untouched = map(fd, LEN, READ, SHARED, 105);
+    store(shared + PAGE + 24, 18);
+    store(shared + 2 * PAGE, 19);
+    expect(byte(clean + PAGE + 24), 18, 106);
+    store(dirty + PAGE + 24, 20);
+    store(dirty + 2 * PAGE, 21);
+    expect(syscall(228, [shared + 2 * PAGE, PAGE, 0, 0, 0, 0]), 0, 107);
+    // First process stays alive with a populated PTE while the parent shrinks.
+    let mut ready = [0i32; 2];
+    let mut go = [0i32; 2];
+    expect(
+        syscall(59, [ready.as_mut_ptr() as usize, 0, 0, 0, 0, 0]),
+        0,
+        108,
+    );
+    expect(
+        syscall(59, [go.as_mut_ptr() as usize, 0, 0, 0, 0, 0]),
+        0,
+        109,
+    );
+    let [ready_rx, ready_tx] = ready.map(|n| n as usize);
+    let [go_rx, go_tx] = go.map(|n| n as usize);
+    let child = checked(syscall(220, [17, 0, 0, 0, 0, 0]), 110);
+    let mut token = 0u8;
+    let ptr = &mut token as *mut u8 as usize;
+    if child == 0 {
+        expect(byte(shared + 2 * PAGE), 19, 111);
+        expect(syscall(64, [ready_tx, ptr, 1, 0, 0, 0]), 1, 112);
+        expect(syscall(63, [go_rx, ptr, 1, 0, 0, 0]), 1, 113);
+        expect(byte(shared + PAGE + 24), 0, 114);
+        byte(shared + 2 * PAGE);
+        finish(115);
+    }
+    expect(syscall(63, [ready_rx, ptr, 1, 0, 0, 0]), 1, 116);
+    expect(syscall(45, [path, PAGE + 1, 0, 0, 0, 0]), 0, 117);
+    expect(byte(shared + PAGE + 24), 0, 118);
+    expect(byte(clean + PAGE + 24), 0, 119);
+    expect(byte(dirty + PAGE + 24), 20, 120);
+    expect(syscall(64, [go_tx, ptr, 1, 0, 0, 0]), 1, 121);
+    let mut status = -1i32;
+    expect(
+        syscall(260, [child, &mut status as *mut i32 as usize, 0, 0, 0, 0]),
+        child as isize,
+        122,
+    );
+    expect((status & !0x80) as isize, 7, 123);
+    child_status(
+        124,
+        || {
+            byte(dirty + 2 * PAGE);
+        },
+        7,
+    );
+    child_status(
+        125,
+        || {
+            byte(untouched + 3 * PAGE);
+        },
+        7,
+    );
+    expect(syscall(67, [fd, shared + 2 * PAGE, 1, 0, 0, 0]), -14, 126);
+    expect(syscall(46, [fd, LEN, 0, 0, 0, 0]), 0, 127);
+    expect(byte(shared + 2 * PAGE), 0, 128);
+    expect(byte(dirty + 2 * PAGE), 0, 129);
+    expect(byte(untouched + 3 * PAGE), 0, 130);
+    expect(
+        syscall(227, [shared + 2 * PAGE, PAGE, 6, 0, 0, 0]),
+        -16,
+        131,
+    );
+    expect(syscall(229, [shared + 2 * PAGE, PAGE, 0, 0, 0, 0]), 0, 132);
+
+    // A waiter holds the same inode and offset across shrink and regrowth.
+    store(shared + 2 * PAGE, 17);
+    let waiter = checked(syscall(220, [17, 0, 0, 0, 0, 0]), 133);
+    if waiter == 0 {
+        expect(syscall(64, [ready_tx, ptr, 1, 0, 0, 0]), 1, 134);
+        let timeout = [3i64, 0];
+        expect(
+            syscall(
+                98,
+                [shared + 2 * PAGE, 0, 17, timeout.as_ptr() as usize, 0, 0],
+            ),
+            0,
+            135,
+        );
+        finish(0);
+    }
+    expect(syscall(63, [ready_rx, ptr, 1, 0, 0, 0]), 1, 136);
+    syscall(124, [0; 6]);
+    expect(syscall(46, [fd, 0, 0, 0, 0, 0]), 0, 137);
+    expect(syscall(46, [fd, LEN, 0, 0, 0, 0]), 0, 138);
+    let new_alias = map(fd, LEN, RW, SHARED, 139);
+    expect(syscall(98, [new_alias + 2 * PAGE, 1, 1, 0, 0, 0]), 1, 140);
+    expect(
+        syscall(260, [waiter, &mut status as *mut i32 as usize, 0, 0, 0, 0]),
+        waiter as isize,
+        141,
+    );
+    expect(status as isize, 0, 142);
+    for view in [shared, clean, dirty, untouched, new_alias] {
+        expect(syscall(215, [view, LEN, 0, 0, 0, 0]), 0, 143);
+    }
+    for end in [ready_rx, ready_tx, go_rx, go_tx] {
+        expect(syscall(57, [end, 0, 0, 0, 0, 0]), 0, 144);
+    }
+    expect(syscall(57, [fd, 0, 0, 0, 0, 0]), 0, 145);
+}
+
+fn check_truncate_reuse() {
+    const PAGES: usize = 96;
+    const LEN: usize = PAGES * PAGE;
+    let name = c"/reused-pages".as_ptr() as usize;
+    let guard_path = c"/guard-pages".as_ptr() as usize;
+    let fd = checked(syscall(56, [CWD, name, 0o302, 0o600, 0, 0]), 146);
+    let guard_fd = checked(syscall(56, [CWD, guard_path, 0o302, 0o600, 0, 0]), 147);
+    for _ in 0..32 {
+        expect(syscall(46, [fd, LEN, 0, 0, 0, 0]), 0, 148);
+        let shared = map(fd, LEN, RW, SHARED, 149);
+        for page in 0..PAGES {
+            store(shared + page * PAGE, 51);
+        }
+        // A different open description uses the same invalidation on O_TRUNC.
+        let truncate_fd = checked(syscall(56, [CWD, name, 0o1002, 0, 0, 0]), 150);
+        expect(syscall(57, [truncate_fd, 0, 0, 0, 0, 0]), 0, 151);
+        expect(syscall(46, [guard_fd, LEN, 0, 0, 0, 0]), 0, 152);
+        let guard = map(guard_fd, LEN, RW, SHARED, 153);
+        for page in 0..PAGES {
+            store(guard + page * PAGE, 80);
+        }
+        expect(syscall(46, [fd, LEN, 0, 0, 0, 0]), 0, 154);
+        expect(blocks(fd, 155), 0, 156);
+        for page in 0..PAGES {
+            expect(byte(shared + page * PAGE), 0, 157);
+            expect(byte(guard + page * PAGE), 80, 158);
+        }
+        expect(syscall(215, [shared, LEN, 0, 0, 0, 0]), 0, 159);
+        expect(syscall(215, [guard, LEN, 0, 0, 0, 0]), 0, 160);
+        expect(syscall(46, [guard_fd, 0, 0, 0, 0, 0]), 0, 161);
+        expect(syscall(46, [fd, 0, 0, 0, 0, 0]), 0, 162);
+    }
+    expect(syscall(57, [fd, 0, 0, 0, 0, 0]), 0, 163);
+    expect(syscall(57, [guard_fd, 0, 0, 0, 0, 0]), 0, 164);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     check_ext4_mapping();
     check_sparse_mapping();
+    check_truncate_mapping();
+    check_truncate_reuse();
     let path = c"/mapping-data".as_ptr() as usize;
     let fd = checked(syscall(56, [CWD, path, 0o302, 0o600, 0, 0]), 1);
     expect(

@@ -1124,8 +1124,13 @@ pub(super) fn run(
                         if fs.descriptors.needs_proc_snapshot(id, args[0]) {
                             tasks.publish_tasks(fs.descriptors, hz);
                         }
-                        fs.descriptors
-                            .syscall_may_block::<UserMemory, _>(fs.disk, id, args)
+                        let result = fs
+                            .descriptors
+                            .syscall_may_block::<UserMemory, _>(fs.disk, id, args);
+                        if let Some((file, first)) = fs.descriptors.take_file_truncation() {
+                            suite_vm::invalidate_file(file, first, space);
+                        }
+                        result
                     } else {
                         let outcome = la_user_dispatch(&task.context, &event, task.id, &mut None);
                         debug_assert!(!outcome.exited);

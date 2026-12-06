@@ -961,6 +961,31 @@ pub(super) fn select(task: usize, space: &mut AddressSpace<'_>) {
     });
 }
 
+pub(super) fn invalidate_file(identity: u64, first: usize, space: &mut AddressSpace<'_>) {
+    with_vm(|vm| {
+        for (task, pages) in vm.pages.iter_mut().enumerate() {
+            for index in pages.1.indices() {
+                let Backing::ResidentFile(slot) = pages.0[index] else {
+                    continue;
+                };
+                let resident = vm.refs.resident(slot);
+                let file = vm.refs.mapping(resident.mapping);
+                if file.source.identity() == FileIdentity::Ram(identity)
+                    && file.offset_at(index) >= first
+                {
+                    if task == vm.active {
+                        let _ = space.unmap_user(BASE + index * PAGE);
+                    }
+                    // Inactive address spaces have metadata only. Dropping
+                    // the last resident reference permits physical reuse.
+                    vm.refs.release_resident(slot);
+                    pages.0[index] = Backing::PendingFile(resident.mapping);
+                }
+            }
+        }
+    });
+}
+
 pub(super) fn exit(space: &mut AddressSpace<'_>, files: &mut FileState) {
     with_vm(|vm| {
         vm.pages[vm.active].detach(space);

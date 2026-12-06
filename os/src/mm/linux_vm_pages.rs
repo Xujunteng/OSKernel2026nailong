@@ -548,6 +548,24 @@ impl GuestVm {
         })
     }
 
+    pub(super) fn invalidate_file(&self, table: &mut PageTable, identity: u64, first: usize) {
+        for entry in &self.pages.entries {
+            if let Backing::File(file) = &entry.backing {
+                let page = &file[0];
+                if page.offset >= first
+                    && page.file.0.identity() == FileIdentity::Ram(identity)
+                    && page.ppn().is_some()
+                {
+                    entry.unmap(table);
+                    page.release_resident();
+                    // Keep the mapping and its lock reservation. A future
+                    // access observes the new EOF or page-ins after growth.
+                    entry.map(table);
+                }
+            }
+        }
+    }
+
     pub(super) fn release(&self, table: &mut PageTable) {
         for addr in self.private_addresses() {
             table.unmap_private(VirtAddr::from(addr).floor());
