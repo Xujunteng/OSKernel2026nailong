@@ -48,6 +48,17 @@ impl TaskManager {
     ///Remove the first task and return it,or `None` if `TaskManager` is empty
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
         self.wake_due(timer::get_time());
+        #[cfg(feature = "disk-suite")]
+        {
+            // Keep ready-but-stopped threads in order. A pipe, futex or timer
+            // can wake a stopped thread without letting it run before SIGCONT.
+            let next = self
+                .ready_queue
+                .iter()
+                .position(|t| t.inner_exclusive_access().signals.can_dispatch())?;
+            self.ready_queue.remove(next)
+        }
+        #[cfg(not(feature = "disk-suite"))]
         self.ready_queue.pop_front()
     }
 }
@@ -220,8 +231,9 @@ pub(super) fn has_higher_priority_ready(priority: i32) -> bool {
     TASK_MANAGER
         .exclusive_access()
         .ready_queue
-        .front()
-        .is_some_and(|next| next.inner_exclusive_access().scheduling.priority > priority)
+        .iter()
+        .take_while(|next| next.inner_exclusive_access().scheduling.priority > priority)
+        .any(|next| next.inner_exclusive_access().signals.can_dispatch())
 }
 
 #[cfg(feature = "disk-suite")]

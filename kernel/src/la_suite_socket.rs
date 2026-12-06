@@ -26,7 +26,9 @@ impl Task {
             }
             Err(errno) => {
                 if errno == -32 && (call != 206 || args[3] & 0x4000 == 0) {
-                    let _ = self.signals.send(13, super::SignalInfo::process(tgid));
+                    let _ = self
+                        .signals
+                        .send(13, super::SignalInfo::process(tgid), true);
                 }
                 self.complete_syscall(errno);
             }

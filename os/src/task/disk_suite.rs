@@ -14,6 +14,7 @@ use lazy_static::lazy_static;
 
 pub(crate) mod child_signal;
 pub(crate) mod clock;
+mod core_dump;
 pub(crate) mod futex;
 pub(crate) mod itimer;
 mod process;
@@ -25,7 +26,9 @@ mod signal_frame;
 pub(crate) mod signals;
 mod threads;
 pub(crate) mod usage;
-pub(crate) use process::{clone_process, wait4};
+mod wait;
+pub(crate) use process::clone_process;
+pub(crate) use wait::{wait4, waitid};
 
 static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
 // SAFETY: only the boot supervisor and synchronous exec touch the staging
@@ -76,7 +79,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         threads::stop_siblings(&RUN.exclusive_access(), &task);
         robust::cleanup(&task);
         task.replace_image(image, sp, entry);
-        task.set_proc_comm(path);
+        task.inner_exclusive_access().comm = disk::ProcStat::command(path);
         task.membership.did_exec();
         disk::commit_exec(identity);
         Ok(())
@@ -180,6 +183,7 @@ fn run_case(case: &Case) -> Outcome {
         Ok(task) => task,
         Err(error) => return Outcome::Load(error),
     };
+    task.inner_exclusive_access().comm = disk::ProcStat::command(case.path);
     disk::commit_exec(identity);
     let task = Arc::new(task);
     {
@@ -286,41 +290,6 @@ pub(crate) fn invalidate_file(file: u64, first: usize) {
     // installed, including for address spaces that are currently sleeping.
 }
 
-/// Publish the same process identities used by getppid, getpgid and getsid.
-pub(crate) fn publish_proc_tasks(files: &mut disk::FileState) {
-    use crate::linux_times::clock_ticks;
-    use crate::task::TaskStatus;
-
-    let run = RUN.exclusive_access();
-    let hz = timer::frequency() as u64;
-    files.proc_supervisor(run.pid.0, clock_ticks(run.started_at, hz));
-    let mut count = 0;
-    for task in run
-        .visible_tasks()
-        .filter(|task| task.getpid() == task.tgid())
-    {
-        let inner = task.inner_exclusive_access();
-        let parent = inner.parent.as_ref().and_then(|p| p.upgrade());
-        let ppid = parent.map_or(run.pid.0, |parent| parent.getpid());
-        let state = match inner.task_status {
-            TaskStatus::Running | TaskStatus::Ready => b'R',
-            TaskStatus::Zombie => b'Z',
-            _ => b'S',
-        };
-        files.proc_rv_names(count, &inner.proc_comm);
-        files.proc_task(
-            count,
-            (task.getpid(), ppid),
-            (task.membership.pgid() as i32, task.membership.sid() as i32),
-            state,
-            clock_ticks(inner.cpu_times_with_retired_workers().user, hz),
-            clock_ticks(inner.proc_started_at, hz),
-        );
-        count += 1;
-    }
-    files.proc_finish_snapshot(count);
-}
-
 /// The supervisor, the root user task and its live or unreaped descendants.
 pub(crate) fn process_count() -> u16 {
     let run = RUN.exclusive_access();
@@ -335,7 +304,8 @@ pub(crate) fn missing_syscall(id: usize) {
     RUN.exclusive_access().missing.record(id);
 }
 
-/// Keep the supervisor's fault classification for the submitted root process.
+/// Preserve the runner's fault outcome for a faulting root process. A child
+/// still reports its signal and completed core dump through wait4/waitid.
 pub(crate) fn fatal_page_fault(signo: usize) -> ! {
     let tgid = current_task().unwrap().tgid();
     if RUN
@@ -344,9 +314,21 @@ pub(crate) fn fatal_page_fault(signo: usize) -> ! {
         .as_ref()
         .is_some_and(|root| root.tgid() == tgid)
     {
+        core_dump::write_current(signo);
         exit(Outcome::Fault);
     }
-    exit_group(-(signo as i32))
+    fatal_signal(signo)
+}
+
+/// A negative exit code carries the Linux signal status to wait4. The high
+/// bit records a completed core file. Snapshot the current thread before
+/// exit_group removes it from the processor or tears down its address space.
+pub(crate) fn fatal_signal(signo: usize) -> ! {
+    let mut status = signo as i32;
+    if core_dump::write_current(signo) {
+        status |= 0x80;
+    }
+    exit_group(-status)
 }
 
 pub(crate) fn exit_group(code: i32) -> ! {

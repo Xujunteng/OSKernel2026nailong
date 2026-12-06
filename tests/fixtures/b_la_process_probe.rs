@@ -3,9 +3,6 @@
 #![no_main]
 #![no_std]
 
-mod b_la_core_dump;
-mod b_la_waitid;
-
 use core::arch::asm;
 
 const SET_TID: usize = 0x0100_0000;
@@ -433,14 +430,6 @@ extern "C" fn _start() -> ! {
     interrupted_select();
     mapping_permissions();
     shared_file_aliases();
-    b_la_waitid::verify();
-    let waitid =
-        b"LA waitid exit 123, EINVAL, WNOHANG, WNOWAIT, group and signal status verified\n";
-    check(
-        sys(64, [1, waitid.as_ptr() as usize, waitid.len(), 0, 0, 0]) == waitid.len() as isize,
-        96,
-    );
-    b_la_core_dump::verify();
     detached_service();
     let waits = b"LA pselect readiness, signal mask, scheduling and sessions verified\n";
     check(

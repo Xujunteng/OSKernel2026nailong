@@ -1,10 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Verify stack_t and the actual handler stack addresses across LA signal delivery.
+//! Verify stack_t and handler stack pointers across RV64 and LA64 signal delivery.
 use super::{
     Stdout, check, close, finish, fork, pid, pipe, receive, start_thread, sys, sys4, wait,
 };
+use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+#[cfg(target_arch = "riscv64")]
+const ARCH: &str = "RV";
+#[cfg(target_arch = "loongarch64")]
+const ARCH: &str = "LA";
+
+#[inline(always)]
+fn stack_pointer() -> usize {
+    let sp;
+    // Read the active userspace stack register at this observation point.
+    unsafe {
+        #[cfg(target_arch = "riscv64")]
+        asm!("mv {}, sp", out(reg) sp, options(nostack, nomem));
+        #[cfg(target_arch = "loongarch64")]
+        asm!("move {}, $sp", out(reg) sp, options(nostack, nomem));
+    }
+    sp
+}
 
 const DISABLE: i32 = 2;
 const AUTODISARM: i32 = i32::MIN;
@@ -70,7 +89,7 @@ fn action(number: isize, flags: usize) {
 extern "C" fn handler(number: i32, _: usize, context: *const u8) {
     let mut local = 0u8;
     // Force storage for a live handler local. Keep it across the nested delivery.
-    let address = (&raw mut local) as usize;
+    let address = stack_pointer();
     unsafe { (&raw mut local).write_volatile(61) };
     if number == 12 {
         INNER.store(address, Relaxed);
@@ -89,7 +108,10 @@ extern "C" fn handler(number: i32, _: usize, context: *const u8) {
         }
     }
     raise(12);
-    check(unsafe { (&raw const local).read_volatile() } == 61, 178);
+    check(
+        stack_pointer() == address && unsafe { (&raw const local).read_volatile() } == 61,
+        178,
+    );
 }
 
 extern "C" fn worker(ready: isize) -> ! {
@@ -113,21 +135,22 @@ pub(super) fn verify() {
         180,
     );
     check(set(&Stack { size: 1, ..area(0) }) == -12, 181);
+    #[cfg(target_arch = "riscv64")]
+    let minimum_size = 2048;
     #[cfg(target_arch = "loongarch64")]
-    {
-        check(
-            set(&Stack {
-                size: 4095,
-                ..area(0)
-            }) == -12,
-            194,
-        );
-        let minimum = Stack {
-            size: 4096,
+    let minimum_size = 4096;
+    check(
+        set(&Stack {
+            size: minimum_size - 1,
             ..area(0)
-        };
-        check(set(&minimum) == 0 && current() == minimum, 195);
-    }
+        }) == -12,
+        194,
+    );
+    let minimum = Stack {
+        size: minimum_size,
+        ..area(0)
+    };
+    check(set(&minimum) == 0 && current() == minimum, 195);
     enable();
     let range = area(0).sp..area(0).sp + BYTES;
     check(current() == area(0), 182);
@@ -139,7 +162,10 @@ pub(super) fn verify() {
 
     action(10, SA_ONSTACK);
     action(12, SA_ONSTACK);
+    let before = stack_pointer();
     raise(10);
+    let after = stack_pointer();
+    check(before == after && !range.contains(&after), 196);
     let outer = OUTER.load(Relaxed);
     let inner = INNER.load(Relaxed);
     check(
@@ -174,7 +200,7 @@ pub(super) fn verify() {
     check(
         writeln!(
             Stdout,
-            "LA altstack base={:#x} end={:#x} plain={plain:#x} outer={outer:#x} nested={inner:#x}",
+            "{ARCH} altstack base={:#x} end={:#x} plain={plain:#x} outer={outer:#x} nested={inner:#x} before={before:#x} after={after:#x}",
             range.start, range.end
         )
         .is_ok(),
@@ -183,7 +209,7 @@ pub(super) fn verify() {
     check(
         writeln!(
             Stdout,
-            "LA altstack handler addresses, nesting, autodisarm, fork and thread state verified"
+            "{ARCH} altstack handler addresses, nesting, autodisarm, fork and thread state verified"
         )
         .is_ok(),
         193,

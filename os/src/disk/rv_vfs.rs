@@ -246,7 +246,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         let (result, before, after, truncation) = with_files(|files, fs| {
             let before = files.pipe_generation();
             if files.needs_proc_snapshot(id, args[0]) {
-                crate::task::disk_suite::publish_proc_tasks(files);
+                crate::task::disk_suite::usage::publish_proc_stats(files);
             }
             let result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
             Ok((
@@ -364,6 +364,10 @@ pub(crate) fn exit_files(pid: usize) {
     let after = files.pipe_generation();
     drop(files);
     notify_pipe_change(before, after);
+}
+
+pub(crate) fn write_core(bytes: &[u8]) -> Result<(), isize> {
+    with_files(|files, fs| files.write_core(fs, bytes))
 }
 
 pub(crate) fn read_exec(path: &str, output: &mut [u8]) -> Result<usize, isize> {
