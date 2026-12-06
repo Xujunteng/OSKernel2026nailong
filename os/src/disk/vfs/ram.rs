@@ -2,7 +2,7 @@
 //! Bounded, volatile workspace for newly created files and directories.
 use super::Metadata;
 use super::{EINVAL, ENOENT, Result};
-use core::cell::UnsafeCell;
+use core::cell::{Ref, RefCell, RefMut, UnsafeCell};
 use core::ops::Range;
 
 pub(super) const BLOCK: usize = 4096;
@@ -43,6 +43,7 @@ impl FilePages {
 pub(crate) struct FilePage {
     // A shared mapping keeps the access mode of its original open description
     // even after close, dup, or fork. The disk cache is always read-only.
+    #[cfg(test)]
     pub(crate) may_write: bool,
     inode: u32,
     slot: u16,
@@ -51,14 +52,6 @@ pub(crate) struct FilePage {
 }
 
 impl FilePage {
-    #[cfg(target_arch = "loongarch64")]
-    pub(crate) const SLOTS: usize = PAGE_COUNT;
-
-    #[cfg(target_arch = "loongarch64")]
-    pub(crate) fn slot(self) -> u16 {
-        self.slot
-    }
-
     pub(crate) fn address(self) -> usize {
         self.address
     }
@@ -74,6 +67,8 @@ struct Node {
     name_len: u8,
     name: [u8; 255],
     size: usize,
+    mapping_id: u64,
+    mappings: usize,
     times: [(i64, u32); 3],
     // Zero is a hole. Nonzero entries are pool indices plus one.
     pages: [u16; MAX_FILE_PAGES],
@@ -90,6 +85,8 @@ impl Node {
         name_len: 0,
         name: [0; 255],
         size: 0,
+        mapping_id: 0,
+        mappings: 0,
         times: [(0, 0); 3],
         pages: [0; MAX_FILE_PAGES],
     };
@@ -144,6 +141,29 @@ impl Node {
     }
 }
 
+/// The VM may fault while a syscall is using the descriptor table. Keep the
+/// workspace borrow separate and take it only for individual filesystem operations.
+pub(crate) struct RamStorage(RefCell<Ram>);
+
+// SAFETY: each instance is confined to a single guest hart, or is accessed
+// under the enclosing test mutex on the host. See the constructor contract.
+unsafe impl Sync for RamStorage {}
+
+impl RamStorage {
+    /// The caller must serialize every access to this workspace.
+    pub(crate) const unsafe fn new(pool: &'static mut FilePages) -> Self {
+        Self(RefCell::new(Ram::new(pool)))
+    }
+
+    pub(super) fn borrow(&self) -> Ref<'_, Ram> {
+        self.0.borrow()
+    }
+
+    pub(super) fn borrow_mut(&self) -> RefMut<'_, Ram> {
+        self.0.borrow_mut()
+    }
+}
+
 pub(super) struct Ram {
     nodes: [Node; SLOTS],
     allocated: [bool; PAGE_COUNT],
@@ -153,6 +173,7 @@ pub(super) struct Ram {
     // their native node page table for both syscalls and hardware mappings.
     disk_keys: [Option<(u32, u64)>; PAGE_COUNT],
     generation: u64,
+    next_mapping_id: u64,
 }
 
 impl Ram {
@@ -164,6 +185,7 @@ impl Ram {
             pins: [0; PAGE_COUNT],
             disk_keys: [None; PAGE_COUNT],
             generation: 0,
+            next_mapping_id: 0,
         }
     }
 
@@ -336,7 +358,7 @@ impl Ram {
             return None;
         }
         let node = &mut self.nodes[index];
-        if node.live && !node.linked {
+        if node.live && !node.linked && node.mappings == 0 {
             if node
                 .pages
                 .iter()
@@ -562,12 +584,39 @@ impl Ram {
         // The number of live PTEs is bounded by the suite VM arenas/tasks.
         self.pins[slot] = self.pins[slot].checked_add(1).expect("file map refcount");
         FilePage {
+            #[cfg(test)]
             may_write: false,
             inode,
             slot: slot as u16,
             generation: self.generation,
             address: self.pool.0[slot].0.get().expose_provenance(),
         }
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(super) fn file_size(&self, inode: u32) -> u64 {
+        self.get(inode).expect("live mapped inode").size as u64
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(super) fn retain_mapping(&mut self, inode: u32) -> Result<u64> {
+        let node = &mut self.nodes[Self::index(inode)?];
+        if node.mapping_id == 0 {
+            self.next_mapping_id = self.next_mapping_id.checked_add(1).ok_or(-12isize)?;
+            node.mapping_id = self.next_mapping_id;
+        }
+        node.mappings += 1;
+        Ok(node.mapping_id)
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(super) fn release_mapping(&mut self, inode: u32, identity: u64) -> bool {
+        let node = &mut self.nodes[Self::index(inode).expect("mapped inode")];
+        if node.mapping_id != identity {
+            return false; // A retired case cannot release a reused inode.
+        }
+        node.mappings -= 1;
+        node.mappings == 0
     }
 
     pub(super) fn map_ram(&mut self, inode: u32, position: usize) -> Result<FilePage> {
@@ -590,7 +639,7 @@ impl Ram {
         &mut self,
         inode: u32,
         position: u64,
-        read: impl FnOnce(&mut [u8]) -> Result<()>,
+        read: impl FnOnce(&mut [u8; BLOCK]) -> Result<()>,
     ) -> Result<FilePage> {
         let key = Some((inode, position));
         if let Some(slot) = self.disk_keys.iter().position(|&entry| entry == key) {
@@ -610,6 +659,7 @@ impl Ram {
         Ok(self.pin(inode, slot))
     }
 
+    #[cfg(any(test, target_arch = "riscv64"))]
     pub(super) fn retain(&mut self, page: FilePage) {
         assert_eq!(self.generation, page.generation);
         self.pin(page.inode, usize::from(page.slot));

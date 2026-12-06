@@ -49,13 +49,15 @@ impl FileState {
             } else {
                 (path, third)
             };
-            self.ram.chown(node.inode, uid as u32, gid as u32, now)?;
+            self.ram
+                .borrow_mut()
+                .chown(node.inode, uid as u32, gid as u32, now)?;
         } else {
             if node.is_symlink() {
                 return Err(EOPNOTSUPP);
             }
             let mode = if id == 52 { path } else { third };
-            self.ram.chmod(node.inode, mode as u16, now)?;
+            self.ram.borrow_mut().chmod(node.inode, mode as u16, now)?;
         }
         Ok(0)
     }

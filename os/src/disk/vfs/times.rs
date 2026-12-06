@@ -62,7 +62,7 @@ impl FileState {
             OMIT => None,
             _ => Some((seconds, nanos as u32)),
         });
-        self.ram.set_times(node.inode, updates, now)?;
+        self.ram.borrow_mut().set_times(node.inode, updates, now)?;
         Ok(0)
     }
 }

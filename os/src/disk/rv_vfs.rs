@@ -2,7 +2,7 @@
 //! Single-hart adapter for Linux file syscalls in the RV disk profile.
 use super::{
     DISK, ext4,
-    vfs::{FilePage, FilePages, FileState, User, select::Select},
+    vfs::{FilePages, FileState, MappingSource, RamStorage, User, select::Select},
 };
 use crate::mm::{self, UserAccess, UserStringError};
 use crate::sync::UPSafeCell;
@@ -20,11 +20,9 @@ const EPIPE: isize = -32;
 static mut FILE_PAGES: FilePages = FilePages::new();
 // SAFETY: FILES exclusively owns the static page pool. Only this hart's boot
 // runner and synchronous syscalls operate on FILES, with the user task stopped.
-static FILES: UPSafeCell<FileState> = unsafe {
-    UPSafeCell::new(
-        FileState::new(&mut *core::ptr::addr_of_mut!(FILE_PAGES)).with_vm_memory(mm::frame_memory),
-    )
-};
+static RAM: RamStorage = unsafe { RamStorage::new(&mut *core::ptr::addr_of_mut!(FILE_PAGES)) };
+static FILES: UPSafeCell<FileState> =
+    unsafe { UPSafeCell::new(FileState::new(&RAM).with_vm_memory(mm::frame_memory)) };
 
 use ext4::ReadAt;
 
@@ -384,8 +382,19 @@ pub(crate) fn load_user_bytes(address: usize, output: &mut [u8]) -> Result<(), i
     UserMemory::load(address, output)
 }
 
-pub(crate) fn map_private_ext4(fd: usize) -> Result<Option<ext4::MappedFile>, isize> {
-    with_files(|files, fs| files.map_private_ext4(fs, fd))
+/// One open-file-independent reference shared by all pages of a mapping.
+pub(crate) struct MappedNode(pub(crate) MappingSource);
+
+impl MappedNode {
+    pub(crate) fn open(fd: usize, shared: bool, write: bool) -> Result<Self, isize> {
+        with_files(|files, fs| files.map_source(fs, fd, shared, write).map(Self))
+    }
+}
+
+impl Drop for MappedNode {
+    fn drop(&mut self) {
+        FILES.exclusive_access().release_mapping(&self.0);
+    }
 }
 
 pub(crate) fn read_mapped_ext4(
@@ -394,86 +403,6 @@ pub(crate) fn read_mapped_ext4(
     output: &mut [u8; crate::config::PAGE_SIZE],
 ) -> Result<(), ext4::Error> {
     file.read_page(&mut DiskView, offset, output)
-}
-
-/// Copy directly into private frames so reading a sparse RAM file leaves its
-/// holes untouched. An entire page past EOF is reserved without a leaf.
-pub(crate) fn private_file_pages(
-    fd: usize,
-    offset: usize,
-    count: usize,
-    mut accept: impl FnMut(Option<mm::FrameTracker>),
-) -> Result<(), isize> {
-    with_files(|files, fs| {
-        let (meta, _) = files.mapping_metadata(fs, fd, false)?;
-        for index in 0..count {
-            let position = (offset + index * crate::config::PAGE_SIZE) as u64;
-            if position >= meta.size {
-                accept(None);
-                continue;
-            }
-            let frame = mm::frame_alloc().ok_or(-12isize)?;
-            let bytes = frame.ppn.get_bytes_array();
-            let length = (meta.size - position).min(bytes.len() as u64) as usize;
-            if files.read_node(fs, meta.inode, position, &mut bytes[..length])? != length {
-                return Err(-5); // EIO
-            }
-            // frame_alloc zeroed the tail of a partial final page.
-            accept(Some(frame));
-        }
-        Ok(())
-    })
-}
-
-/// Owns one pin on the VFS backing page, independently of the fd's lifetime.
-pub(crate) struct PinnedFilePage(FilePage);
-
-impl PinnedFilePage {
-    /// Keep disk and file-table lookups outside the per-page loop. The caller
-    /// owns any pages accepted before an error and drops them after we return.
-    pub(crate) fn pin_range(
-        fd: usize,
-        offset: usize,
-        count: usize,
-        writable: bool,
-        mut accept: impl FnMut(Option<Self>, bool),
-    ) -> Result<(), isize> {
-        with_files(|files, fs| {
-            let (meta, may_write) = files.mapping_metadata(fs, fd, writable)?;
-            for index in 0..count {
-                let position = offset + index * crate::config::PAGE_SIZE;
-                let page = if (position as u64) < meta.size {
-                    Some(Self(files.map_file_page(fs, fd, position, writable)?))
-                } else {
-                    None
-                };
-                accept(page, may_write);
-            }
-            Ok(())
-        })
-    }
-
-    pub(crate) fn may_write(&self) -> bool {
-        self.0.may_write
-    }
-
-    pub(crate) fn ppn(&self) -> mm::PhysPageNum {
-        // RV directly maps the kernel's static RAM and read-only page caches.
-        mm::PhysAddr::from(self.0.address()).into()
-    }
-}
-
-impl Clone for PinnedFilePage {
-    fn clone(&self) -> Self {
-        FILES.exclusive_access().retain_file_page(self.0);
-        Self(self.0)
-    }
-}
-
-impl Drop for PinnedFilePage {
-    fn drop(&mut self) {
-        FILES.exclusive_access().release_file_page(self.0);
-    }
 }
 
 pub(crate) fn sysinfo(address: usize) -> isize {

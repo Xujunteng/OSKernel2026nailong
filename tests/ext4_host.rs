@@ -265,10 +265,9 @@ struct HostUser;
 static mut FILE_PAGES: vfs::FilePages = vfs::FilePages::new();
 // SAFETY: this pool is transferred only to FILES. All tests serialize file
 // operations and direct accesses to pinned pages through this mutex.
-static FILES: std::sync::Mutex<vfs::FileState> =
-    std::sync::Mutex::new(vfs::FileState::new(unsafe {
-        &mut *core::ptr::addr_of_mut!(FILE_PAGES)
-    }));
+static RAM: vfs::RamStorage =
+    unsafe { vfs::RamStorage::new(&mut *core::ptr::addr_of_mut!(FILE_PAGES)) };
+static FILES: std::sync::Mutex<vfs::FileState> = std::sync::Mutex::new(vfs::FileState::new(&RAM));
 
 impl vfs::User for HostUser {
     fn check(address: usize, len: usize, _write: bool) -> bool {
@@ -2102,16 +2101,15 @@ fn proc_meminfo_tracks_ram_file_pages_and_matches_sysinfo() {
     // Keep a separate LA-like FileState; other host tests exercise the VFS
     // without an architecture VM provider. Only this mutex accesses its pool.
     static mut POOL: vfs::FilePages = vfs::FilePages::new();
-    static LA_FILES: std::sync::Mutex<vfs::FileState> = std::sync::Mutex::new(
-        vfs::FileState::new(unsafe { &mut *core::ptr::addr_of_mut!(POOL) }).with_vm_memory(|| {
-            MemoryPages {
-                total: 5,
-                free: 3,
-                shared: 1,
-                cached: 1,
-            }
-        }),
-    );
+    static RAM: vfs::RamStorage =
+        unsafe { vfs::RamStorage::new(&mut *core::ptr::addr_of_mut!(POOL)) };
+    static LA_FILES: std::sync::Mutex<vfs::FileState> =
+        std::sync::Mutex::new(vfs::FileState::new(&RAM).with_vm_memory(|| MemoryPages {
+            total: 5,
+            free: 3,
+            shared: 1,
+            cached: 1,
+        }));
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = LA_FILES.lock().unwrap_or_else(|err| err.into_inner());
@@ -2200,10 +2198,10 @@ fn rtc_reads_the_clock_through_real_descriptors_and_preserves_disk_children() {
     }
     static mut POOL: vfs::FilePages = vfs::FilePages::new();
     // SAFETY: only this test uses the pool and all access goes through this mutex.
+    static RAM: vfs::RamStorage =
+        unsafe { vfs::RamStorage::new(&mut *core::ptr::addr_of_mut!(POOL)) };
     static RTC_FILES: std::sync::Mutex<vfs::FileState> =
-        std::sync::Mutex::new(vfs::FileState::new(unsafe {
-            &mut *core::ptr::addr_of_mut!(POOL)
-        }));
+        std::sync::Mutex::new(vfs::FileState::new(&RAM));
     let mut files = RTC_FILES.lock().unwrap_or_else(|err| err.into_inner());
     let read_clock = || SAMPLE.with(std::cell::Cell::get);
     for disk_has_dev in [false, true] {

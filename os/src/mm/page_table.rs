@@ -18,10 +18,19 @@ mod private;
 // COW uses bit 8 to distinguish its independent use of bit 9.
 #[cfg(feature = "disk-suite")]
 const DEFERRED_FILE: usize = 1 << 9;
-// Valid Sv39 leaves must not carry this bit. While V=0 it distinguishes a
-// pending source descriptor from a pre-populated deferred frame number.
+
+// The same bit on a valid file leaf denotes a logically writable private
+// RAM mapping currently backed by the file cache.
 #[cfg(feature = "disk-suite")]
-const DEFERRED_EXT4: usize = 1 << 63;
+struct FileCow {
+    leaf: usize,
+    page: usize,
+}
+
+#[cfg(feature = "disk-suite")]
+// SAFETY: disk-suite traps, kernel copies and address-space changes run on one hart.
+static FILE_COW: crate::sync::UPSafeCell<Vec<FileCow>> =
+    unsafe { crate::sync::UPSafeCell::new(Vec::new()) };
 
 bitflags! {
     pub struct PTEFlags: u8 {
@@ -61,22 +70,64 @@ impl PageTableEntry {
     }
 
     #[cfg(feature = "disk-suite")]
-    fn publish_file(&mut self) -> bool {
-        let ppn = if self.bits & DEFERRED_EXT4 != 0 {
-            let address = self.ppn().0;
-            // SAFETY: UserPage owns this stable descriptor until the leaf is
-            // cleared. Both hardware faults and user copies run on one hart.
-            let pending = unsafe {
-                &*core::ptr::with_exposed_provenance::<super::linux_vm_pages::PendingExt4>(address)
-            };
-            let Some(ppn) = pending.load() else {
-                return false;
-            };
-            ppn
-        } else {
-            self.ppn()
+    fn publish_file(&mut self, write: bool) -> bool {
+        let address = self.ppn().0;
+        // SAFETY: UserPage owns this stable descriptor until the leaf is
+        // cleared. Both hardware faults and user copies run on one hart.
+        let pending = unsafe {
+            &*core::ptr::with_exposed_provenance::<super::linux_vm_pages::MappedPage>(address)
         };
-        *self = Self::new(ppn, self.flags() | PTEFlags::V);
+        let Some((ppn, clean)) = pending.load(write) else {
+            return false;
+        };
+        let mut flags = self.flags() | PTEFlags::V;
+        let cow = clean && self.writable();
+        if cow {
+            let mut pages = FILE_COW.exclusive_access();
+            if pages.try_reserve(1).is_err() {
+                return false;
+            }
+            pages.push(FileCow {
+                leaf: core::ptr::from_mut(self).expose_provenance(),
+                page: address,
+            });
+            flags.remove(PTEFlags::W);
+        }
+        *self = Self::new(ppn, flags);
+        if cow {
+            self.bits |= DEFERRED_FILE;
+        }
+        true
+    }
+
+    #[cfg(feature = "disk-suite")]
+    fn file_cow_index(&mut self, pages: &[FileCow]) -> usize {
+        let leaf = core::ptr::from_mut(self).expose_provenance();
+        pages
+            .iter()
+            .position(|entry| entry.leaf == leaf)
+            .expect("private file COW leaf")
+    }
+
+    #[cfg(feature = "disk-suite")]
+    fn resolve_file_store(&mut self) -> bool {
+        if !self.is_valid() || self.bits & (3 << 8) != DEFERRED_FILE {
+            return false;
+        }
+        let mut pages = FILE_COW.exclusive_access();
+        let index = self.file_cow_index(&pages);
+        // SAFETY: this entry is registered only while this leaf and its
+        // UserPage are live. Unmap unregisters before releasing the page.
+        let page = unsafe {
+            &*core::ptr::with_exposed_provenance::<super::linux_vm_pages::MappedPage>(
+                pages[index].page,
+            )
+        };
+        let Some((ppn, _)) = page.load(true) else {
+            return false;
+        };
+        pages.swap_remove(index);
+        *self = Self::new(ppn, self.flags() | PTEFlags::W);
         true
     }
 
@@ -248,7 +299,15 @@ impl PageTable {
     /// Record a pinned file frame in an invalid Sv39 leaf. The first allowed
     /// access publishes this entry; its owner retains the pin until unmap.
     #[cfg(feature = "disk-suite")]
-    pub(super) fn defer_file(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
+    pub(super) fn defer_file(
+        &mut self,
+        vpn: VirtPageNum,
+        page: &super::linux_vm_pages::MappedPage,
+        flags: PTEFlags,
+    ) {
+        let address = core::ptr::from_ref(page).expose_provenance();
+        assert_eq!(address >> 44, 0);
+        let ppn = PhysPageNum::from(address);
         let pte = self.find_pte(vpn).expect("prepared file leaf");
         assert_eq!(pte.bits, 0, "deferred file replaces a live PTE");
         *pte = PageTableEntry::new(ppn, flags);
@@ -256,30 +315,14 @@ impl PageTable {
     }
 
     #[cfg(feature = "disk-suite")]
-    pub(super) fn defer_ext4(
-        &mut self,
-        vpn: VirtPageNum,
-        descriptor: &super::linux_vm_pages::PendingExt4,
-        flags: PTEFlags,
-    ) {
-        let address = core::ptr::from_ref(descriptor).expose_provenance();
-        assert!(
-            address < (1usize << 44),
-            "EXT4 descriptor outside Sv39 leaf payload"
-        );
-        self.defer_file(vpn, PhysPageNum::from(address), flags);
-        self.find_pte(vpn).expect("prepared file leaf").bits |= DEFERRED_EXT4;
-    }
-
-    #[cfg(feature = "disk-suite")]
     pub(super) fn resolve_file(&self, vpn: VirtPageNum, access: PTEFlags) -> bool {
         let Some(pte) = self.find_pte(vpn) else {
             return false;
         };
-        if !pte.deferred_file() || !pte.flags().contains(PTEFlags::U | access) {
-            return false;
+        if pte.deferred_file() && pte.flags().contains(PTEFlags::U | access) {
+            return pte.publish_file(access == PTEFlags::W);
         }
-        pte.publish_file()
+        access == PTEFlags::W && pte.resolve_file_store()
     }
 
     #[cfg(feature = "disk-suite")]
@@ -287,7 +330,7 @@ impl PageTable {
         if let Some(pte) = self.find_pte(vpn)
             && pte.deferred_file()
         {
-            return pte.publish_file();
+            return pte.publish_file(pte.writable());
         }
         self.prefault_private_write(vpn)
     }
@@ -299,6 +342,12 @@ impl PageTable {
         #[cfg(feature = "disk-suite")]
         let mapped = mapped || pte.deferred_file();
         assert!(mapped, "vpn {:?} is unmapped before unmapping", vpn);
+        #[cfg(feature = "disk-suite")]
+        if pte.is_valid() && pte.bits & (3 << 8) == DEFERRED_FILE {
+            let mut pages = FILE_COW.exclusive_access();
+            let index = pte.file_cow_index(&pages);
+            pages.swap_remove(index);
+        }
         *pte = PageTableEntry::empty();
     }
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
@@ -312,11 +361,11 @@ impl PageTable {
             // Resolve the leaf of the supplied address space before exposing it.
             if pte.deferred_file()
                 && access.allows((pte.flags() | PTEFlags::V).bits())
-                && !pte.publish_file()
+                && !pte.publish_file(matches!(access, UserAccess::Write))
             {
                 return None;
             }
-            if matches!(access, UserAccess::Write) && !pte.writable() {
+            if matches!(access, UserAccess::Write) && !pte.writable() && !pte.resolve_file_store() {
                 pte.resolve_private_store();
             }
         }

@@ -99,6 +99,15 @@ fn check_ext4_mapping() {
     let untouched = map(fd, LENGTH, READ, PRIVATE, 41);
     expect(syscall(215, [untouched, LENGTH, 0, 0, 0, 0]), 0, 42);
 
+    let shared_unused = map(fd, LENGTH, READ, SHARED, 68);
+    expect(syscall(215, [shared_unused, LENGTH, 0, 0, 0, 0]), 0, 69);
+    let shared = map(fd, 3 * PAGE, READ, SHARED, 70);
+    let alias = map(fd, 3 * PAGE, READ, SHARED, 71);
+    expect(byte(shared + PAGE), ext4_byte(PAGE), 72);
+    expect(byte(alias + PAGE), ext4_byte(PAGE), 73);
+    expect(syscall(215, [shared, 3 * PAGE, 0, 0, 0, 0]), 0, 74);
+    expect(syscall(215, [alias, 3 * PAGE, 0, 0, 0, 0]), 0, 75);
+
     let image = map(fd, LENGTH, RW, PRIVATE, 43);
     let target = checked(syscall(222, [0, 2 * PAGE, RW, PRIVATE, fd, 3 * PAGE]), 44);
     // Populate a file-backed copyout buffer while a VFS read is in progress.
@@ -162,9 +171,56 @@ fn check_ext4_mapping() {
     expect(syscall(215, [target, 2 * PAGE, 0, 0, 0, 0]), 0, 67);
 }
 
+fn blocks(fd: usize, step: usize) -> isize {
+    // Linux asm-generic LP64 struct stat has st_blocks at offset 64.
+    let mut words = [0i64; 16];
+    expect(
+        syscall(80, [fd, words.as_mut_ptr() as usize, 0, 0, 0, 0]),
+        0,
+        step,
+    );
+    words[8] as isize
+}
+
+fn check_sparse_mapping() {
+    const LENGTH: usize = 64 * PAGE;
+    let path = c"/sparse-map".as_ptr() as usize;
+    let fd = checked(syscall(56, [CWD, path, 0o302, 0o600, 0, 0]), 76);
+    expect(syscall(46, [fd, LENGTH, 0, 0, 0, 0]), 0, 77);
+    let shared = map(fd, LENGTH, RW, SHARED, 78);
+    let private = map(fd, LENGTH, RW, PRIVATE, 79);
+    expect(blocks(fd, 80), 0, 81);
+    expect(byte(private + PAGE), 0, 82);
+    store(shared + PAGE, 15);
+    expect(byte(private + PAGE), 15, 83);
+    store(private + PAGE, 20);
+    store(shared + PAGE, 25);
+    expect(byte(private + PAGE), 20, 84);
+    expect(blocks(fd, 85), 8, 86);
+    expect(
+        syscall(
+            38,
+            [CWD, path, CWD, c"/sparse-renamed".as_ptr() as usize, 0, 0],
+        ),
+        0,
+        87,
+    );
+    expect(syscall(57, [fd, 0, 0, 0, 0, 0]), 0, 88);
+    expect(
+        syscall(35, [CWD, c"/sparse-renamed".as_ptr() as usize, 0, 0, 0, 0]),
+        0,
+        89,
+    );
+    expect(byte(shared + 2 * PAGE), 0, 90);
+    expect(byte(shared + PAGE), 25, 91);
+    expect(syscall(215, [shared, LENGTH, 0, 0, 0, 0]), 0, 92);
+    expect(syscall(215, [private, LENGTH, 0, 0, 0, 0]), 0, 93);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     check_ext4_mapping();
+    check_sparse_mapping();
     let path = c"/mapping-data".as_ptr() as usize;
     let fd = checked(syscall(56, [CWD, path, 0o302, 0o600, 0, 0]), 1);
     expect(

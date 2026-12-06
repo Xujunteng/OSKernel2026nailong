@@ -50,12 +50,16 @@ impl FileState {
                 return Err(EROFS);
             }
             if directory {
-                self.ram.check_rename_parent(source.inode, parent)?;
+                self.ram
+                    .borrow()
+                    .check_rename_parent(source.inode, parent)?;
             }
             if target.is_directory() {
-                self.ram.check_rename_parent(target.inode, old_parent)?;
+                self.ram
+                    .borrow()
+                    .check_rename_parent(target.inode, old_parent)?;
             }
-            self.ram.exchange(source.inode, target.inode)?;
+            self.ram.borrow_mut().exchange(source.inode, target.inode)?;
             return Ok(0);
         }
         let mut replaced = None;
@@ -76,7 +80,7 @@ impl FileState {
             if target.inode < FIRST_INODE {
                 return Err(EROFS);
             }
-            if directory && self.ram.children(target.inode, 0).next().is_some() {
+            if directory && self.ram.borrow().children(target.inode, 0).next().is_some() {
                 return Err(ENOTEMPTY);
             }
             replaced = Some(target.inode);
@@ -84,9 +88,13 @@ impl FileState {
             return Err(ENOTDIR);
         }
         if directory {
-            self.ram.check_rename_parent(source.inode, parent)?;
+            self.ram
+                .borrow()
+                .check_rename_parent(source.inode, parent)?;
         }
-        self.ram.rename(source.inode, parent, name, replaced)?;
+        self.ram
+            .borrow_mut()
+            .rename(source.inode, parent, name, replaced)?;
         if let Some(inode) = replaced {
             self.collect(inode);
         }

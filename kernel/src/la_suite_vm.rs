@@ -7,8 +7,8 @@ use super::SuiteFiles;
 use super::suite_process::LIMIT;
 use crate::la::mm::{AddressSpace, PAGE_SIZE};
 use crate::la_user_elf::{VM_BASE as BASE, VM_BYTES};
-use crate::linux_vm::{ARENA_PAGES, FileMapping, MAP_SHARED, PAGE, VmLayout, sync_mapped_range};
-use crate::vfs::{FilePage, FileState};
+use crate::linux_vm::{ARENA_PAGES, MAP_SHARED, PAGE, VmLayout, sync_mapped_range};
+use crate::vfs::{FileIdentity, FilePage, FileState, MappingSource};
 use alloc::vec::Vec;
 use core::ops::Range;
 use core::ptr::{NonNull, addr_of_mut};
@@ -35,43 +35,38 @@ enum Backing {
     Empty,
     // A private anonymous page whose first hardware access was a read.
     Zero,
-    PastEof { may_write: bool },
     Shm(u16, u8),
     // Nonzero frame ID in the private arena.
     Anon(u16),
-    DeferredPrivateFile(u16),
-    PendingExt4(u16),
     Shared(u16),
-    // One pin per mapping, independent of any descriptor's lifetime.
-    File { slot: u16, flags: u8 },
+    PendingFile(u16),
+    ResidentFile(u16),
 }
 
-const FILE_MAY_WRITE: u8 = 1;
-const FILE_DEFERRED: u8 = 2;
 // Keep the per-page representation compact for all 416 process slots.
 const _: () = assert!(core::mem::size_of::<Backing>() == 4);
 
 impl Backing {
     fn address(self, refs: &FramePool) -> Option<NonNull<u8>> {
         match self {
-            Self::Empty
-            | Self::PastEof { .. }
-            | Self::DeferredPrivateFile(_)
-            | Self::PendingExt4(_) => None,
-            Self::File { flags, .. } if flags & FILE_DEFERRED != 0 => None,
+            Self::Empty | Self::PendingFile(_) => None,
             Self::Zero => NonNull::new(ZERO.0.as_ptr().cast_mut()),
             Self::Anon(id) | Self::Shared(id) | Self::Shm(id, _) => NonNull::new(data(id)),
-            Self::File { slot, .. } => NonNull::new(refs.file_page(slot).address() as *mut u8),
+            Self::ResidentFile(slot) => NonNull::new(refs.resident(slot).page.address()),
         }
     }
 
     fn release(&mut self, refs: &mut FramePool, files: &mut FileState) {
-        match core::mem::replace(self, Self::Empty) {
-            Self::Empty | Self::Zero | Self::Shm(_, _) | Self::PastEof { .. } => {}
-            Self::PendingExt4(slot) => refs.release_ext4(slot),
-            Self::Anon(id) | Self::DeferredPrivateFile(id) | Self::Shared(id) => refs.release(id),
-            Self::File { slot, .. } => files.release_file_page(refs.file_page(slot)),
-        }
+        let mapping = match core::mem::replace(self, Self::Empty) {
+            Self::Empty | Self::Zero | Self::Shm(_, _) => return,
+            Self::Anon(id) | Self::Shared(id) => {
+                refs.release(id);
+                return;
+            }
+            Self::PendingFile(mapping) => mapping,
+            Self::ResidentFile(slot) => refs.release_resident(slot),
+        };
+        refs.release_mapping(mapping, files);
     }
 }
 
@@ -142,8 +137,6 @@ struct Manager {
     pages: [Pages; LIMIT],
     locks: [MemoryLocks; LIMIT],
     refs: FramePool,
-    // Stage all file pages before replacing any live mapping.
-    pending: [Backing; ARENA_PAGES],
 }
 
 static mut VM: Manager = Manager {
@@ -155,7 +148,6 @@ static mut VM: Manager = Manager {
     pages: [Pages([Backing::Empty; ARENA_PAGES], PageBits::EMPTY); LIMIT],
     locks: [const { MemoryLocks::EMPTY }; LIMIT],
     refs: FramePool::EMPTY,
-    pending: [Backing::Empty; ARENA_PAGES],
 };
 
 fn with_vm<R>(f: impl FnOnce(&mut Manager) -> R) -> R {
@@ -174,11 +166,8 @@ fn data(id: u16) -> *mut u8 {
 // IDs are one-based. Unissued IDs form the initial free range; recycled IDs
 // form a singly linked list, so first-write faults never scan occupied frames.
 struct FramePool {
-    // A live VFS pin prevents reuse of its physical slot. All mappings of the
-    // slot share its address, inode and generation. Each owns one VFS reference
-    // and keeps its original open-description permissions in Backing::File.
-    file_pages: [Option<FilePage>; FilePage::SLOTS],
-    pending_ext4: Vec<Option<PendingExt4>>,
+    mappings: Vec<Option<MappedFile>>,
+    resident_files: Vec<Option<ResidentFile>>,
     users: [u16; FRAMES],
     recycled: [u16; FRAMES],
     head: u16,
@@ -187,11 +176,49 @@ struct FramePool {
     shared: usize,
 }
 
-struct PendingExt4 {
-    file: crate::ext4::MappedFile,
+struct MappedFile {
+    source: MappingSource,
     start: usize,
     offset: usize,
     pages: usize,
+}
+
+impl MappedFile {
+    fn offset_at(&self, index: usize) -> usize {
+        self.offset + (index - self.start) * PAGE
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FileResidence {
+    Shared(FilePage),
+    Private(u16),
+}
+
+impl FileResidence {
+    fn address(self) -> *mut u8 {
+        match self {
+            Self::Shared(page) => page.address() as *mut u8,
+            Self::Private(frame) => data(frame),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ResidentFile {
+    mapping: u16,
+    page: FileResidence,
+    users: usize,
+}
+
+fn vacant_slot<T>(slots: &mut Vec<Option<T>>) -> Result<u16, isize> {
+    if let Some(slot) = slots.iter().position(Option::is_none) {
+        return Ok(slot as u16);
+    }
+    let slot = u16::try_from(slots.len()).map_err(|_| ENOMEM)?;
+    slots.try_reserve(1).map_err(|_| ENOMEM)?;
+    slots.push(None);
+    Ok(slot)
 }
 
 impl FramePool {
@@ -199,8 +226,8 @@ impl FramePool {
     // process (bounded by LIMIT). A SysV segment holds its frames once.
     const SHARED: u16 = 0x8000;
     const EMPTY: Self = Self {
-        file_pages: [None; FilePage::SLOTS],
-        pending_ext4: Vec::new(),
+        mappings: Vec::new(),
+        resident_files: Vec::new(),
         users: [0; FRAMES],
         recycled: [0; FRAMES],
         head: 0,
@@ -209,48 +236,113 @@ impl FramePool {
         shared: 0,
     };
 
-    fn reserve_ext4(&mut self, mapping: PendingExt4) -> Result<u16, isize> {
-        if let Some(slot) = self
-            .pending_ext4
-            .iter_mut()
-            .position(|entry| entry.is_none())
-        {
-            self.pending_ext4[slot] = Some(mapping);
-            return Ok(slot as u16);
-        }
-        let slot = u16::try_from(self.pending_ext4.len()).map_err(|_| ENOMEM)?;
-        self.pending_ext4.try_reserve(1).map_err(|_| ENOMEM)?;
-        self.pending_ext4.push(Some(mapping));
-        Ok(slot)
+    fn mapping(&self, slot: u16) -> &MappedFile {
+        self.mappings[usize::from(slot)]
+            .as_ref()
+            .expect("live file mapping")
     }
 
-    fn retain_ext4(&mut self, slot: u16) {
-        self.pending_ext4[usize::from(slot)]
+    fn mapping_slot(&self, backing: Backing) -> Option<u16> {
+        match backing {
+            Backing::PendingFile(slot) => Some(slot),
+            Backing::ResidentFile(slot) => Some(self.resident(slot).mapping),
+            _ => None,
+        }
+    }
+
+    fn retain_mapping(&mut self, slot: u16) {
+        self.mappings[usize::from(slot)]
             .as_mut()
-            .expect("live EXT4 mapping")
+            .expect("live file mapping")
             .pages += 1;
     }
 
-    fn release_ext4(&mut self, slot: u16) {
-        let entry = &mut self.pending_ext4[usize::from(slot)];
-        let mapping = entry.as_mut().expect("live EXT4 mapping");
+    fn release_mapping(&mut self, slot: u16, files: &mut FileState) {
+        let entry = &mut self.mappings[usize::from(slot)];
+        let mapping = entry.as_mut().expect("live file mapping");
         mapping.pages -= 1;
         if mapping.pages == 0 {
-            *entry = None;
+            let mapping = entry.take().expect("last file mapping reference");
+            files.release_mapping(&mapping.source);
         }
     }
 
-    fn file_backing(&mut self, page: FilePage) -> Backing {
-        let slot = page.slot();
-        self.file_pages[usize::from(slot)] = Some(page);
-        Backing::File {
-            slot,
-            flags: FILE_DEFERRED | if page.may_write { FILE_MAY_WRITE } else { 0 },
-        }
+    fn resident(&self, slot: u16) -> ResidentFile {
+        self.resident_files[usize::from(slot)].expect("resident file page")
     }
 
-    fn file_page(&self, slot: u16) -> FilePage {
-        self.file_pages[usize::from(slot)].expect("live file mapping")
+    fn retain_resident(&mut self, slot: u16) {
+        self.resident_files[usize::from(slot)]
+            .as_mut()
+            .expect("resident file page")
+            .users += 1;
+    }
+
+    fn release_resident(&mut self, slot: u16) -> u16 {
+        let entry = &mut self.resident_files[usize::from(slot)];
+        let page = entry.as_mut().expect("resident file page");
+        let mapping = page.mapping;
+        page.users -= 1;
+        if page.users == 0 {
+            let page = entry.take().expect("last resident reference");
+            match page.page {
+                FileResidence::Shared(page) => self.mapping(mapping).source.release_page(page),
+                FileResidence::Private(frame) => self.release(frame),
+            }
+        }
+        mapping
+    }
+
+    fn fault_file(&mut self, mapping: u16, index: usize, write: bool) -> Option<Backing> {
+        let slot = vacant_slot(&mut self.resident_files).ok()?;
+        let position = self.mapping(mapping).offset_at(index);
+        let file = &self.mapping(mapping).source;
+        let page = if file.shared || (file.is_ram() && !write) {
+            FileResidence::Shared(
+                self.mapping(mapping)
+                    .source
+                    .pin_page(position, crate::la_disk::Disk::read_mapped)
+                    .ok()?,
+            )
+        } else {
+            let frame = self.allocate()?;
+            // SAFETY: the fresh frame has no PTE or alias until page-in succeeds.
+            let dst = unsafe { &mut *data(frame).cast::<[u8; PAGE]>() };
+            if self
+                .mapping(mapping)
+                .source
+                .read_page(position, dst, crate::la_disk::Disk::read_mapped)
+                .is_err()
+            {
+                self.release(frame);
+                return None;
+            }
+            FileResidence::Private(frame)
+        };
+        self.resident_files[usize::from(slot)] = Some(ResidentFile {
+            mapping,
+            page,
+            users: 1,
+        });
+        Some(Backing::ResidentFile(slot))
+    }
+
+    fn copy_resident(&mut self, source: ResidentFile) -> Option<Backing> {
+        let slot = vacant_slot(&mut self.resident_files).ok()?;
+        let frame = self.allocate()?;
+        // SAFETY: source remains pinned and the newly allocated frame is private.
+        unsafe {
+            source
+                .page
+                .address()
+                .copy_to_nonoverlapping(data(frame), PAGE)
+        };
+        self.resident_files[usize::from(slot)] = Some(ResidentFile {
+            page: FileResidence::Private(frame),
+            users: 1,
+            ..source
+        });
+        Some(Backing::ResidentFile(slot))
     }
 
     fn allocate(&mut self) -> Option<u16> {
@@ -371,7 +463,14 @@ impl Pages {
         if backed.is_some() {
             let reclaimed = self.0[first..last]
                 .iter()
-                .filter(|slot| matches!(slot, Backing::Anon(id) | Backing::DeferredPrivateFile(id) | Backing::Shared(id) if frames.refs.users(*id) == 1))
+                .filter(|&&slot| match slot {
+                    Backing::Anon(id) | Backing::Shared(id) => frames.refs.users(id) == 1,
+                    Backing::ResidentFile(slot) => {
+                        let file = frames.refs.resident(slot);
+                        file.users == 1 && matches!(file.page, FileResidence::Private(_))
+                    }
+                    _ => false,
+                })
                 .count();
             if frames.refs.free + reclaimed < last - first {
                 return Err(ENOMEM);
@@ -402,10 +501,10 @@ impl Pages {
     ) -> Result<(), isize> {
         let slots = &self.0[(range.start - BASE) / PAGE..(range.end - BASE) / PAGE];
         if slots.iter().any(|slot| match slot {
-            Backing::File { flags, .. } => prot & 2 != 0 && flags & FILE_MAY_WRITE == 0,
-            Backing::PastEof { may_write } => prot & 2 != 0 && !may_write,
             Backing::Shm(_, attach) => !frames.shm.allows(frames.task, *attach, prot),
-            _ => false,
+            _ => frames.refs.mapping_slot(*slot).is_some_and(|mapping| {
+                prot & 2 != 0 && !frames.refs.mapping(mapping).source.may_write
+            }),
         }) {
             return Err(-13); // EACCES, without changing any page.
         }
@@ -429,6 +528,15 @@ fn physical_prot(slot: Backing, prot: u8, refs: &FramePool) -> u8 {
     match slot {
         Backing::Zero => prot & !2,
         Backing::Anon(id) if refs.users(id) > 1 => prot & !2,
+        Backing::ResidentFile(slot) => {
+            let file = refs.resident(slot);
+            let shared = refs.mapping(file.mapping).source.shared;
+            if !shared && (file.users > 1 || matches!(file.page, FileResidence::Shared(_))) {
+                prot & !2
+            } else {
+                prot
+            }
+        }
         _ => prot,
     }
 }
@@ -469,13 +577,7 @@ impl Manager {
         let task = self.active;
         for va in range.clone().step_by(PAGE) {
             if let Some(prot) = self.layouts[task].page_prot(va) {
-                if lock
-                    && (prot == 0
-                        || matches!(
-                            self.pages[task].0[(va - BASE) / PAGE],
-                            Backing::PastEof { .. }
-                        ))
-                {
+                if lock && (prot == 0 || self.past_eof((va - BASE) / PAGE)) {
                     return Err(ENOMEM);
                 }
             } else if let Some(access) = super::stack_access(va) {
@@ -528,54 +630,45 @@ impl Manager {
         }
     }
 
+    fn past_eof(&self, index: usize) -> bool {
+        let backing = self.pages[self.active].0[index];
+        self.refs.mapping_slot(backing).is_some_and(|slot| {
+            let file = self.refs.mapping(slot);
+            file.offset_at(index) as u64 >= file.source.size()
+        })
+    }
+
     /// Resolve permitted access to an already reserved page. Unwritten
     /// private pages read as zero. Only a writer allocates a private frame.
     fn materialize(&mut self, index: usize, write: bool) -> Option<Backing> {
-        let slot = self.pages[self.active].0[index];
-        if let Backing::PendingExt4(slot) = slot {
-            let frame = self.refs.allocate()?;
-            let mapping = self.refs.pending_ext4[usize::from(slot)]
-                .as_ref()
-                .expect("live EXT4 mapping");
-            let offset = mapping.offset + (index - mapping.start) * PAGE;
-            // SAFETY: this fresh frame has no PTE or alias until page-in succeeds.
-            let dst = unsafe { &mut *data(frame).cast::<[u8; PAGE]>() };
-            if crate::la_disk::Disk::read_mapped(&mapping.file, offset as u64, dst).is_err() {
-                self.refs.release(frame);
-                return None;
-            }
-            self.refs.release_ext4(slot);
-            let backing = Backing::Anon(frame);
-            self.pages[self.active].set(index, backing);
-            self.mark_refresh(index);
-            return Some(backing);
-        }
-        let (backing, deferred) = match slot {
-            Backing::DeferredPrivateFile(id) => (Backing::Anon(id), true),
-            Backing::File { slot, flags } if flags & FILE_DEFERRED != 0 => (
-                Backing::File {
-                    slot,
-                    flags: flags & !FILE_DEFERRED,
-                },
-                true,
-            ),
-            other => (other, false),
-        };
+        let backing = self.pages[self.active].0[index];
         let source = match backing {
+            Backing::PendingFile(mapping) => {
+                let result = self.refs.fault_file(mapping, index, write)?;
+                self.pages[self.active].set(index, result);
+                self.mark_refresh(index);
+                return Some(result);
+            }
+            Backing::ResidentFile(slot) if write => {
+                let resident = self.refs.resident(slot);
+                if self.refs.mapping(resident.mapping).source.shared
+                    || (resident.users == 1 && matches!(resident.page, FileResidence::Private(_)))
+                {
+                    return Some(backing);
+                }
+                let result = self.refs.copy_resident(resident)?;
+                self.refs.release_resident(slot);
+                self.pages[self.active].set(index, result);
+                self.mark_refresh(index);
+                return Some(result);
+            }
             Backing::Empty if !write => {
                 self.pages[self.active].set(index, Backing::Zero);
                 return Some(Backing::Zero);
             }
             Backing::Empty | Backing::Zero if write => None,
             Backing::Anon(id) if write && self.refs.users(id) > 1 => Some(id),
-            Backing::PastEof { .. } => return None,
-            other => {
-                if deferred {
-                    self.pages[self.active].set(index, other);
-                    self.mark_refresh(index);
-                }
-                return Some(other);
-            }
+            other => return Some(other),
         };
         let id = self.refs.allocate()?;
         // SAFETY: the new frame is exclusive; any source remains pinned by
@@ -656,73 +749,9 @@ pub(super) fn finish(space: &mut AddressSpace<'_>, files: &mut FileState) {
         vm.refresh = PageBits::EMPTY;
         vm.needs_refresh = false;
         vm.shm.finish(&mut vm.refs);
-        vm.refs.file_pages.fill(None);
+        debug_assert!(vm.refs.mappings.iter().all(Option::is_none));
+        debug_assert!(vm.refs.resident_files.iter().all(Option::is_none));
     });
-}
-
-fn stage_file_pages(
-    files: &mut SuiteFiles<'_, '_>,
-    file: FileMapping,
-    shared: bool,
-    prot: u8,
-    start: usize,
-    pending: &mut [Backing],
-    refs: &mut FramePool,
-) -> Result<(), isize> {
-    if !shared && let Some(source) = files.descriptors.map_private_ext4(files.disk, file.fd)? {
-        let pages = source
-            .size()
-            .saturating_sub(file.offset as u64)
-            .div_ceil(PAGE as u64);
-        let count = pages.min(pending.len() as u64) as usize;
-        if count != 0 {
-            let slot = refs.reserve_ext4(PendingExt4 {
-                file: source,
-                start,
-                offset: file.offset,
-                pages: count,
-            })?;
-            pending[..count].fill(Backing::PendingExt4(slot));
-        }
-        pending[count..].fill(Backing::PastEof { may_write: true });
-        return Ok(());
-    }
-    let (meta, may_write) =
-        files
-            .descriptors
-            .mapping_metadata(files.disk, file.fd, shared && prot & 2 != 0)?;
-    for (index, slot) in pending.iter_mut().enumerate() {
-        let offset = file.offset + index * PAGE;
-        if offset as u64 >= meta.size {
-            *slot = Backing::PastEof {
-                may_write: !shared || may_write,
-            };
-        } else if shared {
-            *slot = refs.file_backing(files.descriptors.map_file_page(
-                files.disk,
-                file.fd,
-                offset,
-                prot & 2 != 0,
-            )?);
-        } else {
-            let id = refs.allocate().ok_or(ENOMEM)?;
-            *slot = Backing::DeferredPrivateFile(id);
-            // SAFETY: this reserved frame is unpublished and exclusively owned by pending.
-            let dst = unsafe { &mut *data(id).cast::<[u8; PAGE]>() };
-            let count = (meta.size - offset as u64).min(PAGE as u64) as usize;
-            if files.descriptors.read_node(
-                files.disk,
-                meta.inode,
-                offset as u64,
-                &mut dst[..count],
-            )? != count
-            {
-                return Err(-5);
-            }
-            dst[count..].fill(0);
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn syscall(
@@ -774,26 +803,25 @@ pub(super) fn syscall(
                     locks.remove(r);
                     return Ok(());
                 };
-                let pending = &mut vm.pending[..r.len() / PAGE];
-                if let Err(err) = stage_file_pages(
-                    files,
-                    file,
+                let slot = vacant_slot(&mut frames.refs.mappings)?;
+                let start = (r.start - BASE) / PAGE;
+                let count = r.len() / PAGE;
+                let source = files.descriptors.map_source(
+                    files.disk,
+                    file.fd,
                     args[3] & 3 == MAP_SHARED,
-                    prot,
-                    (r.start - BASE) / PAGE,
-                    pending,
-                    frames.refs,
-                ) {
-                    for page in pending.iter_mut() {
-                        page.release(frames.refs, files.descriptors);
-                    }
-                    return Err(err);
-                }
+                    prot & 2 != 0,
+                )?;
                 locks.remove(r.clone());
-                pages.reset_range(r.clone(), &mut frames, space, files.descriptors);
-                for (va, page) in r.step_by(PAGE).zip(pending) {
-                    let backing = core::mem::replace(page, Backing::Empty);
-                    pages.set((va - BASE) / PAGE, backing);
+                pages.reset_range(r, &mut frames, space, files.descriptors);
+                frames.refs.mappings[usize::from(slot)] = Some(MappedFile {
+                    source,
+                    start,
+                    offset: file.offset,
+                    pages: count,
+                });
+                for index in start..start + count {
+                    pages.set(index, Backing::PendingFile(slot));
                 }
                 Ok(())
             }),
@@ -828,11 +856,14 @@ pub(super) fn fork_tid_pages(
             let first = address / PAGE;
             let last = (address + core::mem::size_of::<i32>() - 1) / PAGE;
             for i in (first..=last).filter_map(|p| p.checked_sub(BASE / PAGE)) {
-                if matches!(
-                    vm.pages[vm.active].0.get(i),
-                    Some(Backing::Anon(_) | Backing::DeferredPrivateFile(_))
-                ) && !pages[..count].contains(&i)
-                {
+                let private = match vm.pages[vm.active].0.get(i) {
+                    Some(Backing::Anon(_)) => true,
+                    Some(Backing::ResidentFile(slot)) => {
+                        matches!(vm.refs.resident(*slot).page, FileResidence::Private(_))
+                    }
+                    _ => false,
+                };
+                if private && !pages[..count].contains(&i) {
                     pages[count] = i;
                     count += 1;
                 }
@@ -841,12 +872,31 @@ pub(super) fn fork_tid_pages(
         if count > vm.refs.free {
             Err(ENOMEM)
         } else {
+            let slots = &mut vm.refs.resident_files;
+            let needed = pages[..count]
+                .iter()
+                .filter(|&&index| matches!(vm.pages[vm.active].0[index], Backing::ResidentFile(_)))
+                .count();
+            let unused = if needed == 0 {
+                0
+            } else {
+                slots
+                    .iter()
+                    .filter(|entry| entry.is_none())
+                    .take(needed)
+                    .count()
+            };
+            let additional = needed - unused;
+            if slots.len() + additional > usize::from(u16::MAX) + 1 {
+                return Err(ENOMEM);
+            }
+            slots.try_reserve(additional).map_err(|_| ENOMEM)?;
             Ok(ForkTidPages(pages))
         }
     })
 }
 
-pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages, files: &mut FileState) {
+pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
     with_vm(|vm| {
         let parent = vm.active;
         vm.layouts[child] = vm.layouts[parent];
@@ -855,7 +905,7 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages, files: &mut Fil
             let slot = vm.pages[parent].0[index];
             match slot {
                 Backing::Shared(id) => vm.refs.retain(id),
-                Backing::Anon(id) | Backing::DeferredPrivateFile(id) if tids.0.contains(&index) => {
+                Backing::Anon(id) if tids.0.contains(&index) => {
                     // Split both sides before publishing the child. Its first
                     // dispatch can then deliver CHILD_SETTID even if another
                     // process has consumed every remaining frame in the meantime.
@@ -865,15 +915,32 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages, files: &mut Fil
                     vm.pages[child].set(index, Backing::Anon(frame));
                     continue;
                 }
-                Backing::Anon(id) | Backing::DeferredPrivateFile(id) => {
+                Backing::Anon(id) => {
                     vm.refs.retain(id);
                     if vm.refs.users(id) == 2 {
                         // Revoke the parent's writable leaf before it can run.
                         vm.mark_refresh(index);
                     }
                 }
-                Backing::File { slot, .. } => files.retain_file_page(vm.refs.file_page(slot)),
-                Backing::PendingExt4(slot) => vm.refs.retain_ext4(slot),
+                Backing::PendingFile(slot) => vm.refs.retain_mapping(slot),
+                Backing::ResidentFile(slot) => {
+                    let file = vm.refs.resident(slot);
+                    vm.refs.retain_mapping(file.mapping);
+                    if matches!(file.page, FileResidence::Private(_)) {
+                        if tids.0.contains(&index) {
+                            let backing = vm
+                                .refs
+                                .copy_resident(file)
+                                .expect("fork TID pages preflight");
+                            vm.pages[child].set(index, backing);
+                            continue;
+                        }
+                        if file.users == 1 {
+                            vm.mark_refresh(index);
+                        }
+                    }
+                    vm.refs.retain_resident(slot);
+                }
                 _ => {}
             }
             vm.pages[child].set(index, slot);
@@ -916,13 +983,26 @@ pub(super) fn past_eof_fault(address: usize, ecode: usize) -> bool {
             .is_some_and(|prot| prot & access != 0)
             && matches!(
                 vm.pages[task].0[(address - BASE) / PAGE],
-                Backing::PastEof { .. } | Backing::PendingExt4(_)
+                Backing::PendingFile(_)
             )
     })
 }
 
 pub(super) fn shared_page(address: usize) -> bool {
     with_vm(|vm| vm.layouts[vm.active].page_shared(address))
+}
+
+pub(super) fn file_futex_identity(address: usize) -> Option<(FileIdentity, usize)> {
+    with_vm(|vm| {
+        let index = (address.checked_sub(BASE)?) / PAGE;
+        let backing = *vm.pages[vm.active].0.get(index)?;
+        let slot = vm.refs.mapping_slot(backing)?;
+        let mapping = vm.refs.mapping(slot);
+        Some((
+            mapping.source.identity(),
+            mapping.offset_at(index) + address % PAGE,
+        ))
+    })
 }
 
 /// Translate the current process's user pointer for a synchronous kernel copy.

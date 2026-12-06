@@ -20,3 +20,13 @@ python3 scripts/run_disk_suite.py "$INVENTORY" --judge "$JUDGE" --group ltp \
   --libc musl --case getpgid01 --case getpgid02 --rv-musl-lp64d --output "$OUT/original"
 python3 scripts/test-c-process-vfs.py --checkout "$PWD" --expect-execve --output "$OUT/probe"
 ```
+
+## RAM 和共享文件映射
+
+mmap 保留文件来源、起始偏移和访问权限。首次硬件访问、内核用户地址访问或 mlock 才准备数据。RAM 的共享映射与文件读写使用同一缓存页，私有映射从缓存页读取，在首次写入时分离。只读 EXT4 的共享映射按页读取并复用缓存。关闭 fd、rename、unlink 后，文件引用继续有效。文件 futex 的键由持久文件标识和文件内偏移组成，物理页回收或 inode 槽复用不会混淆等待者。LA 的每页记录仍为 4 字节，单独保存活跃文件映射和驻留页的元数据。
+
+双架构 VFS、管道、Unix IPC、文件映射探针共七项通过。64 页稀疏文件在同时建立共享和私有映射后仍占 0 个 512 字节块。访问其中一页后占 8 个块。探针同时验证私有映射写入前的可见性、写入隔离、文件重命名和解除链接后的首次取页。宿主 EXT4/VFS 50 项通过，双架构正式功能组合使用 locked/offline 构建成功。
+
+原盘 musl ELF `mmap01`、`mmap02`、`ftruncate01`、`ftruncate03` 在两架构分别为 1、1、2、4 条 TPASS，四项均为零 TFAIL、TBROK、TCONF，来宾退出 0。LA `mmap17` 1 条 TPASS，退出 0。RV `mmap17` 按版本检查 TCONF，退出 32，与基线一致。本组两次 QEMU 均退出 0，公开判分无变化。
+
+证据在 `pager-vfs/`、`pager-ltp-{rv,la}-final/`、`pager-host.log` 和 `pager-official-build-final.log`。双架构来宾探针可用 `python3 scripts/test-c-vfs.py --output "$OUT/pager"` 重跑。

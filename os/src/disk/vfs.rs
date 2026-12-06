@@ -10,6 +10,11 @@ mod dir_index;
 use dir_index::DirIndex;
 #[path = "vfs/fat.rs"]
 mod fat;
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[path = "vfs/mapping.rs"]
+mod mapping;
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) use mapping::{FileIdentity, MappingSource};
 #[path = "vfs/memory.rs"]
 pub(crate) mod memory;
 #[path = "vfs/mount.rs"]
@@ -44,8 +49,8 @@ mod statfs;
 mod times;
 #[path = "vfs/unix.rs"]
 mod unix;
-use ram::{FIRST_INODE, Ram};
-pub(crate) use ram::{FilePage, FilePages};
+use ram::FIRST_INODE;
+pub(crate) use ram::{FilePage, FilePages, RamStorage};
 
 type Result<T> = core::result::Result<T, isize>;
 
@@ -233,7 +238,7 @@ pub(crate) struct FileState {
     processes: [ProcessFiles; MAX_FILE_TABLES],
     active: usize,
     files: [Option<OpenFile>; MAX_OPEN_FILES],
-    ram: Ram,
+    ram: &'static RamStorage,
     vm_memory: Option<fn() -> memory::MemoryPages>,
     rtc: Option<rtc::Rtc>,
     runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
@@ -244,13 +249,13 @@ pub(crate) struct FileState {
 }
 
 impl FileState {
-    pub(crate) const fn new(pool: &'static mut FilePages) -> Self {
+    pub(crate) const fn new(ram: &'static RamStorage) -> Self {
         Self {
             processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
             active: 0,
             workspace: None,
             files: [None; MAX_OPEN_FILES],
-            ram: Ram::new(pool),
+            ram,
             vm_memory: None,
             rtc: None,
             runtimes: [None; runtime::SLOTS],
@@ -269,7 +274,7 @@ impl FileState {
     }
 
     pub(crate) fn memory(&self) -> memory::MemoryPages {
-        let files = self.ram.memory();
+        let files = self.ram.borrow().memory();
         match self.vm_memory {
             Some(provider) => files.plus(provider()),
             None => files,
@@ -328,6 +333,7 @@ impl FileState {
         let (dev, need_shm) = match plan {
             DevDir::Create => (
                 self.ram
+                    .borrow_mut()
                     .add(ext4::ROOT, b"dev", 0o040755)
                     .expect("free directory slot in fresh workspace"),
                 true,
@@ -340,6 +346,7 @@ impl FileState {
         };
         if need_shm {
             self.ram
+                .borrow_mut()
                 .add(dev, b"shm", 0o041777)
                 .expect("free directory slot in fresh workspace");
         }
@@ -383,7 +390,7 @@ impl FileState {
             {
                 self.rtc = None;
             }
-            self.ram.reset();
+            self.ram.borrow_mut().reset();
             self.runtimes = [None; runtime::SLOTS];
             #[cfg(target_arch = "loongarch64")]
             {
@@ -409,6 +416,7 @@ impl FileState {
                     };
                     if missing {
                         self.ram
+                            .borrow_mut()
                             .add(dev, b"shm", 0o041777)
                             .map_err(|_| ext4::Error::Io)?;
                     }
@@ -416,6 +424,7 @@ impl FileState {
             }
             if need_tmp {
                 self.ram
+                    .borrow_mut()
                     .add(ext4::ROOT, b"tmp", 0o041777)
                     .expect("fresh RAM workspace has a free directory slot");
             }
@@ -761,22 +770,10 @@ impl FileState {
         Ok((meta, access == 2))
     }
 
-    #[allow(dead_code)] // Used by the disk-suite pagers.
-    pub(crate) fn map_private_ext4<R: ReadAt>(
-        &mut self,
-        fs: &mut Ext4<'_, R>,
-        fd: usize,
-    ) -> Result<Option<ext4::MappedFile>> {
-        let (meta, _) = self.mapping_metadata(fs, fd, false)?;
-        if meta.inode >= FIRST_INODE || self.runtime_file(meta.inode).is_some() {
-            return Ok(None);
-        }
-        fs.mapped_file(meta.inode).map(Some).map_err(errno)
-    }
-
     /// Take a reference to one file page without changing the open-file offset.
     /// The last partial page is zero-padded; whole pages beyond EOF cannot be
     /// installed by this eager pager. Historical EXT4 media stay read-only.
+    #[cfg(test)]
     pub(crate) fn map_file_page<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -793,7 +790,7 @@ impl FileState {
             return Err(-6); // ENXIO
         }
         if inode >= FIRST_INODE {
-            let mut page = self.ram.map_ram(inode, offset)?;
+            let mut page = self.ram.borrow_mut().map_ram(inode, offset)?;
             page.may_write = may_write;
             return Ok(page);
         }
@@ -801,22 +798,27 @@ impl FileState {
             return Err(EROFS);
         }
         let runtime = self.runtime_file(inode);
-        self.ram.map_disk(inode, offset as u64, |data| {
-            let size = match runtime {
-                Some(file) => file.read(offset as u64, data),
-                None => fs.read_file_at(inode, offset as u64, data).map_err(errno)?,
-            };
-            let expected = (meta.size - offset as u64).min(data.len() as u64) as usize;
-            (size == expected).then_some(()).ok_or(EIO)
-        })
+        self.ram
+            .borrow_mut()
+            .map_disk(inode, offset as u64, |data| {
+                let size = match runtime {
+                    Some(file) => file.read(offset as u64, data),
+                    None => fs.read_file_at(inode, offset as u64, data).map_err(errno)?,
+                };
+                let expected = (meta.size - offset as u64).min(data.len() as u64) as usize;
+                (size == expected).then_some(()).ok_or(EIO)
+            })
     }
 
+    #[cfg(test)]
     pub(crate) fn retain_file_page(&mut self, page: FilePage) {
-        self.ram.retain(page);
+        self.ram.borrow_mut().retain(page);
     }
 
+    #[cfg(test)]
     pub(crate) fn release_file_page(&mut self, page: FilePage) {
-        if let Some(inode) = self.ram.release(page) {
+        let released = self.ram.borrow_mut().release(page);
+        if let Some(inode) = released {
             self.collect(inode);
         }
     }
@@ -1089,7 +1091,7 @@ impl FileState {
         } else if procfs::is_proc(inode) {
             self.proc.metadata(inode)
         } else if inode >= FIRST_INODE {
-            self.ram.metadata(inode)
+            self.ram.borrow().metadata(inode)
         } else {
             fs.metadata(inode).map_err(errno)
         }
@@ -1166,16 +1168,16 @@ impl FileState {
                 return Err(ENOTDIR);
             }
             if name == b".." && parent >= FIRST_INODE {
-                return self.metadata(fs, self.ram.parent(parent)?);
+                return self.metadata(fs, self.ram.borrow().parent(parent)?);
             }
-            if let Some(inode) = self.ram.child(parent, name) {
+            if let Some(inode) = self.ram.borrow().child(parent, name) {
                 return self.metadata(fs, inode);
             }
             return Err(ENOENT);
         }
         // These entries were created under a checked directory. Consult the
         // live overlay before reusing any checked lower entry for this name.
-        if let Some(inode) = self.ram.child(parent, name) {
+        if let Some(inode) = self.ram.borrow().child(parent, name) {
             return self.metadata(fs, inode);
         }
         self.directory_index.borrow_mut().child(fs, parent, name)
@@ -1375,7 +1377,7 @@ impl FileState {
                 .flatten()
                 .any(|file| matches!(file.object, Object::Node(number) if number == inode))
         {
-            let Some(parent) = self.ram.collect(inode) else {
+            let Some(parent) = self.ram.borrow_mut().collect(inode) else {
                 break;
             };
             inode = parent;
@@ -1394,7 +1396,11 @@ impl FileState {
         let (parent, name) = self.parent_and_name(fs, fd, path, true, false)?;
         match self.lookup(fs, parent, name) {
             Ok(_) => Err(EEXIST),
-            Err(ENOENT) => self.ram.add(parent, name, 0x4000 | mode & 0o777).map(|_| 0),
+            Err(ENOENT) => self
+                .ram
+                .borrow_mut()
+                .add(parent, name, 0x4000 | mode & 0o777)
+                .map(|_| 0),
             Err(error) => Err(error),
         }
     }
@@ -1424,11 +1430,12 @@ impl FileState {
     }
 
     fn add_symlink(&mut self, parent: u32, name: &[u8], target: &str) -> Result<usize> {
-        let inode = self.ram.add(parent, name, 0o120777)?;
+        let inode = self.ram.borrow_mut().add(parent, name, 0o120777)?;
         // Store the literal target. Relative paths resolve from the link's own
         // directory and a currently missing target is valid.
-        if let Err(error) = self.ram.write(inode, 0, target.as_bytes()) {
-            self.ram.detach(inode)?;
+        let written = self.ram.borrow_mut().write(inode, 0, target.as_bytes());
+        if let Err(error) = written {
+            self.ram.borrow_mut().detach(inode)?;
             self.collect(inode);
             return Err(error);
         }
@@ -1458,10 +1465,10 @@ impl FileState {
         if meta.inode < FIRST_INODE {
             return Err(EROFS);
         }
-        if directory && self.ram.children(meta.inode, 0).next().is_some() {
+        if directory && self.ram.borrow().children(meta.inode, 0).next().is_some() {
             return Err(ENOTEMPTY);
         }
-        self.ram.detach(meta.inode)?;
+        self.ram.borrow_mut().detach(meta.inode)?;
         self.collect(meta.inode);
         Ok(0)
     }
@@ -1496,7 +1503,7 @@ impl FileState {
         } else if inode < FIRST_INODE {
             Err(EROFS)
         } else {
-            self.ram.truncate(inode, size)
+            self.ram.borrow_mut().truncate(inode, size)
         }
     }
 
@@ -1537,7 +1544,7 @@ impl FileState {
             return Err(EROFS);
         }
         let end = offset.checked_add(size).ok_or(-27isize)?;
-        self.ram.fallocate(
+        self.ram.borrow_mut().fallocate(
             inode,
             offset as u64..end as u64,
             mode == KEEP_SIZE,
@@ -1594,7 +1601,9 @@ impl FileState {
                 } else {
                     // Linux keeps the requested special bits when the caller
                     // has the suite's root credentials. The file type is fixed.
-                    self.ram.add(parent, name, 0o100000 | mode & 0o7777)?
+                    self.ram
+                        .borrow_mut()
+                        .add(parent, name, 0o100000 | mode & 0o7777)?
                 };
                 self.metadata(fs, inode)?
             }
@@ -1689,6 +1698,7 @@ impl FileState {
             {
                 let mut pid_name = [0; 10];
                 let mut fat_name = [0; 255];
+                let ram;
                 let (name, parent) = if fat::contains(directory) {
                     let mount = self.mount.borrow();
                     let length = mount.name(directory, &mut fat_name)?;
@@ -1698,13 +1708,14 @@ impl FileState {
                 } else if procfs::is_proc(directory) {
                     self.proc.dir_name(directory, &mut pid_name)?
                 } else {
+                    ram = self.ram.borrow();
                     (
                         if allow_detached {
-                            self.ram.entry_name(directory)?.0
+                            ram.entry_name(directory)?.0
                         } else {
-                            self.ram.linked_name(directory)?
+                            ram.linked_name(directory)?
                         },
-                        self.ram.parent(directory)?,
+                        ram.parent(directory)?,
                     )
                 };
                 if name.len() >= cursor {
@@ -1940,7 +1951,7 @@ impl FileState {
                         U::realtime().map(|time| time.0),
                     )?
                 } else {
-                    self.ram.write(inode, offset, bytes)?
+                    self.ram.borrow_mut().write(inode, offset, bytes)?
                 }
             } else {
                 let moved = self.read_node(fs, inode, offset, bytes)?;
@@ -1984,7 +1995,7 @@ impl FileState {
         } else if procfs::is_proc(inode) {
             self.proc.read(inode, offset, output, || self.memory())
         } else if inode >= FIRST_INODE {
-            self.ram.read(inode, offset, output)
+            self.ram.borrow().read(inode, offset, output)
         } else {
             fs.read_file_at(inode, offset, output).map_err(errno)
         }
@@ -2161,7 +2172,7 @@ impl FileState {
             if next == 0 && emit(inode, 4, b".", 1) {
                 next = 1;
             }
-            if next == 1 && emit(self.ram.parent(inode)?, 4, b"..", DEVICE_COOKIE) {
+            if next == 1 && emit(self.ram.borrow().parent(inode)?, 4, b"..", DEVICE_COOKIE) {
                 next = DEVICE_COOKIE;
             }
         } else if next < MOUNT_COOKIE {
@@ -2196,7 +2207,10 @@ impl FileState {
             next += 1;
         }
         if !procfs::is_proc(inode) && !fat::contains(inode) && next >= RAM_COOKIE {
-            for (index, child, kind, name) in self.ram.children(inode, (next - RAM_COOKIE) as usize)
+            for (index, child, kind, name) in self
+                .ram
+                .borrow()
+                .children(inode, (next - RAM_COOKIE) as usize)
             {
                 let cookie = RAM_COOKIE + index as u64 + 1;
                 if !emit(child, kind, name, cookie) {
@@ -2243,7 +2257,7 @@ impl FileState {
             return Err(ENAMETOOLONG);
         }
         if meta.inode >= FIRST_INODE {
-            self.ram.read(meta.inode, 0, output)
+            self.ram.borrow().read(meta.inode, 0, output)
         } else {
             fs.read_link(meta.inode, output).map_err(errno)
         }
@@ -2256,9 +2270,11 @@ impl FileState {
         exe: ExecIdentity,
         output: &mut [u8],
     ) -> Result<usize> {
+        let ram;
         let (parent, name, linked) = if exe.inode >= FIRST_INODE {
-            let (name, linked) = self.ram.entry_name(exe.inode)?;
-            (self.ram.parent(exe.inode)?, name, linked)
+            ram = self.ram.borrow();
+            let (name, linked) = ram.entry_name(exe.inode)?;
+            (ram.parent(exe.inode)?, name, linked)
         } else {
             (exe.parent, &exe.name[..usize::from(exe.len)], true)
         };

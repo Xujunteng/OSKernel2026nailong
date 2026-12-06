@@ -213,7 +213,7 @@ impl FileState {
             return Ok(());
         }
         self.install_glibc_unwind(fs, unwind)?;
-        if self.ram.child(ext4::ROOT, b"lib64").is_some() {
+        if self.ram.borrow().child(ext4::ROOT, b"lib64").is_some() {
             let musl = fs.resolve(ext4::ROOT, "/musl/lib", true)?;
             match fs.child(musl.inode, LOADER) {
                 Ok(_) => (),
@@ -236,6 +236,7 @@ impl FileState {
             },
             Err(NotFound) => self
                 .ram
+                .borrow_mut()
                 .add(ext4::ROOT, b"usr", 0o040755)
                 .map_err(|_| ext4::Error::Io)?,
             Err(error) => return Err(error),
@@ -286,7 +287,7 @@ impl FileState {
         self.install_glibc_unwind(fs, unwind)?;
         // install_split_musl has already populated /lib if it found a musl
         // installation. Otherwise glibc can own the whole conventional path.
-        if self.ram.child(ext4::ROOT, b"lib").is_none() {
+        if self.ram.borrow().child(ext4::ROOT, b"lib").is_none() {
             self.add_symlink(ext4::ROOT, b"lib", "/glibc/lib")
                 .map_err(|_| ext4::Error::Io)?;
             return Ok(());

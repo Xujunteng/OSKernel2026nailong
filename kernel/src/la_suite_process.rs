@@ -486,7 +486,7 @@ impl<'a> Tasks<'a> {
                 image_pool::release(child);
                 return Err(error);
             }
-            suite_vm::fork(child, pid, tids, fs);
+            suite_vm::fork(child, pid, tids);
             self.actions[child] = self.actions[group];
             self.process_cpu[child] = CpuTimes::ZERO;
             fs.proc_fork(group, child);

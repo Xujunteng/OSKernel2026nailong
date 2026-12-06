@@ -15,15 +15,15 @@ mod vfs;
 mod virtio_blk;
 #[cfg(feature = "disk-suite")]
 pub(crate) use rv_vfs::{
-    PinnedFilePage, commit_exec, discard_file_waiters, exec_identity, exit_files, file_syscall,
-    fork_files, load_user_bytes, map_private_ext4, private_file_pages, read_exec, read_exec_cached,
-    read_mapped_ext4, read_syslog, start_case, sysinfo,
+    MappedNode, commit_exec, discard_file_waiters, exec_identity, exit_files, file_syscall,
+    fork_files, load_user_bytes, read_exec, read_exec_cached, read_mapped_ext4, read_syslog,
+    start_case, sysinfo,
 };
 
 #[cfg(feature = "disk-suite")]
 pub(crate) use vfs::memory::MemoryPages;
 #[cfg(feature = "disk-suite")]
-pub(crate) use vfs::{FileState, MAX_FDS, PROC_PID_MAX};
+pub(crate) use vfs::{FileIdentity, FilePage, FileState, MAX_FDS, PROC_PID_MAX};
 
 use crate::sync::UPSafeCell;
 use lazy_static::lazy_static;
