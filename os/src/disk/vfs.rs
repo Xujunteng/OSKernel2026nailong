@@ -600,7 +600,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 29 | 32 | 34..=40 | 43..=49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 166 | 199 | 276 | 285..=287 | 291 | 439 | 452)
+        matches!(id, 17 | 23..=25 | 29 | 32 | 34..=40 | 43..=49 | 52..=57 | 59 | 61..=71 | 73 | 78..=80 | 82 | 83 | 88 | 166 | 199 | 276 | 285..=287 | 291 | 439 | 452)
     }
 
     #[cfg(test)]
@@ -756,6 +756,7 @@ impl FileState {
             59 => self.pipe::<U>(a, b),
             61 => self.getdents::<U, R>(fs, a, b, c),
             62 => self.seek(fs, a, b as i64, c),
+            71 => self.sendfile::<U, R>(fs, a, b, c, d),
             73 => self.poll::<U>(a, b, c, d),
             78 => self.read_link::<U, R>(fs, a, b, c, d),
             79 => self.stat_at::<U, R>(fs, a, b, c, d),
@@ -1368,9 +1369,9 @@ impl FileState {
         if path.len() > MAX_PATH {
             return Err(ENAMETOOLONG);
         }
-        let mut pending = [0; MAX_PATH];
-        pending[..path.len()].copy_from_slice(path.as_bytes());
-        let mut len = path.len();
+        let mut pending: Option<[u8; MAX_PATH]> = None;
+        let original = path.as_bytes();
+        let mut len = original.len();
         let mut parent = if path.starts_with('/') {
             ext4::ROOT
         } else {
@@ -1378,9 +1379,9 @@ impl FileState {
         };
         let mut cursor = 0;
         let mut links = 0;
-        let mut target = [0; MAX_PATH];
         loop {
-            let end = pending[cursor..len]
+            let bytes = pending.as_ref().map_or(original, |buffer| &buffer[..len]);
+            let end = bytes[cursor..len]
                 .iter()
                 .position(|&byte| byte == b'/')
                 .map_or(len, |index| cursor + index);
@@ -1392,7 +1393,7 @@ impl FileState {
                 cursor += 1;
                 continue;
             }
-            let name = &pending[cursor..end];
+            let name = &bytes[cursor..end];
             if name.len() > 255 {
                 return Err(ENAMETOOLONG);
             }
@@ -1413,13 +1414,21 @@ impl FileState {
                     }
                     return self.metadata(fs, exe.inode);
                 }
-                let space = target.len() - (len - end);
-                let size = self.link_target(fs, meta, &mut target[..space])?;
-                pending.copy_within(end..len, size);
-                pending[..size].copy_from_slice(&target[..size]);
-                len = size + len - end;
+                let rest = len - end;
+                let mut target = [0; MAX_PATH];
+                let size = self.link_target(fs, meta, &mut target[..MAX_PATH - rest])?;
+                let expanded = if let Some(ref mut expanded) = pending {
+                    expanded.copy_within(end..len, size);
+                    expanded
+                } else {
+                    let mut expanded = [0; MAX_PATH];
+                    expanded[size..size + rest].copy_from_slice(&original[end..len]);
+                    pending.insert(expanded)
+                };
+                expanded[..size].copy_from_slice(&target[..size]);
+                len = size + rest;
                 cursor = 0;
-                if pending[0] == b'/' {
+                if expanded[0] == b'/' {
                     parent = ext4::ROOT;
                 }
                 continue;
@@ -1504,6 +1513,7 @@ impl FileState {
 
     fn collect(&mut self, mut inode: u32) {
         while inode >= FIRST_INODE
+            && self.ram.borrow().unlinked(inode)
             && !self.proc.keeps_image(|image| image == inode)
             && !self.processes.iter().any(|p| p.pid != 0 && p.cwd == inode)
             && !self
@@ -1952,16 +1962,21 @@ impl FileState {
         if meta.is_directory() && !(whence == 0 && delta == 0) && !(whence == 1 && delta == 0) {
             return Err(EINVAL);
         }
-        let base = match whence {
-            0 => 0,
-            1 => file.offset,
-            2 => meta.size,
-            _ => return Err(EINVAL),
+        let offset = if matches!(whence, 3 | 4) && inode >= FIRST_INODE && meta.is_file() {
+            self.ram
+                .borrow()
+                .seek_data_or_hole(inode, delta, whence == 3)?
+        } else {
+            let base = match whence {
+                0 => 0,
+                1 => file.offset,
+                2 => meta.size,
+                _ => return Err(EINVAL),
+            };
+            base.checked_add_signed(delta)
+                .filter(|&value| value <= i64::MAX as u64)
+                .ok_or(EINVAL)?
         };
-        let offset = base
-            .checked_add_signed(delta)
-            .filter(|&value| value <= i64::MAX as u64)
-            .ok_or(EINVAL)?;
         self.files[slot].as_mut().expect("open description").offset = offset;
         Ok(offset as usize)
     }

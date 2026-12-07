@@ -39,7 +39,7 @@ fn expect(actual: isize, wanted: isize, step: usize) {
 
 fn preallocation(cwd: usize) {
     const PAGE: usize = 4096;
-    const CAP: usize = 4 * 1024 * 1024;
+    const LARGE: usize = 33 << 20;
     let name = c"allocate".as_ptr() as usize;
     let fd = syscall(56, [cwd, name, 0o302, 0o600, 0]);
     if fd < 0 {
@@ -74,13 +74,22 @@ fn preallocation(cwd: usize) {
         finish(110);
     }
     let (a, b) = (a as usize, b as usize);
-    expect(syscall(47, [a, 1, 0, CAP, 0]), 0, 111);
-    expect(syscall(47, [b, 0, 0, CAP, 0]), -28, 112);
+    expect(syscall(47, [a, 1, 0, LARGE, 0]), 0, 111);
+    expect(syscall(47, [b, 0, 0, 1 << 40, 0]), -28, 112);
     expect(syscall(80, [b, ptr, 0, 0, 0]), 0, 113);
     if stat[6] != 0 || stat[8] != 0 {
         finish(114);
     }
-    expect(syscall(47, [b, 1, 0, CAP - 2 * PAGE, 0]), 0, 115);
+    // Fill the rest without depending on an architecture's physical budget.
+    let mut offset = 0;
+    let mut chunk = 4 << 20;
+    while chunk >= PAGE {
+        match syscall(47, [b, 1, offset, chunk, 0]) {
+            0 => offset += chunk,
+            -28 => chunk /= 2,
+            _ => finish(115),
+        }
+    }
     expect(
         syscall(68, [fd, b"y".as_ptr() as usize, 1, PAGE, 0]),
         1,

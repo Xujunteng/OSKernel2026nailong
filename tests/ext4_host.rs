@@ -2635,18 +2635,15 @@ fn failed_symlinkat_creation_does_not_publish_an_empty_link() {
     for (addr, name) in [(0, b"a\0"), (2, b"b\0"), (4, b"c\0")] {
         HostUser::store(addr, name).unwrap();
     }
-    for (name, fd) in [(0, 3), (2, 4)] {
-        assert_eq!(
-            files.syscall::<HostUser, _>(&mut fs, 56, [cwd, name, 0o102, 0o600, 0, 0]),
-            fd as isize
-        );
-        for page in 0..1024 {
-            assert_eq!(
-                files.syscall::<HostUser, _>(&mut fs, 68, [fd, 0, 1, 4096 * page, 0, 0]),
-                1
-            );
-        }
-    }
+    let space = files.memory().free * 4096;
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o600, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 47, [3, 1, 0, space, 0, 0]),
+        0
+    );
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 36, [0, cwd, 4, 0, 0, 0]),
         -28
@@ -2687,11 +2684,9 @@ fn core_replacement_is_atomic_and_leaves_lower_files_and_open_inodes_alone() {
     HostUser::store(0, b"core\0").unwrap();
     let open_core = [cwd, 0, 0, 0, 0, 0];
     assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open_core), 3);
-    // A staging write that exceeds the RAM file limit leaves the old pathname intact.
-    assert_eq!(
-        files.write_core(&mut fs, &vec![0; 4 * 1024 * 1024 + 1]),
-        Err(-27)
-    );
+    // Exhaust the pages with the staging write, while the old inode is open.
+    let available = files.memory().free * 4096;
+    assert_eq!(files.write_core(&mut fs, &vec![0; available + 1]), Err(-28));
     assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open_core), 4);
     files.write_core(&mut fs, b"new").unwrap();
     assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open_core), 5);
@@ -2702,4 +2697,58 @@ fn core_replacement_is_atomic_and_leaves_lower_files_and_open_inodes_alone() {
         );
         USER.with_borrow(|user| assert_eq!(&user[32..32 + expected.len()], expected));
     }
+}
+
+#[test]
+fn sparse_file_offsets_and_short_writes_preserve_pages_on_enospc() {
+    use vfs::User;
+    const PAGE: usize = 4096;
+    const LARGE: usize = 1 << 40;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let capacity = files.memory().free * PAGE;
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"file-a\0file-b\0").unwrap();
+    HostUser::store(32, b"abc").unwrap();
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 0, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(56, [cwd, 7, 0o102, 0o600, 0, 0]), 4);
+
+    // One allocated page at a 1 TiB offset, with zeroes in the preceding hole.
+    assert_eq!(call(68, [3, 32, 3, LARGE, 0, 0]), 3);
+    assert_eq!(call(67, [3, 48, 5, LARGE - 2, 0, 0]), 5);
+    USER.with_borrow(|user| assert_eq!(&user[48..53], b"\0\0abc"));
+    assert_eq!(call(80, [3, 128, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| {
+        let word = |offset| u64::from_le_bytes(user[offset..offset + 8].try_into().unwrap());
+        assert_eq!(word(128 + 48), (LARGE + 3) as u64); // st_size
+        assert_eq!(word(128 + 64), 8); // st_blocks in 512-byte units
+    });
+
+    assert_eq!(call(62, [3, LARGE - 1, 3, 0, 0, 0]), LARGE as isize);
+    assert_eq!(call(62, [3, LARGE - 1, 4, 0, 0, 0]), (LARGE - 1) as isize);
+    assert_eq!(call(62, [3, LARGE, 4, 0, 0, 0]), (LARGE + 3) as isize);
+    assert_eq!(call(62, [3, LARGE + 3, 3, 0, 0, 0]), -6);
+    assert_eq!(call(62, [3, usize::MAX, 3, 0, 0, 0]), -6);
+
+    // Fill all but one page, leaving a real boundary for an ordinary write.
+    assert_eq!(call(47, [4, 1, 0, capacity, 0, 0]), -28);
+    assert_eq!(call(47, [4, 1, 0, capacity - 2 * PAGE, 0, 0]), 0);
+    assert_eq!(
+        call(62, [3, LARGE + 2 * PAGE - 1, 0, 0, 0, 0]),
+        (LARGE + 2 * PAGE - 1) as isize
+    );
+    assert_eq!(call(64, [3, 32, 3, 0, 0, 0]), 1);
+    assert_eq!(call(62, [3, 0, 1, 0, 0, 0]), (LARGE + 2 * PAGE) as isize);
+    assert_eq!(call(64, [3, 32, 3, 0, 0, 0]), -28);
+
+    // Truncation at the current length releases KEEP_SIZE preallocation.
+    assert_eq!(call(46, [4, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(64, [3, 32, 3, 0, 0, 0]), 3);
+    assert_eq!(call(68, [3, 32, 3, i64::MAX as usize - 1, 0, 0]), 1);
+    assert_eq!(call(68, [3, 32, 1, i64::MAX as usize, 0, 0]), -27);
+    assert_eq!(call(46, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(files.memory().free * PAGE, capacity);
 }

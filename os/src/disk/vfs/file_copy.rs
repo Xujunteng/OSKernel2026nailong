@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! File-to-file copies within a mounted filesystem.
+//! File transfers through kernel buffers with independent descriptor positions.
 use super::{
     EBADF, EINVAL, EISDIR, EROFS, Ext4, FIRST_INODE, FileState, MAX_RW_COUNT, O_APPEND, Object,
-    ReadAt, Result, User, fat, ram,
+    ReadAt, Result, User, fat, ram, rtc,
 };
+
+use core::ops::Range;
 
 const EXDEV: isize = -18;
 const EOVERFLOW: isize = -75;
@@ -52,9 +54,102 @@ impl FileState {
             return Err(EINVAL);
         }
 
-        if len == 0 {
+        let done = self.copy_node_bytes::<U, R>(fs, source, read..read + len, target, write)?;
+        if done == 0 {
             return Ok(0);
         }
+        let mut result = Ok(done as usize);
+        for (pointer, slot, position) in [
+            (input_offset, input_slot, read + done),
+            (output_offset, output_slot, write + done),
+        ] {
+            if pointer == 0 {
+                self.files[slot].as_mut().expect("open description").offset = position;
+            } else if let Err(error) = U::store(pointer, &position.to_le_bytes()) {
+                result = Err(error);
+            }
+        }
+        result
+    }
+
+    #[inline(never)]
+    pub(super) fn sendfile<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        output_fd: usize,
+        input_fd: usize,
+        offset: usize,
+        len: usize,
+    ) -> Result<usize> {
+        // Linux copies in the optional off_t before looking up descriptors.
+        let mut position = copy_offset::<U>(offset, 0)?;
+        let (input_slot, input) = self.open_file(input_fd as u32 as usize)?;
+        if input.flags & 3 == 1 {
+            return Err(EBADF);
+        }
+        if offset == 0 {
+            position = input.offset;
+        }
+        if position > i64::MAX as u64 || len > isize::MAX as usize {
+            return Err(EINVAL);
+        }
+        let (output_slot, output) = self.open_file(output_fd as u32 as usize)?;
+        if output.flags & 3 == 0 {
+            return Err(EBADF);
+        }
+        if output.flags & O_APPEND != 0 {
+            return Err(EINVAL);
+        }
+        let (Object::Node(source), Object::Node(target)) = (input.object, output.object) else {
+            return Err(EINVAL);
+        };
+        let metadata = self.metadata(fs, source)?;
+        if !metadata.is_file() {
+            return Err(EINVAL);
+        }
+        if !rtc::is_memory_device(target) {
+            if !self.metadata(fs, target)?.is_file() {
+                return Err(EINVAL);
+            }
+            if target < FIRST_INODE && !fat::contains(target) {
+                return Err(EROFS);
+            }
+        }
+        let len = (len.min(MAX_RW_COUNT) as u64).min(metadata.size.saturating_sub(position));
+        let write = output.offset;
+        let done =
+            self.copy_node_bytes::<U, R>(fs, source, position..position + len, target, write)?;
+        if offset == 0 {
+            self.files[input_slot]
+                .as_mut()
+                .expect("open description")
+                .offset = position + done;
+        }
+        if !rtc::is_memory_device(target) {
+            self.files[output_slot]
+                .as_mut()
+                .expect("open description")
+                .offset = write + done;
+        }
+        if offset != 0 {
+            // Linux copies out even at EOF. A writeback fault does not undo
+            // bytes already committed to the output or its open position.
+            U::store(offset, &(position + done).to_le_bytes())?;
+        }
+        Ok(done as usize)
+    }
+
+    fn copy_node_bytes<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        source: u32,
+        range: Range<u64>,
+        target: u32,
+        write: u64,
+    ) -> Result<u64> {
+        let read = range.start;
+        let len = range.end - read;
+        let on_fat = fat::contains(target);
         let now = U::realtime();
         let mut buffer = [0; ram::BLOCK];
         let mut done = 0;
@@ -65,7 +160,9 @@ impl FileState {
             let result = self
                 .read_node(fs, source, read + done, bytes)
                 .and_then(|count| {
-                    if on_fat {
+                    if rtc::is_memory_device(target) {
+                        Ok(count)
+                    } else if on_fat {
                         self.mount.get_mut().write(
                             fs.storage(),
                             target,
@@ -87,23 +184,14 @@ impl FileState {
         if done == 0 {
             return Ok(0);
         }
-        if !on_fat && let Some(now) = now {
+        if target >= FIRST_INODE
+            && let Some(now) = now
+        {
             self.ram
                 .borrow_mut()
                 .set_times(target, [None, Some(now)], now)?;
         }
-        let mut result = Ok(done as usize);
-        for (pointer, slot, position) in [
-            (input_offset, input_slot, read + done),
-            (output_offset, output_slot, write + done),
-        ] {
-            if pointer == 0 {
-                self.files[slot].as_mut().expect("open description").offset = position;
-            } else if let Err(error) = U::store(pointer, &position.to_le_bytes()) {
-                result = Err(error);
-            }
-        }
-        result
+        Ok(done)
     }
 }
 
