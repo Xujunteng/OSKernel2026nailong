@@ -199,6 +199,7 @@ pub struct DirEntry<'a> {
     pub next: u64,
 }
 
+#[derive(Clone, Copy)]
 struct Inode {
     metadata: Metadata,
     generation: u32,
@@ -247,6 +248,7 @@ pub struct Ext4<'a, R> {
 /// Validated inode and layout for page-in on the lifetime of this immutable
 /// volume. Holding it requires neither an fd nor a borrow of the disk queue.
 #[allow(dead_code)] // Used by the disk-suite pagers.
+#[derive(Clone, Copy)]
 pub(crate) struct MappedFile {
     mount: MountInfo,
     inode: Inode,
@@ -255,7 +257,11 @@ pub(crate) struct MappedFile {
 #[allow(dead_code)] // Used by the disk-suite pagers.
 impl MappedFile {
     pub(crate) fn size(&self) -> u64 {
-        self.inode.metadata.size
+        self.metadata().size
+    }
+
+    pub(crate) fn metadata(&self) -> Metadata {
+        self.inode.metadata
     }
 
     pub(crate) fn read_at(

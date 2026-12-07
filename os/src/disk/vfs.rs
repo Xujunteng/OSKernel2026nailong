@@ -1205,6 +1205,8 @@ impl FileState {
             self.proc.metadata(inode)
         } else if inode >= FIRST_INODE {
             self.ram.borrow().metadata(inode)
+        } else if let Some(file) = self.directory_index.borrow().cached_file(inode) {
+            Ok(file.metadata())
         } else {
             fs.metadata(inode).map_err(errno)
         }
@@ -2111,7 +2113,7 @@ impl FileState {
     ) -> Result<usize> {
         let len = len.min(MAX_RW_COUNT);
         if !write && inode <= fs.inode_limit() {
-            let file = fs.mapped_file(inode).map_err(errno)?;
+            let file = self.directory_index.get_mut().mapped_file(fs, inode)?;
             return Self::read_ext4::<U, R>(fs.storage(), &file, position, ptr, len);
         }
 
@@ -2231,7 +2233,8 @@ impl FileState {
         } else if inode >= FIRST_INODE {
             self.ram.borrow().read(inode, offset, output)
         } else {
-            fs.read_file_at(inode, offset, output).map_err(errno)
+            let file = self.directory_index.borrow_mut().mapped_file(fs, inode)?;
+            file.read_at(fs.storage(), offset, output).map_err(errno)
         }
     }
 

@@ -1057,7 +1057,16 @@ fn path_cache_checks_full_keys_and_tracks_workspace_and_volume_changes() {
     assert_eq!(call(35, [cwd, 40, 0x200, 0, 0, 0]), 0);
     assert_eq!(call(56, [cwd, 40, 0, 0, 0, 0]), -2);
 
+    HostUser::store(0, b"/large/file\0").unwrap();
+    assert_eq!(call(56, [cwd, 0, 0, 0, 0, 0]), 3);
+    assert_eq!(call(67, [3, 256, 4, 0, 0, 0]), 4);
+    let warm_reads = reads.get();
+    assert_eq!(call(67, [3, 256, 4, 0, 0, 0]), 4);
+    assert_eq!(call(80, [3, 320, 0, 0, 0, 0]), 0);
+    assert_eq!(reads.get(), warm_reads + 1); // The file bytes are the only second read.
+
     directory(&mut image, 7, &[(6, 1, b"file")]);
+    put32(&mut image, table + 5 * 256 + 4, 23);
     let mut replacement = Image(image);
     let mut fs = Ext4::open(&mut replacement).unwrap();
     files.start_case(&mut fs, ext4::ROOT, None).unwrap();
@@ -1066,7 +1075,22 @@ fn path_cache_checks_full_keys_and_tracks_workspace_and_volume_changes() {
         files.syscall::<HostUser, _>(&mut fs, 79, [cwd, 0, 320, 0, 0, 0]),
         0
     );
-    USER.with_borrow(|user| assert_eq!(&user[328..336], &6u64.to_le_bytes()));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 67, [3, 256, 24, 0, 0, 0]),
+        23
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 80, [3, 320, 0, 0, 0, 0]),
+        0
+    );
+    USER.with_borrow(|user| {
+        assert_eq!(&user[328..336], &6u64.to_le_bytes());
+        assert_eq!(&user[368..376], &23u64.to_le_bytes());
+    });
 }
 
 #[test]

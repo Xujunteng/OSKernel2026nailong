@@ -132,7 +132,7 @@ impl FileState {
                 None => {
                     let mut source = Vec::new();
                     source.try_reserve_exact(1).map_err(|_| -12isize)?;
-                    source.push(fs.mapped_file(inode).map_err(errno)?);
+                    source.push(self.directory_index.get_mut().mapped_file(fs, inode)?);
                     let source = source
                         .into_boxed_slice()
                         .try_into()
