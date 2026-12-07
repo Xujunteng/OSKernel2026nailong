@@ -67,7 +67,7 @@ python3 scripts/test-c-nofile.py --arch rv --output "$OUT/nofile-rv"
 python3 scripts/test-c-nofile.py --arch la --output "$OUT/nofile-la"
 ```
 
-文件 LTP 的 `$INVENTORY` 是按上述镜像生成的清单，`$JUDGE` 指向固定公开判分器。 `$RV_MUSL_LIBC` 需要指向 B 文档记录的 LP64D 解释器。 [镜像清单工具](../scripts/test_inventory.py) · [原盘 LTP 与运行库](https://github.com/Xujunteng/OSKernel2026nailong/blob/886e3409962109ce300a18e4db98a6132427e313/docs/b-rv-musl-file-ltp.md)
+文件 LTP 的 `$INVENTORY` 是按上述镜像生成的清单，`$JUDGE` 指向固定公开判分器。 当前版本的专项构建从仓库读取 B 文档记录的 LP64D 解释器。 [镜像清单工具](../scripts/test_inventory.py) · [原盘 LTP 与运行库](https://github.com/Xujunteng/OSKernel2026nailong/blob/886e3409962109ce300a18e4db98a6132427e313/docs/b-rv-musl-file-ltp.md)
 
 ```sh
 python3 scripts/run_disk_suite.py "$INVENTORY" --judge "$JUDGE" \
