@@ -3,9 +3,7 @@
 use super::Metadata;
 use super::{EINVAL, ENOENT, Result};
 use alloc::vec::Vec;
-#[cfg(not(target_arch = "riscv64"))]
-use core::cell::UnsafeCell;
-use core::cell::{Ref, RefCell, RefMut};
+use core::cell::{Ref, RefCell, RefMut, UnsafeCell};
 use core::ops::Range;
 
 pub(super) const BLOCK: usize = 4096;
@@ -18,69 +16,74 @@ pub(super) const FIRST_INODE: u32 = u32::MAX - SLOTS as u32 + 1;
 const ENOSPC: isize = -28;
 const EFBIG: isize = -27;
 
-#[cfg(not(target_arch = "riscv64"))]
+// LA uses its reserved low RAM for file PTEs. RV keeps the original
+// eight MiB of RAM backing and borrows frames only beyond that footprint.
+const RESERVED_PAGES: usize = if cfg!(target_arch = "riscv64") {
+    (8 << 20) / BLOCK
+} else {
+    PAGE_COUNT
+};
+
 #[repr(C, align(4096))]
 struct Block(UnsafeCell<[u8; BLOCK]>);
 
-/// LoongArch reserves low RAM for stable file PTEs. RISC-V obtains frames on
-/// demand from its existing VM allocator and returns them on the final unpin.
-#[cfg(not(target_arch = "riscv64"))]
-pub(crate) struct FilePages([Block; PAGE_COUNT]);
-
-#[cfg(target_arch = "riscv64")]
-pub(crate) struct FilePages([Option<crate::mm::FrameTracker>; PAGE_COUNT]);
+pub(crate) struct FilePages {
+    reserved: [Block; RESERVED_PAGES],
+    #[cfg(target_arch = "riscv64")]
+    extra: [Option<crate::mm::FrameTracker>; PAGE_COUNT - RESERVED_PAGES],
+}
 
 impl FilePages {
     pub(crate) const fn new() -> Self {
-        #[cfg(not(target_arch = "riscv64"))]
-        let pages = [const { Block(UnsafeCell::new([0; BLOCK])) }; PAGE_COUNT];
+        Self {
+            reserved: [const { Block(UnsafeCell::new([0; BLOCK])) }; RESERVED_PAGES],
+            #[cfg(target_arch = "riscv64")]
+            extra: [const { None }; PAGE_COUNT - RESERVED_PAGES],
+        }
+    }
+
+    fn available_extra(&self) -> usize {
         #[cfg(target_arch = "riscv64")]
-        let pages = [const { None }; PAGE_COUNT];
-        Self(pages)
-    }
-
-    #[cfg(not(target_arch = "riscv64"))]
-    fn available(&self) -> usize {
-        PAGE_COUNT
-    }
-
-    #[cfg(target_arch = "riscv64")]
-    fn available(&self) -> usize {
-        // Preserve space for VM faults, page tables and fork while RAM files
-        // are live. This reserve is never held by the filesystem.
-        const VM_RESERVE: usize = (32 << 20) / BLOCK;
-        crate::mm::frame_memory().free.saturating_sub(VM_RESERVE)
+        {
+            // Preserve space for VM faults, page tables and fork while RAM
+            // files are live. These frames stay in the allocator.
+            const VM_RESERVE: usize = (32 << 20) / BLOCK;
+            crate::mm::frame_memory().free.saturating_sub(VM_RESERVE)
+        }
+        #[cfg(not(target_arch = "riscv64"))]
+        0
     }
 
     fn allocate(&mut self, slot: usize) -> Result<()> {
         #[cfg(target_arch = "riscv64")]
-        {
-            if self.available() == 0 {
+        if slot >= RESERVED_PAGES {
+            if self.available_extra() == 0 {
                 return Err(ENOSPC);
             }
-            self.0[slot] = Some(crate::mm::frame_alloc().ok_or(ENOSPC)?);
+            self.extra[slot - RESERVED_PAGES] = Some(crate::mm::frame_alloc().ok_or(ENOSPC)?);
+            return Ok(());
         }
-        #[cfg(not(target_arch = "riscv64"))]
         self.edit(slot, |bytes| bytes.fill(0));
         Ok(())
     }
 
     fn release(&mut self, _slot: usize) {
         #[cfg(target_arch = "riscv64")]
-        drop(self.0[_slot].take());
+        if _slot >= RESERVED_PAGES {
+            drop(self.extra[_slot - RESERVED_PAGES].take());
+        }
     }
 
     fn pointer(&self, slot: usize) -> *mut [u8; BLOCK] {
-        #[cfg(not(target_arch = "riscv64"))]
-        {
-            self.0[slot].0.get()
-        }
         #[cfg(target_arch = "riscv64")]
-        {
-            let frame = self.0[slot].as_ref().expect("live file frame");
+        if slot >= RESERVED_PAGES {
+            let frame = self.extra[slot - RESERVED_PAGES]
+                .as_ref()
+                .expect("live file frame");
             let address = crate::mm::PhysAddr::from(frame.ppn).0;
-            core::ptr::with_exposed_provenance_mut(address)
+            return core::ptr::with_exposed_provenance_mut(address);
         }
+        self.reserved[slot].0.get()
     }
 
     fn edit<T>(&self, slot: usize, f: impl FnOnce(&mut [u8; BLOCK]) -> T) -> T {
@@ -136,8 +139,19 @@ impl PagePool {
         }
     }
 
+    fn reserved_free(&self) -> usize {
+        if RESERVED_PAGES == PAGE_COUNT {
+            return PAGE_COUNT - self.used;
+        }
+        self.slots[..RESERVED_PAGES]
+            .iter()
+            .filter(|slot| slot.owner == Owner::Free)
+            .count()
+    }
+
     fn available(&self) -> usize {
-        (PAGE_COUNT - self.used).min(self.backing.available())
+        let reserved = self.reserved_free();
+        reserved + (PAGE_COUNT - self.used - reserved).min(self.backing.available_extra())
     }
 
     fn allocate(&mut self) -> Result<u16> {
@@ -425,17 +439,9 @@ impl Ram {
     pub(super) fn memory(&self) -> super::memory::MemoryPages {
         let used = self.pool.used;
         super::memory::MemoryPages {
-            // RV's frames are already included in its VM provider.
-            total: if cfg!(target_arch = "riscv64") {
-                0
-            } else {
-                PAGE_COUNT
-            },
-            free: if cfg!(target_arch = "riscv64") {
-                0
-            } else {
-                PAGE_COUNT - used
-            },
+            // Frames borrowed from RV are already included in its VM provider.
+            total: RESERVED_PAGES,
+            free: self.pool.reserved_free(),
             shared: used - self.pool.disk.len(),
             cached: used,
         }
