@@ -104,11 +104,19 @@ fn read_entropy(output: &mut [u8]) -> Result<usize, isize> {
     // The disk suite dispatches reads on the boot hart with interrupts masked.
     // The shared device code supplies a kernel buffer and consumes only the
     // completed prefix.
-    unsafe { fill(output) }.map_err(|error| match error {
-        Error::Unavailable => -19,                     // ENODEV
-        Error::TimedOut => -110,                       // ETIMEDOUT
-        Error::Setup | Error::InvalidCompletion => -5, // EIO
-    })
+    match unsafe { fill(output) } {
+        Ok(count) => Ok(count),
+        Err(Error::Unavailable) => {
+            // Use the same private FDT key and monotonic counter as AT_RANDOM.
+            for chunk in output.chunks_mut(16) {
+                let block = crate::device_tree::exec_random().ok_or(-19isize)?;
+                chunk.copy_from_slice(&block[..chunk.len()]);
+            }
+            Ok(output.len())
+        }
+        Err(Error::TimedOut) => Err(-110), // ETIMEDOUT
+        Err(Error::Setup | Error::InvalidCompletion) => Err(-5), // EIO
+    }
 }
 
 fn read_rtc() -> Option<[u8; 36]> {

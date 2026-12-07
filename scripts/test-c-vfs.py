@@ -59,7 +59,7 @@ def main():
     entropy.add_argument("--la-entropy", action="store_true",
                          help="verify LA urandom with missing, real and rate-limited RNGs")
     entropy.add_argument("--rv-entropy", action="store_true",
-                         help="verify RV urandom with missing, real and rate-limited RNGs")
+                         help="verify RV urandom with a boot seed, real and rate-limited RNGs")
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -81,12 +81,14 @@ def main():
         arch = "la" if args.la_entropy else "rv"
         device_args = LA_RNG_ARGS if args.la_entropy else RV_RNG_ARGS
         limited = (*device_args[:-1], device_args[-1] + ",max-bytes=16,period=10000")
+        bare = ("boot-seed", "full", ()) if arch == "rv" else ("missing", "missing", ())
         probes = [
             (f"{arch}-entropy-{label}", arch, {
-                "name": "c_entropy_probe", "marker": f"C entropy {label}".encode(),
+                "name": "c_entropy_probe", "marker": f"C entropy {expected}".encode(),
                 "la_entropy": args.la_entropy, f"{arch}_qemu_args": options,
             })
-            for label, options in (("missing", ()), ("full", device_args), ("short", limited))
+            for label, expected, options in (bare, ("full", "full", device_args),
+                                             ("short", "short", limited))
         ]
     for label, arch, options in probes:
         try:
