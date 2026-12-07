@@ -310,6 +310,160 @@ impl vfs::User for HostUser {
 }
 
 #[test]
+fn creation_mask_is_inherited_at_fork_and_preserved_at_exec() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    files.select_process(2).unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(166, [0o100027, 0, 0, 0, 0, 0]), 0o022);
+    HostUser::store(0, b"masked\0").unwrap();
+    assert_eq!(call(56, [cwd, 0, 0o102, 0o6766, 0, 0]), 3);
+    assert_eq!(call(80, [3, 128, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| {
+        assert_eq!(
+            u32::from_le_bytes(user[144..148].try_into().unwrap()),
+            0o106740
+        );
+    });
+
+    files.fork_process(2, 3).unwrap();
+    files.select_process(3).unwrap();
+    files.close_on_exec();
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(166, [0o007, 0, 0, 0, 0, 0]), 0o027);
+    HostUser::store(16, b"subdir\0").unwrap();
+    assert_eq!(call(34, [cwd, 16, 0o1777, 0, 0, 0]), 0);
+    assert_eq!(call(79, [cwd, 16, 128, 0, 0, 0]), 0);
+    USER.with_borrow(|user| {
+        assert_eq!(
+            u32::from_le_bytes(user[144..148].try_into().unwrap()),
+            0o41770
+        );
+    });
+    assert_eq!(call(53, [cwd, 16, 0o777, 0, 0, 0]), 0);
+    assert_eq!(call(79, [cwd, 16, 128, 0, 0, 0]), 0);
+    USER.with_borrow(|user| {
+        assert_eq!(
+            u32::from_le_bytes(user[144..148].try_into().unwrap()),
+            0o40777
+        );
+    });
+
+    files.select_process(2).unwrap();
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 166, [0; 6]), 0o027);
+}
+
+#[test]
+fn faccessat2_supports_flags_and_dirfd_paths() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    let cwd = (-100i32) as u32 as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    HostUser::store(16, b"/missing\0").unwrap();
+    HostUser::store(32, b"link\0").unwrap();
+    HostUser::store(48, b"/file\0").unwrap();
+    HostUser::store(64, b"\0").unwrap();
+    assert_eq!(call(36, [16, -100isize as usize, 32, 0, 0, 0]), 0);
+    assert_eq!(call(439, [cwd, 32, 0, 0, 0, 0]), -2);
+    assert_eq!(call(439, [cwd, 32, 4, 0x300, 0, 0]), 0);
+    assert_eq!(call(439, [99, 48, 4, 0, 0, 0]), 0);
+    assert_eq!(call(439, [99, 32, 0, 0, 0, 0]), -9);
+    assert_eq!(call(439, [cwd, 32, 0, 0x800, 0, 0]), -22);
+    assert_eq!(call(439, [cwd, 32, 8, 0, 0, 0]), -22);
+    assert_eq!(call(439, [cwd, 1025, 0, 0, 0, 0]), -14);
+    assert_eq!(call(56, [99, 48, 0, 0, 0, 0]), 3);
+    assert_eq!(call(439, [3, 64, 4, 0x1000, 0, 0]), 0);
+    assert_eq!(call(439, [3, 64, 2, 0x1000, 0, 0]), -30);
+    assert_eq!(call(439, [3, 64, 4, 0, 0, 0]), -2);
+    assert_eq!(call(439, [3, 32, 0, 0, 0, 0]), -20);
+}
+
+#[test]
+fn readdir_on_removed_directory_fails_but_fstat_still_works() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    HostUser::store(0, b"directory\0").unwrap();
+    HostUser::store(96, b"\0").unwrap();
+    assert_eq!(call(35, [cwd, 96, 0, 0, 0, 0]), -2);
+    assert_eq!(call(35, [99, 96, 0x200, 0, 0, 0]), -2);
+    assert_eq!(call(34, [cwd, 96, 0o755, 0, 0, 0]), -2);
+    assert_eq!(call(34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call(56, [cwd, 0, 0o200000, 0, 0, 0]), 3);
+    assert_eq!(call(61, [3, 128, 1, 0, 0, 0]), -22);
+    assert_eq!(call(61, [3, 128, 512, 0, 0, 0]), 48);
+    assert_eq!(call(61, [3, 128, 512, 0, 0, 0]), 0);
+    assert_eq!(call(35, [cwd, 0, 0x200, 0, 0, 0]), 0);
+    assert_eq!(call(61, [3, 128, 512, 0, 0, 0]), -2);
+    assert_eq!(call(80, [3, 128, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| {
+        assert_eq!(u32::from_le_bytes(user[148..152].try_into().unwrap()), 0);
+    });
+}
+
+#[test]
+fn copy_file_range_advances_each_offset_and_updates_target_times() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    HostUser::store(0, b"source\0").unwrap();
+    HostUser::store(16, b"target\0").unwrap();
+    HostUser::store(32, b"abcdef").unwrap();
+    HostUser::store(48, &2u64.to_le_bytes()).unwrap();
+    assert_eq!(call(56, [cwd, 0, 0o102, 0o600, 0, 0]), 3);
+    REALTIME.set(Some((10, 0)));
+    let target = call(56, [cwd, 16, 0o102, 0o600, 0, 0]);
+    REALTIME.set(None);
+    assert_eq!(target, 4);
+    assert_eq!(call(80, [4, 128, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| {
+        assert_eq!(u64::from_le_bytes(user[216..224].try_into().unwrap()), 10);
+    });
+    assert_eq!(call(64, [3, 32, 6, 0, 0, 0]), 6);
+    assert_eq!(call(285, [3, 48, 4, 0, 99, 1]), -22);
+    assert_eq!(call(285, [3, 1024, 4, 0, 99, 0]), -14);
+    assert_eq!(call(285, [3, 48, 3, 48, 1, 0]), -22);
+    assert_eq!(call(56, [cwd, 16, 0o2001, 0, 0, 0]), 5);
+    assert_eq!(call(285, [3, 48, 5, 0, 1, 0]), -9);
+
+    REALTIME.set(Some((12, 345)));
+    let copied = call(285, [3, 48, 4, 0, 99, 0]);
+    REALTIME.set(None);
+    assert_eq!(copied, 4);
+    USER.with_borrow(|user| {
+        assert_eq!(u64::from_le_bytes(user[48..56].try_into().unwrap()), 6);
+    });
+    assert_eq!(call(62, [3, 0, 1, 0, 0, 0]), 6);
+    assert_eq!(call(62, [4, 0, 1, 0, 0, 0]), 4);
+    assert_eq!(call(67, [4, 64, 5, 0, 0, 0]), 4);
+    assert_eq!(call(80, [4, 128, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| {
+        assert_eq!(&user[64..68], b"cdef");
+        for offset in [216, 232] {
+            assert_eq!(
+                u64::from_le_bytes(user[offset..offset + 8].try_into().unwrap()),
+                12
+            );
+        }
+    });
+}
+
+#[test]
 fn shared_file_pages_alias_syscalls_and_outlive_unlink_and_close() {
     use vfs::User;
     let mut image = sample();

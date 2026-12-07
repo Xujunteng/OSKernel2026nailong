@@ -237,7 +237,7 @@ impl FileState {
             Err(NotFound) => self
                 .ram
                 .borrow_mut()
-                .add(ext4::ROOT, b"usr", 0o040755)
+                .add(ext4::ROOT, b"usr", 0o040755, None)
                 .map_err(|_| ext4::Error::Io)?,
             Err(error) => return Err(error),
         };

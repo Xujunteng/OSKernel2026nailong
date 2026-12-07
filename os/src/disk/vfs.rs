@@ -11,6 +11,8 @@ mod link;
 use dir_index::DirIndex;
 #[path = "vfs/fat.rs"]
 mod fat;
+#[path = "vfs/file_copy.rs"]
+mod file_copy;
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 #[path = "vfs/mapping.rs"]
 mod mapping;
@@ -202,6 +204,7 @@ struct ProcessFiles {
     pid: usize,
     close_generation: u64,
     cwd: u32,
+    umask: u16,
     descriptors: [Option<Fd>; MAX_FDS],
 }
 
@@ -210,6 +213,7 @@ impl ProcessFiles {
         pid: 0,
         close_generation: 0,
         cwd: 0,
+        umask: 0o022,
         descriptors: [None; MAX_FDS],
     };
 }
@@ -354,7 +358,7 @@ impl FileState {
             DevDir::Create => (
                 self.ram
                     .borrow_mut()
-                    .add(ext4::ROOT, b"dev", 0o040755)
+                    .add(ext4::ROOT, b"dev", 0o040755, None)
                     .expect("free directory slot in fresh workspace"),
                 true,
             ),
@@ -367,7 +371,7 @@ impl FileState {
         if need_shm {
             self.ram
                 .borrow_mut()
-                .add(dev, b"shm", 0o041777)
+                .add(dev, b"shm", 0o041777, None)
                 .expect("free directory slot in fresh workspace");
         }
         self.rtc = Some(rtc::Rtc {
@@ -437,7 +441,7 @@ impl FileState {
                     if missing {
                         self.ram
                             .borrow_mut()
-                            .add(dev, b"shm", 0o041777)
+                            .add(dev, b"shm", 0o041777, None)
                             .map_err(|_| ext4::Error::Io)?;
                     }
                 }
@@ -445,7 +449,7 @@ impl FileState {
             if need_tmp {
                 self.ram
                     .borrow_mut()
-                    .add(ext4::ROOT, b"tmp", 0o041777)
+                    .add(ext4::ROOT, b"tmp", 0o041777, None)
                     .expect("fresh RAM workspace has a free directory slot");
             }
         }
@@ -487,8 +491,8 @@ impl FileState {
         Ok(())
     }
 
-    /// A fork copies descriptors, flags and cwd. The offset and pipe endpoint
-    /// remain in a shared open-file description until the final close.
+    /// A fork copies descriptors, flags, cwd and the creation mask. The offset
+    /// and pipe endpoint remain shared until the final close.
     pub(crate) fn fork_process(&mut self, parent: usize, child: usize) -> Result<()> {
         self.select_process(parent)?;
         if child == 0 || child == UNBOUND_PID || self.processes.iter().any(|p| p.pid == child) {
@@ -596,7 +600,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 29 | 32 | 34..=40 | 43..=49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 199 | 276 | 286 | 287 | 291 | 452)
+        matches!(id, 17 | 23..=25 | 29 | 32 | 34..=40 | 43..=49 | 52..=57 | 59 | 61..=70 | 73 | 78..=80 | 82 | 83 | 88 | 166 | 199 | 276 | 285..=287 | 291 | 439 | 452)
     }
 
     #[cfg(test)]
@@ -738,7 +742,13 @@ impl FileState {
             45 => self.truncate_path::<U, R>(fs, a, b as i64),
             46 => self.truncate_file::<U, R>(fs, a, b as i64),
             47 => self.fallocate::<U, R>(fs, a, b as u32, c as i64, d as i64),
-            48 => self.access_at::<U, R>(fs, a, b, c as u32),
+            48 | 439 => self.access_at::<U, R>(
+                fs,
+                a as i32 as isize as usize,
+                b,
+                c as u32,
+                if id == 48 { 0 } else { d as u32 as usize },
+            ),
             49 => self.chdir::<U, R>(fs, a),
             52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
             56 => self.open::<U, R>(fs, a, b, c, d as u16),
@@ -754,7 +764,12 @@ impl FileState {
                 .and_then(|meta| write_stat::<U>(b, meta)),
             82 | 83 => self.sync_file(fs, a),
             88 => self.set_times::<U, R>(fs, a, b, c, d),
+            166 => Ok(usize::from(core::mem::replace(
+                &mut self.processes[self.active].umask,
+                a as u16 & 0o777,
+            ))),
             199 => self.socket_pair::<U>(a as u32, b as u32 as usize, c as u32, d),
+            285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self
                 .metadata_at::<U, R>(fs, a, b, c)
                 .and_then(|meta| write_statx::<U>(e, meta)),
@@ -1436,6 +1451,9 @@ impl FileState {
         directory: bool,
         allow_fat: bool,
     ) -> Result<(u32, &'a [u8])> {
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
         let base = self.base(fs, fd, path)?;
         if !directory && path.ends_with('/') {
             return Err(EISDIR);
@@ -1516,7 +1534,12 @@ impl FileState {
             Err(ENOENT) => self
                 .ram
                 .borrow_mut()
-                .add(parent, name, 0x4000 | mode & 0o777)
+                .add(
+                    parent,
+                    name,
+                    0o040000 | mode & 0o1777 & !self.processes[self.active].umask,
+                    U::realtime(),
+                )
                 .map(|_| 0),
             Err(error) => Err(error),
         }
@@ -1547,7 +1570,7 @@ impl FileState {
     }
 
     fn add_symlink(&mut self, parent: u32, name: &[u8], target: &str) -> Result<usize> {
-        let inode = self.ram.borrow_mut().add(parent, name, 0o120777)?;
+        let inode = self.ram.borrow_mut().add(parent, name, 0o120777, None)?;
         // Store the literal target. Relative paths resolve from the link's own
         // directory and a currently missing target is valid.
         let written = self.ram.borrow_mut().write(inode, 0, target.as_bytes());
@@ -1744,9 +1767,12 @@ impl FileState {
                 } else {
                     // Linux keeps the requested special bits when the caller
                     // has the suite's root credentials. The file type is fixed.
-                    self.ram
-                        .borrow_mut()
-                        .add(parent, name, 0o100000 | mode & 0o7777)?
+                    self.ram.borrow_mut().add(
+                        parent,
+                        name,
+                        0o100000 | mode & 0o7777 & !self.processes[self.active].umask,
+                        U::realtime(),
+                    )?
                 };
                 self.metadata(fs, inode)?
             }
@@ -2312,8 +2338,12 @@ impl FileState {
         let Object::Node(inode) = file.object else {
             return Err(ENOTDIR);
         };
-        if !self.metadata(fs, inode)?.is_directory() {
+        let meta = self.metadata(fs, inode)?;
+        if !meta.is_directory() {
             return Err(ENOTDIR);
+        }
+        if inode >= FIRST_INODE && meta.links == 0 {
+            return Err(ENOENT);
         }
         let mut buffer = [0; IO_BYTES];
         let capacity = capacity.min(buffer.len());
@@ -2508,23 +2538,27 @@ impl FileState {
         Ok(count)
     }
 
-    // Linux faccessat takes three arguments and follows the final symlink.
     fn access_at<U: User, R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
         dirfd: usize,
         path: usize,
         mode: u32,
+        flags: usize,
     ) -> Result<usize> {
         const X_OK: u32 = 1;
         const W_OK: u32 = 2;
         const R_OK: u32 = 4;
-        if mode & !(R_OK | W_OK | X_OK) != 0 {
+        const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+        const AT_EACCESS: usize = 0x200;
+        const AT_EMPTY_PATH: usize = 0x1000;
+        const LOOKUP_FLAGS: usize = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
+        if mode & !(R_OK | W_OK | X_OK) != 0 || flags & !(LOOKUP_FLAGS | AT_EACCESS) != 0 {
             return Err(EINVAL);
         }
-        let node = self.metadata_at::<U, R>(fs, dirfd, path, 0)?;
-        // All suite tasks run as root. They bypass DAC for reads, writes and
-        // directory searches; executing a file still requires an execute bit.
+        let node = self.metadata_at::<U, R>(fs, dirfd, path, flags & LOOKUP_FLAGS)?;
+        // The suite currently has identical real and effective root
+        // credentials. Root still requires an execute bit on non-directories.
         if mode & X_OK != 0 && !node.is_directory() && node.mode & 0o111 == 0 {
             return Err(-13); // EACCES
         }

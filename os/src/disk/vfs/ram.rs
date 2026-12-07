@@ -331,7 +331,13 @@ impl Ram {
             .map(|(index, inode, mode, entry)| (index, inode, (mode >> 12) as u8, entry.name()))
     }
 
-    pub(super) fn add(&mut self, parent: u32, name: &[u8], mode: u16) -> Result<u32> {
+    pub(super) fn add(
+        &mut self,
+        parent: u32,
+        name: &[u8],
+        mode: u16,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
         self.check_parent(parent)?;
         let location = Dentry::new(parent, name)?;
         let index = self
@@ -344,6 +350,7 @@ impl Ram {
         node.location = location;
         node.mode = mode;
         node.links = 1;
+        node.times = [now.unwrap_or_default(); 3];
         Ok(Self::inode(index))
     }
 
