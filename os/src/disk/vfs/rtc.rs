@@ -121,7 +121,23 @@ impl FileState {
     }
 
     pub(super) fn ioctl<U: User>(&self, fd: usize, request: usize, arg: usize) -> Result<usize> {
+        const FIONREAD: u32 = 0x541b;
         let (_, file) = self.open_file(fd)?;
+        if request as u32 == FIONREAD {
+            let queued = match file.object {
+                super::Object::PipeRead(index) | super::Object::PipeWrite(index) => {
+                    Some(self.pipes.queued(index))
+                }
+                super::Object::Fifo(end) => Some(self.pipes.queued(end.queue)),
+                super::Object::UnixStream(stream) => Some(self.pipes.queued(stream.receive)),
+                _ => None,
+            };
+            if let Some(count) = queued {
+                let value = count.min(i32::MAX as usize) as i32;
+                U::store(arg, &value.to_le_bytes())?;
+                return Ok(0);
+            }
+        }
         // Linux's command is unsigned int. musl may sign-extend its int when
         // placing RTC_RD_TIME in a 64-bit syscall register.
         if file.device != Some(RTC0) || request as u32 != RTC_RD_TIME {

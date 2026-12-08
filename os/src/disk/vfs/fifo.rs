@@ -111,7 +111,7 @@ impl FileState {
     }
 
     pub(super) fn close_fifo(&mut self, end: FifoEnd) {
-        self.pipes.close_fifo(end);
+        self.pipes.close_fifo(&mut self.ram.borrow_mut(), end);
         self.collect(end.inode);
     }
 }

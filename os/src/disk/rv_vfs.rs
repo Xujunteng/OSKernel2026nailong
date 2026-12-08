@@ -3,8 +3,8 @@
 use super::{
     DISK, ext4,
     vfs::{
-        FilePages, FileState, MappingSource, RamStorage, User, is_blocking_record_lock,
-        select::Select,
+        FilePages, FileState, MappingSource, PendingSignal, RamStorage, SignalTarget, User,
+        is_blocking_record_lock, select::Select,
     },
 };
 use crate::mm::{self, UserAccess, UserStringError};
@@ -238,6 +238,22 @@ fn poll_until(
     }
 }
 
+fn deliver_pending_signals(signals_out: &mut [Option<PendingSignal>; 8]) {
+    for signal in signals_out.iter_mut().filter_map(Option::take) {
+        match signal.target {
+            SignalTarget::Pid(pid) => {
+                let _ = signals::kill(pid, signal.signo);
+            }
+            SignalTarget::Tid(tid) => {
+                let _ = signals::tkill(None, tid, signal.signo);
+            }
+            SignalTarget::Pgrp(pgid) => {
+                let _ = signals::kill((-(pgid as isize)) as usize, signal.signo);
+            }
+        }
+    }
+}
+
 fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     let lock_wait = id == 25 && is_blocking_record_lock(args[1] as u32);
     let tid = if lock_wait || id == 56 {
@@ -246,22 +262,36 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         0
     };
     loop {
-        let (result, before, after, truncation) = with_files(|files, fs| {
+        let mut pending_signals = [None; 8];
+        let (result, before, after, truncation, lease_deadline) = with_files(|files, fs| {
             let before = files.pipe_generation();
             if files.needs_proc_snapshot(id, args[0]) {
                 crate::task::disk_suite::usage::publish_proc_stats(files);
             }
             let result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
+            for slot in &mut pending_signals {
+                let Some(sig) = files.take_pending_signal() else {
+                    break;
+                };
+                *slot = Some(sig);
+            }
+            let lease_deadline = if result.is_none() && matches!(id, 45 | 56) {
+                files.next_lease_deadline_ns()
+            } else {
+                None
+            };
             Ok((
                 result,
                 before,
                 files.pipe_generation(),
                 files.take_file_truncation(),
+                lease_deadline,
             ))
         })?;
         if let Some((file, first)) = truncation {
             crate::task::disk_suite::invalidate_file(file, first);
         }
+        deliver_pending_signals(&mut pending_signals);
         notify_pipe_change(before, after);
         if let Some(value) = result {
             if value == EPIPE {
@@ -279,7 +309,13 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
             // according to the action of the signal actually delivered.
             return Err(signals::ERESTARTSYS);
         }
-        park_file_waiter(after, None);
+        let wake_at = lease_deadline.map(|deadline_ns| {
+            let now_ns = timer::realtime_ns();
+            let rem_ns = deadline_ns.saturating_sub(now_ns);
+            let ticks = (u128::from(rem_ns) * timer::frequency() as u128).div_ceil(1_000_000_000);
+            (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize
+        });
+        park_file_waiter(after, wake_at);
     }
 }
 

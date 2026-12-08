@@ -1951,6 +1951,8 @@ fn blocking_pipe_retries_preserve_atomic_writes_and_signal_only_real_changes() {
         (value, files.pipe_generation() != before)
     };
     assert_eq!(call(59, 0, 0, 0), (Some(0), false));
+    assert_eq!(call(25, 4, 1032, 0), (Some(65536), false));
+    assert_eq!(call(25, 4, 1031, 4096), (Some(4096), true));
     assert_eq!(call(63, 3, 0, 1), (None, false));
     assert_eq!(call(64, 4, 0, 0), (Some(0), false));
     // Leave one byte of space; a two-byte writev must wait as a unit.
@@ -2949,4 +2951,182 @@ fn fifo_poll_tracks_each_open_and_preserves_data_until_the_last_close() {
     assert_eq!(call(56, cwd, 8, 0o4001), 4);
     assert_eq!(call(57, 3, 0, 0), 0);
     assert_eq!(call(64, 4, 16, 3), -32);
+}
+
+#[test]
+fn pipe_capacity_packet_mode_fionread_and_fstat_follow_linux_semantics() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    // /proc/sys/fs/pipe-max-size default read and write.
+    HostUser::store(0, b"/proc/sys/fs/pipe-max-size\0").unwrap();
+    let sysctl = call(56, [cwd, 0, 2, 0, 0, 0]);
+    assert!(sysctl >= 3);
+    let n = call(63, [sysctl as usize, 64, 32, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|u| assert_eq!(&u[64..64 + n as usize], b"1048576\n"));
+    HostUser::store(128, b"8192\n").unwrap();
+    assert_eq!(call(62, [sysctl as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(64, [sysctl as usize, 128, 5, 0, 0, 0]), 5);
+    assert_eq!(call(57, [sysctl as usize, 0, 0, 0, 0, 0]), 0);
+
+    // Default 64 KiB pipe, F_GETPIPE_SZ, F_SETPIPE_SZ, FIONREAD, fstat.
+    assert_eq!(call(59, [200, 0o40000, 0, 0, 0, 0]), 0); // pipe2(O_DIRECT)
+    assert_eq!(call(25, [3, 1032, 0, 0, 0, 0]), 65536);
+    assert_eq!(call(25, [3, 1031, 4096, 0, 0, 0]), 4096);
+    assert_eq!(call(25, [3, 1031, (1usize << 31) + 1, 0, 0, 0]), -22);
+    HostUser::store(256, b"hello").unwrap();
+    HostUser::store(272, b"world").unwrap();
+    assert_eq!(call(64, [4, 256, 5, 0, 0, 0]), 5);
+    assert_eq!(call(64, [4, 272, 5, 0, 0, 0]), 5);
+    assert_eq!(call(29, [3, 0x541b, 300, 0, 0, 0]), 0); // FIONREAD
+    USER.with_borrow(|u| assert_eq!(i32::from_le_bytes(u[300..304].try_into().unwrap()), 10));
+    // O_DIRECT packet read truncates the first packet without touching the second.
+    assert_eq!(call(63, [3, 320, 3, 0, 0, 0]), 3);
+    USER.with_borrow(|u| assert_eq!(&u[320..323], b"hel"));
+    assert_eq!(call(63, [3, 320, 8, 0, 0, 0]), 5);
+    USER.with_borrow(|u| assert_eq!(&u[320..325], b"world"));
+
+    // dup2 + fstat share the same pipe inode.
+    assert_eq!(call(24, [3, 9, 0, 0, 0, 0]), 9);
+    assert_eq!(call(80, [3, 400, 0, 0, 0, 0]), 0);
+    assert_eq!(call(80, [9, 600, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|u| {
+        let ino1 = u64::from_le_bytes(u[408..416].try_into().unwrap());
+        let ino2 = u64::from_le_bytes(u[608..616].try_into().unwrap());
+        assert_eq!(ino1, ino2);
+    });
+}
+
+#[test]
+fn splice_transfers_file_and_pipe_bytes_and_validates_errors() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    HostUser::store(0, b"src\0").unwrap();
+    HostUser::store(8, b"dst\0").unwrap();
+    HostUser::store(16, b"splice-payload").unwrap();
+    let src = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    let dst = call(56, [cwd, 8, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call(64, [src, 16, 14, 0, 0, 0]), 14);
+    assert_eq!(call(62, [src, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(59, [64, 0, 0, 0, 0, 0]), 0);
+    let (pr, pw) = USER.with_borrow(|u| {
+        (
+            i32::from_le_bytes(u[64..68].try_into().unwrap()) as usize,
+            i32::from_le_bytes(u[68..72].try_into().unwrap()) as usize,
+        )
+    });
+    // File -> file rejected with EINVAL; offset on pipe rejected with ESPIPE.
+    assert_eq!(call(76, [src, 0, dst, 0, 14, 0]), -22);
+    HostUser::store(80, &0u64.to_le_bytes()).unwrap();
+    assert_eq!(call(76, [src, 0, pw, 80, 14, 0]), -29);
+    // File -> pipe -> file round-trip.
+    assert_eq!(call(76, [src, 0, pw, 0, 14, 0]), 14);
+    assert_eq!(call(76, [pr, 0, dst, 0, 14, 0]), 14);
+    assert_eq!(call(62, [dst, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(63, [dst, 128, 14, 0, 0, 0]), 14);
+    USER.with_borrow(|u| assert_eq!(&u[128..142], b"splice-payload"));
+}
+
+#[test]
+fn file_leases_enforce_conflicts_break_signals_and_downgrade() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(2).unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"leased\0").unwrap();
+    let rw = files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    // F_RDLCK fails with EAGAIN when opened for writing; F_WRLCK succeeds.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [rw, 1024, 0, 0, 0, 0]),
+        -11
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [rw, 1024, 1, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [rw, 1025, 0, 0, 0, 0]),
+        1
+    );
+
+    // A nonblocking conflicting open returns EAGAIN and queues SIGIO.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o4000, 0, 0, 0]),
+        -11
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [rw, 1025, 0, 0, 0, 0]),
+        0
+    ); // breaking to F_RDLCK
+    let sig = files.take_pending_signal().expect("lease break SIGIO");
+    assert_eq!(sig.signo, 29);
+
+    // Blocking truncate conflicts with F_WRLCK and upgrades break target to F_UNLCK.
+    assert_eq!(
+        files.syscall_may_block::<HostUser, _>(&mut fs, 45, [0, 0, 0, 0, 0, 0], 0),
+        None
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [rw, 1025, 0, 0, 0, 0]),
+        2
+    );
+    // Unlocking releases the conflict so truncate succeeds.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [rw, 1024, 2, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 45, [0, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [rw, 0, 0, 0, 0, 0]),
+        0
+    );
+}
+
+#[test]
+fn readahead_and_ram_statfs_validate_descriptors_and_report_pool_capacity() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    HostUser::store(0, b"ramfile\0").unwrap();
+    let rw = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    let wo = call(56, [cwd, 0, 1, 0, 0, 0]) as usize;
+    let opath = call(56, [cwd, 0, 0o10000000, 0, 0, 0]) as usize;
+    assert_eq!(call(213, [usize::MAX, 0, 4096, 0, 0, 0]), -9);
+    assert_eq!(call(213, [wo, 0, 4096, 0, 0, 0]), -9);
+    assert_eq!(call(213, [opath, 0, 4096, 0, 0, 0]), -9);
+    assert_eq!(call(213, [rw, (-1isize) as usize, 4096, 0, 0, 0]), -22);
+    assert_eq!(call(213, [rw, 0, 4096, 0, 0, 0]), 0);
+    // RAM workspace file reports writable EXT4-compatible magic with real RAM pool blocks.
+    assert_eq!(call(44, [rw, 128, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|u| {
+        let magic = u64::from_le_bytes(u[128..136].try_into().unwrap());
+        let avail = u64::from_le_bytes(u[160..168].try_into().unwrap());
+        let flags = u64::from_le_bytes(u[208..216].try_into().unwrap());
+        assert_eq!(magic, 0xef53);
+        assert!(avail > 0 && avail <= 10240);
+        assert_eq!(flags & 1, 0);
+    });
 }

@@ -101,6 +101,7 @@ enum Owner {
     File,
     Retired,
     Disk,
+    Pipe,
 }
 
 #[derive(Clone, Copy)]
@@ -156,7 +157,7 @@ impl PagePool {
         reserved + (PAGE_COUNT - self.used - reserved).min(self.backing.available_extra())
     }
 
-    fn allocate(&mut self, clear: bool) -> Result<u16> {
+    fn allocate_kind(&mut self, clear: bool, owner: Owner) -> Result<u16> {
         let relative = self.slots[self.first_free..]
             .iter()
             .position(|slot| slot.owner == Owner::Free)
@@ -165,8 +166,12 @@ impl PagePool {
         self.backing.allocate(index, clear)?;
         self.first_free = index + 1;
         self.used += 1;
-        self.slots[index].owner = Owner::File;
+        self.slots[index].owner = owner;
         Ok(index as u16)
+    }
+
+    fn allocate(&mut self, clear: bool) -> Result<u16> {
+        self.allocate_kind(clear, Owner::File)
     }
 
     fn free(&mut self, slot: u16) {
@@ -631,6 +636,22 @@ impl Ram {
             }
         }
         self.trim_nodes();
+    }
+
+    pub(super) fn alloc_pipe_page(&mut self) -> Result<u16> {
+        self.pool.allocate_kind(false, Owner::Pipe)
+    }
+
+    pub(super) fn free_pipe_page(&mut self, slot: u16) {
+        self.pool.free(slot);
+    }
+
+    pub(super) fn edit_pipe_page<T>(&self, slot: u16, f: impl FnOnce(&mut [u8; BLOCK]) -> T) -> T {
+        self.pool.edit(slot, f)
+    }
+
+    pub(super) fn pipe_available_pages(&self) -> usize {
+        self.pool.available()
     }
 
     pub(super) fn mount_usage(&self, root: u32) -> super::ext4::SpaceUsage {

@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Single-hart pipe queues. The scheduler consumes WouldBlock after releasing the fd lock.
+//! Single-hart pipe queues backed by the shared VFS page pool.
+//! The scheduler consumes WouldBlock after releasing the fd lock.
+use super::ram::{BLOCK, Ram};
+use alloc::collections::VecDeque;
 
 const EAGAIN: isize = -11;
+const ENOMEM: isize = -12;
+const EBUSY: isize = -16;
+const EINVAL: isize = -22;
 const EPIPE: isize = -32;
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 const ECONNRESET: i32 = 104;
@@ -9,6 +15,8 @@ const ECONNRESET: i32 = 104;
 // The open-file table still bounds the number of live endpoints.
 const SLOTS: usize = 2 * super::MAX_OPEN_FILES;
 pub(super) const PIPE_BUF: usize = 4096;
+pub(super) const DEFAULT_CAPACITY: usize = 16 * BLOCK;
+const MAX_CAPACITY: usize = 32 << 20;
 
 struct Queue {
     members: u16,
@@ -16,9 +24,12 @@ struct Queue {
     reader: bool,
     writer: bool,
     peer_reset: bool,
-    head: usize,
+    packet_mode: bool,
+    capacity: usize,
+    head_off: usize,
     count: usize,
-    bytes: [u8; PIPE_BUF],
+    pages: VecDeque<u16>,
+    packets: VecDeque<usize>,
 }
 
 impl Queue {
@@ -28,10 +39,22 @@ impl Queue {
         reader: false,
         writer: false,
         peer_reset: false,
-        head: 0,
+        packet_mode: false,
+        capacity: DEFAULT_CAPACITY,
+        head_off: 0,
         count: 0,
-        bytes: [0; PIPE_BUF],
+        pages: VecDeque::new(),
+        packets: VecDeque::new(),
     };
+
+    fn release_pages(&mut self, ram: &mut Ram) {
+        while let Some(slot) = self.pages.pop_front() {
+            ram.free_pipe_page(slot);
+        }
+        self.packets.clear();
+        self.head_off = 0;
+        self.count = 0;
+    }
 }
 
 // The arrays are indexed first by reader, then by writer.
@@ -80,15 +103,16 @@ impl Pipes {
         }
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(super) fn reset(&mut self, ram: &mut Ram) {
         for queue in &mut self.queues {
+            queue.release_pages(ram);
             queue.members = 0;
             queue.fifo = None;
             queue.reader = false;
             queue.writer = false;
             queue.peer_reset = false;
-            queue.count = 0;
-            queue.head = 0;
+            queue.packet_mode = false;
+            queue.capacity = DEFAULT_CAPACITY;
         }
     }
 
@@ -99,15 +123,84 @@ impl Pipes {
             .filter_map(|(index, queue)| (queue.members == 0).then_some(index))
     }
 
-    pub(super) fn activate(&mut self, index: usize) {
+    pub(super) fn activate(&mut self, index: usize, packet_mode: bool) {
         let queue = &mut self.queues[index];
         assert_eq!(queue.members, 0);
+        debug_assert!(queue.pages.is_empty());
         queue.members = 2;
         queue.reader = true;
         queue.writer = true;
         queue.peer_reset = false;
-        queue.head = 0;
+        queue.packet_mode = packet_mode;
+        queue.capacity = DEFAULT_CAPACITY;
+        queue.head_off = 0;
         queue.count = 0;
+        queue.packets.clear();
+    }
+
+    pub(super) fn capacity(&self, index: usize) -> usize {
+        self.queues[index].capacity
+    }
+
+    pub(super) fn queued(&self, index: usize) -> usize {
+        self.queues[index].count
+    }
+
+    pub(super) fn free_space(&self, index: usize) -> usize {
+        let queue = &self.queues[index];
+        queue.capacity.saturating_sub(queue.count)
+    }
+
+    pub(super) fn set_packet_mode(&mut self, index: usize, enabled: bool) {
+        let queue = &mut self.queues[index];
+        if queue.packet_mode != enabled {
+            queue.packet_mode = enabled;
+            queue.packets.clear();
+            if enabled && queue.count != 0 {
+                let mut rem = queue.count;
+                while rem > 0 {
+                    let chunk = rem.min(PIPE_BUF);
+                    if queue.packets.try_reserve(1).is_ok() {
+                        queue.packets.push_back(chunk);
+                    }
+                    rem -= chunk;
+                }
+            }
+        }
+    }
+
+    pub(super) fn resize(
+        &mut self,
+        ram: &Ram,
+        index: usize,
+        requested: usize,
+    ) -> super::Result<usize> {
+        // Linux round_pipe_size rejects values above 1 << 31 with EINVAL.
+        if requested > (1usize << 31) {
+            return Err(EINVAL);
+        }
+        let pages = requested.max(BLOCK).div_ceil(BLOCK);
+        let new_cap = pages
+            .checked_next_power_of_two()
+            .and_then(|p| p.checked_mul(BLOCK))
+            .filter(|&bytes| bytes <= (1usize << 31))
+            .ok_or(EINVAL)?;
+        let queue = &mut self.queues[index];
+        if new_cap < queue.count {
+            return Err(EBUSY);
+        }
+        let max_pool_bytes = (ram.pipe_available_pages() + queue.pages.len()).saturating_mul(BLOCK);
+        if new_cap > MAX_CAPACITY || new_cap > max_pool_bytes.max(DEFAULT_CAPACITY) {
+            return Err(ENOMEM);
+        }
+        let was_full = queue.count >= queue.capacity;
+        queue.capacity = new_cap;
+        let is_full = queue.count >= queue.capacity;
+        if was_full != is_full {
+            self.poll_generation = self.poll_generation.wrapping_add(1);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        Ok(new_cap)
     }
 
     pub(super) fn has_fifo(&self, inside: impl Fn(u32) -> bool) -> bool {
@@ -141,9 +234,12 @@ impl Pipes {
                 open: [0; 2],
                 arrivals: [0; 2],
             });
-            queue.head = 0;
+            queue.capacity = DEFAULT_CAPACITY;
+            queue.packet_mode = false;
+            queue.head_off = 0;
             queue.count = 0;
             queue.peer_reset = false;
+            queue.packets.clear();
         }
         let fifo = queue.fifo.as_mut().expect("FIFO queue");
         let peer = usize::from(access == 0);
@@ -176,7 +272,7 @@ impl Pipes {
         fifo.open[peer] != 0 || fifo.arrivals[peer] != end.peer_arrivals
     }
 
-    pub(super) fn close_fifo(&mut self, end: FifoEnd) {
+    pub(super) fn close_fifo(&mut self, ram: &mut Ram, end: FifoEnd) {
         let queue = &mut self.queues[end.queue];
         let fifo = queue.fifo.as_mut().expect("FIFO queue");
         for (side, included) in [end.access != 1, end.access != 0].into_iter().enumerate() {
@@ -188,6 +284,9 @@ impl Pipes {
         queue.members -= 1;
         if queue.members == 0 {
             queue.fifo = None;
+            queue.release_pages(ram);
+            queue.capacity = DEFAULT_CAPACITY;
+            queue.packet_mode = false;
         }
         self.generation = self.generation.wrapping_add(1);
         self.poll_generation = self.poll_generation.wrapping_add(1);
@@ -209,9 +308,15 @@ impl Pipes {
         (ready, always)
     }
 
-    pub(super) fn close(&mut self, index: usize, reader: bool) {
+    pub(super) fn close(&mut self, ram: &mut Ram, index: usize, reader: bool) {
         self.shutdown(index, reader);
-        self.queues[index].members -= 1;
+        let queue = &mut self.queues[index];
+        queue.members -= 1;
+        if queue.members == 0 {
+            queue.release_pages(ram);
+            queue.capacity = DEFAULT_CAPACITY;
+            queue.packet_mode = false;
+        }
     }
 
     pub(super) fn shutdown(&mut self, index: usize, reader: bool) {
@@ -228,7 +333,7 @@ impl Pipes {
         }
     }
 
-    pub(super) fn close_stream(&mut self, receive: usize, send: usize) {
+    pub(super) fn close_stream(&mut self, ram: &mut Ram, receive: usize, send: usize) {
         let unread = self.queues[receive].count;
         if unread != 0 {
             // The send channel is the surviving endpoint's receive channel.
@@ -236,10 +341,10 @@ impl Pipes {
                 self.queues[send].peer_reset = true;
                 self.poll_generation = self.poll_generation.wrapping_add(1);
             }
-            self.consume(receive, unread);
+            self.consume(ram, receive, unread);
         }
-        self.close(receive, true);
-        self.close(send, false);
+        self.close(ram, receive, true);
+        self.close(ram, send, false);
     }
 
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -255,6 +360,7 @@ impl Pipes {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(super) fn peek_stream(
         &mut self,
+        ram: &Ram,
         receive: usize,
         output: &mut [u8],
         nonblock: bool,
@@ -266,7 +372,7 @@ impl Pipes {
                 return Err((-(error as isize)).into());
             }
         }
-        self.peek(receive, output, nonblock)
+        self.peek(ram, receive, output, nonblock)
     }
 
     pub(super) fn stream_events(&self, receive: usize, send: usize) -> (u16, u16) {
@@ -276,7 +382,7 @@ impl Pipes {
         let write_ended = !tx.reader || !tx.writer;
         let readable = u16::from(rx.count != 0 || read_ended) * (super::POLLIN | super::POLLRDNORM);
         let writable =
-            u16::from(tx.count < PIPE_BUF || write_ended) * (super::POLLOUT | super::POLLWRNORM);
+            u16::from(tx.count < tx.capacity || write_ended) * (super::POLLOUT | super::POLLWRNORM);
         let half_closed = u16::from(read_ended) * super::POLLRDHUP;
         let hung_up = u16::from(read_ended && write_ended) * super::POLLHUP;
         let error = u16::from(rx.peer_reset) * super::POLLERR;
@@ -292,15 +398,30 @@ impl Pipes {
             )
         } else {
             (
-                u16::from(queue.count < PIPE_BUF) * (super::POLLOUT | super::POLLWRNORM),
+                u16::from(queue.count < queue.capacity) * (super::POLLOUT | super::POLLWRNORM),
                 if queue.reader { 0 } else { super::POLLERR },
             )
         }
     }
 
-    pub(super) fn peek(&self, index: usize, output: &mut [u8], nonblock: bool) -> IoResult {
+    pub(super) fn is_packet_mode(&self, index: usize) -> bool {
+        self.queues[index].packet_mode
+    }
+
+    pub(super) fn peek(
+        &self,
+        ram: &Ram,
+        index: usize,
+        output: &mut [u8],
+        nonblock: bool,
+    ) -> IoResult {
         let queue = &self.queues[index];
-        let count = output.len().min(queue.count);
+        let available = if queue.packet_mode {
+            queue.packets.front().copied().unwrap_or(0)
+        } else {
+            queue.count
+        };
+        let count = output.len().min(available);
         if count == 0 && !output.is_empty() && queue.reader && queue.writer {
             return if nonblock {
                 Err(EAGAIN.into())
@@ -308,28 +429,52 @@ impl Pipes {
                 Err(IoError::WouldBlock)
             };
         }
-        let first = count.min(PIPE_BUF - queue.head);
-        output[..first].copy_from_slice(&queue.bytes[queue.head..queue.head + first]);
-        output[first..count].copy_from_slice(&queue.bytes[..count - first]);
+        let mut read = 0;
+        while read < count {
+            let pos = queue.head_off + read;
+            let page_idx = pos / BLOCK;
+            let within = pos % BLOCK;
+            let chunk = (BLOCK - within).min(count - read);
+            ram.edit_pipe_page(queue.pages[page_idx], |page| {
+                output[read..read + chunk].copy_from_slice(&page[within..within + chunk]);
+            });
+            read += chunk;
+        }
         Ok(count)
     }
 
-    pub(super) fn consume(&mut self, index: usize, count: usize) {
+    pub(super) fn consume(&mut self, ram: &mut Ram, index: usize, count: usize) {
         let queue = &mut self.queues[index];
-        assert!(count <= queue.count);
         if count == 0 {
             return;
         }
-        if queue.count == PIPE_BUF || queue.count == count {
+        let discard = if queue.packet_mode {
+            queue.packets.pop_front().unwrap_or(count)
+        } else {
+            count
+        };
+        assert!(discard <= queue.count);
+        let was_full = queue.count >= queue.capacity;
+        queue.count -= discard;
+        queue.head_off += discard;
+        while queue.head_off >= BLOCK {
+            if let Some(slot) = queue.pages.pop_front() {
+                ram.free_pipe_page(slot);
+            }
+            queue.head_off -= BLOCK;
+        }
+        if queue.count == 0 {
+            queue.release_pages(ram);
+        }
+        if was_full || queue.count == 0 {
             self.poll_generation = self.poll_generation.wrapping_add(1);
         }
-        queue.count -= count;
         self.generation = self.generation.wrapping_add(1);
-        queue.head = (queue.head + count) % PIPE_BUF;
     }
 
     pub(super) fn push(
         &mut self,
+        ram: &mut Ram,
         index: usize,
         bytes: &[u8],
         nonblock: bool,
@@ -342,7 +487,8 @@ impl Pipes {
         if !queue.reader || !queue.writer {
             return Err(EPIPE.into());
         }
-        let count = bytes.len().min(PIPE_BUF - queue.count);
+        let available = queue.capacity.saturating_sub(queue.count);
+        let count = bytes.len().min(available);
         if count == 0 || (!large && count != bytes.len()) {
             return if nonblock {
                 Err(EAGAIN.into())
@@ -350,15 +496,68 @@ impl Pipes {
                 Err(IoError::WouldBlock)
             };
         }
-        let end = (queue.head + queue.count) % PIPE_BUF;
-        let first = count.min(PIPE_BUF - end);
-        queue.bytes[end..end + first].copy_from_slice(&bytes[..first]);
-        queue.bytes[..count - first].copy_from_slice(&bytes[first..count]);
-        if queue.count == 0 || queue.count + count == PIPE_BUF {
+        let tail_span = queue.head_off + queue.count;
+        let needed_pages = (tail_span + count).div_ceil(BLOCK);
+        let extra = needed_pages.saturating_sub(queue.pages.len());
+        if extra > 0 {
+            queue.pages.try_reserve(extra).map_err(|_| ENOMEM)?;
+        }
+        if queue.packet_mode {
+            queue
+                .packets
+                .try_reserve(count.div_ceil(PIPE_BUF))
+                .map_err(|_| ENOMEM)?;
+        }
+        let mut allocated = 0;
+        while allocated < extra {
+            match ram.alloc_pipe_page() {
+                Ok(slot) => {
+                    queue.pages.push_back(slot);
+                    allocated += 1;
+                }
+                Err(_) => {
+                    for _ in 0..allocated {
+                        if let Some(slot) = queue.pages.pop_back() {
+                            ram.free_pipe_page(slot);
+                        }
+                    }
+                    return Err(ENOMEM.into());
+                }
+            }
+        }
+        let mut written = 0;
+        while written < count {
+            let pos = tail_span + written;
+            let page_idx = pos / BLOCK;
+            let within = pos % BLOCK;
+            let chunk = (BLOCK - within).min(count - written);
+            ram.edit_pipe_page(queue.pages[page_idx], |page| {
+                page[within..within + chunk].copy_from_slice(&bytes[written..written + chunk]);
+            });
+            written += chunk;
+        }
+        let was_empty = queue.count == 0;
+        queue.count += count;
+        if queue.packet_mode {
+            let mut rem = count;
+            while rem > 0 {
+                let pkt = rem.min(PIPE_BUF);
+                queue.packets.push_back(pkt);
+                rem -= pkt;
+            }
+        }
+        if was_empty || queue.count >= queue.capacity {
             self.poll_generation = self.poll_generation.wrapping_add(1);
         }
-        queue.count += count;
         self.generation = self.generation.wrapping_add(1);
         Ok(count)
+    }
+
+    pub(super) fn has_reader(&self, index: usize) -> bool {
+        self.queues[index].reader
+    }
+
+    pub(super) fn has_writer(&self, index: usize) -> bool {
+        self.queues[index].writer
     }
 }

@@ -14,12 +14,23 @@ const PID_MAX: u32 = KERNEL - 1;
 pub(super) const TAINTED: u32 = PID_MAX - 1;
 const SELF: u32 = TAINTED - 1;
 const CPUINFO: u32 = SELF - 1;
+const FS: u32 = CPUINFO - 1;
+pub(super) const PIPE_MAX_SIZE: u32 = FS - 1;
+pub(super) const PIPE_USER_PAGES_SOFT: u32 = PIPE_MAX_SIZE - 1;
+pub(super) const LEASE_BREAK_TIME: u32 = PIPE_USER_PAGES_SOFT - 1;
 // Boot-global sticky flags. Resetting the test workspace does not clear them.
 static TAINT: AtomicUsize = AtomicUsize::new(0);
+// Per-case resettable filesystem sysctls matching Linux defaults.
+const DEFAULT_PIPE_MAX_SIZE: usize = 1 << 20;
+const DEFAULT_PIPE_USER_PAGES_SOFT: usize = 16 * 1024;
+const DEFAULT_LEASE_BREAK_TIME: usize = 45;
+static PIPE_MAX_SIZE_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_PIPE_MAX_SIZE);
+static PIPE_USER_PAGES_SOFT_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_PIPE_USER_PAGES_SOFT);
+static LEASE_BREAK_TIME_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_LEASE_BREAK_TIME);
 // Reserve one directory and five entries for each valid PID. The range
 // depends on the PID limit, independently of the open file-table capacity.
 const STRIDE: u32 = 6;
-pub(super) const FIRST: u32 = CPUINFO - STRIDE * (PROC_PID_MAX as u32 - 1);
+pub(super) const FIRST: u32 = LEASE_BREAK_TIME - STRIDE * (PROC_PID_MAX as u32 - 1);
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
 const EXE: u32 = 3;
@@ -35,7 +46,23 @@ fn dir_inode(pid: u32) -> u32 {
 }
 
 pub(super) fn is_mounts(inode: u32) -> bool {
-    inode == MOUNTS || (FIRST..CPUINFO).contains(&inode) && (inode - FIRST) % STRIDE == PID_MOUNTS
+    inode == MOUNTS
+        || (FIRST..LEASE_BREAK_TIME).contains(&inode) && (inode - FIRST) % STRIDE == PID_MOUNTS
+}
+
+pub(super) fn is_writable_sysctl(inode: u32) -> bool {
+    matches!(
+        inode,
+        TAINTED | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | LEASE_BREAK_TIME
+    )
+}
+
+pub(super) fn pipe_max_size() -> usize {
+    PIPE_MAX_SIZE_VALUE.load(Ordering::Relaxed)
+}
+
+pub(super) fn lease_break_time() -> u64 {
+    LEASE_BREAK_TIME_VALUE.load(Ordering::Relaxed) as u64
 }
 
 fn decimal(mut pid: u32, buf: &mut [u8; 10]) -> &[u8] {
@@ -218,6 +245,9 @@ impl Processes {
             task.stat = ProcStat::EMPTY;
             task.argv_len = 0;
         }
+        PIPE_MAX_SIZE_VALUE.store(DEFAULT_PIPE_MAX_SIZE, Ordering::Relaxed);
+        PIPE_USER_PAGES_SOFT_VALUE.store(DEFAULT_PIPE_USER_PAGES_SOFT, Ordering::Relaxed);
+        LEASE_BREAK_TIME_VALUE.store(DEFAULT_LEASE_BREAK_TIME, Ordering::Relaxed);
     }
 
     fn task(&self, pid: u32) -> Result<&Process> {
@@ -269,6 +299,7 @@ impl Processes {
             return match name {
                 b".." => Ok(ROOT),
                 b"kernel" => Ok(KERNEL),
+                b"fs" => Ok(FS),
                 _ => Err(ENOENT),
             };
         }
@@ -277,6 +308,15 @@ impl Processes {
                 b".." => Ok(SYS),
                 b"pid_max" => Ok(PID_MAX),
                 b"tainted" => Ok(TAINTED),
+                _ => Err(ENOENT),
+            };
+        }
+        if parent == FS {
+            return match name {
+                b".." => Ok(SYS),
+                b"pipe-max-size" => Ok(PIPE_MAX_SIZE),
+                b"pipe-user-pages-soft" => Ok(PIPE_USER_PAGES_SOFT),
+                b"lease-break-time" => Ok(LEASE_BREAK_TIME),
                 _ => Err(ENOENT),
             };
         }
@@ -310,6 +350,7 @@ impl Processes {
             ROOT => return Ok((b"proc", ext4::ROOT)),
             SYS => return Ok((b"sys", ROOT)),
             KERNEL => return Ok((b"kernel", SYS)),
+            FS => return Ok((b"fs", SYS)),
             _ => {}
         }
         let pid = (inode - FIRST) / STRIDE + 1;
@@ -319,7 +360,7 @@ impl Processes {
 
     pub(super) fn executable(&self, inode: u32) -> Option<ExecIdentity> {
         let index = inode.checked_sub(FIRST)?;
-        if inode >= CPUINFO || index % STRIDE != EXE {
+        if inode >= LEASE_BREAK_TIME || index % STRIDE != EXE {
             return None;
         }
         let pid = index / STRIDE + 1;
@@ -386,10 +427,11 @@ impl Processes {
 
     pub(super) fn metadata(&self, inode: u32) -> Result<Metadata> {
         let (mode, links, size) = match inode {
-            ROOT | SYS => (0o40555, 3, 0),
-            KERNEL => (0o40555, 2, 0),
+            ROOT => (0o40555, 3, 0),
+            SYS => (0o40555, 4, 0),
+            KERNEL | FS => (0o40555, 2, 0),
             MOUNTS | MEMINFO | PID_MAX | CPUINFO => (0o100444, 1, 0),
-            TAINTED => (0o100644, 1, 0),
+            TAINTED | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | LEASE_BREAK_TIME => (0o100644, 1, 0),
             SELF => (0o120777, 1, 0),
             _ if self.executable(inode).is_some() => (0o120777, 1, 0),
             _ => {
@@ -436,7 +478,16 @@ impl Processes {
         memory: impl FnOnce() -> super::memory::MemoryPages,
     ) -> Result<usize> {
         let mut text = [0; 512]; // Bounded proc records, including one online CPU.
-        let data = if matches!(inode, MEMINFO | CPUINFO | PID_MAX | TAINTED) {
+        let data = if matches!(
+            inode,
+            MEMINFO
+                | CPUINFO
+                | PID_MAX
+                | TAINTED
+                | PIPE_MAX_SIZE
+                | PIPE_USER_PAGES_SOFT
+                | LEASE_BREAK_TIME
+        ) {
             let mut out = StatBuffer {
                 data: &mut text,
                 len: 0,
@@ -445,12 +496,21 @@ impl Processes {
                 MEMINFO => memory().write_meminfo(&mut out),
                 CPUINFO => write_cpuinfo(&mut out),
                 PID_MAX => writeln!(out, "{PROC_PID_MAX}"),
+                PIPE_MAX_SIZE => writeln!(out, "{}", pipe_max_size()),
+                PIPE_USER_PAGES_SOFT => {
+                    writeln!(
+                        out,
+                        "{}",
+                        PIPE_USER_PAGES_SOFT_VALUE.load(Ordering::Relaxed)
+                    )
+                }
+                LEASE_BREAK_TIME => writeln!(out, "{}", lease_break_time()),
                 _ => writeln!(out, "{}", TAINT.load(Ordering::Relaxed)),
             }
             .unwrap();
             let len = out.len;
             &text[..len]
-        } else if matches!(inode, ROOT | SYS | KERNEL) {
+        } else if matches!(inode, ROOT | SYS | KERNEL | FS) {
             return Err(super::EISDIR);
         } else {
             let task = self.task((inode - FIRST) / STRIDE + 1)?;
@@ -502,6 +562,7 @@ impl Processes {
                 (SYS, 4, b".", true),
                 (ROOT, 4, b"..", true),
                 (KERNEL, 4, b"kernel", true),
+                (FS, 4, b"fs", true),
             ]
         } else if dir == KERNEL {
             &[
@@ -509,6 +570,14 @@ impl Processes {
                 (SYS, 4, b"..", true),
                 (PID_MAX, 8, b"pid_max", true),
                 (TAINTED, 8, b"tainted", true),
+            ]
+        } else if dir == FS {
+            &[
+                (FS, 4, b".", true),
+                (SYS, 4, b"..", true),
+                (PIPE_MAX_SIZE, 8, b"pipe-max-size", true),
+                (PIPE_USER_PAGES_SOFT, 8, b"pipe-user-pages-soft", true),
+                (LEASE_BREAK_TIME, 8, b"lease-break-time", true),
             ]
         } else {
             &[
@@ -578,7 +647,12 @@ fn write_cpuinfo(out: &mut impl Write) -> fmt::Result {
 }
 
 /// Store a complete numeric sysctl value from the suite's root process.
-pub(super) fn write_tainted<U: super::User>(ptr: usize, len: usize, offset: u64) -> Result<usize> {
+pub(super) fn write_sysctl<U: super::User>(
+    inode: u32,
+    ptr: usize,
+    len: usize,
+    offset: u64,
+) -> Result<usize> {
     // A numeric sysctl consumes a whole value at the start of the file.
     let mut buf = [0; 64];
     if offset != 0 || len > buf.len() {
@@ -589,7 +663,36 @@ pub(super) fn write_tainted<U: super::User>(ptr: usize, len: usize, offset: u64)
         .ok()
         .and_then(|text| text.trim_ascii().parse::<usize>().ok())
         .ok_or(super::EINVAL)?;
-    TAINT.fetch_or(value, Ordering::Relaxed);
+    match inode {
+        TAINTED => {
+            TAINT.fetch_or(value, Ordering::Relaxed);
+        }
+        PIPE_MAX_SIZE => {
+            if value == 0 || value > (1usize << 31) {
+                return Err(super::EINVAL);
+            }
+            let pages = value.max(4096).div_ceil(4096);
+            let rounded = pages
+                .checked_next_power_of_two()
+                .and_then(|p| p.checked_mul(4096))
+                .filter(|&bytes| bytes <= (1usize << 31))
+                .ok_or(super::EINVAL)?;
+            PIPE_MAX_SIZE_VALUE.store(rounded, Ordering::Relaxed);
+        }
+        PIPE_USER_PAGES_SOFT => {
+            if value > i32::MAX as usize {
+                return Err(super::EINVAL);
+            }
+            PIPE_USER_PAGES_SOFT_VALUE.store(value, Ordering::Relaxed);
+        }
+        LEASE_BREAK_TIME => {
+            if value > i32::MAX as usize {
+                return Err(super::EINVAL);
+            }
+            LEASE_BREAK_TIME_VALUE.store(value, Ordering::Relaxed);
+        }
+        _ => return Err(super::EROFS),
+    }
     Ok(len)
 }
 

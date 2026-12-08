@@ -33,8 +33,8 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-    pub(super) fn close(self, pipes: &mut Pipes) {
-        pipes.close_stream(self.receive, self.send);
+    pub(super) fn close(self, ram: &mut super::ram::Ram, pipes: &mut Pipes) {
+        pipes.close_stream(ram, self.receive, self.send);
     }
 
     pub(super) fn events(self, pipes: &Pipes) -> (u16, u16) {
@@ -88,8 +88,8 @@ impl FileState {
             return Err(EFAULT);
         }
         Self::store_fd_pair::<U>(ptr, fds)?;
-        self.pipes.activate(receive);
-        self.pipes.activate(send);
+        self.pipes.activate(receive, false);
+        self.pipes.activate(send, false);
         let flags = 2 | (kind & (O_NONBLOCK | O_CLOEXEC));
         self.install(fds[0], Object::UnixStream(Stream { receive, send }), flags);
         self.install(

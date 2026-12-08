@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The Linux asm-generic LP64 statfs ABI shared by RISC-V and LoongArch.
-use super::{Ext4, FileState, ReadAt, Result, User, errno, ext4, fat, procfs};
+use super::{Ext4, FIRST_INODE, FileState, ReadAt, Result, User, errno, ext4, fat, procfs};
 
 impl FileState {
     pub(super) fn statfs<U: User, R: ReadAt>(
@@ -22,6 +22,8 @@ impl FileState {
             )
         } else if procfs::is_proc(inode) {
             (0x9fa0, 4096, ext4::SpaceUsage::default(), true)
+        } else if inode >= FIRST_INODE {
+            (0xef53, 4096, self.ram.borrow().mount_usage(0), false)
         } else {
             (0xef53, 4096, fs.space_usage().map_err(errno)?, true)
         };

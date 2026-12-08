@@ -6,6 +6,12 @@ use core::{cell::RefCell, num::NonZeroU16, time::Duration};
 mod coredump;
 #[path = "vfs/dir_index.rs"]
 mod dir_index;
+#[path = "vfs/lease.rs"]
+mod lease;
+#[cfg(target_arch = "riscv64")]
+pub(crate) use lease::PendingSignal;
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) use lease::SignalTarget;
 #[path = "vfs/link.rs"]
 mod link;
 use dir_index::DirIndex;
@@ -69,6 +75,7 @@ const ENOENT: isize = -2;
 const EIO: isize = -5;
 const ENXIO: isize = -6;
 const EBADF: isize = -9;
+const EAGAIN: isize = -11;
 const EFAULT: isize = -14;
 const EBUSY: isize = -16;
 const ENODEV: isize = -19;
@@ -93,10 +100,14 @@ const O_EXCL: usize = 0o200;
 const O_TRUNC: usize = 0o1000;
 const O_APPEND: usize = 0o2000;
 const O_NONBLOCK: usize = 0o4000;
+const O_ASYNC: usize = 0o20000;
+const O_DIRECT: usize = 0o40000;
 const O_DIRECTORY: usize = 0o200000;
 const O_NOFOLLOW: usize = 0o400000;
 const O_CLOEXEC: usize = 0o2000000;
 const O_LARGEFILE: usize = 0o100000;
+const O_PATH: usize = 0o10000000;
+const PIPE_FIRST_INODE: u32 = unix::FIRST_INODE - (2 * MAX_OPEN_FILES) as u32;
 // One process can hold the channels for a 96-pipe ring.
 pub(crate) const MAX_FDS: usize = 256;
 #[cfg(target_arch = "loongarch64")]
@@ -180,6 +191,8 @@ struct OpenFile {
     offset: u64,
     references: usize,
     advisory_lock: AdvisoryLock,
+    async_owner: lease::AsyncOwner,
+    async_sig: u32,
 }
 
 // Keep each per-process descriptor entry two bytes, including the empty value.
@@ -284,6 +297,7 @@ pub(crate) struct FileState {
     pipes: Pipes,
     fifo_opens: alloc::vec::Vec<fifo::PendingOpen>,
     record_locks: record_lock::RecordLocks,
+    leases: lease::Leases,
     proc: procfs::Processes,
     directory_index: RefCell<DirIndex>,
 }
@@ -305,6 +319,7 @@ impl FileState {
             pipes: Pipes::new(),
             fifo_opens: alloc::vec::Vec::new(),
             record_locks: record_lock::RecordLocks::new(),
+            leases: lease::Leases::new(),
             proc: procfs::Processes::EMPTY,
             directory_index: RefCell::new(DirIndex::new()),
         }
@@ -326,7 +341,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < unix::FIRST_INODE
+        fs.inode_limit() < PIPE_FIRST_INODE
     }
 
     /// Give RV Linux programs the POSIX shared-memory directory expected by
@@ -434,6 +449,7 @@ impl FileState {
             {
                 self.rtc = None;
             }
+            self.pipes.reset(&mut self.ram.borrow_mut());
             self.ram.borrow_mut().reset();
             self.runtimes = [None; runtime::SLOTS];
             #[cfg(target_arch = "loongarch64")]
@@ -474,6 +490,7 @@ impl FileState {
             }
         }
         if workspace.is_some() && workspace == self.workspace {
+            self.pipes.reset(&mut self.ram.borrow_mut());
             for mount in &self.tmpfs {
                 self.ram.borrow_mut().remove_mount(mount.root);
             }
@@ -482,8 +499,8 @@ impl FileState {
         self.mount.get_mut().clear();
         self.tmpfs.clear();
         self.fifo_opens.clear();
-        self.pipes.reset();
         self.record_locks = record_lock::RecordLocks::new();
+        self.leases.reset();
         self.proc.reset();
         self.processes.fill(ProcessFiles::EMPTY);
         self.active = 0;
@@ -629,7 +646,29 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 29 | 32..=40 | 43..=49 | 52..=57 | 59 | 61..=71 | 73 | 78..=83 | 88 | 166 | 199 | 267 | 276 | 285..=287 | 291 | 439 | 452)
+        matches!(
+            id,
+            17 | 23..=25
+                | 29
+                | 32..=40
+                | 43..=49
+                | 52..=57
+                | 59
+                | 61..=71
+                | 73
+                | 76
+                | 78..=83
+                | 88
+                | 166
+                | 199
+                | 213
+                | 267
+                | 276
+                | 285..=287
+                | 291
+                | 439
+                | 452
+        )
     }
 
     #[cfg(test)]
@@ -700,10 +739,12 @@ impl FileState {
                 self.record_lock::<U, R>(fs, a, b as u32, c, tid)
             }
             32 => self.flock(a, b as u32),
+            45 => self.truncate_path::<U, R>(fs, a, b as i64),
             56 => match self.retry_fifo_open::<U>(tid) {
                 Some(result) => result,
                 None => self.open::<U, R>(fs, a, b, c, d as u16, tid),
             },
+            76 => self.splice::<U, R>(fs, args),
             63 | 64 | 67 | 68 => self.io::<U, R>(
                 fs,
                 a,
@@ -754,7 +795,7 @@ impl FileState {
             23 => self.dup::<U>(a, None, 0, false),
             24 if c & !O_CLOEXEC == 0 && a != b => self.dup::<U>(a, Some(b), 0, c != 0),
             24 => Err(EINVAL),
-            25 => self.fcntl::<U>(a, b, c),
+            25 => self.fcntl::<U, R>(fs, a, b, c),
             29 => self.ioctl::<U>(a, b, c),
             33 => self.mknod::<U, R>(fs, a, b, c as u16, d as u32),
             34 => self.mkdir::<U, R>(fs, a, b, c as u16),
@@ -773,7 +814,6 @@ impl FileState {
                     .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
                 None => Err(EBADF),
             },
-            45 => self.truncate_path::<U, R>(fs, a, b as i64),
             46 => self.truncate_file::<U, R>(fs, a, b as i64),
             47 => self.fallocate::<U, R>(fs, a, b as u32, c as i64, d as i64),
             48 | 439 => self.access_at::<U, R>(
@@ -816,6 +856,7 @@ impl FileState {
                 a as u16 & 0o777,
             ))),
             199 => self.socket_pair::<U>(a as u32, b as u32 as usize, c as u32, d),
+            213 => self.readahead(fs, a, b as i64, c),
             285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self
                 .metadata_at::<U, R>(fs, a, b, c)
@@ -954,6 +995,8 @@ impl FileState {
             offset: 0,
             references: 1,
             advisory_lock: AdvisoryLock::Unlocked,
+            async_owner: lease::AsyncOwner::NONE,
+            async_sig: 0,
         });
         self.processes[self.active].descriptors[fd] = Some(Fd::new(slot, flags & O_CLOEXEC != 0));
         slot
@@ -1029,18 +1072,25 @@ impl FileState {
         if file.references == 0 {
             let object = file.object;
             let locked = file.advisory_lock != AdvisoryLock::Unlocked;
+            let leased = self.leases.release_slot(slot);
             self.files[slot] = None;
-            if locked {
+            if locked || leased {
                 self.notify_lock_release();
             }
             match object {
                 Object::Node(inode) => self.collect(inode),
                 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
                 Object::Socket(socket) => socket.close(),
-                Object::PipeRead(index) => self.pipes.close(index, true),
-                Object::PipeWrite(index) => self.pipes.close(index, false),
+                Object::PipeRead(index) => {
+                    self.pipes.close(&mut self.ram.borrow_mut(), index, true)
+                }
+                Object::PipeWrite(index) => {
+                    self.pipes.close(&mut self.ram.borrow_mut(), index, false)
+                }
                 Object::Fifo(end) => self.close_fifo(end),
-                Object::UnixStream(stream) => stream.close(&mut self.pipes),
+                Object::UnixStream(stream) => {
+                    stream.close(&mut self.ram.borrow_mut(), &mut self.pipes)
+                }
                 Object::Stdin | Object::Console => {}
             }
         }
@@ -1098,13 +1148,13 @@ impl FileState {
     }
 
     fn pipe<U: User>(&mut self, ptr: usize, flags: usize) -> Result<usize> {
-        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+        if flags & !(O_NONBLOCK | O_CLOEXEC | O_DIRECT) != 0 {
             return Err(EINVAL);
         }
         let [first, second] = self.next_fd_pair::<U>()?;
         let index = self.pipes.free_slots().next().ok_or(ENFILE)?;
         Self::store_fd_pair::<U>(ptr, [first, second])?;
-        self.pipes.activate(index);
+        self.pipes.activate(index, flags & O_DIRECT != 0);
         self.install(first, Object::PipeRead(index), flags);
         self.install(second, Object::PipeWrite(index), flags | 1);
         Ok(0)
@@ -1212,26 +1262,64 @@ impl FileState {
         Ok((ready, always, false))
     }
 
-    fn fcntl<U: User>(&mut self, fd: usize, command: usize, arg: usize) -> Result<usize> {
+    fn fcntl<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        command: usize,
+        arg: usize,
+    ) -> Result<usize> {
+        const F_SETPIPE_SZ: usize = 1031;
+        const F_GETPIPE_SZ: usize = 1032;
         let descriptor = self.fd(fd)?;
-        let file = self.files[descriptor.slot()]
-            .as_mut()
-            .expect("open description");
+        let slot = descriptor.slot();
+        let object = self.files[slot].expect("open description").object;
+        let flags = self.files[slot].expect("open description").flags;
         match command {
             0 | 1030 if arg < Self::fd_limit::<U>() => {
                 self.dup::<U>(fd, None, arg, command == 1030)
             }
             1 => Ok(usize::from(descriptor.cloexec())),
             2 => {
-                self.processes[self.active].descriptors[fd] =
-                    Some(Fd::new(descriptor.slot(), arg & 1 != 0));
+                self.processes[self.active].descriptors[fd] = Some(Fd::new(slot, arg & 1 != 0));
                 Ok(0)
             }
-            3 => Ok(file.flags),
+            3 => Ok(flags),
             4 => {
-                let mask = O_APPEND | O_NONBLOCK;
-                file.flags = (file.flags & !mask) | (arg & mask);
+                if flags & O_PATH != 0 {
+                    return Err(EBADF);
+                }
+                let mask = O_APPEND | O_NONBLOCK | O_ASYNC | O_DIRECT;
+                self.files[slot].as_mut().expect("open description").flags =
+                    (flags & !mask) | (arg & mask);
+                if let Object::PipeRead(index) | Object::PipeWrite(index) = object {
+                    self.pipes.set_packet_mode(index, arg & O_DIRECT != 0);
+                } else if let Object::Fifo(end) = object {
+                    self.pipes.set_packet_mode(end.queue, arg & O_DIRECT != 0);
+                }
                 Ok(0)
+            }
+            lease::F_SETOWN
+            | lease::F_GETOWN
+            | lease::F_SETSIG
+            | lease::F_GETSIG
+            | lease::F_SETOWN_EX
+            | lease::F_GETOWN_EX => self.fcntl_owner_or_sig::<U>(fd, command, arg),
+            lease::F_SETLEASE | lease::F_GETLEASE => self.fcntl_lease::<U, R>(fs, fd, command, arg),
+            F_GETPIPE_SZ => match object {
+                Object::PipeRead(index) | Object::PipeWrite(index) => {
+                    Ok(self.pipes.capacity(index))
+                }
+                Object::Fifo(end) => Ok(self.pipes.capacity(end.queue)),
+                _ => Err(EINVAL),
+            },
+            F_SETPIPE_SZ => {
+                let index = match object {
+                    Object::PipeRead(index) | Object::PipeWrite(index) => index,
+                    Object::Fifo(end) => end.queue,
+                    _ => return Err(EINVAL),
+                };
+                self.pipes.resize(&self.ram.borrow(), index, arg)
             }
             _ => Err(EINVAL),
         }
@@ -1716,14 +1804,15 @@ impl FileState {
         fs: &mut Ext4<'_, R>,
         ptr: usize,
         size: i64,
-    ) -> Result<usize> {
+    ) -> IoResult {
         if size < 0 {
-            return Err(EINVAL);
+            return Err(EINVAL.into());
         }
         let meta = self.metadata_at::<U, R>(fs, AT_FDCWD as usize, ptr, 0)?;
         if !meta.is_file() {
-            return Err(if meta.is_directory() { EISDIR } else { EINVAL });
+            return Err((if meta.is_directory() { EISDIR } else { EINVAL }).into());
         }
+        self.break_lease::<U>(meta.inode, true, false)?;
         self.resize_node::<U, R>(fs, meta.inode, size as u64)?;
         Ok(0)
     }
@@ -1836,27 +1925,31 @@ impl FileState {
             | O_TRUNC
             | O_APPEND
             | O_NONBLOCK
+            | O_ASYNC
+            | O_DIRECT
             | O_DIRECTORY
             | O_NOFOLLOW
             | O_CLOEXEC
-            | O_LARGEFILE;
+            | O_LARGEFILE
+            | O_PATH;
         if flags & !known != 0
-            || flags & 3 == 3
+            || (flags & O_PATH == 0 && flags & 3 == 3)
             || flags & (O_DIRECTORY | O_CREAT) == O_DIRECTORY | O_CREAT
         {
             return Err(EINVAL.into());
         }
+        let path_only = flags & O_PATH != 0;
         let mut path = [0; MAX_PATH];
         let path = U::path(pointer, &mut path)?;
         let base = self.base(fs, dirfd, path)?;
-        let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
+        let exclusive = !path_only && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
         let follow = flags & O_NOFOLLOW == 0 && !exclusive;
         let fd = self.next_open_fd::<U>()?;
         let result = self.resolve(fs, base, path, follow);
-        let file = match result {
+        let (file, created) = match result {
             Ok(_) if exclusive => return Err(EEXIST.into()),
-            Ok(file) => file,
-            Err(ENOENT) if flags & O_CREAT != 0 && !path.is_empty() => {
+            Ok(file) => (file, false),
+            Err(ENOENT) if !path_only && flags & O_CREAT != 0 && !path.is_empty() => {
                 let (parent, name) = self.parent_and_name(fs, dirfd, path, false, true)?;
                 // A dangling lower symlink may resolve to another parent. This
                 // profile does not create through it; it never shadows the link.
@@ -1877,10 +1970,21 @@ impl FileState {
                         U::realtime(),
                     )?
                 };
-                self.metadata(fs, inode)?
+                (self.metadata(fs, inode)?, true)
             }
             Err(error) => return Err(error.into()),
         };
+        if path_only {
+            if flags & O_DIRECTORY != 0 && !file.is_directory() {
+                return Err(ENOTDIR.into());
+            }
+            self.install(
+                fd,
+                Object::Node(file.inode),
+                flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC),
+            );
+            return Ok(fd);
+        }
         if file.is_symlink() {
             return Err(ELOOP.into());
         }
@@ -1906,7 +2010,8 @@ impl FileState {
         if flags & (3 | O_TRUNC) != 0 {
             self.check_tmpfs_writable(file.inode)?;
         }
-        if file.inode != procfs::TAINTED && file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
+        let writable_sysctl = procfs::is_writable_sysctl(file.inode);
+        if !writable_sysctl && file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
             if !fat::contains(file.inode) || !self.mount.get_mut().writable() {
                 return Err(EROFS.into());
             }
@@ -1917,7 +2022,14 @@ impl FileState {
         if !file.is_file() && !file.is_directory() {
             return Err(EINVAL.into());
         }
-        if flags & O_TRUNC != 0 && file.inode != procfs::TAINTED {
+        if file.is_file() && !created {
+            self.break_lease::<U>(
+                file.inode,
+                flags & (3 | O_TRUNC) != 0,
+                flags & O_NONBLOCK != 0,
+            )?;
+        }
+        if flags & O_TRUNC != 0 && !writable_sysctl {
             self.resize_node::<U, R>(fs, file.inode, 0)?;
         }
         self.install(fd, Object::Node(file.inode), status);
@@ -2095,7 +2207,10 @@ impl FileState {
         offset: Option<i64>,
     ) -> IoResult {
         let (slot, file) = self.open_file(fd)?;
-        if (write && file.flags & 3 == 0) || (!write && file.flags & 3 == 1) {
+        if file.flags & O_PATH != 0
+            || (write && file.flags & 3 == 0)
+            || (!write && file.flags & 3 == 1)
+        {
             return Err(EBADF.into());
         }
         let position = match offset {
@@ -2133,8 +2248,8 @@ impl FileState {
             if len == 0 {
                 return Ok(0);
             }
-            if write && inode == procfs::TAINTED {
-                let count = procfs::write_tainted::<U>(ptr, len, position)?;
+            if write && procfs::is_writable_sysctl(inode) {
+                let count = procfs::write_sysctl::<U>(inode, ptr, len, position)?;
                 if offset.is_none() {
                     self.files[slot].as_mut().expect("open description").offset += count as u64;
                 }
@@ -2156,38 +2271,99 @@ impl FileState {
             return Ok(count);
         }
         let mut buffer = [0; IO_BYTES];
-        let large = len > PIPE_BUF;
-        let len = len.min(buffer.len());
-        let bytes = &mut buffer[..len];
         // A named FIFO can be opened for both reading and writing.
         let object = match file.object {
             Object::Fifo(end) if write => Object::PipeWrite(end.queue),
             Object::Fifo(end) => Object::PipeRead(end.queue),
             object => object,
         };
+        let nonblock = file.flags & O_NONBLOCK != 0;
         let count = match object {
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             Object::Socket(_) => return Err(ESPIPE.into()), // Sockets do not support positioned I/O.
             Object::Stdin if offset.is_none() => 0, // Suite stdin is attached to /dev/null.
             Object::Console if offset.is_none() => {
+                let len = len.min(buffer.len());
+                let bytes = &mut buffer[..len];
                 U::load(ptr, bytes)?;
                 U::console_write(bytes);
                 len
             }
             Object::Stdin | Object::Console => return Err(ESPIPE.into()),
             Object::PipeRead(index) if offset.is_none() => {
-                let count = self
-                    .pipes
-                    .peek(index, bytes, file.flags & O_NONBLOCK != 0)?;
-                U::store(ptr, &bytes[..count])?;
-                self.pipes.consume(index, count);
-                return Ok(count);
+                let target = len.min(MAX_RW_COUNT);
+                if target == 0 {
+                    return Ok(0);
+                }
+                let mut total = 0;
+                while total < target {
+                    let step = (target - total).min(buffer.len());
+                    let nb = nonblock || total != 0;
+                    let count =
+                        match self
+                            .pipes
+                            .peek(&self.ram.borrow(), index, &mut buffer[..step], nb)
+                        {
+                            Ok(n) => n,
+                            Err(_) if total != 0 => break,
+                            Err(error) => return Err(error),
+                        };
+                    if count == 0 {
+                        break;
+                    }
+                    let dst = ptr.checked_add(total).ok_or(EFAULT)?;
+                    if let Err(error) = U::store(dst, &buffer[..count]) {
+                        if total != 0 {
+                            break;
+                        }
+                        return Err(error.into());
+                    }
+                    self.pipes.consume(&mut self.ram.borrow_mut(), index, count);
+                    total += count;
+                    if count < step || self.pipes.is_packet_mode(index) {
+                        break;
+                    }
+                }
+                return Ok(total);
             }
             Object::PipeWrite(index) if offset.is_none() => {
-                U::load(ptr, bytes)?;
-                return self
-                    .pipes
-                    .push(index, bytes, file.flags & O_NONBLOCK != 0, large);
+                let target = len.min(MAX_RW_COUNT);
+                if target == 0 {
+                    return Ok(0);
+                }
+                let large = target > PIPE_BUF;
+                let mut total = 0;
+                while total < target {
+                    let step = (target - total).min(buffer.len());
+                    let src = ptr.checked_add(total).ok_or(EFAULT)?;
+                    if let Err(error) = U::load(src, &mut buffer[..step]) {
+                        if total != 0 {
+                            break;
+                        }
+                        return Err(error.into());
+                    }
+                    let nb = nonblock || total != 0;
+                    match self.pipes.push(
+                        &mut self.ram.borrow_mut(),
+                        index,
+                        &buffer[..step],
+                        nb,
+                        large,
+                    ) {
+                        Ok(n) => {
+                            total += n;
+                            if n < step {
+                                break;
+                            }
+                        }
+                        Err(_) if total != 0 => break,
+                        Err(error) => return Err(error),
+                    }
+                }
+                if total > 0 {
+                    self.notify_async_pipe_read(index);
+                }
+                return Ok(total);
             }
             Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ESPIPE.into()),
             Object::UnixStream(_) => return Err(ESPIPE.into()),
@@ -2195,7 +2371,9 @@ impl FileState {
                 if offset.is_some() {
                     return Err(ESPIPE.into());
                 }
-                return self.read_entropy::<U>(ptr, len).map_err(Into::into);
+                return self
+                    .read_entropy::<U>(ptr, len.min(buffer.len()))
+                    .map_err(Into::into);
             }
             Object::Node(_) if file.device == Some(rtc::RTC0) => {
                 // Raw RTC reads wait for interrupts. Only calendar ioctls are supported.
@@ -2431,9 +2609,17 @@ impl FileState {
                     break;
                 }
             }
-            return self
-                .pipes
-                .push(index, &buffer[..used], file.flags & O_NONBLOCK != 0, large);
+            let count = self.pipes.push(
+                &mut self.ram.borrow_mut(),
+                index,
+                &buffer[..used],
+                file.flags & O_NONBLOCK != 0,
+                large,
+            )?;
+            if count > 0 {
+                self.notify_async_pipe_read(index);
+            }
+            return Ok(count);
         }
         let mut total = 0;
         for entry in entries {
@@ -2605,13 +2791,86 @@ impl FileState {
         Ok(used)
     }
 
+    fn readahead<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        offset: i64,
+        count: usize,
+    ) -> Result<usize> {
+        let (_, file) = self.open_file(fd)?;
+        if file.flags & O_PATH != 0 || file.flags & 3 == 1 {
+            return Err(EBADF);
+        }
+        if offset < 0 {
+            return Err(EINVAL);
+        }
+        let Object::Node(inode) = file.object else {
+            return Err(EINVAL);
+        };
+        if file.device.is_some() || procfs::is_proc(inode) {
+            return Err(EINVAL);
+        }
+        let meta = self.metadata(fs, inode)?;
+        if !meta.is_file() {
+            return Err(EINVAL);
+        }
+        // Warm bounded EXT4 blocks into the block cache; RAM/FAT reads are no-ops.
+        if inode <= fs.inode_limit() && count != 0 {
+            let start = offset as u64;
+            if start < meta.size {
+                let mut scratch = [0u8; IO_BYTES];
+                let warm = meta.size.saturating_sub(start).min(count as u64).min(65536) as usize;
+                let mut done = 0;
+                while done < warm {
+                    let step = (warm - done).min(scratch.len());
+                    if self
+                        .read_node(fs, inode, start + done as u64, &mut scratch[..step])
+                        .is_err()
+                    {
+                        break;
+                    }
+                    done += step;
+                }
+            }
+        }
+        Ok(0)
+    }
+
     fn fd_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Metadata> {
         let (slot, file) = self.open_file(fd)?;
         match file.object {
             Object::Node(inode) => self.metadata(fs, inode),
             Object::Fifo(end) => self.metadata(fs, end.inode),
             Object::UnixStream(_) => Ok(unix::metadata(slot)),
-            _ => Err(EBADF),
+            Object::PipeRead(index) | Object::PipeWrite(index) => Ok(Metadata {
+                inode: PIPE_FIRST_INODE + index as u32,
+                mode: 0o010600,
+                size: 0,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                links: 1,
+                blocks: 0,
+                atime: (0, 0),
+                mtime: (0, 0),
+                ctime: (0, 0),
+            }),
+            Object::Stdin | Object::Console => Ok(Metadata {
+                inode: 1,
+                mode: 0o020620,
+                size: 0,
+                uid: 0,
+                gid: 0,
+                rdev: (5 << 8) | 1,
+                links: 1,
+                blocks: 0,
+                atime: (0, 0),
+                mtime: (0, 0),
+                ctime: (0, 0),
+            }),
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            Object::Socket(_) => Ok(unix::metadata(slot)),
         }
     }
 
