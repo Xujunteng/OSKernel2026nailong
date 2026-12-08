@@ -273,7 +273,7 @@ fn large_transfer() {
     expect(sys(64, [fd, scratch + PAGE, 1, 0, 0, 0]), -14, 116);
     expect(sys(62, [fd, 0, 1, 0, 0, 0]), (size + PAGE) as isize, 117);
     expect(sys(62, [fd, 0, 2, 0, 0, 0]), (size + PAGE) as isize, 118);
-    let limit = 4 * 1024 * 1024;
+    let limit = i64::MAX as usize;
     expect(sys(68, [fd, scratch, 2, limit - 1, 0, 0]), 1, 119);
     expect(sys(68, [fd, scratch, 1, limit, 0, 0]), -27, 120);
     expect(sys(62, [fd, 0, 2, 0, 0, 0]), limit as isize, 121);

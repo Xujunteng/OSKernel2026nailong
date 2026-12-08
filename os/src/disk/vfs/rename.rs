@@ -36,6 +36,9 @@ impl FileState {
         let source_entry = self.ram_entry(old_parent, old_name)?;
         let path = U::path(new_ptr, &mut buffer)?;
         let (parent, name) = self.parent_and_name(fs, new_fd, path, true, false)?;
+        if self.filesystem_id(old_parent) != self.filesystem_id(parent) {
+            return Err(-18); // EXDEV
+        }
         let target = match self.lookup(fs, parent, name) {
             Ok(target) => Some(target),
             Err(ENOENT) => None,

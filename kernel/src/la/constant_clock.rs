@@ -2,19 +2,33 @@
 //! Constant clock primitives from team A, cd5a56b8ebd3e7a0eaad19a8b95b24f3a22cb169.
 use core::arch::asm;
 
-pub fn frequency() -> Option<u64> {
-    let crystal: u64;
-    let ratio: u64;
-    // SAFETY: CPUCFG only reads the CPU's constant-clock parameters.
+fn cpu_config(index: usize) -> u64 {
+    let value: u64;
+    // SAFETY: CPUCFG only reads the processor configuration register.
     unsafe {
-        asm!("cpucfg {value}, {index}", value = out(reg) crystal, index = in(reg) 4usize, options(nomem, nostack));
-        asm!("cpucfg {value}, {index}", value = out(reg) ratio, index = in(reg) 5usize, options(nomem, nostack));
+        asm!("cpucfg {value}, {index}", value = out(reg) value, index = in(reg) index, options(nomem, nostack));
     }
+    value
+}
+
+pub fn frequency() -> Option<u64> {
+    let crystal = cpu_config(4) as u32;
+    let ratio = cpu_config(5);
     let multiplier = ratio & 0xffff;
     let divisor = (ratio >> 16) & 0xffff;
-    (crystal as u32 as u64 * multiplier)
+    (u64::from(crystal) * multiplier)
         .checked_div(divisor)
         .filter(|&frequency| frequency != 0)
+}
+
+#[cfg(feature = "la-suite")]
+pub(crate) fn write_cpuinfo(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    writeln!(out, "processor\t\t: 0\nCPU Family\t\t: LoongArch")?;
+    writeln!(out, "CPU Revision\t\t: 0x{:08x}", cpu_config(0) as u32)?;
+    if let Some(hz) = frequency() {
+        writeln!(out, "Constant timer frequency\t: {hz}")?;
+    }
+    writeln!(out)
 }
 
 pub fn ticks() -> u64 {

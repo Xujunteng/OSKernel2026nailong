@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Physical 4 KiB pages managed by the disk runner. Each architecture supplies
-//! its own VM counters. The statically reserved VFS file pool is counted separately.
+//! its own VM counters. Only separately reserved file pages add to VM totals.
 use core::fmt;
 
 /// Counts are physical pages, not mapping references. Shared memory includes

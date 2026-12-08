@@ -17,7 +17,10 @@ mod pci;
 #[path = "../../os/src/disk/sector_cache.rs"]
 mod sector_cache;
 use pci::Pci;
-use sector_cache::{BLOCK_BYTES, FLUSH, FLUSH_FEATURE, READ, SectorCache, WRITE};
+use sector_cache::{
+    BLOCK_BYTES, FLUSH, FLUSH_FEATURE, MAX_TRANSFER_BYTES, READ, READAHEAD_BLOCKS,
+    SECTORS_PER_BLOCK, SectorCache, WRITE,
+};
 #[cfg(all(feature = "la-disk", not(feature = "la-firstcase")))]
 mod probe;
 #[cfg(all(feature = "la-disk", not(feature = "la-firstcase")))]
@@ -65,12 +68,14 @@ struct Dma {
     avail: Available,
     used: Used,
     request: Request,
-    data: [u8; BLOCK_BYTES],
+    data: [u8; MAX_TRANSFER_BYTES],
     status: u8,
 }
 
 // Zero is valid for all integer fields of the DMA ring and request.
 static mut DMA: Dma = unsafe { core::mem::zeroed() };
+// Keep the 128 KiB sector cache in BSS rather than on the 64 KiB boot stack.
+static mut CACHE: SectorCache = SectorCache::new();
 
 fn dma<T>(ptr: *mut T) -> Result<u64, &'static str> {
     let ptr = NonNull::new(ptr.cast()).ok_or("null DMA buffer")?;
@@ -162,7 +167,7 @@ struct DiskDevice {
     writable: bool,
     read_data: Descriptor,
     status: Descriptor,
-    cache: SectorCache,
+    cache: &'static mut SectorCache,
 }
 
 impl DiskDevice {
@@ -253,6 +258,8 @@ impl DiskDevice {
             readonly != 0,
             sectors
         );
+        // SAFETY: TAKEN grants exclusive ownership of static CACHE to the single DiskDevice.
+        let cache = unsafe { &mut *addr_of_mut!(CACHE) };
         Ok(Self {
             pci,
             notify,
@@ -263,7 +270,7 @@ impl DiskDevice {
             writable,
             read_data,
             status,
-            cache: SectorCache::new(),
+            cache,
         })
     }
 
@@ -286,22 +293,33 @@ impl DiskDevice {
         Ok(())
     }
 
-    fn read_block(&mut self, sector: u64, dst: &mut [u8; BLOCK_BYTES]) -> Result<(), ext4::Error> {
+    fn read_blocks(&mut self, sector: u64, dst: &mut [u8]) -> Result<(), ext4::Error> {
+        debug_assert!(
+            !dst.is_empty()
+                && dst.len().is_multiple_of(BLOCK_BYTES)
+                && dst.len() <= MAX_TRANSFER_BYTES
+        );
         if self.failed {
             return Err(ext4::Error::Io);
         }
-        if !self.cache.copy_block(sector, dst) {
-            self.request(READ, sector, BLOCK_BYTES, None)?;
-            // SAFETY: completion and its memory barrier returned the full
-            // block to the driver. Copy directly into the caller's buffer.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    core::ptr::addr_of!(DMA.data).cast::<u8>(),
-                    dst.as_mut_ptr(),
-                    BLOCK_BYTES,
-                )
-            };
-            self.cache.insert_block(sector, dst);
+        if self.cache.copy_sectors(sector, dst) {
+            return Ok(());
+        }
+        let max_sectors = self.sectors.saturating_sub(sector);
+        let avail_blocks = (max_sectors / SECTORS_PER_BLOCK as u64) as usize;
+        let requested_blocks = dst.len() / BLOCK_BYTES;
+        let fetch_blocks = requested_blocks
+            .clamp(READAHEAD_BLOCKS, MAX_TRANSFER_BYTES / BLOCK_BYTES)
+            .min(avail_blocks.max(requested_blocks));
+        let fetch_bytes = fetch_blocks * BLOCK_BYTES;
+        self.request(READ, sector, fetch_bytes, None)?;
+        // SAFETY: completion and its memory barrier returned ownership of the
+        // static DMA buffer. Copy out the requested prefix and cache the window.
+        unsafe {
+            let dma_ptr = core::ptr::addr_of!(DMA.data).cast::<u8>();
+            core::ptr::copy_nonoverlapping(dma_ptr, dst.as_mut_ptr(), dst.len());
+            let fetched = core::slice::from_raw_parts(dma_ptr, fetch_bytes);
+            self.cache.insert_sectors(sector, fetched);
         }
         Ok(())
     }
@@ -422,11 +440,11 @@ impl ReadAt for DiskDevice {
         let mut done = 0;
         while done < dst.len() {
             let position = offset + done as u64;
-            if position.is_multiple_of(SECTOR as u64)
-                && let Some((block, _)) = dst[done..].split_first_chunk_mut::<BLOCK_BYTES>()
-            {
-                self.read_block(position / SECTOR as u64, block)?;
-                done += BLOCK_BYTES;
+            let remaining = dst.len() - done;
+            if position.is_multiple_of(SECTOR as u64) && remaining >= BLOCK_BYTES {
+                let chunk = (remaining / BLOCK_BYTES * BLOCK_BYTES).min(MAX_TRANSFER_BYTES);
+                self.read_blocks(position / SECTOR as u64, &mut dst[done..done + chunk])?;
+                done += chunk;
                 continue;
             }
             let start = position as usize % SECTOR;

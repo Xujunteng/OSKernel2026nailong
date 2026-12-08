@@ -69,6 +69,10 @@ enum State {
     },
     PipeWait(u64),
     RecordLockWait(u64),
+    LeaseWait {
+        seen: u64,
+        deadline: u64,
+    },
     SignalSuspend {
         old_mask: u64,
     },
@@ -322,6 +326,15 @@ impl<'a> Tasks<'a> {
     /// Publish adopted children and zombies while user execution is stopped
     /// so procfs observes a coherent task table.
     fn publish_tasks(&self, files: &mut crate::vfs::FileState, hz: u64) {
+        let mut threads = [0u16; LIMIT];
+        for task in self.slots.iter() {
+            if !matches!(
+                task.state,
+                State::Free | State::Exited(_) | State::Zombie(_)
+            ) {
+                threads[task.group] += 1;
+            }
+        }
         for (slot, task) in self.slots[..LIMIT].iter().enumerate() {
             // A borrowed worker slot has no process of its own in this table.
             let state = if task.group == slot {
@@ -331,7 +344,7 @@ impl<'a> Tasks<'a> {
             };
             let state = match state {
                 State::Free => {
-                    files.proc_task(slot, (0, 0), (0, 0), 0, 0, 0);
+                    files.proc_task(slot, (0, 0), (0, 0), (0, 0), 0, 0);
                     continue;
                 }
                 _ if task.stopped => b'T',
@@ -341,6 +354,7 @@ impl<'a> Tasks<'a> {
                 | State::ClockSleep { .. }
                 | State::PipeWait(_)
                 | State::RecordLockWait(_)
+                | State::LeaseWait { .. }
                 | State::SignalSuspend { .. }
                 | State::SignalWait { .. }
                 | State::Futex { .. } => b'S',
@@ -351,7 +365,7 @@ impl<'a> Tasks<'a> {
                 slot,
                 (task.id.pid, task.id.parent_pid),
                 (task.pgid, task.sid),
-                state,
+                (state, usize::from(threads[slot].max(1))),
                 clock_ticks(self.process_cpu[slot].user, hz),
                 clock_ticks(task.started_at, hz),
             );
@@ -494,6 +508,7 @@ impl<'a> Tasks<'a> {
             .filter_map(|slot| match self.slots[slot].state {
                 State::Sleeping(deadline)
                 | State::ClockSleep { deadline, .. }
+                | State::LeaseWait { deadline, .. }
                 | State::SignalWait { deadline, .. }
                 | State::Futex { deadline, .. } => Some(deadline),
                 // With no alarm armed the caller still waits for a signal,
@@ -538,6 +553,7 @@ impl<'a> Tasks<'a> {
                     }
                 }
                 State::PipeWait(seen) | State::RecordLockWait(seen) => seen != io_generation,
+                State::LeaseWait { seen, deadline } => seen != io_generation || deadline <= now,
                 _ => false,
             };
             if ready {
@@ -1303,6 +1319,29 @@ pub(super) fn run(
                         if let Some((file, first)) = fs.descriptors.take_file_truncation() {
                             suite_vm::invalidate_file(file, first, space);
                         }
+                        while let Some(sig) = fs.descriptors.take_pending_signal() {
+                            match sig.target {
+                                crate::vfs::SignalTarget::Pid(pid) => {
+                                    let _ = tasks.kill(pid as i32, sig.signo);
+                                }
+                                crate::vfs::SignalTarget::Pgrp(pgid) => {
+                                    let _ = tasks.kill(-(pgid as i32), sig.signo);
+                                }
+                                crate::vfs::SignalTarget::Tid(tid) => {
+                                    let sender_pid = tasks.slots[tasks.slots[active].group].id.pid;
+                                    if let Some(target_slot) = tasks.used_slots().find(|&s| {
+                                        tasks.slots[s].state.is_live()
+                                            && tasks.slots[s].id.pid == tid
+                                    }) {
+                                        let _ = tasks.send_signal(
+                                            target_slot,
+                                            sig.signo,
+                                            SignalInfo::thread(sender_pid),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         result
                     } else {
                         let outcome = la_user_dispatch(&task.context, &event, task.id, &mut None);
@@ -1310,6 +1349,10 @@ pub(super) fn run(
                         Some(outcome.value)
                     };
                     if let Some(value) = value {
+                        if value == -32 && matches!(id, 64 | 66 | 76) {
+                            let tgid = tasks.slots[tasks.slots[active].group].id.pid;
+                            let _ = tasks.send_signal(active, 13, SignalInfo::process(tgid));
+                        }
                         if value == -38 {
                             missing.record(id);
                         }
@@ -1319,12 +1362,25 @@ pub(super) fn run(
                     // No bytes transferred. Preserve both the syscall PC and
                     // arguments so PLV3 retries after the pipe state changes.
                     let generation = fs.descriptors.pipe_generation();
-                    tasks.slots[active].state =
-                        if id == 25 && args[1] as u32 == crate::vfs::F_SETLKW {
-                            State::RecordLockWait(generation)
-                        } else {
-                            State::PipeWait(generation)
-                        };
+                    tasks.slots[active].state = if id == 25
+                        && crate::vfs::is_blocking_record_lock(args[1] as u32)
+                    {
+                        State::RecordLockWait(generation)
+                    } else if matches!(id, 45 | 56)
+                        && let Some(deadline_ns) = fs.descriptors.next_lease_deadline_ns()
+                    {
+                        let now_ns = crate::la::rtc::unix_nanoseconds().unwrap_or(0);
+                        let rem_ns = deadline_ns.saturating_sub(now_ns);
+                        let ticks = (u128::from(rem_ns) * u128::from(hz))
+                            .div_ceil(1_000_000_000)
+                            .min(u128::from(u64::MAX)) as u64;
+                        State::LeaseWait {
+                            seen: generation,
+                            deadline: constant_clock::ticks().saturating_add(ticks),
+                        }
+                    } else {
+                        State::PipeWait(generation)
+                    };
                 }
             }
         }

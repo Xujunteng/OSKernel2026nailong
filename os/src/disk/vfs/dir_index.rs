@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Cache checked, immutable EXT4 entries during a suite case.
-use super::{Ext4, Metadata, ReadAt, Result, errno};
+use super::{Ext4, Metadata, ReadAt, Result, errno, ext4::MappedFile};
 
 const SLOTS: usize = 4096;
 const NAME_BYTES: usize = 128 * 1024;
 const LOOKUPS: usize = 64;
 const WAYS: usize = 2;
 const LOOKUP_NAME: usize = 48;
+const FILES: usize = 16;
 
 struct Lookup {
     directory: u32,
@@ -39,6 +40,7 @@ pub(super) struct DirIndex {
     used: usize,
     entries: [Entry; SLOTS],
     recent: [Option<Lookup>; LOOKUPS],
+    files: [Option<MappedFile>; FILES],
 }
 
 impl DirIndex {
@@ -50,12 +52,33 @@ impl DirIndex {
             used: 0,
             entries: [Entry::EMPTY; SLOTS],
             recent: [const { None }; LOOKUPS],
+            files: [None; FILES],
         }
     }
 
     pub(super) fn invalidate(&mut self) {
         self.directory = None;
         self.recent.fill_with(|| None);
+        self.files.fill(None);
+    }
+
+    pub(super) fn cached_file(&self, inode: u32) -> Option<MappedFile> {
+        self.files[inode as usize % FILES].filter(|file| file.metadata().inode == inode)
+    }
+
+    /// Keep a checked regular inode and its extent root across sequential
+    /// I/O, fstat and mmap. The primary EXT4 volume is immutable for this case.
+    pub(super) fn mapped_file<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+    ) -> Result<MappedFile> {
+        if let Some(file) = self.cached_file(inode) {
+            return Ok(file);
+        }
+        let file = fs.mapped_file(inode).map_err(errno)?;
+        self.files[inode as usize % FILES] = Some(file);
+        Ok(file)
     }
 
     /// Reuse validated immutable lower entries across path walks, including

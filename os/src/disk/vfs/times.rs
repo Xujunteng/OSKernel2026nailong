@@ -50,6 +50,7 @@ impl FileState {
                 return Err(EINVAL);
             }
         }
+        self.check_tmpfs_writable(node.inode)?;
         if node.inode < FIRST_INODE {
             return Err(EROFS);
         }

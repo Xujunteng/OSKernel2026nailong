@@ -40,7 +40,7 @@ impl FileState {
 
         // An empty component cannot be opened by a pathname. The VFS stays
         // exclusively borrowed until rename publishes the complete file.
-        let staged = self.ram.borrow_mut().add(dir, b"", 0o100600)?;
+        let staged = self.ram.borrow_mut().add(dir, b"", 0o100600, None)?;
         let result = {
             let mut ram = self.ram.borrow_mut();
             ram.write(staged, 0, bytes).and_then(|_| {
