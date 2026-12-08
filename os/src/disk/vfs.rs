@@ -2226,6 +2226,8 @@ impl FileState {
             let file = self.directory_index.get_mut().mapped_file(fs, inode)?;
             return Self::read_ext4::<U, R>(fs.storage(), &file, position, ptr, len);
         }
+        // The direct RAM read path costs more on LoongArch user mappings.
+        #[cfg(any(target_arch = "riscv64", test))]
         if !write
             && inode >= FIRST_INODE
             && let Some(count) = self
