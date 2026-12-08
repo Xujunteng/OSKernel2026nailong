@@ -54,7 +54,7 @@ impl FilePages {
         0
     }
 
-    fn allocate(&mut self, slot: usize) -> Result<()> {
+    fn allocate(&mut self, slot: usize, clear: bool) -> Result<()> {
         #[cfg(target_arch = "riscv64")]
         if slot >= RESERVED_PAGES {
             if self.available_extra() == 0 {
@@ -63,7 +63,9 @@ impl FilePages {
             self.extra[slot - RESERVED_PAGES] = Some(crate::mm::frame_alloc().ok_or(ENOSPC)?);
             return Ok(());
         }
-        self.edit(slot, |bytes| bytes.fill(0));
+        if clear {
+            self.edit(slot, |bytes| bytes.fill(0));
+        }
         Ok(())
     }
 
@@ -154,13 +156,13 @@ impl PagePool {
         reserved + (PAGE_COUNT - self.used - reserved).min(self.backing.available_extra())
     }
 
-    fn allocate(&mut self) -> Result<u16> {
+    fn allocate(&mut self, clear: bool) -> Result<u16> {
         let relative = self.slots[self.first_free..]
             .iter()
             .position(|slot| slot.owner == Owner::Free)
             .ok_or(ENOSPC)?;
         let index = self.first_free + relative;
-        self.backing.allocate(index)?;
+        self.backing.allocate(index, clear)?;
         self.first_free = index + 1;
         self.used += 1;
         self.slots[index].owner = Owner::File;
@@ -308,22 +310,33 @@ impl Node {
         pages: Vec::new(),
     };
 
-    fn page(&self, logical: usize) -> Option<u16> {
+    fn page_index(&self, logical: usize) -> core::result::Result<usize, usize> {
+        if self
+            .pages
+            .get(logical)
+            .is_some_and(|page| page.logical == logical)
+        {
+            return Ok(logical);
+        }
+        if self.pages.last().is_none_or(|page| page.logical < logical) {
+            return Err(self.pages.len());
+        }
         self.pages
             .binary_search_by_key(&logical, |page| page.logical)
+    }
+
+    fn page(&self, logical: usize) -> Option<u16> {
+        self.page_index(logical)
             .ok()
             .map(|index| self.pages[index].slot)
     }
 
-    fn ensure_page(&mut self, pool: &mut PagePool, logical: usize) -> Result<usize> {
-        match self
-            .pages
-            .binary_search_by_key(&logical, |page| page.logical)
-        {
+    fn ensure_page(&mut self, pool: &mut PagePool, logical: usize, clear: bool) -> Result<usize> {
+        match self.page_index(logical) {
             Ok(index) => Ok(index),
             Err(index) => {
                 self.pages.try_reserve(1).map_err(|_| ENOSPC)?;
-                let slot = pool.allocate()?;
+                let slot = pool.allocate(clear)?;
                 self.pages.insert(
                     index,
                     PageEntry {
@@ -352,7 +365,7 @@ impl Node {
 
     fn reserve_pages(&mut self, pool: &mut PagePool, pages: Range<usize>) -> Result<()> {
         if pages.len() == 1 {
-            return self.ensure_page(pool, pages.start).map(|_| ());
+            return self.ensure_page(pool, pages.start, true).map(|_| ());
         }
         let first = self
             .pages
@@ -375,7 +388,7 @@ impl Node {
                 existing += 1;
                 continue;
             }
-            match pool.allocate() {
+            match pool.allocate(true) {
                 Ok(slot) => self.pages.push(PageEntry {
                     logical,
                     slot,
@@ -910,7 +923,11 @@ impl Ram {
     }
 
     pub(super) fn write(&mut self, inode: u32, offset: u64, input: &[u8]) -> Result<usize> {
-        self.get(inode)?;
+        let index = Self::index(inode)?;
+        let node = &mut self.nodes[index];
+        if !node.live {
+            return Err(ENOENT);
+        }
         if input.is_empty() {
             return Ok(0);
         }
@@ -920,24 +937,26 @@ impl Ram {
         }
         let input = &input[..input.len().min(MAX_FILE_SIZE - offset)];
         let end = offset + input.len();
-        let node = &mut self.nodes[Self::index(inode)?];
-        node.reserve_pages(&mut self.pool, offset / BLOCK..end.div_ceil(BLOCK))?;
+        let first = offset / BLOCK;
+        let range = first..end.div_ceil(BLOCK);
+        let index = if range.len() == 1 {
+            // A complete page is overwritten before it can be read or mapped.
+            node.ensure_page(&mut self.pool, first, input.len() != BLOCK)?
+        } else {
+            node.reserve_pages(&mut self.pool, range.clone())?;
+            node.page_index(first).expect("reserved first page")
+        };
         node.zero_growth_gap(&self.pool, offset);
         let mut done = 0;
-        while done < input.len() {
-            let position = offset + done;
-            let within = position % BLOCK;
+        let mut within = offset % BLOCK;
+        for page in &mut node.pages[index..index + range.len()] {
             let count = (BLOCK - within).min(input.len() - done);
-            let index = node
-                .pages
-                .binary_search_by_key(&(position / BLOCK), |page| page.logical)
-                .expect("reserved file page");
-            let page = &mut node.pages[index];
-            page.initialized = true;
             self.pool.edit(page.slot, |data| {
                 data[within..within + count].copy_from_slice(&input[done..done + count])
             });
+            page.initialized = true;
             done += count;
+            within = 0;
         }
         node.size = node.size.max(end);
         Ok(input.len())
@@ -1079,7 +1098,7 @@ impl Ram {
 
     pub(super) fn map_ram(&mut self, inode: u32, position: usize) -> Result<FilePage> {
         let node = &mut self.nodes[Self::index(inode)?];
-        let index = node.ensure_page(&mut self.pool, position / BLOCK)?;
+        let index = node.ensure_page(&mut self.pool, position / BLOCK, true)?;
         let page = &mut node.pages[index];
         // A shmem fault instantiates data even when the user only reads it.
         page.initialized = true;
@@ -1103,7 +1122,7 @@ impl Ram {
             Err(index) => index,
         };
         self.pool.disk.try_reserve(1).map_err(|_| -12isize)?;
-        let slot = self.pool.allocate().map_err(|_| -12isize)?;
+        let slot = self.pool.allocate(true).map_err(|_| -12isize)?;
         if let Err(error) = self.pool.edit(slot, read) {
             self.pool.free(slot);
             return Err(error);
