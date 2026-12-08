@@ -126,4 +126,6 @@ LA 的分目录 musl 安装缺少标准 PT_INTERP 入口时，内核提供从 mu
 
 2026-12-07，共享 VFS 的创建掩码、访问标志、目录读取和文件复制，以及对应的宿主断言，沿用本项目 GPL-3.0-only 许可。语义按 Linux 接口文档及 v6.12 ABI 核对。pre-20250615 盘内原题和固定公开判分器仅用于原样验证。 [Linux umask](https://man7.org/linux/man-pages/man2/umask.2.html) · [Linux faccessat2](https://man7.org/linux/man-pages/man2/access.2.html) · [Linux v6.12 文件复制 ABI](https://github.com/torvalds/linux/blob/v6.12/fs/read_write.c#L1574-L1635)
 
+2026-12-08，第四轮 procfs、OFD 锁、设备节点和跨挂载硬链接由团队在现有 VFS 上实现，采用 GPL-3.0-only。RV CPU 参数读取复用既有 FDT 解析器，LA 常量计时参数复用本队 `constant_clock`。设备号的磁盘编码对照 Linux v6.12。原盘 ELF 和脚本只作为运行输入。 [Linux proc_pid_status](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html) · [Linux proc_pid_mounts](https://man7.org/linux/man-pages/man5/proc_pid_mounts.5.html) · [Linux OFD 锁](https://man7.org/linux/man-pages/man2/fcntl_locking.2.html) · [Linux mknod](https://man7.org/linux/man-pages/man2/mknod.2.html) · [Linux v6.12 EXT4](https://github.com/torvalds/linux/blob/v6.12/fs/ext4/inode.c)
+
 C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队列。挂载、只读重挂载和 FIFO ABI 对照 Linux 文档与 v6.12 源码。LTP 20240524 用例通过原始只读测试盘回放，未导入用例源码或测试盘内容。 [Linux tmpfs](https://docs.kernel.org/filesystems/tmpfs.html) · [Linux v6.12 FIFO](https://github.com/torvalds/linux/blob/v6.12/fs/pipe.c) · [LTP 20240524](https://github.com/linux-test-project/ltp/tree/20240524)
