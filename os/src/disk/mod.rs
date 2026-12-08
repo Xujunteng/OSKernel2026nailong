@@ -101,7 +101,7 @@ impl ext4::ReadAt for BlockDevice {
     }
 
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<(), ext4::Error> {
-        use sector_cache::{BLOCK_BYTES, SECTOR_BYTES};
+        use sector_cache::{BLOCK_BYTES, MAX_TRANSFER_BYTES, SECTOR_BYTES};
         if offset
             .checked_add(output.len() as u64)
             .is_none_or(|end| end > self.size_bytes())
@@ -111,12 +111,15 @@ impl ext4::ReadAt for BlockDevice {
         let mut done = 0;
         while done < output.len() {
             let position = offset + done as u64;
-            if position.is_multiple_of(SECTOR_BYTES as u64)
-                && let Some((block, _)) = output[done..].split_first_chunk_mut::<BLOCK_BYTES>()
-            {
-                self.read_block(position / SECTOR_BYTES as u64, block)
-                    .map_err(|_| ext4::Error::Io)?;
-                done += BLOCK_BYTES;
+            let remaining = output.len() - done;
+            if position.is_multiple_of(SECTOR_BYTES as u64) && remaining >= BLOCK_BYTES {
+                let chunk = (remaining / BLOCK_BYTES * BLOCK_BYTES).min(MAX_TRANSFER_BYTES);
+                self.read_blocks(
+                    position / SECTOR_BYTES as u64,
+                    &mut output[done..done + chunk],
+                )
+                .map_err(|_| ext4::Error::Io)?;
+                done += chunk;
                 continue;
             }
             let sector = self

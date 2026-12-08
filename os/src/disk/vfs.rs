@@ -300,6 +300,7 @@ pub(crate) struct FileState {
     leases: lease::Leases,
     proc: procfs::Processes,
     directory_index: RefCell<DirIndex>,
+    io_scratch: RefCell<[u8; IO_BYTES]>,
 }
 
 impl FileState {
@@ -322,6 +323,7 @@ impl FileState {
             leases: lease::Leases::new(),
             proc: procfs::Processes::EMPTY,
             directory_index: RefCell::new(DirIndex::new()),
+            io_scratch: RefCell::new([0; IO_BYTES]),
         }
     }
 
@@ -2241,10 +2243,15 @@ impl FileState {
         if let Object::Node(inode) = file.object
             && file.device.is_none()
         {
-            let meta = self.metadata(fs, inode)?;
-            if meta.is_directory() {
-                return Err(EISDIR.into());
-            }
+            let size = if inode >= FIRST_INODE {
+                self.ram.borrow().regular_size(inode)?
+            } else {
+                let meta = self.metadata(fs, inode)?;
+                if meta.is_directory() {
+                    return Err(EISDIR.into());
+                }
+                meta.size
+            };
             if len == 0 {
                 return Ok(0);
             }
@@ -2259,7 +2266,7 @@ impl FileState {
                 return Err(EROFS.into());
             }
             let position = if write && file.flags & O_APPEND != 0 {
-                meta.size
+                size
             } else {
                 position
             };
@@ -2270,7 +2277,16 @@ impl FileState {
             }
             return Ok(count);
         }
-        let mut buffer = [0; IO_BYTES];
+        if let Object::Node(_) = file.object
+            && file.device == Some(rtc::URANDOM)
+        {
+            if offset.is_some() {
+                return Err(ESPIPE.into());
+            }
+            return self
+                .read_entropy::<U>(ptr, len.min(IO_BYTES))
+                .map_err(Into::into);
+        }
         // A named FIFO can be opened for both reading and writing.
         let object = match file.object {
             Object::Fifo(end) if write => Object::PipeWrite(end.queue),
@@ -2283,6 +2299,7 @@ impl FileState {
             Object::Socket(_) => return Err(ESPIPE.into()), // Sockets do not support positioned I/O.
             Object::Stdin if offset.is_none() => 0, // Suite stdin is attached to /dev/null.
             Object::Console if offset.is_none() => {
+                let mut buffer = self.io_scratch.borrow_mut();
                 let len = len.min(buffer.len());
                 let bytes = &mut buffer[..len];
                 U::load(ptr, bytes)?;
@@ -2295,6 +2312,7 @@ impl FileState {
                 if target == 0 {
                     return Ok(0);
                 }
+                let mut buffer = self.io_scratch.borrow_mut();
                 let mut total = 0;
                 while total < target {
                     let step = (target - total).min(buffer.len());
@@ -2333,31 +2351,34 @@ impl FileState {
                 }
                 let large = target > PIPE_BUF;
                 let mut total = 0;
-                while total < target {
-                    let step = (target - total).min(buffer.len());
-                    let src = ptr.checked_add(total).ok_or(EFAULT)?;
-                    if let Err(error) = U::load(src, &mut buffer[..step]) {
-                        if total != 0 {
-                            break;
-                        }
-                        return Err(error.into());
-                    }
-                    let nb = nonblock || total != 0;
-                    match self.pipes.push(
-                        &mut self.ram.borrow_mut(),
-                        index,
-                        &buffer[..step],
-                        nb,
-                        large,
-                    ) {
-                        Ok(n) => {
-                            total += n;
-                            if n < step {
+                {
+                    let mut buffer = self.io_scratch.borrow_mut();
+                    while total < target {
+                        let step = (target - total).min(buffer.len());
+                        let src = ptr.checked_add(total).ok_or(EFAULT)?;
+                        if let Err(error) = U::load(src, &mut buffer[..step]) {
+                            if total != 0 {
                                 break;
                             }
+                            return Err(error.into());
                         }
-                        Err(_) if total != 0 => break,
-                        Err(error) => return Err(error),
+                        let nb = nonblock || total != 0;
+                        match self.pipes.push(
+                            &mut self.ram.borrow_mut(),
+                            index,
+                            &buffer[..step],
+                            nb,
+                            large,
+                        ) {
+                            Ok(n) => {
+                                total += n;
+                                if n < step {
+                                    break;
+                                }
+                            }
+                            Err(_) if total != 0 => break,
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
                 if total > 0 {
@@ -2367,14 +2388,6 @@ impl FileState {
             }
             Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ESPIPE.into()),
             Object::UnixStream(_) => return Err(ESPIPE.into()),
-            Object::Node(_) if file.device == Some(rtc::URANDOM) => {
-                if offset.is_some() {
-                    return Err(ESPIPE.into());
-                }
-                return self
-                    .read_entropy::<U>(ptr, len.min(buffer.len()))
-                    .map_err(Into::into);
-            }
             Object::Node(_) if file.device == Some(rtc::RTC0) => {
                 // Raw RTC reads wait for interrupts. Only calendar ioctls are supported.
                 return Err((if offset.is_some() { ESPIPE } else { -95 }).into());
@@ -2402,21 +2415,30 @@ impl FileState {
         let len = len.min(MAX_RW_COUNT);
         if !write && inode <= fs.inode_limit() {
             let file = self.directory_index.get_mut().mapped_file(fs, inode)?;
-            return Self::read_ext4::<U, R>(fs.storage(), &file, position, ptr, len);
+            let mut buffer = self.io_scratch.borrow_mut();
+            return Self::read_ext4::<U, R>(fs.storage(), &file, position, ptr, len, &mut buffer);
         }
-        // The direct RAM read path costs more on LoongArch user mappings.
+        // The direct RAM transfer paths cost more on LoongArch user mappings.
         #[cfg(any(target_arch = "riscv64", test))]
-        if !write
-            && inode >= FIRST_INODE
-            && let Some(count) = self
+        if inode >= FIRST_INODE {
+            if write {
+                if let Some(count) = self
+                    .ram
+                    .borrow_mut()
+                    .write_user::<U>(inode, position, ptr, len)?
+                {
+                    return Ok(count);
+                }
+            } else if let Some(count) = self
                 .ram
                 .borrow()
                 .read_user::<U>(inode, position, ptr, len)?
-        {
-            return Ok(count);
+            {
+                return Ok(count);
+            }
         }
 
-        let mut buffer = [0; IO_BYTES];
+        let mut buffer = self.io_scratch.borrow_mut();
         let mut done = 0;
         let mut transfer = |done: usize, count: usize| -> Result<(usize, usize)> {
             let address = ptr.checked_add(done).ok_or(EFAULT)?;
@@ -2433,7 +2455,7 @@ impl FileState {
             let moved = if write {
                 U::load(address, bytes)?;
                 if fat::contains(inode) {
-                    self.mount.get_mut().write(
+                    self.mount.borrow_mut().write(
                         fs.storage(),
                         inode,
                         offset,
@@ -2473,8 +2495,8 @@ impl FileState {
         offset: u64,
         ptr: usize,
         len: usize,
+        buffer: &mut [u8; IO_BYTES],
     ) -> Result<usize> {
-        let mut buffer = [0; IO_BYTES];
         let length = len.min(file.size().saturating_sub(offset) as usize);
         let mut done = 0;
         while done < length {

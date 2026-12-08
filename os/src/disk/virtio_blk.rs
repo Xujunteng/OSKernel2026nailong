@@ -3,7 +3,10 @@
 //! Synchronous VirtIO MMIO v1 block transport for QEMU virt.
 //! ABI: OASIS VirtIO 1.2, sections 2.7, 4.2.4 and 5.2. No imported driver.
 //! Single hart, bare addressing and coherent QEMU RAM; no allocator or IRQs.
-use super::sector_cache::{BLOCK_BYTES, FLUSH, FLUSH_FEATURE, READ, SectorCache, WRITE};
+use super::sector_cache::{
+    BLOCK_BYTES, FLUSH, FLUSH_FEATURE, MAX_TRANSFER_BYTES, READ, READAHEAD_BLOCKS,
+    SECTORS_PER_BLOCK, SectorCache, WRITE,
+};
 use core::arch::asm;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -47,7 +50,7 @@ struct Request {
 struct Dma {
     queue: [u8; 8192],
     request: Request,
-    data: [u8; BLOCK_BYTES],
+    data: [u8; MAX_TRANSFER_BYTES],
     status: u8,
 }
 
@@ -58,9 +61,11 @@ static mut DMA: Dma = Dma {
         reserved: 0,
         sector: 0,
     },
-    data: [0; BLOCK_BYTES],
+    data: [0; MAX_TRANSFER_BYTES],
     status: 0xff,
 };
+
+static mut CACHE: SectorCache = SectorCache::new();
 
 pub struct BlockDevice {
     base: usize,
@@ -69,7 +74,7 @@ pub struct BlockDevice {
     completed: u16,
     failed: bool,
     writable: bool,
-    cache: SectorCache,
+    cache: &'static mut SectorCache,
 }
 
 // SAFETY: the single BlockDevice handle exclusively owns the static DMA area
@@ -115,6 +120,9 @@ impl BlockDevice {
                 }
             })
             .ok_or(Error::NotFound)?;
+        // SAFETY: TAKEN grants exclusive access to static CACHE for the lifetime
+        // of the single BlockDevice handle, keeping the 128 KiB cache off the boot stack.
+        let cache = unsafe { &mut *addr_of_mut!(CACHE) };
         let mut disk = Self {
             base,
             dma: addr_of_mut!(DMA),
@@ -122,7 +130,7 @@ impl BlockDevice {
             completed: 0,
             failed: false,
             writable: false,
-            cache: SectorCache::new(),
+            cache,
         };
         if disk.reg(4) != 1 {
             return Err(Error::UnsupportedVersion);
@@ -193,26 +201,33 @@ impl BlockDevice {
         Ok(())
     }
 
-    pub(super) fn read_block(
-        &mut self,
-        sector: u64,
-        out: &mut [u8; BLOCK_BYTES],
-    ) -> Result<(), Error> {
+    pub(super) fn read_blocks(&mut self, sector: u64, out: &mut [u8]) -> Result<(), Error> {
+        debug_assert!(
+            !out.is_empty()
+                && out.len().is_multiple_of(BLOCK_BYTES)
+                && out.len() <= MAX_TRANSFER_BYTES
+        );
         if self.failed {
             return Err(Error::Io);
         }
-        if !self.cache.copy_block(sector, out) {
-            self.request(READ, sector, BLOCK_BYTES, None)?;
-            // SAFETY: completion and its memory barrier returned the full
-            // block to the driver. Copy directly into the caller's buffer.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    core::ptr::addr_of!((*self.dma).data).cast::<u8>(),
-                    out.as_mut_ptr(),
-                    BLOCK_BYTES,
-                )
-            };
-            self.cache.insert_block(sector, out);
+        if self.cache.copy_sectors(sector, out) {
+            return Ok(());
+        }
+        let max_sectors = self.capacity.saturating_sub(sector);
+        let avail_blocks = (max_sectors / SECTORS_PER_BLOCK as u64) as usize;
+        let requested_blocks = out.len() / BLOCK_BYTES;
+        let fetch_blocks = requested_blocks
+            .clamp(READAHEAD_BLOCKS, MAX_TRANSFER_BYTES / BLOCK_BYTES)
+            .min(avail_blocks.max(requested_blocks));
+        let fetch_bytes = fetch_blocks * BLOCK_BYTES;
+        self.request(READ, sector, fetch_bytes, None)?;
+        // SAFETY: completion and its memory barrier returned ownership of the
+        // static DMA buffer. Copy out the requested prefix and cache the window.
+        unsafe {
+            let dma_ptr = core::ptr::addr_of!((*self.dma).data).cast::<u8>();
+            core::ptr::copy_nonoverlapping(dma_ptr, out.as_mut_ptr(), out.len());
+            let fetched = core::slice::from_raw_parts(dma_ptr, fetch_bytes);
+            self.cache.insert_sectors(sector, fetched);
         }
         Ok(())
     }

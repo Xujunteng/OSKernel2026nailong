@@ -937,6 +937,14 @@ impl Ram {
         Ok(())
     }
 
+    pub(super) fn regular_size(&self, inode: u32) -> Result<u64> {
+        let node = self.get(inode)?;
+        if node.mode & 0xf000 == 0x4000 {
+            return Err(super::EISDIR);
+        }
+        Ok(node.size as u64)
+    }
+
     pub(super) fn read(&self, inode: u32, offset: u64, output: &mut [u8]) -> Result<usize> {
         let node = self.get(inode)?;
         let offset = usize::try_from(offset).map_err(|_| EINVAL)?;
@@ -1003,6 +1011,91 @@ impl Ram {
                 }
                 break;
             }
+        }
+        Ok(Some(done))
+    }
+
+    /// Copy directly from userspace into an unmapped RAM file. Mapped files
+    /// fall back to the staging buffer so overlapping mappings stay coherent.
+    #[cfg(any(target_arch = "riscv64", test))]
+    pub(super) fn write_user<U: super::User>(
+        &mut self,
+        inode: u32,
+        offset: u64,
+        address: usize,
+        len: usize,
+    ) -> Result<Option<usize>> {
+        let index = Self::index(inode)?;
+        let node = &mut self.nodes[index];
+        if !node.live {
+            return Err(ENOENT);
+        }
+        if node.mappings != 0 {
+            return Ok(None);
+        }
+        if len == 0 {
+            return Ok(Some(0));
+        }
+        let offset = usize::try_from(offset).map_err(|_| EFBIG)?;
+        if offset >= MAX_FILE_SIZE {
+            return Err(EFBIG);
+        }
+        let len = len.min(MAX_FILE_SIZE - offset);
+        let mut done = 0;
+        let mut gapped = false;
+        while done < len {
+            let position = offset + done;
+            let logical = position / BLOCK;
+            let within = position % BLOCK;
+            let page_target = (BLOCK - within).min(len - done);
+            let existed = node.page_index(logical).is_ok();
+            let clear = !existed && page_target != BLOCK;
+            let page_idx = match node.ensure_page(&mut self.pool, logical, clear) {
+                Ok(idx) => idx,
+                Err(error) => {
+                    if done == 0 {
+                        return Err(error);
+                    }
+                    break;
+                }
+            };
+            if !gapped {
+                node.zero_growth_gap(&self.pool, offset);
+                gapped = true;
+            }
+            let slot = node.pages[page_idx].slot;
+            let page_start = done;
+            let page_end = done + page_target;
+            let status = self.pool.edit(slot, |page| -> Result<()> {
+                while done < page_end {
+                    let src = address.checked_add(done).ok_or(super::EFAULT)?;
+                    let count = (page_end - done).min(BLOCK - src % BLOCK);
+                    let off = within + (done - page_start);
+                    if let Err(error) = U::load(src, &mut page[off..off + count]) {
+                        if !clear && done > page_start {
+                            page[off..].fill(0);
+                        }
+                        return Err(error);
+                    }
+                    done += count;
+                }
+                Ok(())
+            });
+            if done > page_start {
+                node.pages[page_idx].initialized = true;
+            } else if !existed {
+                let removed = node.pages.remove(page_idx);
+                self.pool.free(removed.slot);
+            }
+            if let Err(error) = status {
+                if done == 0 {
+                    return Err(error);
+                }
+                break;
+            }
+        }
+        if done != 0 {
+            node.size = node.size.max(offset + done);
         }
         Ok(Some(done))
     }

@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! A bounded sector cache for VirtIO block devices.
+//! A bounded sector cache and transfer sizing shared by RV and LA VirtIO block drivers.
 
 pub(super) const SECTOR_BYTES: usize = 512;
 pub(super) const BLOCK_BYTES: usize = 4096;
+pub(super) const SECTORS_PER_BLOCK: usize = BLOCK_BYTES / SECTOR_BYTES;
+/// Maximum contiguous VirtIO data transfer (64 KiB = 16 blocks = 128 sectors).
+pub(super) const MAX_TRANSFER_BLOCKS: usize = 16;
+pub(super) const MAX_TRANSFER_BYTES: usize = MAX_TRANSFER_BLOCKS * BLOCK_BYTES;
+/// Read-ahead window on a block-cache miss (64 KiB = 16 blocks).
+pub(super) const READAHEAD_BLOCKS: usize = 16;
 pub(super) const FLUSH_FEATURE: u32 = 1 << 9;
 pub(super) const READ: u32 = 0;
 pub(super) const WRITE: u32 = 1;
 pub(super) const FLUSH: u32 = 4;
-const SLOTS: usize = 16;
+// 256 sectors = 128 KiB = 32 filesystem blocks (two full read-ahead windows).
+const SLOTS: usize = 256;
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -58,6 +65,24 @@ mod tests {
             [42; SECTOR_BYTES]
         );
     }
+
+    #[test]
+    fn multi_block_cache_roundtrip_and_partial_invalidation() {
+        let mut cache = SectorCache::new();
+        let mut data = [0u8; 4 * BLOCK_BYTES];
+        for (i, chunk) in data.chunks_mut(SECTOR_BYTES).enumerate() {
+            chunk.fill((i as u8).wrapping_add(7));
+        }
+        cache.insert_sectors(64, &data);
+        let mut out = [0u8; 4 * BLOCK_BYTES];
+        assert!(cache.copy_sectors(64, &mut out));
+        assert_eq!(out, data);
+        cache.invalidate(64 + 17);
+        assert!(!cache.copy_sectors(64, &mut out));
+        let mut block0 = [0u8; BLOCK_BYTES];
+        assert!(cache.copy_block(64, &mut block0));
+        assert_eq!(block0, data[..BLOCK_BYTES]);
+    }
 }
 
 pub(super) struct SectorCache([Slot; SLOTS]);
@@ -91,8 +116,20 @@ impl SectorCache {
         };
     }
 
+    #[allow(dead_code)] // Used by host unit tests and single-block callers.
     pub(super) fn copy_block(&self, first: u64, out: &mut [u8; BLOCK_BYTES]) -> bool {
-        for (index, sector) in out.as_chunks_mut::<SECTOR_BYTES>().0.iter_mut().enumerate() {
+        self.copy_sectors(first, out)
+    }
+
+    #[allow(dead_code)] // Used by host unit tests and single-block callers.
+    pub(super) fn insert_block(&mut self, first: u64, data: &[u8; BLOCK_BYTES]) {
+        self.insert_sectors(first, data);
+    }
+
+    pub(super) fn copy_sectors(&self, first: u64, out: &mut [u8]) -> bool {
+        debug_assert!(out.len().is_multiple_of(SECTOR_BYTES));
+        let (sectors, _) = out.as_chunks_mut::<SECTOR_BYTES>();
+        for (index, sector) in sectors.iter_mut().enumerate() {
             let Some(bytes) = self.get(first + index as u64) else {
                 return false;
             };
@@ -101,8 +138,10 @@ impl SectorCache {
         true
     }
 
-    pub(super) fn insert_block(&mut self, first: u64, data: &[u8; BLOCK_BYTES]) {
-        for (index, &sector) in data.as_chunks::<SECTOR_BYTES>().0.iter().enumerate() {
+    pub(super) fn insert_sectors(&mut self, first: u64, data: &[u8]) {
+        debug_assert!(data.len().is_multiple_of(SECTOR_BYTES));
+        let (sectors, _) = data.as_chunks::<SECTOR_BYTES>();
+        for (index, &sector) in sectors.iter().enumerate() {
             self.insert(first + index as u64, sector);
         }
     }

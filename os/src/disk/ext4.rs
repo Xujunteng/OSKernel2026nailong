@@ -624,6 +624,12 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
     }
 
     fn physical_block(&mut self, inode: &Inode, logical: u32) -> Result<Option<u64>, Error> {
+        self.physical_run(inode, logical).map(|(block, _)| block)
+    }
+
+    /// Resolve `logical` and the number of contiguous blocks sharing the same
+    /// physical run (or hole/unwritten run) in the validated extent leaf.
+    fn physical_run(&mut self, inode: &Inode, logical: u32) -> Result<(Option<u64>, u32), Error> {
         if inode.flags & 0x80000 == 0 {
             return Err(Error::UnsupportedLayout);
         }
@@ -658,6 +664,10 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
             }
             let mut previous_end = 0u64;
             let mut found = None;
+            let mut run_blocks = 1u32;
+            let mut matched_leaf = false;
+            let mut next_extent_start = None;
+            let target = u64::from(logical);
             for i in 0..count {
                 let pos = 12 + i * 12;
                 let first = u64::from(u32le(node, pos));
@@ -671,7 +681,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                         return Err(Error::CorruptMetadata);
                     }
                     previous_end = first + 1;
-                    if first <= u64::from(logical) {
+                    if first <= target {
                         found = Some(block);
                     }
                 } else {
@@ -692,13 +702,25 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                         return Err(Error::CorruptMetadata);
                     }
                     previous_end = first + length;
-                    if !unwritten && (first..previous_end).contains(&u64::from(logical)) {
-                        found = Some(block + u64::from(logical) - first);
+                    if (first..previous_end).contains(&target) {
+                        matched_leaf = true;
+                        run_blocks = (previous_end - target).min(u64::from(u32::MAX)) as u32;
+                        if !unwritten {
+                            found = Some(block + target - first);
+                        }
+                    } else if first > target && next_extent_start.is_none() {
+                        next_extent_start = Some(first);
                     }
                 }
             }
-            if depth == 0 || found.is_none() {
-                return Ok(found);
+            if depth == 0 {
+                if !matched_leaf && let Some(next_first) = next_extent_start {
+                    run_blocks = (next_first - target).min(u64::from(u32::MAX)) as u32;
+                }
+                return Ok((found, run_blocks.max(1)));
+            }
+            if found.is_none() {
+                return Ok((None, 1));
             }
             child = found;
             depth -= 1;
@@ -993,9 +1015,13 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
             let block =
                 u32::try_from(position / BLOCK as u64).map_err(|_| Error::UnsupportedLayout)?;
             let within = (position % BLOCK as u64) as usize;
-            let span = (BLOCK - within).min(count - done);
+            let (physical, run_blocks) = self.physical_run(inode, block)?;
+            let run_bytes = usize::try_from(u64::from(run_blocks) * BLOCK as u64)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(within);
+            let span = run_bytes.min(count - done);
             let part = &mut output[done..done + span];
-            if let Some(physical) = self.physical_block(inode, block)? {
+            if let Some(physical) = physical {
                 self.read(physical * BLOCK as u64 + within as u64, part)?;
             } else {
                 part.fill(0);

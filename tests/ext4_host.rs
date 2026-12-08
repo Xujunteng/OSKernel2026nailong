@@ -746,8 +746,15 @@ fn exec_reuses_only_complete_reads_of_the_same_disk_inode() {
             if offset >= 4 * 4096 {
                 self.payload_reads += 1;
             }
-            if Some(offset) == self.fail_sector {
-                return Err(Error::Io);
+            if let Some(fail) = self.fail_sector {
+                let end = offset + out.len() as u64;
+                if offset <= fail && fail < end {
+                    let prefix = (fail - offset) as usize;
+                    if prefix != 0 {
+                        self.image.read_at(offset, &mut out[..prefix])?;
+                    }
+                    return Err(Error::Io);
+                }
             }
             self.image.read_at(offset, out)
         }
@@ -780,7 +787,7 @@ fn exec_reuses_only_complete_reads_of_the_same_disk_inode() {
         Ok(5000)
     );
     let reads = fs.storage().payload_reads;
-    assert!(reads >= 2);
+    assert_eq!(reads, 1);
     assert_eq!(
         files.read_exec_cached(&mut fs, "./file", &mut buf, &mut cached),
         Ok(5000)
@@ -3128,5 +3135,105 @@ fn readahead_and_ram_statfs_validate_descriptors_and_report_pool_capacity() {
         assert_eq!(magic, 0xef53);
         assert!(avail > 0 && avail <= 10240);
         assert_eq!(flags & 1, 0);
+    });
+}
+
+#[test]
+fn direct_ram_write_user_handles_multipage_partial_faults_and_holes() {
+    use std::cell::RefCell;
+    use vfs::User;
+
+    thread_local! {
+        static BIG: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 12 * 4096]);
+        static FAULT_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+    struct BigUser;
+    impl User for BigUser {
+        fn check(address: usize, len: usize, _write: bool) -> bool {
+            address.checked_add(len).is_some_and(|end| end <= 12 * 4096)
+        }
+        fn load(address: usize, output: &mut [u8]) -> Result<(), isize> {
+            let end = address.checked_add(output.len()).ok_or(-14isize)?;
+            if let Some(limit) = FAULT_AT.get()
+                && end > limit
+            {
+                return Err(-14);
+            }
+            BIG.with_borrow(|mem| {
+                let slice = mem.get(address..end).ok_or(-14isize)?;
+                output.copy_from_slice(slice);
+                Ok(())
+            })
+        }
+        fn store(address: usize, input: &[u8]) -> Result<(), isize> {
+            let end = address.checked_add(input.len()).ok_or(-14isize)?;
+            BIG.with_borrow_mut(|mem| {
+                let slice = mem.get_mut(address..end).ok_or(-14isize)?;
+                slice.copy_from_slice(input);
+                Ok(())
+            })
+        }
+        fn path(address: usize, out: &mut [u8]) -> Result<&str, isize> {
+            let len = BIG.with_borrow(|mem| {
+                let rest = mem.get(address..).ok_or(-14isize)?;
+                let len = rest.iter().position(|byte| *byte == 0).ok_or(-36isize)?;
+                out.get_mut(..len)
+                    .ok_or(-36isize)?
+                    .copy_from_slice(&rest[..len]);
+                Ok::<_, isize>(len)
+            })?;
+            core::str::from_utf8(&out[..len]).map_err(|_| -22)
+        }
+        fn console_write(_bytes: &[u8]) {}
+    }
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<BigUser, _>(&mut fs, id, args);
+
+    // Dirty a page in the pool first, then unlink it so recycled pages contain non-zero bytes.
+    BigUser::store(0, b"dirty\0").unwrap();
+    let dirty = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    BIG.with_borrow_mut(|m| m[4096..8192].fill(0xaa));
+    assert_eq!(call(64, [dirty, 4096, 4096, 0, 0, 0]), 4096);
+    assert_eq!(call(57, [dirty, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(35, [cwd, 0, 0, 0, 0, 0]), 0);
+
+    // Create sparse 8 KiB file with logical page 0 as a hole.
+    BigUser::store(0, b"direct\0").unwrap();
+    let fd = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call(46, [fd, 8192, 0, 0, 0, 0]), 0);
+
+    // First-byte EFAULT must return -14 without modifying size or data.
+    FAULT_AT.set(Some(0));
+    assert_eq!(call(68, [fd, 4096, 4096, 0, 0, 0]), -14);
+    FAULT_AT.set(None);
+
+    // Overwrite the 4 KiB hole from an unaligned user address whose second page faults:
+    // bytes [0..2048] come from user buffer (0x55), bytes [2048..4096] must stay zero (NOT 0xaa).
+    BIG.with_borrow_mut(|m| m[2048..6144].fill(0x55));
+    FAULT_AT.set(Some(4096));
+    assert_eq!(call(68, [fd, 2048, 4096, 0, 0, 0]), 2048);
+    FAULT_AT.set(None);
+
+    assert_eq!(call(67, [fd, 16384, 4096, 0, 0, 0]), 4096);
+    BIG.with_borrow(|m| {
+        assert!(m[16384..16384 + 2048].iter().all(|&b| b == 0x55));
+        assert!(m[16384 + 2048..16384 + 4096].iter().all(|&b| b == 0));
+    });
+
+    // Multi-page unaligned write + readback.
+    BIG.with_borrow_mut(|m| {
+        for (i, b) in m[100..100 + 9000].iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) & 0xff) as u8;
+        }
+    });
+    assert_eq!(call(68, [fd, 100, 9000, 500, 0, 0]), 9000);
+    assert_eq!(call(67, [fd, 24576, 9000, 500, 0, 0]), 9000);
+    BIG.with_borrow(|m| {
+        assert_eq!(&m[24576..24576 + 9000], &m[100..100 + 9000]);
     });
 }
