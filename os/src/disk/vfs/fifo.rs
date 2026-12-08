@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Named pipe inodes and suspended open handshakes.
+use super::{
+    EEXIST, EINVAL, ENOENT, Ext4, FileState, IoError, IoResult, MAX_PATH, O_NONBLOCK, Object,
+    ReadAt, Result, User, pipe::FifoEnd,
+};
+
+pub(super) const S_IFIFO: u16 = 0o010000;
+
+pub(super) struct PendingOpen {
+    tid: usize,
+    pid: usize,
+    end: FifoEnd,
+    flags: usize,
+}
+
+impl FileState {
+    pub(super) fn mknod<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        ptr: usize,
+        mode: u16,
+    ) -> Result<usize> {
+        let kind = match mode & 0o170000 {
+            S_IFIFO => S_IFIFO,
+            0 | 0o100000 => 0o100000,
+            0o020000 | 0o060000 | 0o140000 => return Err(-95), // EOPNOTSUPP
+            _ => return Err(EINVAL),
+        };
+        let mut buffer = [0; MAX_PATH];
+        let path = U::path(ptr, &mut buffer)?;
+        let (parent, name) = self.parent_and_name(fs, fd, path, false, false)?;
+        match self.lookup(fs, parent, name) {
+            Ok(_) => return Err(EEXIST),
+            Err(ENOENT) => (),
+            Err(error) => return Err(error),
+        }
+        self.ram.borrow_mut().add(
+            parent,
+            name,
+            kind | (mode & 0o7777 & !self.processes[self.active].umask),
+            U::realtime(),
+        )?;
+        Ok(0)
+    }
+
+    pub(super) fn open_fifo(
+        &mut self,
+        inode: u32,
+        fd: usize,
+        flags: usize,
+        tid: usize,
+    ) -> IoResult {
+        let access = flags & 3;
+        let nonblock = flags & O_NONBLOCK != 0;
+        if access != 2 && !nonblock {
+            self.fifo_opens.try_reserve(1).map_err(|_| -12isize)?;
+        }
+        let (end, ready) = self.pipes.open_fifo(inode, access, nonblock)?;
+        if ready {
+            self.install(fd, Object::Fifo(end), flags);
+            return Ok(fd);
+        }
+        self.fifo_opens.push(PendingOpen {
+            tid,
+            pid: self.processes[self.active].pid,
+            end,
+            flags,
+        });
+        Err(IoError::WouldBlock)
+    }
+
+    pub(super) fn retry_fifo_open<U: User>(&mut self, tid: usize) -> Option<IoResult> {
+        let index = self.fifo_opens.iter().position(|open| open.tid == tid)?;
+        if !self.pipes.fifo_connected(self.fifo_opens[index].end) {
+            return Some(Err(IoError::WouldBlock));
+        }
+        let open = self.fifo_opens.swap_remove(index);
+        Some(match self.next_open_fd::<U>() {
+            Ok(fd) => {
+                self.install(fd, Object::Fifo(open.end), open.flags);
+                Ok(fd)
+            }
+            Err(error) => {
+                self.close_fifo(open.end);
+                Err(error.into())
+            }
+        })
+    }
+
+    pub(crate) fn cancel_fifo_open(&mut self, tid: usize) {
+        if let Some(index) = self.fifo_opens.iter().position(|open| open.tid == tid) {
+            let open = self.fifo_opens.swap_remove(index);
+            self.close_fifo(open.end);
+        }
+    }
+
+    pub(super) fn cancel_fifo_process(&mut self, pid: usize) {
+        while let Some(index) = self.fifo_opens.iter().position(|open| open.pid == pid) {
+            let open = self.fifo_opens.swap_remove(index);
+            self.close_fifo(open.end);
+        }
+    }
+
+    pub(super) fn close_fifo(&mut self, end: FifoEnd) {
+        self.pipes.close_fifo(end);
+        self.collect(end.inode);
+    }
+}

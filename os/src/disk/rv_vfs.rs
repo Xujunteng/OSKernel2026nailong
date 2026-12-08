@@ -237,7 +237,7 @@ fn poll_until(
 
 fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     let lock_wait = id == 25 && args[1] as u32 == F_SETLKW;
-    let tid = if lock_wait {
+    let tid = if lock_wait || id == 56 {
         crate::task::current_task().unwrap().getpid()
     } else {
         0
@@ -269,6 +269,8 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         if signals::current_has_deliverable() {
             if lock_wait {
                 FILES.exclusive_access().cancel_record_lock_wait(tid);
+            } else if id == 56 {
+                cancel_fifo_open(tid);
             }
             // trap return decides between restarting this transfer and EINTR
             // according to the action of the signal actually delivered.
@@ -355,6 +357,15 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
 
 pub(crate) fn fork_files(parent: usize, child: usize) -> Result<(), isize> {
     FILES.exclusive_access().fork_process(parent, child)
+}
+
+pub(crate) fn cancel_fifo_open(tid: usize) {
+    let mut files = FILES.exclusive_access();
+    let before = files.pipe_generation();
+    files.cancel_fifo_open(tid);
+    let after = files.pipe_generation();
+    drop(files);
+    notify_pipe_change(before, after);
 }
 
 pub(crate) fn exit_files(pid: usize) {

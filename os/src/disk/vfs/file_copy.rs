@@ -39,7 +39,7 @@ impl FileState {
             return Err(EBADF);
         }
         let on_fat = fat::contains(source);
-        if on_fat != fat::contains(target) {
+        if self.filesystem_id(source) != self.filesystem_id(target) {
             return Err(EXDEV);
         }
         if target < FIRST_INODE && !on_fat {
@@ -147,6 +147,7 @@ impl FileState {
         target: u32,
         write: u64,
     ) -> Result<u64> {
+        self.check_tmpfs_writable(target)?;
         let read = range.start;
         let len = range.end - read;
         let on_fat = fat::contains(target);

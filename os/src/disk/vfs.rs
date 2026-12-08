@@ -11,6 +11,8 @@ mod link;
 use dir_index::DirIndex;
 #[path = "vfs/fat.rs"]
 mod fat;
+#[path = "vfs/fifo.rs"]
+mod fifo;
 #[path = "vfs/file_copy.rs"]
 mod file_copy;
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -144,10 +146,21 @@ enum Object {
     Console,
     PipeRead(usize),
     PipeWrite(usize),
+    Fifo(pipe::FifoEnd),
     UnixStream(unix::Stream),
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     Socket(rv_socket::SocketFile),
     Node(u32),
+}
+
+impl Object {
+    fn inode(self) -> Option<u32> {
+        match self {
+            Self::Node(inode) => Some(inode),
+            Self::Fifo(end) => Some(end.inode),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -264,7 +277,9 @@ pub(crate) struct FileState {
     rtc: Option<rtc::Rtc>,
     runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
     mount: RefCell<fat::Mount>,
+    tmpfs: alloc::vec::Vec<mount::Tmpfs>,
     pipes: Pipes,
+    fifo_opens: alloc::vec::Vec<fifo::PendingOpen>,
     record_locks: record_lock::RecordLocks,
     proc: procfs::Processes,
     directory_index: RefCell<DirIndex>,
@@ -283,7 +298,9 @@ impl FileState {
             rtc: None,
             runtimes: [None; runtime::SLOTS],
             mount: RefCell::new(fat::Mount::EMPTY),
+            tmpfs: alloc::vec::Vec::new(),
             pipes: Pipes::new(),
+            fifo_opens: alloc::vec::Vec::new(),
             record_locks: record_lock::RecordLocks::new(),
             proc: procfs::Processes::EMPTY,
             directory_index: RefCell::new(DirIndex::new()),
@@ -453,8 +470,15 @@ impl FileState {
                     .expect("fresh RAM workspace has a free directory slot");
             }
         }
+        if workspace.is_some() && workspace == self.workspace {
+            for mount in self.tmpfs.iter() {
+                self.ram.borrow_mut().remove_mount(mount.root);
+            }
+        }
         self.workspace = workspace;
         self.mount.get_mut().clear();
+        self.tmpfs.clear();
+        self.fifo_opens.clear();
         self.pipes.reset();
         self.record_locks = record_lock::RecordLocks::new();
         self.proc.reset();
@@ -524,8 +548,9 @@ impl FileState {
     }
 
     fn close_active_process(&mut self) {
-        self.record_locks
-            .discard_waiters(self.processes[self.active].pid);
+        let pid = self.processes[self.active].pid;
+        self.cancel_fifo_process(pid);
+        self.record_locks.discard_waiters(pid);
         for fd in 0..MAX_FDS {
             if self.processes[self.active].descriptors[fd].is_some() {
                 self.close(fd).expect("live descriptor");
@@ -585,8 +610,9 @@ impl FileState {
 
     /// Only called after the new image and stack have been validated.
     pub(crate) fn close_on_exec(&mut self) {
-        self.record_locks
-            .discard_waiters(self.processes[self.active].pid);
+        let pid = self.processes[self.active].pid;
+        self.cancel_fifo_process(pid);
+        self.record_locks.discard_waiters(pid);
         for fd in 0..MAX_FDS {
             if self.processes[self.active].descriptors[fd].is_some_and(|entry| entry.cloexec()) {
                 self.close(fd).expect("live close-on-exec descriptor");
@@ -600,7 +626,7 @@ impl FileState {
     }
 
     pub(crate) fn handles(id: usize) -> bool {
-        matches!(id, 17 | 23..=25 | 29 | 32 | 34..=40 | 43..=49 | 52..=57 | 59 | 61..=71 | 73 | 78..=80 | 82 | 83 | 88 | 166 | 199 | 276 | 285..=287 | 291 | 439 | 452)
+        matches!(id, 17 | 23..=25 | 29 | 32..=40 | 43..=49 | 52..=57 | 59 | 61..=71 | 73 | 78..=83 | 88 | 166 | 199 | 267 | 276 | 285..=287 | 291 | 439 | 452)
     }
 
     #[cfg(test)]
@@ -671,6 +697,10 @@ impl FileState {
                 self.record_lock::<U, R>(fs, a, b as u32, c, tid)
             }
             32 => self.flock(a, b as u32),
+            56 => match self.retry_fifo_open::<U>(tid) {
+                Some(result) => result,
+                None => self.open::<U, R>(fs, a, b, c, d as u16, tid),
+            },
             63 | 64 | 67 | 68 => self.io::<U, R>(
                 fs,
                 a,
@@ -723,6 +753,7 @@ impl FileState {
             24 => Err(EINVAL),
             25 => self.fcntl::<U>(a, b, c),
             29 => self.ioctl::<U>(a, b, c),
+            33 => self.mknod::<U, R>(fs, a, b, c as u16),
             34 => self.mkdir::<U, R>(fs, a, b, c as u16),
             35 => self.unlink::<U, R>(fs, a, b, c),
             36 => self.symlink_at::<U, R>(fs, a, b, c),
@@ -733,11 +764,11 @@ impl FileState {
             43 => self
                 .metadata_at::<U, R>(fs, AT_FDCWD as usize, a, 0)
                 .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
-            44 => match self.open_file(a)?.1.object {
-                Object::Node(inode) => self
+            44 => match self.open_file(a)?.1.object.inode() {
+                Some(inode) => self
                     .metadata(fs, inode)
                     .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
-                _ => Err(EBADF),
+                None => Err(EBADF),
             },
             45 => self.truncate_path::<U, R>(fs, a, b as i64),
             46 => self.truncate_file::<U, R>(fs, a, b as i64),
@@ -751,7 +782,6 @@ impl FileState {
             ),
             49 => self.chdir::<U, R>(fs, a),
             52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
-            56 => self.open::<U, R>(fs, a, b, c, d as u16),
             57 => self.close(a).map(|()| 0),
             59 => self.pipe::<U>(a, b),
             61 => self.getdents::<U, R>(fs, a, b, c),
@@ -762,8 +792,21 @@ impl FileState {
             79 => self.stat_at::<U, R>(fs, a, b, c, d),
             80 => self
                 .fd_metadata(fs, a)
-                .and_then(|meta| write_stat::<U>(b, meta)),
+                .and_then(|meta| write_stat::<U>(b, meta, self.stat_device(meta.inode))),
+            81 => {
+                // Linux sync has no error return. Only writable mounts can
+                // contain outstanding device writes.
+                let _ = self.mount.borrow().flush(fs.storage());
+                Ok(0)
+            }
             82 | 83 => self.sync_file(fs, a),
+            267 => {
+                let file = self.open_file(a)?.1;
+                if file.object.inode().is_some_and(fat::contains) {
+                    self.mount.borrow().flush(fs.storage())?;
+                }
+                Ok(0)
+            }
             88 => self.set_times::<U, R>(fs, a, b, c, d),
             166 => Ok(usize::from(core::mem::replace(
                 &mut self.processes[self.active].umask,
@@ -773,7 +816,7 @@ impl FileState {
             285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self
                 .metadata_at::<U, R>(fs, a, b, c)
-                .and_then(|meta| write_statx::<U>(e, meta)),
+                .and_then(|meta| write_statx::<U>(e, meta, self.stat_device(meta.inode))),
             291 => Err(EINVAL),
             _ => Err(ENOSYS),
         }
@@ -815,7 +858,13 @@ impl FileState {
         if !meta.is_file() || procfs::is_proc(inode) || fat::contains(inode) {
             return Err(ENODEV);
         }
-        Ok((meta, access == 2))
+        if shared_write {
+            self.check_tmpfs_writable(inode)?;
+        }
+        Ok((
+            meta,
+            access == 2 && !self.tmpfs_for(inode).is_some_and(|mount| mount.read_only),
+        ))
     }
 
     /// Take a reference to one file page without changing the open-file offset.
@@ -985,6 +1034,7 @@ impl FileState {
                 Object::Socket(socket) => socket.close(),
                 Object::PipeRead(index) => self.pipes.close(index, true),
                 Object::PipeWrite(index) => self.pipes.close(index, false),
+                Object::Fifo(end) => self.close_fifo(end),
                 Object::UnixStream(stream) => stream.close(&mut self.pipes),
                 Object::Stdin | Object::Console => {}
             }
@@ -1146,6 +1196,7 @@ impl FileState {
             }
             Object::PipeRead(index) => self.pipes.events(index, true),
             Object::PipeWrite(index) => self.pipes.events(index, false),
+            Object::Fifo(end) => self.pipes.fifo_events(end),
             Object::UnixStream(stream) => stream.events(&self.pipes),
             Object::Node(rtc::RTC0) => (0, 0),
             // Regular files, console output and suite stdin (EOF) never block.
@@ -1218,23 +1269,34 @@ impl FileState {
         parent: u32,
         name: &[u8],
     ) -> Result<Metadata> {
-        if fat::contains(parent) {
-            return match name {
-                b"." => self.metadata(fs, parent),
+        let node = if fat::contains(parent) {
+            match name {
+                b"." => self.metadata(fs, parent)?,
                 b".." => {
                     let parent = self.mounted_parent(fs, parent)?;
-                    self.metadata(fs, parent)
+                    self.metadata(fs, parent)?
                 }
-                _ => self.mount.borrow_mut().lookup(fs.storage(), parent, name),
-            };
-        }
-        let node = self.lookup_underlying(fs, parent, name)?;
-        let mount = self.mount.borrow();
-        if !matches!(name, b"." | b"..") && node.inode == mount.covered {
-            mount.metadata(fat::FIRST)
+                _ => self.mount.borrow_mut().lookup(fs.storage(), parent, name)?,
+            }
+        } else if name == b".."
+            && let Some(mount) = self.tmpfs_root(parent)
+        {
+            let parent = self.tmpfs_parent(fs, mount)?;
+            self.metadata(fs, parent)?
         } else {
-            Ok(node)
+            self.lookup_underlying(fs, parent, name)?
+        };
+        if matches!(name, b"." | b"..") {
+            return Ok(node);
         }
+        let mount = self.mount.borrow();
+        if node.inode == mount.covered {
+            return mount.metadata(fat::FIRST);
+        }
+        if let Some(mount) = self.tmpfs.iter().find(|mount| mount.covered == node.inode) {
+            return self.metadata(fs, mount.root);
+        }
+        Ok(node)
     }
 
     fn lookup_underlying<R: ReadAt>(
@@ -1299,7 +1361,12 @@ impl FileState {
     }
 
     fn check_unmounted(&self, inode: u32) -> Result<()> {
-        if inode == fat::FIRST || self.rtc.is_some_and(|devices| devices.directory == inode) {
+        if inode == fat::FIRST
+            || self.tmpfs_root(inode).is_some()
+            || self.mount.borrow().covered == inode
+            || self.tmpfs.iter().any(|mount| mount.covered == inode)
+            || self.rtc.is_some_and(|devices| devices.directory == inode)
+        {
             return Err(EBUSY);
         }
         Ok(())
@@ -1496,6 +1563,7 @@ impl FileState {
         {
             return Err(EROFS);
         }
+        self.check_tmpfs_writable(parent.inode)?;
         Ok((parent.inode, name.as_bytes()))
     }
 
@@ -1522,7 +1590,8 @@ impl FileState {
                 .files
                 .iter()
                 .flatten()
-                .any(|file| matches!(file.object, Object::Node(number) if number == inode))
+                .any(|file| file.object.inode() == Some(inode))
+            && !self.pipes.has_fifo(|owner| owner == inode)
         {
             let Some(parent) = self.ram.borrow_mut().collect(inode) else {
                 break;
@@ -1671,6 +1740,7 @@ impl FileState {
         inode: u32,
         size: u64,
     ) -> Result<()> {
+        self.check_tmpfs_writable(inode)?;
         if fat::contains(inode) {
             self.mount
                 .get_mut()
@@ -1705,11 +1775,13 @@ impl FileState {
             return Err(EBADF);
         }
         let Object::Node(inode) = file.object else {
-            return Err(if matches!(file.object, Object::PipeWrite(_)) {
-                -29
-            } else {
-                ENODEV
-            });
+            return Err(
+                if matches!(file.object, Object::PipeWrite(_) | Object::Fifo(_)) {
+                    -29
+                } else {
+                    ENODEV
+                },
+            );
         };
         let meta = self.metadata(fs, inode)?;
         if !meta.is_file() {
@@ -1721,6 +1793,7 @@ impl FileState {
         if inode < FIRST_INODE {
             return Err(EROFS);
         }
+        self.check_tmpfs_writable(inode)?;
         let end = offset.checked_add(size).ok_or(-27isize)?;
         self.ram.borrow_mut().fallocate(
             inode,
@@ -1731,6 +1804,7 @@ impl FileState {
         Ok(0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -1738,7 +1812,8 @@ impl FileState {
         pointer: usize,
         flags: usize,
         mode: u16,
-    ) -> Result<usize> {
+        tid: usize,
+    ) -> IoResult {
         let known = 3
             | O_CREAT
             | O_EXCL
@@ -1753,7 +1828,7 @@ impl FileState {
             || flags & 3 == 3
             || flags & (O_DIRECTORY | O_CREAT) == O_DIRECTORY | O_CREAT
         {
-            return Err(EINVAL);
+            return Err(EINVAL.into());
         }
         let mut path = [0; MAX_PATH];
         let path = U::path(pointer, &mut path)?;
@@ -1763,16 +1838,16 @@ impl FileState {
         let fd = self.next_open_fd::<U>()?;
         let result = self.resolve(fs, base, path, follow);
         let file = match result {
-            Ok(_) if exclusive => return Err(EEXIST),
+            Ok(_) if exclusive => return Err(EEXIST.into()),
             Ok(file) => file,
             Err(ENOENT) if flags & O_CREAT != 0 && !path.is_empty() => {
                 let (parent, name) = self.parent_and_name(fs, dirfd, path, false, true)?;
                 // A dangling lower symlink may resolve to another parent. This
                 // profile does not create through it; it never shadows the link.
                 match self.lookup(fs, parent, name) {
-                    Ok(_) => return Err(ENOENT),
+                    Ok(_) => return Err(ENOENT.into()),
                     Err(ENOENT) => (),
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(error.into()),
                 }
                 let inode = if fat::contains(parent) {
                     self.mount.get_mut().create(fs.storage(), parent, name)?
@@ -1788,16 +1863,23 @@ impl FileState {
                 };
                 self.metadata(fs, inode)?
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         if file.is_symlink() {
-            return Err(ELOOP);
+            return Err(ELOOP.into());
         }
         if flags & O_DIRECTORY != 0 && !file.is_directory() {
-            return Err(ENOTDIR);
+            return Err(ENOTDIR.into());
         }
         if file.is_directory() && flags & (3 | O_TRUNC) != 0 {
-            return Err(EISDIR);
+            return Err(EISDIR.into());
+        }
+        let status = flags & !(O_CREAT | O_EXCL | O_TRUNC);
+        if file.mode & 0o170000 == fifo::S_IFIFO {
+            return self.open_fifo(file.inode, fd, status, tid);
+        }
+        if flags & (3 | O_TRUNC) != 0 {
+            self.check_tmpfs_writable(file.inode)?;
         }
         if !rtc::is_memory_device(file.inode)
             && file.inode != procfs::TAINTED
@@ -1805,14 +1887,14 @@ impl FileState {
             && flags & (3 | O_TRUNC) != 0
         {
             if !fat::contains(file.inode) || !self.mount.get_mut().writable() {
-                return Err(EROFS);
+                return Err(EROFS.into());
             }
             if file.mode & 0o222 == 0 {
-                return Err(-13); // EACCES
+                return Err((-13).into()); // EACCES
             }
         }
         if !file.is_file() && !file.is_directory() && rtc::device_number(file.inode).is_none() {
-            return Err(EINVAL);
+            return Err(EINVAL.into());
         }
         if flags & O_TRUNC != 0
             && !rtc::is_memory_device(file.inode)
@@ -1820,11 +1902,7 @@ impl FileState {
         {
             self.resize_node::<U, R>(fs, file.inode, 0)?;
         }
-        self.install(
-            fd,
-            Object::Node(file.inode),
-            flags & !(O_CREAT | O_EXCL | O_TRUNC),
-        );
+        self.install(fd, Object::Node(file.inode), status);
         Ok(fd)
     }
 
@@ -1870,6 +1948,10 @@ impl FileState {
         while directory != ext4::ROOT {
             if directory == fat::FIRST {
                 directory = self.mount.borrow().covered;
+                continue;
+            }
+            if let Some(mount) = self.tmpfs_root(directory) {
+                directory = mount.covered;
                 continue;
             }
             if directory >= FIRST_INODE
@@ -2058,7 +2140,13 @@ impl FileState {
         let large = len > PIPE_BUF;
         let len = len.min(buffer.len());
         let bytes = &mut buffer[..len];
-        let count = match file.object {
+        // A named FIFO can be opened for both reading and writing.
+        let object = match file.object {
+            Object::Fifo(end) if write => Object::PipeWrite(end.queue),
+            Object::Fifo(end) => Object::PipeRead(end.queue),
+            object => object,
+        };
+        let count = match object {
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             Object::Socket(_) => return Err(ESPIPE.into()), // Sockets do not support positioned I/O.
             Object::Stdin if offset.is_none() => 0, // Suite stdin is attached to /dev/null.
@@ -2094,7 +2182,7 @@ impl FileState {
                 // Raw RTC reads wait for interrupts. Only calendar ioctls are supported.
                 return Err((if offset.is_some() { ESPIPE } else { -95 }).into());
             }
-            Object::Node(_) => unreachable!("ordinary file transfers handled above"),
+            Object::Node(_) | Object::Fifo(_) => unreachable!("file transfer already dispatched"),
         };
         if offset.is_none() {
             self.files[slot].as_mut().expect("open description").offset = position + count as u64;
@@ -2111,6 +2199,9 @@ impl FileState {
         len: usize,
         write: bool,
     ) -> Result<usize> {
+        if write {
+            self.check_tmpfs_writable(inode)?;
+        }
         let len = len.min(MAX_RW_COUNT);
         if !write && inode <= fs.inode_limit() {
             let file = self.directory_index.get_mut().mapped_file(fs, inode)?;
@@ -2285,7 +2376,15 @@ impl FileState {
             return Err(EINVAL.into());
         }
         // A writev of up to PIPE_BUF is one pipe write, even with many vectors.
-        if write && let Object::PipeWrite(index) = file.object {
+        let write_pipe = match file.object {
+            Object::PipeWrite(index) => Some(index),
+            Object::Fifo(end) => Some(end.queue),
+            _ => None,
+        };
+        if write
+            && offset.is_none()
+            && let Some(index) = write_pipe
+        {
             let mut buffer = [0; PIPE_BUF];
             let mut used = 0;
             let mut large = false;
@@ -2413,8 +2512,14 @@ impl FileState {
             if next == 0 && emit(inode, 4, b".", 1) {
                 next = 1;
             }
-            if next == 1 && emit(self.ram.borrow().parent(inode)?, 4, b"..", DEVICE_COOKIE) {
-                next = DEVICE_COOKIE;
+            if next == 1 {
+                let parent = match self.tmpfs_root(inode) {
+                    Some(mount) => self.tmpfs_parent(fs, mount)?,
+                    None => self.ram.borrow().parent(inode)?,
+                };
+                if emit(parent, 4, b"..", DEVICE_COOKIE) {
+                    next = DEVICE_COOKIE;
+                }
             }
         } else if next < MOUNT_COOKIE {
             next = fs
@@ -2472,6 +2577,7 @@ impl FileState {
         let (slot, file) = self.open_file(fd)?;
         match file.object {
             Object::Node(inode) => self.metadata(fs, inode),
+            Object::Fifo(end) => self.metadata(fs, end.inode),
             Object::UnixStream(_) => Ok(unix::metadata(slot)),
             _ => Err(EBADF),
         }
@@ -2583,6 +2689,9 @@ impl FileState {
         // RAM is writable and ordinary lower directories accept new names in
         // the RAM overlay. Existing lower files and the device/proc views are
         // read-only, matching open and parent_and_name.
+        if mode & W_OK != 0 && (node.is_file() || node.is_directory() || node.is_symlink()) {
+            self.check_tmpfs_writable(node.inode)?;
+        }
         if mode & W_OK != 0 && fat::contains(node.inode) {
             if !self.mount.borrow().writable() {
                 return Err(EROFS);
@@ -2608,7 +2717,8 @@ impl FileState {
         ptr: usize,
         flags: usize,
     ) -> Result<usize> {
-        write_stat::<U>(ptr, self.metadata_at::<U, R>(fs, fd, path, flags)?)
+        let node = self.metadata_at::<U, R>(fs, fd, path, flags)?;
+        write_stat::<U>(ptr, node, self.stat_device(node.inode))
     }
 
     fn metadata_at<U: User, R: ReadAt>(
@@ -2663,8 +2773,10 @@ fn iovec(entry: &[u8; 16]) -> (usize, usize) {
     (base, len)
 }
 
-fn write_stat<U: User>(ptr: usize, meta: Metadata) -> Result<usize> {
+fn write_stat<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize> {
     let mut bytes = [0; 128];
+    let dev = (device & 0xff) | ((device & !0xff) << 12);
+    bytes[..8].copy_from_slice(&u64::from(dev).to_le_bytes());
     // The registered device numbers fit the low Linux major and minor fields.
     if let Some((major, minor)) = rtc::device_number(meta.inode) {
         bytes[32..40].copy_from_slice(&((u64::from(major) << 8) | u64::from(minor)).to_le_bytes());
@@ -2695,8 +2807,9 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata) -> Result<usize> {
     Ok(0)
 }
 
-fn write_statx<U: User>(ptr: usize, meta: Metadata) -> Result<usize> {
+fn write_statx<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize> {
     let mut bytes = [0; 256];
+    bytes[140..144].copy_from_slice(&device.to_le_bytes());
     // Linux statx writes the device major and minor as separate u32s.
     if let Some((major, minor)) = rtc::device_number(meta.inode) {
         bytes[128..132].copy_from_slice(&major.to_le_bytes());

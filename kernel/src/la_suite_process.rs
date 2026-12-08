@@ -1310,6 +1310,10 @@ pub(super) fn run(
                         Some(outcome.value)
                     };
                     if let Some(value) = value {
+                        if value == -32 && matches!(id, 64 | 66) {
+                            let tgid = tasks.slots[tasks.slots[active].group].id.pid;
+                            let _ = tasks.send_signal(active, 13, SignalInfo::process(tgid));
+                        }
                         if value == -38 {
                             missing.record(id);
                         }

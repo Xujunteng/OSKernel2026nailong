@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Additional names for files in the writable RAM namespace.
 use super::{
-    EBADF, EEXIST, EINVAL, ENOENT, EROFS, Ext4, FIRST_INODE, FileState, MAX_PATH, Object, ReadAt,
-    Result, User, fat,
+    EBADF, EEXIST, EINVAL, ENOENT, EROFS, Ext4, FIRST_INODE, FileState, MAX_PATH, ReadAt, Result,
+    User, fat,
 };
 
 impl FileState {
@@ -23,9 +23,7 @@ impl FileState {
         let mut buffer = [0; MAX_PATH];
         let old = U::path(old_ptr, &mut buffer)?;
         let source = if old.is_empty() && flags & AT_EMPTY_PATH != 0 {
-            let Object::Node(inode) = self.open_file(old_fd)?.1.object else {
-                return Err(EBADF);
-            };
+            let inode = self.open_file(old_fd)?.1.object.inode().ok_or(EBADF)?;
             self.metadata(fs, inode)?
         } else {
             let base = self.base(fs, old_fd, old)?;
@@ -33,7 +31,7 @@ impl FileState {
         };
         let new = U::path(new_ptr, &mut buffer)?;
         let (parent, name) = self.parent_and_name(fs, new_fd, new, true, true)?;
-        if fat::contains(source.inode) != fat::contains(parent) {
+        if self.filesystem_id(source.inode) != self.filesystem_id(parent) {
             return Err(-18); // EXDEV
         }
         if fat::contains(parent) || source.is_directory() {

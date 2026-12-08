@@ -355,6 +355,111 @@ fn kernel_sysctls(cwd: usize) {
     expect(syscall(57, [dir, 0, 0, 0, 0]), 0, 98);
 }
 
+fn mount_and_fifo(cwd: usize) {
+    let target = c"/tmp/c-tmpfs".as_ptr() as usize;
+    let kind = c"tmpfs".as_ptr() as usize;
+    let covered = c"/tmp/c-tmpfs/covered".as_ptr() as usize;
+    let inside = c"/tmp/c-tmpfs/data".as_ptr() as usize;
+    let fifo = c"/tmp/c-tmpfs/fifo".as_ptr() as usize;
+    let outside = c"/tmp/c-outside".as_ptr() as usize;
+    expect(syscall(34, [cwd, target, 0o700, 0, 0]), 0, 150);
+    let original = syscall(56, [cwd, covered, 0o102, 0o600, 0]);
+    if original < 0 {
+        finish(151);
+    }
+    expect(syscall(57, [original as usize, 0, 0, 0, 0]), 0, 152);
+    expect(syscall(40, [0, target, kind, 0, 0]), 0, 153);
+    expect(syscall(56, [cwd, covered, 0, 0, 0]), -2, 154);
+    let fd = syscall(56, [cwd, inside, 0o102, 0o600, 0]);
+    if fd < 0 {
+        finish(155);
+    }
+    let fd = fd as usize;
+    expect(syscall(64, [fd, b"mount".as_ptr() as usize, 5, 0, 0]), 5, 156);
+    expect(syscall(40, [0, target, 0, 33, 0]), -16, 157);
+    expect(syscall(37, [cwd, inside, cwd, outside, 0]), -18, 158);
+    expect(syscall(38, [cwd, inside, cwd, outside, 0]), -18, 159);
+    expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 160);
+    expect(syscall(40, [0, target, 0, 33, 0]), 0, 161);
+    expect(syscall(48, [cwd, target, 2, 0, 0]), -30, 162);
+    expect(syscall(56, [cwd, inside, 1, 0, 0]), -30, 163);
+    expect(syscall(56, [cwd, covered, 0o102, 0o600, 0]), -30, 164);
+    expect(syscall(35, [cwd, inside, 0, 0, 0]), -30, 165);
+    expect(syscall(45, [inside, 1, 0, 0, 0]), -30, 166);
+    expect(syscall(53, [cwd, inside, 0o777, 0, 0]), -30, 167);
+    expect(syscall(33, [cwd, fifo, 0o010600, 0, 0]), -30, 168);
+    let mut statfs = [0u64; 15];
+    expect(syscall(43, [inside, statfs.as_mut_ptr() as usize, 0, 0, 0]), 0, 169);
+    if statfs[0] != 0x0102_1994 || statfs[10] & 1 == 0 {
+        finish(170);
+    }
+    let read = syscall(56, [cwd, inside, 0, 0, 0]);
+    if read < 0 {
+        finish(171);
+    }
+    let mut data = [0; 5];
+    expect(syscall(63, [read as usize, data.as_mut_ptr() as usize, 5, 0, 0]), 5, 172);
+    if &data != b"mount" {
+        finish(173);
+    }
+    expect(syscall(39, [target, 0, 0, 0, 0]), -16, 174);
+    expect(syscall(57, [read as usize, 0, 0, 0, 0]), 0, 175);
+    expect(syscall(49, [target, 0, 0, 0, 0]), 0, 176);
+    let mut path = [0u8; 32];
+    expect(syscall(17, [path.as_mut_ptr() as usize, path.len(), 0, 0, 0]), 13, 177);
+    if &path[..13] != b"/tmp/c-tmpfs\0" {
+        finish(178);
+    }
+    expect(syscall(49, [c"..".as_ptr() as usize, 0, 0, 0, 0]), 0, 179);
+    expect(syscall(17, [path.as_mut_ptr() as usize, path.len(), 0, 0, 0]), 5, 180);
+    if &path[..5] != b"/tmp\0" {
+        finish(181);
+    }
+    expect(syscall(40, [0, target, 0, 32, 0]), 0, 182);
+
+    // A blocking opener must stay associated with the original FIFO across
+    // wakeup, even if the peer has already written, unlinked and closed it.
+    expect(syscall(33, [cwd, fifo, 0o010640, 0, 0]), 0, 183);
+    expect(syscall(56, [cwd, fifo, 0o4001, 0, 0]), -6, 184);
+    let child = syscall(220, [17, 0, 0, 0, 0]);
+    if child < 0 {
+        finish(185);
+    }
+    if child == 0 {
+        let writer = syscall(56, [cwd, fifo, 1, 0, 0]);
+        if writer < 0 {
+            finish(1);
+        }
+        expect(syscall(35, [cwd, fifo, 0, 0, 0]), 0, 2);
+        expect(syscall(64, [writer as usize, b"pipe!".as_ptr() as usize, 5, 0, 0]), 5, 3);
+        finish(0);
+    }
+    let reader = syscall(56, [cwd, fifo, 0, 0, 0]);
+    if reader < 0 {
+        finish(186);
+    }
+    let reader = reader as usize;
+    expect(syscall(63, [reader, data.as_mut_ptr() as usize, 5, 0, 0]), 5, 187);
+    if &data != b"pipe!" {
+        finish(188);
+    }
+    let mut status = -1i32;
+    expect(syscall(260, [child as usize, &mut status as *mut i32 as usize, 0, 0, 0]), child, 189);
+    expect(status as isize, 0, 190);
+    expect(syscall(63, [reader, data.as_mut_ptr() as usize, 5, 0, 0]), 0, 191);
+    let mut stat = [0u64; 16];
+    expect(syscall(80, [reader, stat.as_mut_ptr() as usize, 0, 0, 0]), 0, 192);
+    if stat[2] as u32 != 0o010640 || stat[2] >> 32 != 0 {
+        finish(193);
+    }
+    expect(syscall(56, [cwd, fifo, 0o4000, 0, 0]), -2, 194);
+    expect(syscall(57, [reader, 0, 0, 0, 0]), 0, 195);
+    expect(syscall(39, [target, 0, 0, 0, 0]), 0, 196);
+    expect(syscall(56, [cwd, inside, 0, 0, 0]), -2, 197);
+    expect(syscall(48, [cwd, covered, 2, 0, 0]), 0, 198);
+    expect(syscall(49, [c"/".as_ptr() as usize, 0, 0, 0, 0]), 0, 199);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let cwd = -100isize as usize;
@@ -476,6 +581,7 @@ extern "C" fn _start() -> ! {
     // The preallocation probe uses the full page pool, so all earlier file
     // descriptions must be closed and their temporary entries removed.
     preallocation(cwd);
+    mount_and_fifo(cwd);
     vector_offsets(cwd);
     permissions(cwd);
     creation_mode(cwd);

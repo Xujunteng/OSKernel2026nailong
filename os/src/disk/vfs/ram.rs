@@ -276,6 +276,7 @@ struct PageEntry {
 
 struct Node {
     live: bool,
+    mount: u32,
     location: Dentry,
     mode: u16,
     links: u16,
@@ -284,6 +285,7 @@ struct Node {
     size: usize,
     mapping_id: u64,
     mappings: usize,
+    writable_mappings: usize,
     times: [(i64, u32); 3],
     // Sorted by logical page. A hole takes no space even near the offset limit.
     pages: Vec<PageEntry>,
@@ -292,6 +294,7 @@ struct Node {
 impl Node {
     const EMPTY: Self = Self {
         live: false,
+        mount: 0,
         location: Dentry::EMPTY,
         mode: 0,
         links: 0,
@@ -300,6 +303,7 @@ impl Node {
         size: 0,
         mapping_id: 0,
         mappings: 0,
+        writable_mappings: 0,
         times: [(0, 0); 3],
         pages: Vec::new(),
     };
@@ -537,6 +541,7 @@ impl Ram {
     ) -> Result<u32> {
         self.check_parent(parent)?;
         let location = Dentry::new(parent, name)?;
+        let mount = self.mount_root(parent);
         let index = self
             .nodes
             .iter()
@@ -545,11 +550,81 @@ impl Ram {
         self.node_end = self.node_end.max(index + 1);
         let node = &mut self.nodes[index];
         node.live = true;
+        node.mount = mount;
         node.location = location;
         node.mode = mode;
         node.links = 1;
         node.times = [now.unwrap_or_default(); 3];
         Ok(Self::inode(index))
+    }
+
+    pub(super) fn mount_root(&self, inode: u32) -> u32 {
+        self.get(inode).map_or(0, |node| node.mount)
+    }
+
+    pub(super) fn add_mount(&mut self, mode: u16, now: Option<(i64, u32)>) -> Result<u32> {
+        // A mount root has an inode but no name in the underlying namespace.
+        let inode = self.add(0, b"", 0o040000 | mode, now)?;
+        self.nodes[Self::index(inode)?].mount = inode;
+        Ok(inode)
+    }
+
+    pub(super) fn mount_has_mappings(&self, root: u32, write_only: bool) -> bool {
+        self.nodes[..self.node_end].iter().any(|node| {
+            node.mount == root
+                && if write_only {
+                    node.writable_mappings != 0
+                } else {
+                    node.mappings != 0
+                        || node
+                            .pages
+                            .iter()
+                            .any(|page| self.pool.slots[usize::from(page.slot)].pins != 0)
+                }
+        })
+    }
+
+    pub(super) fn remove_mount(&mut self, root: u32) {
+        // Clear slots in place to preserve other mounts' dentry indices.
+        for alias in &mut self.aliases {
+            if alias
+                .as_ref()
+                .is_some_and(|alias| self.nodes[(alias.inode - FIRST_INODE) as usize].mount == root)
+            {
+                *alias = None;
+            }
+        }
+        for node in &mut self.nodes[..self.node_end] {
+            if node.mount == root {
+                for page in &node.pages {
+                    self.pool.free(page.slot);
+                }
+                *node = Node::EMPTY;
+            }
+        }
+        self.trim_nodes();
+    }
+
+    pub(super) fn mount_usage(&self, root: u32) -> super::ext4::SpaceUsage {
+        let mut blocks = 0;
+        let mut inodes = 0;
+        for node in self.nodes[..self.node_end]
+            .iter()
+            .filter(|node| node.mount == root)
+        {
+            blocks += node.pages.len() as u64;
+            inodes += 1;
+        }
+        let free_blocks = self.pool.available() as u64;
+        let free_inodes = self.nodes.iter().filter(|node| !node.live).count() as u64;
+        super::ext4::SpaceUsage {
+            blocks: blocks + free_blocks,
+            free_blocks,
+            available_blocks: free_blocks,
+            inodes: inodes + free_inodes,
+            free_inodes,
+            fsid: u64::from(root),
+        }
     }
 
     pub(super) fn link(
@@ -724,12 +799,16 @@ impl Ram {
         }
         *node = Node::EMPTY;
         if index + 1 == self.node_end {
-            self.node_end = self.nodes[..index]
-                .iter()
-                .rposition(|node| node.live)
-                .map_or(0, |last| last + 1);
+            self.trim_nodes();
         }
         Some(parent)
+    }
+
+    fn trim_nodes(&mut self) {
+        self.node_end = self.nodes[..self.node_end]
+            .iter()
+            .rposition(|node| node.live)
+            .map_or(0, |last| last + 1);
     }
 
     pub(super) fn metadata(&self, inode: u32) -> Result<Metadata> {
@@ -976,23 +1055,25 @@ impl Ram {
     }
 
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-    pub(super) fn retain_mapping(&mut self, inode: u32) -> Result<u64> {
+    pub(super) fn retain_mapping(&mut self, inode: u32, may_write: bool) -> Result<u64> {
         let node = &mut self.nodes[Self::index(inode)?];
         if node.mapping_id == 0 {
             self.next_mapping_id = self.next_mapping_id.checked_add(1).ok_or(-12isize)?;
             node.mapping_id = self.next_mapping_id;
         }
         node.mappings += 1;
+        node.writable_mappings += usize::from(may_write);
         Ok(node.mapping_id)
     }
 
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-    pub(super) fn release_mapping(&mut self, inode: u32, identity: u64) -> bool {
+    pub(super) fn release_mapping(&mut self, inode: u32, identity: u64, may_write: bool) -> bool {
         let node = &mut self.nodes[Self::index(inode).expect("mapped inode")];
         if node.mapping_id != identity {
             return false; // A retired case cannot release a reused inode.
         }
         node.mappings -= 1;
+        node.writable_mappings -= usize::from(may_write);
         node.mappings == 0
     }
 

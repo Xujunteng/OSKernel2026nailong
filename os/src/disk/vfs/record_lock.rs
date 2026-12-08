@@ -22,6 +22,7 @@ impl File {
     fn of(slot: usize, object: Object) -> Self {
         match object {
             Object::Node(inode) => Self::Inode(inode),
+            Object::Fifo(end) => Self::Inode(end.inode),
             Object::PipeRead(pipe) | Object::PipeWrite(pipe) => Self::Pipe(pipe),
             _ => Self::Description(slot),
         }
