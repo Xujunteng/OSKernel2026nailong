@@ -2,7 +2,9 @@
 //! Linux file leases (F_SETLEASE/F_GETLEASE) and async I/O ownership (F_SETOWN/F_SETSIG).
 use super::pipe::{IoError, IoResult};
 use super::{EAGAIN, EINVAL, FileState, Object, Result, User, procfs};
-use alloc::vec::Vec;
+use alloc::{collections::VecDeque, vec::Vec};
+
+const ENOMEM: isize = -12;
 
 pub(super) const F_SETOWN: usize = 8;
 pub(super) const F_GETOWN: usize = 9;
@@ -61,14 +63,14 @@ struct Lease {
 
 pub(super) struct Leases {
     held: Vec<Lease>,
-    signals: Vec<PendingSignal>,
+    signals: VecDeque<PendingSignal>,
 }
 
 impl Leases {
     pub(super) const fn new() -> Self {
         Self {
             held: Vec::new(),
-            signals: Vec::new(),
+            signals: VecDeque::new(),
         }
     }
 
@@ -80,16 +82,12 @@ impl Leases {
     pub(super) fn push_signal(&mut self, target: SignalTarget, signo: usize) {
         let _ = self.signals.try_reserve(1);
         if self.signals.len() < self.signals.capacity() {
-            self.signals.push(PendingSignal { target, signo });
+            self.signals.push_back(PendingSignal { target, signo });
         }
     }
 
     pub(super) fn take_signal(&mut self) -> Option<PendingSignal> {
-        if self.signals.is_empty() {
-            None
-        } else {
-            Some(self.signals.remove(0))
-        }
+        self.signals.pop_front()
     }
 
     pub(super) fn release_slot(&mut self, slot: usize) -> bool {
@@ -342,7 +340,7 @@ impl FileState {
                 return Ok(0);
             }
         }
-        self.leases.held.try_reserve(1).map_err(|_| -12isize)?;
+        self.leases.held.try_reserve(1).map_err(|_| ENOMEM)?;
         self.leases.held.push(Lease {
             inode,
             slot,
@@ -363,53 +361,54 @@ impl FileState {
         let now = now_ns::<U>();
         self.expire_leases(now);
         let break_secs = procfs::lease_break_time();
+        let deadline = now.saturating_add(break_secs.saturating_mul(1_000_000_000));
         let target = if for_write { F_UNLCK } else { F_RDLCK };
+        let conflicts =
+            |lease: &Lease| lease.inode == inode && (for_write || lease.kind == F_WRLCK);
+        let starts_break = |lease: &Lease| {
+            lease.breaking_to.is_none() || (for_write && lease.breaking_to == Some(F_RDLCK))
+        };
+        let files = &self.files;
+        let notification = |lease: &Lease| {
+            let (owner, sig) = files[lease.slot]
+                .map(|file| (file.async_owner, file.async_sig))
+                .unwrap_or((AsyncOwner::NONE, 0));
+            owner_target(owner, lease.owner_pid).map(|target| PendingSignal {
+                target,
+                signo: if sig != 0 { sig as usize } else { SIGIO },
+            })
+        };
+        let signal_count = self
+            .leases
+            .held
+            .iter()
+            .filter(|lease| {
+                conflicts(lease) && starts_break(lease) && notification(lease).is_some()
+            })
+            .count();
+        // Reserve for every new notification before marking any lease as breaking.
+        self.leases
+            .signals
+            .try_reserve(signal_count)
+            .map_err(|_| ENOMEM)?;
+
         let mut blocked = false;
-        let mut signals_to_push = [None; 8];
-        let mut sig_count = 0;
-        let mut expired_immediately = false;
+        let mut expire = false;
         for lease in &mut self.leases.held {
-            if lease.inode != inode {
+            if !conflicts(lease) {
                 continue;
             }
-            let conflicts = for_write || lease.kind == F_WRLCK;
-            if !conflicts {
-                continue;
-            }
-            let should_signal = match lease.breaking_to {
-                None => true,
-                Some(F_RDLCK) if for_write => true,
-                _ => false,
-            };
-            if should_signal {
-                let deadline = now.saturating_add(break_secs.saturating_mul(1_000_000_000));
-                if break_secs == 0 {
-                    lease.breaking_to = Some(target);
-                    lease.break_deadline_ns = now;
-                    expired_immediately = true;
-                } else {
-                    lease.breaking_to = Some(target);
-                    lease.break_deadline_ns = deadline;
+            if starts_break(lease) {
+                if let Some(signal) = notification(lease) {
+                    self.leases.signals.push_back(signal);
                 }
-                if sig_count < signals_to_push.len() {
-                    let (owner, sig) = self.files[lease.slot]
-                        .map(|file| (file.async_owner, file.async_sig))
-                        .unwrap_or((AsyncOwner::NONE, 0));
-                    if let Some(sig_target) = owner_target(owner, lease.owner_pid) {
-                        let signo = if sig != 0 { sig as usize } else { SIGIO };
-                        signals_to_push[sig_count] = Some((sig_target, signo));
-                        sig_count += 1;
-                    }
-                }
+                lease.breaking_to = Some(target);
+                lease.break_deadline_ns = deadline;
             }
-            if !expired_immediately {
-                blocked = true;
-            }
+            blocked |= lease.break_deadline_ns > now;
+            expire |= lease.break_deadline_ns <= now;
         }
-        for (sig_target, signo) in signals_to_push.into_iter().flatten() {
-            self.leases.push_signal(sig_target, signo);
-        }
-        if expired_immediately {
+        if expire {
             self.expire_leases(now);
         }
         if blocked {

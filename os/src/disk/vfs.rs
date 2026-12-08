@@ -10,7 +10,7 @@ mod dir_index;
 mod lease;
 #[cfg(target_arch = "riscv64")]
 pub(crate) use lease::PendingSignal;
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
 pub(crate) use lease::SignalTarget;
 #[path = "vfs/link.rs"]
 mod link;
@@ -1292,13 +1292,17 @@ impl FileState {
                     return Err(EBADF);
                 }
                 let mask = O_APPEND | O_NONBLOCK | O_ASYNC | O_DIRECT;
+                match object {
+                    Object::PipeRead(index) | Object::PipeWrite(index) => {
+                        self.pipes.set_packet_mode(index, arg & O_DIRECT != 0)?;
+                    }
+                    Object::Fifo(end) => {
+                        self.pipes.set_packet_mode(end.queue, arg & O_DIRECT != 0)?;
+                    }
+                    _ => {}
+                }
                 self.files[slot].as_mut().expect("open description").flags =
                     (flags & !mask) | (arg & mask);
-                if let Object::PipeRead(index) | Object::PipeWrite(index) = object {
-                    self.pipes.set_packet_mode(index, arg & O_DIRECT != 0);
-                } else if let Object::Fifo(end) = object {
-                    self.pipes.set_packet_mode(end.queue, arg & O_DIRECT != 0);
-                }
                 Ok(0)
             }
             lease::F_SETOWN

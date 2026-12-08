@@ -260,6 +260,46 @@ thread_local! {
     static REALTIME: std::cell::Cell<Option<(i64, u32)>> = const { std::cell::Cell::new(None) };
 }
 
+// Inject one allocation failure on the calling test thread. The other tests and
+// the test harness continue to use the system allocator normally.
+thread_local! {
+    static FAIL_ALLOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct TestAllocator;
+
+#[global_allocator]
+static ALLOCATOR: TestAllocator = TestAllocator;
+
+// SAFETY: successful allocations and all deallocations use the system allocator.
+unsafe impl std::alloc::GlobalAlloc for TestAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if FAIL_ALLOCATION.try_with(|fail| fail.replace(false)) == Ok(true) {
+            return std::ptr::null_mut();
+        }
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        if FAIL_ALLOCATION.try_with(|fail| fail.replace(false)) == Ok(true) {
+            return std::ptr::null_mut();
+        }
+        unsafe { std::alloc::System.realloc(ptr, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, layout) };
+    }
+}
+
+fn fail_next_allocation(action: impl FnOnce() -> isize) -> isize {
+    FAIL_ALLOCATION.set(true);
+    let result = action();
+    let unused = FAIL_ALLOCATION.replace(false);
+    assert!(!unused, "operation did not attempt to allocate");
+    result
+}
+
 struct HostUser;
 
 static mut FILE_PAGES: vfs::FilePages = vfs::FilePages::new();
@@ -3011,6 +3051,54 @@ fn pipe_capacity_packet_mode_fionread_and_fstat_follow_linux_semantics() {
 }
 
 #[test]
+fn packet_mode_switch_preserves_unread_bytes_and_rolls_back_on_enomem() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    let queued = |call: &mut dyn FnMut(usize, [usize; 6]) -> isize| {
+        assert_eq!(call(29, [3, 0x541b, 1000, 0, 0, 0]), 0); // FIONREAD
+        USER.with_borrow(|u| i32::from_le_bytes(u[1000..1004].try_into().unwrap()))
+    };
+    let direct = 0o40000;
+    let nonblock = 0o4000;
+    assert_eq!(call(59, [0, 0, 0, 0, 0, 0]), 0);
+    for byte in b'A'..=b'E' {
+        HostUser::store(0, &[byte; 1000]).unwrap();
+        assert_eq!(call(64, [4, 0, 1000, 0, 0, 0]), 1000);
+    }
+    let original_flags = call(25, [4, 3, 0, 0, 0, 0]);
+    assert_eq!(
+        fail_next_allocation(|| call(25, [4, 4, direct | nonblock, 0, 0, 0])),
+        -12
+    );
+    assert_eq!(call(25, [4, 3, 0, 0, 0, 0]), original_flags);
+    assert_eq!(queued(&mut call), 5000);
+    assert_eq!(call(63, [3, 0, 300, 0, 0, 0]), 300);
+    USER.with_borrow(|u| assert_eq!(&u[..300], &[b'A'; 300]));
+    assert_eq!(queued(&mut call), 4700);
+
+    assert_eq!(call(25, [4, 4, direct | nonblock, 0, 0, 0]), 0);
+    assert_eq!(call(25, [4, 3, 0, 0, 0, 0]), original_flags | 0o44000);
+    assert_eq!(call(63, [3, 0, 160, 0, 0, 0]), 160);
+    USER.with_borrow(|u| assert_eq!(&u[..160], &[b'A'; 160]));
+    assert_eq!(queued(&mut call), 4700 - 4096);
+
+    assert_eq!(call(25, [4, 4, 0, 0, 0, 0]), 0);
+    assert_eq!(call(25, [4, 3, 0, 0, 0, 0]), original_flags);
+    HostUser::store(0, &[b'F'; 128]).unwrap();
+    assert_eq!(call(64, [4, 0, 128, 0, 0, 0]), 128);
+    assert_eq!(call(63, [3, 0, 1000, 0, 0, 0]), 732);
+    USER.with_borrow(|u| {
+        assert_eq!(&u[..604], &[b'E'; 604]);
+        assert_eq!(&u[604..732], &[b'F'; 128]);
+    });
+    assert_eq!(queued(&mut call), 0);
+}
+
+#[test]
 fn splice_transfers_file_and_pipe_bytes_and_validates_errors() {
     use vfs::User;
     let mut image = sample();
@@ -3105,6 +3193,87 @@ fn file_leases_enforce_conflicts_break_signals_and_downgrade() {
         files.syscall::<HostUser, _>(&mut fs, 57, [rw, 0, 0, 0, 0, 0]),
         0
     );
+}
+
+#[test]
+fn lease_break_notifies_twelve_processes_and_can_retry_after_enomem() {
+    use vfs::{SignalTarget, User};
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(1).unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"shared-lease\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    for pid in 2..=13 {
+        files.fork_process(1, pid).unwrap();
+        files.select_process(pid).unwrap();
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]),
+            3
+        );
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 25, [3, 1024, 0, 0, 0, 0]),
+            0
+        );
+    }
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [3, 8, 13, 0, 0, 0]),
+        0
+    ); // F_SETOWN
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [3, 10, 35, 0, 0, 0]),
+        0
+    ); // F_SETSIG
+    files.select_process(1).unwrap();
+    let writer = [cwd, 0, 0o4001, 0, 0, 0];
+    assert_eq!(
+        fail_next_allocation(|| files.syscall::<HostUser, _>(&mut fs, 56, writer)),
+        -12
+    );
+    assert!(files.take_pending_signal().is_none());
+    assert_eq!(files.next_lease_deadline_ns(), None);
+    for pid in 2..=13 {
+        files.select_process(pid).unwrap();
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 25, [3, 1025, 0, 0, 0, 0]),
+            0
+        );
+    }
+
+    files.select_process(1).unwrap();
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, writer), -11);
+    for pid in 2..=13 {
+        let signal = files
+            .take_pending_signal()
+            .expect("lease-break notification");
+        assert_eq!(signal.target, SignalTarget::Pid(pid));
+        assert_eq!(signal.signo, if pid == 13 { 35 } else { 29 });
+    }
+    assert!(files.take_pending_signal().is_none());
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, writer), -11);
+    assert!(files.take_pending_signal().is_none());
+    for pid in 2..=13 {
+        files.select_process(pid).unwrap();
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 25, [3, 1025, 0, 0, 0, 0]),
+            2
+        );
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 25, [3, 1024, 2, 0, 0, 0]),
+            0
+        );
+    }
+    files.select_process(1).unwrap();
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, writer), 3);
 }
 
 #[test]

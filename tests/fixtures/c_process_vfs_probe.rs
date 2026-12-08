@@ -326,6 +326,8 @@ extern "C" fn _start() -> ! {
     check_flock();
     #[cfg(record_locks)]
     check_record_locks();
+    #[cfg(file_leases)]
+    check_file_leases();
     #[cfg(target_arch = "riscv64")]
     locked_mapping();
     let fd = file(c"data", 0o102, 2);
@@ -680,7 +682,7 @@ fn record(fd: usize, cmd: usize, lock: &mut Record) -> isize {
     sys(25, [fd, cmd, lock as *mut Record as usize, 0, 0, 0])
 }
 
-#[cfg(record_locks)]
+#[cfg(any(record_locks, file_leases))]
 fn reap(child: isize, step: usize) {
     if child <= 0 {
         finish(step);
@@ -780,6 +782,72 @@ fn check_record_locks() {
     close(other, 224);
     close(rx, 224);
     close(tx, 224);
+}
+
+#[cfg(all(file_leases, not(any(exec_parent, exec_child))))]
+fn check_file_leases() {
+    const SIGIO: usize = 29;
+    const SIGIO_MASK: u64 = 1 << (SIGIO - 1);
+    const F_SETLEASE: usize = 1024;
+    let path = c"lease-notifications";
+    close(file(path, 0o102, 175), 175);
+    let mut pipe = [0i32; 2];
+    expect(sys(59, [pipe.as_mut_ptr() as usize, 0, 0, 0, 0, 0]), 0, 176);
+    let [rx, tx] = pipe.map(|fd| fd as usize);
+    let mask = SIGIO_MASK;
+    expect(
+        sys(135, [0, &mask as *const u64 as usize, 0, 8, 0, 0]),
+        0,
+        177,
+    );
+
+    let mut holders = [0; 12];
+    for holder in &mut holders {
+        *holder = sys(220, [17, 0, 0, 0, 0, 0]);
+        if *holder == 0 {
+            let fd = file(path, 0, 178);
+            expect(sys(25, [fd, F_SETLEASE, 0, 0, 0, 0]), 0, 179);
+            expect(sys(64, [tx, b"R".as_ptr() as usize, 1, 0, 0, 0]), 1, 180);
+            let timeout = [2i64, 0];
+            expect(
+                sys(
+                    137,
+                    [
+                        &mask as *const u64 as usize,
+                        0,
+                        timeout.as_ptr() as usize,
+                        8,
+                        0,
+                        0,
+                    ],
+                ),
+                SIGIO as isize,
+                181,
+            );
+            // Exit releases the lease. Avoid fd syscalls after the writer's
+            // single open attempt so a later syscall cannot deliver leftovers.
+            finish(0);
+        }
+        if *holder < 0 {
+            finish(182);
+        }
+    }
+    for _ in holders {
+        read(rx, b'R', 183);
+    }
+    expect(open(path, 0o4001), -11, 184);
+    for holder in holders {
+        reap(holder, 185);
+    }
+    close(file(path, 1, 186), 186);
+    close(rx, 187);
+    close(tx, 187);
+    expect(
+        sys(135, [1, &mask as *const u64 as usize, 0, 8, 0, 0]),
+        0,
+        188,
+    );
+    marker(b"VFS file lease break delivered SIGIO to twelve holders\n");
 }
 
 #[panic_handler]

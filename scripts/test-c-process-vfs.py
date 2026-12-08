@@ -19,6 +19,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--expect-execve", action="store_true")
     parser.add_argument("--record-locks", action="store_true")
+    parser.add_argument("--file-leases", action="store_true")
     parser.add_argument("--hard-links", action="store_true")
     args = parser.parse_args()
     root = args.checkout.resolve(strict=True)
@@ -48,6 +49,7 @@ def main():
                             *(f"-Clink-arg={flag}" for flag in flags),
                             *(["--cfg", mode] if mode else []),
                             *(["--cfg", "record_locks"] if args.record_locks else []),
+                            *(["--cfg", "file_leases"] if args.file_leases and not mode else []),
                             *(["--cfg", "hard_links"] if args.hard_links else []),
                             str(fixture), "-o", str(elf)], check=True)
             if mode != "exec_child":
@@ -73,6 +75,9 @@ def main():
             all(case.get("elf_verified") and case["status"] == "exit_ok"
                 and marker in Path(case["raw_output"]).read_bytes()
                 for case, marker in zip(record["cases"], checks)))
+        if record["passed"] and args.file_leases:
+            raw = Path(record["cases"][0]["raw_output"]).read_bytes().splitlines()
+            record["passed"] = b"VFS file lease break delivered SIGIO to twelve holders" in raw
         print(f"{arch} {'PASS' if record['passed'] else 'FAIL'}")
     json_write(out / "result.json", results)
     return not all(record["passed"] for record in results["arches"].values())

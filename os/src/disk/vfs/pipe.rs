@@ -151,22 +151,26 @@ impl Pipes {
         queue.capacity.saturating_sub(queue.count)
     }
 
-    pub(super) fn set_packet_mode(&mut self, index: usize, enabled: bool) {
+    pub(super) fn set_packet_mode(&mut self, index: usize, enabled: bool) -> super::Result<()> {
         let queue = &mut self.queues[index];
-        if queue.packet_mode != enabled {
-            queue.packet_mode = enabled;
-            queue.packets.clear();
-            if enabled && queue.count != 0 {
-                let mut rem = queue.count;
-                while rem > 0 {
-                    let chunk = rem.min(PIPE_BUF);
-                    if queue.packets.try_reserve(1).is_ok() {
-                        queue.packets.push_back(chunk);
-                    }
-                    rem -= chunk;
-                }
+        if queue.packet_mode == enabled {
+            return Ok(());
+        }
+        let mut packets = VecDeque::new();
+        if enabled {
+            packets
+                .try_reserve(queue.count.div_ceil(PIPE_BUF))
+                .map_err(|_| ENOMEM)?;
+            let mut remaining = queue.count;
+            while remaining != 0 {
+                let chunk = remaining.min(PIPE_BUF);
+                packets.push_back(chunk);
+                remaining -= chunk;
             }
         }
+        queue.packets = packets;
+        queue.packet_mode = enabled;
+        Ok(())
     }
 
     pub(super) fn resize(
