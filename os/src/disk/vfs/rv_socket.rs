@@ -542,19 +542,20 @@ impl FileState {
             } else {
                 None
             };
-            self.pipes
-                .peek_stream(&self.ram.borrow(), stream.receive, &mut bytes, nonblock)
-                .and_then(|count| {
-                    buffers.scatter::<U>(&bytes[..count])?;
-                    if let Some(from) = from {
-                        from.store::<U>(&[], 0)?;
-                    }
-                    if flags & MSG_PEEK == 0 {
-                        self.pipes
-                            .consume(&mut self.ram.borrow_mut(), stream.receive, count);
-                    }
-                    Ok(count)
-                })
+            let peeked =
+                self.pipes
+                    .peek_stream(&self.ram.borrow(), stream.receive, &mut bytes, nonblock);
+            peeked.and_then(|count| {
+                buffers.scatter::<U>(&bytes[..count])?;
+                if let Some(from) = from {
+                    from.store::<U>(&[], 0)?;
+                }
+                if flags & MSG_PEEK == 0 {
+                    self.pipes
+                        .consume(&mut self.ram.borrow_mut(), stream.receive, count);
+                }
+                Ok(count)
+            })
         };
         match result {
             Ok(count) => Ok(Some(Attempt::Done(count))),
