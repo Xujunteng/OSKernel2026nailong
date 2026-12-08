@@ -471,7 +471,7 @@ impl FileState {
             }
         }
         if workspace.is_some() && workspace == self.workspace {
-            for mount in self.tmpfs.iter() {
+            for mount in &self.tmpfs {
                 self.ram.borrow_mut().remove_mount(mount.root);
             }
         }

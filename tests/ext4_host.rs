@@ -2776,3 +2776,51 @@ fn sparse_file_offsets_and_short_writes_preserve_pages_on_enospc() {
     assert_eq!(call(46, [3, 0, 0, 0, 0, 0]), 0);
     assert_eq!(files.memory().free * PAGE, capacity);
 }
+
+#[test]
+fn fifo_poll_tracks_each_open_and_preserves_data_until_the_last_close() {
+    use vfs::User;
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    HostUser::store(8, b"fifo\0").unwrap();
+    HostUser::store(16, b"abc").unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, a, b, c| files.syscall::<HostUser, _>(&mut fs, id, [a, b, c, 0, 0, 0]);
+    assert_eq!(call(33, cwd, 8, 0o010666), 0);
+    assert_eq!(call(56, cwd, 8, 0o4000), 3);
+    assert_eq!(call(56, cwd, 8, 0o4000), 4);
+
+    let poll = |fd: i32, events: u16| {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&fd.to_le_bytes());
+        bytes[4..6].copy_from_slice(&events.to_le_bytes());
+        HostUser::store(24, &bytes).unwrap();
+    };
+    // Linux suppresses HUP for a nonblocking reader that has never seen a writer.
+    poll(3, 1);
+    assert_eq!(call(73, 24, 1, 64), 0);
+    assert_eq!(call(63, 3, 32, 3), 0);
+    assert_eq!(call(56, cwd, 8, 0o4001), 5);
+    assert_eq!(call(63, 3, 32, 3), -11);
+    assert_eq!(call(57, 3, 0, 0), 0);
+    assert_eq!(call(64, 5, 16, 3), 3);
+    assert_eq!(call(57, 5, 0, 0), 0);
+    poll(4, 1);
+    assert_eq!(call(73, 24, 1, 64), 1);
+    USER.with_borrow(|user| assert_eq!(&user[30..32], &[0x11, 0])); // POLLIN | POLLHUP
+    assert_eq!(call(63, 4, 32, 3), 3);
+    USER.with_borrow(|user| assert_eq!(&user[32..35], b"abc"));
+    assert_eq!(call(63, 4, 32, 3), 0);
+    assert_eq!(call(57, 4, 0, 0), 0);
+
+    assert_eq!(call(56, cwd, 8, 0o4002), 3);
+    assert_eq!(call(63, 3, 32, 3), -11);
+    assert_eq!(call(64, 3, 16, 3), 3);
+    assert_eq!(call(63, 3, 32, 3), 3);
+    assert_eq!(call(56, cwd, 8, 0o4001), 4);
+    assert_eq!(call(57, 3, 0, 0), 0);
+    assert_eq!(call(64, 4, 16, 3), -32);
+}

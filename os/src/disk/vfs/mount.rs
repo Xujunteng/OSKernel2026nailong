@@ -7,6 +7,7 @@ use super::{
 
 const MS_RDONLY: usize = 1;
 const MS_REMOUNT: usize = 32;
+const TMPFS_FLAGS: usize = MS_RDONLY | 2 | 4 | MS_REMOUNT | 32768;
 const TMPFS_MOUNTS: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -135,12 +136,15 @@ impl FileState {
         flags: usize,
         options: usize,
     ) -> Result<usize> {
-        const ACCEPTED: usize = MS_RDONLY | 2 | 4 | 8 | MS_REMOUNT | 1024 | 2048 | 4096 | 2097152;
+        const ACCEPTED: usize = TMPFS_FLAGS | 8 | 1024 | 2048 | 4096 | 2097152;
         if flags & !ACCEPTED != 0 {
             return Err(EINVAL);
         }
         let mut path = [0; MAX_PATH];
         if flags & MS_REMOUNT != 0 {
+            if flags & !TMPFS_FLAGS != 0 {
+                return Err(EINVAL);
+            }
             let cwd = self.processes[self.active].cwd;
             let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
             if options != 0 && !U::path(options, &mut path)?.is_empty() {
@@ -154,7 +158,15 @@ impl FileState {
             _ => return Err(ENODEV),
         };
         let mut fat_device = None;
-        if !tmpfs {
+        if tmpfs {
+            if flags & !TMPFS_FLAGS != 0 {
+                return Err(EINVAL);
+            }
+        } else {
+            // Preserve the original VFAT flag set.
+            if flags & 32768 != 0 {
+                return Err(EINVAL);
+            }
             if self.mount.get_mut().covered != 0 {
                 return Err(EBUSY);
             }
@@ -294,7 +306,7 @@ impl FileState {
                 b" vfat ro 0 0\n"
             });
         }
-        for mount in self.tmpfs.iter() {
+        for mount in &self.tmpfs {
             if view.len == view.output.len() {
                 break;
             }
