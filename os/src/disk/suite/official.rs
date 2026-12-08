@@ -29,6 +29,7 @@ const ORDER: &[&str] = &[
     "libcbench",
     "netperf",
     "cyclictest",
+    "lmbench",
     "ltp",
     "unixbench",
 ];
@@ -82,13 +83,10 @@ pub(crate) fn discover<R: ext4::ReadAt>(
         })?;
     }
     scripts.sort_by_key(|script| {
-        let priority = ORDER
+        ORDER
             .iter()
             .position(|&group| group == script.group)
-            .unwrap_or(ORDER.len());
-        // Both libc suites can take several minutes. Earlier groups should
-        // get their turn before lmbench consumes the outer QEMU budget.
-        (script.group == "lmbench", priority)
+            .unwrap_or(ORDER.len())
     });
     Ok(scripts)
 }
@@ -142,9 +140,9 @@ pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outc
                 "libctest" => 360_000,
                 "iozone" => 240_000,
                 "cyclictest" => 180_000,
-                // Each lmbench command calibrates independently. Use the
-                // budget exercised by the original-script replay.
-                "lmbench" => 2_500_000,
+                // The guest deadline leaves headroom under the 450 s host target.
+                // See docs/integration-2700-stage1.md for the QEMU timing evidence.
+                "lmbench" => 430_000,
                 "ltp" | "unixbench" => 120_000,
                 _ => 60_000,
             },
