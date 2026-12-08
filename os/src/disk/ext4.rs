@@ -169,6 +169,8 @@ pub struct Metadata {
     pub size: u64,
     pub uid: u32,
     pub gid: u32,
+    // Linux new_encode_dev layout: 12-bit major and 20-bit minor.
+    pub rdev: u32,
     pub links: u16,
     pub blocks: u64,
     pub atime: (i64, u32),
@@ -187,6 +189,13 @@ impl Metadata {
 
     pub fn is_symlink(self) -> bool {
         self.mode & 0xf000 == 0xa000
+    }
+
+    pub(crate) fn device(self) -> Option<(u32, u32)> {
+        matches!(self.mode & 0xf000, 0x2000 | 0x6000).then_some((
+            (self.rdev >> 8) & 0xfff,
+            (self.rdev & 0xff) | ((self.rdev >> 12) & 0xfff00),
+        ))
     }
 }
 
@@ -586,7 +595,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
         }
         let mode = u16le(&raw, 0);
         let blocks = u64::from(u32le(&raw, 0x1c)) | (u64::from(u16le(&raw, 0x74)) << 32);
-        let data = raw[0x28..0x64].try_into().unwrap();
+        let data: [u8; 60] = raw[0x28..0x64].try_into().unwrap();
         Ok(Inode {
             metadata: Metadata {
                 inode: number,
@@ -594,6 +603,14 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                 size: u64::from(u32le(&raw, 4)) | (u64::from(u32le(&raw, 0x6c)) << 32),
                 uid: u32::from(u16le(&raw, 2)) | (u32::from(u16le(&raw, 0x78)) << 16),
                 gid: u32::from(u16le(&raw, 0x18)) | (u32::from(u16le(&raw, 0x7a)) << 16),
+                rdev: if matches!(mode & 0xf000, 0x2000 | 0x6000) {
+                    // EXT4 uses the first word for legacy 8:8 device IDs
+                    // and the second word for the generic Linux encoding.
+                    let old = u32le(&data, 0);
+                    if old == 0 { u32le(&data, 4) } else { old }
+                } else {
+                    0
+                },
                 links: u16le(&raw, 0x1a),
                 blocks,
                 atime: inode_time(&raw, 0x08, 0x8c),

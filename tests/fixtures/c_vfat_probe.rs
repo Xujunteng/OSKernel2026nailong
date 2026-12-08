@@ -65,7 +65,7 @@ fn read_at(fd: usize, out: &mut [u8], offset: usize) -> isize {
 }
 
 fn mounts(expected: &[u8], step: usize) {
-    let fd = open(c"/proc/mounts", 0);
+    let fd = open(c"/proc/self/mounts", 0);
     if fd < 0 {
         finish(step);
     }

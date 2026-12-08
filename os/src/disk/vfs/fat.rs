@@ -367,6 +367,7 @@ impl Node {
             size: u64::from(self.size),
             uid: 0,
             gid: 0,
+            rdev: 0,
             links: if self.directory { 2 } else { 1 },
             blocks: u64::from(self.size).div_ceil(volume.cluster_bytes)
                 * (volume.cluster_bytes / SECTOR),

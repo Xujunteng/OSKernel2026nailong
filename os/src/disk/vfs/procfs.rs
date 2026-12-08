@@ -8,19 +8,23 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 pub(super) const ROOT: u32 = FIRST_INODE - 2;
 pub(super) const MOUNTS: u32 = FIRST_INODE - 1;
 const MEMINFO: u32 = ROOT - 1;
-// Four inode numbers per PID: directory, stat, cmdline and exe.
-const STRIDE: u32 = 4;
 const SYS: u32 = MEMINFO - 1;
 const KERNEL: u32 = SYS - 1;
 const PID_MAX: u32 = KERNEL - 1;
 pub(super) const TAINTED: u32 = PID_MAX - 1;
 const SELF: u32 = TAINTED - 1;
+const CPUINFO: u32 = SELF - 1;
 // Boot-global sticky flags. Resetting the test workspace does not clear them.
 static TAINT: AtomicUsize = AtomicUsize::new(0);
-const EXE: u32 = 3;
-pub(super) const FIRST: u32 = SELF - STRIDE * (PROC_PID_MAX as u32 - 1);
+// Reserve one directory and five entries for each valid PID. The range
+// depends on the PID limit, independently of the open file-table capacity.
+const STRIDE: u32 = 6;
+pub(super) const FIRST: u32 = CPUINFO - STRIDE * (PROC_PID_MAX as u32 - 1);
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
+const EXE: u32 = 3;
+const STATUS: u32 = 4;
+const PID_MOUNTS: u32 = 5;
 
 pub(super) fn is_proc(inode: u32) -> bool {
     (FIRST..=MOUNTS).contains(&inode)
@@ -28,6 +32,10 @@ pub(super) fn is_proc(inode: u32) -> bool {
 
 fn dir_inode(pid: u32) -> u32 {
     FIRST + STRIDE * (pid - 1)
+}
+
+pub(super) fn is_mounts(inode: u32) -> bool {
+    inode == MOUNTS || (FIRST..CPUINFO).contains(&inode) && (inode - FIRST) % STRIDE == PID_MOUNTS
 }
 
 fn decimal(mut pid: u32, buf: &mut [u8; 10]) -> &[u8] {
@@ -116,6 +124,32 @@ impl ProcStat {
             out.append(if field == 38 { b" 17" } else { b" 0" });
         }
         out.append(b"\n");
+        out.len
+    }
+
+    fn write_status(&self, data: &mut [u8]) -> usize {
+        let mut out = StatBuffer { data, len: 0 };
+        out.append(b"Name:\t");
+        for byte in self.comm.into_iter().take_while(|&byte| byte != 0) {
+            match byte {
+                b'\n' => out.append(b"\\n"),
+                b'\\' => out.append(b"\\\\"),
+                _ => out.append(&[byte]),
+            }
+        }
+        let state = match self.state {
+            b'R' => "R (running)",
+            b'S' => "S (sleeping)",
+            b'T' => "T (stopped)",
+            b'Z' => "Z (zombie)",
+            _ => "?", // Publishers supply one of the scheduler states above.
+        };
+        write!(
+            out,
+            "\nState:\t{state}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nThreads:\t{}\n",
+            self.pid, self.pid, self.ppid, self.threads
+        )
+        .unwrap();
         out.len
     }
 }
@@ -211,16 +245,15 @@ impl Processes {
         parent: u32,
         name: &[u8],
         has_memory: bool,
-        active: usize,
+        current_pid: u32,
     ) -> Result<u32> {
         if parent == ROOT {
             return match name {
                 b".." => Ok(ext4::ROOT),
                 b"mounts" => Ok(MOUNTS),
+                b"cpuinfo" => Ok(CPUINFO),
                 b"sys" => Ok(SYS),
-                b"self" if self.images[active].exe.is_some() && self.images[active].pid != 0 => {
-                    Ok(SELF)
-                }
+                b"self" if self.has_pid(current_pid) => Ok(SELF),
                 b"meminfo" if has_memory => Ok(MEMINFO),
                 [b'1'..=b'9', ..] => {
                     let pid = core::str::from_utf8(name)
@@ -251,12 +284,18 @@ impl Processes {
         match name {
             b".." => Ok(ROOT),
             b"exe" if self.executable(parent + EXE).is_some() => Ok(parent + EXE),
-            b"stat" | b"cmdline"
+            b"mounts" => Ok(parent + PID_MOUNTS),
+            b"stat" | b"status" | b"cmdline"
                 if let Ok(task) = self.task((parent - FIRST) / STRIDE + 1)
                     && task.stat.state != 0
-                    && (name == b"stat" || self.has_cmdline(task)) =>
+                    && (name != b"cmdline" || self.has_cmdline(task)) =>
             {
-                Ok(parent + if name == b"stat" { STAT } else { CMDLINE })
+                Ok(parent
+                    + match name {
+                        b"stat" => STAT,
+                        b"status" => STATUS,
+                        _ => CMDLINE,
+                    })
             }
             _ => Err(ENOENT),
         }
@@ -280,7 +319,7 @@ impl Processes {
 
     pub(super) fn executable(&self, inode: u32) -> Option<ExecIdentity> {
         let index = inode.checked_sub(FIRST)?;
-        if inode >= SELF || index % STRIDE != EXE {
+        if inode >= CPUINFO || index % STRIDE != EXE {
             return None;
         }
         let pid = index / STRIDE + 1;
@@ -290,14 +329,17 @@ impl Processes {
     pub(super) fn self_target(
         &self,
         inode: u32,
-        active: usize,
+        current_pid: u32,
         output: &mut [u8],
     ) -> Option<Result<usize>> {
         if inode != SELF {
             return None;
         }
         let mut number = [0; 10];
-        let value = decimal(self.images[active].pid, &mut number);
+        if !self.has_pid(current_pid) {
+            return Some(Err(ENOENT));
+        }
+        let value = decimal(current_pid, &mut number);
         Some(
             output
                 .get_mut(..value.len())
@@ -346,22 +388,25 @@ impl Processes {
         let (mode, links, size) = match inode {
             ROOT | SYS => (0o40555, 3, 0),
             KERNEL => (0o40555, 2, 0),
-            MOUNTS | MEMINFO | PID_MAX => (0o100444, 1, 0),
+            MOUNTS | MEMINFO | PID_MAX | CPUINFO => (0o100444, 1, 0),
             TAINTED => (0o100644, 1, 0),
             SELF => (0o120777, 1, 0),
             _ if self.executable(inode).is_some() => (0o120777, 1, 0),
             _ => {
                 let pid = (inode - FIRST) / STRIDE + 1;
-                if (inode - FIRST).is_multiple_of(STRIDE) && self.has_pid(pid) {
+                let entry = (inode - FIRST) % STRIDE;
+                if entry == 0 && self.has_pid(pid) {
                     (0o40555, 2, 0)
-                } else if self.task(pid).is_ok_and(|task| {
-                    task.stat.state != 0
-                        && match (inode - FIRST) % STRIDE {
-                            STAT => true,
-                            CMDLINE => self.has_cmdline(task),
-                            _ => false,
-                        }
-                }) {
+                } else if (entry == PID_MOUNTS && self.has_pid(pid))
+                    || self.task(pid).is_ok_and(|task| {
+                        task.stat.state != 0
+                            && match entry {
+                                STAT | STATUS => true,
+                                CMDLINE => self.has_cmdline(task),
+                                _ => false,
+                            }
+                    })
+                {
                     (0o100444, 1, 0) // Linux proc process files report st_size 0.
                 } else {
                     return Err(ENOENT);
@@ -374,6 +419,7 @@ impl Processes {
             size,
             uid: 0,
             gid: 0,
+            rdev: 0,
             links,
             blocks: 0,
             atime: (0, 0),
@@ -389,26 +435,19 @@ impl Processes {
         output: &mut [u8],
         memory: impl FnOnce() -> super::memory::MemoryPages,
     ) -> Result<usize> {
-        let mut text = [0; 512]; // Bounded proc records: meminfo or one 52-field pid/stat.
-        let data = if inode == MEMINFO {
+        let mut text = [0; 512]; // Bounded proc records, including one online CPU.
+        let data = if matches!(inode, MEMINFO | CPUINFO | PID_MAX | TAINTED) {
             let mut out = StatBuffer {
                 data: &mut text,
                 len: 0,
             };
-            memory().write_meminfo(&mut out).unwrap();
-            let len = out.len;
-            &text[..len]
-        } else if matches!(inode, PID_MAX | TAINTED) {
-            let value = if inode == PID_MAX {
-                PROC_PID_MAX
-            } else {
-                TAINT.load(Ordering::Relaxed)
-            };
-            let mut out = StatBuffer {
-                data: &mut text,
-                len: 0,
-            };
-            writeln!(out, "{value}").unwrap();
+            match inode {
+                MEMINFO => memory().write_meminfo(&mut out),
+                CPUINFO => write_cpuinfo(&mut out),
+                PID_MAX => writeln!(out, "{PROC_PID_MAX}"),
+                _ => writeln!(out, "{}", TAINT.load(Ordering::Relaxed)),
+            }
+            .unwrap();
             let len = out.len;
             &text[..len]
         } else if matches!(inode, ROOT | SYS | KERNEL) {
@@ -418,6 +457,10 @@ impl Processes {
             match (inode - FIRST) % STRIDE {
                 STAT => {
                     let len = task.stat.write(&mut text);
+                    &text[..len]
+                }
+                STATUS => {
+                    let len = task.stat.write_status(&mut text);
                     &text[..len]
                 }
                 CMDLINE if task.stat.state == b'Z' => &[][..],
@@ -436,7 +479,7 @@ impl Processes {
         dir: u32,
         mut next: u64,
         has_memory: bool,
-        active: usize,
+        current_pid: u32,
         mut emit: impl FnMut(u32, u8, &[u8], u64) -> bool,
     ) -> u64 {
         let task = if dir == ROOT {
@@ -451,7 +494,8 @@ impl Processes {
                 (MOUNTS, 8, b"mounts", true),
                 (SYS, 4, b"sys", true),
                 (MEMINFO, 8, b"meminfo", has_memory),
-                (SELF, 10, b"self", self.images[active].exe.is_some()),
+                (SELF, 10, b"self", self.has_pid(current_pid)),
+                (CPUINFO, 8, b"cpuinfo", true),
             ]
         } else if dir == SYS {
             &[
@@ -483,6 +527,13 @@ impl Processes {
                     task.is_some_and(|t| t.stat.state != 0 && self.has_cmdline(t)),
                 ),
                 (dir + EXE, 10, b"exe", self.executable(dir + EXE).is_some()),
+                (
+                    dir + STATUS,
+                    8,
+                    b"status",
+                    task.is_some_and(|t| t.stat.state != 0),
+                ),
+                (dir + PID_MOUNTS, 8, b"mounts", true),
             ]
         };
         for (i, &(inode, kind, name, enabled)) in entries.iter().enumerate().skip(next as usize) {
@@ -511,6 +562,18 @@ impl Processes {
             }
         }
         next
+    }
+}
+
+fn write_cpuinfo(out: &mut impl Write) -> fmt::Result {
+    #[cfg(target_arch = "riscv64")]
+    return crate::device_tree::write_cpuinfo(out);
+    #[cfg(target_arch = "loongarch64")]
+    return crate::la::constant_clock::write_cpuinfo(out);
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    {
+        let _ = out;
+        Ok(())
     }
 }
 
@@ -610,13 +673,13 @@ impl FileState {
         slot: usize,
         (pid, ppid): (usize, usize),
         (pgid, sid): (i32, i32),
-        state: u8,
+        (state, threads): (u8, usize),
         user_ticks: u64,
         start_ticks: u64,
     ) {
         debug_assert!(pid < PROC_PID_MAX && ppid < PROC_PID_MAX);
         let task = &mut self.proc.tasks[slot].stat;
-        task.threads = 1;
+        task.threads = threads;
         task.pid = pid as u32;
         task.ppid = ppid as u32;
         task.pgid = pgid;

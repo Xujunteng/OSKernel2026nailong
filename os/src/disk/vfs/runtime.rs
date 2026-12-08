@@ -35,6 +35,7 @@ impl RuntimeFile {
             size: self.bytes.len() as u64,
             uid: 0,
             gid: 0,
+            rdev: 0,
             links: 1,
             blocks: self.bytes.len().div_ceil(512) as u64,
             atime: (0, 0),

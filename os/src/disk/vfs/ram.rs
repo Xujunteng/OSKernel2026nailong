@@ -284,6 +284,7 @@ struct Node {
     links: u16,
     uid: u32,
     gid: u32,
+    rdev: u32,
     size: usize,
     mapping_id: u64,
     mappings: usize,
@@ -302,6 +303,7 @@ impl Node {
         links: 0,
         uid: 0,
         gid: 0,
+        rdev: 0,
         size: 0,
         mapping_id: 0,
         mappings: 0,
@@ -575,6 +577,19 @@ impl Ram {
         self.get(inode).map_or(0, |node| node.mount)
     }
 
+    pub(super) fn add_device(
+        &mut self,
+        parent: u32,
+        name: &[u8],
+        mode: u16,
+        rdev: u32,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        let inode = self.add(parent, name, mode, now)?;
+        self.nodes[Self::index(inode)?].rdev = rdev;
+        Ok(inode)
+    }
+
     pub(super) fn add_mount(&mut self, mode: u16, now: Option<(i64, u32)>) -> Result<u32> {
         // A mount root has an inode but no name in the underlying namespace.
         let inode = self.add(0, b"", 0o040000 | mode, now)?;
@@ -838,6 +853,7 @@ impl Ram {
             size: node.size as u64,
             uid: node.uid,
             gid: node.gid,
+            rdev: node.rdev,
             links,
             blocks: node.pages.len() as u64 * (BLOCK as u64 / 512),
             atime: node.times[0],
@@ -920,6 +936,53 @@ impl Ram {
             done += count;
         }
         Ok(len)
+    }
+
+    /// Copy an unmapped file directly to userspace. A mapped file may alias
+    /// the destination, so the caller must use its staging buffer for it.
+    pub(super) fn read_user<U: super::User>(
+        &self,
+        inode: u32,
+        offset: u64,
+        address: usize,
+        len: usize,
+    ) -> Result<Option<usize>> {
+        static ZERO: [u8; BLOCK] = [0; BLOCK];
+        let node = self.get(inode)?;
+        if node.mappings != 0 {
+            return Ok(None);
+        }
+        let offset = usize::try_from(offset).map_err(|_| EINVAL)?;
+        let len = len.min(node.size.saturating_sub(offset));
+        let mut done = 0;
+        while done < len {
+            let position = offset + done;
+            let within = position % BLOCK;
+            let start = done;
+            let end = done + (BLOCK - within).min(len - done);
+            let mut store = |page: &[u8; BLOCK]| -> Result<()> {
+                while done < end {
+                    let dst = address.checked_add(done).ok_or(super::EFAULT)?;
+                    let count = (end - done).min(BLOCK - dst % BLOCK);
+                    let page_start = within + (done - start);
+                    U::store(dst, &page[page_start..page_start + count])?;
+                    done += count;
+                }
+                Ok(())
+            };
+            let status = if let Some(slot) = node.page(position / BLOCK) {
+                self.pool.edit(slot, |page| store(page))
+            } else {
+                store(&ZERO)
+            };
+            if let Err(error) = status {
+                if done == 0 {
+                    return Err(error);
+                }
+                break;
+            }
+        }
+        Ok(Some(done))
     }
 
     pub(super) fn write(&mut self, inode: u32, offset: u64, input: &[u8]) -> Result<usize> {

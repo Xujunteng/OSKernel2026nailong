@@ -17,6 +17,7 @@ pub(super) fn metadata(slot: usize) -> Metadata {
         size: 0,
         uid: 0,
         gid: 0,
+        rdev: 0,
         links: 1,
         blocks: 0,
         atime: (0, 0),

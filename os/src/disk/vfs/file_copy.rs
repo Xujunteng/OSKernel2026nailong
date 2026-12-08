@@ -103,6 +103,11 @@ impl FileState {
         let (Object::Node(source), Object::Node(target)) = (input.object, output.object) else {
             return Err(EINVAL);
         };
+        // Discard bytes via the registered driver even when opened by an alias.
+        let target = output
+            .device
+            .filter(|&device| rtc::is_memory_device(device))
+            .unwrap_or(target);
         let metadata = self.metadata(fs, source)?;
         if !metadata.is_file() {
             return Err(EINVAL);

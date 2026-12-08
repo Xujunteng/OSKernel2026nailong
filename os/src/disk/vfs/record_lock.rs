@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Linux POSIX byte-range locks share the process fd table's lifetime.
+//! Linux POSIX and open-file-description byte-range locks.
 use super::ext4::ReadAt;
 use super::{EBADF, EINVAL, FileState, Object, OpenFile, Result, User, ext4::Ext4, pipe::IoError};
 use alloc::vec::Vec;
@@ -7,7 +7,10 @@ use core::ops::Range;
 
 const F_GETLK: u32 = 5;
 const F_SETLK: u32 = 6;
-pub(crate) const F_SETLKW: u32 = 7;
+const F_SETLKW: u32 = 7;
+const F_OFD_GETLK: u32 = 36;
+const F_OFD_SETLK: u32 = 37;
+const F_OFD_SETLKW: u32 = 38;
 const END: u64 = i64::MAX as u64 + 1;
 const ENOLCK: isize = -37;
 
@@ -37,10 +40,25 @@ enum Kind {
     Unlock = 2,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Process(usize),
+    Description(usize),
+}
+
+impl Owner {
+    fn reporting_pid(self) -> i32 {
+        match self {
+            Self::Process(pid) => pid as i32,
+            Self::Description(_) => -1,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Lock {
     file: File,
-    owner: usize,
+    owner: Owner,
     kind: Kind,
     bytes: Range<u64>,
 }
@@ -64,6 +82,7 @@ impl Lock {
 struct Waiter {
     lock: Lock,
     tid: usize,
+    pid: usize,
     fd: usize,
     closed: bool,
 }
@@ -90,12 +109,15 @@ impl RecordLocks {
                     && (lock.kind == Kind::Write || other.kind == Kind::Write)
                     && other.overlaps(lock)
             })
-            .min_by_key(|other| (other.owner, other.bytes.start))
+            .min_by_key(|other| other.bytes.start)
     }
 
-    fn deadlocks(&self, owner: usize, mut blocker: usize) -> bool {
+    fn deadlocks(&self, owner: Owner, mut blocker: Owner) -> bool {
         // Linux also limits how far it follows a chain of blocked owners.
         for _ in 0..=10 {
+            if !matches!(blocker, Owner::Process(_)) {
+                break;
+            }
             if blocker == owner {
                 return true;
             }
@@ -161,14 +183,16 @@ impl RecordLocks {
         Ok(())
     }
 
-    pub(super) fn close(&mut self, owner: usize, fd: usize, slot: usize, file: OpenFile) -> bool {
+    pub(super) fn close(&mut self, pid: usize, fd: usize, slot: usize, file: OpenFile) -> bool {
         let identity = File::of(slot, file.object);
         let before = self.held.len();
-        self.held
-            .retain(|lock| lock.owner != owner || lock.file != identity);
+        self.held.retain(|lock| {
+            !(lock.file == identity && lock.owner == Owner::Process(pid)
+                || file.references == 1 && lock.owner == Owner::Description(slot))
+        });
         let mut wake = self.held.len() != before;
         for wait in &mut self.waiters {
-            if wait.lock.owner == owner && wait.fd == fd && !wait.closed {
+            if wait.pid == pid && wait.fd == fd && !wait.closed {
                 wait.closed = true;
                 wake = true;
             }
@@ -176,8 +200,8 @@ impl RecordLocks {
         wake
     }
 
-    pub(super) fn discard_waiters(&mut self, owner: usize) {
-        self.waiters.retain(|wait| wait.lock.owner != owner);
+    pub(super) fn discard_waiters(&mut self, pid: usize) {
+        self.waiters.retain(|wait| wait.pid != pid);
     }
 
     fn take_waiter(&mut self, tid: usize) -> Option<Waiter> {
@@ -199,12 +223,14 @@ impl FileState {
         arg: usize,
         thread: usize,
     ) -> core::result::Result<usize, IoError> {
-        let owner = self.processes[self.active].pid;
-        let tid = if thread == 0 { owner } else { thread };
+        let pid = self.processes[self.active].pid;
+        let tid = if thread == 0 { pid } else { thread };
+        let query = matches!(command, F_GETLK | F_OFD_GETLK);
+        let ofd = matches!(command, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW);
         // LP64 struct flock is 32 bytes, including padding. On GETLK without
         // a conflict, preserve all fields other than l_type.
         let mut bytes = [0; 32];
-        let lock = if command == F_SETLKW
+        let lock = if is_blocking_record_lock(command)
             && let Some(wait) = self.record_locks.take_waiter(tid)
         {
             if wait.closed {
@@ -214,10 +240,13 @@ impl FileState {
         } else {
             let (slot, file) = self.open_file(fd)?;
             U::load(arg, &mut bytes)?;
+            if ofd && bytes[24..28] != [0; 4] {
+                return Err(EINVAL.into());
+            }
             let kind = match i16::from_le_bytes(bytes[..2].try_into().unwrap()) {
                 0 => Kind::Read,
                 1 => Kind::Write,
-                2 if command != F_GETLK => Kind::Unlock,
+                2 if !query => Kind::Unlock,
                 _ => return Err(EINVAL.into()),
             };
             let base = match i16::from_le_bytes(bytes[2..4].try_into().unwrap()) {
@@ -232,20 +261,22 @@ impl FileState {
             let offset = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
             let len = i64::from_le_bytes(bytes[16..24].try_into().unwrap());
             let range = lock_range(base, offset, len)?;
-            if command != F_GETLK
-                && matches!((kind, file.flags & 3), (Kind::Read, 1) | (Kind::Write, 0))
-            {
+            if !query && matches!((kind, file.flags & 3), (Kind::Read, 1) | (Kind::Write, 0)) {
                 return Err(EBADF.into());
             }
             Lock {
                 file: File::of(slot, file.object),
-                owner,
+                owner: if ofd {
+                    Owner::Description(slot)
+                } else {
+                    Owner::Process(pid)
+                },
                 kind,
                 bytes: range,
             }
         };
 
-        if command == F_GETLK {
+        if query {
             let kind = if let Some(other) = self.record_locks.conflict(&lock) {
                 bytes[2..4].copy_from_slice(&0i16.to_le_bytes()); // SEEK_SET
                 bytes[8..16].copy_from_slice(&(other.bytes.start as i64).to_le_bytes());
@@ -255,7 +286,7 @@ impl FileState {
                     other.bytes.end - other.bytes.start
                 };
                 bytes[16..24].copy_from_slice(&(len as i64).to_le_bytes());
-                bytes[24..28].copy_from_slice(&(other.owner as i32).to_le_bytes());
+                bytes[24..28].copy_from_slice(&other.owner.reporting_pid().to_le_bytes());
                 other.kind
             } else {
                 Kind::Unlock
@@ -268,10 +299,10 @@ impl FileState {
         if lock.kind != Kind::Unlock
             && let Some(other) = self.record_locks.conflict(&lock)
         {
-            if command == F_SETLK {
+            if !is_blocking_record_lock(command) {
                 return Err((-11).into()); // EAGAIN
             }
-            if self.record_locks.deadlocks(owner, other.owner) {
+            if !ofd && self.record_locks.deadlocks(lock.owner, other.owner) {
                 return Err((-35).into()); // EDEADLK
             }
             self.record_locks
@@ -281,6 +312,7 @@ impl FileState {
             self.record_locks.waiters.push(Waiter {
                 lock,
                 tid,
+                pid,
                 fd,
                 closed: false,
             });
@@ -293,7 +325,14 @@ impl FileState {
 }
 
 pub(super) fn is_record_lock(command: u32) -> bool {
-    matches!(command, F_GETLK | F_SETLK | F_SETLKW)
+    matches!(
+        command,
+        F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW
+    )
+}
+
+pub(crate) fn is_blocking_record_lock(command: u32) -> bool {
+    matches!(command, F_SETLKW | F_OFD_SETLKW)
 }
 
 fn lock_range(base: u64, offset: i64, len: i64) -> Result<Range<u64>> {

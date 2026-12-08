@@ -40,7 +40,7 @@ mod ram;
 #[path = "vfs/record_lock.rs"]
 mod record_lock;
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-pub(crate) use record_lock::F_SETLKW;
+pub(crate) use record_lock::is_blocking_record_lock;
 #[path = "vfs/rename.rs"]
 mod rename;
 #[path = "vfs/rtc.rs"]
@@ -67,6 +67,7 @@ type Result<T> = core::result::Result<T, isize>;
 
 const ENOENT: isize = -2;
 const EIO: isize = -5;
+const ENXIO: isize = -6;
 const EBADF: isize = -9;
 const EFAULT: isize = -14;
 const EBUSY: isize = -16;
@@ -173,6 +174,8 @@ enum AdvisoryLock {
 #[derive(Clone, Copy)]
 struct OpenFile {
     object: Object,
+    // The registered driver of a character device, distinct from its inode.
+    device: Option<u32>,
     flags: usize,
     offset: u64,
     references: usize,
@@ -753,7 +756,7 @@ impl FileState {
             24 => Err(EINVAL),
             25 => self.fcntl::<U>(a, b, c),
             29 => self.ioctl::<U>(a, b, c),
-            33 => self.mknod::<U, R>(fs, a, b, c as u16),
+            33 => self.mknod::<U, R>(fs, a, b, c as u16, d as u32),
             34 => self.mkdir::<U, R>(fs, a, b, c as u16),
             35 => self.unlink::<U, R>(fs, a, b, c),
             36 => self.symlink_at::<U, R>(fs, a, b, c),
@@ -938,7 +941,7 @@ impl FileState {
         Ok(fd)
     }
 
-    fn install(&mut self, fd: usize, object: Object, flags: usize) {
+    fn install(&mut self, fd: usize, object: Object, flags: usize) -> usize {
         let slot = self
             .files
             .iter()
@@ -946,12 +949,14 @@ impl FileState {
             .expect("free description");
         self.files[slot] = Some(OpenFile {
             object,
+            device: None,
             flags: flags & !O_CLOEXEC,
             offset: 0,
             references: 1,
             advisory_lock: AdvisoryLock::Unlocked,
         });
         self.processes[self.active].descriptors[fd] = Some(Fd::new(slot, flags & O_CLOEXEC != 0));
+        slot
     }
 
     /// Linux flock belongs to the open description shared by dup and fork.
@@ -1198,7 +1203,7 @@ impl FileState {
             Object::PipeWrite(index) => self.pipes.events(index, false),
             Object::Fifo(end) => self.pipes.fifo_events(end),
             Object::UnixStream(stream) => stream.events(&self.pipes),
-            Object::Node(rtc::RTC0) => (0, 0),
+            Object::Node(_) if file.device == Some(rtc::RTC0) => (0, 0),
             // Regular files, console output and suite stdin (EOF) never block.
             Object::Node(_) | Object::Stdin | Object::Console => {
                 (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM, 0)
@@ -1333,7 +1338,7 @@ impl FileState {
             return self.metadata(
                 fs,
                 self.proc
-                    .lookup(parent, name, self.vm_memory.is_some(), self.active)?,
+                    .lookup(parent, name, self.vm_memory.is_some(), self.proc_pid())?,
             );
         }
         if parent >= FIRST_INODE
@@ -1529,6 +1534,18 @@ impl FileState {
         directory: bool,
         allow_fat: bool,
     ) -> Result<(u32, &'a [u8])> {
+        let (parent, name) = self.path_parent(fs, fd, path, directory)?;
+        self.check_writable_parent(parent, allow_fat)?;
+        Ok((parent, name))
+    }
+
+    fn path_parent<'a, R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        path: &'a str,
+        directory: bool,
+    ) -> Result<(u32, &'a [u8])> {
         if path.is_empty() {
             return Err(ENOENT);
         }
@@ -1556,15 +1573,14 @@ impl FileState {
         if name.len() > 255 {
             return Err(ENAMETOOLONG);
         }
-        // Creation, unlink and rename all enter through this parent lookup.
-        if procfs::is_proc(parent.inode)
-            || parent.inode == rtc::DEV
-            || (!allow_fat && fat::contains(parent.inode))
-        {
+        Ok((parent.inode, name.as_bytes()))
+    }
+
+    fn check_writable_parent(&self, inode: u32, allow_fat: bool) -> Result<()> {
+        if procfs::is_proc(inode) || inode == rtc::DEV || (!allow_fat && fat::contains(inode)) {
             return Err(EROFS);
         }
-        self.check_tmpfs_writable(parent.inode)?;
-        Ok((parent.inode, name.as_bytes()))
+        self.check_tmpfs_writable(inode)
     }
 
     fn ram_entry(&self, parent: u32, name: &[u8]) -> Result<ram::Entry> {
@@ -1727,7 +1743,7 @@ impl FileState {
         let Object::Node(inode) = file.object else {
             return Err(EINVAL);
         };
-        if size < 0 || file.flags & 3 == 0 {
+        if size < 0 || file.flags & 3 == 0 || file.device.is_some() {
             return Err(EINVAL);
         }
         self.resize_node::<U, R>(fs, inode, size as u64)?;
@@ -1878,14 +1894,19 @@ impl FileState {
         if file.mode & 0o170000 == fifo::S_IFIFO {
             return self.open_fifo(file.inode, fd, status, tid);
         }
+        if let Some(number) = file.device() {
+            let device = self.open_device(file, number)?;
+            if !rtc::is_memory_device(device) && flags & (3 | O_TRUNC) != 0 {
+                return Err(EROFS.into());
+            }
+            let slot = self.install(fd, Object::Node(file.inode), status);
+            self.files[slot].as_mut().expect("open description").device = Some(device);
+            return Ok(fd);
+        }
         if flags & (3 | O_TRUNC) != 0 {
             self.check_tmpfs_writable(file.inode)?;
         }
-        if !rtc::is_memory_device(file.inode)
-            && file.inode != procfs::TAINTED
-            && file.inode < FIRST_INODE
-            && flags & (3 | O_TRUNC) != 0
-        {
+        if file.inode != procfs::TAINTED && file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
             if !fat::contains(file.inode) || !self.mount.get_mut().writable() {
                 return Err(EROFS.into());
             }
@@ -1893,13 +1914,10 @@ impl FileState {
                 return Err((-13).into()); // EACCES
             }
         }
-        if !file.is_file() && !file.is_directory() && rtc::device_number(file.inode).is_none() {
+        if !file.is_file() && !file.is_directory() {
             return Err(EINVAL.into());
         }
-        if flags & O_TRUNC != 0
-            && !rtc::is_memory_device(file.inode)
-            && file.inode != procfs::TAINTED
-        {
+        if flags & O_TRUNC != 0 && file.inode != procfs::TAINTED {
             self.resize_node::<U, R>(fs, file.inode, 0)?;
         }
         self.install(fd, Object::Node(file.inode), status);
@@ -2036,11 +2054,12 @@ impl FileState {
         let Object::Node(inode) = file.object else {
             return Err(ESPIPE);
         };
-        if matches!(inode, rtc::RTC0 | rtc::URANDOM) {
-            return Err(ESPIPE);
-        }
-        if rtc::is_memory_device(inode) && whence <= 2 {
-            return Ok(0);
+        if let Some(device) = file.device {
+            return if rtc::is_memory_device(device) && whence <= 2 {
+                Ok(0)
+            } else {
+                Err(ESPIPE)
+            };
         }
         let meta = self.metadata(fs, inode)?;
         if meta.is_directory() && !(whence == 0 && delta == 0) && !(whence == 1 && delta == 0) {
@@ -2084,8 +2103,8 @@ impl FileState {
             Some(value) => value as u64,
             None => file.offset,
         };
-        if let Object::Node(inode) = file.object
-            && rtc::is_memory_device(inode)
+        if let Some(device) = file.device
+            && rtc::is_memory_device(device)
         {
             if write {
                 let count = len.min(MAX_RW_COUNT);
@@ -2095,7 +2114,7 @@ impl FileState {
                     Err(EFAULT.into())
                 };
             }
-            if inode == rtc::NULL {
+            if device == rtc::NULL {
                 return Ok(0);
             }
             let count = len.min(IO_BYTES);
@@ -2105,7 +2124,7 @@ impl FileState {
             return Ok(count);
         }
         if let Object::Node(inode) = file.object
-            && !matches!(inode, rtc::URANDOM | rtc::RTC0)
+            && file.device.is_none()
         {
             let meta = self.metadata(fs, inode)?;
             if meta.is_directory() {
@@ -2172,13 +2191,13 @@ impl FileState {
             }
             Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ESPIPE.into()),
             Object::UnixStream(_) => return Err(ESPIPE.into()),
-            Object::Node(rtc::URANDOM) => {
+            Object::Node(_) if file.device == Some(rtc::URANDOM) => {
                 if offset.is_some() {
                     return Err(ESPIPE.into());
                 }
                 return self.read_entropy::<U>(ptr, len).map_err(Into::into);
             }
-            Object::Node(rtc::RTC0) => {
+            Object::Node(_) if file.device == Some(rtc::RTC0) => {
                 // Raw RTC reads wait for interrupts. Only calendar ioctls are supported.
                 return Err((if offset.is_some() { ESPIPE } else { -95 }).into());
             }
@@ -2206,6 +2225,15 @@ impl FileState {
         if !write && inode <= fs.inode_limit() {
             let file = self.directory_index.get_mut().mapped_file(fs, inode)?;
             return Self::read_ext4::<U, R>(fs.storage(), &file, position, ptr, len);
+        }
+        if !write
+            && inode >= FIRST_INODE
+            && let Some(count) = self
+                .ram
+                .borrow()
+                .read_user::<U>(inode, position, ptr, len)?
+        {
+            return Ok(count);
         }
 
         let mut buffer = [0; IO_BYTES];
@@ -2317,7 +2345,8 @@ impl FileState {
                 .read(fs.storage(), inode, offset, output)
         } else if let Some(file) = self.runtime_file(inode) {
             Ok(file.read(offset, output))
-        } else if inode == procfs::MOUNTS {
+        } else if procfs::is_mounts(inode) {
+            self.proc.metadata(inode)?;
             self.read_mounts(fs, offset, output)
         } else if procfs::is_proc(inode) {
             self.proc.read(inode, offset, output, || self.memory())
@@ -2434,12 +2463,13 @@ impl FileState {
     }
 
     fn sync_file<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<usize> {
-        match self.open_file(fd)?.1.object {
+        let (_, file) = self.open_file(fd)?;
+        match file.object {
             Object::Node(inode) if fat::contains(inode) => {
                 self.mount.borrow().flush(fs.storage())?;
                 Ok(0)
             }
-            Object::Node(inode) if rtc::device_number(inode).is_none() => Ok(0),
+            Object::Node(_) if file.device.is_none() => Ok(0),
             _ => Err(EINVAL),
         }
     }
@@ -2498,7 +2528,7 @@ impl FileState {
                 inode,
                 next,
                 self.vm_memory.is_some(),
-                self.active,
+                self.proc_pid(),
                 &mut emit,
             );
         } else if inode == rtc::DEV {
@@ -2594,7 +2624,7 @@ impl FileState {
         if !meta.is_symlink() {
             return Err(EINVAL);
         }
-        if let Some(result) = self.proc.self_target(meta.inode, self.active, output) {
+        if let Some(result) = self.proc.self_target(meta.inode, self.proc_pid(), output) {
             return result;
         }
         if let Some(exe) = self.proc.executable(meta.inode) {
@@ -2608,6 +2638,11 @@ impl FileState {
         } else {
             fs.read_link(meta.inode, output).map_err(errno)
         }
+    }
+
+    fn proc_pid(&self) -> u32 {
+        let pid = self.processes[self.active].pid;
+        if pid < PROC_PID_MAX { pid as u32 } else { 0 }
     }
 
     #[inline(never)]
@@ -2777,10 +2812,7 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize>
     let mut bytes = [0; 128];
     let dev = (device & 0xff) | ((device & !0xff) << 12);
     bytes[..8].copy_from_slice(&u64::from(dev).to_le_bytes());
-    // The registered device numbers fit the low Linux major and minor fields.
-    if let Some((major, minor)) = rtc::device_number(meta.inode) {
-        bytes[32..40].copy_from_slice(&((u64::from(major) << 8) | u64::from(minor)).to_le_bytes());
-    }
+    bytes[32..40].copy_from_slice(&u64::from(meta.rdev).to_le_bytes());
     for (offset, value) in [
         (8, meta.inode as u64),
         (48, meta.size),
@@ -2811,7 +2843,7 @@ fn write_statx<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize
     let mut bytes = [0; 256];
     bytes[140..144].copy_from_slice(&device.to_le_bytes());
     // Linux statx writes the device major and minor as separate u32s.
-    if let Some((major, minor)) = rtc::device_number(meta.inode) {
+    if let Some((major, minor)) = meta.device() {
         bytes[128..132].copy_from_slice(&major.to_le_bytes());
         bytes[132..136].copy_from_slice(&minor.to_le_bytes());
     }

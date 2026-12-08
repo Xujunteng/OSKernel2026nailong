@@ -2,7 +2,10 @@
 //! Single-hart adapter for Linux file syscalls in the RV disk profile.
 use super::{
     DISK, ext4,
-    vfs::{F_SETLKW, FilePages, FileState, MappingSource, RamStorage, User, select::Select},
+    vfs::{
+        FilePages, FileState, MappingSource, RamStorage, User, is_blocking_record_lock,
+        select::Select,
+    },
 };
 use crate::mm::{self, UserAccess, UserStringError};
 use crate::sync::UPSafeCell;
@@ -236,7 +239,7 @@ fn poll_until(
 }
 
 fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
-    let lock_wait = id == 25 && args[1] as u32 == F_SETLKW;
+    let lock_wait = id == 25 && is_blocking_record_lock(args[1] as u32);
     let tid = if lock_wait || id == 56 {
         crate::task::current_task().unwrap().getpid()
     } else {

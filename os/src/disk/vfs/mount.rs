@@ -39,6 +39,8 @@ impl FileState {
     pub(super) fn filesystem_id(&self, inode: u32) -> u32 {
         if fat::contains(inode) {
             fat::FIRST
+        } else if procfs::is_proc(inode) {
+            procfs::ROOT
         } else if inode >= FIRST_INODE {
             self.ram.borrow().mount_root(inode)
         } else {

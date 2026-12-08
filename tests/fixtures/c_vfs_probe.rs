@@ -355,6 +355,35 @@ fn kernel_sysctls(cwd: usize) {
     expect(syscall(57, [dir, 0, 0, 0, 0]), 0, 98);
 }
 
+fn check_proc(cwd: usize, path: &core::ffi::CStr, expected: &[u8], present: bool, step: usize) {
+    let fd = syscall(56, [cwd, path.as_ptr() as usize, 0, 0, 0]);
+    if fd < 0 {
+        finish(step);
+    }
+    let mut text = [0; 640];
+    let count = syscall(
+        63,
+        [fd as usize, text.as_mut_ptr() as usize, text.len(), 0, 0],
+    );
+    let Some(text) = text.get(..count as usize) else {
+        finish(step);
+    };
+    let found = (0..text.len()).any(|start| {
+        text.get(start..)
+            .is_some_and(|suffix| suffix.starts_with(expected))
+    });
+    if text.is_empty() || found != present {
+        finish(step);
+    }
+    let mut extra = 0u8;
+    expect(
+        syscall(63, [fd as usize, &mut extra as *mut u8 as usize, 1, 0, 0]),
+        0,
+        step,
+    );
+    expect(syscall(57, [fd as usize, 0, 0, 0, 0]), 0, step);
+}
+
 fn mount_and_fifo(cwd: usize) {
     let target = c"/tmp/c-tmpfs".as_ptr() as usize;
     let kind = c"tmpfs".as_ptr() as usize;
@@ -369,6 +398,13 @@ fn mount_and_fifo(cwd: usize) {
     }
     expect(syscall(57, [original as usize, 0, 0, 0, 0]), 0, 152);
     expect(syscall(40, [0, target, kind, 0, 0]), 0, 153);
+    check_proc(
+        cwd,
+        c"/proc/self/mounts",
+        b"tmpfs /tmp/c-tmpfs tmpfs rw",
+        true,
+        200,
+    );
     expect(syscall(56, [cwd, covered, 0, 0, 0]), -2, 154);
     let fd = syscall(56, [cwd, inside, 0o102, 0o600, 0]);
     if fd < 0 {
@@ -381,6 +417,13 @@ fn mount_and_fifo(cwd: usize) {
     expect(syscall(38, [cwd, inside, cwd, outside, 0]), -18, 159);
     expect(syscall(57, [fd, 0, 0, 0, 0]), 0, 160);
     expect(syscall(40, [0, target, 0, 33, 0]), 0, 161);
+    check_proc(
+        cwd,
+        c"/proc/self/mounts",
+        b"tmpfs /tmp/c-tmpfs tmpfs ro",
+        true,
+        201,
+    );
     expect(syscall(48, [cwd, target, 2, 0, 0]), -30, 162);
     expect(syscall(56, [cwd, inside, 1, 0, 0]), -30, 163);
     expect(syscall(56, [cwd, covered, 0o102, 0o600, 0]), -30, 164);
@@ -416,6 +459,13 @@ fn mount_and_fifo(cwd: usize) {
         finish(181);
     }
     expect(syscall(40, [0, target, 0, 32, 0]), 0, 182);
+    check_proc(
+        cwd,
+        c"/proc/self/mounts",
+        b"tmpfs /tmp/c-tmpfs tmpfs rw",
+        true,
+        202,
+    );
 
     // A blocking opener must stay associated with the original FIFO across
     // wakeup, even if the peer has already written, unlinked and closed it.
@@ -455,6 +505,13 @@ fn mount_and_fifo(cwd: usize) {
     expect(syscall(56, [cwd, fifo, 0o4000, 0, 0]), -2, 194);
     expect(syscall(57, [reader, 0, 0, 0, 0]), 0, 195);
     expect(syscall(39, [target, 0, 0, 0, 0]), 0, 196);
+    check_proc(
+        cwd,
+        c"/proc/self/mounts",
+        b"tmpfs /tmp/c-tmpfs tmpfs rw",
+        false,
+        203,
+    );
     expect(syscall(56, [cwd, inside, 0, 0, 0]), -2, 197);
     expect(syscall(48, [cwd, covered, 2, 0, 0]), 0, 198);
     expect(syscall(49, [c"/".as_ptr() as usize, 0, 0, 0, 0]), 0, 199);
@@ -463,6 +520,12 @@ fn mount_and_fifo(cwd: usize) {
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     let cwd = -100isize as usize;
+    #[cfg(target_arch = "riscv64")]
+    let cpu = b"architecture\t: riscv64".as_slice();
+    #[cfg(target_arch = "loongarch64")]
+    let cpu = b"CPU Family\t\t: LoongArch".as_slice();
+    check_proc(cwd, c"/proc/cpuinfo", cpu, true, 204);
+    check_proc(cwd, c"/proc/self/status", b"Threads:\t1\n", true, 205);
     let mut missing_stat = [0u64; 16];
     expect(
         syscall(

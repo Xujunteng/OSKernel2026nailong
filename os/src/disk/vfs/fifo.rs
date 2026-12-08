@@ -21,11 +21,13 @@ impl FileState {
         fd: usize,
         ptr: usize,
         mode: u16,
+        device: u32,
     ) -> Result<usize> {
         let kind = match mode & 0o170000 {
             S_IFIFO => S_IFIFO,
             0 | 0o100000 => 0o100000,
-            0o020000 | 0o060000 | 0o140000 => return Err(-95), // EOPNOTSUPP
+            kind @ (0o020000 | 0o060000) => kind,
+            0o140000 => return Err(-95), // EOPNOTSUPP
             _ => return Err(EINVAL),
         };
         let mut buffer = [0; MAX_PATH];
@@ -36,10 +38,15 @@ impl FileState {
             Err(ENOENT) => (),
             Err(error) => return Err(error),
         }
-        self.ram.borrow_mut().add(
+        self.ram.borrow_mut().add_device(
             parent,
             name,
             kind | (mode & 0o7777 & !self.processes[self.active].umask),
+            if matches!(kind, 0o020000 | 0o060000) {
+                device
+            } else {
+                0
+            },
             U::realtime(),
         )?;
         Ok(0)

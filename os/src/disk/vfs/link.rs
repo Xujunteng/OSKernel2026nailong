@@ -30,10 +30,11 @@ impl FileState {
             self.resolve(fs, base, old, flags & AT_SYMLINK_FOLLOW != 0)?
         };
         let new = U::path(new_ptr, &mut buffer)?;
-        let (parent, name) = self.parent_and_name(fs, new_fd, new, true, true)?;
+        let (parent, name) = self.path_parent(fs, new_fd, new, true)?;
         if self.filesystem_id(source.inode) != self.filesystem_id(parent) {
             return Err(-18); // EXDEV
         }
+        self.check_writable_parent(parent, true)?;
         if fat::contains(parent) || source.is_directory() {
             return Err(-1); // EPERM
         }

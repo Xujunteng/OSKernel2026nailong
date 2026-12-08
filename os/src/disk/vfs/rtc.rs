@@ -58,6 +58,20 @@ pub(super) fn device_number(inode: u32) -> Option<(u32, u32)> {
 }
 
 impl FileState {
+    pub(super) fn open_device(&self, node: Metadata, number: (u32, u32)) -> Result<u32> {
+        let devices = self.rtc.ok_or(super::ENXIO)?;
+        if node.mode & 0xf000 != 0x2000 {
+            return Err(super::ENXIO); // Block nodes require a registered block driver.
+        }
+        match number {
+            (1, 3) => Ok(NULL),
+            (1, 5) => Ok(ZERO),
+            (1, 9) if devices.entropy.is_some() => Ok(URANDOM),
+            (MAJOR, 0) => Ok(RTC0),
+            _ => Err(super::ENXIO),
+        }
+    }
+
     #[cfg(any(target_arch = "loongarch64", test))]
     pub(crate) fn attach_rtc<R: ReadAt>(
         &mut self,
@@ -110,7 +124,7 @@ impl FileState {
         let (_, file) = self.open_file(fd)?;
         // Linux's command is unsigned int. musl may sign-extend its int when
         // placing RTC_RD_TIME in a 64-bit syscall register.
-        if !matches!(file.object, super::Object::Node(RTC0)) || request as u32 != RTC_RD_TIME {
+        if file.device != Some(RTC0) || request as u32 != RTC_RD_TIME {
             return Err(ENOTTY);
         }
         let device = self.rtc.ok_or(ENOTTY)?;
@@ -132,6 +146,7 @@ pub(super) fn metadata(inode: u32) -> Metadata {
         size: 0,
         uid: 0,
         gid: 0,
+        rdev: device_number(inode).map_or(0, |(major, minor)| major << 8 | minor),
         links: if directory { 2 } else { 1 },
         blocks: 0,
         atime: (0, 0),

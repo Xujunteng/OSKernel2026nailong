@@ -2195,7 +2195,13 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
     entries(root as usize, &[(b"proc", 4), (b"tmp", 4)]);
     entries(
         dir as usize,
-        &[(b".", 4), (b"..", 4), (b"mounts", 8), (b"sys", 4)],
+        &[
+            (b".", 4),
+            (b"..", 4),
+            (b"mounts", 8),
+            (b"sys", 4),
+            (b"cpuinfo", 8),
+        ],
     );
     entries(
         kernel as usize,
@@ -2206,6 +2212,90 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
         files.syscall::<HostUser, _>(&mut fs, 56, [dir as usize, 32, 0, 0, 0, 0]),
         -2
     );
+}
+
+#[test]
+fn ram_device_nodes_keep_type_and_device_number_separate_from_driver_access() {
+    use vfs::User;
+    const CWD: usize = -100isize as usize;
+    static mut POOL: vfs::FilePages = vfs::FilePages::new();
+    static RAM: vfs::RamStorage =
+        unsafe { vfs::RamStorage::new(&mut *core::ptr::addr_of_mut!(POOL)) };
+    static DEVICE_FILES: std::sync::Mutex<vfs::FileState> =
+        std::sync::Mutex::new(vfs::FileState::new(&RAM));
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = DEVICE_FILES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.attach_rtc(&mut fs, || None).unwrap();
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    for (address, name) in [(0, b"/tmp/zero-alias\0".as_slice()), (32, b"/tmp/blk\0")] {
+        HostUser::store(address, name).unwrap();
+    }
+    assert_eq!(call(33, [CWD, 0, 0o020666, 0x105, 0, 0]), 0);
+    let fd = call(56, [CWD, 0, 2, 0, 0, 0]);
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    HostUser::store(256, &[0x5a; 4]).unwrap();
+    assert_eq!(call(63, [fd, 256, 4, 0, 0, 0]), 4);
+    USER.with_borrow(|user| assert_eq!(&user[256..260], &[0; 4]));
+    assert_eq!(call(46, [fd, 1, 0, 0, 0, 0]), -22);
+    assert_eq!(call(80, [fd, 256, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| {
+        assert_eq!(
+            u32::from_le_bytes(user[272..276].try_into().unwrap()) & 0xf000,
+            0x2000
+        );
+        assert_eq!(
+            u64::from_le_bytes(user[288..296].try_into().unwrap()),
+            0x105
+        );
+    });
+    // Use the same major and minor bits as the character driver, plus a
+    // high minor byte, to check statx and ensure block opens require a driver.
+    assert_eq!(call(33, [CWD, 32, 0o060600, 0x0100_0105, 0, 0]), 0);
+    assert_eq!(call(56, [CWD, 32, 0, 0, 0, 0]), -6);
+    assert_eq!(call(291, [CWD, 32, 0, 0x7ff, 256, 0]), 0);
+    USER.with_borrow(|user| {
+        assert_eq!(
+            u16::from_le_bytes(user[284..286].try_into().unwrap()) & 0xf000,
+            0x6000
+        );
+        assert_eq!(u32::from_le_bytes(user[384..388].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(user[388..392].try_into().unwrap()),
+            0x1005
+        );
+    });
+}
+
+#[test]
+fn ofd_record_lock_survives_dup_and_reports_a_description_as_its_owner() {
+    use vfs::User;
+    const CWD: usize = -100isize as usize;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    HostUser::store(0, b"/tmp/ofd\0").unwrap();
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    let owner = call(56, [CWD, 0, 0o102, 0o600, 0, 0]) as usize;
+    let duplicate = call(23, [owner, 0, 0, 0, 0, 0]) as usize;
+    let separate = call(56, [CWD, 0, 2, 0, 0, 0]) as usize;
+    let mut record = [0; 32];
+    record[0] = 1; // F_WRLCK
+    HostUser::store(128, &record).unwrap();
+    assert_eq!(call(25, [owner, 37, 128, 0, 0, 0]), 0);
+    assert_eq!(call(57, [owner, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(25, [separate, 6, 128, 0, 0, 0]), -11);
+    assert_eq!(call(25, [separate, 36, 128, 0, 0, 0]), 0);
+    USER.with_borrow(|user| assert_eq!(&user[152..156], &(-1i32).to_le_bytes()));
+    assert_eq!(call(25, [separate, 37, 128, 0, 0, 0]), -22);
+    assert_eq!(call(57, [duplicate, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(128, &record).unwrap();
+    assert_eq!(call(25, [separate, 37, 128, 0, 0, 0]), 0);
 }
 
 #[test]
@@ -2221,17 +2311,23 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
         "/musl/busybox",
         [b"/musl/busybox".as_slice(), b"sh", b"a script.sh"],
     );
-    files.proc_task(0, (11, 1), (1, 1), b'S', 34, 9);
+    files.proc_task(0, (11, 1), (1, 1), (b'S', 1), 34, 9);
     files.proc_fork(0, 1);
-    files.proc_task(1, (17, 11), (1, 1), b'R', 0, 53);
+    files.proc_task(1, (17, 11), (1, 1), (b'R', 3), 0, 53);
     HostUser::store(0, b"/proc/17/stat\0").unwrap();
     HostUser::store(40, b"/proc/17/cmdline\0").unwrap();
     HostUser::store(80, b"/proc/11/cmdline\0").unwrap();
+    HostUser::store(112, b"/proc/17/status\0").unwrap();
+    HostUser::store(144, b"/proc/17/mounts\0").unwrap();
+    HostUser::store(176, b"/proc/mounts\0").unwrap();
     let mut syscall =
         |files: &mut vfs::FileState, id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
     let stat = syscall(&mut files, 56, [CWD, 0, 0, 0, 0, 0]) as usize;
     let args = syscall(&mut files, 56, [CWD, 40, 0, 0, 0, 0]) as usize;
     let parent = syscall(&mut files, 56, [CWD, 80, 0, 0, 0, 0]) as usize;
+    let status = syscall(&mut files, 56, [CWD, 112, 0, 0, 0, 0]) as usize;
+    let mounts = syscall(&mut files, 56, [CWD, 144, 0, 0, 0, 0]) as usize;
+    let global_mounts = syscall(&mut files, 56, [CWD, 176, 0, 0, 0, 0]) as usize;
     let inherited = b"/musl/busybox\0sh\0a script.sh\0";
     assert_eq!(syscall(&mut files, 63, [args, 256, 5, 0, 0, 0]), 5);
     assert_eq!(
@@ -2239,6 +2335,34 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
         (inherited.len() - 5) as isize
     );
     USER.with_borrow(|user| assert_eq!(&user[256..256 + inherited.len()], inherited));
+
+    let text =
+        b"Name:\tbusybox\nState:\tR (running)\nTgid:\t17\nPid:\t17\nPPid:\t11\nThreads:\t3\n";
+    assert_eq!(syscall(&mut files, 63, [status, 256, 7, 0, 0, 0]), 7);
+    assert_eq!(
+        syscall(&mut files, 63, [status, 263, 128, 0, 0, 0]),
+        (text.len() - 7) as isize
+    );
+    assert_eq!(syscall(&mut files, 63, [status, 256, 128, 0, 0, 0]), 0);
+    USER.with_borrow(|user| assert_eq!(&user[256..256 + text.len()], text));
+    assert_eq!(syscall(&mut files, 80, [status, 512, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|user| {
+        assert_eq!(
+            u32::from_le_bytes(user[528..532].try_into().unwrap()),
+            0o100444
+        );
+        assert_eq!(u64::from_le_bytes(user[560..568].try_into().unwrap()), 0);
+    });
+    let count = syscall(&mut files, 67, [mounts, 256, 100, 5, 0, 0]);
+    assert!(count > 0);
+    assert_eq!(
+        syscall(&mut files, 67, [global_mounts, 384, 100, 5, 0, 0]),
+        count
+    );
+    USER.with_borrow(|user| {
+        let count = count as usize;
+        assert_eq!(&user[256..256 + count], &user[384..384 + count]);
+    });
 
     // Exec replaces the child's command, preserving its PID and its parent's argv.
     files.proc_exec(1, "./busybox", [b"./busybox".as_slice(), b"ps"]);
@@ -2254,7 +2378,7 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
     );
     USER.with_borrow(|user| assert_eq!(&user[256..256 + inherited.len()], inherited));
 
-    files.proc_task(1, (17, 11), (17, 17), b'Z', 19, 53);
+    files.proc_task(1, (17, 11), (17, 17), (b'Z', 1), 19, 53);
     let n = syscall(&mut files, 63, [stat, 128, 800, 0, 0, 0]);
     assert!(n > 0);
     USER.with_borrow(|user| {
@@ -2265,11 +2389,13 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
     });
     assert_eq!(syscall(&mut files, 67, [args, 256, 128, 0, 0, 0]), 0);
 
-    files.proc_task(1, (0, 0), (1, 1), 0, 0, 0);
+    files.proc_task(1, (0, 0), (1, 1), (0, 1), 0, 0);
     files.proc_exec(1, "/new", [b"replacement".as_slice()]);
-    files.proc_task(1, (123, 11), (1, 1), b'R', 0, 75);
+    files.proc_task(1, (123, 11), (1, 1), (b'R', 1), 0, 75);
     assert_eq!(syscall(&mut files, 56, [CWD, 40, 0, 0, 0, 0]), -2);
     assert!(syscall(&mut files, 67, [args, 256, 128, 0, 0, 0]) <= 0);
+    assert_eq!(syscall(&mut files, 67, [status, 256, 128, 0, 0, 0]), -2);
+    assert_eq!(syscall(&mut files, 67, [mounts, 256, 128, 0, 0, 0]), -2);
 }
 
 #[test]
@@ -2542,9 +2668,9 @@ fn proc_exe_tracks_the_resolved_file_through_fork_rename_unlink_and_exec() {
     // LA may reuse the dead child's descriptor-table slot while it still
     // has a zombie in the scheduler. The next child's exe belongs to PID 53.
     files.fork_process(41, 53).unwrap();
-    files.proc_task(0, (41, 1), (1, 1), b'R', 0, 0);
-    files.proc_task(1, (52, 41), (1, 1), b'Z', 0, 0);
-    files.proc_task(2, (53, 41), (1, 1), b'R', 0, 0);
+    files.proc_task(0, (41, 1), (1, 1), (b'R', 1), 0, 0);
+    files.proc_task(1, (52, 41), (1, 1), (b'Z', 1), 0, 0);
+    files.proc_task(2, (53, 41), (1, 1), (b'R', 1), 0, 0);
     files.select_process(53).unwrap();
     HostUser::store(320, b"/proc/53/exe\0").unwrap();
     link!(320, b"/tmp/moved (deleted)");

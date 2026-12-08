@@ -126,7 +126,7 @@ fn run() {
     let dir = open(c"/mnt", 0o200000);
     check(dir >= 0, 3);
     let mut mounts = [0; 128];
-    let mounts_fd = open(c"/proc/mounts", 0);
+    let mounts_fd = open(c"/proc/self/mounts", 0);
     check(mounts_fd >= 0, 4);
     let n = syscall(
         63,
