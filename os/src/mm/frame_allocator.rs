@@ -3,7 +3,7 @@
 //! Implementation of [`FrameAllocator`] which
 //! controls all the frames in the operating system.
 use super::{PhysAddr, PhysPageNum};
-use crate::config::{MEMORY_END, PAGE_SIZE};
+use crate::config::PAGE_SIZE;
 use crate::sync::UPSafeCell;
 use alloc::vec::Vec;
 use core::fmt::{self, Debug, Formatter};
@@ -143,14 +143,14 @@ lazy_static! {
     pub static ref FRAME_ALLOCATOR: UPSafeCell<FrameAllocatorImpl> =
         unsafe { UPSafeCell::new(FrameAllocatorImpl::new()) };
 }
-/// initiate the frame allocator using `ekernel` and `MEMORY_END`
+/// Initialize the physical page pool after the kernel image.
 pub fn init_frame_allocator() {
     unsafe extern "C" {
         safe fn ekernel();
     }
     FRAME_ALLOCATOR.exclusive_access().init(
         PhysAddr::from(linker_symbol_addr!(ekernel)).ceil(),
-        PhysAddr::from(MEMORY_END).floor(),
+        PhysAddr::from(crate::device_tree::memory_end()).floor(),
     );
 }
 /// allocate a frame

@@ -97,7 +97,7 @@ pub(crate) const MAX_FDS: usize = 256;
 #[cfg(target_arch = "loongarch64")]
 const MAX_FILE_TABLES: usize = crate::la_user_cpu::SUITE_PROCESSES;
 #[cfg(not(target_arch = "loongarch64"))]
-const MAX_FILE_TABLES: usize = 64;
+pub(crate) const MAX_FILE_TABLES: usize = 128;
 // fork shares descriptions; retain the architecture's separate open-file budget.
 const MAX_OPEN_FILES: usize = if cfg!(target_arch = "loongarch64") {
     544

@@ -4,9 +4,13 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use fdt::Fdt;
+#[cfg(feature = "disk-suite")]
+use fdt::parsing::{Panic, aligned::AlignedParser};
 use log::info;
 
 static CLOCK_FREQ: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "disk-suite")]
+static RAM_END: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(feature = "disk-suite")]
 use crate::sync::UPSafeCell;
@@ -28,6 +32,12 @@ pub(crate) fn init(dtb_pa: usize) {
     {
         *EXEC_KEY.exclusive_access() = Some((crate::sha256::digest(seed), 0));
     }
+    #[cfg(feature = "disk-suite")]
+    {
+        let end = suite_ram_end(&fdt, dtb_pa);
+        RAM_END.store(end, Ordering::Relaxed);
+        println!("[boot] RV suite RAM end={:#x}", end);
+    }
     let cpus = fdt.root().cpus();
     let clock_freq = cpus
         .common_timebase_frequency()
@@ -35,6 +45,77 @@ pub(crate) fn init(dtb_pa: usize) {
         .expect("missing timebase-frequency in device tree") as usize;
     CLOCK_FREQ.store(clock_freq, Ordering::Relaxed);
     info!("CLOCK_FREQ from device tree: {}", clock_freq);
+}
+
+/// End of the physical page pool and its kernel identity mapping.
+pub(crate) fn memory_end() -> usize {
+    #[cfg(feature = "disk-suite")]
+    {
+        let end = RAM_END.load(Ordering::Relaxed);
+        assert!(end != 0, "device tree is not initialized");
+        end
+    }
+    #[cfg(not(feature = "disk-suite"))]
+    crate::board::MEMORY_END
+}
+
+#[cfg(feature = "disk-suite")]
+fn suite_ram_end<'a>(fdt: &Fdt<'a, (AlignedParser<'a>, Panic)>, dtb_pa: usize) -> usize {
+    unsafe extern "C" {
+        safe fn skernel();
+        safe fn ekernel();
+    }
+    // Keep the single-range allocator and bound the metadata and identity map
+    // to a 256 MiB QEMU virt window, even when QEMU supplies more RAM.
+    const SUITE_RAM_CEILING: usize = 0x9000_0000;
+    let image_start = linker_symbol_addr!(skernel);
+    let image_end = linker_symbol_addr!(ekernel);
+    let mut end = fdt
+        .root()
+        .memory()
+        .reg()
+        .iter::<usize, usize>()
+        .find_map(|bank| {
+            let bank = bank.expect("invalid QEMU RAM bank");
+            let end = bank.address.checked_add(bank.len)?;
+            (bank.address <= image_start && end >= image_end).then_some(end)
+        })
+        .expect("no QEMU RAM bank contains the RV kernel")
+        .min(SUITE_RAM_CEILING);
+    let mut reserve = |start: usize, size: usize| {
+        if size != 0 && start.saturating_add(size) > image_end {
+            end = end.min(start);
+        }
+    };
+    reserve(dtb_pa, fdt.total_size());
+    // SAFETY: the boot pointer and total size are those checked by Fdt::from_ptr.
+    let bytes = unsafe { core::slice::from_raw_parts(dtb_pa as *const u8, fdt.total_size()) };
+    let header = fdt.header();
+    let entries = bytes
+        .get(header.memory_reserve_map_offset as usize..header.structs_offset as usize)
+        .expect("invalid FDT reservation map");
+    let (entries, _) = entries.as_chunks::<16>();
+    for entry in entries {
+        let start = usize::from_be_bytes(entry[..8].try_into().unwrap());
+        let size = usize::from_be_bytes(entry[8..].try_into().unwrap());
+        if start == 0 && size == 0 {
+            break;
+        }
+        reserve(start, size);
+    }
+    if let Some(node) = fdt.find_node("/reserved-memory") {
+        for child in node.children().iter() {
+            if let Some(reg) = child.reg() {
+                for region in reg.iter::<usize, usize>() {
+                    let region = region.expect("invalid reserved RV memory region");
+                    reserve(region.address, region.len);
+                }
+            }
+        }
+    }
+    let end = end & !(crate::config::PAGE_SIZE - 1);
+    assert!(end > image_end, "no space for the RV physical page pool");
+    end
 }
 
 /// Returns the number of `mtime` ticks per second.
