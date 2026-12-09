@@ -57,10 +57,9 @@ pub(crate) fn preempt_current() {
     requeue_current_and_run_next(manager::enqueue_preempted);
 }
 
-/// A newly awakened RT task also preempts on the syscall return path, even
-/// when its wakeup was caused by user I/O or a futex and not a timer tick.
+/// Apply scheduling decisions for tasks woken during a kernel operation.
 #[cfg(feature = "disk-suite")]
-pub(crate) fn preempt_for_ready_rt() {
+pub(crate) fn schedule_on_user_return() {
     let priority = current_task()
         .unwrap()
         .inner_exclusive_access()
@@ -68,6 +67,8 @@ pub(crate) fn preempt_for_ready_rt() {
         .priority;
     if manager::has_higher_priority_ready(priority) {
         preempt_current();
+    } else if priority == 0 {
+        processor::arm_slice_for_ready_peer();
     }
 }
 

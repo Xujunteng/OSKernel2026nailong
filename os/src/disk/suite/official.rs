@@ -140,10 +140,11 @@ pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outc
                 "libctest" => 360_000,
                 "iozone" => 240_000,
                 "cyclictest" => 180_000,
-                // The guest deadline leaves headroom under the 450 s host target.
-                // See docs/integration-2700-stage1.md for the QEMU timing evidence.
-                "lmbench" => 430_000,
-                "ltp" | "unixbench" => 120_000,
+                // Leave host headroom under the shared 600 s and 450 s
+                // per-combination targets. See docs/integration-2700-stage1.md.
+                "lmbench" => 570_000,
+                "ltp" => 430_000,
+                "unixbench" => 120_000,
                 _ => 60_000,
             },
         };

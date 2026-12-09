@@ -93,7 +93,7 @@ struct Run {
     child: Option<Arc<TaskControlBlock>>,
     descendants: Vec<Arc<TaskControlBlock>>,
     outcome: Option<Outcome>,
-    deadline_ms: usize,
+    deadline: usize,
     missing: MissingSyscalls,
     // Last completed sleep is reported after the guest's own output frame.
     last_sleep: Option<(usize, usize, usize, usize)>,
@@ -129,7 +129,7 @@ lazy_static! {
         child: None,
         descendants: Vec::new(),
         outcome: None,
-        deadline_ms: 0,
+        deadline: 0,
         missing: MissingSyscalls::default(),
         last_sleep: None,
     }) };
@@ -195,7 +195,10 @@ fn run_case(case: &Case) -> Outcome {
             state.pid.0,
             case.path
         );
-        state.deadline_ms = timer::get_time_ms().saturating_add(case.user_timeout_ms);
+        let deadline_ms = timer::get_time_ms().saturating_add(case.user_timeout_ms);
+        state.deadline = (deadline_ms as u128 * timer::frequency() as u128)
+            .div_ceil(1000)
+            .min(usize::MAX as u128) as usize;
         state.missing = MissingSyscalls::default();
     }
     add_task(task);
@@ -204,9 +207,7 @@ fn run_case(case: &Case) -> Outcome {
         let mut state = RUN.exclusive_access();
         if !ran && state.outcome.is_none() {
             if let Some(sleep_end) = super::manager::next_deadline() {
-                let case_end = ((state.deadline_ms as u128 * timer::frequency() as u128)
-                    .div_ceil(1000))
-                .min(usize::MAX as u128) as usize;
+                let case_end = state.deadline;
                 if timer::get_time() < case_end {
                     drop(state);
                     processor::idle_until(sleep_end.min(case_end));
@@ -297,7 +298,11 @@ pub(crate) fn process_count() -> u16 {
 }
 
 pub(crate) fn expired() -> bool {
-    timer::get_time_ms() >= RUN.exclusive_access().deadline_ms
+    timer::get_time() >= case_deadline()
+}
+
+pub(super) fn case_deadline() -> usize {
+    RUN.exclusive_access().deadline
 }
 
 pub(crate) fn missing_syscall(id: usize) {

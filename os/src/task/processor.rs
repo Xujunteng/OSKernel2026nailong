@@ -12,6 +12,8 @@ use lazy_static::*;
 pub struct Processor {
     ///The task currently executing on the current processor
     current: Option<Arc<TaskControlBlock>>,
+    #[cfg(feature = "disk-suite")]
+    slice_armed: bool,
     ///The basic control flow of each core, helping to select and switch process
     idle_task_cx: TaskContext,
 }
@@ -21,6 +23,8 @@ impl Processor {
     pub fn new() -> Self {
         Self {
             current: None,
+            #[cfg(feature = "disk-suite")]
+            slice_armed: false,
             idle_task_cx: TaskContext::zero_init(),
         }
     }
@@ -76,18 +80,51 @@ pub(super) fn run_next() -> bool {
     {
         // Exclude idle time and time spent running other processes.
         task_inner.cpu_interval_start = crate::timer::get_time() as u64;
+        processor.slice_armed =
+            task_inner.scheduling.priority != 0 || super::manager::has_ready_normal_task();
     }
     drop(task_inner);
     processor.current = Some(task);
+    #[cfg(feature = "disk-suite")]
+    let slice_armed = processor.slice_armed;
     drop(processor);
-    // Each dispatch takes the earliest sleeper or the running task's time slice.
-    let slice_end = crate::timer::slice_deadline();
-    let interrupt_at =
-        super::manager::next_deadline().map_or(slice_end, |sleep_end| sleep_end.min(slice_end));
-    crate::sbi::set_timer(interrupt_at);
+    #[cfg(feature = "disk-suite")]
+    arm_dispatch_timer(slice_armed);
+    #[cfg(not(feature = "disk-suite"))]
+    {
+        let slice_end = crate::timer::slice_deadline();
+        let interrupt_at =
+            super::manager::next_deadline().map_or(slice_end, |sleep_end| sleep_end.min(slice_end));
+        crate::sbi::set_timer(interrupt_at);
+    }
     // The processor keeps the next task alive until control reaches its stack.
     unsafe { __switch(idle_task_cx_ptr, next_task_cx_ptr) };
     true
+}
+
+#[cfg(feature = "disk-suite")]
+fn arm_dispatch_timer(slice_armed: bool) {
+    let mut deadline = super::disk_suite::case_deadline();
+    if let Some(wake) = super::manager::next_deadline() {
+        deadline = deadline.min(wake);
+    }
+    if slice_armed {
+        deadline = deadline.min(crate::timer::slice_deadline());
+    }
+    crate::sbi::set_timer(deadline);
+}
+
+/// Time spent running alone does not use up the slice shared with newly
+/// runnable peers. Start it once on return to userspace when a peer appears.
+#[cfg(feature = "disk-suite")]
+pub(super) fn arm_slice_for_ready_peer() {
+    let mut processor = PROCESSOR.exclusive_access();
+    if processor.slice_armed || !super::manager::has_ready_normal_task() {
+        return;
+    }
+    processor.slice_armed = true;
+    drop(processor);
+    arm_dispatch_timer(true);
 }
 ///Take the current task,leaving a None in its place
 pub fn take_current_task() -> Option<Arc<TaskControlBlock>> {

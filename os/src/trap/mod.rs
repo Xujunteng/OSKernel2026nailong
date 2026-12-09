@@ -200,7 +200,7 @@ pub fn trap_return() -> ! {
 
     #[cfg(feature = "disk-suite")]
     {
-        crate::task::preempt_for_ready_rt();
+        crate::task::schedule_on_user_return();
         crate::task::disk_suite::signals::deliver_current();
     }
     set_user_trap_entry();
