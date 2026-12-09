@@ -336,3 +336,29 @@
 
 ### 4. 下一阶段计划
 - **阶段十四**：实现 `preadv2`/`pwritev2` 的 `RWF_*` 标志语义（`RWF_HIPRI`/`RWF_DSYNC`/`RWF_SYNC`/`RWF_NOWAIT`/`RWF_APPEND`）并排查 `preadv2`/`pwritev2` 与 `preadv`/`pwritev` 边界语义，定向验证 `preadv201`–`203`、`pwritev201`–`202`（含 `_64` 变体）。
+
+---
+
+## 阶段十四：实现 `preadv2`/`pwritev2` 的 `RWF_*` 标志语义
+
+### 1. 本阶段实现的新功能
+- **`os/src/disk/vfs.rs`**：
+  - 将系统调用 `286`（`preadv2`）与 `287`（`pwritev2`）的 `flags` 参数透传至 `FileState::vector`，支持 Linux `RWF_HIPRI`（`0x01`）、`RWF_DSYNC`（`0x02`）、`RWF_SYNC`（`0x04`）、`RWF_NOWAIT`（`0x08`）、`RWF_APPEND`（`0x10`），未知标志返回 `EOPNOTSUPP`（`-95`），非普通文件对象带 `RWF_NOWAIT` 返回 `EOPNOTSUPP`。
+  - 实现 `io_with_append` 支撑 `RWF_APPEND` 每次向量写均追加到当前文件尾（`offset == -1` 时推进打开文件描述偏移，`offset >= 0` 时不改变文件偏移），并在 `RWF_DSYNC`/`RWF_SYNC` 写 FAT 挂载时同步刷盘。
+  - 完善 `vector` 错误校验顺序：先检查 `O_PATH`（`EBADF`）、未知 `RWF_*`（`EOPNOTSUPP`）与不可定位对象带偏移（`ESPIPE`），再校验读写打开权限（`EBADF`），匹配 Linux 对管道读端带偏移 `pwritev2` 返回 `ESPIPE` 的语义。
+
+### 2. 新覆盖的官方测试用例
+- **`preadv201` / `preadv201_64`**：四列（RV/LA × musl/glibc）全部 `rc=0`（`6 TPASS / 0 TFAIL`）。
+- **`preadv202` / `preadv202_64`**：四列全部 `rc=0`（`8 TPASS / 0 TFAIL`）。
+- **`pwritev201` / `pwritev201_64`**：四列全部 `rc=0`（`6 TPASS / 0 TFAIL`）。
+- **`pwritev202` / `pwritev202_64`**：四列全部 `rc=0`（`7 TPASS / 0 TFAIL`）。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **80/80 通过**（新增 `preadv2_and_pwritev2_support_rwf_flags_and_append_semantics`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：
+  - `preadv203`、`preadv203_64` 依赖 A 侧可写辅助块设备（`tst_device.c:354: TBROK: Failed to acquire device`）。
+- 注：以上均为 C 本地定向验证证据，不代表团队集成验收或正式比赛成绩。
+
+### 4. 下一阶段计划
+- **阶段十五**：实现 `epoll` 家族系统调用（`epoll_create1` 20、`epoll_ctl` 21、`epoll_pwait` 22）及 `/proc/self/{fd,fdinfo}` 集成，支持 `EPOLL_CTL_{ADD,MOD,DEL}`、水平触发/`EPOLLONESHOT`/`EPOLLET`/`EPOLLRDHUP`、非阻塞及与现有 `poll` 一致的等待唤醒，定向验证官方 `epoll_*` 测例。

@@ -855,16 +855,21 @@ impl FileState {
                 c,
                 id == 66 || id == 70,
                 (id >= 69).then_some(d as i64),
+                0,
             ),
             // The native ABI carries the full offset in pos_l and flags in
             // argument six. Offset -1 selects the open description's cursor.
-            286 | 287 if flags as u32 != 0 => self
-                .open_file(a)
-                .and(Err(-95)) // No per-call RWF_* modes are supported.
-                .map_err(IoError::from),
             286 | 287 => {
                 let offset = d as i64;
-                self.vector::<U, R>(fs, a, b, c, id == 287, (offset != -1).then_some(offset))
+                self.vector::<U, R>(
+                    fs,
+                    a,
+                    b,
+                    c,
+                    id == 287,
+                    (offset != -1).then_some(offset),
+                    flags as u32,
+                )
             }
             _ => self
                 .ready_syscall::<U, R>(fs, id, args)
@@ -2904,6 +2909,20 @@ impl FileState {
         write: bool,
         offset: Option<i64>,
     ) -> IoResult {
+        self.io_with_append::<U, R>(fs, fd, ptr, len, write, offset, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn io_with_append<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        ptr: usize,
+        len: usize,
+        write: bool,
+        offset: Option<i64>,
+        force_append: bool,
+    ) -> IoResult {
         let (slot, file) = self.open_file(fd)?;
         if file.flags & O_PATH != 0
             || (write && file.flags & 3 == 0)
@@ -2948,7 +2967,7 @@ impl FileState {
                 }
                 meta.size
             };
-            let position = if write && file.flags & O_APPEND != 0 {
+            let position = if write && (file.flags & O_APPEND != 0 || force_append) {
                 size
             } else {
                 position
@@ -3263,6 +3282,7 @@ impl FileState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn vector<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -3271,16 +3291,32 @@ impl FileState {
         vectors: usize,
         write: bool,
         offset: Option<i64>,
+        rwf_flags: u32,
     ) -> IoResult {
+        const RWF_HIPRI: u32 = 0x01;
+        const RWF_DSYNC: u32 = 0x02;
+        const RWF_SYNC: u32 = 0x04;
+        const RWF_NOWAIT: u32 = 0x08;
+        const RWF_APPEND: u32 = 0x10;
+        const RWF_KNOWN: u32 = RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND;
         if offset.is_some_and(|position| position < 0) {
             return Err(EINVAL.into());
         }
         let (_, file) = self.open_file(fd)?;
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF.into());
+        }
+        if rwf_flags & !RWF_KNOWN != 0 {
+            return Err((-95).into()); // EOPNOTSUPP
+        }
         if offset.is_some() && !matches!(file.object, Object::Node(_)) {
             return Err(ESPIPE.into());
         }
         if (write && file.flags & 3 == 0) || (!write && file.flags & 3 == 1) {
             return Err(EBADF.into());
+        }
+        if rwf_flags & RWF_NOWAIT != 0 && !matches!(file.object, Object::Node(_)) {
+            return Err((-95).into()); // EOPNOTSUPP
         }
         if vectors > 1024 {
             return Err(EINVAL.into());
@@ -3346,6 +3382,7 @@ impl FileState {
             }
             return Ok(count);
         }
+        let force_append = write && rwf_flags & RWF_APPEND != 0;
         let mut total = 0;
         for entry in entries {
             let (base, len) = iovec(entry);
@@ -3361,7 +3398,7 @@ impl FileState {
                 },
                 None => None,
             };
-            match self.io::<U, R>(fs, fd, base, len, write, position) {
+            match self.io_with_append::<U, R>(fs, fd, base, len, write, position, force_append) {
                 Ok(count) => {
                     total += count;
                     if count < len || total == MAX_RW_COUNT {
@@ -3371,6 +3408,14 @@ impl FileState {
                 Err(_) if total != 0 => break,
                 Err(error) => return Err(error),
             }
+        }
+        if write
+            && total > 0
+            && rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0
+            && let Object::Node(inode) = file.object
+            && fat::contains(inode)
+        {
+            self.mount.borrow().flush(fs.storage())?;
         }
         Ok(total)
     }

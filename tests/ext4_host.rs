@@ -4241,3 +4241,70 @@ fn fs_ioc_flags_enforce_immutable_append_and_sync_statx() {
     assert_eq!(call(5, [0, 32, 48, 3, 0, 0]), 0);
     assert_eq!(call(35, [cwd, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn preadv2_and_pwritev2_support_rwf_flags_and_append_semantics() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    const RWF_DSYNC: usize = 0x02;
+    const RWF_SYNC: usize = 0x04;
+    const RWF_NOWAIT: usize = 0x08;
+    const RWF_APPEND: usize = 0x10;
+
+    let write_iov = |slot: usize, base: usize, len: usize| {
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&(base as u64).to_le_bytes());
+        raw[8..16].copy_from_slice(&(len as u64).to_le_bytes());
+        HostUser::store(slot, &raw).unwrap();
+    };
+
+    HostUser::store(0, b"/tmp/rwf_file\0").unwrap();
+    let fd = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    HostUser::store(32, b"abcd").unwrap();
+    HostUser::store(40, b"ef").unwrap();
+    HostUser::store(48, b"gh").unwrap();
+
+    // Unknown RWF flag -> EOPNOTSUPP (-95).
+    write_iov(64, 32, 4);
+    assert_eq!(call(287, [fd, 64, 1, 0, 0, 0x100]), -95);
+    assert_eq!(call(286, [fd, 64, 1, 0, 0, 0x100]), -95);
+
+    // Initial write at offset -1 advances cursor to 4.
+    assert_eq!(
+        call(
+            287,
+            [fd, 64, 1, (-1isize) as usize, 0, RWF_DSYNC | RWF_SYNC]
+        ),
+        4
+    );
+    assert_eq!(call(62, [fd, 0, 1, 0, 0, 0]), 4);
+
+    // Seek to 1, then pwritev2(offset=0, RWF_APPEND) appends at EOF without moving cursor.
+    assert_eq!(call(62, [fd, 1, 0, 0, 0, 0]), 1);
+    write_iov(64, 40, 2);
+    assert_eq!(call(287, [fd, 64, 1, 0, 0, RWF_APPEND]), 2);
+    assert_eq!(call(62, [fd, 0, 1, 0, 0, 0]), 1);
+
+    // pwritev2(offset=-1, RWF_APPEND) appends at EOF AND moves cursor to new EOF (8).
+    write_iov(64, 48, 2);
+    assert_eq!(call(287, [fd, 64, 1, (-1isize) as usize, 0, RWF_APPEND]), 2);
+    assert_eq!(call(62, [fd, 0, 1, 0, 0, 0]), 8);
+
+    // preadv2 with RWF_NOWAIT reads full appended content "abcdefgh".
+    write_iov(64, 128, 8);
+    assert_eq!(call(286, [fd, 64, 1, 0, 0, RWF_NOWAIT]), 8);
+    USER.with_borrow(|u| assert_eq!(&u[128..136], b"abcdefgh"));
+
+    // RWF_NOWAIT on a pipe returns EOPNOTSUPP (-95).
+    assert_eq!(call(59, [200, 0, 0, 0, 0, 0]), 0);
+    let rfd = USER.with_borrow(|u| i32::from_le_bytes(u[200..204].try_into().unwrap())) as usize;
+    assert_eq!(
+        call(286, [rfd, 64, 1, (-1isize) as usize, 0, RWF_NOWAIT]),
+        -95
+    );
+}
