@@ -131,3 +131,23 @@
 
 ### 4. 下一阶段计划
 - **阶段六**：扩展 `fallocate` 操作模式——在 RAM/tmpfs 上实现 `FALLOC_FL_PUNCH_HOLE`、`FALLOC_FL_ZERO_RANGE`、`FALLOC_FL_COLLAPSE_RANGE`、`FALLOC_FL_INSERT_RANGE`、`FALLOC_FL_UNSHARE_RANGE` 及对应的标志组合、块对齐、EOF 边界与 VM 映射失效校验。
+
+---
+
+## 阶段六：扩展 `fallocate` 操作模式
+
+### 1. 本阶段实现的新功能
+- **`os/src/disk/vfs.rs`、`os/src/disk/vfs/ram.rs`**：
+  - 在 `FileState::fallocate` 中引入 `ram::FallocateMode`，完整校验并分发 6 种 Linux `fallocate` 模式：默认分配、`FALLOC_FL_KEEP_SIZE`（`0x01`）、`FALLOC_FL_PUNCH_HOLE`（`0x02`，要求同置 `KEEP_SIZE`，否则 `EOPNOTSUPP`）、`FALLOC_FL_COLLAPSE_RANGE`（`0x08`，独立使用且按 4 KiB 块对齐、`offset + len < size`）、`FALLOC_FL_ZERO_RANGE`（`0x10`，可选 `KEEP_SIZE`）、`FALLOC_FL_INSERT_RANGE`（`0x20`，独立使用且按 4 KiB 块对齐、`offset < size`）与 `FALLOC_FL_UNSHARE_RANGE`（`0x40`），并补齐 `O_PATH` 描述符 `EBADF` 校验。
+  - 在 `Ram::fallocate` 中实现：打洞清零头尾部分页并释放完整内页（减少 `st_blocks`）、零范围预分配清零、折叠范围释放页并下移后续逻辑页索引、插入范围上移后续逻辑页索引形成稀疏空洞，以及向 `file_truncation` 上报 VM 映射失效起点。
+
+### 2. 新覆盖的官方测试用例
+- `fallocate01`（`4 TPASS`）、`fallocate02`（`8 TPASS`）、`fallocate03`（`8 TPASS`）及稀疏空洞关联用例 `lseek11`（`15 TPASS`）四列（RV/LA × musl/glibc）全部 `rc=0`，零回归。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **72/72 通过**（新增 `fallocate_supports_punch_hole_zero_collapse_insert_and_unshare_modes`，验证打洞释放 `st_blocks` 与部分块清零、`ZERO_RANGE` 扩展清零、`COLLAPSE_RANGE` 删块与数据前移、`INSERT_RANGE` 插洞与数据后移、`UNSHARE_RANGE` 以及非法标志/非对齐/越界错误码）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：`fallocate04`、`fallocate05`、`fallocate06` 依赖可写辅助块设备（`tst_device.c:354: Failed to acquire device`），待 A 提供块设备接口后联测。
+
+### 4. 下一阶段计划
+- **阶段七**：实现 `tee`（系统调用 77）与 `vmsplice`（系统调用 75），完善管道零消费复制与用户态 `iovec` 管道拼接（含双架构 `SIGPIPE`、`SPLICE_F_NONBLOCK` 及错误语义），定向验证 `tee01`、`tee02`、`vmsplice01`–`vmsplice04`。

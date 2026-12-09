@@ -7,6 +7,15 @@ use core::cell::{Ref, RefCell, RefMut, UnsafeCell};
 use core::ops::Range;
 
 pub(super) const BLOCK: usize = 4096;
+
+#[derive(Clone, Copy)]
+pub(super) enum FallocateMode {
+    Allocate { keep_size: bool },
+    PunchHole,
+    ZeroRange { keep_size: bool },
+    CollapseRange,
+    InsertRange,
+}
 // Bound resident data and pinned disk pages independently of logical file size.
 const PAGE_COUNT: usize = (40 << 20) / BLOCK;
 const MAX_FILE_SIZE: usize = i64::MAX as usize;
@@ -1223,30 +1232,140 @@ impl Ram {
         &mut self,
         inode: u32,
         range: Range<u64>,
-        keep_size: bool,
+        mode: FallocateMode,
         now: Option<(i64, u32)>,
-    ) -> Result<()> {
+    ) -> Result<Option<(u64, usize)>> {
         if range.end > MAX_FILE_SIZE as u64 {
             return Err(EFBIG);
         }
         self.get(inode)?;
         let node = &mut self.nodes[Self::index(inode)?];
+        let start = range.start as usize;
         let end = range.end as usize;
-        node.reserve_pages(
-            &mut self.pool,
-            range.start as usize / BLOCK..end.div_ceil(BLOCK),
-        )?;
-        if !keep_size && end > node.size {
-            node.zero_growth_gap(&self.pool, end);
-            node.size = end;
-            if let Some(now) = now {
-                node.times[1] = now;
+        let len = end - start;
+        let mut invalidation = None;
+        match mode {
+            FallocateMode::Allocate { keep_size } => {
+                node.reserve_pages(&mut self.pool, start / BLOCK..end.div_ceil(BLOCK))?;
+                if !keep_size && end > node.size {
+                    node.zero_growth_gap(&self.pool, end);
+                    node.size = end;
+                    if let Some(now) = now {
+                        node.times[1] = now;
+                    }
+                }
+            }
+            FallocateMode::PunchHole => {
+                let first_full = start.div_ceil(BLOCK);
+                let last_full = end / BLOCK;
+                if !start.is_multiple_of(BLOCK) {
+                    let page_idx = start / BLOCK;
+                    if let Some(slot) = node.page(page_idx) {
+                        let page_start = start % BLOCK;
+                        let page_end = (end - page_idx * BLOCK).min(BLOCK);
+                        self.pool
+                            .edit(slot, |data| data[page_start..page_end].fill(0));
+                    }
+                }
+                if !end.is_multiple_of(BLOCK) && end / BLOCK != start / BLOCK {
+                    let page_idx = end / BLOCK;
+                    if let Some(slot) = node.page(page_idx) {
+                        self.pool.edit(slot, |data| data[..end % BLOCK].fill(0));
+                    }
+                }
+                if first_full < last_full {
+                    let begin = node.pages.partition_point(|page| page.logical < first_full);
+                    let finish = node.pages.partition_point(|page| page.logical < last_full);
+                    if begin < finish {
+                        for page in node.pages.drain(begin..finish) {
+                            self.pool.retire(page.slot);
+                        }
+                        if node.mappings != 0 {
+                            invalidation = Some((node.mapping_id, first_full * BLOCK));
+                        }
+                    }
+                }
+                if node.pages.is_empty() {
+                    node.pages = Vec::new();
+                }
+                if let Some(now) = now {
+                    node.times[1] = now;
+                }
+            }
+            FallocateMode::ZeroRange { keep_size } => {
+                node.reserve_pages(&mut self.pool, start / BLOCK..end.div_ceil(BLOCK))?;
+                let mut pos = start;
+                while pos < end {
+                    let page_idx = pos / BLOCK;
+                    let off = pos % BLOCK;
+                    let count = (end - pos).min(BLOCK - off);
+                    let slot = node.page(page_idx).expect("reserved zero page");
+                    self.pool.edit(slot, |data| data[off..off + count].fill(0));
+                    pos += count;
+                }
+                if !keep_size && end > node.size {
+                    node.zero_growth_gap(&self.pool, end);
+                    node.size = end;
+                }
+                if let Some(now) = now {
+                    node.times[1] = now;
+                }
+            }
+            FallocateMode::CollapseRange => {
+                if !start.is_multiple_of(BLOCK) || !len.is_multiple_of(BLOCK) || end >= node.size {
+                    return Err(EINVAL);
+                }
+                let start_blk = start / BLOCK;
+                let end_blk = end / BLOCK;
+                let delta = end_blk - start_blk;
+                let begin = node.pages.partition_point(|page| page.logical < start_blk);
+                let finish = node.pages.partition_point(|page| page.logical < end_blk);
+                for page in node.pages.drain(begin..finish) {
+                    self.pool.retire(page.slot);
+                }
+                for page in &mut node.pages[begin..] {
+                    page.logical -= delta;
+                }
+                node.size -= len;
+                if node.pages.is_empty() {
+                    node.pages = Vec::new();
+                }
+                if node.mappings != 0 {
+                    invalidation = Some((node.mapping_id, start));
+                }
+                if let Some(now) = now {
+                    node.times[1] = now;
+                }
+            }
+            FallocateMode::InsertRange => {
+                if !start.is_multiple_of(BLOCK) || !len.is_multiple_of(BLOCK) || start >= node.size
+                {
+                    return Err(EINVAL);
+                }
+                let new_size = node
+                    .size
+                    .checked_add(len)
+                    .filter(|&size| size <= MAX_FILE_SIZE)
+                    .ok_or(EFBIG)?;
+                let start_blk = start / BLOCK;
+                let delta = len / BLOCK;
+                let begin = node.pages.partition_point(|page| page.logical < start_blk);
+                for page in &mut node.pages[begin..] {
+                    page.logical += delta;
+                }
+                node.size = new_size;
+                if node.mappings != 0 {
+                    invalidation = Some((node.mapping_id, start));
+                }
+                if let Some(now) = now {
+                    node.times[1] = now;
+                }
             }
         }
         if let Some(now) = now {
             node.times[2] = now;
         }
-        Ok(())
+        Ok(invalidation)
     }
 
     /// Return the mapped file identity and beginning of the invalidated

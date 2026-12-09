@@ -3757,3 +3757,79 @@ fn o_tmpfile_creates_unlinked_files_and_supports_linkat_materialization() {
     assert_eq!(call(37, [excl_fd, 320, cwd, 280, 0x1000, 0]), -2);
     assert_eq!(call(57, [excl_fd, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn fallocate_supports_punch_hole_zero_collapse_insert_and_unshare_modes() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    HostUser::store(0, b"/tmp/falloc_modes\0").unwrap();
+    let fd = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+
+    // Write 3 distinct 4 KiB blocks: 'A', 'B', 'C'.
+    for (blk, ch) in [b'A', b'B', b'C'].into_iter().enumerate() {
+        HostUser::store(64, &[ch; 512]).unwrap();
+        for chunk in 0..8 {
+            let off = blk * 4096 + chunk * 512;
+            assert_eq!(call(68, [fd, 64, 512, off, 0, 0]), 512);
+        }
+    }
+    let blocks_of = |call: &mut dyn FnMut(usize, [usize; 6]) -> isize| -> (u64, u64) {
+        assert_eq!(call(80, [fd, 600, 0, 0, 0, 0]), 0);
+        USER.with_borrow(|u| {
+            let size = u64::from_le_bytes(u[600 + 48..600 + 56].try_into().unwrap());
+            let blocks = u64::from_le_bytes(u[600 + 64..600 + 72].try_into().unwrap());
+            (size, blocks)
+        })
+    };
+    assert_eq!(blocks_of(&mut call), (12288, 24));
+
+    // Invalid flag checks: PUNCH_HOLE without KEEP_SIZE -> EOPNOTSUPP (-95);
+    // COLLAPSE_RANGE with KEEP_SIZE or unaligned -> EINVAL (-22).
+    assert_eq!(call(47, [fd, 0x02, 0, 4096, 0, 0]), -95);
+    assert_eq!(call(47, [fd, 0x08 | 0x01, 0, 4096, 0, 0]), -22);
+    assert_eq!(call(47, [fd, 0x08, 100, 4096, 0, 0]), -22);
+    assert_eq!(call(47, [fd, 0x20, 12288, 4096, 0, 0]), -22); // INSERT at EOF -> EINVAL
+
+    // PUNCH_HOLE | KEEP_SIZE across [2048, 10240): zeroes partial head/tail and frees block 1!
+    assert_eq!(call(47, [fd, 0x02 | 0x01, 2048, 8192, 0, 0]), 0);
+    assert_eq!(blocks_of(&mut call), (12288, 16)); // block 1 freed!
+    assert_eq!(call(67, [fd, 128, 16, 2040, 0, 0]), 16);
+    USER.with_borrow(|u| {
+        assert_eq!(&u[128..136], &[b'A'; 8]);
+        assert_eq!(&u[136..144], &[0u8; 8]);
+    });
+    assert_eq!(call(67, [fd, 128, 16, 10232, 0, 0]), 16);
+    USER.with_borrow(|u| {
+        assert_eq!(&u[128..136], &[0u8; 8]);
+        assert_eq!(&u[136..144], &[b'C'; 8]);
+    });
+
+    // ZERO_RANGE without KEEP_SIZE extends file to 16384 and allocates pages with zeros.
+    assert_eq!(call(47, [fd, 0x10, 12288, 4096, 0, 0]), 0);
+    assert_eq!(blocks_of(&mut call), (16384, 24));
+    assert_eq!(call(67, [fd, 128, 16, 12288, 0, 0]), 16);
+    USER.with_borrow(|u| assert_eq!(&u[128..144], &[0u8; 16]));
+
+    // COLLAPSE_RANGE removes block 1 ([4096..8192)), shifting block 2 ('C' tail) down to 4096!
+    assert_eq!(call(47, [fd, 0x08, 4096, 4096, 0, 0]), 0);
+    assert_eq!(blocks_of(&mut call), (12288, 24));
+    assert_eq!(call(67, [fd, 128, 8, 4096 + 2048, 0, 0]), 8);
+    USER.with_borrow(|u| assert_eq!(&u[128..136], &[b'C'; 8]));
+
+    // INSERT_RANGE inserts a 4096-byte hole at offset 4096, shifting 'C' back to 8192!
+    assert_eq!(call(47, [fd, 0x20, 4096, 4096, 0, 0]), 0);
+    assert_eq!(blocks_of(&mut call), (16384, 24));
+    assert_eq!(call(67, [fd, 128, 8, 4096, 0, 0]), 8);
+    USER.with_borrow(|u| assert_eq!(&u[128..136], &[0u8; 8]));
+    assert_eq!(call(67, [fd, 128, 8, 8192 + 2048, 0, 0]), 8);
+    USER.with_borrow(|u| assert_eq!(&u[128..136], &[b'C'; 8]));
+
+    // UNSHARE_RANGE | KEEP_SIZE succeeds on RAM files.
+    assert_eq!(call(47, [fd, 0x40 | 0x01, 0, 4096, 0, 0]), 0);
+}

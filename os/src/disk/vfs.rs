@@ -1981,15 +1981,59 @@ impl FileState {
         offset: i64,
         size: i64,
     ) -> Result<usize> {
-        const KEEP_SIZE: u32 = 1;
+        const KEEP_SIZE: u32 = 0x01;
+        const PUNCH_HOLE: u32 = 0x02;
+        const COLLAPSE_RANGE: u32 = 0x08;
+        const ZERO_RANGE: u32 = 0x10;
+        const INSERT_RANGE: u32 = 0x20;
+        const UNSHARE_RANGE: u32 = 0x40;
+        const KNOWN: u32 =
+            KEEP_SIZE | PUNCH_HOLE | COLLAPSE_RANGE | ZERO_RANGE | INSERT_RANGE | UNSHARE_RANGE;
         let (_, file) = self.open_file(fd)?;
         if offset < 0 || size <= 0 {
             return Err(EINVAL);
         }
-        if mode & !KEEP_SIZE != 0 {
+        if mode & !KNOWN != 0 {
             return Err(-95); // EOPNOTSUPP
         }
-        if file.flags & 3 == 0 {
+        let op = if mode & PUNCH_HOLE != 0 {
+            if mode & KEEP_SIZE == 0 {
+                return Err(-95); // EOPNOTSUPP
+            }
+            if mode & !(PUNCH_HOLE | KEEP_SIZE) != 0 {
+                return Err(EINVAL);
+            }
+            ram::FallocateMode::PunchHole
+        } else if mode & COLLAPSE_RANGE != 0 {
+            if mode != COLLAPSE_RANGE {
+                return Err(EINVAL);
+            }
+            ram::FallocateMode::CollapseRange
+        } else if mode & INSERT_RANGE != 0 {
+            if mode != INSERT_RANGE {
+                return Err(EINVAL);
+            }
+            ram::FallocateMode::InsertRange
+        } else if mode & ZERO_RANGE != 0 {
+            if mode & !(ZERO_RANGE | KEEP_SIZE) != 0 {
+                return Err(EINVAL);
+            }
+            ram::FallocateMode::ZeroRange {
+                keep_size: mode & KEEP_SIZE != 0,
+            }
+        } else if mode & UNSHARE_RANGE != 0 {
+            if mode & !(UNSHARE_RANGE | KEEP_SIZE) != 0 {
+                return Err(EINVAL);
+            }
+            ram::FallocateMode::Allocate {
+                keep_size: mode & KEEP_SIZE != 0,
+            }
+        } else {
+            ram::FallocateMode::Allocate {
+                keep_size: mode & KEEP_SIZE != 0,
+            }
+        };
+        if file.flags & O_PATH != 0 || file.flags & 3 == 0 {
             return Err(EBADF);
         }
         let Object::Node(inode) = file.object else {
@@ -2013,12 +2057,10 @@ impl FileState {
         }
         self.check_tmpfs_writable(inode)?;
         let end = offset.checked_add(size).ok_or(-27isize)?;
-        self.ram.borrow_mut().fallocate(
-            inode,
-            offset as u64..end as u64,
-            mode == KEEP_SIZE,
-            U::realtime(),
-        )?;
+        self.file_truncation =
+            self.ram
+                .borrow_mut()
+                .fallocate(inode, offset as u64..end as u64, op, U::realtime())?;
         Ok(0)
     }
 
