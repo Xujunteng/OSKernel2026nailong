@@ -176,3 +176,29 @@
 
 ### 4. 下一阶段计划
 - **阶段八**：实现 `fadvise64`（系统调用 223）与 `sync_file_range`（系统调用 84），补齐参数/偏移/标志/管道与套接字 `ESPIPE`/`EBADF`/`EINVAL` 语义及 EXT4 预读联动，定向验证 `posix_fadvise01`–`04`（含 `_64`）与 `sync_file_range01`–`02`。
+
+---
+
+## 阶段八：实现 `fadvise64` 与 `sync_file_range`
+
+### 1. 本阶段实现的新功能
+- **`os/src/disk/vfs.rs`**：
+  - 在 `FileState::handles` 与 `ready_syscall` 接入 `sync_file_range`（84）与 `fadvise64`（223）。
+  - 实现 `FileState::fadvise64`：校验描述符及 `O_PATH`（`EBADF`），对管道、FIFO、套接字返回 `ESPIPE`，校验 `len >= 0` 与 `advice`（`0..=5`：`NORMAL`/`RANDOM`/`SEQUENTIAL`/`WILLNEED`/`DONTNEED`/`NOREUSE`），并在 `POSIX_FADV_WILLNEED` 对 EXT4 常规文件执行有界块缓存预读。
+  - 实现 `FileState::sync_file_range`：校验非负 `offset`/`nbytes`、加法无溢出及合法标志掩码（`WAIT_BEFORE | WRITE | WAIT_AFTER = 7`），校验描述符及 `O_PATH`（`EBADF`），对管道/FIFO/套接字/设备返回 `ESPIPE`，对 FAT 节点触发真实刷盘。
+
+### 2. 新覆盖的官方测试用例
+- **5 项官方 LTP 用例四列（RV/LA × musl/glibc）全部转 `rc=0`（新增 20 次通过执行）**：
+  - `posix_fadvise02`（`6 TPASS`）、`posix_fadvise02_64`（`6 TPASS`）；
+  - `posix_fadvise04`（`6 TPASS`）、`posix_fadvise04_64`（`6 TPASS`）；
+  - `sync_file_range01`（`5 TPASS`）。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **74/74 通过**（新增 `fadvise64_and_sync_file_range_validate_descriptors_flags_and_ranges`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：
+  - `posix_fadvise01`/`01_64`/`03`/`03_64` 在原盘打开 `/bin/cat` 报 `ENOENT (2)`（只读原盘根下未部署 `/bin/cat`，按约定不伪造原盘文件）；
+  - `sync_file_range02` 依赖可写辅助块设备（`tst_device.c:354`）。
+
+### 4. 下一阶段计划
+- **阶段九**：完善 `open` 同步/目录标志与 `readlinkat` 边界语义——接入 `O_SYNC`/`O_DSYNC`/`O_NOCTTY`/`O_NOATIME`，修正 `open(dir, O_RDONLY | O_CREAT)` 返回 `EISDIR`，实现 `readlinkat(fd, "", buf, cap)` 空路径读取符号链接描述符目标，定向验证 `open11`、`readlinkat01`、`readlinkat02`、`readlink01`、`readlink03`。

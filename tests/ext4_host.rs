@@ -3886,3 +3886,37 @@ fn tee_duplicates_pipe_data_without_consuming_and_vmsplice_transfers_iovecs() {
     assert_eq!(call(75, [p2r, 300, 1, 0, 0, 0]), 14);
     USER.with_borrow(|u| assert_eq!(&u[320..334], b"hello-vmsplice"));
 }
+
+#[test]
+fn fadvise64_and_sync_file_range_validate_descriptors_flags_and_ranges() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    HostUser::store(0, b"/tmp/adv_file\0").unwrap();
+    let reg = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call(59, [16, 0, 0, 0, 0, 0]), 0);
+    let pr = USER.with_borrow(|u| i32::from_le_bytes(u[16..20].try_into().unwrap()) as usize);
+
+    // fadvise64: valid advices 0..=5 succeed; bad fd -> EBADF; pipe -> ESPIPE; bad advice/len -> EINVAL.
+    for advice in 0..=5 {
+        assert_eq!(call(223, [reg, 0, 4096, advice, 0, 0]), 0);
+    }
+    assert_eq!(call(223, [99, 0, 4096, 0, 0, 0]), -9);
+    assert_eq!(call(223, [pr, 0, 4096, 0, 0, 0]), -29);
+    assert_eq!(call(223, [reg, 0, 4096, 6, 0, 0]), -22);
+    assert_eq!(call(223, [reg, 0, (-1isize) as usize, 0, 0, 0]), -22);
+
+    // sync_file_range: valid flags 0..=7 succeed; bad fd -> EBADF; pipe -> ESPIPE; negative/overflow/flags -> EINVAL.
+    assert_eq!(call(84, [reg, 0, 4096, 7, 0, 0]), 0);
+    assert_eq!(call(84, [99, 0, 4096, 0, 0, 0]), -9);
+    assert_eq!(call(84, [pr, 0, 4096, 0, 0, 0]), -29);
+    assert_eq!(call(84, [reg, (-1isize) as usize, 1, 0, 0, 0]), -22);
+    assert_eq!(call(84, [reg, 0, (-1isize) as usize, 0, 0, 0]), -22);
+    assert_eq!(call(84, [reg, i64::MAX as usize, 1, 0, 0, 0]), -22);
+    assert_eq!(call(84, [reg, 0, 4096, 8, 0, 0]), -22);
+}

@@ -704,11 +704,12 @@ impl FileState {
                 | 61..=71
                 | 73
                 | 75..=77
-                | 78..=83
+                | 78..=84
                 | 88
                 | 166
                 | 199
                 | 213
+                | 223
                 | 267
                 | 276
                 | 285..=287
@@ -894,6 +895,7 @@ impl FileState {
                 Ok(0)
             }
             82 | 83 => self.sync_file(fs, a),
+            84 => self.sync_file_range(fs, a, b as i64, c as i64, d as u32),
             267 => {
                 let file = self.open_file(a)?.1;
                 if file.object.inode().is_some_and(fat::contains) {
@@ -908,6 +910,7 @@ impl FileState {
             ))),
             199 => self.socket_pair::<U>(a as u32, b as u32 as usize, c as u32, d),
             213 => self.readahead(fs, a, b as i64, c),
+            223 => self.fadvise64(fs, a, b as i64, c as i64, d as u32),
             285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self
                 .metadata_at::<U, R>(fs, a, b, c)
@@ -3112,6 +3115,107 @@ impl FileState {
                     done += step;
                 }
             }
+        }
+        Ok(0)
+    }
+
+    fn fadvise64<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        offset: i64,
+        len: i64,
+        advice: u32,
+    ) -> Result<usize> {
+        let (_, file) = self.open_file(fd as u32 as usize)?;
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
+        match file.object {
+            Object::PipeRead(_)
+            | Object::PipeWrite(_)
+            | Object::Fifo(_)
+            | Object::UnixStream(_) => {
+                return Err(ESPIPE);
+            }
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            Object::Socket(_) => return Err(ESPIPE),
+            Object::Stdin | Object::Console => {}
+            Object::Node(inode) => {
+                let meta = self.metadata(fs, inode)?;
+                if matches!(meta.mode & 0o170000, 0o010000 | 0o140000) {
+                    return Err(ESPIPE);
+                }
+                if len < 0 || advice > 5 {
+                    return Err(EINVAL);
+                }
+                if advice == 3 && meta.is_file() && inode <= fs.inode_limit() && offset >= 0 {
+                    let count = if len == 0 {
+                        meta.size.saturating_sub(offset as u64)
+                    } else {
+                        len as u64
+                    };
+                    let warm = meta
+                        .size
+                        .saturating_sub(offset as u64)
+                        .min(count)
+                        .min(65536) as usize;
+                    if warm != 0 {
+                        let mut scratch = [0u8; IO_BYTES];
+                        let mut done = 0;
+                        while done < warm {
+                            let step = (warm - done).min(scratch.len());
+                            if self
+                                .read_node(
+                                    fs,
+                                    inode,
+                                    offset as u64 + done as u64,
+                                    &mut scratch[..step],
+                                )
+                                .is_err()
+                            {
+                                break;
+                            }
+                            done += step;
+                        }
+                    }
+                }
+                return Ok(0);
+            }
+        }
+        if len < 0 || advice > 5 {
+            return Err(EINVAL);
+        }
+        Ok(0)
+    }
+
+    fn sync_file_range<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        offset: i64,
+        nbytes: i64,
+        flags: u32,
+    ) -> Result<usize> {
+        if offset < 0 || nbytes < 0 || offset.checked_add(nbytes).is_none() || flags & !7 != 0 {
+            return Err(EINVAL);
+        }
+        let (_, file) = self.open_file(fd as u32 as usize)?;
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
+        let Object::Node(inode) = file.object else {
+            return Err(ESPIPE);
+        };
+        if file.device.is_some() {
+            return Err(ESPIPE);
+        }
+        let meta = self.metadata(fs, inode)?;
+        if !meta.is_file() && !meta.is_directory() && (meta.mode & 0o170000 != 0o060000) {
+            return Err(ESPIPE);
+        }
+        if fat::contains(inode) {
+            self.mount.borrow().flush(fs.storage())?;
         }
         Ok(0)
     }
