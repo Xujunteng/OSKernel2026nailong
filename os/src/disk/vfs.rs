@@ -2190,6 +2190,9 @@ impl FileState {
                 return Err((-13).into()); // EACCES
             }
         }
+        if file.mode & 0o170000 == 0o140000 {
+            return Err(ENXIO.into());
+        }
         if !file.is_file() && !file.is_directory() {
             return Err(EINVAL.into());
         }

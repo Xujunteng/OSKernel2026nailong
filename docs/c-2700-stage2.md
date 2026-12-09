@@ -84,3 +84,27 @@
 
 ### 4. 下一阶段计划
 - **阶段四**：完善 `xattr` 语义——实现命名空间前缀校验（`user.`/`trusted.`/`security.`/`system.`）、特殊文件/符号链接 `user.*` 限制（`EPERM`/`ENODATA`/`listxattr` 过滤）、`mknod(S_IFSOCK)` 支持、只读挂载与空名/超长名/非法标志边界测试，并验证 `setxattr02`、`setxattr03`、`getxattr04`、`getxattr05` 等剩余官方用例。
+
+---
+
+## 阶段四：完善 `xattr` 语义
+
+### 1. 本阶段实现的新功能
+- **`os/src/disk/vfs/xattr.rs`、`os/src/disk/vfs/fifo.rs`、`os/src/disk/vfs.rs`**：
+  - 实现 Linux 扩展属性命名空间校验（`user.`、`trusted.`、`security.`）：未知前缀或无前缀返回 `EOPNOTSUPP`，空后缀（如 `user.`）返回 `EINVAL`，空名或超长名返回 `ERANGE`。
+  - 实现 Linux `xattr_permission` 特殊文件语义：在符号链接、FIFO、字符/块设备与套接字节点上，`user.*` 的写/删返回 `EPERM`、读返回 `ENODATA`、`listxattr` 过滤 `user.*`，同时允许 `trusted.*` 与 `security.*`。
+  - 在 `mknod` 支持创建 `S_IFSOCK`（`0o140000`）套接字节点，并在 `open` 对 `S_IFSOCK` 节点返回 `ENXIO`。
+
+### 2. 新覆盖的官方测试用例
+- **`setxattr02`**：四列（RV/LA × musl/glibc）全部转为 `rc=0`（`7 TPASS / 0 TFAIL / 0 TBROK`），完整覆盖常规文件、目录、符号链接、FIFO、字符设备、块设备与套接字节点上的 `user.*` 限制语义。
+- 关联守卫回归：`mknod01`（`7 TPASS`）、`getxattr01`（`4 TPASS`）、`lgetxattr01`（`2 TPASS`）、`lgetxattr02`（`3 TPASS`）、`listxattr02`（`4 TPASS`）、`removexattr02`（`3 TPASS`）四列全部 `rc=0`，零回归。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **70/70 通过**（新增 `xattr_semantics_enforce_namespaces_special_files_and_readonly_mounts`，覆盖未知命名空间/空后缀/非法 flags、符号链接/FIFO/socket 节点 `user.*` vs `trusted.*` 语义、socket 节点 `open` 返回 `ENXIO` 以及只读重挂载 tmpfs `EROFS`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：
+  - `setxattr03` 需 `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS`（`FS_IMMUTABLE_FL`/`FS_APPEND_FL`）支持，当前返回 `ENOTTY (25)`，可纳入后续独立小阶段；
+  - `getxattr04` 依赖可写辅助块设备（`tst_device.c:354`）；`getxattr05` 因原盘编译期未启用 `<sys/acl.h>` 固定 `TCONF`（`rc=32`）。
+
+### 4. 下一阶段计划
+- **阶段五**：实现 `O_TMPFILE`（`0o20200000`）与 `linkat` 落盘语义（含 `O_TMPFILE | O_EXCL` 不可链接保护、无写模式/无 `O_DIRECTORY`/`O_CREAT` 组合返回 `EINVAL`、经 `/proc/self/fd/<n>` 与 `AT_EMPTY_PATH` 落盘），定向验证 `open14`、`openat03`。

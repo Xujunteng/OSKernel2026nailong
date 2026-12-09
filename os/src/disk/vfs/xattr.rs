@@ -6,8 +6,10 @@ use super::{
 };
 use alloc::vec::Vec;
 
+const EPERM: isize = -1;
 const E2BIG: isize = -7;
 const ENOMEM: isize = -12;
+const ENODATA: isize = -61;
 const EOPNOTSUPP: isize = -95;
 
 const XATTR_CREATE: u32 = 1;
@@ -15,6 +17,37 @@ const XATTR_REPLACE: u32 = 2;
 const XATTR_NAME_MAX: usize = 255;
 const XATTR_SIZE_MAX: usize = 65536;
 const XATTR_LIST_MAX: usize = 65536;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Namespace {
+    User,
+    Trusted,
+    Security,
+}
+
+fn classify_xattr_name(name: &[u8]) -> Result<Namespace> {
+    let Some(dot) = name.iter().position(|&b| b == b'.') else {
+        return Err(EOPNOTSUPP);
+    };
+    let (prefix, rest) = name.split_at(dot + 1);
+    let ns = match prefix {
+        b"user." => Namespace::User,
+        b"trusted." => Namespace::Trusted,
+        b"security." => Namespace::Security,
+        _ => return Err(EOPNOTSUPP),
+    };
+    if rest.is_empty() {
+        return Err(EINVAL);
+    }
+    Ok(ns)
+}
+
+fn check_xattr_permission(meta: Metadata, ns: Namespace, write: bool) -> Result<()> {
+    if ns == Namespace::User && !meta.is_file() && !meta.is_directory() {
+        return Err(if write { EPERM } else { ENODATA });
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 enum XattrTarget {
@@ -132,6 +165,8 @@ impl FileState {
                 },
             );
         }
+        let ns = classify_xattr_name(name)?;
+        check_xattr_permission(meta, ns, true)?;
         self.ram.borrow_mut().set_xattr(
             meta.inode,
             name,
@@ -157,6 +192,8 @@ impl FileState {
         if meta.inode < FIRST_INODE {
             return Err(EOPNOTSUPP);
         }
+        let ns = classify_xattr_name(name)?;
+        check_xattr_permission(meta, ns, false)?;
         let clamped = size.min(XATTR_SIZE_MAX);
         let ram = self.ram.borrow();
         let data = ram.get_xattr(meta.inode, name)?;
@@ -191,11 +228,13 @@ impl FileState {
         if meta.inode < FIRST_INODE {
             return Err(EOPNOTSUPP);
         }
+        let allow_user = meta.is_file() || meta.is_directory();
+        let include = |name: &[u8]| allow_user || !name.starts_with(b"user.");
         let clamped = size.min(XATTR_LIST_MAX);
         if size == 0 {
-            return self.ram.borrow().list_xattr(meta.inode, |_| true, None);
+            return self.ram.borrow().list_xattr(meta.inode, include, None);
         }
-        let total = self.ram.borrow().list_xattr(meta.inode, |_| true, None)?;
+        let total = self.ram.borrow().list_xattr(meta.inode, include, None)?;
         if total > XATTR_LIST_MAX {
             return Err(E2BIG);
         }
@@ -211,7 +250,7 @@ impl FileState {
             buf.resize(total, 0);
             self.ram
                 .borrow()
-                .list_xattr(meta.inode, |_| true, Some(&mut buf))?;
+                .list_xattr(meta.inode, include, Some(&mut buf))?;
             U::store(list_ptr, &buf)?;
         }
         Ok(total)
@@ -236,6 +275,8 @@ impl FileState {
                 },
             );
         }
+        let ns = classify_xattr_name(name)?;
+        check_xattr_permission(meta, ns, true)?;
         self.ram
             .borrow_mut()
             .remove_xattr(meta.inode, name, U::realtime())?;

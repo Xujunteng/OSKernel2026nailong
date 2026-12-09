@@ -3637,3 +3637,67 @@ fn xattr_basic_crud_and_opath_rejection() {
     assert_eq!(call(14, [0, 32, 0, 0, 0, 0]), -61);
     assert_eq!(call(11, [0, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn xattr_semantics_enforce_namespaces_special_files_and_readonly_mounts() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    // Create regular file, symlink, FIFO, and socket node.
+    HostUser::store(0, b"/tmp/reg\0").unwrap();
+    let reg_fd = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call(57, [reg_fd, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(16, b"/tmp/sym\0").unwrap();
+    assert_eq!(call(36, [0, cwd, 16, 0, 0, 0]), 0);
+    HostUser::store(32, b"/tmp/fifo\0").unwrap();
+    assert_eq!(call(33, [cwd, 32, 0o010644, 0, 0, 0]), 0);
+    HostUser::store(48, b"/tmp/sock\0").unwrap();
+    assert_eq!(call(33, [cwd, 48, 0o140644, 0, 0, 0]), 0);
+    // Opening a socket node returns ENXIO (-6).
+    assert_eq!(call(56, [cwd, 48, 0, 0, 0, 0]), -6);
+
+    // Namespace validation: unknown prefix -> EOPNOTSUPP, empty suffix -> EINVAL, empty name -> ERANGE.
+    HostUser::store(64, b"unknown.key\0").unwrap();
+    HostUser::store(80, b"user.\0").unwrap();
+    HostUser::store(96, b"\0").unwrap();
+    HostUser::store(112, b"user.a\0").unwrap();
+    HostUser::store(128, b"trusted.a\0").unwrap();
+    HostUser::store(144, b"v").unwrap();
+    assert_eq!(call(5, [0, 64, 144, 1, 0, 0]), -95);
+    assert_eq!(call(5, [0, 80, 144, 1, 0, 0]), -22);
+    assert_eq!(call(5, [0, 96, 144, 1, 0, 0]), -34);
+    assert_eq!(call(5, [0, 112, 144, 1, 3, 0]), -22); // XATTR_CREATE | XATTR_REPLACE -> EINVAL
+
+    // Special files and symlinks reject user.* with EPERM on set/remove and ENODATA on get,
+    // while allowing trusted.*.
+    for target in [16usize, 32, 48] {
+        assert_eq!(call(6, [target, 112, 144, 1, 0, 0]), -1); // lsetxattr user.* -> EPERM
+        assert_eq!(call(9, [target, 112, 200, 16, 0, 0]), -61); // lgetxattr user.* -> ENODATA
+        assert_eq!(call(15, [target, 112, 0, 0, 0, 0]), -1); // lremovexattr user.* -> EPERM
+        assert_eq!(call(6, [target, 128, 144, 1, 0, 0]), 0); // lsetxattr trusted.* -> OK
+        assert_eq!(call(9, [target, 128, 200, 16, 0, 0]), 1);
+        USER.with_borrow(|u| assert_eq!(&u[200..201], b"v"));
+        assert_eq!(call(12, [target, 220, 32, 0, 0, 0]), 10); // "trusted.a\0"
+        assert_eq!(call(15, [target, 128, 0, 0, 0, 0]), 0);
+    }
+
+    // Read-only tmpfs mount rejects setxattr and removexattr with EROFS (-30).
+    HostUser::store(260, b"/tmp/ro_mnt\0").unwrap();
+    assert_eq!(call(34, [cwd, 260, 0o755, 0, 0, 0]), 0);
+    HostUser::store(280, b"tmpfs\0").unwrap();
+    assert_eq!(call(40, [280, 260, 280, 0, 0, 0]), 0);
+    HostUser::store(300, b"/tmp/ro_mnt/f\0").unwrap();
+    let f = call(56, [cwd, 300, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call(57, [f, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(5, [300, 112, 144, 1, 0, 0]), 0);
+    // Remount read-only (MS_REMOUNT | MS_RDONLY = 32 | 1 = 33).
+    assert_eq!(call(40, [280, 260, 280, 33, 0, 0]), 0);
+    assert_eq!(call(5, [300, 128, 144, 1, 0, 0]), -30);
+    assert_eq!(call(14, [300, 112, 0, 0, 0, 0]), -30);
+    assert_eq!(call(8, [300, 112, 200, 16, 0, 0]), 1);
+}
