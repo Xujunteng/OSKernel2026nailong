@@ -10,6 +10,8 @@ mod dir_index;
 mod epoll;
 #[path = "vfs/eventfd.rs"]
 mod eventfd;
+#[path = "vfs/inotify.rs"]
+mod inotify;
 #[path = "vfs/timerfd.rs"]
 mod timerfd;
 #[cfg(test)]
@@ -206,6 +208,7 @@ enum Object {
     EventFd(usize),
     Epoll(usize),
     TimerFd(usize),
+    Inotify(usize),
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     Socket(rv_socket::SocketFile),
     Node(u32),
@@ -377,6 +380,7 @@ pub(crate) struct FileState {
     eventfds: eventfd::EventFds,
     epolls: RefCell<epoll::Epolls>,
     timerfds: timerfd::TimerFds,
+    inotifies: inotify::Inotifies,
     fifo_opens: alloc::vec::Vec<fifo::PendingOpen>,
     record_locks: record_lock::RecordLocks,
     leases: lease::Leases,
@@ -405,6 +409,7 @@ impl FileState {
             eventfds: eventfd::EventFds::new(),
             epolls: RefCell::new(epoll::Epolls::new()),
             timerfds: timerfd::TimerFds::new(),
+            inotifies: inotify::Inotifies::new(),
             fifo_opens: alloc::vec::Vec::new(),
             record_locks: record_lock::RecordLocks::new(),
             leases: lease::Leases::new(),
@@ -430,7 +435,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < timerfd::FIRST_INODE
+        fs.inode_limit() < inotify::FIRST_INODE
     }
 
     /// Give RV Linux programs the POSIX shared-memory directory expected by
@@ -590,6 +595,7 @@ impl FileState {
         self.eventfds.reset();
         self.epolls.get_mut().reset();
         self.timerfds.reset();
+        self.inotifies.reset();
         self.fifo_opens.clear();
         self.record_locks = record_lock::RecordLocks::new();
         self.leases.reset();
@@ -747,7 +753,7 @@ impl FileState {
             id,
             5..=17
                 | 19..=22
-                | 23..=25
+                | 23..=28
                 | 29
                 | 32..=40
                 | 43..=50
@@ -790,7 +796,7 @@ impl FileState {
     pub(crate) fn needs_proc_snapshot(&self, syscall: usize, fd: usize) -> bool {
         match syscall {
             // Descriptor management and readiness do not inspect procfs.
-            19..=25 | 32 | 57 | 59 | 73 | 85..=87 | 199 | 279 | 441 => false,
+            19..=26 | 28 | 32 | 57 | 59 | 73 | 85..=87 | 199 | 279 | 441 => false,
             // Only regular and special nodes can route through procfs.
             61 | 63..=70 | 80 | 286 | 287 => self.open_file(fd).is_ok_and(
                 |(_, file)| matches!(file.object, Object::Node(inode) if procfs::is_proc(inode)),
@@ -916,6 +922,9 @@ impl FileState {
             24 if c & !O_CLOEXEC == 0 && a != b => self.dup::<U>(a, Some(b), 0, c != 0),
             24 => Err(EINVAL),
             25 => self.fcntl::<U, R>(fs, a, b, c),
+            26 => self.inotify_init1::<U>(a),
+            27 => self.inotify_add_watch::<U, R>(fs, a, b, c as u32),
+            28 => self.inotify_rm_watch(a, b as i32),
             29 => self.ioctl::<U, R>(fs, a, b, c),
             33 => self.mknod::<U, R>(fs, a, b, c as u16, d as u32),
             34 => self.mkdir::<U, R>(fs, a, b, c as u16),
@@ -1206,9 +1215,29 @@ impl FileState {
         file.references -= 1;
         if file.references == 0 {
             let object = file.object;
+            let flags = file.flags;
             let locked = file.advisory_lock != AdvisoryLock::Unlocked;
             let leased = self.leases.release_slot(slot);
             self.epolls.get_mut().remove_open_slot(slot);
+            if let Object::Node(inode) = object
+                && flags & O_PATH == 0
+                && self.inotifies.has_watches()
+            {
+                let is_dir = if inode >= FIRST_INODE {
+                    self.ram
+                        .borrow()
+                        .metadata(inode)
+                        .is_ok_and(|m| m.is_directory())
+                } else {
+                    false
+                };
+                let mask = if flags & 3 != 0 {
+                    inotify::IN_CLOSE_WRITE
+                } else {
+                    inotify::IN_CLOSE_NOWRITE
+                };
+                self.notify_inode_by_slot(slot, inode, mask, is_dir);
+            }
             self.files[slot] = None;
             if locked || leased {
                 self.notify_lock_release();
@@ -1239,6 +1268,11 @@ impl FileState {
                 }
                 Object::TimerFd(index) => {
                     self.timerfds.close(index);
+                    self.pipes.generation = self.pipes.generation.wrapping_add(1);
+                    self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
+                }
+                Object::Inotify(index) => {
+                    self.inotifies.close(index);
                     self.pipes.generation = self.pipes.generation.wrapping_add(1);
                     self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
                 }
@@ -1410,6 +1444,7 @@ impl FileState {
             Object::UnixStream(stream) => stream.events(&self.pipes),
             Object::EventFd(index) => self.eventfds.events(index),
             Object::TimerFd(index) => self.timerfds.events(index),
+            Object::Inotify(index) => self.inotifies.events(index),
             Object::Epoll(index) => return Some(self.epoll_events(index, depth)),
             Object::Node(_) if file.device == Some(rtc::RTC0) => (0, 0),
             // Regular files, console output and suite stdin (EOF) never block.
@@ -2138,16 +2173,24 @@ impl FileState {
         let (parent, name) = self.parent_and_name(fs, fd, path, true, false)?;
         match self.lookup(fs, parent, name) {
             Ok(_) => Err(EEXIST),
-            Err(ENOENT) => self
-                .ram
-                .borrow_mut()
-                .add(
+            Err(ENOENT) => {
+                let inode = self.ram.borrow_mut().add(
                     parent,
                     name,
                     0o040000 | mode & 0o1777 & !self.processes[self.active].umask,
                     U::realtime(),
-                )
-                .map(|_| 0),
+                )?;
+                self.notify_node_event(
+                    inode,
+                    parent,
+                    Some(name),
+                    inotify::IN_CREATE,
+                    0,
+                    true,
+                    false,
+                );
+                Ok(0)
+            }
             Err(error) => Err(error),
         }
     }
@@ -2186,6 +2229,15 @@ impl FileState {
             self.collect(inode);
             return Err(error);
         }
+        self.notify_node_event(
+            inode,
+            parent,
+            Some(name),
+            inotify::IN_CREATE,
+            0,
+            false,
+            false,
+        );
         Ok(0)
     }
 
@@ -2226,6 +2278,26 @@ impl FileState {
         }
         let entry = self.ram_entry(parent, name)?;
         self.ram.borrow_mut().detach(entry)?;
+        self.notify_node_event(
+            meta.inode,
+            parent,
+            Some(name),
+            inotify::IN_DELETE,
+            0,
+            directory,
+            false,
+        );
+        if !directory {
+            self.notify_ram_inode(meta.inode, inotify::IN_ATTRIB, false);
+        }
+        let remaining_links = self
+            .ram
+            .borrow()
+            .metadata(meta.inode)
+            .map_or(0, |m| m.links);
+        if remaining_links == 0 {
+            self.notify_delete_self(meta.inode);
+        }
         self.collect_dentry(Some(entry), meta.inode);
         Ok(0)
     }
@@ -2287,6 +2359,7 @@ impl FileState {
             // Exactly one inode can be resized by a syscall. Both runners
             // consume this event before running user code or another syscall.
             self.file_truncation = self.ram.borrow_mut().truncate(inode, size)?;
+            self.notify_ram_inode(inode, inotify::IN_MODIFY, false);
             Ok(())
         }
     }
@@ -2680,7 +2753,8 @@ impl FileState {
                 Object::UnixStream(_)
                 | Object::EventFd(_)
                 | Object::Epoll(_)
-                | Object::TimerFd(_) => {
+                | Object::TimerFd(_)
+                | Object::Inotify(_) => {
                     return Err(ENXIO.into());
                 }
                 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -2764,11 +2838,27 @@ impl FileState {
                 flags & O_NONBLOCK != 0,
             )?;
         }
-        if flags & O_TRUNC != 0 && !writable_sysctl {
+        if flags & O_TRUNC != 0 && !writable_sysctl && !created {
             self.resize_node::<U, R>(fs, file.inode, 0)?;
         }
         let slot = self.install(fd, Object::Node(file.inode), status);
         self.open_names[slot] = resolved_name;
+        if created {
+            let name = (resolved_name.len != 0)
+                .then_some(&resolved_name.name[..usize::from(resolved_name.len)]);
+            self.notify_node_event(
+                file.inode,
+                resolved_name.parent,
+                name,
+                inotify::IN_CREATE,
+                0,
+                false,
+                false,
+            );
+        }
+        if !path_only {
+            self.notify_inode_by_slot(slot, file.inode, inotify::IN_OPEN, file.is_directory());
+        }
         Ok(fd)
     }
 
@@ -3041,6 +3131,18 @@ impl FileState {
                 self.files[slot].as_mut().expect("open description").offset =
                     position + count as u64;
             }
+            if count != 0 {
+                self.notify_inode_by_slot(
+                    slot,
+                    inode,
+                    if write {
+                        inotify::IN_MODIFY
+                    } else {
+                        inotify::IN_ACCESS
+                    },
+                    false,
+                );
+            }
             return Ok(count);
         }
         if let Object::Node(_) = file.object
@@ -3084,6 +3186,12 @@ impl FileState {
                 return self.timerfd_read::<U>(index, ptr, len, nonblock);
             }
             Object::TimerFd(_) => {
+                return Err((if offset.is_some() { ESPIPE } else { EINVAL }).into());
+            }
+            Object::Inotify(index) if offset.is_none() && !write => {
+                return self.inotify_read::<U>(index, ptr, len, nonblock);
+            }
+            Object::Inotify(_) => {
                 return Err((if offset.is_some() { ESPIPE } else { EINVAL }).into());
             }
             Object::PipeRead(index) if offset.is_none() => {
@@ -3677,7 +3785,8 @@ impl FileState {
             | Object::UnixStream(_)
             | Object::EventFd(_)
             | Object::Epoll(_)
-            | Object::TimerFd(_) => {
+            | Object::TimerFd(_)
+            | Object::Inotify(_) => {
                 return Err(ESPIPE);
             }
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -3780,6 +3889,7 @@ impl FileState {
             Object::EventFd(index) => Ok(eventfd::EventFds::metadata(index)),
             Object::Epoll(index) => Ok(epoll::Epolls::metadata(index)),
             Object::TimerFd(index) => Ok(timerfd::TimerFds::metadata(index)),
+            Object::Inotify(index) => Ok(inotify::Inotifies::metadata(index)),
             Object::PipeRead(index) | Object::PipeWrite(index) => Ok(Metadata {
                 inode: PIPE_FIRST_INODE + index as u32,
                 mode: 0o010600,

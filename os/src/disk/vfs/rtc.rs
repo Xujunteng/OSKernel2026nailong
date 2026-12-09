@@ -139,6 +139,7 @@ impl FileState {
                 }
                 super::Object::Fifo(end) => Some(self.pipes.queued(end.queue)),
                 super::Object::UnixStream(stream) => Some(self.pipes.queued(stream.receive)),
+                super::Object::Inotify(index) => Some(self.inotifies.queued_bytes(index)),
                 _ => None,
             };
             if let Some(count) = queued {

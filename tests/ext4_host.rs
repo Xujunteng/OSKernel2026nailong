@@ -4459,3 +4459,59 @@ fn timerfd_oneshot_periodic_abstime_epoll_and_procfs_views() {
     let len = call(78, [cwd, 200, 256, 64, 0, 0]) as usize;
     USER.with_borrow(|u| assert_eq!(&u[256..256 + len], b"anon_inode:[timerfd]"));
 }
+
+#[test]
+fn inotify_watches_events_rename_unlink_fionread_and_procfs() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(12).unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    // Invalid flags -> EINVAL; IN_NONBLOCK | IN_CLOEXEC succeeds.
+    assert_eq!(call(26, [1, 0, 0, 0, 0, 0]), -22);
+    let infd = call(26, [0o4000 | 0o2000000, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(25, [infd, 1, 0, 0, 0, 0]), 1);
+
+    HostUser::store(0, b"/tmp/in_dir\0").unwrap();
+    assert_eq!(call(34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    let wd = call(27, [infd, 0, 0x0fff, 0, 0, 0]);
+    assert_eq!(wd, 1);
+    assert_eq!(call(63, [infd, 128, 128, 0, 0, 0]), -11); // EAGAIN
+
+    // Create, write, close, rename, unlink inside watched directory.
+    HostUser::store(0, b"/tmp/in_dir/a\0").unwrap();
+    let f = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    HostUser::store(32, b"hi").unwrap();
+    assert_eq!(call(64, [f, 32, 2, 0, 0, 0]), 2);
+    assert_eq!(call(57, [f, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(48, b"/tmp/in_dir/b\0").unwrap();
+    assert_eq!(call(38, [cwd, 0, cwd, 48, 0, 0]), 0);
+    assert_eq!(call(35, [cwd, 48, 0, 0, 0, 0]), 0);
+
+    // FIONREAD reports queued event bytes; small read (< event) returns EINVAL.
+    assert_eq!(call(29, [infd, 0x541b, 96, 0, 0, 0]), 0);
+    let queued = USER.with_borrow(|u| i32::from_le_bytes(u[96..100].try_into().unwrap()));
+    assert!(queued >= 16);
+    assert_eq!(call(63, [infd, 128, 8, 0, 0, 0]), -22);
+    let n = call(63, [infd, 128, 512, 0, 0, 0]) as usize;
+    assert_eq!(n, queued as usize);
+
+    // procfs target & rm_watch emits IN_IGNORED (0x8000).
+    let link_path = format!("/proc/self/fd/{infd}\0");
+    HostUser::store(200, link_path.as_bytes()).unwrap();
+    let len = call(78, [cwd, 200, 256, 64, 0, 0]) as usize;
+    USER.with_borrow(|u| assert_eq!(&u[256..256 + len], b"anon_inode:inotify"));
+    assert_eq!(call(28, [infd, wd as usize, 0, 0, 0, 0]), 0);
+    assert_eq!(call(63, [infd, 128, 64, 0, 0, 0]), 16);
+    USER.with_borrow(|u| {
+        assert_eq!(
+            i32::from_le_bytes(u[128..132].try_into().unwrap()),
+            wd as i32
+        );
+        assert_eq!(u32::from_le_bytes(u[132..136].try_into().unwrap()), 0x8000);
+    });
+}

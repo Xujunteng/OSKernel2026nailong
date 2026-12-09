@@ -65,6 +65,7 @@ impl FileState {
             let mode = if id == 52 { path } else { third };
             self.ram.borrow_mut().chmod(node.inode, mode as u16, now)?;
         }
+        self.notify_ram_inode(node.inode, super::inotify::IN_ATTRIB, node.is_directory());
         Ok(0)
     }
 }

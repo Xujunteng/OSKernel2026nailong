@@ -429,3 +429,34 @@
 
 ### 4. 下一阶段计划
 - **阶段十七**：实现 `inotify` 家族系统调用（`inotify_init1` 26、`inotify_add_watch` 27、`inotify_rm_watch` 28）与文件系统事件队列、`read`/`poll`/`epoll`/`FIONREAD` 及 `/proc/self/{fd,fdinfo}` 集成，定向验证官方 `inotify*` 测例。
+
+---
+
+## 阶段十七：实现 `inotify` 家族系统调用与文件系统事件通知
+
+### 1. 本阶段实现的新功能
+- **新增 `os/src/disk/vfs/inotify.rs`**：
+  - 实现 `Inotifies` 管理器（32 个实例槽位，独立伪 inode 区间 `inotify::FIRST_INODE = timerfd::FIRST_INODE - 32`），接入系统调用 `26`（`inotify_init1`）、`27`（`inotify_add_watch`）与 `28`（`inotify_rm_watch`）。
+  - 实现事件队列、相邻重复事件合并、`IN_Q_OVERFLOW` 队列溢出保护、`IN_ONESHOT`/`IN_ONLYDIR`/`IN_DONT_FOLLOW`/`IN_EXCL_UNLINK`/`IN_MASK_CREATE`/`IN_MASK_ADD`/`IN_IGNORED`/`IN_ISDIR` 语义及按父目录优先于子节点顺序的事件派发。
+- **`os/src/disk/vfs.rs`、`os/src/disk/vfs/{epoll,rtc,link,rename,permissions,times,xattr,mount,procfs}.rs`**：
+  - 接入 `Object::Inotify(usize)`，支持 `read`（小缓冲返回 `EINVAL`、非阻塞 `EAGAIN`、阻塞唤醒）、`poll`/`pselect6`/`epoll` 监听、`ioctl(FIONREAD)` 字节数查询与 `/proc/<pid>/{fd,fdinfo}`（`anon_inode:inotify`）。
+  - 在 `open`（`IN_CREATE`/`IN_MODIFY`/`IN_OPEN`，新建带 `O_TRUNC` 不误报 `IN_MODIFY`）、`read`/`write`（`IN_ACCESS`/`IN_MODIFY`）、`close`（`IN_CLOSE_WRITE`/`IN_CLOSE_NOWRITE`）、`mkdir`/`symlink`/`link`（`IN_CREATE`/`IN_ATTRIB`）、`unlink`/`rmdir`（`IN_DELETE`/`IN_ATTRIB`/`IN_DELETE_SELF`/`IN_IGNORED`）、`rename`（`IN_MOVED_FROM`/`IN_MOVED_TO` 同 cookie + `IN_MOVE_SELF`）、`truncate`、`chmod`/`chown`/`utimensat`/`xattr`（`IN_ATTRIB`）与 `unmount`（`IN_UNMOUNT`/`IN_IGNORED`）接入事件通知。
+  - 在 `procfs.rs` 新增 `/proc/sys/fs/inotify/{max_queued_events,max_user_instances,max_user_watches}` 可读写 sysctl。
+
+### 2. 新覆盖的官方测试用例
+- **RV musl / RV glibc / LA musl 三列验证通过（`rc=0`）**：
+  - `inotify_init1_01`（`4 TPASS`）、`inotify_init1_02`（`4 TPASS`）、`inotify01`（`7 TPASS`）、`inotify04`（`5 TPASS`）、`inotify05`（`1 TPASS`）、`inotify10`（`10 TPASS`）。
+- **RV musl / RV glibc 两列验证通过（`rc=0`）**：
+  - `inotify11`（`1 TPASS`）、`inotify12`（`9 TPASS`）（LA 批次因 `inotify11` 多进程循环在 45s 批次上限内超时而未跑到 LA 后段）。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **83/83 通过**（新增 `inotify_watches_events_rename_unlink_fionread_and_procfs`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：
+  - `inotify02` 当前 `7 TPASS / 3 TFAIL`，因目录 `IN_MOVE_SELF` 附带了 `IN_ISDIR` 位（Linux 下 `IN_MOVE_SELF`/`IN_DELETE_SELF` 不应置 `IN_ISDIR`）；
+  - `inotify07`、`inotify08` 依赖 A 侧可写辅助块设备（`tst_device.c:354`）；
+  - `inotify11`/`inotify12` 与 LA glibc 列可在下阶段单独补跑确认。
+- 注：以上均为 C 本地定向验证证据，不代表团队集成验收或正式比赛成绩。
+
+### 4. 下一阶段计划
+- **阶段十八**：修正 `inotify02` 的 `IN_MOVE_SELF`/`IN_DELETE_SELF` `IN_ISDIR` 标志并补跑 LA glibc 列全量 `inotify*` 确认，随后继续推进 `chroot` 等剩余不依赖 A/B 的 VFS/FS 能力。

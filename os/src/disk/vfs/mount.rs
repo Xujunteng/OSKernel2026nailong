@@ -247,6 +247,7 @@ impl FileState {
             {
                 return Err(EBUSY);
             }
+            self.notify_unmount_fs(root);
             self.ram.borrow_mut().remove_mount(root);
             self.tmpfs.remove(slot);
             return Ok(0);
@@ -259,6 +260,7 @@ impl FileState {
         {
             return Err(EBUSY);
         }
+        self.notify_unmount_fs(fat::FIRST);
         self.mount.get_mut().flush(fs.storage())?;
         self.mount.get_mut().clear();
         Ok(0)

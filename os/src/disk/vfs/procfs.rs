@@ -22,6 +22,10 @@ pub(super) const PIPE_MAX_SIZE: u32 = FS - 1;
 pub(super) const PIPE_USER_PAGES_SOFT: u32 = PIPE_MAX_SIZE - 1;
 pub(super) const LEASE_BREAK_TIME: u32 = PIPE_USER_PAGES_SOFT - 1;
 const VERSION: u32 = LEASE_BREAK_TIME - 1;
+const INOTIFY_DIR: u32 = VERSION - 1;
+const INOTIFY_MAX_QUEUED: u32 = INOTIFY_DIR - 1;
+const INOTIFY_MAX_INSTANCES: u32 = INOTIFY_MAX_QUEUED - 1;
+const INOTIFY_MAX_WATCHES: u32 = INOTIFY_MAX_INSTANCES - 1;
 // Boot-global sticky flags. Resetting the test workspace does not clear them.
 static TAINT: AtomicUsize = AtomicUsize::new(0);
 // Per-case resettable filesystem sysctls matching Linux defaults.
@@ -34,7 +38,7 @@ static LEASE_BREAK_TIME_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_LEASE_BREA
 // Reserve one directory and nine per-PID entries for each valid PID. The range
 // depends on the PID limit, independently of the open file-table capacity.
 const STRIDE: u32 = 10;
-const PID_FIRST: u32 = VERSION - STRIDE * (PROC_PID_MAX as u32 - 1);
+const PID_FIRST: u32 = INOTIFY_MAX_WATCHES - STRIDE * (PROC_PID_MAX as u32 - 1);
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
 const EXE: u32 = 3;
@@ -62,7 +66,7 @@ fn dir_inode(pid: u32) -> u32 {
 
 fn pid_entry(inode: u32) -> Option<(u32, u32)> {
     let index = inode.checked_sub(PID_FIRST)?;
-    if inode >= VERSION {
+    if inode >= INOTIFY_MAX_WATCHES {
         return None;
     }
     Some((index / STRIDE + 1, index % STRIDE))
@@ -135,7 +139,13 @@ fn parse_fd_name(name: &[u8]) -> Option<usize> {
 pub(super) fn is_writable_sysctl(inode: u32) -> bool {
     matches!(
         inode,
-        TAINTED | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | LEASE_BREAK_TIME
+        TAINTED
+            | PIPE_MAX_SIZE
+            | PIPE_USER_PAGES_SOFT
+            | LEASE_BREAK_TIME
+            | INOTIFY_MAX_QUEUED
+            | INOTIFY_MAX_INSTANCES
+            | INOTIFY_MAX_WATCHES
     )
 }
 
@@ -402,6 +412,16 @@ impl Processes {
                 b"pipe-max-size" => Ok(PIPE_MAX_SIZE),
                 b"pipe-user-pages-soft" => Ok(PIPE_USER_PAGES_SOFT),
                 b"lease-break-time" => Ok(LEASE_BREAK_TIME),
+                b"inotify" => Ok(INOTIFY_DIR),
+                _ => Err(ENOENT),
+            };
+        }
+        if parent == INOTIFY_DIR {
+            return match name {
+                b".." => Ok(FS),
+                b"max_queued_events" => Ok(INOTIFY_MAX_QUEUED),
+                b"max_user_instances" => Ok(INOTIFY_MAX_INSTANCES),
+                b"max_user_watches" => Ok(INOTIFY_MAX_WATCHES),
                 _ => Err(ENOENT),
             };
         }
@@ -445,6 +465,7 @@ impl Processes {
             SYS => return Ok((b"sys", ROOT)),
             KERNEL => return Ok((b"kernel", SYS)),
             FS => return Ok((b"fs", SYS)),
+            INOTIFY_DIR => return Ok((b"inotify", FS)),
             _ => {}
         }
         let (pid, entry) = pid_entry(inode).ok_or(ENOENT)?;
@@ -534,9 +555,15 @@ impl Processes {
         let (mode, links, size) = match inode {
             ROOT => (0o40555, 3, 0),
             SYS => (0o40555, 4, 0),
-            KERNEL | FS => (0o40555, 2, 0),
+            KERNEL | FS | INOTIFY_DIR => (0o40555, 2, 0),
             MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION => (0o100444, 1, 0),
-            TAINTED | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | LEASE_BREAK_TIME => (0o100644, 1, 0),
+            TAINTED
+            | PIPE_MAX_SIZE
+            | PIPE_USER_PAGES_SOFT
+            | LEASE_BREAK_TIME
+            | INOTIFY_MAX_QUEUED
+            | INOTIFY_MAX_INSTANCES
+            | INOTIFY_MAX_WATCHES => (0o100644, 1, 0),
             SELF => (0o120777, 1, 0),
             _ if self.executable(inode).is_some() => (0o120777, 1, 0),
             _ => {
@@ -598,6 +625,9 @@ impl Processes {
                 | PIPE_MAX_SIZE
                 | PIPE_USER_PAGES_SOFT
                 | LEASE_BREAK_TIME
+                | INOTIFY_MAX_QUEUED
+                | INOTIFY_MAX_INSTANCES
+                | INOTIFY_MAX_WATCHES
         ) {
             let mut out = StatBuffer {
                 data: &mut text,
@@ -617,12 +647,15 @@ impl Processes {
                     )
                 }
                 LEASE_BREAK_TIME => writeln!(out, "{}", lease_break_time()),
+                INOTIFY_MAX_QUEUED => writeln!(out, "{}", super::inotify::max_queued_events()),
+                INOTIFY_MAX_INSTANCES => writeln!(out, "{}", super::inotify::max_user_instances()),
+                INOTIFY_MAX_WATCHES => writeln!(out, "{}", super::inotify::max_user_watches()),
                 _ => writeln!(out, "{}", TAINT.load(Ordering::Relaxed)),
             }
             .unwrap();
             let len = out.len;
             &text[..len]
-        } else if matches!(inode, ROOT | SYS | KERNEL | FS) {
+        } else if matches!(inode, ROOT | SYS | KERNEL | FS | INOTIFY_DIR) {
             return Err(EISDIR);
         } else {
             let (pid, entry) = pid_entry(inode).ok_or(ENOENT)?;
@@ -697,6 +730,15 @@ impl Processes {
                 (PIPE_MAX_SIZE, 8, b"pipe-max-size", true),
                 (PIPE_USER_PAGES_SOFT, 8, b"pipe-user-pages-soft", true),
                 (LEASE_BREAK_TIME, 8, b"lease-break-time", true),
+                (INOTIFY_DIR, 4, b"inotify", true),
+            ]
+        } else if dir == INOTIFY_DIR {
+            &[
+                (INOTIFY_DIR, 4, b".", true),
+                (FS, 4, b"..", true),
+                (INOTIFY_MAX_QUEUED, 8, b"max_queued_events", true),
+                (INOTIFY_MAX_INSTANCES, 8, b"max_user_instances", true),
+                (INOTIFY_MAX_WATCHES, 8, b"max_user_watches", true),
             ]
         } else {
             &[
@@ -814,6 +856,24 @@ pub(super) fn write_sysctl<U: super::User>(
                 return Err(super::EINVAL);
             }
             LEASE_BREAK_TIME_VALUE.store(value, Ordering::Relaxed);
+        }
+        INOTIFY_MAX_QUEUED => {
+            if value == 0 || value > i32::MAX as usize {
+                return Err(super::EINVAL);
+            }
+            super::inotify::set_max_queued_events(value);
+        }
+        INOTIFY_MAX_INSTANCES => {
+            if value == 0 || value > i32::MAX as usize {
+                return Err(super::EINVAL);
+            }
+            super::inotify::set_max_user_instances(value);
+        }
+        INOTIFY_MAX_WATCHES => {
+            if value == 0 || value > i32::MAX as usize {
+                return Err(super::EINVAL);
+            }
+            super::inotify::set_max_user_watches(value);
         }
         _ => return Err(super::EROFS),
     }
@@ -1018,6 +1078,17 @@ impl FileState {
                     int_ns / 1_000_000_000,
                     int_ns % 1_000_000_000
                 );
+            } else if let Object::Inotify(index) = open.object {
+                for watch in self.inotifies.watches(index) {
+                    if out.len + 64 > out.data.len() {
+                        break;
+                    }
+                    let _ = writeln!(
+                        out,
+                        "inotify wd:{} ino:{:x} sdev:0 mask:{:x}",
+                        watch.wd, watch.inode, watch.mask
+                    );
+                }
             }
             let len = out.len;
             let data = &text[..len];
@@ -1155,6 +1226,7 @@ impl FileState {
             Object::EventFd(_) => copy_target(b"anon_inode:[eventfd]", output),
             Object::Epoll(_) => copy_target(b"anon_inode:[eventpoll]", output),
             Object::TimerFd(_) => copy_target(b"anon_inode:[timerfd]", output),
+            Object::Inotify(_) => copy_target(b"anon_inode:inotify", output),
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             Object::Socket(_) => {
                 let mut text = [0u8; 32];
@@ -1300,6 +1372,10 @@ impl FileState {
             PIPE_MAX_SIZE => out.append(b"/proc/sys/fs/pipe-max-size"),
             PIPE_USER_PAGES_SOFT => out.append(b"/proc/sys/fs/pipe-user-pages-soft"),
             LEASE_BREAK_TIME => out.append(b"/proc/sys/fs/lease-break-time"),
+            INOTIFY_DIR => out.append(b"/proc/sys/fs/inotify"),
+            INOTIFY_MAX_QUEUED => out.append(b"/proc/sys/fs/inotify/max_queued_events"),
+            INOTIFY_MAX_INSTANCES => out.append(b"/proc/sys/fs/inotify/max_user_instances"),
+            INOTIFY_MAX_WATCHES => out.append(b"/proc/sys/fs/inotify/max_user_watches"),
             SELF => out.append(b"/proc/self"),
             _ => {
                 if let Some((pid, entry)) = pid_entry(inode) {

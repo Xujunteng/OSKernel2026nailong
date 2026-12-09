@@ -175,6 +175,7 @@ impl FileState {
             flags == XATTR_REPLACE,
             U::realtime(),
         )?;
+        self.notify_ram_inode(meta.inode, super::inotify::IN_ATTRIB, meta.is_directory());
         Ok(0)
     }
 
@@ -280,6 +281,7 @@ impl FileState {
         self.ram
             .borrow_mut()
             .remove_xattr(meta.inode, name, U::realtime())?;
+        self.notify_ram_inode(meta.inode, super::inotify::IN_ATTRIB, meta.is_directory());
         Ok(0)
     }
 }
