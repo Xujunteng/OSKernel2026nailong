@@ -4387,3 +4387,75 @@ fn epoll_ctl_level_edge_oneshot_nesting_and_procfs_views() {
     assert_eq!(call(21, [ep, EPOLL_CTL_DEL, rfd, 0, 0, 0]), 0);
     assert_eq!(call(21, [ep, EPOLL_CTL_DEL, rfd, 0, 0, 0]), -2); // ENOENT
 }
+
+#[test]
+fn timerfd_oneshot_periodic_abstime_epoll_and_procfs_views() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(11).unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    let write_its = |addr: usize, isec: i64, insec: i64, vsec: i64, vnsec: i64| {
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&isec.to_le_bytes());
+        raw[8..16].copy_from_slice(&insec.to_le_bytes());
+        raw[16..24].copy_from_slice(&vsec.to_le_bytes());
+        raw[24..32].copy_from_slice(&vnsec.to_le_bytes());
+        HostUser::store(addr, &raw).unwrap();
+    };
+
+    vfs::set_test_clocks(1_700_000_000_000_000_000, 10_000_000_000);
+
+    // Invalid clockid / flags -> EINVAL (-22).
+    assert_eq!(call(85, [99, 0, 0, 0, 0, 0]), -22);
+    assert_eq!(call(85, [1, 1, 0, 0, 0, 0]), -22);
+
+    // Create nonblocking CLOCK_MONOTONIC timerfd.
+    let tfd = call(85, [1, 0o4000 | 0o2000000, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(25, [tfd, 1, 0, 0, 0, 0]), 1); // FD_CLOEXEC
+    assert_eq!(call(63, [tfd, 0, 4, 0, 0, 0]), -22); // < 8 bytes -> EINVAL
+    assert_eq!(call(63, [tfd, 0, 8, 0, 0, 0]), -11); // disarmed -> EAGAIN
+
+    // Arm periodic timer: initial 100ms, interval 50ms.
+    write_its(32, 0, 50_000_000, 0, 100_000_000);
+    assert_eq!(call(86, [tfd, 0, 32, 64, 0, 0]), 0);
+    // Advance clock by 40ms -> 60ms remaining, still EAGAIN.
+    vfs::set_test_clocks(1_700_000_000_040_000_000, 10_040_000_000);
+    assert_eq!(call(87, [tfd, 64, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|u| {
+        assert_eq!(u64::from_le_bytes(u[64..72].try_into().unwrap()), 0);
+        assert_eq!(
+            u64::from_le_bytes(u[72..80].try_into().unwrap()),
+            50_000_000
+        );
+        assert_eq!(u64::from_le_bytes(u[80..88].try_into().unwrap()), 0);
+        assert_eq!(
+            u64::from_le_bytes(u[88..96].try_into().unwrap()),
+            60_000_000
+        );
+    });
+    assert_eq!(call(63, [tfd, 0, 8, 0, 0, 0]), -11);
+
+    // Advance clock to +210ms -> fired at 100ms, 150ms, 200ms => 3 expirations!
+    vfs::set_test_clocks(1_700_000_000_210_000_000, 10_210_000_000);
+    let ep = call(20, [0, 0, 0, 0, 0, 0]) as usize;
+    let mut ev = [0u8; 16];
+    ev[0..4].copy_from_slice(&1u32.to_le_bytes()); // EPOLLIN
+    ev[8..16].copy_from_slice(&0x77u64.to_le_bytes());
+    HostUser::store(128, &ev).unwrap();
+    assert_eq!(call(21, [ep, 1, tfd, 128, 0, 0]), 0);
+    assert_eq!(call(22, [ep, 160, 2, 0, 0, 0]), 1);
+    assert_eq!(call(63, [tfd, 0, 8, 0, 0, 0]), 8);
+    USER.with_borrow(|u| assert_eq!(u64::from_le_bytes(u[0..8].try_into().unwrap()), 3));
+    assert_eq!(call(63, [tfd, 0, 8, 0, 0, 0]), -11);
+
+    // procfs /proc/self/fd target is anon_inode:[timerfd].
+    let link_path = format!("/proc/self/fd/{tfd}\0");
+    HostUser::store(200, link_path.as_bytes()).unwrap();
+    let len = call(78, [cwd, 200, 256, 64, 0, 0]) as usize;
+    USER.with_borrow(|u| assert_eq!(&u[256..256 + len], b"anon_inode:[timerfd]"));
+}

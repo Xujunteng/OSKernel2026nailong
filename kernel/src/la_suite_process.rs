@@ -1378,6 +1378,16 @@ pub(super) fn run(
                             seen: generation,
                             deadline: constant_clock::ticks().saturating_add(ticks),
                         }
+                    } else if matches!(id, 63 | 65)
+                        && let Some(rem_ns) = fs.descriptors.timerfd_wait_ns(args[0])
+                    {
+                        let ticks = (u128::from(rem_ns) * u128::from(hz))
+                            .div_ceil(1_000_000_000)
+                            .min(u128::from(u64::MAX)) as u64;
+                        State::LeaseWait {
+                            seen: generation,
+                            deadline: constant_clock::ticks().saturating_add(ticks),
+                        }
                     } else {
                         State::PipeWait(generation)
                     };

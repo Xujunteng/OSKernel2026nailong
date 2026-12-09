@@ -398,3 +398,34 @@
 
 ### 4. 下一阶段计划
 - **阶段十六**：实现 `timerfd` 家族系统调用（`timerfd_create` 85、`timerfd_settime` 86、`timerfd_gettime` 87）及 `read`/`poll`/`epoll`/`/proc/self/{fd,fdinfo}` 集成，支持 `CLOCK_REALTIME`/`CLOCK_MONOTONIC`、单次与周期定时、绝对/相对超时及阻塞读取唤醒，定向验证官方 `timerfd*` 测例。
+
+---
+
+## 阶段十六：实现 `timerfd` 家族系统调用与定时阻塞唤醒集成
+
+### 1. 本阶段实现的新功能
+- **新增 `os/src/disk/vfs/timerfd.rs`**：
+  - 实现 `TimerFds` 管理器（64 个定时器槽位，独立伪 inode 区间 `timerfd::FIRST_INODE = epoll::FIRST_INODE - 64`），接入系统调用 `85`（`timerfd_create`）、`86`（`timerfd_settime`）与 `87`（`timerfd_gettime`）。
+  - 支持 `CLOCK_REALTIME`/`CLOCK_MONOTONIC`/`CLOCK_BOOTTIME`/`CLOCK_REALTIME_ALARM`/`CLOCK_BOOTTIME_ALARM`（与 RV/LA 用户态 `clock_gettime` 共享同一硬件时钟源），支持 `TFD_NONBLOCK`/`TFD_CLOEXEC`、`TFD_TIMER_ABSTIME`/`TFD_TIMER_CANCEL_ON_SET`、单次/周期定时、8 字节到期次数读取（`read`）、非阻塞 `EAGAIN` 与阻塞休眠。
+- **`os/src/disk/vfs.rs`、`os/src/disk/vfs/epoll.rs`、`os/src/disk/vfs/procfs.rs`**：
+  - 接入 `Object::TimerFd(usize)`，支持 `poll`/`pselect6`/`epoll` 就绪监测、`/proc/<pid>/fd/<n>`（`anon_inode:[timerfd]`）与 `fdinfo`（`clockid`/`ticks`/`it_value`/`it_interval`）。
+- **`os/src/disk/rv_vfs.rs`、`kernel/src/la_suite_select.rs` 与 `kernel/src/la_suite_process.rs`**：
+  - 在 RV `poll_until`/`file_transfer` 与 LA `la_suite_select::Wait`/`la_suite_process` 接入 `timerfd_wait_ns`/`next_timerfd_wait_ns` 定时唤醒上限，保证阻塞 `read(timerfd)` 及等待 `timerfd` 的 `poll`/`pselect6`/`epoll_pwait` 按时唤醒。
+
+### 2. 新覆盖的官方测试用例
+- **`timerfd01`**：四列（RV/LA × musl/glibc）全部 `rc=0`（`12 TPASS / 0 TFAIL`）。
+- **`timerfd02`**：四列全部 `rc=0`（`6 TPASS / 0 TFAIL`）。
+- **`timerfd_create01`**：四列全部 `rc=0`（`2 TPASS / 0 TFAIL`）。
+- **`timerfd_gettime01`**：四列全部 `rc=0`（`3 TPASS / 0 TFAIL`）。
+- **`timerfd_settime01`**：四列全部 `rc=0`（`4 TPASS / 0 TFAIL`）。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **82/82 通过**（新增 `timerfd_oneshot_periodic_abstime_epoll_and_procfs_views`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：
+  - `timerfd04` 报 `tst_kconfig.c:207: TBROK: Cannot parse kernel .config`（外部 kconfig 依赖）；
+  - `timerfd_settime02` 为 3 分钟多线程 `tst_fuzzy_sync` 压力测例，在定向批次短超时下正常运行超过采样窗口而未完成，无功能错误。
+- 注：以上均为 C 本地定向验证证据，不代表团队集成验收或正式比赛成绩。
+
+### 4. 下一阶段计划
+- **阶段十七**：实现 `inotify` 家族系统调用（`inotify_init1` 26、`inotify_add_watch` 27、`inotify_rm_watch` 28）与文件系统事件队列、`read`/`poll`/`epoll`/`FIONREAD` 及 `/proc/self/{fd,fdinfo}` 集成，定向验证官方 `inotify*` 测例。

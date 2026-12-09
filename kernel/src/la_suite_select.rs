@@ -212,12 +212,19 @@ impl Task {
                 {
                     return true;
                 }
-                let next = if network {
+                let mut next = if network {
                     let refresh = constant_clock::ticks().saturating_add((hz / 1000).max(1));
                     wait.deadline.min(refresh)
                 } else {
                     wait.deadline
                 };
+                if let Some(rem_ns) = files.next_timerfd_wait_ns() {
+                    let ticks = (u128::from(rem_ns) * u128::from(hz))
+                        .div_ceil(1_000_000_000)
+                        .min(u128::from(u64::MAX)) as u64;
+                    let tfd_wake = constant_clock::ticks().saturating_add(ticks);
+                    next = next.min(tfd_wake);
+                }
                 self.state = State::Sleeping(next);
                 return false;
             }

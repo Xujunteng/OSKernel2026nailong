@@ -1006,6 +1006,18 @@ impl FileState {
                         entry.fd, entry.events, entry.data
                     );
                 }
+            } else if let Object::TimerFd(index) = open.object {
+                let (clockid, ticks, rem_ns, int_ns) = self.timerfds.info(index);
+                let _ = writeln!(
+                    out,
+                    "clockid: {}\nticks: {}\nsettime flags: 0x0\nit_value: ({}, {})\nit_interval: ({}, {})",
+                    clockid,
+                    ticks,
+                    rem_ns / 1_000_000_000,
+                    rem_ns % 1_000_000_000,
+                    int_ns / 1_000_000_000,
+                    int_ns % 1_000_000_000
+                );
             }
             let len = out.len;
             let data = &text[..len];
@@ -1142,6 +1154,7 @@ impl FileState {
             }
             Object::EventFd(_) => copy_target(b"anon_inode:[eventfd]", output),
             Object::Epoll(_) => copy_target(b"anon_inode:[eventpoll]", output),
+            Object::TimerFd(_) => copy_target(b"anon_inode:[timerfd]", output),
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             Object::Socket(_) => {
                 let mut text = [0u8; 32];

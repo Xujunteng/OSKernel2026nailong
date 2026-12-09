@@ -241,7 +241,7 @@ fn poll_until(
     loop {
         let expired = deadline.is_some_and(|end| timer::get_time() >= end);
         let interrupted = signals::current_has_deliverable();
-        let (ready, sockets, generation) = with_process_files(|files| {
+        let (ready, sockets, generation, timerfd_wait_ns) = with_process_files(|files| {
             let (ready, sockets) = if let Some(select) = select {
                 // Keep the supplied fd sets untouched on EINTR.
                 select.ready::<UserMemory>(files, expired && !interrupted)?
@@ -255,7 +255,12 @@ fn poll_until(
             } else {
                 files.poll_ready::<UserMemory>(args[0], args[1], expired || interrupted)?
             };
-            Ok((ready, sockets, files.pipe_generation()))
+            let timerfd_wait_ns = if ready.is_none() {
+                files.next_timerfd_wait_ns()
+            } else {
+                None
+            };
+            Ok((ready, sockets, files.pipe_generation(), timerfd_wait_ns))
         })?;
         if ready.unwrap_or(0) == 0 && interrupted {
             return Err(EINTR);
@@ -263,11 +268,16 @@ fn poll_until(
         if let Some(count) = ready {
             return Ok(count as isize);
         }
-        let wake_at = if sockets {
+        let mut wake_at = if sockets {
             Some(network_deadline(deadline))
         } else {
             deadline
         };
+        if let Some(rem_ns) = timerfd_wait_ns {
+            let ticks = (u128::from(rem_ns) * timer::frequency() as u128).div_ceil(1_000_000_000);
+            let tfd_wake = (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize;
+            wake_at = Some(wake_at.map_or(tfd_wake, |cur| cur.min(tfd_wake)));
+        }
         park_file_waiter(generation, wake_at);
     }
 }
@@ -307,8 +317,12 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                 crate::task::disk_suite::usage::publish_proc_stats(files);
             }
             let result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
-            let lease_deadline = if result.is_none() && matches!(id, 45 | 56) {
-                files.next_lease_deadline_ns()
+            let wait_rem_ns = if result.is_none() && matches!(id, 45 | 56) {
+                files
+                    .next_lease_deadline_ns()
+                    .map(|deadline_ns| deadline_ns.saturating_sub(timer::realtime_ns()))
+            } else if result.is_none() && matches!(id, 63 | 65) {
+                files.timerfd_wait_ns(args[0])
             } else {
                 None
             };
@@ -317,7 +331,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                 before,
                 files.pipe_generation(),
                 files.take_file_truncation(),
-                lease_deadline,
+                wait_rem_ns,
             ))
         })?;
         if let Some((file, first)) = truncation {
@@ -341,9 +355,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
             // according to the action of the signal actually delivered.
             return Err(signals::ERESTARTSYS);
         }
-        let wake_at = lease_deadline.map(|deadline_ns| {
-            let now_ns = timer::realtime_ns();
-            let rem_ns = deadline_ns.saturating_sub(now_ns);
+        let wake_at = lease_deadline.map(|rem_ns| {
             let ticks = (u128::from(rem_ns) * timer::frequency() as u128).div_ceil(1_000_000_000);
             (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize
         });

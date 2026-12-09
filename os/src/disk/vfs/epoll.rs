@@ -160,6 +160,7 @@ impl FileState {
                 | Object::Fifo(_)
                 | Object::UnixStream(_)
                 | Object::EventFd(_)
+                | Object::TimerFd(_)
                 | Object::Epoll(_)
         ) && !Self::is_epollable_socket(target_file.object)
         {
