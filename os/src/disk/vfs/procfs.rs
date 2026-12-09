@@ -987,6 +987,9 @@ impl FileState {
                 open.offset, flags, ino
             )
             .unwrap();
+            if let Object::EventFd(index) = open.object {
+                writeln!(out, "eventfd-count:\t{:x}", self.eventfds.counter(index)).unwrap();
+            }
             let len = out.len;
             let data = &text[..len];
             let rest = data.get(offset as usize..).unwrap_or_default();
@@ -1120,6 +1123,7 @@ impl FileState {
                     copy_target(&text[..len], output)
                 }
             }
+            Object::EventFd(_) => copy_target(b"anon_inode:[eventfd]", output),
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             Object::Socket(_) => {
                 let mut text = [0u8; 32];

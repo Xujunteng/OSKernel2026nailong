@@ -3950,3 +3950,59 @@ fn open_sync_creat_dir_and_readlinkat_empty_path_match_linux() {
     assert_eq!(call(78, [sym_fd, 96, 128, 0, 0, 0]), -22);
     assert_eq!(call(78, [sym_fd, 96, 128, (-1isize) as usize, 0, 0]), -22);
 }
+
+#[test]
+fn eventfd2_counter_semaphore_nonblock_poll_and_procfs_views() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(7).unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    // Unknown flags -> EINVAL (-22).
+    assert_eq!(call(19, [0, 0x100, 0, 0, 0, 0]), -22);
+
+    // Nonblocking normal eventfd with initval = 3.
+    let efd = call(19, [3, 0o4000 | 0o2000000, 0, 0, 0, 0]) as usize;
+    // Short read/write (< 8 bytes) -> EINVAL; write u64::MAX -> EINVAL.
+    assert_eq!(call(63, [efd, 0, 4, 0, 0, 0]), -22);
+    assert_eq!(call(64, [efd, 0, 4, 0, 0, 0]), -22);
+    HostUser::store(0, &u64::MAX.to_le_bytes()).unwrap();
+    assert_eq!(call(64, [efd, 0, 8, 0, 0, 0]), -22);
+
+    // Add 5 -> counter becomes 8, read drains all 8, second read -> EAGAIN (-11).
+    HostUser::store(0, &5u64.to_le_bytes()).unwrap();
+    assert_eq!(call(64, [efd, 0, 8, 0, 0, 0]), 8);
+    assert_eq!(call(63, [efd, 16, 8, 0, 0, 0]), 8);
+    USER.with_borrow(|u| assert_eq!(u64::from_le_bytes(u[16..24].try_into().unwrap()), 8));
+    assert_eq!(call(63, [efd, 16, 8, 0, 0, 0]), -11);
+
+    // Overflow write returns EAGAIN (-11) in nonblock mode.
+    HostUser::store(0, &(u64::MAX - 2).to_le_bytes()).unwrap();
+    assert_eq!(call(64, [efd, 0, 8, 0, 0, 0]), 8);
+    HostUser::store(0, &2u64.to_le_bytes()).unwrap();
+    assert_eq!(call(64, [efd, 0, 8, 0, 0, 0]), -11);
+
+    // EFD_SEMAPHORE decrements by 1 per read and shows eventfd-count in procfs fdinfo.
+    let sem = call(19, [2, 1 | 0o4000, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(63, [sem, 16, 8, 0, 0, 0]), 8);
+    USER.with_borrow(|u| assert_eq!(u64::from_le_bytes(u[16..24].try_into().unwrap()), 1));
+    let link_path = format!("/proc/self/fd/{sem}\0");
+    HostUser::store(64, link_path.as_bytes()).unwrap();
+    let len = call(78, [cwd, 64, 128, 64, 0, 0]) as usize;
+    USER.with_borrow(|u| assert_eq!(&u[128..128 + len], b"anon_inode:[eventfd]"));
+    let info_path = format!("/proc/self/fdinfo/{sem}\0");
+    HostUser::store(64, info_path.as_bytes()).unwrap();
+    let info_fd = call(56, [cwd, 64, 0, 0, 0, 0]) as usize;
+    let n = call(63, [info_fd, 200, 160, 0, 0, 0]) as usize;
+    USER.with_borrow(|u| {
+        let text = core::str::from_utf8(&u[200..200 + n]).unwrap();
+        assert!(
+            text.contains("eventfd-count:\t1\n"),
+            "unexpected fdinfo: {text}"
+        );
+    });
+}

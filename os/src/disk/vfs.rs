@@ -6,6 +6,8 @@ use core::{cell::RefCell, num::NonZeroU16, time::Duration};
 mod coredump;
 #[path = "vfs/dir_index.rs"]
 mod dir_index;
+#[path = "vfs/eventfd.rs"]
+mod eventfd;
 #[path = "vfs/lease.rs"]
 mod lease;
 #[cfg(target_arch = "riscv64")]
@@ -168,6 +170,7 @@ enum Object {
     PipeWrite(usize),
     Fifo(pipe::FifoEnd),
     UnixStream(unix::Stream),
+    EventFd(usize),
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     Socket(rv_socket::SocketFile),
     Node(u32),
@@ -336,6 +339,7 @@ pub(crate) struct FileState {
     mount: RefCell<fat::Mount>,
     tmpfs: alloc::vec::Vec<mount::Tmpfs>,
     pipes: Pipes,
+    eventfds: eventfd::EventFds,
     fifo_opens: alloc::vec::Vec<fifo::PendingOpen>,
     record_locks: record_lock::RecordLocks,
     leases: lease::Leases,
@@ -361,6 +365,7 @@ impl FileState {
             mount: RefCell::new(fat::Mount::EMPTY),
             tmpfs: alloc::vec::Vec::new(),
             pipes: Pipes::new(),
+            eventfds: eventfd::EventFds::new(),
             fifo_opens: alloc::vec::Vec::new(),
             record_locks: record_lock::RecordLocks::new(),
             leases: lease::Leases::new(),
@@ -386,7 +391,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < PIPE_FIRST_INODE
+        fs.inode_limit() < eventfd::FIRST_INODE
     }
 
     /// Give RV Linux programs the POSIX shared-memory directory expected by
@@ -543,6 +548,7 @@ impl FileState {
         self.workspace = workspace;
         self.mount.get_mut().clear();
         self.tmpfs.clear();
+        self.eventfds.reset();
         self.fifo_opens.clear();
         self.record_locks = record_lock::RecordLocks::new();
         self.leases.reset();
@@ -699,6 +705,7 @@ impl FileState {
         matches!(
             id,
             5..=17
+                | 19
                 | 23..=25
                 | 29
                 | 32..=40
@@ -739,7 +746,7 @@ impl FileState {
     pub(crate) fn needs_proc_snapshot(&self, syscall: usize, fd: usize) -> bool {
         match syscall {
             // Descriptor management and readiness do not inspect procfs.
-            23..=25 | 32 | 57 | 59 | 73 | 199 => false,
+            19 | 23..=25 | 32 | 57 | 59 | 73 | 199 => false,
             // Only regular and special nodes can route through procfs.
             61 | 63..=70 | 80 | 286 | 287 => self.open_file(fd).is_ok_and(
                 |(_, file)| matches!(file.object, Object::Node(inode) if procfs::is_proc(inode)),
@@ -847,6 +854,7 @@ impl FileState {
         match id {
             5..=16 => self.xattr_syscall::<U, R>(fs, id, args),
             17 => self.getcwd::<U, R>(fs, a, b),
+            19 => self.eventfd2::<U>(a as u32, b),
             23 => self.dup::<U>(a, None, 0, false),
             24 if c & !O_CLOEXEC == 0 && a != b => self.dup::<U>(a, Some(b), 0, c != 0),
             24 => Err(EINVAL),
@@ -1150,6 +1158,7 @@ impl FileState {
                 Object::UnixStream(stream) => {
                     stream.close(&mut self.ram.borrow_mut(), &mut self.pipes)
                 }
+                Object::EventFd(index) => self.eventfds.close(index),
                 Object::Stdin | Object::Console => {}
             }
         }
@@ -1312,6 +1321,7 @@ impl FileState {
             Object::PipeWrite(index) => self.pipes.events(index, false),
             Object::Fifo(end) => self.pipes.fifo_events(end),
             Object::UnixStream(stream) => stream.events(&self.pipes),
+            Object::EventFd(index) => self.eventfds.events(index),
             Object::Node(_) if file.device == Some(rtc::RTC0) => (0, 0),
             // Regular files, console output and suite stdin (EOF) never block.
             Object::Node(_) | Object::Stdin | Object::Console => {
@@ -2218,7 +2228,7 @@ impl FileState {
                         Object::Stdin
                     }
                 }
-                Object::UnixStream(_) => return Err(ENXIO.into()),
+                Object::UnixStream(_) | Object::EventFd(_) => return Err(ENXIO.into()),
                 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
                 Object::Socket(_) => return Err(ENXIO.into()),
                 Object::Node(_) | Object::Fifo(_) => unreachable!(),
@@ -2581,6 +2591,10 @@ impl FileState {
                 len
             }
             Object::Stdin | Object::Console => return Err(ESPIPE.into()),
+            Object::EventFd(index) if offset.is_none() => {
+                return self.eventfd_io::<U>(index, ptr, len, write, nonblock);
+            }
+            Object::EventFd(_) => return Err(ESPIPE.into()),
             Object::PipeRead(index) if offset.is_none() => {
                 let target = len.min(MAX_RW_COUNT);
                 if target == 0 {
@@ -3143,7 +3157,8 @@ impl FileState {
             Object::PipeRead(_)
             | Object::PipeWrite(_)
             | Object::Fifo(_)
-            | Object::UnixStream(_) => {
+            | Object::UnixStream(_)
+            | Object::EventFd(_) => {
                 return Err(ESPIPE);
             }
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -3243,6 +3258,7 @@ impl FileState {
             Object::Node(inode) => self.metadata(fs, inode),
             Object::Fifo(end) => self.metadata(fs, end.inode),
             Object::UnixStream(_) => Ok(unix::metadata(slot)),
+            Object::EventFd(index) => Ok(eventfd::EventFds::metadata(index)),
             Object::PipeRead(index) | Object::PipeWrite(index) => Ok(Metadata {
                 inode: PIPE_FIRST_INODE + index as u32,
                 mode: 0o010600,

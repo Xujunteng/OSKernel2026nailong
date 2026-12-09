@@ -227,3 +227,32 @@
 
 ### 4. 下一阶段计划
 - **阶段十**：实现 `eventfd2`（系统调用 19），提供 64 位事件计数器、`EFD_SEMAPHORE`/`EFD_NONBLOCK`/`EFD_CLOEXEC`、`read`/`write` 阻塞与非阻塞、`poll`/`pselect6` 就绪通知、`fstat` 及 `/proc/self/fd` 与 `fdinfo` 视图，定向验证 `eventfd01`–`06` 与 `eventfd2_01`–`03`。
+
+---
+
+## 阶段十：实现 `eventfd2` 计数器描述符及 `poll`/`procfs` 集成
+
+### 1. 本阶段实现的新功能
+- **新增 `os/src/disk/vfs/eventfd.rs`**：
+  - 实现 `EventFds` 管理器（128 个事件描述符槽位，独立伪 inode 区间 `eventfd::FIRST_INODE = PIPE_FIRST_INODE - 128`），支持创建、引用计数、关闭释放、`read`/`write` 8 字节计数器、溢出检查（`u64::MAX` 拒写返回 `EINVAL`，累加越界返回 `EAGAIN`/阻塞）以及 `EFD_SEMAPHORE`（每次读减 1 并返回 1）、`EFD_NONBLOCK`、`EFD_CLOEXEC` 语义。
+  - 实现 `events()` 供 `poll`/`pselect6` 判断 `POLLIN`（`count > 0`）与 `POLLOUT`（`count < u64::MAX - 1`）。
+- **`os/src/disk/vfs.rs` 与 `os/src/disk/vfs/procfs.rs`**：
+  - 接入 `Object::EventFd(usize)` 与系统调用 `19`（`eventfd2`）；在读写变更计数时递增 `pipes.generation` 与 `pipes.poll_generation` 以驱动 RV/LA 唤醒等待中的读写或 `poll`/`pselect6` 任务。
+  - 对 `pread`/`pwrite` 与 `fadvise64` 返回 `ESPIPE`，对通过 `/proc/self/fd/<n>` 重开返回 `ENXIO`，`fstat` 提供合法元数据。
+  - 在 `/proc/<pid>/fd/<n>` 返回 `anon_inode:[eventfd]`，在 `/proc/<pid>/fdinfo/<n>` 追加 `eventfd-count:\t{:x}\n` 行。
+
+### 2. 新覆盖的官方测试用例
+- **`eventfd2_01`**：四列（RV/LA × musl/glibc）全部 `rc=0`（`2 TPASS / 0 TFAIL`）。
+- **`eventfd2_02`**：四列全部 `rc=0`（`2 TPASS / 0 TFAIL`）。
+- **`eventfd2_03`**：四列全部 `rc=0`（`2 TPASS / 0 TFAIL`）。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **76/76 通过**（新增 `eventfd2_counter_semaphore_nonblock_poll_and_procfs_views`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题（均属外部依赖/非 `eventfd2` 缺口）：
+  - `eventfd01`–`05` 在 LTP 初始化阶段报 `tst_kconfig.c:207: TBROK: Cannot parse kernel .config`（需要内核配置 kconfig 支持）；
+  - `eventfd06` 报 `TCONF: libaio is not available`（测试镜像未提供 `libaio`）。
+- 注：以上均为 C 本地定向验证证据，不代表团队集成验收或正式比赛成绩。
+
+### 4. 下一阶段计划
+- **阶段十一**：实现 `memfd_create`（系统调用 279）与文件封条 `fcntl(F_ADD_SEALS / F_GET_SEALS)`，支持匿名内存文件、`MFD_CLOEXEC`/`MFD_ALLOW_SEALING`/`MFD_NOEXEC_SEAL`/`MFD_EXEC`、`F_SEAL_SEAL`/`SHRINK`/`GROW`/`WRITE`/`FUTURE_WRITE` 约束及可写共享映射冲突检查，定向验证 `memfd_create01`–`04`。
