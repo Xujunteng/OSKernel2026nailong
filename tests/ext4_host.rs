@@ -3548,3 +3548,45 @@ fn procfs_fd_fdinfo_cwd_and_root_expose_live_descriptors_and_magic_links() {
         -2
     );
 }
+
+#[test]
+fn fchdir_validates_descriptors_and_supports_opath_directories() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    HostUser::store(0, b"/tmp/fchdir_target\0").unwrap();
+    assert_eq!(call(34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    HostUser::store(32, b"/tmp/fchdir_file\0").unwrap();
+    let file_fd = call(56, [cwd, 32, 0o102, 0o644, 0, 0]) as usize;
+    let dir_fd = call(56, [cwd, 0, 0o200000, 0, 0, 0]) as usize;
+    let opath_fd = call(56, [cwd, 0, 0o10200000, 0, 0, 0]) as usize;
+    assert_eq!(call(59, [64, 0, 0, 0, 0, 0]), 0);
+    let pipe_fd = USER.with_borrow(|u| i32::from_le_bytes(u[64..68].try_into().unwrap()) as usize);
+
+    // Invalid / non-directory fds return EBADF / ENOTDIR.
+    assert_eq!(call(50, [usize::MAX, 0, 0, 0, 0, 0]), -9);
+    assert_eq!(call(50, [99, 0, 0, 0, 0, 0]), -9);
+    assert_eq!(call(50, [file_fd, 0, 0, 0, 0, 0]), -20);
+    assert_eq!(call(50, [pipe_fd, 0, 0, 0, 0, 0]), -20);
+
+    // Normal directory fd succeeds and updates getcwd.
+    assert_eq!(call(50, [dir_fd, 0, 0, 0, 0, 0]), 0);
+    let len = call(17, [128, 128, 0, 0, 0, 0]) as usize;
+    USER.with_borrow(|u| assert_eq!(&u[128..128 + len - 1], b"/tmp/fchdir_target"));
+
+    // Return to root, then verify O_PATH directory fd also works.
+    HostUser::store(96, b"/\0").unwrap();
+    assert_eq!(call(49, [96, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(50, [opath_fd, 0, 0, 0, 0, 0]), 0);
+    let len = call(17, [128, 128, 0, 0, 0, 0]) as usize;
+    USER.with_borrow(|u| assert_eq!(&u[128..128 + len - 1], b"/tmp/fchdir_target"));
+
+    // Closing dir_fd then calling fchdir returns EBADF.
+    assert_eq!(call(57, [dir_fd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(50, [dir_fd, 0, 0, 0, 0, 0]), -9);
+}

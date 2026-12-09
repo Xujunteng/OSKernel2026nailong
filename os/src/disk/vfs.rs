@@ -693,7 +693,7 @@ impl FileState {
             17 | 23..=25
                 | 29
                 | 32..=40
-                | 43..=49
+                | 43..=50
                 | 52..=57
                 | 59
                 | 61..=71
@@ -866,6 +866,7 @@ impl FileState {
                 if id == 48 { 0 } else { d as u32 as usize },
             ),
             49 => self.chdir::<U, R>(fs, a),
+            50 => self.fchdir(fs, a),
             52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
             57 => self.close(a).map(|()| 0),
             59 => self.pipe::<U>(a, b),
@@ -2212,6 +2213,21 @@ impl FileState {
         }
         let old = self.processes[self.active].cwd;
         self.processes[self.active].cwd = meta.inode;
+        self.collect(old);
+        Ok(0)
+    }
+
+    fn fchdir<R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<usize> {
+        let (_, file) = self.open_file(fd)?;
+        let Object::Node(inode) = file.object else {
+            return Err(ENOTDIR);
+        };
+        let meta = self.metadata(fs, inode)?;
+        if !meta.is_directory() {
+            return Err(ENOTDIR);
+        }
+        let old = self.processes[self.active].cwd;
+        self.processes[self.active].cwd = inode;
         self.collect(old);
         Ok(0)
     }

@@ -30,3 +30,27 @@
 
 ### 4. 下一阶段计划
 - **阶段二**：实现 `fchdir`（系统调用 50），补齐目录 fd 校验（含 `O_PATH` 目录 fd、`EBADF`、`ENOTDIR`），定向验证 `fchdir01`、`fchdir02`、`fchdir03`。
+
+---
+
+## 阶段二：实现 `fchdir`
+
+### 1. 本阶段实现的新功能
+- **`os/src/disk/vfs.rs`**：
+  - 在 `FileState::handles` 与 `ready_syscall` 接入系统调用 `50`（`fchdir`）。
+  - 实现 `FileState::fchdir`：校验描述符有效性（无效或已关闭返回 `EBADF`）、允许 `O_PATH` 目录描述符、对非节点对象（管道/套接字/控制台）或非目录文件返回 `ENOTDIR`，更新当前进程 `cwd` 并回收旧目录引用。
+
+### 2. 新覆盖的官方测试用例
+- **`fchdir01`**：由 `ENOSYS (38)` 转为四列（RV/LA × musl/glibc）全部 `rc=0`（`1 TPASS / 0 TFAIL / 0 TBROK`）。
+- **`fchdir02`**：由 `ENOSYS (38)` 转为四列全部 `rc=0`（`1 TPASS / 0 TFAIL / 0 TBROK`）。
+- 关联守卫回归：`chdir04` 四列全部 `rc=0`（`3 TPASS`）。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **68/68 通过**（新增 `fchdir_validates_descriptors_and_supports_opath_directories`，覆盖无效/已关闭 fd `EBADF`、常规文件与管道 `ENOTDIR`、普通目录与 `O_PATH` 目录切换及 `getcwd` 核对）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：
+  - `fchdir03` 在四列止于 B 外部依赖 `getpwnam(nobody) failed: ENOENT (2)`（待 B 提供真实凭据与 `nobody` 账号来源后联测）；
+  - `chdir01` 在四列止于 A 外部依赖 `tst_device.c:354: Failed to acquire device`（待可写辅助块设备接口就绪后联测）。
+
+### 4. 下一阶段计划
+- **阶段三**：实现 `xattr` 基础功能（系统调用 5–16：`setxattr`/`lsetxattr`/`fsetxattr`、`getxattr`/`lgetxattr`/`fgetxattr`、`listxattr`/`llistxattr`/`flistxattr`、`removexattr`/`lremovexattr`/`fremovexattr`），为 RAM/tmpfs inode 提供扩展属性存储与基础 CRUD，并补齐 `fchmod`/`fchown` 的 `O_PATH` 描述符 `EBADF` 校验。
