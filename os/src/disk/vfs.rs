@@ -99,15 +99,19 @@ const ENOSYS: isize = -38;
 const AT_FDCWD: isize = -100;
 const O_CREAT: usize = 0o100;
 const O_EXCL: usize = 0o200;
+const O_NOCTTY: usize = 0o400;
 const O_TRUNC: usize = 0o1000;
 const O_APPEND: usize = 0o2000;
 const O_NONBLOCK: usize = 0o4000;
+const O_DSYNC: usize = 0o10000;
 const O_ASYNC: usize = 0o20000;
 const O_DIRECT: usize = 0o40000;
+const O_LARGEFILE: usize = 0o100000;
 const O_DIRECTORY: usize = 0o200000;
 const O_NOFOLLOW: usize = 0o400000;
+const O_NOATIME: usize = 0o1000000;
 const O_CLOEXEC: usize = 0o2000000;
-const O_LARGEFILE: usize = 0o100000;
+const O_SYNC: usize = 0o4010000;
 const O_PATH: usize = 0o10000000;
 const O_TMPFILE_BIT: usize = 0o20000000;
 const O_TMPFILE: usize = O_TMPFILE_BIT | O_DIRECTORY;
@@ -2082,15 +2086,19 @@ impl FileState {
         let known = 3
             | O_CREAT
             | O_EXCL
+            | O_NOCTTY
             | O_TRUNC
             | O_APPEND
             | O_NONBLOCK
+            | O_DSYNC
             | O_ASYNC
             | O_DIRECT
             | O_DIRECTORY
             | O_NOFOLLOW
+            | O_NOATIME
             | O_CLOEXEC
             | O_LARGEFILE
+            | O_SYNC
             | O_PATH
             | O_TMPFILE_BIT;
         if flags & !known != 0
@@ -2239,7 +2247,7 @@ impl FileState {
         if flags & O_DIRECTORY != 0 && !file.is_directory() {
             return Err(ENOTDIR.into());
         }
-        if file.is_directory() && flags & (3 | O_TRUNC) != 0 {
+        if file.is_directory() && flags & (3 | O_TRUNC | O_CREAT) != 0 {
             return Err(EISDIR.into());
         }
         let status = flags & !(O_CREAT | O_EXCL | O_TRUNC);
@@ -3363,13 +3371,24 @@ impl FileState {
         output: usize,
         capacity: usize,
     ) -> Result<usize> {
-        if capacity == 0 {
+        if capacity as isize <= 0 {
             return Err(EINVAL);
         }
         let mut buffer = [0; MAX_PATH];
         let path = U::path(path, &mut buffer)?;
-        let base = self.base(fs, fd, path)?;
-        let meta = self.resolve(fs, base, path, false)?;
+        let meta = if path.is_empty() {
+            if fd as isize == AT_FDCWD {
+                return Err(ENOENT);
+            }
+            let (_, file) = self.open_file(fd as u32 as usize)?;
+            let Object::Node(inode) = file.object else {
+                return Err(EINVAL);
+            };
+            self.metadata(fs, inode)?
+        } else {
+            let base = self.base(fs, fd, path)?;
+            self.resolve(fs, base, path, false)?
+        };
         let count = self.link_target(fs, meta, &mut buffer)?.min(capacity);
         U::store(output, &buffer[..count])?;
         Ok(count)

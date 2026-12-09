@@ -3920,3 +3920,33 @@ fn fadvise64_and_sync_file_range_validate_descriptors_flags_and_ranges() {
     assert_eq!(call(84, [reg, i64::MAX as usize, 1, 0, 0, 0]), -22);
     assert_eq!(call(84, [reg, 0, 4096, 8, 0, 0]), -22);
 }
+
+#[test]
+fn open_sync_creat_dir_and_readlinkat_empty_path_match_linux() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    // O_SYNC / O_NOATIME accepted on regular files; O_RDONLY | O_CREAT on existing dir -> EISDIR.
+    HostUser::store(0, b"/tmp/sync_dir\0").unwrap();
+    assert_eq!(call(34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call(56, [cwd, 0, 0o100, 0o644, 0, 0]), -21);
+    HostUser::store(32, b"/tmp/sync_file\0").unwrap();
+    let fd = call(56, [cwd, 32, 0o102 | 0o4010000 | 0o1000000, 0o644, 0, 0]);
+    assert!(fd >= 0);
+    assert_eq!(call(57, [fd as usize, 0, 0, 0, 0, 0]), 0);
+
+    // readlinkat(fd, "", buf, cap) on an O_PATH | O_NOFOLLOW symlink fd reads its target.
+    HostUser::store(64, b"/tmp/link_empty\0").unwrap();
+    assert_eq!(call(36, [32, cwd, 64, 0, 0, 0]), 0);
+    let sym_fd = call(56, [cwd, 64, 0o10400000, 0, 0, 0]) as usize;
+    HostUser::store(96, b"\0").unwrap();
+    let len = call(78, [sym_fd, 96, 128, 64, 0, 0]) as usize;
+    USER.with_borrow(|u| assert_eq!(&u[128..128 + len], b"/tmp/sync_file"));
+    assert_eq!(call(78, [sym_fd, 96, 128, 0, 0, 0]), -22);
+    assert_eq!(call(78, [sym_fd, 96, 128, (-1isize) as usize, 0, 0]), -22);
+}

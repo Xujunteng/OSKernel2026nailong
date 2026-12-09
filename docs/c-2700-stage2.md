@@ -202,3 +202,28 @@
 
 ### 4. 下一阶段计划
 - **阶段九**：完善 `open` 同步/目录标志与 `readlinkat` 边界语义——接入 `O_SYNC`/`O_DSYNC`/`O_NOCTTY`/`O_NOATIME`，修正 `open(dir, O_RDONLY | O_CREAT)` 返回 `EISDIR`，实现 `readlinkat(fd, "", buf, cap)` 空路径读取符号链接描述符目标，定向验证 `open11`、`readlinkat01`、`readlinkat02`、`readlink01`、`readlink03`。
+
+---
+
+## 阶段九：完善 `open` 同步/目录标志与 `readlinkat` 空路径语义
+
+### 1. 本阶段实现的新功能
+- **`os/src/disk/vfs.rs`**：
+  - 在 `open` 接收 `O_NOCTTY`（`0o400`）、`O_DSYNC`（`0o10000`）、`O_NOATIME`（`0o1000000`）与 `O_SYNC`（`0o4010000`）。
+  - 修正对已存在目录（含指向目录的符号链接）以 `O_RDONLY | O_CREAT` 打开的语义，按 Linux 规范返回 `EISDIR`。
+  - 在 `read_link`（`readlinkat`，78）支持空路径 `""` 直接读取 `dirfd` 指向的符号链接目标（`O_PATH | O_NOFOLLOW` 场景），并对负值/零值 `bufsiz` 返回 `EINVAL`。
+
+### 2. 新覆盖的官方测试用例
+- **`open11`**：由 `1:25/3/0/0` 转为四列（RV/LA × musl/glibc）全部 `rc=0`（`28 TPASS / 0 TFAIL`）。
+- **`readlinkat01`**：由 `1:10/2/0/0` 转为四列全部 `rc=0`（`12 TPASS / 0 TFAIL`）。
+- 关联守卫回归：`open01`、`open03`、`open04`、`open06`、`open07`、`open09` 四列全部 `rc=0`，`readlinkat02` 双架构 glibc `rc=0`（`6 TPASS`）。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **75/75 通过**（新增 `open_sync_creat_dir_and_readlinkat_empty_path_match_linux`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：
+  - `readlinkat02` 在 musl 列 `readlinkat(..., NULL, 0)` 因 musl libc 封装内部将 `bufsiz=0` 替换为 1 字节栈缓冲再调用内核，属于 musl libc 固有行为（glibc 两列全通过）；
+  - `readlink01`、`readlink03`、`open02` 止于 B 依赖 `getpwnam(nobody)`；`open08` 触发 `SIGSEGV`（`tst_get_bad_addr` / 进程信号侧问题）。
+
+### 4. 下一阶段计划
+- **阶段十**：实现 `eventfd2`（系统调用 19），提供 64 位事件计数器、`EFD_SEMAPHORE`/`EFD_NONBLOCK`/`EFD_CLOEXEC`、`read`/`write` 阻塞与非阻塞、`poll`/`pselect6` 就绪通知、`fstat` 及 `/proc/self/fd` 与 `fdinfo` 视图，定向验证 `eventfd01`–`06` 与 `eventfd2_01`–`03`。
