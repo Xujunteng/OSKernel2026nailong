@@ -33,6 +33,15 @@ impl FileState {
         if source.inode < FIRST_INODE {
             return Err(EROFS);
         }
+        {
+            let ram = self.ram.borrow();
+            if ram.is_immutable(source.inode)
+                || ram.is_append(source.inode)
+                || (old_parent >= FIRST_INODE && ram.is_append(old_parent))
+            {
+                return Err(-1); // EPERM
+            }
+        }
         let source_entry = self.ram_entry(old_parent, old_name)?;
         let path = U::path(new_ptr, &mut buffer)?;
         let (parent, name) = self.parent_and_name(fs, new_fd, path, true, false)?;
@@ -52,6 +61,15 @@ impl FileState {
             self.check_unmounted(target.inode)?;
             if target.inode < FIRST_INODE {
                 return Err(EROFS);
+            }
+            {
+                let ram = self.ram.borrow();
+                if ram.is_immutable(target.inode)
+                    || ram.is_append(target.inode)
+                    || (parent >= FIRST_INODE && ram.is_append(parent))
+                {
+                    return Err(-1); // EPERM
+                }
             }
             if directory {
                 self.ram
@@ -84,6 +102,15 @@ impl FileState {
             self.check_unmounted(target.inode)?;
             if target.inode < FIRST_INODE {
                 return Err(EROFS);
+            }
+            {
+                let ram = self.ram.borrow();
+                if ram.is_immutable(target.inode)
+                    || ram.is_append(target.inode)
+                    || (parent >= FIRST_INODE && ram.is_append(parent))
+                {
+                    return Err(-1); // EPERM
+                }
             }
             if directory && self.ram.borrow().children(target.inode, 0).next().is_some() {
                 return Err(ENOTEMPTY);

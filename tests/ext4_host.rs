@@ -4170,3 +4170,74 @@ fn openat2_validates_open_how_and_resolve_constraints() {
     write_how(64, 0, 0, 0x02);
     assert_eq!(call(437, [cwd, 0, 64, 24, 0, 0]), -40);
 }
+
+#[test]
+fn fs_ioc_flags_enforce_immutable_append_and_sync_statx() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    const FS_IOC_GETFLAGS: usize = 0x8008_6601;
+    const FS_IOC_SETFLAGS: usize = 0x4008_6602;
+    const FS_IMMUTABLE_FL: u32 = 0x10;
+    const FS_APPEND_FL: u32 = 0x20;
+    const FS_NODUMP_FL: u32 = 0x40;
+
+    HostUser::store(0, b"/tmp/flag_file\0").unwrap();
+    let fd = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+
+    // Initial flags are 0; set IMMUTABLE | NODUMP.
+    assert_eq!(call(29, [fd, FS_IOC_GETFLAGS, 64, 0, 0, 0]), 0);
+    USER.with_borrow(|u| assert_eq!(u32::from_le_bytes(u[64..68].try_into().unwrap()), 0));
+    HostUser::store(64, &(FS_IMMUTABLE_FL | FS_NODUMP_FL).to_le_bytes()).unwrap();
+    assert_eq!(call(29, [fd, FS_IOC_SETFLAGS, 64, 0, 0, 0]), 0);
+    assert_eq!(call(29, [fd, FS_IOC_GETFLAGS, 68, 0, 0, 0]), 0);
+    USER.with_borrow(|u| {
+        assert_eq!(
+            u32::from_le_bytes(u[68..72].try_into().unwrap()),
+            FS_IMMUTABLE_FL | FS_NODUMP_FL
+        );
+    });
+
+    // statx reports stx_attributes and stx_attributes_mask.
+    assert_eq!(call(291, [cwd, 0, 0, 0x07ff, 128, 0]), 0);
+    USER.with_borrow(|u| {
+        let attrs = u64::from_le_bytes(u[128 + 8..128 + 16].try_into().unwrap());
+        let mask = u64::from_le_bytes(u[128 + 56..128 + 64].try_into().unwrap());
+        assert_eq!(attrs, u64::from(FS_IMMUTABLE_FL | FS_NODUMP_FL));
+        assert_eq!(
+            mask & u64::from(FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL),
+            u64::from(FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL)
+        );
+    });
+
+    // Immutable blocks write, open(O_RDWR), setxattr, truncate, chmod, unlink.
+    HostUser::store(32, b"user.a\0").unwrap();
+    HostUser::store(48, b"val").unwrap();
+    assert_eq!(call(5, [0, 32, 48, 3, 0, 0]), -1); // setxattr EPERM
+    assert_eq!(call(56, [cwd, 0, 2, 0, 0, 0]), -1); // open O_RDWR EPERM
+    assert_eq!(call(46, [fd, 4, 0, 0, 0, 0]), -1); // ftruncate EPERM
+    assert_eq!(call(52, [fd, 0o600, 0, 0, 0, 0]), -1); // fchmod EPERM
+    assert_eq!(call(35, [cwd, 0, 0, 0, 0, 0]), -1); // unlink EPERM
+
+    // Switch to APPEND-only: O_WRONLY without O_APPEND fails, O_WRONLY|O_APPEND succeeds, setxattr/unlink fail.
+    HostUser::store(64, &FS_APPEND_FL.to_le_bytes()).unwrap();
+    assert_eq!(call(29, [fd, FS_IOC_SETFLAGS, 64, 0, 0, 0]), 0);
+    assert_eq!(call(56, [cwd, 0, 1, 0, 0, 0]), -1); // O_WRONLY without O_APPEND -> EPERM
+    let ap = call(56, [cwd, 0, 1 | 0o2000, 0, 0, 0]);
+    assert!(ap >= 0);
+    assert_eq!(call(64, [ap as usize, 48, 3, 0, 0, 0]), 3);
+    assert_eq!(call(25, [ap as usize, 4, 0, 0, 0, 0]), -1); // F_SETFL clearing O_APPEND -> EPERM
+    assert_eq!(call(5, [0, 32, 48, 3, 0, 0]), -1); // setxattr on append-only -> EPERM
+    assert_eq!(call(35, [cwd, 0, 0, 0, 0, 0]), -1); // unlink on append-only -> EPERM
+    assert_eq!(call(57, [ap as usize, 0, 0, 0, 0, 0]), 0);
+
+    // Clear flags -> setxattr and unlink succeed again.
+    HostUser::store(64, &0u32.to_le_bytes()).unwrap();
+    assert_eq!(call(29, [fd, FS_IOC_SETFLAGS, 64, 0, 0, 0]), 0);
+    assert_eq!(call(5, [0, 32, 48, 3, 0, 0]), 0);
+    assert_eq!(call(35, [cwd, 0, 0, 0, 0, 0]), 0);
+}

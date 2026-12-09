@@ -892,7 +892,7 @@ impl FileState {
             24 if c & !O_CLOEXEC == 0 && a != b => self.dup::<U>(a, Some(b), 0, c != 0),
             24 => Err(EINVAL),
             25 => self.fcntl::<U, R>(fs, a, b, c),
-            29 => self.ioctl::<U>(a, b, c),
+            29 => self.ioctl::<U, R>(fs, a, b, c),
             33 => self.mknod::<U, R>(fs, a, b, c as u16, d as u32),
             34 => self.mkdir::<U, R>(fs, a, b, c as u16),
             35 => self.unlink::<U, R>(fs, a, b, c),
@@ -958,9 +958,10 @@ impl FileState {
             223 => self.fadvise64(fs, a, b as i64, c as i64, d as u32),
             279 => self.memfd_create::<U>(a, b as u32),
             285 => self.copy_file_range::<U, R>(fs, args),
-            291 if d & 0x8000_0000 == 0 => self
-                .metadata_at::<U, R>(fs, a, b, c)
-                .and_then(|meta| write_statx::<U>(e, meta, self.stat_device(meta.inode))),
+            291 if d & 0x8000_0000 == 0 => self.metadata_at::<U, R>(fs, a, b, c).and_then(|meta| {
+                let (attrs, mask) = self.statx_attributes(meta.inode);
+                write_statx::<U>(e, meta, self.stat_device(meta.inode), attrs, mask)
+            }),
             291 => Err(EINVAL),
             _ => Err(ENOSYS),
         }
@@ -1401,6 +1402,13 @@ impl FileState {
                     return Err(EBADF);
                 }
                 let mask = O_APPEND | O_NONBLOCK | O_ASYNC | O_DIRECT;
+                if let Object::Node(inode) = object
+                    && inode >= FIRST_INODE
+                    && self.ram.borrow().is_append(inode)
+                    && arg & O_APPEND == 0
+                {
+                    return Err(-1); // EPERM
+                }
                 match object {
                     Object::PipeRead(index) | Object::PipeWrite(index) => {
                         self.pipes.set_packet_mode(index, arg & O_DIRECT != 0)?;
@@ -2021,7 +2029,20 @@ impl FileState {
         if procfs::is_proc(inode) || inode == rtc::DEV || (!allow_fat && fat::contains(inode)) {
             return Err(EROFS);
         }
-        self.check_tmpfs_writable(inode)
+        self.check_tmpfs_writable(inode)?;
+        if inode >= FIRST_INODE && self.ram.borrow().is_immutable(inode) {
+            return Err(-1); // EPERM
+        }
+        Ok(())
+    }
+
+    fn statx_attributes(&self, inode: u32) -> (u64, u64) {
+        if inode >= FIRST_INODE {
+            let flags = self.ram.borrow().fs_flags(inode).unwrap_or(0) as u64;
+            (flags & ram::STATX_ATTR_SUPPORTED, ram::STATX_ATTR_SUPPORTED)
+        } else {
+            (0, 0)
+        }
     }
 
     fn ram_entry(&self, parent: u32, name: &[u8]) -> Result<ram::Entry> {
@@ -2142,6 +2163,15 @@ impl FileState {
         self.check_unmounted(meta.inode)?;
         if meta.inode < FIRST_INODE {
             return Err(EROFS);
+        }
+        {
+            let ram = self.ram.borrow();
+            if ram.is_immutable(meta.inode)
+                || ram.is_append(meta.inode)
+                || (parent >= FIRST_INODE && ram.is_append(parent))
+            {
+                return Err(-1); // EPERM
+            }
         }
         if directory && self.ram.borrow().children(meta.inode, 0).next().is_some() {
             return Err(ENOTEMPTY);
@@ -2647,6 +2677,17 @@ impl FileState {
         }
         if flags & (3 | O_TRUNC) != 0 {
             self.check_tmpfs_writable(file.inode)?;
+            if !created && file.inode >= FIRST_INODE {
+                let fs_flags = self.ram.borrow().fs_flags(file.inode).unwrap_or(0);
+                if fs_flags & ram::FS_IMMUTABLE_FL != 0 {
+                    return Err((-1).into()); // EPERM
+                }
+                if fs_flags & ram::FS_APPEND_FL != 0
+                    && ((flags & 3 != 0 && flags & O_APPEND == 0) || flags & O_TRUNC != 0)
+                {
+                    return Err((-1).into()); // EPERM
+                }
+            }
         }
         let writable_sysctl = procfs::is_writable_sysctl(file.inode);
         if !writable_sysctl && file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
@@ -3926,7 +3967,13 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize>
     Ok(0)
 }
 
-fn write_statx<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize> {
+fn write_statx<U: User>(
+    ptr: usize,
+    meta: Metadata,
+    device: u32,
+    attributes: u64,
+    attributes_mask: u64,
+) -> Result<usize> {
     let mut bytes = [0; 256];
     bytes[140..144].copy_from_slice(&device.to_le_bytes());
     // Linux statx writes the device major and minor as separate u32s.
@@ -3943,11 +3990,13 @@ fn write_statx<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize
     ] {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
+    bytes[8..16].copy_from_slice(&attributes.to_le_bytes());
     bytes[28..30].copy_from_slice(&meta.mode.to_le_bytes());
     for (offset, value) in [
         (32, u64::from(meta.inode)),
         (40, meta.size),
         (48, meta.blocks),
+        (56, attributes_mask),
     ] {
         bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }

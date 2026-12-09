@@ -15,8 +15,25 @@ pub(super) const F_SEAL_FUTURE_WRITE: u32 = 0x0010;
 pub(super) const F_SEAL_EXEC: u32 = 0x0020;
 pub(super) const F_SEAL_ALL: u32 =
     F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_EXEC;
+pub(super) const FS_COMPR_FL: u32 = 0x0000_0004;
+pub(super) const FS_SYNC_FL: u32 = 0x0000_0008;
+pub(super) const FS_IMMUTABLE_FL: u32 = 0x0000_0010;
+pub(super) const FS_APPEND_FL: u32 = 0x0000_0020;
+pub(super) const FS_NODUMP_FL: u32 = 0x0000_0040;
+pub(super) const FS_NOATIME_FL: u32 = 0x0000_0080;
+pub(super) const FS_DIRSYNC_FL: u32 = 0x0001_0000;
+pub(super) const FS_SUPPORTED_FL: u32 = FS_COMPR_FL
+    | FS_SYNC_FL
+    | FS_IMMUTABLE_FL
+    | FS_APPEND_FL
+    | FS_NODUMP_FL
+    | FS_NOATIME_FL
+    | FS_DIRSYNC_FL;
+pub(super) const STATX_ATTR_SUPPORTED: u64 =
+    (FS_COMPR_FL | FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL) as u64;
 const EPERM: isize = -1;
 const EBUSY: isize = -16;
+const EOPNOTSUPP: isize = -95;
 
 #[derive(Clone, Copy)]
 pub(super) enum FallocateMode {
@@ -310,6 +327,7 @@ struct Node {
     linkable: bool,
     is_memfd: bool,
     seals: u32,
+    fs_flags: u32,
     mount: u32,
     location: Dentry,
     mode: u16,
@@ -333,6 +351,7 @@ impl Node {
         linkable: false,
         is_memfd: false,
         seals: 0,
+        fs_flags: 0,
         mount: 0,
         location: Dentry::EMPTY,
         mode: 0,
@@ -703,7 +722,9 @@ impl Ram {
 
     pub(super) fn check_write_seals(&self, inode: u32, offset: u64, len: usize) -> Result<()> {
         let node = self.get(inode)?;
-        if node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+        if node.fs_flags & FS_IMMUTABLE_FL != 0
+            || node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+        {
             return Err(EPERM);
         }
         if len != 0 && node.seals & F_SEAL_GROW != 0 {
@@ -713,6 +734,38 @@ impl Ram {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn fs_flags(&self, inode: u32) -> Result<u32> {
+        Ok(self.get(inode)?.fs_flags)
+    }
+
+    pub(super) fn set_fs_flags(
+        &mut self,
+        inode: u32,
+        flags: u32,
+        now: Option<(i64, u32)>,
+    ) -> Result<()> {
+        if flags & !FS_SUPPORTED_FL != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        self.get(inode)?;
+        let node = &mut self.nodes[Self::index(inode)?];
+        node.fs_flags = flags;
+        if let Some(now) = now {
+            node.times[2] = now;
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_immutable(&self, inode: u32) -> bool {
+        self.get(inode)
+            .is_ok_and(|node| node.fs_flags & FS_IMMUTABLE_FL != 0)
+    }
+
+    pub(super) fn is_append(&self, inode: u32) -> bool {
+        self.get(inode)
+            .is_ok_and(|node| node.fs_flags & FS_APPEND_FL != 0)
     }
 
     pub(super) fn mount_root(&self, inode: u32) -> u32 {
@@ -823,6 +876,9 @@ impl Ram {
         self.check_parent(parent)?;
         let (links, linkable) = {
             let node = self.get(inode)?;
+            if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+                return Err(EPERM);
+            }
             (node.links, node.linkable)
         };
         if links == 0 {
@@ -1037,6 +1093,9 @@ impl Ram {
     pub(super) fn chmod(&mut self, inode: u32, mode: u16, now: Option<(i64, u32)>) -> Result<()> {
         self.get(inode)?;
         let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+            return Err(EPERM);
+        }
         if node.seals & F_SEAL_EXEC != 0 && ((mode ^ node.mode) & 0o111 != 0) {
             return Err(EPERM);
         }
@@ -1056,6 +1115,9 @@ impl Ram {
     ) -> Result<()> {
         self.get(inode)?;
         let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+            return Err(EPERM);
+        }
         if uid != u32::MAX {
             node.uid = uid;
         }
@@ -1081,7 +1143,11 @@ impl Ram {
         changed: (i64, u32),
     ) -> Result<()> {
         self.get(inode)?;
-        let times = &mut self.nodes[Self::index(inode)?].times;
+        let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+            return Err(EPERM);
+        }
+        let times = &mut node.times;
         for (time, update) in times.iter_mut().zip(updates) {
             if let Some(value) = update {
                 *time = value;
@@ -1184,7 +1250,9 @@ impl Ram {
         if !node.live {
             return Err(ENOENT);
         }
-        if node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+        if node.fs_flags & FS_IMMUTABLE_FL != 0
+            || node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+        {
             return Err(EPERM);
         }
         if node.mappings != 0 {
@@ -1266,7 +1334,9 @@ impl Ram {
         if !node.live {
             return Err(ENOENT);
         }
-        if node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+        if node.fs_flags & FS_IMMUTABLE_FL != 0
+            || node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+        {
             return Err(EPERM);
         }
         if input.is_empty() {
@@ -1346,6 +1416,12 @@ impl Ram {
         }
         self.get(inode)?;
         let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & FS_IMMUTABLE_FL != 0
+            || (node.fs_flags & FS_APPEND_FL != 0
+                && !matches!(mode, FallocateMode::Allocate { .. }))
+        {
+            return Err(EPERM);
+        }
         let start = range.start as usize;
         let end = range.end as usize;
         let len = end - start;
@@ -1502,6 +1578,9 @@ impl Ram {
         }
         let size = size as usize;
         let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+            return Err(EPERM);
+        }
         if size < node.size && node.seals & F_SEAL_SHRINK != 0 {
             return Err(EPERM);
         }
@@ -1660,6 +1739,9 @@ impl Ram {
         const ENODATA: isize = -61;
         self.get(inode)?;
         let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+            return Err(EPERM);
+        }
         let existing = node.xattrs.iter().position(|entry| entry.name == name);
         match (existing, create_only, replace_only) {
             (Some(_), true, _) => return Err(EEXIST),
@@ -1735,6 +1817,9 @@ impl Ram {
         const ENODATA: isize = -61;
         self.get(inode)?;
         let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+            return Err(EPERM);
+        }
         let idx = node
             .xattrs
             .iter()

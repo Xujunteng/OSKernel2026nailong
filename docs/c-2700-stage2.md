@@ -309,3 +309,30 @@
 
 ### 4. 下一阶段计划
 - **阶段十三**：实现 `FS_IOC_GETFLAGS` / `FS_IOC_SETFLAGS` 节点不可变/仅追加标志（`FS_IMMUTABLE_FL`、`FS_APPEND_FL`）及 `statx` 对应属性位同步，解除 `setxattr03` 与 `statx04` 等测例对不可变/仅追加文件语义的缺口并定向验证。
+
+---
+
+## 阶段十三：实现 `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` 与不可变/仅追加节点属性及 `statx` 同步
+
+### 1. 本阶段实现的新功能
+- **`os/src/disk/vfs/ram.rs`**：
+  - 在 `ram::Node` 新增 `fs_flags` 字段及 `fs_flags`、`set_fs_flags`、`is_immutable`、`is_append` 接口，支持 `FS_COMPR_FL`/`FS_SYNC_FL`/`FS_IMMUTABLE_FL`/`FS_APPEND_FL`/`FS_NODUMP_FL`/`FS_NOATIME_FL`/`FS_DIRSYNC_FL`。
+  - 在 `write`/`write_user`、`truncate`、`fallocate`、`chmod`、`chown`、`set_times`、`link`、`set_xattr`、`remove_xattr` 强制校验 `FS_IMMUTABLE_FL` 与 `FS_APPEND_FL`（违规返回 `EPERM`）。
+- **`os/src/disk/vfs/rtc.rs`、`os/src/disk/vfs/rename.rs` 与 `os/src/disk/vfs.rs`**：
+  - 在 `ioctl`（系统调用 29）实现 `FS_IOC_GETFLAGS`（`0x8008_6601`）与 `FS_IOC_SETFLAGS`（`0x4008_6602`），按 Linux 约定读写 4 字节 `u32` 标志，校验 `O_PATH`（`EBADF`）、只读挂载（`EROFS`）与非文件/目录对象（`ENOTTY`）。
+  - 在 `open_impl`、`fcntl(F_SETFL)`、`check_writable_parent`、`unlink`、`rename` 强制实施不可变与仅追加语义（如 `FS_APPEND_FL` 要求以 `O_APPEND` 打开写且禁止 `F_SETFL` 清除 `O_APPEND`、禁止 `O_TRUNC`/删除/改名）。
+  - 在 `write_statx` 写入 `stx_attributes`（偏移 8..16）与 `stx_attributes_mask`（偏移 56..64），对外同步 `STATX_ATTR_{COMPRESSED,IMMUTABLE,APPEND,NODUMP}`。
+
+### 2. 新覆盖的官方测试用例
+- **`setxattr03`**：四列（RV/LA × musl/glibc）全部 `rc=0`（`2 TPASS / 0 TFAIL`）。
+- 关联守卫回归：`setxattr02`（`7 TPASS`）、`statx01`（`10 TPASS`）四列全部 `rc=0`。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **79/79 通过**（新增 `fs_ioc_flags_enforce_immutable_append_and_sync_statx`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：
+  - `statx04`、`statx08` 依赖 A 侧可写辅助块设备（`tst_device.c:354: TBROK: Failed to acquire device`），待 A 侧辅助块设备就绪后即可直接复用本阶段 `FS_IOC_*` 与 `statx` 属性位实现。
+- 注：以上均为 C 本地定向验证证据，不代表团队集成验收或正式比赛成绩。
+
+### 4. 下一阶段计划
+- **阶段十四**：实现 `preadv2`/`pwritev2` 的 `RWF_*` 标志语义（`RWF_HIPRI`/`RWF_DSYNC`/`RWF_SYNC`/`RWF_NOWAIT`/`RWF_APPEND`）并排查 `preadv2`/`pwritev2` 与 `preadv`/`pwritev` 边界语义，定向验证 `preadv201`–`203`、`pwritev201`–`202`（含 `_64` 变体）。
