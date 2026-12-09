@@ -108,3 +108,26 @@
 
 ### 4. 下一阶段计划
 - **阶段五**：实现 `O_TMPFILE`（`0o20200000`）与 `linkat` 落盘语义（含 `O_TMPFILE | O_EXCL` 不可链接保护、无写模式/无 `O_DIRECTORY`/`O_CREAT` 组合返回 `EINVAL`、经 `/proc/self/fd/<n>` 与 `AT_EMPTY_PATH` 落盘），定向验证 `open14`、`openat03`。
+
+---
+
+## 阶段五：实现 `O_TMPFILE`
+
+### 1. 本阶段实现的新功能
+- **`os/src/disk/vfs.rs`、`os/src/disk/vfs/ram.rs`**：
+  - 在 `open` 接入 `O_TMPFILE`（`0o20200000 = O_TMPFILE_BIT | O_DIRECTORY`）：校验必须同时包含 `O_DIRECTORY` 且具备写模式（`O_WRONLY`/`O_RDWR`）且不能与 `O_CREAT` 同用，否则返回 `EINVAL`；目标路径必须解析到已存在的可写 RAM/tmpfs 目录，否则按语义返回 `ENOENT`/`ENOTDIR`/`EOPNOTSUPP`/`EROFS`。
+  - 在 `ram::Node` 新增 `linkable` 标志与 `Ram::add_tmpfile`：创建 `links = 0` 的匿名临时常规文件，在最后一份描述符关闭时由既有回收链路自动释放页池和节点槽位。
+  - 扩展 `Ram::link`：未带 `O_EXCL` 创建的 `O_TMPFILE`（`linkable = true`）可通过 `linkat(..., "/proc/self/fd/<n>", ..., AT_SYMLINK_FOLLOW)` 或 `AT_EMPTY_PATH` 首次落盘并清除 `linkable`；带 `O_EXCL` 创建的 `O_TMPFILE`（`linkable = false`）与常规已 unlink 文件一致拒绝落盘（`ENOENT`）。
+
+### 2. 新覆盖的官方测试用例
+- **`open14`**：由 `EINVAL (22)` 转为四列（RV/LA × musl/glibc）全部 `rc=0`（`3 TPASS / 0 TFAIL / 0 TBROK`）。
+- **`openat03`**：由 `EINVAL (22)` 转为四列全部 `rc=0`（`3 TPASS / 0 TFAIL / 0 TBROK`）。
+- 关联守卫回归：`openat01`（`5 TPASS`）、`linkat01`（`22 TPASS`）四列全部 `rc=0`，零回归。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **71/71 通过**（新增 `o_tmpfile_creates_unlinked_files_and_supports_linkat_materialization`，覆盖非法标志组合 `EINVAL`、`st_nlink == 0`、`/proc/self/fd/<n>` + `linkat(AT_SYMLINK_FOLLOW)` 落盘回读及 `O_TMPFILE | O_EXCL` 不可链接 `ENOENT`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：`openat04` 依赖可写辅助块设备（`tst_device.c:354`），待 A 提供块设备接口后联测。
+
+### 4. 下一阶段计划
+- **阶段六**：扩展 `fallocate` 操作模式——在 RAM/tmpfs 上实现 `FALLOC_FL_PUNCH_HOLE`、`FALLOC_FL_ZERO_RANGE`、`FALLOC_FL_COLLAPSE_RANGE`、`FALLOC_FL_INSERT_RANGE`、`FALLOC_FL_UNSHARE_RANGE` 及对应的标志组合、块对齐、EOF 边界与 VM 映射失效校验。

@@ -288,6 +288,7 @@ struct XattrEntry {
 
 struct Node {
     live: bool,
+    linkable: bool,
     mount: u32,
     location: Dentry,
     mode: u16,
@@ -308,6 +309,7 @@ struct Node {
 impl Node {
     const EMPTY: Self = Self {
         live: false,
+        linkable: false,
         mount: 0,
         location: Dentry::EMPTY,
         mode: 0,
@@ -585,6 +587,34 @@ impl Ram {
         Ok(Self::inode(index))
     }
 
+    pub(super) fn add_tmpfile(
+        &mut self,
+        parent: u32,
+        mode: u16,
+        linkable: bool,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        self.check_parent(parent)?;
+        let mut location = Dentry::new(parent, b"#tmpfile")?;
+        location.linked = false;
+        let mount = self.mount_root(parent);
+        let index = self
+            .nodes
+            .iter()
+            .position(|node| !node.live)
+            .ok_or(ENOSPC)?;
+        self.node_end = self.node_end.max(index + 1);
+        let node = &mut self.nodes[index];
+        node.live = true;
+        node.linkable = linkable;
+        node.mount = mount;
+        node.location = location;
+        node.mode = 0o100000 | (mode & 0o7777);
+        node.links = 0;
+        node.times = [now.unwrap_or_default(); 3];
+        Ok(Self::inode(index))
+    }
+
     pub(super) fn mount_root(&self, inode: u32) -> u32 {
         self.get(inode).map_or(0, |node| node.mount)
     }
@@ -691,9 +721,23 @@ impl Ram {
         now: Option<(i64, u32)>,
     ) -> Result<()> {
         self.check_parent(parent)?;
-        let links = self.get(inode)?.links;
+        let (links, linkable) = {
+            let node = self.get(inode)?;
+            (node.links, node.linkable)
+        };
         if links == 0 {
-            return Err(ENOENT);
+            if !linkable {
+                return Err(ENOENT);
+            }
+            let location = Dentry::new(parent, name)?;
+            let node = &mut self.nodes[Self::index(inode)?];
+            node.location = location;
+            node.links = 1;
+            node.linkable = false;
+            if let Some(now) = now {
+                node.times[2] = now;
+            }
+            return Ok(());
         }
         let links = links.checked_add(1).ok_or(-31isize)?; // EMLINK
         let alias = Alias {

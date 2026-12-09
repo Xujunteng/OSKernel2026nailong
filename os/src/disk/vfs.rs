@@ -109,6 +109,8 @@ const O_NOFOLLOW: usize = 0o400000;
 const O_CLOEXEC: usize = 0o2000000;
 const O_LARGEFILE: usize = 0o100000;
 const O_PATH: usize = 0o10000000;
+const O_TMPFILE_BIT: usize = 0o20000000;
+const O_TMPFILE: usize = O_TMPFILE_BIT | O_DIRECTORY;
 const PIPE_FIRST_INODE: u32 = unix::FIRST_INODE - (2 * MAX_OPEN_FILES) as u32;
 // One process can hold the channels for a 96-pipe ring.
 pub(crate) const MAX_FDS: usize = 256;
@@ -2042,7 +2044,8 @@ impl FileState {
             | O_NOFOLLOW
             | O_CLOEXEC
             | O_LARGEFILE
-            | O_PATH;
+            | O_PATH
+            | O_TMPFILE_BIT;
         if flags & !known != 0
             || (flags & O_PATH == 0 && flags & 3 == 3)
             || flags & (O_DIRECTORY | O_CREAT) == O_DIRECTORY | O_CREAT
@@ -2050,9 +2053,37 @@ impl FileState {
             return Err(EINVAL.into());
         }
         let path_only = flags & O_PATH != 0;
+        let tmpfile = !path_only && flags & O_TMPFILE_BIT != 0;
+        if tmpfile
+            && (flags & O_TMPFILE != O_TMPFILE
+                || flags & O_CREAT != 0
+                || !matches!(flags & 3, 1 | 2))
+        {
+            return Err(EINVAL.into());
+        }
         let mut path = [0; MAX_PATH];
         let path = U::path(pointer, &mut path)?;
         let base = self.base(fs, dirfd, path)?;
+        if tmpfile {
+            let fd = self.next_open_fd::<U>()?;
+            let dir = self.resolve(fs, base, path, true)?;
+            if !dir.is_directory() {
+                return Err(ENOTDIR.into());
+            }
+            if procfs::is_proc(dir.inode) || fat::contains(dir.inode) || dir.inode == rtc::DEV {
+                return Err((-95).into()); // EOPNOTSUPP
+            }
+            self.check_tmpfs_writable(dir.inode)?;
+            let inode = self.ram.borrow_mut().add_tmpfile(
+                dir.inode,
+                mode & 0o7777 & !self.processes[self.active].umask,
+                flags & O_EXCL == 0,
+                U::realtime(),
+            )?;
+            let status = flags & !(O_CREAT | O_EXCL | O_TRUNC);
+            self.install(fd, Object::Node(inode), status);
+            return Ok(fd);
+        }
         let exclusive = !path_only && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
         let follow = flags & O_NOFOLLOW == 0 && !exclusive;
         let fd = self.next_open_fd::<U>()?;

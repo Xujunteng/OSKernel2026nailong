@@ -3701,3 +3701,59 @@ fn xattr_semantics_enforce_namespaces_special_files_and_readonly_mounts() {
     assert_eq!(call(14, [300, 112, 0, 0, 0, 0]), -30);
     assert_eq!(call(8, [300, 112, 200, 16, 0, 0]), 1);
 }
+
+#[test]
+fn o_tmpfile_creates_unlinked_files_and_supports_linkat_materialization() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(5).unwrap();
+    let cwd = -100isize as usize;
+    let o_tmpfile = 0o20200000usize;
+    let o_excl = 0o200usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    HostUser::store(0, b"/tmp\0").unwrap();
+    // Invalid O_TMPFILE combinations return EINVAL (-22):
+    // missing O_DIRECTORY, read-only access, or combined with O_CREAT.
+    assert_eq!(call(56, [cwd, 0, 0o20000000 | 2, 0o600, 0, 0]), -22);
+    assert_eq!(call(56, [cwd, 0, o_tmpfile, 0o600, 0, 0]), -22);
+    assert_eq!(call(56, [cwd, 0, o_tmpfile | 2 | 0o100, 0o600, 0, 0]), -22);
+
+    // Create a linkable O_TMPFILE, write data, verify st_nlink == 0, then materialize via /proc/self/fd.
+    let tmp_fd = call(56, [cwd, 0, o_tmpfile | 2, 0o644, 0, 0]) as usize;
+    HostUser::store(16, b"tmp-data").unwrap();
+    assert_eq!(call(64, [tmp_fd, 16, 8, 0, 0, 0]), 8);
+    assert_eq!(call(80, [tmp_fd, 32, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|u| {
+        let nlink = u32::from_le_bytes(u[32 + 20..32 + 24].try_into().unwrap());
+        assert_eq!(nlink, 0);
+    });
+    let proc_path = format!("/proc/self/fd/{tmp_fd}\0");
+    HostUser::store(200, proc_path.as_bytes()).unwrap();
+    HostUser::store(240, b"/tmp/materialized\0").unwrap();
+    // linkat with AT_SYMLINK_FOLLOW (0x400) links the O_TMPFILE into /tmp/materialized.
+    assert_eq!(call(37, [cwd, 200, cwd, 240, 0x400, 0]), 0);
+    assert_eq!(call(80, [tmp_fd, 32, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|u| {
+        let nlink = u32::from_le_bytes(u[32 + 20..32 + 24].try_into().unwrap());
+        assert_eq!(nlink, 1);
+    });
+    assert_eq!(call(57, [tmp_fd, 0, 0, 0, 0, 0]), 0);
+    let check_fd = call(56, [cwd, 240, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(63, [check_fd, 300, 8, 0, 0, 0]), 8);
+    USER.with_borrow(|u| assert_eq!(&u[300..308], b"tmp-data"));
+    assert_eq!(call(57, [check_fd, 0, 0, 0, 0, 0]), 0);
+
+    // O_TMPFILE | O_EXCL cannot be linked via /proc/self/fd or AT_EMPTY_PATH (returns ENOENT).
+    let excl_fd = call(56, [cwd, 0, o_tmpfile | o_excl | 2, 0o600, 0, 0]) as usize;
+    let excl_proc = format!("/proc/self/fd/{excl_fd}\0");
+    HostUser::store(200, excl_proc.as_bytes()).unwrap();
+    HostUser::store(280, b"/tmp/should_fail\0").unwrap();
+    HostUser::store(320, b"\0").unwrap();
+    assert_eq!(call(37, [cwd, 200, cwd, 280, 0x400, 0]), -2);
+    assert_eq!(call(37, [excl_fd, 320, cwd, 280, 0x1000, 0]), -2);
+    assert_eq!(call(57, [excl_fd, 0, 0, 0, 0, 0]), 0);
+}
