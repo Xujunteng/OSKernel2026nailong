@@ -661,11 +661,11 @@ pub(crate) fn shutdown(id: SocketId, how: usize) -> Result<()> {
 }
 /// Poll the device once so each bit in this readiness snapshot describes
 /// the same protocol state. Only SO_ERROR consumes the latched error.
-pub(crate) fn events(id: SocketId) -> (bool, bool, bool, bool) {
+pub(crate) fn events(id: SocketId) -> (bool, bool, bool, bool, bool) {
     with(|n| {
         n.pump();
         let Ok(i) = n.tcp_index(id) else {
-            return (false, false, false, false);
+            return (false, false, false, false, false);
         };
         let e = &n.tcp.entries[i];
         let error = e.pending_error != 0;
@@ -674,19 +674,22 @@ pub(crate) fn events(id: SocketId) -> (bool, bool, bool, bool) {
                 n.ready_slot(i).is_ok_and(|s| s.is_some()),
                 false,
                 false,
+                false,
                 error,
             ),
             Phase::Stream(h) => {
                 let socket = n.sock(h);
+                let rdhup = e.read_shut || !socket.may_recv();
                 (
-                    e.read_shut || socket.can_recv() || !socket.may_recv() || error,
+                    rdhup || socket.can_recv() || error,
                     e.write_shut || socket.can_send() || !socket.may_send(),
+                    rdhup,
                     !socket.may_recv() && !socket.may_send(),
                     error,
                 )
             }
-            Phase::Failed(_) => (true, true, true, error),
-            _ => (false, false, false, error),
+            Phase::Failed(_) => (true, true, true, true, error),
+            _ => (false, false, false, false, error),
         }
     })
 }

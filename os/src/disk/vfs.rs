@@ -6,6 +6,8 @@ use core::{cell::RefCell, num::NonZeroU16, time::Duration};
 mod coredump;
 #[path = "vfs/dir_index.rs"]
 mod dir_index;
+#[path = "vfs/epoll.rs"]
+mod epoll;
 #[path = "vfs/eventfd.rs"]
 mod eventfd;
 #[path = "vfs/lease.rs"]
@@ -198,6 +200,7 @@ enum Object {
     Fifo(pipe::FifoEnd),
     UnixStream(unix::Stream),
     EventFd(usize),
+    Epoll(usize),
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     Socket(rv_socket::SocketFile),
     Node(u32),
@@ -367,6 +370,7 @@ pub(crate) struct FileState {
     tmpfs: alloc::vec::Vec<mount::Tmpfs>,
     pipes: Pipes,
     eventfds: eventfd::EventFds,
+    epolls: RefCell<epoll::Epolls>,
     fifo_opens: alloc::vec::Vec<fifo::PendingOpen>,
     record_locks: record_lock::RecordLocks,
     leases: lease::Leases,
@@ -393,6 +397,7 @@ impl FileState {
             tmpfs: alloc::vec::Vec::new(),
             pipes: Pipes::new(),
             eventfds: eventfd::EventFds::new(),
+            epolls: RefCell::new(epoll::Epolls::new()),
             fifo_opens: alloc::vec::Vec::new(),
             record_locks: record_lock::RecordLocks::new(),
             leases: lease::Leases::new(),
@@ -418,7 +423,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < eventfd::FIRST_INODE
+        fs.inode_limit() < epoll::FIRST_INODE
     }
 
     /// Give RV Linux programs the POSIX shared-memory directory expected by
@@ -576,6 +581,7 @@ impl FileState {
         self.mount.get_mut().clear();
         self.tmpfs.clear();
         self.eventfds.reset();
+        self.epolls.get_mut().reset();
         self.fifo_opens.clear();
         self.record_locks = record_lock::RecordLocks::new();
         self.leases.reset();
@@ -732,7 +738,7 @@ impl FileState {
         matches!(
             id,
             5..=17
-                | 19
+                | 19..=22
                 | 23..=25
                 | 29
                 | 32..=40
@@ -755,6 +761,7 @@ impl FileState {
                 | 291
                 | 437
                 | 439
+                | 441
                 | 452
         )
     }
@@ -775,7 +782,7 @@ impl FileState {
     pub(crate) fn needs_proc_snapshot(&self, syscall: usize, fd: usize) -> bool {
         match syscall {
             // Descriptor management and readiness do not inspect procfs.
-            19 | 23..=25 | 32 | 57 | 59 | 73 | 199 | 279 => false,
+            19..=25 | 32 | 57 | 59 | 73 | 199 | 279 | 441 => false,
             // Only regular and special nodes can route through procfs.
             61 | 63..=70 | 80 | 286 | 287 => self.open_file(fd).is_ok_and(
                 |(_, file)| matches!(file.object, Object::Node(inode) if procfs::is_proc(inode)),
@@ -893,6 +900,10 @@ impl FileState {
             5..=16 => self.xattr_syscall::<U, R>(fs, id, args),
             17 => self.getcwd::<U, R>(fs, a, b),
             19 => self.eventfd2::<U>(a as u32, b),
+            20 => self.epoll_create1::<U>(a),
+            21 => self.epoll_ctl::<U>(a, b, c, d),
+            22 => self.epoll_wait_nonblock::<U>(a, b, c, d, false),
+            441 => self.epoll_wait_nonblock::<U>(a, b, c, d, true),
             23 => self.dup::<U>(a, None, 0, false),
             24 if c & !O_CLOEXEC == 0 && a != b => self.dup::<U>(a, Some(b), 0, c != 0),
             24 => Err(EINVAL),
@@ -1186,6 +1197,7 @@ impl FileState {
             let object = file.object;
             let locked = file.advisory_lock != AdvisoryLock::Unlocked;
             let leased = self.leases.release_slot(slot);
+            self.epolls.get_mut().remove_open_slot(slot);
             self.files[slot] = None;
             if locked || leased {
                 self.notify_lock_release();
@@ -1204,7 +1216,16 @@ impl FileState {
                 Object::UnixStream(stream) => {
                     stream.close(&mut self.ram.borrow_mut(), &mut self.pipes)
                 }
-                Object::EventFd(index) => self.eventfds.close(index),
+                Object::EventFd(index) => {
+                    self.eventfds.close(index);
+                    self.pipes.generation = self.pipes.generation.wrapping_add(1);
+                    self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
+                }
+                Object::Epoll(index) => {
+                    self.epolls.get_mut().close(index);
+                    self.pipes.generation = self.pipes.generation.wrapping_add(1);
+                    self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
+                }
                 Object::Stdin | Object::Console => {}
             }
         }
@@ -1356,25 +1377,30 @@ impl FileState {
 
     fn fd_events_in(&self, table: usize, fd: usize) -> Result<(u16, u16, bool)> {
         let slot = self.fd_in(table, fd)?.slot();
-        let file = self.files[slot].expect("open description");
+        self.slot_events(slot, 0).ok_or(EBADF)
+    }
+
+    pub(super) fn slot_events(&self, slot: usize, depth: u8) -> Option<(u16, u16, bool)> {
+        let file = self.files[slot]?;
         let (ready, always) = match file.object {
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             Object::Socket(socket) => {
                 let (ready, always) = socket.events();
-                return Ok((ready, always, true));
+                return Some((ready, always, true));
             }
             Object::PipeRead(index) => self.pipes.events(index, true),
             Object::PipeWrite(index) => self.pipes.events(index, false),
             Object::Fifo(end) => self.pipes.fifo_events(end),
             Object::UnixStream(stream) => stream.events(&self.pipes),
             Object::EventFd(index) => self.eventfds.events(index),
+            Object::Epoll(index) => return Some(self.epoll_events(index, depth)),
             Object::Node(_) if file.device == Some(rtc::RTC0) => (0, 0),
             // Regular files, console output and suite stdin (EOF) never block.
             Object::Node(_) | Object::Stdin | Object::Console => {
                 (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM, 0)
             }
         };
-        Ok((ready, always, false))
+        Some((ready, always, false))
     }
 
     fn fcntl<U: User, R: ReadAt>(
@@ -2634,7 +2660,9 @@ impl FileState {
                         Object::Stdin
                     }
                 }
-                Object::UnixStream(_) | Object::EventFd(_) => return Err(ENXIO.into()),
+                Object::UnixStream(_) | Object::EventFd(_) | Object::Epoll(_) => {
+                    return Err(ENXIO.into());
+                }
                 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
                 Object::Socket(_) => return Err(ENXIO.into()),
                 Object::Node(_) | Object::Fifo(_) => unreachable!(),
@@ -3029,6 +3057,9 @@ impl FileState {
                 return self.eventfd_io::<U>(index, ptr, len, write, nonblock);
             }
             Object::EventFd(_) => return Err(ESPIPE.into()),
+            Object::Epoll(_) => {
+                return Err((if offset.is_some() { ESPIPE } else { EINVAL }).into());
+            }
             Object::PipeRead(index) if offset.is_none() => {
                 let target = len.min(MAX_RW_COUNT);
                 if target == 0 {
@@ -3618,7 +3649,8 @@ impl FileState {
             | Object::PipeWrite(_)
             | Object::Fifo(_)
             | Object::UnixStream(_)
-            | Object::EventFd(_) => {
+            | Object::EventFd(_)
+            | Object::Epoll(_) => {
                 return Err(ESPIPE);
             }
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -3719,6 +3751,7 @@ impl FileState {
             Object::Fifo(end) => self.metadata(fs, end.inode),
             Object::UnixStream(_) => Ok(unix::metadata(slot)),
             Object::EventFd(index) => Ok(eventfd::EventFds::metadata(index)),
+            Object::Epoll(index) => Ok(epoll::Epolls::metadata(index)),
             Object::PipeRead(index) | Object::PipeWrite(index) => Ok(Metadata {
                 inode: PIPE_FIRST_INODE + index as u32,
                 mode: 0o010600,

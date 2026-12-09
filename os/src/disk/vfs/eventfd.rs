@@ -140,6 +140,7 @@ impl FileState {
             slot.counter += add;
             self.pipes.generation = self.pipes.generation.wrapping_add(1);
             self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
+            self.pipes.write_generation = self.pipes.write_generation.wrapping_add(1);
             Ok(8)
         } else {
             let slot = self.eventfds.slots[index];

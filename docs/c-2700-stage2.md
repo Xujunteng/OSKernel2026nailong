@@ -362,3 +362,39 @@
 
 ### 4. 下一阶段计划
 - **阶段十五**：实现 `epoll` 家族系统调用（`epoll_create1` 20、`epoll_ctl` 21、`epoll_pwait` 22）及 `/proc/self/{fd,fdinfo}` 集成，支持 `EPOLL_CTL_{ADD,MOD,DEL}`、水平触发/`EPOLLONESHOT`/`EPOLLET`/`EPOLLRDHUP`、非阻塞及与现有 `poll` 一致的等待唤醒，定向验证官方 `epoll_*` 测例。
+
+---
+
+## 阶段十五：实现 `epoll` 家族系统调用与 TCP `POLLRDHUP` 通知
+
+### 1. 本阶段实现的新功能
+- **新增 `os/src/disk/vfs/epoll.rs`**：
+  - 实现 `Epolls` 管理器（64 个实例槽位，独立伪 inode 区间 `epoll::FIRST_INODE = eventfd::FIRST_INODE - 64`），接入系统调用 `20`（`epoll_create1`）、`21`（`epoll_ctl`）、`22`（`epoll_pwait`）与 `441`（`epoll_pwait2`）。
+  - 实现 `EPOLL_CTL_{ADD,MOD,DEL}`、文件描述关闭时自动跨实例移除监听项、`EPOLLEXCLUSIVE` 标志合法性约束、嵌套 `epoll` 环检测（返回 `ELOOP`）与最大嵌套深度 4 限制（超限返回 `EINVAL`）。
+  - 实现水平触发、`EPOLLET` 边缘触发（结合 `Pipes::write_generation` 跟踪新写入）、`EPOLLONESHOT` 单次触发禁用及轮转游标公平交付，并支持 `epoll` 描述符自身被 `poll`/`select` 或外层 `epoll` 监听。
+- **`os/src/disk/vfs.rs`、`os/src/disk/vfs/procfs.rs`、`os/src/disk/vfs/pipe.rs` 与 `os/src/disk/vfs/eventfd.rs`**：
+  - 接入 `Object::Epoll(usize)`、`slot_events` 统一就绪评估、`/proc/<pid>/fd/<n>`（`anon_inode:[eventpoll]`）与 `fdinfo`（`tfd:` 条目）。
+  - 将管道写端 `POLLOUT` 就绪阈值按 Linux `pipe_poll` 语义对齐为剩余容量 `>= PIPE_BUF`，解决 1 页管道半读即误报 `EPOLLOUT` 问题。
+- **`os/src/ipv4/tcp.rs`、`os/src/disk/vfs/rv_socket.rs`、`os/src/disk/rv_vfs.rs`、`kernel/src/la_suite_select.rs` 与 `kernel/src/la_suite_process.rs`**：
+  - 在 TCP `events()` 暴露对端关闭写半端状态并在 `rv_socket.rs` 上报 `POLLRDHUP`。
+  - 在 RV `wait_fds` 与 LA `la_suite_select::Wait` 接入 `epoll_pwait`（22）与 `epoll_pwait2`（441）的超时、临时信号掩码、`EINTR` 恢复及休眠唤醒路径。
+
+### 2. 新覆盖的官方测试用例
+- **17 项官方 `epoll` 测例四列（RV/LA × musl/glibc）全部 `rc=0`**：
+  - `epoll_create01`（`2 TPASS / 1 TCONF`）、`epoll_create1_01`（`2 TPASS`）、`epoll_create1_02`（`2 TPASS`）；
+  - `epoll_ctl01`（`3 TPASS`）、`epoll_ctl02`（`9 TPASS`）、`epoll_ctl03`（**`256 TPASS`**）、`epoll_ctl04`（`1 TPASS`）、`epoll_ctl05`（`1 TPASS`）；
+  - `epoll_wait01`（`3 TPASS`）、`epoll_wait03`（`5 TPASS`）、`epoll_wait05`（`1 TPASS`）、`epoll_wait06`（`9 TPASS`）、`epoll_wait07`（`5 TPASS`）；
+  - `epoll_pwait01`（`4 TPASS`）、`epoll_pwait02`（`2 TPASS`）、`epoll_pwait04`（`2 TPASS`）、`epoll_pwait05`（`3 TPASS`）。
+- **另 2 项三列通过**：
+  - `epoll_create02`：RV glibc、LA musl、LA glibc 三列 `rc=0`（`2 TPASS / 1 TCONF`）；RV musl 侧因旧 musl `epoll_create()` 封装忽略 `size <= 0` 直接调用 `epoll_create1(0)` 导致 libc 行为差异。
+  - `epoll_wait04`：RV musl、RV glibc、LA glibc 三列 `rc=0`（`1 TPASS`）；LA musl 单次运行受 TCG 仿真抖动耗时 `1065us` 超出 1ms 零超时阈值。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **81/81 通过**（新增 `epoll_ctl_level_edge_oneshot_nesting_and_procfs_views`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：
+  - `epoll_wait02`、`epoll_pwait03` 为 `tst_timer_test` 高精度睡眠时长统计测例，在 QEMU TCG 下存在仿真时钟抖动（`slept for too long`）。
+- 注：以上均为 C 本地定向验证证据，不代表团队集成验收或正式比赛成绩。
+
+### 4. 下一阶段计划
+- **阶段十六**：实现 `timerfd` 家族系统调用（`timerfd_create` 85、`timerfd_settime` 86、`timerfd_gettime` 87）及 `read`/`poll`/`epoll`/`/proc/self/{fd,fdinfo}` 集成，支持 `CLOCK_REALTIME`/`CLOCK_MONOTONIC`、单次与周期定时、绝对/相对超时及阻塞读取唤醒，定向验证官方 `timerfd*` 测例。

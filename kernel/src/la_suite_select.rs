@@ -17,7 +17,15 @@ pub(super) struct Wait {
 #[derive(Clone, Copy)]
 enum Interest {
     Select(Select),
-    Poll { fds: usize, nfds: usize },
+    Poll {
+        fds: usize,
+        nfds: usize,
+    },
+    Epoll {
+        epfd: usize,
+        events: usize,
+        maxevents: usize,
+    },
 }
 
 impl Interest {
@@ -25,6 +33,7 @@ impl Interest {
         match self {
             Self::Select(request) => request.has_fds(),
             Self::Poll { nfds, .. } => *nfds != 0,
+            Self::Epoll { .. } => true,
         }
     }
 
@@ -32,6 +41,11 @@ impl Interest {
         match self {
             Self::Select(request) => request.ready::<UserMemory>(files, expired),
             Self::Poll { fds, nfds } => files.poll_ready::<UserMemory>(*fds, *nfds, expired),
+            Self::Epoll {
+                epfd,
+                events,
+                maxevents,
+            } => files.epoll_ready::<UserMemory>(*epfd, *events, *maxevents, expired),
         }
     }
 }
@@ -43,27 +57,79 @@ impl Wait {
         nofile: usize,
         hz: u64,
     ) -> Result<Self, isize> {
-        let (interest, timeout, mask, mask_size) = if id == 72 {
+        let (interest, timeout, deadline, mask, mask_size) = if id == 72 {
             let [nfds, r, w, e, timeout, sigarg] = args;
             let (mask, size) = Select::signal_arg::<UserMemory>(sigarg)?;
+            let deadline = if timeout == 0 {
+                u64::MAX
+            } else {
+                crate::linux_sleep::deadline(
+                    timeout,
+                    constant_clock::ticks(),
+                    hz,
+                    UserMemory::load,
+                )?
+            };
             (
                 Interest::Select(Select::load::<UserMemory>(nfds, [r, w, e])?),
                 timeout,
+                deadline,
                 mask,
                 size,
             )
-        } else {
+        } else if id == 73 {
             let [fds, nfds, timeout, mask, size, _] = args;
             let nfds = nfds as u32 as usize;
             if nfds > nofile {
                 return Err(-22);
             }
-            (Interest::Poll { fds, nfds }, timeout, mask, size)
-        };
-        let deadline = if timeout == 0 {
-            u64::MAX
+            let deadline = if timeout == 0 {
+                u64::MAX
+            } else {
+                crate::linux_sleep::deadline(
+                    timeout,
+                    constant_clock::ticks(),
+                    hz,
+                    UserMemory::load,
+                )?
+            };
+            (Interest::Poll { fds, nfds }, timeout, deadline, mask, size)
         } else {
-            crate::linux_sleep::deadline(timeout, constant_clock::ticks(), hz, UserMemory::load)?
+            let [epfd, events, maxevents, time_arg, mask, size] = args;
+            let maxevents = maxevents as i32;
+            if maxevents <= 0 {
+                return Err(-22);
+            }
+            let deadline = if id == 22 {
+                let ms = time_arg as i32;
+                if ms < 0 {
+                    u64::MAX
+                } else {
+                    let now = constant_clock::ticks();
+                    let ticks = (u128::from(ms as u64) * u128::from(hz)).div_ceil(1000) as u64;
+                    now.saturating_add(ticks)
+                }
+            } else if time_arg == 0 {
+                u64::MAX
+            } else {
+                crate::linux_sleep::deadline(
+                    time_arg,
+                    constant_clock::ticks(),
+                    hz,
+                    UserMemory::load,
+                )?
+            };
+            (
+                Interest::Epoll {
+                    epfd,
+                    events,
+                    maxevents: maxevents as usize,
+                },
+                0,
+                deadline,
+                mask,
+                size,
+            )
         };
         let old_mask = task.signals.blocked;
         if mask != 0 {

@@ -1017,7 +1017,7 @@ pub(super) fn run(
             }
         } else {
             match id {
-                72 | 73 => {
+                22 | 72 | 73 | 441 => {
                     if task.wait_fds(fs.descriptors, id, args, limits.nofile.soft, hz, shared) {
                         continue;
                     }

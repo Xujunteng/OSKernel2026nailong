@@ -79,6 +79,7 @@ pub(super) struct Pipes {
     // Poll observes readiness, including close and peer reset, rather than
     // each successful transfer while the same endpoint remains ready.
     pub(super) poll_generation: u64,
+    pub(super) write_generation: u64,
 }
 
 pub(super) enum IoError {
@@ -100,6 +101,7 @@ impl Pipes {
             queues: [const { Queue::EMPTY }; SLOTS],
             generation: 0,
             poll_generation: 0,
+            write_generation: 0,
         }
     }
 
@@ -294,6 +296,7 @@ impl Pipes {
         }
         self.generation = self.generation.wrapping_add(1);
         self.poll_generation = self.poll_generation.wrapping_add(1);
+        self.write_generation = self.write_generation.wrapping_add(1);
     }
 
     pub(super) fn fifo_events(&self, end: FifoEnd) -> (u16, u16) {
@@ -336,6 +339,7 @@ impl Pipes {
             if *count == 0 {
                 self.generation = self.generation.wrapping_add(1);
                 self.poll_generation = self.poll_generation.wrapping_add(1);
+                self.write_generation = self.write_generation.wrapping_add(1);
             }
         }
         queue.members -= 1;
@@ -357,6 +361,7 @@ impl Pipes {
             *count = 0;
             self.generation = self.generation.wrapping_add(1);
             self.poll_generation = self.poll_generation.wrapping_add(1);
+            self.write_generation = self.write_generation.wrapping_add(1);
         }
     }
 
@@ -429,7 +434,8 @@ impl Pipes {
             )
         } else {
             (
-                u16::from(queue.count < queue.capacity) * (super::POLLOUT | super::POLLWRNORM),
+                u16::from(queue.capacity.saturating_sub(queue.count) >= PIPE_BUF)
+                    * (super::POLLOUT | super::POLLWRNORM),
                 if queue.readers != 0 {
                     0
                 } else {
@@ -489,7 +495,7 @@ impl Pipes {
             count
         };
         assert!(discard <= queue.count);
-        let was_full = queue.count >= queue.capacity;
+        let was_full = queue.capacity.saturating_sub(queue.count) < PIPE_BUF;
         queue.count -= discard;
         queue.head_off += discard;
         while queue.head_off >= BLOCK {
@@ -581,10 +587,11 @@ impl Pipes {
                 rem -= pkt;
             }
         }
-        if was_empty || queue.count >= queue.capacity {
+        if was_empty || queue.capacity.saturating_sub(queue.count) < PIPE_BUF {
             self.poll_generation = self.poll_generation.wrapping_add(1);
         }
         self.generation = self.generation.wrapping_add(1);
+        self.write_generation = self.write_generation.wrapping_add(1);
         Ok(count)
     }
 

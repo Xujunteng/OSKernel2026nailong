@@ -981,7 +981,7 @@ impl FileState {
                 .fd_metadata_for(fs, entry.slot(), open)
                 .map_or(0, |meta| meta.inode);
             let flags = open.flags | if entry.cloexec() { O_CLOEXEC } else { 0 };
-            let mut text = [0u8; 160];
+            let mut text = [0u8; 512];
             let mut out = StatBuffer {
                 data: &mut text,
                 len: 0,
@@ -994,6 +994,18 @@ impl FileState {
             .unwrap();
             if let Object::EventFd(index) = open.object {
                 writeln!(out, "eventfd-count:\t{:x}", self.eventfds.counter(index)).unwrap();
+            } else if let Object::Epoll(index) = open.object {
+                let epolls = self.epolls.borrow();
+                for entry in epolls.entries(index) {
+                    if out.len + 64 > out.data.len() {
+                        break;
+                    }
+                    let _ = writeln!(
+                        out,
+                        "tfd: {:>8} events: {:>8x} data: {:>16x}",
+                        entry.fd, entry.events, entry.data
+                    );
+                }
             }
             let len = out.len;
             let data = &text[..len];
@@ -1129,6 +1141,7 @@ impl FileState {
                 }
             }
             Object::EventFd(_) => copy_target(b"anon_inode:[eventfd]", output),
+            Object::Epoll(_) => copy_target(b"anon_inode:[eventpoll]", output),
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             Object::Socket(_) => {
                 let mut text = [0u8; 32];

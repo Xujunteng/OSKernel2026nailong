@@ -4308,3 +4308,82 @@ fn preadv2_and_pwritev2_support_rwf_flags_and_append_semantics() {
         -95
     );
 }
+
+#[test]
+fn epoll_ctl_level_edge_oneshot_nesting_and_procfs_views() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    const EPOLL_CTL_ADD: usize = 1;
+    const EPOLL_CTL_DEL: usize = 2;
+    const EPOLL_CTL_MOD: usize = 3;
+    const EPOLLIN: u32 = 0x0001;
+    const EPOLLONESHOT: u32 = 1 << 30;
+    const EPOLLET: u32 = 1 << 31;
+
+    let write_ev = |addr: usize, events: u32, data: u64| {
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&events.to_le_bytes());
+        raw[8..16].copy_from_slice(&data.to_le_bytes());
+        HostUser::store(addr, &raw).unwrap();
+    };
+
+    // Invalid flags -> EINVAL; EPOLL_CLOEXEC succeeds.
+    assert_eq!(call(20, [1, 0, 0, 0, 0, 0]), -22);
+    let ep = call(20, [0o2000000, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(25, [ep, 1, 0, 0, 0, 0]), 1);
+
+    // Regular file cannot be added -> EPERM (-1); self-add -> EINVAL (-22).
+    HostUser::store(0, b"/tmp/ep_reg\0").unwrap();
+    let reg = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    write_ev(32, EPOLLIN, 1);
+    assert_eq!(call(21, [ep, EPOLL_CTL_ADD, reg, 32, 0, 0]), -1);
+    assert_eq!(call(21, [ep, EPOLL_CTL_ADD, ep, 32, 0, 0]), -22);
+
+    // Pipe with level-triggered EPOLLIN.
+    assert_eq!(call(59, [64, 0, 0, 0, 0, 0]), 0);
+    let (rfd, wfd) = USER.with_borrow(|u| {
+        (
+            i32::from_le_bytes(u[64..68].try_into().unwrap()) as usize,
+            i32::from_le_bytes(u[68..72].try_into().unwrap()) as usize,
+        )
+    });
+    write_ev(32, EPOLLIN, 0x1234);
+    assert_eq!(call(21, [ep, EPOLL_CTL_ADD, rfd, 32, 0, 0]), 0);
+    assert_eq!(call(21, [ep, EPOLL_CTL_ADD, rfd, 32, 0, 0]), -17); // EEXIST
+    assert_eq!(call(22, [ep, 128, 4, 0, 0, 0]), 0);
+
+    // Write 4 bytes -> ready; edge-triggered reports once until drained or new write.
+    HostUser::store(80, b"abcd").unwrap();
+    assert_eq!(call(64, [wfd, 80, 4, 0, 0, 0]), 4);
+    assert_eq!(call(22, [ep, 128, 4, 0, 0, 0]), 1);
+    USER.with_borrow(|u| {
+        assert_eq!(u32::from_le_bytes(u[128..132].try_into().unwrap()), EPOLLIN);
+        assert_eq!(u64::from_le_bytes(u[136..144].try_into().unwrap()), 0x1234);
+    });
+
+    // Switch to EPOLLET | EPOLLONESHOT: fires once, then disabled until MOD.
+    write_ev(32, EPOLLIN | EPOLLET | EPOLLONESHOT, 0x5678);
+    assert_eq!(call(21, [ep, EPOLL_CTL_MOD, rfd, 32, 0, 0]), 0);
+    assert_eq!(call(22, [ep, 128, 4, 0, 0, 0]), 1);
+    assert_eq!(call(22, [ep, 128, 4, 0, 0, 0]), 0);
+
+    // procfs /proc/self/fd and fdinfo views.
+    let link_path = format!("/proc/self/fd/{ep}\0");
+    HostUser::store(200, link_path.as_bytes()).unwrap();
+    let len = call(78, [cwd, 200, 256, 64, 0, 0]) as usize;
+    USER.with_borrow(|u| assert_eq!(&u[256..256 + len], b"anon_inode:[eventpoll]"));
+
+    // Cycle check for nested epoll: ep2 -> ep -> ep2 returns ELOOP (-40).
+    let ep2 = call(20, [0, 0, 0, 0, 0, 0]) as usize;
+    write_ev(32, EPOLLIN, 99);
+    assert_eq!(call(21, [ep2, EPOLL_CTL_ADD, ep, 32, 0, 0]), 0);
+    assert_eq!(call(21, [ep, EPOLL_CTL_ADD, ep2, 32, 0, 0]), -40);
+    assert_eq!(call(21, [ep, EPOLL_CTL_DEL, rfd, 0, 0, 0]), 0);
+    assert_eq!(call(21, [ep, EPOLL_CTL_DEL, rfd, 0, 0, 0]), -2); // ENOENT
+}
