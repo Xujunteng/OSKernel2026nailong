@@ -3590,3 +3590,50 @@ fn fchdir_validates_descriptors_and_supports_opath_directories() {
     assert_eq!(call(57, [dir_fd, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call(50, [dir_fd, 0, 0, 0, 0, 0]), -9);
 }
+
+#[test]
+fn xattr_basic_crud_and_opath_rejection() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    HostUser::store(0, b"/tmp/xfile\0").unwrap();
+    let fd = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    let opath = call(56, [cwd, 0, 0o10000000, 0, 0, 0]) as usize;
+
+    HostUser::store(32, b"user.key\0").unwrap();
+    HostUser::store(64, b"val1").unwrap();
+    HostUser::store(80, b"value2").unwrap();
+
+    // Missing attribute returns ENODATA (-61); O_PATH fd returns EBADF (-9).
+    assert_eq!(call(8, [0, 32, 128, 16, 0, 0]), -61);
+    assert_eq!(call(10, [opath, 32, 128, 16, 0, 0]), -9);
+    assert_eq!(call(52, [opath, 0o600, 0, 0, 0, 0]), -9);
+    assert_eq!(call(55, [opath, 0, 0, 0, 0, 0]), -9);
+
+    // setxattr create, XATTR_CREATE conflict (EEXIST), XATTR_REPLACE update.
+    assert_eq!(call(5, [0, 32, 64, 4, 1, 0]), 0);
+    assert_eq!(call(5, [0, 32, 64, 4, 1, 0]), -17);
+    assert_eq!(call(7, [fd, 32, 80, 6, 2, 0]), 0);
+
+    // getxattr / fgetxattr size query, ERANGE, and full read.
+    assert_eq!(call(8, [0, 32, 0, 0, 0, 0]), 6);
+    assert_eq!(call(8, [0, 32, 128, 3, 0, 0]), -34);
+    assert_eq!(call(10, [fd, 32, 128, 16, 0, 0]), 6);
+    USER.with_borrow(|u| assert_eq!(&u[128..134], b"value2"));
+
+    // listxattr / flistxattr size query, ERANGE, and full read.
+    assert_eq!(call(11, [0, 0, 0, 0, 0, 0]), 9);
+    assert_eq!(call(11, [0, 160, 4, 0, 0, 0]), -34);
+    assert_eq!(call(13, [fd, 160, 32, 0, 0, 0]), 9);
+    USER.with_borrow(|u| assert_eq!(&u[160..169], b"user.key\0"));
+
+    // removexattr / fremovexattr.
+    assert_eq!(call(16, [fd, 32, 0, 0, 0, 0]), 0);
+    assert_eq!(call(14, [0, 32, 0, 0, 0, 0]), -61);
+    assert_eq!(call(11, [0, 0, 0, 0, 0, 0]), 0);
+}

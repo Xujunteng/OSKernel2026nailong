@@ -54,3 +54,33 @@
 
 ### 4. 下一阶段计划
 - **阶段三**：实现 `xattr` 基础功能（系统调用 5–16：`setxattr`/`lsetxattr`/`fsetxattr`、`getxattr`/`lgetxattr`/`fgetxattr`、`listxattr`/`llistxattr`/`flistxattr`、`removexattr`/`lremovexattr`/`fremovexattr`），为 RAM/tmpfs inode 提供扩展属性存储与基础 CRUD，并补齐 `fchmod`/`fchown` 的 `O_PATH` 描述符 `EBADF` 校验。
+
+---
+
+## 阶段三：实现 `xattr` 基础功能
+
+### 1. 本阶段实现的新功能
+- **新增 `os/src/disk/vfs/xattr.rs`，扩展 `os/src/disk/vfs/ram.rs`、`os/src/disk/vfs.rs`、`os/src/disk/vfs/permissions.rs`**：
+  - 在 `ram::Node` 中为 RAM/tmpfs inode 增加随节点生命周期自动回收的 `xattrs` 存储（`reset`、`collect`、`remove_mount` 自动释放），提供 `set_xattr`、`get_xattr`、`list_xattr`、`remove_xattr` 基础接口并采用可失败内存预留（`try_reserve`）。
+  - 在 `FileState::handles` 与 `ready_syscall` 接入全部 12 个 Linux 扩展属性系统调用（5–16：`setxattr`/`lsetxattr`/`fsetxattr`、`getxattr`/`lgetxattr`/`fgetxattr`、`listxattr`/`llistxattr`/`flistxattr`、`removexattr`/`lremovexattr`/`fremovexattr`）。
+  - 实现路径/不跟随符号链接/fd 目标解析、`O_PATH` fd 返回 `EBADF`、非 RAM 文件系统返回 `EOPNOTSUPP`/`EROFS`、零长度查询、`ERANGE`/`ENODATA`/`EEXIST`/`E2BIG`/`EINVAL`/`EFAULT` 基础错误码以及 `ctime` 更新。
+  - 在 `os/src/disk/vfs/permissions.rs` 为 `fchmod`（52）与 `fchown`（55）补充 `O_PATH` 描述符 `EBADF` 校验。
+
+### 2. 新覆盖的官方测试用例
+- **15 项官方 xattr LTP 用例四列（RV/LA × musl/glibc）全部转 `rc=0`（新增 60 次通过执行）**：
+  - `getxattr01`（`4 TPASS`）、`fgetxattr03`（`1 TPASS`）、`lgetxattr01`（`2 TPASS`）、`lgetxattr02`（`3 TPASS`）；
+  - `listxattr01`（`1 TPASS`）、`listxattr02`（`4 TPASS`）、`listxattr03`（`2 TPASS`）；
+  - `flistxattr01`（`1 TPASS`）、`flistxattr02`（`2 TPASS`）、`flistxattr03`（`2 TPASS`）；
+  - `llistxattr01`（`1 TPASS`）、`llistxattr02`（`4 TPASS`）、`llistxattr03`（`2 TPASS`）；
+  - `removexattr01`（`1 TPASS`）、`removexattr02`（`3 TPASS`）。
+- **`open13`**：`rv/glibc` 与 `la/glibc` 转为 `rc=0`（`5 TPASS / 0 TFAIL`）；`rv/musl` 与 `la/musl` 的 `fgetxattr` 项转为 `TPASS`（`fchmod`/`fchown` 在 musl libc 内部故意通过 `/proc/self/fd/<n>` 回退，与真实 Linux 行为一致）。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **69/69 通过**（新增 `xattr_basic_crud_and_opath_rejection`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题（留待阶段四完善或受外部依赖限制）：
+  - 命名空间前缀校验（`user.*`/`trusted.*`/`security.*`/`system.*`）、符号链接与特殊文件（FIFO/socket/设备节点）上 `user.*` 返回 `EPERM`/`ENODATA` 的精细语义、以及 `mknod(S_IFSOCK)` 尚未补齐（`setxattr02` 止于 `mknod() failed: EOPNOTSUPP (95)`）；
+  - `setxattr01`、`fsetxattr01`、`getxattr02`、`getxattr03`、`fgetxattr01`、`fremovexattr01`、`fremovexattr02`、`lremovexattr01` 依赖可写辅助块设备（`tst_device.c:354: Failed to acquire device`）；`fsetxattr02` 依赖 `brd` 驱动；`fgetxattr02` 尝试打开未注册块设备返回 `ENXIO`。
+
+### 4. 下一阶段计划
+- **阶段四**：完善 `xattr` 语义——实现命名空间前缀校验（`user.`/`trusted.`/`security.`/`system.`）、特殊文件/符号链接 `user.*` 限制（`EPERM`/`ENODATA`/`listxattr` 过滤）、`mknod(S_IFSOCK)` 支持、只读挂载与空名/超长名/非法标志边界测试，并验证 `setxattr02`、`setxattr03`、`getxattr04`、`getxattr05` 等剩余官方用例。

@@ -66,6 +66,8 @@ mod statfs;
 mod times;
 #[path = "vfs/unix.rs"]
 mod unix;
+#[path = "vfs/xattr.rs"]
+mod xattr;
 use ram::FIRST_INODE;
 pub(crate) use ram::{FilePage, FilePages, RamStorage};
 
@@ -690,7 +692,8 @@ impl FileState {
     pub(crate) fn handles(id: usize) -> bool {
         matches!(
             id,
-            17 | 23..=25
+            5..=17
+                | 23..=25
                 | 29
                 | 32..=40
                 | 43..=50
@@ -833,6 +836,7 @@ impl FileState {
     ) -> Result<usize> {
         let [a, b, c, d, e, _] = args;
         match id {
+            5..=16 => self.xattr_syscall::<U, R>(fs, id, args),
             17 => self.getcwd::<U, R>(fs, a, b),
             23 => self.dup::<U>(a, None, 0, false),
             24 if c & !O_CLOEXEC == 0 && a != b => self.dup::<U>(a, Some(b), 0, c != 0),

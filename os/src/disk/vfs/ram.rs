@@ -281,6 +281,11 @@ struct PageEntry {
     initialized: bool,
 }
 
+struct XattrEntry {
+    name: Vec<u8>,
+    value: Vec<u8>,
+}
+
 struct Node {
     live: bool,
     mount: u32,
@@ -297,6 +302,7 @@ struct Node {
     times: [(i64, u32); 3],
     // Sorted by logical page. A hole takes no space even near the offset limit.
     pages: Vec<PageEntry>,
+    xattrs: Vec<XattrEntry>,
 }
 
 impl Node {
@@ -315,6 +321,7 @@ impl Node {
         writable_mappings: 0,
         times: [(0, 0); 3],
         pages: Vec::new(),
+        xattrs: Vec::new(),
     };
 
     fn page_index(&self, logical: usize) -> core::result::Result<usize, usize> {
@@ -1345,5 +1352,105 @@ impl Ram {
             self.pool.free(page.slot);
         }
         Some(page.inode)
+    }
+
+    pub(super) fn set_xattr(
+        &mut self,
+        inode: u32,
+        name: &[u8],
+        value: &[u8],
+        create_only: bool,
+        replace_only: bool,
+        now: Option<(i64, u32)>,
+    ) -> Result<()> {
+        const EEXIST: isize = -17;
+        const ENODATA: isize = -61;
+        self.get(inode)?;
+        let node = &mut self.nodes[Self::index(inode)?];
+        let existing = node.xattrs.iter().position(|entry| entry.name == name);
+        match (existing, create_only, replace_only) {
+            (Some(_), true, _) => return Err(EEXIST),
+            (None, _, true) => return Err(ENODATA),
+            (Some(idx), false, _) => {
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(value.len()).map_err(|_| ENOSPC)?;
+                buf.extend_from_slice(value);
+                node.xattrs[idx].value = buf;
+            }
+            (None, _, false) => {
+                let mut key = Vec::new();
+                key.try_reserve_exact(name.len()).map_err(|_| ENOSPC)?;
+                key.extend_from_slice(name);
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(value.len()).map_err(|_| ENOSPC)?;
+                buf.extend_from_slice(value);
+                node.xattrs.try_reserve(1).map_err(|_| ENOSPC)?;
+                node.xattrs.push(XattrEntry {
+                    name: key,
+                    value: buf,
+                });
+            }
+        }
+        if let Some(now) = now {
+            node.times[2] = now;
+        }
+        Ok(())
+    }
+
+    pub(super) fn get_xattr(&self, inode: u32, name: &[u8]) -> Result<&[u8]> {
+        const ENODATA: isize = -61;
+        let node = self.get(inode)?;
+        node.xattrs
+            .iter()
+            .find(|entry| entry.name == name)
+            .map(|entry| entry.value.as_slice())
+            .ok_or(ENODATA)
+    }
+
+    pub(super) fn list_xattr(
+        &self,
+        inode: u32,
+        mut include: impl FnMut(&[u8]) -> bool,
+        mut out: Option<&mut [u8]>,
+    ) -> Result<usize> {
+        const ERANGE: isize = -34;
+        let node = self.get(inode)?;
+        let mut total = 0usize;
+        for entry in &node.xattrs {
+            if !include(&entry.name) {
+                continue;
+            }
+            let need = entry.name.len() + 1;
+            if let Some(buf) = out.as_deref_mut() {
+                if total + need > buf.len() {
+                    return Err(ERANGE);
+                }
+                buf[total..total + entry.name.len()].copy_from_slice(&entry.name);
+                buf[total + entry.name.len()] = 0;
+            }
+            total += need;
+        }
+        Ok(total)
+    }
+
+    pub(super) fn remove_xattr(
+        &mut self,
+        inode: u32,
+        name: &[u8],
+        now: Option<(i64, u32)>,
+    ) -> Result<()> {
+        const ENODATA: isize = -61;
+        self.get(inode)?;
+        let node = &mut self.nodes[Self::index(inode)?];
+        let idx = node
+            .xattrs
+            .iter()
+            .position(|entry| entry.name == name)
+            .ok_or(ENODATA)?;
+        node.xattrs.remove(idx);
+        if let Some(now) = now {
+            node.times[2] = now;
+        }
+        Ok(())
     }
 }
