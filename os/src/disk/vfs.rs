@@ -78,12 +78,14 @@ type Result<T> = core::result::Result<T, isize>;
 const ENOENT: isize = -2;
 const EIO: isize = -5;
 const ENXIO: isize = -6;
+const E2BIG: isize = -7;
 const EBADF: isize = -9;
 const EAGAIN: isize = -11;
 const EFAULT: isize = -14;
 const EBUSY: isize = -16;
-const ENODEV: isize = -19;
 const EEXIST: isize = -17;
+const EXDEV: isize = -18;
+const ENODEV: isize = -19;
 const ENOTDIR: isize = -20;
 const EISDIR: isize = -21;
 const EINVAL: isize = -22;
@@ -117,6 +119,31 @@ const O_SYNC: usize = 0o4010000;
 const O_PATH: usize = 0o10000000;
 const O_TMPFILE_BIT: usize = 0o20000000;
 const O_TMPFILE: usize = O_TMPFILE_BIT | O_DIRECTORY;
+const RESOLVE_NO_XDEV: u64 = 0x01;
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+const RESOLVE_IN_ROOT: u64 = 0x10;
+const RESOLVE_CACHED: u64 = 0x20;
+const RESOLVE_KNOWN: u64 = RESOLVE_NO_XDEV
+    | RESOLVE_NO_MAGICLINKS
+    | RESOLVE_NO_SYMLINKS
+    | RESOLVE_BENEATH
+    | RESOLVE_IN_ROOT
+    | RESOLVE_CACHED;
+
+#[derive(Clone, Copy)]
+struct ResolveOptions {
+    flags: u64,
+    anchor: u32,
+}
+
+impl ResolveOptions {
+    const NONE: Self = Self {
+        flags: 0,
+        anchor: 0,
+    };
+}
 const PIPE_FIRST_INODE: u32 = unix::FIRST_INODE - (2 * MAX_OPEN_FILES) as u32;
 // One process can hold the channels for a 96-pipe ring.
 pub(crate) const MAX_FDS: usize = 256;
@@ -726,6 +753,7 @@ impl FileState {
                 | 279
                 | 285..=287
                 | 291
+                | 437
                 | 439
                 | 452
         )
@@ -803,6 +831,10 @@ impl FileState {
             56 => match self.retry_fifo_open::<U>(tid) {
                 Some(result) => result,
                 None => self.open::<U, R>(fs, a, b, c, d as u16, tid),
+            },
+            437 => match self.retry_fifo_open::<U>(tid) {
+                Some(result) => result,
+                None => self.openat2::<U, R>(fs, a, b, c, d, tid),
             },
             75 => self.vmsplice::<U>(args),
             76 => self.splice::<U, R>(fs, args),
@@ -1660,7 +1692,16 @@ impl FileState {
         path: &str,
         follow: bool,
     ) -> Result<Metadata> {
-        self.resolve_entry(fs, base, path, follow, None, None, None)
+        self.resolve_entry(
+            fs,
+            base,
+            path,
+            follow,
+            ResolveOptions::NONE,
+            None,
+            None,
+            None,
+        )
     }
 
     pub(crate) fn exec_identity<R: ReadAt>(
@@ -1680,6 +1721,7 @@ impl FileState {
             self.processes[self.active].cwd,
             path,
             true,
+            ResolveOptions::NONE,
             Some(&mut identity),
             None,
             None,
@@ -1697,6 +1739,7 @@ impl FileState {
         base: u32,
         path: &str,
         follow: bool,
+        options: ResolveOptions,
         identity: Option<&mut ExecIdentity>,
         magic_target: Option<&mut Option<MagicTarget>>,
         open_name: Option<&mut OpenName>,
@@ -1707,14 +1750,30 @@ impl FileState {
         if path.len() > MAX_PATH {
             return Err(ENAMETOOLONG);
         }
+        let rflags = options.flags;
+        let beneath = rflags & RESOLVE_BENEATH != 0;
+        let in_root = rflags & RESOLVE_IN_ROOT != 0;
+        let no_xdev = rflags & RESOLVE_NO_XDEV != 0;
+        let no_symlinks = rflags & RESOLVE_NO_SYMLINKS != 0;
+        let no_magic = rflags & RESOLVE_NO_MAGICLINKS != 0;
+        let root_inode = if in_root { options.anchor } else { ext4::ROOT };
+        let start_fs = no_xdev.then(|| self.filesystem_id(options.anchor));
+        if beneath && path.starts_with('/') {
+            return Err(EXDEV);
+        }
         let mut pending: Option<[u8; MAX_PATH]> = None;
         let original = path.as_bytes();
         let mut len = original.len();
         let mut parent = if path.starts_with('/') {
-            ext4::ROOT
+            root_inode
         } else {
             base
         };
+        if let Some(expected_fs) = start_fs
+            && self.filesystem_id(parent) != expected_fs
+        {
+            return Err(EXDEV);
+        }
         let mut cursor = 0;
         let mut links = 0;
         loop {
@@ -1735,15 +1794,47 @@ impl FileState {
             if name.len() > 255 {
                 return Err(ENAMETOOLONG);
             }
-            let meta = self.lookup(fs, parent, name)?;
+            let meta = if name == b".." && (beneath || in_root) && parent == options.anchor {
+                if beneath && options.anchor != ext4::ROOT {
+                    return Err(EXDEV);
+                }
+                self.metadata(fs, options.anchor)?
+            } else {
+                self.lookup(fs, parent, name)?
+            };
+            if let Some(expected_fs) = start_fs
+                && self.filesystem_id(meta.inode) != expected_fs
+            {
+                return Err(EXDEV);
+            }
             if meta.is_symlink() && (follow || end < len) {
+                if no_symlinks {
+                    return Err(ELOOP);
+                }
                 links += 1;
                 if links > 40 {
                     return Err(ELOOP);
                 }
+                let is_magic = self.proc.executable(meta.inode).is_some()
+                    || procfs::cwd_pid(meta.inode).is_some()
+                    || procfs::root_link_pid(meta.inode).is_some()
+                    || procfs::decode_fd_entry(meta.inode).is_some();
+                if is_magic {
+                    if no_magic {
+                        return Err(ELOOP);
+                    }
+                    if beneath || in_root {
+                        return Err(EXDEV);
+                    }
+                }
                 if let Some(exe) = self.proc.executable(meta.inode) {
                     // A proc magic link refers to the held file, even when its
                     // old pathname has been unlinked or now names a new inode.
+                    if let Some(expected_fs) = start_fs
+                        && self.filesystem_id(exe.inode) != expected_fs
+                    {
+                        return Err(EXDEV);
+                    }
                     if end != len {
                         return Err(ENOTDIR);
                     }
@@ -1755,6 +1846,11 @@ impl FileState {
                 if let Some(pid) = procfs::cwd_pid(meta.inode) {
                     let table = self.process_table_for_pid(pid).ok_or(ENOENT)?;
                     let dir = self.processes[table].cwd;
+                    if let Some(expected_fs) = start_fs
+                        && self.filesystem_id(dir) != expected_fs
+                    {
+                        return Err(EXDEV);
+                    }
                     if end == len {
                         return self.metadata(fs, dir);
                     }
@@ -1765,6 +1861,11 @@ impl FileState {
                 if let Some(pid) = procfs::root_link_pid(meta.inode) {
                     if !self.has_live_pid(pid) {
                         return Err(ENOENT);
+                    }
+                    if let Some(expected_fs) = start_fs
+                        && self.filesystem_id(ext4::ROOT) != expected_fs
+                    {
+                        return Err(EXDEV);
                     }
                     if end == len {
                         return self.metadata(fs, ext4::ROOT);
@@ -1777,6 +1878,11 @@ impl FileState {
                     let (entry, open) = self.resolve_proc_fd_slot(table, generation, fd)?;
                     match open.object {
                         Object::Node(target) => {
+                            if let Some(expected_fs) = start_fs
+                                && self.filesystem_id(target) != expected_fs
+                            {
+                                return Err(EXDEV);
+                            }
                             if end < len {
                                 if !self.metadata(fs, target)?.is_directory() {
                                     return Err(ENOTDIR);
@@ -1791,6 +1897,11 @@ impl FileState {
                             return self.metadata(fs, target);
                         }
                         Object::Fifo(fifo_end) => {
+                            if let Some(expected_fs) = start_fs
+                                && self.filesystem_id(fifo_end.inode) != expected_fs
+                            {
+                                return Err(EXDEV);
+                            }
                             if end < len {
                                 return Err(ENOTDIR);
                             }
@@ -1822,7 +1933,15 @@ impl FileState {
                 len = size + rest;
                 cursor = 0;
                 if expanded[0] == b'/' {
-                    parent = ext4::ROOT;
+                    if beneath {
+                        return Err(EXDEV);
+                    }
+                    parent = root_inode;
+                    if let Some(expected_fs) = start_fs
+                        && self.filesystem_id(parent) != expected_fs
+                    {
+                        return Err(EXDEV);
+                    }
                 }
                 continue;
             }
@@ -2195,8 +2314,77 @@ impl FileState {
         mode: u16,
         tid: usize,
     ) -> IoResult {
-        let known = 3
-            | O_CREAT
+        self.open_impl::<U, R>(fs, dirfd, pointer, flags, mode, 0, tid)
+    }
+
+    fn openat2<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        dirfd: usize,
+        pointer: usize,
+        how_ptr: usize,
+        size: usize,
+        tid: usize,
+    ) -> IoResult {
+        if size < 24 {
+            return Err(EINVAL.into());
+        }
+        let mut raw = [0u8; 24];
+        U::load(how_ptr, &mut raw)?;
+        if size > 24 {
+            let mut extra = size - 24;
+            let mut off = 24usize;
+            let mut buf = [0u8; 64];
+            while extra > 0 {
+                let chunk = extra.min(buf.len());
+                let addr = how_ptr.checked_add(off).ok_or(EFAULT)?;
+                U::load(addr, &mut buf[..chunk])?;
+                if buf[..chunk].iter().any(|&b| b != 0) {
+                    return Err(E2BIG.into());
+                }
+                off += chunk;
+                extra -= chunk;
+            }
+        }
+        let flags_u64 = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let mode_u64 = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let resolve = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        if resolve & !RESOLVE_KNOWN != 0
+            || resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) == (RESOLVE_BENEATH | RESOLVE_IN_ROOT)
+        {
+            return Err(EINVAL.into());
+        }
+        let known = Self::known_open_flags() as u64;
+        if flags_u64 & !known != 0 {
+            return Err(EINVAL.into());
+        }
+        let flags = flags_u64 as usize;
+        if flags & O_PATH != 0 && flags & !(O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) != 0 {
+            return Err(EINVAL.into());
+        }
+        if flags & (O_CREAT | O_TMPFILE_BIT) != 0 {
+            if mode_u64 & !0o7777 != 0 {
+                return Err(EINVAL.into());
+            }
+        } else if mode_u64 != 0 {
+            return Err(EINVAL.into());
+        }
+        if resolve & RESOLVE_CACHED != 0 && flags & (O_CREAT | O_TRUNC | O_TMPFILE_BIT) != 0 {
+            return Err(EAGAIN.into());
+        }
+        self.open_impl::<U, R>(
+            fs,
+            dirfd as i32 as isize as usize,
+            pointer,
+            flags,
+            mode_u64 as u16,
+            resolve,
+            tid,
+        )
+    }
+
+    const fn known_open_flags() -> usize {
+        3 | O_CREAT
             | O_EXCL
             | O_NOCTTY
             | O_TRUNC
@@ -2212,7 +2400,31 @@ impl FileState {
             | O_LARGEFILE
             | O_SYNC
             | O_PATH
-            | O_TMPFILE_BIT;
+            | O_TMPFILE_BIT
+    }
+
+    fn dirfd_inode<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<u32> {
+        if fd as isize == AT_FDCWD {
+            return Ok(self.processes[self.active].cwd);
+        }
+        match self.open_file(fd)?.1.object {
+            Object::Node(inode) if self.metadata(fs, inode)?.is_directory() => Ok(inode),
+            _ => Err(ENOTDIR),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_impl<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        dirfd: usize,
+        pointer: usize,
+        flags: usize,
+        mode: u16,
+        resolve: u64,
+        tid: usize,
+    ) -> IoResult {
+        let known = Self::known_open_flags();
         if flags & !known != 0
             || (flags & O_PATH == 0 && flags & 3 == 3)
             || flags & (O_DIRECTORY | O_CREAT) == O_DIRECTORY | O_CREAT
@@ -2230,10 +2442,38 @@ impl FileState {
         }
         let mut path = [0; MAX_PATH];
         let path = U::path(pointer, &mut path)?;
-        let base = self.base(fs, dirfd, path)?;
+        let (base, options) =
+            if resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT | RESOLVE_NO_XDEV) != 0 {
+                let anchor = self.dirfd_inode(fs, dirfd)?;
+                let base = if path.starts_with('/') {
+                    if resolve & RESOLVE_IN_ROOT != 0 {
+                        anchor
+                    } else {
+                        ext4::ROOT
+                    }
+                } else {
+                    anchor
+                };
+                (
+                    base,
+                    ResolveOptions {
+                        flags: resolve,
+                        anchor,
+                    },
+                )
+            } else {
+                let base = self.base(fs, dirfd, path)?;
+                (
+                    base,
+                    ResolveOptions {
+                        flags: resolve,
+                        anchor: base,
+                    },
+                )
+            };
         if tmpfile {
             let fd = self.next_open_fd::<U>()?;
-            let dir = self.resolve(fs, base, path, true)?;
+            let dir = self.resolve_entry(fs, base, path, true, options, None, None, None)?;
             if !dir.is_directory() {
                 return Err(ENOTDIR.into());
             }
@@ -2261,6 +2501,7 @@ impl FileState {
             base,
             path,
             follow,
+            options,
             None,
             Some(&mut magic_target),
             Some(&mut resolved_name),
@@ -2269,7 +2510,35 @@ impl FileState {
             Ok(_) if exclusive => return Err(EEXIST.into()),
             Ok(file) => (file, false),
             Err(ENOENT) if !path_only && flags & O_CREAT != 0 && !path.is_empty() => {
-                let (parent, name) = self.parent_and_name(fs, dirfd, path, false, true)?;
+                let (parent, name) = if resolve == 0 {
+                    self.parent_and_name(fs, dirfd, path, false, true)?
+                } else {
+                    if path.ends_with('/') {
+                        return Err(EISDIR.into());
+                    }
+                    let trimmed = path.trim_end_matches('/');
+                    let (parent_path, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+                    let parent_meta = if parent_path.is_empty() {
+                        self.metadata(fs, base)?
+                    } else {
+                        self.resolve_entry(fs, base, parent_path, true, options, None, None, None)?
+                    };
+                    if !parent_meta.is_directory() {
+                        return Err(ENOTDIR.into());
+                    }
+                    if name.is_empty() || matches!(name, "." | "..") {
+                        return Err(if path.starts_with('/') && name.is_empty() {
+                            EEXIST.into()
+                        } else {
+                            EINVAL.into()
+                        });
+                    }
+                    if name.len() > 255 {
+                        return Err(ENAMETOOLONG.into());
+                    }
+                    self.check_writable_parent(parent_meta.inode, true)?;
+                    (parent_meta.inode, name.as_bytes())
+                };
                 // A dangling lower symlink may resolve to another parent. This
                 // profile does not create through it; it never shadows the link.
                 match self.lookup(fs, parent, name) {

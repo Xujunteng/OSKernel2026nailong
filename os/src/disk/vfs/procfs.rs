@@ -21,6 +21,7 @@ const FS: u32 = CPUINFO - 1;
 pub(super) const PIPE_MAX_SIZE: u32 = FS - 1;
 pub(super) const PIPE_USER_PAGES_SOFT: u32 = PIPE_MAX_SIZE - 1;
 pub(super) const LEASE_BREAK_TIME: u32 = PIPE_USER_PAGES_SOFT - 1;
+const VERSION: u32 = LEASE_BREAK_TIME - 1;
 // Boot-global sticky flags. Resetting the test workspace does not clear them.
 static TAINT: AtomicUsize = AtomicUsize::new(0);
 // Per-case resettable filesystem sysctls matching Linux defaults.
@@ -33,7 +34,7 @@ static LEASE_BREAK_TIME_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_LEASE_BREA
 // Reserve one directory and nine per-PID entries for each valid PID. The range
 // depends on the PID limit, independently of the open file-table capacity.
 const STRIDE: u32 = 10;
-const PID_FIRST: u32 = LEASE_BREAK_TIME - STRIDE * (PROC_PID_MAX as u32 - 1);
+const PID_FIRST: u32 = VERSION - STRIDE * (PROC_PID_MAX as u32 - 1);
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
 const EXE: u32 = 3;
@@ -61,7 +62,7 @@ fn dir_inode(pid: u32) -> u32 {
 
 fn pid_entry(inode: u32) -> Option<(u32, u32)> {
     let index = inode.checked_sub(PID_FIRST)?;
-    if inode >= LEASE_BREAK_TIME {
+    if inode >= VERSION {
         return None;
     }
     Some((index / STRIDE + 1, index % STRIDE))
@@ -365,6 +366,7 @@ impl Processes {
                 b".." => Ok(ext4::ROOT),
                 b"mounts" => Ok(MOUNTS),
                 b"cpuinfo" => Ok(CPUINFO),
+                b"version" => Ok(VERSION),
                 b"sys" => Ok(SYS),
                 b"self" if live_pid(current_pid) => Ok(SELF),
                 b"meminfo" if has_memory => Ok(MEMINFO),
@@ -533,7 +535,7 @@ impl Processes {
             ROOT => (0o40555, 3, 0),
             SYS => (0o40555, 4, 0),
             KERNEL | FS => (0o40555, 2, 0),
-            MOUNTS | MEMINFO | PID_MAX | CPUINFO => (0o100444, 1, 0),
+            MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION => (0o100444, 1, 0),
             TAINTED | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | LEASE_BREAK_TIME => (0o100644, 1, 0),
             SELF => (0o120777, 1, 0),
             _ if self.executable(inode).is_some() => (0o120777, 1, 0),
@@ -590,6 +592,7 @@ impl Processes {
             inode,
             MEMINFO
                 | CPUINFO
+                | VERSION
                 | PID_MAX
                 | TAINTED
                 | PIPE_MAX_SIZE
@@ -603,6 +606,7 @@ impl Processes {
             match inode {
                 MEMINFO => memory().write_meminfo(&mut out),
                 CPUINFO => write_cpuinfo(&mut out),
+                VERSION => writeln!(out, "Linux version 6.6.0-nailong (rustc) #1 SMP"),
                 PID_MAX => writeln!(out, "{PROC_PID_MAX}"),
                 PIPE_MAX_SIZE => writeln!(out, "{}", pipe_max_size()),
                 PIPE_USER_PAGES_SOFT => {
@@ -670,6 +674,7 @@ impl Processes {
                     self.has_pid(current_pid) || has_table_pid(current_pid),
                 ),
                 (CPUINFO, 8, b"cpuinfo", true),
+                (VERSION, 8, b"version", true),
             ]
         } else if dir == SYS {
             &[
@@ -1260,6 +1265,7 @@ impl FileState {
             MOUNTS => out.append(b"/proc/mounts"),
             MEMINFO => out.append(b"/proc/meminfo"),
             CPUINFO => out.append(b"/proc/cpuinfo"),
+            VERSION => out.append(b"/proc/version"),
             SYS => out.append(b"/proc/sys"),
             KERNEL => out.append(b"/proc/sys/kernel"),
             PID_MAX => out.append(b"/proc/sys/kernel/pid_max"),

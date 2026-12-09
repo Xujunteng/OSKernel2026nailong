@@ -283,3 +283,29 @@
 
 ### 4. 下一阶段计划
 - **阶段十二**：实现 `openat2`（系统调用 437）与可扩展 `struct open_how` 参数校验及 `RESOLVE_NO_XDEV`/`RESOLVE_NO_MAGICLINKS`/`RESOLVE_NO_SYMLINKS`/`RESOLVE_BENEATH`/`RESOLVE_IN_ROOT`/`RESOLVE_CACHED` 路径解析约束，定向验证 `openat201`–`03`。
+
+---
+
+## 阶段十二：实现 `openat2` 与 `RESOLVE_*` 路径解析约束及 `/proc/version`
+
+### 1. 本阶段实现的新功能
+- **`os/src/disk/vfs.rs`**：
+  - 接入系统调用 `437`（`openat2`，支持阻塞型 FIFO/lease 路径重试），实现可扩展 `struct open_how` 拷贝（`< 24` 返回 `EINVAL`、`> 24` 非零尾字节返回 `E2BIG`、`EFAULT` 检查）与严格的 `flags`/`mode`/`resolve` 校验（`O_PATH` 掩码限制、非创建模式要求 `mode == 0`、`RESOLVE_BENEATH | RESOLVE_IN_ROOT` 互斥、`RESOLVE_CACHED` 与创建/截断组合返回 `EAGAIN`）。
+  - 扩展 `resolve_entry` 与 `O_CREAT`/`O_TMPFILE` 解析链路支持 `ResolveOptions`：实现 `RESOLVE_NO_XDEV`（跨挂载点返回 `EXDEV`）、`RESOLVE_NO_MAGICLINKS`（禁止 `/proc/<pid>/{exe,cwd,root,fd/*}` magic link 返回 `ELOOP`）、`RESOLVE_NO_SYMLINKS`（禁止符号链接解析返回 `ELOOP`）、`RESOLVE_BENEATH`（禁止逃逸目录树返回 `EXDEV`）及 `RESOLVE_IN_ROOT`（以 `dirfd` 为根解析绝对路径与 `..`）。
+- **`os/src/disk/vfs/procfs.rs`**：
+  - 补齐 `/proc/version` 只读视图并在 `/proc` 目录项中列出，解除 `openat202` 对 `/proc/version` 的只读打开与符号链接验证阻塞。
+
+### 2. 新覆盖的官方测试用例
+- **`openat201`**：四列（RV/LA × musl/glibc）全部 `rc=0`（`16 TPASS / 0 TFAIL`）。
+- **`openat202`**：四列全部 `rc=0`（`9 TPASS / 0 TFAIL`）。
+- **`openat203`**：四列全部 `rc=0`（`9 TPASS / 0 TFAIL`）。
+- 关联守卫回归：`openat01`（`5 TPASS`）、`proc01`（`1 TPASS`）四列全部 `rc=0`。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **78/78 通过**（新增 `openat2_validates_open_how_and_resolve_constraints`，并同步更新 `proc_mount_shadows_a_lower_entry_and_enumerates_once` 目录枚举断言）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：本阶段目标测例（`openat201`–`03`）已全部四列通过，无剩余阻塞。
+- 注：以上均为 C 本地定向验证证据，不代表团队集成验收或正式比赛成绩。
+
+### 4. 下一阶段计划
+- **阶段十三**：实现 `FS_IOC_GETFLAGS` / `FS_IOC_SETFLAGS` 节点不可变/仅追加标志（`FS_IMMUTABLE_FL`、`FS_APPEND_FL`）及 `statx` 对应属性位同步，解除 `setxattr03` 与 `statx04` 等测例对不可变/仅追加文件语义的缺口并定向验证。

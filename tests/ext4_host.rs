@@ -2250,6 +2250,7 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
             (b"mounts", 8),
             (b"sys", 4),
             (b"cpuinfo", 8),
+            (b"version", 8),
         ],
     );
     entries(
@@ -4073,4 +4074,99 @@ fn memfd_create_seals_validation_and_procfs_target() {
     assert_eq!(call(25, [ne, 1034, 0, 0, 0, 0]), 0x20);
     assert_eq!(call(52, [ne, 0o755, 0, 0, 0, 0]), -1);
     assert_eq!(call(52, [ne, 0o600, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn openat2_validates_open_how_and_resolve_constraints() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(9).unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    let write_how = |addr: usize, flags: u64, mode: u64, resolve: u64| {
+        let mut buf = [0u8; 24];
+        buf[0..8].copy_from_slice(&flags.to_le_bytes());
+        buf[8..16].copy_from_slice(&mode.to_le_bytes());
+        buf[16..24].copy_from_slice(&resolve.to_le_bytes());
+        HostUser::store(addr, &buf).unwrap();
+    };
+
+    // Setup /tmp/o2_root/file and symlinks.
+    HostUser::store(0, b"/tmp/o2_root\0").unwrap();
+    assert_eq!(call(34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    let root_fd = call(56, [cwd, 0, 0o200000, 0, 0, 0]) as usize;
+    HostUser::store(0, b"/tmp/o2_root/file\0").unwrap();
+    let f = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call(57, [f, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(0, b"/tmp/o2_outside\0").unwrap();
+    let f = call(56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call(57, [f, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(0, b"file\0").unwrap();
+    HostUser::store(32, b"sym_rel\0").unwrap();
+    assert_eq!(call(36, [0, root_fd, 32, 0, 0, 0]), 0);
+    HostUser::store(0, b"/file\0").unwrap();
+    HostUser::store(32, b"sym_abs\0").unwrap();
+    assert_eq!(call(36, [0, root_fd, 32, 0, 0, 0]), 0);
+    HostUser::store(0, b"../o2_outside\0").unwrap();
+    HostUser::store(32, b"sym_esc\0").unwrap();
+    assert_eq!(call(36, [0, root_fd, 32, 0, 0, 0]), 0);
+
+    // Invalid size (< 24 -> EINVAL), non-zero extension (> 24 -> E2BIG), zero extension -> OK.
+    HostUser::store(0, b"file\0").unwrap();
+    write_how(64, 0, 0, 0);
+    assert_eq!(call(437, [root_fd, 0, 64, 16, 0, 0]), -22);
+    HostUser::store(88, &[0u8; 8]).unwrap();
+    let ok = call(437, [root_fd, 0, 64, 32, 0, 0]);
+    assert!(ok >= 0);
+    assert_eq!(call(57, [ok as usize, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(88, &[1u8; 8]).unwrap();
+    assert_eq!(call(437, [root_fd, 0, 64, 32, 0, 0]), -7); // E2BIG
+
+    // Strict mode/flags/resolve checks.
+    write_how(64, 0, 0o644, 0); // mode without O_CREAT/O_TMPFILE -> EINVAL
+    assert_eq!(call(437, [root_fd, 0, 64, 24, 0, 0]), -22);
+    write_how(64, 0o10000000 | 2, 0, 0); // O_PATH | O_RDWR -> EINVAL
+    assert_eq!(call(437, [root_fd, 0, 64, 24, 0, 0]), -22);
+    write_how(64, 0, 0, 0x08 | 0x10); // BENEATH | IN_ROOT -> EINVAL
+    assert_eq!(call(437, [root_fd, 0, 64, 24, 0, 0]), -22);
+    write_how(64, 0, 0, 0x100); // unknown resolve -> EINVAL
+    assert_eq!(call(437, [root_fd, 0, 64, 24, 0, 0]), -22);
+
+    // RESOLVE_NO_SYMLINKS blocks symlink traversal with ELOOP (-40).
+    HostUser::store(0, b"sym_rel\0").unwrap();
+    write_how(64, 0, 0, 0x04);
+    assert_eq!(call(437, [root_fd, 0, 64, 24, 0, 0]), -40);
+
+    // RESOLVE_BENEATH rejects .., absolute paths, and escaping symlinks with EXDEV (-18).
+    write_how(64, 0, 0, 0x08);
+    HostUser::store(0, b"../o2_outside\0").unwrap();
+    assert_eq!(call(437, [root_fd, 0, 64, 24, 0, 0]), -18);
+    HostUser::store(0, b"/tmp/o2_root/file\0").unwrap();
+    assert_eq!(call(437, [root_fd, 0, 64, 24, 0, 0]), -18);
+    HostUser::store(0, b"sym_esc\0").unwrap();
+    assert_eq!(call(437, [root_fd, 0, 64, 24, 0, 0]), -18);
+
+    // RESOLVE_IN_ROOT resolves /file and /../file and sym_abs inside root_fd.
+    write_how(64, 0, 0, 0x10);
+    for path in [b"/file\0".as_slice(), b"/../file\0", b"sym_abs\0"] {
+        HostUser::store(0, path).unwrap();
+        let fd = call(437, [root_fd, 0, 64, 24, 0, 0]);
+        assert!(fd >= 0);
+        assert_eq!(call(57, [fd as usize, 0, 0, 0, 0, 0]), 0);
+    }
+
+    // RESOLVE_NO_XDEV blocks crossing from root fs into /proc with EXDEV (-18).
+    HostUser::store(0, b"/proc/mounts\0").unwrap();
+    write_how(64, 0, 0, 0x01);
+    assert_eq!(call(437, [cwd, 0, 64, 24, 0, 0]), -18);
+
+    // RESOLVE_NO_MAGICLINKS blocks /proc/self/fd/<root_fd> with ELOOP (-40).
+    let magic = format!("/proc/self/fd/{root_fd}\0");
+    HostUser::store(0, magic.as_bytes()).unwrap();
+    write_how(64, 0, 0, 0x02);
+    assert_eq!(call(437, [cwd, 0, 64, 24, 0, 0]), -40);
 }
