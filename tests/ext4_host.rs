@@ -3833,3 +3833,56 @@ fn fallocate_supports_punch_hole_zero_collapse_insert_and_unshare_modes() {
     // UNSHARE_RANGE | KEEP_SIZE succeeds on RAM files.
     assert_eq!(call(47, [fd, 0x40 | 0x01, 0, 4096, 0, 0]), 0);
 }
+
+#[test]
+fn tee_duplicates_pipe_data_without_consuming_and_vmsplice_transfers_iovecs() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    assert_eq!(call(59, [0, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(59, [8, 0, 0, 0, 0, 0]), 0);
+    let (p1r, p1w, p2r, p2w) = USER.with_borrow(|u| {
+        (
+            i32::from_le_bytes(u[0..4].try_into().unwrap()) as usize,
+            i32::from_le_bytes(u[4..8].try_into().unwrap()) as usize,
+            i32::from_le_bytes(u[8..12].try_into().unwrap()) as usize,
+            i32::from_le_bytes(u[12..16].try_into().unwrap()) as usize,
+        )
+    });
+
+    // vmsplice write two user iovecs into pipe 1.
+    HostUser::store(64, b"hello-").unwrap();
+    HostUser::store(80, b"vmsplice").unwrap();
+    let mut iov = [0u8; 32];
+    iov[0..8].copy_from_slice(&64usize.to_le_bytes());
+    iov[8..16].copy_from_slice(&6usize.to_le_bytes());
+    iov[16..24].copy_from_slice(&80usize.to_le_bytes());
+    iov[24..32].copy_from_slice(&8usize.to_le_bytes());
+    HostUser::store(128, &iov).unwrap();
+    assert_eq!(call(75, [p1w, 128, 2, 0, 0, 0]), 14);
+
+    // Same-pipe tee returns EINVAL; non-pipe vmsplice returns EBADF.
+    assert_eq!(call(77, [p1r, p1w, 14, 0, 0, 0]), -22);
+    HostUser::store(200, b"/tmp/reg_vm\0").unwrap();
+    let reg = call(56, [cwd, 200, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call(75, [reg, 128, 1, 0, 0, 0]), -9);
+    assert_eq!(call(77, [reg, p2w, 14, 0, 0, 0]), -22);
+
+    // tee duplicates from pipe 1 into pipe 2 WITHOUT consuming pipe 1!
+    assert_eq!(call(77, [p1r, p2w, 14, 0, 0, 0]), 14);
+    assert_eq!(call(63, [p1r, 256, 14, 0, 0, 0]), 14);
+    USER.with_borrow(|u| assert_eq!(&u[256..270], b"hello-vmsplice"));
+
+    // vmsplice read from pipe 2 into user iovec.
+    let mut read_iov = [0u8; 16];
+    read_iov[0..8].copy_from_slice(&320usize.to_le_bytes());
+    read_iov[8..16].copy_from_slice(&14usize.to_le_bytes());
+    HostUser::store(300, &read_iov).unwrap();
+    assert_eq!(call(75, [p2r, 300, 1, 0, 0, 0]), 14);
+    USER.with_borrow(|u| assert_eq!(&u[320..334], b"hello-vmsplice"));
+}

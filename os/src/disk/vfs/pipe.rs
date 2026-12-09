@@ -595,4 +595,28 @@ impl Pipes {
     pub(super) fn has_writer(&self, index: usize) -> bool {
         self.queues[index].writers != 0
     }
+
+    pub(super) fn peek_at(&self, ram: &Ram, index: usize, skip: usize, output: &mut [u8]) -> usize {
+        let queue = &self.queues[index];
+        let avail = queue.count.saturating_sub(skip);
+        let target = avail.min(output.len());
+        if target == 0 {
+            return 0;
+        }
+        let abs_start = queue.head_off + skip;
+        let mut page_idx = abs_start / BLOCK;
+        let mut off = abs_start % BLOCK;
+        let mut copied = 0;
+        while copied < target {
+            let slot = queue.pages[page_idx];
+            let chunk = (BLOCK - off).min(target - copied);
+            ram.edit_pipe_page(slot, |page| {
+                output[copied..copied + chunk].copy_from_slice(&page[off..off + chunk]);
+            });
+            copied += chunk;
+            page_idx += 1;
+            off = 0;
+        }
+        copied
+    }
 }

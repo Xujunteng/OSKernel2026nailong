@@ -151,3 +151,28 @@
 
 ### 4. 下一阶段计划
 - **阶段七**：实现 `tee`（系统调用 77）与 `vmsplice`（系统调用 75），完善管道零消费复制与用户态 `iovec` 管道拼接（含双架构 `SIGPIPE`、`SPLICE_F_NONBLOCK` 及错误语义），定向验证 `tee01`、`tee02`、`vmsplice01`–`vmsplice04`。
+
+---
+
+## 阶段七：实现 `tee` 与 `vmsplice`
+
+### 1. 本阶段实现的新功能
+- **`os/src/disk/vfs/pipe.rs`、`os/src/disk/vfs/file_copy.rs`、`os/src/disk/vfs.rs`、`kernel/src/la_suite_process.rs`**：
+  - 在 `Pipes` 新增 `peek_at` 非消费偏移读取接口，支持从源管道指定偏移复制数据而不推进读游标。
+  - 在 `FileState::handles` 与 `syscall_may_block` 接入 `vmsplice`（75）与 `tee`（77），并在 LA `la_suite_process.rs` 将 75、77 纳入 `EPIPE` → `SIGPIPE` 投递集合（RV 侧已对所有 `EPIPE` 统一投递）。
+  - 实现 `FileState::tee`：校验双端为不同管道/FIFO（非管道或同管道返回 `EINVAL`，写向无读者管道返回 `EPIPE`，支持 `SPLICE_F_NONBLOCK`/`O_NONBLOCK` 与阻塞重试）。
+  - 实现 `FileState::vmsplice`：支持管道写端（用户态 `iovec` → 管道）与读端（管道 → 用户态 `iovec`）双向传输，校验非管道返回 `EBADF`、`nr_segs > 1024` 返回 `EINVAL`、满/空管道阻塞与非阻塞 `EAGAIN`、部分成功与 `EFAULT` 语义。
+
+### 2. 新覆盖的官方测试用例
+- **6 项官方 LTP 用例四列（RV/LA × musl/glibc）全部转 `rc=0`（新增 24 次通过执行）**：
+  - `tee01`（`1 TPASS`）、`tee02`（`3 TPASS`）；
+  - `vmsplice01`（`1 TPASS`）、`vmsplice02`（`3 TPASS`）、`vmsplice03`（`1 TPASS`）、`vmsplice04`（`2 TPASS`，覆盖 `SPLICE_F_NONBLOCK` `EAGAIN` 与阻塞等待）。
+- 关联守卫回归：`splice01`（`1 TPASS`）四列全部 `rc=0`，零回归。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **73/73 通过**（新增 `tee_duplicates_pipe_data_without_consuming_and_vmsplice_transfers_iovecs`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：`tee` 与 `vmsplice` 的目标官方 LTP 用例全部通过，无剩余阻塞项。
+
+### 4. 下一阶段计划
+- **阶段八**：实现 `fadvise64`（系统调用 223）与 `sync_file_range`（系统调用 84），补齐参数/偏移/标志/管道与套接字 `ESPIPE`/`EBADF`/`EINVAL` 语义及 EXT4 预读联动，定向验证 `posix_fadvise01`–`04`（含 `_64`）与 `sync_file_range01`–`02`。

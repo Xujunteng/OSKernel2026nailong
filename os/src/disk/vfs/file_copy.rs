@@ -521,6 +521,211 @@ impl FileState {
         }
         Ok(done)
     }
+
+    #[inline(never)]
+    pub(super) fn tee(&mut self, [fd_in, fd_out, len, flags, _, _]: [usize; 6]) -> IoResult {
+        const SPLICE_F_NONBLOCK: usize = 2;
+        const EPIPE: isize = -32;
+        let (_, in_file) = self.open_file(fd_in as u32 as usize)?;
+        let (out_slot, out_file) = self.open_file(fd_out as u32 as usize)?;
+        if in_file.flags & super::O_PATH != 0
+            || out_file.flags & super::O_PATH != 0
+            || in_file.flags & 3 == 1
+            || out_file.flags & 3 == 0
+        {
+            return Err(EBADF.into());
+        }
+        let in_pipe = match in_file.object {
+            Object::PipeRead(q) => Some(q),
+            Object::Fifo(end) if end.access != 1 => Some(end.queue),
+            _ => None,
+        };
+        let out_pipe = match out_file.object {
+            Object::PipeWrite(q) => Some(q),
+            Object::Fifo(end) if end.access != 0 => Some(end.queue),
+            _ => None,
+        };
+        let (Some(iq), Some(oq)) = (in_pipe, out_pipe) else {
+            return Err(EINVAL.into());
+        };
+        if iq == oq {
+            return Err(EINVAL.into());
+        }
+        let want = len.min(MAX_RW_COUNT);
+        if want == 0 {
+            return Ok(0);
+        }
+        if !self.pipes.has_reader(oq) {
+            return Err(EPIPE.into());
+        }
+        let nonblock = flags & SPLICE_F_NONBLOCK != 0;
+        let in_nb = nonblock || in_file.flags & O_NONBLOCK != 0;
+        let out_nb = nonblock || out_file.flags & O_NONBLOCK != 0;
+        let queued = self.pipes.queued(iq);
+        if queued == 0 {
+            if !self.pipes.has_writer(iq) {
+                return Ok(0);
+            }
+            return Err(if in_nb {
+                EAGAIN.into()
+            } else {
+                IoError::WouldBlock
+            });
+        }
+        let free = self.pipes.free_space(oq);
+        if free == 0 {
+            return Err(if out_nb {
+                EAGAIN.into()
+            } else {
+                IoError::WouldBlock
+            });
+        }
+        let todo = want.min(queued).min(free);
+        let mut buf = [0u8; ram::BLOCK];
+        let mut done = 0usize;
+        while done < todo {
+            let chunk = (todo - done).min(buf.len());
+            let got = self
+                .pipes
+                .peek_at(&self.ram.borrow(), iq, done, &mut buf[..chunk]);
+            if got == 0 {
+                break;
+            }
+            let pushed =
+                self.pipes
+                    .push(&mut self.ram.borrow_mut(), oq, &buf[..got], out_nb, true)?;
+            done += pushed;
+            if pushed < got {
+                break;
+            }
+        }
+        if done != 0 {
+            let _ = out_slot;
+        }
+        Ok(done)
+    }
+
+    #[inline(never)]
+    pub(super) fn vmsplice<U: User>(
+        &mut self,
+        [fd, iov_ptr, nr_segs, flags, _, _]: [usize; 6],
+    ) -> IoResult {
+        const SPLICE_F_NONBLOCK: usize = 2;
+        const EPIPE: isize = -32;
+        const UIO_MAXIOV: usize = 1024;
+        let (_, file) = self.open_file(fd as u32 as usize)?;
+        if file.flags & super::O_PATH != 0 {
+            return Err(EBADF.into());
+        }
+        let (queue, writing) = match file.object {
+            Object::PipeWrite(q) => (q, true),
+            Object::PipeRead(q) => (q, false),
+            Object::Fifo(end) => (end.queue, end.access != 0),
+            _ => return Err(EBADF.into()),
+        };
+        if nr_segs > UIO_MAXIOV {
+            return Err(EINVAL.into());
+        }
+        if nr_segs == 0 {
+            return Ok(0);
+        }
+        if writing && !self.pipes.has_reader(queue) {
+            return Err(EPIPE.into());
+        }
+        let nonblock = (flags & SPLICE_F_NONBLOCK != 0) || (file.flags & O_NONBLOCK != 0);
+        let mut total = 0usize;
+        let mut buf = [0u8; ram::BLOCK];
+        for i in 0..nr_segs {
+            let mut raw = [0u8; 16];
+            if let Err(err) = U::load(iov_ptr.wrapping_add(i * 16), &mut raw) {
+                return if total != 0 {
+                    Ok(total)
+                } else {
+                    Err(err.into())
+                };
+            }
+            let base = usize::from_le_bytes(raw[..8].try_into().unwrap());
+            let seg_len = usize::from_le_bytes(raw[8..16].try_into().unwrap());
+            if seg_len == 0 {
+                continue;
+            }
+            let remaining_cap = MAX_RW_COUNT.saturating_sub(total);
+            if remaining_cap == 0 {
+                break;
+            }
+            let mut seg_done = 0usize;
+            let seg_target = seg_len.min(remaining_cap);
+            while seg_done < seg_target {
+                let step = (seg_target - seg_done).min(buf.len());
+                if writing {
+                    let free = self.pipes.free_space(queue);
+                    if free == 0 {
+                        if total != 0 {
+                            return Ok(total);
+                        }
+                        if !self.pipes.has_reader(queue) {
+                            return Err(EPIPE.into());
+                        }
+                        return Err(if nonblock {
+                            EAGAIN.into()
+                        } else {
+                            IoError::WouldBlock
+                        });
+                    }
+                    let want = step.min(free);
+                    if let Err(err) = U::load(base.wrapping_add(seg_done), &mut buf[..want]) {
+                        return if total != 0 {
+                            Ok(total)
+                        } else {
+                            Err(err.into())
+                        };
+                    }
+                    match self.pipes.push(
+                        &mut self.ram.borrow_mut(),
+                        queue,
+                        &buf[..want],
+                        nonblock,
+                        true,
+                    ) {
+                        Ok(n) => {
+                            total += n;
+                            seg_done += n;
+                            if n < want {
+                                return Ok(total);
+                            }
+                        }
+                        Err(err) => {
+                            return if total != 0 { Ok(total) } else { Err(err) };
+                        }
+                    }
+                } else {
+                    let got =
+                        match self
+                            .pipes
+                            .peek(&self.ram.borrow(), queue, &mut buf[..step], nonblock)
+                        {
+                            Ok(0) => return Ok(total),
+                            Ok(n) => n,
+                            Err(err) => return if total != 0 { Ok(total) } else { Err(err) },
+                        };
+                    if let Err(err) = U::store(base.wrapping_add(seg_done), &buf[..got]) {
+                        return if total != 0 {
+                            Ok(total)
+                        } else {
+                            Err(err.into())
+                        };
+                    }
+                    self.pipes.consume(&mut self.ram.borrow_mut(), queue, got);
+                    total += got;
+                    seg_done += got;
+                    if got < step {
+                        return Ok(total);
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
 }
 
 fn copy_offset<U: User>(pointer: usize, cursor: u64) -> Result<u64> {

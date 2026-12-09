@@ -1349,7 +1349,7 @@ pub(super) fn run(
                         Some(outcome.value)
                     };
                     if let Some(value) = value {
-                        if value == -32 && matches!(id, 64 | 66 | 76) {
+                        if value == -32 && matches!(id, 64 | 66 | 75 | 76 | 77) {
                             let tgid = tasks.slots[tasks.slots[active].group].id.pid;
                             let _ = tasks.send_signal(active, 13, SignalInfo::process(tgid));
                         }

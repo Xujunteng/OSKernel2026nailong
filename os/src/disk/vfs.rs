@@ -703,7 +703,7 @@ impl FileState {
                 | 59
                 | 61..=71
                 | 73
-                | 76
+                | 75..=77
                 | 78..=83
                 | 88
                 | 166
@@ -791,7 +791,9 @@ impl FileState {
                 Some(result) => result,
                 None => self.open::<U, R>(fs, a, b, c, d as u16, tid),
             },
+            75 => self.vmsplice::<U>(args),
             76 => self.splice::<U, R>(fs, args),
+            77 => self.tee(args),
             63 | 64 | 67 | 68 => self.io::<U, R>(
                 fs,
                 a,
