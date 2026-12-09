@@ -282,11 +282,44 @@ impl LocalFdWait {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OpenName {
+    parent: u32,
+    name: [u8; 128],
+    len: u8,
+}
+
+impl OpenName {
+    const EMPTY: Self = Self {
+        parent: 0,
+        name: [0; 128],
+        len: 0,
+    };
+
+    fn from_parts(parent: u32, name: &[u8]) -> Self {
+        let mut entry = Self::EMPTY;
+        if name.len() <= entry.name.len() {
+            entry.parent = parent;
+            entry.len = name.len() as u8;
+            entry.name[..name.len()].copy_from_slice(name);
+        }
+        entry
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MagicTarget {
+    Node(OpenName),
+    NonNode(Object),
+}
+
 pub(crate) struct FileState {
     workspace: Option<&'static str>,
     processes: [ProcessFiles; MAX_FILE_TABLES],
+    slot_generations: [u8; MAX_FILE_TABLES],
     active: usize,
     files: [Option<OpenFile>; MAX_OPEN_FILES],
+    open_names: [OpenName; MAX_OPEN_FILES],
     ram: &'static RamStorage,
     file_truncation: Option<(u64, usize)>,
     vm_memory: Option<fn() -> memory::MemoryPages>,
@@ -307,9 +340,11 @@ impl FileState {
     pub(crate) const fn new(ram: &'static RamStorage) -> Self {
         Self {
             processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
+            slot_generations: [0; MAX_FILE_TABLES],
             active: 0,
             workspace: None,
             files: [None; MAX_OPEN_FILES],
+            open_names: [OpenName::EMPTY; MAX_OPEN_FILES],
             ram,
             file_truncation: None,
             vm_memory: None,
@@ -505,6 +540,8 @@ impl FileState {
         self.leases.reset();
         self.proc.reset();
         self.processes.fill(ProcessFiles::EMPTY);
+        self.slot_generations[0] =
+            ((u32::from(self.slot_generations[0]) + 1) % procfs::FD_GENERATIONS) as u8;
         self.active = 0;
         self.processes[0].pid = UNBOUND_PID;
         self.processes[0].cwd = cwd;
@@ -512,6 +549,7 @@ impl FileState {
         #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         crate::ipv4::reset();
         self.files.fill(None);
+        self.open_names.fill(OpenName::EMPTY);
         for (fd, object) in [Object::Stdin, Object::Console, Object::Console]
             .into_iter()
             .enumerate()
@@ -580,6 +618,8 @@ impl FileState {
         }
         let cwd = self.processes[self.active].cwd;
         self.processes[self.active] = ProcessFiles::EMPTY;
+        self.slot_generations[self.active] =
+            ((u32::from(self.slot_generations[self.active]) + 1) % procfs::FD_GENERATIONS) as u8;
         if let Some(exe) = self.proc.drop_executable(self.active) {
             self.collect_dentry(exe.entry, exe.inode);
         }
@@ -1000,6 +1040,7 @@ impl FileState {
             async_owner: lease::AsyncOwner::NONE,
             async_sig: 0,
         });
+        self.open_names[slot] = OpenName::EMPTY;
         self.processes[self.active].descriptors[fd] = Some(Fd::new(slot, flags & O_CLOEXEC != 0));
         slot
     }
@@ -1352,7 +1393,7 @@ impl FileState {
         } else if inode == rtc::DEV || rtc::device_number(inode).is_some() {
             Ok(rtc::metadata(inode))
         } else if procfs::is_proc(inode) {
-            self.proc.metadata(inode)
+            self.proc_metadata(inode)
         } else if inode >= FIRST_INODE {
             self.ram.borrow().metadata(inode)
         } else if let Some(file) = self.directory_index.borrow().cached_file(inode) {
@@ -1429,11 +1470,7 @@ impl FileState {
             if !self.metadata(fs, parent)?.is_directory() {
                 return Err(ENOTDIR);
             }
-            return self.metadata(
-                fs,
-                self.proc
-                    .lookup(parent, name, self.vm_memory.is_some(), self.proc_pid())?,
-            );
+            return self.metadata(fs, self.proc_lookup(parent, name)?);
         }
         if parent >= FIRST_INODE
             || parent == rtc::DEV
@@ -1495,7 +1532,7 @@ impl FileState {
         path: &str,
         follow: bool,
     ) -> Result<Metadata> {
-        self.resolve_entry(fs, base, path, follow, None)
+        self.resolve_entry(fs, base, path, follow, None, None, None)
     }
 
     pub(crate) fn exec_identity<R: ReadAt>(
@@ -1516,6 +1553,8 @@ impl FileState {
             path,
             true,
             Some(&mut identity),
+            None,
+            None,
         )?;
         if !meta.is_file() || meta.mode & 0o111 == 0 {
             return Err(-13);
@@ -1523,6 +1562,7 @@ impl FileState {
         Ok(identity)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_entry<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
@@ -1530,6 +1570,8 @@ impl FileState {
         path: &str,
         follow: bool,
         identity: Option<&mut ExecIdentity>,
+        magic_target: Option<&mut Option<MagicTarget>>,
+        open_name: Option<&mut OpenName>,
     ) -> Result<Metadata> {
         if path.is_empty() {
             return Err(ENOENT);
@@ -1582,6 +1624,61 @@ impl FileState {
                     }
                     return self.metadata(fs, exe.inode);
                 }
+                if let Some(pid) = procfs::cwd_pid(meta.inode) {
+                    let table = self.process_table_for_pid(pid).ok_or(ENOENT)?;
+                    let dir = self.processes[table].cwd;
+                    if end == len {
+                        return self.metadata(fs, dir);
+                    }
+                    parent = dir;
+                    cursor = end + 1;
+                    continue;
+                }
+                if let Some(pid) = procfs::root_link_pid(meta.inode) {
+                    if !self.has_live_pid(pid) {
+                        return Err(ENOENT);
+                    }
+                    if end == len {
+                        return self.metadata(fs, ext4::ROOT);
+                    }
+                    parent = ext4::ROOT;
+                    cursor = end + 1;
+                    continue;
+                }
+                if let Some((table, generation, fd)) = procfs::decode_fd_entry(meta.inode) {
+                    let (entry, open) = self.resolve_proc_fd_slot(table, generation, fd)?;
+                    match open.object {
+                        Object::Node(target) => {
+                            if end < len {
+                                if !self.metadata(fs, target)?.is_directory() {
+                                    return Err(ENOTDIR);
+                                }
+                                parent = target;
+                                cursor = end + 1;
+                                continue;
+                            }
+                            if let Some(magic) = magic_target {
+                                *magic = Some(MagicTarget::Node(self.open_names[entry.slot()]));
+                            }
+                            return self.metadata(fs, target);
+                        }
+                        Object::Fifo(fifo_end) => {
+                            if end < len {
+                                return Err(ENOTDIR);
+                            }
+                            return self.metadata(fs, fifo_end.inode);
+                        }
+                        other => {
+                            if end < len {
+                                return Err(ENOTDIR);
+                            }
+                            if let Some(magic) = magic_target {
+                                *magic = Some(MagicTarget::NonNode(other));
+                            }
+                            return self.fd_metadata_for(fs, entry.slot(), open);
+                        }
+                    }
+                }
                 let rest = len - end;
                 let mut target = [0; MAX_PATH];
                 let size = self.link_target(fs, meta, &mut target[..MAX_PATH - rest])?;
@@ -1602,6 +1699,9 @@ impl FileState {
                 continue;
             }
             if end == len {
+                if let Some(open_name) = open_name {
+                    *open_name = OpenName::from_parts(parent, name);
+                }
                 if let Some(identity) = identity {
                     identity.inode = meta.inode;
                     identity.entry = if meta.inode >= FIRST_INODE {
@@ -1951,7 +2051,17 @@ impl FileState {
         let exclusive = !path_only && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
         let follow = flags & O_NOFOLLOW == 0 && !exclusive;
         let fd = self.next_open_fd::<U>()?;
-        let result = self.resolve(fs, base, path, follow);
+        let mut magic_target = None;
+        let mut resolved_name = OpenName::EMPTY;
+        let result = self.resolve_entry(
+            fs,
+            base,
+            path,
+            follow,
+            None,
+            Some(&mut magic_target),
+            Some(&mut resolved_name),
+        );
         let (file, created) = match result {
             Ok(_) if exclusive => return Err(EEXIST.into()),
             Ok(file) => (file, false),
@@ -1976,19 +2086,68 @@ impl FileState {
                         U::realtime(),
                     )?
                 };
+                resolved_name = OpenName::from_parts(parent, name);
                 (self.metadata(fs, inode)?, true)
             }
             Err(error) => return Err(error.into()),
         };
+        if let Some(MagicTarget::NonNode(object)) = magic_target {
+            if flags & O_DIRECTORY != 0 {
+                return Err(ENOTDIR.into());
+            }
+            let status = if path_only {
+                flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            } else {
+                flags & !(O_CREAT | O_EXCL | O_TRUNC)
+            };
+            let target = match object {
+                Object::PipeRead(q) | Object::PipeWrite(q) => {
+                    let reader = if path_only {
+                        matches!(object, Object::PipeRead(_))
+                    } else {
+                        match flags & 3 {
+                            0 => true,
+                            1 => false,
+                            _ => matches!(object, Object::PipeRead(_)),
+                        }
+                    };
+                    self.pipes.reopen(q, reader);
+                    if reader {
+                        Object::PipeRead(q)
+                    } else {
+                        Object::PipeWrite(q)
+                    }
+                }
+                Object::Stdin | Object::Console => {
+                    if !path_only && flags & 3 != 0 {
+                        Object::Console
+                    } else if path_only {
+                        object
+                    } else {
+                        Object::Stdin
+                    }
+                }
+                Object::UnixStream(_) => return Err(ENXIO.into()),
+                #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+                Object::Socket(_) => return Err(ENXIO.into()),
+                Object::Node(_) | Object::Fifo(_) => unreachable!(),
+            };
+            self.install(fd, target, status);
+            return Ok(fd);
+        }
+        if let Some(MagicTarget::Node(open_name)) = magic_target {
+            resolved_name = open_name;
+        }
         if path_only {
             if flags & O_DIRECTORY != 0 && !file.is_directory() {
                 return Err(ENOTDIR.into());
             }
-            self.install(
+            let slot = self.install(
                 fd,
                 Object::Node(file.inode),
                 flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC),
             );
+            self.open_names[slot] = resolved_name;
             return Ok(fd);
         }
         if file.is_symlink() {
@@ -2011,6 +2170,7 @@ impl FileState {
             }
             let slot = self.install(fd, Object::Node(file.inode), status);
             self.files[slot].as_mut().expect("open description").device = Some(device);
+            self.open_names[slot] = resolved_name;
             return Ok(fd);
         }
         if flags & (3 | O_TRUNC) != 0 {
@@ -2038,7 +2198,8 @@ impl FileState {
         if flags & O_TRUNC != 0 && !writable_sysctl {
             self.resize_node::<U, R>(fs, file.inode, 0)?;
         }
-        self.install(fd, Object::Node(file.inode), status);
+        let slot = self.install(fd, Object::Node(file.inode), status);
+        self.open_names[slot] = resolved_name;
         Ok(fd)
     }
 
@@ -2105,7 +2266,7 @@ impl FileState {
                 } else if directory == rtc::DEV {
                     (b"dev".as_slice(), ext4::ROOT)
                 } else if procfs::is_proc(directory) {
-                    self.proc.dir_name(directory, &mut pid_name)?
+                    self.proc_dir_name(directory, &mut pid_name)?
                 } else {
                     ram = self.ram.borrow();
                     (
@@ -2552,10 +2713,10 @@ impl FileState {
         } else if let Some(file) = self.runtime_file(inode) {
             Ok(file.read(offset, output))
         } else if procfs::is_mounts(inode) {
-            self.proc.metadata(inode)?;
+            self.proc_metadata(inode)?;
             self.read_mounts(fs, offset, output)
         } else if procfs::is_proc(inode) {
-            self.proc.read(inode, offset, output, || self.memory())
+            self.proc_read(fs, inode, offset, output)
         } else if inode >= FIRST_INODE {
             self.ram.borrow().read(inode, offset, output)
         } else {
@@ -2738,13 +2899,7 @@ impl FileState {
                     .borrow_mut()
                     .directory(fs.storage(), inode, next, parent, &mut emit)?;
         } else if procfs::is_proc(inode) {
-            next = self.proc.entries(
-                inode,
-                next,
-                self.vm_memory.is_some(),
-                self.proc_pid(),
-                &mut emit,
-            );
+            next = self.proc_entries(inode, next, &mut emit);
         } else if inode == rtc::DEV {
             if next == 0 && emit(inode, 4, b".", 1) {
                 next = 1;
@@ -2865,6 +3020,15 @@ impl FileState {
 
     fn fd_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Metadata> {
         let (slot, file) = self.open_file(fd)?;
+        self.fd_metadata_for(fs, slot, file)
+    }
+
+    fn fd_metadata_for<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        slot: usize,
+        file: OpenFile,
+    ) -> Result<Metadata> {
         match file.object {
             Object::Node(inode) => self.metadata(fs, inode),
             Object::Fifo(end) => self.metadata(fs, end.inode),
@@ -2911,11 +3075,36 @@ impl FileState {
         if !meta.is_symlink() {
             return Err(EINVAL);
         }
-        if let Some(result) = self.proc.self_target(meta.inode, self.proc_pid(), output) {
+        if let Some(result) = self.proc.self_target(
+            meta.inode,
+            self.proc_pid(),
+            self.has_live_pid(self.proc_pid()),
+            output,
+        ) {
             return result;
         }
         if let Some(exe) = self.proc.executable(meta.inode) {
             return self.exe_path(fs, exe, output);
+        }
+        if let Some(pid) = procfs::cwd_pid(meta.inode) {
+            let table = self.process_table_for_pid(pid).ok_or(ENOENT)?;
+            let mut path = [0; MAX_PATH];
+            let start = self.directory_path(fs, self.processes[table].cwd, &mut path, true)?;
+            let bytes = &path[start..path.len() - 1];
+            let dst = output.get_mut(..bytes.len()).ok_or(ENAMETOOLONG)?;
+            dst.copy_from_slice(bytes);
+            return Ok(bytes.len());
+        }
+        if let Some(pid) = procfs::root_link_pid(meta.inode) {
+            if !self.has_live_pid(pid) {
+                return Err(ENOENT);
+            }
+            let dst = output.get_mut(..1).ok_or(ENAMETOOLONG)?;
+            dst[0] = b'/';
+            return Ok(1);
+        }
+        if let Some((table, generation, fd)) = procfs::decode_fd_entry(meta.inode) {
+            return self.proc_fd_link_target(fs, table, generation, fd, output);
         }
         if meta.size > output.len() as u64 {
             return Err(ENAMETOOLONG);

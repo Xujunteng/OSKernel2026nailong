@@ -1,0 +1,32 @@
+# C 第二阶段持续开发记录（基于 main `6a1e000`）
+
+个人开发分支：`feat/c-2700-stage2`（基线 `origin/main` = `6a1e000`，即 PR #53 合并后的主线）。
+
+验证环境：Rust `1.99.1`（`--locked --offline`）、QEMU `9.2.1`、RV OpenSBI v1.7、只读历史原盘 `pre-20250615`（`sdcard-rv.img` / `sdcard-la.img`）。本记录中的所有 LTP 通过数均为 C 本地定向验证证据，不代表全队集成验收或正式评测成绩。
+
+---
+
+## 阶段一：实现 procfs 文件描述符视图
+
+### 1. 本阶段实现的新功能
+- **`os/src/disk/vfs/procfs.rs`、`os/src/disk/vfs.rs`、`os/src/disk/vfs/pipe.rs`**：
+  - 扩展 `/proc/<pid>/` 与 `/proc/self/` 视图，新增 `fd/`、`fdinfo/`、`cwd`、`root` 目录与魔法链接条目，使用与进程槽位代数绑定的独立 inode 空间，避免进程退出并复用槽位后的陈旧 inode 误匹配。
+  - 实现 `/proc/<pid>/fd` 与 `/proc/<pid>/fdinfo` 的 `getdents64` 枚举、规范十进制 fd 名称解析与 `chdir` + `getcwd` 路径回溯。
+  - 实现 `/proc/<pid>/fd/<n>` 的 `lstat`（反映打开访问模式）、`readlink`/`readlinkat`（支持 RAM/EXT4/FAT/设备/procfs 真实路径、已 unlink 文件 ` (deleted)` 后缀、`pipe:[ino]`、`socket:[ino]`、`/dev/console`）以及魔法链接跟踪（`stat`、`open` 重开已 unlink 文件或管道、穿越目录 fd、套接字重开返回 `ENXIO`）。
+  - 实现 `/proc/<pid>/fdinfo/<n>` 的只读 `pos`、`flags`（含 `O_CLOEXEC`）、`mnt_id` 与 `ino` 输出。
+  - 将管道读/写端状态由布尔标志升级为引用计数（`readers`/`writers`）并新增 `Pipes::reopen`，保证经 `/proc/self/fd/<n>` 重开管道后各端生命周期独立。
+
+### 2. 新覆盖的官方测试用例
+- **`proc01`**：全量递归遍历 `/proc`（含 `/proc/<pid>/fd`、`fdinfo`、`cwd`、`root`），四列（RV/LA × musl/glibc）全部 `rc=0`（`1 TPASS / 0 TFAIL / 0 TBROK`）。
+- 关联守卫回归：`dup06`、`dup07`、`dup207`、`dup3_01`、`dup3_02`、`statx01`、`statx02`、`statx03` 四列全部 `rc=0`。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **67/67 通过**（新增 `procfs_fd_fdinfo_cwd_and_root_expose_live_descriptors_and_magic_links`，覆盖 `cwd`/`root`/`fd`/`fdinfo`、`readlink`、已删除文件重开、管道重开、套接字 `ENXIO`、`getdents64`、`getcwd` 及进程退出槽位复用后陈旧 `fdinfo` 返回 `ENOENT`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 定向双架构 LTP：`proc01` 及上述 8 项守卫用例四列全部通过。
+- 基线诊断与剩余问题：
+  - `fchdir01`、`fchdir02` 当前在四列返回 `ENOSYS (38)`，待阶段二实现；
+  - `open14`、`openat03` 当前因缺少 `O_TMPFILE` 返回 `EINVAL (22)`，待阶段五实现（已具备 `/proc/self/fd/<n>` 魔法链接前置能力）。
+
+### 4. 下一阶段计划
+- **阶段二**：实现 `fchdir`（系统调用 50），补齐目录 fd 校验（含 `O_PATH` 目录 fd、`EBADF`、`ENOTDIR`），定向验证 `fchdir01`、`fchdir02`、`fchdir03`。

@@ -3406,3 +3406,145 @@ fn direct_ram_write_user_handles_multipage_partial_faults_and_holes() {
         assert_eq!(&m[24576..24576 + 9000], &m[100..100 + 9000]);
     });
 }
+
+#[test]
+fn procfs_fd_fdinfo_cwd_and_root_expose_live_descriptors_and_magic_links() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(12).unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    // Create a RAM directory and a file, open a pipe and a Unix stream pair.
+    HostUser::store(0, b"/tmp/fd_dir\0").unwrap();
+    assert_eq!(call(34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    HostUser::store(32, b"/tmp/fd_dir/note\0").unwrap();
+    let file_fd = call(56, [cwd, 32, 0o102 | 0o2000000, 0o644, 0, 0]) as usize;
+    HostUser::store(64, b"hello-fd").unwrap();
+    assert_eq!(call(64, [file_fd, 64, 8, 0, 0, 0]), 8);
+    assert_eq!(call(59, [96, 0, 0, 0, 0, 0]), 0);
+    let (pr, pw) = USER.with_borrow(|u| {
+        (
+            i32::from_le_bytes(u[96..100].try_into().unwrap()) as usize,
+            i32::from_le_bytes(u[100..104].try_into().unwrap()) as usize,
+        )
+    });
+    assert_eq!(call(199, [1, 1, 0, 112, 0, 0]), 0); // socketpair AF_UNIX SOCK_STREAM
+    let sock_fd =
+        USER.with_borrow(|u| i32::from_le_bytes(u[112..116].try_into().unwrap()) as usize);
+
+    // /proc/self/cwd and /proc/self/root readlink & magic traversal.
+    assert_eq!(call(49, [0, 0, 0, 0, 0, 0]), 0); // chdir("/tmp/fd_dir")
+    HostUser::store(128, b"/proc/self/cwd\0").unwrap();
+    let len = call(78, [cwd, 128, 256, 128, 0, 0]) as usize;
+    USER.with_borrow(|u| assert_eq!(&u[256..256 + len], b"/tmp/fd_dir"));
+    HostUser::store(160, b"/proc/self/root\0").unwrap();
+    let len = call(78, [cwd, 160, 256, 128, 0, 0]) as usize;
+    USER.with_borrow(|u| assert_eq!(&u[256..256 + len], b"/"));
+    HostUser::store(192, b"/proc/self/cwd/note\0").unwrap();
+    let via_cwd = call(56, [cwd, 192, 0, 0, 0, 0]);
+    assert!(via_cwd >= 0);
+    assert_eq!(call(57, [via_cwd as usize, 0, 0, 0, 0, 0]), 0);
+
+    // readlink /proc/self/fd/<file_fd>, pipe, socket, console.
+    let path_str = format!("/proc/self/fd/{file_fd}\0");
+    HostUser::store(400, path_str.as_bytes()).unwrap();
+    let len = call(78, [cwd, 400, 512, 128, 0, 0]) as usize;
+    USER.with_borrow(|u| assert_eq!(&u[512..512 + len], b"/tmp/fd_dir/note"));
+
+    let pipe_str = format!("/proc/self/fd/{pr}\0");
+    HostUser::store(440, pipe_str.as_bytes()).unwrap();
+    let len = call(78, [cwd, 440, 512, 128, 0, 0]) as usize;
+    USER.with_borrow(|u| assert!(u[512..512 + len].starts_with(b"pipe:[")));
+
+    let sock_str = format!("/proc/self/fd/{sock_fd}\0");
+    HostUser::store(480, sock_str.as_bytes()).unwrap();
+    let len = call(78, [cwd, 480, 512, 128, 0, 0]) as usize;
+    USER.with_borrow(|u| assert!(u[512..512 + len].starts_with(b"socket:[")));
+    // Opening a socket via /proc/self/fd/<sock> returns ENXIO.
+    assert_eq!(call(56, [cwd, 480, 0, 0, 0, 0]), -6);
+
+    // Unlink file while open: readlink reports " (deleted)" and magic reopen reads its content!
+    assert_eq!(call(35, [cwd, 32, 0, 0, 0, 0]), 0);
+    let len = call(78, [cwd, 400, 512, 128, 0, 0]) as usize;
+    USER.with_borrow(|u| assert_eq!(&u[512..512 + len], b"/tmp/fd_dir/note (deleted)"));
+    let reopened = call(56, [cwd, 400, 0, 0, 0, 0]);
+    assert!(reopened >= 0);
+    assert_eq!(call(63, [reopened as usize, 640, 8, 0, 0, 0]), 8);
+    USER.with_borrow(|u| assert_eq!(&u[640..648], b"hello-fd"));
+    assert_eq!(call(57, [reopened as usize, 0, 0, 0, 0, 0]), 0);
+
+    // Reopen a pipe read end through /proc/self/fd/<pr> and verify independent reader lifetime.
+    let reopened_pr = call(56, [cwd, 440, 0, 0, 0, 0]);
+    assert!(reopened_pr >= 0);
+    assert_eq!(call(57, [pr, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(700, b"pipe-ok").unwrap();
+    assert_eq!(call(64, [pw, 700, 7, 0, 0, 0]), 7);
+    assert_eq!(call(63, [reopened_pr as usize, 720, 7, 0, 0, 0]), 7);
+    USER.with_borrow(|u| assert_eq!(&u[720..727], b"pipe-ok"));
+    assert_eq!(call(57, [reopened_pr as usize, 0, 0, 0, 0, 0]), 0);
+
+    // /proc/self/fdinfo/<file_fd> reports pos, flags (with O_CLOEXEC), mnt_id, and ino.
+    let info_str = format!("/proc/self/fdinfo/{file_fd}\0");
+    HostUser::store(760, info_str.as_bytes()).unwrap();
+    let info_fd = call(56, [cwd, 760, 0, 0, 0, 0]);
+    assert!(info_fd >= 0);
+    let n = call(63, [info_fd as usize, 800, 160, 0, 0, 0]) as usize;
+    USER.with_borrow(|u| {
+        let text = core::str::from_utf8(&u[800..800 + n]).unwrap();
+        assert!(text.contains("pos:\t8\n"), "unexpected fdinfo: {text}");
+        assert!(
+            text.contains("flags:\t02000002\n"),
+            "unexpected fdinfo: {text}"
+        );
+        assert!(text.contains("mnt_id:\t0\n"), "unexpected fdinfo: {text}");
+        assert!(text.contains("ino:\t"), "unexpected fdinfo: {text}");
+    });
+    assert_eq!(call(57, [info_fd as usize, 0, 0, 0, 0, 0]), 0);
+
+    // getdents64 on /proc/self/fd lists open descriptors (including 0, 1, 2, file_fd, and dir_fd).
+    HostUser::store(0, b"/proc/self/fd\0").unwrap();
+    let dir_fd = call(56, [cwd, 0, 0o200000, 0, 0, 0]);
+    assert!(dir_fd >= 0);
+    let bytes = call(61, [dir_fd as usize, 64, 900, 0, 0, 0]) as usize;
+    assert!(bytes > 0);
+    let mut names = Vec::new();
+    USER.with_borrow(|u| {
+        let mut pos = 0;
+        while pos < bytes {
+            let reclen =
+                u16::from_le_bytes(u[64 + pos + 16..64 + pos + 18].try_into().unwrap()) as usize;
+            let kind = u[64 + pos + 18];
+            let raw = &u[64 + pos + 19..64 + pos + reclen];
+            let end = raw.iter().position(|&b| b == 0).unwrap();
+            names.push((String::from_utf8(raw[..end].to_vec()).unwrap(), kind));
+            pos += reclen;
+        }
+    });
+    assert!(names.contains(&("0".to_string(), 10)));
+    assert!(names.contains(&(file_fd.to_string(), 10)));
+    assert!(names.contains(&(dir_fd.to_string(), 10)));
+    assert_eq!(call(57, [dir_fd as usize, 0, 0, 0, 0, 0]), 0);
+
+    // chdir("/proc/self/fd") + getcwd returns "/proc/12/fd".
+    assert_eq!(call(49, [0, 0, 0, 0, 0, 0]), 0);
+    let cwd_len = call(17, [64, 128, 0, 0, 0, 0]) as usize;
+    USER.with_borrow(|u| assert_eq!(&u[64..64 + cwd_len - 1], b"/proc/12/fd"));
+
+    // Stale fdinfo fd after child exits & slot is reused returns ENOENT on read.
+    files.fork_process(12, 13).unwrap();
+    files.select_process(12).unwrap();
+    HostUser::store(200, b"/proc/13/fdinfo/0\0").unwrap();
+    let child_info = files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 200, 0, 0, 0, 0]);
+    assert!(child_info >= 0);
+    files.exit_process(13);
+    files.fork_process(12, 14).unwrap();
+    files.select_process(12).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 63, [child_info as usize, 256, 128, 0, 0, 0]),
+        -2
+    );
+}
