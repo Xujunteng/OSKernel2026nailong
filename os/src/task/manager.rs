@@ -237,6 +237,19 @@ pub(super) fn has_higher_priority_ready(priority: i32) -> bool {
 }
 
 #[cfg(feature = "disk-suite")]
+pub(super) fn has_ready_normal_task() -> bool {
+    TASK_MANAGER
+        .exclusive_access()
+        .ready_queue
+        .iter()
+        .rev()
+        .any(|task| {
+            let inner = task.inner_exclusive_access();
+            inner.scheduling.priority == 0 && inner.signals.can_dispatch()
+        })
+}
+
+#[cfg(feature = "disk-suite")]
 pub(super) fn enqueue_preempted(task: Arc<TaskControlBlock>) {
     let mut manager = TASK_MANAGER.exclusive_access();
     if task.inner_exclusive_access().scheduling.priority != 0 {

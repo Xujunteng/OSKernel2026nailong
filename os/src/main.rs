@@ -160,7 +160,7 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
         }
     }
     logging::init();
-    device_tree::init(dtb_pa);
+    device_tree::init(dtb_pa, hart_id);
     #[cfg(feature = "disk-suite")]
     println!(
         "[boot] monotonic ticks={} frequency={}",

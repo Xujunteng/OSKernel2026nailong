@@ -354,6 +354,7 @@ impl Tasks<'_> {
         };
         let files = &mut *fs.descriptors;
         files.cancel_record_lock_wait(self.slots[slot].id.pid);
+        files.cancel_fifo_open(self.slots[slot].id.pid);
         // Cleanup operates on the dying group's page tables. The caller enters
         // with this group active, also for a signal delivered to a stopped task.
         self.robust_exit(slot);
@@ -373,6 +374,7 @@ impl Tasks<'_> {
                     && self.slots[worker].group == group
                     && self.slots[worker].state.is_live()
                 {
+                    files.cancel_fifo_open(self.slots[worker].id.pid);
                     self.clear_worker(worker);
                     self.slots[worker].signals.pending = Pending::EMPTY;
                     self.slots[worker].state = State::Free;

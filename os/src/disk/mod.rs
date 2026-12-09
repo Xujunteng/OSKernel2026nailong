@@ -15,15 +15,17 @@ mod vfs;
 mod virtio_blk;
 #[cfg(feature = "disk-suite")]
 pub(crate) use rv_vfs::{
-    MappedNode, commit_exec, discard_file_waiters, exec_identity, exit_files, file_syscall,
-    fork_files, load_user_bytes, read_exec, read_exec_cached, read_mapped_ext4, read_syslog,
-    start_case, sysinfo, write_core,
+    MappedNode, cancel_fifo_open, commit_exec, discard_file_waiters, exec_identity, exit_files,
+    file_syscall, fork_files, load_user_bytes, read_exec, read_exec_cached, read_mapped_ext4,
+    read_syslog, start_case, sysinfo, write_core,
 };
 
 #[cfg(feature = "disk-suite")]
 pub(crate) use vfs::memory::MemoryPages;
 #[cfg(feature = "disk-suite")]
-pub(crate) use vfs::{FileIdentity, FilePage, FileState, MAX_FDS, PROC_PID_MAX, ProcStat};
+pub(crate) use vfs::{
+    FileIdentity, FilePage, FileState, MAX_FDS, MAX_FILE_TABLES, PROC_PID_MAX, ProcStat,
+};
 
 use crate::sync::UPSafeCell;
 use lazy_static::lazy_static;
@@ -101,7 +103,7 @@ impl ext4::ReadAt for BlockDevice {
     }
 
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<(), ext4::Error> {
-        use sector_cache::{BLOCK_BYTES, SECTOR_BYTES};
+        use sector_cache::{BLOCK_BYTES, MAX_TRANSFER_BYTES, SECTOR_BYTES};
         if offset
             .checked_add(output.len() as u64)
             .is_none_or(|end| end > self.size_bytes())
@@ -111,12 +113,15 @@ impl ext4::ReadAt for BlockDevice {
         let mut done = 0;
         while done < output.len() {
             let position = offset + done as u64;
-            if position.is_multiple_of(SECTOR_BYTES as u64)
-                && let Some((block, _)) = output[done..].split_first_chunk_mut::<BLOCK_BYTES>()
-            {
-                self.read_block(position / SECTOR_BYTES as u64, block)
-                    .map_err(|_| ext4::Error::Io)?;
-                done += BLOCK_BYTES;
+            let remaining = output.len() - done;
+            if position.is_multiple_of(SECTOR_BYTES as u64) && remaining >= BLOCK_BYTES {
+                let chunk = (remaining / BLOCK_BYTES * BLOCK_BYTES).min(MAX_TRANSFER_BYTES);
+                self.read_blocks(
+                    position / SECTOR_BYTES as u64,
+                    &mut output[done..done + chunk],
+                )
+                .map_err(|_| ext4::Error::Io)?;
+                done += chunk;
                 continue;
             }
             let sector = self

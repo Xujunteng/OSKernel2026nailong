@@ -169,6 +169,8 @@ pub struct Metadata {
     pub size: u64,
     pub uid: u32,
     pub gid: u32,
+    // Linux new_encode_dev layout: 12-bit major and 20-bit minor.
+    pub rdev: u32,
     pub links: u16,
     pub blocks: u64,
     pub atime: (i64, u32),
@@ -188,6 +190,13 @@ impl Metadata {
     pub fn is_symlink(self) -> bool {
         self.mode & 0xf000 == 0xa000
     }
+
+    pub(crate) fn device(self) -> Option<(u32, u32)> {
+        matches!(self.mode & 0xf000, 0x2000 | 0x6000).then_some((
+            (self.rdev >> 8) & 0xfff,
+            (self.rdev & 0xff) | ((self.rdev >> 12) & 0xfff00),
+        ))
+    }
 }
 
 pub struct DirEntry<'a> {
@@ -199,6 +208,7 @@ pub struct DirEntry<'a> {
     pub next: u64,
 }
 
+#[derive(Clone, Copy)]
 struct Inode {
     metadata: Metadata,
     generation: u32,
@@ -247,6 +257,7 @@ pub struct Ext4<'a, R> {
 /// Validated inode and layout for page-in on the lifetime of this immutable
 /// volume. Holding it requires neither an fd nor a borrow of the disk queue.
 #[allow(dead_code)] // Used by the disk-suite pagers.
+#[derive(Clone, Copy)]
 pub(crate) struct MappedFile {
     mount: MountInfo,
     inode: Inode,
@@ -255,7 +266,11 @@ pub(crate) struct MappedFile {
 #[allow(dead_code)] // Used by the disk-suite pagers.
 impl MappedFile {
     pub(crate) fn size(&self) -> u64 {
-        self.inode.metadata.size
+        self.metadata().size
+    }
+
+    pub(crate) fn metadata(&self) -> Metadata {
+        self.inode.metadata
     }
 
     pub(crate) fn read_at(
@@ -580,7 +595,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
         }
         let mode = u16le(&raw, 0);
         let blocks = u64::from(u32le(&raw, 0x1c)) | (u64::from(u16le(&raw, 0x74)) << 32);
-        let data = raw[0x28..0x64].try_into().unwrap();
+        let data: [u8; 60] = raw[0x28..0x64].try_into().unwrap();
         Ok(Inode {
             metadata: Metadata {
                 inode: number,
@@ -588,6 +603,14 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                 size: u64::from(u32le(&raw, 4)) | (u64::from(u32le(&raw, 0x6c)) << 32),
                 uid: u32::from(u16le(&raw, 2)) | (u32::from(u16le(&raw, 0x78)) << 16),
                 gid: u32::from(u16le(&raw, 0x18)) | (u32::from(u16le(&raw, 0x7a)) << 16),
+                rdev: if matches!(mode & 0xf000, 0x2000 | 0x6000) {
+                    // EXT4 uses the first word for legacy 8:8 device IDs
+                    // and the second word for the generic Linux encoding.
+                    let old = u32le(&data, 0);
+                    if old == 0 { u32le(&data, 4) } else { old }
+                } else {
+                    0
+                },
                 links: u16le(&raw, 0x1a),
                 blocks,
                 atime: inode_time(&raw, 0x08, 0x8c),
@@ -601,6 +624,12 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
     }
 
     fn physical_block(&mut self, inode: &Inode, logical: u32) -> Result<Option<u64>, Error> {
+        self.physical_run(inode, logical).map(|(block, _)| block)
+    }
+
+    /// Resolve `logical` and the number of contiguous blocks sharing the same
+    /// physical run (or hole/unwritten run) in the validated extent leaf.
+    fn physical_run(&mut self, inode: &Inode, logical: u32) -> Result<(Option<u64>, u32), Error> {
         if inode.flags & 0x80000 == 0 {
             return Err(Error::UnsupportedLayout);
         }
@@ -635,6 +664,10 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
             }
             let mut previous_end = 0u64;
             let mut found = None;
+            let mut run_blocks = 1u32;
+            let mut matched_leaf = false;
+            let mut next_extent_start = None;
+            let target = u64::from(logical);
             for i in 0..count {
                 let pos = 12 + i * 12;
                 let first = u64::from(u32le(node, pos));
@@ -648,7 +681,7 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                         return Err(Error::CorruptMetadata);
                     }
                     previous_end = first + 1;
-                    if first <= u64::from(logical) {
+                    if first <= target {
                         found = Some(block);
                     }
                 } else {
@@ -669,13 +702,25 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
                         return Err(Error::CorruptMetadata);
                     }
                     previous_end = first + length;
-                    if !unwritten && (first..previous_end).contains(&u64::from(logical)) {
-                        found = Some(block + u64::from(logical) - first);
+                    if (first..previous_end).contains(&target) {
+                        matched_leaf = true;
+                        run_blocks = (previous_end - target).min(u64::from(u32::MAX)) as u32;
+                        if !unwritten {
+                            found = Some(block + target - first);
+                        }
+                    } else if first > target && next_extent_start.is_none() {
+                        next_extent_start = Some(first);
                     }
                 }
             }
-            if depth == 0 || found.is_none() {
-                return Ok(found);
+            if depth == 0 {
+                if !matched_leaf && let Some(next_first) = next_extent_start {
+                    run_blocks = (next_first - target).min(u64::from(u32::MAX)) as u32;
+                }
+                return Ok((found, run_blocks.max(1)));
+            }
+            if found.is_none() {
+                return Ok((None, 1));
             }
             child = found;
             depth -= 1;
@@ -970,9 +1015,13 @@ impl<'a, R: ReadAt> Ext4<'a, R> {
             let block =
                 u32::try_from(position / BLOCK as u64).map_err(|_| Error::UnsupportedLayout)?;
             let within = (position % BLOCK as u64) as usize;
-            let span = (BLOCK - within).min(count - done);
+            let (physical, run_blocks) = self.physical_run(inode, block)?;
+            let run_bytes = usize::try_from(u64::from(run_blocks) * BLOCK as u64)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(within);
+            let span = run_bytes.min(count - done);
             let part = &mut output[done..done + span];
-            if let Some(physical) = self.physical_block(inode, block)? {
+            if let Some(physical) = physical {
                 self.read(physical * BLOCK as u64 + within as u64, part)?;
             } else {
                 part.fill(0);

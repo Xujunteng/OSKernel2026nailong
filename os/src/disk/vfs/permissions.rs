@@ -34,6 +34,7 @@ impl FileState {
                 self.metadata_at::<U, R>(fs, fd, path, flags)?
             }
         };
+        self.check_tmpfs_writable(node.inode)?;
         if node.inode < FIRST_INODE {
             // FAT has synthetic, mount-wide ownership and permission masks.
             if fat::contains(node.inode) && self.mount.borrow().writable() {

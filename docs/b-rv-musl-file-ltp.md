@@ -21,9 +21,7 @@ RV 磁盘内核在分离安装的 musl 根目录中补上缺失的硬浮点解�
 
 ## 离线复跑
 
-普通 `disk-suite` 离线构建无需预装硬浮点运行库。复跑下面的 LTP 样本时，传入 `--rv-musl-lp64d` 以启用 RV 的 `rv-musl-lp64d` Cargo 特性。
-
-已有匹配的比赛工具链时，把 `riscv64-linux-musl-gcc` 加入 PATH。也可将验证过的 SDK 运行库放到仓库忽略目录 `.tools/rv-musl/ld-musl-riscv64.so.1`，或通过 `RV_MUSL_LIBC` 指定其绝对路径。使用 [Dockerfile](../Dockerfile) 复跑时，可在构建容器镜像时传 `--build-arg RV_MUSL_LP64D=1`，在容器内设置 `RV_MUSL_LIBC=/opt/rv-musl/libc.so`。Cargo 只读取并校验本地运行库。
+默认 `make all` 会在 RV 比赛内核中嵌入仓库随附的硬浮点解释器。专项复跑脚本使用独立的 `disk-suite` 配置，按下例传入 `--rv-musl-lp64d` 即可复用同一文件。构建脚本在离线读取后校验固定的 SHA-256。
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"

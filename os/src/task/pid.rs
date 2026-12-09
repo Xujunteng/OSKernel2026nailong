@@ -121,5 +121,8 @@ impl Drop for KernelStack {
         KERNEL_SPACE
             .exclusive_access()
             .remove_area_with_start_vpn(kernel_stack_bottom_va.into());
+        // Flush stale kernel-stack TLB translations before the freed physical
+        // frames or the same PID's kernel stack VA range are reused.
+        unsafe { core::arch::asm!("sfence.vma") };
     }
 }

@@ -121,7 +121,10 @@ impl FileState {
         let (meta, may_write) = self.mapping_metadata(fs, fd, shared && writable)?;
         let inode = meta.inode;
         let (source, identity) = if inode >= FIRST_INODE {
-            let id = self.ram.borrow_mut().retain_mapping(inode)?;
+            let id = self
+                .ram
+                .borrow_mut()
+                .retain_mapping(inode, shared && may_write)?;
             (Source::Ram, FileIdentity::Ram(id))
         } else {
             if shared && writable {
@@ -132,7 +135,7 @@ impl FileState {
                 None => {
                     let mut source = Vec::new();
                     source.try_reserve_exact(1).map_err(|_| -12isize)?;
-                    source.push(fs.mapped_file(inode).map_err(errno)?);
+                    source.push(self.directory_index.get_mut().mapped_file(fs, inode)?);
                     let source = source
                         .into_boxed_slice()
                         .try_into()
@@ -154,10 +157,11 @@ impl FileState {
 
     pub(crate) fn release_mapping(&mut self, source: &MappingSource) {
         if let FileIdentity::Ram(identity) = source.identity {
-            let last = self
-                .ram
-                .borrow_mut()
-                .release_mapping(source.inode, identity);
+            let last = self.ram.borrow_mut().release_mapping(
+                source.inode,
+                identity,
+                source.shared && source.may_write,
+            );
             if last {
                 self.collect(source.inode);
             }

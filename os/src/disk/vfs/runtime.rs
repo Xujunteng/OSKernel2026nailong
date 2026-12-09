@@ -35,6 +35,7 @@ impl RuntimeFile {
             size: self.bytes.len() as u64,
             uid: 0,
             gid: 0,
+            rdev: 0,
             links: 1,
             blocks: self.bytes.len().div_ceil(512) as u64,
             atime: (0, 0),
@@ -237,7 +238,7 @@ impl FileState {
             Err(NotFound) => self
                 .ram
                 .borrow_mut()
-                .add(ext4::ROOT, b"usr", 0o040755)
+                .add(ext4::ROOT, b"usr", 0o040755, None)
                 .map_err(|_| ext4::Error::Io)?,
             Err(error) => return Err(error),
         };

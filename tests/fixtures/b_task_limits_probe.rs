@@ -6,8 +6,10 @@
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
 
-const FORK_CHILDREN: usize = 8;
-const WORKERS: usize = 31;
+// One suite root and its blocked thread occupy the other two task slots.
+const FORK_CHILDREN: usize = 126;
+// A single process can use the same budget for threads.
+const WORKERS: usize = 127;
 const EAGAIN: isize = -11;
 const STACK_BYTES: usize = 1024;
 const THREAD_FLAGS: usize = 0x1_0f00 | 0x10_0000 | 0x20_0000; // sharing, PARENT_SETTID, CHILD_CLEARTID
