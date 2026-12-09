@@ -723,6 +723,7 @@ impl FileState {
                 | 223
                 | 267
                 | 276
+                | 279
                 | 285..=287
                 | 291
                 | 439
@@ -746,7 +747,7 @@ impl FileState {
     pub(crate) fn needs_proc_snapshot(&self, syscall: usize, fd: usize) -> bool {
         match syscall {
             // Descriptor management and readiness do not inspect procfs.
-            19 | 23..=25 | 32 | 57 | 59 | 73 | 199 => false,
+            19 | 23..=25 | 32 | 57 | 59 | 73 | 199 | 279 => false,
             // Only regular and special nodes can route through procfs.
             61 | 63..=70 | 80 | 286 | 287 => self.open_file(fd).is_ok_and(
                 |(_, file)| matches!(file.object, Object::Node(inode) if procfs::is_proc(inode)),
@@ -923,6 +924,7 @@ impl FileState {
             199 => self.socket_pair::<U>(a as u32, b as u32 as usize, c as u32, d),
             213 => self.readahead(fs, a, b as i64, c),
             223 => self.fadvise64(fs, a, b as i64, c as i64, d as u32),
+            279 => self.memfd_create::<U>(a, b as u32),
             285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self
                 .metadata_at::<U, R>(fs, a, b, c)
@@ -971,9 +973,15 @@ impl FileState {
         if shared_write {
             self.check_tmpfs_writable(inode)?;
         }
+        let write_sealed = inode >= FIRST_INODE && self.ram.borrow().has_write_seal(inode);
+        if shared_write && write_sealed {
+            return Err(-1); // EPERM
+        }
         Ok((
             meta,
-            access == 2 && !self.tmpfs_for(inode).is_some_and(|mount| mount.read_only),
+            access == 2
+                && !write_sealed
+                && !self.tmpfs_for(inode).is_some_and(|mount| mount.read_only),
         ))
     }
 
@@ -1340,6 +1348,8 @@ impl FileState {
     ) -> Result<usize> {
         const F_SETPIPE_SZ: usize = 1031;
         const F_GETPIPE_SZ: usize = 1032;
+        const F_ADD_SEALS: usize = 1033;
+        const F_GET_SEALS: usize = 1034;
         let descriptor = self.fd(fd)?;
         let slot = descriptor.slot();
         let object = self.files[slot].expect("open description").object;
@@ -1394,8 +1404,100 @@ impl FileState {
                 };
                 self.pipes.resize(&self.ram.borrow(), index, arg)
             }
+            F_GET_SEALS => {
+                if flags & O_PATH != 0 {
+                    return Err(EBADF);
+                }
+                match object {
+                    Object::Node(inode) if inode >= FIRST_INODE => {
+                        self.ram.borrow().seals(inode).map(|seals| seals as usize)
+                    }
+                    _ => Err(EINVAL),
+                }
+            }
+            F_ADD_SEALS => {
+                if flags & O_PATH != 0 {
+                    return Err(EBADF);
+                }
+                let Object::Node(inode) = object else {
+                    return Err(EINVAL);
+                };
+                if inode < FIRST_INODE {
+                    return Err(EINVAL);
+                }
+                let _ = self.ram.borrow().seals(inode)?;
+                if flags & 3 == 0 {
+                    return Err(-1); // EPERM
+                }
+                let seals = u32::try_from(arg).map_err(|_| EINVAL)?;
+                self.ram.borrow_mut().add_seals(inode, seals)?;
+                Ok(0)
+            }
             _ => Err(EINVAL),
         }
+    }
+
+    fn memfd_create<U: User>(&mut self, name_ptr: usize, flags: u32) -> Result<usize> {
+        const MFD_CLOEXEC: u32 = 0x0001;
+        const MFD_ALLOW_SEALING: u32 = 0x0002;
+        const MFD_HUGETLB: u32 = 0x0004;
+        const MFD_NOEXEC_SEAL: u32 = 0x0008;
+        const MFD_EXEC: u32 = 0x0010;
+        const MFD_HUGE_MASK: u32 = 0x3f << 26;
+        const BASE_FLAGS: u32 = MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC;
+        if flags & MFD_HUGETLB == 0 {
+            if flags & !BASE_FLAGS != 0 {
+                return Err(EINVAL);
+            }
+        } else if flags & !(BASE_FLAGS | MFD_HUGETLB | MFD_HUGE_MASK) != 0 {
+            return Err(EINVAL);
+        }
+        if flags & MFD_NOEXEC_SEAL != 0 && flags & MFD_EXEC != 0 {
+            return Err(EINVAL);
+        }
+        let mut full_name = [0u8; 255];
+        full_name[..6].copy_from_slice(b"memfd:");
+        let mut name_len = 0;
+        loop {
+            let addr = name_ptr.checked_add(name_len).ok_or(EFAULT)?;
+            let mut byte = [0u8; 1];
+            U::load(addr, &mut byte)?;
+            if byte[0] == 0 {
+                break;
+            }
+            if name_len == 249 {
+                return Err(EINVAL);
+            }
+            full_name[6 + name_len] = byte[0];
+            name_len += 1;
+        }
+        if flags & MFD_HUGETLB != 0 {
+            return Err(EINVAL);
+        }
+        let fd = self.next_open_fd::<U>()?;
+        let mut mode = 0o777u16;
+        let mut seals = if flags & MFD_ALLOW_SEALING != 0 {
+            0
+        } else {
+            ram::F_SEAL_SEAL
+        };
+        if flags & MFD_NOEXEC_SEAL != 0 {
+            mode = 0o666;
+            seals |= ram::F_SEAL_EXEC;
+        }
+        let inode = self.ram.borrow_mut().add_memfd(
+            &full_name[..6 + name_len],
+            mode,
+            seals,
+            U::realtime(),
+        )?;
+        let status = 2 | if flags & MFD_CLOEXEC != 0 {
+            O_CLOEXEC
+        } else {
+            0
+        };
+        self.install(fd, Object::Node(inode), status);
+        Ok(fd)
     }
 
     fn base<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize, path: &str) -> Result<u32> {
@@ -2536,6 +2638,14 @@ impl FileState {
                 }
                 meta.size
             };
+            let position = if write && file.flags & O_APPEND != 0 {
+                size
+            } else {
+                position
+            };
+            if write && inode >= FIRST_INODE {
+                self.ram.borrow().check_write_seals(inode, position, len)?;
+            }
             if len == 0 {
                 return Ok(0);
             }
@@ -2549,11 +2659,6 @@ impl FileState {
             if write && !fat::contains(inode) && inode < FIRST_INODE {
                 return Err(EROFS.into());
             }
-            let position = if write && file.flags & O_APPEND != 0 {
-                size
-            } else {
-                position
-            };
             let count = self.transfer_file::<U, R>(fs, inode, position, ptr, len, write)?;
             if offset.is_none() && count != 0 {
                 self.files[slot].as_mut().expect("open description").offset =

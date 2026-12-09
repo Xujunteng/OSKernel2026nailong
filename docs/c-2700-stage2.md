@@ -256,3 +256,30 @@
 
 ### 4. 下一阶段计划
 - **阶段十一**：实现 `memfd_create`（系统调用 279）与文件封条 `fcntl(F_ADD_SEALS / F_GET_SEALS)`，支持匿名内存文件、`MFD_CLOEXEC`/`MFD_ALLOW_SEALING`/`MFD_NOEXEC_SEAL`/`MFD_EXEC`、`F_SEAL_SEAL`/`SHRINK`/`GROW`/`WRITE`/`FUTURE_WRITE` 约束及可写共享映射冲突检查，定向验证 `memfd_create01`–`04`。
+
+---
+
+## 阶段十一：实现 `memfd_create` 与文件封条（`F_ADD_SEALS` / `F_GET_SEALS`）
+
+### 1. 本阶段实现的新功能
+- **`os/src/disk/vfs/ram.rs`**：
+  - 在 `ram::Node` 新增 `is_memfd` 与 `seals` 字段及 `Ram::add_memfd`、`seals`、`add_seals`、`has_write_seal`、`check_write_seals` 接口，支持 `F_SEAL_SEAL`/`F_SEAL_SHRINK`/`F_SEAL_GROW`/`F_SEAL_WRITE`/`F_SEAL_FUTURE_WRITE`/`F_SEAL_EXEC`。
+  - 在 `write`/`write_user`、`truncate`、`fallocate`（全部模式）与 `chmod` 强制校验封条约束；添加 `F_SEAL_WRITE` 时检查现存共享可写映射 `writable_mappings`，冲突返回 `EBUSY`。
+- **`os/src/disk/vfs.rs`**：
+  - 接入系统调用 `279`（`memfd_create`），实现标志校验（`MFD_CLOEXEC`/`MFD_ALLOW_SEALING`/`MFD_NOEXEC_SEAL`/`MFD_EXEC`/`MFD_HUGETLB`）、249 字节名称上限与 `EFAULT`/`EINVAL` 检查、`/memfd:<name> (deleted)` 路径展示（复用阶段一 `/proc/self/fd` 视图）。
+  - 在 `fcntl` 实现 `F_GET_SEALS`（1034）与 `F_ADD_SEALS`（1033），校验 `O_PATH`（`EBADF`）、非 memfd（`EINVAL`）、只读 fd（`EPERM`）与 `F_SEAL_SEAL` 锁定（`EPERM`）。
+  - 在 `mapping_metadata` 拒绝带 `F_SEAL_WRITE`/`F_SEAL_FUTURE_WRITE` 封条文件的 `MAP_SHARED | PROT_WRITE` 映射（返回 `EPERM`），并对只读共享映射清除 `may_write` 防止后续 `mprotect(PROT_WRITE)` 提权。
+
+### 2. 新覆盖的官方测试用例
+- **`memfd_create01`**：四列（RV/LA × musl/glibc）全部 `rc=0`（**`157 TPASS / 0 TFAIL`**）。
+- **`memfd_create02`**：四列全部 `rc=0`（**`14 TPASS / 0 TFAIL`**）。
+
+### 3. 验证结果及剩余问题
+- 宿主单测：`rustc --edition=2024 --test tests/ext4_host.rs` **77/77 通过**（新增 `memfd_create_seals_validation_and_procfs_target`）。
+- 格式与双架构静态检查：`make fmt`、`make -j2 lint lint-la FEATURES=official` 零警告通过。
+- 剩余问题：
+  - `memfd_create03`、`memfd_create04` 四列返回 `rc=32`（`TCONF: hugetlbfs / Huge page is not supported`，无大页支持按 Linux 标准跳过）。
+- 注：以上均为 C 本地定向验证证据，不代表团队集成验收或正式比赛成绩。
+
+### 4. 下一阶段计划
+- **阶段十二**：实现 `openat2`（系统调用 437）与可扩展 `struct open_how` 参数校验及 `RESOLVE_NO_XDEV`/`RESOLVE_NO_MAGICLINKS`/`RESOLVE_NO_SYMLINKS`/`RESOLVE_BENEATH`/`RESOLVE_IN_ROOT`/`RESOLVE_CACHED` 路径解析约束，定向验证 `openat201`–`03`。

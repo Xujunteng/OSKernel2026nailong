@@ -7,6 +7,16 @@ use core::cell::{Ref, RefCell, RefMut, UnsafeCell};
 use core::ops::Range;
 
 pub(super) const BLOCK: usize = 4096;
+pub(super) const F_SEAL_SEAL: u32 = 0x0001;
+pub(super) const F_SEAL_SHRINK: u32 = 0x0002;
+pub(super) const F_SEAL_GROW: u32 = 0x0004;
+pub(super) const F_SEAL_WRITE: u32 = 0x0008;
+pub(super) const F_SEAL_FUTURE_WRITE: u32 = 0x0010;
+pub(super) const F_SEAL_EXEC: u32 = 0x0020;
+pub(super) const F_SEAL_ALL: u32 =
+    F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_EXEC;
+const EPERM: isize = -1;
+const EBUSY: isize = -16;
 
 #[derive(Clone, Copy)]
 pub(super) enum FallocateMode {
@@ -298,6 +308,8 @@ struct XattrEntry {
 struct Node {
     live: bool,
     linkable: bool,
+    is_memfd: bool,
+    seals: u32,
     mount: u32,
     location: Dentry,
     mode: u16,
@@ -319,6 +331,8 @@ impl Node {
     const EMPTY: Self = Self {
         live: false,
         linkable: false,
+        is_memfd: false,
+        seals: 0,
         mount: 0,
         location: Dentry::EMPTY,
         mode: 0,
@@ -622,6 +636,83 @@ impl Ram {
         node.links = 0;
         node.times = [now.unwrap_or_default(); 3];
         Ok(Self::inode(index))
+    }
+
+    pub(super) fn add_memfd(
+        &mut self,
+        name: &[u8],
+        mode: u16,
+        seals: u32,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        let mut location = Dentry::new(super::ext4::ROOT, name)?;
+        location.linked = false;
+        let index = self
+            .nodes
+            .iter()
+            .position(|node| !node.live)
+            .ok_or(ENOSPC)?;
+        self.node_end = self.node_end.max(index + 1);
+        let node = &mut self.nodes[index];
+        node.live = true;
+        node.linkable = false;
+        node.is_memfd = true;
+        node.seals = seals;
+        node.mount = 0;
+        node.location = location;
+        node.mode = 0o100000 | (mode & 0o7777);
+        node.links = 0;
+        node.times = [now.unwrap_or_default(); 3];
+        Ok(Self::inode(index))
+    }
+
+    pub(super) fn seals(&self, inode: u32) -> Result<u32> {
+        let node = self.get(inode)?;
+        if !node.is_memfd {
+            return Err(EINVAL);
+        }
+        Ok(node.seals)
+    }
+
+    pub(super) fn add_seals(&mut self, inode: u32, seals: u32) -> Result<()> {
+        let index = Self::index(inode)?;
+        let node = &mut self.nodes[index];
+        if !node.live {
+            return Err(ENOENT);
+        }
+        if !node.is_memfd || seals & !F_SEAL_ALL != 0 {
+            return Err(EINVAL);
+        }
+        if node.seals & F_SEAL_SEAL != 0 {
+            return Err(EPERM);
+        }
+        if seals & F_SEAL_WRITE != 0
+            && node.seals & F_SEAL_WRITE == 0
+            && node.writable_mappings != 0
+        {
+            return Err(EBUSY);
+        }
+        node.seals |= seals;
+        Ok(())
+    }
+
+    pub(super) fn has_write_seal(&self, inode: u32) -> bool {
+        self.get(inode)
+            .is_ok_and(|node| node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0)
+    }
+
+    pub(super) fn check_write_seals(&self, inode: u32, offset: u64, len: usize) -> Result<()> {
+        let node = self.get(inode)?;
+        if node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+            return Err(EPERM);
+        }
+        if len != 0 && node.seals & F_SEAL_GROW != 0 {
+            let end = offset.checked_add(len as u64).ok_or(EFBIG)?;
+            if end > node.size as u64 {
+                return Err(EPERM);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn mount_root(&self, inode: u32) -> u32 {
@@ -946,6 +1037,9 @@ impl Ram {
     pub(super) fn chmod(&mut self, inode: u32, mode: u16, now: Option<(i64, u32)>) -> Result<()> {
         self.get(inode)?;
         let node = &mut self.nodes[Self::index(inode)?];
+        if node.seals & F_SEAL_EXEC != 0 && ((mode ^ node.mode) & 0o111 != 0) {
+            return Err(EPERM);
+        }
         node.mode = (node.mode & !0o7777) | (mode & 0o7777);
         if let Some(now) = now {
             node.times[2] = now;
@@ -1090,6 +1184,9 @@ impl Ram {
         if !node.live {
             return Err(ENOENT);
         }
+        if node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+            return Err(EPERM);
+        }
         if node.mappings != 0 {
             return Ok(None);
         }
@@ -1101,6 +1198,9 @@ impl Ram {
             return Err(EFBIG);
         }
         let len = len.min(MAX_FILE_SIZE - offset);
+        if node.seals & F_SEAL_GROW != 0 && offset.saturating_add(len) > node.size {
+            return Err(EPERM);
+        }
         let mut done = 0;
         let mut gapped = false;
         while done < len {
@@ -1166,6 +1266,9 @@ impl Ram {
         if !node.live {
             return Err(ENOENT);
         }
+        if node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+            return Err(EPERM);
+        }
         if input.is_empty() {
             return Ok(0);
         }
@@ -1175,6 +1278,9 @@ impl Ram {
         }
         let input = &input[..input.len().min(MAX_FILE_SIZE - offset)];
         let end = offset + input.len();
+        if node.seals & F_SEAL_GROW != 0 && end > node.size {
+            return Err(EPERM);
+        }
         let first = offset / BLOCK;
         let range = first..end.div_ceil(BLOCK);
         let index = if range.len() == 1 {
@@ -1246,6 +1352,9 @@ impl Ram {
         let mut invalidation = None;
         match mode {
             FallocateMode::Allocate { keep_size } => {
+                if !keep_size && end > node.size && node.seals & F_SEAL_GROW != 0 {
+                    return Err(EPERM);
+                }
                 node.reserve_pages(&mut self.pool, start / BLOCK..end.div_ceil(BLOCK))?;
                 if !keep_size && end > node.size {
                     node.zero_growth_gap(&self.pool, end);
@@ -1256,6 +1365,9 @@ impl Ram {
                 }
             }
             FallocateMode::PunchHole => {
+                if node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                    return Err(EPERM);
+                }
                 let first_full = start.div_ceil(BLOCK);
                 let last_full = end / BLOCK;
                 if !start.is_multiple_of(BLOCK) {
@@ -1293,6 +1405,12 @@ impl Ram {
                 }
             }
             FallocateMode::ZeroRange { keep_size } => {
+                if node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                    return Err(EPERM);
+                }
+                if !keep_size && end > node.size && node.seals & F_SEAL_GROW != 0 {
+                    return Err(EPERM);
+                }
                 node.reserve_pages(&mut self.pool, start / BLOCK..end.div_ceil(BLOCK))?;
                 let mut pos = start;
                 while pos < end {
@@ -1312,6 +1430,9 @@ impl Ram {
                 }
             }
             FallocateMode::CollapseRange => {
+                if node.seals & (F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                    return Err(EPERM);
+                }
                 if !start.is_multiple_of(BLOCK) || !len.is_multiple_of(BLOCK) || end >= node.size {
                     return Err(EINVAL);
                 }
@@ -1338,6 +1459,9 @@ impl Ram {
                 }
             }
             FallocateMode::InsertRange => {
+                if node.seals & (F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                    return Err(EPERM);
+                }
                 if !start.is_multiple_of(BLOCK) || !len.is_multiple_of(BLOCK) || start >= node.size
                 {
                     return Err(EINVAL);
@@ -1378,6 +1502,12 @@ impl Ram {
         }
         let size = size as usize;
         let node = &mut self.nodes[Self::index(inode)?];
+        if size < node.size && node.seals & F_SEAL_SHRINK != 0 {
+            return Err(EPERM);
+        }
+        if size > node.size && node.seals & F_SEAL_GROW != 0 {
+            return Err(EPERM);
+        }
         let first = size.div_ceil(BLOCK);
         let invalidation = if size <= node.size {
             let first_removed = node.pages.partition_point(|page| page.logical < first);

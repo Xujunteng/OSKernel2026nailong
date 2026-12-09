@@ -4006,3 +4006,71 @@ fn eventfd2_counter_semaphore_nonblock_poll_and_procfs_views() {
         );
     });
 }
+
+#[test]
+fn memfd_create_seals_validation_and_procfs_target() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(8).unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+
+    // Bad flags & conflicting flags -> EINVAL (-22); bad pointer -> EFAULT (-14).
+    HostUser::store(0, b"demo\0").unwrap();
+    assert_eq!(call(279, [0, 0x100, 0, 0, 0, 0]), -22);
+    assert_eq!(call(279, [0, 0x08 | 0x10, 0, 0, 0, 0]), -22);
+    assert_eq!(call(279, [2048, 0, 0, 0, 0, 0]), -14);
+
+    // 250-byte name -> EINVAL; 249-byte name -> succeeds.
+    HostUser::store(0, &[b'a'; 250]).unwrap();
+    HostUser::store(250, b"\0").unwrap();
+    assert_eq!(call(279, [0, 0, 0, 0, 0, 0]), -22);
+    HostUser::store(249, b"\0").unwrap();
+    let long_fd = call(279, [0, 1, 0, 0, 0, 0]);
+    assert!(long_fd >= 0);
+    assert_eq!(call(25, [long_fd as usize, 1, 0, 0, 0, 0]), 1); // FD_CLOEXEC
+    assert_eq!(call(25, [long_fd as usize, 1034, 0, 0, 0, 0]), 1); // F_SEAL_SEAL
+    assert_eq!(call(25, [long_fd as usize, 1033, 2, 0, 0, 0]), -1); // EPERM
+    assert_eq!(call(57, [long_fd as usize, 0, 0, 0, 0, 0]), 0);
+
+    // Sealing lifecycle: shrink, grow, write, seal-seal, and /proc/self/fd target.
+    HostUser::store(0, b"seal\0").unwrap();
+    let mfd = call(279, [0, 2, 0, 0, 0, 0]) as usize; // MFD_ALLOW_SEALING
+    assert_eq!(call(25, [mfd, 1034, 0, 0, 0, 0]), 0);
+    let link_path = format!("/proc/self/fd/{mfd}\0");
+    HostUser::store(64, link_path.as_bytes()).unwrap();
+    let len = call(78, [cwd, 64, 128, 64, 0, 0]) as usize;
+    USER.with_borrow(|u| assert_eq!(&u[128..128 + len], b"/memfd:seal (deleted)"));
+
+    // Read-only reopen cannot add seals -> EPERM (-1), but can read seals.
+    let ro = call(56, [cwd, 64, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(25, [ro, 1034, 0, 0, 0, 0]), 0);
+    assert_eq!(call(25, [ro, 1033, 2, 0, 0, 0]), -1);
+
+    // Grow file to 16 bytes, seal SHRINK and GROW.
+    assert_eq!(call(46, [mfd, 16, 0, 0, 0, 0]), 0);
+    assert_eq!(call(25, [mfd, 1033, 2 | 4, 0, 0, 0]), 0);
+    assert_eq!(call(46, [mfd, 8, 0, 0, 0, 0]), -1); // shrink blocked
+    assert_eq!(call(46, [mfd, 32, 0, 0, 0, 0]), -1); // grow blocked
+    assert_eq!(call(46, [mfd, 16, 0, 0, 0, 0]), 0); // same size allowed
+    HostUser::store(0, b"hello").unwrap();
+    assert_eq!(call(64, [mfd, 0, 5, 0, 0, 0]), 5); // in-bounds write allowed
+    assert_eq!(call(68, [mfd, 0, 5, 14, 0, 0]), -1); // past EOF blocked by GROW
+
+    // Add F_SEAL_WRITE + F_SEAL_SEAL -> writes and punch-hole fail, further seals fail.
+    assert_eq!(call(25, [mfd, 1033, 8 | 1, 0, 0, 0]), 0);
+    assert_eq!(call(25, [mfd, 1034, 0, 0, 0, 0]), 1 | 2 | 4 | 8);
+    assert_eq!(call(64, [mfd, 0, 1, 0, 0, 0]), -1);
+    assert_eq!(call(47, [mfd, 3, 0, 4, 0, 0]), -1); // PUNCH_HOLE | KEEP_SIZE
+    assert_eq!(call(25, [mfd, 1033, 16, 0, 0, 0]), -1);
+
+    // MFD_NOEXEC_SEAL sets F_SEAL_EXEC and prevents adding execute bits.
+    HostUser::store(0, b"noexec\0").unwrap();
+    let ne = call(279, [0, 0x08 | 0x02, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(25, [ne, 1034, 0, 0, 0, 0]), 0x20);
+    assert_eq!(call(52, [ne, 0o755, 0, 0, 0, 0]), -1);
+    assert_eq!(call(52, [ne, 0o600, 0, 0, 0, 0]), 0);
+}
