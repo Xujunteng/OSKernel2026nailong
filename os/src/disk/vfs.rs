@@ -3126,13 +3126,21 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize>
     Ok(0)
 }
 
+impl Metadata {
+    // Decode Linux new_encode_dev for character and block devices.
+    fn device(self) -> Option<(u32, u32)> {
+        matches!(self.mode & 0xf000, 0x2000 | 0x6000).then_some((
+            (self.rdev >> 8) & 0xfff,
+            (self.rdev & 0xff) | ((self.rdev >> 12) & 0xfff00),
+        ))
+    }
+}
+
 fn write_statx<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize> {
     let mut bytes = [0; 256];
     bytes[140..144].copy_from_slice(&device.to_le_bytes());
-    // Decode Linux new_encode_dev for character and block devices.
-    if matches!(meta.mode & 0xf000, 0x2000 | 0x6000) {
-        let major = (meta.rdev >> 8) & 0xfff;
-        let minor = (meta.rdev & 0xff) | ((meta.rdev >> 12) & 0xfff00);
+    // Linux statx writes the device major and minor as separate u32s.
+    if let Some((major, minor)) = meta.device() {
         bytes[128..132].copy_from_slice(&major.to_le_bytes());
         bytes[132..136].copy_from_slice(&minor.to_le_bytes());
     }
