@@ -990,13 +990,7 @@ pub(super) fn run(
                 let code = (args[0] & 0xff) as i32;
                 (Stop::Exit(code), code << 8)
             } else {
-                crate::println!(
-                    "\n[la-firstcase] user fault ecode={} pc={:#x} badv={:#x}",
-                    event.code,
-                    task.context.pc,
-                    event.badv
-                );
-                let signal = match event.code {
+                let mut signal = match event.code {
                     ecode if suite_vm::past_eof_fault(event.badv, ecode) => 7,
                     8 | 9 => 7,   // address/alignment error: SIGBUS
                     12 => 5,      // breakpoint: SIGTRAP
@@ -1004,8 +998,29 @@ pub(super) fn run(
                     18 => 8,      // floating-point exception: SIGFPE
                     _ => 11,      // page or permission fault: SIGSEGV
                 };
+                if matches!(event.code, 1..=7) {
+                    let code = if signal == 7
+                        || space.contains_user_page(event.badv & !(PAGE_SIZE - 1))
+                        || suite_vm::contains_mapping(event.badv)
+                    {
+                        2 // BUS_ADRERR for past EOF, SEGV_ACCERR for an existing mapping.
+                    } else {
+                        1 // SEGV_MAPERR
+                    };
+                    match tasks.deliver_memory_fault(signal, code, event.badv) {
+                        Ok(()) => continue,
+                        Err(fatal) => signal = fatal,
+                    }
+                }
+                crate::println!(
+                    "\n[la-firstcase] user fault ecode={} pc={:#x} badv={:#x}",
+                    event.code,
+                    tasks.slots[active].context.pc,
+                    event.badv
+                );
                 (Stop::Fault, signal)
             };
+            let task = &tasks.slots[active];
             if task.id.pid == root.pid {
                 root_session = task.sid;
                 root_stop = Some(stop);

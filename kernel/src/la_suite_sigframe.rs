@@ -57,7 +57,7 @@ impl Task {
     fn push_frame(
         &mut self,
         signal: usize,
-        info: SignalInfo,
+        info: &[u8; INFO],
         action: crate::la_signals::Action,
         return_mask: u64,
     ) -> Result<(), isize> {
@@ -71,7 +71,7 @@ impl Task {
             .ok_or(-14isize)?;
         let mut frame = [0; FRAME];
         let ctx = &self.context;
-        info.write(signal, &mut frame[..INFO]);
+        frame[..INFO].copy_from_slice(info);
         frame[MASK..MASK + 8].copy_from_slice(&return_mask.to_le_bytes());
         frame[UC_STACK..MASK].copy_from_slice(&self.altstack.encode());
         frame[MCONTEXT..MCONTEXT + 8].copy_from_slice(&ctx.pc.to_le_bytes());
@@ -159,6 +159,41 @@ impl Task {
 }
 
 impl Tasks<'_> {
+    /// A synchronous fault belongs to this thread and must enter its handler
+    /// before PLV3 retries the faulting instruction.
+    pub(super) fn deliver_memory_fault(
+        &mut self,
+        signal: i32,
+        code: i32,
+        address: usize,
+    ) -> Result<(), i32> {
+        let task = &mut self.slots[self.active];
+        let group = task.group;
+        let sig = signal as usize;
+        let action = self.actions[group].0[sig - 1];
+        let blocked = task.signals.blocked;
+        if action.handler <= 1 || blocked & (1 << (sig - 1)) != 0 {
+            return Err(signal);
+        }
+        let mut info = [0; INFO];
+        info[..4].copy_from_slice(&signal.to_le_bytes());
+        info[8..12].copy_from_slice(&code.to_le_bytes());
+        info[16..24].copy_from_slice(&address.to_le_bytes());
+        task.push_frame(sig, &info, action, blocked)
+            .map_err(|_| 11)?;
+        self.reset_one_shot(group, sig, action);
+        Ok(())
+    }
+
+    fn reset_one_shot(&mut self, group: usize, sig: usize, action: crate::la_signals::Action) {
+        if action.flags & 0x8000_0000 != 0 {
+            self.actions[group].0[sig - 1] = crate::la_signals::Action::default();
+            for peer in self.slots.iter_mut().filter(|t| t.group == group) {
+                peer.signals.apply(&self.actions[group], sig);
+            }
+        }
+    }
+
     // A shared signal interrupts only the syscall of its eventual recipient.
     pub(super) fn wake_signal(&mut self, slot: usize, signal: usize) {
         let task = &mut self.slots[slot];
@@ -240,15 +275,12 @@ impl Tasks<'_> {
             } else {
                 task.interrupt_select()
             };
-            task.push_frame(sig, info, action, return_mask)
+            let mut wire = [0; INFO];
+            info.write(sig, &mut wire);
+            task.push_frame(sig, &wire, action, return_mask)
                 .map_err(|_| 11)?;
             self.consume_pending(slot, sig);
-            if action.flags & 0x8000_0000 != 0 {
-                self.actions[group].0[sig - 1] = crate::la_signals::Action::default();
-                for peer in self.slots.iter_mut().filter(|t| t.group == group) {
-                    peer.signals.apply(&self.actions[group], sig);
-                }
-            }
+            self.reset_one_shot(group, sig, action);
         }
         Ok(())
     }
