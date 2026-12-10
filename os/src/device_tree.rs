@@ -113,9 +113,9 @@ fn suite_ram_end<'a>(fdt: &Fdt<'a, (AlignedParser<'a>, Panic)>, dtb_pa: usize) -
         safe fn skernel();
         safe fn ekernel();
     }
-    // Keep the single-range allocator and bound the metadata and identity map
-    // to a 256 MiB QEMU virt window, even when QEMU supplies more RAM.
-    const SUITE_RAM_CEILING: usize = 0x9000_0000;
+    // Bound the identity map and frame metadata to the first 1 GiB of
+    // QEMU virt RAM. The actual bank and any reservations can lower this end.
+    const SUITE_RAM_CEILING: usize = 0xc000_0000;
     let image_start = linker_symbol_addr!(skernel);
     let image_end = linker_symbol_addr!(ekernel);
     let mut end = fdt

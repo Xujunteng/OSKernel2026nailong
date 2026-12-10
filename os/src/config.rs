@@ -11,9 +11,9 @@ pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
 /// Size of the kernel heap.
 #[cfg(not(feature = "disk-suite"))]
 pub const KERNEL_HEAP_SIZE: usize = 0x20_0000;
-/// The larger disk-suite page pool also grows frame metadata and recycle storage.
+/// Disk-suite task metadata, page tracking, and physical-frame recycle storage.
 #[cfg(feature = "disk-suite")]
-pub const KERNEL_HEAP_SIZE: usize = 0x40_0000;
+pub const KERNEL_HEAP_SIZE: usize = 32 * 1024 * 1024;
 
 pub const PAGE_SIZE: usize = 0x1000;
 pub const PAGE_SIZE_BITS: usize = 0xc;
