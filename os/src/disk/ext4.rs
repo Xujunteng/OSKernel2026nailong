@@ -190,13 +190,6 @@ impl Metadata {
     pub fn is_symlink(self) -> bool {
         self.mode & 0xf000 == 0xa000
     }
-
-    pub(crate) fn device(self) -> Option<(u32, u32)> {
-        matches!(self.mode & 0xf000, 0x2000 | 0x6000).then_some((
-            (self.rdev >> 8) & 0xfff,
-            (self.rdev & 0xff) | ((self.rdev >> 12) & 0xfff00),
-        ))
-    }
 }
 
 pub struct DirEntry<'a> {
