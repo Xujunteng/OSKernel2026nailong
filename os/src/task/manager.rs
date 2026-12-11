@@ -9,6 +9,31 @@ use crate::timer;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use lazy_static::*;
+
+#[cfg(feature = "disk-suite")]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum RtPhase {
+    Realtime,
+    LocalOrdinary,
+    GlobalOrdinary,
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn rt_phase(now: usize) -> (RtPhase, usize) {
+    // Share the single hart with ordinary tasks even while a FIFO task stays
+    // runnable. The last four milliseconds of each 20 ms period are ordinary.
+    let local = (timer::frequency() / 500).max(1);
+    let period = 10 * local;
+    let elapsed = now % period;
+    let (phase, end) = if elapsed < 8 * local {
+        (RtPhase::Realtime, 8 * local)
+    } else if elapsed < 9 * local {
+        (RtPhase::LocalOrdinary, 9 * local)
+    } else {
+        (RtPhase::GlobalOrdinary, period)
+    };
+    (phase, now.saturating_add(end - elapsed))
+}
 ///A array of `TaskControlBlock` that is thread-safe
 pub struct TaskManager {
     ready_queue: VecDeque<Arc<TaskControlBlock>>,
@@ -47,15 +72,38 @@ impl TaskManager {
 
     ///Remove the first task and return it,or `None` if `TaskManager` is empty
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
-        self.wake_due(timer::get_time());
+        let now = timer::get_time();
+        self.wake_due(now);
         #[cfg(feature = "disk-suite")]
         {
             // Keep ready-but-stopped threads in order. A pipe, futex or timer
             // can wake a stopped thread without letting it run before SIGCONT.
-            let next = self
+            let mut ready = self
                 .ready_queue
                 .iter()
-                .position(|t| t.inner_exclusive_access().signals.can_dispatch())?;
+                .enumerate()
+                .filter(|(_, task)| task.inner_exclusive_access().signals.can_dispatch());
+            let (first, task) = ready.next()?;
+            let (phase, _) = rt_phase(now);
+            if phase == RtPhase::Realtime || task.inner_exclusive_access().scheduling.priority == 0
+            {
+                return self.ready_queue.remove(first);
+            }
+            let group = task.tgid();
+            let mut ordinary =
+                ready.filter(|(_, task)| task.inner_exclusive_access().scheduling.priority == 0);
+            let Some((global, task)) = ordinary.next() else {
+                return self.ready_queue.remove(first);
+            };
+            // Give companions of the FIFO group a bounded turn for work such
+            // as thread startup. The following phase uses the global queue.
+            let next = if phase == RtPhase::LocalOrdinary && task.tgid() != group {
+                ordinary
+                    .find(|(_, task)| task.tgid() == group)
+                    .map_or(global, |(slot, _)| slot)
+            } else {
+                global
+            };
             self.ready_queue.remove(next)
         }
         #[cfg(not(feature = "disk-suite"))]

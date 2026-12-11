@@ -65,7 +65,10 @@ pub(crate) fn schedule_on_user_return() {
         .inner_exclusive_access()
         .scheduling
         .priority;
-    if manager::has_higher_priority_ready(priority) {
+    let ordinary = manager::rt_phase(crate::timer::get_time()).0 != manager::RtPhase::Realtime;
+    if (ordinary && priority != 0 && manager::has_ready_normal_task())
+        || ((!ordinary || priority != 0) && manager::has_higher_priority_ready(priority))
+    {
         preempt_current();
     } else if priority == 0 {
         processor::arm_slice_for_ready_peer();
