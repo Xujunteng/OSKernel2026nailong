@@ -466,3 +466,10 @@
 - 目录的 `IN_MOVE_SELF`、`IN_DELETE_SELF` 清除 `IN_ISDIR`。父目录 `IN_MOVED_FROM`、`IN_MOVED_TO`、`IN_DELETE` 仍携带目录标志和名称。移动保留 inode watch，删除在最后一个链接移除时按现有链路派发 `IN_DELETE_SELF`、`IN_IGNORED` 并移除 watch。
 - `inotify02` 首次定向运行发现普通文件的 `unlink` 还向父目录误报链接计数 `IN_ATTRIB`。改为只派发给 inode watch 后，RV musl 和 LA musl 各 `rc=0`，均为 `9 TPASS / 0 TFAIL / 0 TBROK`。QEMU 为 9.2.1，RV 串口确认 OpenSBI v1.7。新增宿主断言覆盖父目录、目录自身、rename cookie 和 watch 删除顺序，定向通过。历史 LA 压力项沿用阶段十七记录。
 - GitHub `main` 为 `6a1e000`。开始时本地与 C #54 均在 `f5fdaf4`，工作树干净。A #55 `2260306`、#56 `878c305`、#57 `3b78e34` 均处于评审。#55 的同步异常修改未新增映射导出接口，#56 的 `Metadata::device` 服务节点 `rdev`，#57 的 512 项为进程文件表数，单表描述符范围以 `MAX_FDS` 为准。B 最近的 #51 `9cfb45d` 已随 #53 进入主线，变更为 RV musl 装载配置。
+
+## 阶段十九 · chroot 与进程根目录
+
+- 共享 VFS 接入 syscall 51。根目录随 fork 复制，exec 延续根目录，退出释放引用。新根独立于 cwd 和已打开的 dirfd，并参与 RAM 节点与挂载的生命周期检查。
+- 绝对路径、绝对符号链接及根处 `..` 使用进程根。`openat2` 的 `RESOLVE_IN_ROOT` 仍使用其 dirfd，`chdir` 与 `fchdir` 更新 cwd。原始 `getcwd` 在 cwd 位于根外时输出 `(unreachable)` 前缀。`/proc/<pid>/root` 的链接文本及解引用使用目标进程的实际根。
+- LTP `chroot02` 和 `chroot03` 在 RV musl、LA musl 均 `rc=0`，分别 `2 TPASS`、`5 TPASS`。定向宿主断言验证 fork、exec 路径、相对 dirfd、`getcwd`、proc 根链接及 `openat2`，已有 `openat2` 解析约束宿主断言也通过。
+- B 后续接入真实有效凭据、沿路径的目录搜索权限和 `CAP_SYS_CHROOT`。`chroot01`、`chroot04` 需要 `nobody` 与有效 UID 切换，本次定向回放选取 `chroot02`、`chroot03`。

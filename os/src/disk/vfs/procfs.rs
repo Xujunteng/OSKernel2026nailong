@@ -925,6 +925,35 @@ fn format_path_maybe_deleted(
 }
 
 impl FileState {
+    pub(super) fn proc_directory_target(&self, inode: u32) -> Result<Option<u32>> {
+        let (pid, is_root) = match (cwd_pid(inode), root_link_pid(inode)) {
+            (Some(pid), _) => (pid, false),
+            (_, Some(pid)) => (pid, true),
+            _ => return Ok(None),
+        };
+        let table = self.process_table_for_pid(pid).ok_or(ENOENT)?;
+        let process = &self.processes[table];
+        Ok(Some(if is_root { process.root } else { process.cwd }))
+    }
+
+    #[inline(never)]
+    pub(super) fn proc_directory_path<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        directory: u32,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let mut path = [0; MAX_PATH];
+        let root = self.processes[self.active].root;
+        let (start, _) = self.directory_path_from(fs, directory, root, &mut path, true)?;
+        format_path_maybe_deleted(
+            &path[start..path.len() - 1],
+            None,
+            self.metadata(fs, directory)?.links == 0,
+            output,
+        )
+    }
+
     pub(super) fn process_table_for_pid(&self, pid: u32) -> Option<usize> {
         if pid == 0 {
             return None;

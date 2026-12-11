@@ -282,6 +282,7 @@ struct ProcessFiles {
     pid: usize,
     close_generation: u64,
     cwd: u32,
+    root: u32,
     umask: u16,
     descriptors: [Option<Fd>; MAX_FDS],
 }
@@ -291,6 +292,7 @@ impl ProcessFiles {
         pid: 0,
         close_generation: 0,
         cwd: 0,
+        root: ext4::ROOT,
         umask: 0o022,
         descriptors: [None; MAX_FDS],
     };
@@ -636,8 +638,8 @@ impl FileState {
         Ok(())
     }
 
-    /// A fork copies descriptors, flags, cwd and the creation mask. The offset
-    /// and pipe endpoint remain shared until the final close.
+    /// A fork copies descriptors, flags, cwd, root and the creation mask.
+    /// The offset and pipe endpoint remain shared until the final close.
     pub(crate) fn fork_process(&mut self, parent: usize, child: usize) -> Result<()> {
         self.select_process(parent)?;
         if child == 0 || child == UNBOUND_PID || self.processes.iter().any(|p| p.pid == child) {
@@ -677,7 +679,7 @@ impl FileState {
                 self.close(fd).expect("live descriptor");
             }
         }
-        let cwd = self.processes[self.active].cwd;
+        let ProcessFiles { cwd, root, .. } = self.processes[self.active];
         self.processes[self.active] = ProcessFiles::EMPTY;
         self.slot_generations[self.active] =
             ((u32::from(self.slot_generations[self.active]) + 1) % procfs::FD_GENERATIONS) as u8;
@@ -685,6 +687,7 @@ impl FileState {
             self.collect_dentry(exe.entry, exe.inode);
         }
         self.collect(cwd);
+        self.collect(root);
     }
 
     /// Resolve against this process's cwd and read the complete image without
@@ -756,8 +759,7 @@ impl FileState {
                 | 23..=28
                 | 29
                 | 32..=40
-                | 43..=50
-                | 52..=57
+                | 43..=57
                 | 59
                 | 61..=71
                 | 73
@@ -954,6 +956,7 @@ impl FileState {
             ),
             49 => self.chdir::<U, R>(fs, a),
             50 => self.fchdir(fs, a),
+            51 => self.chroot::<U, R>(fs, a),
             52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
             57 => self.close(a).map(|()| 0),
             59 => self.pipe::<U>(a, b),
@@ -1625,15 +1628,9 @@ impl FileState {
 
     fn base<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize, path: &str) -> Result<u32> {
         if path.starts_with('/') {
-            return Ok(ext4::ROOT);
+            return Ok(self.processes[self.active].root);
         }
-        if fd as isize == AT_FDCWD {
-            return Ok(self.processes[self.active].cwd);
-        }
-        match self.open_file(fd)?.1.object {
-            Object::Node(inode) if self.metadata(fs, inode)?.is_directory() => Ok(inode),
-            _ => Err(ENOTDIR),
-        }
+        self.dirfd_inode(fs, fd)
     }
 
     fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
@@ -1847,7 +1844,11 @@ impl FileState {
         let no_xdev = rflags & RESOLVE_NO_XDEV != 0;
         let no_symlinks = rflags & RESOLVE_NO_SYMLINKS != 0;
         let no_magic = rflags & RESOLVE_NO_MAGICLINKS != 0;
-        let root_inode = if in_root { options.anchor } else { ext4::ROOT };
+        let root_inode = if in_root {
+            options.anchor
+        } else {
+            self.processes[self.active].root
+        };
         let start_fs = no_xdev.then(|| self.filesystem_id(options.anchor));
         if beneath && path.starts_with('/') {
             return Err(EXDEV);
@@ -1885,14 +1886,15 @@ impl FileState {
             if name.len() > 255 {
                 return Err(ENAMETOOLONG);
             }
-            let meta = if name == b".." && (beneath || in_root) && parent == options.anchor {
-                if beneath && options.anchor != ext4::ROOT {
-                    return Err(EXDEV);
-                }
-                self.metadata(fs, options.anchor)?
-            } else {
-                self.lookup(fs, parent, name)?
-            };
+            let meta =
+                if name == b".." && (parent == root_inode || beneath && parent == options.anchor) {
+                    if beneath && parent == options.anchor {
+                        return Err(EXDEV);
+                    }
+                    self.metadata(fs, parent)?
+                } else {
+                    self.lookup(fs, parent, name)?
+                };
             if let Some(expected_fs) = start_fs
                 && self.filesystem_id(meta.inode) != expected_fs
             {
@@ -1934,9 +1936,7 @@ impl FileState {
                     }
                     return self.metadata(fs, exe.inode);
                 }
-                if let Some(pid) = procfs::cwd_pid(meta.inode) {
-                    let table = self.process_table_for_pid(pid).ok_or(ENOENT)?;
-                    let dir = self.processes[table].cwd;
+                if let Some(dir) = self.proc_directory_target(meta.inode)? {
                     if let Some(expected_fs) = start_fs
                         && self.filesystem_id(dir) != expected_fs
                     {
@@ -1946,22 +1946,6 @@ impl FileState {
                         return self.metadata(fs, dir);
                     }
                     parent = dir;
-                    cursor = end + 1;
-                    continue;
-                }
-                if let Some(pid) = procfs::root_link_pid(meta.inode) {
-                    if !self.has_live_pid(pid) {
-                        return Err(ENOENT);
-                    }
-                    if let Some(expected_fs) = start_fs
-                        && self.filesystem_id(ext4::ROOT) != expected_fs
-                    {
-                        return Err(EXDEV);
-                    }
-                    if end == len {
-                        return self.metadata(fs, ext4::ROOT);
-                    }
-                    parent = ext4::ROOT;
                     cursor = end + 1;
                     continue;
                 }
@@ -2146,7 +2130,10 @@ impl FileState {
         while inode >= FIRST_INODE
             && self.ram.borrow().unlinked(inode)
             && !self.proc.keeps_image(|image| image == inode)
-            && !self.processes.iter().any(|p| p.pid != 0 && p.cwd == inode)
+            && !self
+                .processes
+                .iter()
+                .any(|p| p.pid != 0 && (p.cwd == inode || p.root == inode))
             && !self
                 .files
                 .iter()
@@ -2594,35 +2581,15 @@ impl FileState {
         }
         let mut path = [0; MAX_PATH];
         let path = U::path(pointer, &mut path)?;
-        let (base, options) =
-            if resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT | RESOLVE_NO_XDEV) != 0 {
-                let anchor = self.dirfd_inode(fs, dirfd)?;
-                let base = if path.starts_with('/') {
-                    if resolve & RESOLVE_IN_ROOT != 0 {
-                        anchor
-                    } else {
-                        ext4::ROOT
-                    }
-                } else {
-                    anchor
-                };
-                (
-                    base,
-                    ResolveOptions {
-                        flags: resolve,
-                        anchor,
-                    },
-                )
-            } else {
-                let base = self.base(fs, dirfd, path)?;
-                (
-                    base,
-                    ResolveOptions {
-                        flags: resolve,
-                        anchor: base,
-                    },
-                )
-            };
+        let base = if resolve & RESOLVE_IN_ROOT != 0 {
+            self.dirfd_inode(fs, dirfd)?
+        } else {
+            self.base(fs, dirfd, path)?
+        };
+        let options = ResolveOptions {
+            flags: resolve,
+            anchor: base,
+        };
         if tmpfile {
             let fd = self.next_open_fd::<U>()?;
             let dir = self.resolve_entry(fs, base, path, true, options, None, None, None)?;
@@ -2891,6 +2858,21 @@ impl FileState {
         Ok(0)
     }
 
+    fn chroot<U: User, R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, ptr: usize) -> Result<usize> {
+        let mut path = [0; MAX_PATH];
+        let path = U::path(ptr, &mut path)?;
+        let table = self.active;
+        let directory = self.resolve(fs, self.processes[table].cwd, path, true)?;
+        if !directory.is_directory() {
+            return Err(ENOTDIR);
+        }
+        // Suite tasks currently use one privileged identity. A credential
+        // implementation must check directory search and CAP_SYS_CHROOT here.
+        let old_root = core::mem::replace(&mut self.processes[table].root, directory.inode);
+        self.collect(old_root);
+        Ok(0)
+    }
+
     fn getcwd<U: User, R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
@@ -2898,8 +2880,17 @@ impl FileState {
         capacity: usize,
     ) -> Result<usize> {
         let mut result = [0; MAX_PATH];
-        let cwd = self.processes[self.active].cwd;
-        let start = self.directory_path(fs, cwd, &mut result, false)?;
+        let ProcessFiles { cwd, root, .. } = self.processes[self.active];
+        if cwd >= FIRST_INODE && self.ram.borrow().unlinked(cwd) {
+            return Err(ENOENT);
+        }
+        let (mut start, reachable) = self.directory_path_from(fs, cwd, root, &mut result, false)?;
+        if !reachable {
+            let prefix = b"(unreachable)";
+            let end = start;
+            start = start.checked_sub(prefix.len()).ok_or(ENAMETOOLONG)?;
+            result[start..end].copy_from_slice(prefix);
+        }
         let bytes = &result[start..];
         if bytes.len() > capacity {
             return Err(ERANGE);
@@ -2912,12 +2903,24 @@ impl FileState {
     fn directory_path<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
-        mut directory: u32,
+        directory: u32,
         result: &mut [u8; MAX_PATH],
         allow_detached: bool,
     ) -> Result<usize> {
+        self.directory_path_from(fs, directory, ext4::ROOT, result, allow_detached)
+            .map(|(start, _)| start)
+    }
+
+    fn directory_path_from<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        mut directory: u32,
+        root: u32,
+        result: &mut [u8; MAX_PATH],
+        allow_detached: bool,
+    ) -> Result<(usize, bool)> {
         let mut cursor = result.len() - 1;
-        while directory != ext4::ROOT {
+        while directory != root && directory != ext4::ROOT {
             if directory == fat::FIRST {
                 directory = self.mount.borrow().covered;
                 continue;
@@ -2994,7 +2997,7 @@ impl FileState {
             cursor -= 1;
             result[cursor] = b'/';
         }
-        Ok(cursor)
+        Ok((cursor, directory == root))
     }
 
     fn seek<R: ReadAt>(
@@ -3944,22 +3947,8 @@ impl FileState {
         if let Some(exe) = self.proc.executable(meta.inode) {
             return self.exe_path(fs, exe, output);
         }
-        if let Some(pid) = procfs::cwd_pid(meta.inode) {
-            let table = self.process_table_for_pid(pid).ok_or(ENOENT)?;
-            let mut path = [0; MAX_PATH];
-            let start = self.directory_path(fs, self.processes[table].cwd, &mut path, true)?;
-            let bytes = &path[start..path.len() - 1];
-            let dst = output.get_mut(..bytes.len()).ok_or(ENAMETOOLONG)?;
-            dst.copy_from_slice(bytes);
-            return Ok(bytes.len());
-        }
-        if let Some(pid) = procfs::root_link_pid(meta.inode) {
-            if !self.has_live_pid(pid) {
-                return Err(ENOENT);
-            }
-            let dst = output.get_mut(..1).ok_or(ENAMETOOLONG)?;
-            dst[0] = b'/';
-            return Ok(1);
+        if let Some(inode) = self.proc_directory_target(meta.inode)? {
+            return self.proc_directory_path(fs, inode, output);
         }
         if let Some((table, generation, fd)) = procfs::decode_fd_entry(meta.inode) {
             return self.proc_fd_link_target(fs, table, generation, fd, output);

@@ -4565,3 +4565,109 @@ fn inotify_directory_move_and_delete_distinguish_parent_and_self() {
     });
     assert_eq!(call(63, [fd, 128, 512, 0, 0, 0]), -11);
 }
+
+#[test]
+fn chroot_preserves_cwd_and_resolves_paths_against_each_process_root() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    let path = |value: &[u8]| HostUser::store(0, value).unwrap();
+    let syscall = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<HostUser, _>(fs, id, args)
+    };
+    let open = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, dir, name, flags| {
+        path(name);
+        syscall(files, fs, 56, [dir, 0, flags, 0o755, 0, 0])
+    };
+    for dir in [b"/tmp/jail\0".as_slice(), b"/tmp/jail/sub\0"] {
+        path(dir);
+        assert_eq!(
+            syscall(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]),
+            0
+        );
+    }
+    let outside = open(&mut files, &mut fs, cwd, b"/tmp\0", 0o10000000) as usize;
+    let procfd = open(&mut files, &mut fs, cwd, b"/proc\0", 0o10000000) as usize;
+    let sub = open(&mut files, &mut fs, cwd, b"/tmp/jail/sub\0", 0o10000000) as usize;
+    let executable = open(&mut files, &mut fs, sub, b"prog\0", 0o101) as usize;
+    HostUser::store(96, b"guest").unwrap();
+    assert_eq!(
+        syscall(&mut files, &mut fs, 64, [executable, 96, 5, 0, 0, 0]),
+        5
+    );
+    path(b"/sub/prog\0");
+    HostUser::store(32, b"/tmp/jail/link\0").unwrap();
+    assert_eq!(syscall(&mut files, &mut fs, 36, [0, cwd, 32, 0, 0, 0]), 0);
+    path(b"/tmp/jail/sub/prog\0");
+    assert_eq!(syscall(&mut files, &mut fs, 51, [0; 6]), -20);
+    path(b"/missing\0");
+    assert_eq!(syscall(&mut files, &mut fs, 51, [0; 6]), -2);
+    path(b"/tmp\0");
+    assert_eq!(syscall(&mut files, &mut fs, 49, [0; 6]), 0);
+    path(b"jail\0");
+    assert_eq!(syscall(&mut files, &mut fs, 51, [0; 6]), 0);
+    let getcwd = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, expected: &[u8]| {
+        assert_eq!(
+            syscall(files, fs, 17, [128, 128, 0, 0, 0, 0]),
+            expected.len() as isize
+        );
+        USER.with_borrow(|u| assert_eq!(&u[128..128 + expected.len()], expected));
+    };
+    getcwd(&mut files, &mut fs, b"(unreachable)/tmp\0");
+    assert!(open(&mut files, &mut fs, cwd, b"jail/sub/prog\0", 0) >= 0);
+    assert!(open(&mut files, &mut fs, outside, b"jail/sub/prog\0", 0) >= 0);
+    assert!(open(&mut files, &mut fs, usize::MAX, b"/../../link\0", 0) >= 0);
+    assert_eq!(
+        open(&mut files, &mut fs, cwd, b"/tmp/jail/sub/prog\0", 0),
+        -2
+    );
+
+    let how = |resolve: u64| {
+        let mut bytes = [0; 24];
+        bytes[16..].copy_from_slice(&resolve.to_le_bytes());
+        HostUser::store(64, &bytes).unwrap();
+    };
+    path(b"/../prog\0");
+    how(0x10);
+    assert!(syscall(&mut files, &mut fs, 437, [sub, 0, 64, 24, 0, 0]) >= 0);
+    how(0x01);
+    path(b"/link\0");
+    assert!(syscall(&mut files, &mut fs, 437, [usize::MAX, 0, 64, 24, 0, 0]) >= 0);
+    let mut image = [0; 5];
+    assert_eq!(files.read_exec(&mut fs, "/link", &mut image), Ok(5));
+    assert_eq!(&image, b"guest");
+    files.close_on_exec();
+
+    path(b"self/root\0");
+    assert_eq!(
+        syscall(&mut files, &mut fs, 78, [procfd, 0, 128, 128, 0, 0]),
+        1
+    );
+    USER.with_borrow(|u| assert_eq!(&u[128..129], b"/"));
+    assert!(open(&mut files, &mut fs, procfd, b"10/root/sub/prog\0", 0) >= 0);
+    assert_eq!(syscall(&mut files, &mut fs, 50, [sub, 0, 0, 0, 0, 0]), 0);
+    getcwd(&mut files, &mut fs, b"/sub\0");
+    files.fork_process(10, 11).unwrap();
+    files.select_process(11).unwrap();
+    getcwd(&mut files, &mut fs, b"/sub\0");
+    assert!(open(&mut files, &mut fs, cwd, b"/link\0", 0) >= 0);
+    path(b".\0");
+    assert_eq!(syscall(&mut files, &mut fs, 51, [0; 6]), 0);
+    files.select_process(10).unwrap();
+    path(b"11/root\0");
+    assert_eq!(
+        syscall(&mut files, &mut fs, 78, [procfd, 0, 128, 128, 0, 0]),
+        4
+    );
+    USER.with_borrow(|u| assert_eq!(&u[128..132], b"/sub"));
+    files.exit_process(11);
+    files.select_process(10).unwrap();
+    assert_eq!(
+        syscall(&mut files, &mut fs, 78, [procfd, 0, 128, 128, 0, 0]),
+        -2
+    );
+}

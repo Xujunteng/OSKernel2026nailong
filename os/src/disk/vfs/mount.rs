@@ -267,16 +267,19 @@ impl FileState {
     }
 
     fn mount_busy(&self, inside: impl Fn(u32) -> bool) -> bool {
-        let cwd_inside = self
+        let process_inside = self
             .processes
             .iter()
-            .any(|table| table.pid != 0 && inside(table.cwd));
+            .any(|table| table.pid != 0 && (inside(table.cwd) || inside(table.root)));
         let open_inside = self
             .files
             .iter()
             .flatten()
             .any(|file| file.object.inode().is_some_and(&inside));
-        cwd_inside || open_inside || self.pipes.has_fifo(&inside) || self.proc.keeps_image(inside)
+        process_inside
+            || open_inside
+            || self.pipes.has_fifo(&inside)
+            || self.proc.keeps_image(inside)
     }
 
     #[inline(never)]
