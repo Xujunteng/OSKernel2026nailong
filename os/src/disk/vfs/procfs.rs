@@ -37,7 +37,7 @@ static PIPE_USER_PAGES_SOFT_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_PIPE_U
 static LEASE_BREAK_TIME_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_LEASE_BREAK_TIME);
 // Reserve one directory and its entries for each valid PID. The range
 // depends on the PID limit, independently of the open file-table capacity.
-const STRIDE: u32 = 11;
+const STRIDE: u32 = 12;
 const PID_FIRST: u32 = INOTIFY_MAX_WATCHES - STRIDE * (PROC_PID_MAX as u32 - 1);
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
@@ -49,6 +49,7 @@ const ROOT_LINK: u32 = 7;
 const FD_DIR: u32 = 8;
 const FDINFO_DIR: u32 = 9;
 const MAPS: u32 = 10;
+const MOUNTINFO: u32 = 11;
 pub(super) const FD_GENERATIONS: u32 = 64;
 const FD_TABLE_SPAN: u32 = MAX_FILE_TABLES as u32 * FD_GENERATIONS * MAX_FDS as u32;
 const FD_ENTRY_FIRST: u32 = PID_FIRST - FD_TABLE_SPAN;
@@ -123,6 +124,14 @@ pub(super) fn is_mounts(inode: u32) -> bool {
 
 pub(super) fn maps_pid(inode: u32) -> Option<u32> {
     pid_entry(inode).and_then(|(pid, entry)| (entry == MAPS).then_some(pid))
+}
+
+fn mounts_pid(inode: u32) -> Option<u32> {
+    pid_entry(inode).and_then(|(pid, entry)| (entry == PID_MOUNTS).then_some(pid))
+}
+
+pub(super) fn mountinfo_pid(inode: u32) -> Option<u32> {
+    pid_entry(inode).and_then(|(pid, entry)| (entry == MOUNTINFO).then_some(pid))
 }
 
 fn parse_fd_name(name: &[u8]) -> Option<usize> {
@@ -297,6 +306,30 @@ struct StatBuffer<'a> {
     len: usize,
 }
 
+// Stream bytes from a generated proc file at the open description's offset.
+pub(super) struct ProcOutput<'a> {
+    pub(super) offset: u64,
+    pub(super) output: &'a mut [u8],
+    pub(super) len: usize,
+}
+
+impl ProcOutput<'_> {
+    pub(super) fn append(&mut self, bytes: &[u8]) {
+        let skip = self.offset.min(bytes.len() as u64) as usize;
+        self.offset -= skip as u64;
+        let count = (bytes.len() - skip).min(self.output.len() - self.len);
+        self.output[self.len..self.len + count].copy_from_slice(&bytes[skip..skip + count]);
+        self.len += count;
+    }
+}
+
+impl Write for ProcOutput<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.append(text.as_bytes());
+        Ok(())
+    }
+}
+
 impl StatBuffer<'_> {
     fn append(&mut self, bytes: &[u8]) {
         let end = self.len + bytes.len();
@@ -453,6 +486,7 @@ impl Processes {
             b"fd" if has_table_pid(pid) => Ok(parent + FD_DIR),
             b"fdinfo" if has_table_pid(pid) => Ok(parent + FDINFO_DIR),
             b"maps" if has_table_pid(pid) => Ok(parent + MAPS),
+            b"mountinfo" if has_table_pid(pid) => Ok(parent + MOUNTINFO),
             b"stat" | b"status" | b"cmdline"
                 if let Ok(task) = self.task(pid)
                     && task.stat.state != 0
@@ -603,7 +637,7 @@ impl Processes {
                 } else if (entry == CWD && has_table) || (entry == ROOT_LINK && live) {
                     (0o120777, 1, 0)
                 } else if (entry == PID_MOUNTS && live)
-                    || (entry == MAPS && has_table)
+                    || (matches!(entry, MAPS | MOUNTINFO) && has_table)
                     || self.task(pid).is_ok_and(|task| {
                         task.stat.state != 0
                             && match entry {
@@ -796,6 +830,7 @@ impl Processes {
                 (dir + FD_DIR, 4, b"fd", has_table),
                 (dir + FDINFO_DIR, 4, b"fdinfo", has_table),
                 (dir + MAPS, 8, b"maps", has_table),
+                (dir + MOUNTINFO, 8, b"mountinfo", has_table),
             ]
         };
         for (i, &(inode, kind, name, enabled)) in entries.iter().enumerate().skip(next as usize) {
@@ -953,6 +988,17 @@ fn format_path_maybe_deleted(
 }
 
 impl FileState {
+    pub(super) fn proc_mount_root(&self, inode: u32) -> u32 {
+        let table = if inode == MOUNTS {
+            Some(self.active)
+        } else {
+            mountinfo_pid(inode)
+                .or_else(|| mounts_pid(inode))
+                .and_then(|pid| self.process_table_for_pid(pid))
+        };
+        table.map_or(ext4::ROOT, |index| self.processes[index].root)
+    }
+
     pub(super) fn proc_directory_target(&self, inode: u32) -> Result<Option<u32>> {
         let (pid, is_root) = match (cwd_pid(inode), root_link_pid(inode)) {
             (Some(pid), _) => (pid, false),
@@ -977,7 +1023,7 @@ impl FileState {
         format_path_maybe_deleted(
             &path[start..path.len() - 1],
             None,
-            self.metadata(fs, directory)?.links == 0,
+            directory >= FIRST_INODE && self.ram.borrow().unlinked(directory),
             output,
         )
     }
@@ -1098,6 +1144,7 @@ impl FileState {
                 .fd_metadata_for(fs, entry.slot(), open)
                 .map_or(0, |meta| meta.inode);
             let flags = open.flags | if entry.cloexec() { O_CLOEXEC } else { 0 };
+            let mount = open.object.inode().map_or(0, |inode| self.mount_id(inode));
             let mut text = [0u8; 512];
             let mut out = StatBuffer {
                 data: &mut text,
@@ -1105,8 +1152,8 @@ impl FileState {
             };
             writeln!(
                 out,
-                "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t0\nino:\t{}",
-                open.offset, flags, ino
+                "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}",
+                open.offset, flags, mount, ino
             )
             .unwrap();
             if let Object::EventFd(index) = open.object {
@@ -1458,6 +1505,7 @@ impl FileState {
                         FD_DIR => "/fd",
                         FDINFO_DIR => "/fdinfo",
                         MAPS => "/maps",
+                        MOUNTINFO => "/mountinfo",
                         _ => "",
                     };
                     write!(out, "/proc/{pid}{suffix}").unwrap();

@@ -479,3 +479,9 @@
 - `/proc/self/maps` 和 `/proc/<pid>/maps` 在读取时采样目标进程。RV 读取 `MemorySet`、Sv39 页权限与 `GuestVm`，LA 读取进程自身 ELF/栈权限及 `VmLayout` 和文件后备槽位。两架构均覆盖按需页、`PROT_NONE`、共享与私有映射、栈、堆及 SysV 附加区间。
 - ELF 装载保留实际 `PT_LOAD` 文件偏移，并将主程序与解释器 inode 随进程映像保留。文件 mmap 从 VM 后备对象取得 inode、偏移和可回溯路径，关闭原 fd 后仍可读取。文件设备字段沿用 VFS 的 `st_dev`。进程间访问检查沿用当前 procfs 单一身份模型，真实 `PTRACE_MODE_READ_FSCREDS` 待 B 的凭据接口。
 - `c_proc_maps_probe.rs` 在 RV、LA 的独立 EXT4 探针盘均退出 0。断言覆盖短读、主程序与栈、非零文件偏移、关闭 fd 后的共享映射、子进程 `mprotect(PROT_NONE)` 和 `munmap` 后移除。两架构定向 Clippy 通过。本次未回放原盘的全目录 `proc01`。
+
+## 阶段二十一 · procfs mountinfo
+
+- `/proc/self/mountinfo`、`/proc/<pid>/mountinfo` 与 `/proc/*/mounts` 共用实际挂载视图。挂载 ID 由挂载根分配，父 ID 取自挂载点所在文件系统。按目标进程根过滤并输出相对路径，支持字段转义和偏移短读。`fdinfo` 的节点 `mnt_id` 与此视图对应。
+- 输出实际 EXT4、procfs、VFAT、tmpfs 的来源和只读状态，tmpfs 同时保留源字符串和已应用的 `mode`、`uid`、`gid`。设备字段与 `stat`、`statx` 一致。现有 EXT4、VFAT、procfs `st_dev` 为 `0:0`，tmpfs 使用已分配的 minor。当前 VFS 尚无对应的块设备主次号注册接口。
+- 宿主定向断言通过，覆盖嵌套 tmpfs、转义、重挂载、chroot 可见性、卸载后的记录更新和 `fdinfo` ID。RV 独立分区盘探针验证实际 VFAT 挂载、EXT4 `/dev/vda1`、VFAT `/dev/vda2` 和卸载后记录消失，退出 0。RV、LA 定向 Clippy 通过。

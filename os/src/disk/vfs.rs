@@ -3447,9 +3447,16 @@ impl FileState {
                 .read(fs.storage(), inode, offset, output)
         } else if let Some(file) = self.runtime_file(inode) {
             Ok(file.read(offset, output))
-        } else if procfs::is_mounts(inode) {
+        } else if procfs::is_mounts(inode) || procfs::mountinfo_pid(inode).is_some() {
             self.proc_metadata(inode)?;
-            self.read_mounts(fs, offset, output)
+            let root = self.proc_mount_root(inode);
+            self.read_mounts(
+                fs,
+                root,
+                procfs::mountinfo_pid(inode).is_some(),
+                offset,
+                output,
+            )
         } else if let Some(pid) = procfs::maps_pid(inode) {
             self.read_proc_maps(fs, pid, offset, output)
         } else if procfs::is_proc(inode) {

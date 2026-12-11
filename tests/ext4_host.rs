@@ -3501,7 +3501,7 @@ fn procfs_fd_fdinfo_cwd_and_root_expose_live_descriptors_and_magic_links() {
             text.contains("flags:\t02000002\n"),
             "unexpected fdinfo: {text}"
         );
-        assert!(text.contains("mnt_id:\t0\n"), "unexpected fdinfo: {text}");
+        assert!(text.contains("mnt_id:\t1\n"), "unexpected fdinfo: {text}");
         assert!(text.contains("ino:\t"), "unexpected fdinfo: {text}");
     });
     assert_eq!(call(57, [info_fd as usize, 0, 0, 0, 0, 0]), 0);
@@ -4670,4 +4670,81 @@ fn chroot_preserves_cwd_and_resolves_paths_against_each_process_root() {
         syscall(&mut files, &mut fs, 78, [procfd, 0, 128, 128, 0, 0]),
         -2
     );
+}
+
+#[test]
+fn mountinfo_reports_live_ids_parent_paths_options_and_process_roots() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    let mut call =
+        |files: &mut vfs::FileState, id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    HostUser::store(0, b"/tmp/outer mount\0").unwrap();
+    HostUser::store(32, b"/tmp/outer mount/inner\0").unwrap();
+    HostUser::store(64, b"source name\0").unwrap();
+    HostUser::store(80, b"tmpfs\0").unwrap();
+    HostUser::store(96, b"mode=700,uid=12,gid=34\0").unwrap();
+    assert_eq!(call(&mut files, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, 40, [64, 0, 80, 0, 96, 0]), 0);
+    assert_eq!(call(&mut files, 34, [cwd, 32, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, 40, [0, 32, 80, 0, 0, 0]), 0);
+
+    let read =
+        |files: &mut vfs::FileState,
+         fd: usize,
+         call: &mut dyn FnMut(&mut vfs::FileState, usize, [usize; 6]) -> isize| {
+            let first = call(files, 67, [fd, 256, 23, 0, 0, 0]);
+            assert_eq!(first, 23);
+            let rest = call(files, 67, [fd, 279, 700, 23, 0, 0]);
+            assert!(rest > 0);
+            USER.with_borrow(|u| String::from_utf8(u[256..279 + rest as usize].to_vec()).unwrap())
+        };
+    HostUser::store(128, b"/proc/self/mountinfo\0").unwrap();
+    let info = call(&mut files, 56, [cwd, 128, 0, 0, 0, 0]) as usize;
+    let full = read(&mut files, info, &mut call);
+    let mut rows = full.lines();
+    assert_eq!(rows.next(), Some("1 1 0:0 / / ro - ext4 /dev/vda ro"));
+    assert_eq!(rows.next(), Some("2 1 0:0 / /proc ro - proc proc ro"));
+    let outer = rows.next().unwrap();
+    let id = outer.split_whitespace().next().unwrap();
+    assert!(
+        outer.ends_with(
+            " / /tmp/outer\\040mount rw - tmpfs source\\040name rw,mode=700,uid=12,gid=34"
+        )
+    );
+    let inner = rows.next().unwrap();
+    let inner_id = inner.split_whitespace().next().unwrap();
+    assert_ne!(inner_id, id);
+    assert_eq!(inner.split_whitespace().nth(1), Some(id));
+    assert!(
+        inner.ends_with(" / /tmp/outer\\040mount/inner rw - tmpfs none rw,mode=1777,uid=0,gid=0")
+    );
+    assert!(rows.next().is_none());
+
+    assert_eq!(call(&mut files, 40, [0, 32, 0, 33, 0, 0]), 0);
+    let remounted = read(&mut files, info, &mut call);
+    assert!(remounted.lines().last().unwrap().starts_with(inner_id));
+    assert!(remounted.ends_with("inner ro - tmpfs none ro,mode=1777,uid=0,gid=0\n"));
+    files.fork_process(10, 11).unwrap();
+    files.select_process(11).unwrap();
+    assert_eq!(call(&mut files, 51, [0; 6]), 0);
+    files.select_process(10).unwrap();
+    HostUser::store(128, b"/proc/11/mountinfo\0").unwrap();
+    let child = call(&mut files, 56, [cwd, 128, 0, 0, 0, 0]) as usize;
+    let rooted = read(&mut files, child, &mut call);
+    let rooted: Vec<_> = rooted.lines().collect();
+    assert_eq!(rooted.len(), 2);
+    assert!(rooted[0].ends_with(" / / rw - tmpfs source\\040name rw,mode=700,uid=12,gid=34"));
+    assert!(rooted[1].ends_with(" / /inner ro - tmpfs none ro,mode=1777,uid=0,gid=0"));
+    assert_eq!(call(&mut files, 39, [32, 0, 0, 0, 0, 0]), 0);
+    let after = read(&mut files, child, &mut call);
+    assert_eq!(after.lines().collect::<Vec<_>>(), rooted[..1]);
+    assert_eq!(call(&mut files, 39, [0; 6]), -16);
+    files.exit_process(11);
+    files.select_process(10).unwrap();
+    assert_eq!(call(&mut files, 39, [0; 6]), 0);
 }

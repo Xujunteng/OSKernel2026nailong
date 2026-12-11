@@ -4,17 +4,32 @@ use super::{
     EBUSY, EINVAL, ENODEV, ENOTDIR, EROFS, Ext4, FIRST_INODE, FileState, MAX_PATH, Object, ReadAt,
     Result, User, errno, ext4, fat, procfs, rtc,
 };
+use alloc::vec::Vec;
+use core::fmt::Write;
+use procfs::ProcOutput;
 
 const MS_RDONLY: usize = 1;
 const MS_REMOUNT: usize = 32;
 const TMPFS_FLAGS: usize = MS_RDONLY | 2 | 4 | MS_REMOUNT | 32768;
 const TMPFS_MOUNTS: usize = 8;
 
-#[derive(Clone, Copy)]
 pub(super) struct Tmpfs {
     pub(super) root: u32,
     pub(super) covered: u32,
     pub(super) read_only: bool,
+    source: Option<Vec<u8>>,
+    mode: u16,
+    uid: u32,
+    gid: u32,
+}
+
+struct MountView<'a> {
+    root: u32,
+    covered: u32,
+    kind: &'static [u8],
+    source: &'a [u8],
+    read_only: bool,
+    tmpfs: Option<&'a Tmpfs>,
 }
 
 impl FileState {
@@ -53,11 +68,21 @@ impl FileState {
             .map_or(0, |mount| mount.root - FIRST_INODE + 1)
     }
 
+    pub(super) fn mount_id(&self, inode: u32) -> u32 {
+        match self.filesystem_id(inode) {
+            0 => 1,
+            procfs::ROOT => 2,
+            fat::FIRST => 3,
+            root => 4 + (root - FIRST_INODE),
+        }
+    }
+
     fn attach_tmpfs<U: User>(
         &mut self,
         covered: u32,
         flags: usize,
         options: &str,
+        source: Option<Vec<u8>>,
     ) -> Result<usize> {
         if self.tmpfs.len() == TMPFS_MOUNTS {
             return Err(-28); // ENOSPC
@@ -90,6 +115,10 @@ impl FileState {
             root,
             covered,
             read_only: flags & MS_RDONLY != 0,
+            source,
+            mode,
+            uid,
+            gid,
         });
         Ok(0)
     }
@@ -160,9 +189,17 @@ impl FileState {
             _ => return Err(ENODEV),
         };
         let mut fat_device = None;
+        let mut tmpfs_source = None;
         if tmpfs {
             if flags & !TMPFS_FLAGS != 0 {
                 return Err(EINVAL);
+            }
+            if source != 0 {
+                let name = U::path(source, &mut path)?.as_bytes();
+                let mut saved = Vec::new();
+                saved.try_reserve_exact(name.len()).map_err(|_| -12isize)?;
+                saved.extend_from_slice(name);
+                tmpfs_source = Some(saved);
             }
         } else {
             // Preserve the original VFAT flag set.
@@ -203,8 +240,7 @@ impl FileState {
             U::path(options, &mut path)?
         };
         let Some((number, partition)) = fat_device else {
-            // tmpfs is a nodev filesystem. The source argument need not name a device.
-            return self.attach_tmpfs::<U>(target.inode, flags, options);
+            return self.attach_tmpfs::<U>(target.inode, flags, options, tmpfs_source);
         };
         let writable = match options {
             "" => false,
@@ -286,48 +322,105 @@ impl FileState {
     pub(super) fn read_mounts<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
+        root: u32,
+        mountinfo: bool,
         offset: u64,
         output: &mut [u8],
     ) -> Result<usize> {
-        let mut view = MountTable {
+        let ext4_source: &[u8] = if fs.is_partitioned() {
+            b"/dev/vda1"
+        } else {
+            b"/dev/vda"
+        };
+        let fixed = [
+            MountView {
+                root: ext4::ROOT,
+                covered: ext4::ROOT,
+                kind: b"ext4",
+                source: ext4_source,
+                read_only: true,
+                tmpfs: None,
+            },
+            MountView {
+                root: procfs::ROOT,
+                covered: ext4::ROOT,
+                kind: b"proc",
+                source: b"proc",
+                read_only: true,
+                tmpfs: None,
+            },
+        ];
+        let fat = self.mount.borrow();
+        let mut fat_source = *b"/dev/vda0";
+        fat_source[8] += fat.partition_number;
+        let vfat = (fat.covered != 0).then(|| MountView {
+            root: fat::FIRST,
+            covered: fat.covered,
+            kind: b"vfat",
+            source: &fat_source,
+            read_only: !fat.writable(),
+            tmpfs: None,
+        });
+        let tmpfs = self.tmpfs.iter().map(|mount| MountView {
+            root: mount.root,
+            covered: mount.covered,
+            kind: b"tmpfs",
+            source: mount.source.as_deref().unwrap_or(b"none"),
+            read_only: mount.read_only,
+            tmpfs: Some(mount),
+        });
+        let mut out = ProcOutput {
             offset,
             output,
             len: 0,
         };
-        view.append(if fs.is_partitioned() {
-            b"/dev/vda1"
-        } else {
-            b"/dev/vda"
-        });
-        view.append(b" / ext4 ro 0 0\nproc /proc proc ro 0 0\n");
-        let mount = self.mount.borrow();
-        if mount.covered != 0 && view.len < view.output.len() {
-            let mut path = [0; MAX_PATH];
-            let start = self.directory_path(fs, mount.covered, &mut path, false)?;
-            view.append(b"/dev/vda");
-            view.append(&[b'0' + mount.partition_number, b' ']);
-            view.append_path(&path[start..MAX_PATH - 1]);
-            view.append(if mount.writable() {
-                b" vfat rw 0 0\n"
-            } else {
-                b" vfat ro 0 0\n"
-            });
-        }
-        for mount in &self.tmpfs {
-            if view.len == view.output.len() {
+        let mut path = [0; MAX_PATH];
+        for mount in fixed.into_iter().chain(vfat).chain(tmpfs) {
+            if out.len == out.output.len() {
                 break;
             }
-            let mut path = [0; MAX_PATH];
-            let start = self.directory_path(fs, mount.covered, &mut path, false)?;
-            view.append(b"tmpfs ");
-            view.append_path(&path[start..MAX_PATH - 1]);
-            view.append(if mount.read_only {
-                b" tmpfs ro 0 0\n"
+            let (start, visible) =
+                self.directory_path_from(fs, mount.root, root, &mut path, false)?;
+            if !visible {
+                continue;
+            }
+            let path = &path[start..MAX_PATH - 1];
+            let access = if mount.read_only { b"ro" } else { b"rw" };
+            if mountinfo {
+                let id = self.mount_id(mount.root);
+                let parent = self.mount_id(mount.covered);
+                let minor = self.stat_device(mount.root);
+                write!(out, "{id} {parent} 0:{minor} / ").unwrap();
+                append_escaped(&mut out, path);
+                out.append(b" ");
+                out.append(access);
+                out.append(b" - ");
+                out.append(mount.kind);
+                out.append(b" ");
+                append_escaped(&mut out, mount.source);
+                out.append(b" ");
+                out.append(access);
+                if let Some(tmpfs) = mount.tmpfs {
+                    write!(
+                        out,
+                        ",mode={:o},uid={},gid={}",
+                        tmpfs.mode, tmpfs.uid, tmpfs.gid
+                    )
+                    .unwrap();
+                }
+                out.append(b"\n");
             } else {
-                b" tmpfs rw 0 0\n"
-            });
+                append_escaped(&mut out, mount.source);
+                out.append(b" ");
+                append_escaped(&mut out, path);
+                out.append(b" ");
+                out.append(mount.kind);
+                out.append(b" ");
+                out.append(access);
+                out.append(b" 0 0\n");
+            }
         }
-        Ok(view.len)
+        Ok(out.len)
     }
 
     pub(super) fn mounted_parent<R: ReadAt>(
@@ -344,30 +437,14 @@ impl FileState {
     }
 }
 
-struct MountTable<'a> {
-    offset: u64,
-    output: &'a mut [u8],
-    len: usize,
-}
-
-impl MountTable<'_> {
-    fn append_path(&mut self, path: &[u8]) {
-        for byte in path {
-            self.append(match byte {
-                b' ' => b"\\040",
-                b'\t' => b"\\011",
-                b'\n' => b"\\012",
-                b'\\' => b"\\134",
-                other => core::slice::from_ref(other),
-            });
-        }
-    }
-
-    fn append(&mut self, bytes: &[u8]) {
-        let skip = self.offset.min(bytes.len() as u64) as usize;
-        self.offset -= skip as u64;
-        let count = (bytes.len() - skip).min(self.output.len() - self.len);
-        self.output[self.len..self.len + count].copy_from_slice(&bytes[skip..skip + count]);
-        self.len += count;
+fn append_escaped(out: &mut ProcOutput<'_>, field: &[u8]) {
+    for byte in field {
+        out.append(match byte {
+            b' ' => b"\\040",
+            b'\t' => b"\\011",
+            b'\n' => b"\\012",
+            b'\\' => b"\\134",
+            other => core::slice::from_ref(other),
+        });
     }
 }

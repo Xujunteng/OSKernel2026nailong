@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Format one process's live VM snapshot for procfs.
-use super::{
-    ENOENT, Ext4, FIRST_INODE, FileState, MAX_PATH, MappingSource, Object, OpenName, ReadAt,
-    Result, procfs,
-};
+use super::{ENOENT, Ext4, FIRST_INODE, FileState, MAX_PATH, OpenName, ReadAt, Result, procfs};
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+use super::{MappingSource, Object};
 use alloc::vec::Vec;
-use core::fmt::{self, Write};
+use core::fmt::Write;
+use procfs::ProcOutput;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum MapObject {
@@ -78,6 +78,7 @@ impl ProcMaps {
         self.ranges.sort_unstable_by_key(|map| map.start);
     }
 
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(crate) fn mapped_file(&mut self, file: &MappingSource) -> Result<MapObject> {
         let inode = file.inode();
         let name = if inode >= FIRST_INODE || file.name.len == 0 {
@@ -91,30 +92,6 @@ impl ProcMaps {
             Some(index)
         };
         Ok(MapObject::File { inode, name })
-    }
-}
-
-// Stream bytes from a generated proc file at the open description's offset.
-pub(super) struct ProcOutput<'a> {
-    pub(super) offset: u64,
-    pub(super) output: &'a mut [u8],
-    pub(super) len: usize,
-}
-
-impl ProcOutput<'_> {
-    pub(super) fn append(&mut self, bytes: &[u8]) {
-        let skip = self.offset.min(bytes.len() as u64) as usize;
-        self.offset -= skip as u64;
-        let count = (bytes.len() - skip).min(self.output.len() - self.len);
-        self.output[self.len..self.len + count].copy_from_slice(&bytes[skip..skip + count]);
-        self.len += count;
-    }
-}
-
-impl Write for ProcOutput<'_> {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.append(text.as_bytes());
-        Ok(())
     }
 }
 
