@@ -313,7 +313,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     loop {
         let (result, before, after, truncation, lease_deadline) = with_files(|files, fs| {
             let before = files.pipe_generation();
-            if files.needs_proc_snapshot(id, args[0]) {
+            if files.needs_proc_snapshot(id, args) {
                 crate::task::disk_suite::usage::publish_proc_stats(files);
             }
             if let Some(pid) = files.proc_maps_request(id, args) {

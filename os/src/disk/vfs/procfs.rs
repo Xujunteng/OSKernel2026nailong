@@ -988,6 +988,12 @@ fn format_path_maybe_deleted(
 }
 
 impl FileState {
+    pub(super) fn active_file_table_is_private(&self) -> bool {
+        self.proc
+            .task(self.proc_pid())
+            .is_ok_and(|task| task.stat.threads == 1)
+    }
+
     pub(super) fn proc_mount_root(&self, inode: u32) -> u32 {
         let table = if inode == MOUNTS {
             Some(self.active)

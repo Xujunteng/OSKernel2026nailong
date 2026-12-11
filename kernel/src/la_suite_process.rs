@@ -1368,7 +1368,7 @@ pub(super) fn run(
                 _ => {
                     let task_tid = task.id.pid;
                     let value = if crate::vfs::FileState::handles(id) {
-                        if fs.descriptors.needs_proc_snapshot(id, args[0]) {
+                        if fs.descriptors.needs_proc_snapshot(id, args) {
                             tasks.publish_tasks(fs.descriptors, hz);
                         }
                         if let Some(pid) = fs.descriptors.proc_maps_request(id, args) {

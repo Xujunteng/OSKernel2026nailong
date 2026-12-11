@@ -4748,3 +4748,64 @@ fn mountinfo_reports_live_ids_parent_paths_options_and_process_roots() {
     files.select_process(10).unwrap();
     assert_eq!(call(&mut files, 39, [0; 6]), 0);
 }
+
+#[test]
+fn close_range_obeys_fd_flags_sharing_and_final_close() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let mut call =
+        |files: &mut vfs::FileState, id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    let cwd = -100isize as usize;
+    let max = u32::MAX as usize;
+    let event = call(&mut files, 19, [1, 0, 0, 0, 0, 0]) as usize;
+    let timer = call(&mut files, 85, [1, 0, 0, 0, 0, 0]) as usize;
+    let notify = call(&mut files, 26, [0; 6]) as usize;
+    let epoll = call(&mut files, 20, [0; 6]) as usize;
+    let dup = call(&mut files, 23, [event, 0, 0, 0, 0, 0]) as usize;
+    let mut registration = [0; 16];
+    registration[0] = 1; // EPOLLIN
+    HostUser::store(64, &registration).unwrap();
+    assert_eq!(call(&mut files, 21, [epoll, 1, event, 64, 0, 0]), 0);
+    assert_eq!(call(&mut files, 436, [notify, event, 0, 0, 0, 0]), -22);
+    assert_eq!(call(&mut files, 436, [event, max, max, 0, 0, 0]), -22);
+    assert_eq!(call(&mut files, 436, [max, max, 0, 0, 0, 0]), 0);
+
+    files.proc_task(0, (10, 1), (10, 10), (b'R', 2), 0, 0);
+    assert_eq!(call(&mut files, 436, [event, notify, 2, 0, 0, 0]), -95);
+    assert_eq!(call(&mut files, 436, [event, notify, 6, 0, 0, 0]), -95);
+    assert_eq!(call(&mut files, 25, [event, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, 436, [event, notify, 4, 0, 0, 0]), 0);
+    for fd in [event, timer, notify] {
+        assert_eq!(call(&mut files, 25, [fd, 1, 0, 0, 0, 0]), 1);
+    }
+    assert_eq!(call(&mut files, 25, [epoll, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, 22, [epoll, 96, 1, 0, 0, 0]), 1);
+    files.close_on_exec();
+    for fd in [event, timer, notify] {
+        assert_eq!(call(&mut files, 25, [fd, 1, 0, 0, 0, 0]), -9);
+    }
+    let link = format!("/proc/self/fd/{event}\0");
+    HostUser::store(16, link.as_bytes()).unwrap();
+    assert_eq!(call(&mut files, 78, [cwd, 16, 128, 64, 0, 0]), -2);
+    assert_eq!(call(&mut files, 22, [epoll, 96, 1, 0, 0, 0]), 1);
+    files.proc_task(0, (10, 1), (10, 10), (b'R', 1), 0, 0);
+    assert_eq!(call(&mut files, 436, [dup, max, 2, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, 22, [epoll, 96, 1, 0, 0, 0]), 0);
+
+    HostUser::store(0, b"/tmp/locked\0").unwrap();
+    let owner = call(&mut files, 56, [cwd, 0, 0o102, 0o600, 0, 0]) as usize;
+    let other = call(&mut files, 56, [cwd, 0, 0o2, 0, 0, 0]) as usize;
+    assert_eq!(call(&mut files, 32, [owner, 2 | 4, 0, 0, 0, 0]), 0);
+    files.fork_process(10, 11).unwrap();
+    files.select_process(11).unwrap();
+    assert_eq!(call(&mut files, 436, [owner, owner, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, 32, [other, 2 | 4, 0, 0, 0, 0]), -11);
+    files.select_process(10).unwrap();
+    assert_eq!(call(&mut files, 25, [owner, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, 436, [owner, owner, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, 32, [other, 2 | 4, 0, 0, 0, 0]), 0);
+}

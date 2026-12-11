@@ -113,6 +113,8 @@ const RAM_COOKIE: u64 = 1 << 32;
 const ENOSYS: isize = -38;
 
 const AT_FDCWD: isize = -100;
+const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 const O_CREAT: usize = 0o100;
 const O_EXCL: usize = 0o200;
 const O_NOCTTY: usize = 0o400;
@@ -782,7 +784,7 @@ impl FileState {
                 | 279
                 | 285..=287
                 | 291
-                | 437
+                | 436..=437
                 | 439
                 | 441
                 | 452
@@ -802,12 +804,13 @@ impl FileState {
 
     /// The task table is copied on demand for calls that can inspect procfs.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-    pub(crate) fn needs_proc_snapshot(&self, syscall: usize, fd: usize) -> bool {
+    pub(crate) fn needs_proc_snapshot(&self, syscall: usize, args: [usize; 6]) -> bool {
         match syscall {
             // Descriptor management and readiness do not inspect procfs.
             19..=26 | 28 | 32 | 57 | 59 | 73 | 85..=87 | 199 | 279 | 441 => false,
+            436 => args[2] as u32 & CLOSE_RANGE_UNSHARE != 0,
             // Only regular and special nodes can route through procfs.
-            61 | 63..=70 | 80 | 286 | 287 => self.open_file(fd).is_ok_and(
+            61 | 63..=70 | 80 | 286 | 287 => self.open_file(args[0]).is_ok_and(
                 |(_, file)| matches!(file.object, Object::Node(inode) if procfs::is_proc(inode)),
             ),
             _ => true,
@@ -967,6 +970,7 @@ impl FileState {
             51 => self.chroot::<U, R>(fs, a),
             52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
             57 => self.close(a).map(|()| 0),
+            436 => self.close_range(a as u32, b as u32, c as u32),
             59 => self.pipe::<U>(a, b),
             61 => self.getdents::<U, R>(fs, a, b, c),
             62 => self.seek(fs, a, b as i64, c),
@@ -1291,6 +1295,37 @@ impl FileState {
             }
         }
         Ok(())
+    }
+
+    fn close_range(&mut self, first: u32, last: u32, flags: u32) -> Result<usize> {
+        if first > last || flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        // Fork gives each process its own descriptor table. Threads select
+        // the same table by TGID, and currently cannot detach it by TID.
+        if flags & CLOSE_RANGE_UNSHARE != 0 && !self.active_file_table_is_private() {
+            return Err(-95); // EOPNOTSUPP
+        }
+        let start = first as usize;
+        if start >= MAX_FDS {
+            return Ok(0);
+        }
+        let end = (last as usize).min(MAX_FDS - 1);
+        if flags & CLOSE_RANGE_CLOEXEC != 0 {
+            for entry in self.processes[self.active].descriptors[start..=end]
+                .iter_mut()
+                .flatten()
+            {
+                *entry = Fd::new(entry.slot(), true);
+            }
+        } else {
+            for fd in start..=end {
+                if self.processes[self.active].descriptors[fd].is_some() {
+                    self.close(fd)?;
+                }
+            }
+        }
+        Ok(0)
     }
 
     fn dup<U: User>(

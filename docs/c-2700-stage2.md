@@ -485,3 +485,10 @@
 - `/proc/self/mountinfo`、`/proc/<pid>/mountinfo` 与 `/proc/*/mounts` 共用实际挂载视图。挂载 ID 由挂载根分配，父 ID 取自挂载点所在文件系统。按目标进程根过滤并输出相对路径，支持字段转义和偏移短读。`fdinfo` 的节点 `mnt_id` 与此视图对应。
 - 输出实际 EXT4、procfs、VFAT、tmpfs 的来源和只读状态，tmpfs 同时保留源字符串和已应用的 `mode`、`uid`、`gid`。设备字段与 `stat`、`statx` 一致。现有 EXT4、VFAT、procfs `st_dev` 为 `0:0`，tmpfs 使用已分配的 minor。当前 VFS 尚无对应的块设备主次号注册接口。
 - 宿主定向断言通过，覆盖嵌套 tmpfs、转义、重挂载、chroot 可见性、卸载后的记录更新和 `fdinfo` ID。RV 独立分区盘探针验证实际 VFAT 挂载、EXT4 `/dev/vda1`、VFAT `/dev/vda2` 和卸载后记录消失，退出 0。RV、LA 定向 Clippy 通过。
+
+## 阶段二十二 · close_range
+
+- 共享 VFS 接入 syscall 436，处理无符号闭区间、空洞、`UINT_MAX`、无效范围与标志。关闭路径复用 `close`，沿用普通 fd、文件锁、epoll、eventfd、timerfd、inotify 和 procfs fd 视图的生命周期。`CLOSE_RANGE_CLOEXEC` 更新单表 fd 标志，由 exec 的现有路径关闭文件。遍历上限取 `MAX_FDS`，兼容 A #57 的进程文件表扩容。
+- `CLOSE_RANGE_UNSHARE` 查询当前线程组。fork 后已独享文件表的调用者可执行范围关闭或设置 CLOEXEC。活跃线程共用文件表时，返回 `EOPNOTSUPP`，调用在变更 fd 前结束。后续需要 B 的独立文件表对象、TID 到文件表的选择及 `clone(CLONE_FILES)` 共享引用生命周期，使调用线程可保留共享的 cwd/root，同时拆分 fd 表。
+- LTP `close_range02` 在 RV musl、LA musl 各 `8 TPASS / 0 TFAIL / 1 TBROK`，两列均退出 2。最后一项停在 `clone(CLONE_FILES)`，RV 返回 `ENOSYS`，LA 返回 `EINVAL`。双架构独立来宾探针各退出 0，验证普通 fork 的独享表上 `UNSHARE` 和 `UNSHARE | CLOEXEC`，以及父表保留 fd。宿主定向断言通过，覆盖共享表错误、epoll 和匿名描述符生命周期、procfs fd 消失及 flock 在最后引用关闭时释放。格式、差异检查和双架构定向 Clippy 通过。
+- `close_range01` 需要辅助块设备、`CLONE_FILES` 和至少 1000 的单进程描述符上限，保留待后续验证。下一轮先对接 B 的凭据与文件表拆分，再随 A 的真实辅助设备接口回放受阻原题。A #57 的扩大项为进程文件表容量，与单进程描述符上限及辅助块设备是不同的接口。
