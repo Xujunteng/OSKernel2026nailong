@@ -515,7 +515,7 @@ impl FileState {
                 mask & !PARENT_ONLY_EVENTS,
                 cookie,
                 None,
-                is_dir,
+                is_dir && mask & SELF_ONLY_EVENTS == 0,
                 false,
             );
         }

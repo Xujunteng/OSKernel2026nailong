@@ -459,4 +459,10 @@
 - 注：以上均为 C 本地定向验证证据，不代表团队集成验收或正式比赛成绩。
 
 ### 4. 下一阶段计划
-- **阶段十八**：修正 `inotify02` 的 `IN_MOVE_SELF`/`IN_DELETE_SELF` `IN_ISDIR` 标志并补跑 LA glibc 列全量 `inotify*` 确认，随后继续推进 `chroot` 等剩余不依赖 A/B 的 VFS/FS 能力。
+- **阶段十八**：修正 `inotify02` 的目录事件标志并执行定向验证。
+
+## 阶段十八 · 修正 inotify 目录自身事件
+
+- 目录的 `IN_MOVE_SELF`、`IN_DELETE_SELF` 清除 `IN_ISDIR`。父目录 `IN_MOVED_FROM`、`IN_MOVED_TO`、`IN_DELETE` 仍携带目录标志和名称。移动保留 inode watch，删除在最后一个链接移除时按现有链路派发 `IN_DELETE_SELF`、`IN_IGNORED` 并移除 watch。
+- `inotify02` 首次定向运行发现普通文件的 `unlink` 还向父目录误报链接计数 `IN_ATTRIB`。改为只派发给 inode watch 后，RV musl 和 LA musl 各 `rc=0`，均为 `9 TPASS / 0 TFAIL / 0 TBROK`。QEMU 为 9.2.1，RV 串口确认 OpenSBI v1.7。新增宿主断言覆盖父目录、目录自身、rename cookie 和 watch 删除顺序，定向通过。历史 LA 压力项沿用阶段十七记录。
+- GitHub `main` 为 `6a1e000`。开始时本地与 C #54 均在 `f5fdaf4`，工作树干净。A #55 `2260306`、#56 `878c305`、#57 `3b78e34` 均处于评审。#55 的同步异常修改未新增映射导出接口，#56 的 `Metadata::device` 服务节点 `rdev`，#57 的 512 项为进程文件表数，单表描述符范围以 `MAX_FDS` 为准。B 最近的 #51 `9cfb45d` 已随 #53 进入主线，变更为 RV musl 装载配置。

@@ -4515,3 +4515,53 @@ fn inotify_watches_events_rename_unlink_fionread_and_procfs() {
         assert_eq!(u32::from_le_bytes(u[132..136].try_into().unwrap()), 0x8000);
     });
 }
+
+#[test]
+fn inotify_directory_move_and_delete_distinguish_parent_and_self() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    HostUser::store(0, b"/tmp\0").unwrap();
+    HostUser::store(16, b"/tmp/a\0").unwrap();
+    HostUser::store(32, b"/tmp/b\0").unwrap();
+    assert_eq!(call(34, [cwd, 16, 0o755, 0, 0, 0]), 0);
+    let fd = call(26, [0o4000, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(27, [fd, 0, 0x02c0, 0, 0, 0]), 1);
+    assert_eq!(call(27, [fd, 16, 0x0c00, 0, 0, 0]), 2);
+    assert_eq!(call(38, [cwd, 16, cwd, 32, 0, 0]), 0);
+    assert_eq!(call(35, [cwd, 32, 0x200, 0, 0, 0]), 0);
+    let count = call(63, [fd, 128, 512, 0, 0, 0]) as usize;
+    USER.with_borrow(|user| {
+        let mut input = &user[128..128 + count];
+        let mut events = Vec::new();
+        while !input.is_empty() {
+            let field = |offset| u32::from_le_bytes(input[offset..offset + 4].try_into().unwrap());
+            let len = field(12) as usize;
+            events.push((
+                field(0),
+                field(4),
+                field(8),
+                input[16..16 + len].first().copied(),
+            ));
+            input = &input[16 + len..];
+        }
+        let cookie = events[0].2;
+        assert_ne!(cookie, 0);
+        assert_eq!(
+            events,
+            [
+                (1, 0x4000_0040, cookie, Some(b'a')),
+                (1, 0x4000_0080, cookie, Some(b'b')),
+                (2, 0x0800, 0, None),
+                (1, 0x4000_0200, 0, Some(b'b')),
+                (2, 0x0400, 0, None),
+                (2, 0x8000, 0, None),
+            ]
+        );
+    });
+    assert_eq!(call(63, [fd, 128, 512, 0, 0, 0]), -11);
+}

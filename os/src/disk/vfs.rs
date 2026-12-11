@@ -2288,7 +2288,8 @@ impl FileState {
             false,
         );
         if !directory {
-            self.notify_ram_inode(meta.inode, inotify::IN_ATTRIB, false);
+            // A link-count change addresses the inode watch, without a name.
+            self.notify_node_event(meta.inode, 0, None, inotify::IN_ATTRIB, 0, false, false);
         }
         let remaining_links = self
             .ram
