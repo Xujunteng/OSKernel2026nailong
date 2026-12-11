@@ -16,7 +16,8 @@ const QUEUE_SIZE: u16 = 8;
 const AVAIL: usize = 16 * QUEUE_SIZE as usize;
 const USED: usize = 4096;
 const READ_ONLY: u32 = 1 << 5;
-static TAKEN: AtomicBool = AtomicBool::new(false);
+const DEVICES: usize = 2;
+static TAKEN: [AtomicBool; DEVICES] = [const { AtomicBool::new(false) }; DEVICES];
 
 #[derive(Debug)]
 pub enum Error {
@@ -54,7 +55,7 @@ struct Dma {
     status: u8,
 }
 
-static mut DMA: Dma = Dma {
+const EMPTY_DMA: Dma = Dma {
     queue: [0; 8192],
     request: Request {
         kind: 0,
@@ -65,7 +66,8 @@ static mut DMA: Dma = Dma {
     status: 0xff,
 };
 
-static mut CACHE: SectorCache = SectorCache::new();
+static mut DMA: [Dma; DEVICES] = [EMPTY_DMA, EMPTY_DMA];
+static mut CACHE: [SectorCache; DEVICES] = [SectorCache::new(), SectorCache::new()];
 
 pub struct BlockDevice {
     base: usize,
@@ -77,8 +79,8 @@ pub struct BlockDevice {
     cache: &'static mut SectorCache,
 }
 
-// SAFETY: the single BlockDevice handle exclusively owns the static DMA area
-// (TAKEN rejects a second handle). Moving that owner does not create aliases;
+// SAFETY: each BlockDevice handle exclusively owns its indexed static DMA
+// area (TAKEN rejects a second handle). Moving that owner does not create aliases;
 // all requests require &mut self. The pointer is never to thread-local memory.
 // This permits storage in the ch5 single-hart lazy cell; this is not SMP support.
 unsafe impl Send for BlockDevice {}
@@ -106,26 +108,33 @@ impl BlockDevice {
         unsafe { write_volatile((self.base + offset) as *mut u32, value) };
     }
 
-    pub fn discover() -> Result<Self, Error> {
-        if TAKEN.swap(true, Ordering::AcqRel) {
-            return Err(Error::AlreadyInitialized);
-        }
+    pub fn discover(index: usize) -> Result<Self, Error> {
+        let taken = TAKEN.get(index).ok_or(Error::NotFound)?;
         let base = (1..=8)
             .map(|slot| 0x1000_0000 + slot * 0x1000)
-            .find(|base| {
+            .filter(|base| {
                 // SAFETY: these eight QEMU virt MMIO windows always exist.
                 unsafe {
                     read_volatile(*base as *const u32) == 0x7472_6976
                         && read_volatile((*base + 8) as *const u32) == 2
                 }
             })
+            .nth(index)
             .ok_or(Error::NotFound)?;
-        // SAFETY: TAKEN grants exclusive access to static CACHE for the lifetime
-        // of the single BlockDevice handle, keeping the 128 KiB cache off the boot stack.
-        let cache = unsafe { &mut *addr_of_mut!(CACHE) };
+        if taken.swap(true, Ordering::AcqRel) {
+            return Err(Error::AlreadyInitialized);
+        }
+        // SAFETY: a bounded index and TAKEN give each disk exclusive and
+        // persistent DMA and cache storage, including after queue timeout.
+        let (dma, cache) = unsafe {
+            (
+                addr_of_mut!(DMA).cast::<Dma>().add(index),
+                &mut *addr_of_mut!(CACHE).cast::<SectorCache>().add(index),
+            )
+        };
         let mut disk = Self {
             base,
-            dma: addr_of_mut!(DMA),
+            dma,
             capacity: 0,
             completed: 0,
             failed: false,

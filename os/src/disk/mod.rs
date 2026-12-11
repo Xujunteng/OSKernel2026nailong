@@ -3,6 +3,8 @@
 //! The driver owns static DMA buffers in identity-mapped RAM. Calls run on
 //! one hart with no scheduling or interrupt-side disk access during a request.
 
+#[allow(dead_code)] // Block node and mount integration consumes this interface.
+pub(crate) mod block;
 pub(crate) mod ext4;
 #[cfg(feature = "disk-suite")]
 mod rv_vfs;
@@ -65,6 +67,7 @@ lazy_static! {
     // SAFETY: boot and user syscall handling use this on one hart, without
     // scheduling during a device operation. No interrupt handler accesses DISK.
     static ref DISK: UPSafeCell<Option<BlockDevice>> = unsafe { UPSafeCell::new(None) };
+    static ref AUXILIARY: UPSafeCell<Option<BlockDevice>> = unsafe { UPSafeCell::new(None) };
 }
 
 /// Discover one legacy MMIO disk, once per boot.
@@ -73,8 +76,76 @@ pub fn init() -> Result<(), Error> {
     if storage.is_some() {
         return Err(Error::AlreadyInitialized);
     }
-    *storage = Some(BlockDevice::discover().map_err(Error::Device)?);
+    *storage = Some(BlockDevice::discover(0).map_err(Error::Device)?);
     Ok(())
+}
+
+/// The VFS holds this handle across operations. Each operation borrows only
+/// the selected disk while the boot hart is in kernel mode.
+#[allow(dead_code)] // Used by follow-up VFS block node and mount code.
+pub(crate) struct BlockHandle(block::Unit);
+
+impl BlockHandle {
+    fn storage(&self) -> &UPSafeCell<Option<BlockDevice>> {
+        match self.0 {
+            block::Unit::Primary => &DISK,
+            block::Unit::Auxiliary => &AUXILIARY,
+        }
+    }
+}
+
+#[allow(dead_code)] // Used by follow-up VFS block node and mount code.
+pub(crate) fn open_block(
+    unit: block::Unit,
+    partition: usize,
+) -> Result<block::Volume<BlockHandle>, ext4::Error> {
+    let disk = BlockHandle(unit);
+    {
+        let mut storage = disk.storage().exclusive_access();
+        if storage.is_none() {
+            *storage = Some(
+                BlockDevice::discover(unit.index()).map_err(|error| match error {
+                    virtio_blk::Error::NotFound => ext4::Error::NotFound,
+                    _ => ext4::Error::Io,
+                })?,
+            );
+        }
+    }
+    block::Volume::open(disk, unit, partition)
+}
+
+impl ext4::ReadAt for BlockHandle {
+    fn size_bytes(&self) -> u64 {
+        self.storage()
+            .exclusive_access()
+            .as_ref()
+            .map_or(0, |disk| disk.size_bytes())
+    }
+
+    fn can_write(&self) -> bool {
+        self.storage()
+            .exclusive_access()
+            .as_ref()
+            .is_some_and(BlockDevice::can_write)
+    }
+
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), ext4::Error> {
+        self.storage()
+            .exclusive_access()
+            .as_mut()
+            .ok_or(ext4::Error::Io)?
+            .read_at(offset, out)
+    }
+
+    fn write_sector(&mut self, sector: u64, data: &[u8; 512]) -> Result<(), ext4::Error> {
+        let mut storage = self.storage().exclusive_access();
+        ext4::ReadAt::write_sector(storage.as_mut().ok_or(ext4::Error::Io)?, sector, data)
+    }
+
+    fn flush(&mut self) -> Result<(), ext4::Error> {
+        let mut storage = self.storage().exclusive_access();
+        ext4::ReadAt::flush(storage.as_mut().ok_or(ext4::Error::Io)?)
+    }
 }
 
 #[cfg(feature = "official")]

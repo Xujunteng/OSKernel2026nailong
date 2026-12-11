@@ -191,6 +191,7 @@ impl Metadata {
         self.mode & 0xf000 == 0xa000
     }
 
+    #[allow(dead_code)] // The first-case and disk-only builds omit the VFS.
     pub(crate) fn device(self) -> Option<(u32, u32)> {
         matches!(self.mode & 0xf000, 0x2000 | 0x6000).then_some((
             (self.rdev >> 8) & 0xfff,
