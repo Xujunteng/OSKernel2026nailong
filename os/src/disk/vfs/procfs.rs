@@ -35,9 +35,9 @@ const DEFAULT_LEASE_BREAK_TIME: usize = 45;
 static PIPE_MAX_SIZE_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_PIPE_MAX_SIZE);
 static PIPE_USER_PAGES_SOFT_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_PIPE_USER_PAGES_SOFT);
 static LEASE_BREAK_TIME_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_LEASE_BREAK_TIME);
-// Reserve one directory and nine per-PID entries for each valid PID. The range
+// Reserve one directory and its entries for each valid PID. The range
 // depends on the PID limit, independently of the open file-table capacity.
-const STRIDE: u32 = 10;
+const STRIDE: u32 = 11;
 const PID_FIRST: u32 = INOTIFY_MAX_WATCHES - STRIDE * (PROC_PID_MAX as u32 - 1);
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
@@ -48,6 +48,7 @@ const CWD: u32 = 6;
 const ROOT_LINK: u32 = 7;
 const FD_DIR: u32 = 8;
 const FDINFO_DIR: u32 = 9;
+const MAPS: u32 = 10;
 pub(super) const FD_GENERATIONS: u32 = 64;
 const FD_TABLE_SPAN: u32 = MAX_FILE_TABLES as u32 * FD_GENERATIONS * MAX_FDS as u32;
 const FD_ENTRY_FIRST: u32 = PID_FIRST - FD_TABLE_SPAN;
@@ -118,6 +119,10 @@ pub(super) fn root_link_pid(inode: u32) -> Option<u32> {
 
 pub(super) fn is_mounts(inode: u32) -> bool {
     inode == MOUNTS || matches!(pid_entry(inode), Some((_, PID_MOUNTS)))
+}
+
+pub(super) fn maps_pid(inode: u32) -> Option<u32> {
+    pid_entry(inode).and_then(|(pid, entry)| (entry == MAPS).then_some(pid))
 }
 
 fn parse_fd_name(name: &[u8]) -> Option<usize> {
@@ -314,9 +319,18 @@ impl fmt::Write for StatBuffer<'_> {
 struct RunningImage {
     pid: u32,
     exe: Option<ExecIdentity>,
+    interpreter: Option<ExecIdentity>,
 }
 impl RunningImage {
-    const EMPTY: Self = Self { pid: 0, exe: None };
+    const EMPTY: Self = Self {
+        pid: 0,
+        exe: None,
+        interpreter: None,
+    };
+
+    fn objects(&self) -> impl Iterator<Item = ExecIdentity> + use<> {
+        [self.exe, self.interpreter].into_iter().flatten()
+    }
 }
 pub(super) struct Processes {
     supervisor: Process,
@@ -438,6 +452,7 @@ impl Processes {
             b"root" if live_pid(pid) => Ok(parent + ROOT_LINK),
             b"fd" if has_table_pid(pid) => Ok(parent + FD_DIR),
             b"fdinfo" if has_table_pid(pid) => Ok(parent + FDINFO_DIR),
+            b"maps" if has_table_pid(pid) => Ok(parent + MAPS),
             b"stat" | b"status" | b"cmdline"
                 if let Ok(task) = self.task(pid)
                     && task.stat.state != 0
@@ -517,22 +532,20 @@ impl Processes {
     pub(super) fn keeps_image(&self, check: impl Fn(u32) -> bool) -> bool {
         self.images
             .iter()
-            .filter_map(|task| task.exe)
+            .flat_map(RunningImage::objects)
             .any(|exe| check(exe.inode))
     }
 
     pub(super) fn keeps_dentry(&self, entry: super::ram::Entry) -> bool {
         self.images
             .iter()
-            .filter_map(|task| task.exe)
+            .flat_map(RunningImage::objects)
             .any(|exe| exe.entry == Some(entry))
     }
 
     pub(super) fn inherit_executable(&mut self, parent: usize, child: usize, pid: usize) {
-        if let Some(exe) = self.images[parent].exe {
-            self.images[child].exe = Some(exe);
-            self.bind_executable(child, pid);
-        }
+        self.images[child] = self.images[parent];
+        self.bind_executable(child, pid);
     }
 
     pub(super) fn bind_executable(&mut self, slot: usize, pid: usize) {
@@ -541,10 +554,23 @@ impl Processes {
         }
     }
 
-    pub(super) fn drop_executable(&mut self, slot: usize) -> Option<ExecIdentity> {
-        let exe = self.images[slot].exe.take()?;
-        self.images[slot].pid = 0;
-        Some(exe)
+    pub(super) fn drop_executable(
+        &mut self,
+        slot: usize,
+    ) -> impl Iterator<Item = ExecIdentity> + use<> {
+        core::mem::replace(&mut self.images[slot], RunningImage::EMPTY).objects()
+    }
+
+    pub(super) fn image_mapping(
+        &self,
+        table: usize,
+        object: super::maps::MapObject,
+    ) -> Option<ExecIdentity> {
+        match object {
+            super::maps::MapObject::Executable => self.images[table].exe,
+            super::maps::MapObject::Interpreter => self.images[table].interpreter,
+            _ => None,
+        }
     }
 
     pub(super) fn metadata(
@@ -577,6 +603,7 @@ impl Processes {
                 } else if (entry == CWD && has_table) || (entry == ROOT_LINK && live) {
                     (0o120777, 1, 0)
                 } else if (entry == PID_MOUNTS && live)
+                    || (entry == MAPS && has_table)
                     || self.task(pid).is_ok_and(|task| {
                         task.stat.state != 0
                             && match entry {
@@ -768,6 +795,7 @@ impl Processes {
                 (dir + ROOT_LINK, 10, b"root", true),
                 (dir + FD_DIR, 4, b"fd", has_table),
                 (dir + FDINFO_DIR, 4, b"fdinfo", has_table),
+                (dir + MAPS, 8, b"maps", has_table),
             ]
         };
         for (i, &(inode, kind, name, enabled)) in entries.iter().enumerate().skip(next as usize) {
@@ -1275,7 +1303,7 @@ impl FileState {
     }
 
     #[inline(never)]
-    fn proc_ram_path<R: ReadAt>(
+    pub(super) fn proc_ram_path<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
         inode: u32,
@@ -1356,18 +1384,8 @@ impl FileState {
             let base = &path[start..path.len() - 1];
             return format_path_maybe_deleted(base, Some(&fat_name[..name_len]), false, output);
         }
-        let open_name = self.open_names[open_slot];
-        if open_name.len != 0 {
-            let mut path = [0u8; MAX_PATH];
-            if let Ok(start) = self.directory_path(fs, open_name.parent, &mut path, true) {
-                let base = &path[start..path.len() - 1];
-                return format_path_maybe_deleted(
-                    base,
-                    Some(&open_name.name[..usize::from(open_name.len)]),
-                    false,
-                    output,
-                );
-            }
+        if let Ok(size) = self.proc_open_name_path(fs, &self.open_names[open_slot], output) {
+            return Ok(size);
         }
         let mut text = [0u8; 32];
         let mut out = StatBuffer {
@@ -1379,6 +1397,26 @@ impl FileState {
             let len = out.len;
             copy_target(&text[..len], output)
         }
+    }
+
+    #[inline(never)]
+    pub(super) fn proc_open_name_path<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        name: &super::OpenName,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        if name.len == 0 {
+            return Err(ENOENT);
+        }
+        let mut path = [0; MAX_PATH];
+        let start = self.directory_path(fs, name.parent, &mut path, true)?;
+        format_path_maybe_deleted(
+            &path[start..path.len() - 1],
+            Some(&name.name[..usize::from(name.len)]),
+            false,
+            output,
+        )
     }
 
     fn format_proc_path(&self, inode: u32, output: &mut [u8]) -> Result<usize> {
@@ -1419,6 +1457,7 @@ impl FileState {
                         ROOT_LINK => "/root",
                         FD_DIR => "/fd",
                         FDINFO_DIR => "/fdinfo",
+                        MAPS => "/maps",
                         _ => "",
                     };
                     write!(out, "/proc/{pid}{suffix}").unwrap();
@@ -1465,11 +1504,17 @@ impl FileState {
         }
     }
 
-    pub(crate) fn set_exec_identity(&mut self, identity: ExecIdentity) {
+    pub(crate) fn set_exec_identity(
+        &mut self,
+        identity: ExecIdentity,
+        interpreter: Option<ExecIdentity>,
+    ) {
         let slot = self.active;
-        let old = self.proc.images[slot].exe.replace(identity);
+        let old = self.proc.drop_executable(slot);
+        self.proc.images[slot].exe = Some(identity);
+        self.proc.images[slot].interpreter = interpreter;
         self.proc.bind_executable(slot, self.processes[slot].pid);
-        if let Some(old) = old {
+        for old in old {
             self.collect_dentry(old.entry, old.inode);
         }
     }

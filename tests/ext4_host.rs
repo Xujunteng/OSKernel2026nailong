@@ -2684,7 +2684,7 @@ fn proc_exe_tracks_the_resolved_file_through_fork_rename_unlink_and_exec() {
     assert_eq!(sys!(36, 0, cwd, 40, 0), 0);
     let exe = files.exec_identity(&mut fs, "/tmp/alias").unwrap();
     // Initial executable registration can precede first process selection.
-    files.set_exec_identity(exe);
+    files.set_exec_identity(exe, None);
     files.select_process(41).unwrap();
     link!(200, b"41");
     link!(120, b"/tmp/live");
@@ -2703,11 +2703,11 @@ fn proc_exe_tracks_the_resolved_file_through_fork_rename_unlink_and_exec() {
     assert_eq!(files.read_exec(&mut fs, "/proc/self/exe", &mut data), Ok(5));
     assert_eq!(&data, b"ELF-A");
     let held = files.exec_identity(&mut fs, "/proc/self/exe").unwrap();
-    files.set_exec_identity(held);
+    files.set_exec_identity(held, None);
     files.select_process(52).unwrap();
     link!(200, b"52");
     let replacement = files.exec_identity(&mut fs, "/link").unwrap();
-    files.set_exec_identity(replacement);
+    files.set_exec_identity(replacement, None);
     link!(120, b"/file");
     files.select_process(41).unwrap();
     link!(120, b"/tmp/moved (deleted)");

@@ -473,3 +473,9 @@
 - 绝对路径、绝对符号链接及根处 `..` 使用进程根。`openat2` 的 `RESOLVE_IN_ROOT` 仍使用其 dirfd，`chdir` 与 `fchdir` 更新 cwd。原始 `getcwd` 在 cwd 位于根外时输出 `(unreachable)` 前缀。`/proc/<pid>/root` 的链接文本及解引用使用目标进程的实际根。
 - LTP `chroot02` 和 `chroot03` 在 RV musl、LA musl 均 `rc=0`，分别 `2 TPASS`、`5 TPASS`。定向宿主断言验证 fork、exec 路径、相对 dirfd、`getcwd`、proc 根链接及 `openat2`，已有 `openat2` 解析约束宿主断言也通过。
 - B 后续接入真实有效凭据、沿路径的目录搜索权限和 `CAP_SYS_CHROOT`。`chroot01`、`chroot04` 需要 `nobody` 与有效 UID 切换，本次定向回放选取 `chroot02`、`chroot03`。
+
+## 阶段二十 · procfs maps
+
+- `/proc/self/maps` 和 `/proc/<pid>/maps` 在读取时采样目标进程。RV 读取 `MemorySet`、Sv39 页权限与 `GuestVm`，LA 读取进程自身 ELF/栈权限及 `VmLayout` 和文件后备槽位。两架构均覆盖按需页、`PROT_NONE`、共享与私有映射、栈、堆及 SysV 附加区间。
+- ELF 装载保留实际 `PT_LOAD` 文件偏移，并将主程序与解释器 inode 随进程映像保留。文件 mmap 从 VM 后备对象取得 inode、偏移和可回溯路径，关闭原 fd 后仍可读取。文件设备字段沿用 VFS 的 `st_dev`。进程间访问检查沿用当前 procfs 单一身份模型，真实 `PTRACE_MODE_READ_FSCREDS` 待 B 的凭据接口。
+- `c_proc_maps_probe.rs` 在 RV、LA 的独立 EXT4 探针盘均退出 0。断言覆盖短读、主程序与栈、非零文件偏移、关闭 fd 后的共享映射、子进程 `mprotect(PROT_NONE)` 和 `munmap` 后移除。两架构定向 Clippy 通过。本次未回放原盘的全目录 `proc01`。

@@ -316,6 +316,9 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
             if files.needs_proc_snapshot(id, args[0]) {
                 crate::task::disk_suite::usage::publish_proc_stats(files);
             }
+            if let Some(pid) = files.proc_maps_request(id, args) {
+                files.set_proc_maps(pid, crate::task::disk_suite::proc_maps(pid));
+            }
             let result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
             let wait_rem_ns = if result.is_none() && matches!(id, 45 | 56) {
                 files
@@ -480,13 +483,16 @@ pub(crate) fn exec_identity(path: &str) -> Result<super::vfs::ExecIdentity, isiz
     with_files(|files, fs| files.exec_identity(fs, path))
 }
 
-pub(crate) fn commit_exec(identity: super::vfs::ExecIdentity) {
+pub(crate) fn commit_exec(
+    identity: super::vfs::ExecIdentity,
+    interpreter: Option<super::vfs::ExecIdentity>,
+) {
     // Resolution selected the current PID (or the fresh boot table). Image
     // preparation never schedules, so committing the identity and fd flags
     // together cannot affect a different process.
     let mut files = FILES.exclusive_access();
     let before = files.pipe_generation();
-    files.set_exec_identity(identity);
+    files.set_exec_identity(identity, interpreter);
     files.close_on_exec();
     let after = files.pipe_generation();
     drop(files);

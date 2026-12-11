@@ -188,14 +188,15 @@ impl Task {
             exe.with_argv(argv, |argv| {
                 // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
                 // validates everything before touching the stopped task's pages.
-                let program = fs.load_program(exe.size)?;
+                let mut interpreter = None;
+                let program = fs.load_program(exe.size, &mut interpreter)?;
                 let user = image_pool::exec(slot, path, argv, envp, stack_limit, program)?;
                 // Commit to the new image only after the path, ELF and initial
                 // stack are valid. The current slot and parent/child IDs survive.
                 suite_vm::exit(space, fs.descriptors);
                 self.mapping = user.mapping;
                 activate_image(space, self.mapping, Some(user.sp));
-                fs.descriptors.set_exec_identity(identity);
+                fs.descriptors.set_exec_identity(identity, interpreter);
                 fs.descriptors.close_on_exec();
                 fs.descriptors.proc_exec(slot, path, argv.iter().copied());
                 self.context = Context::new(user.entry, user.sp);
@@ -250,6 +251,63 @@ struct Tasks<'a> {
 }
 
 impl<'a> Tasks<'a> {
+    fn proc_maps(&self, pid: u32) -> Result<crate::vfs::ProcMaps, isize> {
+        use crate::vfs::{MapObject, ProcMaps};
+        let mut rows = ProcMaps::default();
+        let Some((slot, task)) = self.slots[..LIMIT].iter().enumerate().find(|(slot, task)| {
+            task.id.pid == pid as usize
+                && task.is_process(*slot)
+                && !matches!(task.state, State::Exited(_) | State::Zombie(_))
+        }) else {
+            return Ok(rows);
+        };
+        let mapping = &task.mapping;
+        // PLV3 is stopped. The process slot owns its logical protections even
+        // when its pages are absent from the currently installed page tables.
+        let flags = unsafe { &*image_pool::view(slot).flags };
+        let prot = |access: u8| ((access & 4) >> 2) | (access & 2) | ((access & 1) << 2);
+        for (index, segment) in mapping.segments().iter().enumerate() {
+            let image = if index < mapping.executable_ranges {
+                MapObject::Executable
+            } else {
+                MapObject::Interpreter
+            };
+            for addr in (segment.start..segment.end).step_by(PAGE_SIZE) {
+                let displacement = addr - segment.start;
+                let access = flags[(segment.offset + displacement) / PAGE_SIZE];
+                let (object, offset) = if addr < segment.file_end {
+                    (image, segment.file_offset + displacement)
+                } else {
+                    (MapObject::Anonymous, 0)
+                };
+                rows.push(addr, addr + PAGE_SIZE, prot(access), false, offset, object)?;
+            }
+        }
+        let stack = &flags[IMAGE_BYTES / PAGE_SIZE..][..mapping.stack_bytes / PAGE_SIZE];
+        for (index, &access) in stack.iter().enumerate() {
+            let addr = STACK_BASE + index * PAGE_SIZE;
+            rows.push(
+                addr,
+                addr + PAGE_SIZE,
+                prot(access),
+                false,
+                0,
+                MapObject::Stack,
+            )?;
+        }
+        rows.push(
+            sigframe::RESTORE,
+            sigframe::RESTORE + PAGE_SIZE,
+            5,
+            false,
+            0,
+            MapObject::Anonymous,
+        )?;
+        suite_vm::proc_maps(slot, &mut rows)?;
+        rows.sort();
+        Ok(rows)
+    }
+
     fn new(
         id: ProcessIdentity,
         context: Context,
@@ -1312,6 +1370,9 @@ pub(super) fn run(
                     let value = if crate::vfs::FileState::handles(id) {
                         if fs.descriptors.needs_proc_snapshot(id, args[0]) {
                             tasks.publish_tasks(fs.descriptors, hz);
+                        }
+                        if let Some(pid) = fs.descriptors.proc_maps_request(id, args) {
+                            fs.descriptors.set_proc_maps(pid, tasks.proc_maps(pid));
                         }
                         let result = fs
                             .descriptors

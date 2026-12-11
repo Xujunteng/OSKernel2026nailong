@@ -36,6 +36,8 @@ mod file_copy;
 mod mapping;
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 pub(crate) use mapping::{FileIdentity, MappingSource};
+#[path = "vfs/maps.rs"]
+mod maps;
 #[path = "vfs/memory.rs"]
 pub(crate) mod memory;
 #[path = "vfs/mount.rs"]
@@ -44,6 +46,8 @@ mod mount;
 mod pipe;
 #[path = "vfs/procfs.rs"]
 mod procfs;
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) use maps::{MapObject, ProcMaps};
 #[cfg(target_arch = "riscv64")]
 pub(crate) use procfs::ProcStat;
 #[path = "vfs/runtime.rs"]
@@ -333,7 +337,7 @@ impl LocalFdWait {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct OpenName {
     parent: u32,
     name: [u8; 128],
@@ -387,6 +391,7 @@ pub(crate) struct FileState {
     record_locks: record_lock::RecordLocks,
     leases: lease::Leases,
     proc: procfs::Processes,
+    proc_maps: Option<(u32, Result<maps::ProcMaps>)>,
     directory_index: RefCell<DirIndex>,
     io_scratch: RefCell<[u8; IO_BYTES]>,
 }
@@ -416,6 +421,7 @@ impl FileState {
             record_locks: record_lock::RecordLocks::new(),
             leases: lease::Leases::new(),
             proc: procfs::Processes::EMPTY,
+            proc_maps: None,
             directory_index: RefCell::new(DirIndex::new()),
             io_scratch: RefCell::new([0; IO_BYTES]),
         }
@@ -602,6 +608,7 @@ impl FileState {
         self.record_locks = record_lock::RecordLocks::new();
         self.leases.reset();
         self.proc.reset();
+        self.proc_maps = None;
         self.processes.fill(ProcessFiles::EMPTY);
         self.slot_generations[0] =
             ((u32::from(self.slot_generations[0]) + 1) % procfs::FD_GENERATIONS) as u8;
@@ -683,7 +690,7 @@ impl FileState {
         self.processes[self.active] = ProcessFiles::EMPTY;
         self.slot_generations[self.active] =
             ((u32::from(self.slot_generations[self.active]) + 1) % procfs::FD_GENERATIONS) as u8;
-        if let Some(exe) = self.proc.drop_executable(self.active) {
+        for exe in self.proc.drop_executable(self.active) {
             self.collect_dentry(exe.entry, exe.inode);
         }
         self.collect(cwd);
@@ -898,6 +905,7 @@ impl FileState {
                 .ready_syscall::<U, R>(fs, id, args)
                 .map_err(IoError::from),
         };
+        self.proc_maps = None;
         match result {
             Ok(value) => Some(value as isize),
             Err(IoError::Errno(error)) => Some(error),
@@ -1817,6 +1825,7 @@ impl FileState {
         if !meta.is_file() || meta.mode & 0o111 == 0 {
             return Err(-13);
         }
+        identity.inode = meta.inode;
         Ok(identity)
     }
 
@@ -3441,6 +3450,8 @@ impl FileState {
         } else if procfs::is_mounts(inode) {
             self.proc_metadata(inode)?;
             self.read_mounts(fs, offset, output)
+        } else if let Some(pid) = procfs::maps_pid(inode) {
+            self.read_proc_maps(fs, pid, offset, output)
         } else if procfs::is_proc(inode) {
             self.proc_read(fs, inode, offset, output)
         } else if inode >= FIRST_INODE {
