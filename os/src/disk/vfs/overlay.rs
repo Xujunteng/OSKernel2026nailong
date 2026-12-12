@@ -1523,6 +1523,229 @@ impl FileState {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn overlay_rename<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        old_parent: u32,
+        old_name: &[u8],
+        old_trailing_slash: bool,
+        new_parent: u32,
+        new_name: &[u8],
+        new_trailing_slash: bool,
+        flags: usize,
+        now: Option<(i64, u32)>,
+    ) -> Result<()> {
+        const RENAME_NOREPLACE: usize = 1;
+        const RENAME_EXCHANGE: usize = 2;
+        if flags == RENAME_EXCHANGE {
+            return Err(-95); // EOPNOTSUPP
+        }
+        if !matches!(flags, 0 | RENAME_NOREPLACE) {
+            return Err(EINVAL);
+        }
+        if !contains(old_parent)
+            || !contains(new_parent)
+            || self.filesystem_id(old_parent) != self.filesystem_id(new_parent)
+        {
+            return Err(super::EXDEV);
+        }
+        self.overlay_check_writable(old_parent)?;
+        self.overlay_check_writable(new_parent)?;
+
+        let source = self.overlay_lookup(fs, old_parent, old_name)?;
+        let directory = source.is_directory();
+        if !directory && old_trailing_slash {
+            return Err(ENOTDIR);
+        }
+        self.check_unmounted(source.inode)?;
+
+        let (src_upper_opt, src_lower_opt, src_opaque, work_sub) = {
+            let overlay = self.overlay.borrow();
+            let node = overlay.node(source.inode)?;
+            let mount = overlay.mount_by_id(node.mount_id).ok_or(ENOENT)?;
+            (node.upper, node.lower, node.opaque, mount.work_sub)
+        };
+        let (old_parent_lower, old_parent_opaque) = {
+            let overlay = self.overlay.borrow();
+            let node = overlay.node(old_parent)?;
+            (node.lower, node.opaque)
+        };
+        let old_has_lower = !old_parent_opaque
+            && old_parent_lower
+                .is_some_and(|l_dir| self.overlay_lookup_lower(fs, l_dir, old_name).is_ok());
+
+        // Without redirect_dir, renaming a lower or merged directory is rejected with EXDEV.
+        if directory && (src_lower_opt.is_some() || (!src_opaque && old_has_lower)) {
+            return Err(super::EXDEV);
+        }
+
+        let target = match self.overlay_lookup(fs, new_parent, new_name) {
+            Ok(meta) => Some(meta),
+            Err(ENOENT) => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(target) = target {
+            if flags == RENAME_NOREPLACE {
+                return Err(super::EEXIST);
+            }
+            if !target.is_directory() && new_trailing_slash {
+                return Err(ENOTDIR);
+            }
+            if target.inode == source.inode {
+                return Ok(());
+            }
+            if target.is_directory() != directory {
+                return Err(if directory { ENOTDIR } else { super::EISDIR });
+            }
+            self.check_unmounted(target.inode)?;
+            if directory && !self.overlay_dir_is_empty(fs, target.inode)? {
+                return Err(super::ENOTEMPTY);
+            }
+        } else if !directory && new_trailing_slash {
+            return Err(ENOTDIR);
+        }
+
+        let (new_parent_lower, new_parent_opaque) = {
+            let overlay = self.overlay.borrow();
+            let node = overlay.node(new_parent)?;
+            (node.lower, node.opaque)
+        };
+        let new_has_lower = !new_parent_opaque
+            && new_parent_lower
+                .is_some_and(|l_dir| self.overlay_lookup_lower(fs, l_dir, new_name).is_ok());
+
+        // Ensure source is in upper (regular files copy-up; pure upper dirs are already in upper).
+        let src_upper = if directory {
+            src_upper_opt.ok_or(super::EXDEV)?
+        } else {
+            self.overlay_copy_up_file(fs, source.inode, false, now)?
+        };
+        let old_parent_upper = self.overlay_ensure_upper_dir(fs, old_parent, now)?;
+        let new_parent_upper = self.overlay_ensure_upper_dir(fs, new_parent, now)?;
+
+        if directory {
+            self.ram
+                .borrow()
+                .check_rename_parent(src_upper, new_parent_upper)?;
+        }
+
+        let need_src_wh = old_has_lower && !(old_parent == new_parent && old_name == new_name);
+        let staged_wh = if need_src_wh {
+            let seq = {
+                let mut overlay = self.overlay.borrow_mut();
+                let seq = overlay.next_work_seq;
+                overlay.next_work_seq = seq.wrapping_add(1).max(1);
+                seq
+            };
+            let mut wh_name = alloc::string::String::new();
+            let _ = write!(wh_name, "#wh{seq}");
+            Some(
+                self.ram
+                    .borrow_mut()
+                    .add_whiteout(work_sub, wh_name.as_bytes(), now)?,
+            )
+        } else {
+            None
+        };
+
+        let target_upper = target.and_then(|t| self.overlay.borrow().node(t.inode).ok()?.upper);
+        let mark_opaque = directory && new_has_lower && !src_opaque;
+
+        let apply: Result<()> = (|| {
+            if directory && let Some(t_upper) = target_upper {
+                self.overlay_purge_upper_whiteouts(t_upper)?;
+            }
+            if mark_opaque {
+                self.ram
+                    .borrow_mut()
+                    .set_raw_xattr(src_upper, b"trusted.overlay.opaque", b"y")?;
+            }
+            let mut ram = self.ram.borrow_mut();
+            let src_entry = ram.entry(old_parent_upper, old_name).ok_or(ENOENT)?;
+            let existing_dst_entry = ram.entry(new_parent_upper, new_name);
+            let existing_dst_child = ram.child(new_parent_upper, new_name);
+            ram.rename(src_entry, new_parent_upper, new_name, existing_dst_entry)?;
+            if let Some(child) = existing_dst_child
+                && target_upper != Some(child)
+            {
+                // Reclaim a replaced whiteout immediately.
+                let _ = ram.collect(child);
+            }
+            if let Some(wh) = staged_wh {
+                ram.rename(ram::Entry::node(wh), old_parent_upper, old_name, None)?;
+            }
+            ram.touch_times(src_upper, false, true, now);
+            ram.touch_times(old_parent_upper, true, true, now);
+            if new_parent_upper != old_parent_upper {
+                ram.touch_times(new_parent_upper, true, true, now);
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = apply {
+            if let Some(wh) = staged_wh {
+                let mut ram = self.ram.borrow_mut();
+                let _ = ram.detach(ram::Entry::node(wh));
+                let _ = ram.collect(wh);
+            }
+            return Err(error);
+        }
+
+        let new_name_owned = copy_bytes(new_name)?;
+        {
+            let mut overlay = self.overlay.borrow_mut();
+            if let Ok(node) = overlay.node_mut(source.inode) {
+                node.parent = new_parent;
+                node.name = new_name_owned;
+                if mark_opaque {
+                    node.opaque = true;
+                    node.lower = None;
+                }
+            }
+            if let Some(target) = target
+                && let Ok(tnode) = overlay.node_mut(target.inode)
+            {
+                tnode.unlinked = true;
+                tnode.parent = 0;
+            }
+        }
+
+        let cookie = self.inotifies.next_cookie();
+        self.notify_node_event(
+            source.inode,
+            old_parent,
+            Some(old_name),
+            super::inotify::IN_MOVED_FROM,
+            cookie,
+            directory,
+            false,
+        );
+        self.notify_node_event(
+            source.inode,
+            new_parent,
+            Some(new_name),
+            super::inotify::IN_MOVED_TO,
+            cookie,
+            directory,
+            false,
+        );
+        self.notify_node_event(
+            source.inode,
+            0,
+            None,
+            super::inotify::IN_MOVE_SELF,
+            0,
+            directory,
+            false,
+        );
+        if let Some(target) = target {
+            self.notify_delete_self(target.inode);
+            self.collect_overlay(target.inode);
+        }
+        Ok(())
+    }
+
     pub(super) fn overlay_uses_ram_mount(&self, ram_root: u32) -> bool {
         let ram = self.ram.borrow();
         self.overlay.borrow().mounts.iter().any(|mount| {

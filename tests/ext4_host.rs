@@ -6236,3 +6236,116 @@ fn overlayfs_whiteout_deletion_hides_lower_and_handles_recreate_and_open_fd() {
     HostUser::store(0, b"/tmp/wh_merged\0").unwrap();
     assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn overlayfs_opaque_dirs_and_basic_rename_semantics() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    let call = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<HostUser, _>(fs, id, args)
+    };
+    let mkdir = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &[u8]| {
+        HostUser::store(0, p).unwrap();
+        assert_eq!(call(files, fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    };
+    let write_file = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &[u8], data: &[u8]| {
+        HostUser::store(0, p).unwrap();
+        let fd = call(files, fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+        HostUser::store(128, data).unwrap();
+        assert_eq!(
+            call(files, fs, 64, [fd, 128, data.len(), 0, 0, 0]),
+            data.len() as isize
+        );
+        assert_eq!(call(files, fs, 57, [fd, 0, 0, 0, 0, 0]), 0);
+    };
+
+    for dir in [
+        b"/tmp/rn_lower\0".as_slice(),
+        b"/tmp/rn_lower/dir\0",
+        b"/tmp/rn_lower/merged_dir\0",
+        b"/tmp/rn_tmp\0",
+        b"/tmp/rn_merged\0",
+    ] {
+        mkdir(&mut files, &mut fs, dir);
+    }
+    HostUser::store(0, b"/tmp/rn_tmp\0").unwrap();
+    HostUser::store(32, b"tmpfs\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 0, 32, 0, 0, 0]), 0);
+    mkdir(&mut files, &mut fs, b"/tmp/rn_tmp/upper\0");
+    mkdir(&mut files, &mut fs, b"/tmp/rn_tmp/work\0");
+
+    write_file(&mut files, &mut fs, b"/tmp/rn_lower/dir/old_item\0", b"OLD");
+    write_file(
+        &mut files,
+        &mut fs,
+        b"/tmp/rn_lower/src_file\0",
+        b"LOWER_SRC",
+    );
+    write_file(
+        &mut files,
+        &mut fs,
+        b"/tmp/rn_lower/dst_file\0",
+        b"LOWER_DST",
+    );
+
+    HostUser::store(0, b"overlay\0").unwrap();
+    HostUser::store(16, b"/tmp/rn_merged\0").unwrap();
+    HostUser::store(
+        64,
+        b"lowerdir=/tmp/rn_lower,upperdir=/tmp/rn_tmp/upper,workdir=/tmp/rn_tmp/work\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 64, 0]), 0);
+
+    // 1. Delete lower dir + recreate same name -> opaque directory hides old lower children!
+    HostUser::store(0, b"/tmp/rn_merged/dir/old_item\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 35, [cwd, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(0, b"/tmp/rn_merged/dir\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 35, [cwd, 0, 0x200, 0, 0, 0]), 0);
+    mkdir(&mut files, &mut fs, b"/tmp/rn_merged/dir\0");
+    // trusted.overlay.opaque="y" is persisted on upper/dir (hidden from overlay getxattr!).
+    HostUser::store(0, b"/tmp/rn_tmp/upper/dir\0").unwrap();
+    HostUser::store(64, b"trusted.overlay.opaque\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 8, [0, 64, 256, 16, 0, 0]), 1);
+    USER.with_borrow(|m| assert_eq!(&m[256..257], b"y"));
+    // old_item must NOT reappear inside the newly created opaque dir!
+    HostUser::store(0, b"/tmp/rn_merged/dir/old_item\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), -2);
+
+    // 2. Rename lower regular file (triggers copy-up + whiteout at old name) overwriting lower dst!
+    HostUser::store(0, b"/tmp/rn_merged/src_file\0").unwrap();
+    let held_fd = call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 80, [held_fd, 256, 0, 0, 0, 0]), 0);
+    let src_ino = USER.with_borrow(|m| u64::from_le_bytes(m[264..272].try_into().unwrap()));
+    HostUser::store(32, b"/tmp/rn_merged/dst_file\0").unwrap();
+    // RENAME_NOREPLACE rejects existing target with EEXIST (-17).
+    assert_eq!(call(&mut files, &mut fs, 276, [cwd, 0, cwd, 32, 1, 0]), -17);
+    // Plain rename succeeds, preserves logical inode, hides old name via whiteout, replaces dst!
+    assert_eq!(call(&mut files, &mut fs, 38, [cwd, 0, cwd, 32, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), -2);
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 32, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| assert_eq!(u64::from_le_bytes(m[264..272].try_into().unwrap()), src_ino));
+    let dfd = call(&mut files, &mut fs, 56, [cwd, 32, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 63, [dfd, 256, 16, 0, 0, 0]), 9);
+    USER.with_borrow(|m| assert_eq!(&m[256..265], b"LOWER_SRC"));
+    assert_eq!(call(&mut files, &mut fs, 57, [dfd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 57, [held_fd, 0, 0, 0, 0, 0]), 0);
+
+    // 3. Lower/merged directory rename returns EXDEV (-18); pure upper dir rename succeeds!
+    HostUser::store(0, b"/tmp/rn_merged/merged_dir\0").unwrap();
+    HostUser::store(32, b"/tmp/rn_merged/moved_merged\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 38, [cwd, 0, cwd, 32, 0, 0]), -18);
+    mkdir(&mut files, &mut fs, b"/tmp/rn_merged/upper_dir\0");
+    HostUser::store(0, b"/tmp/rn_merged/upper_dir\0").unwrap();
+    HostUser::store(32, b"/tmp/rn_merged/moved_upper\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 38, [cwd, 0, cwd, 32, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 32, 256, 0, 0, 0]), 0);
+
+    HostUser::store(0, b"/tmp/rn_merged\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+}

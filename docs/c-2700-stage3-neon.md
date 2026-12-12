@@ -198,4 +198,25 @@
 - 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
 
 ### 4. 下一步开发位置
-- 进入 **阶段三十四 B**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs/rename.rs`）：实现 opaque 目录语义与 OverlayFS 基础重命名。
+- 阶段三十四 A 已完成。
+
+---
+
+## 阶段三十四 B：OverlayFS Opaque 目录和基础重命名
+
+### 1. 已实现功能
+- **Opaque 目录与基础重命名（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs/rename.rs`）**：
+  - 删除下层目录后重建同名目录时在上层持久写入真实 `trusted.overlay.opaque="y"` 扩展属性，合并查找与枚举严格屏蔽旧下层子项且对用户态 `getxattr`/`listxattr` 隐藏内部属性。
+  - 实现 `overlay_rename`：支持上层文件重命名、下层普通文件经 copy-up 后重命名（源位置自动放置 whiteout 防止暴露下层）、目标文件覆盖与 `RENAME_NOREPLACE`（`EEXIST`）、纯上层目录重命名（目标覆盖下层目录名时自动标 opaque）与保留逻辑 inode 及已打开 fd；不支持的跨层/合并目录重命名明确返回 `EXDEV (-18)`，`RENAME_EXCHANGE` 明确返回 `EOPNOTSUPP (-95)`；同步派发 `IN_MOVED_FROM`/`IN_MOVED_TO`（同 cookie）/`IN_MOVE_SELF` 及被替换目标的 `IN_DELETE_SELF` 与节点回收。
+
+### 2. 关键修改文件
+- `os/src/disk/vfs/overlay.rs`
+- `os/src/disk/vfs/rename.rs`
+- `tests/ext4_host.rs`
+
+### 3. 必要验证结果
+- 宿主定向单测：`overlayfs_opaque_dirs_and_basic_rename_semantics` 通过（验证删目录重建 `trusted.overlay.opaque="y"` 屏蔽下层旧子项、下层普通文件 copy-up 重命名覆盖目标且保留逻辑 inode 与源位 whiteout、`RENAME_NOREPLACE` `EEXIST`、合并目录重命名 `EXDEV` 与纯上层目录重命名成功）。
+- 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
+
+### 4. 下一步开发位置
+- 进入 **阶段三十五 A**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs/inotify.rs`、`os/src/disk/vfs/procfs.rs`、`os/src/disk/vfs.rs`）：实现 OverlayFS 逻辑 inode 缓存回收（接入 `/proc/sys/vm/drop_caches` 命令 2）与跨 copy-up/缓存失效后的身份稳定性。
