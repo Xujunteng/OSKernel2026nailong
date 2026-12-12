@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux chmod and chown for the RAM workspace.
-use super::{EFAULT, EINVAL, EROFS, Ext4, FIRST_INODE, FileState, ReadAt, Result, User, fat};
+use super::{
+    EBADF, EFAULT, EINVAL, EROFS, Ext4, FIRST_INODE, FileState, O_PATH, ReadAt, Result, User, fat,
+};
 
 const AT_SYMLINK_NOFOLLOW: usize = 0x100;
 const AT_EMPTY_PATH: usize = 0x1000;
@@ -15,6 +17,9 @@ impl FileState {
     ) -> Result<usize> {
         let fd = fd as i32 as isize as usize;
         let node = if matches!(id, 52 | 55) {
+            if self.open_file(fd)?.1.flags & O_PATH != 0 {
+                return Err(EBADF);
+            }
             self.fd_metadata(fs, fd)?
         } else {
             let flags = match id {
@@ -60,6 +65,7 @@ impl FileState {
             let mode = if id == 52 { path } else { third };
             self.ram.borrow_mut().chmod(node.inode, mode as u16, now)?;
         }
+        self.notify_ram_inode(node.inode, super::inotify::IN_ATTRIB, node.is_directory());
         Ok(0)
     }
 }

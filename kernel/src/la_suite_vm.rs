@@ -156,6 +156,29 @@ fn with_vm<R>(f: impl FnOnce(&mut Manager) -> R) -> R {
     unsafe { f(&mut *addr_of_mut!(VM)) }
 }
 
+pub(super) fn proc_maps(task: usize, rows: &mut crate::vfs::ProcMaps) -> Result<(), isize> {
+    use crate::vfs::MapObject;
+    with_vm(|vm| {
+        for (addr, prot, shared, heap) in vm.layouts[task].mapped_pages() {
+            let index = (addr - BASE) / PAGE;
+            let backing = vm.pages[task].0[index];
+            let (object, offset) = if let Some(slot) = vm.refs.mapping_slot(backing) {
+                let file = vm.refs.mapping(slot);
+                (rows.mapped_file(&file.source)?, file.offset_at(index))
+            } else if let Backing::Shm(_, slot) = backing {
+                let (id, key, offset) = vm.shm.maps_identity(task, slot, addr);
+                (MapObject::Sysv { id, key }, offset)
+            } else if heap {
+                (MapObject::Heap, 0)
+            } else {
+                (MapObject::Anonymous, 0)
+            };
+            rows.push(addr, addr + PAGE, prot, shared, offset, object)?;
+        }
+        Ok(())
+    })
+}
+
 fn data(id: u16) -> *mut u8 {
     debug_assert!((1..=FRAMES).contains(&usize::from(id)));
     // SAFETY: each nonzero frame ID comes from allocate and remains reserved

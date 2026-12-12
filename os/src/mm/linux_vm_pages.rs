@@ -420,6 +420,50 @@ impl UserPages {
 }
 
 impl GuestVm {
+    pub(super) fn proc_maps(
+        &self,
+        table: &PageTable,
+        rows: &mut crate::disk::ProcMaps,
+    ) -> Result<(), isize> {
+        use crate::disk::MapObject;
+        for addr in self.stack.clone().step_by(PAGE) {
+            let prot = super::memory_set::image_prot(table, addr);
+            rows.push(addr, addr + PAGE, prot, false, 0, MapObject::Stack)?;
+        }
+
+        let mut backing = Vec::new();
+        backing
+            .try_reserve_exact(self.pages.entries.len())
+            .map_err(|_| ENOMEM)?;
+        backing.extend(self.pages.entries.iter());
+        backing.sort_unstable_by_key(|page| page.addr);
+        let mut backing = backing.into_iter().peekable();
+        for (addr, prot, shared, heap) in self.layout.mapped_pages() {
+            let (object, offset) = if backing.peek().is_some_and(|page| page.addr == addr) {
+                match &backing.next().unwrap().backing {
+                    Backing::File(page) => (rows.mapped_file(&page[0].file.0)?, page[0].offset),
+                    Backing::Sysv { page, slot, .. } => {
+                        let (id, key) = page.maps_identity();
+                        let mapping = self.attachments[*slot].as_ref().expect("attached segment");
+                        (MapObject::Sysv { id, key }, addr - mapping.address)
+                    }
+                    Backing::Anonymous(_) => (MapObject::Anonymous, 0),
+                }
+            } else {
+                (
+                    if heap {
+                        MapObject::Heap
+                    } else {
+                        MapObject::Anonymous
+                    },
+                    0,
+                )
+            };
+            rows.push(addr, addr + PAGE, prot, shared, offset, object)?;
+        }
+        Ok(())
+    }
+
     /// Distinguish a protection violation from an access beyond a mapped file's EOF.
     pub(super) fn page_fault_signal(&self, addr: usize, access: u8) -> Option<(usize, i32)> {
         let prot = self.layout.page_prot(addr)?;

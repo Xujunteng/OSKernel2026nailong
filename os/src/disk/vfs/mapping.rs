@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! File references used by VM faults independently of the descriptor table.
 use super::{
-    EIO, EROFS, Ext4, FIRST_INODE, FilePage, FileState, RamStorage, ReadAt, Result, errno,
+    EIO, EROFS, Ext4, FIRST_INODE, FilePage, FileState, OpenName, RamStorage, ReadAt, Result, errno,
 };
 use super::{ext4, ram::BLOCK, runtime::RuntimeFile};
 use alloc::{boxed::Box, vec::Vec};
@@ -21,6 +21,7 @@ enum Source {
 pub(crate) struct MappingSource {
     ram: &'static RamStorage,
     inode: u32,
+    pub(super) name: OpenName,
     identity: FileIdentity,
     source: Source,
     pub(crate) shared: bool,
@@ -28,6 +29,10 @@ pub(crate) struct MappingSource {
 }
 
 impl MappingSource {
+    pub(crate) fn inode(&self) -> u32 {
+        self.inode
+    }
+
     pub(crate) fn identity(&self) -> FileIdentity {
         self.identity
     }
@@ -120,6 +125,7 @@ impl FileState {
     ) -> Result<MappingSource> {
         let (meta, may_write) = self.mapping_metadata(fs, fd, shared && writable)?;
         let inode = meta.inode;
+        let name = self.open_names[self.open_file(fd)?.0];
         let (source, identity) = if inode >= FIRST_INODE {
             let id = self
                 .ram
@@ -147,6 +153,7 @@ impl FileState {
         };
         Ok(MappingSource {
             inode,
+            name,
             ram: self.ram,
             identity,
             source,

@@ -64,6 +64,7 @@ impl FileState {
             _ => Some((seconds, nanos as u32)),
         });
         self.ram.borrow_mut().set_times(node.inode, updates, now)?;
+        self.notify_ram_inode(node.inode, super::inotify::IN_ATTRIB, node.is_directory());
         Ok(0)
     }
 }
