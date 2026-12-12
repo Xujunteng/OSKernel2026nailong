@@ -609,14 +609,14 @@ impl LocalFdWait {
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct OpenName {
     parent: u32,
-    name: [u8; 128],
+    name: [u8; 255],
     len: u8,
 }
 
 impl OpenName {
     const EMPTY: Self = Self {
         parent: 0,
-        name: [0; 128],
+        name: [0; 255],
         len: 0,
     };
 
@@ -4352,7 +4352,23 @@ impl FileState {
         let capacity = capacity.min(buffer.len());
         let mut used = 0;
         let mut full = false;
+        let at = PathRef {
+            inode,
+            mount: file.mount,
+        };
+        let parent_override = if at == self.processes[self.active].root {
+            Some(inode)
+        } else if self.instance_at_root(at).is_some() {
+            Some(self.walk(fs, at, b"..")?.inode)
+        } else {
+            None
+        };
         let mut emit = |inode: u32, kind: u8, name: &[u8], next: u64| {
+            let inode = if name == b".." {
+                parent_override.unwrap_or(inode)
+            } else {
+                inode
+            };
             let length = (19 + name.len() + 1).next_multiple_of(8);
             if length > capacity - used {
                 full = true;
@@ -4395,9 +4411,13 @@ impl FileState {
                 next = 1;
             }
             if next == 1 {
-                let parent = match self.tmpfs_root(inode) {
-                    Some(mount) => self.tmpfs_parent(fs, mount)?,
-                    None => self.ram.borrow().parent(inode)?,
+                let parent = if let Some(parent) = parent_override {
+                    parent
+                } else {
+                    match self.tmpfs_root(inode) {
+                        Some(mount) => self.tmpfs_parent(fs, mount)?,
+                        None => self.ram.borrow().parent(inode)?,
+                    }
                 };
                 if emit(parent, 4, b"..", DEVICE_COOKIE) {
                     next = DEVICE_COOKIE;

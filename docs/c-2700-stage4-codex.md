@@ -39,3 +39,9 @@ MS_BIND | MS_REMOUNT 按实例调整只读和 nosymfollow，保留后端只读�
 移动时保留实例、文件和子挂载引用，检查源、类型、私有属性及目标环路后再切换父挂载和覆盖点。宿主 stage40_move 按自绑定、私有化、移动 tmpfs 顺序验证失败原子性、旧 fd 写入、目录保留、mountinfo 和卸载。下一步完善生命周期。
 
 修改 `os/src/disk/vfs/mount.rs tests/ext4_host.rs`。
+
+## 41 完善挂载引用及卸载生命周期
+
+fd、cwd、root、可执行文件、等待中的 FIFO、子挂载与 OverlayFS 后备挂载保留引用。卸载原实例后绑定仍有效，最后一个实例才回收后端和通知 watch。目录枚举和反向路径考虑挂载根，端点名扩到 255 字节。宿主 stage41_refs 验证先卸原实例、EBUSY、..、NO_XDEV、chroot。映射引用留到 44B，下一步硬链接。
+
+修改 `os/src/disk/vfs.rs os/src/disk/vfs/mount.rs os/src/disk/vfs/overlay.rs os/src/disk/vfs/procfs.rs tests/ext4_host.rs`。

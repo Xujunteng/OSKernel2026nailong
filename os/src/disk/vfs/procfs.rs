@@ -578,6 +578,13 @@ impl Processes {
         )
     }
 
+    pub(super) fn keeps_mount(&self, id: u32) -> bool {
+        self.images
+            .iter()
+            .flat_map(RunningImage::objects)
+            .any(|exe| exe.mount == id)
+    }
+
     pub(super) fn keeps_image(&self, check: impl Fn(u32) -> bool) -> bool {
         self.images
             .iter()
@@ -1422,6 +1429,32 @@ impl FileState {
         open_slot: usize,
         output: &mut [u8],
     ) -> Result<usize> {
+        let mount = self.files[open_slot].ok_or(ENOENT)?.mount;
+        let at = super::PathRef { inode, mount };
+        if self.instance_at_root(at).is_some()
+            || (mount != self.mount_id(inode)
+                && (inode >= FIRST_INODE
+                    || super::overlay::contains(inode)
+                    || fat::contains(inode)))
+        {
+            let mut path = [0; MAX_PATH];
+            let (start, visible) = self.directory_path_from(
+                fs,
+                at,
+                self.processes[self.active].root,
+                &mut path,
+                true,
+            )?;
+            if !visible {
+                return Err(ENOENT);
+            }
+            let deleted = if super::overlay::contains(inode) {
+                self.overlay_unlinked(inode)
+            } else {
+                inode >= FIRST_INODE && self.ram.borrow().unlinked(inode)
+            };
+            return format_path_maybe_deleted(&path[start..MAX_PATH - 1], None, deleted, output);
+        }
         if inode >= FIRST_INODE {
             return self.proc_ram_path(fs, inode, output);
         }

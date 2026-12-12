@@ -478,6 +478,13 @@ impl FileState {
                 .processes
                 .iter()
                 .any(|p| p.pid != 0 && (p.cwd.mount == id || p.root.mount == id))
+            || self.proc.keeps_mount(id)
+            || self
+                .overlay
+                .borrow()
+                .mounts
+                .iter()
+                .any(|m| m.backing_mounts.contains(&id))
             || self.fifo_opens.iter().any(|pending| pending.mount == id)
             || self.instances.iter().any(|m| m.covered.mount == id)
     }
@@ -588,7 +595,7 @@ impl FileState {
                 if flags & 32768 != 0 {
                     return Err(EINVAL);
                 }
-                if self.mount.get_mut().covered != 0 {
+                if self.instances.iter().any(|m| m.fs_root == fat::FIRST) {
                     return Err(EBUSY);
                 }
                 // Probe the actual partition before resolving the target, as for
@@ -695,28 +702,43 @@ impl FileState {
         if self.instance_busy(instance.id) {
             return Err(EBUSY);
         }
-        if instance.bind {
+        let root = instance.fs_root;
+        // The backend outlives its original attachment if aliases remain.
+        // No filesystem-wide watch or page is released on an intermediate detach.
+        if root == ext4::ROOT
+            || self
+                .instances
+                .iter()
+                .any(|m| m.id != target.mount && m.fs_root == root)
+        {
+            if !instance.bind {
+                if root == fat::FIRST {
+                    self.mount.get_mut().covered = 0;
+                } else if overlay::contains(root) {
+                    self.overlay
+                        .get_mut()
+                        .mounts
+                        .iter_mut()
+                        .find(|m| m.root == root)
+                        .ok_or(EINVAL)?
+                        .covered = 0;
+                } else {
+                    self.tmpfs
+                        .iter_mut()
+                        .find(|m| m.root == root)
+                        .ok_or(EINVAL)?
+                        .covered = 0;
+                }
+            }
             self.instances.retain(|m| m.id != target.mount);
             return Ok(0);
         }
-        if self
-            .instances
-            .iter()
-            .any(|m| m.bind && m.fs_root == instance.root)
-        {
-            return Err(EBUSY);
-        }
-        if self.overlay_is_mount_root(target.inode) {
-            self.unmount_overlay(target.inode)?;
-            self.instances.retain(|m| m.root != target.inode);
+        if self.overlay_is_mount_root(root) {
+            self.unmount_overlay(root)?;
+            self.instances.retain(|m| m.id != target.mount);
             return Ok(0);
         }
-        if let Some(slot) = self
-            .tmpfs
-            .iter()
-            .position(|mount| mount.root == target.inode)
-        {
-            let root = target.inode;
+        if let Some(slot) = self.tmpfs.iter().position(|mount| mount.root == root) {
             let inside = |inode| self.ram.borrow().mount_root(inode) == root;
             if self.mount_busy(inside)
                 || self.ram.borrow().mount_has_mappings(root, false)
@@ -735,10 +757,10 @@ impl FileState {
             self.notify_unmount_fs(root);
             self.ram.borrow_mut().remove_mount(root);
             self.tmpfs.remove(slot);
-            self.instances.retain(|m| m.root != root);
+            self.instances.retain(|m| m.id != target.mount);
             return Ok(0);
         }
-        if target.inode != fat::FIRST {
+        if root != fat::FIRST {
             return Err(EINVAL);
         }
         if self.mount_busy(fat::contains)
@@ -752,10 +774,10 @@ impl FileState {
         {
             return Err(EBUSY);
         }
-        self.notify_unmount_fs(fat::FIRST);
         self.mount.get_mut().flush(fs.storage())?;
+        self.notify_unmount_fs(fat::FIRST);
         self.mount.get_mut().clear();
-        self.instances.retain(|m| m.root != fat::FIRST);
+        self.instances.retain(|m| m.id != target.mount);
         Ok(0)
     }
 
@@ -810,14 +832,18 @@ impl FileState {
         let fat = self.mount.borrow();
         let mut fat_source = *b"/dev/vda0";
         fat_source[8] += fat.partition_number;
-        let vfat = (fat.covered != 0).then(|| MountView {
-            root: fat::FIRST,
-            kind: b"vfat",
-            source: &fat_source,
-            read_only: !fat.writable(),
-            tmpfs: None,
-            overlay: None,
-        });
+        let vfat = self
+            .instances
+            .iter()
+            .any(|m| m.fs_root == fat::FIRST)
+            .then(|| MountView {
+                root: fat::FIRST,
+                kind: b"vfat",
+                source: &fat_source,
+                read_only: !fat.writable(),
+                tmpfs: None,
+                overlay: None,
+            });
         let tmpfs = self.tmpfs.iter().map(|mount| MountView {
             root: mount.root,
             kind: b"tmpfs",

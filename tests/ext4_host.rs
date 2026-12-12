@@ -7270,3 +7270,53 @@ fn stage40_move() {
         assert_eq!(call(39, [32, 0, 0, 0, 0, 0]), 0);
     });
 }
+
+#[test]
+fn stage41_refs() {
+    use vfs::User;
+    stage4_case("refs", |call| {
+        let cwd = (-100isize) as usize;
+        for (addr, text) in [
+            (32, "/tmp/a"),
+            (64, "/tmp/b"),
+            (96, "/tmp/a/sub"),
+            (128, "/tmp/b/f"),
+            (160, "tmpfs"),
+            (192, ".."),
+            (224, "/tmp"),
+            (256, "/tmp/b/.."),
+            (288, "/"),
+        ] {
+            HostUser::store(addr, format!("{text}\0").as_bytes()).unwrap();
+        }
+        for addr in [32, 64] {
+            assert_eq!(call(34, [cwd, addr, 0o777, 0, 0, 0]), 0);
+        }
+        assert_eq!(call(40, [0, 32, 160, 0, 0, 0]), 0);
+        assert_eq!(call(34, [cwd, 96, 0o777, 0, 0, 0]), 0);
+        assert_eq!(call(40, [96, 64, 0, 4096, 0, 0]), 0);
+        let dir = call(56, [cwd, 64, 0, 0, 0, 0]) as usize;
+        assert_eq!(call(39, [32, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), -16);
+        assert_eq!(call(50, [dir, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(57, [dir, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), -16);
+        assert_eq!(call(17, [512, 128, 0, 0, 0, 0]), 7);
+        USER.with_borrow(|b| assert_eq!(&b[512..519], b"/tmp/b\0"));
+        HostUser::store(320, &[0; 24]).unwrap();
+        HostUser::store(336, &1u64.to_le_bytes()).unwrap();
+        assert_eq!(call(437, [cwd, 192, 320, 24, 0, 0]), -18);
+        assert_eq!(call(49, [192, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(17, [512, 128, 0, 0, 0, 0]), 5);
+        USER.with_borrow(|b| assert_eq!(&b[512..517], b"/tmp\0"));
+        assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(40, [64, 64, 0, 4096, 0, 0]), 0);
+        assert_eq!(call(51, [64, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(79, [cwd, 288, 512, 0, 0, 0]), 0);
+        let root = user_word(520);
+        HostUser::store(352, b"/..\0").unwrap();
+        assert_eq!(call(79, [cwd, 352, 512, 0, 0, 0]), 0);
+        assert_eq!(user_word(520), root);
+        assert_eq!(call(39, [288, 0, 0, 0, 0, 0]), -16);
+    });
+}

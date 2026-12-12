@@ -19,6 +19,7 @@ pub(super) const fn contains(inode: u32) -> bool {
 }
 
 pub(super) struct OverlayMount {
+    pub(super) backing_mounts: [u32; 3],
     pub(super) id: u32,
     pub(super) root: u32,
     pub(super) covered: u32,
@@ -1218,6 +1219,7 @@ impl FileState {
         };
 
         self.overlay.borrow_mut().mounts.push(OverlayMount {
+            backing_mounts: [lower_meta.mount, upper_meta.mount, work_meta.mount],
             id: mount_id,
             root,
             covered,
