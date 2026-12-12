@@ -6648,3 +6648,368 @@ fn overlayfs_inotify07_and_inotify08_semantics_on_ext4_and_ram_lowers() {
     HostUser::store(0, b"/tmp/i78_tmp\0").unwrap();
     assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn overlayfs_metadata_procfs_remount_busy_unmount_and_lifecycle() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files
+        .start_case(&mut fs, ext4::ROOT, Some("s36_ws"))
+        .unwrap();
+    files.select_process(2).unwrap();
+    let cwd = (-100isize) as usize;
+    let call = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<HostUser, _>(fs, id, args)
+    };
+
+    let read_text = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, path: &[u8]| {
+        HostUser::store(400, path).unwrap();
+        let fd = call(files, fs, 56, [cwd, 400, 0, 0, 0, 0]);
+        assert!(
+            fd >= 3,
+            "open {:?} failed: {fd}",
+            core::str::from_utf8(path)
+        );
+        let mut out = Vec::new();
+        loop {
+            let n = call(files, fs, 63, [fd as usize, 512, 512, 0, 0, 0]);
+            assert!(n >= 0, "read failed: {n}");
+            if n == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; n as usize];
+            HostUser::load(512, &mut chunk).unwrap();
+            out.extend_from_slice(&chunk);
+        }
+        assert_eq!(call(files, fs, 57, [fd as usize, 0, 0, 0, 0, 0]), 0);
+        String::from_utf8(out).unwrap()
+    };
+    let read_events = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, ifd: usize| {
+        let mut events = Vec::new();
+        let n = call(files, fs, 63, [ifd, 512, 512, 0, 0, 0]);
+        assert!(n == -11 || n >= 0, "inotify read failed: {n}");
+        if n <= 0 {
+            return events;
+        }
+        let mut buf = vec![0u8; n as usize];
+        HostUser::load(512, &mut buf).unwrap();
+        let mut pos = 0;
+        while pos + 16 <= buf.len() {
+            let wd = i32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+            let mask = u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().unwrap());
+            let len = u32::from_le_bytes(buf[pos + 12..pos + 16].try_into().unwrap()) as usize;
+            let raw = &buf[pos + 16..pos + 16 + len];
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            events.push((wd, mask, raw[..end].to_vec()));
+            pos += 16 + len;
+        }
+        events
+    };
+
+    // Prepare backing tmpfs (upper/work/lower) and mountpoints.
+    for path in [
+        b"/tmp/s36_tmp\0".as_slice(),
+        b"/tmp/s36_ovl\0".as_slice(),
+        b"/tmp/s36_other_tmp\0".as_slice(),
+    ] {
+        HostUser::store(0, path).unwrap();
+        assert_eq!(call(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    }
+    HostUser::store(0, b"tmpfs\0").unwrap();
+    HostUser::store(16, b"/tmp/s36_tmp\0").unwrap();
+    HostUser::store(48, b"size=128k\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 48, 0]), 0);
+    HostUser::store(16, b"/tmp/s36_other_tmp\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 0, 0]), 0);
+    for path in [
+        b"/tmp/s36_tmp/lower\0".as_slice(),
+        b"/tmp/s36_tmp/lower/sub\0".as_slice(),
+        b"/tmp/s36_tmp/upper\0".as_slice(),
+        b"/tmp/s36_tmp/work\0".as_slice(),
+        b"/tmp/s36_tmp/nested_u\0".as_slice(),
+        b"/tmp/s36_tmp/nested_w\0".as_slice(),
+    ] {
+        HostUser::store(0, path).unwrap();
+        assert_eq!(call(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    }
+    HostUser::store(0, b"/tmp/s36_tmp/lower/base.txt\0").unwrap();
+    let lfd = call(&mut files, &mut fs, 56, [cwd, 0, 0x40 | 2, 0o644, 0, 0]) as usize;
+    HostUser::store(64, b"lower-data").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 64, [lfd, 64, 10, 0, 0, 0]), 10);
+    assert_eq!(call(&mut files, &mut fs, 57, [lfd, 0, 0, 0, 0, 0]), 0);
+
+    // Mount OverlayFS with custom source name (use non-zero address so source != NULL).
+    HostUser::store(8, b"ovl-s36\0").unwrap();
+    HostUser::store(24, b"/tmp/s36_ovl\0").unwrap();
+    HostUser::store(48, b"overlay\0").unwrap();
+    HostUser::store(
+        80,
+        b"lowerdir=/tmp/s36_tmp/lower,upperdir=/tmp/s36_tmp/upper,workdir=/tmp/s36_tmp/work\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [8, 24, 48, 0, 80, 0]), 0);
+    assert_eq!(files.overlay_mount_count(), 1);
+
+    // 1. stat / fstat / statx & statfs / fstatfs metadata identity.
+    HostUser::store(0, b"/tmp/s36_ovl/base.txt\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), 0);
+    let mut st_buf = [0u8; 128];
+    HostUser::load(256, &mut st_buf).unwrap();
+    let st_dev = u64::from_le_bytes(st_buf[0..8].try_into().unwrap());
+    let st_ino = u64::from_le_bytes(st_buf[8..16].try_into().unwrap());
+    let st_minor = (st_dev & 0xff) | ((st_dev >> 12) & !0xff);
+    assert!(st_minor > 1024, "overlay minor must be disjoint from tmpfs");
+
+    let ofd = call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 80, [ofd, 512, 0, 0, 0, 0]), 0);
+    let mut fst_buf = [0u8; 128];
+    HostUser::load(512, &mut fst_buf).unwrap();
+    assert_eq!(st_buf[..16], fst_buf[..16]);
+
+    assert_eq!(
+        call(&mut files, &mut fs, 291, [cwd, 0, 0, 0x07ff, 512, 0]),
+        0
+    );
+    let mut stx_buf = [0u8; 256];
+    HostUser::load(512, &mut stx_buf).unwrap();
+    let stx_ino = u64::from_le_bytes(stx_buf[32..40].try_into().unwrap());
+    let stx_dev_minor = u32::from_le_bytes(stx_buf[140..144].try_into().unwrap());
+    assert_eq!(stx_ino, st_ino);
+    assert_eq!(u64::from(stx_dev_minor), st_minor);
+
+    // statfs & fstatfs report OVERLAYFS_SUPER_MAGIC and distinct f_fsid from backing tmpfs.
+    HostUser::store(0, b"/tmp/s36_ovl\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 43, [0, 512, 0, 0, 0, 0]), 0);
+    let mut sfs_ovl = [0u8; 120];
+    HostUser::load(512, &mut sfs_ovl).unwrap();
+    assert_eq!(
+        u64::from_le_bytes(sfs_ovl[0..8].try_into().unwrap()),
+        0x794c_7630
+    );
+    let ovl_fsid = u64::from_le_bytes(sfs_ovl[56..64].try_into().unwrap());
+    assert_eq!(
+        u64::from_le_bytes(sfs_ovl[80..88].try_into().unwrap()),
+        0x20 // ST_VALID, rw
+    );
+    assert_eq!(call(&mut files, &mut fs, 44, [ofd, 512, 0, 0, 0, 0]), 0);
+    let mut fsfs_ovl = [0u8; 120];
+    HostUser::load(512, &mut fsfs_ovl).unwrap();
+    assert_eq!(sfs_ovl, fsfs_ovl);
+
+    HostUser::store(0, b"/tmp/s36_tmp\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 43, [0, 512, 0, 0, 0, 0]), 0);
+    let mut sfs_tmp = [0u8; 120];
+    HostUser::load(512, &mut sfs_tmp).unwrap();
+    let tmp_fsid = u64::from_le_bytes(sfs_tmp[56..64].try_into().unwrap());
+    assert_ne!(ovl_fsid, tmp_fsid);
+
+    // 2. /proc/self/mountinfo, /proc/<pid>/mountinfo, /proc/self/mounts, /proc/self/fd & fdinfo.
+    let mountinfo = read_text(&mut files, &mut fs, b"/proc/self/mountinfo\0");
+    let pid_mountinfo = read_text(&mut files, &mut fs, b"/proc/2/mountinfo\0");
+    assert_eq!(mountinfo, pid_mountinfo);
+    let ovl_line = mountinfo
+        .lines()
+        .find(|line| line.contains(" /tmp/s36_ovl "))
+        .expect("overlay line in mountinfo");
+    let fields: Vec<&str> = ovl_line.split_whitespace().collect();
+    let mnt_id_1: u32 = fields[0].parse().unwrap();
+    let parent_mnt_id: u32 = fields[1].parse().unwrap();
+    assert!(mnt_id_1 >= 1028);
+    assert_eq!(parent_mnt_id, 1);
+    assert_eq!(fields[2], format!("0:{st_minor}"));
+    assert!(ovl_line.contains("rw - overlay ovl-s36 rw,lowerdir=/tmp/s36_tmp/lower,upperdir=/tmp/s36_tmp/upper,workdir=/tmp/s36_tmp/work"));
+
+    let mounts = read_text(&mut files, &mut fs, b"/proc/self/mounts\0");
+    assert!(mounts.contains("ovl-s36 /tmp/s36_ovl overlay rw,lowerdir=/tmp/s36_tmp/lower,upperdir=/tmp/s36_tmp/upper,workdir=/tmp/s36_tmp/work 0 0"));
+
+    let fdinfo_path = format!("/proc/self/fdinfo/{ofd}\0");
+    let fdinfo = read_text(&mut files, &mut fs, fdinfo_path.as_bytes());
+    assert!(fdinfo.contains(&format!("mnt_id:\t{mnt_id_1}\n")));
+    assert!(fdinfo.contains(&format!("ino:\t{st_ino}\n")));
+
+    let fdlink_path = format!("/proc/self/fd/{ofd}\0");
+    HostUser::store(0, fdlink_path.as_bytes()).unwrap();
+    let n = call(&mut files, &mut fs, 78, [cwd, 0, 512, 256, 0, 0]);
+    assert!(n > 0);
+    let mut link_buf = vec![0u8; n as usize];
+    HostUser::load(512, &mut link_buf).unwrap();
+    assert_eq!(&link_buf, b"/tmp/s36_ovl/base.txt");
+
+    // Unlink while open + drop_caches=2 -> /proc/self/fd/<fd> reports " (deleted)".
+    HostUser::store(0, b"/tmp/s36_ovl/ephemeral.txt\0").unwrap();
+    let efd = call(&mut files, &mut fs, 56, [cwd, 0, 0x40 | 2, 0o644, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 35, [cwd, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(0, b"/proc/sys/vm/drop_caches\0").unwrap();
+    let dc = call(&mut files, &mut fs, 56, [cwd, 0, 1, 0, 0, 0]) as usize;
+    HostUser::store(64, b"2\n").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 64, [dc, 64, 2, 0, 0, 0]), 2);
+    assert_eq!(call(&mut files, &mut fs, 57, [dc, 0, 0, 0, 0, 0]), 0);
+    let efdlink = format!("/proc/self/fd/{efd}\0");
+    HostUser::store(0, efdlink.as_bytes()).unwrap();
+    let n = call(&mut files, &mut fs, 78, [cwd, 0, 512, 256, 0, 0]);
+    assert!(n > 0);
+    let mut elink = vec![0u8; n as usize];
+    HostUser::load(512, &mut elink).unwrap();
+    assert_eq!(&elink, b"/tmp/s36_ovl/ephemeral.txt (deleted)");
+
+    // 3. MS_REMOUNT rw -> ro rejected with EBUSY while writable fd open; succeeds after close.
+    HostUser::store(0, b"/tmp/s36_ovl\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 0, 0, 32 | 1, 0, 0]), -16);
+    assert_eq!(call(&mut files, &mut fs, 57, [efd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 0, 0, 32 | 1, 0, 0]), 0);
+    // Read-only overlay reports ST_RDONLY and rejects mutations with EROFS (-30).
+    assert_eq!(call(&mut files, &mut fs, 43, [0, 512, 0, 0, 0, 0]), 0);
+    HostUser::load(512, &mut sfs_ovl).unwrap();
+    assert_eq!(
+        u64::from_le_bytes(sfs_ovl[80..88].try_into().unwrap()),
+        0x21
+    );
+    HostUser::store(0, b"/tmp/s36_ovl/blocked\0").unwrap();
+    assert_eq!(
+        call(&mut files, &mut fs, 56, [cwd, 0, 0x40 | 1, 0o644, 0, 0]),
+        -30
+    );
+    // Remount back to rw.
+    HostUser::store(0, b"/tmp/s36_ovl\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 0, 0, 32, 0, 0]), 0);
+
+    // 4. Busy unmount checks (open file, open dir, cwd, chroot, nested tmpfs, nested overlay)
+    //    must fail EBUSY (-16) and MUST NOT emit spurious IN_UNMOUNT events!
+    let ifd = call(&mut files, &mut fs, 26, [0o4000, 0, 0, 0, 0, 0]) as usize;
+    HostUser::store(0, b"/tmp/s36_ovl\0").unwrap();
+    let wd_root = call(&mut files, &mut fs, 27, [ifd, 0, 0x0004, 0, 0, 0]) as i32;
+    assert!(wd_root > 0);
+    // (a) open regular file fd (ofd still open)
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), -16);
+    assert_eq!(call(&mut files, &mut fs, 57, [ofd, 0, 0, 0, 0, 0]), 0);
+    // (b) open directory fd
+    HostUser::store(64, b"/tmp/s36_ovl/sub\0").unwrap();
+    let dfd = call(&mut files, &mut fs, 56, [cwd, 64, 0x10000, 0, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), -16);
+    assert_eq!(call(&mut files, &mut fs, 57, [dfd, 0, 0, 0, 0, 0]), 0);
+    // (c) process cwd inside overlay
+    assert_eq!(call(&mut files, &mut fs, 49, [64, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), -16);
+    HostUser::store(64, b"/\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 49, [64, 0, 0, 0, 0, 0]), 0);
+    // (d) child process chroot inside overlay + mountinfo chroot visibility
+    files.fork_process(2, 3).unwrap();
+    files.select_process(3).unwrap();
+    HostUser::store(64, b"/tmp/s36_ovl\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 51, [64, 0, 0, 0, 0, 0]), 0);
+    files.select_process(2).unwrap();
+    // Parent cannot unmount while child's root is inside overlay.
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), -16);
+    // /proc/3/mountinfo is formatted relative to child pid 3's chroot (/tmp/s36_ovl -> "/"),
+    // hiding external mounts outside the chroot.
+    let child_mi = read_text(&mut files, &mut fs, b"/proc/3/mountinfo\0");
+    assert!(child_mi.contains(" / rw - overlay ovl-s36 "));
+    assert!(!child_mi.contains(" /tmp/s36_tmp "));
+    files.exit_process(3);
+    files.select_process(2).unwrap();
+    // (e) nested tmpfs inside overlay
+    HostUser::store(64, b"/tmp/s36_ovl/sub\0").unwrap();
+    HostUser::store(96, b"tmpfs\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [96, 64, 96, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), -16);
+    assert_eq!(call(&mut files, &mut fs, 39, [64, 0, 0, 0, 0, 0]), 0);
+    // (f) nested overlay inside overlay
+    HostUser::store(96, b"overlay\0").unwrap();
+    HostUser::store(
+        128,
+        b"lowerdir=/tmp/s36_tmp/lower,upperdir=/tmp/s36_tmp/nested_u,workdir=/tmp/s36_tmp/nested_w\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [96, 64, 96, 0, 128, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), -16);
+    assert_eq!(call(&mut files, &mut fs, 39, [64, 0, 0, 0, 0, 0]), 0);
+    // No spurious IN_UNMOUNT from any of the failed busy unmounts!
+    assert!(read_events(&mut files, &mut fs, ifd).is_empty());
+
+    // Backing tmpfs cannot be unmounted while overlay uses it.
+    HostUser::store(64, b"/tmp/s36_tmp\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [64, 0, 0, 0, 0, 0]), -16);
+
+    // 5. Clean unmount: emits [IN_UNMOUNT, IN_IGNORED], frees all nodes, removes empty work/work.
+    HostUser::store(0, b"/tmp/s36_ovl\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(files.overlay_mount_count(), 0);
+    assert_eq!(files.overlay_cached_nodes(), 0);
+    assert_eq!(
+        read_events(&mut files, &mut fs, ifd),
+        vec![
+            (wd_root, 0x2000, Vec::new()), // IN_UNMOUNT
+            (wd_root, 0x8000, Vec::new()), // IN_IGNORED
+        ]
+    );
+    assert_eq!(call(&mut files, &mut fs, 57, [ifd, 0, 0, 0, 0, 0]), 0);
+    // Internal work/work staging dir removed after clean unmount.
+    HostUser::store(0, b"/tmp/s36_tmp/work/work\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), -2);
+
+    // 6. Repeated mount/unmount loop (16 cycles > MAX_MOUNTS=8): monotonic mnt_id, zero leaks.
+    let mut prev_mnt_id = mnt_id_1;
+    for _ in 0..16 {
+        HostUser::store(0, b"overlay\0").unwrap();
+        HostUser::store(16, b"/tmp/s36_ovl\0").unwrap();
+        HostUser::store(
+            80,
+            b"lowerdir=/tmp/s36_tmp/lower,upperdir=/tmp/s36_tmp/upper,workdir=/tmp/s36_tmp/work\0",
+        )
+        .unwrap();
+        assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 80, 0]), 0);
+        let mi = read_text(&mut files, &mut fs, b"/proc/self/mountinfo\0");
+        let line = mi
+            .lines()
+            .find(|l| l.contains(" /tmp/s36_ovl "))
+            .expect("loop overlay mountinfo");
+        let mid: u32 = line.split_whitespace().next().unwrap().parse().unwrap();
+        assert!(mid > prev_mnt_id);
+        prev_mnt_id = mid;
+        // Touch a file inside overlay each cycle.
+        HostUser::store(32, b"/tmp/s36_ovl/base.txt\0").unwrap();
+        assert_eq!(call(&mut files, &mut fs, 79, [cwd, 32, 256, 0, 0, 0]), 0);
+        assert_eq!(call(&mut files, &mut fs, 39, [16, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(files.overlay_mount_count(), 0);
+        assert_eq!(files.overlay_cached_nodes(), 0);
+    }
+    // Coexisting unrelated tmpfs remains mounted and intact; backing tmpfs now unmounts cleanly.
+    let mi_after = read_text(&mut files, &mut fs, b"/proc/self/mountinfo\0");
+    assert!(mi_after.contains(" /tmp/s36_other_tmp "));
+    HostUser::store(0, b"/tmp/s36_tmp\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(0, b"/tmp/s36_other_tmp\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+
+    // 7. Workspace reset (both same-workspace and fresh-workspace) cleans active OverlayFS mounts.
+    for path in [
+        b"/tmp/s36_ram_l\0".as_slice(),
+        b"/tmp/s36_ram_u\0".as_slice(),
+        b"/tmp/s36_ram_w\0".as_slice(),
+        b"/tmp/s36_ram_m\0".as_slice(),
+    ] {
+        HostUser::store(0, path).unwrap();
+        assert_eq!(call(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    }
+    HostUser::store(0, b"overlay\0").unwrap();
+    HostUser::store(16, b"/tmp/s36_ram_m\0").unwrap();
+    HostUser::store(
+        80,
+        b"lowerdir=/tmp/s36_ram_l,upperdir=/tmp/s36_ram_u,workdir=/tmp/s36_ram_w\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 80, 0]), 0);
+    assert_eq!(files.overlay_mount_count(), 1);
+    // Same-workspace reset clears mounts, nodes, and empty work/work.
+    files.start_case(&mut fs, 2, Some("s36_ws")).unwrap();
+    assert_eq!(files.overlay_mount_count(), 0);
+    assert_eq!(files.overlay_cached_nodes(), 0);
+    HostUser::store(0, b"/tmp/s36_ram_w/work\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), -2);
+    // Fresh-workspace reset clears everything cleanly.
+    files.reset(&mut fs, 2);
+    assert_eq!(files.overlay_mount_count(), 0);
+    assert_eq!(files.overlay_cached_nodes(), 0);
+}

@@ -1429,9 +1429,15 @@ impl FileState {
             let (parent, name, unlinked) = self.overlay_node_name(inode)?;
             let mut path = [0u8; MAX_PATH];
             if parent == 0 {
+                if unlinked {
+                    let root = self.overlay_filesystem_id(inode);
+                    let start = self.directory_path(fs, root, &mut path, true)?;
+                    let base = &path[start..path.len() - 1];
+                    return format_path_maybe_deleted(base, Some(&name), true, output);
+                }
                 let start = self.directory_path(fs, inode, &mut path, true)?;
                 let base = &path[start..path.len() - 1];
-                return format_path_maybe_deleted(base, None, unlinked, output);
+                return format_path_maybe_deleted(base, None, false, output);
             }
             let start = self.directory_path(fs, parent, &mut path, true)?;
             let base = &path[start..path.len() - 1];

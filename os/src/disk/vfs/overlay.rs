@@ -33,7 +33,6 @@ pub(super) struct OverlayMount {
     pub(super) work_opt: Vec<u8>,
 }
 
-#[allow(dead_code)]
 pub(super) struct OverlayNode {
     pub(super) live: bool,
     pub(super) mount_id: u32,
@@ -44,7 +43,6 @@ pub(super) struct OverlayNode {
     pub(super) is_dir: bool,
     pub(super) opaque: bool,
     pub(super) unlinked: bool,
-    pub(super) pinned_dentry: bool,
 }
 
 impl OverlayNode {
@@ -58,7 +56,6 @@ impl OverlayNode {
         is_dir: false,
         opaque: false,
         unlinked: false,
-        pinned_dentry: false,
     };
 }
 
@@ -107,7 +104,6 @@ impl OverlayState {
         node.live.then_some(node).ok_or(ENOENT)
     }
 
-    #[allow(dead_code)]
     pub(super) fn node_mut(&mut self, inode: u32) -> Result<&mut OverlayNode> {
         let index = inode
             .checked_sub(FIRST_INODE)
@@ -158,7 +154,6 @@ impl OverlayState {
             is_dir,
             opaque,
             unlinked: false,
-            pinned_dentry: true,
         };
         Ok(FIRST_INODE + slot as u32)
     }
@@ -203,13 +198,11 @@ impl OverlayState {
             if is_dir {
                 node.lower = if opaque { None } else { lower };
             }
-            node.pinned_dentry = true;
             return Ok(FIRST_INODE + index as u32);
         }
         self.alloc_node(mount_id, parent, name, upper, lower, is_dir, opaque)
     }
 
-    #[allow(dead_code)]
     pub(super) fn free_node(&mut self, inode: u32) {
         if let Some(index) = inode.checked_sub(FIRST_INODE).map(|i| i as usize)
             && let Some(slot) = self.nodes.get_mut(index)
@@ -218,15 +211,25 @@ impl OverlayState {
         }
     }
 
-    pub(super) fn remove_mount_nodes(&mut self, mount_id: u32) {
+    pub(super) fn remove_mount_nodes(&mut self, mount_id: u32) -> Vec<u32> {
+        let mut unlinked_uppers = Vec::new();
         for node in &mut self.nodes {
             if node.live && node.mount_id == mount_id {
+                if node.unlinked
+                    && let Some(u_ino) = node.upper
+                {
+                    let _ = unlinked_uppers.try_reserve(1);
+                    if unlinked_uppers.len() < unlinked_uppers.capacity() {
+                        unlinked_uppers.push(u_ino);
+                    }
+                }
                 *node = OverlayNode::EMPTY;
             }
         }
         while self.nodes.last().is_some_and(|node| !node.live) {
             self.nodes.pop();
         }
+        unlinked_uppers
     }
 }
 
@@ -1260,10 +1263,14 @@ impl FileState {
             return Err(EBUSY);
         }
         self.notify_unmount_fs(root);
-        {
+        let unlinked_uppers = {
             let mut overlay = self.overlay.borrow_mut();
-            overlay.remove_mount_nodes(mount_id);
+            let uppers = overlay.remove_mount_nodes(mount_id);
             overlay.mounts.remove(slot);
+            uppers
+        };
+        for u_ino in unlinked_uppers {
+            self.collect(u_ino);
         }
         // Clean up the internal work/ staging directory if it is empty and still present.
         let mut ram = self.ram.borrow_mut();
@@ -1275,6 +1282,59 @@ impl FileState {
             let _ = ram.collect(work_sub);
         }
         Ok(0)
+    }
+
+    pub(super) fn remount_overlay(&mut self, root: u32, read_only: bool) -> Result<usize> {
+        let (mount_id, current_ro, upper_root) = {
+            let overlay = self.overlay.borrow();
+            let mount = overlay.mount_by_root(root).ok_or(EINVAL)?;
+            (mount.id, mount.read_only, mount.upper_root)
+        };
+        if read_only && !current_ro {
+            let overlay = self.overlay.borrow();
+            let busy_write = self.files.iter().flatten().any(|file| {
+                file.flags & 3 != 0
+                    && file.object.inode().is_some_and(|ino| {
+                        contains(ino)
+                            && overlay
+                                .node(ino)
+                                .is_ok_and(|node| node.mount_id == mount_id)
+                    })
+            });
+            if busy_write {
+                return Err(EBUSY);
+            }
+        } else if !read_only {
+            self.check_tmpfs_writable(upper_root)?;
+        }
+        let mut overlay = self.overlay.borrow_mut();
+        let mount = overlay
+            .mounts
+            .iter_mut()
+            .find(|mount| mount.id == mount_id)
+            .ok_or(EINVAL)?;
+        mount.read_only = read_only;
+        Ok(0)
+    }
+
+    pub(super) fn overlay_cleanup_work_dirs(&mut self) {
+        let work_dirs: Vec<(u32, u32)> = self
+            .overlay
+            .borrow()
+            .mounts
+            .iter()
+            .map(|mount| (mount.work_root, mount.work_sub))
+            .collect();
+        let mut ram = self.ram.borrow_mut();
+        for (work_root, work_sub) in work_dirs {
+            if ram.children(work_sub, 0).next().is_none()
+                && let Some(entry) = ram.entry(work_root, b"work")
+                && ram.child(work_root, b"work") == Some(work_sub)
+            {
+                let _ = ram.detach(entry);
+                let _ = ram.collect(work_sub);
+            }
+        }
     }
 
     pub(super) fn collect_overlay(&mut self, inode: u32) {
@@ -1374,7 +1434,6 @@ impl FileState {
             if !overlay.nodes[idx].live {
                 continue;
             }
-            overlay.nodes[idx].pinned_dentry = false;
             if !hard_pinned[idx] && !watch_pinned[idx] {
                 overlay.nodes[idx] = OverlayNode::EMPTY;
             }
@@ -1405,6 +1464,11 @@ impl FileState {
             .iter()
             .filter(|node| node.live)
             .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overlay_mount_count(&self) -> usize {
+        self.overlay.borrow().mounts.len()
     }
 
     pub(super) fn overlay_dir_is_empty<R: ReadAt>(
@@ -1591,7 +1655,6 @@ impl FileState {
             let mut overlay = self.overlay.borrow_mut();
             if let Ok(node) = overlay.node_mut(meta.inode) {
                 node.unlinked = true;
-                node.parent = 0;
             }
         }
         self.notify_node_event(
@@ -1803,7 +1866,6 @@ impl FileState {
                 && let Ok(tnode) = overlay.node_mut(target.inode)
             {
                 tnode.unlinked = true;
-                tnode.parent = 0;
             }
         }
 
@@ -1898,7 +1960,12 @@ impl FileState {
     }
 
     pub(super) fn overlay_mount_id(&self, root: u32) -> u32 {
-        4 + super::ram::SLOTS as u32 + (root - FIRST_INODE)
+        let offset = self
+            .overlay
+            .borrow()
+            .mount_by_root(root)
+            .map_or(root - FIRST_INODE, |mount| mount.id.saturating_sub(1));
+        4 + super::ram::SLOTS as u32 + offset
     }
 
     pub(super) fn overlay_mount_views(&self) -> Vec<OverlayMountSummary> {

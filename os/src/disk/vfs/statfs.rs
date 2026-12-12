@@ -16,18 +16,15 @@ impl FileState {
             let (size, usage) = mount.statfs(fs.storage())?;
             (0x4d44_u64, size, usage, !mount.writable())
         } else if overlay::contains(inode) {
-            let (upper_root, read_only) = {
+            let (mount_id, mount_root, upper_root, read_only) = {
                 let ovl = self.overlay.borrow();
                 let mount = ovl.mount_for_inode(inode).ok_or(super::ENOENT)?;
-                (mount.upper_root, mount.read_only)
+                (mount.id, mount.root, mount.upper_root, mount.read_only)
             };
             let ram_root = self.ram.borrow().mount_root(upper_root);
-            (
-                0x794c_7630,
-                4096,
-                self.ram.borrow().mount_usage(ram_root),
-                read_only,
-            )
+            let mut usage = self.ram.borrow().mount_usage(ram_root);
+            usage.fsid = (u64::from(mount_id) << 32) | u64::from(mount_root);
+            (0x794c_7630, 4096, usage, read_only)
         } else if let Some(mount) = self.tmpfs_for(inode) {
             (
                 0x0102_1994,

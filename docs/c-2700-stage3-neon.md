@@ -266,4 +266,34 @@
 - 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
 
 ### 4. 下一步开发位置
-- 进入 **阶段三十六**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs/mount.rs`、`os/src/disk/vfs/procfs.rs`、`os/src/disk/vfs.rs`）：完善 OverlayFS 元数据、`mountinfo`/`mounts`/`fdinfo`、忙卸载、`IN_UNMOUNT`/`IN_IGNORED` 事件及反复卸挂与工作区重置资源生命周期。
+- 阶段三十五 B 已完成。
+
+---
+
+## 阶段三十六：OverlayFS 元数据和生命周期
+
+### 1. 已实现功能
+- **元数据与 `statfs`/`statx` 身份完善（`os/src/disk/vfs/statfs.rs`、`os/src/disk/vfs.rs`、`os/src/disk/vfs/overlay.rs`）**：
+  - `statfs`/`fstatfs` 返回 `OVERLAYFS_SUPER_MAGIC (0x794c7630)`、块大小 `4096`、基于 `(mount_id, mount_root)` 的独立 `f_fsid`（与底层 tmpfs 区分）、真实只读标志 `ST_VALID | ST_RDONLY`。
+  - `statx_attributes` 对 OverlayFS 节点透传底层真实 RAM inode 的支持属性；`stat`/`fstat`/`statx` 共享独立次设备号（与 EXT4/tmpfs 不冲突）并对齐 `mountinfo` `0:<minor>`。
+  - `overlay_mount_id` 改为按单调递增 `mount.id` 分配，反复挂载/卸载持续获得不重复的挂载 ID。
+- **挂载生命周期、`remount`、`/proc` 视图与泄漏防护（`os/src/disk/vfs/mount.rs`、`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs/procfs.rs`、`os/src/disk/vfs.rs`）**：
+  - 支持 `MS_REMOUNT` 切换 OverlayFS `rw`/`ro`（存在可写打开描述符时 `rw -> ro` 返回 `EBUSY`；底层 tmpfs 只读时 `ro -> rw` 返回 `EROFS`）。
+  - `overlay_unlink`/`overlay_rename` 在标记 `unlinked` 时保留逻辑 `parent`，并在 `proc_node_path` 中完善 `parent == 0 && unlinked` 兜底，保证已删除但仍打开的 OverlayFS 文件在 `/proc/self/fd/<fd>` 中正确显示 `/... (deleted)`（含 `drop_caches=2` 后）。
+  - `unmount_overlay` 拒绝打开文件/目录、进程 `cwd`/`chroot`、嵌套 tmpfs/OverlayFS 等忙挂载（`EBUSY` 且不误发 `IN_UNMOUNT`）；成功卸载时投递 `[IN_UNMOUNT, IN_IGNORED]`、释放全部逻辑节点并回收残留的已解链上层 RAM inode、清理空 `workdir/work` 并解除对底层 tmpfs 的占用；同时在 VFAT 卸载检查中保护被 OverlayFS 使用的 VFAT 挂载点/下层目录。
+  - `FileState::start_with_config` 同工作区重置路径中接入 `overlay_cleanup_work_dirs()`，并在工作区重置时彻底清理活跃 OverlayFS 状态；移除 `OverlayNode` 冗余字段 `pinned_dentry` 与所有临时 `#[allow(dead_code)]`。
+
+### 2. 关键修改文件
+- `os/src/disk/vfs/overlay.rs`
+- `os/src/disk/vfs/mount.rs`
+- `os/src/disk/vfs/statfs.rs`
+- `os/src/disk/vfs/procfs.rs`
+- `os/src/disk/vfs.rs`
+- `tests/ext4_host.rs`
+
+### 3. 必要验证结果
+- 宿主定向单测：`overlayfs_metadata_procfs_remount_busy_unmount_and_lifecycle` 通过（覆盖 `stat`/`fstat`/`statx`/`statfs`/`fstatfs`、`/proc/self/mountinfo`、`/proc/<pid>/mountinfo`、`/proc/self/mounts`、`/proc/self/fd` 与 `fdinfo`（含已删打开文件与 `drop_caches=2`）、`MS_REMOUNT` `rw<->ro`、六类忙卸载与无误报 `IN_UNMOUNT`、成功卸载 `[IN_UNMOUNT, IN_IGNORED]` 及清理 `work/work`、16 轮反复卸挂无泄漏且 `mnt_id` 单调递增、同/新工作区重置清理）。
+- 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
+
+### 4. 本轮收尾状态
+- 阶段三十至阶段三十六已全部按计划完成并推送至 `feat/c-neon-fs-stage3`，本轮开发按终止条件结束（不越界进入阶段三十七或团队集成验收）。

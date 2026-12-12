@@ -893,6 +893,7 @@ impl FileState {
         }
         if workspace.is_some() && workspace == self.workspace {
             self.pipes.reset(&mut self.ram.borrow_mut());
+            self.overlay_cleanup_work_dirs();
             for mount in &self.tmpfs {
                 self.ram.borrow_mut().remove_mount(mount.root);
             }
@@ -2564,8 +2565,13 @@ impl FileState {
     }
 
     fn statx_attributes(&self, inode: u32) -> (u64, u64) {
-        if inode >= FIRST_INODE {
-            let flags = self.ram.borrow().fs_flags(inode).unwrap_or(0) as u64;
+        let real = if overlay::contains(inode) {
+            self.overlay_real_inode(inode).unwrap_or(inode)
+        } else {
+            inode
+        };
+        if real >= FIRST_INODE {
+            let flags = self.ram.borrow().fs_flags(real).unwrap_or(0) as u64;
             (flags & ram::STATX_ATTR_SUPPORTED, ram::STATX_ATTR_SUPPORTED)
         } else {
             (0, 0)

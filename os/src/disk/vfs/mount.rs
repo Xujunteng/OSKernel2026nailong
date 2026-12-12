@@ -220,6 +220,9 @@ impl FileState {
             if options != 0 && !U::path(options, &mut path)?.is_empty() {
                 return Err(EINVAL);
             }
+            if self.overlay_is_mount_root(target.inode) {
+                return self.remount_overlay(target.inode, flags & MS_RDONLY != 0);
+            }
             return self.remount_tmpfs(target.inode, flags & MS_RDONLY != 0);
         }
         enum MountKind {
@@ -367,6 +370,12 @@ impl FileState {
         }
         if self.mount_busy(fat::contains)
             || self.tmpfs.iter().any(|mount| fat::contains(mount.covered))
+            || self
+                .overlay
+                .borrow()
+                .mounts
+                .iter()
+                .any(|mount| fat::contains(mount.covered) || fat::contains(mount.lower_root))
         {
             return Err(EBUSY);
         }
