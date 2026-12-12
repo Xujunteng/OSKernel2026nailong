@@ -30,4 +30,24 @@
 - 静态检查：`git diff --check`、RV/LA `official` Clippy 零警告通过。
 
 ### 4. 尚未完成与下一步
-- 下一步进入 **阶段三十 B**（`os/src/disk/vfs.rs`、`os/src/disk/vfs/procfs.rs`、`os/src/disk/vfs/select.rs`、`os/src/disk/vfs/epoll.rs`）：完善高编号描述符在 `dup`/`dup2`/`dup3`/`F_DUPFD`/`F_DUPFD_CLOEXEC`/`F_GETFD`/`F_SETFD`/`close_range`/`CLOEXEC`/`exec`/`RLIMIT_NOFILE`/procfs/poll/select/epoll 下的完整语义与边界处理。
+- 阶段三十 A 已完成。
+
+---
+
+## 阶段三十 B：高编号文件描述符完整操作语义
+
+### 1. 已实现功能
+- **原位替换与 ABI 归一化**：`dup`/`dup3`/`fcntl`/`close` 统一按 32 位有符号 `int` 归一化 fd 参数，防止 64 位寄存器高位残留或负数误判；`dup3` 替换已有高编号描述符时复用已分配高位块（`close_inner(..., false)`），避免关闭旧描述符后发生 `ENOMEM` 破坏原子性；`poll` 入口按 `Self::fd_limit::<U>()` 校验 `nfds` 并复用分块安全路径。
+- **全链路高编号核对**：验证 `dup`/`dup3`/`F_DUPFD`/`F_DUPFD_CLOEXEC`/`F_GETFD`/`F_SETFD`/`close`/`close_range`（含 `UINT_MAX` 与 `CLOSE_RANGE_CLOEXEC`）/`close_on_exec`/`fork`/引用计数归零释放/`RLIMIT_NOFILE` 动态下调（保留已开高 fd 访问、拒绝新分配）以及 `/proc/self/fd`、`fdinfo`、`poll`（跨 64 项分块）、`pselect6`（`nfds=1001`）与 `epoll`（高 `epfd` 监听高目标 fd）。
+- `close_range01` 当前仍缺 B 的 `CLONE_FILES` 共享文件表拆分与 A/B 侧辅助块设备/运行器条件，本阶段完成 C 侧单进程高编号 fd 全语义。
+
+### 2. 关键修改文件
+- `os/src/disk/vfs.rs`
+- `tests/ext4_host.rs`
+
+### 3. 必要验证结果
+- 宿主定向单测：`high_fd_operations_dup_fcntl_close_range_procfs_poll_select_epoll_and_rlimit` 与 `fd_table_expands_sparsely_to_1024_and_reclaims_chunks` 通过。
+- 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
+
+### 4. 下一步开发位置
+- 进入 **阶段三十一**（`os/src/disk/vfs/ram.rs`、`os/src/disk/vfs/mount.rs`、`os/src/disk/vfs.rs`）：核查并补齐 RAM/tmpfs 作为 OverlayFS 真实可写上层所缺能力。

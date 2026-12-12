@@ -5038,3 +5038,218 @@ fn fd_table_expands_sparsely_to_1024_and_reclaims_chunks() {
     );
     assert_eq!(files.active_high_fd_chunks(), 0);
 }
+
+#[test]
+fn high_fd_operations_dup_fcntl_close_range_procfs_poll_select_epoll_and_rlimit() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use vfs::User;
+
+    static TEST_NOFILE: AtomicUsize = AtomicUsize::new(vfs::MAX_FDS);
+    struct LimitedUser;
+    impl User for LimitedUser {
+        fn check(address: usize, len: usize, write: bool) -> bool {
+            HostUser::check(address, len, write)
+        }
+        fn load(address: usize, output: &mut [u8]) -> Result<(), isize> {
+            HostUser::load(address, output)
+        }
+        fn store(address: usize, input: &[u8]) -> Result<(), isize> {
+            HostUser::store(address, input)
+        }
+        fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
+            HostUser::path(address, output)
+        }
+        fn console_write(bytes: &[u8]) {
+            HostUser::console_write(bytes)
+        }
+        fn nofile_limit() -> usize {
+            TEST_NOFILE.load(Ordering::Relaxed)
+        }
+    }
+
+    TEST_NOFILE.store(vfs::MAX_FDS, Ordering::Relaxed);
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    let call = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<LimitedUser, _>(fs, id, args)
+    };
+
+    // Create an eventfd and duplicate it sparsely to fd 42 and fd 1000.
+    let efd = call(&mut files, &mut fs, 19, [1, 0, 0, 0, 0, 0]);
+    assert_eq!(efd, 3);
+    assert_eq!(
+        call(&mut files, &mut fs, 24, [3, 42, 0o2000000, 0, 0, 0]),
+        42
+    );
+    assert_eq!(call(&mut files, &mut fs, 25, [3, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 25, [42, 1, 0, 0, 0, 0]), 1);
+    assert_eq!(
+        call(&mut files, &mut fs, 25, [3, 1030, 1000, 0, 0, 0]),
+        1000
+    );
+    assert_eq!(call(&mut files, &mut fs, 25, [1000, 1, 0, 0, 0, 0]), 1);
+    // F_DUPFD at already-occupied 1000 allocates 1001 without CLOEXEC.
+    assert_eq!(
+        call(&mut files, &mut fs, 25, [1000, 0, 1000, 0, 0, 0]),
+        1001
+    );
+    assert_eq!(call(&mut files, &mut fs, 25, [1001, 1, 0, 0, 0, 0]), 0);
+    // dup(1000) clears CLOEXEC on the new descriptor.
+    let duped = call(&mut files, &mut fs, 23, [1000, 0, 0, 0, 0, 0]);
+    assert_eq!(duped, 4);
+    assert_eq!(call(&mut files, &mut fs, 25, [4, 1, 0, 0, 0, 0]), 0);
+    // dup3(1000, 1000, 0) returns EINVAL; replacing fd 1000 updates CLOEXEC cleanly.
+    assert_eq!(call(&mut files, &mut fs, 24, [1000, 1000, 0, 0, 0, 0]), -22);
+    assert_eq!(call(&mut files, &mut fs, 24, [3, 1000, 0, 0, 0, 0]), 1000);
+    assert_eq!(call(&mut files, &mut fs, 25, [1000, 1, 0, 0, 0, 0]), 0);
+    // F_SETFD toggles CLOEXEC on fd 1000; F_DUPFD >= RLIMIT_NOFILE returns EINVAL.
+    assert_eq!(call(&mut files, &mut fs, 25, [1000, 2, 1, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 25, [1000, 1, 0, 0, 0, 0]), 1);
+    assert_eq!(
+        call(&mut files, &mut fs, 25, [3, 0, vfs::MAX_FDS, 0, 0, 0]),
+        -22
+    );
+    assert_eq!(
+        call(&mut files, &mut fs, 25, [3, 0, usize::MAX, 0, 0, 0]),
+        -22
+    );
+
+    // procfs /proc/self/fd and /proc/self/fdinfo see fd 42 and fd 1000.
+    HostUser::store(0, b"/proc/self/fd/1000\0").unwrap();
+    let link_len = call(&mut files, &mut fs, 78, [cwd, 0, 128, 64, 0, 0]);
+    assert!(link_len > 0);
+    USER.with_borrow(|m| assert_eq!(&m[128..128 + link_len as usize], b"anon_inode:[eventfd]"));
+    HostUser::store(0, b"/proc/self/fdinfo/1000\0").unwrap();
+    let info_fd = call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]) as usize;
+    let info_len = call(&mut files, &mut fs, 63, [info_fd, 128, 256, 0, 0, 0]) as usize;
+    USER.with_borrow(|m| {
+        let text = core::str::from_utf8(&m[128..128 + info_len]).unwrap();
+        assert!(text.contains("eventfd-count:\t1\n"), "{text}");
+        assert!(text.contains("flags:\t02000002\n"), "{text}");
+    });
+    assert_eq!(call(&mut files, &mut fs, 57, [info_fd, 0, 0, 0, 0, 0]), 0);
+
+    // /proc/self/fd getdents64 lists sparse 42, 1000, 1001.
+    HostUser::store(0, b"/proc/self/fd\0").unwrap();
+    let dir_fd = call(&mut files, &mut fs, 56, [cwd, 0, 0o200000, 0, 0, 0]) as usize;
+    let mut seen_42 = false;
+    let mut seen_1000 = false;
+    let mut seen_1001 = false;
+    loop {
+        let n = call(&mut files, &mut fs, 61, [dir_fd, 128, 96, 0, 0, 0]);
+        assert!(n >= 0);
+        if n == 0 {
+            break;
+        }
+        USER.with_borrow(|m| {
+            let mut off = 0usize;
+            while off < n as usize {
+                let rec = u16::from_le_bytes(m[128 + off + 16..128 + off + 18].try_into().unwrap())
+                    as usize;
+                let name_bytes = &m[128 + off + 19..128 + off + rec];
+                let end = name_bytes.iter().position(|&b| b == 0).unwrap();
+                match &name_bytes[..end] {
+                    b"42" => seen_42 = true,
+                    b"1000" => seen_1000 = true,
+                    b"1001" => seen_1001 = true,
+                    _ => {}
+                }
+                off += rec;
+            }
+        });
+    }
+    assert!(seen_42 && seen_1000 && seen_1001);
+    assert_eq!(call(&mut files, &mut fs, 57, [dir_fd, 0, 0, 0, 0, 0]), 0);
+
+    // Multi-chunk poll (>64 entries) with fd 1000 at slot 69.
+    let mut pfds = [0u8; 70 * 8];
+    for i in 0..70 {
+        let target_fd: i32 = if i == 69 { 1000 } else { -1 };
+        pfds[i * 8..i * 8 + 4].copy_from_slice(&target_fd.to_le_bytes());
+        pfds[i * 8 + 4..i * 8 + 6].copy_from_slice(&1u16.to_le_bytes()); // POLLIN
+    }
+    HostUser::store(0, &pfds).unwrap();
+    HostUser::store(600, &[0u8; 16]).unwrap();
+    assert_eq!(call(&mut files, &mut fs, 73, [0, 70, 600, 0, 0, 0]), 1);
+    USER.with_borrow(|m| {
+        let revents = u16::from_le_bytes(m[69 * 8 + 6..69 * 8 + 8].try_into().unwrap());
+        assert_eq!(revents, 1);
+    });
+
+    // Select (pselect6) with nfds=1001 and bit 1000 set.
+    let mut rset = [0u8; 128];
+    rset[1000 / 8] |= 1 << (1000 % 8);
+    HostUser::store(16, &rset).unwrap();
+    let sel = vfs::select::Select::load::<LimitedUser>(1001, [16, 0, 0]).unwrap();
+    assert_eq!(sel.ready::<LimitedUser>(&files, true), Ok((Some(1), false)));
+    USER.with_borrow(|m| assert_ne!(m[16 + 1000 / 8] & (1 << (1000 % 8)), 0));
+
+    // Epoll on high epfd 1002 watching high target fd 1000.
+    let epfd = call(&mut files, &mut fs, 20, [0, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(
+        call(&mut files, &mut fs, 24, [epfd, 1002, 0, 0, 0, 0]),
+        1002
+    );
+    assert_eq!(call(&mut files, &mut fs, 57, [epfd, 0, 0, 0, 0, 0]), 0);
+    let mut ev = [0u8; 16];
+    ev[0..4].copy_from_slice(&1u32.to_le_bytes()); // EPOLLIN
+    ev[8..16].copy_from_slice(&0x1000_cafe_u64.to_le_bytes());
+    HostUser::store(0, &ev).unwrap();
+    assert_eq!(call(&mut files, &mut fs, 21, [1002, 1, 1000, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 22, [1002, 64, 4, 0, 0, 0]), 1);
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u64::from_le_bytes(m[64 + 8..64 + 16].try_into().unwrap()),
+            0x1000_cafe
+        );
+    });
+
+    // Lowering RLIMIT_NOFILE below 1000 still permits accessing already-open fd 1000,
+    // while blocking new high allocations.
+    TEST_NOFILE.store(500, Ordering::Relaxed);
+    assert_eq!(call(&mut files, &mut fs, 24, [3, 1003, 0, 0, 0, 0]), -9);
+    assert_eq!(call(&mut files, &mut fs, 25, [3, 0, 500, 0, 0, 0]), -22);
+    assert_eq!(call(&mut files, &mut fs, 25, [1000, 1, 0, 0, 0, 0]), 1);
+    assert_eq!(call(&mut files, &mut fs, 63, [1000, 128, 8, 0, 0, 0]), 8);
+    USER.with_borrow(|m| assert_eq!(u64::from_le_bytes(m[128..136].try_into().unwrap()), 1));
+
+    // close_range with CLOSE_RANGE_CLOEXEC + UINT_MAX marks 1000..=1002, then exec closes them.
+    TEST_NOFILE.store(vfs::MAX_FDS, Ordering::Relaxed);
+    assert_eq!(
+        call(
+            &mut files,
+            &mut fs,
+            436,
+            [1001, u32::MAX as usize, 4, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(call(&mut files, &mut fs, 25, [1001, 1, 0, 0, 0, 0]), 1);
+    assert_eq!(call(&mut files, &mut fs, 25, [1002, 1, 0, 0, 0, 0]), 1);
+    files.close_on_exec();
+    // fd 42, 1000, 1001, 1002 were CLOEXEC and must be closed; fd 3 and 4 remain open.
+    assert_eq!(call(&mut files, &mut fs, 25, [42, 1, 0, 0, 0, 0]), -9);
+    assert_eq!(call(&mut files, &mut fs, 25, [1000, 1, 0, 0, 0, 0]), -9);
+    assert_eq!(call(&mut files, &mut fs, 25, [1001, 1, 0, 0, 0, 0]), -9);
+    assert_eq!(call(&mut files, &mut fs, 25, [1002, 1, 0, 0, 0, 0]), -9);
+    assert_eq!(call(&mut files, &mut fs, 25, [3, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 25, [4, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(files.active_high_fd_chunks(), 0);
+    // Select on closed fd 1000 returns EBADF.
+    assert_eq!(sel.ready::<LimitedUser>(&files, true), Err(-9));
+    // Reusing fd 1000 works, and close_range(3, UINT_MAX, 0) closes all remaining fds cleanly.
+    assert_eq!(call(&mut files, &mut fs, 24, [3, 1000, 0, 0, 0, 0]), 1000);
+    assert_eq!(
+        call(&mut files, &mut fs, 436, [3, u32::MAX as usize, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(call(&mut files, &mut fs, 25, [3, 1, 0, 0, 0, 0]), -9);
+    assert_eq!(call(&mut files, &mut fs, 25, [1000, 1, 0, 0, 0, 0]), -9);
+    assert_eq!(files.active_high_fd_chunks(), 0);
+    HostUser::store(0, b"/proc/self/fd/1000\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 78, [cwd, 0, 128, 64, 0, 0]), -2);
+}

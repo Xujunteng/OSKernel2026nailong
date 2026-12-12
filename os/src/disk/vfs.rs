@@ -71,7 +71,7 @@ pub(crate) mod rv_socket;
 
 #[cfg(target_arch = "loongarch64")]
 pub(crate) use rtc::EntropySource;
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
 #[path = "vfs/select.rs"]
 pub(crate) mod select;
 #[path = "vfs/statfs.rs"]
@@ -352,7 +352,7 @@ impl FdTable {
         }
     }
 
-    fn clear(&mut self, fd: usize) -> Option<Fd> {
+    fn clear(&mut self, fd: usize, reclaim_empty: bool) -> Option<Fd> {
         if fd < INLINE_FDS {
             self.inline[fd].take()
         } else if fd < MAX_FDS {
@@ -361,7 +361,8 @@ impl FdTable {
             let taken = self.high[chunk_index]
                 .as_deref_mut()
                 .and_then(|chunk| chunk[offset % FD_CHUNK_SIZE].take());
-            if taken.is_some()
+            if reclaim_empty
+                && taken.is_some()
                 && self.high[chunk_index]
                     .as_deref()
                     .is_some_and(|chunk| chunk.iter().all(Option::is_none))
@@ -1248,10 +1249,18 @@ impl FileState {
             21 => self.epoll_ctl::<U>(a, b, c, d),
             22 => self.epoll_wait_nonblock::<U>(a, b, c, d, false),
             441 => self.epoll_wait_nonblock::<U>(a, b, c, d, true),
-            23 => self.dup::<U>(a, None, 0, false),
-            24 if c & !O_CLOEXEC == 0 && a != b => self.dup::<U>(a, Some(b), 0, c != 0),
-            24 => Err(EINVAL),
-            25 => self.fcntl::<U, R>(fs, a, b, c),
+            23 => self.dup::<U>(a as i32 as isize as usize, None, 0, false),
+            24 => {
+                let oldfd = a as i32 as isize as usize;
+                let newfd = b as i32 as isize as usize;
+                let flags = c as u32 as usize;
+                if flags & !O_CLOEXEC != 0 || oldfd == newfd {
+                    Err(EINVAL)
+                } else {
+                    self.dup::<U>(oldfd, Some(newfd), 0, flags != 0)
+                }
+            }
+            25 => self.fcntl::<U, R>(fs, a as i32 as isize as usize, b, c),
             26 => self.inotify_init1::<U>(a),
             27 => self.inotify_add_watch::<U, R>(fs, a, b, c as u32),
             28 => self.inotify_rm_watch(a, b as i32),
@@ -1286,7 +1295,7 @@ impl FileState {
             50 => self.fchdir(fs, a),
             51 => self.chroot::<U, R>(fs, a),
             52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
-            57 => self.close(a).map(|()| 0),
+            57 => self.close(a as i32 as isize as usize).map(|()| 0),
             436 => self.close_range(a as u32, b as u32, c as u32),
             59 => self.pipe::<U>(a, b),
             61 => self.getdents::<U, R>(fs, a, b, c),
@@ -1529,9 +1538,13 @@ impl FileState {
     }
 
     fn close(&mut self, fd: usize) -> Result<()> {
+        self.close_inner(fd, true)
+    }
+
+    fn close_inner(&mut self, fd: usize, reclaim_empty: bool) -> Result<()> {
         let slot = self.fd(fd)?.slot();
         let table = &mut self.processes[self.active];
-        table.descriptors.clear(fd);
+        table.descriptors.clear(fd, reclaim_empty);
         table.close_generation = table.close_generation.wrapping_add(1);
         if self.record_locks.close(
             table.pid,
@@ -1665,11 +1678,9 @@ impl FileState {
                 .get(target)
                 .is_some()
             {
-                self.close(target)?;
-                // Closing the last entry in a high chunk may have reclaimed it.
-                self.processes[self.active]
-                    .descriptors
-                    .ensure_slot(target)?;
+                // Keep the already-allocated high chunk so replacement cannot
+                // fail with ENOMEM after closing the previous descriptor.
+                self.close_inner(target, false)?;
             }
             target
         } else {
@@ -1739,6 +1750,10 @@ impl FileState {
         // The synchronous adapter has no process-level signal mask.
         if sigmask != 0 {
             return Err(ENOSYS);
+        }
+        let nfds = nfds as u32 as usize;
+        if nfds > Self::fd_limit::<U>() {
+            return Err(EINVAL);
         }
         let timeout = Self::poll_timeout::<U>(timeout)?;
         self.poll_ready::<U>(ptr, nfds, timeout.is_some_and(|limit| limit.is_zero()))?
