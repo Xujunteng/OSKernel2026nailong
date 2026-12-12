@@ -497,3 +497,8 @@
 
 - #54 b3b9793 上的 vfs.rs 新增 start_with_config，接收 /etc 直接子项的文件名与字节切片。逐项保留原盘条目和符号链接，拒绝向目录链接写入。新工作区初始化失败时丢弃未完成的配置。默认列表为空，等待 B 提供唯一数据源。
 - tests/ext4_host.rs 的 config_workspace_lifecycle 通过，覆盖读取、元数据、重复项、重置、非法名称和原盘不变。下一步在 #60 独立分支接入路径权限。
+
+## 阶段二十九 A · 卸载事件
+
+- 独立于 #59/#60，回到 #54 6d1e91e。vfs/inotify.rs 记录 watch 所属文件系统，卸载时原地释放，按 IN_UNMOUNT、IN_IGNORED 顺序派发，防止跨挂载点传播父目录事件。
+- inotify_unmount_scope_and_order 通过，覆盖忙卸载无事件、目录和文件 watch、被覆盖目录 watch 保留。LTP 20240524 的 inotify07、08 还要求 OverlayFS copy-up 和清理目录缓存。下一步处理真实缓存失效。

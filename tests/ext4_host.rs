@@ -4861,3 +4861,41 @@ fn config_workspace_lifecycle() {
     );
     assert_eq!(image.0, original);
 }
+
+#[test]
+fn inotify_unmount_scope_and_order() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/m\0").unwrap();
+    HostUser::store(32, b"tmpfs\0").unwrap();
+    HostUser::store(48, b"/tmp/m/file\0").unwrap();
+    let mut call = |id, args| f.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(34, [cwd, 16, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call(26, [0o4000, 0, 0, 0, 0, 0]), 3);
+    assert_eq!(call(27, [3, 16, 4, 0, 0, 0]), 1);
+    assert_eq!(call(40, [0, 16, 32, 0, 0, 0]), 0);
+    assert_eq!(call(27, [3, 16, 4, 0, 0, 0]), 2);
+    assert_eq!(call(56, [cwd, 48, 66, 0o600, 0, 0]), 4);
+    assert_eq!(call(27, [3, 48, 4, 0, 0, 0]), 3);
+    assert_eq!(call(39, [16, 0, 0, 0, 0, 0]), -16);
+    assert_eq!(call(63, [3, 256, 128, 0, 0, 0]), -11);
+    assert_eq!(call(57, [4, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(39, [16, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(63, [3, 256, 128, 0, 0, 0]), 64);
+    USER.with_borrow(|m| {
+        for (i, (wd, mask)) in [(2u32, 8192u32), (2, 32768), (3, 8192), (3, 32768)]
+            .iter()
+            .enumerate()
+        {
+            let pos = 256 + i * 16;
+            assert_eq!(&m[pos..pos + 4], &wd.to_le_bytes());
+            assert_eq!(&m[pos + 4..pos + 8], &mask.to_le_bytes());
+        }
+    });
+    assert_eq!(call(28, [3, 2, 0, 0, 0, 0]), -22);
+    assert_eq!(call(28, [3, 1, 0, 0, 0, 0]), 0);
+}

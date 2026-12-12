@@ -83,6 +83,7 @@ pub(super) fn set_max_user_watches(value: usize) {
 #[derive(Clone, Copy)]
 pub(super) struct Watch {
     pub(super) wd: i32,
+    filesystem: u32,
     pub(super) inode: u32,
     pub(super) mask: u32,
 }
@@ -314,7 +315,7 @@ impl Inotifies {
             };
             let watch = inst.watches.remove(pos);
             self.watch_count -= 1;
-            if extra_mask != 0 && (extra_mask == IN_UNMOUNT || watch.mask & extra_mask != 0) {
+            if extra_mask != 0 && (watch.mask & extra_mask != 0) {
                 emitted |= inst.push_event(Event {
                     wd: watch.wd,
                     mask: extra_mask,
@@ -388,11 +389,13 @@ impl FileState {
         if self.inotifies.watch_count >= max_user_watches() {
             return Err(-28); // ENOSPC
         }
+        let filesystem = self.filesystem_id(meta.inode);
         let inst = &mut self.inotifies.slots[index];
         inst.watches.try_reserve(1).map_err(|_| -12isize)?;
         let wd = inst.next_wd;
         inst.next_wd = inst.next_wd.checked_add(1).ok_or(-28isize)?;
         inst.watches.push(Watch {
+            filesystem,
             wd,
             inode: meta.inode,
             mask: keep_mask,
@@ -499,7 +502,11 @@ impl FileState {
             return;
         }
         let mut emitted = false;
-        if parent != 0 && mask & !SELF_ONLY_EVENTS != 0 && name.is_some() {
+        if parent != 0
+            && mask & !SELF_ONLY_EVENTS != 0
+            && name.is_some()
+            && self.filesystem_id(parent) == self.filesystem_id(inode)
+        {
             emitted |= self.inotifies.emit_to_inode(
                 parent,
                 mask & !SELF_ONLY_EVENTS,
@@ -604,21 +611,32 @@ impl FileState {
         if !self.inotifies.has_watches() {
             return;
         }
-        let mut to_ignore = Vec::new();
-        for inst in &self.inotifies.slots {
+        // Match the filesystem recorded at registration. Do not re-resolve
+        // a covered path or allocate a second list while tearing down a mount.
+        let mut emitted = false;
+        for inst in &mut self.inotifies.slots {
             if !inst.used {
                 continue;
             }
-            for watch in &inst.watches {
-                if self.filesystem_id(watch.inode) == fs_id && !to_ignore.contains(&watch.inode) {
-                    let _ = to_ignore.try_reserve(1);
-                    to_ignore.push(watch.inode);
+            let mut keep = 0;
+            for i in 0..inst.watches.len() {
+                let watch = inst.watches[i];
+                if watch.filesystem != fs_id {
+                    inst.watches[keep] = watch;
+                    keep += 1;
+                    continue;
+                }
+                self.inotifies.watch_count -= 1;
+                for mask in [IN_UNMOUNT, IN_IGNORED] {
+                    emitted |= inst.push_event(Event {
+                        wd: watch.wd,
+                        mask,
+                        cookie: 0,
+                        name: Vec::new(),
+                    });
                 }
             }
-        }
-        let mut emitted = false;
-        for inode in to_ignore {
-            emitted |= self.inotifies.ignore_inode(inode, IN_UNMOUNT);
+            inst.watches.truncate(keep);
         }
         if emitted {
             self.pipes.generation = self.pipes.generation.wrapping_add(1);
