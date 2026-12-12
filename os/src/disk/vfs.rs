@@ -2406,6 +2406,16 @@ impl FileState {
         Ok(0)
     }
 
+    fn check_sticky(&self, parent: Metadata, victim: Metadata) -> Result<()> {
+        if parent.mode & 0o1000 != 0
+            && self.credentials.uid.fs != parent.uid
+            && !self.owns_or_capable(victim.uid)
+        {
+            return Err(-1);
+        }
+        Ok(())
+    }
+
     fn unlink<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -2425,6 +2435,7 @@ impl FileState {
         if meta.is_directory() != directory {
             return Err(if directory { ENOTDIR } else { EISDIR });
         }
+        self.check_sticky(self.metadata(fs, parent)?, meta)?;
         self.check_unmounted(meta.inode)?;
         if meta.inode < FIRST_INODE {
             return Err(EROFS);

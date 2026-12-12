@@ -5023,3 +5023,34 @@ fn attribute_ownership() {
     assert_eq!(call!(80, [3, 256, 0, 0, 0, 0]), 0);
     USER.with_borrow(|m| assert_eq!(&m[272..276], &0o100755u32.to_le_bytes()));
 }
+
+#[test]
+fn sticky_rename_and_unlink() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/a\0").unwrap();
+    HostUser::store(32, b"/tmp/b\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(56, [cwd, 16, 66, 0o777, 0, 0]), 3);
+    f.credentials.uid.fs = 51;
+    f.credentials.gid.fs = 61;
+    f.credentials.effective = 0;
+    assert_eq!(call!(56, [cwd, 32, 66, 0o600, 0, 0]), 4);
+    assert_eq!(call!(35, [cwd, 16, 0, 0, 0, 0]), -1);
+    assert_eq!(call!(276, [cwd, 32, cwd, 16, 0, 0]), -1);
+    assert_eq!(call!(276, [cwd, 16, cwd, 32, 2, 0]), -1);
+    f.credentials.effective = linux_credentials::CAP_FOWNER;
+    assert_eq!(call!(276, [cwd, 32, cwd, 16, 0, 0]), 0);
+    assert_eq!(call!(80, [3, 256, 0, 0, 0, 0]), 0);
+    f.credentials.effective = 0;
+    assert_eq!(call!(35, [cwd, 16, 0, 0, 0, 0]), 0);
+}

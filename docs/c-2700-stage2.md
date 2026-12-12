@@ -512,3 +512,8 @@
 
 - #60 2dd2300 的 CAP_CHOWN、CAP_FOWNER、CAP_FSETID 接入 permissions.rs。先校验改属主和组权限，再复用 RAM 的 -1 保留、特殊位清理、ctime 和成功通知。保留 O_PATH、空路径和不跟随链接分支。
 - attribute_ownership 定向通过，覆盖拒绝、组范围、特殊位和能力。下一步 sticky 目录与硬链接。
+
+## 阶段二十四 C · 目录项
+
+- #60 2dd2300，vfs.rs、link.rs、rename.rs 检查写入与搜索、删除和覆盖的 sticky 限制、交换两端权限、跨目录移动子目录的写权限。保留原有卸链、打开引用和事件分派。
+- sticky_rename_and_unlink 通过，验证拒绝与 CAP_FOWNER、覆盖后旧 fd 存活。下一步 chroot 和 maps。
