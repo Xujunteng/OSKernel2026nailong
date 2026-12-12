@@ -9,11 +9,22 @@ use core::fmt::Write;
 use procfs::ProcOutput;
 
 const MS_RDONLY: usize = 1;
+const MS_PRIVATE: usize = 1 << 18;
+const MS_REC: usize = 1 << 14;
+
+// No shared peer groups exist in this namespace. Attachments are keyed
+// by the parent mount, so a peer seeing the same inode never inherits them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Propagation {
+    Private,
+}
+
 const MS_BIND: usize = 4096;
 const MS_REMOUNT: usize = 32;
 const MS_NOSYMFOLLOW: usize = 256;
 
 pub(super) struct Instance {
+    propagation: Propagation,
     pub(super) id: u32,
     fs_root: u32,
     bind: bool,
@@ -352,6 +363,7 @@ impl FileState {
         self.instances.try_reserve(1).map_err(|_| -12isize)?;
         self.next_mount_id = id.checked_add(1).ok_or(-28isize)?;
         self.instances.push(Instance {
+            propagation: Propagation::Private,
             id,
             fs_root,
             bind: true,
@@ -360,6 +372,36 @@ impl FileState {
             covered: dst.path(),
             flags,
         });
+        Ok(0)
+    }
+
+    fn in_subtree(&self, mut id: u32, ancestor: u32) -> bool {
+        while id != ancestor {
+            if id == 2 {
+                id = 1;
+                continue;
+            }
+            let Some(m) = self.instances.iter().find(|m| m.id == id) else {
+                return false;
+            };
+            id = m.covered.mount;
+        }
+        true
+    }
+
+    fn set_private(&mut self, path: super::PathRef, recursive: bool) -> Result<usize> {
+        if path != super::ROOT_PATH
+            && path.inode != procfs::ROOT
+            && self.instance_at_root(path).is_none()
+        {
+            return Err(EINVAL);
+        }
+        for index in 0..self.instances.len() {
+            let id = self.instances[index].id;
+            if id == path.mount || recursive && self.in_subtree(id, path.mount) {
+                self.instances[index].propagation = Propagation::Private;
+            }
+        }
         Ok(0)
     }
 
@@ -384,6 +426,19 @@ impl FileState {
         flags: usize,
         options: usize,
     ) -> Result<usize> {
+        if flags & MS_PRIVATE != 0 {
+            if flags & !(MS_PRIVATE | MS_REC) != 0 {
+                return Err(EINVAL);
+            }
+            let mut path = [0; MAX_PATH];
+            let node = self.resolve(
+                fs,
+                self.processes[self.active].cwd,
+                U::path(target, &mut path)?,
+                true,
+            )?;
+            return self.set_private(node.path(), flags & MS_REC != 0);
+        }
         const ACCEPTED: usize = TMPFS_FLAGS | 8 | 1024 | 2048 | 4096 | 2097152;
         if flags & !ACCEPTED != 0 {
             return Err(EINVAL);
@@ -541,6 +596,7 @@ impl FileState {
         };
         self.next_mount_id = next;
         self.instances.push(Instance {
+            propagation: Propagation::Private,
             id,
             root,
             fs_root: root,

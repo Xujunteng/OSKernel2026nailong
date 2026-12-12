@@ -7194,3 +7194,35 @@ fn stage39_ro() {
         assert!(call(56, [dir, 256, 2, 0, 0, 0]) >= 3);
     });
 }
+
+#[test]
+fn stage40_private() {
+    use vfs::User;
+    stage4_case("private", |call| {
+        let cwd = (-100isize) as usize;
+        for (addr, text) in [
+            (32, "/tmp/a"),
+            (64, "/tmp/b"),
+            (96, "/tmp/a/sub"),
+            (128, "/tmp/b/sub"),
+            (160, "tmpfs"),
+        ] {
+            HostUser::store(addr, format!("{text}\0").as_bytes()).unwrap();
+        }
+        for addr in [32, 64, 96] {
+            assert_eq!(call(34, [cwd, addr, 0o777, 0, 0, 0]), 0);
+        }
+        let private = 1 << 18;
+        assert_eq!(call(40, [0, 32, 0, private, 0, 0]), -22);
+        assert_eq!(call(40, [32, 64, 0, 4096, 0, 0]), 0);
+        assert_eq!(call(40, [0, 64, 0, private, 0, 0]), 0);
+        for flag in [private | 4096, private | 1, 1 << 20, 1 << 19] {
+            assert_eq!(call(40, [0, 64, 0, flag, 0, 0]), -22);
+        }
+        assert_eq!(call(40, [0, 128, 160, 0, 0, 0]), 0);
+        assert_eq!(call(43, [96, 512, 0, 0, 0, 0]), 0);
+        assert_eq!(user_word(512), 0xef53);
+        assert_eq!(call(43, [128, 512, 0, 0, 0, 0]), 0);
+        assert_eq!(user_word(512), 0x01021994);
+    });
+}

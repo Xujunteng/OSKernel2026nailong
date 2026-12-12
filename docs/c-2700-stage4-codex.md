@@ -27,3 +27,9 @@ stat/fstat 沿用后端设备和 inode，statx 增加 STATX_MNT_ID，statfs/fsta
 MS_BIND | MS_REMOUNT 按实例调整只读和 nosymfollow，保留后端只读约束。宿主 stage39_ro 验证 dirfd 写打开、截断、创建、目录操作、权限、xattr、statfs、mounts、原路径可写和恢复读写。下一步私有挂载。
 
 修改 `os/src/disk/vfs.rs os/src/disk/vfs/link.rs os/src/disk/vfs/mount.rs os/src/disk/vfs/overlay.rs os/src/disk/vfs/permissions.rs os/src/disk/vfs/rtc.rs os/src/disk/vfs/statfs.rs os/src/disk/vfs/times.rs os/src/disk/vfs/xattr.rs tests/ext4_host.rs`。
+
+## 40A 实现 MS_PRIVATE 挂载属性
+
+仅在挂载根接受私有传播设置，可递归处理已有子挂载。宿主 stage40_private 验证绑定路径新子挂载不传播、非挂载点和非法组合拒绝。未引入共享传播组。下一步移动挂载。
+
+修改 `os/src/disk/vfs/mount.rs tests/ext4_host.rs`。
