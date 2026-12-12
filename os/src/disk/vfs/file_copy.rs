@@ -100,7 +100,7 @@ impl FileState {
         // Linux copies in the optional off_t before looking up descriptors.
         let mut position = copy_offset::<U>(offset, 0)?;
         let (input_slot, input) = self.open_file(input_fd as u32 as usize)?;
-        if input.flags & 3 == 1 {
+        if input.flags & 3 == 1 || input.flags & super::O_PATH != 0 {
             return Err(EBADF);
         }
         if offset == 0 {
@@ -132,14 +132,27 @@ impl FileState {
             if !self.metadata(fs, target)?.is_file() {
                 return Err(EINVAL);
             }
-            if target < FIRST_INODE && !fat::contains(target) {
+            self.check_mount_write(output.mount)?;
+            if target < FIRST_INODE && !fat::contains(target) && !overlay::contains(target) {
                 return Err(EROFS);
             }
         }
         let len = (len.min(MAX_RW_COUNT) as u64).min(metadata.size.saturating_sub(position));
         let write = output.offset;
+        if write
+            .checked_add(len)
+            .is_none_or(|end| end > i64::MAX as u64)
+        {
+            return Err(EOVERFLOW);
+        }
         let done =
             self.copy_node_bytes::<U, R>(fs, source, position..position + len, target, write)?;
+        if done != 0 {
+            self.notify_inode_by_slot(input_slot, source, super::inotify::IN_ACCESS, false);
+            if !rtc::is_memory_device(target) {
+                self.notify_inode_by_slot(output_slot, target, super::inotify::IN_MODIFY, false);
+            }
+        }
         if offset == 0 {
             self.files[input_slot]
                 .as_mut()
@@ -170,7 +183,7 @@ impl FileState {
         const EPIPE: isize = -32;
         let (in_slot, in_file) = self.open_file(in_fd as u32 as usize)?;
         let (out_slot, out_file) = self.open_file(out_fd as u32 as usize)?;
-        if in_file.flags & 3 == 1 || out_file.flags & 3 == 0 {
+        if in_file.flags & 3 == 1 || in_file.flags & super::O_PATH != 0 || out_file.flags & 3 == 0 {
             return Err(EBADF.into());
         }
         let in_pipe = match in_file.object {
@@ -259,8 +272,12 @@ impl FileState {
                 if !self.metadata(fs, dst)?.is_file() {
                     return Err(EINVAL.into());
                 }
+                self.check_mount_write(out_file.mount)?;
+                if overlay::contains(dst) {
+                    self.overlay_check_writable(dst)?;
+                }
                 self.check_tmpfs_writable(dst)?;
-                if dst < FIRST_INODE && !fat::contains(dst) {
+                if dst < FIRST_INODE && !fat::contains(dst) && !overlay::contains(dst) {
                     return Err(EROFS.into());
                 }
             }
@@ -384,6 +401,9 @@ impl FileState {
                         break;
                     }
                 }
+                if total != 0 {
+                    self.notify_inode_by_slot(in_slot, src, super::inotify::IN_ACCESS, false);
+                }
                 let new_pos = in_pos + total as u64;
                 if off_in == 0 {
                     self.files[in_slot]
@@ -415,8 +435,14 @@ impl FileState {
                 }
                 let target = want.min(queued);
                 let is_mem = out_file.device.is_some_and(rtc::is_memory_device);
-                let on_fat = fat::contains(dst);
+                let logical = dst;
                 let now = U::realtime();
+                let dst = if is_mem {
+                    dst
+                } else {
+                    self.transfer_target(fs, dst, now)?
+                };
+                let on_fat = fat::contains(dst);
                 let mut total = 0;
                 while total < target {
                     let step = (target - total).min(buffer.len());
@@ -465,6 +491,14 @@ impl FileState {
                     let _ = self.ram.borrow_mut().set_times(dst, [None, Some(now)], now);
                 }
                 if !is_mem {
+                    if total != 0 {
+                        self.notify_inode_by_slot(
+                            out_slot,
+                            logical,
+                            super::inotify::IN_MODIFY,
+                            false,
+                        );
+                    }
                     let new_pos = out_pos + total as u64;
                     if off_out == 0 {
                         self.files[out_slot]

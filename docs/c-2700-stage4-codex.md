@@ -57,3 +57,9 @@ fd、cwd、root、可执行文件、等待中的 FIFO、子挂载与 OverlayFS �
 保留逻辑对象做同文件重叠、跨文件系统及事件判断，读复用 read_node，写取真实上层。宿主 stage43_copy 验证显式和隐式偏移、EOF、短复制、重叠拒绝、EXDEV、目标 copy-up 和原下层不变。下一步 sendfile/splice。
 
 修改 `os/src/disk/vfs/file_copy.rs tests/ext4_host.rs`。
+
+## 43B 接入 OverlayFS sendfile 和 splice
+
+普通文件和管道传输共用真实后备写入、队列和阻塞重试路径，保留容量与唤醒机制。宿主 stage43_stream 验证两向传输、sendfile 到管道、显式偏移、短传输、非阻塞 EAGAIN 和 EOF。下一步接入文件映射。
+
+修改 `os/src/disk/vfs.rs os/src/disk/vfs/file_copy.rs tests/ext4_host.rs`。

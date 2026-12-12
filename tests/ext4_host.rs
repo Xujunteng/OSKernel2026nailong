@@ -7416,3 +7416,33 @@ fn stage43_copy() {
         assert_eq!(stage4_text(call, b"/tmp/l/f\0"), "abcdef");
     });
 }
+
+#[test]
+fn stage43_stream() {
+    use vfs::User;
+    stage4_case("stream", |call| {
+        stage4_overlay(call);
+        let cwd = (-100isize) as usize;
+        let src = call(56, [cwd, 192, 0, 0, 0, 0]) as usize;
+        let dst = call(56, [cwd, 224, 66, 0o666, 0, 0]) as usize;
+        let plain = call(56, [cwd, 160, 2, 0, 0, 0]) as usize;
+        assert_eq!(call(59, [512, 2048, 0, 0, 0, 0]), 0);
+        let (r, w) = (
+            user_word(512) as u32 as usize,
+            (user_word(512) >> 32) as usize,
+        );
+        assert_eq!(call(76, [r, 0, dst, 0, 10, 2]), -11);
+        HostUser::store(544, &1u64.to_le_bytes()).unwrap();
+        assert_eq!(call(71, [w, src, 544, 3, 0, 0]), 3);
+        assert_eq!(user_word(544), 4);
+        assert_eq!(call(76, [r, 0, dst, 0, 10, 2]), 3);
+        assert_eq!(call(76, [src, 0, w, 0, 32, 2]), 6);
+        assert_eq!(call(76, [src, 0, w, 0, 1, 2]), 0);
+        assert_eq!(call(76, [r, 0, dst, 0, 6, 2]), 6);
+        assert_eq!(call(71, [dst, plain, 0, 2, 0, 0]), 2);
+        assert_eq!(stage4_text(call, b"/tmp/o/g\0"), "bcdabcdefab");
+        assert_eq!(call(71, [plain, dst, 0, 2, 0, 0]), 0);
+        assert_eq!(call(71, [plain, src, 544, 2, 0, 0]), 2);
+        assert_eq!(stage4_text(call, b"/tmp/l/f\0"), "abefef");
+    });
+}

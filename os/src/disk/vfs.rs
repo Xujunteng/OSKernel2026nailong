@@ -1236,6 +1236,14 @@ impl FileState {
                 Some(result) => result,
                 None => self.openat2::<U, R>(fs, a, b, c, d, tid),
             },
+            71 if self.open_file(a as u32 as usize).is_ok_and(|(_, out)| {
+                matches!(out.object, Object::PipeWrite(_) | Object::Fifo(_))
+            }) && self
+                .open_file(b as u32 as usize)
+                .is_ok_and(|(_, input)| matches!(input.object, Object::Node(_))) =>
+            {
+                self.splice::<U, R>(fs, [b, c, a, 0, d, 0])
+            }
             75 => self.vmsplice::<U>(args),
             76 => self.splice::<U, R>(fs, args),
             77 => self.tee(args),
