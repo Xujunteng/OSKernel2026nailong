@@ -507,3 +507,7 @@
 
 - #54 的 vfs.rs、procfs.rs 提供 /proc/sys/vm/drop_caches 的目录缓存回收命令 2，实际清空 DirIndex、近期查找和文件元数据缓存，其他未实现命令返回错误。drop_dentries_keeps_watches 宿主断言通过。
 - 对照 LTP 20240524 [inotify07](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/inotify/inotify07.c) 和 [inotify08](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/inotify/inotify08.c)。需 B 提供真实 LTP_DEV 和制盘环境。现有 VFAT 不能提供 OverlayFS 上层所需的目录、权限和扩展属性语义，尚无 overlay 挂载与 copy-up 后端。未运行这两题。
+
+## 阶段二十三 A 补充 · 原盘混合目录
+
+- #54 vfs.rs 将配置安装放在必需目录分配后，避免后续 /tmp 分配失败留下配置。config_keeps_lower_entries_and_rejects_invalid_parent 通过，覆盖非目录拒绝、复用原盘 /etc、保留普通文件和悬空链接、仅补缺失项、pread、lseek 和 getdents。

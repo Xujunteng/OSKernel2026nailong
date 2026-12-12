@@ -4920,3 +4920,52 @@ fn drop_dentries_keeps_watches() {
     assert_eq!(call(63, [3, 256, 128, 0, 0, 0]), 16);
     USER.with_borrow(|m| assert_eq!(&m[256..264], &[1, 0, 0, 0, 32, 0, 0, 0]));
 }
+
+#[test]
+fn config_keeps_lower_entries_and_rejects_invalid_parent() {
+    use vfs::User;
+    let mut image = sample();
+    let table = 8192;
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let files: &[(&[u8], &[u8])] = &[(b"original", b"x"), (b"link", b"y"), (b"new", b"abc")];
+    directory(&mut image.0, 3, &[(3, 1, b"etc")]);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    assert_eq!(
+        f.start_with_config(&mut fs, ext4::ROOT, None, files),
+        Err(Error::NotDirectory)
+    );
+    image
+        .0
+        .copy_within(table + 256..table + 512, table + 3 * 256);
+    put32(&mut image.0, table + 3 * 256 + 0x3c, 7);
+    directory(&mut image.0, 3, &[(4, 2, b"etc")]);
+    directory(&mut image.0, 7, &[(3, 1, b"original"), (5, 7, b"link")]);
+    let link = table + 4 * 256;
+    put16(&mut image.0, link, 0o120777);
+    put32(&mut image.0, link + 4, 7);
+    image.0[link + 40..link + 47].copy_from_slice(b"missing");
+    let original = image.0.clone();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    f.start_with_config(&mut fs, ext4::ROOT, None, files)
+        .unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/etc/original\0").unwrap();
+    HostUser::store(32, b"/etc/link\0").unwrap();
+    HostUser::store(48, b"/etc/new\0").unwrap();
+    HostUser::store(64, b"/etc\0").unwrap();
+    let mut call = |id, args| f.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 16, 0, 0, 0, 0]), 3);
+    assert_eq!(call(67, [3, 256, 2, 1, 0, 0]), 2);
+    USER.with_borrow(|m| assert_eq!(&m[256..258], &[1, 2]));
+    assert_eq!(call(78, [cwd, 32, 256, 16, 0, 0]), 7);
+    USER.with_borrow(|m| assert_eq!(&m[256..263], b"missing"));
+    assert_eq!(call(56, [cwd, 48, 0, 0, 0, 0]), 4);
+    assert_eq!(call(62, [4, 1, 0, 0, 0, 0]), 1);
+    assert_eq!(call(63, [4, 256, 4, 0, 0, 0]), 2);
+    USER.with_borrow(|m| assert_eq!(&m[256..258], b"bc"));
+    assert_eq!(call(56, [cwd, 64, 0, 0, 0, 0]), 5);
+    let n = call(61, [5, 256, 512, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|m| assert!(m[256..256 + n as usize].windows(4).any(|w| w == b"new\0")));
+    assert_eq!(image.0, original);
+}

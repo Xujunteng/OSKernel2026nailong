@@ -646,15 +646,15 @@ impl FileState {
                     }
                 }
             }
-            if let Err(error) = self.seed_config(fs, files) {
-                self.ram.borrow_mut().reset();
-                return Err(error);
-            }
             if need_tmp {
                 self.ram
                     .borrow_mut()
                     .add(ext4::ROOT, b"tmp", 0o041777, None)
                     .map_err(|_| ext4::Error::Io)?;
+            }
+            if let Err(error) = self.seed_config(fs, files) {
+                self.ram.borrow_mut().reset();
+                return Err(error);
             }
         }
         if workspace.is_some() && workspace == self.workspace {
