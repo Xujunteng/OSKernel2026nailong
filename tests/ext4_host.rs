@@ -7055,3 +7055,47 @@ fn stage37_nosymfollow() {
         assert!(call(56, [cwd, 96, 0, 0, 0, 0]) >= 3);
     });
 }
+
+fn stage4_text(call: &mut dyn FnMut(usize, [usize; 6]) -> isize, path: &[u8]) -> String {
+    use vfs::User;
+    HostUser::store(440, path).unwrap();
+    let fd = call(56, [(-100isize) as usize, 440, 0, 0, 0, 0]);
+    assert!(fd >= 3, "open: {fd}");
+    let mut text = Vec::new();
+    loop {
+        let n = call(63, [fd as usize, 512, 512, 0, 0, 0]);
+        assert!(n >= 0, "read: {n}");
+        if n == 0 {
+            break;
+        }
+        USER.with_borrow(|buf| text.extend_from_slice(&buf[512..512 + n as usize]));
+    }
+    assert_eq!(call(57, [fd as usize, 0, 0, 0, 0, 0]), 0);
+    String::from_utf8(text).unwrap()
+}
+
+#[test]
+fn stage38_mount_identity() {
+    use vfs::User;
+    stage4_case("views", |call| {
+        let cwd = (-100isize) as usize;
+        HostUser::store(32, b"/tmp/view x\0").unwrap();
+        HostUser::store(64, b"tmpfs\0").unwrap();
+        assert_eq!(call(34, [cwd, 32, 0o777, 0, 0, 0]), 0);
+        assert_eq!(call(40, [0, 32, 64, 256, 0, 0]), 0);
+        let fd = call(56, [cwd, 32, 0, 0, 0, 0]);
+        assert!(fd >= 3);
+        assert_eq!(call(291, [cwd, 32, 0, 4096, 128, 0]), 0);
+        let id = user_word(272);
+        assert!(id >= 1028);
+        let info = stage4_text(call, b"/proc/2/mountinfo\0");
+        assert!(
+            info.lines()
+                .any(|line| line.starts_with(&format!("{id} 1 "))
+                    && line.contains(" / /tmp/view\\040x rw,nosymfollow - tmpfs")),
+            "{info}"
+        );
+        let text = stage4_text(call, format!("/proc/self/fdinfo/{fd}\0").as_bytes());
+        assert!(text.contains(&format!("mnt_id:\t{id}\n")));
+    });
+}

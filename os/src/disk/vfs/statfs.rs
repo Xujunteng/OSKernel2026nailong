@@ -8,9 +8,10 @@ impl FileState {
     pub(super) fn statfs<U: User, R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
-        inode: u32,
+        path: super::PathRef,
         output: usize,
     ) -> Result<usize> {
+        let inode = path.inode;
         let (magic, block_size, usage, read_only) = if fat::contains(inode) {
             let mount = self.mount.borrow();
             let (size, usage) = mount.statfs(fs.storage())?;
@@ -45,7 +46,7 @@ impl FileState {
             block_size,
             usage,
             read_only,
-            self.nosymfollow(self.mount_id(inode)),
+            self.nosymfollow(path.mount),
         )
     }
 }

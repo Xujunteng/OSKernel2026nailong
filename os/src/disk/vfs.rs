@@ -1324,11 +1324,11 @@ impl FileState {
             40 => self.mount::<U, R>(fs, a, b, c, d, e),
             43 => self
                 .metadata_at::<U, R>(fs, AT_FDCWD as usize, a, 0)
-                .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
+                .and_then(|node| self.statfs::<U, R>(fs, node.path(), b)),
             44 => match self.open_file(a)?.1.object.inode() {
-                Some(inode) => self
-                    .metadata(fs, inode)
-                    .and_then(|node| self.statfs::<U, R>(fs, node.inode, b)),
+                Some(_) => self
+                    .fd_metadata(fs, a)
+                    .and_then(|node| self.statfs::<U, R>(fs, node.path(), b)),
                 None => Err(EBADF),
             },
             46 => self.truncate_file::<U, R>(fs, a, b as i64),
@@ -1386,7 +1386,7 @@ impl FileState {
             285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self.metadata_at::<U, R>(fs, a, b, c).and_then(|meta| {
                 let (attrs, mask) = self.statx_attributes(meta.inode);
-                write_statx::<U>(e, meta.meta, self.stat_device(meta.inode), attrs, mask)
+                write_statx::<U>(e, meta, self.stat_device(meta.inode), attrs, mask)
             }),
             291 => Err(EINVAL),
             _ => Err(ENOSYS),
@@ -3541,8 +3541,7 @@ impl FileState {
         if overlay::contains(cwd.inode) && self.overlay_unlinked(cwd.inode) {
             return Err(ENOENT);
         }
-        let (mut start, reachable) =
-            self.directory_path_from(fs, cwd.inode, root.inode, &mut result, false)?;
+        let (mut start, reachable) = self.directory_path_from(fs, cwd, root, &mut result, false)?;
         if !reachable {
             let prefix = b"(unreachable)";
             let end = start;
@@ -3565,31 +3564,36 @@ impl FileState {
         result: &mut [u8; MAX_PATH],
         allow_detached: bool,
     ) -> Result<usize> {
-        self.directory_path_from(fs, directory, ext4::ROOT, result, allow_detached)
-            .map(|(start, _)| start)
+        self.directory_path_from(
+            fs,
+            PathRef {
+                inode: directory,
+                mount: self.mount_id(directory),
+            },
+            ROOT_PATH,
+            result,
+            allow_detached,
+        )
+        .map(|(start, _)| start)
     }
 
     fn directory_path_from<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
-        mut directory: u32,
-        root: u32,
+        mut at: PathRef,
+        root: PathRef,
         result: &mut [u8; MAX_PATH],
         allow_detached: bool,
     ) -> Result<(usize, bool)> {
         let mut cursor = result.len() - 1;
-        while directory != root && directory != ext4::ROOT {
-            if directory == fat::FIRST {
-                directory = self.mount.borrow().covered;
+        while at != root && at != ROOT_PATH {
+            if let Some(m) = self.instance_at_root(at) {
+                at = m.covered;
                 continue;
             }
-            if let Some(mount) = self.tmpfs_root(directory) {
-                directory = mount.covered;
-                continue;
-            }
-            if let Some(covered) = self.overlay_covered(directory) {
-                directory = covered;
-                continue;
+            let directory = at.inode;
+            if directory == procfs::ROOT {
+                at.mount = 1;
             }
             if overlay::contains(directory) {
                 let (parent, name, unlinked) = self.overlay_node_name(directory)?;
@@ -3603,7 +3607,7 @@ impl FileState {
                 result[cursor..cursor + name.len()].copy_from_slice(&name);
                 cursor -= 1;
                 result[cursor] = b'/';
-                directory = parent;
+                at.inode = parent;
                 continue;
             }
             if directory >= FIRST_INODE
@@ -3640,7 +3644,7 @@ impl FileState {
                 result[cursor..cursor + name.len()].copy_from_slice(name);
                 cursor -= 1;
                 result[cursor] = b'/';
-                directory = parent;
+                at.inode = parent;
                 continue;
             }
             let parent = self.lookup(fs, directory, b"..")?.inode;
@@ -3668,13 +3672,13 @@ impl FileState {
             if !found || parent == directory {
                 return Err(ENOENT);
             }
-            directory = parent;
+            at.inode = parent;
         }
         if cursor == result.len() - 1 {
             cursor -= 1;
             result[cursor] = b'/';
         }
-        Ok((cursor, directory == root))
+        Ok((cursor, at == root))
     }
 
     fn seek<R: ReadAt>(
@@ -4658,7 +4662,7 @@ impl FileState {
             return self.exe_path(fs, exe, output);
         }
         if let Some(inode) = self.proc_directory_target(meta.inode)? {
-            return self.proc_directory_path(fs, inode.inode, output);
+            return self.proc_directory_path(fs, inode, output);
         }
         if let Some((table, generation, fd)) = procfs::decode_fd_entry(meta.inode) {
             return self.proc_fd_link_target(fs, table, generation, fd, output);
@@ -4887,12 +4891,13 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize>
 
 fn write_statx<U: User>(
     ptr: usize,
-    meta: Metadata,
+    meta: Located,
     device: u32,
     attributes: u64,
     attributes_mask: u64,
 ) -> Result<usize> {
     let mut bytes = [0; 256];
+    bytes[144..152].copy_from_slice(&u64::from(meta.mount).to_le_bytes());
     bytes[140..144].copy_from_slice(&device.to_le_bytes());
     // Linux statx writes the device major and minor as separate u32s.
     if let Some((major, minor)) = meta.device() {
@@ -4900,7 +4905,7 @@ fn write_statx<U: User>(
         bytes[132..136].copy_from_slice(&minor.to_le_bytes());
     }
     for (offset, value) in [
-        (0, 0x07ffu32),
+        (0, 0x17ffu32),
         (4, 4096),
         (16, u32::from(meta.links)),
         (20, meta.uid),

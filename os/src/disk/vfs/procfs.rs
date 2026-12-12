@@ -1026,7 +1026,7 @@ impl FileState {
             .is_ok_and(|task| task.stat.threads == 1)
     }
 
-    pub(super) fn proc_mount_root(&self, inode: u32) -> u32 {
+    pub(super) fn proc_mount_root(&self, inode: u32) -> super::PathRef {
         let table = if inode == MOUNTS {
             Some(self.active)
         } else {
@@ -1034,7 +1034,7 @@ impl FileState {
                 .or_else(|| mounts_pid(inode))
                 .and_then(|pid| self.process_table_for_pid(pid))
         };
-        table.map_or(ext4::ROOT, |index| self.processes[index].root.inode)
+        table.map_or(super::ROOT_PATH, |index| self.processes[index].root)
     }
 
     pub(super) fn proc_directory_target(&self, inode: u32) -> Result<Option<super::PathRef>> {
@@ -1052,16 +1052,16 @@ impl FileState {
     pub(super) fn proc_directory_path<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
-        directory: u32,
+        directory: super::PathRef,
         output: &mut [u8],
     ) -> Result<usize> {
         let mut path = [0; MAX_PATH];
         let root = self.processes[self.active].root;
-        let (start, _) = self.directory_path_from(fs, directory, root.inode, &mut path, true)?;
+        let (start, _) = self.directory_path_from(fs, directory, root, &mut path, true)?;
         format_path_maybe_deleted(
             &path[start..path.len() - 1],
             None,
-            directory >= FIRST_INODE && self.ram.borrow().unlinked(directory),
+            directory.inode >= FIRST_INODE && self.ram.borrow().unlinked(directory.inode),
             output,
         )
     }
@@ -1182,7 +1182,7 @@ impl FileState {
                 .fd_metadata_for(fs, entry.slot(), open)
                 .map_or(0, |meta| meta.inode);
             let flags = open.flags | if entry.cloexec() { O_CLOEXEC } else { 0 };
-            let mount = open.object.inode().map_or(0, |inode| self.mount_id(inode));
+            let mount = open.mount;
             let mut text = [0u8; 512];
             let mut out = StatBuffer {
                 data: &mut text,

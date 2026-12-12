@@ -9,3 +9,9 @@
 实例表保存单调 ID、根和覆盖位置。解析、进程目录、fork、fd、FIFO 等待及 proc 魔术链接携带挂载引用，跨挂载检查按实例执行。宿主测试目标 metadata 编译及 diff 检查通过。下一步接入信息接口。
 
 修改 `os/src/disk/vfs.rs os/src/disk/vfs/coredump.rs os/src/disk/vfs/fifo.rs os/src/disk/vfs/link.rs os/src/disk/vfs/mount.rs os/src/disk/vfs/overlay.rs os/src/disk/vfs/procfs.rs os/src/disk/vfs/rename.rs os/src/disk/vfs/statfs.rs os/src/disk/vfs/xattr.rs`。
+
+## 38B 完善挂载信息及 fdinfo 身份
+
+stat/fstat 沿用后端设备和 inode，statx 增加 STATX_MNT_ID，statfs/fstatfs 与 proc 视图使用路径所在实例。反向路径按挂载关系和进程根遍历。宿主 stage38_mount_identity 验证 statx、数字 PID mountinfo、转义和 fdinfo 一致。下一步添加绑定实例。
+
+修改 `os/src/disk/vfs.rs os/src/disk/vfs/mount.rs os/src/disk/vfs/overlay.rs os/src/disk/vfs/procfs.rs os/src/disk/vfs/statfs.rs tests/ext4_host.rs`。

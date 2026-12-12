@@ -14,6 +14,7 @@ const MS_NOSYMFOLLOW: usize = 256;
 
 pub(super) struct Instance {
     pub(super) id: u32,
+    fs_root: u32,
     pub(super) root: u32,
     pub(super) covered: super::PathRef,
     flags: usize,
@@ -54,7 +55,6 @@ fn parse_tmpfs_size(value: &str) -> Result<Option<usize>> {
 
 struct MountView<'a> {
     root: u32,
-    covered: u32,
     kind: &'static [u8],
     source: &'a [u8],
     read_only: bool,
@@ -369,6 +369,7 @@ impl FileState {
         self.instances.push(Instance {
             id,
             root,
+            fs_root: root,
             covered: target.path(),
             flags,
         });
@@ -461,7 +462,7 @@ impl FileState {
     pub(super) fn read_mounts<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
-        root: u32,
+        root: super::PathRef,
         mountinfo: bool,
         offset: u64,
         output: &mut [u8],
@@ -474,7 +475,6 @@ impl FileState {
         let fixed = [
             MountView {
                 root: ext4::ROOT,
-                covered: ext4::ROOT,
                 kind: b"ext4",
                 source: ext4_source,
                 read_only: true,
@@ -483,7 +483,6 @@ impl FileState {
             },
             MountView {
                 root: procfs::ROOT,
-                covered: ext4::ROOT,
                 kind: b"proc",
                 source: b"proc",
                 read_only: true,
@@ -496,7 +495,6 @@ impl FileState {
         fat_source[8] += fat.partition_number;
         let vfat = (fat.covered != 0).then(|| MountView {
             root: fat::FIRST,
-            covered: fat.covered,
             kind: b"vfat",
             source: &fat_source,
             read_only: !fat.writable(),
@@ -505,7 +503,6 @@ impl FileState {
         });
         let tmpfs = self.tmpfs.iter().map(|mount| MountView {
             root: mount.root,
-            covered: mount.covered,
             kind: b"tmpfs",
             source: mount.source.as_deref().unwrap_or(b"none"),
             read_only: mount.read_only,
@@ -515,7 +512,6 @@ impl FileState {
         let overlay_summaries = self.overlay_mount_views();
         let overlays = overlay_summaries.iter().map(|mount| MountView {
             root: mount.root,
-            covered: mount.covered,
             kind: b"overlay",
             source: &mount.source,
             read_only: mount.read_only,
@@ -529,73 +525,101 @@ impl FileState {
         };
         let mut path = [0; MAX_PATH];
         for mount in fixed.into_iter().chain(vfat).chain(tmpfs).chain(overlays) {
-            if out.len == out.output.len() {
-                break;
-            }
-            let (start, visible) =
-                self.directory_path_from(fs, mount.root, root, &mut path, false)?;
-            if !visible {
-                continue;
-            }
-            let path = &path[start..MAX_PATH - 1];
-            let access = if mount.read_only { b"ro" } else { b"rw" };
-            if mountinfo {
-                let id = self.mount_id(mount.root);
-                let parent = self.mount_id(mount.covered);
-                let minor = self.stat_device(mount.root);
-                write!(out, "{id} {parent} 0:{minor} / ").unwrap();
-                append_escaped(&mut out, path);
-                out.append(b" ");
-                out.append(access);
-                if self.nosymfollow(self.mount_id(mount.root)) {
-                    out.append(b",nosymfollow");
+            let fixed_id = match mount.root {
+                ext4::ROOT => Some(1),
+                procfs::ROOT => Some(2),
+                _ => None,
+            };
+            let views = fixed_id.map(|id| (id, 1, mount.root)).into_iter().chain(
+                self.instances
+                    .iter()
+                    .filter(|m| m.fs_root == mount.root)
+                    .map(|m| (m.id, m.covered.mount, m.root)),
+            );
+            for (id, parent, inode) in views {
+                if out.len == out.output.len() {
+                    return Ok(out.len);
                 }
-                out.append(b" - ");
-                out.append(mount.kind);
-                out.append(b" ");
-                append_escaped(&mut out, mount.source);
-                out.append(b" ");
-                out.append(access);
-                if let Some(tmpfs) = mount.tmpfs {
-                    if let Some(size_kib) = tmpfs.size_kib {
-                        write!(out, ",size={size_kib}k").unwrap();
+                let at = super::PathRef { inode, mount: id };
+                let (start, visible) = self.directory_path_from(fs, at, root, &mut path, false)?;
+                if !visible {
+                    continue;
+                }
+                let path = &path[start..MAX_PATH - 1];
+                let access = if mount.read_only { b"ro" } else { b"rw" };
+                if mountinfo {
+                    let minor = self.stat_device(inode);
+                    write!(out, "{id} {parent} 0:{minor} ").unwrap();
+                    let primary = self.mount_id(mount.root);
+                    let mut source_path = [0; MAX_PATH];
+                    let (start, _) = self.directory_path_from(
+                        fs,
+                        super::PathRef {
+                            inode,
+                            mount: primary,
+                        },
+                        super::PathRef {
+                            inode: mount.root,
+                            mount: primary,
+                        },
+                        &mut source_path,
+                        false,
+                    )?;
+                    append_escaped(&mut out, &source_path[start..MAX_PATH - 1]);
+                    out.append(b" ");
+                    append_escaped(&mut out, path);
+                    out.append(b" ");
+                    out.append(access);
+                    if self.nosymfollow(id) {
+                        out.append(b",nosymfollow");
                     }
-                    write!(
-                        out,
-                        ",mode={:o},uid={},gid={}",
-                        tmpfs.mode, tmpfs.uid, tmpfs.gid
-                    )
-                    .unwrap();
+                    out.append(b" - ");
+                    out.append(mount.kind);
+                    out.append(b" ");
+                    append_escaped(&mut out, mount.source);
+                    out.append(b" ");
+                    out.append(access);
+                    if let Some(tmpfs) = mount.tmpfs {
+                        if let Some(size_kib) = tmpfs.size_kib {
+                            write!(out, ",size={size_kib}k").unwrap();
+                        }
+                        write!(
+                            out,
+                            ",mode={:o},uid={},gid={}",
+                            tmpfs.mode, tmpfs.uid, tmpfs.gid
+                        )
+                        .unwrap();
+                    }
+                    if let Some(ovl) = mount.overlay {
+                        out.append(b",lowerdir=");
+                        append_escaped(&mut out, &ovl.lower_opt);
+                        out.append(b",upperdir=");
+                        append_escaped(&mut out, &ovl.upper_opt);
+                        out.append(b",workdir=");
+                        append_escaped(&mut out, &ovl.work_opt);
+                    }
+                    out.append(b"\n");
+                } else {
+                    append_escaped(&mut out, mount.source);
+                    out.append(b" ");
+                    append_escaped(&mut out, path);
+                    out.append(b" ");
+                    out.append(mount.kind);
+                    out.append(b" ");
+                    out.append(access);
+                    if self.nosymfollow(id) {
+                        out.append(b",nosymfollow");
+                    }
+                    if let Some(ovl) = mount.overlay {
+                        out.append(b",lowerdir=");
+                        append_escaped(&mut out, &ovl.lower_opt);
+                        out.append(b",upperdir=");
+                        append_escaped(&mut out, &ovl.upper_opt);
+                        out.append(b",workdir=");
+                        append_escaped(&mut out, &ovl.work_opt);
+                    }
+                    out.append(b" 0 0\n");
                 }
-                if let Some(ovl) = mount.overlay {
-                    out.append(b",lowerdir=");
-                    append_escaped(&mut out, &ovl.lower_opt);
-                    out.append(b",upperdir=");
-                    append_escaped(&mut out, &ovl.upper_opt);
-                    out.append(b",workdir=");
-                    append_escaped(&mut out, &ovl.work_opt);
-                }
-                out.append(b"\n");
-            } else {
-                append_escaped(&mut out, mount.source);
-                out.append(b" ");
-                append_escaped(&mut out, path);
-                out.append(b" ");
-                out.append(mount.kind);
-                out.append(b" ");
-                out.append(access);
-                if self.nosymfollow(self.mount_id(mount.root)) {
-                    out.append(b",nosymfollow");
-                }
-                if let Some(ovl) = mount.overlay {
-                    out.append(b",lowerdir=");
-                    append_escaped(&mut out, &ovl.lower_opt);
-                    out.append(b",upperdir=");
-                    append_escaped(&mut out, &ovl.upper_opt);
-                    out.append(b",workdir=");
-                    append_escaped(&mut out, &ovl.work_opt);
-                }
-                out.append(b" 0 0\n");
             }
         }
         Ok(out.len)

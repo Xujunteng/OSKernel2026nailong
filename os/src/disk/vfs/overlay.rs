@@ -1935,13 +1935,6 @@ impl FileState {
         self.overlay.borrow().mount_by_root(inode).is_some()
     }
 
-    pub(super) fn overlay_covered(&self, root: u32) -> Option<u32> {
-        self.overlay
-            .borrow()
-            .mount_by_root(root)
-            .map(|mount| mount.covered)
-    }
-
     pub(super) fn overlay_filesystem_id(&self, inode: u32) -> u32 {
         self.overlay
             .borrow()
@@ -1966,7 +1959,6 @@ impl FileState {
             .iter()
             .map(|mount| OverlayMountSummary {
                 root: mount.root,
-                covered: mount.covered,
                 read_only: mount.read_only,
                 source: mount.source.clone(),
                 lower_opt: mount.lower_opt.clone(),
@@ -1979,7 +1971,6 @@ impl FileState {
 
 pub(super) struct OverlayMountSummary {
     pub(super) root: u32,
-    pub(super) covered: u32,
     pub(super) read_only: bool,
     pub(super) source: Vec<u8>,
     pub(super) lower_opt: Vec<u8>,
