@@ -20,7 +20,9 @@ enum Source {
 
 pub(crate) struct MappingSource {
     ram: &'static RamStorage,
+    // VM cache keys and page ownership use the backing inode.
     inode: u32,
+    logical: u32,
     pub(super) name: OpenName,
     identity: FileIdentity,
     source: Source,
@@ -30,7 +32,7 @@ pub(crate) struct MappingSource {
 
 impl MappingSource {
     pub(crate) fn inode(&self) -> u32 {
-        self.inode
+        self.logical
     }
 
     pub(crate) fn identity(&self) -> FileIdentity {
@@ -59,6 +61,9 @@ impl MappingSource {
             &mut [u8; BLOCK],
         ) -> core::result::Result<(), ext4::Error>,
     ) -> Result<()> {
+        if !offset.is_multiple_of(BLOCK) {
+            return Err(super::EINVAL);
+        }
         let size = self.size();
         if offset as u64 >= size {
             return Err(-6); // ENXIO: beyond EOF
@@ -89,6 +94,9 @@ impl MappingSource {
             &mut [u8; BLOCK],
         ) -> core::result::Result<(), ext4::Error>,
     ) -> Result<FilePage> {
+        if !offset.is_multiple_of(BLOCK) {
+            return Err(super::EINVAL);
+        }
         if offset as u64 >= self.size() {
             return Err(-6);
         }
@@ -125,7 +133,9 @@ impl FileState {
     ) -> Result<MappingSource> {
         let (meta, may_write) = self.mapping_metadata(fs, fd, shared && writable)?;
         let inode = meta.inode;
-        let name = self.open_names[self.open_file(fd)?.0];
+        let (slot, open) = self.open_file(fd)?;
+        let logical = open.object.inode().ok_or(super::ENODEV)?;
+        let name = self.open_names[slot];
         let (source, identity) = if inode >= FIRST_INODE {
             let id = self
                 .ram
@@ -153,6 +163,7 @@ impl FileState {
         };
         Ok(MappingSource {
             inode,
+            logical,
             name,
             ram: self.ram,
             identity,

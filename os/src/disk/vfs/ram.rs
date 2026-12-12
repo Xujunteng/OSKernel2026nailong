@@ -1911,12 +1911,12 @@ impl Ram {
         }
     }
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(super) fn file_size(&self, inode: u32) -> u64 {
         self.get(inode).expect("live mapped inode").size as u64
     }
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(super) fn retain_mapping(&mut self, inode: u32, may_write: bool) -> Result<u64> {
         let node = &mut self.nodes[Self::index(inode)?];
         if node.mapping_id == 0 {
@@ -1928,7 +1928,7 @@ impl Ram {
         Ok(node.mapping_id)
     }
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(super) fn release_mapping(&mut self, inode: u32, identity: u64, may_write: bool) -> bool {
         let node = &mut self.nodes[Self::index(inode).expect("mapped inode")];
         if node.mapping_id != identity {

@@ -63,3 +63,9 @@ fd、cwd、root、可执行文件、等待中的 FIFO、子挂载与 OverlayFS �
 普通文件和管道传输共用真实后备写入、队列和阻塞重试路径，保留容量与唤醒机制。宿主 stage43_stream 验证两向传输、sendfile 到管道、显式偏移、短传输、非阻塞 EAGAIN 和 EOF。下一步接入文件映射。
 
 修改 `os/src/disk/vfs.rs os/src/disk/vfs/file_copy.rs tests/ext4_host.rs`。
+
+## 44A 实现 OverlayFS 文件映射
+
+映射源区分逻辑 inode 与 RAM、EXT4 实体，按打开模式、挂载和封条校验共享写，按真实实体固定页和偏移。宿主 stage44_backing 通过，验证合成 EXT4 下层末页补零、EOF、MAP_PRIVATE、只读共享、copy-up 后共享写可见和旧映射仍读下层。下一步跟踪映射引用和 maps。
+
+修改 `os/src/disk/vfs.rs os/src/disk/vfs/mapping.rs os/src/disk/vfs/ram.rs tests/ext4_host.rs`。

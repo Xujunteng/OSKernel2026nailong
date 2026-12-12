@@ -7446,3 +7446,87 @@ fn stage43_stream() {
         assert_eq!(stage4_text(call, b"/tmp/l/f\0"), "abefef");
     });
 }
+
+#[test]
+fn stage44_backing() {
+    use vfs::User;
+    let mut image = sample();
+    let dir = 8192 + 3 * 256;
+    image.0.copy_within(8192 + 256..8192 + 512, dir);
+    put32(&mut image.0, dir + 0x3c, 6);
+    directory(&mut image.0, 3, &[(4, 2, b"lower")]);
+    directory(
+        &mut image.0,
+        6,
+        &[(4, 2, b"."), (2, 2, b".."), (3, 1, b"file")],
+    );
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.start_case(&mut fs, ext4::ROOT, Some("vm")).unwrap();
+    files.select_process(2).unwrap();
+    let cwd = (-100isize) as usize;
+    for (addr, text) in [
+        (32, "/tmp/u"),
+        (64, "/tmp/w"),
+        (96, "/tmp/o"),
+        (128, "overlay"),
+        (160, "lowerdir=/lower,upperdir=/tmp/u,workdir=/tmp/w"),
+        (256, "/tmp/o/file"),
+    ] {
+        HostUser::store(addr, format!("{text}\0").as_bytes()).unwrap();
+    }
+    for addr in [32, 64, 96] {
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 34, [cwd, addr, 0o777, 0, 0, 0]),
+            0
+        );
+    }
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 40, [0, 96, 128, 0, 160, 0]),
+        0
+    );
+    let fd = files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 256, 0, 0, 0, 0]) as usize;
+    assert!(matches!(
+        files.map_source(&mut fs, fd, true, true),
+        Err(-13)
+    ));
+    let private = files.map_source(&mut fs, fd, false, true).unwrap();
+    let ro = files.map_source(&mut fs, fd, true, false).unwrap();
+    assert!(private.may_write && !ro.may_write);
+    assert_eq!(private.identity(), vfs::FileIdentity::Disk(3));
+    let mut page = [255; 4096];
+    private
+        .read_page(4096, &mut page, |file, pos, out| {
+            file.read_page(fs.storage(), pos, out)
+        })
+        .unwrap();
+    assert_eq!(page[903], (4999 % 251) as u8);
+    assert!(page[904..].iter().all(|b| *b == 0));
+    assert_eq!(
+        ro.read_page(8192, &mut page, |_, _, _| unreachable!()),
+        Err(-6)
+    );
+    let wr = files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 256, 2, 0, 0, 0]) as usize;
+    let shared = files.map_source(&mut fs, wr, true, true).unwrap();
+    assert!(shared.is_ram() && shared.may_write);
+    assert_eq!(shared.inode(), private.inode());
+    let pin = shared.pin_page(0, |_, _, _| unreachable!()).unwrap();
+    // SAFETY: FILES owns the page and the pin lasts through the direct store.
+    unsafe {
+        (pin.address() as *mut u8).write(77);
+    }
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 67, [wr, 512, 1, 0, 0, 0]),
+        1
+    );
+    USER.with_borrow(|buf| assert_eq!(buf[512], 77));
+    ro.read_page(0, &mut page, |file, pos, out| {
+        file.read_page(fs.storage(), pos, out)
+    })
+    .unwrap();
+    assert_eq!(page[0], 0);
+    shared.release_page(pin);
+    for source in [private, ro, shared] {
+        files.release_mapping(&source);
+    }
+}

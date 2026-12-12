@@ -31,10 +31,10 @@ mod fat;
 mod fifo;
 #[path = "vfs/file_copy.rs"]
 mod file_copy;
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
 #[path = "vfs/mapping.rs"]
 mod mapping;
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
 pub(crate) use mapping::{FileIdentity, MappingSource};
 #[path = "vfs/maps.rs"]
 mod maps;
@@ -1424,26 +1424,53 @@ impl FileState {
         let Object::Node(inode) = file.object else {
             return Err(ENODEV);
         };
-        let access = file.flags & 3;
-        if access == 1 || (shared_write && access != 2) {
-            return Err(-13); // EACCES
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF);
         }
-        let meta = self.metadata(fs, inode)?;
-        if !meta.is_file() || procfs::is_proc(inode) || fat::contains(inode) {
+        let access = file.flags & 3;
+        if access == 1 || shared_write && access != 2 {
+            return Err(-13);
+        }
+        let logical = self.metadata(fs, inode)?;
+        if !logical.is_file() || procfs::is_proc(inode) {
+            return Err(ENODEV);
+        }
+        let mut writable = access == 2 && self.check_mount_write(file.mount).is_ok();
+        if shared_write {
+            self.check_mount_write(file.mount)?;
+        }
+        // A mapping pins one backing object. Later copy-up cannot retarget
+        // faults in a read-only or private mapping of the lower file.
+        let real = if overlay::contains(inode) {
+            writable &= self.overlay_check_writable(inode).is_ok();
+            if shared_write {
+                self.overlay_copy_up_file(fs, inode, false, None)?
+            } else {
+                self.overlay_real_inode(inode)?
+            }
+        } else {
+            inode
+        };
+        if fat::contains(real) || procfs::is_proc(real) || overlay::contains(real) {
+            return Err(ENODEV);
+        }
+        let meta = self.metadata(fs, real)?;
+        if !meta.is_file() {
             return Err(ENODEV);
         }
         if shared_write {
-            self.check_tmpfs_writable(inode)?;
+            self.check_tmpfs_writable(real)?;
+            if real < FIRST_INODE {
+                return Err(EROFS);
+            }
         }
-        let write_sealed = inode >= FIRST_INODE && self.ram.borrow().has_write_seal(inode);
-        if shared_write && write_sealed {
-            return Err(-1); // EPERM
+        let sealed = real >= FIRST_INODE && self.ram.borrow().has_write_seal(real);
+        if shared_write && sealed {
+            return Err(-1);
         }
         Ok((
             meta,
-            access == 2
-                && !write_sealed
-                && !self.tmpfs_for(inode).is_some_and(|mount| mount.read_only),
+            writable && real >= FIRST_INODE && !sealed && self.check_tmpfs_writable(real).is_ok(),
         ))
     }
 
