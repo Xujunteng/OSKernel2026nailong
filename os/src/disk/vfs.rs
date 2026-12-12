@@ -718,6 +718,7 @@ impl FileState {
         wait
     }
 
+    #[cfg(any(test, target_arch = "riscv64"))]
     pub(crate) fn local_io_wait(&self, syscall: usize, fd: usize) -> Option<LocalFdWait> {
         if !matches!(syscall, 63..=66 | 206 | 207) {
             return None;
