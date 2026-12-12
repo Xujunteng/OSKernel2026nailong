@@ -5,11 +5,11 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 
 /// FIFO queue of task contexts awaiting a kernel event on one hart.
-pub struct WaitQueue {
-    blocked: UPSafeCell<VecDeque<Arc<TaskControlBlock>>>,
+pub struct WaitQueue<W = ()> {
+    blocked: UPSafeCell<VecDeque<(Arc<TaskControlBlock>, W)>>,
 }
 
-impl WaitQueue {
+impl<W> WaitQueue<W> {
     /// Create an empty wait queue after the kernel allocator is available.
     pub fn new() -> Self {
         // SAFETY: the ch5 scheduler and its task state are single-hart.
@@ -17,13 +17,15 @@ impl WaitQueue {
             blocked: unsafe { UPSafeCell::new(VecDeque::new()) },
         }
     }
+}
 
+impl WaitQueue {
     /// Check the event and block the current task if it still needs to wait.
     /// Call in task context with kernel interrupts masked and no borrowed
     /// state across the context switch. Recheck the condition after waking.
     /// Keep the queue live until its waiters have completed.
     pub fn park_if(&self, should_wait: impl FnOnce() -> bool) {
-        self.park_inner(None, should_wait);
+        self.park_with_interest((), None, should_wait);
     }
 
     /// Like park_if, with an optional absolute hardware-clock deadline.
@@ -33,10 +35,17 @@ impl WaitQueue {
         deadline: Option<usize>,
         should_wait: impl FnOnce() -> bool,
     ) {
-        self.park_inner(deadline, should_wait);
+        self.park_with_interest((), deadline, should_wait);
     }
+}
 
-    fn park_inner(&self, deadline: Option<usize>, should_wait: impl FnOnce() -> bool) {
+impl<W> WaitQueue<W> {
+    pub(crate) fn park_with_interest(
+        &self,
+        interest: W,
+        deadline: Option<usize>,
+        should_wait: impl FnOnce() -> bool,
+    ) {
         if deadline.is_some_and(|end| crate::timer::get_time() >= end) || !should_wait() {
             return;
         }
@@ -53,34 +62,54 @@ impl WaitQueue {
         if let Some(end) = deadline {
             manager::sleep_task(end, Arc::clone(&task));
         }
-        self.blocked.exclusive_access().push_back(task);
+        self.blocked.exclusive_access().push_back((task, interest));
         // SAFETY: the event queue or scheduler retains the task across the switch.
         unsafe { schedule(context) };
         // A signal or timeout can wake us without consuming the event.
         self.blocked
             .exclusive_access()
-            .retain(|task| Arc::as_ptr(task) != identity);
+            .retain(|(task, _)| Arc::as_ptr(task) != identity);
     }
 
     /// Move the oldest waiter to the ready queue. Return whether one existed.
     /// Call on the same hart after publishing the event's state.
     pub fn wake_one(&self) -> bool {
         loop {
-            let Some(task) = self.blocked.exclusive_access().pop_front() else {
+            let Some((task, _)) = self.blocked.exclusive_access().pop_front() else {
                 return false;
             };
-            let mut inner = task.inner_exclusive_access();
-            match inner.task_status {
-                TaskStatus::Sleeping => manager::cancel_sleep(&task),
-                TaskStatus::Blocked => {}
-                // The timer already added this waiter to the ready queue.
-                _ => continue,
+            if Self::resume(task) {
+                return true;
             }
-            inner.task_status = TaskStatus::Ready;
-            drop(inner);
-            add_task(task);
-            return true;
         }
+    }
+
+    fn resume(task: Arc<TaskControlBlock>) -> bool {
+        let mut inner = task.inner_exclusive_access();
+        match inner.task_status {
+            TaskStatus::Sleeping => manager::cancel_sleep(&task),
+            TaskStatus::Blocked => {}
+            // A timeout or a signal has already made this task runnable.
+            _ => return false,
+        }
+        inner.task_status = TaskStatus::Ready;
+        drop(inner);
+        add_task(task);
+        true
+    }
+
+    /// Keep the FIFO order and deadlines of waiters whose event has not occurred.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn wake_matching(&self, mut ready: impl FnMut(&mut W) -> bool) {
+        self.blocked
+            .exclusive_access()
+            .retain_mut(|(task, interest)| {
+                if !ready(interest) {
+                    return true;
+                }
+                Self::resume(Arc::clone(task));
+                false
+            });
     }
 
     /// Release event references before the suite discards a process family.

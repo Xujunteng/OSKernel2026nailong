@@ -249,7 +249,6 @@ impl ProcessFiles {
 
 /// A local wait observes changes to pipe endpoints and to the calling
 /// process's descriptor numbers (including replacement via dup3).
-#[cfg(any(test, target_arch = "loongarch64"))]
 #[derive(Clone, Copy)]
 pub(crate) struct LocalFdWait {
     table: usize,
@@ -258,7 +257,6 @@ pub(crate) struct LocalFdWait {
     poll: Option<(i32, u16)>,
 }
 
-#[cfg(any(test, target_arch = "loongarch64"))]
 impl LocalFdWait {
     pub(crate) fn changed(&mut self, files: &FileState) -> bool {
         if self.closed != files.processes[self.table].close_generation {
@@ -698,7 +696,6 @@ impl FileState {
         }
     }
 
-    #[cfg(any(test, target_arch = "loongarch64"))]
     pub(crate) fn local_fd_wait(&self) -> LocalFdWait {
         LocalFdWait {
             table: self.active,
@@ -708,7 +705,6 @@ impl FileState {
         }
     }
 
-    #[cfg(any(test, target_arch = "loongarch64"))]
     pub(crate) fn local_poll_wait<U: User>(&self, ptr: usize) -> LocalFdWait {
         let mut wait = self.local_fd_wait();
         let mut pollfd = [0; 8];
@@ -720,6 +716,24 @@ impl FileState {
             wait.pipes = self.pipes.poll_generation;
         }
         wait
+    }
+
+    pub(crate) fn local_io_wait(&self, syscall: usize, fd: usize) -> Option<LocalFdWait> {
+        if !matches!(syscall, 63..=66 | 206 | 207) {
+            return None;
+        }
+        let (_, file) = self.open_file(fd).ok()?;
+        let interest = match (syscall, file.object) {
+            (63 | 65, Object::PipeRead(_)) | (63 | 65 | 207, Object::UnixStream(_)) => POLLIN,
+            // Streams can send a prefix. Atomic pipe writes need a specific
+            // byte count and must continue to observe every drain instead.
+            (64 | 66 | 206, Object::UnixStream(_)) => POLLOUT,
+            _ => return None,
+        };
+        let mut wait = self.local_fd_wait();
+        wait.poll = Some((fd as i32, interest));
+        wait.pipes = self.pipes.poll_generation;
+        Some(wait)
     }
 
     pub(crate) fn pipe_generation(&self) -> u64 {

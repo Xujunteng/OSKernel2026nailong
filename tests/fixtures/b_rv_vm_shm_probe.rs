@@ -103,6 +103,49 @@ fn copyout_rlimit(address: usize) {
     );
 }
 
+// A full page so changing its protection never affects unrelated statics.
+#[cfg(target_arch = "riscv64")]
+fn image_fork() {
+    #[repr(C, align(4096))]
+    struct Data([usize; PAGE / 8]);
+    static mut DATA: Data = Data([123; PAGE / 8]);
+    let image = (&raw mut DATA) as usize;
+    let fd = sys(
+        56,
+        [(-100isize) as usize, PATH.as_ptr() as usize, 0, 0, 0, 0],
+    );
+    check(fd >= 0, 81);
+    let file = sys(222, [0, PAGE, 1, 2, fd as usize, 0]);
+    check(file > 0, 82);
+    check(sys(57, [fd as usize, 0, 0, 0, 0, 0]) == 0, 83);
+    let file = file as usize;
+    let header = read_word(file);
+    check(header as u32 == 0x464c457f, 84);
+    for prot in [3, 0] {
+        protect(image, prot);
+        let child = sys(220, [SIGCHLD, 0, 0, 0, 0, 0]);
+        if child == 0 {
+            if prot == 0 {
+                protect(image, 3);
+            }
+            check(read_word(image) == 123, 85);
+            write_word(image, 456);
+            check(read_word(image) == 456, 86);
+            protect(file, 3);
+            check(read_word(file) == header, 87);
+            // A kernel copyout must split the resident read-only snapshot too.
+            copyout_rlimit(file);
+            finish(0);
+        }
+        wait_child(child);
+        protect(image, 3);
+        check(read_word(image) == 123 && read_word(file) == header, 88);
+    }
+    write_word(image, 789);
+    check(read_word(image) == 789, 89);
+    check(sys(215, [file, PAGE, 0, 0, 0, 0]) == 0, 90);
+}
+
 fn private_mapping() {
     let bytes = 40 << 20;
     let base = sys(222, [0, bytes, 3, PRIVATE_ANON, usize::MAX, 0]);
@@ -410,6 +453,8 @@ extern "C" fn run(stack: *const usize) -> ! {
             finish(0);
         }
     }
+    #[cfg(target_arch = "riscv64")]
+    image_fork();
     private_mapping();
     shared_mapping();
     keyed_permissions();

@@ -431,11 +431,25 @@ pub(crate) fn kill(pid: usize, signo: usize) -> isize {
     let sender = caller.tgid();
     let group = caller.membership.pgid();
     let run = RUN.exclusive_access();
+    // A positive PID names one group. Check visibility only for the candidate.
+    if pid > 0 {
+        let Some(leader) = run
+            .tasks()
+            .find(|t| t.getpid() == pid as usize && t.tgid() == pid as usize)
+        else {
+            return -3;
+        };
+        let inner = leader.inner_exclusive_access();
+        if inner.is_zombie() && inner.parent.is_none() {
+            return -3;
+        }
+        drop(inner);
+        return send_group(&run, pid as usize, Event::new(signo, 0, sender));
+    }
     let mut found = false;
     for leader in run.visible_tasks().filter(|t| t.getpid() == t.tgid()) {
         let tgid = leader.tgid();
         if !(match pid {
-            1.. => tgid == pid as usize,
             -1 => tgid != sender,
             0 => leader.membership.pgid() == group,
             _ => pid.unsigned_abs() as usize == leader.membership.pgid(),

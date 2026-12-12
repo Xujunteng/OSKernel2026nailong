@@ -111,7 +111,11 @@ fn arm_dispatch_timer(slice_armed: bool, priority: i32) {
         deadline = deadline.min(wake);
     }
     if slice_armed {
-        deadline = deadline.min(crate::timer::slice_deadline());
+        deadline = deadline.min(if priority == 0 {
+            super::manager::ordinary_slice_end()
+        } else {
+            crate::timer::slice_deadline()
+        });
     }
     if priority != 0 || super::manager::has_higher_priority_ready(0) {
         deadline = deadline.min(super::manager::rt_phase(crate::timer::get_time()).1);

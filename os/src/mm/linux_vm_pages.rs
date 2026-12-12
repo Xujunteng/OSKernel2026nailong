@@ -41,7 +41,7 @@ enum Backing {
 
 enum FileResidence {
     Shared(FilePage),
-    Private(FrameTracker),
+    Private(Arc<FrameTracker>),
 }
 
 impl FileResidence {
@@ -76,7 +76,7 @@ impl MappedPage {
             .unwrap_or_else(|_| unreachable!()))
     }
 
-    fn fork(&self) -> Result<Box<[Self; 1]>, isize> {
+    fn fork(&self, writable: bool) -> Result<Box<[Self; 1]>, isize> {
         let copy = Self::reserve(Arc::clone(&self.file), self.offset)?;
         let current = self.resident.exclusive_access();
         let backing = match current.as_ref() {
@@ -84,13 +84,18 @@ impl MappedPage {
                 self.file.0.retain_page(*page);
                 Some(FileResidence::Shared(*page))
             }
+            // Read-only file leaves can retain the exact resident snapshot.
+            // mprotect reinstalls deferred PTEs on both sides before a write.
+            Some(FileResidence::Private(parent)) if !writable => {
+                Some(FileResidence::Private(Arc::clone(parent)))
+            }
             Some(FileResidence::Private(parent)) => {
                 let frame = frame_alloc().ok_or(ENOMEM)?;
                 frame
                     .ppn
                     .get_bytes_array()
                     .copy_from_slice(parent.ppn.get_bytes_array());
-                Some(FileResidence::Private(frame))
+                Some(FileResidence::Private(Arc::new(frame)))
             }
             None => None,
         };
@@ -115,6 +120,18 @@ impl MappedPage {
         let mut slot = self.resident.exclusive_access();
         let file = &self.file.0;
         let private_ram = file.is_ram() && !file.shared;
+        if let Some(FileResidence::Private(frame)) = slot.as_mut()
+            && Arc::strong_count(frame) > 1
+        {
+            if !write {
+                return Some((frame.ppn, true));
+            }
+            let new = frame_alloc()?;
+            new.ppn
+                .get_bytes_array()
+                .copy_from_slice(frame.ppn.get_bytes_array());
+            *frame = Arc::new(new);
+        }
         let copy = write && private_ram && matches!(slot.as_ref(), Some(FileResidence::Shared(_)));
         if !copy && let Some(resident) = slot.as_ref() {
             let clean = private_ram && matches!(resident, FileResidence::Shared(_));
@@ -132,7 +149,7 @@ impl MappedPage {
                 file.read_page(self.offset, bytes.try_into().ok()?, read_mapped_ext4)
                     .ok()?;
             }
-            FileResidence::Private(frame)
+            FileResidence::Private(Arc::new(frame))
         };
         let clean = private_ram && !write;
         let ppn = resident.ppn();
@@ -477,7 +494,7 @@ impl GuestVm {
 
     pub(super) fn private_pages(&self) -> usize {
         self.pages.entries.iter().filter(|entry| {
-            matches!(&entry.backing, Backing::File(page)
+            entry.prot & 2 != 0 && matches!(&entry.backing, Backing::File(page)
                 if matches!(page[0].resident.exclusive_access().as_ref(), Some(FileResidence::Private(_))))
         }).count()
     }
@@ -511,7 +528,7 @@ impl GuestVm {
         }
         for parent in &self.pages.entries {
             let backing = match &parent.backing {
-                Backing::File(page) => Backing::File(page[0].fork()?),
+                Backing::File(page) => Backing::File(page[0].fork(parent.prot & 2 != 0)?),
                 backing => backing.retain_shared(),
             };
             let prot = self
