@@ -229,14 +229,14 @@ pub(super) fn exec(
     path: &str,
     argv: &[&[u8]],
     envp: &[&[u8]],
-    stack_limit: usize,
+    stack_input: (usize, [usize; 4]),
     program: super::la_user_elf::Program<'_>,
 ) -> Result<super::la_user_elf::UserStart, isize> {
     // SAFETY: this synchronous exec exclusively owns the scratch buffers.
     unsafe {
         let image = &mut *addr_of_mut!(EXEC_IMAGE);
         let stack = &mut *addr_of_mut!(EXEC_STACK);
-        let start = program.exec(path, argv, envp, stack_limit, image, stack)?;
+        let start = program.exec(path, argv, envp, stack_input, image, stack)?;
         let dst = ensure_image(group, &start.mapping)?;
         image
             .as_ptr()

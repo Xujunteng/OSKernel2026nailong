@@ -114,6 +114,7 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         let leader = RUN.exclusive_access().leader(parent.tgid());
         undo_fork();
         child.inner_exclusive_access().parent = Some(Arc::downgrade(&leader));
+        child.inner_exclusive_access().dumpable = leader.inner_exclusive_access().dumpable;
         leader
             .inner_exclusive_access()
             .children

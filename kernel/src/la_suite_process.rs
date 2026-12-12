@@ -114,6 +114,8 @@ struct Task {
     robust: usize,
     context: Context,
     mapping: ImageMapping,
+    credentials: crate::linux_credentials::Credentials,
+    dumpable: bool, // Shared image, authoritative on the leader.
     limits: crate::linux_rlimit::Limits,
     state: State,
     signals: Signals,
@@ -148,6 +150,8 @@ impl Task {
         },
         context: Context::new(0, 0),
         mapping: ImageMapping::EMPTY,
+        credentials: crate::linux_credentials::Credentials::ROOT,
+        dumpable: true,
         limits: crate::linux_rlimit::Limits::new(STACK_BYTES, crate::vfs::MAX_FDS, TASKS / 2),
         state: State::Free,
         signals: Signals::EMPTY,
@@ -169,7 +173,7 @@ impl Task {
     fn exec(
         &mut self,
         slot: usize,
-        stack_limit: usize,
+        stack_limit: (usize, [usize; 4]),
         args: [usize; 6],
         space: &mut AddressSpace<'_>,
         fs: &mut SuiteFiles<'_, '_>,
@@ -199,6 +203,9 @@ impl Task {
                 fs.descriptors.close_on_exec();
                 fs.descriptors.proc_exec(slot, path, argv.iter().copied());
                 self.context = Context::new(user.entry, user.sp);
+                self.credentials.after_exec();
+                self.dumpable = self.credentials.normal_dumpability();
+                fs.descriptors.credentials = self.credentials;
                 self.execed = true;
                 trace_process(format_args!(
                     "exec pid={} parent={} path={:?}",
@@ -361,6 +368,7 @@ impl<'a> Tasks<'a> {
                 State::Exited(_) => b'Z',
                 State::Zombie(_) => b'Z',
             };
+            files.proc_credentials(slot, task.credentials, task.dumpable);
             files.proc_task(
                 slot,
                 (task.id.pid, task.id.parent_pid),
@@ -394,6 +402,7 @@ impl<'a> Tasks<'a> {
             suite_vm::select(owner, space);
         }
         self.active = slot;
+        fs.credentials = self.slots[slot].credentials;
         self.record_dispatch(queue);
         let child_tid = core::mem::take(&mut self.slots[slot].child_set_tid);
         if child_tid != 0 {
@@ -658,6 +667,7 @@ impl<'a> Tasks<'a> {
             task.altstack = AltStack::DISABLED;
         }
         task.limits = self.slots[group].limits;
+        task.dumpable = self.slots[group].dumpable;
         task.sid = self.slots[group].sid;
         task.pgid = self.slots[group].pgid;
         task.execed = false;
@@ -1192,6 +1202,46 @@ pub(super) fn run(
                     tasks.slots[active].complete_syscall(value);
                     continue;
                 }
+                167 if matches!(args[0] as i32, 3 | 4) => {
+                    let owner = task.group;
+                    let value = crate::linux_credentials::dumpability(
+                        &mut tasks.slots[owner].dumpable,
+                        args,
+                    );
+                    tasks.slots[active].complete_syscall(value);
+                    continue;
+                }
+                90 | 91 | 143..=152 | 158 | 159 | 174..=177 => {
+                    let mut cred = task.credentials;
+                    let tid = task.id.pid;
+                    let result = cred.syscall(
+                        id,
+                        args,
+                        tid,
+                        UserMemory::load,
+                        UserMemory::store,
+                        |other| {
+                            if other == 1 {
+                                return Some(crate::linux_credentials::Credentials::ROOT);
+                            }
+                            tasks
+                                .slots
+                                .iter()
+                                .find(|t| t.state != State::Free && t.id.pid == other)
+                                .map(|t| t.credentials)
+                        },
+                    );
+                    if result.is_ok() {
+                        if cred.invalidates_dumpability(&tasks.slots[active].credentials) {
+                            let owner = tasks.slots[active].group;
+                            tasks.slots[owner].dumpable = false;
+                        }
+                        tasks.slots[active].credentials = cred;
+                        fs.descriptors.credentials = cred;
+                    }
+                    tasks.slots[active].complete_syscall(result.unwrap_or_else(|e| e));
+                    continue;
+                }
                 163 | 164 | 261 => {
                     let result = crate::linux_rlimit::syscall(
                         id,
@@ -1267,6 +1317,7 @@ pub(super) fn run(
                         task.complete_syscall(-95); // de-threading a nonleader is not yet supported
                         continue;
                     }
+                    let stack_limit = (stack_limit, task.credentials.auxv());
                     match task.exec(active, stack_limit, args, space, fs) {
                         Ok(()) => {
                             tasks.actions[active].reset_caught();

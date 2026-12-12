@@ -140,6 +140,7 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
     // Once scheduled, threads share their leader's descriptors and cwd.
     if let Some(task) = crate::task::current_task() {
         files.select_process(task.tgid())?;
+        files.credentials = *task.credentials.exclusive_access();
     }
     op(&mut files)
 }

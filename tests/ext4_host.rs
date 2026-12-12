@@ -252,6 +252,8 @@ fn directory_cursor_and_fast_symlink() {
     );
 }
 
+#[path = "../common/linux_credentials.rs"]
+mod linux_credentials;
 #[path = "../os/src/disk/vfs.rs"]
 mod vfs;
 
@@ -2363,6 +2365,27 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
     files.proc_task(0, (11, 1), (1, 1), (b'S', 1), 34, 9);
     files.proc_fork(0, 1);
     files.proc_task(1, (17, 11), (1, 1), (b'R', 3), 0, 53);
+    let mut target = linux_credentials::Credentials::ROOT;
+    target.uid = linux_credentials::Ids {
+        real: 1001,
+        effective: 1002,
+        saved: 1003,
+        fs: 1004,
+    };
+    target.gid = linux_credentials::Ids {
+        real: 101,
+        effective: 102,
+        saved: 103,
+        fs: 104,
+    };
+    target.effective = 0;
+    target.permitted = 0;
+    files.proc_credentials(1, target, false);
+    assert_eq!(files.can_read_maps(17), Ok(true)); // CAP_SYS_PTRACE
+    files.credentials = target;
+    assert_eq!(files.can_read_maps(17), Ok(false));
+    assert_eq!(files.can_read_maps(1234), Err(-2));
+    files.credentials = linux_credentials::Credentials::ROOT;
     HostUser::store(0, b"/proc/17/stat\0").unwrap();
     HostUser::store(40, b"/proc/17/cmdline\0").unwrap();
     HostUser::store(80, b"/proc/11/cmdline\0").unwrap();
@@ -2385,11 +2408,12 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
     );
     USER.with_borrow(|user| assert_eq!(&user[256..256 + inherited.len()], inherited));
 
-    let text =
-        b"Name:\tbusybox\nState:\tR (running)\nTgid:\t17\nPid:\t17\nPPid:\t11\nThreads:\t3\n";
+    let text = b"Name:\tbusybox\nState:\tR (running)\nTgid:\t17\nPid:\t17\nPPid:\t11\n\
+          Uid:\t1001\t1002\t1003\t1004\nGid:\t101\t102\t103\t104\nGroups:\t\nThreads:\t3\n\
+          CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n";
     assert_eq!(syscall(&mut files, 63, [status, 256, 7, 0, 0, 0]), 7);
     assert_eq!(
-        syscall(&mut files, 63, [status, 263, 128, 0, 0, 0]),
+        syscall(&mut files, 63, [status, 263, 240, 0, 0, 0]),
         (text.len() - 7) as isize
     );
     assert_eq!(syscall(&mut files, 63, [status, 256, 128, 0, 0, 0]), 0);

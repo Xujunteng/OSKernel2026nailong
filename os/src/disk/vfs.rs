@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Filesystem and Linux fd operations shared by the suite runners.
 use super::ext4::{self, Ext4, Metadata, ReadAt};
+use crate::linux_credentials::{Access, Credentials};
 use core::{cell::RefCell, num::NonZeroU16, time::Duration};
 #[path = "vfs/coredump.rs"]
 mod coredump;
@@ -283,6 +284,8 @@ impl LocalFdWait {
 }
 
 pub(crate) struct FileState {
+    // The caller, not the owner of a shared descriptor table.
+    pub(crate) credentials: Credentials,
     workspace: Option<&'static str>,
     processes: [ProcessFiles; MAX_FILE_TABLES],
     active: usize,
@@ -306,6 +309,7 @@ pub(crate) struct FileState {
 impl FileState {
     pub(crate) const fn new(ram: &'static RamStorage) -> Self {
         Self {
+            credentials: Credentials::ROOT,
             processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
             active: 0,
             workspace: None,
@@ -425,6 +429,7 @@ impl FileState {
         cwd: u32,
         workspace: Option<&'static str>,
     ) -> core::result::Result<(), ext4::Error> {
+        self.credentials = Credentials::ROOT;
         self.directory_index.get_mut().invalidate();
         if workspace.is_some() && workspace == self.workspace {
             // Keep directory entries and file contents, but start the new case
@@ -3003,9 +3008,15 @@ impl FileState {
             return Err(EINVAL);
         }
         let node = self.metadata_at::<U, R>(fs, dirfd, path, flags & LOOKUP_FLAGS)?;
-        // The suite currently has identical real and effective root
-        // credentials. Root still requires an execute bit on non-directories.
-        if mode & X_OK != 0 && !node.is_directory() && node.mode & 0o111 == 0 {
+        let which = if flags & AT_EACCESS == 0 {
+            Access::Real
+        } else {
+            Access::Effective
+        };
+        if !self
+            .credentials
+            .allows(which, node.uid, node.gid, node.mode, mode)
+        {
             return Err(-13); // EACCES
         }
         // RAM is writable and ordinary lower directories accept new names in

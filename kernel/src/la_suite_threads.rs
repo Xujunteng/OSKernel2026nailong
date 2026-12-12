@@ -345,6 +345,7 @@ impl Tasks<'_> {
         // An ordinary exit has its exit code in the high byte. For a fatal
         // signal, set the core flag only after the complete file is visible.
         let status = if crate::linux_core::dumps_core(status)
+            && self.slots[group].dumpable
             && let Some(dump) = core_dump::encode(&self.slots[slot], &self.slots[group], status)
             && fs.descriptors.write_core(fs.disk, &dump).is_ok()
         {

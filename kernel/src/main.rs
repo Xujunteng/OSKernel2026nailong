@@ -62,6 +62,9 @@ mod linux_altstack;
 #[path = "../../common/linux_core.rs"]
 mod linux_core;
 #[cfg(feature = "la-suite")]
+#[path = "../../common/linux_credentials.rs"]
+mod linux_credentials;
+#[cfg(feature = "la-suite")]
 #[path = "../../common/linux_exec.rs"]
 mod linux_exec;
 #[cfg(feature = "la-suite")]
