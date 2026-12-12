@@ -5031,3 +5031,54 @@ fn auxiliary_vfat_lifetime() {
     USER.with_borrow(|m| assert_eq!(&m[256..259], b"abc"));
     assert_eq!(image.0, original);
 }
+
+#[test]
+fn mounted_device_identity() {
+    use vfs::User;
+    let mut image = sample();
+    let primary = BlockImage(image.0.clone());
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    f.select_process(10).unwrap();
+    f.register_image(block::Unit::Primary, 0, primary).unwrap();
+    let fat = fat_image();
+    let count = fat.size_bytes() as u32 / 512;
+    let mut disk = vec![0; 1024];
+    disk[510..512].copy_from_slice(&[85, 170]);
+    disk[450] = 0x0c;
+    put32(&mut disk, 454, 2);
+    put32(&mut disk, 458, count);
+    disk.extend(fat.0);
+    f.register_image(block::Unit::Auxiliary, 1, BlockImage(disk))
+        .unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/dev/vdb1\0").unwrap();
+    HostUser::store(32, b"/tmp/m\0").unwrap();
+    HostUser::store(48, b"vfat\0").unwrap();
+    HostUser::store(64, b"/proc/self/mountinfo\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(34, [cwd, 32, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [16, 32, 48, 1, 0, 0]), 0);
+    assert_eq!(call!(291, [cwd, 16, 0, 0x17ff, 256, 0]), 0);
+    USER.with_borrow(|m| {
+        for (offset, n) in [(128, 252u32), (132, 17), (136, 252), (140, 0), (144, 1)] {
+            assert_eq!(&m[256 + offset..260 + offset], &n.to_le_bytes());
+        }
+    });
+    assert_eq!(call!(79, [cwd, 32, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| assert_eq!(&m[256..264], &((252u64 << 8) | 17).to_le_bytes()));
+    assert_eq!(call!(56, [cwd, 64, 0, 0, 0, 0]), 3);
+    let n = call!(63, [3, 256, 600, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|m| {
+        let text = std::str::from_utf8(&m[256..256 + n as usize]).unwrap();
+        assert!(text.contains("1 1 252:0 / / ro - ext4 /dev/vda ro"));
+        assert!(text.contains("3 1 252:17 / /tmp/m ro - vfat /dev/vdb1 ro"));
+    });
+}

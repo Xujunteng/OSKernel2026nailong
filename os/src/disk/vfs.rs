@@ -1091,7 +1091,14 @@ impl FileState {
             285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self.metadata_at::<U, R>(fs, a, b, c).and_then(|meta| {
                 let (attrs, mask) = self.statx_attributes(meta.inode);
-                write_statx::<U>(e, meta, self.stat_device(meta.inode), attrs, mask)
+                write_statx::<U>(
+                    e,
+                    meta,
+                    self.stat_device(meta.inode),
+                    self.mount_id(meta.inode),
+                    attrs,
+                    mask,
+                )
             }),
             291 => Err(EINVAL),
             _ => Err(ENOSYS),
@@ -4336,9 +4343,9 @@ fn iovec(entry: &[u8; 16]) -> (usize, usize) {
     (base, len)
 }
 
-fn write_stat<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize> {
+fn write_stat<U: User>(ptr: usize, meta: Metadata, device: blocks::DeviceNumber) -> Result<usize> {
     let mut bytes = [0; 128];
-    let dev = (device & 0xff) | ((device & !0xff) << 12);
+    let dev = device.encoded();
     bytes[..8].copy_from_slice(&u64::from(dev).to_le_bytes());
     bytes[32..40].copy_from_slice(&u64::from(meta.rdev).to_le_bytes());
     for (offset, value) in [
@@ -4370,19 +4377,22 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize>
 fn write_statx<U: User>(
     ptr: usize,
     meta: Metadata,
-    device: u32,
+    device: blocks::DeviceNumber,
+    mount_id: u32,
     attributes: u64,
     attributes_mask: u64,
 ) -> Result<usize> {
     let mut bytes = [0; 256];
-    bytes[140..144].copy_from_slice(&device.to_le_bytes());
+    bytes[136..140].copy_from_slice(&device.major.to_le_bytes());
+    bytes[140..144].copy_from_slice(&device.minor.to_le_bytes());
+    bytes[144..152].copy_from_slice(&u64::from(mount_id).to_le_bytes());
     // Linux statx writes the device major and minor as separate u32s.
     if let Some((major, minor)) = meta.device() {
         bytes[128..132].copy_from_slice(&major.to_le_bytes());
         bytes[132..136].copy_from_slice(&minor.to_le_bytes());
     }
     for (offset, value) in [
-        (0, 0x07ffu32),
+        (0, 0x17ffu32),
         (4, 4096),
         (16, u32::from(meta.links)),
         (20, meta.uid),

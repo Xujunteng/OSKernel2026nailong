@@ -512,3 +512,8 @@
 
 - #59 6726734。mount.rs 解析实际源节点，blocks.rs 保存挂载卷，ext4.rs 提供卷内相对范围。vfs.rs、fat.rs、file_copy.rs 和 statfs.rs 统一使用已选卷。重叠裸写与挂载互斥，卸载先同步，成功后释放挂载引用。
 - auxiliary_vfat_lifetime 宿主断言通过，独立 FAT32 镜像创建写入、忙拒绝、卸载、只读再挂载和内容核对，主镜像不变。限单 VFAT 和既有 FAT32 写入子集，未新增 EXT4 写入。下一步统一设备号。
+
+## 阶段二十八 B · 设备身份
+
+- #59 6726734，blocks.rs、mount.rs、vfs.rs、maps.rs 共用 DeviceNumber，区分 st_dev 与节点 rdev，statx 提供与 fdinfo 一致的挂载 ID。mounted_device_identity 使用独立 MBR 辅助镜像验证主盘 252:0 和分区 252:17 的 stat、statx、mountinfo。
+- LA official Clippy 和 RV official cargo check 通过。RV Clippy 被 #59 virtio_blk.rs:58 的 EMPTY_DMA 大数组常量诊断阻塞，驱动留给 A。下一步核对 inotify07/08。

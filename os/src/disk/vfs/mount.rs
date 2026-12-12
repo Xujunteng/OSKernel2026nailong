@@ -63,9 +63,26 @@ impl FileState {
         }
     }
 
-    pub(super) fn stat_device(&self, inode: u32) -> u32 {
-        self.tmpfs_for(inode)
-            .map_or(0, |mount| mount.root - FIRST_INODE + 1)
+    pub(super) fn stat_device(&self, inode: u32) -> super::blocks::DeviceNumber {
+        use super::blocks::DeviceNumber;
+        if let Some(mount) = self.tmpfs_for(inode) {
+            return DeviceNumber {
+                major: 0,
+                minor: mount.root - FIRST_INODE + 1,
+            };
+        }
+        let dev = if fat::contains(inode) {
+            self.blocks.mounted
+        } else if procfs::is_proc(inode)
+            || inode == 0
+            || ((super::inotify::FIRST_INODE..super::runtime::FIRST_INODE).contains(&inode))
+        {
+            None
+        } else {
+            Some(self.blocks.root)
+        };
+        dev.and_then(|d| self.blocks.number(d))
+            .unwrap_or(DeviceNumber { major: 0, minor: 0 })
     }
 
     pub(super) fn mount_id(&self, inode: u32) -> u32 {
@@ -416,8 +433,8 @@ impl FileState {
             if mountinfo {
                 let id = self.mount_id(mount.root);
                 let parent = self.mount_id(mount.covered);
-                let minor = self.stat_device(mount.root);
-                write!(out, "{id} {parent} 0:{minor} / ").unwrap();
+                let super::blocks::DeviceNumber { major, minor } = self.stat_device(mount.root);
+                write!(out, "{id} {parent} {major}:{minor} / ").unwrap();
                 append_escaped(&mut out, path);
                 out.append(b" ");
                 out.append(access);

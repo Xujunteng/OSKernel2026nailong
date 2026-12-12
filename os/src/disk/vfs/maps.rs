@@ -139,7 +139,7 @@ impl FileState {
                 _ => image.map_or(0, |image| image.inode),
             };
             let device = if matches!(map.object, MapObject::Sysv { .. }) {
-                0
+                super::blocks::DeviceNumber { major: 0, minor: 0 }
             } else {
                 self.stat_device(inode)
             };
@@ -154,8 +154,8 @@ impl FileState {
                 mode(4, 'x'),
                 if map.shared { 's' } else { 'p' },
                 map.offset,
-                0,
-                device,
+                device.major,
+                device.minor,
                 inode,
             )
             .unwrap();

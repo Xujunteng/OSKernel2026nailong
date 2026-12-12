@@ -23,6 +23,7 @@ const PATHS: [&[u8]; COUNT] = [
     b"/dev/vdb3",
     b"/dev/vdb4",
 ];
+pub(super) use block::DeviceNumber;
 type Volume = block::Volume<Disk>;
 pub(super) struct Blocks {
     pub(super) mounted: Option<u32>,
@@ -89,8 +90,11 @@ impl Blocks {
     pub(super) fn writable(&self, inode: u32) -> bool {
         inode >= FIRST + 5 && self.volume(inode).is_some_and(|v| v.borrow().can_write())
     }
+    pub(super) fn number(&self, dev: u32) -> Option<DeviceNumber> {
+        Some(self.volume(dev)?.borrow().info().number)
+    }
     pub(super) fn metadata(&self, inode: u32) -> Option<Metadata> {
-        let number = self.volume(inode)?.borrow().info().number;
+        let number = self.number(inode)?;
         Some(Metadata {
             mode: if self.writable(inode) {
                 0o060600
