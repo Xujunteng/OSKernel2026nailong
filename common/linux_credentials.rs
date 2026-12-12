@@ -18,9 +18,15 @@ const CAP_SETUID: u32 = 1 << 7;
 pub(crate) const CAP_SYS_CHROOT: u32 = 1 << 18;
 const CAP_SYS_PTRACE: u32 = 1 << 19;
 pub(crate) const CAP_SYS_RESOURCE: u32 = 1 << 24;
+pub(crate) const CAP_MKNOD: u32 = 1 << 27;
 const FS_CAPS: u32 = CAP_CHOWN | CAP_DAC_OVERRIDE | CAP_DAC_READ_SEARCH | CAP_FOWNER | CAP_FSETID;
-const SUPPORTED: u32 =
-    FS_CAPS | CAP_SETGID | CAP_SETUID | CAP_SYS_CHROOT | CAP_SYS_PTRACE | CAP_SYS_RESOURCE;
+const SUPPORTED: u32 = FS_CAPS
+    | CAP_SETGID
+    | CAP_SETUID
+    | CAP_SYS_CHROOT
+    | CAP_SYS_PTRACE
+    | CAP_SYS_RESOURCE
+    | CAP_MKNOD;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Ids {

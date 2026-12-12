@@ -629,6 +629,12 @@ impl Ram {
         Ok(Self::inode(index))
     }
 
+    pub(super) fn initialize_owner(&mut self, inode: u32, uid: u32, gid: u32) {
+        let node = &mut self.nodes[Self::index(inode).expect("fresh RAM inode")];
+        node.uid = uid;
+        node.gid = gid;
+    }
+
     pub(super) fn add_tmpfile(
         &mut self,
         parent: u32,

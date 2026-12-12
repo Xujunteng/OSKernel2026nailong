@@ -4951,3 +4951,41 @@ fn directory_search_identity() {
         -2
     );
 }
+
+#[test]
+fn creation_identity_and_open_dac() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_with_config(&mut fs, ext4::ROOT, None, &[(b"demo", b"abc")])
+        .unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp\0").unwrap();
+    HostUser::store(32, b"/tmp/private\0").unwrap();
+    HostUser::store(64, b"/etc/demo\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(54, [cwd, 16, 0, 72, 0, 0]), 0);
+    assert_eq!(call!(53, [cwd, 16, 0o3777, 0, 0, 0]), 0);
+    f.credentials.uid.fs = 51;
+    f.credentials.gid.fs = 61;
+    f.credentials.effective = 0;
+    assert_eq!(call!(33, [cwd, 32, 0o60600, 0, 0, 0]), -1);
+    assert_eq!(call!(56, [cwd, 32, 66, 0, 0, 0]), 3);
+    assert_eq!(call!(80, [3, 256, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(&m[280..284], &51u32.to_le_bytes());
+        assert_eq!(&m[284..288], &72u32.to_le_bytes());
+    });
+    assert_eq!(call!(56, [cwd, 32, 0, 0, 0, 0]), -13);
+    assert_eq!(call!(56, [cwd, 32, 0o10000000, 0, 0, 0]), 4);
+    assert_eq!(call!(56, [cwd, 64, 0o1000000, 0, 0, 0]), -1);
+    assert_eq!(call!(56, [cwd, 64, 512, 0, 0, 0]), -13);
+    assert_eq!(call!(56, [cwd, 64, 0, 0, 0, 0]), 5);
+    assert_eq!(call!(63, [5, 512, 8, 0, 0, 0]), 3);
+}

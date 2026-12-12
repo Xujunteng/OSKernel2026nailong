@@ -502,3 +502,8 @@
 
 - feat/c-vfs-credentials 从 #60 2dd2300 建立，25d8136 逐行复用 #54 至 6d1e91e。vfs.rs 在解析每个分量前调用 allows，access 与 AT_EACCESS 使用各自身份，普通路径、切换目录与执行使用文件系统身份。
 - directory_search_identity 宿主断言通过，覆盖拒绝后不泄露缺失项及 CAP_DAC_READ_SEARCH。#60 仍无账号数据，等待 B 的 passwd、group 和可选 NSS 字节切片，传给 start_with_config。下一步接入打开和创建。
+
+## 阶段二十四 A · open 与创建
+
+- #60 2dd2300 上的 vfs.rs、fifo.rs、ram.rs 接入目录写入和搜索、文件读写与截断、O_PATH、O_NOATIME、创建时 fsuid/fsgid、umask、SGID 继承。为设备 mknod 在 common/linux_credentials.rs 的既有能力集增加 CAP_MKNOD，供 B 评审。
+- creation_identity_and_open_dac 通过，包括用户读取公开配置、拒绝截断、拒绝创建设备和 SGID 继承。VFAT 仍使用挂载级属主。下一步 chmod/chown。
