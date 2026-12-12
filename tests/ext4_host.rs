@@ -7226,3 +7226,47 @@ fn stage40_private() {
         assert_eq!(user_word(512), 0x01021994);
     });
 }
+
+#[test]
+fn stage40_move() {
+    use vfs::User;
+    stage4_case("move", |call| {
+        let cwd = (-100isize) as usize;
+        for (addr, text) in [
+            (32, "/tmp/p"),
+            (64, "/tmp/p/src"),
+            (96, "/tmp/p/dst"),
+            (128, "/tmp/p/src/sub"),
+            (160, "tmpfs"),
+            (192, "/tmp/p/src/f"),
+            (224, "/tmp/p/dst/f"),
+            (256, "/tmp/p/dst/sub"),
+        ] {
+            HostUser::store(addr, format!("{text}\0").as_bytes()).unwrap();
+        }
+        for addr in [32, 64, 96] {
+            assert_eq!(call(34, [cwd, addr, 0o777, 0, 0, 0]), 0);
+        }
+        assert_eq!(call(40, [32, 32, 0, 4096, 0, 0]), 0);
+        assert_eq!(call(40, [0, 32, 0, 1 << 18, 0, 0]), 0);
+        assert_eq!(call(40, [0, 64, 160, 0, 0, 0]), 0);
+        assert_eq!(call(34, [cwd, 128, 0o777, 0, 0, 0]), 0);
+        let fd = call(56, [cwd, 192, 66, 0o666, 0, 0]);
+        assert!(fd >= 3);
+        assert_eq!(call(291, [cwd, 192, 0, 4096, 512, 0]), 0);
+        let id = user_word(656);
+        assert_eq!(call(40, [64, 128, 0, 8192, 0, 0]), -22);
+        assert_eq!(call(79, [cwd, 192, 512, 0, 0, 0]), 0);
+        assert_eq!(call(40, [64, 96, 0, 8192, 0, 0]), 0);
+        assert_eq!(call(79, [cwd, 192, 512, 0, 0, 0]), -2);
+        assert_eq!(call(79, [cwd, 256, 512, 0, 0, 0]), 0);
+        assert_eq!(call(64, [fd as usize, 160, 5, 0, 0, 0]), 5);
+        assert_eq!(stage4_text(call, b"/tmp/p/dst/f\0"), "tmpfs");
+        let info = stage4_text(call, b"/proc/self/mountinfo\0");
+        assert!(info.lines().any(|line|line.starts_with(&format!("{id} "))&&line.contains(" /tmp/p/dst rw ")), "{info}");
+        assert_eq!(call(39, [96, 0, 0, 0, 0, 0]), -16);
+        assert_eq!(call(57, [fd as usize, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(39, [96, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(39, [32, 0, 0, 0, 0, 0]), 0);
+    });
+}

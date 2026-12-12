@@ -33,3 +33,9 @@ MS_BIND | MS_REMOUNT 按实例调整只读和 nosymfollow，保留后端只读�
 仅在挂载根接受私有传播设置，可递归处理已有子挂载。宿主 stage40_private 验证绑定路径新子挂载不传播、非挂载点和非法组合拒绝。未引入共享传播组。下一步移动挂载。
 
 修改 `os/src/disk/vfs/mount.rs tests/ext4_host.rs`。
+
+## 40B 实现 MS_MOVE 挂载移动
+
+移动时保留实例、文件和子挂载引用，检查源、类型、私有属性及目标环路后再切换父挂载和覆盖点。宿主 stage40_move 按自绑定、私有化、移动 tmpfs 顺序验证失败原子性、旧 fd 写入、目录保留、mountinfo 和卸载。下一步完善生命周期。
+
+修改 `os/src/disk/vfs/mount.rs tests/ext4_host.rs`。

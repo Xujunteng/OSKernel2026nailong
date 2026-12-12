@@ -9,6 +9,7 @@ use core::fmt::Write;
 use procfs::ProcOutput;
 
 const MS_RDONLY: usize = 1;
+const MS_MOVE: usize = 8192;
 const MS_PRIVATE: usize = 1 << 18;
 const MS_REC: usize = 1 << 14;
 
@@ -389,6 +390,72 @@ impl FileState {
         true
     }
 
+    #[inline(never)]
+    fn move_mount<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        source: usize,
+        target: usize,
+        path: &mut [u8; MAX_PATH],
+    ) -> Result<usize> {
+        let (src, _) = self.mount_point(fs, U::path(source, path)?)?;
+        let current = self.instance_at_root(src.path()).ok_or(EINVAL)?;
+        let (dst, name) = self.mount_point(fs, U::path(target, path)?)?;
+        if current.propagation != Propagation::Private || self.in_subtree(dst.mount, src.mount) {
+            return Err(EINVAL);
+        }
+        if src.is_directory() != dst.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if self.instance_at_root(dst.path()).is_some()
+            || dst.inode == ext4::ROOT
+            || procfs::is_proc(dst.inode)
+            || dst.inode == rtc::DEV
+        {
+            return Err(EBUSY);
+        }
+        if !dst.is_directory() && (!dst.is_file() || name.len == 0) {
+            return Err(EINVAL);
+        }
+        if current.bind
+            && src.is_directory()
+            && self.dir_is_same_or_ancestor(fs, src.inode, dst.inode)
+        {
+            return Err(EINVAL);
+        }
+        // All fallible checks precede the update. Child attachments, open
+        // descriptions and cwd refer to the unchanged instance ID.
+        if !current.bind {
+            if src.inode == fat::FIRST {
+                self.mount.get_mut().covered = dst.inode;
+            } else if overlay::contains(src.inode) {
+                self.overlay
+                    .get_mut()
+                    .mounts
+                    .iter_mut()
+                    .find(|m| m.root == src.inode)
+                    .ok_or(EINVAL)?
+                    .covered = dst.inode;
+            } else {
+                self.tmpfs
+                    .iter_mut()
+                    .find(|m| m.root == src.inode)
+                    .ok_or(EINVAL)?
+                    .covered = dst.inode;
+            }
+        }
+        let moved = self
+            .instances
+            .iter_mut()
+            .find(|m| m.id == src.mount)
+            .unwrap();
+        moved.covered = dst.path();
+        if let Some((_, dst_name)) = &mut moved.file_names {
+            *dst_name = name;
+        }
+        Ok(0)
+    }
+
     fn set_private(&mut self, path: super::PathRef, recursive: bool) -> Result<usize> {
         if path != super::ROOT_PATH
             && path.inode != procfs::ROOT
@@ -426,6 +493,9 @@ impl FileState {
         flags: usize,
         options: usize,
     ) -> Result<usize> {
+        if flags == MS_MOVE {
+            return self.move_mount::<U, R>(fs, source, target, &mut [0; MAX_PATH]);
+        }
         if flags & MS_PRIVATE != 0 {
             if flags & !(MS_PRIVATE | MS_REC) != 0 {
                 return Err(EINVAL);
