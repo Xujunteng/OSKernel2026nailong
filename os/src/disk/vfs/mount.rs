@@ -2,7 +2,7 @@
 //! Mounts of RAM-backed tmpfs and VFAT on the primary VirtIO disk.
 use super::{
     EBUSY, EINVAL, ENODEV, ENOTDIR, EROFS, Ext4, FIRST_INODE, FileState, MAX_PATH, Object, ReadAt,
-    Result, User, errno, ext4, fat, procfs, rtc,
+    Result, User, errno, ext4, fat, overlay, procfs, rtc,
 };
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -50,6 +50,7 @@ struct MountView<'a> {
     source: &'a [u8],
     read_only: bool,
     tmpfs: Option<&'a Tmpfs>,
+    overlay: Option<&'a overlay::OverlayMountSummary>,
 }
 
 impl FileState {
@@ -74,6 +75,8 @@ impl FileState {
     pub(super) fn filesystem_id(&self, inode: u32) -> u32 {
         if fat::contains(inode) {
             fat::FIRST
+        } else if overlay::contains(inode) {
+            self.overlay_filesystem_id(inode)
         } else if procfs::is_proc(inode) {
             procfs::ROOT
         } else if inode >= FIRST_INODE {
@@ -84,6 +87,9 @@ impl FileState {
     }
 
     pub(super) fn stat_device(&self, inode: u32) -> u32 {
+        if overlay::contains(inode) {
+            return self.overlay_stat_device(inode);
+        }
         self.tmpfs_for(inode)
             .map_or(0, |mount| mount.root - FIRST_INODE + 1)
     }
@@ -93,6 +99,7 @@ impl FileState {
             0 => 1,
             procfs::ROOT => 2,
             fat::FIRST => 3,
+            root if overlay::contains(root) => self.overlay_mount_id(root),
             root => 4 + (root - FIRST_INODE),
         }
     }
@@ -215,45 +222,55 @@ impl FileState {
             }
             return self.remount_tmpfs(target.inode, flags & MS_RDONLY != 0);
         }
-        let tmpfs = match U::path(kind, &mut path)? {
-            "tmpfs" => true,
-            "vfat" => false,
+        enum MountKind {
+            Tmpfs,
+            Vfat,
+            Overlay,
+        }
+        let mount_kind = match U::path(kind, &mut path)? {
+            "tmpfs" => MountKind::Tmpfs,
+            "vfat" => MountKind::Vfat,
+            "overlay" => MountKind::Overlay,
             _ => return Err(ENODEV),
         };
         let mut fat_device = None;
-        let mut tmpfs_source = None;
-        if tmpfs {
-            if flags & !TMPFS_FLAGS != 0 {
-                return Err(EINVAL);
+        let mut saved_source = None;
+        match mount_kind {
+            MountKind::Tmpfs | MountKind::Overlay => {
+                if flags & !TMPFS_FLAGS != 0 {
+                    return Err(EINVAL);
+                }
+                if source != 0 {
+                    let name = U::path(source, &mut path)?.as_bytes();
+                    let mut saved = Vec::new();
+                    saved.try_reserve_exact(name.len()).map_err(|_| -12isize)?;
+                    saved.extend_from_slice(name);
+                    saved_source = Some(saved);
+                }
             }
-            if source != 0 {
-                let name = U::path(source, &mut path)?.as_bytes();
-                let mut saved = Vec::new();
-                saved.try_reserve_exact(name.len()).map_err(|_| -12isize)?;
-                saved.extend_from_slice(name);
-                tmpfs_source = Some(saved);
+            MountKind::Vfat => {
+                // Preserve the original VFAT flag set.
+                if flags & 32768 != 0 {
+                    return Err(EINVAL);
+                }
+                if self.mount.get_mut().covered != 0 {
+                    return Err(EBUSY);
+                }
+                // Probe the actual partition before resolving the target, as for
+                // the existing VFAT interface.
+                let source = U::path(source, &mut path)?;
+                let Some([index @ b'1'..=b'4']) =
+                    source.strip_prefix("/dev/vda").map(str::as_bytes)
+                else {
+                    return Err(ENODEV);
+                };
+                let number = index - b'0';
+                let partition = fs
+                    .other_partition(usize::from(number))
+                    .map_err(errno)?
+                    .ok_or(ENODEV)?;
+                fat_device = Some((number, partition));
             }
-        } else {
-            // Preserve the original VFAT flag set.
-            if flags & 32768 != 0 {
-                return Err(EINVAL);
-            }
-            if self.mount.get_mut().covered != 0 {
-                return Err(EBUSY);
-            }
-            // Probe the actual partition before resolving the target, as for
-            // the existing VFAT interface.
-            let source = U::path(source, &mut path)?;
-            let Some([index @ b'1'..=b'4']) = source.strip_prefix("/dev/vda").map(str::as_bytes)
-            else {
-                return Err(ENODEV);
-            };
-            let number = index - b'0';
-            let partition = fs
-                .other_partition(usize::from(number))
-                .map_err(errno)?
-                .ok_or(ENODEV)?;
-            fat_device = Some((number, partition));
         }
         let cwd = self.processes[self.active].cwd;
         let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
@@ -263,6 +280,8 @@ impl FileState {
         if matches!(target.inode, ext4::ROOT | rtc::DEV | fat::FIRST)
             || procfs::is_proc(target.inode)
             || self.tmpfs_root(target.inode).is_some()
+            || self.overlay_is_mount_root(target.inode)
+            || self.overlay_root_for_covered(target.inode).is_some()
         {
             return Err(EBUSY);
         }
@@ -271,9 +290,22 @@ impl FileState {
         } else {
             U::path(options, &mut path)?
         };
-        let Some((number, partition)) = fat_device else {
-            return self.attach_tmpfs::<U>(target.inode, flags, options, tmpfs_source);
-        };
+        match mount_kind {
+            MountKind::Tmpfs => {
+                return self.attach_tmpfs::<U>(target.inode, flags, options, saved_source);
+            }
+            MountKind::Overlay => {
+                return self.attach_overlay::<U, R>(
+                    fs,
+                    target.inode,
+                    flags & MS_RDONLY != 0,
+                    options,
+                    saved_source.as_deref().unwrap_or(b"overlay"),
+                );
+            }
+            MountKind::Vfat => {}
+        }
+        let (number, partition) = fat_device.expect("vfat partition");
         let writable = match options {
             "" => false,
             "rw" if flags & MS_RDONLY == 0 => true,
@@ -301,6 +333,9 @@ impl FileState {
         let mut path = [0; MAX_PATH];
         let cwd = self.processes[self.active].cwd;
         let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
+        if self.overlay_is_mount_root(target.inode) {
+            return self.unmount_overlay(target.inode);
+        }
         if let Some(slot) = self
             .tmpfs
             .iter()
@@ -312,6 +347,13 @@ impl FileState {
                 || self.ram.borrow().mount_has_mappings(root, false)
                 || self.tmpfs.iter().any(|mount| inside(mount.covered))
                 || inside(self.mount.borrow().covered)
+                || self.overlay_uses_ram_mount(root)
+                || self
+                    .overlay
+                    .borrow()
+                    .mounts
+                    .iter()
+                    .any(|mount| inside(mount.covered))
             {
                 return Err(EBUSY);
             }
@@ -334,7 +376,7 @@ impl FileState {
         Ok(0)
     }
 
-    fn mount_busy(&self, inside: impl Fn(u32) -> bool) -> bool {
+    pub(super) fn mount_busy(&self, inside: impl Fn(u32) -> bool) -> bool {
         let process_inside = self
             .processes
             .iter()
@@ -372,6 +414,7 @@ impl FileState {
                 source: ext4_source,
                 read_only: true,
                 tmpfs: None,
+                overlay: None,
             },
             MountView {
                 root: procfs::ROOT,
@@ -380,6 +423,7 @@ impl FileState {
                 source: b"proc",
                 read_only: true,
                 tmpfs: None,
+                overlay: None,
             },
         ];
         let fat = self.mount.borrow();
@@ -392,6 +436,7 @@ impl FileState {
             source: &fat_source,
             read_only: !fat.writable(),
             tmpfs: None,
+            overlay: None,
         });
         let tmpfs = self.tmpfs.iter().map(|mount| MountView {
             root: mount.root,
@@ -400,6 +445,17 @@ impl FileState {
             source: mount.source.as_deref().unwrap_or(b"none"),
             read_only: mount.read_only,
             tmpfs: Some(mount),
+            overlay: None,
+        });
+        let overlay_summaries = self.overlay_mount_views();
+        let overlays = overlay_summaries.iter().map(|mount| MountView {
+            root: mount.root,
+            covered: mount.covered,
+            kind: b"overlay",
+            source: &mount.source,
+            read_only: mount.read_only,
+            tmpfs: None,
+            overlay: Some(mount),
         });
         let mut out = ProcOutput {
             offset,
@@ -407,7 +463,7 @@ impl FileState {
             len: 0,
         };
         let mut path = [0; MAX_PATH];
-        for mount in fixed.into_iter().chain(vfat).chain(tmpfs) {
+        for mount in fixed.into_iter().chain(vfat).chain(tmpfs).chain(overlays) {
             if out.len == out.output.len() {
                 break;
             }
@@ -443,6 +499,14 @@ impl FileState {
                     )
                     .unwrap();
                 }
+                if let Some(ovl) = mount.overlay {
+                    out.append(b",lowerdir=");
+                    append_escaped(&mut out, &ovl.lower_opt);
+                    out.append(b",upperdir=");
+                    append_escaped(&mut out, &ovl.upper_opt);
+                    out.append(b",workdir=");
+                    append_escaped(&mut out, &ovl.work_opt);
+                }
                 out.append(b"\n");
             } else {
                 append_escaped(&mut out, mount.source);
@@ -452,6 +516,14 @@ impl FileState {
                 out.append(mount.kind);
                 out.append(b" ");
                 out.append(access);
+                if let Some(ovl) = mount.overlay {
+                    out.append(b",lowerdir=");
+                    append_escaped(&mut out, &ovl.lower_opt);
+                    out.append(b",upperdir=");
+                    append_escaped(&mut out, &ovl.upper_opt);
+                    out.append(b",workdir=");
+                    append_escaped(&mut out, &ovl.work_opt);
+                }
                 out.append(b" 0 0\n");
             }
         }

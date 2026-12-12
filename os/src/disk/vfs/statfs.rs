@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The Linux asm-generic LP64 statfs ABI shared by RISC-V and LoongArch.
-use super::{Ext4, FIRST_INODE, FileState, ReadAt, Result, User, errno, ext4, fat, procfs};
+use super::{
+    Ext4, FIRST_INODE, FileState, ReadAt, Result, User, errno, ext4, fat, overlay, procfs,
+};
 
 impl FileState {
     pub(super) fn statfs<U: User, R: ReadAt>(
@@ -13,6 +15,19 @@ impl FileState {
             let mount = self.mount.borrow();
             let (size, usage) = mount.statfs(fs.storage())?;
             (0x4d44_u64, size, usage, !mount.writable())
+        } else if overlay::contains(inode) {
+            let (upper_root, read_only) = {
+                let ovl = self.overlay.borrow();
+                let mount = ovl.mount_for_inode(inode).ok_or(super::ENOENT)?;
+                (mount.upper_root, mount.read_only)
+            };
+            let ram_root = self.ram.borrow().mount_root(upper_root);
+            (
+                0x794c_7630,
+                4096,
+                self.ram.borrow().mount_usage(ram_root),
+                read_only,
+            )
         } else if let Some(mount) = self.tmpfs_for(inode) {
             (
                 0x0102_1994,

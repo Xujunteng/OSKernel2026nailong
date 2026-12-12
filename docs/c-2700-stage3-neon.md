@@ -77,4 +77,28 @@
 - 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
 
 ### 4. 下一步开发位置
-- 进入 **阶段三十二 A**（新增 `os/src/disk/vfs/overlay.rs`，接入 `os/src/disk/vfs/mount.rs` 与 `os/src/disk/vfs.rs`）：实现 OverlayFS 真实挂载、参数校验与卸载基础框架。
+- 阶段三十一已完成。
+
+---
+
+## 阶段三十二 A：OverlayFS 基础挂载
+
+### 1. 已实现功能
+- **新增 `os/src/disk/vfs/overlay.rs`**：
+  - 划定独立无冲突虚拟 inode 区间 `overlay::FIRST_INODE..=LAST_INODE`（1024 槽，位于 `inotify::FIRST_INODE` 之下、`ext4` 之上），同步收紧 `FileState::supports` 边界检查。
+  - 实现 `mount("overlay", target, "overlay", flags, "lowerdir=...,upperdir=...,workdir=...")` 参数解析与严格校验：单 `lowerdir`、`upperdir`、`workdir` 均须存在且为目录；`upperdir`/`workdir` 须位于同一可写 RAM/tmpfs 文件系统；拒绝多 `lowerdir`、未知/重复/空选项、同目录或父子重叠目录、只读上层及已占用挂载目标；挂载失败自动回滚临时 `work` 子目录，不暴露半初始化对象。
+  - 分配真实挂载对象、独立 `filesystem_id`/`st_dev`/`mount_id`、`/proc/self/mountinfo` 与 `/proc/self/mounts` 视图及 `statfs`（`OVERLAYFS_SUPER_MAGIC = 0x794c7630`）；实现基础 `umount` 忙检查、依赖底层 tmpfs 防早卸保护、卸载事件派发及内部节点与临时目录清理。
+
+### 2. 关键修改文件
+- `os/src/disk/vfs/overlay.rs`
+- `os/src/disk/vfs/mount.rs`
+- `os/src/disk/vfs/statfs.rs`
+- `os/src/disk/vfs.rs`
+- `tests/ext4_host.rs`
+
+### 3. 必要验证结果
+- 宿主定向单测：`overlayfs_mount_validates_options_layers_overlap_and_unmount` 通过（覆盖全部非法参数/非目录/跨文件系统/重叠目录/重复挂载/底层 tmpfs 忙卸保护、合法挂载、`statfs`、`mountinfo` 与反复卸挂清理）。
+- 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
+
+### 4. 下一步开发位置
+- 进入 **阶段三十二 B**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs.rs`、`os/src/disk/vfs/procfs.rs`）：实现 OverlayFS 上下层目录合并、路径查找、`getdents64`、`readlink`、`open`/`stat`/`chdir`/`fchdir` 与读操作。

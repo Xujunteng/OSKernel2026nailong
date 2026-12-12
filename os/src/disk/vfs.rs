@@ -42,6 +42,8 @@ mod maps;
 pub(crate) mod memory;
 #[path = "vfs/mount.rs"]
 mod mount;
+#[path = "vfs/overlay.rs"]
+mod overlay;
 #[path = "vfs/pipe.rs"]
 mod pipe;
 #[path = "vfs/procfs.rs"]
@@ -614,6 +616,7 @@ pub(crate) struct FileState {
     runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
     mount: RefCell<fat::Mount>,
     tmpfs: alloc::vec::Vec<mount::Tmpfs>,
+    overlay: RefCell<overlay::OverlayState>,
     pipes: Pipes,
     eventfds: eventfd::EventFds,
     epolls: RefCell<epoll::Epolls>,
@@ -644,6 +647,7 @@ impl FileState {
             runtimes: [None; runtime::SLOTS],
             mount: RefCell::new(fat::Mount::EMPTY),
             tmpfs: alloc::vec::Vec::new(),
+            overlay: RefCell::new(overlay::OverlayState::new()),
             pipes: Pipes::new(),
             eventfds: eventfd::EventFds::new(),
             epolls: RefCell::new(epoll::Epolls::new()),
@@ -675,7 +679,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < inotify::FIRST_INODE
+        fs.inode_limit() < overlay::FIRST_INODE
     }
 
     /// Give RV Linux programs the POSIX shared-memory directory expected by
@@ -896,6 +900,7 @@ impl FileState {
         self.workspace = workspace;
         self.mount.get_mut().clear();
         self.tmpfs.clear();
+        self.overlay.get_mut().reset();
         self.eventfds.reset();
         self.epolls.get_mut().reset();
         self.timerfds.reset();
@@ -2066,6 +2071,8 @@ impl FileState {
     fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
         if fat::contains(inode) {
             self.mount.borrow().metadata(inode)
+        } else if overlay::contains(inode) {
+            self.overlay_metadata(fs, inode)
         } else if let Some(file) = self.runtime_file(inode) {
             Ok(file.metadata(inode))
         } else if inode == rtc::DEV || rtc::device_number(inode).is_some() {
@@ -2101,6 +2108,15 @@ impl FileState {
         {
             let parent = self.tmpfs_parent(fs, mount)?;
             self.metadata(fs, parent)?
+        } else if overlay::contains(parent) {
+            match name {
+                b"." => self.metadata(fs, parent)?,
+                b".." => {
+                    let parent = self.overlay_parent_inode(fs, parent)?;
+                    self.metadata(fs, parent)?
+                }
+                _ => return Err(ENOENT),
+            }
         } else {
             self.lookup_underlying(fs, parent, name)?
         };
@@ -2113,6 +2129,9 @@ impl FileState {
         }
         if let Some(mount) = self.tmpfs.iter().find(|mount| mount.covered == node.inode) {
             return self.metadata(fs, mount.root);
+        }
+        if let Some(root) = self.overlay_root_for_covered(node.inode) {
+            return self.metadata(fs, root);
         }
         Ok(node)
     }
@@ -2177,6 +2196,8 @@ impl FileState {
     fn check_unmounted(&self, inode: u32) -> Result<()> {
         if inode == fat::FIRST
             || self.tmpfs_root(inode).is_some()
+            || self.overlay_is_mount_root(inode)
+            || self.overlay_uses_inode(inode)
             || self.mount.borrow().covered == inode
             || self.tmpfs.iter().any(|mount| mount.covered == inode)
             || self.rtc.is_some_and(|devices| devices.directory == inode)
@@ -3376,6 +3397,10 @@ impl FileState {
             }
             if let Some(mount) = self.tmpfs_root(directory) {
                 directory = mount.covered;
+                continue;
+            }
+            if let Some(covered) = self.overlay_covered(directory) {
+                directory = covered;
                 continue;
             }
             if directory >= FIRST_INODE

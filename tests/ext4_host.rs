@@ -5386,3 +5386,181 @@ fn tmpfs_writable_upper_layer_supports_upper_work_isolation_xattr_whiteout_and_e
     });
     assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn overlayfs_mount_validates_options_layers_overlap_and_unmount() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    let call = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<HostUser, _>(fs, id, args)
+    };
+
+    // Prepare lower (on RAM), upper/work (on a dedicated tmpfs), and merged mountpoint.
+    for dir in [
+        b"/tmp/ovl_lower\0".as_slice(),
+        b"/tmp/ovl_tmp\0",
+        b"/tmp/ovl_other\0",
+        b"/tmp/ovl_merged\0",
+    ] {
+        HostUser::store(0, dir).unwrap();
+        assert_eq!(call(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    }
+    HostUser::store(0, b"/tmp/ovl_tmp\0").unwrap();
+    HostUser::store(32, b"tmpfs\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 0, 32, 0, 0, 0]), 0);
+    HostUser::store(0, b"/tmp/ovl_other\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 0, 32, 0, 0, 0]), 0);
+    for dir in [
+        b"/tmp/ovl_tmp/upper\0".as_slice(),
+        b"/tmp/ovl_tmp/upper/nested\0",
+        b"/tmp/ovl_tmp/work\0",
+        b"/tmp/ovl_other/work2\0",
+    ] {
+        HostUser::store(0, dir).unwrap();
+        assert_eq!(call(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    }
+    // Create a regular file to test ENOTDIR validation.
+    HostUser::store(0, b"/tmp/ovl_notdir\0").unwrap();
+    let nf = call(&mut files, &mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 57, [nf, 0, 0, 0, 0, 0]), 0);
+
+    let try_mount = |files: &mut vfs::FileState,
+                     fs: &mut Ext4<'_, _>,
+                     target: &[u8],
+                     opts: &[u8],
+                     flags: usize| {
+        HostUser::store(0, b"overlay\0").unwrap();
+        HostUser::store(16, target).unwrap();
+        HostUser::store(64, opts).unwrap();
+        call(files, fs, 40, [0, 16, 0, flags, 64, 0])
+    };
+
+    // Validation failures: missing options, unknown options, multi-lowerdir, non-dir,
+    // missing path, cross-fs upper/work, identical upper/work, overlapping upper/work.
+    assert_eq!(
+        try_mount(&mut files, &mut fs, b"/tmp/ovl_merged\0", b"\0", 0),
+        -22
+    );
+    assert_eq!(
+        try_mount(
+            &mut files,
+            &mut fs,
+            b"/tmp/ovl_merged\0",
+            b"lowerdir=/tmp/ovl_lower,upperdir=/tmp/ovl_tmp/upper,workdir=/tmp/ovl_tmp/work,bogus=1\0",
+            0
+        ),
+        -22
+    );
+    assert_eq!(
+        try_mount(
+            &mut files,
+            &mut fs,
+            b"/tmp/ovl_merged\0",
+            b"lowerdir=/tmp/ovl_lower:/tmp,upperdir=/tmp/ovl_tmp/upper,workdir=/tmp/ovl_tmp/work\0",
+            0
+        ),
+        -22
+    );
+    assert_eq!(
+        try_mount(
+            &mut files,
+            &mut fs,
+            b"/tmp/ovl_merged\0",
+            b"lowerdir=/tmp/ovl_missing,upperdir=/tmp/ovl_tmp/upper,workdir=/tmp/ovl_tmp/work\0",
+            0
+        ),
+        -2
+    );
+    assert_eq!(
+        try_mount(
+            &mut files,
+            &mut fs,
+            b"/tmp/ovl_merged\0",
+            b"lowerdir=/tmp/ovl_notdir,upperdir=/tmp/ovl_tmp/upper,workdir=/tmp/ovl_tmp/work\0",
+            0
+        ),
+        -20
+    );
+    assert_eq!(
+        try_mount(
+            &mut files,
+            &mut fs,
+            b"/tmp/ovl_merged\0",
+            b"lowerdir=/tmp/ovl_lower,upperdir=/tmp/ovl_tmp/upper,workdir=/tmp/ovl_other/work2\0",
+            0
+        ),
+        -22
+    );
+    assert_eq!(
+        try_mount(
+            &mut files,
+            &mut fs,
+            b"/tmp/ovl_merged\0",
+            b"lowerdir=/tmp/ovl_lower,upperdir=/tmp/ovl_tmp/upper,workdir=/tmp/ovl_tmp/upper\0",
+            0
+        ),
+        -22
+    );
+    assert_eq!(
+        try_mount(
+            &mut files,
+            &mut fs,
+            b"/tmp/ovl_merged\0",
+            b"lowerdir=/tmp/ovl_lower,upperdir=/tmp/ovl_tmp/upper,workdir=/tmp/ovl_tmp/upper/nested\0",
+            0
+        ),
+        -22
+    );
+
+    // Valid mount succeeds and exposes real overlayfs identity + mountinfo + statfs.
+    let valid_opts =
+        b"lowerdir=/tmp/ovl_lower,upperdir=/tmp/ovl_tmp/upper,workdir=/tmp/ovl_tmp/work\0";
+    assert_eq!(
+        try_mount(&mut files, &mut fs, b"/tmp/ovl_merged\0", valid_opts, 0),
+        0
+    );
+    // Double mount on occupied target returns EBUSY (-16).
+    assert_eq!(
+        try_mount(&mut files, &mut fs, b"/tmp/ovl_merged\0", valid_opts, 0),
+        -16
+    );
+    // Backing tmpfs cannot be unmounted while overlay uses it (EBUSY).
+    HostUser::store(0, b"/tmp/ovl_tmp\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), -16);
+
+    // statfs reports OVERLAYFS_SUPER_MAGIC (0x794c7630).
+    HostUser::store(0, b"/tmp/ovl_merged\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 43, [0, 256, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u64::from_le_bytes(m[256..264].try_into().unwrap()),
+            0x794c_7630
+        );
+    });
+    // /proc/self/mountinfo contains the live overlay entry.
+    HostUser::store(0, b"/proc/self/mountinfo\0").unwrap();
+    let mfd = call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]) as usize;
+    let mlen = call(&mut files, &mut fs, 63, [mfd, 128, 768, 0, 0, 0]) as usize;
+    USER.with_borrow(|m| {
+        let text = core::str::from_utf8(&m[128..128 + mlen]).unwrap();
+        assert!(text.contains("/tmp/ovl_merged rw - overlay overlay rw,lowerdir=/tmp/ovl_lower,upperdir=/tmp/ovl_tmp/upper,workdir=/tmp/ovl_tmp/work\n"), "{text}");
+    });
+    assert_eq!(call(&mut files, &mut fs, 57, [mfd, 0, 0, 0, 0, 0]), 0);
+
+    // Unmount succeeds, cleans workdir/work, and allows re-mount and backing tmpfs unmount.
+    HostUser::store(0, b"/tmp/ovl_merged\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        try_mount(&mut files, &mut fs, b"/tmp/ovl_merged\0", valid_opts, 0),
+        0
+    );
+    HostUser::store(0, b"/tmp/ovl_merged\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(0, b"/tmp/ovl_tmp\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+}
