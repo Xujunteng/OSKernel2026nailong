@@ -507,3 +507,8 @@
 
 - #60 2dd2300 上的 vfs.rs、fifo.rs、ram.rs 接入目录写入和搜索、文件读写与截断、O_PATH、O_NOATIME、创建时 fsuid/fsgid、umask、SGID 继承。为设备 mknod 在 common/linux_credentials.rs 的既有能力集增加 CAP_MKNOD，供 B 评审。
 - creation_identity_and_open_dac 通过，包括用户读取公开配置、拒绝截断、拒绝创建设备和 SGID 继承。VFAT 仍使用挂载级属主。下一步 chmod/chown。
+
+## 阶段二十四 B · 元数据修改
+
+- #60 2dd2300 的 CAP_CHOWN、CAP_FOWNER、CAP_FSETID 接入 permissions.rs。先校验改属主和组权限，再复用 RAM 的 -1 保留、特殊位清理、ctime 和成功通知。保留 O_PATH、空路径和不跟随链接分支。
+- attribute_ownership 定向通过，覆盖拒绝、组范围、特殊位和能力。下一步 sticky 目录与硬链接。

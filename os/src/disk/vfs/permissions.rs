@@ -48,21 +48,33 @@ impl FileState {
             return Err(EROFS);
         }
         let now = U::realtime();
-        // Both suites currently run with root credentials (UID/GID 0).
+        use crate::linux_credentials::{CAP_CHOWN, CAP_FSETID};
         if matches!(id, 54 | 55) {
             let (uid, gid) = if id == 54 {
                 (third, fourth)
             } else {
                 (path, third)
             };
-            self.ram
-                .borrow_mut()
-                .chown(node.inode, uid as u32, gid as u32, now)?;
+            let (uid, gid) = (uid as u32, gid as u32);
+            if !self.credentials.capable(CAP_CHOWN)
+                && (node.uid != self.credentials.uid.fs
+                    || (uid != u32::MAX && uid != node.uid)
+                    || (gid != u32::MAX && gid != node.gid && !self.in_group(gid)))
+            {
+                return Err(-1);
+            }
+            self.ram.borrow_mut().chown(node.inode, uid, gid, now)?;
         } else {
             if node.is_symlink() {
                 return Err(EOPNOTSUPP);
             }
-            let mode = if id == 52 { path } else { third };
+            if !self.owns_or_capable(node.uid) {
+                return Err(-1);
+            }
+            let mut mode = if id == 52 { path } else { third };
+            if !self.in_group(node.gid) && !self.credentials.capable(CAP_FSETID) {
+                mode &= !0o2000;
+            }
             self.ram.borrow_mut().chmod(node.inode, mode as u16, now)?;
         }
         self.notify_ram_inode(node.inode, super::inotify::IN_ATTRIB, node.is_directory());
