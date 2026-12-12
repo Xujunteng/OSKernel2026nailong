@@ -4969,3 +4969,72 @@ fn config_keeps_lower_entries_and_rejects_invalid_parent() {
     USER.with_borrow(|m| assert!(m[256..256 + n as usize].windows(4).any(|w| w == b"new\0")));
     assert_eq!(image.0, original);
 }
+
+#[test]
+fn fd_table_expands_sparsely_to_1024_and_reclaims_chunks() {
+    use vfs::User;
+    assert!(vfs::MAX_FDS >= 1024);
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    assert_eq!(files.active_high_fd_chunks(), 0);
+
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"/tmp/hi_fd\0").unwrap();
+    let fd = files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]);
+    assert_eq!(fd, 3);
+    assert_eq!(files.active_high_fd_chunks(), 0);
+
+    // Sparse dup3 to fd 1000 allocates only a single 64-entry high chunk.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 24, [3, 1000, 0, 0, 0, 0]),
+        1000
+    );
+    assert_eq!(files.active_high_fd_chunks(), 1);
+    HostUser::store(64, b"hello1000").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [1000, 64, 9, 0, 0, 0]),
+        9
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 67, [3, 128, 9, 0, 0, 0]),
+        9
+    );
+    USER.with_borrow(|m| assert_eq!(&m[128..137], b"hello1000"));
+
+    // Boundary check: fd 1023 succeeds, fd 1024 is rejected with EBADF.
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 24, [3, 1023, 0, 0, 0, 0]),
+        1023
+    );
+    assert_eq!(files.active_high_fd_chunks(), 1);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 24, [3, 1024, 0, 0, 0, 0]),
+        -9
+    );
+
+    // Fork copies only allocated chunks and preserves independent lifetime.
+    files.fork_process(10, 11).unwrap();
+    files.select_process(11).unwrap();
+    assert_eq!(files.active_high_fd_chunks(), 1);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 67, [1000, 160, 9, 0, 0, 0]),
+        9
+    );
+    USER.with_borrow(|m| assert_eq!(&m[160..169], b"hello1000"));
+    files.exit_process(11);
+
+    files.select_process(10).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [1000, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.active_high_fd_chunks(), 1);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [1023, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.active_high_fd_chunks(), 0);
+}
