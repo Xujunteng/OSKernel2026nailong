@@ -209,7 +209,7 @@ impl Tasks<'_> {
             // Keep its deadline until this task actually takes a signal.
             State::ClockSleep { .. } => return,
             State::Futex { .. } | State::Sleeping(_) => task.context.regs[4] = -4isize as usize,
-            State::PipeWait(_) | State::Waiting => {
+            State::PipeWait(_) | State::LocalIoWait(_) | State::Waiting => {
                 if self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0 {
                     task.complete_syscall(-4);
                 }

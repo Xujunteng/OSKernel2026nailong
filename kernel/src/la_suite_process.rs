@@ -68,6 +68,7 @@ enum State {
         remaining: usize,
     },
     PipeWait(u64),
+    LocalIoWait(crate::vfs::LocalFdWait),
     RecordLockWait(u64),
     LeaseWait {
         seen: u64,
@@ -353,6 +354,7 @@ impl<'a> Tasks<'a> {
                 | State::Sleeping(_)
                 | State::ClockSleep { .. }
                 | State::PipeWait(_)
+                | State::LocalIoWait(_)
                 | State::RecordLockWait(_)
                 | State::LeaseWait { .. }
                 | State::SignalSuspend { .. }
@@ -426,7 +428,12 @@ impl<'a> Tasks<'a> {
             return Some(Dispatch {
                 slot,
                 queue: DispatchQueue::Other,
-                preempt: true,
+                // A signal to another process must not cost the sender an
+                // entire ordinary rotation for each kill(2). Keep the current
+                // bounded slice, unless a FIFO task or group exit needs it.
+                preempt: self.slots[slot].group == self.slots[self.active].group
+                    || self.slots[self.active].scheduling.priority != 0
+                    || self.next_fifo_ready().is_some(),
                 deadline: u64::MAX,
             });
         }
@@ -553,6 +560,12 @@ impl<'a> Tasks<'a> {
                     }
                 }
                 State::PipeWait(seen) | State::RecordLockWait(seen) => seen != io_generation,
+                State::LocalIoWait(mut wait) => {
+                    // Unrelated pipes must not put this waiter back on the run queue.
+                    let ready = wait.changed(files);
+                    task.state = State::LocalIoWait(wait);
+                    ready
+                }
                 State::LeaseWait { seen, deadline } => seen != io_generation || deadline <= now,
                 _ => false,
             };
@@ -1393,6 +1406,8 @@ pub(super) fn run(
                             seen: generation,
                             deadline: constant_clock::ticks().saturating_add(ticks),
                         }
+                    } else if let Some(wait) = fs.descriptors.local_io_wait(id, args[0]) {
+                        State::LocalIoWait(wait)
                     } else {
                         State::PipeWait(generation)
                     };
