@@ -517,3 +517,8 @@
 
 - #59 6726734，blocks.rs、mount.rs、vfs.rs、maps.rs 共用 DeviceNumber，区分 st_dev 与节点 rdev，statx 提供与 fdinfo 一致的挂载 ID。mounted_device_identity 使用独立 MBR 辅助镜像验证主盘 252:0 和分区 252:17 的 stat、statx、mountinfo。
 - LA official Clippy 和 RV official cargo check 通过。RV Clippy 被 #59 virtio_blk.rs:58 的 EMPTY_DMA 大数组常量诊断阻塞，驱动留给 A。下一步核对 inotify07/08。
+
+## 阶段二十六至二十九 · 双盘来宾证据
+
+- #59 6726734 上的 2d79eb7。tests/fixtures/c_aux_vfs_probe.rs 使用独立 EXT4 主镜像和 MBR/FAT32 辅助镜像。QEMU 9.2.1 RV（串口 OpenSBI v1.7）与 LA 各执行一次用户探针并退出 0。验证主盘裸写拒绝、缺分区、跨扇区读写和宿主标记、分区容量和设备号、挂载写文件、忙卸载及 IN_UNMOUNT 后 IN_IGNORED。此分支使用 #54 至 6d1e91e 的事件代码。
+- 用 python3 scripts/test-c-aux-vfs.py rv 或 la 加新输出目录复现。RV 设 SBI=/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin。嵌套工作树的 LA 构建曾因父子 .cargo 重复传入链接脚本导致 ELF 加载失败，改用仓库外独立源码目录通过。未使用比赛盘或运行 LTP。
