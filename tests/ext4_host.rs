@@ -4899,3 +4899,24 @@ fn inotify_unmount_scope_and_order() {
     assert_eq!(call(28, [3, 2, 0, 0, 0, 0]), -22);
     assert_eq!(call(28, [3, 1, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn drop_dentries_keeps_watches() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/file\0").unwrap();
+    HostUser::store(32, b"/proc/sys/vm/drop_caches\0").unwrap();
+    HostUser::store(80, b"2\n").unwrap();
+    let mut call = |id, args| f.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(26, [0o4000, 0, 0, 0, 0, 0]), 3);
+    assert_eq!(call(27, [3, 16, 32, 0, 0, 0]), 1);
+    assert_eq!(call(56, [cwd, 32, 1, 0, 0, 0]), 4);
+    assert_eq!(call(64, [4, 80, 2, 0, 0, 0]), 2);
+    assert_eq!(call(56, [cwd, 16, 0, 0, 0, 0]), 5);
+    assert_eq!(call(63, [3, 256, 128, 0, 0, 0]), 16);
+    USER.with_borrow(|m| assert_eq!(&m[256..264], &[1, 0, 0, 0, 32, 0, 0, 0]));
+}

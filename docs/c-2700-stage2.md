@@ -502,3 +502,8 @@
 
 - 独立于 #59/#60，回到 #54 6d1e91e。vfs/inotify.rs 记录 watch 所属文件系统，卸载时原地释放，按 IN_UNMOUNT、IN_IGNORED 顺序派发，防止跨挂载点传播父目录事件。
 - inotify_unmount_scope_and_order 通过，覆盖忙卸载无事件、目录和文件 watch、被覆盖目录 watch 保留。LTP 20240524 的 inotify07、08 还要求 OverlayFS copy-up 和清理目录缓存。下一步处理真实缓存失效。
+
+## 阶段二十九 B · 目录缓存
+
+- #54 的 vfs.rs、procfs.rs 提供 /proc/sys/vm/drop_caches 的目录缓存回收命令 2，实际清空 DirIndex、近期查找和文件元数据缓存，其他未实现命令返回错误。drop_dentries_keeps_watches 宿主断言通过。
+- 对照 LTP 20240524 [inotify07](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/inotify/inotify07.c) 和 [inotify08](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/inotify/inotify08.c)。需 B 提供真实 LTP_DEV 和制盘环境。现有 VFAT 不能提供 OverlayFS 上层所需的目录、权限和扩展属性语义，尚无 overlay 挂载与 copy-up 后端。未运行这两题。

@@ -3229,7 +3229,13 @@ impl FileState {
                 return Ok(0);
             }
             if write && procfs::is_writable_sysctl(inode) {
-                let count = procfs::write_sysctl::<U>(inode, ptr, len, position)?;
+                let count = procfs::write_sysctl::<U>(
+                    inode,
+                    ptr,
+                    len,
+                    position,
+                    self.directory_index.get_mut(),
+                )?;
                 if offset.is_none() {
                     self.files[slot].as_mut().expect("open description").offset += count as u64;
                 }

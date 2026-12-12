@@ -38,7 +38,9 @@ static LEASE_BREAK_TIME_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_LEASE_BREA
 // Reserve one directory and its entries for each valid PID. The range
 // depends on the PID limit, independently of the open file-table capacity.
 const STRIDE: u32 = 12;
-const PID_FIRST: u32 = INOTIFY_MAX_WATCHES - STRIDE * (PROC_PID_MAX as u32 - 1);
+const VM: u32 = INOTIFY_MAX_WATCHES - 1;
+const DROP_CACHES: u32 = VM - 1;
+const PID_FIRST: u32 = DROP_CACHES - STRIDE * (PROC_PID_MAX as u32 - 1);
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
 const EXE: u32 = 3;
@@ -68,7 +70,7 @@ fn dir_inode(pid: u32) -> u32 {
 
 fn pid_entry(inode: u32) -> Option<(u32, u32)> {
     let index = inode.checked_sub(PID_FIRST)?;
-    if inode >= INOTIFY_MAX_WATCHES {
+    if inode >= DROP_CACHES {
         return None;
     }
     Some((index / STRIDE + 1, index % STRIDE))
@@ -154,6 +156,7 @@ pub(super) fn is_writable_sysctl(inode: u32) -> bool {
     matches!(
         inode,
         TAINTED
+            | DROP_CACHES
             | PIPE_MAX_SIZE
             | PIPE_USER_PAGES_SOFT
             | LEASE_BREAK_TIME
@@ -442,6 +445,14 @@ impl Processes {
                 b".." => Ok(ROOT),
                 b"kernel" => Ok(KERNEL),
                 b"fs" => Ok(FS),
+                b"vm" => Ok(VM),
+                _ => Err(ENOENT),
+            };
+        }
+        if parent == VM {
+            return match name {
+                b".." => Ok(SYS),
+                b"drop_caches" => Ok(DROP_CACHES),
                 _ => Err(ENOENT),
             };
         }
@@ -514,6 +525,7 @@ impl Processes {
             SYS => return Ok((b"sys", ROOT)),
             KERNEL => return Ok((b"kernel", SYS)),
             FS => return Ok((b"fs", SYS)),
+            VM => return Ok((b"vm", SYS)),
             INOTIFY_DIR => return Ok((b"inotify", FS)),
             _ => {}
         }
@@ -614,8 +626,9 @@ impl Processes {
     ) -> Result<Metadata> {
         let (mode, links, size) = match inode {
             ROOT => (0o40555, 3, 0),
-            SYS => (0o40555, 4, 0),
-            KERNEL | FS | INOTIFY_DIR => (0o40555, 2, 0),
+            SYS => (0o40555, 5, 0),
+            DROP_CACHES => (0o100200, 1, 0),
+            KERNEL | FS | VM | INOTIFY_DIR => (0o40555, 2, 0),
             MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION => (0o100444, 1, 0),
             TAINTED
             | PIPE_MAX_SIZE
@@ -675,6 +688,9 @@ impl Processes {
         output: &mut [u8],
         memory: impl FnOnce() -> super::memory::MemoryPages,
     ) -> Result<usize> {
+        if inode == DROP_CACHES {
+            return Err(-13);
+        }
         let mut text = [0; 512]; // Bounded proc records, including one online CPU.
         let data = if matches!(
             inode,
@@ -716,7 +732,7 @@ impl Processes {
             .unwrap();
             let len = out.len;
             &text[..len]
-        } else if matches!(inode, ROOT | SYS | KERNEL | FS | INOTIFY_DIR) {
+        } else if matches!(inode, ROOT | SYS | KERNEL | FS | VM | INOTIFY_DIR) {
             return Err(EISDIR);
         } else {
             let (pid, entry) = pid_entry(inode).ok_or(ENOENT)?;
@@ -776,6 +792,13 @@ impl Processes {
                 (ROOT, 4, b"..", true),
                 (KERNEL, 4, b"kernel", true),
                 (FS, 4, b"fs", true),
+                (VM, 4, b"vm", true),
+            ]
+        } else if dir == VM {
+            &[
+                (VM, 4, b".", true),
+                (SYS, 4, b"..", true),
+                (DROP_CACHES, 8, b"drop_caches", true),
             ]
         } else if dir == KERNEL {
             &[
@@ -881,6 +904,7 @@ pub(super) fn write_sysctl<U: super::User>(
     ptr: usize,
     len: usize,
     offset: u64,
+    cache: &mut super::DirIndex,
 ) -> Result<usize> {
     // A numeric sysctl consumes a whole value at the start of the file.
     let mut buf = [0; 64];
@@ -893,6 +917,11 @@ pub(super) fn write_sysctl<U: super::User>(
         .and_then(|text| text.trim_ascii().parse::<usize>().ok())
         .ok_or(super::EINVAL)?;
     match inode {
+        DROP_CACHES => match value {
+            2 => cache.invalidate(),
+            1 | 3 | 4 => return Err(-95),
+            _ => return Err(super::EINVAL),
+        },
         TAINTED => {
             TAINT.fetch_or(value, Ordering::Relaxed);
         }
@@ -1485,6 +1514,8 @@ impl FileState {
             CPUINFO => out.append(b"/proc/cpuinfo"),
             VERSION => out.append(b"/proc/version"),
             SYS => out.append(b"/proc/sys"),
+            VM => out.append(b"/proc/sys/vm"),
+            DROP_CACHES => out.append(b"/proc/sys/vm/drop_caches"),
             KERNEL => out.append(b"/proc/sys/kernel"),
             PID_MAX => out.append(b"/proc/sys/kernel/pid_max"),
             TAINTED => out.append(b"/proc/sys/kernel/tainted"),
