@@ -216,12 +216,19 @@ impl SocketFile {
     }
 
     pub(super) fn events(self) -> (u16, u16) {
-        let (read, write, hup, error) = match self.kind {
-            Kind::Datagram => (udp::readable(self.id), udp::writable(self.id), false, false),
+        let (read, write, rdhup, hup, error) = match self.kind {
+            Kind::Datagram => (
+                udp::readable(self.id),
+                udp::writable(self.id),
+                false,
+                false,
+                false,
+            ),
             Kind::Stream => tcp::events(self.id),
         };
         let ready = (u16::from(read) * (super::POLLIN | super::POLLRDNORM))
-            | (u16::from(write) * (super::POLLOUT | super::POLLWRNORM));
+            | (u16::from(write) * (super::POLLOUT | super::POLLWRNORM))
+            | (u16::from(rdhup) * super::POLLRDHUP);
         (
             ready,
             (u16::from(hup) * super::POLLHUP) | (u16::from(error) * super::POLLERR),

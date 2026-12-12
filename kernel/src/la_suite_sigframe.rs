@@ -12,7 +12,7 @@ const FPU: usize = EXT + 16;
 const END: usize = FPU + 272;
 const FRAME: usize = END + 16;
 const FPU_MAGIC: u32 = 0x4650_5501;
-const RESTORE: usize = STACK_BASE + STACK_BYTES;
+pub(super) const RESTORE: usize = STACK_BASE + STACK_BYTES;
 
 #[repr(align(4096))]
 struct Restorer([u32; PAGE_SIZE / 4]);

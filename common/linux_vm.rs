@@ -172,6 +172,22 @@ impl VmLayout {
             .is_some_and(|page| page & SHARED != 0)
     }
 
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn mapped_pages(&self) -> impl Iterator<Item = (usize, u8, bool, bool)> + '_ {
+        self.pages[..self.pages.len().min(self.limit)]
+            .iter()
+            .enumerate()
+            .filter(|&(_, &flags)| flags & OCCUPIED != 0)
+            .map(|(index, &flags)| {
+                (
+                    self.base + index * PAGE,
+                    flags & 7,
+                    flags & SHARED != 0,
+                    index < HEAP_PAGES,
+                )
+            })
+    }
+
     /// Linux returns the old break on failure. Growth within the current page
     /// changes the byte-granular break without discarding live bytes there.
     pub fn brk(

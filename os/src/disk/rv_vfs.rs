@@ -14,8 +14,10 @@ use crate::task::{WaitQueue, current_user_token};
 use crate::timer;
 use lazy_static::lazy_static;
 
+const EPOLL_PWAIT: usize = 22;
 const PSELECT6: usize = 72;
 const PPOLL: usize = 73;
+const EPOLL_PWAIT2: usize = 441;
 const EINTR: isize = -4;
 const EINVAL: isize = -22;
 const EPIPE: isize = -32;
@@ -164,7 +166,7 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     {
         return Some(value);
     }
-    if matches!(id, PSELECT6 | PPOLL) {
+    if matches!(id, PSELECT6 | PPOLL | EPOLL_PWAIT | EPOLL_PWAIT2) {
         return Some(wait_fds(id, args).unwrap_or_else(|error| error));
     }
     FileState::handles(id).then(|| file_transfer(id, args).unwrap_or_else(|error| error))
@@ -172,23 +174,39 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
 
 fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {
     let [nfds, r, w, e, time, sigarg] = args;
-    let (select, timeout, sigmask, sigsetsize) = if id == PSELECT6 {
+    let is_epoll = matches!(id, EPOLL_PWAIT | EPOLL_PWAIT2);
+    let (select, timeout, duration, sigmask, sigsetsize) = if id == PSELECT6 {
         let (mask, size) = Select::signal_arg::<UserMemory>(sigarg)?;
+        let duration = FileState::poll_timeout::<UserMemory>(time)?;
         (
             Some(Select::load::<UserMemory>(nfds, [r, w, e])?),
             time,
+            duration,
             mask,
             size,
         )
-    } else {
+    } else if id == PPOLL {
         // Linux ppoll takes an unsigned int count and checks it before user pointers.
         args[1] = args[1] as u32 as usize;
         if args[1] > UserMemory::nofile_limit() {
             return Err(EINVAL);
         }
-        (None, args[2], args[3], args[4])
+        let duration = FileState::poll_timeout::<UserMemory>(args[2])?;
+        (None, args[2], duration, args[3], args[4])
+    } else {
+        let maxevents = args[2] as i32;
+        if maxevents <= 0 {
+            return Err(EINVAL);
+        }
+        args[2] = maxevents as usize;
+        let duration = if id == EPOLL_PWAIT {
+            let ms = args[3] as i32;
+            (ms >= 0).then(|| core::time::Duration::from_millis(ms as u64))
+        } else {
+            FileState::poll_timeout::<UserMemory>(args[3])?
+        };
+        (None, 0, duration, args[4], args[5])
     };
-    let duration = FileState::poll_timeout::<UserMemory>(timeout)?;
     let start = timer::get_time();
     let frequency = timer::frequency() as u128;
     let deadline = duration.map(|limit| {
@@ -196,10 +214,10 @@ fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {
         (start as u128 + ticks).min(usize::MAX as u128) as usize
     });
     let old_mask = signals::begin_poll_mask(sigmask, sigsetsize)?;
-    let result = poll_until(select.as_ref(), args, deadline);
+    let result = poll_until(select.as_ref(), is_epoll, args, deadline);
     signals::end_poll_mask(old_mask, result == Err(EINTR));
 
-    if let Some(limit) = duration {
+    if !is_epoll && let Some(limit) = duration {
         let elapsed_ticks = timer::get_time().saturating_sub(start) as u128;
         let nanos = limit
             .as_nanos()
@@ -216,20 +234,33 @@ fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {
 
 fn poll_until(
     select: Option<&Select>,
+    is_epoll: bool,
     args: [usize; 6],
     deadline: Option<usize>,
 ) -> Result<isize, isize> {
     loop {
         let expired = deadline.is_some_and(|end| timer::get_time() >= end);
         let interrupted = signals::current_has_deliverable();
-        let (ready, sockets, generation) = with_process_files(|files| {
+        let (ready, sockets, generation, timerfd_wait_ns) = with_process_files(|files| {
             let (ready, sockets) = if let Some(select) = select {
                 // Keep the supplied fd sets untouched on EINTR.
                 select.ready::<UserMemory>(files, expired && !interrupted)?
+            } else if is_epoll {
+                files.epoll_ready::<UserMemory>(
+                    args[0],
+                    args[1],
+                    args[2],
+                    expired || interrupted,
+                )?
             } else {
                 files.poll_ready::<UserMemory>(args[0], args[1], expired || interrupted)?
             };
-            Ok((ready, sockets, files.pipe_generation()))
+            let timerfd_wait_ns = if ready.is_none() {
+                files.next_timerfd_wait_ns()
+            } else {
+                None
+            };
+            Ok((ready, sockets, files.pipe_generation(), timerfd_wait_ns))
         })?;
         if ready.unwrap_or(0) == 0 && interrupted {
             return Err(EINTR);
@@ -237,11 +268,16 @@ fn poll_until(
         if let Some(count) = ready {
             return Ok(count as isize);
         }
-        let wake_at = if sockets {
+        let mut wake_at = if sockets {
             Some(network_deadline(deadline))
         } else {
             deadline
         };
+        if let Some(rem_ns) = timerfd_wait_ns {
+            let ticks = (u128::from(rem_ns) * timer::frequency() as u128).div_ceil(1_000_000_000);
+            let tfd_wake = (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize;
+            wake_at = Some(wake_at.map_or(tfd_wake, |cur| cur.min(tfd_wake)));
+        }
         park_file_waiter(generation, wake_at);
     }
 }
@@ -277,12 +313,19 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     loop {
         let (result, before, after, truncation, lease_deadline) = with_files(|files, fs| {
             let before = files.pipe_generation();
-            if files.needs_proc_snapshot(id, args[0]) {
+            if files.needs_proc_snapshot(id, args) {
                 crate::task::disk_suite::usage::publish_proc_stats(files);
             }
+            if let Some(pid) = files.proc_maps_request(id, args) {
+                files.set_proc_maps(pid, crate::task::disk_suite::proc_maps(pid));
+            }
             let result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
-            let lease_deadline = if result.is_none() && matches!(id, 45 | 56) {
-                files.next_lease_deadline_ns()
+            let wait_rem_ns = if result.is_none() && matches!(id, 45 | 56) {
+                files
+                    .next_lease_deadline_ns()
+                    .map(|deadline_ns| deadline_ns.saturating_sub(timer::realtime_ns()))
+            } else if result.is_none() && matches!(id, 63 | 65) {
+                files.timerfd_wait_ns(args[0])
             } else {
                 None
             };
@@ -291,7 +334,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                 before,
                 files.pipe_generation(),
                 files.take_file_truncation(),
-                lease_deadline,
+                wait_rem_ns,
             ))
         })?;
         if let Some((file, first)) = truncation {
@@ -315,9 +358,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
             // according to the action of the signal actually delivered.
             return Err(signals::ERESTARTSYS);
         }
-        let wake_at = lease_deadline.map(|deadline_ns| {
-            let now_ns = timer::realtime_ns();
-            let rem_ns = deadline_ns.saturating_sub(now_ns);
+        let wake_at = lease_deadline.map(|rem_ns| {
             let ticks = (u128::from(rem_ns) * timer::frequency() as u128).div_ceil(1_000_000_000);
             (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize
         });
@@ -442,13 +483,16 @@ pub(crate) fn exec_identity(path: &str) -> Result<super::vfs::ExecIdentity, isiz
     with_files(|files, fs| files.exec_identity(fs, path))
 }
 
-pub(crate) fn commit_exec(identity: super::vfs::ExecIdentity) {
+pub(crate) fn commit_exec(
+    identity: super::vfs::ExecIdentity,
+    interpreter: Option<super::vfs::ExecIdentity>,
+) {
     // Resolution selected the current PID (or the fresh boot table). Image
     // preparation never schedules, so committing the identity and fd flags
     // together cannot affect a different process.
     let mut files = FILES.exclusive_access();
     let before = files.pipe_generation();
-    files.set_exec_identity(identity);
+    files.set_exec_identity(identity, interpreter);
     files.close_on_exec();
     let after = files.pipe_generation();
     drop(files);

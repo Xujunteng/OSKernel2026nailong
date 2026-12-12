@@ -184,6 +184,12 @@ pub(super) struct SegmentPage {
     _segment: Arc<Segment>,
 }
 
+impl SegmentPage {
+    pub(super) fn maps_identity(&self) -> (u32, u32) {
+        (self._segment.id as u32, self._segment.key() as u32)
+    }
+}
+
 impl Attachment {
     pub(super) fn pages(&self) -> impl ExactSizeIterator<Item = SegmentPage> + '_ {
         self.segment.frames.iter().map(|frame| SegmentPage {

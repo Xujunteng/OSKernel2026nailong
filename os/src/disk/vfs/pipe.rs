@@ -21,8 +21,8 @@ const MAX_CAPACITY: usize = 32 << 20;
 struct Queue {
     members: u16,
     fifo: Option<Fifo>,
-    reader: bool,
-    writer: bool,
+    readers: u16,
+    writers: u16,
     peer_reset: bool,
     packet_mode: bool,
     capacity: usize,
@@ -36,8 +36,8 @@ impl Queue {
     const EMPTY: Self = Self {
         members: 0,
         fifo: None,
-        reader: false,
-        writer: false,
+        readers: 0,
+        writers: 0,
         peer_reset: false,
         packet_mode: false,
         capacity: DEFAULT_CAPACITY,
@@ -79,6 +79,7 @@ pub(super) struct Pipes {
     // Poll observes readiness, including close and peer reset, rather than
     // each successful transfer while the same endpoint remains ready.
     pub(super) poll_generation: u64,
+    pub(super) write_generation: u64,
 }
 
 pub(super) enum IoError {
@@ -100,6 +101,7 @@ impl Pipes {
             queues: [const { Queue::EMPTY }; SLOTS],
             generation: 0,
             poll_generation: 0,
+            write_generation: 0,
         }
     }
 
@@ -108,8 +110,8 @@ impl Pipes {
             queue.release_pages(ram);
             queue.members = 0;
             queue.fifo = None;
-            queue.reader = false;
-            queue.writer = false;
+            queue.readers = 0;
+            queue.writers = 0;
             queue.peer_reset = false;
             queue.packet_mode = false;
             queue.capacity = DEFAULT_CAPACITY;
@@ -128,8 +130,8 @@ impl Pipes {
         assert_eq!(queue.members, 0);
         debug_assert!(queue.pages.is_empty());
         queue.members = 2;
-        queue.reader = true;
-        queue.writer = true;
+        queue.readers = 1;
+        queue.writers = 1;
         queue.peer_reset = false;
         queue.packet_mode = packet_mode;
         queue.capacity = DEFAULT_CAPACITY;
@@ -223,7 +225,7 @@ impl Pipes {
             .queues
             .iter()
             .position(|queue| queue.fifo.as_ref().is_some_and(|fifo| fifo.inode == inode));
-        if access == 1 && nonblock && existing.is_none_or(|index| !self.queues[index].reader) {
+        if access == 1 && nonblock && existing.is_none_or(|index| self.queues[index].readers == 0) {
             return Err(-6); // ENXIO
         }
         let index = if let Some(index) = existing {
@@ -262,7 +264,7 @@ impl Pipes {
             }
         }
         queue.members += 1;
-        [queue.reader, queue.writer] = fifo.open.map(|count| count != 0);
+        [queue.readers, queue.writers] = fifo.open;
         self.generation = self.generation.wrapping_add(1);
         self.poll_generation = self.poll_generation.wrapping_add(1);
         Ok((end, connected || nonblock || access == 2))
@@ -284,7 +286,7 @@ impl Pipes {
                 fifo.open[side] -= 1;
             }
         }
-        [queue.reader, queue.writer] = fifo.open.map(|count| count != 0);
+        [queue.readers, queue.writers] = fifo.open;
         queue.members -= 1;
         if queue.members == 0 {
             queue.fifo = None;
@@ -294,6 +296,7 @@ impl Pipes {
         }
         self.generation = self.generation.wrapping_add(1);
         self.poll_generation = self.poll_generation.wrapping_add(1);
+        self.write_generation = self.write_generation.wrapping_add(1);
     }
 
     pub(super) fn fifo_events(&self, end: FifoEnd) -> (u16, u16) {
@@ -312,9 +315,33 @@ impl Pipes {
         (ready, always)
     }
 
-    pub(super) fn close(&mut self, ram: &mut Ram, index: usize, reader: bool) {
-        self.shutdown(index, reader);
+    pub(super) fn reopen(&mut self, index: usize, reader: bool) {
         let queue = &mut self.queues[index];
+        queue.members += 1;
+        if reader {
+            queue.readers += 1;
+        } else {
+            queue.writers += 1;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.poll_generation = self.poll_generation.wrapping_add(1);
+    }
+
+    pub(super) fn close(&mut self, ram: &mut Ram, index: usize, reader: bool) {
+        let queue = &mut self.queues[index];
+        let count = if reader {
+            &mut queue.readers
+        } else {
+            &mut queue.writers
+        };
+        if *count != 0 {
+            *count -= 1;
+            if *count == 0 {
+                self.generation = self.generation.wrapping_add(1);
+                self.poll_generation = self.poll_generation.wrapping_add(1);
+                self.write_generation = self.write_generation.wrapping_add(1);
+            }
+        }
         queue.members -= 1;
         if queue.members == 0 {
             queue.release_pages(ram);
@@ -325,15 +352,16 @@ impl Pipes {
 
     pub(super) fn shutdown(&mut self, index: usize, reader: bool) {
         let queue = &mut self.queues[index];
-        let open = if reader {
-            &mut queue.reader
+        let count = if reader {
+            &mut queue.readers
         } else {
-            &mut queue.writer
+            &mut queue.writers
         };
-        if *open {
-            *open = false;
+        if *count != 0 {
+            *count = 0;
             self.generation = self.generation.wrapping_add(1);
             self.poll_generation = self.poll_generation.wrapping_add(1);
+            self.write_generation = self.write_generation.wrapping_add(1);
         }
     }
 
@@ -382,8 +410,8 @@ impl Pipes {
     pub(super) fn stream_events(&self, receive: usize, send: usize) -> (u16, u16) {
         let rx = &self.queues[receive];
         let tx = &self.queues[send];
-        let read_ended = !rx.reader || !rx.writer;
-        let write_ended = !tx.reader || !tx.writer;
+        let read_ended = rx.readers == 0 || rx.writers == 0;
+        let write_ended = tx.readers == 0 || tx.writers == 0;
         let readable = u16::from(rx.count != 0 || read_ended) * (super::POLLIN | super::POLLRDNORM);
         let writable =
             u16::from(tx.count < tx.capacity || write_ended) * (super::POLLOUT | super::POLLWRNORM);
@@ -398,12 +426,21 @@ impl Pipes {
         if read {
             (
                 u16::from(queue.count != 0) * (super::POLLIN | super::POLLRDNORM),
-                if queue.writer { 0 } else { super::POLLHUP },
+                if queue.writers != 0 {
+                    0
+                } else {
+                    super::POLLHUP
+                },
             )
         } else {
             (
-                u16::from(queue.count < queue.capacity) * (super::POLLOUT | super::POLLWRNORM),
-                if queue.reader { 0 } else { super::POLLERR },
+                u16::from(queue.capacity.saturating_sub(queue.count) >= PIPE_BUF)
+                    * (super::POLLOUT | super::POLLWRNORM),
+                if queue.readers != 0 {
+                    0
+                } else {
+                    super::POLLERR
+                },
             )
         }
     }
@@ -426,7 +463,7 @@ impl Pipes {
             queue.count
         };
         let count = output.len().min(available);
-        if count == 0 && !output.is_empty() && queue.reader && queue.writer {
+        if count == 0 && !output.is_empty() && queue.readers != 0 && queue.writers != 0 {
             return if nonblock {
                 Err(EAGAIN.into())
             } else {
@@ -458,7 +495,7 @@ impl Pipes {
             count
         };
         assert!(discard <= queue.count);
-        let was_full = queue.count >= queue.capacity;
+        let was_full = queue.capacity.saturating_sub(queue.count) < PIPE_BUF;
         queue.count -= discard;
         queue.head_off += discard;
         while queue.head_off >= BLOCK {
@@ -488,7 +525,7 @@ impl Pipes {
             return Ok(0);
         }
         let queue = &mut self.queues[index];
-        if !queue.reader || !queue.writer {
+        if queue.readers == 0 || queue.writers == 0 {
             return Err(EPIPE.into());
         }
         let available = queue.capacity.saturating_sub(queue.count);
@@ -550,18 +587,43 @@ impl Pipes {
                 rem -= pkt;
             }
         }
-        if was_empty || queue.count >= queue.capacity {
+        if was_empty || queue.capacity.saturating_sub(queue.count) < PIPE_BUF {
             self.poll_generation = self.poll_generation.wrapping_add(1);
         }
         self.generation = self.generation.wrapping_add(1);
+        self.write_generation = self.write_generation.wrapping_add(1);
         Ok(count)
     }
 
     pub(super) fn has_reader(&self, index: usize) -> bool {
-        self.queues[index].reader
+        self.queues[index].readers != 0
     }
 
     pub(super) fn has_writer(&self, index: usize) -> bool {
-        self.queues[index].writer
+        self.queues[index].writers != 0
+    }
+
+    pub(super) fn peek_at(&self, ram: &Ram, index: usize, skip: usize, output: &mut [u8]) -> usize {
+        let queue = &self.queues[index];
+        let avail = queue.count.saturating_sub(skip);
+        let target = avail.min(output.len());
+        if target == 0 {
+            return 0;
+        }
+        let abs_start = queue.head_off + skip;
+        let mut page_idx = abs_start / BLOCK;
+        let mut off = abs_start % BLOCK;
+        let mut copied = 0;
+        while copied < target {
+            let slot = queue.pages[page_idx];
+            let chunk = (BLOCK - off).min(target - copied);
+            ram.edit_pipe_page(slot, |page| {
+                output[copied..copied + chunk].copy_from_slice(&page[off..off + chunk]);
+            });
+            copied += chunk;
+            page_idx += 1;
+            off = 0;
+        }
+        copied
     }
 }

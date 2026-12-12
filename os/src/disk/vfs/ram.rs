@@ -7,6 +7,42 @@ use core::cell::{Ref, RefCell, RefMut, UnsafeCell};
 use core::ops::Range;
 
 pub(super) const BLOCK: usize = 4096;
+pub(super) const F_SEAL_SEAL: u32 = 0x0001;
+pub(super) const F_SEAL_SHRINK: u32 = 0x0002;
+pub(super) const F_SEAL_GROW: u32 = 0x0004;
+pub(super) const F_SEAL_WRITE: u32 = 0x0008;
+pub(super) const F_SEAL_FUTURE_WRITE: u32 = 0x0010;
+pub(super) const F_SEAL_EXEC: u32 = 0x0020;
+pub(super) const F_SEAL_ALL: u32 =
+    F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_EXEC;
+pub(super) const FS_COMPR_FL: u32 = 0x0000_0004;
+pub(super) const FS_SYNC_FL: u32 = 0x0000_0008;
+pub(super) const FS_IMMUTABLE_FL: u32 = 0x0000_0010;
+pub(super) const FS_APPEND_FL: u32 = 0x0000_0020;
+pub(super) const FS_NODUMP_FL: u32 = 0x0000_0040;
+pub(super) const FS_NOATIME_FL: u32 = 0x0000_0080;
+pub(super) const FS_DIRSYNC_FL: u32 = 0x0001_0000;
+pub(super) const FS_SUPPORTED_FL: u32 = FS_COMPR_FL
+    | FS_SYNC_FL
+    | FS_IMMUTABLE_FL
+    | FS_APPEND_FL
+    | FS_NODUMP_FL
+    | FS_NOATIME_FL
+    | FS_DIRSYNC_FL;
+pub(super) const STATX_ATTR_SUPPORTED: u64 =
+    (FS_COMPR_FL | FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL) as u64;
+const EPERM: isize = -1;
+const EBUSY: isize = -16;
+const EOPNOTSUPP: isize = -95;
+
+#[derive(Clone, Copy)]
+pub(super) enum FallocateMode {
+    Allocate { keep_size: bool },
+    PunchHole,
+    ZeroRange { keep_size: bool },
+    CollapseRange,
+    InsertRange,
+}
 // Bound resident data and pinned disk pages independently of logical file size.
 const PAGE_COUNT: usize = (40 << 20) / BLOCK;
 const MAX_FILE_SIZE: usize = i64::MAX as usize;
@@ -281,8 +317,17 @@ struct PageEntry {
     initialized: bool,
 }
 
+struct XattrEntry {
+    name: Vec<u8>,
+    value: Vec<u8>,
+}
+
 struct Node {
     live: bool,
+    linkable: bool,
+    is_memfd: bool,
+    seals: u32,
+    fs_flags: u32,
     mount: u32,
     location: Dentry,
     mode: u16,
@@ -297,11 +342,16 @@ struct Node {
     times: [(i64, u32); 3],
     // Sorted by logical page. A hole takes no space even near the offset limit.
     pages: Vec<PageEntry>,
+    xattrs: Vec<XattrEntry>,
 }
 
 impl Node {
     const EMPTY: Self = Self {
         live: false,
+        linkable: false,
+        is_memfd: false,
+        seals: 0,
+        fs_flags: 0,
         mount: 0,
         location: Dentry::EMPTY,
         mode: 0,
@@ -315,6 +365,7 @@ impl Node {
         writable_mappings: 0,
         times: [(0, 0); 3],
         pages: Vec::new(),
+        xattrs: Vec::new(),
     };
 
     fn page_index(&self, logical: usize) -> core::result::Result<usize, usize> {
@@ -578,6 +629,145 @@ impl Ram {
         Ok(Self::inode(index))
     }
 
+    pub(super) fn add_tmpfile(
+        &mut self,
+        parent: u32,
+        mode: u16,
+        linkable: bool,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        self.check_parent(parent)?;
+        let mut location = Dentry::new(parent, b"#tmpfile")?;
+        location.linked = false;
+        let mount = self.mount_root(parent);
+        let index = self
+            .nodes
+            .iter()
+            .position(|node| !node.live)
+            .ok_or(ENOSPC)?;
+        self.node_end = self.node_end.max(index + 1);
+        let node = &mut self.nodes[index];
+        node.live = true;
+        node.linkable = linkable;
+        node.mount = mount;
+        node.location = location;
+        node.mode = 0o100000 | (mode & 0o7777);
+        node.links = 0;
+        node.times = [now.unwrap_or_default(); 3];
+        Ok(Self::inode(index))
+    }
+
+    pub(super) fn add_memfd(
+        &mut self,
+        name: &[u8],
+        mode: u16,
+        seals: u32,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        let mut location = Dentry::new(super::ext4::ROOT, name)?;
+        location.linked = false;
+        let index = self
+            .nodes
+            .iter()
+            .position(|node| !node.live)
+            .ok_or(ENOSPC)?;
+        self.node_end = self.node_end.max(index + 1);
+        let node = &mut self.nodes[index];
+        node.live = true;
+        node.linkable = false;
+        node.is_memfd = true;
+        node.seals = seals;
+        node.mount = 0;
+        node.location = location;
+        node.mode = 0o100000 | (mode & 0o7777);
+        node.links = 0;
+        node.times = [now.unwrap_or_default(); 3];
+        Ok(Self::inode(index))
+    }
+
+    pub(super) fn seals(&self, inode: u32) -> Result<u32> {
+        let node = self.get(inode)?;
+        if !node.is_memfd {
+            return Err(EINVAL);
+        }
+        Ok(node.seals)
+    }
+
+    pub(super) fn add_seals(&mut self, inode: u32, seals: u32) -> Result<()> {
+        let index = Self::index(inode)?;
+        let node = &mut self.nodes[index];
+        if !node.live {
+            return Err(ENOENT);
+        }
+        if !node.is_memfd || seals & !F_SEAL_ALL != 0 {
+            return Err(EINVAL);
+        }
+        if node.seals & F_SEAL_SEAL != 0 {
+            return Err(EPERM);
+        }
+        if seals & F_SEAL_WRITE != 0
+            && node.seals & F_SEAL_WRITE == 0
+            && node.writable_mappings != 0
+        {
+            return Err(EBUSY);
+        }
+        node.seals |= seals;
+        Ok(())
+    }
+
+    pub(super) fn has_write_seal(&self, inode: u32) -> bool {
+        self.get(inode)
+            .is_ok_and(|node| node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0)
+    }
+
+    pub(super) fn check_write_seals(&self, inode: u32, offset: u64, len: usize) -> Result<()> {
+        let node = self.get(inode)?;
+        if node.fs_flags & FS_IMMUTABLE_FL != 0
+            || node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+        {
+            return Err(EPERM);
+        }
+        if len != 0 && node.seals & F_SEAL_GROW != 0 {
+            let end = offset.checked_add(len as u64).ok_or(EFBIG)?;
+            if end > node.size as u64 {
+                return Err(EPERM);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn fs_flags(&self, inode: u32) -> Result<u32> {
+        Ok(self.get(inode)?.fs_flags)
+    }
+
+    pub(super) fn set_fs_flags(
+        &mut self,
+        inode: u32,
+        flags: u32,
+        now: Option<(i64, u32)>,
+    ) -> Result<()> {
+        if flags & !FS_SUPPORTED_FL != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        self.get(inode)?;
+        let node = &mut self.nodes[Self::index(inode)?];
+        node.fs_flags = flags;
+        if let Some(now) = now {
+            node.times[2] = now;
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_immutable(&self, inode: u32) -> bool {
+        self.get(inode)
+            .is_ok_and(|node| node.fs_flags & FS_IMMUTABLE_FL != 0)
+    }
+
+    pub(super) fn is_append(&self, inode: u32) -> bool {
+        self.get(inode)
+            .is_ok_and(|node| node.fs_flags & FS_APPEND_FL != 0)
+    }
+
     pub(super) fn mount_root(&self, inode: u32) -> u32 {
         self.get(inode).map_or(0, |node| node.mount)
     }
@@ -684,9 +874,26 @@ impl Ram {
         now: Option<(i64, u32)>,
     ) -> Result<()> {
         self.check_parent(parent)?;
-        let links = self.get(inode)?.links;
+        let (links, linkable) = {
+            let node = self.get(inode)?;
+            if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+                return Err(EPERM);
+            }
+            (node.links, node.linkable)
+        };
         if links == 0 {
-            return Err(ENOENT);
+            if !linkable {
+                return Err(ENOENT);
+            }
+            let location = Dentry::new(parent, name)?;
+            let node = &mut self.nodes[Self::index(inode)?];
+            node.location = location;
+            node.links = 1;
+            node.linkable = false;
+            if let Some(now) = now {
+                node.times[2] = now;
+            }
+            return Ok(());
         }
         let links = links.checked_add(1).ok_or(-31isize)?; // EMLINK
         let alias = Alias {
@@ -886,6 +1093,12 @@ impl Ram {
     pub(super) fn chmod(&mut self, inode: u32, mode: u16, now: Option<(i64, u32)>) -> Result<()> {
         self.get(inode)?;
         let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+            return Err(EPERM);
+        }
+        if node.seals & F_SEAL_EXEC != 0 && ((mode ^ node.mode) & 0o111 != 0) {
+            return Err(EPERM);
+        }
         node.mode = (node.mode & !0o7777) | (mode & 0o7777);
         if let Some(now) = now {
             node.times[2] = now;
@@ -902,6 +1115,9 @@ impl Ram {
     ) -> Result<()> {
         self.get(inode)?;
         let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+            return Err(EPERM);
+        }
         if uid != u32::MAX {
             node.uid = uid;
         }
@@ -927,7 +1143,11 @@ impl Ram {
         changed: (i64, u32),
     ) -> Result<()> {
         self.get(inode)?;
-        let times = &mut self.nodes[Self::index(inode)?].times;
+        let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+            return Err(EPERM);
+        }
+        let times = &mut node.times;
         for (time, update) in times.iter_mut().zip(updates) {
             if let Some(value) = update {
                 *time = value;
@@ -1030,6 +1250,11 @@ impl Ram {
         if !node.live {
             return Err(ENOENT);
         }
+        if node.fs_flags & FS_IMMUTABLE_FL != 0
+            || node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+        {
+            return Err(EPERM);
+        }
         if node.mappings != 0 {
             return Ok(None);
         }
@@ -1041,6 +1266,9 @@ impl Ram {
             return Err(EFBIG);
         }
         let len = len.min(MAX_FILE_SIZE - offset);
+        if node.seals & F_SEAL_GROW != 0 && offset.saturating_add(len) > node.size {
+            return Err(EPERM);
+        }
         let mut done = 0;
         let mut gapped = false;
         while done < len {
@@ -1106,6 +1334,11 @@ impl Ram {
         if !node.live {
             return Err(ENOENT);
         }
+        if node.fs_flags & FS_IMMUTABLE_FL != 0
+            || node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+        {
+            return Err(EPERM);
+        }
         if input.is_empty() {
             return Ok(0);
         }
@@ -1115,6 +1348,9 @@ impl Ram {
         }
         let input = &input[..input.len().min(MAX_FILE_SIZE - offset)];
         let end = offset + input.len();
+        if node.seals & F_SEAL_GROW != 0 && end > node.size {
+            return Err(EPERM);
+        }
         let first = offset / BLOCK;
         let range = first..end.div_ceil(BLOCK);
         let index = if range.len() == 1 {
@@ -1172,30 +1408,164 @@ impl Ram {
         &mut self,
         inode: u32,
         range: Range<u64>,
-        keep_size: bool,
+        mode: FallocateMode,
         now: Option<(i64, u32)>,
-    ) -> Result<()> {
+    ) -> Result<Option<(u64, usize)>> {
         if range.end > MAX_FILE_SIZE as u64 {
             return Err(EFBIG);
         }
         self.get(inode)?;
         let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & FS_IMMUTABLE_FL != 0
+            || (node.fs_flags & FS_APPEND_FL != 0
+                && !matches!(mode, FallocateMode::Allocate { .. }))
+        {
+            return Err(EPERM);
+        }
+        let start = range.start as usize;
         let end = range.end as usize;
-        node.reserve_pages(
-            &mut self.pool,
-            range.start as usize / BLOCK..end.div_ceil(BLOCK),
-        )?;
-        if !keep_size && end > node.size {
-            node.zero_growth_gap(&self.pool, end);
-            node.size = end;
-            if let Some(now) = now {
-                node.times[1] = now;
+        let len = end - start;
+        let mut invalidation = None;
+        match mode {
+            FallocateMode::Allocate { keep_size } => {
+                if !keep_size && end > node.size && node.seals & F_SEAL_GROW != 0 {
+                    return Err(EPERM);
+                }
+                node.reserve_pages(&mut self.pool, start / BLOCK..end.div_ceil(BLOCK))?;
+                if !keep_size && end > node.size {
+                    node.zero_growth_gap(&self.pool, end);
+                    node.size = end;
+                    if let Some(now) = now {
+                        node.times[1] = now;
+                    }
+                }
+            }
+            FallocateMode::PunchHole => {
+                if node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                    return Err(EPERM);
+                }
+                let first_full = start.div_ceil(BLOCK);
+                let last_full = end / BLOCK;
+                if !start.is_multiple_of(BLOCK) {
+                    let page_idx = start / BLOCK;
+                    if let Some(slot) = node.page(page_idx) {
+                        let page_start = start % BLOCK;
+                        let page_end = (end - page_idx * BLOCK).min(BLOCK);
+                        self.pool
+                            .edit(slot, |data| data[page_start..page_end].fill(0));
+                    }
+                }
+                if !end.is_multiple_of(BLOCK) && end / BLOCK != start / BLOCK {
+                    let page_idx = end / BLOCK;
+                    if let Some(slot) = node.page(page_idx) {
+                        self.pool.edit(slot, |data| data[..end % BLOCK].fill(0));
+                    }
+                }
+                if first_full < last_full {
+                    let begin = node.pages.partition_point(|page| page.logical < first_full);
+                    let finish = node.pages.partition_point(|page| page.logical < last_full);
+                    if begin < finish {
+                        for page in node.pages.drain(begin..finish) {
+                            self.pool.retire(page.slot);
+                        }
+                        if node.mappings != 0 {
+                            invalidation = Some((node.mapping_id, first_full * BLOCK));
+                        }
+                    }
+                }
+                if node.pages.is_empty() {
+                    node.pages = Vec::new();
+                }
+                if let Some(now) = now {
+                    node.times[1] = now;
+                }
+            }
+            FallocateMode::ZeroRange { keep_size } => {
+                if node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                    return Err(EPERM);
+                }
+                if !keep_size && end > node.size && node.seals & F_SEAL_GROW != 0 {
+                    return Err(EPERM);
+                }
+                node.reserve_pages(&mut self.pool, start / BLOCK..end.div_ceil(BLOCK))?;
+                let mut pos = start;
+                while pos < end {
+                    let page_idx = pos / BLOCK;
+                    let off = pos % BLOCK;
+                    let count = (end - pos).min(BLOCK - off);
+                    let slot = node.page(page_idx).expect("reserved zero page");
+                    self.pool.edit(slot, |data| data[off..off + count].fill(0));
+                    pos += count;
+                }
+                if !keep_size && end > node.size {
+                    node.zero_growth_gap(&self.pool, end);
+                    node.size = end;
+                }
+                if let Some(now) = now {
+                    node.times[1] = now;
+                }
+            }
+            FallocateMode::CollapseRange => {
+                if node.seals & (F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                    return Err(EPERM);
+                }
+                if !start.is_multiple_of(BLOCK) || !len.is_multiple_of(BLOCK) || end >= node.size {
+                    return Err(EINVAL);
+                }
+                let start_blk = start / BLOCK;
+                let end_blk = end / BLOCK;
+                let delta = end_blk - start_blk;
+                let begin = node.pages.partition_point(|page| page.logical < start_blk);
+                let finish = node.pages.partition_point(|page| page.logical < end_blk);
+                for page in node.pages.drain(begin..finish) {
+                    self.pool.retire(page.slot);
+                }
+                for page in &mut node.pages[begin..] {
+                    page.logical -= delta;
+                }
+                node.size -= len;
+                if node.pages.is_empty() {
+                    node.pages = Vec::new();
+                }
+                if node.mappings != 0 {
+                    invalidation = Some((node.mapping_id, start));
+                }
+                if let Some(now) = now {
+                    node.times[1] = now;
+                }
+            }
+            FallocateMode::InsertRange => {
+                if node.seals & (F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                    return Err(EPERM);
+                }
+                if !start.is_multiple_of(BLOCK) || !len.is_multiple_of(BLOCK) || start >= node.size
+                {
+                    return Err(EINVAL);
+                }
+                let new_size = node
+                    .size
+                    .checked_add(len)
+                    .filter(|&size| size <= MAX_FILE_SIZE)
+                    .ok_or(EFBIG)?;
+                let start_blk = start / BLOCK;
+                let delta = len / BLOCK;
+                let begin = node.pages.partition_point(|page| page.logical < start_blk);
+                for page in &mut node.pages[begin..] {
+                    page.logical += delta;
+                }
+                node.size = new_size;
+                if node.mappings != 0 {
+                    invalidation = Some((node.mapping_id, start));
+                }
+                if let Some(now) = now {
+                    node.times[1] = now;
+                }
             }
         }
         if let Some(now) = now {
             node.times[2] = now;
         }
-        Ok(())
+        Ok(invalidation)
     }
 
     /// Return the mapped file identity and beginning of the invalidated
@@ -1208,6 +1578,15 @@ impl Ram {
         }
         let size = size as usize;
         let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+            return Err(EPERM);
+        }
+        if size < node.size && node.seals & F_SEAL_SHRINK != 0 {
+            return Err(EPERM);
+        }
+        if size > node.size && node.seals & F_SEAL_GROW != 0 {
+            return Err(EPERM);
+        }
         let first = size.div_ceil(BLOCK);
         let invalidation = if size <= node.size {
             let first_removed = node.pages.partition_point(|page| page.logical < first);
@@ -1345,5 +1724,111 @@ impl Ram {
             self.pool.free(page.slot);
         }
         Some(page.inode)
+    }
+
+    pub(super) fn set_xattr(
+        &mut self,
+        inode: u32,
+        name: &[u8],
+        value: &[u8],
+        create_only: bool,
+        replace_only: bool,
+        now: Option<(i64, u32)>,
+    ) -> Result<()> {
+        const EEXIST: isize = -17;
+        const ENODATA: isize = -61;
+        self.get(inode)?;
+        let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+            return Err(EPERM);
+        }
+        let existing = node.xattrs.iter().position(|entry| entry.name == name);
+        match (existing, create_only, replace_only) {
+            (Some(_), true, _) => return Err(EEXIST),
+            (None, _, true) => return Err(ENODATA),
+            (Some(idx), false, _) => {
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(value.len()).map_err(|_| ENOSPC)?;
+                buf.extend_from_slice(value);
+                node.xattrs[idx].value = buf;
+            }
+            (None, _, false) => {
+                let mut key = Vec::new();
+                key.try_reserve_exact(name.len()).map_err(|_| ENOSPC)?;
+                key.extend_from_slice(name);
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(value.len()).map_err(|_| ENOSPC)?;
+                buf.extend_from_slice(value);
+                node.xattrs.try_reserve(1).map_err(|_| ENOSPC)?;
+                node.xattrs.push(XattrEntry {
+                    name: key,
+                    value: buf,
+                });
+            }
+        }
+        if let Some(now) = now {
+            node.times[2] = now;
+        }
+        Ok(())
+    }
+
+    pub(super) fn get_xattr(&self, inode: u32, name: &[u8]) -> Result<&[u8]> {
+        const ENODATA: isize = -61;
+        let node = self.get(inode)?;
+        node.xattrs
+            .iter()
+            .find(|entry| entry.name == name)
+            .map(|entry| entry.value.as_slice())
+            .ok_or(ENODATA)
+    }
+
+    pub(super) fn list_xattr(
+        &self,
+        inode: u32,
+        mut include: impl FnMut(&[u8]) -> bool,
+        mut out: Option<&mut [u8]>,
+    ) -> Result<usize> {
+        const ERANGE: isize = -34;
+        let node = self.get(inode)?;
+        let mut total = 0usize;
+        for entry in &node.xattrs {
+            if !include(&entry.name) {
+                continue;
+            }
+            let need = entry.name.len() + 1;
+            if let Some(buf) = out.as_deref_mut() {
+                if total + need > buf.len() {
+                    return Err(ERANGE);
+                }
+                buf[total..total + entry.name.len()].copy_from_slice(&entry.name);
+                buf[total + entry.name.len()] = 0;
+            }
+            total += need;
+        }
+        Ok(total)
+    }
+
+    pub(super) fn remove_xattr(
+        &mut self,
+        inode: u32,
+        name: &[u8],
+        now: Option<(i64, u32)>,
+    ) -> Result<()> {
+        const ENODATA: isize = -61;
+        self.get(inode)?;
+        let node = &mut self.nodes[Self::index(inode)?];
+        if node.fs_flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+            return Err(EPERM);
+        }
+        let idx = node
+            .xattrs
+            .iter()
+            .position(|entry| entry.name == name)
+            .ok_or(ENODATA)?;
+        node.xattrs.remove(idx);
+        if let Some(now) = now {
+            node.times[2] = now;
+        }
+        Ok(())
     }
 }
