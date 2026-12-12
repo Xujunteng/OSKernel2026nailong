@@ -507,3 +507,8 @@
 
 - #59 6726734 的 Volume 接入 vfs.rs、blocks.rs、rtc.rs。支持顺序与定位读写、扇区读改写、边界短传输、seek、fsync/fdatasync、同步写以及 BLKGETSIZE、BLKGETSIZE64、BLKSSZGET、BLKROGET。
 - block_io_bounds 在独立生成的内存镜像上通过，检查跨扇区邻字节、分区末端、四种 ioctl 和同步入口。未写历史盘。下一步接入 VFAT。
+
+## 阶段二十八 A · 辅助卷挂载
+
+- #59 6726734。mount.rs 解析实际源节点，blocks.rs 保存挂载卷，ext4.rs 提供卷内相对范围。vfs.rs、fat.rs、file_copy.rs 和 statfs.rs 统一使用已选卷。重叠裸写与挂载互斥，卸载先同步，成功后释放挂载引用。
+- auxiliary_vfat_lifetime 宿主断言通过，独立 FAT32 镜像创建写入、忙拒绝、卸载、只读再挂载和内容核对，主镜像不变。限单 VFAT 和既有 FAT32 写入子集，未新增 EXT4 写入。下一步统一设备号。

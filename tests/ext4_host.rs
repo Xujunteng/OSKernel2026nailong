@@ -4976,3 +4976,58 @@ fn block_io_bounds() {
     assert_eq!(call!(82, [3, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call!(83, [3, 0, 0, 0, 0, 0]), 0);
 }
+
+fn fat_image() -> BlockImage {
+    let sectors = 32 + 512 + 65525;
+    let mut b = vec![0; sectors * 512];
+    b[510..512].copy_from_slice(&[85, 170]);
+    put16(&mut b, 11, 512);
+    b[13] = 1;
+    put16(&mut b, 14, 32);
+    b[16] = 1;
+    put32(&mut b, 32, sectors as u32);
+    put32(&mut b, 36, 512);
+    put32(&mut b, 44, 2);
+    for i in 0..3 {
+        put32(&mut b, 32 * 512 + i * 4, 0x0fffffff);
+    }
+    BlockImage(b)
+}
+
+#[test]
+fn auxiliary_vfat_lifetime() {
+    use vfs::User;
+    let mut image = sample();
+    let original = image.0.clone();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    f.register_image(block::Unit::Auxiliary, 0, fat_image())
+        .unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/dev/vdb\0").unwrap();
+    HostUser::store(32, b"/tmp/m\0").unwrap();
+    HostUser::store(48, b"vfat\0").unwrap();
+    HostUser::store(64, b"/tmp/m/data.txt\0").unwrap();
+    HostUser::store(96, b"abc").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(34, [cwd, 32, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [16, 32, 48, 0, 0, 0]), 0);
+    assert_eq!(call!(56, [cwd, 16, 2, 0, 0, 0]), -16);
+    assert_eq!(call!(56, [cwd, 64, 66, 0o644, 0, 0]), 3);
+    assert_eq!(call!(64, [3, 96, 3, 0, 0, 0]), 3);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), -16);
+    assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [16, 32, 48, 1, 0, 0]), 0);
+    assert_eq!(call!(56, [cwd, 64, 2, 0, 0, 0]), -30);
+    assert_eq!(call!(56, [cwd, 64, 0, 0, 0, 0]), 3);
+    assert_eq!(call!(63, [3, 256, 3, 0, 0, 0]), 3);
+    USER.with_borrow(|m| assert_eq!(&m[256..259], b"abc"));
+    assert_eq!(image.0, original);
+}

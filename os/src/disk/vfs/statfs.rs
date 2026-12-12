@@ -11,7 +11,7 @@ impl FileState {
     ) -> Result<usize> {
         let (magic, block_size, usage, read_only) = if fat::contains(inode) {
             let mount = self.mount.borrow();
-            let (size, usage) = mount.statfs(fs.storage())?;
+            let (size, usage) = mount.statfs(&mut *self.blocks.media()?)?;
             (0x4d44_u64, size, usage, !mount.writable())
         } else if let Some(mount) = self.tmpfs_for(inode) {
             (

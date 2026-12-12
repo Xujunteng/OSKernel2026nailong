@@ -590,6 +590,13 @@ impl FileState {
         workspace: Option<&'static str>,
         files: &[(&[u8], &[u8])],
     ) -> core::result::Result<(), ext4::Error> {
+        if self.blocks.mounted.is_some() {
+            self.mount
+                .borrow()
+                .flush(&mut *self.blocks.media().map_err(|_| ext4::Error::Io)?)
+                .map_err(|_| ext4::Error::Io)?;
+            self.blocks.mounted = None;
+        }
         self.directory_index.get_mut().invalidate();
         if workspace.is_some() && workspace == self.workspace {
             // Keep directory entries and file contents, but start the new case
@@ -619,6 +626,7 @@ impl FileState {
             self.workspace = None;
             self.blocks = blocks::Blocks::new();
             self.blocks.discover();
+            self.blocks.root = blocks::FIRST + u32::from(fs.is_partitioned());
             self.pipes.reset(&mut self.ram.borrow_mut());
             self.ram.borrow_mut().reset();
             self.runtimes = [None; runtime::SLOTS];
@@ -1054,7 +1062,9 @@ impl FileState {
             81 => {
                 // Linux sync has no error return. Only writable mounts can
                 // contain outstanding device writes.
-                let _ = self.mount.borrow().flush(fs.storage());
+                if let Ok(mut volume) = self.blocks.media() {
+                    let _ = self.mount.borrow().flush(&mut *volume);
+                }
                 Ok(0)
             }
             82 | 83 => self.sync_file(fs, a),
@@ -1065,7 +1075,7 @@ impl FileState {
             267 => {
                 let file = self.open_file(a)?.1;
                 if file.object.inode().is_some_and(fat::contains) {
-                    self.mount.borrow().flush(fs.storage())?;
+                    self.mount.borrow().flush(&mut *self.blocks.media()?)?;
                 }
                 Ok(0)
             }
@@ -1779,7 +1789,10 @@ impl FileState {
                     let parent = self.mounted_parent(fs, parent)?;
                     self.metadata(fs, parent)?
                 }
-                _ => self.mount.borrow_mut().lookup(fs.storage(), parent, name)?,
+                _ => self
+                    .mount
+                    .borrow_mut()
+                    .lookup(&mut *self.blocks.media()?, parent, name)?,
             }
         } else if name == b".."
             && let Some(mount) = self.tmpfs_root(parent)
@@ -2452,15 +2465,18 @@ impl FileState {
 
     fn resize_node<U: User, R: ReadAt>(
         &mut self,
-        fs: &mut Ext4<'_, R>,
+        _fs: &mut Ext4<'_, R>,
         inode: u32,
         size: u64,
     ) -> Result<()> {
         self.check_tmpfs_writable(inode)?;
         if fat::contains(inode) {
-            self.mount
-                .get_mut()
-                .resize(fs.storage(), inode, size, U::realtime().map(|time| time.0))
+            self.mount.get_mut().resize(
+                &mut *self.blocks.media()?,
+                inode,
+                size,
+                U::realtime().map(|time| time.0),
+            )
         } else if inode < FIRST_INODE {
             Err(EROFS)
         } else {
@@ -2786,7 +2802,9 @@ impl FileState {
                     Err(error) => return Err(error.into()),
                 }
                 let inode = if fat::contains(parent) {
-                    self.mount.get_mut().create(fs.storage(), parent, name)?
+                    self.mount
+                        .get_mut()
+                        .create(&mut *self.blocks.media()?, parent, name)?
                 } else {
                     // Linux keeps the requested special bits when the caller
                     // has the suite's root credentials. The file type is fixed.
@@ -2882,6 +2900,12 @@ impl FileState {
         }
         if let Some(number) = file.device() {
             let device = self.open_device(file, number)?;
+            if self.blocks.path(device).is_some()
+                && flags & 3 != 0
+                && self.blocks.overlaps_mount(device)
+            {
+                return Err(EBUSY.into());
+            }
             if !rtc::is_memory_device(device)
                 && !self.blocks.writable(device)
                 && flags & (3 | O_TRUNC) != 0
@@ -3492,7 +3516,7 @@ impl FileState {
                 U::load(address, bytes)?;
                 if fat::contains(inode) {
                     self.mount.borrow_mut().write(
-                        fs.storage(),
+                        &mut *self.blocks.media()?,
                         inode,
                         offset,
                         bytes,
@@ -3580,7 +3604,7 @@ impl FileState {
         if fat::contains(inode) {
             self.mount
                 .borrow()
-                .read(fs.storage(), inode, offset, output)
+                .read(&mut *self.blocks.media()?, inode, offset, output)
         } else if let Some(file) = self.runtime_file(inode) {
             Ok(file.read(offset, output))
         } else if procfs::is_mounts(inode) || procfs::mountinfo_pid(inode).is_some() {
@@ -3740,13 +3764,13 @@ impl FileState {
             } else if let Object::Node(inode) = file.object
                 && fat::contains(inode)
             {
-                self.mount.borrow().flush(fs.storage())?;
+                self.mount.borrow().flush(&mut *self.blocks.media()?)?;
             }
         }
         Ok(total)
     }
 
-    fn sync_file<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<usize> {
+    fn sync_file<R: ReadAt>(&self, _fs: &mut Ext4<'_, R>, fd: usize) -> Result<usize> {
         let (_, file) = self.open_file(fd)?;
         if file.flags & O_PATH != 0 {
             return Err(EBADF);
@@ -3758,7 +3782,7 @@ impl FileState {
         }
         match file.object {
             Object::Node(inode) if fat::contains(inode) => {
-                self.mount.borrow().flush(fs.storage())?;
+                self.mount.borrow().flush(&mut *self.blocks.media()?)?;
                 Ok(0)
             }
             Object::Node(_) if file.device.is_none() => Ok(0),
@@ -3812,10 +3836,13 @@ impl FileState {
         let devices = self.overlay_entries(inode);
         if fat::contains(inode) {
             let parent = self.mounted_parent(fs, inode)?;
-            next =
-                self.mount
-                    .borrow_mut()
-                    .directory(fs.storage(), inode, next, parent, &mut emit)?;
+            next = self.mount.borrow_mut().directory(
+                &mut *self.blocks.media()?,
+                inode,
+                next,
+                parent,
+                &mut emit,
+            )?;
         } else if procfs::is_proc(inode) {
             next = self.proc_entries(inode, next, &mut emit);
         } else if inode == rtc::DEV {
@@ -4036,7 +4063,7 @@ impl FileState {
             return Err(ESPIPE);
         }
         if fat::contains(inode) {
-            self.mount.borrow().flush(fs.storage())?;
+            self.mount.borrow().flush(&mut *self.blocks.media()?)?;
         }
         Ok(0)
     }

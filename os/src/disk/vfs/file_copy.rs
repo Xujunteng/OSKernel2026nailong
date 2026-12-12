@@ -415,7 +415,7 @@ impl FileState {
                         read
                     } else if on_fat {
                         match self.mount.get_mut().write(
-                            fs.storage(),
+                            &mut *self.blocks.media()?,
                             dst,
                             out_pos + total as u64,
                             &buffer[..read],
@@ -492,7 +492,7 @@ impl FileState {
                         Ok(count)
                     } else if on_fat {
                         self.mount.get_mut().write(
-                            fs.storage(),
+                            &mut *self.blocks.media()?,
                             target,
                             offset,
                             &bytes[..count],

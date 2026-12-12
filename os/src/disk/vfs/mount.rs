@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Mounts of RAM-backed tmpfs and VFAT on the primary VirtIO disk.
+//! Mounts of RAM-backed tmpfs and VFAT on registered VirtIO volumes.
 use super::{
     EBUSY, EINVAL, ENODEV, ENOTDIR, EROFS, Ext4, FIRST_INODE, FileState, MAX_PATH, Object, ReadAt,
     Result, User, errno, ext4, fat, procfs, rtc,
@@ -209,19 +209,24 @@ impl FileState {
             if self.mount.get_mut().covered != 0 {
                 return Err(EBUSY);
             }
-            // Probe the actual partition before resolving the target, as for
-            // the existing VFAT interface.
             let source = U::path(source, &mut path)?;
-            let Some([index @ b'1'..=b'4']) = source.strip_prefix("/dev/vda").map(str::as_bytes)
-            else {
-                return Err(ENODEV);
-            };
-            let number = index - b'0';
-            let partition = fs
-                .other_partition(usize::from(number))
-                .map_err(errno)?
+            let node = self
+                .resolve(fs, self.processes[self.active].cwd, source, true)
+                .map_err(|e| if e == super::ENOENT { ENODEV } else { e })?;
+            if node.mode & 0o170000 != 0o060000 {
+                return Err(-15);
+            } // ENOTBLK
+            let device = self
+                .blocks
+                .find(node.device().ok_or(ENODEV)?)
                 .ok_or(ENODEV)?;
-            fat_device = Some((number, partition));
+            let index = device - super::blocks::FIRST;
+            if index < 5
+                && (index == 0 || fs.other_partition(index as usize).map_err(errno)?.is_none())
+            {
+                return Err(EBUSY);
+            }
+            fat_device = Some(device);
         }
         let cwd = self.processes[self.active].cwd;
         let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
@@ -239,20 +244,39 @@ impl FileState {
         } else {
             U::path(options, &mut path)?
         };
-        let Some((number, partition)) = fat_device else {
+        let Some(device) = fat_device else {
             return self.attach_tmpfs::<U>(target.inode, flags, options, tmpfs_source);
         };
         let writable = match options {
-            "" => false,
+            "ro" => false,
+            "" => flags & MS_RDONLY == 0 && self.blocks.writable(device),
             "rw" if flags & MS_RDONLY == 0 => true,
             _ => return Err(EINVAL),
         };
-        if writable && !fs.storage().can_write() {
+        if writable && !self.blocks.writable(device) {
             return Err(EROFS);
         }
-        self.mount
-            .get_mut()
-            .attach(target.inode, number, partition, writable, fs.storage())?;
+        self.blocks.mounted = Some(device);
+        if self.files.iter().flatten().any(|file| {
+            file.flags & 3 != 0
+                && file
+                    .device
+                    .is_some_and(|d| self.blocks.path(d).is_some() && self.blocks.overlaps_mount(d))
+        }) {
+            self.blocks.mounted = None;
+            return Err(EBUSY);
+        }
+        let result = (|| {
+            let mut disk = self.blocks.media()?;
+            let partition = ext4::Partition::whole(disk.size_bytes());
+            self.mount
+                .get_mut()
+                .attach(target.inode, partition, writable, &mut *disk)
+        })();
+        if let Err(err) = result {
+            self.blocks.mounted = None;
+            return Err(err);
+        }
         Ok(0)
     }
 
@@ -296,9 +320,10 @@ impl FileState {
         {
             return Err(EBUSY);
         }
+        self.mount.get_mut().flush(&mut *self.blocks.media()?)?;
         self.notify_unmount_fs(fat::FIRST);
-        self.mount.get_mut().flush(fs.storage())?;
         self.mount.get_mut().clear();
+        self.blocks.mounted = None;
         Ok(0)
     }
 
@@ -351,16 +376,18 @@ impl FileState {
             },
         ];
         let fat = self.mount.borrow();
-        let mut fat_source = *b"/dev/vda0";
-        fat_source[8] += fat.partition_number;
-        let vfat = (fat.covered != 0).then(|| MountView {
-            root: fat::FIRST,
-            covered: fat.covered,
-            kind: b"vfat",
-            source: &fat_source,
-            read_only: !fat.writable(),
-            tmpfs: None,
-        });
+        let vfat = self
+            .blocks
+            .mounted
+            .and_then(|d| self.blocks.path(d))
+            .map(|source| MountView {
+                root: fat::FIRST,
+                covered: fat.covered,
+                kind: b"vfat",
+                source,
+                read_only: !fat.writable(),
+                tmpfs: None,
+            });
         let tmpfs = self.tmpfs.iter().map(|mount| MountView {
             root: mount.root,
             covered: mount.covered,

@@ -25,11 +25,15 @@ const PATHS: [&[u8]; COUNT] = [
 ];
 type Volume = block::Volume<Disk>;
 pub(super) struct Blocks {
+    pub(super) mounted: Option<u32>,
+    pub(super) root: u32,
     slots: [Option<RefCell<Volume>>; COUNT],
 }
 impl Blocks {
     pub(super) const fn new() -> Self {
         Self {
+            mounted: None,
+            root: FIRST,
             slots: [const { None }; COUNT],
         }
     }
@@ -44,6 +48,19 @@ impl Blocks {
                 }
             }
         }
+    }
+    pub(super) fn media(&self) -> Result<core::cell::RefMut<'_, Volume>> {
+        Ok(self
+            .volume(self.mounted.ok_or(ENXIO)?)
+            .ok_or(ENXIO)?
+            .borrow_mut())
+    }
+    pub(super) fn overlaps_mount(&self, dev: u32) -> bool {
+        self.mounted.is_some_and(|mounted| {
+            let a = dev - FIRST;
+            let b = mounted - FIRST;
+            a / 5 == b / 5 && (a == b || a.is_multiple_of(5) || b.is_multiple_of(5))
+        })
     }
     fn volume(&self, inode: u32) -> Option<&RefCell<Volume>> {
         self.slots.get(inode.checked_sub(FIRST)? as usize)?.as_ref()
@@ -135,6 +152,9 @@ impl Blocks {
         len: usize,
         write: bool,
     ) -> Result<usize> {
+        if write && self.overlaps_mount(device) {
+            return Err(super::EBUSY);
+        }
         if write && !self.writable(device) {
             return Err(EROFS);
         }
