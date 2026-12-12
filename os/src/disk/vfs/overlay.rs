@@ -1356,7 +1356,7 @@ impl FileState {
             || self
                 .processes
                 .iter()
-                .any(|p| p.pid != 0 && (p.cwd == inode || p.root == inode))
+                .any(|p| p.pid != 0 && (p.cwd.inode == inode || p.root.inode == inode))
             || self
                 .files
                 .iter()
@@ -1395,7 +1395,7 @@ impl FileState {
                     || self
                         .processes
                         .iter()
-                        .any(|p| p.pid != 0 && (p.cwd == ino || p.root == ino))
+                        .any(|p| p.pid != 0 && (p.cwd.inode == ino || p.root.inode == ino))
                     || self
                         .files
                         .iter()
@@ -1957,15 +1957,6 @@ impl FileState {
                 // Keep OverlayFS anonymous st_dev minors disjoint from EXT4 (0) and tmpfs (1..=1024).
                 super::ram::SLOTS as u32 + 1 + (mount.root - FIRST_INODE)
             })
-    }
-
-    pub(super) fn overlay_mount_id(&self, root: u32) -> u32 {
-        let offset = self
-            .overlay
-            .borrow()
-            .mount_by_root(root)
-            .map_or(root - FIRST_INODE, |mount| mount.id.saturating_sub(1));
-        4 + super::ram::SLOTS as u32 + offset
     }
 
     pub(super) fn overlay_mount_views(&self) -> Vec<OverlayMountSummary> {

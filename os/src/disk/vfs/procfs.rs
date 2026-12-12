@@ -1034,10 +1034,10 @@ impl FileState {
                 .or_else(|| mounts_pid(inode))
                 .and_then(|pid| self.process_table_for_pid(pid))
         };
-        table.map_or(ext4::ROOT, |index| self.processes[index].root)
+        table.map_or(ext4::ROOT, |index| self.processes[index].root.inode)
     }
 
-    pub(super) fn proc_directory_target(&self, inode: u32) -> Result<Option<u32>> {
+    pub(super) fn proc_directory_target(&self, inode: u32) -> Result<Option<super::PathRef>> {
         let (pid, is_root) = match (cwd_pid(inode), root_link_pid(inode)) {
             (Some(pid), _) => (pid, false),
             (_, Some(pid)) => (pid, true),
@@ -1057,7 +1057,7 @@ impl FileState {
     ) -> Result<usize> {
         let mut path = [0; MAX_PATH];
         let root = self.processes[self.active].root;
-        let (start, _) = self.directory_path_from(fs, directory, root, &mut path, true)?;
+        let (start, _) = self.directory_path_from(fs, directory, root.inode, &mut path, true)?;
         format_path_maybe_deleted(
             &path[start..path.len() - 1],
             None,

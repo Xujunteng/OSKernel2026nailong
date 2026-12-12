@@ -8,6 +8,7 @@ use super::{
 pub(super) const S_IFIFO: u16 = 0o010000;
 
 pub(super) struct PendingOpen {
+    pub(super) mount: u32,
     tid: usize,
     pid: usize,
     end: FifoEnd,
@@ -32,6 +33,7 @@ impl FileState {
         let mut buffer = [0; MAX_PATH];
         let path = U::path(ptr, &mut buffer)?;
         let (parent, name) = self.parent_and_name(fs, fd, path, false, false)?;
+        let parent = parent.inode;
         match self.lookup(fs, parent, name) {
             Ok(_) => return Err(EEXIST),
             Err(ENOENT) => (),
@@ -55,7 +57,7 @@ impl FileState {
 
     pub(super) fn open_fifo(
         &mut self,
-        inode: u32,
+        path: super::PathRef,
         fd: usize,
         flags: usize,
         tid: usize,
@@ -65,12 +67,14 @@ impl FileState {
         if access != 2 && !nonblock {
             self.fifo_opens.try_reserve(1).map_err(|_| -12isize)?;
         }
-        let (end, ready) = self.pipes.open_fifo(inode, access, nonblock)?;
+        let (end, ready) = self.pipes.open_fifo(path.inode, access, nonblock)?;
         if ready {
-            self.install(fd, Object::Fifo(end), flags);
+            let slot = self.install(fd, Object::Fifo(end), flags);
+            self.files[slot].as_mut().unwrap().mount = path.mount;
             return Ok(fd);
         }
         self.fifo_opens.push(PendingOpen {
+            mount: path.mount,
             tid,
             pid: self.processes[self.active].pid,
             end,
@@ -87,7 +91,8 @@ impl FileState {
         let open = self.fifo_opens.swap_remove(index);
         Some(match self.next_open_fd::<U>() {
             Ok(fd) => {
-                self.install(fd, Object::Fifo(open.end), open.flags);
+                let slot = self.install(fd, Object::Fifo(open.end), open.flags);
+                self.files[slot].as_mut().unwrap().mount = open.mount;
                 Ok(fd)
             }
             Err(error) => {

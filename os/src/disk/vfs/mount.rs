@@ -13,7 +13,9 @@ const MS_REMOUNT: usize = 32;
 const MS_NOSYMFOLLOW: usize = 256;
 
 pub(super) struct Instance {
-    root: u32,
+    pub(super) id: u32,
+    pub(super) root: u32,
+    pub(super) covered: super::PathRef,
     flags: usize,
 }
 
@@ -61,11 +63,16 @@ struct MountView<'a> {
 }
 
 impl FileState {
-    pub(super) fn nosymfollow(&self, inode: u32) -> bool {
-        let root = self.filesystem_id(inode);
+    pub(super) fn instance_at_root(&self, path: super::PathRef) -> Option<&Instance> {
         self.instances
             .iter()
-            .any(|m| m.root == root && m.flags & MS_NOSYMFOLLOW != 0)
+            .find(|m| m.id == path.mount && m.root == path.inode)
+    }
+
+    pub(super) fn nosymfollow(&self, id: u32) -> bool {
+        self.instances
+            .iter()
+            .any(|m| m.id == id && m.flags & MS_NOSYMFOLLOW != 0)
     }
 
     pub(super) fn tmpfs_for(&self, inode: u32) -> Option<&Tmpfs> {
@@ -112,9 +119,11 @@ impl FileState {
         match self.filesystem_id(inode) {
             0 => 1,
             procfs::ROOT => 2,
-            fat::FIRST => 3,
-            root if overlay::contains(root) => self.overlay_mount_id(root),
-            root => 4 + (root - FIRST_INODE),
+            root => self
+                .instances
+                .iter()
+                .find(|m| m.root == root)
+                .map_or(0, |m| m.id),
         }
     }
 
@@ -318,6 +327,8 @@ impl FileState {
         } else {
             U::path(options, &mut path)?
         };
+        let id = self.next_mount_id;
+        let next = id.checked_add(1).ok_or(-28isize)?;
         self.instances.try_reserve(1).map_err(|_| -12isize)?;
         let root = match mount_kind {
             MountKind::Tmpfs => {
@@ -354,7 +365,13 @@ impl FileState {
                 fat::FIRST
             }
         };
-        self.instances.push(Instance { root, flags });
+        self.next_mount_id = next;
+        self.instances.push(Instance {
+            id,
+            root,
+            covered: target.path(),
+            flags,
+        });
         Ok(0)
     }
 
@@ -428,7 +445,7 @@ impl FileState {
         let process_inside = self
             .processes
             .iter()
-            .any(|table| table.pid != 0 && (inside(table.cwd) || inside(table.root)));
+            .any(|table| table.pid != 0 && (inside(table.cwd.inode) || inside(table.root.inode)));
         let open_inside = self
             .files
             .iter()
@@ -530,7 +547,7 @@ impl FileState {
                 append_escaped(&mut out, path);
                 out.append(b" ");
                 out.append(access);
-                if self.nosymfollow(mount.root) {
+                if self.nosymfollow(self.mount_id(mount.root)) {
                     out.append(b",nosymfollow");
                 }
                 out.append(b" - ");
@@ -567,7 +584,7 @@ impl FileState {
                 out.append(mount.kind);
                 out.append(b" ");
                 out.append(access);
-                if self.nosymfollow(mount.root) {
+                if self.nosymfollow(self.mount_id(mount.root)) {
                     out.append(b",nosymfollow");
                 }
                 if let Some(ovl) = mount.overlay {

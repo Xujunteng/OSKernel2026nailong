@@ -45,7 +45,7 @@ impl FileState {
             block_size,
             usage,
             read_only,
-            self.nosymfollow(inode),
+            self.nosymfollow(self.mount_id(inode)),
         )
     }
 }

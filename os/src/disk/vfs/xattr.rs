@@ -102,7 +102,7 @@ impl FileState {
                 let mut path_buf = [0u8; MAX_PATH];
                 let path = U::path(ptr, &mut path_buf)?;
                 let base = self.base(fs, AT_FDCWD as usize, path)?;
-                self.resolve(fs, base, path, follow)
+                self.resolve(fs, base, path, follow).map(|node| node.meta)
             }
         }
     }

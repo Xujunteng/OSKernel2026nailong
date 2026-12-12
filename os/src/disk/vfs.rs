@@ -150,15 +150,48 @@ const RESOLVE_KNOWN: u64 = RESOLVE_NO_XDEV
     | RESOLVE_CACHED;
 
 #[derive(Clone, Copy)]
+struct Located {
+    meta: Metadata,
+    mount: u32,
+}
+
+impl core::ops::Deref for Located {
+    type Target = Metadata;
+    fn deref(&self) -> &Metadata {
+        &self.meta
+    }
+}
+
+impl Located {
+    fn path(self) -> PathRef {
+        PathRef {
+            inode: self.inode,
+            mount: self.mount,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PathRef {
+    inode: u32,
+    mount: u32,
+}
+
+const ROOT_PATH: PathRef = PathRef {
+    inode: ext4::ROOT,
+    mount: 1,
+};
+
+#[derive(Clone, Copy)]
 struct ResolveOptions {
     flags: u64,
-    anchor: u32,
+    anchor: PathRef,
 }
 
 impl ResolveOptions {
     const NONE: Self = Self {
         flags: 0,
-        anchor: 0,
+        anchor: ROOT_PATH,
     };
 }
 const PIPE_FIRST_INODE: u32 = unix::FIRST_INODE - (2 * MAX_OPEN_FILES) as u32;
@@ -243,6 +276,7 @@ enum AdvisoryLock {
 
 #[derive(Clone, Copy)]
 struct OpenFile {
+    mount: u32,
     object: Object,
     // The registered driver of a character device, distinct from its inode.
     device: Option<u32>,
@@ -280,6 +314,7 @@ impl Fd {
 /// The resolved executable dentry, independent of argv, cwd and descriptors.
 #[derive(Clone, Copy)]
 pub(crate) struct ExecIdentity {
+    mount: u32,
     inode: u32,
     entry: Option<ram::Entry>,
     parent: u32,
@@ -510,8 +545,8 @@ impl FdTable {
 struct ProcessFiles {
     pid: usize,
     close_generation: u64,
-    cwd: u32,
-    root: u32,
+    cwd: PathRef,
+    root: PathRef,
     umask: u16,
     descriptors: FdTable,
 }
@@ -520,8 +555,8 @@ impl ProcessFiles {
     const EMPTY: Self = Self {
         pid: 0,
         close_generation: 0,
-        cwd: 0,
-        root: ext4::ROOT,
+        cwd: ROOT_PATH,
+        root: ROOT_PATH,
         umask: 0o022,
         descriptors: FdTable::EMPTY,
     };
@@ -529,8 +564,8 @@ impl ProcessFiles {
     fn reset(&mut self) {
         self.pid = 0;
         self.close_generation = 0;
-        self.cwd = 0;
-        self.root = ext4::ROOT;
+        self.cwd = ROOT_PATH;
+        self.root = ROOT_PATH;
         self.umask = 0o022;
         self.descriptors.reset();
     }
@@ -615,6 +650,7 @@ pub(crate) struct FileState {
     rtc: Option<rtc::Rtc>,
     runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
     mount: RefCell<fat::Mount>,
+    next_mount_id: u32,
     instances: alloc::vec::Vec<mount::Instance>,
     tmpfs: alloc::vec::Vec<mount::Tmpfs>,
     overlay: RefCell<overlay::OverlayState>,
@@ -647,6 +683,7 @@ impl FileState {
             rtc: None,
             runtimes: [None; runtime::SLOTS],
             mount: RefCell::new(fat::Mount::EMPTY),
+            next_mount_id: 1028,
             instances: alloc::vec::Vec::new(),
             tmpfs: alloc::vec::Vec::new(),
             overlay: RefCell::new(overlay::OverlayState::new()),
@@ -921,7 +958,10 @@ impl FileState {
             ((u32::from(self.slot_generations[0]) + 1) % procfs::FD_GENERATIONS) as u8;
         self.active = 0;
         self.processes[0].pid = UNBOUND_PID;
-        self.processes[0].cwd = cwd;
+        self.processes[0].cwd = PathRef {
+            inode: cwd,
+            mount: 1,
+        };
         // Case boundaries discard all fd tables, including inherited sockets.
         #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         crate::ipv4::reset();
@@ -1011,8 +1051,8 @@ impl FileState {
         for exe in self.proc.drop_executable(self.active) {
             self.collect_dentry(exe.entry, exe.inode);
         }
-        self.collect(cwd);
-        self.collect(root);
+        self.collect(cwd.inode);
+        self.collect(root.inode);
     }
 
     /// Resolve against this process's cwd and read the complete image without
@@ -1315,7 +1355,7 @@ impl FileState {
             79 => self.stat_at::<U, R>(fs, a, b, c, d),
             80 => self
                 .fd_metadata(fs, a)
-                .and_then(|meta| write_stat::<U>(b, meta, self.stat_device(meta.inode))),
+                .and_then(|meta| write_stat::<U>(b, meta.meta, self.stat_device(meta.inode))),
             81 => {
                 // Linux sync has no error return. Only writable mounts can
                 // contain outstanding device writes.
@@ -1346,7 +1386,7 @@ impl FileState {
             285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self.metadata_at::<U, R>(fs, a, b, c).and_then(|meta| {
                 let (attrs, mask) = self.statx_attributes(meta.inode);
-                write_statx::<U>(e, meta, self.stat_device(meta.inode), attrs, mask)
+                write_statx::<U>(e, meta.meta, self.stat_device(meta.inode), attrs, mask)
             }),
             291 => Err(EINVAL),
             _ => Err(ENOSYS),
@@ -1478,6 +1518,7 @@ impl FileState {
             .position(Option::is_none)
             .expect("free description");
         self.files[slot] = Some(OpenFile {
+            mount: object.inode().map_or(0, |i| self.mount_id(i)),
             object,
             device: None,
             flags: flags & !O_CLOEXEC,
@@ -2077,7 +2118,7 @@ impl FileState {
         Ok(fd)
     }
 
-    fn base<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize, path: &str) -> Result<u32> {
+    fn base<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize, path: &str) -> Result<PathRef> {
         if path.starts_with('/') {
             return Ok(self.processes[self.active].root);
         }
@@ -2129,18 +2170,47 @@ impl FileState {
         } else {
             self.lookup_underlying(fs, parent, name)?
         };
-        if matches!(name, b"." | b"..") {
-            return Ok(node);
+        Ok(node)
+    }
+
+    fn located<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, path: PathRef) -> Result<Located> {
+        Ok(Located {
+            meta: self.metadata(fs, path.inode)?,
+            mount: path.mount,
+        })
+    }
+
+    // Walk the attachment graph separately from the backend dentry lookup.
+    fn walk<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        mut parent: PathRef,
+        name: &[u8],
+    ) -> Result<Located> {
+        if name == b".." {
+            while let Some(m) = self.instance_at_root(parent) {
+                parent = m.covered;
+            }
         }
-        let mount = self.mount.borrow();
-        if node.inode == mount.covered {
-            return mount.metadata(fat::FIRST);
-        }
-        if let Some(mount) = self.tmpfs.iter().find(|mount| mount.covered == node.inode) {
-            return self.metadata(fs, mount.root);
-        }
-        if let Some(root) = self.overlay_root_for_covered(node.inode) {
-            return self.metadata(fs, root);
+        let meta = self.lookup(fs, parent.inode, name)?;
+        let mount = if procfs::is_proc(meta.inode) {
+            2
+        } else if parent.mount == 2 {
+            1
+        } else {
+            parent.mount
+        };
+        let node = Located { meta, mount };
+        if !matches!(name, b"." | b"..")
+            && let Some(m) = self.instances.iter().find(|m| m.covered == node.path())
+        {
+            return self.located(
+                fs,
+                PathRef {
+                    inode: m.root,
+                    mount: m.id,
+                },
+            );
         }
         Ok(node)
     }
@@ -2236,10 +2306,10 @@ impl FileState {
     fn resolve<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
-        base: u32,
+        base: PathRef,
         path: &str,
         follow: bool,
-    ) -> Result<Metadata> {
+    ) -> Result<Located> {
         self.resolve_entry(
             fs,
             base,
@@ -2258,6 +2328,7 @@ impl FileState {
         path: &str,
     ) -> Result<ExecIdentity> {
         let mut identity = ExecIdentity {
+            mount: 0,
             inode: 0,
             entry: None,
             parent: 0,
@@ -2277,6 +2348,7 @@ impl FileState {
         if !meta.is_file() || meta.mode & 0o111 == 0 {
             return Err(-13);
         }
+        identity.mount = meta.mount;
         identity.inode = meta.inode;
         Ok(identity)
     }
@@ -2285,14 +2357,14 @@ impl FileState {
     fn resolve_entry<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
-        base: u32,
+        base: PathRef,
         path: &str,
         follow: bool,
         options: ResolveOptions,
         identity: Option<&mut ExecIdentity>,
         magic_target: Option<&mut Option<MagicTarget>>,
         open_name: Option<&mut OpenName>,
-    ) -> Result<Metadata> {
+    ) -> Result<Located> {
         if path.is_empty() {
             return Err(ENOENT);
         }
@@ -2310,7 +2382,7 @@ impl FileState {
         } else {
             self.processes[self.active].root
         };
-        let start_fs = no_xdev.then(|| self.filesystem_id(options.anchor));
+        let start_fs = no_xdev.then(|| options.anchor.mount);
         if beneath && path.starts_with('/') {
             return Err(EXDEV);
         }
@@ -2323,7 +2395,7 @@ impl FileState {
             base
         };
         if let Some(expected_fs) = start_fs
-            && self.filesystem_id(parent) != expected_fs
+            && parent.mount != expected_fs
         {
             return Err(EXDEV);
         }
@@ -2337,7 +2409,7 @@ impl FileState {
                 .map_or(len, |index| cursor + index);
             if end == cursor {
                 if end == len {
-                    let meta = self.metadata(fs, parent)?;
+                    let meta = self.located(fs, parent)?;
                     return meta.is_directory().then_some(meta).ok_or(ENOTDIR);
                 }
                 cursor += 1;
@@ -2352,17 +2424,17 @@ impl FileState {
                     if beneath && parent == options.anchor {
                         return Err(EXDEV);
                     }
-                    self.metadata(fs, parent)?
+                    self.located(fs, parent)?
                 } else {
-                    self.lookup(fs, parent, name)?
+                    self.walk(fs, parent, name)?
                 };
             if let Some(expected_fs) = start_fs
-                && self.filesystem_id(meta.inode) != expected_fs
+                && meta.mount != expected_fs
             {
                 return Err(EXDEV);
             }
             if meta.is_symlink() && (follow || end < len) {
-                if no_symlinks || self.nosymfollow(meta.inode) {
+                if no_symlinks || self.nosymfollow(meta.mount) {
                     return Err(ELOOP);
                 }
                 links += 1;
@@ -2385,7 +2457,7 @@ impl FileState {
                     // A proc magic link refers to the held file, even when its
                     // old pathname has been unlinked or now names a new inode.
                     if let Some(expected_fs) = start_fs
-                        && self.filesystem_id(exe.inode) != expected_fs
+                        && exe.mount != expected_fs
                     {
                         return Err(EXDEV);
                     }
@@ -2395,16 +2467,22 @@ impl FileState {
                     if let Some(identity) = identity {
                         *identity = exe;
                     }
-                    return self.metadata(fs, exe.inode);
+                    return self.located(
+                        fs,
+                        PathRef {
+                            inode: exe.inode,
+                            mount: exe.mount,
+                        },
+                    );
                 }
                 if let Some(dir) = self.proc_directory_target(meta.inode)? {
                     if let Some(expected_fs) = start_fs
-                        && self.filesystem_id(dir) != expected_fs
+                        && dir.mount != expected_fs
                     {
                         return Err(EXDEV);
                     }
                     if end == len {
-                        return self.metadata(fs, dir);
+                        return self.located(fs, dir);
                     }
                     parent = dir;
                     cursor = end + 1;
@@ -2415,7 +2493,7 @@ impl FileState {
                     match open.object {
                         Object::Node(target) => {
                             if let Some(expected_fs) = start_fs
-                                && self.filesystem_id(target) != expected_fs
+                                && open.mount != expected_fs
                             {
                                 return Err(EXDEV);
                             }
@@ -2423,25 +2501,40 @@ impl FileState {
                                 if !self.metadata(fs, target)?.is_directory() {
                                     return Err(ENOTDIR);
                                 }
-                                parent = target;
+                                parent = PathRef {
+                                    inode: target,
+                                    mount: open.mount,
+                                };
                                 cursor = end + 1;
                                 continue;
                             }
                             if let Some(magic) = magic_target {
                                 *magic = Some(MagicTarget::Node(self.open_names[entry.slot()]));
                             }
-                            return self.metadata(fs, target);
+                            return self.located(
+                                fs,
+                                PathRef {
+                                    inode: target,
+                                    mount: open.mount,
+                                },
+                            );
                         }
                         Object::Fifo(fifo_end) => {
                             if let Some(expected_fs) = start_fs
-                                && self.filesystem_id(fifo_end.inode) != expected_fs
+                                && open.mount != expected_fs
                             {
                                 return Err(EXDEV);
                             }
                             if end < len {
                                 return Err(ENOTDIR);
                             }
-                            return self.metadata(fs, fifo_end.inode);
+                            return self.located(
+                                fs,
+                                PathRef {
+                                    inode: fifo_end.inode,
+                                    mount: open.mount,
+                                },
+                            );
                         }
                         other => {
                             if end < len {
@@ -2450,13 +2543,18 @@ impl FileState {
                             if let Some(magic) = magic_target {
                                 *magic = Some(MagicTarget::NonNode(other));
                             }
-                            return self.fd_metadata_for(fs, entry.slot(), open);
+                            return self.fd_metadata_for(fs, entry.slot(), open).map(|meta| {
+                                Located {
+                                    meta,
+                                    mount: open.mount,
+                                }
+                            });
                         }
                     }
                 }
                 let rest = len - end;
                 let mut target = [0; MAX_PATH];
-                let size = self.link_target(fs, meta, &mut target[..MAX_PATH - rest])?;
+                let size = self.link_target(fs, meta.meta, &mut target[..MAX_PATH - rest])?;
                 let expanded = if let Some(ref mut expanded) = pending {
                     expanded.copy_within(end..len, size);
                     expanded
@@ -2474,7 +2572,7 @@ impl FileState {
                     }
                     parent = root_inode;
                     if let Some(expected_fs) = start_fs
-                        && self.filesystem_id(parent) != expected_fs
+                        && parent.mount != expected_fs
                     {
                         return Err(EXDEV);
                     }
@@ -2483,22 +2581,23 @@ impl FileState {
             }
             if end == len {
                 if let Some(open_name) = open_name {
-                    *open_name = OpenName::from_parts(parent, name);
+                    *open_name = OpenName::from_parts(parent.inode, name);
                 }
                 if let Some(identity) = identity {
+                    identity.mount = meta.mount;
                     identity.inode = meta.inode;
                     identity.entry = if meta.inode >= FIRST_INODE {
-                        Some(self.ram_entry(parent, name)?)
+                        Some(self.ram_entry(parent.inode, name)?)
                     } else {
                         None
                     };
-                    identity.parent = parent;
+                    identity.parent = parent.inode;
                     identity.len = name.len() as u8;
                     identity.name[..name.len()].copy_from_slice(name);
                 }
                 return Ok(meta);
             }
-            parent = meta.inode;
+            parent = meta.path();
             cursor = end + 1;
         }
     }
@@ -2510,9 +2609,9 @@ impl FileState {
         path: &'a str,
         directory: bool,
         allow_fat: bool,
-    ) -> Result<(u32, &'a [u8])> {
+    ) -> Result<(PathRef, &'a [u8])> {
         let (parent, name) = self.path_parent(fs, fd, path, directory)?;
-        self.check_writable_parent(parent, allow_fat)?;
+        self.check_writable_parent(parent.inode, allow_fat)?;
         Ok((parent, name))
     }
 
@@ -2522,7 +2621,7 @@ impl FileState {
         fd: usize,
         path: &'a str,
         directory: bool,
-    ) -> Result<(u32, &'a [u8])> {
+    ) -> Result<(PathRef, &'a [u8])> {
         if path.is_empty() {
             return Err(ENOENT);
         }
@@ -2533,7 +2632,7 @@ impl FileState {
         let trimmed = path.trim_end_matches('/');
         let (parent, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
         let parent = if parent.is_empty() {
-            self.metadata(fs, base)?
+            self.located(fs, base)?
         } else {
             self.resolve(fs, base, parent, true)?
         };
@@ -2550,7 +2649,7 @@ impl FileState {
         if name.len() > 255 {
             return Err(ENAMETOOLONG);
         }
-        Ok((parent.inode, name.as_bytes()))
+        Ok((parent.path(), name.as_bytes()))
     }
 
     fn check_writable_parent(&self, inode: u32, allow_fat: bool) -> Result<()> {
@@ -2606,7 +2705,7 @@ impl FileState {
             && !self
                 .processes
                 .iter()
-                .any(|p| p.pid != 0 && (p.cwd == inode || p.root == inode))
+                .any(|p| p.pid != 0 && (p.cwd.inode == inode || p.root.inode == inode))
             && !self
                 .files
                 .iter()
@@ -2631,6 +2730,7 @@ impl FileState {
         let mut buffer = [0; MAX_PATH];
         let path = U::path(ptr, &mut buffer)?;
         let (parent, name) = self.parent_and_name(fs, fd, path, true, false)?;
+        let parent = parent.inode;
         match self.lookup(fs, parent, name) {
             Ok(_) => Err(EEXIST),
             Err(ENOENT) => {
@@ -2672,6 +2772,7 @@ impl FileState {
             return Err(ENOENT);
         }
         let (parent, name) = self.parent_and_name(fs, dirfd, path, true, false)?;
+        let parent = parent.inode;
         match self.lookup(fs, parent, name) {
             Ok(_) => return Err(EEXIST),
             Err(ENOENT) if path.ends_with('/') => return Err(ENOENT),
@@ -2741,6 +2842,7 @@ impl FileState {
         let mut buffer = [0; MAX_PATH];
         let path = U::path(ptr, &mut buffer)?;
         let (parent, name) = self.parent_and_name(fs, fd, path, directory, false)?;
+        let parent = parent.inode;
         if overlay::contains(parent) {
             self.overlay_unlink(fs, parent, name, directory, U::realtime())?;
             return Ok(0);
@@ -3061,12 +3163,16 @@ impl FileState {
             | O_TMPFILE_BIT
     }
 
-    fn dirfd_inode<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<u32> {
+    fn dirfd_inode<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<PathRef> {
         if fd as isize == AT_FDCWD {
             return Ok(self.processes[self.active].cwd);
         }
-        match self.open_file(fd)?.1.object {
-            Object::Node(inode) if self.metadata(fs, inode)?.is_directory() => Ok(inode),
+        let file = self.open_file(fd)?.1;
+        match file.object {
+            Object::Node(inode) if self.metadata(fs, inode)?.is_directory() => Ok(PathRef {
+                inode,
+                mount: file.mount,
+            }),
             _ => Err(ENOTDIR),
         }
     }
@@ -3126,7 +3232,8 @@ impl FileState {
                 U::realtime(),
             )?;
             let status = flags & !(O_CREAT | O_EXCL | O_TRUNC);
-            self.install(fd, Object::Node(inode), status);
+            let slot = self.install(fd, Object::Node(inode), status);
+            self.files[slot].as_mut().unwrap().mount = dir.mount;
             return Ok(fd);
         }
         let exclusive = !path_only && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
@@ -3157,7 +3264,7 @@ impl FileState {
                     let trimmed = path.trim_end_matches('/');
                     let (parent_path, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
                     let parent_meta = if parent_path.is_empty() {
-                        self.metadata(fs, base)?
+                        self.located(fs, base)?
                     } else {
                         self.resolve_entry(fs, base, parent_path, true, options, None, None, None)?
                     };
@@ -3175,8 +3282,10 @@ impl FileState {
                         return Err(ENAMETOOLONG.into());
                     }
                     self.check_writable_parent(parent_meta.inode, true)?;
-                    (parent_meta.inode, name.as_bytes())
+                    (parent_meta.path(), name.as_bytes())
                 };
+                let mount = parent.mount;
+                let parent = parent.inode;
                 // A dangling lower symlink may resolve to another parent. This
                 // profile does not create through it; it never shadows the link.
                 match self.lookup(fs, parent, name) {
@@ -3205,7 +3314,13 @@ impl FileState {
                     )?
                 };
                 resolved_name = OpenName::from_parts(parent, name);
-                (self.metadata(fs, inode)?, true)
+                (
+                    Located {
+                        meta: self.metadata(fs, inode)?,
+                        mount,
+                    },
+                    true,
+                )
             }
             Err(error) => return Err(error.into()),
         };
@@ -3271,6 +3386,7 @@ impl FileState {
                 Object::Node(file.inode),
                 flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC),
             );
+            self.files[slot].as_mut().unwrap().mount = file.mount;
             self.open_names[slot] = resolved_name;
             return Ok(fd);
         }
@@ -3285,15 +3401,16 @@ impl FileState {
         }
         let status = flags & !(O_CREAT | O_EXCL | O_TRUNC);
         if file.mode & 0o170000 == fifo::S_IFIFO {
-            return self.open_fifo(file.inode, fd, status, tid);
+            return self.open_fifo(file.path(), fd, status, tid);
         }
         if let Some(number) = file.device() {
-            let device = self.open_device(file, number)?;
+            let device = self.open_device(file.meta, number)?;
             if !rtc::is_memory_device(device) && flags & (3 | O_TRUNC) != 0 {
                 return Err(EROFS.into());
             }
             let slot = self.install(fd, Object::Node(file.inode), status);
             self.files[slot].as_mut().expect("open description").device = Some(device);
+            self.files[slot].as_mut().unwrap().mount = file.mount;
             self.open_names[slot] = resolved_name;
             return Ok(fd);
         }
@@ -3342,6 +3459,7 @@ impl FileState {
             self.resize_node::<U, R>(fs, file.inode, 0)?;
         }
         let slot = self.install(fd, Object::Node(file.inode), status);
+        self.files[slot].as_mut().unwrap().mount = file.mount;
         self.open_names[slot] = resolved_name;
         if created {
             let name = (resolved_name.len != 0)
@@ -3370,8 +3488,8 @@ impl FileState {
             return Err(ENOTDIR);
         }
         let old = self.processes[self.active].cwd;
-        self.processes[self.active].cwd = meta.inode;
-        self.collect(old);
+        self.processes[self.active].cwd = meta.path();
+        self.collect(old.inode);
         Ok(0)
     }
 
@@ -3385,8 +3503,11 @@ impl FileState {
             return Err(ENOTDIR);
         }
         let old = self.processes[self.active].cwd;
-        self.processes[self.active].cwd = inode;
-        self.collect(old);
+        self.processes[self.active].cwd = PathRef {
+            inode,
+            mount: file.mount,
+        };
+        self.collect(old.inode);
         Ok(0)
     }
 
@@ -3400,8 +3521,8 @@ impl FileState {
         }
         // Suite tasks currently use one privileged identity. A credential
         // implementation must check directory search and CAP_SYS_CHROOT here.
-        let old_root = core::mem::replace(&mut self.processes[table].root, directory.inode);
-        self.collect(old_root);
+        let old_root = core::mem::replace(&mut self.processes[table].root, directory.path());
+        self.collect(old_root.inode);
         Ok(0)
     }
 
@@ -3414,13 +3535,14 @@ impl FileState {
         let mut result = [0; MAX_PATH];
         let cwd = self.processes[self.active].cwd;
         let root = self.processes[self.active].root;
-        if cwd >= FIRST_INODE && self.ram.borrow().unlinked(cwd) {
+        if cwd.inode >= FIRST_INODE && self.ram.borrow().unlinked(cwd.inode) {
             return Err(ENOENT);
         }
-        if overlay::contains(cwd) && self.overlay_unlinked(cwd) {
+        if overlay::contains(cwd.inode) && self.overlay_unlinked(cwd.inode) {
             return Err(ENOENT);
         }
-        let (mut start, reachable) = self.directory_path_from(fs, cwd, root, &mut result, false)?;
+        let (mut start, reachable) =
+            self.directory_path_from(fs, cwd.inode, root.inode, &mut result, false)?;
         if !reachable {
             let prefix = b"(unreachable)";
             let end = start;
@@ -4460,9 +4582,12 @@ impl FileState {
         Ok(0)
     }
 
-    fn fd_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Metadata> {
+    fn fd_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Located> {
         let (slot, file) = self.open_file(fd)?;
-        self.fd_metadata_for(fs, slot, file)
+        self.fd_metadata_for(fs, slot, file).map(|meta| Located {
+            meta,
+            mount: file.mount,
+        })
     }
 
     fn fd_metadata_for<R: ReadAt>(
@@ -4533,7 +4658,7 @@ impl FileState {
             return self.exe_path(fs, exe, output);
         }
         if let Some(inode) = self.proc_directory_target(meta.inode)? {
-            return self.proc_directory_path(fs, inode, output);
+            return self.proc_directory_path(fs, inode.inode, output);
         }
         if let Some((table, generation, fd)) = procfs::decode_fd_entry(meta.inode) {
             return self.proc_fd_link_target(fs, table, generation, fd, output);
@@ -4611,7 +4736,7 @@ impl FileState {
             self.metadata(fs, inode)?
         } else {
             let base = self.base(fs, fd, path)?;
-            self.resolve(fs, base, path, false)?
+            self.resolve(fs, base, path, false)?.meta
         };
         let count = self.link_target(fs, meta, &mut buffer)?.min(capacity);
         U::store(output, &buffer[..count])?;
@@ -4674,7 +4799,7 @@ impl FileState {
         flags: usize,
     ) -> Result<usize> {
         let node = self.metadata_at::<U, R>(fs, fd, path, flags)?;
-        write_stat::<U>(ptr, node, self.stat_device(node.inode))
+        write_stat::<U>(ptr, node.meta, self.stat_device(node.inode))
     }
 
     fn metadata_at<U: User, R: ReadAt>(
@@ -4683,7 +4808,7 @@ impl FileState {
         fd: usize,
         path: usize,
         flags: usize,
-    ) -> Result<Metadata> {
+    ) -> Result<Located> {
         const NOFOLLOW: usize = 0x100;
         const EMPTY_PATH: usize = 0x1000;
         const NO_AUTOMOUNT: usize = 0x800;
@@ -4705,9 +4830,9 @@ impl FileState {
         self.resolve(fs, base, path, flags & NOFOLLOW == 0)
     }
 
-    fn empty_path_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Metadata> {
+    fn empty_path_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Located> {
         if fd as isize == AT_FDCWD {
-            return self.metadata(fs, self.processes[self.active].cwd);
+            return self.located(fs, self.processes[self.active].cwd);
         }
         self.fd_metadata(fs, fd)
     }

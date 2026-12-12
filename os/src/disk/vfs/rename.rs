@@ -31,6 +31,10 @@ impl FileState {
         let path = U::path(new_ptr, &mut buffer)?;
         let new_trailing = path.ends_with('/');
         let (parent, name) = self.parent_and_name(fs, new_fd, path, true, false)?;
+        if old_parent.mount != parent.mount {
+            return Err(super::EXDEV);
+        }
+        let (old_parent, parent) = (old_parent.inode, parent.inode);
         if super::overlay::contains(old_parent) || super::overlay::contains(parent) {
             self.overlay_rename(
                 fs,
