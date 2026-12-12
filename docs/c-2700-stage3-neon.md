@@ -243,4 +243,27 @@
 - 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
 
 ### 4. 下一步开发位置
-- 进入 **阶段三十五 B**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs/inotify.rs`、`tests/ext4_host.rs`）：完整核对并验证 LTP `inotify07` 与 `inotify08` 语义。
+- 阶段三十五 A 已完成。
+
+---
+
+## 阶段三十五 B：OverlayFS inotify07 与 inotify08 语义
+
+### 1. 已实现功能
+- **真实 VFS 事件链路与 `fdinfo` 完善（`os/src/disk/vfs/procfs.rs`、`tests/ext4_host.rs`）**：
+  - 在 `/proc/self/fdinfo/<inotify_fd>` 中为每个 watch 输出实际设备号 `sdev:{:x}`（对接 `stat_device`，OverlayFS/tmpfs 报告真实次设备号而非固定 `0`）。
+  - 对照 LTP 20240524 `inotify07.c` 与 `inotify08.c` 完整验证真实 EXT4 下层 + tmpfs 上层 OverlayFS 挂载下的全套事件语义：
+    - `inotify07`：文件 watch → `drop_caches=2` 回收缓存 → `chmod` 触发文件 copy-up → 连续 `chmod` 重复事件合并 → `open(O_RDWR)` / `close` → 精确按序投递 `IN_ATTRIB`、`IN_OPEN`、`IN_CLOSE_WRITE`（空名）、重复 `inotify_add_watch` 返回同一 `wd`、`inotify_rm_watch` 有效、直接操作 `upperdir` 不污染 overlay watch。
+    - `inotify08`：目录 watch → `drop_caches=2` 回收缓存 → `chmod` 触发目录 copy-up → 精确投递 `IN_ISDIR | IN_ATTRIB`（空名）→ 对合并目录内既有下层子文件执行 `chmod`/`open(O_RDWR)`/`write`/`close` → 精确按序投递子文件 `IN_ATTRIB`/`IN_OPEN`/`IN_CLOSE_WRITE`（携带 `"file"` 名称）、重复 `inotify_add_watch` 返回同一 `wd`、直接操作 `upperdir` 不污染 overlay watch。
+  - 原盘 LTP `inotify07`/`inotify08` 运行仍需 B 侧提供 `LTP_DEV` 块设备与制盘运行器环境；C 侧内核语义已在真实 EXT4+tmpfs 后端验证完备。
+
+### 2. 关键修改文件
+- `os/src/disk/vfs/procfs.rs`
+- `tests/ext4_host.rs`
+
+### 3. 必要验证结果
+- 宿主定向单测：`overlayfs_inotify07_and_inotify08_semantics_on_ext4_and_ram_lowers` 通过。
+- 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
+
+### 4. 下一步开发位置
+- 进入 **阶段三十六**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs/mount.rs`、`os/src/disk/vfs/procfs.rs`、`os/src/disk/vfs.rs`）：完善 OverlayFS 元数据、`mountinfo`/`mounts`/`fdinfo`、忙卸载、`IN_UNMOUNT`/`IN_IGNORED` 事件及反复卸挂与工作区重置资源生命周期。

@@ -6491,3 +6491,160 @@ fn overlayfs_inode_identity_survives_copy_up_drop_caches_and_isolates_mounts() {
     assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
     assert_eq!(files.overlay_cached_nodes(), 0);
 }
+
+#[test]
+fn overlayfs_inotify07_and_inotify08_semantics_on_ext4_and_ram_lowers() {
+    use vfs::User;
+    // Build a synthetic EXT4 image containing /lower/dir/file directly on EXT4.
+    let mut image = sample();
+    let table = 8192;
+    // Inode 4 = /lower (dir, block 7), Inode 5 = /lower/dir (dir, block 8),
+    // Inode 6 = /lower/dir/file (reg, 5 bytes in block 9).
+    for (num, block, is_dir, size) in [(4, 7, true, 4096u32), (5, 8, true, 4096), (6, 9, false, 5)]
+    {
+        let off = table + (num - 1) * 256;
+        image.0.copy_within(table + 256..table + 512, off);
+        put16(&mut image.0, off, if is_dir { 0o040755 } else { 0o100644 });
+        put32(&mut image.0, off + 4, size);
+        put16(&mut image.0, off + 0x38, 1);
+        put32(&mut image.0, off + 0x3c, block);
+    }
+    directory(&mut image.0, 3, &[(4, 2, b"lower")]);
+    directory(&mut image.0, 7, &[(5, 2, b"dir"), (6, 1, b"topfile")]);
+    directory(&mut image.0, 8, &[(6, 1, b"file")]);
+    image.0[9 * 4096..9 * 4096 + 5].copy_from_slice(b"HELLO");
+
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    let call = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<HostUser, _>(fs, id, args)
+    };
+    let drop_caches = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>| {
+        HostUser::store(0, b"/proc/sys/vm/drop_caches\0").unwrap();
+        let fd = call(files, fs, 56, [cwd, 0, 1, 0, 0, 0]) as usize;
+        HostUser::store(32, b"2\n").unwrap();
+        assert_eq!(call(files, fs, 64, [fd, 32, 2, 0, 0, 0]), 2);
+        assert_eq!(call(files, fs, 57, [fd, 0, 0, 0, 0, 0]), 0);
+    };
+    let read_events = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, ifd: usize| {
+        let mut out: Vec<(i32, u32, Vec<u8>)> = Vec::new();
+        let n = call(files, fs, 63, [ifd, 512, 512, 0, 0, 0]);
+        if n <= 0 {
+            return out;
+        }
+        USER.with_borrow(|m| {
+            let mut slice = &m[512..512 + n as usize];
+            while slice.len() >= 16 {
+                let wd = i32::from_le_bytes(slice[0..4].try_into().unwrap());
+                let mask = u32::from_le_bytes(slice[4..8].try_into().unwrap());
+                let name_len = u32::from_le_bytes(slice[12..16].try_into().unwrap()) as usize;
+                let name = if name_len > 0 {
+                    let raw = &slice[16..16 + name_len];
+                    let end = raw.iter().position(|&b| b == 0).unwrap_or(name_len);
+                    raw[..end].to_vec()
+                } else {
+                    Vec::new()
+                };
+                out.push((wd, mask, name));
+                slice = &slice[16 + name_len..];
+            }
+        });
+        out
+    };
+
+    // Mount tmpfs upper/work and OverlayFS over real EXT4 /lower.
+    for dir in [b"/tmp/i78_tmp\0".as_slice(), b"/tmp/i78_ovl\0"] {
+        HostUser::store(0, dir).unwrap();
+        assert_eq!(call(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    }
+    HostUser::store(0, b"/tmp/i78_tmp\0").unwrap();
+    HostUser::store(32, b"tmpfs\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 0, 32, 0, 0, 0]), 0);
+    for dir in [b"/tmp/i78_tmp/upper\0".as_slice(), b"/tmp/i78_tmp/work\0"] {
+        HostUser::store(0, dir).unwrap();
+        assert_eq!(call(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    }
+    HostUser::store(0, b"overlay\0").unwrap();
+    HostUser::store(16, b"/tmp/i78_ovl\0").unwrap();
+    HostUser::store(
+        64,
+        b"lowerdir=/lower,upperdir=/tmp/i78_tmp/upper,workdir=/tmp/i78_tmp/work\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 64, 0]), 0);
+
+    // --- inotify07 flow: file watch -> drop_caches=2 -> chmod copy-up -> open/close + coalescing ---
+    let ifd7 = call(&mut files, &mut fs, 26, [0o4000, 0, 0, 0, 0, 0]) as usize;
+    HostUser::store(160, b"/tmp/i78_ovl/topfile\0").unwrap();
+    let wd7 = call(&mut files, &mut fs, 27, [ifd7, 160, 0x002c, 0, 0, 0]) as i32; // IN_ATTRIB|IN_OPEN|IN_CLOSE_WRITE
+    assert!(wd7 > 0);
+    drop_caches(&mut files, &mut fs);
+    // Two consecutive chmods coalesce into one IN_ATTRIB; first triggers file copy-up.
+    assert_eq!(call(&mut files, &mut fs, 53, [cwd, 160, 0o600, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 53, [cwd, 160, 0o600, 0, 0, 0]), 0);
+    // Open O_RDWR and close -> IN_OPEN + IN_CLOSE_WRITE.
+    let f7 = call(&mut files, &mut fs, 56, [cwd, 160, 2, 0, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 57, [f7, 0, 0, 0, 0, 0]), 0);
+    // Direct access to upperdir/topfile MUST NOT pollute overlay watch.
+    HostUser::store(200, b"/tmp/i78_tmp/upper/topfile\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 53, [cwd, 200, 0o644, 0, 0, 0]), 0);
+    // Re-adding watch returns the exact same wd.
+    assert_eq!(
+        call(&mut files, &mut fs, 27, [ifd7, 160, 0x002c, 0, 0, 0]) as i32,
+        wd7
+    );
+    assert_eq!(
+        read_events(&mut files, &mut fs, ifd7),
+        vec![
+            (wd7, 0x0004, Vec::new()), // IN_ATTRIB (coalesced)
+            (wd7, 0x0020, Vec::new()), // IN_OPEN
+            (wd7, 0x0008, Vec::new()), // IN_CLOSE_WRITE
+        ]
+    );
+    assert_eq!(
+        call(&mut files, &mut fs, 28, [ifd7, wd7 as usize, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(call(&mut files, &mut fs, 57, [ifd7, 0, 0, 0, 0, 0]), 0);
+
+    // --- inotify08 flow: dir watch -> drop_caches=2 -> chmod dir copy-up -> modify child file ---
+    let ifd8 = call(&mut files, &mut fs, 26, [0o4000, 0, 0, 0, 0, 0]) as usize;
+    HostUser::store(160, b"/tmp/i78_ovl/dir\0").unwrap();
+    HostUser::store(200, b"/tmp/i78_ovl/dir/file\0").unwrap();
+    let wd8 = call(&mut files, &mut fs, 27, [ifd8, 160, 0x002c, 0, 0, 0]) as i32;
+    assert!(wd8 > 0);
+    drop_caches(&mut files, &mut fs);
+    // chmod dir triggers directory copy-up -> IN_ISDIR | IN_ATTRIB with empty name.
+    assert_eq!(call(&mut files, &mut fs, 53, [cwd, 160, 0o700, 0, 0, 0]), 0);
+    // Modify child file inside copied-up dir: chmod + open(O_RDWR) + close.
+    assert_eq!(call(&mut files, &mut fs, 53, [cwd, 200, 0o600, 0, 0, 0]), 0);
+    let f8 = call(&mut files, &mut fs, 56, [cwd, 200, 2, 0, 0, 0]) as usize;
+    HostUser::store(240, b"WORLD").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 64, [f8, 240, 5, 0, 0, 0]), 5);
+    assert_eq!(call(&mut files, &mut fs, 57, [f8, 0, 0, 0, 0, 0]), 0);
+    // Direct upper/dir mutation MUST NOT pollute overlay dir watch.
+    HostUser::store(260, b"/tmp/i78_tmp/upper/dir\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 53, [cwd, 260, 0o755, 0, 0, 0]), 0);
+    // Re-adding watch on ovl/dir returns exact same wd8.
+    assert_eq!(
+        call(&mut files, &mut fs, 27, [ifd8, 160, 0x002c, 0, 0, 0]) as i32,
+        wd8
+    );
+    assert_eq!(
+        read_events(&mut files, &mut fs, ifd8),
+        vec![
+            (wd8, 0x4000_0004, Vec::new()),  // IN_ISDIR | IN_ATTRIB
+            (wd8, 0x0004, b"file".to_vec()), // child IN_ATTRIB
+            (wd8, 0x0020, b"file".to_vec()), // child IN_OPEN
+            (wd8, 0x0008, b"file".to_vec()), // child IN_CLOSE_WRITE
+        ]
+    );
+    assert_eq!(call(&mut files, &mut fs, 57, [ifd8, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(0, b"/tmp/i78_ovl\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(0, b"/tmp/i78_tmp\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+}

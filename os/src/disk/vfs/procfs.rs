@@ -1227,8 +1227,11 @@ impl FileState {
                     }
                     let _ = writeln!(
                         out,
-                        "inotify wd:{} ino:{:x} sdev:0 mask:{:x}",
-                        watch.wd, watch.inode, watch.mask
+                        "inotify wd:{} ino:{:x} sdev:{:x} mask:{:x}",
+                        watch.wd,
+                        watch.inode,
+                        self.stat_device(watch.inode),
+                        watch.mask
                     );
                 }
             }
