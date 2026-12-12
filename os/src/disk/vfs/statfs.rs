@@ -39,7 +39,14 @@ impl FileState {
         } else {
             (0xef53, 4096, fs.space_usage().map_err(errno)?, true)
         };
-        write::<U>(output, magic, block_size, usage, read_only)
+        write::<U>(
+            output,
+            magic,
+            block_size,
+            usage,
+            read_only,
+            self.nosymfollow(inode),
+        )
     }
 }
 
@@ -49,6 +56,7 @@ fn write<U: User>(
     block_size: u64,
     usage: ext4::SpaceUsage,
     read_only: bool,
+    nosymfollow: bool,
 ) -> Result<usize> {
     let mut bytes = [0; 120];
     // Seven 64-bit counts, two packed fsid words, name/fragment size,
@@ -64,7 +72,7 @@ fn write<U: User>(
         usage.fsid,
         255,
         block_size,
-        0x20 | u64::from(read_only), // ST_VALID | ST_RDONLY
+        0x20 | u64::from(read_only) | (u64::from(nosymfollow) << 13), // ST_VALID, RDONLY, NOSYMFOLLOW
     ];
     for (field, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
         *field = word.to_le_bytes();

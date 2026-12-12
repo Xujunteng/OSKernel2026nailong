@@ -615,6 +615,7 @@ pub(crate) struct FileState {
     rtc: Option<rtc::Rtc>,
     runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
     mount: RefCell<fat::Mount>,
+    instances: alloc::vec::Vec<mount::Instance>,
     tmpfs: alloc::vec::Vec<mount::Tmpfs>,
     overlay: RefCell<overlay::OverlayState>,
     pipes: Pipes,
@@ -646,6 +647,7 @@ impl FileState {
             rtc: None,
             runtimes: [None; runtime::SLOTS],
             mount: RefCell::new(fat::Mount::EMPTY),
+            instances: alloc::vec::Vec::new(),
             tmpfs: alloc::vec::Vec::new(),
             overlay: RefCell::new(overlay::OverlayState::new()),
             pipes: Pipes::new(),
@@ -901,6 +903,7 @@ impl FileState {
         self.workspace = workspace;
         self.mount.get_mut().clear();
         self.tmpfs.clear();
+        self.instances.clear();
         self.overlay.get_mut().reset();
         self.eventfds.reset();
         self.epolls.get_mut().reset();
@@ -2359,7 +2362,7 @@ impl FileState {
                 return Err(EXDEV);
             }
             if meta.is_symlink() && (follow || end < len) {
-                if no_symlinks {
+                if no_symlinks || self.nosymfollow(meta.inode) {
                     return Err(ELOOP);
                 }
                 links += 1;

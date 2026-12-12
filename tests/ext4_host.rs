@@ -7013,3 +7013,45 @@ fn overlayfs_metadata_procfs_remount_busy_unmount_and_lifecycle() {
     assert_eq!(files.overlay_mount_count(), 0);
     assert_eq!(files.overlay_cached_nodes(), 0);
 }
+
+fn stage4_case(label: &'static str, run: impl FnOnce(&mut dyn FnMut(usize, [usize; 6]) -> isize)) {
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.start_case(&mut fs, ext4::ROOT, Some(label)).unwrap();
+    files.select_process(2).unwrap();
+    run(&mut |id, args| files.syscall::<HostUser, _>(&mut fs, id, args));
+}
+
+fn user_word(address: usize) -> u64 {
+    use vfs::User;
+    let mut word = [0; 8];
+    HostUser::load(address, &mut word).unwrap();
+    u64::from_le_bytes(word)
+}
+
+#[test]
+fn stage37_nosymfollow() {
+    use vfs::User;
+    stage4_case("nosym", |call| {
+        let cwd = (-100isize) as usize;
+        HostUser::store(32, b"/tmp/ns\0").unwrap();
+        HostUser::store(64, b"tmpfs\0").unwrap();
+        HostUser::store(96, b"/tmp/ns/link\0").unwrap();
+        HostUser::store(128, b"/tmp\0").unwrap();
+        assert_eq!(call(34, [cwd, 32, 0o777, 0, 0, 0]), 0);
+        assert_eq!(call(40, [0, 32, 64, 256, 0, 0]), 0);
+        assert_eq!(call(36, [128, cwd, 96, 0, 0, 0]), 0);
+        assert_eq!(call(56, [cwd, 96, 0, 0, 0, 0]), -40);
+        assert_eq!(call(78, [cwd, 96, 256, 64, 0, 0]), 4);
+        assert_eq!(call(79, [cwd, 96, 256, 256, 0, 0]), 0);
+        let fd = call(56, [cwd, 96, 0o10400000, 0, 0, 0]);
+        assert!(fd >= 3);
+        for (nr, arg) in [(43, 32), (44, fd as usize)] {
+            assert_eq!(call(nr, [arg, 256, 0, 0, 0, 0]), 0);
+            assert_eq!(user_word(336) & 8192, 8192);
+        }
+        assert_eq!(call(40, [0, 32, 0, 32, 0, 0]), 0);
+        assert!(call(56, [cwd, 96, 0, 0, 0, 0]) >= 3);
+    });
+}

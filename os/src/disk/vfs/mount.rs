@@ -10,7 +10,14 @@ use procfs::ProcOutput;
 
 const MS_RDONLY: usize = 1;
 const MS_REMOUNT: usize = 32;
-const TMPFS_FLAGS: usize = MS_RDONLY | 2 | 4 | 8 | MS_REMOUNT | 32768 | (1 << 21);
+const MS_NOSYMFOLLOW: usize = 256;
+
+pub(super) struct Instance {
+    root: u32,
+    flags: usize,
+}
+
+const TMPFS_FLAGS: usize = MS_NOSYMFOLLOW | MS_RDONLY | 2 | 4 | 8 | MS_REMOUNT | 32768 | (1 << 21);
 const TMPFS_MOUNTS: usize = 8;
 
 pub(super) struct Tmpfs {
@@ -54,6 +61,13 @@ struct MountView<'a> {
 }
 
 impl FileState {
+    pub(super) fn nosymfollow(&self, inode: u32) -> bool {
+        let root = self.filesystem_id(inode);
+        self.instances
+            .iter()
+            .any(|m| m.root == root && m.flags & MS_NOSYMFOLLOW != 0)
+    }
+
     pub(super) fn tmpfs_for(&self, inode: u32) -> Option<&Tmpfs> {
         if inode < FIRST_INODE || self.tmpfs.is_empty() {
             return None;
@@ -221,9 +235,20 @@ impl FileState {
                 return Err(EINVAL);
             }
             if self.overlay_is_mount_root(target.inode) {
-                return self.remount_overlay(target.inode, flags & MS_RDONLY != 0);
+                self.remount_overlay(target.inode, flags & MS_RDONLY != 0)?;
+            } else if target.inode == fat::FIRST {
+                if self.mount.borrow().writable() == (flags & MS_RDONLY != 0) {
+                    return Err(EROFS);
+                }
+            } else {
+                self.remount_tmpfs(target.inode, flags & MS_RDONLY != 0)?;
             }
-            return self.remount_tmpfs(target.inode, flags & MS_RDONLY != 0);
+            self.instances
+                .iter_mut()
+                .find(|m| m.root == target.inode)
+                .ok_or(EINVAL)?
+                .flags = flags & !MS_REMOUNT;
+            return Ok(0);
         }
         enum MountKind {
             Tmpfs,
@@ -293,33 +318,43 @@ impl FileState {
         } else {
             U::path(options, &mut path)?
         };
-        match mount_kind {
+        self.instances.try_reserve(1).map_err(|_| -12isize)?;
+        let root = match mount_kind {
             MountKind::Tmpfs => {
-                return self.attach_tmpfs::<U>(target.inode, flags, options, saved_source);
+                self.attach_tmpfs::<U>(target.inode, flags, options, saved_source)?;
+                self.tmpfs.last().unwrap().root
             }
             MountKind::Overlay => {
-                return self.attach_overlay::<U, R>(
+                self.attach_overlay::<U, R>(
                     fs,
                     target.inode,
                     flags & MS_RDONLY != 0,
                     options,
                     saved_source.as_deref().unwrap_or(b"overlay"),
-                );
+                )?;
+                self.overlay_root_for_covered(target.inode).unwrap()
             }
-            MountKind::Vfat => {}
-        }
-        let (number, partition) = fat_device.expect("vfat partition");
-        let writable = match options {
-            "" => false,
-            "rw" if flags & MS_RDONLY == 0 => true,
-            _ => return Err(EINVAL),
+            MountKind::Vfat => {
+                let (number, partition) = fat_device.expect("vfat partition");
+                let writable = match options {
+                    "" => false,
+                    "rw" if flags & MS_RDONLY == 0 => true,
+                    _ => return Err(EINVAL),
+                };
+                if writable && !fs.storage().can_write() {
+                    return Err(EROFS);
+                }
+                self.mount.get_mut().attach(
+                    target.inode,
+                    number,
+                    partition,
+                    writable,
+                    fs.storage(),
+                )?;
+                fat::FIRST
+            }
         };
-        if writable && !fs.storage().can_write() {
-            return Err(EROFS);
-        }
-        self.mount
-            .get_mut()
-            .attach(target.inode, number, partition, writable, fs.storage())?;
+        self.instances.push(Instance { root, flags });
         Ok(0)
     }
 
@@ -337,7 +372,9 @@ impl FileState {
         let cwd = self.processes[self.active].cwd;
         let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
         if self.overlay_is_mount_root(target.inode) {
-            return self.unmount_overlay(target.inode);
+            self.unmount_overlay(target.inode)?;
+            self.instances.retain(|m| m.root != target.inode);
+            return Ok(0);
         }
         if let Some(slot) = self
             .tmpfs
@@ -363,6 +400,7 @@ impl FileState {
             self.notify_unmount_fs(root);
             self.ram.borrow_mut().remove_mount(root);
             self.tmpfs.remove(slot);
+            self.instances.retain(|m| m.root != root);
             return Ok(0);
         }
         if target.inode != fat::FIRST {
@@ -382,6 +420,7 @@ impl FileState {
         self.notify_unmount_fs(fat::FIRST);
         self.mount.get_mut().flush(fs.storage())?;
         self.mount.get_mut().clear();
+        self.instances.retain(|m| m.root != fat::FIRST);
         Ok(0)
     }
 
@@ -491,6 +530,9 @@ impl FileState {
                 append_escaped(&mut out, path);
                 out.append(b" ");
                 out.append(access);
+                if self.nosymfollow(mount.root) {
+                    out.append(b",nosymfollow");
+                }
                 out.append(b" - ");
                 out.append(mount.kind);
                 out.append(b" ");
@@ -525,6 +567,9 @@ impl FileState {
                 out.append(mount.kind);
                 out.append(b" ");
                 out.append(access);
+                if self.nosymfollow(mount.root) {
+                    out.append(b",nosymfollow");
+                }
                 if let Some(ovl) = mount.overlay {
                     out.append(b",lowerdir=");
                     append_escaped(&mut out, &ovl.lower_opt);
