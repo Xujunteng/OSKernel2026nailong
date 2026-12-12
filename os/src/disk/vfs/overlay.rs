@@ -1292,6 +1292,7 @@ impl FileState {
             return;
         }
         let still_held = self.proc.keeps_image(|image| image == inode)
+            || self.inotifies.watches_inode(inode)
             || self
                 .processes
                 .iter()
@@ -1309,6 +1310,101 @@ impl FileState {
         if let Some(u_ino) = upper {
             self.collect(u_ino);
         }
+    }
+
+    /// Reclaim unreferenced OverlayFS dentry/inode cache entries on
+    /// `/proc/sys/vm/drop_caches` command 2 while preserving active references
+    /// and inotify-watched logical inodes so subsequent lookups re-associate.
+    pub(super) fn overlay_drop_caches(&mut self) {
+        let count = self.overlay.borrow().nodes.len();
+        if count == 0 {
+            return;
+        }
+        let mut hard_pinned = alloc::vec![false; count];
+        let mut watch_pinned = alloc::vec![false; count];
+        {
+            let overlay = self.overlay.borrow();
+            for (idx, node) in overlay.nodes.iter().enumerate() {
+                if !node.live {
+                    continue;
+                }
+                let ino = FIRST_INODE + idx as u32;
+                let is_mount_root = overlay.mount_by_root(ino).is_some();
+                let is_hard = is_mount_root
+                    || self.proc.keeps_image(|image| image == ino)
+                    || self
+                        .processes
+                        .iter()
+                        .any(|p| p.pid != 0 && (p.cwd == ino || p.root == ino))
+                    || self
+                        .files
+                        .iter()
+                        .flatten()
+                        .any(|file| file.object.inode() == Some(ino))
+                    || self.pipes.has_fifo(|owner| owner == ino);
+                if is_hard {
+                    hard_pinned[idx] = true;
+                }
+                if self.inotifies.watches_inode(ino) {
+                    watch_pinned[idx] = true;
+                }
+            }
+            // Pin ancestor chains of hard-pinned nodes so open fds, cwd, and root
+            // keep valid path resolution and copy-up parents.
+            for idx in 0..count {
+                if !hard_pinned[idx] {
+                    continue;
+                }
+                let mut cur = overlay.nodes[idx].parent;
+                for _ in 0..count {
+                    let Some(p_idx) = cur.checked_sub(FIRST_INODE).map(|i| i as usize) else {
+                        break;
+                    };
+                    if p_idx >= count || !overlay.nodes[p_idx].live || hard_pinned[p_idx] {
+                        break;
+                    }
+                    hard_pinned[p_idx] = true;
+                    cur = overlay.nodes[p_idx].parent;
+                }
+            }
+        }
+
+        let mut overlay = self.overlay.borrow_mut();
+        for idx in 0..count {
+            if !overlay.nodes[idx].live {
+                continue;
+            }
+            overlay.nodes[idx].pinned_dentry = false;
+            if !hard_pinned[idx] && !watch_pinned[idx] {
+                overlay.nodes[idx] = OverlayNode::EMPTY;
+            }
+        }
+        // Detach parent pointers of watch-only nodes whose parent dentry was evicted;
+        // the next path lookup will re-attach the live parent via iget_or_create.
+        for idx in 0..count {
+            if !overlay.nodes[idx].live {
+                continue;
+            }
+            let parent = overlay.nodes[idx].parent;
+            if let Some(p_idx) = parent.checked_sub(FIRST_INODE).map(|i| i as usize)
+                && (p_idx >= count || !overlay.nodes[p_idx].live)
+            {
+                overlay.nodes[idx].parent = 0;
+            }
+        }
+        while overlay.nodes.last().is_some_and(|node| !node.live) {
+            overlay.nodes.pop();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overlay_cached_nodes(&self) -> usize {
+        self.overlay
+            .borrow()
+            .nodes
+            .iter()
+            .filter(|node| node.live)
+            .count()
     }
 
     pub(super) fn overlay_dir_is_empty<R: ReadAt>(

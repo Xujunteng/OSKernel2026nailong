@@ -1622,7 +1622,17 @@ impl FileState {
                     self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
                 }
                 Object::Inotify(index) => {
+                    let watched: alloc::vec::Vec<u32> = self
+                        .inotifies
+                        .watches(index)
+                        .iter()
+                        .map(|w| w.inode)
+                        .filter(|&ino| overlay::contains(ino))
+                        .collect();
                     self.inotifies.close(index);
+                    for ino in watched {
+                        self.collect_overlay(ino);
+                    }
                     self.pipes.generation = self.pipes.generation.wrapping_add(1);
                     self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
                 }
@@ -3664,6 +3674,9 @@ impl FileState {
                     position,
                     self.directory_index.get_mut(),
                 )?;
+                if inode == procfs::DROP_CACHES {
+                    self.overlay_drop_caches();
+                }
                 if offset.is_none() {
                     self.files[slot].as_mut().expect("open description").offset += count as u64;
                 }

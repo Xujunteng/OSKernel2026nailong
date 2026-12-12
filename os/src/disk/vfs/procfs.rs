@@ -39,7 +39,7 @@ static LEASE_BREAK_TIME_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_LEASE_BREA
 // depends on the PID limit, independently of the open file-table capacity.
 const STRIDE: u32 = 12;
 const VM: u32 = INOTIFY_MAX_WATCHES - 1;
-const DROP_CACHES: u32 = VM - 1;
+pub(super) const DROP_CACHES: u32 = VM - 1;
 const PID_FIRST: u32 = DROP_CACHES - STRIDE * (PROC_PID_MAX as u32 - 1);
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;

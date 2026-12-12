@@ -219,4 +219,28 @@
 - 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
 
 ### 4. 下一步开发位置
-- 进入 **阶段三十五 A**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs/inotify.rs`、`os/src/disk/vfs/procfs.rs`、`os/src/disk/vfs.rs`）：实现 OverlayFS 逻辑 inode 缓存回收（接入 `/proc/sys/vm/drop_caches` 命令 2）与跨 copy-up/缓存失效后的身份稳定性。
+- 阶段三十四 B 已完成。
+
+---
+
+## 阶段三十五 A：OverlayFS inode 身份管理
+
+### 1. 已实现功能
+- **真实缓存回收与逻辑 inode 身份稳定（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs/inotify.rs`、`os/src/disk/vfs/procfs.rs`、`os/src/disk/vfs.rs`）**：
+  - 在 `/proc/sys/vm/drop_caches` 命令 `2` 接入 `overlay_drop_caches`：真实回收所有未被打开文件、进程 `cwd`/`root`、可执行映像或活跃 inotify watch 引用的 OverlayFS dentry/inode 缓存节点，同时保留被 watch 绑定的逻辑 inode（置 `pinned_dentry = false`，解绑已回收父目录指针），不通过常驻全缓存绕过回收。
+  - 在 `iget_or_create` 中通过 `(mount_id, upper)` 与 `(mount_id, lower)` 实现跨 `drop_caches=2`、跨 copy-up、跨重新查找与重新打开的稳定逻辑 inode 重关联，保持原 watch 持续生效；同时保证不同 OverlayFS 挂载实例、直接访问 `lowerdir` 与直接访问 `upperdir` 之间 watch 完全隔离。
+  - 在 `inotify_rm_watch` 与关闭 `inotify` 描述符时回收已解链的 OverlayFS 节点，杜绝卸载/删除后的节点泄漏。
+
+### 2. 关键修改文件
+- `os/src/disk/vfs/overlay.rs`
+- `os/src/disk/vfs/inotify.rs`
+- `os/src/disk/vfs/procfs.rs`
+- `os/src/disk/vfs.rs`
+- `tests/ext4_host.rs`
+
+### 3. 必要验证结果
+- 宿主定向单测：`overlayfs_inode_identity_survives_copy_up_drop_caches_and_isolates_mounts` 通过（验证两独立挂载不同逻辑 inode、`drop_caches=2` 将缓存节点从 `>=6` 真实回收至 `3`（2 挂载根 + 1 被监听节点）、直接改下层或另一挂载不污染 watch、`drop_caches=2` 后 `chmod` 触发 copy-up 保持同一逻辑 `st_ino` 并投递 `IN_ATTRIB`、再次 `drop_caches=2` 后重开文件仍匹配同一逻辑节点并投递 `IN_OPEN`/`IN_CLOSE_NOWRITE`、卸载后节点归零）。
+- 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
+
+### 4. 下一步开发位置
+- 进入 **阶段三十五 B**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs/inotify.rs`、`tests/ext4_host.rs`）：完整核对并验证 LTP `inotify07` 与 `inotify08` 语义。

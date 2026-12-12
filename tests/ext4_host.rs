@@ -6349,3 +6349,145 @@ fn overlayfs_opaque_dirs_and_basic_rename_semantics() {
     HostUser::store(0, b"/tmp/rn_merged\0").unwrap();
     assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn overlayfs_inode_identity_survives_copy_up_drop_caches_and_isolates_mounts() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    let call = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<HostUser, _>(fs, id, args)
+    };
+    let mkdir = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &[u8]| {
+        HostUser::store(0, p).unwrap();
+        assert_eq!(call(files, fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    };
+    let drop_caches = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>| {
+        HostUser::store(0, b"/proc/sys/vm/drop_caches\0").unwrap();
+        let fd = call(files, fs, 56, [cwd, 0, 1, 0, 0, 0]) as usize;
+        HostUser::store(64, b"2\n").unwrap();
+        assert_eq!(call(files, fs, 64, [fd, 64, 2, 0, 0, 0]), 2);
+        assert_eq!(call(files, fs, 57, [fd, 0, 0, 0, 0, 0]), 0);
+    };
+
+    for dir in [
+        b"/tmp/id_lower\0".as_slice(),
+        b"/tmp/id_lower/sub\0",
+        b"/tmp/id_tmp1\0",
+        b"/tmp/id_tmp2\0",
+        b"/tmp/id_ovl1\0",
+        b"/tmp/id_ovl2\0",
+    ] {
+        mkdir(&mut files, &mut fs, dir);
+    }
+    HostUser::store(32, b"tmpfs\0").unwrap();
+    for t in [b"/tmp/id_tmp1\0".as_slice(), b"/tmp/id_tmp2\0"] {
+        HostUser::store(0, t).unwrap();
+        assert_eq!(call(&mut files, &mut fs, 40, [0, 0, 32, 0, 0, 0]), 0);
+    }
+    for dir in [
+        b"/tmp/id_tmp1/upper\0".as_slice(),
+        b"/tmp/id_tmp1/work\0",
+        b"/tmp/id_tmp2/upper\0",
+        b"/tmp/id_tmp2/work\0",
+    ] {
+        mkdir(&mut files, &mut fs, dir);
+    }
+    // Create lower files: one to watch, one unwatched to verify real cache eviction.
+    for path in [
+        b"/tmp/id_lower/sub/watched\0".as_slice(),
+        b"/tmp/id_lower/sub/unwatched\0",
+    ] {
+        HostUser::store(0, path).unwrap();
+        let fd = call(&mut files, &mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+        HostUser::store(64, b"abc").unwrap();
+        assert_eq!(call(&mut files, &mut fs, 64, [fd, 64, 3, 0, 0, 0]), 3);
+        assert_eq!(call(&mut files, &mut fs, 57, [fd, 0, 0, 0, 0, 0]), 0);
+    }
+
+    // Mount two independent overlays over the same lowerdir.
+    HostUser::store(0, b"overlay\0").unwrap();
+    HostUser::store(16, b"/tmp/id_ovl1\0").unwrap();
+    HostUser::store(
+        64,
+        b"lowerdir=/tmp/id_lower,upperdir=/tmp/id_tmp1/upper,workdir=/tmp/id_tmp1/work\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 64, 0]), 0);
+    HostUser::store(16, b"/tmp/id_ovl2\0").unwrap();
+    HostUser::store(
+        64,
+        b"lowerdir=/tmp/id_lower,upperdir=/tmp/id_tmp2/upper,workdir=/tmp/id_tmp2/work\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 64, 0]), 0);
+
+    // Distinct overlay mounts produce distinct logical inodes.
+    HostUser::store(128, b"/tmp/id_ovl1/sub/watched\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 128, 256, 0, 0, 0]), 0);
+    let ino1 = USER.with_borrow(|m| u64::from_le_bytes(m[264..272].try_into().unwrap()));
+    HostUser::store(64, b"/tmp/id_ovl2/sub/watched\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 64, 256, 0, 0, 0]), 0);
+    let ino2 = USER.with_borrow(|m| u64::from_le_bytes(m[264..272].try_into().unwrap()));
+    assert_ne!(ino1, ino2);
+
+    // Populate unwatched entry into overlay cache, add watch on ovl1/sub/watched.
+    HostUser::store(64, b"/tmp/id_ovl1/sub/unwatched\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 64, 256, 0, 0, 0]), 0);
+    let ifd = call(&mut files, &mut fs, 26, [0o4000, 0, 0, 0, 0, 0]) as usize; // IN_NONBLOCK
+    let wd = call(&mut files, &mut fs, 27, [ifd, 128, 0xfff, 0, 0, 0]);
+    assert!(wd > 0);
+    let cached_before = files.overlay_cached_nodes();
+    assert!(cached_before >= 6);
+
+    // drop_caches=2 genuinely evicts unreferenced overlay nodes (keeping only 2 roots + 1 watched).
+    drop_caches(&mut files, &mut fs);
+    assert_eq!(files.overlay_cached_nodes(), 3);
+
+    // Direct touch on lowerdir or second overlay mount MUST NOT trigger ovl1 watch.
+    HostUser::store(64, b"/tmp/id_lower/sub/watched\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 53, [cwd, 64, 0o640, 0, 0, 0]), 0);
+    HostUser::store(64, b"/tmp/id_ovl2/sub/watched\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 53, [cwd, 64, 0o600, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 63, [ifd, 256, 256, 0, 0, 0]), -11); // EAGAIN
+
+    // chmod on ovl1/sub/watched after drop_caches triggers copy-up and keeps same logical inode + watch!
+    assert_eq!(call(&mut files, &mut fs, 53, [cwd, 128, 0o600, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 128, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| assert_eq!(u64::from_le_bytes(m[264..272].try_into().unwrap()), ino1));
+    let n = call(&mut files, &mut fs, 63, [ifd, 256, 256, 0, 0, 0]);
+    assert!(n >= 16);
+    USER.with_borrow(|m| {
+        assert_eq!(
+            i32::from_le_bytes(m[256..260].try_into().unwrap()),
+            wd as i32
+        );
+        assert_eq!(u32::from_le_bytes(m[260..264].try_into().unwrap()), 0x0004); // IN_ATTRIB
+    });
+
+    // Another drop_caches + re-open still finds the exact same logical inode and notifies watch!
+    drop_caches(&mut files, &mut fs);
+    assert_eq!(files.overlay_cached_nodes(), 3);
+    let rfd = call(&mut files, &mut fs, 56, [cwd, 128, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 80, [rfd, 256, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|m| assert_eq!(u64::from_le_bytes(m[264..272].try_into().unwrap()), ino1));
+    assert_eq!(call(&mut files, &mut fs, 57, [rfd, 0, 0, 0, 0, 0]), 0);
+    let n2 = call(&mut files, &mut fs, 63, [ifd, 256, 256, 0, 0, 0]);
+    assert!(n2 >= 32); // IN_OPEN + IN_CLOSE_NOWRITE
+
+    // Removing watch and unmounting cleans up all overlay nodes without leak.
+    assert_eq!(
+        call(&mut files, &mut fs, 28, [ifd, wd as usize, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(call(&mut files, &mut fs, 57, [ifd, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(0, b"/tmp/id_ovl1\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(0, b"/tmp/id_ovl2\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(files.overlay_cached_nodes(), 0);
+}
