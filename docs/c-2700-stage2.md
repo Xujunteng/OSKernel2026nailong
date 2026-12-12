@@ -511,3 +511,16 @@
 ## 阶段二十三 A 补充 · 原盘混合目录
 
 - #54 vfs.rs 将配置安装放在必需目录分配后，避免后续 /tmp 分配失败留下配置。config_keeps_lower_entries_and_rejects_invalid_parent 通过，覆盖非目录拒绝、复用原盘 /etc、保留普通文件和悬空链接、仅补缺失项、pread、lseek 和 getdents。
+
+## 阶段二十三至二十九 · 2026-12-12 交接
+
+起点为 #54 b3b9793，远程 main 6a1e000。两条依赖分支均从对应上游提交建立，分别以 25d8136 和 033c83a 复用 C 截至 6d1e91e 的改动。评审新增实现请从下表对应基线开始。三个分支独立，未执行合并或团队验收。
+
+| C 分支 | 评审基线 | 阶段和新增提交 | 定向证据 |
+| --- | --- | --- | --- |
+| feat/c-2700-stage2 | b3b9793 | 23A 配置 6d1e91e、c0eb7da，29 卸载与缓存 26fa7b6、e83961f | 4 项宿主断言，RV/LA official Clippy 通过 |
+| feat/c-vfs-credentials | B #60 2dd2300 上的 25d8136 | 23B 搜索 905fc33，24A 创建 6ad2f26，24B 属主 65d0ae9，24C 目录项 2d68270，25 根目录与 maps 5ae142c，挂载权限与 F_SETFL 9b2d7aa | 6 项宿主断言，RV/LA official Clippy 通过。CAP_MKNOD、CAP_SYS_ADMIN 扩展待 B 评审 |
+| feat/c-aux-block-vfs | A #59 6726734 上的 033c83a | 26 节点 b0520cb，27 块 I/O 48f4f3d，28 VFAT 7bbfa7b、设备号 2d79eb7，双盘探针 725341e | 4 项宿主断言，两架构用户探针退出 0。LA Clippy、RV cargo check 通过，RV Clippy 在 A 的 virtio_blk.rs:58 报 large_const_arrays |
+
+- 23C 收尾复查仍无 B 账号数据。待 B 提供单一的 passwd、group 和可选 nsswitch.conf 数据源，向 start_with_config 传入文件名与字节切片。没有启用默认账号或重复回放 B 的五题。
+- 29 仍缺 LTP_DEV 和可用的 OverlayFS 上层与 copy-up。辅助盘当前仅支持一个 VFAT 挂载，主盘禁止裸写。LA 来宾请从仓库外独立工作树构建，避免父子 Cargo 链接配置叠加。
