@@ -101,4 +101,27 @@
 - 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
 
 ### 4. 下一步开发位置
-- 进入 **阶段三十二 B**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs.rs`、`os/src/disk/vfs/procfs.rs`）：实现 OverlayFS 上下层目录合并、路径查找、`getdents64`、`readlink`、`open`/`stat`/`chdir`/`fchdir` 与读操作。
+- 阶段三十二 A 已完成。
+
+---
+
+## 阶段三十二 B：OverlayFS 合并目录及路径查询
+
+### 1. 已实现功能
+- **上下层目录合并与路径解析（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs.rs`、`os/src/disk/vfs/procfs.rs`）**：
+  - 实现 `OverlayState::iget_or_create`（按 `(mount_id, upper)` / `(mount_id, lower)` 复用逻辑 inode，避免重复分配并保持身份一致）与 `overlay_lookup`：上层同名节点优先，缺失时回退下层；同名目录合并为同时记录 `upper` 与 `lower` 的逻辑目录；非目录覆盖目录或目录覆盖非目录按上层优先处理；遇到上层 whiteout 返回 `ENOENT`；遵守 opaque 目录屏蔽规则。
+  - 实现 `overlay_getdents`：合并上层与下层（支持 RAM/EXT4/FAT 下层）目录项，按上层名称去重，自动屏蔽 whiteout 与被覆盖项，支持短缓冲分页与 `d_ino == stat.st_ino`。
+  - 完整接入 `lookup`/`resolve`/`resolve_entry`/`open`/`openat`/`openat2`（含 `RESOLVE_NO_XDEV`/`RESOLVE_BENEATH`）/`stat`/`fstat`/`statx`/`getdents64`/`read`/`readlink`/`chdir`/`fchdir`/`getcwd` 及 `/proc/self/fd` 逻辑路径还原。
+
+### 2. 关键修改文件
+- `os/src/disk/vfs/overlay.rs`
+- `os/src/disk/vfs.rs`
+- `os/src/disk/vfs/procfs.rs`
+- `tests/ext4_host.rs`
+
+### 3. 必要验证结果
+- 宿主定向单测：`overlayfs_merged_directories_lookup_getdents_symlinks_and_chdir` 通过（验证嵌套合并目录、上层覆盖与下层独有文件读取、下层原文件只读不变、同名文件/目录类型冲突、符号链接读取与跟踪、短缓冲 `getdents64` 无重复枚举、`fchdir`/`chdir`/`getcwd`、挂载根 `..` 与 `openat2(RESOLVE_NO_XDEV)`）。
+- 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
+
+### 4. 下一步开发位置
+- 进入 **阶段三十三 A**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs.rs`、`os/src/disk/vfs/permissions.rs`、`os/src/disk/vfs/xattr.rs`、`os/src/disk/vfs/times.rs`）：实现 OverlayFS 普通文件真实 copy-up 与写/截断/属性修改路径。

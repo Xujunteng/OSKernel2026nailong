@@ -2,7 +2,7 @@
 //! Linux OverlayFS mount, merged namespace, copy-up, whiteout and logical inode identity.
 use super::{
     EBUSY, EINVAL, ENOENT, ENOMEM, ENOTDIR, EROFS, Ext4, FIRST_INODE as RAM_FIRST_INODE, FileState,
-    MAX_PATH, Metadata, ReadAt, Result, User, ext4, fat, procfs, rtc,
+    MAX_PATH, Metadata, ReadAt, Result, User, errno, ext4, fat, procfs, rtc,
 };
 use alloc::vec::Vec;
 
@@ -156,6 +156,52 @@ impl OverlayState {
             pinned_dentry: true,
         };
         Ok(FIRST_INODE + slot as u32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn iget_or_create(
+        &mut self,
+        mount_id: u32,
+        parent: u32,
+        name: &[u8],
+        upper: Option<u32>,
+        lower: Option<u32>,
+        is_dir: bool,
+        opaque: bool,
+    ) -> Result<u32> {
+        let existing = if let Some(u) = upper {
+            self.nodes
+                .iter()
+                .position(|n| n.live && !n.unlinked && n.mount_id == mount_id && n.upper == Some(u))
+        } else if let Some(l) = lower {
+            self.nodes.iter().position(|n| {
+                n.live
+                    && !n.unlinked
+                    && n.mount_id == mount_id
+                    && n.upper.is_none()
+                    && n.lower == Some(l)
+            })
+        } else {
+            None
+        };
+        if let Some(index) = existing {
+            let mut owned_name = Vec::new();
+            owned_name
+                .try_reserve_exact(name.len())
+                .map_err(|_| ENOMEM)?;
+            owned_name.extend_from_slice(name);
+            let node = &mut self.nodes[index];
+            node.parent = parent;
+            node.name = owned_name;
+            node.is_dir = is_dir;
+            node.opaque = opaque;
+            if is_dir {
+                node.lower = if opaque { None } else { lower };
+            }
+            node.pinned_dentry = true;
+            return Ok(FIRST_INODE + index as u32);
+        }
+        self.alloc_node(mount_id, parent, name, upper, lower, is_dir, opaque)
     }
 
     #[allow(dead_code)]
@@ -323,6 +369,306 @@ impl FileState {
         let mut meta = self.metadata(fs, real)?;
         meta.inode = inode;
         Ok(meta)
+    }
+
+    pub(super) fn overlay_unlinked(&self, inode: u32) -> bool {
+        self.overlay
+            .borrow()
+            .node(inode)
+            .is_ok_and(|node| node.unlinked)
+    }
+
+    pub(super) fn overlay_node_name(&self, inode: u32) -> Result<(u32, Vec<u8>, bool)> {
+        let overlay = self.overlay.borrow();
+        let node = overlay.node(inode)?;
+        Ok((node.parent, copy_bytes(&node.name)?, node.unlinked))
+    }
+
+    pub(super) fn overlay_real_inode(&self, inode: u32) -> Result<u32> {
+        let overlay = self.overlay.borrow();
+        let node = overlay.node(inode)?;
+        node.upper.or(node.lower).ok_or(ENOENT)
+    }
+
+    pub(super) fn overlay_read<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let real = self.overlay_real_inode(inode)?;
+        self.read_node(fs, real, offset, output)
+    }
+
+    pub(super) fn overlay_link_target<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let real = self.overlay_real_inode(inode)?;
+        if real >= RAM_FIRST_INODE {
+            self.ram.borrow().read(real, 0, output)
+        } else {
+            fs.read_link(real, output).map_err(errno)
+        }
+    }
+
+    pub(super) fn overlay_lookup_lower<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        lower_dir: u32,
+        name: &[u8],
+    ) -> Result<Metadata> {
+        if lower_dir >= RAM_FIRST_INODE {
+            let child = self.ram.borrow().child(lower_dir, name).ok_or(ENOENT)?;
+            self.ram.borrow().metadata(child)
+        } else if fat::contains(lower_dir) {
+            self.mount
+                .borrow_mut()
+                .lookup(fs.storage(), lower_dir, name)
+        } else {
+            self.directory_index.borrow_mut().child(fs, lower_dir, name)
+        }
+    }
+
+    pub(super) fn overlay_lookup<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        parent: u32,
+        name: &[u8],
+    ) -> Result<Metadata> {
+        let (mount_id, parent_upper, parent_lower, parent_is_dir, parent_opaque) = {
+            let overlay = self.overlay.borrow();
+            let node = overlay.node(parent)?;
+            (
+                node.mount_id,
+                node.upper,
+                node.lower,
+                node.is_dir,
+                node.opaque,
+            )
+        };
+        if !parent_is_dir {
+            return Err(ENOTDIR);
+        }
+        if name == b"." {
+            return self.overlay_metadata(fs, parent);
+        }
+        if name == b".." {
+            let up = self.overlay_parent_inode(fs, parent)?;
+            return self.metadata(fs, up);
+        }
+        if let Some(u_dir) = parent_upper
+            && let Some(u_child) = self.ram.borrow().child(u_dir, name)
+        {
+            if self.ram.borrow().is_whiteout(u_child) {
+                return Err(ENOENT);
+            }
+            let u_meta = self.ram.borrow().metadata(u_child)?;
+            if u_meta.is_directory() {
+                let explicit_opaque = self
+                    .ram
+                    .borrow()
+                    .get_raw_xattr(u_child, b"trusted.overlay.opaque")
+                    == Some(b"y");
+                let mut opaque = explicit_opaque || parent_opaque;
+                let mut lower_child = None;
+                if !opaque
+                    && let Some(l_dir) = parent_lower
+                    && let Ok(l_meta) = self.overlay_lookup_lower(fs, l_dir, name)
+                {
+                    if l_meta.is_directory() {
+                        lower_child = Some(l_meta.inode);
+                    } else {
+                        opaque = true;
+                    }
+                }
+                let ovl_ino = self.overlay.borrow_mut().iget_or_create(
+                    mount_id,
+                    parent,
+                    name,
+                    Some(u_child),
+                    lower_child,
+                    true,
+                    opaque,
+                )?;
+                return self.overlay_metadata(fs, ovl_ino);
+            }
+            let ovl_ino = self.overlay.borrow_mut().iget_or_create(
+                mount_id,
+                parent,
+                name,
+                Some(u_child),
+                None,
+                false,
+                false,
+            )?;
+            return self.overlay_metadata(fs, ovl_ino);
+        }
+        if parent_opaque {
+            return Err(ENOENT);
+        }
+        if let Some(l_dir) = parent_lower
+            && let Ok(l_meta) = self.overlay_lookup_lower(fs, l_dir, name)
+        {
+            let ovl_ino = self.overlay.borrow_mut().iget_or_create(
+                mount_id,
+                parent,
+                name,
+                None,
+                Some(l_meta.inode),
+                l_meta.is_directory(),
+                false,
+            )?;
+            return self.overlay_metadata(fs, ovl_ino);
+        }
+        Err(ENOENT)
+    }
+
+    pub(super) fn overlay_getdents<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        dir: u32,
+        mut next: u64,
+        mut emit: impl FnMut(u32, u8, &[u8], u64) -> bool,
+    ) -> Result<u64> {
+        let (upper, lower, is_dir, opaque, unlinked) = {
+            let overlay = self.overlay.borrow();
+            let node = overlay.node(dir)?;
+            (
+                node.upper,
+                node.lower,
+                node.is_dir,
+                node.opaque,
+                node.unlinked,
+            )
+        };
+        if !is_dir {
+            return Err(ENOTDIR);
+        }
+        if unlinked {
+            return Err(ENOENT);
+        }
+        let parent_ino = self.overlay_parent_inode(fs, dir)?;
+        let mut entries: Vec<(u32, u8, Vec<u8>)> = Vec::new();
+        entries.try_reserve(2).map_err(|_| ENOMEM)?;
+        entries.push((dir, 4, copy_bytes(b".")?));
+        entries.push((parent_ino, 4, copy_bytes(b"..")?));
+
+        let mut upper_names: Vec<Vec<u8>> = Vec::new();
+        if let Some(u_dir) = upper {
+            let mut raw_upper: Vec<(u32, u8, Vec<u8>, bool)> = Vec::new();
+            {
+                let ram = self.ram.borrow();
+                for (_, child_ino, kind, name) in ram.children(u_dir, 0) {
+                    let wh = ram.is_whiteout(child_ino);
+                    raw_upper.try_reserve(1).map_err(|_| ENOMEM)?;
+                    raw_upper.push((child_ino, kind, copy_bytes(name)?, wh));
+                }
+            }
+            for (_, kind, name, wh) in raw_upper {
+                upper_names.try_reserve(1).map_err(|_| ENOMEM)?;
+                upper_names.push(copy_bytes(&name)?);
+                if wh {
+                    continue;
+                }
+                if let Ok(meta) = self.overlay_lookup(fs, dir, &name) {
+                    entries.try_reserve(1).map_err(|_| ENOMEM)?;
+                    entries.push((meta.inode, kind, name));
+                }
+            }
+        }
+
+        if !opaque && let Some(l_dir) = lower {
+            let mut raw_lower: Vec<(u8, Vec<u8>)> = Vec::new();
+            if l_dir >= RAM_FIRST_INODE {
+                let ram = self.ram.borrow();
+                for (_, _, kind, name) in ram.children(l_dir, 0) {
+                    if matches!(name, b"." | b"..") {
+                        continue;
+                    }
+                    raw_lower.try_reserve(1).map_err(|_| ENOMEM)?;
+                    raw_lower.push((kind, copy_bytes(name)?));
+                }
+            } else if fat::contains(l_dir) {
+                let fat_parent = self.mounted_parent(fs, l_dir)?;
+                let mut oom = false;
+                self.mount.borrow_mut().directory(
+                    fs.storage(),
+                    l_dir,
+                    0,
+                    fat_parent,
+                    |_, kind, name, _| {
+                        if matches!(name, b"." | b"..") {
+                            return true;
+                        }
+                        if raw_lower.try_reserve(1).is_err() {
+                            oom = true;
+                            return false;
+                        }
+                        match copy_bytes(name) {
+                            Ok(copied) => {
+                                raw_lower.push((kind, copied));
+                                true
+                            }
+                            Err(_) => {
+                                oom = true;
+                                false
+                            }
+                        }
+                    },
+                )?;
+                if oom {
+                    return Err(ENOMEM);
+                }
+            } else {
+                let mut oom = false;
+                fs.read_directory(l_dir, 0, |entry| {
+                    if matches!(entry.name, b"." | b"..") {
+                        return true;
+                    }
+                    if raw_lower.try_reserve(1).is_err() {
+                        oom = true;
+                        return false;
+                    }
+                    match copy_bytes(entry.name) {
+                        Ok(copied) => {
+                            raw_lower.push((entry.kind, copied));
+                            true
+                        }
+                        Err(_) => {
+                            oom = true;
+                            false
+                        }
+                    }
+                })
+                .map_err(errno)?;
+                if oom {
+                    return Err(ENOMEM);
+                }
+            }
+            for (kind, name) in raw_lower {
+                if upper_names.iter().any(|seen| seen == &name) {
+                    continue;
+                }
+                if let Ok(meta) = self.overlay_lookup(fs, dir, &name) {
+                    entries.try_reserve(1).map_err(|_| ENOMEM)?;
+                    entries.push((meta.inode, kind, name));
+                }
+            }
+        }
+
+        let start = next as usize;
+        for (idx, (child_ino, kind, name)) in entries.iter().enumerate().skip(start) {
+            let cookie = (idx + 1) as u64;
+            if !emit(*child_ino, *kind, name, cookie) {
+                return Ok(next);
+            }
+            next = cookie;
+        }
+        Ok(next)
     }
 
     pub(super) fn attach_overlay<U: User, R: ReadAt>(

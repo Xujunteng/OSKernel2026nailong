@@ -2109,14 +2109,7 @@ impl FileState {
             let parent = self.tmpfs_parent(fs, mount)?;
             self.metadata(fs, parent)?
         } else if overlay::contains(parent) {
-            match name {
-                b"." => self.metadata(fs, parent)?,
-                b".." => {
-                    let parent = self.overlay_parent_inode(fs, parent)?;
-                    self.metadata(fs, parent)?
-                }
-                _ => return Err(ENOENT),
-            }
+            self.overlay_lookup(fs, parent, name)?
         } else {
             self.lookup_underlying(fs, parent, name)?
         };
@@ -3354,6 +3347,9 @@ impl FileState {
         if cwd >= FIRST_INODE && self.ram.borrow().unlinked(cwd) {
             return Err(ENOENT);
         }
+        if overlay::contains(cwd) && self.overlay_unlinked(cwd) {
+            return Err(ENOENT);
+        }
         let (mut start, reachable) = self.directory_path_from(fs, cwd, root, &mut result, false)?;
         if !reachable {
             let prefix = b"(unreachable)";
@@ -3401,6 +3397,21 @@ impl FileState {
             }
             if let Some(covered) = self.overlay_covered(directory) {
                 directory = covered;
+                continue;
+            }
+            if overlay::contains(directory) {
+                let (parent, name, unlinked) = self.overlay_node_name(directory)?;
+                if unlinked && !allow_detached {
+                    return Err(ENOENT);
+                }
+                if name.len() >= cursor {
+                    return Err(ENAMETOOLONG);
+                }
+                cursor -= name.len();
+                result[cursor..cursor + name.len()].copy_from_slice(&name);
+                cursor -= 1;
+                result[cursor] = b'/';
+                directory = parent;
                 continue;
             }
             if directory >= FIRST_INODE
@@ -3921,6 +3932,8 @@ impl FileState {
             self.mount
                 .borrow()
                 .read(fs.storage(), inode, offset, output)
+        } else if overlay::contains(inode) {
+            self.overlay_read(fs, inode, offset, output)
         } else if let Some(file) = self.runtime_file(inode) {
             Ok(file.read(offset, output))
         } else if procfs::is_mounts(inode) || procfs::mountinfo_pid(inode).is_some() {
@@ -4144,6 +4157,8 @@ impl FileState {
                 self.mount
                     .borrow_mut()
                     .directory(fs.storage(), inode, next, parent, &mut emit)?;
+        } else if overlay::contains(inode) {
+            next = self.overlay_getdents(fs, inode, next, &mut emit)?;
         } else if procfs::is_proc(inode) {
             next = self.proc_entries(inode, next, &mut emit);
         } else if inode == rtc::DEV {
@@ -4450,7 +4465,9 @@ impl FileState {
         if meta.size > output.len() as u64 {
             return Err(ENAMETOOLONG);
         }
-        if meta.inode >= FIRST_INODE {
+        if overlay::contains(meta.inode) {
+            self.overlay_link_target(fs, meta.inode, output)
+        } else if meta.inode >= FIRST_INODE {
             self.ram.borrow().read(meta.inode, 0, output)
         } else {
             fs.read_link(meta.inode, output).map_err(errno)

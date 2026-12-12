@@ -1422,6 +1422,18 @@ impl FileState {
         if inode >= FIRST_INODE {
             return self.proc_ram_path(fs, inode, output);
         }
+        if super::overlay::contains(inode) {
+            let (parent, name, unlinked) = self.overlay_node_name(inode)?;
+            let mut path = [0u8; MAX_PATH];
+            if parent == 0 {
+                let start = self.directory_path(fs, inode, &mut path, true)?;
+                let base = &path[start..path.len() - 1];
+                return format_path_maybe_deleted(base, None, unlinked, output);
+            }
+            let start = self.directory_path(fs, parent, &mut path, true)?;
+            let base = &path[start..path.len() - 1];
+            return format_path_maybe_deleted(base, Some(&name), unlinked, output);
+        }
         if let Ok(meta) = self.metadata(fs, inode)
             && meta.is_directory()
         {

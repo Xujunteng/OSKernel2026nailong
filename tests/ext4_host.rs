@@ -5564,3 +5564,211 @@ fn overlayfs_mount_validates_options_layers_overlap_and_unmount() {
     HostUser::store(0, b"/tmp/ovl_tmp\0").unwrap();
     assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn overlayfs_merged_directories_lookup_getdents_symlinks_and_chdir() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    let call = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<HostUser, _>(fs, id, args)
+    };
+    let mkdir = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &[u8]| {
+        HostUser::store(0, p).unwrap();
+        assert_eq!(call(files, fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    };
+    let write_file = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &[u8], data: &[u8]| {
+        HostUser::store(0, p).unwrap();
+        let fd = call(files, fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+        HostUser::store(128, data).unwrap();
+        assert_eq!(
+            call(files, fs, 64, [fd, 128, data.len(), 0, 0, 0]),
+            data.len() as isize
+        );
+        assert_eq!(call(files, fs, 57, [fd, 0, 0, 0, 0, 0]), 0);
+    };
+
+    for dir in [
+        b"/tmp/m_lower\0".as_slice(),
+        b"/tmp/m_lower/sub\0",
+        b"/tmp/m_lower/dir_vs_file\0",
+        b"/tmp/m_tmp\0",
+        b"/tmp/m_merged\0",
+    ] {
+        mkdir(&mut files, &mut fs, dir);
+    }
+    HostUser::store(0, b"/tmp/m_tmp\0").unwrap();
+    HostUser::store(32, b"tmpfs\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 0, 32, 0, 0, 0]), 0);
+    mkdir(&mut files, &mut fs, b"/tmp/m_tmp/upper\0");
+    mkdir(&mut files, &mut fs, b"/tmp/m_tmp/upper/sub\0");
+    mkdir(&mut files, &mut fs, b"/tmp/m_tmp/upper/file_vs_dir\0");
+    mkdir(&mut files, &mut fs, b"/tmp/m_tmp/work\0");
+
+    // Populate lower and upper trees, including shadowed file, type conflicts, and symlink.
+    write_file(
+        &mut files,
+        &mut fs,
+        b"/tmp/m_lower/sub/lower_only\0",
+        b"LOW",
+    );
+    write_file(
+        &mut files,
+        &mut fs,
+        b"/tmp/m_lower/sub/shared\0",
+        b"LOWER_OLD",
+    );
+    write_file(
+        &mut files,
+        &mut fs,
+        b"/tmp/m_lower/dir_vs_file/inner\0",
+        b"HIDDEN",
+    );
+    write_file(
+        &mut files,
+        &mut fs,
+        b"/tmp/m_lower/file_vs_dir\0",
+        b"REPLACED_BY_DIR",
+    );
+    write_file(
+        &mut files,
+        &mut fs,
+        b"/tmp/m_tmp/upper/sub/upper_only\0",
+        b"UP",
+    );
+    write_file(
+        &mut files,
+        &mut fs,
+        b"/tmp/m_tmp/upper/sub/shared\0",
+        b"UPPER_NEW",
+    );
+    write_file(
+        &mut files,
+        &mut fs,
+        b"/tmp/m_tmp/upper/dir_vs_file\0",
+        b"NOW_A_FILE",
+    );
+    HostUser::store(0, b"lower_only\0").unwrap();
+    HostUser::store(32, b"/tmp/m_lower/sub/sym\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 36, [0, cwd, 32, 0, 0, 0]), 0);
+
+    // Mount overlay.
+    HostUser::store(0, b"overlay\0").unwrap();
+    HostUser::store(16, b"/tmp/m_merged\0").unwrap();
+    HostUser::store(
+        64,
+        b"lowerdir=/tmp/m_lower,upperdir=/tmp/m_tmp/upper,workdir=/tmp/m_tmp/work\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 64, 0]), 0);
+
+    // Read upper-shadowed file, lower-only file, and symlink target + follow.
+    let read_all = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &[u8]| -> Vec<u8> {
+        HostUser::store(0, p).unwrap();
+        let fd = call(files, fs, 56, [cwd, 0, 0, 0, 0, 0]);
+        assert!(fd >= 0, "open failed: {fd}");
+        let n = call(files, fs, 63, [fd as usize, 256, 64, 0, 0, 0]) as usize;
+        assert_eq!(call(files, fs, 57, [fd as usize, 0, 0, 0, 0, 0]), 0);
+        USER.with_borrow(|m| m[256..256 + n].to_vec())
+    };
+    assert_eq!(
+        read_all(&mut files, &mut fs, b"/tmp/m_merged/sub/shared\0"),
+        b"UPPER_NEW"
+    );
+    assert_eq!(
+        read_all(&mut files, &mut fs, b"/tmp/m_merged/sub/lower_only\0"),
+        b"LOW"
+    );
+    assert_eq!(
+        read_all(&mut files, &mut fs, b"/tmp/m_merged/sub/upper_only\0"),
+        b"UP"
+    );
+    assert_eq!(
+        read_all(&mut files, &mut fs, b"/tmp/m_merged/sub/sym\0"),
+        b"LOW"
+    );
+    HostUser::store(0, b"/tmp/m_merged/sub/sym\0").unwrap();
+    let rl = call(&mut files, &mut fs, 78, [cwd, 0, 256, 64, 0, 0]) as usize;
+    USER.with_borrow(|m| assert_eq!(&m[256..256 + rl], b"lower_only"));
+    // Lower file remained completely untouched.
+    assert_eq!(
+        read_all(&mut files, &mut fs, b"/tmp/m_lower/sub/shared\0"),
+        b"LOWER_OLD"
+    );
+
+    // Type conflict checks: upper file shadows lower dir; upper dir shadows lower file.
+    assert_eq!(
+        read_all(&mut files, &mut fs, b"/tmp/m_merged/dir_vs_file\0"),
+        b"NOW_A_FILE"
+    );
+    HostUser::store(0, b"/tmp/m_merged/dir_vs_file/inner\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]), -20); // ENOTDIR
+    HostUser::store(0, b"/tmp/m_merged/file_vs_dir\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        let mode = u32::from_le_bytes(m[256 + 16..256 + 20].try_into().unwrap());
+        assert_eq!(mode & 0o170000, 0o040000);
+    });
+    // Missing entry returns ENOENT.
+    HostUser::store(0, b"/tmp/m_merged/sub/nope\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]), -2);
+
+    // Merged getdents64 enumerates deduplicated entries across short reads.
+    HostUser::store(0, b"/tmp/m_merged/sub\0").unwrap();
+    let dfd = call(&mut files, &mut fs, 56, [cwd, 0, 0o200000, 0, 0, 0]) as usize;
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let n = call(&mut files, &mut fs, 61, [dfd, 256, 64, 0, 0, 0]);
+        assert!(n >= 0);
+        if n == 0 {
+            break;
+        }
+        USER.with_borrow(|m| {
+            let mut off = 0usize;
+            while off < n as usize {
+                let rec = u16::from_le_bytes(m[256 + off + 16..256 + off + 18].try_into().unwrap())
+                    as usize;
+                let raw = &m[256 + off + 19..256 + off + rec];
+                let end = raw.iter().position(|&b| b == 0).unwrap();
+                names.push(raw[..end].to_vec());
+                off += rec;
+            }
+        });
+    }
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            b".".to_vec(),
+            b"..".to_vec(),
+            b"lower_only".to_vec(),
+            b"shared".to_vec(),
+            b"sym".to_vec(),
+            b"upper_only".to_vec(),
+        ]
+    );
+
+    // fchdir/chdir, getcwd, relative lookup, mount-root '..', and openat2 RESOLVE_NO_XDEV.
+    assert_eq!(call(&mut files, &mut fs, 50, [dfd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 57, [dfd, 0, 0, 0, 0, 0]), 0);
+    let cwd_len = call(&mut files, &mut fs, 17, [256, 128, 0, 0, 0, 0]) as usize;
+    USER.with_borrow(|m| assert_eq!(&m[256..256 + cwd_len], b"/tmp/m_merged/sub\0"));
+    assert_eq!(read_all(&mut files, &mut fs, b"lower_only\0"), b"LOW");
+    // Crossing '..' twice leaves overlay mount root into /tmp; RESOLVE_NO_XDEV rejects that.
+    HostUser::store(0, b"../..\0").unwrap();
+    let mut how = [0u8; 24];
+    how[16..24].copy_from_slice(&0x01u64.to_le_bytes()); // RESOLVE_NO_XDEV
+    HostUser::store(64, &how).unwrap();
+    assert_eq!(call(&mut files, &mut fs, 437, [cwd, 0, 64, 24, 0, 0]), -18); // EXDEV
+    assert_eq!(call(&mut files, &mut fs, 49, [0; 6]), 0);
+    let cwd_len2 = call(&mut files, &mut fs, 17, [256, 128, 0, 0, 0, 0]) as usize;
+    USER.with_borrow(|m| assert_eq!(&m[256..256 + cwd_len2], b"/tmp\0"));
+
+    // Clean unmount.
+    HostUser::store(0, b"/tmp/m_merged\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+}
