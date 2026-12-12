@@ -54,6 +54,7 @@ impl FileState {
         let now = U::realtime()
             .filter(|&(_, nanos)| i64::from(nanos) < NS_PER_SECOND)
             .ok_or(ENOSYS)?;
+        self.check_mount_write(node.mount)?;
         let target_ram = if super::overlay::contains(node.inode) {
             if node.is_directory() {
                 self.overlay_ensure_upper_dir(fs, node.inode, Some(now))?

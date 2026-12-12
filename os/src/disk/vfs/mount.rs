@@ -81,6 +81,52 @@ impl FileState {
             .find(|m| m.id == path.mount && m.root == path.inode)
     }
 
+    pub(super) fn mount_flags(&self, id: u32) -> usize {
+        self.instances
+            .iter()
+            .find(|m| m.id == id)
+            .map_or(0, |m| m.flags)
+    }
+
+    pub(super) fn check_mount_write(&self, id: u32) -> Result<()> {
+        if self.mount_flags(id) & MS_RDONLY != 0 {
+            Err(EROFS)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn bind_remount(&mut self, path: super::PathRef, flags: usize) -> Result<usize> {
+        let instance = self.instance_at_root(path).ok_or(EINVAL)?;
+        if !instance.bind {
+            return Err(EINVAL);
+        }
+        if flags & MS_RDONLY == 0 {
+            if instance.fs_root == ext4::ROOT && path.inode < FIRST_INODE
+                || fat::contains(path.inode) && !self.mount.borrow().writable()
+            {
+                return Err(EROFS);
+            }
+            if overlay::contains(path.inode) {
+                self.overlay_check_writable(path.inode)?;
+            }
+            self.check_tmpfs_writable(path.inode)?;
+        } else if self
+            .files
+            .iter()
+            .flatten()
+            .any(|f| f.mount == path.mount && f.flags & 3 != 0)
+        {
+            return Err(EBUSY);
+        }
+        self.instances
+            .iter_mut()
+            .find(|m| m.id == path.mount)
+            .ok_or(EINVAL)?
+            .flags = flags & !(MS_BIND | MS_REMOUNT);
+        Ok(0)
+    }
+
     pub(super) fn nosymfollow(&self, id: u32) -> bool {
         self.instances
             .iter()
@@ -279,7 +325,14 @@ impl FileState {
             return Err(EINVAL);
         }
         let original = self.instances.iter().find(|m| m.id == src.mount);
-        let flags = original.map_or(0, |m| m.flags);
+        let flags = original.map_or(
+            if src.inode < FIRST_INODE {
+                MS_RDONLY
+            } else {
+                0
+            },
+            |m| m.flags,
+        );
         let file_names = if src.is_file() {
             if let Some((name, _)) = original.and_then(|m| m.file_names) {
                 src_name = name;
@@ -337,6 +390,15 @@ impl FileState {
         }
         let mut path = [0; MAX_PATH];
         if flags & MS_BIND != 0 {
+            if flags & MS_REMOUNT != 0 && flags & !(TMPFS_FLAGS | MS_BIND) == 0 {
+                let target = self.resolve(
+                    fs,
+                    self.processes[self.active].cwd,
+                    U::path(target, &mut path)?,
+                    true,
+                )?;
+                return self.bind_remount(target.path(), flags);
+            }
             if flags != MS_BIND {
                 return Err(EINVAL);
             }
@@ -675,12 +737,13 @@ impl FileState {
                     continue;
                 }
                 let path = &path[start..MAX_PATH - 1];
-                let access =
-                    if mount.read_only && !(inode >= FIRST_INODE && mount.root == ext4::ROOT) {
-                        b"ro"
-                    } else {
-                        b"rw"
-                    };
+                let super_ro =
+                    mount.read_only && !(inode >= FIRST_INODE && mount.root == ext4::ROOT);
+                let access = if super_ro || self.check_mount_write(id).is_err() {
+                    b"ro"
+                } else {
+                    b"rw"
+                };
                 if mountinfo {
                     let minor = self.stat_device(inode);
                     write!(out, "{id} {parent} 0:{minor} ").unwrap();
@@ -715,15 +778,13 @@ impl FileState {
                     append_escaped(&mut out, path);
                     out.append(b" ");
                     out.append(access);
-                    if self.nosymfollow(id) {
-                        out.append(b",nosymfollow");
-                    }
+                    append_flags(&mut out, self.mount_flags(id));
                     out.append(b" - ");
                     out.append(mount.kind);
                     out.append(b" ");
                     append_escaped(&mut out, mount.source);
                     out.append(b" ");
-                    out.append(access);
+                    out.append(if super_ro { b"ro" } else { b"rw" });
                     if let Some(tmpfs) = mount.tmpfs {
                         if let Some(size_kib) = tmpfs.size_kib {
                             write!(out, ",size={size_kib}k").unwrap();
@@ -752,9 +813,7 @@ impl FileState {
                     out.append(mount.kind);
                     out.append(b" ");
                     out.append(access);
-                    if self.nosymfollow(id) {
-                        out.append(b",nosymfollow");
-                    }
+                    append_flags(&mut out, self.mount_flags(id));
                     if let Some(ovl) = mount.overlay {
                         out.append(b",lowerdir=");
                         append_escaped(&mut out, &ovl.lower_opt);
@@ -793,5 +852,21 @@ fn append_escaped(out: &mut ProcOutput<'_>, field: &[u8]) {
             b'\\' => b"\\134",
             other => core::slice::from_ref(other),
         });
+    }
+}
+
+fn append_flags(out: &mut ProcOutput<'_>, flags: usize) {
+    for (bit, option) in [
+        (2, b",nosuid".as_slice()),
+        (4, b",nodev"),
+        (8, b",noexec"),
+        (1024, b",noatime"),
+        (2048, b",nodiratime"),
+        (1 << 21, b",relatime"),
+        (MS_NOSYMFOLLOW, b",nosymfollow"),
+    ] {
+        if flags & bit != 0 {
+            out.append(option);
+        }
     }
 }

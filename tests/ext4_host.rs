@@ -7146,3 +7146,51 @@ fn stage39_bind() {
         assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), 0);
     });
 }
+
+#[test]
+fn stage39_ro() {
+    use vfs::User;
+    stage4_case("bind_ro", |call| {
+        let cwd = (-100isize) as usize;
+        for (addr, text) in [
+            (32, "/tmp/a"),
+            (64, "/tmp/b"),
+            (96, "/tmp/a/f"),
+            (128, "/tmp/b/f"),
+            (160, "/tmp/b/new"),
+            (192, "user.x"),
+            (224, "/tmp/b/l"),
+            (256, "f"),
+        ] {
+            HostUser::store(addr, format!("{text}\0").as_bytes()).unwrap();
+        }
+        for addr in [32, 64] {
+            assert_eq!(call(34, [cwd, addr, 0o777, 0, 0, 0]), 0);
+        }
+        assert!(call(56, [cwd, 96, 66, 0o666, 0, 0]) >= 3);
+        assert_eq!(call(40, [32, 64, 0, 4096, 0, 0]), 0);
+        assert_eq!(call(36, [256, cwd, 224, 0, 0, 0]), 0);
+        let dir = call(56, [cwd, 64, 0, 0, 0, 0]) as usize;
+        assert_eq!(call(40, [0, 64, 0, 4096 | 32 | 1 | 256, 0, 0]), 0);
+        for (nr, args) in [
+            (56, [dir, 256, 2, 0, 0, 0]),
+            (45, [128, 0, 0, 0, 0, 0]),
+            (34, [cwd, 160, 0o755, 0, 0, 0]),
+            (56, [cwd, 160, 66, 0o600, 0, 0]),
+            (53, [cwd, 128, 0o777, 0, 0, 0]),
+            (54, [cwd, 128, 1, 1, 0, 0]),
+            (5, [128, 192, 256, 1, 0, 0]),
+            (38, [cwd, 128, cwd, 160, 0, 0]),
+            (35, [cwd, 128, 0, 0, 0, 0]),
+        ] {
+            assert_eq!(call(nr, args), -30, "nr={nr}");
+        }
+        assert_eq!(call(56, [cwd, 224, 0, 0, 0, 0]), -40);
+        assert_eq!(call(44, [dir, 512, 0, 0, 0, 0]), 0);
+        assert_eq!(user_word(592) & 8193, 8193);
+        assert!(call(56, [cwd, 96, 2, 0, 0, 0]) >= 3);
+        assert!(stage4_text(call, b"/proc/self/mounts\0").contains("/tmp/b ext4 ro,nosymfollow"));
+        assert_eq!(call(40, [0, 64, 0, 4096 | 32, 0, 0]), 0);
+        assert!(call(56, [dir, 256, 2, 0, 0, 0]) >= 3);
+    });
+}

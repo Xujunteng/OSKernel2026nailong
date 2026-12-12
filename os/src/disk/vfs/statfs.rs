@@ -45,7 +45,7 @@ impl FileState {
             magic,
             block_size,
             usage,
-            read_only,
+            read_only || self.check_mount_write(path.mount).is_err(),
             self.nosymfollow(path.mount),
         )
     }

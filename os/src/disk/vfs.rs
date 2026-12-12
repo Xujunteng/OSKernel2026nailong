@@ -2619,6 +2619,7 @@ impl FileState {
         allow_fat: bool,
     ) -> Result<(PathRef, &'a [u8])> {
         let (parent, name) = self.path_parent(fs, fd, path, directory)?;
+        self.check_mount_write(parent.mount)?;
         self.check_writable_parent(parent.inode, allow_fat)?;
         Ok((parent, name))
     }
@@ -2919,6 +2920,7 @@ impl FileState {
         if !meta.is_file() {
             return Err((if meta.is_directory() { EISDIR } else { EINVAL }).into());
         }
+        self.check_mount_write(meta.mount)?;
         self.break_lease::<U>(meta.inode, true, false)?;
         self.resize_node::<U, R>(fs, meta.inode, size as u64)?;
         Ok(0)
@@ -3232,6 +3234,7 @@ impl FileState {
             if procfs::is_proc(dir.inode) || fat::contains(dir.inode) || dir.inode == rtc::DEV {
                 return Err((-95).into()); // EOPNOTSUPP
             }
+            self.check_mount_write(dir.mount)?;
             self.check_tmpfs_writable(dir.inode)?;
             let inode = self.ram.borrow_mut().add_tmpfile(
                 dir.inode,
@@ -3289,6 +3292,7 @@ impl FileState {
                     if name.len() > 255 {
                         return Err(ENAMETOOLONG.into());
                     }
+                    self.check_mount_write(parent_meta.mount)?;
                     self.check_writable_parent(parent_meta.inode, true)?;
                     (parent_meta.path(), name.as_bytes())
                 };
@@ -3423,6 +3427,7 @@ impl FileState {
             return Ok(fd);
         }
         if flags & (3 | O_TRUNC) != 0 {
+            self.check_mount_write(file.mount)?;
             self.check_tmpfs_writable(file.inode)?;
             if !created && file.inode >= FIRST_INODE {
                 let fs_flags = self.ram.borrow().fs_flags(file.inode).unwrap_or(0);
@@ -4790,6 +4795,10 @@ impl FileState {
         // the RAM overlay. Existing lower files and the device/proc views are
         // read-only, matching open and parent_and_name.
         if mode & W_OK != 0 && (node.is_file() || node.is_directory() || node.is_symlink()) {
+            self.check_mount_write(node.mount)?;
+            if overlay::contains(node.inode) {
+                return self.overlay_check_writable(node.inode).map(|_| 0);
+            }
             self.check_tmpfs_writable(node.inode)?;
         }
         if mode & W_OK != 0 && fat::contains(node.inode) {

@@ -1138,6 +1138,8 @@ impl FileState {
         if upper_meta.inode < RAM_FIRST_INODE || work_meta.inode < RAM_FIRST_INODE {
             return Err(EROFS);
         }
+        self.check_mount_write(upper_meta.mount)?;
+        self.check_mount_write(work_meta.mount)?;
         self.check_tmpfs_writable(upper_meta.inode)?;
         self.check_tmpfs_writable(work_meta.inode)?;
         if self.filesystem_id(upper_meta.inode) != self.filesystem_id(work_meta.inode) {

@@ -84,7 +84,7 @@ impl FileState {
         &self,
         fs: &mut Ext4<'_, R>,
         target: XattrTarget,
-    ) -> Result<Metadata> {
+    ) -> Result<super::Located> {
         match target {
             XattrTarget::Fd(fd) => {
                 let (_, file) = self.open_file(fd as i32 as isize as usize)?;
@@ -92,8 +92,9 @@ impl FileState {
                     return Err(EBADF);
                 }
                 match file.object {
-                    Object::Node(inode) => self.metadata(fs, inode),
-                    Object::Fifo(end) => self.metadata(fs, end.inode),
+                    Object::Node(_) | Object::Fifo(_) => {
+                        self.fd_metadata(fs, fd as i32 as isize as usize)
+                    }
                     _ => Err(EOPNOTSUPP),
                 }
             }
@@ -102,7 +103,7 @@ impl FileState {
                 let mut path_buf = [0u8; MAX_PATH];
                 let path = U::path(ptr, &mut path_buf)?;
                 let base = self.base(fs, AT_FDCWD as usize, path)?;
-                self.resolve(fs, base, path, follow).map(|node| node.meta)
+                self.resolve(fs, base, path, follow)
             }
         }
     }
@@ -156,7 +157,8 @@ impl FileState {
         }
         let meta = self.xattr_target::<U, R>(fs, target)?;
         let ns = classify_xattr_name(name)?;
-        check_xattr_permission(meta, ns, true)?;
+        self.check_mount_write(meta.mount)?;
+        check_xattr_permission(meta.meta, ns, true)?;
         let target_ram = if super::overlay::contains(meta.inode) {
             if meta.is_directory() {
                 self.overlay_ensure_upper_dir(fs, meta.inode, U::realtime())?
@@ -211,7 +213,7 @@ impl FileState {
             return Err(EOPNOTSUPP);
         }
         let ns = classify_xattr_name(name)?;
-        check_xattr_permission(meta, ns, false)?;
+        check_xattr_permission(meta.meta, ns, false)?;
         let clamped = size.min(XATTR_SIZE_MAX);
         let ram = self.ram.borrow();
         let data = ram.get_xattr(real_inode, name)?;
@@ -293,7 +295,8 @@ impl FileState {
         let name = load_xattr_name::<U>(name_ptr, &mut name_buf)?;
         let meta = self.xattr_target::<U, R>(fs, target)?;
         let ns = classify_xattr_name(name)?;
-        check_xattr_permission(meta, ns, true)?;
+        self.check_mount_write(meta.mount)?;
+        check_xattr_permission(meta.meta, ns, true)?;
         let target_ram = if super::overlay::contains(meta.inode) {
             if meta.is_directory() {
                 self.overlay_ensure_upper_dir(fs, meta.inode, U::realtime())?

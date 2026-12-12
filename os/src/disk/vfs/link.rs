@@ -34,6 +34,7 @@ impl FileState {
         if source.mount != parent.mount {
             return Err(super::EXDEV);
         }
+        self.check_mount_write(parent.mount)?;
         let parent = parent.inode;
         if self.filesystem_id(source.inode) != self.filesystem_id(parent) {
             return Err(-18); // EXDEV

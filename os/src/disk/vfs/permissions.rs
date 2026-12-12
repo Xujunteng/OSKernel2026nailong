@@ -41,6 +41,7 @@ impl FileState {
             }
         };
         let now = U::realtime();
+        self.check_mount_write(node.mount)?;
         let target_ram = if overlay::contains(node.inode) {
             if node.is_directory() {
                 self.overlay_ensure_upper_dir(fs, node.inode, now)?

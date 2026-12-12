@@ -21,3 +21,9 @@ stat/fstat 沿用后端设备和 inode，statx 增加 STATX_MNT_ID，statfs/fsta
 绑定目录、普通文件及目录自身，按目标目录项进入同一后端，禁止递归和类型错配，卸载恢复原内容。宿主 stage39_bind 验证 tmpfs 双向可见、独立 ID、EXT4 文件绑定和自绑定。文件端点暂受 OpenName 长度限制。下一步独立只读重挂载。
 
 修改 `os/src/disk/vfs.rs os/src/disk/vfs/mount.rs os/src/disk/vfs/overlay.rs tests/ext4_host.rs`。
+
+## 39B 支持绑定挂载独立只读属性
+
+MS_BIND | MS_REMOUNT 按实例调整只读和 nosymfollow，保留后端只读约束。宿主 stage39_ro 验证 dirfd 写打开、截断、创建、目录操作、权限、xattr、statfs、mounts、原路径可写和恢复读写。下一步私有挂载。
+
+修改 `os/src/disk/vfs.rs os/src/disk/vfs/link.rs os/src/disk/vfs/mount.rs os/src/disk/vfs/overlay.rs os/src/disk/vfs/permissions.rs os/src/disk/vfs/rtc.rs os/src/disk/vfs/statfs.rs os/src/disk/vfs/times.rs os/src/disk/vfs/xattr.rs tests/ext4_host.rs`。
