@@ -1016,6 +1016,13 @@ impl FileState {
             36 => self.symlink_at::<U, R>(fs, a, b, c),
             37 => self.link_at::<U, R>(fs, a, b, c, d, e as u32),
             38 | 276 => self.rename::<U, R>(fs, a, b, c, d, if id == 38 { 0 } else { e }),
+            39 | 40
+                if !self
+                    .credentials
+                    .capable(crate::linux_credentials::CAP_SYS_ADMIN) =>
+            {
+                Err(-1)
+            }
             39 => self.unmount::<U, R>(fs, a, b),
             40 => self.mount::<U, R>(fs, a, b, c, d, e),
             43 => self
@@ -1601,7 +1608,15 @@ impl FileState {
                 if flags & O_PATH != 0 {
                     return Err(EBADF);
                 }
-                let mask = O_APPEND | O_NONBLOCK | O_ASYNC | O_DIRECT;
+                let mut mask = O_APPEND | O_NONBLOCK | O_ASYNC | O_DIRECT;
+                if let Object::Node(inode) = object {
+                    if arg & !flags & O_NOATIME != 0
+                        && !self.owns_or_capable(self.metadata(fs, inode)?.uid)
+                    {
+                        return Err(-1);
+                    }
+                    mask |= O_NOATIME;
+                }
                 if let Object::Node(inode) = object
                     && inode >= FIRST_INODE
                     && self.ram.borrow().is_append(inode)

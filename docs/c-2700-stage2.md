@@ -522,3 +522,8 @@
 
 - #60 2dd2300，vfs.rs 和 maps.rs 在替换根之前检查搜索和 CAP_SYS_CHROOT。沿用双架构已有的进程快照发布顺序，打开、采集前和读取时核对 can_read_maps，拒绝时跳过 VMA 采集。
 - chroot_maps_dac 通过，覆盖拒绝后根不变、自身 maps 和打开后降权。RV、LA official 离线 Clippy 通过。下一步转到 #59 隔离分支。
+
+## 阶段二十四 A、二十八补充 · 特权入口
+
+- #60 2dd2300，common/linux_credentials.rs 的既有能力集增加 CAP_SYS_ADMIN，vfs.rs 在 mount 和 umount 入口核对。F_SETFL 首次启用 O_NOATIME 与 open 共用属主或 CAP_FOWNER 检查。
+- mount_and_noatime_capabilities 通过，RV 与 LA official 离线 Clippy 通过。此分支未引入 #59，能力位扩展需 B 评审。

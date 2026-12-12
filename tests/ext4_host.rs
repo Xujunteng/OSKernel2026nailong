@@ -5092,3 +5092,37 @@ fn chroot_maps_dac() {
     f.credentials.effective = 0;
     assert_eq!(call!(63, [5, 256, 32, 0, 0, 0]), -13);
 }
+
+#[test]
+fn mount_and_noatime_capabilities() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/a\0").unwrap();
+    HostUser::store(32, b"/tmp/b\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(56, [cwd, 16, 66, 0o777, 0, 0]), 3);
+    f.credentials.uid.fs = 51;
+    f.credentials.gid.fs = 61;
+    f.credentials.effective = 0;
+    HostUser::store(64, b"tmpfs\0").unwrap();
+    assert_eq!(call!(34, [cwd, 32, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [0, 32, 64, 0, 0, 0]), -1);
+    assert_eq!(call!(25, [3, 4, 0o1000000, 0, 0, 0]), -1);
+    f.credentials.effective = linux_credentials::CAP_SYS_ADMIN;
+    assert_eq!(call!(40, [0, 32, 64, 0, 0, 0]), 0);
+    f.credentials.effective = linux_credentials::CAP_FOWNER;
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), -1);
+    assert_eq!(call!(25, [3, 4, 0o1000000, 0, 0, 0]), 0);
+    assert_ne!(call!(25, [3, 3, 0, 0, 0, 0]) & 0o1000000, 0);
+    f.credentials.effective = linux_credentials::CAP_SYS_ADMIN;
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+}
