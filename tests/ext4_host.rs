@@ -7099,3 +7099,50 @@ fn stage38_mount_identity() {
         assert!(text.contains(&format!("mnt_id:\t{id}\n")));
     });
 }
+
+#[test]
+fn stage39_bind() {
+    use vfs::User;
+    stage4_case("bind", |call| {
+        let cwd = (-100isize) as usize;
+        for (addr, text) in [
+            (32, "/tmp/a"),
+            (64, "/tmp/b"),
+            (96, "/tmp/a/f"),
+            (128, "/tmp/b/f"),
+            (160, "/file"),
+            (192, "tmpfs"),
+            (224, "/tmp/b/sub"),
+            (256, "/tmp/a/sub"),
+        ] {
+            HostUser::store(addr, format!("{text}\0").as_bytes()).unwrap();
+        }
+        for addr in [32, 64] {
+            assert_eq!(call(34, [cwd, addr, 0o777, 0, 0, 0]), 0);
+        }
+        assert_eq!(call(40, [0, 32, 192, 0, 0, 0]), 0);
+        assert_eq!(call(40, [32, 64, 0, 4096, 0, 0]), 0);
+        let fd = call(56, [cwd, 128, 66, 0o666, 0, 0]);
+        assert!(fd >= 3, "{fd}");
+        assert_eq!(call(64, [fd as usize, 192, 5, 0, 0, 0]), 5);
+        assert_eq!(call(57, [fd as usize, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(stage4_text(call, b"/tmp/a/f\0"), "tmpfs");
+        assert_eq!(call(34, [cwd, 256, 0o777, 0, 0, 0]), 0);
+        assert_eq!(call(79, [cwd, 224, 512, 0, 0, 0]), 0);
+        assert_eq!(call(291, [cwd, 96, 0, 4096, 512, 0]), 0);
+        assert_eq!(call(291, [cwd, 128, 0, 4096, 768, 0]), 0);
+        assert_eq!(user_word(544), user_word(800));
+        assert_ne!(user_word(656), user_word(912));
+        assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(79, [cwd, 128, 512, 0, 0, 0]), -2);
+        assert_eq!(call(40, [160, 96, 0, 4096, 0, 0]), 0);
+        assert_eq!(call(79, [cwd, 96, 512, 0, 0, 0]), 0);
+        assert_eq!(user_word(520), 3);
+        let info = stage4_text(call, b"/proc/self/mountinfo\0");
+        assert!(info.contains(" /file /tmp/a/f ro "), "{info}");
+        assert_eq!(call(39, [96, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(stage4_text(call, b"/tmp/a/f\0"), "tmpfs");
+        assert_eq!(call(40, [64, 64, 0, 4096, 0, 0]), 0);
+        assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), 0);
+    });
+}

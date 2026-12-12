@@ -2200,17 +2200,21 @@ impl FileState {
         } else {
             parent.mount
         };
-        let node = Located { meta, mount };
-        if !matches!(name, b"." | b"..")
-            && let Some(m) = self.instances.iter().find(|m| m.covered == node.path())
-        {
-            return self.located(
-                fs,
-                PathRef {
-                    inode: m.root,
-                    mount: m.id,
-                },
-            );
+        let mut node = Located { meta, mount };
+        if !matches!(name, b"." | b"..") {
+            while let Some(m) = self
+                .instances
+                .iter()
+                .find(|m| m.covers(node.path(), parent.inode, name))
+            {
+                node = self.located(
+                    fs,
+                    PathRef {
+                        inode: m.root,
+                        mount: m.id,
+                    },
+                )?;
+            }
         }
         Ok(node)
     }
@@ -2273,7 +2277,11 @@ impl FileState {
     }
 
     fn check_unmounted(&self, inode: u32) -> Result<()> {
-        if inode == fat::FIRST
+        if self
+            .instances
+            .iter()
+            .any(|m| m.covered.inode == inode || m.root == inode)
+            || inode == fat::FIRST
             || self.tmpfs_root(inode).is_some()
             || self.overlay_is_mount_root(inode)
             || self.overlay_uses_inode(inode)
@@ -3589,6 +3597,13 @@ impl FileState {
         while at != root && at != ROOT_PATH {
             if let Some(m) = self.instance_at_root(at) {
                 at = m.covered;
+                if let Some((_, name)) = &m.file_names {
+                    let len = name.len as usize;
+                    cursor = cursor.checked_sub(len + 1).ok_or(ENAMETOOLONG)?;
+                    result[cursor] = b'/';
+                    result[cursor + 1..cursor + 1 + len].copy_from_slice(&name.name[..len]);
+                    at.inode = name.parent;
+                }
                 continue;
             }
             let directory = at.inode;

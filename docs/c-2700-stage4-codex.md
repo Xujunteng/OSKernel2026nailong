@@ -15,3 +15,9 @@
 stat/fstat 沿用后端设备和 inode，statx 增加 STATX_MNT_ID，statfs/fstatfs 与 proc 视图使用路径所在实例。反向路径按挂载关系和进程根遍历。宿主 stage38_mount_identity 验证 statx、数字 PID mountinfo、转义和 fdinfo 一致。下一步添加绑定实例。
 
 修改 `os/src/disk/vfs.rs os/src/disk/vfs/mount.rs os/src/disk/vfs/overlay.rs os/src/disk/vfs/procfs.rs os/src/disk/vfs/statfs.rs tests/ext4_host.rs`。
+
+## 39A 实现 MS_BIND 绑定挂载
+
+绑定目录、普通文件及目录自身，按目标目录项进入同一后端，禁止递归和类型错配，卸载恢复原内容。宿主 stage39_bind 验证 tmpfs 双向可见、独立 ID、EXT4 文件绑定和自绑定。文件端点暂受 OpenName 长度限制。下一步独立只读重挂载。
+
+修改 `os/src/disk/vfs.rs os/src/disk/vfs/mount.rs os/src/disk/vfs/overlay.rs tests/ext4_host.rs`。

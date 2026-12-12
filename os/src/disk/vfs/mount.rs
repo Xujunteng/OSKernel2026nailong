@@ -9,15 +9,27 @@ use core::fmt::Write;
 use procfs::ProcOutput;
 
 const MS_RDONLY: usize = 1;
+const MS_BIND: usize = 4096;
 const MS_REMOUNT: usize = 32;
 const MS_NOSYMFOLLOW: usize = 256;
 
 pub(super) struct Instance {
     pub(super) id: u32,
     fs_root: u32,
+    bind: bool,
+    pub(super) file_names: Option<(super::OpenName, super::OpenName)>,
     pub(super) root: u32,
     pub(super) covered: super::PathRef,
     flags: usize,
+}
+
+impl Instance {
+    pub(super) fn covers(&self, path: super::PathRef, parent: u32, name: &[u8]) -> bool {
+        self.covered == path
+            && self.file_names.as_ref().is_none_or(|(_, entry)| {
+                entry.parent == parent && &entry.name[..entry.len as usize] == name
+            })
+    }
 }
 
 const TMPFS_FLAGS: usize = MS_NOSYMFOLLOW | MS_RDONLY | 2 | 4 | 8 | MS_REMOUNT | 32768 | (1 << 21);
@@ -122,7 +134,7 @@ impl FileState {
             root => self
                 .instances
                 .iter()
-                .find(|m| m.root == root)
+                .find(|m| !m.bind && m.root == root)
                 .map_or(0, |m| m.id),
         }
     }
@@ -218,6 +230,96 @@ impl FileState {
         }
     }
 
+    fn mount_point<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        path: &str,
+    ) -> Result<(super::Located, super::OpenName)> {
+        let mut name = super::OpenName::EMPTY;
+        let node = self.resolve_entry(
+            fs,
+            self.processes[self.active].cwd,
+            path,
+            true,
+            super::ResolveOptions::NONE,
+            None,
+            None,
+            Some(&mut name),
+        )?;
+        Ok((node, name))
+    }
+
+    #[inline(never)]
+    fn bind_mount<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        source: usize,
+        target: usize,
+        path: &mut [u8; MAX_PATH],
+    ) -> Result<usize> {
+        let (src, mut src_name) = self.mount_point(fs, U::path(source, path)?)?;
+        let (dst, dst_name) = self.mount_point(fs, U::path(target, path)?)?;
+        if src.is_directory() != dst.is_directory() {
+            return Err(ENOTDIR);
+        }
+        if procfs::is_proc(src.inode)
+            || procfs::is_proc(dst.inode)
+            || dst.inode == ext4::ROOT
+            || (!src.is_directory() && (!src.is_file() || !dst.is_file()))
+        {
+            return Err(EINVAL);
+        }
+        if self.instance_at_root(dst.path()).is_some() && src.path() != dst.path() {
+            return Err(EBUSY);
+        }
+        if src.is_directory()
+            && src.path() != dst.path()
+            && self.dir_is_same_or_ancestor(fs, src.inode, dst.inode)
+        {
+            return Err(EINVAL);
+        }
+        let original = self.instances.iter().find(|m| m.id == src.mount);
+        let flags = original.map_or(0, |m| m.flags);
+        let file_names = if src.is_file() {
+            if let Some((name, _)) = original.and_then(|m| m.file_names) {
+                src_name = name;
+            }
+            if src_name.len == 0 || dst_name.len == 0 {
+                return Err(super::ENAMETOOLONG);
+            }
+            Some((src_name, dst_name))
+        } else {
+            None
+        };
+        let fs_root = match self.filesystem_id(src.inode) {
+            0 => ext4::ROOT,
+            root => root,
+        };
+        let id = self.next_mount_id;
+        self.instances.try_reserve(1).map_err(|_| -12isize)?;
+        self.next_mount_id = id.checked_add(1).ok_or(-28isize)?;
+        self.instances.push(Instance {
+            id,
+            fs_root,
+            bind: true,
+            file_names,
+            root: src.inode,
+            covered: dst.path(),
+            flags,
+        });
+        Ok(0)
+    }
+
+    fn instance_busy(&self, id: u32) -> bool {
+        self.files.iter().flatten().any(|open| open.mount == id)
+            || self
+                .processes
+                .iter()
+                .any(|p| p.pid != 0 && (p.cwd.mount == id || p.root.mount == id))
+            || self.fifo_opens.iter().any(|pending| pending.mount == id)
+            || self.instances.iter().any(|m| m.covered.mount == id)
+    }
+
     // Keep the mount pathname buffer off the general syscall dispatch frame.
     #[inline(never)]
     pub(super) fn mount<U: User, R: ReadAt>(
@@ -234,12 +336,21 @@ impl FileState {
             return Err(EINVAL);
         }
         let mut path = [0; MAX_PATH];
+        if flags & MS_BIND != 0 {
+            if flags != MS_BIND {
+                return Err(EINVAL);
+            }
+            return self.bind_mount::<U, R>(fs, source, target, &mut path);
+        }
         if flags & MS_REMOUNT != 0 {
             if flags & !TMPFS_FLAGS != 0 {
                 return Err(EINVAL);
             }
             let cwd = self.processes[self.active].cwd;
             let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
+            if self.instance_at_root(target.path()).is_none_or(|m| m.bind) {
+                return Err(EINVAL);
+            }
             if options != 0 && !U::path(options, &mut path)?.is_empty() {
                 return Err(EINVAL);
             }
@@ -254,7 +365,7 @@ impl FileState {
             }
             self.instances
                 .iter_mut()
-                .find(|m| m.root == target.inode)
+                .find(|m| m.id == target.mount)
                 .ok_or(EINVAL)?
                 .flags = flags & !MS_REMOUNT;
             return Ok(0);
@@ -314,7 +425,8 @@ impl FileState {
         if !target.is_directory() {
             return Err(ENOTDIR);
         }
-        if matches!(target.inode, ext4::ROOT | rtc::DEV | fat::FIRST)
+        if self.instance_at_root(target.path()).is_some()
+            || matches!(target.inode, ext4::ROOT | rtc::DEV | fat::FIRST)
             || procfs::is_proc(target.inode)
             || self.tmpfs_root(target.inode).is_some()
             || self.overlay_is_mount_root(target.inode)
@@ -370,6 +482,8 @@ impl FileState {
             id,
             root,
             fs_root: root,
+            bind: false,
+            file_names: None,
             covered: target.path(),
             flags,
         });
@@ -389,6 +503,21 @@ impl FileState {
         let mut path = [0; MAX_PATH];
         let cwd = self.processes[self.active].cwd;
         let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
+        let instance = self.instance_at_root(target.path()).ok_or(EINVAL)?;
+        if self.instance_busy(instance.id) {
+            return Err(EBUSY);
+        }
+        if instance.bind {
+            self.instances.retain(|m| m.id != target.mount);
+            return Ok(0);
+        }
+        if self
+            .instances
+            .iter()
+            .any(|m| m.bind && m.fs_root == instance.root)
+        {
+            return Err(EBUSY);
+        }
         if self.overlay_is_mount_root(target.inode) {
             self.unmount_overlay(target.inode)?;
             self.instances.retain(|m| m.root != target.inode);
@@ -546,16 +675,26 @@ impl FileState {
                     continue;
                 }
                 let path = &path[start..MAX_PATH - 1];
-                let access = if mount.read_only { b"ro" } else { b"rw" };
+                let access =
+                    if mount.read_only && !(inode >= FIRST_INODE && mount.root == ext4::ROOT) {
+                        b"ro"
+                    } else {
+                        b"rw"
+                    };
                 if mountinfo {
                     let minor = self.stat_device(inode);
                     write!(out, "{id} {parent} 0:{minor} ").unwrap();
                     let primary = self.mount_id(mount.root);
+                    let source_name = self
+                        .instances
+                        .iter()
+                        .find(|m| m.id == id)
+                        .and_then(|m| m.file_names.as_ref().map(|(src, _)| src));
                     let mut source_path = [0; MAX_PATH];
                     let (start, _) = self.directory_path_from(
                         fs,
                         super::PathRef {
-                            inode,
+                            inode: source_name.map_or(inode, |src| src.parent),
                             mount: primary,
                         },
                         super::PathRef {
@@ -566,6 +705,12 @@ impl FileState {
                         false,
                     )?;
                     append_escaped(&mut out, &source_path[start..MAX_PATH - 1]);
+                    if let Some(src) = source_name {
+                        if start != MAX_PATH - 2 {
+                            out.append(b"/");
+                        }
+                        append_escaped(&mut out, &src.name[..src.len as usize]);
+                    }
                     out.append(b" ");
                     append_escaped(&mut out, path);
                     out.append(b" ");

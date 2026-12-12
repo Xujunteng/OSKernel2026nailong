@@ -286,7 +286,7 @@ fn copy_bytes(input: &[u8]) -> Result<Vec<u8>> {
 }
 
 impl FileState {
-    fn dir_is_same_or_ancestor<R: ReadAt>(
+    pub(super) fn dir_is_same_or_ancestor<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
         ancestor: u32,
@@ -1391,6 +1391,10 @@ impl FileState {
                 let ino = FIRST_INODE + idx as u32;
                 let is_mount_root = overlay.mount_by_root(ino).is_some();
                 let is_hard = is_mount_root
+                    || self
+                        .instances
+                        .iter()
+                        .any(|m| m.root == ino || m.covered.inode == ino)
                     || self.proc.keeps_image(|image| image == ino)
                     || self
                         .processes
