@@ -1277,6 +1277,252 @@ impl FileState {
         Ok(0)
     }
 
+    pub(super) fn collect_overlay(&mut self, inode: u32) {
+        if !contains(inode) {
+            return;
+        }
+        let (unlinked, upper) = {
+            let overlay = self.overlay.borrow();
+            let Ok(node) = overlay.node(inode) else {
+                return;
+            };
+            (node.unlinked, node.upper)
+        };
+        if !unlinked {
+            return;
+        }
+        let still_held = self.proc.keeps_image(|image| image == inode)
+            || self
+                .processes
+                .iter()
+                .any(|p| p.pid != 0 && (p.cwd == inode || p.root == inode))
+            || self
+                .files
+                .iter()
+                .flatten()
+                .any(|file| file.object.inode() == Some(inode))
+            || self.pipes.has_fifo(|owner| owner == inode);
+        if still_held {
+            return;
+        }
+        self.overlay.borrow_mut().free_node(inode);
+        if let Some(u_ino) = upper {
+            self.collect(u_ino);
+        }
+    }
+
+    pub(super) fn overlay_dir_is_empty<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        dir: u32,
+    ) -> Result<bool> {
+        let (upper, lower, is_dir, opaque) = {
+            let overlay = self.overlay.borrow();
+            let node = overlay.node(dir)?;
+            (node.upper, node.lower, node.is_dir, node.opaque)
+        };
+        if !is_dir {
+            return Err(ENOTDIR);
+        }
+        let mut whiteouts: Vec<Vec<u8>> = Vec::new();
+        if let Some(u_dir) = upper {
+            let ram = self.ram.borrow();
+            for (_, child_ino, _, name) in ram.children(u_dir, 0) {
+                if !ram.is_whiteout(child_ino) {
+                    return Ok(false);
+                }
+                whiteouts.try_reserve(1).map_err(|_| ENOMEM)?;
+                whiteouts.push(copy_bytes(name)?);
+            }
+        }
+        if opaque {
+            return Ok(true);
+        }
+        let Some(l_dir) = lower else {
+            return Ok(true);
+        };
+        if l_dir >= RAM_FIRST_INODE {
+            let ram = self.ram.borrow();
+            for (_, _, _, name) in ram.children(l_dir, 0) {
+                if matches!(name, b"." | b"..") {
+                    continue;
+                }
+                if !whiteouts.iter().any(|wh| wh.as_slice() == name) {
+                    return Ok(false);
+                }
+            }
+        } else if fat::contains(l_dir) {
+            let fat_parent = self.mounted_parent(fs, l_dir)?;
+            let mut non_empty = false;
+            self.mount.borrow_mut().directory(
+                fs.storage(),
+                l_dir,
+                0,
+                fat_parent,
+                |_, _, name, _| {
+                    if matches!(name, b"." | b"..") {
+                        return true;
+                    }
+                    if !whiteouts.iter().any(|wh| wh.as_slice() == name) {
+                        non_empty = true;
+                        return false;
+                    }
+                    true
+                },
+            )?;
+            if non_empty {
+                return Ok(false);
+            }
+        } else {
+            let mut non_empty = false;
+            fs.read_directory(l_dir, 0, |entry| {
+                if matches!(entry.name, b"." | b"..") {
+                    return true;
+                }
+                if !whiteouts.iter().any(|wh| wh.as_slice() == entry.name) {
+                    non_empty = true;
+                    return false;
+                }
+                true
+            })
+            .map_err(errno)?;
+            if non_empty {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn overlay_purge_upper_whiteouts(&mut self, u_dir: u32) -> Result<()> {
+        let mut wh_list: Vec<(Vec<u8>, u32)> = Vec::new();
+        {
+            let ram = self.ram.borrow();
+            for (_, child_ino, _, name) in ram.children(u_dir, 0) {
+                if !ram.is_whiteout(child_ino) {
+                    return Err(super::ENOTEMPTY);
+                }
+                wh_list.try_reserve(1).map_err(|_| ENOMEM)?;
+                wh_list.push((copy_bytes(name)?, child_ino));
+            }
+        }
+        let mut ram = self.ram.borrow_mut();
+        for (name, child_ino) in wh_list {
+            if let Some(entry) = ram.entry(u_dir, &name) {
+                ram.detach(entry)?;
+                let _ = ram.collect(child_ino);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn overlay_unlink<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        parent: u32,
+        name: &[u8],
+        directory: bool,
+        now: Option<(i64, u32)>,
+    ) -> Result<()> {
+        self.overlay_check_writable(parent)?;
+        let meta = self.overlay_lookup(fs, parent, name)?;
+        if meta.is_directory() != directory {
+            return Err(if directory { ENOTDIR } else { super::EISDIR });
+        }
+        self.check_unmounted(meta.inode)?;
+        if directory && !self.overlay_dir_is_empty(fs, meta.inode)? {
+            return Err(super::ENOTEMPTY);
+        }
+        let (parent_lower, parent_opaque, work_sub) = {
+            let overlay = self.overlay.borrow();
+            let pnode = overlay.node(parent)?;
+            let mount = overlay.mount_by_id(pnode.mount_id).ok_or(ENOENT)?;
+            (pnode.lower, pnode.opaque, mount.work_sub)
+        };
+        let target_upper = self.overlay.borrow().node(meta.inode)?.upper;
+        let lower_exists = !parent_opaque
+            && parent_lower.is_some_and(|l_dir| self.overlay_lookup_lower(fs, l_dir, name).is_ok());
+
+        let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
+        let staged_wh = if lower_exists {
+            let seq = {
+                let mut overlay = self.overlay.borrow_mut();
+                let seq = overlay.next_work_seq;
+                overlay.next_work_seq = seq.wrapping_add(1).max(1);
+                seq
+            };
+            let mut wh_name = alloc::string::String::new();
+            let _ = write!(wh_name, "#wh{seq}");
+            Some(
+                self.ram
+                    .borrow_mut()
+                    .add_whiteout(work_sub, wh_name.as_bytes(), now)?,
+            )
+        } else {
+            None
+        };
+
+        let apply: Result<()> = (|| {
+            if let Some(u_ino) = target_upper {
+                if directory {
+                    self.overlay_purge_upper_whiteouts(u_ino)?;
+                }
+                let mut ram = self.ram.borrow_mut();
+                let entry = ram.entry(parent_upper, name).ok_or(ENOENT)?;
+                if let Some(wh) = staged_wh {
+                    ram.rename(ram::Entry::node(wh), parent_upper, name, Some(entry))?;
+                } else {
+                    ram.detach(entry)?;
+                }
+                ram.touch_times(parent_upper, true, true, now);
+            } else if let Some(wh) = staged_wh {
+                let mut ram = self.ram.borrow_mut();
+                ram.rename(ram::Entry::node(wh), parent_upper, name, None)?;
+                ram.touch_times(parent_upper, true, true, now);
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = apply {
+            if let Some(wh) = staged_wh {
+                let mut ram = self.ram.borrow_mut();
+                let _ = ram.detach(ram::Entry::node(wh));
+                let _ = ram.collect(wh);
+            }
+            return Err(error);
+        }
+
+        {
+            let mut overlay = self.overlay.borrow_mut();
+            if let Ok(node) = overlay.node_mut(meta.inode) {
+                node.unlinked = true;
+                node.parent = 0;
+            }
+        }
+        self.notify_node_event(
+            meta.inode,
+            parent,
+            Some(name),
+            super::inotify::IN_DELETE,
+            0,
+            directory,
+            false,
+        );
+        if !directory {
+            self.notify_node_event(
+                meta.inode,
+                0,
+                None,
+                super::inotify::IN_ATTRIB,
+                0,
+                false,
+                false,
+            );
+        }
+        self.notify_delete_self(meta.inode);
+        self.collect_overlay(meta.inode);
+        Ok(())
+    }
+
     pub(super) fn overlay_uses_ram_mount(&self, ram_root: u32) -> bool {
         let ram = self.ram.borrow();
         self.overlay.borrow().mounts.iter().any(|mount| {

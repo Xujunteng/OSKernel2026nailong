@@ -2577,6 +2577,10 @@ impl FileState {
     }
 
     fn collect(&mut self, mut inode: u32) {
+        if overlay::contains(inode) {
+            self.collect_overlay(inode);
+            return;
+        }
         while inode >= FIRST_INODE
             && self.ram.borrow().unlinked(inode)
             && !self.proc.keeps_image(|image| image == inode)
@@ -2718,6 +2722,10 @@ impl FileState {
         let mut buffer = [0; MAX_PATH];
         let path = U::path(ptr, &mut buffer)?;
         let (parent, name) = self.parent_and_name(fs, fd, path, directory, false)?;
+        if overlay::contains(parent) {
+            self.overlay_unlink(fs, parent, name, directory, U::realtime())?;
+            return Ok(0);
+        }
         let meta = self.lookup(fs, parent, name)?;
         if meta.is_directory() != directory {
             return Err(if directory { ENOTDIR } else { EISDIR });

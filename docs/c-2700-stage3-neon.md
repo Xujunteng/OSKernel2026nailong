@@ -176,4 +176,26 @@
 - 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
 
 ### 4. 下一步开发位置
-- 进入 **阶段三十四 A**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs.rs`）：实现 OverlayFS `unlink`/`unlinkat`/`rmdir` 的真实 whiteout 删除与隐藏语义。
+- 阶段三十三 B 已完成。
+
+---
+
+## 阶段三十四 A：OverlayFS Whiteout 删除语义
+
+### 1. 已实现功能
+- **真实 whiteout 删除与生命周期（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs.rs`）**：
+  - 实现 `overlay_dir_is_empty`、`overlay_purge_upper_whiteouts`、`overlay_unlink` 与 `collect_overlay`。
+  - 删除仅在下层存在或已 copy-up 至上层的文件/目录时，在 `workdir/work` 预分配真实字符 `0:0` whiteout 节点并原子发布至 `upperdir`，防止暴露下层原对象且永不修改 `lowerdir`；删除纯上层文件/目录直接移除而不留冗余 whiteout。
+  - `rmdir` 校验合并目录为空（含自动忽略仅剩内部 whiteout 的上层目录并清理其 whiteout 子项）；已删除但仍打开的 OverlayFS 文件在关闭最后引用时经 `collect_overlay` 释放逻辑节点与已解链的上层 RAM inode；`getdents64` 完全隐藏 whiteout；删除后重建同名文件正确替换 whiteout。
+
+### 2. 关键修改文件
+- `os/src/disk/vfs/overlay.rs`
+- `os/src/disk/vfs.rs`
+- `tests/ext4_host.rs`
+
+### 3. 必要验证结果
+- 宿主定向单测：`overlayfs_whiteout_deletion_hides_lower_and_handles_recreate_and_open_fd` 通过（验证下层删除留存真实字符 `0:0` whiteout 与打开 fd 延续可读、已 copy-up 对象删除不暴露下层、重建覆盖 whiteout、非空 `rmdir` `ENOTEMPTY` 与清子项后成功 `rmdir`、`getdents64` 不暴露 whiteout）。
+- 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
+
+### 4. 下一步开发位置
+- 进入 **阶段三十四 B**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs/rename.rs`）：实现 opaque 目录语义与 OverlayFS 基础重命名。

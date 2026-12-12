@@ -6109,3 +6109,130 @@ fn overlayfs_directory_copy_up_preserves_lower_children_and_identity() {
     HostUser::store(0, b"/tmp/dcu_merged\0").unwrap();
     assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn overlayfs_whiteout_deletion_hides_lower_and_handles_recreate_and_open_fd() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    let call = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<HostUser, _>(fs, id, args)
+    };
+    let mkdir = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &[u8]| {
+        HostUser::store(0, p).unwrap();
+        assert_eq!(call(files, fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    };
+    let write_file = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &[u8], data: &[u8]| {
+        HostUser::store(0, p).unwrap();
+        let fd = call(files, fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+        HostUser::store(128, data).unwrap();
+        assert_eq!(
+            call(files, fs, 64, [fd, 128, data.len(), 0, 0, 0]),
+            data.len() as isize
+        );
+        assert_eq!(call(files, fs, 57, [fd, 0, 0, 0, 0, 0]), 0);
+    };
+
+    for dir in [
+        b"/tmp/wh_lower\0".as_slice(),
+        b"/tmp/wh_lower/sub\0",
+        b"/tmp/wh_tmp\0",
+        b"/tmp/wh_merged\0",
+    ] {
+        mkdir(&mut files, &mut fs, dir);
+    }
+    HostUser::store(0, b"/tmp/wh_tmp\0").unwrap();
+    HostUser::store(32, b"tmpfs\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 0, 32, 0, 0, 0]), 0);
+    mkdir(&mut files, &mut fs, b"/tmp/wh_tmp/upper\0");
+    mkdir(&mut files, &mut fs, b"/tmp/wh_tmp/work\0");
+
+    write_file(&mut files, &mut fs, b"/tmp/wh_lower/lower_only\0", b"L1");
+    write_file(&mut files, &mut fs, b"/tmp/wh_lower/both\0", b"L2");
+    write_file(&mut files, &mut fs, b"/tmp/wh_lower/sub/child\0", b"SUB");
+
+    HostUser::store(0, b"overlay\0").unwrap();
+    HostUser::store(16, b"/tmp/wh_merged\0").unwrap();
+    HostUser::store(
+        64,
+        b"lowerdir=/tmp/wh_lower,upperdir=/tmp/wh_tmp/upper,workdir=/tmp/wh_tmp/work\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 64, 0]), 0);
+
+    // 1. Delete lower-only file while keeping an open fd -> whiteout char 0:0 in upper,
+    //    overlay lookup returns ENOENT, open fd still reads old bytes, lower untouched!
+    HostUser::store(0, b"/tmp/wh_merged/lower_only\0").unwrap();
+    let held_fd = call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 35, [cwd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), -2);
+    assert_eq!(call(&mut files, &mut fs, 67, [held_fd, 256, 2, 0, 0, 0]), 2);
+    USER.with_borrow(|m| assert_eq!(&m[256..258], b"L1"));
+    assert_eq!(call(&mut files, &mut fs, 57, [held_fd, 0, 0, 0, 0, 0]), 0);
+    // Real char 0:0 whiteout exists in upperdir; lowerdir still has original file!
+    HostUser::store(32, b"/tmp/wh_tmp/upper/lower_only\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 32, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        let mode = u32::from_le_bytes(m[256 + 16..256 + 20].try_into().unwrap());
+        let rdev = u64::from_le_bytes(m[256 + 32..256 + 40].try_into().unwrap());
+        assert_eq!(mode & 0o170000, 0o020000);
+        assert_eq!(rdev, 0);
+    });
+    HostUser::store(32, b"/tmp/wh_lower/lower_only\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 32, 256, 0, 0, 0]), 0);
+
+    // 2. Copy-up 'both', then delete it -> MUST NOT expose lower 'both'!
+    HostUser::store(0, b"/tmp/wh_merged/both\0").unwrap();
+    let bfd = call(&mut files, &mut fs, 56, [cwd, 0, 2, 0, 0, 0]) as usize;
+    HostUser::store(128, b"U2").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 64, [bfd, 128, 2, 0, 0, 0]), 2);
+    assert_eq!(call(&mut files, &mut fs, 57, [bfd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 35, [cwd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), -2);
+
+    // 3. Recreate 'lower_only' -> replaces whiteout cleanly with new data.
+    write_file(&mut files, &mut fs, b"/tmp/wh_merged/lower_only\0", b"NEW");
+    HostUser::store(0, b"/tmp/wh_merged/lower_only\0").unwrap();
+    let rfd = call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 63, [rfd, 256, 8, 0, 0, 0]), 3);
+    USER.with_borrow(|m| assert_eq!(&m[256..259], b"NEW"));
+    assert_eq!(call(&mut files, &mut fs, 57, [rfd, 0, 0, 0, 0, 0]), 0);
+
+    // 4. rmdir on non-empty lower dir returns ENOTEMPTY; after unlinking its child, rmdir succeeds!
+    HostUser::store(0, b"/tmp/wh_merged/sub\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 35, [cwd, 0, 0x200, 0, 0, 0]), -39); // ENOTEMPTY
+    HostUser::store(32, b"/tmp/wh_merged/sub/child\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 35, [cwd, 32, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 35, [cwd, 0, 0x200, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), -2);
+
+    // 5. getdents64 on overlay root MUST NOT expose whiteouts ('both', 'sub' hidden; 'lower_only' visible).
+    HostUser::store(0, b"/tmp/wh_merged\0").unwrap();
+    let dfd = call(&mut files, &mut fs, 56, [cwd, 0, 0o200000, 0, 0, 0]) as usize;
+    let n = call(&mut files, &mut fs, 61, [dfd, 256, 512, 0, 0, 0]) as usize;
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    USER.with_borrow(|m| {
+        let mut off = 0;
+        while off < n {
+            let rec =
+                u16::from_le_bytes(m[256 + off + 16..256 + off + 18].try_into().unwrap()) as usize;
+            let raw = &m[256 + off + 19..256 + off + rec];
+            let end = raw.iter().position(|&b| b == 0).unwrap();
+            names.push(raw[..end].to_vec());
+            off += rec;
+        }
+    });
+    names.sort();
+    assert_eq!(
+        names,
+        vec![b".".to_vec(), b"..".to_vec(), b"lower_only".to_vec()]
+    );
+    assert_eq!(call(&mut files, &mut fs, 57, [dfd, 0, 0, 0, 0, 0]), 0);
+
+    HostUser::store(0, b"/tmp/wh_merged\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+}
