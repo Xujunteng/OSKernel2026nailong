@@ -18,6 +18,10 @@
 
 参考 [Linux v6.12 身份切换](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c)、[capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html)、[ptrace(2)](https://man7.org/linux/man-pages/man2/ptrace.2.html) 和 [PR_SET_DUMPABLE](https://man7.org/linux/man-pages/man2/PR_SET_DUMPABLE.2const.html)。
 
+## 管道扩容
+
+F_SETPIPE_SZ 扩容后超过 pipe-max-size 时需要有效的 CAP_SYS_RESOURCE。以页对齐、向上取整后的容量判断。已有大管道仍可缩小，底层内存池上限仍适用。见 [Linux v6.12 的管道实现](https://github.com/torvalds/linux/blob/v6.12/fs/pipe.c#L1251-L1288) 和 [LTP fcntl37](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/fcntl/fcntl37.c)。
+
 ## 复验
 
 ```sh

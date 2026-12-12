@@ -1330,7 +1330,13 @@ impl FileState {
                     Object::Fifo(end) => end.queue,
                     _ => return Err(EINVAL),
                 };
-                self.pipes.resize(&self.ram.borrow(), index, arg)
+                self.pipes.resize(
+                    &self.ram.borrow(),
+                    index,
+                    arg,
+                    self.credentials
+                        .capable(crate::linux_credentials::CAP_SYS_RESOURCE),
+                )
             }
             _ => Err(EINVAL),
         }

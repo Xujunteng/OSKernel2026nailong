@@ -3025,6 +3025,35 @@ fn fifo_poll_tracks_each_open_and_preserves_data_until_the_last_close() {
 }
 
 #[test]
+fn pipe_growth_uses_the_callers_effective_resource_capability() {
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 59, [200, 0, 0, 0, 0, 0]),
+        0
+    );
+    let mut resize = |files: &mut vfs::FileState, size| {
+        files.syscall::<HostUser, _>(&mut fs, 25, [3, 1031, size, 0, 0, 0])
+    };
+    let limit = 1usize << 20;
+    files.credentials.effective &= !linux_credentials::CAP_SYS_RESOURCE;
+    assert_eq!(resize(&mut files, limit), limit as isize);
+    assert_eq!(resize(&mut files, limit + 1), -1);
+    assert_eq!(resize(&mut files, (1usize << 31) + 1), -22);
+    files.credentials.effective |= linux_credentials::CAP_SYS_RESOURCE;
+    assert_eq!(resize(&mut files, 4 * limit), (4 * limit) as isize);
+    files.credentials.effective &= !linux_credentials::CAP_SYS_RESOURCE;
+    assert_eq!(resize(&mut files, limit + 1), (2 * limit) as isize);
+    assert_eq!(resize(&mut files, 4 * limit), -1);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [4, 1032, 0, 0, 0, 0]),
+        (2 * limit) as isize
+    );
+}
+
+#[test]
 fn pipe_capacity_packet_mode_fionread_and_fstat_follow_linux_semantics() {
     use vfs::User;
     let mut image = sample();
