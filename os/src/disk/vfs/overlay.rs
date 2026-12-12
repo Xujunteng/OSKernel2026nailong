@@ -628,6 +628,65 @@ impl FileState {
         Ok(true)
     }
 
+    pub(super) fn overlay_tmpfile(&mut self, dir: u32, upper: u32) -> Result<u32> {
+        let overlay = self.overlay.get_mut();
+        let id = overlay.node(dir)?.mount_id;
+        match overlay.alloc_node(id, dir, b"#tmpfile", Some(upper), None, false, false) {
+            Ok(inode) => {
+                overlay.node_mut(inode)?.unlinked = true;
+                Ok(inode)
+            }
+            Err(err) => {
+                self.ram.borrow_mut().collect(upper);
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) fn overlay_link<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        source: u32,
+        parent: u32,
+        name: &[u8],
+        now: Option<(i64, u32)>,
+    ) -> Result<()> {
+        let anonymous = {
+            let overlay = self.overlay.borrow();
+            let node = overlay.node(source)?;
+            if node.unlinked && node.upper.is_none() {
+                return Err(ENOENT);
+            }
+            node.unlinked.then(|| copy_bytes(name)).transpose()?
+        };
+        let upper = self.overlay_copy_up_file(fs, source, false, now)?;
+        let dest = self.overlay_ensure_upper_dir(fs, parent, now)?;
+        let mut ram = self.ram.borrow_mut();
+        let whiteout = if let Some(child) = ram.child(dest, name) {
+            if !ram.is_whiteout(child) {
+                return Err(super::EEXIST);
+            }
+            Some((ram.entry(dest, name).ok_or(ENOENT)?, child))
+        } else {
+            None
+        };
+        // Allocate the alias before retiring the whiteout. Both operations
+        // run under the same exclusive RAM borrow, so ENOSPC leaves it intact.
+        ram.link(upper, dest, name, now)?;
+        if let Some((entry, inode)) = whiteout {
+            ram.detach(entry)?;
+            ram.collect(inode);
+        }
+        ram.touch_times(dest, true, true, now);
+        if let Some(name) = anonymous {
+            let node = self.overlay.get_mut().node_mut(source)?;
+            node.name = name;
+            node.parent = parent;
+            node.unlinked = false;
+        }
+        Ok(())
+    }
+
     pub(super) fn overlay_create_file<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -1641,6 +1700,10 @@ impl FileState {
                 } else {
                     ram.detach(entry)?;
                 }
+                if !self.proc.keeps_dentry(entry) {
+                    ram.collect_alias(entry);
+                }
+                ram.touch_times(u_ino, false, true, now);
                 ram.touch_times(parent_upper, true, true, now);
             } else if let Some(wh) = staged_wh {
                 let mut ram = self.ram.borrow_mut();
@@ -1659,11 +1722,9 @@ impl FileState {
             return Err(error);
         }
 
-        {
-            let mut overlay = self.overlay.borrow_mut();
-            if let Ok(node) = overlay.node_mut(meta.inode) {
-                node.unlinked = true;
-            }
+        let last = target_upper.is_none_or(|u| self.ram.borrow().unlinked(u));
+        if last {
+            self.overlay.get_mut().node_mut(meta.inode)?.unlinked = true;
         }
         self.notify_node_event(
             meta.inode,
@@ -1685,8 +1746,10 @@ impl FileState {
                 false,
             );
         }
-        self.notify_delete_self(meta.inode);
-        self.collect_overlay(meta.inode);
+        if last {
+            self.notify_delete_self(meta.inode);
+            self.collect_overlay(meta.inode);
+        }
         Ok(())
     }
 
@@ -1798,6 +1861,7 @@ impl FileState {
         }
 
         let need_src_wh = old_has_lower && !(old_parent == new_parent && old_name == new_name);
+        let new_name_owned = copy_bytes(new_name)?;
         let staged_wh = if need_src_wh {
             let seq = {
                 let mut overlay = self.overlay.borrow_mut();
@@ -1833,6 +1897,11 @@ impl FileState {
             let existing_dst_entry = ram.entry(new_parent_upper, new_name);
             let existing_dst_child = ram.child(new_parent_upper, new_name);
             ram.rename(src_entry, new_parent_upper, new_name, existing_dst_entry)?;
+            if let Some(entry) = existing_dst_entry
+                && !self.proc.keeps_dentry(entry)
+            {
+                ram.collect_alias(entry);
+            }
             if let Some(child) = existing_dst_child
                 && target_upper != Some(child)
             {
@@ -1859,7 +1928,7 @@ impl FileState {
             return Err(error);
         }
 
-        let new_name_owned = copy_bytes(new_name)?;
+        let target_last = target_upper.is_none_or(|u| self.ram.borrow().unlinked(u));
         {
             let mut overlay = self.overlay.borrow_mut();
             if let Ok(node) = overlay.node_mut(source.inode) {
@@ -1873,10 +1942,18 @@ impl FileState {
             if let Some(target) = target
                 && let Ok(tnode) = overlay.node_mut(target.inode)
             {
-                tnode.unlinked = true;
+                tnode.unlinked = target_last;
             }
         }
 
+        let old_entry = super::OpenName::from_parts(old_parent, old_name);
+        for (slot, file) in self.files.iter().enumerate() {
+            if file.is_some_and(|f| f.object.inode() == Some(source.inode))
+                && self.open_names[slot] == old_entry
+            {
+                self.open_names[slot] = super::OpenName::from_parts(new_parent, new_name);
+            }
+        }
         let cookie = self.inotifies.next_cookie();
         self.notify_node_event(
             source.inode,
@@ -1905,7 +1982,9 @@ impl FileState {
             directory,
             false,
         );
-        if let Some(target) = target {
+        if let Some(target) = target
+            && target_last
+        {
             self.notify_delete_self(target.inode);
             self.collect_overlay(target.inode);
         }

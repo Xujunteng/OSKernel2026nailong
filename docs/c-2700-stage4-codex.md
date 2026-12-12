@@ -45,3 +45,9 @@ MS_BIND | MS_REMOUNT 按实例调整只读和 nosymfollow，保留后端只读�
 fd、cwd、root、可执行文件、等待中的 FIFO、子挂载与 OverlayFS 后备挂载保留引用。卸载原实例后绑定仍有效，最后一个实例才回收后端和通知 watch。目录枚举和反向路径考虑挂载根，端点名扩到 255 字节。宿主 stage41_refs 验证先卸原实例、EBUSY、..、NO_XDEV、chroot。映射引用留到 44B，下一步硬链接。
 
 修改 `os/src/disk/vfs.rs os/src/disk/vfs/mount.rs os/src/disk/vfs/overlay.rs os/src/disk/vfs/procfs.rs tests/ext4_host.rs`。
+
+## 42 实现 OverlayFS 硬链接
+
+复用 copy-up 和 RAM alias，保留 whiteout 至别名分配成功，按最后一个链接回收逻辑节点及投递删除通知，支持匿名临时文件。宿主 stage42_links 验证跟随链接、AT_EMPTY_PATH、EXDEV、nlink、共享写入、下层不变和最后删除后的 fd。按打开名称分派事件后增量编译通过。下一步复制范围。
+
+修改 `os/src/disk/vfs.rs os/src/disk/vfs/link.rs os/src/disk/vfs/overlay.rs os/src/disk/vfs/inotify.rs tests/ext4_host.rs`。

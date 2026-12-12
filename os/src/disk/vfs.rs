@@ -3236,12 +3236,22 @@ impl FileState {
             }
             self.check_mount_write(dir.mount)?;
             self.check_tmpfs_writable(dir.inode)?;
+            let parent = if overlay::contains(dir.inode) {
+                self.overlay_ensure_upper_dir(fs, dir.inode, U::realtime())?
+            } else {
+                dir.inode
+            };
             let inode = self.ram.borrow_mut().add_tmpfile(
-                dir.inode,
+                parent,
                 mode & 0o7777 & !self.processes[self.active].umask,
                 flags & O_EXCL == 0,
                 U::realtime(),
             )?;
+            let inode = if overlay::contains(dir.inode) {
+                self.overlay_tmpfile(dir.inode, inode)?
+            } else {
+                inode
+            };
             let status = flags & !(O_CREAT | O_EXCL | O_TRUNC);
             let slot = self.install(fd, Object::Node(inode), status);
             self.files[slot].as_mut().unwrap().mount = dir.mount;

@@ -571,6 +571,19 @@ impl FileState {
             let name = (name_len != 0).then_some(&name_buf[..name_len]);
             self.notify_node_event(inode, parent, name, mask, 0, is_dir, unlinked);
         } else if super::overlay::contains(inode) {
+            let opened = self.open_names[slot];
+            if opened.len != 0 && super::overlay::contains(opened.parent) {
+                self.notify_node_event(
+                    inode,
+                    opened.parent,
+                    Some(&opened.name[..opened.len as usize]),
+                    mask,
+                    0,
+                    is_dir,
+                    self.overlay_unlinked(inode),
+                );
+                return;
+            }
             let (parent, name, unlinked) =
                 self.overlay_node_name(inode)
                     .unwrap_or((0, Vec::new(), true));

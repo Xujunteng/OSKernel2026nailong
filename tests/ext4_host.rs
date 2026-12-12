@@ -7320,3 +7320,70 @@ fn stage41_refs() {
         assert_eq!(call(39, [288, 0, 0, 0, 0, 0]), -16);
     });
 }
+
+fn stage4_overlay(call: &mut dyn FnMut(usize, [usize; 6]) -> isize) {
+    use vfs::User;
+    let cwd = (-100isize) as usize;
+    for (addr, text) in [
+        (32, "/tmp/l"),
+        (64, "/tmp/u"),
+        (96, "/tmp/w"),
+        (128, "/tmp/o"),
+        (160, "/tmp/l/f"),
+        (192, "/tmp/o/f"),
+        (224, "/tmp/o/g"),
+        (256, "overlay"),
+        (288, "lowerdir=/tmp/l,upperdir=/tmp/u,workdir=/tmp/w"),
+        (352, "abcdef"),
+        (368, ""),
+        (384, "/tmp/o/h"),
+        (400, "/tmp/o/s"),
+        (416, "f"),
+    ] {
+        HostUser::store(addr, format!("{text}\0").as_bytes()).unwrap();
+    }
+    for addr in [32, 64, 96, 128] {
+        assert_eq!(call(34, [cwd, addr, 0o777, 0, 0, 0]), 0);
+    }
+    let fd = call(56, [cwd, 160, 66, 0o666, 0, 0]);
+    assert!(fd >= 3);
+    assert_eq!(call(64, [fd as usize, 352, 6, 0, 0, 0]), 6);
+    assert_eq!(call(57, [fd as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(40, [0, 128, 256, 0, 288, 0]), 0);
+}
+
+#[test]
+fn stage42_links() {
+    stage4_case("links", |call| {
+        stage4_overlay(call);
+        let cwd = (-100isize) as usize;
+        assert_eq!(call(36, [416, cwd, 400, 0, 0, 0]), 0);
+        assert_eq!(call(37, [cwd, 128, cwd, 224, 0, 0]), -1);
+        assert_eq!(call(37, [cwd, 160, cwd, 224, 0, 0]), -18);
+        assert_eq!(call(37, [cwd, 400, cwd, 224, 1024, 0]), 0);
+        let fd = call(56, [cwd, 224, 2, 0, 0, 0]) as usize;
+        assert_eq!(call(64, [fd, 353, 3, 0, 0, 0]), 3);
+        assert_eq!(stage4_text(call, b"/tmp/o/f\0"), "bcddef");
+        assert_eq!(stage4_text(call, b"/tmp/l/f\0"), "abcdef");
+        assert_eq!(call(79, [cwd, 192, 512, 0, 0, 0]), 0);
+        assert_eq!(call(80, [fd, 768, 0, 0, 0, 0]), 0);
+        assert_eq!(user_word(520), user_word(776));
+        assert_eq!(user_word(528) >> 32, 2);
+        assert_eq!(call(35, [cwd, 192, 0, 0, 0, 0]), 0);
+        assert_eq!(call(79, [cwd, 192, 512, 0, 0, 0]), -2);
+        assert_eq!(call(79, [cwd, 224, 512, 0, 0, 0]), 0);
+        assert_eq!(user_word(528) >> 32, 1);
+        assert_eq!(call(37, [fd, 368, cwd, 192, 4096, 0]), 0);
+        assert_eq!(call(35, [cwd, 224, 0, 0, 0, 0]), 0);
+        assert_eq!(call(35, [cwd, 192, 0, 0, 0, 0]), 0);
+        assert_eq!(call(80, [fd, 512, 0, 0, 0, 0]), 0);
+        assert_eq!(user_word(528) >> 32, 0);
+        assert_eq!(call(67, [fd, 512, 6, 0, 0, 0]), 6);
+        assert_eq!(call(57, [fd, 0, 0, 0, 0, 0]), 0);
+        let tmp = call(56, [cwd, 128, 0o20200002, 0o600, 0, 0]);
+        assert!(tmp >= 3, "{tmp}");
+        assert_eq!(call(37, [tmp as usize, 368, cwd, 384, 4096, 0]), 0);
+        assert_eq!(call(79, [cwd, 384, 512, 0, 0, 0]), 0);
+        assert_eq!(user_word(528) >> 32, 1);
+    });
+}
