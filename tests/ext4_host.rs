@@ -4936,3 +4936,43 @@ fn discovered_block_nodes() {
     });
     assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn block_io_bounds() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    f.register_image(block::Unit::Auxiliary, 1, aux_image())
+        .unwrap();
+    HostUser::store(32, b"/dev/vdb1\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(56, [-100isize as usize, 32, 2, 0, 0, 0]), 3);
+    for (cmd, expected) in [
+        (0x1260, 4u64),
+        (0x80081272, 2048),
+        (0x1268, 512),
+        (0x125e, 0),
+    ] {
+        HostUser::store(128, &[0; 8]).unwrap();
+        assert_eq!(call!(29, [3, cmd, 128, 0, 0, 0]), 0);
+        USER.with_borrow(|m| assert_eq!(&m[128..136], &expected.to_le_bytes()));
+    }
+    HostUser::store(64, b"abc").unwrap();
+    assert_eq!(call!(68, [3, 64, 3, 511, 0, 0]), 3);
+    assert_eq!(call!(62, [3, 510, 0, 0, 0, 0]), 510);
+    assert_eq!(call!(63, [3, 256, 5, 0, 0, 0]), 5);
+    USER.with_borrow(|m| assert_eq!(&m[256..261], b"\x11abc\x11"));
+    assert_eq!(call!(62, [3, (-1isize) as usize, 2, 0, 0, 0]), 2047);
+    assert_eq!(call!(64, [3, 64, 3, 0, 0, 0]), 1);
+    assert_eq!(call!(64, [3, 64, 3, 0, 0, 0]), -28);
+    assert_eq!(call!(67, [3, 256, 3, 2048, 0, 0]), 0);
+    assert_eq!(call!(82, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(83, [3, 0, 0, 0, 0, 0]), 0);
+}

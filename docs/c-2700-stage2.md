@@ -502,3 +502,8 @@
 
 - feat/c-aux-block-vfs 从 #59 6726734 建立，033c83a 逐行复用 #54 至 6d1e91e。vfs/blocks.rs 持有 A 的 Volume，按实际探测发布整盘及 MBR 分区。vfs.rs、fat.rs、rtc.rs、procfs.rs 接入独立 inode 区间、目录枚举、S_IFBLK、rdev 和打开描述，主盘原始写入一律拒绝。节点使用 root 0400/0600，DAC 来自独立凭据分支。
 - discovered_block_nodes 在合成镜像上通过，覆盖缺盘、缺分区、写保护、fstat 和关闭。下一步块 I/O。
+
+## 阶段二十七 · 块设备 I/O
+
+- #59 6726734 的 Volume 接入 vfs.rs、blocks.rs、rtc.rs。支持顺序与定位读写、扇区读改写、边界短传输、seek、fsync/fdatasync、同步写以及 BLKGETSIZE、BLKGETSIZE64、BLKSSZGET、BLKROGET。
+- block_io_bounds 在独立生成的内存镜像上通过，检查跨扇区邻字节、分区末端、四种 ioctl 和同步入口。未写历史盘。下一步接入 VFAT。

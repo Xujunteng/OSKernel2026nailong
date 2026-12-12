@@ -93,9 +93,100 @@ impl super::FileState {
         unit: block::Unit,
         part: usize,
         image: Disk,
-    ) -> Result<(), crate::ext4::Error> {
+    ) -> core::result::Result<(), crate::ext4::Error> {
         let volume = block::Volume::open(image, unit, part)?;
         self.blocks.slots[unit.index() * 5 + part] = Some(RefCell::new(volume));
         Ok(())
+    }
+}
+
+use super::{EFAULT, EINVAL, EIO, ENXIO, EROFS, MAX_RW_COUNT, Result, User};
+
+impl Blocks {
+    pub(super) fn capacity(&self, device: u32) -> Option<u64> {
+        Some(self.volume(device)?.borrow().size_bytes())
+    }
+    pub(super) fn flush(&self, device: u32) -> Result<usize> {
+        if self.writable(device) {
+            self.volume(device)
+                .ok_or(ENXIO)?
+                .borrow_mut()
+                .flush()
+                .map_err(|_| EIO)?;
+        }
+        Ok(0)
+    }
+    pub(super) fn ioctl<U: User>(&self, device: u32, cmd: u32, arg: usize) -> Result<usize> {
+        let bytes = self.capacity(device).ok_or(ENXIO)?;
+        match cmd {
+            0x1260 => U::store(arg, &(bytes / 512).to_le_bytes())?, // BLKGETSIZE
+            0x80081272 => U::store(arg, &bytes.to_le_bytes())?,     // BLKGETSIZE64
+            0x1268 => U::store(arg, &512u32.to_le_bytes())?,        // BLKSSZGET
+            0x125e => U::store(arg, &u32::from(!self.writable(device)).to_le_bytes())?, // BLKROGET
+            _ => return Err(-25),
+        }
+        Ok(0)
+    }
+    pub(super) fn transfer<U: User>(
+        &self,
+        device: u32,
+        position: u64,
+        ptr: usize,
+        len: usize,
+        write: bool,
+    ) -> Result<usize> {
+        if write && !self.writable(device) {
+            return Err(EROFS);
+        }
+        let mut disk = self.volume(device).ok_or(ENXIO)?.borrow_mut();
+        if len == 0 {
+            return Ok(0);
+        }
+        if position >= disk.size_bytes() {
+            return if write { Err(-28) } else { Ok(0) };
+        }
+        let len = len
+            .min(MAX_RW_COUNT)
+            .min((disk.size_bytes() - position) as usize);
+        let mut sector = [0; 512];
+        let mut done = 0;
+        while done < len {
+            let offset = position + done as u64;
+            let start = (offset % 512) as usize;
+            let count = (512 - start).min(len - done);
+            let mut step = || -> Result<()> {
+                let addr = ptr.checked_add(done).ok_or(EFAULT)?;
+                addr.checked_add(count).ok_or(EFAULT)?;
+                if write {
+                    if count != 512 {
+                        disk.read_at(offset - start as u64, &mut sector)
+                            .map_err(|_| EIO)?;
+                    }
+                    U::load(addr, &mut sector[start..start + count])?;
+                    disk.write_sector(offset / 512, &sector).map_err(|_| EIO)
+                } else {
+                    disk.read_at(offset, &mut sector[..count])
+                        .map_err(|_| EIO)?;
+                    U::store(addr, &sector[..count])
+                }
+            };
+            if let Err(error) = step() {
+                return if done == 0 { Err(error) } else { Ok(done) };
+            }
+            done += count;
+        }
+        Ok(done)
+    }
+    pub(super) fn seek(&self, device: u32, current: u64, delta: i64, whence: usize) -> Result<u64> {
+        let size = self.capacity(device).ok_or(ENXIO)?;
+        let base = match whence {
+            0 => 0,
+            1 => current,
+            2 => size,
+            _ => return Err(EINVAL),
+        };
+        base.checked_add_signed(delta)
+            .filter(|&n| n <= size && n <= i64::MAX as u64)
+            .ok_or(EINVAL)
     }
 }

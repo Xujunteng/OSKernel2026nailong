@@ -3134,6 +3134,16 @@ impl FileState {
         let Object::Node(inode) = file.object else {
             return Err(ESPIPE);
         };
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
+        if let Some(dev) = file.device
+            && self.blocks.capacity(dev).is_some()
+        {
+            let pos = self.blocks.seek(dev, file.offset, delta, whence)?;
+            self.files[slot].as_mut().unwrap().offset = pos;
+            return Ok(pos as usize);
+        }
         if let Some(device) = file.device {
             return if rtc::is_memory_device(device) && whence <= 2 {
                 Ok(0)
@@ -3200,8 +3210,17 @@ impl FileState {
             Some(value) => value as u64,
             None => file.offset,
         };
-        if file.device.is_some_and(|d| self.blocks.path(d).is_some()) {
-            return Err((-95).into());
+        if let Some(dev) = file.device
+            && self.blocks.capacity(dev).is_some()
+        {
+            let count = self.blocks.transfer::<U>(dev, position, ptr, len, write)?;
+            if write && count > 0 && file.flags & O_DSYNC != 0 {
+                self.blocks.flush(dev)?;
+            }
+            if offset.is_none() {
+                self.files[slot].as_mut().unwrap().offset = position + count as u64;
+            }
+            return Ok(count);
         }
         if let Some(device) = file.device
             && rtc::is_memory_device(device)
@@ -3713,19 +3732,30 @@ impl FileState {
                 Err(error) => return Err(error),
             }
         }
-        if write
-            && total > 0
-            && rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0
-            && let Object::Node(inode) = file.object
-            && fat::contains(inode)
-        {
-            self.mount.borrow().flush(fs.storage())?;
+        if write && total > 0 && rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+            if let Some(dev) = file.device
+                && self.blocks.capacity(dev).is_some()
+            {
+                self.blocks.flush(dev)?;
+            } else if let Object::Node(inode) = file.object
+                && fat::contains(inode)
+            {
+                self.mount.borrow().flush(fs.storage())?;
+            }
         }
         Ok(total)
     }
 
     fn sync_file<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<usize> {
         let (_, file) = self.open_file(fd)?;
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
+        if let Some(dev) = file.device
+            && self.blocks.capacity(dev).is_some()
+        {
+            return self.blocks.flush(dev);
+        }
         match file.object {
             Object::Node(inode) if fat::contains(inode) => {
                 self.mount.borrow().flush(fs.storage())?;
