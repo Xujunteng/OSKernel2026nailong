@@ -610,6 +610,221 @@ impl FileState {
         self.ram.borrow_mut().fallocate(upper, range, mode, now)
     }
 
+    fn overlay_clear_whiteout(&mut self, parent_upper: u32, name: &[u8]) -> Result<bool> {
+        let mut ram = self.ram.borrow_mut();
+        let Some(child) = ram.child(parent_upper, name) else {
+            return Ok(false);
+        };
+        if !ram.is_whiteout(child) {
+            return Err(super::EEXIST);
+        }
+        let entry = ram.entry(parent_upper, name).expect("whiteout entry");
+        ram.detach(entry)?;
+        let _ = ram.collect(child);
+        Ok(true)
+    }
+
+    pub(super) fn overlay_create_file<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        parent: u32,
+        name: &[u8],
+        mode: u16,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        self.overlay_check_writable(parent)?;
+        let mount_id = self.overlay.borrow().node(parent)?.mount_id;
+        let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
+        let had_wh = self.overlay_clear_whiteout(parent_upper, name)?;
+        let created = match self.ram.borrow_mut().add(parent_upper, name, mode, now) {
+            Ok(ino) => ino,
+            Err(error) => {
+                if had_wh {
+                    let _ = self.ram.borrow_mut().add_whiteout(parent_upper, name, now);
+                }
+                return Err(error);
+            }
+        };
+        match self.overlay.borrow_mut().alloc_node(
+            mount_id,
+            parent,
+            name,
+            Some(created),
+            None,
+            false,
+            false,
+        ) {
+            Ok(ovl_ino) => Ok(ovl_ino),
+            Err(error) => {
+                let mut ram = self.ram.borrow_mut();
+                let _ = ram.detach(ram::Entry::node(created));
+                let _ = ram.collect(created);
+                if had_wh {
+                    let _ = ram.add_whiteout(parent_upper, name, now);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn overlay_mkdir<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        parent: u32,
+        name: &[u8],
+        mode: u16,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        self.overlay_check_writable(parent)?;
+        let (mount_id, parent_lower, parent_opaque) = {
+            let overlay = self.overlay.borrow();
+            let node = overlay.node(parent)?;
+            (node.mount_id, node.lower, node.opaque)
+        };
+        let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
+        let lower_had_entry = !parent_opaque
+            && parent_lower.is_some_and(|l_dir| self.overlay_lookup_lower(fs, l_dir, name).is_ok());
+        let had_wh = self.overlay_clear_whiteout(parent_upper, name)?;
+        let opaque = had_wh || lower_had_entry;
+        let created = match self.ram.borrow_mut().add(parent_upper, name, mode, now) {
+            Ok(ino) => ino,
+            Err(error) => {
+                if had_wh {
+                    let _ = self.ram.borrow_mut().add_whiteout(parent_upper, name, now);
+                }
+                return Err(error);
+            }
+        };
+        let setup: Result<u32> = (|| {
+            if opaque {
+                self.ram
+                    .borrow_mut()
+                    .set_raw_xattr(created, b"trusted.overlay.opaque", b"y")?;
+            }
+            self.overlay.borrow_mut().alloc_node(
+                mount_id,
+                parent,
+                name,
+                Some(created),
+                None,
+                true,
+                opaque,
+            )
+        })();
+        match setup {
+            Ok(ovl_ino) => Ok(ovl_ino),
+            Err(error) => {
+                let mut ram = self.ram.borrow_mut();
+                let _ = ram.detach(ram::Entry::node(created));
+                let _ = ram.collect(created);
+                if had_wh {
+                    let _ = ram.add_whiteout(parent_upper, name, now);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn overlay_symlink<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        parent: u32,
+        name: &[u8],
+        target: &str,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        self.overlay_check_writable(parent)?;
+        let mount_id = self.overlay.borrow().node(parent)?.mount_id;
+        let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
+        let had_wh = self.overlay_clear_whiteout(parent_upper, name)?;
+        let created = match self.ram.borrow_mut().add(parent_upper, name, 0o120777, now) {
+            Ok(ino) => ino,
+            Err(error) => {
+                if had_wh {
+                    let _ = self.ram.borrow_mut().add_whiteout(parent_upper, name, now);
+                }
+                return Err(error);
+            }
+        };
+        let setup: Result<u32> = (|| {
+            self.ram.borrow_mut().write(created, 0, target.as_bytes())?;
+            self.overlay.borrow_mut().alloc_node(
+                mount_id,
+                parent,
+                name,
+                Some(created),
+                None,
+                false,
+                false,
+            )
+        })();
+        match setup {
+            Ok(ovl_ino) => Ok(ovl_ino),
+            Err(error) => {
+                let mut ram = self.ram.borrow_mut();
+                let _ = ram.detach(ram::Entry::node(created));
+                let _ = ram.collect(created);
+                if had_wh {
+                    let _ = ram.add_whiteout(parent_upper, name, now);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn overlay_mknod<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        parent: u32,
+        name: &[u8],
+        mode: u16,
+        rdev: u32,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        self.overlay_check_writable(parent)?;
+        // Never allow userspace mknod to forge an OverlayFS whiteout (char 0:0) directly.
+        if mode & 0o170000 == 0o020000 && rdev == 0 {
+            return Err(super::EINVAL);
+        }
+        let mount_id = self.overlay.borrow().node(parent)?.mount_id;
+        let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
+        let had_wh = self.overlay_clear_whiteout(parent_upper, name)?;
+        let created = match self
+            .ram
+            .borrow_mut()
+            .add_device(parent_upper, name, mode, rdev, now)
+        {
+            Ok(ino) => ino,
+            Err(error) => {
+                if had_wh {
+                    let _ = self.ram.borrow_mut().add_whiteout(parent_upper, name, now);
+                }
+                return Err(error);
+            }
+        };
+        match self.overlay.borrow_mut().alloc_node(
+            mount_id,
+            parent,
+            name,
+            Some(created),
+            None,
+            false,
+            false,
+        ) {
+            Ok(ovl_ino) => Ok(ovl_ino),
+            Err(error) => {
+                let mut ram = self.ram.borrow_mut();
+                let _ = ram.detach(ram::Entry::node(created));
+                let _ = ram.collect(created);
+                if had_wh {
+                    let _ = ram.add_whiteout(parent_upper, name, now);
+                }
+                Err(error)
+            }
+        }
+    }
+
     pub(super) fn overlay_read<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,

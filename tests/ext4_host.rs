@@ -5970,3 +5970,142 @@ fn overlayfs_regular_file_copy_up_preserves_lower_and_handles_enospc() {
     HostUser::store(0, b"/tmp/cu_small\0").unwrap();
     assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn overlayfs_directory_copy_up_preserves_lower_children_and_identity() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    let call = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<HostUser, _>(fs, id, args)
+    };
+    let mkdir = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &[u8]| {
+        HostUser::store(0, p).unwrap();
+        assert_eq!(call(files, fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    };
+
+    for dir in [
+        b"/tmp/dcu_lower\0".as_slice(),
+        b"/tmp/dcu_lower/parent\0",
+        b"/tmp/dcu_lower/parent/child\0",
+        b"/tmp/dcu_tmp\0",
+        b"/tmp/dcu_merged\0",
+    ] {
+        mkdir(&mut files, &mut fs, dir);
+    }
+    HostUser::store(0, b"/tmp/dcu_tmp\0").unwrap();
+    HostUser::store(32, b"tmpfs\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 0, 32, 0, 0, 0]), 0);
+    mkdir(&mut files, &mut fs, b"/tmp/dcu_tmp/upper\0");
+    mkdir(&mut files, &mut fs, b"/tmp/dcu_tmp/work\0");
+
+    // Populate lower nested directory with an existing file.
+    HostUser::store(0, b"/tmp/dcu_lower/parent/child/keep\0").unwrap();
+    let lfd = call(&mut files, &mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    HostUser::store(128, b"KEEP").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 64, [lfd, 128, 4, 0, 0, 0]), 4);
+    assert_eq!(call(&mut files, &mut fs, 57, [lfd, 0, 0, 0, 0, 0]), 0);
+
+    // Mount overlay.
+    HostUser::store(0, b"overlay\0").unwrap();
+    HostUser::store(16, b"/tmp/dcu_merged\0").unwrap();
+    HostUser::store(
+        64,
+        b"lowerdir=/tmp/dcu_lower,upperdir=/tmp/dcu_tmp/upper,workdir=/tmp/dcu_tmp/work\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 64, 0]), 0);
+
+    // Record logical inode of lower-only directory before chmod/chown copy-up.
+    HostUser::store(8, b"/tmp/dcu_merged/parent/child\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 8, 256, 0, 0, 0]), 0);
+    let dir_ino_before = USER.with_borrow(|m| u64::from_le_bytes(m[264..272].try_into().unwrap()));
+
+    // chmod + chown on nested lower directory copies up parent & child dirs ONLY (NOT 'keep'!).
+    assert_eq!(call(&mut files, &mut fs, 53, [cwd, 8, 0o700, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 54, [cwd, 8, 42, 84, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 8, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u64::from_le_bytes(m[264..272].try_into().unwrap()),
+            dir_ino_before
+        );
+        assert_eq!(
+            u32::from_le_bytes(m[256 + 16..256 + 20].try_into().unwrap()) & 0o777,
+            0o700
+        );
+        assert_eq!(
+            u32::from_le_bytes(m[256 + 24..256 + 28].try_into().unwrap()),
+            42
+        );
+        assert_eq!(
+            u32::from_le_bytes(m[256 + 28..256 + 32].try_into().unwrap()),
+            84
+        );
+    });
+    // Lower directory metadata remained completely untouched; upperdir does NOT contain 'keep'.
+    HostUser::store(64, b"/tmp/dcu_lower/parent/child\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 64, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u32::from_le_bytes(m[256 + 16..256 + 20].try_into().unwrap()) & 0o777,
+            0o755
+        );
+        assert_eq!(
+            u32::from_le_bytes(m[256 + 24..256 + 28].try_into().unwrap()),
+            0
+        );
+    });
+    HostUser::store(64, b"/tmp/dcu_tmp/upper/parent/child/keep\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 64, 256, 0, 0, 0]), -2);
+
+    // Create a new file and a new subdir inside the copied-up merged directory.
+    HostUser::store(0, b"/tmp/dcu_merged/parent/child/added\0").unwrap();
+    let afd = call(&mut files, &mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    HostUser::store(128, b"NEW").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 64, [afd, 128, 3, 0, 0, 0]), 3);
+    assert_eq!(call(&mut files, &mut fs, 57, [afd, 0, 0, 0, 0, 0]), 0);
+    mkdir(&mut files, &mut fs, b"/tmp/dcu_merged/parent/child/sub\0");
+
+    // Existing lower child 'keep' AND newly created 'added'/'sub' are ALL visible in merged dir.
+    HostUser::store(0, b"/tmp/dcu_merged/parent/child/keep\0").unwrap();
+    let kfd = call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 63, [kfd, 256, 4, 0, 0, 0]), 4);
+    USER.with_borrow(|m| assert_eq!(&m[256..260], b"KEEP"));
+    assert_eq!(call(&mut files, &mut fs, 57, [kfd, 0, 0, 0, 0, 0]), 0);
+
+    HostUser::store(0, b"/tmp/dcu_merged/parent/child\0").unwrap();
+    let dfd = call(&mut files, &mut fs, 56, [cwd, 0, 0o200000, 0, 0, 0]) as usize;
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let n = call(&mut files, &mut fs, 61, [dfd, 256, 512, 0, 0, 0]) as usize;
+    USER.with_borrow(|m| {
+        let mut off = 0;
+        while off < n {
+            let rec =
+                u16::from_le_bytes(m[256 + off + 16..256 + off + 18].try_into().unwrap()) as usize;
+            let raw = &m[256 + off + 19..256 + off + rec];
+            let end = raw.iter().position(|&b| b == 0).unwrap();
+            names.push(raw[..end].to_vec());
+            off += rec;
+        }
+    });
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            b".".to_vec(),
+            b"..".to_vec(),
+            b"added".to_vec(),
+            b"keep".to_vec(),
+            b"sub".to_vec()
+        ]
+    );
+    assert_eq!(call(&mut files, &mut fs, 57, [dfd, 0, 0, 0, 0, 0]), 0);
+
+    HostUser::store(0, b"/tmp/dcu_merged\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+}

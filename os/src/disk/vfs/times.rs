@@ -56,9 +56,10 @@ impl FileState {
             .ok_or(ENOSYS)?;
         let target_ram = if super::overlay::contains(node.inode) {
             if node.is_directory() {
-                return Err(EROFS);
+                self.overlay_ensure_upper_dir(fs, node.inode, Some(now))?
+            } else {
+                self.overlay_copy_up_file(fs, node.inode, false, Some(now))?
             }
-            self.overlay_copy_up_file(fs, node.inode, false, Some(now))?
         } else {
             self.check_tmpfs_writable(node.inode)?;
             if node.inode < FIRST_INODE {

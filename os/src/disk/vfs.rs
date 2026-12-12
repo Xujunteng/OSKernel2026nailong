@@ -2543,6 +2543,9 @@ impl FileState {
         if procfs::is_proc(inode) || inode == rtc::DEV || (!allow_fat && fat::contains(inode)) {
             return Err(EROFS);
         }
+        if overlay::contains(inode) {
+            return self.overlay_check_writable(inode);
+        }
         self.check_tmpfs_writable(inode)?;
         if inode >= FIRST_INODE && self.ram.borrow().is_immutable(inode) {
             return Err(-1); // EPERM
@@ -2608,12 +2611,14 @@ impl FileState {
         match self.lookup(fs, parent, name) {
             Ok(_) => Err(EEXIST),
             Err(ENOENT) => {
-                let inode = self.ram.borrow_mut().add(
-                    parent,
-                    name,
-                    0o040000 | mode & 0o1777 & !self.processes[self.active].umask,
-                    U::realtime(),
-                )?;
+                let dir_mode = 0o040000 | mode & 0o1777 & !self.processes[self.active].umask;
+                let inode = if overlay::contains(parent) {
+                    self.overlay_mkdir(fs, parent, name, dir_mode, U::realtime())?
+                } else {
+                    self.ram
+                        .borrow_mut()
+                        .add(parent, name, dir_mode, U::realtime())?
+                };
                 self.notify_node_event(
                     inode,
                     parent,
@@ -2649,6 +2654,19 @@ impl FileState {
             Err(ENOENT) if path.ends_with('/') => return Err(ENOENT),
             Err(ENOENT) => (),
             Err(error) => return Err(error),
+        }
+        if overlay::contains(parent) {
+            let inode = self.overlay_symlink(fs, parent, name, target, U::realtime())?;
+            self.notify_node_event(
+                inode,
+                parent,
+                Some(name),
+                inotify::IN_CREATE,
+                0,
+                false,
+                false,
+            );
+            return Ok(0);
         }
         self.add_symlink_at_time(parent, name, target, U::realtime())
     }
@@ -3141,6 +3159,14 @@ impl FileState {
                 }
                 let inode = if fat::contains(parent) {
                     self.mount.get_mut().create(fs.storage(), parent, name)?
+                } else if overlay::contains(parent) {
+                    self.overlay_create_file(
+                        fs,
+                        parent,
+                        name,
+                        0o100000 | mode & 0o7777 & !self.processes[self.active].umask,
+                        U::realtime(),
+                    )?
                 } else {
                     // Linux keeps the requested special bits when the caller
                     // has the suite's root credentials. The file type is fixed.

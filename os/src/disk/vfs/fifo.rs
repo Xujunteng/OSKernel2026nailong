@@ -37,17 +37,19 @@ impl FileState {
             Err(ENOENT) => (),
             Err(error) => return Err(error),
         }
-        self.ram.borrow_mut().add_device(
-            parent,
-            name,
-            kind | (mode & 0o7777 & !self.processes[self.active].umask),
-            if matches!(kind, 0o020000 | 0o060000) {
-                device
-            } else {
-                0
-            },
-            U::realtime(),
-        )?;
+        let node_mode = kind | (mode & 0o7777 & !self.processes[self.active].umask);
+        let rdev = if matches!(kind, 0o020000 | 0o060000) {
+            device
+        } else {
+            0
+        };
+        if super::overlay::contains(parent) {
+            self.overlay_mknod(fs, parent, name, node_mode, rdev, U::realtime())?;
+        } else {
+            self.ram
+                .borrow_mut()
+                .add_device(parent, name, node_mode, rdev, U::realtime())?;
+        }
         Ok(0)
     }
 

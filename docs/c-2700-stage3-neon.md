@@ -151,4 +151,29 @@
 - 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
 
 ### 4. 下一步开发位置
-- 进入 **阶段三十三 B**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs.rs`、`os/src/disk/vfs/{permissions,times,xattr,fifo}.rs`）：实现 OverlayFS 目录 copy-up 及在下层目录中创建新文件/目录/符号链接。
+- 阶段三十三 A 已完成。
+
+---
+
+## 阶段三十三 B：OverlayFS 目录 copy-up
+
+### 1. 已实现功能
+- **按需目录 copy-up 与合并身份保持（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs/{permissions,times,xattr,fifo}.rs`、`os/src/disk/vfs.rs`）**：
+  - 在 `chmod`/`chown`/`utimensat`/`setxattr`/`removexattr` 上对下层目录触发 `overlay_ensure_upper_dir`：按需递归创建上层目录并保留元数据与扩展属性，原地更新逻辑目录节点的 `upper` 且保留 `lower` 下层可见性，不递归复制下层子树，不修改原始 `lowerdir`，维持稳定的逻辑目录 inode。
+  - 实现 `overlay_create_file`、`overlay_mkdir`、`overlay_symlink` 与 `overlay_mknod`（拒绝用户态直接伪造字符 `0:0` whiteout）：在下层或合并目录中创建新文件/目录/符号链接/特殊节点时按需 copy-up 父目录，必要时清理旧 whiteout（重创建目录时标记 `trusted.overlay.opaque="y"`），失败时完整回滚并恢复原 whiteout。
+
+### 2. 关键修改文件
+- `os/src/disk/vfs/overlay.rs`
+- `os/src/disk/vfs.rs`
+- `os/src/disk/vfs/permissions.rs`
+- `os/src/disk/vfs/times.rs`
+- `os/src/disk/vfs/xattr.rs`
+- `os/src/disk/vfs/fifo.rs`
+- `tests/ext4_host.rs`
+
+### 3. 必要验证结果
+- 宿主定向单测：`overlayfs_directory_copy_up_preserves_lower_children_and_identity` 通过（验证嵌套下层目录 `chmod`/`chown` 按需 copy-up 且逻辑 `st_ino` 不变、不复制下层子文件、原始 `lowerdir` 元数据不变、在合并目录内新建文件/子目录后 `getdents64` 与读取同时完整呈现下层旧文件与上层新项）。
+- 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
+
+### 4. 下一步开发位置
+- 进入 **阶段三十四 A**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs.rs`）：实现 OverlayFS `unlink`/`unlinkat`/`rmdir` 的真实 whiteout 删除与隐藏语义。

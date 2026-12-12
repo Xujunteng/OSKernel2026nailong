@@ -43,12 +43,13 @@ impl FileState {
         let now = U::realtime();
         let target_ram = if overlay::contains(node.inode) {
             if node.is_directory() {
-                return Err(EROFS);
+                self.overlay_ensure_upper_dir(fs, node.inode, now)?
+            } else {
+                if !matches!(id, 54 | 55) && node.is_symlink() {
+                    return Err(EOPNOTSUPP);
+                }
+                self.overlay_copy_up_file(fs, node.inode, false, now)?
             }
-            if !matches!(id, 54 | 55) && node.is_symlink() {
-                return Err(EOPNOTSUPP);
-            }
-            self.overlay_copy_up_file(fs, node.inode, false, now)?
         } else {
             self.check_tmpfs_writable(node.inode)?;
             if node.inode < FIRST_INODE {

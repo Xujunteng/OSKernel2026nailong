@@ -159,9 +159,10 @@ impl FileState {
         check_xattr_permission(meta, ns, true)?;
         let target_ram = if super::overlay::contains(meta.inode) {
             if meta.is_directory() {
-                return Err(EROFS);
+                self.overlay_ensure_upper_dir(fs, meta.inode, U::realtime())?
+            } else {
+                self.overlay_copy_up_file(fs, meta.inode, false, U::realtime())?
             }
-            self.overlay_copy_up_file(fs, meta.inode, false, U::realtime())?
         } else {
             self.check_tmpfs_writable(meta.inode)?;
             if meta.inode < FIRST_INODE {
@@ -295,9 +296,10 @@ impl FileState {
         check_xattr_permission(meta, ns, true)?;
         let target_ram = if super::overlay::contains(meta.inode) {
             if meta.is_directory() {
-                return Err(EROFS);
+                self.overlay_ensure_upper_dir(fs, meta.inode, U::realtime())?
+            } else {
+                self.overlay_copy_up_file(fs, meta.inode, false, U::realtime())?
             }
-            self.overlay_copy_up_file(fs, meta.inode, false, U::realtime())?
         } else {
             self.check_tmpfs_writable(meta.inode)?;
             if meta.inode < FIRST_INODE {
