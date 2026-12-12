@@ -69,3 +69,9 @@ fd、cwd、root、可执行文件、等待中的 FIFO、子挂载与 OverlayFS �
 映射源区分逻辑 inode 与 RAM、EXT4 实体，按打开模式、挂载和封条校验共享写，按真实实体固定页和偏移。宿主 stage44_backing 通过，验证合成 EXT4 下层末页补零、EOF、MAP_PRIVATE、只读共享、copy-up 后共享写可见和旧映射仍读下层。下一步跟踪映射引用和 maps。
 
 修改 `os/src/disk/vfs.rs os/src/disk/vfs/mapping.rs os/src/disk/vfs/ram.rs tests/ext4_host.rs`。
+
+## 44B 完善 OverlayFS 映射对象生命周期
+
+为每个 VM 映射源分配不可复用键，保存挂载、路径与共享写状态。复用 RV MappedNode::drop 和 LA release_mapping，释放最后引用后回收。映射参与卸载、重挂载、缓存及工作区检查。宿主 stage44_lifetime 验证关 fd、双映射、重命名、删除、maps、忙卸载和末次释放。RV 与 LA 的 official cargo check --release --locked --offline 通过。未运行来宾 munmap、进程退出或官方原题。本轮止于 44B。
+
+修改 `os/src/disk/vfs.rs os/src/disk/vfs/mapping.rs os/src/disk/vfs/maps.rs os/src/disk/vfs/mount.rs os/src/disk/vfs/overlay.rs os/src/disk/vfs/procfs.rs tests/ext4_host.rs`。

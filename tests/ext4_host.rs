@@ -7530,3 +7530,65 @@ fn stage44_backing() {
         files.release_mapping(&source);
     }
 }
+
+#[test]
+fn stage44_lifetime() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.start_case(&mut fs, ext4::ROOT, Some("life")).unwrap();
+    files.select_process(2).unwrap();
+    stage4_overlay(&mut |nr, args| files.syscall::<HostUser, _>(&mut fs, nr, args));
+    let cwd = (-100isize) as usize;
+    macro_rules! call {
+        ($nr:expr,$args:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $nr, $args)
+        };
+    }
+    HostUser::store(480, b"/tmp/b\0").unwrap();
+    HostUser::store(496, b"/tmp/b/f\0").unwrap();
+    assert_eq!(call!(34, [cwd, 480, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [128, 480, 0, 4096, 0, 0]), 0);
+    let fd = call!(56, [cwd, 496, 2, 0, 0, 0]) as usize;
+    let a = files.map_source(&mut fs, fd, true, true).unwrap();
+    let b = files.map_source(&mut fs, fd, true, true).unwrap();
+    let page = a.pin_page(0, |_, _, _| unreachable!()).unwrap();
+    assert_eq!(call!(57, [fd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [0, 480, 0, 4096 | 32 | 1, 0, 0]), -16);
+    assert_eq!(call!(39, [480, 0, 0, 0, 0, 0]), -16);
+    assert_eq!(call!(38, [cwd, 192, cwd, 224, 0, 0]), 0);
+    HostUser::store(432, b"/proc/self/maps\0").unwrap();
+    for deleted in [false, true] {
+        if deleted {
+            assert_eq!(call!(35, [cwd, 224, 0, 0, 0, 0]), 0);
+        }
+        let maps_fd = call!(56, [cwd, 432, 0, 0, 0, 0]) as usize;
+        let mut rows = vfs::ProcMaps::default();
+        let obj = rows.mapped_file(&a).unwrap();
+        rows.push(0x1000, 0x2000, 3, true, 0, obj).unwrap();
+        files.set_proc_maps(2, Ok(rows));
+        let n = call!(63, [maps_fd, 512, 512, 0, 0, 0]);
+        assert!(n > 0, "{n}");
+        let text =
+            USER.with_borrow(|buf| String::from_utf8(buf[512..512 + n as usize].to_vec()).unwrap());
+        assert!(text.contains(&format!(" {} /tmp/b/g", a.inode())), "{text}");
+        assert_eq!(text.contains(" (deleted)"), deleted);
+        assert_eq!(call!(57, [maps_fd, 0, 0, 0, 0, 0]), 0);
+    }
+    // SAFETY: the first mapping still owns a live pinned page.
+    unsafe {
+        (page.address() as *mut u8).write(42);
+    }
+    a.release_page(page);
+    files.release_mapping(&a);
+    let mut bytes = [0; 4096];
+    b.read_page(0, &mut bytes, |_, _, _| unreachable!())
+        .unwrap();
+    assert_eq!(&bytes[..6], b"*bcdef");
+    let before = files.overlay_cached_nodes();
+    files.release_mapping(&b);
+    assert_eq!(files.overlay_cached_nodes() + 1, before);
+    assert_eq!(call!(39, [480, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [128, 0, 0, 0, 0, 0]), 0);
+}

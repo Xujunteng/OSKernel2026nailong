@@ -48,7 +48,7 @@ mod overlay;
 mod pipe;
 #[path = "vfs/procfs.rs"]
 mod procfs;
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
 pub(crate) use maps::{MapObject, ProcMaps};
 #[cfg(target_arch = "riscv64")]
 pub(crate) use procfs::ProcStat;
@@ -663,6 +663,8 @@ pub(crate) struct FileState {
     record_locks: record_lock::RecordLocks,
     leases: lease::Leases,
     proc: procfs::Processes,
+    mapping_refs: alloc::vec::Vec<mapping::MappingRef>,
+    next_mapping_key: u64,
     proc_maps: Option<(u32, Result<maps::ProcMaps>)>,
     directory_index: RefCell<DirIndex>,
     io_scratch: RefCell<[u8; IO_BYTES]>,
@@ -696,6 +698,8 @@ impl FileState {
             record_locks: record_lock::RecordLocks::new(),
             leases: lease::Leases::new(),
             proc: procfs::Processes::EMPTY,
+            mapping_refs: alloc::vec::Vec::new(),
+            next_mapping_key: 1,
             proc_maps: None,
             directory_index: RefCell::new(DirIndex::new()),
             io_scratch: RefCell::new([0; IO_BYTES]),
@@ -859,6 +863,11 @@ impl FileState {
         workspace: Option<&'static str>,
         files: &[(&[u8], &[u8])],
     ) -> core::result::Result<(), ext4::Error> {
+        // Suite transitions happen after VM teardown. Never recycle backing
+        // pages while the previous address space still owns a file reference.
+        if !self.mapping_refs.is_empty() {
+            return Err(ext4::Error::Io);
+        }
         self.directory_index.get_mut().invalidate();
         if workspace.is_some() && workspace == self.workspace {
             // Keep directory entries and file contents, but start the new case

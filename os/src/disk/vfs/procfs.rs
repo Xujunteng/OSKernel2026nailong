@@ -1000,7 +1000,7 @@ fn copy_target(src: &[u8], output: &mut [u8]) -> Result<usize> {
     Ok(src.len())
 }
 
-fn format_path_maybe_deleted(
+pub(super) fn format_path_maybe_deleted(
     base: &[u8],
     name: Option<&[u8]>,
     deleted: bool,

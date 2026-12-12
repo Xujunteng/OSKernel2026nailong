@@ -18,12 +18,22 @@ enum Source {
     Runtime(RuntimeFile, u64),
 }
 
+// One record per VM source (shared by fork and split VMAs). Slot reuse
+// cannot identify a different mapping because the key is never recycled.
+pub(super) struct MappingRef {
+    pub(super) key: u64,
+    pub(super) path: super::PathRef,
+    pub(super) name: OpenName,
+    pub(super) writable: bool,
+    pub(super) deleted: bool,
+}
+
 pub(crate) struct MappingSource {
     ram: &'static RamStorage,
     // VM cache keys and page ownership use the backing inode.
     inode: u32,
     logical: u32,
-    pub(super) name: OpenName,
+    pub(super) key: u64,
     identity: FileIdentity,
     source: Source,
     pub(crate) shared: bool,
@@ -136,6 +146,11 @@ impl FileState {
         let (slot, open) = self.open_file(fd)?;
         let logical = open.object.inode().ok_or(super::ENODEV)?;
         let name = self.open_names[slot];
+        let key = self.next_mapping_key;
+        let next = key.checked_add(1).ok_or(super::ENOMEM)?;
+        self.mapping_refs
+            .try_reserve(1)
+            .map_err(|_| super::ENOMEM)?;
         let (source, identity) = if inode >= FIRST_INODE {
             let id = self
                 .ram
@@ -161,10 +176,21 @@ impl FileState {
             };
             (source, FileIdentity::Disk(inode))
         };
+        self.next_mapping_key = next;
+        self.mapping_refs.push(MappingRef {
+            key,
+            path: super::PathRef {
+                inode: logical,
+                mount: open.mount,
+            },
+            name,
+            writable: shared && may_write,
+            deleted: super::overlay::contains(logical) && self.overlay_unlinked(logical),
+        });
         Ok(MappingSource {
             inode,
             logical,
-            name,
+            key,
             ram: self.ram,
             identity,
             source,
@@ -174,15 +200,28 @@ impl FileState {
     }
 
     pub(crate) fn release_mapping(&mut self, source: &MappingSource) {
+        let Some(index) = self.mapping_refs.iter().position(|r| r.key == source.key) else {
+            return;
+        };
+        let held = self.mapping_refs.swap_remove(index);
         if let FileIdentity::Ram(identity) = source.identity {
             let last = self.ram.borrow_mut().release_mapping(
                 source.inode,
                 identity,
                 source.shared && source.may_write,
             );
-            if last {
+            // An open logical file may still reference a now nameless upper.
+            // Let collect_overlay release it after its last logical owner.
+            if last
+                && !(super::overlay::contains(source.logical)
+                    && self.overlay_real_inode(source.logical) == Ok(source.inode))
+            {
                 self.collect(source.inode);
             }
+        }
+        if super::overlay::contains(source.logical) {
+            self.collect_overlay(source.logical);
+            self.collect_overlay(held.name.parent);
         }
     }
 }

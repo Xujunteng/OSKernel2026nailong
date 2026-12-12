@@ -1364,7 +1364,14 @@ impl FileState {
                                 .is_ok_and(|node| node.mount_id == mount_id)
                     })
             });
-            if busy_write {
+            if busy_write
+                || self.mapping_refs.iter().any(|r| {
+                    r.writable
+                        && overlay
+                            .node(r.path.inode)
+                            .is_ok_and(|n| n.mount_id == mount_id)
+                })
+            {
                 return Err(EBUSY);
             }
         } else if !read_only {
@@ -1404,17 +1411,21 @@ impl FileState {
         if !contains(inode) {
             return;
         }
-        let (unlinked, upper) = {
+        let (unlinked, upper, lower) = {
             let overlay = self.overlay.borrow();
             let Ok(node) = overlay.node(inode) else {
                 return;
             };
-            (node.unlinked, node.upper)
+            (node.unlinked, node.upper, node.lower)
         };
         if !unlinked {
             return;
         }
-        let still_held = self.proc.keeps_image(|image| image == inode)
+        let still_held = self
+            .mapping_refs
+            .iter()
+            .any(|r| r.path.inode == inode || r.name.parent == inode)
+            || self.proc.keeps_image(|image| image == inode)
             || self.inotifies.watches_inode(inode)
             || self
                 .processes
@@ -1430,8 +1441,10 @@ impl FileState {
             return;
         }
         self.overlay.borrow_mut().free_node(inode);
-        if let Some(u_ino) = upper {
-            self.collect(u_ino);
+        if let Some(real) = upper.or(lower)
+            && real >= RAM_FIRST_INODE
+        {
+            self.collect(real);
         }
     }
 
@@ -1454,6 +1467,10 @@ impl FileState {
                 let ino = FIRST_INODE + idx as u32;
                 let is_mount_root = overlay.mount_by_root(ino).is_some();
                 let is_hard = is_mount_root
+                    || self
+                        .mapping_refs
+                        .iter()
+                        .any(|r| r.path.inode == ino || r.name.parent == ino)
                     || self
                         .instances
                         .iter()
@@ -1722,6 +1739,12 @@ impl FileState {
             return Err(error);
         }
 
+        let removed = super::OpenName::from_parts(parent, name);
+        for r in &mut self.mapping_refs {
+            if r.path.inode == meta.inode && r.name == removed {
+                r.deleted = true;
+            }
+        }
         let last = target_upper.is_none_or(|u| self.ram.borrow().unlinked(u));
         if last {
             self.overlay.get_mut().node_mut(meta.inode)?.unlinked = true;
@@ -1947,6 +1970,14 @@ impl FileState {
         }
 
         let old_entry = super::OpenName::from_parts(old_parent, old_name);
+        let new_entry = super::OpenName::from_parts(new_parent, new_name);
+        for r in self.mapping_refs.iter_mut().filter(|r| !r.deleted) {
+            if r.path.inode == source.inode && r.name == old_entry {
+                r.name = new_entry;
+            } else if target.is_some_and(|t| r.path.inode == t.inode) && r.name == new_entry {
+                r.deleted = true;
+            }
+        }
         for (slot, file) in self.files.iter().enumerate() {
             if file.is_some_and(|f| f.object.inode() == Some(source.inode))
                 && self.open_names[slot] == old_entry

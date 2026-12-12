@@ -128,6 +128,10 @@ impl FileState {
             .iter()
             .flatten()
             .any(|f| f.mount == path.mount && f.flags & 3 != 0)
+            || self
+                .mapping_refs
+                .iter()
+                .any(|r| r.path.mount == path.mount && r.writable)
         {
             return Err(EBUSY);
         }
@@ -478,6 +482,7 @@ impl FileState {
                 .processes
                 .iter()
                 .any(|p| p.pid != 0 && (p.cwd.mount == id || p.root.mount == id))
+            || self.mapping_refs.iter().any(|r| r.path.mount == id)
             || self.proc.keeps_mount(id)
             || self
                 .overlay
