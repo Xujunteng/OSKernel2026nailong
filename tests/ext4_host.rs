@@ -5,6 +5,8 @@ extern crate alloc;
 macro_rules! println {
     ($($args:tt)*) => { std::println!($($args)*) };
 }
+#[path = "../os/src/disk/block.rs"]
+mod block;
 #[path = "../os/src/disk/ext4.rs"]
 mod ext4;
 #[path = "../os/src/disk/sector_cache.rs"]
@@ -4860,4 +4862,77 @@ fn config_workspace_lifecycle() {
         Err(Error::InvalidPath)
     );
     assert_eq!(image.0, original);
+}
+
+struct BlockImage(Vec<u8>);
+impl ReadAt for BlockImage {
+    fn size_bytes(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+        let start = offset as usize;
+        out.copy_from_slice(self.0.get(start..start + out.len()).ok_or(Error::Io)?);
+        Ok(())
+    }
+    fn can_write(&self) -> bool {
+        true
+    }
+    fn write_sector(&mut self, sector: u64, data: &[u8; 512]) -> Result<(), Error> {
+        let start = sector as usize * 512;
+        self.0
+            .get_mut(start..start + 512)
+            .ok_or(Error::Io)?
+            .copy_from_slice(data);
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+fn aux_image() -> BlockImage {
+    let mut bytes = vec![0; 4096];
+    bytes[510..]
+        .get_mut(..2)
+        .unwrap()
+        .copy_from_slice(&[85, 170]);
+    bytes[450] = 0x83;
+    put32(&mut bytes, 454, 2);
+    put32(&mut bytes, 458, 4);
+    bytes[1024..3072].fill(17);
+    BlockImage(bytes)
+}
+
+#[test]
+fn discovered_block_nodes() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/dev/vda\0").unwrap();
+    HostUser::store(32, b"/dev/vdb1\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(56, [cwd, 32, 0, 0, 0, 0]), -2);
+    f.register_image(block::Unit::Primary, 0, aux_image())
+        .unwrap();
+    f.register_image(block::Unit::Auxiliary, 1, aux_image())
+        .unwrap();
+    assert_eq!(
+        f.register_image(block::Unit::Auxiliary, 2, aux_image()),
+        Err(Error::NotFound)
+    );
+    assert_eq!(call!(56, [cwd, 16, 2, 0, 0, 0]), -30);
+    assert_eq!(call!(56, [cwd, 32, 2, 0, 0, 0]), 3);
+    assert_eq!(call!(80, [3, 256, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(&m[272..276], &0o060600u32.to_le_bytes());
+        assert_eq!(&m[288..296], &((252u64 << 8) | 17).to_le_bytes());
+    });
+    assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
 }

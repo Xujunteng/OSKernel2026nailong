@@ -497,3 +497,8 @@
 
 - #54 b3b9793 上的 vfs.rs 新增 start_with_config，接收 /etc 直接子项的文件名与字节切片。逐项保留原盘条目和符号链接，拒绝向目录链接写入。新工作区初始化失败时丢弃未完成的配置。默认列表为空，等待 B 提供唯一数据源。
 - tests/ext4_host.rs 的 config_workspace_lifecycle 通过，覆盖读取、元数据、重复项、重置、非法名称和原盘不变。下一步在 #60 独立分支接入路径权限。
+
+## 阶段二十六 · 块设备
+
+- feat/c-aux-block-vfs 从 #59 6726734 建立，033c83a 逐行复用 #54 至 6d1e91e。vfs/blocks.rs 持有 A 的 Volume，按实际探测发布整盘及 MBR 分区。vfs.rs、fat.rs、rtc.rs、procfs.rs 接入独立 inode 区间、目录枚举、S_IFBLK、rdev 和打开描述，主盘原始写入一律拒绝。节点使用 root 0400/0600，DAC 来自独立凭据分支。
+- discovered_block_nodes 在合成镜像上通过，覆盖缺盘、缺分区、写保护、fstat 和关闭。下一步块 I/O。

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Filesystem and Linux fd operations shared by the suite runners.
+#[path = "vfs/blocks.rs"]
+mod blocks;
 use super::ext4::{self, Ext4, Metadata, ReadAt};
 use core::{cell::RefCell, num::NonZeroU16, time::Duration};
 #[path = "vfs/coredump.rs"]
@@ -380,6 +382,7 @@ pub(crate) struct FileState {
     ram: &'static RamStorage,
     file_truncation: Option<(u64, usize)>,
     vm_memory: Option<fn() -> memory::MemoryPages>,
+    blocks: blocks::Blocks,
     rtc: Option<rtc::Rtc>,
     runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
     mount: RefCell<fat::Mount>,
@@ -410,6 +413,7 @@ impl FileState {
             ram,
             file_truncation: None,
             vm_memory: None,
+            blocks: blocks::Blocks::new(),
             rtc: None,
             runtimes: [None; runtime::SLOTS],
             mount: RefCell::new(fat::Mount::EMPTY),
@@ -613,6 +617,8 @@ impl FileState {
                 self.rtc = None;
             }
             self.workspace = None;
+            self.blocks = blocks::Blocks::new();
+            self.blocks.discover();
             self.pipes.reset(&mut self.ram.borrow_mut());
             self.ram.borrow_mut().reset();
             self.runtimes = [None; runtime::SLOTS];
@@ -1745,6 +1751,8 @@ impl FileState {
             self.mount.borrow().metadata(inode)
         } else if let Some(file) = self.runtime_file(inode) {
             Ok(file.metadata(inode))
+        } else if let Some(meta) = self.blocks.metadata(inode) {
+            Ok(meta)
         } else if inode == rtc::DEV || rtc::device_number(inode).is_some() {
             Ok(rtc::metadata(inode))
         } else if procfs::is_proc(inode) {
@@ -1866,10 +1874,14 @@ impl FileState {
     fn overlay_entries(
         &self,
         parent: u32,
-    ) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS + runtime::SLOTS] {
-        let mut entries = [None; rtc::DEVICE_SLOTS + runtime::SLOTS];
+    ) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT] {
+        let mut entries = [None; rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT];
         if let Some(rtc) = self.rtc {
             entries[..rtc::DEVICE_SLOTS].copy_from_slice(&rtc.entries(parent));
+            if rtc.directory == parent {
+                self.blocks
+                    .entries(&mut entries[rtc::DEVICE_SLOTS + runtime::SLOTS..]);
+            }
         }
         for (slot, file) in self.runtimes.iter().enumerate() {
             if file.is_some_and(|file| file.parent == parent) {
@@ -2870,7 +2882,10 @@ impl FileState {
         }
         if let Some(number) = file.device() {
             let device = self.open_device(file, number)?;
-            if !rtc::is_memory_device(device) && flags & (3 | O_TRUNC) != 0 {
+            if !rtc::is_memory_device(device)
+                && !self.blocks.writable(device)
+                && flags & (3 | O_TRUNC) != 0
+            {
                 return Err(EROFS.into());
             }
             let slot = self.install(fd, Object::Node(file.inode), status);
@@ -3185,6 +3200,9 @@ impl FileState {
             Some(value) => value as u64,
             None => file.offset,
         };
+        if file.device.is_some_and(|d| self.blocks.path(d).is_some()) {
+            return Err((-95).into());
+        }
         if let Some(device) = file.device
             && rtc::is_memory_device(device)
         {
@@ -3758,7 +3776,8 @@ impl FileState {
         let mut next = file.offset;
         // Disk entries precede the root's mount point and then RAM entries.
         // The mount-point cookie is beyond the maximum EXT4 directory size.
-        const DEVICE_COOKIE: u64 = RAM_COOKIE - (rtc::DEVICE_SLOTS + runtime::SLOTS) as u64;
+        const DEVICE_COOKIE: u64 =
+            RAM_COOKIE - (rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT) as u64;
         const MOUNT_COOKIE: u64 = DEVICE_COOKIE - 1;
         let devices = self.overlay_entries(inode);
         if fat::contains(inode) {
@@ -4187,6 +4206,7 @@ impl FileState {
             }
         } else if mode & W_OK != 0
             && !rtc::is_memory_device(node.inode)
+            && !self.blocks.writable(node.inode)
             && node.inode < FIRST_INODE
             && (!node.is_directory() || procfs::is_proc(node.inode) || node.inode == rtc::DEV)
         {

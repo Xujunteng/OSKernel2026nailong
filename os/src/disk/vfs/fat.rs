@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! FAT32 on a bounded MBR partition. BPB, FAT and directory records
 //! follow the Microsoft FAT on-disk format specification.
-use super::{EINVAL, EIO, ENOENT, Metadata, ReadAt, Result, ext4::Partition, rtc};
+use super::rtc;
+use super::{EINVAL, EIO, ENOENT, Metadata, ReadAt, Result, ext4::Partition};
 
 #[path = "fat/time.rs"]
 mod time;
@@ -11,10 +12,10 @@ mod write;
 const SECTOR: u64 = 512;
 const ENTRY: usize = 32;
 const SLOTS: usize = 256;
-pub(super) const FIRST: u32 = rtc::URANDOM - SLOTS as u32;
+pub(super) const FIRST: u32 = super::blocks::FIRST - SLOTS as u32;
 
 pub(super) fn contains(inode: u32) -> bool {
-    (FIRST..rtc::URANDOM).contains(&inode)
+    (FIRST..super::blocks::FIRST).contains(&inode)
 }
 
 fn le16(bytes: &[u8], offset: usize) -> u16 {

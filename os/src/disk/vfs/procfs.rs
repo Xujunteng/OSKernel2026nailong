@@ -1400,6 +1400,9 @@ impl FileState {
             let base = &path[start..path.len() - 1];
             return copy_target(base, output);
         }
+        if let Some(name) = self.blocks.path(inode) {
+            return copy_target(name, output);
+        }
         if rtc::device_number(inode).is_some() {
             let name = match inode {
                 rtc::RTC0 => b"/dev/rtc0".as_slice(),
