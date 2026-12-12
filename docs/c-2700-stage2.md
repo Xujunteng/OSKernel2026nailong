@@ -497,3 +497,8 @@
 
 - #54 b3b9793 上的 vfs.rs 新增 start_with_config，接收 /etc 直接子项的文件名与字节切片。逐项保留原盘条目和符号链接，拒绝向目录链接写入。新工作区初始化失败时丢弃未完成的配置。默认列表为空，等待 B 提供唯一数据源。
 - tests/ext4_host.rs 的 config_workspace_lifecycle 通过，覆盖读取、元数据、重复项、重置、非法名称和原盘不变。下一步在 #60 独立分支接入路径权限。
+
+## 阶段二十三 B、C · 目录搜索和账号依赖
+
+- feat/c-vfs-credentials 从 #60 2dd2300 建立，25d8136 逐行复用 #54 至 6d1e91e。vfs.rs 在解析每个分量前调用 allows，access 与 AT_EACCESS 使用各自身份，普通路径、切换目录与执行使用文件系统身份。
+- directory_search_identity 宿主断言通过，覆盖拒绝后不泄露缺失项及 CAP_DAC_READ_SEARCH。#60 仍无账号数据，等待 B 的 passwd、group 和可选 NSS 字节切片，传给 start_with_config。下一步接入打开和创建。

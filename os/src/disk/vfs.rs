@@ -149,6 +149,7 @@ const RESOLVE_KNOWN: u64 = RESOLVE_NO_XDEV
 
 #[derive(Clone, Copy)]
 struct ResolveOptions {
+    access: Access,
     flags: u64,
     anchor: u32,
 }
@@ -157,6 +158,7 @@ impl ResolveOptions {
     const NONE: Self = Self {
         flags: 0,
         anchor: 0,
+        access: Access::Filesystem,
     };
 }
 const PIPE_FIRST_INODE: u32 = unix::FIRST_INODE - (2 * MAX_OPEN_FILES) as u32;
@@ -790,7 +792,7 @@ impl FileState {
         cached: &mut Option<(u32, usize)>,
     ) -> Result<usize> {
         let file = self.resolve(fs, self.processes[self.active].cwd, path, true)?;
-        if !file.is_file() || file.mode & 0o111 == 0 {
+        if !file.is_file() || self.require(file, Access::Filesystem, 1).is_err() {
             return Err(-13); // EACCES
         }
         if file.size > output.len() as u64 {
@@ -1891,6 +1893,20 @@ impl FileState {
         entries
     }
 
+    fn require(&self, node: Metadata, access: Access, mask: u32) -> Result<()> {
+        self.credentials
+            .allows(access, node.uid, node.gid, node.mode, mask)
+            .then_some(())
+            .ok_or(-13)
+    }
+
+    fn search(&self, node: Metadata, access: Access) -> Result<()> {
+        if !node.is_directory() {
+            return Err(ENOTDIR);
+        }
+        self.require(node, access, 1)
+    }
+
     fn resolve<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
@@ -1932,7 +1948,7 @@ impl FileState {
             None,
             None,
         )?;
-        if !meta.is_file() || meta.mode & 0o111 == 0 {
+        if !meta.is_file() || self.require(meta, Access::Filesystem, 1).is_err() {
             return Err(-13);
         }
         identity.inode = meta.inode;
@@ -2001,6 +2017,7 @@ impl FileState {
                 cursor += 1;
                 continue;
             }
+            self.search(self.metadata(fs, parent)?, options.access)?;
             let name = &bytes[cursor..end];
             if name.len() > 255 {
                 return Err(ENAMETOOLONG);
@@ -2195,9 +2212,7 @@ impl FileState {
         } else {
             self.resolve(fs, base, parent, true)?
         };
-        if !parent.is_directory() {
-            return Err(ENOTDIR);
-        }
+        self.search(parent, Access::Filesystem)?;
         if name.is_empty() || matches!(name, "." | "..") {
             return Err(if path.starts_with('/') && name.is_empty() {
                 EEXIST
@@ -2708,6 +2723,7 @@ impl FileState {
         let options = ResolveOptions {
             flags: resolve,
             anchor: base,
+            access: Access::Filesystem,
         };
         if tmpfile {
             let fd = self.next_open_fd::<U>()?;
@@ -2956,6 +2972,7 @@ impl FileState {
         if !meta.is_directory() {
             return Err(ENOTDIR);
         }
+        self.search(meta, Access::Filesystem)?;
         let old = self.processes[self.active].cwd;
         self.processes[self.active].cwd = meta.inode;
         self.collect(old);
@@ -2971,6 +2988,7 @@ impl FileState {
         if !meta.is_directory() {
             return Err(ENOTDIR);
         }
+        self.search(meta, Access::Filesystem)?;
         let old = self.processes[self.active].cwd;
         self.processes[self.active].cwd = inode;
         self.collect(old);
@@ -4177,12 +4195,13 @@ impl FileState {
         if mode & !(R_OK | W_OK | X_OK) != 0 || flags & !(LOOKUP_FLAGS | AT_EACCESS) != 0 {
             return Err(EINVAL);
         }
-        let node = self.metadata_at::<U, R>(fs, dirfd, path, flags & LOOKUP_FLAGS)?;
+
         let which = if flags & AT_EACCESS == 0 {
             Access::Real
         } else {
             Access::Effective
         };
+        let node = self.metadata_as::<U, R>(fs, dirfd, path, flags & LOOKUP_FLAGS, which)?;
         if !self
             .credentials
             .allows(which, node.uid, node.gid, node.mode, mode)
@@ -4231,6 +4250,17 @@ impl FileState {
         path: usize,
         flags: usize,
     ) -> Result<Metadata> {
+        self.metadata_as::<U, R>(fs, fd, path, flags, Access::Filesystem)
+    }
+
+    fn metadata_as<U: User, R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        path: usize,
+        flags: usize,
+        access: Access,
+    ) -> Result<Metadata> {
         const NOFOLLOW: usize = 0x100;
         const EMPTY_PATH: usize = 0x1000;
         const NO_AUTOMOUNT: usize = 0x800;
@@ -4249,7 +4279,19 @@ impl FileState {
             return self.empty_path_metadata(fs, fd);
         }
         let base = self.base(fs, fd, path)?;
-        self.resolve(fs, base, path, flags & NOFOLLOW == 0)
+        self.resolve_entry(
+            fs,
+            base,
+            path,
+            flags & NOFOLLOW == 0,
+            ResolveOptions {
+                access,
+                ..ResolveOptions::NONE
+            },
+            None,
+            None,
+            None,
+        )
     }
 
     fn empty_path_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Metadata> {

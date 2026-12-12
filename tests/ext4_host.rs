@@ -4914,3 +4914,40 @@ fn config_workspace_lifecycle() {
     );
     assert_eq!(image.0, original);
 }
+
+#[test]
+fn directory_search_identity() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/private\0").unwrap();
+    HostUser::store(64, b"/tmp/private/absent\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 34, [cwd, 16, 0o700, 0, 0, 0]),
+        0
+    );
+    files.credentials.uid.real = 100;
+    files.credentials.uid.fs = 100;
+    files.credentials.effective = 0;
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 48, [cwd, 64, 0, 0, 0, 0]),
+        -13
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 439, [cwd, 64, 0, 512, 0, 0]),
+        -2
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 79, [cwd, 64, 256, 0, 0, 0]),
+        -13
+    );
+    files.credentials.effective = linux_credentials::CAP_DAC_READ_SEARCH;
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 79, [cwd, 64, 256, 0, 0, 0]),
+        -2
+    );
+}
