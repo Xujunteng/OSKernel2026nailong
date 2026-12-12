@@ -2961,6 +2961,11 @@ impl FileState {
                 mask |= 2;
             }
             self.require(file, Access::Filesystem, mask)?;
+            if let Some(pid) = procfs::maps_pid(file.inode)
+                && !self.can_read_maps(pid)?
+            {
+                return Err((-13).into());
+            }
             if flags & O_NOATIME != 0 && !self.owns_or_capable(file.uid) {
                 return Err((-1).into());
             }
@@ -3077,8 +3082,13 @@ impl FileState {
         if !directory.is_directory() {
             return Err(ENOTDIR);
         }
-        // Suite tasks currently use one privileged identity. A credential
-        // implementation must check directory search and CAP_SYS_CHROOT here.
+        self.search(directory, Access::Filesystem)?;
+        if !self
+            .credentials
+            .capable(crate::linux_credentials::CAP_SYS_CHROOT)
+        {
+            return Err(-1);
+        }
         let old_root = core::mem::replace(&mut self.processes[table].root, directory.inode);
         self.collect(old_root);
         Ok(0)

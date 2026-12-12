@@ -106,7 +106,8 @@ impl FileState {
         let Object::Node(inode) = self.open_file(fd).ok()?.1.object else {
             return None;
         };
-        procfs::maps_pid(inode)
+        // The architecture has already published this syscall's snapshot.
+        procfs::maps_pid(inode).filter(|&pid| self.can_read_maps(pid) == Ok(true))
     }
 
     #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -121,6 +122,9 @@ impl FileState {
         offset: u64,
         output: &mut [u8],
     ) -> Result<usize> {
+        if !self.can_read_maps(pid)? {
+            return Err(-13);
+        }
         let table = self.process_table_for_pid(pid).ok_or(ENOENT)?;
         let Some((_, maps)) = self.proc_maps.as_ref().filter(|(owner, _)| *owner == pid) else {
             return Ok(0);

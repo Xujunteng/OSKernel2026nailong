@@ -517,3 +517,8 @@
 
 - #60 2dd2300，vfs.rs、link.rs、rename.rs 检查写入与搜索、删除和覆盖的 sticky 限制、交换两端权限、跨目录移动子目录的写权限。保留原有卸链、打开引用和事件分派。
 - sticky_rename_and_unlink 通过，验证拒绝与 CAP_FOWNER、覆盖后旧 fd 存活。下一步 chroot 和 maps。
+
+## 阶段二十五 · chroot 和 maps
+
+- #60 2dd2300，vfs.rs 和 maps.rs 在替换根之前检查搜索和 CAP_SYS_CHROOT。沿用双架构已有的进程快照发布顺序，打开、采集前和读取时核对 can_read_maps，拒绝时跳过 VMA 采集。
+- chroot_maps_dac 通过，覆盖拒绝后根不变、自身 maps 和打开后降权。RV、LA official 离线 Clippy 通过。下一步转到 #59 隔离分支。

@@ -5054,3 +5054,41 @@ fn sticky_rename_and_unlink() {
     f.credentials.effective = 0;
     assert_eq!(call!(35, [cwd, 16, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn chroot_maps_dac() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/a\0").unwrap();
+    HostUser::store(32, b"/tmp/b\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(56, [cwd, 16, 66, 0o777, 0, 0]), 3);
+    f.credentials.uid.fs = 51;
+    f.credentials.gid.fs = 61;
+    f.credentials.effective = 0;
+    HostUser::store(64, b"/tmp\0").unwrap();
+    assert_eq!(call!(51, [64, 0, 0, 0, 0, 0]), -1);
+    assert_eq!(call!(79, [cwd, 16, 256, 0, 0, 0]), 0);
+    f.select_process(11).unwrap();
+    f.fork_process(11, 17).unwrap();
+    f.proc_task(0, (11, 1), (1, 1), (b'R', 1), 0, 0);
+    f.proc_task(1, (17, 11), (1, 1), (b'R', 1), 0, 0);
+    f.proc_credentials(1, linux_credentials::Credentials::ROOT, false);
+    HostUser::store(96, b"/proc/17/maps\0").unwrap();
+    HostUser::store(128, b"/proc/self/maps\0").unwrap();
+    assert_eq!(call!(56, [cwd, 96, 0, 0, 0, 0]), -13);
+    assert_eq!(call!(56, [cwd, 128, 0, 0, 0, 0]), 4);
+    f.credentials = linux_credentials::Credentials::ROOT;
+    assert_eq!(call!(56, [cwd, 96, 0, 0, 0, 0]), 5);
+    f.credentials.effective = 0;
+    assert_eq!(call!(63, [5, 256, 32, 0, 0, 0]), -13);
+}
