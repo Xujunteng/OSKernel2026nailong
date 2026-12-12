@@ -521,11 +521,70 @@ impl FileState {
         Ok(())
     }
 
+    fn seed_config<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        files: &[(&[u8], &[u8])],
+    ) -> core::result::Result<(), ext4::Error> {
+        use ext4::Error;
+        if files.is_empty() {
+            return Ok(());
+        }
+        let mut ram = self.ram.borrow_mut();
+        let etc = match fs.child(ext4::ROOT, b"etc") {
+            Ok(dir) if dir.is_directory() => dir.inode,
+            Ok(dir) if dir.is_symlink() => return Err(Error::SymlinkLoop),
+            Ok(_) => return Err(Error::NotDirectory),
+            Err(Error::NotFound) => ram
+                .add(ext4::ROOT, b"etc", 0o040755, None)
+                .map_err(|_| Error::Io)?,
+            Err(error) => return Err(error),
+        };
+        for &(name, data) in files {
+            if name.is_empty()
+                || name.len() > 255
+                || matches!(name, b"." | b"..")
+                || name.contains(&b'/')
+                || name.contains(&0)
+            {
+                return Err(Error::InvalidPath);
+            }
+            if ram.child(etc, name).is_some() {
+                continue;
+            }
+            if etc < FIRST_INODE {
+                match fs.child(etc, name) {
+                    // Preserve even dangling symlinks. Never write through them.
+                    Ok(_) => continue,
+                    Err(Error::NotFound) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            let inode = ram.add(etc, name, 0o100644, None).map_err(|_| Error::Io)?;
+            if ram.write(inode, 0, data).map_err(|_| Error::Io)? != data.len() {
+                return Err(Error::Io);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn start_case<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
         cwd: u32,
         workspace: Option<&'static str>,
+    ) -> core::result::Result<(), ext4::Error> {
+        self.start_with_config(fs, cwd, workspace, &[])
+    }
+
+    // Each item names one public file directly under /etc. Only a fresh
+    // workspace is seeded, before any task or mount can observe its contents.
+    pub(crate) fn start_with_config<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        cwd: u32,
+        workspace: Option<&'static str>,
+        files: &[(&[u8], &[u8])],
     ) -> core::result::Result<(), ext4::Error> {
         self.directory_index.get_mut().invalidate();
         if workspace.is_some() && workspace == self.workspace {
@@ -553,6 +612,7 @@ impl FileState {
             {
                 self.rtc = None;
             }
+            self.workspace = None;
             self.pipes.reset(&mut self.ram.borrow_mut());
             self.ram.borrow_mut().reset();
             self.runtimes = [None; runtime::SLOTS];
@@ -586,11 +646,15 @@ impl FileState {
                     }
                 }
             }
+            if let Err(error) = self.seed_config(fs, files) {
+                self.ram.borrow_mut().reset();
+                return Err(error);
+            }
             if need_tmp {
                 self.ram
                     .borrow_mut()
                     .add(ext4::ROOT, b"tmp", 0o041777, None)
-                    .expect("fresh RAM workspace has a free directory slot");
+                    .map_err(|_| ext4::Error::Io)?;
             }
         }
         if workspace.is_some() && workspace == self.workspace {

@@ -492,3 +492,8 @@
 - `CLOSE_RANGE_UNSHARE` 查询当前线程组。fork 后已独享文件表的调用者可执行范围关闭或设置 CLOEXEC。活跃线程共用文件表时，返回 `EOPNOTSUPP`，调用在变更 fd 前结束。后续需要 B 的独立文件表对象、TID 到文件表的选择及 `clone(CLONE_FILES)` 共享引用生命周期，使调用线程可保留共享的 cwd/root，同时拆分 fd 表。
 - LTP `close_range02` 在 RV musl、LA musl 各 `8 TPASS / 0 TFAIL / 1 TBROK`，两列均退出 2。最后一项停在 `clone(CLONE_FILES)`，RV 返回 `ENOSYS`，LA 返回 `EINVAL`。双架构独立来宾探针各退出 0，验证普通 fork 的独享表上 `UNSHARE` 和 `UNSHARE | CLOEXEC`，以及父表保留 fd。宿主定向断言通过，覆盖共享表错误、epoll 和匿名描述符生命周期、procfs fd 消失及 flock 在最后引用关闭时释放。格式、差异检查和双架构定向 Clippy 通过。
 - `close_range01` 需要辅助块设备、`CLONE_FILES` 和至少 1000 的单进程描述符上限，保留待后续验证。下一轮先对接 B 的凭据与文件表拆分，再随 A 的真实辅助设备接口回放受阻原题。A #57 的扩大项为进程文件表容量，与单进程描述符上限及辅助块设备是不同的接口。
+
+## 阶段二十三 A · 工作区配置文件
+
+- #54 b3b9793 上的 vfs.rs 新增 start_with_config，接收 /etc 直接子项的文件名与字节切片。逐项保留原盘条目和符号链接，拒绝向目录链接写入。新工作区初始化失败时丢弃未完成的配置。默认列表为空，等待 B 提供唯一数据源。
+- tests/ext4_host.rs 的 config_workspace_lifecycle 通过，覆盖读取、元数据、重复项、重置、非法名称和原盘不变。下一步在 #60 独立分支接入路径权限。

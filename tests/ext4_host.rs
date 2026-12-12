@@ -4809,3 +4809,55 @@ fn close_range_obeys_fd_flags_sharing_and_final_close() {
     assert_eq!(call(&mut files, 436, [owner, owner, 0, 0, 0, 0]), 0);
     assert_eq!(call(&mut files, 32, [other, 2 | 4, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn config_workspace_lifecycle() {
+    use vfs::User;
+    let mut image = sample();
+    let original = image.0.clone();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/etc/demo\0").unwrap();
+    for (ws, data, expected) in [
+        ("config-a", b"abc", b"abc"),
+        ("config-a", b"def", b"abc"),
+        ("config-b", b"ghi", b"ghi"),
+    ] {
+        files
+            .start_with_config(
+                &mut fs,
+                ext4::ROOT,
+                Some(ws),
+                &[(b"demo", data), (b"demo", b"duplicate")],
+            )
+            .unwrap();
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 16, 0, 0, 0, 0]),
+            3
+        );
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 80, [3, 256, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 63, [3, 64, 8, 0, 0, 0]),
+            3
+        );
+        USER.with_borrow(|mem| {
+            assert_eq!(&mem[64..67], expected);
+            assert_eq!(&mem[272..276], &0o100644u32.to_le_bytes());
+            assert_eq!(&mem[280..288], &[0; 8]);
+        });
+    }
+    assert_eq!(
+        files.start_with_config(
+            &mut fs,
+            ext4::ROOT,
+            None,
+            &[(b"demo", b"ok"), (b"../bad", b"x")]
+        ),
+        Err(Error::InvalidPath)
+    );
+    assert_eq!(image.0, original);
+}
