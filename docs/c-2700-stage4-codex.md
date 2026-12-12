@@ -51,3 +51,9 @@ fd、cwd、root、可执行文件、等待中的 FIFO、子挂载与 OverlayFS �
 复用 copy-up 和 RAM alias，保留 whiteout 至别名分配成功，按最后一个链接回收逻辑节点及投递删除通知，支持匿名临时文件。宿主 stage42_links 验证跟随链接、AT_EMPTY_PATH、EXDEV、nlink、共享写入、下层不变和最后删除后的 fd。按打开名称分派事件后增量编译通过。下一步复制范围。
 
 修改 `os/src/disk/vfs.rs os/src/disk/vfs/link.rs os/src/disk/vfs/overlay.rs os/src/disk/vfs/inotify.rs tests/ext4_host.rs`。
+
+## 43A 接入 OverlayFS copy_file_range
+
+保留逻辑对象做同文件重叠、跨文件系统及事件判断，读复用 read_node，写取真实上层。宿主 stage43_copy 验证显式和隐式偏移、EOF、短复制、重叠拒绝、EXDEV、目标 copy-up 和原下层不变。下一步 sendfile/splice。
+
+修改 `os/src/disk/vfs/file_copy.rs tests/ext4_host.rs`。

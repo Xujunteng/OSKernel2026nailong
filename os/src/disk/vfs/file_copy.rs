@@ -3,7 +3,7 @@
 use super::pipe::{IoError, IoResult};
 use super::{
     EAGAIN, EBADF, EINVAL, EISDIR, EROFS, ESPIPE, Ext4, FIRST_INODE, FileState, MAX_RW_COUNT,
-    O_APPEND, O_NONBLOCK, Object, ReadAt, Result, User, fat, ram, rtc,
+    O_APPEND, O_NONBLOCK, Object, ReadAt, Result, User, fat, overlay, ram, rtc,
 };
 
 use core::ops::Range;
@@ -36,14 +36,19 @@ impl FileState {
         if !source_meta.is_file() || !target_meta.is_file() {
             return Err(EINVAL);
         }
-        if input.flags & 3 == 1 || output.flags & 3 == 0 || output.flags & O_APPEND != 0 {
+        if input.flags & 3 == 1
+            || input.flags & super::O_PATH != 0
+            || output.flags & 3 == 0
+            || output.flags & O_APPEND != 0
+        {
             return Err(EBADF);
         }
         let on_fat = fat::contains(source);
         if self.filesystem_id(source) != self.filesystem_id(target) {
             return Err(EXDEV);
         }
-        if target < FIRST_INODE && !on_fat {
+        self.check_mount_write(output.mount)?;
+        if target < FIRST_INODE && !on_fat && !overlay::contains(target) {
             return Err(EROFS);
         }
 
@@ -55,10 +60,20 @@ impl FileState {
             return Err(EINVAL);
         }
 
+        if len == 0 {
+            return Ok(0);
+        }
+        for ptr in [input_offset, output_offset] {
+            if ptr != 0 && !U::check(ptr, 8, true) {
+                return Err(super::EFAULT);
+            }
+        }
         let done = self.copy_node_bytes::<U, R>(fs, source, read..read + len, target, write)?;
         if done == 0 {
             return Ok(0);
         }
+        self.notify_inode_by_slot(input_slot, source, super::inotify::IN_ACCESS, false);
+        self.notify_inode_by_slot(output_slot, target, super::inotify::IN_MODIFY, false);
         let mut result = Ok(done as usize);
         for (pointer, slot, position) in [
             (input_offset, input_slot, read + done),
@@ -466,6 +481,26 @@ impl FileState {
         }
     }
 
+    // Offsets, locks and events stay on the logical open file. Only the
+    // actual byte transfer uses the writable upper inode.
+    fn transfer_target<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        let real = if overlay::contains(inode) {
+            self.overlay_copy_up_file(fs, inode, false, now)?
+        } else {
+            inode
+        };
+        self.check_tmpfs_writable(real)?;
+        if real >= FIRST_INODE && self.ram.borrow().is_append(real) {
+            return Err(-1);
+        }
+        Ok(real)
+    }
+
     fn copy_node_bytes<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -474,11 +509,11 @@ impl FileState {
         target: u32,
         write: u64,
     ) -> Result<u64> {
-        self.check_tmpfs_writable(target)?;
+        let now = U::realtime();
+        let target = self.transfer_target(fs, target, now)?;
         let read = range.start;
         let len = range.end - read;
         let on_fat = fat::contains(target);
-        let now = U::realtime();
         let mut buffer = [0; ram::BLOCK];
         let mut done = 0;
         while done < len {

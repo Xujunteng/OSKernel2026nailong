@@ -7387,3 +7387,32 @@ fn stage42_links() {
         assert_eq!(user_word(528) >> 32, 1);
     });
 }
+
+#[test]
+fn stage43_copy() {
+    use vfs::User;
+    stage4_case("copy", |call| {
+        stage4_overlay(call);
+        let cwd = (-100isize) as usize;
+        let src = call(56, [cwd, 192, 0, 0, 0, 0]) as usize;
+        let dst = call(56, [cwd, 224, 66, 0o666, 0, 0]) as usize;
+        HostUser::store(512, &2u64.to_le_bytes()).unwrap();
+        HostUser::store(520, &0u64.to_le_bytes()).unwrap();
+        assert_eq!(call(285, [src, 512, dst, 520, 99, 0]), 4);
+        assert_eq!((user_word(512), user_word(520)), (6, 4));
+        assert_eq!(call(285, [src, 512, dst, 520, 1, 0]), 0);
+        assert_eq!(call(62, [src, 0, 1, 0, 0, 0]), 0);
+        assert_eq!(call(62, [dst, 0, 1, 0, 0, 0]), 0);
+        assert_eq!(stage4_text(call, b"/tmp/o/g\0"), "cdef");
+        assert_eq!(call(285, [dst, 0, dst, 0, 2, 0]), -22);
+        assert_eq!(call(285, [src, 0, dst, 0, 2, 0]), 2);
+        assert_eq!(stage4_text(call, b"/tmp/o/g\0"), "abef");
+        let lower = call(56, [cwd, 160, 0, 0, 0, 0]) as usize;
+        assert_eq!(call(285, [lower, 0, dst, 0, 2, 0]), -18);
+        assert_eq!(call(62, [dst, 0, 1, 0, 0, 0]), 2);
+        let writable = call(56, [cwd, 192, 2, 0, 0, 0]) as usize;
+        assert_eq!(call(285, [dst, 0, writable, 0, 4, 0]), 2);
+        assert_eq!(stage4_text(call, b"/tmp/o/f\0"), "efcdef");
+        assert_eq!(stage4_text(call, b"/tmp/l/f\0"), "abcdef");
+    });
+}
