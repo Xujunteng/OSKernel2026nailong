@@ -5253,3 +5253,136 @@ fn high_fd_operations_dup_fcntl_close_range_procfs_poll_select_epoll_and_rlimit(
     HostUser::store(0, b"/proc/self/fd/1000\0").unwrap();
     assert_eq!(call(&mut files, &mut fs, 78, [cwd, 0, 128, 64, 0, 0]), -2);
 }
+
+#[test]
+fn tmpfs_writable_upper_layer_supports_upper_work_isolation_xattr_whiteout_and_enospc() {
+    use core::sync::atomic::{AtomicI64, Ordering};
+    use vfs::User;
+
+    static TEST_SEC: AtomicI64 = AtomicI64::new(100);
+    struct TimedUser;
+    impl User for TimedUser {
+        fn check(address: usize, len: usize, write: bool) -> bool {
+            HostUser::check(address, len, write)
+        }
+        fn load(address: usize, output: &mut [u8]) -> Result<(), isize> {
+            HostUser::load(address, output)
+        }
+        fn store(address: usize, input: &[u8]) -> Result<(), isize> {
+            HostUser::store(address, input)
+        }
+        fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
+            HostUser::path(address, output)
+        }
+        fn console_write(bytes: &[u8]) {
+            HostUser::console_write(bytes)
+        }
+        fn realtime() -> Option<(i64, u32)> {
+            Some((TEST_SEC.load(Ordering::Relaxed), 500))
+        }
+    }
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    let call = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<TimedUser, _>(fs, id, args)
+    };
+
+    // Mount a quota-bounded tmpfs (2 blocks = 8 KiB) hosting both upperdir and workdir.
+    HostUser::store(0, b"/tmp/ovl_backing\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    HostUser::store(32, b"ovl-tmpfs\0").unwrap();
+    HostUser::store(48, b"tmpfs\0").unwrap();
+    HostUser::store(64, b"mode=755,uid=0,gid=0,size=8k\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [32, 0, 48, 0, 64, 0]), 0);
+
+    // Create isolated upperdir and workdir inside the same tmpfs mount.
+    HostUser::store(0, b"/tmp/ovl_backing/upper\0").unwrap();
+    HostUser::store(32, b"/tmp/ovl_backing/work\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 34, [cwd, 32, 0o700, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), 0);
+    let (upper_dev, upper_ino) = USER.with_borrow(|m| {
+        (
+            u64::from_le_bytes(m[256..264].try_into().unwrap()),
+            u64::from_le_bytes(m[264..272].try_into().unwrap()),
+        )
+    });
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 32, 256, 0, 0, 0]), 0);
+    let (work_dev, work_ino) = USER.with_borrow(|m| {
+        (
+            u64::from_le_bytes(m[256..264].try_into().unwrap()),
+            u64::from_le_bytes(m[264..272].try_into().unwrap()),
+        )
+    });
+    assert_ne!(upper_dev, 0);
+    assert_eq!(upper_dev, work_dev);
+    assert_ne!(upper_ino, work_ino);
+
+    // Stage a file in workdir, set mode/uid/gid/xattr, rename into upperdir.
+    TEST_SEC.store(200, Ordering::Relaxed);
+    HostUser::store(0, b"/tmp/ovl_backing/work/staged\0").unwrap();
+    let fd = call(&mut files, &mut fs, 56, [cwd, 0, 0o102, 0o640, 0, 0]) as usize;
+    HostUser::store(64, b"upper-data").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 64, [fd, 64, 10, 0, 0, 0]), 10);
+    assert_eq!(call(&mut files, &mut fs, 55, [fd, 1000, 2000, 0, 0, 0]), 0);
+    HostUser::store(96, b"trusted.overlay.opaque\0").unwrap();
+    HostUser::store(128, b"y").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 7, [fd, 96, 128, 1, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 57, [fd, 0, 0, 0, 0, 0]), 0);
+
+    HostUser::store(32, b"/tmp/ovl_backing/upper/final\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 38, [cwd, 0, cwd, 32, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 8, [32, 96, 256, 16, 0, 0]), 1);
+    USER.with_borrow(|m| assert_eq!(&m[256..257], b"y"));
+
+    // Symlink gets real timestamps; whiteout char 0:0 node is creatable via mknod.
+    TEST_SEC.store(300, Ordering::Relaxed);
+    HostUser::store(0, b"final\0").unwrap();
+    HostUser::store(32, b"/tmp/ovl_backing/upper/link\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 36, [0, cwd, 32, 0, 0, 0]), 0);
+    assert_eq!(
+        call(&mut files, &mut fs, 79, [cwd, 32, 256, 0x100, 0, 0]),
+        0
+    );
+    USER.with_borrow(|m| {
+        let mtime = i64::from_le_bytes(m[256 + 88..256 + 96].try_into().unwrap());
+        assert_eq!(mtime, 300);
+    });
+    HostUser::store(0, b"/tmp/ovl_backing/upper/wh\0").unwrap();
+    assert_eq!(
+        call(&mut files, &mut fs, 33, [cwd, 0, 0o020000, 0, 0, 0]),
+        0
+    );
+
+    // Enforcing size=8k (2 pages): writing at offset 0 (page 0), 4096 (page 1) succeeds,
+    // writing at offset 8192 (page 2) fails with ENOSPC (-28).
+    HostUser::store(0, b"/tmp/ovl_backing/upper/quota\0").unwrap();
+    let qfd = call(&mut files, &mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    HostUser::store(64, b"A").unwrap();
+    // final already uses 1 page, link uses 1 page -> 2 pages already used!
+    assert_eq!(call(&mut files, &mut fs, 68, [qfd, 64, 1, 0, 0, 0]), -28);
+    // Unlink link frees 1 page -> now writing 1 page succeeds, 2nd page hits ENOSPC.
+    assert_eq!(call(&mut files, &mut fs, 35, [cwd, 32, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 68, [qfd, 64, 1, 0, 0, 0]), 1);
+    assert_eq!(call(&mut files, &mut fs, 68, [qfd, 64, 1, 4096, 0, 0]), -28);
+    // Truncating to 0 releases page -> writing again succeeds.
+    assert_eq!(call(&mut files, &mut fs, 46, [qfd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 68, [qfd, 64, 1, 4096, 0, 0]), 1);
+    assert_eq!(call(&mut files, &mut fs, 57, [qfd, 0, 0, 0, 0, 0]), 0);
+
+    // statfs reports tmpfs magic and bounded blocks; umount cleans everything up.
+    HostUser::store(0, b"/tmp/ovl_backing\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 43, [0, 256, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        let magic = u64::from_le_bytes(m[256..264].try_into().unwrap());
+        let blocks = u64::from_le_bytes(m[256 + 16..256 + 24].try_into().unwrap());
+        assert_eq!(magic, 0x0102_1994);
+        assert_eq!(blocks, 2);
+    });
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+}

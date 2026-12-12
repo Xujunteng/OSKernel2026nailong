@@ -2634,11 +2634,21 @@ impl FileState {
             Err(ENOENT) => (),
             Err(error) => return Err(error),
         }
-        self.add_symlink(parent, name, target)
+        self.add_symlink_at_time(parent, name, target, U::realtime())
     }
 
     fn add_symlink(&mut self, parent: u32, name: &[u8], target: &str) -> Result<usize> {
-        let inode = self.ram.borrow_mut().add(parent, name, 0o120777, None)?;
+        self.add_symlink_at_time(parent, name, target, None)
+    }
+
+    fn add_symlink_at_time(
+        &mut self,
+        parent: u32,
+        name: &[u8],
+        target: &str,
+        now: Option<(i64, u32)>,
+    ) -> Result<usize> {
+        let inode = self.ram.borrow_mut().add(parent, name, 0o120777, now)?;
         // Store the literal target. Relative paths resolve from the link's own
         // directory and a currently missing target is valid.
         let written = self.ram.borrow_mut().write(inode, 0, target.as_bytes());
@@ -2695,7 +2705,11 @@ impl FileState {
             return Err(ENOTEMPTY);
         }
         let entry = self.ram_entry(parent, name)?;
-        self.ram.borrow_mut().detach(entry)?;
+        {
+            let mut ram = self.ram.borrow_mut();
+            ram.detach(entry)?;
+            ram.touch_times(parent, true, true, U::realtime());
+        }
         self.notify_node_event(
             meta.inode,
             parent,
@@ -2777,7 +2791,10 @@ impl FileState {
         } else {
             // Exactly one inode can be resized by a syscall. Both runners
             // consume this event before running user code or another syscall.
-            self.file_truncation = self.ram.borrow_mut().truncate(inode, size)?;
+            let mut ram = self.ram.borrow_mut();
+            self.file_truncation = ram.truncate(inode, size)?;
+            ram.touch_times(inode, true, true, U::realtime());
+            drop(ram);
             self.notify_ram_inode(inode, inotify::IN_MODIFY, false);
             Ok(())
         }
@@ -3751,11 +3768,11 @@ impl FileState {
         #[cfg(any(target_arch = "riscv64", test))]
         if inode >= FIRST_INODE {
             if write {
-                if let Some(count) = self
-                    .ram
-                    .borrow_mut()
-                    .write_user::<U>(inode, position, ptr, len)?
-                {
+                let mut ram = self.ram.borrow_mut();
+                if let Some(count) = ram.write_user::<U>(inode, position, ptr, len)? {
+                    if count != 0 {
+                        ram.touch_times(inode, true, true, U::realtime());
+                    }
                     return Ok(count);
                 }
             } else if let Some(count) = self
@@ -3792,7 +3809,12 @@ impl FileState {
                         U::realtime().map(|time| time.0),
                     )?
                 } else {
-                    self.ram.borrow_mut().write(inode, offset, bytes)?
+                    let mut ram = self.ram.borrow_mut();
+                    let moved = ram.write(inode, offset, bytes)?;
+                    if moved != 0 {
+                        ram.touch_times(inode, true, true, U::realtime());
+                    }
+                    moved
                 }
             } else {
                 let moved = self.read_node(fs, inode, offset, bytes)?;

@@ -127,12 +127,16 @@ impl FileState {
                 .borrow()
                 .check_rename_parent(source.inode, parent)?;
         }
-        self.ram.borrow_mut().rename(
-            source_entry,
-            parent,
-            name,
-            replaced.map(|(entry, _)| entry),
-        )?;
+        let now = U::realtime();
+        {
+            let mut ram = self.ram.borrow_mut();
+            ram.rename(source_entry, parent, name, replaced.map(|(entry, _)| entry))?;
+            ram.touch_times(source.inode, false, true, now);
+            ram.touch_times(old_parent, true, true, now);
+            if parent != old_parent {
+                ram.touch_times(parent, true, true, now);
+            }
+        }
         let cookie = self.inotifies.next_cookie();
         self.notify_node_event(
             source.inode,

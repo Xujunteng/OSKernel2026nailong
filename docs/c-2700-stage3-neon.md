@@ -50,4 +50,31 @@
 - 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
 
 ### 4. 下一步开发位置
-- 进入 **阶段三十一**（`os/src/disk/vfs/ram.rs`、`os/src/disk/vfs/mount.rs`、`os/src/disk/vfs.rs`）：核查并补齐 RAM/tmpfs 作为 OverlayFS 真实可写上层所缺能力。
+- 阶段三十 B 已完成。
+
+---
+
+## 阶段三十一：可写 RAM/tmpfs 上层文件系统
+
+### 1. 已实现功能
+- **RAM/tmpfs 上层原语（`os/src/disk/vfs/ram.rs`）**：
+  - 将可写 RAM inode 池由 `512` 扩至 `1024`，满足 BusyBox、`/etc`、tmpfs 挂载及 OverlayFS `upperdir`/`workdir`/whiteout/copy-up 并存需求。
+  - 新增 `is_ancestor`、`copy_metadata`（完整保留权限位含 SUID/SGID/sticky、`uid`/`gid`/`rdev` 与三时间戳）、`copy_xattrs`（可失败预留，过滤内部 `trusted.overlay.*`）、内部 `set_raw_xattr`/`get_raw_xattr`/`remove_raw_xattr`、`add_whiteout`/`is_whiteout`（真实字符设备 `0:0` 表示）及 `touch_times`。
+  - 补齐创建、符号链接、写、截断、删除与重命名时的节点及父目录 `mtime`/`ctime` 更新。
+- **tmpfs 空间配额与挂载选项（`os/src/disk/vfs/mount.rs`）**：
+  - 新增可选 `size=<bytes|k|m|g>` 挂载参数，在 `Ram` 写/映射/`fallocate` 路径执行按挂载页配额校验，超限返回 `ENOSPC (-28)`，卸载或重置自动回收，并在 `statfs` 与 `/proc/self/mountinfo` 真实反映。
+  - 放行 `MS_NOEXEC` 与 `MS_RELATIME` 标准挂载标志，确认 `upperdir` 与 `workdir` 可位于同一 tmpfs 挂载内并拥有独立真实目录 inode 与相同挂载身份。
+
+### 2. 关键修改文件
+- `os/src/disk/vfs/ram.rs`
+- `os/src/disk/vfs/mount.rs`
+- `os/src/disk/vfs/rename.rs`
+- `os/src/disk/vfs.rs`
+- `tests/ext4_host.rs`
+
+### 3. 必要验证结果
+- 宿主定向单测：`tmpfs_writable_upper_layer_supports_upper_work_isolation_xattr_whiteout_and_enospc` 通过（验证同 tmpfs 内 `upperdir`/`workdir` 隔离与跨目录重命名、权限/属主/扩展属性/时间戳/符号链接/whiteout 字符设备 `0:0`、`size=8k` `ENOSPC` 配额与回收、`statfs` 及卸载清理）。
+- 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
+
+### 4. 下一步开发位置
+- 进入 **阶段三十二 A**（新增 `os/src/disk/vfs/overlay.rs`，接入 `os/src/disk/vfs/mount.rs` 与 `os/src/disk/vfs.rs`）：实现 OverlayFS 真实挂载、参数校验与卸载基础框架。

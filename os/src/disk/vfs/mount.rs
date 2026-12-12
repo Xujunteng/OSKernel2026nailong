@@ -10,7 +10,7 @@ use procfs::ProcOutput;
 
 const MS_RDONLY: usize = 1;
 const MS_REMOUNT: usize = 32;
-const TMPFS_FLAGS: usize = MS_RDONLY | 2 | 4 | MS_REMOUNT | 32768;
+const TMPFS_FLAGS: usize = MS_RDONLY | 2 | 4 | 8 | MS_REMOUNT | 32768 | (1 << 21);
 const TMPFS_MOUNTS: usize = 8;
 
 pub(super) struct Tmpfs {
@@ -21,6 +21,26 @@ pub(super) struct Tmpfs {
     mode: u16,
     uid: u32,
     gid: u32,
+    size_kib: Option<usize>,
+}
+
+fn parse_tmpfs_size(value: &str) -> Result<Option<usize>> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return Err(EINVAL);
+    }
+    let (digits, shift) = match bytes[bytes.len() - 1] {
+        b'k' | b'K' => (&value[..value.len() - 1], 10u32),
+        b'm' | b'M' => (&value[..value.len() - 1], 20u32),
+        b'g' | b'G' => (&value[..value.len() - 1], 30u32),
+        _ => (value, 0u32),
+    };
+    let count = digits.parse::<usize>().map_err(|_| EINVAL)?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let bytes = count.checked_shl(shift).ok_or(EINVAL)?;
+    Ok(Some(bytes.div_ceil(super::ram::BLOCK)))
 }
 
 struct MountView<'a> {
@@ -90,6 +110,7 @@ impl FileState {
         self.tmpfs.try_reserve(1).map_err(|_| -12isize)?;
         let mut mode = 0o1777;
         let (mut uid, mut gid) = (0, 0);
+        let mut max_blocks = None;
         for option in options.split(',').filter(|option| !option.is_empty()) {
             let (key, value) = option.split_once('=').ok_or(EINVAL)?;
             match key {
@@ -101,6 +122,7 @@ impl FileState {
                 }
                 "uid" => uid = value.parse::<u32>().map_err(|_| EINVAL)?,
                 "gid" => gid = value.parse::<u32>().map_err(|_| EINVAL)?,
+                "size" => max_blocks = parse_tmpfs_size(value)?,
                 _ => return Err(EINVAL),
             }
         }
@@ -110,7 +132,16 @@ impl FileState {
         let now = U::realtime();
         let mut ram = self.ram.borrow_mut();
         let root = ram.add_mount(mode, now)?;
-        ram.chown(root, uid, gid, now)?;
+        if let Err(error) = ram.chown(root, uid, gid, now).and_then(|()| {
+            if let Some(limit) = max_blocks {
+                ram.set_mount_limit(root, limit)
+            } else {
+                Ok(())
+            }
+        }) {
+            ram.remove_mount(root);
+            return Err(error);
+        }
         self.tmpfs.push(Tmpfs {
             root,
             covered,
@@ -119,6 +150,7 @@ impl FileState {
             mode,
             uid,
             gid,
+            size_kib: max_blocks.map(|blocks| blocks * (super::ram::BLOCK / 1024)),
         });
         Ok(0)
     }
@@ -401,6 +433,9 @@ impl FileState {
                 out.append(b" ");
                 out.append(access);
                 if let Some(tmpfs) = mount.tmpfs {
+                    if let Some(size_kib) = tmpfs.size_kib {
+                        write!(out, ",size={size_kib}k").unwrap();
+                    }
                     write!(
                         out,
                         ",mode={:o},uid={},gid={}",
