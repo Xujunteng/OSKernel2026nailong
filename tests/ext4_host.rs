@@ -5772,3 +5772,201 @@ fn overlayfs_merged_directories_lookup_getdents_symlinks_and_chdir() {
     HostUser::store(0, b"/tmp/m_merged\0").unwrap();
     assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn overlayfs_regular_file_copy_up_preserves_lower_and_handles_enospc() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    let call = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<HostUser, _>(fs, id, args)
+    };
+    let mkdir = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &[u8]| {
+        HostUser::store(0, p).unwrap();
+        assert_eq!(call(files, fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    };
+
+    for dir in [
+        b"/tmp/cu_lower\0".as_slice(),
+        b"/tmp/cu_lower/nested\0",
+        b"/tmp/cu_tmp\0",
+        b"/tmp/cu_merged\0",
+    ] {
+        mkdir(&mut files, &mut fs, dir);
+    }
+    HostUser::store(0, b"/tmp/cu_tmp\0").unwrap();
+    HostUser::store(32, b"tmpfs\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 0, 32, 0, 0, 0]), 0);
+    mkdir(&mut files, &mut fs, b"/tmp/cu_tmp/upper\0");
+    mkdir(&mut files, &mut fs, b"/tmp/cu_tmp/work\0");
+
+    // Create lower nested file with mode/uid/gid/xattr, a 5000-byte file, and an empty file.
+    HostUser::store(0, b"/tmp/cu_lower/nested/doc\0").unwrap();
+    let lfd = call(&mut files, &mut fs, 56, [cwd, 0, 0o102, 0o640, 0, 0]) as usize;
+    HostUser::store(128, b"hello lower world").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 64, [lfd, 128, 17, 0, 0, 0]), 17);
+    assert_eq!(call(&mut files, &mut fs, 55, [lfd, 100, 200, 0, 0, 0]), 0);
+    HostUser::store(64, b"user.tag\0").unwrap();
+    HostUser::store(96, b"orig").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 7, [lfd, 64, 96, 4, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 57, [lfd, 0, 0, 0, 0, 0]), 0);
+
+    HostUser::store(0, b"/tmp/cu_lower/empty\0").unwrap();
+    let efd = call(&mut files, &mut fs, 56, [cwd, 0, 0o102, 0o600, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 57, [efd, 0, 0, 0, 0, 0]), 0);
+
+    HostUser::store(0, b"/tmp/cu_lower/big\0").unwrap();
+    let bfd = call(&mut files, &mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    HostUser::store(128, &[b'Z'; 500]).unwrap();
+    for i in 0..10 {
+        assert_eq!(
+            call(&mut files, &mut fs, 68, [bfd, 128, 500, i * 500, 0, 0]),
+            500
+        );
+    }
+    assert_eq!(call(&mut files, &mut fs, 57, [bfd, 0, 0, 0, 0, 0]), 0);
+
+    // Mount overlay.
+    HostUser::store(0, b"overlay\0").unwrap();
+    HostUser::store(16, b"/tmp/cu_merged\0").unwrap();
+    HostUser::store(
+        64,
+        b"lowerdir=/tmp/cu_lower,upperdir=/tmp/cu_tmp/upper,workdir=/tmp/cu_tmp/work\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 64, 0]), 0);
+
+    // Stat before copy-up and open read-only fd first.
+    HostUser::store(0, b"/tmp/cu_merged/nested/doc\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), 0);
+    let ino_before = USER.with_borrow(|m| u64::from_le_bytes(m[264..272].try_into().unwrap()));
+    let ro_fd = call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]) as usize;
+
+    // Upper nested dir does not exist before copy-up.
+    HostUser::store(32, b"/tmp/cu_tmp/upper/nested/doc\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 32, 256, 0, 0, 0]), -2);
+
+    // Open O_RDWR and overwrite prefix via pwrite -> triggers copy-up of parent + file.
+    let rw_fd = call(&mut files, &mut fs, 56, [cwd, 0, 2, 0, 0, 0]) as usize;
+    HostUser::store(128, b"UPPER").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 68, [rw_fd, 128, 5, 6, 0, 0]), 5);
+    assert_eq!(call(&mut files, &mut fs, 57, [rw_fd, 0, 0, 0, 0, 0]), 0);
+
+    // Logical inode is preserved; already-opened ro_fd sees the updated bytes!
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u64::from_le_bytes(m[264..272].try_into().unwrap()),
+            ino_before
+        );
+        assert_eq!(
+            u32::from_le_bytes(m[256 + 16..256 + 20].try_into().unwrap()) & 0o777,
+            0o640
+        );
+        assert_eq!(
+            u32::from_le_bytes(m[256 + 24..256 + 28].try_into().unwrap()),
+            100
+        );
+        assert_eq!(
+            u32::from_le_bytes(m[256 + 28..256 + 32].try_into().unwrap()),
+            200
+        );
+    });
+    assert_eq!(call(&mut files, &mut fs, 67, [ro_fd, 256, 17, 0, 0, 0]), 17);
+    USER.with_borrow(|m| assert_eq!(&m[256..273], b"hello UPPER world"));
+    assert_eq!(call(&mut files, &mut fs, 57, [ro_fd, 0, 0, 0, 0, 0]), 0);
+
+    // xattr was preserved during copy-up; upperdir has the modified copy; lowerdir is untouched!
+    HostUser::store(64, b"user.tag\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 8, [0, 64, 256, 16, 0, 0]), 4);
+    USER.with_borrow(|m| assert_eq!(&m[256..260], b"orig"));
+    HostUser::store(32, b"/tmp/cu_tmp/upper/nested/doc\0").unwrap();
+    let ufd = call(&mut files, &mut fs, 56, [cwd, 32, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 63, [ufd, 256, 17, 0, 0, 0]), 17);
+    USER.with_borrow(|m| assert_eq!(&m[256..273], b"hello UPPER world"));
+    assert_eq!(call(&mut files, &mut fs, 80, [ufd, 256, 0, 0, 0, 0]), 0);
+    let upper_ino_1 = USER.with_borrow(|m| u64::from_le_bytes(m[264..272].try_into().unwrap()));
+    assert_eq!(call(&mut files, &mut fs, 57, [ufd, 0, 0, 0, 0, 0]), 0);
+    // Subsequent chmod/xattr does NOT re-copy-up (same upper inode).
+    HostUser::store(8, b"/tmp/cu_merged/nested/doc\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 53, [cwd, 8, 0o600, 0, 0, 0]), 0);
+    HostUser::store(64, b"/tmp/cu_tmp/upper/nested/doc\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 64, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u64::from_le_bytes(m[264..272].try_into().unwrap()),
+            upper_ino_1
+        );
+        assert_eq!(
+            u32::from_le_bytes(m[256 + 16..256 + 20].try_into().unwrap()) & 0o777,
+            0o600
+        );
+    });
+    // Lower file stayed completely unchanged.
+    HostUser::store(32, b"/tmp/cu_lower/nested/doc\0").unwrap();
+    let orig_fd = call(&mut files, &mut fs, 56, [cwd, 32, 0, 0, 0, 0]) as usize;
+    assert_eq!(
+        call(&mut files, &mut fs, 63, [orig_fd, 256, 17, 0, 0, 0]),
+        17
+    );
+    USER.with_borrow(|m| assert_eq!(&m[256..273], b"hello lower world"));
+    assert_eq!(call(&mut files, &mut fs, 57, [orig_fd, 0, 0, 0, 0, 0]), 0);
+
+    // Empty file copy-up via setxattr + truncate on big file.
+    HostUser::store(0, b"/tmp/cu_merged/empty\0").unwrap();
+    HostUser::store(64, b"user.k\0").unwrap();
+    HostUser::store(96, b"v").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 5, [0, 64, 96, 1, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 8, [0, 64, 256, 16, 0, 0]), 1);
+    HostUser::store(0, b"/tmp/cu_merged/big\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 45, [0, 12, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u64::from_le_bytes(m[256 + 48..256 + 56].try_into().unwrap()),
+            12
+        )
+    });
+    // Lower big file still has 5000 bytes!
+    HostUser::store(32, b"/tmp/cu_lower/big\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 32, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u64::from_le_bytes(m[256 + 48..256 + 56].try_into().unwrap()),
+            5000
+        )
+    });
+
+    // Unmount first overlay, then test partial copy-up rollback on ENOSPC (size=4k tmpfs).
+    HostUser::store(0, b"/tmp/cu_merged\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+    mkdir(&mut files, &mut fs, b"/tmp/cu_small\0");
+    HostUser::store(0, b"/tmp/cu_small\0").unwrap();
+    HostUser::store(32, b"tmpfs\0").unwrap();
+    HostUser::store(48, b"size=4k\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 0, 32, 0, 48, 0]), 0);
+    mkdir(&mut files, &mut fs, b"/tmp/cu_small/upper\0");
+    mkdir(&mut files, &mut fs, b"/tmp/cu_small/work\0");
+    HostUser::store(0, b"overlay\0").unwrap();
+    HostUser::store(16, b"/tmp/cu_merged\0").unwrap();
+    HostUser::store(
+        64,
+        b"lowerdir=/tmp/cu_lower,upperdir=/tmp/cu_small/upper,workdir=/tmp/cu_small/work\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 64, 0]), 0);
+    // Copying up 5000-byte file (needs 2 pages) into 4k (1-page) tmpfs fails with ENOSPC (-28).
+    HostUser::store(0, b"/tmp/cu_merged/big\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 56, [cwd, 0, 2, 0, 0, 0]), -28);
+    // Neither upper/big nor any stray workdir file was left behind.
+    HostUser::store(32, b"/tmp/cu_small/upper/big\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 32, 256, 0, 0, 0]), -2);
+    HostUser::store(0, b"/tmp/cu_merged\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(0, b"/tmp/cu_small\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+}

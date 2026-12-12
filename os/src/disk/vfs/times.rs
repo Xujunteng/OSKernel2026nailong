@@ -50,20 +50,28 @@ impl FileState {
                 return Err(EINVAL);
             }
         }
-        self.check_tmpfs_writable(node.inode)?;
-        if node.inode < FIRST_INODE {
-            return Err(EROFS);
-        }
         // Ctime also needs a real wall clock even when both times are explicit.
         let now = U::realtime()
             .filter(|&(_, nanos)| i64::from(nanos) < NS_PER_SECOND)
             .ok_or(ENOSYS)?;
+        let target_ram = if super::overlay::contains(node.inode) {
+            if node.is_directory() {
+                return Err(EROFS);
+            }
+            self.overlay_copy_up_file(fs, node.inode, false, Some(now))?
+        } else {
+            self.check_tmpfs_writable(node.inode)?;
+            if node.inode < FIRST_INODE {
+                return Err(EROFS);
+            }
+            node.inode
+        };
         let updates = values.map(|(seconds, nanos)| match nanos {
             NOW => Some(now),
             OMIT => None,
             _ => Some((seconds, nanos as u32)),
         });
-        self.ram.borrow_mut().set_times(node.inode, updates, now)?;
+        self.ram.borrow_mut().set_times(target_ram, updates, now)?;
         self.notify_ram_inode(node.inode, super::inotify::IN_ATTRIB, node.is_directory());
         Ok(0)
     }

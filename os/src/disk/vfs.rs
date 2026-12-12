@@ -1576,6 +1576,8 @@ impl FileState {
                         .borrow()
                         .metadata(inode)
                         .is_ok_and(|m| m.is_directory())
+                } else if overlay::contains(inode) {
+                    self.overlay.borrow().node(inode).is_ok_and(|n| n.is_dir)
                 } else {
                     false
                 };
@@ -2800,6 +2802,10 @@ impl FileState {
             self.mount
                 .get_mut()
                 .resize(fs.storage(), inode, size, U::realtime().map(|time| time.0))
+        } else if overlay::contains(inode) {
+            self.file_truncation = self.overlay_truncate(fs, inode, size, U::realtime())?;
+            self.notify_ram_inode(inode, inotify::IN_MODIFY, false);
+            Ok(())
         } else if inode < FIRST_INODE {
             Err(EROFS)
         } else {
@@ -2892,6 +2898,12 @@ impl FileState {
         }
         if fat::contains(inode) {
             return Err(-95); // FAT has no preallocation support.
+        }
+        if overlay::contains(inode) {
+            let end = offset.checked_add(size).ok_or(-27isize)?;
+            self.file_truncation =
+                self.overlay_fallocate(fs, inode, offset as u64..end as u64, op, U::realtime())?;
+            return Ok(0);
         }
         if inode < FIRST_INODE {
             return Err(EROFS);
@@ -3247,7 +3259,12 @@ impl FileState {
             }
         }
         let writable_sysctl = procfs::is_writable_sysctl(file.inode);
-        if !writable_sysctl && file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
+        if overlay::contains(file.inode) && flags & (3 | O_TRUNC) != 0 {
+            self.overlay_check_writable(file.inode)?;
+            if file.is_file() {
+                self.overlay_copy_up_file(fs, file.inode, flags & O_TRUNC != 0, U::realtime())?;
+            }
+        } else if !writable_sysctl && file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
             if !fat::contains(file.inode) || !self.mount.get_mut().writable() {
                 return Err(EROFS.into());
             }
@@ -3618,7 +3635,7 @@ impl FileState {
                 }
                 return Ok(count);
             }
-            if write && !fat::contains(inode) && inode < FIRST_INODE {
+            if write && !fat::contains(inode) && !overlay::contains(inode) && inode < FIRST_INODE {
                 return Err(EROFS.into());
             }
             let count = self.transfer_file::<U, R>(fs, inode, position, ptr, len, write)?;
@@ -3785,12 +3802,15 @@ impl FileState {
     fn transfer_file<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
-        inode: u32,
+        mut inode: u32,
         position: u64,
         ptr: usize,
         len: usize,
         write: bool,
     ) -> Result<usize> {
+        if write && overlay::contains(inode) {
+            inode = self.overlay_copy_up_file(fs, inode, false, U::realtime())?;
+        }
         if write {
             self.check_tmpfs_writable(inode)?;
         }

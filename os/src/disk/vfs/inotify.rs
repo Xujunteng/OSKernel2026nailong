@@ -558,6 +558,12 @@ impl FileState {
             };
             let name = (name_len != 0).then_some(&name_buf[..name_len]);
             self.notify_node_event(inode, parent, name, mask, 0, is_dir, unlinked);
+        } else if super::overlay::contains(inode) {
+            let (parent, name, unlinked) =
+                self.overlay_node_name(inode)
+                    .unwrap_or((0, Vec::new(), true));
+            let name_opt = (!name.is_empty()).then_some(name.as_slice());
+            self.notify_node_event(inode, parent, name_opt, mask, 0, is_dir, unlinked);
         } else {
             let open_name = self.open_names[slot];
             let (parent, name) = if open_name.len != 0 {
@@ -591,6 +597,12 @@ impl FileState {
             };
             let name = (name_len != 0).then_some(&name_buf[..name_len]);
             self.notify_node_event(inode, parent, name, mask, 0, is_dir, unlinked);
+        } else if super::overlay::contains(inode) {
+            let (parent, name, unlinked) =
+                self.overlay_node_name(inode)
+                    .unwrap_or((0, Vec::new(), true));
+            let name_opt = (!name.is_empty()).then_some(name.as_slice());
+            self.notify_node_event(inode, parent, name_opt, mask, 0, is_dir, unlinked);
         } else {
             self.notify_node_event(inode, 0, None, mask, 0, is_dir, false);
         }

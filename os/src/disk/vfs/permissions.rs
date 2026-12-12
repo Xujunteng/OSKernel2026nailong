@@ -2,6 +2,7 @@
 //! Linux chmod and chown for the RAM workspace.
 use super::{
     EBADF, EFAULT, EINVAL, EROFS, Ext4, FIRST_INODE, FileState, O_PATH, ReadAt, Result, User, fat,
+    overlay,
 };
 
 const AT_SYMLINK_NOFOLLOW: usize = 0x100;
@@ -39,15 +40,26 @@ impl FileState {
                 self.metadata_at::<U, R>(fs, fd, path, flags)?
             }
         };
-        self.check_tmpfs_writable(node.inode)?;
-        if node.inode < FIRST_INODE {
-            // FAT has synthetic, mount-wide ownership and permission masks.
-            if fat::contains(node.inode) && self.mount.borrow().writable() {
+        let now = U::realtime();
+        let target_ram = if overlay::contains(node.inode) {
+            if node.is_directory() {
+                return Err(EROFS);
+            }
+            if !matches!(id, 54 | 55) && node.is_symlink() {
                 return Err(EOPNOTSUPP);
             }
-            return Err(EROFS);
-        }
-        let now = U::realtime();
+            self.overlay_copy_up_file(fs, node.inode, false, now)?
+        } else {
+            self.check_tmpfs_writable(node.inode)?;
+            if node.inode < FIRST_INODE {
+                // FAT has synthetic, mount-wide ownership and permission masks.
+                if fat::contains(node.inode) && self.mount.borrow().writable() {
+                    return Err(EOPNOTSUPP);
+                }
+                return Err(EROFS);
+            }
+            node.inode
+        };
         // Both suites currently run with root credentials (UID/GID 0).
         if matches!(id, 54 | 55) {
             let (uid, gid) = if id == 54 {
@@ -57,13 +69,13 @@ impl FileState {
             };
             self.ram
                 .borrow_mut()
-                .chown(node.inode, uid as u32, gid as u32, now)?;
+                .chown(target_ram, uid as u32, gid as u32, now)?;
         } else {
             if node.is_symlink() {
                 return Err(EOPNOTSUPP);
             }
             let mode = if id == 52 { path } else { third };
-            self.ram.borrow_mut().chmod(node.inode, mode as u16, now)?;
+            self.ram.borrow_mut().chmod(target_ram, mode as u16, now)?;
         }
         self.notify_ram_inode(node.inode, super::inotify::IN_ATTRIB, node.is_directory());
         Ok(0)

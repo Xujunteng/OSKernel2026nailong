@@ -124,4 +124,31 @@
 - 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
 
 ### 4. 下一步开发位置
-- 进入 **阶段三十三 A**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs.rs`、`os/src/disk/vfs/permissions.rs`、`os/src/disk/vfs/xattr.rs`、`os/src/disk/vfs/times.rs`）：实现 OverlayFS 普通文件真实 copy-up 与写/截断/属性修改路径。
+- 阶段三十二 B 已完成。
+
+---
+
+## 阶段三十三 A：OverlayFS 普通文件 copy-up
+
+### 1. 已实现功能
+- **真实两阶段 copy-up（`os/src/disk/vfs/overlay.rs`）**：
+  - 实现 `overlay_ensure_upper_dir`（递归按需创建缺失的上层父目录并保留元数据与扩展属性，同时保持合并目录的 `lower` 下层可见）与 `overlay_copy_up_file`：在 `workdir/work` 创建临时节点 `#cu<seq>`，按 4 KiB 分块完整复制原始文件内容（支持空文件、多页大文件及 `O_TRUNC` 零复制优化），保留完整 `mode`/`uid`/`gid`/时间戳及扩展属性，最后原子重命名发布至 `upperdir` 并在原地更新逻辑 `OverlayNode.upper`（保留逻辑 `ovl_ino` 与 `lower` 起源）；任意阶段失败（含 `ENOSPC`）立即回滚清理临时节点，不修改 `lowerdir` 且不暴露半成品。
+  - 已完成 copy-up 的节点后续修改直接写上层，不重复 copy-up；已打开 fd 持有逻辑 `ovl_ino`，copy-up 后读/写/元数据查询自动保持一致。
+- **VFS 写与属性路径接入（`os/src/disk/vfs.rs`、`os/src/disk/vfs/{permissions,times,xattr,inotify}.rs`）**：
+  - 接入 `open` 写模式/`O_TRUNC`、`write`/`pwrite`/`pwritev2`、`truncate`/`ftruncate`、`fallocate`、`chmod`/`chown`、`utimensat`、`setxattr`/`getxattr`/`listxattr`/`removexattr`（屏蔽内部 `trusted.overlay.*`），并在 `inotify` 中同步解析 OverlayFS 逻辑父目录与名称。
+
+### 2. 关键修改文件
+- `os/src/disk/vfs/overlay.rs`
+- `os/src/disk/vfs.rs`
+- `os/src/disk/vfs/permissions.rs`
+- `os/src/disk/vfs/times.rs`
+- `os/src/disk/vfs/xattr.rs`
+- `os/src/disk/vfs/inotify.rs`
+- `tests/ext4_host.rs`
+
+### 3. 必要验证结果
+- 宿主定向单测：`overlayfs_regular_file_copy_up_preserves_lower_and_handles_enospc` 通过（验证嵌套父目录创建、内容/权限/属主/扩展属性复制、下层原文件保持不变、已打开只读 fd 视图一致、后续修改不重复 copy-up、空文件与大文件截断、以及 `size=4k` 配额下部分复制失败 `ENOSPC` 完整回滚）。
+- 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
+
+### 4. 下一步开发位置
+- 进入 **阶段三十三 B**（`os/src/disk/vfs/overlay.rs`、`os/src/disk/vfs.rs`、`os/src/disk/vfs/{permissions,times,xattr,fifo}.rs`）：实现 OverlayFS 目录 copy-up 及在下层目录中创建新文件/目录/符号链接。

@@ -2,9 +2,11 @@
 //! Linux OverlayFS mount, merged namespace, copy-up, whiteout and logical inode identity.
 use super::{
     EBUSY, EINVAL, ENOENT, ENOMEM, ENOTDIR, EROFS, Ext4, FIRST_INODE as RAM_FIRST_INODE, FileState,
-    MAX_PATH, Metadata, ReadAt, Result, User, errno, ext4, fat, procfs, rtc,
+    IO_BYTES, MAX_PATH, Metadata, ReadAt, Result, User, errno, ext4, fat, procfs, ram, rtc,
 };
 use alloc::vec::Vec;
+use core::fmt::Write as _;
+use core::ops::Range;
 
 pub(super) const MAX_MOUNTS: usize = 8;
 pub(super) const MAX_NODES: usize = 1024;
@@ -64,6 +66,7 @@ pub(super) struct OverlayState {
     pub(super) mounts: Vec<OverlayMount>,
     pub(super) nodes: Vec<OverlayNode>,
     next_mount_id: u32,
+    next_work_seq: u64,
 }
 
 impl OverlayState {
@@ -72,6 +75,7 @@ impl OverlayState {
             mounts: Vec::new(),
             nodes: Vec::new(),
             next_mount_id: 1,
+            next_work_seq: 1,
         }
     }
 
@@ -79,6 +83,7 @@ impl OverlayState {
         self.mounts.clear();
         self.nodes.clear();
         self.next_mount_id = 1;
+        self.next_work_seq = 1;
     }
 
     pub(super) fn mount_by_id(&self, id: u32) -> Option<&OverlayMount> {
@@ -388,6 +393,221 @@ impl FileState {
         let overlay = self.overlay.borrow();
         let node = overlay.node(inode)?;
         node.upper.or(node.lower).ok_or(ENOENT)
+    }
+
+    pub(super) fn overlay_check_writable(&self, inode: u32) -> Result<()> {
+        let (read_only, upper_root) = {
+            let overlay = self.overlay.borrow();
+            let mount = overlay.mount_for_inode(inode).ok_or(ENOENT)?;
+            (mount.read_only, mount.upper_root)
+        };
+        if read_only {
+            return Err(EROFS);
+        }
+        self.check_tmpfs_writable(upper_root)
+    }
+
+    pub(super) fn overlay_ensure_upper_dir<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        dir_ino: u32,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        let (parent, name, upper, lower, is_dir) = {
+            let overlay = self.overlay.borrow();
+            let node = overlay.node(dir_ino)?;
+            (
+                node.parent,
+                copy_bytes(&node.name)?,
+                node.upper,
+                node.lower,
+                node.is_dir,
+            )
+        };
+        if !is_dir {
+            return Err(ENOTDIR);
+        }
+        if let Some(u_dir) = upper {
+            return Ok(u_dir);
+        }
+        self.overlay_check_writable(dir_ino)?;
+        let lower_dir = lower.ok_or(ENOENT)?;
+        if parent == 0 {
+            return Err(EROFS);
+        }
+        let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
+        let lower_meta = self.metadata(fs, lower_dir)?;
+        let u_dir = {
+            let mut ram = self.ram.borrow_mut();
+            let replaced = ram.entry(parent_upper, &name);
+            let existing_is_wh = replaced
+                .and_then(|_| ram.child(parent_upper, &name))
+                .is_some_and(|c| ram.is_whiteout(c));
+            if replaced.is_some() && !existing_is_wh {
+                return Err(super::EEXIST);
+            }
+            if let Some(wh_entry) = replaced {
+                let wh_ino = ram.child(parent_upper, &name).expect("whiteout inode");
+                ram.detach(wh_entry)?;
+                let _ = ram.collect(wh_ino);
+            }
+            let created = ram.add(
+                parent_upper,
+                &name,
+                0o040000 | (lower_meta.mode & 0o7777),
+                now,
+            )?;
+            let setup = ram.copy_metadata(created, lower_meta).and_then(|()| {
+                if lower_dir >= RAM_FIRST_INODE {
+                    ram.copy_xattrs(lower_dir, created)
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(error) = setup {
+                let _ = ram.detach(ram::Entry::node(created));
+                let _ = ram.collect(created);
+                return Err(error);
+            }
+            created
+        };
+        let mut overlay = self.overlay.borrow_mut();
+        let node = overlay.node_mut(dir_ino)?;
+        node.upper = Some(u_dir);
+        Ok(u_dir)
+    }
+
+    pub(super) fn overlay_copy_up_file<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        skip_data: bool,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        self.overlay_check_writable(inode)?;
+        let (parent, name, upper, lower, is_dir, work_sub) = {
+            let overlay = self.overlay.borrow();
+            let node = overlay.node(inode)?;
+            let mount = overlay.mount_by_id(node.mount_id).ok_or(ENOENT)?;
+            (
+                node.parent,
+                copy_bytes(&node.name)?,
+                node.upper,
+                node.lower,
+                node.is_dir,
+                mount.work_sub,
+            )
+        };
+        if is_dir {
+            return Err(super::EISDIR);
+        }
+        if let Some(u_ino) = upper {
+            return Ok(u_ino);
+        }
+        let lower_ino = lower.ok_or(ENOENT)?;
+        let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
+        let lower_meta = self.metadata(fs, lower_ino)?;
+        let seq = {
+            let mut overlay = self.overlay.borrow_mut();
+            let seq = overlay.next_work_seq;
+            overlay.next_work_seq = seq.wrapping_add(1).max(1);
+            seq
+        };
+        let mut stage_name = alloc::string::String::new();
+        let _ = write!(stage_name, "#cu{seq}");
+        let staged =
+            self.ram
+                .borrow_mut()
+                .add(work_sub, stage_name.as_bytes(), lower_meta.mode, now)?;
+
+        let copy_result: Result<()> = (|| {
+            if !skip_data && lower_meta.is_file() && lower_meta.size > 0 {
+                let mut buf = [0u8; IO_BYTES];
+                let mut offset = 0u64;
+                while offset < lower_meta.size {
+                    let want = (lower_meta.size - offset).min(buf.len() as u64) as usize;
+                    let read = self.read_node(fs, lower_ino, offset, &mut buf[..want])?;
+                    if read == 0 {
+                        break;
+                    }
+                    let written = self.ram.borrow_mut().write(staged, offset, &buf[..read])?;
+                    if written != read {
+                        return Err(ENOSPC);
+                    }
+                    offset += read as u64;
+                }
+            } else if lower_meta.is_symlink() && lower_meta.size > 0 {
+                let mut target = [0u8; MAX_PATH];
+                let len = if lower_ino >= RAM_FIRST_INODE {
+                    self.ram.borrow().read(lower_ino, 0, &mut target)?
+                } else {
+                    fs.read_link(lower_ino, &mut target).map_err(errno)?
+                };
+                self.ram.borrow_mut().write(staged, 0, &target[..len])?;
+            }
+            let mut ram = self.ram.borrow_mut();
+            ram.copy_metadata(staged, lower_meta)?;
+            if lower_ino >= RAM_FIRST_INODE {
+                ram.copy_xattrs(lower_ino, staged)?;
+            }
+            let replaced = ram.entry(parent_upper, &name);
+            let replaced_wh_ino = replaced.and_then(|_| {
+                let child = ram.child(parent_upper, &name)?;
+                ram.is_whiteout(child).then_some(child)
+            });
+            if replaced.is_some() && replaced_wh_ino.is_none() {
+                return Err(super::EEXIST);
+            }
+            ram.rename(
+                ram::Entry::node(staged),
+                parent_upper,
+                &name,
+                replaced_wh_ino.and(replaced),
+            )?;
+            if let Some(wh_ino) = replaced_wh_ino {
+                let _ = ram.collect(wh_ino);
+            }
+            ram.touch_times(parent_upper, true, true, now);
+            Ok(())
+        })();
+
+        if let Err(error) = copy_result {
+            let mut ram = self.ram.borrow_mut();
+            let _ = ram.detach(ram::Entry::node(staged));
+            let _ = ram.collect(staged);
+            return Err(error);
+        }
+
+        let mut overlay = self.overlay.borrow_mut();
+        let node = overlay.node_mut(inode)?;
+        node.upper = Some(staged);
+        Ok(staged)
+    }
+
+    pub(super) fn overlay_truncate<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        size: u64,
+        now: Option<(i64, u32)>,
+    ) -> Result<Option<(u64, usize)>> {
+        let upper = self.overlay_copy_up_file(fs, inode, size == 0, now)?;
+        let mut ram = self.ram.borrow_mut();
+        let invalidation = ram.truncate(upper, size)?;
+        ram.touch_times(upper, true, true, now);
+        Ok(invalidation)
+    }
+
+    pub(super) fn overlay_fallocate<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        range: Range<u64>,
+        mode: ram::FallocateMode,
+        now: Option<(i64, u32)>,
+    ) -> Result<Option<(u64, usize)>> {
+        let upper = self.overlay_copy_up_file(fs, inode, false, now)?;
+        self.ram.borrow_mut().fallocate(upper, range, mode, now)
     }
 
     pub(super) fn overlay_read<R: ReadAt>(

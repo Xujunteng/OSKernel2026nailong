@@ -155,20 +155,28 @@ impl FileState {
             U::load(value_ptr, &mut value)?;
         }
         let meta = self.xattr_target::<U, R>(fs, target)?;
-        self.check_tmpfs_writable(meta.inode)?;
-        if meta.inode < FIRST_INODE {
-            return Err(
-                if super::procfs::is_proc(meta.inode) || super::fat::contains(meta.inode) {
-                    EOPNOTSUPP
-                } else {
-                    EROFS
-                },
-            );
-        }
         let ns = classify_xattr_name(name)?;
         check_xattr_permission(meta, ns, true)?;
+        let target_ram = if super::overlay::contains(meta.inode) {
+            if meta.is_directory() {
+                return Err(EROFS);
+            }
+            self.overlay_copy_up_file(fs, meta.inode, false, U::realtime())?
+        } else {
+            self.check_tmpfs_writable(meta.inode)?;
+            if meta.inode < FIRST_INODE {
+                return Err(
+                    if super::procfs::is_proc(meta.inode) || super::fat::contains(meta.inode) {
+                        EOPNOTSUPP
+                    } else {
+                        EROFS
+                    },
+                );
+            }
+            meta.inode
+        };
         self.ram.borrow_mut().set_xattr(
-            meta.inode,
+            target_ram,
             name,
             &value,
             flags == XATTR_CREATE,
@@ -190,14 +198,22 @@ impl FileState {
         let mut name_buf = [0u8; XATTR_NAME_MAX + 2];
         let name = load_xattr_name::<U>(name_ptr, &mut name_buf)?;
         let meta = self.xattr_target::<U, R>(fs, target)?;
-        if meta.inode < FIRST_INODE {
+        let real_inode = if super::overlay::contains(meta.inode) {
+            if name.starts_with(b"trusted.overlay.") {
+                return Err(ENODATA);
+            }
+            self.overlay_real_inode(meta.inode)?
+        } else {
+            meta.inode
+        };
+        if real_inode < FIRST_INODE {
             return Err(EOPNOTSUPP);
         }
         let ns = classify_xattr_name(name)?;
         check_xattr_permission(meta, ns, false)?;
         let clamped = size.min(XATTR_SIZE_MAX);
         let ram = self.ram.borrow();
-        let data = ram.get_xattr(meta.inode, name)?;
+        let data = ram.get_xattr(real_inode, name)?;
         let len = data.len();
         if size == 0 {
             return Ok(len);
@@ -226,16 +242,25 @@ impl FileState {
         size: usize,
     ) -> Result<usize> {
         let meta = self.xattr_target::<U, R>(fs, target)?;
-        if meta.inode < FIRST_INODE {
+        let is_overlay = super::overlay::contains(meta.inode);
+        let real_inode = if is_overlay {
+            self.overlay_real_inode(meta.inode)?
+        } else {
+            meta.inode
+        };
+        if real_inode < FIRST_INODE {
             return Err(EOPNOTSUPP);
         }
         let allow_user = meta.is_file() || meta.is_directory();
-        let include = |name: &[u8]| allow_user || !name.starts_with(b"user.");
+        let include = |name: &[u8]| {
+            (allow_user || !name.starts_with(b"user."))
+                && (!is_overlay || !name.starts_with(b"trusted.overlay."))
+        };
         let clamped = size.min(XATTR_LIST_MAX);
         if size == 0 {
-            return self.ram.borrow().list_xattr(meta.inode, include, None);
+            return self.ram.borrow().list_xattr(real_inode, include, None);
         }
-        let total = self.ram.borrow().list_xattr(meta.inode, include, None)?;
+        let total = self.ram.borrow().list_xattr(real_inode, include, None)?;
         if total > XATTR_LIST_MAX {
             return Err(E2BIG);
         }
@@ -251,7 +276,7 @@ impl FileState {
             buf.resize(total, 0);
             self.ram
                 .borrow()
-                .list_xattr(meta.inode, include, Some(&mut buf))?;
+                .list_xattr(real_inode, include, Some(&mut buf))?;
             U::store(list_ptr, &buf)?;
         }
         Ok(total)
@@ -266,21 +291,29 @@ impl FileState {
         let mut name_buf = [0u8; XATTR_NAME_MAX + 2];
         let name = load_xattr_name::<U>(name_ptr, &mut name_buf)?;
         let meta = self.xattr_target::<U, R>(fs, target)?;
-        self.check_tmpfs_writable(meta.inode)?;
-        if meta.inode < FIRST_INODE {
-            return Err(
-                if super::procfs::is_proc(meta.inode) || super::fat::contains(meta.inode) {
-                    EOPNOTSUPP
-                } else {
-                    EROFS
-                },
-            );
-        }
         let ns = classify_xattr_name(name)?;
         check_xattr_permission(meta, ns, true)?;
+        let target_ram = if super::overlay::contains(meta.inode) {
+            if meta.is_directory() {
+                return Err(EROFS);
+            }
+            self.overlay_copy_up_file(fs, meta.inode, false, U::realtime())?
+        } else {
+            self.check_tmpfs_writable(meta.inode)?;
+            if meta.inode < FIRST_INODE {
+                return Err(
+                    if super::procfs::is_proc(meta.inode) || super::fat::contains(meta.inode) {
+                        EOPNOTSUPP
+                    } else {
+                        EROFS
+                    },
+                );
+            }
+            meta.inode
+        };
         self.ram
             .borrow_mut()
-            .remove_xattr(meta.inode, name, U::realtime())?;
+            .remove_xattr(target_ram, name, U::realtime())?;
         self.notify_ram_inode(meta.inode, super::inotify::IN_ATTRIB, meta.is_directory());
         Ok(0)
     }
