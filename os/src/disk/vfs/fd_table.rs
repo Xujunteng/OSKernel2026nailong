@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! A task selects two independent objects: process context (cwd/root/umask)
+//! and an fd table. Table references count tasks, OpenFile references count
+//! descriptor entries, even when several tasks share those entries.
+use super::{EINVAL, FdTable, FileState, ProcessFiles, Result, UNBOUND_PID};
+
+#[cfg(target_arch = "loongarch64")]
+pub(super) const TASKS: usize = crate::la_user_cpu::SUITE_TASKS;
+#[cfg(not(target_arch = "loongarch64"))]
+pub(super) const TASKS: usize = super::MAX_FILE_TABLES;
+
+#[derive(Clone, Copy)]
+pub(super) struct TaskFiles {
+    tid: usize,
+    process: usize,
+    table: usize,
+}
+
+impl TaskFiles {
+    pub(super) const EMPTY: Self = Self {
+        tid: 0,
+        process: 0,
+        table: 0,
+    };
+}
+
+pub(super) struct SharedTable {
+    pub(super) entries: FdTable,
+    pub(super) closed: u64,
+    pub(super) users: usize,
+}
+
+impl SharedTable {
+    pub(super) const EMPTY: Self = Self {
+        entries: FdTable::EMPTY,
+        closed: 0,
+        users: 0,
+    };
+}
+
+/// A fallible snapshot with no live descriptor references until commit.
+/// Failed exec drops only its private storage and keeps the original sharing.
+pub(crate) struct ExecFiles(Option<FdTable>);
+
+impl FileState {
+    pub(super) fn init_tables(&mut self) {
+        self.tasks.fill(TaskFiles::EMPTY);
+        self.current = 0;
+        self.tasks[0].tid = UNBOUND_PID;
+        for table in &mut self.tables {
+            if table.users != 0 {
+                table.entries.reset();
+                table.users = 0;
+            }
+        }
+        self.tables[0].users = 1;
+    }
+
+    pub(super) fn table_id(&self) -> usize {
+        self.tasks[self.current].table
+    }
+
+    pub(super) fn table(&self) -> &SharedTable {
+        &self.tables[self.table_id()]
+    }
+
+    pub(super) fn table_mut(&mut self) -> &mut SharedTable {
+        &mut self.tables[self.tasks[self.current].table]
+    }
+
+    // /proc/<tgid>/fd refers to the leader, even when a worker has unshared.
+    pub(super) fn leader_table(&self, process: usize) -> Option<&SharedTable> {
+        let pid = self.processes[process].pid;
+        self.tasks
+            .iter()
+            .find(|t| t.tid == pid && t.process == process && pid != 0)
+            .map(|t| &self.tables[t.table])
+    }
+
+    #[cfg(any(test, target_arch = "loongarch64"))]
+    pub(crate) fn select_process(&mut self, pid: usize) -> Result<()> {
+        self.select_task(pid, pid)
+    }
+
+    pub(crate) fn select_task(&mut self, tgid: usize, tid: usize) -> Result<()> {
+        if tid == 0 || tid == UNBOUND_PID || tgid == 0 || tgid == UNBOUND_PID {
+            return Err(-3);
+        }
+        if self.processes[0].pid == UNBOUND_PID && tgid == tid {
+            self.processes[0].pid = tgid;
+            self.tasks[0].tid = tid;
+            self.proc.bind_executable(0, tgid);
+        }
+        let matches = |t: &TaskFiles| t.tid == tid && self.processes[t.process].pid == tgid;
+        if !matches(&self.tasks[self.current]) {
+            self.current = self.tasks.iter().position(matches).ok_or(-3isize)?;
+        }
+        self.active = self.tasks[self.current].process;
+        Ok(())
+    }
+
+    // At most one distinct table per live task. A free task slot or a shared
+    // source table guarantees a spare table, including on the exec commit path.
+    fn install_copy(&mut self, entries: FdTable) -> usize {
+        let dst = self
+            .tables
+            .iter()
+            .position(|t| t.users == 0)
+            .expect("reserved fd table");
+        entries.for_each_open(|_, fd| {
+            self.files[fd.slot()]
+                .as_mut()
+                .expect("open description")
+                .references += 1;
+        });
+        self.tables[dst].entries = entries;
+        self.tables[dst].users = 1;
+        dst
+    }
+
+    pub(crate) fn prepare_exec_files(&self) -> Result<ExecFiles> {
+        let table = self.table();
+        Ok(ExecFiles(
+            (table.users > 1)
+                .then(|| table.entries.try_clone())
+                .transpose()?,
+        ))
+    }
+
+    pub(super) fn detach_prepared(&mut self, prepared: ExecFiles) {
+        let old = self.table_id();
+        // Exec may already have retired the only other users (siblings).
+        if let Some(entries) = prepared.0
+            && self.tables[old].users > 1
+        {
+            let private = self.install_copy(entries);
+            self.tables[old].users -= 1;
+            self.tasks[self.current].table = private;
+        }
+    }
+
+    pub(super) fn unshare_files(&mut self) -> Result<()> {
+        let prepared = self.prepare_exec_files()?;
+        self.detach_prepared(prepared);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fork_process(&mut self, parent: usize, child: usize) -> Result<()> {
+        self.clone_files(parent, parent, child, false, false)
+    }
+
+    pub(crate) fn clone_files(
+        &mut self,
+        parent_tgid: usize,
+        parent_tid: usize,
+        child_tid: usize,
+        thread: bool,
+        share_files: bool,
+    ) -> Result<()> {
+        self.select_task(parent_tgid, parent_tid)?;
+        if child_tid == 0
+            || child_tid == UNBOUND_PID
+            || self.tasks.iter().any(|t| t.tid == child_tid)
+            || self.processes.iter().any(|p| p.pid == child_tid)
+        {
+            return Err(EINVAL);
+        }
+        let index = self.tasks.iter().position(|t| t.tid == 0).ok_or(-11isize)?;
+        let process = if thread {
+            self.active
+        } else {
+            self.processes
+                .iter()
+                .position(|p| p.pid == 0)
+                .ok_or(-11isize)?
+        };
+        let source = self.table_id();
+        let table = if share_files {
+            self.tables[source].users += 1;
+            source
+        } else {
+            let entries = self.tables[source].entries.try_clone()?;
+            self.install_copy(entries)
+        };
+        if !thread {
+            self.processes[process] = ProcessFiles {
+                pid: child_tid,
+                ..self.processes[self.active]
+            };
+            self.proc
+                .inherit_executable(self.active, process, child_tid);
+        }
+        self.tasks[index] = TaskFiles {
+            tid: child_tid,
+            process,
+            table,
+        };
+        Ok(())
+    }
+
+    // A leader can exit before its siblings. The process context remains
+    // live until the process teardown, independently of the leader's fds.
+    pub(crate) fn exit_task(&mut self, tid: usize) {
+        if tid != 0
+            && let Some(index) = self.tasks.iter().position(|t| t.tid == tid)
+        {
+            self.release_task(index);
+        }
+    }
+
+    fn release_task(&mut self, index: usize) {
+        let task = self.tasks[index];
+        self.active = task.process;
+        self.current = index;
+        let table = &mut self.tables[task.table];
+        table.users -= 1;
+        if table.users == 0 {
+            let mut start = 0;
+            while let Some((fd, _)) = self.tables[task.table].entries.next_open_from(start) {
+                self.close(fd).expect("live descriptor");
+                start = fd + 1;
+            }
+            self.tables[task.table].entries.reset();
+        }
+        self.tasks[index] = TaskFiles::EMPTY;
+    }
+
+    pub(super) fn release_process_tables(&mut self) {
+        let process = self.active;
+        for slot in 0..TASKS {
+            if self.tasks[slot].tid != 0 && self.tasks[slot].process == process {
+                self.release_task(slot);
+            }
+        }
+    }
+}

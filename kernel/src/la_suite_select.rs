@@ -3,8 +3,8 @@
 //! requests and deadline while the caller sleeps between readiness snapshots.
 use super::{State, Task, User, UserMemory, constant_clock};
 use crate::vfs::{FileState, LocalFdWait, select::Select};
+use alloc::{boxed::Box, vec::Vec};
 
-#[derive(Clone, Copy)]
 pub(super) struct Wait {
     interest: Interest,
     local_events: Option<LocalFdWait>,
@@ -14,9 +14,8 @@ pub(super) struct Wait {
     old_mask: u64,
 }
 
-#[derive(Clone, Copy)]
 enum Interest {
-    Select(Select),
+    Select(Box<[Select; 1]>),
     Poll {
         fds: usize,
         nfds: usize,
@@ -31,7 +30,7 @@ enum Interest {
 impl Interest {
     fn has_fds(&self) -> bool {
         match self {
-            Self::Select(request) => request.has_fds(),
+            Self::Select(request) => request[0].has_fds(),
             Self::Poll { nfds, .. } => *nfds != 0,
             Self::Epoll { .. } => true,
         }
@@ -39,7 +38,7 @@ impl Interest {
 
     fn ready(&self, files: &FileState, expired: bool) -> Result<(Option<usize>, bool), isize> {
         match self {
-            Self::Select(request) => request.ready::<UserMemory>(files, expired),
+            Self::Select(request) => request[0].ready::<UserMemory>(files, expired),
             Self::Poll { fds, nfds } => files.poll_ready::<UserMemory>(*fds, *nfds, expired),
             Self::Epoll {
                 epfd,
@@ -70,13 +69,16 @@ impl Wait {
                     UserMemory::load,
                 )?
             };
-            (
-                Interest::Select(Select::load::<UserMemory>(nfds, [r, w, e])?),
-                timeout,
-                deadline,
-                mask,
-                size,
-            )
+            let select = Select::load::<UserMemory>(nfds, [r, w, e])?;
+            let mut boxed = Vec::new();
+            boxed.try_reserve_exact(1).map_err(|_| -12isize)?;
+            boxed.push(select);
+            let select: Box<[Select; 1]> = boxed
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("single select entry");
+            (Interest::Select(select), timeout, deadline, mask, size)
         } else if id == 73 {
             let [fds, nfds, timeout, mask, size, _] = args;
             let nfds = nfds as u32 as usize;
@@ -199,13 +201,14 @@ impl Task {
             Ok((None, network)) => {
                 // Local pipe and Unix stream transitions share the VFS generation.
                 // External network readiness still needs periodic device polling.
-                wait.local_events = match wait.interest {
+                wait.local_events = match &wait.interest {
                     Interest::Poll { fds, nfds: 1 } if !network => {
-                        Some(files.local_poll_wait::<UserMemory>(fds))
+                        Some(files.local_poll_wait::<UserMemory>(*fds))
                     }
                     interest if interest.has_fds() && !network => Some(files.local_fd_wait()),
                     _ => None,
                 };
+                let deadline = wait.deadline;
                 self.select_wait = Some(wait);
                 if self.signals.caught_ready(shared).is_some()
                     || self.signals.fatal(shared).is_some()
@@ -214,9 +217,9 @@ impl Task {
                 }
                 let mut next = if network {
                     let refresh = constant_clock::ticks().saturating_add((hz / 1000).max(1));
-                    wait.deadline.min(refresh)
+                    deadline.min(refresh)
                 } else {
-                    wait.deadline
+                    deadline
                 };
                 if let Some(rem_ns) = files.next_timerfd_wait_ns() {
                     let ticks = (u128::from(rem_ns) * u128::from(hz))

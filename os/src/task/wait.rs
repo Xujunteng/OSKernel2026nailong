@@ -83,6 +83,14 @@ impl WaitQueue {
         }
     }
 
+    /// Removed siblings cannot resume to take themselves off the queue.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn discard_group(&self, tgid: usize) {
+        self.blocked
+            .exclusive_access()
+            .retain(|task| task.tgid() != tgid);
+    }
+
     /// Release event references before the suite discards a process family.
     #[cfg(feature = "disk-suite")]
     pub(crate) fn clear(&self) {

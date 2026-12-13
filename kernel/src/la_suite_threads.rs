@@ -381,14 +381,18 @@ impl Tasks<'_> {
                     self.slots[worker].state = State::Free;
                 }
             }
-        } else if slot == group && shared {
-            self.slots[group].state = State::Exited(status);
+        } else if shared {
+            // Keep the process and its cwd/root alive. This thread may have
+            // detached its descriptor table, even when it is the leader.
+            files.exit_task(self.slots[slot].id.pid);
+            self.slots[slot].state = if slot == group {
+                State::Exited(status)
+            } else {
+                State::Free
+            };
             return;
         } else if slot != group {
             self.slots[slot].state = State::Free;
-            if shared {
-                return;
-            }
         }
         let final_status = match self.slots[group].state {
             State::Exited(code) if !whole_group => code,

@@ -96,6 +96,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
                 |name| read_interpreter(name, scratch, &mut interpreter),
             )
         })?;
+        let files = disk::prepare_exec_files()?;
         threads::stop_siblings(&RUN.exclusive_access(), &task);
         robust::cleanup(&task);
         task.replace_image(image, sp, entry);
@@ -105,7 +106,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         task.inner_exclusive_access().dumpable = credentials.normal_dumpability();
         drop(credentials);
         task.membership.did_exec();
-        disk::commit_exec(identity, interpreter);
+        disk::commit_exec(identity, interpreter, files);
         Ok(())
     })
 }
@@ -241,7 +242,8 @@ fn run_case(case: &Case) -> Outcome {
         Err(error) => return Outcome::Load(error),
     };
     task.inner_exclusive_access().comm = disk::ProcStat::command(case.path);
-    disk::commit_exec(identity, interpreter);
+    let files = disk::prepare_exec_files().expect("initial table is private");
+    disk::commit_exec(identity, interpreter, files);
     let task = Arc::new(task);
     {
         let mut state = RUN.exclusive_access();

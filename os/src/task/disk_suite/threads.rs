@@ -30,6 +30,7 @@ fn clear_tid(task: &TaskControlBlock) {
 fn finish_worker(worker: &TaskControlBlock, leader: &TaskControlBlock) {
     robust::cleanup(worker);
     clear_tid(worker);
+    disk::exit_thread_files(worker.getpid());
     let mut inner = worker.inner_exclusive_access();
     inner.task_status = TaskStatus::Zombie;
     let mut group = leader.inner_exclusive_access();
@@ -41,6 +42,9 @@ fn finish_worker(worker: &TaskControlBlock, leader: &TaskControlBlock) {
 /// Called by the current group on successful leader exec or a group exit.
 pub(super) fn stop_siblings(run: &Run, leader: &TaskControlBlock) {
     // Remove timer and futex waiters before clearing TIDs can wake them.
+    // Releasing a detached fd table can wake pipe waiters. Remove the whole
+    // group first so teardown cannot enqueue a sibling that will never resume.
+    disk::discard_group_file_waiters(leader.tgid());
     manager::remove_group(leader.tgid());
     for worker in run
         .tasks()
@@ -53,7 +57,6 @@ pub(super) fn stop_siblings(run: &Run, leader: &TaskControlBlock) {
 }
 
 pub(super) fn exit(run: &mut Run, task: &Arc<TaskControlBlock>, code: i32, whole_group: bool) {
-    disk::cancel_fifo_open(task.getpid());
     let leader = run.leader(task.tgid());
     if whole_group {
         stop_siblings(run, &leader);
@@ -72,6 +75,8 @@ pub(super) fn exit(run: &mut Run, task: &Arc<TaskControlBlock>, code: i32, whole
             if task.getpid() == task.tgid() {
                 robust::cleanup(task);
                 clear_tid(task);
+                // The dead leader remains waitable while other threads run.
+                disk::exit_thread_files(task.getpid());
             }
             return;
         }

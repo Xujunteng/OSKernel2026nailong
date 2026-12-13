@@ -58,6 +58,9 @@ const FD_ENTRY_FIRST: u32 = PID_FIRST - FD_TABLE_SPAN;
 const FDINFO_ENTRY_FIRST: u32 = FD_ENTRY_FIRST - FD_TABLE_SPAN;
 pub(super) const FIRST: u32 = FDINFO_ENTRY_FIRST;
 
+const _: () = assert!(
+    (MAX_FILE_TABLES as u64) * (FD_GENERATIONS as u64) * (MAX_FDS as u64) < (PID_FIRST as u64) / 2
+);
 const _: () = assert!(FIRST > 1 << 24);
 
 pub(super) fn is_proc(inode: u32) -> bool {
@@ -1041,12 +1044,6 @@ fn format_path_maybe_deleted(
 }
 
 impl FileState {
-    pub(super) fn active_file_table_is_private(&self) -> bool {
-        self.proc
-            .task(self.proc_pid())
-            .is_ok_and(|task| task.stat.threads == 1)
-    }
-
     pub(super) fn proc_mount_root(&self, inode: u32) -> u32 {
         let table = if inode == MOUNTS {
             Some(self.active)
@@ -1111,7 +1108,12 @@ impl FileState {
         {
             return Err(ENOENT);
         }
-        let entry = self.processes[table].descriptors[fd].ok_or(ENOENT)?;
+        let entry = self
+            .leader_table(table)
+            .ok_or(ENOENT)?
+            .entries
+            .get(fd)
+            .ok_or(ENOENT)?;
         let open = self.files[entry.slot()].expect("open description");
         Ok((entry, open))
     }
@@ -1125,7 +1127,13 @@ impl FileState {
                 return Ok(dir_inode(pid));
             }
             let fd = parse_fd_name(name).ok_or(ENOENT)?;
-            if self.processes[table].descriptors[fd].is_none() {
+            if self
+                .leader_table(table)
+                .ok_or(ENOENT)?
+                .entries
+                .get(fd)
+                .is_none()
+            {
                 return Err(ENOENT);
             }
             let generation = self.slot_generations[table];
@@ -1290,23 +1298,24 @@ impl FileState {
             }
             let generation = self.slot_generations[table];
             let kind = if entry == FD_DIR { 10 } else { 8 };
-            let start_fd = next.saturating_sub(2) as usize;
-            for fd in start_fd..MAX_FDS {
-                if self.processes[table].descriptors[fd].is_none() {
-                    continue;
-                }
-                let cookie = fd as u64 + 3;
+            let mut fd = next.saturating_sub(2) as usize;
+            let Some(fds) = self.leader_table(table) else {
+                return next;
+            };
+            while let Some((open_fd, _)) = fds.entries.next_open_from(fd) {
+                let cookie = open_fd as u64 + 3;
                 let child = if entry == FD_DIR {
-                    fd_entry_inode(table, generation, fd)
+                    fd_entry_inode(table, generation, open_fd)
                 } else {
-                    fdinfo_entry_inode(table, generation, fd)
+                    fdinfo_entry_inode(table, generation, open_fd)
                 };
                 let mut num = [0u8; 10];
-                let name = decimal_usize(fd, &mut num);
+                let name = decimal_usize(open_fd, &mut num);
                 if !emit(child, kind, name, cookie) {
                     return next;
                 }
                 next = cookie;
+                fd = open_fd + 1;
             }
             return next;
         }
