@@ -27,3 +27,7 @@ VFS、mount.rs、mount_api.rs 共用传统移动校验及更新，支持两端 d
 ## 49 实现 open_tree 挂载克隆
 
 VFS、mount.rs 和 mount_api.rs 共用绑定实例构造。支持路径 fd、空路径、最后链接不跟随、CLOEXEC 和非递归普通文件/目录克隆。stage49_open_tree 通过，核对 statx 同 inode 不同挂载 ID、原实例卸载后仍可读。未支持 proc、特殊节点和需在末次关闭刷盘的 VFAT 克隆。下一步属性。
+
+## 50 实现 mount_setattr 属性管理
+
+VFS、mount_api.rs、mount.rs 解析四个 u64 和零扩展，按先清后设更新；递归操作在全部检查通过后提交，支持 MS_PRIVATE。stage50_mount_setattr_chain 通过，覆盖未附着克隆、冲突及尺寸错误、附着后只读、原实例写入、忙引用、按路径恢复和卸载。固定根和 proc 只支持私有传播，不支持 IDMAP 或共享传播。下一步执行属性。

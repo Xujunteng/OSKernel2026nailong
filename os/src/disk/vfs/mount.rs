@@ -122,34 +122,42 @@ impl FileState {
         if !instance.bind {
             return Err(EINVAL);
         }
-        if flags & MS_RDONLY == 0 {
-            if instance.fs_root == ext4::ROOT && path.inode < FIRST_INODE
-                || fat::contains(path.inode) && !self.mount.borrow().writable()
-            {
-                return Err(EROFS);
-            }
-            if overlay::contains(path.inode) {
-                self.overlay_check_writable(path.inode)?;
-            }
-            self.check_tmpfs_writable(path.inode)?;
-        } else if self
-            .files
-            .iter()
-            .flatten()
-            .any(|f| f.mount == path.mount && f.flags & 3 != 0)
-            || self
-                .mapping_refs
-                .iter()
-                .any(|r| r.path.mount == path.mount && r.writable)
-        {
-            return Err(EBUSY);
-        }
+        self.validate_mount_flags(instance, flags)?;
         self.instances
             .iter_mut()
             .find(|m| m.id == path.mount)
             .ok_or(EINVAL)?
             .flags = flags & !(MS_BIND | MS_REMOUNT);
         Ok(0)
+    }
+
+    fn validate_mount_flags(&self, instance: &Instance, flags: usize) -> Result<()> {
+        if (instance.flags ^ flags) & MS_RDONLY == 0 {
+            return Ok(());
+        }
+        if flags & MS_RDONLY == 0 {
+            if instance.fs_root == ext4::ROOT && instance.root < FIRST_INODE
+                || fat::contains(instance.root) && !self.mount.borrow().writable()
+            {
+                return Err(EROFS);
+            }
+            if overlay::contains(instance.root) {
+                self.overlay_check_writable(instance.root)?;
+            }
+            self.check_tmpfs_writable(instance.root)?;
+        } else if self
+            .files
+            .iter()
+            .flatten()
+            .any(|f| f.mount == instance.id && f.flags & 3 != 0)
+            || self
+                .mapping_refs
+                .iter()
+                .any(|r| r.path.mount == instance.id && r.writable)
+        {
+            return Err(EBUSY);
+        }
+        Ok(())
     }
 
     pub(super) fn nosymfollow(&self, id: u32) -> bool {

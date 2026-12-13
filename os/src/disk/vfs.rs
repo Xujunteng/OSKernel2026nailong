@@ -1174,7 +1174,7 @@ impl FileState {
                 | 428..=432
                 | 436..=437
                 | 439
-                | 441
+                | 441..=442
                 | 452
         )
     }
@@ -1374,6 +1374,7 @@ impl FileState {
             51 => self.chroot::<U, R>(fs, a),
             52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
             57 => self.close(a as i32 as isize as usize).map(|()| 0),
+            442 => self.mount_setattr::<U, R>(fs, args),
             428 => self.open_tree::<U, R>(fs, a, b, c as u32 as usize),
             429 => self.move_mount_at::<U, R>(fs, args),
             430 => self.fsopen::<U>(a, b as u32),

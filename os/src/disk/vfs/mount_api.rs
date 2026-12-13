@@ -202,3 +202,120 @@ impl FileState {
         self.detached_descriptor::<U>(instance, cloexec)
     }
 }
+
+struct AttributeChange {
+    clear: usize,
+    set: usize,
+    private: bool,
+}
+
+impl AttributeChange {
+    fn read<U: User>(ptr: usize, size: usize) -> Result<Self> {
+        const IDMAP: u64 = 1 << 20;
+        if size < 32 {
+            return Err(EINVAL);
+        }
+        if size > 4096 {
+            return Err(super::super::E2BIG);
+        }
+        if ptr == 0 || ptr.checked_add(size).is_none() {
+            return Err(EFAULT);
+        }
+        let mut bytes = [0; 32];
+        U::load(ptr, &mut bytes)?;
+        let [set, clear, propagation, _userns_fd] = core::array::from_fn(|i| {
+            u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap())
+        });
+        for off in (32..size).step_by(32) {
+            let tail = &mut bytes[..(size - off).min(32)];
+            U::load(ptr + off, tail)?;
+            if tail.iter().any(|&b| b != 0) {
+                return Err(super::super::E2BIG);
+            }
+        }
+        if (set | clear) & IDMAP != 0 {
+            return Err(-95);
+        }
+        if (set | clear) & !ATTR_MASK != 0 {
+            return Err(EINVAL);
+        }
+        if propagation != 0 && propagation != super::MS_PRIVATE as u64 {
+            return Err(if matches!(propagation, 0x20000 | 0x80000 | 0x100000) {
+                -95
+            } else {
+                EINVAL
+            });
+        }
+        // Atime is a field. RELATIME is encoded as zero, so changing it
+        // requires clearing the entire field before applying the new value.
+        let time_mask = 1024 | (1 << 21) | (1 << 24);
+        let mut remove = mount_bits(clear & !ATIME)? & !time_mask;
+        let mut insert = mount_bits(set)?;
+        if (set | clear) & ATIME != 0 {
+            if clear & ATIME != ATIME {
+                return Err(EINVAL);
+            }
+            remove |= time_mask;
+        } else {
+            insert &= !time_mask;
+        }
+        Ok(Self {
+            clear: remove,
+            set: insert,
+            private: propagation != 0,
+        })
+    }
+}
+
+impl FileState {
+    pub(in super::super) fn mount_setattr<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        args: [usize; 6],
+    ) -> Result<usize> {
+        const RECURSIVE: usize = 0x8000;
+        let [fd, ptr, flags, attr, size, _] = args;
+        let flags = flags as u32 as usize;
+        if flags & !(EMPTY_PATH | NOFOLLOW | NO_AUTOMOUNT | RECURSIVE) != 0 {
+            return Err(EINVAL);
+        }
+        let change = AttributeChange::read::<U>(attr, size)?;
+        let (node, _) = self.mount_endpoint::<U, R>(
+            fs,
+            fd,
+            ptr,
+            flags & EMPTY_PATH != 0,
+            flags & NOFOLLOW == 0,
+        )?;
+        if self.instance_at_root(node.path()).is_none() {
+            if node.path() == super::super::ROOT_PATH || node.inode == super::procfs::ROOT {
+                if change.set | change.clear != 0 {
+                    return Err(-95);
+                }
+                return self.set_private(node.path(), flags & RECURSIVE != 0);
+            }
+            return Err(EINVAL);
+        }
+        let applies =
+            |id| id == node.mount || flags & RECURSIVE != 0 && self.in_subtree(id, node.mount);
+        let mut updates = alloc::vec::Vec::new();
+        for (index, m) in self
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| applies(m.id))
+        {
+            let flags = (m.flags & !change.clear) | change.set;
+            self.validate_mount_flags(m, flags)?;
+            updates.try_reserve(1).map_err(|_| ENOMEM)?;
+            updates.push((index, flags));
+        }
+        for (index, flags) in updates {
+            self.instances[index].flags = flags;
+            if change.private {
+                self.instances[index].propagation = Propagation::Private;
+            }
+        }
+        Ok(0)
+    }
+}

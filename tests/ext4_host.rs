@@ -7784,3 +7784,56 @@ fn stage49_open_tree() {
         assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), 0);
     });
 }
+
+fn store_mount_attr(set: u64, clear: u64, propagation: u64) {
+    use vfs::User;
+    for (i, word) in [set, clear, propagation, 0].into_iter().enumerate() {
+        HostUser::store(256 + 8 * i, &word.to_le_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn stage50_mount_setattr_chain() {
+    use vfs::User;
+    stage4_case("attr", |call| {
+        let cwd = (-100isize) as usize;
+        for (addr, name) in [
+            (16, "tmpfs"),
+            (32, "/tmp/a"),
+            (64, "/tmp/b"),
+            (96, ""),
+            (112, "/tmp/a/f"),
+            (128, "/tmp/b/f"),
+        ] {
+            HostUser::store(addr, format!("{name}\0").as_bytes()).unwrap();
+        }
+        for addr in [32, 64] {
+            assert_eq!(call(34, [cwd, addr, 0o755, 0, 0, 0]), 0);
+        }
+        assert_eq!(call(40, [0, 32, 16, 0, 0, 0]), 0);
+        assert_eq!(call(428, [cwd, 32, 1, 0, 0, 0]), 3);
+        store_mount_attr(1, 0, 1 << 18);
+        assert_eq!(call(442, [3, 96, 4096, 256, 31, 0]), -22);
+        HostUser::store(288, &[1]).unwrap();
+        assert_eq!(call(442, [3, 96, 4096, 256, 33, 0]), -7);
+        HostUser::store(288, &[0]).unwrap();
+        assert_eq!(call(442, [3, 96, 4096, 256, 33, 0]), 0);
+        store_mount_attr(0x30, 0x71, 0);
+        assert_eq!(call(442, [3, 96, 4096, 256, 32, 0]), -22);
+        assert_eq!(call(429, [3, 96, cwd, 64, 4, 0]), 0);
+        assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(56, [cwd, 128, 66, 0o644, 0, 0]), -30);
+        assert_eq!(call(56, [cwd, 112, 66, 0o644, 0, 0]), 3);
+        assert_eq!(call(64, [3, 16, 5, 0, 0, 0]), 5);
+        assert_eq!(stage4_text(call, b"/tmp/b/f\0"), "tmpfs");
+        store_mount_attr(1, 0, 0);
+        assert_eq!(call(442, [cwd, 32, 0, 256, 32, 0]), -16);
+        store_mount_attr(0, 1, 0);
+        assert_eq!(call(442, [cwd, 64, 0, 256, 32, 0]), 0);
+        assert_eq!(call(56, [cwd, 128, 1, 0, 0, 0]), 4);
+        assert_eq!(call(436, [3, 4, 0, 0, 0, 0]), 0);
+        for addr in [64, 32] {
+            assert_eq!(call(39, [addr, 0, 0, 0, 0, 0]), 0);
+        }
+    });
+}
