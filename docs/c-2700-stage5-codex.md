@@ -47,3 +47,7 @@ VFS、mount.rs、mount_api.rs、times.rs、ram.rs、file_copy.rs 接入普通读
 ## 51D 完善挂载属性和 procfs 信息
 
 VFS、fs_context.rs、mount_api.rs、statfs.rs、procfs.rs 区分匿名上下文、未附着根和已附着路径。statx 标明挂载根，statfs/fstatfs 按实例导出，fdinfo 保留真实 ID。stage51_mount_views 通过，覆盖上下文链接和匿名文件系统、挂载前后 fd 链接、数字 PID mountinfo、时间及访问标志。下一步最后引用与退出。
+
+## 52A 完善挂载对象最后引用释放
+
+VFS、mapping.rs、fifo.rs、overlay.rs、mount.rs、procfs.rs 在 VM、目录、进程映像、FIFO 和叠加后备引用消失时检查未附着实例。禁止在未附着树下遗留不可达挂载。stage52_mount_lifetime 通过，覆盖父进程独占上下文回收、子表继续使用、CLOEXEC、dup、close_range、克隆和映射延迟回收、进程退出及同工作区重置。下一步核对描述符失败路径。

@@ -1665,6 +1665,7 @@ impl FileState {
         self.proc.bind_executable(slot, self.processes[slot].pid);
         for old in old {
             self.collect_dentry(old.entry, old.inode);
+            self.release_detached(old.mount);
         }
     }
 }

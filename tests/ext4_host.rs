@@ -8002,3 +8002,68 @@ fn stage51_mount_views() {
         assert_eq!(call(39, [32, 0, 0, 0, 0, 0]), 0);
     });
 }
+
+#[test]
+fn stage52_mount_lifetime() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_case(&mut fs, ext4::ROOT, Some("mount-life"))
+        .unwrap();
+    f.select_process(2).unwrap();
+    HostUser::store(16, b"tmpfs\0").unwrap();
+    HostUser::store(32, b"held\0").unwrap();
+    HostUser::store(48, b"/\0").unwrap();
+    HostUser::store(64, b"\0").unwrap();
+    macro_rules! call {
+        ($nr:expr,$args:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $nr, $args)
+        };
+    }
+    for id in [428, 429, 430, 431, 432, 442] {
+        assert!(vfs::FileState::handles(id));
+    }
+    assert_eq!(call!(430, [16, 1, 0, 0, 0, 0]), 3);
+    assert_eq!(call!(23, [3, 0, 0, 0, 0, 0]), 4);
+    f.fork_process(2, 3).unwrap();
+    // This second context belongs to the parent alone.
+    assert_eq!(call!(430, [16, 0, 0, 0, 0, 0]), 5);
+    assert_eq!(call!(431, [5, 6, 0, 0, 0, 0]), 0);
+    f.exit_process(2);
+    assert_eq!(f.mount_resources(), (1, 0, 0));
+    f.select_process(3).unwrap();
+    f.close_on_exec();
+    assert_eq!(call!(431, [3, 6, 0, 0, 0, 0]), -9);
+    assert_eq!(call!(431, [4, 6, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(432, [4, 1, 0, 0, 0, 0]), 3);
+    assert_eq!(call!(23, [3, 0, 0, 0, 0, 0]), 5);
+    assert_eq!(call!(428, [5, 64, 4097, 0, 0, 0]), 6);
+    assert_eq!(call!(436, [4, 4, 0, 0, 0, 0]), 0);
+    f.close_on_exec();
+    assert_eq!(f.mount_resources(), (0, 2, 1));
+    assert_eq!(call!(56, [5, 32, 66, 0o700, 0, 0]), 3);
+    assert_eq!(call!(64, [3, 16, 5, 0, 0, 0]), 5);
+    let source = f.map_source(&mut fs, 3, true, true).unwrap();
+    assert_eq!(call!(50, [6, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(436, [3, 6, 0, 0, 0, 0]), 0);
+    assert_eq!(f.mount_resources(), (0, 2, 1));
+    assert_eq!(call!(49, [48, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(f.mount_resources(), (0, 1, 1));
+    f.release_mapping(&source);
+    assert_eq!(f.mount_resources(), (0, 0, 0));
+    assert_eq!(call!(430, [16, 0, 0, 0, 0, 0]), 3);
+    assert_eq!(call!(431, [3, 6, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(432, [3, 0, 0, 0, 0, 0]), 4);
+    assert_eq!(call!(50, [4, 0, 0, 0, 0, 0]), 0);
+    f.exit_process(3);
+    assert_eq!(f.mount_resources(), (0, 0, 0));
+    f.start_case(&mut fs, ext4::ROOT, Some("mount-life"))
+        .unwrap();
+    assert_eq!(call!(430, [16, 0, 0, 0, 0, 0]), 3);
+    assert_eq!(call!(431, [3, 6, 0, 0, 0, 0]), 0);
+    f.start_case(&mut fs, ext4::ROOT, Some("mount-life"))
+        .unwrap();
+    assert_eq!(f.mount_resources(), (0, 0, 0));
+    assert_eq!(call!(432, [3, 0, 0, 0, 0, 0]), -9);
+}

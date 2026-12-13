@@ -97,6 +97,7 @@ impl FileState {
             }
             Err(error) => {
                 self.close_fifo(open.end);
+                self.release_detached(open.mount);
                 Err(error.into())
             }
         })
@@ -106,6 +107,7 @@ impl FileState {
         if let Some(index) = self.fifo_opens.iter().position(|open| open.tid == tid) {
             let open = self.fifo_opens.swap_remove(index);
             self.close_fifo(open.end);
+            self.release_detached(open.mount);
         }
     }
 
@@ -113,6 +115,7 @@ impl FileState {
         while let Some(index) = self.fifo_opens.iter().position(|open| open.pid == pid) {
             let open = self.fifo_opens.swap_remove(index);
             self.close_fifo(open.end);
+            self.release_detached(open.mount);
         }
     }
 

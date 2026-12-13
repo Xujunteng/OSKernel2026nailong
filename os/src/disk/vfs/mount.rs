@@ -365,6 +365,13 @@ impl FileState {
         {
             return Err(EINVAL);
         }
+        if self
+            .instances
+            .iter()
+            .any(|m| m.id == dst.mount && m.detached())
+        {
+            return Err(EINVAL);
+        }
         if self.instance_at_root(dst.path()).is_some() && src.path() != dst.path() {
             return Err(EBUSY);
         }
@@ -693,7 +700,11 @@ impl FileState {
         if !target.is_directory() {
             return Err(ENOTDIR);
         }
-        if self.instance_at_root(target.path()).is_some()
+        if self
+            .instances
+            .iter()
+            .any(|m| m.id == target.mount && m.detached())
+            || self.instance_at_root(target.path()).is_some()
             || matches!(target.inode, ext4::ROOT | rtc::DEV | fat::FIRST)
             || procfs::is_proc(target.inode)
             || self.tmpfs_root(target.inode).is_some()
@@ -776,6 +787,9 @@ impl FileState {
     }
 
     pub(super) fn release_detached(&mut self, id: u32) {
+        if id <= super::fs_context::ANON_MOUNT {
+            return;
+        }
         if let Some(m) = self.instances.iter().find(|m| m.id == id && m.detached()) {
             let _ = self.release_instance(
                 super::PathRef {

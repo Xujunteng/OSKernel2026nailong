@@ -1296,13 +1296,19 @@ impl FileState {
     }
 
     pub(super) fn unmount_overlay(&mut self, root: u32) -> Result<usize> {
-        let (slot, mount_id, work_root, work_sub) = {
+        let (slot, mount_id, work_root, work_sub, backing_mounts) = {
             let overlay = self.overlay.borrow();
             let Some(slot) = overlay.mounts.iter().position(|mount| mount.root == root) else {
                 return Err(EINVAL);
             };
             let mount = &overlay.mounts[slot];
-            (slot, mount.id, mount.work_root, mount.work_sub)
+            (
+                slot,
+                mount.id,
+                mount.work_root,
+                mount.work_sub,
+                mount.backing_mounts,
+            )
         };
         let inside = |inode: u32| {
             contains(inode)
@@ -1343,6 +1349,10 @@ impl FileState {
         {
             let _ = ram.detach(entry);
             let _ = ram.collect(work_sub);
+        }
+        drop(ram);
+        for id in backing_mounts {
+            self.release_detached(id);
         }
         Ok(0)
     }

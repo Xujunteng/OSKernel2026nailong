@@ -1070,9 +1070,12 @@ impl FileState {
             ((u32::from(self.slot_generations[self.active]) + 1) % procfs::FD_GENERATIONS) as u8;
         for exe in self.proc.drop_executable(self.active) {
             self.collect_dentry(exe.entry, exe.inode);
+            self.release_detached(exe.mount);
         }
         self.collect(cwd.inode);
         self.collect(root.inode);
+        self.release_detached(cwd.mount);
+        self.release_detached(root.mount);
     }
 
     /// Resolve against this process's cwd and read the complete image without
@@ -1141,6 +1144,11 @@ impl FileState {
     #[cfg(test)]
     pub(crate) fn reset<R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, cwd: u32) {
         self.start_case(fs, cwd, None).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mount_resources(&self) -> (usize, usize, usize) {
+        (self.contexts.len(), self.instances.len(), self.tmpfs.len())
     }
 
     #[cfg(test)]
@@ -3615,6 +3623,7 @@ impl FileState {
         let old = self.processes[self.active].cwd;
         self.processes[self.active].cwd = meta.path();
         self.collect(old.inode);
+        self.release_detached(old.mount);
         Ok(0)
     }
 
@@ -3633,6 +3642,7 @@ impl FileState {
             mount: file.mount,
         };
         self.collect(old.inode);
+        self.release_detached(old.mount);
         Ok(0)
     }
 
@@ -3648,6 +3658,7 @@ impl FileState {
         // implementation must check directory search and CAP_SYS_CHROOT here.
         let old_root = core::mem::replace(&mut self.processes[table].root, directory.path());
         self.collect(old_root.inode);
+        self.release_detached(old_root.mount);
         Ok(0)
     }
 

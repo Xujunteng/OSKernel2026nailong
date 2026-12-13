@@ -239,5 +239,6 @@ impl FileState {
             self.collect_overlay(source.logical);
             self.collect_overlay(held.name.parent);
         }
+        self.release_detached(held.path.mount);
     }
 }
