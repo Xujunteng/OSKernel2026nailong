@@ -5,6 +5,8 @@ use crate::linux_credentials::{Access, Credentials};
 use core::{cell::RefCell, num::NonZeroU16, time::Duration};
 #[path = "vfs/coredump.rs"]
 mod coredump;
+#[path = "../../../common/linux_accounts.rs"]
+mod accounts;
 #[path = "vfs/dir_index.rs"]
 mod dir_index;
 #[path = "vfs/epoll.rs"]
@@ -580,7 +582,7 @@ impl FileState {
         cwd: u32,
         workspace: Option<&'static str>,
     ) -> core::result::Result<(), ext4::Error> {
-        self.start_with_config(fs, cwd, workspace, &[])
+        self.start_with_config(fs, cwd, workspace, accounts::ETC_FILES)
     }
 
     // Each item names one public file directly under /etc. Only a fresh
@@ -653,15 +655,15 @@ impl FileState {
                     }
                 }
             }
-            if let Err(error) = self.seed_config(fs, files) {
-                self.ram.borrow_mut().reset();
-                return Err(error);
-            }
             if need_tmp {
                 self.ram
                     .borrow_mut()
                     .add(ext4::ROOT, b"tmp", 0o041777, None)
                     .map_err(|_| ext4::Error::Io)?;
+            }
+            if let Err(error) = self.seed_config(fs, files) {
+                self.ram.borrow_mut().reset();
+                return Err(error);
             }
         }
         if workspace.is_some() && workspace == self.workspace {

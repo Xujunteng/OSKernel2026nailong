@@ -5126,3 +5126,58 @@ fn mount_and_noatime_capabilities() {
     f.credentials.effective = linux_credentials::CAP_SYS_ADMIN;
     assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn account_workspace_dac() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let original = image.0.clone();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let cwd = -100isize as usize;
+    let ws = Some("accounts");
+    f.start_case(&mut fs, ext4::ROOT, ws).unwrap();
+    f.credentials.uid.fs = 65534;
+    f.credentials.gid.fs = 65534;
+    f.credentials.effective = 0;
+    for (name, fields) in [("passwd", 7), ("group", 4)] {
+        HostUser::store(16, format!("/etc/{name}\0").as_bytes()).unwrap();
+        let mut call = |id, args| f.syscall::<HostUser, _>(&mut fs, id, args);
+        assert_eq!(call(56, [cwd, 16, 513, 0, 0, 0]), -13);
+        assert_eq!(call(35, [cwd, 16, 0, 0, 0, 0]), -13);
+        assert_eq!(call(56, [cwd, 16, 0, 0, 0, 0]), 3);
+        assert_eq!(call(80, [3, 256, 0, 0, 0, 0]), 0);
+        let n = call(63, [3, 512, 256, 0, 0, 0]);
+        assert!(n > 0);
+        USER.with_borrow(|m| {
+            assert_eq!(&m[272..276], &0o100644u32.to_le_bytes());
+            assert_eq!(&m[280..288], &[0; 8]);
+            let text = std::str::from_utf8(&m[512..512 + n as usize]).unwrap();
+            for (user, id) in [("root", "0"), ("nobody", "65534")] {
+                let row = text
+                    .lines()
+                    .find(|r| r.split(':').next() == Some(user))
+                    .unwrap();
+                let columns: Vec<_> = row.split(':').collect();
+                assert_eq!(columns.len(), fields);
+                assert_eq!(columns[2], id);
+                if fields == 7 {
+                    assert_eq!(columns[3], id);
+                }
+            }
+        });
+        assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
+    }
+    f.credentials = linux_credentials::Credentials::ROOT;
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 35, [cwd, 16, 0, 0, 0, 0]),
+        0
+    );
+    f.start_case(&mut fs, ext4::ROOT, ws).unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 16, 0, 0, 0, 0]),
+        -2
+    );
+    assert_eq!(image.0, original);
+}

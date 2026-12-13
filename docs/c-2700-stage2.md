@@ -527,3 +527,9 @@
 
 - #60 2dd2300，common/linux_credentials.rs 的既有能力集增加 CAP_SYS_ADMIN，vfs.rs 在 mount 和 umount 入口核对。F_SETFL 首次启用 O_NOATIME 与 open 共用属主或 CAP_FOWNER 检查。
 - mount_and_noatime_capabilities 通过，RV 与 LA official 离线 Clippy 通过。此分支未引入 #59，能力位扩展需 B 评审。
+
+## 阶段二十三 C · 系统账号
+
+在 feat/c-vfs-accounts 从 9b2d7aa 接续。bdeb867 保留 B #60 的 5103a3f 作者与出处，os/src/disk/vfs.rs 共享入口直接使用 common/linux_accounts.rs 的 ETC_FILES，并仅同步 c0eb7da 的配置安装顺序。新 RAM 工作区补齐缺少的完整文件，保留盘上条目和符号链接。未引入其他 #54 后续功能。
+
+tests/ext4_host.rs 的 account_workspace_dac 通过，覆盖两个账号及主组、0:0/0644、降权读写和删除、同工作区不重建、镜像字节不变。QEMU 9.2.1 默认固件串口为 OpenSBI v1.5.1（未使用宿主安装的 1.7）。pre-20250615 RV musl 原题 access01、getgid01、setfsgid01、setfsuid01、setresgid01 均 verified、退出 0，无 TFAIL/TBROK。证据在本地 build/c-accounts-5103a3f/rv/serial.log。未跑 LA 或 glibc，待 B 复核能力位与共享表接续。
