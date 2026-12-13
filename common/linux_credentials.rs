@@ -20,15 +20,16 @@ const CAP_SYS_PTRACE: u32 = 1 << 19;
 pub(crate) const CAP_SYS_ADMIN: u32 = 1 << 21;
 pub(crate) const CAP_SYS_RESOURCE: u32 = 1 << 24;
 pub(crate) const CAP_MKNOD: u32 = 1 << 27;
-const FS_CAPS: u32 = CAP_CHOWN | CAP_DAC_OVERRIDE | CAP_DAC_READ_SEARCH | CAP_FOWNER | CAP_FSETID;
+// Linux CAP_FS_MASK includes device creation, but not mount administration.
+const FS_CAPS: u32 =
+    CAP_CHOWN | CAP_DAC_OVERRIDE | CAP_DAC_READ_SEARCH | CAP_FOWNER | CAP_FSETID | CAP_MKNOD;
 const SUPPORTED: u32 = FS_CAPS
     | CAP_SETGID
     | CAP_SETUID
     | CAP_SYS_CHROOT
     | CAP_SYS_PTRACE
     | CAP_SYS_ADMIN
-    | CAP_SYS_RESOURCE
-    | CAP_MKNOD;
+    | CAP_SYS_RESOURCE;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Ids {
@@ -493,6 +494,25 @@ mod tests {
         assert_eq!(c.groups(), &[7, 12]);
         assert_eq!(change(&mut c, 151, 0, 0, 0), Ok(99));
         assert!(c.capable(CAP_DAC_OVERRIDE));
+    }
+
+    #[test]
+    fn fsuid_drops_mknod_but_never_grants_unpermitted_caps() {
+        let mut c = Credentials::ROOT;
+        let original = c;
+        assert!(c.capable(CAP_MKNOD | CAP_SYS_ADMIN));
+        assert_eq!(change(&mut c, 151, 1001, 0, 0), Ok(0));
+        assert!(!c.capable(CAP_MKNOD));
+        assert!(c.capable(CAP_SYS_ADMIN));
+        assert_eq!(c.permitted, original.permitted);
+        assert_eq!(change(&mut c, 151, 0, 0, 0), Ok(1001));
+        assert_eq!(c, original);
+
+        c.permitted &= !CAP_MKNOD;
+        c.effective &= !(CAP_MKNOD | CAP_SYS_ADMIN);
+        assert_eq!(change(&mut c, 151, 1001, 0, 0), Ok(0));
+        assert_eq!(change(&mut c, 151, 0, 0, 0), Ok(1001));
+        assert_eq!(c.effective & (CAP_MKNOD | CAP_SYS_ADMIN), 0);
     }
 
     #[test]
