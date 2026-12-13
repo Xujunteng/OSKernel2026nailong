@@ -1042,6 +1042,11 @@ pub(super) fn past_eof_fault(address: usize, ecode: usize) -> bool {
     })
 }
 
+/// Report a logical mapping even when its leaf is deferred or inaccessible.
+pub(super) fn contains_mapping(address: usize) -> bool {
+    with_vm(|vm| vm.layouts[vm.active].page_prot(address).is_some())
+}
+
 pub(super) fn shared_page(address: usize) -> bool {
     with_vm(|vm| vm.layouts[vm.active].page_shared(address))
 }

@@ -68,6 +68,7 @@ enum State {
         remaining: usize,
     },
     PipeWait(u64),
+    LocalIoWait(crate::vfs::LocalFdWait),
     RecordLockWait(u64),
     LeaseWait {
         seen: u64,
@@ -423,6 +424,7 @@ impl<'a> Tasks<'a> {
                 | State::Sleeping(_)
                 | State::ClockSleep { .. }
                 | State::PipeWait(_)
+                | State::LocalIoWait(_)
                 | State::RecordLockWait(_)
                 | State::LeaseWait { .. }
                 | State::SignalSuspend { .. }
@@ -498,7 +500,12 @@ impl<'a> Tasks<'a> {
             return Some(Dispatch {
                 slot,
                 queue: DispatchQueue::Other,
-                preempt: true,
+                // A signal to another process must not cost the sender an
+                // entire ordinary rotation for each kill(2). Keep the current
+                // bounded slice, unless a FIFO task or group exit needs it.
+                preempt: self.slots[slot].group == self.slots[self.active].group
+                    || self.slots[self.active].scheduling.priority != 0
+                    || self.next_fifo_ready().is_some(),
                 deadline: u64::MAX,
             });
         }
@@ -625,6 +632,12 @@ impl<'a> Tasks<'a> {
                     }
                 }
                 State::PipeWait(seen) | State::RecordLockWait(seen) => seen != io_generation,
+                State::LocalIoWait(mut wait) => {
+                    // Unrelated pipes must not put this waiter back on the run queue.
+                    let ready = wait.changed(files);
+                    task.state = State::LocalIoWait(wait);
+                    ready
+                }
                 State::LeaseWait { seen, deadline } => seen != io_generation || deadline <= now,
                 _ => false,
             };
@@ -1093,13 +1106,7 @@ pub(super) fn run(
                 let code = (args[0] & 0xff) as i32;
                 (Stop::Exit(code), code << 8)
             } else {
-                crate::println!(
-                    "\n[la-firstcase] user fault ecode={} pc={:#x} badv={:#x}",
-                    event.code,
-                    task.context.pc,
-                    event.badv
-                );
-                let signal = match event.code {
+                let mut signal = match event.code {
                     ecode if suite_vm::past_eof_fault(event.badv, ecode) => 7,
                     8 | 9 => 7,   // address/alignment error: SIGBUS
                     12 => 5,      // breakpoint: SIGTRAP
@@ -1107,8 +1114,29 @@ pub(super) fn run(
                     18 => 8,      // floating-point exception: SIGFPE
                     _ => 11,      // page or permission fault: SIGSEGV
                 };
+                if matches!(event.code, 1..=7) {
+                    let code = if signal == 7
+                        || space.contains_user_page(event.badv & !(PAGE_SIZE - 1))
+                        || suite_vm::contains_mapping(event.badv)
+                    {
+                        2 // BUS_ADRERR for past EOF, SEGV_ACCERR for an existing mapping.
+                    } else {
+                        1 // SEGV_MAPERR
+                    };
+                    match tasks.deliver_memory_fault(signal, code, event.badv) {
+                        Ok(()) => continue,
+                        Err(fatal) => signal = fatal,
+                    }
+                }
+                crate::println!(
+                    "\n[la-firstcase] user fault ecode={} pc={:#x} badv={:#x}",
+                    event.code,
+                    tasks.slots[active].context.pc,
+                    event.badv
+                );
                 (Stop::Fault, signal)
             };
+            let task = &tasks.slots[active];
             if task.id.pid == root.pid {
                 root_session = task.sid;
                 root_stop = Some(stop);
@@ -1542,6 +1570,8 @@ pub(super) fn run(
                             seen: generation,
                             deadline: constant_clock::ticks().saturating_add(ticks),
                         }
+                    } else if let Some(wait) = fs.descriptors.local_io_wait(id, args[0]) {
+                        State::LocalIoWait(wait)
                     } else {
                         State::PipeWait(generation)
                     };

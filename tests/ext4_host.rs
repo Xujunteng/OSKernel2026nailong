@@ -5996,3 +5996,43 @@ fn mounted_device_identity() {
         assert!(text.contains("3 1 252:17 / /tmp/m ro - vfat /dev/vdb1 ro"));
     });
 }
+
+#[test]
+fn local_reads_follow_the_owners_pipe_and_stream_until_data_or_eof() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(2).unwrap();
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 59, [0; 6]), 0);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 199, [1, 1, 0, 16, 0, 0]),
+        0
+    );
+    files.fork_process(2, 3).unwrap();
+    let mut pipe = files.local_io_wait(65, 3).unwrap();
+    let mut stream = files.local_io_wait(207, 5).unwrap();
+    assert!(files.local_io_wait(206, 5).is_some());
+    assert!(files.local_io_wait(64, 4).is_none());
+    assert!(files.local_io_wait(63, 0).is_none());
+    files.select_process(3).unwrap();
+    HostUser::store(200, b"r").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [4, 200, 1, 0, 0, 0]),
+        1
+    );
+    assert!(pipe.changed(&files));
+    assert!(!stream.changed(&files));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [6, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert!(!stream.changed(&files));
+    files.select_process(2).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [6, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert!(stream.changed(&files));
+}

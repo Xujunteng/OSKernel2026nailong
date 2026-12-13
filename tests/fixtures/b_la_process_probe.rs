@@ -5,6 +5,9 @@
 
 use core::arch::asm;
 
+#[path = "a_la_page_signal.rs"]
+mod page_signal;
+
 const SET_TID: usize = 0x0100_0000;
 const CLEAR_TID: usize = 0x0020_0000;
 const SIGCHLD: usize = 17;
@@ -441,6 +444,7 @@ extern "C" fn _start() -> ! {
         sys(64, [1, marker.as_ptr() as usize, marker.len(), 0, 0, 0]) == marker.len() as isize,
         12,
     );
+    page_signal::verify();
     exit(0);
 }
 
