@@ -37,7 +37,10 @@ impl FileState {
             Err(ENOENT) => (),
             Err(error) => return Err(error),
         }
+        // Linux vfs_mknod() exempts character device 0:0 (WHITEOUT_DEV) from CAP_MKNOD.
+        let is_whiteout = kind == 0o020000 && device == 0;
         if matches!(kind, 0o020000 | 0o060000)
+            && !is_whiteout
             && !self
                 .credentials
                 .capable(crate::linux_credentials::CAP_MKNOD)

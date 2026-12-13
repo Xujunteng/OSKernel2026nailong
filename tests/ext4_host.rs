@@ -4991,6 +4991,53 @@ fn creation_identity_and_open_dac() {
 }
 
 #[test]
+fn mknod_whiteout_char_zero_does_not_require_cap_mknod() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/chr\0").unwrap();
+    HostUser::store(32, b"/tmp/blk\0").unwrap();
+    HostUser::store(48, b"/tmp/blk0\0").unwrap();
+    HostUser::store(64, b"/tmp/whiteout\0").unwrap();
+    HostUser::store(80, b"/etc/whiteout\0").unwrap();
+    HostUser::store(96, b"/tmp/pipe\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    f.credentials.uid.fs = 51;
+    f.credentials.gid.fs = 61;
+    f.credentials.effective = 0;
+    // Ordinary char/block devices and block device 0:0 still require CAP_MKNOD.
+    assert_eq!(call!(33, [cwd, 16, 0o020600, 0x103, 0, 0]), -1);
+    assert_eq!(call!(33, [cwd, 32, 0o060600, 0x801, 0, 0]), -1);
+    assert_eq!(call!(33, [cwd, 48, 0o060600, 0, 0, 0]), -1);
+    // Character device 0:0 (whiteout) is exempt from CAP_MKNOD, while keeping
+    // parent DAC, EEXIST, ownership, and device metadata intact.
+    assert_eq!(call!(33, [cwd, 64, 0o020600, 0, 0, 0]), 0);
+    assert_eq!(call!(33, [cwd, 64, 0o020600, 0, 0, 0]), -17);
+    assert_eq!(call!(79, [cwd, 64, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(&m[272..276], &0o020600u32.to_le_bytes());
+        assert_eq!(&m[280..284], &51u32.to_le_bytes());
+        assert_eq!(&m[284..288], &61u32.to_le_bytes());
+        assert_eq!(&m[288..296], &0u64.to_le_bytes());
+    });
+    assert_eq!(call!(33, [cwd, 80, 0o020600, 0, 0, 0]), -13);
+    assert_eq!(call!(33, [cwd, 96, 0o010600, 0, 0, 0]), 0);
+    // With CAP_MKNOD, ordinary char/block devices and block 0:0 succeed.
+    f.credentials.effective = linux_credentials::CAP_MKNOD;
+    assert_eq!(call!(33, [cwd, 16, 0o020600, 0x103, 0, 0]), 0);
+    assert_eq!(call!(33, [cwd, 32, 0o060600, 0x801, 0, 0]), 0);
+    assert_eq!(call!(33, [cwd, 48, 0o060600, 0, 0, 0]), 0);
+}
+
+#[test]
 fn attribute_ownership() {
     use vfs::User;
     let mut image = sample();
