@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Kernel views for mounts, managed memory, live tasks and sysctls.
-use super::{ENOENT, FIRST_INODE, MAX_FILE_TABLES, Metadata, PROC_PID_MAX, Result, ext4};
-use super::{ExecIdentity, FileState};
+use super::{
+    EISDIR, ENAMETOOLONG, ENOENT, FIRST_INODE, MAX_FDS, MAX_FILE_TABLES, MAX_PATH, Metadata,
+    O_CLOEXEC, O_PATH, Object, PROC_PID_MAX, Result, ext4, fat, rtc, runtime,
+};
+use super::{ExecIdentity, Ext4, FileState, ReadAt};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -18,6 +21,11 @@ const FS: u32 = CPUINFO - 1;
 pub(super) const PIPE_MAX_SIZE: u32 = FS - 1;
 pub(super) const PIPE_USER_PAGES_SOFT: u32 = PIPE_MAX_SIZE - 1;
 pub(super) const LEASE_BREAK_TIME: u32 = PIPE_USER_PAGES_SOFT - 1;
+const VERSION: u32 = LEASE_BREAK_TIME - 1;
+const INOTIFY_DIR: u32 = VERSION - 1;
+const INOTIFY_MAX_QUEUED: u32 = INOTIFY_DIR - 1;
+const INOTIFY_MAX_INSTANCES: u32 = INOTIFY_MAX_QUEUED - 1;
+const INOTIFY_MAX_WATCHES: u32 = INOTIFY_MAX_INSTANCES - 1;
 // Boot-global sticky flags. Resetting the test workspace does not clear them.
 static TAINT: AtomicUsize = AtomicUsize::new(0);
 // Per-case resettable filesystem sysctls matching Linux defaults.
@@ -27,33 +35,134 @@ const DEFAULT_LEASE_BREAK_TIME: usize = 45;
 static PIPE_MAX_SIZE_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_PIPE_MAX_SIZE);
 static PIPE_USER_PAGES_SOFT_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_PIPE_USER_PAGES_SOFT);
 static LEASE_BREAK_TIME_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_LEASE_BREAK_TIME);
-// Reserve one directory and five entries for each valid PID. The range
+// Reserve one directory and its entries for each valid PID. The range
 // depends on the PID limit, independently of the open file-table capacity.
-const STRIDE: u32 = 6;
-pub(super) const FIRST: u32 = LEASE_BREAK_TIME - STRIDE * (PROC_PID_MAX as u32 - 1);
+const STRIDE: u32 = 12;
+const VM: u32 = INOTIFY_MAX_WATCHES - 1;
+const DROP_CACHES: u32 = VM - 1;
+const PID_FIRST: u32 = DROP_CACHES - STRIDE * (PROC_PID_MAX as u32 - 1);
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
 const EXE: u32 = 3;
 const STATUS: u32 = 4;
 const PID_MOUNTS: u32 = 5;
+const CWD: u32 = 6;
+const ROOT_LINK: u32 = 7;
+const FD_DIR: u32 = 8;
+const FDINFO_DIR: u32 = 9;
+const MAPS: u32 = 10;
+const MOUNTINFO: u32 = 11;
+pub(super) const FD_GENERATIONS: u32 = 64;
+const FD_TABLE_SPAN: u32 = MAX_FILE_TABLES as u32 * FD_GENERATIONS * MAX_FDS as u32;
+const FD_ENTRY_FIRST: u32 = PID_FIRST - FD_TABLE_SPAN;
+const FDINFO_ENTRY_FIRST: u32 = FD_ENTRY_FIRST - FD_TABLE_SPAN;
+pub(super) const FIRST: u32 = FDINFO_ENTRY_FIRST;
+
+const _: () = assert!(FIRST > 1 << 24);
 
 pub(super) fn is_proc(inode: u32) -> bool {
     (FIRST..=MOUNTS).contains(&inode)
 }
 
 fn dir_inode(pid: u32) -> u32 {
-    FIRST + STRIDE * (pid - 1)
+    PID_FIRST + STRIDE * (pid - 1)
+}
+
+fn pid_entry(inode: u32) -> Option<(u32, u32)> {
+    let index = inode.checked_sub(PID_FIRST)?;
+    if inode >= DROP_CACHES {
+        return None;
+    }
+    Some((index / STRIDE + 1, index % STRIDE))
+}
+
+fn fd_entry_inode(table: usize, generation: u8, fd: usize) -> u32 {
+    FD_ENTRY_FIRST
+        + (table as u32 * FD_GENERATIONS + u32::from(generation)) * MAX_FDS as u32
+        + fd as u32
+}
+
+fn fdinfo_entry_inode(table: usize, generation: u8, fd: usize) -> u32 {
+    FDINFO_ENTRY_FIRST
+        + (table as u32 * FD_GENERATIONS + u32::from(generation)) * MAX_FDS as u32
+        + fd as u32
+}
+
+pub(super) fn decode_fd_entry(inode: u32) -> Option<(usize, u8, usize)> {
+    let index = inode.checked_sub(FD_ENTRY_FIRST)?;
+    if inode >= PID_FIRST {
+        return None;
+    }
+    let fd = (index % MAX_FDS as u32) as usize;
+    let slot_gen = index / MAX_FDS as u32;
+    let generation = (slot_gen % FD_GENERATIONS) as u8;
+    let table = (slot_gen / FD_GENERATIONS) as usize;
+    Some((table, generation, fd))
+}
+
+pub(super) fn decode_fdinfo_entry(inode: u32) -> Option<(usize, u8, usize)> {
+    let index = inode.checked_sub(FDINFO_ENTRY_FIRST)?;
+    if inode >= FD_ENTRY_FIRST {
+        return None;
+    }
+    let fd = (index % MAX_FDS as u32) as usize;
+    let slot_gen = index / MAX_FDS as u32;
+    let generation = (slot_gen % FD_GENERATIONS) as u8;
+    let table = (slot_gen / FD_GENERATIONS) as usize;
+    Some((table, generation, fd))
+}
+
+pub(super) fn cwd_pid(inode: u32) -> Option<u32> {
+    pid_entry(inode).and_then(|(pid, entry)| (entry == CWD).then_some(pid))
+}
+
+pub(super) fn root_link_pid(inode: u32) -> Option<u32> {
+    pid_entry(inode).and_then(|(pid, entry)| (entry == ROOT_LINK).then_some(pid))
 }
 
 pub(super) fn is_mounts(inode: u32) -> bool {
-    inode == MOUNTS
-        || (FIRST..LEASE_BREAK_TIME).contains(&inode) && (inode - FIRST) % STRIDE == PID_MOUNTS
+    inode == MOUNTS || matches!(pid_entry(inode), Some((_, PID_MOUNTS)))
+}
+
+pub(super) fn maps_pid(inode: u32) -> Option<u32> {
+    pid_entry(inode).and_then(|(pid, entry)| (entry == MAPS).then_some(pid))
+}
+
+fn mounts_pid(inode: u32) -> Option<u32> {
+    pid_entry(inode).and_then(|(pid, entry)| (entry == PID_MOUNTS).then_some(pid))
+}
+
+pub(super) fn mountinfo_pid(inode: u32) -> Option<u32> {
+    pid_entry(inode).and_then(|(pid, entry)| (entry == MOUNTINFO).then_some(pid))
+}
+
+fn parse_fd_name(name: &[u8]) -> Option<usize> {
+    if name.is_empty() || (name.len() > 1 && name[0] == b'0') {
+        return None;
+    }
+    let mut value = 0usize;
+    for &byte in name {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value
+            .checked_mul(10)?
+            .checked_add(usize::from(byte - b'0'))?;
+    }
+    (value < MAX_FDS).then_some(value)
 }
 
 pub(super) fn is_writable_sysctl(inode: u32) -> bool {
     matches!(
         inode,
-        TAINTED | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | LEASE_BREAK_TIME
+        TAINTED
+            | DROP_CACHES
+            | PIPE_MAX_SIZE
+            | PIPE_USER_PAGES_SOFT
+            | LEASE_BREAK_TIME
+            | INOTIFY_MAX_QUEUED
+            | INOTIFY_MAX_INSTANCES
+            | INOTIFY_MAX_WATCHES
     )
 }
 
@@ -200,6 +309,30 @@ struct StatBuffer<'a> {
     len: usize,
 }
 
+// Stream bytes from a generated proc file at the open description's offset.
+pub(super) struct ProcOutput<'a> {
+    pub(super) offset: u64,
+    pub(super) output: &'a mut [u8],
+    pub(super) len: usize,
+}
+
+impl ProcOutput<'_> {
+    pub(super) fn append(&mut self, bytes: &[u8]) {
+        let skip = self.offset.min(bytes.len() as u64) as usize;
+        self.offset -= skip as u64;
+        let count = (bytes.len() - skip).min(self.output.len() - self.len);
+        self.output[self.len..self.len + count].copy_from_slice(&bytes[skip..skip + count]);
+        self.len += count;
+    }
+}
+
+impl Write for ProcOutput<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.append(text.as_bytes());
+        Ok(())
+    }
+}
+
 impl StatBuffer<'_> {
     fn append(&mut self, bytes: &[u8]) {
         let end = self.len + bytes.len();
@@ -222,9 +355,18 @@ impl fmt::Write for StatBuffer<'_> {
 struct RunningImage {
     pid: u32,
     exe: Option<ExecIdentity>,
+    interpreter: Option<ExecIdentity>,
 }
 impl RunningImage {
-    const EMPTY: Self = Self { pid: 0, exe: None };
+    const EMPTY: Self = Self {
+        pid: 0,
+        exe: None,
+        interpreter: None,
+    };
+
+    fn objects(&self) -> impl Iterator<Item = ExecIdentity> + use<> {
+        [self.exe, self.interpreter].into_iter().flatten()
+    }
 }
 pub(super) struct Processes {
     supervisor: Process,
@@ -276,21 +418,24 @@ impl Processes {
         name: &[u8],
         has_memory: bool,
         current_pid: u32,
+        has_table_pid: impl Fn(u32) -> bool,
     ) -> Result<u32> {
+        let live_pid = |pid: u32| self.has_pid(pid) || has_table_pid(pid);
         if parent == ROOT {
             return match name {
                 b".." => Ok(ext4::ROOT),
                 b"mounts" => Ok(MOUNTS),
                 b"cpuinfo" => Ok(CPUINFO),
+                b"version" => Ok(VERSION),
                 b"sys" => Ok(SYS),
-                b"self" if self.has_pid(current_pid) => Ok(SELF),
+                b"self" if live_pid(current_pid) => Ok(SELF),
                 b"meminfo" if has_memory => Ok(MEMINFO),
                 [b'1'..=b'9', ..] => {
                     let pid = core::str::from_utf8(name)
                         .ok()
                         .and_then(|s| s.parse().ok())
                         .ok_or(ENOENT)?;
-                    self.has_pid(pid).then(|| dir_inode(pid)).ok_or(ENOENT)
+                    live_pid(pid).then(|| dir_inode(pid)).ok_or(ENOENT)
                 }
                 _ => Err(ENOENT),
             };
@@ -300,6 +445,14 @@ impl Processes {
                 b".." => Ok(ROOT),
                 b"kernel" => Ok(KERNEL),
                 b"fs" => Ok(FS),
+                b"vm" => Ok(VM),
+                _ => Err(ENOENT),
+            };
+        }
+        if parent == VM {
+            return match name {
+                b".." => Ok(SYS),
+                b"drop_caches" => Ok(DROP_CACHES),
                 _ => Err(ENOENT),
             };
         }
@@ -317,16 +470,36 @@ impl Processes {
                 b"pipe-max-size" => Ok(PIPE_MAX_SIZE),
                 b"pipe-user-pages-soft" => Ok(PIPE_USER_PAGES_SOFT),
                 b"lease-break-time" => Ok(LEASE_BREAK_TIME),
+                b"inotify" => Ok(INOTIFY_DIR),
+                _ => Err(ENOENT),
+            };
+        }
+        if parent == INOTIFY_DIR {
+            return match name {
+                b".." => Ok(FS),
+                b"max_queued_events" => Ok(INOTIFY_MAX_QUEUED),
+                b"max_user_instances" => Ok(INOTIFY_MAX_INSTANCES),
+                b"max_user_watches" => Ok(INOTIFY_MAX_WATCHES),
                 _ => Err(ENOENT),
             };
         }
         // lookup's caller already resolved the parent to a live directory.
+        let (pid, entry) = pid_entry(parent).ok_or(ENOENT)?;
+        if entry != 0 {
+            return Err(ENOENT);
+        }
         match name {
             b".." => Ok(ROOT),
             b"exe" if self.executable(parent + EXE).is_some() => Ok(parent + EXE),
             b"mounts" => Ok(parent + PID_MOUNTS),
+            b"cwd" if has_table_pid(pid) => Ok(parent + CWD),
+            b"root" if live_pid(pid) => Ok(parent + ROOT_LINK),
+            b"fd" if has_table_pid(pid) => Ok(parent + FD_DIR),
+            b"fdinfo" if has_table_pid(pid) => Ok(parent + FDINFO_DIR),
+            b"maps" if has_table_pid(pid) => Ok(parent + MAPS),
+            b"mountinfo" if has_table_pid(pid) => Ok(parent + MOUNTINFO),
             b"stat" | b"status" | b"cmdline"
-                if let Ok(task) = self.task((parent - FIRST) / STRIDE + 1)
+                if let Ok(task) = self.task(pid)
                     && task.stat.state != 0
                     && (name != b"cmdline" || self.has_cmdline(task)) =>
             {
@@ -345,25 +518,34 @@ impl Processes {
         &self,
         inode: u32,
         buf: &'a mut [u8; 10],
+        has_table_pid: impl Fn(u32) -> bool,
     ) -> Result<(&'a [u8], u32)> {
         match inode {
             ROOT => return Ok((b"proc", ext4::ROOT)),
             SYS => return Ok((b"sys", ROOT)),
             KERNEL => return Ok((b"kernel", SYS)),
             FS => return Ok((b"fs", SYS)),
+            VM => return Ok((b"vm", SYS)),
+            INOTIFY_DIR => return Ok((b"inotify", FS)),
             _ => {}
         }
-        let pid = (inode - FIRST) / STRIDE + 1;
-        self.has_pid(pid).then_some(()).ok_or(ENOENT)?;
-        Ok((decimal(pid, buf), ROOT))
+        let (pid, entry) = pid_entry(inode).ok_or(ENOENT)?;
+        if !(self.has_pid(pid) || has_table_pid(pid)) {
+            return Err(ENOENT);
+        }
+        match entry {
+            0 => Ok((decimal(pid, buf), ROOT)),
+            FD_DIR if has_table_pid(pid) => Ok((b"fd", dir_inode(pid))),
+            FDINFO_DIR if has_table_pid(pid) => Ok((b"fdinfo", dir_inode(pid))),
+            _ => Err(ENOENT),
+        }
     }
 
     pub(super) fn executable(&self, inode: u32) -> Option<ExecIdentity> {
-        let index = inode.checked_sub(FIRST)?;
-        if inode >= LEASE_BREAK_TIME || index % STRIDE != EXE {
+        let (pid, entry) = pid_entry(inode)?;
+        if entry != EXE {
             return None;
         }
-        let pid = index / STRIDE + 1;
         self.images.iter().find(|image| image.pid == pid)?.exe
     }
 
@@ -371,20 +553,21 @@ impl Processes {
         &self,
         inode: u32,
         current_pid: u32,
+        has_live_pid: bool,
         output: &mut [u8],
     ) -> Option<Result<usize>> {
         if inode != SELF {
             return None;
         }
         let mut number = [0; 10];
-        if !self.has_pid(current_pid) {
+        if !has_live_pid {
             return Some(Err(ENOENT));
         }
         let value = decimal(current_pid, &mut number);
         Some(
             output
                 .get_mut(..value.len())
-                .ok_or(super::ENAMETOOLONG)
+                .ok_or(ENAMETOOLONG)
                 .map(|dst| {
                     dst.copy_from_slice(value);
                     value.len()
@@ -395,22 +578,20 @@ impl Processes {
     pub(super) fn keeps_image(&self, check: impl Fn(u32) -> bool) -> bool {
         self.images
             .iter()
-            .filter_map(|task| task.exe)
+            .flat_map(RunningImage::objects)
             .any(|exe| check(exe.inode))
     }
 
     pub(super) fn keeps_dentry(&self, entry: super::ram::Entry) -> bool {
         self.images
             .iter()
-            .filter_map(|task| task.exe)
+            .flat_map(RunningImage::objects)
             .any(|exe| exe.entry == Some(entry))
     }
 
     pub(super) fn inherit_executable(&mut self, parent: usize, child: usize, pid: usize) {
-        if let Some(exe) = self.images[parent].exe {
-            self.images[child].exe = Some(exe);
-            self.bind_executable(child, pid);
-        }
+        self.images[child] = self.images[parent];
+        self.bind_executable(child, pid);
     }
 
     pub(super) fn bind_executable(&mut self, slot: usize, pid: usize) {
@@ -419,27 +600,57 @@ impl Processes {
         }
     }
 
-    pub(super) fn drop_executable(&mut self, slot: usize) -> Option<ExecIdentity> {
-        let exe = self.images[slot].exe.take()?;
-        self.images[slot].pid = 0;
-        Some(exe)
+    pub(super) fn drop_executable(
+        &mut self,
+        slot: usize,
+    ) -> impl Iterator<Item = ExecIdentity> + use<> {
+        core::mem::replace(&mut self.images[slot], RunningImage::EMPTY).objects()
     }
 
-    pub(super) fn metadata(&self, inode: u32) -> Result<Metadata> {
+    pub(super) fn image_mapping(
+        &self,
+        table: usize,
+        object: super::maps::MapObject,
+    ) -> Option<ExecIdentity> {
+        match object {
+            super::maps::MapObject::Executable => self.images[table].exe,
+            super::maps::MapObject::Interpreter => self.images[table].interpreter,
+            _ => None,
+        }
+    }
+
+    pub(super) fn metadata(
+        &self,
+        inode: u32,
+        has_table_pid: impl Fn(u32) -> bool,
+    ) -> Result<Metadata> {
         let (mode, links, size) = match inode {
             ROOT => (0o40555, 3, 0),
-            SYS => (0o40555, 4, 0),
-            KERNEL | FS => (0o40555, 2, 0),
-            MOUNTS | MEMINFO | PID_MAX | CPUINFO => (0o100444, 1, 0),
-            TAINTED | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | LEASE_BREAK_TIME => (0o100644, 1, 0),
+            SYS => (0o40555, 5, 0),
+            DROP_CACHES => (0o100200, 1, 0),
+            KERNEL | FS | VM | INOTIFY_DIR => (0o40555, 2, 0),
+            MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION => (0o100444, 1, 0),
+            TAINTED
+            | PIPE_MAX_SIZE
+            | PIPE_USER_PAGES_SOFT
+            | LEASE_BREAK_TIME
+            | INOTIFY_MAX_QUEUED
+            | INOTIFY_MAX_INSTANCES
+            | INOTIFY_MAX_WATCHES => (0o100644, 1, 0),
             SELF => (0o120777, 1, 0),
             _ if self.executable(inode).is_some() => (0o120777, 1, 0),
             _ => {
-                let pid = (inode - FIRST) / STRIDE + 1;
-                let entry = (inode - FIRST) % STRIDE;
-                if entry == 0 && self.has_pid(pid) {
+                let (pid, entry) = pid_entry(inode).ok_or(ENOENT)?;
+                let has_table = has_table_pid(pid);
+                let live = self.has_pid(pid) || has_table;
+                if entry == 0 && live {
                     (0o40555, 2, 0)
-                } else if (entry == PID_MOUNTS && self.has_pid(pid))
+                } else if matches!(entry, FD_DIR | FDINFO_DIR) && has_table {
+                    (0o40500, 2, 0)
+                } else if (entry == CWD && has_table) || (entry == ROOT_LINK && live) {
+                    (0o120777, 1, 0)
+                } else if (entry == PID_MOUNTS && live)
+                    || (matches!(entry, MAPS | MOUNTINFO) && has_table)
                     || self.task(pid).is_ok_and(|task| {
                         task.stat.state != 0
                             && match entry {
@@ -477,16 +688,23 @@ impl Processes {
         output: &mut [u8],
         memory: impl FnOnce() -> super::memory::MemoryPages,
     ) -> Result<usize> {
+        if inode == DROP_CACHES {
+            return Err(-13);
+        }
         let mut text = [0; 512]; // Bounded proc records, including one online CPU.
         let data = if matches!(
             inode,
             MEMINFO
                 | CPUINFO
+                | VERSION
                 | PID_MAX
                 | TAINTED
                 | PIPE_MAX_SIZE
                 | PIPE_USER_PAGES_SOFT
                 | LEASE_BREAK_TIME
+                | INOTIFY_MAX_QUEUED
+                | INOTIFY_MAX_INSTANCES
+                | INOTIFY_MAX_WATCHES
         ) {
             let mut out = StatBuffer {
                 data: &mut text,
@@ -495,6 +713,7 @@ impl Processes {
             match inode {
                 MEMINFO => memory().write_meminfo(&mut out),
                 CPUINFO => write_cpuinfo(&mut out),
+                VERSION => writeln!(out, "Linux version 6.6.0-nailong (rustc) #1 SMP"),
                 PID_MAX => writeln!(out, "{PROC_PID_MAX}"),
                 PIPE_MAX_SIZE => writeln!(out, "{}", pipe_max_size()),
                 PIPE_USER_PAGES_SOFT => {
@@ -505,16 +724,20 @@ impl Processes {
                     )
                 }
                 LEASE_BREAK_TIME => writeln!(out, "{}", lease_break_time()),
+                INOTIFY_MAX_QUEUED => writeln!(out, "{}", super::inotify::max_queued_events()),
+                INOTIFY_MAX_INSTANCES => writeln!(out, "{}", super::inotify::max_user_instances()),
+                INOTIFY_MAX_WATCHES => writeln!(out, "{}", super::inotify::max_user_watches()),
                 _ => writeln!(out, "{}", TAINT.load(Ordering::Relaxed)),
             }
             .unwrap();
             let len = out.len;
             &text[..len]
-        } else if matches!(inode, ROOT | SYS | KERNEL | FS) {
-            return Err(super::EISDIR);
+        } else if matches!(inode, ROOT | SYS | KERNEL | FS | VM | INOTIFY_DIR) {
+            return Err(EISDIR);
         } else {
-            let task = self.task((inode - FIRST) / STRIDE + 1)?;
-            match (inode - FIRST) % STRIDE {
+            let (pid, entry) = pid_entry(inode).ok_or(ENOENT)?;
+            let task = self.task(pid)?;
+            match entry {
                 STAT => {
                     let len = task.stat.write(&mut text);
                     &text[..len]
@@ -525,7 +748,7 @@ impl Processes {
                 }
                 CMDLINE if task.stat.state == b'Z' => &[][..],
                 CMDLINE => &task.argv[..task.argv_len],
-                _ => return Err(super::EISDIR),
+                _ => return Err(EISDIR),
             }
         };
         let rest = data.get(offset as usize..).unwrap_or_default();
@@ -540,13 +763,13 @@ impl Processes {
         mut next: u64,
         has_memory: bool,
         current_pid: u32,
+        table_pids: &[u32],
         mut emit: impl FnMut(u32, u8, &[u8], u64) -> bool,
     ) -> u64 {
-        let task = if dir == ROOT {
-            None
-        } else {
-            self.task((dir - FIRST) / STRIDE + 1).ok()
-        };
+        let has_table_pid = |pid: u32| pid != 0 && table_pids.contains(&pid);
+        let task = pid_entry(dir)
+            .and_then(|(pid, entry)| (entry == 0).then(|| self.task(pid).ok()).flatten());
+        let has_table = pid_entry(dir).is_some_and(|(pid, entry)| entry == 0 && has_table_pid(pid));
         let entries: &[(u32, u8, &[u8], bool)] = if dir == ROOT {
             &[
                 (ROOT, 4, b".", true),
@@ -554,8 +777,14 @@ impl Processes {
                 (MOUNTS, 8, b"mounts", true),
                 (SYS, 4, b"sys", true),
                 (MEMINFO, 8, b"meminfo", has_memory),
-                (SELF, 10, b"self", self.has_pid(current_pid)),
+                (
+                    SELF,
+                    10,
+                    b"self",
+                    self.has_pid(current_pid) || has_table_pid(current_pid),
+                ),
                 (CPUINFO, 8, b"cpuinfo", true),
+                (VERSION, 8, b"version", true),
             ]
         } else if dir == SYS {
             &[
@@ -563,6 +792,13 @@ impl Processes {
                 (ROOT, 4, b"..", true),
                 (KERNEL, 4, b"kernel", true),
                 (FS, 4, b"fs", true),
+                (VM, 4, b"vm", true),
+            ]
+        } else if dir == VM {
+            &[
+                (VM, 4, b".", true),
+                (SYS, 4, b"..", true),
+                (DROP_CACHES, 8, b"drop_caches", true),
             ]
         } else if dir == KERNEL {
             &[
@@ -578,6 +814,15 @@ impl Processes {
                 (PIPE_MAX_SIZE, 8, b"pipe-max-size", true),
                 (PIPE_USER_PAGES_SOFT, 8, b"pipe-user-pages-soft", true),
                 (LEASE_BREAK_TIME, 8, b"lease-break-time", true),
+                (INOTIFY_DIR, 4, b"inotify", true),
+            ]
+        } else if dir == INOTIFY_DIR {
+            &[
+                (INOTIFY_DIR, 4, b".", true),
+                (FS, 4, b"..", true),
+                (INOTIFY_MAX_QUEUED, 8, b"max_queued_events", true),
+                (INOTIFY_MAX_INSTANCES, 8, b"max_user_instances", true),
+                (INOTIFY_MAX_WATCHES, 8, b"max_user_watches", true),
             ]
         } else {
             &[
@@ -603,6 +848,12 @@ impl Processes {
                     task.is_some_and(|t| t.stat.state != 0),
                 ),
                 (dir + PID_MOUNTS, 8, b"mounts", true),
+                (dir + CWD, 10, b"cwd", has_table),
+                (dir + ROOT_LINK, 10, b"root", true),
+                (dir + FD_DIR, 4, b"fd", has_table),
+                (dir + FDINFO_DIR, 4, b"fdinfo", has_table),
+                (dir + MAPS, 8, b"maps", has_table),
+                (dir + MOUNTINFO, 8, b"mountinfo", has_table),
             ]
         };
         for (i, &(inode, kind, name, enabled)) in entries.iter().enumerate().skip(next as usize) {
@@ -620,6 +871,7 @@ impl Processes {
                 .processes()
                 .map(|p| p.stat.pid)
                 .chain(self.images.iter().map(|p| p.pid))
+                .chain(table_pids.iter().copied())
                 .filter(|&pid| pid != 0 && base + u64::from(pid) > next)
                 .min()
             {
@@ -652,6 +904,7 @@ pub(super) fn write_sysctl<U: super::User>(
     ptr: usize,
     len: usize,
     offset: u64,
+    cache: &mut super::DirIndex,
 ) -> Result<usize> {
     // A numeric sysctl consumes a whole value at the start of the file.
     let mut buf = [0; 64];
@@ -664,6 +917,11 @@ pub(super) fn write_sysctl<U: super::User>(
         .and_then(|text| text.trim_ascii().parse::<usize>().ok())
         .ok_or(super::EINVAL)?;
     match inode {
+        DROP_CACHES => match value {
+            2 => cache.invalidate(),
+            1 | 3 | 4 => return Err(-95),
+            _ => return Err(super::EINVAL),
+        },
         TAINTED => {
             TAINT.fetch_or(value, Ordering::Relaxed);
         }
@@ -691,12 +949,620 @@ pub(super) fn write_sysctl<U: super::User>(
             }
             LEASE_BREAK_TIME_VALUE.store(value, Ordering::Relaxed);
         }
+        INOTIFY_MAX_QUEUED => {
+            if value == 0 || value > i32::MAX as usize {
+                return Err(super::EINVAL);
+            }
+            super::inotify::set_max_queued_events(value);
+        }
+        INOTIFY_MAX_INSTANCES => {
+            if value == 0 || value > i32::MAX as usize {
+                return Err(super::EINVAL);
+            }
+            super::inotify::set_max_user_instances(value);
+        }
+        INOTIFY_MAX_WATCHES => {
+            if value == 0 || value > i32::MAX as usize {
+                return Err(super::EINVAL);
+            }
+            super::inotify::set_max_user_watches(value);
+        }
         _ => return Err(super::EROFS),
     }
     Ok(len)
 }
 
+fn decimal_usize(mut value: usize, buf: &mut [u8; 10]) -> &[u8] {
+    let mut start = buf.len();
+    loop {
+        start -= 1;
+        buf[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &buf[start..];
+        }
+    }
+}
+
+fn copy_target(src: &[u8], output: &mut [u8]) -> Result<usize> {
+    let dst = output.get_mut(..src.len()).ok_or(ENAMETOOLONG)?;
+    dst.copy_from_slice(src);
+    Ok(src.len())
+}
+
+fn format_path_maybe_deleted(
+    base: &[u8],
+    name: Option<&[u8]>,
+    deleted: bool,
+    output: &mut [u8],
+) -> Result<usize> {
+    let slash = usize::from(name.is_some() && base != b"/");
+    let name_len = name.map_or(0, <[u8]>::len);
+    let suffix: &[u8] = if deleted { b" (deleted)" } else { b"" };
+    let total = base.len() + slash + name_len + suffix.len();
+    let dst = output.get_mut(..total).ok_or(ENAMETOOLONG)?;
+    let mut pos = 0;
+    dst[pos..pos + base.len()].copy_from_slice(base);
+    pos += base.len();
+    if slash != 0 {
+        dst[pos] = b'/';
+        pos += 1;
+    }
+    if let Some(name) = name {
+        dst[pos..pos + name.len()].copy_from_slice(name);
+        pos += name.len();
+    }
+    dst[pos..pos + suffix.len()].copy_from_slice(suffix);
+    Ok(total)
+}
+
 impl FileState {
+    pub(super) fn active_file_table_is_private(&self) -> bool {
+        self.proc
+            .task(self.proc_pid())
+            .is_ok_and(|task| task.stat.threads == 1)
+    }
+
+    pub(super) fn proc_mount_root(&self, inode: u32) -> u32 {
+        let table = if inode == MOUNTS {
+            Some(self.active)
+        } else {
+            mountinfo_pid(inode)
+                .or_else(|| mounts_pid(inode))
+                .and_then(|pid| self.process_table_for_pid(pid))
+        };
+        table.map_or(ext4::ROOT, |index| self.processes[index].root)
+    }
+
+    pub(super) fn proc_directory_target(&self, inode: u32) -> Result<Option<u32>> {
+        let (pid, is_root) = match (cwd_pid(inode), root_link_pid(inode)) {
+            (Some(pid), _) => (pid, false),
+            (_, Some(pid)) => (pid, true),
+            _ => return Ok(None),
+        };
+        let table = self.process_table_for_pid(pid).ok_or(ENOENT)?;
+        let process = &self.processes[table];
+        Ok(Some(if is_root { process.root } else { process.cwd }))
+    }
+
+    #[inline(never)]
+    pub(super) fn proc_directory_path<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        directory: u32,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let mut path = [0; MAX_PATH];
+        let root = self.processes[self.active].root;
+        let (start, _) = self.directory_path_from(fs, directory, root, &mut path, true)?;
+        format_path_maybe_deleted(
+            &path[start..path.len() - 1],
+            None,
+            directory >= FIRST_INODE && self.ram.borrow().unlinked(directory),
+            output,
+        )
+    }
+
+    pub(super) fn process_table_for_pid(&self, pid: u32) -> Option<usize> {
+        if pid == 0 {
+            return None;
+        }
+        self.processes.iter().position(|p| p.pid == pid as usize)
+    }
+
+    pub(super) fn has_live_pid(&self, pid: u32) -> bool {
+        self.proc.has_pid(pid) || self.process_table_for_pid(pid).is_some()
+    }
+
+    pub(super) fn resolve_proc_fd_slot(
+        &self,
+        table: usize,
+        generation: u8,
+        fd: usize,
+    ) -> Result<(super::Fd, super::OpenFile)> {
+        if table >= MAX_FILE_TABLES
+            || fd >= MAX_FDS
+            || self.processes[table].pid == 0
+            || self.slot_generations[table] != generation
+        {
+            return Err(ENOENT);
+        }
+        let entry = self.processes[table].descriptors[fd].ok_or(ENOENT)?;
+        let open = self.files[entry.slot()].expect("open description");
+        Ok((entry, open))
+    }
+
+    pub(super) fn proc_lookup(&self, parent: u32, name: &[u8]) -> Result<u32> {
+        if let Some((pid, entry)) = pid_entry(parent)
+            && matches!(entry, FD_DIR | FDINFO_DIR)
+        {
+            let table = self.process_table_for_pid(pid).ok_or(ENOENT)?;
+            if name == b".." {
+                return Ok(dir_inode(pid));
+            }
+            let fd = parse_fd_name(name).ok_or(ENOENT)?;
+            if self.processes[table].descriptors[fd].is_none() {
+                return Err(ENOENT);
+            }
+            let generation = self.slot_generations[table];
+            return Ok(if entry == FD_DIR {
+                fd_entry_inode(table, generation, fd)
+            } else {
+                fdinfo_entry_inode(table, generation, fd)
+            });
+        }
+        self.proc.lookup(
+            parent,
+            name,
+            self.vm_memory.is_some(),
+            self.proc_pid(),
+            |pid| self.process_table_for_pid(pid).is_some(),
+        )
+    }
+
+    pub(super) fn proc_metadata(&self, inode: u32) -> Result<Metadata> {
+        if let Some((table, generation, fd)) = decode_fd_entry(inode) {
+            let (_, open) = self.resolve_proc_fd_slot(table, generation, fd)?;
+            let perm = if open.flags & O_PATH != 0 {
+                0o700
+            } else {
+                match open.flags & 3 {
+                    0 => 0o500,
+                    1 => 0o300,
+                    _ => 0o700,
+                }
+            };
+            return Ok(Metadata {
+                inode,
+                mode: 0o120000 | perm,
+                size: 64,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                links: 1,
+                blocks: 0,
+                atime: (0, 0),
+                mtime: (0, 0),
+                ctime: (0, 0),
+            });
+        }
+        if let Some((table, generation, fd)) = decode_fdinfo_entry(inode) {
+            let _ = self.resolve_proc_fd_slot(table, generation, fd)?;
+            return Ok(Metadata {
+                inode,
+                mode: 0o100400,
+                size: 0,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                links: 1,
+                blocks: 0,
+                atime: (0, 0),
+                mtime: (0, 0),
+                ctime: (0, 0),
+            });
+        }
+        self.proc
+            .metadata(inode, |pid| self.process_table_for_pid(pid).is_some())
+    }
+
+    pub(super) fn proc_read<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        if let Some((table, generation, fd)) = decode_fdinfo_entry(inode) {
+            let (entry, open) = self.resolve_proc_fd_slot(table, generation, fd)?;
+            let ino = self
+                .fd_metadata_for(fs, entry.slot(), open)
+                .map_or(0, |meta| meta.inode);
+            let flags = open.flags | if entry.cloexec() { O_CLOEXEC } else { 0 };
+            let mount = open.object.inode().map_or(0, |inode| self.mount_id(inode));
+            let mut text = [0u8; 512];
+            let mut out = StatBuffer {
+                data: &mut text,
+                len: 0,
+            };
+            writeln!(
+                out,
+                "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}",
+                open.offset, flags, mount, ino
+            )
+            .unwrap();
+            if let Object::EventFd(index) = open.object {
+                writeln!(out, "eventfd-count:\t{:x}", self.eventfds.counter(index)).unwrap();
+            } else if let Object::Epoll(index) = open.object {
+                let epolls = self.epolls.borrow();
+                for entry in epolls.entries(index) {
+                    if out.len + 64 > out.data.len() {
+                        break;
+                    }
+                    let _ = writeln!(
+                        out,
+                        "tfd: {:>8} events: {:>8x} data: {:>16x}",
+                        entry.fd, entry.events, entry.data
+                    );
+                }
+            } else if let Object::TimerFd(index) = open.object {
+                let (clockid, ticks, rem_ns, int_ns) = self.timerfds.info(index);
+                let _ = writeln!(
+                    out,
+                    "clockid: {}\nticks: {}\nsettime flags: 0x0\nit_value: ({}, {})\nit_interval: ({}, {})",
+                    clockid,
+                    ticks,
+                    rem_ns / 1_000_000_000,
+                    rem_ns % 1_000_000_000,
+                    int_ns / 1_000_000_000,
+                    int_ns % 1_000_000_000
+                );
+            } else if let Object::Inotify(index) = open.object {
+                for watch in self.inotifies.watches(index) {
+                    if out.len + 64 > out.data.len() {
+                        break;
+                    }
+                    let _ = writeln!(
+                        out,
+                        "inotify wd:{} ino:{:x} sdev:0 mask:{:x}",
+                        watch.wd, watch.inode, watch.mask
+                    );
+                }
+            }
+            let len = out.len;
+            let data = &text[..len];
+            let rest = data.get(offset as usize..).unwrap_or_default();
+            let count = rest.len().min(output.len());
+            output[..count].copy_from_slice(&rest[..count]);
+            return Ok(count);
+        }
+        self.proc.read(inode, offset, output, || self.memory())
+    }
+
+    pub(super) fn proc_entries(
+        &self,
+        dir: u32,
+        mut next: u64,
+        mut emit: impl FnMut(u32, u8, &[u8], u64) -> bool,
+    ) -> u64 {
+        if let Some((pid, entry)) = pid_entry(dir)
+            && matches!(entry, FD_DIR | FDINFO_DIR)
+        {
+            let Some(table) = self.process_table_for_pid(pid) else {
+                return next;
+            };
+            let parent = dir_inode(pid);
+            if next == 0 {
+                if !emit(dir, 4, b".", 1) {
+                    return next;
+                }
+                next = 1;
+            }
+            if next == 1 {
+                if !emit(parent, 4, b"..", 2) {
+                    return next;
+                }
+                next = 2;
+            }
+            let generation = self.slot_generations[table];
+            let kind = if entry == FD_DIR { 10 } else { 8 };
+            let start_fd = next.saturating_sub(2) as usize;
+            for fd in start_fd..MAX_FDS {
+                if self.processes[table].descriptors[fd].is_none() {
+                    continue;
+                }
+                let cookie = fd as u64 + 3;
+                let child = if entry == FD_DIR {
+                    fd_entry_inode(table, generation, fd)
+                } else {
+                    fdinfo_entry_inode(table, generation, fd)
+                };
+                let mut num = [0u8; 10];
+                let name = decimal_usize(fd, &mut num);
+                if !emit(child, kind, name, cookie) {
+                    return next;
+                }
+                next = cookie;
+            }
+            return next;
+        }
+        let mut table_pids = [0u32; MAX_FILE_TABLES];
+        for (dst, proc) in table_pids.iter_mut().zip(self.processes.iter()) {
+            if proc.pid != 0 && proc.pid < PROC_PID_MAX {
+                *dst = proc.pid as u32;
+            }
+        }
+        self.proc.entries(
+            dir,
+            next,
+            self.vm_memory.is_some(),
+            self.proc_pid(),
+            &table_pids,
+            emit,
+        )
+    }
+
+    pub(super) fn proc_dir_name<'a>(
+        &self,
+        inode: u32,
+        buf: &'a mut [u8; 10],
+    ) -> Result<(&'a [u8], u32)> {
+        self.proc
+            .dir_name(inode, buf, |pid| self.process_table_for_pid(pid).is_some())
+    }
+
+    #[inline(never)]
+    pub(super) fn proc_fd_link_target<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        table: usize,
+        generation: u8,
+        fd: usize,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let (entry, open) = self.resolve_proc_fd_slot(table, generation, fd)?;
+        let slot = entry.slot();
+        match open.object {
+            Object::PipeRead(q) | Object::PipeWrite(q) => {
+                let mut text = [0u8; 32];
+                let mut out = StatBuffer {
+                    data: &mut text,
+                    len: 0,
+                };
+                write!(out, "pipe:[{}]", super::PIPE_FIRST_INODE + q as u32).unwrap();
+                {
+                    let len = out.len;
+                    copy_target(&text[..len], output)
+                }
+            }
+            Object::Fifo(end) => {
+                if let Ok(len) = self.proc_ram_path(fs, end.inode, output) {
+                    return Ok(len);
+                }
+                let mut text = [0u8; 32];
+                let mut out = StatBuffer {
+                    data: &mut text,
+                    len: 0,
+                };
+                write!(out, "pipe:[{}]", end.inode).unwrap();
+                {
+                    let len = out.len;
+                    copy_target(&text[..len], output)
+                }
+            }
+            Object::UnixStream(_) => {
+                let mut text = [0u8; 32];
+                let mut out = StatBuffer {
+                    data: &mut text,
+                    len: 0,
+                };
+                write!(out, "socket:[{}]", super::unix::FIRST_INODE + slot as u32).unwrap();
+                {
+                    let len = out.len;
+                    copy_target(&text[..len], output)
+                }
+            }
+            Object::EventFd(_) => copy_target(b"anon_inode:[eventfd]", output),
+            Object::Epoll(_) => copy_target(b"anon_inode:[eventpoll]", output),
+            Object::TimerFd(_) => copy_target(b"anon_inode:[timerfd]", output),
+            Object::Inotify(_) => copy_target(b"anon_inode:inotify", output),
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            Object::Socket(_) => {
+                let mut text = [0u8; 32];
+                let mut out = StatBuffer {
+                    data: &mut text,
+                    len: 0,
+                };
+                write!(out, "socket:[{}]", super::unix::FIRST_INODE + slot as u32).unwrap();
+                {
+                    let len = out.len;
+                    copy_target(&text[..len], output)
+                }
+            }
+            Object::Stdin | Object::Console => copy_target(b"/dev/console", output),
+            Object::Node(inode) => self.proc_node_path(fs, inode, slot, output),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn proc_ram_path<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let meta = self.ram.borrow().metadata(inode)?;
+        let mut path = [0u8; MAX_PATH];
+        if meta.is_directory() {
+            let start = self.directory_path(fs, inode, &mut path, true)?;
+            let base = &path[start..path.len() - 1];
+            return format_path_maybe_deleted(base, None, meta.links == 0, output);
+        }
+        let ram = self.ram.borrow();
+        let (name_slice, linked) = ram.entry_name(inode)?;
+        let parent = ram.parent(inode)?;
+        let mut name = [0u8; 255];
+        let name_len = name_slice.len().min(name.len());
+        name[..name_len].copy_from_slice(&name_slice[..name_len]);
+        drop(ram);
+        let start = self.directory_path(fs, parent, &mut path, true)?;
+        let base = &path[start..path.len() - 1];
+        format_path_maybe_deleted(base, Some(&name[..name_len]), !linked, output)
+    }
+
+    #[inline(never)]
+    fn proc_node_path<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        open_slot: usize,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        if inode >= FIRST_INODE {
+            return self.proc_ram_path(fs, inode, output);
+        }
+        if let Ok(meta) = self.metadata(fs, inode)
+            && meta.is_directory()
+        {
+            let mut path = [0u8; MAX_PATH];
+            let start = self.directory_path(fs, inode, &mut path, true)?;
+            let base = &path[start..path.len() - 1];
+            return copy_target(base, output);
+        }
+        if rtc::device_number(inode).is_some() {
+            let name = match inode {
+                rtc::RTC0 => b"/dev/rtc0".as_slice(),
+                rtc::NULL => b"/dev/null".as_slice(),
+                rtc::ZERO => b"/dev/zero".as_slice(),
+                rtc::URANDOM => b"/dev/urandom".as_slice(),
+                _ => b"/dev/unknown".as_slice(),
+            };
+            return copy_target(name, output);
+        }
+        if let Some(slot) = inode
+            .checked_sub(runtime::FIRST_INODE)
+            .map(|i| i as usize)
+            .filter(|&i| i < runtime::SLOTS)
+            && let Some(rt) = self.runtimes[slot]
+        {
+            let mut path = [0u8; MAX_PATH];
+            let start = self.directory_path(fs, rt.parent, &mut path, true)?;
+            let base = &path[start..path.len() - 1];
+            return format_path_maybe_deleted(base, Some(runtime::NAMES[slot]), false, output);
+        }
+        if is_proc(inode) {
+            return self.format_proc_path(inode, output);
+        }
+        if fat::contains(inode) {
+            let mut fat_name = [0u8; 255];
+            let (name_len, parent) = {
+                let mount = self.mount.borrow();
+                let len = mount.name(inode, &mut fat_name)?;
+                let parent = mount.parent(inode)?;
+                (len, parent)
+            };
+            let mut path = [0u8; MAX_PATH];
+            let start = self.directory_path(fs, parent, &mut path, true)?;
+            let base = &path[start..path.len() - 1];
+            return format_path_maybe_deleted(base, Some(&fat_name[..name_len]), false, output);
+        }
+        if let Ok(size) = self.proc_open_name_path(fs, &self.open_names[open_slot], output) {
+            return Ok(size);
+        }
+        let mut text = [0u8; 32];
+        let mut out = StatBuffer {
+            data: &mut text,
+            len: 0,
+        };
+        write!(out, "/inode:{inode}").unwrap();
+        {
+            let len = out.len;
+            copy_target(&text[..len], output)
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn proc_open_name_path<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        name: &super::OpenName,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        if name.len == 0 {
+            return Err(ENOENT);
+        }
+        let mut path = [0; MAX_PATH];
+        let start = self.directory_path(fs, name.parent, &mut path, true)?;
+        format_path_maybe_deleted(
+            &path[start..path.len() - 1],
+            Some(&name.name[..usize::from(name.len)]),
+            false,
+            output,
+        )
+    }
+
+    fn format_proc_path(&self, inode: u32, output: &mut [u8]) -> Result<usize> {
+        let mut text = [0u8; 64];
+        let mut out = StatBuffer {
+            data: &mut text,
+            len: 0,
+        };
+        match inode {
+            ROOT => out.append(b"/proc"),
+            MOUNTS => out.append(b"/proc/mounts"),
+            MEMINFO => out.append(b"/proc/meminfo"),
+            CPUINFO => out.append(b"/proc/cpuinfo"),
+            VERSION => out.append(b"/proc/version"),
+            SYS => out.append(b"/proc/sys"),
+            VM => out.append(b"/proc/sys/vm"),
+            DROP_CACHES => out.append(b"/proc/sys/vm/drop_caches"),
+            KERNEL => out.append(b"/proc/sys/kernel"),
+            PID_MAX => out.append(b"/proc/sys/kernel/pid_max"),
+            TAINTED => out.append(b"/proc/sys/kernel/tainted"),
+            FS => out.append(b"/proc/sys/fs"),
+            PIPE_MAX_SIZE => out.append(b"/proc/sys/fs/pipe-max-size"),
+            PIPE_USER_PAGES_SOFT => out.append(b"/proc/sys/fs/pipe-user-pages-soft"),
+            LEASE_BREAK_TIME => out.append(b"/proc/sys/fs/lease-break-time"),
+            INOTIFY_DIR => out.append(b"/proc/sys/fs/inotify"),
+            INOTIFY_MAX_QUEUED => out.append(b"/proc/sys/fs/inotify/max_queued_events"),
+            INOTIFY_MAX_INSTANCES => out.append(b"/proc/sys/fs/inotify/max_user_instances"),
+            INOTIFY_MAX_WATCHES => out.append(b"/proc/sys/fs/inotify/max_user_watches"),
+            SELF => out.append(b"/proc/self"),
+            _ => {
+                if let Some((pid, entry)) = pid_entry(inode) {
+                    let suffix = match entry {
+                        0 => "",
+                        STAT => "/stat",
+                        CMDLINE => "/cmdline",
+                        EXE => "/exe",
+                        STATUS => "/status",
+                        PID_MOUNTS => "/mounts",
+                        CWD => "/cwd",
+                        ROOT_LINK => "/root",
+                        FD_DIR => "/fd",
+                        FDINFO_DIR => "/fdinfo",
+                        MAPS => "/maps",
+                        MOUNTINFO => "/mountinfo",
+                        _ => "",
+                    };
+                    write!(out, "/proc/{pid}{suffix}").unwrap();
+                } else if let Some((table, _, fd)) = decode_fd_entry(inode) {
+                    let pid = self.processes[table].pid;
+                    write!(out, "/proc/{pid}/fd/{fd}").unwrap();
+                } else if let Some((table, _, fd)) = decode_fdinfo_entry(inode) {
+                    let pid = self.processes[table].pid;
+                    write!(out, "/proc/{pid}/fdinfo/{fd}").unwrap();
+                } else {
+                    out.append(b"/proc");
+                }
+            }
+        }
+        {
+            let len = out.len;
+            copy_target(&text[..len], output)
+        }
+    }
+
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(crate) fn proc_supervisor(&mut self, pid: usize, start_ticks: u64) {
         self.proc.supervisor.stat = ProcStat {
@@ -723,11 +1589,17 @@ impl FileState {
         }
     }
 
-    pub(crate) fn set_exec_identity(&mut self, identity: ExecIdentity) {
+    pub(crate) fn set_exec_identity(
+        &mut self,
+        identity: ExecIdentity,
+        interpreter: Option<ExecIdentity>,
+    ) {
         let slot = self.active;
-        let old = self.proc.images[slot].exe.replace(identity);
+        let old = self.proc.drop_executable(slot);
+        self.proc.images[slot].exe = Some(identity);
+        self.proc.images[slot].interpreter = interpreter;
         self.proc.bind_executable(slot, self.processes[slot].pid);
-        if let Some(old) = old {
+        for old in old {
             self.collect_dentry(old.entry, old.inode);
         }
     }

@@ -33,7 +33,19 @@ impl FileState {
         if source.inode < FIRST_INODE {
             return Err(EROFS);
         }
+        {
+            let ram = self.ram.borrow();
+            if ram.is_immutable(source.inode)
+                || ram.is_append(source.inode)
+                || (old_parent >= FIRST_INODE && ram.is_append(old_parent))
+            {
+                return Err(-1); // EPERM
+            }
+        }
         let source_entry = self.ram_entry(old_parent, old_name)?;
+        let mut old_name_buf = [0u8; 255];
+        let old_name_len = old_name.len().min(old_name_buf.len());
+        old_name_buf[..old_name_len].copy_from_slice(&old_name[..old_name_len]);
         let path = U::path(new_ptr, &mut buffer)?;
         let (parent, name) = self.parent_and_name(fs, new_fd, path, true, false)?;
         if self.filesystem_id(old_parent) != self.filesystem_id(parent) {
@@ -52,6 +64,15 @@ impl FileState {
             self.check_unmounted(target.inode)?;
             if target.inode < FIRST_INODE {
                 return Err(EROFS);
+            }
+            {
+                let ram = self.ram.borrow();
+                if ram.is_immutable(target.inode)
+                    || ram.is_append(target.inode)
+                    || (parent >= FIRST_INODE && ram.is_append(parent))
+                {
+                    return Err(-1); // EPERM
+                }
             }
             if directory {
                 self.ram
@@ -85,6 +106,15 @@ impl FileState {
             if target.inode < FIRST_INODE {
                 return Err(EROFS);
             }
+            {
+                let ram = self.ram.borrow();
+                if ram.is_immutable(target.inode)
+                    || ram.is_append(target.inode)
+                    || (parent >= FIRST_INODE && ram.is_append(parent))
+                {
+                    return Err(-1); // EPERM
+                }
+            }
             if directory && self.ram.borrow().children(target.inode, 0).next().is_some() {
                 return Err(ENOTEMPTY);
             }
@@ -103,7 +133,39 @@ impl FileState {
             name,
             replaced.map(|(entry, _)| entry),
         )?;
+        let cookie = self.inotifies.next_cookie();
+        self.notify_node_event(
+            source.inode,
+            old_parent,
+            Some(&old_name_buf[..old_name_len]),
+            super::inotify::IN_MOVED_FROM,
+            cookie,
+            directory,
+            false,
+        );
+        self.notify_node_event(
+            source.inode,
+            parent,
+            Some(name),
+            super::inotify::IN_MOVED_TO,
+            cookie,
+            directory,
+            false,
+        );
+        self.notify_node_event(
+            source.inode,
+            0,
+            None,
+            super::inotify::IN_MOVE_SELF,
+            0,
+            directory,
+            false,
+        );
         if let Some((entry, inode)) = replaced {
+            let remaining = self.ram.borrow().metadata(inode).map_or(0, |m| m.links);
+            if remaining == 0 {
+                self.notify_delete_self(inode);
+            }
             self.collect_dentry(Some(entry), inode);
         }
         Ok(0)

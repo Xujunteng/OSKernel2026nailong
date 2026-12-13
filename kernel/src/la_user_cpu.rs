@@ -45,10 +45,15 @@ pub(crate) struct SuiteFiles<'a, 'disk> {
 
 #[cfg(feature = "la-suite")]
 impl SuiteFiles<'_, '_> {
-    fn load_program(&mut self, size: usize) -> Result<la_user_elf::Program<'_>, isize> {
+    fn load_program(
+        &mut self,
+        size: usize,
+        interpreter: &mut Option<crate::vfs::ExecIdentity>,
+    ) -> Result<la_user_elf::Program<'_>, isize> {
         let (main, scratch) = self.elf_buffer.split_at_mut(size);
         la_user_elf::Program::load(main, |path| {
             let size = self.descriptors.read_exec(self.disk, path, scratch)?;
+            *interpreter = Some(self.descriptors.exec_identity(self.disk, path)?);
             Ok(&scratch[..size])
         })
     }
@@ -223,8 +228,10 @@ fn try_run(
     // SAFETY: run owns these pages until the first ERTN. After that a single
     // user runs and Rust accesses them only during a synchronous system call.
     #[cfg(feature = "la-suite")]
+    let mut interpreter = None;
+    #[cfg(feature = "la-suite")]
     let user = filesystem
-        .load_program(elf_size)
+        .load_program(elf_size, &mut interpreter)
         .map_err(|err| match err {
             -2 => "ELF interpreter not found",
             -80 => "invalid ELF interpreter",
@@ -278,7 +285,9 @@ fn try_run(
             process.parent_pid,
             path
         );
-        filesystem.descriptors.set_exec_identity(identity);
+        filesystem
+            .descriptors
+            .set_exec_identity(identity, interpreter);
         filesystem.descriptors.proc_exec(
             0,
             path,

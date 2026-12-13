@@ -26,8 +26,7 @@ impl FileState {
         let kind = match mode & 0o170000 {
             S_IFIFO => S_IFIFO,
             0 | 0o100000 => 0o100000,
-            kind @ (0o020000 | 0o060000) => kind,
-            0o140000 => return Err(-95), // EOPNOTSUPP
+            kind @ (0o020000 | 0o060000 | 0o140000) => kind,
             _ => return Err(EINVAL),
         };
         let mut buffer = [0; MAX_PATH];

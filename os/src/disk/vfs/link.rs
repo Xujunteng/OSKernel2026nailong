@@ -50,6 +50,16 @@ impl FileState {
         self.ram
             .borrow_mut()
             .link(source.inode, parent, name, U::realtime())?;
+        self.notify_node_event(
+            source.inode,
+            parent,
+            Some(name),
+            super::inotify::IN_CREATE,
+            0,
+            false,
+            false,
+        );
+        self.notify_ram_inode(source.inode, super::inotify::IN_ATTRIB, false);
         Ok(0)
     }
 }

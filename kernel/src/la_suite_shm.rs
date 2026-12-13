@@ -75,6 +75,16 @@ pub(super) struct Namespace {
 }
 
 impl Namespace {
+    pub(super) fn maps_identity(&self, task: usize, slot: u8, address: usize) -> (u32, u32, usize) {
+        let attachment = self.mappings[task][usize::from(slot)];
+        let segment = &self.segments[attachment.segment];
+        (
+            segment.id as u32,
+            segment.meta.key as u32,
+            address - attachment.addr,
+        )
+    }
+
     pub(super) const EMPTY: Self = Self {
         next_id: 0,
         segments: [Segment::EMPTY; SEGMENTS],

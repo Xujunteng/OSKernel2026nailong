@@ -38,9 +38,26 @@ static CACHED_ELF: UPSafeCell<Option<(u32, usize)>> = unsafe { UPSafeCell::new(N
 static EXEC_INPUT: UPSafeCell<crate::linux_exec::ExecInput> =
     unsafe { UPSafeCell::new(crate::linux_exec::ExecInput::EMPTY) };
 
-fn read_interpreter<'a>(name: &str, scratch: &'a mut [u8]) -> Result<&'a [u8], isize> {
+fn read_interpreter<'a>(
+    name: &str,
+    scratch: &'a mut [u8],
+    identity: &mut Option<disk::ExecIdentity>,
+) -> Result<&'a [u8], isize> {
     let size = disk::read_exec(name, scratch)?;
+    *identity = Some(disk::exec_identity(name)?);
     Ok(&scratch[..size])
+}
+
+pub(crate) fn proc_maps(pid: u32) -> Result<disk::ProcMaps, isize> {
+    let run = RUN.exclusive_access();
+    let Some(task) = run
+        .tasks()
+        .find(|task| task.tgid() == pid as usize && task.getpid() == task.tgid())
+    else {
+        return Ok(disk::ProcMaps::default());
+    };
+    let inner = task.inner_exclusive_access();
+    inner.memory_set.proc_maps()
 }
 
 pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
@@ -64,6 +81,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         // For a shebang this is the script interpreter; for a dynamic ELF
         // it is the main program, independently of its requested PT_INTERP.
         let identity = disk::exec_identity(exe.path)?;
+        let mut interpreter = None;
         let (program, scratch) = buffer.split_at_mut(exe.size);
         let (image, sp, entry) = exe.with_argv(argv, |args| {
             // AT_EXECFN names the original executable, also for scripts.
@@ -73,7 +91,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
                 args,
                 envp,
                 rlimit::stack_soft_limit(),
-                |name| read_interpreter(name, scratch),
+                |name| read_interpreter(name, scratch, &mut interpreter),
             )
         })?;
         threads::stop_siblings(&RUN.exclusive_access(), &task);
@@ -81,7 +99,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         task.replace_image(image, sp, entry);
         task.inner_exclusive_access().comm = disk::ProcStat::command(path);
         task.membership.did_exec();
-        disk::commit_exec(identity);
+        disk::commit_exec(identity, interpreter);
         Ok(())
     })
 }
@@ -177,14 +195,15 @@ fn run_case(case: &Case) -> Outcome {
         Ok(identity) => identity,
         Err(_) => return Outcome::Load("cannot resolve executable inode"),
     };
+    let mut interpreter = None;
     let task = match TaskControlBlock::new_linux_elf(elf, case.path, case.args, |name| {
-        read_interpreter(name, scratch)
+        read_interpreter(name, scratch, &mut interpreter)
     }) {
         Ok(task) => task,
         Err(error) => return Outcome::Load(error),
     };
     task.inner_exclusive_access().comm = disk::ProcStat::command(case.path);
-    disk::commit_exec(identity);
+    disk::commit_exec(identity, interpreter);
     let task = Arc::new(task);
     {
         let mut state = RUN.exclusive_access();
