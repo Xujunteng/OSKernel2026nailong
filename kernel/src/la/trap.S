@@ -196,4 +196,11 @@ __la_memory_store:
 __la_memory_load:
     ld.d   $a0, $sp, -16
     break  0
+    .if {nx_probe}
+    # One user slice: the branch must reuse the existing translation.
+    .globl __la_read_and_jump
+__la_read_and_jump:
+    ld.w   $a2, $a0, 0
+    jirl   $zero, $a1, 0
+    .endif
 __la_spinner_end:

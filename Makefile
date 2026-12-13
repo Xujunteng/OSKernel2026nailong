@@ -96,6 +96,12 @@ smoke: build
 	KERNEL="$(RV_KERNEL)" python3 scripts/smoke.py --arch riscv64 --profile $(SMOKE_PROFILE) --timeout $(TIMEOUT) --log "$(LOG)" -- sh scripts/qemu.sh
 smoke-la: build-la
 	KERNEL_LA="$(LA_KERNEL)" python3 scripts/smoke.py --arch loongarch64 --timeout $(TIMEOUT) --log "$(LA_LOG)" -- sh scripts/qemu-la.sh
+# This diagnostic deliberately exercises a PNX path that hangs on stock 9.2.1.
+.PHONY: smoke-la-nx
+smoke-la-nx:
+	$(MAKE) build-la FEATURES=la-nx-hit-probe LA_TARGET_DIR="$(TARGET_DIR)/la-nx" LA_KERNEL=build/kernels/la-nx.elf
+	KERNEL_LA="$(CURDIR)/build/kernels/la-nx.elf" python3 scripts/la_platform.py --nx-hit --timeout $(TIMEOUT) $(if $(LA_IMAGE),--image "$(LA_IMAGE)")
+
 smoke-la-platform:
 	$(MAKE) build-la FEATURES=la-platform LA_TARGET_DIR="$(TARGET_DIR)/la-platform" LA_KERNEL=build/kernels/la-platform.elf
 	KERNEL_LA="$(CURDIR)/build/kernels/la-platform.elf" python3 scripts/la_platform.py --timeout $(TIMEOUT) $(if $(LA_IMAGE),--image "$(LA_IMAGE)")

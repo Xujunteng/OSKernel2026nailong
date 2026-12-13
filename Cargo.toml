@@ -15,6 +15,7 @@ bench = false
 ltp-target-timeout = ["official"]
 ltp-job-groups = ["ltp-target-timeout"]
 la-nx-refill = []
+la-nx-hit-probe = ["la-platform", "la-nx-refill"]
 official = ["la-suite", "la-glibc-runtime"]
 la-glibc-runtime = ["la-suite"]
 la-platform = []

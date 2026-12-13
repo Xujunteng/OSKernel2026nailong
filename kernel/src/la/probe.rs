@@ -20,6 +20,8 @@ unsafe extern "C" {
     static __la_spinner_end: u8;
     static __la_memory_store: u8;
     static __la_memory_load: u8;
+    #[cfg(feature = "la-nx-hit-probe")]
+    static __la_read_and_jump: u8;
 }
 
 pub fn verify() {
@@ -223,6 +225,8 @@ fn verify_preemption(
         space.protect_user(va, true, false, true).unwrap();
         crate::println!("[la-mmu] NX refill verified on both leaves");
     }
+    #[cfg(feature = "la-nx-hit-probe")]
+    verify_nx_hits(space, stack, va, sp, load, frequency as usize);
     let resumed = unsafe { trap::resume_for(&next_space, &mut contexts[1], Some(quantum)) };
     assert!(resumed.is_timer());
     space.unmap_user(sp - PAGE_SIZE).unwrap();
@@ -237,4 +241,40 @@ fn verify_preemption(
         Err(mm::MapError::NotMapped)
     );
     crate::println!("[la-mmu] protection-and-unmap verified");
+}
+
+/// Opt-in because stock QEMU 9.2.1 can hang before the PNX trap reaches PLV0.
+#[cfg(feature = "la-nx-hit-probe")]
+fn verify_nx_hits(
+    space: &mut AddressSpace<'_>,
+    stack: NonNull<u8>,
+    va: usize,
+    sp: usize,
+    load: usize,
+    hz: usize,
+) {
+    let entry = va + (addr_of!(__la_read_and_jump).addr() - addr_of!(__la_spinner_start).addr());
+    let adjacent = va + PAGE_SIZE;
+    let data = sp - 16;
+    // SAFETY: the sole boot hart owns the inactive probe stack. Both
+    // mappings are read-only and the alias is removed before unmap tests.
+    unsafe { space.map_user(adjacent, stack, false, false).unwrap() };
+    let run = |read, target| {
+        let mut ctx = Context::new(entry, sp);
+        ctx.regs[4] = read;
+        ctx.regs[5] = target;
+        // SAFETY: same isolated text and stack as the protection probe.
+        let fault = unsafe { trap::resume_for(space, &mut ctx, Some(hz / 10)) };
+        assert_eq!(fault.plv, 3);
+        fault
+    };
+    // Positive control: data in the odd leaf must not poison text in the even one.
+    assert_eq!(run(adjacent, load).code, 12);
+    for (name, target) in [("read", data), ("neighbor", adjacent)] {
+        crate::println!("[la-nx] testing {} at {:#x}", name, target);
+        let fault = run(data, target);
+        assert_eq!((fault.code, fault.badv), (6, target), "{fault:?}");
+        crate::println!("[la-nx] {} PNX verified", name);
+    }
+    space.unmap_user(adjacent).unwrap();
 }

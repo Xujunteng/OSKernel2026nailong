@@ -15,6 +15,7 @@ global_asm!(include_str!("trap.S"),
     user_enter = const offset_of!(Context, user_enter),
     user_leave = const offset_of!(Context, user_leave),
     user_va_bits = const USER_VA_BITS,
+    nx_probe = const cfg!(feature = "la-nx-hit-probe") as u8,
     nx_refill = const cfg!(feature = "la-nx-refill") as u8,
 );
 

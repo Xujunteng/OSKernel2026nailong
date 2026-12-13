@@ -36,6 +36,14 @@ class LoongArchPlatformTests(unittest.TestCase):
             self.assertIsNone(platform_reason(output, attached))
             self.assertIsNotNone(platform_reason(output, not attached))
 
+    def test_cached_nx_requires_distinct_ordered_traps(self):
+        read = b"[la-nx] read PNX verified"
+        neighbor = b"[la-nx] neighbor PNX verified"
+        for evidence in ((), (read,), (neighbor, read), (read, read, neighbor), (read, neighbor)):
+            output = b"\n".join((PAGING, NO_DISK, TRAP, *evidence, READY))
+            self.assertEqual(platform_reason(output, False, nx_hit=True) is None,
+                             evidence == (read, neighbor))
+
     def test_requires_odd_stack_page_evidence(self):
         legacy = b"[la-trap] plv=3 first=17 kernel_reply=8 second=42"
         self.assertIsNotNone(platform_reason(b"\n".join((PAGING, NO_DISK, legacy, READY)), False))
