@@ -19,3 +19,7 @@ VFS、fs_context.rs、mount.rs 共用类型化选项和实际 RAM 根分配。�
 ## 47 实现 fsmount 和未附着挂载
 
 VFS、fs_context.rs、mount.rs、mount_api.rs 使用独立 ID、无父挂载的 Instance 和 O_PATH fd。先预留资源再移交所有权，关闭上下文不销毁挂载。stage47_fsmount 十轮通过，覆盖提前挂载拒绝、冲突时间属性、关闭上下文、CLOEXEC、fstatfs、mountinfo 隐藏及末次关闭回收。下一步附着。
+
+## 48 实现 move_mount 和 tmpfs 附着
+
+VFS、mount.rs、mount_api.rs 共用传统移动校验及更新，支持两端 dirfd、空路径和独立链接跟随，当前无自动挂载触发器。stage48_move_mount_chain 通过，从 fsopen 到实际写入、路径回读、4 KiB 限额、移动、忙卸载及关闭后卸载。验证 mode、uid、gid、source 生效。下一步克隆。

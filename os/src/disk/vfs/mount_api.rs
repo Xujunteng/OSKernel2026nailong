@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux mount descriptors share the normal O_PATH open description.
+use super::super::{AT_FDCWD, EFAULT, ENOENT, Ext4, Located, MAX_PATH, ReadAt, ResolveOptions};
 use super::super::{
     EINVAL, ENOMEM, FileState, O_CLOEXEC, O_PATH, Object, OpenName, PathRef, Result, User,
 };
@@ -85,5 +86,80 @@ impl FileState {
             },
             cloexec,
         )
+    }
+}
+
+impl FileState {
+    #[inline(never)]
+    fn mount_endpoint<U: User, R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        ptr: usize,
+        empty: bool,
+        follow: bool,
+    ) -> Result<(Located, OpenName)> {
+        if ptr == 0 {
+            return Err(EFAULT);
+        }
+        let fd = fd as i32 as isize as usize;
+        let mut buffer = [0; MAX_PATH];
+        let path = U::path(ptr, &mut buffer)?;
+        if path.is_empty() {
+            if !empty {
+                return Err(ENOENT);
+            }
+            if fd as isize == AT_FDCWD {
+                return Ok((
+                    self.located(fs, self.processes[self.active].cwd)?,
+                    OpenName::EMPTY,
+                ));
+            }
+            let (slot, file) = self.open_file(fd)?;
+            let Object::Node(inode) = file.object else {
+                return Err(EINVAL);
+            };
+            return Ok((
+                self.located(
+                    fs,
+                    PathRef {
+                        inode,
+                        mount: file.mount,
+                    },
+                )?,
+                self.open_names[slot],
+            ));
+        }
+        let base = self.base(fs, fd, path)?;
+        let mut name = OpenName::EMPTY;
+        let node = self.resolve_entry(
+            fs,
+            base,
+            path,
+            follow,
+            ResolveOptions::NONE,
+            None,
+            None,
+            Some(&mut name),
+        )?;
+        Ok((node, name))
+    }
+
+    pub(in super::super) fn move_mount_at<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        args: [usize; 6],
+    ) -> Result<usize> {
+        let [from, source, to, target, flags, _] = args;
+        let flags = flags as u32;
+        // No automount trigger exists, so F/T_AUTOMOUNTS do not change lookup.
+        if flags & !0x77 != 0 {
+            return Err(EINVAL);
+        }
+        let (src, _) =
+            self.mount_endpoint::<U, R>(fs, from, source, flags & 4 != 0, flags & 1 != 0)?;
+        let (dst, name) =
+            self.mount_endpoint::<U, R>(fs, to, target, flags & 0x40 != 0, flags & 0x10 != 0)?;
+        self.relocate(fs, src, dst, name)
     }
 }

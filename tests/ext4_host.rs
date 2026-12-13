@@ -7696,3 +7696,54 @@ fn stage47_fsmount() {
         }
     });
 }
+
+#[test]
+fn stage48_move_mount_chain() {
+    use vfs::User;
+    stage4_case("move-api", |call| {
+        let cwd = (-100isize) as usize;
+        HostUser::store(16, b"tmpfs\0").unwrap();
+        HostUser::store(32, b"/tmp/first\0").unwrap();
+        HostUser::store(64, b"/tmp/second\0").unwrap();
+        HostUser::store(96, b"\0").unwrap();
+        HostUser::store(112, b"file\0").unwrap();
+        HostUser::store(128, b"/tmp/first/file\0").unwrap();
+        HostUser::store(160, b"hello\0").unwrap();
+        for ptr in [32, 64] {
+            assert_eq!(call(34, [cwd, ptr, 0o755, 0, 0, 0]), 0);
+        }
+        assert_eq!(call(430, [16, 0, 0, 0, 0, 0]), 3);
+        for (key, value) in [
+            ("uid", "123"),
+            ("gid", "456"),
+            ("mode", "0751"),
+            ("size", "4K"),
+            ("source", "memory"),
+        ] {
+            HostUser::store(192, format!("{key}\0").as_bytes()).unwrap();
+            HostUser::store(224, format!("{value}\0").as_bytes()).unwrap();
+            assert_eq!(call(431, [3, 1, 192, 224, 0, 0]), 0);
+        }
+        assert_eq!(call(431, [3, 6, 0, 0, 0, 0]), 0);
+        assert_eq!(call(432, [3, 0, 0, 0, 0, 0]), 4);
+        assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(429, [4, 96, cwd, 32, 0, 0]), -2);
+        assert_eq!(call(429, [4, 96, cwd, 32, 4, 0]), 0);
+        assert_eq!(call(79, [cwd, 32, 256, 0, 0, 0]), 0);
+        assert_eq!(user_word(272) as u32, 0o40751);
+        assert_eq!(user_word(280), 123 | (456 << 32));
+        assert_eq!(call(56, [4, 112, 66, 0o644, 0, 0]), 3);
+        assert_eq!(call(64, [3, 160, 5, 0, 0, 0]), 5);
+        assert_eq!(call(68, [3, 160, 1, 4096, 0, 0]), -28);
+        assert_eq!(stage4_text(call, b"/tmp/first/file\0"), "hello");
+        assert_eq!(call(57, [4, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(56, [cwd, 64, 0o10000000, 0, 0, 0]), 4);
+        assert_eq!(call(429, [cwd, 32, 4, 96, 0x40, 0]), 0);
+        assert_eq!(call(56, [cwd, 128, 0, 0, 0, 0]), -2);
+        assert_eq!(stage4_text(call, b"/tmp/second/file\0"), "hello");
+        assert!(stage4_text(call, b"/proc/self/mounts\0").contains("memory /tmp/second tmpfs"));
+        assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), -16);
+        assert_eq!(call(436, [3, 4, 0, 0, 0, 0]), 0);
+        assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), 0);
+    });
+}

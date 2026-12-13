@@ -413,8 +413,30 @@ impl FileState {
         path: &mut [u8; MAX_PATH],
     ) -> Result<usize> {
         let (src, _) = self.mount_point(fs, U::path(source, path)?)?;
-        let current = self.instance_at_root(src.path()).ok_or(EINVAL)?;
         let (dst, name) = self.mount_point(fs, U::path(target, path)?)?;
+        self.relocate(fs, src, dst, name)
+    }
+
+    fn relocate<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        src: super::Located,
+        dst: super::Located,
+        name: super::OpenName,
+    ) -> Result<usize> {
+        let current = self.instance_at_root(src.path()).ok_or(EINVAL)?;
+        // No namespace for a new attachment below a detached tree.
+        if self
+            .instances
+            .iter()
+            .any(|m| m.id == dst.mount && m.detached())
+            || self
+                .instances
+                .iter()
+                .any(|m| m.covers(dst.path(), name.parent, &name.name[..name.len as usize]))
+        {
+            return Err(EBUSY);
+        }
         if current.propagation != Propagation::Private || self.in_subtree(dst.mount, src.mount) {
             return Err(EINVAL);
         }
