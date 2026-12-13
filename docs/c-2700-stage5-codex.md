@@ -7,3 +7,7 @@
 对照 #63 dc17962 与 5cc5a95 的 rv_vfs、ext4、linux_vm_pages、memory_set、disk_suite 和 VFS。C 的 fd_events_in 已按原表查询，但 reset 清零及 fork 复制父表计数会使旧等待者命中新槽。改为槽位计数跨生命周期递增，管道和 Unix 流仍被引用时关闭编号也推动重查。RV 表容量对齐 512，单表仍为 1024，LA 沿用 SUITE_PROCESSES。宿主 wait_does_not_follow_reused_process_slot 通过，覆盖 fd 1023、复用、父退出和子持有。
 
 合流时 #61 31606e0 与 #63 的 local_io_wait 只保留一份，LocalFdWait、local_fd_wait、local_poll_wait 的 cfg 要同时覆盖 RV、LA。保留 C 的分段表及 slot_events。A 的私有驻留页快照由 VM 持有，C 的 MappingSource 由最后的 MappedNode/drop 或 LA release_mapping 释放，关闭根表只递减共享打开描述引用。#64 fb31e4d 的共享/拆表需单独按实际表身份衔接。本轮未做调度或联合验证。
+
+## 45 实现 fsopen 和独立文件系统上下文
+
+VFS、fs_context.rs、procfs.rs 使用按需分配的上下文和共享打开描述，最后关闭时释放。stage45_fsopen 通过，覆盖未知类型、非法 flags、两个 tmpfs 上下文、CLOEXEC、dup 和 close_range。本线的传统挂载无凭据入口，接入 #66 时须统一校验 CAP_SYS_ADMIN。下一步配置和创建。

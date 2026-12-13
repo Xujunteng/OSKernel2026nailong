@@ -1373,6 +1373,7 @@ impl FileState {
                     copy_target(&text[..len], output)
                 }
             }
+            Object::FsContext => copy_target(b"anon_inode:[fscontext]", output),
             Object::EventFd(_) => copy_target(b"anon_inode:[eventfd]", output),
             Object::Epoll(_) => copy_target(b"anon_inode:[eventpoll]", output),
             Object::TimerFd(_) => copy_target(b"anon_inode:[timerfd]", output),

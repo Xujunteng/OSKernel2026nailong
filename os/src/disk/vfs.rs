@@ -31,6 +31,8 @@ mod fat;
 mod fifo;
 #[path = "vfs/file_copy.rs"]
 mod file_copy;
+#[path = "vfs/fs_context.rs"]
+mod fs_context;
 #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
 #[path = "vfs/mapping.rs"]
 mod mapping;
@@ -252,6 +254,7 @@ enum Object {
     PipeWrite(usize),
     Fifo(pipe::FifoEnd),
     UnixStream(unix::Stream),
+    FsContext,
     EventFd(usize),
     Epoll(usize),
     TimerFd(usize),
@@ -660,6 +663,7 @@ pub(crate) struct FileState {
     tmpfs: alloc::vec::Vec<mount::Tmpfs>,
     overlay: RefCell<overlay::OverlayState>,
     pipes: Pipes,
+    contexts: alloc::vec::Vec<fs_context::FsContext>,
     eventfds: eventfd::EventFds,
     epolls: RefCell<epoll::Epolls>,
     timerfds: timerfd::TimerFds,
@@ -695,6 +699,7 @@ impl FileState {
             tmpfs: alloc::vec::Vec::new(),
             overlay: RefCell::new(overlay::OverlayState::new()),
             pipes: Pipes::new(),
+            contexts: alloc::vec::Vec::new(),
             eventfds: eventfd::EventFds::new(),
             epolls: RefCell::new(epoll::Epolls::new()),
             timerfds: timerfd::TimerFds::new(),
@@ -956,6 +961,7 @@ impl FileState {
         self.tmpfs.clear();
         self.instances.clear();
         self.overlay.get_mut().reset();
+        self.contexts.clear();
         self.eventfds.reset();
         self.epolls.get_mut().reset();
         self.timerfds.reset();
@@ -1165,6 +1171,7 @@ impl FileState {
                 | 279
                 | 285..=287
                 | 291
+                | 430
                 | 436..=437
                 | 439
                 | 441
@@ -1367,6 +1374,7 @@ impl FileState {
             51 => self.chroot::<U, R>(fs, a),
             52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
             57 => self.close(a as i32 as isize as usize).map(|()| 0),
+            430 => self.fsopen::<U>(a, b as u32),
             436 => self.close_range(a as u32, b as u32, c as u32),
             59 => self.pipe::<U>(a, b),
             61 => self.getdents::<U, R>(fs, a, b, c),
@@ -1708,6 +1716,7 @@ impl FileState {
                 Object::UnixStream(stream) => {
                     stream.close(&mut self.ram.borrow_mut(), &mut self.pipes)
                 }
+                Object::FsContext => self.close_context(slot),
                 Object::EventFd(index) => {
                     self.eventfds.close(index);
                     self.pipes.generation = self.pipes.generation.wrapping_add(1);
@@ -1992,6 +2001,7 @@ impl FileState {
             Object::PipeWrite(index) => self.pipes.events(index, false),
             Object::Fifo(end) => self.pipes.fifo_events(end),
             Object::UnixStream(stream) => stream.events(&self.pipes),
+            Object::FsContext => (0, 0),
             Object::EventFd(index) => self.eventfds.events(index),
             Object::TimerFd(index) => self.timerfds.events(index),
             Object::Inotify(index) => self.inotifies.events(index),
@@ -3440,6 +3450,7 @@ impl FileState {
                     }
                 }
                 Object::UnixStream(_)
+                | Object::FsContext
                 | Object::EventFd(_)
                 | Object::Epoll(_)
                 | Object::TimerFd(_)
@@ -3958,6 +3969,16 @@ impl FileState {
             Object::Stdin | Object::Console => return Err(ESPIPE.into()),
             Object::EventFd(index) if offset.is_none() => {
                 return self.eventfd_io::<U>(index, ptr, len, write, nonblock);
+            }
+            Object::FsContext => {
+                return Err((if offset.is_some() {
+                    ESPIPE
+                } else if write {
+                    EINVAL
+                } else {
+                    -61
+                })
+                .into());
             }
             Object::EventFd(_) => return Err(ESPIPE.into()),
             Object::Epoll(_) => {
@@ -4605,6 +4626,7 @@ impl FileState {
             | Object::PipeWrite(_)
             | Object::Fifo(_)
             | Object::UnixStream(_)
+            | Object::FsContext
             | Object::EventFd(_)
             | Object::Epoll(_)
             | Object::TimerFd(_)
@@ -4711,6 +4733,7 @@ impl FileState {
             Object::Node(inode) => self.metadata(fs, inode),
             Object::Fifo(end) => self.metadata(fs, end.inode),
             Object::UnixStream(_) => Ok(unix::metadata(slot)),
+            Object::FsContext => Ok(fs_context::metadata(slot)),
             Object::EventFd(index) => Ok(eventfd::EventFds::metadata(index)),
             Object::Epoll(index) => Ok(epoll::Epolls::metadata(index)),
             Object::TimerFd(index) => Ok(timerfd::TimerFds::metadata(index)),

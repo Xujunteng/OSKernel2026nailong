@@ -7626,3 +7626,24 @@ fn wait_does_not_follow_reused_process_slot() {
     assert_ne!(f.pipe_generation(), before);
     assert!(live.changed(&f));
 }
+
+#[test]
+fn stage45_fsopen() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    HostUser::store(16, b"tmpfs\0").unwrap();
+    HostUser::store(32, b"unknown\0").unwrap();
+    let mut call = |id, args| f.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(430, [32, 0, 0, 0, 0, 0]), -19);
+    assert_eq!(call(430, [16, 2, 0, 0, 0, 0]), -22);
+    assert_eq!(call(430, [16, 1, 0, 0, 0, 0]), 3);
+    assert_eq!(call(430, [16, 0, 0, 0, 0, 0]), 4);
+    assert_eq!(call(25, [3, 1, 0, 0, 0, 0]), 1);
+    assert_eq!(call(23, [3, 0, 0, 0, 0, 0]), 5);
+    assert_eq!(call(436, [3, 4, 0, 0, 0, 0]), 0);
+    assert_eq!(call(25, [5, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(call(63, [5, 128, 10, 0, 0, 0]), -61);
+}
