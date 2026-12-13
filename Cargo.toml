@@ -12,6 +12,7 @@ test = false
 bench = false
 
 [features]
+ltp-target-timeout = ["official"]
 official = ["la-suite", "la-glibc-runtime"]
 la-glibc-runtime = ["la-suite"]
 la-platform = []

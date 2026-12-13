@@ -201,6 +201,8 @@ fn run_case(case: &Case) -> Outcome {
             .min(usize::MAX as u128) as usize;
         state.missing = MissingSyscalls::default();
     }
+    #[cfg(feature = "ltp-target-timeout")]
+    itimer::start_targets(task.tgid(), case.target_seconds);
     add_task(task);
     loop {
         let ran = processor::run_next();

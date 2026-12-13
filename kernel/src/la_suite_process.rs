@@ -242,6 +242,8 @@ struct Tasks<'a> {
     // A process owns this total across worker exits and exec, up to its final reap.
     process_cpu: &'a mut [CpuTimes; LIMIT],
     real_timers: alloc::vec::Vec<itimer::RealTimer>,
+    #[cfg(feature = "ltp-target-timeout")]
+    target_budget: crate::suite::TargetBudget,
     // Start of the current CPU turn, shared by all syscalls in this turn.
     scheduled_at: u64,
     reschedule_after_dispatch: bool,
@@ -286,6 +288,8 @@ impl<'a> Tasks<'a> {
             thread_end: LIMIT,
             process_cpu,
             real_timers: alloc::vec::Vec::new(),
+            #[cfg(feature = "ltp-target-timeout")]
+            target_budget: crate::suite::TargetBudget::new(),
             scheduled_at: now,
             reschedule_after_dispatch: false,
             kernel_slice: None,
@@ -698,6 +702,9 @@ impl<'a> Tasks<'a> {
             self.process_end = self.process_end.max(child + 1);
         }
         if !thread {
+            #[cfg(feature = "ltp-target-timeout")]
+            self.target_budget
+                .fork(parent, pid, self.slots[child].started_at);
             trace_process(format_args!("fork parent={} child={}", parent, pid));
         }
         self.slots[self.active].complete_syscall(pid as isize);
@@ -818,6 +825,8 @@ impl<'a> Tasks<'a> {
             "exit pid={} status={:#x}",
             id.pid, wait_status
         ));
+        #[cfg(feature = "ltp-target-timeout")]
+        self.target_budget.exit(id.pid);
         fs.exit_process(id.pid);
         self.real_timers.retain(|timer| timer.group != slot);
         image_pool::release(slot);
@@ -883,6 +892,8 @@ pub(super) fn run(
     };
     trace_process(format_args!("begin root={}", root.pid));
     let mut tasks = Tasks::new(root, context, mapping, hz, actions, process_cpu);
+    #[cfg(feature = "ltp-target-timeout")]
+    tasks.target_budget.start(root.pid, hz, fs.target_seconds);
     let mut root_stop = None;
     let mut root_session = tasks.slots[0].sid;
     let mut release_detached = false;

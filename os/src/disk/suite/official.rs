@@ -133,6 +133,10 @@ pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outc
                 &args
             },
             workspace: None,
+            // Apply one interval to every direct child of the LTP shell,
+            // including setup helpers. Never change the whole-script deadline.
+            #[cfg(feature = "ltp-target-timeout")]
+            target_seconds: if script.group == "ltp" { 15 } else { 0 },
             // A stalled script must release the guest for the next group.
             user_timeout_ms: match script.group.as_str() {
                 // Whole-script limits include all children (all eight iozone commands,

@@ -119,6 +119,10 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
             .children
             .push(Arc::clone(&child));
     }
+    #[cfg(feature = "ltp-target-timeout")]
+    if !thread {
+        super::itimer::fork_target(parent.tgid(), pid);
+    }
     RUN.exclusive_access().descendants.push(Arc::clone(&child));
     add_task(child);
     pid as isize

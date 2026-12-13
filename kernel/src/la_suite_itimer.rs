@@ -96,15 +96,30 @@ impl Tasks<'_> {
     }
 
     pub(super) fn next_alarm(&self) -> Option<u64> {
-        self.real_timers
+        let deadlines = self
+            .real_timers
             .iter()
             .filter(|t| !t.waiting_for_dequeue)
-            .map(|t| t.deadline)
-            .min()
+            .map(|t| t.deadline);
+        #[cfg(feature = "ltp-target-timeout")]
+        let deadlines = deadlines.chain(self.target_budget.next());
+        deadlines.min()
     }
 
     pub(super) fn expire_alarms(&mut self, now: u64) -> bool {
         let mut fired = false;
+        #[cfg(feature = "ltp-target-timeout")]
+        while let Some(pid) = self.target_budget.take_expired(now) {
+            if let Some(slot) = self
+                .slots
+                .iter()
+                .position(|t| t.id.pid == pid && t.state.is_live())
+            {
+                // SIGKILL is process-directed, including a leader with live workers.
+                let _ = self.send_process_signal(slot, 9, SignalInfo::KERNEL);
+                fired = true;
+            }
+        }
         let mut i = 0;
         while i < self.real_timers.len() {
             let t = &mut self.real_timers[i];

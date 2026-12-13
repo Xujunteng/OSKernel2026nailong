@@ -306,6 +306,11 @@ fn queue(
     Ok(waited || (!blocked && !action.ignored(signo)))
 }
 
+#[cfg(feature = "ltp-target-timeout")]
+pub(super) fn kill_target(pid: usize) {
+    send_group(&RUN.exclusive_access(), pid, Event::new(SIGKILL, 128, 0));
+}
+
 pub(super) fn raise_alarm(tgid: usize) -> bool {
     let run = RUN.exclusive_access();
     let live = || {

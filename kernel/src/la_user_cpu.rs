@@ -39,6 +39,8 @@ pub(crate) struct SuiteFiles<'a, 'disk> {
     // PT_INTERP reads use scratch after that prefix.
     pub cached_exec: Option<(u32, usize)>,
     pub user_timeout_ms: usize,
+    #[cfg(feature = "ltp-target-timeout")]
+    pub target_seconds: u64,
 }
 
 #[cfg(feature = "la-suite")]
