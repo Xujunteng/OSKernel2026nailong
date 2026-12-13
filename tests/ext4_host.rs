@@ -2492,16 +2492,34 @@ fn proc_meminfo_tracks_ram_file_pages_and_matches_sysinfo() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = LA_FILES.lock().unwrap_or_else(|err| err.into_inner());
+    files
+        .start_with_config(&mut fs, ext4::ROOT, None, &[])
+        .unwrap();
+    let empty = files.memory();
+    assert_eq!(
+        (empty.total - empty.free, empty.shared, empty.cached),
+        (2, 1, 1)
+    );
     files.reset(&mut fs, ext4::ROOT);
     let mut call =
         |files: &mut vfs::FileState, id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    let mut account_pages = 0usize;
+    for path in [b"/etc/passwd\0".as_slice(), b"/etc/group\0".as_slice()] {
+        HostUser::store(64, path).unwrap();
+        assert_eq!(call(&mut files, 79, [CWD, 64, 256, 0, 0, 0]), 0);
+        let size = USER.with_borrow(|user| u64::from_le_bytes(user[304..312].try_into().unwrap()));
+        assert!(size > 0);
+        account_pages += usize::try_from(size.div_ceil(4096)).unwrap();
+    }
+    assert_eq!(account_pages, 2);
     HostUser::store(0, b"/proc/meminfo\0").unwrap();
     HostUser::store(20, b"/proc\0").unwrap();
     HostUser::store(32, b"temporary\0").unwrap();
     let before = files.memory();
+    assert_eq!(before.free, empty.free - account_pages);
     assert_eq!(
         (before.total - before.free, before.shared, before.cached),
-        (2, 1, 1)
+        (2 + account_pages, 1 + account_pages, 1 + account_pages)
     );
     let dir = call(&mut files, 56, [CWD, 20, 0o200000, 0, 0, 0]);
     assert!(dir >= 0);
@@ -2564,6 +2582,17 @@ fn proc_meminfo_tracks_ram_file_pages_and_matches_sysinfo() {
     assert_eq!(
         (after.free, after.shared, after.cached),
         (before.free, before.shared, before.cached)
+    );
+    files.reset(&mut fs, ext4::ROOT);
+    let reinitialized = files.memory();
+    assert_eq!(
+        (
+            reinitialized.total,
+            reinitialized.free,
+            reinitialized.shared,
+            reinitialized.cached
+        ),
+        (before.total, before.free, before.shared, before.cached)
     );
 }
 
