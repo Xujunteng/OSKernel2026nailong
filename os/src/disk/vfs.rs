@@ -1782,10 +1782,8 @@ impl FileState {
             self.proc_metadata(inode)
         } else if inode >= FIRST_INODE {
             self.ram.borrow().metadata(inode)
-        } else if let Some(file) = self.directory_index.borrow().cached_file(inode) {
-            Ok(file.metadata())
         } else {
-            fs.metadata(inode).map_err(errno)
+            self.directory_index.borrow_mut().metadata(fs, inode)
         }
     }
 
@@ -2014,6 +2012,7 @@ impl FileState {
         } else {
             base
         };
+        let mut parent_meta = None;
         if let Some(expected_fs) = start_fs
             && self.filesystem_id(parent) != expected_fs
         {
@@ -2029,13 +2028,20 @@ impl FileState {
                 .map_or(len, |index| cursor + index);
             if end == cursor {
                 if end == len {
-                    let meta = self.metadata(fs, parent)?;
+                    let meta = match parent_meta {
+                        Some(meta) => meta,
+                        None => self.metadata(fs, parent)?,
+                    };
                     return meta.is_directory().then_some(meta).ok_or(ENOTDIR);
                 }
                 cursor += 1;
                 continue;
             }
-            self.search(self.metadata(fs, parent)?, options.access)?;
+            let dir = match parent_meta {
+                Some(meta) => meta,
+                None => self.metadata(fs, parent)?,
+            };
+            self.search(dir, options.access)?;
             let name = &bytes[cursor..end];
             if name.len() > 255 {
                 return Err(ENAMETOOLONG);
@@ -2045,7 +2051,7 @@ impl FileState {
                     if beneath && parent == options.anchor {
                         return Err(EXDEV);
                     }
-                    self.metadata(fs, parent)?
+                    dir
                 } else {
                     self.lookup(fs, parent, name)?
                 };
@@ -2100,6 +2106,7 @@ impl FileState {
                         return self.metadata(fs, dir);
                     }
                     parent = dir;
+                    parent_meta = None;
                     cursor = end + 1;
                     continue;
                 }
@@ -2113,10 +2120,12 @@ impl FileState {
                                 return Err(EXDEV);
                             }
                             if end < len {
-                                if !self.metadata(fs, target)?.is_directory() {
+                                let target_meta = self.metadata(fs, target)?;
+                                if !target_meta.is_directory() {
                                     return Err(ENOTDIR);
                                 }
                                 parent = target;
+                                parent_meta = Some(target_meta);
                                 cursor = end + 1;
                                 continue;
                             }
@@ -2166,11 +2175,14 @@ impl FileState {
                         return Err(EXDEV);
                     }
                     parent = root_inode;
+                    parent_meta = None;
                     if let Some(expected_fs) = start_fs
                         && self.filesystem_id(parent) != expected_fs
                     {
                         return Err(EXDEV);
                     }
+                } else {
+                    parent_meta = Some(dir);
                 }
                 continue;
             }
@@ -2192,6 +2204,7 @@ impl FileState {
                 return Ok(meta);
             }
             parent = meta.inode;
+            parent_meta = Some(meta);
             cursor = end + 1;
         }
     }

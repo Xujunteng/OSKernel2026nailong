@@ -5,6 +5,7 @@ use super::{Ext4, Metadata, ReadAt, Result, errno, ext4::MappedFile};
 const SLOTS: usize = 4096;
 const NAME_BYTES: usize = 128 * 1024;
 const LOOKUPS: usize = 64;
+const NODES: usize = 64;
 const WAYS: usize = 2;
 const LOOKUP_NAME: usize = 48;
 const FILES: usize = 16;
@@ -40,6 +41,7 @@ pub(super) struct DirIndex {
     used: usize,
     entries: [Entry; SLOTS],
     recent: [Option<Lookup>; LOOKUPS],
+    nodes: [Option<Metadata>; NODES],
     files: [Option<MappedFile>; FILES],
 }
 
@@ -52,6 +54,7 @@ impl DirIndex {
             used: 0,
             entries: [Entry::EMPTY; SLOTS],
             recent: [const { None }; LOOKUPS],
+            nodes: [None; NODES],
             files: [None; FILES],
         }
     }
@@ -59,11 +62,47 @@ impl DirIndex {
     pub(super) fn invalidate(&mut self) {
         self.directory = None;
         self.recent.fill_with(|| None);
+        self.nodes.fill(None);
         self.files.fill(None);
     }
 
-    pub(super) fn cached_file(&self, inode: u32) -> Option<MappedFile> {
+    fn cached_file(&self, inode: u32) -> Option<MappedFile> {
         self.files[inode as usize % FILES].filter(|file| file.metadata().inode == inode)
+    }
+
+    fn cache_metadata(&mut self, metadata: Metadata) {
+        let set = (metadata.inode as usize % (NODES / WAYS)) * WAYS;
+        for index in set..set + WAYS {
+            if self.nodes[index].is_some_and(|entry| entry.inode == metadata.inode) {
+                self.nodes[index] = Some(metadata);
+                self.nodes.swap(set, index);
+                return;
+            }
+        }
+        self.nodes[set + 1] = self.nodes[set];
+        self.nodes[set] = Some(metadata);
+    }
+
+    /// Reuse validated immutable EXT4 inode metadata across path walks and
+    /// directory search permission checks.
+    pub(super) fn metadata<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+    ) -> Result<Metadata> {
+        if let Some(file) = self.cached_file(inode) {
+            return Ok(file.metadata());
+        }
+        let set = (inode as usize % (NODES / WAYS)) * WAYS;
+        for index in set..set + WAYS {
+            if let Some(metadata) = self.nodes[index].filter(|entry| entry.inode == inode) {
+                self.nodes.swap(set, index);
+                return Ok(metadata);
+            }
+        }
+        let metadata = fs.metadata(inode).map_err(errno)?;
+        self.cache_metadata(metadata);
+        Ok(metadata)
     }
 
     /// Keep a checked regular inode and its extent root across sequential
@@ -101,8 +140,8 @@ impl DirIndex {
             }
         }
         // A hit already proves the parent was a checked directory. Only a
-        // miss needs to read it again to decide whether to index a large one.
-        let parent = fs.metadata(directory).map_err(errno)?;
+        // miss needs to inspect it again to decide whether to index a large one.
+        let parent = self.metadata(fs, directory)?;
         if !parent.is_directory() {
             return Err(super::ENOTDIR);
         }
@@ -112,10 +151,13 @@ impl DirIndex {
             None
         };
         let metadata = match indexed {
-            Some(inode) => fs.metadata(inode.ok_or(super::ENOENT)?),
-            None => fs.child(directory, name),
-        }
-        .map_err(errno)?;
+            Some(inode) => self.metadata(fs, inode.ok_or(super::ENOENT)?)?,
+            None => {
+                let metadata = fs.child(directory, name).map_err(errno)?;
+                self.cache_metadata(metadata);
+                metadata
+            }
+        };
         if name.len() <= LOOKUP_NAME {
             let mut saved = [0; LOOKUP_NAME];
             saved[..name.len()].copy_from_slice(name);
