@@ -329,7 +329,7 @@ impl FileState {
         target: usize,
         path: &mut [u8; MAX_PATH],
     ) -> Result<usize> {
-        let (src, mut src_name) = self.mount_point(fs, U::path(source, path)?)?;
+        let (src, src_name) = self.mount_point(fs, U::path(source, path)?)?;
         let (dst, dst_name) = self.mount_point(fs, U::path(target, path)?)?;
         if src.is_directory() != dst.is_directory() {
             return Err(ENOTDIR);
@@ -350,6 +350,20 @@ impl FileState {
         {
             return Err(EINVAL);
         }
+        let instance = self.clone_instance(src, src_name, dst.path(), dst_name)?;
+        self.instances.try_reserve(1).map_err(|_| super::ENOMEM)?;
+        self.next_mount_id = instance.id.checked_add(1).ok_or(-28isize)?;
+        self.instances.push(instance);
+        Ok(0)
+    }
+
+    fn clone_instance(
+        &self,
+        src: super::Located,
+        mut src_name: super::OpenName,
+        covered: super::PathRef,
+        dst_name: super::OpenName,
+    ) -> Result<Instance> {
         let original = self.instances.iter().find(|m| m.id == src.mount);
         let flags = original.map_or(
             if src.inode < FIRST_INODE {
@@ -363,7 +377,7 @@ impl FileState {
             if let Some((name, _)) = original.and_then(|m| m.file_names) {
                 src_name = name;
             }
-            if src_name.len == 0 || dst_name.len == 0 {
+            if src_name.len == 0 || (covered.mount != 0 && dst_name.len == 0) {
                 return Err(super::ENAMETOOLONG);
             }
             Some((src_name, dst_name))
@@ -374,20 +388,16 @@ impl FileState {
             0 => ext4::ROOT,
             root => root,
         };
-        let id = self.next_mount_id;
-        self.instances.try_reserve(1).map_err(|_| -12isize)?;
-        self.next_mount_id = id.checked_add(1).ok_or(-28isize)?;
-        self.instances.push(Instance {
+        Ok(Instance {
             propagation: Propagation::Private,
-            id,
+            id: self.next_mount_id,
             fs_root,
             bind: true,
             file_names,
             root: src.inode,
-            covered: dst.path(),
+            covered,
             flags,
-        });
-        Ok(0)
+        })
     }
 
     fn in_subtree(&self, mut id: u32, ancestor: u32) -> bool {

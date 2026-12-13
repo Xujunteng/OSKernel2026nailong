@@ -163,3 +163,42 @@ impl FileState {
         self.relocate(fs, src, dst, name)
     }
 }
+
+const EMPTY_PATH: usize = 0x1000;
+const NOFOLLOW: usize = 0x100;
+const NO_AUTOMOUNT: usize = 0x800;
+
+impl FileState {
+    pub(in super::super) fn open_tree<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        path: usize,
+        flags: usize,
+    ) -> Result<usize> {
+        const CLONE: usize = 1;
+        if flags & !(CLONE | O_CLOEXEC | EMPTY_PATH | NOFOLLOW | NO_AUTOMOUNT) != 0 {
+            return Err(EINVAL);
+        }
+        let (src, name) = self.mount_endpoint::<U, R>(
+            fs,
+            fd,
+            path,
+            flags & EMPTY_PATH != 0,
+            flags & NOFOLLOW == 0,
+        )?;
+        let cloexec = flags & O_CLOEXEC != 0;
+        if flags & CLONE == 0 {
+            return self.path_descriptor::<U>(src.path(), name, cloexec);
+        }
+        // VFAT requires a live block device to flush at final release.
+        if super::fat::contains(src.inode)
+            || super::procfs::is_proc(src.inode)
+            || !(src.is_directory() || src.is_file())
+        {
+            return Err(-95);
+        }
+        let instance = self.clone_instance(src, name, DETACHED, OpenName::EMPTY)?;
+        self.detached_descriptor::<U>(instance, cloexec)
+    }
+}

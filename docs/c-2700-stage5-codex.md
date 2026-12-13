@@ -23,3 +23,7 @@ VFS、fs_context.rs、mount.rs、mount_api.rs 使用独立 ID、无父挂载的 
 ## 48 实现 move_mount 和 tmpfs 附着
 
 VFS、mount.rs、mount_api.rs 共用传统移动校验及更新，支持两端 dirfd、空路径和独立链接跟随，当前无自动挂载触发器。stage48_move_mount_chain 通过，从 fsopen 到实际写入、路径回读、4 KiB 限额、移动、忙卸载及关闭后卸载。验证 mode、uid、gid、source 生效。下一步克隆。
+
+## 49 实现 open_tree 挂载克隆
+
+VFS、mount.rs 和 mount_api.rs 共用绑定实例构造。支持路径 fd、空路径、最后链接不跟随、CLOEXEC 和非递归普通文件/目录克隆。stage49_open_tree 通过，核对 statx 同 inode 不同挂载 ID、原实例卸载后仍可读。未支持 proc、特殊节点和需在末次关闭刷盘的 VFAT 克隆。下一步属性。

@@ -7747,3 +7747,40 @@ fn stage48_move_mount_chain() {
         assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), 0);
     });
 }
+
+#[test]
+fn stage49_open_tree() {
+    use vfs::User;
+    stage4_case("tree", |call| {
+        let cwd = (-100isize) as usize;
+        for (addr, name) in [
+            (16, "tmpfs"),
+            (32, "/tmp/a"),
+            (64, "/tmp/b"),
+            (96, ""),
+            (112, "f"),
+            (128, "/tmp/b/f"),
+        ] {
+            HostUser::store(addr, format!("{name}\0").as_bytes()).unwrap();
+        }
+        for addr in [32, 64] {
+            assert_eq!(call(34, [cwd, addr, 0o755, 0, 0, 0]), 0);
+        }
+        assert_eq!(call(40, [0, 32, 16, 0, 0, 0]), 0);
+        assert_eq!(call(428, [cwd, 32, 2, 0, 0, 0]), -22);
+        assert_eq!(call(428, [cwd, 32, 0, 0, 0, 0]), 3);
+        assert_eq!(call(428, [3, 96, 0x1001 | 0o2000000, 0, 0, 0]), 4);
+        assert_eq!(call(25, [4, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(call(291, [3, 96, 4096, 4096, 512, 0]), 0);
+        assert_eq!(call(291, [4, 96, 4096, 4096, 768, 0]), 0);
+        assert_eq!(user_word(544), user_word(800));
+        assert_ne!(user_word(656), user_word(912));
+        assert_eq!(call(56, [3, 112, 66, 0o644, 0, 0]), 5);
+        assert_eq!(call(64, [5, 16, 5, 0, 0, 0]), 5);
+        assert_eq!(call(429, [4, 96, cwd, 64, 4, 0]), 0);
+        assert_eq!(call(436, [3, 5, 0, 0, 0, 0]), 0);
+        assert_eq!(call(39, [32, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(stage4_text(call, b"/tmp/b/f\0"), "tmpfs");
+        assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), 0);
+    });
+}
