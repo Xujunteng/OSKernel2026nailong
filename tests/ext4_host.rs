@@ -4827,9 +4827,14 @@ fn close_range_obeys_fd_flags_sharing_and_final_close() {
     assert_eq!(call(&mut files, 436, [event, max, max, 0, 0, 0]), -22);
     assert_eq!(call(&mut files, 436, [max, max, 0, 0, 0, 0]), 0);
 
-    files.proc_task(0, (10, 1), (10, 10), (b'R', 2), 0, 0);
-    assert_eq!(call(&mut files, 436, [event, notify, 2, 0, 0, 0]), -95);
-    assert_eq!(call(&mut files, 436, [event, notify, 6, 0, 0, 0]), -95);
+    files.clone_files(10, 10, 12, true, true).unwrap();
+    files.select_task(10, 12).unwrap();
+    assert_eq!(call(&mut files, 436, [event, notify, 6, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, 25, [event, 1, 0, 0, 0, 0]), 1);
+    assert_eq!(call(&mut files, 436, [event, notify, 2, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, 25, [event, 1, 0, 0, 0, 0]), -9);
+    files.exit_task(12);
+    files.select_process(10).unwrap();
     assert_eq!(call(&mut files, 25, [event, 1, 0, 0, 0, 0]), 0);
     assert_eq!(call(&mut files, 436, [event, notify, 4, 0, 0, 0]), 0);
     for fd in [event, timer, notify] {
@@ -5409,4 +5414,93 @@ fn high_fd_operations_dup_fcntl_close_range_procfs_poll_select_epoll_and_rlimit(
     assert_eq!(files.active_high_fd_chunks(), 0);
     HostUser::store(0, b"/proc/self/fd/1000\0").unwrap();
     assert_eq!(call(&mut files, &mut fs, 78, [cwd, 0, 128, 64, 0, 0]), -2);
+}
+
+#[test]
+fn shared_files_release_only_the_last_holder_and_isolate_detached_waiters() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let mut call = |f: &mut vfs::FileState, id, a, b, c| {
+        f.syscall::<HostUser, _>(&mut fs, id, [a, b, c, 0, 0, 0])
+    };
+    assert_eq!(call(&mut f, 59, 0, 0, 0), 0);
+    f.clone_files(10, 10, 11, false, true).unwrap();
+    let mut wait = f.local_fd_wait();
+    f.select_process(11).unwrap();
+    // Invalid ranges must not detach or change the table.
+    assert_eq!(call(&mut f, 436, 9, 3, 2), -22);
+    assert_eq!(call(&mut f, 24, 3, 1000, 0), 1000);
+    assert_eq!(call(&mut f, 57, 3, 0, 0), 0);
+    assert!(wait.changed(&f));
+    f.select_process(10).unwrap();
+    assert_eq!(call(&mut f, 25, 3, 1, 0), -9);
+    assert_eq!(call(&mut f, 25, 1000, 1, 0), 0);
+    let mut wait = f.local_fd_wait();
+    f.select_process(11).unwrap();
+    // Even a range beyond the current table must unshare.
+    assert_eq!(
+        call(&mut f, 436, u32::MAX as usize, u32::MAX as usize, 2),
+        0
+    );
+    assert_eq!(call(&mut f, 57, 1000, 0, 0), 0);
+    assert!(!wait.changed(&f));
+    f.exit_process(11);
+    f.select_process(10).unwrap();
+    f.clone_files(10, 10, 12, true, true).unwrap();
+    f.exit_task(10);
+    f.select_task(10, 12).unwrap();
+    assert_eq!(call(&mut f, 25, 1000, 1, 0), 0);
+    // Keep a separate reader while the last owner of the shared writer exits.
+    f.clone_files(10, 12, 13, false, false).unwrap();
+    f.select_process(13).unwrap();
+    assert_eq!(call(&mut f, 57, 4, 0, 0), 0);
+    HostUser::store(128, &[232, 3, 0, 0, 1, 0, 0, 0]).unwrap();
+    assert_eq!(f.poll_ready::<HostUser>(128, 1, false), Ok((None, false)));
+    f.exit_process(10);
+    f.select_process(13).unwrap();
+    assert_eq!(call(&mut f, 63, 1000, 64, 1), 0);
+    // Reuse one process slot more times than the pool has slots.
+    for _ in 0..150 {
+        f.clone_files(13, 13, 10, false, true).unwrap();
+        f.exit_process(10);
+    }
+    f.select_process(13).unwrap();
+    assert_eq!(call(&mut f, 25, 1000, 1, 0), 0);
+}
+
+#[test]
+fn posix_record_locks_follow_shared_and_detached_file_tables() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    HostUser::store(0, b"/tmp/locked\0").unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 56, [(-100isize) as usize, 0, 0o102, 0o600, 0, 0]),
+        3
+    );
+    let mut wrlock = [0u8; 32];
+    wrlock[0] = 1;
+    HostUser::store(128, &wrlock).unwrap();
+    let lock = |f: &mut vfs::FileState, fs: &mut Ext4<'_, Image>| {
+        f.syscall::<HostUser, _>(fs, 25, [3, 6, 128, 0, 0, 0])
+    };
+    assert_eq!(lock(&mut f, &mut fs), 0);
+    f.clone_files(10, 10, 11, false, true).unwrap();
+    f.select_process(11).unwrap();
+    assert_eq!(lock(&mut f, &mut fs), 0);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 97, [0x400, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(lock(&mut f, &mut fs), -11);
+    f.exit_process(10);
+    f.select_process(11).unwrap();
+    assert_eq!(lock(&mut f, &mut fs), 0);
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Fork-style Linux processes for the isolated RV suite.
+//! Fork-style Linux processes and threads for the isolated RV suite.
 use super::{RUN, TaskControlBlock, add_task, current_task, disk};
 use crate::mm::{UserAccess, copy_to_user, translated_byte_buffer};
 use crate::task::TaskStatus;
@@ -17,7 +17,7 @@ const CLONE_SIGHAND: usize = 0x800;
 const CLONE_THREAD: usize = 0x1_0000;
 const CLONE_SYSVSEM: usize = 0x4_0000;
 const CLONE_DETACHED: usize = 0x40_0000; // obsolete, ignored by Linux
-const THREAD_SHARING: usize = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+const THREAD_SHARING: usize = CLONE_VM | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD;
 // Allow the 96-worker context-switch workload and its supervisor to coexist
 // within an 8 MiB kernel-stack budget. Every task could own a process file table.
 const MAX_CASE_TASKS: usize = (8 * 1024 * 1024) / crate::config::KERNEL_STACK_SIZE;
@@ -25,7 +25,12 @@ const _: () = assert!(MAX_CASE_TASKS <= disk::MAX_FILE_TABLES);
 
 pub(crate) fn clone_process(args: [usize; 6]) -> isize {
     let [flags, stack, parent_tid, tls, child_tid, _] = args;
-    let supported = CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+    // Descriptor sharing is independent of VM and thread-group membership.
+    let supported = CLONE_FILES
+        | CLONE_SETTLS
+        | CLONE_PARENT_SETTID
+        | CLONE_CHILD_CLEARTID
+        | CLONE_CHILD_SETTID;
     let thread = flags & THREAD_SHARING == THREAD_SHARING
         && flags & !(THREAD_SHARING | CLONE_SYSVSEM | CLONE_DETACHED | supported) == 0;
     let fork = flags & 0xff == SIGCHLD && flags & !(0xff | supported) == 0;
@@ -78,8 +83,16 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
             .children
             .retain(|p| !Arc::ptr_eq(p, &child))
     };
-    if !thread && let Err(error) = disk::fork_files(parent.tgid(), pid) {
-        undo_fork();
+    if let Err(error) = disk::clone_files(
+        parent.tgid(),
+        parent.getpid(),
+        pid,
+        thread,
+        flags & CLONE_FILES != 0,
+    ) {
+        if !thread {
+            undo_fork();
+        }
         return error;
     }
     let tid = (pid as i32).to_ne_bytes();
@@ -103,7 +116,9 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         || (flags & CLONE_PARENT_SETTID != 0
             && copy_to_user(token, parent_tid as *mut u8, &tid).is_none())
     {
-        if !thread {
+        if thread {
+            disk::exit_thread_files(pid);
+        } else {
             disk::exit_files(pid);
             undo_fork();
         }

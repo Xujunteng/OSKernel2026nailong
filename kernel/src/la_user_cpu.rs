@@ -17,6 +17,8 @@ pub(crate) use image_pool::PROCESSES as SUITE_PROCESSES;
 #[cfg(feature = "la-suite")]
 #[path = "la_suite_process.rs"]
 mod suite_process;
+#[cfg(feature = "la-suite")]
+pub(crate) use suite_process::TASKS as SUITE_TASKS;
 
 #[cfg(feature = "la-suite")]
 pub(crate) unsafe fn init_image_pool(dtb: usize) {

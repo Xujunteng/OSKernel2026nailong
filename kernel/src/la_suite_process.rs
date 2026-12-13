@@ -24,7 +24,7 @@ mod select;
 mod socket;
 // Leaders need an image-pool slot; workers only need a task context.
 // The extra contexts remain available even with a full process table.
-const TASKS: usize = LIMIT + 24;
+pub(crate) const TASKS: usize = LIMIT + 24;
 use crate::linux_altstack as altstack;
 #[path = "la_suite_job_control.rs"]
 mod job_control;
@@ -193,6 +193,7 @@ impl Task {
                 // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
                 // validates everything before touching the stopped task's pages.
                 let mut interpreter = None;
+                let files = fs.descriptors.prepare_exec_files()?;
                 let program = fs.load_program(exe.size, &mut interpreter)?;
                 let user = image_pool::exec(slot, path, argv, envp, stack_limit, program)?;
                 // Commit to the new image only after the path, ELF and initial
@@ -201,7 +202,7 @@ impl Task {
                 self.mapping = user.mapping;
                 activate_image(space, self.mapping, Some(user.sp));
                 fs.descriptors.set_exec_identity(identity, interpreter);
-                fs.descriptors.close_on_exec();
+                fs.descriptors.commit_exec_files(files);
                 fs.descriptors.proc_exec(slot, path, argv.iter().copied());
                 self.context = Context::new(user.entry, user.sp);
                 self.credentials.after_exec();
@@ -470,7 +471,7 @@ impl<'a> Tasks<'a> {
         }
         let pid = self.slots[owner].id.pid;
         // Only slots whose descriptor state was created successfully are runnable.
-        fs.select_process(pid)
+        fs.select_task(pid, self.slots[slot].id.pid)
             .expect("runnable task has descriptors");
         self.scheduled_at = constant_clock::ticks();
         self.reschedule_after_dispatch = false;
@@ -656,10 +657,12 @@ impl<'a> Tasks<'a> {
         next_pid: &mut usize,
         fs: &mut crate::vfs::FileState,
     ) -> Result<usize, isize> {
-        const THREAD: usize = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000;
+        const CLONE_FILES: usize = 0x400;
+        const THREAD: usize = 0x100 | 0x200 | 0x800 | 0x10000;
         const SETTLS: usize = 0x80000;
         const PARENT_SETTID: usize = 0x100000;
-        let extra = CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SETTLS | PARENT_SETTID;
+        let extra =
+            CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SETTLS | PARENT_SETTID | CLONE_FILES;
         let thread =
             args[0] & THREAD == THREAD && args[0] & !(THREAD | extra | 0x40000 | 0x400000) == 0;
         if !thread && args[0] & !extra != SIGCHLD {
@@ -694,13 +697,17 @@ impl<'a> Tasks<'a> {
         }
         let group = self.slots[self.active].group;
         let parent = self.slots[group].id.pid;
-        if !thread {
+        let parent_tid = self.slots[self.active].id.pid;
+        let share_files = args[0] & CLONE_FILES != 0;
+        if thread {
+            fs.clone_files(parent, parent_tid, pid, true, share_files)?;
+        } else {
             let tids = suite_vm::fork_tid_pages(
                 (args[0] & PARENT_SETTID != 0).then_some(args[2]),
                 (args[0] & CLONE_CHILD_SETTID != 0).then_some(child_tid),
             )?;
             image_pool::fork(group, child, &self.slots[group].mapping)?;
-            if let Err(error) = fs.fork_process(parent, pid) {
+            if let Err(error) = fs.clone_files(parent, parent_tid, pid, false, share_files) {
                 image_pool::release(child);
                 return Err(error);
             }
@@ -709,8 +716,20 @@ impl<'a> Tasks<'a> {
             self.process_cpu[child] = CpuTimes::ZERO;
             fs.proc_fork(group, child);
         }
-        if args[0] & PARENT_SETTID != 0 {
-            UserMemory::store(args[2], &(pid as i32).to_le_bytes())?;
+        if args[0] & PARENT_SETTID != 0
+            && let Err(error) = UserMemory::store(args[2], &(pid as i32).to_le_bytes())
+        {
+            // The child is not yet runnable. Drop its reference even if it
+            // shares the caller's table and restore the caller's selection.
+            if thread {
+                fs.exit_task(pid);
+            } else {
+                suite_vm::discard_fork(child, fs);
+                image_pool::release(child);
+                fs.exit_process(pid);
+            }
+            fs.select_task(parent, parent_tid)?;
+            return Err(error);
         }
         *next_pid += 1;
         let mut task = Task {
@@ -1385,10 +1404,17 @@ pub(super) fn run(
                             task.robust = 0;
                             task.clear_tid = 0;
                             for (slot, worker) in tasks.slots.iter_mut().enumerate() {
-                                if slot != active && worker.group == active {
+                                if slot != active
+                                    && worker.group == active
+                                    && worker.state.is_live()
+                                {
+                                    fs.descriptors.exit_task(worker.id.pid);
                                     worker.state = State::Free;
                                 }
                             }
+                            fs.descriptors
+                                .select_task(tgid, tgid)
+                                .expect("exec kept the leader's table");
                         }
                         Err(error) => task.complete_syscall(error),
                     }

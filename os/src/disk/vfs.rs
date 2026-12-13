@@ -28,6 +28,9 @@ mod link;
 use dir_index::DirIndex;
 #[path = "vfs/fat.rs"]
 mod fat;
+#[path = "vfs/fd_table.rs"]
+mod fd_table;
+pub(crate) use fd_table::ExecFiles;
 #[path = "vfs/fifo.rs"]
 mod fifo;
 #[path = "vfs/file_copy.rs"]
@@ -508,33 +511,21 @@ impl FdTable {
     }
 }
 
+#[derive(Clone, Copy)]
 struct ProcessFiles {
     pid: usize,
-    close_generation: u64,
     cwd: u32,
     root: u32,
     umask: u16,
-    descriptors: FdTable,
 }
 
 impl ProcessFiles {
     const EMPTY: Self = Self {
         pid: 0,
-        close_generation: 0,
         cwd: 0,
         root: ext4::ROOT,
         umask: 0o022,
-        descriptors: FdTable::EMPTY,
     };
-
-    fn reset(&mut self) {
-        self.pid = 0;
-        self.close_generation = 0;
-        self.cwd = 0;
-        self.root = ext4::ROOT;
-        self.umask = 0o022;
-        self.descriptors.reset();
-    }
 }
 
 /// A local wait observes changes to pipe endpoints and to the calling
@@ -551,7 +542,7 @@ pub(crate) struct LocalFdWait {
 #[cfg(any(test, target_arch = "loongarch64"))]
 impl LocalFdWait {
     pub(crate) fn changed(&mut self, files: &FileState) -> bool {
-        if self.closed != files.processes[self.table].close_generation {
+        if self.closed != files.tables[self.table].closed {
             return true;
         }
         let generation = if self.poll.is_some() {
@@ -608,6 +599,9 @@ pub(crate) struct FileState {
     pub(crate) credentials: Credentials,
     workspace: Option<&'static str>,
     processes: [ProcessFiles; MAX_FILE_TABLES],
+    tasks: [fd_table::TaskFiles; fd_table::TASKS],
+    tables: [fd_table::SharedTable; fd_table::TASKS],
+    current: usize,
     slot_generations: [u8; MAX_FILE_TABLES],
     active: usize,
     files: [Option<OpenFile>; MAX_OPEN_FILES],
@@ -637,7 +631,10 @@ impl FileState {
     pub(crate) const fn new(ram: &'static RamStorage) -> Self {
         Self {
             credentials: Credentials::ROOT,
-            processes: [const { ProcessFiles::EMPTY }; MAX_FILE_TABLES],
+            processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
+            tasks: [fd_table::TaskFiles::EMPTY; fd_table::TASKS],
+            tables: [const { fd_table::SharedTable::EMPTY }; fd_table::TASKS],
+            current: 0,
             slot_generations: [0; MAX_FILE_TABLES],
             active: 0,
             workspace: None,
@@ -912,9 +909,8 @@ impl FileState {
         self.leases.reset();
         self.proc.reset();
         self.proc_maps = None;
-        for process in &mut self.processes {
-            process.reset();
-        }
+        self.processes.fill(ProcessFiles::EMPTY);
+        self.init_tables();
         self.slot_generations[0] =
             ((u32::from(self.slot_generations[0]) + 1) % procfs::FD_GENERATIONS) as u8;
         self.active = 0;
@@ -934,61 +930,14 @@ impl FileState {
         Ok(())
     }
 
-    pub(crate) fn select_process(&mut self, pid: usize) -> Result<()> {
-        if pid == 0 || pid == UNBOUND_PID {
-            return Err(-3);
-        }
-        if self.processes[0].pid == UNBOUND_PID {
-            self.processes[0].pid = pid;
-            self.proc.bind_executable(0, pid);
-        }
-        self.active = self
-            .processes
-            .iter()
-            .position(|p| p.pid == pid)
-            .ok_or(-3isize)?;
-        Ok(())
-    }
-
-    /// A fork copies descriptors, flags, cwd, root and the creation mask.
-    /// The offset and pipe endpoint remain shared until the final close.
-    pub(crate) fn fork_process(&mut self, parent: usize, child: usize) -> Result<()> {
-        self.select_process(parent)?;
-        if child == 0 || child == UNBOUND_PID || self.processes.iter().any(|p| p.pid == child) {
-            return Err(EINVAL);
-        }
-        let free = self
-            .processes
-            .iter()
-            .position(|p| p.pid == 0)
-            .ok_or(-11isize)?;
-        let descriptors = self.processes[self.active].descriptors.try_clone()?;
-        let cwd = self.processes[self.active].cwd;
-        let root = self.processes[self.active].root;
-        let umask = self.processes[self.active].umask;
-        let close_generation = self.processes[self.active].close_generation;
-        descriptors.for_each_open(|_, fd| {
-            self.files[fd.slot()]
-                .as_mut()
-                .expect("open descriptor")
-                .references += 1;
-        });
-        self.processes[free] = ProcessFiles {
-            pid: child,
-            close_generation,
-            cwd,
-            root,
-            umask,
-            descriptors,
-        };
-        self.proc.inherit_executable(self.active, free, child);
-        Ok(())
-    }
-
     pub(crate) fn exit_process(&mut self, pid: usize) {
-        if self.select_process(pid).is_err() {
+        if pid == 0 {
             return;
         }
+        let Some(slot) = self.processes.iter().position(|p| p.pid == pid) else {
+            return;
+        };
+        self.active = slot;
         self.close_active_process();
     }
 
@@ -996,14 +945,9 @@ impl FileState {
         let pid = self.processes[self.active].pid;
         self.cancel_fifo_process(pid);
         self.record_locks.discard_waiters(pid);
-        let mut fd = 0;
-        while let Some((open_fd, _)) = self.processes[self.active].descriptors.next_open_from(fd) {
-            self.close(open_fd).expect("live descriptor");
-            fd = open_fd + 1;
-        }
-        let cwd = self.processes[self.active].cwd;
-        let root = self.processes[self.active].root;
-        self.processes[self.active].reset();
+        self.release_process_tables();
+        let ProcessFiles { cwd, root, .. } = self.processes[self.active];
+        self.processes[self.active] = ProcessFiles::EMPTY;
         self.slot_generations[self.active] =
             ((u32::from(self.slot_generations[self.active]) + 1) % procfs::FD_GENERATIONS) as u8;
         for exe in self.proc.drop_executable(self.active) {
@@ -1057,15 +1001,20 @@ impl FileState {
         Ok(size)
     }
 
-    /// Only called after the new image and stack have been validated.
+    #[cfg(test)]
     pub(crate) fn close_on_exec(&mut self) {
+        let prepared = self.prepare_exec_files().unwrap();
+        self.commit_exec_files(prepared);
+    }
+
+    /// Only called after the new image and stack have been validated.
+    pub(crate) fn commit_exec_files(&mut self, prepared: ExecFiles) {
+        self.detach_prepared(prepared);
         let pid = self.processes[self.active].pid;
         self.cancel_fifo_process(pid);
         self.record_locks.discard_waiters(pid);
         let mut fd = 0;
-        while let Some((open_fd, entry)) =
-            self.processes[self.active].descriptors.next_open_from(fd)
-        {
+        while let Some((open_fd, entry)) = self.table().entries.next_open_from(fd) {
             if entry.cloexec() {
                 self.close(open_fd).expect("live close-on-exec descriptor");
             }
@@ -1080,9 +1029,7 @@ impl FileState {
 
     #[cfg(test)]
     pub(crate) fn active_high_fd_chunks(&self) -> usize {
-        self.processes[self.active]
-            .descriptors
-            .allocated_high_chunks()
+        self.table().entries.allocated_high_chunks()
     }
 
     pub(crate) fn handles(id: usize) -> bool {
@@ -1100,6 +1047,7 @@ impl FileState {
                 | 75..=77
                 | 78..=87
                 | 88
+                | 97
                 | 166
                 | 199
                 | 213
@@ -1133,7 +1081,7 @@ impl FileState {
         match syscall {
             // Descriptor management and readiness do not inspect procfs.
             19..=26 | 28 | 32 | 57 | 59 | 73 | 85..=87 | 199 | 279 | 441 => false,
-            436 => args[2] as u32 & CLOSE_RANGE_UNSHARE != 0,
+            97 | 436 => false,
             // Only regular and special nodes can route through procfs.
             61 | 63..=70 | 80 | 286 | 287 => self.open_file(args[0]).is_ok_and(
                 |(_, file)| matches!(file.object, Object::Node(inode) if procfs::is_proc(inode)),
@@ -1145,8 +1093,8 @@ impl FileState {
     #[cfg(any(test, target_arch = "loongarch64"))]
     pub(crate) fn local_fd_wait(&self) -> LocalFdWait {
         LocalFdWait {
-            table: self.active,
-            closed: self.processes[self.active].close_generation,
+            table: self.table_id(),
+            closed: self.table().closed,
             pipes: self.pipe_generation(),
             poll: None,
         }
@@ -1310,6 +1258,15 @@ impl FileState {
             51 => self.chroot::<U, R>(fs, a),
             52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
             57 => self.close(a as i32 as isize as usize).map(|()| 0),
+            97 => {
+                if a & !0x400 != 0 {
+                    return Err(EINVAL);
+                }
+                if a != 0 {
+                    self.unshare_files()?;
+                }
+                Ok(0)
+            }
             436 => self.close_range(a as u32, b as u32, c as u32),
             59 => self.pipe::<U>(a, b),
             61 => self.getdents::<U, R>(fs, a, b, c),
@@ -1359,11 +1316,11 @@ impl FileState {
     }
 
     fn fd(&self, fd: usize) -> Result<Fd> {
-        self.fd_in(self.active, fd)
+        self.fd_in(self.table_id(), fd)
     }
 
     fn fd_in(&self, table: usize, fd: usize) -> Result<Fd> {
-        self.processes[table].descriptors.get(fd).ok_or(EBADF)
+        self.tables[table].entries.get(fd).ok_or(EBADF)
     }
 
     fn open_file(&self, fd: usize) -> Result<(usize, OpenFile)> {
@@ -1462,8 +1419,8 @@ impl FileState {
     }
 
     fn next_fd<U: User>(&self, minimum: usize) -> Result<usize> {
-        self.processes[self.active]
-            .descriptors
+        self.table()
+            .entries
             .next_free(minimum, Self::fd_limit::<U>())
     }
 
@@ -1472,7 +1429,7 @@ impl FileState {
         if self.files.iter().all(Option::is_some) {
             return Err(ENFILE);
         }
-        self.processes[self.active].descriptors.ensure_slot(fd)?;
+        self.table_mut().entries.ensure_slot(fd)?;
         Ok(fd)
     }
 
@@ -1493,8 +1450,8 @@ impl FileState {
             async_sig: 0,
         });
         self.open_names[slot] = OpenName::EMPTY;
-        self.processes[self.active]
-            .descriptors
+        self.table_mut()
+            .entries
             .set_reserved(fd, Fd::new(slot, flags & O_CLOEXEC != 0));
         slot
     }
@@ -1557,15 +1514,15 @@ impl FileState {
 
     fn close_inner(&mut self, fd: usize, reclaim_empty: bool) -> Result<()> {
         let slot = self.fd(fd)?.slot();
-        let table = &mut self.processes[self.active];
-        table.descriptors.clear(fd, reclaim_empty);
-        table.close_generation = table.close_generation.wrapping_add(1);
-        if self.record_locks.close(
-            table.pid,
-            fd,
-            slot,
-            self.files[slot].expect("open description"),
-        ) {
+        let id = self.table_id();
+        let table = &mut self.tables[id];
+        table.entries.clear(fd, reclaim_empty);
+        table.closed = table.closed.wrapping_add(1);
+        if self
+            .record_locks
+            .close(id, fd, slot, self.files[slot].expect("open description"))
+            || table.users > 1
+        {
             self.notify_lock_release();
         }
         let file = self.files[slot].as_mut().expect("open description");
@@ -1643,10 +1600,8 @@ impl FileState {
         if first > last || flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 {
             return Err(EINVAL);
         }
-        // Fork gives each process its own descriptor table. Threads select
-        // the same table by TGID, and currently cannot detach it by TID.
-        if flags & CLOSE_RANGE_UNSHARE != 0 && !self.active_file_table_is_private() {
-            return Err(-95); // EOPNOTSUPP
+        if flags & CLOSE_RANGE_UNSHARE != 0 {
+            self.unshare_files()?;
         }
         let start = first as usize;
         if start >= MAX_FDS {
@@ -1654,14 +1609,10 @@ impl FileState {
         }
         let end = (last as usize).min(MAX_FDS - 1);
         if flags & CLOSE_RANGE_CLOEXEC != 0 {
-            self.processes[self.active]
-                .descriptors
-                .set_cloexec_range(start, end);
+            self.table_mut().entries.set_cloexec_range(start, end);
         } else {
             let mut fd = start;
-            while let Some((open_fd, _)) =
-                self.processes[self.active].descriptors.next_open_from(fd)
-            {
+            while let Some((open_fd, _)) = self.table().entries.next_open_from(fd) {
                 if open_fd > end {
                     break;
                 }
@@ -1684,14 +1635,8 @@ impl FileState {
             if target >= Self::fd_limit::<U>() {
                 return Err(EBADF);
             }
-            self.processes[self.active]
-                .descriptors
-                .ensure_slot(target)?;
-            if self.processes[self.active]
-                .descriptors
-                .get(target)
-                .is_some()
-            {
+            self.table_mut().entries.ensure_slot(target)?;
+            if self.table().entries.get(target).is_some() {
                 // Keep the already-allocated high chunk so replacement cannot
                 // fail with ENOMEM after closing the previous descriptor.
                 self.close_inner(target, false)?;
@@ -1699,17 +1644,15 @@ impl FileState {
             target
         } else {
             let target = self.next_fd::<U>(minimum)?;
-            self.processes[self.active]
-                .descriptors
-                .ensure_slot(target)?;
+            self.table_mut().entries.ensure_slot(target)?;
             target
         };
         self.files[slot]
             .as_mut()
             .expect("open description")
             .references += 1;
-        self.processes[self.active]
-            .descriptors
+        self.table_mut()
+            .entries
             .set_reserved(target, Fd::new(slot, cloexec));
         Ok(target)
     }
@@ -1727,10 +1670,8 @@ impl FileState {
         {
             return Err(ENFILE);
         }
-        self.processes[self.active].descriptors.ensure_slot(first)?;
-        self.processes[self.active]
-            .descriptors
-            .ensure_slot(second)?;
+        self.table_mut().entries.ensure_slot(first)?;
+        self.table_mut().entries.ensure_slot(second)?;
         Ok([first, second])
     }
 
@@ -1867,7 +1808,7 @@ impl FileState {
 
     /// Readiness and unconditional poll flags from the same descriptor snapshot.
     fn fd_events(&self, fd: usize) -> Result<(u16, u16, bool)> {
-        self.fd_events_in(self.active, fd)
+        self.fd_events_in(self.table_id(), fd)
     }
 
     fn fd_events_in(&self, table: usize, fd: usize) -> Result<(u16, u16, bool)> {
@@ -1921,8 +1862,8 @@ impl FileState {
             }
             1 => Ok(usize::from(descriptor.cloexec())),
             2 => {
-                self.processes[self.active]
-                    .descriptors
+                self.table_mut()
+                    .entries
                     .set_reserved(fd, Fd::new(slot, arg & 1 != 0));
                 Ok(0)
             }

@@ -972,6 +972,12 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
     });
 }
 
+/// Roll back a fork that failed before its first dispatch. The child has no
+/// active page table, so only its backing references need to be discarded.
+pub(super) fn discard_fork(child: usize, files: &mut FileState) {
+    with_vm(|vm| vm.discard(child, files));
+}
+
 pub(super) fn select(task: usize, space: &mut AddressSpace<'_>) {
     // The process switch has just cleared and rebuilt the image page tables.
     with_vm(|vm| {

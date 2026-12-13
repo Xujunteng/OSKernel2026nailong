@@ -139,9 +139,9 @@ fn with_files<T>(
 fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) -> Result<T, isize> {
     let mut files = FILES.exclusive_access();
     // While loading the first task, start_case has selected its fresh table.
-    // Once scheduled, threads share their leader's descriptors and cwd.
+    // Each retry must use the caller's fd table, including a detached worker.
     if let Some(task) = crate::task::current_task() {
-        files.select_process(task.tgid())?;
+        files.select_task(task.tgid(), task.getpid())?;
         files.credentials = *task.credentials.exclusive_access();
     }
     op(&mut files)
@@ -155,6 +155,10 @@ fn notify_pipe_change(before: u64, after: u64) {
     if before != after {
         while PIPE_WAITERS.wake_one() {}
     }
+}
+
+pub(crate) fn discard_group_file_waiters(tgid: usize) {
+    PIPE_WAITERS.discard_group(tgid);
 }
 
 pub(crate) fn discard_file_waiters() {
@@ -442,26 +446,41 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     }
 }
 
-pub(crate) fn fork_files(parent: usize, child: usize) -> Result<(), isize> {
-    FILES.exclusive_access().fork_process(parent, child)
+pub(crate) fn clone_files(
+    parent_tgid: usize,
+    parent_tid: usize,
+    child_tid: usize,
+    thread: bool,
+    share_files: bool,
+) -> Result<(), isize> {
+    FILES
+        .exclusive_access()
+        .clone_files(parent_tgid, parent_tid, child_tid, thread, share_files)
 }
 
-pub(crate) fn cancel_fifo_open(tid: usize) {
+fn update_files(op: impl FnOnce(&mut FileState)) {
     let mut files = FILES.exclusive_access();
     let before = files.pipe_generation();
-    files.cancel_fifo_open(tid);
+    op(&mut files);
     let after = files.pipe_generation();
     drop(files);
     notify_pipe_change(before, after);
+}
+
+fn cancel_fifo_open(tid: usize) {
+    update_files(|files| files.cancel_fifo_open(tid));
+}
+
+pub(crate) fn exit_thread_files(tid: usize) {
+    update_files(|files| {
+        files.cancel_fifo_open(tid);
+        files.cancel_record_lock_wait(tid);
+        files.exit_task(tid);
+    });
 }
 
 pub(crate) fn exit_files(pid: usize) {
-    let mut files = FILES.exclusive_access();
-    let before = files.pipe_generation();
-    files.exit_process(pid);
-    let after = files.pipe_generation();
-    drop(files);
-    notify_pipe_change(before, after);
+    update_files(|files| files.exit_process(pid));
 }
 
 pub(crate) fn write_core(bytes: &[u8]) -> Result<(), isize> {
@@ -484,19 +503,24 @@ pub(crate) fn exec_identity(path: &str) -> Result<super::vfs::ExecIdentity, isiz
     with_files(|files, fs| files.exec_identity(fs, path))
 }
 
+pub(crate) fn prepare_exec_files() -> Result<super::vfs::ExecFiles, isize> {
+    with_process_files(|files| files.prepare_exec_files())
+}
+
 pub(crate) fn commit_exec(
     identity: super::vfs::ExecIdentity,
     interpreter: Option<super::vfs::ExecIdentity>,
+    prepared: super::vfs::ExecFiles,
 ) {
-    // Resolution selected the current PID (or the fresh boot table). Image
-    // preparation never schedules, so committing the identity and fd flags
-    // together cannot affect a different process.
-    let mut files = FILES.exclusive_access();
-    let before = files.pipe_generation();
-    files.set_exec_identity(identity, interpreter);
-    files.close_on_exec();
-    let after = files.pipe_generation();
-    drop(files);
+    // Sibling teardown can change the selected table after ELF resolution.
+    // Rebind the leader before detaching its table and applying FD_CLOEXEC.
+    let (before, after) = with_process_files(|files| {
+        let before = files.pipe_generation();
+        files.set_exec_identity(identity, interpreter);
+        files.commit_exec_files(prepared);
+        Ok((before, files.pipe_generation()))
+    })
+    .expect("exec requires a live file table");
     notify_pipe_change(before, after);
 }
 

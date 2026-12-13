@@ -42,23 +42,16 @@ enum Kind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Owner {
-    Process(usize),
+    // POSIX locks follow the shared fd table. F_GETLK reports the acquiring TGID.
+    Table(usize),
     Description(usize),
-}
-
-impl Owner {
-    fn reporting_pid(self) -> i32 {
-        match self {
-            Self::Process(pid) => pid as i32,
-            Self::Description(_) => -1,
-        }
-    }
 }
 
 #[derive(Clone)]
 struct Lock {
     file: File,
     owner: Owner,
+    reporting_pid: i32,
     kind: Kind,
     bytes: Range<u64>,
 }
@@ -83,6 +76,7 @@ struct Waiter {
     lock: Lock,
     tid: usize,
     pid: usize,
+    table: usize,
     fd: usize,
     closed: bool,
 }
@@ -115,7 +109,7 @@ impl RecordLocks {
     fn deadlocks(&self, owner: Owner, mut blocker: Owner) -> bool {
         // Linux also limits how far it follows a chain of blocked owners.
         for _ in 0..=10 {
-            if !matches!(blocker, Owner::Process(_)) {
+            if !matches!(blocker, Owner::Table(_)) {
                 break;
             }
             if blocker == owner {
@@ -183,16 +177,16 @@ impl RecordLocks {
         Ok(())
     }
 
-    pub(super) fn close(&mut self, pid: usize, fd: usize, slot: usize, file: OpenFile) -> bool {
+    pub(super) fn close(&mut self, table: usize, fd: usize, slot: usize, file: OpenFile) -> bool {
         let identity = File::of(slot, file.object);
         let before = self.held.len();
         self.held.retain(|lock| {
-            !(lock.file == identity && lock.owner == Owner::Process(pid)
+            !(lock.file == identity && lock.owner == Owner::Table(table)
                 || file.references == 1 && lock.owner == Owner::Description(slot))
         });
         let mut wake = self.held.len() != before;
         for wait in &mut self.waiters {
-            if wait.pid == pid && wait.fd == fd && !wait.closed {
+            if wait.table == table && wait.fd == fd && !wait.closed {
                 wait.closed = true;
                 wake = true;
             }
@@ -224,6 +218,7 @@ impl FileState {
         thread: usize,
     ) -> core::result::Result<usize, IoError> {
         let pid = self.processes[self.active].pid;
+        let table = self.table_id();
         let tid = if thread == 0 { pid } else { thread };
         let query = matches!(command, F_GETLK | F_OFD_GETLK);
         let ofd = matches!(command, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW);
@@ -269,8 +264,9 @@ impl FileState {
                 owner: if ofd {
                     Owner::Description(slot)
                 } else {
-                    Owner::Process(pid)
+                    Owner::Table(table)
                 },
+                reporting_pid: if ofd { -1 } else { pid as i32 },
                 kind,
                 bytes: range,
             }
@@ -286,7 +282,7 @@ impl FileState {
                     other.bytes.end - other.bytes.start
                 };
                 bytes[16..24].copy_from_slice(&(len as i64).to_le_bytes());
-                bytes[24..28].copy_from_slice(&other.owner.reporting_pid().to_le_bytes());
+                bytes[24..28].copy_from_slice(&other.reporting_pid.to_le_bytes());
                 other.kind
             } else {
                 Kind::Unlock
@@ -313,6 +309,7 @@ impl FileState {
                 lock,
                 tid,
                 pid,
+                table,
                 fd,
                 closed: false,
             });
