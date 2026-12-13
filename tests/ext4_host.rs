@@ -2243,7 +2243,7 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
             0
         );
     };
-    entries(root as usize, &[(b"proc", 4), (b"tmp", 4)]);
+    entries(root as usize, &[(b"proc", 4), (b"tmp", 4), (b"etc", 4)]);
     entries(
         dir as usize,
         &[
