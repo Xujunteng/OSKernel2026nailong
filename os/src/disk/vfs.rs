@@ -3,10 +3,10 @@
 use super::ext4::{self, Ext4, Metadata, ReadAt};
 use crate::linux_credentials::{Access, Credentials};
 use core::{cell::RefCell, num::NonZeroU16, time::Duration};
-#[path = "vfs/coredump.rs"]
-mod coredump;
 #[path = "../../../common/linux_accounts.rs"]
 mod accounts;
+#[path = "vfs/coredump.rs"]
+mod coredump;
 #[path = "vfs/dir_index.rs"]
 mod dir_index;
 #[path = "vfs/epoll.rs"]
