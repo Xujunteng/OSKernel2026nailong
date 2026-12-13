@@ -533,3 +533,9 @@
 在 feat/c-vfs-accounts 从 9b2d7aa 接续。bdeb867 保留 B #60 的 5103a3f 作者与出处，os/src/disk/vfs.rs 共享入口直接使用 common/linux_accounts.rs 的 ETC_FILES，并仅同步 c0eb7da 的配置安装顺序。新 RAM 工作区补齐缺少的完整文件，保留盘上条目和符号链接。未引入其他 #54 后续功能。
 
 tests/ext4_host.rs 的 account_workspace_dac 通过，覆盖两个账号及主组、0:0/0644、降权读写和删除、同工作区不重建、镜像字节不变。QEMU 9.2.1 默认固件串口为 OpenSBI v1.5.1（未使用宿主安装的 1.7）。pre-20250615 RV musl 原题 access01、getgid01、setfsgid01、setfsuid01、setresgid01 均 verified、退出 0，无 TFAIL/TBROK。证据在本地 build/c-accounts-5103a3f/rv/serial.log。未跑 LA 或 glibc，待 B 复核能力位与共享表接续。
+
+PR #66 反馈修复（基于 `b4c2d4b`）：
+- `a27032b`：在 `DirIndex` 增加只读 EXT4 inode 元数据缓存并在 `resolve_entry` 复用逐级目录 `Metadata`（保留逐级凭据搜索检查与卷切换失效），消除热缓存路径查询的 192 次重复读盘（该提交也可供 #64 合流复用）。
+- B #68（`b8562a3`）已将 `CAP_MKNOD` 纳入 `FS_CAPS`，核对与 C 侧 VFS 能力检查兼容，本分支不重复修改 `common/linux_credentials.rs`。
+- `5fd20ea`：对照 Linux v6.12 `vfs_mknod()`，在 `fifo.rs` 仅放行字符设备 0:0 的 whiteout 例外，普通字符/块设备与块设备 0:0 仍要求 `CAP_MKNOD`，补充 `mknod_whiteout_char_zero_does_not_require_cap_mknod`（置于文件中部以减少与 #64 的末尾冲突）。
+- `362ba8b`、`c8f8b19`、`f134705`：更新接入 `/etc/passwd` 与 `/etc/group` 后的根目录枚举与 `meminfo` 初始页数断言，并将 `vfs.rs` 中 `accounts` 模块排在 `coredump` 之前。定向宿主测试（5 项）、`make fmt`、`git diff --check` 与 RV `disk-suite` `cargo check` 通过。
