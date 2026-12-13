@@ -46,9 +46,11 @@ pub(super) enum FallocateMode {
 // Bound resident data and pinned disk pages independently of logical file size.
 const PAGE_COUNT: usize = (40 << 20) / BLOCK;
 const MAX_FILE_SIZE: usize = i64::MAX as usize;
-// A BusyBox applet installation populates several hundred directory entries.
-pub(super) const SLOTS: usize = 512;
+// Keep enough writable RAM/tmpfs inodes for BusyBox, /etc, tmpfs mounts, and
+// OverlayFS upperdir/workdir/whiteout/copy-up trees.
+pub(super) const SLOTS: usize = 1024;
 pub(super) const FIRST_INODE: u32 = u32::MAX - SLOTS as u32 + 1;
+const MAX_MOUNT_LIMITS: usize = 8;
 const ENOSPC: isize = -28;
 const EFBIG: isize = -27;
 
@@ -490,10 +492,17 @@ impl RamStorage {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MountLimit {
+    root: u32,
+    max_blocks: usize,
+}
+
 pub(super) struct Ram {
     nodes: [Node; SLOTS],
     node_end: usize,
     aliases: Vec<Option<Alias>>,
+    mount_limits: [Option<MountLimit>; MAX_MOUNT_LIMITS],
     pool: PagePool,
     generation: u64,
     next_mapping_id: u64,
@@ -505,6 +514,7 @@ impl Ram {
             nodes: [const { Node::EMPTY }; SLOTS],
             node_end: 0,
             aliases: Vec::new(),
+            mount_limits: [None; MAX_MOUNT_LIMITS],
             pool: PagePool::new(pool),
             generation: 0,
             next_mapping_id: 0,
@@ -531,6 +541,7 @@ impl Ram {
             .expect("file suite generation");
         self.pool.reset();
         self.aliases.clear();
+        self.mount_limits.fill(None);
         for node in &mut self.nodes[..self.node_end] {
             *node = Node::EMPTY;
         }
@@ -626,6 +637,7 @@ impl Ram {
         node.mode = mode;
         node.links = 1;
         node.times = [now.unwrap_or_default(); 3];
+        self.touch_times(parent, true, true, now);
         Ok(Self::inode(index))
     }
 
@@ -798,6 +810,235 @@ impl Ram {
         Ok(inode)
     }
 
+    pub(super) fn set_mount_limit(&mut self, root: u32, max_blocks: usize) -> Result<()> {
+        if let Some(entry) = self
+            .mount_limits
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.root == root)
+        {
+            entry.max_blocks = max_blocks;
+            return Ok(());
+        }
+        let slot = self
+            .mount_limits
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(ENOSPC)?;
+        *slot = Some(MountLimit { root, max_blocks });
+        Ok(())
+    }
+
+    fn mount_limit(&self, root: u32) -> Option<usize> {
+        if root == 0 {
+            return None;
+        }
+        self.mount_limits
+            .iter()
+            .flatten()
+            .find(|entry| entry.root == root)
+            .map(|entry| entry.max_blocks)
+    }
+
+    fn mount_blocks(&self, root: u32) -> usize {
+        self.nodes[..self.node_end]
+            .iter()
+            .filter(|node| node.live && node.mount == root)
+            .map(|node| node.pages.len())
+            .sum()
+    }
+
+    fn check_mount_quota(&self, mount: u32, needed_pages: usize) -> Result<()> {
+        if needed_pages == 0 {
+            return Ok(());
+        }
+        if let Some(max_blocks) = self.mount_limit(mount)
+            && self.mount_blocks(mount).saturating_add(needed_pages) > max_blocks
+        {
+            return Err(ENOSPC);
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn is_ancestor(&self, ancestor: u32, mut node: u32) -> bool {
+        if ancestor == node {
+            return true;
+        }
+        while node >= FIRST_INODE {
+            let Ok(parent) = self.parent(node) else {
+                return false;
+            };
+            if parent == ancestor {
+                return true;
+            }
+            if parent == 0 || parent == node {
+                return false;
+            }
+            node = parent;
+        }
+        false
+    }
+
+    pub(super) fn accessed(&mut self, inode: u32, now: (i64, u32), relative: bool) {
+        let Ok(index) = Self::index(inode) else {
+            return;
+        };
+        let node = &mut self.nodes[index];
+        if !node.live || node.fs_flags & FS_NOATIME_FL != 0 {
+            return;
+        }
+        let [atime, mtime, ctime] = node.times;
+        if !relative || atime <= mtime || atime <= ctime || now.0.saturating_sub(atime.0) >= 86400 {
+            node.times[0] = now;
+        }
+    }
+
+    pub(super) fn touch_times(
+        &mut self,
+        inode: u32,
+        mtime: bool,
+        ctime: bool,
+        now: Option<(i64, u32)>,
+    ) {
+        let Some(now) = now else {
+            return;
+        };
+        let Ok(index) = Self::index(inode) else {
+            return;
+        };
+        let node = &mut self.nodes[index];
+        if !node.live {
+            return;
+        }
+        if mtime {
+            node.times[1] = now;
+        }
+        if ctime {
+            node.times[2] = now;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn copy_metadata(&mut self, dst: u32, meta: Metadata) -> Result<()> {
+        let index = Self::index(dst)?;
+        let node = &mut self.nodes[index];
+        if !node.live {
+            return Err(ENOENT);
+        }
+        node.mode = (node.mode & !0o7777) | (meta.mode & 0o7777);
+        node.uid = meta.uid;
+        node.gid = meta.gid;
+        node.rdev = meta.rdev;
+        node.times = [meta.atime, meta.mtime, meta.ctime];
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn copy_xattrs(&mut self, src: u32, dst: u32) -> Result<()> {
+        let src_index = Self::index(src)?;
+        let dst_index = Self::index(dst)?;
+        if src_index == dst_index {
+            return Ok(());
+        }
+        if !self.nodes[src_index].live || !self.nodes[dst_index].live {
+            return Err(ENOENT);
+        }
+        let mut cloned = Vec::new();
+        for entry in &self.nodes[src_index].xattrs {
+            if entry.name.starts_with(b"trusted.overlay.") {
+                continue;
+            }
+            let mut name = Vec::new();
+            name.try_reserve_exact(entry.name.len())
+                .map_err(|_| ENOSPC)?;
+            name.extend_from_slice(&entry.name);
+            let mut value = Vec::new();
+            value
+                .try_reserve_exact(entry.value.len())
+                .map_err(|_| ENOSPC)?;
+            value.extend_from_slice(&entry.value);
+            cloned.try_reserve(1).map_err(|_| ENOSPC)?;
+            cloned.push(XattrEntry { name, value });
+        }
+        let dst_xattrs = &mut self.nodes[dst_index].xattrs;
+        dst_xattrs.try_reserve(cloned.len()).map_err(|_| ENOSPC)?;
+        for entry in cloned {
+            if let Some(existing) = dst_xattrs.iter_mut().find(|e| e.name == entry.name) {
+                existing.value = entry.value;
+            } else {
+                dst_xattrs.push(entry);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_raw_xattr(&mut self, inode: u32, name: &[u8], value: &[u8]) -> Result<()> {
+        self.get(inode)?;
+        let node = &mut self.nodes[Self::index(inode)?];
+        if let Some(existing) = node.xattrs.iter_mut().find(|entry| entry.name == name) {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(value.len()).map_err(|_| ENOSPC)?;
+            buf.extend_from_slice(value);
+            existing.value = buf;
+            return Ok(());
+        }
+        let mut key = Vec::new();
+        key.try_reserve_exact(name.len()).map_err(|_| ENOSPC)?;
+        key.extend_from_slice(name);
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(value.len()).map_err(|_| ENOSPC)?;
+        buf.extend_from_slice(value);
+        node.xattrs.try_reserve(1).map_err(|_| ENOSPC)?;
+        node.xattrs.push(XattrEntry {
+            name: key,
+            value: buf,
+        });
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn get_raw_xattr(&self, inode: u32, name: &[u8]) -> Option<&[u8]> {
+        let node = self.get(inode).ok()?;
+        node.xattrs
+            .iter()
+            .find(|entry| entry.name == name)
+            .map(|entry| entry.value.as_slice())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn remove_raw_xattr(&mut self, inode: u32, name: &[u8]) -> bool {
+        let Ok(index) = Self::index(inode) else {
+            return false;
+        };
+        let node = &mut self.nodes[index];
+        if !node.live {
+            return false;
+        }
+        let Some(pos) = node.xattrs.iter().position(|entry| entry.name == name) else {
+            return false;
+        };
+        node.xattrs.remove(pos);
+        true
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn add_whiteout(
+        &mut self,
+        parent: u32,
+        name: &[u8],
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        self.add_device(parent, name, 0o020000, 0, now)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn is_whiteout(&self, inode: u32) -> bool {
+        self.get(inode)
+            .is_ok_and(|node| node.mode & 0o170000 == 0o020000 && node.rdev == 0)
+    }
+
     pub(super) fn mount_has_mappings(&self, root: u32, write_only: bool) -> bool {
         self.nodes[..self.node_end].iter().any(|node| {
             node.mount == root
@@ -831,6 +1072,11 @@ impl Ram {
                 *node = Node::EMPTY;
             }
         }
+        for slot in &mut self.mount_limits {
+            if slot.is_some_and(|entry| entry.root == root) {
+                *slot = None;
+            }
+        }
         self.trim_nodes();
     }
 
@@ -860,10 +1106,17 @@ impl Ram {
             blocks += node.pages.len() as u64;
             inodes += 1;
         }
-        let free_blocks = self.pool.available() as u64;
+        let mut free_blocks = self.pool.available() as u64;
+        let total_blocks = if let Some(max_blocks) = self.mount_limit(root) {
+            let max_blocks = max_blocks as u64;
+            free_blocks = free_blocks.min(max_blocks.saturating_sub(blocks));
+            max_blocks
+        } else {
+            blocks + free_blocks
+        };
         let free_inodes = self.nodes.iter().filter(|node| !node.live).count() as u64;
         super::ext4::SpaceUsage {
-            blocks: blocks + free_blocks,
+            blocks: total_blocks,
             free_blocks,
             available_blocks: free_blocks,
             inodes: inodes + free_inodes,
@@ -1252,6 +1505,13 @@ impl Ram {
         len: usize,
     ) -> Result<Option<usize>> {
         let index = Self::index(inode)?;
+        let mount = self.nodes[index].mount;
+        let mount_limit = self.mount_limit(mount);
+        let mut mount_used = if mount_limit.is_some() {
+            self.mount_blocks(mount)
+        } else {
+            0
+        };
         let node = &mut self.nodes[index];
         if !node.live {
             return Err(ENOENT);
@@ -1283,9 +1543,23 @@ impl Ram {
             let within = position % BLOCK;
             let page_target = (BLOCK - within).min(len - done);
             let existed = node.page_index(logical).is_ok();
+            if !existed
+                && let Some(max_blocks) = mount_limit
+                && mount_used >= max_blocks
+            {
+                if done == 0 {
+                    return Err(ENOSPC);
+                }
+                break;
+            }
             let clear = !existed && page_target != BLOCK;
             let page_idx = match node.ensure_page(&mut self.pool, logical, clear) {
-                Ok(idx) => idx,
+                Ok(idx) => {
+                    if !existed {
+                        mount_used += 1;
+                    }
+                    idx
+                }
                 Err(error) => {
                     if done == 0 {
                         return Err(error);
@@ -1359,6 +1633,17 @@ impl Ram {
         }
         let first = offset / BLOCK;
         let range = first..end.div_ceil(BLOCK);
+        let mount = self.nodes[index].mount;
+        let missing = {
+            let node = &self.nodes[index];
+            let begin = node
+                .pages
+                .partition_point(|page| page.logical < range.start);
+            let finish = node.pages.partition_point(|page| page.logical < range.end);
+            range.len() - (finish - begin)
+        };
+        self.check_mount_quota(mount, missing)?;
+        let node = &mut self.nodes[index];
         let index = if range.len() == 1 {
             // A complete page is overwritten before it can be read or mapped.
             node.ensure_page(&mut self.pool, first, input.len() != BLOCK)?
@@ -1421,15 +1706,30 @@ impl Ram {
             return Err(EFBIG);
         }
         self.get(inode)?;
-        let node = &mut self.nodes[Self::index(inode)?];
+        let index = Self::index(inode)?;
+        let mount = self.nodes[index].mount;
+        let start = range.start as usize;
+        let end = range.end as usize;
+        if matches!(
+            mode,
+            FallocateMode::Allocate { .. } | FallocateMode::ZeroRange { .. }
+        ) {
+            let pages = start / BLOCK..end.div_ceil(BLOCK);
+            let node = &self.nodes[index];
+            let begin = node
+                .pages
+                .partition_point(|page| page.logical < pages.start);
+            let finish = node.pages.partition_point(|page| page.logical < pages.end);
+            let missing = pages.len() - (finish - begin);
+            self.check_mount_quota(mount, missing)?;
+        }
+        let node = &mut self.nodes[index];
         if node.fs_flags & FS_IMMUTABLE_FL != 0
             || (node.fs_flags & FS_APPEND_FL != 0
                 && !matches!(mode, FallocateMode::Allocate { .. }))
         {
             return Err(EPERM);
         }
-        let start = range.start as usize;
-        let end = range.end as usize;
         let len = end - start;
         let mut invalidation = None;
         match mode {
@@ -1631,12 +1931,12 @@ impl Ram {
         }
     }
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(super) fn file_size(&self, inode: u32) -> u64 {
         self.get(inode).expect("live mapped inode").size as u64
     }
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(super) fn retain_mapping(&mut self, inode: u32, may_write: bool) -> Result<u64> {
         let node = &mut self.nodes[Self::index(inode)?];
         if node.mapping_id == 0 {
@@ -1648,7 +1948,7 @@ impl Ram {
         Ok(node.mapping_id)
     }
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(super) fn release_mapping(&mut self, inode: u32, identity: u64, may_write: bool) -> bool {
         let node = &mut self.nodes[Self::index(inode).expect("mapped inode")];
         if node.mapping_id != identity {
@@ -1660,8 +1960,14 @@ impl Ram {
     }
 
     pub(super) fn map_ram(&mut self, inode: u32, position: usize) -> Result<FilePage> {
-        let node = &mut self.nodes[Self::index(inode)?];
-        let index = node.ensure_page(&mut self.pool, position / BLOCK, true)?;
+        let index = Self::index(inode)?;
+        let logical = position / BLOCK;
+        if self.nodes[index].page_index(logical).is_err() {
+            let mount = self.nodes[index].mount;
+            self.check_mount_quota(mount, 1)?;
+        }
+        let node = &mut self.nodes[index];
+        let index = node.ensure_page(&mut self.pool, logical, true)?;
         let page = &mut node.pages[index];
         // A shmem fault instantiates data even when the user only reads it.
         page.initialized = true;

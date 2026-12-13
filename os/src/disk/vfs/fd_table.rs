@@ -221,7 +221,10 @@ impl FileState {
                 self.close(fd).expect("live descriptor");
                 start = fd + 1;
             }
-            self.tables[task.table].entries.reset();
+            let released = &mut self.tables[task.table];
+            released.entries.reset();
+            // Even an empty table may have a queued waiter when the slot is reused.
+            released.closed = released.closed.wrapping_add(1);
         }
         self.tasks[index] = TaskFiles::EMPTY;
     }

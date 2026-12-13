@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Format one process's live VM snapshot for procfs.
-use super::{ENOENT, Ext4, FIRST_INODE, FileState, MAX_PATH, OpenName, ReadAt, Result, procfs};
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-use super::{MappingSource, Object};
+use super::Object;
+use super::{
+    ENOENT, Ext4, FIRST_INODE, FileState, MAX_PATH, MappingSource, ReadAt, Result, procfs,
+};
 use alloc::vec::Vec;
 use core::fmt::Write;
 use procfs::ProcOutput;
@@ -14,7 +16,7 @@ pub(crate) enum MapObject {
     Stack,
     Executable,
     Interpreter,
-    File { inode: u32, name: Option<usize> },
+    File { inode: u32, key: u64 },
     Sysv { id: u32, key: u32 },
 }
 
@@ -39,7 +41,6 @@ struct Mapping {
 #[derive(Default)]
 pub(crate) struct ProcMaps {
     ranges: Vec<Mapping>,
-    names: Vec<OpenName>,
 }
 
 impl ProcMaps {
@@ -78,20 +79,11 @@ impl ProcMaps {
         self.ranges.sort_unstable_by_key(|map| map.start);
     }
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(crate) fn mapped_file(&mut self, file: &MappingSource) -> Result<MapObject> {
-        let inode = file.inode();
-        let name = if inode >= FIRST_INODE || file.name.len == 0 {
-            None
-        } else if let Some(index) = self.names.iter().position(|name| *name == file.name) {
-            Some(index)
-        } else {
-            self.names.try_reserve(1).map_err(|_| -12isize)?;
-            let index = self.names.len();
-            self.names.push(file.name);
-            Some(index)
-        };
-        Ok(MapObject::File { inode, name })
+        Ok(MapObject::File {
+            inode: file.inode(),
+            key: file.key,
+        })
     }
 }
 
@@ -113,6 +105,44 @@ impl FileState {
     #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(crate) fn set_proc_maps(&mut self, pid: u32, maps: Result<ProcMaps>) {
         self.proc_maps = Some((pid, maps));
+    }
+
+    #[inline(never)]
+    fn mapped_path<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        key: u64,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let r = self
+            .mapping_refs
+            .iter()
+            .find(|r| r.key == key)
+            .ok_or(ENOENT)?;
+        let inode = r.path.inode;
+        if inode >= FIRST_INODE && r.path.mount == self.mount_id(inode) {
+            return self.proc_ram_path(fs, inode, output);
+        }
+        let mut path = [0; MAX_PATH];
+        let (at, name) = if self.instance_at_root(r.path).is_some() {
+            (r.path, None)
+        } else if r.name.len > 0 {
+            (
+                super::PathRef {
+                    inode: r.name.parent,
+                    mount: r.path.mount,
+                },
+                Some(&r.name.name[..r.name.len as usize]),
+            )
+        } else {
+            return Err(ENOENT);
+        };
+        let (start, visible) =
+            self.directory_path_from(fs, at, self.processes[self.active].root, &mut path, true)?;
+        if !visible {
+            return Err(ENOENT);
+        }
+        procfs::format_path_maybe_deleted(&path[start..MAX_PATH - 1], name, r.deleted, output)
     }
 
     pub(super) fn read_proc_maps<R: ReadAt>(
@@ -170,18 +200,7 @@ impl FileState {
                 _ => {
                     let size = match (image, map.object) {
                         (Some(image), _) => self.exe_path(fs, image, &mut path),
-                        (None, _) if inode >= FIRST_INODE => {
-                            self.proc_ram_path(fs, inode, &mut path)
-                        }
-                        (
-                            None,
-                            MapObject::File {
-                                name: Some(index), ..
-                            },
-                        ) => {
-                            let name = &maps.names[index];
-                            self.proc_open_name_path(fs, name, &mut path)
-                        }
+                        (None, MapObject::File { key, .. }) => self.mapped_path(fs, key, &mut path),
                         _ => Ok(0),
                     };
                     if let Ok(size @ 1..) = size {

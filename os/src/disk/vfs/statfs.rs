@@ -1,18 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The Linux asm-generic LP64 statfs ABI shared by RISC-V and LoongArch.
-use super::{Ext4, FIRST_INODE, FileState, ReadAt, Result, User, errno, ext4, fat, procfs};
+use super::{
+    Ext4, FIRST_INODE, FileState, ReadAt, Result, User, errno, ext4, fat, overlay, procfs,
+};
 
 impl FileState {
     pub(super) fn statfs<U: User, R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
-        inode: u32,
+        path: super::PathRef,
         output: usize,
     ) -> Result<usize> {
+        if path.mount == super::fs_context::ANON_MOUNT {
+            return anonymous::<U>(output);
+        }
+        let inode = path.inode;
         let (magic, block_size, usage, read_only) = if fat::contains(inode) {
             let mount = self.mount.borrow();
             let (size, usage) = mount.statfs(&mut *self.blocks.media()?)?;
             (0x4d44_u64, size, usage, !mount.writable())
+        } else if overlay::contains(inode) {
+            let (mount_id, mount_root, upper_root, read_only) = {
+                let ovl = self.overlay.borrow();
+                let mount = ovl.mount_for_inode(inode).ok_or(super::ENOENT)?;
+                (mount.id, mount.root, mount.upper_root, mount.read_only)
+            };
+            let ram_root = self.ram.borrow().mount_root(upper_root);
+            let mut usage = self.ram.borrow().mount_usage(ram_root);
+            usage.fsid = (u64::from(mount_id) << 32) | u64::from(mount_root);
+            (0x794c_7630, 4096, usage, read_only)
         } else if let Some(mount) = self.tmpfs_for(inode) {
             (
                 0x0102_1994,
@@ -27,8 +43,24 @@ impl FileState {
         } else {
             (0xef53, 4096, fs.space_usage().map_err(errno)?, true)
         };
-        write::<U>(output, magic, block_size, usage, read_only)
+        let flags = self.mount_flags(path.mount);
+        // ST_NOSUID/NODEV/NOEXEC/NOATIME/NODIRATIME share the MS_* bit values.
+        let mut status = flags & (2 | 4 | 8 | 1024 | 2048);
+        if self.nosymfollow(path.mount) {
+            status |= 8192;
+        }
+        if flags & super::mount::MS_RELATIME != 0 {
+            status |= 4096;
+        }
+        if read_only || self.check_mount_write(path.mount).is_err() {
+            status |= 1;
+        }
+        write::<U>(output, magic, block_size, usage, status as u64)
     }
+}
+
+pub(super) fn anonymous<U: User>(output: usize) -> Result<usize> {
+    write::<U>(output, 0x0904_1934, 4096, ext4::SpaceUsage::default(), 0)
 }
 
 fn write<U: User>(
@@ -36,7 +68,7 @@ fn write<U: User>(
     magic: u64,
     block_size: u64,
     usage: ext4::SpaceUsage,
-    read_only: bool,
+    status: u64,
 ) -> Result<usize> {
     let mut bytes = [0; 120];
     // Seven 64-bit counts, two packed fsid words, name/fragment size,
@@ -52,7 +84,7 @@ fn write<U: User>(
         usage.fsid,
         255,
         block_size,
-        0x20 | u64::from(read_only), // ST_VALID | ST_RDONLY
+        0x20 | status, // ST_VALID
     ];
     for (field, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
         *field = word.to_le_bytes();

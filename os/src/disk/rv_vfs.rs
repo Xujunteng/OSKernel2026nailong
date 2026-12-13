@@ -255,29 +255,36 @@ fn poll_until(
     loop {
         let expired = deadline.is_some_and(|end| timer::get_time() >= end);
         let interrupted = signals::current_has_deliverable();
-        let (ready, sockets, generation, timerfd_wait_ns, interest) = with_process_files(|files| {
-            let (ready, sockets) = if let Some(select) = select {
-                // Keep the supplied fd sets untouched on EINTR.
-                select.ready::<UserMemory>(files, expired && !interrupted)?
-            } else if is_epoll {
-                files.epoll_ready::<UserMemory>(
-                    args[0],
-                    args[1],
-                    args[2],
-                    expired || interrupted,
-                )?
-            } else {
-                files.poll_ready::<UserMemory>(args[0], args[1], expired || interrupted)?
-            };
-            let timerfd_wait_ns = if ready.is_none() {
-                files.next_timerfd_wait_ns()
-            } else {
-                None
-            };
-            let interest = (ready.is_none() && !sockets && select.is_none() && args[1] == 1)
-                .then(|| files.local_poll_wait::<UserMemory>(args[0]));
-            Ok((ready, sockets, files.pipe_generation(), timerfd_wait_ns, interest))
-        })?;
+        let (ready, sockets, generation, timerfd_wait_ns, interest) =
+            with_process_files(|files| {
+                let (ready, sockets) = if let Some(select) = select {
+                    // Keep the supplied fd sets untouched on EINTR.
+                    select.ready::<UserMemory>(files, expired && !interrupted)?
+                } else if is_epoll {
+                    files.epoll_ready::<UserMemory>(
+                        args[0],
+                        args[1],
+                        args[2],
+                        expired || interrupted,
+                    )?
+                } else {
+                    files.poll_ready::<UserMemory>(args[0], args[1], expired || interrupted)?
+                };
+                let timerfd_wait_ns = if ready.is_none() {
+                    files.next_timerfd_wait_ns()
+                } else {
+                    None
+                };
+                let interest = (ready.is_none() && !sockets && select.is_none() && args[1] == 1)
+                    .then(|| files.local_poll_wait::<UserMemory>(args[0]));
+                Ok((
+                    ready,
+                    sockets,
+                    files.pipe_generation(),
+                    timerfd_wait_ns,
+                    interest,
+                ))
+            })?;
         if ready.unwrap_or(0) == 0 && interrupted {
             return Err(EINTR);
         }
@@ -327,33 +334,38 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         0
     };
     loop {
-        let (result, before, after, truncation, lease_deadline, interest) = with_files(|files, fs| {
-            let before = files.pipe_generation();
-            if files.needs_proc_snapshot(id, args) {
-                crate::task::disk_suite::usage::publish_proc_stats(files);
-            }
-            if let Some(pid) = files.proc_maps_request(id, args) {
-                files.set_proc_maps(pid, crate::task::disk_suite::proc_maps(pid));
-            }
-            let result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
-            let wait_rem_ns = if result.is_none() && matches!(id, 45 | 56) {
-                files
-                    .next_lease_deadline_ns()
-                    .map(|deadline_ns| deadline_ns.saturating_sub(timer::realtime_ns()))
-            } else if result.is_none() && matches!(id, 63 | 65) {
-                files.timerfd_wait_ns(args[0])
-            } else {
-                None
-            };
-            Ok((
-                result,
-                before,
-                files.pipe_generation(),
-                files.take_file_truncation(),
-                wait_rem_ns,
-                if result.is_none() { files.local_io_wait(id, args[0]) } else { None },
-            ))
-        })?;
+        let (result, before, after, truncation, lease_deadline, interest) =
+            with_files(|files, fs| {
+                let before = files.pipe_generation();
+                if files.needs_proc_snapshot(id, args) {
+                    crate::task::disk_suite::usage::publish_proc_stats(files);
+                }
+                if let Some(pid) = files.proc_maps_request(id, args) {
+                    files.set_proc_maps(pid, crate::task::disk_suite::proc_maps(pid));
+                }
+                let result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
+                let wait_rem_ns = if result.is_none() && matches!(id, 45 | 56) {
+                    files
+                        .next_lease_deadline_ns()
+                        .map(|deadline_ns| deadline_ns.saturating_sub(timer::realtime_ns()))
+                } else if result.is_none() && matches!(id, 63 | 65) {
+                    files.timerfd_wait_ns(args[0])
+                } else {
+                    None
+                };
+                Ok((
+                    result,
+                    before,
+                    files.pipe_generation(),
+                    files.take_file_truncation(),
+                    wait_rem_ns,
+                    if result.is_none() {
+                        files.local_io_wait(id, args[0])
+                    } else {
+                        None
+                    },
+                ))
+            })?;
         if let Some((file, first)) = truncation {
             crate::task::disk_suite::invalidate_file(file, first);
         }
@@ -559,8 +571,8 @@ pub(crate) fn load_user_bytes(address: usize, output: &mut [u8]) -> Result<(), i
 pub(crate) struct MappedNode(pub(crate) MappingSource);
 
 impl MappedNode {
-    pub(crate) fn open(fd: usize, shared: bool, write: bool) -> Result<Self, isize> {
-        with_files(|files, fs| files.map_source(fs, fd, shared, write).map(Self))
+    pub(crate) fn open(fd: usize, shared: bool, prot: u8) -> Result<Self, isize> {
+        with_files(|files, fs| files.map_source_prot(fs, fd, shared, prot).map(Self))
     }
 }
 

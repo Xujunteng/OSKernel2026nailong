@@ -23,10 +23,35 @@ impl FileState {
         }
         let mut buffer = [0; MAX_PATH];
         let old_path = U::path(old_ptr, &mut buffer)?;
+        let old_trailing = old_path.ends_with('/');
         let (old_parent, old_name) = self.parent_and_name(fs, old_fd, old_path, true, false)?;
-        let source = self.lookup(fs, old_parent, old_name)?;
+        let mut old_name_buf = [0u8; 255];
+        let old_name_len = old_name.len().min(old_name_buf.len());
+        old_name_buf[..old_name_len].copy_from_slice(&old_name[..old_name_len]);
+        let path = U::path(new_ptr, &mut buffer)?;
+        let new_trailing = path.ends_with('/');
+        let (parent, name) = self.parent_and_name(fs, new_fd, path, true, false)?;
+        if old_parent.mount != parent.mount {
+            return Err(super::EXDEV);
+        }
+        let (old_parent, parent) = (old_parent.inode, parent.inode);
+        if super::overlay::contains(old_parent) || super::overlay::contains(parent) {
+            self.overlay_rename(
+                fs,
+                old_parent,
+                &old_name_buf[..old_name_len],
+                old_trailing,
+                parent,
+                name,
+                new_trailing,
+                flags,
+                U::realtime(),
+            )?;
+            return Ok(0);
+        }
+        let source = self.lookup(fs, old_parent, &old_name_buf[..old_name_len])?;
         let directory = source.is_directory();
-        if !directory && old_path.ends_with('/') {
+        if !directory && old_trailing {
             return Err(ENOTDIR);
         }
         self.check_sticky(self.metadata(fs, old_parent)?, source)?;
@@ -43,12 +68,7 @@ impl FileState {
                 return Err(-1); // EPERM
             }
         }
-        let source_entry = self.ram_entry(old_parent, old_name)?;
-        let mut old_name_buf = [0u8; 255];
-        let old_name_len = old_name.len().min(old_name_buf.len());
-        old_name_buf[..old_name_len].copy_from_slice(&old_name[..old_name_len]);
-        let path = U::path(new_ptr, &mut buffer)?;
-        let (parent, name) = self.parent_and_name(fs, new_fd, path, true, false)?;
+        let source_entry = self.ram_entry(old_parent, &old_name_buf[..old_name_len])?;
         if self.filesystem_id(old_parent) != self.filesystem_id(parent) {
             return Err(-18); // EXDEV
         }
@@ -136,12 +156,16 @@ impl FileState {
                 .borrow()
                 .check_rename_parent(source.inode, parent)?;
         }
-        self.ram.borrow_mut().rename(
-            source_entry,
-            parent,
-            name,
-            replaced.map(|(entry, _)| entry),
-        )?;
+        let now = U::realtime();
+        {
+            let mut ram = self.ram.borrow_mut();
+            ram.rename(source_entry, parent, name, replaced.map(|(entry, _)| entry))?;
+            ram.touch_times(source.inode, false, true, now);
+            ram.touch_times(old_parent, true, true, now);
+            if parent != old_parent {
+                ram.touch_times(parent, true, true, now);
+            }
+        }
         let cookie = self.inotifies.next_cookie();
         self.notify_node_event(
             source.inode,

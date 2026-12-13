@@ -526,7 +526,8 @@ impl Pages {
         if slots.iter().any(|slot| match slot {
             Backing::Shm(_, attach) => !frames.shm.allows(frames.task, *attach, prot),
             _ => frames.refs.mapping_slot(*slot).is_some_and(|mapping| {
-                prot & 2 != 0 && !frames.refs.mapping(mapping).source.may_write
+                let source = &frames.refs.mapping(mapping).source;
+                (prot & 2 != 0 && !source.may_write) || (prot & 4 != 0 && !source.may_exec)
             }),
         }) {
             return Err(-13); // EACCES, without changing any page.
@@ -829,12 +830,10 @@ pub(super) fn syscall(
                 let slot = vacant_slot(&mut frames.refs.mappings)?;
                 let start = (r.start - BASE) / PAGE;
                 let count = r.len() / PAGE;
-                let source = files.descriptors.map_source(
-                    files.disk,
-                    file.fd,
-                    file.shared,
-                    prot & 2 != 0,
-                )?;
+                let source =
+                    files
+                        .descriptors
+                        .map_source_prot(files.disk, file.fd, file.shared, prot)?;
                 locks.remove(r.clone());
                 pages.reset_range(r, &mut frames, space, files.descriptors);
                 frames.refs.mappings[usize::from(slot)] = Some(MappedFile {

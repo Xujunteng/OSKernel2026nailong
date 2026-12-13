@@ -2,6 +2,7 @@
 //! Linux chmod and chown for the RAM workspace.
 use super::{
     EBADF, EFAULT, EINVAL, EROFS, Ext4, FIRST_INODE, FileState, O_PATH, ReadAt, Result, User, fat,
+    overlay,
 };
 
 const AT_SYMLINK_NOFOLLOW: usize = 0x100;
@@ -39,17 +40,10 @@ impl FileState {
                 self.metadata_at::<U, R>(fs, fd, path, flags)?
             }
         };
-        self.check_tmpfs_writable(node.inode)?;
-        if node.inode < FIRST_INODE {
-            // FAT has synthetic, mount-wide ownership and permission masks.
-            if fat::contains(node.inode) && self.mount.borrow().writable() {
-                return Err(EOPNOTSUPP);
-            }
-            return Err(EROFS);
-        }
         let now = U::realtime();
         use crate::linux_credentials::{CAP_CHOWN, CAP_FSETID};
-        if matches!(id, 54 | 55) {
+        self.check_mount_write(node.mount)?;
+        let owner = if matches!(id, 54 | 55) {
             let (uid, gid) = if id == 54 {
                 (third, fourth)
             } else {
@@ -63,7 +57,7 @@ impl FileState {
             {
                 return Err(-1);
             }
-            self.ram.borrow_mut().chown(node.inode, uid, gid, now)?;
+            Some((uid, gid))
         } else {
             if node.is_symlink() {
                 return Err(EOPNOTSUPP);
@@ -71,11 +65,34 @@ impl FileState {
             if !self.owns_or_capable(node.uid) {
                 return Err(-1);
             }
+            None
+        };
+        // Do not copy a lower file into the writable layer on a denied request.
+        let target_ram = if overlay::contains(node.inode) {
+            if node.is_directory() {
+                self.overlay_ensure_upper_dir(fs, node.inode, now)?
+            } else {
+                self.overlay_copy_up_file(fs, node.inode, false, now)?
+            }
+        } else {
+            self.check_tmpfs_writable(node.inode)?;
+            if node.inode < FIRST_INODE {
+                // FAT has synthetic, mount-wide ownership and permission masks.
+                if fat::contains(node.inode) && self.mount.borrow().writable() {
+                    return Err(EOPNOTSUPP);
+                }
+                return Err(EROFS);
+            }
+            node.inode
+        };
+        if let Some((uid, gid)) = owner {
+            self.ram.borrow_mut().chown(target_ram, uid, gid, now)?;
+        } else {
             let mut mode = if id == 52 { path } else { third };
             if !self.in_group(node.gid) && !self.credentials.capable(CAP_FSETID) {
                 mode &= !0o2000;
             }
-            self.ram.borrow_mut().chmod(node.inode, mode as u16, now)?;
+            self.ram.borrow_mut().chmod(target_ram, mode as u16, now)?;
         }
         self.notify_ram_inode(node.inode, super::inotify::IN_ATTRIB, node.is_directory());
         Ok(0)

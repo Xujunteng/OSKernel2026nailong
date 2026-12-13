@@ -23,8 +23,8 @@ impl FileState {
         let mut buffer = [0; MAX_PATH];
         let old = U::path(old_ptr, &mut buffer)?;
         let source = if old.is_empty() && flags & AT_EMPTY_PATH != 0 {
-            let inode = self.open_file(old_fd)?.1.object.inode().ok_or(EBADF)?;
-            self.metadata(fs, inode)?
+            self.open_file(old_fd)?.1.object.inode().ok_or(EBADF)?;
+            self.fd_metadata(fs, old_fd)?
         } else {
             let base = self.base(fs, old_fd, old)?;
             self.resolve(fs, base, old, flags & AT_SYMLINK_FOLLOW != 0)?
@@ -32,6 +32,11 @@ impl FileState {
         let empty_source = old.is_empty();
         let new = U::path(new_ptr, &mut buffer)?;
         let (parent, name) = self.path_parent(fs, new_fd, new, true)?;
+        if source.mount != parent.mount {
+            return Err(super::EXDEV);
+        }
+        self.check_mount_write(parent.mount)?;
+        let parent = parent.inode;
         if self.filesystem_id(source.inode) != self.filesystem_id(parent) {
             return Err(-18); // EXDEV
         }
@@ -48,7 +53,7 @@ impl FileState {
         if fat::contains(parent) || source.is_directory() {
             return Err(-1); // EPERM
         }
-        if source.inode < FIRST_INODE {
+        if source.inode < FIRST_INODE && !super::overlay::contains(source.inode) {
             return Err(EROFS);
         }
         match self.lookup(fs, parent, name) {
@@ -57,9 +62,13 @@ impl FileState {
             Err(ENOENT) => (),
             Err(error) => return Err(error),
         }
-        self.ram
-            .borrow_mut()
-            .link(source.inode, parent, name, U::realtime())?;
+        if super::overlay::contains(source.inode) {
+            self.overlay_link(fs, source.inode, parent, name, U::realtime())?;
+        } else {
+            self.ram
+                .borrow_mut()
+                .link(source.inode, parent, name, U::realtime())?;
+        }
         self.notify_node_event(
             source.inode,
             parent,

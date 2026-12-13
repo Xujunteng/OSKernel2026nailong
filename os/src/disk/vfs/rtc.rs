@@ -180,6 +180,7 @@ impl FileState {
                 U::store(arg, &flags.to_le_bytes())?;
                 return Ok(0);
             }
+            self.check_mount_write(file.mount)?;
             self.check_tmpfs_writable(inode)?;
             if inode < super::FIRST_INODE {
                 return Err(super::EROFS);

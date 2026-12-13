@@ -39,7 +39,7 @@ static LEASE_BREAK_TIME_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_LEASE_BREA
 // depends on the PID limit, independently of the open file-table capacity.
 const STRIDE: u32 = 12;
 const VM: u32 = INOTIFY_MAX_WATCHES - 1;
-const DROP_CACHES: u32 = VM - 1;
+pub(super) const DROP_CACHES: u32 = VM - 1;
 const PID_FIRST: u32 = DROP_CACHES - STRIDE * (PROC_PID_MAX as u32 - 1);
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
@@ -602,6 +602,13 @@ impl Processes {
         )
     }
 
+    pub(super) fn keeps_mount(&self, id: u32) -> bool {
+        self.images
+            .iter()
+            .flat_map(RunningImage::objects)
+            .any(|exe| exe.mount == id)
+    }
+
     pub(super) fn keeps_image(&self, check: impl Fn(u32) -> bool) -> bool {
         self.images
             .iter()
@@ -1017,7 +1024,7 @@ fn copy_target(src: &[u8], output: &mut [u8]) -> Result<usize> {
     Ok(src.len())
 }
 
-fn format_path_maybe_deleted(
+pub(super) fn format_path_maybe_deleted(
     base: &[u8],
     name: Option<&[u8]>,
     deleted: bool,
@@ -1044,7 +1051,7 @@ fn format_path_maybe_deleted(
 }
 
 impl FileState {
-    pub(super) fn proc_mount_root(&self, inode: u32) -> u32 {
+    pub(super) fn proc_mount_root(&self, inode: u32) -> super::PathRef {
         let table = if inode == MOUNTS {
             Some(self.active)
         } else {
@@ -1052,10 +1059,10 @@ impl FileState {
                 .or_else(|| mounts_pid(inode))
                 .and_then(|pid| self.process_table_for_pid(pid))
         };
-        table.map_or(ext4::ROOT, |index| self.processes[index].root)
+        table.map_or(super::ROOT_PATH, |index| self.processes[index].root)
     }
 
-    pub(super) fn proc_directory_target(&self, inode: u32) -> Result<Option<u32>> {
+    pub(super) fn proc_directory_target(&self, inode: u32) -> Result<Option<super::PathRef>> {
         let (pid, is_root) = match (cwd_pid(inode), root_link_pid(inode)) {
             (Some(pid), _) => (pid, false),
             (_, Some(pid)) => (pid, true),
@@ -1070,7 +1077,7 @@ impl FileState {
     pub(super) fn proc_directory_path<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
-        directory: u32,
+        directory: super::PathRef,
         output: &mut [u8],
     ) -> Result<usize> {
         let mut path = [0; MAX_PATH];
@@ -1079,7 +1086,7 @@ impl FileState {
         format_path_maybe_deleted(
             &path[start..path.len() - 1],
             None,
-            directory >= FIRST_INODE && self.ram.borrow().unlinked(directory),
+            directory.inode >= FIRST_INODE && self.ram.borrow().unlinked(directory.inode),
             output,
         )
     }
@@ -1211,7 +1218,7 @@ impl FileState {
                 .fd_metadata_for(fs, entry.slot(), open)
                 .map_or(0, |meta| meta.inode);
             let flags = open.flags | if entry.cloexec() { O_CLOEXEC } else { 0 };
-            let mount = open.object.inode().map_or(0, |inode| self.mount_id(inode));
+            let mount = open.mount;
             let mut text = [0u8; 512];
             let mut out = StatBuffer {
                 data: &mut text,
@@ -1256,8 +1263,11 @@ impl FileState {
                     }
                     let _ = writeln!(
                         out,
-                        "inotify wd:{} ino:{:x} sdev:0 mask:{:x}",
-                        watch.wd, watch.inode, watch.mask
+                        "inotify wd:{} ino:{:x} sdev:{:x} mask:{:x}",
+                        watch.wd,
+                        watch.inode,
+                        self.stat_device(watch.inode).encoded(),
+                        watch.mask
                     );
                 }
             }
@@ -1395,6 +1405,7 @@ impl FileState {
                     copy_target(&text[..len], output)
                 }
             }
+            Object::FsContext => copy_target(b"anon_inode:[fscontext]", output),
             Object::EventFd(_) => copy_target(b"anon_inode:[eventfd]", output),
             Object::Epoll(_) => copy_target(b"anon_inode:[eventpoll]", output),
             Object::TimerFd(_) => copy_target(b"anon_inode:[timerfd]", output),
@@ -1451,8 +1462,60 @@ impl FileState {
         open_slot: usize,
         output: &mut [u8],
     ) -> Result<usize> {
+        let mount = self.files[open_slot].ok_or(ENOENT)?.mount;
+        let at = super::PathRef { inode, mount };
+        let detached = self
+            .instances
+            .iter()
+            .find(|m| m.id == mount && m.detached());
+        if detached.is_some()
+            || self.instance_at_root(at).is_some()
+            || (mount != self.mount_id(inode)
+                && (inode >= FIRST_INODE
+                    || super::overlay::contains(inode)
+                    || fat::contains(inode)))
+        {
+            let mut path = [0; MAX_PATH];
+            let (start, visible) = self.directory_path_from(
+                fs,
+                at,
+                detached.map_or(self.processes[self.active].root, |m| super::PathRef {
+                    inode: m.root,
+                    mount,
+                }),
+                &mut path,
+                true,
+            )?;
+            if !visible {
+                return Err(ENOENT);
+            }
+            let deleted = if super::overlay::contains(inode) {
+                self.overlay_unlinked(inode)
+            } else {
+                inode >= FIRST_INODE && self.ram.borrow().unlinked(inode)
+            };
+            return format_path_maybe_deleted(&path[start..MAX_PATH - 1], None, deleted, output);
+        }
         if inode >= FIRST_INODE {
             return self.proc_ram_path(fs, inode, output);
+        }
+        if super::overlay::contains(inode) {
+            let (parent, name, unlinked) = self.overlay_node_name(inode)?;
+            let mut path = [0u8; MAX_PATH];
+            if parent == 0 {
+                if unlinked {
+                    let root = self.overlay_filesystem_id(inode);
+                    let start = self.directory_path(fs, root, &mut path, true)?;
+                    let base = &path[start..path.len() - 1];
+                    return format_path_maybe_deleted(base, Some(&name), true, output);
+                }
+                let start = self.directory_path(fs, inode, &mut path, true)?;
+                let base = &path[start..path.len() - 1];
+                return format_path_maybe_deleted(base, None, false, output);
+            }
+            let start = self.directory_path(fs, parent, &mut path, true)?;
+            let base = &path[start..path.len() - 1];
+            return format_path_maybe_deleted(base, Some(&name), unlinked, output);
         }
         if let Ok(meta) = self.metadata(fs, inode)
             && meta.is_directory()
@@ -1647,6 +1710,7 @@ impl FileState {
         self.proc.bind_executable(slot, self.processes[slot].pid);
         for old in old {
             self.collect_dentry(old.entry, old.inode);
+            self.release_detached(old.mount);
         }
     }
 }
