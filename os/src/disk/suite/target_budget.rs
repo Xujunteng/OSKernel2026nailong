@@ -31,6 +31,13 @@ impl TargetBudget {
         self.members.clear();
     }
 
+    // Job control is independent of timeout accounting. A separate process
+    // group prevents a job's group signals from reaching the script shell.
+    #[cfg(feature = "ltp-job-groups")]
+    pub(crate) fn starts_job(&self, parent: usize) -> bool {
+        self.limit != 0 && parent == self.shell
+    }
+
     pub(crate) fn fork(&mut self, parent: usize, child: usize, now: u64) {
         if self.limit == 0 {
             return;
@@ -101,6 +108,8 @@ mod tests {
         b.fork(2, 4, 2);
         assert_eq!(b.next(), None);
         assert_eq!(b.take_expired(u64::MAX), None);
+        #[cfg(feature = "ltp-job-groups")]
+        assert!(!b.starts_job(2));
     }
 
     #[test]
@@ -117,6 +126,11 @@ mod tests {
         assert_eq!(b.take_expired(1510), Some(3));
         assert_eq!(b.take_expired(1511), None);
         assert_eq!(b.next(), None);
+        #[cfg(feature = "ltp-job-groups")]
+        {
+            assert!(b.starts_job(2));
+            assert!(!b.starts_job(3));
+        }
     }
 
     #[test]

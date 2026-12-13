@@ -29,10 +29,14 @@ pub(super) fn start_targets(shell: usize, seconds: u64) {
 }
 
 #[cfg(feature = "ltp-target-timeout")]
-pub(super) fn fork_target(parent: usize, child: usize) {
+pub(super) fn fork_target(parent: usize, child: &super::TaskControlBlock) {
+    #[cfg(feature = "ltp-job-groups")]
+    if TARGETS.exclusive_access().starts_job(parent) {
+        child.membership.lead_group(child.pid.clone());
+    }
     TARGETS
         .exclusive_access()
-        .fork(parent, child, timer::get_time() as u64);
+        .fork(parent, child.tgid(), timer::get_time() as u64);
 }
 
 pub(crate) fn next() -> Option<usize> {

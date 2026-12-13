@@ -22,6 +22,7 @@ debug = true
 
 [features]
 ltp-target-timeout = ["official"]
+ltp-job-groups = ["ltp-target-timeout"]
 rv-entropy = []
 timer-platform = []
 net-platform = ["dep:smoltcp"]

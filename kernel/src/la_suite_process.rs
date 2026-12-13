@@ -664,6 +664,10 @@ impl<'a> Tasks<'a> {
         task.limits = self.slots[group].limits;
         task.sid = self.slots[group].sid;
         task.pgid = self.slots[group].pgid;
+        #[cfg(feature = "ltp-job-groups")]
+        if !thread && self.target_budget.starts_job(parent) {
+            task.pgid = pid as i32;
+        }
         task.execed = false;
         task.robust = 0;
         task.scheduling = task.scheduling.child();

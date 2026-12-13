@@ -171,7 +171,7 @@ test: test-elf
 	build/linux-sleep-tests
 	rustc --edition=2024 --test common/linux_vm.rs -o build/linux-vm-tests
 	build/linux-vm-tests
-	rustc --edition=2024 --test os/src/disk/suite/target_budget.rs -o build/ltp-budget-tests
+	rustc --edition=2024 --test --cfg 'feature="ltp-job-groups"' os/src/disk/suite/target_budget.rs -o build/ltp-budget-tests
 	build/ltp-budget-tests
 	python3 -m unittest discover -s tests -v
 fmt:

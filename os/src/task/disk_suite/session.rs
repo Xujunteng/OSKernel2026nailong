@@ -42,6 +42,11 @@ impl Membership {
         self.0.exclusive_access().execed = true;
     }
 
+    #[cfg(feature = "ltp-job-groups")]
+    pub(super) fn lead_group(&self, pid: Arc<PidHandle>) {
+        self.0.exclusive_access().pgid = pid;
+    }
+
     pub(super) fn group_handle(&self) -> Arc<PidHandle> {
         self.0.exclusive_access().pgid.clone()
     }
