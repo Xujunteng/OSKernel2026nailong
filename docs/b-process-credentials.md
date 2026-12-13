@@ -14,9 +14,35 @@
 
 每个独立套件任务以 UID/GID 0、空附加组和已实现的能力集开始。fork 和 clone 继承调用线程的值。原始凭据系统调用只更改当前线程，POSIX 线程同步由 libc 协调。普通 exec 成功后将保存和文件系统身份置为有效身份，按新身份重建能力，并设置 AT_UID、AT_EUID、AT_GID、AT_EGID 和 AT_SECURE。失败保留旧身份。进程的 dumpable 由线程组共享，有效或文件系统身份改变时重置，也用于决定是否生成 core 文件。
 
-实现 set/get UID/GID、re/res/fs 变体、getgroups/setgroups、capget/capset 和 prctl 的 GET/SET_DUMPABLE。附加组上限为 32，超限返回 EINVAL。能力集限于代码中 SUPPORTED 的位。未实现用户命名空间、文件能力或 set-ID 可执行文件提权。只读盘缺少系统账号库，未改测试盘、脚本或提供账号特例。此接口不代表所有系统调用已完成权限检查。
+实现 set/get UID/GID、re/res/fs 变体、getgroups/setgroups、capget/capset 和 prctl 的 GET/SET_DUMPABLE。附加组上限为 32，超限返回 EINVAL。能力集限于代码中 SUPPORTED 的位。未实现用户命名空间、文件能力或 set-ID 可执行文件提权。此接口不代表所有系统调用已完成权限检查。
 
 参考 [Linux v6.12 身份切换](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c)、[capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html)、[ptrace(2)](https://man7.org/linux/man-pages/man2/ptrace.2.html) 和 [PR_SET_DUMPABLE](https://man7.org/linux/man-pages/man2/PR_SET_DUMPABLE.2const.html)。
+
+## 通用账号文件
+
+`common/linux_accounts.rs` 提供 `ETC_FILES: &[(&[u8], &[u8])]`。每项是 `/etc` 下的直接文件名和以 LF 结尾的完整内容。`passwd` 有七列，`group` 有四列。`root` 的 UID 和同名主组 GID 均为 0，`nobody` 均为 65534。口令字段 `!` 不含登录凭据。查找账号不会改变进程身份，身份切换仍通过凭据系统调用完成。
+
+本分支只提供数据。在有 `FileState::start_with_config` 的 VFS 分支中，将下面的模块声明放在 `os/src/disk/vfs.rs` 的其他子模块旁，并在 `start_case` 中将原空列表改为 `accounts::ETC_FILES`。
+
+```rust
+#[path = "../../../common/linux_accounts.rs"]
+mod accounts;
+```
+
+```rust
+self.start_with_config(fs, cwd, workspace, accounts::ETC_FILES)
+```
+
+只在新 RAM 工作区补齐缺失文件，属主为 0:0，权限为 0644。原盘已有文件和符号链接按原样保留，已有文件缺条目也不追加。历史盘的两套 libc 均能直接查找这两份文件，因此不安装 `nsswitch.conf`，也不改测试盘或脚本。
+
+在 VFS 联调分支上可用下列命令定向复验。`$INVENTORY` 指向两张历史盘的清单，`$OUT` 为新目录。四个组合中各五个原始 ELF 均须校验成功、退出 0，且没有 TFAIL 或 TBROK。此结果只用于本地联调。
+
+```sh
+python3 scripts/run_disk_suite.py "$INVENTORY" --group ltp --rv-musl-lp64d \
+  --rv-user-timeout-ms 12000 --la-user-timeout-ms 12000 --timeout 180 --case-timeout 26 \
+  --case ltp:access01 --case ltp:getgid01 --case ltp:setfsgid01 \
+  --case ltp:setfsuid01 --case ltp:setresgid01 --output "$OUT"
+```
 
 ## 管道扩容
 
