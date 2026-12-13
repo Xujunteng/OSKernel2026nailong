@@ -41,7 +41,7 @@ impl ElfAbi {
 }
 /// The disk-suite main stack reserves virtual space; untouched pages share a zero frame.
 pub(crate) const RV_DISK_STACK_SIZE: usize = 512 * 1024;
-// Disk-suite processes start with root credentials and cannot change IDs.
+// The supervisor starts a fresh disk-suite process as root.
 pub(crate) const SUITE_UID: usize = 0;
 pub(crate) const SUITE_GID: usize = 0;
 const USER_LIMIT: usize = 1usize << 38;
@@ -104,7 +104,14 @@ impl Image {
             return Err("too many or invalid Linux arguments");
         }
         let strings = core::iter::once(argv0.as_bytes()).chain(args.iter().map(|s| s.as_bytes()));
-        self.stack_for(strings, &[], None, size, runtime_page_size)
+        self.stack_for(
+            strings,
+            &[],
+            None,
+            size,
+            runtime_page_size,
+            [SUITE_UID, SUITE_UID, SUITE_GID, SUITE_GID],
+        )
     }
 
     /// Stage a Linux stack with the caller's argv (including argv[0]), envp,
@@ -117,6 +124,7 @@ impl Image {
         envp: &[&[u8]],
         size: usize,
         page_size: usize,
+        ids: [usize; 4],
     ) -> Result<InitialStack, &'static str> {
         let argv = exec_argv(argv);
         self.stack_for(
@@ -125,6 +133,7 @@ impl Image {
             Some(path.as_bytes()),
             size,
             page_size,
+            ids,
         )
     }
 
@@ -135,6 +144,7 @@ impl Image {
         path: Option<&'a [u8]>,
         size: usize,
         runtime_page_size: usize,
+        [uid, euid, gid, egid]: [usize; 4],
     ) -> Result<InitialStack, &'static str> {
         let top = self
             .stack_bottom
@@ -189,15 +199,15 @@ impl Image {
             9,
             self.entry,
             11,
-            SUITE_UID,
+            uid,
             12,
-            SUITE_UID,
+            euid,
             13,
-            SUITE_GID,
+            gid,
             14,
-            SUITE_GID,
+            egid,
             23,
-            0,
+            usize::from(uid != euid || gid != egid),
             31,
             execfn,
             0,
@@ -898,7 +908,7 @@ pub(crate) mod tests {
         main.interpreter_base = ld.interpreter_base;
         main.stack_bottom = ld.stack_bottom;
         let stack = main
-            .initial_exec_stack("/test", &[b"test"], &[], 8192, 4096)
+            .initial_exec_stack("/test", &[b"test"], &[], 8192, 4096, [0; 4])
             .unwrap();
         let aux: Vec<_> = stack.words[4..stack.count]
             .as_chunks::<2>()
@@ -1015,7 +1025,7 @@ pub(crate) mod tests {
         let args: &[&[u8]] = &[b"alias", b"\xff"];
         let env: &[&[u8]] = &[b"K=V"];
         let stack = image
-            .initial_exec_stack("bin/echo", args, env, 8192, 4096)
+            .initial_exec_stack("bin/echo", args, env, 8192, 4096, [0; 4])
             .unwrap();
         let base = stack.arg_address;
         assert_eq!(&stack.words[..6], &[2, base, base + 6, 0, base + 8, 0]);
@@ -1033,12 +1043,12 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(&buf, b"alias\0\xff\0K=V\0bin/echo\0");
         let empty = image
-            .initial_exec_stack("echo", &[], &[], 8192, 4096)
+            .initial_exec_stack("echo", &[], &[], 8192, 4096, [0; 4])
             .unwrap();
         assert_eq!(&empty.words[..4], &[1, empty.arg_address, 0, 0]);
         assert!(
             image
-                .initial_exec_stack("echo", &[b"".as_slice(); 36], &[], 8192, 4096)
+                .initial_exec_stack("echo", &[b"".as_slice(); 36], &[], 8192, 4096, [0; 4])
                 .is_err()
         );
     }
@@ -1049,7 +1059,7 @@ pub(crate) mod tests {
         let args = [b"x".as_slice(); 35];
         let layout = || {
             image
-                .initial_exec_stack("x", &args, &[], 8192, 4096)
+                .initial_exec_stack("x", &args, &[], 8192, 4096, [0; 4])
                 .unwrap()
         };
         let plain = layout().with_random(image.stack_bottom, None).unwrap();
@@ -1142,7 +1152,7 @@ pub(crate) mod tests {
         for stack in [
             image.initial_stack("/tls", &[], 8192, 4096).unwrap(),
             image
-                .initial_exec_stack("/tls", &[b"/tls"], &[], 8192, 4096)
+                .initial_exec_stack("/tls", &[b"/tls"], &[], 8192, 4096, [0; 4])
                 .unwrap(),
         ] {
             let aux = stack.words[4..stack.count].as_chunks::<2>().0;

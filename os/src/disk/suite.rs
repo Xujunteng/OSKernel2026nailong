@@ -12,6 +12,12 @@ macro_rules! reportln {
 }
 pub(crate) use reportln;
 
+#[cfg(feature = "ltp-target-timeout")]
+#[path = "suite/target_budget.rs"]
+mod target_budget;
+#[cfg(feature = "ltp-target-timeout")]
+pub(crate) use target_budget::TargetBudget;
+
 pub(crate) const MAX_ELF_BYTES: usize = 12 * 1024 * 1024;
 
 #[cfg(feature = "official")]
@@ -32,6 +38,8 @@ pub(crate) struct Case<'a> {
     pub(crate) cwd: &'a str,
     pub(crate) workspace: Option<&'static str>,
     pub(crate) user_timeout_ms: usize,
+    #[cfg(feature = "ltp-target-timeout")]
+    pub(crate) target_seconds: u64,
 }
 
 #[cfg(not(feature = "official"))]

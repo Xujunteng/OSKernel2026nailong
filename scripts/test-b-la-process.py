@@ -30,6 +30,7 @@ def main():
         b"LA fork TIDs and image, anonymous and file page protections verified",
         b"LA shared file aliases preserve per-mapping write access across fork and unmap verified",
         b"LA pselect readiness, signal mask, scheduling and sessions verified",
+        b"LA caught synchronous page faults, retried store, SIGBUS and fatal wait status verified",
     )
     result["passed"] = bool(result["passed"] and all(marker in lines for marker in markers))
     groups = run_probe("la", pgroup, media, out / "pgroup")

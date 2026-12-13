@@ -10,6 +10,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::la::constant_clock as clock;
 use ext4::ReadAt;
+#[allow(dead_code)] // Block node and mount integration consumes this interface.
+#[path = "../../os/src/disk/block.rs"]
+pub(crate) mod block;
 #[path = "../../os/src/disk/ext4.rs"]
 pub(crate) mod ext4;
 #[path = "la_disk/pci.rs"]
@@ -30,7 +33,8 @@ const SECTOR: usize = 512;
 const QSIZE: usize = 8;
 const REQUEST_TIMEOUT_SECONDS: u64 = 5;
 const RO: u32 = 1 << 5; // VIRTIO_BLK_F_RO
-static TAKEN: AtomicBool = AtomicBool::new(false);
+const DEVICE_COUNT: usize = 2;
+static TAKEN: [AtomicBool; DEVICE_COUNT] = [const { AtomicBool::new(false) }; DEVICE_COUNT];
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -73,9 +77,9 @@ struct Dma {
 }
 
 // Zero is valid for all integer fields of the DMA ring and request.
-static mut DMA: Dma = unsafe { core::mem::zeroed() };
+static mut DMA: [Dma; DEVICE_COUNT] = unsafe { core::mem::zeroed() };
 // Keep the 128 KiB sector cache in BSS rather than on the 64 KiB boot stack.
-static mut CACHE: SectorCache = SectorCache::new();
+static mut CACHE: [SectorCache; DEVICE_COUNT] = [const { SectorCache::new() }; DEVICE_COUNT];
 
 fn dma<T>(ptr: *mut T) -> Result<u64, &'static str> {
     let ptr = NonNull::new(ptr.cast()).ok_or("null DMA buffer")?;
@@ -89,7 +93,7 @@ fn barrier() {
 
 /// A view of the one boot device. Each operation borrows the queue only for
 /// its own I/O, so paging in a user buffer can run inside a file syscall.
-pub(super) struct Disk(());
+pub(crate) struct Disk(usize);
 
 struct DeviceCell(RefCell<Option<DiskDevice>>);
 
@@ -98,12 +102,25 @@ struct DeviceCell(RefCell<Option<DiskDevice>>);
 // scheduling, and all accesses use the same RefCell borrow checks.
 unsafe impl Sync for DeviceCell {}
 
-static DEVICE: DeviceCell = DeviceCell(RefCell::new(None));
+static DEVICES: [DeviceCell; DEVICE_COUNT] =
+    [const { DeviceCell(RefCell::new(None)) }; DEVICE_COUNT];
 
 impl Disk {
     pub(super) fn open() -> Result<Self, &'static str> {
-        *DEVICE.0.borrow_mut() = Some(DiskDevice::open()?);
-        Ok(Self(()))
+        Self::open_index(0)
+    }
+
+    fn open_index(index: usize) -> Result<Self, &'static str> {
+        let disk = Self(index);
+        let mut device = disk.device().borrow_mut();
+        if device.is_none() {
+            *device = Some(DiskDevice::open(index)?);
+        }
+        Ok(disk)
+    }
+
+    fn device(&self) -> &'static RefCell<Option<DiskDevice>> {
+        &DEVICES[self.0].0
     }
 
     pub(super) fn mount(&mut self) -> Result<ext4::Ext4<'_, Self>, ext4::Error> {
@@ -116,18 +133,35 @@ impl Disk {
         offset: u64,
         page: &mut [u8; 4096],
     ) -> Result<(), ext4::Error> {
-        file.read_page(&mut Self(()), offset, page)
+        file.read_page(&mut Self(0), offset, page)
     }
+}
+
+#[allow(dead_code)] // Used by follow-up VFS block node and mount code.
+pub(crate) fn open_block(
+    unit: block::Unit,
+    partition: usize,
+) -> Result<block::Volume<Disk>, ext4::Error> {
+    let disk = Disk::open_index(unit.index()).map_err(|error| {
+        if error == pci::DISK_ABSENT {
+            ext4::Error::NotFound
+        } else {
+            ext4::Error::Io
+        }
+    })?;
+    block::Volume::open(disk, unit, partition)
 }
 
 impl ReadAt for Disk {
     fn can_write(&self) -> bool {
-        DEVICE.0.borrow().as_ref().is_some_and(ReadAt::can_write)
+        self.device()
+            .borrow()
+            .as_ref()
+            .is_some_and(ReadAt::can_write)
     }
 
     fn write_sector(&mut self, sector: u64, data: &[u8; SECTOR]) -> Result<(), ext4::Error> {
-        DEVICE
-            .0
+        self.device()
             .borrow_mut()
             .as_mut()
             .ok_or(ext4::Error::Io)?
@@ -135,8 +169,7 @@ impl ReadAt for Disk {
     }
 
     fn flush(&mut self) -> Result<(), ext4::Error> {
-        DEVICE
-            .0
+        self.device()
             .borrow_mut()
             .as_mut()
             .ok_or(ext4::Error::Io)?
@@ -144,12 +177,14 @@ impl ReadAt for Disk {
     }
 
     fn size_bytes(&self) -> u64 {
-        DEVICE.0.borrow().as_ref().map_or(0, ReadAt::size_bytes)
+        self.device()
+            .borrow()
+            .as_ref()
+            .map_or(0, ReadAt::size_bytes)
     }
 
     fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), ext4::Error> {
-        DEVICE
-            .0
+        self.device()
             .borrow_mut()
             .as_mut()
             .ok_or(ext4::Error::Io)?
@@ -159,6 +194,7 @@ impl ReadAt for Disk {
 
 struct DiskDevice {
     pci: Pci,
+    dma: *mut Dma,
     notify: u32,
     sectors: u64,
     completed: u16,
@@ -171,14 +207,16 @@ struct DiskDevice {
 }
 
 impl DiskDevice {
-    fn open() -> Result<Self, &'static str> {
-        if TAKEN.swap(true, Ordering::AcqRel) {
+    fn open(index: usize) -> Result<Self, &'static str> {
+        let taken = &TAKEN[index];
+        if taken.load(Ordering::Acquire) {
             return Err("disk source has already been opened");
         }
         let request_timeout = clock::frequency()
             .and_then(|frequency| frequency.checked_mul(REQUEST_TIMEOUT_SECONDS))
             .ok_or("invalid LoongArch constant clock")?;
-        let pci = Pci::discover()?;
+        let pci = Pci::discover(index)?;
+        taken.store(true, Ordering::Release);
         pci.write(20, 0u8);
         if !(0..10_000).any(|_| pci.read::<u8>(20) == 0) {
             return Err("device reset timed out");
@@ -207,7 +245,8 @@ impl DiskDevice {
             return Err("queue 0 unavailable");
         }
         pci.write(24, QSIZE as u16);
-        let memory = addr_of_mut!(DMA);
+        // SAFETY: the index came from the device cell and claims its own DMA.
+        let memory = unsafe { addr_of_mut!(DMA).cast::<Dma>().add(index) };
         // SAFETY: TAKEN serializes access; the static storage persists through
         // completion or timeout. Each full allocation is checked by dma().
         let (read_data, status) = unsafe {
@@ -258,10 +297,11 @@ impl DiskDevice {
             readonly != 0,
             sectors
         );
-        // SAFETY: TAKEN grants exclusive ownership of static CACHE to the single DiskDevice.
-        let cache = unsafe { &mut *addr_of_mut!(CACHE) };
+        // SAFETY: this device exclusively owns the cache matching its DMA index.
+        let cache = unsafe { &mut *addr_of_mut!(CACHE).cast::<SectorCache>().add(index) };
         Ok(Self {
             pci,
+            dma: memory,
             notify,
             sectors,
             completed: 0,
@@ -289,7 +329,7 @@ impl DiskDevice {
     fn read_sector(&mut self, sector: u64, dst: &mut [u8; SECTOR]) -> Result<(), ext4::Error> {
         self.request(READ, sector, SECTOR, None)?;
         // SAFETY: the completed read returned ownership of the static DMA buffer.
-        unsafe { *dst = read_volatile(addr_of_mut!(DMA.data).cast()) };
+        unsafe { *dst = read_volatile(addr_of_mut!((*self.dma).data).cast()) };
         Ok(())
     }
 
@@ -316,7 +356,7 @@ impl DiskDevice {
         // SAFETY: completion and its memory barrier returned ownership of the
         // static DMA buffer. Copy out the requested prefix and cache the window.
         unsafe {
-            let dma_ptr = core::ptr::addr_of!(DMA.data).cast::<u8>();
+            let dma_ptr = core::ptr::addr_of!((*self.dma).data).cast::<u8>();
             core::ptr::copy_nonoverlapping(dma_ptr, dst.as_mut_ptr(), dst.len());
             let fetched = core::slice::from_raw_parts(dma_ptr, fetch_bytes);
             self.cache.insert_sectors(sector, fetched);
@@ -341,7 +381,7 @@ impl DiskDevice {
             return Err(ext4::Error::Io);
         }
         let next = self.completed.wrapping_add(1);
-        let memory = addr_of_mut!(DMA);
+        let memory = self.dma;
         // Once a request fails, keep the queue unusable. A timed-out request
         // can still own the DMA buffer while subsequent suite cases run.
         self.failed = true;

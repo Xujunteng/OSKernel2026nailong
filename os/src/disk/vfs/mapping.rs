@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! File references used by VM faults independently of the descriptor table.
 use super::{
-    EIO, EROFS, Ext4, FIRST_INODE, FilePage, FileState, RamStorage, ReadAt, Result, errno,
+    EIO, EROFS, Ext4, FIRST_INODE, FilePage, FileState, OpenName, RamStorage, ReadAt, Result, errno,
 };
 use super::{ext4, ram::BLOCK, runtime::RuntimeFile};
 use alloc::{boxed::Box, vec::Vec};
@@ -18,16 +18,34 @@ enum Source {
     Runtime(RuntimeFile, u64),
 }
 
+// One record per VM source (shared by fork and split VMAs). Slot reuse
+// cannot identify a different mapping because the key is never recycled.
+pub(super) struct MappingRef {
+    pub(super) key: u64,
+    pub(super) path: super::PathRef,
+    pub(super) name: OpenName,
+    pub(super) writable: bool,
+    pub(super) deleted: bool,
+}
+
 pub(crate) struct MappingSource {
     ram: &'static RamStorage,
-    inode: u32,
+    // VM cache keys and page ownership use the backing inode.
+    backing_inode: u32,
+    logical: u32,
+    pub(super) key: u64,
     identity: FileIdentity,
     source: Source,
     pub(crate) shared: bool,
     pub(crate) may_write: bool,
+    pub(crate) may_exec: bool,
 }
 
 impl MappingSource {
+    pub(crate) fn inode(&self) -> u32 {
+        self.logical
+    }
+
     pub(crate) fn identity(&self) -> FileIdentity {
         self.identity
     }
@@ -38,7 +56,7 @@ impl MappingSource {
 
     pub(crate) fn size(&self) -> u64 {
         match &self.source {
-            Source::Ram => self.ram.borrow().file_size(self.inode),
+            Source::Ram => self.ram.borrow().file_size(self.backing_inode),
             Source::Ext4(file) => file[0].size(),
             Source::Runtime(_, size) => *size,
         }
@@ -54,6 +72,9 @@ impl MappingSource {
             &mut [u8; BLOCK],
         ) -> core::result::Result<(), ext4::Error>,
     ) -> Result<()> {
+        if !offset.is_multiple_of(BLOCK) {
+            return Err(super::EINVAL);
+        }
         let size = self.size();
         if offset as u64 >= size {
             return Err(-6); // ENXIO: beyond EOF
@@ -66,7 +87,7 @@ impl MappingSource {
             Source::Ram => {
                 self.ram
                     .borrow()
-                    .read(self.inode, offset as u64, &mut bytes[..expected])?
+                    .read(self.backing_inode, offset as u64, &mut bytes[..expected])?
             }
             Source::Runtime(file, _) => file.read(offset as u64, &mut bytes[..expected]),
             Source::Ext4(_) => unreachable!(),
@@ -84,15 +105,18 @@ impl MappingSource {
             &mut [u8; BLOCK],
         ) -> core::result::Result<(), ext4::Error>,
     ) -> Result<FilePage> {
+        if !offset.is_multiple_of(BLOCK) {
+            return Err(super::EINVAL);
+        }
         if offset as u64 >= self.size() {
             return Err(-6);
         }
         match self.source {
-            Source::Ram => self.ram.borrow_mut().map_ram(self.inode, offset),
+            Source::Ram => self.ram.borrow_mut().map_ram(self.backing_inode, offset),
             _ => self
                 .ram
                 .borrow_mut()
-                .map_disk(self.inode, offset as u64, |out| {
+                .map_disk(self.backing_inode, offset as u64, |out| {
                     // Only immutable sources enter this closure. They never borrow RAM.
                     self.read_page(offset, out, read_ext4)
                 }),
@@ -111,6 +135,20 @@ impl MappingSource {
 }
 
 impl FileState {
+    pub(crate) fn map_source_prot<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        shared: bool,
+        prot: u8,
+    ) -> Result<MappingSource> {
+        let (_, file) = self.open_file(fd)?;
+        if prot & 4 != 0 && self.mount_flags(file.mount) & super::mount::MS_NOEXEC != 0 {
+            return Err(-1); // EPERM before any copy-up or mapping reservation.
+        }
+        self.map_source(fs, fd, shared, prot & 2 != 0)
+    }
+
     pub(crate) fn map_source<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -120,6 +158,14 @@ impl FileState {
     ) -> Result<MappingSource> {
         let (meta, may_write) = self.mapping_metadata(fs, fd, shared && writable)?;
         let inode = meta.inode;
+        let (slot, open) = self.open_file(fd)?;
+        let logical = open.object.inode().ok_or(super::ENODEV)?;
+        let name = self.open_names[slot];
+        let key = self.next_mapping_key;
+        let next = key.checked_add(1).ok_or(super::ENOMEM)?;
+        self.mapping_refs
+            .try_reserve(1)
+            .map_err(|_| super::ENOMEM)?;
         let (source, identity) = if inode >= FIRST_INODE {
             let id = self
                 .ram
@@ -145,26 +191,54 @@ impl FileState {
             };
             (source, FileIdentity::Disk(inode))
         };
+        self.next_mapping_key = next;
+        self.mapping_refs.push(MappingRef {
+            key,
+            path: super::PathRef {
+                inode: logical,
+                mount: open.mount,
+            },
+            name,
+            writable: shared && may_write,
+            deleted: super::overlay::contains(logical) && self.overlay_unlinked(logical),
+        });
         Ok(MappingSource {
-            inode,
+            backing_inode: inode,
+            logical,
+            key,
             ram: self.ram,
             identity,
             source,
             shared,
+            may_exec: self.mount_flags(open.mount) & super::mount::MS_NOEXEC == 0,
             may_write: !shared || (inode >= FIRST_INODE && may_write),
         })
     }
 
     pub(crate) fn release_mapping(&mut self, source: &MappingSource) {
+        let Some(index) = self.mapping_refs.iter().position(|r| r.key == source.key) else {
+            return;
+        };
+        let held = self.mapping_refs.swap_remove(index);
         if let FileIdentity::Ram(identity) = source.identity {
             let last = self.ram.borrow_mut().release_mapping(
-                source.inode,
+                source.backing_inode,
                 identity,
                 source.shared && source.may_write,
             );
-            if last {
-                self.collect(source.inode);
+            // An open logical file may still reference a now nameless upper.
+            // Let collect_overlay release it after its last logical owner.
+            if last
+                && !(super::overlay::contains(source.logical)
+                    && self.overlay_real_inode(source.logical) == Ok(source.backing_inode))
+            {
+                self.collect(source.backing_inode);
             }
         }
+        if super::overlay::contains(source.logical) {
+            self.collect_overlay(source.logical);
+            self.collect_overlay(held.name.parent);
+        }
+        self.release_detached(held.path.mount);
     }
 }

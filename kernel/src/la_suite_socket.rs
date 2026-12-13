@@ -21,7 +21,9 @@ impl Task {
             Ok(None) => return None,
             Ok(Some(Attempt::Done(n))) => self.complete_syscall(n as isize),
             Ok(Some(Attempt::WaitLocal(generation))) => {
-                self.state = State::PipeWait(generation);
+                self.state = files
+                    .local_io_wait(call, args[0])
+                    .map_or(State::PipeWait(generation), State::LocalIoWait);
                 return Some(false);
             }
             Err(errno) => {

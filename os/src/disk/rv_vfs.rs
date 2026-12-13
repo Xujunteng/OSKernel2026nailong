@@ -14,8 +14,10 @@ use crate::task::{WaitQueue, current_user_token};
 use crate::timer;
 use lazy_static::lazy_static;
 
+const EPOLL_PWAIT: usize = 22;
 const PSELECT6: usize = 72;
 const PPOLL: usize = 73;
+const EPOLL_PWAIT2: usize = 441;
 const EINTR: isize = -4;
 const EINVAL: isize = -22;
 const EPIPE: isize = -32;
@@ -137,25 +139,39 @@ fn with_files<T>(
 fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) -> Result<T, isize> {
     let mut files = FILES.exclusive_access();
     // While loading the first task, start_case has selected its fresh table.
-    // Once scheduled, threads share their leader's descriptors and cwd.
+    // Each retry must use the caller's fd table, including a detached worker.
     if let Some(task) = crate::task::current_task() {
-        files.select_process(task.tgid())?;
+        files.select_task(task.tgid(), task.getpid())?;
+        files.credentials = *task.credentials.exclusive_access();
     }
     op(&mut files)
 }
 
 lazy_static! {
+    static ref POLL_WAITERS: WaitQueue<super::vfs::LocalFdWait> = WaitQueue::new();
     static ref PIPE_WAITERS: WaitQueue = WaitQueue::new();
 }
 
 fn notify_pipe_change(before: u64, after: u64) {
     if before != after {
         while PIPE_WAITERS.wake_one() {}
+        notify_poll_change();
     }
+}
+
+pub(crate) fn discard_group_file_waiters(tgid: usize) {
+    PIPE_WAITERS.discard_group(tgid);
+    POLL_WAITERS.discard_group(tgid);
+}
+
+fn notify_poll_change() {
+    let files = FILES.exclusive_access();
+    POLL_WAITERS.wake_matching(|wait| wait.changed(&files));
 }
 
 pub(crate) fn discard_file_waiters() {
     PIPE_WAITERS.clear();
+    POLL_WAITERS.clear();
 }
 
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
@@ -164,7 +180,7 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     {
         return Some(value);
     }
-    if matches!(id, PSELECT6 | PPOLL) {
+    if matches!(id, PSELECT6 | PPOLL | EPOLL_PWAIT | EPOLL_PWAIT2) {
         return Some(wait_fds(id, args).unwrap_or_else(|error| error));
     }
     FileState::handles(id).then(|| file_transfer(id, args).unwrap_or_else(|error| error))
@@ -172,23 +188,39 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
 
 fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {
     let [nfds, r, w, e, time, sigarg] = args;
-    let (select, timeout, sigmask, sigsetsize) = if id == PSELECT6 {
+    let is_epoll = matches!(id, EPOLL_PWAIT | EPOLL_PWAIT2);
+    let (select, timeout, duration, sigmask, sigsetsize) = if id == PSELECT6 {
         let (mask, size) = Select::signal_arg::<UserMemory>(sigarg)?;
+        let duration = FileState::poll_timeout::<UserMemory>(time)?;
         (
             Some(Select::load::<UserMemory>(nfds, [r, w, e])?),
             time,
+            duration,
             mask,
             size,
         )
-    } else {
+    } else if id == PPOLL {
         // Linux ppoll takes an unsigned int count and checks it before user pointers.
         args[1] = args[1] as u32 as usize;
         if args[1] > UserMemory::nofile_limit() {
             return Err(EINVAL);
         }
-        (None, args[2], args[3], args[4])
+        let duration = FileState::poll_timeout::<UserMemory>(args[2])?;
+        (None, args[2], duration, args[3], args[4])
+    } else {
+        let maxevents = args[2] as i32;
+        if maxevents <= 0 {
+            return Err(EINVAL);
+        }
+        args[2] = maxevents as usize;
+        let duration = if id == EPOLL_PWAIT {
+            let ms = args[3] as i32;
+            (ms >= 0).then(|| core::time::Duration::from_millis(ms as u64))
+        } else {
+            FileState::poll_timeout::<UserMemory>(args[3])?
+        };
+        (None, 0, duration, args[4], args[5])
     };
-    let duration = FileState::poll_timeout::<UserMemory>(timeout)?;
     let start = timer::get_time();
     let frequency = timer::frequency() as u128;
     let deadline = duration.map(|limit| {
@@ -196,10 +228,10 @@ fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {
         (start as u128 + ticks).min(usize::MAX as u128) as usize
     });
     let old_mask = signals::begin_poll_mask(sigmask, sigsetsize)?;
-    let result = poll_until(select.as_ref(), args, deadline);
+    let result = poll_until(select.as_ref(), is_epoll, args, deadline);
     signals::end_poll_mask(old_mask, result == Err(EINTR));
 
-    if let Some(limit) = duration {
+    if !is_epoll && let Some(limit) = duration {
         let elapsed_ticks = timer::get_time().saturating_sub(start) as u128;
         let nanos = limit
             .as_nanos()
@@ -216,33 +248,60 @@ fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {
 
 fn poll_until(
     select: Option<&Select>,
+    is_epoll: bool,
     args: [usize; 6],
     deadline: Option<usize>,
 ) -> Result<isize, isize> {
     loop {
         let expired = deadline.is_some_and(|end| timer::get_time() >= end);
         let interrupted = signals::current_has_deliverable();
-        let (ready, sockets, generation) = with_process_files(|files| {
-            let (ready, sockets) = if let Some(select) = select {
-                // Keep the supplied fd sets untouched on EINTR.
-                select.ready::<UserMemory>(files, expired && !interrupted)?
-            } else {
-                files.poll_ready::<UserMemory>(args[0], args[1], expired || interrupted)?
-            };
-            Ok((ready, sockets, files.pipe_generation()))
-        })?;
+        let (ready, sockets, generation, timerfd_wait_ns, interest) =
+            with_process_files(|files| {
+                let (ready, sockets) = if let Some(select) = select {
+                    // Keep the supplied fd sets untouched on EINTR.
+                    select.ready::<UserMemory>(files, expired && !interrupted)?
+                } else if is_epoll {
+                    files.epoll_ready::<UserMemory>(
+                        args[0],
+                        args[1],
+                        args[2],
+                        expired || interrupted,
+                    )?
+                } else {
+                    files.poll_ready::<UserMemory>(args[0], args[1], expired || interrupted)?
+                };
+                let timerfd_wait_ns = if ready.is_none() {
+                    files.next_timerfd_wait_ns()
+                } else {
+                    None
+                };
+                let interest = (ready.is_none() && !sockets && select.is_none() && args[1] == 1)
+                    .then(|| files.local_poll_wait::<UserMemory>(args[0]));
+                Ok((
+                    ready,
+                    sockets,
+                    files.pipe_generation(),
+                    timerfd_wait_ns,
+                    interest,
+                ))
+            })?;
         if ready.unwrap_or(0) == 0 && interrupted {
             return Err(EINTR);
         }
         if let Some(count) = ready {
             return Ok(count as isize);
         }
-        let wake_at = if sockets {
+        let mut wake_at = if sockets {
             Some(network_deadline(deadline))
         } else {
             deadline
         };
-        park_file_waiter(generation, wake_at);
+        if let Some(rem_ns) = timerfd_wait_ns {
+            let ticks = (u128::from(rem_ns) * timer::frequency() as u128).div_ceil(1_000_000_000);
+            let tfd_wake = (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize;
+            wake_at = Some(wake_at.map_or(tfd_wake, |cur| cur.min(tfd_wake)));
+        }
+        park_file_waiter(generation, wake_at, interest);
     }
 }
 
@@ -275,30 +334,48 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         0
     };
     loop {
-        let (result, before, after, truncation, lease_deadline) = with_files(|files, fs| {
-            let before = files.pipe_generation();
-            if files.needs_proc_snapshot(id, args[0]) {
-                crate::task::disk_suite::usage::publish_proc_stats(files);
-            }
-            let result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
-            let lease_deadline = if result.is_none() && matches!(id, 45 | 56) {
-                files.next_lease_deadline_ns()
-            } else {
-                None
-            };
-            Ok((
-                result,
-                before,
-                files.pipe_generation(),
-                files.take_file_truncation(),
-                lease_deadline,
-            ))
-        })?;
+        let (result, before, after, truncation, lease_deadline, interest) =
+            with_files(|files, fs| {
+                let before = files.pipe_generation();
+                if files.needs_proc_snapshot(id, args) {
+                    crate::task::disk_suite::usage::publish_proc_stats(files);
+                }
+                if let Some(pid) = files.proc_maps_request(id, args) {
+                    files.set_proc_maps(pid, crate::task::disk_suite::proc_maps(pid));
+                }
+                let result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
+                let wait_rem_ns = if result.is_none() && matches!(id, 45 | 56) {
+                    files
+                        .next_lease_deadline_ns()
+                        .map(|deadline_ns| deadline_ns.saturating_sub(timer::realtime_ns()))
+                } else if result.is_none() && matches!(id, 63 | 65) {
+                    files.timerfd_wait_ns(args[0])
+                } else {
+                    None
+                };
+                Ok((
+                    result,
+                    before,
+                    files.pipe_generation(),
+                    files.take_file_truncation(),
+                    wait_rem_ns,
+                    if result.is_none() {
+                        files.local_io_wait(id, args[0])
+                    } else {
+                        None
+                    },
+                ))
+            })?;
         if let Some((file, first)) = truncation {
             crate::task::disk_suite::invalidate_file(file, first);
         }
         deliver_pending_signals();
         notify_pipe_change(before, after);
+        // close and dup3 can invalidate a descriptor without closing the
+        // underlying endpoint when another description still references it.
+        if before == after && matches!(id, 24 | 57) {
+            notify_poll_change();
+        }
         if let Some(value) = result {
             if value == EPIPE {
                 signals::broken_pipe();
@@ -315,23 +392,30 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
             // according to the action of the signal actually delivered.
             return Err(signals::ERESTARTSYS);
         }
-        let wake_at = lease_deadline.map(|deadline_ns| {
-            let now_ns = timer::realtime_ns();
-            let rem_ns = deadline_ns.saturating_sub(now_ns);
+        let wake_at = lease_deadline.map(|rem_ns| {
             let ticks = (u128::from(rem_ns) * timer::frequency() as u128).div_ceil(1_000_000_000);
             (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize
         });
-        park_file_waiter(after, wake_at);
+        park_file_waiter(after, wake_at, interest);
     }
 }
 
-fn park_file_waiter(generation: u64, deadline: Option<usize>) {
-    // All VFS and disk borrows ended above. Check and enqueue on the same
-    // hart with interrupts masked, then rescan the process table after waking.
-    PIPE_WAITERS.park_if_until(deadline, || {
+fn park_file_waiter(
+    generation: u64,
+    deadline: Option<usize>,
+    interest: Option<super::vfs::LocalFdWait>,
+) {
+    // The descriptor snapshot was taken while the caller's table was active.
+    // Recheck the event before parking, without holding the VFS across a switch.
+    let unchanged = || {
         FILES.exclusive_access().pipe_generation() == generation
             && !signals::current_has_deliverable()
-    });
+    };
+    if let Some(wait) = interest {
+        POLL_WAITERS.park_with_interest(wait, deadline, unchanged);
+    } else {
+        PIPE_WAITERS.park_if_until(deadline, unchanged);
+    }
 }
 
 fn network_deadline(deadline: Option<usize>) -> usize {
@@ -349,9 +433,13 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     let mut expected = None;
     let mut deadline = None;
     loop {
+        let mut interest = None;
         let result = with_process_files(|files| {
             let before = files.pipe_generation();
             let attempt = files.socket_call::<UserMemory>(id, args, expected);
+            if matches!(attempt, Ok(Some(Attempt::WaitLocal(_)))) {
+                interest = files.local_io_wait(id, args[0]);
+            }
             Ok((attempt, before, files.pipe_generation()))
         })
         .and_then(|(attempt, before, after)| {
@@ -368,10 +456,7 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                 if task::disk_suite::signals::current_has_deliverable() {
                     return Some(task::disk_suite::signals::ERESTARTSYS);
                 }
-                PIPE_WAITERS.park_if_until(None, || {
-                    FILES.exclusive_access().pipe_generation() == generation
-                        && !signals::current_has_deliverable()
-                });
+                park_file_waiter(generation, None, interest);
             }
             Attempt::Wait { socket, timeout_us } => {
                 let now = timer::get_time();
@@ -400,26 +485,41 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     }
 }
 
-pub(crate) fn fork_files(parent: usize, child: usize) -> Result<(), isize> {
-    FILES.exclusive_access().fork_process(parent, child)
+pub(crate) fn clone_files(
+    parent_tgid: usize,
+    parent_tid: usize,
+    child_tid: usize,
+    thread: bool,
+    share_files: bool,
+) -> Result<(), isize> {
+    FILES
+        .exclusive_access()
+        .clone_files(parent_tgid, parent_tid, child_tid, thread, share_files)
 }
 
-pub(crate) fn cancel_fifo_open(tid: usize) {
+fn update_files(op: impl FnOnce(&mut FileState)) {
     let mut files = FILES.exclusive_access();
     let before = files.pipe_generation();
-    files.cancel_fifo_open(tid);
+    op(&mut files);
     let after = files.pipe_generation();
     drop(files);
     notify_pipe_change(before, after);
+}
+
+fn cancel_fifo_open(tid: usize) {
+    update_files(|files| files.cancel_fifo_open(tid));
+}
+
+pub(crate) fn exit_thread_files(tid: usize) {
+    update_files(|files| {
+        files.cancel_fifo_open(tid);
+        files.cancel_record_lock_wait(tid);
+        files.exit_task(tid);
+    });
 }
 
 pub(crate) fn exit_files(pid: usize) {
-    let mut files = FILES.exclusive_access();
-    let before = files.pipe_generation();
-    files.exit_process(pid);
-    let after = files.pipe_generation();
-    drop(files);
-    notify_pipe_change(before, after);
+    update_files(|files| files.exit_process(pid));
 }
 
 pub(crate) fn write_core(bytes: &[u8]) -> Result<(), isize> {
@@ -442,16 +542,24 @@ pub(crate) fn exec_identity(path: &str) -> Result<super::vfs::ExecIdentity, isiz
     with_files(|files, fs| files.exec_identity(fs, path))
 }
 
-pub(crate) fn commit_exec(identity: super::vfs::ExecIdentity) {
-    // Resolution selected the current PID (or the fresh boot table). Image
-    // preparation never schedules, so committing the identity and fd flags
-    // together cannot affect a different process.
-    let mut files = FILES.exclusive_access();
-    let before = files.pipe_generation();
-    files.set_exec_identity(identity);
-    files.close_on_exec();
-    let after = files.pipe_generation();
-    drop(files);
+pub(crate) fn prepare_exec_files() -> Result<super::vfs::ExecFiles, isize> {
+    with_process_files(|files| files.prepare_exec_files())
+}
+
+pub(crate) fn commit_exec(
+    identity: super::vfs::ExecIdentity,
+    interpreter: Option<super::vfs::ExecIdentity>,
+    prepared: super::vfs::ExecFiles,
+) {
+    // Sibling teardown can change the selected table after ELF resolution.
+    // Rebind the leader before detaching its table and applying FD_CLOEXEC.
+    let (before, after) = with_process_files(|files| {
+        let before = files.pipe_generation();
+        files.set_exec_identity(identity, interpreter);
+        files.commit_exec_files(prepared);
+        Ok((before, files.pipe_generation()))
+    })
+    .expect("exec requires a live file table");
     notify_pipe_change(before, after);
 }
 
@@ -463,8 +571,8 @@ pub(crate) fn load_user_bytes(address: usize, output: &mut [u8]) -> Result<(), i
 pub(crate) struct MappedNode(pub(crate) MappingSource);
 
 impl MappedNode {
-    pub(crate) fn open(fd: usize, shared: bool, write: bool) -> Result<Self, isize> {
-        with_files(|files, fs| files.map_source(fs, fd, shared, write).map(Self))
+    pub(crate) fn open(fd: usize, shared: bool, prot: u8) -> Result<Self, isize> {
+        with_files(|files, fs| files.map_source_prot(fs, fd, shared, prot).map(Self))
     }
 }
 

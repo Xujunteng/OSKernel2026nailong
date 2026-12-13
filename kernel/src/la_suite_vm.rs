@@ -156,6 +156,29 @@ fn with_vm<R>(f: impl FnOnce(&mut Manager) -> R) -> R {
     unsafe { f(&mut *addr_of_mut!(VM)) }
 }
 
+pub(super) fn proc_maps(task: usize, rows: &mut crate::vfs::ProcMaps) -> Result<(), isize> {
+    use crate::vfs::MapObject;
+    with_vm(|vm| {
+        for (addr, prot, shared, heap) in vm.layouts[task].mapped_pages() {
+            let index = (addr - BASE) / PAGE;
+            let backing = vm.pages[task].0[index];
+            let (object, offset) = if let Some(slot) = vm.refs.mapping_slot(backing) {
+                let file = vm.refs.mapping(slot);
+                (rows.mapped_file(&file.source)?, file.offset_at(index))
+            } else if let Backing::Shm(_, slot) = backing {
+                let (id, key, offset) = vm.shm.maps_identity(task, slot, addr);
+                (MapObject::Sysv { id, key }, offset)
+            } else if heap {
+                (MapObject::Heap, 0)
+            } else {
+                (MapObject::Anonymous, 0)
+            };
+            rows.push(addr, addr + PAGE, prot, shared, offset, object)?;
+        }
+        Ok(())
+    })
+}
+
 fn data(id: u16) -> *mut u8 {
     debug_assert!((1..=FRAMES).contains(&usize::from(id)));
     // SAFETY: each nonzero frame ID comes from allocate and remains reserved
@@ -503,7 +526,8 @@ impl Pages {
         if slots.iter().any(|slot| match slot {
             Backing::Shm(_, attach) => !frames.shm.allows(frames.task, *attach, prot),
             _ => frames.refs.mapping_slot(*slot).is_some_and(|mapping| {
-                prot & 2 != 0 && !frames.refs.mapping(mapping).source.may_write
+                let source = &frames.refs.mapping(mapping).source;
+                (prot & 2 != 0 && !source.may_write) || (prot & 4 != 0 && !source.may_exec)
             }),
         }) {
             return Err(-13); // EACCES, without changing any page.
@@ -806,12 +830,10 @@ pub(super) fn syscall(
                 let slot = vacant_slot(&mut frames.refs.mappings)?;
                 let start = (r.start - BASE) / PAGE;
                 let count = r.len() / PAGE;
-                let source = files.descriptors.map_source(
-                    files.disk,
-                    file.fd,
-                    file.shared,
-                    prot & 2 != 0,
-                )?;
+                let source =
+                    files
+                        .descriptors
+                        .map_source_prot(files.disk, file.fd, file.shared, prot)?;
                 locks.remove(r.clone());
                 pages.reset_range(r, &mut frames, space, files.descriptors);
                 frames.refs.mappings[usize::from(slot)] = Some(MappedFile {
@@ -949,6 +971,12 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
     });
 }
 
+/// Roll back a fork that failed before its first dispatch. The child has no
+/// active page table, so only its backing references need to be discarded.
+pub(super) fn discard_fork(child: usize, files: &mut FileState) {
+    with_vm(|vm| vm.discard(child, files));
+}
+
 pub(super) fn select(task: usize, space: &mut AddressSpace<'_>) {
     // The process switch has just cleared and rebuilt the image page tables.
     with_vm(|vm| {
@@ -1011,6 +1039,11 @@ pub(super) fn past_eof_fault(address: usize, ecode: usize) -> bool {
                 Backing::PendingFile(_)
             )
     })
+}
+
+/// Report a logical mapping even when its leaf is deferred or inaccessible.
+pub(super) fn contains_mapping(address: usize) -> bool {
+    with_vm(|vm| vm.layouts[vm.active].page_prot(address).is_some())
 }
 
 pub(super) fn shared_page(address: usize) -> bool {

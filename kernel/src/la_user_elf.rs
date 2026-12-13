@@ -50,6 +50,10 @@ pub struct LoadRange {
     pub end: usize,
     pub offset: usize,
     pub flags: u32,
+    #[cfg(feature = "la-suite")]
+    pub file_offset: usize,
+    #[cfg(feature = "la-suite")]
+    pub file_end: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +62,8 @@ pub struct ImageMapping {
     count: usize,
     used: usize,
     pub stack_bytes: usize,
+    #[cfg(feature = "la-suite")]
+    pub executable_ranges: usize,
 }
 
 impl ImageMapping {
@@ -67,10 +73,16 @@ impl ImageMapping {
             end: 0,
             offset: 0,
             flags: 0,
+            #[cfg(feature = "la-suite")]
+            file_offset: 0,
+            #[cfg(feature = "la-suite")]
+            file_end: 0,
         }; MAX_IMAGE_SEGMENTS],
         count: 0,
         used: 0,
         stack_bytes: STACK_BYTES,
+        #[cfg(feature = "la-suite")]
+        executable_ranges: 0,
     };
 
     pub fn segments(&self) -> &[LoadRange] {
@@ -138,6 +150,14 @@ impl ImageMapping {
                 end,
                 offset: self.used,
                 flags: load.flags,
+                #[cfg(feature = "la-suite")]
+                file_offset: load.offset / PAGE * PAGE,
+                #[cfg(feature = "la-suite")]
+                file_end: if load.filesz == 0 {
+                    start
+                } else {
+                    (va + load.filesz).next_multiple_of(PAGE)
+                },
             };
             self.count += 1;
             self.used += length;
@@ -267,7 +287,7 @@ impl<'a> Program<'a> {
         path: &str,
         argv: &[&[u8]],
         envp: &[&[u8]],
-        stack_limit: usize,
+        (stack_limit, ids): (usize, [usize; 4]),
         image: &mut [u8],
         stack: &mut [u8],
     ) -> Result<UserStart, isize> {
@@ -276,7 +296,9 @@ impl<'a> Program<'a> {
             image,
             stack,
             bytes.next_multiple_of(PAGE),
-            |layout| layout.initial_exec_stack(path, argv, envp, bytes, crate::la::mm::PAGE_SIZE),
+            |layout| {
+                layout.initial_exec_stack(path, argv, envp, bytes, crate::la::mm::PAGE_SIZE, ids)
+            },
             |initial, stack| {
                 let Ok(()) = initial.write_exec_strings(path, argv, envp, |va, bytes| {
                     let offset = va - STACK_BASE;
@@ -307,6 +329,10 @@ impl<'a> Program<'a> {
         }
         let layout = &mut self.main.layout;
         let mut mapping = ImageMapping::from_elf(layout, self.main.bias)?;
+        #[cfg(feature = "la-suite")]
+        {
+            mapping.executable_ranges = mapping.count;
+        }
         mapping.stack_bytes = stack_bytes;
         layout.entry += self.main.bias;
         layout.phdr += self.main.bias;

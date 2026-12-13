@@ -24,7 +24,7 @@ mod select;
 mod socket;
 // Leaders need an image-pool slot; workers only need a task context.
 // The extra contexts remain available even with a full process table.
-const TASKS: usize = LIMIT + 24;
+pub(crate) const TASKS: usize = LIMIT + 24;
 use crate::linux_altstack as altstack;
 #[path = "la_suite_job_control.rs"]
 mod job_control;
@@ -68,6 +68,7 @@ enum State {
         remaining: usize,
     },
     PipeWait(u64),
+    LocalIoWait(crate::vfs::LocalFdWait),
     RecordLockWait(u64),
     LeaseWait {
         seen: u64,
@@ -114,6 +115,8 @@ struct Task {
     robust: usize,
     context: Context,
     mapping: ImageMapping,
+    credentials: crate::linux_credentials::Credentials,
+    dumpable: bool, // Shared image, authoritative on the leader.
     limits: crate::linux_rlimit::Limits,
     state: State,
     signals: Signals,
@@ -148,6 +151,8 @@ impl Task {
         },
         context: Context::new(0, 0),
         mapping: ImageMapping::EMPTY,
+        credentials: crate::linux_credentials::Credentials::ROOT,
+        dumpable: true,
         limits: crate::linux_rlimit::Limits::new(STACK_BYTES, crate::vfs::MAX_FDS, TASKS / 2),
         state: State::Free,
         signals: Signals::EMPTY,
@@ -169,7 +174,7 @@ impl Task {
     fn exec(
         &mut self,
         slot: usize,
-        stack_limit: usize,
+        stack_limit: (usize, [usize; 4]),
         args: [usize; 6],
         space: &mut AddressSpace<'_>,
         fs: &mut SuiteFiles<'_, '_>,
@@ -188,17 +193,22 @@ impl Task {
             exe.with_argv(argv, |argv| {
                 // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
                 // validates everything before touching the stopped task's pages.
-                let program = fs.load_program(exe.size)?;
+                let mut interpreter = None;
+                let files = fs.descriptors.prepare_exec_files()?;
+                let program = fs.load_program(exe.size, &mut interpreter)?;
                 let user = image_pool::exec(slot, path, argv, envp, stack_limit, program)?;
                 // Commit to the new image only after the path, ELF and initial
                 // stack are valid. The current slot and parent/child IDs survive.
                 suite_vm::exit(space, fs.descriptors);
                 self.mapping = user.mapping;
                 activate_image(space, self.mapping, Some(user.sp));
-                fs.descriptors.set_exec_identity(identity);
-                fs.descriptors.close_on_exec();
+                fs.descriptors.set_exec_identity(identity, interpreter);
+                fs.descriptors.commit_exec_files(files);
                 fs.descriptors.proc_exec(slot, path, argv.iter().copied());
                 self.context = Context::new(user.entry, user.sp);
+                self.credentials.after_exec();
+                self.dumpable = self.credentials.normal_dumpability();
+                fs.descriptors.credentials = self.credentials;
                 self.execed = true;
                 trace_process(format_args!(
                     "exec pid={} parent={} path={:?}",
@@ -242,6 +252,8 @@ struct Tasks<'a> {
     // A process owns this total across worker exits and exec, up to its final reap.
     process_cpu: &'a mut [CpuTimes; LIMIT],
     real_timers: alloc::vec::Vec<itimer::RealTimer>,
+    #[cfg(feature = "ltp-target-timeout")]
+    target_budget: crate::suite::TargetBudget,
     // Start of the current CPU turn, shared by all syscalls in this turn.
     scheduled_at: u64,
     reschedule_after_dispatch: bool,
@@ -250,6 +262,63 @@ struct Tasks<'a> {
 }
 
 impl<'a> Tasks<'a> {
+    fn proc_maps(&self, pid: u32) -> Result<crate::vfs::ProcMaps, isize> {
+        use crate::vfs::{MapObject, ProcMaps};
+        let mut rows = ProcMaps::default();
+        let Some((slot, task)) = self.slots[..LIMIT].iter().enumerate().find(|(slot, task)| {
+            task.id.pid == pid as usize
+                && task.is_process(*slot)
+                && !matches!(task.state, State::Exited(_) | State::Zombie(_))
+        }) else {
+            return Ok(rows);
+        };
+        let mapping = &task.mapping;
+        // PLV3 is stopped. The process slot owns its logical protections even
+        // when its pages are absent from the currently installed page tables.
+        let flags = unsafe { &*image_pool::view(slot).flags };
+        let prot = |access: u8| ((access & 4) >> 2) | (access & 2) | ((access & 1) << 2);
+        for (index, segment) in mapping.segments().iter().enumerate() {
+            let image = if index < mapping.executable_ranges {
+                MapObject::Executable
+            } else {
+                MapObject::Interpreter
+            };
+            for addr in (segment.start..segment.end).step_by(PAGE_SIZE) {
+                let displacement = addr - segment.start;
+                let access = flags[(segment.offset + displacement) / PAGE_SIZE];
+                let (object, offset) = if addr < segment.file_end {
+                    (image, segment.file_offset + displacement)
+                } else {
+                    (MapObject::Anonymous, 0)
+                };
+                rows.push(addr, addr + PAGE_SIZE, prot(access), false, offset, object)?;
+            }
+        }
+        let stack = &flags[IMAGE_BYTES / PAGE_SIZE..][..mapping.stack_bytes / PAGE_SIZE];
+        for (index, &access) in stack.iter().enumerate() {
+            let addr = STACK_BASE + index * PAGE_SIZE;
+            rows.push(
+                addr,
+                addr + PAGE_SIZE,
+                prot(access),
+                false,
+                0,
+                MapObject::Stack,
+            )?;
+        }
+        rows.push(
+            sigframe::RESTORE,
+            sigframe::RESTORE + PAGE_SIZE,
+            5,
+            false,
+            0,
+            MapObject::Anonymous,
+        )?;
+        suite_vm::proc_maps(slot, &mut rows)?;
+        rows.sort();
+        Ok(rows)
+    }
+
     fn new(
         id: ProcessIdentity,
         context: Context,
@@ -286,6 +355,8 @@ impl<'a> Tasks<'a> {
             thread_end: LIMIT,
             process_cpu,
             real_timers: alloc::vec::Vec::new(),
+            #[cfg(feature = "ltp-target-timeout")]
+            target_budget: crate::suite::TargetBudget::new(),
             scheduled_at: now,
             reschedule_after_dispatch: false,
             kernel_slice: None,
@@ -353,6 +424,7 @@ impl<'a> Tasks<'a> {
                 | State::Sleeping(_)
                 | State::ClockSleep { .. }
                 | State::PipeWait(_)
+                | State::LocalIoWait(_)
                 | State::RecordLockWait(_)
                 | State::LeaseWait { .. }
                 | State::SignalSuspend { .. }
@@ -361,6 +433,7 @@ impl<'a> Tasks<'a> {
                 State::Exited(_) => b'Z',
                 State::Zombie(_) => b'Z',
             };
+            files.proc_credentials(slot, task.credentials, task.dumpable);
             files.proc_task(
                 slot,
                 (task.id.pid, task.id.parent_pid),
@@ -394,6 +467,7 @@ impl<'a> Tasks<'a> {
             suite_vm::select(owner, space);
         }
         self.active = slot;
+        fs.credentials = self.slots[slot].credentials;
         self.record_dispatch(queue);
         let child_tid = core::mem::take(&mut self.slots[slot].child_set_tid);
         if child_tid != 0 {
@@ -403,7 +477,7 @@ impl<'a> Tasks<'a> {
         }
         let pid = self.slots[owner].id.pid;
         // Only slots whose descriptor state was created successfully are runnable.
-        fs.select_process(pid)
+        fs.select_task(pid, self.slots[slot].id.pid)
             .expect("runnable task has descriptors");
         self.scheduled_at = constant_clock::ticks();
         self.reschedule_after_dispatch = false;
@@ -426,7 +500,12 @@ impl<'a> Tasks<'a> {
             return Some(Dispatch {
                 slot,
                 queue: DispatchQueue::Other,
-                preempt: true,
+                // A signal to another process must not cost the sender an
+                // entire ordinary rotation for each kill(2). Keep the current
+                // bounded slice, unless a FIFO task or group exit needs it.
+                preempt: self.slots[slot].group == self.slots[self.active].group
+                    || self.slots[self.active].scheduling.priority != 0
+                    || self.next_fifo_ready().is_some(),
                 deadline: u64::MAX,
             });
         }
@@ -553,6 +632,12 @@ impl<'a> Tasks<'a> {
                     }
                 }
                 State::PipeWait(seen) | State::RecordLockWait(seen) => seen != io_generation,
+                State::LocalIoWait(mut wait) => {
+                    // Unrelated pipes must not put this waiter back on the run queue.
+                    let ready = wait.changed(files);
+                    task.state = State::LocalIoWait(wait);
+                    ready
+                }
                 State::LeaseWait { seen, deadline } => seen != io_generation || deadline <= now,
                 _ => false,
             };
@@ -589,10 +674,12 @@ impl<'a> Tasks<'a> {
         next_pid: &mut usize,
         fs: &mut crate::vfs::FileState,
     ) -> Result<usize, isize> {
-        const THREAD: usize = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000;
+        const CLONE_FILES: usize = 0x400;
+        const THREAD: usize = 0x100 | 0x200 | 0x800 | 0x10000;
         const SETTLS: usize = 0x80000;
         const PARENT_SETTID: usize = 0x100000;
-        let extra = CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SETTLS | PARENT_SETTID;
+        let extra =
+            CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SETTLS | PARENT_SETTID | CLONE_FILES;
         let thread =
             args[0] & THREAD == THREAD && args[0] & !(THREAD | extra | 0x40000 | 0x400000) == 0;
         if !thread && args[0] & !extra != SIGCHLD {
@@ -627,13 +714,17 @@ impl<'a> Tasks<'a> {
         }
         let group = self.slots[self.active].group;
         let parent = self.slots[group].id.pid;
-        if !thread {
+        let parent_tid = self.slots[self.active].id.pid;
+        let share_files = args[0] & CLONE_FILES != 0;
+        if thread {
+            fs.clone_files(parent, parent_tid, pid, true, share_files)?;
+        } else {
             let tids = suite_vm::fork_tid_pages(
                 (args[0] & PARENT_SETTID != 0).then_some(args[2]),
                 (args[0] & CLONE_CHILD_SETTID != 0).then_some(child_tid),
             )?;
             image_pool::fork(group, child, &self.slots[group].mapping)?;
-            if let Err(error) = fs.fork_process(parent, pid) {
+            if let Err(error) = fs.clone_files(parent, parent_tid, pid, false, share_files) {
                 image_pool::release(child);
                 return Err(error);
             }
@@ -642,11 +733,24 @@ impl<'a> Tasks<'a> {
             self.process_cpu[child] = CpuTimes::ZERO;
             fs.proc_fork(group, child);
         }
-        if args[0] & PARENT_SETTID != 0 {
-            UserMemory::store(args[2], &(pid as i32).to_le_bytes())?;
+        if args[0] & PARENT_SETTID != 0
+            && let Err(error) = UserMemory::store(args[2], &(pid as i32).to_le_bytes())
+        {
+            // The child is not yet runnable. Drop its reference even if it
+            // shares the caller's table and restore the caller's selection.
+            if thread {
+                fs.exit_task(pid);
+            } else {
+                suite_vm::discard_fork(child, fs);
+                image_pool::release(child);
+                fs.exit_process(pid);
+            }
+            fs.select_task(parent, parent_tid)?;
+            return Err(error);
         }
         *next_pid += 1;
         let mut task = Task {
+            select_wait: None,
             signals: self.slots[self.active].signals.fork(),
             stopped: false,
             job_event: None,
@@ -658,8 +762,13 @@ impl<'a> Tasks<'a> {
             task.altstack = AltStack::DISABLED;
         }
         task.limits = self.slots[group].limits;
+        task.dumpable = self.slots[group].dumpable;
         task.sid = self.slots[group].sid;
         task.pgid = self.slots[group].pgid;
+        #[cfg(feature = "ltp-job-groups")]
+        if !thread && self.target_budget.starts_job(parent) {
+            task.pgid = pid as i32;
+        }
         task.execed = false;
         task.robust = 0;
         task.scheduling = task.scheduling.child();
@@ -698,6 +807,9 @@ impl<'a> Tasks<'a> {
             self.process_end = self.process_end.max(child + 1);
         }
         if !thread {
+            #[cfg(feature = "ltp-target-timeout")]
+            self.target_budget
+                .fork(parent, pid, self.slots[child].started_at);
             trace_process(format_args!("fork parent={} child={}", parent, pid));
         }
         self.slots[self.active].complete_syscall(pid as isize);
@@ -818,6 +930,8 @@ impl<'a> Tasks<'a> {
             "exit pid={} status={:#x}",
             id.pid, wait_status
         ));
+        #[cfg(feature = "ltp-target-timeout")]
+        self.target_budget.exit(id.pid);
         fs.exit_process(id.pid);
         self.real_timers.retain(|timer| timer.group != slot);
         image_pool::release(slot);
@@ -883,6 +997,8 @@ pub(super) fn run(
     };
     trace_process(format_args!("begin root={}", root.pid));
     let mut tasks = Tasks::new(root, context, mapping, hz, actions, process_cpu);
+    #[cfg(feature = "ltp-target-timeout")]
+    tasks.target_budget.start(root.pid, hz, fs.target_seconds);
     let mut root_stop = None;
     let mut root_session = tasks.slots[0].sid;
     let mut release_detached = false;
@@ -990,13 +1106,7 @@ pub(super) fn run(
                 let code = (args[0] & 0xff) as i32;
                 (Stop::Exit(code), code << 8)
             } else {
-                crate::println!(
-                    "\n[la-firstcase] user fault ecode={} pc={:#x} badv={:#x}",
-                    event.code,
-                    task.context.pc,
-                    event.badv
-                );
-                let signal = match event.code {
+                let mut signal = match event.code {
                     ecode if suite_vm::past_eof_fault(event.badv, ecode) => 7,
                     8 | 9 => 7,   // address/alignment error: SIGBUS
                     12 => 5,      // breakpoint: SIGTRAP
@@ -1004,8 +1114,29 @@ pub(super) fn run(
                     18 => 8,      // floating-point exception: SIGFPE
                     _ => 11,      // page or permission fault: SIGSEGV
                 };
+                if matches!(event.code, 1..=7) {
+                    let code = if signal == 7
+                        || space.contains_user_page(event.badv & !(PAGE_SIZE - 1))
+                        || suite_vm::contains_mapping(event.badv)
+                    {
+                        2 // BUS_ADRERR for past EOF, SEGV_ACCERR for an existing mapping.
+                    } else {
+                        1 // SEGV_MAPERR
+                    };
+                    match tasks.deliver_memory_fault(signal, code, event.badv) {
+                        Ok(()) => continue,
+                        Err(fatal) => signal = fatal,
+                    }
+                }
+                crate::println!(
+                    "\n[la-firstcase] user fault ecode={} pc={:#x} badv={:#x}",
+                    event.code,
+                    tasks.slots[active].context.pc,
+                    event.badv
+                );
                 (Stop::Fault, signal)
             };
+            let task = &tasks.slots[active];
             if task.id.pid == root.pid {
                 root_session = task.sid;
                 root_stop = Some(stop);
@@ -1017,7 +1148,7 @@ pub(super) fn run(
             }
         } else {
             match id {
-                72 | 73 => {
+                22 | 72 | 73 | 441 => {
                     if task.wait_fds(fs.descriptors, id, args, limits.nofile.soft, hz, shared) {
                         continue;
                     }
@@ -1192,6 +1323,46 @@ pub(super) fn run(
                     tasks.slots[active].complete_syscall(value);
                     continue;
                 }
+                167 if matches!(args[0] as i32, 3 | 4) => {
+                    let owner = task.group;
+                    let value = crate::linux_credentials::dumpability(
+                        &mut tasks.slots[owner].dumpable,
+                        args,
+                    );
+                    tasks.slots[active].complete_syscall(value);
+                    continue;
+                }
+                90 | 91 | 143..=152 | 158 | 159 | 174..=177 => {
+                    let mut cred = task.credentials;
+                    let tid = task.id.pid;
+                    let result = cred.syscall(
+                        id,
+                        args,
+                        tid,
+                        UserMemory::load,
+                        UserMemory::store,
+                        |other| {
+                            if other == 1 {
+                                return Some(crate::linux_credentials::Credentials::ROOT);
+                            }
+                            tasks
+                                .slots
+                                .iter()
+                                .find(|t| t.state != State::Free && t.id.pid == other)
+                                .map(|t| t.credentials)
+                        },
+                    );
+                    if result.is_ok() {
+                        if cred.invalidates_dumpability(&tasks.slots[active].credentials) {
+                            let owner = tasks.slots[active].group;
+                            tasks.slots[owner].dumpable = false;
+                        }
+                        tasks.slots[active].credentials = cred;
+                        fs.descriptors.credentials = cred;
+                    }
+                    tasks.slots[active].complete_syscall(result.unwrap_or_else(|e| e));
+                    continue;
+                }
                 163 | 164 | 261 => {
                     let result = crate::linux_rlimit::syscall(
                         id,
@@ -1267,6 +1438,7 @@ pub(super) fn run(
                         task.complete_syscall(-95); // de-threading a nonleader is not yet supported
                         continue;
                     }
+                    let stack_limit = (stack_limit, task.credentials.auxv());
                     match task.exec(active, stack_limit, args, space, fs) {
                         Ok(()) => {
                             tasks.actions[active].reset_caught();
@@ -1275,10 +1447,17 @@ pub(super) fn run(
                             task.robust = 0;
                             task.clear_tid = 0;
                             for (slot, worker) in tasks.slots.iter_mut().enumerate() {
-                                if slot != active && worker.group == active {
+                                if slot != active
+                                    && worker.group == active
+                                    && worker.state.is_live()
+                                {
+                                    fs.descriptors.exit_task(worker.id.pid);
                                     worker.state = State::Free;
                                 }
                             }
+                            fs.descriptors
+                                .select_task(tgid, tgid)
+                                .expect("exec kept the leader's table");
                         }
                         Err(error) => task.complete_syscall(error),
                     }
@@ -1310,8 +1489,11 @@ pub(super) fn run(
                 _ => {
                     let task_tid = task.id.pid;
                     let value = if crate::vfs::FileState::handles(id) {
-                        if fs.descriptors.needs_proc_snapshot(id, args[0]) {
+                        if fs.descriptors.needs_proc_snapshot(id, args) {
                             tasks.publish_tasks(fs.descriptors, hz);
+                        }
+                        if let Some(pid) = fs.descriptors.proc_maps_request(id, args) {
+                            fs.descriptors.set_proc_maps(pid, tasks.proc_maps(pid));
                         }
                         let result = fs
                             .descriptors
@@ -1349,7 +1531,7 @@ pub(super) fn run(
                         Some(outcome.value)
                     };
                     if let Some(value) = value {
-                        if value == -32 && matches!(id, 64 | 66 | 76) {
+                        if value == -32 && matches!(id, 64 | 66 | 75 | 76 | 77) {
                             let tgid = tasks.slots[tasks.slots[active].group].id.pid;
                             let _ = tasks.send_signal(active, 13, SignalInfo::process(tgid));
                         }
@@ -1378,6 +1560,18 @@ pub(super) fn run(
                             seen: generation,
                             deadline: constant_clock::ticks().saturating_add(ticks),
                         }
+                    } else if matches!(id, 63 | 65)
+                        && let Some(rem_ns) = fs.descriptors.timerfd_wait_ns(args[0])
+                    {
+                        let ticks = (u128::from(rem_ns) * u128::from(hz))
+                            .div_ceil(1_000_000_000)
+                            .min(u128::from(u64::MAX)) as u64;
+                        State::LeaseWait {
+                            seen: generation,
+                            deadline: constant_clock::ticks().saturating_add(ticks),
+                        }
+                    } else if let Some(wait) = fs.descriptors.local_io_wait(id, args[0]) {
+                        State::LocalIoWait(wait)
                     } else {
                         State::PipeWait(generation)
                     };

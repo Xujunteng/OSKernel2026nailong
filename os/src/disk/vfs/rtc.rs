@@ -59,6 +59,9 @@ pub(super) fn device_number(inode: u32) -> Option<(u32, u32)> {
 
 impl FileState {
     pub(super) fn open_device(&self, node: Metadata, number: (u32, u32)) -> Result<u32> {
+        if node.mode & 0xf000 == 0x6000 {
+            return self.blocks.find(number).ok_or(super::ENXIO);
+        }
         let devices = self.rtc.ok_or(super::ENXIO)?;
         if node.mode & 0xf000 != 0x2000 {
             return Err(super::ENXIO); // Block nodes require a registered block driver.
@@ -120,16 +123,31 @@ impl FileState {
         Ok(count)
     }
 
-    pub(super) fn ioctl<U: User>(&self, fd: usize, request: usize, arg: usize) -> Result<usize> {
+    pub(super) fn ioctl<U: User, R: super::ReadAt>(
+        &mut self,
+        fs: &mut super::Ext4<'_, R>,
+        fd: usize,
+        request: usize,
+        arg: usize,
+    ) -> Result<usize> {
         const FIONREAD: u32 = 0x541b;
+        const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
+        const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
         let (_, file) = self.open_file(fd)?;
-        if request as u32 == FIONREAD {
+        let cmd = request as u32;
+        if let Some(dev) = file.device
+            && self.blocks.capacity(dev).is_some()
+        {
+            return self.blocks.ioctl::<U>(dev, cmd, arg);
+        }
+        if cmd == FIONREAD {
             let queued = match file.object {
                 super::Object::PipeRead(index) | super::Object::PipeWrite(index) => {
                     Some(self.pipes.queued(index))
                 }
                 super::Object::Fifo(end) => Some(self.pipes.queued(end.queue)),
                 super::Object::UnixStream(stream) => Some(self.pipes.queued(stream.receive)),
+                super::Object::Inotify(index) => Some(self.inotifies.queued_bytes(index)),
                 _ => None,
             };
             if let Some(count) = queued {
@@ -138,9 +156,46 @@ impl FileState {
                 return Ok(0);
             }
         }
+        if matches!(cmd, FS_IOC_GETFLAGS | FS_IOC_SETFLAGS) {
+            if file.flags & super::O_PATH != 0 {
+                return Err(super::EBADF);
+            }
+            let super::Object::Node(inode) = file.object else {
+                return Err(ENOTTY);
+            };
+            if file.device.is_some() || super::procfs::is_proc(inode) || super::fat::contains(inode)
+            {
+                return Err(ENOTTY);
+            }
+            let meta = self.metadata(fs, inode)?;
+            if !meta.is_file() && !meta.is_directory() {
+                return Err(ENOTTY);
+            }
+            if cmd == FS_IOC_GETFLAGS {
+                let flags = if inode >= super::FIRST_INODE {
+                    self.ram.borrow().fs_flags(inode)?
+                } else {
+                    0
+                };
+                U::store(arg, &flags.to_le_bytes())?;
+                return Ok(0);
+            }
+            self.check_mount_write(file.mount)?;
+            self.check_tmpfs_writable(inode)?;
+            if inode < super::FIRST_INODE {
+                return Err(super::EROFS);
+            }
+            let mut raw = [0u8; 4];
+            U::load(arg, &mut raw)?;
+            let flags = u32::from_le_bytes(raw);
+            self.ram
+                .borrow_mut()
+                .set_fs_flags(inode, flags, U::realtime())?;
+            return Ok(0);
+        }
         // Linux's command is unsigned int. musl may sign-extend its int when
         // placing RTC_RD_TIME in a 64-bit syscall register.
-        if file.device != Some(RTC0) || request as u32 != RTC_RD_TIME {
+        if file.device != Some(RTC0) || cmd != RTC_RD_TIME {
             return Err(ENOTTY);
         }
         let device = self.rtc.ok_or(ENOTTY)?;

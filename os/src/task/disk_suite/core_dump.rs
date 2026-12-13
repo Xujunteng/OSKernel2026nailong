@@ -10,7 +10,7 @@ pub(super) fn write_current(signo: usize) -> bool {
     }
     let task = current_task().expect("fatal signal in a running guest thread");
     let limit = task.resource_limits.core_soft();
-    if limit < PAGE_SIZE {
+    if limit < PAGE_SIZE || !super::current_leader().inner_exclusive_access().dumpable {
         return false;
     }
     let ppid = parent_pid() as usize;

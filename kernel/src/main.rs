@@ -62,6 +62,9 @@ mod linux_altstack;
 #[path = "../../common/linux_core.rs"]
 mod linux_core;
 #[cfg(feature = "la-suite")]
+#[path = "../../common/linux_credentials.rs"]
+mod linux_credentials;
+#[cfg(feature = "la-suite")]
 #[path = "../../common/linux_exec.rs"]
 mod linux_exec;
 #[cfg(feature = "la-suite")]
@@ -190,6 +193,16 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
             la::net::probe();
         }
         println!("[boot] ready");
+        #[cfg(feature = "dual-block-probe")]
+        {
+            use la_disk::block::Unit::{Auxiliary, Primary};
+            la_disk::block::verify(
+                la_disk::open_block(Primary, 0).expect("primary test volume"),
+                la_disk::open_block(Auxiliary, 0).expect("auxiliary test volume"),
+                la_disk::open_block(Auxiliary, 1).expect("auxiliary MBR partition"),
+            )
+            .expect("dual block probe");
+        }
         #[cfg(feature = "boot-hang")]
         {
             println!("[boot] injected hang");

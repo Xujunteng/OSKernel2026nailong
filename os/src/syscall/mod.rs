@@ -113,8 +113,16 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
             },
         ),
         SYSCALL_GETPID => crate::task::current_task().unwrap().tgid() as isize,
-        174 | 175 => crate::mm::SUITE_UID as isize, // getuid, geteuid
-        176 | 177 => crate::mm::SUITE_GID as isize, // getgid, getegid
+        167 if matches!(args[0] as i32, 3 | 4) => {
+            let leader = crate::task::disk_suite::current_leader();
+            crate::linux_credentials::dumpability(
+                &mut leader.inner_exclusive_access().dumpable,
+                args,
+            )
+        }
+        90 | 91 | 143..=152 | 158 | 159 | 174..=177 => {
+            crate::task::disk_suite::credentials(id, args)
+        }
         178 => sys_getpid(),
         173 => crate::task::disk_suite::parent_pid(),
         179 => crate::disk::sysinfo(args[0]),

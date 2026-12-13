@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! FAT32 on a bounded MBR partition. BPB, FAT and directory records
 //! follow the Microsoft FAT on-disk format specification.
-use super::{EINVAL, EIO, ENOENT, Metadata, ReadAt, Result, ext4::Partition, rtc};
+use super::rtc;
+use super::{EINVAL, EIO, ENOENT, Metadata, ReadAt, Result, ext4::Partition};
 
 #[path = "fat/time.rs"]
 mod time;
@@ -11,10 +12,10 @@ mod write;
 const SECTOR: u64 = 512;
 const ENTRY: usize = 32;
 const SLOTS: usize = 256;
-pub(super) const FIRST: u32 = rtc::URANDOM - SLOTS as u32;
+pub(super) const FIRST: u32 = super::blocks::FIRST - SLOTS as u32;
 
 pub(super) fn contains(inode: u32) -> bool {
-    (FIRST..rtc::URANDOM).contains(&inode)
+    (FIRST..super::blocks::FIRST).contains(&inode)
 }
 
 fn le16(bytes: &[u8], offset: usize) -> u16 {
@@ -381,7 +382,6 @@ impl Node {
 pub(super) struct Mount {
     volume: Option<Volume>,
     pub(super) covered: u32,
-    pub(super) partition_number: u8,
     nodes: [Node; SLOTS],
     used: usize,
     free_clusters: Option<u32>,
@@ -393,7 +393,6 @@ impl Mount {
     pub(super) const EMPTY: Self = Self {
         volume: None,
         covered: 0,
-        partition_number: 0,
         nodes: [Node::EMPTY; SLOTS],
         used: 0,
         free_clusters: None,
@@ -404,7 +403,6 @@ impl Mount {
     pub(super) fn attach(
         &mut self,
         covered: u32,
-        partition_number: u8,
         partition: Partition,
         writable: bool,
         disk: &mut impl ReadAt,
@@ -416,7 +414,6 @@ impl Mount {
         self.failed = false;
         self.next_free = 2;
         self.covered = covered;
-        self.partition_number = partition_number;
         self.used = 1;
         self.nodes[0] = Node {
             directory: true,
@@ -429,7 +426,6 @@ impl Mount {
     pub(super) fn clear(&mut self) {
         self.volume = None;
         self.covered = 0;
-        self.partition_number = 0;
         self.used = 0;
         self.free_clusters = None;
         self.failed = false;

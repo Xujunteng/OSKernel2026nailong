@@ -21,6 +21,8 @@ smoltcp = { version = "=0.12.0", default-features = false, features = ["alloc", 
 debug = true
 
 [features]
+ltp-target-timeout = ["official"]
+ltp-job-groups = ["ltp-target-timeout"]
 rv-entropy = []
 timer-platform = []
 net-platform = ["dep:smoltcp"]
@@ -28,6 +30,7 @@ boot-panic = []
 boot-hang = []
 boot-fault = []
 disk-readonly = []
+dual-block-probe = ["disk-readonly"]
 disk-firstcase = ["disk-readonly"]
 disk-two-cases = ["disk-firstcase"]
 disk-suite = ["disk-firstcase", "dep:smoltcp"]

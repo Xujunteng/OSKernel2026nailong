@@ -150,6 +150,8 @@ pub fn run() -> ! {
             elf_buffer: buffer,
             cached_exec: None,
             user_timeout_ms: case.user_timeout_ms,
+            #[cfg(feature = "ltp-target-timeout")]
+            target_seconds: case.target_seconds,
         };
         match supervisor.run_child(size, case.path, case.args, &mut suite_files) {
             Ok(la_user_cpu::Stop::Exit(code)) => Outcome::Exit(code),

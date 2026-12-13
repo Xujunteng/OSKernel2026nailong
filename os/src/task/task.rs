@@ -25,6 +25,9 @@ pub struct TaskControlBlock {
     #[cfg(feature = "disk-suite")]
     pub(crate) resource_limits: super::disk_suite::rlimit::ProcessLimits,
     pub kernel_stack: KernelStack,
+    // Kept outside inner: a file-backed page fault may already borrow the VM.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) credentials: UPSafeCell<crate::linux_credentials::Credentials>,
     // mutable
     inner: UPSafeCell<TaskControlBlockInner>,
 }
@@ -50,6 +53,9 @@ pub struct TaskControlBlockInner {
     pub(crate) started_at: u64,
     #[cfg(feature = "disk-suite")]
     pub(crate) comm: [u8; 15],
+    /// Shared by the thread group. Only the leader's value is authoritative.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) dumpable: bool,
     /// User/system ticks from already-exited workers, owned by the group leader.
     #[cfg(feature = "disk-suite")]
     pub(crate) retired_worker_ticks: (u64, u64),
@@ -159,6 +165,9 @@ impl TaskControlBlock {
             membership: super::disk_suite::session::Membership::initial(),
             #[cfg(feature = "disk-suite")]
             resource_limits: Default::default(),
+            #[cfg(feature = "disk-suite")]
+            // SAFETY: only the single active hart accesses a task’s credentials.
+            credentials: unsafe { UPSafeCell::new(crate::linux_credentials::Credentials::ROOT) },
             pid: pid_handle,
             kernel_stack,
             inner: unsafe {
@@ -177,6 +186,8 @@ impl TaskControlBlock {
                     scheduling: Default::default(),
                     #[cfg(feature = "disk-suite")]
                     comm: [0; 15],
+                    #[cfg(feature = "disk-suite")]
+                    dumpable: true,
                     #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
                     #[cfg(feature = "disk-suite")]
@@ -293,6 +304,9 @@ impl TaskControlBlock {
             membership: self.membership.child(thread),
             #[cfg(feature = "disk-suite")]
             resource_limits: self.resource_limits.child(thread),
+            #[cfg(feature = "disk-suite")]
+            // SAFETY: the single guest hart snapshots the calling thread at clone.
+            credentials: unsafe { UPSafeCell::new(*self.credentials.exclusive_access()) },
             pid,
             kernel_stack,
             // SAFETY: tasks and their registers are accessed on a single hart.
@@ -312,6 +326,8 @@ impl TaskControlBlock {
                     scheduling: parent.scheduling.child(),
                     #[cfg(feature = "disk-suite")]
                     comm: parent.comm,
+                    #[cfg(feature = "disk-suite")]
+                    dumpable: parent.dumpable,
                     #[cfg(feature = "disk-suite")]
                     cpu_times: crate::linux_times::CpuTimes::ZERO,
                     #[cfg(feature = "disk-suite")]

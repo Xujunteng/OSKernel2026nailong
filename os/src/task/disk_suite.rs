@@ -38,9 +38,26 @@ static CACHED_ELF: UPSafeCell<Option<(u32, usize)>> = unsafe { UPSafeCell::new(N
 static EXEC_INPUT: UPSafeCell<crate::linux_exec::ExecInput> =
     unsafe { UPSafeCell::new(crate::linux_exec::ExecInput::EMPTY) };
 
-fn read_interpreter<'a>(name: &str, scratch: &'a mut [u8]) -> Result<&'a [u8], isize> {
+fn read_interpreter<'a>(
+    name: &str,
+    scratch: &'a mut [u8],
+    identity: &mut Option<disk::ExecIdentity>,
+) -> Result<&'a [u8], isize> {
     let size = disk::read_exec(name, scratch)?;
+    *identity = Some(disk::exec_identity(name)?);
     Ok(&scratch[..size])
+}
+
+pub(crate) fn proc_maps(pid: u32) -> Result<disk::ProcMaps, isize> {
+    let run = RUN.exclusive_access();
+    let Some(task) = run
+        .tasks()
+        .find(|task| task.tgid() == pid as usize && task.getpid() == task.tgid())
+    else {
+        return Ok(disk::ProcMaps::default());
+    };
+    let inner = task.inner_exclusive_access();
+    inner.memory_set.proc_maps()
 }
 
 pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
@@ -64,7 +81,9 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         // For a shebang this is the script interpreter; for a dynamic ELF
         // it is the main program, independently of its requested PT_INTERP.
         let identity = disk::exec_identity(exe.path)?;
+        let mut interpreter = None;
         let (program, scratch) = buffer.split_at_mut(exe.size);
+        let ids = task.credentials.exclusive_access().auxv();
         let (image, sp, entry) = exe.with_argv(argv, |args| {
             // AT_EXECFN names the original executable, also for scripts.
             crate::mm::MemorySet::from_linux_exec(
@@ -72,16 +91,26 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
                 path,
                 args,
                 envp,
+                ids,
                 rlimit::stack_soft_limit(),
-                |name| read_interpreter(name, scratch),
+                |name| read_interpreter(name, scratch, &mut interpreter),
             )
         })?;
-        threads::stop_siblings(&RUN.exclusive_access(), &task);
+        let files = disk::prepare_exec_files()?;
+        {
+            let mut run = RUN.exclusive_access();
+            threads::stop_siblings(&run, &task);
+            run.reap_pending = true;
+        }
         robust::cleanup(&task);
         task.replace_image(image, sp, entry);
         task.inner_exclusive_access().comm = disk::ProcStat::command(path);
+        let mut credentials = task.credentials.exclusive_access();
+        credentials.after_exec();
+        task.inner_exclusive_access().dumpable = credentials.normal_dumpability();
+        drop(credentials);
         task.membership.did_exec();
-        disk::commit_exec(identity);
+        disk::commit_exec(identity, interpreter, files);
         Ok(())
     })
 }
@@ -92,6 +121,8 @@ struct Run {
     started_at: u64,
     child: Option<Arc<TaskControlBlock>>,
     descendants: Vec<Arc<TaskControlBlock>>,
+    drain_until: Option<usize>,
+    reap_pending: bool,
     outcome: Option<Outcome>,
     deadline: usize,
     missing: MissingSyscalls,
@@ -112,6 +143,38 @@ impl Run {
     }
 }
 
+pub(crate) fn credentials(id: usize, args: [usize; 6]) -> isize {
+    let task = current_task().expect("credential syscall from a suite task");
+    // Never hold a task borrow while copying through a user mapping.
+    let mut cred = *task.credentials.exclusive_access();
+    let result = cred.syscall(
+        id,
+        args,
+        task.getpid(),
+        disk::load_user_bytes,
+        |ptr, bytes| {
+            crate::mm::copy_to_user(super::current_user_token(), ptr as *mut u8, bytes).ok_or(-14)
+        },
+        |tid| {
+            let run = RUN.exclusive_access();
+            if tid == run.pid.0 {
+                return Some(crate::linux_credentials::Credentials::ROOT);
+            }
+            run.visible_tasks()
+                .find(|t| t.getpid() == tid)
+                .map(|t| *t.credentials.exclusive_access())
+        },
+    );
+    if result.is_ok() {
+        let mut current = task.credentials.exclusive_access();
+        if cred.invalidates_dumpability(&current) {
+            current_leader().inner_exclusive_access().dumpable = false;
+        }
+        *current = cred;
+    }
+    result.unwrap_or_else(|e| e)
+}
+
 pub(crate) fn current_leader() -> Arc<TaskControlBlock> {
     let task = current_task().expect("running process");
     if task.tgid() == task.getpid() {
@@ -128,6 +191,8 @@ lazy_static! {
         started_at: timer::get_time() as u64,
         child: None,
         descendants: Vec::new(),
+        drain_until: None,
+        reap_pending: false,
         outcome: None,
         deadline: 0,
         missing: MissingSyscalls::default(),
@@ -177,14 +242,16 @@ fn run_case(case: &Case) -> Outcome {
         Ok(identity) => identity,
         Err(_) => return Outcome::Load("cannot resolve executable inode"),
     };
+    let mut interpreter = None;
     let task = match TaskControlBlock::new_linux_elf(elf, case.path, case.args, |name| {
-        read_interpreter(name, scratch)
+        read_interpreter(name, scratch, &mut interpreter)
     }) {
         Ok(task) => task,
         Err(error) => return Outcome::Load(error),
     };
     task.inner_exclusive_access().comm = disk::ProcStat::command(case.path);
-    disk::commit_exec(identity);
+    let files = disk::prepare_exec_files().expect("initial table is private");
+    disk::commit_exec(identity, interpreter, files);
     let task = Arc::new(task);
     {
         let mut state = RUN.exclusive_access();
@@ -201,10 +268,48 @@ fn run_case(case: &Case) -> Outcome {
             .min(usize::MAX as u128) as usize;
         state.missing = MissingSyscalls::default();
     }
+    #[cfg(feature = "ltp-target-timeout")]
+    itimer::start_targets(task.tgid(), case.target_seconds);
     add_task(task);
     loop {
         let ran = processor::run_next();
         let mut state = RUN.exclusive_access();
+        if let Some(until) = state.drain_until {
+            // Never idle waiting for a daemon. A fault or the original case
+            // deadline still takes precedence over the root's exit status.
+            let now = timer::get_time();
+            if now >= state.deadline && state.outcome.is_none() {
+                state.outcome = Some(Outcome::Timeout);
+            }
+            if ran && state.outcome.is_none() && now < until {
+                continue;
+            }
+            state.drain_until = None;
+            state.outcome.get_or_insert(Outcome::Exit(0));
+        } else if matches!(state.outcome, Some(Outcome::Exit(0)))
+            && state.descendants.iter().any(|task| {
+                let inner = task.inner_exclusive_access();
+                !inner.is_zombie() && !inner.children.is_empty()
+            })
+        {
+            // A successful shell may exit before a background parent has
+            // finished waiting for its own children. Detach its direct children
+            // and let the runnable subtree finish on the normal scheduler.
+            let root = state.child.as_ref().unwrap();
+            let pid = root.getpid();
+            let mut inner = root.inner_exclusive_access();
+            inner.task_status = super::TaskStatus::Zombie;
+            for child in inner.children.drain(..) {
+                child.inner_exclusive_access().parent = None;
+            }
+            drop(inner);
+            state.outcome = None;
+            state.drain_until = Some(timer::get_time().saturating_add(3 * timer::frequency()));
+            drop(state);
+            itimer::cancel(pid);
+            disk::exit_files(pid);
+            continue;
+        }
         if !ran && state.outcome.is_none() {
             if let Some(sleep_end) = super::manager::next_deadline() {
                 let case_end = state.deadline;
@@ -246,13 +351,20 @@ fn run_case(case: &Case) -> Outcome {
                     disk::exit_files(process.getpid());
                 }
             }
-            disk::exit_files(task.getpid());
+            if !task.inner_exclusive_access().is_zombie() {
+                disk::exit_files(task.getpid());
+            }
             drop(remaining);
             suite::reportln!("[rv-suite] reap pid={} {}", task.getpid(), outcome);
             drop(task);
             return outcome;
         }
         // Reap finished orphans on the idle stack; nobody can wait for them.
+        // Only exit and successful exec can detach dead tasks. Avoid walking
+        // the entire process tree on every yield, time slice or blocking I/O.
+        if !core::mem::take(&mut state.reap_pending) {
+            continue;
+        }
         state.descendants.retain(|p| {
             let inner = p.inner_exclusive_access();
             !(inner.is_zombie() && inner.parent.is_none())
@@ -298,11 +410,13 @@ pub(crate) fn process_count() -> u16 {
 }
 
 pub(crate) fn expired() -> bool {
-    timer::get_time() >= case_deadline()
+    timer::get_time() >= RUN.exclusive_access().deadline
 }
 
 pub(super) fn case_deadline() -> usize {
-    RUN.exclusive_access().deadline
+    let run = RUN.exclusive_access();
+    run.drain_until
+        .map_or(run.deadline, |until| until.min(run.deadline))
 }
 
 pub(crate) fn missing_syscall(id: usize) {
@@ -348,6 +462,7 @@ fn exit_task(outcome: Outcome, group: bool) -> ! {
     let task = take_current_task().expect("active suite task");
     {
         let mut state = RUN.exclusive_access();
+        state.reap_pending = true;
         match outcome {
             Outcome::Exit(code) => threads::exit(&mut state, &task, code, group),
             failure => state.outcome = Some(failure),

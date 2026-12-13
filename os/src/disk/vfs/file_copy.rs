@@ -3,7 +3,7 @@
 use super::pipe::{IoError, IoResult};
 use super::{
     EAGAIN, EBADF, EINVAL, EISDIR, EROFS, ESPIPE, Ext4, FIRST_INODE, FileState, MAX_RW_COUNT,
-    O_APPEND, O_NONBLOCK, Object, ReadAt, Result, User, fat, ram, rtc,
+    O_APPEND, O_NONBLOCK, Object, ReadAt, Result, User, fat, overlay, ram, rtc,
 };
 
 use core::ops::Range;
@@ -36,14 +36,19 @@ impl FileState {
         if !source_meta.is_file() || !target_meta.is_file() {
             return Err(EINVAL);
         }
-        if input.flags & 3 == 1 || output.flags & 3 == 0 || output.flags & O_APPEND != 0 {
+        if input.flags & 3 == 1
+            || input.flags & super::O_PATH != 0
+            || output.flags & 3 == 0
+            || output.flags & O_APPEND != 0
+        {
             return Err(EBADF);
         }
         let on_fat = fat::contains(source);
         if self.filesystem_id(source) != self.filesystem_id(target) {
             return Err(EXDEV);
         }
-        if target < FIRST_INODE && !on_fat {
+        self.check_mount_write(output.mount)?;
+        if target < FIRST_INODE && !on_fat && !overlay::contains(target) {
             return Err(EROFS);
         }
 
@@ -55,10 +60,21 @@ impl FileState {
             return Err(EINVAL);
         }
 
+        if len == 0 {
+            return Ok(0);
+        }
+        for ptr in [input_offset, output_offset] {
+            if ptr != 0 && !U::check(ptr, 8, true) {
+                return Err(super::EFAULT);
+            }
+        }
         let done = self.copy_node_bytes::<U, R>(fs, source, read..read + len, target, write)?;
         if done == 0 {
             return Ok(0);
         }
+        self.file_accessed::<U>(input, source, false);
+        self.notify_inode_by_slot(input_slot, source, super::inotify::IN_ACCESS, false);
+        self.notify_inode_by_slot(output_slot, target, super::inotify::IN_MODIFY, false);
         let mut result = Ok(done as usize);
         for (pointer, slot, position) in [
             (input_offset, input_slot, read + done),
@@ -85,7 +101,7 @@ impl FileState {
         // Linux copies in the optional off_t before looking up descriptors.
         let mut position = copy_offset::<U>(offset, 0)?;
         let (input_slot, input) = self.open_file(input_fd as u32 as usize)?;
-        if input.flags & 3 == 1 {
+        if input.flags & 3 == 1 || input.flags & super::O_PATH != 0 {
             return Err(EBADF);
         }
         if offset == 0 {
@@ -117,14 +133,28 @@ impl FileState {
             if !self.metadata(fs, target)?.is_file() {
                 return Err(EINVAL);
             }
-            if target < FIRST_INODE && !fat::contains(target) {
+            self.check_mount_write(output.mount)?;
+            if target < FIRST_INODE && !fat::contains(target) && !overlay::contains(target) {
                 return Err(EROFS);
             }
         }
         let len = (len.min(MAX_RW_COUNT) as u64).min(metadata.size.saturating_sub(position));
         let write = output.offset;
+        if write
+            .checked_add(len)
+            .is_none_or(|end| end > i64::MAX as u64)
+        {
+            return Err(EOVERFLOW);
+        }
         let done =
             self.copy_node_bytes::<U, R>(fs, source, position..position + len, target, write)?;
+        if done != 0 {
+            self.file_accessed::<U>(input, source, false);
+            self.notify_inode_by_slot(input_slot, source, super::inotify::IN_ACCESS, false);
+            if !rtc::is_memory_device(target) {
+                self.notify_inode_by_slot(output_slot, target, super::inotify::IN_MODIFY, false);
+            }
+        }
         if offset == 0 {
             self.files[input_slot]
                 .as_mut()
@@ -155,7 +185,7 @@ impl FileState {
         const EPIPE: isize = -32;
         let (in_slot, in_file) = self.open_file(in_fd as u32 as usize)?;
         let (out_slot, out_file) = self.open_file(out_fd as u32 as usize)?;
-        if in_file.flags & 3 == 1 || out_file.flags & 3 == 0 {
+        if in_file.flags & 3 == 1 || in_file.flags & super::O_PATH != 0 || out_file.flags & 3 == 0 {
             return Err(EBADF.into());
         }
         let in_pipe = match in_file.object {
@@ -244,8 +274,12 @@ impl FileState {
                 if !self.metadata(fs, dst)?.is_file() {
                     return Err(EINVAL.into());
                 }
+                self.check_mount_write(out_file.mount)?;
+                if overlay::contains(dst) {
+                    self.overlay_check_writable(dst)?;
+                }
                 self.check_tmpfs_writable(dst)?;
-                if dst < FIRST_INODE && !fat::contains(dst) {
+                if dst < FIRST_INODE && !fat::contains(dst) && !overlay::contains(dst) {
                     return Err(EROFS.into());
                 }
             }
@@ -369,6 +403,10 @@ impl FileState {
                         break;
                     }
                 }
+                if total != 0 {
+                    self.file_accessed::<U>(in_file, src, false);
+                    self.notify_inode_by_slot(in_slot, src, super::inotify::IN_ACCESS, false);
+                }
                 let new_pos = in_pos + total as u64;
                 if off_in == 0 {
                     self.files[in_slot]
@@ -400,8 +438,14 @@ impl FileState {
                 }
                 let target = want.min(queued);
                 let is_mem = out_file.device.is_some_and(rtc::is_memory_device);
-                let on_fat = fat::contains(dst);
+                let logical = dst;
                 let now = U::realtime();
+                let dst = if is_mem {
+                    dst
+                } else {
+                    self.transfer_target(fs, dst, now)?
+                };
+                let on_fat = fat::contains(dst);
                 let mut total = 0;
                 while total < target {
                     let step = (target - total).min(buffer.len());
@@ -415,7 +459,7 @@ impl FileState {
                         read
                     } else if on_fat {
                         match self.mount.get_mut().write(
-                            fs.storage(),
+                            &mut *self.blocks.media()?,
                             dst,
                             out_pos + total as u64,
                             &buffer[..read],
@@ -450,6 +494,14 @@ impl FileState {
                     let _ = self.ram.borrow_mut().set_times(dst, [None, Some(now)], now);
                 }
                 if !is_mem {
+                    if total != 0 {
+                        self.notify_inode_by_slot(
+                            out_slot,
+                            logical,
+                            super::inotify::IN_MODIFY,
+                            false,
+                        );
+                    }
                     let new_pos = out_pos + total as u64;
                     if off_out == 0 {
                         self.files[out_slot]
@@ -466,6 +518,26 @@ impl FileState {
         }
     }
 
+    // Offsets, locks and events stay on the logical open file. Only the
+    // actual byte transfer uses the writable upper inode.
+    fn transfer_target<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        let real = if overlay::contains(inode) {
+            self.overlay_copy_up_file(fs, inode, false, now)?
+        } else {
+            inode
+        };
+        self.check_tmpfs_writable(real)?;
+        if real >= FIRST_INODE && self.ram.borrow().is_append(real) {
+            return Err(-1);
+        }
+        Ok(real)
+    }
+
     fn copy_node_bytes<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -474,11 +546,11 @@ impl FileState {
         target: u32,
         write: u64,
     ) -> Result<u64> {
-        self.check_tmpfs_writable(target)?;
+        let now = U::realtime();
+        let target = self.transfer_target(fs, target, now)?;
         let read = range.start;
         let len = range.end - read;
         let on_fat = fat::contains(target);
-        let now = U::realtime();
         let mut buffer = [0; ram::BLOCK];
         let mut done = 0;
         while done < len {
@@ -492,7 +564,7 @@ impl FileState {
                         Ok(count)
                     } else if on_fat {
                         self.mount.get_mut().write(
-                            fs.storage(),
+                            &mut *self.blocks.media()?,
                             target,
                             offset,
                             &bytes[..count],
@@ -520,6 +592,211 @@ impl FileState {
                 .set_times(target, [None, Some(now)], now)?;
         }
         Ok(done)
+    }
+
+    #[inline(never)]
+    pub(super) fn tee(&mut self, [fd_in, fd_out, len, flags, _, _]: [usize; 6]) -> IoResult {
+        const SPLICE_F_NONBLOCK: usize = 2;
+        const EPIPE: isize = -32;
+        let (_, in_file) = self.open_file(fd_in as u32 as usize)?;
+        let (out_slot, out_file) = self.open_file(fd_out as u32 as usize)?;
+        if in_file.flags & super::O_PATH != 0
+            || out_file.flags & super::O_PATH != 0
+            || in_file.flags & 3 == 1
+            || out_file.flags & 3 == 0
+        {
+            return Err(EBADF.into());
+        }
+        let in_pipe = match in_file.object {
+            Object::PipeRead(q) => Some(q),
+            Object::Fifo(end) if end.access != 1 => Some(end.queue),
+            _ => None,
+        };
+        let out_pipe = match out_file.object {
+            Object::PipeWrite(q) => Some(q),
+            Object::Fifo(end) if end.access != 0 => Some(end.queue),
+            _ => None,
+        };
+        let (Some(iq), Some(oq)) = (in_pipe, out_pipe) else {
+            return Err(EINVAL.into());
+        };
+        if iq == oq {
+            return Err(EINVAL.into());
+        }
+        let want = len.min(MAX_RW_COUNT);
+        if want == 0 {
+            return Ok(0);
+        }
+        if !self.pipes.has_reader(oq) {
+            return Err(EPIPE.into());
+        }
+        let nonblock = flags & SPLICE_F_NONBLOCK != 0;
+        let in_nb = nonblock || in_file.flags & O_NONBLOCK != 0;
+        let out_nb = nonblock || out_file.flags & O_NONBLOCK != 0;
+        let queued = self.pipes.queued(iq);
+        if queued == 0 {
+            if !self.pipes.has_writer(iq) {
+                return Ok(0);
+            }
+            return Err(if in_nb {
+                EAGAIN.into()
+            } else {
+                IoError::WouldBlock
+            });
+        }
+        let free = self.pipes.free_space(oq);
+        if free == 0 {
+            return Err(if out_nb {
+                EAGAIN.into()
+            } else {
+                IoError::WouldBlock
+            });
+        }
+        let todo = want.min(queued).min(free);
+        let mut buf = [0u8; ram::BLOCK];
+        let mut done = 0usize;
+        while done < todo {
+            let chunk = (todo - done).min(buf.len());
+            let got = self
+                .pipes
+                .peek_at(&self.ram.borrow(), iq, done, &mut buf[..chunk]);
+            if got == 0 {
+                break;
+            }
+            let pushed =
+                self.pipes
+                    .push(&mut self.ram.borrow_mut(), oq, &buf[..got], out_nb, true)?;
+            done += pushed;
+            if pushed < got {
+                break;
+            }
+        }
+        if done != 0 {
+            let _ = out_slot;
+        }
+        Ok(done)
+    }
+
+    #[inline(never)]
+    pub(super) fn vmsplice<U: User>(
+        &mut self,
+        [fd, iov_ptr, nr_segs, flags, _, _]: [usize; 6],
+    ) -> IoResult {
+        const SPLICE_F_NONBLOCK: usize = 2;
+        const EPIPE: isize = -32;
+        const UIO_MAXIOV: usize = 1024;
+        let (_, file) = self.open_file(fd as u32 as usize)?;
+        if file.flags & super::O_PATH != 0 {
+            return Err(EBADF.into());
+        }
+        let (queue, writing) = match file.object {
+            Object::PipeWrite(q) => (q, true),
+            Object::PipeRead(q) => (q, false),
+            Object::Fifo(end) => (end.queue, end.access != 0),
+            _ => return Err(EBADF.into()),
+        };
+        if nr_segs > UIO_MAXIOV {
+            return Err(EINVAL.into());
+        }
+        if nr_segs == 0 {
+            return Ok(0);
+        }
+        if writing && !self.pipes.has_reader(queue) {
+            return Err(EPIPE.into());
+        }
+        let nonblock = (flags & SPLICE_F_NONBLOCK != 0) || (file.flags & O_NONBLOCK != 0);
+        let mut total = 0usize;
+        let mut buf = [0u8; ram::BLOCK];
+        for i in 0..nr_segs {
+            let mut raw = [0u8; 16];
+            if let Err(err) = U::load(iov_ptr.wrapping_add(i * 16), &mut raw) {
+                return if total != 0 {
+                    Ok(total)
+                } else {
+                    Err(err.into())
+                };
+            }
+            let base = usize::from_le_bytes(raw[..8].try_into().unwrap());
+            let seg_len = usize::from_le_bytes(raw[8..16].try_into().unwrap());
+            if seg_len == 0 {
+                continue;
+            }
+            let remaining_cap = MAX_RW_COUNT.saturating_sub(total);
+            if remaining_cap == 0 {
+                break;
+            }
+            let mut seg_done = 0usize;
+            let seg_target = seg_len.min(remaining_cap);
+            while seg_done < seg_target {
+                let step = (seg_target - seg_done).min(buf.len());
+                if writing {
+                    let free = self.pipes.free_space(queue);
+                    if free == 0 {
+                        if total != 0 {
+                            return Ok(total);
+                        }
+                        if !self.pipes.has_reader(queue) {
+                            return Err(EPIPE.into());
+                        }
+                        return Err(if nonblock {
+                            EAGAIN.into()
+                        } else {
+                            IoError::WouldBlock
+                        });
+                    }
+                    let want = step.min(free);
+                    if let Err(err) = U::load(base.wrapping_add(seg_done), &mut buf[..want]) {
+                        return if total != 0 {
+                            Ok(total)
+                        } else {
+                            Err(err.into())
+                        };
+                    }
+                    match self.pipes.push(
+                        &mut self.ram.borrow_mut(),
+                        queue,
+                        &buf[..want],
+                        nonblock,
+                        true,
+                    ) {
+                        Ok(n) => {
+                            total += n;
+                            seg_done += n;
+                            if n < want {
+                                return Ok(total);
+                            }
+                        }
+                        Err(err) => {
+                            return if total != 0 { Ok(total) } else { Err(err) };
+                        }
+                    }
+                } else {
+                    let got =
+                        match self
+                            .pipes
+                            .peek(&self.ram.borrow(), queue, &mut buf[..step], nonblock)
+                        {
+                            Ok(0) => return Ok(total),
+                            Ok(n) => n,
+                            Err(err) => return if total != 0 { Ok(total) } else { Err(err) },
+                        };
+                    if let Err(err) = U::store(base.wrapping_add(seg_done), &buf[..got]) {
+                        return if total != 0 {
+                            Ok(total)
+                        } else {
+                            Err(err.into())
+                        };
+                    }
+                    self.pipes.consume(&mut self.ram.borrow_mut(), queue, got);
+                    total += got;
+                    seg_done += got;
+                    if got < step {
+                        return Ok(total);
+                    }
+                }
+            }
+        }
+        Ok(total)
     }
 }
 

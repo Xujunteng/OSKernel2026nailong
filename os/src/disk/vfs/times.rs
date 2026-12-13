@@ -50,20 +50,73 @@ impl FileState {
                 return Err(EINVAL);
             }
         }
-        self.check_tmpfs_writable(node.inode)?;
-        if node.inode < FIRST_INODE {
-            return Err(EROFS);
+        self.check_mount_write(node.mount)?;
+        let overlay = super::overlay::contains(node.inode);
+        if !overlay {
+            self.check_tmpfs_writable(node.inode)?;
+            if node.inode < FIRST_INODE {
+                return Err(EROFS);
+            }
         }
         // Ctime also needs a real wall clock even when both times are explicit.
         let now = U::realtime()
             .filter(|&(_, nanos)| i64::from(nanos) < NS_PER_SECOND)
             .ok_or(ENOSYS)?;
+        let target_ram = if overlay {
+            if node.is_directory() {
+                self.overlay_ensure_upper_dir(fs, node.inode, Some(now))?
+            } else {
+                self.overlay_copy_up_file(fs, node.inode, false, Some(now))?
+            }
+        } else {
+            node.inode
+        };
         let updates = values.map(|(seconds, nanos)| match nanos {
             NOW => Some(now),
             OMIT => None,
             _ => Some((seconds, nanos as u32)),
         });
-        self.ram.borrow_mut().set_times(node.inode, updates, now)?;
+        self.ram.borrow_mut().set_times(target_ram, updates, now)?;
+        self.notify_ram_inode(node.inode, super::inotify::IN_ATTRIB, node.is_directory());
         Ok(0)
+    }
+}
+
+impl FileState {
+    pub(super) fn file_accessed<U: User>(
+        &self,
+        file: super::OpenFile,
+        inode: u32,
+        directory: bool,
+    ) {
+        use super::mount::{MS_NOATIME, MS_NODIRATIME, MS_RELATIME};
+        let flags = self.mount_flags(file.mount);
+        if file.flags & super::O_NOATIME != 0
+            || flags & MS_NOATIME != 0
+            || directory && flags & MS_NODIRATIME != 0
+            || self.check_mount_write(file.mount).is_err()
+        {
+            return;
+        }
+        // Reading a lower file must never cause copy-up.
+        let real = if super::overlay::contains(inode) {
+            if self.overlay_check_writable(inode).is_err() {
+                return;
+            }
+            let Ok(real) = self.overlay_real_inode(inode) else {
+                return;
+            };
+            real
+        } else {
+            inode
+        };
+        if real >= FIRST_INODE
+            && self.check_tmpfs_writable(real).is_ok()
+            && let Some(now) = U::realtime()
+        {
+            self.ram
+                .borrow_mut()
+                .accessed(real, now, flags & MS_RELATIME != 0);
+        }
     }
 }

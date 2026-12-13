@@ -12,6 +12,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     out = parser.parse_args().output.resolve()
     probes = (
+        ("a_rv_drain", b"RV background parent reaped all 16 children after root exit"),
         ("b_rv_sched", b"RV affinity, FIFO priority, fork reset and dispatch order verified"),
         ("b_futex_bitset", b"futex masks, requeue, relative and absolute deadlines verified"),
         ("b_rv_clock_probe", b"RV clock sources, absolute deadlines and interrupted sleeps verified"),

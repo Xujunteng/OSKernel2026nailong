@@ -52,6 +52,15 @@ pub(crate) struct Partition {
 }
 
 impl Partition {
+    #[allow(dead_code)]
+    pub(crate) fn whole(bytes: u64) -> Self {
+        Self {
+            offset: 0,
+            bytes,
+            kind: 0,
+        }
+    }
+
     pub(crate) fn read(disk: &mut impl ReadAt, index: usize) -> Result<Option<Self>, Error> {
         if !(1..=4).contains(&index) {
             return Ok(None);
@@ -191,6 +200,10 @@ impl Metadata {
         self.mode & 0xf000 == 0xa000
     }
 
+    // Only the suite VFS consumes device numbers. The two kernels build
+    // this shared parser with different feature names.
+    #[cfg_attr(target_arch = "riscv64", cfg(feature = "disk-suite"))]
+    #[cfg_attr(target_arch = "loongarch64", cfg(feature = "la-suite"))]
     pub(crate) fn device(self) -> Option<(u32, u32)> {
         matches!(self.mode & 0xf000, 0x2000 | 0x6000).then_some((
             (self.rdev >> 8) & 0xfff,

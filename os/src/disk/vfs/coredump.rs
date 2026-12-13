@@ -12,6 +12,7 @@ impl FileState {
             return Err(EINVAL);
         }
         let (dir, name) = self.parent_and_name(fs, AT_FDCWD as usize, "core", false, false)?;
+        let dir = dir.inode;
         if self.rtc.is_some_and(|devices| devices.directory == dir) {
             return Err(EROFS);
         }

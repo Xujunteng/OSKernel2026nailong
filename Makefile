@@ -48,9 +48,9 @@ ifneq ($(JUDGE_CHECKOUT),)
 official-rv official-la: | restore-judge-cargo
 endif
 official-rv:
-	$(MAKE) build JUDGE_CHECKOUT= FEATURES=official RV_TARGET_DIR="$(TARGET_DIR)/official-rv" RV_KERNEL="$(RV_KERNEL)"
+	$(MAKE) build JUDGE_CHECKOUT= FEATURES=official,ltp-job-groups RV_TARGET_DIR="$(TARGET_DIR)/official-rv" RV_KERNEL="$(RV_KERNEL)"
 official-la:
-	$(MAKE) build-la JUDGE_CHECKOUT= FEATURES=official LA_TARGET_DIR="$(TARGET_DIR)/official-la" LA_KERNEL="$(LA_KERNEL)"
+	$(MAKE) build-la JUDGE_CHECKOUT= FEATURES=official,ltp-job-groups,la-nx-refill LA_TARGET_DIR="$(TARGET_DIR)/official-la" LA_KERNEL="$(LA_KERNEL)"
 else ifeq ($(NAILONG_BUILD_PROFILE),historical-disk)
 all: build-disk-kernels
 	cp build/disk-kernels/kernel-rv build/disk-kernels/kernel-la .
@@ -159,6 +159,8 @@ test: test-elf
 	build/kernel-log-tests
 	rustc --edition=2024 --test kernel/src/la/rtc.rs -o build/la-rtc-tests
 	build/la-rtc-tests
+	rustc --edition=2024 --test common/linux_accounts.rs -o build/linux-accounts-tests
+	build/linux-accounts-tests
 	rustc --edition=2024 --test common/linux_exec.rs -o build/linux-exec-tests
 	build/linux-exec-tests
 	rustc --edition=2024 --test common/linux_process_abi.rs -o build/linux-process-abi-tests
@@ -171,6 +173,8 @@ test: test-elf
 	build/linux-sleep-tests
 	rustc --edition=2024 --test common/linux_vm.rs -o build/linux-vm-tests
 	build/linux-vm-tests
+	rustc --edition=2024 --test --cfg 'feature="ltp-job-groups"' os/src/disk/suite/target_budget.rs -o build/ltp-budget-tests
+	build/ltp-budget-tests
 	python3 -m unittest discover -s tests -v
 fmt:
 	cargo fmt --all -- --check

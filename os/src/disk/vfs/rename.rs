@@ -23,19 +23,52 @@ impl FileState {
         }
         let mut buffer = [0; MAX_PATH];
         let old_path = U::path(old_ptr, &mut buffer)?;
+        let old_trailing = old_path.ends_with('/');
         let (old_parent, old_name) = self.parent_and_name(fs, old_fd, old_path, true, false)?;
-        let source = self.lookup(fs, old_parent, old_name)?;
+        let mut old_name_buf = [0u8; 255];
+        let old_name_len = old_name.len().min(old_name_buf.len());
+        old_name_buf[..old_name_len].copy_from_slice(&old_name[..old_name_len]);
+        let path = U::path(new_ptr, &mut buffer)?;
+        let new_trailing = path.ends_with('/');
+        let (parent, name) = self.parent_and_name(fs, new_fd, path, true, false)?;
+        if old_parent.mount != parent.mount {
+            return Err(super::EXDEV);
+        }
+        let (old_parent, parent) = (old_parent.inode, parent.inode);
+        if super::overlay::contains(old_parent) || super::overlay::contains(parent) {
+            self.overlay_rename(
+                fs,
+                old_parent,
+                &old_name_buf[..old_name_len],
+                old_trailing,
+                parent,
+                name,
+                new_trailing,
+                flags,
+                U::realtime(),
+            )?;
+            return Ok(0);
+        }
+        let source = self.lookup(fs, old_parent, &old_name_buf[..old_name_len])?;
         let directory = source.is_directory();
-        if !directory && old_path.ends_with('/') {
+        if !directory && old_trailing {
             return Err(ENOTDIR);
         }
+        self.check_sticky(self.metadata(fs, old_parent)?, source)?;
         self.check_unmounted(source.inode)?;
         if source.inode < FIRST_INODE {
             return Err(EROFS);
         }
-        let source_entry = self.ram_entry(old_parent, old_name)?;
-        let path = U::path(new_ptr, &mut buffer)?;
-        let (parent, name) = self.parent_and_name(fs, new_fd, path, true, false)?;
+        {
+            let ram = self.ram.borrow();
+            if ram.is_immutable(source.inode)
+                || ram.is_append(source.inode)
+                || (old_parent >= FIRST_INODE && ram.is_append(old_parent))
+            {
+                return Err(-1); // EPERM
+            }
+        }
+        let source_entry = self.ram_entry(old_parent, &old_name_buf[..old_name_len])?;
         if self.filesystem_id(old_parent) != self.filesystem_id(parent) {
             return Err(-18); // EXDEV
         }
@@ -44,14 +77,27 @@ impl FileState {
             Err(ENOENT) => None,
             Err(error) => return Err(error),
         };
+        if old_parent != parent && directory {
+            self.require(source, super::Access::Filesystem, 2)?;
+        }
         if flags == RENAME_EXCHANGE {
             let target = target.ok_or(ENOENT)?;
             if !target.is_directory() && path.ends_with('/') {
                 return Err(ENOTDIR);
             }
+            self.check_sticky(self.metadata(fs, parent)?, target)?;
             self.check_unmounted(target.inode)?;
             if target.inode < FIRST_INODE {
                 return Err(EROFS);
+            }
+            {
+                let ram = self.ram.borrow();
+                if ram.is_immutable(target.inode)
+                    || ram.is_append(target.inode)
+                    || (parent >= FIRST_INODE && ram.is_append(parent))
+                {
+                    return Err(-1); // EPERM
+                }
             }
             if directory {
                 self.ram
@@ -59,6 +105,9 @@ impl FileState {
                     .check_rename_parent(source.inode, parent)?;
             }
             if target.is_directory() {
+                if old_parent != parent {
+                    self.require(target, super::Access::Filesystem, 2)?;
+                }
                 self.ram
                     .borrow()
                     .check_rename_parent(target.inode, old_parent)?;
@@ -81,9 +130,19 @@ impl FileState {
             if target.is_directory() != directory {
                 return Err(if directory { ENOTDIR } else { EISDIR });
             }
+            self.check_sticky(self.metadata(fs, parent)?, target)?;
             self.check_unmounted(target.inode)?;
             if target.inode < FIRST_INODE {
                 return Err(EROFS);
+            }
+            {
+                let ram = self.ram.borrow();
+                if ram.is_immutable(target.inode)
+                    || ram.is_append(target.inode)
+                    || (parent >= FIRST_INODE && ram.is_append(parent))
+                {
+                    return Err(-1); // EPERM
+                }
             }
             if directory && self.ram.borrow().children(target.inode, 0).next().is_some() {
                 return Err(ENOTEMPTY);
@@ -97,13 +156,49 @@ impl FileState {
                 .borrow()
                 .check_rename_parent(source.inode, parent)?;
         }
-        self.ram.borrow_mut().rename(
-            source_entry,
+        let now = U::realtime();
+        {
+            let mut ram = self.ram.borrow_mut();
+            ram.rename(source_entry, parent, name, replaced.map(|(entry, _)| entry))?;
+            ram.touch_times(source.inode, false, true, now);
+            ram.touch_times(old_parent, true, true, now);
+            if parent != old_parent {
+                ram.touch_times(parent, true, true, now);
+            }
+        }
+        let cookie = self.inotifies.next_cookie();
+        self.notify_node_event(
+            source.inode,
+            old_parent,
+            Some(&old_name_buf[..old_name_len]),
+            super::inotify::IN_MOVED_FROM,
+            cookie,
+            directory,
+            false,
+        );
+        self.notify_node_event(
+            source.inode,
             parent,
-            name,
-            replaced.map(|(entry, _)| entry),
-        )?;
+            Some(name),
+            super::inotify::IN_MOVED_TO,
+            cookie,
+            directory,
+            false,
+        );
+        self.notify_node_event(
+            source.inode,
+            0,
+            None,
+            super::inotify::IN_MOVE_SELF,
+            0,
+            directory,
+            false,
+        );
         if let Some((entry, inode)) = replaced {
+            let remaining = self.ram.borrow().metadata(inode).map_or(0, |m| m.links);
+            if remaining == 0 {
+                self.notify_delete_self(inode);
+            }
             self.collect_dentry(Some(entry), inode);
         }
         Ok(0)

@@ -41,7 +41,7 @@ enum Backing {
 
 enum FileResidence {
     Shared(FilePage),
-    Private(FrameTracker),
+    Private(Arc<FrameTracker>),
 }
 
 impl FileResidence {
@@ -76,7 +76,7 @@ impl MappedPage {
             .unwrap_or_else(|_| unreachable!()))
     }
 
-    fn fork(&self) -> Result<Box<[Self; 1]>, isize> {
+    fn fork(&self, writable: bool) -> Result<Box<[Self; 1]>, isize> {
         let copy = Self::reserve(Arc::clone(&self.file), self.offset)?;
         let current = self.resident.exclusive_access();
         let backing = match current.as_ref() {
@@ -84,13 +84,18 @@ impl MappedPage {
                 self.file.0.retain_page(*page);
                 Some(FileResidence::Shared(*page))
             }
+            // Read-only file leaves can retain the exact resident snapshot.
+            // mprotect reinstalls deferred PTEs on both sides before a write.
+            Some(FileResidence::Private(parent)) if !writable => {
+                Some(FileResidence::Private(Arc::clone(parent)))
+            }
             Some(FileResidence::Private(parent)) => {
                 let frame = frame_alloc().ok_or(ENOMEM)?;
                 frame
                     .ppn
                     .get_bytes_array()
                     .copy_from_slice(parent.ppn.get_bytes_array());
-                Some(FileResidence::Private(frame))
+                Some(FileResidence::Private(Arc::new(frame)))
             }
             None => None,
         };
@@ -115,6 +120,18 @@ impl MappedPage {
         let mut slot = self.resident.exclusive_access();
         let file = &self.file.0;
         let private_ram = file.is_ram() && !file.shared;
+        if let Some(FileResidence::Private(frame)) = slot.as_mut()
+            && Arc::strong_count(frame) > 1
+        {
+            if !write {
+                return Some((frame.ppn, true));
+            }
+            let new = frame_alloc()?;
+            new.ppn
+                .get_bytes_array()
+                .copy_from_slice(frame.ppn.get_bytes_array());
+            *frame = Arc::new(new);
+        }
         let copy = write && private_ram && matches!(slot.as_ref(), Some(FileResidence::Shared(_)));
         if !copy && let Some(resident) = slot.as_ref() {
             let clean = private_ram && matches!(resident, FileResidence::Shared(_));
@@ -132,7 +149,7 @@ impl MappedPage {
                 file.read_page(self.offset, bytes.try_into().ok()?, read_mapped_ext4)
                     .ok()?;
             }
-            FileResidence::Private(frame)
+            FileResidence::Private(Arc::new(frame))
         };
         let clean = private_ram && !write;
         let ppn = resident.ppn();
@@ -324,14 +341,17 @@ impl UserPages {
         range: Range<usize>,
         prot: u8,
     ) -> Result<(), isize> {
-        if prot & 2 != 0
+        if prot & 6 != 0
             && self
                 .entries
                 .iter()
                 .filter(|page| range.contains(&page.addr))
                 .any(|page| match &page.backing {
-                    Backing::File(f) => !f[0].file.0.may_write,
-                    Backing::Sysv { writable, .. } => !writable,
+                    Backing::File(f) => {
+                        let source = &f[0].file.0;
+                        (prot & 2 != 0 && !source.may_write) || (prot & 4 != 0 && !source.may_exec)
+                    }
+                    Backing::Sysv { writable, .. } => prot & 2 != 0 && !writable,
                     _ => false,
                 })
         {
@@ -386,7 +406,7 @@ impl UserPages {
         fresh.try_reserve_exact(count).map_err(|_| ENOMEM)?;
         self.entries.try_reserve(count).map_err(|_| ENOMEM)?;
         if let Some(file) = file {
-            let source = Arc::new(MappedNode::open(file.fd, file.shared, prot & 2 != 0)?);
+            let source = Arc::new(MappedNode::open(file.fd, file.shared, prot)?);
             for index in 0..count {
                 let offset = file.offset + index * PAGE;
                 fresh.push(Backing::File(MappedPage::reserve(
@@ -420,6 +440,50 @@ impl UserPages {
 }
 
 impl GuestVm {
+    pub(super) fn proc_maps(
+        &self,
+        table: &PageTable,
+        rows: &mut crate::disk::ProcMaps,
+    ) -> Result<(), isize> {
+        use crate::disk::MapObject;
+        for addr in self.stack.clone().step_by(PAGE) {
+            let prot = super::memory_set::image_prot(table, addr);
+            rows.push(addr, addr + PAGE, prot, false, 0, MapObject::Stack)?;
+        }
+
+        let mut backing = Vec::new();
+        backing
+            .try_reserve_exact(self.pages.entries.len())
+            .map_err(|_| ENOMEM)?;
+        backing.extend(self.pages.entries.iter());
+        backing.sort_unstable_by_key(|page| page.addr);
+        let mut backing = backing.into_iter().peekable();
+        for (addr, prot, shared, heap) in self.layout.mapped_pages() {
+            let (object, offset) = if backing.peek().is_some_and(|page| page.addr == addr) {
+                match &backing.next().unwrap().backing {
+                    Backing::File(page) => (rows.mapped_file(&page[0].file.0)?, page[0].offset),
+                    Backing::Sysv { page, slot, .. } => {
+                        let (id, key) = page.maps_identity();
+                        let mapping = self.attachments[*slot].as_ref().expect("attached segment");
+                        (MapObject::Sysv { id, key }, addr - mapping.address)
+                    }
+                    Backing::Anonymous(_) => (MapObject::Anonymous, 0),
+                }
+            } else {
+                (
+                    if heap {
+                        MapObject::Heap
+                    } else {
+                        MapObject::Anonymous
+                    },
+                    0,
+                )
+            };
+            rows.push(addr, addr + PAGE, prot, shared, offset, object)?;
+        }
+        Ok(())
+    }
+
     /// Distinguish a protection violation from an access beyond a mapped file's EOF.
     pub(super) fn page_fault_signal(&self, addr: usize, access: u8) -> Option<(usize, i32)> {
         let prot = self.layout.page_prot(addr)?;
@@ -477,7 +541,7 @@ impl GuestVm {
 
     pub(super) fn private_pages(&self) -> usize {
         self.pages.entries.iter().filter(|entry| {
-            matches!(&entry.backing, Backing::File(page)
+            entry.prot & 2 != 0 && matches!(&entry.backing, Backing::File(page)
                 if matches!(page[0].resident.exclusive_access().as_ref(), Some(FileResidence::Private(_))))
         }).count()
     }
@@ -511,7 +575,7 @@ impl GuestVm {
         }
         for parent in &self.pages.entries {
             let backing = match &parent.backing {
-                Backing::File(page) => Backing::File(page[0].fork()?),
+                Backing::File(page) => Backing::File(page[0].fork(parent.prot & 2 != 0)?),
                 backing => backing.retain_shared(),
             };
             let prot = self

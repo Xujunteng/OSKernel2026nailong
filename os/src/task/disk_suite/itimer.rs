@@ -15,21 +15,51 @@ struct Timer {
 // SAFETY: all timer mutations run on the boot hart; no borrow crosses a context switch.
 static TIMERS: UPSafeCell<Vec<Timer>> = unsafe { UPSafeCell::new(Vec::new()) };
 
-pub(crate) fn next() -> Option<usize> {
-    TIMERS
+#[cfg(feature = "ltp-target-timeout")]
+// SAFETY: Like TIMERS, only the boot hart accesses this state. Release the
+// borrow before delivering signals since the wake path also queries timers.
+static TARGETS: UPSafeCell<crate::suite::TargetBudget> =
+    unsafe { UPSafeCell::new(crate::suite::TargetBudget::new()) };
+
+#[cfg(feature = "ltp-target-timeout")]
+pub(super) fn start_targets(shell: usize, seconds: u64) {
+    TARGETS
         .exclusive_access()
+        .start(shell, timer::frequency() as u64, seconds);
+}
+
+#[cfg(feature = "ltp-target-timeout")]
+pub(super) fn fork_target(parent: usize, child: &super::TaskControlBlock) {
+    #[cfg(feature = "ltp-job-groups")]
+    if TARGETS.exclusive_access().starts_job(parent) {
+        child.membership.lead_group(child.pid.clone());
+    }
+    TARGETS
+        .exclusive_access()
+        .fork(parent, child.tgid(), timer::get_time() as u64);
+}
+
+pub(crate) fn next() -> Option<usize> {
+    let alarms = TIMERS.exclusive_access();
+    let deadlines = alarms
         .iter()
         .filter(|t| !t.awaiting_signal)
-        .map(|t| t.deadline)
-        .min()
+        .map(|t| t.deadline);
+    #[cfg(feature = "ltp-target-timeout")]
+    let deadlines = deadlines.chain(TARGETS.exclusive_access().next().map(|d| d as usize));
+    deadlines.min()
 }
 
 pub(crate) fn cancel(tgid: usize) {
+    #[cfg(feature = "ltp-target-timeout")]
+    TARGETS.exclusive_access().exit(tgid);
     TIMERS.exclusive_access().retain(|t| t.tgid != tgid);
 }
 
 pub(crate) fn clear() {
     TIMERS.exclusive_access().clear();
+    #[cfg(feature = "ltp-target-timeout")]
+    TARGETS.exclusive_access().start(0, 0, 0);
 }
 
 fn advance(t: &mut Timer, now: usize) {
@@ -54,6 +84,14 @@ pub(super) fn consumed(tgid: usize) {
 
 pub(crate) fn expire() {
     let now = timer::get_time();
+    #[cfg(feature = "ltp-target-timeout")]
+    loop {
+        let target = TARGETS.exclusive_access().take_expired(now as u64);
+        let Some(pid) = target else {
+            break;
+        };
+        signals::kill_target(pid);
+    }
     loop {
         let mut timers = TIMERS.exclusive_access();
         let Some(index) = timers

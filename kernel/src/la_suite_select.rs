@@ -3,8 +3,8 @@
 //! requests and deadline while the caller sleeps between readiness snapshots.
 use super::{State, Task, User, UserMemory, constant_clock};
 use crate::vfs::{FileState, LocalFdWait, select::Select};
+use alloc::{boxed::Box, vec::Vec};
 
-#[derive(Clone, Copy)]
 pub(super) struct Wait {
     interest: Interest,
     local_events: Option<LocalFdWait>,
@@ -14,24 +14,37 @@ pub(super) struct Wait {
     old_mask: u64,
 }
 
-#[derive(Clone, Copy)]
 enum Interest {
-    Select(Select),
-    Poll { fds: usize, nfds: usize },
+    Select(Box<[Select; 1]>),
+    Poll {
+        fds: usize,
+        nfds: usize,
+    },
+    Epoll {
+        epfd: usize,
+        events: usize,
+        maxevents: usize,
+    },
 }
 
 impl Interest {
     fn has_fds(&self) -> bool {
         match self {
-            Self::Select(request) => request.has_fds(),
+            Self::Select(request) => request[0].has_fds(),
             Self::Poll { nfds, .. } => *nfds != 0,
+            Self::Epoll { .. } => true,
         }
     }
 
     fn ready(&self, files: &FileState, expired: bool) -> Result<(Option<usize>, bool), isize> {
         match self {
-            Self::Select(request) => request.ready::<UserMemory>(files, expired),
+            Self::Select(request) => request[0].ready::<UserMemory>(files, expired),
             Self::Poll { fds, nfds } => files.poll_ready::<UserMemory>(*fds, *nfds, expired),
+            Self::Epoll {
+                epfd,
+                events,
+                maxevents,
+            } => files.epoll_ready::<UserMemory>(*epfd, *events, *maxevents, expired),
         }
     }
 }
@@ -43,27 +56,82 @@ impl Wait {
         nofile: usize,
         hz: u64,
     ) -> Result<Self, isize> {
-        let (interest, timeout, mask, mask_size) = if id == 72 {
+        let (interest, timeout, deadline, mask, mask_size) = if id == 72 {
             let [nfds, r, w, e, timeout, sigarg] = args;
             let (mask, size) = Select::signal_arg::<UserMemory>(sigarg)?;
-            (
-                Interest::Select(Select::load::<UserMemory>(nfds, [r, w, e])?),
-                timeout,
-                mask,
-                size,
-            )
-        } else {
+            let deadline = if timeout == 0 {
+                u64::MAX
+            } else {
+                crate::linux_sleep::deadline(
+                    timeout,
+                    constant_clock::ticks(),
+                    hz,
+                    UserMemory::load,
+                )?
+            };
+            let select = Select::load::<UserMemory>(nfds, [r, w, e])?;
+            let mut boxed = Vec::new();
+            boxed.try_reserve_exact(1).map_err(|_| -12isize)?;
+            boxed.push(select);
+            let select: Box<[Select; 1]> = boxed
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("single select entry");
+            (Interest::Select(select), timeout, deadline, mask, size)
+        } else if id == 73 {
             let [fds, nfds, timeout, mask, size, _] = args;
             let nfds = nfds as u32 as usize;
             if nfds > nofile {
                 return Err(-22);
             }
-            (Interest::Poll { fds, nfds }, timeout, mask, size)
-        };
-        let deadline = if timeout == 0 {
-            u64::MAX
+            let deadline = if timeout == 0 {
+                u64::MAX
+            } else {
+                crate::linux_sleep::deadline(
+                    timeout,
+                    constant_clock::ticks(),
+                    hz,
+                    UserMemory::load,
+                )?
+            };
+            (Interest::Poll { fds, nfds }, timeout, deadline, mask, size)
         } else {
-            crate::linux_sleep::deadline(timeout, constant_clock::ticks(), hz, UserMemory::load)?
+            let [epfd, events, maxevents, time_arg, mask, size] = args;
+            let maxevents = maxevents as i32;
+            if maxevents <= 0 {
+                return Err(-22);
+            }
+            let deadline = if id == 22 {
+                let ms = time_arg as i32;
+                if ms < 0 {
+                    u64::MAX
+                } else {
+                    let now = constant_clock::ticks();
+                    let ticks = (u128::from(ms as u64) * u128::from(hz)).div_ceil(1000) as u64;
+                    now.saturating_add(ticks)
+                }
+            } else if time_arg == 0 {
+                u64::MAX
+            } else {
+                crate::linux_sleep::deadline(
+                    time_arg,
+                    constant_clock::ticks(),
+                    hz,
+                    UserMemory::load,
+                )?
+            };
+            (
+                Interest::Epoll {
+                    epfd,
+                    events,
+                    maxevents: maxevents as usize,
+                },
+                0,
+                deadline,
+                mask,
+                size,
+            )
         };
         let old_mask = task.signals.blocked;
         if mask != 0 {
@@ -133,25 +201,33 @@ impl Task {
             Ok((None, network)) => {
                 // Local pipe and Unix stream transitions share the VFS generation.
                 // External network readiness still needs periodic device polling.
-                wait.local_events = match wait.interest {
+                wait.local_events = match &wait.interest {
                     Interest::Poll { fds, nfds: 1 } if !network => {
-                        Some(files.local_poll_wait::<UserMemory>(fds))
+                        Some(files.local_poll_wait::<UserMemory>(*fds))
                     }
                     interest if interest.has_fds() && !network => Some(files.local_fd_wait()),
                     _ => None,
                 };
+                let deadline = wait.deadline;
                 self.select_wait = Some(wait);
                 if self.signals.caught_ready(shared).is_some()
                     || self.signals.fatal(shared).is_some()
                 {
                     return true;
                 }
-                let next = if network {
+                let mut next = if network {
                     let refresh = constant_clock::ticks().saturating_add((hz / 1000).max(1));
-                    wait.deadline.min(refresh)
+                    deadline.min(refresh)
                 } else {
-                    wait.deadline
+                    deadline
                 };
+                if let Some(rem_ns) = files.next_timerfd_wait_ns() {
+                    let ticks = (u128::from(rem_ns) * u128::from(hz))
+                        .div_ceil(1_000_000_000)
+                        .min(u128::from(u64::MAX)) as u64;
+                    let tfd_wake = constant_clock::ticks().saturating_add(ticks);
+                    next = next.min(tfd_wake);
+                }
                 self.state = State::Sleeping(next);
                 return false;
             }

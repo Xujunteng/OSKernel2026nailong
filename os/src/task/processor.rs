@@ -83,13 +83,15 @@ pub(super) fn run_next() -> bool {
         processor.slice_armed =
             task_inner.scheduling.priority != 0 || super::manager::has_ready_normal_task();
     }
+    #[cfg(feature = "disk-suite")]
+    let priority = task_inner.scheduling.priority;
     drop(task_inner);
     processor.current = Some(task);
     #[cfg(feature = "disk-suite")]
     let slice_armed = processor.slice_armed;
     drop(processor);
     #[cfg(feature = "disk-suite")]
-    arm_dispatch_timer(slice_armed);
+    arm_dispatch_timer(slice_armed, priority);
     #[cfg(not(feature = "disk-suite"))]
     {
         let slice_end = crate::timer::slice_deadline();
@@ -103,13 +105,20 @@ pub(super) fn run_next() -> bool {
 }
 
 #[cfg(feature = "disk-suite")]
-fn arm_dispatch_timer(slice_armed: bool) {
+fn arm_dispatch_timer(slice_armed: bool, priority: i32) {
     let mut deadline = super::disk_suite::case_deadline();
     if let Some(wake) = super::manager::next_deadline() {
         deadline = deadline.min(wake);
     }
     if slice_armed {
-        deadline = deadline.min(crate::timer::slice_deadline());
+        deadline = deadline.min(if priority == 0 {
+            super::manager::ordinary_slice_end()
+        } else {
+            crate::timer::slice_deadline()
+        });
+    }
+    if priority != 0 || super::manager::has_higher_priority_ready(0) {
+        deadline = deadline.min(super::manager::rt_phase(crate::timer::get_time()).1);
     }
     crate::sbi::set_timer(deadline);
 }
@@ -124,7 +133,7 @@ pub(super) fn arm_slice_for_ready_peer() {
     }
     processor.slice_armed = true;
     drop(processor);
-    arm_dispatch_timer(true);
+    arm_dispatch_timer(true, 0);
 }
 ///Take the current task,leaving a None in its place
 pub fn take_current_task() -> Option<Arc<TaskControlBlock>> {

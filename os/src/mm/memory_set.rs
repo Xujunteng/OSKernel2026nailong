@@ -53,6 +53,36 @@ pub struct TaskAddressSpace {
 }
 
 impl TaskAddressSpace {
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn proc_maps(&self) -> Result<crate::disk::ProcMaps, isize> {
+        use crate::disk::{MapObject, ProcMaps};
+        let mut rows = ProcMaps::default();
+        let Some(memory) = self.memory.as_ref() else {
+            return Ok(rows);
+        };
+        let memory = memory.exclusive_access();
+        for area in &memory.areas {
+            if !area.map_perm.contains(MapPermission::U) {
+                continue;
+            }
+            let start = VirtAddr::from(area.vpn_range.get_start()).0;
+            for vpn in area.vpn_range {
+                let addr = VirtAddr::from(vpn).0;
+                let (object, offset) = match &area.image_file {
+                    Some(file) if addr < file.end => (file.object, file.offset + (addr - start)),
+                    _ => (MapObject::Anonymous, 0),
+                };
+                let prot = image_prot(&memory.page_table, addr);
+                rows.push(addr, addr + PAGE_SIZE, prot, false, offset, object)?;
+            }
+        }
+        if let Some(vm) = &memory.guest_vm {
+            vm.proc_maps(&memory.page_table, &mut rows)?;
+        }
+        rows.sort();
+        Ok(rows)
+    }
+
     pub(crate) fn new(memory: MemorySet) -> Self {
         Self {
             // SAFETY: one hart is active and no borrow spans a context switch.
@@ -202,16 +232,14 @@ impl Drop for TaskAddressSpace {
 #[cfg(feature = "disk-suite")]
 impl Drop for MemorySet {
     fn drop(&mut self) {
-        if let Some(vm) = self.guest_vm.take() {
-            vm.release(&mut self.page_table);
-        }
+        self.recycle_data_pages();
     }
 }
 
 impl MemorySet {
-    /// The single-hart suite forks eagerly with interrupts masked. A child needs
-    /// the parent's data and page tables plus a fresh kernel stack. Three extra
-    /// frames cover new intermediate Sv39 tables for the small contiguous stack.
+    /// Budget for eager frames (including trap state), writable file snapshots,
+    /// page tables and a fresh kernel stack. ELF frames are shared until written.
+    /// Reserve three more frames for intermediate Sv39 stack tables.
     #[cfg(feature = "disk-suite")]
     pub(crate) fn can_clone_eagerly(&self) -> bool {
         let data: usize = self.areas.iter().map(|area| area.data_frames.len()).sum();
@@ -452,6 +480,7 @@ impl MemorySet {
                     argv0,
                     &argv,
                     &[],
+                    crate::linux_credentials::Credentials::ROOT.auxv(),
                     RV_DISK_STACK_SIZE,
                     read_interpreter,
                 )
@@ -497,6 +526,7 @@ impl MemorySet {
         path: &str,
         argv: &[&[u8]],
         envp: &[&[u8]],
+        ids: [usize; 4],
         stack_limit: usize,
         read_interpreter: impl FnOnce(&str) -> Result<&'a [u8], isize>,
     ) -> Result<(Self, usize, usize), isize> {
@@ -512,7 +542,7 @@ impl MemorySet {
             None
         };
         let stack = image
-            .initial_exec_stack(path, argv, envp, stack_limit, PAGE_SIZE)
+            .initial_exec_stack(path, argv, envp, stack_limit, PAGE_SIZE, ids)
             .and_then(|stack| {
                 stack.with_random(image.stack_bottom, crate::device_tree::exec_random())
             })
@@ -544,7 +574,7 @@ impl MemorySet {
             .map_err(|_| -8isize)?;
         let entry = if let Some((ld, bytes)) = loader {
             memory
-                .map_linux_segments(bytes, &ld)
+                .map_linux_segments(bytes, &ld, true)
                 .map_err(|_| -80isize)?;
             ld.entry
         } else {
@@ -562,7 +592,12 @@ impl MemorySet {
     ) -> Result<Self, &'static str> {
         let mut memory = Self::new_bare();
         memory.map_trampoline();
-        memory.map_linux_segments(data, image)?;
+        memory.map_linux_segments(
+            data,
+            image,
+            #[cfg(feature = "disk-suite")]
+            false,
+        )?;
         let top = image.stack_bottom + stack_size;
         #[cfg(feature = "disk-suite")]
         {
@@ -614,6 +649,7 @@ impl MemorySet {
         &mut self,
         data: &[u8],
         image: &super::linux_elf::Image,
+        #[cfg(feature = "disk-suite")] interpreter: bool,
     ) -> Result<(), &'static str> {
         for segment in &image.segments[..image.count] {
             let mut permission = MapPermission::U;
@@ -630,18 +666,33 @@ impl MemorySet {
                 MapArea::new(
                     segment.vaddr.into(),
                     (segment.vaddr + segment.memsz).into(),
+                    #[cfg(feature = "disk-suite")]
+                    MapType::PrivateImage,
+                    #[cfg(not(feature = "disk-suite"))]
                     MapType::Framed,
                     permission,
                 ),
                 None,
             );
+            #[cfg(feature = "disk-suite")]
+            if segment.filesz != 0 {
+                self.areas.last_mut().unwrap().image_file = Some(ImageFilePages {
+                    offset: segment.offset / PAGE_SIZE * PAGE_SIZE,
+                    end: (segment.vaddr + segment.filesz).next_multiple_of(PAGE_SIZE),
+                    object: if interpreter {
+                        crate::disk::MapObject::Interpreter
+                    } else {
+                        crate::disk::MapObject::Executable
+                    },
+                });
+            }
             // A PT_LOAD may start in the middle of a page; the original teaching
             // copy_data starts at the page boundary and must not be used here.
             self.write_mapped(
                 segment.vaddr,
                 &data[segment.offset..segment.offset + segment.filesz],
             )?;
-            // FrameTracker zeroes every allocated page, including the BSS tail.
+            // The fresh frame is zeroed, including the BSS tail.
         }
         Ok(())
     }
@@ -686,6 +737,16 @@ impl MemorySet {
                 continue;
             }
             let new_area = MapArea::from_another(area);
+            #[cfg(feature = "disk-suite")]
+            if area.map_type == MapType::PrivateImage {
+                for vpn in area.vpn_range {
+                    user_space
+                        .page_table
+                        .fork_private(vpn, &mut memory_set.page_table);
+                }
+                memory_set.areas.push(new_area);
+                continue;
+            }
             memory_set.push(new_area, None);
             // copy data from another space
             for vpn in area.vpn_range {
@@ -716,9 +777,21 @@ impl MemorySet {
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
         self.page_table.translate(vpn)
     }
+    #[cfg(feature = "disk-suite")]
+    fn release_image_pages(&mut self) {
+        for area in &self.areas {
+            if area.map_type == MapType::PrivateImage {
+                for vpn in area.vpn_range {
+                    self.page_table.unmap_private(vpn);
+                }
+            }
+        }
+    }
+
     ///Remove all `MapArea`
     pub fn recycle_data_pages(&mut self) {
-        //*self = Self::new_bare();
+        #[cfg(feature = "disk-suite")]
+        self.release_image_pages();
         self.areas.clear();
         #[cfg(feature = "disk-suite")]
         if let Some(vm) = self.guest_vm.take() {
@@ -740,6 +813,27 @@ pub struct MapArea {
     data_frames: Vec<FrameTracker>,
     map_type: MapType,
     map_perm: MapPermission,
+    #[cfg(feature = "disk-suite")]
+    image_file: Option<ImageFilePages>,
+}
+
+#[cfg(feature = "disk-suite")]
+#[derive(Clone, Copy)]
+struct ImageFilePages {
+    offset: usize,
+    end: usize,
+    object: crate::disk::MapObject,
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn image_prot(table: &PageTable, addr: usize) -> u8 {
+    let entry = table
+        .translate(VirtAddr::from(addr).floor())
+        .expect("user image page");
+    let flags = entry.flags();
+    u8::from(flags.contains(PTEFlags::R))
+        | u8::from(flags.contains(PTEFlags::W) || entry.private_write_allowed()) << 1
+        | u8::from(flags.contains(PTEFlags::X)) << 2
 }
 
 impl MapArea {
@@ -756,6 +850,8 @@ impl MapArea {
             data_frames: Vec::new(),
             map_type,
             map_perm,
+            #[cfg(feature = "disk-suite")]
+            image_file: None,
         }
     }
     pub fn from_another(another: &Self) -> Self {
@@ -764,6 +860,8 @@ impl MapArea {
             data_frames: Vec::new(),
             map_type: another.map_type,
             map_perm: another.map_perm,
+            #[cfg(feature = "disk-suite")]
+            image_file: another.image_file,
         }
     }
     pub fn map(&mut self, page_table: &mut PageTable) {
@@ -775,6 +873,11 @@ impl MapArea {
         for vpn in self.vpn_range {
             let ppn = match self.map_type {
                 MapType::Identical => PhysPageNum(vpn.0),
+                #[cfg(feature = "disk-suite")]
+                MapType::PrivateImage => {
+                    page_table.map_private_image(vpn, flags);
+                    continue;
+                }
                 MapType::Framed => {
                     let frame = frame_alloc().unwrap();
                     let ppn = frame.ppn;
@@ -787,6 +890,11 @@ impl MapArea {
     }
     pub fn unmap(&mut self, page_table: &mut PageTable) {
         for vpn in self.vpn_range {
+            #[cfg(feature = "disk-suite")]
+            if self.map_type == MapType::PrivateImage {
+                page_table.unmap_private(vpn);
+                continue;
+            }
             page_table.unmap(vpn);
         }
         self.data_frames.clear();
@@ -820,6 +928,8 @@ impl MapArea {
 pub enum MapType {
     Identical,
     Framed,
+    #[cfg(feature = "disk-suite")]
+    PrivateImage,
 }
 
 bitflags! {

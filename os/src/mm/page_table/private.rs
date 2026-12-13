@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Zero-filled private anonymous mappings. Sv39's two RSW bits distinguish
+//! Private anonymous and ELF mappings. Sv39's two RSW bits distinguish
 //! these leaves (including PROT_NONE) and remember their logical write right.
-//! A user PTE stays read-only until the first store gives it an exclusive frame.
+//! Shared writable leaves stay read-only until a store obtains an exclusive frame.
 use super::*;
 use crate::mm::frame_allocator::{make_private_writable, release_private, retain_private};
 
@@ -56,6 +56,22 @@ impl PageTableEntry {
 }
 
 impl PageTable {
+    /// A freshly loaded ELF page is exclusive until fork. Keep the initial
+    /// access bits, including X, and let the private leaf own the frame.
+    pub(in crate::mm) fn map_private_image(&mut self, vpn: VirtPageNum, flags: PTEFlags) {
+        let pte = self
+            .find_pte_create(vpn)
+            .expect("preflighted image page table");
+        assert_eq!(pte.bits, 0, "overlapping image");
+        let frame = make_private_writable(None).expect("preflighted ELF frame");
+        *pte = PageTableEntry::new(frame, flags | PTEFlags::V);
+        pte.bits |= if flags.contains(PTEFlags::W) {
+            PRIVATE_WRITABLE
+        } else {
+            PRIVATE
+        };
+    }
+
     /// The caller has prepared the full range and removed any old mappings.
     pub(in crate::mm) fn map_private_zero(&mut self, vpn: VirtPageNum, prot: u8) {
         let pte = self.find_pte(vpn).expect("prepared private leaf");

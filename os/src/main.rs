@@ -64,6 +64,9 @@ mod linux_child_status;
 #[path = "../../common/linux_core.rs"]
 mod linux_core;
 #[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_credentials.rs"]
+mod linux_credentials;
+#[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_exec.rs"]
 mod linux_exec;
 #[cfg(feature = "disk-suite")]
@@ -188,6 +191,16 @@ pub fn rust_main(hart_id: usize, dtb_pa: usize) -> ! {
     if let Err(error) = disk::validate_sector() {
         println!("[disk] sector read failed: {:?}", error);
         sbi::shutdown(true);
+    }
+    #[cfg(feature = "dual-block-probe")]
+    {
+        use disk::block::Unit::{Auxiliary, Primary};
+        disk::block::verify(
+            disk::open_block(Primary, 0).expect("primary test volume"),
+            disk::open_block(Auxiliary, 0).expect("auxiliary test volume"),
+            disk::open_block(Auxiliary, 1).expect("auxiliary MBR partition"),
+        )
+        .expect("dual block probe");
     }
     #[cfg(all(feature = "disk-readonly", not(feature = "disk-suite")))]
     if let Err(error) = disk::validate_sample() {

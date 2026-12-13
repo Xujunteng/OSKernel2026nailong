@@ -66,6 +66,8 @@ pub(crate) fn publish_proc_stats(files: &mut disk::FileState) {
                     .map(ticks),
                 start_ticks: ticks(inner.started_at),
                 comm: inner.comm,
+                dumpable: inner.dumpable,
+                credentials: *leader.credentials.exclusive_access(),
             }
         });
     files.publish_proc_stats(processes);

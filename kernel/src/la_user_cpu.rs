@@ -17,6 +17,8 @@ pub(crate) use image_pool::PROCESSES as SUITE_PROCESSES;
 #[cfg(feature = "la-suite")]
 #[path = "la_suite_process.rs"]
 mod suite_process;
+#[cfg(feature = "la-suite")]
+pub(crate) use suite_process::TASKS as SUITE_TASKS;
 
 #[cfg(feature = "la-suite")]
 pub(crate) unsafe fn init_image_pool(dtb: usize) {
@@ -39,14 +41,21 @@ pub(crate) struct SuiteFiles<'a, 'disk> {
     // PT_INTERP reads use scratch after that prefix.
     pub cached_exec: Option<(u32, usize)>,
     pub user_timeout_ms: usize,
+    #[cfg(feature = "ltp-target-timeout")]
+    pub target_seconds: u64,
 }
 
 #[cfg(feature = "la-suite")]
 impl SuiteFiles<'_, '_> {
-    fn load_program(&mut self, size: usize) -> Result<la_user_elf::Program<'_>, isize> {
+    fn load_program(
+        &mut self,
+        size: usize,
+        interpreter: &mut Option<crate::vfs::ExecIdentity>,
+    ) -> Result<la_user_elf::Program<'_>, isize> {
         let (main, scratch) = self.elf_buffer.split_at_mut(size);
         la_user_elf::Program::load(main, |path| {
             let size = self.descriptors.read_exec(self.disk, path, scratch)?;
+            *interpreter = Some(self.descriptors.exec_identity(self.disk, path)?);
             Ok(&scratch[..size])
         })
     }
@@ -221,8 +230,10 @@ fn try_run(
     // SAFETY: run owns these pages until the first ERTN. After that a single
     // user runs and Rust accesses them only during a synchronous system call.
     #[cfg(feature = "la-suite")]
+    let mut interpreter = None;
+    #[cfg(feature = "la-suite")]
     let user = filesystem
-        .load_program(elf_size)
+        .load_program(elf_size, &mut interpreter)
         .map_err(|err| match err {
             -2 => "ELF interpreter not found",
             -80 => "invalid ELF interpreter",
@@ -276,7 +287,9 @@ fn try_run(
             process.parent_pid,
             path
         );
-        filesystem.descriptors.set_exec_identity(identity);
+        filesystem
+            .descriptors
+            .set_exec_identity(identity, interpreter);
         filesystem.descriptors.proc_exec(
             0,
             path,
@@ -574,8 +587,6 @@ fn la_user_dispatch(
             process.pid as isize
         }
         173 => process.parent_pid as isize,
-        #[cfg(feature = "la-suite")]
-        174..=177 => 0, // Real and effective UID/GID match the suite's ELF auxv.
         _ => -38, // ENOSYS
     };
     TrapResult {
