@@ -5950,6 +5950,35 @@ fn auxiliary_vfat_lifetime() {
     assert_eq!(call!(56, [cwd, 64, 0, 0, 0, 0]), 3);
     assert_eq!(call!(63, [3, 256, 3, 0, 0, 0]), 3);
     USER.with_borrow(|m| assert_eq!(&m[256..259], b"abc"));
+    assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
+    // A VFAT lower layer must use the mounted auxiliary volume for both
+    // lookup and enumeration, even when the primary disk has no FAT sectors.
+    for (addr, path) in [(112, "/tmp/u"), (128, "/tmp/w"), (144, "/tmp/o")] {
+        HostUser::store(addr, format!("{path}\0").as_bytes()).unwrap();
+        assert_eq!(call!(34, [cwd, addr, 0o755, 0, 0, 0]), 0);
+    }
+    HostUser::store(160, b"overlay\0").unwrap();
+    HostUser::store(176, b"lowerdir=/tmp/m,upperdir=/tmp/u,workdir=/tmp/w\0").unwrap();
+    HostUser::store(224, b"/tmp/o/data.txt\0").unwrap();
+    assert_eq!(call!(40, [0, 144, 160, 0, 176, 0]), 0);
+    assert_eq!(call!(56, [cwd, 144, 0, 0, 0, 0]), 3);
+    let size = call!(61, [3, 256, 512, 0, 0, 0]);
+    assert!(size > 0, "{size}");
+    USER.with_borrow(|m| {
+        assert!(
+            m[256..256 + size as usize]
+                .windows(8)
+                .any(|entry| entry.eq_ignore_ascii_case(b"data.txt"))
+        )
+    });
+    assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(56, [cwd, 224, 0, 0, 0, 0]), 3);
+    assert_eq!(call!(63, [3, 256, 3, 0, 0, 0]), 3);
+    USER.with_borrow(|m| assert_eq!(&m[256..259], b"abc"));
+    assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), -16);
+    assert_eq!(call!(39, [144, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
     assert_eq!(image.0, original);
 }
 

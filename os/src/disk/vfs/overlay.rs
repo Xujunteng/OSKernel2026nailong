@@ -925,7 +925,7 @@ impl FileState {
         } else if fat::contains(lower_dir) {
             self.mount
                 .borrow_mut()
-                .lookup(fs.storage(), lower_dir, name)
+                .lookup(&mut *self.blocks.media()?, lower_dir, name)
         } else {
             self.directory_index.borrow_mut().child(fs, lower_dir, name)
         }
@@ -1094,7 +1094,7 @@ impl FileState {
                 let fat_parent = self.mounted_parent(fs, l_dir)?;
                 let mut oom = false;
                 self.mount.borrow_mut().directory(
-                    fs.storage(),
+                    &mut *self.blocks.media()?,
                     l_dir,
                     0,
                     fat_parent,
@@ -1609,7 +1609,7 @@ impl FileState {
             let fat_parent = self.mounted_parent(fs, l_dir)?;
             let mut non_empty = false;
             self.mount.borrow_mut().directory(
-                fs.storage(),
+                &mut *self.blocks.media()?,
                 l_dir,
                 0,
                 fat_parent,
