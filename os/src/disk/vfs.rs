@@ -204,7 +204,11 @@ const _: () = assert!(INLINE_FDS + HIGH_FD_CHUNKS * FD_CHUNK_SIZE == MAX_FDS);
 #[cfg(target_arch = "loongarch64")]
 const MAX_FILE_TABLES: usize = crate::la_user_cpu::SUITE_PROCESSES;
 #[cfg(not(target_arch = "loongarch64"))]
-pub(crate) const MAX_FILE_TABLES: usize = 128;
+pub(crate) const MAX_FILE_TABLES: usize = if cfg!(target_arch = "riscv64") {
+    512
+} else {
+    128
+};
 // Keep enough global open-file descriptions so a single process can open up to
 // MAX_FDS distinct files while parent/sibling tasks retain their own open files.
 const MAX_OPEN_FILES: usize = 1088;
@@ -563,7 +567,8 @@ impl ProcessFiles {
 
     fn reset(&mut self) {
         self.pid = 0;
-        self.close_generation = 0;
+        // Waiters may still be queued when this slot gets a new owner.
+        self.close_generation = self.close_generation.wrapping_add(1);
         self.cwd = ROOT_PATH;
         self.root = ROOT_PATH;
         self.umask = 0o022;
@@ -1017,7 +1022,7 @@ impl FileState {
         let cwd = self.processes[self.active].cwd;
         let root = self.processes[self.active].root;
         let umask = self.processes[self.active].umask;
-        let close_generation = self.processes[self.active].close_generation;
+        let close_generation = self.processes[free].close_generation;
         descriptors.for_each_open(|_, fd| {
             self.files[fd.slot()]
                 .as_mut()
@@ -1640,6 +1645,14 @@ impl FileState {
         let table = &mut self.processes[self.active];
         table.descriptors.clear(fd, reclaim_empty);
         table.close_generation = table.close_generation.wrapping_add(1);
+        // A dup or fork can keep the endpoint alive. A blocked operation
+        // must still retry when the descriptor number has been invalidated.
+        if matches!(
+            self.files[slot].unwrap().object,
+            Object::PipeRead(_) | Object::PipeWrite(_) | Object::Fifo(_) | Object::UnixStream(_)
+        ) {
+            self.pipes.generation = self.pipes.generation.wrapping_add(1);
+        }
         if self.record_locks.close(
             table.pid,
             fd,

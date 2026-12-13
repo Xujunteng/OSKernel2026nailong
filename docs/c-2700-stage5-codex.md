@@ -1,0 +1,9 @@
+# C 第五阶段 · feat/c-codex-fs-stage5
+
+共用 /home/xjt/OSKernel2026nailong，从 #65 ea9aeca 接续。账号和凭据独立在 #66 b4c2d4b，未合入本线。未合并 #61、#63、#64，未改赛事盘、脚本或预算。下文 VFS 指 os/src/disk/vfs.rs 及同名目录，宿主断言在 tests/ext4_host.rs。
+
+## A 接口核对
+
+对照 #63 dc17962 与 5cc5a95 的 rv_vfs、ext4、linux_vm_pages、memory_set、disk_suite 和 VFS。C 的 fd_events_in 已按原表查询，但 reset 清零及 fork 复制父表计数会使旧等待者命中新槽。改为槽位计数跨生命周期递增，管道和 Unix 流仍被引用时关闭编号也推动重查。RV 表容量对齐 512，单表仍为 1024，LA 沿用 SUITE_PROCESSES。宿主 wait_does_not_follow_reused_process_slot 通过，覆盖 fd 1023、复用、父退出和子持有。
+
+合流时 #61 31606e0 与 #63 的 local_io_wait 只保留一份，LocalFdWait、local_fd_wait、local_poll_wait 的 cfg 要同时覆盖 RV、LA。保留 C 的分段表及 slot_events。A 的私有驻留页快照由 VM 持有，C 的 MappingSource 由最后的 MappedNode/drop 或 LA release_mapping 释放，关闭根表只递减共享打开描述引用。#64 fb31e4d 的共享/拆表需单独按实际表身份衔接。本轮未做调度或联合验证。

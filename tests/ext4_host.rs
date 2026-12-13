@@ -7592,3 +7592,37 @@ fn stage44_lifetime() {
     assert_eq!(call!(39, [480, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call!(39, [128, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn wait_does_not_follow_reused_process_slot() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(2).unwrap();
+    assert_eq!(f.syscall::<HostUser, _>(&mut fs, 59, [0; 6]), 0);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 24, [3, 1023, 0, 0, 0, 0]),
+        1023
+    );
+    HostUser::store(128, &[255, 3, 0, 0, 1, 0, 0, 0]).unwrap();
+    f.fork_process(2, 3).unwrap();
+    f.select_process(3).unwrap();
+    let mut old = f.local_poll_wait::<HostUser>(128);
+    f.exit_process(3);
+    f.fork_process(2, 4).unwrap();
+    assert!(old.changed(&f));
+    f.select_process(4).unwrap();
+    let mut live = f.local_poll_wait::<HostUser>(128);
+    f.exit_process(2);
+    assert!(!live.changed(&f));
+    f.select_process(4).unwrap();
+    let before = f.pipe_generation();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [1023, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_ne!(f.pipe_generation(), before);
+    assert!(live.changed(&f));
+}
