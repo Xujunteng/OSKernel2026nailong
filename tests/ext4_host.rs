@@ -9,6 +9,8 @@ macro_rules! println {
 mod block;
 #[path = "../os/src/disk/ext4.rs"]
 mod ext4;
+#[path = "../os/src/disk/suite/ltp_device.rs"]
+mod ltp_device;
 #[path = "../os/src/disk/sector_cache.rs"]
 mod sector_cache;
 use ext4::{Error, Ext4, ReadAt};
@@ -4889,6 +4891,36 @@ impl ReadAt for BlockImage {
         Ok(())
     }
 }
+#[test]
+fn ltp_scratch_requires_writable_blank_media_and_complete_reads() {
+    use ltp_device::blank_scratch;
+    assert!(!blank_scratch(&mut Image(vec![0; 512])));
+    assert!(!blank_scratch(&mut BlockImage(Vec::new())));
+    assert!(!blank_scratch(&mut aux_image()));
+    let mut disk = BlockImage(vec![0; 65536 + 512]);
+    assert!(blank_scratch(&mut disk));
+    *disk.0.last_mut().unwrap() = 1;
+    assert!(!blank_scratch(&mut disk));
+
+    struct Broken;
+    impl ReadAt for Broken {
+        fn can_write(&self) -> bool {
+            true
+        }
+        fn size_bytes(&self) -> u64 {
+            65536 + 512
+        }
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+            if offset != 0 {
+                return Err(Error::Io);
+            }
+            out.fill(0);
+            Ok(())
+        }
+    }
+    assert!(!blank_scratch(&mut Broken));
+}
+
 fn aux_image() -> BlockImage {
     let mut bytes = vec![0; 4096];
     bytes[510..]
