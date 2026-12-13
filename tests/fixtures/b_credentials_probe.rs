@@ -93,6 +93,68 @@ fn res(id: usize) -> [u32; 3] {
     out
 }
 
+fn check_vfs_caps() {
+    const ADMIN: u32 = 1 << 21;
+    const MKNOD: u32 = 1 << 27;
+    let header = [0x20080522u32, 0];
+    let h = header.as_ptr() as usize;
+    let read = || {
+        let mut data = [0u32; 6];
+        check(call(90, h, data.as_mut_ptr() as usize, 0) == 0, 60);
+        data
+    };
+    let initial = read();
+    check(initial[0] & (ADMIN | MKNOD) == ADMIN | MKNOD, 61);
+    let effective = |bits: u32| {
+        let mut data = initial;
+        data[0] = bits;
+        check(
+            call(91, h, data.as_ptr() as usize, 0) == 0 && read() == data,
+            62,
+        );
+    };
+    let node = |path: &core::ffi::CStr, kind: usize, dev: usize| {
+        sys(33, [CWD, path.as_ptr() as usize, kind | 0o600, dev, 0, 0])
+    };
+    let dir = c"/tmp/cap-mount".as_ptr() as usize;
+    let mount = || call(40, 0, dir, c"tmpfs".as_ptr() as usize);
+    check(call(34, CWD, dir, 0o755) == 0, 63);
+    // Exercise each bit independently while the caller is still UID 0.
+    effective(MKNOD);
+    check(mount() == -1, 64);
+    check(node(c"/tmp/test-char", 0o020000, 0x103) == 0, 65);
+    check(node(c"/tmp/test-block", 0o060000, 0x801) == 0, 66);
+    effective(ADMIN);
+    check(mount() == 0, 67);
+    check(node(c"/tmp/denied-char", 0o020000, 0x103) == -1, 68);
+    check(node(c"/tmp/denied-block", 0o060000, 0x801) == -1, 69);
+    effective(0);
+    check(call(39, dir, 0, 0) == -1, 70);
+    check(node(c"/tmp/test-fifo", 0o010000, 0) == 0, 71);
+    effective(ADMIN);
+    check(call(39, dir, 0, 0) == 0, 72);
+    effective(initial[0]);
+    line(b"B_MOUNT_NODE_CAPS_PASS\n");
+    // A filesystem identity change drops MKNOD only from the effective set.
+    check(
+        call(151, 1001, 0, 0) == 0 && call(151, KEEP, 0, 0) == 1001,
+        73,
+    );
+    let changed = read();
+    let denied = node(c"/tmp/fsuid-char", 0o020000, 0x103);
+    if changed[0] & MKNOD != 0 && denied == 0 {
+        line(b"B_FSUID_RETAINED_MKNOD_CREATED_NODE\n");
+    }
+    check(
+        changed[0] & (ADMIN | MKNOD) == ADMIN && changed[1] == initial[1],
+        74,
+    );
+    check(denied == -1, 75);
+    check(call(151, 0, 0, 0) == 1001 && read() == initial, 76);
+    check(node(c"/tmp/fsuid-char", 0o020000, 0x103) == 0, 77);
+    line(b"B_FSUID_CAPS_PASS\n");
+}
+
 fn check_status() {
     let fd = call(56, CWD, c"/proc/self/status".as_ptr() as usize, 0);
     check(fd >= 0, 11);
@@ -164,6 +226,7 @@ extern "C" fn inspect(stack: *const usize) -> ! {
     if unsafe { stack.read() } == 2 {
         after_exec(stack);
     }
+    check_vfs_caps();
     check((174..=177).all(|id| get(id) == 0), 30);
     check(
         call(148, 0, 0, 0) == -14 && call(146, KEEP, 0, 0) == -22,
