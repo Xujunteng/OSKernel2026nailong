@@ -287,7 +287,7 @@ impl<'a> Program<'a> {
         path: &str,
         argv: &[&[u8]],
         envp: &[&[u8]],
-        stack_limit: usize,
+        (stack_limit, ids): (usize, [usize; 4]),
         image: &mut [u8],
         stack: &mut [u8],
     ) -> Result<UserStart, isize> {
@@ -296,7 +296,9 @@ impl<'a> Program<'a> {
             image,
             stack,
             bytes.next_multiple_of(PAGE),
-            |layout| layout.initial_exec_stack(path, argv, envp, bytes, crate::la::mm::PAGE_SIZE),
+            |layout| {
+                layout.initial_exec_stack(path, argv, envp, bytes, crate::la::mm::PAGE_SIZE, ids)
+            },
             |initial, stack| {
                 let Ok(()) = initial.write_exec_strings(path, argv, envp, |va, bytes| {
                     let offset = va - STACK_BASE;

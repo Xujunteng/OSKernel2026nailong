@@ -482,6 +482,7 @@ impl MemorySet {
                     argv0,
                     &argv,
                     &[],
+                    crate::linux_credentials::Credentials::ROOT.auxv(),
                     RV_DISK_STACK_SIZE,
                     read_interpreter,
                 )
@@ -527,6 +528,7 @@ impl MemorySet {
         path: &str,
         argv: &[&[u8]],
         envp: &[&[u8]],
+        ids: [usize; 4],
         stack_limit: usize,
         read_interpreter: impl FnOnce(&str) -> Result<&'a [u8], isize>,
     ) -> Result<(Self, usize, usize), isize> {
@@ -542,7 +544,7 @@ impl MemorySet {
             None
         };
         let stack = image
-            .initial_exec_stack(path, argv, envp, stack_limit, PAGE_SIZE)
+            .initial_exec_stack(path, argv, envp, stack_limit, PAGE_SIZE, ids)
             .and_then(|stack| {
                 stack.with_random(image.stack_bottom, crate::device_tree::exec_random())
             })

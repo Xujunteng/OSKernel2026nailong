@@ -29,12 +29,22 @@ impl FileState {
             let base = self.base(fs, old_fd, old)?;
             self.resolve(fs, base, old, flags & AT_SYMLINK_FOLLOW != 0)?
         };
+        let empty_source = old.is_empty();
         let new = U::path(new_ptr, &mut buffer)?;
         let (parent, name) = self.path_parent(fs, new_fd, new, true)?;
         if self.filesystem_id(source.inode) != self.filesystem_id(parent) {
             return Err(-18); // EXDEV
         }
         self.check_writable_parent(parent, true)?;
+        self.require(self.metadata(fs, parent)?, super::Access::Filesystem, 3)?;
+        if empty_source
+            && !self
+                .credentials
+                .capable(crate::linux_credentials::CAP_DAC_READ_SEARCH)
+            && source.uid != self.credentials.uid.fs
+        {
+            return Err(ENOENT);
+        }
         if fat::contains(parent) || source.is_directory() {
             return Err(-1); // EPERM
         }

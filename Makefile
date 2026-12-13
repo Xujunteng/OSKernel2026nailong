@@ -159,6 +159,8 @@ test: test-elf
 	build/kernel-log-tests
 	rustc --edition=2024 --test kernel/src/la/rtc.rs -o build/la-rtc-tests
 	build/la-rtc-tests
+	rustc --edition=2024 --test common/linux_accounts.rs -o build/linux-accounts-tests
+	build/linux-accounts-tests
 	rustc --edition=2024 --test common/linux_exec.rs -o build/linux-exec-tests
 	build/linux-exec-tests
 	rustc --edition=2024 --test common/linux_process_abi.rs -o build/linux-process-abi-tests

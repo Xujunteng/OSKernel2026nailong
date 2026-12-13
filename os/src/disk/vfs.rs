@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Filesystem and Linux fd operations shared by the suite runners.
 use super::ext4::{self, Ext4, Metadata, ReadAt};
+use crate::linux_credentials::{Access, Credentials};
 use core::{cell::RefCell, num::NonZeroU16, time::Duration};
+#[path = "../../../common/linux_accounts.rs"]
+mod accounts;
 #[path = "vfs/coredump.rs"]
 mod coredump;
 #[path = "vfs/dir_index.rs"]
@@ -148,6 +151,7 @@ const RESOLVE_KNOWN: u64 = RESOLVE_NO_XDEV
 
 #[derive(Clone, Copy)]
 struct ResolveOptions {
+    access: Access,
     flags: u64,
     anchor: u32,
 }
@@ -156,6 +160,7 @@ impl ResolveOptions {
     const NONE: Self = Self {
         flags: 0,
         anchor: 0,
+        access: Access::Filesystem,
     };
 }
 const PIPE_FIRST_INODE: u32 = unix::FIRST_INODE - (2 * MAX_OPEN_FILES) as u32;
@@ -371,6 +376,8 @@ enum MagicTarget {
 }
 
 pub(crate) struct FileState {
+    // The caller, not the owner of a shared descriptor table.
+    pub(crate) credentials: Credentials,
     workspace: Option<&'static str>,
     processes: [ProcessFiles; MAX_FILE_TABLES],
     slot_generations: [u8; MAX_FILE_TABLES],
@@ -401,6 +408,7 @@ pub(crate) struct FileState {
 impl FileState {
     pub(crate) const fn new(ram: &'static RamStorage) -> Self {
         Self {
+            credentials: Credentials::ROOT,
             processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
             slot_generations: [0; MAX_FILE_TABLES],
             active: 0,
@@ -574,7 +582,7 @@ impl FileState {
         cwd: u32,
         workspace: Option<&'static str>,
     ) -> core::result::Result<(), ext4::Error> {
-        self.start_with_config(fs, cwd, workspace, &[])
+        self.start_with_config(fs, cwd, workspace, accounts::ETC_FILES)
     }
 
     // Each item names one public file directly under /etc. Only a fresh
@@ -586,6 +594,7 @@ impl FileState {
         workspace: Option<&'static str>,
         files: &[(&[u8], &[u8])],
     ) -> core::result::Result<(), ext4::Error> {
+        self.credentials = Credentials::ROOT;
         self.directory_index.get_mut().invalidate();
         if workspace.is_some() && workspace == self.workspace {
             // Keep directory entries and file contents, but start the new case
@@ -785,7 +794,7 @@ impl FileState {
         cached: &mut Option<(u32, usize)>,
     ) -> Result<usize> {
         let file = self.resolve(fs, self.processes[self.active].cwd, path, true)?;
-        if !file.is_file() || file.mode & 0o111 == 0 {
+        if !file.is_file() || self.require(file, Access::Filesystem, 1).is_err() {
             return Err(-13); // EACCES
         }
         if file.size > output.len() as u64 {
@@ -1009,6 +1018,13 @@ impl FileState {
             36 => self.symlink_at::<U, R>(fs, a, b, c),
             37 => self.link_at::<U, R>(fs, a, b, c, d, e as u32),
             38 | 276 => self.rename::<U, R>(fs, a, b, c, d, if id == 38 { 0 } else { e }),
+            39 | 40
+                if !self
+                    .credentials
+                    .capable(crate::linux_credentials::CAP_SYS_ADMIN) =>
+            {
+                Err(-1)
+            }
             39 => self.unmount::<U, R>(fs, a, b),
             40 => self.mount::<U, R>(fs, a, b, c, d, e),
             43 => self
@@ -1594,7 +1610,15 @@ impl FileState {
                 if flags & O_PATH != 0 {
                     return Err(EBADF);
                 }
-                let mask = O_APPEND | O_NONBLOCK | O_ASYNC | O_DIRECT;
+                let mut mask = O_APPEND | O_NONBLOCK | O_ASYNC | O_DIRECT;
+                if let Object::Node(inode) = object {
+                    if arg & !flags & O_NOATIME != 0
+                        && !self.owns_or_capable(self.metadata(fs, inode)?.uid)
+                    {
+                        return Err(-1);
+                    }
+                    mask |= O_NOATIME;
+                }
                 if let Object::Node(inode) = object
                     && inode >= FIRST_INODE
                     && self.ram.borrow().is_append(inode)
@@ -1635,7 +1659,13 @@ impl FileState {
                     Object::Fifo(end) => end.queue,
                     _ => return Err(EINVAL),
                 };
-                self.pipes.resize(&self.ram.borrow(), index, arg)
+                self.pipes.resize(
+                    &self.ram.borrow(),
+                    index,
+                    arg,
+                    self.credentials
+                        .capable(crate::linux_credentials::CAP_SYS_RESOURCE),
+                )
             }
             F_GET_SEALS => {
                 if flags & O_PATH != 0 {
@@ -1724,6 +1754,7 @@ impl FileState {
             seals,
             U::realtime(),
         )?;
+        self.assign_owner(inode, self.credentials.gid.fs);
         let status = 2 | if flags & MFD_CLOEXEC != 0 {
             O_CLOEXEC
         } else {
@@ -1751,10 +1782,8 @@ impl FileState {
             self.proc_metadata(inode)
         } else if inode >= FIRST_INODE {
             self.ram.borrow().metadata(inode)
-        } else if let Some(file) = self.directory_index.borrow().cached_file(inode) {
-            Ok(file.metadata())
         } else {
-            fs.metadata(inode).map_err(errno)
+            self.directory_index.borrow_mut().metadata(fs, inode)
         }
     }
 
@@ -1880,6 +1909,20 @@ impl FileState {
         entries
     }
 
+    fn require(&self, node: Metadata, access: Access, mask: u32) -> Result<()> {
+        self.credentials
+            .allows(access, node.uid, node.gid, node.mode, mask)
+            .then_some(())
+            .ok_or(-13)
+    }
+
+    fn search(&self, node: Metadata, access: Access) -> Result<()> {
+        if !node.is_directory() {
+            return Err(ENOTDIR);
+        }
+        self.require(node, access, 1)
+    }
+
     fn resolve<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
@@ -1921,7 +1964,7 @@ impl FileState {
             None,
             None,
         )?;
-        if !meta.is_file() || meta.mode & 0o111 == 0 {
+        if !meta.is_file() || self.require(meta, Access::Filesystem, 1).is_err() {
             return Err(-13);
         }
         identity.inode = meta.inode;
@@ -1969,6 +2012,7 @@ impl FileState {
         } else {
             base
         };
+        let mut parent_meta = None;
         if let Some(expected_fs) = start_fs
             && self.filesystem_id(parent) != expected_fs
         {
@@ -1984,12 +2028,20 @@ impl FileState {
                 .map_or(len, |index| cursor + index);
             if end == cursor {
                 if end == len {
-                    let meta = self.metadata(fs, parent)?;
+                    let meta = match parent_meta {
+                        Some(meta) => meta,
+                        None => self.metadata(fs, parent)?,
+                    };
                     return meta.is_directory().then_some(meta).ok_or(ENOTDIR);
                 }
                 cursor += 1;
                 continue;
             }
+            let dir = match parent_meta {
+                Some(meta) => meta,
+                None => self.metadata(fs, parent)?,
+            };
+            self.search(dir, options.access)?;
             let name = &bytes[cursor..end];
             if name.len() > 255 {
                 return Err(ENAMETOOLONG);
@@ -1999,7 +2051,7 @@ impl FileState {
                     if beneath && parent == options.anchor {
                         return Err(EXDEV);
                     }
-                    self.metadata(fs, parent)?
+                    dir
                 } else {
                     self.lookup(fs, parent, name)?
                 };
@@ -2054,6 +2106,7 @@ impl FileState {
                         return self.metadata(fs, dir);
                     }
                     parent = dir;
+                    parent_meta = None;
                     cursor = end + 1;
                     continue;
                 }
@@ -2067,10 +2120,12 @@ impl FileState {
                                 return Err(EXDEV);
                             }
                             if end < len {
-                                if !self.metadata(fs, target)?.is_directory() {
+                                let target_meta = self.metadata(fs, target)?;
+                                if !target_meta.is_directory() {
                                     return Err(ENOTDIR);
                                 }
                                 parent = target;
+                                parent_meta = Some(target_meta);
                                 cursor = end + 1;
                                 continue;
                             }
@@ -2120,11 +2175,14 @@ impl FileState {
                         return Err(EXDEV);
                     }
                     parent = root_inode;
+                    parent_meta = None;
                     if let Some(expected_fs) = start_fs
                         && self.filesystem_id(parent) != expected_fs
                     {
                         return Err(EXDEV);
                     }
+                } else {
+                    parent_meta = Some(dir);
                 }
                 continue;
             }
@@ -2146,6 +2204,7 @@ impl FileState {
                 return Ok(meta);
             }
             parent = meta.inode;
+            parent_meta = Some(meta);
             cursor = end + 1;
         }
     }
@@ -2160,6 +2219,7 @@ impl FileState {
     ) -> Result<(u32, &'a [u8])> {
         let (parent, name) = self.path_parent(fs, fd, path, directory)?;
         self.check_writable_parent(parent, allow_fat)?;
+        self.require(self.metadata(fs, parent)?, Access::Filesystem, 3)?;
         Ok((parent, name))
     }
 
@@ -2184,9 +2244,7 @@ impl FileState {
         } else {
             self.resolve(fs, base, parent, true)?
         };
-        if !parent.is_directory() {
-            return Err(ENOTDIR);
-        }
+        self.search(parent, Access::Filesystem)?;
         if name.is_empty() || matches!(name, "." | "..") {
             return Err(if path.starts_with('/') && name.is_empty() {
                 EEXIST
@@ -2256,6 +2314,43 @@ impl FileState {
         }
     }
 
+    fn owns_or_capable(&self, uid: u32) -> bool {
+        self.credentials.uid.fs == uid
+            || self
+                .credentials
+                .capable(crate::linux_credentials::CAP_FOWNER)
+    }
+
+    fn in_group(&self, gid: u32) -> bool {
+        self.credentials.gid.fs == gid || self.credentials.groups().binary_search(&gid).is_ok()
+    }
+
+    fn creation(&self, parent: Metadata, mut mode: u16) -> (u16, u32) {
+        let mut gid = self.credentials.gid.fs;
+        if parent.mode & 0o2000 != 0 {
+            gid = parent.gid;
+            if mode & 0o170000 == 0o040000 {
+                mode |= 0o2000;
+            }
+        }
+        if mode & 0o170000 != 0o040000
+            && mode & 0o010 != 0
+            && !self.in_group(gid)
+            && !self
+                .credentials
+                .capable(crate::linux_credentials::CAP_FSETID)
+        {
+            mode &= !0o2000;
+        }
+        (mode & !self.processes[self.active].umask, gid)
+    }
+
+    fn assign_owner(&self, inode: u32, gid: u32) {
+        self.ram
+            .borrow_mut()
+            .initialize_owner(inode, self.credentials.uid.fs, gid);
+    }
+
     fn mkdir<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -2269,12 +2364,13 @@ impl FileState {
         match self.lookup(fs, parent, name) {
             Ok(_) => Err(EEXIST),
             Err(ENOENT) => {
-                let inode = self.ram.borrow_mut().add(
-                    parent,
-                    name,
-                    0o040000 | mode & 0o1777 & !self.processes[self.active].umask,
-                    U::realtime(),
-                )?;
+                let (mode, gid) =
+                    self.creation(self.metadata(fs, parent)?, 0o040000 | mode & 0o1777);
+                let inode = self
+                    .ram
+                    .borrow_mut()
+                    .add(parent, name, mode, U::realtime())?;
+                self.assign_owner(inode, gid);
                 self.notify_node_event(
                     inode,
                     parent,
@@ -2311,7 +2407,11 @@ impl FileState {
             Err(ENOENT) => (),
             Err(error) => return Err(error),
         }
-        self.add_symlink(parent, name, target)
+        let (_, gid) = self.creation(self.metadata(fs, parent)?, 0o120777);
+        self.add_symlink(parent, name, target)?;
+        let inode = self.ram.borrow().child(parent, name).ok_or(ENOENT)?;
+        self.assign_owner(inode, gid);
+        Ok(0)
     }
 
     fn add_symlink(&mut self, parent: u32, name: &[u8], target: &str) -> Result<usize> {
@@ -2336,6 +2436,16 @@ impl FileState {
         Ok(0)
     }
 
+    fn check_sticky(&self, parent: Metadata, victim: Metadata) -> Result<()> {
+        if parent.mode & 0o1000 != 0
+            && self.credentials.uid.fs != parent.uid
+            && !self.owns_or_capable(victim.uid)
+        {
+            return Err(-1);
+        }
+        Ok(())
+    }
+
     fn unlink<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -2355,6 +2465,7 @@ impl FileState {
         if meta.is_directory() != directory {
             return Err(if directory { ENOTDIR } else { EISDIR });
         }
+        self.check_sticky(self.metadata(fs, parent)?, meta)?;
         self.check_unmounted(meta.inode)?;
         if meta.inode < FIRST_INODE {
             return Err(EROFS);
@@ -2411,6 +2522,7 @@ impl FileState {
         if !meta.is_file() {
             return Err((if meta.is_directory() { EISDIR } else { EINVAL }).into());
         }
+        self.require(meta, Access::Filesystem, 2)?;
         self.break_lease::<U>(meta.inode, true, false)?;
         self.resize_node::<U, R>(fs, meta.inode, size as u64)?;
         Ok(0)
@@ -2697,6 +2809,7 @@ impl FileState {
         let options = ResolveOptions {
             flags: resolve,
             anchor: base,
+            access: Access::Filesystem,
         };
         if tmpfile {
             let fd = self.next_open_fd::<U>()?;
@@ -2707,13 +2820,16 @@ impl FileState {
             if procfs::is_proc(dir.inode) || fat::contains(dir.inode) || dir.inode == rtc::DEV {
                 return Err((-95).into()); // EOPNOTSUPP
             }
-            self.check_tmpfs_writable(dir.inode)?;
+            self.check_writable_parent(dir.inode, false)?;
+            self.require(dir, Access::Filesystem, 3)?;
+            let (mode, gid) = self.creation(dir, mode & 0o7777);
             let inode = self.ram.borrow_mut().add_tmpfile(
                 dir.inode,
-                mode & 0o7777 & !self.processes[self.active].umask,
+                mode,
                 flags & O_EXCL == 0,
                 U::realtime(),
             )?;
+            self.assign_owner(inode, gid);
             let status = flags & !(O_CREAT | O_EXCL | O_TRUNC);
             self.install(fd, Object::Node(inode), status);
             return Ok(fd);
@@ -2763,6 +2879,7 @@ impl FileState {
                     if name.len() > 255 {
                         return Err(ENAMETOOLONG.into());
                     }
+                    self.require(parent_meta, Access::Filesystem, 3)?;
                     self.check_writable_parent(parent_meta.inode, true)?;
                     (parent_meta.inode, name.as_bytes())
                 };
@@ -2776,14 +2893,14 @@ impl FileState {
                 let inode = if fat::contains(parent) {
                     self.mount.get_mut().create(fs.storage(), parent, name)?
                 } else {
-                    // Linux keeps the requested special bits when the caller
-                    // has the suite's root credentials. The file type is fixed.
-                    self.ram.borrow_mut().add(
-                        parent,
-                        name,
-                        0o100000 | mode & 0o7777 & !self.processes[self.active].umask,
-                        U::realtime(),
-                    )?
+                    let (mode, gid) =
+                        self.creation(self.metadata(fs, parent)?, 0o100000 | mode & 0o7777);
+                    let inode = self
+                        .ram
+                        .borrow_mut()
+                        .add(parent, name, mode, U::realtime())?;
+                    self.assign_owner(inode, gid);
+                    inode
                 };
                 resolved_name = OpenName::from_parts(parent, name);
                 (self.metadata(fs, inode)?, true)
@@ -2863,6 +2980,25 @@ impl FileState {
         }
         if file.is_directory() && flags & (3 | O_TRUNC | O_CREAT) != 0 {
             return Err(EISDIR.into());
+        }
+        if !created {
+            let mut mask = match flags & 3 {
+                0 => 4,
+                1 => 2,
+                _ => 6,
+            };
+            if flags & O_TRUNC != 0 && file.is_file() {
+                mask |= 2;
+            }
+            self.require(file, Access::Filesystem, mask)?;
+            if let Some(pid) = procfs::maps_pid(file.inode)
+                && !self.can_read_maps(pid)?
+            {
+                return Err((-13).into());
+            }
+            if flags & O_NOATIME != 0 && !self.owns_or_capable(file.uid) {
+                return Err((-1).into());
+            }
         }
         let status = flags & !(O_CREAT | O_EXCL | O_TRUNC);
         if file.mode & 0o170000 == fifo::S_IFIFO {
@@ -2945,6 +3081,7 @@ impl FileState {
         if !meta.is_directory() {
             return Err(ENOTDIR);
         }
+        self.search(meta, Access::Filesystem)?;
         let old = self.processes[self.active].cwd;
         self.processes[self.active].cwd = meta.inode;
         self.collect(old);
@@ -2960,6 +3097,7 @@ impl FileState {
         if !meta.is_directory() {
             return Err(ENOTDIR);
         }
+        self.search(meta, Access::Filesystem)?;
         let old = self.processes[self.active].cwd;
         self.processes[self.active].cwd = inode;
         self.collect(old);
@@ -2974,8 +3112,13 @@ impl FileState {
         if !directory.is_directory() {
             return Err(ENOTDIR);
         }
-        // Suite tasks currently use one privileged identity. A credential
-        // implementation must check directory search and CAP_SYS_CHROOT here.
+        self.search(directory, Access::Filesystem)?;
+        if !self
+            .credentials
+            .capable(crate::linux_credentials::CAP_SYS_CHROOT)
+        {
+            return Err(-1);
+        }
         let old_root = core::mem::replace(&mut self.processes[table].root, directory.inode);
         self.collect(old_root);
         Ok(0)
@@ -4172,10 +4315,17 @@ impl FileState {
         if mode & !(R_OK | W_OK | X_OK) != 0 || flags & !(LOOKUP_FLAGS | AT_EACCESS) != 0 {
             return Err(EINVAL);
         }
-        let node = self.metadata_at::<U, R>(fs, dirfd, path, flags & LOOKUP_FLAGS)?;
-        // The suite currently has identical real and effective root
-        // credentials. Root still requires an execute bit on non-directories.
-        if mode & X_OK != 0 && !node.is_directory() && node.mode & 0o111 == 0 {
+
+        let which = if flags & AT_EACCESS == 0 {
+            Access::Real
+        } else {
+            Access::Effective
+        };
+        let node = self.metadata_as::<U, R>(fs, dirfd, path, flags & LOOKUP_FLAGS, which)?;
+        if !self
+            .credentials
+            .allows(which, node.uid, node.gid, node.mode, mode)
+        {
             return Err(-13); // EACCES
         }
         // RAM is writable and ordinary lower directories accept new names in
@@ -4220,6 +4370,17 @@ impl FileState {
         path: usize,
         flags: usize,
     ) -> Result<Metadata> {
+        self.metadata_as::<U, R>(fs, fd, path, flags, Access::Filesystem)
+    }
+
+    fn metadata_as<U: User, R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        path: usize,
+        flags: usize,
+        access: Access,
+    ) -> Result<Metadata> {
         const NOFOLLOW: usize = 0x100;
         const EMPTY_PATH: usize = 0x1000;
         const NO_AUTOMOUNT: usize = 0x800;
@@ -4238,7 +4399,19 @@ impl FileState {
             return self.empty_path_metadata(fs, fd);
         }
         let base = self.base(fs, fd, path)?;
-        self.resolve(fs, base, path, flags & NOFOLLOW == 0)
+        self.resolve_entry(
+            fs,
+            base,
+            path,
+            flags & NOFOLLOW == 0,
+            ResolveOptions {
+                access,
+                ..ResolveOptions::NONE
+            },
+            None,
+            None,
+            None,
+        )
     }
 
     fn empty_path_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Metadata> {

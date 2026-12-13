@@ -180,6 +180,7 @@ impl Pipes {
         ram: &Ram,
         index: usize,
         requested: usize,
+        can_exceed_limit: bool,
     ) -> super::Result<usize> {
         // Linux round_pipe_size rejects values above 1 << 31 with EINVAL.
         if requested > (1usize << 31) {
@@ -192,6 +193,12 @@ impl Pipes {
             .filter(|&bytes| bytes <= (1usize << 31))
             .ok_or(EINVAL)?;
         let queue = &mut self.queues[index];
+        // The sysctl applies to growth only. A caller that dropped the
+        // capability may still shrink an existing oversized pipe.
+        if new_cap > queue.capacity && new_cap > super::procfs::pipe_max_size() && !can_exceed_limit
+        {
+            return Err(-1); // EPERM
+        }
         if new_cap < queue.count {
             return Err(EBUSY);
         }

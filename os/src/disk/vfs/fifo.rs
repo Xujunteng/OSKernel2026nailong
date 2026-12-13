@@ -37,10 +37,21 @@ impl FileState {
             Err(ENOENT) => (),
             Err(error) => return Err(error),
         }
-        self.ram.borrow_mut().add_device(
+        // Linux vfs_mknod() exempts character device 0:0 (WHITEOUT_DEV) from CAP_MKNOD.
+        let is_whiteout = kind == 0o020000 && device == 0;
+        if matches!(kind, 0o020000 | 0o060000)
+            && !is_whiteout
+            && !self
+                .credentials
+                .capable(crate::linux_credentials::CAP_MKNOD)
+        {
+            return Err(-1);
+        }
+        let (mode, gid) = self.creation(self.metadata(fs, parent)?, kind | mode & 0o7777);
+        let inode = self.ram.borrow_mut().add_device(
             parent,
             name,
-            kind | (mode & 0o7777 & !self.processes[self.active].umask),
+            mode,
             if matches!(kind, 0o020000 | 0o060000) {
                 device
             } else {
@@ -48,6 +59,16 @@ impl FileState {
             },
             U::realtime(),
         )?;
+        self.assign_owner(inode, gid);
+        self.notify_node_event(
+            inode,
+            parent,
+            Some(name),
+            super::inotify::IN_CREATE,
+            0,
+            false,
+            false,
+        );
         Ok(0)
     }
 

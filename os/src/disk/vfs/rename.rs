@@ -29,6 +29,7 @@ impl FileState {
         if !directory && old_path.ends_with('/') {
             return Err(ENOTDIR);
         }
+        self.check_sticky(self.metadata(fs, old_parent)?, source)?;
         self.check_unmounted(source.inode)?;
         if source.inode < FIRST_INODE {
             return Err(EROFS);
@@ -56,11 +57,15 @@ impl FileState {
             Err(ENOENT) => None,
             Err(error) => return Err(error),
         };
+        if old_parent != parent && directory {
+            self.require(source, super::Access::Filesystem, 2)?;
+        }
         if flags == RENAME_EXCHANGE {
             let target = target.ok_or(ENOENT)?;
             if !target.is_directory() && path.ends_with('/') {
                 return Err(ENOTDIR);
             }
+            self.check_sticky(self.metadata(fs, parent)?, target)?;
             self.check_unmounted(target.inode)?;
             if target.inode < FIRST_INODE {
                 return Err(EROFS);
@@ -80,6 +85,9 @@ impl FileState {
                     .check_rename_parent(source.inode, parent)?;
             }
             if target.is_directory() {
+                if old_parent != parent {
+                    self.require(target, super::Access::Filesystem, 2)?;
+                }
                 self.ram
                     .borrow()
                     .check_rename_parent(target.inode, old_parent)?;
@@ -102,6 +110,7 @@ impl FileState {
             if target.is_directory() != directory {
                 return Err(if directory { ENOTDIR } else { EISDIR });
             }
+            self.check_sticky(self.metadata(fs, parent)?, target)?;
             self.check_unmounted(target.inode)?;
             if target.inode < FIRST_INODE {
                 return Err(EROFS);

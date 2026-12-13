@@ -585,8 +585,6 @@ fn la_user_dispatch(
             process.pid as isize
         }
         173 => process.parent_pid as isize,
-        #[cfg(feature = "la-suite")]
-        174..=177 => 0, // Real and effective UID/GID match the suite's ELF auxv.
         _ => -38, // ENOSYS
     };
     TrapResult {

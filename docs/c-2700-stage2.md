@@ -524,3 +524,45 @@
 
 - 23C 收尾复查仍无 B 账号数据。待 B 提供单一的 passwd、group 和可选 nsswitch.conf 数据源，向 start_with_config 传入文件名与字节切片。没有启用默认账号或重复回放 B 的五题。
 - 29 仍缺 LTP_DEV 和可用的 OverlayFS 上层与 copy-up。辅助盘当前仅支持一个 VFAT 挂载，主盘禁止裸写。LA 来宾请从仓库外独立工作树构建，避免父子 Cargo 链接配置叠加。
+
+## 阶段二十三 B、C · 目录搜索和账号依赖
+
+- feat/c-vfs-credentials 从 #60 2dd2300 建立，25d8136 逐行复用 #54 至 6d1e91e。vfs.rs 在解析每个分量前调用 allows，access 与 AT_EACCESS 使用各自身份，普通路径、切换目录与执行使用文件系统身份。
+- directory_search_identity 宿主断言通过，覆盖拒绝后不泄露缺失项及 CAP_DAC_READ_SEARCH。#60 仍无账号数据，等待 B 的 passwd、group 和可选 NSS 字节切片，传给 start_with_config。下一步接入打开和创建。
+
+## 阶段二十四 A · open 与创建
+
+- #60 2dd2300 上的 vfs.rs、fifo.rs、ram.rs 接入目录写入和搜索、文件读写与截断、O_PATH、O_NOATIME、创建时 fsuid/fsgid、umask、SGID 继承。为设备 mknod 在 common/linux_credentials.rs 的既有能力集增加 CAP_MKNOD，供 B 评审。
+- creation_identity_and_open_dac 通过，包括用户读取公开配置、拒绝截断、拒绝创建设备和 SGID 继承。VFAT 仍使用挂载级属主。下一步 chmod/chown。
+
+## 阶段二十四 B · 元数据修改
+
+- #60 2dd2300 的 CAP_CHOWN、CAP_FOWNER、CAP_FSETID 接入 permissions.rs。先校验改属主和组权限，再复用 RAM 的 -1 保留、特殊位清理、ctime 和成功通知。保留 O_PATH、空路径和不跟随链接分支。
+- attribute_ownership 定向通过，覆盖拒绝、组范围、特殊位和能力。下一步 sticky 目录与硬链接。
+
+## 阶段二十四 C · 目录项
+
+- #60 2dd2300，vfs.rs、link.rs、rename.rs 检查写入与搜索、删除和覆盖的 sticky 限制、交换两端权限、跨目录移动子目录的写权限。保留原有卸链、打开引用和事件分派。
+- sticky_rename_and_unlink 通过，验证拒绝与 CAP_FOWNER、覆盖后旧 fd 存活。下一步 chroot 和 maps。
+
+## 阶段二十五 · chroot 和 maps
+
+- #60 2dd2300，vfs.rs 和 maps.rs 在替换根之前检查搜索和 CAP_SYS_CHROOT。沿用双架构已有的进程快照发布顺序，打开、采集前和读取时核对 can_read_maps，拒绝时跳过 VMA 采集。
+- chroot_maps_dac 通过，覆盖拒绝后根不变、自身 maps 和打开后降权。RV、LA official 离线 Clippy 通过。下一步转到 #59 隔离分支。
+
+## 阶段二十四 A、二十八补充 · 特权入口
+
+- #60 2dd2300，common/linux_credentials.rs 的既有能力集增加 CAP_SYS_ADMIN，vfs.rs 在 mount 和 umount 入口核对。F_SETFL 首次启用 O_NOATIME 与 open 共用属主或 CAP_FOWNER 检查。
+- mount_and_noatime_capabilities 通过，RV 与 LA official 离线 Clippy 通过。此分支未引入 #59，能力位扩展需 B 评审。
+
+## 阶段二十三 C · 系统账号
+
+在 feat/c-vfs-accounts 从 9b2d7aa 接续。bdeb867 保留 B #60 的 5103a3f 作者与出处，os/src/disk/vfs.rs 共享入口直接使用 common/linux_accounts.rs 的 ETC_FILES，并仅同步 c0eb7da 的配置安装顺序。新 RAM 工作区补齐缺少的完整文件，保留盘上条目和符号链接。未引入其他 #54 后续功能。
+
+tests/ext4_host.rs 的 account_workspace_dac 通过，覆盖两个账号及主组、0:0/0644、降权读写和删除、同工作区不重建、镜像字节不变。QEMU 9.2.1 默认固件串口为 OpenSBI v1.5.1（未使用宿主安装的 1.7）。pre-20250615 RV musl 原题 access01、getgid01、setfsgid01、setfsuid01、setresgid01 均 verified、退出 0，无 TFAIL/TBROK。证据在本地 build/c-accounts-5103a3f/rv/serial.log。未跑 LA 或 glibc，待 B 复核能力位与共享表接续。
+
+PR #66 反馈修复（基于 `b4c2d4b`）：
+- `a27032b`：在 `DirIndex` 增加只读 EXT4 inode 元数据缓存并在 `resolve_entry` 复用逐级目录 `Metadata`（保留逐级凭据搜索检查与卷切换失效），消除热缓存路径查询的 192 次重复读盘（该提交也可供 #64 合流复用）。
+- B #68（`b8562a3`）已将 `CAP_MKNOD` 纳入 `FS_CAPS`，核对与 C 侧 VFS 能力检查兼容，本分支不重复修改 `common/linux_credentials.rs`。
+- `5fd20ea`：对照 Linux v6.12 `vfs_mknod()`，在 `fifo.rs` 仅放行字符设备 0:0 的 whiteout 例外，普通字符/块设备与块设备 0:0 仍要求 `CAP_MKNOD`，补充 `mknod_whiteout_char_zero_does_not_require_cap_mknod`（置于文件中部以减少与 #64 的末尾冲突）。
+- `362ba8b`、`c8f8b19`、`f134705`：更新接入 `/etc/passwd` 与 `/etc/group` 后的根目录枚举与 `meminfo` 初始页数断言，并将 `vfs.rs` 中 `accounts` 模块排在 `coredump` 之前。定向宿主测试（5 项）、`make fmt`、`git diff --check` 与 RV `disk-suite` `cargo check` 通过。

@@ -206,6 +206,8 @@ pub(crate) struct ProcStat {
     pub threads: usize,
     pub start_ticks: u64,
     pub comm: [u8; 15],
+    pub credentials: super::Credentials,
+    pub dumpable: bool,
 }
 
 impl ProcStat {
@@ -219,6 +221,8 @@ impl ProcStat {
         threads: 0,
         start_ticks: 0,
         comm: [0; 15],
+        credentials: super::Credentials::ROOT,
+        dumpable: false,
     };
 
     pub(crate) fn command(path: &str) -> [u8; 15] {
@@ -282,8 +286,28 @@ impl ProcStat {
         };
         write!(
             out,
-            "\nState:\t{state}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nThreads:\t{}\n",
-            self.pid, self.pid, self.ppid, self.threads
+            "\nState:\t{state}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\n",
+            self.pid, self.pid, self.ppid
+        )
+        .unwrap();
+        let cred = &self.credentials;
+        for (key, ids) in [("Uid", cred.uid), ("Gid", cred.gid)] {
+            writeln!(
+                out,
+                "{key}:\t{}\t{}\t{}\t{}",
+                ids.real, ids.effective, ids.saved, ids.fs
+            )
+            .unwrap();
+        }
+        out.append(b"Groups:\t");
+        for group in cred.groups() {
+            write!(out, "{group} ").unwrap();
+        }
+        writeln!(out, "\nThreads:\t{}", self.threads).unwrap();
+        writeln!(
+            out,
+            "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}",
+            cred.inheritable, cred.permitted, cred.effective
         )
         .unwrap();
         out.len
@@ -691,7 +715,7 @@ impl Processes {
         if inode == DROP_CACHES {
             return Err(-13);
         }
-        let mut text = [0; 512]; // Bounded proc records, including one online CPU.
+        let mut text = [0; 1024]; // Includes all 32 supplementary IDs at ten digits each.
         let data = if matches!(
             inode,
             MEMINFO
@@ -1577,6 +1601,16 @@ impl FileState {
         };
     }
 
+    /// Consult the published target snapshot, not the thread reading procfs.
+    #[allow(dead_code)] // Consumer on C's /proc/<pid>/maps branch.
+    pub(crate) fn can_read_maps(&self, pid: u32) -> Result<bool> {
+        let target = &self.proc.task(pid)?.stat;
+        let same_group = self.processes[self.active].pid == pid as usize;
+        Ok(self
+            .credentials
+            .can_read_maps(&target.credentials, same_group, target.dumpable))
+    }
+
     #[cfg(target_arch = "riscv64")]
     pub(crate) fn publish_proc_stats(&mut self, stats: impl Iterator<Item = ProcStat>) {
         let mut slots = self.proc.tasks.iter_mut();
@@ -1641,6 +1675,17 @@ impl FileState {
         dest.stat.comm = src.stat.comm;
         dest.argv_len = src.argv_len;
         dest.argv[..src.argv_len].copy_from_slice(&src.argv[..src.argv_len]);
+    }
+
+    pub(crate) fn proc_credentials(
+        &mut self,
+        slot: usize,
+        credentials: super::Credentials,
+        dumpable: bool,
+    ) {
+        let stat = &mut self.proc.tasks[slot].stat;
+        stat.credentials = credentials;
+        stat.dumpable = dumpable;
     }
 
     pub(crate) fn proc_task(

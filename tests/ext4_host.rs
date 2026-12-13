@@ -252,6 +252,8 @@ fn directory_cursor_and_fast_symlink() {
     );
 }
 
+#[path = "../common/linux_credentials.rs"]
+mod linux_credentials;
 #[path = "../os/src/disk/vfs.rs"]
 mod vfs;
 
@@ -2241,7 +2243,7 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
             0
         );
     };
-    entries(root as usize, &[(b"proc", 4), (b"tmp", 4)]);
+    entries(root as usize, &[(b"proc", 4), (b"tmp", 4), (b"etc", 4)]);
     entries(
         dir as usize,
         &[
@@ -2364,6 +2366,27 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
     files.proc_task(0, (11, 1), (1, 1), (b'S', 1), 34, 9);
     files.proc_fork(0, 1);
     files.proc_task(1, (17, 11), (1, 1), (b'R', 3), 0, 53);
+    let mut target = linux_credentials::Credentials::ROOT;
+    target.uid = linux_credentials::Ids {
+        real: 1001,
+        effective: 1002,
+        saved: 1003,
+        fs: 1004,
+    };
+    target.gid = linux_credentials::Ids {
+        real: 101,
+        effective: 102,
+        saved: 103,
+        fs: 104,
+    };
+    target.effective = 0;
+    target.permitted = 0;
+    files.proc_credentials(1, target, false);
+    assert_eq!(files.can_read_maps(17), Ok(true)); // CAP_SYS_PTRACE
+    files.credentials = target;
+    assert_eq!(files.can_read_maps(17), Ok(false));
+    assert_eq!(files.can_read_maps(1234), Err(-2));
+    files.credentials = linux_credentials::Credentials::ROOT;
     HostUser::store(0, b"/proc/17/stat\0").unwrap();
     HostUser::store(40, b"/proc/17/cmdline\0").unwrap();
     HostUser::store(80, b"/proc/11/cmdline\0").unwrap();
@@ -2386,11 +2409,12 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
     );
     USER.with_borrow(|user| assert_eq!(&user[256..256 + inherited.len()], inherited));
 
-    let text =
-        b"Name:\tbusybox\nState:\tR (running)\nTgid:\t17\nPid:\t17\nPPid:\t11\nThreads:\t3\n";
+    let text = b"Name:\tbusybox\nState:\tR (running)\nTgid:\t17\nPid:\t17\nPPid:\t11\n\
+          Uid:\t1001\t1002\t1003\t1004\nGid:\t101\t102\t103\t104\nGroups:\t\nThreads:\t3\n\
+          CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n";
     assert_eq!(syscall(&mut files, 63, [status, 256, 7, 0, 0, 0]), 7);
     assert_eq!(
-        syscall(&mut files, 63, [status, 263, 128, 0, 0, 0]),
+        syscall(&mut files, 63, [status, 263, 240, 0, 0, 0]),
         (text.len() - 7) as isize
     );
     assert_eq!(syscall(&mut files, 63, [status, 256, 128, 0, 0, 0]), 0);
@@ -2468,16 +2492,34 @@ fn proc_meminfo_tracks_ram_file_pages_and_matches_sysinfo() {
     let mut image = sample();
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut files = LA_FILES.lock().unwrap_or_else(|err| err.into_inner());
+    files
+        .start_with_config(&mut fs, ext4::ROOT, None, &[])
+        .unwrap();
+    let empty = files.memory();
+    assert_eq!(
+        (empty.total - empty.free, empty.shared, empty.cached),
+        (2, 1, 1)
+    );
     files.reset(&mut fs, ext4::ROOT);
     let mut call =
         |files: &mut vfs::FileState, id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    let mut account_pages = 0usize;
+    for path in [b"/etc/passwd\0".as_slice(), b"/etc/group\0".as_slice()] {
+        HostUser::store(64, path).unwrap();
+        assert_eq!(call(&mut files, 79, [CWD, 64, 256, 0, 0, 0]), 0);
+        let size = USER.with_borrow(|user| u64::from_le_bytes(user[304..312].try_into().unwrap()));
+        assert!(size > 0);
+        account_pages += usize::try_from(size.div_ceil(4096)).unwrap();
+    }
+    assert_eq!(account_pages, 2);
     HostUser::store(0, b"/proc/meminfo\0").unwrap();
     HostUser::store(20, b"/proc\0").unwrap();
     HostUser::store(32, b"temporary\0").unwrap();
     let before = files.memory();
+    assert_eq!(before.free, empty.free - account_pages);
     assert_eq!(
         (before.total - before.free, before.shared, before.cached),
-        (2, 1, 1)
+        (2 + account_pages, 1 + account_pages, 1 + account_pages)
     );
     let dir = call(&mut files, 56, [CWD, 20, 0o200000, 0, 0, 0]);
     assert!(dir >= 0);
@@ -2540,6 +2582,17 @@ fn proc_meminfo_tracks_ram_file_pages_and_matches_sysinfo() {
     assert_eq!(
         (after.free, after.shared, after.cached),
         (before.free, before.shared, before.cached)
+    );
+    files.reset(&mut fs, ext4::ROOT);
+    let reinitialized = files.memory();
+    assert_eq!(
+        (
+            reinitialized.total,
+            reinitialized.free,
+            reinitialized.shared,
+            reinitialized.cached
+        ),
+        (before.total, before.free, before.shared, before.cached)
     );
 }
 
@@ -2999,6 +3052,35 @@ fn fifo_poll_tracks_each_open_and_preserves_data_until_the_last_close() {
     assert_eq!(call(56, cwd, 8, 0o4001), 4);
     assert_eq!(call(57, 3, 0, 0), 0);
     assert_eq!(call(64, 4, 16, 3), -32);
+}
+
+#[test]
+fn pipe_growth_uses_the_callers_effective_resource_capability() {
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 59, [200, 0, 0, 0, 0, 0]),
+        0
+    );
+    let mut resize = |files: &mut vfs::FileState, size| {
+        files.syscall::<HostUser, _>(&mut fs, 25, [3, 1031, size, 0, 0, 0])
+    };
+    let limit = 1usize << 20;
+    files.credentials.effective &= !linux_credentials::CAP_SYS_RESOURCE;
+    assert_eq!(resize(&mut files, limit), limit as isize);
+    assert_eq!(resize(&mut files, limit + 1), -1);
+    assert_eq!(resize(&mut files, (1usize << 31) + 1), -22);
+    files.credentials.effective |= linux_credentials::CAP_SYS_RESOURCE;
+    assert_eq!(resize(&mut files, 4 * limit), (4 * limit) as isize);
+    files.credentials.effective &= !linux_credentials::CAP_SYS_RESOURCE;
+    assert_eq!(resize(&mut files, limit + 1), (2 * limit) as isize);
+    assert_eq!(resize(&mut files, 4 * limit), -1);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 25, [4, 1032, 0, 0, 0, 0]),
+        (2 * limit) as isize
+    );
 }
 
 #[test]
@@ -4967,5 +5049,319 @@ fn config_keeps_lower_entries_and_rejects_invalid_parent() {
     let n = call(61, [5, 256, 512, 0, 0, 0]);
     assert!(n > 0);
     USER.with_borrow(|m| assert!(m[256..256 + n as usize].windows(4).any(|w| w == b"new\0")));
+    assert_eq!(image.0, original);
+}
+
+#[test]
+fn directory_search_identity() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/private\0").unwrap();
+    HostUser::store(64, b"/tmp/private/absent\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 34, [cwd, 16, 0o700, 0, 0, 0]),
+        0
+    );
+    files.credentials.uid.real = 100;
+    files.credentials.uid.fs = 100;
+    files.credentials.effective = 0;
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 48, [cwd, 64, 0, 0, 0, 0]),
+        -13
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 439, [cwd, 64, 0, 512, 0, 0]),
+        -2
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 79, [cwd, 64, 256, 0, 0, 0]),
+        -13
+    );
+    files.credentials.effective = linux_credentials::CAP_DAC_READ_SEARCH;
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 79, [cwd, 64, 256, 0, 0, 0]),
+        -2
+    );
+}
+
+#[test]
+fn creation_identity_and_open_dac() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_with_config(&mut fs, ext4::ROOT, None, &[(b"demo", b"abc")])
+        .unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp\0").unwrap();
+    HostUser::store(32, b"/tmp/private\0").unwrap();
+    HostUser::store(64, b"/etc/demo\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(54, [cwd, 16, 0, 72, 0, 0]), 0);
+    assert_eq!(call!(53, [cwd, 16, 0o3777, 0, 0, 0]), 0);
+    f.credentials.uid.fs = 51;
+    f.credentials.gid.fs = 61;
+    f.credentials.effective = 0;
+    assert_eq!(call!(33, [cwd, 32, 0o60600, 0, 0, 0]), -1);
+    assert_eq!(call!(56, [cwd, 32, 66, 0, 0, 0]), 3);
+    assert_eq!(call!(80, [3, 256, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(&m[280..284], &51u32.to_le_bytes());
+        assert_eq!(&m[284..288], &72u32.to_le_bytes());
+    });
+    assert_eq!(call!(56, [cwd, 32, 0, 0, 0, 0]), -13);
+    assert_eq!(call!(56, [cwd, 32, 0o10000000, 0, 0, 0]), 4);
+    assert_eq!(call!(56, [cwd, 64, 0o1000000, 0, 0, 0]), -1);
+    assert_eq!(call!(56, [cwd, 64, 512, 0, 0, 0]), -13);
+    assert_eq!(call!(56, [cwd, 64, 0, 0, 0, 0]), 5);
+    assert_eq!(call!(63, [5, 512, 8, 0, 0, 0]), 3);
+}
+
+#[test]
+fn mknod_whiteout_char_zero_does_not_require_cap_mknod() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/chr\0").unwrap();
+    HostUser::store(32, b"/tmp/blk\0").unwrap();
+    HostUser::store(48, b"/tmp/blk0\0").unwrap();
+    HostUser::store(64, b"/tmp/whiteout\0").unwrap();
+    HostUser::store(80, b"/etc/whiteout\0").unwrap();
+    HostUser::store(96, b"/tmp/pipe\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    f.credentials.uid.fs = 51;
+    f.credentials.gid.fs = 61;
+    f.credentials.effective = 0;
+    // Ordinary char/block devices and block device 0:0 still require CAP_MKNOD.
+    assert_eq!(call!(33, [cwd, 16, 0o020600, 0x103, 0, 0]), -1);
+    assert_eq!(call!(33, [cwd, 32, 0o060600, 0x801, 0, 0]), -1);
+    assert_eq!(call!(33, [cwd, 48, 0o060600, 0, 0, 0]), -1);
+    // Character device 0:0 (whiteout) is exempt from CAP_MKNOD, while keeping
+    // parent DAC, EEXIST, ownership, and device metadata intact.
+    assert_eq!(call!(33, [cwd, 64, 0o020600, 0, 0, 0]), 0);
+    assert_eq!(call!(33, [cwd, 64, 0o020600, 0, 0, 0]), -17);
+    assert_eq!(call!(79, [cwd, 64, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(&m[272..276], &0o020600u32.to_le_bytes());
+        assert_eq!(&m[280..284], &51u32.to_le_bytes());
+        assert_eq!(&m[284..288], &61u32.to_le_bytes());
+        assert_eq!(&m[288..296], &0u64.to_le_bytes());
+    });
+    assert_eq!(call!(33, [cwd, 80, 0o020600, 0, 0, 0]), -13);
+    assert_eq!(call!(33, [cwd, 96, 0o010600, 0, 0, 0]), 0);
+    // With CAP_MKNOD, ordinary char/block devices and block 0:0 succeed.
+    f.credentials.effective = linux_credentials::CAP_MKNOD;
+    assert_eq!(call!(33, [cwd, 16, 0o020600, 0x103, 0, 0]), 0);
+    assert_eq!(call!(33, [cwd, 32, 0o060600, 0x801, 0, 0]), 0);
+    assert_eq!(call!(33, [cwd, 48, 0o060600, 0, 0, 0]), 0);
+}
+
+#[test]
+fn attribute_ownership() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/a\0").unwrap();
+    HostUser::store(32, b"/tmp/b\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(56, [cwd, 16, 66, 0o777, 0, 0]), 3);
+    f.credentials.uid.fs = 51;
+    f.credentials.gid.fs = 61;
+    f.credentials.effective = 0;
+    assert_eq!(call!(52, [3, 0, 0, 0, 0, 0]), -1);
+    assert_eq!(call!(55, [3, 51, 61, 0, 0, 0]), -1);
+    f.credentials.effective = linux_credentials::CAP_CHOWN;
+    assert_eq!(call!(55, [3, 51, 73, 0, 0, 0]), 0);
+    f.credentials.effective = 0;
+    assert_eq!(call!(52, [3, 0o6755, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(55, [3, usize::MAX, 88, 0, 0, 0]), -1);
+    assert_eq!(call!(80, [3, 256, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|m| assert_eq!(&m[272..276], &0o104755u32.to_le_bytes()));
+    assert_eq!(call!(55, [3, usize::MAX, 61, 0, 0, 0]), 0);
+    assert_eq!(call!(80, [3, 256, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|m| assert_eq!(&m[272..276], &0o100755u32.to_le_bytes()));
+}
+
+#[test]
+fn sticky_rename_and_unlink() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/a\0").unwrap();
+    HostUser::store(32, b"/tmp/b\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(56, [cwd, 16, 66, 0o777, 0, 0]), 3);
+    f.credentials.uid.fs = 51;
+    f.credentials.gid.fs = 61;
+    f.credentials.effective = 0;
+    assert_eq!(call!(56, [cwd, 32, 66, 0o600, 0, 0]), 4);
+    assert_eq!(call!(35, [cwd, 16, 0, 0, 0, 0]), -1);
+    assert_eq!(call!(276, [cwd, 32, cwd, 16, 0, 0]), -1);
+    assert_eq!(call!(276, [cwd, 16, cwd, 32, 2, 0]), -1);
+    f.credentials.effective = linux_credentials::CAP_FOWNER;
+    assert_eq!(call!(276, [cwd, 32, cwd, 16, 0, 0]), 0);
+    assert_eq!(call!(80, [3, 256, 0, 0, 0, 0]), 0);
+    f.credentials.effective = 0;
+    assert_eq!(call!(35, [cwd, 16, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn chroot_maps_dac() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/a\0").unwrap();
+    HostUser::store(32, b"/tmp/b\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(56, [cwd, 16, 66, 0o777, 0, 0]), 3);
+    f.credentials.uid.fs = 51;
+    f.credentials.gid.fs = 61;
+    f.credentials.effective = 0;
+    HostUser::store(64, b"/tmp\0").unwrap();
+    assert_eq!(call!(51, [64, 0, 0, 0, 0, 0]), -1);
+    assert_eq!(call!(79, [cwd, 16, 256, 0, 0, 0]), 0);
+    f.select_process(11).unwrap();
+    f.fork_process(11, 17).unwrap();
+    f.proc_task(0, (11, 1), (1, 1), (b'R', 1), 0, 0);
+    f.proc_task(1, (17, 11), (1, 1), (b'R', 1), 0, 0);
+    f.proc_credentials(1, linux_credentials::Credentials::ROOT, false);
+    HostUser::store(96, b"/proc/17/maps\0").unwrap();
+    HostUser::store(128, b"/proc/self/maps\0").unwrap();
+    assert_eq!(call!(56, [cwd, 96, 0, 0, 0, 0]), -13);
+    assert_eq!(call!(56, [cwd, 128, 0, 0, 0, 0]), 4);
+    f.credentials = linux_credentials::Credentials::ROOT;
+    assert_eq!(call!(56, [cwd, 96, 0, 0, 0, 0]), 5);
+    f.credentials.effective = 0;
+    assert_eq!(call!(63, [5, 256, 32, 0, 0, 0]), -13);
+}
+
+#[test]
+fn mount_and_noatime_capabilities() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/a\0").unwrap();
+    HostUser::store(32, b"/tmp/b\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(56, [cwd, 16, 66, 0o777, 0, 0]), 3);
+    f.credentials.uid.fs = 51;
+    f.credentials.gid.fs = 61;
+    f.credentials.effective = 0;
+    HostUser::store(64, b"tmpfs\0").unwrap();
+    assert_eq!(call!(34, [cwd, 32, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [0, 32, 64, 0, 0, 0]), -1);
+    assert_eq!(call!(25, [3, 4, 0o1000000, 0, 0, 0]), -1);
+    f.credentials.effective = linux_credentials::CAP_SYS_ADMIN;
+    assert_eq!(call!(40, [0, 32, 64, 0, 0, 0]), 0);
+    f.credentials.effective = linux_credentials::CAP_FOWNER;
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), -1);
+    assert_eq!(call!(25, [3, 4, 0o1000000, 0, 0, 0]), 0);
+    assert_ne!(call!(25, [3, 3, 0, 0, 0, 0]) & 0o1000000, 0);
+    f.credentials.effective = linux_credentials::CAP_SYS_ADMIN;
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn account_workspace_dac() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let original = image.0.clone();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let cwd = -100isize as usize;
+    let ws = Some("accounts");
+    f.start_case(&mut fs, ext4::ROOT, ws).unwrap();
+    f.credentials.uid.fs = 65534;
+    f.credentials.gid.fs = 65534;
+    f.credentials.effective = 0;
+    for (name, fields) in [("passwd", 7), ("group", 4)] {
+        HostUser::store(16, format!("/etc/{name}\0").as_bytes()).unwrap();
+        let mut call = |id, args| f.syscall::<HostUser, _>(&mut fs, id, args);
+        assert_eq!(call(56, [cwd, 16, 513, 0, 0, 0]), -13);
+        assert_eq!(call(35, [cwd, 16, 0, 0, 0, 0]), -13);
+        assert_eq!(call(56, [cwd, 16, 0, 0, 0, 0]), 3);
+        assert_eq!(call(80, [3, 256, 0, 0, 0, 0]), 0);
+        let n = call(63, [3, 512, 256, 0, 0, 0]);
+        assert!(n > 0);
+        USER.with_borrow(|m| {
+            assert_eq!(&m[272..276], &0o100644u32.to_le_bytes());
+            assert_eq!(&m[280..288], &[0; 8]);
+            let text = std::str::from_utf8(&m[512..512 + n as usize]).unwrap();
+            for (user, id) in [("root", "0"), ("nobody", "65534")] {
+                let row = text
+                    .lines()
+                    .find(|r| r.split(':').next() == Some(user))
+                    .unwrap();
+                let columns: Vec<_> = row.split(':').collect();
+                assert_eq!(columns.len(), fields);
+                assert_eq!(columns[2], id);
+                if fields == 7 {
+                    assert_eq!(columns[3], id);
+                }
+            }
+        });
+        assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
+    }
+    f.credentials = linux_credentials::Credentials::ROOT;
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 35, [cwd, 16, 0, 0, 0, 0]),
+        0
+    );
+    f.start_case(&mut fs, ext4::ROOT, ws).unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 16, 0, 0, 0, 0]),
+        -2
+    );
     assert_eq!(image.0, original);
 }

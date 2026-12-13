@@ -83,6 +83,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         let identity = disk::exec_identity(exe.path)?;
         let mut interpreter = None;
         let (program, scratch) = buffer.split_at_mut(exe.size);
+        let ids = task.credentials.exclusive_access().auxv();
         let (image, sp, entry) = exe.with_argv(argv, |args| {
             // AT_EXECFN names the original executable, also for scripts.
             crate::mm::MemorySet::from_linux_exec(
@@ -90,6 +91,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
                 path,
                 args,
                 envp,
+                ids,
                 rlimit::stack_soft_limit(),
                 |name| read_interpreter(name, scratch, &mut interpreter),
             )
@@ -98,6 +100,10 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         robust::cleanup(&task);
         task.replace_image(image, sp, entry);
         task.inner_exclusive_access().comm = disk::ProcStat::command(path);
+        let mut credentials = task.credentials.exclusive_access();
+        credentials.after_exec();
+        task.inner_exclusive_access().dumpable = credentials.normal_dumpability();
+        drop(credentials);
         task.membership.did_exec();
         disk::commit_exec(identity, interpreter);
         Ok(())
@@ -128,6 +134,38 @@ impl Run {
             .cloned()
             .expect("live thread group leader")
     }
+}
+
+pub(crate) fn credentials(id: usize, args: [usize; 6]) -> isize {
+    let task = current_task().expect("credential syscall from a suite task");
+    // Never hold a task borrow while copying through a user mapping.
+    let mut cred = *task.credentials.exclusive_access();
+    let result = cred.syscall(
+        id,
+        args,
+        task.getpid(),
+        disk::load_user_bytes,
+        |ptr, bytes| {
+            crate::mm::copy_to_user(super::current_user_token(), ptr as *mut u8, bytes).ok_or(-14)
+        },
+        |tid| {
+            let run = RUN.exclusive_access();
+            if tid == run.pid.0 {
+                return Some(crate::linux_credentials::Credentials::ROOT);
+            }
+            run.visible_tasks()
+                .find(|t| t.getpid() == tid)
+                .map(|t| *t.credentials.exclusive_access())
+        },
+    );
+    if result.is_ok() {
+        let mut current = task.credentials.exclusive_access();
+        if cred.invalidates_dumpability(&current) {
+            current_leader().inner_exclusive_access().dumpable = false;
+        }
+        *current = cred;
+    }
+    result.unwrap_or_else(|e| e)
 }
 
 pub(crate) fn current_leader() -> Arc<TaskControlBlock> {
