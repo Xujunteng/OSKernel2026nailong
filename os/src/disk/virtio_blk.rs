@@ -55,19 +55,19 @@ struct Dma {
     status: u8,
 }
 
-const EMPTY_DMA: Dma = Dma {
-    queue: [0; 8192],
-    request: Request {
-        kind: 0,
-        reserved: 0,
-        sector: 0,
-    },
-    data: [0; MAX_TRANSFER_BYTES],
-    status: 0xff,
-};
-
-static mut DMA: [Dma; DEVICES] = [EMPTY_DMA, EMPTY_DMA];
-static mut CACHE: [SectorCache; DEVICES] = [SectorCache::new(), SectorCache::new()];
+static mut DMA: [Dma; DEVICES] = [const {
+    Dma {
+        queue: [0; 8192],
+        request: Request {
+            kind: 0,
+            reserved: 0,
+            sector: 0,
+        },
+        data: [0; MAX_TRANSFER_BYTES],
+        status: 0xff,
+    }
+}; DEVICES];
+static mut CACHE: [SectorCache; DEVICES] = [const { SectorCache::new() }; DEVICES];
 
 pub struct BlockDevice {
     base: usize,
