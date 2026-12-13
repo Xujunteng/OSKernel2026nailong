@@ -7672,3 +7672,27 @@ fn stage46_fsconfig() {
         assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
     }
 }
+
+#[test]
+fn stage47_fsmount() {
+    use vfs::User;
+    stage4_case("detached", |call| {
+        HostUser::store(16, b"tmpfs\0").unwrap();
+        let table = stage4_text(call, b"/proc/self/mountinfo\0");
+        for _ in 0..10 {
+            assert_eq!(call(430, [16, 0, 0, 0, 0, 0]), 3);
+            assert_eq!(call(432, [3, 0, 0, 0, 0, 0]), -16);
+            assert_eq!(call(431, [3, 6, 0, 0, 0, 0]), 0);
+            assert_eq!(call(432, [3, 0, 0x30, 0, 0, 0]), -22);
+            assert_eq!(call(432, [3, 1, 1, 0, 0, 0]), 4);
+            assert_eq!(call(432, [3, 0, 0, 0, 0, 0]), -16);
+            assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(call(25, [4, 1, 0, 0, 0, 0]), 1);
+            assert_eq!(call(44, [4, 256, 0, 0, 0, 0]), 0);
+            assert_eq!(user_word(256), 0x01021994);
+            assert_eq!(user_word(336) & 1, 1);
+            assert_eq!(stage4_text(call, b"/proc/self/mountinfo\0"), table);
+            assert_eq!(call(57, [4, 0, 0, 0, 0, 0]), 0);
+        }
+    });
+}

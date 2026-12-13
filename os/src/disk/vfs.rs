@@ -1171,7 +1171,7 @@ impl FileState {
                 | 279
                 | 285..=287
                 | 291
-                | 430..=431
+                | 430..=432
                 | 436..=437
                 | 439
                 | 441
@@ -1376,6 +1376,7 @@ impl FileState {
             57 => self.close(a as i32 as isize as usize).map(|()| 0),
             430 => self.fsopen::<U>(a, b as u32),
             431 => self.fsconfig::<U>(a as u32 as usize, b as u32, c, d, e as i32),
+            432 => self.fsmount::<U>(a as u32 as usize, b as u32, c as u32),
             436 => self.close_range(a as u32, b as u32, c as u32),
             59 => self.pipe::<U>(a, b),
             61 => self.getdents::<U, R>(fs, a, b, c),
@@ -1674,6 +1675,7 @@ impl FileState {
         file.references -= 1;
         if file.references == 0 {
             let object = file.object;
+            let mount = file.mount;
             let flags = file.flags;
             let locked = file.advisory_lock != AdvisoryLock::Unlocked;
             let leased = self.leases.release_slot(slot);
@@ -1750,6 +1752,7 @@ impl FileState {
                 }
                 Object::Stdin | Object::Console => {}
             }
+            self.release_detached(mount);
         }
         Ok(())
     }
@@ -2257,6 +2260,9 @@ impl FileState {
     ) -> Result<Located> {
         if name == b".." {
             while let Some(m) = self.instance_at_root(parent) {
+                if m.detached() {
+                    return self.located(fs, parent);
+                }
                 parent = m.covered;
             }
         }
@@ -3680,6 +3686,9 @@ impl FileState {
         let mut cursor = result.len() - 1;
         while at != root && at != ROOT_PATH {
             if let Some(m) = self.instance_at_root(at) {
+                if m.detached() {
+                    break;
+                }
                 at = m.covered;
                 if let Some((_, name)) = &m.file_names {
                     let len = name.len as usize;

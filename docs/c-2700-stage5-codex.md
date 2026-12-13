@@ -15,3 +15,7 @@ VFS、fs_context.rs、procfs.rs 使用按需分配的上下文和共享打开描
 ## 46 实现 fsconfig 与 tmpfs 创建状态转换
 
 VFS、fs_context.rs、mount.rs 共用类型化选项和实际 RAM 根分配。支持 source、ro/rw、size、mode、uid、gid 与 CREATE/CREATE_EXCL。tmpfs 不支持二进制、路径、fd 参数和重配置，明确报错。stage46_fsconfig 通过，覆盖错误 fd、参数、容量溢出及连续十轮创建、重复创建拒绝和关闭。接续 fsmount。
+
+## 47 实现 fsmount 和未附着挂载
+
+VFS、fs_context.rs、mount.rs、mount_api.rs 使用独立 ID、无父挂载的 Instance 和 O_PATH fd。先预留资源再移交所有权，关闭上下文不销毁挂载。stage47_fsmount 十轮通过，覆盖提前挂载拒绝、冲突时间属性、关闭上下文、CLOEXEC、fstatfs、mountinfo 隐藏及末次关闭回收。下一步附着。

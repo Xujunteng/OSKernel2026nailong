@@ -14,6 +14,7 @@ pub(super) struct FsContext {
 enum Phase {
     Configuring,
     Created(u32),
+    Mounted,
 }
 
 #[derive(Clone, Copy)]
@@ -206,5 +207,20 @@ impl FileState {
             _ => return Err(-95),
         }
         Ok(0)
+    }
+}
+
+impl FileState {
+    pub(super) fn fsmount<U: User>(&mut self, fd: usize, flags: u32, attrs: u32) -> Result<usize> {
+        if flags & !1 != 0 {
+            return Err(EINVAL);
+        }
+        let index = self.context_index(fd)?;
+        let Phase::Created(root) = self.contexts[index].phase else {
+            return Err(super::EBUSY);
+        };
+        let mount_fd = self.tmpfs_descriptor::<U>(root, flags == 1, attrs)?;
+        self.contexts[index].phase = Phase::Mounted;
+        Ok(mount_fd)
     }
 }

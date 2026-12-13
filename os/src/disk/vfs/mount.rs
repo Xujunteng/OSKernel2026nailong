@@ -8,6 +8,9 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use procfs::ProcOutput;
 
+#[path = "mount_api.rs"]
+mod mount_api;
+
 const MS_RDONLY: usize = 1;
 const MS_MOVE: usize = 8192;
 const MS_PRIVATE: usize = 1 << 18;
@@ -36,8 +39,14 @@ pub(super) struct Instance {
 }
 
 impl Instance {
+    // Zero is never a mount ID. No dentry covers this instance yet.
+    pub(super) fn detached(&self) -> bool {
+        self.covered.mount == 0
+    }
+
     pub(super) fn covers(&self, path: super::PathRef, parent: u32, name: &[u8]) -> bool {
-        self.covered == path
+        !self.detached()
+            && self.covered == path
             && self.file_names.as_ref().is_none_or(|(_, entry)| {
                 entry.parent == parent && &entry.name[..entry.len as usize] == name
             })
@@ -704,7 +713,27 @@ impl FileState {
         let mut path = [0; MAX_PATH];
         let cwd = self.processes[self.active].cwd;
         let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
-        let instance = self.instance_at_root(target.path()).ok_or(EINVAL)?;
+        self.release_instance(target.path(), |mount| mount.flush(fs.storage()))
+    }
+
+    pub(super) fn release_detached(&mut self, id: u32) {
+        if let Some(m) = self.instances.iter().find(|m| m.id == id && m.detached()) {
+            let _ = self.release_instance(
+                super::PathRef {
+                    inode: m.root,
+                    mount: id,
+                },
+                |_| Err(EBUSY),
+            );
+        }
+    }
+
+    fn release_instance(
+        &mut self,
+        target: super::PathRef,
+        flush: impl FnOnce(&mut fat::Mount) -> Result<()>,
+    ) -> Result<usize> {
+        let instance = self.instance_at_root(target).ok_or(EINVAL)?;
         if self.instance_busy(instance.id) {
             return Err(EBUSY);
         }
@@ -780,7 +809,7 @@ impl FileState {
         {
             return Err(EBUSY);
         }
-        self.mount.get_mut().flush(fs.storage())?;
+        flush(self.mount.get_mut())?;
         self.notify_unmount_fs(fat::FIRST);
         self.mount.get_mut().clear();
         self.instances.retain(|m| m.id != target.mount);
@@ -882,7 +911,7 @@ impl FileState {
             let views = fixed_id.map(|id| (id, 1, mount.root)).into_iter().chain(
                 self.instances
                     .iter()
-                    .filter(|m| m.fs_root == mount.root)
+                    .filter(|m| !m.detached() && m.fs_root == mount.root)
                     .map(|m| (m.id, m.covered.mount, m.root)),
             );
             for (id, parent, inode) in views {
