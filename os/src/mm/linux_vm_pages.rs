@@ -324,14 +324,17 @@ impl UserPages {
         range: Range<usize>,
         prot: u8,
     ) -> Result<(), isize> {
-        if prot & 2 != 0
+        if prot & 6 != 0
             && self
                 .entries
                 .iter()
                 .filter(|page| range.contains(&page.addr))
                 .any(|page| match &page.backing {
-                    Backing::File(f) => !f[0].file.0.may_write,
-                    Backing::Sysv { writable, .. } => !writable,
+                    Backing::File(f) => {
+                        let source = &f[0].file.0;
+                        (prot & 2 != 0 && !source.may_write) || (prot & 4 != 0 && !source.may_exec)
+                    }
+                    Backing::Sysv { writable, .. } => prot & 2 != 0 && !writable,
                     _ => false,
                 })
         {
@@ -386,7 +389,7 @@ impl UserPages {
         fresh.try_reserve_exact(count).map_err(|_| ENOMEM)?;
         self.entries.try_reserve(count).map_err(|_| ENOMEM)?;
         if let Some(file) = file {
-            let source = Arc::new(MappedNode::open(file.fd, file.shared, prot & 2 != 0)?);
+            let source = Arc::new(MappedNode::open(file.fd, file.shared, prot)?);
             for index in 0..count {
                 let offset = file.offset + index * PAGE;
                 fresh.push(Backing::File(MappedPage::reserve(

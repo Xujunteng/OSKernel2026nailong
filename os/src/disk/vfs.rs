@@ -1097,7 +1097,10 @@ impl FileState {
         cached: &mut Option<(u32, usize)>,
     ) -> Result<usize> {
         let file = self.resolve(fs, self.processes[self.active].cwd, path, true)?;
-        if !file.is_file() || file.mode & 0o111 == 0 {
+        if !file.is_file()
+            || file.mode & 0o111 == 0
+            || self.mount_flags(file.mount) & mount::MS_NOEXEC != 0
+        {
             return Err(-13); // EACCES
         }
         if file.size > output.len() as u64 {
@@ -2430,7 +2433,10 @@ impl FileState {
             None,
             None,
         )?;
-        if !meta.is_file() || meta.mode & 0o111 == 0 {
+        if !meta.is_file()
+            || meta.mode & 0o111 == 0
+            || self.mount_flags(meta.mount) & mount::MS_NOEXEC != 0
+        {
             return Err(-13);
         }
         identity.mount = meta.mount;
@@ -4919,7 +4925,11 @@ impl FileState {
         let node = self.metadata_at::<U, R>(fs, dirfd, path, flags & LOOKUP_FLAGS)?;
         // The suite currently has identical real and effective root
         // credentials. Root still requires an execute bit on non-directories.
-        if mode & X_OK != 0 && !node.is_directory() && node.mode & 0o111 == 0 {
+        if mode & X_OK != 0
+            && !node.is_directory()
+            && (node.mode & 0o111 == 0
+                || node.is_file() && self.mount_flags(node.mount) & mount::MS_NOEXEC != 0)
+        {
             return Err(-13); // EACCES
         }
         // RAM is writable and ordinary lower directories accept new names in

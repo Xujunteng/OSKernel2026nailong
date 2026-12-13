@@ -35,3 +35,7 @@ VFS、mount_api.rs、mount.rs 解析四个 u64 和零扩展，按先清后设更
 ## 51A 执行 nodev 并补齐只读文件操作
 
 VFS、mount.rs 在打开设备前检查实例，允许 O_PATH，补齐普通写、ftruncate 和 fallocate 防线。stage51_nodev_readonly 通过，覆盖设备拒绝、普通读写、nosymfollow 开关、只读截断、删除、重命名和改权限。下一步执行与 VM。
+
+## 51B 执行 noexec
+
+VFS、mount.rs、mapping.rs、rv_vfs.rs、os/src/mm/linux_vm_pages.rs、kernel/src/la_suite_vm.rs 检查 X_OK、exec 查找及缓存读取、mmap 和 mprotect。映射按建立时的 may_exec 限制提权，不修改私有页复制或调度。stage51_noexec 和 RV official 离线检查通过。NOSUID 保存于挂载，当前 exec 无 set-ID 或文件能力提权，未模拟身份转换。下一步访问时间。

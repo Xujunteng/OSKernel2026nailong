@@ -507,8 +507,8 @@ pub(crate) fn load_user_bytes(address: usize, output: &mut [u8]) -> Result<(), i
 pub(crate) struct MappedNode(pub(crate) MappingSource);
 
 impl MappedNode {
-    pub(crate) fn open(fd: usize, shared: bool, write: bool) -> Result<Self, isize> {
-        with_files(|files, fs| files.map_source(fs, fd, shared, write).map(Self))
+    pub(crate) fn open(fd: usize, shared: bool, prot: u8) -> Result<Self, isize> {
+        with_files(|files, fs| files.map_source_prot(fs, fd, shared, prot).map(Self))
     }
 }
 

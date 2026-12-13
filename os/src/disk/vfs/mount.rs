@@ -13,6 +13,7 @@ mod mount_api;
 
 const MS_RDONLY: usize = 1;
 pub(super) const MS_NODEV: usize = 4;
+pub(super) const MS_NOEXEC: usize = 8;
 const MS_MOVE: usize = 8192;
 const MS_PRIVATE: usize = 1 << 18;
 const MS_REC: usize = 1 << 14;

@@ -38,6 +38,7 @@ pub(crate) struct MappingSource {
     source: Source,
     pub(crate) shared: bool,
     pub(crate) may_write: bool,
+    pub(crate) may_exec: bool,
 }
 
 impl MappingSource {
@@ -134,6 +135,20 @@ impl MappingSource {
 }
 
 impl FileState {
+    pub(crate) fn map_source_prot<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        shared: bool,
+        prot: u8,
+    ) -> Result<MappingSource> {
+        let (_, file) = self.open_file(fd)?;
+        if prot & 4 != 0 && self.mount_flags(file.mount) & super::mount::MS_NOEXEC != 0 {
+            return Err(-1); // EPERM before any copy-up or mapping reservation.
+        }
+        self.map_source(fs, fd, shared, prot & 2 != 0)
+    }
+
     pub(crate) fn map_source<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -195,6 +210,7 @@ impl FileState {
             identity,
             source,
             shared,
+            may_exec: self.mount_flags(open.mount) & super::mount::MS_NOEXEC == 0,
             may_write: !shared || (inode >= FIRST_INODE && may_write),
         })
     }

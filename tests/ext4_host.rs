@@ -7875,3 +7875,42 @@ fn stage51_nodev_readonly() {
         assert_eq!(call(39, [32, 0, 0, 0, 0, 0]), 0);
     });
 }
+
+#[test]
+fn stage51_noexec() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = (-100isize) as usize;
+    for (addr, name) in [(16, "tmpfs"), (32, "/tmp/m"), (64, "/tmp/m/run")] {
+        HostUser::store(addr, format!("{name}\0").as_bytes()).unwrap();
+    }
+    macro_rules! call {
+        ($nr:expr,$args:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $nr, $args)
+        };
+    }
+    assert_eq!(call!(34, [cwd, 32, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [0, 32, 16, 0, 0, 0]), 0);
+    assert_eq!(call!(56, [cwd, 64, 66, 0o755, 0, 0]), 3);
+    assert_eq!(call!(64, [3, 16, 5, 0, 0, 0]), 5);
+    assert!(f.exec_identity(&mut fs, "/tmp/m/run").is_ok());
+    store_mount_attr(8 | 2, 0, 0);
+    assert_eq!(call!(442, [cwd, 32, 0, 256, 32, 0]), 0);
+    assert_eq!(call!(48, [cwd, 64, 1, 0, 0, 0]), -13);
+    assert!(matches!(f.exec_identity(&mut fs, "/tmp/m/run"), Err(-13)));
+    assert_eq!(f.read_exec(&mut fs, "/tmp/m/run", &mut [0; 16]), Err(-13));
+    assert!(matches!(f.map_source_prot(&mut fs, 3, false, 5), Err(-1)));
+    let private = f.map_source_prot(&mut fs, 3, false, 3).unwrap();
+    assert!(private.may_write && !private.may_exec);
+    store_mount_attr(0, 8, 0);
+    assert_eq!(call!(442, [cwd, 32, 0, 256, 32, 0]), 0);
+    let executable = f.map_source_prot(&mut fs, 3, false, 5).unwrap();
+    assert!(executable.may_exec && !private.may_exec);
+    f.release_mapping(&private);
+    f.release_mapping(&executable);
+    assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+}
