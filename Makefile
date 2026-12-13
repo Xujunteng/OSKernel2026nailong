@@ -48,9 +48,9 @@ ifneq ($(JUDGE_CHECKOUT),)
 official-rv official-la: | restore-judge-cargo
 endif
 official-rv:
-	$(MAKE) build JUDGE_CHECKOUT= FEATURES=official RV_TARGET_DIR="$(TARGET_DIR)/official-rv" RV_KERNEL="$(RV_KERNEL)"
+	$(MAKE) build JUDGE_CHECKOUT= FEATURES=official,ltp-job-groups RV_TARGET_DIR="$(TARGET_DIR)/official-rv" RV_KERNEL="$(RV_KERNEL)"
 official-la:
-	$(MAKE) build-la JUDGE_CHECKOUT= FEATURES=official LA_TARGET_DIR="$(TARGET_DIR)/official-la" LA_KERNEL="$(LA_KERNEL)"
+	$(MAKE) build-la JUDGE_CHECKOUT= FEATURES=official,ltp-job-groups,la-nx-refill LA_TARGET_DIR="$(TARGET_DIR)/official-la" LA_KERNEL="$(LA_KERNEL)"
 else ifeq ($(NAILONG_BUILD_PROFILE),historical-disk)
 all: build-disk-kernels
 	cp build/disk-kernels/kernel-rv build/disk-kernels/kernel-la .
