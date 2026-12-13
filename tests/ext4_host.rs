@@ -7837,3 +7837,41 @@ fn stage50_mount_setattr_chain() {
         }
     });
 }
+
+#[test]
+fn stage51_nodev_readonly() {
+    use vfs::User;
+    stage4_case("nodev", |call| {
+        let cwd = (-100isize) as usize;
+        for (addr, name) in [
+            (16, "tmpfs"),
+            (32, "/tmp/m"),
+            (64, "/tmp/m/zero"),
+            (96, "/tmp/m/f"),
+            (128, "/tmp/m/g"),
+            (160, "/tmp/m/link"),
+        ] {
+            HostUser::store(addr, format!("{name}\0").as_bytes()).unwrap();
+        }
+        assert_eq!(call(34, [cwd, 32, 0o755, 0, 0, 0]), 0);
+        assert_eq!(call(40, [0, 32, 16, 0, 0, 0]), 0);
+        assert_eq!(call(33, [cwd, 64, 0o020666, 0x105, 0, 0]), 0);
+        assert_eq!(call(36, [96, cwd, 160, 0, 0, 0]), 0);
+        store_mount_attr(4 | 0x200000, 0, 0);
+        assert_eq!(call(442, [cwd, 32, 0, 256, 32, 0]), 0);
+        assert_eq!(call(56, [cwd, 64, 0, 0, 0, 0]), -13);
+        assert_eq!(call(56, [cwd, 64, 0o10000000, 0, 0, 0]), 3);
+        assert_eq!(call(56, [cwd, 96, 66, 0o644, 0, 0]), 4);
+        assert_eq!(call(64, [4, 16, 5, 0, 0, 0]), 5);
+        assert_eq!(call(436, [3, 4, 0, 0, 0, 0]), 0);
+        assert_eq!(call(56, [cwd, 160, 0, 0, 0, 0]), -40);
+        store_mount_attr(1, 0x200000, 0);
+        assert_eq!(call(442, [cwd, 32, 0, 256, 32, 0]), 0);
+        assert_eq!(call(45, [96, 0, 0, 0, 0, 0]), -30);
+        assert_eq!(call(35, [cwd, 96, 0, 0, 0, 0]), -30);
+        assert_eq!(call(38, [cwd, 96, cwd, 128, 0, 0]), -30);
+        assert_eq!(call(53, [cwd, 96, 0o600, 0, 0, 0]), -30);
+        assert_eq!(stage4_text(call, b"/tmp/m/link\0"), "tmpfs");
+        assert_eq!(call(39, [32, 0, 0, 0, 0, 0]), 0);
+    });
+}

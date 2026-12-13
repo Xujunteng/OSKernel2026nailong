@@ -31,3 +31,7 @@ VFS、mount.rs 和 mount_api.rs 共用绑定实例构造。支持路径 fd、空
 ## 50 实现 mount_setattr 属性管理
 
 VFS、mount_api.rs、mount.rs 解析四个 u64 和零扩展，按先清后设更新；递归操作在全部检查通过后提交，支持 MS_PRIVATE。stage50_mount_setattr_chain 通过，覆盖未附着克隆、冲突及尺寸错误、附着后只读、原实例写入、忙引用、按路径恢复和卸载。固定根和 proc 只支持私有传播，不支持 IDMAP 或共享传播。下一步执行属性。
+
+## 51A 执行 nodev 并补齐只读文件操作
+
+VFS、mount.rs 在打开设备前检查实例，允许 O_PATH，补齐普通写、ftruncate 和 fallocate 防线。stage51_nodev_readonly 通过，覆盖设备拒绝、普通读写、nosymfollow 开关、只读截断、删除、重命名和改权限。下一步执行与 VM。

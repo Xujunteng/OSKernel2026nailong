@@ -3021,6 +3021,7 @@ impl FileState {
         if size < 0 || file.flags & 3 == 0 || file.device.is_some() {
             return Err(EINVAL);
         }
+        self.check_mount_write(file.mount)?;
         self.resize_node::<U, R>(fs, inode, size as u64)?;
         Ok(0)
     }
@@ -3130,6 +3131,7 @@ impl FileState {
         if !meta.is_file() {
             return Err(if meta.is_directory() { EISDIR } else { ENODEV });
         }
+        self.check_mount_write(file.mount)?;
         if fat::contains(inode) {
             return Err(-95); // FAT has no preallocation support.
         }
@@ -3504,6 +3506,9 @@ impl FileState {
             return self.open_fifo(file.path(), fd, status, tid);
         }
         if let Some(number) = file.device() {
+            if self.mount_flags(file.mount) & mount::MS_NODEV != 0 {
+                return Err((-13).into());
+            }
             let device = self.open_device(file.meta, number)?;
             if !rtc::is_memory_device(device) && flags & (3 | O_TRUNC) != 0 {
                 return Err(EROFS.into());
@@ -3892,6 +3897,9 @@ impl FileState {
         if let Object::Node(inode) = file.object
             && file.device.is_none()
         {
+            if write {
+                self.check_mount_write(file.mount)?;
+            }
             let size = if inode >= FIRST_INODE {
                 self.ram.borrow().regular_size(inode)?
             } else {

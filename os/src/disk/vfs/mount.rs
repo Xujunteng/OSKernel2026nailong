@@ -12,6 +12,7 @@ use procfs::ProcOutput;
 mod mount_api;
 
 const MS_RDONLY: usize = 1;
+pub(super) const MS_NODEV: usize = 4;
 const MS_MOVE: usize = 8192;
 const MS_PRIVATE: usize = 1 << 18;
 const MS_REC: usize = 1 << 14;
@@ -145,15 +146,15 @@ impl FileState {
                 self.overlay_check_writable(instance.root)?;
             }
             self.check_tmpfs_writable(instance.root)?;
-        } else if self
-            .files
+        } else if self.files.iter().flatten().any(|f| {
+            f.mount == instance.id
+                && f.flags & 3 != 0
+                && f.device.is_none()
+                && matches!(f.object, Object::Node(_))
+        }) || self
+            .mapping_refs
             .iter()
-            .flatten()
-            .any(|f| f.mount == instance.id && f.flags & 3 != 0)
-            || self
-                .mapping_refs
-                .iter()
-                .any(|r| r.path.mount == instance.id && r.writable)
+            .any(|r| r.path.mount == instance.id && r.writable)
         {
             return Err(EBUSY);
         }
