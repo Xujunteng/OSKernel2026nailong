@@ -78,3 +78,42 @@ impl FileState {
         Ok(0)
     }
 }
+
+impl FileState {
+    pub(super) fn file_accessed<U: User>(
+        &self,
+        file: super::OpenFile,
+        inode: u32,
+        directory: bool,
+    ) {
+        use super::mount::{MS_NOATIME, MS_NODIRATIME, MS_RELATIME};
+        let flags = self.mount_flags(file.mount);
+        if file.flags & super::O_NOATIME != 0
+            || flags & MS_NOATIME != 0
+            || directory && flags & MS_NODIRATIME != 0
+            || self.check_mount_write(file.mount).is_err()
+        {
+            return;
+        }
+        // Reading a lower file must never cause copy-up.
+        let real = if super::overlay::contains(inode) {
+            if self.overlay_check_writable(inode).is_err() {
+                return;
+            }
+            let Ok(real) = self.overlay_real_inode(inode) else {
+                return;
+            };
+            real
+        } else {
+            inode
+        };
+        if real >= FIRST_INODE
+            && self.check_tmpfs_writable(real).is_ok()
+            && let Some(now) = U::realtime()
+        {
+            self.ram
+                .borrow_mut()
+                .accessed(real, now, flags & MS_RELATIME != 0);
+        }
+    }
+}

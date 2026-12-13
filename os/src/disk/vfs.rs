@@ -3946,6 +3946,9 @@ impl FileState {
                 return Err(EROFS.into());
             }
             let count = self.transfer_file::<U, R>(fs, inode, position, ptr, len, write)?;
+            if !write {
+                self.file_accessed::<U>(file, inode, false);
+            }
             if offset.is_none() && count != 0 {
                 self.files[slot].as_mut().expect("open description").offset =
                     position + count as u64;
@@ -4586,6 +4589,7 @@ impl FileState {
             return Err(EINVAL);
         }
         U::store(ptr, &buffer[..used])?;
+        self.file_accessed::<U>(file, inode, true);
         self.files[slot].as_mut().expect("open description").offset = next;
         Ok(used)
     }

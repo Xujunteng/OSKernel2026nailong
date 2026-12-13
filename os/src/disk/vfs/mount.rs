@@ -14,6 +14,10 @@ mod mount_api;
 const MS_RDONLY: usize = 1;
 pub(super) const MS_NODEV: usize = 4;
 pub(super) const MS_NOEXEC: usize = 8;
+pub(super) const MS_NOATIME: usize = 1024;
+pub(super) const MS_NODIRATIME: usize = 2048;
+pub(super) const MS_RELATIME: usize = 1 << 21;
+pub(super) const MS_STRICTATIME: usize = 1 << 24;
 const MS_MOVE: usize = 8192;
 const MS_PRIVATE: usize = 1 << 18;
 const MS_REC: usize = 1 << 14;
@@ -55,7 +59,17 @@ impl Instance {
     }
 }
 
-const TMPFS_FLAGS: usize = MS_NOSYMFOLLOW | MS_RDONLY | 2 | 4 | 8 | MS_REMOUNT | 32768 | (1 << 21);
+const TMPFS_FLAGS: usize = MS_NOSYMFOLLOW
+    | MS_RDONLY
+    | 2
+    | 4
+    | 8
+    | MS_REMOUNT
+    | 32768
+    | MS_NOATIME
+    | MS_NODIRATIME
+    | MS_RELATIME
+    | MS_STRICTATIME;
 const TMPFS_MOUNTS: usize = 8;
 
 pub(super) struct Tmpfs {
@@ -573,7 +587,10 @@ impl FileState {
             )?;
             return self.set_private(node.path(), flags & MS_REC != 0);
         }
-        const ACCEPTED: usize = TMPFS_FLAGS | 8 | 1024 | 2048 | 4096 | 2097152;
+        if (flags & (MS_NOATIME | MS_RELATIME | MS_STRICTATIME)).count_ones() > 1 {
+            return Err(EINVAL);
+        }
+        const ACCEPTED: usize = TMPFS_FLAGS | MS_BIND;
         if flags & !ACCEPTED != 0 {
             return Err(EINVAL);
         }
@@ -1089,9 +1106,10 @@ fn append_flags(out: &mut ProcOutput<'_>, flags: usize) {
         (2, b",nosuid".as_slice()),
         (4, b",nodev"),
         (8, b",noexec"),
-        (1024, b",noatime"),
-        (2048, b",nodiratime"),
-        (1 << 21, b",relatime"),
+        (MS_NOATIME, b",noatime"),
+        (MS_NODIRATIME, b",nodiratime"),
+        (MS_RELATIME, b",relatime"),
+        (MS_STRICTATIME, b",strictatime"),
         (MS_NOSYMFOLLOW, b",nosymfollow"),
     ] {
         if flags & bit != 0 {

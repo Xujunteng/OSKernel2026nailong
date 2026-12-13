@@ -7914,3 +7914,46 @@ fn stage51_noexec() {
     assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn stage51_atime() {
+    use vfs::User;
+    stage4_case("atime-api", |call| {
+        let cwd = (-100isize) as usize;
+        HostUser::store(16, b"tmpfs\0").unwrap();
+        HostUser::store(32, b"/tmp/m\0").unwrap();
+        HostUser::store(64, b"/tmp/m/f\0").unwrap();
+        REALTIME.set(Some((10, 0)));
+        assert_eq!(call(34, [cwd, 32, 0o755, 0, 0, 0]), 0);
+        assert_eq!(call(40, [0, 32, 16, 0, 0, 0]), 0);
+        assert_eq!(call(56, [cwd, 64, 66, 0o644, 0, 0]), 3);
+        assert_eq!(call(64, [3, 16, 5, 0, 0, 0]), 5);
+        assert_eq!(call(56, [cwd, 32, 0, 0, 0, 0]), 4);
+        assert_eq!(call(56, [cwd, 64, 0o1000000, 0, 0, 0]), 5);
+        for (now, set, fd, expected) in [
+            (20, 0x10, 3, 10),
+            (30, 0, 3, 30),
+            (40, 0, 3, 30),
+            (50, 0x20, 3, 50),
+            (60, 0x20, 5, 50),
+            (86500, 0, 3, 86500),
+        ] {
+            REALTIME.set(Some((now, 0)));
+            store_mount_attr(set, 0x70, 0);
+            assert_eq!(call(442, [cwd, 32, 0, 256, 32, 0]), 0);
+            assert_eq!(call(67, [fd, 128, 1, 0, 0, 0]), 1);
+            assert_eq!(call(80, [3, 512, 0, 0, 0, 0]), 0);
+            assert_eq!(user_word(584), expected);
+            assert_eq!(user_word(616), 10);
+        }
+        for (set, expected) in [(0xa0, 10), (0x20, 86500)] {
+            store_mount_attr(set, 0xf0, 0);
+            assert_eq!(call(442, [cwd, 32, 0, 256, 32, 0]), 0);
+            assert_eq!(call(62, [4, 0, 0, 0, 0, 0]), 0);
+            assert!(call(61, [4, 512, 256, 0, 0, 0]) > 0);
+            assert_eq!(call(80, [4, 512, 0, 0, 0, 0]), 0);
+            assert_eq!(user_word(584), expected);
+        }
+        REALTIME.set(None);
+    });
+}

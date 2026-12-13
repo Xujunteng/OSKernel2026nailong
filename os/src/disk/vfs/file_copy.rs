@@ -72,6 +72,7 @@ impl FileState {
         if done == 0 {
             return Ok(0);
         }
+        self.file_accessed::<U>(input, source, false);
         self.notify_inode_by_slot(input_slot, source, super::inotify::IN_ACCESS, false);
         self.notify_inode_by_slot(output_slot, target, super::inotify::IN_MODIFY, false);
         let mut result = Ok(done as usize);
@@ -148,6 +149,7 @@ impl FileState {
         let done =
             self.copy_node_bytes::<U, R>(fs, source, position..position + len, target, write)?;
         if done != 0 {
+            self.file_accessed::<U>(input, source, false);
             self.notify_inode_by_slot(input_slot, source, super::inotify::IN_ACCESS, false);
             if !rtc::is_memory_device(target) {
                 self.notify_inode_by_slot(output_slot, target, super::inotify::IN_MODIFY, false);
@@ -402,6 +404,7 @@ impl FileState {
                     }
                 }
                 if total != 0 {
+                    self.file_accessed::<U>(in_file, src, false);
                     self.notify_inode_by_slot(in_slot, src, super::inotify::IN_ACCESS, false);
                 }
                 let new_pos = in_pos + total as u64;

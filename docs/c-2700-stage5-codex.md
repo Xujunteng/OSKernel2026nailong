@@ -39,3 +39,7 @@ VFS、mount.rs 在打开设备前检查实例，允许 O_PATH，补齐普通写�
 ## 51B 执行 noexec
 
 VFS、mount.rs、mapping.rs、rv_vfs.rs、os/src/mm/linux_vm_pages.rs、kernel/src/la_suite_vm.rs 检查 X_OK、exec 查找及缓存读取、mmap 和 mprotect。映射按建立时的 may_exec 限制提权，不修改私有页复制或调度。stage51_noexec 和 RV official 离线检查通过。NOSUID 保存于挂载，当前 exec 无 set-ID 或文件能力提权，未模拟身份转换。下一步访问时间。
+
+## 51C 实现挂载访问时间策略
+
+VFS、mount.rs、mount_api.rs、times.rs、ram.rs、file_copy.rs 接入普通读取、目录枚举和内核文件传输的 RAM atime。只读、O_NOATIME、inode 禁用、目录禁用、严格及相对时间分开处理，读取 EXT4 下层不触发复制。stage51_atime 通过，核对相对时间的 24 小时规则、ctime 不变及目录读取。51B 的 LA official 离线检查也已通过。下一步导出。

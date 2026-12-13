@@ -4,7 +4,7 @@ use super::super::{AT_FDCWD, EFAULT, ENOENT, Ext4, Located, MAX_PATH, ReadAt, Re
 use super::super::{
     EINVAL, ENOMEM, FileState, O_CLOEXEC, O_PATH, Object, OpenName, PathRef, Result, User,
 };
-use super::{Instance, Propagation};
+use super::{Instance, MS_NOATIME, MS_NODIRATIME, MS_RELATIME, MS_STRICTATIME, Propagation};
 
 const ATIME: u64 = 0x70;
 const NOSYMFOLLOW: u64 = 0x200000;
@@ -18,13 +18,13 @@ fn mount_bits(attrs: u64) -> Result<usize> {
     }
     let mut flags = attrs as usize & 15;
     flags |= match attrs & ATIME {
-        0 => 1 << 21,
-        0x10 => 1024,
-        0x20 => 1 << 24,
+        0 => MS_RELATIME,
+        0x10 => MS_NOATIME,
+        0x20 => MS_STRICTATIME,
         _ => return Err(EINVAL),
     };
     if attrs & 0x80 != 0 {
-        flags |= 2048;
+        flags |= MS_NODIRATIME;
     }
     if attrs & NOSYMFOLLOW != 0 {
         flags |= super::MS_NOSYMFOLLOW;
@@ -248,7 +248,7 @@ impl AttributeChange {
         }
         // Atime is a field. RELATIME is encoded as zero, so changing it
         // requires clearing the entire field before applying the new value.
-        let time_mask = 1024 | (1 << 21) | (1 << 24);
+        let time_mask = MS_NOATIME | MS_RELATIME | MS_STRICTATIME;
         let mut remove = mount_bits(clear & !ATIME)? & !time_mask;
         let mut insert = mount_bits(set)?;
         if (set | clear) & ATIME != 0 {

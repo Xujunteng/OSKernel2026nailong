@@ -874,6 +874,20 @@ impl Ram {
         false
     }
 
+    pub(super) fn accessed(&mut self, inode: u32, now: (i64, u32), relative: bool) {
+        let Ok(index) = Self::index(inode) else {
+            return;
+        };
+        let node = &mut self.nodes[index];
+        if !node.live || node.fs_flags & FS_NOATIME_FL != 0 {
+            return;
+        }
+        let [atime, mtime, ctime] = node.times;
+        if !relative || atime <= mtime || atime <= ctime || now.0.saturating_sub(atime.0) >= 86400 {
+            node.times[0] = now;
+        }
+    }
+
     pub(super) fn touch_times(
         &mut self,
         inode: u32,
