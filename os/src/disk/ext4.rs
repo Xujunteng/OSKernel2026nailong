@@ -200,7 +200,10 @@ impl Metadata {
         self.mode & 0xf000 == 0xa000
     }
 
-    #[allow(dead_code)] // The first-case and disk-only builds omit the VFS.
+    // Only the suite VFS consumes device numbers. The two kernels build
+    // this shared parser with different feature names.
+    #[cfg_attr(target_arch = "riscv64", cfg(feature = "disk-suite"))]
+    #[cfg_attr(target_arch = "loongarch64", cfg(feature = "la-suite"))]
     pub(crate) fn device(self) -> Option<(u32, u32)> {
         matches!(self.mode & 0xf000, 0x2000 | 0x6000).then_some((
             (self.rdev >> 8) & 0xfff,

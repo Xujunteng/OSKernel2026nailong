@@ -148,21 +148,30 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
 }
 
 lazy_static! {
+    static ref POLL_WAITERS: WaitQueue<super::vfs::LocalFdWait> = WaitQueue::new();
     static ref PIPE_WAITERS: WaitQueue = WaitQueue::new();
 }
 
 fn notify_pipe_change(before: u64, after: u64) {
     if before != after {
         while PIPE_WAITERS.wake_one() {}
+        notify_poll_change();
     }
 }
 
 pub(crate) fn discard_group_file_waiters(tgid: usize) {
     PIPE_WAITERS.discard_group(tgid);
+    POLL_WAITERS.discard_group(tgid);
+}
+
+fn notify_poll_change() {
+    let files = FILES.exclusive_access();
+    POLL_WAITERS.wake_matching(|wait| wait.changed(&files));
 }
 
 pub(crate) fn discard_file_waiters() {
     PIPE_WAITERS.clear();
+    POLL_WAITERS.clear();
 }
 
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
@@ -246,7 +255,7 @@ fn poll_until(
     loop {
         let expired = deadline.is_some_and(|end| timer::get_time() >= end);
         let interrupted = signals::current_has_deliverable();
-        let (ready, sockets, generation, timerfd_wait_ns) = with_process_files(|files| {
+        let (ready, sockets, generation, timerfd_wait_ns, interest) = with_process_files(|files| {
             let (ready, sockets) = if let Some(select) = select {
                 // Keep the supplied fd sets untouched on EINTR.
                 select.ready::<UserMemory>(files, expired && !interrupted)?
@@ -265,7 +274,9 @@ fn poll_until(
             } else {
                 None
             };
-            Ok((ready, sockets, files.pipe_generation(), timerfd_wait_ns))
+            let interest = (ready.is_none() && !sockets && select.is_none() && args[1] == 1)
+                .then(|| files.local_poll_wait::<UserMemory>(args[0]));
+            Ok((ready, sockets, files.pipe_generation(), timerfd_wait_ns, interest))
         })?;
         if ready.unwrap_or(0) == 0 && interrupted {
             return Err(EINTR);
@@ -283,7 +294,7 @@ fn poll_until(
             let tfd_wake = (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize;
             wake_at = Some(wake_at.map_or(tfd_wake, |cur| cur.min(tfd_wake)));
         }
-        park_file_waiter(generation, wake_at);
+        park_file_waiter(generation, wake_at, interest);
     }
 }
 
@@ -316,7 +327,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         0
     };
     loop {
-        let (result, before, after, truncation, lease_deadline) = with_files(|files, fs| {
+        let (result, before, after, truncation, lease_deadline, interest) = with_files(|files, fs| {
             let before = files.pipe_generation();
             if files.needs_proc_snapshot(id, args) {
                 crate::task::disk_suite::usage::publish_proc_stats(files);
@@ -340,6 +351,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                 files.pipe_generation(),
                 files.take_file_truncation(),
                 wait_rem_ns,
+                if result.is_none() { files.local_io_wait(id, args[0]) } else { None },
             ))
         })?;
         if let Some((file, first)) = truncation {
@@ -347,6 +359,11 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         }
         deliver_pending_signals();
         notify_pipe_change(before, after);
+        // close and dup3 can invalidate a descriptor without closing the
+        // underlying endpoint when another description still references it.
+        if before == after && matches!(id, 24 | 57) {
+            notify_poll_change();
+        }
         if let Some(value) = result {
             if value == EPIPE {
                 signals::broken_pipe();
@@ -367,17 +384,26 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
             let ticks = (u128::from(rem_ns) * timer::frequency() as u128).div_ceil(1_000_000_000);
             (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize
         });
-        park_file_waiter(after, wake_at);
+        park_file_waiter(after, wake_at, interest);
     }
 }
 
-fn park_file_waiter(generation: u64, deadline: Option<usize>) {
-    // All VFS and disk borrows ended above. Check and enqueue on the same
-    // hart with interrupts masked, then rescan the process table after waking.
-    PIPE_WAITERS.park_if_until(deadline, || {
+fn park_file_waiter(
+    generation: u64,
+    deadline: Option<usize>,
+    interest: Option<super::vfs::LocalFdWait>,
+) {
+    // The descriptor snapshot was taken while the caller's table was active.
+    // Recheck the event before parking, without holding the VFS across a switch.
+    let unchanged = || {
         FILES.exclusive_access().pipe_generation() == generation
             && !signals::current_has_deliverable()
-    });
+    };
+    if let Some(wait) = interest {
+        POLL_WAITERS.park_with_interest(wait, deadline, unchanged);
+    } else {
+        PIPE_WAITERS.park_if_until(deadline, unchanged);
+    }
 }
 
 fn network_deadline(deadline: Option<usize>) -> usize {
@@ -395,9 +421,13 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     let mut expected = None;
     let mut deadline = None;
     loop {
+        let mut interest = None;
         let result = with_process_files(|files| {
             let before = files.pipe_generation();
             let attempt = files.socket_call::<UserMemory>(id, args, expected);
+            if matches!(attempt, Ok(Some(Attempt::WaitLocal(_)))) {
+                interest = files.local_io_wait(id, args[0]);
+            }
             Ok((attempt, before, files.pipe_generation()))
         })
         .and_then(|(attempt, before, after)| {
@@ -414,10 +444,7 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                 if task::disk_suite::signals::current_has_deliverable() {
                     return Some(task::disk_suite::signals::ERESTARTSYS);
                 }
-                PIPE_WAITERS.park_if_until(None, || {
-                    FILES.exclusive_access().pipe_generation() == generation
-                        && !signals::current_has_deliverable()
-                });
+                park_file_waiter(generation, None, interest);
             }
             Attempt::Wait { socket, timeout_us } => {
                 let now = timer::get_time();

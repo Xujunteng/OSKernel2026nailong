@@ -97,7 +97,11 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
             )
         })?;
         let files = disk::prepare_exec_files()?;
-        threads::stop_siblings(&RUN.exclusive_access(), &task);
+        {
+            let mut run = RUN.exclusive_access();
+            threads::stop_siblings(&run, &task);
+            run.reap_pending = true;
+        }
         robust::cleanup(&task);
         task.replace_image(image, sp, entry);
         task.inner_exclusive_access().comm = disk::ProcStat::command(path);
@@ -117,6 +121,8 @@ struct Run {
     started_at: u64,
     child: Option<Arc<TaskControlBlock>>,
     descendants: Vec<Arc<TaskControlBlock>>,
+    drain_until: Option<usize>,
+    reap_pending: bool,
     outcome: Option<Outcome>,
     deadline: usize,
     missing: MissingSyscalls,
@@ -185,6 +191,8 @@ lazy_static! {
         started_at: timer::get_time() as u64,
         child: None,
         descendants: Vec::new(),
+        drain_until: None,
+        reap_pending: false,
         outcome: None,
         deadline: 0,
         missing: MissingSyscalls::default(),
@@ -266,6 +274,42 @@ fn run_case(case: &Case) -> Outcome {
     loop {
         let ran = processor::run_next();
         let mut state = RUN.exclusive_access();
+        if let Some(until) = state.drain_until {
+            // Never idle waiting for a daemon. A fault or the original case
+            // deadline still takes precedence over the root's exit status.
+            let now = timer::get_time();
+            if now >= state.deadline && state.outcome.is_none() {
+                state.outcome = Some(Outcome::Timeout);
+            }
+            if ran && state.outcome.is_none() && now < until {
+                continue;
+            }
+            state.drain_until = None;
+            state.outcome.get_or_insert(Outcome::Exit(0));
+        } else if matches!(state.outcome, Some(Outcome::Exit(0)))
+            && state.descendants.iter().any(|task| {
+                let inner = task.inner_exclusive_access();
+                !inner.is_zombie() && !inner.children.is_empty()
+            })
+        {
+            // A successful shell may exit before a background parent has
+            // finished waiting for its own children. Detach its direct children
+            // and let the runnable subtree finish on the normal scheduler.
+            let root = state.child.as_ref().unwrap();
+            let pid = root.getpid();
+            let mut inner = root.inner_exclusive_access();
+            inner.task_status = super::TaskStatus::Zombie;
+            for child in inner.children.drain(..) {
+                child.inner_exclusive_access().parent = None;
+            }
+            drop(inner);
+            state.outcome = None;
+            state.drain_until = Some(timer::get_time().saturating_add(3 * timer::frequency()));
+            drop(state);
+            itimer::cancel(pid);
+            disk::exit_files(pid);
+            continue;
+        }
         if !ran && state.outcome.is_none() {
             if let Some(sleep_end) = super::manager::next_deadline() {
                 let case_end = state.deadline;
@@ -307,13 +351,20 @@ fn run_case(case: &Case) -> Outcome {
                     disk::exit_files(process.getpid());
                 }
             }
-            disk::exit_files(task.getpid());
+            if !task.inner_exclusive_access().is_zombie() {
+                disk::exit_files(task.getpid());
+            }
             drop(remaining);
             suite::reportln!("[rv-suite] reap pid={} {}", task.getpid(), outcome);
             drop(task);
             return outcome;
         }
         // Reap finished orphans on the idle stack; nobody can wait for them.
+        // Only exit and successful exec can detach dead tasks. Avoid walking
+        // the entire process tree on every yield, time slice or blocking I/O.
+        if !core::mem::take(&mut state.reap_pending) {
+            continue;
+        }
         state.descendants.retain(|p| {
             let inner = p.inner_exclusive_access();
             !(inner.is_zombie() && inner.parent.is_none())
@@ -359,11 +410,13 @@ pub(crate) fn process_count() -> u16 {
 }
 
 pub(crate) fn expired() -> bool {
-    timer::get_time() >= case_deadline()
+    timer::get_time() >= RUN.exclusive_access().deadline
 }
 
 pub(super) fn case_deadline() -> usize {
-    RUN.exclusive_access().deadline
+    let run = RUN.exclusive_access();
+    run.drain_until
+        .map_or(run.deadline, |until| until.min(run.deadline))
 }
 
 pub(crate) fn missing_syscall(id: usize) {
@@ -409,6 +462,7 @@ fn exit_task(outcome: Outcome, group: bool) -> ! {
     let task = take_current_task().expect("active suite task");
     {
         let mut state = RUN.exclusive_access();
+        state.reap_pending = true;
         match outcome {
             Outcome::Exit(code) => threads::exit(&mut state, &task, code, group),
             failure => state.outcome = Some(failure),

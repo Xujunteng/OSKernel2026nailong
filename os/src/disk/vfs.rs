@@ -179,7 +179,11 @@ const _: () = assert!(INLINE_FDS + HIGH_FD_CHUNKS * FD_CHUNK_SIZE == MAX_FDS);
 #[cfg(target_arch = "loongarch64")]
 const MAX_FILE_TABLES: usize = crate::la_user_cpu::SUITE_PROCESSES;
 #[cfg(not(target_arch = "loongarch64"))]
-pub(crate) const MAX_FILE_TABLES: usize = 128;
+pub(crate) const MAX_FILE_TABLES: usize = if cfg!(target_arch = "riscv64") {
+    512
+} else {
+    128
+};
 // Keep enough global open-file descriptions so a single process can open up to
 // MAX_FDS distinct files while parent/sibling tasks retain their own open files.
 const MAX_OPEN_FILES: usize = 1088;
@@ -534,7 +538,6 @@ impl ProcessFiles {
 
 /// A local wait observes changes to pipe endpoints and to the calling
 /// process's descriptor numbers (including replacement via dup3).
-#[cfg(any(test, target_arch = "loongarch64"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LocalFdWait {
     table: usize,
@@ -543,7 +546,6 @@ pub(crate) struct LocalFdWait {
     poll: Option<(i32, u16)>,
 }
 
-#[cfg(any(test, target_arch = "loongarch64"))]
 impl LocalFdWait {
     pub(crate) fn changed(&mut self, files: &FileState) -> bool {
         if self.closed != files.tables[self.table].closed {
@@ -1106,7 +1108,6 @@ impl FileState {
         }
     }
 
-    #[cfg(any(test, target_arch = "loongarch64"))]
     pub(crate) fn local_fd_wait(&self) -> LocalFdWait {
         LocalFdWait {
             table: self.table_id(),
@@ -1116,7 +1117,6 @@ impl FileState {
         }
     }
 
-    #[cfg(any(test, target_arch = "loongarch64"))]
     pub(crate) fn local_poll_wait<U: User>(&self, ptr: usize) -> LocalFdWait {
         let mut wait = self.local_fd_wait();
         let mut pollfd = [0; 8];
@@ -1130,7 +1130,6 @@ impl FileState {
         wait
     }
 
-    #[cfg(any(test, target_arch = "loongarch64"))]
     pub(crate) fn local_io_wait(&self, syscall: usize, fd: usize) -> Option<LocalFdWait> {
         if !matches!(syscall, 63..=66 | 206 | 207) {
             return None;

@@ -64,3 +64,7 @@ docker build --network=host --build-arg HTTPS_PROXY --build-arg HTTP_PROXY --bui
 可选make demo需要已有Pillow/FFmpeg/libx264/fontconfig/Noto CJK字体，cast-only仅标准库。视频是实际输出回放，不是桌面录屏或官方跑分。make clean只清本工程target/build/ELF；vendor是源码，.tools是环境，不删除。
 
 普通 `make -j all` 可并行构建两个架构。教学套件使用独立的内核构建目录和 ELF，适用于 `make build smoke-ch5-tests smoke`。故障矩阵和演示会检查并恢复根目录 ELF，两者显式固定产物路径。不同终端运行共享根产物的工作流时，请使用独立 worktree。
+
+### 双架构正式构建的本地回归时限
+
+`tests/test_build.py` 在独立临时目录测试隐藏文件过滤后的离线构建、并行构建和链接脚本更新。每次正式 `make all` 默认最多等待 120 秒。交叉编译运行库耗时较长的宿主可执行 `NAILONG_OFFICIAL_BUILD_TIMEOUT=360 make check`。该变量只调整这三项本地测试等待构建子进程的秒数，必须为正整数。正式构建命令、ELF 检查、历史盘构建、QEMU 和评测平台的时限均不受影响。

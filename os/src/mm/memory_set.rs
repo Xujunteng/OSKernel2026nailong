@@ -232,16 +232,14 @@ impl Drop for TaskAddressSpace {
 #[cfg(feature = "disk-suite")]
 impl Drop for MemorySet {
     fn drop(&mut self) {
-        if let Some(vm) = self.guest_vm.take() {
-            vm.release(&mut self.page_table);
-        }
+        self.recycle_data_pages();
     }
 }
 
 impl MemorySet {
-    /// The single-hart suite forks eagerly with interrupts masked. A child needs
-    /// the parent's data and page tables plus a fresh kernel stack. Three extra
-    /// frames cover new intermediate Sv39 tables for the small contiguous stack.
+    /// Budget for eager frames (including trap state), writable file snapshots,
+    /// page tables and a fresh kernel stack. ELF frames are shared until written.
+    /// Reserve three more frames for intermediate Sv39 stack tables.
     #[cfg(feature = "disk-suite")]
     pub(crate) fn can_clone_eagerly(&self) -> bool {
         let data: usize = self.areas.iter().map(|area| area.data_frames.len()).sum();
@@ -668,6 +666,9 @@ impl MemorySet {
                 MapArea::new(
                     segment.vaddr.into(),
                     (segment.vaddr + segment.memsz).into(),
+                    #[cfg(feature = "disk-suite")]
+                    MapType::PrivateImage,
+                    #[cfg(not(feature = "disk-suite"))]
                     MapType::Framed,
                     permission,
                 ),
@@ -691,7 +692,7 @@ impl MemorySet {
                 segment.vaddr,
                 &data[segment.offset..segment.offset + segment.filesz],
             )?;
-            // FrameTracker zeroes every allocated page, including the BSS tail.
+            // The fresh frame is zeroed, including the BSS tail.
         }
         Ok(())
     }
@@ -736,6 +737,16 @@ impl MemorySet {
                 continue;
             }
             let new_area = MapArea::from_another(area);
+            #[cfg(feature = "disk-suite")]
+            if area.map_type == MapType::PrivateImage {
+                for vpn in area.vpn_range {
+                    user_space
+                        .page_table
+                        .fork_private(vpn, &mut memory_set.page_table);
+                }
+                memory_set.areas.push(new_area);
+                continue;
+            }
             memory_set.push(new_area, None);
             // copy data from another space
             for vpn in area.vpn_range {
@@ -766,9 +777,21 @@ impl MemorySet {
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
         self.page_table.translate(vpn)
     }
+    #[cfg(feature = "disk-suite")]
+    fn release_image_pages(&mut self) {
+        for area in &self.areas {
+            if area.map_type == MapType::PrivateImage {
+                for vpn in area.vpn_range {
+                    self.page_table.unmap_private(vpn);
+                }
+            }
+        }
+    }
+
     ///Remove all `MapArea`
     pub fn recycle_data_pages(&mut self) {
-        //*self = Self::new_bare();
+        #[cfg(feature = "disk-suite")]
+        self.release_image_pages();
         self.areas.clear();
         #[cfg(feature = "disk-suite")]
         if let Some(vm) = self.guest_vm.take() {
@@ -850,6 +873,11 @@ impl MapArea {
         for vpn in self.vpn_range {
             let ppn = match self.map_type {
                 MapType::Identical => PhysPageNum(vpn.0),
+                #[cfg(feature = "disk-suite")]
+                MapType::PrivateImage => {
+                    page_table.map_private_image(vpn, flags);
+                    continue;
+                }
                 MapType::Framed => {
                     let frame = frame_alloc().unwrap();
                     let ppn = frame.ppn;
@@ -862,6 +890,11 @@ impl MapArea {
     }
     pub fn unmap(&mut self, page_table: &mut PageTable) {
         for vpn in self.vpn_range {
+            #[cfg(feature = "disk-suite")]
+            if self.map_type == MapType::PrivateImage {
+                page_table.unmap_private(vpn);
+                continue;
+            }
             page_table.unmap(vpn);
         }
         self.data_frames.clear();
@@ -895,6 +928,8 @@ impl MapArea {
 pub enum MapType {
     Identical,
     Framed,
+    #[cfg(feature = "disk-suite")]
+    PrivateImage,
 }
 
 bitflags! {

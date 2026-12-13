@@ -9,9 +9,37 @@ use crate::timer;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use lazy_static::*;
+
+#[cfg(feature = "disk-suite")]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum RtPhase {
+    Realtime,
+    LocalOrdinary,
+    GlobalOrdinary,
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn rt_phase(now: usize) -> (RtPhase, usize) {
+    // Share the single hart with ordinary tasks even while a FIFO task stays
+    // runnable. Reserve 4 ms for companion startup and 2 ms for global ordinary
+    // work in each 20 ms period. Both can fall back to the first runnable task.
+    let local = (timer::frequency() / 500).max(1);
+    let period = 10 * local;
+    let elapsed = now % period;
+    let (phase, end) = if elapsed < 7 * local {
+        (RtPhase::Realtime, 7 * local)
+    } else if elapsed < 9 * local {
+        (RtPhase::LocalOrdinary, 9 * local)
+    } else {
+        (RtPhase::GlobalOrdinary, period)
+    };
+    (phase, now.saturating_add(end - elapsed))
+}
 ///A array of `TaskControlBlock` that is thread-safe
 pub struct TaskManager {
     ready_queue: VecDeque<Arc<TaskControlBlock>>,
+    #[cfg(feature = "disk-suite")]
+    alternate: bool,
     sleeping: VecDeque<(usize, Arc<TaskControlBlock>)>,
 }
 
@@ -21,6 +49,8 @@ impl TaskManager {
     pub fn new() -> Self {
         Self {
             ready_queue: VecDeque::new(),
+            #[cfg(feature = "disk-suite")]
+            alternate: false,
             sleeping: VecDeque::new(),
         }
     }
@@ -47,15 +77,39 @@ impl TaskManager {
 
     ///Remove the first task and return it,or `None` if `TaskManager` is empty
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
-        self.wake_due(timer::get_time());
+        let now = timer::get_time();
+        self.wake_due(now);
         #[cfg(feature = "disk-suite")]
         {
             // Keep ready-but-stopped threads in order. A pipe, futex or timer
             // can wake a stopped thread without letting it run before SIGCONT.
-            let next = self
+            let mut ready = self
                 .ready_queue
                 .iter()
-                .position(|t| t.inner_exclusive_access().signals.can_dispatch())?;
+                .enumerate()
+                .filter(|(_, task)| task.inner_exclusive_access().signals.can_dispatch());
+            let (first, task) = ready.next()?;
+            let (phase, _) = rt_phase(now);
+            if task.inner_exclusive_access().scheduling.priority == 0 {
+                let slot = self.ordinary_slot(first);
+                return self.ready_queue.remove(slot);
+            }
+            if phase == RtPhase::Realtime {
+                return self.ready_queue.remove(first);
+            }
+            let group = task.tgid();
+            let mut ordinary =
+                ready.filter(|(_, task)| task.inner_exclusive_access().scheduling.priority == 0);
+            let Some((global, task)) = ordinary.next() else {
+                return self.ready_queue.remove(first);
+            };
+            // Give companions of the FIFO group a bounded turn for work such
+            // as thread startup. The following phase uses the global queue.
+            let next = if phase == RtPhase::LocalOrdinary && task.tgid() != group {
+                self.companion(group, global + 1).unwrap_or(global)
+            } else {
+                global
+            };
             self.ready_queue.remove(next)
         }
         #[cfg(not(feature = "disk-suite"))]
@@ -146,11 +200,62 @@ pub(super) fn next_deadline() -> Option<usize> {
 pub(super) fn discard_case_tasks() {
     let mut manager = TASK_MANAGER.exclusive_access();
     manager.ready_queue.clear();
+    manager.alternate = false;
     manager.sleeping.clear();
 }
 
 #[cfg(feature = "disk-suite")]
 impl TaskManager {
+    // From the first ordinary task onwards the queue is all ordinary.
+    // Check group identity before opening signal state on a long queue.
+    fn companion(&self, group: usize, start: usize) -> Option<usize> {
+        self.ready_queue
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find_map(|(i, task)| {
+                (task.tgid() == group && task.inner_exclusive_access().signals.can_dispatch())
+                    .then_some(i)
+            })
+    }
+
+    fn ordinary_slot(&mut self, first: usize) -> usize {
+        // Under a fork burst keep at least every second ordinary turn in
+        // global queue order. Short queues need no additional scanning.
+        if self.ready_queue.len() <= 8 {
+            return first;
+        }
+        self.alternate = !self.alternate;
+        if !self.alternate {
+            return first;
+        }
+        // FIFO workers may sleep while their ordinary peers start or join.
+        if let Some(group) = self.sleeping.iter().find_map(|(_, t)| {
+            let inner = t.inner_exclusive_access();
+            (inner.scheduling.priority > 0 && inner.signals.can_dispatch()).then(|| t.tgid())
+        }) && let Some(slot) = self.companion(group, first)
+        {
+            return slot;
+        }
+        // Give another family a turn before dispatching hundreds of siblings.
+        let family = |t: &TaskControlBlock| {
+            t.inner_exclusive_access()
+                .parent
+                .as_ref()
+                .map(alloc::sync::Weak::as_ptr)
+        };
+        let head = family(&self.ready_queue[first]);
+        self.ready_queue
+            .iter()
+            .enumerate()
+            .skip(first + 1)
+            .find_map(|(i, t)| {
+                (family(t) != head && t.inner_exclusive_access().signals.can_dispatch())
+                    .then_some(i)
+            })
+            .unwrap_or(first)
+    }
+
     // Keep runnable tasks in descending priority order. A FIFO task preempted
     // by a higher priority retains its place ahead of equal-priority peers.
     fn enqueue_rt(&mut self, task: Arc<TaskControlBlock>, front_of_priority: bool) {
@@ -234,6 +339,15 @@ pub(super) fn has_higher_priority_ready(priority: i32) -> bool {
         .iter()
         .take_while(|next| next.inner_exclusive_access().scheduling.priority > priority)
         .any(|next| next.inner_exclusive_access().signals.can_dispatch())
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn ordinary_slice_end() -> usize {
+    // Aim for a 40 ms rotation. Cap the overhead of very long queues
+    // and leave the normal 10 ms slice alone on small workloads.
+    let count = TASK_MANAGER.exclusive_access().ready_queue.len() + 1;
+    let duration = timer::frequency() / (25 * count).clamp(timer::TICKS_PER_SEC, 500);
+    timer::get_time().saturating_add(duration.max(1))
 }
 
 #[cfg(feature = "disk-suite")]

@@ -18,9 +18,9 @@ const CLONE_THREAD: usize = 0x1_0000;
 const CLONE_SYSVSEM: usize = 0x4_0000;
 const CLONE_DETACHED: usize = 0x40_0000; // obsolete, ignored by Linux
 const THREAD_SHARING: usize = CLONE_VM | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD;
-// Allow the 96-worker context-switch workload and its supervisor to coexist
-// within an 8 MiB kernel-stack budget. Every task could own a process file table.
-const MAX_CASE_TASKS: usize = (8 * 1024 * 1024) / crate::config::KERNEL_STACK_SIZE;
+// The per-case limit accounts for kernel stacks and one possible file table
+// per task. Frame availability can still reject a fork on smaller guests.
+const MAX_CASE_TASKS: usize = (32 * 1024 * 1024) / crate::config::KERNEL_STACK_SIZE;
 const _: () = assert!(MAX_CASE_TASKS <= disk::MAX_FILE_TABLES);
 
 pub(crate) fn clone_process(args: [usize; 6]) -> isize {

@@ -10,6 +10,12 @@ from support import copy_build_tree, qemu_environment, qemu_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Cold builds of the two official kernels also compile bundled user
+# runtimes. Keep QEMU and other build deadlines independent.
+OFFICIAL_BUILD_TIMEOUT = int(os.environ.get("NAILONG_OFFICIAL_BUILD_TIMEOUT", "120"))
+if OFFICIAL_BUILD_TIMEOUT <= 0:
+    raise ValueError("NAILONG_OFFICIAL_BUILD_TIMEOUT must be a positive number of seconds")
+
 
 class BuildTests(unittest.TestCase):
     def test_judge_cargo_snapshot_matches_tracked_configs_and_checksums(self):
@@ -43,7 +49,7 @@ class BuildTests(unittest.TestCase):
 
             for attempt in range(2):
                 result = subprocess.run(["make", "all"], cwd=root, env=env,
-                                        capture_output=True, text=True, timeout=120)
+                                        capture_output=True, text=True, timeout=OFFICIAL_BUILD_TIMEOUT)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("--features official", result.stdout)
                 for name, machine, artifact in (
@@ -93,7 +99,7 @@ class BuildTests(unittest.TestCase):
             root = Path(directory)
             copy_build_tree(root)
             result = subprocess.run(["make", "-j2", "all"], cwd=root,
-                                    capture_output=True, text=True, timeout=120)
+                                    capture_output=True, text=True, timeout=OFFICIAL_BUILD_TIMEOUT)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             for name, machine, entry in (("kernel-rv", 243, 0x80200000),
                                          ("kernel-la", 258, 0x200000)):
@@ -221,7 +227,7 @@ class BuildTests(unittest.TestCase):
 
             def build_entry():
                 result = subprocess.run(["make", "all"], cwd=root, capture_output=True,
-                                        text=True, timeout=120)
+                                        text=True, timeout=OFFICIAL_BUILD_TIMEOUT)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 # ELF64 little-endian e_entry; no host readelf dependency.
                 data = (root / "kernel-rv").read_bytes()
