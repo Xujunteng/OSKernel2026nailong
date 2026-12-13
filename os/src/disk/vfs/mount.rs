@@ -58,7 +58,7 @@ pub(super) struct Tmpfs {
     size_kib: Option<usize>,
 }
 
-fn parse_tmpfs_size(value: &str) -> Result<Option<usize>> {
+pub(super) fn parse_tmpfs_size(value: &str) -> Result<Option<usize>> {
     let bytes = value.as_bytes();
     if bytes.is_empty() {
         return Err(EINVAL);
@@ -73,7 +73,7 @@ fn parse_tmpfs_size(value: &str) -> Result<Option<usize>> {
     if count == 0 {
         return Ok(None);
     }
-    let bytes = count.checked_shl(shift).ok_or(EINVAL)?;
+    let bytes = count.checked_mul(1usize << shift).ok_or(EINVAL)?;
     Ok(Some(bytes.div_ceil(super::ram::BLOCK)))
 }
 
@@ -206,33 +206,34 @@ impl FileState {
         covered: u32,
         flags: usize,
         options: &str,
-        source: Option<Vec<u8>>,
+        mut source: Option<Vec<u8>>,
     ) -> Result<usize> {
-        if self.tmpfs.len() == TMPFS_MOUNTS {
-            return Err(-28); // ENOSPC
-        }
-        self.tmpfs.try_reserve(1).map_err(|_| -12isize)?;
-        let mut mode = 0o1777;
-        let (mut uid, mut gid) = (0, 0);
-        let mut max_blocks = None;
+        let mut params = super::fs_context::TmpfsOptions::default();
         for option in options.split(',').filter(|option| !option.is_empty()) {
             let (key, value) = option.split_once('=').ok_or(EINVAL)?;
-            match key {
-                "mode" => {
-                    mode = u16::from_str_radix(value, 8).map_err(|_| EINVAL)?;
-                    if mode & !0o7777 != 0 {
-                        return Err(EINVAL);
-                    }
-                }
-                "uid" => uid = value.parse::<u32>().map_err(|_| EINVAL)?,
-                "gid" => gid = value.parse::<u32>().map_err(|_| EINVAL)?,
-                "size" => max_blocks = parse_tmpfs_size(value)?,
-                _ => return Err(EINVAL),
-            }
+            params.set(key, value)?;
         }
-        if uid == u32::MAX || gid == u32::MAX {
-            return Err(EINVAL);
+        self.create_tmpfs::<U>(covered, flags & MS_RDONLY != 0, params, &mut source)?;
+        Ok(0)
+    }
+
+    pub(super) fn create_tmpfs<U: User>(
+        &mut self,
+        covered: u32,
+        read_only: bool,
+        params: super::fs_context::TmpfsOptions,
+        source: &mut Option<Vec<u8>>,
+    ) -> Result<u32> {
+        if self.tmpfs.len() == TMPFS_MOUNTS {
+            return Err(-28);
         }
+        self.tmpfs.try_reserve(1).map_err(|_| super::ENOMEM)?;
+        let super::fs_context::TmpfsOptions {
+            mode,
+            uid,
+            gid,
+            max_blocks,
+        } = params;
         let now = U::realtime();
         let mut ram = self.ram.borrow_mut();
         let root = ram.add_mount(mode, now)?;
@@ -249,14 +250,14 @@ impl FileState {
         self.tmpfs.push(Tmpfs {
             root,
             covered,
-            read_only: flags & MS_RDONLY != 0,
-            source,
+            read_only,
+            source: source.take(),
             mode,
             uid,
             gid,
             size_kib: max_blocks.map(|blocks| blocks * (super::ram::BLOCK / 1024)),
         });
-        Ok(0)
+        Ok(root)
     }
 
     fn remount_tmpfs(&mut self, root: u32, read_only: bool) -> Result<usize> {

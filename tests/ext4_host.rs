@@ -7647,3 +7647,28 @@ fn stage45_fsopen() {
     assert_eq!(call(25, [5, 1, 0, 0, 0, 0]), 0);
     assert_eq!(call(63, [5, 128, 10, 0, 0, 0]), -61);
 }
+
+#[test]
+fn stage46_fsconfig() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    HostUser::store(16, b"tmpfs\0").unwrap();
+    HostUser::store(32, b"size\0").unwrap();
+    HostUser::store(48, b"1844674407370955161G\0").unwrap();
+    HostUser::store(80, b"4K\0").unwrap();
+    let mut call = |id, args| f.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(431, [3, 6, 0, 0, 0, 0]), -9);
+    assert_eq!(call(431, [1, 6, 0, 0, 0, 0]), -22);
+    for _ in 0..10 {
+        assert_eq!(call(430, [16, 0, 0, 0, 0, 0]), 3);
+        assert_eq!(call(431, [3, 1, 32, 48, 0, 0]), -22);
+        assert_eq!(call(431, [3, 1, 32, 80, 0, 0]), 0);
+        assert_eq!(call(431, [3, 6, 32, 0, 0, 0]), -22);
+        assert_eq!(call(431, [3, 6, 0, 0, 0, 0]), 0);
+        assert_eq!(call(431, [3, 6, 0, 0, 0, 0]), -16);
+        assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
+    }
+}

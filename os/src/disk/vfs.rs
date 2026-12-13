@@ -1171,7 +1171,7 @@ impl FileState {
                 | 279
                 | 285..=287
                 | 291
-                | 430
+                | 430..=431
                 | 436..=437
                 | 439
                 | 441
@@ -1375,6 +1375,7 @@ impl FileState {
             52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
             57 => self.close(a as i32 as isize as usize).map(|()| 0),
             430 => self.fsopen::<U>(a, b as u32),
+            431 => self.fsconfig::<U>(a as u32 as usize, b as u32, c, d, e as i32),
             436 => self.close_range(a as u32, b as u32, c as u32),
             59 => self.pipe::<U>(a, b),
             61 => self.getdents::<U, R>(fs, a, b, c),

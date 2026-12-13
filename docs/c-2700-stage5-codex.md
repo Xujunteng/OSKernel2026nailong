@@ -11,3 +11,7 @@
 ## 45 实现 fsopen 和独立文件系统上下文
 
 VFS、fs_context.rs、procfs.rs 使用按需分配的上下文和共享打开描述，最后关闭时释放。stage45_fsopen 通过，覆盖未知类型、非法 flags、两个 tmpfs 上下文、CLOEXEC、dup 和 close_range。本线的传统挂载无凭据入口，接入 #66 时须统一校验 CAP_SYS_ADMIN。下一步配置和创建。
+
+## 46 实现 fsconfig 与 tmpfs 创建状态转换
+
+VFS、fs_context.rs、mount.rs 共用类型化选项和实际 RAM 根分配。支持 source、ro/rw、size、mode、uid、gid 与 CREATE/CREATE_EXCL。tmpfs 不支持二进制、路径、fd 参数和重配置，明确报错。stage46_fsconfig 通过，覆盖错误 fd、参数、容量溢出及连续十轮创建、重复创建拒绝和关闭。接续 fsmount。
