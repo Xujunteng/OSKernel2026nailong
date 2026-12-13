@@ -1,0 +1,53 @@
+# C 第三阶段持续开发记录（Gemini Neon 独立分支）
+
+开发分支：`feat/c-neon-fs-stage3`
+基线：`origin/feat/c-2700-stage2`（`f88cab3`，包含阶段一至二十九成果）
+独立工作树：`/home/xjt/OSKernel2026nailong-neon`
+
+说明：本记录仅记录 C 第三阶段（阶段三十至三十六）的独立内核开发与最小必要验证，不代表全队集成验收或正式比赛成绩。
+
+---
+
+## 阶段三十 A：单进程文件描述符容量扩展
+
+### 1. 容量与内存评估
+- **单进程上限**：`MAX_FDS` 由 `256` 扩展至 `1024`（支持 `fd 0..=1023`，包含 `fd 1000`），与 Linux 默认 `RLIMIT_NOFILE = 1024` 一致；全局打开文件描述池 `MAX_OPEN_FILES` 扩展至 `1088`，确保单进程打开 1024 个独立文件时先触达 `EMFILE` 而非提前 `ENFILE`，且仍远低于 `Fd(NonZeroU16)` 槽位编码上限（`32767`）。
+- **分段按需表 `FdTable`**：每进程内联保留低位 `64` 个槽位（`128 B`），高位 `64..1024` 拆分为 `15` 个 `64` 项按需堆块（每块 `128 B`，经 `Vec::try_reserve_exact` 可失败分配，`ENOMEM` 无 panic，块清空时即时释放）。单 `ProcessFiles` 静态占用由 `~544 B` 降至 `~280 B`，`512` 进程下静态 BSS 仅 `~143 KiB`（相比扁平 1024 数组节省 `>900 KiB`），常规低编号进程零堆开销，稀疏 `dup2(fd, 1000)` 仅分配 1 个 `128 B` 高位块。
+- **栈与接口安全**：
+  - `fork_process` 通过 `FdTable::try_clone` 仅复制已分配的高位块，不再在内核栈复制大数组；
+  - `poll_ready` 消除原 `[0; MAX_FDS * 8]`（`8 KiB`）栈数组，改为 64 项分块（`512 B` 栈缓冲）双遍扫描/回写；
+  - `procfs` 的 `FD_TABLE_SPAN = MAX_FILE_TABLES * FD_GENERATIONS * MAX_FDS` 增加编译期防溢出断言，在 512 进程表规模下仍远高于 `1 << 24`；`select::BYTES` 同步扩至 `128 B`（1024 位），LA `la_suite_select::Interest::Select` 改为按需堆分配，避免 `416` 个任务槽位的静态 BSS 膨胀。
+
+### 2. 关键修改文件
+- `os/src/disk/vfs.rs`
+- `os/src/disk/vfs/procfs.rs`
+- `kernel/src/la_suite_select.rs`
+- `kernel/src/la_suite_process.rs`
+- `tests/ext4_host.rs`
+
+### 3. 必要验证结果
+- 宿主定向单测：`fd_table_expands_sparsely_to_1024_and_reclaims_chunks` 通过（验证 `MAX_FDS >= 1024`、稀疏 `dup3(3, 1000)` 仅分配 1 个高位块、读写共享描述、1023 合法/1024 `EBADF`、`fork` 独立复制及关闭后高位块自动回收）。
+- 静态检查：`git diff --check`、RV/LA `official` Clippy 零警告通过。
+
+### 4. 尚未完成与下一步
+- 阶段三十 A 已完成。
+
+---
+
+## 阶段三十 B：高编号文件描述符完整操作语义
+
+### 1. 已实现功能
+- **原位替换与 ABI 归一化**：`dup`/`dup3`/`fcntl`/`close` 统一按 32 位有符号 `int` 归一化 fd 参数，防止 64 位寄存器高位残留或负数误判；`dup3` 替换已有高编号描述符时复用已分配高位块（`close_inner(..., false)`），避免关闭旧描述符后发生 `ENOMEM` 破坏原子性；`poll` 入口按 `Self::fd_limit::<U>()` 校验 `nfds` 并复用分块安全路径。
+- **全链路高编号核对**：验证 `dup`/`dup3`/`F_DUPFD`/`F_DUPFD_CLOEXEC`/`F_GETFD`/`F_SETFD`/`close`/`close_range`（含 `UINT_MAX` 与 `CLOSE_RANGE_CLOEXEC`）/`close_on_exec`/`fork`/引用计数归零释放/`RLIMIT_NOFILE` 动态下调（保留已开高 fd 访问、拒绝新分配）以及 `/proc/self/fd`、`fdinfo`、`poll`（跨 64 项分块）、`pselect6`（`nfds=1001`）与 `epoll`（高 `epfd` 监听高目标 fd）。
+- `close_range01` 当前仍缺 B 的 `CLONE_FILES` 共享文件表拆分与 A/B 侧辅助块设备/运行器条件，本阶段完成 C 侧单进程高编号 fd 全语义。
+
+### 2. 关键修改文件
+- `os/src/disk/vfs.rs`
+- `tests/ext4_host.rs`
+
+### 3. 必要验证结果
+- 宿主定向单测：`high_fd_operations_dup_fcntl_close_range_procfs_poll_select_epoll_and_rlimit` 与 `fd_table_expands_sparsely_to_1024_and_reclaims_chunks` 通过。
+- 静态检查：`make fmt`、`git diff --check`、RV/LA `official` Clippy 零警告通过。
+
+### 4. 下一步开发位置
+- 进入 **阶段三十一**（`os/src/disk/vfs/ram.rs`、`os/src/disk/vfs/mount.rs`、`os/src/disk/vfs.rs`）：核查并补齐 RAM/tmpfs 作为 OverlayFS 真实可写上层所缺能力。
