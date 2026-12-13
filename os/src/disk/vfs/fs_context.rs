@@ -123,6 +123,9 @@ impl FileState {
 impl FileState {
     fn context_index(&self, fd: usize) -> Result<usize> {
         let (slot, file) = self.open_file(fd)?;
+        if file.flags & super::O_PATH != 0 {
+            return Err(super::EBADF);
+        }
         if !matches!(file.object, Object::FsContext) {
             return Err(EINVAL);
         }
@@ -142,7 +145,7 @@ impl FileState {
         aux: i32,
     ) -> Result<usize> {
         if (fd as i32) < 0 {
-            return Err(-9);
+            return Err(EINVAL);
         }
         let valid = match cmd {
             0 => key != 0 && value == 0 && aux == 0,
@@ -205,9 +208,22 @@ impl FileState {
             }
             5 => {
                 self.open_file(aux as usize)?;
-                return Err(-95);
+                return Err(EINVAL);
             }
-            // tmpfs accepts no binary, path or fd parameters.
+            // No tmpfs parameter accepts a binary blob, path or descriptor.
+            2 => {
+                if !U::check(value, aux as usize, false) {
+                    return Err(EFAULT);
+                }
+                return Err(EINVAL);
+            }
+            3 | 4 => {
+                let mut path = [0; super::MAX_PATH];
+                if U::path(value, &mut path)?.is_empty() && cmd == 3 {
+                    return Err(super::ENOENT);
+                }
+                return Err(EINVAL);
+            }
             _ => return Err(-95),
         }
         Ok(0)
@@ -219,9 +235,10 @@ impl FileState {
         if flags & !1 != 0 {
             return Err(EINVAL);
         }
+        let attrs = super::mount::mount_bits(u64::from(attrs))?;
         let index = self.context_index(fd)?;
         let Phase::Created(root) = self.contexts[index].phase else {
-            return Err(super::EBUSY);
+            return Err(EINVAL);
         };
         let mount_fd = self.tmpfs_descriptor::<U>(root, flags == 1, attrs)?;
         self.contexts[index].phase = Phase::Mounted;

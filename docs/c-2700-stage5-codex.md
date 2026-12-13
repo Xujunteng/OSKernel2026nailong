@@ -51,3 +51,7 @@ VFS、fs_context.rs、mount_api.rs、statfs.rs、procfs.rs 区分匿名上下文
 ## 52A 完善挂载对象最后引用释放
 
 VFS、mapping.rs、fifo.rs、overlay.rs、mount.rs、procfs.rs 在 VM、目录、进程映像、FIFO 和叠加后备引用消失时检查未附着实例。禁止在未附着树下遗留不可达挂载。stage52_mount_lifetime 通过，覆盖父进程独占上下文回收、子表继续使用、CLOEXEC、dup、close_range、克隆和映射延迟回收、进程退出及同工作区重置。下一步核对描述符失败路径。
+
+## 52B 修正挂载描述符错误码及失败回滚验证
+
+VFS、fs_context.rs、mount.rs、mount_api.rs 补齐 O_PATH 的 I/O 限制和无后端时的 EINVAL，校验不支持的参数类型，拒绝已删除目标。stage52_descriptor_failures 以四个 fd 的受限表覆盖 EMFILE 后上下文保留、腾出名额后挂载、dup3 替换和坏地址，断言通过。对照 [Linux fsconfig](https://codebrowser.dev/linux/linux/fs/fsopen.c.html) 和 [fsmount](https://codebrowser.dev/linux/linux/fs/namespace.c.html)。最后核对真实来宾分发。

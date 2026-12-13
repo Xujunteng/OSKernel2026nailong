@@ -2022,6 +2022,9 @@ impl FileState {
 
     pub(super) fn slot_events(&self, slot: usize, depth: u8) -> Option<(u16, u16, bool)> {
         let file = self.files[slot]?;
+        if file.flags & O_PATH != 0 {
+            return None;
+        }
         let (ready, always) = match file.object {
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             Object::Socket(socket) => {
@@ -2077,7 +2080,7 @@ impl FileState {
                 if flags & O_PATH != 0 {
                     return Err(EBADF);
                 }
-                let mask = O_APPEND | O_NONBLOCK | O_ASYNC | O_DIRECT;
+                let mask = O_APPEND | O_NONBLOCK | O_ASYNC | O_DIRECT | O_NOATIME;
                 if let Object::Node(inode) = object
                     && inode >= FIRST_INODE
                     && self.ram.borrow().is_append(inode)
@@ -3835,6 +3838,9 @@ impl FileState {
         whence: usize,
     ) -> Result<usize> {
         let (slot, file) = self.open_file(fd)?;
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
         let Object::Node(inode) = file.object else {
             return Err(ESPIPE);
         };
@@ -4462,6 +4468,9 @@ impl FileState {
 
     fn sync_file<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<usize> {
         let (_, file) = self.open_file(fd)?;
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
         match file.object {
             Object::Node(inode) if fat::contains(inode) => {
                 self.mount.borrow().flush(fs.storage())?;
@@ -4480,6 +4489,9 @@ impl FileState {
         capacity: usize,
     ) -> Result<usize> {
         let (slot, file) = self.open_file(fd)?;
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
         let Object::Node(inode) = file.object else {
             return Err(ENOTDIR);
         };

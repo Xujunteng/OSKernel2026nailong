@@ -12,7 +12,7 @@ const ATTR_MASK: u64 = 0xff | NOSYMFOLLOW;
 const DETACHED: PathRef = PathRef { inode: 0, mount: 0 };
 
 // Linux MOUNT_ATTR_* and MS_* use different encodings above NOEXEC.
-fn mount_bits(attrs: u64) -> Result<usize> {
+pub(in super::super) fn mount_bits(attrs: u64) -> Result<usize> {
     if attrs & !ATTR_MASK != 0 {
         return Err(EINVAL);
     }
@@ -70,9 +70,8 @@ impl FileState {
         &mut self,
         root: u32,
         cloexec: bool,
-        attrs: u32,
+        flags: usize,
     ) -> Result<usize> {
-        let flags = mount_bits(u64::from(attrs))?;
         self.detached_descriptor::<U>(
             Instance {
                 id: self.next_mount_id,

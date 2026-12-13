@@ -7681,11 +7681,11 @@ fn stage47_fsmount() {
         let table = stage4_text(call, b"/proc/self/mountinfo\0");
         for _ in 0..10 {
             assert_eq!(call(430, [16, 0, 0, 0, 0, 0]), 3);
-            assert_eq!(call(432, [3, 0, 0, 0, 0, 0]), -16);
+            assert_eq!(call(432, [3, 0, 0, 0, 0, 0]), -22);
             assert_eq!(call(431, [3, 6, 0, 0, 0, 0]), 0);
             assert_eq!(call(432, [3, 0, 0x30, 0, 0, 0]), -22);
             assert_eq!(call(432, [3, 1, 1, 0, 0, 0]), 4);
-            assert_eq!(call(432, [3, 0, 0, 0, 0, 0]), -16);
+            assert_eq!(call(432, [3, 0, 0, 0, 0, 0]), -22);
             assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
             assert_eq!(call(25, [4, 1, 0, 0, 0, 0]), 1);
             assert_eq!(call(44, [4, 256, 0, 0, 0, 0]), 0);
@@ -8066,4 +8066,60 @@ fn stage52_mount_lifetime() {
         .unwrap();
     assert_eq!(f.mount_resources(), (0, 0, 0));
     assert_eq!(call!(432, [3, 0, 0, 0, 0, 0]), -9);
+}
+
+#[test]
+fn stage52_descriptor_failures() {
+    use vfs::User;
+    struct Four;
+    impl User for Four {
+        fn nofile_limit() -> usize {
+            4
+        }
+        fn check(a: usize, n: usize, w: bool) -> bool {
+            HostUser::check(a, n, w)
+        }
+        fn load(a: usize, b: &mut [u8]) -> Result<(), isize> {
+            HostUser::load(a, b)
+        }
+        fn store(a: usize, b: &[u8]) -> Result<(), isize> {
+            HostUser::store(a, b)
+        }
+        fn path(a: usize, b: &mut [u8]) -> Result<&str, isize> {
+            HostUser::path(a, b)
+        }
+        fn console_write(_: &[u8]) {}
+    }
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    HostUser::store(16, b"tmpfs\0").unwrap();
+    HostUser::store(32, b"/tmp\0").unwrap();
+    HostUser::store(48, b"\0").unwrap();
+    macro_rules! call {
+        ($nr:expr,$args:expr) => {
+            f.syscall::<Four, _>(&mut fs, $nr, $args)
+        };
+    }
+    assert_eq!(call!(431, [usize::MAX, 6, 0, 0, 0, 0]), -22);
+    assert_eq!(call!(430, [16, 0, 0, 0, 0, 0]), 3);
+    assert_eq!(call!(432, [3, 0, 0, 0, 0, 0]), -22);
+    assert_eq!(call!(431, [3, 6, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(430, [16, 0, 0, 0, 0, 0]), -24);
+    assert_eq!(call!(428, [0, 32, 1, 0, 0, 0]), -24);
+    assert_eq!(call!(432, [3, 0, 0, 0, 0, 0]), -24);
+    assert_eq!(f.mount_resources(), (1, 0, 1));
+    assert_eq!(call!(57, [0; 6]), 0);
+    assert_eq!(call!(432, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(432, [3, 0, 0, 0, 0, 0]), -22);
+    assert_eq!(call!(61, [0, 256, 128, 0, 0, 0]), -9);
+    assert_eq!(call!(62, [0; 6]), -9);
+    assert_eq!(call!(82, [0; 6]), -9);
+    assert_eq!(call!(442, [0, 48, 4096, usize::MAX, 32, 0]), -14);
+    assert_eq!(call!(24, [1, 3, 0, 0, 0, 0]), 3);
+    assert_eq!(call!(431, [3, 6, 0, 0, 0, 0]), -22);
+    assert_eq!(f.mount_resources(), (0, 1, 1));
+    assert_eq!(call!(24, [1, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(f.mount_resources(), (0, 0, 0));
 }

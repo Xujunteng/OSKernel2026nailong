@@ -10,6 +10,7 @@ use procfs::ProcOutput;
 
 #[path = "mount_api.rs"]
 mod mount_api;
+pub(super) use mount_api::mount_bits;
 
 const MS_RDONLY: usize = 1;
 pub(super) const MS_NODEV: usize = 4;
@@ -466,6 +467,9 @@ impl FileState {
         name: super::OpenName,
     ) -> Result<usize> {
         let current = self.instance_at_root(src.path()).ok_or(EINVAL)?;
+        if dst.links == 0 {
+            return Err(super::ENOENT);
+        }
         // No namespace for a new attachment below a detached tree.
         if self
             .instances
