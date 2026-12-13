@@ -187,6 +187,9 @@ impl FileState {
             flags & EMPTY_PATH != 0,
             flags & NOFOLLOW == 0,
         )?;
+        if src.mount == 0 || src.mount == super::super::fs_context::ANON_MOUNT {
+            return Err(-95);
+        }
         let cloexec = flags & O_CLOEXEC != 0;
         if flags & CLONE == 0 {
             return self.path_descriptor::<U>(src.path(), name, cloexec);

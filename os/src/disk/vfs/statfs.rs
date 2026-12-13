@@ -11,6 +11,9 @@ impl FileState {
         path: super::PathRef,
         output: usize,
     ) -> Result<usize> {
+        if path.mount == super::fs_context::ANON_MOUNT {
+            return anonymous::<U>(output);
+        }
         let inode = path.inode;
         let (magic, block_size, usage, read_only) = if fat::contains(inode) {
             let mount = self.mount.borrow();
@@ -40,15 +43,24 @@ impl FileState {
         } else {
             (0xef53, 4096, fs.space_usage().map_err(errno)?, true)
         };
-        write::<U>(
-            output,
-            magic,
-            block_size,
-            usage,
-            read_only || self.check_mount_write(path.mount).is_err(),
-            self.nosymfollow(path.mount),
-        )
+        let flags = self.mount_flags(path.mount);
+        // ST_NOSUID/NODEV/NOEXEC/NOATIME/NODIRATIME share the MS_* bit values.
+        let mut status = flags & (2 | 4 | 8 | 1024 | 2048);
+        if self.nosymfollow(path.mount) {
+            status |= 8192;
+        }
+        if flags & super::mount::MS_RELATIME != 0 {
+            status |= 4096;
+        }
+        if read_only || self.check_mount_write(path.mount).is_err() {
+            status |= 1;
+        }
+        write::<U>(output, magic, block_size, usage, status as u64)
     }
+}
+
+pub(super) fn anonymous<U: User>(output: usize) -> Result<usize> {
+    write::<U>(output, 0x0904_1934, 4096, ext4::SpaceUsage::default(), 0)
 }
 
 fn write<U: User>(
@@ -56,8 +68,7 @@ fn write<U: User>(
     magic: u64,
     block_size: u64,
     usage: ext4::SpaceUsage,
-    read_only: bool,
-    nosymfollow: bool,
+    status: u64,
 ) -> Result<usize> {
     let mut bytes = [0; 120];
     // Seven 64-bit counts, two packed fsid words, name/fragment size,
@@ -73,7 +84,7 @@ fn write<U: User>(
         usage.fsid,
         255,
         block_size,
-        0x20 | u64::from(read_only) | (u64::from(nosymfollow) << 13), // ST_VALID, RDONLY, NOSYMFOLLOW
+        0x20 | status, // ST_VALID
     ];
     for (field, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
         *field = word.to_le_bytes();

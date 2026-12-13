@@ -1357,6 +1357,9 @@ impl FileState {
             43 => self
                 .metadata_at::<U, R>(fs, AT_FDCWD as usize, a, 0)
                 .and_then(|node| self.statfs::<U, R>(fs, node.path(), b)),
+            44 if matches!(self.open_file(a)?.1.object, Object::FsContext) => {
+                statfs::anonymous::<U>(b)
+            }
             44 => match self.open_file(a)?.1.object.inode() {
                 Some(_) => self
                     .fd_metadata(fs, a)
@@ -1423,7 +1426,17 @@ impl FileState {
             279 => self.memfd_create::<U>(a, b as u32),
             285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self.metadata_at::<U, R>(fs, a, b, c).and_then(|meta| {
-                let (attrs, mask) = self.statx_attributes(meta.inode);
+                let (mut attrs, mut mask) = self.statx_attributes(meta.inode);
+                const MOUNT_ROOT: u64 = 0x2000;
+                if meta.mount != 0 && meta.mount != fs_context::ANON_MOUNT {
+                    mask |= MOUNT_ROOT;
+                    if meta.path() == ROOT_PATH
+                        || meta.inode == procfs::ROOT
+                        || self.instance_at_root(meta.path()).is_some()
+                    {
+                        attrs |= MOUNT_ROOT;
+                    }
+                }
                 write_statx::<U>(e, meta, self.stat_device(meta.inode), attrs, mask)
             }),
             291 => Err(EINVAL),

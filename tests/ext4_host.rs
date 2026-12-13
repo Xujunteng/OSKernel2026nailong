@@ -7957,3 +7957,48 @@ fn stage51_atime() {
         REALTIME.set(None);
     });
 }
+
+#[test]
+fn stage51_mount_views() {
+    use vfs::User;
+    stage4_case("mount-views", |call| {
+        let cwd = (-100isize) as usize;
+        for (addr, name) in [
+            (16, "tmpfs"),
+            (32, "/tmp/m"),
+            (64, "/proc/self/fd/3"),
+            (96, ""),
+            (128, "/proc/self/fd/4"),
+        ] {
+            HostUser::store(addr, format!("{name}\0").as_bytes()).unwrap();
+        }
+        assert_eq!(call(34, [cwd, 32, 0o755, 0, 0, 0]), 0);
+        assert_eq!(call(430, [16, 0, 0, 0, 0, 0]), 3);
+        assert_eq!(call(44, [3, 256, 0, 0, 0, 0]), 0);
+        assert_eq!(user_word(256), 0x09041934);
+        let n = call(78, [cwd, 64, 256, 128, 0, 0]);
+        assert!(n > 0);
+        USER.with_borrow(|mem| assert_eq!(&mem[256..256 + n as usize], b"anon_inode:[fscontext]"));
+        assert_eq!(call(431, [3, 6, 0, 0, 0, 0]), 0);
+        assert_eq!(call(432, [3, 0, 0x20008e, 0, 0, 0]), 4);
+        assert_eq!(call(291, [4, 96, 4096, 4096, 512, 0]), 0);
+        let id = user_word(656);
+        assert!(id >= 1028);
+        assert_ne!(user_word(520) & 0x2000, 0);
+        assert_eq!(call(78, [cwd, 128, 256, 128, 0, 0]), 1);
+        USER.with_borrow(|mem| assert_eq!(mem[256], b'/'));
+        assert!(stage4_text(call, b"/proc/self/fdinfo/4\0").contains(&format!("mnt_id:\t{id}\n")));
+        assert_eq!(call(429, [4, 96, cwd, 32, 4, 0]), 0);
+        assert_eq!(call(78, [cwd, 128, 256, 128, 0, 0]), 6);
+        USER.with_borrow(|mem| assert_eq!(&mem[256..262], b"/tmp/m"));
+        for (nr, arg) in [(43, 32), (44, 4)] {
+            assert_eq!(call(nr, [arg, 256, 0, 0, 0, 0]), 0);
+            assert_eq!(user_word(336), 0x20 | 14 | 2048 | 4096 | 8192);
+        }
+        let info = stage4_text(call, b"/proc/2/mountinfo\0");
+        assert!(info.contains(&format!("{id} 1 ")));
+        assert!(info.contains("rw,nosuid,nodev,noexec,nodiratime,relatime,nosymfollow"));
+        assert_eq!(call(436, [3, 4, 0, 0, 0, 0]), 0);
+        assert_eq!(call(39, [32, 0, 0, 0, 0, 0]), 0);
+    });
+}

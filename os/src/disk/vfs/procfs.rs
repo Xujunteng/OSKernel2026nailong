@@ -1432,7 +1432,12 @@ impl FileState {
     ) -> Result<usize> {
         let mount = self.files[open_slot].ok_or(ENOENT)?.mount;
         let at = super::PathRef { inode, mount };
-        if self.instance_at_root(at).is_some()
+        let detached = self
+            .instances
+            .iter()
+            .find(|m| m.id == mount && m.detached());
+        if detached.is_some()
+            || self.instance_at_root(at).is_some()
             || (mount != self.mount_id(inode)
                 && (inode >= FIRST_INODE
                     || super::overlay::contains(inode)
@@ -1442,7 +1447,10 @@ impl FileState {
             let (start, visible) = self.directory_path_from(
                 fs,
                 at,
-                self.processes[self.active].root,
+                detached.map_or(self.processes[self.active].root, |m| super::PathRef {
+                    inode: m.root,
+                    mount,
+                }),
                 &mut path,
                 true,
             )?;

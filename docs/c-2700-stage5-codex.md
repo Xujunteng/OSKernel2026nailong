@@ -43,3 +43,7 @@ VFS、mount.rs、mapping.rs、rv_vfs.rs、os/src/mm/linux_vm_pages.rs、kernel/s
 ## 51C 实现挂载访问时间策略
 
 VFS、mount.rs、mount_api.rs、times.rs、ram.rs、file_copy.rs 接入普通读取、目录枚举和内核文件传输的 RAM atime。只读、O_NOATIME、inode 禁用、目录禁用、严格及相对时间分开处理，读取 EXT4 下层不触发复制。stage51_atime 通过，核对相对时间的 24 小时规则、ctime 不变及目录读取。51B 的 LA official 离线检查也已通过。下一步导出。
+
+## 51D 完善挂载属性和 procfs 信息
+
+VFS、fs_context.rs、mount_api.rs、statfs.rs、procfs.rs 区分匿名上下文、未附着根和已附着路径。statx 标明挂载根，statfs/fstatfs 按实例导出，fdinfo 保留真实 ID。stage51_mount_views 通过，覆盖上下文链接和匿名文件系统、挂载前后 fd 链接、数字 PID mountinfo、时间及访问标志。下一步最后引用与退出。

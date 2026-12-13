@@ -2,6 +2,9 @@
 //! Contexts are owned by open descriptions, never by a process fd number.
 use super::{EFAULT, EINVAL, ENODEV, ENOMEM, FileState, Metadata, O_CLOEXEC, Object, Result, User};
 
+// Internal anon_inodefs, outside the namespace mount list.
+pub(super) const ANON_MOUNT: u32 = 3;
+
 pub(super) struct FsContext {
     slot: usize,
     options: TmpfsOptions,
@@ -95,6 +98,7 @@ impl FileState {
             Object::FsContext,
             2 | if flags == 1 { O_CLOEXEC } else { 0 },
         );
+        self.files[slot].as_mut().unwrap().mount = ANON_MOUNT;
         self.contexts.push(FsContext {
             slot,
             options: TmpfsOptions::default(),
