@@ -55,3 +55,18 @@ VFS、mapping.rs、fifo.rs、overlay.rs、mount.rs、procfs.rs 在 VM、目录�
 ## 52B 修正挂载描述符错误码及失败回滚验证
 
 VFS、fs_context.rs、mount.rs、mount_api.rs 补齐 O_PATH 的 I/O 限制和无后端时的 EINVAL，校验不支持的参数类型，拒绝已删除目标。stage52_descriptor_failures 以四个 fd 的受限表覆盖 EMFILE 后上下文保留、腾出名额后挂载、dup3 替换和坏地址，断言通过。对照 [Linux fsconfig](https://codebrowser.dev/linux/linux/fs/fsopen.c.html) 和 [fsmount](https://codebrowser.dev/linux/linux/fs/namespace.c.html)。最后核对真实来宾分发。
+
+## 52C 双架构来宾验证与接续
+
+新增 tests/fixtures/c_mount_api.rs，沿用本队 c_vfs_probe.rs 的系统调用包装和 scripts/static_disk_probe.py 的合成盘工具。核对 [Linux v6.12 UAPI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/mount.h) 及 asm-generic/unistd.h，未引入第三方实现。
+
+ec68f4e 上使用 Rust 1.99.1、locked/offline、QEMU 9.2.1，RV 串口为 OpenSBI v1.7。RV disk-suite 和 LA la-suite 各运行一次独立静态 ELF。两端均 verified、通过程序内断言、退出 0 且 complete 1。覆盖六个调用、创建后关闭上下文、挂载后关闭 fd、先卸原实例、克隆读回、只读拒写、noexec 拒绝 mmap 和 mprotect、关 fd 后映射保持忙引用以及 munmap 后卸载。日志位于本地 build/c5-mount-api/{rv,la}/c_mount_api/serial.log。复现时用新输出目录，在项目根设置已有交叉编译器 PATH 和 SBI，调用：
+
+```python
+from static_disk_probe import ROOT, verify_probes  # PYTHONPATH=scripts
+for arch in ("rv", "la"):
+    assert verify_probes(arch, [("c_mount_api", b"mount API verified")],
+                         ROOT / "build" / "mount-api-replay" / arch)
+```
+
+本线到此止于阶段 52。新式创建仅接 tmpfs，非递归克隆复用可支持的目录与普通文件，未接 fspick、IDMAP、共享传播、完整命名空间或可写 EXT4。新挂载原题未跑。后续评审时先核对 #66 的挂载权限和 #64 的共享表生命周期，再按具体原题的设备要求对接 A 辅助盘和 B 运行器。无官方成绩推算。
