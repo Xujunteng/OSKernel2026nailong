@@ -714,6 +714,7 @@ impl<'a> Tasks<'a> {
         }
         *next_pid += 1;
         let mut task = Task {
+            select_wait: None,
             signals: self.slots[self.active].signals.fork(),
             stopped: false,
             job_event: None,

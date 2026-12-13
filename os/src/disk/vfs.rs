@@ -72,7 +72,7 @@ pub(crate) mod rv_socket;
 
 #[cfg(target_arch = "loongarch64")]
 pub(crate) use rtc::EntropySource;
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
 #[path = "vfs/select.rs"]
 pub(crate) mod select;
 #[path = "vfs/statfs.rs"]
@@ -94,6 +94,7 @@ const ENXIO: isize = -6;
 const E2BIG: isize = -7;
 const EBADF: isize = -9;
 const EAGAIN: isize = -11;
+const ENOMEM: isize = -12;
 const EFAULT: isize = -14;
 const EBUSY: isize = -16;
 const EEXIST: isize = -17;
@@ -162,18 +163,19 @@ impl ResolveOptions {
     };
 }
 const PIPE_FIRST_INODE: u32 = unix::FIRST_INODE - (2 * MAX_OPEN_FILES) as u32;
-// One process can hold the channels for a 96-pipe ring.
-pub(crate) const MAX_FDS: usize = 256;
+// Support at least 1024 descriptors per process (matching Linux default RLIMIT_NOFILE).
+pub(crate) const MAX_FDS: usize = 1024;
+const INLINE_FDS: usize = 64;
+const FD_CHUNK_SIZE: usize = 64;
+const HIGH_FD_CHUNKS: usize = (MAX_FDS - INLINE_FDS) / FD_CHUNK_SIZE;
+const _: () = assert!(INLINE_FDS + HIGH_FD_CHUNKS * FD_CHUNK_SIZE == MAX_FDS);
 #[cfg(target_arch = "loongarch64")]
 const MAX_FILE_TABLES: usize = crate::la_user_cpu::SUITE_PROCESSES;
 #[cfg(not(target_arch = "loongarch64"))]
 pub(crate) const MAX_FILE_TABLES: usize = 128;
-// fork shares descriptions; retain the architecture's separate open-file budget.
-const MAX_OPEN_FILES: usize = if cfg!(target_arch = "loongarch64") {
-    544
-} else {
-    512
-};
+// Keep enough global open-file descriptions so a single process can open up to
+// MAX_FDS distinct files while parent/sibling tasks retain their own open files.
+const MAX_OPEN_FILES: usize = 1088;
 // Exclusive PID allocator limit shared by the disk-suite runners and procfs.
 pub(crate) const PROC_PID_MAX: usize = 1 << 22;
 // reset() prepares standard I/O before the first case PID is known.
@@ -286,14 +288,233 @@ pub(crate) struct ExecIdentity {
     len: u8,
 }
 
-#[derive(Clone, Copy)]
+struct FdTable {
+    inline: [Option<Fd>; INLINE_FDS],
+    high: [Option<alloc::boxed::Box<[Option<Fd>; FD_CHUNK_SIZE]>>; HIGH_FD_CHUNKS],
+}
+
+impl FdTable {
+    const EMPTY: Self = Self {
+        inline: [None; INLINE_FDS],
+        high: [const { None }; HIGH_FD_CHUNKS],
+    };
+
+    fn reset(&mut self) {
+        self.inline.fill(None);
+        self.high.fill(None);
+    }
+
+    fn try_alloc_chunk() -> Result<alloc::boxed::Box<[Option<Fd>; FD_CHUNK_SIZE]>> {
+        let mut entries = alloc::vec::Vec::new();
+        entries
+            .try_reserve_exact(FD_CHUNK_SIZE)
+            .map_err(|_| ENOMEM)?;
+        entries.resize(FD_CHUNK_SIZE, None);
+        Ok(entries
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("exact fd chunk length"))
+    }
+
+    pub(super) fn get(&self, fd: usize) -> Option<Fd> {
+        if fd < INLINE_FDS {
+            self.inline[fd]
+        } else if fd < MAX_FDS {
+            let offset = fd - INLINE_FDS;
+            self.high[offset / FD_CHUNK_SIZE]
+                .as_deref()
+                .and_then(|chunk| chunk[offset % FD_CHUNK_SIZE])
+        } else {
+            None
+        }
+    }
+
+    fn ensure_slot(&mut self, fd: usize) -> Result<()> {
+        if fd >= MAX_FDS {
+            return Err(EBADF);
+        }
+        if fd >= INLINE_FDS {
+            let chunk_index = (fd - INLINE_FDS) / FD_CHUNK_SIZE;
+            if self.high[chunk_index].is_none() {
+                self.high[chunk_index] = Some(Self::try_alloc_chunk()?);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_reserved(&mut self, fd: usize, value: Fd) {
+        if fd < INLINE_FDS {
+            self.inline[fd] = Some(value);
+        } else {
+            let offset = fd - INLINE_FDS;
+            let chunk = self.high[offset / FD_CHUNK_SIZE]
+                .as_deref_mut()
+                .expect("reserved high fd chunk");
+            chunk[offset % FD_CHUNK_SIZE] = Some(value);
+        }
+    }
+
+    fn clear(&mut self, fd: usize, reclaim_empty: bool) -> Option<Fd> {
+        if fd < INLINE_FDS {
+            self.inline[fd].take()
+        } else if fd < MAX_FDS {
+            let offset = fd - INLINE_FDS;
+            let chunk_index = offset / FD_CHUNK_SIZE;
+            let taken = self.high[chunk_index]
+                .as_deref_mut()
+                .and_then(|chunk| chunk[offset % FD_CHUNK_SIZE].take());
+            if reclaim_empty
+                && taken.is_some()
+                && self.high[chunk_index]
+                    .as_deref()
+                    .is_some_and(|chunk| chunk.iter().all(Option::is_none))
+            {
+                self.high[chunk_index] = None;
+            }
+            taken
+        } else {
+            None
+        }
+    }
+
+    fn next_free(&self, minimum: usize, limit: usize) -> Result<usize> {
+        let limit = limit.min(MAX_FDS);
+        if minimum >= limit {
+            return Err(EMFILE);
+        }
+        let inline_end = limit.min(INLINE_FDS);
+        if minimum < inline_end
+            && let Some(fd) = (minimum..inline_end).find(|&fd| self.inline[fd].is_none())
+        {
+            return Ok(fd);
+        }
+        let high_start = minimum.max(INLINE_FDS);
+        if high_start >= limit {
+            return Err(EMFILE);
+        }
+        let first_chunk = (high_start - INLINE_FDS) / FD_CHUNK_SIZE;
+        let last_chunk = (limit - 1 - INLINE_FDS) / FD_CHUNK_SIZE;
+        for chunk_index in first_chunk..=last_chunk {
+            let base = INLINE_FDS + chunk_index * FD_CHUNK_SIZE;
+            let start = high_start.saturating_sub(base);
+            let end = (limit - base).min(FD_CHUNK_SIZE);
+            match self.high[chunk_index].as_deref() {
+                None => return Ok(base + start),
+                Some(chunk) => {
+                    if let Some(rel) = (start..end).find(|&i| chunk[i].is_none()) {
+                        return Ok(base + rel);
+                    }
+                }
+            }
+        }
+        Err(EMFILE)
+    }
+
+    pub(super) fn next_open_from(&self, start: usize) -> Option<(usize, Fd)> {
+        if start >= MAX_FDS {
+            return None;
+        }
+        if start < INLINE_FDS {
+            for (fd, entry) in self.inline.iter().enumerate().skip(start) {
+                if let Some(entry) = *entry {
+                    return Some((fd, entry));
+                }
+            }
+        }
+        let high_start = start.max(INLINE_FDS);
+        let first_chunk = (high_start - INLINE_FDS) / FD_CHUNK_SIZE;
+        for chunk_index in first_chunk..HIGH_FD_CHUNKS {
+            let Some(chunk) = self.high[chunk_index].as_deref() else {
+                continue;
+            };
+            let base = INLINE_FDS + chunk_index * FD_CHUNK_SIZE;
+            let offset = high_start.saturating_sub(base);
+            for (rel, entry) in chunk.iter().enumerate().skip(offset) {
+                if let Some(entry) = *entry {
+                    return Some((base + rel, entry));
+                }
+            }
+        }
+        None
+    }
+
+    fn for_each_open(&self, mut f: impl FnMut(usize, Fd)) {
+        for (fd, entry) in self.inline.iter().enumerate() {
+            if let Some(entry) = *entry {
+                f(fd, entry);
+            }
+        }
+        for (chunk_index, chunk) in self.high.iter().enumerate() {
+            let Some(chunk) = chunk.as_deref() else {
+                continue;
+            };
+            let base = INLINE_FDS + chunk_index * FD_CHUNK_SIZE;
+            for (rel, entry) in chunk.iter().enumerate() {
+                if let Some(entry) = *entry {
+                    f(base + rel, entry);
+                }
+            }
+        }
+    }
+
+    fn set_cloexec_range(&mut self, start: usize, end: usize) {
+        let end = end.min(MAX_FDS - 1);
+        if start > end {
+            return;
+        }
+        if start < INLINE_FDS {
+            let inline_end = end.min(INLINE_FDS - 1);
+            for entry in self.inline[start..=inline_end].iter_mut().flatten() {
+                *entry = Fd::new(entry.slot(), true);
+            }
+        }
+        if end >= INLINE_FDS {
+            let high_start = start.max(INLINE_FDS);
+            let first_chunk = (high_start - INLINE_FDS) / FD_CHUNK_SIZE;
+            let last_chunk = (end - INLINE_FDS) / FD_CHUNK_SIZE;
+            for chunk_index in first_chunk..=last_chunk {
+                let Some(chunk) = self.high[chunk_index].as_deref_mut() else {
+                    continue;
+                };
+                let base = INLINE_FDS + chunk_index * FD_CHUNK_SIZE;
+                let lo = high_start.saturating_sub(base);
+                let hi = (end - base).min(FD_CHUNK_SIZE - 1);
+                for entry in chunk[lo..=hi].iter_mut().flatten() {
+                    *entry = Fd::new(entry.slot(), true);
+                }
+            }
+        }
+    }
+
+    fn try_clone(&self) -> Result<Self> {
+        let mut high = [const { None }; HIGH_FD_CHUNKS];
+        for (dst, src) in high.iter_mut().zip(self.high.iter()) {
+            if let Some(chunk) = src.as_deref() {
+                let mut cloned = Self::try_alloc_chunk()?;
+                cloned.copy_from_slice(chunk);
+                *dst = Some(cloned);
+            }
+        }
+        Ok(Self {
+            inline: self.inline,
+            high,
+        })
+    }
+
+    #[cfg(test)]
+    fn allocated_high_chunks(&self) -> usize {
+        self.high.iter().filter(|chunk| chunk.is_some()).count()
+    }
+}
+
 struct ProcessFiles {
     pid: usize,
     close_generation: u64,
     cwd: u32,
     root: u32,
     umask: u16,
-    descriptors: [Option<Fd>; MAX_FDS],
+    descriptors: FdTable,
 }
 
 impl ProcessFiles {
@@ -303,8 +524,17 @@ impl ProcessFiles {
         cwd: 0,
         root: ext4::ROOT,
         umask: 0o022,
-        descriptors: [None; MAX_FDS],
+        descriptors: FdTable::EMPTY,
     };
+
+    fn reset(&mut self) {
+        self.pid = 0;
+        self.close_generation = 0;
+        self.cwd = 0;
+        self.root = ext4::ROOT;
+        self.umask = 0o022;
+        self.descriptors.reset();
+    }
 }
 
 /// A local wait observes changes to pipe endpoints and to the calling
@@ -407,7 +637,7 @@ impl FileState {
     pub(crate) const fn new(ram: &'static RamStorage) -> Self {
         Self {
             credentials: Credentials::ROOT,
-            processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
+            processes: [const { ProcessFiles::EMPTY }; MAX_FILE_TABLES],
             slot_generations: [0; MAX_FILE_TABLES],
             active: 0,
             workspace: None,
@@ -682,7 +912,9 @@ impl FileState {
         self.leases.reset();
         self.proc.reset();
         self.proc_maps = None;
-        self.processes.fill(ProcessFiles::EMPTY);
+        for process in &mut self.processes {
+            process.reset();
+        }
         self.slot_generations[0] =
             ((u32::from(self.slot_generations[0]) + 1) % procfs::FD_GENERATIONS) as u8;
         self.active = 0;
@@ -730,15 +962,25 @@ impl FileState {
             .iter()
             .position(|p| p.pid == 0)
             .ok_or(-11isize)?;
-        let mut table = self.processes[self.active];
-        table.pid = child;
-        for fd in table.descriptors.iter().flatten() {
+        let descriptors = self.processes[self.active].descriptors.try_clone()?;
+        let cwd = self.processes[self.active].cwd;
+        let root = self.processes[self.active].root;
+        let umask = self.processes[self.active].umask;
+        let close_generation = self.processes[self.active].close_generation;
+        descriptors.for_each_open(|_, fd| {
             self.files[fd.slot()]
                 .as_mut()
                 .expect("open descriptor")
                 .references += 1;
-        }
-        self.processes[free] = table;
+        });
+        self.processes[free] = ProcessFiles {
+            pid: child,
+            close_generation,
+            cwd,
+            root,
+            umask,
+            descriptors,
+        };
         self.proc.inherit_executable(self.active, free, child);
         Ok(())
     }
@@ -754,13 +996,14 @@ impl FileState {
         let pid = self.processes[self.active].pid;
         self.cancel_fifo_process(pid);
         self.record_locks.discard_waiters(pid);
-        for fd in 0..MAX_FDS {
-            if self.processes[self.active].descriptors[fd].is_some() {
-                self.close(fd).expect("live descriptor");
-            }
+        let mut fd = 0;
+        while let Some((open_fd, _)) = self.processes[self.active].descriptors.next_open_from(fd) {
+            self.close(open_fd).expect("live descriptor");
+            fd = open_fd + 1;
         }
-        let ProcessFiles { cwd, root, .. } = self.processes[self.active];
-        self.processes[self.active] = ProcessFiles::EMPTY;
+        let cwd = self.processes[self.active].cwd;
+        let root = self.processes[self.active].root;
+        self.processes[self.active].reset();
         self.slot_generations[self.active] =
             ((u32::from(self.slot_generations[self.active]) + 1) % procfs::FD_GENERATIONS) as u8;
         for exe in self.proc.drop_executable(self.active) {
@@ -819,16 +1062,27 @@ impl FileState {
         let pid = self.processes[self.active].pid;
         self.cancel_fifo_process(pid);
         self.record_locks.discard_waiters(pid);
-        for fd in 0..MAX_FDS {
-            if self.processes[self.active].descriptors[fd].is_some_and(|entry| entry.cloexec()) {
-                self.close(fd).expect("live close-on-exec descriptor");
+        let mut fd = 0;
+        while let Some((open_fd, entry)) =
+            self.processes[self.active].descriptors.next_open_from(fd)
+        {
+            if entry.cloexec() {
+                self.close(open_fd).expect("live close-on-exec descriptor");
             }
+            fd = open_fd + 1;
         }
     }
 
     #[cfg(test)]
     pub(crate) fn reset<R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, cwd: u32) {
         self.start_case(fs, cwd, None).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_high_fd_chunks(&self) -> usize {
+        self.processes[self.active]
+            .descriptors
+            .allocated_high_chunks()
     }
 
     pub(crate) fn handles(id: usize) -> bool {
@@ -1002,10 +1256,18 @@ impl FileState {
             21 => self.epoll_ctl::<U>(a, b, c, d),
             22 => self.epoll_wait_nonblock::<U>(a, b, c, d, false),
             441 => self.epoll_wait_nonblock::<U>(a, b, c, d, true),
-            23 => self.dup::<U>(a, None, 0, false),
-            24 if c & !O_CLOEXEC == 0 && a != b => self.dup::<U>(a, Some(b), 0, c != 0),
-            24 => Err(EINVAL),
-            25 => self.fcntl::<U, R>(fs, a, b, c),
+            23 => self.dup::<U>(a as i32 as isize as usize, None, 0, false),
+            24 => {
+                let oldfd = a as i32 as isize as usize;
+                let newfd = b as i32 as isize as usize;
+                let flags = c as u32 as usize;
+                if flags & !O_CLOEXEC != 0 || oldfd == newfd {
+                    Err(EINVAL)
+                } else {
+                    self.dup::<U>(oldfd, Some(newfd), 0, flags != 0)
+                }
+            }
+            25 => self.fcntl::<U, R>(fs, a as i32 as isize as usize, b, c),
             26 => self.inotify_init1::<U>(a),
             27 => self.inotify_add_watch::<U, R>(fs, a, b, c as u32),
             28 => self.inotify_rm_watch(a, b as i32),
@@ -1047,7 +1309,7 @@ impl FileState {
             50 => self.fchdir(fs, a),
             51 => self.chroot::<U, R>(fs, a),
             52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
-            57 => self.close(a).map(|()| 0),
+            57 => self.close(a as i32 as isize as usize).map(|()| 0),
             436 => self.close_range(a as u32, b as u32, c as u32),
             59 => self.pipe::<U>(a, b),
             61 => self.getdents::<U, R>(fs, a, b, c),
@@ -1101,12 +1363,7 @@ impl FileState {
     }
 
     fn fd_in(&self, table: usize, fd: usize) -> Result<Fd> {
-        self.processes[table]
-            .descriptors
-            .get(fd)
-            .copied()
-            .flatten()
-            .ok_or(EBADF)
+        self.processes[table].descriptors.get(fd).ok_or(EBADF)
     }
 
     fn open_file(&self, fd: usize) -> Result<(usize, OpenFile)> {
@@ -1205,16 +1462,17 @@ impl FileState {
     }
 
     fn next_fd<U: User>(&self, minimum: usize) -> Result<usize> {
-        (minimum..Self::fd_limit::<U>())
-            .find(|&fd| self.processes[self.active].descriptors[fd].is_none())
-            .ok_or(EMFILE)
+        self.processes[self.active]
+            .descriptors
+            .next_free(minimum, Self::fd_limit::<U>())
     }
 
-    fn next_open_fd<U: User>(&self) -> Result<usize> {
+    fn next_open_fd<U: User>(&mut self) -> Result<usize> {
         let fd = self.next_fd::<U>(0)?;
         if self.files.iter().all(Option::is_some) {
             return Err(ENFILE);
         }
+        self.processes[self.active].descriptors.ensure_slot(fd)?;
         Ok(fd)
     }
 
@@ -1235,7 +1493,9 @@ impl FileState {
             async_sig: 0,
         });
         self.open_names[slot] = OpenName::EMPTY;
-        self.processes[self.active].descriptors[fd] = Some(Fd::new(slot, flags & O_CLOEXEC != 0));
+        self.processes[self.active]
+            .descriptors
+            .set_reserved(fd, Fd::new(slot, flags & O_CLOEXEC != 0));
         slot
     }
 
@@ -1292,9 +1552,13 @@ impl FileState {
     }
 
     fn close(&mut self, fd: usize) -> Result<()> {
+        self.close_inner(fd, true)
+    }
+
+    fn close_inner(&mut self, fd: usize, reclaim_empty: bool) -> Result<()> {
         let slot = self.fd(fd)?.slot();
         let table = &mut self.processes[self.active];
-        table.descriptors[fd] = None;
+        table.descriptors.clear(fd, reclaim_empty);
         table.close_generation = table.close_generation.wrapping_add(1);
         if self.record_locks.close(
             table.pid,
@@ -1390,17 +1654,19 @@ impl FileState {
         }
         let end = (last as usize).min(MAX_FDS - 1);
         if flags & CLOSE_RANGE_CLOEXEC != 0 {
-            for entry in self.processes[self.active].descriptors[start..=end]
-                .iter_mut()
-                .flatten()
-            {
-                *entry = Fd::new(entry.slot(), true);
-            }
+            self.processes[self.active]
+                .descriptors
+                .set_cloexec_range(start, end);
         } else {
-            for fd in start..=end {
-                if self.processes[self.active].descriptors[fd].is_some() {
-                    self.close(fd)?;
+            let mut fd = start;
+            while let Some((open_fd, _)) =
+                self.processes[self.active].descriptors.next_open_from(fd)
+            {
+                if open_fd > end {
+                    break;
                 }
+                self.close(open_fd)?;
+                fd = open_fd + 1;
             }
         }
         Ok(0)
@@ -1418,22 +1684,37 @@ impl FileState {
             if target >= Self::fd_limit::<U>() {
                 return Err(EBADF);
             }
-            if self.processes[self.active].descriptors[target].is_some() {
-                self.close(target)?;
+            self.processes[self.active]
+                .descriptors
+                .ensure_slot(target)?;
+            if self.processes[self.active]
+                .descriptors
+                .get(target)
+                .is_some()
+            {
+                // Keep the already-allocated high chunk so replacement cannot
+                // fail with ENOMEM after closing the previous descriptor.
+                self.close_inner(target, false)?;
             }
             target
         } else {
-            self.next_fd::<U>(minimum)?
+            let target = self.next_fd::<U>(minimum)?;
+            self.processes[self.active]
+                .descriptors
+                .ensure_slot(target)?;
+            target
         };
         self.files[slot]
             .as_mut()
             .expect("open description")
             .references += 1;
-        self.processes[self.active].descriptors[target] = Some(Fd::new(slot, cloexec));
+        self.processes[self.active]
+            .descriptors
+            .set_reserved(target, Fd::new(slot, cloexec));
         Ok(target)
     }
 
-    fn next_fd_pair<U: User>(&self) -> Result<[usize; 2]> {
+    fn next_fd_pair<U: User>(&mut self) -> Result<[usize; 2]> {
         let first = self.next_fd::<U>(0)?;
         let second = self.next_fd::<U>(first + 1)?;
         if self
@@ -1446,6 +1727,10 @@ impl FileState {
         {
             return Err(ENFILE);
         }
+        self.processes[self.active].descriptors.ensure_slot(first)?;
+        self.processes[self.active]
+            .descriptors
+            .ensure_slot(second)?;
         Ok([first, second])
     }
 
@@ -1480,6 +1765,10 @@ impl FileState {
         if sigmask != 0 {
             return Err(ENOSYS);
         }
+        let nfds = nfds as u32 as usize;
+        if nfds > Self::fd_limit::<U>() {
+            return Err(EINVAL);
+        }
         let timeout = Self::poll_timeout::<U>(timeout)?;
         self.poll_ready::<U>(ptr, nfds, timeout.is_some_and(|limit| limit.is_zero()))?
             .0
@@ -1509,38 +1798,70 @@ impl FileState {
         nfds: usize,
         expired: bool,
     ) -> Result<(Option<usize>, bool)> {
+        const POLL_CHUNK: usize = 64;
         if nfds > MAX_FDS {
             return Err(EINVAL);
         }
         if nfds == 0 {
             return Ok((expired.then_some(0), false));
         }
-        let mut frame = [0; MAX_FDS * 8];
-        let frame = &mut frame[..nfds * 8];
-        if !U::check(ptr, frame.len(), true) {
+        let total_bytes = nfds.checked_mul(8).ok_or(EINVAL)?;
+        if !U::check(ptr, total_bytes, true) {
             return Err(EFAULT);
         }
-        U::load(ptr, frame)?;
+        let mut buf = [0u8; POLL_CHUNK * 8];
         let mut count = 0;
         let mut sockets = false;
-        for item in frame.as_chunks_mut::<8>().0 {
-            let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
-            let requested = u16::from_le_bytes(item[4..6].try_into().unwrap());
-            let events = if fd < 0 {
-                0
-            } else if let Ok((ready, always, is_socket)) = self.fd_events(fd as usize) {
-                sockets |= is_socket;
-                (requested & ready) | always
-            } else {
-                POLLNVAL
-            };
-            count += usize::from(events != 0);
-            item[6..8].copy_from_slice(&events.to_le_bytes());
+        let mut offset = 0;
+        while offset < nfds {
+            let chunk = (nfds - offset).min(POLL_CHUNK);
+            let frame = &mut buf[..chunk * 8];
+            let chunk_ptr = ptr.checked_add(offset * 8).ok_or(EFAULT)?;
+            U::load(chunk_ptr, frame)?;
+            for item in frame.as_chunks_mut::<8>().0 {
+                let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
+                let requested = u16::from_le_bytes(item[4..6].try_into().unwrap());
+                let events = if fd < 0 {
+                    0
+                } else if let Ok((ready, always, is_socket)) = self.fd_events(fd as usize) {
+                    sockets |= is_socket;
+                    (requested & ready) | always
+                } else {
+                    POLLNVAL
+                };
+                count += usize::from(events != 0);
+                item[6..8].copy_from_slice(&events.to_le_bytes());
+            }
+            offset += chunk;
         }
         if count == 0 && !expired {
             return Ok((None, sockets));
         }
-        U::store(ptr, frame)?;
+        if nfds <= POLL_CHUNK {
+            U::store(ptr, &buf[..nfds * 8])?;
+            return Ok((Some(count), sockets));
+        }
+        let mut offset = 0;
+        while offset < nfds {
+            let chunk = (nfds - offset).min(POLL_CHUNK);
+            let frame = &mut buf[..chunk * 8];
+            let chunk_ptr = ptr.checked_add(offset * 8).ok_or(EFAULT)?;
+            U::load(chunk_ptr, frame)?;
+            for item in frame.as_chunks_mut::<8>().0 {
+                let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
+                let requested = u16::from_le_bytes(item[4..6].try_into().unwrap());
+                let events = if fd < 0 {
+                    0
+                } else if let Ok((ready, always, _)) = self.fd_events(fd as usize) {
+                    (requested & ready) | always
+                } else {
+                    POLLNVAL
+                };
+                item[6..8].copy_from_slice(&events.to_le_bytes());
+            }
+            U::store(chunk_ptr, frame)?;
+            offset += chunk;
+        }
         Ok((Some(count), sockets))
     }
 
@@ -1600,7 +1921,9 @@ impl FileState {
             }
             1 => Ok(usize::from(descriptor.cloexec())),
             2 => {
-                self.processes[self.active].descriptors[fd] = Some(Fd::new(slot, arg & 1 != 0));
+                self.processes[self.active]
+                    .descriptors
+                    .set_reserved(fd, Fd::new(slot, arg & 1 != 0));
                 Ok(0)
             }
             3 => Ok(flags),
@@ -3116,7 +3439,8 @@ impl FileState {
         capacity: usize,
     ) -> Result<usize> {
         let mut result = [0; MAX_PATH];
-        let ProcessFiles { cwd, root, .. } = self.processes[self.active];
+        let cwd = self.processes[self.active].cwd;
+        let root = self.processes[self.active].root;
         if cwd >= FIRST_INODE && self.ram.borrow().unlinked(cwd) {
             return Err(ENOENT);
         }
