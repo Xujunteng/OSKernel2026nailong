@@ -193,6 +193,16 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize) -> ! {
             la::net::probe();
         }
         println!("[boot] ready");
+        #[cfg(feature = "dual-block-probe")]
+        {
+            use la_disk::block::Unit::{Auxiliary, Primary};
+            la_disk::block::verify(
+                la_disk::open_block(Primary, 0).expect("primary test volume"),
+                la_disk::open_block(Auxiliary, 0).expect("auxiliary test volume"),
+                la_disk::open_block(Auxiliary, 1).expect("auxiliary MBR partition"),
+            )
+            .expect("dual block probe");
+        }
         #[cfg(feature = "boot-hang")]
         {
             println!("[boot] injected hang");

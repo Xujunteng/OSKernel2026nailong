@@ -566,3 +566,28 @@ PR #66 反馈修复（基于 `b4c2d4b`）：
 - B #68（`b8562a3`）已将 `CAP_MKNOD` 纳入 `FS_CAPS`，核对与 C 侧 VFS 能力检查兼容，本分支不重复修改 `common/linux_credentials.rs`。
 - `5fd20ea`：对照 Linux v6.12 `vfs_mknod()`，在 `fifo.rs` 仅放行字符设备 0:0 的 whiteout 例外，普通字符/块设备与块设备 0:0 仍要求 `CAP_MKNOD`，补充 `mknod_whiteout_char_zero_does_not_require_cap_mknod`（置于文件中部以减少与 #64 的末尾冲突）。
 - `362ba8b`、`c8f8b19`、`f134705`：更新接入 `/etc/passwd` 与 `/etc/group` 后的根目录枚举与 `meminfo` 初始页数断言，并将 `vfs.rs` 中 `accounts` 模块排在 `coredump` 之前。定向宿主测试（5 项）、`make fmt`、`git diff --check` 与 RV `disk-suite` `cargo check` 通过。
+
+## 阶段二十六 · 块设备
+
+- feat/c-aux-block-vfs 从 #59 6726734 建立，033c83a 逐行复用 #54 至 6d1e91e。vfs/blocks.rs 持有 A 的 Volume，按实际探测发布整盘及 MBR 分区。vfs.rs、fat.rs、rtc.rs、procfs.rs 接入独立 inode 区间、目录枚举、S_IFBLK、rdev 和打开描述，主盘原始写入一律拒绝。节点使用 root 0400/0600，DAC 来自独立凭据分支。
+- discovered_block_nodes 在合成镜像上通过，覆盖缺盘、缺分区、写保护、fstat 和关闭。下一步块 I/O。
+
+## 阶段二十七 · 块设备 I/O
+
+- #59 6726734 的 Volume 接入 vfs.rs、blocks.rs、rtc.rs。支持顺序与定位读写、扇区读改写、边界短传输、seek、fsync/fdatasync、同步写以及 BLKGETSIZE、BLKGETSIZE64、BLKSSZGET、BLKROGET。
+- block_io_bounds 在独立生成的内存镜像上通过，检查跨扇区邻字节、分区末端、四种 ioctl 和同步入口。未写历史盘。下一步接入 VFAT。
+
+## 阶段二十八 A · 辅助卷挂载
+
+- #59 6726734。mount.rs 解析实际源节点，blocks.rs 保存挂载卷，ext4.rs 提供卷内相对范围。vfs.rs、fat.rs、file_copy.rs 和 statfs.rs 统一使用已选卷。重叠裸写与挂载互斥，卸载先同步，成功后释放挂载引用。
+- auxiliary_vfat_lifetime 宿主断言通过，独立 FAT32 镜像创建写入、忙拒绝、卸载、只读再挂载和内容核对，主镜像不变。限单 VFAT 和既有 FAT32 写入子集，未新增 EXT4 写入。下一步统一设备号。
+
+## 阶段二十八 B · 设备身份
+
+- #59 6726734，blocks.rs、mount.rs、vfs.rs、maps.rs 共用 DeviceNumber，区分 st_dev 与节点 rdev，statx 提供与 fdinfo 一致的挂载 ID。mounted_device_identity 使用独立 MBR 辅助镜像验证主盘 252:0 和分区 252:17 的 stat、statx、mountinfo。
+- LA official Clippy 和 RV official cargo check 通过。RV Clippy 被 #59 virtio_blk.rs:58 的 EMPTY_DMA 大数组常量诊断阻塞，驱动留给 A。下一步核对 inotify07/08。
+
+## 阶段二十六至二十九 · 双盘来宾证据
+
+- #59 6726734 上的 2d79eb7。tests/fixtures/c_aux_vfs_probe.rs 使用独立 EXT4 主镜像和 MBR/FAT32 辅助镜像。QEMU 9.2.1 RV（串口 OpenSBI v1.7）与 LA 各执行一次用户探针并退出 0。验证主盘裸写拒绝、缺分区、跨扇区读写和宿主标记、分区容量和设备号、挂载写文件、忙卸载及 IN_UNMOUNT 后 IN_IGNORED。此分支使用 #54 至 6d1e91e 的事件代码。
+- 用 python3 scripts/test-c-aux-vfs.py rv 或 la 加新输出目录复现。RV 设 SBI=/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin。嵌套工作树的 LA 构建曾因父子 .cargo 重复传入链接脚本导致 ELF 加载失败，改用仓库外独立源码目录通过。未使用比赛盘或运行 LTP。

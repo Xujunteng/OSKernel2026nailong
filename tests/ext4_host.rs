@@ -5,8 +5,12 @@ extern crate alloc;
 macro_rules! println {
     ($($args:tt)*) => { std::println!($($args)*) };
 }
+#[path = "../os/src/disk/block.rs"]
+mod block;
 #[path = "../os/src/disk/ext4.rs"]
 mod ext4;
+#[path = "../os/src/disk/suite/ltp_device.rs"]
+mod ltp_device;
 #[path = "../os/src/disk/sector_cache.rs"]
 mod sector_cache;
 use ext4::{Error, Ext4, ReadAt};
@@ -5742,4 +5746,253 @@ fn posix_record_locks_follow_shared_and_detached_file_tables() {
     f.exit_process(10);
     f.select_process(11).unwrap();
     assert_eq!(lock(&mut f, &mut fs), 0);
+}
+
+struct BlockImage(Vec<u8>);
+impl ReadAt for BlockImage {
+    fn size_bytes(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+        let start = offset as usize;
+        out.copy_from_slice(self.0.get(start..start + out.len()).ok_or(Error::Io)?);
+        Ok(())
+    }
+    fn can_write(&self) -> bool {
+        true
+    }
+    fn write_sector(&mut self, sector: u64, data: &[u8; 512]) -> Result<(), Error> {
+        let start = sector as usize * 512;
+        self.0
+            .get_mut(start..start + 512)
+            .ok_or(Error::Io)?
+            .copy_from_slice(data);
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+#[test]
+fn ltp_scratch_requires_writable_blank_media_and_complete_reads() {
+    use ltp_device::blank_scratch;
+    assert!(!blank_scratch(&mut Image(vec![0; 512])));
+    assert!(!blank_scratch(&mut BlockImage(Vec::new())));
+    assert!(!blank_scratch(&mut aux_image()));
+    let mut disk = BlockImage(vec![0; 65536 + 512]);
+    assert!(blank_scratch(&mut disk));
+    *disk.0.last_mut().unwrap() = 1;
+    assert!(!blank_scratch(&mut disk));
+
+    struct Broken;
+    impl ReadAt for Broken {
+        fn can_write(&self) -> bool {
+            true
+        }
+        fn size_bytes(&self) -> u64 {
+            65536 + 512
+        }
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+            if offset != 0 {
+                return Err(Error::Io);
+            }
+            out.fill(0);
+            Ok(())
+        }
+    }
+    assert!(!blank_scratch(&mut Broken));
+}
+
+fn aux_image() -> BlockImage {
+    let mut bytes = vec![0; 4096];
+    bytes[510..]
+        .get_mut(..2)
+        .unwrap()
+        .copy_from_slice(&[85, 170]);
+    bytes[450] = 0x83;
+    put32(&mut bytes, 454, 2);
+    put32(&mut bytes, 458, 4);
+    bytes[1024..3072].fill(17);
+    BlockImage(bytes)
+}
+
+#[test]
+fn discovered_block_nodes() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/dev/vda\0").unwrap();
+    HostUser::store(32, b"/dev/vdb1\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(56, [cwd, 32, 0, 0, 0, 0]), -2);
+    f.register_image(block::Unit::Primary, 0, aux_image())
+        .unwrap();
+    f.register_image(block::Unit::Auxiliary, 1, aux_image())
+        .unwrap();
+    assert_eq!(
+        f.register_image(block::Unit::Auxiliary, 2, aux_image()),
+        Err(Error::NotFound)
+    );
+    assert_eq!(call!(56, [cwd, 16, 2, 0, 0, 0]), -30);
+    assert_eq!(call!(56, [cwd, 32, 2, 0, 0, 0]), 3);
+    assert_eq!(call!(80, [3, 256, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(&m[272..276], &0o060600u32.to_le_bytes());
+        assert_eq!(&m[288..296], &((252u64 << 8) | 17).to_le_bytes());
+    });
+    assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn block_io_bounds() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    f.register_image(block::Unit::Auxiliary, 1, aux_image())
+        .unwrap();
+    HostUser::store(32, b"/dev/vdb1\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(56, [-100isize as usize, 32, 2, 0, 0, 0]), 3);
+    for (cmd, expected) in [
+        (0x1260, 4u64),
+        (0x80081272, 2048),
+        (0x1268, 512),
+        (0x125e, 0),
+    ] {
+        HostUser::store(128, &[0; 8]).unwrap();
+        assert_eq!(call!(29, [3, cmd, 128, 0, 0, 0]), 0);
+        USER.with_borrow(|m| assert_eq!(&m[128..136], &expected.to_le_bytes()));
+    }
+    HostUser::store(64, b"abc").unwrap();
+    assert_eq!(call!(68, [3, 64, 3, 511, 0, 0]), 3);
+    assert_eq!(call!(62, [3, 510, 0, 0, 0, 0]), 510);
+    assert_eq!(call!(63, [3, 256, 5, 0, 0, 0]), 5);
+    USER.with_borrow(|m| assert_eq!(&m[256..261], b"\x11abc\x11"));
+    assert_eq!(call!(62, [3, (-1isize) as usize, 2, 0, 0, 0]), 2047);
+    assert_eq!(call!(64, [3, 64, 3, 0, 0, 0]), 1);
+    assert_eq!(call!(64, [3, 64, 3, 0, 0, 0]), -28);
+    assert_eq!(call!(67, [3, 256, 3, 2048, 0, 0]), 0);
+    assert_eq!(call!(82, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(83, [3, 0, 0, 0, 0, 0]), 0);
+}
+
+fn fat_image() -> BlockImage {
+    let sectors = 32 + 512 + 65525;
+    let mut b = vec![0; sectors * 512];
+    b[510..512].copy_from_slice(&[85, 170]);
+    put16(&mut b, 11, 512);
+    b[13] = 1;
+    put16(&mut b, 14, 32);
+    b[16] = 1;
+    put32(&mut b, 32, sectors as u32);
+    put32(&mut b, 36, 512);
+    put32(&mut b, 44, 2);
+    for i in 0..3 {
+        put32(&mut b, 32 * 512 + i * 4, 0x0fffffff);
+    }
+    BlockImage(b)
+}
+
+#[test]
+fn auxiliary_vfat_lifetime() {
+    use vfs::User;
+    let mut image = sample();
+    let original = image.0.clone();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    f.register_image(block::Unit::Auxiliary, 0, fat_image())
+        .unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/dev/vdb\0").unwrap();
+    HostUser::store(32, b"/tmp/m\0").unwrap();
+    HostUser::store(48, b"vfat\0").unwrap();
+    HostUser::store(64, b"/tmp/m/data.txt\0").unwrap();
+    HostUser::store(96, b"abc").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(34, [cwd, 32, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [16, 32, 48, 0, 0, 0]), 0);
+    assert_eq!(call!(56, [cwd, 16, 2, 0, 0, 0]), -16);
+    assert_eq!(call!(56, [cwd, 64, 66, 0o644, 0, 0]), 3);
+    assert_eq!(call!(64, [3, 96, 3, 0, 0, 0]), 3);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), -16);
+    assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [16, 32, 48, 1, 0, 0]), 0);
+    assert_eq!(call!(56, [cwd, 64, 2, 0, 0, 0]), -30);
+    assert_eq!(call!(56, [cwd, 64, 0, 0, 0, 0]), 3);
+    assert_eq!(call!(63, [3, 256, 3, 0, 0, 0]), 3);
+    USER.with_borrow(|m| assert_eq!(&m[256..259], b"abc"));
+    assert_eq!(image.0, original);
+}
+
+#[test]
+fn mounted_device_identity() {
+    use vfs::User;
+    let mut image = sample();
+    let primary = BlockImage(image.0.clone());
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    f.select_process(10).unwrap();
+    f.register_image(block::Unit::Primary, 0, primary).unwrap();
+    let fat = fat_image();
+    let count = fat.size_bytes() as u32 / 512;
+    let mut disk = vec![0; 1024];
+    disk[510..512].copy_from_slice(&[85, 170]);
+    disk[450] = 0x0c;
+    put32(&mut disk, 454, 2);
+    put32(&mut disk, 458, count);
+    disk.extend(fat.0);
+    f.register_image(block::Unit::Auxiliary, 1, BlockImage(disk))
+        .unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/dev/vdb1\0").unwrap();
+    HostUser::store(32, b"/tmp/m\0").unwrap();
+    HostUser::store(48, b"vfat\0").unwrap();
+    HostUser::store(64, b"/proc/self/mountinfo\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    assert_eq!(call!(34, [cwd, 32, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [16, 32, 48, 1, 0, 0]), 0);
+    assert_eq!(call!(291, [cwd, 16, 0, 0x17ff, 256, 0]), 0);
+    USER.with_borrow(|m| {
+        for (offset, n) in [(128, 252u32), (132, 17), (136, 252), (140, 0), (144, 1)] {
+            assert_eq!(&m[256 + offset..260 + offset], &n.to_le_bytes());
+        }
+    });
+    assert_eq!(call!(79, [cwd, 32, 256, 0, 0, 0]), 0);
+    USER.with_borrow(|m| assert_eq!(&m[256..264], &((252u64 << 8) | 17).to_le_bytes()));
+    assert_eq!(call!(56, [cwd, 64, 0, 0, 0, 0]), 3);
+    let n = call!(63, [3, 256, 600, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|m| {
+        let text = std::str::from_utf8(&m[256..256 + n as usize]).unwrap();
+        assert!(text.contains("1 1 252:0 / / ro - ext4 /dev/vda ro"));
+        assert!(text.contains("3 1 252:17 / /tmp/m ro - vfat /dev/vdb1 ro"));
+    });
 }

@@ -3,6 +3,8 @@ use crate::la::pci::{Resources, root_devices, virtio_common};
 use core::mem::size_of;
 use core::ptr::{NonNull, read_volatile, write_volatile};
 
+pub(super) const DISK_ABSENT: &str = "no virtio-blk-pci on root bus";
+
 #[derive(Clone, Copy)]
 struct Region {
     base: NonNull<u8>,
@@ -17,10 +19,11 @@ pub(super) struct Pci {
 }
 
 impl Pci {
-    pub fn discover() -> Result<Self, &'static str> {
+    pub fn discover(index: usize) -> Result<Self, &'static str> {
         let device = root_devices()
-            .find(|device| matches!(device.id(), (0x1af4, 0x1042 | 0x1001)))
-            .ok_or("no virtio-blk-pci on root bus")?;
+            .filter(|device| matches!(device.id(), (0x1af4, 0x1042 | 0x1001)))
+            .nth(index)
+            .ok_or(DISK_ABSENT)?;
         // SAFETY: boot owns an inactive function and this is the sole BAR allocator.
         let bars = unsafe { Resources::new().assign(device)? };
         let common = virtio_common(device, &bars).ok_or("missing common configuration")?;

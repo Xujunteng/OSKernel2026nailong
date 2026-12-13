@@ -59,6 +59,9 @@ pub(super) fn device_number(inode: u32) -> Option<(u32, u32)> {
 
 impl FileState {
     pub(super) fn open_device(&self, node: Metadata, number: (u32, u32)) -> Result<u32> {
+        if node.mode & 0xf000 == 0x6000 {
+            return self.blocks.find(number).ok_or(super::ENXIO);
+        }
         let devices = self.rtc.ok_or(super::ENXIO)?;
         if node.mode & 0xf000 != 0x2000 {
             return Err(super::ENXIO); // Block nodes require a registered block driver.
@@ -132,6 +135,11 @@ impl FileState {
         const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
         let (_, file) = self.open_file(fd)?;
         let cmd = request as u32;
+        if let Some(dev) = file.device
+            && self.blocks.capacity(dev).is_some()
+        {
+            return self.blocks.ioctl::<U>(dev, cmd, arg);
+        }
         if cmd == FIONREAD {
             let queued = match file.object {
                 super::Object::PipeRead(index) | super::Object::PipeWrite(index) => {

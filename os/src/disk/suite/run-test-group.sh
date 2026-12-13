@@ -2,6 +2,10 @@
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 script=$2
 label=$3
+# Only the LTP launcher can supply a checked, writable scratch volume.
+if [ "$4" = /dev/vdb ] && [ -b /dev/vdb ]; then
+    export LTP_DEV=/dev/vdb
+fi
 if [ "$0" = /bin/sh ]; then
     set -- "$0"
 else

@@ -2,11 +2,21 @@
 //! Discover contest scripts on the mounted disk, after the kernel has booted.
 use super::{Case, Outcome};
 #[cfg(target_arch = "riscv64")]
-use crate::disk::ext4;
+use crate::disk::{block, ext4, open_block};
 #[cfg(target_arch = "loongarch64")]
-use crate::ext4;
+use crate::{
+    ext4,
+    la_disk::{block, open_block},
+};
 use alloc::{format, string::String, vec::Vec};
 use core::str;
+
+#[path = "ltp_device.rs"]
+mod ltp_device;
+
+fn ltp_scratch_available() -> bool {
+    open_block(block::Unit::Auxiliary, 0).is_ok_and(|mut disk| ltp_device::blank_scratch(&mut disk))
+}
 
 pub(crate) struct Script {
     cwd: &'static str,
@@ -98,6 +108,9 @@ const SETUP: &str = include_str!("run-test-group.sh");
 pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outcome) -> bool {
     reportln!("[contest] discovered {} scripts", scripts.len());
     let mut failed = scripts.is_empty();
+    // The first LTP script may format the scratch disk. Reuse that decision
+    // for the other libc on this boot, never across boots.
+    let mut scratch = None;
     for script in scripts {
         reportln!("[contest] running {}", script.path);
         let Some(shell) = script.shell else {
@@ -122,16 +135,26 @@ pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outc
         } else {
             format!("{}-{}", script.group, script.cwd.trim_start_matches('/'))
         };
-        let args = ["sh", "-c", SETUP, shell, shell_applet, &script.path, &label];
+        let args = [
+            "sh",
+            "-c",
+            SETUP,
+            shell,
+            shell_applet,
+            &script.path,
+            &label,
+            "/dev/vdb",
+        ];
+        let args = if script.group == "ltp" && *scratch.get_or_insert_with(ltp_scratch_available) {
+            &args[..]
+        } else {
+            &args[..args.len() - 1]
+        };
         let case = Case {
             path: shell,
             cwd: script.cwd,
             // /bin/sh is already a shell, even when it is a symlink to BusyBox.
-            args: if shell == "/bin/sh" {
-                &args[1..]
-            } else {
-                &args
-            },
+            args: if shell == "/bin/sh" { &args[1..] } else { args },
             workspace: None,
             // Apply one interval to every direct child of the LTP shell,
             // including setup helpers. Never change the whole-script deadline.

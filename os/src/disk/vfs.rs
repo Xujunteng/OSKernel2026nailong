@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Filesystem and Linux fd operations shared by the suite runners.
+#[path = "vfs/blocks.rs"]
+mod blocks;
 use super::ext4::{self, Ext4, Metadata, ReadAt};
 use crate::linux_credentials::{Access, Credentials};
 use core::{cell::RefCell, num::NonZeroU16, time::Duration};
@@ -611,6 +613,7 @@ pub(crate) struct FileState {
     ram: &'static RamStorage,
     file_truncation: Option<(u64, usize)>,
     vm_memory: Option<fn() -> memory::MemoryPages>,
+    blocks: blocks::Blocks,
     rtc: Option<rtc::Rtc>,
     runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
     mount: RefCell<fat::Mount>,
@@ -645,6 +648,7 @@ impl FileState {
             ram,
             file_truncation: None,
             vm_memory: None,
+            blocks: blocks::Blocks::new(),
             rtc: None,
             runtimes: [None; runtime::SLOTS],
             mount: RefCell::new(fat::Mount::EMPTY),
@@ -822,6 +826,13 @@ impl FileState {
         files: &[(&[u8], &[u8])],
     ) -> core::result::Result<(), ext4::Error> {
         self.credentials = Credentials::ROOT;
+        if self.blocks.mounted.is_some() {
+            self.mount
+                .borrow()
+                .flush(&mut *self.blocks.media().map_err(|_| ext4::Error::Io)?)
+                .map_err(|_| ext4::Error::Io)?;
+            self.blocks.mounted = None;
+        }
         self.directory_index.get_mut().invalidate();
         if workspace.is_some() && workspace == self.workspace {
             // Keep directory entries and file contents, but start the new case
@@ -849,6 +860,9 @@ impl FileState {
                 self.rtc = None;
             }
             self.workspace = None;
+            self.blocks = blocks::Blocks::new();
+            self.blocks.discover();
+            self.blocks.root = blocks::FIRST + u32::from(fs.is_partitioned());
             self.pipes.reset(&mut self.ram.borrow_mut());
             self.ram.borrow_mut().reset();
             self.runtimes = [None; runtime::SLOTS];
@@ -1283,7 +1297,9 @@ impl FileState {
             81 => {
                 // Linux sync has no error return. Only writable mounts can
                 // contain outstanding device writes.
-                let _ = self.mount.borrow().flush(fs.storage());
+                if let Ok(mut volume) = self.blocks.media() {
+                    let _ = self.mount.borrow().flush(&mut *volume);
+                }
                 Ok(0)
             }
             82 | 83 => self.sync_file(fs, a),
@@ -1294,7 +1310,7 @@ impl FileState {
             267 => {
                 let file = self.open_file(a)?.1;
                 if file.object.inode().is_some_and(fat::contains) {
-                    self.mount.borrow().flush(fs.storage())?;
+                    self.mount.borrow().flush(&mut *self.blocks.media()?)?;
                 }
                 Ok(0)
             }
@@ -1310,7 +1326,14 @@ impl FileState {
             285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self.metadata_at::<U, R>(fs, a, b, c).and_then(|meta| {
                 let (attrs, mask) = self.statx_attributes(meta.inode);
-                write_statx::<U>(e, meta, self.stat_device(meta.inode), attrs, mask)
+                write_statx::<U>(
+                    e,
+                    meta,
+                    self.stat_device(meta.inode),
+                    self.mount_id(meta.inode),
+                    attrs,
+                    mask,
+                )
             }),
             291 => Err(EINVAL),
             _ => Err(ENOSYS),
@@ -2040,6 +2063,8 @@ impl FileState {
             self.mount.borrow().metadata(inode)
         } else if let Some(file) = self.runtime_file(inode) {
             Ok(file.metadata(inode))
+        } else if let Some(meta) = self.blocks.metadata(inode) {
+            Ok(meta)
         } else if inode == rtc::DEV || rtc::device_number(inode).is_some() {
             Ok(rtc::metadata(inode))
         } else if procfs::is_proc(inode) {
@@ -2064,7 +2089,10 @@ impl FileState {
                     let parent = self.mounted_parent(fs, parent)?;
                     self.metadata(fs, parent)?
                 }
-                _ => self.mount.borrow_mut().lookup(fs.storage(), parent, name)?,
+                _ => self
+                    .mount
+                    .borrow_mut()
+                    .lookup(&mut *self.blocks.media()?, parent, name)?,
             }
         } else if name == b".."
             && let Some(mount) = self.tmpfs_root(parent)
@@ -2159,10 +2187,14 @@ impl FileState {
     fn overlay_entries(
         &self,
         parent: u32,
-    ) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS + runtime::SLOTS] {
-        let mut entries = [None; rtc::DEVICE_SLOTS + runtime::SLOTS];
+    ) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT] {
+        let mut entries = [None; rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT];
         if let Some(rtc) = self.rtc {
             entries[..rtc::DEVICE_SLOTS].copy_from_slice(&rtc.entries(parent));
+            if rtc.directory == parent {
+                self.blocks
+                    .entries(&mut entries[rtc::DEVICE_SLOTS + runtime::SLOTS..]);
+            }
         }
         for (slot, file) in self.runtimes.iter().enumerate() {
             if file.is_some_and(|file| file.parent == parent) {
@@ -2816,15 +2848,18 @@ impl FileState {
 
     fn resize_node<U: User, R: ReadAt>(
         &mut self,
-        fs: &mut Ext4<'_, R>,
+        _fs: &mut Ext4<'_, R>,
         inode: u32,
         size: u64,
     ) -> Result<()> {
         self.check_tmpfs_writable(inode)?;
         if fat::contains(inode) {
-            self.mount
-                .get_mut()
-                .resize(fs.storage(), inode, size, U::realtime().map(|time| time.0))
+            self.mount.get_mut().resize(
+                &mut *self.blocks.media()?,
+                inode,
+                size,
+                U::realtime().map(|time| time.0),
+            )
         } else if inode < FIRST_INODE {
             Err(EROFS)
         } else {
@@ -3155,7 +3190,9 @@ impl FileState {
                     Err(error) => return Err(error.into()),
                 }
                 let inode = if fat::contains(parent) {
-                    self.mount.get_mut().create(fs.storage(), parent, name)?
+                    self.mount
+                        .get_mut()
+                        .create(&mut *self.blocks.media()?, parent, name)?
                 } else {
                     let (mode, gid) =
                         self.creation(self.metadata(fs, parent)?, 0o100000 | mode & 0o7777);
@@ -3270,7 +3307,16 @@ impl FileState {
         }
         if let Some(number) = file.device() {
             let device = self.open_device(file, number)?;
-            if !rtc::is_memory_device(device) && flags & (3 | O_TRUNC) != 0 {
+            if self.blocks.path(device).is_some()
+                && flags & 3 != 0
+                && self.blocks.overlaps_mount(device)
+            {
+                return Err(EBUSY.into());
+            }
+            if !rtc::is_memory_device(device)
+                && !self.blocks.writable(device)
+                && flags & (3 | O_TRUNC) != 0
+            {
                 return Err(EROFS.into());
             }
             let slot = self.install(fd, Object::Node(file.inode), status);
@@ -3527,6 +3573,16 @@ impl FileState {
         let Object::Node(inode) = file.object else {
             return Err(ESPIPE);
         };
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
+        if let Some(dev) = file.device
+            && self.blocks.capacity(dev).is_some()
+        {
+            let pos = self.blocks.seek(dev, file.offset, delta, whence)?;
+            self.files[slot].as_mut().unwrap().offset = pos;
+            return Ok(pos as usize);
+        }
         if let Some(device) = file.device {
             return if rtc::is_memory_device(device) && whence <= 2 {
                 Ok(0)
@@ -3593,6 +3649,18 @@ impl FileState {
             Some(value) => value as u64,
             None => file.offset,
         };
+        if let Some(dev) = file.device
+            && self.blocks.capacity(dev).is_some()
+        {
+            let count = self.blocks.transfer::<U>(dev, position, ptr, len, write)?;
+            if write && count > 0 && file.flags & O_DSYNC != 0 {
+                self.blocks.flush(dev)?;
+            }
+            if offset.is_none() {
+                self.files[slot].as_mut().unwrap().offset = position + count as u64;
+            }
+            return Ok(count);
+        }
         if let Some(device) = file.device
             && rtc::is_memory_device(device)
         {
@@ -3869,7 +3937,7 @@ impl FileState {
                 U::load(address, bytes)?;
                 if fat::contains(inode) {
                     self.mount.borrow_mut().write(
-                        fs.storage(),
+                        &mut *self.blocks.media()?,
                         inode,
                         offset,
                         bytes,
@@ -3957,7 +4025,7 @@ impl FileState {
         if fat::contains(inode) {
             self.mount
                 .borrow()
-                .read(fs.storage(), inode, offset, output)
+                .read(&mut *self.blocks.media()?, inode, offset, output)
         } else if let Some(file) = self.runtime_file(inode) {
             Ok(file.read(offset, output))
         } else if procfs::is_mounts(inode) || procfs::mountinfo_pid(inode).is_some() {
@@ -4109,22 +4177,33 @@ impl FileState {
                 Err(error) => return Err(error),
             }
         }
-        if write
-            && total > 0
-            && rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0
-            && let Object::Node(inode) = file.object
-            && fat::contains(inode)
-        {
-            self.mount.borrow().flush(fs.storage())?;
+        if write && total > 0 && rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+            if let Some(dev) = file.device
+                && self.blocks.capacity(dev).is_some()
+            {
+                self.blocks.flush(dev)?;
+            } else if let Object::Node(inode) = file.object
+                && fat::contains(inode)
+            {
+                self.mount.borrow().flush(&mut *self.blocks.media()?)?;
+            }
         }
         Ok(total)
     }
 
-    fn sync_file<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<usize> {
+    fn sync_file<R: ReadAt>(&self, _fs: &mut Ext4<'_, R>, fd: usize) -> Result<usize> {
         let (_, file) = self.open_file(fd)?;
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
+        if let Some(dev) = file.device
+            && self.blocks.capacity(dev).is_some()
+        {
+            return self.blocks.flush(dev);
+        }
         match file.object {
             Object::Node(inode) if fat::contains(inode) => {
-                self.mount.borrow().flush(fs.storage())?;
+                self.mount.borrow().flush(&mut *self.blocks.media()?)?;
                 Ok(0)
             }
             Object::Node(_) if file.device.is_none() => Ok(0),
@@ -4172,15 +4251,19 @@ impl FileState {
         let mut next = file.offset;
         // Disk entries precede the root's mount point and then RAM entries.
         // The mount-point cookie is beyond the maximum EXT4 directory size.
-        const DEVICE_COOKIE: u64 = RAM_COOKIE - (rtc::DEVICE_SLOTS + runtime::SLOTS) as u64;
+        const DEVICE_COOKIE: u64 =
+            RAM_COOKIE - (rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT) as u64;
         const MOUNT_COOKIE: u64 = DEVICE_COOKIE - 1;
         let devices = self.overlay_entries(inode);
         if fat::contains(inode) {
             let parent = self.mounted_parent(fs, inode)?;
-            next =
-                self.mount
-                    .borrow_mut()
-                    .directory(fs.storage(), inode, next, parent, &mut emit)?;
+            next = self.mount.borrow_mut().directory(
+                &mut *self.blocks.media()?,
+                inode,
+                next,
+                parent,
+                &mut emit,
+            )?;
         } else if procfs::is_proc(inode) {
             next = self.proc_entries(inode, next, &mut emit);
         } else if inode == rtc::DEV {
@@ -4401,7 +4484,7 @@ impl FileState {
             return Err(ESPIPE);
         }
         if fat::contains(inode) {
-            self.mount.borrow().flush(fs.storage())?;
+            self.mount.borrow().flush(&mut *self.blocks.media()?)?;
         }
         Ok(0)
     }
@@ -4608,6 +4691,7 @@ impl FileState {
             }
         } else if mode & W_OK != 0
             && !rtc::is_memory_device(node.inode)
+            && !self.blocks.writable(node.inode)
             && node.inode < FIRST_INODE
             && (!node.is_directory() || procfs::is_proc(node.inode) || node.inode == rtc::DEV)
         {
@@ -4703,9 +4787,9 @@ fn iovec(entry: &[u8; 16]) -> (usize, usize) {
     (base, len)
 }
 
-fn write_stat<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize> {
+fn write_stat<U: User>(ptr: usize, meta: Metadata, device: blocks::DeviceNumber) -> Result<usize> {
     let mut bytes = [0; 128];
-    let dev = (device & 0xff) | ((device & !0xff) << 12);
+    let dev = device.encoded();
     bytes[..8].copy_from_slice(&u64::from(dev).to_le_bytes());
     bytes[32..40].copy_from_slice(&u64::from(meta.rdev).to_le_bytes());
     for (offset, value) in [
@@ -4737,19 +4821,22 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata, device: u32) -> Result<usize>
 fn write_statx<U: User>(
     ptr: usize,
     meta: Metadata,
-    device: u32,
+    device: blocks::DeviceNumber,
+    mount_id: u32,
     attributes: u64,
     attributes_mask: u64,
 ) -> Result<usize> {
     let mut bytes = [0; 256];
-    bytes[140..144].copy_from_slice(&device.to_le_bytes());
+    bytes[136..140].copy_from_slice(&device.major.to_le_bytes());
+    bytes[140..144].copy_from_slice(&device.minor.to_le_bytes());
+    bytes[144..152].copy_from_slice(&u64::from(mount_id).to_le_bytes());
     // Linux statx writes the device major and minor as separate u32s.
     if let Some((major, minor)) = meta.device() {
         bytes[128..132].copy_from_slice(&major.to_le_bytes());
         bytes[132..136].copy_from_slice(&minor.to_le_bytes());
     }
     for (offset, value) in [
-        (0, 0x07ffu32),
+        (0, 0x17ffu32),
         (4, 4096),
         (16, u32::from(meta.links)),
         (20, meta.uid),
