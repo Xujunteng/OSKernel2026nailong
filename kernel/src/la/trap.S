@@ -129,6 +129,26 @@ __la_refill:
     csrwr   $t1, 0x8c
     ld.d    $t1, $t0, 8
     csrwr   $t1, 0x8d
+    .if {nx_refill}
+    # QEMU 9.2.1 reads the faulting instruction again when entering PNX.
+    # For a refill at the instruction PC on an NX leaf, use an invalid
+    # temporary TLB entry so the retry raises a fetch fault (PIF). Never
+    # change the page table or grant execute permission to a data page.
+    csrrd   $t0, 0x8a          # TLBRERA includes IsTLBR in bit 0
+    srli.d  $t0, $t0, 2
+    csrrd   $t1, 0x89          # TLBRBADV
+    srli.d  $t1, $t1, 2
+    bne     $t0, $t1, .Lfill
+    andi    $t0, $t0, 0x400    # bit 12 of the original address
+    beqz    $t0, .Lcheck_even
+    csrrd   $t1, 0x8d          # odd leaf
+    b       .Lcheck_nx
+.Lcheck_even:
+    csrrd   $t1, 0x8c
+.Lcheck_nx:
+    bstrpick.d $t1, $t1, 62, 62
+    bnez    $t1, .Linvalid
+    .endif
     b       .Lfill
 .Linvalid:
     csrwr   $zero, 0x8c

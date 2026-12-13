@@ -208,6 +208,21 @@ fn verify_preemption(
         (3, 4, sp - 16),
         "{fault:?}"
     );
+    #[cfg(feature = "la-nx-refill")]
+    {
+        // A load from the odd stack page reaches the following breakpoint.
+        // Each resume flushes translations, so both NX probes test refills.
+        let read = unsafe { trap::resume(space, &mut Context::new(load, sp)) };
+        assert_eq!((read.plv, read.code), (3, 12));
+        let fault = unsafe { trap::resume(space, &mut Context::new(sp - 16, sp)) };
+        assert_eq!((fault.plv, fault.code, fault.badv), (3, 3, sp - 16));
+        // Check the even leaf too, then restore execution for the unmap test.
+        space.protect_user(va, true, false, false).unwrap();
+        let fault = unsafe { trap::resume(space, &mut Context::new(load, sp)) };
+        assert_eq!((fault.plv, fault.code, fault.badv), (3, 3, load));
+        space.protect_user(va, true, false, true).unwrap();
+        crate::println!("[la-mmu] NX refill verified on both leaves");
+    }
     let resumed = unsafe { trap::resume_for(&next_space, &mut contexts[1], Some(quantum)) };
     assert!(resumed.is_timer());
     space.unmap_user(sp - PAGE_SIZE).unwrap();
