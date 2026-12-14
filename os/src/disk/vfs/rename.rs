@@ -24,13 +24,13 @@ impl FileState {
         let mut buffer = [0; MAX_PATH];
         let old_path = U::path(old_ptr, &mut buffer)?;
         let old_trailing = old_path.ends_with('/');
-        let (old_parent, old_name) = self.parent_and_name(fs, old_fd, old_path, true, false)?;
+        let (old_parent, old_name) = self.parent_and_name(fs, old_fd, old_path, true, true)?;
         let mut old_name_buf = [0u8; 255];
         let old_name_len = old_name.len().min(old_name_buf.len());
         old_name_buf[..old_name_len].copy_from_slice(&old_name[..old_name_len]);
         let path = U::path(new_ptr, &mut buffer)?;
         let new_trailing = path.ends_with('/');
-        let (parent, name) = self.parent_and_name(fs, new_fd, path, true, false)?;
+        let (parent, name) = self.parent_and_name(fs, new_fd, path, true, true)?;
         if old_parent.mount != parent.mount {
             return Err(super::EXDEV);
         }
@@ -56,6 +56,38 @@ impl FileState {
         }
         self.check_sticky(self.metadata(fs, old_parent)?, source)?;
         self.check_unmounted(source.inode)?;
+        if super::fat::contains(old_parent) || super::fat::contains(parent) {
+            if !super::fat::contains(old_parent) || !super::fat::contains(parent) {
+                return Err(super::EXDEV);
+            }
+            if flags == RENAME_EXCHANGE {
+                return Err(EINVAL);
+            }
+            let target = match self.lookup(fs, parent, name) {
+                Ok(t) => Some(t),
+                Err(ENOENT) => None,
+                Err(error) => return Err(error),
+            };
+            if let Some(t) = target {
+                if !t.is_directory() && new_trailing {
+                    return Err(ENOTDIR);
+                }
+                self.check_unmounted(t.inode)?;
+            } else if !directory && new_trailing {
+                return Err(ENOTDIR);
+            }
+            self.mount.borrow_mut().rename(
+                &mut self.fat_media()?,
+                old_parent,
+                source.inode,
+                parent,
+                name,
+                target.map(|t| t.inode),
+                flags == RENAME_NOREPLACE,
+                U::realtime().map(|t| t.0),
+            )?;
+            return Ok(0);
+        }
         if source.inode < FIRST_INODE {
             return Err(EROFS);
         }

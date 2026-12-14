@@ -63,6 +63,14 @@ pub(super) fn anonymous<U: User>(output: usize) -> Result<usize> {
     write::<U>(output, 0x0904_1934, 4096, ext4::SpaceUsage::default(), 0)
 }
 
+pub(super) fn pipefs<U: User>(output: usize) -> Result<usize> {
+    write::<U>(output, 0x5049_5045, 4096, ext4::SpaceUsage::default(), 0)
+}
+
+pub(super) fn sockfs<U: User>(output: usize) -> Result<usize> {
+    write::<U>(output, 0x534f_434b, 4096, ext4::SpaceUsage::default(), 0)
+}
+
 fn write<U: User>(
     output: usize,
     magic: u64,

@@ -77,9 +77,24 @@ impl FileState {
         } else {
             self.check_tmpfs_writable(node.inode)?;
             if node.inode < FIRST_INODE {
-                // FAT has synthetic, mount-wide ownership and permission masks.
                 if fat::contains(node.inode) && self.mount.borrow().writable() {
-                    return Err(EOPNOTSUPP);
+                    if let Some((uid, gid)) = owner {
+                        // Linux VFAT rejects chown to non-mount uid/gid with EPERM.
+                        if (uid == u32::MAX || uid == node.uid)
+                            && (gid == u32::MAX || gid == node.gid)
+                        {
+                            return Ok(0);
+                        }
+                        return Err(-1);
+                    }
+                    let mode = if id == 52 { path } else { third };
+                    let read_only = !node.is_directory() && (mode & 0o222 == 0);
+                    self.mount.borrow_mut().set_readonly(
+                        &mut self.fat_media()?,
+                        node.inode,
+                        read_only,
+                    )?;
+                    return Ok(0);
                 }
                 return Err(EROFS);
             }

@@ -52,11 +52,15 @@ impl FileState {
         }
         self.check_mount_write(node.mount)?;
         let overlay = super::overlay::contains(node.inode);
-        if !overlay {
+        let on_fat = super::fat::contains(node.inode);
+        if !overlay && !on_fat {
             self.check_tmpfs_writable(node.inode)?;
             if node.inode < FIRST_INODE {
                 return Err(EROFS);
             }
+        }
+        if on_fat && !self.mount.borrow().writable() {
+            return Err(EROFS);
         }
         let all_now = times == 0 || values.iter().all(|&(_, nanos)| matches!(nanos, NOW | OMIT));
         if !self.owns_or_capable(node.uid) {
@@ -69,6 +73,19 @@ impl FileState {
         let now = U::realtime()
             .filter(|&(_, nanos)| i64::from(nanos) < NS_PER_SECOND)
             .ok_or(ENOSYS)?;
+        if on_fat {
+            let mtime = match values[1] {
+                (_, NOW) => Some(now.0),
+                (_, OMIT) => None,
+                (sec, _) => Some(sec),
+            };
+            if let Some(sec) = mtime {
+                self.mount
+                    .borrow_mut()
+                    .set_mtime(&mut self.fat_media()?, node.inode, sec)?;
+            }
+            return Ok(0);
+        }
         let target_ram = if overlay {
             if node.is_directory() {
                 self.overlay_ensure_upper_dir(fs, node.inode, Some(now))?

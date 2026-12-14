@@ -79,3 +79,19 @@
   - **RV musl**：**+126 TPASS**（原 0，`eventfd01-05` 17、`close_range01` 8、`fsopen01/02` 4、`fsmount01` 16、`move_mount01/02` 11、`open_tree01/02` 8、`mount_setattr01` 6、`mount01/04/05/06` 9、`rename12/13` 4、`statfs01` 2、`fsync01` 20、`utime01-05` 13、`creat09` 8）。
   - **LA musl**：**+106 TPASS**（与 RV 一致，仅 `fsync01` 因 PID 149 生成 9 字符文件名 `tfile_149` 触及 VFAT 8.3 限制）。
   - **静态与宿主单测**：`make fmt`、`make lint`、`make lint-la FEATURES=official,ltp-job-groups`（`-D warnings`）、`ext4_host` 154/154 全通过。
+
+## 6. Batch 3C：VFAT 长文件名/目录变更、mount API（`fsopen("vfat")` / `fspick` / `open_tree`）与管道 `fstatfs`（+199 RV / +219 LA TPASS）
+
+- **问题与根因**：
+  1. `fat/write.rs` 仅支持 8.3 短文件名创建，导致 `copy_file_range01`、7 项 `xattr`、`fallocate04/05`、`fstatfs01` 与 LA `fsync01` 在 `.all_filesystems` 的 `vfat` 阶段 `open` 返回 `EINVAL` 并提前中止，未能继续运行 `tmpfs`。
+  2. VFAT 缺少 `mkdir`/`unlink`/`rmdir`/`rename`、可写挂载上的 `chmod`/`utimensat`，且 `symlink` 返回 `EROFS`（Linux VFAT 返回 `EPERM`），`fallocate` 返回 `EROFS`（应返 `EOPNOTSUPP`）。
+  3. 新挂载 API 缺少 `fsopen("vfat")`、`fspick(433)`、`FSCONFIG_CMD_RECONFIGURE` 及 VFAT `open_tree(OPEN_TREE_CLONE)`；`fstatfs` 对管道/匿名 fd 返回 `EBADF`。
+- **改动**：
+  - `os/src/disk/vfs/fat.rs` & `fat/write.rs`：实现 Microsoft FAT32 LFN（`0x0F` UTF-16 长文件名目录项生成、唯一 `~N` 短别名、连续槽位分配与联删），实现 `mkdir`/`unlink`/`rmdir`/`rename`/`set_readonly`/`set_mtime`，`SLOTS` 增至 512 并复用已删节点槽。
+  - `os/src/disk/vfs.rs`、`rename.rs`、`permissions.rs`、`times.rs`：接入 VFAT `mkdir`/`unlink`/`rmdir`/`rename`/`chmod`/`chown`/`utimensat`，VFAT `symlink` 返回 `EPERM`、`fallocate` 返回 `EOPNOTSUPP`。
+  - `os/src/disk/vfs/fs_context.rs`、`mount_api.rs`、`mount.rs`、`statfs.rs`、`vfs.rs`：实现 `fsopen("vfat")` + `attach_vfat_detached`、`fspick(433)` + `FSCONFIG_CMD_RECONFIGURE`、`FSCONFIG_SET_PATH("source")`、放开 VFAT `open_tree(CLONE)`；`fstatfs(44)` 支持 `PIPEFS_MAGIC`/`SOCKFS_MAGIC`/`ANON_INODE_FS_MAGIC`。
+  - `tests/ext4_host.rs`：新增 `stage3_vfat_lfn_dir_ops_fspick_and_pipe_fstatfs`。
+- **双架构验证**（QEMU 9.2.1，33 个目标用例，RV musl 与 LA musl 完全一致）：
+  - **32/33 全通过（`rc=0`，0 失败），合计 256 TPASS/列**（较 Batch 3B 净增 **+199 RV / +219 LA TPASS**）：
+    `copy_file_range01` (4), `fsopen01` (4), `fsconfig03` (2), `fsmount01` (32), `fsmount02` (6), `fspick01` (8), `fspick02` (6), `move_mount01` (12), `move_mount02` (10), `open_tree01` (4), `mount_setattr01` (12), `fgetxattr01` (5), `fremovexattr01` (1), `fremovexattr02` (3), `fsetxattr01` (10), `getxattr02` (4), `lremovexattr01` (1), `setxattr01` (10), `chdir01` (29), `fallocate04` (5), `fallocate05` (4), `rename01` (16), `rename03` (16), `rename04` (2), `rename05` (2), `rename06` (2), `rename07` (2), `rename08` (4), `rename10` (4), `fstatfs01` (4), `fsync01` (20), `mkdir09` (12)。
+  - **静态与宿主单测**：`make fmt`、`make lint`、`make lint-la FEATURES=official,ltp-job-groups`（`-D warnings`）、`ext4_host` 155/155 全通过。

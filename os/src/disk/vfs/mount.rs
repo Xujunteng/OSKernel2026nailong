@@ -270,6 +270,82 @@ impl FileState {
         }
     }
 
+    pub(super) fn attach_vfat_detached<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        source: &str,
+        ro: bool,
+    ) -> Result<u32> {
+        if self.instances.iter().any(|m| m.fs_root == fat::FIRST) || self.blocks.mounted.is_some() {
+            return Err(EBUSY);
+        }
+        let node = self
+            .resolve(fs, self.processes[self.active].cwd, source, true)
+            .map_err(|e| if e == super::ENOENT { ENODEV } else { e })?;
+        if node.mode & 0o170000 != 0o060000 {
+            return Err(-15); // ENOTBLK
+        }
+        let num = node.device().ok_or(ENODEV)?;
+        let device = self
+            .blocks
+            .find(num)
+            .or_else(|| super::loopdev::find_block(num))
+            .ok_or(ENODEV)?;
+        if super::loopdev::is_loop(device) {
+            if !self.loops.is_bound(device) {
+                return Err(EINVAL);
+            }
+        } else {
+            let index = device - super::blocks::FIRST;
+            if index < 5
+                && (index == 0 || fs.other_partition(index as usize).map_err(errno)?.is_none())
+            {
+                return Err(EBUSY);
+            }
+        }
+        let dev_writable = if super::loopdev::is_loop(device) {
+            self.loops.writable(device)
+        } else {
+            self.blocks.writable(device)
+        };
+        let writable = !ro && dev_writable;
+        self.blocks.mounted = Some(device);
+        if self.files.iter().flatten().any(|file| {
+            file.flags & 3 != 0
+                && file.device.is_some_and(|d| {
+                    (self.blocks.path(d).is_some() || super::loopdev::is_loop(d))
+                        && self.blocks.overlaps_mount(d)
+                })
+        }) {
+            self.blocks.mounted = None;
+            return Err(EBUSY);
+        }
+        let result = (|| {
+            let mut disk = self.fat_media()?;
+            let partition = ext4::Partition::whole(disk.size_bytes());
+            self.mount
+                .borrow_mut()
+                .attach(0, partition, writable, &mut disk)
+        })();
+        if let Err(err) = result {
+            self.blocks.mounted = None;
+            return Err(err);
+        }
+        Ok(fat::FIRST)
+    }
+
+    pub(super) fn reconfigure_mount_ro(&mut self, mount_id: u32, ro: bool) -> Result<()> {
+        let Some(instance) = self.instances.iter_mut().find(|m| m.id == mount_id) else {
+            return Ok(());
+        };
+        if ro {
+            instance.flags |= MS_RDONLY;
+        } else {
+            instance.flags &= !MS_RDONLY;
+        }
+        Ok(())
+    }
+
     fn attach_tmpfs<U: User>(
         &mut self,
         covered: u32,

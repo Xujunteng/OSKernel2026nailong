@@ -11,7 +11,7 @@ mod write;
 
 const SECTOR: u64 = 512;
 const ENTRY: usize = 32;
-const SLOTS: usize = 256;
+const SLOTS: usize = 512;
 pub(super) const FIRST: u32 = super::blocks::FIRST - SLOTS as u32;
 
 pub(super) fn contains(inode: u32) -> bool {
@@ -436,21 +436,30 @@ impl Mount {
             return Err(EIO);
         }
         let index = inode.checked_sub(FIRST).ok_or(ENOENT)? as usize;
-        (index < self.used).then(|| self.nodes[index]).ok_or(ENOENT)
+        if index < self.used && (index == 0 || self.nodes[index].key != 0) {
+            Ok(self.nodes[index])
+        } else {
+            Err(ENOENT)
+        }
     }
 
     fn remember(&mut self, mut node: Node, parent: u32) -> Result<u32> {
         if let Some(index) = self.nodes[..self.used]
             .iter()
-            .position(|n| n.key == node.key)
+            .position(|n| n.key != 0 && n.key == node.key)
         {
             if self.nodes[index].parent != parent {
                 return Err(EIO);
             }
             return Ok(FIRST + index as u32);
         }
-        let slot = self.nodes.get_mut(self.used).ok_or(-23isize)?;
         node.parent = parent;
+        if let Some(index) = self.nodes[1..self.used].iter().position(|n| n.key == 0) {
+            let slot = index + 1;
+            self.nodes[slot] = node;
+            return Ok(FIRST + slot as u32);
+        }
+        let slot = self.nodes.get_mut(self.used).ok_or(-23isize)?;
         *slot = node;
         self.used += 1;
         Ok(FIRST + self.used as u32 - 1)

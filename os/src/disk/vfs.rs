@@ -1173,7 +1173,7 @@ impl FileState {
                 | 279
                 | 285..=287
                 | 291
-                | 428..=432
+                | 428..=433
                 | 436..=437
                 | 439
                 | 441..=442
@@ -1378,7 +1378,7 @@ impl FileState {
             36 => self.symlink_at::<U, R>(fs, a, b, c),
             37 => self.link_at::<U, R>(fs, a, b, c, d, e as u32),
             38 | 276 => self.rename::<U, R>(fs, a, b, c, d, if id == 38 { 0 } else { e }),
-            39 | 40 | 428 | 429 | 430 | 432 | 442
+            39 | 40 | 428 | 429 | 430 | 432 | 433 | 442
                 if (id != 428 || c & 1 != 0)
                     && !self
                         .credentials
@@ -1394,11 +1394,20 @@ impl FileState {
             44 if matches!(self.open_file(a)?.1.object, Object::FsContext) => {
                 statfs::anonymous::<U>(b)
             }
-            44 => match self.open_file(a)?.1.object.inode() {
-                Some(_) => self
+            44 => match self.open_file(a)?.1.object {
+                Object::Node(_) | Object::Fifo(_) => self
                     .fd_metadata(fs, a)
                     .and_then(|node| self.statfs::<U, R>(fs, node.path(), b)),
-                None => Err(EBADF),
+                Object::PipeRead(_) | Object::PipeWrite(_) => statfs::pipefs::<U>(b),
+                Object::UnixStream(_) => statfs::sockfs::<U>(b),
+                #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+                Object::Socket(_) => statfs::sockfs::<U>(b),
+                Object::FsContext
+                | Object::EventFd(_)
+                | Object::Epoll(_)
+                | Object::TimerFd(_)
+                | Object::Inotify(_) => statfs::anonymous::<U>(b),
+                Object::Stdin | Object::Console => statfs::anonymous::<U>(b),
             },
             46 => self.truncate_file::<U, R>(fs, a, b as i64),
             47 => self.fallocate::<U, R>(fs, a, b as u32, c as i64, d as i64),
@@ -1427,8 +1436,9 @@ impl FileState {
             428 => self.open_tree::<U, R>(fs, a, b, c as u32 as usize),
             429 => self.move_mount_at::<U, R>(fs, args),
             430 => self.fsopen::<U>(a, b as u32),
-            431 => self.fsconfig::<U>(a as u32 as usize, b as u32, c, d, e as i32),
+            431 => self.fsconfig::<U, R>(fs, a as u32 as usize, b as u32, c, d, e as i32),
             432 => self.fsmount::<U>(a as u32 as usize, b as u32, c as u32),
+            433 => self.fspick::<U, R>(fs, a, b, c as u32),
             436 => self.close_range(a as u32, b as u32, c as u32),
             59 => self.pipe::<U>(a, b),
             61 => self.getdents::<U, R>(fs, a, b, c),
@@ -2994,11 +3004,29 @@ impl FileState {
     ) -> Result<usize> {
         let mut buffer = [0; MAX_PATH];
         let path = U::path(ptr, &mut buffer)?;
-        let (parent, name) = self.parent_and_name(fs, fd, path, true, false)?;
+        let (parent, name) = self.parent_and_name(fs, fd, path, true, true)?;
         let parent = parent.inode;
         match self.lookup(fs, parent, name) {
             Ok(_) => Err(EEXIST),
             Err(ENOENT) => {
+                if fat::contains(parent) {
+                    let inode = self.mount.borrow_mut().mkdir(
+                        &mut self.fat_media()?,
+                        parent,
+                        name,
+                        U::realtime().map(|t| t.0),
+                    )?;
+                    self.notify_node_event(
+                        inode,
+                        parent,
+                        Some(name),
+                        inotify::IN_CREATE,
+                        0,
+                        true,
+                        false,
+                    );
+                    return Ok(0);
+                }
                 let (mode, gid) =
                     self.creation(self.metadata(fs, parent)?, 0o040000 | mode & 0o1777);
                 let inode = if overlay::contains(parent) {
@@ -3038,8 +3066,15 @@ impl FileState {
         if target.is_empty() || path.is_empty() {
             return Err(ENOENT);
         }
-        let (parent, name) = self.parent_and_name(fs, dirfd, path, true, false)?;
+        let (parent, name) = self.parent_and_name(fs, dirfd, path, true, true)?;
         let parent = parent.inode;
+        if fat::contains(parent) {
+            return Err(if self.mount.borrow().writable() {
+                -1 // EPERM: Linux VFAT rejects symlinks with EPERM.
+            } else {
+                EROFS
+            });
+        }
         match self.lookup(fs, parent, name) {
             Ok(_) => return Err(EEXIST),
             Err(ENOENT) if path.ends_with('/') => return Err(ENOENT),
@@ -3123,7 +3158,7 @@ impl FileState {
         let directory = flags == AT_REMOVEDIR;
         let mut buffer = [0; MAX_PATH];
         let path = U::path(ptr, &mut buffer)?;
-        let (parent, name) = self.parent_and_name(fs, fd, path, directory, false)?;
+        let (parent, name) = self.parent_and_name(fs, fd, path, directory, true)?;
         let parent = parent.inode;
         if overlay::contains(parent) {
             self.overlay_unlink(fs, parent, name, directory, U::realtime())?;
@@ -3135,6 +3170,30 @@ impl FileState {
         }
         self.check_sticky(self.metadata(fs, parent)?, meta)?;
         self.check_unmounted(meta.inode)?;
+        if fat::contains(meta.inode) {
+            let keep = self
+                .files
+                .iter()
+                .flatten()
+                .any(|f| f.object.inode() == Some(meta.inode));
+            self.mount.borrow_mut().unlink(
+                &mut self.fat_media()?,
+                parent,
+                meta.inode,
+                directory,
+                keep,
+            )?;
+            self.notify_node_event(
+                meta.inode,
+                parent,
+                Some(name),
+                inotify::IN_DELETE,
+                0,
+                directory,
+                false,
+            );
+            return Ok(0);
+        }
         if meta.inode < FIRST_INODE {
             return Err(EROFS);
         }
@@ -3341,6 +3400,12 @@ impl FileState {
             self.file_truncation =
                 self.overlay_fallocate(fs, inode, offset as u64..end as u64, op, U::realtime())?;
             return Ok(0);
+        }
+        if fat::contains(inode) {
+            if !self.mount.borrow().writable() {
+                return Err(EROFS);
+            }
+            return Err(-95); // EOPNOTSUPP: Linux VFAT does not support fallocate.
         }
         if inode < FIRST_INODE {
             return Err(EROFS);

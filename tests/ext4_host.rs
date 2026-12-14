@@ -9304,3 +9304,78 @@ fn stage3_proc_config_filesystems_and_loop_device() {
         );
     }
 }
+
+#[test]
+fn stage3_vfat_lfn_dir_ops_fspick_and_pipe_fstatfs() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    f.select_process(10).unwrap();
+    f.register_image(block::Unit::Auxiliary, 0, fat_image())
+        .unwrap();
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($id:expr, $a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+
+    // 1. fstatfs on pipe returns PIPEFS_MAGIC (0x50495045).
+    assert_eq!(call!(59, [16, 0, 0, 0, 0, 0]), 0);
+    let (pr, pw) = USER.with_borrow(|m| {
+        (
+            i32::from_le_bytes(m[16..20].try_into().unwrap()) as usize,
+            i32::from_le_bytes(m[20..24].try_into().unwrap()) as usize,
+        )
+    });
+    assert_eq!(call!(44, [pr, 256, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u64::from_le_bytes(m[256..264].try_into().unwrap()),
+            0x5049_5045
+        );
+    });
+    assert_eq!(call!(57, [pr, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(57, [pw, 0, 0, 0, 0, 0]), 0);
+
+    // 2. Mount writable VFAT on /tmp/vfat and test LFN create, mkdir, rename, chmod, unlink, rmdir, fspick.
+    HostUser::store(8, b"/tmp/vfat\0").unwrap();
+    HostUser::store(24, b"/dev/vdb\0").unwrap();
+    HostUser::store(40, b"vfat\0").unwrap();
+    assert_eq!(call!(34, [cwd, 8, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [24, 8, 40, 0, 0, 0]), 0);
+
+    HostUser::store(48, b"/tmp/vfat/long_directory_name\0").unwrap();
+    assert_eq!(call!(34, [cwd, 48, 0o755, 0, 0, 0]), 0);
+    HostUser::store(96, b"/tmp/vfat/long_directory_name/LongFileName_Test.txt\0").unwrap();
+    let fd = call!(56, [cwd, 96, 0o102, 0o644, 0, 0]);
+    assert!(fd >= 0);
+    HostUser::store(200, b"vfat-lfn-ok").unwrap();
+    assert_eq!(call!(64, [fd as usize, 200, 11, 0, 0, 0]), 11);
+    assert_eq!(call!(57, [fd as usize, 0, 0, 0, 0, 0]), 0);
+
+    // chmod succeeds on writable VFAT; rename across LFN preserves content; unlink + rmdir succeed.
+    assert_eq!(call!(53, [cwd, 96, 0o644, 0, 0, 0]), 0);
+    HostUser::store(160, b"/tmp/vfat/renamed_long_file.txt\0").unwrap();
+    assert_eq!(call!(38, [cwd, 96, cwd, 160, 0, 0]), 0);
+    let rfd = call!(56, [cwd, 160, 0, 0, 0, 0]);
+    assert!(rfd >= 0);
+    assert_eq!(call!(63, [rfd as usize, 256, 16, 0, 0, 0]), 11);
+    USER.with_borrow(|m| assert_eq!(&m[256..267], b"vfat-lfn-ok"));
+    assert_eq!(call!(57, [rfd as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(35, [cwd, 160, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(35, [cwd, 48, 0x200, 0, 0, 0]), 0);
+
+    // 3. fspick + FSCONFIG_SET_FLAG("ro") + FSCONFIG_CMD_RECONFIGURE succeeds.
+    assert!(vfs::FileState::handles(433));
+    let pfd = call!(433, [cwd, 8, 0, 0, 0, 0]);
+    assert!(pfd >= 0);
+    HostUser::store(64, b"ro\0").unwrap();
+    assert_eq!(call!(431, [pfd as usize, 0, 64, 0, 0, 0]), 0);
+    assert_eq!(call!(431, [pfd as usize, 7, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(57, [pfd as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [8, 0, 0, 0, 0, 0]), 0);
+}
