@@ -44,3 +44,23 @@
   - **LA musl**：`Simple stat` `343.61 → 167.18 µs`（**-51.3%**，较正式基线 560.28 µs 快 3.35×），`Simple fstat` `297.09 → 130.69 µs`（**-56.0%**），`Simple open/close` `467.23 → 299.19 µs`（**-36.0%**，较正式基线 544.79 µs 快 1.82×）。
   - **RV musl**：`Simple stat` `177.99 → 89.11 µs`（**-49.9%**，较正式基线 159.88 µs 快 1.79×），`Simple fstat` `58.58 → 59.85 µs`（持平），`Simple open/close` `242.02 → 168.35 µs`（**-30.4%**，较正式基线 217.71 µs 快 1.29×）。
 - **验证**：`make fmt`、`make lint`、`make lint-la FEATURES=official,ltp-job-groups`（`-D warnings`）、宿主 `ext4_host` 151/151 全通过。
+
+## 4. Batch 3A：高收益文件类 LTP 共性修复（+65 TPASS/列）
+
+- **问题与根因**（基于 285 个文件类 LTP 扫描日志）：
+  1. `open04` / `creat05`：BusyBox `--install -s` 占用约 360 个 RAM 节点，使原 `Ram::SLOTS = 1024` 在达到 `RLIMIT_NOFILE (1024)` 前返回 `ENOSPC`。
+  2. `chmod07` / `fchmod02`：`common/linux_accounts.rs` 缺少标准账户 `daemon`（1:1）、`bin`（2:2）与 `users`（gid 100）。
+  3. `utime06`：`times::set_times` 缺少 Linux `utimensat(2)` 权限校验（非所有者设置显式时间应返回 `EPERM`，设置 `NULL`/`UTIME_NOW` 须具写权限否则 `EACCES`）。
+  4. `fcntl35`：`pipe2` 始终以 64 KiB 初始化管道容量，未按 `/proc/sys/fs/pipe-user-pages-soft` 与 `pipe-max-size` 限制非特权用户新建管道容量至 4 KiB。
+  5. `name_to_handle_at01/02`、`open_by_handle_at01/02`：缺少系统调用 `264`（`name_to_handle_at`）与 `265`（`open_by_handle_at`）及 RAM 节点代数计数（`ESTALE`）。
+- **改动**：
+  - `os/src/disk/vfs/ram.rs`：`SLOTS` 增至 2048、`HASH_BUCKETS` 增至 1024；每节点新增 `generation: u32` 在槽位复用时递增并提供 `node_generation(inode)`。
+  - `common/linux_accounts.rs`：补充 `daemon`/`bin`/`users` 回退条目及单测。
+  - `os/src/disk/vfs/times.rs`：`set_times` 补齐 `CAP_FOWNER`/所有者/写权限校验。
+  - `os/src/disk/vfs/procfs.rs`、`pipe.rs`、`vfs.rs`：暴露 `pipe_user_pages_soft()`，记录管道 `owner_uid`，新增 `Pipes::activate_for_user` 实施非特权软限与 `pipe-max-size` 封顶。
+  - `os/src/disk/vfs/handle.rs`（新增）与 `vfs.rs`：实现 `name_to_handle_at(264)`、`open_by_handle_at(265)`（16 字节 `(mount_id, inode, generation, 0)` 句柄、`EOVERFLOW`/`EFAULT`/`EPERM`/`ESTALE`/`ELOOP`/`O_PATH`/`O_TRUNC`）。
+  - `tests/ext4_host.rs`：新增 `stage3_file_handles_roundtrip_and_errors` 与 `stage3_utimensat_permissions_and_pipe_soft_limit`。
+- **双架构验证**（QEMU 9.2.1，RV musl & LA musl，11 个代表用例全部 `rc=0`、0 失败）：
+  - **RV musl**：11/11 通过，**65/65 TPASS**（`open04` 1、`creat05` 1、`chmod07` 1、`fchmod02` 1、`utime06` 4、`fcntl35` 2、`fcntl37` 3、`name_to_handle_at01` 27、`name_to_handle_at02` 9、`open_by_handle_at01` 9、`open_by_handle_at02` 7）。
+  - **LA musl**：11/11 通过，**65/65 TPASS**（同上）。
+  - **静态与宿主单测**：`make fmt`、`make lint`、`make lint-la FEATURES=official,ltp-job-groups`（`-D warnings`）、`linux-accounts-tests`、`ext4_host` 153/153 全通过。

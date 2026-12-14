@@ -8952,3 +8952,247 @@ fn stage52_descriptor_failures() {
     assert_eq!(call!(24, [1, 0, 0, 0, 0, 0]), 0);
     assert_eq!(f.mount_resources(), (0, 0, 0));
 }
+
+#[test]
+fn stage3_file_handles_roundtrip_and_errors() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    assert!(vfs::FileState::handles(264));
+    assert!(vfs::FileState::handles(265));
+
+    // Create /tmp/hfile with content and symlink /tmp/hsym -> hfile.
+    HostUser::store(0, b"/tmp/hfile\0").unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]);
+    assert!(fd >= 0);
+    HostUser::store(32, b"handle-ok").unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 64, [fd as usize, 32, 9, 0, 0, 0]),
+        9
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+    HostUser::store(48, b"/tmp/hsym\0").unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 36, [0, cwd, 48, 0, 0, 0]),
+        0
+    );
+
+    // 1. EOVERFLOW when handle_bytes == 0, updates handle_bytes to 16.
+    HostUser::store(128, &[0u8; 32]).unwrap();
+    HostUser::store(160, &[0u8; 8]).unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 264, [cwd, 0, 128, 160, 0, 0]),
+        -75
+    );
+    let needed = USER.with_borrow(|m| u32::from_le_bytes(m[128..132].try_into().unwrap()));
+    assert_eq!(needed, 16);
+
+    // 2. Invalid mount_id_ptr checked before EOVERFLOW -> EFAULT (-14).
+    HostUser::store(128, &[0u8; 32]).unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 264, [cwd, 0, 128, usize::MAX, 0, 0]),
+        -14
+    );
+
+    // 3. Successful name_to_handle_at + open_by_handle_at roundtrip.
+    HostUser::store(128, &16u32.to_le_bytes()).unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 264, [cwd, 0, 128, 160, 0, 0]),
+        0
+    );
+    HostUser::store(64, b"/tmp\0").unwrap();
+    let mfd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 64, 0, 0, 0, 0]) as usize;
+    let hfd = f.syscall::<HostUser, _>(&mut fs, 265, [mfd, 128, 0, 0, 0, 0]);
+    assert!(hfd >= 0);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 63, [hfd as usize, 256, 16, 0, 0, 0]),
+        9
+    );
+    USER.with_borrow(|m| assert_eq!(&m[256..265], b"handle-ok"));
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [hfd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // 4. Unprivileged caller lacks CAP_DAC_READ_SEARCH -> EPERM (-1).
+    let mut unpriv = linux_credentials::Credentials::ROOT;
+    unpriv.uid = linux_credentials::Ids {
+        real: 1000,
+        effective: 1000,
+        saved: 1000,
+        fs: 1000,
+    };
+    unpriv.gid = linux_credentials::Ids {
+        real: 1000,
+        effective: 1000,
+        saved: 1000,
+        fs: 1000,
+    };
+    unpriv.effective = 0;
+    unpriv.permitted = 0;
+    f.credentials = unpriv;
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 265, [mfd, 128, 0, 0, 0, 0]),
+        -1
+    );
+    f.credentials = linux_credentials::Credentials::ROOT;
+
+    // 5. Unlinking target makes handle stale (ESTALE -116), even after creating a new file.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 35, [cwd, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 265, [mfd, 128, 0, 0, 0, 0]),
+        -116
+    );
+    let fd2 = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]);
+    assert!(fd2 >= 0);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd2 as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 265, [mfd, 128, 0, 0, 0, 0]),
+        -116
+    );
+
+    // 6. Symlink handle rejected with ELOOP (-40) unless O_PATH is set.
+    HostUser::store(128, &16u32.to_le_bytes()).unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 264, [cwd, 48, 128, 160, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 265, [mfd, 128, 0, 0, 0, 0]),
+        -40
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [mfd, 0, 0, 0, 0, 0]),
+        0
+    );
+}
+
+#[test]
+fn stage3_utimensat_permissions_and_pipe_soft_limit() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o040755);
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    REALTIME.set(Some((1_700_000_000, 0)));
+
+    // Root creates /tmp/ut_ro (0644) and /tmp/ut_rw (0666).
+    HostUser::store(8, b"/tmp/ut_ro\0").unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 8, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd, 0, 0, 0, 0, 0]),
+        0
+    );
+    HostUser::store(24, b"/tmp/ut_rw\0").unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 24, 0o102, 0o666, 0, 0]) as usize;
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 52, [fd, 0o666, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // Lower /proc/sys/fs/pipe-user-pages-soft to 16 pages (64 KiB) as root.
+    HostUser::store(128, b"/proc/sys/fs/pipe-user-pages-soft\0").unwrap();
+    let pfd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 128, 1, 0, 0, 0]) as usize;
+    HostUser::store(176, b"16\n").unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 64, [pfd, 176, 3, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [pfd, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // Switch to unprivileged nobody (65534:65534).
+    let mut nobody = linux_credentials::Credentials::ROOT;
+    nobody.uid = linux_credentials::Ids {
+        real: 65534,
+        effective: 65534,
+        saved: 65534,
+        fs: 65534,
+    };
+    nobody.gid = linux_credentials::Ids {
+        real: 65534,
+        effective: 65534,
+        saved: 65534,
+        fs: 65534,
+    };
+    nobody.effective = 0;
+    nobody.permitted = 0;
+    f.credentials = nobody;
+
+    // Non-owner setting NULL times: EACCES (-13) on 0644, 0 on 0666.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 88, [cwd, 8, 0, 0, 0, 0]),
+        -13
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 88, [cwd, 24, 0, 0, 0, 0]),
+        0
+    );
+    // Non-owner setting explicit times: EPERM (-1) even on 0666.
+    let mut ts = [0u8; 32];
+    ts[0..8].copy_from_slice(&1000i64.to_le_bytes());
+    ts[16..24].copy_from_slice(&1000i64.to_le_bytes());
+    HostUser::store(64, &ts).unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 88, [cwd, 24, 64, 0, 0, 0]),
+        -1
+    );
+
+    // Unprivileged user creates first pipe (64 KiB == soft limit) and second pipe (capped to 4 KiB).
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 59, [200, 0, 0, 0, 0, 0]),
+        0
+    );
+    let (r1, w1) = USER.with_borrow(|m| {
+        (
+            i32::from_le_bytes(m[200..204].try_into().unwrap()) as usize,
+            i32::from_le_bytes(m[204..208].try_into().unwrap()) as usize,
+        )
+    });
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 25, [r1, 1032, 0, 0, 0, 0]),
+        65536
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 59, [208, 0, 0, 0, 0, 0]),
+        0
+    );
+    let (r2, w2) = USER.with_borrow(|m| {
+        (
+            i32::from_le_bytes(m[208..212].try_into().unwrap()) as usize,
+            i32::from_le_bytes(m[212..216].try_into().unwrap()) as usize,
+        )
+    });
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 25, [r2, 1032, 0, 0, 0, 0]),
+        4096
+    );
+    for close_fd in [r1, w1, r2, w2] {
+        assert_eq!(
+            f.syscall::<HostUser, _>(&mut fs, 57, [close_fd, 0, 0, 0, 0, 0]),
+            0
+        );
+    }
+    f.credentials = linux_credentials::Credentials::ROOT;
+    REALTIME.set(None);
+}

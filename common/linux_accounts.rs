@@ -6,9 +6,12 @@
 pub(crate) const ETC_FILES: &[(&[u8], &[u8])] = &[
     (
         b"passwd",
-        b"root:!:0:0:root:/root:/bin/sh\nnobody:!:65534:65534:Unprivileged user:/nonexistent:/usr/sbin/nologin\n",
+        b"root:!:0:0:root:/root:/bin/sh\ndaemon:!:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nbin:!:2:2:bin:/bin:/usr/sbin/nologin\nnobody:!:65534:65534:Unprivileged user:/nonexistent:/usr/sbin/nologin\n",
     ),
-    (b"group", b"root:!:0:\nnobody:!:65534:\n"),
+    (
+        b"group",
+        b"root:!:0:\ndaemon:!:1:\nbin:!:2:\nusers:!:100:\nnobody:!:65534:\n",
+    ),
 ];
 
 #[test]
@@ -20,7 +23,12 @@ fn fallback_users_have_matching_primary_groups() {
     };
     let passwd = records(b"passwd");
     let group = records(b"group");
-    for (user, id) in [("root", "0"), ("nobody", "65534")] {
+    for (user, id) in [
+        ("root", "0"),
+        ("daemon", "1"),
+        ("bin", "2"),
+        ("nobody", "65534"),
+    ] {
         assert!(passwd.lines().any(|line| {
             let fields: Vec<_> = line.split(':').collect();
             fields.len() == 7 && fields[..4] == [user, "!", id, id]

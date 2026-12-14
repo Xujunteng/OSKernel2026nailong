@@ -46,9 +46,9 @@ pub(super) enum FallocateMode {
 // Bound resident data and pinned disk pages independently of logical file size.
 const PAGE_COUNT: usize = (40 << 20) / BLOCK;
 const MAX_FILE_SIZE: usize = i64::MAX as usize;
-// Keep enough writable RAM/tmpfs inodes for BusyBox, /etc, tmpfs mounts, and
-// OverlayFS upperdir/workdir/whiteout/copy-up trees.
-pub(super) const SLOTS: usize = 1024;
+// Keep enough writable RAM/tmpfs inodes for BusyBox, /etc, tmpfs mounts,
+// OverlayFS trees, and tests opening up to RLIMIT_NOFILE distinct files.
+pub(super) const SLOTS: usize = 2048;
 pub(super) const FIRST_INODE: u32 = u32::MAX - SLOTS as u32 + 1;
 const MAX_MOUNT_LIMITS: usize = 8;
 const ENOSPC: isize = -28;
@@ -324,7 +324,7 @@ struct XattrEntry {
     value: Vec<u8>,
 }
 
-const HASH_BUCKETS: usize = 512;
+const HASH_BUCKETS: usize = 1024;
 const NO_NODE: u16 = u16::MAX;
 
 fn dentry_bucket(parent: u32, name: &[u8]) -> usize {
@@ -340,6 +340,7 @@ struct Node {
     live: bool,
     linkable: bool,
     is_memfd: bool,
+    generation: u32,
     seals: u32,
     fs_flags: u32,
     mount: u32,
@@ -366,6 +367,7 @@ impl Node {
         live: false,
         linkable: false,
         is_memfd: false,
+        generation: 0,
         seals: 0,
         fs_flags: 0,
         mount: 0,
@@ -647,7 +649,12 @@ impl Ram {
         let index = self.first_free + rel;
         self.first_free = index + 1;
         self.node_end = self.node_end.max(index + 1);
+        self.nodes[index].generation = self.nodes[index].generation.wrapping_add(1);
         Ok(index)
+    }
+
+    pub(super) fn node_generation(&self, inode: u32) -> Result<u32> {
+        Ok(self.get(inode)?.generation)
     }
 
     pub(super) fn memory(&self) -> super::memory::MemoryPages {
@@ -1522,10 +1529,12 @@ impl Ram {
             return None;
         }
         let parent = node.location.parent;
+        let next_gen = node.generation;
         for page in &node.pages {
             self.pool.free(page.slot);
         }
         *node = Node::EMPTY;
+        node.generation = next_gen;
         self.first_free = self.first_free.min(index);
         self.adjust_parent_counts(parent, -1, 0);
         if index + 1 == self.node_end {

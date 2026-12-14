@@ -58,6 +58,13 @@ impl FileState {
                 return Err(EROFS);
             }
         }
+        let all_now = times == 0 || values.iter().all(|&(_, nanos)| matches!(nanos, NOW | OMIT));
+        if !self.owns_or_capable(node.uid) {
+            if !all_now {
+                return Err(-1); // EPERM
+            }
+            self.require(node.meta, super::Access::Filesystem, 2)?;
+        }
         // Ctime also needs a real wall clock even when both times are explicit.
         let now = U::realtime()
             .filter(|&(_, nanos)| i64::from(nanos) < NS_PER_SECOND)

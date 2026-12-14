@@ -173,6 +173,10 @@ pub(super) fn pipe_max_size() -> usize {
     PIPE_MAX_SIZE_VALUE.load(Ordering::Relaxed)
 }
 
+pub(super) fn pipe_user_pages_soft() -> usize {
+    PIPE_USER_PAGES_SOFT_VALUE.load(Ordering::Relaxed)
+}
+
 pub(super) fn lease_break_time() -> u64 {
     LEASE_BREAK_TIME_VALUE.load(Ordering::Relaxed) as u64
 }

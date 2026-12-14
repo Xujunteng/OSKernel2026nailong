@@ -42,6 +42,8 @@ mod file_copy;
 #[path = "vfs/fs_context.rs"]
 mod fs_context;
 #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
+#[path = "vfs/handle.rs"]
+mod handle;
 #[path = "vfs/mapping.rs"]
 mod mapping;
 #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -1140,6 +1142,7 @@ impl FileState {
                 | 199
                 | 213
                 | 223
+                | 264..=265
                 | 267
                 | 276
                 | 279
@@ -1425,6 +1428,8 @@ impl FileState {
             85 => self.timerfd_create::<U>(a as i32, b),
             86 => self.timerfd_settime::<U>(a, b, c, d),
             87 => self.timerfd_gettime::<U>(a, b),
+            264 => self.name_to_handle_at::<U, R>(fs, a, b, c, d, e),
+            265 => self.open_by_handle_at::<U, R>(fs, a, b, c),
             267 => {
                 let file = self.open_file(a)?.1;
                 if file.object.inode().is_some_and(fat::contains) {
@@ -1887,7 +1892,15 @@ impl FileState {
         let [first, second] = self.next_fd_pair::<U>()?;
         let index = self.pipes.free_slots().next().ok_or(ENFILE)?;
         Self::store_fd_pair::<U>(ptr, [first, second])?;
-        self.pipes.activate(index, flags & O_DIRECT != 0);
+        let privileged = self.credentials.capable(
+            crate::linux_credentials::CAP_SYS_RESOURCE | crate::linux_credentials::CAP_SYS_ADMIN,
+        );
+        self.pipes.activate_for_user(
+            index,
+            flags & O_DIRECT != 0,
+            self.credentials.uid.effective,
+            privileged,
+        );
         self.install(first, Object::PipeRead(index), flags);
         self.install(second, Object::PipeWrite(index), flags | 1);
         Ok(0)
