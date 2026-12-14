@@ -2,9 +2,7 @@
 //! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //! Implementation of [`PageTableEntry`] and [`PageTable`].
 
-use super::user_buffer::{
-    READ, USER, UserAccess, UserStringError, VALID, WRITE, read_c_string, user_buffer_end,
-};
+use super::user_buffer::{READ, USER, UserAccess, UserStringError, VALID, WRITE, user_buffer_end};
 use super::{FrameTracker, PhysAddr, PhysPageNum, VirtAddr, VirtPageNum, frame_alloc};
 use crate::config::PAGE_SIZE;
 use alloc::vec;
@@ -428,22 +426,80 @@ pub(crate) fn read_user_c_string(
     destination: &mut [u8],
 ) -> Result<&[u8], UserStringError> {
     let page_table = PageTable::from_token(token);
-    read_c_string(ptr as usize, destination, |address| {
-        let byte = page_table.user_byte_address(VirtAddr::from(address), UserAccess::Read)?;
-        // The validated mapping is live for this non-scheduling copy.
-        Some(unsafe { byte.read_volatile() })
-    })
+    let start = ptr as usize;
+    let mut written = 0;
+    while written < destination.len() {
+        let address = start.checked_add(written).ok_or(UserStringError::Fault)?;
+        user_buffer_end(address, 1).ok_or(UserStringError::Fault)?;
+        let va = VirtAddr::from(address);
+        let source = page_table
+            .user_byte_address(va, UserAccess::Read)
+            .ok_or(UserStringError::Fault)?;
+        let page_avail = PAGE_SIZE - va.page_offset();
+        let step = page_avail.min(destination.len() - written);
+        // SAFETY: the validated single-page mapping is live for this non-scheduling copy.
+        let slice = unsafe { core::slice::from_raw_parts(source, step) };
+        if let Some(nul) = slice.iter().position(|&b| b == 0) {
+            destination[written..written + nul].copy_from_slice(&slice[..nul]);
+            return Ok(&destination[..written + nul]);
+        }
+        destination[written..written + step].copy_from_slice(slice);
+        written += step;
+    }
+    Err(UserStringError::TooLong)
 }
 
 /// Read from a live user mapping. Exit handlers may be visiting another TID.
 #[cfg(feature = "disk-suite")]
 pub(crate) fn copy_from_user(token: usize, ptr: *const u8, mut output: &mut [u8]) -> Option<()> {
-    let chunks = translated_byte_buffer(token, ptr, output.len(), UserAccess::Read)?;
-    for (source, count) in chunks {
-        let (part, rest) = output.split_at_mut(count);
-        // SAFETY: translation checked every page for user read access. This
-        // single hart does not schedule while copying into the kernel buffer.
-        unsafe { core::ptr::copy_nonoverlapping(source, part.as_mut_ptr(), count) };
+    let len = output.len();
+    if len == 0 {
+        return Some(());
+    }
+    let start = ptr as usize;
+    let end = user_buffer_end(start, len)?;
+    let page_table = PageTable::from_token(token);
+    let va = VirtAddr::from(start);
+    let first_len = (end - start).min(PAGE_SIZE - va.page_offset());
+    let first_src = page_table.user_byte_address(va, UserAccess::Read)?;
+    if first_len == len {
+        // SAFETY: single validated readable user page on this non-scheduling hart.
+        unsafe { core::ptr::copy_nonoverlapping(first_src, output.as_mut_ptr(), len) };
+        return Some(());
+    }
+    const STACK_CHUNKS: usize = 16;
+    let mut chunks = [(core::ptr::null_mut::<u8>(), 0usize); STACK_CHUNKS];
+    chunks[0] = (first_src, first_len);
+    let mut count = 1;
+    let mut cur = start + first_len;
+    while cur < end && count < STACK_CHUNKS {
+        let va = VirtAddr::from(cur);
+        let src = page_table.user_byte_address(va, UserAccess::Read)?;
+        let step = (end - cur).min(PAGE_SIZE - va.page_offset());
+        chunks[count] = (src, step);
+        count += 1;
+        cur += step;
+    }
+    if cur < end {
+        let tail = translated_byte_buffer(token, cur as *const u8, end - cur, UserAccess::Read)?;
+        for &(source, step) in &chunks[..count] {
+            let (part, rest) = output.split_at_mut(step);
+            // SAFETY: every page in the full range was validated for read access.
+            unsafe { core::ptr::copy_nonoverlapping(source, part.as_mut_ptr(), step) };
+            output = rest;
+        }
+        for (source, step) in tail {
+            let (part, rest) = output.split_at_mut(step);
+            // SAFETY: every page in the full range was validated for read access.
+            unsafe { core::ptr::copy_nonoverlapping(source, part.as_mut_ptr(), step) };
+            output = rest;
+        }
+        return Some(());
+    }
+    for &(source, step) in &chunks[..count] {
+        let (part, rest) = output.split_at_mut(step);
+        // SAFETY: every page in the full range was validated for read access.
+        unsafe { core::ptr::copy_nonoverlapping(source, part.as_mut_ptr(), step) };
         output = rest;
     }
     Some(())
@@ -451,11 +507,53 @@ pub(crate) fn copy_from_user(token: usize, ptr: *const u8, mut output: &mut [u8]
 
 /// Write kernel bytes into the active task after checking every destination page.
 pub(crate) fn copy_to_user(token: usize, ptr: *mut u8, mut bytes: &[u8]) -> Option<()> {
-    let chunks = translated_byte_buffer(token, ptr.cast_const(), bytes.len(), UserAccess::Write)?;
-    for (address, length) in chunks {
+    let len = bytes.len();
+    if len == 0 {
+        return Some(());
+    }
+    let start = ptr as usize;
+    let end = user_buffer_end(start, len)?;
+    let page_table = PageTable::from_token(token);
+    let va = VirtAddr::from(start);
+    let first_len = (end - start).min(PAGE_SIZE - va.page_offset());
+    let first_dst = page_table.user_byte_address(va, UserAccess::Write)?;
+    if first_len == len {
+        // SAFETY: single validated writable user page on this non-scheduling hart.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), first_dst, len) };
+        return Some(());
+    }
+    const STACK_CHUNKS: usize = 16;
+    let mut chunks = [(core::ptr::null_mut::<u8>(), 0usize); STACK_CHUNKS];
+    chunks[0] = (first_dst, first_len);
+    let mut count = 1;
+    let mut cur = start + first_len;
+    while cur < end && count < STACK_CHUNKS {
+        let va = VirtAddr::from(cur);
+        let dst = page_table.user_byte_address(va, UserAccess::Write)?;
+        let step = (end - cur).min(PAGE_SIZE - va.page_offset());
+        chunks[count] = (dst, step);
+        count += 1;
+        cur += step;
+    }
+    if cur < end {
+        let tail = translated_byte_buffer(token, cur as *const u8, end - cur, UserAccess::Write)?;
+        for &(address, length) in &chunks[..count] {
+            let (part, remaining) = bytes.split_at(length);
+            // SAFETY: every page in the full range was validated writable before the first store.
+            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), address, length) };
+            bytes = remaining;
+        }
+        for (address, length) in tail {
+            let (part, remaining) = bytes.split_at(length);
+            // SAFETY: every page in the full range was validated writable before the first store.
+            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), address, length) };
+            bytes = remaining;
+        }
+        return Some(());
+    }
+    for &(address, length) in &chunks[..count] {
         let (part, remaining) = bytes.split_at(length);
-        // Part resides in kernel memory and the checked writable user span is
-        // disjoint. No scheduling occurs while those mappings are in use.
+        // SAFETY: every page in the full range was validated writable before the first store.
         unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), address, length) };
         bytes = remaining;
     }

@@ -12,7 +12,7 @@ use procfs::ProcOutput;
 mod mount_api;
 pub(super) use mount_api::mount_bits;
 
-const MS_RDONLY: usize = 1;
+pub(super) const MS_RDONLY: usize = 1;
 pub(super) const MS_NODEV: usize = 4;
 pub(super) const MS_NOEXEC: usize = 8;
 pub(super) const MS_NOATIME: usize = 1024;
@@ -120,6 +120,12 @@ impl FileState {
     }
 
     pub(super) fn mount_flags(&self, id: u32) -> usize {
+        if id == 1
+            && let Some(root) = self.instances.first()
+            && root.id == 1
+        {
+            return root.flags;
+        }
         self.instances
             .iter()
             .find(|m| m.id == id)

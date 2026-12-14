@@ -89,13 +89,12 @@ impl FileState {
         inode: u32,
         directory: bool,
     ) {
-        use super::mount::{MS_NOATIME, MS_NODIRATIME, MS_RELATIME};
+        use super::mount::{MS_NOATIME, MS_NODIRATIME, MS_RDONLY, MS_RELATIME};
+        if file.flags & super::O_NOATIME != 0 {
+            return;
+        }
         let flags = self.mount_flags(file.mount);
-        if file.flags & super::O_NOATIME != 0
-            || flags & MS_NOATIME != 0
-            || directory && flags & MS_NODIRATIME != 0
-            || self.check_mount_write(file.mount).is_err()
-        {
+        if flags & (MS_NOATIME | MS_RDONLY) != 0 || directory && flags & MS_NODIRATIME != 0 {
             return;
         }
         // Reading a lower file must never cause copy-up.
@@ -110,13 +109,14 @@ impl FileState {
         } else {
             inode
         };
-        if real >= FIRST_INODE
-            && self.check_tmpfs_writable(real).is_ok()
-            && let Some(now) = U::realtime()
-        {
-            self.ram
-                .borrow_mut()
-                .accessed(real, now, flags & MS_RELATIME != 0);
+        if real >= FIRST_INODE && self.check_tmpfs_writable(real).is_ok() {
+            let mut ram = self.ram.borrow_mut();
+            if ram.has_noatime(real) {
+                return;
+            }
+            if let Some(now) = U::realtime() {
+                ram.accessed(real, now, flags & MS_RELATIME != 0);
+            }
         }
     }
 }

@@ -49,6 +49,7 @@ pub(crate) enum UserStringError {
     TooLong,
 }
 
+#[cfg(test)]
 pub(crate) fn read_c_string(
     start: usize,
     destination: &mut [u8],

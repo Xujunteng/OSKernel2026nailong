@@ -1172,14 +1172,37 @@ impl FileState {
     /// The task table is copied on demand for calls that can inspect procfs.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(crate) fn needs_proc_snapshot(&self, syscall: usize, args: [usize; 6]) -> bool {
-        match syscall {
-            // Descriptor management and readiness do not inspect procfs.
-            19..=26 | 28 | 32 | 57 | 59 | 73 | 85..=87 | 199 | 279 | 441 => false,
-            97 | 436 => false,
-            // Only regular and special nodes can route through procfs.
-            61 | 63..=70 | 80 | 286 | 287 => self.open_file(args[0]).is_ok_and(
+        let is_proc_fd = |fd| {
+            self.open_file(fd).is_ok_and(
                 |(_, file)| matches!(file.object, Object::Node(inode) if procfs::is_proc(inode)),
-            ),
+            )
+        };
+        match syscall {
+            // Descriptor management, readiness, and non-procfs file ops do not inspect procfs.
+            19..=26
+            | 28
+            | 32
+            | 46
+            | 47
+            | 57
+            | 59
+            | 73
+            | 75
+            | 77
+            | 82
+            | 83
+            | 85..=87
+            | 97
+            | 199
+            | 279
+            | 430..=432
+            | 436
+            | 441 => false,
+            // Only regular and special nodes can route through procfs.
+            44 | 50 | 52 | 55 | 61 | 62 | 63..=70 | 76 | 80 | 285 | 286 | 287 => {
+                is_proc_fd(args[0])
+            }
+            71 => is_proc_fd(args[1]),
             _ => true,
         }
     }
@@ -3984,9 +4007,6 @@ impl FileState {
         let Object::Node(inode) = file.object else {
             return Err(ESPIPE);
         };
-        if file.flags & O_PATH != 0 {
-            return Err(EBADF);
-        }
         if let Some(dev) = file.device
             && self.blocks.capacity(dev).is_some()
         {
@@ -4000,6 +4020,23 @@ impl FileState {
             } else {
                 Err(ESPIPE)
             };
+        }
+        if inode >= FIRST_INODE && whence <= 2 {
+            let (is_dir, size) = self.ram.borrow().seek_info(inode)?;
+            if is_dir && !(whence == 0 && delta == 0) && !(whence == 1 && delta == 0) {
+                return Err(EINVAL);
+            }
+            let base = match whence {
+                0 => 0,
+                1 => file.offset,
+                _ => size,
+            };
+            let offset = base
+                .checked_add_signed(delta)
+                .filter(|&value| value <= i64::MAX as u64)
+                .ok_or(EINVAL)?;
+            self.files[slot].as_mut().expect("open description").offset = offset;
+            return Ok(offset as usize);
         }
         let meta = self.metadata(fs, inode)?;
         if meta.is_directory() && !(whence == 0 && delta == 0) && !(whence == 1 && delta == 0) {
@@ -4098,23 +4135,23 @@ impl FileState {
             if write {
                 self.check_mount_write(file.mount)?;
             }
-            let size = if inode >= FIRST_INODE {
-                self.ram.borrow().regular_size(inode)?
+            let append = write && (file.flags & O_APPEND != 0 || force_append);
+            let position = if inode >= FIRST_INODE {
+                if write {
+                    self.ram
+                        .borrow()
+                        .write_preflight(inode, position, len, append)?
+                } else {
+                    self.ram.borrow().regular_size(inode)?;
+                    position
+                }
             } else {
                 let meta = self.metadata(fs, inode)?;
                 if meta.is_directory() {
                     return Err(EISDIR.into());
                 }
-                meta.size
+                if append { meta.size } else { position }
             };
-            let position = if write && (file.flags & O_APPEND != 0 || force_append) {
-                size
-            } else {
-                position
-            };
-            if write && inode >= FIRST_INODE {
-                self.ram.borrow().check_write_seals(inode, position, len)?;
-            }
             if len == 0 {
                 return Ok(0);
             }
@@ -4145,7 +4182,7 @@ impl FileState {
                 self.files[slot].as_mut().expect("open description").offset =
                     position + count as u64;
             }
-            if count != 0 {
+            if count != 0 && self.inotifies.has_watches() {
                 self.notify_inode_by_slot(
                     slot,
                     inode,
@@ -4354,6 +4391,57 @@ impl FileState {
 
         let mut buffer = self.io_scratch.borrow_mut();
         let mut done = 0;
+        if inode >= FIRST_INODE {
+            // Specialized buffered path for RAM files (used on LoongArch and for
+            // mapped RAM files on RISC-V). Avoids redundant backend dispatch and
+            // updates mtime/ctime once per syscall rather than per page chunk.
+            while done < len {
+                let address = match ptr.checked_add(done) {
+                    Some(addr) => addr,
+                    None if done != 0 => break,
+                    None => return Err(EFAULT),
+                };
+                let offset = position + done as u64;
+                let max_step = (len - done).min(IO_BYTES);
+                let count = max_step.min(ram::BLOCK - address % ram::BLOCK);
+                let count = if write {
+                    count.min(ram::BLOCK - (offset % ram::BLOCK as u64) as usize)
+                } else {
+                    count
+                };
+                let bytes = &mut buffer[..count];
+                let step = if write {
+                    U::load(address, bytes)
+                        .and_then(|()| self.ram.borrow_mut().write(inode, offset, bytes))
+                } else {
+                    self.ram
+                        .borrow()
+                        .read(inode, offset, bytes)
+                        .and_then(|moved| {
+                            if moved != 0 {
+                                U::store(address, &bytes[..moved])?;
+                            }
+                            Ok(moved)
+                        })
+                };
+                match step {
+                    Ok(moved) => {
+                        done += moved;
+                        if moved < count {
+                            break;
+                        }
+                    }
+                    Err(_) if done != 0 => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            if write && done != 0 {
+                self.ram
+                    .borrow_mut()
+                    .touch_times(inode, true, true, U::realtime());
+            }
+            return Ok(done);
+        }
         let mut transfer = |done: usize, count: usize| -> Result<(usize, usize)> {
             let address = ptr.checked_add(done).ok_or(EFAULT)?;
             let offset = position + done as u64;
@@ -4368,22 +4456,13 @@ impl FileState {
             let bytes = &mut buffer[..count];
             let moved = if write {
                 U::load(address, bytes)?;
-                if fat::contains(inode) {
-                    self.mount.borrow_mut().write(
-                        &mut *self.blocks.media()?,
-                        inode,
-                        offset,
-                        bytes,
-                        U::realtime().map(|time| time.0),
-                    )?
-                } else {
-                    let mut ram = self.ram.borrow_mut();
-                    let moved = ram.write(inode, offset, bytes)?;
-                    if moved != 0 {
-                        ram.touch_times(inode, true, true, U::realtime());
-                    }
-                    moved
-                }
+                self.mount.borrow_mut().write(
+                    &mut *self.blocks.media()?,
+                    inode,
+                    offset,
+                    bytes,
+                    U::realtime().map(|time| time.0),
+                )?
             } else {
                 let moved = self.read_node(fs, inode, offset, bytes)?;
                 if moved != 0 {

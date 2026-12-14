@@ -601,6 +601,42 @@ pub(crate) fn read_syslog(action: i32, address: usize, len: i32) -> isize {
     super::syslog::syslog::<UserMemory>(action, address, len, mm::USER_END)
 }
 
+fn vfs_realtime_ns() -> u64 {
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    static BASE_NS: AtomicU64 = AtomicU64::new(0);
+    static BASE_TICKS: AtomicUsize = AtomicUsize::new(0);
+    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    static HZ: AtomicUsize = AtomicUsize::new(0);
+
+    let mut hz = HZ.load(Ordering::Relaxed);
+    if hz == 0 {
+        hz = timer::frequency();
+        if hz == 0 {
+            return timer::realtime_ns();
+        }
+        HZ.store(hz, Ordering::Relaxed);
+    }
+    let now_ticks = timer::get_time();
+    let base_ns = BASE_NS.load(Ordering::Relaxed);
+    let base_ticks = BASE_TICKS.load(Ordering::Relaxed);
+    let resync = (hz / 20).max(1);
+    if base_ns != 0 && now_ticks >= base_ticks && now_ticks - base_ticks < resync {
+        let delta_ns = ((now_ticks - base_ticks) as u128 * 1_000_000_000 / hz as u128) as u64;
+        let est = base_ns.saturating_add(delta_ns);
+        let last = LAST_NS.load(Ordering::Relaxed);
+        let ns = est.max(last);
+        LAST_NS.store(ns, Ordering::Relaxed);
+        return ns;
+    }
+    let sampled = timer::realtime_ns();
+    let last = LAST_NS.load(Ordering::Relaxed);
+    let ns = sampled.max(last);
+    BASE_NS.store(ns, Ordering::Relaxed);
+    BASE_TICKS.store(now_ticks, Ordering::Relaxed);
+    LAST_NS.store(ns, Ordering::Relaxed);
+    ns
+}
+
 struct UserMemory;
 
 impl User for UserMemory {
@@ -636,7 +672,7 @@ impl User for UserMemory {
     }
 
     fn realtime() -> Option<(i64, u32)> {
-        let now = timer::realtime_ns();
+        let now = vfs_realtime_ns();
         Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
     }
 

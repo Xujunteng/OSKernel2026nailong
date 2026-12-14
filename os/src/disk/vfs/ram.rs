@@ -385,10 +385,35 @@ impl Node {
             .binary_search_by_key(&logical, |page| page.logical)
     }
 
+    fn page_index_hint(&self, logical: usize, hint: usize) -> core::result::Result<usize, usize> {
+        if let Some(page) = self.pages.get(hint) {
+            if page.logical == logical {
+                return Ok(hint);
+            }
+            if page.logical > logical && (hint == 0 || self.pages[hint - 1].logical < logical) {
+                return Err(hint);
+            }
+        }
+        self.page_index(logical)
+    }
+
     fn page(&self, logical: usize) -> Option<u16> {
         self.page_index(logical)
             .ok()
             .map(|index| self.pages[index].slot)
+    }
+
+    fn page_with_hint(&self, logical: usize, hint: &mut usize) -> Option<u16> {
+        match self.page_index_hint(logical, *hint) {
+            Ok(index) => {
+                *hint = index + 1;
+                Some(self.pages[index].slot)
+            }
+            Err(index) => {
+                *hint = index;
+                None
+            }
+        }
     }
 
     fn ensure_page(&mut self, pool: &mut PagePool, logical: usize, clear: bool) -> Result<usize> {
@@ -738,22 +763,6 @@ impl Ram {
             .is_ok_and(|node| node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0)
     }
 
-    pub(super) fn check_write_seals(&self, inode: u32, offset: u64, len: usize) -> Result<()> {
-        let node = self.get(inode)?;
-        if node.fs_flags & FS_IMMUTABLE_FL != 0
-            || node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
-        {
-            return Err(EPERM);
-        }
-        if len != 0 && node.seals & F_SEAL_GROW != 0 {
-            let end = offset.checked_add(len as u64).ok_or(EFBIG)?;
-            if end > node.size as u64 {
-                return Err(EPERM);
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn fs_flags(&self, inode: u32) -> Result<u32> {
         Ok(self.get(inode)?.fs_flags)
     }
@@ -878,6 +887,14 @@ impl Ram {
             node = parent;
         }
         false
+    }
+
+    pub(super) fn has_noatime(&self, inode: u32) -> bool {
+        let Ok(index) = Self::index(inode) else {
+            return true;
+        };
+        let node = &self.nodes[index];
+        !node.live || node.fs_flags & FS_NOATIME_FL != 0
     }
 
     pub(super) fn accessed(&mut self, inode: u32, now: (i64, u32), relative: bool) {
@@ -1424,17 +1441,63 @@ impl Ram {
         Ok(node.size as u64)
     }
 
+    pub(super) fn seek_info(&self, inode: u32) -> Result<(bool, u64)> {
+        let node = self.get(inode)?;
+        Ok((node.mode & 0xf000 == 0x4000, node.size as u64))
+    }
+
+    pub(super) fn write_preflight(
+        &self,
+        inode: u32,
+        offset: u64,
+        len: usize,
+        append: bool,
+    ) -> Result<u64> {
+        let node = self.get(inode)?;
+        if node.mode & 0xf000 == 0x4000 {
+            return Err(super::EISDIR);
+        }
+        let position = if append { node.size as u64 } else { offset };
+        if node.fs_flags & FS_IMMUTABLE_FL != 0
+            || node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+        {
+            return Err(EPERM);
+        }
+        if len != 0 && node.seals & F_SEAL_GROW != 0 {
+            let end = position.checked_add(len as u64).ok_or(EFBIG)?;
+            if end > node.size as u64 {
+                return Err(EPERM);
+            }
+        }
+        Ok(position)
+    }
+
     pub(super) fn read(&self, inode: u32, offset: u64, output: &mut [u8]) -> Result<usize> {
         let node = self.get(inode)?;
         let offset = usize::try_from(offset).map_err(|_| EINVAL)?;
         let len = output.len().min(node.size.saturating_sub(offset));
+        if len == 0 {
+            return Ok(0);
+        }
+        let within = offset % BLOCK;
+        if len <= BLOCK - within {
+            if let Some(slot) = node.page(offset / BLOCK) {
+                self.pool.edit(slot, |data| {
+                    output[..len].copy_from_slice(&data[within..within + len])
+                });
+            } else {
+                output[..len].fill(0);
+            }
+            return Ok(len);
+        }
         let mut done = 0;
+        let mut hint = offset / BLOCK;
         while done < len {
             let position = offset + done;
             let within = position % BLOCK;
             let count = (BLOCK - within).min(len - done);
             let bytes = &mut output[done..done + count];
-            if let Some(slot) = node.page(position / BLOCK) {
+            if let Some(slot) = node.page_with_hint(position / BLOCK, &mut hint) {
                 self.pool.edit(slot, |data| {
                     bytes.copy_from_slice(&data[within..within + count])
                 });
@@ -1464,6 +1527,7 @@ impl Ram {
         let offset = usize::try_from(offset).map_err(|_| EINVAL)?;
         let len = len.min(node.size.saturating_sub(offset));
         let mut done = 0;
+        let mut hint = offset / BLOCK;
         while done < len {
             let position = offset + done;
             let within = position % BLOCK;
@@ -1479,7 +1543,7 @@ impl Ram {
                 }
                 Ok(())
             };
-            let status = if let Some(slot) = node.page(position / BLOCK) {
+            let status = if let Some(slot) = node.page_with_hint(position / BLOCK, &mut hint) {
                 self.pool.edit(slot, |page| store(page))
             } else {
                 store(&ZERO)
@@ -1536,37 +1600,53 @@ impl Ram {
             return Err(EPERM);
         }
         let mut done = 0;
-        let mut gapped = false;
+        let mut gapped = offset <= node.size;
+        let mut hint = offset / BLOCK;
         while done < len {
             let position = offset + done;
             let logical = position / BLOCK;
             let within = position % BLOCK;
             let page_target = (BLOCK - within).min(len - done);
-            let existed = node.page_index(logical).is_ok();
-            if !existed
-                && let Some(max_blocks) = mount_limit
-                && mount_used >= max_blocks
-            {
-                if done == 0 {
-                    return Err(ENOSPC);
-                }
-                break;
-            }
-            let clear = !existed && page_target != BLOCK;
-            let page_idx = match node.ensure_page(&mut self.pool, logical, clear) {
-                Ok(idx) => {
-                    if !existed {
-                        mount_used += 1;
+            let (page_idx, existed, clear) = match node.page_index_hint(logical, hint) {
+                Ok(idx) => (idx, true, false),
+                Err(insert_idx) => {
+                    if let Some(max_blocks) = mount_limit
+                        && mount_used >= max_blocks
+                    {
+                        if done == 0 {
+                            return Err(ENOSPC);
+                        }
+                        break;
                     }
-                    idx
-                }
-                Err(error) => {
-                    if done == 0 {
-                        return Err(error);
+                    let clear = page_target != BLOCK;
+                    if node.pages.try_reserve(1).is_err() {
+                        if done == 0 {
+                            return Err(ENOSPC);
+                        }
+                        break;
                     }
-                    break;
+                    let slot = match self.pool.allocate(clear) {
+                        Ok(slot) => slot,
+                        Err(error) => {
+                            if done == 0 {
+                                return Err(error);
+                            }
+                            break;
+                        }
+                    };
+                    node.pages.insert(
+                        insert_idx,
+                        PageEntry {
+                            logical,
+                            slot,
+                            initialized: false,
+                        },
+                    );
+                    mount_used += 1;
+                    (insert_idx, false, clear)
                 }
             };
+            hint = page_idx + 1;
             if !gapped {
                 node.zero_growth_gap(&self.pool, offset);
                 gapped = true;
@@ -1594,6 +1674,7 @@ impl Ram {
             } else if !existed {
                 let removed = node.pages.remove(page_idx);
                 self.pool.free(removed.slot);
+                hint = page_idx;
             }
             if let Err(error) = status {
                 if done == 0 {
@@ -1632,29 +1713,67 @@ impl Ram {
             return Err(EPERM);
         }
         let first = offset / BLOCK;
-        let range = first..end.div_ceil(BLOCK);
+        let last_end = end.div_ceil(BLOCK);
+        if first + 1 == last_end {
+            let mount = self.nodes[index].mount;
+            let mount_limit = self.mount_limit(mount);
+            let page_idx = match self.nodes[index].page_index(first) {
+                Ok(idx) => idx,
+                Err(insert_idx) => {
+                    if let Some(max_blocks) = mount_limit
+                        && self.mount_blocks(mount).saturating_add(1) > max_blocks
+                    {
+                        return Err(ENOSPC);
+                    }
+                    let node = &mut self.nodes[index];
+                    node.pages.try_reserve(1).map_err(|_| ENOSPC)?;
+                    let slot = self.pool.allocate(input.len() != BLOCK)?;
+                    node.pages.insert(
+                        insert_idx,
+                        PageEntry {
+                            logical: first,
+                            slot,
+                            initialized: false,
+                        },
+                    );
+                    insert_idx
+                }
+            };
+            let node = &mut self.nodes[index];
+            if offset > node.size {
+                node.zero_growth_gap(&self.pool, offset);
+            }
+            let within = offset % BLOCK;
+            let page = &mut node.pages[page_idx];
+            self.pool.edit(page.slot, |data| {
+                data[within..within + input.len()].copy_from_slice(input)
+            });
+            page.initialized = true;
+            node.size = node.size.max(end);
+            return Ok(input.len());
+        }
+        let range = first..last_end;
         let mount = self.nodes[index].mount;
-        let missing = {
-            let node = &self.nodes[index];
-            let begin = node
-                .pages
-                .partition_point(|page| page.logical < range.start);
-            let finish = node.pages.partition_point(|page| page.logical < range.end);
-            range.len() - (finish - begin)
-        };
-        self.check_mount_quota(mount, missing)?;
+        if self.mount_limit(mount).is_some() {
+            let missing = {
+                let node = &self.nodes[index];
+                let begin = node
+                    .pages
+                    .partition_point(|page| page.logical < range.start);
+                let finish = node.pages.partition_point(|page| page.logical < range.end);
+                range.len() - (finish - begin)
+            };
+            self.check_mount_quota(mount, missing)?;
+        }
         let node = &mut self.nodes[index];
-        let index = if range.len() == 1 {
-            // A complete page is overwritten before it can be read or mapped.
-            node.ensure_page(&mut self.pool, first, input.len() != BLOCK)?
-        } else {
-            node.reserve_pages(&mut self.pool, range.clone())?;
-            node.page_index(first).expect("reserved first page")
-        };
-        node.zero_growth_gap(&self.pool, offset);
+        node.reserve_pages(&mut self.pool, range.clone())?;
+        let page_start = node.page_index(first).expect("reserved first page");
+        if offset > node.size {
+            node.zero_growth_gap(&self.pool, offset);
+        }
         let mut done = 0;
         let mut within = offset % BLOCK;
-        for page in &mut node.pages[index..index + range.len()] {
+        for page in &mut node.pages[page_start..page_start + range.len()] {
             let count = (BLOCK - within).min(input.len() - done);
             self.pool.edit(page.slot, |data| {
                 data[within..within + count].copy_from_slice(&input[done..done + count])
