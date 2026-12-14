@@ -458,8 +458,8 @@ impl FileState {
                     let written = if is_mem {
                         read
                     } else if on_fat {
-                        match self.mount.get_mut().write(
-                            &mut *self.blocks.media()?,
+                        match self.mount.borrow_mut().write(
+                            &mut self.fat_media()?,
                             dst,
                             out_pos + total as u64,
                             &buffer[..read],
@@ -563,8 +563,8 @@ impl FileState {
                     if rtc::is_memory_device(target) {
                         Ok(count)
                     } else if on_fat {
-                        self.mount.get_mut().write(
-                            &mut *self.blocks.media()?,
+                        self.mount.borrow_mut().write(
+                            &mut self.fat_media()?,
                             target,
                             offset,
                             &bytes[..count],

@@ -611,7 +611,10 @@ impl FileState {
         now: Option<(i64, u32)>,
     ) -> Result<Option<(u64, usize)>> {
         let upper = self.overlay_copy_up_file(fs, inode, false, now)?;
-        self.ram.borrow_mut().fallocate(upper, range, mode, now)
+        let budget = self.logical_fallocate_budget();
+        self.ram
+            .borrow_mut()
+            .fallocate(upper, range, mode, now, budget)
     }
 
     fn overlay_clear_whiteout(&mut self, parent_upper: u32, name: &[u8]) -> Result<bool> {
@@ -925,7 +928,7 @@ impl FileState {
         } else if fat::contains(lower_dir) {
             self.mount
                 .borrow_mut()
-                .lookup(&mut *self.blocks.media()?, lower_dir, name)
+                .lookup(&mut self.fat_media()?, lower_dir, name)
         } else {
             self.directory_index.borrow_mut().child(fs, lower_dir, name)
         }
@@ -1094,7 +1097,7 @@ impl FileState {
                 let fat_parent = self.mounted_parent(fs, l_dir)?;
                 let mut oom = false;
                 self.mount.borrow_mut().directory(
-                    &mut *self.blocks.media()?,
+                    &mut self.fat_media()?,
                     l_dir,
                     0,
                     fat_parent,
@@ -1609,7 +1612,7 @@ impl FileState {
             let fat_parent = self.mounted_parent(fs, l_dir)?;
             let mut non_empty = false;
             self.mount.borrow_mut().directory(
-                &mut *self.blocks.media()?,
+                &mut self.fat_media()?,
                 l_dir,
                 0,
                 fat_parent,

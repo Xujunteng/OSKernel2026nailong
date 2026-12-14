@@ -64,3 +64,18 @@
   - **RV musl**：11/11 通过，**65/65 TPASS**（`open04` 1、`creat05` 1、`chmod07` 1、`fchmod02` 1、`utime06` 4、`fcntl35` 2、`fcntl37` 3、`name_to_handle_at01` 27、`name_to_handle_at02` 9、`open_by_handle_at01` 9、`open_by_handle_at02` 7）。
   - **LA musl**：11/11 通过，**65/65 TPASS**（同上）。
   - **静态与宿主单测**：`make fmt`、`make lint`、`make lint-la FEATURES=official,ltp-job-groups`（`-D warnings`）、`linux-accounts-tests`、`ext4_host` 153/153 全通过。
+
+## 5. Batch 3B：解除单盘 `test_dev.img` / loop 设备与 `tst_kconfig` 共性阻塞（+126 RV / +106 LA TPASS）
+
+- **问题与根因**：
+  1. 80+ 文件类 LTP 用例在单盘（无 `/dev/vdb`）环境下通过 `tst_device.c:293` 预分配 300 MiB `test_dev.img` 并绑定 `/dev/loop-control` + `/dev/loopN`；原 `Ram::fallocate` 对 300 MiB 急切分配 40 MiB 物理页池导致 `ENOSPC`，且缺少 `/dev/loop-control`、`/dev/loopN` 和 `/proc/filesystems`。
+  2. `eventfd01-05` 等依赖 `tst_kconfig` 的用例因缺少内核配置表报 `tst_kconfig.c:207: TBROK: Cannot parse kernel .config`（此外 `/proc/config.gz` 走 musl `popen("zcat")` 会触发 B 侧 `clone ENOSYS`，而明文 `/boot/config-<release>` 直接 `fopen`）。
+- **改动**：
+  - `os/src/disk/vfs/procfs.rs` & `vfs.rs`：新增 `/proc/filesystems`（仅列出真实支持文件系统）与零 RAM 页虚拟文件 `/boot/config-4.15.0-nailong`（RV）/ `/boot/config-5.19.0-nailong`（LA），如实报告本内核已实现特性。
+  - `os/src/disk/vfs/ram.rs` & `vfs.rs` & `overlay.rs`：保留 40 MiB 物理页池不扩大静态 `.bss`、保留 `tmpfs size=` 严格配额与宿主 `ENOSPC` 语义；在真实 1 GiB 访客环境下对无配额 RAM 挂载支持逻辑零页预留（上限 512 MiB，释放/截断/打洞同步回收）与 `write_sparse` 零页省略。
+  - `os/src/disk/vfs/loopdev.rs`（新增）及 `blocks.rs`/`rtc.rs`/`mount.rs`/`vfs.rs`/`file_copy.rs`/`overlay.rs`/`statfs.rs`：实现 `/dev/loop-control`（`LOOP_CTL_GET_FREE/ADD/REMOVE`）与 `/dev/loop0..3`（`LOOP_SET_FD/CLR_FD/CONFIGURE/GET_STATUS(64)/SET_STATUS(64)`（精确 160B/232B LP64 ABI）、`BLKGETSIZE(64)/BLKSSZGET/BLKBSZGET/BLKROGET/BLKROSET`、读写/寻址、`LO_FLAGS_AUTOCLEAR` 引用保护），并通过 `FatMedia` 支持直接挂载 `/dev/loopN` 上的真实 VFAT。
+  - `tests/ext4_host.rs`：更新 `/dev`、`/proc` 目录枚举测试并新增 `stage3_proc_config_filesystems_and_loop_device`。
+- **双架构验证**（QEMU 9.2.1，52 个原阻塞代表用例）：
+  - **RV musl**：**+126 TPASS**（原 0，`eventfd01-05` 17、`close_range01` 8、`fsopen01/02` 4、`fsmount01` 16、`move_mount01/02` 11、`open_tree01/02` 8、`mount_setattr01` 6、`mount01/04/05/06` 9、`rename12/13` 4、`statfs01` 2、`fsync01` 20、`utime01-05` 13、`creat09` 8）。
+  - **LA musl**：**+106 TPASS**（与 RV 一致，仅 `fsync01` 因 PID 149 生成 9 字符文件名 `tfile_149` 触及 VFAT 8.3 限制）。
+  - **静态与宿主单测**：`make fmt`、`make lint`、`make lint-la FEATURES=official,ltp-job-groups`（`-D warnings`）、`ext4_host` 154/154 全通过。

@@ -1757,11 +1757,17 @@ fn rv_dev_lists_null_beside_shm_and_detaches_on_workspace_reset() {
         (b"rtc0", 2),
         (b"null", 2),
         (b"zero", 2),
+        (b"loop-control", 2),
+        (b"loop0", 6),
+        (b"loop1", 6),
+        (b"loop2", 6),
+        (b"loop3", 6),
         (b"shm", 4),
     ] {
+        let cap = (19 + name.len() + 1).next_multiple_of(8);
         assert_eq!(
-            files.syscall::<HostUser, _>(&mut fs, 61, [3, 128, 24, 0, 0, 0]),
-            24
+            files.syscall::<HostUser, _>(&mut fs, 61, [3, 128, cap, 0, 0, 0]),
+            cap as isize
         );
         USER.with_borrow(|mem| {
             assert_eq!(mem[146], kind);
@@ -2257,6 +2263,7 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
             (b"sys", 4),
             (b"cpuinfo", 8),
             (b"version", 8),
+            (b"filesystems", 8),
         ],
     );
     entries(
@@ -9195,4 +9202,105 @@ fn stage3_utimensat_permissions_and_pipe_soft_limit() {
     }
     f.credentials = linux_credentials::Credentials::ROOT;
     REALTIME.set(None);
+}
+
+#[test]
+fn stage3_proc_config_filesystems_and_loop_device() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    let cwd = -100isize as usize;
+
+    // 1. /proc/filesystems reports real supported filesystems.
+    HostUser::store(0, b"/proc/filesystems\0").unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]) as usize;
+    let n = f.syscall::<HostUser, _>(&mut fs, 63, [fd, 256, 256, 0, 0, 0]) as usize;
+    USER.with_borrow(|m| {
+        let text = core::str::from_utf8(&m[256..256 + n]).unwrap();
+        assert!(text.contains("nodev\ttmpfs\n"));
+        assert!(text.contains("\text4\n"));
+    });
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // 2. LOOP_SET_STATUS (legacy 160-byte struct loop_info) + LOOP_GET_STATUS roundtrip.
+    HostUser::store(0, b"/tmp/loop.img\0").unwrap();
+    let img_fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o600, 0, 0]) as usize;
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 46, [img_fd, 65536, 0, 0, 0, 0]),
+        0
+    );
+    HostUser::store(32, b"/dev/loop-control\0").unwrap();
+    let ctl_fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 32, 2, 0, 0, 0]) as usize;
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 29, [ctl_fd, 0x4c82, 0, 0, 0, 0]),
+        0
+    );
+    HostUser::store(64, b"/dev/loop0\0").unwrap();
+    let loop_fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 64, 2, 0, 0, 0]) as usize;
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 29, [loop_fd, 0x4c00, img_fd, 0, 0, 0]),
+        0
+    );
+    let mut info = [0u8; 160];
+    info[36..48].copy_from_slice(b"test_dev.img");
+    HostUser::store(512, &info).unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 29, [loop_fd, 0x4c02, 512, 0, 0, 0]),
+        0
+    );
+    HostUser::store(768, &[0u8; 160]).unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 29, [loop_fd, 0x4c03, 768, 0, 0, 0]),
+        0
+    );
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u32::from_le_bytes(m[768 + 32..768 + 36].try_into().unwrap()),
+            0
+        );
+        assert_eq!(&m[768 + 36..768 + 48], b"test_dev.img");
+    });
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 29, [ctl_fd, 0x4c82, 0, 0, 0, 0]),
+        1
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 29, [loop_fd, 0x8008_1272, 256, 0, 0, 0]),
+        0
+    );
+    USER.with_borrow(|m| {
+        assert_eq!(u64::from_le_bytes(m[256..264].try_into().unwrap()), 65536);
+    });
+    // Write through /dev/loop0 and read back from the backing file.
+    HostUser::store(300, b"loop-data!").unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 68, [loop_fd, 300, 10, 512, 0, 0]),
+        10
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 67, [img_fd, 320, 10, 512, 0, 0]),
+        10
+    );
+    USER.with_borrow(|m| assert_eq!(&m[320..330], b"loop-data!"));
+    // Detach frees slot 0 again.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 29, [loop_fd, 0x4c01, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 29, [ctl_fd, 0x4c82, 0, 0, 0, 0]),
+        0
+    );
+    for close_fd in [loop_fd, ctl_fd, img_fd] {
+        assert_eq!(
+            f.syscall::<HostUser, _>(&mut fs, 57, [close_fd, 0, 0, 0, 0, 0]),
+            0
+        );
+    }
 }

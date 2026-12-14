@@ -353,6 +353,7 @@ struct Node {
     gid: u32,
     rdev: u32,
     size: usize,
+    logical_reserved_pages: usize,
     mapping_id: u64,
     mappings: usize,
     writable_mappings: usize,
@@ -380,6 +381,7 @@ impl Node {
         gid: 0,
         rdev: 0,
         size: 0,
+        logical_reserved_pages: 0,
         mapping_id: 0,
         mappings: 0,
         writable_mappings: 0,
@@ -551,6 +553,7 @@ pub(super) struct Ram {
     alias_count: usize,
     mount_limits: [Option<MountLimit>; MAX_MOUNT_LIMITS],
     pool: PagePool,
+    logical_reserved_total: usize,
     generation: u64,
     next_mapping_id: u64,
 }
@@ -567,6 +570,7 @@ impl Ram {
             alias_count: 0,
             mount_limits: [None; MAX_MOUNT_LIMITS],
             pool: PagePool::new(pool),
+            logical_reserved_total: 0,
             generation: 0,
             next_mapping_id: 0,
         }
@@ -676,6 +680,7 @@ impl Ram {
             .checked_add(1)
             .expect("file suite generation");
         self.pool.reset();
+        self.logical_reserved_total = 0;
         self.aliases.clear();
         self.alias_count = 0;
         self.mount_limits.fill(None);
@@ -1196,6 +1201,9 @@ impl Ram {
         }
         for node in &mut self.nodes[..self.node_end] {
             if node.mount == root {
+                self.logical_reserved_total = self
+                    .logical_reserved_total
+                    .saturating_sub(node.logical_reserved_pages);
                 for page in &node.pages {
                     self.pool.free(page.slot);
                 }
@@ -1530,6 +1538,9 @@ impl Ram {
         }
         let parent = node.location.parent;
         let next_gen = node.generation;
+        self.logical_reserved_total = self
+            .logical_reserved_total
+            .saturating_sub(node.logical_reserved_pages);
         for page in &node.pages {
             self.pool.free(page.slot);
         }
@@ -1566,7 +1577,7 @@ impl Ram {
             gid: node.gid,
             rdev: node.rdev,
             links,
-            blocks: node.pages.len() as u64 * (BLOCK as u64 / 512),
+            blocks: (node.pages.len() + node.logical_reserved_pages) as u64 * (BLOCK as u64 / 512),
             atime: node.times[0],
             mtime: node.times[1],
             ctime: node.times[2],
@@ -1792,7 +1803,7 @@ impl Ram {
         {
             return Err(EPERM);
         }
-        if node.mappings != 0 {
+        if node.mappings != 0 || node.logical_reserved_pages != 0 {
             return Ok(None);
         }
         if len == 0 {
@@ -1898,6 +1909,9 @@ impl Ram {
 
     pub(super) fn write(&mut self, inode: u32, offset: u64, input: &[u8]) -> Result<usize> {
         let index = Self::index(inode)?;
+        if self.nodes[index].logical_reserved_pages != 0 {
+            return self.write_sparse(inode, offset, input);
+        }
         let node = &mut self.nodes[index];
         if !node.live {
             return Err(ENOENT);
@@ -1993,6 +2007,100 @@ impl Ram {
         Ok(input.len())
     }
 
+    /// Write bytes while keeping unallocated all-zero pages sparse (no physical slot
+    /// consumed until non-zero data is written). Used by loop devices and logically
+    /// preallocated RAM files such as large test disk images.
+    pub(super) fn write_sparse(&mut self, inode: u32, offset: u64, input: &[u8]) -> Result<usize> {
+        self.get(inode)?;
+        let index = Self::index(inode)?;
+        let mount = self.nodes[index].mount;
+        let mount_limit = self.mount_limit(mount);
+        let mut mount_used = if mount_limit.is_some() {
+            self.mount_blocks(mount)
+        } else {
+            0
+        };
+        let node = &mut self.nodes[index];
+        if node.fs_flags & FS_IMMUTABLE_FL != 0
+            || node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+        {
+            return Err(EPERM);
+        }
+        if input.is_empty() {
+            return Ok(0);
+        }
+        let offset = usize::try_from(offset).map_err(|_| EFBIG)?;
+        if offset >= MAX_FILE_SIZE {
+            return Err(EFBIG);
+        }
+        let input = &input[..input.len().min(MAX_FILE_SIZE - offset)];
+        let end = offset + input.len();
+        if node.seals & F_SEAL_GROW != 0 && end > node.size {
+            return Err(EPERM);
+        }
+        if offset > node.size {
+            node.zero_growth_gap(&self.pool, offset);
+        }
+        let mut done = 0;
+        let mut hint = offset / BLOCK;
+        while done < input.len() {
+            let pos = offset + done;
+            let logical = pos / BLOCK;
+            let within = pos % BLOCK;
+            let count = (BLOCK - within).min(input.len() - done);
+            let chunk = &input[done..done + count];
+            match node.page_index_hint(logical, hint) {
+                Ok(page_idx) => {
+                    let page = &mut node.pages[page_idx];
+                    self.pool.edit(page.slot, |data| {
+                        data[within..within + count].copy_from_slice(chunk)
+                    });
+                    page.initialized = true;
+                    hint = page_idx + 1;
+                }
+                Err(insert_idx) => {
+                    if mount_limit.is_none() && chunk.iter().all(|&b| b == 0) {
+                        hint = insert_idx;
+                    } else {
+                        if let Some(max_blocks) = mount_limit
+                            && mount_used >= max_blocks
+                        {
+                            return if done == 0 { Err(ENOSPC) } else { Ok(done) };
+                        }
+                        if node.pages.try_reserve(1).is_err() {
+                            return if done == 0 { Err(ENOSPC) } else { Ok(done) };
+                        }
+                        let slot = match self.pool.allocate(count != BLOCK) {
+                            Ok(slot) => slot,
+                            Err(error) => return if done == 0 { Err(error) } else { Ok(done) },
+                        };
+                        self.pool.edit(slot, |data| {
+                            data[within..within + count].copy_from_slice(chunk)
+                        });
+                        node.pages.insert(
+                            insert_idx,
+                            PageEntry {
+                                logical,
+                                slot,
+                                initialized: true,
+                            },
+                        );
+                        mount_used += 1;
+                        if node.logical_reserved_pages > 0 {
+                            node.logical_reserved_pages -= 1;
+                            self.logical_reserved_total =
+                                self.logical_reserved_total.saturating_sub(1);
+                        }
+                        hint = insert_idx + 1;
+                    }
+                }
+            }
+            done += count;
+        }
+        node.size = node.size.max(offset + done);
+        Ok(done)
+    }
+
     pub(super) fn seek_data_or_hole(&self, inode: u32, offset: i64, data: bool) -> Result<u64> {
         const ENXIO: isize = -6;
         let node = self.get(inode)?;
@@ -2027,6 +2135,7 @@ impl Ram {
         range: Range<u64>,
         mode: FallocateMode,
         now: Option<(i64, u32)>,
+        logical_budget: usize,
     ) -> Result<Option<(u64, usize)>> {
         if range.end > MAX_FILE_SIZE as u64 {
             return Err(EFBIG);
@@ -2034,8 +2143,10 @@ impl Ram {
         self.get(inode)?;
         let index = Self::index(inode)?;
         let mount = self.nodes[index].mount;
+        let has_mount_limit = self.mount_limit(mount).is_some();
         let start = range.start as usize;
         let end = range.end as usize;
+        let mut missing_pages = 0usize;
         if matches!(
             mode,
             FallocateMode::Allocate { .. } | FallocateMode::ZeroRange { .. }
@@ -2046,8 +2157,8 @@ impl Ram {
                 .pages
                 .partition_point(|page| page.logical < pages.start);
             let finish = node.pages.partition_point(|page| page.logical < pages.end);
-            let missing = pages.len() - (finish - begin);
-            self.check_mount_quota(mount, missing)?;
+            missing_pages = pages.len() - (finish - begin);
+            self.check_mount_quota(mount, missing_pages)?;
         }
         let node = &mut self.nodes[index];
         if node.fs_flags & FS_IMMUTABLE_FL != 0
@@ -2063,7 +2174,23 @@ impl Ram {
                 if !keep_size && end > node.size && node.seals & F_SEAL_GROW != 0 {
                     return Err(EPERM);
                 }
-                node.reserve_pages(&mut self.pool, start / BLOCK..end.div_ceil(BLOCK))?;
+                let page_range = start / BLOCK..end.div_ceil(BLOCK);
+                if !has_mount_limit && missing_pages > self.pool.available() {
+                    let target_logical = page_range
+                        .end
+                        .saturating_sub(node.pages.len())
+                        .max(node.logical_reserved_pages);
+                    let delta = target_logical.saturating_sub(node.logical_reserved_pages);
+                    let available_logical =
+                        logical_budget.saturating_sub(self.logical_reserved_total);
+                    if delta > available_logical {
+                        return Err(ENOSPC);
+                    }
+                    node.logical_reserved_pages = target_logical;
+                    self.logical_reserved_total += delta;
+                } else {
+                    node.reserve_pages(&mut self.pool, page_range)?;
+                }
                 if !keep_size && end > node.size {
                     node.zero_growth_gap(&self.pool, end);
                     node.size = end;
@@ -2103,6 +2230,12 @@ impl Ram {
                         if node.mappings != 0 {
                             invalidation = Some((node.mapping_id, first_full * BLOCK));
                         }
+                    }
+                    let punched_logical = (last_full - first_full).min(node.logical_reserved_pages);
+                    if punched_logical != 0 {
+                        node.logical_reserved_pages -= punched_logical;
+                        self.logical_reserved_total =
+                            self.logical_reserved_total.saturating_sub(punched_logical);
                     }
                 }
                 if node.pages.is_empty() {
@@ -2224,6 +2357,12 @@ impl Ram {
             let first_removed = node.pages.partition_point(|page| page.logical < first);
             for page in node.pages.drain(first_removed..) {
                 self.pool.retire(page.slot);
+            }
+            let max_logical = first.saturating_sub(node.pages.len());
+            if node.logical_reserved_pages > max_logical {
+                let delta = node.logical_reserved_pages - max_logical;
+                node.logical_reserved_pages = max_logical;
+                self.logical_reserved_total = self.logical_reserved_total.saturating_sub(delta);
             }
             if let Some(slot) = node
                 .page(size / BLOCK)

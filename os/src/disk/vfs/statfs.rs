@@ -17,7 +17,7 @@ impl FileState {
         let inode = path.inode;
         let (magic, block_size, usage, read_only) = if fat::contains(inode) {
             let mount = self.mount.borrow();
-            let (size, usage) = mount.statfs(&mut *self.blocks.media()?)?;
+            let (size, usage) = mount.statfs(&mut self.fat_media()?)?;
             (0x4d44_u64, size, usage, !mount.writable())
         } else if overlay::contains(inode) {
             let (mount_id, mount_root, upper_root, read_only) = {

@@ -245,8 +245,17 @@ impl FileState {
         } else {
             Some(self.blocks.root)
         };
-        dev.and_then(|d| self.blocks.number(d))
-            .unwrap_or(DeviceNumber { major: 0, minor: 0 })
+        dev.and_then(|d| {
+            if let Some(minor) = super::loopdev::loop_index(d) {
+                Some(DeviceNumber {
+                    major: 7,
+                    minor: minor as u32,
+                })
+            } else {
+                self.blocks.number(d)
+            }
+        })
+        .unwrap_or(DeviceNumber { major: 0, minor: 0 })
     }
 
     pub(super) fn mount_id(&self, inode: u32) -> u32 {
@@ -716,15 +725,24 @@ impl FileState {
                 if node.mode & 0o170000 != 0o060000 {
                     return Err(-15);
                 } // ENOTBLK
+                let num = node.device().ok_or(ENODEV)?;
                 let device = self
                     .blocks
-                    .find(node.device().ok_or(ENODEV)?)
+                    .find(num)
+                    .or_else(|| super::loopdev::find_block(num))
                     .ok_or(ENODEV)?;
-                let index = device - super::blocks::FIRST;
-                if index < 5
-                    && (index == 0 || fs.other_partition(index as usize).map_err(errno)?.is_none())
-                {
-                    return Err(EBUSY);
+                if super::loopdev::is_loop(device) {
+                    if !self.loops.is_bound(device) {
+                        return Err(EINVAL);
+                    }
+                } else {
+                    let index = device - super::blocks::FIRST;
+                    if index < 5
+                        && (index == 0
+                            || fs.other_partition(index as usize).map_err(errno)?.is_none())
+                    {
+                        return Err(EBUSY);
+                    }
                 }
                 fat_device = Some(device);
             }
@@ -772,31 +790,37 @@ impl FileState {
             }
             MountKind::Vfat => {
                 let device = fat_device.expect("vfat partition");
+                let dev_writable = if super::loopdev::is_loop(device) {
+                    self.loops.writable(device)
+                } else {
+                    self.blocks.writable(device)
+                };
                 let writable = match options {
                     "ro" => false,
-                    "" => flags & MS_RDONLY == 0 && self.blocks.writable(device),
+                    "" => flags & MS_RDONLY == 0 && dev_writable,
                     "rw" if flags & MS_RDONLY == 0 => true,
                     _ => return Err(EINVAL),
                 };
-                if writable && !self.blocks.writable(device) {
+                if writable && !dev_writable {
                     return Err(EROFS);
                 }
                 self.blocks.mounted = Some(device);
                 if self.files.iter().flatten().any(|file| {
                     file.flags & 3 != 0
                         && file.device.is_some_and(|d| {
-                            self.blocks.path(d).is_some() && self.blocks.overlaps_mount(d)
+                            (self.blocks.path(d).is_some() || super::loopdev::is_loop(d))
+                                && self.blocks.overlaps_mount(d)
                         })
                 }) {
                     self.blocks.mounted = None;
                     return Err(EBUSY);
                 }
                 let result = (|| {
-                    let mut disk = self.blocks.media()?;
+                    let mut disk = self.fat_media()?;
                     let partition = ext4::Partition::whole(disk.size_bytes());
                     self.mount
-                        .get_mut()
-                        .attach(target.inode, partition, writable, &mut *disk)
+                        .borrow_mut()
+                        .attach(target.inode, partition, writable, &mut disk)
                 })();
                 if let Err(err) = result {
                     self.blocks.mounted = None;
@@ -924,10 +948,14 @@ impl FileState {
         {
             return Err(EBUSY);
         }
-        self.mount.get_mut().flush(&mut *self.blocks.media()?)?;
+        let mounted_dev = self.blocks.mounted;
+        self.mount.borrow_mut().flush(&mut self.fat_media()?)?;
         self.notify_unmount_fs(fat::FIRST);
         self.mount.get_mut().clear();
         self.blocks.mounted = None;
+        if let Some(dev) = mounted_dev {
+            self.maybe_autoclear_loop(dev);
+        }
         self.instances.retain(|m| m.id != target.mount);
         Ok(0)
     }
@@ -984,7 +1012,7 @@ impl FileState {
         let vfat = self
             .blocks
             .mounted
-            .and_then(|d| self.blocks.path(d))
+            .and_then(|d| self.blocks.path(d).or_else(|| super::loopdev::path(d)))
             .map(|source| MountView {
                 root: fat::FIRST,
                 kind: b"vfat",

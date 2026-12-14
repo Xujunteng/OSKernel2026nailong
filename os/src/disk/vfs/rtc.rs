@@ -60,7 +60,14 @@ pub(super) fn device_number(inode: u32) -> Option<(u32, u32)> {
 impl FileState {
     pub(super) fn open_device(&self, node: Metadata, number: (u32, u32)) -> Result<u32> {
         if node.mode & 0xf000 == 0x6000 {
-            return self.blocks.find(number).ok_or(super::ENXIO);
+            return self
+                .blocks
+                .find(number)
+                .or_else(|| super::loopdev::find_block(number))
+                .ok_or(super::ENXIO);
+        }
+        if let Some(ctl) = super::loopdev::find_char(number) {
+            return Ok(ctl);
         }
         let devices = self.rtc.ok_or(super::ENXIO)?;
         if node.mode & 0xf000 != 0x2000 {
@@ -135,10 +142,13 @@ impl FileState {
         const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
         let (_, file) = self.open_file(fd)?;
         let cmd = request as u32;
-        if let Some(dev) = file.device
-            && self.blocks.capacity(dev).is_some()
-        {
-            return self.blocks.ioctl::<U>(dev, cmd, arg);
+        if let Some(dev) = file.device {
+            if super::loopdev::contains(dev) {
+                return self.loop_ioctl::<U>(dev, cmd, arg);
+            }
+            if self.blocks.capacity(dev).is_some() {
+                return self.blocks.ioctl::<U>(dev, cmd, arg);
+            }
         }
         if cmd == FIONREAD {
             let queued = match file.object {

@@ -22,7 +22,42 @@ pub(super) const PIPE_MAX_SIZE: u32 = FS - 1;
 pub(super) const PIPE_USER_PAGES_SOFT: u32 = PIPE_MAX_SIZE - 1;
 pub(super) const LEASE_BREAK_TIME: u32 = PIPE_USER_PAGES_SOFT - 1;
 const VERSION: u32 = LEASE_BREAK_TIME - 1;
-const INOTIFY_DIR: u32 = VERSION - 1;
+const FILESYSTEMS: u32 = VERSION - 1;
+pub(super) const BOOT: u32 = FILESYSTEMS - 1;
+pub(super) const BOOT_CONFIG: u32 = BOOT - 1;
+const INOTIFY_DIR: u32 = BOOT_CONFIG - 1;
+
+pub(super) const BOOT_CONFIG_NAME: &[u8] = if cfg!(target_arch = "loongarch64") {
+    b"config-5.19.0-nailong"
+} else {
+    b"config-4.15.0-nailong"
+};
+
+pub(super) const KERNEL_CONFIG_TEXT: &[u8] = b"\
+CONFIG_64BIT=y\n\
+CONFIG_MMU=y\n\
+CONFIG_POSIX_TIMERS=y\n\
+CONFIG_FUTEX=y\n\
+CONFIG_EPOLL=y\n\
+CONFIG_EVENTFD=y\n\
+CONFIG_TIMERFD=y\n\
+CONFIG_SIGNALFD=y\n\
+CONFIG_FHANDLE=y\n\
+CONFIG_INOTIFY_USER=y\n\
+CONFIG_FILE_LOCKING=y\n\
+CONFIG_ADVISE_SYSCALLS=y\n\
+CONFIG_MEMFD_CREATE=y\n\
+CONFIG_SHMEM=y\n\
+CONFIG_TMPFS=y\n\
+CONFIG_TMPFS_XATTR=y\n\
+CONFIG_OVERLAY_FS=y\n\
+CONFIG_EXT4_FS=y\n\
+CONFIG_VFAT_FS=y\n\
+CONFIG_PROC_FS=y\n\
+CONFIG_BLK_DEV_LOOP=y\n\
+CONFIG_UNIX=y\n\
+CONFIG_INET=y\n\
+CONFIG_SYSVIPC=y\n";
 const INOTIFY_MAX_QUEUED: u32 = INOTIFY_DIR - 1;
 const INOTIFY_MAX_INSTANCES: u32 = INOTIFY_MAX_QUEUED - 1;
 const INOTIFY_MAX_WATCHES: u32 = INOTIFY_MAX_INSTANCES - 1;
@@ -458,6 +493,7 @@ impl Processes {
                 b"mounts" => Ok(MOUNTS),
                 b"cpuinfo" => Ok(CPUINFO),
                 b"version" => Ok(VERSION),
+                b"filesystems" => Ok(FILESYSTEMS),
                 b"sys" => Ok(SYS),
                 b"self" if live_pid(current_pid) => Ok(SELF),
                 b"meminfo" if has_memory => Ok(MEMINFO),
@@ -468,6 +504,13 @@ impl Processes {
                         .ok_or(ENOENT)?;
                     live_pid(pid).then(|| dir_inode(pid)).ok_or(ENOENT)
                 }
+                _ => Err(ENOENT),
+            };
+        }
+        if parent == BOOT {
+            return match name {
+                b".." => Ok(ext4::ROOT),
+                _ if name == BOOT_CONFIG_NAME => Ok(BOOT_CONFIG),
                 _ => Err(ENOENT),
             };
         }
@@ -666,8 +709,9 @@ impl Processes {
             ROOT => (0o40555, 3, 0),
             SYS => (0o40555, 5, 0),
             DROP_CACHES => (0o100200, 1, 0),
-            KERNEL | FS | VM | INOTIFY_DIR => (0o40555, 2, 0),
-            MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION => (0o100444, 1, 0),
+            KERNEL | FS | VM | INOTIFY_DIR | BOOT => (0o40555, 2, 0),
+            MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION | FILESYSTEMS => (0o100444, 1, 0),
+            BOOT_CONFIG => (0o100444, 1, KERNEL_CONFIG_TEXT.len() as u64),
             TAINTED
             | PIPE_MAX_SIZE
             | PIPE_USER_PAGES_SOFT
@@ -729,12 +773,21 @@ impl Processes {
         if inode == DROP_CACHES {
             return Err(-13);
         }
+        if inode == BOOT_CONFIG {
+            let rest = KERNEL_CONFIG_TEXT
+                .get(offset as usize..)
+                .unwrap_or_default();
+            let count = rest.len().min(output.len());
+            output[..count].copy_from_slice(&rest[..count]);
+            return Ok(count);
+        }
         let mut text = [0; 1024]; // Includes all 32 supplementary IDs at ten digits each.
         let data = if matches!(
             inode,
             MEMINFO
                 | CPUINFO
                 | VERSION
+                | FILESYSTEMS
                 | PID_MAX
                 | TAINTED
                 | PIPE_MAX_SIZE
@@ -752,6 +805,7 @@ impl Processes {
                 MEMINFO => memory().write_meminfo(&mut out),
                 CPUINFO => write_cpuinfo(&mut out),
                 VERSION => writeln!(out, "Linux version 6.6.0-nailong (rustc) #1 SMP"),
+                FILESYSTEMS => write!(out, "nodev\tproc\nnodev\ttmpfs\nnodev\toverlay\n\text4\n"),
                 PID_MAX => writeln!(out, "{PROC_PID_MAX}"),
                 PIPE_MAX_SIZE => writeln!(out, "{}", pipe_max_size()),
                 PIPE_USER_PAGES_SOFT => {
@@ -770,7 +824,7 @@ impl Processes {
             .unwrap();
             let len = out.len;
             &text[..len]
-        } else if matches!(inode, ROOT | SYS | KERNEL | FS | VM | INOTIFY_DIR) {
+        } else if matches!(inode, ROOT | SYS | KERNEL | FS | VM | INOTIFY_DIR | BOOT) {
             return Err(EISDIR);
         } else {
             let (pid, entry) = pid_entry(inode).ok_or(ENOENT)?;
@@ -823,6 +877,13 @@ impl Processes {
                 ),
                 (CPUINFO, 8, b"cpuinfo", true),
                 (VERSION, 8, b"version", true),
+                (FILESYSTEMS, 8, b"filesystems", true),
+            ]
+        } else if dir == BOOT {
+            &[
+                (BOOT, 4, b".", true),
+                (ext4::ROOT, 4, b"..", true),
+                (BOOT_CONFIG, 8, BOOT_CONFIG_NAME, true),
             ]
         } else if dir == SYS {
             &[
@@ -1529,7 +1590,11 @@ impl FileState {
             let base = &path[start..path.len() - 1];
             return copy_target(base, output);
         }
-        if let Some(name) = self.blocks.path(inode) {
+        if let Some(name) = self
+            .blocks
+            .path(inode)
+            .or_else(|| super::loopdev::path(inode))
+        {
             return copy_target(name, output);
         }
         if rtc::device_number(inode).is_some() {
@@ -1616,6 +1681,12 @@ impl FileState {
             MEMINFO => out.append(b"/proc/meminfo"),
             CPUINFO => out.append(b"/proc/cpuinfo"),
             VERSION => out.append(b"/proc/version"),
+            FILESYSTEMS => out.append(b"/proc/filesystems"),
+            BOOT => out.append(b"/boot"),
+            BOOT_CONFIG => {
+                out.append(b"/boot/");
+                out.append(BOOT_CONFIG_NAME);
+            }
             SYS => out.append(b"/proc/sys"),
             VM => out.append(b"/proc/sys/vm"),
             DROP_CACHES => out.append(b"/proc/sys/vm/drop_caches"),

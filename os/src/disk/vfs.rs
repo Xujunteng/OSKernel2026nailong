@@ -44,6 +44,8 @@ mod fs_context;
 #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
 #[path = "vfs/handle.rs"]
 mod handle;
+#[path = "vfs/loopdev.rs"]
+mod loopdev;
 #[path = "vfs/mapping.rs"]
 mod mapping;
 #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -647,6 +649,7 @@ pub(crate) struct FileState {
     file_truncation: Option<(u64, usize)>,
     vm_memory: Option<fn() -> memory::MemoryPages>,
     blocks: blocks::Blocks,
+    loops: loopdev::LoopDevices,
     rtc: Option<rtc::Rtc>,
     runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
     mount: RefCell<fat::Mount>,
@@ -691,6 +694,7 @@ impl FileState {
             file_truncation: None,
             vm_memory: None,
             blocks: blocks::Blocks::new(),
+            loops: loopdev::LoopDevices::new(),
             rtc: None,
             runtimes: [None; runtime::SLOTS],
             mount: RefCell::new(fat::Mount::EMPTY),
@@ -723,11 +727,30 @@ impl FileState {
         self
     }
 
+    fn fat_media(&self) -> Result<blocks::FatMedia<'_>> {
+        let dev = self.blocks.mounted.ok_or(ENXIO)?;
+        if loopdev::is_loop(dev) {
+            Ok(blocks::FatMedia::Loop(self.loops.disk(dev, self.ram)?))
+        } else {
+            Ok(blocks::FatMedia::Block(self.blocks.media()?))
+        }
+    }
+
     pub(crate) fn memory(&self) -> memory::MemoryPages {
         let files = self.ram.borrow().memory();
         match self.vm_memory {
             Some(provider) => files.plus(provider()),
             None => files,
+        }
+    }
+
+    pub(super) fn logical_fallocate_budget(&self) -> usize {
+        if self.vm_memory.is_some() {
+            // Standard tmpfs 50% of 1 GiB guest RAM for sparse zero-backed fallocate
+            // (resident non-zero pages remain bounded by PagePool).
+            (512 << 20) / ram::BLOCK
+        } else {
+            0
         }
     }
 
@@ -882,7 +905,7 @@ impl FileState {
         if self.blocks.mounted.is_some() {
             self.mount
                 .borrow()
-                .flush(&mut *self.blocks.media().map_err(|_| ext4::Error::Io)?)
+                .flush(&mut self.fat_media().map_err(|_| ext4::Error::Io)?)
                 .map_err(|_| ext4::Error::Io)?;
             self.blocks.mounted = None;
         }
@@ -917,6 +940,7 @@ impl FileState {
             self.blocks.discover();
             self.blocks.root = blocks::FIRST + u32::from(fs.is_partitioned());
             self.pipes.reset(&mut self.ram.borrow_mut());
+            self.loops.reset();
             self.ram.borrow_mut().reset();
             self.runtimes = [None; runtime::SLOTS];
             #[cfg(target_arch = "loongarch64")]
@@ -956,6 +980,7 @@ impl FileState {
                     .map_err(|_| ext4::Error::Io)?;
             }
             if let Err(error) = self.seed_config(fs, files) {
+                self.loops.reset();
                 self.ram.borrow_mut().reset();
                 return Err(error);
             }
@@ -1418,8 +1443,8 @@ impl FileState {
             81 => {
                 // Linux sync has no error return. Only writable mounts can
                 // contain outstanding device writes.
-                if let Ok(mut volume) = self.blocks.media() {
-                    let _ = self.mount.borrow().flush(&mut *volume);
+                if let Ok(mut volume) = self.fat_media() {
+                    let _ = self.mount.borrow().flush(&mut volume);
                 }
                 Ok(0)
             }
@@ -1433,7 +1458,7 @@ impl FileState {
             267 => {
                 let file = self.open_file(a)?.1;
                 if file.object.inode().is_some_and(fat::contains) {
-                    self.mount.borrow().flush(&mut *self.blocks.media()?)?;
+                    self.mount.borrow().flush(&mut self.fat_media()?)?;
                 }
                 Ok(0)
             }
@@ -1716,6 +1741,7 @@ impl FileState {
         file.references -= 1;
         if file.references == 0 {
             let object = file.object;
+            let device = file.device;
             let mount = file.mount;
             let flags = file.flags;
             let locked = file.advisory_lock != AdvisoryLock::Unlocked;
@@ -1748,7 +1774,12 @@ impl FileState {
                 self.notify_lock_release();
             }
             match object {
-                Object::Node(inode) => self.collect(inode),
+                Object::Node(inode) => {
+                    if let Some(dev) = device {
+                        self.maybe_autoclear_loop(dev);
+                    }
+                    self.collect(inode);
+                }
                 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
                 Object::Socket(socket) => socket.close(),
                 Object::PipeRead(index) => {
@@ -2259,6 +2290,8 @@ impl FileState {
             Ok(file.metadata(inode))
         } else if let Some(meta) = self.blocks.metadata(inode) {
             Ok(meta)
+        } else if let Some(meta) = loopdev::metadata(inode) {
+            Ok(meta)
         } else if inode == rtc::DEV || rtc::device_number(inode).is_some() {
             Ok(rtc::metadata(inode))
         } else if procfs::is_proc(inode) {
@@ -2287,7 +2320,7 @@ impl FileState {
                 _ => self
                     .mount
                     .borrow_mut()
-                    .lookup(&mut *self.blocks.media()?, parent, name)?,
+                    .lookup(&mut self.fat_media()?, parent, name)?,
             }
         } else if name == b".."
             && let Some(mount) = self.tmpfs_root(parent)
@@ -2429,14 +2462,22 @@ impl FileState {
     fn overlay_entries(
         &self,
         parent: u32,
-    ) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT] {
-        let mut entries = [None; rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT];
+    ) -> [Option<rtc::DeviceEntry>;
+        rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT + loopdev::SLOTS + 1] {
+        let mut entries =
+            [None; rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT + loopdev::SLOTS + 1];
+        let block_start = rtc::DEVICE_SLOTS + runtime::SLOTS;
+        let loop_start = block_start + blocks::COUNT;
+        let boot_slot = loop_start + loopdev::SLOTS;
         if let Some(rtc) = self.rtc {
             entries[..rtc::DEVICE_SLOTS].copy_from_slice(&rtc.entries(parent));
             if rtc.directory == parent {
-                self.blocks
-                    .entries(&mut entries[rtc::DEVICE_SLOTS + runtime::SLOTS..]);
+                self.blocks.entries(&mut entries[block_start..loop_start]);
+                loopdev::entries(&mut entries[loop_start..boot_slot]);
             }
+        }
+        if parent == ext4::ROOT && self.vm_memory.is_some() {
+            entries[boot_slot] = Some((procfs::BOOT, 4, b"boot"));
         }
         for (slot, file) in self.runtimes.iter().enumerate() {
             if file.is_some_and(|file| file.parent == parent) {
@@ -2892,6 +2933,7 @@ impl FileState {
                 .flatten()
                 .any(|file| file.object.inode() == Some(inode))
             && !self.pipes.has_fifo(|owner| owner == inode)
+            && !self.loops.uses_inode(inode)
         {
             let Some(parent) = self.ram.borrow_mut().collect(inode) else {
                 break;
@@ -3190,8 +3232,8 @@ impl FileState {
     ) -> Result<()> {
         self.check_tmpfs_writable(inode)?;
         if fat::contains(inode) {
-            self.mount.get_mut().resize(
-                &mut *self.blocks.media()?,
+            self.mount.borrow_mut().resize(
+                &mut self.fat_media()?,
                 inode,
                 size,
                 U::realtime().map(|time| time.0),
@@ -3305,10 +3347,14 @@ impl FileState {
         }
         self.check_tmpfs_writable(inode)?;
         let end = offset.checked_add(size).ok_or(-27isize)?;
-        self.file_truncation =
-            self.ram
-                .borrow_mut()
-                .fallocate(inode, offset as u64..end as u64, op, U::realtime())?;
+        let budget = self.logical_fallocate_budget();
+        self.file_truncation = self.ram.borrow_mut().fallocate(
+            inode,
+            offset as u64..end as u64,
+            op,
+            U::realtime(),
+            budget,
+        )?;
         Ok(0)
     }
 
@@ -3576,8 +3622,8 @@ impl FileState {
                 }
                 let inode = if fat::contains(parent) {
                     self.mount
-                        .get_mut()
-                        .create(&mut *self.blocks.media()?, parent, name)?
+                        .borrow_mut()
+                        .create(&mut self.fat_media()?, parent, name)?
                 } else if overlay::contains(parent) {
                     let (mode, gid) =
                         self.creation(self.metadata(fs, parent)?, 0o100000 | mode & 0o7777);
@@ -3709,7 +3755,7 @@ impl FileState {
                 return Err((-13).into());
             }
             let device = self.open_device(file.meta, number)?;
-            if self.blocks.path(device).is_some()
+            if (self.blocks.path(device).is_some() || loopdev::is_loop(device))
                 && flags & 3 != 0
                 && self.blocks.overlaps_mount(device)
             {
@@ -3717,6 +3763,7 @@ impl FileState {
             }
             if !rtc::is_memory_device(device)
                 && !self.blocks.writable(device)
+                && !self.loops.writable(device)
                 && flags & (3 | O_TRUNC) != 0
             {
                 return Err(EROFS.into());
@@ -4032,12 +4079,17 @@ impl FileState {
         let Object::Node(inode) = file.object else {
             return Err(ESPIPE);
         };
-        if let Some(dev) = file.device
-            && self.blocks.capacity(dev).is_some()
-        {
-            let pos = self.blocks.seek(dev, file.offset, delta, whence)?;
-            self.files[slot].as_mut().unwrap().offset = pos;
-            return Ok(pos as usize);
+        if let Some(dev) = file.device {
+            if loopdev::is_loop(dev) {
+                let pos = self.loop_seek(dev, file.offset, delta, whence)?;
+                self.files[slot].as_mut().unwrap().offset = pos;
+                return Ok(pos as usize);
+            }
+            if self.blocks.capacity(dev).is_some() {
+                let pos = self.blocks.seek(dev, file.offset, delta, whence)?;
+                self.files[slot].as_mut().unwrap().offset = pos;
+                return Ok(pos as usize);
+            }
         }
         if let Some(device) = file.device {
             return if rtc::is_memory_device(device) && whence <= 2 {
@@ -4122,17 +4174,24 @@ impl FileState {
             Some(value) => value as u64,
             None => file.offset,
         };
-        if let Some(dev) = file.device
-            && self.blocks.capacity(dev).is_some()
-        {
-            let count = self.blocks.transfer::<U>(dev, position, ptr, len, write)?;
-            if write && count > 0 && file.flags & O_DSYNC != 0 {
-                self.blocks.flush(dev)?;
+        if let Some(dev) = file.device {
+            if loopdev::is_loop(dev) {
+                let count = self.loop_transfer::<U>(dev, position, ptr, len, write)?;
+                if offset.is_none() {
+                    self.files[slot].as_mut().unwrap().offset = position + count as u64;
+                }
+                return Ok(count);
             }
-            if offset.is_none() {
-                self.files[slot].as_mut().unwrap().offset = position + count as u64;
+            if self.blocks.capacity(dev).is_some() {
+                let count = self.blocks.transfer::<U>(dev, position, ptr, len, write)?;
+                if write && count > 0 && file.flags & O_DSYNC != 0 {
+                    self.blocks.flush(dev)?;
+                }
+                if offset.is_none() {
+                    self.files[slot].as_mut().unwrap().offset = position + count as u64;
+                }
+                return Ok(count);
             }
-            return Ok(count);
         }
         if let Some(device) = file.device
             && rtc::is_memory_device(device)
@@ -4482,7 +4541,7 @@ impl FileState {
             let moved = if write {
                 U::load(address, bytes)?;
                 self.mount.borrow_mut().write(
-                    &mut *self.blocks.media()?,
+                    &mut self.fat_media()?,
                     inode,
                     offset,
                     bytes,
@@ -4567,7 +4626,7 @@ impl FileState {
         if fat::contains(inode) {
             self.mount
                 .borrow()
-                .read(&mut *self.blocks.media()?, inode, offset, output)
+                .read(&mut self.fat_media()?, inode, offset, output)
         } else if overlay::contains(inode) {
             self.overlay_read(fs, inode, offset, output)
         } else if let Some(file) = self.runtime_file(inode) {
@@ -4732,7 +4791,7 @@ impl FileState {
             } else if let Object::Node(inode) = file.object
                 && fat::contains(inode)
             {
-                self.mount.borrow().flush(&mut *self.blocks.media()?)?;
+                self.mount.borrow().flush(&mut self.fat_media()?)?;
             }
         }
         Ok(total)
@@ -4743,14 +4802,17 @@ impl FileState {
         if file.flags & O_PATH != 0 {
             return Err(EBADF);
         }
-        if let Some(dev) = file.device
-            && self.blocks.capacity(dev).is_some()
-        {
-            return self.blocks.flush(dev);
+        if let Some(dev) = file.device {
+            if loopdev::is_loop(dev) {
+                return Ok(0);
+            }
+            if self.blocks.capacity(dev).is_some() {
+                return self.blocks.flush(dev);
+            }
         }
         match file.object {
             Object::Node(inode) if fat::contains(inode) => {
-                self.mount.borrow().flush(&mut *self.blocks.media()?)?;
+                self.mount.borrow().flush(&mut self.fat_media()?)?;
                 Ok(0)
             }
             Object::Node(_) if file.device.is_none() => Ok(0),
@@ -4817,14 +4879,14 @@ impl FileState {
         let mut next = file.offset;
         // Disk entries precede the root's mount point and then RAM entries.
         // The mount-point cookie is beyond the maximum EXT4 directory size.
-        const DEVICE_COOKIE: u64 =
-            RAM_COOKIE - (rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT) as u64;
+        const DEVICE_COOKIE: u64 = RAM_COOKIE
+            - (rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT + loopdev::SLOTS + 1) as u64;
         const MOUNT_COOKIE: u64 = DEVICE_COOKIE - 1;
         let devices = self.overlay_entries(inode);
         if fat::contains(inode) {
             let parent = self.mounted_parent(fs, inode)?;
             next = self.mount.borrow_mut().directory(
-                &mut *self.blocks.media()?,
+                &mut self.fat_media()?,
                 inode,
                 next,
                 parent,
@@ -5058,7 +5120,7 @@ impl FileState {
             return Err(ESPIPE);
         }
         if fat::contains(inode) {
-            self.mount.borrow().flush(&mut *self.blocks.media()?)?;
+            self.mount.borrow().flush(&mut self.fat_media()?)?;
         }
         Ok(0)
     }
