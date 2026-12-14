@@ -98,7 +98,7 @@ impl State {
 
 struct Task {
     select_wait: Option<select::Wait>,
-    socket_wait: Option<(crate::ipv4::SocketId, u64)>,
+    socket_wait: Option<socket::Retry>,
     id: ProcessIdentity,
     group: usize,
     sid: i32,
@@ -206,6 +206,7 @@ impl Task {
                 fs.descriptors.commit_exec_files(files);
                 fs.descriptors.proc_exec(slot, path, argv.iter().copied());
                 self.context = Context::new(user.entry, user.sp);
+                self.socket_wait = None;
                 self.credentials.after_exec();
                 self.dumpable = self.credentials.normal_dumpability();
                 fs.descriptors.credentials = self.credentials;
@@ -751,6 +752,7 @@ impl<'a> Tasks<'a> {
         *next_pid += 1;
         let mut task = Task {
             select_wait: None,
+            socket_wait: None,
             signals: self.slots[self.active].signals.fork(),
             stopped: false,
             job_event: None,

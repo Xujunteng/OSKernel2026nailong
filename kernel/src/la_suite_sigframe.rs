@@ -200,7 +200,10 @@ impl Tasks<'_> {
         match task.state {
             // Finish pselect only when this task's user pages are active.
             State::Sleeping(_) if task.select_wait.is_some() => (),
-            State::Sleeping(_) if task.socket_wait.is_some() => {
+            // A poll deadline may have made the task ready before a shared
+            // signal is delivered. The syscall still awaits its retry at the
+            // same PC, so a non-restarting handler must see EINTR in both states.
+            State::Sleeping(_) | State::Ready if task.retrying_socket() => {
                 if self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0 {
                     task.socket_wait = None;
                     task.complete_syscall(-4);

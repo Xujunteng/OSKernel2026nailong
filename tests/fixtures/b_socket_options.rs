@@ -281,12 +281,56 @@ fn udp_peer_routing() {
     }
 }
 
+// Make the retry deadline pass while the receiver is stopped. On resume a
+// caught signal must still interrupt the pending syscall before its next poll.
+#[cfg(target_arch = "loongarch64")]
+fn interrupt_retry() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static CAUGHT: AtomicBool = AtomicBool::new(false);
+    extern "C" fn caught(_: i32) {
+        CAUGHT.store(true, Ordering::Relaxed);
+    }
+    let action = [caught as *const () as usize, 0x2000_0000, 0];
+    expect(sys(134, [14, action.as_ptr() as usize, 0, 8, 0, 0]), 0, 88);
+    let fd = socket(SOCK_DGRAM);
+    expect(addr_call(200, fd, 23235), 0, 89);
+    let timeout = [1u64, 0];
+    expect(
+        sys(208, [fd, SOL_SOCKET, 20, timeout.as_ptr() as usize, 16, 0]),
+        0,
+        90,
+    );
+    let parent = sys(172, [0; 6]) as usize;
+    let child = sys(220, [17, 0, 0, 0, 0, 0]);
+    if child < 0 {
+        finish(91)
+    }
+    if child == 0 {
+        let delay = [0u64, 20_000_000];
+        for sig in [19, 14, 18] {
+            if sig != 18 {
+                expect(sys(101, [delay.as_ptr() as usize, 0, 0, 0, 0, 0]), 0, 92);
+            }
+            expect(sys(129, [parent, sig, 0, 0, 0, 0]), 0, 93);
+        }
+        finish(0)
+    }
+    let mut byte = 0u8;
+    let result = sys(207, [fd, (&raw mut byte) as usize, 1, 0, 0, 0]);
+    expect(sys(260, [child as usize, 0, 0, 0, 0, 0]), child, 94);
+    expect(CAUGHT.load(Ordering::Relaxed) as isize, 1, 95);
+    expect(result, -4, 96);
+    close(fd);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     buffer_limits();
     tcp_options();
     udp_peer_routing();
     repeated_connect();
+    #[cfg(target_arch = "loongarch64")]
+    interrupt_retry();
     let pass = b"Socket options, bind conflicts and UDP peer selection verified\n";
     expect(
         sys(64, [1, pass.as_ptr() as usize, pass.len(), 0, 0, 0]),
