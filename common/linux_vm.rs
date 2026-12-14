@@ -5,6 +5,12 @@
 
 use core::ops::Range;
 
+#[path = "linux_vm_reservations.rs"]
+mod reservations;
+use reservations::{Change, Reservations};
+#[cfg(target_arch = "loongarch64")]
+pub(crate) const RESERVATION_BYTES: usize = reservations::SIZE;
+
 pub const PAGE: usize = 4096;
 const HEAP_PAGES: usize = 256;
 // Both disk suites reserve private anonymous mappings before committing frames.
@@ -38,6 +44,8 @@ pub const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
 const MAP_DENYWRITE: usize = 0x0800;
 // Thread libraries set this hint on an ordinary mapping and set guard pages with mprotect.
 const MAP_STACK: usize = 0x2_0000;
+// Private anonymous writes already allocate frames on demand. There is no swap.
+const MAP_NORESERVE: usize = 0x4000;
 
 /// Validate mprotect arguments and round the end up to the last affected page.
 pub fn protect_range(addr: usize, length: usize, prot: usize) -> Result<Range<usize>, isize> {
@@ -97,6 +105,7 @@ pub struct FileMapping {
 pub struct VmLayout {
     base: usize,
     program_break: usize,
+    reservations: Reservations,
     // Every mmap page before this cursor is occupied. It equals limit when full.
     first_free: usize,
     limit: usize,
@@ -112,6 +121,7 @@ impl VmLayout {
         Self {
             base,
             program_break: base,
+            reservations: Reservations::EMPTY,
             first_free: HEAP_PAGES,
             limit: PAGES,
             #[cfg(not(target_arch = "riscv64"))]
@@ -146,15 +156,29 @@ impl VmLayout {
         child.ensure_metadata(self.pages.len())?;
         child.pages.copy_from_slice(&self.pages);
         child.program_break = self.program_break;
+        child.reservations = self.reservations;
         child.first_free = self.first_free;
         Ok(child)
     }
 
     #[cfg(target_arch = "riscv64")]
     pub fn private_anon_addresses(&self) -> impl Iterator<Item = usize> + '_ {
-        self.pages.iter().enumerate().filter_map(|(index, flags)| {
-            (flags & PRIVATE_ANON != 0).then_some(self.base + index * PAGE)
-        })
+        self.pages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, flags)| {
+                (flags & PRIVATE_ANON != 0).then_some(self.base + index * PAGE)
+            })
+            .chain(self.reservations.leaves())
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn reserved_ranges(&self) -> impl Iterator<Item = (Range<usize>, u8)> + '_ {
+        self.reservations.ranges()
+    }
+
+    fn can_reserve(&self) -> bool {
+        self.base + PAGES * PAGE <= reservations::START
     }
 
     pub fn base(&self) -> usize {
@@ -162,6 +186,9 @@ impl VmLayout {
     }
 
     pub fn page_prot(&self, addr: usize) -> Option<u8> {
+        if addr >= reservations::START && self.can_reserve() {
+            return self.reservations.prot(addr);
+        }
         let page = *self.pages.get(addr.checked_sub(self.base())? / PAGE)?;
         (page & OCCUPIED != 0).then_some(page & 7)
     }
@@ -237,12 +264,58 @@ impl VmLayout {
             MAP_PRIVATE => false,
             _ => return EINVAL,
         };
-        let supported =
-            3 | MAP_ANONYMOUS | MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_DENYWRITE | MAP_STACK;
+        let private_anon = !shared && flags & MAP_ANONYMOUS != 0;
+        let supported = 3
+            | MAP_ANONYMOUS
+            | MAP_FIXED
+            | MAP_FIXED_NOREPLACE
+            | MAP_DENYWRITE
+            | MAP_STACK
+            | if private_anon { MAP_NORESERVE } else { 0 };
         if flags & !supported != 0 {
             return EOPNOTSUPP;
         }
+        let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+        if fixed && !addr.is_multiple_of(PAGE) {
+            return EINVAL;
+        }
         let count = length.div_ceil(PAGE);
+        // Keep the normal placement for stacks, files and small mappings.
+        // Large inaccessible reservations need not consume the ordinary arena.
+        let extended = if fixed {
+            addr >= reservations::START
+        } else {
+            prot == 0 && count >= self.limit - HEAP_PAGES
+        };
+        if extended && private_anon && self.can_reserve() {
+            let Some(start) = (if fixed {
+                Some(addr)
+            } else {
+                self.reservations.first_fit(count)
+            }) else {
+                return ENOMEM;
+            };
+            let Some(end) = count.checked_mul(PAGE).and_then(|n| start.checked_add(n)) else {
+                return ENOMEM;
+            };
+            let change = Change::Map {
+                prot: prot as u8,
+                no_replace: flags & MAP_FIXED_NOREPLACE != 0,
+            };
+            let next = match self.reservations.edit(start..end, change) {
+                Ok(next) => next,
+                Err(e) => return e,
+            };
+            // Fresh PROT_NONE ranges have no leaves. A fixed replacement must
+            // still invalidate any previous contents and memory locks.
+            if (fixed || prot != 0)
+                && let Err(e) = map(start..end, prot as u8, None)
+            {
+                return e;
+            }
+            self.reservations = next;
+            return start as isize;
+        }
         if count > self.limit - HEAP_PAGES {
             return ENOMEM;
         }
@@ -254,10 +327,6 @@ impl VmLayout {
             }
             Some(FileMapping { fd, offset, shared })
         };
-        let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
-        if fixed && !addr.is_multiple_of(PAGE) {
-            return EINVAL;
-        }
         let hint = addr
             .checked_sub(self.base)
             .map(|off| off / PAGE)
@@ -348,6 +417,20 @@ impl VmLayout {
         if range.is_empty() {
             return 0;
         }
+        if addr >= reservations::START && self.can_reserve() {
+            let next = match self
+                .reservations
+                .edit(range.clone(), Change::Protect(prot as u8))
+            {
+                Ok(next) => next,
+                Err(e) => return e,
+            };
+            if let Err(e) = protect(range, prot as u8) {
+                return e;
+            }
+            self.reservations = next;
+            return 0;
+        }
         let Some(offset) = addr.checked_sub(self.base) else {
             return ENOMEM;
         };
@@ -383,6 +466,18 @@ impl VmLayout {
         if length == 0 || !addr.is_multiple_of(PAGE) {
             return EINVAL;
         }
+        if addr >= reservations::START && self.can_reserve() {
+            let Ok(range) = protect_range(addr, length, 0) else {
+                return EINVAL;
+            };
+            let next = match self.reservations.edit(range.clone(), Change::Unmap) {
+                Ok(next) => next,
+                Err(e) => return e,
+            };
+            unmap(range);
+            self.reservations = next;
+            return 0;
+        }
         let Some(offset) = addr.checked_sub(self.base) else {
             return EINVAL;
         };
@@ -410,6 +505,47 @@ mod tests {
     const BASE: usize = 0x0040_0000;
     fn args(addr: usize, len: usize, flags: usize) -> [usize; 6] {
         [addr, len, 3, flags | MAP_ANONYMOUS, usize::MAX, 0]
+    }
+
+    #[test]
+    fn large_anonymous_reservations_trim_protect_and_rollback() {
+        let mut vm = VmLayout::new(BASE);
+        let len = 128 << 20;
+        let flags = MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE;
+        let addr = vm.mmap([0, len, 0, flags, usize::MAX, 0], |_, _, _| Ok(()));
+        assert!(addr > 0, "reservation failed: {addr}");
+        let a = addr as usize;
+        assert_eq!(vm.page_prot(a + len - 1), Some(0));
+        assert_eq!(vm.munmap(a + len / 2, len / 2, |_| {}), 0);
+        assert_eq!(vm.page_prot(a + len / 2), None);
+        assert_eq!(vm.mprotect(a, 2 * PAGE, 3, |_, _| Err(ENOMEM)), ENOMEM);
+        assert_eq!(vm.page_prot(a), Some(0));
+        assert_eq!(vm.mprotect(a, 2 * PAGE, 3, |_, _| Ok(())), 0);
+        assert_eq!(vm.page_prot(a + PAGE), Some(3));
+        assert_eq!(vm.page_prot(a + 2 * PAGE), Some(0));
+        assert_eq!(
+            vm.mmap(
+                args(a, PAGE, MAP_PRIVATE | MAP_FIXED_NOREPLACE),
+                |_, _, _| panic!()
+            ),
+            EEXIST
+        );
+        assert_eq!(
+            vm.mmap(args(a, PAGE, MAP_PRIVATE | MAP_FIXED), |_, _, _| Err(
+                ENOMEM
+            )),
+            ENOMEM
+        );
+        assert_eq!(vm.page_prot(a), Some(3));
+        assert_eq!(vm.munmap(a + PAGE, PAGE, |_| {}), 0);
+        assert_eq!(vm.mprotect(a, 3 * PAGE, 1, |_, _| panic!()), ENOMEM);
+        assert_eq!(vm.page_prot(a), Some(3));
+        assert_eq!(vm.munmap(a, len, |_| {}), 0);
+        assert_eq!(vm.mmap([0, len, 0, flags, 0, 0], |_, _, _| Ok(())), addr);
+        assert_eq!(
+            vm.mmap([0, usize::MAX, 0, flags, 0, 0], |_, _, _| panic!()),
+            ENOMEM
+        );
     }
 
     #[test]

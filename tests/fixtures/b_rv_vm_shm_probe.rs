@@ -146,6 +146,75 @@ fn image_fork() {
     check(sys(215, [file, PAGE, 0, 0, 0, 0]) == 0, 90);
 }
 
+// Reserve more virtual memory than physical frames, trim it and activate only
+// selected pages. Repeated unmap must not leak intervals or retain stale PTEs.
+fn large_reservations() {
+    const BLOCK: usize = 64 << 20;
+    for flags in [PRIVATE_ANON, PRIVATE_ANON | 0x4000] {
+        let mut arenas = [0usize; 4];
+        for a in &mut arenas {
+            let addr = sys(222, [0, 2 * BLOCK, 0, flags, usize::MAX, 0]);
+            check(addr > 0, 101);
+            *a = addr as usize;
+            check(sys(215, [*a + BLOCK, BLOCK, 0, 0, 0, 0]) == 0, 102);
+        }
+        let a = arenas[0];
+        check(sys(163, [7, a, 0, 0, 0, 0]) == -14, 103);
+        check(sys(226, [a, 4 * PAGE, 3, 0, 0, 0]) == 0, 104);
+        let tail = a + BLOCK - PAGE;
+        protect(tail, 3);
+        check(read_word(a) == 0 && read_word(tail) == 0, 105);
+        write_word(a, 17);
+        write_word(tail, 21);
+        copyout_rlimit(a + PAGE);
+        protect(a, 0);
+        check(sys(163, [7, a, 0, 0, 0, 0]) == -14, 106);
+        let tid = a + 2 * PAGE;
+        write_word(tid, 0);
+        let mut args = [SIGCHLD | CHILD_SETTID, 0, 0, 0, 0, 0];
+        args[if cfg!(target_arch = "riscv64") { 4 } else { 3 }] = tid;
+        let pid = sys(220, args);
+        if pid == 0 {
+            check(read_word(tid) == sys(178, [0; 6]) as usize, 107);
+            protect(a, 3);
+            check(read_word(a) == 17 && read_word(tail) == 21, 108);
+            write_word(a, 99);
+            copyout_rlimit(tail);
+            finish(0);
+        }
+        wait_child(pid);
+        protect(a, 3);
+        check(
+            read_word(a) == 17 && read_word(tail) == 21 && read_word(tid) == 0,
+            109,
+        );
+        check(sys(222, [a, PAGE, 3, flags | 0x100000, 0, 0]) == -17, 110);
+        check(
+            sys(222, [a, PAGE, 3, flags | MAP_FIXED, 0, 0]) == a as isize,
+            111,
+        );
+        check(read_word(a) == 0, 112);
+        check(sys(215, [a + PAGE, PAGE, 0, 0, 0, 0]) == 0, 113);
+        check(sys(226, [a, 3 * PAGE, 1, 0, 0, 0]) == -12, 114);
+        write_word(a, 11);
+        check(
+            sys(222, [a, PAGE, 0, flags | MAP_FIXED, 0, 0]) == a as isize,
+            118,
+        );
+        protect(a, 3);
+        check(read_word(a) == 0, 119);
+        check(sys(227, [a, PAGE, 4, 0, 0, 0]) == 0, 120);
+        check(sys(227, [a, 2 * PAGE, 4, 0, 0, 0]) == -12, 121);
+        check(sys(228, [a, PAGE, 0, 0, 0, 0]) == 0, 122);
+        check(sys(229, [a, PAGE, 0, 0, 0, 0]) == 0, 123);
+        check(sys(163, [7, a + PAGE, 0, 0, 0, 0]) == -14, 115);
+        for base in arenas {
+            check(sys(215, [base, BLOCK, 0, 0, 0, 0]) == 0, 116);
+        }
+        check(sys(163, [7, a, 0, 0, 0, 0]) == -14, 117);
+    }
+}
+
 fn private_mapping() {
     let bytes = 40 << 20;
     let base = sys(222, [0, bytes, 3, PRIVATE_ANON, usize::MAX, 0]);
@@ -455,6 +524,7 @@ extern "C" fn run(stack: *const usize) -> ! {
     }
     #[cfg(target_arch = "riscv64")]
     image_fork();
+    large_reservations();
     private_mapping();
     shared_mapping();
     keyed_permissions();

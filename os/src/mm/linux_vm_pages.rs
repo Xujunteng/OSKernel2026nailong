@@ -481,6 +481,9 @@ impl GuestVm {
             };
             rows.push(addr, addr + PAGE, prot, shared, offset, object)?;
         }
+        for (range, prot) in self.layout.reserved_ranges() {
+            rows.push(range.start, range.end, prot, false, 0, MapObject::Anonymous)?;
+        }
         Ok(())
     }
 
@@ -861,6 +864,7 @@ impl GuestVm {
         if id == 197 {
             return self.shmdt(table, args[0]).map_or_else(|e| e, |()| 0);
         }
+        let arena_end = self.layout.base() + ARENA_PAGES * PAGE;
         let pages = &mut self.pages;
         let result = match id {
             214 => self.layout.brk(args[0], |range, prot| match prot {
@@ -874,6 +878,12 @@ impl GuestVm {
                 .layout
                 .munmap(args[0], args[1], |range| pages.remove(table, range)),
             222 => self.layout.mmap(args, |range, prot, file| {
+                if range.start >= arena_end && prot == 0 {
+                    // Replacing a previously activated reservation discards
+                    // its private leaves, including any COW references.
+                    pages.remove(table, range);
+                    return Ok(());
+                }
                 pages.replace(table, range, prot, file, args[3])
             }),
             226 if args[0] < self.layout.base() => {
@@ -891,7 +901,22 @@ impl GuestVm {
             226 => self
                 .layout
                 .mprotect(args[0], args[1], args[2], |range, prot| {
-                    pages.protect(table, range, prot)
+                    if range.start < arena_end {
+                        return pages.protect(table, range, prot);
+                    }
+                    // Reservations are private anonymous memory only. Install
+                    // zero leaves on first activation and retain private data
+                    // across later permission changes, even PROT_NONE.
+                    if prot != 0 {
+                        table.prepare_user_range(&range).ok_or(ENOMEM)?;
+                    }
+                    for addr in range.step_by(PAGE) {
+                        let vpn = VirtAddr::from(addr).floor();
+                        if !table.protect_private(vpn, prot) && prot != 0 {
+                            table.map_private_zero(vpn, prot);
+                        }
+                    }
+                    Ok(())
                 }),
             _ => -38,
         };

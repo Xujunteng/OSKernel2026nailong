@@ -112,7 +112,14 @@ fn active_view() -> View {
 // 2 MiB leaf. Each segment also spans at most two 1 GiB directories. Add
 // the root, low directory, stack leaf and VM leaf for the fixed low mappings.
 const LEAF_TABLES_PER_SEGMENT: usize = IMAGE_BYTES.div_ceil(2 << 20) + 1;
+// Only the active address space needs hardware tables. Budget a directory
+// and one leaf per 2 MiB even if sparse faults visit the entire high window.
+#[cfg(feature = "la-suite")]
+const RESERVATION_TABLES: usize = 1 + crate::linux_vm::RESERVATION_BYTES.div_ceil(2 << 20);
+#[cfg(not(feature = "la-suite"))]
+const RESERVATION_TABLES: usize = 0;
 const TABLE_COUNT: usize = 4
+    + RESERVATION_TABLES
     + crate::la_user_elf::VM_BYTES.div_ceil(2 << 20)
     + (2 + LEAF_TABLES_PER_SEGMENT) * MAX_IMAGE_SEGMENTS;
 static mut TABLES: [Table; TABLE_COUNT] = [const { Table::EMPTY }; TABLE_COUNT];
