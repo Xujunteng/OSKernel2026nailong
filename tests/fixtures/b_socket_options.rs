@@ -317,6 +317,126 @@ fn udp_peer_routing() {
     }
 }
 
+// Queue a burst without scheduling a receiver. Include aligned, misaligned
+// and cross-page payloads, then check FIFO order and byte accounting.
+fn udp_burst() {
+    #[repr(align(4096))]
+    struct Pages([u8; 8192]);
+    let tx = socket(SOCK_DGRAM);
+    let rx = socket(SOCK_DGRAM);
+    expect(set(rx, SOL_SOCKET, RCVBUF, 4096), 0, 110);
+    expect(addr_call(200, rx, 23237), 0, 111);
+    let mut source = addr(23238);
+    source[7] = 2;
+    expect(
+        sys(200, [tx, source.as_ptr() as usize, 16, 0, 0, 0]),
+        0,
+        112,
+    );
+    expect(addr_call(203, tx, 23237), 0, 113);
+
+    let mut pages = Pages([0; 8192]);
+    let mut send = |tag: u8| {
+        let start = [0, 1, 4093][tag as usize % 3];
+        let payload = &mut pages.0[start..start + 512];
+        payload.fill(tag);
+        expect(
+            sys(64, [tx, payload.as_ptr() as usize, 512, 0, 0, 0]),
+            512,
+            114,
+        );
+    };
+    for tag in 1..=16 {
+        send(tag);
+    }
+    let mut out = [0xccu8; 514];
+    let ptr = out.as_mut_ptr() as usize + 1;
+    let mut from = [0u8; 16];
+    let mut size = 16u32;
+    // MSG_PEEK | MSG_TRUNC must not return space to a full queue.
+    expect(
+        sys(
+            207,
+            [
+                rx,
+                ptr,
+                1,
+                0x62,
+                from.as_mut_ptr() as usize,
+                (&raw mut size) as usize,
+            ],
+        ),
+        512,
+        115,
+    );
+    if from != source || size != 16 || out[1..3] != [1, 0xcc] {
+        finish(116);
+    }
+    send(99);
+    expect(sys(207, [rx, 0, 1, 0x40, 0, 0]), -14, 136);
+    for tag in 1..=17 {
+        expect(sys(207, [rx, ptr, 512, 0x40, 0, 0]), 512, 117);
+        if out[0] != 0xcc || out[513] != 0xcc || out[1..513] != [tag; 512] {
+            finish(118);
+        }
+        if tag == 1 {
+            send(17);
+        }
+    }
+    expect(sys(207, [rx, ptr, 1, 0x40, 0, 0]), -11, 119);
+    expect(sys(206, [tx, 0, 0, 0, 0, 0]), 0, 120);
+    expect(sys(207, [rx, ptr, 1, 0x42, 0, 0]), 0, 121);
+    expect(sys(207, [rx, ptr, 1, 0x40, 0, 0]), 0, 122);
+    send(18);
+    close(rx);
+    let next = socket(SOCK_DGRAM);
+    expect(addr_call(200, next, 23237), 0, 123);
+    expect(sys(207, [next, ptr, 1, 0x40, 0, 0]), -11, 124);
+    close(next);
+    close(tx);
+}
+
+// The receiving process blocks before its child sends. Check a second
+// empty read still obeys SO_RCVTIMEO after that wakeup.
+fn udp_blocking() {
+    let rx = socket(SOCK_DGRAM);
+    let tx = socket(SOCK_DGRAM);
+    expect(addr_call(200, rx, 23239), 0, 125);
+    expect(addr_call(203, tx, 23239), 0, 126);
+    let timeout = [1u64, 0];
+    expect(
+        sys(208, [rx, SOL_SOCKET, 20, timeout.as_ptr() as usize, 16, 0]),
+        0,
+        127,
+    );
+    let child = sys(220, [17, 0, 0, 0, 0, 0]);
+    if child < 0 {
+        finish(128);
+    }
+    if child == 0 {
+        let delay = [0u64, 20_000_000];
+        expect(sys(101, [delay.as_ptr() as usize, 0, 0, 0, 0, 0]), 0, 129);
+        expect(sys(64, [tx, b"ok".as_ptr() as usize, 2, 0, 0, 0]), 2, 130);
+        finish(0);
+    }
+    let mut bytes = [0u8; 2];
+    let ptr = bytes.as_mut_ptr() as usize;
+    expect(sys(207, [rx, ptr, 2, 0, 0, 0]), 2, 131);
+    if &bytes != b"ok" {
+        finish(132);
+    }
+    expect(sys(260, [child as usize, 0, 0, 0, 0, 0]), child, 133);
+    let timeout = [0u64, 10_000];
+    expect(
+        sys(208, [rx, SOL_SOCKET, 20, timeout.as_ptr() as usize, 16, 0]),
+        0,
+        134,
+    );
+    expect(sys(207, [rx, ptr, 2, 0, 0, 0]), -11, 135);
+    close(tx);
+    close(rx);
+}
+
 // Make the retry deadline pass while the receiver is stopped. On resume a
 // caught signal must still interrupt the pending syscall before its next poll.
 #[cfg(target_arch = "loongarch64")]
@@ -365,6 +485,8 @@ extern "C" fn _start() -> ! {
     tcp_options();
     tcp_vectored();
     udp_peer_routing();
+    udp_burst();
+    udp_blocking();
     repeated_connect();
     #[cfg(target_arch = "loongarch64")]
     interrupt_retry();

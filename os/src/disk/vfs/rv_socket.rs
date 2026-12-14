@@ -76,14 +76,17 @@ impl SocketFile {
             send && self.kind == Kind::Datagram,
         )?;
         let transfer = if send {
-            msg.send::<U>(
+            match msg.send::<U>(
                 self,
                 if call == 206 && addr != 0 && self.kind == Kind::Datagram {
                     Some(address::<U>(addr, addr_len)?)
                 } else {
                     None
                 },
-            )
+            ) {
+                Ok(done) => return Ok(Some(done)),
+                Err(error) => Err(error),
+            }
         } else {
             let from = if call == 207 && addr != 0 {
                 let size = if self.kind == Kind::Datagram { 16 } else { 0 };
@@ -275,6 +278,7 @@ impl SocketFile {
 }
 
 pub(crate) enum Attempt {
+    Datagram(udp::Sent),
     Done(usize),
     WaitLocal(u64),
     Wait {
@@ -600,7 +604,10 @@ impl FileState {
 /// Datagram writes must remain atomic. Streams may transfer a prefix. Validate
 /// the scatter/gather output before consuming bytes from either socket.
 struct Buffers {
-    ranges: Vec<(usize, usize)>,
+    // Keep the common scalar case inline. Larger vectors still have all
+    // their ranges checked before the first byte moves.
+    first: Option<(usize, usize)>,
+    rest: Vec<(usize, usize)>,
     capacity: usize,
 }
 
@@ -617,8 +624,10 @@ impl Buffers {
         if count > 1024 {
             return Err(EINVAL);
         }
-        let mut ranges = Vec::new();
-        ranges.try_reserve_exact(count).map_err(|_| -12isize)?;
+        let mut first = None;
+        let mut rest = Vec::new();
+        rest.try_reserve_exact(count.saturating_sub(1))
+            .map_err(|_| -12isize)?;
         let mut capacity: usize = 0;
         for index in 0..count {
             let (addr, size) = if vectored {
@@ -633,10 +642,18 @@ impl Buffers {
             if part != 0 && !U::check(addr, part, !send) {
                 return Err(EFAULT);
             }
-            ranges.push((addr, part));
+            if index == 0 {
+                first = Some((addr, part));
+            } else {
+                rest.push((addr, part));
+            }
             capacity += part;
         }
-        Ok(Self { ranges, capacity })
+        Ok(Self {
+            first,
+            rest,
+            capacity,
+        })
     }
 
     fn buffer(&self) -> Result<Vec<u8>> {
@@ -650,7 +667,7 @@ impl Buffers {
 
     fn gather<U: User>(&self, bytes: &mut [u8]) -> Result<()> {
         let mut cursor = 0;
-        for &(ptr, len) in &self.ranges {
+        for &(ptr, len) in self.first.iter().chain(&self.rest) {
             if len != 0 {
                 U::load(ptr, &mut bytes[cursor..cursor + len])?;
             }
@@ -660,7 +677,7 @@ impl Buffers {
     }
 
     fn scatter<U: User>(&self, mut bytes: &[u8]) -> Result<()> {
-        for &(ptr, len) in &self.ranges {
+        for &(ptr, len) in self.first.iter().chain(&self.rest) {
             let (chunk, rest) = bytes.split_at(len.min(bytes.len()));
             if !chunk.is_empty() {
                 U::store(ptr, chunk)?;
@@ -673,17 +690,17 @@ impl Buffers {
         Ok(())
     }
 
-    fn send<U: User>(&self, socket: SocketFile, to: Option<Endpoint>) -> Result<usize> {
+    fn send<U: User>(&self, socket: SocketFile, to: Option<Endpoint>) -> Result<Attempt> {
         let mut bytes = self.buffer()?;
         self.gather::<U>(&mut bytes)?;
         match socket.kind {
-            Kind::Stream => tcp::send(socket.id, &bytes),
+            Kind::Stream => tcp::send(socket.id, &bytes).map(Attempt::Done),
             Kind::Datagram => {
                 let dest = match to {
                     Some(ep) => ep,
                     None => udp::peer(socket.id).map_err(|e| if e == -107 { -89 } else { e })?,
                 };
-                udp::send(socket.id, dest, &bytes)
+                udp::send(socket.id, dest, bytes).map(Attempt::Datagram)
             }
         }
     }
@@ -694,19 +711,24 @@ impl Buffers {
         flags: usize,
         from: Option<Output>,
     ) -> Result<usize> {
-        let mut bytes = self.buffer()?;
         let peek = flags & MSG_PEEK != 0;
         let (full, sender) = match socket.kind {
-            Kind::Stream => (tcp::recv(socket.id, &mut bytes, peek)?, None),
+            Kind::Stream => {
+                let mut bytes = self.buffer()?;
+                let n = tcp::recv(socket.id, &mut bytes, peek)?;
+                if flags & MSG_TRUNC == 0 {
+                    self.scatter::<U>(&bytes[..n.min(bytes.len())])?;
+                }
+                (n, None)
+            }
             Kind::Datagram => {
-                let (n, ep) = udp::recv(socket.id, &mut bytes, peek)?;
+                // Copy only the requested prefix directly from the front packet.
+                // A failed copy or MSG_PEEK must leave the packet on the queue.
+                let (n, ep) = udp::recv(socket.id, peek, |bytes| self.scatter::<U>(bytes))?;
                 (n, Some(ep))
             }
         };
-        let copied = full.min(bytes.len());
-        if socket.kind == Kind::Datagram || flags & MSG_TRUNC == 0 {
-            self.scatter::<U>(&bytes[..copied])?;
-        }
+        let copied = full.min(self.capacity);
         if let Some(out) = from {
             if let Some(peer) = sender {
                 out.address::<U>(peer)?;

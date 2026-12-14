@@ -149,6 +149,7 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
 
 lazy_static! {
     static ref POLL_WAITERS: WaitQueue<super::vfs::LocalFdWait> = WaitQueue::new();
+    static ref UDP_READERS: WaitQueue<crate::ipv4::SocketId> = WaitQueue::new();
     static ref PIPE_WAITERS: WaitQueue = WaitQueue::new();
 }
 
@@ -160,6 +161,7 @@ fn notify_pipe_change(before: u64, after: u64) {
 }
 
 pub(crate) fn discard_group_file_waiters(tgid: usize) {
+    UDP_READERS.discard_group(tgid);
     PIPE_WAITERS.discard_group(tgid);
     POLL_WAITERS.discard_group(tgid);
 }
@@ -170,6 +172,7 @@ fn notify_poll_change() {
 }
 
 pub(crate) fn discard_file_waiters() {
+    UDP_READERS.clear();
     PIPE_WAITERS.clear();
     POLL_WAITERS.clear();
 }
@@ -452,6 +455,16 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
         };
         match attempt {
             Attempt::Done(count) => return Some(count as isize),
+            Attempt::Datagram(sent) => {
+                if let Some(receiver) = sent.readable {
+                    UDP_READERS.wake_matching(|id| *id == receiver);
+                }
+                // Do not hold the VFS or network borrow over a context switch.
+                if sent.pressure {
+                    task::suspend_current_and_run_next();
+                }
+                return Some(sent.bytes as isize);
+            }
             Attempt::WaitLocal(generation) => {
                 if task::disk_suite::signals::current_has_deliverable() {
                     return Some(task::disk_suite::signals::ERESTARTSYS);
@@ -479,7 +492,15 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                     });
                 }
                 expected = Some(socket);
-                task::sleep_until(network_deadline(deadline));
+                let next = network_deadline(deadline);
+                if matches!(id, 63 | 65 | 207) && crate::ipv4::udp::queued(socket).is_some() {
+                    // Keep the bounded wake for wire traffic, close and signals.
+                    UDP_READERS.park_with_interest(socket, Some(next), || {
+                        crate::ipv4::udp::queued(socket) == Some(false)
+                    });
+                } else {
+                    task::sleep_until(next);
+                }
             }
         }
     }

@@ -1,188 +1,196 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Select the Linux UDP endpoint after smoltcp receives a unicast datagram.
-//! A connected socket and a wildcard receiver can share one local port.
+//! Resolve the final UDP receiver before charging its byte and packet limits.
 use super::*;
 use alloc::collections::VecDeque;
+use core::mem::size_of;
+
+// Bound metadata even for empty datagrams. A local burst can use the byte
+// budget without inheriting the small Ethernet staging queue's eight slots.
+const MAX_PACKETS: usize = 64;
+
+// Limit retained payloads separately from SO_RCVBUF. LA has a 2 MiB heap
+// and RV's disk suite has 32 MiB. Metadata is bounded by MAX_SOCKETS and
+// MAX_PACKETS even for an arbitrarily long series of empty sends.
+#[cfg(target_arch = "loongarch64")]
+const MAX_STORAGE: usize = 512 * 1024;
+#[cfg(target_arch = "riscv64")]
+const MAX_STORAGE: usize = 2 * 1024 * 1024;
+
+fn allocation(capacity: usize) -> usize {
+    // Both kernels use buddy_system_allocator. A zero-capacity Vec owns no block.
+    match capacity {
+        0 => 0,
+        n => n.next_power_of_two().max(size_of::<usize>()),
+    }
+}
 
 struct Message {
-    owner: SocketId,
     peer: Endpoint,
     data: Vec<u8>,
 }
 
 #[derive(Default)]
-pub(super) struct Queue(VecDeque<Message>);
+pub(super) struct Queue {
+    packets: VecDeque<Message>,
+    bytes: usize,
+}
 
 impl Queue {
-    pub(super) fn discard(&mut self, id: SocketId) {
-        self.0.retain(|m| m.owner != id);
+    pub(super) fn is_empty(&self) -> bool {
+        self.packets.is_empty()
     }
 
-    fn enqueue(&mut self, owner: SocketId, peer: Endpoint, data: &[u8], capacity: usize) {
-        let mut count = 0;
-        let mut total = data.len();
-        for message in self.0.iter().filter(|m| m.owner == owner) {
-            count += 1;
-            total += message.data.len();
+    pub(super) fn storage(&self) -> usize {
+        self.packets
+            .iter()
+            .map(|m| allocation(m.data.capacity()))
+            .sum()
+    }
+
+    fn push(&mut self, peer: Endpoint, data: Vec<u8>, limit: usize, storage: &mut usize) -> bool {
+        let charge = allocation(data.capacity());
+        if self.packets.len() >= MAX_PACKETS
+            || self.bytes + data.len() > limit
+            || *storage + charge > MAX_STORAGE
+            || self.packets.try_reserve(1).is_err()
+        {
+            return false;
         }
-        // Match the smoltcp packet/byte limits. A full receive queue drops
-        // the new datagram, including when the kernel heap is exhausted.
-        if count >= 8 || total > capacity || self.0.try_reserve(1).is_err() {
+        *storage += charge;
+        self.bytes += data.len();
+        self.packets.push_back(Message { peer, data });
+        true
+    }
+
+    fn receive(
+        &mut self,
+        storage: &mut usize,
+        peek: bool,
+        copy: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<(usize, Endpoint)> {
+        let m = self.packets.front().ok_or(-11isize)?;
+        copy(&m.data)?;
+        let result = (m.data.len(), m.peer);
+        if !peek {
+            *storage -= allocation(m.data.capacity());
+            self.bytes -= m.data.len();
+            self.packets.pop_front();
+        }
+        Ok(result)
+    }
+}
+
+// A connected receiver can share its local port with a wildcard socket.
+// Address and peer selection is identical for host-local and NIC delivery.
+fn recipient(entries: &mut [Socket], to: Endpoint, peer: Endpoint) -> Option<&mut Socket> {
+    entries
+        .iter_mut()
+        .filter(|s| {
+            s.local.port == to.port
+                && (s.local.addr == WILDCARD || s.local.addr == to.addr)
+                && s.peer.is_none_or(|remote| remote == peer)
+        })
+        .max_by_key(|s| (s.peer.is_some(), s.local.addr != WILDCARD, s.id))
+}
+
+impl Network {
+    pub(super) fn deliver_local(
+        &mut self,
+        sender: SocketId,
+        to: Endpoint,
+        peer: Endpoint,
+        data: Vec<u8>,
+    ) -> udp::Sent {
+        let mut sent = udp::Sent::new(data.len());
+        let Some(target) = recipient(&mut self.descriptors, to, peer) else {
+            return sent;
+        };
+        let queue = &mut target.received;
+        if queue.push(peer, data, target.buffers.rx, &mut self.udp_storage) {
+            if queue.packets.len() == 1 {
+                sent.readable = Some(target.id);
+            } else if target.id != sender {
+                // Yield on a burst when the next equal-sized packet would not
+                // fit. A full queue still drops without blocking the sender.
+                sent.pressure = queue.packets.len() == MAX_PACKETS
+                    || queue.bytes + sent.bytes > target.buffers.rx;
+            }
+        }
+        sent
+    }
+
+    /// Resolve queued wire traffic under the binding, peer and receive budget
+    /// in force before another bind, connect, resize or close changes them.
+    pub(super) fn drain_port(&mut self, port: u16) {
+        if port == 0 {
             return;
         }
-        let mut copy = Vec::new();
-        if copy.try_reserve_exact(data.len()).is_ok() {
-            copy.extend_from_slice(data);
-            self.0.push_back(Message {
-                owner,
-                peer,
-                data: copy,
-            });
-        }
-    }
-
-    fn drain(&mut self, port: u16, entries: &[Socket], set: &mut SocketSet, wire: bool) {
-        for entry in entries.iter().filter(|s| s.local.port == port) {
-            let handle = if wire {
-                entry.wire_handle
-            } else {
-                entry.local_handle
+        let Some(wire) = &mut self.wire else { return };
+        for i in 0..self.descriptors.len() {
+            let entry = &self.descriptors[i];
+            if entry.local.port != port {
+                continue;
+            }
+            let Some(handle) = entry.wire_handle else {
+                continue;
             };
-            let Some(handle) = handle else { continue };
-            let socket = set.get_mut::<datagram::Socket>(handle);
+            let socket = wire.sockets.get_mut::<datagram::Socket>(handle);
             while let Ok((data, meta)) = socket.recv() {
                 let peer = endpoint(meta.endpoint);
                 let Some(IpAddress::Ipv4(dst)) = meta.local_address else {
                     continue;
                 };
-                // smoltcp accepts by local address/port. Resolve its actual
-                // destination before returning a shared-port packet to userland.
-                let target = entries
-                    .iter()
-                    .filter(|s| {
-                        s.local.port == port
-                            && (s.local.addr == WILDCARD || s.local.addr == dst.octets())
-                            && s.peer.is_none_or(|remote| remote == peer)
-                    })
-                    .max_by_key(|s| (s.peer.is_some(), s.local.addr != WILDCARD, s.id));
-                if let Some(target) = target {
-                    let capacity = if wire {
-                        target.buffers.rx.min(WIRE_BUFFER)
-                    } else {
-                        target.buffers.rx
-                    };
-                    self.enqueue(target.id, peer, data, capacity);
+                let to = Endpoint {
+                    addr: dst.octets(),
+                    port,
+                };
+                let Some(target) = recipient(&mut self.descriptors, to, peer) else {
+                    continue;
+                };
+                // The wire ring bounds staging. The final queue belongs to
+                // this receiver and may also contain local datagrams.
+                let mut copy = Vec::new();
+                if copy.try_reserve_exact(data.len()).is_ok() {
+                    copy.extend_from_slice(data);
+                    target
+                        .received
+                        .push(peer, copy, target.receive_limit(), &mut self.udp_storage);
                 }
             }
         }
     }
-}
 
-pub(super) enum Ready {
-    Queued(usize),
-    Local(SocketHandle),
-    Wire(SocketHandle),
-}
-
-fn matching(socket: &mut datagram::Socket<'_>, peer: Option<Endpoint>) -> bool {
-    while let Ok((_, m)) = socket.peek() {
-        if peer.is_none_or(|p| p == endpoint(m.endpoint)) {
-            return true;
+    pub(super) fn pending(&mut self, id: SocketId) -> Result<usize> {
+        let i = self.slot(id)?;
+        let socket = &mut self.descriptors[i];
+        let mut status = Ok(());
+        if socket.wire_handle.is_some() {
+            // A busy local FIFO must still let the NIC and ARP make progress.
+            // now() has millisecond resolution. Poll immediately on an empty FIFO.
+            let stamp = now();
+            if socket.received.is_empty() || socket.last_wire_poll != Some(stamp) {
+                socket.last_wire_poll = Some(stamp);
+                let port = socket.local.port;
+                status = self.wire.as_mut().unwrap().poll(stamp);
+                self.drain_port(port);
+            }
         }
-        let _ = socket.recv();
-    }
-    false
-}
-
-impl Network {
-    pub(super) fn route_datagrams(&mut self, port: u16) {
-        if port == 0 {
-            return;
+        if self.descriptors[i].received.is_empty() {
+            status?;
+            return Err(-11);
         }
-        // Shared ports and reduced receive budgets need per-recipient byte
-        // accounting. Leave the common single default queue in smoltcp.
-        let mut sockets = self.descriptors.iter().filter(|s| s.local.port == port);
-        if let Some(first) = sockets.next()
-            && (first.buffers.rx < UDP_MAX || sockets.next().is_some())
-        {
-            self.drain_port(port);
-        }
-    }
-
-    /// Bind must preserve ownership of datagrams that were already received
-    /// before a new socket joined the port.
-    pub(super) fn drain_port(&mut self, port: u16) {
-        self.received
-            .drain(port, &self.descriptors, &mut self.sockets, false);
-        if let Some(wire) = &mut self.wire {
-            self.received
-                .drain(port, &self.descriptors, &mut wire.sockets, true);
-        }
-    }
-
-    pub(super) fn pending(&mut self, id: SocketId) -> Result<Ready> {
-        let socket = self.get(id)?;
-        if let Some(index) = self.received.0.iter().position(|m| m.owner == id) {
-            return Ok(Ready::Queued(index));
-        }
-        let stamp = now();
-        self.poll_local(stamp);
-        let wire_status = if socket.wire_handle.is_some() {
-            self.wire.as_mut().unwrap().poll(stamp)
-        } else {
-            Ok(())
-        };
-        self.route_datagrams(socket.local.port);
-        if let Some(index) = self.received.0.iter().position(|m| m.owner == id) {
-            return Ok(Ready::Queued(index));
-        }
-        if let Some(h) = socket.local_handle
-            && matching(self.sockets.get_mut(h), socket.peer)
-        {
-            return Ok(Ready::Local(h));
-        }
-        wire_status?;
-        if let Some(h) = socket.wire_handle
-            && matching(self.wire.as_mut().unwrap().sockets.get_mut(h), socket.peer)
-        {
-            return Ok(Ready::Wire(h));
-        }
-        Err(-11)
+        Ok(i)
     }
 
     pub(super) fn receive(
         &mut self,
         id: SocketId,
-        buf: &mut [u8],
         peek: bool,
+        copy: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<(usize, Endpoint)> {
-        let socket = match self.pending(id)? {
-            Ready::Queued(index) => {
-                let m = &self.received.0[index];
-                let n = buf.len().min(m.data.len());
-                buf[..n].copy_from_slice(&m.data[..n]);
-                let result = (m.data.len(), m.peer);
-                if !peek {
-                    self.received.0.remove(index);
-                }
-                return Ok(result);
-            }
-            Ready::Local(h) => self.sockets.get_mut::<datagram::Socket>(h),
-            Ready::Wire(h) => self
-                .wire
-                .as_mut()
-                .unwrap()
-                .sockets
-                .get_mut::<datagram::Socket>(h),
-        };
-        let (bytes, peer) = if peek {
-            socket.peek().map(|(data, meta)| (data, meta.endpoint))
-        } else {
-            socket.recv().map(|(data, meta)| (data, meta.endpoint))
-        }
-        .map_err(|_| -11isize)?;
-        let n = buf.len().min(bytes.len());
-        buf[..n].copy_from_slice(&bytes[..n]);
-        Ok((bytes.len(), endpoint(peer)))
+        let i = self.pending(id)?;
+        self.descriptors[i]
+            .received
+            .receive(&mut self.udp_storage, peek, copy)
     }
 }

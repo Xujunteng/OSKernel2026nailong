@@ -3,6 +3,29 @@
 use super::{State, Task, UserMemory, constant_clock};
 use crate::vfs::{FileState, rv_socket::Attempt};
 
+pub(super) enum Step {
+    Complete,
+    Blocked,
+    Datagram(crate::ipv4::udp::Sent),
+}
+
+impl super::Tasks<'_> {
+    pub(super) fn wake_udp_readers(&mut self, receiver: crate::ipv4::SocketId) {
+        for slot in self.used_slots() {
+            let task = &mut self.slots[slot];
+            // A signal handler can itself sleep while the original read is
+            // restartable. Match the interrupted PC/SP as well as the socket.
+            if matches!(task.state, State::Sleeping(_))
+                && task.retrying_socket()
+                && matches!(task.context.regs[11], 63 | 65 | 207)
+                && task.socket_wait.is_some_and(|w| w.socket == receiver)
+            {
+                task.make_ready();
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Retry {
     socket: crate::ipv4::SocketId,
@@ -26,7 +49,7 @@ impl Task {
         args: [usize; 6],
         hz: u64,
         tgid: usize,
-    ) -> Option<bool> {
+    ) -> Option<Step> {
         if !matches!(call, 63..=66 | 198 | 200..=210 | 242) {
             return None;
         }
@@ -39,11 +62,15 @@ impl Task {
         match result {
             Ok(None) => return None,
             Ok(Some(Attempt::Done(n))) => self.complete_syscall(n as isize),
+            Ok(Some(Attempt::Datagram(sent))) => {
+                self.complete_syscall(sent.bytes as isize);
+                return Some(Step::Datagram(sent));
+            }
             Ok(Some(Attempt::WaitLocal(generation))) => {
                 self.state = files
                     .local_io_wait(call, args[0])
                     .map_or(State::PipeWait(generation), State::LocalIoWait);
-                return Some(false);
+                return Some(Step::Blocked);
             }
             Err(errno) => {
                 if errno == -32 && (call != 206 || args[3] & 0x4000 == 0) {
@@ -69,11 +96,11 @@ impl Task {
                         sp: self.context.regs[3],
                     });
                     self.state = State::Sleeping(end.min(now.saturating_add((hz / 1000).max(1))));
-                    return Some(false);
+                    return Some(Step::Blocked);
                 }
                 self.complete_syscall(if call == 203 { -115 } else { -11 });
             }
         }
-        Some(true)
+        Some(Step::Complete)
     }
 }

@@ -1144,9 +1144,21 @@ pub(super) fn run(
                 root_stop = Some(stop);
             }
             tasks.exit_task(active, status, event.code != 11 || id == 94, space, fs);
-        } else if let Some(runnable) = task.try_socket(fs.descriptors, id, args, hz, tgid) {
-            if runnable {
-                continue;
+        } else if let Some(step) = task.try_socket(fs.descriptors, id, args, hz, tgid) {
+            match step {
+                socket::Step::Complete => continue,
+                socket::Step::Blocked => {}
+                socket::Step::Datagram(sent) => {
+                    if let Some(receiver) = sent.readable {
+                        tasks.wake_udp_readers(receiver);
+                    }
+                    // Normal reads can run as soon as the sender blocks.
+                    // Under pressure, use the ordinary scheduling boundary.
+                    if !sent.pressure {
+                        continue;
+                    }
+                    tasks.slots[active].scheduling.at_tail();
+                }
             }
         } else {
             match id {
