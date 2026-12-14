@@ -240,8 +240,9 @@ fn pointer_address(insn: u32, regs: &[usize; 32]) -> usize {
 
 // ERTN clears a hardware reservation. Execute short LL/SC sequences as a
 // single transaction on the boot hart, never across a preemption point.
-// Stage all register changes until a taken branch or a matching SC. Reject
-// other side effects, control flow, or unknown instructions without retiring LL.
+// A conditional branch can skip SC or lead to it. Save the first taken
+// branch as a fallback. Only commit instructions past it on a matching SC.
+// Never speculate a memory effect or carry a reservation back to PLV3.
 unsafe fn linked(
     space: &AddressSpace<'_>,
     ctx: &mut Context,
@@ -262,10 +263,15 @@ unsafe fn linked(
         }
     };
     regs[(ll & 31) as usize] = old;
-    for step in 1..=8 {
+    let mut fallback = None;
+    let mut next = ctx.pc + 4;
+    for _ in 0..8 {
         regs[0] = 0;
-        let pc = ctx.pc + step * 4;
-        let op = space.instruction(pc).ok_or(13usize)?;
+        let pc = next;
+        let Some(op) = space.instruction(pc) else {
+            break;
+        };
+        next = pc + 4;
         let rd = (op & 31) as usize;
         let j = regs[((op >> 5) & 31) as usize];
         let k = regs[((op >> 10) & 31) as usize];
@@ -290,24 +296,26 @@ unsafe fn linked(
             ctx.pc = pc + 4;
             return Ok(());
         }
-        if matches!(op >> 26, 0x10 | 0x11) {
-            // BEQZ/BNEZ
-            if (j == 0) == (op >> 26 == 0x10) {
+        let branch = op >> 26;
+        let condition = match branch {
+            0x10 | 0x11 => {
+                // BEQZ/BNEZ: split signed 21-bit displacement
                 let imm = ((op & 31) << 16) | ((op >> 10) & 0xffff);
-                let offset = ((imm as i32) << 11 >> 9) as usize;
-                ctx.pc = pc.wrapping_add(offset);
-                ctx.regs = regs;
-                return Ok(());
+                Some((j == 0, ((imm as i32) << 11 >> 9) as isize))
             }
-            continue;
-        }
-        if matches!(op >> 26, 0x16 | 0x17) {
-            // BEQ/BNE out of a compare-exchange
-            if (j == regs[rd]) == (op >> 26 == 0x16) {
-                let offset = (((op >> 10) as i16 as isize) * 4) as usize;
-                ctx.pc = pc.wrapping_add(offset);
-                ctx.regs = regs;
-                return Ok(());
+            0x16 | 0x17 => Some((j == regs[rd], (op >> 10) as i16 as isize * 4)),
+            _ => None,
+        };
+        if let Some((equal, offset)) = condition {
+            if equal == (branch & 1 == 0) {
+                next = pc.wrapping_add_signed(offset);
+                if fallback.is_none() {
+                    fallback = Some((next, regs));
+                }
+                // Return back edges to the normal execution and timer path.
+                if offset <= 0 || next > ctx.pc + 8 * 4 {
+                    break;
+                }
             }
             continue;
         }
@@ -324,8 +332,13 @@ unsafe fn linked(
             0x29 => j & k,
             0x2a => j | k,
             0x2b => j ^ k,
-            _ => return Err(13),
+            _ => break,
         };
+    }
+    if let Some((target, saved)) = fallback {
+        ctx.regs = saved;
+        ctx.pc = target;
+        return Ok(());
     }
     Err(13)
 }

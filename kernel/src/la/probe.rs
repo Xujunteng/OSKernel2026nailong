@@ -279,6 +279,7 @@ fn verify_nx_hits(
         );
         assert_eq!(&ctx.regs[9..12], &[usize::MAX - 1, 0, usize::MAX - 1]);
         assert_eq!(&ctx.regs[14..18], &[usize::MAX - 1, 1, 0, 0]);
+        assert_eq!(&ctx.regs[18..20], &[1, 16], "SC status and lock word");
         let split = va + (addr_of!(__la_split_store).addr() - addr_of!(__la_spinner_start).addr());
         // SAFETY: the following page is unmapped. Check for no partial store.
         unsafe {

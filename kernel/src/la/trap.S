@@ -240,6 +240,16 @@ __la_data_access:
     bne     $t4, $t1, 3f
     sc.w    $t1, $t0, 0
 3:  ld.w    $t5, $t0, 0
+    # Taken BEQZ can also enter the SC arm of a lock acquisition.
+    # Check a single attempt so a lost reservation is visible immediately.
+    li.w    $t8, 16
+    ll.w    $t6, $t0, 0
+    slli.w  $t6, $t6, 0
+    beqz    $t6, 4f
+    break   1
+4:  move    $t6, $t8
+    sc.w    $t6, $t0, 0
+    ld.w    $t7, $t0, 0
     break   0
     .globl __la_split_store
 __la_split_store:
