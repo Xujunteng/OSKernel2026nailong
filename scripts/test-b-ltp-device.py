@@ -20,6 +20,7 @@ def fixture(image, out, original):
     # Copy only from debugfs in read-only mode. Never write to the source disk.
     root = out / "root"
     probe = b'echo "ENV $PWD LTP_DEV=[$LTP_DEV]"\n'
+    probe += b'echo "SEARCH $PATH"\n'
     for libc in LIBCS:
         base = root / libc
         base.mkdir(parents=True)
@@ -27,7 +28,17 @@ def fixture(image, out, original):
         if original:
             paths.extend(["ltp_testcode.sh", *("ltp/testcases/bin/" + n for n in NAMES)])
         else:
-            (base / "ltp_testcode.sh").write_bytes(probe)
+            # No original testcase is modified. Probe nested #!/bin/sh,
+            # absolute helper lookup after chdir, arguments and libc isolation.
+            helpers = base / "ltp/testcases/bin"
+            helpers.mkdir(parents=True)
+            (helpers / "shell-lib.sh").write_text(
+                f'where() # comment before the body\n{{ echo "SOURCE {libc} $1"; }}\n'
+            )
+            nested = base / "nested.sh"
+            nested.write_text('#!/bin/sh\ncd /tmp || exit 1\n. shell-lib.sh\nwhere "$1"\n')
+            nested.chmod(0o755)
+            (base / "ltp_testcode.sh").write_bytes(probe + b'./nested.sh "one argument"\n')
         (base / "after_testcode.sh").write_bytes(probe)
         for path in paths:
             dest = base / path
@@ -104,6 +115,11 @@ def boot(arch, out, primary, mode):
             else:
                 value = "/dev/vdb" if group == "ltp" and mode == "blank" else ""
                 passed &= f"ENV /{libc} LTP_DEV=[{value}]\n" in body
+                search = "/bin:/sbin:/usr/bin:/usr/sbin"
+                if group == "ltp":
+                    search += f":/{libc}/ltp/testcases/bin"
+                    passed &= f"SOURCE {libc} one argument" in body.splitlines()
+                passed &= f"SEARCH {search}" in body.splitlines()
     if mode != "original":
         passed &= before == after
     print(arch, mode, elapsed, result, "PASS" if passed else "FAIL", flush=True)
