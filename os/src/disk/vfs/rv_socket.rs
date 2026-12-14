@@ -60,12 +60,19 @@ impl SocketFile {
         if flags & !allowed != 0 {
             return Err(EOPNOTSUPP);
         }
+        // A single smoltcp stream operation can transfer at most one
+        // ring's capacity. Avoid staging a datagram-sized copy on every
+        // short write or read retry. Datagram writes remain atomic.
+        let limit = match self.kind {
+            Kind::Stream => tcp::buffer_capacity(self.id, send)?,
+            Kind::Datagram => MAX_DATAGRAM,
+        };
         let msg = Buffers::from_user::<U>(
             ptr,
             len,
             matches!(call, 65 | 66),
             send,
-            MAX_DATAGRAM,
+            limit,
             send && self.kind == Kind::Datagram,
         )?;
         let transfer = if send {

@@ -166,6 +166,42 @@ fn tcp_options() {
     close(a);
 }
 
+// Cross the end of a non-default ring in the second iovec, then retry
+// the suffix. A short read must leave the rest of the destination intact.
+fn tcp_vectored() {
+    let listener = socket(SOCK_STREAM);
+    let tx = socket(SOCK_STREAM);
+    expect(set(listener, SOL_SOCKET, RCVBUF, 2500), 0, 100);
+    expect(set(tx, SOL_SOCKET, SNDBUF, 2500), 0, 101);
+    expect(addr_call(200, listener, 23236), 0, 102);
+    expect(sys(201, [listener, 1, 0, 0, 0, 0]), 0, 103);
+    expect(addr_call(203, tx, 23236), 0, 104);
+    let incoming = sys(202, [listener, 0, 0, 0, 0, 0]);
+    if incoming < 0 {
+        finish(105)
+    }
+    let rx = incoming as usize;
+    static HEAD: [u8; 3000] = [0x55; 3000];
+    static TAIL: [u8; 3000] = [0xaa; 3000];
+    let src = [HEAD.as_ptr() as usize, 3000, TAIL.as_ptr() as usize, 3000];
+    expect(sys(66, [tx, src.as_ptr() as usize, 2, 0, 0, 0]), 5000, 106);
+    let mut out = [0xccu8; 6000];
+    let base = out.as_mut_ptr() as usize;
+    let dst = [base, 2500, base + 2500, 3500];
+    expect(sys(65, [rx, dst.as_ptr() as usize, 2, 0, 0, 0]), 5000, 107);
+    if out[..3000] != HEAD || out[3000..5000] != TAIL[..2000] || out[5000..] != [0xcc; 1000] {
+        finish(108)
+    }
+    expect(sys(64, [tx, src[2] + 2000, 1000, 0, 0, 0]), 1000, 109);
+    expect(sys(63, [rx, base + 5000, 1000, 0, 0, 0]), 1000, 110);
+    if out[3000..] != TAIL {
+        finish(111)
+    }
+    close(tx);
+    close(rx);
+    close(listener);
+}
+
 // Retired loopback connections must leave room for new handshakes, including
 // the replacement listen slot. Exercise both directions on each connection.
 fn repeated_connect() {
@@ -327,6 +363,7 @@ fn interrupt_retry() {
 extern "C" fn _start() -> ! {
     buffer_limits();
     tcp_options();
+    tcp_vectored();
     udp_peer_routing();
     repeated_connect();
     #[cfg(target_arch = "loongarch64")]
