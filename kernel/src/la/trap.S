@@ -249,7 +249,34 @@ __la_data_access:
     break   1
 4:  move    $t6, $t8
     sc.w    $t6, $t0, 0
-    ld.w    $t7, $t0, 0
+    # A contended lock falls through BEQZ to a barrier and leaves
+    # without reaching SC. Preserve the loaded value and the lock word.
+    ll.w    $t8, $t0, 0
+    slli.w  $t8, $t8, 0
+    beqz    $t8, 5f
+    dbar    0
+    b       6f
+5:  sc.w    $t8, $t0, 0
+6:  # A failed comparison can also fall through to a barrier and
+    # argument preparation. Leave the store arm out of line.
+    ll.w    $t7, $t0, 0
+    slli.w  $t7, $t7, 0
+    beq     $t7, $zero, 7f
+    dbar    0
+    move    $t8, $t7
+    # A matching comparison must reach the distant SC in one attempt.
+    ll.w    $t7, $t0, 0
+    slli.w  $t7, $t7, 0
+    beq     $t7, $t8, 8f
+7:  break   1
+    .rept 16
+    nop
+    .endr
+8:  move    $t7, $t8
+    sc.w    $t7, $t0, 0
+    bnez    $t7, 9f
+    li.w    $t8, 0
+9:  ld.w    $t7, $t0, 0
     break   0
     .globl __la_split_store
 __la_split_store:

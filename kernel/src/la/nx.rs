@@ -240,7 +240,7 @@ fn pointer_address(insn: u32, regs: &[usize; 32]) -> usize {
 
 // ERTN clears a hardware reservation. Execute short LL/SC sequences as a
 // single transaction on the boot hart, never across a preemption point.
-// A conditional branch can skip SC or lead to it. Save the first taken
+// A conditional branch can skip SC or lead to it. Save the first resolved
 // branch as a fallback. Only commit instructions past it on a matching SC.
 // Never speculate a memory effect or carry a reservation back to PLV3.
 unsafe fn linked(
@@ -307,15 +307,20 @@ unsafe fn linked(
             _ => None,
         };
         if let Some((equal, offset)) = condition {
-            if equal == (branch & 1 == 0) {
+            let taken = equal == (branch & 1 == 0);
+            if taken {
                 next = pc.wrapping_add_signed(offset);
-                if fallback.is_none() {
-                    fallback = Some((next, regs));
-                }
-                // Return back edges to the normal execution and timer path.
-                if offset <= 0 || next > ctx.pc + 8 * 4 {
-                    break;
-                }
+            }
+            // Either arm may leave the reservation without a store. If no
+            // matching SC is found, resume PLV3 at the first resolved edge
+            // and discard all speculative register changes after that edge.
+            if fallback.is_none() {
+                fallback = Some((next, regs));
+            }
+            // Bound work by executed instructions, not by bytes skipped
+            // over a slow path. Each target is checked by instruction().
+            if taken && offset <= 0 {
+                break;
             }
             continue;
         }

@@ -11,7 +11,7 @@
 
 TLB 填充时两项分别检查，NX 项只在临时翻译里置为无效，不影响同对的可执行页。指令取页无效直接走现有异常处理。用户数据读写触发 PIL/PIS 时，从 BADI 取指令编码，核对有效地址、访问方向、页表用户权限及 RAM 归属。只读写入保留 PME，禁止读取保留 PNR，未映射页交还原有 VM 处理。跨页标量写先检查两页。同一代码页内最多连续处理 8 条标量访存，遇到其他指令、未确认的权限或后续跨页访问立即交还 PLV3。每个调度片只启动一次定时器，累计各段 PLV3 时间。
 
-支持常用整数、标量浮点、指针及索引寻址、对齐的字和双字 AMO。因为异常返回会丢失保留状态，对 LL 后最多八条内的部分寄存器运算、BEQ/BNE 和同地址同宽 SC 做有限处理。向前跳转到 SC 路径时继续核对，跳出时不写内存，匹配时用原子比较交换决定写入是否成功。未覆盖所有原子序列、向量或复杂访存。无法解码时停止并报告非法指令，不重试同一个访问。每次栈访问都可能陷入内核，未完成全盘兼容性和耗时评估前请保持默认构建。
+支持常用整数、标量浮点、指针及索引寻址、对齐的字和双字 AMO。因为异常返回会丢失保留状态，对 LL 后最多八条内的部分寄存器运算、BEQ/BNE 和同地址同宽 SC 做有限处理。向前跳转到 SC 路径时继续核对，跳出时不写内存，匹配时用原子比较交换决定写入是否成功。未覆盖所有原子序列、向量或复杂访存。无法解码时停止并报告非法指令，不重试同一个访问。每次栈访问都可能陷入内核，原盘回归已确认有脚本超时，请保持默认构建。
 
 ```sh
 # QEMU_LA 指向未改动的 9.2.1，LA_IMAGE 可省略。
@@ -64,11 +64,11 @@ KERNEL_LA="$PWD/build/kernels/la-guard-suite.elf" timeout 95 sh scripts/qemu-la.
 
 这里的 137 来自子任务超时后收到 SIGKILL，外层脚本仍会退出 0。下节记录了该超时的定位和修复结果。
 
-### musl 子进程超时复核
+### musl 子进程超时复核（`d21e182`）
 
 在 `552f99e` 上单独采样，两个用例反复回到 LA musl 解释器的 `pthread_mutex_lock`。该实现先用 LL.W 读取锁字，值为零时 BEQZ 向前跳到准备新值和 SC.W 的路径。旧实现遇到跳转便返回用户态，导致 SC.W 丢失保留状态，失败后重新尝试加锁。平台探针只尝试一次即可复现，旧实现的条件写入结果和锁字为 `[0, 0]`，修复后为 `[1, 16]`。
 
-现在只在原有八条指令范围内跟随短前向条件分支。找到同地址、同宽度的 SC 后，仍检查写权限并用比较交换确定成功位。遇到其他指令、回跳或超出范围时，回到第一次已跳转的位置，丢弃其后的暂存寄存器。原有跳过 SC 时内存不变的对照保留。
+该版只在原有八条指令范围内跟随短前向条件分支。找到同地址、同宽度的 SC 后，仍检查写权限并用比较交换确定成功位。遇到其他指令、回跳或超出范围时，回到第一次已跳转的位置，丢弃其后的暂存寄存器。原有跳过 SC 时内存不变的对照保留。
 
 下表为同一实验内核、同一只读定向盘连续三次独立启动的宿主串口时间。两题分别从脚本的 `RUN LTP CASE` 计到它记录实际退出码的一行，含脚本开销。内核仍从子进程创建开始执行原 15 秒预算。整轮还包含两套 BusyBox 启动和两个后续脚本。
 
@@ -87,6 +87,88 @@ KERNEL_LA="$PWD/build/kernels/la-guard-suite.elf" timeout 95 sh scripts/qemu-la.
   -drive "file=$LTP_IMAGE,format=raw,if=none,id=d0,readonly=on" \
   -device virtio-blk-pci,drive=d0,disable-legacy=on
 ```
+
+## 只读 LA 原盘扩大回归（2026-12-14）
+
+**保留默认的 `la-nx-refill`，不要在比赛入口默认启用 `la-nx-guard`。** 前者在原版 QEMU 9.2.1 上仍有缓存命中时 PNX 递归的风险。后者通过了取指保护探针，但代价是高频用户态数据访问反复进入内核，原盘出现可复现的超时和子项退化。
+
+### 锁竞争路径
+
+`d21e182` 的 musl 动态 `pthread_cond` 和 `pthread_cond_smasher` 均在 PC `0x1200b7618` 报异常 13，父进程取到状态 4。主程序与解释器按 16 KiB 对齐，运行时解释器基址为 `0x120058000`。对应本次构建安装的 LP64D musl 解释器中 `pthread_mutex_lock+0x20` 的 LL.W。锁字非零时 BEQZ 不跳转，后面是 DBAR 0 和无条件 B，路径上没有 SC。原逻辑仅为已跳转分支保存回退点，因而在 DBAR 处误报非法指令。
+
+只识别屏障后跟无条件跳转的中间版仍在两个用例的 `pthread_mutex_timedlock`（PC `0x1200b78dc`）报异常 13。此处 BEQ 不跳转时进入屏障和参数准备，跳转时跨过 88 字节到达写回路径。最终实现保存第一条已判定条件分支的下一 PC 和寄存器，包括未跳转的情况。按实际跟随的指令数限制 LL 后最多八条，每次仍核对取指权限。遇到回跳、解码失败或达到限额且没有匹配的 SC 时，回到已保存的位置交还 PLV3，不提交后续推算。SC 成功与否仍由同地址、同宽度、可写检查后的原子比较交换决定。
+
+新增锁已占用、顺序进入屏障、远处 SC 的单次尝试。修复前实得 `(PLV, ecode) = (3, 13)`，修复后到达预期断点 `(3, 12)`，读值和锁字均为 16。原有成功 SC、跳过 SC、权限、跨页和两种 PIF 检查同时保留。原盘两项动态用例都打印了 `Pass!`，musl libctest 未再出现异常 13。
+
+### 对照口径
+
+使用 [pre-20250615 历史盘](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)，摘要见 `tools/loongarch-firstcase-fixture.json`，单盘只读，无辅助盘。原版 QEMU 9.2.1，SHA-256 `f3ab4d15c4a6a294d60774e32ccb4d09bd33cf600a190a48217ae06f48dafab8`，virt、1 核、1 GiB、默认时钟、无网卡。未改盘内脚本、用户程序、QEMU 或时间预算。默认构建重编前后入口及三个 PT_LOAD 段一致。下表用 [公开判分参考 d1bb3a3](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge) 按组统计全部断言通过的名称。libctest 的公开列表有 220 项，盘内实际启动静态 107、动态 110 项，表中分母按盘内 217 项。超时行只列已取得的通过数。各组耗时受并发和宿主负载影响，本地结果不代表线上成绩。
+
+| 原盘脚本 | 默认 refill | 保护实验 `d21e182` | 本次保护实验 |
+|---|---:|---:|---:|
+| BASIC musl | 30/32 | 14/32 超时 | 14/32 超时 |
+| BASIC glibc | 30/32 | 14/32 超时 | 14/32 超时 |
+| BusyBox musl | 54/55 | 52/55 超时 | 54/55 |
+| BusyBox glibc | 54/55 | 40/55 超时 | 54/55 |
+| Lua musl | 9/9 | 9/9 | 9/9 |
+| Lua glibc | 9/9 | 9/9 | 9/9 |
+| libctest musl | 217/217 | 191/217 | 207/217 |
+| libctest glibc | 181/217 | 146/217 超时 | 173/217 |
+
+本次保护版 ELF SHA-256 为 `f64a05d0722c435d8fd124bc8d4c6dc513359cf0dbfeb220a810794be7300e58`。相对默认版，新丢失的 libctest 项均为静态、动态两种模式下的子项超时。两套 libc 都有 `snprintf`、`sscanf_long`、`string_memcpy`、`string_memset`，musl 另有 `clocale_mbfuncs`。两套脚本本身仍退出 0。额外串行冷启动，仅跑 BASIC，按 running 到 finished 计时，默认 musl/glibc 为 2.868/3.276 秒，保护版为 60.144/60.179 秒，均停在 test_gettimeofday。
+
+内核发现 24 个脚本，按原顺序采到第九个脚本 musl iozone 的启动行后由宿主停止。这里只验收前八个脚本，不计入 iozone，也不据此判断整盘关机。单盘默认 BASIC 的 mount 和 umount 已返回 -19，BusyBox 参考列表的 kill 10 也未得分。glibc libctest 的两次 PC=0、ecode=3 在默认版已存在。
+
+musl BASIC 额外只读诊断中，从 `Testing gettimeofday` 起 441 个寄存器样本有 438 个 ERA 位于 `0x11074..0x11084`，BADV 均为同一栈地址。盘内程序在此执行 1250 万次递减，每轮两次读栈、一次写栈，被整数运算和分支分开。连续标量访存合并无法跨过这些指令。这里的采样描述热点，不把样本数当作陷入总次数。后续若继续优化，需兼顾权限、计时和抢占，避免对特定 ELF 或循环做特判。
+
+### 调度与定向回归
+
+另用 `la-suite,la-glibc-runtime` 加各自的 refill 或 guard 特性，按 [Cyclictest 验收](a-la-cyclictest-acceptance.md) 的原脚本和进程跟踪口径，在同一张只读盘上依次执行 musl、glibc 两项，每项 180 秒。用 `check-la-cyclictest.py` 的 `check_serial` 分段核对，每个线程只有 C 大于 0 才计入采样。两版各两轮，首轮与其他测试有重叠，第二轮串行。两版均正常关机，每项都创建并回收相同的 400 个 Hackbench 工作 PID。空载 P8 均为 8/8。
+
+| 带载 P8 有采样的线程 | 默认首轮 | 保护首轮 | 默认串行 | 保护串行 |
+|---|---:|---:|---:|---:|
+| musl | 8/8 | 3/8 | 8/8 | 4/8 |
+| glibc | 4/8 | 4/8 | 8/8 | 4/8 |
+
+保护版串行的带载 P8 计数分别为 `386 126 41 18 0 0 0 0` 和 `468 97 31 4 0 0 0 0`。默认版也观察到波动，不能把所有零采样都归因于 NX。两套脚本退出 0 仍不足以证明每个线程都有采样。
+
+另用前述只读定向盘复跑，musl crash01 / dup01 分别为 0.956 / 0.474 秒，glibc 为 1.842 / 0.829 秒，每题的退出码为 0，分别有一条和两条 TPASS，均在原 15 秒限额内。两份 LTP 脚本各回收 15/15 个子进程。独立 NX 用户进程探针在两套 BusyBox 下均验证 SIGSEGV。以上定向盘与原盘结果分开统计。
+
+### 复跑前八个脚本
+
+`LA_IMAGE`、`QEMU_LA` 和 `JUDGE` 分别指向上述原盘、原版二进制和固定提交的干净公开判分仓库。先按摘要核对输入。两个 ELF 分开构建，串行运行。宿主的 1250 秒只是收集上限，来宾 BASIC、BusyBox、Lua 各 60 秒，libctest 各 360 秒。
+
+```sh
+out=$(mktemp -d)
+make official-la LA_KERNEL="$out/default"
+make build-la FEATURES=official,ltp-job-groups,la-nx-guard \
+    LA_TARGET_DIR=target/la-guard-official LA_KERNEL="$out/guard"
+sha256sum "$LA_IMAGE" "$QEMU_LA" "$out/default" "$out/guard"
+export QEMU_LA
+python3 - "$out" "$LA_IMAGE" <<'PY'
+from pathlib import Path
+import os, subprocess, sys
+out, image = sys.argv[1:]
+cmd = ["timeout", "-k", "3", "1250", "sh", "scripts/qemu-la.sh",
+       "-drive", f"file={image},format=raw,if=none,id=d0,readonly=on",
+       "-device", "virtio-blk-pci,drive=d0,disable-legacy=on"]
+for mode in ("default", "guard"):
+    env = dict(os.environ, KERNEL_LA=str(Path(out) / mode))
+    with (Path(out) / (mode + ".log")).open("xb") as log, subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env) as run:
+        for line in run.stdout:
+            log.write(line)
+            if line.strip() == b"[contest] running /musl/iozone_testcode.sh":
+                run.terminate()
+                break
+        else:
+            raise SystemExit(f"{mode}: missing iozone boundary")
+PY
+python3 scripts/check_la_nx_prefix.py --judge "$JUDGE" \
+    "$out/default.log" "$out/guard.log" > "$out/comparison.json"
+```
+
+检查器只比较这八项，要求只读设备、按序启动、脚本退出 0、完整分组、非空判分、旧通过项保留且没有新增异常码计数。当前预期非零退出，查看 JSON 的 `failures`。后续即使返回 0 也仍需另验调度、LTP、取指保护与整盘关机。
 
 ## 早期对照实验与取指卡死原因
 
