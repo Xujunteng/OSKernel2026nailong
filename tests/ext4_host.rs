@@ -4396,6 +4396,54 @@ fn preadv2_and_pwritev2_support_rwf_flags_and_append_semantics() {
 }
 
 #[test]
+fn epoll_edges_follow_the_watched_object_not_unrelated_writes() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    let ep = call(20, [0; 6]) as usize;
+    let outer = call(20, [0; 6]) as usize;
+    let counter = call(19, [0; 6]) as usize;
+    assert_eq!(call(59, [64, 0, 0, 0, 0, 0]), 0);
+    let fd = |at: usize| {
+        USER.with_borrow(|u| i32::from_le_bytes(u[at..at + 4].try_into().unwrap()) as usize)
+    };
+    let (rd, wr) = (fd(64), fd(68));
+    let tag = || USER.with_borrow(|u| u64::from_le_bytes(u[136..144].try_into().unwrap()));
+    HostUser::store(80, &1u64.to_ne_bytes()).unwrap();
+    for (target, watched, events) in [
+        (outer, ep, 1u32),
+        (ep, rd, 1 | 1 << 31),
+        (ep, counter, 1 | 1 << 31),
+    ] {
+        HostUser::store(32, &events.to_ne_bytes()).unwrap();
+        HostUser::store(40, &(watched as u64).to_ne_bytes()).unwrap();
+        assert_eq!(call(21, [target, 1, watched, 32, 0, 0]), 0);
+    }
+    let wait = [ep, 128, 4, 0, 0, 0];
+    assert_eq!(call(64, [wr, 80, 1, 0, 0, 0]), 1);
+    assert_eq!(call(22, [outer, 128, 4, 0, 0, 0]), 1);
+    assert_eq!(call(22, wait), 1);
+    assert_eq!(tag(), rd as u64);
+    assert_eq!(call(22, wait), 0);
+    // Both objects stay readable. Only the source of the new edge is reported.
+    for (writer, len, expected) in [(counter, 8, counter), (wr, 1, rd), (counter, 8, counter)] {
+        assert_eq!(call(64, [writer, 80, len, 0, 0, 0]), len as isize);
+        assert_eq!(call(22, wait), 1);
+        assert_eq!(tag(), expected as u64);
+        assert_eq!(call(22, wait), 0);
+        assert_eq!(call(22, [outer, 128, 4, 0, 0, 0]), 0);
+    }
+    // A replacement opened under the old number must not inherit its watch.
+    assert_eq!(call(57, [counter, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(19, [1, 0, 0, 0, 0, 0]), counter as isize);
+    assert_eq!(call(22, wait), 0);
+}
+
+#[test]
 fn epoll_ctl_level_edge_oneshot_nesting_and_procfs_views() {
     use vfs::User;
     let mut image = sample();

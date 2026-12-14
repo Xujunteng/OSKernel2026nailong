@@ -111,6 +111,7 @@ impl Event {
 }
 
 struct Instance {
+    read_epoch: u64,
     used: bool,
     next_wd: i32,
     watches: Vec<Watch>,
@@ -121,6 +122,7 @@ impl Instance {
     const EMPTY: Self = Self {
         used: false,
         next_wd: 1,
+        read_epoch: 0,
         watches: Vec::new(),
         queue: VecDeque::new(),
     };
@@ -137,6 +139,7 @@ impl Instance {
                 .is_none_or(|back| back.mask != IN_Q_OVERFLOW)
             {
                 let _ = self.queue.try_reserve(1);
+                self.read_epoch = self.read_epoch.wrapping_add(1);
                 self.queue.push_back(Event {
                     wd: -1,
                     mask: IN_Q_OVERFLOW,
@@ -150,6 +153,7 @@ impl Instance {
         if self.queue.try_reserve(1).is_err() {
             return false;
         }
+        self.read_epoch = self.read_epoch.wrapping_add(1);
         self.queue.push_back(event);
         true
     }
@@ -220,6 +224,10 @@ impl Inotifies {
             .watch_count
             .saturating_sub(self.slots[index].watches.len());
         self.slots[index] = Instance::EMPTY;
+    }
+
+    pub(super) fn read_epoch(&self, index: usize) -> u64 {
+        self.slots[index].read_epoch
     }
 
     pub(super) fn events(&self, index: usize) -> (u16, u16) {
@@ -430,7 +438,6 @@ impl FileState {
         });
         self.pipes.generation = self.pipes.generation.wrapping_add(1);
         self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
-        self.pipes.write_generation = self.pipes.write_generation.wrapping_add(1);
         if super::overlay::contains(watched_inode) {
             self.collect_overlay(watched_inode);
         }
@@ -541,7 +548,6 @@ impl FileState {
         if emitted {
             self.pipes.generation = self.pipes.generation.wrapping_add(1);
             self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
-            self.pipes.write_generation = self.pipes.write_generation.wrapping_add(1);
         }
     }
 
@@ -640,7 +646,6 @@ impl FileState {
         if self.inotifies.ignore_inode(inode, IN_DELETE_SELF) {
             self.pipes.generation = self.pipes.generation.wrapping_add(1);
             self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
-            self.pipes.write_generation = self.pipes.write_generation.wrapping_add(1);
         }
     }
 
@@ -678,7 +683,6 @@ impl FileState {
         if emitted {
             self.pipes.generation = self.pipes.generation.wrapping_add(1);
             self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
-            self.pipes.write_generation = self.pipes.write_generation.wrapping_add(1);
         }
     }
 }

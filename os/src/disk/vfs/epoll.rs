@@ -37,7 +37,18 @@ pub(super) struct EpollEntry {
     pub(super) data: u64,
     disabled: bool,
     last_ready: u32,
-    last_write_gen: u64,
+    last_read_epoch: u64,
+}
+
+impl EpollEntry {
+    // poll/select and an outer epoll must see the same pending events as
+    // epoll_wait, without consuming them.
+    fn pending(&self, current: u32, epoch: u64) -> bool {
+        current != 0
+            && (self.events & EPOLLET == 0
+                || current & !self.last_ready != 0
+                || (current & EPOLLIN != 0 && self.last_read_epoch != epoch))
+    }
 }
 
 struct Instance {
@@ -212,7 +223,7 @@ impl FileState {
                     data,
                     disabled: false,
                     last_ready: 0,
-                    last_write_gen: 0,
+                    last_read_epoch: 0,
                 });
             }
             EPOLL_CTL_MOD => {
@@ -225,7 +236,7 @@ impl FileState {
                 instance.entries[idx].data = data;
                 instance.entries[idx].disabled = false;
                 instance.entries[idx].last_ready = 0;
-                instance.entries[idx].last_write_gen = 0;
+                instance.entries[idx].last_read_epoch = 0;
             }
             EPOLL_CTL_DEL => {
                 let idx = pos.ok_or(ENOENT)?;
@@ -313,27 +324,38 @@ impl FileState {
         max_parent
     }
 
+    // Readiness wakeups are global hints. Only activity on the watched
+    // queue can retrigger EPOLLIN while that queue remains readable.
+    fn epoll_read_epoch(&self, entry: &EpollEntry) -> u64 {
+        if entry.events & EPOLLET == 0 {
+            return 0;
+        }
+        match self.files[entry.open_slot].map(|file| file.object) {
+            Some(Object::PipeRead(index)) => self.pipes.read_epoch(index),
+            Some(Object::Fifo(end)) => self.pipes.read_epoch(end.queue),
+            Some(Object::UnixStream(stream)) => self.pipes.read_epoch(stream.receive),
+            Some(Object::EventFd(index)) => self.eventfds.read_epoch(index),
+            Some(Object::Inotify(index)) => self.inotifies.read_epoch(index),
+            Some(Object::TimerFd(index)) => self.timerfds.read_epoch(index),
+            _ => 0,
+        }
+    }
+
     pub(super) fn epoll_events(&self, index: usize, depth: u8) -> (u16, u16, bool) {
         if depth > EP_MAX_NESTS {
             return (0, 0, false);
         }
-        let entries: Vec<(usize, u32, bool)> = self.epolls.borrow().slots[index]
-            .entries
-            .iter()
-            .map(|e| (e.open_slot, e.events, e.disabled))
-            .collect();
+        let epolls = self.epolls.borrow();
         let mut has_network = false;
         let mut ready_any = false;
-        for (open_slot, events, disabled) in entries {
-            if disabled {
+        for entry in &epolls.slots[index].entries {
+            if entry.disabled {
                 continue;
             }
-            if let Some((ready, always, net)) = self.slot_events(open_slot, depth + 1) {
+            if let Some((ready, always, net)) = self.slot_events(entry.open_slot, depth + 1) {
                 has_network |= net;
-                let mask = ((events as u16) & ready) | always;
-                if mask != 0 {
-                    ready_any = true;
-                }
+                let mask = u32::from(((entry.events as u16) & ready) | always);
+                ready_any |= entry.pending(mask, self.epoll_read_epoch(entry));
             }
         }
         let out = if ready_any { POLLIN | POLLRDNORM } else { 0 };
@@ -358,16 +380,10 @@ impl FileState {
         if !U::check(events_ptr, total_bytes, true) {
             return Err(EFAULT);
         }
-        let write_gen = self.pipes.write_generation;
-        let snapshot: Vec<EpollEntry> = self.epolls.borrow().slots[ep_index].entries.clone();
-        let start = {
-            let cursor = self.epolls.borrow().slots[ep_index].cursor;
-            if snapshot.is_empty() {
-                0
-            } else {
-                cursor % snapshot.len()
-            }
-        };
+        let epolls = self.epolls.borrow();
+        let instance = &epolls.slots[ep_index];
+        let snapshot = &instance.entries;
+        let start = instance.cursor % snapshot.len().max(1);
         let mut out_count = 0usize;
         let mut has_network = false;
         let mut updates: Vec<(usize, Option<bool>, u32, u64)> = Vec::new();
@@ -383,19 +399,11 @@ impl FileState {
             };
             has_network |= net;
             let current = u32::from(((entry.events as u16) & ready) | always);
-            if entry.events & EPOLLET != 0 {
-                if current == 0 {
-                    if entry.last_ready != 0 {
-                        updates.push((idx, None, 0, entry.last_write_gen));
-                    }
-                    continue;
+            let write_gen = self.epoll_read_epoch(&entry);
+            if !entry.pending(current, write_gen) {
+                if current == 0 && entry.events & EPOLLET != 0 && entry.last_ready != 0 {
+                    updates.push((idx, None, 0, write_gen));
                 }
-                let newly_set = current & !entry.last_ready;
-                let new_write = (current & EPOLLIN != 0) && entry.last_write_gen != write_gen;
-                if newly_set == 0 && !new_write {
-                    continue;
-                }
-            } else if current == 0 {
                 continue;
             }
             if out_count < maxevents {
@@ -410,6 +418,7 @@ impl FileState {
                 updates.push((idx, disable, current, write_gen));
             }
         }
+        drop(epolls);
         if !updates.is_empty() || last_delivered.is_some() {
             let mut epolls = self.epolls.borrow_mut();
             let inst = &mut epolls.slots[ep_index];
@@ -419,7 +428,7 @@ impl FileState {
                         entry.disabled = d;
                     }
                     entry.last_ready = last_ready;
-                    entry.last_write_gen = wg;
+                    entry.last_read_epoch = wg;
                 }
             }
             if let Some(last) = last_delivered

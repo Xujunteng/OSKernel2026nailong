@@ -74,6 +74,7 @@ fn clock_now_ns(clockid: i32) -> u64 {
 
 #[derive(Clone, Copy)]
 struct Slot {
+    read_epoch: u64,
     used: bool,
     clockid: i32,
     armed: bool,
@@ -90,6 +91,7 @@ impl Slot {
         deadline_ns: 0,
         interval_ns: 0,
         ticks: 0,
+        read_epoch: 0,
     };
 
     fn pending_ticks(&self, now_ns: u64) -> u64 {
@@ -160,12 +162,17 @@ impl TimerFds {
             deadline_ns: 0,
             interval_ns: 0,
             ticks: 0,
+            read_epoch: 0,
         };
         Ok(index)
     }
 
     pub(super) fn close(&mut self, index: usize) {
         self.slots[index] = Slot::EMPTY;
+    }
+
+    pub(super) fn read_epoch(&self, index: usize) -> u64 {
+        self.slots[index].read_epoch
     }
 
     pub(super) fn events(&self, index: usize) -> (u16, u16) {
@@ -322,7 +329,7 @@ impl FileState {
         }
         self.pipes.generation = self.pipes.generation.wrapping_add(1);
         self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
-        self.pipes.write_generation = self.pipes.write_generation.wrapping_add(1);
+        slot.read_epoch = slot.read_epoch.wrapping_add(1);
         Ok(0)
     }
 
@@ -360,7 +367,10 @@ impl FileState {
             });
         }
         U::store(ptr, &ticks.to_le_bytes())?;
-        self.timerfds.slots[index].ticks = 0;
+        // A periodic timer can expire again between two epoll waits.
+        let slot = &mut self.timerfds.slots[index];
+        slot.ticks = 0;
+        slot.read_epoch = slot.read_epoch.wrapping_add(1);
         self.pipes.generation = self.pipes.generation.wrapping_add(1);
         self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
         Ok(8)

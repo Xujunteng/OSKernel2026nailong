@@ -19,6 +19,7 @@ pub(super) const DEFAULT_CAPACITY: usize = 16 * BLOCK;
 const MAX_CAPACITY: usize = 32 << 20;
 
 struct Queue {
+    read_epoch: u64,
     members: u16,
     fifo: Option<Fifo>,
     readers: u16,
@@ -35,6 +36,7 @@ struct Queue {
 impl Queue {
     const EMPTY: Self = Self {
         members: 0,
+        read_epoch: 0,
         fifo: None,
         readers: 0,
         writers: 0,
@@ -79,7 +81,6 @@ pub(super) struct Pipes {
     // Poll observes readiness, including close and peer reset, rather than
     // each successful transfer while the same endpoint remains ready.
     pub(super) poll_generation: u64,
-    pub(super) write_generation: u64,
 }
 
 pub(super) enum IoError {
@@ -101,7 +102,6 @@ impl Pipes {
             queues: [const { Queue::EMPTY }; SLOTS],
             generation: 0,
             poll_generation: 0,
-            write_generation: 0,
         }
     }
 
@@ -138,6 +138,10 @@ impl Pipes {
         queue.head_off = 0;
         queue.count = 0;
         queue.packets.clear();
+    }
+
+    pub(super) fn read_epoch(&self, index: usize) -> u64 {
+        self.queues[index].read_epoch
     }
 
     pub(super) fn capacity(&self, index: usize) -> usize {
@@ -303,7 +307,7 @@ impl Pipes {
         }
         self.generation = self.generation.wrapping_add(1);
         self.poll_generation = self.poll_generation.wrapping_add(1);
-        self.write_generation = self.write_generation.wrapping_add(1);
+        queue.read_epoch = queue.read_epoch.wrapping_add(1);
     }
 
     pub(super) fn fifo_events(&self, end: FifoEnd) -> (u16, u16) {
@@ -346,7 +350,7 @@ impl Pipes {
             if *count == 0 {
                 self.generation = self.generation.wrapping_add(1);
                 self.poll_generation = self.poll_generation.wrapping_add(1);
-                self.write_generation = self.write_generation.wrapping_add(1);
+                queue.read_epoch = queue.read_epoch.wrapping_add(1);
             }
         }
         queue.members -= 1;
@@ -368,7 +372,7 @@ impl Pipes {
             *count = 0;
             self.generation = self.generation.wrapping_add(1);
             self.poll_generation = self.poll_generation.wrapping_add(1);
-            self.write_generation = self.write_generation.wrapping_add(1);
+            queue.read_epoch = queue.read_epoch.wrapping_add(1);
         }
     }
 
@@ -598,7 +602,7 @@ impl Pipes {
             self.poll_generation = self.poll_generation.wrapping_add(1);
         }
         self.generation = self.generation.wrapping_add(1);
-        self.write_generation = self.write_generation.wrapping_add(1);
+        queue.read_epoch = queue.read_epoch.wrapping_add(1);
         Ok(count)
     }
 
