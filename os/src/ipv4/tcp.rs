@@ -3,8 +3,8 @@
 //! A listener owns passive handshake slots. Accept transfers an established
 //! slot intact, including data the peer sent before the application accepted.
 use super::{
-    Endpoint, FIRST_PORT, LOCAL, MAX_SOCKETS, NIC, Network, Result, SocketId, UNBOUND, WILDCARD,
-    endpoint, now, with,
+    BufferSizes, Endpoint, FIRST_PORT, LOCAL, MAX_SOCKETS, NIC, Network, Result, SocketId, UNBOUND,
+    WILDCARD, endpoint, now, with,
 };
 use alloc::vec::Vec;
 use smoltcp::{
@@ -14,7 +14,8 @@ use smoltcp::{
     wire::IpEndpoint,
 };
 
-pub(crate) const RING: usize = 8192;
+const RING: usize = 8192;
+const MAX_RING: usize = 32 * 1024;
 const MAX_BACKLOG: usize = 8;
 const CONNECT_LIMIT_MS: i64 = 30_000;
 const EAGAIN: isize = -11;
@@ -49,6 +50,7 @@ struct Descriptor {
     pending_error: i32,
     reuse_address: bool,
     nodelay: bool,
+    buffers: BufferSizes,
 }
 impl Descriptor {
     fn fresh(id: SocketId) -> Self {
@@ -63,6 +65,7 @@ impl Descriptor {
             pending_error: 0,
             reuse_address: false,
             nodelay: false,
+            buffers: BufferSizes::new(RING),
         }
     }
 }
@@ -82,14 +85,14 @@ impl Table {
         self.entries.len()
     }
 }
-fn tcp_socket(nodelay: bool) -> Result<tcp::Socket<'static>> {
-    fn buffer() -> Result<tcp::SocketBuffer<'static>> {
+fn tcp_socket(nodelay: bool, sizes: BufferSizes) -> Result<tcp::Socket<'static>> {
+    fn buffer(bytes: usize) -> Result<tcp::SocketBuffer<'static>> {
         let mut data = Vec::new();
-        data.try_reserve_exact(RING).map_err(|_| ENOBUFS)?;
-        data.resize(RING, 0);
+        data.try_reserve_exact(bytes).map_err(|_| ENOBUFS)?;
+        data.resize(bytes, 0);
         Ok(tcp::SocketBuffer::new(data))
     }
-    let mut s = tcp::Socket::new(buffer()?, buffer()?);
+    let mut s = tcp::Socket::new(buffer(sizes.rx)?, buffer(sizes.tx)?);
     // The cooperative polling path acknowledges received data promptly.
     // TCP_NODELAY independently controls coalescing of small writes.
     s.set_ack_delay(None);
@@ -216,7 +219,8 @@ impl Network {
             let h = self.tcp.closing[i].handle;
             if self.sock(h).state() == State::Closed {
                 self.remove(h);
-                self.tcp.closing.swap_remove(i);
+                // Preserve retirement order for bounded TIME_WAIT retention.
+                self.tcp.closing.remove(i);
             }
         }
     }
@@ -261,8 +265,10 @@ impl Network {
         self.tcp.entries[index].local = addr;
         Ok(())
     }
-    fn passive(&mut self, device: Device, local: Endpoint, nodelay: bool) -> Result<Handle> {
-        let mut s = tcp_socket(nodelay)?;
+    fn passive(&mut self, device: Device, index: usize) -> Result<Handle> {
+        let listener = &self.tcp.entries[index];
+        let local = listener.local;
+        let mut s = tcp_socket(listener.nodelay, listener.buffers)?;
         s.listen(local.listen()).map_err(|_| -22isize)?;
         Ok(self.install(device, s))
     }
@@ -284,7 +290,6 @@ impl Network {
         }) {
             return Err(-98);
         }
-        let nodelay = self.tcp.entries[index].nodelay;
         let target = backlog.clamp(1, MAX_BACKLOG);
         let mut new = Vec::new();
         new.try_reserve(2 * target).map_err(|_| ENOBUFS)?;
@@ -299,7 +304,7 @@ impl Network {
                 _ => 0,
             };
             for _ in existing..target {
-                match self.passive(device, local, nodelay) {
+                match self.passive(device, index) {
                     Ok(h) => new.push(h),
                     Err(e) => {
                         for h in new {
@@ -344,11 +349,7 @@ impl Network {
         let id = self.new_id()?;
         self.tcp.entries.try_reserve(1).map_err(|_| ENOBUFS)?;
         let new = if refill {
-            Some(self.passive(
-                h.device,
-                self.tcp.entries[i].local,
-                self.tcp.entries[i].nodelay,
-            )?)
+            Some(self.passive(h.device, i)?)
         } else {
             None
         };
@@ -365,6 +366,7 @@ impl Network {
         accepted.peer = Some(peer);
         accepted.reuse_address = self.tcp.entries[i].reuse_address;
         accepted.nodelay = self.tcp.entries[i].nodelay;
+        accepted.buffers = self.tcp.entries[i].buffers;
         self.sock_mut(h).set_nagle_enabled(!accepted.nodelay);
         accepted.phase = Phase::Stream(h);
         self.tcp.entries.push(accepted);
@@ -414,7 +416,8 @@ impl Network {
         }) {
             return Err(-99);
         }
-        let mut s = tcp_socket(self.tcp.entries[i].nodelay)?;
+        let e = &self.tcp.entries[i];
+        let mut s = tcp_socket(e.nodelay, e.buffers)?;
         s.set_timeout(Some(Duration::from_millis(CONNECT_LIMIT_MS as u64)));
         let iface = match device {
             Device::Local => &mut self.iface,
@@ -457,6 +460,24 @@ impl Network {
             Phase::Connecting { .. } => Err(EAGAIN),
             Phase::Failed(e) => Err(-(e as isize)),
             _ => Err(ENOTCONN),
+        }
+    }
+    // Larger rings must not let detached loopback TIME_WAIT sockets consume
+    // the heap needed by accept. Keep the old 32 x 2 x 8 KiB budget, counting
+    // buddy allocator blocks. Never evict a stream still flushing data or FIN.
+    fn trim_local_time_wait(&mut self) {
+        let mut bytes = 0;
+        for i in (0..self.tcp.closing.len()).rev() {
+            let h = self.tcp.closing[i].handle;
+            if h.device != Device::Local || self.sock(h).state() != State::TimeWait {
+                continue;
+            }
+            let s = self.sock(h);
+            bytes += s.recv_capacity().next_power_of_two() + s.send_capacity().next_power_of_two();
+            if bytes > MAX_SOCKETS * 2 * RING {
+                self.tcp.closing.remove(i);
+                self.remove(h);
+            }
         }
     }
     fn retire(&mut self, h: Handle, local: Endpoint, reuse: bool) {
@@ -505,6 +526,7 @@ impl Network {
             _ => {}
         }
         self.pump();
+        self.trim_local_time_wait();
     }
     pub(super) fn reset_tcp(&mut self) {
         while let Some(e) = self.tcp.entries.pop() {
@@ -530,6 +552,23 @@ pub(crate) fn set_reuse_address(id: SocketId, enable: bool) -> Result<()> {
     with(|n| {
         let i = n.tcp_index(id)?;
         n.tcp.entries[i].reuse_address = enable;
+        Ok(())
+    })
+}
+pub(crate) fn buffer_capacity(id: SocketId, send: bool) -> Result<usize> {
+    with(|n| Ok(n.tcp.entries[n.tcp_index(id)?].buffers.get(send)))
+}
+pub(crate) fn set_buffer_capacity(id: SocketId, send: bool, bytes: usize) -> Result<()> {
+    with(|n| {
+        let i = n.tcp_index(id)?;
+        let e = &mut n.tcp.entries[i];
+        let size = bytes.min(MAX_RING);
+        // smoltcp borrows fixed rings through the handshake and data phase.
+        // Never replace a live TCP socket and lose queued bytes or state.
+        if !matches!(e.phase, Phase::Fresh | Phase::Failed(_)) && e.buffers.get(send) != size {
+            return Err(-16); // EBUSY
+        }
+        e.buffers.set(send, size);
         Ok(())
     })
 }

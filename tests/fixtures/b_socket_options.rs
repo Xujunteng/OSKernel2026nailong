@@ -35,6 +35,8 @@ const SOCK_STREAM: usize = 1;
 const SOCK_DGRAM: usize = 2;
 const SOL_SOCKET: usize = 1;
 const REUSE: usize = 2;
+const SNDBUF: usize = 7;
+const RCVBUF: usize = 8;
 const TCP: usize = 6;
 const NODELAY: usize = 1;
 
@@ -88,6 +90,24 @@ fn close(fd: usize) {
     expect(sys(57, [fd, 0, 0, 0, 0, 0]), 0, 3);
 }
 
+fn buffer_limits() {
+    for kind in [SOCK_STREAM, SOCK_DGRAM] {
+        let fd = socket(kind);
+        let limit = if kind == SOCK_STREAM { 32768 } else { 65507 };
+        let initial = get(fd, SOL_SOCKET, RCVBUF);
+        expect(sys(208, [fd, SOL_SOCKET, SNDBUF, 0, 3, 0]), -22, 39);
+        expect(sys(208, [fd, SOL_SOCKET, RCVBUF, 0, 4, 0]), -14, 40);
+        expect(set(fd, SOL_SOCKET, SNDBUF, i32::MAX), 0, 41);
+        expect(get(fd, SOL_SOCKET, SNDBUF), limit, 42);
+        expect(get(fd, SOL_SOCKET, RCVBUF), initial, 43);
+        expect(set(fd, SOL_SOCKET, RCVBUF, 0), 0, 44);
+        expect(get(fd, SOL_SOCKET, RCVBUF), 2304, 45);
+        expect(set(fd, SOL_SOCKET, SNDBUF, 0), 0, 46);
+        expect(get(fd, SOL_SOCKET, SNDBUF), 4608, 47);
+        close(fd);
+    }
+}
+
 fn tcp_options() {
     let a = socket(SOCK_STREAM);
     let b = socket(SOCK_STREAM);
@@ -98,6 +118,8 @@ fn tcp_options() {
     expect(addr_call(200, b, 23230), -98, 8);
     expect(set(b, SOL_SOCKET, REUSE, 1), 0, 9);
     expect(addr_call(200, b, 23230), 0, 10);
+    expect(set(a, SOL_SOCKET, SNDBUF, 6000), 0, 48);
+    expect(set(a, SOL_SOCKET, RCVBUF, 16000), 0, 49);
     expect(sys(201, [a, 4, 0, 0, 0, 0]), 0, 11);
     expect(sys(201, [b, 4, 0, 0, 0, 0]), -98, 12);
     expect(sys(208, [a, SOL_SOCKET, REUSE, 0, 3, 0]), -22, 13);
@@ -117,12 +139,70 @@ fn tcp_options() {
     expect(get(accepted, SOL_SOCKET, REUSE), 1, 21);
     expect(set(accepted, TCP, NODELAY, 0), 0, 22);
     expect(get(a, TCP, NODELAY), 1, 23);
-    if get(accepted, SOL_SOCKET, 7) <= 0 || get(accepted, SOL_SOCKET, 8) <= 0 {
-        finish(24)
-    }
+    expect(get(accepted, SOL_SOCKET, SNDBUF), 12000, 24);
+    expect(get(accepted, SOL_SOCKET, RCVBUF), 32000, 50);
+    expect(get(client, SOL_SOCKET, SNDBUF), 8192, 51);
+    // A single write fills the accepted TX ring before the next poll.
+    static PAYLOAD: [u8; 13000] = [42; 13000];
+    expect(
+        sys(
+            64,
+            [accepted, PAYLOAD.as_ptr() as usize, PAYLOAD.len(), 0, 0, 0],
+        ),
+        12000,
+        52,
+    );
+    expect(set(accepted, SOL_SOCKET, SNDBUF, 6000), 0, 53);
+    expect(set(accepted, SOL_SOCKET, SNDBUF, 3000), -16, 54);
+    let mut byte = 0u8;
+    expect(
+        sys(207, [client, (&raw mut byte) as usize, 1, 0x40, 0, 0]),
+        1,
+        55,
+    );
+    expect(byte as isize, 42, 56);
     close(client);
     close(accepted);
     close(a);
+}
+
+// Retired loopback connections must leave room for new handshakes, including
+// the replacement listen slot. Exercise both directions on each connection.
+fn repeated_connect() {
+    let listener = socket(SOCK_STREAM);
+    expect(set(listener, SOL_SOCKET, SNDBUF, 16000), 0, 76);
+    expect(set(listener, SOL_SOCKET, RCVBUF, 16000), 0, 77);
+    expect(addr_call(200, listener, 23234), 0, 78);
+    expect(sys(201, [listener, 4, 0, 0, 0, 0]), 0, 79);
+    for tag in 1u8..=40 {
+        let client = socket(SOCK_STREAM);
+        expect(set(client, SOL_SOCKET, SNDBUF, 16000), 0, 80);
+        expect(set(client, SOL_SOCKET, RCVBUF, 16000), 0, 81);
+        expect(addr_call(203, client, 23234), 0, 82);
+        let incoming = sys(202, [listener, 0, 0, 0, 0, 0]);
+        if incoming < 0 {
+            finish(83)
+        }
+        let child = incoming as usize;
+        expect(get(child, SOL_SOCKET, RCVBUF), 32000, 84);
+        for (sender, receiver) in [(client, child), (child, client)] {
+            let mut byte = 0u8;
+            expect(
+                sys(64, [sender, (&raw const tag) as usize, 1, 0, 0, 0]),
+                1,
+                85,
+            );
+            expect(
+                sys(63, [receiver, (&raw mut byte) as usize, 1, 0, 0, 0]),
+                1,
+                86,
+            );
+            expect(byte as isize, tag as isize, 87);
+        }
+        close(client);
+        close(child);
+    }
+    close(listener);
 }
 
 // The connected receiver and wildcard peer receiver share one local port.
@@ -135,6 +215,8 @@ fn udp_peer_routing() {
     let d = socket(SOCK_DGRAM);
     expect(set(a, SOL_SOCKET, REUSE, 1), 0, 25);
     expect(set(b, SOL_SOCKET, REUSE, 1), 0, 26);
+    expect(set(a, SOL_SOCKET, RCVBUF, 1500), 0, 57);
+    expect(set(d, SOL_SOCKET, SNDBUF, 2500), 0, 58);
     expect(addr_call(200, a, 23231), 0, 27);
     expect(addr_call(200, b, 23231), 0, 28);
     expect(addr_call(200, c, 23232), 0, 29);
@@ -153,6 +235,47 @@ fn udp_peer_routing() {
         );
         expect(buf as isize, tag as isize, 37);
     }
+    expect(get(a, SOL_SOCKET, RCVBUF), 3000, 59);
+    expect(get(d, SOL_SOCKET, SNDBUF), 5000, 60);
+    static DATA: [u8; 5001] = [55; 5001];
+    let ptr = DATA.as_ptr() as usize;
+    expect(sys(64, [d, ptr, 5001, 0, 0, 0]), -90, 61);
+    // A smaller connected receiver must not limit its wildcard neighbour.
+    expect(sys(64, [d, ptr, 5000, 0, 0, 0]), 5000, 62);
+    expect(
+        sys(207, [b, (&raw mut buf) as usize, 1, 0x60, 0, 0]),
+        5000,
+        63,
+    );
+    expect(buf as isize, 55, 64);
+    expect(sys(64, [c, ptr, 2000, 0, 0, 0]), 2000, 65);
+    expect(sys(64, [c, ptr, 2000, 0, 0, 0]), 2000, 66);
+    expect(
+        sys(207, [a, (&raw mut buf) as usize, 1, 0x60, 0, 0]),
+        2000,
+        67,
+    );
+    expect(
+        sys(207, [a, (&raw mut buf) as usize, 1, 0x60, 0, 0]),
+        -11,
+        68,
+    );
+    // Shrinking the queue preserves old data but limits further arrivals.
+    expect(sys(64, [d, ptr, 5000, 0, 0, 0]), 5000, 69);
+    expect(set(b, SOL_SOCKET, RCVBUF, 1500), 0, 70);
+    expect(sys(64, [d, ptr, 1, 0, 0, 0]), 1, 71);
+    expect(
+        sys(207, [b, (&raw mut buf) as usize, 1, 0x60, 0, 0]),
+        5000,
+        72,
+    );
+    expect(
+        sys(207, [b, (&raw mut buf) as usize, 1, 0x60, 0, 0]),
+        -11,
+        73,
+    );
+    expect(set(d, SOL_SOCKET, SNDBUF, 4000), 0, 74);
+    expect(sys(64, [d, ptr, 5001, 0, 0, 0]), 5001, 75);
     for fd in [a, b, c, d] {
         close(fd);
     }
@@ -160,8 +283,10 @@ fn udp_peer_routing() {
 
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
+    buffer_limits();
     tcp_options();
     udp_peer_routing();
+    repeated_connect();
     let pass = b"Socket options, bind conflicts and UDP peer selection verified\n";
     expect(
         sys(64, [1, pass.as_ptr() as usize, pass.len(), 0, 0, 0]),

@@ -50,7 +50,6 @@ impl Queue {
             };
             let Some(handle) = handle else { continue };
             let socket = set.get_mut::<datagram::Socket>(handle);
-            let capacity = socket.payload_recv_capacity();
             while let Ok((data, meta)) = socket.recv() {
                 let peer = endpoint(meta.endpoint);
                 let Some(IpAddress::Ipv4(dst)) = meta.local_address else {
@@ -67,6 +66,11 @@ impl Queue {
                     })
                     .max_by_key(|s| (s.peer.is_some(), s.local.addr != WILDCARD, s.id));
                 if let Some(target) = target {
+                    let capacity = if wire {
+                        target.buffers.rx.min(WIRE_BUFFER)
+                    } else {
+                        target.buffers.rx
+                    };
                     self.enqueue(target.id, peer, data, capacity);
                 }
             }
@@ -91,18 +95,18 @@ fn matching(socket: &mut datagram::Socket<'_>, peer: Option<Endpoint>) -> bool {
 }
 
 impl Network {
-    pub(super) fn drain_shared_port(&mut self, port: u16) {
-        if port == 0
-            || self
-                .descriptors
-                .iter()
-                .filter(|s| s.local.port == port)
-                .nth(1)
-                .is_none()
-        {
+    pub(super) fn route_datagrams(&mut self, port: u16) {
+        if port == 0 {
             return;
         }
-        self.drain_port(port);
+        // Shared ports and reduced receive budgets need per-recipient byte
+        // accounting. Leave the common single default queue in smoltcp.
+        let mut sockets = self.descriptors.iter().filter(|s| s.local.port == port);
+        if let Some(first) = sockets.next()
+            && (first.buffers.rx < UDP_MAX || sockets.next().is_some())
+        {
+            self.drain_port(port);
+        }
     }
 
     /// Bind must preserve ownership of datagrams that were already received
@@ -128,7 +132,7 @@ impl Network {
         } else {
             Ok(())
         };
-        self.drain_shared_port(socket.local.port);
+        self.route_datagrams(socket.local.port);
         if let Some(index) = self.received.0.iter().position(|m| m.owner == id) {
             return Ok(Ready::Queued(index));
         }

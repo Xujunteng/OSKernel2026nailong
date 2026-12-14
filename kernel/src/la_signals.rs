@@ -20,6 +20,8 @@ const UNMASKABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
 pub(crate) const SA_NOCLDSTOP: u64 = 1;
 pub(crate) const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_RESTART: u64 = 0x1000_0000;
+// Historical glibc flag. Linux accepts it without storing a disposition bit.
+const SA_INTERRUPT: u64 = 0x2000_0000;
 
 const fn bit(number: u32) -> u64 {
     1u64 << (number - 1)
@@ -377,7 +379,7 @@ impl Signals {
                 return error;
             }
             handler = u64::from_le_bytes(wire[..8].try_into().unwrap());
-            flags = u64::from_le_bytes(wire[8..16].try_into().unwrap());
+            flags = u64::from_le_bytes(wire[8..16].try_into().unwrap()) & !SA_INTERRUPT;
             mask = u64::from_le_bytes(wire[16..].try_into().unwrap()) & !UNMASKABLE;
             // Explicit SIGCHLD ignore and SA_NOCLDWAIT change child reaping.
             if flags & !(SA_RESTART | SA_ONSTACK | SA_NOCLDSTOP | 4 | 0x40000000 | 0x80000000) != 0
@@ -620,6 +622,20 @@ mod tests {
                 (info.pid, info.code, info.status),
                 (9, expected_code, expected_signal)
             );
+        }
+    }
+
+    #[test]
+    fn legacy_interrupt_is_ignored_without_changing_restart() {
+        let mut state = Signals::EMPTY;
+        let mut table = Actions::EMPTY;
+        for flags in [0, SA_RESTART] {
+            let act = action(0x4000, flags | SA_INTERRUPT, bit(14));
+            assert_eq!(install(&mut state, &mut table, 14, act), 0);
+            let saved = table.0[13];
+            assert_eq!(saved.flags, flags);
+            assert_eq!(saved.mask, bit(14));
+            assert_eq!(saved.handler, 0x4000);
         }
     }
 

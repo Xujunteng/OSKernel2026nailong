@@ -118,7 +118,7 @@ impl SocketFile {
                     Kind::Datagram => udp::reuse_address(self.id)?,
                 }),
                 SO_SNDBUF | SO_RCVBUF => match self.kind {
-                    Kind::Stream => tcp::RING as i32,
+                    Kind::Stream => tcp::buffer_capacity(self.id, name == SO_SNDBUF)? as i32,
                     Kind::Datagram => udp::buffer_capacity(self.id, name == SO_SNDBUF)? as i32,
                 },
                 3 => {
@@ -160,7 +160,7 @@ impl SocketFile {
         ptr: usize,
         size: usize,
     ) -> Result<()> {
-        if (level == SOL_SOCKET && name == SO_REUSEADDR)
+        if (level == SOL_SOCKET && matches!(name, SO_REUSEADDR | SO_SNDBUF | SO_RCVBUF))
             || (level == IPPROTO_TCP && name == TCP_NODELAY && self.kind == Kind::Stream)
         {
             if (size as i32) < 4 {
@@ -168,7 +168,19 @@ impl SocketFile {
             }
             let mut raw = [0; 4];
             U::load(ptr, &mut raw)?;
-            let enabled = i32::from_ne_bytes(raw) != 0;
+            let value = i32::from_ne_bytes(raw);
+            if level == SOL_SOCKET && matches!(name, SO_SNDBUF | SO_RCVBUF) {
+                let send = name == SO_SNDBUF;
+                // Linux accounts for packet overhead by doubling the request.
+                // Bound the unsigned request before converting it to a ring size.
+                let minimum = if send { 4608 } else { 2304 };
+                let bytes = (value as u32).saturating_mul(2).max(minimum) as usize;
+                return match self.kind {
+                    Kind::Stream => tcp::set_buffer_capacity(self.id, send, bytes),
+                    Kind::Datagram => udp::set_buffer_capacity(self.id, send, bytes),
+                };
+            }
+            let enabled = value != 0;
             return match (level, self.kind) {
                 (IPPROTO_TCP, _) => tcp::set_nodelay(self.id, enabled),
                 (_, Kind::Stream) => tcp::set_reuse_address(self.id, enabled),

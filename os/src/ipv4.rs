@@ -27,6 +27,7 @@ const NIC: [u8; 4] = [10, 0, 2, 15]; // QEMU user networking default guest addre
 const WILDCARD: [u8; 4] = [0; 4];
 const UDP_MAX: usize = 65_535 - 20 - 8;
 const WIRE_MAX: usize = 1500 - 20 - 8;
+const WIRE_BUFFER: usize = 2 * WIRE_MAX;
 const FIRST_PORT: u16 = 49152;
 const MAX_SOCKETS: usize = 32;
 pub(crate) type SocketId = usize;
@@ -88,6 +89,33 @@ fn buffer(capacity: usize) -> Result<datagram::PacketBuffer<'static>> {
         bytes,
     ))
 }
+
+#[derive(Clone, Copy)]
+struct BufferSizes {
+    rx: usize,
+    tx: usize,
+}
+impl BufferSizes {
+    fn new(bytes: usize) -> Self {
+        Self {
+            rx: bytes,
+            tx: bytes,
+        }
+    }
+    fn get(self, send: bool) -> usize {
+        if send { self.tx } else { self.rx }
+    }
+    fn set(&mut self, send: bool, bytes: usize) {
+        if send {
+            self.tx = bytes;
+        } else {
+            self.rx = bytes;
+        }
+    }
+}
+
+// smoltcp first selects a socket by address and port. Keep staging space
+// independent of the final recipient's limits until UDP peer selection.
 fn bound_socket(local: Endpoint, capacity: usize) -> Result<datagram::Socket<'static>> {
     let mut s = datagram::Socket::new(buffer(capacity)?, buffer(capacity)?);
     s.bind(local.listen()).map_err(|_| -22isize)?;
@@ -153,6 +181,7 @@ struct Socket {
     local: Endpoint,
     peer: Option<Endpoint>,
     reuse_address: bool,
+    buffers: BufferSizes,
     local_handle: Option<SocketHandle>,
     wire_handle: Option<SocketHandle>,
 }
@@ -220,6 +249,7 @@ impl Network {
             local: UNBOUND,
             peer: None,
             reuse_address: false,
+            buffers: BufferSizes::new(UDP_MAX),
             local_handle: None,
             wire_handle: None,
         });
@@ -227,7 +257,7 @@ impl Network {
     }
     fn close(&mut self, id: SocketId) {
         if let Ok(i) = self.slot(id) {
-            self.drain_shared_port(self.descriptors[i].local.port);
+            self.route_datagrams(self.descriptors[i].local.port);
             self.received.discard(id);
             let s = self.descriptors.swap_remove(i);
             if let Some(h) = s.local_handle {
@@ -277,7 +307,7 @@ impl Network {
         }
         let loop_socket = bound_socket(local, UDP_MAX)?;
         let wire_socket = if self.wire.is_some() && local.addr[0] != 127 {
-            Some(bound_socket(local, 2 * WIRE_MAX)?)
+            Some(bound_socket(local, WIRE_BUFFER)?)
         } else {
             None
         };
@@ -317,7 +347,7 @@ impl Network {
                 )?;
             }
         }
-        self.drain_shared_port(self.descriptors[index].local.port);
+        self.route_datagrams(self.descriptors[index].local.port);
         self.descriptors[index].peer = to.map(|mut e| {
             if e.addr == WILDCARD {
                 e.addr = LOCAL;
@@ -333,7 +363,7 @@ impl Network {
             to.addr = LOCAL;
         }
         let is_local = to.addr[0] == 127 || to.addr == NIC;
-        if data.len() > if is_local { UDP_MAX } else { WIRE_MAX } {
+        if data.len() > before.buffers.tx || (!is_local && data.len() > WIRE_MAX) {
             return Err(-90);
         }
         if !is_local && before.local.addr[0] == 127 {
@@ -363,13 +393,16 @@ impl Network {
             wire.sockets
                 .get_mut::<datagram::Socket>(s.wire_handle.ok_or(-101isize)?)
         };
+        if socket.send_queue() + data.len() > s.buffers.tx {
+            return Err(-11);
+        }
         socket.send_slice(data, meta).map_err(|e| match e {
             datagram::SendError::BufferFull => -11isize,
             datagram::SendError::Unaddressable => -22,
         })?;
         if is_local {
             self.poll_local(stamp);
-            self.drain_shared_port(to.port);
+            self.route_datagrams(to.port);
         } else {
             self.wire.as_mut().unwrap().poll(stamp)?;
         }
@@ -408,18 +441,25 @@ pub(crate) mod udp {
     pub(crate) fn buffer_capacity(id: SocketId, send: bool) -> Result<usize> {
         with(|n| {
             let s = n.get(id)?;
-            if let Some(h) = s.wire_handle
-                && s.peer.is_some_and(|p| p.addr[0] != 127 && p.addr != NIC)
+            let bytes = s.buffers.get(send);
+            if s.wire_handle.is_some() && s.peer.is_some_and(|p| p.addr[0] != 127 && p.addr != NIC)
             {
-                let socket = n.wire.as_ref().unwrap().sockets.get::<datagram::Socket>(h);
-                Ok(if send {
-                    socket.payload_send_capacity()
-                } else {
-                    socket.payload_recv_capacity()
-                })
+                Ok(bytes.min(WIRE_BUFFER))
             } else {
-                Ok(UDP_MAX)
+                Ok(bytes)
             }
+        })
+    }
+    pub(crate) fn set_buffer_capacity(id: SocketId, send: bool, bytes: usize) -> Result<()> {
+        with(|n| {
+            let i = n.slot(id)?;
+            let socket = n.descriptors[i];
+            // Account already received packets under their previous limit.
+            if !send && socket.local.port != 0 {
+                n.drain_port(socket.local.port);
+            }
+            n.descriptors[i].buffers.set(send, bytes.min(UDP_MAX));
+            Ok(())
         })
     }
     pub(crate) fn open() -> Result<SocketId> {
@@ -458,14 +498,15 @@ pub(crate) mod udp {
             n.poll_local(stamp);
             // A connected peer chooses the actual outbound interface. Unconnected
             // UDP sockets are writable if a datagram can be queued on either.
-            let local_ready = s
-                .local_handle
-                .is_none_or(|h| n.sockets.get::<datagram::Socket>(h).can_send());
+            let ready = |socket: &datagram::Socket<'_>| {
+                socket.can_send() && socket.send_queue() < s.buffers.tx
+            };
+            let local_ready = s.local_handle.is_none_or(|h| ready(n.sockets.get(h)));
             if s.peer.is_some_and(|p| p.addr[0] == 127 || p.addr == NIC) {
                 return local_ready;
             }
             let wire_ready = if let (Some(h), Some(w)) = (s.wire_handle, n.wire.as_mut()) {
-                w.poll(stamp).is_ok() && w.sockets.get::<datagram::Socket>(h).can_send()
+                w.poll(stamp).is_ok() && ready(w.sockets.get(h))
             } else {
                 false
             };
