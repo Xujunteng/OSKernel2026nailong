@@ -337,13 +337,19 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         let (result, before, after, truncation, lease_deadline, interest) =
             with_files(|files, fs| {
                 let before = files.pipe_generation();
-                if files.needs_proc_snapshot(id, args) {
-                    crate::task::disk_suite::usage::publish_proc_stats(files);
-                }
                 if let Some(pid) = files.proc_maps_request(id, args) {
+                    crate::task::disk_suite::usage::publish_proc_stats(files);
                     files.set_proc_maps(pid, crate::task::disk_suite::proc_maps(pid));
+                    files.mark_proc_fresh();
+                } else {
+                    files.begin_lazy_proc();
                 }
-                let result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
+                let mut result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
+                if files.take_needs_proc_retry() {
+                    crate::task::disk_suite::usage::publish_proc_stats(files);
+                    files.mark_proc_fresh();
+                    result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
+                }
                 let wait_rem_ns = if result.is_none() && matches!(id, 45 | 56) {
                     files
                         .next_lease_deadline_ns()

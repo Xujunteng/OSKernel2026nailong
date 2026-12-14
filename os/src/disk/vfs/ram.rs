@@ -324,6 +324,18 @@ struct XattrEntry {
     value: Vec<u8>,
 }
 
+const HASH_BUCKETS: usize = 512;
+const NO_NODE: u16 = u16::MAX;
+
+fn dentry_bucket(parent: u32, name: &[u8]) -> usize {
+    let mut hash = 0x811c_9dc5u32 ^ parent;
+    for &byte in name {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    (hash as usize) & (HASH_BUCKETS - 1)
+}
+
 struct Node {
     live: bool,
     linkable: bool,
@@ -334,6 +346,8 @@ struct Node {
     location: Dentry,
     mode: u16,
     links: u16,
+    live_children: u16,
+    linked_subdirs: u16,
     uid: u32,
     gid: u32,
     rdev: u32,
@@ -358,6 +372,8 @@ impl Node {
         location: Dentry::EMPTY,
         mode: 0,
         links: 0,
+        live_children: 0,
+        linked_subdirs: 0,
         uid: 0,
         gid: 0,
         rdev: 0,
@@ -526,7 +542,11 @@ struct MountLimit {
 pub(super) struct Ram {
     nodes: [Node; SLOTS],
     node_end: usize,
+    first_free: usize,
+    buckets: [u16; HASH_BUCKETS],
+    hash_next: [u16; SLOTS],
     aliases: Vec<Option<Alias>>,
+    alias_count: usize,
     mount_limits: [Option<MountLimit>; MAX_MOUNT_LIMITS],
     pool: PagePool,
     generation: u64,
@@ -538,12 +558,96 @@ impl Ram {
         Self {
             nodes: [const { Node::EMPTY }; SLOTS],
             node_end: 0,
+            first_free: 0,
+            buckets: [NO_NODE; HASH_BUCKETS],
+            hash_next: [NO_NODE; SLOTS],
             aliases: Vec::new(),
+            alias_count: 0,
             mount_limits: [None; MAX_MOUNT_LIMITS],
             pool: PagePool::new(pool),
             generation: 0,
             next_mapping_id: 0,
         }
+    }
+
+    fn index_insert(&mut self, index: usize) {
+        let loc = &self.nodes[index].location;
+        debug_assert!(loc.linked);
+        let bucket = dentry_bucket(loc.parent, loc.name());
+        self.hash_next[index] = self.buckets[bucket];
+        self.buckets[bucket] = index as u16;
+    }
+
+    fn index_remove(&mut self, index: usize) {
+        let loc = &self.nodes[index].location;
+        let bucket = dentry_bucket(loc.parent, loc.name());
+        let target = index as u16;
+        let mut cursor = self.buckets[bucket];
+        let mut prev = NO_NODE;
+        while cursor != NO_NODE {
+            let next = self.hash_next[usize::from(cursor)];
+            if cursor == target {
+                if prev == NO_NODE {
+                    self.buckets[bucket] = next;
+                } else {
+                    self.hash_next[usize::from(prev)] = next;
+                }
+                self.hash_next[index] = NO_NODE;
+                return;
+            }
+            prev = cursor;
+            cursor = next;
+        }
+    }
+
+    fn adjust_parent_counts(&mut self, parent: u32, live_delta: i32, subdir_delta: i32) {
+        if let Ok(idx) = Self::index(parent) {
+            let p = &mut self.nodes[idx];
+            p.live_children = (i32::from(p.live_children) + live_delta) as u16;
+            p.linked_subdirs = (i32::from(p.linked_subdirs) + subdir_delta) as u16;
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.buckets.fill(NO_NODE);
+        self.hash_next.fill(NO_NODE);
+        self.first_free = 0;
+        self.alias_count = 0;
+        for node in &mut self.nodes[..self.node_end] {
+            node.live_children = 0;
+            node.linked_subdirs = 0;
+        }
+        for index in 0..self.node_end {
+            if !self.nodes[index].live {
+                continue;
+            }
+            let parent = self.nodes[index].location.parent;
+            let linked = self.nodes[index].location.linked;
+            let is_dir = self.nodes[index].mode & 0xf000 == 0x4000;
+            if linked {
+                self.index_insert(index);
+            }
+            self.adjust_parent_counts(parent, 1, i32::from(linked && is_dir));
+        }
+        let mut alias_parents = Vec::new();
+        for alias in self.aliases.iter().flatten() {
+            self.alias_count += 1;
+            alias_parents.push(alias.location.parent);
+        }
+        for parent in alias_parents {
+            self.adjust_parent_counts(parent, 1, 0);
+        }
+    }
+
+    fn alloc_node_slot(&mut self) -> Result<usize> {
+        let rel = self.nodes[self.first_free..]
+            .iter()
+            .position(|node| !node.live)
+            .ok_or(ENOSPC)?;
+        let index = self.first_free + rel;
+        self.first_free = index + 1;
+        self.node_end = self.node_end.max(index + 1);
+        Ok(index)
     }
 
     pub(super) fn memory(&self) -> super::memory::MemoryPages {
@@ -566,11 +670,15 @@ impl Ram {
             .expect("file suite generation");
         self.pool.reset();
         self.aliases.clear();
+        self.alias_count = 0;
         self.mount_limits.fill(None);
         for node in &mut self.nodes[..self.node_end] {
             *node = Node::EMPTY;
         }
         self.node_end = 0;
+        self.first_free = 0;
+        self.buckets.fill(NO_NODE);
+        self.hash_next.fill(NO_NODE);
     }
 
     const fn inode(index: usize) -> u32 {
@@ -590,18 +698,28 @@ impl Ram {
     }
 
     pub(super) fn entry(&self, parent: u32, name: &[u8]) -> Option<Entry> {
-        let matches =
-            |entry: &Dentry| entry.linked && entry.parent == parent && entry.name() == name;
-        self.nodes[..self.node_end]
+        let mut cursor = self.buckets[dentry_bucket(parent, name)];
+        while cursor != NO_NODE {
+            let idx = usize::from(cursor);
+            let loc = &self.nodes[idx].location;
+            if loc.linked && loc.parent == parent && loc.name() == name {
+                return Some(Entry(idx));
+            }
+            cursor = self.hash_next[idx];
+        }
+        if self.alias_count == 0 {
+            return None;
+        }
+        self.aliases
             .iter()
-            .position(|node| matches(&node.location))
-            .map(Entry)
-            .or_else(|| {
-                self.aliases
-                    .iter()
-                    .position(|alias| alias.as_ref().is_some_and(|alias| matches(&alias.location)))
-                    .map(|index| Entry(index + SLOTS))
+            .position(|alias| {
+                alias.as_ref().is_some_and(|alias| {
+                    alias.location.linked
+                        && alias.location.parent == parent
+                        && alias.location.name() == name
+                })
             })
+            .map(|index| Entry(index + SLOTS))
     }
 
     pub(super) fn child(&self, parent: u32, name: &[u8]) -> Option<u32> {
@@ -649,12 +767,7 @@ impl Ram {
         self.check_parent(parent)?;
         let location = Dentry::new(parent, name)?;
         let mount = self.mount_root(parent);
-        let index = self
-            .nodes
-            .iter()
-            .position(|node| !node.live)
-            .ok_or(ENOSPC)?;
-        self.node_end = self.node_end.max(index + 1);
+        let index = self.alloc_node_slot()?;
         let node = &mut self.nodes[index];
         node.live = true;
         node.mount = mount;
@@ -662,6 +775,8 @@ impl Ram {
         node.mode = mode;
         node.links = 1;
         node.times = [now.unwrap_or_default(); 3];
+        self.index_insert(index);
+        self.adjust_parent_counts(parent, 1, i32::from(mode & 0xf000 == 0x4000));
         self.touch_times(parent, true, true, now);
         Ok(Self::inode(index))
     }
@@ -683,12 +798,7 @@ impl Ram {
         let mut location = Dentry::new(parent, b"#tmpfile")?;
         location.linked = false;
         let mount = self.mount_root(parent);
-        let index = self
-            .nodes
-            .iter()
-            .position(|node| !node.live)
-            .ok_or(ENOSPC)?;
-        self.node_end = self.node_end.max(index + 1);
+        let index = self.alloc_node_slot()?;
         let node = &mut self.nodes[index];
         node.live = true;
         node.linkable = linkable;
@@ -697,6 +807,7 @@ impl Ram {
         node.mode = 0o100000 | (mode & 0o7777);
         node.links = 0;
         node.times = [now.unwrap_or_default(); 3];
+        self.adjust_parent_counts(parent, 1, 0);
         Ok(Self::inode(index))
     }
 
@@ -709,12 +820,7 @@ impl Ram {
     ) -> Result<u32> {
         let mut location = Dentry::new(super::ext4::ROOT, name)?;
         location.linked = false;
-        let index = self
-            .nodes
-            .iter()
-            .position(|node| !node.live)
-            .ok_or(ENOSPC)?;
-        self.node_end = self.node_end.max(index + 1);
+        let index = self.alloc_node_slot()?;
         let node = &mut self.nodes[index];
         node.live = true;
         node.linkable = false;
@@ -1095,6 +1201,7 @@ impl Ram {
             }
         }
         self.trim_nodes();
+        self.rebuild_index();
     }
 
     pub(super) fn alloc_pipe_page(&mut self) -> Result<u16> {
@@ -1162,13 +1269,23 @@ impl Ram {
                 return Err(ENOENT);
             }
             let location = Dentry::new(parent, name)?;
-            let node = &mut self.nodes[Self::index(inode)?];
+            let idx = Self::index(inode)?;
+            let old_parent = self.nodes[idx].location.parent;
+            let is_dir = self.nodes[idx].mode & 0xf000 == 0x4000;
+            if old_parent != parent {
+                self.adjust_parent_counts(old_parent, -1, 0);
+                self.adjust_parent_counts(parent, 1, i32::from(is_dir));
+            } else if is_dir {
+                self.adjust_parent_counts(parent, 0, 1);
+            }
+            let node = &mut self.nodes[idx];
             node.location = location;
             node.links = 1;
             node.linkable = false;
             if let Some(now) = now {
                 node.times[2] = now;
             }
+            self.index_insert(idx);
             return Ok(());
         }
         let links = links.checked_add(1).ok_or(-31isize)?; // EMLINK
@@ -1176,13 +1293,16 @@ impl Ram {
             inode,
             location: Dentry::new(parent, name)?,
         };
-        let node = &mut self.nodes[Self::index(inode)?];
+        let idx = Self::index(inode)?;
         if let Some(slot) = self.aliases.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(alias);
         } else {
             self.aliases.try_reserve(1).map_err(|_| ENOSPC)?;
             self.aliases.push(Some(alias));
         }
+        self.alias_count += 1;
+        self.adjust_parent_counts(parent, 1, 0);
+        let node = &mut self.nodes[idx];
         node.links = links;
         if let Some(now) = now {
             node.times[2] = now;
@@ -1213,7 +1333,37 @@ impl Ram {
         if let Some(target) = replaced {
             self.detach(target)?;
         }
-        *self.entry_mut(entry) = location;
+        let Entry(idx) = entry;
+        if idx < SLOTS {
+            let old_linked = self.nodes[idx].location.linked;
+            let old_parent = self.nodes[idx].location.parent;
+            let is_dir = self.nodes[idx].mode & 0xf000 == 0x4000;
+            if old_linked {
+                self.index_remove(idx);
+            }
+            if old_parent != parent {
+                self.adjust_parent_counts(old_parent, -1, -i32::from(old_linked && is_dir));
+                self.adjust_parent_counts(parent, 1, i32::from(is_dir));
+            } else if !old_linked && is_dir {
+                self.adjust_parent_counts(parent, 0, 1);
+            }
+            self.nodes[idx].location = location;
+            self.index_insert(idx);
+        } else {
+            let old_parent = self.aliases[idx - SLOTS]
+                .as_ref()
+                .expect("live alias")
+                .location
+                .parent;
+            if old_parent != parent {
+                self.adjust_parent_counts(old_parent, -1, 0);
+                self.adjust_parent_counts(parent, 1, 0);
+            }
+            self.aliases[idx - SLOTS]
+                .as_mut()
+                .expect("live alias")
+                .location = location;
+        }
         Ok(())
     }
 
@@ -1228,10 +1378,51 @@ impl Ram {
     }
 
     pub(super) fn exchange(&mut self, source: Entry, target: Entry) {
+        if source == target {
+            return;
+        }
+        let Entry(s_idx) = source;
+        let Entry(t_idx) = target;
+        let s_dir = s_idx < SLOTS && self.nodes[s_idx].mode & 0xf000 == 0x4000;
+        let t_dir = t_idx < SLOTS && self.nodes[t_idx].mode & 0xf000 == 0x4000;
         let source_name = *self.entry_mut(source);
         let target_name = *self.entry_mut(target);
+        if s_idx < SLOTS && source_name.linked {
+            self.index_remove(s_idx);
+        }
+        if t_idx < SLOTS && target_name.linked {
+            self.index_remove(t_idx);
+        }
+        if source_name.parent != target_name.parent {
+            self.adjust_parent_counts(
+                source_name.parent,
+                -1,
+                -i32::from(source_name.linked && s_dir),
+            );
+            self.adjust_parent_counts(
+                target_name.parent,
+                1,
+                i32::from(target_name.linked && s_dir),
+            );
+            self.adjust_parent_counts(
+                target_name.parent,
+                -1,
+                -i32::from(target_name.linked && t_dir),
+            );
+            self.adjust_parent_counts(
+                source_name.parent,
+                1,
+                i32::from(source_name.linked && t_dir),
+            );
+        }
         *self.entry_mut(source) = target_name;
         *self.entry_mut(target) = source_name;
+        if s_idx < SLOTS && target_name.linked {
+            self.index_insert(s_idx);
+        }
+        if t_idx < SLOTS && source_name.linked {
+            self.index_insert(t_idx);
+        }
     }
 
     pub(super) fn entry_location(&self, Entry(index): Entry) -> (u32, &[u8], bool) {
@@ -1277,11 +1468,24 @@ impl Ram {
                 .expect("live alias")
                 .inode
         };
-        let location = self.entry_mut(entry);
-        if !location.linked {
-            return Err(ENOENT);
+        if index < SLOTS {
+            if !self.nodes[index].location.linked {
+                return Err(ENOENT);
+            }
+            self.index_remove(index);
+            let parent = self.nodes[index].location.parent;
+            let is_dir = self.nodes[index].mode & 0xf000 == 0x4000;
+            self.nodes[index].location.linked = false;
+            if is_dir {
+                self.adjust_parent_counts(parent, 0, -1);
+            }
+        } else {
+            let location = self.entry_mut(entry);
+            if !location.linked {
+                return Err(ENOENT);
+            }
+            location.linked = false;
         }
-        location.linked = false;
         self.nodes[Self::index(inode)?].links -= 1;
         Ok(())
     }
@@ -1294,6 +1498,8 @@ impl Ram {
         }
         let parent = entry.parent;
         *slot = None;
+        self.alias_count -= 1;
+        self.adjust_parent_counts(parent, -1, 0);
         Some(parent)
     }
 
@@ -1303,20 +1509,10 @@ impl Ram {
 
     pub(super) fn collect(&mut self, inode: u32) -> Option<u32> {
         let index = Self::index(inode).ok()?;
-        if self.nodes[..self.node_end]
-            .iter()
-            .any(|node| node.live && node.location.parent == inode)
-            || self
-                .aliases
-                .iter()
-                .flatten()
-                .any(|alias| alias.location.parent == inode)
-        {
-            return None;
-        }
         let node = &mut self.nodes[index];
         if !node.live
             || node.links != 0
+            || node.live_children != 0
             || node.mappings != 0
             || node
                 .pages
@@ -1330,6 +1526,8 @@ impl Ram {
             self.pool.free(page.slot);
         }
         *node = Node::EMPTY;
+        self.first_free = self.first_free.min(index);
+        self.adjust_parent_counts(parent, -1, 0);
         if index + 1 == self.node_end {
             self.trim_nodes();
         }
@@ -1347,7 +1545,7 @@ impl Ram {
         let node = self.get(inode)?;
         let is_dir = node.mode & 0xf000 == 0x4000;
         let links = if is_dir && node.location.linked {
-            2 + self.children(inode, 0).filter(|entry| entry.2 == 4).count() as u16
+            2 + node.linked_subdirs
         } else {
             node.links
         };

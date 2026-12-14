@@ -339,18 +339,25 @@ pub(crate) struct ExecIdentity {
     len: u8,
 }
 
+const EPROC_STALE: isize = -4095;
+const FD_WORDS: usize = MAX_FDS / 64;
+const _: () = assert!(FD_WORDS * 64 == MAX_FDS);
+
 struct FdTable {
+    used: [u64; FD_WORDS],
     inline: [Option<Fd>; INLINE_FDS],
     high: [Option<alloc::boxed::Box<[Option<Fd>; FD_CHUNK_SIZE]>>; HIGH_FD_CHUNKS],
 }
 
 impl FdTable {
     const EMPTY: Self = Self {
+        used: [0; FD_WORDS],
         inline: [None; INLINE_FDS],
         high: [const { None }; HIGH_FD_CHUNKS],
     };
 
     fn reset(&mut self) {
+        self.used.fill(0);
         self.inline.fill(None);
         self.high.fill(None);
     }
@@ -395,6 +402,7 @@ impl FdTable {
     }
 
     fn set_reserved(&mut self, fd: usize, value: Fd) {
+        self.used[fd >> 6] |= 1u64 << (fd & 63);
         if fd < INLINE_FDS {
             self.inline[fd] = Some(value);
         } else {
@@ -407,25 +415,22 @@ impl FdTable {
     }
 
     fn clear(&mut self, fd: usize, reclaim_empty: bool) -> Option<Fd> {
+        if fd >= MAX_FDS {
+            return None;
+        }
+        self.used[fd >> 6] &= !(1u64 << (fd & 63));
         if fd < INLINE_FDS {
             self.inline[fd].take()
-        } else if fd < MAX_FDS {
+        } else {
             let offset = fd - INLINE_FDS;
             let chunk_index = offset / FD_CHUNK_SIZE;
             let taken = self.high[chunk_index]
                 .as_deref_mut()
                 .and_then(|chunk| chunk[offset % FD_CHUNK_SIZE].take());
-            if reclaim_empty
-                && taken.is_some()
-                && self.high[chunk_index]
-                    .as_deref()
-                    .is_some_and(|chunk| chunk.iter().all(Option::is_none))
-            {
+            if reclaim_empty && taken.is_some() && self.used[1 + chunk_index] == 0 {
                 self.high[chunk_index] = None;
             }
             taken
-        } else {
-            None
         }
     }
 
@@ -434,30 +439,17 @@ impl FdTable {
         if minimum >= limit {
             return Err(EMFILE);
         }
-        let inline_end = limit.min(INLINE_FDS);
-        if minimum < inline_end
-            && let Some(fd) = (minimum..inline_end).find(|&fd| self.inline[fd].is_none())
-        {
-            return Ok(fd);
-        }
-        let high_start = minimum.max(INLINE_FDS);
-        if high_start >= limit {
-            return Err(EMFILE);
-        }
-        let first_chunk = (high_start - INLINE_FDS) / FD_CHUNK_SIZE;
-        let last_chunk = (limit - 1 - INLINE_FDS) / FD_CHUNK_SIZE;
-        for chunk_index in first_chunk..=last_chunk {
-            let base = INLINE_FDS + chunk_index * FD_CHUNK_SIZE;
-            let start = high_start.saturating_sub(base);
-            let end = (limit - base).min(FD_CHUNK_SIZE);
-            match self.high[chunk_index].as_deref() {
-                None => return Ok(base + start),
-                Some(chunk) => {
-                    if let Some(rel) = (start..end).find(|&i| chunk[i].is_none()) {
-                        return Ok(base + rel);
-                    }
-                }
+        let mut word_idx = minimum >> 6;
+        let last_word = (limit - 1) >> 6;
+        let mut bit = minimum & 63;
+        while word_idx <= last_word {
+            let free_bits = !self.used[word_idx] & (!0u64 << bit);
+            if free_bits != 0 {
+                let fd = (word_idx << 6) + free_bits.trailing_zeros() as usize;
+                return if fd < limit { Ok(fd) } else { Err(EMFILE) };
             }
+            word_idx += 1;
+            bit = 0;
         }
         Err(EMFILE)
     }
@@ -466,45 +458,30 @@ impl FdTable {
         if start >= MAX_FDS {
             return None;
         }
-        if start < INLINE_FDS {
-            for (fd, entry) in self.inline.iter().enumerate().skip(start) {
-                if let Some(entry) = *entry {
-                    return Some((fd, entry));
-                }
+        let mut word_idx = start >> 6;
+        let mut bit = start & 63;
+        while word_idx < FD_WORDS {
+            let live_bits = self.used[word_idx] & (!0u64 << bit);
+            if live_bits != 0 {
+                let fd = (word_idx << 6) + live_bits.trailing_zeros() as usize;
+                return self.get(fd).map(|entry| (fd, entry));
             }
-        }
-        let high_start = start.max(INLINE_FDS);
-        let first_chunk = (high_start - INLINE_FDS) / FD_CHUNK_SIZE;
-        for chunk_index in first_chunk..HIGH_FD_CHUNKS {
-            let Some(chunk) = self.high[chunk_index].as_deref() else {
-                continue;
-            };
-            let base = INLINE_FDS + chunk_index * FD_CHUNK_SIZE;
-            let offset = high_start.saturating_sub(base);
-            for (rel, entry) in chunk.iter().enumerate().skip(offset) {
-                if let Some(entry) = *entry {
-                    return Some((base + rel, entry));
-                }
-            }
+            word_idx += 1;
+            bit = 0;
         }
         None
     }
 
     fn for_each_open(&self, mut f: impl FnMut(usize, Fd)) {
-        for (fd, entry) in self.inline.iter().enumerate() {
-            if let Some(entry) = *entry {
-                f(fd, entry);
-            }
-        }
-        for (chunk_index, chunk) in self.high.iter().enumerate() {
-            let Some(chunk) = chunk.as_deref() else {
-                continue;
-            };
-            let base = INLINE_FDS + chunk_index * FD_CHUNK_SIZE;
-            for (rel, entry) in chunk.iter().enumerate() {
-                if let Some(entry) = *entry {
-                    f(base + rel, entry);
+        for (word_idx, &word) in self.used.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let fd = (word_idx << 6) + bit;
+                if let Some(entry) = self.get(fd) {
+                    f(fd, entry);
                 }
+                bits &= bits - 1;
             }
         }
     }
@@ -514,26 +491,34 @@ impl FdTable {
         if start > end {
             return;
         }
-        if start < INLINE_FDS {
-            let inline_end = end.min(INLINE_FDS - 1);
-            for entry in self.inline[start..=inline_end].iter_mut().flatten() {
-                *entry = Fd::new(entry.slot(), true);
-            }
-        }
-        if end >= INLINE_FDS {
-            let high_start = start.max(INLINE_FDS);
-            let first_chunk = (high_start - INLINE_FDS) / FD_CHUNK_SIZE;
-            let last_chunk = (end - INLINE_FDS) / FD_CHUNK_SIZE;
-            for chunk_index in first_chunk..=last_chunk {
-                let Some(chunk) = self.high[chunk_index].as_deref_mut() else {
-                    continue;
-                };
-                let base = INLINE_FDS + chunk_index * FD_CHUNK_SIZE;
-                let lo = high_start.saturating_sub(base);
-                let hi = (end - base).min(FD_CHUNK_SIZE - 1);
-                for entry in chunk[lo..=hi].iter_mut().flatten() {
-                    *entry = Fd::new(entry.slot(), true);
+        let first_word = start >> 6;
+        let last_word = end >> 6;
+        for word_idx in first_word..=last_word {
+            let lo = if word_idx == first_word {
+                start & 63
+            } else {
+                0
+            };
+            let hi = if word_idx == last_word { end & 63 } else { 63 };
+            let mask = (!0u64 >> (63 - (hi - lo))) << lo;
+            let mut bits = self.used[word_idx] & mask;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let fd = (word_idx << 6) + bit;
+                if fd < INLINE_FDS {
+                    if let Some(entry) = self.inline[fd].as_mut() {
+                        *entry = Fd::new(entry.slot(), true);
+                    }
+                } else {
+                    let offset = fd - INLINE_FDS;
+                    if let Some(entry) = self.high[offset / FD_CHUNK_SIZE]
+                        .as_deref_mut()
+                        .and_then(|chunk| chunk[offset % FD_CHUNK_SIZE].as_mut())
+                    {
+                        *entry = Fd::new(entry.slot(), true);
+                    }
                 }
+                bits &= bits - 1;
             }
         }
     }
@@ -548,6 +533,7 @@ impl FdTable {
             }
         }
         Ok(Self {
+            used: self.used,
             inline: self.inline,
             high,
         })
@@ -651,7 +637,10 @@ pub(crate) struct FileState {
     slot_generations: [u8; MAX_FILE_TABLES],
     active: usize,
     files: [Option<OpenFile>; MAX_OPEN_FILES],
+    first_free_file: usize,
     open_names: [OpenName; MAX_OPEN_FILES],
+    proc_fresh: bool,
+    needs_proc_retry: bool,
     ram: &'static RamStorage,
     file_truncation: Option<(u64, usize)>,
     vm_memory: Option<fn() -> memory::MemoryPages>,
@@ -692,7 +681,10 @@ impl FileState {
             active: 0,
             workspace: None,
             files: [None; MAX_OPEN_FILES],
+            first_free_file: 0,
             open_names: [OpenName::EMPTY; MAX_OPEN_FILES],
+            proc_fresh: true,
+            needs_proc_retry: false,
             ram,
             file_truncation: None,
             vm_memory: None,
@@ -1002,6 +994,9 @@ impl FileState {
         #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         crate::ipv4::reset();
         self.files.fill(None);
+        self.first_free_file = 0;
+        self.proc_fresh = true;
+        self.needs_proc_retry = false;
         self.open_names.fill(OpenName::EMPTY);
         for (fd, object) in [Object::Stdin, Object::Console, Object::Console]
             .into_iter()
@@ -1171,40 +1166,23 @@ impl FileState {
 
     /// The task table is copied on demand for calls that can inspect procfs.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-    pub(crate) fn needs_proc_snapshot(&self, syscall: usize, args: [usize; 6]) -> bool {
-        let is_proc_fd = |fd| {
-            self.open_file(fd).is_ok_and(
-                |(_, file)| matches!(file.object, Object::Node(inode) if procfs::is_proc(inode)),
-            )
-        };
-        match syscall {
-            // Descriptor management, readiness, and non-procfs file ops do not inspect procfs.
-            19..=26
-            | 28
-            | 32
-            | 46
-            | 47
-            | 57
-            | 59
-            | 73
-            | 75
-            | 77
-            | 82
-            | 83
-            | 85..=87
-            | 97
-            | 199
-            | 279
-            | 430..=432
-            | 436
-            | 441 => false,
-            // Only regular and special nodes can route through procfs.
-            44 | 50 | 52 | 55 | 61 | 62 | 63..=70 | 76 | 80 | 285 | 286 | 287 => {
-                is_proc_fd(args[0])
-            }
-            71 => is_proc_fd(args[1]),
-            _ => true,
-        }
+    /// Arm lazy procfs snapshot checks for the next syscall_may_block call.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn begin_lazy_proc(&mut self) {
+        self.proc_fresh = false;
+        self.needs_proc_retry = false;
+    }
+
+    /// Mark the procfs snapshot fresh before retrying a syscall that touched procfs.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn mark_proc_fresh(&mut self) {
+        self.proc_fresh = true;
+        self.needs_proc_retry = false;
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn take_needs_proc_retry(&mut self) -> bool {
+        core::mem::replace(&mut self.needs_proc_retry, false)
     }
 
     pub(crate) fn local_fd_wait(&self) -> LocalFdWait {
@@ -1323,8 +1301,13 @@ impl FileState {
                 .map_err(IoError::from),
         };
         self.proc_maps = None;
+        self.proc_fresh = true;
         match result {
             Ok(value) => Some(value as isize),
+            Err(IoError::Errno(EPROC_STALE)) => {
+                self.needs_proc_retry = true;
+                None
+            }
             Err(IoError::Errno(error)) => Some(error),
             Err(IoError::WouldBlock) => None,
         }
@@ -1616,7 +1599,11 @@ impl FileState {
 
     fn next_open_fd<U: User>(&mut self) -> Result<usize> {
         let fd = self.next_fd::<U>(0)?;
-        if self.files.iter().all(Option::is_some) {
+        if self.first_free_file >= MAX_OPEN_FILES
+            || self.files[self.first_free_file..]
+                .iter()
+                .all(Option::is_some)
+        {
             return Err(ENFILE);
         }
         self.table_mut().entries.ensure_slot(fd)?;
@@ -1624,11 +1611,12 @@ impl FileState {
     }
 
     fn install(&mut self, fd: usize, object: Object, flags: usize) -> usize {
-        let slot = self
-            .files
+        let rel = self.files[self.first_free_file..]
             .iter()
             .position(Option::is_none)
             .expect("free description");
+        let slot = self.first_free_file + rel;
+        self.first_free_file = slot + 1;
         self.files[slot] = Some(OpenFile {
             mount: object.inode().map_or(0, |i| self.mount_id(i)),
             object,
@@ -1640,7 +1628,8 @@ impl FileState {
             async_owner: lease::AsyncOwner::NONE,
             async_sig: 0,
         });
-        self.open_names[slot] = OpenName::EMPTY;
+        self.open_names[slot].len = 0;
+        self.open_names[slot].parent = 0;
         self.table_mut()
             .entries
             .set_reserved(fd, Fd::new(slot, flags & O_CLOEXEC != 0));
@@ -1749,6 +1738,7 @@ impl FileState {
                 self.notify_inode_by_slot(slot, inode, mask, is_dir);
             }
             self.files[slot] = None;
+            self.first_free_file = self.first_free_file.min(slot);
             if locked || leased {
                 self.notify_lock_release();
             }
@@ -2246,7 +2236,9 @@ impl FileState {
     }
 
     fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
-        if fat::contains(inode) {
+        if inode >= FIRST_INODE {
+            self.ram.borrow().metadata(inode)
+        } else if fat::contains(inode) {
             self.mount.borrow().metadata(inode)
         } else if overlay::contains(inode) {
             self.overlay_metadata(fs, inode)
@@ -2257,9 +2249,10 @@ impl FileState {
         } else if inode == rtc::DEV || rtc::device_number(inode).is_some() {
             Ok(rtc::metadata(inode))
         } else if procfs::is_proc(inode) {
+            if !self.proc_fresh {
+                return Err(EPROC_STALE);
+            }
             self.proc_metadata(inode)
-        } else if inode >= FIRST_INODE {
-            self.ram.borrow().metadata(inode)
         } else {
             self.directory_index.borrow_mut().metadata(fs, inode)
         }
@@ -3446,8 +3439,24 @@ impl FileState {
         {
             return Err(EINVAL.into());
         }
-        let mut path = [0; MAX_PATH];
-        let path = U::path(pointer, &mut path)?;
+        with_user_path::<U, _, IoError>(pointer, |path| {
+            self.open_path::<U, R>(fs, dirfd, path, flags, mode, resolve, tid)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_path<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        dirfd: usize,
+        path: &str,
+        flags: usize,
+        mode: u16,
+        resolve: u64,
+        tid: usize,
+    ) -> IoResult {
+        let path_only = flags & O_PATH != 0;
+        let tmpfile = !path_only && flags & O_TMPFILE_BIT != 0;
         let base = if resolve & RESOLVE_IN_ROOT != 0 {
             self.dirfd_inode(fs, dirfd)?
         } else {
@@ -3937,6 +3946,9 @@ impl FileState {
                 } else if directory == rtc::DEV {
                     (b"dev".as_slice(), ext4::ROOT)
                 } else if procfs::is_proc(directory) {
+                    if !self.proc_fresh {
+                        return Err(EPROC_STALE);
+                    }
                     self.proc_dir_name(directory, &mut pid_name)?
                 } else {
                     ram = self.ram.borrow();
@@ -4560,6 +4572,9 @@ impl FileState {
         } else if let Some(pid) = procfs::maps_pid(inode) {
             self.read_proc_maps(fs, pid, offset, output)
         } else if procfs::is_proc(inode) {
+            if !self.proc_fresh {
+                return Err(EPROC_STALE);
+            }
             self.proc_read(fs, inode, offset, output)
         } else if inode >= FIRST_INODE {
             self.ram.borrow().read(inode, offset, output)
@@ -5100,6 +5115,9 @@ impl FileState {
         if !meta.is_symlink() {
             return Err(EINVAL);
         }
+        if procfs::is_proc(meta.inode) && !self.proc_fresh {
+            return Err(EPROC_STALE);
+        }
         if let Some(result) = self.proc.self_target(
             meta.inode,
             self.proc_pid(),
@@ -5298,28 +5316,28 @@ impl FileState {
         {
             return Err(EINVAL);
         }
-        let mut buffer = [0; MAX_PATH];
-        let path = U::path(path, &mut buffer)?;
-        if path.is_empty() {
-            if flags & EMPTY_PATH == 0 {
-                return Err(ENOENT);
+        with_user_path::<U, _, isize>(path, |path| {
+            if path.is_empty() {
+                if flags & EMPTY_PATH == 0 {
+                    return Err(ENOENT);
+                }
+                return self.empty_path_metadata(fs, fd);
             }
-            return self.empty_path_metadata(fs, fd);
-        }
-        let base = self.base(fs, fd, path)?;
-        self.resolve_entry(
-            fs,
-            base,
-            path,
-            flags & NOFOLLOW == 0,
-            ResolveOptions {
-                access,
-                ..ResolveOptions::NONE
-            },
-            None,
-            None,
-            None,
-        )
+            let base = self.base(fs, fd, path)?;
+            self.resolve_entry(
+                fs,
+                base,
+                path,
+                flags & NOFOLLOW == 0,
+                ResolveOptions {
+                    access,
+                    ..ResolveOptions::NONE
+                },
+                None,
+                None,
+                None,
+            )
+        })
     }
 
     fn empty_path_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Located> {
@@ -5327,6 +5345,22 @@ impl FileState {
             return self.located(fs, self.processes[self.active].cwd);
         }
         self.fd_metadata(fs, fd)
+    }
+}
+
+fn with_user_path<U: User, T, E: From<isize>>(
+    pointer: usize,
+    f: impl FnOnce(&str) -> core::result::Result<T, E>,
+) -> core::result::Result<T, E> {
+    let mut short = [0u8; 128];
+    match U::path(pointer, &mut short) {
+        Ok(path) => f(path),
+        Err(ENAMETOOLONG) => {
+            let mut long = [0u8; MAX_PATH];
+            let path = U::path(pointer, &mut long)?;
+            f(path)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 

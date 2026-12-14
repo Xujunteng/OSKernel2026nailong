@@ -1489,15 +1489,23 @@ pub(super) fn run(
                 _ => {
                     let task_tid = task.id.pid;
                     let value = if crate::vfs::FileState::handles(id) {
-                        if fs.descriptors.needs_proc_snapshot(id, args) {
-                            tasks.publish_tasks(fs.descriptors, hz);
-                        }
                         if let Some(pid) = fs.descriptors.proc_maps_request(id, args) {
+                            tasks.publish_tasks(fs.descriptors, hz);
                             fs.descriptors.set_proc_maps(pid, tasks.proc_maps(pid));
+                            fs.descriptors.mark_proc_fresh();
+                        } else {
+                            fs.descriptors.begin_lazy_proc();
                         }
-                        let result = fs
+                        let mut result = fs
                             .descriptors
                             .syscall_may_block::<UserMemory, _>(fs.disk, id, args, task_tid);
+                        if fs.descriptors.take_needs_proc_retry() {
+                            tasks.publish_tasks(fs.descriptors, hz);
+                            fs.descriptors.mark_proc_fresh();
+                            result = fs
+                                .descriptors
+                                .syscall_may_block::<UserMemory, _>(fs.disk, id, args, task_tid);
+                        }
                         if let Some((file, first)) = fs.descriptors.take_file_truncation() {
                             suite_vm::invalidate_file(file, first, space);
                         }
