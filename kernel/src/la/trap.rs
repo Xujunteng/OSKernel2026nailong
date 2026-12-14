@@ -3,6 +3,10 @@ use super::mm::{AddressSpace, PAGE_SIZE, USER_VA_BITS};
 use core::arch::{asm, global_asm};
 use core::mem::offset_of;
 
+#[cfg(feature = "la-nx-guard")]
+#[path = "nx.rs"]
+mod nx;
+
 global_asm!(include_str!("trap.S"),
     fp = const offset_of!(Context, fp),
     fcc = const offset_of!(Context, fcc),
@@ -16,7 +20,8 @@ global_asm!(include_str!("trap.S"),
     user_leave = const offset_of!(Context, user_leave),
     user_va_bits = const USER_VA_BITS,
     nx_probe = const cfg!(feature = "la-nx-hit-probe") as u8,
-    nx_refill = const cfg!(feature = "la-nx-refill") as u8,
+    nx_refill = const cfg!(all(feature = "la-nx-refill", not(feature = "la-nx-guard"))) as u8,
+    nx_guard = const cfg!(feature = "la-nx-guard") as u8,
 );
 
 #[repr(C)]
@@ -108,7 +113,24 @@ pub unsafe fn resume_for(
         if let Some(interval) = ticks {
             super::timer::arm(interval);
         }
-        __la_enter(context, if ticks.is_some() { 7 } else { 3 });
+        let prmd = if ticks.is_some() { 7 } else { 3 };
+        __la_enter(context, prmd);
+        #[cfg(feature = "la-nx-guard")]
+        {
+            // Keep the timer running across internal data faults. Sum only
+            // the PLV3 intervals for the scheduler's user CPU accounting.
+            let mut elapsed = 0u64;
+            while context.plv == 3 && matches!((context.estat >> 16) & 63, 1 | 2) {
+                let instruction: usize;
+                asm!("csrrd {}, 0x8", out(reg) instruction, options(nostack));
+                if !nx::handle(space, context, instruction as u32) {
+                    break;
+                }
+                elapsed = elapsed.wrapping_add(context.user_leave.wrapping_sub(context.user_enter));
+                __la_enter(context, prmd);
+            }
+            context.user_enter = context.user_enter.wrapping_sub(elapsed);
+        }
         if ticks.is_some() {
             super::timer::stop();
         }

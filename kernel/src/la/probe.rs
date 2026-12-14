@@ -22,6 +22,10 @@ unsafe extern "C" {
     static __la_memory_load: u8;
     #[cfg(feature = "la-nx-hit-probe")]
     static __la_read_and_jump: u8;
+    #[cfg(all(feature = "la-nx-hit-probe", feature = "la-nx-guard"))]
+    static __la_data_access: u8;
+    #[cfg(all(feature = "la-nx-hit-probe", feature = "la-nx-guard"))]
+    static __la_split_store: u8;
 }
 
 pub fn verify() {
@@ -256,6 +260,37 @@ fn verify_nx_hits(
     let entry = va + (addr_of!(__la_read_and_jump).addr() - addr_of!(__la_spinner_start).addr());
     let adjacent = va + PAGE_SIZE;
     let data = sp - 16;
+    #[cfg(feature = "la-nx-guard")]
+    {
+        let page = sp - PAGE_SIZE;
+        space.protect_user(page, false, false, false).unwrap();
+        // SAFETY: dedicated user text and stack remain live between probes.
+        let denied = unsafe { trap::resume(space, &mut Context::new(load, sp)) };
+        assert_eq!((denied.plv, denied.code, denied.badv), (3, 5, data));
+        space.protect_user(page, true, true, false).unwrap();
+        let pc = va + (addr_of!(__la_data_access).addr() - addr_of!(__la_spinner_start).addr());
+        let mut ctx = Context::new(pc, sp);
+        // SAFETY: no aliases yet. The test writes only within its own stack.
+        let event = unsafe { trap::resume(space, &mut ctx) };
+        assert_eq!((event.plv, event.code), (3, 12));
+        assert_eq!(
+            &ctx.regs[4..9],
+            &[usize::MAX - 1, 254, usize::MAX - 1, usize::MAX - 1, 0]
+        );
+        assert_eq!(&ctx.regs[9..12], &[usize::MAX - 1, 0, usize::MAX - 1]);
+        assert_eq!(&ctx.regs[14..18], &[usize::MAX - 1, 1, 0, 0]);
+        let split = va + (addr_of!(__la_split_store).addr() - addr_of!(__la_spinner_start).addr());
+        // SAFETY: the following page is unmapped. Check for no partial store.
+        unsafe {
+            let tail = stack.as_ptr().add(PAGE_SIZE - 4).cast::<u32>();
+            tail.write_volatile(0x12345678);
+            let fault = trap::resume(space, &mut Context::new(split, sp));
+            assert_eq!((fault.plv, fault.code, fault.badv), (3, 2, sp));
+            assert_eq!(tail.read_volatile(), 0x12345678);
+        }
+        space.protect_user(page, true, false, false).unwrap();
+        crate::println!("[la-nx] data permissions verified");
+    }
     // SAFETY: the sole boot hart owns the inactive probe stack. Both
     // mappings are read-only and the alias is removed before unmap tests.
     unsafe { space.map_user(adjacent, stack, false, false).unwrap() };
@@ -266,6 +301,10 @@ fn verify_nx_hits(
         // SAFETY: same isolated text and stack as the protection probe.
         let fault = unsafe { trap::resume_for(space, &mut ctx, Some(hz / 10)) };
         assert_eq!(fault.plv, 3);
+        if read == data {
+            assert_eq!(ctx.regs[6], 17); // the load retired before the branch
+            assert_eq!(ctx.pc, target);
+        }
         fault
     };
     // Positive control: data in the odd leaf must not poison text in the even one.
@@ -273,8 +312,13 @@ fn verify_nx_hits(
     for (name, target) in [("read", data), ("neighbor", adjacent)] {
         crate::println!("[la-nx] testing {} at {:#x}", name, target);
         let fault = run(data, target);
-        assert_eq!((fault.code, fault.badv), (6, target), "{fault:?}");
-        crate::println!("[la-nx] {} PNX verified", name);
+        let (code, reason) = if cfg!(feature = "la-nx-guard") {
+            (3, "PIF")
+        } else {
+            (6, "PNX")
+        };
+        assert_eq!((fault.code, fault.badv), (code, target), "{fault:?}");
+        crate::println!("[la-nx] {} {} verified", name, reason);
     }
     space.unmap_user(adjacent).unwrap();
 }

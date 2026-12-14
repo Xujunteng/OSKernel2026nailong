@@ -125,10 +125,20 @@ __la_refill:
     srli.d  $t1, $t1, 12
     andi    $t1, $t1, 0x1fe
     alsl.d  $t0, $t1, $t0, 3
-    ld.d    $t1, $t0, 0
-    csrwr   $t1, 0x8c
-    ld.d    $t1, $t0, 8
-    csrwr   $t1, 0x8d
+    # A pair fill must never install a valid NX sibling in guard mode.
+    # Rotate bit 62 into the sign bit without losing any other PTE bits.
+    .macro load_leaf offset, csr
+        ld.d    $t1, $t0, \offset
+        .if {nx_guard}
+            rotri.d $t1, $t1, 63
+            bgez    $t1, 1f
+            move    $t1, $zero
+1:          rotri.d $t1, $t1, 1
+        .endif
+        csrwr   $t1, \csr
+    .endm
+    load_leaf 0, 0x8c
+    load_leaf 8, 0x8d
     .if {nx_refill}
     # QEMU 9.2.1 reads the faulting instruction again when entering PNX.
     # For a refill at the instruction PC on an NX leaf, use an invalid
@@ -202,5 +212,38 @@ __la_memory_load:
 __la_read_and_jump:
     ld.w   $a2, $a0, 0
     jirl   $zero, $a1, 0
+    .endif
+    .if {nx_guard}
+    .globl __la_data_access
+__la_data_access:
+    li.w    $t0, -32
+    li.w    $t1, -2
+    stptr.d $t1, $sp, -32
+    ldptr.d $a0, $sp, -32
+    ld.bu   $a1, $sp, -32
+    ldx.h   $a2, $sp, $t0
+    fld.s   $f0, $sp, -32
+    movfr2gr.d $a3, $f0
+    stx.w   $zero, $sp, $t0
+    ld.w    $a4, $sp, -32
+    st.d    $t1, $sp, -47
+    ld.d    $a5, $sp, -47
+    addi.d  $t0, $sp, -32
+    amswap.w $a6, $t1, $t0
+    ld.w    $a7, $sp, -32
+    # A matching update, then a compare that must skip the store.
+    ll.w    $t2, $t0, 0
+    bne     $t2, $t1, 2f
+    or      $t3, $zero, $zero
+    sc.w    $t3, $t0, 0
+2:  ll.w    $t4, $t0, 0
+    bne     $t4, $t1, 3f
+    sc.w    $t1, $t0, 0
+3:  ld.w    $t5, $t0, 0
+    break   0
+    .globl __la_split_store
+__la_split_store:
+    st.d    $zero, $sp, -4
+    break   0
     .endif
 __la_spinner_end:

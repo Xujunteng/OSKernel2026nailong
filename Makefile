@@ -102,6 +102,12 @@ smoke-la-nx:
 	$(MAKE) build-la FEATURES=la-nx-hit-probe LA_TARGET_DIR="$(TARGET_DIR)/la-nx" LA_KERNEL=build/kernels/la-nx.elf
 	KERNEL_LA="$(CURDIR)/build/kernels/la-nx.elf" python3 scripts/la_platform.py --nx-hit --timeout $(TIMEOUT) $(if $(LA_IMAGE),--image "$(LA_IMAGE)")
 
+# Kernel-only control. Leave the PNX diagnostic above unchanged.
+.PHONY: smoke-la-nx-guard
+smoke-la-nx-guard:
+	$(MAKE) build-la FEATURES=la-nx-hit-probe,la-nx-guard LA_TARGET_DIR="$(TARGET_DIR)/la-guard" LA_KERNEL=build/kernels/la-guard.elf
+	KERNEL_LA="$(CURDIR)/build/kernels/la-guard.elf" python3 scripts/la_platform.py --nx-guard --timeout $(TIMEOUT) $(if $(LA_IMAGE),--image "$(LA_IMAGE)")
+
 smoke-la-platform:
 	$(MAKE) build-la FEATURES=la-platform LA_TARGET_DIR="$(TARGET_DIR)/la-platform" LA_KERNEL=build/kernels/la-platform.elf
 	KERNEL_LA="$(CURDIR)/build/kernels/la-platform.elf" python3 scripts/la_platform.py --timeout $(TIMEOUT) $(if $(LA_IMAGE),--image "$(LA_IMAGE)")

@@ -44,6 +44,22 @@ class LoongArchPlatformTests(unittest.TestCase):
             self.assertEqual(platform_reason(output, False, nx_hit=True) is None,
                              evidence == (read, neighbor))
 
+    def test_guard_requires_permissions_and_both_pif_faults(self):
+        markers = (b"[la-mmu] NX refill verified on both leaves",
+                   b"[la-nx] data permissions verified",
+                   b"[la-nx] read PIF verified", b"[la-nx] neighbor PIF verified",
+                   b"[la-mmu] protection-and-unmap verified")
+        def check(items, guard=True):
+            log = b"\n".join((PAGING, NO_DISK, TRAP, *items, READY))
+            return platform_reason(log, False, nx_hit=not guard, nx_guard=guard)
+        self.assertIsNone(check(markers))
+        self.assertIsNotNone(check(markers, guard=False))
+        self.assertIsNotNone(check(tuple(m.replace(b"PIF", b"PNX") for m in markers)))
+        self.assertIsNotNone(check(markers[::-1]))
+        for i in range(len(markers)):
+            self.assertIsNotNone(check(markers[:i] + markers[i + 1:]))
+            self.assertIsNotNone(check(markers[:i + 1] + markers[i:]))
+
     def test_requires_odd_stack_page_evidence(self):
         legacy = b"[la-trap] plv=3 first=17 kernel_reply=8 second=42"
         self.assertIsNotNone(platform_reason(b"\n".join((PAGING, NO_DISK, legacy, READY)), False))

@@ -180,7 +180,7 @@ impl<'a> AddressSpace<'a> {
         Ok(())
     }
 
-    fn user_leaf(&mut self, va: usize) -> Result<&mut u64, MapError> {
+    fn leaf_index(&self, va: usize) -> Result<(usize, usize), MapError> {
         if va == 0 || va >= USER_END || va & PAGE_MASK != 0 {
             return Err(MapError::Address);
         }
@@ -193,11 +193,57 @@ impl<'a> AddressSpace<'a> {
             }
             table = (entry - self.physical) / PAGE_SIZE;
         }
-        let entry = &mut self.tables[table].0[(va >> 12) & (ENTRIES - 1)];
-        if *entry == 0 {
+        let index = (va >> 12) & (ENTRIES - 1);
+        if self.tables[table].0[index] == 0 {
             return Err(MapError::NotMapped);
         }
-        Ok(entry)
+        Ok((table, index))
+    }
+
+    fn user_leaf(&mut self, va: usize) -> Result<&mut u64, MapError> {
+        let (table, index) = self.leaf_index(va)?;
+        Ok(&mut self.tables[table].0[index])
+    }
+
+    /// Fetch only aligned instructions from executable PLV3 mappings.
+    #[cfg(feature = "la-nx-guard")]
+    pub(super) fn instruction(&self, pc: usize) -> Option<u32> {
+        let (table, index) = self.leaf_index(pc & !PAGE_MASK).ok()?;
+        let pte = self.tables[table].0[index];
+        if pc & 3 != 0 || pte & (PTE_VALID_USER | PTE_NX) != PTE_VALID_USER {
+            return None;
+        }
+        let page = (pte & !PTE_NR) as usize & !PAGE_MASK;
+        user_page_address(NonNull::new(page as *mut u8)?)?;
+        // SAFETY: map_user_access pins a full backing page. PLV3 is
+        // stopped and an aligned 4-byte fetch cannot cross its end.
+        Some(unsafe { ((page | (pc & PAGE_MASK)) as *const u32).read() })
+    }
+
+    /// Only expose live, owned user RAM. Preserve hardware protection
+    /// faults for read-denied pages and for writes to clean/COW pages.
+    #[cfg(feature = "la-nx-guard")]
+    pub(super) fn data_byte(
+        &self,
+        va: usize,
+        store: bool,
+        require_nx: bool,
+    ) -> Option<Result<NonNull<u8>, usize>> {
+        let (table, index) = self.leaf_index(va & !PAGE_MASK).ok()?;
+        let pte = self.tables[table].0[index];
+        let required = PTE_VALID_USER | if require_nx { PTE_NX } else { 0 };
+        if pte & required != required {
+            return None;
+        }
+        if store && pte & PTE_DIRTY == 0 {
+            return Some(Err(4)); // PME
+        }
+        if !store && pte & PTE_NR != 0 {
+            return Some(Err(5)); // PNR
+        }
+        let page = (pte & !(PTE_NX | PTE_NR)) as usize & !PAGE_MASK;
+        user_page_address(NonNull::new(page as *mut u8)?)?;
+        Some(Ok(NonNull::new((page | (va & PAGE_MASK)) as *mut u8)?))
     }
 
     #[cfg(feature = "la-suite")]

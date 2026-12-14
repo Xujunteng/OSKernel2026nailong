@@ -1,0 +1,331 @@
+//! Optional single-hart workaround for PNX recursion on stock QEMU 9.2.1.
+//! Handle scalar loads, stores and aligned AMOs. Never execute user code at
+//! PLV0 or make user data executable, even transiently.
+use super::{AddressSpace, Context, PAGE_SIZE};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+
+struct Access {
+    address: usize,
+    width: usize,
+    store: bool,
+    signed: bool,
+    float: bool,
+}
+
+fn decode(insn: u32, regs: &[usize; 32]) -> Option<Access> {
+    let base = regs[((insn >> 5) & 31) as usize];
+    // Normalize indexed and pointer-relative forms to their I12 equivalents.
+    let (op, offset) = match insn >> 24 {
+        0x28..=0x2b => (insn >> 22, ((insn as i32) << 10 >> 20) as usize),
+        op @ 0x24..=0x27 => (
+            0xa2 + ((op >> 1) & 1) + 4 * (op & 1),
+            ((insn as i32) << 8 >> 16) as usize & !3,
+        ),
+        0x38 if insn & (7 << 15) == 0 => {
+            let index = (insn >> 18) & 63;
+            let op = match index {
+                0..=10 => 0xa0 + index,
+                12..=15 => [0xac, 0xae, 0xad, 0xaf][(index - 12) as usize],
+                _ => return None,
+            };
+            (op, regs[((insn >> 10) & 31) as usize])
+        }
+        _ => return None,
+    };
+    let (width, store, signed, float) = match op {
+        0xa0..=0xaa => (1 << (op & 3), op & 4 != 0, op < 0xa4, false),
+        0xac..=0xaf => (4 << ((op >> 1) & 1), op & 1 != 0, false, true),
+        _ => return None,
+    };
+    Some(Access {
+        address: base.wrapping_add(offset),
+        width,
+        store,
+        signed,
+        float,
+    })
+}
+
+// The *_DB encodings have the same operations with an additional fence.
+// Use sequential consistency for both forms on this single-hart platform.
+macro_rules! atomic_op {
+    ($cell:expr, $op:expr, $value:expr, $signed:ty) => {{
+        let cell = $cell;
+        let val = $value;
+        match $op {
+            0 => cell.swap(val, SeqCst),
+            1 => cell.fetch_add(val, SeqCst),
+            2 => cell.fetch_and(val, SeqCst),
+            3 => cell.fetch_or(val, SeqCst),
+            4 => cell.fetch_xor(val, SeqCst),
+            5 | 6 => cell
+                .try_update(SeqCst, SeqCst, |old| {
+                    let (a, b) = (old as $signed, val as $signed);
+                    Some(if $op == 5 { a.max(b) } else { a.min(b) } as _)
+                })
+                .unwrap_or_else(|v| v),
+            7 => cell.fetch_max(val, SeqCst),
+            8 => cell.fetch_min(val, SeqCst),
+            _ => unreachable!(),
+        }
+    }};
+}
+
+/// # Safety
+/// Same single-hart ownership and backing lifetime as resume_for. Called
+/// only on PLV3 PIL/PIS with BADI read before resuming any user context.
+pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u32) -> bool {
+    let store = (ctx.estat >> 16) & 63 == 2;
+    let Some(mapped) = space.data_byte(ctx.badv, store, true) else {
+        return false;
+    };
+    let fault = |ctx: &mut Context, code: usize| {
+        ctx.estat = (ctx.estat & !(63 << 16)) | (code << 16);
+        false
+    };
+    let ptr = match mapped {
+        Ok(address) => address.as_ptr(),
+        Err(code) => return fault(ctx, code),
+    };
+    let rd = (insn & 31) as usize;
+    if matches!(insn >> 24, 0x20 | 0x22) && !store {
+        // SAFETY: same pinned mapping, verified PLV3 read above.
+        return match unsafe { linked(space, ctx, insn, ptr) } {
+            Ok(()) => true,
+            Err(code) => fault(ctx, code),
+        };
+    }
+    if let Some(op) = (insn >> 15).checked_sub(0x70c0).filter(|&op| op < 36) {
+        // AMOs can first fault on either half of the read-modify-write.
+        let width = if op & 1 == 0 { 4 } else { 8 };
+        if ctx.regs[((insn >> 5) & 31) as usize] != ctx.badv || ctx.badv & (width - 1) != 0 {
+            return fault(ctx, 9);
+        }
+        match space.data_byte(ctx.badv, !store, true) {
+            Some(Ok(_)) => (),
+            Some(Err(code)) => return fault(ctx, code),
+            None => return false,
+        }
+        let op = (op % 18) / 2;
+        let value = ctx.regs[((insn >> 10) & 31) as usize];
+        // SAFETY: both permissions and natural alignment checked. User RAM
+        // stays pinned and has no concurrent non-atomic access.
+        let old = unsafe {
+            if width == 4 {
+                atomic_op!(AtomicU32::from_ptr(ptr.cast()), op, value as u32, i32) as i32 as usize
+            } else {
+                atomic_op!(AtomicU64::from_ptr(ptr.cast()), op, value as u64, i64) as usize
+            }
+        };
+        if rd != 0 {
+            ctx.regs[rd] = old;
+        }
+    } else {
+        let Some(access) = decode(insn, &ctx.regs) else {
+            return fault(ctx, 13); // Never retry an unhandled instruction indefinitely.
+        };
+        if access.store != store || access.address != ctx.badv {
+            return fault(ctx, 9);
+        }
+        if let Err((address, code)) = unsafe { scalar(space, ctx, rd, ptr, access) } {
+            ctx.badv = address;
+            return fault(ctx, code);
+        }
+        // Retire at most seven more adjacent scalar accesses in the same
+        // executable page. Never speculate past control flow, a permission
+        // check, or a page boundary. Let PLV3 raise any next fault itself.
+        for _ in 1..8 {
+            let pc = ctx.pc + 4;
+            if pc.is_multiple_of(PAGE_SIZE) {
+                break;
+            }
+            let Some(insn) = space.instruction(pc) else {
+                break;
+            };
+            let Some(next) = decode(insn, &ctx.regs) else {
+                break;
+            };
+            if next.address % PAGE_SIZE + next.width > PAGE_SIZE {
+                break;
+            }
+            let Some(Ok(ptr)) = space.data_byte(next.address, next.store, true) else {
+                break;
+            };
+            // SAFETY: same ownership as above. The entire operation
+            // fits in this one checked user page.
+            if unsafe { scalar(space, ctx, (insn & 31) as usize, ptr.as_ptr(), next) }.is_err() {
+                break;
+            }
+            ctx.pc = pc;
+        }
+    }
+    ctx.pc += 4;
+    true
+}
+
+#[inline]
+unsafe fn scalar(
+    space: &AddressSpace<'_>,
+    ctx: &mut Context,
+    rd: usize,
+    ptr: *mut u8,
+    access: Access,
+) -> Result<(), (usize, usize)> {
+    let address = access.address;
+    let value = if access.float {
+        ctx.fp[rd]
+    } else {
+        ctx.regs[rd] as u64
+    };
+    // SAFETY: caller checked the first byte. Unaligned operations are
+    // confined to its backing page or split into two validated ranges.
+    let value = unsafe {
+        let remaining = PAGE_SIZE - address % PAGE_SIZE;
+        if remaining < access.width {
+            let next = address + remaining;
+            let second = space
+                .data_byte(next, access.store, false)
+                .ok_or((next, if access.store { 2 } else { 1 }))?
+                .map_err(|code| (next, code))?
+                .as_ptr();
+            let mut bytes = value.to_le_bytes();
+            let tail = access.width - remaining;
+            if access.store {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, remaining);
+                core::ptr::copy_nonoverlapping(bytes.as_ptr().add(remaining), second, tail);
+                return Ok(());
+            }
+            bytes.fill(0);
+            core::ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), remaining);
+            core::ptr::copy_nonoverlapping(second, bytes.as_mut_ptr().add(remaining), tail);
+            u64::from_le_bytes(bytes)
+        } else if access.store {
+            match access.width {
+                1 => ptr.write(value as u8),
+                2 => ptr.cast::<u16>().write_unaligned(value as u16),
+                4 => ptr.cast::<u32>().write_unaligned(value as u32),
+                _ => ptr.cast::<u64>().write_unaligned(value),
+            }
+            return Ok(());
+        } else {
+            match access.width {
+                1 => ptr.read() as u64,
+                2 => ptr.cast::<u16>().read_unaligned() as u64,
+                4 => ptr.cast::<u32>().read_unaligned() as u64,
+                _ => ptr.cast::<u64>().read_unaligned(),
+            }
+        }
+    };
+    if access.float {
+        ctx.fp[rd] = if access.width == 4 {
+            value | 0xffff_ffff_0000_0000
+        } else {
+            value
+        };
+    } else if rd != 0 {
+        let shift = if access.signed {
+            64 - access.width * 8
+        } else {
+            0
+        };
+        ctx.regs[rd] = ((value << shift) as i64 >> shift) as usize;
+    }
+    Ok(())
+}
+
+fn pointer_address(insn: u32, regs: &[usize; 32]) -> usize {
+    let offset = ((insn as i32) << 8 >> 16) as usize & !3;
+    regs[((insn >> 5) & 31) as usize].wrapping_add(offset)
+}
+
+// ERTN clears a hardware reservation. Execute short LL/SC sequences as a
+// single transaction on the boot hart, never across a preemption point.
+// Stage all register changes until a taken branch or a matching SC. Reject
+// other side effects, control flow, or unknown instructions without retiring LL.
+unsafe fn linked(
+    space: &AddressSpace<'_>,
+    ctx: &mut Context,
+    ll: u32,
+    ptr: *mut u8,
+) -> Result<(), usize> {
+    let mut regs = ctx.regs;
+    let word = ll >> 24 == 0x20;
+    if pointer_address(ll, &regs) != ctx.badv || ctx.badv & (if word { 3 } else { 7 }) != 0 {
+        return Err(9);
+    }
+    // SAFETY: caller checked read permission, address and alignment above.
+    let old = unsafe {
+        if word {
+            AtomicU32::from_ptr(ptr.cast()).load(SeqCst) as i32 as usize
+        } else {
+            AtomicU64::from_ptr(ptr.cast()).load(SeqCst) as usize
+        }
+    };
+    regs[(ll & 31) as usize] = old;
+    for step in 1..=8 {
+        regs[0] = 0;
+        let pc = ctx.pc + step * 4;
+        let op = space.instruction(pc).ok_or(13usize)?;
+        let rd = (op & 31) as usize;
+        let j = regs[((op >> 5) & 31) as usize];
+        let k = regs[((op >> 10) & 31) as usize];
+        if op >> 24 == (ll >> 24) + 1 && pointer_address(op, &regs) == ctx.badv {
+            space.data_byte(ctx.badv, true, true).ok_or(13usize)??;
+            // SAFETY: identical aligned location, write permission also
+            // checked. CAS determines the actual SC success bit.
+            let success = unsafe {
+                if word {
+                    AtomicU32::from_ptr(ptr.cast())
+                        .compare_exchange(old as u32, regs[rd] as u32, SeqCst, SeqCst)
+                        .is_ok()
+                } else {
+                    AtomicU64::from_ptr(ptr.cast())
+                        .compare_exchange(old as u64, regs[rd] as u64, SeqCst, SeqCst)
+                        .is_ok()
+                }
+            };
+            regs[rd] = usize::from(success);
+            regs[0] = 0;
+            ctx.regs = regs;
+            ctx.pc = pc + 4;
+            return Ok(());
+        }
+        if matches!(op >> 26, 0x10 | 0x11) {
+            // BEQZ/BNEZ
+            if (j == 0) == (op >> 26 == 0x10) {
+                let imm = ((op & 31) << 16) | ((op >> 10) & 0xffff);
+                let offset = ((imm as i32) << 11 >> 9) as usize;
+                ctx.pc = pc.wrapping_add(offset);
+                ctx.regs = regs;
+                return Ok(());
+            }
+            continue;
+        }
+        if matches!(op >> 26, 0x16 | 0x17) {
+            // BEQ/BNE out of a compare-exchange
+            if (j == regs[rd]) == (op >> 26 == 0x16) {
+                let offset = (((op >> 10) as i16 as isize) * 4) as usize;
+                ctx.pc = pc.wrapping_add(offset);
+                ctx.regs = regs;
+                return Ok(());
+            }
+            continue;
+        }
+        let imm = ((op as i32) << 10 >> 20) as usize;
+        regs[rd] = match op >> 15 {
+            0x81 => ((j as u32) << ((op >> 10) & 31)) as i32 as usize, // SLLI.W
+            _ if op >> 22 == 0xa => j.wrapping_add(imm) as i32 as usize,
+            _ if op >> 22 == 0xb => j.wrapping_add(imm),
+            _ if op >> 22 == 0xe => j | (imm & 4095),
+            0x20 => j.wrapping_add(k) as i32 as usize,
+            0x21 => j.wrapping_add(k),
+            0x22 => j.wrapping_sub(k) as i32 as usize,
+            0x23 => j.wrapping_sub(k),
+            0x29 => j & k,
+            0x2a => j | k,
+            0x2b => j ^ k,
+            _ => return Err(13),
+        };
+    }
+    Err(13)
+}
