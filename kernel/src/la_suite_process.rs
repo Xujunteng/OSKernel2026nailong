@@ -1441,8 +1441,19 @@ pub(super) fn run(
                         continue;
                     }
                     let stack_limit = (stack_limit, task.credentials.auxv());
+                    // Loading the first image after fork can consume the entire
+                    // ordinary slice before the child runs a user instruction.
+                    // Preserve only its remaining turn. Re-exec cannot renew it.
+                    let first_load = (!task.execed
+                        && task.scheduling.priority == 0
+                        && tasks.active_queue == DispatchQueue::GlobalOrdinary)
+                        .then(constant_clock::ticks);
                     match task.exec(active, stack_limit, args, space, fs) {
                         Ok(()) => {
+                            if let Some(start) = first_load {
+                                let elapsed = constant_clock::ticks().saturating_sub(start);
+                                tasks.scheduled_at = tasks.scheduled_at.saturating_add(elapsed);
+                            }
                             tasks.actions[active].reset_caught();
                             task.signals.after_exec();
                             task.altstack = AltStack::DISABLED;
