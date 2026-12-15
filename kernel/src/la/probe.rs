@@ -161,6 +161,22 @@ fn verify_preemption(
             .unwrap();
         next_space
     };
+    #[cfg(all(feature = "la-nx-hit-probe", feature = "la-nx-guard"))]
+    {
+        // A writable alias must evict a cached physical frame, both on
+        // insertion and when changing the permissions of an existing alias.
+        let alias = va + PAGE_SIZE;
+        assert_eq!(space.immutable_text(va), Some(text));
+        // SAFETY: only this inactive test address space owns the text frame.
+        unsafe { space.map_user(alias, text, true, false).unwrap() };
+        assert!(space.immutable_text(va).is_none());
+        space.protect_user(alias, true, false, false).unwrap();
+        assert_eq!(space.immutable_text(va), Some(text));
+        space.protect_user(alias, true, true, false).unwrap();
+        assert!(space.immutable_text(va).is_none());
+        space.unmap_user(alias).unwrap();
+        assert_eq!(space.immutable_text(va), Some(text));
+    }
     let frequency = timer::frequency().expect("LA constant timer frequency");
     let quantum = (frequency / 500).max(4) as usize;
     let mut contexts = [Context::new(va, sp), Context::new(va, sp)];
@@ -302,6 +318,24 @@ fn verify_nx_hits(
         assert_eq!((fault.plv, fault.code, fault.badv), (3, 4, data));
         assert_eq!(&ctx.regs[12..14], &[17, 18]);
         assert_eq!(ctx.pc, read + 12);
+        // Exercise a mixed-permission ELF-style mapping. Only the tail of
+        // this dedicated page is used as data. A write has to finish at the
+        // original user PC after leaving the read-only translation window.
+        let store = va + (addr_of!(__la_memory_store).addr() - addr_of!(__la_spinner_start).addr());
+        space.protect_user(va, true, true, true).unwrap();
+        let text = space.immutable_text(entry).unwrap();
+        let mut mixed = Context::new(entry, va + PAGE_SIZE);
+        mixed.regs[4] = data;
+        mixed.regs[5] = store;
+        trap::WINDOW_USED.store(false, core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: both dedicated pages are pinned until this context stops.
+        let event = unsafe { trap::resume_for(space, &mut mixed, Some(hz / 10)) };
+        assert!(trap::WINDOW_USED.swap(false, core::sync::atomic::Ordering::Relaxed));
+        assert_eq!((event.plv, event.code, mixed.pc), (3, 12, store + 4));
+        // SAFETY: stopped user, aligned word in the same physical page.
+        let word = unsafe { read_volatile(text.as_ptr().add(PAGE_SIZE - 16).cast::<usize>()) };
+        assert_eq!(word, data);
+        space.protect_user(va, true, false, true).unwrap();
         crate::println!("[la-nx] data permissions verified");
     }
     // SAFETY: the sole boot hart owns the inactive probe stack. Both
@@ -311,9 +345,17 @@ fn verify_nx_hits(
         let mut ctx = Context::new(entry, sp);
         ctx.regs[4] = read;
         ctx.regs[5] = target;
+        ctx.regs[21] = 0x1234;
+        #[cfg(feature = "la-nx-guard")]
+        trap::WINDOW_USED.store(false, core::sync::atomic::Ordering::Relaxed);
         // SAFETY: same isolated text and stack as the protection probe.
         let fault = unsafe { trap::resume_for(space, &mut ctx, Some(hz / 10)) };
         assert_eq!(fault.plv, 3);
+        #[cfg(feature = "la-nx-guard")]
+        {
+            assert!(trap::WINDOW_USED.swap(false, core::sync::atomic::Ordering::Relaxed));
+            assert_eq!((ctx.regs[12], ctx.regs[21]), (0, 0x1234));
+        }
         if read == data {
             assert_eq!(ctx.regs[6], 17); // the load retired before the branch
             assert_eq!(ctx.pc, target);

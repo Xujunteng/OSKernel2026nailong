@@ -37,7 +37,7 @@ const ENTRIES: usize = PAGE_SIZE / size_of::<u64>();
 const PAGE_MASK: usize = PAGE_SIZE - 1;
 pub(super) const USER_VA_BITS: usize = 39; // Three 9-bit levels and a 12-bit offset.
 pub(crate) const USER_END: usize = 1 << USER_VA_BITS;
-const PTE_VALID_USER: u64 = 1 | (3 << 2); // MAT=0, matching the kernel RAM window.
+pub(super) const PTE_VALID_USER: u64 = 1 | (3 << 2); // MAT=0, matching the kernel RAM window.
 const PTE_DIRTY: u64 = 1 << 1;
 const PTE_NR: u64 = 1 << 61;
 const PTE_NX: u64 = 1 << 62;
@@ -80,6 +80,10 @@ pub struct AddressSpace<'a> {
     tables: &'a mut [Table],
     physical: usize,
     used: usize,
+    // Physical frames checked for writable aliases. The executable VA
+    // and actual instruction words are still checked on every dispatch.
+    #[cfg(feature = "la-nx-guard")]
+    immutable: [core::cell::Cell<usize>; 16],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,6 +104,8 @@ impl<'a> AddressSpace<'a> {
             tables,
             physical,
             used: 1,
+            #[cfg(feature = "la-nx-guard")]
+            immutable: core::array::from_fn(|_| core::cell::Cell::new(0)),
         })
     }
 
@@ -109,6 +115,8 @@ impl<'a> AddressSpace<'a> {
     pub fn clear(&mut self) {
         self.tables[0] = Table::EMPTY;
         self.used = 1;
+        #[cfg(feature = "la-nx-guard")]
+        self.immutable.fill(core::cell::Cell::new(0));
     }
 
     pub(super) fn root(&self) -> usize {
@@ -177,6 +185,13 @@ impl<'a> AddressSpace<'a> {
             return Err(MapError::AlreadyMapped);
         }
         *entry = pa | PTE_VALID_USER | access_bits(readable, writable, executable);
+        #[cfg(feature = "la-nx-guard")]
+        if writable {
+            let slot = &self.immutable[pa as usize / PAGE_SIZE % self.immutable.len()];
+            if slot.get() == pa as usize {
+                slot.set(0);
+            }
+        }
         Ok(())
     }
 
@@ -203,6 +218,29 @@ impl<'a> AddressSpace<'a> {
     fn user_leaf(&mut self, va: usize) -> Result<&mut u64, MapError> {
         let (table, index) = self.leaf_index(va)?;
         Ok(&mut self.tables[table].0[index])
+    }
+
+    /// Reject writable data aliases. During a window the refill handler
+    /// also masks writes through *all* executable mappings of this frame.
+    /// The caller checks the actual bytes again before each new window.
+    #[cfg(feature = "la-nx-guard")]
+    pub(super) fn immutable_text(&self, pc: usize) -> Option<NonNull<u8>> {
+        let backing = self.instruction_page(pc)?;
+        let addr = backing.as_ptr().addr();
+        let slot = &self.immutable[addr / PAGE_SIZE % self.immutable.len()];
+        if slot.get() == addr {
+            return Some(backing);
+        }
+        let mask = !(PTE_NR | PAGE_MASK as u64) | PTE_DIRTY;
+        let writable = backing.as_ptr() as u64 | PTE_DIRTY | PTE_NX;
+        if self.tables[..self.used]
+            .iter()
+            .any(|table| table.0.iter().any(|e| e & mask == writable))
+        {
+            return None;
+        }
+        slot.set(addr);
+        Some(backing)
     }
 
     /// Fetch only aligned instructions from executable PLV3 mappings.
@@ -268,6 +306,10 @@ impl<'a> AddressSpace<'a> {
         writable: bool,
         executable: bool,
     ) -> Result<(), MapError> {
+        #[cfg(feature = "la-nx-guard")]
+        if writable {
+            self.immutable.fill(core::cell::Cell::new(0));
+        }
         let entry = self.user_leaf(va)?;
         *entry =
             (*entry & !(PTE_DIRTY | PTE_NR | PTE_NX)) | access_bits(readable, writable, executable);

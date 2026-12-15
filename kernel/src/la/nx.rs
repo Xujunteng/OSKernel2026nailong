@@ -85,7 +85,12 @@ fn timer_pending() -> bool {
 /// # Safety
 /// Same single-hart ownership and backing lifetime as resume_for. Called
 /// only on PLV3 PIL/PIS with BADI read before resuming any user context.
-pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u32) -> bool {
+pub(super) unsafe fn handle(
+    space: &AddressSpace<'_>,
+    ctx: &mut Context,
+    insn: u32,
+    work: &mut usize,
+) -> bool {
     let store = (ctx.estat >> 16) & 63 == 2;
     let Some(mapped) = space.data_byte(ctx.badv, store, true) else {
         return false;
@@ -256,6 +261,7 @@ pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u
                 if let Some(delta) =
                     nx_step::byte_loop(words, &mut ctx.regs, page, data, BUDGET - i, timer_pending)
                 {
+                    i = BUDGET;
                     ctx.pc += delta;
                     break;
                 }
@@ -268,6 +274,7 @@ pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u
             ctx.pc += 4;
             i += 1;
         }
+        *work += i;
         return true;
     }
     ctx.pc += 4;

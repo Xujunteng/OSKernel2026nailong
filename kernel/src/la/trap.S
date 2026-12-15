@@ -110,6 +110,27 @@ __la_refill:
     # TLB refill enters DA mode; the code and table addresses are physical.
     csrwr   $t0, 0x8b
     csrwr   $t1, 0x32
+    .if {nx_guard}
+    # A translation window is present only during a checked PLV3 run.
+    csrrd   $t0, 0x33
+    beqz    $t0, .Lordinary
+    csrrd   $t1, 0x89
+    srli.d  $t1, $t1, 14
+    li.d    $t0, 0x80000000
+    bne     $t1, $t0, .Lordinary
+    csrrd   $t0, 0x33
+    csrrd   $t1, 0x89
+    bstrpick.d $t1, $t1, 13, 13
+    slli.d  $t1, $t1, 13
+    add.d   $t1, $t1, $t0
+    move    $t0, $t1
+    csrwr   $t0, 0x8c
+    lu12i.w $t0, 1
+    add.d   $t1, $t1, $t0
+    csrwr   $t1, 0x8d
+    b       .Lfill
+.Lordinary:
+    .endif
     # Match map_user's address width before inspecting any directory.
     csrrd   $t1, 0x89
     srli.d  $t1, $t1, {user_va_bits}
@@ -137,6 +158,31 @@ __la_refill:
         .endif
         csrwr   $t1, \csr
     .endm
+    .if {nx_guard}
+    csrrd   $t1, 0x33
+    beqz    $t1, .Lguarded_pair
+    # Direct internal branches only. Keep original NX and dirty bits.
+    # NR mappings use the slow path even on stores: a cached store
+    # translation on stock QEMU must not grant subsequent reads.
+    .macro window_leaf offset, csr
+        ld.d    $t1, $t0, \offset
+        rotri.d $t1, $t1, 62
+        bgez    $t1, 1f
+        move    $t1, $zero
+1:      rotri.d $t1, $t1, 1
+        # NX is now the sign bit. Preserve data permissions. Executable
+        # mappings (including ELF RWE) are read-only in this window.
+        # On PME retry at the original PC with the ordinary mapping.
+        bltz    $t1, 2f
+        bstrins.d $t1, $zero, 2, 2
+2:      rotri.d $t1, $t1, 1
+        csrwr   $t1, \csr
+    .endm
+    window_leaf 0, 0x8c
+    window_leaf 8, 0x8d
+    b       .Lfill
+.Lguarded_pair:
+    .endif
     load_leaf 0, 0x8c
     load_leaf 8, 0x8d
     .if {nx_refill}
@@ -210,6 +256,12 @@ __la_memory_load:
     # One user slice: the branch must reuse the existing translation.
     .globl __la_read_and_jump
 __la_read_and_jump:
+    .if {nx_guard}
+    li.w   $t0, 5000
+1:  ld.w   $a2, $a0, 0
+    addi.w $t0, $t0, -1
+    bnez   $t0, 1b
+    .endif
     ld.w   $a2, $a0, 0
     jirl   $zero, $a1, 0
     .endif
