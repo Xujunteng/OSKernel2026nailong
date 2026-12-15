@@ -404,6 +404,21 @@ impl VmLayout {
             };
             page
         };
+        // dlopen and file mappings still need the ordinary arena. Avoid
+        // spending its last contiguous tail on an unhinted guard stack.
+        // Leave at most one stack (capped at 1 MiB) when sparse placement
+        // succeeds. A full sparse arena must not prevent using a low hole.
+        if fallback
+            && prot == 0
+            && addr == 0
+            && self.limit - start - count < count.min((1 << 20) / PAGE)
+        {
+            // Fresh non-fixed PROT_NONE reservations never install a leaf.
+            let high = self.map_sparse(args, count, |_, _, _| Err(ENOMEM));
+            if high >= 0 {
+                return high;
+            }
+        }
         if let Err(error) = self.ensure_metadata(start + count) {
             return error;
         }
@@ -716,6 +731,26 @@ mod tests {
         let mut huge = read;
         huge[1] = reservations::SIZE + 1;
         assert_eq!(vm.mmap(huge, |_, _, _| panic!()), ENOMEM);
+    }
+
+    #[test]
+    fn guarded_stack_leaves_space_for_late_file_mappings() {
+        let mut vm = VmLayout::new(BASE);
+        let fill = args(0, (MMAP_PAGES - 4) * PAGE, MAP_PRIVATE);
+        assert!(vm.mmap(fill, |_, _, _| Ok(())) > 0);
+        let flags = MAP_ANONYMOUS | MAP_PRIVATE | MAP_STACK;
+        let stack = [0, 4 * PAGE, 0, flags, usize::MAX, 0];
+        assert_eq!(
+            vm.mmap(stack, |_, _, _| panic!()),
+            reservations::START as isize
+        );
+        let file = [0, 4 * PAGE, 5, MAP_PRIVATE, 7, 0];
+        let mapped = vm.mmap(file, |_, prot, src| {
+            assert_eq!(prot, 5);
+            assert_eq!(src.unwrap().fd, 7);
+            Ok(())
+        });
+        assert_eq!(mapped, (BASE + (PAGES - 4) * PAGE) as isize);
     }
 
     #[test]
