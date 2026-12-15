@@ -2672,18 +2672,25 @@ impl FileState {
     fn check_exec_no_writers(&self, inode: u32) -> Result<()> {
         let target = self.file_object_id(inode);
         let target_upper = self.overlay_upper_object_id(inode);
-        for file in self.files.iter().flatten() {
-            if file.flags & O_PATH != 0 || !matches!(file.flags & 3, 1 | 2) || file.device.is_some()
-            {
-                continue;
-            }
-            if let Object::Node(open_inode) = file.object {
-                let open_id = self.file_object_id(open_inode);
-                let open_upper = self.overlay_upper_object_id(open_inode);
-                if Self::same_writable_object(target, target_upper, open_id, open_upper) {
-                    return Err(ETXTBSY);
-                }
-            }
+        let aliases_target = |other| {
+            Self::same_writable_object(
+                target,
+                target_upper,
+                self.file_object_id(other),
+                self.overlay_upper_object_id(other),
+            )
+        };
+        if self.files.iter().flatten().any(|file| {
+            file.flags & O_PATH == 0
+                && matches!(file.flags & 3, 1 | 2)
+                && file.device.is_none()
+                && matches!(file.object, Object::Node(other) if aliases_target(other))
+        }) || self
+            .mapping_refs
+            .iter()
+            .any(|r| r.opened_for_write && aliases_target(r.path.inode))
+        {
+            return Err(ETXTBSY);
         }
         Ok(())
     }

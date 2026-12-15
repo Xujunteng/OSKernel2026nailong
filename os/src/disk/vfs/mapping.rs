@@ -25,6 +25,9 @@ pub(super) struct MappingRef {
     pub(super) path: super::PathRef,
     pub(super) name: OpenName,
     pub(super) writable: bool,
+    // mmap holds the open description even after close. Its original write
+    // access is independent of MAP_PRIVATE and the current page permissions.
+    pub(super) opened_for_write: bool,
     pub(super) deleted: bool,
 }
 
@@ -200,6 +203,7 @@ impl FileState {
             },
             name,
             writable: shared && may_write,
+            opened_for_write: open.flags & 3 == 2,
             deleted: super::overlay::contains(logical) && self.overlay_unlinked(logical),
         });
         Ok(MappingSource {

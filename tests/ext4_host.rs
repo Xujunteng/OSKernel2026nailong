@@ -9905,3 +9905,42 @@ fn overlay_exec_and_lease_denials_precede_copy_up() {
     assert_eq!(files.read_exec(&mut fs, "/tmp/o/f", &mut buf), Ok(6));
     assert_eq!(&buf, b"abcdef");
 }
+
+#[test]
+fn executable_mapping_retains_original_open_mode_until_last_unmap() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"/tmp/mapped\0").unwrap();
+    HostUser::store(32, b"data").unwrap();
+    macro_rules! call {
+        ($nr:expr,$args:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $nr, $args)
+        };
+    }
+    for shared in [true, false] {
+        assert_eq!(call!(56, [cwd, 0, 0o102, 0o755, 0, 0]), 3);
+        assert_eq!(call!(64, [3, 32, 4, 0, 0, 0]), 4);
+        let first = files.map_source(&mut fs, 3, shared, false).unwrap();
+        let second = files.map_source(&mut fs, 3, shared, true).unwrap();
+        assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
+        files.release_mapping(&second);
+        assert!(matches!(
+            files.exec_identity(&mut fs, "/tmp/mapped"),
+            Err(-26)
+        ));
+        files.release_mapping(&first);
+        assert!(files.exec_identity(&mut fs, "/tmp/mapped").is_ok());
+
+        // A private writable view from a read-only fd never modifies the file.
+        assert_eq!(call!(56, [cwd, 0, 0, 0, 0, 0]), 3);
+        let ro = files.map_source(&mut fs, 3, false, true).unwrap();
+        assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
+        assert!(files.exec_identity(&mut fs, "/tmp/mapped").is_ok());
+        files.release_mapping(&ro);
+    }
+}
