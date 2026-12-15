@@ -40,6 +40,8 @@ pub struct TaskControlBlockInner {
     pub task_status: TaskStatus,
     pub memory_set: TaskAddressSpace,
     pub parent: Option<Weak<TaskControlBlock>>,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) vfork_waiter: Option<Weak<TaskControlBlock>>,
     pub children: Vec<Arc<TaskControlBlock>>,
     pub exit_code: i32,
     /// Last waitable stop/continue transition. Only used on the group leader.
@@ -181,6 +183,8 @@ impl TaskControlBlock {
                     children: Vec::new(),
                     exit_code: 0,
                     #[cfg(feature = "disk-suite")]
+                    vfork_waiter: None,
+                    #[cfg(feature = "disk-suite")]
                     job_event: None,
                     #[cfg(feature = "disk-suite")]
                     scheduling: Default::default(),
@@ -274,11 +278,15 @@ impl TaskControlBlock {
     }
 
     #[cfg(feature = "disk-suite")]
-    pub(crate) fn clone_thread(self: &Arc<Self>) -> Result<Arc<Self>, isize> {
-        let parent = self.inner_exclusive_access();
+    pub(crate) fn clone_vm(self: &Arc<Self>, thread: bool) -> Result<Arc<Self>, isize> {
+        let mut parent = self.inner_exclusive_access();
         let pid = Arc::new(try_pid_alloc()?);
         let space = parent.memory_set.share_for_thread(pid.0)?;
-        Ok(self.child_task(&parent, pid, space, true))
+        let child = self.child_task(&parent, pid, space, thread);
+        if !thread {
+            parent.children.push(Arc::clone(&child));
+        }
+        Ok(child)
     }
 
     fn child_task(
@@ -320,6 +328,8 @@ impl TaskControlBlock {
                     parent: (!thread).then(|| Arc::downgrade(self)),
                     children: Vec::new(),
                     exit_code: 0,
+                    #[cfg(feature = "disk-suite")]
+                    vfork_waiter: None,
                     #[cfg(feature = "disk-suite")]
                     job_event: None,
                     #[cfg(feature = "disk-suite")]
@@ -372,6 +382,8 @@ pub enum TaskStatus {
     Running,
     #[cfg(feature = "disk-suite")]
     WaitingForChild,
+    #[cfg(feature = "disk-suite")]
+    WaitingForVfork(usize),
     #[cfg(feature = "disk-suite")]
     WaitingForSignal(u64),
     #[cfg(feature = "disk-suite")]

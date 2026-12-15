@@ -41,6 +41,16 @@ impl ProcessLimits {
     }
 }
 
+pub(crate) fn fsize_soft_limit() -> usize {
+    current_task()
+        .expect("file size limit of a running process")
+        .resource_limits
+        .0
+        .exclusive_access()
+        .fsize
+        .soft
+}
+
 pub(crate) fn stack_soft_limit() -> usize {
     current_task()
         .expect("stack limit of a running process")

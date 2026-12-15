@@ -111,6 +111,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         drop(credentials);
         task.membership.did_exec();
         disk::commit_exec(identity, interpreter, files);
+        process::release_vfork(&task);
         Ok(())
     })
 }
@@ -252,6 +253,7 @@ fn run_case(case: &Case) -> Outcome {
     task.inner_exclusive_access().comm = disk::ProcStat::command(case.path);
     let files = disk::prepare_exec_files().expect("initial table is private");
     disk::commit_exec(identity, interpreter, files);
+    process::release_vfork(&task);
     let task = Arc::new(task);
     {
         let mut state = RUN.exclusive_access();

@@ -331,11 +331,8 @@ fn deliver_pending_signals() {
 
 fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     let lock_wait = id == 25 && is_blocking_record_lock(args[1] as u32);
-    let tid = if lock_wait || id == 56 {
-        crate::task::current_task().unwrap().getpid()
-    } else {
-        0
-    };
+    // Regular-file writes and truncates may queue SIGXFSZ for the caller.
+    let tid = crate::task::current_task().unwrap().getpid();
     loop {
         let (result, before, after, truncation, lease_deadline, interest) =
             with_files(|files, fs| {
@@ -625,6 +622,10 @@ pub(crate) fn read_syslog(action: i32, address: usize, len: i32) -> isize {
 struct UserMemory;
 
 impl User for UserMemory {
+    fn fsize_limit() -> usize {
+        crate::task::disk_suite::rlimit::fsize_soft_limit()
+    }
+
     fn nofile_limit() -> usize {
         crate::task::disk_suite::rlimit::nofile_soft_limit()
     }

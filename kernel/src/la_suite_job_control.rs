@@ -6,7 +6,7 @@ use super::*;
 impl Tasks<'_> {
     pub(super) fn runnable(&self, slot: usize) -> bool {
         let task = &self.slots[slot];
-        if !task.state.is_live() || matches!(task.state, State::Exited(_)) {
+        if task.vfork_wait || !task.state.is_live() || matches!(task.state, State::Exited(_)) {
             return false;
         }
         let group = &self.slots[task.group];

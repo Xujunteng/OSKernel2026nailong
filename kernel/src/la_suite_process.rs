@@ -122,7 +122,10 @@ struct Task {
     signals: Signals,
     altstack: AltStack,
     started_at: u64,
-    thread_cpu_ticks: u64,
+    thread_cpu: CpuTimes,
+    // A vfork child has its own PID and files but borrows the caller's VM.
+    vfork_parent: Option<usize>,
+    vfork_wait: bool,
 }
 
 // Only one active hart can copy old userspace arguments at a time. Keep the
@@ -158,7 +161,9 @@ impl Task {
         signals: Signals::EMPTY,
         altstack: AltStack::DISABLED,
         started_at: 0,
-        thread_cpu_ticks: 0,
+        thread_cpu: CpuTimes::ZERO,
+        vfork_parent: None,
+        vfork_wait: false,
     };
 
     fn is_process(&self, slot: usize) -> bool {
@@ -199,9 +204,16 @@ impl Task {
                 let user = image_pool::exec(slot, path, argv, envp, stack_limit, program)?;
                 // Commit to the new image only after the path, ELF and initial
                 // stack are valid. The current slot and parent/child IDs survive.
-                suite_vm::exit(space, fs.descriptors);
+                if self.vfork_parent.is_none() {
+                    suite_vm::exit(space, fs.descriptors);
+                } else {
+                    ACTIVE_GROUP.store(slot, Ordering::Relaxed);
+                }
                 self.mapping = user.mapping;
                 activate_image(space, self.mapping, Some(user.sp));
+                if self.vfork_parent.is_some() {
+                    suite_vm::select(slot, space);
+                }
                 fs.descriptors.set_exec_identity(identity, interpreter);
                 fs.descriptors.commit_exec_files(files);
                 fs.descriptors.proc_exec(slot, path, argv.iter().copied());
@@ -380,10 +392,8 @@ impl<'a> Tasks<'a> {
 
     fn charge_cpu(&mut self, slot: usize, user: u64, system: u64) {
         let thread = &mut self.slots[slot];
-        thread.thread_cpu_ticks = thread
-            .thread_cpu_ticks
-            .saturating_add(user)
-            .saturating_add(system);
+        thread.thread_cpu.add_user(user);
+        thread.thread_cpu.add_system(system);
         let process = &mut self.process_cpu[thread.group];
         process.add_user(user);
         process.add_system(system);
@@ -460,12 +470,12 @@ impl<'a> Tasks<'a> {
         space: &mut AddressSpace<'_>,
         fs: &mut crate::vfs::FileState,
     ) {
-        let previous = self.slots[self.active].group;
         let owner = self.slots[slot].group;
-        if previous != owner {
-            ACTIVE_GROUP.store(owner, Ordering::Relaxed);
-            activate_image(space, self.slots[owner].mapping, None);
-            suite_vm::select(owner, space);
+        let vm = self.slots[owner].vfork_parent.unwrap_or(owner);
+        if ACTIVE_GROUP.load(Ordering::Relaxed) != vm {
+            ACTIVE_GROUP.store(vm, Ordering::Relaxed);
+            activate_image(space, self.slots[vm].mapping, None);
+            suite_vm::select(vm, space);
         }
         self.active = slot;
         fs.credentials = self.slots[slot].credentials;
@@ -683,7 +693,21 @@ impl<'a> Tasks<'a> {
             CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SETTLS | PARENT_SETTID | CLONE_FILES;
         let thread =
             args[0] & THREAD == THREAD && args[0] & !(THREAD | extra | 0x40000 | 0x400000) == 0;
-        if !thread && args[0] & !extra != SIGCHLD {
+        const CLONE_VM: usize = 0x100;
+        const CLONE_VFORK: usize = 0x4000;
+        let vfork = args[0] == (CLONE_VM | CLONE_VFORK | SIGCHLD);
+        // A borrowed slot must stay alive and keep its image until release.
+        // Do not permit another owner or a competing sibling exec.
+        if self.slots[self.active].vfork_parent.is_some()
+            || (vfork
+                && (self.slots[self.active].group != self.active
+                    || self.slots.iter().enumerate().any(|(i, t)| {
+                        i != self.active && t.group == self.active && t.state.is_live()
+                    })))
+        {
+            return Err(-95);
+        }
+        if !thread && !vfork && args[0] & !extra != SIGCHLD {
             return Err(-22);
         }
         let sp = args[1];
@@ -720,16 +744,20 @@ impl<'a> Tasks<'a> {
         if thread {
             fs.clone_files(parent, parent_tid, pid, true, share_files)?;
         } else {
-            let tids = suite_vm::fork_tid_pages(
-                (args[0] & PARENT_SETTID != 0).then_some(args[2]),
-                (args[0] & CLONE_CHILD_SETTID != 0).then_some(child_tid),
-            )?;
-            image_pool::fork(group, child, &self.slots[group].mapping)?;
-            if let Err(error) = fs.clone_files(parent, parent_tid, pid, false, share_files) {
-                image_pool::release(child);
-                return Err(error);
+            if vfork {
+                fs.clone_files(parent, parent_tid, pid, false, false)?;
+            } else {
+                let tids = suite_vm::fork_tid_pages(
+                    (args[0] & PARENT_SETTID != 0).then_some(args[2]),
+                    (args[0] & CLONE_CHILD_SETTID != 0).then_some(child_tid),
+                )?;
+                image_pool::fork(group, child, &self.slots[group].mapping)?;
+                if let Err(error) = fs.clone_files(parent, parent_tid, pid, false, share_files) {
+                    image_pool::release(child);
+                    return Err(error);
+                }
+                suite_vm::fork(child, pid, tids);
             }
-            suite_vm::fork(child, pid, tids);
             self.actions[child] = self.actions[group];
             self.process_cpu[child] = CpuTimes::ZERO;
             fs.proc_fork(group, child);
@@ -789,7 +817,11 @@ impl<'a> Tasks<'a> {
             task.context.regs[2] = tls;
         }
         task.started_at = constant_clock::ticks();
-        task.thread_cpu_ticks = 0;
+        task.thread_cpu = CpuTimes::ZERO;
+        if vfork {
+            self.slots[self.active].vfork_wait = true;
+            task.vfork_parent = Some(self.active);
+        }
         task.id = ProcessIdentity {
             pid,
             parent_pid: if thread {
@@ -1066,7 +1098,7 @@ pub(super) fn run(
         let interval = Some(deadline.saturating_sub(now).max(1) as usize);
         let active = tasks.active;
         let limits = tasks.current_limits();
-        UserMemory::set_nofile_limit(limits.nofile.soft);
+        UserMemory::set_file_limits(limits.nofile.soft, limits.fsize.soft);
         let stack_limit = limits.stack.soft;
         if let Err(sig) = tasks.deliver_active(hz, fs.descriptors) {
             if tasks.slots[tasks.slots[active].group].id.pid == root.pid {
@@ -1337,6 +1369,31 @@ pub(super) fn run(
                     tasks.slots[active].complete_syscall(value);
                     continue;
                 }
+                165 => {
+                    let process = tasks.process_cpu[task.group];
+                    let who = args[0] as i32;
+                    let mut usage = match who {
+                        0 => process,
+                        1 => task.thread_cpu,
+                        -1 => CpuTimes {
+                            user: process.children_user,
+                            system: process.children_system,
+                            ..CpuTimes::ZERO
+                        },
+                        _ => {
+                            task.complete_syscall(-22);
+                            continue;
+                        }
+                    };
+                    // Include this live syscall slice only in the snapshot.
+                    if who != -1 {
+                        usage.add_system(constant_clock::ticks().wrapping_sub(trapped_at));
+                    }
+                    let bytes = crate::linux_times::rusage(usage.user, usage.system, hz);
+                    let value = UserMemory::store(args[1], &bytes).map_or_else(|e| e, |()| 0);
+                    task.complete_syscall(value);
+                    continue;
+                }
                 167 if matches!(args[0] as i32, 3 | 4) => {
                     let owner = task.group;
                     let value = crate::linux_credentials::dumpability(
@@ -1471,6 +1528,9 @@ pub(super) fn run(
                             task.altstack = AltStack::DISABLED;
                             task.robust = 0;
                             task.clear_tid = 0;
+                            if let Some(parent) = task.vfork_parent.take() {
+                                tasks.slots[parent].vfork_wait = false;
+                            }
                             for (slot, worker) in tasks.slots.iter_mut().enumerate() {
                                 if slot != active
                                     && worker.group == active

@@ -10,6 +10,7 @@ const CLONE_SETTLS: usize = 0x0008_0000;
 const CLONE_PARENT_SETTID: usize = 0x0010_0000;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+const CLONE_VFORK: usize = 0x4000;
 const CLONE_VM: usize = 0x100;
 const CLONE_FS: usize = 0x200;
 const CLONE_FILES: usize = 0x400;
@@ -34,7 +35,8 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
     let thread = flags & THREAD_SHARING == THREAD_SHARING
         && flags & !(THREAD_SHARING | CLONE_SYSVSEM | CLONE_DETACHED | supported) == 0;
     let fork = flags & 0xff == SIGCHLD && flags & !(0xff | supported) == 0;
-    if !thread && !fork {
+    let vfork = flags == (CLONE_VM | CLONE_VFORK | SIGCHLD);
+    if !thread && !fork && !vfork {
         super::missing_syscall(220);
         return -38;
     }
@@ -58,8 +60,8 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
     {
         return -14;
     }
-    let child = if thread {
-        match parent.clone_thread() {
+    let child = if thread || vfork {
+        match parent.clone_vm(thread) {
             Ok(task) => task,
             Err(e) => return e,
         }
@@ -140,8 +142,40 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         super::itimer::fork_target(parent.tgid(), &child);
     }
     RUN.exclusive_access().descendants.push(Arc::clone(&child));
+    if vfork {
+        child.inner_exclusive_access().vfork_waiter = Some(Arc::downgrade(&parent));
+    }
     add_task(child);
+    if vfork {
+        drop(parent);
+        // No interrupts can dispatch the child between enqueue and park.
+        // The case supervisor owns the stack even if a timeout cancels it.
+        let caller = super::take_current_task().expect("vfork caller");
+        let mut inner = caller.inner_exclusive_access();
+        inner.task_status = TaskStatus::WaitingForVfork(pid);
+        let context: *mut super::TaskContext = &mut inner.task_cx;
+        drop(inner);
+        drop(caller);
+        // SAFETY: no references to the suspended task cross this switch.
+        unsafe { super::schedule(context) };
+    }
     pid as isize
+}
+
+/// A failed exec keeps the parent parked. Only detaching the shared
+/// address space releases the calling thread (possibly a nonleader).
+pub(super) fn release_vfork(child: &TaskControlBlock) {
+    let Some(waiter) = child.inner_exclusive_access().vfork_waiter.take() else {
+        return;
+    };
+    if let Some(task) = waiter.upgrade() {
+        let mut inner = task.inner_exclusive_access();
+        if inner.task_status == TaskStatus::WaitingForVfork(child.getpid()) {
+            inner.task_status = TaskStatus::Ready;
+            drop(inner);
+            add_task(task);
+        }
+    }
 }
 
 pub(super) fn finish_child(run: &super::Run, task: &Arc<TaskControlBlock>, code: i32) {
@@ -157,6 +191,7 @@ pub(super) fn finish_child(run: &super::Run, task: &Arc<TaskControlBlock>, code:
         orphan.inner_exclusive_access().parent = None;
     }
     drop(inner);
+    release_vfork(task);
     notify_parent(run, task, super::wait::exit_status(code));
 }
 

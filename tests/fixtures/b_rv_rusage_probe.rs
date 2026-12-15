@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Exercise RV Linux process, thread and reaped-child CPU accounting.
+//! Exercise RV and LA Linux process, thread and reaped-child CPU accounting.
 #![no_std]
 #![no_main]
 
@@ -8,10 +8,17 @@ use core::sync::atomic::{AtomicI32, AtomicU64, Ordering::SeqCst};
 
 fn sys(id: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
     let result;
-    // SAFETY: raw RV64 Linux user syscall. Invalid pointers are intentional error tests.
+    // SAFETY: this fixture invokes the target Linux syscall ABI with explicit
+    // pointer arguments. Intentionally invalid pointers test kernel validation.
     unsafe {
-        asm!("ecall", in("a7") id, inlateout("a0") a => result, in("a1") b, in("a2") c,
-             in("a3") d, in("a4") e, in("a5") f, options(nostack))
+        #[cfg(target_arch = "riscv64")]
+        asm!("ecall", in("a7") id, inlateout("a0") a => result,
+             in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f,
+             options(nostack));
+        #[cfg(target_arch = "loongarch64")]
+        asm!("syscall 0", in("$a7") id, inlateout("$a0") a => result,
+             in("$a1") b, in("$a2") c, in("$a3") d, in("$a4") e, in("$a5") f,
+             options(nostack));
     }
     result
 }
@@ -58,6 +65,7 @@ fn burn() -> [u64; 2] {
 
 static CLEAR_TID: AtomicI32 = AtomicI32::new(1);
 static WORKER_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "riscv64")]
 global_asm!(
     ".balign 4",
     ".globl start_worker",
@@ -65,9 +73,21 @@ global_asm!(
     "li a7, 220",
     "ecall",
     "beqz a0, worker",
-    "ret"
+    "ret",
 );
-
+#[cfg(target_arch = "loongarch64")]
+global_asm!(
+    ".globl start_worker",
+    "start_worker:",
+    // Move the wrapper's (tls, ctid) into the LA syscall's (ctid, tls).
+    "move $t0, $a3",
+    "move $a3, $a4",
+    "move $a4, $t0",
+    "li.d $a7, 220",
+    "syscall 0",
+    "beqz $a0, worker",
+    "jr $ra",
+);
 unsafe extern "C" {
     fn start_worker(flags: usize, stack: usize, ptid: usize, tls: usize, ctid: usize) -> isize;
 }
@@ -129,7 +149,10 @@ extern "C" fn _start() -> ! {
     );
     let child_cpu = usage(usize::MAX);
     check(child_cpu[0] >= 20_000 && child_cpu[1] > 0, 12);
+    #[cfg(target_arch = "riscv64")]
     let msg = b"RV thread, process and reaped-child CPU usage verified\n";
+    #[cfg(target_arch = "loongarch64")]
+    let msg = b"LA thread, process and reaped-child CPU usage verified\n";
     sys(64, [1, msg.as_ptr() as usize, msg.len(), 0, 0, 0]);
     finish(93, 0)
 }

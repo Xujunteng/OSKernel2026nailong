@@ -244,7 +244,7 @@ impl Tasks<'_> {
                     ),
                     2 | 3 => {
                         let ticks = if args[0] as i32 == 3 {
-                            u128::from(task.thread_cpu_ticks)
+                            u128::from(task.thread_cpu.user) + u128::from(task.thread_cpu.system)
                         } else {
                             let cpu = self.process_cpu[task.group];
                             u128::from(cpu.user) + u128::from(cpu.system)
@@ -398,7 +398,11 @@ impl Tasks<'_> {
             State::Exited(code) if !whole_group => code,
             _ => status,
         };
-        suite_vm::exit(space, files);
+        if let Some(parent) = self.slots[group].vfork_parent.take() {
+            self.slots[parent].vfork_wait = false;
+        } else {
+            suite_vm::exit(space, files);
+        }
         self.finish(group, final_status, files);
     }
 }

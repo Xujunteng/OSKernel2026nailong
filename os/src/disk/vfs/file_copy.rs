@@ -438,6 +438,11 @@ impl FileState {
                 }
                 let target = want.min(queued);
                 let is_mem = out_file.device.is_some_and(rtc::is_memory_device);
+                let target = if is_mem {
+                    target
+                } else {
+                    self.bounded_write::<U>(out_pos, target)?
+                };
                 let logical = dst;
                 let now = U::realtime();
                 let dst = if is_mem {
@@ -547,9 +552,9 @@ impl FileState {
         write: u64,
     ) -> Result<u64> {
         let now = U::realtime();
-        let target = self.transfer_target(fs, target, now)?;
         let read = range.start;
-        let len = range.end - read;
+        let len = self.bounded_write::<U>(write, (range.end - read) as usize)? as u64;
+        let target = self.transfer_target(fs, target, now)?;
         let on_fat = fat::contains(target);
         let mut buffer = [0; ram::BLOCK];
         let mut done = 0;

@@ -41,6 +41,8 @@ probe'
 fi
 if [ -n "$ltp_bin" ] && [ -d "$ltp_bin" ]; then
     export PATH="$PATH:$ltp_bin"
+    # LTP resolves resource_files relative to its own tree after chdir.
+    export LTPROOT=${ltp_bin%/testcases/bin}
 fi
 # These historical libc wrappers call a non-executable list directly.
 # Other scripts, including a disk's root basic_testcode.sh, run as supplied.

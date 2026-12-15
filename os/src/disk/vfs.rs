@@ -246,6 +246,10 @@ pub(crate) trait User {
     fn store(address: usize, input: &[u8]) -> Result<()>;
     fn path(address: usize, output: &mut [u8]) -> Result<&str>;
     fn console_write(bytes: &[u8]);
+    /// RLIMIT_FSIZE in bytes, or RLIM_INFINITY when unlimited.
+    fn fsize_limit() -> usize {
+        usize::MAX
+    }
     /// Exclusive upper bound for new descriptors in the calling process.
     fn nofile_limit() -> usize {
         MAX_FDS
@@ -672,6 +676,7 @@ pub(crate) struct FileState {
     fifo_opens: alloc::vec::Vec<fifo::PendingOpen>,
     record_locks: record_lock::RecordLocks,
     leases: lease::Leases,
+    fsize_exceeded: bool,
     proc: procfs::Processes,
     mapping_refs: alloc::vec::Vec<mapping::MappingRef>,
     next_mapping_key: u64,
@@ -713,6 +718,7 @@ impl FileState {
             fifo_opens: alloc::vec::Vec::new(),
             record_locks: record_lock::RecordLocks::new(),
             leases: lease::Leases::new(),
+            fsize_exceeded: false,
             proc: procfs::Processes::EMPTY,
             mapping_refs: alloc::vec::Vec::new(),
             next_mapping_key: 1,
@@ -1300,6 +1306,11 @@ impl FileState {
                 .map_err(IoError::from),
         };
         self.proc_maps = None;
+        // A short writev can finish at a vector boundary. Signal only if
+        // this syscall actually failed due to the caller's soft limit.
+        if core::mem::take(&mut self.fsize_exceeded) && matches!(result, Err(IoError::Errno(-27))) {
+            self.leases.push_signal(lease::SignalTarget::Tid(tid), 25); // SIGXFSZ
+        }
         match result {
             Ok(value) => Some(value as isize),
             Err(IoError::Errno(error)) => Some(error),
@@ -3153,6 +3164,19 @@ impl FileState {
         Ok(0)
     }
 
+    fn fsize_error(&mut self) -> isize {
+        self.fsize_exceeded = true;
+        -27 // EFBIG
+    }
+
+    fn bounded_write<U: User>(&mut self, position: u64, len: usize) -> Result<usize> {
+        let available = (U::fsize_limit() as u64).saturating_sub(position);
+        if len != 0 && available == 0 {
+            return Err(self.fsize_error());
+        }
+        Ok(len.min(available as usize))
+    }
+
     fn resize_node<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -3160,6 +3184,10 @@ impl FileState {
         size: u64,
     ) -> Result<()> {
         self.check_tmpfs_writable(inode)?;
+        // Lowering a limit below the current size must still allow shrinking.
+        if size > U::fsize_limit() as u64 && size > self.metadata(fs, inode)?.size {
+            return Err(self.fsize_error());
+        }
         if fat::contains(inode) {
             self.mount.get_mut().resize(
                 &mut *self.blocks.media()?,
@@ -3264,6 +3292,17 @@ impl FileState {
         self.check_mount_write(file.mount)?;
         if fat::contains(inode) {
             return Err(-95); // FAT has no preallocation support.
+        }
+        if mode & (KEEP_SIZE | COLLAPSE_RANGE) == 0 {
+            let start = if mode == INSERT_RANGE {
+                meta.size
+            } else {
+                offset as u64
+            };
+            let new_size = start.checked_add(size as u64).ok_or(-27isize)?;
+            if new_size > meta.size && new_size > U::fsize_limit() as u64 {
+                return Err(self.fsize_error());
+            }
         }
         if overlay::contains(inode) {
             let end = offset.checked_add(size).ok_or(-27isize)?;
@@ -4111,6 +4150,11 @@ impl FileState {
                 size
             } else {
                 position
+            };
+            let len = if write && !procfs::is_writable_sysctl(inode) {
+                self.bounded_write::<U>(position, len)?
+            } else {
+                len
             };
             if write && inode >= FIRST_INODE {
                 self.ram.borrow().check_write_seals(inode, position, len)?;

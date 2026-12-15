@@ -31,6 +31,7 @@ impl Limit {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
+    pub fsize: Limit,
     pub stack: Limit,
     pub core: Limit,
     pub nofile: Limit,
@@ -40,6 +41,7 @@ pub(crate) struct Limits {
 impl Limits {
     pub(crate) const fn new(stack: usize, nofile: usize, sigpending: usize) -> Self {
         Self {
+            fsize: Limit::fixed(usize::MAX),
             stack: Limit::fixed(stack),
             core: Limit {
                 soft: 0,
@@ -52,6 +54,7 @@ impl Limits {
 
     pub(crate) fn apply(&mut self, resource: u32, change: Option<Limit>) -> Result<Limit, isize> {
         let current = match resource {
+            1 => &mut self.fsize,
             3 => &mut self.stack,
             4 => &mut self.core,
             7 => &mut self.nofile,

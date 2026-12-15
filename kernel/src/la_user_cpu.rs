@@ -608,11 +608,15 @@ pub(crate) struct UserMemory;
 // On the boot hart, suite_process supplies the calling thread group's limit
 // before dispatching syscalls through the shared VFS and socket adapters.
 #[cfg(feature = "la-suite")]
+static ACTIVE_FSIZE_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[cfg(feature = "la-suite")]
 static ACTIVE_NOFILE_LIMIT: AtomicUsize = AtomicUsize::new(crate::vfs::MAX_FDS);
 
 #[cfg(feature = "la-suite")]
 impl UserMemory {
-    fn set_nofile_limit(limit: usize) {
+    fn set_file_limits(limit: usize, fsize: usize) {
+        ACTIVE_FSIZE_LIMIT.store(fsize, Ordering::Relaxed);
         ACTIVE_NOFILE_LIMIT.store(limit, Ordering::Relaxed);
     }
 }
@@ -678,6 +682,10 @@ fn walk_user(
 
 #[cfg(feature = "la-suite")]
 impl crate::vfs::User for UserMemory {
+    fn fsize_limit() -> usize {
+        ACTIVE_FSIZE_LIMIT.load(Ordering::Relaxed)
+    }
+
     fn nofile_limit() -> usize {
         ACTIVE_NOFILE_LIMIT.load(Ordering::Relaxed)
     }

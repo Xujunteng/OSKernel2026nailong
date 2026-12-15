@@ -50,6 +50,7 @@ pub(crate) fn publish_proc_stats(files: &mut disk::FileState) {
                 TaskStatus::Sleeping
                 | TaskStatus::Blocked
                 | TaskStatus::WaitingForChild
+                | TaskStatus::WaitingForVfork(_)
                 | TaskStatus::WaitingForSignal(_)
                 | TaskStatus::WaitingForFutex { .. } => b'S',
                 TaskStatus::Zombie | TaskStatus::ExitedThread => b'Z',
