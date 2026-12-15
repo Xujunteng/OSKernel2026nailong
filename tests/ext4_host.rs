@@ -9319,7 +9319,7 @@ fn stage3_proc_config_filesystems_and_loop_device() {
         10
     );
     USER.with_borrow(|m| assert_eq!(&m[320..330], b"loop-data!"));
-    // Detach frees slot 0 again.
+    // Detach frees slot 0 again and clears write stats.
     assert_eq!(
         f.syscall::<HostUser, _>(&mut fs, 29, [loop_fd, 0x4c01, 0, 0, 0, 0]),
         0
@@ -9399,6 +9399,13 @@ fn stage3_vfat_lfn_dir_ops_fspick_and_pipe_fstatfs() {
     assert_eq!(call!(57, [rfd as usize, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call!(35, [cwd, 160, 0, 0, 0, 0]), 0);
     assert_eq!(call!(35, [cwd, 48, 0x200, 0, 0, 0]), 0);
+
+    // mknod(S_IFREG) succeeds on writable VFAT; special files return EPERM (-1).
+    HostUser::store(240, b"/tmp/vfat/mknod_reg.txt\0").unwrap();
+    HostUser::store(280, b"/tmp/vfat/mknod_fifo\0").unwrap();
+    assert_eq!(call!(33, [cwd, 240, 0o100644, 0, 0, 0]), 0);
+    assert_eq!(call!(33, [cwd, 280, 0o010644, 0, 0, 0]), -1);
+    assert_eq!(call!(35, [cwd, 240, 0, 0, 0, 0]), 0);
 
     // 3. fspick + FSCONFIG_SET_FLAG("ro") + FSCONFIG_CMD_RECONFIGURE succeeds.
     assert!(vfs::FileState::handles(433));

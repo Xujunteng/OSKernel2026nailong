@@ -8,7 +8,36 @@ use super::{
 
 const ENOSPC: isize = -28;
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 pub(super) const COUNT: usize = 4;
+static WRITE_SECTORS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+static WRITE_IOS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+
+pub(super) fn write_stats(idx: usize) -> (u64, u64) {
+    if idx < COUNT {
+        (
+            WRITE_IOS[idx].load(Ordering::Relaxed),
+            WRITE_SECTORS[idx].load(Ordering::Relaxed),
+        )
+    } else {
+        (0, 0)
+    }
+}
+
+fn clear_stats(idx: usize) {
+    if idx < COUNT {
+        WRITE_IOS[idx].store(0, Ordering::Relaxed);
+        WRITE_SECTORS[idx].store(0, Ordering::Relaxed);
+    }
+}
+
+fn record_write(idx: usize, sectors: u64) {
+    if idx < COUNT && sectors != 0 {
+        WRITE_IOS[idx].fetch_add(1, Ordering::Relaxed);
+        WRITE_SECTORS[idx].fetch_add(sectors, Ordering::Relaxed);
+    }
+}
 pub(super) const SLOTS: usize = COUNT + 1;
 pub(super) const CONTROL: u32 = rtc::URANDOM - 1;
 pub(super) const FIRST: u32 = CONTROL - COUNT as u32;
@@ -164,6 +193,9 @@ impl LoopDevices {
 
     pub(super) fn reset(&mut self) {
         self.slots = [LoopSlot::EMPTY; COUNT];
+        for i in 0..COUNT {
+            clear_stats(i);
+        }
     }
 
     pub(super) fn uses_inode(&self, inode: u32) -> bool {
@@ -196,6 +228,7 @@ impl LoopDevices {
         }
         Ok(LoopDisk {
             ram,
+            idx,
             inode,
             offset: slot.offset,
             size,
@@ -216,6 +249,7 @@ impl LoopDevices {
 
 pub(super) struct LoopDisk<'a> {
     ram: &'a RamStorage,
+    idx: usize,
     inode: u32,
     offset: u64,
     size: u64,
@@ -268,6 +302,7 @@ impl ext4::ReadAt for LoopDisk<'_> {
             .borrow_mut()
             .write_sparse(self.inode, self.offset + byte_offset, data)
             .map_err(|_| ext4::Error::Io)?;
+        record_write(self.idx, 1);
         Ok(())
     }
 
@@ -336,6 +371,7 @@ impl FileState {
                     return Ok(0);
                 }
                 self.loops.slots[idx] = LoopSlot::EMPTY;
+                clear_stats(idx);
                 self.collect(backing);
                 Ok(0)
             }
@@ -527,6 +563,7 @@ impl FileState {
         } else {
             self.loops.slots[idx] = slot;
         }
+        clear_stats(idx);
         Ok(0)
     }
 
@@ -603,6 +640,9 @@ impl FileState {
                 Ok(n) => done += n,
                 Err(error) => return if done == 0 { Err(error) } else { Ok(done) },
             }
+        }
+        if write && done != 0 {
+            record_write(idx, (done as u64).div_ceil(512));
         }
         Ok(done)
     }

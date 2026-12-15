@@ -284,14 +284,33 @@ impl Volume {
         Ok(cluster)
     }
 
+    fn node_cluster_at(self, disk: &mut impl ReadAt, node: &mut Node, index: u64) -> Result<u32> {
+        if index >= u64::from(self.count) {
+            return Err(EIO);
+        }
+        let (start_cluster, steps) =
+            if node.tail_cluster != 0 && index == u64::from(node.tail_index) {
+                return Ok(node.tail_cluster);
+            } else if node.cursor_cluster != 0 && index >= u64::from(node.cursor_index) {
+                (node.cursor_cluster, index - u64::from(node.cursor_index))
+            } else {
+                (node.cluster, index)
+            };
+        let cluster = self.cluster_at(disk, start_cluster, steps)?;
+        node.cursor_index = index as u32;
+        node.cursor_cluster = cluster;
+        Ok(cluster)
+    }
+
     fn write_range(
         self,
         disk: &mut impl ReadAt,
-        node: Node,
+        node: &mut Node,
         offset: u64,
         mut bytes: &[u8],
     ) -> Result<()> {
-        let mut cluster = self.cluster_at(disk, node.cluster, offset / self.cluster_bytes)?;
+        let mut cluster_idx = offset / self.cluster_bytes;
+        let mut cluster = self.node_cluster_at(disk, node, cluster_idx)?;
         let mut position = offset % self.cluster_bytes;
         while !bytes.is_empty() {
             let count = bytes.len().min((self.cluster_bytes - position) as usize);
@@ -303,6 +322,9 @@ impl Volume {
             bytes = &bytes[count..];
             if !bytes.is_empty() {
                 cluster = self.next(disk, cluster)?.ok_or(EIO)?;
+                cluster_idx += 1;
+                node.cursor_index = cluster_idx as u32;
+                node.cursor_cluster = cluster;
                 position = 0;
             }
         }
@@ -935,7 +957,7 @@ impl Mount {
             let mut tail = if old == 0 {
                 0
             } else {
-                volume.cluster_at(disk, node.cluster, old - 1)?
+                volume.node_cluster_at(disk, node, old - 1)?
             };
             if tail != 0 {
                 if volume.next(disk, tail)?.is_some() {
@@ -956,7 +978,15 @@ impl Mount {
                 }
                 tail = cluster;
             }
+            if new > 0 {
+                node.tail_index = (new - 1) as u32;
+                node.tail_cluster = tail;
+            }
         } else if new < old {
+            node.cursor_index = 0;
+            node.cursor_cluster = 0;
+            node.tail_index = 0;
+            node.tail_cluster = 0;
             let old_head = node.cluster;
             if new == 0 {
                 node.cluster = 0;
@@ -1041,7 +1071,7 @@ impl Mount {
         let result = (|| {
             self.change_size(disk, volume, &mut node, size)?;
             if let Some((offset, data)) = write {
-                volume.write_range(disk, node, offset, data)?;
+                volume.write_range(disk, &mut node, offset, data)?;
             }
             if let Some(modified) = now.and_then(super::time::Modified::from_seconds) {
                 node.modified = modified;

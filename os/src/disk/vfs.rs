@@ -2482,12 +2482,13 @@ impl FileState {
         &self,
         parent: u32,
     ) -> [Option<rtc::DeviceEntry>;
-        rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT + loopdev::SLOTS + 1] {
+        rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT + loopdev::SLOTS + 2] {
         let mut entries =
-            [None; rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT + loopdev::SLOTS + 1];
+            [None; rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT + loopdev::SLOTS + 2];
         let block_start = rtc::DEVICE_SLOTS + runtime::SLOTS;
         let loop_start = block_start + blocks::COUNT;
         let boot_slot = loop_start + loopdev::SLOTS;
+        let sys_slot = boot_slot + 1;
         if let Some(rtc) = self.rtc {
             entries[..rtc::DEVICE_SLOTS].copy_from_slice(&rtc.entries(parent));
             if rtc.directory == parent {
@@ -2497,6 +2498,7 @@ impl FileState {
         }
         if parent == ext4::ROOT && self.vm_memory.is_some() {
             entries[boot_slot] = Some((procfs::BOOT, 4, b"boot"));
+            entries[sys_slot] = Some((procfs::SYSFS_ROOT, 4, b"sys"));
         }
         for (slot, file) in self.runtimes.iter().enumerate() {
             if file.is_some_and(|file| file.parent == parent) {
@@ -5029,7 +5031,7 @@ impl FileState {
         // Disk entries precede the root's mount point and then RAM entries.
         // The mount-point cookie is beyond the maximum EXT4 directory size.
         const DEVICE_COOKIE: u64 = RAM_COOKIE
-            - (rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT + loopdev::SLOTS + 1) as u64;
+            - (rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT + loopdev::SLOTS + 2) as u64;
         const MOUNT_COOKIE: u64 = DEVICE_COOKIE - 1;
         let devices = self.overlay_entries(inode);
         if fat::contains(inode) {

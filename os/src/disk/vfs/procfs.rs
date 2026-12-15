@@ -25,7 +25,23 @@ const VERSION: u32 = LEASE_BREAK_TIME - 1;
 const FILESYSTEMS: u32 = VERSION - 1;
 pub(super) const BOOT: u32 = FILESYSTEMS - 1;
 pub(super) const BOOT_CONFIG: u32 = BOOT - 1;
-const INOTIFY_DIR: u32 = BOOT_CONFIG - 1;
+pub(super) const SYSFS_ROOT: u32 = BOOT_CONFIG - 1;
+const SYSFS_BLOCK: u32 = SYSFS_ROOT - 1;
+const SYSFS_LOOP_DIR_FIRST: u32 = SYSFS_BLOCK - super::loopdev::COUNT as u32;
+const SYSFS_LOOP_STAT_FIRST: u32 = SYSFS_LOOP_DIR_FIRST - super::loopdev::COUNT as u32;
+const INOTIFY_DIR: u32 = SYSFS_LOOP_STAT_FIRST - 1;
+
+fn sysfs_loop_dir_index(inode: u32) -> Option<usize> {
+    (SYSFS_LOOP_DIR_FIRST..SYSFS_BLOCK)
+        .contains(&inode)
+        .then(|| (inode - SYSFS_LOOP_DIR_FIRST) as usize)
+}
+
+fn sysfs_loop_stat_index(inode: u32) -> Option<usize> {
+    (SYSFS_LOOP_STAT_FIRST..SYSFS_LOOP_DIR_FIRST)
+        .contains(&inode)
+        .then(|| (inode - SYSFS_LOOP_STAT_FIRST) as usize)
+}
 
 pub(super) const BOOT_CONFIG_NAME: &[u8] = if cfg!(target_arch = "loongarch64") {
     b"config-5.19.0-nailong"
@@ -514,6 +530,30 @@ impl Processes {
                 _ => Err(ENOENT),
             };
         }
+        if parent == SYSFS_ROOT {
+            return match name {
+                b".." => Ok(ext4::ROOT),
+                b"block" => Ok(SYSFS_BLOCK),
+                _ => Err(ENOENT),
+            };
+        }
+        if parent == SYSFS_BLOCK {
+            return match name {
+                b".." => Ok(SYSFS_ROOT),
+                b"loop0" => Ok(SYSFS_LOOP_DIR_FIRST),
+                b"loop1" => Ok(SYSFS_LOOP_DIR_FIRST + 1),
+                b"loop2" => Ok(SYSFS_LOOP_DIR_FIRST + 2),
+                b"loop3" => Ok(SYSFS_LOOP_DIR_FIRST + 3),
+                _ => Err(ENOENT),
+            };
+        }
+        if let Some(idx) = sysfs_loop_dir_index(parent) {
+            return match name {
+                b".." => Ok(SYSFS_BLOCK),
+                b"stat" => Ok(SYSFS_LOOP_STAT_FIRST + idx as u32),
+                _ => Err(ENOENT),
+            };
+        }
         if parent == SYS {
             return match name {
                 b".." => Ok(ROOT),
@@ -716,7 +756,9 @@ impl Processes {
             ROOT => (0o40555, 3, 0),
             SYS => (0o40555, 5, 0),
             DROP_CACHES => (0o100200, 1, 0),
-            KERNEL | FS | VM | INOTIFY_DIR | BOOT => (0o40555, 2, 0),
+            KERNEL | FS | VM | INOTIFY_DIR | BOOT | SYSFS_ROOT | SYSFS_BLOCK => (0o40555, 2, 0),
+            _ if sysfs_loop_dir_index(inode).is_some() => (0o40555, 2, 0),
+            _ if sysfs_loop_stat_index(inode).is_some() => (0o100444, 1, 0),
             MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION | FILESYSTEMS => (0o100444, 1, 0),
             BOOT_CONFIG => (0o100444, 1, KERNEL_CONFIG_TEXT.len() as u64),
             TAINTED
@@ -788,6 +830,24 @@ impl Processes {
             output[..count].copy_from_slice(&rest[..count]);
             return Ok(count);
         }
+        if let Some(idx) = sysfs_loop_stat_index(inode) {
+            let (wr_ios, wr_sectors) = super::loopdev::write_stats(idx);
+            let mut text = [0u8; 128];
+            let mut out = StatBuffer {
+                data: &mut text,
+                len: 0,
+            };
+            writeln!(
+                out,
+                "0 0 0 0 {wr_ios} 0 {wr_sectors} {wr_ios} 0 {wr_ios} {wr_ios}"
+            )
+            .unwrap();
+            let len = out.len;
+            let rest = text[..len].get(offset as usize..).unwrap_or_default();
+            let count = rest.len().min(output.len());
+            output[..count].copy_from_slice(&rest[..count]);
+            return Ok(count);
+        }
         let mut text = [0; 1024]; // Includes all 32 supplementary IDs at ten digits each.
         let data = if matches!(
             inode,
@@ -831,7 +891,11 @@ impl Processes {
             .unwrap();
             let len = out.len;
             &text[..len]
-        } else if matches!(inode, ROOT | SYS | KERNEL | FS | VM | INOTIFY_DIR | BOOT) {
+        } else if matches!(
+            inode,
+            ROOT | SYS | KERNEL | FS | VM | INOTIFY_DIR | BOOT | SYSFS_ROOT | SYSFS_BLOCK
+        ) || sysfs_loop_dir_index(inode).is_some()
+        {
             return Err(EISDIR);
         } else {
             let (pid, entry) = pid_entry(inode).ok_or(ENOENT)?;
@@ -892,6 +956,39 @@ impl Processes {
                 (ext4::ROOT, 4, b"..", true),
                 (BOOT_CONFIG, 8, BOOT_CONFIG_NAME, true),
             ]
+        } else if dir == SYSFS_ROOT {
+            &[
+                (SYSFS_ROOT, 4, b".", true),
+                (ext4::ROOT, 4, b"..", true),
+                (SYSFS_BLOCK, 4, b"block", true),
+            ]
+        } else if dir == SYSFS_BLOCK {
+            &[
+                (SYSFS_BLOCK, 4, b".", true),
+                (SYSFS_ROOT, 4, b"..", true),
+                (SYSFS_LOOP_DIR_FIRST, 4, b"loop0", true),
+                (SYSFS_LOOP_DIR_FIRST + 1, 4, b"loop1", true),
+                (SYSFS_LOOP_DIR_FIRST + 2, 4, b"loop2", true),
+                (SYSFS_LOOP_DIR_FIRST + 3, 4, b"loop3", true),
+            ]
+        } else if let Some(idx) = sysfs_loop_dir_index(dir) {
+            let stat_ino = SYSFS_LOOP_STAT_FIRST + idx as u32;
+            let fixed = [
+                (dir, 4u8, b".".as_slice()),
+                (SYSFS_BLOCK, 4, b".."),
+                (stat_ino, 8, b"stat"),
+            ];
+            for (i, &(ino, kind, name)) in fixed.iter().enumerate() {
+                let cookie = i as u64 + 1;
+                if cookie <= next {
+                    continue;
+                }
+                if !emit(ino, kind, name, cookie) {
+                    return next;
+                }
+                next = cookie;
+            }
+            return next;
         } else if dir == SYS {
             &[
                 (SYS, 4, b".", true),
@@ -1693,6 +1790,16 @@ impl FileState {
             BOOT_CONFIG => {
                 out.append(b"/boot/");
                 out.append(BOOT_CONFIG_NAME);
+            }
+            SYSFS_ROOT => out.append(b"/sys"),
+            SYSFS_BLOCK => out.append(b"/sys/block"),
+            _ if sysfs_loop_dir_index(inode).is_some() => {
+                let idx = sysfs_loop_dir_index(inode).unwrap();
+                let _ = write!(out, "/sys/block/loop{idx}");
+            }
+            _ if sysfs_loop_stat_index(inode).is_some() => {
+                let idx = sysfs_loop_stat_index(inode).unwrap();
+                let _ = write!(out, "/sys/block/loop{idx}/stat");
             }
             SYS => out.append(b"/proc/sys"),
             VM => out.append(b"/proc/sys/vm"),
