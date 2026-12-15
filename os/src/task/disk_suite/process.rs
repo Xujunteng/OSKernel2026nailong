@@ -21,7 +21,7 @@ const CLONE_DETACHED: usize = 0x40_0000; // obsolete, ignored by Linux
 const THREAD_SHARING: usize = CLONE_VM | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD;
 // The per-case limit accounts for kernel stacks and one possible file table
 // per task. Frame availability can still reject a fork on smaller guests.
-const MAX_CASE_TASKS: usize = (32 * 1024 * 1024) / crate::config::KERNEL_STACK_SIZE;
+pub(super) const MAX_CASE_TASKS: usize = (32 * 1024 * 1024) / crate::config::KERNEL_STACK_SIZE;
 const _: () = assert!(MAX_CASE_TASKS <= disk::MAX_FILE_TABLES);
 
 pub(crate) fn clone_process(args: [usize; 6]) -> isize {
@@ -50,6 +50,21 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         return -22;
     }
     let parent = current_task().expect("clone from a suite task");
+    let counted = crate::linux_rlimit::counted_uid(&parent.credentials.exclusive_access());
+    if let Some(uid) = counted {
+        let limit = parent.resource_limits.nproc_soft();
+        // Include workers and waitable zombies, until exit/reap removes them.
+        if limit < MAX_CASE_TASKS
+            && RUN
+                .exclusive_access()
+                .tasks()
+                .filter(|t| t.credentials.exclusive_access().uid.real == uid)
+                .count()
+                >= limit
+        {
+            return -11;
+        }
+    }
     let token = parent.inner_exclusive_access().get_user_token();
     let writable = |addr, len| {
         translated_byte_buffer(token, addr as *const u8, len, UserAccess::Write).is_some()

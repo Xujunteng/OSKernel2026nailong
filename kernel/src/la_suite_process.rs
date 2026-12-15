@@ -156,7 +156,12 @@ impl Task {
         mapping: ImageMapping::EMPTY,
         credentials: crate::linux_credentials::Credentials::ROOT,
         dumpable: true,
-        limits: crate::linux_rlimit::Limits::new(STACK_BYTES, crate::vfs::MAX_FDS, TASKS / 2),
+        limits: crate::linux_rlimit::Limits::new(
+            STACK_BYTES,
+            crate::vfs::MAX_FDS,
+            TASKS / 2,
+            TASKS,
+        ),
         state: State::Free,
         signals: Signals::EMPTY,
         altstack: AltStack::DISABLED,
@@ -723,6 +728,19 @@ impl<'a> Tasks<'a> {
         let (child_tid, tls) = (args[3], args[4]);
         if args[0] & CLONE_CHILD_SETTID != 0 && !UserMemory::check(child_tid, 4, true) {
             return Err(-14);
+        }
+        if let Some(uid) = crate::linux_rlimit::counted_uid(&self.slots[self.active].credentials) {
+            let limit = self.current_limits().nproc.soft;
+            if limit < TASKS
+                && self
+                    .slots
+                    .iter()
+                    .filter(|t| t.state != State::Free && t.credentials.uid.real == uid)
+                    .count()
+                    >= limit
+            {
+                return Err(-11);
+            }
         }
         let free = |&slot: &usize| self.slots[slot].state == State::Free;
         let child = if thread {
@@ -1453,7 +1471,14 @@ pub(super) fn run(
                                     .ok_or(-3isize)?
                             };
                             let group = tasks.slots[slot].group;
-                            tasks.slots[group].limits.apply(resource, change)
+                            let privileged = crate::linux_rlimit::authorize(
+                                &tasks.slots[active].credentials,
+                                &tasks.slots[slot].credentials,
+                                tasks.slots[active].group == group,
+                            )?;
+                            tasks.slots[group]
+                                .limits
+                                .apply(resource, change, privileged)
                         },
                     );
                     if result == Err(-38) {
