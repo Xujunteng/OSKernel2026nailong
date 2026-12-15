@@ -99,12 +99,15 @@ pub unsafe fn resume_for(
     ticks: Option<usize>,
 ) -> Trap {
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
-    // SAFETY: only the boot hart uses this ASID. Paging setup flushes it
-    // before the first entry. Every trap below clears PGDL and invalidates
-    // all translations before the kernel can edit or switch user tables.
-    // PLV0 runs in the direct windows between entries. Keep the barriers
-    // for new PTEs and instruction fetch, including the NX refill path.
+    // SAFETY: only the boot hart runs PLV3. PLV0 uses the direct windows
+    // while PGDL is clear. By default each return from PLV3 flushes the
+    // shared ASID. With reuse enabled every page-table edit invalidates
+    // the cached root, including when a physical root is recycled.
     unsafe {
+        #[cfg(feature = "la-tlb-reuse")]
+        if super::tlb::USER_TLB.needs_flush(space.root(), context.pc) {
+            asm!("dbar 0", "invtlb 0, $zero, $zero", options(nostack));
+        }
         asm!("csrwr {root}, 0x19", "dbar 0", "ibar 0",
             root = inout(reg) space.root() => _, options(nostack));
         if let Some(interval) = ticks {
@@ -114,15 +117,16 @@ pub unsafe fn resume_for(
         if ticks.is_some() {
             super::timer::stop();
         }
-        asm!(
-            "csrwr $zero, 0x19",
-            "invtlb 0, $zero, $zero",
-            options(nostack)
-        );
+        asm!("csrwr $zero, 0x19", options(nostack));
+        #[cfg(not(feature = "la-tlb-reuse"))]
+        asm!("invtlb 0, $zero, $zero", options(nostack));
     }
+    let code = (context.estat >> 16) & 0x3f;
+    #[cfg(feature = "la-tlb-reuse")]
+    super::tlb::USER_TLB.trapped(code, context.regs[11], context.pc);
     Trap {
         plv: context.plv,
-        code: (context.estat >> 16) & 0x3f,
+        code,
         badv: context.badv,
         pending: context.estat & 0x1fff,
     }

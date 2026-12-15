@@ -22,6 +22,8 @@ pub mod rtc;
     allow(dead_code)
 )]
 pub mod timer;
+#[cfg(feature = "la-tlb-reuse")]
+mod tlb;
 #[cfg_attr(
     not(any(feature = "la-platform", feature = "la-firstcase")),
     allow(dead_code)

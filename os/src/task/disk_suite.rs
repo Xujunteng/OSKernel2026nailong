@@ -421,6 +421,13 @@ pub(crate) fn expired() -> bool {
     timer::get_time() >= RUN.exclusive_access().deadline
 }
 
+/// The normal scheduler must still service reaping, drain and termination.
+pub(super) fn idle_limit() -> Option<usize> {
+    let run = RUN.exclusive_access();
+    (run.drain_until.is_none() && !run.reap_pending && run.outcome.is_none())
+        .then_some(run.deadline)
+}
+
 pub(super) fn case_deadline() -> usize {
     let run = RUN.exclusive_access();
     run.drain_until

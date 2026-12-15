@@ -14,6 +14,8 @@ pub struct Processor {
     current: Option<Arc<TaskControlBlock>>,
     #[cfg(feature = "disk-suite")]
     slice_armed: bool,
+    #[cfg(feature = "disk-suite")]
+    idle_timer: super::idle::IdleTimer,
     ///The basic control flow of each core, helping to select and switch process
     idle_task_cx: TaskContext,
 }
@@ -25,6 +27,8 @@ impl Processor {
             current: None,
             #[cfg(feature = "disk-suite")]
             slice_armed: false,
+            #[cfg(feature = "disk-suite")]
+            idle_timer: Default::default(),
             idle_task_cx: TaskContext::zero_init(),
         }
     }
@@ -62,6 +66,54 @@ pub(super) fn idle_until(deadline: usize) {
     crate::sbi::set_timer(deadline);
     // SAFETY: STIE is enabled. A pending local timer wakes WFI even with SIE masked.
     unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+}
+
+/// On this single hart, a lone ordinary task can idle on its own stack.
+/// No task or scheduler borrow spans WFI. A competing event, a spurious
+/// wake or a missed outer deadline returns control to the normal park path.
+#[cfg(feature = "disk-suite")]
+pub(super) fn idle_current_until(deadline: usize) -> bool {
+    use crate::timer;
+    if !super::manager::queues_empty() || PROCESSOR.exclusive_access().slice_armed {
+        return false;
+    }
+    let Some(limit) = super::disk_suite::idle_limit() else {
+        return false;
+    };
+    let next = super::disk_suite::itimer::next().map_or(limit, |at| limit.min(at));
+    let task = current_task().expect("idle wait requires a running task");
+    if task.inner_exclusive_access().scheduling.priority != 0 {
+        return false;
+    }
+    let start = timer::get_time();
+    let Some(armed) = PROCESSOR
+        .exclusive_access()
+        .idle_timer
+        .arm(start, deadline, next)
+    else {
+        return false;
+    };
+    task.inner_exclusive_access()
+        .charge_kernel_until(start as u64);
+    idle_until(armed);
+    let woke = timer::get_time();
+    // Restore the next event during the bounded tail, never return early.
+    crate::sbi::set_timer(next);
+    if woke >= armed {
+        PROCESSOR.exclusive_access().idle_timer.observe(
+            armed,
+            timer::get_time(),
+            timer::frequency(),
+        );
+        while timer::get_time() < deadline {
+            core::hint::spin_loop();
+        }
+    }
+    let finish = timer::get_time();
+    task.inner_exclusive_access().cpu_interval_start = finish as u64;
+    #[cfg(feature = "ltp-target-timeout")]
+    super::disk_suite::itimer::account_current_idle(task.tgid(), start, finish.min(deadline));
+    finish >= deadline && finish < next
 }
 
 /// Switch once, returning on the idle stack when the task suspends or exits.

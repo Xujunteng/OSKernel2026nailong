@@ -190,6 +190,12 @@ pub(super) fn timed_sleeper(deadline: usize) -> Option<usize> {
         .then(|| task.tgid())
 }
 
+#[cfg(feature = "disk-suite")]
+pub(super) fn queues_empty() -> bool {
+    let manager = TASK_MANAGER.exclusive_access();
+    manager.ready_queue.is_empty() && manager.sleeping.is_empty()
+}
+
 pub(super) fn next_deadline() -> Option<usize> {
     let sleep = TASK_MANAGER
         .exclusive_access()

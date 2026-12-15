@@ -21,6 +21,8 @@ mod context;
 pub(crate) mod disk_batch;
 #[cfg(feature = "disk-suite")]
 pub(crate) mod disk_suite;
+#[cfg(feature = "disk-suite")]
+mod idle;
 mod manager;
 mod pid;
 mod processor;
@@ -100,6 +102,10 @@ fn requeue_current_and_run_next(enqueue: fn(Arc<TaskControlBlock>)) {
 /// before picking the next ready task.
 pub fn sleep_until(deadline: usize) {
     if crate::timer::get_time() >= deadline {
+        return;
+    }
+    #[cfg(feature = "disk-suite")]
+    if processor::idle_current_until(deadline) {
         return;
     }
     let task = take_current_task().expect("sleep requires a running task");

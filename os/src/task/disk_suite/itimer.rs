@@ -45,10 +45,15 @@ pub(super) fn account_idle(start: usize, deadline: usize) {
     if end > start
         && let Some(tgid) = crate::task::manager::timed_sleeper(deadline)
     {
-        TARGETS
-            .exclusive_access()
-            .account_idle(tgid, start as u64, end as u64);
+        account_current_idle(tgid, start, end);
     }
+}
+
+#[cfg(feature = "ltp-target-timeout")]
+pub(crate) fn account_current_idle(tgid: usize, start: usize, end: usize) {
+    TARGETS
+        .exclusive_access()
+        .account_idle(tgid, start as u64, end as u64);
 }
 
 #[cfg(feature = "ltp-target-timeout")]

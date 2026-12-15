@@ -49,6 +49,10 @@ impl<W> WaitQueue<W> {
         if deadline.is_some_and(|end| crate::timer::get_time() >= end) || !should_wait() {
             return;
         }
+        #[cfg(feature = "disk-suite")]
+        if deadline.is_some_and(super::processor::idle_current_until) {
+            return;
+        }
         let task = take_current_task().expect("parking requires a running task");
         let identity = Arc::as_ptr(&task);
         let mut inner = task.inner_exclusive_access();

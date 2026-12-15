@@ -95,6 +95,8 @@ impl<'a> AddressSpace<'a> {
         let bytes = core::mem::size_of_val(tables);
         let start = NonNull::new(tables.as_mut_ptr().cast()).ok_or(MapError::Address)?;
         let physical = dma_address(start, bytes).ok_or(MapError::Address)? as usize;
+        #[cfg(feature = "la-tlb-reuse")]
+        super::tlb::USER_TLB.changed();
         tables[0] = Table::EMPTY;
         Ok(Self {
             tables,
@@ -107,6 +109,8 @@ impl<'a> AddressSpace<'a> {
     /// Each table is cleared when reused and resume_for flushes the old TLB.
     #[cfg(feature = "la-firstcase")]
     pub fn clear(&mut self) {
+        #[cfg(feature = "la-tlb-reuse")]
+        super::tlb::USER_TLB.changed();
         self.tables[0] = Table::EMPTY;
         self.used = 1;
     }
@@ -157,6 +161,9 @@ impl<'a> AddressSpace<'a> {
         if needed > self.tables.len() - self.used {
             return Err(MapError::OutOfTables);
         }
+        // Cover both directory installation and a new leaf in an existing table.
+        #[cfg(feature = "la-tlb-reuse")]
+        super::tlb::USER_TLB.changed();
         let mut table = 0;
         for shift in [30, 21] {
             let index = (va >> shift) & (ENTRIES - 1);
@@ -215,6 +222,8 @@ impl<'a> AddressSpace<'a> {
         writable: bool,
         executable: bool,
     ) -> Result<(), MapError> {
+        #[cfg(feature = "la-tlb-reuse")]
+        super::tlb::USER_TLB.changed();
         let entry = self.user_leaf(va)?;
         *entry =
             (*entry & !(PTE_DIRTY | PTE_NR | PTE_NX)) | access_bits(readable, writable, executable);
@@ -224,6 +233,8 @@ impl<'a> AddressSpace<'a> {
     /// Remove an inactive mapping. The owner still owns the backing page.
     #[allow(dead_code)] // Used by the suite VM and the platform probe.
     pub fn unmap_user(&mut self, va: usize) -> Result<(), MapError> {
+        #[cfg(feature = "la-tlb-reuse")]
+        super::tlb::USER_TLB.changed();
         *self.user_leaf(va)? = 0;
         Ok(())
     }
