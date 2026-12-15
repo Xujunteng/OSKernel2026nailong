@@ -518,6 +518,18 @@ impl<'a> Tasks<'a> {
         self.reschedule_after_dispatch = false;
     }
 
+    // Reaping, exec and group exit may all free several slots. Trim only
+    // trailing holes while no code is publishing a new task. A zombie or a
+    // worker borrowing a process slot keeps its entry until fully released.
+    fn trim_free_slots(&mut self) {
+        while self.process_end > 1 && self.slots[self.process_end - 1].state == State::Free {
+            self.process_end -= 1;
+        }
+        while self.thread_end > LIMIT && self.slots[self.thread_end - 1].state == State::Free {
+            self.thread_end -= 1;
+        }
+    }
+
     // Process and worker slots are separate. Avoid traversing the reserved
     // slots between them when computing timer deadlines and runnable tasks.
     fn used_slots(&self) -> impl Iterator<Item = usize> + use<> {
@@ -1189,6 +1201,7 @@ pub(super) fn run(
     loop {
         let dispatched = matches!(tasks.kernel_slice, Some((slot, _)) if slot == tasks.active);
         tasks.finish_kernel_slice();
+        tasks.trim_free_slots();
         // A busy peer can run until a sleeper is due, but no user process
         // or idle wait is allowed to outlive this case's hardware deadline.
         let now = constant_clock::ticks();
