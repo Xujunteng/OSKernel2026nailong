@@ -1251,14 +1251,16 @@ impl FileState {
     }
 
     /// The task table is copied on demand for calls that can inspect procfs.
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(crate) fn needs_proc_snapshot(&self, syscall: usize, args: [usize; 6]) -> bool {
         match syscall {
             // Descriptor management and readiness do not inspect procfs.
             19..=26 | 28 | 32 | 57 | 59 | 73 | 85..=87 | 199 | 279 | 441 => false,
             97 | 436 => false,
             // Only regular and special nodes can route through procfs.
-            61 | 63..=70 | 80 | 286 | 287 => self.open_file(args[0]).is_ok_and(
+            // This includes lseek (62): seeking on a proc node may query
+            // its metadata, but a regular file never needs a task scan.
+            61..=70 | 80 | 286 | 287 => self.open_file(args[0]).is_ok_and(
                 |(_, file)| matches!(file.object, Object::Node(inode) if procfs::is_proc(inode)),
             ),
             _ => true,

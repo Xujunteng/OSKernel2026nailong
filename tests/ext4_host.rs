@@ -2288,6 +2288,32 @@ fn pipe_readv_returns_partial_progress_and_retries_until_last_writer_closes() {
 }
 
 #[test]
+fn seek_refreshes_the_task_snapshot_only_for_proc_descriptors() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    let args = [cwd, 0, 0, 0, 0, 0];
+    HostUser::store(0, b"file\0").unwrap();
+    let fd = files.syscall::<HostUser, _>(&mut fs, 56, args);
+    assert!(fd >= 0);
+    let seek = [fd as usize, 0, 0, 0, 0, 0];
+    assert!(!files.needs_proc_snapshot(62, seek));
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 62, seek), 0);
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 57, seek), 0);
+    assert!(!files.needs_proc_snapshot(62, seek));
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 62, seek), -9);
+
+    // A reused descriptor must follow the new object, not its previous kind.
+    HostUser::store(0, b"/proc/mounts\0").unwrap();
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, args), fd);
+    assert!(files.needs_proc_snapshot(62, seek));
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 62, seek), 0);
+}
+
+#[test]
 fn proc_mounts_is_a_read_only_file_with_normal_fd_offsets() {
     use vfs::User;
     let mut image = sample();
