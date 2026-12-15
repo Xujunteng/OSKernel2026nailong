@@ -26,8 +26,9 @@ def build(cc, output):
         with tarfile.open(ARCHIVE) as archive:
             archive.extractall(tmp, filter="data")
         work = Path(tmp) / "musl-1.2.5"
-        with (SOURCE / "linux-scheduler.patch").open("rb") as patch:
-            subprocess.run(["patch", "-p1"], cwd=work, stdin=patch, check=True)
+        for name in ("linux-scheduler.patch", "linux-clone.patch"):
+            with (SOURCE / name).open("rb") as patch:
+                subprocess.run(["patch", "-p1", "--fuzz=0"], cwd=work, stdin=patch, check=True)
         # The judge provides both GNU and musl cross compilers. musl builds
         # freestanding from its own headers. Its shared ELF needs only libgcc.a.
         env = {**os.environ, "LC_ALL": "C", "CC": str(Path(compiler).absolute()),

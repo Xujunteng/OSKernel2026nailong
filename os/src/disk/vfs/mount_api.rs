@@ -90,7 +90,7 @@ impl FileState {
 
 impl FileState {
     #[inline(never)]
-    fn mount_endpoint<U: User, R: ReadAt>(
+    pub(in super::super) fn mount_endpoint<U: User, R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
         fd: usize,
@@ -110,7 +110,7 @@ impl FileState {
             }
             if fd as isize == AT_FDCWD {
                 return Ok((
-                    self.located(fs, self.processes[self.active].cwd)?,
+                    self.located(fs, self.paths[self.fs_index].cwd)?,
                     OpenName::EMPTY,
                 ));
             }
@@ -193,11 +193,7 @@ impl FileState {
         if flags & CLONE == 0 {
             return self.path_descriptor::<U>(src.path(), name, cloexec);
         }
-        // VFAT requires a live block device to flush at final release.
-        if super::fat::contains(src.inode)
-            || super::procfs::is_proc(src.inode)
-            || !(src.is_directory() || src.is_file())
-        {
+        if super::procfs::is_proc(src.inode) || !(src.is_directory() || src.is_file()) {
             return Err(-95);
         }
         let instance = self.clone_instance(src, name, DETACHED, OpenName::EMPTY)?;

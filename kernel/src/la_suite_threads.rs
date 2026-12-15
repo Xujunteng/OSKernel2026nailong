@@ -122,7 +122,7 @@ impl Tasks<'_> {
         } else {
             u32::MAX
         };
-        let group = self.slots[self.active].group;
+        let group = self.slots[self.active].vm;
         match command {
             WAIT | WAIT_BITSET => {
                 // Linux reads the timespec before checking the mask or futex word.
@@ -244,7 +244,7 @@ impl Tasks<'_> {
                     ),
                     2 | 3 => {
                         let ticks = if args[0] as i32 == 3 {
-                            u128::from(task.thread_cpu_ticks)
+                            u128::from(task.thread_cpu.user) + u128::from(task.thread_cpu.system)
                         } else {
                             let cpu = self.process_cpu[task.group];
                             u128::from(cpu.user) + u128::from(cpu.system)
@@ -276,7 +276,7 @@ impl Tasks<'_> {
             return Some(());
         } // PI locks require a different ownership protocol.
         let addr = link.checked_add_signed(offset)?;
-        let key = futex_key(self.slots[slot].group, addr, false).ok()?;
+        let key = futex_key(self.slots[slot].vm, addr, false).ok()?;
         let value = u32::from_le_bytes(word(addr).ok()?);
         let owner = value & 0x3fff_ffff;
         if owner == self.slots[slot].id.pid as u32 {
@@ -322,7 +322,7 @@ impl Tasks<'_> {
     }
 
     fn clear_worker(&mut self, slot: usize) {
-        let group = self.slots[slot].group;
+        let group = self.slots[slot].vm;
         self.robust_exit(slot);
         let tid = core::mem::take(&mut self.slots[slot].clear_tid);
         if tid != 0
@@ -342,6 +342,7 @@ impl Tasks<'_> {
         fs: &mut SuiteFiles<'_, '_>,
     ) {
         let group = self.slots[slot].group;
+        self.posix.exit_thread(group, self.slots[slot].id.pid);
         // An ordinary exit has its exit code in the high byte. For a fatal
         // signal, set the core flag only after the complete file is visible.
         let status = if crate::linux_core::dumps_core(status)
@@ -398,7 +399,13 @@ impl Tasks<'_> {
             State::Exited(code) if !whole_group => code,
             _ => status,
         };
-        suite_vm::exit(space, files);
+        if let Some(parent) = self.slots[group].vfork_parent.take() {
+            self.slots[parent].vfork_wait = false;
+        }
+        if !self.other_vm_user(group) {
+            suite_vm::exit(space, files);
+            image_pool::release(self.slots[group].vm);
+        }
         self.finish(group, final_status, files);
     }
 }

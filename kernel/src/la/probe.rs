@@ -20,6 +20,14 @@ unsafe extern "C" {
     static __la_spinner_end: u8;
     static __la_memory_store: u8;
     static __la_memory_load: u8;
+    #[cfg(feature = "la-nx-hit-probe")]
+    static __la_read_and_jump: u8;
+    #[cfg(all(feature = "la-nx-hit-probe", feature = "la-nx-guard"))]
+    static __la_data_access: u8;
+    #[cfg(all(feature = "la-nx-hit-probe", feature = "la-nx-guard"))]
+    static __la_split_store: u8;
+    #[cfg(all(feature = "la-nx-hit-probe", feature = "la-nx-guard"))]
+    static __la_read_then_store: u8;
 }
 
 pub fn verify() {
@@ -153,6 +161,22 @@ fn verify_preemption(
             .unwrap();
         next_space
     };
+    #[cfg(all(feature = "la-nx-hit-probe", feature = "la-nx-guard"))]
+    {
+        // A writable alias must evict a cached physical frame, both on
+        // insertion and when changing the permissions of an existing alias.
+        let alias = va + PAGE_SIZE;
+        assert_eq!(space.immutable_text(va), Some(text));
+        // SAFETY: only this inactive test address space owns the text frame.
+        unsafe { space.map_user(alias, text, true, false).unwrap() };
+        assert!(space.immutable_text(va).is_none());
+        space.protect_user(alias, true, false, false).unwrap();
+        assert_eq!(space.immutable_text(va), Some(text));
+        space.protect_user(alias, true, true, false).unwrap();
+        assert!(space.immutable_text(va).is_none());
+        space.unmap_user(alias).unwrap();
+        assert_eq!(space.immutable_text(va), Some(text));
+    }
     let frequency = timer::frequency().expect("LA constant timer frequency");
     let quantum = (frequency / 500).max(4) as usize;
     let mut contexts = [Context::new(va, sp), Context::new(va, sp)];
@@ -223,6 +247,8 @@ fn verify_preemption(
         space.protect_user(va, true, false, true).unwrap();
         crate::println!("[la-mmu] NX refill verified on both leaves");
     }
+    #[cfg(feature = "la-nx-hit-probe")]
+    verify_nx_hits(space, stack, va, sp, load, frequency as usize);
     let resumed = unsafe { trap::resume_for(&next_space, &mut contexts[1], Some(quantum)) };
     assert!(resumed.is_timer());
     space.unmap_user(sp - PAGE_SIZE).unwrap();
@@ -237,4 +263,117 @@ fn verify_preemption(
         Err(mm::MapError::NotMapped)
     );
     crate::println!("[la-mmu] protection-and-unmap verified");
+}
+
+/// Opt-in because stock QEMU 9.2.1 can hang before the PNX trap reaches PLV0.
+#[cfg(feature = "la-nx-hit-probe")]
+fn verify_nx_hits(
+    space: &mut AddressSpace<'_>,
+    stack: NonNull<u8>,
+    va: usize,
+    sp: usize,
+    load: usize,
+    hz: usize,
+) {
+    let entry = va + (addr_of!(__la_read_and_jump).addr() - addr_of!(__la_spinner_start).addr());
+    let adjacent = va + PAGE_SIZE;
+    let data = sp - 16;
+    #[cfg(feature = "la-nx-guard")]
+    {
+        let page = sp - PAGE_SIZE;
+        space.protect_user(page, false, false, false).unwrap();
+        // SAFETY: dedicated user text and stack remain live between probes.
+        let denied = unsafe { trap::resume(space, &mut Context::new(load, sp)) };
+        assert_eq!((denied.plv, denied.code, denied.badv), (3, 5, data));
+        space.protect_user(page, true, true, false).unwrap();
+        let pc = va + (addr_of!(__la_data_access).addr() - addr_of!(__la_spinner_start).addr());
+        let mut ctx = Context::new(pc, sp);
+        // SAFETY: no aliases yet. The test writes only within its own stack.
+        let event = unsafe { trap::resume(space, &mut ctx) };
+        assert_eq!((event.plv, event.code), (3, 12));
+        assert_eq!(
+            &ctx.regs[4..9],
+            &[usize::MAX - 1, 254, usize::MAX - 1, usize::MAX - 1, 0]
+        );
+        assert_eq!(&ctx.regs[9..12], &[usize::MAX - 1, 0, usize::MAX - 1]);
+        assert_eq!(&ctx.regs[12..14], &[0, 0], "guarded loop across batches");
+        assert_eq!(&ctx.regs[14..18], &[usize::MAX - 1, 1, 0, 0]);
+        assert_eq!(&ctx.regs[18..20], &[1, 16], "SC status and lock word");
+        assert_eq!(ctx.regs[20], 16, "contended lock must skip SC");
+        let split = va + (addr_of!(__la_split_store).addr() - addr_of!(__la_spinner_start).addr());
+        // SAFETY: the following page is unmapped. Check for no partial store.
+        unsafe {
+            let tail = stack.as_ptr().add(PAGE_SIZE - 4).cast::<u32>();
+            tail.write_volatile(0x12345678);
+            let fault = trap::resume(space, &mut Context::new(split, sp));
+            assert_eq!((fault.plv, fault.code, fault.badv), (3, 2, sp));
+            assert_eq!(tail.read_volatile(), 0x12345678);
+        }
+        space.protect_user(page, true, false, false).unwrap();
+        let read =
+            va + (addr_of!(__la_read_then_store).addr() - addr_of!(__la_spinner_start).addr());
+        let mut ctx = Context::new(read, sp);
+        // SAFETY: reads on this stack must not authorize a following write.
+        let fault = unsafe { trap::resume(space, &mut ctx) };
+        assert_eq!((fault.plv, fault.code, fault.badv), (3, 4, data));
+        assert_eq!(&ctx.regs[12..14], &[17, 18]);
+        assert_eq!(ctx.pc, read + 12);
+        // Exercise a mixed-permission ELF-style mapping. Only the tail of
+        // this dedicated page is used as data. A write has to finish at the
+        // original user PC after leaving the read-only translation window.
+        let store = va + (addr_of!(__la_memory_store).addr() - addr_of!(__la_spinner_start).addr());
+        space.protect_user(va, true, true, true).unwrap();
+        let text = space.immutable_text(entry).unwrap();
+        let mut mixed = Context::new(entry, va + PAGE_SIZE);
+        mixed.regs[4] = data;
+        mixed.regs[5] = store;
+        trap::WINDOW_USED.store(false, core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: both dedicated pages are pinned until this context stops.
+        let event = unsafe { trap::resume_for(space, &mut mixed, Some(hz / 10)) };
+        assert!(trap::WINDOW_USED.swap(false, core::sync::atomic::Ordering::Relaxed));
+        assert_eq!((event.plv, event.code, mixed.pc), (3, 12, store + 4));
+        // SAFETY: stopped user, aligned word in the same physical page.
+        let word = unsafe { read_volatile(text.as_ptr().add(PAGE_SIZE - 16).cast::<usize>()) };
+        assert_eq!(word, data);
+        space.protect_user(va, true, false, true).unwrap();
+        crate::println!("[la-nx] data permissions verified");
+    }
+    // SAFETY: the sole boot hart owns the inactive probe stack. Both
+    // mappings are read-only and the alias is removed before unmap tests.
+    unsafe { space.map_user(adjacent, stack, false, false).unwrap() };
+    let run = |read, target| {
+        let mut ctx = Context::new(entry, sp);
+        ctx.regs[4] = read;
+        ctx.regs[5] = target;
+        ctx.regs[21] = 0x1234;
+        #[cfg(feature = "la-nx-guard")]
+        trap::WINDOW_USED.store(false, core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: same isolated text and stack as the protection probe.
+        let fault = unsafe { trap::resume_for(space, &mut ctx, Some(hz / 10)) };
+        assert_eq!(fault.plv, 3);
+        #[cfg(feature = "la-nx-guard")]
+        {
+            assert!(trap::WINDOW_USED.swap(false, core::sync::atomic::Ordering::Relaxed));
+            assert_eq!((ctx.regs[12], ctx.regs[21]), (0, 0x1234));
+        }
+        if read == data {
+            assert_eq!(ctx.regs[6], 17); // the load retired before the branch
+            assert_eq!(ctx.pc, target);
+        }
+        fault
+    };
+    // Positive control: data in the odd leaf must not poison text in the even one.
+    assert_eq!(run(adjacent, load).code, 12);
+    for (name, target) in [("read", data), ("neighbor", adjacent)] {
+        crate::println!("[la-nx] testing {} at {:#x}", name, target);
+        let fault = run(data, target);
+        let (code, reason) = if cfg!(feature = "la-nx-guard") {
+            (3, "PIF")
+        } else {
+            (6, "PNX")
+        };
+        assert_eq!((fault.code, fault.badv), (code, target), "{fault:?}");
+        crate::println!("[la-nx] {} {} verified", name, reason);
+    }
+    space.unmap_user(adjacent).unwrap();
 }

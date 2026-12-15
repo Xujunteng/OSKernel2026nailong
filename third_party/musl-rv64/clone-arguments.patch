@@ -1,0 +1,9 @@
+--- a/src/linux/clone.c
++++ b/src/linux/clone.c
+@@ -5,0 +6 @@
++#include <errno.h>
+@@ -12,0 +14,4 @@
++
++	/* The function wrapper needs a stack to save the callback before
++	 * entering the kernel. Raw SYS_clone has no such requirement. */
++	if (!stack || !func) return __syscall_ret(-EINVAL);

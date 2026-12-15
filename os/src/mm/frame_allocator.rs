@@ -166,6 +166,22 @@ pub(super) fn free_frames() -> usize {
     frame_memory().free
 }
 
+/// Copy a pinned page into a freshly allocated, disjoint frame. As in
+/// clear_frame, avoid lowering aligned page operations to byte loops.
+#[cfg(feature = "disk-suite")]
+pub(super) fn copy_frame(dst: PhysPageNum, src: PhysPageNum) {
+    const { assert!(PAGE_SIZE.is_multiple_of(64)) };
+    assert_ne!(dst, src);
+    let input = src.get_mut::<[[u64; 8]; PAGE_SIZE / 64]>();
+    let output = dst.get_mut::<[[u64; 8]; PAGE_SIZE / 64]>();
+    for (source, target) in input.iter().zip(output) {
+        for (word, value) in target.iter_mut().zip(source) {
+            // SAFETY: the destination frame is exclusive and page aligned.
+            unsafe { core::ptr::write_volatile(word, *value) };
+        }
+    }
+}
+
 /// Resolve a write into private anonymous memory. Each resident leaf owns
 /// one reference. A missing source denotes the permanent read-only zero page.
 #[cfg(feature = "disk-suite")]
@@ -182,9 +198,7 @@ pub(super) fn make_private_writable(source: Option<PhysPageNum>) -> Option<PhysP
     if let Some(ppn) = source {
         let refs = &mut allocator.private_refs[ppn.0 - start];
         assert!((2..u32::MAX).contains(refs));
-        fresh
-            .get_bytes_array()
-            .copy_from_slice(ppn.get_bytes_array());
+        copy_frame(fresh, ppn);
         *refs -= 1;
     } else {
         clear_frame(fresh);

@@ -15,6 +15,7 @@ const EFD_CLOEXEC: usize = O_CLOEXEC;
 
 #[derive(Clone, Copy)]
 struct Slot {
+    read_epoch: u64,
     used: bool,
     semaphore: bool,
     counter: u64,
@@ -25,6 +26,7 @@ impl Slot {
         used: false,
         semaphore: false,
         counter: 0,
+        read_epoch: 0,
     };
 }
 
@@ -53,6 +55,7 @@ impl EventFds {
             used: true,
             semaphore,
             counter: u64::from(initval),
+            read_epoch: 0,
         };
         Ok(index)
     }
@@ -63,6 +66,10 @@ impl EventFds {
 
     pub(super) fn counter(&self, index: usize) -> u64 {
         self.slots[index].counter
+    }
+
+    pub(super) fn read_epoch(&self, index: usize) -> u64 {
+        self.slots[index].read_epoch
     }
 
     pub(super) fn events(&self, index: usize) -> (u16, u16) {
@@ -140,7 +147,7 @@ impl FileState {
             slot.counter += add;
             self.pipes.generation = self.pipes.generation.wrapping_add(1);
             self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
-            self.pipes.write_generation = self.pipes.write_generation.wrapping_add(1);
+            slot.read_epoch = slot.read_epoch.wrapping_add(1);
             Ok(8)
         } else {
             let slot = self.eventfds.slots[index];

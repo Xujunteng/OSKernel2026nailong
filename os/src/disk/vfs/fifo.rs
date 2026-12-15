@@ -32,8 +32,11 @@ impl FileState {
         };
         let mut buffer = [0; MAX_PATH];
         let path = U::path(ptr, &mut buffer)?;
-        let (parent, name) = self.parent_and_name(fs, fd, path, false, false)?;
+        let (parent, name) = self.parent_and_name(fs, fd, path, false, true)?;
         let parent = parent.inode;
+        if super::fat::contains(parent) && kind != 0o100000 {
+            return Err(-1); // EPERM: VFAT does not support special files.
+        }
         match self.lookup(fs, parent, name) {
             Ok(_) => return Err(EEXIST),
             Err(ENOENT) => (),
@@ -49,20 +52,44 @@ impl FileState {
         {
             return Err(-1);
         }
-        let (mode, gid) = self.creation(self.metadata(fs, parent)?, kind | mode & 0o7777);
-        let rdev = if matches!(kind, 0o020000 | 0o060000) {
-            device
-        } else {
-            0
-        };
-        let inode = if super::overlay::contains(parent) {
-            self.overlay_mknod(fs, parent, name, mode, rdev, U::realtime())?
-        } else {
-            self.ram
+        let inode = if super::fat::contains(parent) {
+            self.mount
                 .borrow_mut()
-                .add_device(parent, name, mode, rdev, U::realtime())?
+                .create(&mut self.fat_media()?, parent, name)?
+        } else if super::ext2::contains(parent) {
+            let (mode, gid) = self.creation(self.metadata(fs, parent)?, kind | mode & 0o7777);
+            let rdev = if matches!(kind, 0o020000 | 0o060000) {
+                device
+            } else {
+                0
+            };
+            self.ext2_mount.borrow_mut().mknod(
+                &mut self.ext2_media()?,
+                parent,
+                name,
+                mode,
+                rdev,
+                self.credentials.uid.fs,
+                gid,
+                U::realtime().map_or(0, |t| t.0),
+            )?
+        } else {
+            let (mode, gid) = self.creation(self.metadata(fs, parent)?, kind | mode & 0o7777);
+            let rdev = if matches!(kind, 0o020000 | 0o060000) {
+                device
+            } else {
+                0
+            };
+            let inode = if super::overlay::contains(parent) {
+                self.overlay_mknod(fs, parent, name, mode, rdev, U::realtime())?
+            } else {
+                self.ram
+                    .borrow_mut()
+                    .add_device(parent, name, mode, rdev, U::realtime())?
+            };
+            self.assign_owner(inode, gid);
+            inode
         };
-        self.assign_owner(inode, gid);
         self.notify_node_event(
             inode,
             parent,
@@ -87,7 +114,9 @@ impl FileState {
         if access != 2 && !nonblock {
             self.fifo_opens.try_reserve(1).map_err(|_| -12isize)?;
         }
-        let (end, ready) = self.pipes.open_fifo(path.inode, access, nonblock)?;
+        let (end, ready) =
+            self.pipes
+                .open_fifo(path.inode, access, nonblock, self.initial_pipe_capacity())?;
         if ready {
             let slot = self.install(fd, Object::Fifo(end), flags);
             self.files[slot].as_mut().unwrap().mount = path.mount;

@@ -2,7 +2,7 @@
 //! Linux OverlayFS mount, merged namespace, copy-up, whiteout and logical inode identity.
 use super::{
     EBUSY, EINVAL, ENOENT, ENOMEM, ENOTDIR, EROFS, Ext4, FIRST_INODE as RAM_FIRST_INODE, FileState,
-    IO_BYTES, MAX_PATH, Metadata, ReadAt, Result, User, errno, ext4, fat, procfs, ram, rtc,
+    IO_BYTES, MAX_PATH, Metadata, ReadAt, Result, User, errno, ext2, ext4, fat, procfs, ram, rtc,
 };
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -10,9 +10,11 @@ use core::ops::Range;
 
 pub(super) const MAX_MOUNTS: usize = 8;
 pub(super) const MAX_NODES: usize = 1024;
-pub(super) const FIRST_INODE: u32 = super::inotify::FIRST_INODE - MAX_NODES as u32;
-pub(super) const LAST_INODE: u32 = super::inotify::FIRST_INODE - 1;
+pub(super) const FIRST_INODE: u32 = super::fanotify::FIRST_INODE - MAX_NODES as u32;
+pub(super) const LAST_INODE: u32 = super::fanotify::FIRST_INODE - 1;
 const ENOSPC: isize = -28;
+
+type UpperEntry = (u32, u8, Vec<u8>, bool);
 
 pub(super) const fn contains(inode: u32) -> bool {
     inode >= FIRST_INODE && inode <= LAST_INODE
@@ -316,7 +318,7 @@ impl FileState {
                         Err(_) => return false,
                     }
                 }
-            } else if fat::contains(node) {
+            } else if fat::contains(node) || ext2::contains(node) {
                 match self.mounted_parent(fs, node) {
                     Ok(p) => p,
                     Err(_) => return false,
@@ -353,7 +355,7 @@ impl FileState {
         let mount = overlay.mount_by_id(node.mount_id).ok_or(ENOENT)?;
         let covered = mount.covered;
         drop(overlay);
-        if fat::contains(covered) {
+        if fat::contains(covered) || ext2::contains(covered) {
             self.mounted_parent(fs, covered)
         } else if let Some(tmpfs) = self.tmpfs_root(covered) {
             self.tmpfs_parent(fs, tmpfs)
@@ -408,7 +410,253 @@ impl FileState {
         if read_only {
             return Err(EROFS);
         }
+        if ext2::contains(upper_root) {
+            if !self.ext2_mount.borrow().writable() {
+                return Err(EROFS);
+            }
+            return Ok(());
+        }
         self.check_tmpfs_writable(upper_root)
+    }
+
+    fn ovl_upper_child(&self, dir: u32, name: &[u8]) -> Option<u32> {
+        if ext2::contains(dir) {
+            self.ext2_media()
+                .ok()
+                .and_then(|mut disk| self.ext2_mount.borrow().lookup(&mut disk, dir, name).ok())
+                .map(|m| m.inode)
+        } else {
+            self.ram.borrow().child(dir, name)
+        }
+    }
+
+    fn ovl_upper_is_whiteout(&self, ino: u32) -> bool {
+        if ext2::contains(ino) {
+            self.ext2_media()
+                .ok()
+                .and_then(|mut disk| self.ext2_mount.borrow().metadata(&mut disk, ino).ok())
+                .is_some_and(|m| m.mode & 0o170000 == 0o020000 && m.rdev == 0)
+        } else {
+            self.ram.borrow().is_whiteout(ino)
+        }
+    }
+
+    fn ovl_upper_is_opaque(&self, ino: u32) -> bool {
+        if ext2::contains(ino) {
+            self.ext2_media()
+                .ok()
+                .and_then(|mut disk| {
+                    self.ext2_mount
+                        .borrow()
+                        .get_xattr(&mut disk, ino, b"trusted.overlay.opaque")
+                        .ok()
+                })
+                .as_deref()
+                == Some(b"y")
+        } else {
+            self.ram
+                .borrow()
+                .get_raw_xattr(ino, b"trusted.overlay.opaque")
+                == Some(b"y")
+        }
+    }
+
+    fn ovl_upper_is_unlinked(&self, ino: u32) -> bool {
+        if ext2::contains(ino) {
+            self.ext2_media()
+                .is_ok_and(|mut disk| self.ext2_mount.borrow().is_unlinked(&mut disk, ino))
+        } else {
+            self.ram.borrow().unlinked(ino)
+        }
+    }
+
+    fn ovl_upper_set_opaque(&mut self, ino: u32, now: Option<(i64, u32)>) -> Result<()> {
+        if ext2::contains(ino) {
+            self.ext2_mount.borrow_mut().set_xattr(
+                &mut self.ext2_media()?,
+                ino,
+                b"trusted.overlay.opaque",
+                b"y",
+                false,
+                false,
+                now.map_or(0, |t| t.0),
+            )
+        } else {
+            self.ram
+                .borrow_mut()
+                .set_raw_xattr(ino, b"trusted.overlay.opaque", b"y")
+        }
+    }
+
+    fn ovl_upper_add_whiteout(
+        &mut self,
+        dir: u32,
+        name: &[u8],
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        if ext2::contains(dir) {
+            self.ext2_mount.borrow_mut().mknod(
+                &mut self.ext2_media()?,
+                dir,
+                name,
+                0o020000,
+                0,
+                0,
+                0,
+                now.map_or(0, |t| t.0),
+            )
+        } else {
+            self.ram.borrow_mut().add_whiteout(dir, name, now)
+        }
+    }
+
+    fn ovl_upper_list(&self, dir: u32) -> Result<Vec<UpperEntry>> {
+        let mut raw_upper: Vec<UpperEntry> = Vec::new();
+        if ext2::contains(dir) {
+            let mut disk = self.ext2_media()?;
+            let ext2 = self.ext2_mount.borrow();
+            let mut oom = false;
+            ext2.directory(&mut disk, dir, 0, dir, |child_ino, kind, name, _| {
+                if matches!(name, b"." | b"..") {
+                    return true;
+                }
+                if raw_upper.try_reserve(1).is_err() {
+                    oom = true;
+                    return false;
+                }
+                match copy_bytes(name) {
+                    Ok(copied) => {
+                        raw_upper.push((child_ino, kind, copied, false));
+                        true
+                    }
+                    Err(_) => {
+                        oom = true;
+                        false
+                    }
+                }
+            })?;
+            if oom {
+                return Err(ENOMEM);
+            }
+            for item in &mut raw_upper {
+                if item.1 == 2 {
+                    item.3 = ext2
+                        .metadata(&mut disk, item.0)
+                        .is_ok_and(|m| m.mode & 0o170000 == 0o020000 && m.rdev == 0);
+                }
+            }
+        } else {
+            let ram = self.ram.borrow();
+            for (_, child_ino, kind, name) in ram.children(dir, 0) {
+                let wh = ram.is_whiteout(child_ino);
+                raw_upper.try_reserve(1).map_err(|_| ENOMEM)?;
+                raw_upper.push((child_ino, kind, copy_bytes(name)?, wh));
+            }
+        }
+        Ok(raw_upper)
+    }
+
+    fn ovl_upper_copy_xattrs(
+        &mut self,
+        lower_ino: u32,
+        upper_ino: u32,
+        now: Option<(i64, u32)>,
+    ) -> Result<()> {
+        if lower_ino >= RAM_FIRST_INODE && upper_ino >= RAM_FIRST_INODE {
+            return self.ram.borrow_mut().copy_xattrs(lower_ino, upper_ino);
+        }
+        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        if ext2::contains(lower_ino) {
+            let mut disk = self.ext2_media()?;
+            let ext2 = self.ext2_mount.borrow();
+            let total = ext2.list_xattr(&mut disk, lower_ino, |_| true, None)?;
+            if total != 0 {
+                let mut names = Vec::new();
+                names.try_reserve_exact(total).map_err(|_| ENOMEM)?;
+                names.resize(total, 0);
+                ext2.list_xattr(&mut disk, lower_ino, |_| true, Some(&mut names))?;
+                for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+                    if name.starts_with(b"trusted.overlay.") {
+                        continue;
+                    }
+                    if let Ok(val) = ext2.get_xattr(&mut disk, lower_ino, name) {
+                        pairs.try_reserve(1).map_err(|_| ENOMEM)?;
+                        pairs.push((copy_bytes(name)?, val));
+                    }
+                }
+            }
+        } else if lower_ino >= RAM_FIRST_INODE {
+            let ram = self.ram.borrow();
+            let total = ram.list_xattr(lower_ino, |_| true, None)?;
+            if total != 0 {
+                let mut names = Vec::new();
+                names.try_reserve_exact(total).map_err(|_| ENOMEM)?;
+                names.resize(total, 0);
+                ram.list_xattr(lower_ino, |_| true, Some(&mut names))?;
+                for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+                    if name.starts_with(b"trusted.overlay.") {
+                        continue;
+                    }
+                    if let Ok(val) = ram.get_xattr(lower_ino, name) {
+                        pairs.try_reserve(1).map_err(|_| ENOMEM)?;
+                        pairs.push((copy_bytes(name)?, copy_bytes(val)?));
+                    }
+                }
+            }
+        }
+        let sec = now.map_or(0, |t| t.0);
+        for (name, val) in pairs {
+            if ext2::contains(upper_ino) {
+                self.ext2_mount.borrow_mut().set_xattr(
+                    &mut self.ext2_media()?,
+                    upper_ino,
+                    &name,
+                    &val,
+                    false,
+                    false,
+                    sec,
+                )?;
+            } else {
+                self.ram
+                    .borrow_mut()
+                    .set_raw_xattr(upper_ino, &name, &val)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ovl_upper_cleanup_work_dir(&mut self, work_root: u32, work_sub: u32) {
+        if ext2::contains(work_root) {
+            if self.ext2_mount.borrow().writable()
+                && let Ok(mut disk) = self.ext2_media()
+                && self
+                    .ext2_mount
+                    .borrow()
+                    .lookup(&mut disk, work_root, b"work")
+                    .ok()
+                    .map(|m| m.inode)
+                    == Some(work_sub)
+                && self
+                    .ext2_mount
+                    .borrow_mut()
+                    .rmdir(&mut disk, work_root, b"work", 0)
+                    .is_ok()
+            {
+                let _ = self
+                    .ext2_mount
+                    .borrow_mut()
+                    .reclaim_inode(&mut disk, work_sub, 0);
+            }
+            return;
+        }
+        let mut ram = self.ram.borrow_mut();
+        if ram.children(work_sub, 0).next().is_none()
+            && let Some(entry) = ram.entry(work_root, b"work")
+            && ram.child(work_root, b"work") == Some(work_sub)
+        {
+            let _ = ram.detach(entry);
+            let _ = ram.collect(work_sub);
+        }
     }
 
     pub(super) fn overlay_ensure_upper_dir<R: ReadAt>(
@@ -441,7 +689,43 @@ impl FileState {
         }
         let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
         let lower_meta = self.metadata(fs, lower_dir)?;
-        let u_dir = {
+        let u_dir = if ext2::contains(parent_upper) {
+            let sec = now.map_or(0, |t| t.0);
+            let _ = self.overlay_clear_whiteout(parent_upper, &name)?;
+            let created = self.ext2_mount.borrow_mut().mkdir(
+                &mut self.ext2_media()?,
+                parent_upper,
+                &name,
+                lower_meta.mode & 0o7777,
+                lower_meta.uid,
+                lower_meta.gid,
+                sec,
+            )?;
+            let setup: Result<()> = (|| {
+                self.ext2_mount.borrow_mut().set_times(
+                    &mut self.ext2_media()?,
+                    created,
+                    Some(lower_meta.atime.0),
+                    Some(lower_meta.mtime.0),
+                    sec,
+                )?;
+                self.ovl_upper_copy_xattrs(lower_dir, created, now)
+            })();
+            if let Err(error) = setup {
+                if let Ok(mut disk) = self.ext2_media() {
+                    let _ = self
+                        .ext2_mount
+                        .borrow_mut()
+                        .rmdir(&mut disk, parent_upper, &name, sec);
+                    let _ = self
+                        .ext2_mount
+                        .borrow_mut()
+                        .reclaim_inode(&mut disk, created, sec);
+                }
+                return Err(error);
+            }
+            created
+        } else {
             let mut ram = self.ram.borrow_mut();
             let replaced = ram.entry(parent_upper, &name);
             let existing_is_wh = replaced
@@ -461,14 +745,15 @@ impl FileState {
                 0o040000 | (lower_meta.mode & 0o7777),
                 now,
             )?;
-            let setup = ram.copy_metadata(created, lower_meta).and_then(|()| {
-                if lower_dir >= RAM_FIRST_INODE {
-                    ram.copy_xattrs(lower_dir, created)
-                } else {
-                    Ok(())
-                }
-            });
+            let setup = ram.copy_metadata(created, lower_meta);
             if let Err(error) = setup {
+                let _ = ram.detach(ram::Entry::node(created));
+                let _ = ram.collect(created);
+                return Err(error);
+            }
+            drop(ram);
+            if let Err(error) = self.ovl_upper_copy_xattrs(lower_dir, created, now) {
+                let mut ram = self.ram.borrow_mut();
                 let _ = ram.detach(ram::Entry::node(created));
                 let _ = ram.collect(created);
                 return Err(error);
@@ -519,68 +804,191 @@ impl FileState {
         };
         let mut stage_name = alloc::string::String::new();
         let _ = write!(stage_name, "#cu{seq}");
-        let staged =
-            self.ram
-                .borrow_mut()
-                .add(work_sub, stage_name.as_bytes(), lower_meta.mode, now)?;
-
-        let copy_result: Result<()> = (|| {
-            if !skip_data && lower_meta.is_file() && lower_meta.size > 0 {
-                let mut buf = [0u8; IO_BYTES];
-                let mut offset = 0u64;
-                while offset < lower_meta.size {
-                    let want = (lower_meta.size - offset).min(buf.len() as u64) as usize;
-                    let read = self.read_node(fs, lower_ino, offset, &mut buf[..want])?;
-                    if read == 0 {
-                        break;
-                    }
-                    let written = self.ram.borrow_mut().write(staged, offset, &buf[..read])?;
-                    if written != read {
-                        return Err(ENOSPC);
-                    }
-                    offset += read as u64;
-                }
-            } else if lower_meta.is_symlink() && lower_meta.size > 0 {
+        let staged = if ext2::contains(parent_upper) {
+            let sec = now.map_or(0, |t| t.0);
+            let staged = if lower_meta.is_symlink() {
                 let mut target = [0u8; MAX_PATH];
                 let len = if lower_ino >= RAM_FIRST_INODE {
                     self.ram.borrow().read(lower_ino, 0, &mut target)?
+                } else if ext2::contains(lower_ino) {
+                    self.ext2_mount.borrow().read_link(
+                        &mut self.ext2_media()?,
+                        lower_ino,
+                        &mut target,
+                    )?
                 } else {
                     fs.read_link(lower_ino, &mut target).map_err(errno)?
                 };
-                self.ram.borrow_mut().write(staged, 0, &target[..len])?;
+                self.ext2_mount.borrow_mut().symlink(
+                    &mut self.ext2_media()?,
+                    work_sub,
+                    stage_name.as_bytes(),
+                    &target[..len],
+                    lower_meta.uid,
+                    lower_meta.gid,
+                    sec,
+                )?
+            } else if lower_meta.is_file() {
+                self.ext2_mount.borrow_mut().create_file(
+                    &mut self.ext2_media()?,
+                    work_sub,
+                    stage_name.as_bytes(),
+                    lower_meta.mode & 0o7777,
+                    lower_meta.uid,
+                    lower_meta.gid,
+                    sec,
+                )?
+            } else {
+                self.ext2_mount.borrow_mut().mknod(
+                    &mut self.ext2_media()?,
+                    work_sub,
+                    stage_name.as_bytes(),
+                    lower_meta.mode,
+                    lower_meta.rdev,
+                    lower_meta.uid,
+                    lower_meta.gid,
+                    sec,
+                )?
+            };
+            let copy_result: Result<()> = (|| {
+                if !skip_data && lower_meta.is_file() && lower_meta.size > 0 {
+                    let mut buf = [0u8; IO_BYTES];
+                    let mut offset = 0u64;
+                    while offset < lower_meta.size {
+                        let want = (lower_meta.size - offset).min(buf.len() as u64) as usize;
+                        let read = self.read_node(fs, lower_ino, offset, &mut buf[..want])?;
+                        if read == 0 {
+                            break;
+                        }
+                        let written = self.ext2_mount.borrow_mut().write_file(
+                            &mut self.ext2_media()?,
+                            staged,
+                            offset,
+                            &buf[..read],
+                            sec,
+                        )?;
+                        if written != read {
+                            return Err(ENOSPC);
+                        }
+                        offset += read as u64;
+                    }
+                }
+                self.ext2_mount.borrow_mut().set_times(
+                    &mut self.ext2_media()?,
+                    staged,
+                    Some(lower_meta.atime.0),
+                    Some(lower_meta.mtime.0),
+                    sec,
+                )?;
+                self.ovl_upper_copy_xattrs(lower_ino, staged, now)?;
+                if let Some(existing) = self.ovl_upper_child(parent_upper, &name)
+                    && !self.ovl_upper_is_whiteout(existing)
+                {
+                    return Err(super::EEXIST);
+                }
+                let replaced = self.ext2_mount.borrow_mut().rename(
+                    &mut self.ext2_media()?,
+                    work_sub,
+                    stage_name.as_bytes(),
+                    parent_upper,
+                    &name,
+                    false,
+                    sec,
+                )?;
+                if let Some((wh_ino, true)) = replaced {
+                    let _ = self.ext2_mount.borrow_mut().reclaim_inode(
+                        &mut self.ext2_media()?,
+                        wh_ino,
+                        sec,
+                    );
+                }
+                Ok(())
+            })();
+            if let Err(error) = copy_result {
+                if let Ok(mut disk) = self.ext2_media() {
+                    let _ = self.ext2_mount.borrow_mut().unlink(
+                        &mut disk,
+                        work_sub,
+                        stage_name.as_bytes(),
+                        sec,
+                    );
+                    let _ = self
+                        .ext2_mount
+                        .borrow_mut()
+                        .reclaim_inode(&mut disk, staged, sec);
+                }
+                return Err(error);
             }
-            let mut ram = self.ram.borrow_mut();
-            ram.copy_metadata(staged, lower_meta)?;
-            if lower_ino >= RAM_FIRST_INODE {
-                ram.copy_xattrs(lower_ino, staged)?;
-            }
-            let replaced = ram.entry(parent_upper, &name);
-            let replaced_wh_ino = replaced.and_then(|_| {
-                let child = ram.child(parent_upper, &name)?;
-                ram.is_whiteout(child).then_some(child)
-            });
-            if replaced.is_some() && replaced_wh_ino.is_none() {
-                return Err(super::EEXIST);
-            }
-            ram.rename(
-                ram::Entry::node(staged),
-                parent_upper,
-                &name,
-                replaced_wh_ino.and(replaced),
-            )?;
-            if let Some(wh_ino) = replaced_wh_ino {
-                let _ = ram.collect(wh_ino);
-            }
-            ram.touch_times(parent_upper, true, true, now);
-            Ok(())
-        })();
+            staged
+        } else {
+            let staged =
+                self.ram
+                    .borrow_mut()
+                    .add(work_sub, stage_name.as_bytes(), lower_meta.mode, now)?;
 
-        if let Err(error) = copy_result {
-            let mut ram = self.ram.borrow_mut();
-            let _ = ram.detach(ram::Entry::node(staged));
-            let _ = ram.collect(staged);
-            return Err(error);
-        }
+            let copy_result: Result<()> = (|| {
+                if !skip_data && lower_meta.is_file() && lower_meta.size > 0 {
+                    let mut buf = [0u8; IO_BYTES];
+                    let mut offset = 0u64;
+                    while offset < lower_meta.size {
+                        let want = (lower_meta.size - offset).min(buf.len() as u64) as usize;
+                        let read = self.read_node(fs, lower_ino, offset, &mut buf[..want])?;
+                        if read == 0 {
+                            break;
+                        }
+                        let written = self.ram.borrow_mut().write(staged, offset, &buf[..read])?;
+                        if written != read {
+                            return Err(ENOSPC);
+                        }
+                        offset += read as u64;
+                    }
+                } else if lower_meta.is_symlink() && lower_meta.size > 0 {
+                    let mut target = [0u8; MAX_PATH];
+                    let len = if lower_ino >= RAM_FIRST_INODE {
+                        self.ram.borrow().read(lower_ino, 0, &mut target)?
+                    } else if ext2::contains(lower_ino) {
+                        self.ext2_mount.borrow().read_link(
+                            &mut self.ext2_media()?,
+                            lower_ino,
+                            &mut target,
+                        )?
+                    } else {
+                        fs.read_link(lower_ino, &mut target).map_err(errno)?
+                    };
+                    self.ram.borrow_mut().write(staged, 0, &target[..len])?;
+                }
+                self.ovl_upper_copy_xattrs(lower_ino, staged, now)?;
+                let mut ram = self.ram.borrow_mut();
+                ram.copy_metadata(staged, lower_meta)?;
+                let replaced = ram.entry(parent_upper, &name);
+                let replaced_wh_ino = replaced.and_then(|_| {
+                    let child = ram.child(parent_upper, &name)?;
+                    ram.is_whiteout(child).then_some(child)
+                });
+                if replaced.is_some() && replaced_wh_ino.is_none() {
+                    return Err(super::EEXIST);
+                }
+                ram.rename(
+                    ram::Entry::node(staged),
+                    parent_upper,
+                    &name,
+                    replaced_wh_ino.and(replaced),
+                )?;
+                if let Some(wh_ino) = replaced_wh_ino {
+                    let _ = ram.collect(wh_ino);
+                }
+                ram.touch_times(parent_upper, true, true, now);
+                Ok(())
+            })();
+
+            if let Err(error) = copy_result {
+                let mut ram = self.ram.borrow_mut();
+                let _ = ram.detach(ram::Entry::node(staged));
+                let _ = ram.collect(staged);
+                return Err(error);
+            }
+            staged
+        };
 
         let mut overlay = self.overlay.borrow_mut();
         let node = overlay.node_mut(inode)?;
@@ -596,6 +1004,15 @@ impl FileState {
         now: Option<(i64, u32)>,
     ) -> Result<Option<(u64, usize)>> {
         let upper = self.overlay_copy_up_file(fs, inode, size == 0, now)?;
+        if ext2::contains(upper) {
+            self.ext2_mount.borrow_mut().truncate(
+                &mut self.ext2_media()?,
+                upper,
+                size,
+                now.map_or(0, |t| t.0),
+            )?;
+            return Ok(None);
+        }
         let mut ram = self.ram.borrow_mut();
         let invalidation = ram.truncate(upper, size)?;
         ram.touch_times(upper, true, true, now);
@@ -611,10 +1028,31 @@ impl FileState {
         now: Option<(i64, u32)>,
     ) -> Result<Option<(u64, usize)>> {
         let upper = self.overlay_copy_up_file(fs, inode, false, now)?;
-        self.ram.borrow_mut().fallocate(upper, range, mode, now)
+        if ext2::contains(upper) {
+            return Err(-95); // EOPNOTSUPP
+        }
+        let budget = self.logical_fallocate_budget();
+        self.ram
+            .borrow_mut()
+            .fallocate(upper, range, mode, now, budget)
     }
 
     fn overlay_clear_whiteout(&mut self, parent_upper: u32, name: &[u8]) -> Result<bool> {
+        if ext2::contains(parent_upper) {
+            let Some(child) = self.ovl_upper_child(parent_upper, name) else {
+                return Ok(false);
+            };
+            if !self.ovl_upper_is_whiteout(child) {
+                return Err(super::EEXIST);
+            }
+            let mut disk = self.ext2_media()?;
+            let mut ext2 = self.ext2_mount.borrow_mut();
+            let (unlinked_ino, zero) = ext2.unlink(&mut disk, parent_upper, name, 0)?;
+            if zero {
+                let _ = ext2.reclaim_inode(&mut disk, unlinked_ino, 0);
+            }
+            return Ok(true);
+        }
         let mut ram = self.ram.borrow_mut();
         let Some(child) = ram.child(parent_upper, name) else {
             return Ok(false);
@@ -637,7 +1075,16 @@ impl FileState {
                 Ok(inode)
             }
             Err(err) => {
-                self.ram.borrow_mut().collect(upper);
+                if ext2::contains(upper) {
+                    if let Ok(mut disk) = self.ext2_media() {
+                        let _ = self
+                            .ext2_mount
+                            .borrow_mut()
+                            .reclaim_inode(&mut disk, upper, 0);
+                    }
+                } else {
+                    self.ram.borrow_mut().collect(upper);
+                }
                 Err(err)
             }
         }
@@ -661,23 +1108,40 @@ impl FileState {
         };
         let upper = self.overlay_copy_up_file(fs, source, false, now)?;
         let dest = self.overlay_ensure_upper_dir(fs, parent, now)?;
-        let mut ram = self.ram.borrow_mut();
-        let whiteout = if let Some(child) = ram.child(dest, name) {
-            if !ram.is_whiteout(child) {
-                return Err(super::EEXIST);
+        if ext2::contains(dest) {
+            let had_wh = self.overlay_clear_whiteout(dest, name)?;
+            let link_res = self.ext2_mount.borrow_mut().link(
+                &mut self.ext2_media()?,
+                upper,
+                dest,
+                name,
+                now.map_or(0, |t| t.0),
+            );
+            if let Err(err) = link_res {
+                if had_wh {
+                    let _ = self.ovl_upper_add_whiteout(dest, name, now);
+                }
+                return Err(err);
             }
-            Some((ram.entry(dest, name).ok_or(ENOENT)?, child))
         } else {
-            None
-        };
-        // Allocate the alias before retiring the whiteout. Both operations
-        // run under the same exclusive RAM borrow, so ENOSPC leaves it intact.
-        ram.link(upper, dest, name, now)?;
-        if let Some((entry, inode)) = whiteout {
-            ram.detach(entry)?;
-            ram.collect(inode);
+            let mut ram = self.ram.borrow_mut();
+            let whiteout = if let Some(child) = ram.child(dest, name) {
+                if !ram.is_whiteout(child) {
+                    return Err(super::EEXIST);
+                }
+                Some((ram.entry(dest, name).ok_or(ENOENT)?, child))
+            } else {
+                None
+            };
+            // Allocate the alias before retiring the whiteout. Both operations
+            // run under the same exclusive RAM borrow, so ENOSPC leaves it intact.
+            ram.link(upper, dest, name, now)?;
+            if let Some((entry, inode)) = whiteout {
+                ram.detach(entry)?;
+                ram.collect(inode);
+            }
+            ram.touch_times(dest, true, true, now);
         }
-        ram.touch_times(dest, true, true, now);
         if let Some(name) = anonymous {
             let node = self.overlay.get_mut().node_mut(source)?;
             node.name = name;
@@ -699,16 +1163,38 @@ impl FileState {
         let mount_id = self.overlay.borrow().node(parent)?.mount_id;
         let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
         let had_wh = self.overlay_clear_whiteout(parent_upper, name)?;
-        let created = match self.ram.borrow_mut().add(parent_upper, name, mode, now) {
-            Ok(ino) => ino,
-            Err(error) => {
-                if had_wh {
-                    let _ = self.ram.borrow_mut().add_whiteout(parent_upper, name, now);
+        let created = if ext2::contains(parent_upper) {
+            let create_res = self.ext2_mount.borrow_mut().create_file(
+                &mut self.ext2_media()?,
+                parent_upper,
+                name,
+                mode & 0o7777,
+                self.credentials.uid.fs,
+                self.credentials.gid.fs,
+                now.map_or(0, |t| t.0),
+            );
+            match create_res {
+                Ok(ino) => ino,
+                Err(error) => {
+                    if had_wh {
+                        let _ = self.ovl_upper_add_whiteout(parent_upper, name, now);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+            }
+        } else {
+            let create_res = self.ram.borrow_mut().add(parent_upper, name, mode, now);
+            match create_res {
+                Ok(ino) => ino,
+                Err(error) => {
+                    if had_wh {
+                        let _ = self.ram.borrow_mut().add_whiteout(parent_upper, name, now);
+                    }
+                    return Err(error);
+                }
             }
         };
-        match self.overlay.borrow_mut().alloc_node(
+        let alloc_res = self.overlay.borrow_mut().alloc_node(
             mount_id,
             parent,
             name,
@@ -716,14 +1202,31 @@ impl FileState {
             None,
             false,
             false,
-        ) {
+        );
+        match alloc_res {
             Ok(ovl_ino) => Ok(ovl_ino),
             Err(error) => {
-                let mut ram = self.ram.borrow_mut();
-                let _ = ram.detach(ram::Entry::node(created));
-                let _ = ram.collect(created);
-                if had_wh {
-                    let _ = ram.add_whiteout(parent_upper, name, now);
+                if ext2::contains(parent_upper) {
+                    if let Ok(mut disk) = self.ext2_media() {
+                        let _ =
+                            self.ext2_mount
+                                .borrow_mut()
+                                .unlink(&mut disk, parent_upper, name, 0);
+                        let _ = self
+                            .ext2_mount
+                            .borrow_mut()
+                            .reclaim_inode(&mut disk, created, 0);
+                    }
+                    if had_wh {
+                        let _ = self.ovl_upper_add_whiteout(parent_upper, name, now);
+                    }
+                } else {
+                    let mut ram = self.ram.borrow_mut();
+                    let _ = ram.detach(ram::Entry::node(created));
+                    let _ = ram.collect(created);
+                    if had_wh {
+                        let _ = ram.add_whiteout(parent_upper, name, now);
+                    }
                 }
                 Err(error)
             }
@@ -749,20 +1252,40 @@ impl FileState {
             && parent_lower.is_some_and(|l_dir| self.overlay_lookup_lower(fs, l_dir, name).is_ok());
         let had_wh = self.overlay_clear_whiteout(parent_upper, name)?;
         let opaque = had_wh || lower_had_entry;
-        let created = match self.ram.borrow_mut().add(parent_upper, name, mode, now) {
-            Ok(ino) => ino,
-            Err(error) => {
-                if had_wh {
-                    let _ = self.ram.borrow_mut().add_whiteout(parent_upper, name, now);
+        let created = if ext2::contains(parent_upper) {
+            let mkdir_res = self.ext2_mount.borrow_mut().mkdir(
+                &mut self.ext2_media()?,
+                parent_upper,
+                name,
+                mode & 0o7777,
+                self.credentials.uid.fs,
+                self.credentials.gid.fs,
+                now.map_or(0, |t| t.0),
+            );
+            match mkdir_res {
+                Ok(ino) => ino,
+                Err(error) => {
+                    if had_wh {
+                        let _ = self.ovl_upper_add_whiteout(parent_upper, name, now);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+            }
+        } else {
+            let mkdir_res = self.ram.borrow_mut().add(parent_upper, name, mode, now);
+            match mkdir_res {
+                Ok(ino) => ino,
+                Err(error) => {
+                    if had_wh {
+                        let _ = self.ram.borrow_mut().add_whiteout(parent_upper, name, now);
+                    }
+                    return Err(error);
+                }
             }
         };
         let setup: Result<u32> = (|| {
             if opaque {
-                self.ram
-                    .borrow_mut()
-                    .set_raw_xattr(created, b"trusted.overlay.opaque", b"y")?;
+                self.ovl_upper_set_opaque(created, now)?;
             }
             self.overlay.borrow_mut().alloc_node(
                 mount_id,
@@ -777,11 +1300,27 @@ impl FileState {
         match setup {
             Ok(ovl_ino) => Ok(ovl_ino),
             Err(error) => {
-                let mut ram = self.ram.borrow_mut();
-                let _ = ram.detach(ram::Entry::node(created));
-                let _ = ram.collect(created);
-                if had_wh {
-                    let _ = ram.add_whiteout(parent_upper, name, now);
+                if ext2::contains(parent_upper) {
+                    if let Ok(mut disk) = self.ext2_media() {
+                        let _ =
+                            self.ext2_mount
+                                .borrow_mut()
+                                .rmdir(&mut disk, parent_upper, name, 0);
+                        let _ = self
+                            .ext2_mount
+                            .borrow_mut()
+                            .reclaim_inode(&mut disk, created, 0);
+                    }
+                    if had_wh {
+                        let _ = self.ovl_upper_add_whiteout(parent_upper, name, now);
+                    }
+                } else {
+                    let mut ram = self.ram.borrow_mut();
+                    let _ = ram.detach(ram::Entry::node(created));
+                    let _ = ram.collect(created);
+                    if had_wh {
+                        let _ = ram.add_whiteout(parent_upper, name, now);
+                    }
                 }
                 Err(error)
             }
@@ -800,6 +1339,54 @@ impl FileState {
         let mount_id = self.overlay.borrow().node(parent)?.mount_id;
         let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
         let had_wh = self.overlay_clear_whiteout(parent_upper, name)?;
+        if ext2::contains(parent_upper) {
+            let sym_res = self.ext2_mount.borrow_mut().symlink(
+                &mut self.ext2_media()?,
+                parent_upper,
+                name,
+                target.as_bytes(),
+                self.credentials.uid.fs,
+                self.credentials.gid.fs,
+                now.map_or(0, |t| t.0),
+            );
+            let created = match sym_res {
+                Ok(ino) => ino,
+                Err(error) => {
+                    if had_wh {
+                        let _ = self.ovl_upper_add_whiteout(parent_upper, name, now);
+                    }
+                    return Err(error);
+                }
+            };
+            let alloc_res = self.overlay.borrow_mut().alloc_node(
+                mount_id,
+                parent,
+                name,
+                Some(created),
+                None,
+                false,
+                false,
+            );
+            return match alloc_res {
+                Ok(ovl_ino) => Ok(ovl_ino),
+                Err(error) => {
+                    if let Ok(mut disk) = self.ext2_media() {
+                        let _ =
+                            self.ext2_mount
+                                .borrow_mut()
+                                .unlink(&mut disk, parent_upper, name, 0);
+                        let _ = self
+                            .ext2_mount
+                            .borrow_mut()
+                            .reclaim_inode(&mut disk, created, 0);
+                    }
+                    if had_wh {
+                        let _ = self.ovl_upper_add_whiteout(parent_upper, name, now);
+                    }
+                    Err(error)
+                }
+            };
+        }
         let created = match self.ram.borrow_mut().add(parent_upper, name, 0o120777, now) {
             Ok(ino) => ino,
             Err(error) => {
@@ -853,20 +1440,42 @@ impl FileState {
         let mount_id = self.overlay.borrow().node(parent)?.mount_id;
         let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
         let had_wh = self.overlay_clear_whiteout(parent_upper, name)?;
-        let created = match self
-            .ram
-            .borrow_mut()
-            .add_device(parent_upper, name, mode, rdev, now)
-        {
-            Ok(ino) => ino,
-            Err(error) => {
-                if had_wh {
-                    let _ = self.ram.borrow_mut().add_whiteout(parent_upper, name, now);
+        let created = if ext2::contains(parent_upper) {
+            let mknod_res = self.ext2_mount.borrow_mut().mknod(
+                &mut self.ext2_media()?,
+                parent_upper,
+                name,
+                mode,
+                rdev,
+                self.credentials.uid.fs,
+                self.credentials.gid.fs,
+                now.map_or(0, |t| t.0),
+            );
+            match mknod_res {
+                Ok(ino) => ino,
+                Err(error) => {
+                    if had_wh {
+                        let _ = self.ovl_upper_add_whiteout(parent_upper, name, now);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+            }
+        } else {
+            let mknod_res = self
+                .ram
+                .borrow_mut()
+                .add_device(parent_upper, name, mode, rdev, now);
+            match mknod_res {
+                Ok(ino) => ino,
+                Err(error) => {
+                    if had_wh {
+                        let _ = self.ram.borrow_mut().add_whiteout(parent_upper, name, now);
+                    }
+                    return Err(error);
+                }
             }
         };
-        match self.overlay.borrow_mut().alloc_node(
+        let alloc_res = self.overlay.borrow_mut().alloc_node(
             mount_id,
             parent,
             name,
@@ -874,14 +1483,31 @@ impl FileState {
             None,
             false,
             false,
-        ) {
+        );
+        match alloc_res {
             Ok(ovl_ino) => Ok(ovl_ino),
             Err(error) => {
-                let mut ram = self.ram.borrow_mut();
-                let _ = ram.detach(ram::Entry::node(created));
-                let _ = ram.collect(created);
-                if had_wh {
-                    let _ = ram.add_whiteout(parent_upper, name, now);
+                if ext2::contains(parent_upper) {
+                    if let Ok(mut disk) = self.ext2_media() {
+                        let _ =
+                            self.ext2_mount
+                                .borrow_mut()
+                                .unlink(&mut disk, parent_upper, name, 0);
+                        let _ = self
+                            .ext2_mount
+                            .borrow_mut()
+                            .reclaim_inode(&mut disk, created, 0);
+                    }
+                    if had_wh {
+                        let _ = self.ovl_upper_add_whiteout(parent_upper, name, now);
+                    }
+                } else {
+                    let mut ram = self.ram.borrow_mut();
+                    let _ = ram.detach(ram::Entry::node(created));
+                    let _ = ram.collect(created);
+                    if had_wh {
+                        let _ = ram.add_whiteout(parent_upper, name, now);
+                    }
                 }
                 Err(error)
             }
@@ -908,6 +1534,10 @@ impl FileState {
         let real = self.overlay_real_inode(inode)?;
         if real >= RAM_FIRST_INODE {
             self.ram.borrow().read(real, 0, output)
+        } else if ext2::contains(real) {
+            self.ext2_mount
+                .borrow()
+                .read_link(&mut self.ext2_media()?, real, output)
         } else {
             fs.read_link(real, output).map_err(errno)
         }
@@ -925,7 +1555,11 @@ impl FileState {
         } else if fat::contains(lower_dir) {
             self.mount
                 .borrow_mut()
-                .lookup(&mut *self.blocks.media()?, lower_dir, name)
+                .lookup(&mut self.fat_media()?, lower_dir, name)
+        } else if ext2::contains(lower_dir) {
+            self.ext2_mount
+                .borrow()
+                .lookup(&mut self.ext2_media()?, lower_dir, name)
         } else {
             self.directory_index.borrow_mut().child(fs, lower_dir, name)
         }
@@ -959,18 +1593,14 @@ impl FileState {
             return self.metadata(fs, up);
         }
         if let Some(u_dir) = parent_upper
-            && let Some(u_child) = self.ram.borrow().child(u_dir, name)
+            && let Some(u_child) = self.ovl_upper_child(u_dir, name)
         {
-            if self.ram.borrow().is_whiteout(u_child) {
+            if self.ovl_upper_is_whiteout(u_child) {
                 return Err(ENOENT);
             }
-            let u_meta = self.ram.borrow().metadata(u_child)?;
+            let u_meta = self.metadata(fs, u_child)?;
             if u_meta.is_directory() {
-                let explicit_opaque = self
-                    .ram
-                    .borrow()
-                    .get_raw_xattr(u_child, b"trusted.overlay.opaque")
-                    == Some(b"y");
+                let explicit_opaque = self.ovl_upper_is_opaque(u_child);
                 let mut opaque = explicit_opaque || parent_opaque;
                 let mut lower_child = None;
                 if !opaque
@@ -1057,15 +1687,7 @@ impl FileState {
 
         let mut upper_names: Vec<Vec<u8>> = Vec::new();
         if let Some(u_dir) = upper {
-            let mut raw_upper: Vec<(u32, u8, Vec<u8>, bool)> = Vec::new();
-            {
-                let ram = self.ram.borrow();
-                for (_, child_ino, kind, name) in ram.children(u_dir, 0) {
-                    let wh = ram.is_whiteout(child_ino);
-                    raw_upper.try_reserve(1).map_err(|_| ENOMEM)?;
-                    raw_upper.push((child_ino, kind, copy_bytes(name)?, wh));
-                }
-            }
+            let raw_upper = self.ovl_upper_list(u_dir)?;
             for (_, kind, name, wh) in raw_upper {
                 upper_names.try_reserve(1).map_err(|_| ENOMEM)?;
                 upper_names.push(copy_bytes(&name)?);
@@ -1094,10 +1716,41 @@ impl FileState {
                 let fat_parent = self.mounted_parent(fs, l_dir)?;
                 let mut oom = false;
                 self.mount.borrow_mut().directory(
-                    &mut *self.blocks.media()?,
+                    &mut self.fat_media()?,
                     l_dir,
                     0,
                     fat_parent,
+                    |_, kind, name, _| {
+                        if matches!(name, b"." | b"..") {
+                            return true;
+                        }
+                        if raw_lower.try_reserve(1).is_err() {
+                            oom = true;
+                            return false;
+                        }
+                        match copy_bytes(name) {
+                            Ok(copied) => {
+                                raw_lower.push((kind, copied));
+                                true
+                            }
+                            Err(_) => {
+                                oom = true;
+                                false
+                            }
+                        }
+                    },
+                )?;
+                if oom {
+                    return Err(ENOMEM);
+                }
+            } else if ext2::contains(l_dir) {
+                let ext2_parent = self.mounted_parent(fs, l_dir)?;
+                let mut oom = false;
+                self.ext2_mount.borrow().directory(
+                    &mut self.ext2_media()?,
+                    l_dir,
+                    0,
+                    ext2_parent,
                     |_, kind, name, _| {
                         if matches!(name, b"." | b"..") {
                             return true;
@@ -1181,7 +1834,7 @@ impl FileState {
             return Err(ENOSPC);
         }
         let parsed = parse_overlay_options(options)?;
-        let cwd = self.processes[self.active].cwd;
+        let cwd = self.paths[self.fs_index].cwd;
         let lower_meta = self.resolve(fs, cwd, parsed.lower, true)?;
         let upper_meta = self.resolve(fs, cwd, parsed.upper, true)?;
         let work_meta = self.resolve(fs, cwd, parsed.work, true)?;
@@ -1195,11 +1848,20 @@ impl FileState {
         {
             return Err(EINVAL);
         }
-        if upper_meta.inode < RAM_FIRST_INODE || work_meta.inode < RAM_FIRST_INODE {
+        let upper_supported =
+            upper_meta.inode >= RAM_FIRST_INODE || ext2::contains(upper_meta.inode);
+        let work_supported = work_meta.inode >= RAM_FIRST_INODE || ext2::contains(work_meta.inode);
+        if !upper_supported || !work_supported {
             return Err(EROFS);
         }
         self.check_mount_write(upper_meta.mount)?;
         self.check_mount_write(work_meta.mount)?;
+        if ext2::contains(upper_meta.inode) && !self.ext2_mount.borrow().writable() {
+            return Err(EROFS);
+        }
+        if ext2::contains(work_meta.inode) && !self.ext2_mount.borrow().writable() {
+            return Err(EROFS);
+        }
         self.check_tmpfs_writable(upper_meta.inode)?;
         self.check_tmpfs_writable(work_meta.inode)?;
         if self.filesystem_id(upper_meta.inode) != self.filesystem_id(work_meta.inode) {
@@ -1235,7 +1897,26 @@ impl FileState {
 
         // Prepare internal staging subdirectory inside workdir (Linux creates "work").
         let now = U::realtime();
-        let (work_sub, created_work_sub) = {
+        let (work_sub, created_work_sub) = if ext2::contains(work_meta.inode) {
+            let sec = now.map_or(0, |t| t.0);
+            if let Some(existing) = self.ovl_upper_child(work_meta.inode, b"work") {
+                if !self.metadata(fs, existing)?.is_directory() {
+                    return Err(EINVAL);
+                }
+                (existing, false)
+            } else {
+                let sub = self.ext2_mount.borrow_mut().mkdir(
+                    &mut self.ext2_media()?,
+                    work_meta.inode,
+                    b"work",
+                    0o0000,
+                    0,
+                    0,
+                    sec,
+                )?;
+                (sub, true)
+            }
+        } else {
             let mut ram = self.ram.borrow_mut();
             if let Some(existing) = ram.child(work_meta.inode, b"work") {
                 if !ram.metadata(existing)?.is_directory() {
@@ -1255,7 +1936,7 @@ impl FileState {
             id
         };
 
-        let root = match self.overlay.borrow_mut().alloc_node(
+        let root_res = self.overlay.borrow_mut().alloc_node(
             mount_id,
             0,
             b"",
@@ -1263,15 +1944,12 @@ impl FileState {
             Some(lower_meta.inode),
             true,
             false,
-        ) {
+        );
+        let root = match root_res {
             Ok(root) => root,
             Err(error) => {
                 if created_work_sub {
-                    let mut ram = self.ram.borrow_mut();
-                    if let Some(entry) = ram.entry(work_meta.inode, b"work") {
-                        let _ = ram.detach(entry);
-                    }
-                    let _ = ram.collect(work_sub);
+                    self.ovl_upper_cleanup_work_dir(work_meta.inode, work_sub);
                 }
                 return Err(error);
             }
@@ -1327,6 +2005,7 @@ impl FileState {
         if self.mount_busy(inside)
             || self.tmpfs.iter().any(|mount| inside(mount.covered))
             || inside(self.mount.borrow().covered)
+            || inside(self.ext2_mount.borrow().covered)
             || nested_overlay
         {
             return Err(EBUSY);
@@ -1342,15 +2021,7 @@ impl FileState {
             self.collect(u_ino);
         }
         // Clean up the internal work/ staging directory if it is empty and still present.
-        let mut ram = self.ram.borrow_mut();
-        if ram.children(work_sub, 0).next().is_none()
-            && let Some(entry) = ram.entry(work_root, b"work")
-            && ram.child(work_root, b"work") == Some(work_sub)
-        {
-            let _ = ram.detach(entry);
-            let _ = ram.collect(work_sub);
-        }
-        drop(ram);
+        self.ovl_upper_cleanup_work_dir(work_root, work_sub);
         for id in backing_mounts {
             self.release_detached(id);
         }
@@ -1385,7 +2056,13 @@ impl FileState {
                 return Err(EBUSY);
             }
         } else if !read_only {
-            self.check_tmpfs_writable(upper_root)?;
+            if ext2::contains(upper_root) {
+                if !self.ext2_mount.borrow().writable() {
+                    return Err(EROFS);
+                }
+            } else {
+                self.check_tmpfs_writable(upper_root)?;
+            }
         }
         let mut overlay = self.overlay.borrow_mut();
         let mount = overlay
@@ -1405,15 +2082,8 @@ impl FileState {
             .iter()
             .map(|mount| (mount.work_root, mount.work_sub))
             .collect();
-        let mut ram = self.ram.borrow_mut();
         for (work_root, work_sub) in work_dirs {
-            if ram.children(work_sub, 0).next().is_none()
-                && let Some(entry) = ram.entry(work_root, b"work")
-                && ram.child(work_root, b"work") == Some(work_sub)
-            {
-                let _ = ram.detach(entry);
-                let _ = ram.collect(work_sub);
-            }
+            self.ovl_upper_cleanup_work_dir(work_root, work_sub);
         }
     }
 
@@ -1438,9 +2108,9 @@ impl FileState {
             || self.proc.keeps_image(|image| image == inode)
             || self.inotifies.watches_inode(inode)
             || self
-                .processes
+                .paths
                 .iter()
-                .any(|p| p.pid != 0 && (p.cwd.inode == inode || p.root.inode == inode))
+                .any(|p| p.users != 0 && (p.cwd.inode == inode || p.root.inode == inode))
             || self
                 .files
                 .iter()
@@ -1452,7 +2122,7 @@ impl FileState {
         }
         self.overlay.borrow_mut().free_node(inode);
         if let Some(real) = upper.or(lower)
-            && real >= RAM_FIRST_INODE
+            && (real >= RAM_FIRST_INODE || ext2::contains(real))
         {
             self.collect(real);
         }
@@ -1487,9 +2157,9 @@ impl FileState {
                         .any(|m| m.root == ino || m.covered.inode == ino)
                     || self.proc.keeps_image(|image| image == ino)
                     || self
-                        .processes
+                        .paths
                         .iter()
-                        .any(|p| p.pid != 0 && (p.cwd.inode == ino || p.root.inode == ino))
+                        .any(|p| p.users != 0 && (p.cwd.inode == ino || p.root.inode == ino))
                     || self
                         .files
                         .iter()
@@ -1580,13 +2250,12 @@ impl FileState {
         }
         let mut whiteouts: Vec<Vec<u8>> = Vec::new();
         if let Some(u_dir) = upper {
-            let ram = self.ram.borrow();
-            for (_, child_ino, _, name) in ram.children(u_dir, 0) {
-                if !ram.is_whiteout(child_ino) {
+            for (_, _, name, wh) in self.ovl_upper_list(u_dir)? {
+                if !wh {
                     return Ok(false);
                 }
                 whiteouts.try_reserve(1).map_err(|_| ENOMEM)?;
-                whiteouts.push(copy_bytes(name)?);
+                whiteouts.push(name);
             }
         }
         if opaque {
@@ -1609,10 +2278,32 @@ impl FileState {
             let fat_parent = self.mounted_parent(fs, l_dir)?;
             let mut non_empty = false;
             self.mount.borrow_mut().directory(
-                &mut *self.blocks.media()?,
+                &mut self.fat_media()?,
                 l_dir,
                 0,
                 fat_parent,
+                |_, _, name, _| {
+                    if matches!(name, b"." | b"..") {
+                        return true;
+                    }
+                    if !whiteouts.iter().any(|wh| wh.as_slice() == name) {
+                        non_empty = true;
+                        return false;
+                    }
+                    true
+                },
+            )?;
+            if non_empty {
+                return Ok(false);
+            }
+        } else if ext2::contains(l_dir) {
+            let ext2_parent = self.mounted_parent(fs, l_dir)?;
+            let mut non_empty = false;
+            self.ext2_mount.borrow().directory(
+                &mut self.ext2_media()?,
+                l_dir,
+                0,
+                ext2_parent,
                 |_, _, name, _| {
                     if matches!(name, b"." | b"..") {
                         return true;
@@ -1649,15 +2340,22 @@ impl FileState {
 
     pub(super) fn overlay_purge_upper_whiteouts(&mut self, u_dir: u32) -> Result<()> {
         let mut wh_list: Vec<(Vec<u8>, u32)> = Vec::new();
-        {
-            let ram = self.ram.borrow();
-            for (_, child_ino, _, name) in ram.children(u_dir, 0) {
-                if !ram.is_whiteout(child_ino) {
-                    return Err(super::ENOTEMPTY);
-                }
-                wh_list.try_reserve(1).map_err(|_| ENOMEM)?;
-                wh_list.push((copy_bytes(name)?, child_ino));
+        for (child_ino, _, name, wh) in self.ovl_upper_list(u_dir)? {
+            if !wh {
+                return Err(super::ENOTEMPTY);
             }
+            wh_list.try_reserve(1).map_err(|_| ENOMEM)?;
+            wh_list.push((name, child_ino));
+        }
+        if ext2::contains(u_dir) {
+            let mut disk = self.ext2_media()?;
+            let mut ext2 = self.ext2_mount.borrow_mut();
+            for (name, child_ino) in wh_list {
+                if let Ok((_, true)) = ext2.unlink(&mut disk, u_dir, &name, 0) {
+                    let _ = ext2.reclaim_inode(&mut disk, child_ino, 0);
+                }
+            }
+            return Ok(());
         }
         let mut ram = self.ram.borrow_mut();
         for (name, child_ino) in wh_list {
@@ -1697,6 +2395,7 @@ impl FileState {
             && parent_lower.is_some_and(|l_dir| self.overlay_lookup_lower(fs, l_dir, name).is_ok());
 
         let parent_upper = self.overlay_ensure_upper_dir(fs, parent, now)?;
+        let mut wh_name = alloc::string::String::new();
         let staged_wh = if lower_exists {
             let seq = {
                 let mut overlay = self.overlay.borrow_mut();
@@ -1704,47 +2403,119 @@ impl FileState {
                 overlay.next_work_seq = seq.wrapping_add(1).max(1);
                 seq
             };
-            let mut wh_name = alloc::string::String::new();
             let _ = write!(wh_name, "#wh{seq}");
-            Some(
-                self.ram
-                    .borrow_mut()
-                    .add_whiteout(work_sub, wh_name.as_bytes(), now)?,
-            )
+            Some(self.ovl_upper_add_whiteout(work_sub, wh_name.as_bytes(), now)?)
         } else {
             None
         };
 
-        let apply: Result<()> = (|| {
-            if let Some(u_ino) = target_upper {
-                if directory {
-                    self.overlay_purge_upper_whiteouts(u_ino)?;
+        let apply: Result<()> = if ext2::contains(parent_upper) {
+            let sec = now.map_or(0, |t| t.0);
+            (|| {
+                if let Some(u_ino) = target_upper {
+                    if directory {
+                        self.overlay_purge_upper_whiteouts(u_ino)?;
+                    }
+                    if staged_wh.is_some() {
+                        if directory {
+                            self.ext2_mount.borrow_mut().rmdir(
+                                &mut self.ext2_media()?,
+                                parent_upper,
+                                name,
+                                sec,
+                            )?;
+                            self.ext2_mount.borrow_mut().rename(
+                                &mut self.ext2_media()?,
+                                work_sub,
+                                wh_name.as_bytes(),
+                                parent_upper,
+                                name,
+                                false,
+                                sec,
+                            )?;
+                        } else {
+                            self.ext2_mount.borrow_mut().rename(
+                                &mut self.ext2_media()?,
+                                work_sub,
+                                wh_name.as_bytes(),
+                                parent_upper,
+                                name,
+                                false,
+                                sec,
+                            )?;
+                        }
+                    } else if directory {
+                        self.ext2_mount.borrow_mut().rmdir(
+                            &mut self.ext2_media()?,
+                            parent_upper,
+                            name,
+                            sec,
+                        )?;
+                    } else {
+                        self.ext2_mount.borrow_mut().unlink(
+                            &mut self.ext2_media()?,
+                            parent_upper,
+                            name,
+                            sec,
+                        )?;
+                    }
+                } else if staged_wh.is_some() {
+                    self.ext2_mount.borrow_mut().rename(
+                        &mut self.ext2_media()?,
+                        work_sub,
+                        wh_name.as_bytes(),
+                        parent_upper,
+                        name,
+                        false,
+                        sec,
+                    )?;
                 }
-                let mut ram = self.ram.borrow_mut();
-                let entry = ram.entry(parent_upper, name).ok_or(ENOENT)?;
-                if let Some(wh) = staged_wh {
-                    ram.rename(ram::Entry::node(wh), parent_upper, name, Some(entry))?;
-                } else {
-                    ram.detach(entry)?;
+                Ok(())
+            })()
+        } else {
+            (|| {
+                if let Some(u_ino) = target_upper {
+                    if directory {
+                        self.overlay_purge_upper_whiteouts(u_ino)?;
+                    }
+                    let mut ram = self.ram.borrow_mut();
+                    let entry = ram.entry(parent_upper, name).ok_or(ENOENT)?;
+                    if let Some(wh) = staged_wh {
+                        ram.rename(ram::Entry::node(wh), parent_upper, name, Some(entry))?;
+                    } else {
+                        ram.detach(entry)?;
+                    }
+                    if !self.proc.keeps_dentry(entry) {
+                        ram.collect_alias(entry);
+                    }
+                    ram.touch_times(u_ino, false, true, now);
+                    ram.touch_times(parent_upper, true, true, now);
+                } else if let Some(wh) = staged_wh {
+                    let mut ram = self.ram.borrow_mut();
+                    ram.rename(ram::Entry::node(wh), parent_upper, name, None)?;
+                    ram.touch_times(parent_upper, true, true, now);
                 }
-                if !self.proc.keeps_dentry(entry) {
-                    ram.collect_alias(entry);
-                }
-                ram.touch_times(u_ino, false, true, now);
-                ram.touch_times(parent_upper, true, true, now);
-            } else if let Some(wh) = staged_wh {
-                let mut ram = self.ram.borrow_mut();
-                ram.rename(ram::Entry::node(wh), parent_upper, name, None)?;
-                ram.touch_times(parent_upper, true, true, now);
-            }
-            Ok(())
-        })();
+                Ok(())
+            })()
+        };
 
         if let Err(error) = apply {
             if let Some(wh) = staged_wh {
-                let mut ram = self.ram.borrow_mut();
-                let _ = ram.detach(ram::Entry::node(wh));
-                let _ = ram.collect(wh);
+                if ext2::contains(parent_upper) {
+                    if let Ok(mut disk) = self.ext2_media() {
+                        let _ = self.ext2_mount.borrow_mut().unlink(
+                            &mut disk,
+                            work_sub,
+                            wh_name.as_bytes(),
+                            0,
+                        );
+                        let _ = self.ext2_mount.borrow_mut().reclaim_inode(&mut disk, wh, 0);
+                    }
+                } else {
+                    let mut ram = self.ram.borrow_mut();
+                    let _ = ram.detach(ram::Entry::node(wh));
+                    let _ = ram.collect(wh);
+                }
             }
             return Err(error);
         }
@@ -1755,7 +2526,7 @@ impl FileState {
                 r.deleted = true;
             }
         }
-        let last = target_upper.is_none_or(|u| self.ram.borrow().unlinked(u));
+        let last = target_upper.is_none_or(|u| self.ovl_upper_is_unlinked(u));
         if last {
             self.overlay.get_mut().node_mut(meta.inode)?.unlinked = true;
         }
@@ -1780,7 +2551,7 @@ impl FileState {
             );
         }
         if last {
-            self.notify_delete_self(meta.inode);
+            self.notify_delete_self(meta.inode, directory);
             self.collect_overlay(meta.inode);
         }
         Ok(())
@@ -1888,13 +2659,22 @@ impl FileState {
         let new_parent_upper = self.overlay_ensure_upper_dir(fs, new_parent, now)?;
 
         if directory {
-            self.ram
-                .borrow()
-                .check_rename_parent(src_upper, new_parent_upper)?;
+            if ext2::contains(old_parent_upper) {
+                self.ext2_mount.borrow().check_rename_parent(
+                    &mut self.ext2_media()?,
+                    src_upper,
+                    new_parent_upper,
+                )?;
+            } else {
+                self.ram
+                    .borrow()
+                    .check_rename_parent(src_upper, new_parent_upper)?;
+            }
         }
 
         let need_src_wh = old_has_lower && !(old_parent == new_parent && old_name == new_name);
         let new_name_owned = copy_bytes(new_name)?;
+        let mut wh_name = alloc::string::String::new();
         let staged_wh = if need_src_wh {
             let seq = {
                 let mut overlay = self.overlay.borrow_mut();
@@ -1902,13 +2682,8 @@ impl FileState {
                 overlay.next_work_seq = seq.wrapping_add(1).max(1);
                 seq
             };
-            let mut wh_name = alloc::string::String::new();
             let _ = write!(wh_name, "#wh{seq}");
-            Some(
-                self.ram
-                    .borrow_mut()
-                    .add_whiteout(work_sub, wh_name.as_bytes(), now)?,
-            )
+            Some(self.ovl_upper_add_whiteout(work_sub, wh_name.as_bytes(), now)?)
         } else {
             None
         };
@@ -1916,52 +2691,111 @@ impl FileState {
         let target_upper = target.and_then(|t| self.overlay.borrow().node(t.inode).ok()?.upper);
         let mark_opaque = directory && new_has_lower && !src_opaque;
 
-        let apply: Result<()> = (|| {
-            if directory && let Some(t_upper) = target_upper {
-                self.overlay_purge_upper_whiteouts(t_upper)?;
-            }
-            if mark_opaque {
-                self.ram
-                    .borrow_mut()
-                    .set_raw_xattr(src_upper, b"trusted.overlay.opaque", b"y")?;
-            }
-            let mut ram = self.ram.borrow_mut();
-            let src_entry = ram.entry(old_parent_upper, old_name).ok_or(ENOENT)?;
-            let existing_dst_entry = ram.entry(new_parent_upper, new_name);
-            let existing_dst_child = ram.child(new_parent_upper, new_name);
-            ram.rename(src_entry, new_parent_upper, new_name, existing_dst_entry)?;
-            if let Some(entry) = existing_dst_entry
-                && !self.proc.keeps_dentry(entry)
-            {
-                ram.collect_alias(entry);
-            }
-            if let Some(child) = existing_dst_child
-                && target_upper != Some(child)
-            {
-                // Reclaim a replaced whiteout immediately.
-                let _ = ram.collect(child);
-            }
-            if let Some(wh) = staged_wh {
-                ram.rename(ram::Entry::node(wh), old_parent_upper, old_name, None)?;
-            }
-            ram.touch_times(src_upper, false, true, now);
-            ram.touch_times(old_parent_upper, true, true, now);
-            if new_parent_upper != old_parent_upper {
-                ram.touch_times(new_parent_upper, true, true, now);
-            }
-            Ok(())
-        })();
+        let apply: Result<()> = if ext2::contains(old_parent_upper) {
+            let sec = now.map_or(0, |t| t.0);
+            (|| {
+                if directory && let Some(t_upper) = target_upper {
+                    self.overlay_purge_upper_whiteouts(t_upper)?;
+                }
+                if mark_opaque {
+                    self.ovl_upper_set_opaque(src_upper, now)?;
+                }
+                if directory && target_upper.is_none() {
+                    let _ = self.overlay_clear_whiteout(new_parent_upper, new_name)?;
+                }
+                let replaced = self.ext2_mount.borrow_mut().rename(
+                    &mut self.ext2_media()?,
+                    old_parent_upper,
+                    old_name,
+                    new_parent_upper,
+                    new_name,
+                    false,
+                    sec,
+                )?;
+                if let Some((child, true)) = replaced
+                    && target_upper != Some(child)
+                {
+                    let _ = self.ext2_mount.borrow_mut().reclaim_inode(
+                        &mut self.ext2_media()?,
+                        child,
+                        sec,
+                    );
+                }
+                if staged_wh.is_some() {
+                    self.ext2_mount.borrow_mut().rename(
+                        &mut self.ext2_media()?,
+                        work_sub,
+                        wh_name.as_bytes(),
+                        old_parent_upper,
+                        old_name,
+                        false,
+                        sec,
+                    )?;
+                }
+                Ok(())
+            })()
+        } else {
+            (|| {
+                if directory && let Some(t_upper) = target_upper {
+                    self.overlay_purge_upper_whiteouts(t_upper)?;
+                }
+                if mark_opaque {
+                    self.ram.borrow_mut().set_raw_xattr(
+                        src_upper,
+                        b"trusted.overlay.opaque",
+                        b"y",
+                    )?;
+                }
+                let mut ram = self.ram.borrow_mut();
+                let src_entry = ram.entry(old_parent_upper, old_name).ok_or(ENOENT)?;
+                let existing_dst_entry = ram.entry(new_parent_upper, new_name);
+                let existing_dst_child = ram.child(new_parent_upper, new_name);
+                ram.rename(src_entry, new_parent_upper, new_name, existing_dst_entry)?;
+                if let Some(entry) = existing_dst_entry
+                    && !self.proc.keeps_dentry(entry)
+                {
+                    ram.collect_alias(entry);
+                }
+                if let Some(child) = existing_dst_child
+                    && target_upper != Some(child)
+                {
+                    // Reclaim a replaced whiteout immediately.
+                    let _ = ram.collect(child);
+                }
+                if let Some(wh) = staged_wh {
+                    ram.rename(ram::Entry::node(wh), old_parent_upper, old_name, None)?;
+                }
+                ram.touch_times(src_upper, false, true, now);
+                ram.touch_times(old_parent_upper, true, true, now);
+                if new_parent_upper != old_parent_upper {
+                    ram.touch_times(new_parent_upper, true, true, now);
+                }
+                Ok(())
+            })()
+        };
 
         if let Err(error) = apply {
             if let Some(wh) = staged_wh {
-                let mut ram = self.ram.borrow_mut();
-                let _ = ram.detach(ram::Entry::node(wh));
-                let _ = ram.collect(wh);
+                if ext2::contains(old_parent_upper) {
+                    if let Ok(mut disk) = self.ext2_media() {
+                        let _ = self.ext2_mount.borrow_mut().unlink(
+                            &mut disk,
+                            work_sub,
+                            wh_name.as_bytes(),
+                            0,
+                        );
+                        let _ = self.ext2_mount.borrow_mut().reclaim_inode(&mut disk, wh, 0);
+                    }
+                } else {
+                    let mut ram = self.ram.borrow_mut();
+                    let _ = ram.detach(ram::Entry::node(wh));
+                    let _ = ram.collect(wh);
+                }
             }
             return Err(error);
         }
 
-        let target_last = target_upper.is_none_or(|u| self.ram.borrow().unlinked(u));
+        let target_last = target_upper.is_none_or(|u| self.ovl_upper_is_unlinked(u));
         {
             let mut overlay = self.overlay.borrow_mut();
             if let Ok(node) = overlay.node_mut(source.inode) {
@@ -2023,10 +2857,11 @@ impl FileState {
             directory,
             false,
         );
+        self.dnotify_rename(old_parent, new_parent);
         if let Some(target) = target
             && target_last
         {
-            self.notify_delete_self(target.inode);
+            self.notify_delete_self(target.inode, directory);
             self.collect_overlay(target.inode);
         }
         Ok(())
@@ -2035,8 +2870,9 @@ impl FileState {
     pub(super) fn overlay_uses_ram_mount(&self, ram_root: u32) -> bool {
         let ram = self.ram.borrow();
         self.overlay.borrow().mounts.iter().any(|mount| {
-            ram.mount_root(mount.upper_root) == ram_root
-                || ram.mount_root(mount.work_root) == ram_root
+            (mount.upper_root >= RAM_FIRST_INODE && ram.mount_root(mount.upper_root) == ram_root)
+                || (mount.work_root >= RAM_FIRST_INODE
+                    && ram.mount_root(mount.work_root) == ram_root)
                 || (mount.lower_root >= RAM_FIRST_INODE
                     && ram.mount_root(mount.lower_root) == ram_root)
         })

@@ -152,7 +152,12 @@ pub fn unix_resolution_nanoseconds() -> u64 {
     }
 }
 
+#[cfg(feature = "la-suite")]
 pub fn unix_nanoseconds() -> Option<u64> {
+    rtc_nanoseconds().map(crate::linux_realtime::adjust)
+}
+
+pub fn rtc_nanoseconds() -> Option<u64> {
     let (date, counter) = sample()?;
     let seconds = date.unix_seconds();
     let ns = seconds.checked_mul(1_000_000_000)?;

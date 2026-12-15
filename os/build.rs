@@ -10,18 +10,17 @@ use std::process::Command;
 fn install_rv_musl_loader() -> Result<()> {
     let script = "../scripts/build-rv-musl-loader.py";
     println!("cargo:rerun-if-changed={script}");
+    println!("cargo:rerun-if-changed=../third_party/musl-rv64");
+    println!("cargo:rerun-if-env-changed=RV_GLIBC_CC");
+    println!("cargo:rerun-if-env-changed=PATH");
     let destination = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("ld-musl-riscv64.so.1");
-    let run = Command::new("python3")
+    let status = Command::new("python3")
         .arg(script)
         .arg(destination)
-        .output()?;
-    if !run.status.success() {
-        return Err(std::io::Error::other(
-            String::from_utf8_lossy(&run.stderr).into_owned(),
-        ));
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other("RV musl runtime build failed"));
     }
-    let source = String::from_utf8(run.stdout).map_err(std::io::Error::other)?;
-    println!("cargo:rerun-if-changed={}", source.trim_end());
     Ok(())
 }
 

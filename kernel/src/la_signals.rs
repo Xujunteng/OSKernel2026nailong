@@ -20,6 +20,8 @@ const UNMASKABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
 pub(crate) const SA_NOCLDSTOP: u64 = 1;
 pub(crate) const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_RESTART: u64 = 0x1000_0000;
+// Historical glibc flag. Linux accepts it without storing a disposition bit.
+const SA_INTERRUPT: u64 = 0x2000_0000;
 
 const fn bit(number: u32) -> u64 {
     1u64 << (number - 1)
@@ -80,6 +82,7 @@ pub(crate) struct SignalInfo {
     code: i32,
     pid: i32,
     status: i32,
+    timer_value: [u8; 8],
 }
 
 impl SignalInfo {
@@ -87,6 +90,7 @@ impl SignalInfo {
         code: 0x80, // SI_KERNEL
         pid: 0,
         status: 0,
+        timer_value: [0; 8],
     };
 
     pub(crate) const fn process(pid: usize) -> Self {
@@ -94,6 +98,7 @@ impl SignalInfo {
             code: 0,
             pid: pid as i32,
             status: 0,
+            timer_value: [0; 8],
         } // SI_USER
     }
 
@@ -114,6 +119,24 @@ impl SignalInfo {
             code,
             pid: pid as i32,
             status,
+            timer_value: [0; 8],
+        }
+    }
+
+    pub(crate) fn timer(id: i32, overrun: i32, value: u64) -> Self {
+        Self {
+            code: -2,
+            pid: id,
+            status: overrun,
+            timer_value: value.to_ne_bytes(),
+        }
+    }
+
+    pub(crate) const fn sigpoll(code: i32, band: i32, fd: i32) -> Self {
+        Self {
+            code,
+            pid: band,
+            status: fd,
         }
     }
 
@@ -121,7 +144,12 @@ impl SignalInfo {
         wire[..4].copy_from_slice(&(signal as i32).to_le_bytes());
         wire[8..12].copy_from_slice(&self.code.to_le_bytes());
         wire[16..20].copy_from_slice(&self.pid.to_le_bytes());
-        wire[24..28].copy_from_slice(&self.status.to_le_bytes());
+        if self.code == -2 {
+            wire[20..24].copy_from_slice(&self.status.to_le_bytes());
+            wire[24..32].copy_from_slice(&self.timer_value);
+        } else {
+            wire[24..28].copy_from_slice(&self.status.to_le_bytes());
+        }
     }
 }
 
@@ -377,7 +405,7 @@ impl Signals {
                 return error;
             }
             handler = u64::from_le_bytes(wire[..8].try_into().unwrap());
-            flags = u64::from_le_bytes(wire[8..16].try_into().unwrap());
+            flags = u64::from_le_bytes(wire[8..16].try_into().unwrap()) & !SA_INTERRUPT;
             mask = u64::from_le_bytes(wire[16..].try_into().unwrap()) & !UNMASKABLE;
             // Explicit SIGCHLD ignore and SA_NOCLDWAIT change child reaping.
             if flags & !(SA_RESTART | SA_ONSTACK | SA_NOCLDSTOP | 4 | 0x40000000 | 0x80000000) != 0
@@ -620,6 +648,20 @@ mod tests {
                 (info.pid, info.code, info.status),
                 (9, expected_code, expected_signal)
             );
+        }
+    }
+
+    #[test]
+    fn legacy_interrupt_is_ignored_without_changing_restart() {
+        let mut state = Signals::EMPTY;
+        let mut table = Actions::EMPTY;
+        for flags in [0, SA_RESTART] {
+            let act = action(0x4000, flags | SA_INTERRUPT, bit(14));
+            assert_eq!(install(&mut state, &mut table, 14, act), 0);
+            let saved = table.0[13];
+            assert_eq!(saved.flags, flags);
+            assert_eq!(saved.mask, bit(14));
+            assert_eq!(saved.handler, 0x4000);
         }
     }
 

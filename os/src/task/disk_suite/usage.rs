@@ -31,6 +31,21 @@ fn current_process_times(task: &TaskControlBlock) -> CpuTimes {
     process_usage(&run, &run.leader(task.tgid())).0
 }
 
+/// Sample at the current kernel interval boundary, as in getrusage.
+/// The process clock counts live and retired threads but excludes children.
+pub(super) fn cpu_clock_ticks(thread: bool) -> u64 {
+    let task = current_task().expect("CPU clock from a suite task");
+    let mut inner = task.inner_exclusive_access();
+    inner.charge_kernel_until(timer::get_time() as u64);
+    let time = if thread {
+        inner.cpu_times
+    } else {
+        drop(inner);
+        current_process_times(&task)
+    };
+    time.user.saturating_add(time.system)
+}
+
 /// Publish live group leaders and unreaped exits while the caller is in the kernel.
 pub(crate) fn publish_proc_stats(files: &mut disk::FileState) {
     let run = RUN.exclusive_access();
@@ -50,6 +65,7 @@ pub(crate) fn publish_proc_stats(files: &mut disk::FileState) {
                 TaskStatus::Sleeping
                 | TaskStatus::Blocked
                 | TaskStatus::WaitingForChild
+                | TaskStatus::WaitingForVfork(_)
                 | TaskStatus::WaitingForSignal(_)
                 | TaskStatus::WaitingForFutex { .. } => b'S',
                 TaskStatus::Zombie | TaskStatus::ExitedThread => b'Z',

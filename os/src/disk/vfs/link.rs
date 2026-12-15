@@ -53,7 +53,10 @@ impl FileState {
         if fat::contains(parent) || source.is_directory() {
             return Err(-1); // EPERM
         }
-        if source.inode < FIRST_INODE && !super::overlay::contains(source.inode) {
+        if source.inode < FIRST_INODE
+            && !super::overlay::contains(source.inode)
+            && !super::ext2::contains(source.inode)
+        {
             return Err(EROFS);
         }
         match self.lookup(fs, parent, name) {
@@ -64,6 +67,25 @@ impl FileState {
         }
         if super::overlay::contains(source.inode) {
             self.overlay_link(fs, source.inode, parent, name, U::realtime())?;
+        } else if super::ext2::contains(source.inode) {
+            {
+                let mut disk = self.ext2_media()?;
+                let flags = self
+                    .ext2_mount
+                    .borrow()
+                    .fs_flags(&mut disk, source.inode)
+                    .unwrap_or(0);
+                if flags & (super::ram::FS_IMMUTABLE_FL | super::ram::FS_APPEND_FL) != 0 {
+                    return Err(-1); // EPERM
+                }
+            }
+            self.ext2_mount.borrow_mut().link(
+                &mut self.ext2_media()?,
+                source.inode,
+                parent,
+                name,
+                U::realtime().map_or(0, |t| t.0),
+            )?;
         } else {
             self.ram
                 .borrow_mut()

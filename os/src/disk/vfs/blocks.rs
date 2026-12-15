@@ -10,7 +10,7 @@ use crate::{BlockImage as Disk, block};
 use core::cell::RefCell;
 
 pub(super) const COUNT: usize = 10;
-pub(super) const FIRST: u32 = rtc::URANDOM - COUNT as u32;
+pub(super) const FIRST: u32 = super::ramdisk::FIRST - COUNT as u32;
 const PATHS: [&[u8]; COUNT] = [
     b"/dev/vda",
     b"/dev/vda1",
@@ -27,6 +27,7 @@ pub(super) use block::DeviceNumber;
 type Volume = block::Volume<Disk>;
 pub(super) struct Blocks {
     pub(super) mounted: Option<u32>,
+    pub(super) ext2_mounted: Option<u32>,
     pub(super) root: u32,
     slots: [Option<RefCell<Volume>>; COUNT],
 }
@@ -34,6 +35,7 @@ impl Blocks {
     pub(super) const fn new() -> Self {
         Self {
             mounted: None,
+            ext2_mounted: None,
             root: FIRST,
             slots: [const { None }; COUNT],
         }
@@ -50,18 +52,28 @@ impl Blocks {
             }
         }
     }
-    pub(super) fn media(&self) -> Result<core::cell::RefMut<'_, Volume>> {
-        Ok(self
-            .volume(self.mounted.ok_or(ENXIO)?)
-            .ok_or(ENXIO)?
-            .borrow_mut())
+    pub(super) fn media_for(&self, dev: Option<u32>) -> Result<core::cell::RefMut<'_, Volume>> {
+        Ok(self.volume(dev.ok_or(ENXIO)?).ok_or(ENXIO)?.borrow_mut())
     }
     pub(super) fn overlaps_mount(&self, dev: u32) -> bool {
-        self.mounted.is_some_and(|mounted| {
-            let a = dev - FIRST;
-            let b = mounted - FIRST;
-            a / 5 == b / 5 && (a == b || a.is_multiple_of(5) || b.is_multiple_of(5))
-        })
+        [self.mounted, self.ext2_mounted]
+            .into_iter()
+            .flatten()
+            .any(|mounted| {
+                if super::loopdev::is_loop(mounted)
+                    || super::loopdev::is_loop(dev)
+                    || super::ramdisk::is_device(mounted)
+                    || super::ramdisk::is_device(dev)
+                {
+                    return mounted == dev;
+                }
+                let a = dev - FIRST;
+                let b = mounted - FIRST;
+                a / 5 == b / 5 && (a == b || a.is_multiple_of(5) || b.is_multiple_of(5))
+            })
+    }
+    pub(super) fn has_primary_part2(&self) -> bool {
+        self.slots[2].is_some()
     }
     fn volume(&self, inode: u32) -> Option<&RefCell<Volume>> {
         self.slots.get(inode.checked_sub(FIRST)? as usize)?.as_ref()
@@ -212,5 +224,61 @@ impl Blocks {
         base.checked_add_signed(delta)
             .filter(|&n| n <= size && n <= i64::MAX as u64)
             .ok_or(EINVAL)
+    }
+}
+
+pub(super) enum FatMedia<'a> {
+    Block(core::cell::RefMut<'a, Volume>),
+    Loop(super::loopdev::LoopDisk<'a>),
+    RamDisk(super::ramdisk::RamDiskMedia<'a>),
+}
+
+impl ReadAt for FatMedia<'_> {
+    fn size_bytes(&self) -> u64 {
+        match self {
+            Self::Block(disk) => disk.size_bytes(),
+            Self::Loop(disk) => disk.size_bytes(),
+            Self::RamDisk(disk) => disk.size_bytes(),
+        }
+    }
+
+    fn read_at(
+        &mut self,
+        offset: u64,
+        output: &mut [u8],
+    ) -> core::result::Result<(), super::ext4::Error> {
+        match self {
+            Self::Block(disk) => disk.read_at(offset, output),
+            Self::Loop(disk) => disk.read_at(offset, output),
+            Self::RamDisk(disk) => disk.read_at(offset, output),
+        }
+    }
+
+    fn can_write(&self) -> bool {
+        match self {
+            Self::Block(disk) => disk.can_write(),
+            Self::Loop(disk) => disk.can_write(),
+            Self::RamDisk(disk) => disk.can_write(),
+        }
+    }
+
+    fn write_sector(
+        &mut self,
+        sector: u64,
+        data: &[u8; 512],
+    ) -> core::result::Result<(), super::ext4::Error> {
+        match self {
+            Self::Block(disk) => disk.write_sector(sector, data),
+            Self::Loop(disk) => disk.write_sector(sector, data),
+            Self::RamDisk(disk) => disk.write_sector(sector, data),
+        }
+    }
+
+    fn flush(&mut self) -> core::result::Result<(), super::ext4::Error> {
+        match self {
+            Self::Block(disk) => disk.flush(),
+            Self::Loop(disk) => disk.flush(),
+            Self::RamDisk(disk) => disk.flush(),
+        }
     }
 }

@@ -334,7 +334,7 @@ fn detach(vm: &mut Manager, addr: usize, space: &mut AddressSpace<'_>) -> Result
     // A replaced prefix may leave several attachments with this original base.
     // Select the first surviving page just as shmdt searches surviving VMAs.
     let first = (addr - BASE) / PAGE;
-    let slot = pages.0[first..]
+    let slot = pages.slots[first..]
         .iter()
         .find_map(|p| match *p {
             Backing::Shm(_, s) if vm.shm.mappings[task][s as usize].addr == addr => Some(s),
@@ -345,7 +345,7 @@ fn detach(vm: &mut Manager, addr: usize, space: &mut AddressSpace<'_>) -> Result
         .size
         .div_ceil(PAGE);
     for index in first..first + n {
-        if matches!(pages.0[index], Backing::Shm(_, owner) if owner == slot) {
+        if matches!(pages.slots[index], Backing::Shm(_, owner) if owner == slot) {
             let va = BASE + index * PAGE;
             // PROT_NONE attachments retain backing without a present leaf.
             let _ = space.unmap_user(va);
@@ -386,7 +386,7 @@ fn control(id: i32, cmd: i32, addr: usize) -> Result<isize, isize> {
 pub(in super::super) fn futex_identity(addr: usize) -> Option<(i32, usize)> {
     with_vm(|vm| {
         let page = addr.checked_sub(BASE)? / PAGE;
-        let Backing::Shm(_, slot) = vm.pages[vm.active].0.get(page)? else {
+        let Backing::Shm(_, slot) = vm.pages[vm.active].slots.get(page)? else {
             return None;
         };
         let attachment = vm.shm.mappings[vm.active][usize::from(*slot)];

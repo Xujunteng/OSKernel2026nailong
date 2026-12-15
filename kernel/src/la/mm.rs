@@ -1,4 +1,5 @@
 //! Single-hart LoongArch paging and device address translation for QEMU virt.
+#[cfg(target_arch = "loongarch64")]
 use core::arch::asm;
 use core::ptr::NonNull;
 #[cfg(feature = "la-suite")]
@@ -14,16 +15,16 @@ pub(crate) fn set_user_high_ram(base: usize, end: usize) {
     USER_RAM_END.store(end, Relaxed);
 }
 
-fn user_page_address(backing: NonNull<u8>) -> Option<u64> {
+fn user_address(backing: NonNull<u8>, bytes: usize) -> Option<u64> {
     #[cfg(feature = "la-suite")]
     {
         let start = backing.as_ptr().addr();
-        let end = start.checked_add(PAGE_SIZE)?;
+        let end = start.checked_add(bytes)?;
         if start >= USER_RAM_BASE.load(Relaxed) && end <= USER_RAM_END.load(Relaxed) {
             return Some(start as u64);
         }
     }
-    dma_address(backing, PAGE_SIZE)
+    dma_address(backing, bytes)
 }
 
 pub const PAGE_SIZE: usize = 4096;
@@ -35,9 +36,9 @@ const LOW_RAM_START: usize = 0x20_0000;
 const LOW_RAM_END: usize = 0x1000_0000;
 const ENTRIES: usize = PAGE_SIZE / size_of::<u64>();
 const PAGE_MASK: usize = PAGE_SIZE - 1;
-pub(super) const USER_VA_BITS: usize = 39; // Three 9-bit levels and a 12-bit offset.
+pub(crate) const USER_VA_BITS: usize = 39; // Three 9-bit levels and a 12-bit offset.
 pub(crate) const USER_END: usize = 1 << USER_VA_BITS;
-const PTE_VALID_USER: u64 = 1 | (3 << 2); // MAT=0, matching the kernel RAM window.
+pub(super) const PTE_VALID_USER: u64 = 1 | (3 << 2); // MAT=0, matching the kernel RAM window.
 const PTE_DIRTY: u64 = 1 << 1;
 const PTE_NR: u64 = 1 << 61;
 const PTE_NX: u64 = 1 << 62;
@@ -80,6 +81,10 @@ pub struct AddressSpace<'a> {
     tables: &'a mut [Table],
     physical: usize,
     used: usize,
+    // Physical frames checked for writable aliases. The executable VA
+    // and actual instruction words are still checked on every dispatch.
+    #[cfg(feature = "la-nx-guard")]
+    immutable: [core::cell::Cell<usize>; 16],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,6 +105,8 @@ impl<'a> AddressSpace<'a> {
             tables,
             physical,
             used: 1,
+            #[cfg(feature = "la-nx-guard")]
+            immutable: core::array::from_fn(|_| core::cell::Cell::new(0)),
         })
     }
 
@@ -109,8 +116,11 @@ impl<'a> AddressSpace<'a> {
     pub fn clear(&mut self) {
         self.tables[0] = Table::EMPTY;
         self.used = 1;
+        #[cfg(feature = "la-nx-guard")]
+        self.immutable.fill(core::cell::Cell::new(0));
     }
 
+    #[cfg(target_arch = "loongarch64")]
     pub(super) fn root(&self) -> usize {
         self.physical
     }
@@ -143,10 +153,75 @@ impl<'a> AddressSpace<'a> {
         writable: bool,
         executable: bool,
     ) -> Result<(), MapError> {
-        let pa = user_page_address(backing).ok_or(MapError::Address)?;
+        let pa = user_address(backing, PAGE_SIZE).ok_or(MapError::Address)?;
         if va == 0 || va >= USER_END || (va | pa as usize) & PAGE_MASK != 0 {
             return Err(MapError::Address);
         }
+        let index = (va >> 12) & (ENTRIES - 1);
+        let entry = &mut self.ensure_leaf_table(va)?[index];
+        if *entry != 0 {
+            return Err(MapError::AlreadyMapped);
+        }
+        *entry = pa | PTE_VALID_USER | access_bits(readable, writable, executable);
+        #[cfg(feature = "la-nx-guard")]
+        if writable {
+            let slot = &self.immutable[pa as usize / PAGE_SIZE % self.immutable.len()];
+            if slot.get() == pa as usize {
+                slot.set(0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Map one packed ELF segment in an inactive address space. Walk each
+    /// leaf table once, but retain every page's current mprotect flags.
+    /// On error discard the partial image before entering PLV3.
+    ///
+    /// # Safety
+    /// As for map_user_access for all flags.len() contiguous backing pages.
+    #[cfg(feature = "la-firstcase")]
+    pub(crate) unsafe fn map_image_pages(
+        &mut self,
+        mut va: usize,
+        backing: NonNull<u8>,
+        mut flags: &[u8],
+    ) -> Result<(), MapError> {
+        let bytes = flags
+            .len()
+            .checked_mul(PAGE_SIZE)
+            .ok_or(MapError::Address)?;
+        let mut pa = user_address(backing, bytes).ok_or(MapError::Address)?;
+        if bytes == 0
+            || va == 0
+            || (va | pa as usize) & PAGE_MASK != 0
+            || va.checked_add(bytes).is_none_or(|end| end > USER_END)
+        {
+            return Err(MapError::Address);
+        }
+        #[cfg(feature = "la-nx-guard")]
+        if flags.iter().any(|access| access & 2 != 0) {
+            self.immutable.fill(core::cell::Cell::new(0));
+        }
+        while !flags.is_empty() {
+            let start = (va >> 12) & (ENTRIES - 1);
+            let count = flags.len().min(ENTRIES - start);
+            let entries = &mut self.ensure_leaf_table(va)?[start..start + count];
+            for (entry, &access) in entries.iter_mut().zip(flags) {
+                if *entry != 0 {
+                    return Err(MapError::AlreadyMapped);
+                }
+                *entry = pa
+                    | PTE_VALID_USER
+                    | access_bits(access & 4 != 0, access & 2 != 0, access & 1 != 0);
+                pa += PAGE_SIZE as u64;
+            }
+            flags = &flags[count..];
+            va += count * PAGE_SIZE;
+        }
+        Ok(())
+    }
+
+    fn ensure_leaf_table(&mut self, va: usize) -> Result<&mut [u64; ENTRIES], MapError> {
         let directory = self.tables[0].0[(va >> 30) & (ENTRIES - 1)] as usize;
         let needed = if directory == 0 {
             2
@@ -171,16 +246,10 @@ impl<'a> AddressSpace<'a> {
                 table = (entry - self.physical) / PAGE_SIZE;
             }
         }
-        let index = (va >> 12) & (ENTRIES - 1);
-        let entry = &mut self.tables[table].0[index];
-        if *entry != 0 {
-            return Err(MapError::AlreadyMapped);
-        }
-        *entry = pa | PTE_VALID_USER | access_bits(readable, writable, executable);
-        Ok(())
+        Ok(&mut self.tables[table].0)
     }
 
-    fn user_leaf(&mut self, va: usize) -> Result<&mut u64, MapError> {
+    fn leaf_index(&self, va: usize) -> Result<(usize, usize), MapError> {
         if va == 0 || va >= USER_END || va & PAGE_MASK != 0 {
             return Err(MapError::Address);
         }
@@ -193,11 +262,87 @@ impl<'a> AddressSpace<'a> {
             }
             table = (entry - self.physical) / PAGE_SIZE;
         }
-        let entry = &mut self.tables[table].0[(va >> 12) & (ENTRIES - 1)];
-        if *entry == 0 {
+        let index = (va >> 12) & (ENTRIES - 1);
+        if self.tables[table].0[index] == 0 {
             return Err(MapError::NotMapped);
         }
-        Ok(entry)
+        Ok((table, index))
+    }
+
+    fn user_leaf(&mut self, va: usize) -> Result<&mut u64, MapError> {
+        let (table, index) = self.leaf_index(va)?;
+        Ok(&mut self.tables[table].0[index])
+    }
+
+    /// Reject writable data aliases. During a window the refill handler
+    /// also masks writes through *all* executable mappings of this frame.
+    /// The caller checks the actual bytes again before each new window.
+    #[cfg(feature = "la-nx-guard")]
+    pub(super) fn immutable_text(&self, pc: usize) -> Option<NonNull<u8>> {
+        let backing = self.instruction_page(pc)?;
+        let addr = backing.as_ptr().addr();
+        let slot = &self.immutable[addr / PAGE_SIZE % self.immutable.len()];
+        if slot.get() == addr {
+            return Some(backing);
+        }
+        let mask = !(PTE_NR | PAGE_MASK as u64) | PTE_DIRTY;
+        let writable = backing.as_ptr() as u64 | PTE_DIRTY | PTE_NX;
+        if self.tables[..self.used]
+            .iter()
+            .any(|table| table.0.iter().any(|e| e & mask == writable))
+        {
+            return None;
+        }
+        slot.set(addr);
+        Some(backing)
+    }
+
+    /// Fetch only aligned instructions from executable PLV3 mappings.
+    #[cfg(feature = "la-nx-guard")]
+    pub(super) fn instruction_page(&self, pc: usize) -> Option<NonNull<u8>> {
+        let (table, index) = self.leaf_index(pc & !PAGE_MASK).ok()?;
+        let pte = self.tables[table].0[index];
+        if pc & 3 != 0 || pte & (PTE_VALID_USER | PTE_NX) != PTE_VALID_USER {
+            return None;
+        }
+        let page = (pte & !PTE_NR) as usize & !PAGE_MASK;
+        let ptr = NonNull::new(page as *mut u8)?;
+        user_page_address(ptr)?;
+        Some(ptr)
+    }
+
+    #[cfg(feature = "la-nx-guard")]
+    pub(super) fn instruction(&self, pc: usize) -> Option<u32> {
+        let page = self.instruction_page(pc)?.as_ptr();
+        // SAFETY: map_user_access pins a full backing page. PLV3 is
+        // stopped and an aligned 4-byte fetch cannot cross its end.
+        Some(unsafe { page.add(pc & PAGE_MASK).cast::<u32>().read() })
+    }
+
+    /// Only expose live, owned user RAM. Preserve hardware protection
+    /// faults for read-denied pages and for writes to clean/COW pages.
+    #[cfg(feature = "la-nx-guard")]
+    pub(super) fn data_byte(
+        &self,
+        va: usize,
+        store: bool,
+        require_nx: bool,
+    ) -> Option<Result<NonNull<u8>, usize>> {
+        let (table, index) = self.leaf_index(va & !PAGE_MASK).ok()?;
+        let pte = self.tables[table].0[index];
+        let required = PTE_VALID_USER | if require_nx { PTE_NX } else { 0 };
+        if pte & required != required {
+            return None;
+        }
+        if store && pte & PTE_DIRTY == 0 {
+            return Some(Err(4)); // PME
+        }
+        if !store && pte & PTE_NR != 0 {
+            return Some(Err(5)); // PNR
+        }
+        let page = (pte & !(PTE_NX | PTE_NR)) as usize & !PAGE_MASK;
+        user_page_address(NonNull::new(page as *mut u8)?)?;
+        Some(Ok(NonNull::new((page | (va & PAGE_MASK)) as *mut u8)?))
     }
 
     #[cfg(feature = "la-suite")]
@@ -215,6 +360,10 @@ impl<'a> AddressSpace<'a> {
         writable: bool,
         executable: bool,
     ) -> Result<(), MapError> {
+        #[cfg(feature = "la-nx-guard")]
+        if writable {
+            self.immutable.fill(core::cell::Cell::new(0));
+        }
         let entry = self.user_leaf(va)?;
         *entry =
             (*entry & !(PTE_DIRTY | PTE_NR | PTE_NX)) | access_bits(readable, writable, executable);
@@ -231,6 +380,7 @@ impl<'a> AddressSpace<'a> {
 
 /// Enable the PLV0 RAM/uncached-device windows and 4 KiB page translation.
 /// Called once at boot before publishing any mapped pointers.
+#[cfg(target_arch = "loongarch64")]
 pub(super) fn enable() {
     const WALK: usize = 12 | (9 << 5) | (21 << 10) | (9 << 15) | (30 << 20) | (9 << 25);
     // SAFETY: the image, stack and early exception vector remain accessible
@@ -250,5 +400,95 @@ pub(super) fn enable() {
             tmp = out(reg) _, mode = inout(reg) 16usize => _,
             options(nostack),
         );
+    }
+}
+
+#[cfg(all(test, feature = "la-suite"))]
+mod tests {
+    use super::*;
+
+    fn space(tables: &mut [Table]) -> AddressSpace<'_> {
+        // Synthetic directory addresses are only used as table indices.
+        AddressSpace {
+            tables,
+            physical: LOW_RAM_START,
+            used: 1,
+        }
+    }
+
+    #[test]
+    fn segment_matches_individual_leaves_across_both_levels() {
+        let mut image = [const { Table::EMPTY }; 8];
+        let base = NonNull::from(&mut image).cast::<u8>();
+        let start = base.as_ptr().addr();
+        set_user_high_ram(start, start + core::mem::size_of::<[Table; 8]>());
+        let mut tables = [const { Table::EMPTY }; 5];
+        let mut vm = space(&mut tables);
+        let flags = [5, 6, 4, 0, 1, 2, 3, 7];
+        for boundary in [1 << 21, 1 << 30, USER_END] {
+            let va = boundary - if boundary == USER_END { 8 } else { 2 } * PAGE_SIZE;
+            vm.clear();
+            // SAFETY: image is aligned, lives across both mappings and PLV3 never runs.
+            unsafe { vm.map_image_pages(va, base, &flags) }.unwrap();
+            let entries =
+                core::array::from_fn::<_, 8, _>(|i| *vm.user_leaf(va + i * PAGE_SIZE).unwrap());
+            vm.clear();
+            for (i, &access) in flags.iter().enumerate() {
+                let addr = va + i * PAGE_SIZE;
+                unsafe {
+                    vm.map_user_access(
+                        addr,
+                        base.add(i * PAGE_SIZE),
+                        access & 4 != 0,
+                        access & 2 != 0,
+                        access & 1 != 0,
+                    )
+                }
+                .unwrap();
+                assert_eq!(*vm.user_leaf(addr).unwrap(), entries[i]);
+            }
+        }
+        vm.clear();
+        assert!(!vm.contains_user_page(USER_END - PAGE_SIZE));
+        set_user_high_ram(0, 0);
+    }
+
+    #[test]
+    fn rejects_bad_spans_and_preserves_existing_pages() {
+        let mut tables = [const { Table::EMPTY }; 3];
+        let mut vm = space(&mut tables);
+        // Model low RAM addresses only. These tables are never installed,
+        // and the mapper never dereferences the backing address.
+        let low = NonNull::new((LOW_RAM_END - 2 * PAGE_SIZE) as *mut u8).unwrap();
+        let ptr = |at| NonNull::new(at as *mut u8).unwrap();
+        let va = (1 << 21) - PAGE_SIZE;
+        for (addr, pa) in [
+            (0, low),
+            (1, low),
+            (usize::MAX - PAGE_MASK, low),
+            (USER_END - PAGE_SIZE, low),
+            (va, ptr(LOW_RAM_END - PAGE_SIZE)),
+            (va, ptr(LOW_RAM_START + 1)),
+        ] {
+            assert_eq!(
+                unsafe { vm.map_image_pages(addr, pa, &[4, 6]) },
+                Err(MapError::Address)
+            );
+            assert_eq!(vm.used, 1);
+        }
+        assert_eq!(
+            unsafe { vm.map_image_pages(va, low, &[4, 6]) },
+            Err(MapError::OutOfTables)
+        );
+        assert!(!vm.contains_user_page(va + PAGE_SIZE));
+        let first = *vm.user_leaf(va).unwrap();
+        assert_eq!(
+            unsafe { vm.map_image_pages(va, low, &[7]) },
+            Err(MapError::AlreadyMapped)
+        );
+        assert_eq!(*vm.user_leaf(va).unwrap(), first);
+        vm.clear();
+        unsafe { vm.map_image_pages(va + PAGE_SIZE, low, &[6]) }.unwrap();
+        assert!(!vm.contains_user_page(va));
     }
 }

@@ -21,7 +21,7 @@ TRAP = (b"[la-trap] plv=3 first=17 kernel_reply=8 second=42 "
 READY = b"[boot] ready"
 
 
-def platform_reason(output, expect_disk):
+def platform_reason(output, expect_disk, nx_hit=False, nx_guard=False):
     lines = output.splitlines()
     pci = [(i, line) for i, line in enumerate(lines) if line.startswith(b"[la-pci]")]
     expected = len(pci) == 1 and (
@@ -29,7 +29,13 @@ def platform_reason(output, expect_disk):
     )
     if not expected:
         return "unexpected PCI result for the requested disk configuration"
-    markers = (PAGING, pci[0][1], TRAP, READY)
+    nx = (b"[la-nx] read PNX verified", b"[la-nx] neighbor PNX verified") if nx_hit else ()
+    if nx_guard:
+        nx = (b"[la-mmu] NX refill verified on both leaves",
+              b"[la-nx] data permissions verified",
+              b"[la-nx] read PIF verified", b"[la-nx] neighbor PIF verified",
+              b"[la-mmu] protection-and-unmap verified")
+    markers = (PAGING, pci[0][1], TRAP, *nx, READY)
     if any(lines.count(marker) != 1 for marker in markers):
         return "missing or duplicate LoongArch platform evidence"
     positions = [lines.index(marker) for marker in markers]
@@ -50,6 +56,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout", type=float, default=15)
     parser.add_argument("--image", type=Path, help="raw disk image")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--nx-guard", action="store_true", help="require kernel guard PIF evidence")
+    mode.add_argument("--nx-hit", action="store_true", help="require both cached fetch faults")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("timeout must be finite and positive")
@@ -67,7 +76,7 @@ def main():
         result = run_boot(["sh", "scripts/qemu-la.sh", *extra], args.timeout, log, "loongarch64")
         sys.stdout.buffer.write(result.output)
         sys.stdout.flush()
-        reason = result.reason or platform_reason(result.output, bool(extra))
+        reason = result.reason or platform_reason(result.output, bool(extra), args.nx_hit, args.nx_guard)
         if reason is not None:
             print(f"FAIL {name}: {reason}; log: {log}", file=sys.stderr)
             if reason == "interrupted":

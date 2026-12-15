@@ -37,6 +37,13 @@ impl Event {
         ev
     }
 
+    pub fn timer(n: crate::linux_posix_timers::Notice) -> Self {
+        let mut ev = Self::new(n.signal, -2, n.id as usize); // SI_TIMER
+        ev.fields[4..8].copy_from_slice(&n.overrun.to_ne_bytes());
+        ev.fields[8..16].copy_from_slice(&n.value.to_ne_bytes());
+        ev
+    }
+
     pub fn from_user(signo: usize, address: usize) -> Result<Self, isize> {
         let mut wire = [0u8; 48];
         load_user_bytes(address, &mut wire)?;
@@ -64,6 +71,17 @@ impl Event {
         ev.fields[8..12].copy_from_slice(&status.to_ne_bytes());
         ev.fields[16..24].copy_from_slice(&user.to_ne_bytes());
         ev.fields[24..32].copy_from_slice(&system.to_ne_bytes());
+        ev
+    }
+
+    pub fn sigpoll(signo: usize, code: i32, band: i64, fd: i32) -> Self {
+        let mut ev = Self {
+            signo,
+            code,
+            ..Self::default()
+        };
+        ev.fields[0..8].copy_from_slice(&band.to_ne_bytes());
+        ev.fields[8..12].copy_from_slice(&fd.to_ne_bytes());
         ev
     }
 

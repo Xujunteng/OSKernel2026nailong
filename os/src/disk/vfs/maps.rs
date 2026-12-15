@@ -138,7 +138,7 @@ impl FileState {
             return Err(ENOENT);
         };
         let (start, visible) =
-            self.directory_path_from(fs, at, self.processes[self.active].root, &mut path, true)?;
+            self.directory_path_from(fs, at, self.paths[self.fs_index].root, &mut path, true)?;
         if !visible {
             return Err(ENOENT);
         }

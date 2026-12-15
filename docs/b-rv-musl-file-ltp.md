@@ -11,11 +11,15 @@
 
 请先在 RV VFS 的 syscall 分派和 RAM inode 元数据中接入 `fchmodat(AT_FDCWD, path, 0666)` 和 `fchownat(AT_FDCWD, path, -1, 0, 0)`。前者改权限位并保留文件类型，后者保留原 UID、设置 GID。可用 stat 读回元数据，再跑同一组样本。两者都发生在 LTP 执行被测系统调用之前。串口较早出现的调度或时钟接口告警没有中止这两条准备路径。[原版 LTP 的权限设置](https://github.com/oscomp/testsuits-for-oskernel/blob/4b40ee92e8b594fb20e3957ebc2f79ad43aca538/ltp-full-20240524/lib/tst_test.c#L116) · [旧版临时目录准备](https://github.com/oscomp/testsuits-for-oskernel/blob/4b40ee92e8b594fb20e3957ebc2f79ad43aca538/ltp-full-20240524/lib/tst_tmpdir.c#L287)
 
-## 解释器来源
+## 当前解释器构建
+
+2026-12-15 起，RV LP64D 的补充解释器使用仓库原有固定源包和 RV_GLIBC_CC 离线构建。只在分目录安装缺少对应解释器时提供。旧 SDK 的 clone 汇编会在系统调用前向空栈下方写入，当前构建在函数入口检查回调和栈指针。编译方式与来源见 [第三方记录](../THIRD_PARTY.md)。以下 SDK 二进制散列仅用于历史对照。
+
+## 初始解释器来源
 
 官方 `pre-20250615` 制盘时从 Bootlin 2020.08 工具链复制了软浮点 `/musl/lib/libc.so`。LTP 的构建脚本单独指定 `riscv64-linux-musl-gcc -march=rv64gc`。八个原 ELF 的浮点 ABI 都是 LP64D（`e_flags=0x5`），均请求 `/lib/ld-musl-riscv64.so.1`，唯一的 `DT_NEEDED` 是 `libc.so`。检查原盘目录后，盘内只有软浮点 musl 和另一套 glibc。[制盘 Makefile](https://github.com/oscomp/testsuits-for-oskernel/blob/4b40ee92e8b594fb20e3957ebc2f79ad43aca538/Makefile) · [赛事 LTP 构建脚本](https://github.com/oscomp/testsuits-for-oskernel/blob/4b40ee92e8b594fb20e3957ebc2f79ad43aca538/ltp-full-20240524/build-oscomp.sh)
 
-使用 musl.cc 的 `riscv64-linux-musl-cross` SDK。GCC 版本 11.2.1 20211120 与样本的编译标记相符，sysroot 中的 `riscv64-linux-musl/lib/libc.so` 本身就是 LP64D 解释器。SDK 压缩包与发布方的 SHA-512 清单吻合。构建脚本对提取的解释器逐字节计算 SHA-256，要求为 `0e8d838333fb961d00f40ae687552640f69b98c7225f7d89d782982f4dcd4ac5`。源码版本和许可证见 [第三方记录](../THIRD_PARTY.md)。[工具链发布包](https://musl.cc/riscv64-linux-musl-cross.tgz) · [发布方校验清单](https://musl.cc/SHA512SUMS)
+使用 musl.cc 的 `riscv64-linux-musl-cross` SDK。GCC 版本 11.2.1 20211120 与样本的编译标记相符，sysroot 中的 `riscv64-linux-musl/lib/libc.so` 本身就是 LP64D 解释器。SDK 压缩包与发布方的 SHA-512 清单吻合。旧构建脚本对提取的解释器逐字节计算 SHA-256，要求为 `0e8d838333fb961d00f40ae687552640f69b98c7225f7d89d782982f4dcd4ac5`。源码版本和许可证见 [第三方记录](../THIRD_PARTY.md)。[工具链发布包](https://musl.cc/riscv64-linux-musl-cross.tgz) · [发布方校验清单](https://musl.cc/SHA512SUMS)
 
 RV 磁盘内核在分离安装的 musl 根目录中补上缺失的硬浮点解释器，作为可读取、可映射的只读文件。已有盘内路径优先。首次启动和后续 `execve` 均通过 VFS 读取解释器，装载时检查它和主 ELF 的浮点 ABI，重定位由用户态 musl 完成。原盘的软浮点程序继续使用同盘的软浮点 libc。旧 LTP 的 `chown` 参数直接使用 `getgid()`，RV 现在为 syscall 176 返回进程真实 GID，与 ELF 辅助向量中的 `AT_GID` 一致。
 

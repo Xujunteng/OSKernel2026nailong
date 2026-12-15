@@ -185,12 +185,31 @@ impl Tasks<'_> {
         Ok(())
     }
 
+    // Only CLONE_VM | CLONE_SIGHAND processes and threads share
+    // dispositions. A vfork child borrows memory but copies dispositions.
+    pub(super) fn publish_handler(&mut self, group: usize, sig: usize) {
+        let vm = self.slots[group].vm;
+        let sighand = self.slots[group].sighand;
+        let action = self.actions[group].0[sig - 1];
+        let bit = 1u64 << (sig - 1);
+        for peer in self.slots.iter_mut().filter(|t| t.state.is_live()) {
+            // exec separates a still-shared VM. An ordinary fork, vfork,
+            // or CLONE_VM without CLONE_SIGHAND creates a new handler set.
+            if peer.vm != vm || peer.sighand != sighand {
+                continue;
+            }
+            self.actions[peer.group].0[sig - 1] = action;
+            peer.signals.apply(&self.actions[peer.group], sig);
+            if peer.signals.ignored_mask() & bit != 0 {
+                peer.shared_pending.discard(bit);
+            }
+        }
+    }
+
     fn reset_one_shot(&mut self, group: usize, sig: usize, action: crate::la_signals::Action) {
         if action.flags & 0x8000_0000 != 0 {
             self.actions[group].0[sig - 1] = crate::la_signals::Action::default();
-            for peer in self.slots.iter_mut().filter(|t| t.group == group) {
-                peer.signals.apply(&self.actions[group], sig);
-            }
+            self.publish_handler(group, sig);
         }
     }
 
@@ -200,7 +219,10 @@ impl Tasks<'_> {
         match task.state {
             // Finish pselect only when this task's user pages are active.
             State::Sleeping(_) if task.select_wait.is_some() => (),
-            State::Sleeping(_) if task.socket_wait.is_some() => {
+            // A poll deadline may have made the task ready before a shared
+            // signal is delivered. The syscall still awaits its retry at the
+            // same PC, so a non-restarting handler must see EINTR in both states.
+            State::Sleeping(_) | State::Ready if task.retrying_socket() => {
                 if self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0 {
                     task.socket_wait = None;
                     task.complete_syscall(-4);

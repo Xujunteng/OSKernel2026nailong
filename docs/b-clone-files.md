@@ -4,7 +4,7 @@
 
 工作基线是 C 的凭据分支 `9b2d7aa`。前置提交单独引入 C 的 `d6d403e`、`39c48f3`（内核及宿主测试），把 B 的 NOFILE 探针同步为 1024。已有这两项的分支只需取 B 的文件表改动，再核对探针的初始值。合并时注意保留 C 的稀疏高位块、权限和挂载逻辑。进程上下文保留 cwd、root、umask，描述符槽由任务选中的表管理。
 
-- `FileState::select_task(tgid, tid)` 在 RV 进入 VFS 和 LA 上下文切换时选中任务。`clone_files(parent_tgid, parent_tid, child_tid, thread, share_files)` 先选择实际调用者，普通 fork 复制其 fd 与标志，CLONE_FILES 共享同一张表。独立子进程复制目录状态，已有的 CLONE_FS 线程继续共享目录状态。
+- `FileState::select_task(tgid, tid)` 在 RV 进入 VFS 和 LA 上下文切换时选中任务。`clone_files(parent_tgid, parent_tid, child_tid, thread, share_files, share_fs)` 先选择实际调用者，普通 fork 复制其 fd 与标志，CLONE_FILES 共享同一张表。目录、根目录和 umask 单独按 CLONE_FS 共享，未设置时复制实际调用者的状态。线程组身份与 fd 表、目录状态分别管理。
 - `unshare(CLONE_FILES)` 和 `close_range(..., CLOSE_RANGE_UNSHARE)` 只拆分调用者。先验证参数，再尝试分配高位块。拆表不会复制打开文件的偏移和管道端点。CLOEXEC 只改目标表中的 fd 标志。普通关闭和 dup 替换会通知同表等待者。
 - `prepare_exec_files` 在替换映像之前完成可能失败的分配，`commit_exec_files` 在成功路径拆表并处理 CLOEXEC。`exit_task` 释放单个 TID，`exit_process` 回收整个线程组。最后一个表持有者退出才关闭表内描述符。POSIX 记录锁按表区分，OFD 锁按打开文件区分。
 - 只覆盖现有的 SIGCHLD 进程克隆和线程克隆形式。未扩展 clone3、非组长线程 exec 或其他命名空间的 unshare。默认评测脚本和组限未改。

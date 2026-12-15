@@ -4,6 +4,27 @@ use super::{SignalInfo, Tasks, User, UserMemory, constant_clock};
 use core::time::Duration;
 
 const SIGALRM: usize = 14;
+use crate::linux_posix_timers::{Clock, ns};
+
+fn sample(
+    clock: Clock,
+    slots: &[super::Task],
+    cpu: &[crate::linux_times::CpuTimes],
+    hz: u64,
+) -> Option<u64> {
+    let time = match clock {
+        Clock::Wall => return crate::la::rtc::unix_nanoseconds(),
+        Clock::Mono => return Some(ns(constant_clock::ticks(), hz)),
+        Clock::Process(group) => cpu[group],
+        Clock::Thread(group, tid) => {
+            slots
+                .iter()
+                .find(|t| t.group == group && t.id.pid == tid && t.state.is_live())?
+                .thread_cpu
+        }
+    };
+    Some(ns(time.user.saturating_add(time.system), hz))
+}
 
 pub(super) struct RealTimer {
     pub(super) group: usize,
@@ -41,6 +62,31 @@ fn write_itimerval(address: usize, values: [u64; 2], hz: u64) -> Result<(), isiz
 }
 
 impl Tasks<'_> {
+    pub(super) fn posix_syscall(&mut self, id: usize, args: [usize; 6]) -> isize {
+        let task = &self.slots[self.active];
+        self.posix
+            .syscall(
+                id,
+                args,
+                (task.group, task.id.pid),
+                |clock| sample(clock, self.slots, self.process_cpu, self.timer_hz),
+                UserMemory::load,
+                UserMemory::store,
+            )
+            .unwrap_or_else(|e| e)
+    }
+
+    pub(super) fn posix_deadline(&self) -> Option<u64> {
+        if self.posix.len() == 0 {
+            return None;
+        }
+        self.posix.next(
+            constant_clock::ticks(),
+            self.timer_hz,
+            crate::la::rtc::unix_nanoseconds,
+        )
+    }
+
     pub(super) fn itimer(
         &mut self,
         id: usize,
@@ -103,11 +149,29 @@ impl Tasks<'_> {
             .map(|t| t.deadline);
         #[cfg(feature = "ltp-target-timeout")]
         let deadlines = deadlines.chain(self.target_budget.next());
-        deadlines.min()
+        deadlines.chain(self.posix_deadline()).min()
     }
 
     pub(super) fn expire_alarms(&mut self, now: u64) -> bool {
         let mut fired = false;
+        for i in 0..self.posix.len() {
+            if let Some(n) = self.posix.poll(i, |clock| {
+                sample(clock, self.slots, self.process_cpu, self.timer_hz)
+            }) {
+                let result = self.send_process_signal(
+                    n.group,
+                    n.signal,
+                    SignalInfo::timer(n.id, n.overrun, n.value),
+                );
+                if result.is_err()
+                    || self.slots[n.group].shared_pending.mask & (1 << (n.signal - 1)) == 0
+                {
+                    self.posix.consumed(n.group, n.signal);
+                } else {
+                    fired = true;
+                }
+            }
+        }
         #[cfg(feature = "ltp-target-timeout")]
         while let Some(pid) = self.target_budget.take_expired(now) {
             if let Some(slot) = self
@@ -142,8 +206,11 @@ impl Tasks<'_> {
 
     pub(super) fn consume_pending(&mut self, slot: usize, sig: usize) {
         let group = self.slots[slot].group;
-        let shared_alarm =
-            sig == SIGALRM && self.slots[slot].signals.pending.mask & (1 << (SIGALRM - 1)) == 0;
+        let shared = self.slots[slot].signals.pending.mask & (1 << (sig - 1)) == 0;
+        if shared {
+            self.posix.consumed(group, sig);
+        }
+        let shared_alarm = sig == SIGALRM && shared;
         self.pending_queue(slot, sig).consume(sig);
         if shared_alarm
             && let Some(t) = self

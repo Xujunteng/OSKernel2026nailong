@@ -125,7 +125,7 @@ fn read_entropy(output: &mut [u8]) -> Result<usize, isize> {
 }
 
 fn read_rtc() -> Option<[u8; 36]> {
-    super::vfs::rtc::calendar_from_epoch(timer::realtime_ns() / 1_000_000_000)
+    super::vfs::rtc::calendar_from_epoch(timer::rtc_ns() / 1_000_000_000)
 }
 
 fn with_files<T>(
@@ -149,6 +149,7 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
 
 lazy_static! {
     static ref POLL_WAITERS: WaitQueue<super::vfs::LocalFdWait> = WaitQueue::new();
+    static ref UDP_READERS: WaitQueue<crate::ipv4::SocketId> = WaitQueue::new();
     static ref PIPE_WAITERS: WaitQueue = WaitQueue::new();
 }
 
@@ -160,6 +161,7 @@ fn notify_pipe_change(before: u64, after: u64) {
 }
 
 pub(crate) fn discard_group_file_waiters(tgid: usize) {
+    UDP_READERS.discard_group(tgid);
     PIPE_WAITERS.discard_group(tgid);
     POLL_WAITERS.discard_group(tgid);
 }
@@ -170,6 +172,7 @@ fn notify_poll_change() {
 }
 
 pub(crate) fn discard_file_waiters() {
+    UDP_READERS.clear();
     PIPE_WAITERS.clear();
     POLL_WAITERS.clear();
 }
@@ -308,18 +311,32 @@ fn poll_until(
 fn deliver_pending_signals() {
     loop {
         let pending = FILES.exclusive_access().take_pending_signal();
-        let Some(PendingSignal { target, signo }) = pending else {
+        let Some(PendingSignal {
+            target,
+            signo,
+            si_fd,
+        }) = pending
+        else {
             break;
         };
         // Release FILES before calling the task/signal layer.
-        match target {
-            SignalTarget::Pid(pid) => {
+        match (target, si_fd) {
+            (SignalTarget::Pid(pid), Some(fd)) => {
+                let _ = signals::send_sigpoll_pid(pid, signo, fd);
+            }
+            (SignalTarget::Tid(tid), Some(fd)) => {
+                let _ = signals::send_sigpoll_tid(tid, signo, fd);
+            }
+            (SignalTarget::Pgrp(pgid), Some(fd)) => {
+                let _ = signals::send_sigpoll_pgrp(pgid, signo, fd);
+            }
+            (SignalTarget::Pid(pid), None) => {
                 let _ = signals::kill(pid, signo);
             }
-            SignalTarget::Tid(tid) => {
+            (SignalTarget::Tid(tid), None) => {
                 let _ = signals::tkill(None, tid, signo);
             }
-            SignalTarget::Pgrp(pgid) => {
+            (SignalTarget::Pgrp(pgid), None) => {
                 let _ = signals::kill((-(pgid as isize)) as usize, signo);
             }
         }
@@ -328,23 +345,26 @@ fn deliver_pending_signals() {
 
 fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     let lock_wait = id == 25 && is_blocking_record_lock(args[1] as u32);
-    let tid = if lock_wait || id == 56 {
-        crate::task::current_task().unwrap().getpid()
-    } else {
-        0
-    };
+    // Regular-file writes and truncates may queue SIGXFSZ for the caller.
+    let tid = crate::task::current_task().unwrap().getpid();
     loop {
         let (result, before, after, truncation, lease_deadline, interest) =
             with_files(|files, fs| {
                 let before = files.pipe_generation();
-                if files.needs_proc_snapshot(id, args) {
-                    crate::task::disk_suite::usage::publish_proc_stats(files);
-                }
                 if let Some(pid) = files.proc_maps_request(id, args) {
+                    crate::task::disk_suite::usage::publish_proc_stats(files);
                     files.set_proc_maps(pid, crate::task::disk_suite::proc_maps(pid));
+                    files.mark_proc_fresh();
+                } else {
+                    files.begin_lazy_proc();
                 }
-                let result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
-                let wait_rem_ns = if result.is_none() && matches!(id, 45 | 56) {
+                let mut result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
+                if files.take_needs_proc_retry() {
+                    crate::task::disk_suite::usage::publish_proc_stats(files);
+                    files.mark_proc_fresh();
+                    result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
+                }
+                let wait_rem_ns = if result.is_none() && matches!(id, 45 | 56 | 265 | 437) {
                     files
                         .next_lease_deadline_ns()
                         .map(|deadline_ns| deadline_ns.saturating_sub(timer::realtime_ns()))
@@ -452,6 +472,16 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
         };
         match attempt {
             Attempt::Done(count) => return Some(count as isize),
+            Attempt::Datagram(sent) => {
+                if let Some(receiver) = sent.readable {
+                    UDP_READERS.wake_matching(|id| *id == receiver);
+                }
+                // Do not hold the VFS or network borrow over a context switch.
+                if sent.pressure {
+                    task::suspend_current_and_run_next();
+                }
+                return Some(sent.bytes as isize);
+            }
             Attempt::WaitLocal(generation) => {
                 if task::disk_suite::signals::current_has_deliverable() {
                     return Some(task::disk_suite::signals::ERESTARTSYS);
@@ -479,7 +509,15 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                     });
                 }
                 expected = Some(socket);
-                task::sleep_until(network_deadline(deadline));
+                let next = network_deadline(deadline);
+                if matches!(id, 63 | 65 | 207) && crate::ipv4::udp::queued(socket).is_some() {
+                    // Keep the bounded wake for wire traffic, close and signals.
+                    UDP_READERS.park_with_interest(socket, Some(next), || {
+                        crate::ipv4::udp::queued(socket) == Some(false)
+                    });
+                } else {
+                    task::sleep_until(next);
+                }
             }
         }
     }
@@ -491,10 +529,29 @@ pub(crate) fn clone_files(
     child_tid: usize,
     thread: bool,
     share_files: bool,
+    share_fs: bool,
+    new_net: bool,
 ) -> Result<(), isize> {
-    FILES
-        .exclusive_access()
-        .clone_files(parent_tgid, parent_tid, child_tid, thread, share_files)
+    let mut files = FILES.exclusive_access();
+    if thread {
+        files.clone_files(
+            parent_tgid,
+            parent_tid,
+            child_tid,
+            true,
+            share_files,
+            share_fs,
+        )
+    } else {
+        files.clone_process_files(
+            parent_tgid,
+            parent_tid,
+            child_tid,
+            share_files,
+            share_fs,
+            new_net,
+        )
+    }
 }
 
 fn update_files(op: impl FnOnce(&mut FileState)) {
@@ -526,16 +583,13 @@ pub(crate) fn write_core(bytes: &[u8]) -> Result<(), isize> {
     with_files(|files, fs| files.write_core(fs, bytes))
 }
 
-pub(crate) fn read_exec(path: &str, output: &mut [u8]) -> Result<usize, isize> {
-    with_files(|files, fs| files.read_exec(fs, path, output))
-}
-
-pub(crate) fn read_exec_cached(
+pub(crate) fn load_exec_at(
+    at: (usize, usize),
     path: &str,
     output: &mut [u8],
     cached: &mut Option<(u32, usize)>,
-) -> Result<usize, isize> {
-    with_files(|files, fs| files.read_exec_cached(fs, path, output, cached))
+) -> Result<(usize, super::vfs::ExecIdentity), isize> {
+    with_files(|files, fs| files.load_exec_at(fs, at, path, output, cached))
 }
 
 pub(crate) fn exec_identity(path: &str) -> Result<super::vfs::ExecIdentity, isize> {
@@ -601,9 +655,49 @@ pub(crate) fn read_syslog(action: i32, address: usize, len: i32) -> isize {
     super::syslog::syslog::<UserMemory>(action, address, len, mm::USER_END)
 }
 
+fn vfs_realtime_ns() -> u64 {
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    static BASE_NS: AtomicU64 = AtomicU64::new(0);
+    static BASE_TICKS: AtomicUsize = AtomicUsize::new(0);
+    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    static HZ: AtomicUsize = AtomicUsize::new(0);
+
+    let mut hz = HZ.load(Ordering::Relaxed);
+    if hz == 0 {
+        hz = timer::frequency();
+        if hz == 0 {
+            return timer::realtime_ns();
+        }
+        HZ.store(hz, Ordering::Relaxed);
+    }
+    let now_ticks = timer::get_time();
+    let base_ns = BASE_NS.load(Ordering::Relaxed);
+    let base_ticks = BASE_TICKS.load(Ordering::Relaxed);
+    let resync = (hz / 20).max(1);
+    if base_ns != 0 && now_ticks >= base_ticks && now_ticks - base_ticks < resync {
+        let delta_ns = ((now_ticks - base_ticks) as u128 * 1_000_000_000 / hz as u128) as u64;
+        let est = base_ns.saturating_add(delta_ns);
+        let last = LAST_NS.load(Ordering::Relaxed);
+        let ns = est.max(last);
+        LAST_NS.store(ns, Ordering::Relaxed);
+        return ns;
+    }
+    let sampled = timer::realtime_ns();
+    let last = LAST_NS.load(Ordering::Relaxed);
+    let ns = sampled.max(last);
+    BASE_NS.store(ns, Ordering::Relaxed);
+    BASE_TICKS.store(now_ticks, Ordering::Relaxed);
+    LAST_NS.store(ns, Ordering::Relaxed);
+    ns
+}
+
 struct UserMemory;
 
 impl User for UserMemory {
+    fn fsize_limit() -> usize {
+        crate::task::disk_suite::rlimit::fsize_soft_limit()
+    }
+
     fn nofile_limit() -> usize {
         crate::task::disk_suite::rlimit::nofile_soft_limit()
     }
@@ -636,7 +730,7 @@ impl User for UserMemory {
     }
 
     fn realtime() -> Option<(i64, u32)> {
-        let now = timer::realtime_ns();
+        let now = vfs_realtime_ns();
         Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
     }
 

@@ -14,7 +14,12 @@ pub(crate) struct ProcessLimits(Arc<UPSafeCell<Limits>>);
 impl Default for ProcessLimits {
     fn default() -> Self {
         // Preserve the existing RV queue capacity as the initial allowance.
-        Self::new(Limits::new(RV_DISK_STACK_SIZE, crate::disk::MAX_FDS, 256))
+        Self::new(Limits::new(
+            RV_DISK_STACK_SIZE,
+            crate::disk::MAX_FDS,
+            256,
+            super::process::MAX_CASE_TASKS,
+        ))
     }
 }
 
@@ -22,6 +27,10 @@ impl ProcessLimits {
     fn new(value: Limits) -> Self {
         // SAFETY: one hart, no scheduling or user-memory copies during a borrow.
         Self(Arc::new(unsafe { UPSafeCell::new(value) }))
+    }
+
+    pub(super) fn nproc_soft(&self) -> usize {
+        self.0.exclusive_access().nproc.soft
     }
 
     pub(super) fn core_soft(&self) -> usize {
@@ -39,6 +48,16 @@ impl ProcessLimits {
             Self::new(*self.0.exclusive_access())
         }
     }
+}
+
+pub(crate) fn fsize_soft_limit() -> usize {
+    current_task()
+        .expect("file size limit of a running process")
+        .resource_limits
+        .0
+        .exclusive_access()
+        .fsize
+        .soft
 }
 
 pub(crate) fn stack_soft_limit() -> usize {
@@ -82,10 +101,17 @@ pub(crate) fn syscall(id: usize, args: [usize; 6]) -> isize {
                     .cloned()
                     .ok_or(-3isize)?
             };
+            let caller = current_task().unwrap();
+            let cred = *caller.credentials.exclusive_access();
+            let privileged = crate::linux_rlimit::authorize(
+                &cred,
+                &task.credentials.exclusive_access(),
+                caller.tgid() == task.tgid(),
+            )?;
             task.resource_limits
                 .0
                 .exclusive_access()
-                .apply(resource, change)
+                .apply(resource, change, privileged)
         },
     );
     if outcome == Err(-38) {

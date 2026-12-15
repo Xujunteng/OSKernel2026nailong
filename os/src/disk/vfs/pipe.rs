@@ -19,12 +19,14 @@ pub(super) const DEFAULT_CAPACITY: usize = 16 * BLOCK;
 const MAX_CAPACITY: usize = 32 << 20;
 
 struct Queue {
+    read_epoch: u64,
     members: u16,
     fifo: Option<Fifo>,
     readers: u16,
     writers: u16,
     peer_reset: bool,
     packet_mode: bool,
+    owner_uid: u32,
     capacity: usize,
     head_off: usize,
     count: usize,
@@ -35,11 +37,13 @@ struct Queue {
 impl Queue {
     const EMPTY: Self = Self {
         members: 0,
+        read_epoch: 0,
         fifo: None,
         readers: 0,
         writers: 0,
         peer_reset: false,
         packet_mode: false,
+        owner_uid: 0,
         capacity: DEFAULT_CAPACITY,
         head_off: 0,
         count: 0,
@@ -79,7 +83,6 @@ pub(super) struct Pipes {
     // Poll observes readiness, including close and peer reset, rather than
     // each successful transfer while the same endpoint remains ready.
     pub(super) poll_generation: u64,
-    pub(super) write_generation: u64,
 }
 
 pub(super) enum IoError {
@@ -101,7 +104,6 @@ impl Pipes {
             queues: [const { Queue::EMPTY }; SLOTS],
             generation: 0,
             poll_generation: 0,
-            write_generation: 0,
         }
     }
 
@@ -114,6 +116,7 @@ impl Pipes {
             queue.writers = 0;
             queue.peer_reset = false;
             queue.packet_mode = false;
+            queue.owner_uid = 0;
             queue.capacity = DEFAULT_CAPACITY;
         }
     }
@@ -125,7 +128,32 @@ impl Pipes {
             .filter_map(|(index, queue)| (queue.members == 0).then_some(index))
     }
 
-    pub(super) fn activate(&mut self, index: usize, packet_mode: bool) {
+    fn user_pages(&self, uid: u32) -> usize {
+        self.queues
+            .iter()
+            .filter(|q| q.members != 0 && q.owner_uid == uid)
+            .map(|q| q.capacity / BLOCK)
+            .sum()
+    }
+
+    pub(super) fn activate(&mut self, index: usize, packet_mode: bool, capacity: usize) {
+        self.activate_for_user(index, packet_mode, 0, true, capacity);
+    }
+
+    pub(super) fn activate_for_user(
+        &mut self,
+        index: usize,
+        packet_mode: bool,
+        owner_uid: u32,
+        privileged: bool,
+        capacity: usize,
+    ) {
+        let soft = super::procfs::pipe_user_pages_soft();
+        let initial_cap = if !privileged && soft != 0 && self.user_pages(owner_uid) >= soft {
+            PIPE_BUF.min(capacity)
+        } else {
+            capacity
+        };
         let queue = &mut self.queues[index];
         assert_eq!(queue.members, 0);
         debug_assert!(queue.pages.is_empty());
@@ -134,10 +162,15 @@ impl Pipes {
         queue.writers = 1;
         queue.peer_reset = false;
         queue.packet_mode = packet_mode;
-        queue.capacity = DEFAULT_CAPACITY;
+        queue.owner_uid = owner_uid;
+        queue.capacity = initial_cap;
         queue.head_off = 0;
         queue.count = 0;
         queue.packets.clear();
+    }
+
+    pub(super) fn read_epoch(&self, index: usize) -> u64 {
+        self.queues[index].read_epoch
     }
 
     pub(super) fn capacity(&self, index: usize) -> usize {
@@ -227,6 +260,7 @@ impl Pipes {
         inode: u32,
         access: usize,
         nonblock: bool,
+        initial_capacity: usize,
     ) -> super::Result<(FifoEnd, bool)> {
         let existing = self
             .queues
@@ -247,7 +281,7 @@ impl Pipes {
                 open: [0; 2],
                 arrivals: [0; 2],
             });
-            queue.capacity = DEFAULT_CAPACITY;
+            queue.capacity = initial_capacity;
             queue.packet_mode = false;
             queue.head_off = 0;
             queue.count = 0;
@@ -303,7 +337,7 @@ impl Pipes {
         }
         self.generation = self.generation.wrapping_add(1);
         self.poll_generation = self.poll_generation.wrapping_add(1);
-        self.write_generation = self.write_generation.wrapping_add(1);
+        queue.read_epoch = queue.read_epoch.wrapping_add(1);
     }
 
     pub(super) fn fifo_events(&self, end: FifoEnd) -> (u16, u16) {
@@ -346,7 +380,7 @@ impl Pipes {
             if *count == 0 {
                 self.generation = self.generation.wrapping_add(1);
                 self.poll_generation = self.poll_generation.wrapping_add(1);
-                self.write_generation = self.write_generation.wrapping_add(1);
+                queue.read_epoch = queue.read_epoch.wrapping_add(1);
             }
         }
         queue.members -= 1;
@@ -368,7 +402,7 @@ impl Pipes {
             *count = 0;
             self.generation = self.generation.wrapping_add(1);
             self.poll_generation = self.poll_generation.wrapping_add(1);
-            self.write_generation = self.write_generation.wrapping_add(1);
+            queue.read_epoch = queue.read_epoch.wrapping_add(1);
         }
     }
 
@@ -598,7 +632,7 @@ impl Pipes {
             self.poll_generation = self.poll_generation.wrapping_add(1);
         }
         self.generation = self.generation.wrapping_add(1);
-        self.write_generation = self.write_generation.wrapping_add(1);
+        queue.read_epoch = queue.read_epoch.wrapping_add(1);
         Ok(count)
     }
 

@@ -190,7 +190,18 @@ pub(super) fn release(group: usize) {
     pool.mark(old.range(), false);
 }
 
+// Only the low slots keep the same physical storage after exit. Between
+// consecutive forks into the same slot, pages that have stayed read-only
+// in both groups still contain identical bytes. Never reuse stack data.
+static mut LAST_COPY: Option<(usize, usize)> = None;
+
+pub(super) fn forget_copy() {
+    // SAFETY: only the boot hart changes images, with user execution stopped.
+    unsafe { addr_of_mut!(LAST_COPY).write(None) };
+}
+
 pub(super) fn reset() {
+    forget_copy();
     // SAFETY: no task from a preceding case survives the runner.
     let pool = unsafe { &mut *addr_of_mut!(POOL) };
     pool.first_free = 0;
@@ -203,17 +214,42 @@ pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result
     let dst = ensure_image(group, mapping)?;
     // SAFETY: groups own disjoint extents. PLV3 remains stopped.
     unsafe {
-        src.image
-            .copy_to_nonoverlapping(dst.image, mapping.used_bytes());
+        let fixed = owner < LOW_PROCESSES && group < LOW_PROCESSES;
+        let previous = addr_of_mut!(LAST_COPY).replace(fixed.then_some((owner, group)));
+        if fixed && previous == Some((owner, group)) {
+            // A permission change in either address space invalidates the
+            // entire match. All writable pages still get a fresh snapshot.
+            for (i, &access) in (&*src.flags)[..mapping.used_bytes() / PAGE_SIZE]
+                .iter()
+                .enumerate()
+            {
+                if access & 2 != 0 {
+                    let offset = i * PAGE_SIZE;
+                    super::copy_private_page(src.image.add(offset), dst.image.add(offset));
+                }
+            }
+        } else {
+            // The loader packs whole aligned pages. Move eight words per
+            // iteration instead of branching once per word in generic memcpy.
+            let bytes = mapping.used_bytes();
+            assert!(bytes.is_multiple_of(PAGE_SIZE));
+            let from = src.image.cast::<core::mem::MaybeUninit<u64>>();
+            let to = dst.image.cast::<core::mem::MaybeUninit<u64>>();
+            for base in (0..bytes / 8).step_by(8) {
+                for word in base..base + 8 {
+                    to.add(word).write(from.add(word).read());
+                }
+            }
+        }
         let stack_flags =
             &(&*src.flags)[IMAGE_BYTES / PAGE_SIZE..][..mapping.stack_bytes / PAGE_SIZE];
         for (i, &flags) in stack_flags.iter().enumerate() {
             if flags & STACK_RESIDENT != 0 {
                 let offset = i * PAGE_SIZE;
-                src.stack
-                    .cast::<u8>()
-                    .add(offset)
-                    .copy_to_nonoverlapping(dst.stack.cast::<u8>().add(offset), PAGE_SIZE);
+                super::copy_private_page(
+                    src.stack.cast::<u8>().add(offset),
+                    dst.stack.cast::<u8>().add(offset),
+                );
             }
         }
         src.flags.copy_to_nonoverlapping(dst.flags, 1);
@@ -238,6 +274,7 @@ pub(super) fn exec(
         let stack = &mut *addr_of_mut!(EXEC_STACK);
         let start = program.exec(path, argv, envp, stack_input, image, stack)?;
         let dst = ensure_image(group, &start.mapping)?;
+        forget_copy();
         image
             .as_ptr()
             .copy_to_nonoverlapping(dst.image, start.mapping.used_bytes());

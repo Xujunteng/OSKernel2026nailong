@@ -91,9 +91,14 @@ impl Action {
     }
 }
 
-struct ProcessSignals {
+#[derive(Clone, Copy)]
+struct Handlers {
     actions: [Action; 64],
     extended: bool,
+}
+
+// CLONE_SIGHAND shares dispositions, not pending signals or job control.
+struct ProcessSignals {
     pending: Pending,
     stopped: bool,
 }
@@ -116,6 +121,7 @@ enum SavedMask {
 pub(crate) struct ThreadSignals {
     pub(super) blocked: u64,
     shared: Arc<UPSafeCell<ProcessSignals>>,
+    handlers: Arc<UPSafeCell<Handlers>>,
     restore_mask: Option<SavedMask>,
     private: Pending,
 }
@@ -124,22 +130,27 @@ impl Default for ThreadSignals {
     fn default() -> Self {
         Self::new(
             0,
-            ProcessSignals {
+            Handlers {
                 actions: [Action::default(); 64],
                 extended: false,
-                pending: Pending::default(),
-                stopped: false,
             },
         )
     }
 }
 
 impl ThreadSignals {
-    fn new(blocked: u64, table: ProcessSignals) -> Self {
+    fn new(blocked: u64, table: Handlers) -> Self {
         // SAFETY: only the active hart reads/writes this table, without scheduling.
         Self {
             blocked,
-            shared: Arc::new(unsafe { UPSafeCell::new(table) }),
+            handlers: Arc::new(unsafe { UPSafeCell::new(table) }),
+            // SAFETY: process state is accessed on the same single hart.
+            shared: Arc::new(unsafe {
+                UPSafeCell::new(ProcessSignals {
+                    pending: Pending::default(),
+                    stopped: false,
+                })
+            }),
             restore_mask: None,
             private: Pending::default(),
         }
@@ -150,25 +161,26 @@ impl ThreadSignals {
             Self {
                 blocked: self.blocked,
                 shared: self.shared.clone(),
+                handlers: self.handlers.clone(),
                 restore_mask: None,
                 private: Pending::default(),
             }
         } else {
-            let parent = self.shared.exclusive_access();
-            Self::new(
-                self.blocked,
-                ProcessSignals {
-                    actions: parent.actions,
-                    extended: parent.extended,
-                    pending: Pending::default(),
-                    stopped: false,
-                },
-            )
+            Self::new(self.blocked, *self.handlers.exclusive_access())
         }
     }
 
+    pub(super) fn share_handlers(&mut self, parent: &Self) {
+        self.handlers = Arc::clone(&parent.handlers);
+    }
+
     pub(crate) fn exec(&mut self) {
-        let mut table = self.shared.exclusive_access();
+        if Arc::strong_count(&self.handlers) > 1 {
+            let snapshot = *self.handlers.exclusive_access();
+            // SAFETY: the new image is not running yet on this single hart.
+            self.handlers = Arc::new(unsafe { UPSafeCell::new(snapshot) });
+        }
+        let mut table = self.handlers.exclusive_access();
         for a in &mut table.actions {
             if a.handler != SIG_IGN {
                 *a = Action::default();
@@ -186,7 +198,7 @@ impl ThreadSignals {
     }
 
     fn action(&self, signo: usize) -> Action {
-        self.shared.exclusive_access().actions[signo - 1]
+        self.handlers.exclusive_access().actions[signo - 1]
     }
 
     fn pending<'a>(
@@ -216,6 +228,7 @@ impl ThreadSignals {
             PendingSource::Thread(slot) => self.private.consume(slot),
             PendingSource::Process(slot) => {
                 self.shared.exclusive_access().pending.consume(slot);
+                super::itimer::posix_consumed(current_task().unwrap().tgid(), signo);
                 if signo == SIGALRM {
                     super::itimer::consumed(current_task().unwrap().tgid());
                 }
@@ -239,7 +252,7 @@ pub(crate) fn sigaction([signo, new, old, size, ..]: [usize; 6]) -> isize {
     let task = current_task().unwrap();
     let ignored = {
         let inner = task.inner_exclusive_access();
-        let mut table = inner.signals.shared.exclusive_access();
+        let mut table = inner.signals.handlers.exclusive_access();
         let extended = change.map_or(table.extended, |a| a.flags & SA_RESTORER != 0);
         if old != 0
             && let Err(e) = table.actions[signo - 1].store(inner.get_user_token(), old, extended)
@@ -251,20 +264,22 @@ pub(crate) fn sigaction([signo, new, old, size, ..]: [usize; 6]) -> isize {
         if signo == SIGALRM && action.ignored(signo) {
             super::itimer::consumed(task.tgid());
         }
-        if action.ignored(signo) {
-            table.pending.discard(signo);
-        }
         table.extended = extended;
         action.ignored(signo)
     };
     if ignored {
-        for member in RUN
-            .exclusive_access()
-            .tasks()
-            .filter(|p| p.tgid() == task.tgid())
-        {
+        let handlers = task.inner_exclusive_access().signals.handlers.clone();
+        for member in RUN.exclusive_access().tasks() {
             let mut inner = member.inner_exclusive_access();
-            inner.signals.private.discard(signo);
+            if Arc::ptr_eq(&inner.signals.handlers, &handlers) {
+                inner
+                    .signals
+                    .shared
+                    .exclusive_access()
+                    .pending
+                    .discard(signo);
+                inner.signals.private.discard(signo);
+            }
         }
     }
     0
@@ -311,6 +326,20 @@ pub(super) fn kill_target(pid: usize) {
     send_group(&RUN.exclusive_access(), pid, Event::new(SIGKILL, 128, 0));
 }
 
+pub(super) fn raise_posix(n: crate::linux_posix_timers::Notice) -> bool {
+    let run = RUN.exclusive_access();
+    if send_group(&run, n.group, Event::timer(n)) != 0 {
+        return false;
+    }
+    run.tasks()
+        .find(|t| t.tgid() == n.group)
+        .is_some_and(|task| {
+            let inner = task.inner_exclusive_access();
+            let table = inner.signals.shared.exclusive_access();
+            table.pending.iter().any(|(_, ev)| ev.signo == n.signal)
+        })
+}
+
 pub(super) fn raise_alarm(tgid: usize) -> bool {
     let run = RUN.exclusive_access();
     let live = || {
@@ -333,7 +362,7 @@ pub(super) fn raise_alarm(tgid: usize) -> bool {
     {
         let inner = member.inner_exclusive_access();
         let mut table = inner.signals.shared.exclusive_access();
-        if table.actions[SIGALRM - 1].ignored(SIGALRM) {
+        if inner.signals.action(SIGALRM).ignored(SIGALRM) {
             return false;
         }
         // Interval timers share the standard SIGALRM pending bit with kill
@@ -402,6 +431,44 @@ pub(crate) fn broken_pipe() {
         true,
         Destination::Thread,
     );
+}
+
+pub(crate) fn send_sigpoll_pid(pid: usize, signo: usize, fd: i32) -> isize {
+    if !(1..=64).contains(&signo) {
+        return -22;
+    }
+    let run = RUN.exclusive_access();
+    send_group(&run, pid, Event::sigpoll(signo, 5, 0x441, fd))
+}
+
+pub(crate) fn send_sigpoll_tid(tid: usize, signo: usize, fd: i32) -> isize {
+    if !(1..=64).contains(&signo) {
+        return -22;
+    }
+    let run = RUN.exclusive_access();
+    let Some(target) = run.tasks().find(|t| t.getpid() == tid) else {
+        return -3;
+    };
+    send_to(
+        &run,
+        target,
+        Event::sigpoll(signo, 5, 0x441, fd),
+        Destination::Thread,
+    )
+}
+
+pub(crate) fn send_sigpoll_pgrp(pgid: usize, signo: usize, fd: i32) -> isize {
+    if !(1..=64).contains(&signo) {
+        return -22;
+    }
+    let run = RUN.exclusive_access();
+    let ev = Event::sigpoll(signo, 5, 0x441, fd);
+    for leader in run.visible_tasks().filter(|t| t.getpid() == t.tgid()) {
+        if leader.membership.pgid() == pgid {
+            let _ = send_group(&run, leader.tgid(), ev);
+        }
+    }
+    0
 }
 
 pub(crate) fn tkill(tgid: Option<i32>, tid: usize, signo: usize) -> isize {
@@ -658,10 +725,10 @@ fn next_action(inner: &TaskControlBlockInner) -> Option<Action> {
         .pending(&table)
         .filter(|(_, e)| {
             inner.signals.blocked & bit(e.signo) == 0
-                && !table.actions[e.signo - 1].ignored(e.signo)
+                && !inner.signals.action(e.signo).ignored(e.signo)
         })
         .min_by_key(|(source, e)| (!matches!(source, PendingSource::Thread(_)), e.signo))
-        .map(|(_, e)| table.actions[e.signo - 1])
+        .map(|(_, e)| inner.signals.action(e.signo))
 }
 
 pub(crate) fn has_deliverable(inner: &TaskControlBlockInner) -> bool {
@@ -784,7 +851,7 @@ fn install_handler(
         action.flags & SA_ONSTACK != 0,
     )?;
     if action.flags & SA_RESETHAND != 0 {
-        inner.signals.shared.exclusive_access().actions[signo - 1] = Action::default();
+        inner.signals.handlers.exclusive_access().actions[signo - 1] = Action::default();
     }
     inner.signals.blocked = (inner.signals.blocked
         | action.mask

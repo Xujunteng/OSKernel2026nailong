@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! A task selects two independent objects: process context (cwd/root/umask)
-//! and an fd table. Table references count tasks, OpenFile references count
+//! Each task selects a process, an FS context and an fd table independently.
+//! Table references count tasks, OpenFile references count
 //! descriptor entries, even when several tasks share those entries.
 use super::{EINVAL, FdTable, FileState, ProcessFiles, Result, UNBOUND_PID};
 
@@ -11,8 +11,9 @@ pub(super) const TASKS: usize = super::MAX_FILE_TABLES;
 
 #[derive(Clone, Copy)]
 pub(super) struct TaskFiles {
-    tid: usize,
+    pub(super) tid: usize,
     process: usize,
+    fs: usize,
     table: usize,
 }
 
@@ -20,6 +21,7 @@ impl TaskFiles {
     pub(super) const EMPTY: Self = Self {
         tid: 0,
         process: 0,
+        fs: 0,
         table: 0,
     };
 }
@@ -96,6 +98,7 @@ impl FileState {
             self.current = self.tasks.iter().position(matches).ok_or(-3isize)?;
         }
         self.active = self.tasks[self.current].process;
+        self.fs_index = self.tasks[self.current].fs;
         Ok(())
     }
 
@@ -147,7 +150,35 @@ impl FileState {
 
     #[cfg(test)]
     pub(crate) fn fork_process(&mut self, parent: usize, child: usize) -> Result<()> {
-        self.clone_files(parent, parent, child, false, false)
+        self.clone_files(parent, parent, child, false, false, false)
+    }
+
+    pub(crate) fn clone_process_files(
+        &mut self,
+        parent: usize,
+        tid: usize,
+        child: usize,
+        share_files: bool,
+        share_fs: bool,
+        new_net: bool,
+    ) -> Result<()> {
+        // Reserve before mutating descriptor or directory reference counts.
+        let net = if new_net {
+            Some(self.free_network()?)
+        } else {
+            None
+        };
+        self.clone_files(parent, tid, child, false, share_files, share_fs)?;
+        if let Some(net) = net {
+            self.networks[net] = super::procfs::NetConfig::EMPTY;
+            let slot = self
+                .processes
+                .iter_mut()
+                .find(|p| p.pid == child)
+                .expect("new process");
+            slot.net = net;
+        }
+        Ok(())
     }
 
     pub(crate) fn clone_files(
@@ -157,6 +188,7 @@ impl FileState {
         child_tid: usize,
         thread: bool,
         share_files: bool,
+        share_fs: bool,
     ) -> Result<()> {
         self.select_task(parent_tgid, parent_tid)?;
         if child_tid == 0
@@ -175,6 +207,16 @@ impl FileState {
                 .position(|p| p.pid == 0)
                 .ok_or(-11isize)?
         };
+        // Reserve before touching reference counts. The caller may be a
+        // worker with a private cwd, not the thread group leader.
+        let fs = if share_fs {
+            self.fs_index
+        } else {
+            self.paths
+                .iter()
+                .position(|p| p.users == 0)
+                .ok_or(-11isize)?
+        };
         let source = self.table_id();
         let table = if share_files {
             self.tables[source].users += 1;
@@ -183,10 +225,19 @@ impl FileState {
             let entries = self.tables[source].entries.try_clone()?;
             self.install_copy(entries)
         };
+        if share_fs {
+            self.paths[fs].users += 1;
+        } else {
+            self.paths[fs] = super::FsPaths {
+                users: 1,
+                ..self.paths[self.fs_index]
+            };
+        }
         if !thread {
             self.processes[process] = ProcessFiles {
                 pid: child_tid,
-                ..self.processes[self.active]
+                net: self.processes[self.active].net,
+                fs,
             };
             self.proc
                 .inherit_executable(self.active, process, child_tid);
@@ -194,6 +245,7 @@ impl FileState {
         self.tasks[index] = TaskFiles {
             tid: child_tid,
             process,
+            fs,
             table,
         };
         Ok(())
@@ -212,6 +264,7 @@ impl FileState {
     fn release_task(&mut self, index: usize) {
         let task = self.tasks[index];
         self.active = task.process;
+        self.fs_index = task.fs;
         self.current = index;
         let table = &mut self.tables[task.table];
         table.users -= 1;
@@ -227,6 +280,9 @@ impl FileState {
             released.closed = released.closed.wrapping_add(1);
         }
         self.tasks[index] = TaskFiles::EMPTY;
+        if task.tid != self.processes[task.process].pid {
+            self.release_paths(task.fs);
+        }
     }
 
     pub(super) fn release_process_tables(&mut self) {
