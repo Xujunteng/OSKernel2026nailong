@@ -61,6 +61,23 @@ impl SuiteFiles<'_, '_> {
     }
 }
 
+// The freestanding byte-copy fallback is costly on full pages. Callers
+// supply disjoint aligned RAM pages and stop user execution during the copy.
+#[cfg(feature = "la-suite")]
+unsafe fn copy_private_page(source: *const u8, target: *mut u8) {
+    debug_assert!(source.cast::<u64>().is_aligned() && target.cast::<u64>().is_aligned());
+    for i in 0..PAGE_SIZE / 8 {
+        // SAFETY: both full pages are pinned, aligned and non-overlapping.
+        // Keep the word stores explicit so this cannot turn back into memcpy.
+        unsafe {
+            target
+                .cast::<u64>()
+                .add(i)
+                .write_volatile(source.cast::<u64>().add(i).read());
+        }
+    }
+}
+
 #[repr(C, align(4096))]
 struct PrivateBacking {
     image: [u8; IMAGE_BYTES],
@@ -700,6 +717,13 @@ impl crate::vfs::User for UserMemory {
     }
 
     fn load(address: usize, output: &mut [u8]) -> Result<(), isize> {
+        if !output.is_empty() && output.len() <= PAGE_SIZE - address % PAGE_SIZE {
+            // A single translation validates the entire copy, including permissions.
+            let (page, _) = user_chunk(address, false).ok_or(-14isize)?;
+            // SAFETY: user execution is stopped and the range fits this page.
+            unsafe { page.copy_to_nonoverlapping(output.as_mut_ptr(), output.len()) };
+            return Ok(());
+        }
         if !Self::check(address, output.len(), false) {
             return Err(-14);
         }
@@ -711,6 +735,13 @@ impl crate::vfs::User for UserMemory {
     }
 
     fn store(address: usize, input: &[u8]) -> Result<(), isize> {
+        if !input.is_empty() && input.len() <= PAGE_SIZE - address % PAGE_SIZE {
+            // A single translation validates the entire copy, including permissions.
+            let (page, _) = user_chunk(address, true).ok_or(-14isize)?;
+            // SAFETY: user execution is stopped and the range fits this page.
+            unsafe { input.as_ptr().copy_to_nonoverlapping(page, input.len()) };
+            return Ok(());
+        }
         if !Self::check(address, input.len(), true) {
             return Err(-14);
         }
