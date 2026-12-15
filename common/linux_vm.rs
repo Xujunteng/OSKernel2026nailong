@@ -122,6 +122,10 @@ pub struct VmLayout {
     limit: usize,
     #[cfg(not(target_arch = "riscv64"))]
     pages: [u8; PAGES],
+    // Upper bound for nonzero metadata in the fixed array. Retaining it
+    // after munmap is safe: the next fork may copy a few extra zero bytes.
+    #[cfg(not(target_arch = "riscv64"))]
+    tracked_end: usize,
     #[cfg(target_arch = "riscv64")]
     pages: Vec<u8>,
 }
@@ -137,6 +141,8 @@ impl VmLayout {
             limit: PAGES,
             #[cfg(not(target_arch = "riscv64"))]
             pages: [0; PAGES],
+            #[cfg(not(target_arch = "riscv64"))]
+            tracked_end: 0,
             #[cfg(target_arch = "riscv64")]
             pages: Vec::new(),
         }
@@ -149,8 +155,39 @@ impl VmLayout {
         self.limit = limit;
     }
 
+    /// An unused process slot owns no live mappings. Clearing only the
+    /// initialized prefix maintains a zero tail for the next occupant.
+    #[cfg(any(target_arch = "loongarch64", all(test, not(target_arch = "riscv64"))))]
+    pub fn clear_slot(&mut self) {
+        self.pages[..self.tracked_end].fill(0);
+        self.tracked_end = 0;
+        self.program_break = self.base;
+        self.first_free = HEAP_PAGES;
+        self.limit = PAGES;
+        self.reservations.clear();
+    }
+
+    #[cfg(any(target_arch = "loongarch64", all(test, not(target_arch = "riscv64"))))]
+    pub fn fork_into(&self, child: &mut Self) {
+        let end = self.tracked_end;
+        if child.tracked_end > end {
+            child.pages[end..child.tracked_end].fill(0);
+        }
+        child.pages[..end].copy_from_slice(&self.pages[..end]);
+        child.tracked_end = end;
+        child.base = self.base;
+        child.program_break = self.program_break;
+        child.first_free = self.first_free;
+        child.limit = self.limit;
+        child.reservations.copy_live(&self.reservations);
+    }
+
     fn ensure_metadata(&mut self, end: usize) -> Result<(), isize> {
         debug_assert!(end <= self.limit);
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            self.tracked_end = self.tracked_end.max(end);
+        }
         #[cfg(target_arch = "riscv64")]
         if end > self.pages.len() {
             self.pages
@@ -554,6 +591,41 @@ impl VmLayout {
 mod tests {
     use super::*;
     const BASE: usize = 0x0040_0000;
+    #[test]
+    #[cfg(not(target_arch = "riscv64"))]
+    fn fork_reused_slot_discards_old_high_pages_and_sparse_spans() {
+        let mut child = VmLayout::new(BASE);
+        let mut parent = VmLayout::new(BASE);
+        let mut flags = MAP_ANONYMOUS | MAP_PRIVATE;
+        let high = BASE + (PAGES - 1) * PAGE;
+        let guard = [0, 64 << 20, 0, flags, usize::MAX, 0];
+        flags |= MAP_FIXED;
+        let at = |vm: &mut VmLayout, addr: usize| {
+            let result = vm.mmap([addr, PAGE, 3, flags, usize::MAX, 0], |_, _, _| Ok(()));
+            assert_eq!(result, addr as isize);
+        };
+        at(&mut child, high);
+        let empty = child.mmap(guard, |_, _, _| panic!());
+        assert!(empty > 0);
+        let low = BASE + HEAP_PAGES * PAGE;
+        at(&mut parent, low);
+        parent.fork_into(&mut child);
+        assert_eq!(child.page_prot(low), Some(3));
+        assert_eq!(child.page_prot(high), None);
+        assert_eq!(child.page_prot(empty as usize), None);
+        at(&mut parent, high);
+        assert_eq!(parent.mmap(guard, |_, _, _| panic!()), empty);
+        parent.fork_into(&mut child);
+        parent.clear_slot();
+        assert_eq!(child.page_prot(high), Some(3));
+        assert_eq!(child.page_prot(empty as usize), Some(0));
+        assert_eq!(parent.page_prot(low), None);
+        assert_eq!(parent.page_prot(high), None);
+        assert_eq!(parent.page_prot(empty as usize), None);
+        child.clear_slot();
+        assert_eq!(child.page_prot(high), None);
+        assert_eq!(child.page_prot(empty as usize), None);
+    }
     fn args(addr: usize, len: usize, flags: usize) -> [usize; 6] {
         [addr, len, 3, flags | MAP_ANONYMOUS, usize::MAX, 0]
     }

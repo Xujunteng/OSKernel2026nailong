@@ -52,6 +52,17 @@ impl Reservations {
         len: 0,
     };
 
+    #[cfg(any(target_arch = "loongarch64", all(test, not(target_arch = "riscv64"))))]
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[cfg(any(target_arch = "loongarch64", all(test, not(target_arch = "riscv64"))))]
+    pub(super) fn copy_live(&mut self, source: &Self) {
+        self.spans[..source.len].copy_from_slice(source.used());
+        self.len = source.len;
+    }
+
     fn used(&self) -> &[Span] {
         &self.spans[..self.len]
     }

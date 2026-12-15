@@ -402,7 +402,7 @@ impl<'a> Tasks<'a> {
     }
 
     fn processes(&self) -> impl Iterator<Item = &Task> {
-        self.slots[..LIMIT]
+        self.slots[..self.process_end]
             .iter()
             .enumerate()
             .filter(|(slot, task)| task.is_process(*slot))
@@ -1130,7 +1130,8 @@ impl<'a> Tasks<'a> {
         self.slots[slot].stopped = false;
         self.slots[slot].job_event = None;
         self.notify_parent(slot, wait_status, false);
-        for task in self.slots.iter_mut() {
+        for index in self.used_slots() {
+            let task = &mut self.slots[index];
             if task.state == State::Free {
                 continue;
             }

@@ -664,7 +664,7 @@ impl Manager {
             page.backing.release(&mut self.refs, files);
         }
         self.fork_source[task] = None;
-        self.layouts[task] = VmLayout::new(BASE);
+        self.layouts[task].clear_slot();
         self.locks[task] = MemoryLocks::EMPTY;
     }
 
@@ -1090,7 +1090,11 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
     with_vm(|vm| {
         let parent = vm.active;
         vm.fork_source[child] = Some(parent);
-        vm.layouts[child] = vm.layouts[parent];
+        let [src, dst] = vm
+            .layouts
+            .get_disjoint_mut([parent, child])
+            .expect("fork requires distinct VM slots");
+        src.fork_into(dst);
         vm.pages[child].sparse = tids.sparse;
         let copy_page = |vm: &mut Manager, index: usize| {
             let slot = vm.pages[parent].get(index);
