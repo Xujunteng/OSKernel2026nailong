@@ -1453,7 +1453,6 @@ impl Ram {
 
     /// Copy an unmapped file directly to userspace. A mapped file may alias
     /// the destination, so the caller must use its staging buffer for it.
-    #[cfg(any(target_arch = "riscv64", test))]
     pub(super) fn read_user<U: super::User>(
         &self,
         inode: u32,
@@ -1501,7 +1500,6 @@ impl Ram {
 
     /// Copy directly from userspace into an unmapped RAM file. Mapped files
     /// fall back to the staging buffer so overlapping mappings stay coherent.
-    #[cfg(any(target_arch = "riscv64", test))]
     pub(super) fn write_user<U: super::User>(
         &mut self,
         inode: u32,

@@ -4565,9 +4565,14 @@ impl FileState {
             let mut buffer = self.io_scratch.borrow_mut();
             return Self::read_ext4::<U, R>(fs.storage(), &file, position, ptr, len, &mut buffer);
         }
-        // The direct RAM transfer paths cost more on LoongArch user mappings.
-        #[cfg(any(target_arch = "riscv64", test))]
-        if inode >= FIRST_INODE {
+        // On LA only bypass staging for page-aligned whole-block transfers.
+        // Mapped files retain the alias-safe fallback in read_user/write_user.
+        let direct = cfg!(any(target_arch = "riscv64", test))
+            || (ptr.is_multiple_of(ram::BLOCK)
+                && position.is_multiple_of(ram::BLOCK as u64)
+                && len >= ram::BLOCK
+                && len.is_multiple_of(ram::BLOCK));
+        if direct && inode >= FIRST_INODE {
             if write {
                 let mut ram = self.ram.borrow_mut();
                 if let Some(count) = ram.write_user::<U>(inode, position, ptr, len)? {

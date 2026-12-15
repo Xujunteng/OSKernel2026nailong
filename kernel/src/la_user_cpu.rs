@@ -87,6 +87,20 @@ unsafe fn copy_private_page(source: *const u8, target: *mut u8) {
     }
 }
 
+// The same aligned copy also works for a whole validated user page.
+/// # Safety
+/// The two ranges must be disjoint, valid for len bytes and stable throughout.
+#[cfg(feature = "la-suite")]
+unsafe fn copy_user_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    if len == PAGE_SIZE && src.cast::<u64>().is_aligned() && dst.cast::<u64>().is_aligned() {
+        // SAFETY: the disjoint ranges are complete word-aligned pages.
+        unsafe { copy_private_page(src, dst) };
+    } else {
+        // SAFETY: byte alignment suffices for the caller's valid ranges.
+        unsafe { src.copy_to_nonoverlapping(dst, len) };
+    }
+}
+
 #[repr(C, align(4096))]
 struct PrivateBacking {
     image: [u8; IMAGE_BYTES],
@@ -729,8 +743,8 @@ impl crate::vfs::User for UserMemory {
         if !output.is_empty() && output.len() <= PAGE_SIZE - address % PAGE_SIZE {
             // A single translation validates the entire copy, including permissions.
             let (page, _) = user_chunk(address, false).ok_or(-14isize)?;
-            // SAFETY: user execution is stopped and the range fits this page.
-            unsafe { page.copy_to_nonoverlapping(output.as_mut_ptr(), output.len()) };
+            // SAFETY: the stopped task and disjoint kernel buffer cover this page fragment.
+            unsafe { copy_user_bytes(page, output.as_mut_ptr(), output.len()) };
             return Ok(());
         }
         if !Self::check(address, output.len(), false) {
@@ -747,8 +761,8 @@ impl crate::vfs::User for UserMemory {
         if !input.is_empty() && input.len() <= PAGE_SIZE - address % PAGE_SIZE {
             // A single translation validates the entire copy, including permissions.
             let (page, _) = user_chunk(address, true).ok_or(-14isize)?;
-            // SAFETY: user execution is stopped and the range fits this page.
-            unsafe { input.as_ptr().copy_to_nonoverlapping(page, input.len()) };
+            // SAFETY: the stopped task and disjoint kernel buffer cover this page fragment.
+            unsafe { copy_user_bytes(input.as_ptr(), page, input.len()) };
             return Ok(());
         }
         if !Self::check(address, input.len(), true) {

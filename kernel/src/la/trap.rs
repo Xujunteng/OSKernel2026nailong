@@ -134,20 +134,27 @@ pub(crate) unsafe fn resume_until(
 
 unsafe fn enter(space: &AddressSpace<'_>, context: &mut Context, timed: bool) -> Trap {
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
-    // SAFETY: only the boot hart uses this ASID. Paging setup flushes it
-    // before the first entry. Every trap below clears PGDL and invalidates
-    // all translations before the kernel can edit or switch user tables.
-    // PLV0 runs in the direct windows between entries. Keep the barriers
-    // for new PTEs and instruction fetch, including the NX refill path.
+    #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+    let task = core::ptr::from_ref(context).addr();
+    // SAFETY: the sole hart uses one suite page-table root. PLV0 accesses
+    // memory via direct windows with PGDL cleared. Flush before PLV3 unless
+    // this is an unchanged, same-context syscall continuation. The first
+    // entry and every page-table edit force a flush, even on root reuse.
     unsafe {
+        #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+        if !space.can_resume(task, context.pc) {
+            asm!("dbar 0", "invtlb 0, $zero, $zero", options(nostack));
+        }
         asm!("csrwr {root}, 0x19", "dbar 0", "ibar 0",
             root = inout(reg) space.root() => _, options(nostack));
         __la_enter(context, if timed { 7 } else { 3 });
-        asm!(
-            "csrwr $zero, 0x19",
-            "invtlb 0, $zero, $zero",
-            options(nostack)
-        );
+        asm!("csrwr $zero, 0x19", options(nostack));
+        #[cfg(not(all(feature = "la-suite", feature = "la-nx-refill")))]
+        asm!("invtlb 0, $zero, $zero", options(nostack));
+    }
+    #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+    if context.plv == 3 {
+        space.trapped(task, context.pc, context.regs[11], context.estat);
     }
     Trap {
         plv: context.plv,

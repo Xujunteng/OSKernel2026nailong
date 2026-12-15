@@ -7,6 +7,10 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use table_reset::TableWrites;
 
+#[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+#[path = "continuation.rs"]
+mod continuation;
+
 #[cfg(feature = "la-suite")]
 static USER_RAM_BASE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "la-suite")]
@@ -84,6 +88,8 @@ pub struct AddressSpace<'a> {
     physical: usize,
     used: usize,
     writes: TableWrites,
+    #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+    continuation: continuation::Continuation,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,13 +112,33 @@ impl<'a> AddressSpace<'a> {
             physical,
             used: 1,
             writes,
+            #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+            continuation: continuation::Continuation::default(),
         })
     }
 
+    // The suite has one hardware address space. Every replacement of its
+    // root contents and every path exposing a writable PTE must revoke reuse.
+    fn changing(&self) {
+        #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+        self.continuation.invalidate();
+    }
+
+    #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+    pub(super) fn can_resume(&self, task: usize, pc: usize) -> bool {
+        self.continuation.consume(task, pc)
+    }
+
+    #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+    pub(super) fn trapped(&self, task: usize, pc: usize, syscall: usize, status: usize) {
+        self.continuation.trapped(task, pc, syscall, status);
+    }
+
     /// Recycle every directory after stopping the previous user context.
-    /// Each table is cleared when reused and resume_for flushes the old TLB.
+    /// Each table is cleared when reused and the next entry flushes the old TLB.
     #[cfg(feature = "la-firstcase")]
     pub fn clear(&mut self) {
+        self.changing();
         self.writes.reset(0, &mut self.tables[0].0);
         self.used = 1;
     }
@@ -149,6 +175,7 @@ impl<'a> AddressSpace<'a> {
         writable: bool,
         executable: bool,
     ) -> Result<(), MapError> {
+        self.changing();
         let pa = user_page_address(backing).ok_or(MapError::Address)?;
         if va == 0 || va >= USER_END || (va | pa as usize) & PAGE_MASK != 0 {
             return Err(MapError::Address);
@@ -192,6 +219,7 @@ impl<'a> AddressSpace<'a> {
     }
 
     fn user_leaf(&mut self, va: usize) -> Result<&mut u64, MapError> {
+        self.changing();
         if va == 0 || va >= USER_END || va & PAGE_MASK != 0 {
             return Err(MapError::Address);
         }
