@@ -716,6 +716,57 @@ fn execution_waits_for_the_last_writable_description_across_fork() {
 }
 
 #[test]
+fn exec_at_uses_the_open_inode_and_checks_close_on_exec_for_scripts() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    const PATH: usize = 0o10000000;
+    const CLOEXEC: usize = 0o2000000;
+    const EMPTY: usize = 0x1000;
+    let mut output = [0u8; 64];
+    let mut cache = None;
+    macro_rules! sys {
+        ($id:expr,$a:expr,$b:expr,$c:expr,$d:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $id, [$a, $b, $c, $d, 0, 0])
+        };
+    }
+    macro_rules! load {
+        ($fd:expr,$path:expr,$flags:expr) => {
+            files
+                .load_exec_at(&mut fs, ($fd, $flags), $path, &mut output, &mut cache)
+                .map(|v| v.0)
+        };
+    }
+    HostUser::store(0, b"/tmp/job\0").unwrap();
+    HostUser::store(32, b"/tmp\0").unwrap();
+    HostUser::store(64, b"ELF-one\0").unwrap();
+    HostUser::store(96, b"#!/bin/sh\n").unwrap();
+    assert_eq!(sys!(56, cwd, 0, 0o101, 0o755), 3);
+    assert_eq!(sys!(64, 3, 64, 7, 0), 7);
+    assert_eq!(sys!(57, 3, 0, 0, 0), 0);
+    assert_eq!(sys!(56, cwd, 0, PATH | CLOEXEC, 0), 3);
+    assert_eq!(sys!(56, cwd, 32, PATH | CLOEXEC, 0), 4);
+    assert_eq!(load!(4, "job", 0), Ok(7));
+    assert_eq!(load!(3, "job", 0), Err(-20));
+    assert_eq!(load!(3, "", 0), Err(-2));
+    assert_eq!(load!(99, "", EMPTY), Err(-9));
+    assert_eq!(load!(99, "/tmp/job", 0), Ok(7));
+    assert_eq!(load!(3, "", EMPTY), Ok(7));
+    assert_eq!(sys!(35, cwd, 0, 0, 0), 0);
+    assert_eq!(sys!(56, cwd, 0, 0o101, 0o755), 5);
+    assert_eq!(sys!(64, 5, 96, 10, 0), 10);
+    assert_eq!(sys!(57, 5, 0, 0, 0), 0);
+    assert_eq!(load!(3, "", EMPTY), Ok(7));
+    assert_eq!(&output[..7], b"ELF-one");
+    assert_eq!(load!(4, "job", 0), Err(-2));
+    assert_eq!(load!(4, "/tmp/job", 0), Ok(10));
+    assert_eq!(load!(4, "/tmp/job", 2), Err(-22));
+}
+
+#[test]
 fn exec_reads_complete_images_from_cwd_and_preserves_state_on_failure() {
     use vfs::User;
     let mut image = sample();
