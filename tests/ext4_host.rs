@@ -9859,3 +9859,49 @@ fn basic_ramdisk_fat32_mount_lifecycle_and_errors() {
         );
     });
 }
+
+#[test]
+fn overlay_exec_and_lease_denials_precede_copy_up() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.start_case(&mut fs, ext4::ROOT, Some("deny")).unwrap();
+    files.select_process(10).unwrap();
+    stage4_overlay(&mut |nr, args| files.syscall::<HostUser, _>(&mut fs, nr, args));
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($nr:expr,$args:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $nr, $args)
+        };
+    }
+    HostUser::store(480, b"/tmp/u/f\0").unwrap();
+    assert_eq!(call!(53, [cwd, 160, 0o755, 0, 0, 0]), 0);
+    let fd = call!(56, [cwd, 192, 0, 0, 0, 0]) as usize;
+    assert_eq!(call!(25, [fd, 1024, 0, 0, 0, 0]), 0);
+    let image = files.exec_identity(&mut fs, "/tmp/o/f").unwrap();
+    files.set_exec_identity(image, None);
+    let trunc = [cwd, 192, 0o5001, 0, 0, 0];
+    assert_eq!(call!(56, trunc), -26);
+    assert_eq!(call!(25, [fd, 1025, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 480, 512, 0, 0, 0]), -2);
+
+    let lower = files.exec_identity(&mut fs, "/tmp/l/f").unwrap();
+    files.set_exec_identity(lower, None);
+    assert_eq!(call!(56, trunc), -11);
+    assert_eq!(call!(79, [cwd, 480, 512, 0, 0, 0]), -2);
+    assert_eq!(call!(57, [fd, 0, 0, 0, 0, 0]), 0);
+
+    // Copy-up does not write the lower object. Both upper aliases must agree.
+    let writer = call!(56, [cwd, 192, 2, 0, 0, 0]);
+    assert!(writer >= 0);
+    assert!(matches!(files.exec_identity(&mut fs, "/tmp/u/f"), Err(-26)));
+    assert_eq!(call!(57, [writer as usize, 0, 0, 0, 0, 0]), 0);
+    let upper = files.exec_identity(&mut fs, "/tmp/u/f").unwrap();
+    files.set_exec_identity(lower, Some(upper));
+    assert_eq!(call!(56, trunc), -26);
+    assert_eq!(call!(45, [192, 0, 0, 0, 0, 0]), -26);
+    let mut buf = [0; 6];
+    assert_eq!(files.read_exec(&mut fs, "/tmp/o/f", &mut buf), Ok(6));
+    assert_eq!(&buf, b"abcdef");
+}

@@ -3406,6 +3406,7 @@ impl FileState {
             return Err(EINVAL);
         }
         self.check_mount_write(file.mount)?;
+        self.check_exec_write_access(inode)?;
         self.resize_node::<U, R>(fs, inode, size as u64)?;
         Ok(0)
     }
@@ -3991,12 +3992,6 @@ impl FileState {
         let wants_write = matches!(flags & 3, 1 | 2) || flags & O_TRUNC != 0;
         if overlay::contains(file.inode) && wants_write {
             self.overlay_check_writable(file.inode)?;
-            if file.is_file() && !created {
-                self.check_exec_write_access(file.inode)?;
-            }
-            if file.is_file() {
-                self.overlay_copy_up_file(fs, file.inode, flags & O_TRUNC != 0, U::realtime())?;
-            }
         } else if !writable_sysctl && file.inode < FIRST_INODE && wants_write {
             if !fat::contains(file.inode) || !self.mount.get_mut().writable() {
                 return Err(EROFS.into());
@@ -4004,11 +3999,6 @@ impl FileState {
             if file.mode & 0o222 == 0 {
                 return Err((-13).into()); // EACCES
             }
-            if file.is_file() && !created {
-                self.check_exec_write_access(file.inode)?;
-            }
-        } else if file.is_file() && !created && !writable_sysctl && wants_write {
-            self.check_exec_write_access(file.inode)?;
         }
         if file.mode & 0o170000 == 0o140000 {
             return Err(ENXIO.into());
@@ -4017,11 +4007,20 @@ impl FileState {
             return Err(EINVAL.into());
         }
         if file.is_file() && !created {
+            // Check the logical inode and any existing upper before notifying
+            // a lease holder. A blocked open must leave the lower untouched
+            // and must not publish a (possibly empty) upper on retry.
+            if wants_write && !writable_sysctl {
+                self.check_exec_write_access(file.inode)?;
+            }
             self.break_lease::<U>(
                 file.inode,
                 flags & (3 | O_TRUNC) != 0,
                 flags & O_NONBLOCK != 0,
             )?;
+        }
+        if wants_write && file.is_file() && overlay::contains(file.inode) {
+            self.overlay_copy_up_file(fs, file.inode, flags & O_TRUNC != 0, U::realtime())?;
         }
         if flags & O_TRUNC != 0 && !writable_sysctl && !created {
             self.resize_node::<U, R>(fs, file.inode, 0)?;
