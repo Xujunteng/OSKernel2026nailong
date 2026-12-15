@@ -230,6 +230,20 @@ impl Mount {
         Ok(false)
     }
 
+    pub(in super::super) fn check_rename_parent(
+        &self,
+        disk: &mut impl ReadAt,
+        src_vfs: u32,
+        new_parent_vfs: u32,
+    ) -> Result<()> {
+        let src_ino = to_ext2_ino(src_vfs)?;
+        let new_parent_ino = to_ext2_ino(new_parent_vfs)?;
+        if self.is_ancestor(disk, src_ino, new_parent_ino)? {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mkdir(
         &mut self,

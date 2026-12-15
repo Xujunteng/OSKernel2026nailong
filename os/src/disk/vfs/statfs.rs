@@ -62,10 +62,25 @@ impl FileState {
                 let mount = ovl.mount_for_inode(inode).ok_or(super::ENOENT)?;
                 (mount.id, mount.root, mount.upper_root, mount.read_only)
             };
-            let ram_root = self.ram.borrow().mount_root(upper_root);
-            let mut usage = self.ram.borrow().mount_usage(ram_root);
+            let (bsize, mut usage) = if ext2::contains(upper_root) {
+                let info = self.ext2_mount.borrow().statfs()?;
+                (
+                    info.block_size,
+                    ext4::SpaceUsage {
+                        blocks: info.blocks,
+                        free_blocks: info.free_blocks,
+                        available_blocks: info.avail_blocks,
+                        inodes: info.inodes,
+                        free_inodes: info.free_inodes,
+                        fsid: info.fsid,
+                    },
+                )
+            } else {
+                let ram_root = self.ram.borrow().mount_root(upper_root);
+                (4096, self.ram.borrow().mount_usage(ram_root))
+            };
             usage.fsid = (u64::from(mount_id) << 32) | u64::from(mount_root);
-            (0x794c_7630, 4096, usage, read_only)
+            (0x794c_7630, bsize, usage, read_only)
         } else if let Some(mount) = self.tmpfs_for(inode) {
             (
                 0x0102_1994,

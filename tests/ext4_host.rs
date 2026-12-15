@@ -11099,3 +11099,170 @@ fn stage4d_ext2_mount_vfs_syscalls_and_e2fsck() {
         String::from_utf8_lossy(&fsck.stderr)
     );
 }
+
+#[test]
+fn stage4e_overlay_on_ext2_copyup_whiteout_inotify_and_e2fsck() {
+    use std::process::Command;
+    use vfs::User;
+
+    let tmp_dir = std::path::PathBuf::from("build/c-stage4/ext2-4e");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let img_path = tmp_dir.join("ovl4e.img");
+    let _ = std::fs::remove_file(&img_path);
+    assert!(
+        Command::new("/usr/sbin/mke2fs")
+            .args(["-q", "-F", "-t", "ext2", "-b", "1024"])
+            .arg(&img_path)
+            .arg("2M")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let orig_bytes = std::fs::read(&img_path).unwrap();
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.attach_rtc(&mut fs, || Some([0; 36])).unwrap();
+    files
+        .start_case(&mut fs, ext4::ROOT, Some("stage4e_ovl_ext2"))
+        .unwrap();
+    files.select_process(2).unwrap();
+    let cwd = (-100isize) as usize;
+    let call = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<HostUser, _>(fs, id, args)
+    };
+
+    // Load ext2 into /dev/ram1 and mount on /tmp/e2.
+    HostUser::store(0, b"/dev/ram1\0").unwrap();
+    let rfd = call(&mut files, &mut fs, 56, [cwd, 0, 2, 0, 0, 0]) as usize;
+    let mut off = 0usize;
+    while off < orig_bytes.len() {
+        let chunk = (orig_bytes.len() - off).min(512);
+        HostUser::store(256, &orig_bytes[off..off + chunk]).unwrap();
+        assert_eq!(
+            call(&mut files, &mut fs, 64, [rfd, 256, chunk, 0, 0, 0]),
+            chunk as isize
+        );
+        off += chunk;
+    }
+    assert_eq!(call(&mut files, &mut fs, 57, [rfd, 0, 0, 0, 0, 0]), 0);
+
+    for d in [b"/tmp/e2\0".as_slice(), b"/tmp/ram_work\0"] {
+        HostUser::store(0, d).unwrap();
+        assert_eq!(call(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    }
+    HostUser::store(0, b"/dev/ram1\0").unwrap();
+    HostUser::store(32, b"/tmp/e2\0").unwrap();
+    HostUser::store(64, b"ext2\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 32, 64, 0, 0, 0]), 0);
+
+    for d in [
+        b"/tmp/e2/lower\0".as_slice(),
+        b"/tmp/e2/lower/sub\0",
+        b"/tmp/e2/upper\0",
+        b"/tmp/e2/work\0",
+        b"/tmp/e2/ovl\0",
+    ] {
+        HostUser::store(0, d).unwrap();
+        assert_eq!(call(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    }
+    // Populate lower files on ext2.
+    for (p, data) in [
+        (
+            b"/tmp/e2/lower/base.txt\0".as_slice(),
+            b"LOWER_BASE".as_slice(),
+        ),
+        (b"/tmp/e2/lower/sub/f.txt\0", b"SUB_DATA"),
+        (b"/tmp/e2/lower/rm_me.txt\0", b"DELETE_ME"),
+    ] {
+        HostUser::store(0, p).unwrap();
+        let fd = call(&mut files, &mut fs, 56, [cwd, 0, 0x40 | 2, 0o644, 0, 0]) as usize;
+        HostUser::store(64, data).unwrap();
+        assert_eq!(
+            call(&mut files, &mut fs, 64, [fd, 64, data.len(), 0, 0, 0]),
+            data.len() as isize
+        );
+        assert_eq!(call(&mut files, &mut fs, 57, [fd, 0, 0, 0, 0, 0]), 0);
+    }
+
+    // Mismatched upperdir(ext2) + workdir(ram) MUST fail EINVAL (-22).
+    HostUser::store(0, b"overlay\0").unwrap();
+    HostUser::store(16, b"/tmp/e2/ovl\0").unwrap();
+    HostUser::store(
+        64,
+        b"lowerdir=/tmp/e2/lower,upperdir=/tmp/e2/upper,workdir=/tmp/ram_work\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 64, 0]), -22);
+
+    // Mount overlay with lower/upper/work all on ext2!
+    HostUser::store(
+        64,
+        b"lowerdir=/tmp/e2/lower,upperdir=/tmp/e2/upper,workdir=/tmp/e2/work\0",
+    )
+    .unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 16, 0, 0, 64, 0]), 0);
+
+    // Watch ovl/base.txt -> drop_caches=2 -> chmod copy-up -> write -> check events.
+    let ifd = call(&mut files, &mut fs, 26, [0o4000, 0, 0, 0, 0, 0]) as usize;
+    HostUser::store(160, b"/tmp/e2/ovl/base.txt\0").unwrap();
+    let wd = call(&mut files, &mut fs, 27, [ifd, 160, 0x002e, 0, 0, 0]) as i32; // MODIFY|ATTRIB|CLOSE_WRITE|OPEN
+    assert!(wd > 0);
+    HostUser::store(0, b"/proc/sys/vm/drop_caches\0").unwrap();
+    let dc = call(&mut files, &mut fs, 56, [cwd, 0, 1, 0, 0, 0]) as usize;
+    HostUser::store(32, b"2\n").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 64, [dc, 32, 2, 0, 0, 0]), 2);
+    assert_eq!(call(&mut files, &mut fs, 57, [dc, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 53, [cwd, 160, 0o600, 0, 0, 0]), 0);
+    let fd = call(&mut files, &mut fs, 56, [cwd, 160, 2, 0, 0, 0]) as usize;
+    HostUser::store(200, b"UPPER").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 64, [fd, 200, 5, 0, 0, 0]), 5);
+    assert_eq!(call(&mut files, &mut fs, 57, [fd, 0, 0, 0, 0, 0]), 0);
+    assert!(call(&mut files, &mut fs, 63, [ifd, 512, 512, 0, 0, 0]) >= 64);
+    assert_eq!(call(&mut files, &mut fs, 57, [ifd, 0, 0, 0, 0, 0]), 0);
+
+    // Open rm_me.txt, unlink (creates ext2 whiteout), still readable via open fd, lower intact.
+    HostUser::store(0, b"/tmp/e2/ovl/rm_me.txt\0").unwrap();
+    let ufd = call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(call(&mut files, &mut fs, 35, [cwd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 79, [cwd, 0, 256, 0, 0, 0]), -2); // ENOENT (whiteout)
+    assert_eq!(call(&mut files, &mut fs, 63, [ufd, 256, 9, 0, 0, 0]), 9);
+    let mut rbuf = [0u8; 9];
+    HostUser::load(256, &mut rbuf).unwrap();
+    assert_eq!(&rbuf, b"DELETE_ME");
+    assert_eq!(call(&mut files, &mut fs, 57, [ufd, 0, 0, 0, 0, 0]), 0);
+
+    // Unmount overlay then ext2, verify e2fsck -n -f == 0!
+    HostUser::store(0, b"/tmp/e2/ovl\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(0, b"/tmp/e2\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [0, 0, 0, 0, 0, 0]), 0);
+
+    HostUser::store(0, b"/dev/ram1\0").unwrap();
+    let rfd2 = call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]) as usize;
+    let mut out_bytes = vec![0u8; orig_bytes.len()];
+    let mut pos = 0usize;
+    while pos < out_bytes.len() {
+        let chunk = (out_bytes.len() - pos).min(512);
+        assert_eq!(
+            call(&mut files, &mut fs, 63, [rfd2, 256, chunk, 0, 0, 0]),
+            chunk as isize
+        );
+        HostUser::load(256, &mut out_bytes[pos..pos + chunk]).unwrap();
+        pos += chunk;
+    }
+    assert_eq!(call(&mut files, &mut fs, 57, [rfd2, 0, 0, 0, 0, 0]), 0);
+    std::fs::write(&img_path, &out_bytes).unwrap();
+    let fsck = Command::new("/usr/sbin/e2fsck")
+        .args(["-n", "-f"])
+        .arg(&img_path)
+        .output()
+        .unwrap();
+    assert!(
+        fsck.status.success(),
+        "e2fsck -n -f failed after 4E overlay-on-ext2 ops:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fsck.stdout),
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+}

@@ -133,12 +133,32 @@ impl FileState {
         } else {
             node.inode
         };
-        let updates = values.map(|(seconds, nanos)| match nanos {
-            NOW => Some(now),
-            OMIT => None,
-            _ => Some((seconds, nanos as u32)),
-        });
-        self.ram.borrow_mut().set_times(target_ram, updates, now)?;
+        if super::ext2::contains(target_ram) {
+            let atime = match values[0] {
+                (_, NOW) => Some(now.0),
+                (_, OMIT) => None,
+                (sec, _) => Some(sec),
+            };
+            let mtime = match values[1] {
+                (_, NOW) => Some(now.0),
+                (_, OMIT) => None,
+                (sec, _) => Some(sec),
+            };
+            self.ext2_mount.borrow_mut().set_times(
+                &mut self.ext2_media()?,
+                target_ram,
+                atime,
+                mtime,
+                now.0,
+            )?;
+        } else {
+            let updates = values.map(|(seconds, nanos)| match nanos {
+                NOW => Some(now),
+                OMIT => None,
+                _ => Some((seconds, nanos as u32)),
+            });
+            self.ram.borrow_mut().set_times(target_ram, updates, now)?;
+        }
         self.notify_ram_inode(node.inode, super::inotify::IN_ATTRIB, node.is_directory());
         Ok(0)
     }

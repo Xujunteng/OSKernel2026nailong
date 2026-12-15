@@ -239,14 +239,29 @@ impl FileState {
             }
             meta.inode
         };
-        self.ram.borrow_mut().set_xattr(
-            target_ram,
-            name,
-            &value,
-            flags == XATTR_CREATE,
-            flags == XATTR_REPLACE,
-            U::realtime(),
-        )?;
+        if super::ext2::contains(target_ram) {
+            if ns == Namespace::User && !self.ext2_mount.borrow().user_xattr() {
+                return Err(EOPNOTSUPP);
+            }
+            self.ext2_mount.borrow_mut().set_xattr(
+                &mut self.ext2_media()?,
+                target_ram,
+                name,
+                &value,
+                flags == XATTR_CREATE,
+                flags == XATTR_REPLACE,
+                U::realtime().map_or(0, |t| t.0),
+            )?;
+        } else {
+            self.ram.borrow_mut().set_xattr(
+                target_ram,
+                name,
+                &value,
+                flags == XATTR_CREATE,
+                flags == XATTR_REPLACE,
+                U::realtime(),
+            )?;
+        }
         self.notify_ram_inode(meta.inode, super::inotify::IN_ATTRIB, meta.is_directory());
         Ok(0)
     }
@@ -483,9 +498,21 @@ impl FileState {
             }
             meta.inode
         };
-        self.ram
-            .borrow_mut()
-            .remove_xattr(target_ram, name, U::realtime())?;
+        if super::ext2::contains(target_ram) {
+            if ns == Namespace::User && !self.ext2_mount.borrow().user_xattr() {
+                return Err(EOPNOTSUPP);
+            }
+            self.ext2_mount.borrow_mut().remove_xattr(
+                &mut self.ext2_media()?,
+                target_ram,
+                name,
+                U::realtime().map_or(0, |t| t.0),
+            )?;
+        } else {
+            self.ram
+                .borrow_mut()
+                .remove_xattr(target_ram, name, U::realtime())?;
+        }
         self.notify_ram_inode(meta.inode, super::inotify::IN_ATTRIB, meta.is_directory());
         Ok(0)
     }

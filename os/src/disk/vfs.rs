@@ -3262,6 +3262,18 @@ impl FileState {
         } else {
             inode
         };
+        if ext2::contains(inode) {
+            if let Ok(mut disk) = self.ext2_media() {
+                let _ = self.ext2_mount.borrow_mut().chown(
+                    &mut disk,
+                    inode,
+                    self.credentials.uid.fs,
+                    gid,
+                    0,
+                );
+            }
+            return;
+        }
         self.ram
             .borrow_mut()
             .initialize_owner(inode, self.credentials.uid.fs, gid);
@@ -4016,13 +4028,25 @@ impl FileState {
                 } else {
                     dir.inode
                 };
-                let inode = self.ram.borrow_mut().add_tmpfile(
-                    parent,
-                    mode,
-                    flags & O_EXCL == 0,
-                    U::realtime(),
-                )?;
-                self.assign_owner(inode, gid);
+                let inode = if ext2::contains(parent) {
+                    self.ext2_mount.borrow_mut().create_tmpfile(
+                        &mut self.ext2_media()?,
+                        parent,
+                        mode,
+                        self.credentials.uid.fs,
+                        gid,
+                        U::realtime().map_or(0, |t| t.0),
+                    )?
+                } else {
+                    let inode = self.ram.borrow_mut().add_tmpfile(
+                        parent,
+                        mode,
+                        flags & O_EXCL == 0,
+                        U::realtime(),
+                    )?;
+                    self.assign_owner(inode, gid);
+                    inode
+                };
                 if overlay::contains(dir.inode) {
                     self.overlay_tmpfile(dir.inode, inode)?
                 } else {

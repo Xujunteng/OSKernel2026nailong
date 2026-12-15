@@ -143,7 +143,29 @@ impl FileState {
             }
             node.inode
         };
-        if let Some((uid, gid)) = owner {
+        if super::ext2::contains(target_ram) {
+            let sec = now.map_or(0, |t| t.0);
+            if let Some((uid, gid)) = owner {
+                self.ext2_mount.borrow_mut().chown(
+                    &mut self.ext2_media()?,
+                    target_ram,
+                    uid,
+                    gid,
+                    sec,
+                )?;
+            } else {
+                let mut mode = if id == 52 { path } else { third };
+                if !self.in_group(node.gid) && !self.credentials.capable(CAP_FSETID) {
+                    mode &= !0o2000;
+                }
+                self.ext2_mount.borrow_mut().chmod(
+                    &mut self.ext2_media()?,
+                    target_ram,
+                    mode as u16,
+                    sec,
+                )?;
+            }
+        } else if let Some((uid, gid)) = owner {
             self.ram.borrow_mut().chown(target_ram, uid, gid, now)?;
         } else {
             let mut mode = if id == 52 { path } else { third };
