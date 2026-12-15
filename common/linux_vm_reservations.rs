@@ -12,10 +12,14 @@ use core::ops::Range;
 #[cfg(target_arch = "loongarch64")]
 pub(super) const START: usize = 1 << 38;
 #[cfg(not(target_arch = "loongarch64"))]
-pub(super) const START: usize = 255 << 30;
-pub(super) const SIZE: usize = 512 << 20;
+pub(super) const START: usize = 254 << 30;
+// Keep the complete window inside a single aligned 1 GiB directory.
+// A libc arena reservation and private guarded stacks share this window.
+pub(super) const SIZE: usize = 1 << 30;
 const END: usize = START + SIZE;
-const CAPACITY: usize = 64;
+// Each live stack normally needs a guard and an accessible span, in
+// addition to the allocator's arena boundaries. Keep a hard per-VM bound.
+const CAPACITY: usize = 320;
 
 #[derive(Clone, Copy)]
 struct Span {

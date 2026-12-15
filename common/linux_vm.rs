@@ -378,7 +378,8 @@ impl VmLayout {
         let fallback = sparse
             && !fixed
             && flags & MAP_DENYWRITE == 0
-            && ((prot == 1 && flags & MAP_STACK == 0) || (prot == 0 && flags & MAP_STACK != 0));
+            && ((prot == 1 && flags & MAP_STACK == 0)
+                || (prot == 0 && (flags & MAP_STACK != 0 || (addr == 0 && count >= HEAP_PAGES))));
         let capacity = self.limit - HEAP_PAGES;
         if (sparse && fixed && addr >= reservations::START)
             || (sparse && !fixed && prot == 0 && count >= capacity)
@@ -441,14 +442,22 @@ impl VmLayout {
             };
             page
         };
+        // Libcs can reserve a guard and a stack with a single PROT_NONE
+        // request without MAP_STACK. Leave half of the low arena for
+        // writable allocations once large reservations would crowd them out.
         // dlopen and file mappings still need the ordinary arena. Avoid
         // spending its last contiguous tail on an unhinted guard stack.
-        // Leave at most one stack (capped at 1 MiB) when sparse placement
+        // Preserve a smaller margin for small stacks when sparse placement
         // succeeds. A full sparse arena must not prevent using a low hole.
         if fallback
             && prot == 0
             && addr == 0
-            && self.limit - start - count < count.min((1 << 20) / PAGE)
+            && self.limit - start - count
+                < if count >= HEAP_PAGES {
+                    capacity / 2
+                } else {
+                    count
+                }
         {
             // Fresh non-fixed PROT_NONE reservations never install a leaf.
             let high = self.map_sparse(args, count, |_, _, _| Err(ENOMEM));
@@ -803,6 +812,35 @@ mod tests {
         let mut huge = read;
         huge[1] = reservations::SIZE + 1;
         assert_eq!(vm.mmap(huge, |_, _, _| panic!()), ENOMEM);
+    }
+
+    #[test]
+    fn unhinted_private_guards_can_coexist_with_allocator_arenas() {
+        let mut vm = VmLayout::new(BASE);
+        let flags = MAP_ANONYMOUS | MAP_PRIVATE;
+        let arena = [0, 64 << 20, 0, flags | MAP_NORESERVE, usize::MAX, 0];
+        for _ in 0..8 {
+            let a = vm.mmap(arena, |_, _, _| panic!());
+            assert!(a > 0);
+            assert_eq!(vm.mprotect(a as usize, PAGE, 3, |_, _| Ok(())), 0);
+        }
+        for i in 0..144 {
+            let size = (2 << 20) + PAGE;
+            let stack = [
+                0,
+                size,
+                0,
+                flags | if i % 2 == 0 { MAP_STACK } else { 0 },
+                usize::MAX,
+                0,
+            ];
+            let a = vm.mmap(stack, |_, _, _| panic!());
+            assert!(a > 0);
+            let a = a as usize;
+            assert_eq!(vm.mprotect(a + PAGE, size - PAGE, 3, |_, _| Ok(())), 0);
+            assert_eq!(vm.page_prot(a), Some(0));
+            assert_eq!(vm.page_prot(a + PAGE), Some(3));
+        }
     }
 
     #[test]
