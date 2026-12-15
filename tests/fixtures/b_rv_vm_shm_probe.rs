@@ -215,6 +215,31 @@ fn large_reservations() {
     }
 }
 
+fn prefault_anonymous() {
+    const POPULATE: usize = 0x8000;
+    const NONBLOCK: usize = 0x10000;
+    let len = 16 << 20;
+    let flags = PRIVATE_ANON | POPULATE;
+    let addr = sys(222, [0, len, 1, flags, usize::MAX, 0]);
+    check(addr > 0, 121);
+    let a = addr as usize;
+    for offset in (0..len).step_by(PAGE) {
+        check(read_word(a + offset) == 0, 122);
+    }
+    protect(a, 3);
+    write_word(a, 71);
+    check(read_word(a + PAGE) == 0 && read_word(a) == 71, 123);
+    check(sys(215, [a, len, 0, 0, 0, 0]) == 0, 124);
+    for option in [0, NONBLOCK] {
+        let addr = sys(222, [0, 2 * PAGE, 3, flags | option, usize::MAX, 0]);
+        check(addr > 0, 125);
+        let a = addr as usize;
+        write_word(a + PAGE, 42);
+        check(read_word(a) == 0 && read_word(a + PAGE) == 42, 126);
+        check(sys(215, [a, 2 * PAGE, 0, 0, 0, 0]) == 0, 127);
+    }
+}
+
 fn private_mapping() {
     let bytes = 40 << 20;
     let base = sys(222, [0, bytes, 3, PRIVATE_ANON, usize::MAX, 0]);
@@ -524,6 +549,7 @@ extern "C" fn run(stack: *const usize) -> ! {
     }
     #[cfg(target_arch = "riscv64")]
     image_fork();
+    prefault_anonymous();
     large_reservations();
     private_mapping();
     shared_mapping();

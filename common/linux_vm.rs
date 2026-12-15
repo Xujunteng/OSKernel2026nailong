@@ -46,6 +46,17 @@ const MAP_DENYWRITE: usize = 0x0800;
 const MAP_STACK: usize = 0x2_0000;
 // Private anonymous writes already allocate frames on demand. There is no swap.
 const MAP_NORESERVE: usize = 0x4000;
+const MAP_POPULATE: usize = 0x8000;
+const MAP_NONBLOCK: usize = 0x1_0000;
+
+/// Prefaulting is best effort and must never change the success of mmap.
+/// Only private anonymous ranges have this backend support. MAP_NONBLOCK
+/// suppresses prefaulting, and PROT_NONE must stay inaccessible.
+pub fn populate_private(flags: usize, prot: u8) -> bool {
+    prot != 0
+        && flags & (3 | MAP_ANONYMOUS | MAP_POPULATE | MAP_NONBLOCK)
+            == MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE
+}
 
 /// Validate mprotect arguments and round the end up to the last affected page.
 pub fn protect_range(addr: usize, length: usize, prot: usize) -> Result<Range<usize>, isize> {
@@ -271,7 +282,11 @@ impl VmLayout {
             | MAP_FIXED_NOREPLACE
             | MAP_DENYWRITE
             | MAP_STACK
-            | if private_anon { MAP_NORESERVE } else { 0 };
+            | if private_anon {
+                MAP_NORESERVE | MAP_POPULATE | MAP_NONBLOCK
+            } else {
+                0
+            };
         if flags & !supported != 0 {
             return EOPNOTSUPP;
         }
@@ -505,6 +520,35 @@ mod tests {
     const BASE: usize = 0x0040_0000;
     fn args(addr: usize, len: usize, flags: usize) -> [usize; 6] {
         [addr, len, 3, flags | MAP_ANONYMOUS, usize::MAX, 0]
+    }
+
+    #[test]
+    fn private_population_preserves_protection_and_checks_other_flags() {
+        let mut vm = VmLayout::new(BASE);
+        let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE;
+        let mut request = [0, 2 * PAGE - 1, 1, flags, usize::MAX, 0];
+        let a = vm.mmap(request, |range, prot, file| {
+            assert_eq!(range.len(), 2 * PAGE);
+            assert_eq!(prot, 1);
+            assert!(file.is_none());
+            Ok(())
+        });
+        assert!(a > 0);
+        assert_eq!(vm.page_prot(a as usize + PAGE), Some(1));
+        assert!(populate_private(flags, 1));
+        assert!(populate_private(flags | MAP_NORESERVE, 3));
+        assert!(!populate_private(flags, 0));
+        assert!(!populate_private(flags | MAP_NONBLOCK, 3));
+        request[3] |= MAP_NONBLOCK;
+        assert!(vm.mmap(request, |_, _, _| Ok(())) > a);
+        for unsupported in [
+            MAP_PRIVATE | MAP_POPULATE,
+            MAP_SHARED | MAP_ANONYMOUS | MAP_POPULATE,
+            flags | 0x400,
+        ] {
+            request[3] = unsupported;
+            assert_eq!(vm.mmap(request, |_, _, _| panic!()), EOPNOTSUPP);
+        }
     }
 
     #[test]

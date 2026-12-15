@@ -2,7 +2,7 @@
 //! Physical backing for the disk suite's heap, anonymous VMAs and mapped files.
 use super::linux_vm::{
     ARENA_PAGES, FileMapping, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, PAGE,
-    VmLayout, protect_range, sync_mapped_range,
+    VmLayout, populate_private, protect_range, sync_mapped_range,
 };
 use super::sysv_shm::{Attachment, SegmentPage};
 use super::{FrameTracker, PTEFlags, PageTable, PhysPageNum, VirtAddr, frame_alloc};
@@ -393,8 +393,15 @@ impl UserPages {
             if replacing {
                 self.remove(table, range.clone());
             }
+            // Readable private mappings already have present zero leaves.
+            // Eagerly break COW for writable pages until the first shortage.
+            let mut prefault = prot & 2 != 0 && populate_private(flags, prot);
             for addr in range.step_by(PAGE) {
-                table.map_private_zero(VirtAddr::from(addr).floor(), prot);
+                let vpn = VirtAddr::from(addr).floor();
+                table.map_private_zero(vpn, prot);
+                if prefault {
+                    prefault = table.prefault_private_write(vpn);
+                }
             }
             return Ok(());
         }

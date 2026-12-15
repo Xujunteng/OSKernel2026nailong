@@ -7,7 +7,9 @@ use super::SuiteFiles;
 use super::suite_process::LIMIT;
 use crate::la::mm::{AddressSpace, PAGE_SIZE};
 use crate::la_user_elf::{VM_BASE as BASE, VM_BYTES};
-use crate::linux_vm::{ARENA_PAGES, MAP_SHARED, PAGE, VmLayout, sync_mapped_range};
+use crate::linux_vm::{
+    ARENA_PAGES, MAP_SHARED, PAGE, VmLayout, populate_private, sync_mapped_range,
+};
 use crate::vfs::{FileIdentity, FilePage, FileState, MappingSource};
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -907,7 +909,7 @@ pub(super) fn syscall(
             refs: &mut vm.refs,
             shm: &mut vm.shm,
         };
-        match id {
+        let result = match id {
             214 => layout.brk(args[0], |r, p| {
                 pages.replace(r.clone(), p, false, &mut frames, space, files.descriptors)?;
                 locks.remove(r);
@@ -963,7 +965,20 @@ pub(super) fn syscall(
                 pages.protect(range, prot, &frames, space)
             }),
             _ => unreachable!(),
+        };
+        if id == 222 && result >= 0 && populate_private(args[3], args[2] as u8) {
+            // Commit the layout before prefaulting. A resource shortage
+            // leaves the remaining pages available for ordinary demand faults.
+            let first = (result as usize - BASE) / PAGE;
+            let write = args[2] & 2 != 0;
+            for index in first..first + args[1].div_ceil(PAGE) {
+                if vm.materialize(index, write).is_none() {
+                    break;
+                }
+                vm.install_page(index, space);
+            }
         }
+        result
     })
 }
 
