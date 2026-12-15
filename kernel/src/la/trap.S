@@ -293,6 +293,34 @@ __la_data_access:
     bne     $t0, $t1, .Lguard_fill
     ld.b    $t0, $sp, -97
     bne     $t0, $t1, .Lguard_bad
+    # Compare before advancing. A signed word match must retain its address.
+    addi.d  $t0, $sp, -256
+    li.w    $t1, 7
+    st.w    $t1, $t0, 0
+    st.w    $t1, $t0, 4
+    st.w    $t1, $t0, 8
+    li.w    $t1, -1
+    st.w    $t1, $t0, 12
+    st.w    $zero, $t0, 16
+    b       .Lguard_load
+.Lguard_advance:
+    addi.d  $t0, $t0, 4
+.Lguard_load:
+    ldptr.w $ra, $t0, 0
+    beqz    $ra, .Lguard_bad
+    bne     $ra, $t1, .Lguard_advance
+    addi.d  $t1, $sp, -244
+    bne     $t0, $t1, .Lguard_bad
+    # Compare after advancing. The terminating zero must advance exactly once.
+    addi.d  $t0, $sp, -256
+    li.w    $t1, 8
+.Lguard_scan:
+    ldptr.w $ra, $t0, 0
+    beq     $ra, $t1, .Lguard_bad
+    addi.d  $t0, $t0, 4
+    bnez    $ra, .Lguard_scan
+    addi.d  $t1, $sp, -236
+    bne     $t0, $t1, .Lguard_bad
     li.w    $t0, 8
 .Lguard_unsigned:
     st.w    $t0, $sp, -64

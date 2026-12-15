@@ -128,9 +128,114 @@ pub(crate) fn byte_loop(
     })
 }
 
+/// Fold complete iterations of a word scan. The two comparisons test for
+/// zero and an invariant register, in either order. Stop *before* the first
+/// matching load so the scalar path handles its exact branch and pointer.
+/// Each completed cycle returns to the same load after four instructions.
+pub(crate) fn scan(
+    code: &[u32],
+    pc: usize,
+    regs: &mut [usize; 32],
+    data: &[u32],
+    budget: usize,
+    mut pending: impl FnMut() -> bool,
+) -> usize {
+    let Some(&[load, cmp, third, ..]) = code.get(pc..) else {
+        return 0;
+    };
+    let value = load & 31;
+    let base = (load >> 5) & 31;
+    if load & !0x3ff != 0x2400_0000
+        || value == 0
+        || base == 0
+        || value == base
+        || (cmp >> 5) & 31 != value
+    {
+        return 0;
+    }
+    let inc = 0x02c0_1000 | (base << 5) | base;
+    let key = match cmp >> 26 {
+        // ADDI.D; LDPTR.W; BEQZ; BNE back to ADDI.D
+        0x10 if pc > 0 && code[pc - 1] == inc && third & !31 == (0x5fff_f400 | value << 5) => {
+            third & 31
+        }
+        // LDPTR.W; BEQ; ADDI.D; BNEZ back to LDPTR.W
+        0x16 if third == inc && code.get(pc + 3) == Some(&(0x47ff_f41f | value << 5)) => cmp & 31,
+        _ => return 0,
+    };
+    if key == base || key == value {
+        return 0;
+    }
+    let target = regs[key as usize];
+    let mut done = 0;
+    for &word in data.iter().take(budget / 4) {
+        if done & 15 == 0 && pending() {
+            break;
+        }
+        let word = word as i32 as usize;
+        if word == 0 || word == target {
+            break;
+        }
+        regs[value as usize] = word;
+        done += 4;
+    }
+    regs[base as usize] = regs[base as usize].wrapping_add(done);
+    done
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_preserves_the_stop_iteration_and_sign_extension() {
+        let code = [0x02c0_12f7, 0x2400_02ec, 0x4000_1180, 0x5fff_f585];
+        let mut r = [0; 32];
+        r[23] = 0x1000;
+        r[5] = 7;
+        let words = [1, 2, 3, u32::MAX, 7, 0];
+        let mut polls = 0;
+        assert_eq!(
+            scan(&code, 1, &mut r, &words, 100, || {
+                polls += 1;
+                polls > 1
+            }),
+            16
+        );
+        assert_eq!(r[12], usize::MAX);
+        assert_eq!(r[23], 0x1010);
+        let saved = r;
+        assert_eq!(scan(&code, 1, &mut r, &words[4..], 100, || false), 0);
+        assert_eq!(r, saved);
+        assert_eq!(scan(&code, 1, &mut r, &words[5..], 100, || false), 0);
+        assert_eq!(r, saved);
+    }
+
+    #[test]
+    fn scan_checks_aliases_page_and_instruction_budget() {
+        let code = [0x2400_008c, 0x5800_1185, 0x02c0_1084, 0x47ff_f59f];
+        let mut r = [0; 32];
+        r[5] = usize::MAX;
+        let words = [9, 10, 11, u32::MAX];
+        assert_eq!(scan(&code, 0, &mut r, &words, 11, || false), 8);
+        assert_eq!(r[4], 8);
+        assert_eq!(r[12], 10);
+        assert_eq!(scan(&code, 0, &mut r, &words[2..], 100, || false), 4);
+        assert_eq!(scan(&code, 0, &mut r, &words[..2], 100, || false), 8);
+        let saved = r;
+        for (slot, bad) in [
+            (0, 0x2400_0084),
+            (1, 0x5800_1184),
+            (2, 0x02c0_0c84),
+            (3, 0x47ff_f19f),
+        ] {
+            let mut changed = code;
+            changed[slot] = bad;
+            assert_eq!(scan(&changed, 0, &mut r, &words, 100, || false), 0);
+        }
+        assert_eq!(scan(&code[..3], 0, &mut r, &words, 100, || false), 0);
+        assert_eq!(r, saved);
+    }
 
     #[test]
     fn byte_loop_stops_at_timer_budget_page_and_limit() {

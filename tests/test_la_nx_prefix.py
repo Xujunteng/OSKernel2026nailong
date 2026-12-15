@@ -22,13 +22,13 @@ def log():
 
 
 class PrefixTests(unittest.TestCase):
-    def parse(self, raw):
+    def parse(self, raw, **kwargs):
         def score(_, name, payload):
             return [{"name": name, "pass": 1, "total": 1},
                     {"name": "second", "pass": int(b"ok" in payload) + 1, "all": 2}]
 
         with patch.object(nx, "score", score):
-            return nx.parse(raw, None)
+            return nx.parse(raw, None, **kwargs)
 
     def test_compare_is_per_script_and_ignores_later_groups(self):
         old = self.parse(log())
@@ -61,3 +61,43 @@ class PrefixTests(unittest.TestCase):
                     log().replace(b"readonly=true", b"readonly=false")):
             with self.assertRaises(ValueError):
                 self.parse(raw)
+
+    def test_timeout_details_are_per_entry_and_do_not_change_scores(self):
+        marker = b"#### OS COMP TEST GROUP START libctest-musl ####"
+        body = b"""
+========== START entry-static.exe one ==========
+src/functional/one.c:28: first error
+src/functional/one.c:30: second error
+[la-signal] terminate pid=3
+FAIL one [timed out]
+========== END entry-static.exe one ==========
+========== START entry-dynamic.exe one ==========
+[la-signal] wait4 parent=2
+FAIL one [timed out]
+========== END entry-dynamic.exe one ==========
+"""
+        raw = log().replace(marker, marker + body)
+        plain = self.parse(raw)
+        details = self.parse(raw, explain_timeouts=True)
+        self.assertFalse(nx.compare(plain, details))
+        self.assertNotIn("timeouts", plain["libctest-musl"])
+        self.assertEqual(details["libctest-musl"]["timeouts"], [
+            {"entry": "static", "case": "one", "diagnostics": 2,
+             "first": "src/functional/one.c:28: first error"},
+            {"entry": "dynamic", "case": "one", "diagnostics": 0, "first": None},
+        ])
+        self.assertEqual(details["libctest-glibc"]["timeouts"], [])
+        self.assertNotIn("timeouts", details["basic-musl"])
+
+    def test_mismatched_or_unframed_timeouts_are_not_attributed(self):
+        body = b"""FAIL one [timed out]
+========== START entry-static.exe one ==========
+FAIL some_other [timed out]
+========== END entry-static.exe one ==========
+========== START entry-dynamic.exe two ==========
+FAIL two [timed out]
+========== END entry-static.exe two ==========
+========== START entry-static.exe three ==========
+FAIL three [timed out]
+"""
+        self.assertEqual(nx.timeout_details(body), [])

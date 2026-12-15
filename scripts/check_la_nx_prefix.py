@@ -16,7 +16,33 @@ EVENT = re.compile(rb"^\[contest\] (running|finished) (/[^:\n]+)(?:: (.*))?$", r
 BOUNDARY = b"[contest] running /musl/iozone_testcode.sh\n"
 
 
-def parse(raw, judge):
+def timeout_details(payload):
+    """Attribute source diagnostics only inside matching, complete case markers."""
+    rows = []
+    active = None
+    for line in payload.splitlines():
+        event = re.fullmatch(rb"========== (START|END) entry-(static|dynamic)\.exe (\S+) ==========", line)
+        if event:
+            kind, entry, case = event.groups()
+            if kind == b"START":
+                active = (entry, case)
+                count, first, timed_out = 0, None, False
+            else:
+                if active == (entry, case) and timed_out:
+                    rows.append({"entry": entry.decode(), "case": case.decode(errors="replace"),
+                                 "diagnostics": count, "first": first})
+                active = None
+        elif active and not timed_out:
+            if line == b"FAIL " + active[1] + b" [timed out]":
+                timed_out = True
+            elif re.match(rb"src/[^:]+\.c:\d+:", line):
+                count += 1
+                if first is None:
+                    first = line[:256].decode(errors="replace")
+    return rows
+
+
+def parse(raw, judge, *, explain_timeouts=False):
     raw = raw.replace(b"\r", b"")
     data, boundary, _ = raw.partition(b"\n" + BOUNDARY)
     data += b"\n"
@@ -49,6 +75,8 @@ def parse(raw, judge):
             "passed": passed, "total": len(items),
             "faults": re.findall(r"user fault ecode=(\d+)", payload.decode(errors="replace")),
         }
+        if explain_timeouts and group == "libctest":
+            results[name]["timeouts"] = timeout_details(payload)
     return results
 
 
@@ -72,11 +100,14 @@ def compare(baseline, candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--judge", type=Path, required=True)
+    parser.add_argument("--explain-timeouts", action="store_true",
+                        help="include source diagnostics before libctest timeouts")
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
     args = parser.parse_args()
     judge = verify_judge(args.judge)
-    old, new = (parse(p.read_bytes(), judge) for p in (args.baseline, args.candidate))
+    old, new = (parse(p.read_bytes(), judge, explain_timeouts=args.explain_timeouts)
+                for p in (args.baseline, args.candidate))
     failures = compare(old, new)
     print(json.dumps({"baseline": old, "candidate": new, "failures": failures}, indent=2))
     return int(bool(failures))

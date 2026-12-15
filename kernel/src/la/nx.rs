@@ -153,7 +153,8 @@ pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u
         // Keep read and write translations separate (NR / dirty / COW).
         let mut pages = [None; 2];
         const BUDGET: usize = 1024;
-        for i in 1..BUDGET {
+        let mut i = 1;
+        while i < BUDGET {
             if (ctx.pc ^ origin) >= PAGE_SIZE || (i % 16 == 0 && timer_pending()) {
                 break;
             }
@@ -165,6 +166,7 @@ pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u
                     break;
                 };
                 ctx.pc = pc;
+                i += 1;
                 continue;
             }
             let Some(next) = decode(insn, &ctx.regs) else {
@@ -186,6 +188,34 @@ pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u
                     base
                 }
             };
+            if insn & !0x3ff == 0x2400_0000 && offset.is_multiple_of(4) {
+                // SAFETY: both pages are pinned and read-only during this
+                // operation. Never inspect words past either page boundary.
+                let (text, data) = unsafe {
+                    (
+                        core::slice::from_raw_parts(code.as_ptr().cast::<u32>(), PAGE_SIZE / 4),
+                        core::slice::from_raw_parts(
+                            ptr.as_ptr().add(offset).cast::<u32>(),
+                            (PAGE_SIZE - offset) / 4,
+                        ),
+                    )
+                };
+                let steps = nx_step::scan(
+                    text,
+                    ctx.pc % PAGE_SIZE / 4,
+                    &mut ctx.regs,
+                    data,
+                    BUDGET - i,
+                    timer_pending,
+                );
+                if steps > 0 {
+                    i += steps;
+                    if timer_pending() {
+                        break;
+                    }
+                    continue;
+                }
+            }
             if next.store && insn >> 15 == 0x7020 && ptr != code {
                 // SAFETY: distinct pinned physical pages, user execution is
                 // stopped. Only inspect words in the checked executable page.
@@ -213,6 +243,7 @@ pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u
                 break;
             }
             ctx.pc += 4;
+            i += 1;
         }
         return true;
     }
