@@ -122,7 +122,9 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
                 args,
             )
         }
-        90 | 91 | 143..=152 | 158 | 159 | 174..=177 => {
+        90 | 91 | 143..=152 | 158 | 159 | 167 | 174..=177
+            if id != 167 || matches!(args[0] as u32, 23 | 24) =>
+        {
             crate::task::disk_suite::credentials(id, args)
         }
         178 => sys_getpid(),

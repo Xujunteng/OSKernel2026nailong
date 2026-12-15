@@ -368,8 +368,8 @@ impl ProcStat {
         writeln!(out, "\nThreads:\t{}", self.threads).unwrap();
         writeln!(
             out,
-            "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}",
-            cred.inheritable, cred.permitted, cred.effective
+            "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}",
+            cred.inheritable, cred.permitted, cred.effective, cred.bounding
         )
         .unwrap();
         out.len

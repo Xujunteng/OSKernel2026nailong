@@ -13,6 +13,9 @@ pub(crate) const CAP_DAC_OVERRIDE: u32 = 1 << 1;
 pub(crate) const CAP_DAC_READ_SEARCH: u32 = 1 << 2;
 pub(crate) const CAP_FOWNER: u32 = 1 << 3;
 pub(crate) const CAP_FSETID: u32 = 1 << 4;
+const CAP_KILL: u32 = 1 << 5;
+const CAP_SETPCAP: u32 = 1 << 8;
+const CAP_NET_RAW: u32 = 1 << 13;
 const CAP_SETGID: u32 = 1 << 6;
 const CAP_SETUID: u32 = 1 << 7;
 pub(crate) const CAP_NET_BIND_SERVICE: u32 = 1 << 10;
@@ -26,6 +29,9 @@ pub(crate) const CAP_MKNOD: u32 = 1 << 27;
 const FS_CAPS: u32 =
     CAP_CHOWN | CAP_DAC_OVERRIDE | CAP_DAC_READ_SEARCH | CAP_FOWNER | CAP_FSETID | CAP_MKNOD;
 const SUPPORTED: u32 = FS_CAPS
+    | CAP_KILL
+    | CAP_SETPCAP
+    | CAP_NET_RAW
     | CAP_SETGID
     | CAP_SETUID
     | CAP_NET_BIND_SERVICE
@@ -139,6 +145,8 @@ pub(crate) struct Credentials {
     pub effective: u32,
     pub permitted: u32,
     pub inheritable: u32,
+    // Per-thread ceiling. Fork copies it, exec must never reset it.
+    pub bounding: u32,
 }
 
 impl Default for Credentials {
@@ -164,6 +172,7 @@ impl Credentials {
         effective: SUPPORTED,
         permitted: SUPPORTED,
         inheritable: 0,
+        bounding: SUPPORTED,
     };
 
     pub fn groups(&self) -> &[u32] {
@@ -243,7 +252,8 @@ impl Credentials {
         self.uid.after_exec();
         self.gid.after_exec();
         self.permitted = if self.uid.real == 0 || self.uid.effective == 0 {
-            SUPPORTED
+            // Ordinary root exec, with no set-ID or file capability support.
+            self.bounding | self.inheritable
         } else {
             0
         };
@@ -332,7 +342,9 @@ impl Credentials {
                         [0, 4, 8].map(|n| u32::from_ne_bytes(bytes[n..n + 4].try_into().unwrap()));
                     if eff & !perm != 0
                         || perm & !self.permitted != 0
-                        || inh & !(self.permitted | self.inheritable) != 0
+                        || inh & !(self.bounding | self.inheritable) != 0
+                        || (!self.capable(CAP_SETPCAP)
+                            && inh & !(self.permitted | self.inheritable) != 0)
                         || bytes[12..].iter().any(|&byte| byte != 0)
                     {
                         return Err(EPERM);
@@ -393,6 +405,23 @@ impl Credentials {
                 groups[..n].sort_unstable();
                 self.groups = groups;
                 self.count = n;
+            }
+            // PR_CAPBSET_READ / PR_CAPBSET_DROP. The Linux ABI numbers
+            // through CAP_CHECKPOINT_RESTORE are defined; capabilities not
+            // implemented in our low word are absent from the bounding set.
+            167 if matches!(r, 23 | 24) => {
+                if e > 40 {
+                    return Err(EINVAL);
+                }
+                let mask = 1u32.checked_shl(e).unwrap_or(0);
+                if r == 23 {
+                    return Ok(isize::from(self.bounding & mask != 0));
+                }
+                if !self.capable(CAP_SETPCAP) {
+                    return Err(EPERM);
+                }
+                // Dropping a bound does not revoke existing active rights.
+                self.bounding &= !mask;
             }
             174 => return Ok(self.uid.real as isize),
             175 => return Ok(self.uid.effective as isize),
@@ -540,6 +569,24 @@ mod tests {
     }
 
     #[test]
+    fn capability_ceiling_is_private_monotonic_and_survives_exec() {
+        let mut c = Credentials::ROOT;
+        let mut sibling = c;
+        assert_eq!(change(&mut c, 167, 23, 5, 0), Ok(1));
+        assert_eq!(change(&mut c, 167, 24, 5, 0), Ok(0));
+        assert!(c.capable(CAP_KILL));
+        assert_eq!(change(&mut c, 167, 23, 5, 0), Ok(0));
+        assert_eq!(change(&mut sibling, 167, 23, 5, 0), Ok(1));
+        assert_eq!(change(&mut c, 167, 23, 40, 0), Ok(0));
+        assert_eq!(change(&mut c, 167, 23, 41, 0), Err(EINVAL));
+        c.after_exec();
+        assert!(!c.capable(CAP_KILL));
+        c.effective &= !CAP_SETPCAP;
+        assert_eq!(change(&mut c, 167, 24, 13, 0), Err(EPERM));
+        assert_eq!(change(&mut c, 167, 23, 13, 0), Ok(1));
+    }
+
+    #[test]
     fn capability_query_targets_and_dropping_permitted_is_final_until_exec() {
         let mut c = Credentials::ROOT;
         let mut target = c;
@@ -587,6 +634,29 @@ mod tests {
                 |_| None,
             )
         };
+        let mut restricted = c;
+        restricted.permitted = CAP_SETPCAP;
+        restricted.effective = CAP_SETPCAP;
+        assert_eq!(
+            apply(
+                &mut restricted,
+                [CAP_SETPCAP, CAP_SETPCAP, CAP_NET_RAW, 0, 0, 0]
+            ),
+            Ok(0)
+        );
+        assert_eq!(change(&mut restricted, 167, 24, 5, 0), Ok(0));
+        let before = restricted;
+        assert_eq!(
+            apply(&mut restricted, [0, 0, CAP_KILL, 0, 0, 0]),
+            Err(EPERM)
+        );
+        assert_eq!(restricted, before);
+        assert_eq!(apply(&mut restricted, [0, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(
+            apply(&mut restricted, [0, 0, CAP_NET_RAW, 0, 0, 0]),
+            Err(EPERM)
+        );
+
         data[1] = CAP_SYS_CHROOT;
         assert_eq!(apply(&mut c, data), Ok(0));
         assert!(!c.capable(CAP_SYS_CHROOT));

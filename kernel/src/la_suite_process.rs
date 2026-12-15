@@ -1560,7 +1560,9 @@ pub(super) fn run(
                     tasks.slots[active].complete_syscall(value);
                     continue;
                 }
-                90 | 91 | 143..=152 | 158 | 159 | 174..=177 => {
+                90 | 91 | 143..=152 | 158 | 159 | 167 | 174..=177
+                    if id != 167 || matches!(args[0] as u32, 23 | 24) =>
+                {
                     let mut cred = task.credentials;
                     let tid = task.id.pid;
                     let result = cred.syscall(
