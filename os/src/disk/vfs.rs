@@ -846,6 +846,8 @@ impl FileState {
     fn seed_config<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
+        directory: &[u8],
+        mode: u16,
         files: &[(&[u8], &[u8])],
     ) -> core::result::Result<(), ext4::Error> {
         use ext4::Error;
@@ -853,12 +855,15 @@ impl FileState {
             return Ok(());
         }
         let mut ram = self.ram.borrow_mut();
-        let etc = match fs.child(ext4::ROOT, b"etc") {
+        let parent = match fs.child(ext4::ROOT, directory) {
             Ok(dir) if dir.is_directory() => dir.inode,
+            // A disk may manage /boot itself. Never follow a symlink or
+            // reject the workspace just because it has no boot directory.
+            Ok(_) if directory == b"boot" => return Ok(()),
             Ok(dir) if dir.is_symlink() => return Err(Error::SymlinkLoop),
             Ok(_) => return Err(Error::NotDirectory),
             Err(Error::NotFound) => ram
-                .add(ext4::ROOT, b"etc", 0o040755, None)
+                .add(ext4::ROOT, directory, 0o040755, None)
                 .map_err(|_| Error::Io)?,
             Err(error) => return Err(error),
         };
@@ -871,18 +876,18 @@ impl FileState {
             {
                 return Err(Error::InvalidPath);
             }
-            if ram.child(etc, name).is_some() {
+            if ram.child(parent, name).is_some() {
                 continue;
             }
-            if etc < FIRST_INODE {
-                match fs.child(etc, name) {
+            if parent < FIRST_INODE {
+                match fs.child(parent, name) {
                     // Preserve even dangling symlinks. Never write through them.
                     Ok(_) => continue,
                     Err(Error::NotFound) => (),
                     Err(error) => return Err(error),
                 }
             }
-            let inode = ram.add(etc, name, 0o100644, None).map_err(|_| Error::Io)?;
+            let inode = ram.add(parent, name, mode, None).map_err(|_| Error::Io)?;
             if ram.write(inode, 0, data).map_err(|_| Error::Io)? != data.len() {
                 return Err(Error::Io);
             }
@@ -990,7 +995,29 @@ impl FileState {
                     .add(ext4::ROOT, b"tmp", 0o041777, None)
                     .map_err(|_| ext4::Error::Io)?;
             }
-            if let Err(error) = self.seed_config(fs, files) {
+            // Public ABI features provided by both 64-bit disk kernels.
+            // Keep this partial list independent of the programs on disk.
+            // A pre-existing boot config takes precedence.
+            let machine: &[u8] = if cfg!(target_arch = "loongarch64") {
+                b"loongarch64"
+            } else {
+                b"riscv64"
+            };
+            let (_, name) = crate::linux_process_abi::release(machine);
+            // An explicitly empty config requests an unseeded workspace.
+            let boot: &[(&[u8], &[u8])] = if files.is_empty() {
+                &[]
+            } else {
+                &[(
+                    name,
+                    b"# Nailong ABI features\nCONFIG_64BIT=y\nCONFIG_MMU=y\n\
+                      CONFIG_PROC_FS=y\nCONFIG_EPOLL=y\nCONFIG_EVENTFD=y\nCONFIG_TIMERFD=y\n",
+                )]
+            };
+            if let Err(error) = self
+                .seed_config(fs, b"etc", 0o100644, files)
+                .and_then(|_| self.seed_config(fs, b"boot", 0o100444, boot))
+            {
                 self.ram.borrow_mut().reset();
                 return Err(error);
             }

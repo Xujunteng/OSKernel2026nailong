@@ -258,6 +258,8 @@ fn directory_cursor_and_fast_symlink() {
 
 #[path = "../common/linux_credentials.rs"]
 mod linux_credentials;
+#[path = "../common/linux_process_abi.rs"]
+mod linux_process_abi;
 #[path = "../os/src/disk/vfs.rs"]
 mod vfs;
 
@@ -2391,7 +2393,10 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
             0
         );
     };
-    entries(root as usize, &[(b"proc", 4), (b"tmp", 4), (b"etc", 4)]);
+    entries(
+        root as usize,
+        &[(b"proc", 4), (b"tmp", 4), (b"etc", 4), (b"boot", 4)],
+    );
     entries(
         dir as usize,
         &[
@@ -2651,23 +2656,27 @@ fn proc_meminfo_tracks_ram_file_pages_and_matches_sysinfo() {
     files.reset(&mut fs, ext4::ROOT);
     let mut call =
         |files: &mut vfs::FileState, id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
-    let mut account_pages = 0usize;
-    for path in [b"/etc/passwd\0".as_slice(), b"/etc/group\0".as_slice()] {
+    let mut seed_pages = 0usize;
+    for path in [
+        b"/etc/passwd\0".as_slice(),
+        b"/etc/group\0".as_slice(),
+        b"/boot/config-4.15.0-nailong\0".as_slice(),
+    ] {
         HostUser::store(64, path).unwrap();
         assert_eq!(call(&mut files, 79, [CWD, 64, 256, 0, 0, 0]), 0);
         let size = USER.with_borrow(|user| u64::from_le_bytes(user[304..312].try_into().unwrap()));
         assert!(size > 0);
-        account_pages += usize::try_from(size.div_ceil(4096)).unwrap();
+        seed_pages += usize::try_from(size.div_ceil(4096)).unwrap();
     }
-    assert_eq!(account_pages, 2);
+    assert_eq!(seed_pages, 3);
     HostUser::store(0, b"/proc/meminfo\0").unwrap();
     HostUser::store(20, b"/proc\0").unwrap();
     HostUser::store(32, b"temporary\0").unwrap();
     let before = files.memory();
-    assert_eq!(before.free, empty.free - account_pages);
+    assert_eq!(before.free, empty.free - seed_pages);
     assert_eq!(
         (before.total - before.free, before.shared, before.cached),
-        (2 + account_pages, 1 + account_pages, 1 + account_pages)
+        (2 + seed_pages, 1 + seed_pages, 1 + seed_pages)
     );
     let dir = call(&mut files, 56, [CWD, 20, 0o200000, 0, 0, 0]);
     assert!(dir >= 0);
@@ -5555,6 +5564,32 @@ fn mount_and_noatime_capabilities() {
     assert_ne!(call!(25, [3, 3, 0, 0, 0, 0]) & 0o1000000, 0);
     f.credentials.effective = linux_credentials::CAP_SYS_ADMIN;
     assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn boot_config_exposes_eventfd_without_changing_the_disk() {
+    use vfs::User;
+    let mut image = sample();
+    put16(&mut image.0, 8192 + 256, 0o40755);
+    let original = image.0.clone();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_case(&mut fs, ext4::ROOT, None).unwrap();
+    f.credentials.uid.fs = 65534;
+    f.credentials.effective = 0;
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/boot/config-4.15.0-nailong\0").unwrap();
+    let mut call = |id, args| f.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 16, 1, 0, 0, 0]), -13);
+    assert_eq!(call(56, [cwd, 16, 0, 0, 0, 0]), 3);
+    let n = call(63, [3, 512, 256, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|m| {
+        let text = std::str::from_utf8(&m[512..512 + n as usize]).unwrap();
+        assert!(text.lines().any(|l| l == "CONFIG_EVENTFD=y"));
+    });
+    assert_eq!(call(57, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(image.0, original);
 }
 
 #[test]
