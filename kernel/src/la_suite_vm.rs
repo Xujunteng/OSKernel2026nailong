@@ -73,31 +73,46 @@ impl Backing {
 }
 
 #[derive(Clone, Copy)]
-struct PageBits([u64; ARENA_PAGES.div_ceil(64)]);
+struct PageBits {
+    words: [u64; ARENA_PAGES.div_ceil(64)],
+    // Words past this cursor are known empty, even after slot reuse.
+    end: usize,
+}
 
 impl PageBits {
-    const EMPTY: Self = Self([0; ARENA_PAGES.div_ceil(64)]);
+    const EMPTY: Self = Self {
+        words: [0; ARENA_PAGES.div_ceil(64)],
+        end: 0,
+    };
+    fn clear(&mut self) {
+        self.words[..self.end].fill(0);
+        self.end = 0;
+    }
 
     fn indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.0.iter().enumerate().flat_map(|(word, &bits)| {
-            let mut bits = bits;
-            core::iter::from_fn(move || {
-                if bits == 0 {
-                    return None;
-                }
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                Some(word * 64 + bit)
+        self.words[..self.end]
+            .iter()
+            .enumerate()
+            .flat_map(|(word, &bits)| {
+                let mut bits = bits;
+                core::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(word * 64 + bit)
+                })
             })
-        })
     }
 
     fn insert(&mut self, i: usize) {
-        self.0[i / 64] |= 1 << (i % 64);
+        self.end = self.end.max(i / 64 + 1);
+        self.words[i / 64] |= 1 << (i % 64);
     }
 
     fn remove(&mut self, i: usize) {
-        self.0[i / 64] &= !(1 << (i % 64));
+        self.words[i / 64] &= !(1 << (i % 64));
     }
 }
 
@@ -659,7 +674,7 @@ impl Manager {
         for i in pages.resident.indices() {
             pages.slots[i].release(&mut self.refs, files);
         }
-        pages.resident = PageBits::EMPTY;
+        pages.resident.clear();
         for mut page in core::mem::take(&mut pages.sparse) {
             page.backing.release(&mut self.refs, files);
         }
@@ -872,7 +887,7 @@ pub(super) fn refresh(space: &mut AddressSpace<'_>) {
                     }
                 }
             }
-            vm.refresh = PageBits::EMPTY;
+            vm.refresh.clear();
             vm.needs_refresh = false;
         }
     });
@@ -912,7 +927,7 @@ pub(super) fn finish(space: &mut AddressSpace<'_>, files: &mut FileState) {
             vm.discard(task, files);
         }
         vm.active = 0;
-        vm.refresh = PageBits::EMPTY;
+        vm.refresh.clear();
         vm.needs_refresh = false;
         vm.shm.finish(&mut vm.refs);
         debug_assert!(vm.refs.mappings.iter().all(Option::is_none));
@@ -1146,9 +1161,15 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
             }
             vm.pages[child].set(index, slot);
         };
-        let resident = vm.pages[parent].resident;
-        for index in resident.indices() {
-            copy_page(vm, index);
+        // copy_page only updates the child's slots and shared reference counts.
+        // Snapshot one occupied word at a time before borrowing the manager.
+        for word in 0..vm.pages[parent].resident.end {
+            let mut bits = vm.pages[parent].resident.words[word];
+            while bits != 0 {
+                let index = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                copy_page(vm, index);
+            }
         }
         for n in 0..vm.pages[parent].sparse.len() {
             copy_page(vm, vm.pages[parent].sparse[n].index);
@@ -1167,7 +1188,7 @@ pub(super) fn select(task: usize, space: &mut AddressSpace<'_>) {
     // The process switch has just cleared and rebuilt the image page tables.
     with_vm(|vm| {
         vm.active = task;
-        vm.refresh = PageBits::EMPTY;
+        vm.refresh.clear();
         vm.needs_refresh = false;
         for i in vm.pages[task].indices() {
             vm.install_page(i, space);

@@ -72,14 +72,17 @@ impl SuiteFiles<'_, '_> {
 #[cfg(feature = "la-suite")]
 unsafe fn copy_private_page(source: *const u8, target: *mut u8) {
     debug_assert!(source.cast::<u64>().is_aligned() && target.cast::<u64>().is_aligned());
-    for i in 0..PAGE_SIZE / 8 {
-        // SAFETY: both full pages are pinned, aligned and non-overlapping.
-        // Keep the word stores explicit so this cannot turn back into memcpy.
-        unsafe {
-            target
-                .cast::<u64>()
-                .add(i)
-                .write_volatile(source.cast::<u64>().add(i).read());
+    // Keep the loop branch outside each group of aligned loads/stores.
+    // A volatile word store prevents lowering this back to byte memcpy.
+    for base in (0..PAGE_SIZE / 8).step_by(8) {
+        for i in 0..8 {
+            // SAFETY: the callers own disjoint pinned pages, aligned above.
+            unsafe {
+                target
+                    .cast::<u64>()
+                    .add(base + i)
+                    .write_volatile(source.cast::<u64>().add(base + i).read());
+            }
         }
     }
 }
