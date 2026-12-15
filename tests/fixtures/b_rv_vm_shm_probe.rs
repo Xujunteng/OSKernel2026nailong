@@ -240,6 +240,36 @@ fn prefault_anonymous() {
     }
 }
 
+// Cross both ordinary arenas, release a sparse mapping, then check
+// first-fit reuse, zero fill and the still-live neighbouring mapping.
+fn sparse_reuse() {
+    const SIZE: usize = 16 << 20;
+    let mut regions = [0usize; 6];
+    for flags in [PRIVATE_ANON, PRIVATE_ANON | 0x8000] {
+        let args = [0, SIZE, 1, flags, usize::MAX, 0];
+        for (i, addr) in regions.iter_mut().enumerate() {
+            let mapped = sys(222, args);
+            check(mapped > 0, 128);
+            *addr = mapped as usize;
+            check(
+                read_word(*addr) == 0 && read_word(*addr + SIZE - 8) == 0,
+                129,
+            );
+            protect(*addr, 3);
+            write_word(*addr, i + 1);
+        }
+        check(sys(215, [regions[4], SIZE, 0, 0, 0, 0]) == 0, 130);
+        check(sys(222, args) == regions[4] as isize, 131);
+        check(
+            read_word(regions[4]) == 0 && read_word(regions[5]) == 6,
+            132,
+        );
+        for addr in regions {
+            check(sys(215, [addr, SIZE, 0, 0, 0, 0]) == 0, 133);
+        }
+    }
+}
+
 fn private_mapping() {
     let bytes = 40 << 20;
     let base = sys(222, [0, bytes, 3, PRIVATE_ANON, usize::MAX, 0]);
@@ -550,6 +580,7 @@ extern "C" fn run(stack: *const usize) -> ! {
     #[cfg(target_arch = "riscv64")]
     image_fork();
     prefault_anonymous();
+    sparse_reuse();
     large_reservations();
     private_mapping();
     shared_mapping();

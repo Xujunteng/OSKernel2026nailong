@@ -258,6 +258,43 @@ impl VmLayout {
         want
     }
 
+    fn map_sparse(
+        &mut self,
+        args: [usize; 6],
+        count: usize,
+        map: impl FnOnce(Range<usize>, u8, Option<FileMapping>) -> Result<(), isize>,
+    ) -> isize {
+        let [addr, _, prot, flags, _, _] = args;
+        let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+        let Some(start) = (if fixed {
+            Some(addr)
+        } else {
+            self.reservations.first_fit(count)
+        }) else {
+            return ENOMEM;
+        };
+        let Some(end) = count.checked_mul(PAGE).and_then(|n| start.checked_add(n)) else {
+            return ENOMEM;
+        };
+        let change = Change::Map {
+            prot: prot as u8,
+            no_replace: flags & MAP_FIXED_NOREPLACE != 0,
+        };
+        let next = match self.reservations.edit(start..end, change) {
+            Ok(next) => next,
+            Err(e) => return e,
+        };
+        // Fresh PROT_NONE ranges have no leaves. A fixed replacement must
+        // still invalidate any previous contents and memory locks.
+        if (fixed || prot != 0)
+            && let Err(e) = map(start..end, prot as u8, None)
+        {
+            return e;
+        }
+        self.reservations = next;
+        start as isize
+    }
+
     /// Select a free range for a hint, or replace exactly the selected mmap
     /// pages on MAP_FIXED. The first HEAP_PAGES pages are reserved for brk.
     pub fn mmap(
@@ -295,43 +332,19 @@ impl VmLayout {
             return EINVAL;
         }
         let count = length.div_ceil(PAGE);
-        // Keep the normal placement for stacks, files and small mappings.
-        // Large inaccessible reservations need not consume the ordinary arena.
-        let extended = if fixed {
-            addr >= reservations::START
-        } else {
-            prot == 0 && count >= self.limit - HEAP_PAGES
-        };
-        if extended && private_anon && self.can_reserve() {
-            let Some(start) = (if fixed {
-                Some(addr)
-            } else {
-                self.reservations.first_fit(count)
-            }) else {
-                return ENOMEM;
-            };
-            let Some(end) = count.checked_mul(PAGE).and_then(|n| start.checked_add(n)) else {
-                return ENOMEM;
-            };
-            let change = Change::Map {
-                prot: prot as u8,
-                no_replace: flags & MAP_FIXED_NOREPLACE != 0,
-            };
-            let next = match self.reservations.edit(start..end, change) {
-                Ok(next) => next,
-                Err(e) => return e,
-            };
-            // Fresh PROT_NONE ranges have no leaves. A fixed replacement must
-            // still invalidate any previous contents and memory locks.
-            if (fixed || prot != 0)
-                && let Err(e) = map(start..end, prot as u8, None)
-            {
-                return e;
-            }
-            self.reservations = next;
-            return start as isize;
+        // Read-only private mappings can use sparse zero backing when
+        // the normal arena is fragmented or full. Preserve placement for
+        // writable data, executable images, stacks and linker reservations.
+        let sparse = private_anon && self.can_reserve();
+        let fallback = sparse && !fixed && prot == 1 && flags & (MAP_STACK | MAP_DENYWRITE) == 0;
+        let capacity = self.limit - HEAP_PAGES;
+        if (sparse && fixed && addr >= reservations::START)
+            || (sparse && !fixed && prot == 0 && count >= capacity)
+            || (fallback && count > capacity)
+        {
+            return self.map_sparse(args, count, map);
         }
-        if count > self.limit - HEAP_PAGES {
+        if count > capacity {
             return ENOMEM;
         }
         let file = if flags & MAP_ANONYMOUS != 0 {
@@ -379,6 +392,9 @@ impl VmLayout {
                 }
             }
             let Some(page) = start else {
+                if fallback {
+                    return self.map_sparse(args, count, map);
+                }
                 return ENOMEM;
             };
             page
@@ -645,6 +661,56 @@ mod tests {
         );
         assert_eq!(vm.page_prot(start - PAGE), Some(RW));
         assert_eq!(vm.page_prot(end), None);
+    }
+
+    #[test]
+    fn sparse_fallback_is_transactional_and_keeps_normal_holes_first() {
+        let mut vm = VmLayout::new(BASE);
+        let low = BASE + HEAP_PAGES * PAGE;
+        let high = reservations::START;
+        let fill = args(0, MMAP_PAGES * PAGE, MAP_PRIVATE);
+        assert_eq!(vm.mmap(fill, |_, _, _| Ok(())), low as isize);
+        let read = [0, PAGE, 1, MAP_PRIVATE | MAP_ANONYMOUS, usize::MAX, 0];
+        assert_eq!(vm.mmap(read, |_, _, _| Err(-5)), -5);
+        assert_eq!(vm.page_prot(high), None);
+        for flags in [MAP_SHARED | MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED] {
+            assert_eq!(
+                vm.mmap([0, PAGE, 1, flags, 3, 0], |_, _, _| panic!()),
+                ENOMEM
+            );
+        }
+        assert_eq!(
+            vm.mmap(
+                args(low, PAGE, MAP_PRIVATE | MAP_FIXED_NOREPLACE | MAP_STACK),
+                |_, _, _| panic!()
+            ),
+            EEXIST
+        );
+        assert_eq!(
+            vm.mmap(read, |r, p, f| {
+                assert_eq!(r, high..high + PAGE);
+                assert!(p == 1 && f.is_none());
+                Ok(())
+            }),
+            high as isize
+        );
+        assert_eq!(vm.page_prot(high), Some(1));
+        assert_eq!(vm.munmap(low, PAGE, |_| {}), 0);
+        assert_eq!(vm.mmap(read, |_, _, _| Ok(())), low as isize);
+        assert_eq!(vm.munmap(high, PAGE, |_| {}), 0);
+        for flag in [MAP_STACK, MAP_DENYWRITE] {
+            let mut reserved = read;
+            reserved[3] |= flag;
+            assert_eq!(vm.mmap(reserved, |_, _, _| panic!()), ENOMEM);
+        }
+        for prot in [0, 3, 5] {
+            let mut reserved = read;
+            reserved[2] = prot;
+            assert_eq!(vm.mmap(reserved, |_, _, _| panic!()), ENOMEM);
+        }
+        let mut huge = read;
+        huge[1] = reservations::SIZE + 1;
+        assert_eq!(vm.mmap(huge, |_, _, _| panic!()), ENOMEM);
     }
 
     #[test]
