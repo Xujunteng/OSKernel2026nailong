@@ -743,6 +743,11 @@ impl Manager {
     fn install_page(&self, index: usize, space: &mut AddressSpace<'_>) {
         let va = BASE + index * PAGE;
         let slot = self.pages[self.active].get(index);
+        // Pending files have no frame. A later fault installs the leaf
+        // with its current permissions after materializing the page.
+        if matches!(slot, Backing::PendingFile(_) | Backing::Empty) {
+            return;
+        }
         if let Some(prot) = self.layouts[self.active].page_prot(va) {
             install(space, va, slot, prot, &self.refs);
         }
@@ -816,7 +821,7 @@ impl Manager {
         // another private mapping for the whole copy.
         unsafe {
             if let Some(source) = source {
-                data(source).copy_to_nonoverlapping(data(id), PAGE);
+                super::copy_private_page(data(source), data(id));
                 self.refs.release(source);
             } else {
                 data(id).write_bytes(0, PAGE);
@@ -1086,7 +1091,7 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
                     // process has consumed every remaining frame in the meantime.
                     let frame = vm.refs.allocate().expect("fork TID pages preflight");
                     // SAFETY: the new frame is exclusive and id remains pinned by the parent.
-                    unsafe { data(id).copy_to_nonoverlapping(data(frame), PAGE) };
+                    unsafe { super::copy_private_page(data(id), data(frame)) };
                     vm.pages[child].set(index, Backing::Anon(frame));
                     return;
                 }

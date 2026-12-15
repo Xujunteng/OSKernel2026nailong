@@ -225,9 +225,7 @@ pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result
             {
                 if access & 2 != 0 {
                     let offset = i * PAGE_SIZE;
-                    src.image
-                        .add(offset)
-                        .copy_to_nonoverlapping(dst.image.add(offset), PAGE_SIZE);
+                    super::copy_private_page(src.image.add(offset), dst.image.add(offset));
                 }
             }
         } else {
@@ -239,10 +237,10 @@ pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result
         for (i, &flags) in stack_flags.iter().enumerate() {
             if flags & STACK_RESIDENT != 0 {
                 let offset = i * PAGE_SIZE;
-                src.stack
-                    .cast::<u8>()
-                    .add(offset)
-                    .copy_to_nonoverlapping(dst.stack.cast::<u8>().add(offset), PAGE_SIZE);
+                super::copy_private_page(
+                    src.stack.cast::<u8>().add(offset),
+                    dst.stack.cast::<u8>().add(offset),
+                );
             }
         }
         src.flags.copy_to_nonoverlapping(dst.flags, 1);
