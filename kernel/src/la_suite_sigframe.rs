@@ -185,12 +185,29 @@ impl Tasks<'_> {
         Ok(())
     }
 
+    // Only CLONE_VM | CLONE_SIGHAND processes and threads share
+    // dispositions. A vfork child borrows memory but copies dispositions.
+    pub(super) fn publish_handler(&mut self, group: usize, sig: usize) {
+        let vm = self.slots[group].vm;
+        let borrowed = self.slots[group].vfork_parent.is_some();
+        let action = self.actions[group].0[sig - 1];
+        let bit = 1u64 << (sig - 1);
+        for peer in self.slots.iter_mut().filter(|t| t.state.is_live()) {
+            if peer.group != group && (borrowed || peer.vfork_parent.is_some() || peer.vm != vm) {
+                continue;
+            }
+            self.actions[peer.group].0[sig - 1] = action;
+            peer.signals.apply(&self.actions[peer.group], sig);
+            if peer.signals.ignored_mask() & bit != 0 {
+                peer.shared_pending.discard(bit);
+            }
+        }
+    }
+
     fn reset_one_shot(&mut self, group: usize, sig: usize, action: crate::la_signals::Action) {
         if action.flags & 0x8000_0000 != 0 {
             self.actions[group].0[sig - 1] = crate::la_signals::Action::default();
-            for peer in self.slots.iter_mut().filter(|t| t.group == group) {
-                peer.signals.apply(&self.actions[group], sig);
-            }
+            self.publish_handler(group, sig);
         }
     }
 

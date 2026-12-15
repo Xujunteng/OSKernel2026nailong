@@ -122,7 +122,7 @@ impl Tasks<'_> {
         } else {
             u32::MAX
         };
-        let group = self.slots[self.active].group;
+        let group = self.slots[self.active].vm;
         match command {
             WAIT | WAIT_BITSET => {
                 // Linux reads the timespec before checking the mask or futex word.
@@ -276,7 +276,7 @@ impl Tasks<'_> {
             return Some(());
         } // PI locks require a different ownership protocol.
         let addr = link.checked_add_signed(offset)?;
-        let key = futex_key(self.slots[slot].group, addr, false).ok()?;
+        let key = futex_key(self.slots[slot].vm, addr, false).ok()?;
         let value = u32::from_le_bytes(word(addr).ok()?);
         let owner = value & 0x3fff_ffff;
         if owner == self.slots[slot].id.pid as u32 {
@@ -322,7 +322,7 @@ impl Tasks<'_> {
     }
 
     fn clear_worker(&mut self, slot: usize) {
-        let group = self.slots[slot].group;
+        let group = self.slots[slot].vm;
         self.robust_exit(slot);
         let tid = core::mem::take(&mut self.slots[slot].clear_tid);
         if tid != 0
@@ -400,8 +400,10 @@ impl Tasks<'_> {
         };
         if let Some(parent) = self.slots[group].vfork_parent.take() {
             self.slots[parent].vfork_wait = false;
-        } else {
+        }
+        if !self.other_vm_user(group) {
             suite_vm::exit(space, files);
+            image_pool::release(self.slots[group].vm);
         }
         self.finish(group, final_status, files);
     }

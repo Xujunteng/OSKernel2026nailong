@@ -101,6 +101,8 @@ struct Task {
     socket_wait: Option<socket::Retry>,
     id: ProcessIdentity,
     group: usize,
+    // Processes may share an image without sharing a thread group.
+    vm: usize,
     sid: i32,
     pgid: i32,
     execed: bool,
@@ -137,6 +139,7 @@ impl Task {
         select_wait: None,
         socket_wait: None,
         group: 0,
+        vm: 0,
         sid: 1, // New suite jobs inherit the supervisor’s session and process group.
         pgid: 1,
         execed: false,
@@ -183,7 +186,7 @@ impl Task {
 
     fn exec(
         &mut self,
-        slot: usize,
+        (slot, vm): (usize, usize),
         stack_limit: (usize, [usize; 4]),
         args: [usize; 6],
         space: &mut AddressSpace<'_>,
@@ -206,19 +209,20 @@ impl Task {
                 let mut interpreter = None;
                 let files = fs.descriptors.prepare_exec_files()?;
                 let program = fs.load_program(exe.size, &mut interpreter)?;
-                let user = image_pool::exec(slot, path, argv, envp, stack_limit, program)?;
+                let user = image_pool::exec(vm, path, argv, envp, stack_limit, program)?;
                 // Commit to the new image only after the path, ELF and initial
                 // stack are valid. The current slot and parent/child IDs survive.
-                if self.vfork_parent.is_none() {
+                if self.vm == vm {
                     suite_vm::exit(space, fs.descriptors);
                 } else {
-                    ACTIVE_GROUP.store(slot, Ordering::Relaxed);
+                    // Select the new empty layout before start_image sets its
+                    // page limit. Never reset the still-shared old layout.
+                    ACTIVE_GROUP.store(vm, Ordering::Relaxed);
+                    suite_vm::select(vm, space);
+                    self.vm = vm;
                 }
                 self.mapping = user.mapping;
                 activate_image(space, self.mapping, Some(user.sp));
-                if self.vfork_parent.is_some() {
-                    suite_vm::select(slot, space);
-                }
                 fs.descriptors.set_exec_identity(identity, interpreter);
                 fs.descriptors.commit_exec_files(files);
                 fs.descriptors.proc_exec(slot, path, argv.iter().copied());
@@ -283,13 +287,14 @@ impl<'a> Tasks<'a> {
     fn proc_maps(&self, pid: u32) -> Result<crate::vfs::ProcMaps, isize> {
         use crate::vfs::{MapObject, ProcMaps};
         let mut rows = ProcMaps::default();
-        let Some((slot, task)) = self.slots[..LIMIT].iter().enumerate().find(|(slot, task)| {
+        let Some((_, task)) = self.slots[..LIMIT].iter().enumerate().find(|(slot, task)| {
             task.id.pid == pid as usize
                 && task.is_process(*slot)
                 && !matches!(task.state, State::Exited(_) | State::Zombie(_))
         }) else {
             return Ok(rows);
         };
+        let slot = task.vm;
         let mapping = &task.mapping;
         // PLV3 is stopped. The process slot owns its logical protections even
         // when its pages are absent from the currently installed page tables.
@@ -476,10 +481,10 @@ impl<'a> Tasks<'a> {
         fs: &mut crate::vfs::FileState,
     ) {
         let owner = self.slots[slot].group;
-        let vm = self.slots[owner].vfork_parent.unwrap_or(owner);
+        let vm = self.slots[owner].vm;
         if ACTIVE_GROUP.load(Ordering::Relaxed) != vm {
             ACTIVE_GROUP.store(vm, Ordering::Relaxed);
-            activate_image(space, self.slots[vm].mapping, None);
+            activate_image(space, self.slots[owner].mapping, None);
             suite_vm::select(vm, space);
         }
         self.active = slot;
@@ -684,6 +689,31 @@ impl<'a> Tasks<'a> {
         }
     }
 
+    fn other_vm_user(&self, group: usize) -> bool {
+        self.slots[..self.process_end]
+            .iter()
+            .enumerate()
+            .any(|(i, t)| {
+                i != group && t.group == i && t.state.is_live() && t.vm == self.slots[group].vm
+            })
+    }
+
+    fn vacant_vm(&self, preferred: usize) -> Result<usize, isize> {
+        let mut used = [false; LIMIT];
+        for (i, t) in self.slots[..self.process_end].iter().enumerate() {
+            if t.group == i && t.state.is_live() {
+                used[t.vm] = true;
+            }
+        }
+        if !used[preferred] {
+            return Ok(preferred);
+        }
+        used[..image_pool::process_limit()]
+            .iter()
+            .position(|v| !v)
+            .ok_or(-11)
+    }
+
     fn fork(
         &mut self,
         args: [usize; 6],
@@ -712,7 +742,10 @@ impl<'a> Tasks<'a> {
         {
             return Err(-95);
         }
-        if !thread && !vfork && args[0] & !extra != SIGCHLD {
+        const CLONE_FS: usize = 0x200;
+        const CLONE_SIGHAND: usize = 0x800;
+        let shared = args[0] & !(CLONE_FILES | CLONE_FS) == (CLONE_VM | CLONE_SIGHAND | SIGCHLD);
+        if !thread && !vfork && !shared && args[0] & !extra != SIGCHLD {
             return Err(-22);
         }
         let sp = args[1];
@@ -759,22 +792,31 @@ impl<'a> Tasks<'a> {
         let parent = self.slots[group].id.pid;
         let parent_tid = self.slots[self.active].id.pid;
         let share_files = args[0] & CLONE_FILES != 0;
+        let parent_vm = self.slots[group].vm;
+        let vm = if thread || shared || vfork {
+            parent_vm
+        } else {
+            self.vacant_vm(child)?
+        };
         if thread {
             fs.clone_files(parent, parent_tid, pid, true, share_files)?;
         } else {
-            if vfork {
-                fs.clone_files(parent, parent_tid, pid, false, false)?;
+            if vfork || shared {
+                fs.clone_files(parent, parent_tid, pid, false, share_files)?;
+                if args[0] & CLONE_FS != 0 {
+                    fs.share_fs(pid);
+                }
             } else {
                 let tids = suite_vm::fork_tid_pages(
                     (args[0] & PARENT_SETTID != 0).then_some(args[2]),
                     (args[0] & CLONE_CHILD_SETTID != 0).then_some(child_tid),
                 )?;
-                image_pool::fork(group, child, &self.slots[group].mapping)?;
+                image_pool::fork(parent_vm, vm, &self.slots[group].mapping)?;
                 if let Err(error) = fs.clone_files(parent, parent_tid, pid, false, share_files) {
-                    image_pool::release(child);
+                    image_pool::release(vm);
                     return Err(error);
                 }
-                suite_vm::fork(child, pid, tids);
+                suite_vm::fork(vm, pid, tids);
             }
             self.actions[child] = self.actions[group];
             self.process_cpu[child] = CpuTimes::ZERO;
@@ -788,8 +830,8 @@ impl<'a> Tasks<'a> {
             if thread {
                 fs.exit_task(pid);
             } else {
-                suite_vm::discard_fork(child, fs);
-                image_pool::release(child);
+                suite_vm::discard_fork(vm, fs);
+                image_pool::release(vm);
                 fs.exit_process(pid);
             }
             fs.select_task(parent, parent_tid)?;
@@ -805,7 +847,8 @@ impl<'a> Tasks<'a> {
             shared_pending: Pending::EMPTY,
             ..self.slots[self.active]
         };
-        if thread {
+        task.vm = vm;
+        if thread || shared {
             // CLONE_VM without CLONE_VFORK clears the inherited alternate stack.
             task.altstack = AltStack::DISABLED;
         }
@@ -986,7 +1029,7 @@ impl<'a> Tasks<'a> {
         self.target_budget.exit(id.pid);
         fs.exit_process(id.pid);
         self.real_timers.retain(|timer| timer.group != slot);
-        image_pool::release(slot);
+
         self.slots[slot].signals.pending = Pending::EMPTY;
         self.slots[slot].shared_pending = Pending::EMPTY;
         self.slots[slot].state = if id.parent_pid == 1 {
@@ -1319,17 +1362,7 @@ pub(super) fn run(
                     }
                     if id == 134 && args[1] != 0 {
                         let group = tasks.slots[active].group;
-                        let signal = args[0] as u32;
-                        let bit = 1u64 << (signal - 1);
-                        if tasks.slots[active].signals.ignored_mask() & bit != 0 {
-                            tasks.slots[group].shared_pending.discard(bit);
-                        }
-                        for (slot, t) in tasks.slots.iter_mut().enumerate() {
-                            if slot != active && t.state.is_live() && t.group == group {
-                                t.signals
-                                    .apply(&tasks.actions[group], args[0] as u32 as usize);
-                            }
-                        }
+                        tasks.publish_handler(group, args[0] as u32 as usize);
                     }
                     continue;
                 }
@@ -1534,6 +1567,18 @@ pub(super) fn run(
                         task.complete_syscall(-95); // de-threading a nonleader is not yet supported
                         continue;
                     }
+                    let vm = if tasks.other_vm_user(active) {
+                        match tasks.vacant_vm(active) {
+                            Ok(slot) => slot,
+                            Err(error) => {
+                                tasks.slots[active].complete_syscall(error);
+                                continue;
+                            }
+                        }
+                    } else {
+                        tasks.slots[active].vm
+                    };
+                    let task = &mut tasks.slots[active];
                     let stack_limit = (stack_limit, task.credentials.auxv());
                     // Loading the first image after fork can consume the entire
                     // ordinary slice before the child runs a user instruction.
@@ -1542,7 +1587,7 @@ pub(super) fn run(
                         && task.scheduling.priority == 0
                         && tasks.active_queue == DispatchQueue::GlobalOrdinary)
                         .then(constant_clock::ticks);
-                    match task.exec(active, stack_limit, args, space, fs) {
+                    match task.exec((active, vm), stack_limit, args, space, fs) {
                         Ok(()) => {
                             if let Some(start) = first_load {
                                 let elapsed = constant_clock::ticks().saturating_sub(start);

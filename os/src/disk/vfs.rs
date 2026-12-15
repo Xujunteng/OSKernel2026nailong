@@ -566,6 +566,9 @@ impl FdTable {
 #[derive(Clone, Copy)]
 struct ProcessFiles {
     pid: usize,
+    // Circular list of processes sharing cwd, root and umask (CLONE_FS).
+    // Singletons have no link. No PID or address-space ownership is implied.
+    fs_next: Option<usize>,
     cwd: PathRef,
     root: PathRef,
     umask: u16,
@@ -574,6 +577,7 @@ struct ProcessFiles {
 impl ProcessFiles {
     const EMPTY: Self = Self {
         pid: 0,
+        fs_next: None,
         cwd: ROOT_PATH,
         root: ROOT_PATH,
         umask: 0o022,
@@ -1029,12 +1033,44 @@ impl FileState {
         self.close_active_process();
     }
 
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn share_fs(&mut self, child: usize) {
+        let slot = self
+            .processes
+            .iter()
+            .position(|p| p.pid == child)
+            .expect("new clone");
+        let next = self.processes[self.active].fs_next.replace(slot);
+        self.processes[slot].fs_next = Some(next.unwrap_or(self.active));
+    }
+
+    fn publish_fs(&mut self) {
+        let context = self.processes[self.active];
+        let Some(mut index) = context.fs_next else {
+            return;
+        };
+        while index != self.active {
+            let peer = &mut self.processes[index];
+            peer.cwd = context.cwd;
+            peer.root = context.root;
+            peer.umask = context.umask;
+            index = peer.fs_next.expect("linked FS context");
+        }
+    }
+
     fn close_active_process(&mut self) {
         let pid = self.processes[self.active].pid;
         self.cancel_fifo_process(pid);
         self.record_locks.discard_waiters(pid);
         self.release_process_tables();
         let ProcessFiles { cwd, root, .. } = self.processes[self.active];
+        if let Some(next) = self.processes[self.active].fs_next {
+            let mut prev = next;
+            while self.processes[prev].fs_next != Some(self.active) {
+                prev = self.processes[prev].fs_next.expect("linked FS context");
+            }
+            self.processes[prev].fs_next = (prev != next).then_some(next);
+        }
         self.processes[self.active] = ProcessFiles::EMPTY;
         self.slot_generations[self.active] =
             ((u32::from(self.slot_generations[self.active]) + 1) % procfs::FD_GENERATIONS) as u8;
@@ -1438,10 +1474,12 @@ impl FileState {
                 Ok(0)
             }
             88 => self.set_times::<U, R>(fs, a, b, c, d),
-            166 => Ok(usize::from(core::mem::replace(
-                &mut self.processes[self.active].umask,
-                a as u16 & 0o777,
-            ))),
+            166 => {
+                let prior =
+                    core::mem::replace(&mut self.processes[self.active].umask, a as u16 & 0o777);
+                self.publish_fs();
+                Ok(usize::from(prior))
+            }
             199 => self.socket_pair::<U>(a as u32, b as u32 as usize, c as u32, d),
             213 => self.readahead(fs, a, b as i64, c),
             223 => self.fadvise64(fs, a, b as i64, c as i64, d as u32),
@@ -3798,6 +3836,7 @@ impl FileState {
         self.search(meta.meta, Access::Filesystem)?;
         let old = self.processes[self.active].cwd;
         self.processes[self.active].cwd = meta.path();
+        self.publish_fs();
         self.collect(old.inode);
         self.release_detached(old.mount);
         Ok(0)
@@ -3818,6 +3857,7 @@ impl FileState {
             inode,
             mount: file.mount,
         };
+        self.publish_fs();
         self.collect(old.inode);
         self.release_detached(old.mount);
         Ok(0)
@@ -3839,6 +3879,7 @@ impl FileState {
             return Err(-1);
         }
         let old_root = core::mem::replace(&mut self.processes[table].root, directory.path());
+        self.publish_fs();
         self.collect(old_root.inode);
         self.release_detached(old_root.mount);
         Ok(0)

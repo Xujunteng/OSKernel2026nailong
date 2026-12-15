@@ -36,7 +36,11 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         && flags & !(THREAD_SHARING | CLONE_SYSVSEM | CLONE_DETACHED | supported) == 0;
     let fork = flags & 0xff == SIGCHLD && flags & !(0xff | supported) == 0;
     let vfork = flags == (CLONE_VM | CLONE_VFORK | SIGCHLD);
-    if !thread && !fork && !vfork {
+    let shared = flags & !(CLONE_FILES | CLONE_FS) == (SIGCHLD | CLONE_VM | CLONE_SIGHAND);
+    if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 {
+        return -22;
+    }
+    if !thread && !fork && !vfork && !shared {
         super::missing_syscall(220);
         return -38;
     }
@@ -75,7 +79,7 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
     {
         return -14;
     }
-    let child = if thread || vfork {
+    let child = if thread || vfork || shared {
         match parent.clone_vm(thread) {
             Ok(task) => task,
             Err(e) => return e,
@@ -106,11 +110,19 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         pid,
         thread,
         flags & CLONE_FILES != 0,
+        flags & CLONE_FS != 0,
     ) {
         if !thread {
             undo_fork();
         }
         return error;
+    }
+    if shared {
+        let mut inner = child.inner_exclusive_access();
+        inner.altstack = crate::linux_altstack::AltStack::DISABLED;
+        inner
+            .signals
+            .share_handlers(&parent.inner_exclusive_access().signals);
     }
     let tid = (pid as i32).to_ne_bytes();
     let child_tid_written = {

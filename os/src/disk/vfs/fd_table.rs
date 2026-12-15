@@ -186,6 +186,7 @@ impl FileState {
         if !thread {
             self.processes[process] = ProcessFiles {
                 pid: child_tid,
+                fs_next: None,
                 ..self.processes[self.active]
             };
             self.proc

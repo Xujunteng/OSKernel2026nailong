@@ -14,6 +14,7 @@ def main():
     passed = []
     for arch in ("rv", "la"):
         probes = (
+            ("b_limits_clone_probe", b"NPROC and non-thread clone verified"),
             ("b_rv_rusage_probe", arch.upper().encode() + b" thread, process and reaped-child CPU usage verified"),
             ("b_vfork_fsize_probe", b"vfork and RLIMIT_FSIZE verified"),
         )
