@@ -9409,6 +9409,18 @@ fn stage3_vfat_lfn_dir_ops_fspick_and_pipe_fstatfs() {
     assert_eq!(call!(431, [pfd as usize, 7, 0, 0, 0, 0]), 0);
     assert_eq!(call!(57, [pfd as usize, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call!(39, [8, 0, 0, 0, 0, 0]), 0);
+
+    // 4. fsconfig(FSCONFIG_SET_PATH / SET_PATH_EMPTY / SET_FD) on unsupported key returns EOPNOTSUPP (-95).
+    HostUser::store(200, b"tmpfs\0").unwrap();
+    HostUser::store(216, b"sync\0").unwrap();
+    HostUser::store(224, b"/tmp\0").unwrap();
+    HostUser::store(232, b"\0").unwrap();
+    let tfd = call!(430, [200, 0, 0, 0, 0, 0]);
+    assert!(tfd >= 0);
+    assert_eq!(call!(431, [tfd as usize, 3, 216, 224, cwd, 0]), -95);
+    assert_eq!(call!(431, [tfd as usize, 4, 216, 232, cwd, 0]), -95);
+    assert_eq!(call!(431, [tfd as usize, 5, 216, 0, 0, 0]), -95);
+    assert_eq!(call!(57, [tfd as usize, 0, 0, 0, 0, 0]), 0);
 }
 
 #[test]

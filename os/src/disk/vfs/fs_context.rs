@@ -275,6 +275,9 @@ impl FileState {
         if key.is_empty() || key.len() >= 256 {
             return Err(EINVAL);
         }
+        if (cmd == 3 || cmd == 4) && aux >= 0 {
+            self.open_file(aux as usize)?;
+        }
         let ctx = &mut self.contexts[index];
         match cmd {
             0 => match key {
@@ -307,9 +310,9 @@ impl FileState {
             }
             5 => {
                 self.open_file(aux as usize)?;
-                return Err(EINVAL);
+                return Err(-95); // EOPNOTSUPP
             }
-            // No supported parameter accepts a binary blob, path or descriptor.
+            // No supported parameter accepts a binary blob.
             2 => {
                 if !U::check(value, aux as usize, false) {
                     return Err(EFAULT);
@@ -332,7 +335,7 @@ impl FileState {
                     ctx.source = Some(source);
                     return Ok(0);
                 }
-                return Err(EINVAL);
+                return Err(-95); // EOPNOTSUPP
             }
             _ => return Err(-95),
         }
