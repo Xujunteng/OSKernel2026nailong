@@ -53,7 +53,7 @@ pub(crate) struct Partition {
 
 impl Partition {
     #[allow(dead_code)]
-    pub(crate) fn whole(bytes: u64) -> Self {
+    pub(crate) const fn whole(bytes: u64) -> Self {
         Self {
             offset: 0,
             bytes,

@@ -10310,3 +10310,147 @@ fn stage4_access_path_resolution_and_opath_semantics() {
         assert_eq!(call!(57, [fd, 0, 0, 0, 0, 0]), 0);
     }
 }
+
+#[test]
+fn stage4a_ext2_format_recognition_and_readonly_access() {
+    use std::process::Command;
+    let dir = std::path::Path::new("build/c-stage4/ext2-4a");
+    std::fs::create_dir_all(dir).unwrap();
+
+    // Prepare host payload files: small file and indirect multi-block file (80 KiB).
+    let small_path = dir.join("hello.txt");
+    let big_path = dir.join("big.bin");
+    let small_data = b"hello real ext2 filesystem!\n";
+    let mut big_data = vec![0u8; 80 * 1024];
+    for (i, b) in big_data.iter_mut().enumerate() {
+        *b = ((i * 131 + 17) & 0xff) as u8;
+    }
+    std::fs::write(&small_path, small_data).unwrap();
+    std::fs::write(&big_path, &big_data).unwrap();
+    let long_target = "a/".repeat(40) + "end_of_slow_symlink";
+    assert!(long_target.len() > 60);
+
+    for bsz in [1024u32, 2048u32, 4096u32] {
+        let img_path = dir.join(format!("ext2_{bsz}.img"));
+        let _ = std::fs::remove_file(&img_path);
+        let status = Command::new("/usr/sbin/mke2fs")
+            .args(["-t", "ext2", "-b", &bsz.to_string(), "-F", "-q"])
+            .arg(&img_path)
+            .arg("4M")
+            .status()
+            .expect("mke2fs available");
+        assert!(status.success(), "mke2fs failed for bsz={bsz}");
+
+        let script = format!(
+            "write {} /hello.txt\nmkdir /sub\nwrite {} /sub/big.bin\nsymlink /fast_sym /hello.txt\nsymlink /slow_sym {}\n",
+            small_path.display(),
+            big_path.display(),
+            long_target
+        );
+        let script_path = dir.join(format!("populate_{bsz}.cmd"));
+        std::fs::write(&script_path, script).unwrap();
+        let status = Command::new("/usr/sbin/debugfs")
+            .args(["-w", "-f"])
+            .arg(&script_path)
+            .arg(&img_path)
+            .output()
+            .expect("debugfs available");
+        assert!(
+            status.status.success(),
+            "debugfs failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        let bytes = std::fs::read(&img_path).unwrap();
+        let mut img = Image(bytes);
+        let part = ext4::Partition::whole(img.size_bytes());
+        let mut mount = vfs::ext2::Mount::EMPTY;
+        mount.open(part, &mut img, true).expect("open valid ext2");
+        assert_eq!(mount.superblock().unwrap().block_size, bsz);
+
+        // List root directory
+        let mut names = Vec::new();
+        mount
+            .directory(
+                &mut img,
+                vfs::ext2::ROOT,
+                0,
+                ext4::ROOT,
+                |_ino, _dt, name, _next| {
+                    names.push(name.to_vec());
+                    true
+                },
+            )
+            .unwrap();
+        assert!(names.contains(&b".".to_vec()));
+        assert!(names.contains(&b"..".to_vec()));
+        assert!(names.contains(&b"hello.txt".to_vec()));
+        assert!(names.contains(&b"sub".to_vec()));
+        assert!(names.contains(&b"fast_sym".to_vec()));
+        assert!(names.contains(&b"slow_sym".to_vec()));
+
+        // Read small file
+        let hello = mount.resolve_path(&mut img, "/hello.txt").unwrap();
+        assert_eq!(hello.size, small_data.len() as u64);
+        let mut out = vec![0u8; small_data.len()];
+        assert_eq!(
+            mount.read_file(&mut img, hello.inode, 0, &mut out).unwrap(),
+            small_data.len()
+        );
+        assert_eq!(&out, small_data);
+
+        // Read indirect multi-block file
+        let big = mount.resolve_path(&mut img, "/sub/big.bin").unwrap();
+        assert_eq!(big.size, big_data.len() as u64);
+        let mut big_out = vec![0u8; big_data.len()];
+        assert_eq!(
+            mount
+                .read_file(&mut img, big.inode, 0, &mut big_out)
+                .unwrap(),
+            big_data.len()
+        );
+        assert_eq!(big_out, big_data);
+
+        // Read fast & slow symlinks
+        let fast = mount.resolve_path(&mut img, "/fast_sym").unwrap();
+        let mut link_buf = [0u8; 256];
+        let n = mount
+            .read_link(&mut img, fast.inode, &mut link_buf)
+            .unwrap();
+        assert_eq!(&link_buf[..n], b"/hello.txt");
+
+        let slow = mount.resolve_path(&mut img, "/slow_sym").unwrap();
+        let n = mount
+            .read_link(&mut img, slow.inode, &mut link_buf)
+            .unwrap();
+        assert_eq!(&link_buf[..n], long_target.as_bytes());
+
+        // Statfs sanity
+        let st = mount.statfs().unwrap();
+        assert_eq!(st.block_size, u64::from(bsz));
+        assert!(st.blocks > 0 && st.free_blocks > 0 && st.inodes > 0 && st.free_inodes > 0);
+    }
+
+    // Reject EXT4 image with extents/journal when opening as ext2.
+    let ext4_img_path = dir.join("reject_ext4.img");
+    let _ = std::fs::remove_file(&ext4_img_path);
+    assert!(
+        Command::new("/usr/sbin/mke2fs")
+            .args(["-t", "ext4", "-F", "-q"])
+            .arg(&ext4_img_path)
+            .arg("4M")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut ext4_img = Image(std::fs::read(&ext4_img_path).unwrap());
+    let mut bad_mount = vfs::ext2::Mount::EMPTY;
+    assert_eq!(
+        bad_mount.open(
+            ext4::Partition::whole(ext4_img.size_bytes()),
+            &mut ext4_img,
+            true
+        ),
+        Err(-22)
+    );
+}

@@ -36,6 +36,8 @@ pub(crate) use lease::SignalTarget;
 #[path = "vfs/link.rs"]
 mod link;
 use dir_index::DirIndex;
+#[path = "vfs/ext2.rs"]
+pub(crate) mod ext2;
 #[path = "vfs/fat.rs"]
 mod fat;
 #[path = "vfs/fd_table.rs"]
@@ -784,7 +786,7 @@ impl FileState {
     }
 
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < overlay::FIRST_INODE
+        fs.inode_limit() < ext2::FIRST
     }
 
     /// Give RV Linux programs the POSIX shared-memory directory expected by

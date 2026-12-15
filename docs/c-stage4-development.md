@@ -64,4 +64,15 @@
   3. `tests/ext4_host.rs`：新增 `stage4_access_path_resolution_and_opath_semantics` 宿主单测（163/163 通过）。
 - **外部依赖阻塞（明确交接 B）**：
   - `access02`：`system("./file_x")` 调用 `clone(220, CLONE_VM|CLONE_VFORK)`，属 B 进程创建/ABI 职责，已由 B PR #77 解决。C 侧不放宽权限检查，不合入 B 分支。
-- **下一步接续位置**：立即进入第四阶段（4A–4E：真实可写 ext2 文件系统与 Overlay 兼容）。
+- **提交哈希**：`23f2f09`
+- **下一步接续位置**：已进入第四阶段。
+
+## 第四阶段：真实可写 ext2 文件系统与 Overlay 兼容
+
+### 阶段 4A：磁盘格式识别与只读访问
+
+- **当前状态**：已完成并实测通过（宿主 `mke2fs -t ext2` 1/2/4 KiB 镜像全通过）。
+- **已完成的功能**：
+  1. `os/src/disk/vfs/ext2.rs`（新增）、`os/src/disk/vfs.rs`、`os/src/disk/ext4.rs`：实现真实 ext2 超级块解析与校验（magic `0xEF53`、1/2/4 KiB 块大小、rev 0/1、128/256 B inode、容量边界、特性位检查并严格拒绝含 extents/journal/64-bit/未知 ro_compat 的镜像）、块组描述符表、inode 表解析、直接/单/双/三级间接块寻址、稀疏空洞清零读、线性目录查找与枚举、快/慢符号链接读取、`statfs` 统计，以及 `ext2::FIRST..END`（262,144 个直接映射 VFS inode 区间）。
+  2. `tests/ext4_host.rs`：新增 `stage4a_ext2_format_recognition_and_readonly_access` 宿主测试，使用标准 `mke2fs -t ext2`（1024/2048/4096 B 块大小）与 `debugfs` 构建独立临时镜像，验证列目录、小文件、80 KiB 间接块文件、快/慢符号链接字节一致以及 EXT4 镜像拒绝（164/164 通过）。
+- **下一步接续位置**：进入阶段 4B（ext2 可写基础与位图/空间管理）。
