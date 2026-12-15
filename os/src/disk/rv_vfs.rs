@@ -125,7 +125,7 @@ fn read_entropy(output: &mut [u8]) -> Result<usize, isize> {
 }
 
 fn read_rtc() -> Option<[u8; 36]> {
-    super::vfs::rtc::calendar_from_epoch(timer::realtime_ns() / 1_000_000_000)
+    super::vfs::rtc::calendar_from_epoch(timer::rtc_ns() / 1_000_000_000)
 }
 
 fn with_files<T>(

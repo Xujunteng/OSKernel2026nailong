@@ -37,6 +37,13 @@ impl Event {
         ev
     }
 
+    pub fn timer(n: crate::linux_posix_timers::Notice) -> Self {
+        let mut ev = Self::new(n.signal, -2, n.id as usize); // SI_TIMER
+        ev.fields[4..8].copy_from_slice(&n.overrun.to_ne_bytes());
+        ev.fields[8..16].copy_from_slice(&n.value.to_ne_bytes());
+        ev
+    }
+
     pub fn from_user(signo: usize, address: usize) -> Result<Self, isize> {
         let mut wire = [0u8; 48];
         load_user_bytes(address, &mut wire)?;

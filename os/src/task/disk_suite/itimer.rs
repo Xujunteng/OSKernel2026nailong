@@ -1,8 +1,97 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux ITIMER_REAL: one monotonic interval timer per process, shared by its threads.
 use super::{current_task, signals};
+use crate::linux_posix_timers::{Clock, Timers, ns};
 use crate::{disk, mm::copy_to_user, sync::UPSafeCell, timer};
 use alloc::vec::Vec;
+
+// SAFETY: the boot hart releases this borrow before posting signals.
+static POSIX: UPSafeCell<Timers> = unsafe { UPSafeCell::new(Timers::new()) };
+
+fn sample(clock: Clock) -> Option<u64> {
+    let ticks = match clock {
+        Clock::Wall => return Some(timer::realtime_ns()),
+        Clock::Mono => timer::get_time() as u64,
+        Clock::Process(group) => {
+            let run = super::RUN.exclusive_access();
+            let leader = run.tasks().find(|t| t.getpid() == group)?;
+            let time = super::usage::process_usage(&run, leader).0;
+            time.user.saturating_add(time.system)
+        }
+        Clock::Thread(group, tid) => {
+            let run = super::RUN.exclusive_access();
+            let task = run
+                .tasks()
+                .find(|t| t.tgid() == group && t.getpid() == tid)?;
+            let time = task.inner_exclusive_access().cpu_times;
+            time.user.saturating_add(time.system)
+        }
+    };
+    Some(ns(ticks, timer::frequency() as u64))
+}
+
+fn next_posix() -> Option<usize> {
+    let timers = POSIX.exclusive_access();
+    if timers.len() == 0 {
+        return None;
+    }
+    timers
+        .next(timer::get_time() as u64, timer::frequency() as u64, || {
+            Some(timer::realtime_ns())
+        })
+        .map(|t| t as usize)
+}
+
+pub(super) fn exit_thread(group: usize, tid: usize) {
+    POSIX.exclusive_access().exit_thread(group, tid);
+}
+
+pub(super) fn discard_posix(group: usize) {
+    POSIX.exclusive_access().remove(group);
+}
+
+pub(super) fn posix_consumed(group: usize, signal: usize) {
+    POSIX.exclusive_access().consumed(group, signal);
+    // Dispatch skips already pending alarms. An otherwise lone thread can
+    // run without a time slice after dequeuing the periodic notification.
+    rearm_posix();
+}
+
+pub(super) fn rearm_posix() {
+    if let Some(when) = next_posix() {
+        crate::sbi::set_timer_earlier(when);
+    }
+}
+
+pub(crate) fn posix_syscall(id: usize, args: [usize; 6]) -> isize {
+    let task = current_task().expect("timer syscall from a running task");
+    task.inner_exclusive_access()
+        .charge_kernel_until(timer::get_time() as u64);
+    let result = POSIX.exclusive_access().syscall(
+        id,
+        args,
+        (task.tgid(), task.getpid()),
+        sample,
+        disk::load_user_bytes,
+        |addr, bytes| {
+            copy_to_user(crate::task::current_user_token(), addr as *mut u8, bytes).ok_or(-14)
+        },
+    );
+    rearm_posix();
+    result.unwrap_or_else(|e| e)
+}
+
+fn poll_posix() {
+    let count = POSIX.exclusive_access().len();
+    for index in 0..count {
+        let notice = POSIX.exclusive_access().poll(index, sample);
+        if let Some(n) = notice
+            && !signals::raise_posix(n)
+        {
+            posix_consumed(n.group, n.signal);
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Timer {
@@ -54,6 +143,7 @@ pub(super) fn account_idle(start: usize, deadline: usize) {
 #[cfg(feature = "ltp-target-timeout")]
 pub(super) fn check_unarmed_wait() {
     if TIMERS.exclusive_access().is_empty()
+        && next_posix().is_none()
         && let Some(pid) = crate::task::manager::timed_sleeper(usize::MAX)
     {
         TARGETS
@@ -70,16 +160,18 @@ pub(crate) fn next() -> Option<usize> {
         .map(|t| t.deadline);
     #[cfg(feature = "ltp-target-timeout")]
     let deadlines = deadlines.chain(TARGETS.exclusive_access().next().map(|d| d as usize));
-    deadlines.min()
+    deadlines.chain(next_posix()).min()
 }
 
 pub(crate) fn cancel(tgid: usize) {
+    discard_posix(tgid);
     #[cfg(feature = "ltp-target-timeout")]
     TARGETS.exclusive_access().exit(tgid);
     TIMERS.exclusive_access().retain(|t| t.tgid != tgid);
 }
 
 pub(crate) fn clear() {
+    *POSIX.exclusive_access() = Timers::new();
     TIMERS.exclusive_access().clear();
     #[cfg(feature = "ltp-target-timeout")]
     TARGETS.exclusive_access().start(0, 0, 0);
@@ -106,6 +198,7 @@ pub(super) fn consumed(tgid: usize) {
 }
 
 pub(crate) fn expire() {
+    poll_posix();
     let now = timer::get_time();
     #[cfg(feature = "ltp-target-timeout")]
     loop {

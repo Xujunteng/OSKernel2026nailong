@@ -82,6 +82,7 @@ pub(crate) struct SignalInfo {
     code: i32,
     pid: i32,
     status: i32,
+    timer_value: [u8; 8],
 }
 
 impl SignalInfo {
@@ -89,6 +90,7 @@ impl SignalInfo {
         code: 0x80, // SI_KERNEL
         pid: 0,
         status: 0,
+        timer_value: [0; 8],
     };
 
     pub(crate) const fn process(pid: usize) -> Self {
@@ -96,6 +98,7 @@ impl SignalInfo {
             code: 0,
             pid: pid as i32,
             status: 0,
+            timer_value: [0; 8],
         } // SI_USER
     }
 
@@ -116,6 +119,16 @@ impl SignalInfo {
             code,
             pid: pid as i32,
             status,
+            timer_value: [0; 8],
+        }
+    }
+
+    pub(crate) fn timer(id: i32, overrun: i32, value: u64) -> Self {
+        Self {
+            code: -2,
+            pid: id,
+            status: overrun,
+            timer_value: value.to_ne_bytes(),
         }
     }
 
@@ -123,7 +136,12 @@ impl SignalInfo {
         wire[..4].copy_from_slice(&(signal as i32).to_le_bytes());
         wire[8..12].copy_from_slice(&self.code.to_le_bytes());
         wire[16..20].copy_from_slice(&self.pid.to_le_bytes());
-        wire[24..28].copy_from_slice(&self.status.to_le_bytes());
+        if self.code == -2 {
+            wire[20..24].copy_from_slice(&self.status.to_le_bytes());
+            wire[24..32].copy_from_slice(&self.timer_value);
+        } else {
+            wire[24..28].copy_from_slice(&self.status.to_le_bytes());
+        }
     }
 }
 

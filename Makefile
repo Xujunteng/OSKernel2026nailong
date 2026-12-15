@@ -171,6 +171,8 @@ test: test-elf
 	build/linux-times-tests
 	rustc --edition=2024 --test common/linux_sleep.rs -o build/linux-sleep-tests
 	build/linux-sleep-tests
+	rustc --edition=2024 --test tests/time_host.rs -o build/time-host-tests
+	build/time-host-tests
 	rustc --edition=2024 --test common/linux_vm.rs -o build/linux-vm-tests
 	build/linux-vm-tests
 	rustc --edition=2024 --test --cfg 'feature="ltp-job-groups"' os/src/disk/suite/target_budget.rs -o build/ltp-budget-tests

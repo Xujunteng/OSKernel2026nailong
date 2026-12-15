@@ -342,6 +342,7 @@ impl Tasks<'_> {
         fs: &mut SuiteFiles<'_, '_>,
     ) {
         let group = self.slots[slot].group;
+        self.posix.exit_thread(group, self.slots[slot].id.pid);
         // An ordinary exit has its exit code in the high byte. For a fatal
         // signal, set the core flag only after the complete file is visible.
         let status = if crate::linux_core::dumps_core(status)

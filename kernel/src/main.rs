@@ -68,8 +68,14 @@ mod linux_credentials;
 #[path = "../../common/linux_exec.rs"]
 mod linux_exec;
 #[cfg(feature = "la-suite")]
+#[path = "../../common/linux_posix_timers.rs"]
+mod linux_posix_timers;
+#[cfg(feature = "la-suite")]
 #[path = "../../common/linux_process_abi.rs"]
 mod linux_process_abi;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/linux_realtime.rs"]
+mod linux_realtime;
 #[cfg(feature = "la-suite")]
 #[path = "../../common/linux_rlimit.rs"]
 mod linux_rlimit;

@@ -27,7 +27,7 @@ pub(crate) fn slice_deadline() -> usize {
 
 /// Read nanoseconds since the Unix epoch from QEMU virt's Goldfish RTC.
 #[cfg(feature = "disk-suite")]
-pub(crate) fn realtime_ns() -> u64 {
+pub(crate) fn rtc_ns() -> u64 {
     let base = crate::board::GOLDFISH_RTC_BASE as *const u32;
     // Reading TIME_LOW latches TIME_HIGH on the device. Both words are in
     // the board's supervisor MMIO mapping; order the two device reads.
@@ -37,6 +37,11 @@ pub(crate) fn realtime_ns() -> u64 {
         let high = base.wrapping_add(1).read_volatile();
         (u64::from(high) << 32) | u64::from(low)
     }
+}
+/// Guest wall time, independent of the device RTC and scheduler tick counter.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn realtime_ns() -> u64 {
+    crate::linux_realtime::adjust(rtc_ns())
 }
 #[cfg(all(feature = "timer-platform", not(feature = "disk-suite")))]
 pub(super) fn verify_sleep_once() {

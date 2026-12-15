@@ -283,6 +283,8 @@ struct Tasks<'a> {
     // A process owns this total across worker exits and exec, up to its final reap.
     process_cpu: &'a mut [CpuTimes; LIMIT],
     real_timers: alloc::vec::Vec<itimer::RealTimer>,
+    posix: crate::linux_posix_timers::Timers,
+    timer_hz: u64,
     #[cfg(feature = "ltp-target-timeout")]
     target_budget: crate::suite::TargetBudget,
     // Start of the current CPU turn, shared by all syscalls in this turn.
@@ -388,6 +390,8 @@ impl<'a> Tasks<'a> {
             thread_end: LIMIT,
             process_cpu,
             real_timers: alloc::vec::Vec::new(),
+            posix: crate::linux_posix_timers::Timers::new(),
+            timer_hz: hz,
             #[cfg(feature = "ltp-target-timeout")]
             target_budget: crate::suite::TargetBudget::new(),
             scheduled_at: now,
@@ -699,7 +703,10 @@ impl<'a> Tasks<'a> {
                 return Some(next);
             }
             #[cfg(feature = "ltp-target-timeout")]
-            if self.real_timers.is_empty() && self.next_sleep() == Some(u64::MAX) {
+            if self.real_timers.is_empty()
+                && self.posix_deadline().is_none()
+                && self.next_sleep() == Some(u64::MAX)
+            {
                 let waiting = self
                     .used_slots()
                     .find(|&slot| matches!(self.slots[slot].state, State::SignalSuspend { .. }));
@@ -1105,6 +1112,7 @@ impl<'a> Tasks<'a> {
         #[cfg(feature = "ltp-target-timeout")]
         self.target_budget.exit(id.pid);
         fs.exit_process(id.pid);
+        self.posix.remove(slot);
         self.real_timers.retain(|timer| timer.group != slot);
 
         self.slots[slot].signals.pending = Pending::EMPTY;
@@ -1360,6 +1368,25 @@ pub(super) fn run(
                 102 | 103 => {
                     let result = tasks.itimer(id, args, hz);
                     tasks.slots[active].complete_syscall(result.map_or_else(|error| error, |()| 0));
+                    continue;
+                }
+                107..=111 => {
+                    let result = tasks.posix_syscall(id, args);
+                    tasks.slots[active].complete_syscall(result);
+                    continue;
+                }
+                112 => {
+                    let value = crate::linux_realtime::set(
+                        args[0] as i32,
+                        args[1],
+                        task.credentials
+                            .capable(crate::linux_credentials::CAP_SYS_TIME),
+                        constant_clock::ticks(),
+                        hz,
+                        crate::la::rtc::rtc_nanoseconds,
+                        UserMemory::load,
+                    );
+                    task.complete_syscall(value);
                     continue;
                 }
                 115 => {
@@ -1659,6 +1686,7 @@ pub(super) fn run(
                                 tasks.scheduled_at = tasks.scheduled_at.saturating_add(elapsed);
                             }
                             tasks.actions[active].reset_caught();
+                            tasks.posix.remove(task.group);
                             task.signals.after_exec();
                             task.altstack = AltStack::DISABLED;
                             task.robust = 0;

@@ -58,6 +58,8 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
     match id {
         102 | 103 => crate::task::disk_suite::itimer::syscall(id, args),
         101 => crate::task::disk_suite::clock::sleep(1, 0, args[0], args[1]),
+        107..=111 => crate::task::disk_suite::itimer::posix_syscall(id, args),
+        112 => crate::task::disk_suite::clock::set(args[0] as i32, args[1]),
         113 | 114 => crate::task::disk_suite::clock::read(args[0] as i32, id == 114, args[1]),
         115 => crate::task::disk_suite::clock::sleep(args[0] as i32, args[1], args[2], args[3]),
         SYSCALL_EXIT => sys_exit((args[0] & 0xff) as i32),

@@ -228,6 +228,7 @@ impl ThreadSignals {
             PendingSource::Thread(slot) => self.private.consume(slot),
             PendingSource::Process(slot) => {
                 self.shared.exclusive_access().pending.consume(slot);
+                super::itimer::posix_consumed(current_task().unwrap().tgid(), signo);
                 if signo == SIGALRM {
                     super::itimer::consumed(current_task().unwrap().tgid());
                 }
@@ -323,6 +324,20 @@ fn queue(
 #[cfg(feature = "ltp-target-timeout")]
 pub(super) fn kill_target(pid: usize) {
     send_group(&RUN.exclusive_access(), pid, Event::new(SIGKILL, 128, 0));
+}
+
+pub(super) fn raise_posix(n: crate::linux_posix_timers::Notice) -> bool {
+    let run = RUN.exclusive_access();
+    if send_group(&run, n.group, Event::timer(n)) != 0 {
+        return false;
+    }
+    run.tasks()
+        .find(|t| t.tgid() == n.group)
+        .is_some_and(|task| {
+            let inner = task.inner_exclusive_access();
+            let table = inner.signals.shared.exclusive_access();
+            table.pending.iter().any(|(_, ev)| ev.signo == n.signal)
+        })
 }
 
 pub(super) fn raise_alarm(tgid: usize) -> bool {

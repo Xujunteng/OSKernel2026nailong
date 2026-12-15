@@ -20,6 +20,7 @@ pub(crate) const CAP_SYS_CHROOT: u32 = 1 << 18;
 const CAP_SYS_PTRACE: u32 = 1 << 19;
 pub(crate) const CAP_SYS_ADMIN: u32 = 1 << 21;
 pub(crate) const CAP_SYS_RESOURCE: u32 = 1 << 24;
+pub(crate) const CAP_SYS_TIME: u32 = 1 << 25;
 pub(crate) const CAP_MKNOD: u32 = 1 << 27;
 // Linux CAP_FS_MASK includes device creation, but not mount administration.
 const FS_CAPS: u32 =
@@ -31,7 +32,8 @@ const SUPPORTED: u32 = FS_CAPS
     | CAP_SYS_CHROOT
     | CAP_SYS_PTRACE
     | CAP_SYS_ADMIN
-    | CAP_SYS_RESOURCE;
+    | CAP_SYS_RESOURCE
+    | CAP_SYS_TIME;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Ids {

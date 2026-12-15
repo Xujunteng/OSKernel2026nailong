@@ -108,6 +108,7 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
         credentials.after_exec();
         task.inner_exclusive_access().dumpable = credentials.normal_dumpability();
         drop(credentials);
+        itimer::discard_posix(task.tgid());
         task.membership.did_exec();
         disk::commit_exec(identity, interpreter, files);
         process::release_vfork(&task);

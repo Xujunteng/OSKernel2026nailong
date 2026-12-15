@@ -57,6 +57,7 @@ pub(super) fn stop_siblings(run: &Run, leader: &TaskControlBlock) {
 }
 
 pub(super) fn exit(run: &mut Run, task: &Arc<TaskControlBlock>, code: i32, whole_group: bool) {
+    super::itimer::exit_thread(task.tgid(), task.getpid());
     let leader = run.leader(task.tgid());
     if whole_group {
         stop_siblings(run, &leader);

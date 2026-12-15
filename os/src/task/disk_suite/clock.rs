@@ -32,6 +32,27 @@ fn tick_time(ticks: usize, hz: u64) -> Duration {
     Duration::new(ticks / hz, nanos)
 }
 
+pub(crate) fn set(clock: i32, addr: usize) -> isize {
+    let task = current_task().expect("clock_settime from a running task");
+    let allowed = task
+        .credentials
+        .exclusive_access()
+        .capable(crate::linux_credentials::CAP_SYS_TIME);
+    let result = crate::linux_realtime::set(
+        clock,
+        addr,
+        allowed,
+        timer::get_time() as u64,
+        timer::frequency() as u64,
+        || Some(timer::rtc_ns()),
+        disk::load_user_bytes,
+    );
+    if result == 0 {
+        super::itimer::rearm_posix();
+    }
+    result
+}
+
 fn write_timespec(address: usize, value: Duration) -> Result<(), isize> {
     let mut bytes = [0; 16];
     bytes[..8].copy_from_slice(&value.as_secs().to_le_bytes());
