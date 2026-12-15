@@ -8,7 +8,7 @@ use super::{
 };
 use alloc::vec::Vec;
 use smoltcp::{
-    iface::SocketHandle,
+    iface::{PollResult, SocketHandle},
     socket::tcp::{self, State},
     time::{Duration, Instant},
     wire::IpEndpoint,
@@ -150,8 +150,18 @@ impl Network {
         let stamp = now();
         // A local SYN, SYN-ACK, and final ACK traverse the IP device. No
         // endpoint is promoted merely because a listening descriptor exists.
-        self.poll_local(stamp);
-        self.poll_local(stamp);
+        // One poll drains ingress before dispatching egress. Once a pass
+        // changes nothing, another pass at this timestamp is redundant.
+        // Keep the original four-pass bound for active exchanges.
+        for _ in 0..4 {
+            if self
+                .iface
+                .poll(stamp, &mut self.loopback, &mut self.sockets)
+                == PollResult::None
+            {
+                break;
+            }
+        }
         if let Some(wire) = self.wire.as_mut() {
             let _ = wire.poll(stamp);
         }
@@ -454,6 +464,28 @@ impl Network {
             _ => Err(ENOTCONN),
         }
     }
+    // A ready local stream can transfer immediately. Its mandatory
+    // post-transfer pump still services timers, other sockets and the NIC.
+    // For control states, empty requests or backpressure poll before testing.
+    fn prepare_io(&mut self, id: SocketId, send: bool, len: usize) -> Result<(usize, Handle)> {
+        let i = self.tcp_index(id)?;
+        let entry = &self.tcp.entries[i];
+        if let Phase::Stream(h) = entry.phase
+            && h.device == Device::Local
+            && len != 0
+            && self.sock(h).state() == State::Established
+            && if send {
+                !entry.write_shut && self.sock(h).can_send()
+            } else {
+                !entry.read_shut && self.sock(h).can_recv()
+            }
+        {
+            return Ok((i, h));
+        }
+        self.pump();
+        Ok((i, self.stream(i)?))
+    }
+
     fn stream(&self, i: usize) -> Result<Handle> {
         match self.tcp.entries[i].phase {
             Phase::Stream(h) => Ok(h),
@@ -628,9 +660,7 @@ pub(crate) fn accept(id: SocketId) -> Result<(SocketId, Endpoint)> {
 }
 pub(crate) fn send(id: SocketId, data: &[u8]) -> Result<usize> {
     with(|n| {
-        n.pump();
-        let i = n.tcp_index(id)?;
-        let h = n.stream(i)?;
+        let (i, h) = n.prepare_io(id, true, data.len())?;
         if n.tcp.entries[i].write_shut {
             return Err(-32);
         }
@@ -651,9 +681,7 @@ pub(crate) fn send(id: SocketId, data: &[u8]) -> Result<usize> {
 }
 pub(crate) fn recv(id: SocketId, data: &mut [u8], peek: bool) -> Result<usize> {
     with(|n| {
-        n.pump();
-        let i = n.tcp_index(id)?;
-        let h = n.stream(i)?;
+        let (i, h) = n.prepare_io(id, false, data.len())?;
         if n.tcp.entries[i].read_shut || data.is_empty() {
             return Ok(0);
         }
