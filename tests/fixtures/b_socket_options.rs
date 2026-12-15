@@ -202,6 +202,73 @@ fn tcp_vectored() {
     close(listener);
 }
 
+// Keep one pair backpressured while a second stream exchanges bytes.
+// No write readiness may be inferred solely from activity on another fd.
+fn tcp_progress() {
+    let listener = socket(SOCK_STREAM);
+    expect(addr_call(200, listener, 23239), 0, 151);
+    expect(sys(201, [listener, 2, 0, 0, 0, 0]), 0, 152);
+    let pair = || {
+        let tx = socket(SOCK_STREAM);
+        expect(addr_call(203, tx, 23239), 0, 153);
+        let peer = sys(202, [listener, 0, 0, 0, 0, 0]);
+        if peer < 0 {
+            finish(154)
+        }
+        (tx, peer as usize)
+    };
+    let (tx, rx) = pair();
+    let (other_tx, other_rx) = pair();
+    let payload = [0x5au8; 2048];
+    let ptr = payload.as_ptr() as usize;
+    let mut received = [0u8; 2048];
+    let out = received.as_mut_ptr() as usize;
+    let mut total = 0;
+    loop {
+        let n = sys(206, [tx, ptr, payload.len(), 0x40, 0, 0]);
+        if n == -11 {
+            break;
+        }
+        if n <= 0 || total > 131072 {
+            finish(155)
+        }
+        total += n as usize;
+    }
+    if total == 0 {
+        finish(156)
+    }
+    for tag in 1u8..=32 {
+        let byte = (&raw const tag) as usize;
+        expect(sys(64, [other_tx, byte, 1, 0, 0, 0]), 1, 157);
+        expect(sys(207, [other_rx, usize::MAX, 1, 0x40, 0, 0]), -14, 158);
+        expect(sys(207, [other_rx, out, 1, 0x42, 0, 0]), 1, 159);
+        expect(received[0] as isize, tag as isize, 160);
+        expect(sys(63, [other_rx, out, 1, 0, 0, 0]), 1, 161);
+        expect(received[0] as isize, tag as isize, 162);
+    }
+    let tv = [0usize, 20_000];
+    expect(
+        sys(208, [other_rx, SOL_SOCKET, 20, tv.as_ptr() as usize, 16, 0]),
+        0,
+        163,
+    );
+    expect(sys(63, [other_rx, out, 1, 0, 0, 0]), -11, 164);
+    while total > 0 {
+        let n = sys(63, [rx, out, total.min(received.len()), 0, 0, 0]);
+        if n <= 0 || received[..n as usize] != payload[..n as usize] {
+            finish(165)
+        }
+        total -= n as usize;
+    }
+    expect(sys(206, [tx, ptr, 1, 0x40, 0, 0]), 1, 166);
+    expect(sys(210, [tx, 1, 0, 0, 0, 0]), 0, 167);
+    expect(sys(63, [rx, out, 1, 0, 0, 0]), 1, 168);
+    expect(sys(63, [rx, out, 1, 0, 0, 0]), 0, 169);
+    for fd in [tx, rx, other_tx, other_rx, listener] {
+        close(fd)
+    }
+}
+
 // Retired loopback connections must leave room for new handshakes, including
 // the replacement listen slot. Exercise both directions on each connection.
 fn repeated_connect() {
@@ -484,6 +551,7 @@ extern "C" fn _start() -> ! {
     buffer_limits();
     tcp_options();
     tcp_vectored();
+    tcp_progress();
     udp_peer_routing();
     udp_burst();
     udp_blocking();
