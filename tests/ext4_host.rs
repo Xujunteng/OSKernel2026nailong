@@ -9593,3 +9593,66 @@ fn issue80_running_executable_write_protection() {
     assert_eq!(call!(39, [128, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call!(39, [208, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn stage3_fanotify_init_mark_read_and_errors() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    assert!(vfs::FileState::handles(262));
+    assert!(vfs::FileState::handles(263));
+    macro_rules! call {
+        ($id:expr, $a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+
+    // Invalid init combinations rejected with EINVAL.
+    assert_eq!(call!(262, [0x0c, 0, 0, 0, 0, 0]), -22); // both CONTENT & PRE_CONTENT
+    assert_eq!(call!(262, [0x800, 0, 0, 0, 0, 0]), -22); // REPORT_NAME without REPORT_DIR_FID
+    assert_eq!(call!(262, [0x204, 0, 0, 0, 0, 0]), -22); // CLASS_CONTENT + REPORT_FID
+    assert_eq!(call!(262, [0, 3, 0, 0, 0, 0]), -22); // invalid O_ACCMODE
+
+    // Create /tmp/fan_test and mark it for FAN_OPEN | FAN_MODIFY | FAN_CLOSE_WRITE.
+    HostUser::store(8, b"/tmp/fan_test\0").unwrap();
+    let fd = call!(56, [cwd, 8, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call!(57, [fd, 0, 0, 0, 0, 0]), 0);
+
+    let fan_fd = call!(262, [2, 0, 0, 0, 0, 0]); // FAN_NONBLOCK, O_RDONLY
+    assert!(fan_fd >= 0);
+    assert_eq!(
+        call!(263, [fan_fd as usize, 1, 0x20 | 0x02 | 0x08, cwd, 8, 0]),
+        0
+    );
+
+    // Open, write, close /tmp/fan_test -> fanotify receives event with valid fd and mask.
+    let wfd = call!(56, [cwd, 8, 2, 0, 0, 0]) as usize;
+    HostUser::store(64, b"hello").unwrap();
+    assert_eq!(call!(64, [wfd, 64, 5, 0, 0, 0]), 5);
+    assert_eq!(call!(57, [wfd, 0, 0, 0, 0, 0]), 0);
+
+    let n = call!(63, [fan_fd as usize, 256, 128, 0, 0, 0]);
+    assert_eq!(n, 24);
+    let (ev_len, vers, mask, ev_fd) = USER.with_borrow(|m| {
+        (
+            u32::from_le_bytes(m[256..260].try_into().unwrap()),
+            m[260],
+            u64::from_le_bytes(m[264..272].try_into().unwrap()),
+            i32::from_le_bytes(m[272..276].try_into().unwrap()),
+        )
+    });
+    assert_eq!(ev_len, 24);
+    assert_eq!(vers, 3);
+    assert_eq!(mask, 0x20 | 0x02 | 0x08);
+    assert!(ev_fd >= 0);
+    assert_eq!(call!(63, [ev_fd as usize, 400, 16, 0, 0, 0]), 5);
+    USER.with_borrow(|m| assert_eq!(&m[400..405], b"hello"));
+    // Closing ev_fd (FMODE_NONOTIFY) must not generate another fanotify event.
+    assert_eq!(call!(57, [ev_fd as usize, 0, 0, 0, 0, 0]), 0);
+    // Queue is now empty -> EAGAIN on non-blocking read.
+    assert_eq!(call!(63, [fan_fd as usize, 256, 128, 0, 0, 0]), -11);
+    assert_eq!(call!(57, [fan_fd as usize, 0, 0, 0, 0, 0]), 0);
+}

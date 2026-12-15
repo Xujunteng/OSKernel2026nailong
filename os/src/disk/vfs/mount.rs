@@ -239,7 +239,7 @@ impl FileState {
             self.blocks.mounted
         } else if procfs::is_proc(inode)
             || inode == 0
-            || ((super::inotify::FIRST_INODE..super::runtime::FIRST_INODE).contains(&inode))
+            || ((super::fanotify::FIRST_INODE..super::runtime::FIRST_INODE).contains(&inode))
         {
             None
         } else {

@@ -15,6 +15,8 @@ mod dir_index;
 mod epoll;
 #[path = "vfs/eventfd.rs"]
 mod eventfd;
+#[path = "vfs/fanotify.rs"]
+mod fanotify;
 #[path = "vfs/inotify.rs"]
 mod inotify;
 #[path = "vfs/timerfd.rs"]
@@ -274,6 +276,7 @@ enum Object {
     Epoll(usize),
     TimerFd(usize),
     Inotify(usize),
+    Fanotify(usize),
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     Socket(rv_socket::SocketFile),
     Node(u32),
@@ -308,6 +311,7 @@ struct OpenFile {
     advisory_lock: AdvisoryLock,
     async_owner: lease::AsyncOwner,
     async_sig: u32,
+    nonotify: bool,
 }
 
 // Keep each per-process descriptor entry two bytes, including the empty value.
@@ -671,6 +675,7 @@ pub(crate) struct FileState {
     epolls: RefCell<epoll::Epolls>,
     timerfds: timerfd::TimerFds,
     inotifies: inotify::Inotifies,
+    fanotifies: fanotify::Fanotifies,
     fifo_opens: alloc::vec::Vec<fifo::PendingOpen>,
     record_locks: record_lock::RecordLocks,
     leases: lease::Leases,
@@ -716,6 +721,7 @@ impl FileState {
             epolls: RefCell::new(epoll::Epolls::new()),
             timerfds: timerfd::TimerFds::new(),
             inotifies: inotify::Inotifies::new(),
+            fanotifies: fanotify::Fanotifies::new(),
             fifo_opens: alloc::vec::Vec::new(),
             record_locks: record_lock::RecordLocks::new(),
             leases: lease::Leases::new(),
@@ -1010,6 +1016,7 @@ impl FileState {
         self.epolls.get_mut().reset();
         self.timerfds.reset();
         self.inotifies.reset();
+        self.fanotifies.reset();
         self.fifo_opens.clear();
         self.record_locks = record_lock::RecordLocks::new();
         self.leases.reset();
@@ -1176,7 +1183,7 @@ impl FileState {
                 | 199
                 | 213
                 | 223
-                | 264..=265
+                | 262..=265
                 | 267
                 | 276
                 | 279
@@ -1415,7 +1422,8 @@ impl FileState {
                 | Object::EventFd(_)
                 | Object::Epoll(_)
                 | Object::TimerFd(_)
-                | Object::Inotify(_) => statfs::anonymous::<U>(b),
+                | Object::Inotify(_)
+                | Object::Fanotify(_) => statfs::anonymous::<U>(b),
                 Object::Stdin | Object::Console => statfs::anonymous::<U>(b),
             },
             46 => self.truncate_file::<U, R>(fs, a, b as i64),
@@ -1472,6 +1480,8 @@ impl FileState {
             85 => self.timerfd_create::<U>(a as i32, b),
             86 => self.timerfd_settime::<U>(a, b, c, d),
             87 => self.timerfd_gettime::<U>(a, b),
+            262 => self.fanotify_init::<U>(a as u32, b as u32),
+            263 => self.fanotify_mark::<U, R>(fs, a, b as u32, c as u64, d, e),
             264 => self.name_to_handle_at::<U, R>(fs, a, b, c, d, e),
             265 => self.open_by_handle_at::<U, R>(fs, a, b, c),
             267 => {
@@ -1676,6 +1686,7 @@ impl FileState {
             advisory_lock: AdvisoryLock::Unlocked,
             async_owner: lease::AsyncOwner::NONE,
             async_sig: 0,
+            nonotify: false,
         });
         self.open_names[slot].len = 0;
         self.open_names[slot].parent = 0;
@@ -1763,12 +1774,14 @@ impl FileState {
             let device = file.device;
             let mount = file.mount;
             let flags = file.flags;
+            let nonotify = file.nonotify;
             let locked = file.advisory_lock != AdvisoryLock::Unlocked;
             let leased = self.leases.release_slot(slot);
             self.epolls.get_mut().remove_open_slot(slot);
             if let Object::Node(inode) = object
                 && flags & O_PATH == 0
-                && self.inotifies.has_watches()
+                && !nonotify
+                && (self.inotifies.has_watches() || self.fanotifies.has_marks())
             {
                 let is_dir = if inode >= FIRST_INODE {
                     self.ram
@@ -1777,6 +1790,8 @@ impl FileState {
                         .is_ok_and(|m| m.is_directory())
                 } else if overlay::contains(inode) {
                     self.overlay.borrow().node(inode).is_ok_and(|n| n.is_dir)
+                } else if fat::contains(inode) {
+                    self.mount.borrow().is_dir(inode)
                 } else {
                     false
                 };
@@ -1839,6 +1854,11 @@ impl FileState {
                     for ino in watched {
                         self.collect_overlay(ino);
                     }
+                    self.pipes.generation = self.pipes.generation.wrapping_add(1);
+                    self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
+                }
+                Object::Fanotify(index) => {
+                    self.fanotifies.close(index);
                     self.pipes.generation = self.pipes.generation.wrapping_add(1);
                     self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
                 }
@@ -2096,6 +2116,7 @@ impl FileState {
             Object::EventFd(index) => self.eventfds.events(index),
             Object::TimerFd(index) => self.timerfds.events(index),
             Object::Inotify(index) => self.inotifies.events(index),
+            Object::Fanotify(index) => self.fanotifies.events(index),
             Object::Epoll(index) => return Some(self.epoll_events(index, depth)),
             Object::Node(_) if file.device == Some(rtc::RTC0) => (0, 0),
             // Regular files, console output and suite stdin (EOF) never block.
@@ -3268,6 +3289,9 @@ impl FileState {
                 directory,
                 false,
             );
+            if !keep {
+                self.notify_delete_self(meta.inode, directory);
+            }
             return Ok(0);
         }
         if meta.inode < FIRST_INODE {
@@ -3310,7 +3334,7 @@ impl FileState {
             .metadata(meta.inode)
             .map_or(0, |m| m.links);
         if remaining_links == 0 {
-            self.notify_delete_self(meta.inode);
+            self.notify_delete_self(meta.inode, directory);
         }
         self.collect_dentry(Some(entry), meta.inode);
         Ok(0)
@@ -3373,7 +3397,9 @@ impl FileState {
                 inode,
                 size,
                 U::realtime().map(|time| time.0),
-            )
+            )?;
+            self.notify_node_event(inode, 0, None, inotify::IN_MODIFY, 0, false, false);
+            Ok(())
         } else if overlay::contains(inode) {
             self.file_truncation = self.overlay_truncate(fs, inode, size, U::realtime())?;
             self.notify_ram_inode(inode, inotify::IN_MODIFY, false);
@@ -3834,7 +3860,8 @@ impl FileState {
                 | Object::EventFd(_)
                 | Object::Epoll(_)
                 | Object::TimerFd(_)
-                | Object::Inotify(_) => {
+                | Object::Inotify(_)
+                | Object::Fanotify(_) => {
                     return Err(ENXIO.into());
                 }
                 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -4417,7 +4444,10 @@ impl FileState {
                 self.files[slot].as_mut().expect("open description").offset =
                     position + count as u64;
             }
-            if count != 0 && self.inotifies.has_watches() {
+            if count != 0
+                && !file.nonotify
+                && (self.inotifies.has_watches() || self.fanotifies.has_marks())
+            {
                 self.notify_inode_by_slot(
                     slot,
                     inode,
@@ -4488,6 +4518,12 @@ impl FileState {
                 return self.inotify_read::<U>(index, ptr, len, nonblock);
             }
             Object::Inotify(_) => {
+                return Err((if offset.is_some() { ESPIPE } else { EINVAL }).into());
+            }
+            Object::Fanotify(index) if offset.is_none() && !write => {
+                return self.read_fanotify::<U>(index, nonblock, ptr, len);
+            }
+            Object::Fanotify(_) => {
                 return Err((if offset.is_some() { ESPIPE } else { EINVAL }).into());
             }
             Object::PipeRead(index) if offset.is_none() => {
@@ -5191,7 +5227,8 @@ impl FileState {
             | Object::EventFd(_)
             | Object::Epoll(_)
             | Object::TimerFd(_)
-            | Object::Inotify(_) => {
+            | Object::Inotify(_)
+            | Object::Fanotify(_) => {
                 return Err(ESPIPE);
             }
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -5299,6 +5336,7 @@ impl FileState {
             Object::Epoll(index) => Ok(epoll::Epolls::metadata(index)),
             Object::TimerFd(index) => Ok(timerfd::TimerFds::metadata(index)),
             Object::Inotify(index) => Ok(inotify::Inotifies::metadata(index)),
+            Object::Fanotify(index) => Ok(fanotify::Fanotifies::metadata(index)),
             Object::PipeRead(index) | Object::PipeWrite(index) => Ok(Metadata {
                 inode: PIPE_FIRST_INODE + index as u32,
                 mode: 0o010600,

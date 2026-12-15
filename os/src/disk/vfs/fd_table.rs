@@ -11,7 +11,7 @@ pub(super) const TASKS: usize = super::MAX_FILE_TABLES;
 
 #[derive(Clone, Copy)]
 pub(super) struct TaskFiles {
-    tid: usize,
+    pub(super) tid: usize,
     process: usize,
     table: usize,
 }

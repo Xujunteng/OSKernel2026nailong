@@ -86,6 +86,37 @@ impl FileState {
                 flags == RENAME_NOREPLACE,
                 U::realtime().map(|t| t.0),
             )?;
+            let cookie = self.inotifies.next_cookie();
+            self.notify_node_event(
+                source.inode,
+                old_parent,
+                Some(&old_name_buf[..old_name_len]),
+                super::inotify::IN_MOVED_FROM,
+                cookie,
+                directory,
+                false,
+            );
+            self.notify_node_event(
+                source.inode,
+                parent,
+                Some(name),
+                super::inotify::IN_MOVED_TO,
+                cookie,
+                directory,
+                false,
+            );
+            self.notify_node_event(
+                source.inode,
+                0,
+                None,
+                super::inotify::IN_MOVE_SELF,
+                0,
+                directory,
+                false,
+            );
+            if let Some(t) = target {
+                self.notify_delete_self(t.inode, directory);
+            }
             return Ok(0);
         }
         if source.inode < FIRST_INODE {
@@ -229,7 +260,7 @@ impl FileState {
         if let Some((entry, inode)) = replaced {
             let remaining = self.ram.borrow().metadata(inode).map_or(0, |m| m.links);
             if remaining == 0 {
-                self.notify_delete_self(inode);
+                self.notify_delete_self(inode, directory);
             }
             self.collect_dentry(Some(entry), inode);
         }

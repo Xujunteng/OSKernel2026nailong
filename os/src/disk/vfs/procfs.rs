@@ -60,6 +60,7 @@ CONFIG_TIMERFD=y\n\
 CONFIG_SIGNALFD=y\n\
 CONFIG_FHANDLE=y\n\
 CONFIG_INOTIFY_USER=y\n\
+CONFIG_FANOTIFY=y\n\
 CONFIG_FILE_LOCKING=y\n\
 CONFIG_ADVISE_SYSCALLS=y\n\
 CONFIG_MEMFD_CREATE=y\n\
@@ -1579,6 +1580,7 @@ impl FileState {
             Object::Epoll(_) => copy_target(b"anon_inode:[eventpoll]", output),
             Object::TimerFd(_) => copy_target(b"anon_inode:[timerfd]", output),
             Object::Inotify(_) => copy_target(b"anon_inode:inotify", output),
+            Object::Fanotify(_) => copy_target(b"anon_inode:[fanotify]", output),
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             Object::Socket(_) => {
                 let mut text = [0u8; 32];

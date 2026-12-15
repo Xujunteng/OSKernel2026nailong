@@ -5,6 +5,24 @@ use super::{
 };
 
 impl FileState {
+    pub(super) fn fsid_for(&self, inode: u32) -> u64 {
+        if fat::contains(inode) {
+            self.mount.borrow().fsid()
+        } else if overlay::contains(inode) {
+            let ovl = self.overlay.borrow();
+            ovl.mount_for_inode(inode)
+                .map_or(0, |m| (u64::from(m.id) << 32) | u64::from(m.root))
+        } else if let Some(mount) = self.tmpfs_for(inode) {
+            self.ram.borrow().mount_usage(mount.root).fsid
+        } else if procfs::is_proc(inode) {
+            0
+        } else if inode >= FIRST_INODE {
+            self.ram.borrow().mount_usage(0).fsid
+        } else {
+            0
+        }
+    }
+
     pub(super) fn statfs<U: User, R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,

@@ -162,6 +162,7 @@ impl FileState {
                 | Object::EventFd(_)
                 | Object::TimerFd(_)
                 | Object::Inotify(_)
+                | Object::Fanotify(_)
                 | Object::Epoll(_)
         ) && !Self::is_epollable_socket(target_file.object)
         {

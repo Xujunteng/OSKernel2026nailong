@@ -95,3 +95,35 @@
   - **32/33 全通过（`rc=0`，0 失败），合计 256 TPASS/列**（较 Batch 3B 净增 **+199 RV / +219 LA TPASS**）：
     `copy_file_range01` (4), `fsopen01` (4), `fsconfig03` (2), `fsmount01` (32), `fsmount02` (6), `fspick01` (8), `fspick02` (6), `move_mount01` (12), `move_mount02` (10), `open_tree01` (4), `mount_setattr01` (12), `fgetxattr01` (5), `fremovexattr01` (1), `fremovexattr02` (3), `fsetxattr01` (10), `getxattr02` (4), `lremovexattr01` (1), `setxattr01` (10), `chdir01` (29), `fallocate04` (5), `fallocate05` (4), `rename01` (16), `rename03` (16), `rename04` (2), `rename05` (2), `rename06` (2), `rename07` (2), `rename08` (4), `rename10` (4), `fstatfs01` (4), `fsync01` (20), `mkdir09` (12)。
   - **静态与宿主单测**：`make fmt`、`make lint`、`make lint-la FEATURES=official,ltp-job-groups`（`-D warnings`）、`ext4_host` 155/155 全通过。
+  - **收尾（`b9d7db6`）**：修复剩余 1/33 用例 `fsconfig01`（`FSCONFIG_SET_PATH`/`FSCONFIG_SET_PATH_EMPTY`/`FSCONFIG_SET_FD` 对不支持路径/fd 参数返回 `EOPNOTSUPP (-95)`），RV musl 与 LA musl 均 2/2 TPASS，Batch 3C 33/33 全部通过（258 TPASS/列）。
+
+## 7. Issue #80、A/B 协作核对与单盘设备准备收尾
+
+- **Issue #80（`a9c4477`）**：实现运行中可执行文件写保护（`ETXTBSY`），在 `ExecIdentity` 记录 `fs_id`，通过 `FileObjectId { fs_id, inode }` + OverlayFS 上层实节点解析覆盖硬链接/符号链接/绑定挂载/`/proc/pid/exe`/`open_by_handle_at`/跨文件系统隔离；在 `open_path`/`open_by_handle_at`/`truncate_path` 副作用前拒绝写入与截断，在 `read_exec_cached`/`exec_identity` 拒绝存在可写打开描述的反向执行。宿主 `ext4_host` 156/156 通过；在隔离副本（`codex/b-clone-parent@2ae93aa` + `a9c4477`）实跑原版 `creat07` 四组合全通过（RV musl `0.22s`、RV glibc `0.46s`、LA musl `0.25s`、LA glibc `0.51s`，均 1 TPASS / 0 TFAIL / 0 TBROK）。已在 Issue `#80` 回复（未关闭）。
+- **A/B 协作反馈分类核对**：
+  - **B `#77`（`RLIMIT_FSIZE` / `SIGXFSZ`）— 需要后续集成时处理**：合并 `os/src/disk/vfs.rs` 写入路径时保持「先按文件尾计算 `O_APPEND` 偏移 → B 的 `bounded_write` → C 的 `write_preflight`」，并同时保留 C 的 `proc_fresh` 与 B 的 `SIGXFSZ` 投递；合并 `os/src/disk/vfs/file_copy.rs` 时同时保留 B 的 `bounded_write` 与 C 的 `fat_media()`。已核实当前 `#74` 写入失败不更新 `file.offset`，`ETXTBSY` 在 `resize_node` 之前拒绝，不破坏资源限制与信号语义。
+  - **B `#82`（工作目录状态拆分）— 需要后续集成时处理**：当前分支未引入 `self.paths`，按 B 建议保留 `self.processes[self.active].cwd` 保持独立构建；集成时需把 C 新增的 `os/src/disk/vfs/handle.rs:114`、`os/src/disk/vfs/mount.rs:283` 及 Batch 3D 新增的 `os/src/disk/vfs/fanotify.rs:538` 切至 `self.paths[self.fs_index].cwd`。
+  - **B `#73`（`epoll` EPOLLET `read_epoch`）— 当前分支无缺陷 / 已预留集成钩子**：已在 `os/src/disk/vfs/fanotify.rs` 预留 `Fanotifies::read_epoch`，集成时可直接接入 EPOLLET。
+  - **B `#83`（`Ram::SLOTS = 2048` 等）— 当前分支不存在问题**：`#83` 沿用 C 的 `SLOTS = 2048`，合并时保留单份即可，无新增 C 侧文件缺陷。
+  - **B `#84` / `#85` — 当前分支不存在功能缺陷 / 已交接**：未暴露新的 C 侧文件功能缺陷；B 在 `#84` 询问的 `epoll-ltp`（`epoll_ctl`）与 LA glibc `float_bessel` 小写开销测于不含 `#74` Batch 1/2 优化（按需 `/proc`、位图 `FdTable`、`Ram::write` 快速路径、锚定时间戳）的 B 分支，待后续集成正式评测后再统一分析性能。
+  - **B `#75` / `#76` / `#78` / `#79` — 当前分支不存在问题**：无暴露的 C 侧缺陷（B 已确认 `#78` 与 `#74` 无冲突）。
+  - **A `#72` 与 Issue `#81` — 属于 A/B 职责**：未启用 `la-nx-guard`；Issue `#81`（`epoll_wait02` 唤醒抖动）当前无证据指向 C 侧文件就绪通知/管道 EOF/fd 复用/对象释放通知缺失。
+- **单盘设备准备收尾（`1e1ca7c`）**：补齐 `/sys/block/loop{0..3}/stat`（含写扇区与 `io_ticks` 计数）、可写 VFAT 普通文件 `mknod`（特殊文件返回 `EPERM`）及 FAT32 顺序写入簇游标，消除大文件写入 O(N²) 链遍历；RV musl 与 LA musl `sync01`/`syncfs01`/`fsync04`/`fdatasync03` 均 4/4 通过（+4 TPASS/列）。
+
+## 8. Batch 3D：文件事件通知（固定 10 项 LTP 清单，+311 TPASS/列）
+
+- **开发前固定 10 项原版 LTP 目标用例**（不新增、不顺延 Batch 3E）：
+  `fanotify01`、`fanotify02`、`fanotify04`、`fanotify08`、`fanotify11`、`fanotify14`、`fanotify15`、`inotify03`、`inotify07`、`inotify08`。
+- **改动**：
+  - `os/src/disk/vfs/fanotify.rs`（新增）及 `vfs.rs`、`epoll.rs`、`fd_table.rs`、`inotify.rs`、`mount.rs`、`overlay.rs`、`procfs.rs`、`rename.rs`、`rtc.rs`、`statfs.rs`、`fat.rs`：
+    - 实现 `fanotify_init(262)` 与 `fanotify_mark(263)`、`read`/`poll`/`epoll`/`FIONREAD`/`fstatfs(ANON_INODE_FS_MAGIC)`、`anon_inode:[fanotify]`、`/boot/config-*` 中 `CONFIG_FANOTIFY=y` 及关闭自动释放。
+    - 支持 `FAN_CLASS_NOTIF`/`FAN_REPORT_TID`/`FAN_REPORT_FID`/`FAN_REPORT_DIR_FID`/`FAN_REPORT_NAME`/`FAN_REPORT_TARGET_FID`、`FAN_MARK_ADD`/`REMOVE`/`FLUSH`/`MOUNT`/`FILESYSTEM`/`IGNORED_MASK`/`IGNORE`/`IGNORED_SURV_MODIFY`/`ONLYDIR`/`DONT_FOLLOW`。
+    - 为事件返回的 fd 标记 `OpenFile.nonotify`（`FMODE_NONOTIFY`）防止关闭/读取产生自激事件；非 FID 模式在 `event.mask` 中不置 `FAN_ONDIR`；`statfs::fsid_for` 统一 `f_fsid`；FID-only 模式下目录事件上报父目录句柄并实现 128 项向后队列合并（保留 `FAN_ONDIR` 与 `FAN_DELETE_SELF` 边界）；补齐 VFAT 截断/删除/重命名与目录项自删事件通知。
+    - 预留 `Fanotifies::read_epoch` 供后续与 B `#73` EPOLLET 集成。
+  - `tests/ext4_host.rs`：新增 `stage3_fanotify_init_mark_read_and_errors`。
+- **双架构验证**（QEMU 9.2.1，RV musl 与 LA musl 结果完全一致）：
+  - **7/10 全部通过（`rc=0`，0 TFAIL，0 TBROK），各新增 +311 TPASS**：
+    `fanotify01` (156)、`fanotify02` (8)、`fanotify04` (9)、`fanotify08` (2)、`fanotify11` (2)、`fanotify14` (114)、`fanotify15` (20)。
+  - **3/10 确认依赖超范围底层能力（可写 `ext2`）**：
+    `inotify03`、`inotify07`、`inotify08` 均显式在 `/dev/loop0` 上执行 `mount(..., "ext2", ...)`（无 `.all_filesystems` 回退），返回 `ENODEV (19)` 中止；可写 EXT2/EXT4 不在本轮范围。
+  - **静态与宿主单测**：`make fmt`、`make lint`、`make lint-la FEATURES=official,ltp-job-groups`（`-D warnings`）、宿主 `ext4_host` 157/157 全通过。

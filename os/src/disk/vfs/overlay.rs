@@ -10,8 +10,8 @@ use core::ops::Range;
 
 pub(super) const MAX_MOUNTS: usize = 8;
 pub(super) const MAX_NODES: usize = 1024;
-pub(super) const FIRST_INODE: u32 = super::inotify::FIRST_INODE - MAX_NODES as u32;
-pub(super) const LAST_INODE: u32 = super::inotify::FIRST_INODE - 1;
+pub(super) const FIRST_INODE: u32 = super::fanotify::FIRST_INODE - MAX_NODES as u32;
+pub(super) const LAST_INODE: u32 = super::fanotify::FIRST_INODE - 1;
 const ENOSPC: isize = -28;
 
 pub(super) const fn contains(inode: u32) -> bool {
@@ -1783,7 +1783,7 @@ impl FileState {
             );
         }
         if last {
-            self.notify_delete_self(meta.inode);
+            self.notify_delete_self(meta.inode, directory);
             self.collect_overlay(meta.inode);
         }
         Ok(())
@@ -2029,7 +2029,7 @@ impl FileState {
         if let Some(target) = target
             && target_last
         {
-            self.notify_delete_self(target.inode);
+            self.notify_delete_self(target.inode, directory);
             self.collect_overlay(target.inode);
         }
         Ok(())

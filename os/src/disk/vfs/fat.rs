@@ -590,4 +590,12 @@ impl Mount {
             .ok_or(ENOENT)?
             .read_file(disk, self.node(inode)?, offset, out)
     }
+
+    pub(super) fn fsid(&self) -> u64 {
+        self.volume.map_or(0, |v| u64::from(v.serial))
+    }
+
+    pub(super) fn is_dir(&self, inode: u32) -> bool {
+        self.node(inode).is_ok_and(|n| n.directory)
+    }
 }
