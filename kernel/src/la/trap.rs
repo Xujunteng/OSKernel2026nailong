@@ -34,6 +34,12 @@ pub struct Context {
 }
 
 impl Context {
+    /// Sampled by the trap entry before saving the rest of the user registers.
+    #[cfg(feature = "la-suite")]
+    pub(crate) fn trapped_at(&self) -> u64 {
+        self.user_leave
+    }
+
     pub const fn new(entry: usize, stack: usize) -> Self {
         let mut regs = [0; 32];
         regs[3] = stack;
@@ -99,7 +105,7 @@ pub unsafe fn resume_for(
 }
 
 /// Keep the original one-shot timer armed for consecutive synchronous I/O.
-/// No cached translation survives a return to the scheduler.
+/// Only an eligible same-page syscall return may retain unchanged translations.
 ///
 /// # Safety
 /// As for resume_for. The callback must neither switch tasks nor edit
@@ -112,12 +118,14 @@ pub(crate) unsafe fn resume_io(
 ) -> (Trap, u64) {
     let mut user = 0u64;
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
-    // SAFETY: only the boot hart uses this ASID. Paging setup flushes it
-    // before the first entry. Each return to the scheduler clears PGDL and invalidates
-    // all translations before the kernel can edit or switch user tables.
-    // PLV0 runs in the direct windows between entries. Keep the barriers
-    // for new PTEs and instruction fetch, including the NX refill path.
+    // SAFETY: only the boot hart uses this ASID. PLV0 uses direct
+    // windows with PGDL clear. In the single-hart NX suite the first entry,
+    // a changed root or PTE, or a different continuation forces a flush.
     unsafe {
+        #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+        if super::tlb::USER_TLB.needs_flush(space.root(), context.pc) {
+            asm!("dbar 0", "invtlb 0, $zero, $zero", options(nostack));
+        }
         asm!("csrwr {root}, 0x19", "dbar 0", "ibar 0",
             root = inout(reg) space.root() => _, options(nostack));
         if let Some(interval) = ticks {
@@ -139,16 +147,17 @@ pub(crate) unsafe fn resume_io(
         if ticks.is_some() {
             super::timer::stop();
         }
-        asm!(
-            "csrwr $zero, 0x19",
-            "invtlb 0, $zero, $zero",
-            options(nostack)
-        );
+        asm!("csrwr $zero, 0x19", options(nostack));
+        #[cfg(not(all(feature = "la-suite", feature = "la-nx-refill")))]
+        asm!("invtlb 0, $zero, $zero", options(nostack));
     }
+    let code = (context.estat >> 16) & 0x3f;
+    #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+    super::tlb::USER_TLB.trapped(code, context.regs[11], context.pc);
     (
         Trap {
             plv: context.plv,
-            code: (context.estat >> 16) & 0x3f,
+            code,
             badv: context.badv,
             pending: context.estat & 0x1fff,
         },

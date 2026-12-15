@@ -11,8 +11,12 @@ from static_disk_probe import ROOT, build_probe, digest, root_image
 from test_inventory import json_write
 
 PROBES = (
+    ("a_la_clock_sleep", "a_la_clock_sleep", b"LA clock_nanosleep deadlines and signal remainder verified"),
+    ("b_futex_bitset", "b_futex_bitset", b"futex masks, requeue, relative and absolute deadlines verified"),
+    ("b_pgroup", "b_pgroup", b"LA job-control handlers, group stop, blocked and ignored continue, wait4 and waitid verified"),
     ("a_la_resident_io", "a_la_resident_io", b"LA resident file I/O verified"),
     ("b_la_process_probe", "process-probe", b"LA fork TIDs and image, anonymous and file page protections verified"),
+    ("a_la_fork_reuse", "fork-clock", b"LA repeated fork, private ELF and clock copyout COW verified"),
     ("a_la_sched", "a_la_sched", b"LA sched_attr, FIFO dispatch and reset-on-fork verified"),
     ("b_rv_vm_shm_probe", "vm-shm-probe", b"LA private mmap, fork copyout and SysV shm lifetime verified"),
 )

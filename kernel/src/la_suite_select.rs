@@ -56,18 +56,17 @@ impl Wait {
         nofile: usize,
         hz: u64,
     ) -> Result<Self, isize> {
+        // A relative wait starts at syscall entry. Include the time spent
+        // saving registers, validating arguments and inspecting descriptors.
+        // A retry retains the original Wait and never resets this deadline.
+        let entered = task.context.trapped_at();
         let (interest, timeout, deadline, mask, mask_size) = if id == 72 {
             let [nfds, r, w, e, timeout, sigarg] = args;
             let (mask, size) = Select::signal_arg::<UserMemory>(sigarg)?;
             let deadline = if timeout == 0 {
                 u64::MAX
             } else {
-                crate::linux_sleep::deadline(
-                    timeout,
-                    constant_clock::ticks(),
-                    hz,
-                    UserMemory::load,
-                )?
+                crate::linux_sleep::deadline(timeout, entered, hz, UserMemory::load)?
             };
             let select = Select::load::<UserMemory>(nfds, [r, w, e])?;
             let mut boxed = Vec::new();
@@ -88,12 +87,7 @@ impl Wait {
             let deadline = if timeout == 0 {
                 u64::MAX
             } else {
-                crate::linux_sleep::deadline(
-                    timeout,
-                    constant_clock::ticks(),
-                    hz,
-                    UserMemory::load,
-                )?
+                crate::linux_sleep::deadline(timeout, entered, hz, UserMemory::load)?
             };
             (Interest::Poll { fds, nfds }, timeout, deadline, mask, size)
         } else {
@@ -107,19 +101,13 @@ impl Wait {
                 if ms < 0 {
                     u64::MAX
                 } else {
-                    let now = constant_clock::ticks();
                     let ticks = (u128::from(ms as u64) * u128::from(hz)).div_ceil(1000) as u64;
-                    now.saturating_add(ticks)
+                    entered.saturating_add(ticks)
                 }
             } else if time_arg == 0 {
                 u64::MAX
             } else {
-                crate::linux_sleep::deadline(
-                    time_arg,
-                    constant_clock::ticks(),
-                    hz,
-                    UserMemory::load,
-                )?
+                crate::linux_sleep::deadline(time_arg, entered, hz, UserMemory::load)?
             };
             (
                 Interest::Epoll {

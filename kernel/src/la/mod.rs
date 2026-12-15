@@ -38,3 +38,6 @@ pub fn init() {
 mod probe;
 #[cfg(all(feature = "la-platform", not(feature = "la-firstcase")))]
 pub use probe::verify;
+
+#[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+mod tlb;

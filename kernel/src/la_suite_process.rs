@@ -1273,8 +1273,7 @@ pub(super) fn run(
         let tgid = tasks.slots[tasks.slots[active].group].id.pid;
         // No pipe, socket or watch can become ready through resident_io.
         // Keep CPU timers and pending signals on the normal dispatch path.
-        let allow_io = tasks.posix.len() == 0
-            && limits.fsize.soft == usize::MAX
+        let allow_inline = tasks.posix.len() == 0
             && tasks.slots[active].state == State::Ready
             && tasks.slots[active].signals.pending.mask == 0
             && tasks.slots[tasks.slots[active].group].shared_pending.mask == 0;
@@ -1285,7 +1284,27 @@ pub(super) fn run(
         let mut file_clock = crate::la::rtc::FileClock::default();
         let (event, user) = unsafe {
             trap::resume_io(space, &mut task.context, interval, |ctx| {
-                if !allow_io || !matches!(ctx.regs[11], 63 | 64) {
+                if !allow_inline {
+                    return false;
+                }
+                if ctx.regs[11] == 113 && matches!(ctx.regs[4] as i32, 1 | 4 | 6 | 7) {
+                    let address = ctx.regs[5];
+                    if address % PAGE_SIZE > PAGE_SIZE - 16
+                        || task.mapping.private_offset(address).is_none()
+                    {
+                        return false;
+                    }
+                    let Some((data, _)) = user_chunk(address, true) else {
+                        return false;
+                    };
+                    // One writable, private page. VM/COW buffers and CPU or
+                    // realtime clocks still use the regular syscall path.
+                    let ts = threads::monotonic_timespec(constant_clock::ticks(), hz);
+                    core::ptr::copy_nonoverlapping(ts.as_ptr(), data, ts.len());
+                    ctx.regs[4] = 0;
+                    return true;
+                }
+                if !matches!(ctx.regs[11], 63 | 64) || limits.fsize.soft != usize::MAX {
                     return false;
                 }
                 let write = ctx.regs[11] == 64;
