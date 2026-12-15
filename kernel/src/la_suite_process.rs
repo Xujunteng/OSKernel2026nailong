@@ -1071,13 +1071,23 @@ impl<'a> Tasks<'a> {
     }
 
     fn kill(&mut self, selector: i32, signal: usize) -> Result<(), isize> {
+        let sender = self.slots[self.active].group;
+        let info = SignalInfo::process(self.slots[sender].id.pid);
+        self.kill_with_info(selector, signal, info)
+    }
+
+    fn kill_with_info(
+        &mut self,
+        selector: i32,
+        signal: usize,
+        info: SignalInfo,
+    ) -> Result<(), isize> {
         validate_kill(signal)?;
         if selector == 1 {
             // The suite supervisor exists but has no userspace signal handler.
             return if signal == 0 { Ok(()) } else { Err(-1) };
         }
         let sender = self.slots[self.active].group;
-        let info = SignalInfo::process(self.slots[sender].id.pid);
         let mut found = false;
         for group in 0..LIMIT {
             let leader = &self.slots[group];
@@ -1737,27 +1747,61 @@ pub(super) fn run(
                 _ => {
                     let task_tid = task.id.pid;
                     let value = if crate::vfs::FileState::handles(id) {
-                        if fs.descriptors.needs_proc_snapshot(id, args) {
-                            tasks.publish_tasks(fs.descriptors, hz);
-                        }
                         if let Some(pid) = fs.descriptors.proc_maps_request(id, args) {
+                            tasks.publish_tasks(fs.descriptors, hz);
                             fs.descriptors.set_proc_maps(pid, tasks.proc_maps(pid));
+                            fs.descriptors.mark_proc_fresh();
+                        } else {
+                            fs.descriptors.begin_lazy_proc();
                         }
-                        let result = fs
+                        let mut result = fs
                             .descriptors
                             .syscall_may_block::<UserMemory, _>(fs.disk, id, args, task_tid);
+                        if fs.descriptors.take_needs_proc_retry() {
+                            tasks.publish_tasks(fs.descriptors, hz);
+                            fs.descriptors.mark_proc_fresh();
+                            result = fs
+                                .descriptors
+                                .syscall_may_block::<UserMemory, _>(fs.disk, id, args, task_tid);
+                        }
                         if let Some((file, first)) = fs.descriptors.take_file_truncation() {
                             suite_vm::invalidate_file(file, first, space);
                         }
                         while let Some(sig) = fs.descriptors.take_pending_signal() {
-                            match sig.target {
-                                crate::vfs::SignalTarget::Pid(pid) => {
+                            match (sig.target, sig.si_fd) {
+                                (crate::vfs::SignalTarget::Pid(pid), Some(fd)) => {
+                                    let _ = tasks.kill_with_info(
+                                        pid as i32,
+                                        sig.signo,
+                                        SignalInfo::sigpoll(5, 0x441, fd),
+                                    );
+                                }
+                                (crate::vfs::SignalTarget::Pgrp(pgid), Some(fd)) => {
+                                    let _ = tasks.kill_with_info(
+                                        -(pgid as i32),
+                                        sig.signo,
+                                        SignalInfo::sigpoll(5, 0x441, fd),
+                                    );
+                                }
+                                (crate::vfs::SignalTarget::Tid(tid), Some(fd)) => {
+                                    if let Some(target_slot) = tasks.used_slots().find(|&s| {
+                                        tasks.slots[s].state.is_live()
+                                            && tasks.slots[s].id.pid == tid
+                                    }) {
+                                        let _ = tasks.send_signal(
+                                            target_slot,
+                                            sig.signo,
+                                            SignalInfo::sigpoll(5, 0x441, fd),
+                                        );
+                                    }
+                                }
+                                (crate::vfs::SignalTarget::Pid(pid), None) => {
                                     let _ = tasks.kill(pid as i32, sig.signo);
                                 }
-                                crate::vfs::SignalTarget::Pgrp(pgid) => {
+                                (crate::vfs::SignalTarget::Pgrp(pgid), None) => {
                                     let _ = tasks.kill(-(pgid as i32), sig.signo);
                                 }
-                                crate::vfs::SignalTarget::Tid(tid) => {
+                                (crate::vfs::SignalTarget::Tid(tid), None) => {
                                     let sender_pid = tasks.slots[tasks.slots[active].group].id.pid;
                                     if let Some(target_slot) = tasks.used_slots().find(|&s| {
                                         tasks.slots[s].state.is_live()
@@ -1796,7 +1840,7 @@ pub(super) fn run(
                         && crate::vfs::is_blocking_record_lock(args[1] as u32)
                     {
                         State::RecordLockWait(generation)
-                    } else if matches!(id, 45 | 56)
+                    } else if matches!(id, 45 | 56 | 265 | 437)
                         && let Some(deadline_ns) = fs.descriptors.next_lease_deadline_ns()
                     {
                         let now_ns = crate::la::rtc::unix_nanoseconds().unwrap_or(0);

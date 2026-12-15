@@ -433,6 +433,44 @@ pub(crate) fn broken_pipe() {
     );
 }
 
+pub(crate) fn send_sigpoll_pid(pid: usize, signo: usize, fd: i32) -> isize {
+    if !(1..=64).contains(&signo) {
+        return -22;
+    }
+    let run = RUN.exclusive_access();
+    send_group(&run, pid, Event::sigpoll(signo, 5, 0x441, fd))
+}
+
+pub(crate) fn send_sigpoll_tid(tid: usize, signo: usize, fd: i32) -> isize {
+    if !(1..=64).contains(&signo) {
+        return -22;
+    }
+    let run = RUN.exclusive_access();
+    let Some(target) = run.tasks().find(|t| t.getpid() == tid) else {
+        return -3;
+    };
+    send_to(
+        &run,
+        target,
+        Event::sigpoll(signo, 5, 0x441, fd),
+        Destination::Thread,
+    )
+}
+
+pub(crate) fn send_sigpoll_pgrp(pgid: usize, signo: usize, fd: i32) -> isize {
+    if !(1..=64).contains(&signo) {
+        return -22;
+    }
+    let run = RUN.exclusive_access();
+    let ev = Event::sigpoll(signo, 5, 0x441, fd);
+    for leader in run.visible_tasks().filter(|t| t.getpid() == t.tgid()) {
+        if leader.membership.pgid() == pgid {
+            let _ = send_group(&run, leader.tgid(), ev);
+        }
+    }
+    0
+}
+
 pub(crate) fn tkill(tgid: Option<i32>, tid: usize, signo: usize) -> isize {
     let tid = tid as i32;
     let signo = signo as i32;

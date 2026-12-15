@@ -1,0 +1,12 @@
+--- a/target/loongarch/cpu.c
++++ b/target/loongarch/cpu.c
+@@ -196,2 +196,5 @@
+         QEMU_FALLTHROUGH;
++    /* PNX is an instruction fetch fault. Reading BADI at the same
++     * non-executable PC would raise PNX again before entering the guest. */
++    case EXCCODE_PNX:
+     case EXCCODE_PIF:
+@@ -217,3 +220,2 @@
+     case EXCCODE_PNR:
+-    case EXCCODE_PNX:
+     case EXCCODE_PPI:

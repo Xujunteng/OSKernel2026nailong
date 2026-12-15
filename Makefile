@@ -96,6 +96,18 @@ smoke: build
 	KERNEL="$(RV_KERNEL)" python3 scripts/smoke.py --arch riscv64 --profile $(SMOKE_PROFILE) --timeout $(TIMEOUT) --log "$(LOG)" -- sh scripts/qemu.sh
 smoke-la: build-la
 	KERNEL_LA="$(LA_KERNEL)" python3 scripts/smoke.py --arch loongarch64 --timeout $(TIMEOUT) --log "$(LA_LOG)" -- sh scripts/qemu-la.sh
+# This diagnostic deliberately exercises a PNX path that hangs on stock 9.2.1.
+.PHONY: smoke-la-nx
+smoke-la-nx:
+	$(MAKE) build-la FEATURES=la-nx-hit-probe LA_TARGET_DIR="$(TARGET_DIR)/la-nx" LA_KERNEL=build/kernels/la-nx.elf
+	KERNEL_LA="$(CURDIR)/build/kernels/la-nx.elf" python3 scripts/la_platform.py --nx-hit --timeout $(TIMEOUT) $(if $(LA_IMAGE),--image "$(LA_IMAGE)")
+
+# Kernel-only control. Leave the PNX diagnostic above unchanged.
+.PHONY: smoke-la-nx-guard
+smoke-la-nx-guard:
+	$(MAKE) build-la FEATURES=la-nx-hit-probe,la-nx-guard LA_TARGET_DIR="$(TARGET_DIR)/la-guard" LA_KERNEL=build/kernels/la-guard.elf
+	KERNEL_LA="$(CURDIR)/build/kernels/la-guard.elf" python3 scripts/la_platform.py --nx-guard --timeout $(TIMEOUT) $(if $(LA_IMAGE),--image "$(LA_IMAGE)")
+
 smoke-la-platform:
 	$(MAKE) build-la FEATURES=la-platform LA_TARGET_DIR="$(TARGET_DIR)/la-platform" LA_KERNEL=build/kernels/la-platform.elf
 	KERNEL_LA="$(CURDIR)/build/kernels/la-platform.elf" python3 scripts/la_platform.py --timeout $(TIMEOUT) $(if $(LA_IMAGE),--image "$(LA_IMAGE)")
@@ -153,10 +165,16 @@ test-elf:
 	rustc --edition=2024 --test os/src/sha256.rs -o build/sha256-tests
 	build/sha256-tests
 test: test-elf
+	rustc --edition=2024 --test --cfg 'feature="la-firstcase"' --cfg 'feature="la-suite"' kernel/src/la/mm.rs -o build/la-mm-tests
+	build/la-mm-tests
 	rustc --edition=2024 --test kernel/src/la_signals.rs -o build/la-signals-tests
 	build/la-signals-tests
 	rustc --edition=2024 --test common/klog.rs -o build/kernel-log-tests
 	build/kernel-log-tests
+	rustc --edition=2024 --test kernel/src/la/nx_step.rs -o build/la-nx-step-tests
+	build/la-nx-step-tests
+	rustc --edition=2024 --test kernel/src/la/nx_block.rs -o build/la-nx-block-tests
+	build/la-nx-block-tests
 	rustc --edition=2024 --test kernel/src/la/rtc.rs -o build/la-rtc-tests
 	build/la-rtc-tests
 	rustc --edition=2024 --test common/linux_accounts.rs -o build/linux-accounts-tests

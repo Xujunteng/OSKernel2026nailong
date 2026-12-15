@@ -382,8 +382,53 @@ fn check_truncate_reuse() {
     expect(syscall(57, [guard_fd, 0, 0, 0, 0, 0]), 0, 164);
 }
 
+fn exec(path: usize) -> isize {
+    let argv = [path, 0];
+    syscall(221, [path, argv.as_ptr() as usize, 0, 0, 0, 0])
+}
+
+// The file is executable but contains no ELF header. ENOEXEC proves the
+// loader reached the bytes, ETXTBSY means a writable description is live.
+fn check_mapping_exec() {
+    let path = c"/mapped-writer".as_ptr() as usize;
+    if syscall(79, [CWD, path, [0u64; 32].as_mut_ptr() as usize, 0, 0, 0]) == 0 {
+        // Re-entry in the child after successful address-space replacement.
+        expect(exec(path), -8, 180);
+        finish(0);
+    }
+    child_status(
+        181,
+        || {
+            let fd = checked(syscall(56, [CWD, path, 0o302, 0o755, 0, 0]), 182);
+            expect(syscall(46, [fd, 3 * PAGE, 0, 0, 0, 0]), 0, 183);
+            let view = map(fd, 3 * PAGE, RW, SHARED, 184);
+            expect(syscall(57, [fd, 0, 0, 0, 0, 0]), 0, 185);
+            store(view, 42);
+            expect(syscall(215, [view + PAGE, PAGE, 0, 0, 0, 0]), 0, 186);
+            child_status(
+                187,
+                || {
+                    store(view, 43);
+                    expect(exec(path), -26, 188);
+                },
+                0,
+            );
+            expect(byte(view), 43, 189);
+            expect(syscall(215, [view, PAGE, 0, 0, 0, 0]), 0, 190);
+            // The last leaf is still deferred and must retain the file.
+            expect(exec(path), -26, 191);
+            exec(c"/c-file-mapping-probe".as_ptr() as usize);
+            finish(192);
+        },
+        0,
+    );
+    expect(exec(path), -8, 193);
+    expect(syscall(35, [CWD, path, 0, 0, 0, 0]), 0, 194);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
+    check_mapping_exec();
     check_ext4_mapping();
     check_sparse_mapping();
     check_truncate_mapping();

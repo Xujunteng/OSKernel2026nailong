@@ -60,7 +60,15 @@ pub(super) fn device_number(inode: u32) -> Option<(u32, u32)> {
 impl FileState {
     pub(super) fn open_device(&self, node: Metadata, number: (u32, u32)) -> Result<u32> {
         if node.mode & 0xf000 == 0x6000 {
-            return self.blocks.find(number).ok_or(super::ENXIO);
+            return self
+                .blocks
+                .find(number)
+                .or_else(|| super::loopdev::find_block(number))
+                .or_else(|| super::ramdisk::find_block(number))
+                .ok_or(super::ENXIO);
+        }
+        if let Some(ctl) = super::loopdev::find_char(number) {
+            return Ok(ctl);
         }
         let devices = self.rtc.ok_or(super::ENXIO)?;
         if node.mode & 0xf000 != 0x2000 {
@@ -134,11 +142,20 @@ impl FileState {
         const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
         const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
         let (_, file) = self.open_file(fd)?;
+        if file.flags & super::O_PATH != 0 {
+            return Err(super::EBADF);
+        }
         let cmd = request as u32;
-        if let Some(dev) = file.device
-            && self.blocks.capacity(dev).is_some()
-        {
-            return self.blocks.ioctl::<U>(dev, cmd, arg);
+        if let Some(dev) = file.device {
+            if super::loopdev::contains(dev) {
+                return self.loop_ioctl::<U>(dev, cmd, arg);
+            }
+            if super::ramdisk::is_device(dev) {
+                return self.ramdisk_ioctl::<U>(dev, cmd, arg);
+            }
+            if self.blocks.capacity(dev).is_some() {
+                return self.blocks.ioctl::<U>(dev, cmd, arg);
+            }
         }
         if cmd == FIONREAD {
             let queued = match file.object {
@@ -148,6 +165,7 @@ impl FileState {
                 super::Object::Fifo(end) => Some(self.pipes.queued(end.queue)),
                 super::Object::UnixStream(stream) => Some(self.pipes.queued(stream.receive)),
                 super::Object::Inotify(index) => Some(self.inotifies.queued_bytes(index)),
+                super::Object::Fanotify(index) => Some(self.fanotifies.queued_bytes(index)),
                 _ => None,
             };
             if let Some(count) = queued {
@@ -174,6 +192,10 @@ impl FileState {
             if cmd == FS_IOC_GETFLAGS {
                 let flags = if inode >= super::FIRST_INODE {
                     self.ram.borrow().fs_flags(inode)?
+                } else if super::ext2::contains(inode) {
+                    self.ext2_mount
+                        .borrow()
+                        .fs_flags(&mut self.ext2_media()?, inode)?
                 } else {
                     0
                 };
@@ -182,12 +204,24 @@ impl FileState {
             }
             self.check_mount_write(file.mount)?;
             self.check_tmpfs_writable(inode)?;
-            if inode < super::FIRST_INODE {
-                return Err(super::EROFS);
-            }
             let mut raw = [0u8; 4];
             U::load(arg, &mut raw)?;
             let flags = u32::from_le_bytes(raw);
+            if super::ext2::contains(inode) {
+                if !self.ext2_mount.borrow().writable() {
+                    return Err(super::EROFS);
+                }
+                self.ext2_mount.borrow_mut().set_fs_flags(
+                    &mut self.ext2_media()?,
+                    inode,
+                    flags,
+                    U::realtime().map_or(0, |t| t.0),
+                )?;
+                return Ok(0);
+            }
+            if inode < super::FIRST_INODE {
+                return Err(super::EROFS);
+            }
             self.ram
                 .borrow_mut()
                 .set_fs_flags(inode, flags, U::realtime())?;

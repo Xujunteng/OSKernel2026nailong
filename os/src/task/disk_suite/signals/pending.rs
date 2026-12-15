@@ -74,6 +74,17 @@ impl Event {
         ev
     }
 
+    pub fn sigpoll(signo: usize, code: i32, band: i64, fd: i32) -> Self {
+        let mut ev = Self {
+            signo,
+            code,
+            ..Self::default()
+        };
+        ev.fields[0..8].copy_from_slice(&band.to_ne_bytes());
+        ev.fields[8..12].copy_from_slice(&fd.to_ne_bytes());
+        ev
+    }
+
     pub fn info(self) -> [u8; 128] {
         let mut info = [0; 128];
         info[..4].copy_from_slice(&(self.signo as i32).to_ne_bytes());

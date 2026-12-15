@@ -11,7 +11,7 @@ mod write;
 
 const SECTOR: u64 = 512;
 const ENTRY: usize = 32;
-const SLOTS: usize = 256;
+const SLOTS: usize = 512;
 pub(super) const FIRST: u32 = super::blocks::FIRST - SLOTS as u32;
 
 pub(super) fn contains(inode: u32) -> bool {
@@ -326,6 +326,10 @@ struct Node {
     read_only: bool,
     cluster: u32,
     size: u32,
+    cursor_index: u32,
+    cursor_cluster: u32,
+    tail_index: u32,
+    tail_cluster: u32,
     modified: time::Modified,
     name: [u8; 255],
     name_len: usize,
@@ -341,6 +345,10 @@ impl Node {
         read_only: false,
         cluster: 0,
         size: 0,
+        cursor_index: 0,
+        cursor_cluster: 0,
+        tail_index: 0,
+        tail_cluster: 0,
         modified: time::Modified::UNSET,
         name: [0; 255],
         name_len: 0,
@@ -436,21 +444,30 @@ impl Mount {
             return Err(EIO);
         }
         let index = inode.checked_sub(FIRST).ok_or(ENOENT)? as usize;
-        (index < self.used).then(|| self.nodes[index]).ok_or(ENOENT)
+        if index < self.used && (index == 0 || self.nodes[index].key != 0) {
+            Ok(self.nodes[index])
+        } else {
+            Err(ENOENT)
+        }
     }
 
     fn remember(&mut self, mut node: Node, parent: u32) -> Result<u32> {
         if let Some(index) = self.nodes[..self.used]
             .iter()
-            .position(|n| n.key == node.key)
+            .position(|n| n.key != 0 && n.key == node.key)
         {
             if self.nodes[index].parent != parent {
                 return Err(EIO);
             }
             return Ok(FIRST + index as u32);
         }
-        let slot = self.nodes.get_mut(self.used).ok_or(-23isize)?;
         node.parent = parent;
+        if let Some(index) = self.nodes[1..self.used].iter().position(|n| n.key == 0) {
+            let slot = index + 1;
+            self.nodes[slot] = node;
+            return Ok(FIRST + slot as u32);
+        }
+        let slot = self.nodes.get_mut(self.used).ok_or(-23isize)?;
         *slot = node;
         self.used += 1;
         Ok(FIRST + self.used as u32 - 1)
@@ -572,5 +589,13 @@ impl Mount {
         self.volume
             .ok_or(ENOENT)?
             .read_file(disk, self.node(inode)?, offset, out)
+    }
+
+    pub(super) fn fsid(&self) -> u64 {
+        self.volume.map_or(0, |v| u64::from(v.serial))
+    }
+
+    pub(super) fn is_dir(&self, inode: u32) -> bool {
+        self.node(inode).is_ok_and(|n| n.directory)
     }
 }

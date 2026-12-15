@@ -229,8 +229,17 @@ pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result
                 }
             }
         } else {
-            src.image
-                .copy_to_nonoverlapping(dst.image, mapping.used_bytes());
+            // The loader packs whole aligned pages. Move eight words per
+            // iteration instead of branching once per word in generic memcpy.
+            let bytes = mapping.used_bytes();
+            assert!(bytes.is_multiple_of(PAGE_SIZE));
+            let from = src.image.cast::<core::mem::MaybeUninit<u64>>();
+            let to = dst.image.cast::<core::mem::MaybeUninit<u64>>();
+            for base in (0..bytes / 8).step_by(8) {
+                for word in base..base + 8 {
+                    to.add(word).write(from.add(word).read());
+                }
+            }
         }
         let stack_flags =
             &(&*src.flags)[IMAGE_BYTES / PAGE_SIZE..][..mapping.stack_bytes / PAGE_SIZE];

@@ -2,7 +2,7 @@
 //! Mounts of RAM-backed tmpfs and VFAT on registered VirtIO volumes.
 use super::{
     EBUSY, EINVAL, ENODEV, ENOTDIR, EROFS, Ext4, FIRST_INODE, FileState, MAX_PATH, Object, ReadAt,
-    Result, User, errno, ext4, fat, overlay, procfs, rtc,
+    Result, User, errno, ext2, ext4, fat, overlay, procfs, rtc,
 };
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -12,7 +12,7 @@ use procfs::ProcOutput;
 mod mount_api;
 pub(super) use mount_api::mount_bits;
 
-const MS_RDONLY: usize = 1;
+pub(super) const MS_RDONLY: usize = 1;
 pub(super) const MS_NODEV: usize = 4;
 pub(super) const MS_NOEXEC: usize = 8;
 pub(super) const MS_NOATIME: usize = 1024;
@@ -120,6 +120,12 @@ impl FileState {
     }
 
     pub(super) fn mount_flags(&self, id: u32) -> usize {
+        if id == 1
+            && let Some(root) = self.instances.first()
+            && root.id == 1
+        {
+            return root.flags;
+        }
         self.instances
             .iter()
             .find(|m| m.id == id)
@@ -155,6 +161,7 @@ impl FileState {
         if flags & MS_RDONLY == 0 {
             if instance.fs_root == ext4::ROOT && instance.root < FIRST_INODE
                 || fat::contains(instance.root) && !self.mount.borrow().writable()
+                || ext2::contains(instance.root) && !self.ext2_mount.borrow().writable()
             {
                 return Err(EROFS);
             }
@@ -204,6 +211,8 @@ impl FileState {
     pub(super) fn filesystem_id(&self, inode: u32) -> u32 {
         if fat::contains(inode) {
             fat::FIRST
+        } else if ext2::contains(inode) {
+            ext2::ROOT
         } else if overlay::contains(inode) {
             self.overlay_filesystem_id(inode)
         } else if procfs::is_proc(inode) {
@@ -231,16 +240,29 @@ impl FileState {
         }
         let dev = if fat::contains(inode) {
             self.blocks.mounted
+        } else if ext2::contains(inode) {
+            self.blocks.ext2_mounted
         } else if procfs::is_proc(inode)
             || inode == 0
-            || ((super::inotify::FIRST_INODE..super::runtime::FIRST_INODE).contains(&inode))
+            || ((super::fanotify::FIRST_INODE..super::runtime::FIRST_INODE).contains(&inode))
         {
             None
         } else {
             Some(self.blocks.root)
         };
-        dev.and_then(|d| self.blocks.number(d))
-            .unwrap_or(DeviceNumber { major: 0, minor: 0 })
+        dev.and_then(|d| {
+            if super::ramdisk::is_device(d) {
+                super::ramdisk::device_number(d)
+            } else if let Some(minor) = super::loopdev::loop_index(d) {
+                Some(DeviceNumber {
+                    major: 7,
+                    minor: minor as u32,
+                })
+            } else {
+                self.blocks.number(d)
+            }
+        })
+        .unwrap_or(DeviceNumber { major: 0, minor: 0 })
     }
 
     pub(super) fn mount_id(&self, inode: u32) -> u32 {
@@ -253,6 +275,144 @@ impl FileState {
                 .find(|m| !m.bind && m.root == root)
                 .map_or(0, |m| m.id),
         }
+    }
+
+    fn resolve_block_mount_device<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        source: &str,
+    ) -> Result<u32> {
+        let node = self
+            .resolve(fs, self.paths[self.fs_index].cwd, source, true)
+            .map_err(|e| if e == super::ENOENT { ENODEV } else { e })?;
+        if node.mode & 0o170000 != 0o060000 {
+            return Err(-15); // ENOTBLK
+        }
+        let num = node.device().ok_or(ENODEV)?;
+        let device = self
+            .blocks
+            .find(num)
+            .or_else(|| super::loopdev::find_block(num))
+            .or_else(|| super::ramdisk::find_block(num))
+            .ok_or(ENODEV)?;
+        if self.blocks.overlaps_mount(device) {
+            return Err(EBUSY);
+        }
+        if super::loopdev::is_loop(device) {
+            if !self.loops.is_bound(device) {
+                return Err(EINVAL);
+            }
+        } else if !super::ramdisk::is_device(device) {
+            let index = device - super::blocks::FIRST;
+            if index < 5
+                && (index == 0 || fs.other_partition(index as usize).map_err(errno)?.is_none())
+            {
+                return Err(EBUSY);
+            }
+        }
+        Ok(device)
+    }
+
+    fn block_device_writable(&self, device: u32) -> bool {
+        if super::loopdev::is_loop(device) {
+            self.loops.writable(device)
+        } else if super::ramdisk::is_device(device) {
+            self.ramdisk.borrow().writable(device)
+        } else {
+            self.blocks.writable(device)
+        }
+    }
+
+    fn has_open_block_writer(&self) -> bool {
+        self.files.iter().flatten().any(|file| {
+            file.flags & 3 != 0
+                && file.device.is_some_and(|d| {
+                    (self.blocks.path(d).is_some()
+                        || super::loopdev::is_loop(d)
+                        || super::ramdisk::is_device(d))
+                        && self.blocks.overlaps_mount(d)
+                })
+        })
+    }
+
+    pub(super) fn attach_vfat_detached<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        source: &str,
+        ro: bool,
+    ) -> Result<u32> {
+        if self.instances.iter().any(|m| m.fs_root == fat::FIRST) || self.blocks.mounted.is_some() {
+            return Err(EBUSY);
+        }
+        let device = self.resolve_block_mount_device(fs, source)?;
+        let dev_writable = self.block_device_writable(device);
+        let writable = !ro && dev_writable;
+        self.blocks.mounted = Some(device);
+        if self.has_open_block_writer() {
+            self.blocks.mounted = None;
+            return Err(EBUSY);
+        }
+        let result = (|| {
+            let mut disk = self.fat_media()?;
+            let partition = ext4::Partition::whole(disk.size_bytes());
+            self.mount
+                .borrow_mut()
+                .attach(0, partition, writable, &mut disk)
+        })();
+        if let Err(err) = result {
+            self.blocks.mounted = None;
+            return Err(err);
+        }
+        Ok(fat::FIRST)
+    }
+
+    pub(super) fn attach_ext2_detached<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        source: &str,
+        ro: bool,
+        user_xattr: bool,
+    ) -> Result<u32> {
+        if self.instances.iter().any(|m| m.fs_root == ext2::ROOT)
+            || self.blocks.ext2_mounted.is_some()
+        {
+            return Err(EBUSY);
+        }
+        let device = self.resolve_block_mount_device(fs, source)?;
+        let dev_writable = self.block_device_writable(device);
+        let writable = !ro && dev_writable;
+        self.blocks.ext2_mounted = Some(device);
+        if self.has_open_block_writer() {
+            self.blocks.ext2_mounted = None;
+            return Err(EBUSY);
+        }
+        let result = (|| {
+            let mut disk = self.ext2_media()?;
+            let partition = ext4::Partition::whole(disk.size_bytes());
+            let mut mount = self.ext2_mount.borrow_mut();
+            mount.open(partition, &mut disk, writable)?;
+            mount.covered = 0;
+            mount.set_user_xattr(user_xattr);
+            Ok(())
+        })();
+        if let Err(err) = result {
+            self.ext2_mount.get_mut().reset();
+            self.blocks.ext2_mounted = None;
+            return Err(err);
+        }
+        Ok(ext2::ROOT)
+    }
+
+    pub(super) fn reconfigure_mount_ro(&mut self, mount_id: u32, ro: bool) -> Result<()> {
+        let Some(instance) = self.instances.iter_mut().find(|m| m.id == mount_id) else {
+            return Ok(());
+        };
+        if ro {
+            instance.flags |= MS_RDONLY;
+        } else {
+            instance.flags &= !MS_RDONLY;
+        }
+        Ok(())
     }
 
     fn attach_tmpfs<U: User>(
@@ -340,7 +500,7 @@ impl FileState {
         fs: &mut Ext4<'_, R>,
         mount: &Tmpfs,
     ) -> Result<u32> {
-        if fat::contains(mount.covered) {
+        if fat::contains(mount.covered) || ext2::contains(mount.covered) {
             self.mounted_parent(fs, mount.covered)
         } else {
             Ok(self.lookup_underlying(fs, mount.covered, b"..")?.inode)
@@ -529,6 +689,8 @@ impl FileState {
         if !current.bind {
             if src.inode == fat::FIRST {
                 self.mount.get_mut().covered = dst.inode;
+            } else if src.inode == ext2::ROOT {
+                self.ext2_mount.get_mut().covered = dst.inode;
             } else if overlay::contains(src.inode) {
                 self.overlay
                     .get_mut()
@@ -659,6 +821,33 @@ impl FileState {
                 if self.mount.borrow().writable() == (flags & MS_RDONLY != 0) {
                     return Err(EROFS);
                 }
+            } else if target.inode == ext2::ROOT {
+                let ro = flags & MS_RDONLY != 0;
+                let was_writable = self.ext2_mount.borrow().writable();
+                if ro && was_writable {
+                    if self.files.iter().flatten().any(|f| {
+                        f.mount == target.mount
+                            && f.flags & 3 != 0
+                            && f.device.is_none()
+                            && matches!(f.object, Object::Node(_))
+                    }) || self
+                        .mapping_refs
+                        .iter()
+                        .any(|r| r.path.mount == target.mount && r.writable)
+                    {
+                        return Err(EBUSY);
+                    }
+                    self.ext2_mount
+                        .borrow()
+                        .sync(&mut self.ext2_media()?, U::realtime().map(|t| t.0))?;
+                    self.ext2_mount.borrow_mut().set_writable(false)?;
+                } else if !ro && !was_writable {
+                    let dev = self.blocks.ext2_mounted.ok_or(EINVAL)?;
+                    if !self.block_device_writable(dev) {
+                        return Err(EROFS);
+                    }
+                    self.ext2_mount.borrow_mut().set_writable(true)?;
+                }
             } else {
                 self.remount_tmpfs(target.inode, flags & MS_RDONLY != 0)?;
             }
@@ -672,15 +861,17 @@ impl FileState {
         enum MountKind {
             Tmpfs,
             Vfat,
+            Ext2,
             Overlay,
         }
         let mount_kind = match U::path(kind, &mut path)? {
             "tmpfs" => MountKind::Tmpfs,
             "vfat" => MountKind::Vfat,
+            "ext2" => MountKind::Ext2,
             "overlay" => MountKind::Overlay,
             _ => return Err(ENODEV),
         };
-        let mut fat_device = None;
+        let mut block_device = None;
         let mut saved_source = None;
         match mount_kind {
             MountKind::Tmpfs | MountKind::Overlay => {
@@ -700,27 +891,25 @@ impl FileState {
                 if flags & 32768 != 0 {
                     return Err(EINVAL);
                 }
-                if self.instances.iter().any(|m| m.fs_root == fat::FIRST) {
-                    return Err(EBUSY);
-                }
-                let source = U::path(source, &mut path)?;
-                let node = self
-                    .resolve(fs, self.paths[self.fs_index].cwd, source, true)
-                    .map_err(|e| if e == super::ENOENT { ENODEV } else { e })?;
-                if node.mode & 0o170000 != 0o060000 {
-                    return Err(-15);
-                } // ENOTBLK
-                let device = self
-                    .blocks
-                    .find(node.device().ok_or(ENODEV)?)
-                    .ok_or(ENODEV)?;
-                let index = device - super::blocks::FIRST;
-                if index < 5
-                    && (index == 0 || fs.other_partition(index as usize).map_err(errno)?.is_none())
+                if self.instances.iter().any(|m| m.fs_root == fat::FIRST)
+                    || self.blocks.mounted.is_some()
                 {
                     return Err(EBUSY);
                 }
-                fat_device = Some(device);
+                let source = U::path(source, &mut path)?;
+                block_device = Some(self.resolve_block_mount_device(fs, source)?);
+            }
+            MountKind::Ext2 => {
+                if flags & !TMPFS_FLAGS != 0 {
+                    return Err(EINVAL);
+                }
+                if self.instances.iter().any(|m| m.fs_root == ext2::ROOT)
+                    || self.blocks.ext2_mounted.is_some()
+                {
+                    return Err(EBUSY);
+                }
+                let source = U::path(source, &mut path)?;
+                block_device = Some(self.resolve_block_mount_device(fs, source)?);
             }
         }
         let cwd = self.paths[self.fs_index].cwd;
@@ -733,7 +922,10 @@ impl FileState {
             .iter()
             .any(|m| m.id == target.mount && m.detached())
             || self.instance_at_root(target.path()).is_some()
-            || matches!(target.inode, ext4::ROOT | rtc::DEV | fat::FIRST)
+            || matches!(
+                target.inode,
+                ext4::ROOT | rtc::DEV | fat::FIRST | ext2::ROOT
+            )
             || procfs::is_proc(target.inode)
             || self.tmpfs_root(target.inode).is_some()
             || self.overlay_is_mount_root(target.inode)
@@ -765,38 +957,59 @@ impl FileState {
                 self.overlay_root_for_covered(target.inode).unwrap()
             }
             MountKind::Vfat => {
-                let device = fat_device.expect("vfat partition");
+                let device = block_device.expect("vfat partition");
+                let dev_writable = self.block_device_writable(device);
                 let writable = match options {
                     "ro" => false,
-                    "" => flags & MS_RDONLY == 0 && self.blocks.writable(device),
+                    "" => flags & MS_RDONLY == 0 && dev_writable,
                     "rw" if flags & MS_RDONLY == 0 => true,
                     _ => return Err(EINVAL),
                 };
-                if writable && !self.blocks.writable(device) {
+                if writable && !dev_writable {
                     return Err(EROFS);
                 }
                 self.blocks.mounted = Some(device);
-                if self.files.iter().flatten().any(|file| {
-                    file.flags & 3 != 0
-                        && file.device.is_some_and(|d| {
-                            self.blocks.path(d).is_some() && self.blocks.overlaps_mount(d)
-                        })
-                }) {
+                if self.has_open_block_writer() {
                     self.blocks.mounted = None;
                     return Err(EBUSY);
                 }
                 let result = (|| {
-                    let mut disk = self.blocks.media()?;
+                    let mut disk = self.fat_media()?;
                     let partition = ext4::Partition::whole(disk.size_bytes());
                     self.mount
-                        .get_mut()
-                        .attach(target.inode, partition, writable, &mut *disk)
+                        .borrow_mut()
+                        .attach(target.inode, partition, writable, &mut disk)
                 })();
                 if let Err(err) = result {
                     self.blocks.mounted = None;
                     return Err(err);
                 }
                 fat::FIRST
+            }
+            MountKind::Ext2 => {
+                let device = block_device.expect("ext2 block device");
+                let dev_writable = self.block_device_writable(device);
+                let (writable, user_xattr) = parse_ext2_options(options, flags, dev_writable)?;
+                self.blocks.ext2_mounted = Some(device);
+                if self.has_open_block_writer() {
+                    self.blocks.ext2_mounted = None;
+                    return Err(EBUSY);
+                }
+                let result = (|| {
+                    let mut disk = self.ext2_media()?;
+                    let partition = ext4::Partition::whole(disk.size_bytes());
+                    let mut mount = self.ext2_mount.borrow_mut();
+                    mount.open(partition, &mut disk, writable)?;
+                    mount.covered = target.inode;
+                    mount.set_user_xattr(user_xattr);
+                    Ok(())
+                })();
+                if let Err(err) = result {
+                    self.ext2_mount.get_mut().reset();
+                    self.blocks.ext2_mounted = None;
+                    return Err(err);
+                }
+                ext2::ROOT
             }
         };
         self.next_mount_id = next;
@@ -858,6 +1071,8 @@ impl FileState {
             if !instance.bind {
                 if root == fat::FIRST {
                     self.mount.get_mut().covered = 0;
+                } else if root == ext2::ROOT {
+                    self.ext2_mount.get_mut().covered = 0;
                 } else if overlay::contains(root) {
                     self.overlay
                         .get_mut()
@@ -888,6 +1103,7 @@ impl FileState {
                 || self.ram.borrow().mount_has_mappings(root, false)
                 || self.tmpfs.iter().any(|mount| inside(mount.covered))
                 || inside(self.mount.borrow().covered)
+                || inside(self.ext2_mount.borrow().covered)
                 || self.overlay_uses_ram_mount(root)
                 || self
                     .overlay
@@ -904,11 +1120,38 @@ impl FileState {
             self.instances.retain(|m| m.id != target.mount);
             return Ok(0);
         }
+        if root == ext2::ROOT {
+            if self.mount_busy(ext2::contains)
+                || self.tmpfs.iter().any(|mount| ext2::contains(mount.covered))
+                || ext2::contains(self.mount.borrow().covered)
+                || self.overlay.borrow().mounts.iter().any(|mount| {
+                    ext2::contains(mount.covered)
+                        || ext2::contains(mount.lower_root)
+                        || ext2::contains(mount.upper_root)
+                        || ext2::contains(mount.work_root)
+                })
+            {
+                return Err(EBUSY);
+            }
+            let mounted_dev = self.blocks.ext2_mounted;
+            self.ext2_mount
+                .borrow()
+                .sync(&mut self.ext2_media()?, None)?;
+            self.notify_unmount_fs(ext2::ROOT);
+            self.ext2_mount.get_mut().reset();
+            self.blocks.ext2_mounted = None;
+            if let Some(dev) = mounted_dev {
+                self.maybe_autoclear_loop(dev);
+            }
+            self.instances.retain(|m| m.id != target.mount);
+            return Ok(0);
+        }
         if root != fat::FIRST {
             return Err(EINVAL);
         }
         if self.mount_busy(fat::contains)
             || self.tmpfs.iter().any(|mount| fat::contains(mount.covered))
+            || fat::contains(self.ext2_mount.borrow().covered)
             || self
                 .overlay
                 .borrow()
@@ -918,10 +1161,14 @@ impl FileState {
         {
             return Err(EBUSY);
         }
-        self.mount.get_mut().flush(&mut *self.blocks.media()?)?;
+        let mounted_dev = self.blocks.mounted;
+        self.mount.borrow_mut().flush(&mut self.fat_media()?)?;
         self.notify_unmount_fs(fat::FIRST);
         self.mount.get_mut().clear();
         self.blocks.mounted = None;
+        if let Some(dev) = mounted_dev {
+            self.maybe_autoclear_loop(dev);
+        }
         self.instances.retain(|m| m.id != target.mount);
         Ok(0)
     }
@@ -938,6 +1185,8 @@ impl FileState {
             .any(|file| file.object.inode().is_some_and(&inside));
         process_inside
             || open_inside
+            || self.mapping_refs.iter().any(|r| inside(r.path.inode))
+            || self.loops.uses_any(&inside)
             || self.pipes.has_fifo(&inside)
             || self.proc.keeps_image(inside)
     }
@@ -978,12 +1227,35 @@ impl FileState {
         let vfat = self
             .blocks
             .mounted
-            .and_then(|d| self.blocks.path(d))
+            .and_then(|d| {
+                self.blocks
+                    .path(d)
+                    .or_else(|| super::loopdev::path(d))
+                    .or_else(|| super::ramdisk::path(d))
+            })
             .map(|source| MountView {
                 root: fat::FIRST,
                 kind: b"vfat",
                 source,
                 read_only: !fat.writable(),
+                tmpfs: None,
+                overlay: None,
+            });
+        let ext2_ro = !self.ext2_mount.borrow().writable();
+        let ext2_view = self
+            .blocks
+            .ext2_mounted
+            .and_then(|d| {
+                self.blocks
+                    .path(d)
+                    .or_else(|| super::loopdev::path(d))
+                    .or_else(|| super::ramdisk::path(d))
+            })
+            .map(|source| MountView {
+                root: ext2::ROOT,
+                kind: b"ext2",
+                source,
+                read_only: ext2_ro,
                 tmpfs: None,
                 overlay: None,
             });
@@ -1010,7 +1282,13 @@ impl FileState {
             len: 0,
         };
         let mut path = [0; MAX_PATH];
-        for mount in fixed.into_iter().chain(vfat).chain(tmpfs).chain(overlays) {
+        for mount in fixed
+            .into_iter()
+            .chain(vfat)
+            .chain(ext2_view)
+            .chain(tmpfs)
+            .chain(overlays)
+        {
             let fixed_id = match mount.root {
                 ext4::ROOT => Some(1),
                 procfs::ROOT => Some(2),
@@ -1129,6 +1407,16 @@ impl FileState {
         fs: &mut Ext4<'_, R>,
         inode: u32,
     ) -> Result<u32> {
+        if ext2::contains(inode) {
+            if inode == ext2::ROOT {
+                let covered = self.ext2_mount.borrow().covered;
+                return Ok(self.lookup_underlying(fs, covered, b"..")?.inode);
+            }
+            return self
+                .ext2_mount
+                .borrow()
+                .parent(&mut self.ext2_media()?, inode);
+        }
         let mount = self.mount.borrow();
         if inode == fat::FIRST {
             Ok(self.lookup_underlying(fs, mount.covered, b"..")?.inode)
@@ -1136,6 +1424,41 @@ impl FileState {
             mount.parent(inode)
         }
     }
+}
+
+fn parse_ext2_options(options: &str, flags: usize, dev_writable: bool) -> Result<(bool, bool)> {
+    let mut writable = flags & MS_RDONLY == 0 && dev_writable;
+    let mut explicit_rw = false;
+    let mut user_xattr = true;
+    for token in options.split(',').filter(|s| !s.is_empty()) {
+        match token {
+            "ro" => {
+                writable = false;
+                explicit_rw = false;
+            }
+            "rw" => {
+                if flags & MS_RDONLY != 0 {
+                    return Err(EINVAL);
+                }
+                writable = true;
+                explicit_rw = true;
+            }
+            "user_xattr" => user_xattr = true,
+            "nouser_xattr" => user_xattr = false,
+            "noacl" | "acl" | "errors=continue" | "errors=remount-ro" | "errors=panic"
+            | "bsddf" | "minixdf" | "grpid" | "nogrpid" | "bsdgroups" | "sysvgroups" | "sync"
+            | "async" | "dirsync" | "noatime" | "nodiratime" | "relatime" | "strictatime"
+            | "oldalloc" | "orlov" | "nocheck" | "nobh" | "bh" => {}
+            _ => return Err(EINVAL),
+        }
+    }
+    if writable && !dev_writable {
+        if explicit_rw {
+            return Err(EROFS);
+        }
+        return Err(EROFS);
+    }
+    Ok((writable, user_xattr))
 }
 
 fn append_escaped(out: &mut ProcOutput<'_>, field: &[u8]) {

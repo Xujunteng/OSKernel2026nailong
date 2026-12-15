@@ -110,6 +110,27 @@ __la_refill:
     # TLB refill enters DA mode; the code and table addresses are physical.
     csrwr   $t0, 0x8b
     csrwr   $t1, 0x32
+    .if {nx_guard}
+    # A translation window is present only during a checked PLV3 run.
+    csrrd   $t0, 0x33
+    beqz    $t0, .Lordinary
+    csrrd   $t1, 0x89
+    srli.d  $t1, $t1, 14
+    li.d    $t0, 0x80000000
+    bne     $t1, $t0, .Lordinary
+    csrrd   $t0, 0x33
+    csrrd   $t1, 0x89
+    bstrpick.d $t1, $t1, 13, 13
+    slli.d  $t1, $t1, 13
+    add.d   $t1, $t1, $t0
+    move    $t0, $t1
+    csrwr   $t0, 0x8c
+    lu12i.w $t0, 1
+    add.d   $t1, $t1, $t0
+    csrwr   $t1, 0x8d
+    b       .Lfill
+.Lordinary:
+    .endif
     # Match map_user's address width before inspecting any directory.
     csrrd   $t1, 0x89
     srli.d  $t1, $t1, {user_va_bits}
@@ -125,10 +146,45 @@ __la_refill:
     srli.d  $t1, $t1, 12
     andi    $t1, $t1, 0x1fe
     alsl.d  $t0, $t1, $t0, 3
-    ld.d    $t1, $t0, 0
-    csrwr   $t1, 0x8c
-    ld.d    $t1, $t0, 8
-    csrwr   $t1, 0x8d
+    # A pair fill must never install a valid NX sibling in guard mode.
+    # Rotate bit 62 into the sign bit without losing any other PTE bits.
+    .macro load_leaf offset, csr
+        ld.d    $t1, $t0, \offset
+        .if {nx_guard}
+            rotri.d $t1, $t1, 63
+            bgez    $t1, 1f
+            move    $t1, $zero
+1:          rotri.d $t1, $t1, 1
+        .endif
+        csrwr   $t1, \csr
+    .endm
+    .if {nx_guard}
+    csrrd   $t1, 0x33
+    beqz    $t1, .Lguarded_pair
+    # Direct internal branches only. Keep original NX and dirty bits.
+    # NR mappings use the slow path even on stores: a cached store
+    # translation on stock QEMU must not grant subsequent reads.
+    .macro window_leaf offset, csr
+        ld.d    $t1, $t0, \offset
+        rotri.d $t1, $t1, 62
+        bgez    $t1, 1f
+        move    $t1, $zero
+1:      rotri.d $t1, $t1, 1
+        # NX is now the sign bit. Preserve data permissions. Executable
+        # mappings (including ELF RWE) are read-only in this window.
+        # On PME retry at the original PC with the ordinary mapping.
+        bltz    $t1, 2f
+        bstrins.d $t1, $zero, 2, 2
+2:      rotri.d $t1, $t1, 1
+        csrwr   $t1, \csr
+    .endm
+    window_leaf 0, 0x8c
+    window_leaf 8, 0x8d
+    b       .Lfill
+.Lguarded_pair:
+    .endif
+    load_leaf 0, 0x8c
+    load_leaf 8, 0x8d
     .if {nx_refill}
     # QEMU 9.2.1 reads the faulting instruction again when entering PNX.
     # For a refill at the instruction PC on an NX leaf, use an invalid
@@ -196,4 +252,152 @@ __la_memory_store:
 __la_memory_load:
     ld.d   $a0, $sp, -16
     break  0
+    .if {nx_probe}
+    # One user slice: the branch must reuse the existing translation.
+    .globl __la_read_and_jump
+__la_read_and_jump:
+    .if {nx_guard}
+    # Exceed four 4096-instruction batches even with a three-op loop.
+    li.w   $t0, 8192
+1:  ld.w   $a2, $a0, 0
+    addi.w $t0, $t0, -1
+    bnez   $t0, 1b
+    .endif
+    ld.w   $a2, $a0, 0
+    jirl   $zero, $a1, 0
+    .endif
+    .if {nx_guard}
+    .globl __la_data_access
+__la_data_access:
+    li.w    $t0, -32
+    li.w    $t1, -2
+    stptr.d $t1, $sp, -32
+    ldptr.d $a0, $sp, -32
+    ld.bu   $a1, $sp, -32
+    ldx.h   $a2, $sp, $t0
+    fld.s   $f0, $sp, -32
+    movfr2gr.d $a3, $f0
+    stx.w   $zero, $sp, $t0
+    ld.w    $a4, $sp, -32
+    st.d    $t1, $sp, -47
+    ld.d    $a5, $sp, -47
+    addi.d  $t0, $sp, -32
+    amswap.w $a6, $t1, $t0
+    ld.w    $a7, $sp, -32
+    # A matching update, then a compare that must skip the store.
+    ll.w    $t2, $t0, 0
+    bne     $t2, $t1, 2f
+    or      $t3, $zero, $zero
+    sc.w    $t3, $t0, 0
+2:  ll.w    $t4, $t0, 0
+    bne     $t4, $t1, 3f
+    sc.w    $t1, $t0, 0
+3:  ld.w    $t5, $t0, 0
+    # Taken BEQZ can also enter the SC arm of a lock acquisition.
+    # Check a single attempt so a lost reservation is visible immediately.
+    li.w    $t8, 16
+    ll.w    $t6, $t0, 0
+    slli.w  $t6, $t6, 0
+    beqz    $t6, 4f
+    break   1
+4:  move    $t6, $t8
+    sc.w    $t6, $t0, 0
+    # A contended lock falls through BEQZ to a barrier and leaves
+    # without reaching SC. Preserve the loaded value and the lock word.
+    ll.w    $t8, $t0, 0
+    slli.w  $t8, $t8, 0
+    beqz    $t8, 5f
+    dbar    0
+    b       6f
+5:  sc.w    $t8, $t0, 0
+6:  # A failed comparison can also fall through to a barrier and
+    # argument preparation. Leave the store arm out of line.
+    ll.w    $t7, $t0, 0
+    slli.w  $t7, $t7, 0
+    beq     $t7, $zero, 7f
+    dbar    0
+    move    $t8, $t7
+    # A matching comparison must reach the distant SC in one attempt.
+    ll.w    $t7, $t0, 0
+    slli.w  $t7, $t7, 0
+    beq     $t7, $t8, 8f
+7:  break   1
+    .rept 16
+    nop
+    .endr
+8:  move    $t7, $t8
+    sc.w    $t7, $t0, 0
+    bnez    $t7, 9f
+    li.w    $t8, 0
+9:  ld.w    $t7, $t0, 0
+    li.w    $t0, 257
+    st.w    $t0, $sp, -64
+.Lguard_count:
+    ld.w    $t0, $sp, -64
+    addi.w  $t0, $t0, -1
+    st.w    $t0, $sp, -64
+    slli.w  $t0, $t0, 0
+    blt     $zero, $t0, .Lguard_count
+    li.w    $t0, -128
+    li.w    $t1, -96
+.Lguard_fill:
+    stx.b   $t1, $sp, $t0
+    addi.d  $t0, $t0, 1
+    bne     $t0, $t1, .Lguard_fill
+    ld.b    $t0, $sp, -97
+    bne     $t0, $t1, .Lguard_bad
+    # Compare before advancing. A signed word match must retain its address.
+    addi.d  $t0, $sp, -256
+    li.w    $t1, 7
+    st.w    $t1, $t0, 0
+    st.w    $t1, $t0, 4
+    st.w    $t1, $t0, 8
+    li.w    $t1, -1
+    st.w    $t1, $t0, 12
+    st.w    $zero, $t0, 16
+    b       .Lguard_load
+.Lguard_advance:
+    addi.d  $t0, $t0, 4
+.Lguard_load:
+    ldptr.w $ra, $t0, 0
+    beqz    $ra, .Lguard_bad
+    bne     $ra, $t1, .Lguard_advance
+    addi.d  $t1, $sp, -244
+    bne     $t0, $t1, .Lguard_bad
+    # Compare after advancing. The terminating zero must advance exactly once.
+    addi.d  $t0, $sp, -256
+    li.w    $t1, 8
+.Lguard_scan:
+    ldptr.w $ra, $t0, 0
+    beq     $ra, $t1, .Lguard_bad
+    addi.d  $t0, $t0, 4
+    bnez    $ra, .Lguard_scan
+    addi.d  $t1, $sp, -236
+    bne     $t0, $t1, .Lguard_bad
+    li.w    $t0, 8
+.Lguard_unsigned:
+    st.w    $t0, $sp, -64
+    ld.w    $t1, $sp, -64
+    addi.d  $t0, $t0, -1
+    bgeu    $t0, $t1, .Lguard_bad
+    bnez    $t0, .Lguard_unsigned
+    beqz    $t0, .Lguard_done
+.Lguard_bad:
+    break   1
+.Lguard_done:
+    st.w    $t0, $sp, -64
+    ld.w    $t1, $sp, -64
+    break   0
+    .globl __la_read_then_store
+__la_read_then_store:
+    ld.w    $t0, $sp, -16
+    ld.w    $t1, $sp, -16
+    addi.w  $t1, $t1, 1
+    st.w    $t1, $sp, -16
+    break   0
+    .globl __la_split_store
+__la_split_store:
+    st.d    $zero, $sp, -4
+    break   0
+    .endif
 __la_spinner_end:

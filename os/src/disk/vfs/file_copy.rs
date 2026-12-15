@@ -44,11 +44,12 @@ impl FileState {
             return Err(EBADF);
         }
         let on_fat = fat::contains(source);
+        let on_ext2 = super::ext2::contains(source);
         if self.filesystem_id(source) != self.filesystem_id(target) {
             return Err(EXDEV);
         }
         self.check_mount_write(output.mount)?;
-        if target < FIRST_INODE && !on_fat && !overlay::contains(target) {
+        if target < FIRST_INODE && !on_fat && !on_ext2 && !overlay::contains(target) {
             return Err(EROFS);
         }
 
@@ -134,7 +135,11 @@ impl FileState {
                 return Err(EINVAL);
             }
             self.check_mount_write(output.mount)?;
-            if target < FIRST_INODE && !fat::contains(target) && !overlay::contains(target) {
+            if target < FIRST_INODE
+                && !fat::contains(target)
+                && !super::ext2::contains(target)
+                && !overlay::contains(target)
+            {
                 return Err(EROFS);
             }
         }
@@ -205,10 +210,16 @@ impl FileState {
             return Err(EINVAL.into());
         }
         let in_is_stream = in_pipe.is_some()
-            || matches!(in_file.object, Object::UnixStream(_) | Object::Stdin)
+            || matches!(
+                in_file.object,
+                Object::UnixStream(_) | Object::UnixSocket(_) | Object::Stdin
+            )
             || in_file.device.is_some();
         let out_is_stream = out_pipe.is_some()
-            || matches!(out_file.object, Object::UnixStream(_) | Object::Console)
+            || matches!(
+                out_file.object,
+                Object::UnixStream(_) | Object::UnixSocket(_) | Object::Console
+            )
             || out_file.device.is_some();
         #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         let (in_is_stream, out_is_stream) = (
@@ -279,7 +290,11 @@ impl FileState {
                     self.overlay_check_writable(dst)?;
                 }
                 self.check_tmpfs_writable(dst)?;
-                if dst < FIRST_INODE && !fat::contains(dst) && !overlay::contains(dst) {
+                if dst < FIRST_INODE
+                    && !fat::contains(dst)
+                    && !super::ext2::contains(dst)
+                    && !overlay::contains(dst)
+                {
                     return Err(EROFS.into());
                 }
             }
@@ -451,6 +466,7 @@ impl FileState {
                     self.transfer_target(fs, dst, now)?
                 };
                 let on_fat = fat::contains(dst);
+                let on_ext2 = super::ext2::contains(dst);
                 let mut total = 0;
                 while total < target {
                     let step = (target - total).min(buffer.len());
@@ -463,12 +479,24 @@ impl FileState {
                     let written = if is_mem {
                         read
                     } else if on_fat {
-                        match self.mount.get_mut().write(
-                            &mut *self.blocks.media()?,
+                        match self.mount.borrow_mut().write(
+                            &mut self.fat_media()?,
                             dst,
                             out_pos + total as u64,
                             &buffer[..read],
                             now.map(|t| t.0),
+                        ) {
+                            Ok(n) => n,
+                            Err(_) if total != 0 => break,
+                            Err(error) => return Err(error.into()),
+                        }
+                    } else if on_ext2 {
+                        match self.ext2_mount.borrow_mut().write_file(
+                            &mut self.ext2_media()?,
+                            dst,
+                            out_pos + total as u64,
+                            &buffer[..read],
+                            now.map_or(0, |t| t.0),
                         ) {
                             Ok(n) => n,
                             Err(_) if total != 0 => break,
@@ -493,6 +521,7 @@ impl FileState {
                 }
                 if !is_mem
                     && !on_fat
+                    && !on_ext2
                     && total > 0
                     && let Some(now) = now
                 {
@@ -540,6 +569,16 @@ impl FileState {
         if real >= FIRST_INODE && self.ram.borrow().is_append(real) {
             return Err(-1);
         }
+        if super::ext2::contains(real)
+            && self
+                .ext2_media()
+                .and_then(|mut disk| self.ext2_mount.borrow().fs_flags(&mut disk, real))
+                .unwrap_or(0)
+                & ram::FS_APPEND_FL
+                != 0
+        {
+            return Err(-1);
+        }
         Ok(real)
     }
 
@@ -556,6 +595,7 @@ impl FileState {
         let len = self.bounded_write::<U>(write, (range.end - read) as usize)? as u64;
         let target = self.transfer_target(fs, target, now)?;
         let on_fat = fat::contains(target);
+        let on_ext2 = super::ext2::contains(target);
         let mut buffer = [0; ram::BLOCK];
         let mut done = 0;
         while done < len {
@@ -568,12 +608,20 @@ impl FileState {
                     if rtc::is_memory_device(target) {
                         Ok(count)
                     } else if on_fat {
-                        self.mount.get_mut().write(
-                            &mut *self.blocks.media()?,
+                        self.mount.borrow_mut().write(
+                            &mut self.fat_media()?,
                             target,
                             offset,
                             &bytes[..count],
                             now.map(|time| time.0),
+                        )
+                    } else if on_ext2 {
+                        self.ext2_mount.borrow_mut().write_file(
+                            &mut self.ext2_media()?,
+                            target,
+                            offset,
+                            &bytes[..count],
+                            now.map_or(0, |time| time.0),
                         )
                     } else {
                         self.ram.borrow_mut().write(target, offset, &bytes[..count])
