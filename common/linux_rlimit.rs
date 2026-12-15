@@ -74,9 +74,9 @@ impl Limits {
             12..=14 => return query_only(0, change),
             _ => return Err(-22),
         };
-        // NPROC is independent of the fixed capacity of each task table.
-        // Keep the pre-existing ceilings on other managed resources.
-        current.update(change, resource == 6 && privileged)
+        // STACK and NPROC are policy limits, not allocation requests.
+        // Each loader still bounds the actual stack by its address layout.
+        current.update(change, matches!(resource, 3 | 6) && privileged)
     }
 }
 

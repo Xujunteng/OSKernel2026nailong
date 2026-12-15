@@ -68,6 +68,9 @@ pub(crate) fn stack_soft_limit() -> usize {
         .exclusive_access()
         .stack
         .soft
+        // Clamp before page rounding. RLIM_INFINITY must not overflow or
+        // expand a stack through the next fixed mapping at exec.
+        .min(RV_DISK_STACK_SIZE)
 }
 
 /// Exclusive upper bound on newly allocated fd numbers for the calling process.
