@@ -706,6 +706,18 @@ fn exec_reads_complete_images_from_cwd_and_preserves_state_on_failure() {
         files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 12, 0, 0, 0]),
         12
     );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o2000000, 0, 0, 0]),
+        3
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 12, 0, 0, 0, 0]),
+        12
+    );
     let mut out = [0xa5; 12];
     assert_eq!(
         files.read_exec(&mut fs, "program", &mut out[..11]),
@@ -752,13 +764,26 @@ fn exec_reads_complete_images_from_cwd_and_preserves_state_on_failure() {
     );
     assert_eq!(&disk_image[..12], b"test payload");
     assert_eq!(
-        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 0, 0, 0, 0]),
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
         0
+    );
+    HostUser::store(0, b"program\0").unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 1, 0, 0, 0]),
+        3
     );
     HostUser::store(16, b"new contents").unwrap();
     assert_eq!(
         files.syscall::<HostUser, _>(&mut fs, 64, [3, 16, 12, 0, 0, 0]),
         12
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o2000000, 0, 0, 0]),
+        3
     );
     assert_eq!(
         files.read_exec_cached(&mut fs, "program", &mut disk_image, &mut cached),
@@ -4691,6 +4716,10 @@ fn chroot_preserves_cwd_and_resolves_paths_against_each_process_root() {
     assert_eq!(
         syscall(&mut files, &mut fs, 64, [executable, 96, 5, 0, 0, 0]),
         5
+    );
+    assert_eq!(
+        syscall(&mut files, &mut fs, 57, [executable, 0, 0, 0, 0, 0]),
+        0
     );
     path(b"/sub/prog\0");
     HostUser::store(32, b"/tmp/jail/link\0").unwrap();
@@ -8732,7 +8761,9 @@ fn stage51_noexec() {
     assert_eq!(call!(40, [0, 32, 16, 0, 0, 0]), 0);
     assert_eq!(call!(56, [cwd, 64, 66, 0o755, 0, 0]), 3);
     assert_eq!(call!(64, [3, 16, 5, 0, 0, 0]), 5);
+    assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
     assert!(f.exec_identity(&mut fs, "/tmp/m/run").is_ok());
+    assert_eq!(call!(56, [cwd, 64, 2, 0, 0, 0]), 3);
     store_mount_attr(8 | 2, 0, 0);
     assert_eq!(call!(442, [cwd, 32, 0, 256, 32, 0]), 0);
     assert_eq!(call!(48, [cwd, 64, 1, 0, 0, 0]), -13);
@@ -9378,4 +9409,168 @@ fn stage3_vfat_lfn_dir_ops_fspick_and_pipe_fstatfs() {
     assert_eq!(call!(431, [pfd as usize, 7, 0, 0, 0, 0]), 0);
     assert_eq!(call!(57, [pfd as usize, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call!(39, [8, 0, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn issue80_running_executable_write_protection() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($id:expr, $a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+
+    // Create two executable files in /tmp/src: /tmp/src/prog and /tmp/src/other.
+    let payload = b"#!/bin/sh\necho ok\n";
+    HostUser::store(0, b"/tmp/src\0").unwrap();
+    HostUser::store(16, b"/tmp/src/prog\0").unwrap();
+    HostUser::store(32, b"/tmp/src/other\0").unwrap();
+    HostUser::store(64, b"/tmp/src/prog_hard\0").unwrap();
+    HostUser::store(96, b"/tmp/src/prog_sym\0").unwrap();
+    HostUser::store(128, b"/tmp/bind_dir\0").unwrap();
+    HostUser::store(160, b"/tmp/bind_dir/prog\0").unwrap();
+    HostUser::store(208, b"/tmp/mnt2\0").unwrap();
+    HostUser::store(224, b"tmpfs\0").unwrap();
+    HostUser::store(240, b"/tmp/mnt2/unrelated\0").unwrap();
+    HostUser::store(280, payload).unwrap();
+
+    assert_eq!(call!(34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    let wfd = call!(56, [cwd, 16, 0o102, 0o755, 0, 0]);
+    assert!(wfd >= 0);
+    assert_eq!(
+        call!(64, [wfd as usize, 280, payload.len(), 0, 0, 0]),
+        payload.len() as isize
+    );
+
+    // Reverse check: while writable fd is open, read_exec and exec_identity return ETXTBSY (-26).
+    let mut exec_buf = [0u8; 64];
+    assert_eq!(
+        f.read_exec(&mut fs, "/tmp/src/prog", &mut exec_buf),
+        Err(-26)
+    );
+    assert!(matches!(
+        f.exec_identity(&mut fs, "/tmp/src/prog"),
+        Err(-26)
+    ));
+
+    // Hard link & symlink aliases also fail exec while writable fd is open.
+    assert_eq!(call!(37, [cwd, 16, cwd, 64, 0, 0]), 0); // linkat
+    assert_eq!(call!(36, [16, cwd, 96, 0, 0, 0]), 0); // symlinkat
+    assert_eq!(
+        f.read_exec(&mut fs, "/tmp/src/prog_hard", &mut exec_buf),
+        Err(-26)
+    );
+    assert_eq!(
+        f.read_exec(&mut fs, "/tmp/src/prog_sym", &mut exec_buf),
+        Err(-26)
+    );
+
+    // dup'd writable fd keeps ETXTBSY until the last writable fd is closed.
+    let dup_fd = call!(23, [wfd as usize, 0, 0, 0, 0, 0]);
+    assert!(dup_fd >= 0);
+    assert_eq!(call!(57, [wfd as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        f.read_exec(&mut fs, "/tmp/src/prog", &mut exec_buf),
+        Err(-26)
+    );
+    assert_eq!(call!(57, [dup_fd as usize, 0, 0, 0, 0, 0]), 0);
+
+    // O_RDONLY and O_PATH opens do NOT block exec.
+    let ro_fd = call!(56, [cwd, 16, 0, 0, 0, 0]);
+    let path_fd = call!(56, [cwd, 16, 0o10000000, 0, 0, 0]);
+    assert!(ro_fd >= 0 && path_fd >= 0);
+    assert_eq!(
+        f.read_exec(&mut fs, "/tmp/src/prog", &mut exec_buf),
+        Ok(payload.len())
+    );
+    let prog_id = f.exec_identity(&mut fs, "/tmp/src/prog").unwrap();
+    assert_eq!(call!(57, [ro_fd as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(57, [path_fd as usize, 0, 0, 0, 0, 0]), 0);
+
+    // Create /tmp/src/other, bind-mount /tmp/src -> /tmp/bind_dir, and mount separate tmpfs at /tmp/mnt2.
+    let ofd = call!(56, [cwd, 32, 0o102, 0o755, 0, 0]);
+    assert!(ofd >= 0);
+    assert_eq!(
+        call!(64, [ofd as usize, 280, payload.len(), 0, 0, 0]),
+        payload.len() as isize
+    );
+    assert_eq!(call!(57, [ofd as usize, 0, 0, 0, 0, 0]), 0);
+    let other_id = f.exec_identity(&mut fs, "/tmp/src/other").unwrap();
+
+    assert_eq!(call!(34, [cwd, 128, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [0, 128, 0, 4096, 0, 0]), 0); // MS_BIND
+    assert_eq!(call!(34, [cwd, 208, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call!(40, [224, 208, 224, 0, 0, 0]), 0); // tmpfs
+    let ufd = call!(56, [cwd, 240, 0o102, 0o755, 0, 0]);
+    assert!(ufd >= 0);
+    assert_eq!(call!(57, [ufd as usize, 0, 0, 0, 0, 0]), 0);
+
+    // PID 10 executes /tmp/src/prog.
+    f.set_exec_identity(prog_id, None);
+
+    // creat (O_CREAT|O_WRONLY|O_TRUNC), O_WRONLY, O_RDWR, O_RDONLY|O_TRUNC, truncate all fail ETXTBSY.
+    assert_eq!(call!(56, [cwd, 16, 0o1101, 0o755, 0, 0]), -26); // creat
+    assert_eq!(call!(56, [cwd, 16, 1, 0, 0, 0]), -26); // O_WRONLY
+    assert_eq!(call!(56, [cwd, 16, 2, 0, 0, 0]), -26); // O_RDWR
+    assert_eq!(call!(56, [cwd, 16, 0o1000, 0, 0, 0]), -26); // O_RDONLY | O_TRUNC
+    assert_eq!(call!(45, [16, 0, 0, 0, 0, 0]), -26); // truncate
+
+    // Hard link, symlink, bind mount, and /proc/10/exe also fail ETXTBSY.
+    assert_eq!(call!(56, [cwd, 64, 0o1101, 0o755, 0, 0]), -26);
+    assert_eq!(call!(56, [cwd, 96, 1, 0, 0, 0]), -26);
+    assert_eq!(call!(56, [cwd, 160, 0o1101, 0o755, 0, 0]), -26);
+    HostUser::store(320, b"/proc/10/exe\0").unwrap();
+    assert_eq!(call!(56, [cwd, 320, 1, 0, 0, 0]), -26);
+
+    // open_by_handle_at with write flags also fails ETXTBSY, while O_RDONLY succeeds.
+    USER.with_borrow_mut(|m| m[352..356].copy_from_slice(&16u32.to_le_bytes()));
+    assert_eq!(call!(264, [cwd, 16, 352, 400, 0, 0]), 0);
+    assert_eq!(call!(265, [cwd, 352, 1, 0, 0, 0]), -26);
+    assert_eq!(call!(265, [cwd, 352, 0o1000, 0, 0, 0]), -26);
+    let hro = call!(265, [cwd, 352, 0, 0, 0, 0]);
+    assert!(hro >= 0);
+    assert_eq!(call!(57, [hro as usize, 0, 0, 0, 0, 0]), 0);
+
+    // File was NOT truncated and O_RDONLY reads intact bytes.
+    let rfd = call!(56, [cwd, 16, 0, 0, 0, 0]);
+    assert!(rfd >= 0);
+    assert_eq!(
+        call!(63, [rfd as usize, 440, 64, 0, 0, 0]),
+        payload.len() as isize
+    );
+    USER.with_borrow(|m| assert_eq!(&m[440..440 + payload.len()], payload));
+    assert_eq!(call!(57, [rfd as usize, 0, 0, 0, 0, 0]), 0);
+
+    // Unrelated files on same fs and separate tmpfs remain writable.
+    let ok_fd = call!(56, [cwd, 32, 0o1001, 0, 0, 0]);
+    assert!(ok_fd >= 0);
+    assert_eq!(call!(57, [ok_fd as usize, 0, 0, 0, 0, 0]), 0);
+    let ok_fd2 = call!(56, [cwd, 240, 0o1101, 0o755, 0, 0]);
+    assert!(ok_fd2 >= 0);
+    assert_eq!(call!(57, [ok_fd2 as usize, 0, 0, 0, 0, 0]), 0);
+
+    // Fork PID 11 (inherits /tmp/src/prog); PID 10 execs /tmp/src/other -> /tmp/src/prog STILL protected.
+    f.fork_process(10, 11).unwrap();
+    f.select_process(10).unwrap();
+    f.set_exec_identity(other_id, None);
+    assert_eq!(call!(56, [cwd, 16, 0o1101, 0o755, 0, 0]), -26);
+    assert_eq!(call!(56, [cwd, 32, 1, 0, 0, 0]), -26);
+
+    // PID 11 exits -> last exec ref to /tmp/src/prog released -> creat & truncate now succeed!
+    f.exit_process(11);
+    f.select_process(10).unwrap();
+    let recovered = call!(56, [cwd, 16, 0o1101, 0o755, 0, 0]);
+    assert!(recovered >= 0);
+    assert_eq!(call!(57, [recovered as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(45, [16, 0, 0, 0, 0, 0]), 0);
+
+    // Cleanup mounts.
+    assert_eq!(call!(39, [128, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [208, 0, 0, 0, 0, 0]), 0);
 }

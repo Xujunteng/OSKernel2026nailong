@@ -663,6 +663,13 @@ impl Processes {
             .any(|exe| check(exe.inode))
     }
 
+    pub(super) fn keeps_exec(&self, check: impl Fn(ExecIdentity) -> bool) -> bool {
+        self.images
+            .iter()
+            .flat_map(RunningImage::objects)
+            .any(check)
+    }
+
     pub(super) fn keeps_dentry(&self, entry: super::ram::Entry) -> bool {
         self.images
             .iter()

@@ -229,6 +229,9 @@ impl FileState {
             } else if !fat::contains(inode) && !overlay::contains(inode) {
                 return Err(EROFS);
             }
+            if meta.is_file() {
+                self.check_exec_write_access(inode)?;
+            }
         }
         if flags & O_TRUNC != 0 && meta.is_file() {
             self.resize_node::<U, R>(fs, inode, 0)?;

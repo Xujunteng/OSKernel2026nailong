@@ -120,6 +120,7 @@ const EISDIR: isize = -21;
 const EINVAL: isize = -22;
 const ENFILE: isize = -23;
 const EMFILE: isize = -24;
+const ETXTBSY: isize = -26;
 const ESPIPE: isize = -29;
 const EROFS: isize = -30;
 const ERANGE: isize = -34;
@@ -336,11 +337,18 @@ impl Fd {
 #[derive(Clone, Copy)]
 pub(crate) struct ExecIdentity {
     mount: u32,
+    fs_id: u32,
     inode: u32,
     entry: Option<ram::Entry>,
     parent: u32,
     name: [u8; 255],
     len: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileObjectId {
+    fs_id: u32,
+    inode: u32,
 }
 
 const EPROC_STALE: isize = -4095;
@@ -1092,6 +1100,7 @@ impl FileState {
         {
             return Err(-13); // EACCES
         }
+        self.check_exec_no_writers(file.inode)?;
         if file.size > output.len() as u64 {
             return Err(-27); // EFBIG: this suite's image buffer cannot hold the file.
         }
@@ -2538,6 +2547,7 @@ impl FileState {
     ) -> Result<ExecIdentity> {
         let mut identity = ExecIdentity {
             mount: 0,
+            fs_id: 0,
             inode: 0,
             entry: None,
             parent: 0,
@@ -2560,9 +2570,73 @@ impl FileState {
         {
             return Err(-13);
         }
+        self.check_exec_no_writers(meta.inode)?;
         identity.mount = meta.mount;
+        identity.fs_id = self.filesystem_id(meta.inode);
         identity.inode = meta.inode;
         Ok(identity)
+    }
+
+    fn file_object_id(&self, inode: u32) -> FileObjectId {
+        FileObjectId {
+            fs_id: self.filesystem_id(inode),
+            inode,
+        }
+    }
+
+    fn overlay_upper_object_id(&self, inode: u32) -> Option<FileObjectId> {
+        if !overlay::contains(inode) {
+            return None;
+        }
+        let upper = self.overlay.borrow().node(inode).ok()?.upper?;
+        Some(self.file_object_id(upper))
+    }
+
+    fn same_writable_object(
+        a: FileObjectId,
+        a_upper: Option<FileObjectId>,
+        b: FileObjectId,
+        b_upper: Option<FileObjectId>,
+    ) -> bool {
+        a == b
+            || a_upper.is_some_and(|upper| upper == b)
+            || b_upper.is_some_and(|upper| upper == a)
+            || (a_upper.is_some() && a_upper == b_upper)
+    }
+
+    pub(super) fn check_exec_write_access(&self, inode: u32) -> Result<()> {
+        let target = self.file_object_id(inode);
+        let target_upper = self.overlay_upper_object_id(inode);
+        if self.proc.keeps_exec(|exe| {
+            let exe_id = FileObjectId {
+                fs_id: exe.fs_id,
+                inode: exe.inode,
+            };
+            let exe_upper = self.overlay_upper_object_id(exe.inode);
+            Self::same_writable_object(target, target_upper, exe_id, exe_upper)
+        }) {
+            return Err(ETXTBSY);
+        }
+        Ok(())
+    }
+
+    fn check_exec_no_writers(&self, inode: u32) -> Result<()> {
+        let target = self.file_object_id(inode);
+        let target_upper = self.overlay_upper_object_id(inode);
+        for file in self.files.iter().flatten() {
+            if file.flags & O_PATH != 0 || !matches!(file.flags & 3, 1 | 2) || file.device.is_some()
+            {
+                continue;
+            }
+            if let Object::Node(open_inode) = file.object {
+                let open_id = self.file_object_id(open_inode);
+                let open_upper = self.overlay_upper_object_id(open_inode);
+                if Self::same_writable_object(target, target_upper, open_id, open_upper) {
+                    return Err(ETXTBSY);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3255,6 +3329,7 @@ impl FileState {
         }
         self.check_mount_write(meta.mount)?;
         self.require(meta.meta, Access::Filesystem, 2)?;
+        self.check_exec_write_access(meta.inode)?;
         self.break_lease::<U>(meta.inode, true, false)?;
         self.resize_node::<U, R>(fs, meta.inode, size as u64)?;
         Ok(0)
@@ -3855,18 +3930,27 @@ impl FileState {
             }
         }
         let writable_sysctl = procfs::is_writable_sysctl(file.inode);
-        if overlay::contains(file.inode) && flags & (3 | O_TRUNC) != 0 {
+        let wants_write = matches!(flags & 3, 1 | 2) || flags & O_TRUNC != 0;
+        if overlay::contains(file.inode) && wants_write {
             self.overlay_check_writable(file.inode)?;
+            if file.is_file() && !created {
+                self.check_exec_write_access(file.inode)?;
+            }
             if file.is_file() {
                 self.overlay_copy_up_file(fs, file.inode, flags & O_TRUNC != 0, U::realtime())?;
             }
-        } else if !writable_sysctl && file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
+        } else if !writable_sysctl && file.inode < FIRST_INODE && wants_write {
             if !fat::contains(file.inode) || !self.mount.get_mut().writable() {
                 return Err(EROFS.into());
             }
             if file.mode & 0o222 == 0 {
                 return Err((-13).into()); // EACCES
             }
+            if file.is_file() && !created {
+                self.check_exec_write_access(file.inode)?;
+            }
+        } else if file.is_file() && !created && !writable_sysctl && wants_write {
+            self.check_exec_write_access(file.inode)?;
         }
         if file.mode & 0o170000 == 0o140000 {
             return Err(ENXIO.into());
