@@ -49,6 +49,23 @@ pub fn syscall(syscall_id: usize, args: [usize; 3]) -> isize {
 #[cfg(feature = "disk-suite")]
 pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
     use crate::task::disk_suite::{child_signal, signals};
+    // These are independent of the descriptor table. Keep the usual
+    // signal delivery and scheduling checks in the common return path.
+    match id {
+        101 => return crate::task::disk_suite::clock::sleep(1, 0, args[0], args[1]),
+        113 | 114 => {
+            return crate::task::disk_suite::clock::read(args[0] as i32, id == 114, args[1]);
+        }
+        115 => {
+            return crate::task::disk_suite::clock::sleep(
+                args[0] as i32,
+                args[1],
+                args[2],
+                args[3],
+            );
+        }
+        _ => {}
+    }
     if let Some(result) = crate::disk::file_syscall(id, args) {
         if result == -38 {
             crate::task::disk_suite::missing_syscall(id);
@@ -57,9 +74,6 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
     }
     match id {
         102 | 103 => crate::task::disk_suite::itimer::syscall(id, args),
-        101 => crate::task::disk_suite::clock::sleep(1, 0, args[0], args[1]),
-        113 | 114 => crate::task::disk_suite::clock::read(args[0] as i32, id == 114, args[1]),
-        115 => crate::task::disk_suite::clock::sleep(args[0] as i32, args[1], args[2], args[3]),
         SYSCALL_EXIT => sys_exit((args[0] & 0xff) as i32),
         94 => crate::task::disk_suite::exit_group((args[0] & 0xff) as i32),
         95 => crate::task::disk_suite::waitid(args),

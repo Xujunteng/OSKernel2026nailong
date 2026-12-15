@@ -62,6 +62,11 @@ pub(crate) fn preempt_current() {
 /// Apply scheduling decisions for tasks woken during a kernel operation.
 #[cfg(feature = "disk-suite")]
 pub(crate) fn schedule_on_user_return() {
+    // A timer still wakes the hart for sleepers. Without a ready peer,
+    // neither preemption nor starting a shared slice can do any work.
+    if manager::queues_empty() {
+        return;
+    }
     let priority = current_task()
         .unwrap()
         .inner_exclusive_access()

@@ -74,3 +74,42 @@ printf '%s\n' 'ifneq ($(filter build-la,$(MAKECMDGOALS)),)' \
   'override FEATURES := $(FEATURES),la-tlb-reuse' 'endif' >"$out/feature.mk"
 MAKEFILES="$out/feature.mk" python3 scripts/test-a-la-fork-reuse.py --output "$out/probe"
 ```
+
+## 12 月 15 日追加回归
+
+上表是 `8703d1e` 的记录。本轮在同一基线上继续，未将 #86、#72 或 B 尚未进入 #85 的改动带入提交。
+
+### 轮转与进程回收
+
+第一版只在实际进入 PLV3 返回后更新全局普通队列游标。并发编译时四次冷启动仍有三次在含同组普通线程的场景退出 65、64、64。这两个码表示第二个或第一个普通子进程在至少一次 125 ms 观察区间内没有推进。第二版加了错过窗口的补偿，五轮仍有一轮退出 64。最后又排除了刚得到局部轮次的线程连续占用全局轮次的情况。三批宿主负载不同，轮数只说明本地复现情况。
+
+- 保留 20 ms 周期和原本的局部优先、全局轮转顺序。普通线程被选中但地址空间换入耗尽了剩余窗口时，不提前推进全局游标。
+- 刚运行过局部普通线程，且错过整个全局机会时，仅同一 FIFO 线程仍领先且只跨过一个周期才补一次派发，用户态定时预算上限为 100 µs，不累计。任务切换开销另计。致命信号、唤醒截止、用例期限仍然有效。若另有就绪普通任务，刚执行过的局部线程让出本次全局机会。仅剩它可运行时不空转。
+- 保留原调度探针与所有断言。四项新宿主测试覆盖换入耗尽窗口、游标推进、补偿过期与重复服务。组合盘内依次运行时钟、调度、进程、进程组四个探针，用原有成功消息、退出状态、完成数及 QEMU 退出码共同验收。标准 `la-nx-refill` 三轮、`la-tlb-reuse` 五轮，各轮四项全过。另用 B 的低槽实现做本地叠加测试，未写入 B 的分支。
+- 启用 `la-tlb-reuse` 及进程跟踪，运行两套原盘 `cyclictest_testcode.sh`。两套空载和带载 P1 均有采样、P8 均为 8/8。带载 P8 按线程编号，musl 为 `693 484 339 261 220 172 130 115`，glibc 为 `679 450 345 266 209 163 124 109`。按 PID 验证两次 Hackbench 均创建并回收 400 个子进程，两脚本和 QEMU 均退出 0。此轮宿主另有编译和 QEMU 负载，只验功能，不据此给出尾延迟改善比例。
+
+单项复现用 `python3 scripts/test-a-la-sched.py --output "$out/sched"`。按上文的 MAKEFILES 参数可打开复用。带载跟踪见 [LA Cyclictest 验收](a-la-cyclictest-acceptance.md)，本轮额外启用 `la-tlb-reuse`。
+
+### RV 时钟路径
+
+时钟读取与睡眠不需要文件描述符查找，提前分发这四个调用。只有线程与进程两组事件、无记录信号位图都为空，才跳过信号选择。仅当就绪和睡眠队列都为空，才跳过返回用户态时的同伴调度检查。没有提前结束用户请求、改变时钟频率或放宽判定阈值。RV 六项用户态探针覆盖后台回收、FIFO、futex、时钟与信号中断、进程组和驻留页隔离，均按退出 0 和原标记通过。
+
+### 本轮验收边界
+
+`8703d1e` 的干净副本使用 `NAILONG_OFFICIAL_BUILD_TIMEOUT=1800 make check`，113 项 Python 测试通过，RV 与 LA 均正常启动及关机。调整的是宿主的编译等待。最终改动另跑 `make fmt`、双架构 Clippy、91 项既有宿主测试、4 项轮转测试、等待结果校验和下述整机回归，未把基线整套检查算在新提交上。
+
+```sh
+out=$(mktemp -d)
+make lint FEATURES=official,ltp-job-groups TARGET_DIR="$PWD/target/lint"
+make lint-la FEATURES=official,ltp-job-groups,la-tlb-reuse LA_TARGET_DIR=target/lint
+rustc --edition=2024 --test kernel/src/la_suite_turns.rs -o "$out/la-turns"
+"$out/la-turns"
+python3 -m unittest discover -s tests -p test_wait_regression.py
+python3 scripts/test-b-rv-sched.py --output "$out/rv-sched"
+```
+
+更新后的等待回归沿用上面的只读盘、15 秒来宾预算及判定命令。两次串行冷启动分别使用同一对 ELF。RV SHA-256 为 `158cc2220429c8b78ba95484b3cd641e43de8f13dc7425e3510a329890b5e4a5`，LA 开启复用的 SHA-256 为 `2c3018ab7445ad9063a36b13a1b7848ce61d49055bf790c48bfe3400b087f3fb`。RV 串口确认 OpenSBI v1.7。
+
+两轮 RV、LA 的 musl 与 glibc 均为 epoll_wait02 7/7、clock_nanosleep02 7/7，LA 两套另有 crash01 1/1、dup01 2/2。全部程序退出 0，四次 QEMU 退出 0。此前两组短等待偶发越限，本次未重现。两轮不足以证明不同宿主负载下均稳定。
+
+本地叠加 B 的 `cba6708` 相关文件后，在上述四项用户态探针外增加重复 fork 和 128 页 VM 分段探针。三轮有其他任务运行、三轮串行，每轮六个程序均退出 0，原标记齐全。该叠加不属于本 PR 的文件树。

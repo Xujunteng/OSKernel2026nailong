@@ -161,6 +161,8 @@ test: test-elf
 	build/la-tlb-tests
 	rustc --edition=2024 --test os/src/task/idle.rs -o build/rv-idle-tests
 	build/rv-idle-tests
+	rustc --edition=2024 --test kernel/src/la_suite_turns.rs -o build/la-turns-tests
+	build/la-turns-tests
 	rustc --edition=2024 --test kernel/src/la/rtc.rs -o build/la-rtc-tests
 	build/la-rtc-tests
 	rustc --edition=2024 --test common/linux_accounts.rs -o build/linux-accounts-tests
