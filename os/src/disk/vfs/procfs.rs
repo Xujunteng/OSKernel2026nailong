@@ -1700,6 +1700,7 @@ impl FileState {
             .blocks
             .path(inode)
             .or_else(|| super::loopdev::path(inode))
+            .or_else(|| super::ramdisk::path(inode))
         {
             return copy_target(name, output);
         }

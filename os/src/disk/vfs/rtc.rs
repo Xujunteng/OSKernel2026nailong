@@ -64,6 +64,7 @@ impl FileState {
                 .blocks
                 .find(number)
                 .or_else(|| super::loopdev::find_block(number))
+                .or_else(|| super::ramdisk::find_block(number))
                 .ok_or(super::ENXIO);
         }
         if let Some(ctl) = super::loopdev::find_char(number) {
@@ -145,6 +146,9 @@ impl FileState {
         if let Some(dev) = file.device {
             if super::loopdev::contains(dev) {
                 return self.loop_ioctl::<U>(dev, cmd, arg);
+            }
+            if super::ramdisk::is_device(dev) {
+                return self.ramdisk_ioctl::<U>(cmd, arg);
             }
             if self.blocks.capacity(dev).is_some() {
                 return self.blocks.ioctl::<U>(dev, cmd, arg);

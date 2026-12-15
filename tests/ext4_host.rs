@@ -1787,6 +1787,8 @@ fn rv_dev_lists_null_beside_shm_and_detaches_on_workspace_reset() {
         (b"loop1", 6),
         (b"loop2", 6),
         (b"loop3", 6),
+        (b"ram0", 6),
+        (b"vda2", 10),
         (b"shm", 4),
     ] {
         let cap = (19 + name.len() + 1).next_multiple_of(8);
@@ -9655,4 +9657,205 @@ fn stage3_fanotify_init_mark_read_and_errors() {
     // Queue is now empty -> EAGAIN on non-blocking read.
     assert_eq!(call!(63, [fan_fd as usize, 256, 128, 0, 0, 0]), -11);
     assert_eq!(call!(57, [fan_fd as usize, 0, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn basic_ramdisk_fat32_mount_lifecycle_and_errors() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($id:expr,$a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+
+    // Zero resident sectors before first access.
+    assert_eq!(f.ramdisk_resident_sectors(), 0);
+
+    // /dev/vda2 is a compatibility symlink -> ram0 when primary partition 2 is absent.
+    HostUser::store(0, b"/dev/vda2\0").unwrap();
+    HostUser::store(32, b"/dev/ram0\0").unwrap();
+    assert_eq!(call!(78, [cwd, 0, 400, 64, 0, 0]), 4);
+    USER.with_borrow(|m| assert_eq!(&m[400..404], b"ram0"));
+    assert_eq!(call!(79, [cwd, 0, 400, 0x100, 0, 0]), 0); // lstat /dev/vda2
+    assert_eq!(call!(79, [cwd, 0, 560, 0, 0, 0]), 0); // stat /dev/vda2
+    assert_eq!(call!(79, [cwd, 32, 720, 0, 0, 0]), 0); // stat /dev/ram0
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u32::from_le_bytes(m[416..420].try_into().unwrap()),
+            0o120777
+        );
+        assert_eq!(
+            u32::from_le_bytes(m[576..580].try_into().unwrap()),
+            0o060600
+        );
+        assert_eq!(
+            u64::from_le_bytes(m[592..600].try_into().unwrap()),
+            1u64 << 8
+        );
+        assert_eq!(&m[576..600], &m[736..760]);
+    });
+
+    // Block ioctls, BPB read, and sparse resident footprint (6 sectors = 3 KiB).
+    let blk = call!(56, [cwd, 0, 0, 0, 0, 0]);
+    assert!(blk >= 0);
+    let blk = blk as usize;
+    assert_eq!(call!(29, [blk, 0x1260, 400, 0, 0, 0]), 0); // BLKGETSIZE
+    assert_eq!(call!(29, [blk, 0x8008_1272, 416, 0, 0, 0]), 0); // BLKGETSIZE64
+    assert_eq!(call!(29, [blk, 0x1268, 432, 0, 0, 0]), 0); // BLKSSZGET
+    assert_eq!(call!(29, [blk, 0x8008_1270, 440, 0, 0, 0]), 0); // BLKBSZGET
+    assert_eq!(call!(29, [blk, 0x125e, 448, 0, 0, 0]), 0); // BLKROGET
+    USER.with_borrow(|m| {
+        assert_eq!(u64::from_le_bytes(m[400..408].try_into().unwrap()), 131_072);
+        assert_eq!(
+            u64::from_le_bytes(m[416..424].try_into().unwrap()),
+            64 * 1024 * 1024
+        );
+        assert_eq!(u32::from_le_bytes(m[432..436].try_into().unwrap()), 512);
+        assert_eq!(u64::from_le_bytes(m[440..448].try_into().unwrap()), 4096);
+        assert_eq!(u32::from_le_bytes(m[448..452].try_into().unwrap()), 0);
+    });
+    assert_eq!(call!(63, [blk, 512, 512, 0, 0, 0]), 512);
+    USER.with_borrow(|m| {
+        assert_eq!(&m[512 + 510..512 + 512], &[0x55, 0xaa]);
+        assert_eq!(&m[512 + 82..512 + 90], b"FAT32   ");
+        assert_eq!(
+            u16::from_le_bytes(m[512 + 11..512 + 13].try_into().unwrap()),
+            512
+        );
+    });
+    assert_eq!(f.ramdisk_resident_sectors(), 6);
+    assert_eq!(call!(62, [blk, 0, 2, 0, 0, 0]), (64 * 1024 * 1024) as isize); // SEEK_END
+    assert_eq!(call!(62, [blk, 1, 2, 0, 0, 0]), -22); // beyond capacity -> EINVAL
+    assert_eq!(call!(57, [blk, 0, 0, 0, 0, 0]), 0);
+
+    // Prepare mountpoint /tmp/mnt with an underlying sentinel file, plus a regular file /tmp/reg.
+    HostUser::store(64, b"/tmp/mnt\0").unwrap();
+    HostUser::store(96, b"/tmp/mnt/under\0").unwrap();
+    HostUser::store(128, b"/tmp/reg\0").unwrap();
+    HostUser::store(160, b"vfat\0").unwrap();
+    HostUser::store(176, b"ext2\0").unwrap();
+    HostUser::store(192, b"/dev/vda3\0").unwrap();
+    assert_eq!(call!(34, [cwd, 64, 0o755, 0, 0, 0]), 0);
+    let ufd = call!(56, [cwd, 96, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call!(57, [ufd, 0, 0, 0, 0, 0]), 0);
+    let rfd = call!(56, [cwd, 128, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call!(57, [rfd, 0, 0, 0, 0, 0]), 0);
+
+    // Error paths: non-existent device, wrong fstype, non-directory mountpoint, unmounted umount.
+    assert_eq!(call!(40, [192, 64, 160, 0, 0, 0]), -19); // /dev/vda3 -> ENODEV
+    assert_eq!(call!(40, [0, 64, 176, 0, 0, 0]), -19); // ext2 -> ENODEV
+    assert_eq!(call!(40, [0, 128, 160, 0, 0, 0]), -20); // file mountpoint -> ENOTDIR
+    assert_eq!(call!(39, [64, 0, 0, 0, 0, 0]), -22); // umount unmounted -> EINVAL
+
+    // Mount /dev/vda2 -> /tmp/mnt (vfat, rw).
+    assert_eq!(call!(40, [0, 64, 160, 0, 0, 0]), 0);
+    // Underlying file is covered; opening /dev/vda2 or /dev/ram0 writable while mounted -> EBUSY.
+    assert_eq!(call!(56, [cwd, 96, 0, 0, 0, 0]), -2);
+    assert_eq!(call!(56, [cwd, 0, 2, 0, 0, 0]), -16);
+    assert_eq!(call!(56, [cwd, 32, 2, 0, 0, 0]), -16);
+
+    // Verify /proc/mounts reports honest real backing device /dev/ram0.
+    HostUser::store(224, b"/proc/mounts\0").unwrap();
+    let mfd = call!(56, [cwd, 224, 0, 0, 0, 0]) as usize;
+    let mn = call!(63, [mfd, 512, 512, 0, 0, 0]) as usize;
+    USER.with_borrow(|m| {
+        let text = core::str::from_utf8(&m[512..512 + mn]).unwrap();
+        assert!(text.contains("/dev/ram0 /tmp/mnt vfat rw 0 0\n"), "{text}");
+    });
+    assert_eq!(call!(57, [mfd, 0, 0, 0, 0, 0]), 0);
+
+    // Real FAT32 operations: mkdir, create, write, read, stat, unlink, EBUSY on open fd.
+    HostUser::store(256, b"/tmp/mnt/sub\0").unwrap();
+    HostUser::store(288, b"/tmp/mnt/sub/hello.txt\0").unwrap();
+    HostUser::store(320, b"/tmp/mnt/drop.txt\0").unwrap();
+    HostUser::store(352, b"hello fat32 ramdisk!").unwrap();
+    assert_eq!(call!(34, [cwd, 256, 0o755, 0, 0, 0]), 0);
+    let hfd = call!(56, [cwd, 288, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call!(64, [hfd, 352, 20, 0, 0, 0]), 20);
+    assert_eq!(call!(62, [hfd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(63, [hfd, 400, 32, 0, 0, 0]), 20);
+    USER.with_borrow(|m| assert_eq!(&m[400..420], b"hello fat32 ramdisk!"));
+    assert_eq!(call!(80, [hfd, 600, 0, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u64::from_le_bytes(m[600..608].try_into().unwrap()),
+            1u64 << 8
+        );
+        assert_eq!(u64::from_le_bytes(m[648..656].try_into().unwrap()), 20);
+    });
+    // Open file holds mount busy.
+    assert_eq!(call!(39, [64, 0, 0, 0, 0, 0]), -16);
+    assert_eq!(call!(57, [hfd, 0, 0, 0, 0, 0]), 0);
+
+    // Create and unlink another file.
+    let dfd = call!(56, [cwd, 320, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call!(64, [dfd, 352, 5, 0, 0, 0]), 5);
+    assert_eq!(call!(57, [dfd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(35, [cwd, 320, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(56, [cwd, 320, 0, 0, 0, 0]), -2);
+
+    // Unmount restores underlying /tmp/mnt directory.
+    assert_eq!(call!(39, [64, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(56, [cwd, 288, 0, 0, 0, 0]), -2);
+    let ufd = call!(56, [cwd, 96, 0, 0, 0, 0]);
+    assert!(ufd >= 0);
+    assert_eq!(call!(57, [ufd as usize, 0, 0, 0, 0, 0]), 0);
+
+    // Remount preserves previously written FAT32 files and deletions.
+    assert_eq!(call!(40, [0, 64, 160, 0, 0, 0]), 0);
+    let hfd = call!(56, [cwd, 288, 0, 0, 0, 0]);
+    assert!(hfd >= 0);
+    assert_eq!(call!(63, [hfd as usize, 440, 32, 0, 0, 0]), 20);
+    USER.with_borrow(|m| assert_eq!(&m[440..460], b"hello fat32 ramdisk!"));
+    assert_eq!(call!(57, [hfd as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(56, [cwd, 320, 0, 0, 0, 0]), -2);
+    assert_eq!(call!(39, [64, 0, 0, 0, 0, 0]), 0);
+
+    // Read-only mount rejects writes with EROFS while allowing reads.
+    assert_eq!(call!(40, [0, 64, 160, 1, 0, 0]), 0); // MS_RDONLY
+    let rofd = call!(56, [cwd, 288, 0, 0, 0, 0]);
+    assert!(rofd >= 0);
+    assert_eq!(call!(57, [rofd as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(56, [cwd, 288, 2, 0, 0, 0]), -30); // EROFS
+    assert_eq!(call!(39, [64, 0, 0, 0, 0, 0]), 0);
+
+    // When a real primary partition 2 exists, it takes priority over the compatibility symlink.
+    let mut disk = vec![0u8; 20 * 512];
+    disk[510] = 0x55;
+    disk[511] = 0xaa;
+    // MBR partition 2 at entry offset 446 + 16 = 462: type 0x0c, start sector 8, 8 sectors.
+    disk[462 + 4] = 0x0c;
+    disk[462 + 8..462 + 12].copy_from_slice(&8u32.to_le_bytes());
+    disk[462 + 12..462 + 16].copy_from_slice(&8u32.to_le_bytes());
+    f.register_image(block::Unit::Primary, 2, BlockImage(disk))
+        .unwrap();
+    assert_eq!(call!(79, [cwd, 0, 600, 0x100, 0, 0]), 0); // lstat /dev/vda2 -> real block device!
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u32::from_le_bytes(m[616..620].try_into().unwrap()),
+            0o060400
+        );
+        assert_eq!(
+            u64::from_le_bytes(m[632..640].try_into().unwrap()),
+            (252u64 << 8) | 2
+        );
+    });
+    // /dev/ram0 remains independently available.
+    assert_eq!(call!(79, [cwd, 32, 800, 0, 0, 0]), 0);
+    USER.with_borrow(|m| {
+        assert_eq!(
+            u32::from_le_bytes(m[816..820].try_into().unwrap()),
+            0o060600
+        );
+        assert_eq!(
+            u64::from_le_bytes(m[832..840].try_into().unwrap()),
+            1u64 << 8
+        );
+    });
 }

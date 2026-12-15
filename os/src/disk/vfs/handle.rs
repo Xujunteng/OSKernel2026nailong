@@ -202,8 +202,18 @@ impl FileState {
                 return Err(-13);
             }
             let device = self.open_device(meta, number)?;
+            if (self.blocks.path(device).is_some()
+                || super::loopdev::is_loop(device)
+                || super::ramdisk::is_device(device))
+                && flags & 3 != 0
+                && self.blocks.overlaps_mount(device)
+            {
+                return Err(super::EBUSY);
+            }
             if !rtc::is_memory_device(device)
                 && !self.blocks.writable(device)
+                && !self.loops.writable(device)
+                && !(super::ramdisk::is_device(device) && self.ramdisk.borrow().writable())
                 && flags & (3 | O_TRUNC) != 0
             {
                 return Err(EROFS);

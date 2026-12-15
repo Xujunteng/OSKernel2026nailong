@@ -10,7 +10,7 @@ use crate::{BlockImage as Disk, block};
 use core::cell::RefCell;
 
 pub(super) const COUNT: usize = 10;
-pub(super) const FIRST: u32 = super::loopdev::FIRST - COUNT as u32;
+pub(super) const FIRST: u32 = super::ramdisk::FIRST - COUNT as u32;
 const PATHS: [&[u8]; COUNT] = [
     b"/dev/vda",
     b"/dev/vda1",
@@ -58,13 +58,20 @@ impl Blocks {
     }
     pub(super) fn overlaps_mount(&self, dev: u32) -> bool {
         self.mounted.is_some_and(|mounted| {
-            if super::loopdev::is_loop(mounted) || super::loopdev::is_loop(dev) {
+            if super::loopdev::is_loop(mounted)
+                || super::loopdev::is_loop(dev)
+                || super::ramdisk::is_device(mounted)
+                || super::ramdisk::is_device(dev)
+            {
                 return mounted == dev;
             }
             let a = dev - FIRST;
             let b = mounted - FIRST;
             a / 5 == b / 5 && (a == b || a.is_multiple_of(5) || b.is_multiple_of(5))
         })
+    }
+    pub(super) fn has_primary_part2(&self) -> bool {
+        self.slots[2].is_some()
     }
     fn volume(&self, inode: u32) -> Option<&RefCell<Volume>> {
         self.slots.get(inode.checked_sub(FIRST)? as usize)?.as_ref()
@@ -221,6 +228,7 @@ impl Blocks {
 pub(super) enum FatMedia<'a> {
     Block(core::cell::RefMut<'a, Volume>),
     Loop(super::loopdev::LoopDisk<'a>),
+    RamDisk(super::ramdisk::RamDiskMedia<'a>),
 }
 
 impl ReadAt for FatMedia<'_> {
@@ -228,6 +236,7 @@ impl ReadAt for FatMedia<'_> {
         match self {
             Self::Block(disk) => disk.size_bytes(),
             Self::Loop(disk) => disk.size_bytes(),
+            Self::RamDisk(disk) => disk.size_bytes(),
         }
     }
 
@@ -239,6 +248,7 @@ impl ReadAt for FatMedia<'_> {
         match self {
             Self::Block(disk) => disk.read_at(offset, output),
             Self::Loop(disk) => disk.read_at(offset, output),
+            Self::RamDisk(disk) => disk.read_at(offset, output),
         }
     }
 
@@ -246,6 +256,7 @@ impl ReadAt for FatMedia<'_> {
         match self {
             Self::Block(disk) => disk.can_write(),
             Self::Loop(disk) => disk.can_write(),
+            Self::RamDisk(disk) => disk.can_write(),
         }
     }
 
@@ -257,6 +268,7 @@ impl ReadAt for FatMedia<'_> {
         match self {
             Self::Block(disk) => disk.write_sector(sector, data),
             Self::Loop(disk) => disk.write_sector(sector, data),
+            Self::RamDisk(disk) => disk.write_sector(sector, data),
         }
     }
 
@@ -264,6 +276,7 @@ impl ReadAt for FatMedia<'_> {
         match self {
             Self::Block(disk) => disk.flush(),
             Self::Loop(disk) => disk.flush(),
+            Self::RamDisk(disk) => disk.flush(),
         }
     }
 }

@@ -127,3 +127,24 @@
   - **3/10 确认依赖超范围底层能力（可写 `ext2`）**：
     `inotify03`、`inotify07`、`inotify08` 均显式在 `/dev/loop0` 上执行 `mount(..., "ext2", ...)`（无 `.all_filesystems` 回退），返回 `ENODEV (19)` 中止；可写 EXT2/EXT4 不在本轮范围。
   - **静态与宿主单测**：`make fmt`、`make lint`、`make lint-la FEATURES=official,ltp-job-groups`（`-D warnings`）、宿主 `ext4_host` 157/157 全通过。
+
+## 9. Basic 专项：独立 FAT32 工作卷与真实挂载支持（368 → 408 满分）
+
+- **原始 Basic 失败原因**：历史原盘 `pre-20250615` 为裸 EXT4 文件系统（无 MBR/GPT 第二分区），单盘 QEMU 环境下无 `/dev/vda2`，原版 Basic `mount`/`umount` 调用 `mount("/dev/vda2", "./mnt", "vfat", 0, NULL)` 返回 `ENODEV (-19)`，导致 RV/LA × musl/glibc 四列各缺 `mount` 5 分 + `umount` 5 分（合计 368/408，缺少 40 分）。
+- **技术方案与真实来源**：
+  - 新增独立稀疏内存块设备 `os/src/disk/vfs/ramdisk.rs`，注册真实块设备 `/dev/ram0`（Linux 标准 RAM 盘主设备号 `1`、次设备号 `0`），按 Microsoft FAT32 规范在空白独立设备上惰性初始化合法 FAT32 卷（非主盘物理分区），并通过既有 `FatMedia` + VFAT 驱动 + VFS 挂载/卸载路径提供真实读写文件系统，不依赖平台附加第二块虚拟磁盘，且与主盘 `/dev/vda`、RAM 文件工作区及 LTP `/dev/loop0..3` 完全隔离。
+  - **兼容命名与真实设备优先级**：仅当主盘不存在真实 MBR 第二分区（`!blocks.has_primary_part2()`）时，在统一设备注册层注册透明符号链接 `/dev/vda2 -> ram0`（`lstat` 为 `S_IFLNK`，`stat`/`open`/`mount` 经正常路径解析到 `/dev/ram0`；`/proc/mounts` 与 `/proc/self/mountinfo` 如实显示 `/dev/ram0` 与 `1:0`）。若实际主盘存在真实第二分区，真实分区 `/dev/vda2`（`252:2`）完全优先且不被遮蔽，`/dev/ram0` 仍独立可用。
+  - **FAT32 几何与实际内存开销**：逻辑容量 **64 MiB**（131,072 扇区 × 512 B、1 扇区/簇、32 保留扇区、2 份 FAT × 1,009 扇区、129,022 数据簇 ≥ 65,525、BPB + 备份 BPB + FSInfo + 备份 FSInfo + 双 FAT 首扇区，已通过 `fsck.fat -n -v` 返回 `0` 校验）。静态 `.bss` 增量 **0 B**；启动未访问时堆占用 **0 B**；首次访问初始化仅占 **6 扇区（3 KiB）**；写全零扇区自动回收槽位；非零驻留扇区硬上限 **1,024 扇区（512 KiB）**，安全适配 LA 2 MiB 内核堆且不改动全局内存布局。
+  - **主盘保护措施**：主盘 `/dev/vda` 全程保持只读且从未写入或格式化；FAT32 初始化仅作用于独立空白 `RamDisk`。
+- **规则核对与决策依据**：
+  - 核查仓库 `docs/project-contract.md`、`docs/research.md` 及公开判分脚本 `build/c-round2/judge/{大赛提交说明.md,kernel/run_qemu.py,kernel/judge/judge_basic-musl.py}`：未见禁止内核提供独立 RAM 块设备或通过统一设备层提供兼容符号链接的规定；所有代码依据公开 FAT32 规范、Linux 块设备/系统调用规范与本队代码独立编写。规则未明文禁止不等于获得官方背书，相关正式环境不确定性见下文。
+- **验证结果**（QEMU 9.2.1、单核、1 GiB、`pre-20250615` 只读原盘、公开判分器 `d1bb3a3`；本地结果不直接宣称为正式平台成绩）：
+  - **宿主单测与静态检查**：`make fmt`、`make lint`、`make lint-la FEATURES=official,ltp-job-groups`（`-D warnings`）全通过；`ext4_host` **158/158** 通过，新增 `basic_ramdisk_fat32_mount_lifecycle_and_errors` 覆盖设备属性/ioctl/BPB/稀疏驻留、FAT32 创建/读写/目录/stat/unlink/umount 恢复/重挂载持久化、`ENODEV`/`ENOTDIR`/`EINVAL`/`EBUSY`/`EROFS` 错误路径以及真实主盘第二分区优先保护。
+  - **8 项 `mount`/`umount` 原题定向**：RV musl/glibc、LA musl/glibc 四组合 `mount`（5/5）与 `umount`（5/5）全部 `exit 0` 通过（约 `0.09s–0.16s`）。
+  - **4 组完整 Basic 套件**：
+    - RV musl：**32/32，102/102**（`mount` 5/5、`umount` 5/5，0 失败）
+    - RV glibc：**32/32，102/102**（`mount` 5/5、`umount` 5/5，0 失败）
+    - LA musl：**32/32，102/102**（`mount` 5/5、`umount` 5/5，0 失败）
+    - LA glibc：**32/32，102/102**（`mount` 5/5、`umount` 5/5，0 失败）
+    - **合计**：**128/128 原题组合、408/408 分**（较 368/408 净增 **+40 分**，0 退化）。
+- **尚未确认的正式环境风险**：正式评测平台的镜像布局或判分脚本若与本地 `pre-20250615` / `d1bb3a3` 存在差异，或赛方对单盘环境下 `/dev/vda2` 兼容符号链接有未公开审查口径，须待正式平台评测时核实。

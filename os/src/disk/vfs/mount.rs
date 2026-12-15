@@ -246,7 +246,9 @@ impl FileState {
             Some(self.blocks.root)
         };
         dev.and_then(|d| {
-            if let Some(minor) = super::loopdev::loop_index(d) {
+            if super::ramdisk::is_device(d) {
+                Some(super::ramdisk::device_number())
+            } else if let Some(minor) = super::loopdev::loop_index(d) {
                 Some(DeviceNumber {
                     major: 7,
                     minor: minor as u32,
@@ -290,12 +292,13 @@ impl FileState {
             .blocks
             .find(num)
             .or_else(|| super::loopdev::find_block(num))
+            .or_else(|| super::ramdisk::find_block(num))
             .ok_or(ENODEV)?;
         if super::loopdev::is_loop(device) {
             if !self.loops.is_bound(device) {
                 return Err(EINVAL);
             }
-        } else {
+        } else if !super::ramdisk::is_device(device) {
             let index = device - super::blocks::FIRST;
             if index < 5
                 && (index == 0 || fs.other_partition(index as usize).map_err(errno)?.is_none())
@@ -305,6 +308,8 @@ impl FileState {
         }
         let dev_writable = if super::loopdev::is_loop(device) {
             self.loops.writable(device)
+        } else if super::ramdisk::is_device(device) {
+            self.ramdisk.borrow().writable()
         } else {
             self.blocks.writable(device)
         };
@@ -313,7 +318,9 @@ impl FileState {
         if self.files.iter().flatten().any(|file| {
             file.flags & 3 != 0
                 && file.device.is_some_and(|d| {
-                    (self.blocks.path(d).is_some() || super::loopdev::is_loop(d))
+                    (self.blocks.path(d).is_some()
+                        || super::loopdev::is_loop(d)
+                        || super::ramdisk::is_device(d))
                         && self.blocks.overlaps_mount(d)
                 })
         }) {
@@ -806,12 +813,13 @@ impl FileState {
                     .blocks
                     .find(num)
                     .or_else(|| super::loopdev::find_block(num))
+                    .or_else(|| super::ramdisk::find_block(num))
                     .ok_or(ENODEV)?;
                 if super::loopdev::is_loop(device) {
                     if !self.loops.is_bound(device) {
                         return Err(EINVAL);
                     }
-                } else {
+                } else if !super::ramdisk::is_device(device) {
                     let index = device - super::blocks::FIRST;
                     if index < 5
                         && (index == 0
@@ -868,6 +876,8 @@ impl FileState {
                 let device = fat_device.expect("vfat partition");
                 let dev_writable = if super::loopdev::is_loop(device) {
                     self.loops.writable(device)
+                } else if super::ramdisk::is_device(device) {
+                    self.ramdisk.borrow().writable()
                 } else {
                     self.blocks.writable(device)
                 };
@@ -884,7 +894,9 @@ impl FileState {
                 if self.files.iter().flatten().any(|file| {
                     file.flags & 3 != 0
                         && file.device.is_some_and(|d| {
-                            (self.blocks.path(d).is_some() || super::loopdev::is_loop(d))
+                            (self.blocks.path(d).is_some()
+                                || super::loopdev::is_loop(d)
+                                || super::ramdisk::is_device(d))
                                 && self.blocks.overlaps_mount(d)
                         })
                 }) {
@@ -1088,7 +1100,12 @@ impl FileState {
         let vfat = self
             .blocks
             .mounted
-            .and_then(|d| self.blocks.path(d).or_else(|| super::loopdev::path(d)))
+            .and_then(|d| {
+                self.blocks
+                    .path(d)
+                    .or_else(|| super::loopdev::path(d))
+                    .or_else(|| super::ramdisk::path(d))
+            })
             .map(|source| MountView {
                 root: fat::FIRST,
                 kind: b"vfat",
