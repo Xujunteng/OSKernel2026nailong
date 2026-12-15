@@ -15,6 +15,7 @@ pub(crate) const CAP_FOWNER: u32 = 1 << 3;
 pub(crate) const CAP_FSETID: u32 = 1 << 4;
 const CAP_SETGID: u32 = 1 << 6;
 const CAP_SETUID: u32 = 1 << 7;
+pub(crate) const CAP_NET_BIND_SERVICE: u32 = 1 << 10;
 pub(crate) const CAP_SYS_CHROOT: u32 = 1 << 18;
 const CAP_SYS_PTRACE: u32 = 1 << 19;
 pub(crate) const CAP_SYS_ADMIN: u32 = 1 << 21;
@@ -26,6 +27,7 @@ const FS_CAPS: u32 =
 const SUPPORTED: u32 = FS_CAPS
     | CAP_SETGID
     | CAP_SETUID
+    | CAP_NET_BIND_SERVICE
     | CAP_SYS_CHROOT
     | CAP_SYS_PTRACE
     | CAP_SYS_ADMIN

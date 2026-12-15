@@ -458,6 +458,15 @@ impl FileState {
         match call {
             200 => {
                 let local = address::<U>(b, c)?;
+                // Check the caller at bind time, including inherited sockets.
+                // Port zero requests an automatically assigned local port.
+                if (1..1024).contains(&local.port)
+                    && !self
+                        .credentials
+                        .capable(crate::linux_credentials::CAP_NET_BIND_SERVICE)
+                {
+                    return Err(-13); // EACCES
+                }
                 match socket.kind {
                     Kind::Stream => tcp::bind(socket.id, local)?,
                     Kind::Datagram => udp::bind(socket.id, local)?,

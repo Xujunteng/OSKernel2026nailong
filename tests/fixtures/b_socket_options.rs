@@ -90,6 +90,39 @@ fn close(fd: usize) {
     expect(sys(57, [fd, 0, 0, 0, 0, 0]), 0, 3);
 }
 
+fn privileged_bind() {
+    const BIND: u32 = 1 << 10;
+    let header = [0x20080522u32, 0];
+    let mut caps = [0u32; 6];
+    let args = [
+        header.as_ptr() as usize,
+        caps.as_mut_ptr() as usize,
+        0,
+        0,
+        0,
+        0,
+    ];
+    expect(sys(90, args), 0, 170);
+    expect((caps[0] & BIND) as isize, BIND as isize, 171);
+    for kind in [SOCK_STREAM, SOCK_DGRAM] {
+        let fd = socket(kind);
+        // Being uid 0 alone must not override a dropped effective bit.
+        caps[0] &= !BIND;
+        expect(sys(91, args), 0, 172);
+        expect(addr_call(200, fd, 1023), -13, 173);
+        let auto = socket(kind);
+        expect(addr_call(200, auto, 0), 0, 174);
+        close(auto);
+        let high = socket(kind);
+        expect(addr_call(200, high, 1024), 0, 175);
+        close(high);
+        caps[0] |= BIND;
+        expect(sys(91, args), 0, 176);
+        expect(addr_call(200, fd, 1023), 0, 177);
+        close(fd);
+    }
+}
+
 fn buffer_limits() {
     for kind in [SOCK_STREAM, SOCK_DGRAM] {
         let fd = socket(kind);
@@ -548,6 +581,7 @@ fn interrupt_retry() {
 
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
+    privileged_bind();
     buffer_limits();
     tcp_options();
     tcp_vectored();
