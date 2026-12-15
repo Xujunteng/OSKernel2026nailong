@@ -135,3 +135,5 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 同日，LA 继续使用原有 musl 1.2.5 源包和 MIT 许可。团队编写的 [clone 回调补丁](third_party/la-musl/linux-clone.patch) 经现有 CLONE_VM 汇编入口传递显式请求的线程标志和退出清零地址。仅允许同时具备 VM 与 SIGHAND 的线程，仍拒绝 CLONE_SETTLS。此类低层回调与调用者复用 TLS，不提供独立的 pthread 运行环境，应仅使用不依赖线程局部状态的操作。双架构内核新增的父进程归属和工作目录共享逻辑沿用仓库 GPL-3.0-only。使用 Codex 辅助实现及验证，未导入其他参赛队代码。
 
 2026-12-15，B 在上述 RV musl 源包（b76f37fd5625d038141b52184956fb4b7838e9a5）上增加 [epoll 参数检查](third_party/musl-rv64/epoll-size.patch)。LP64D 补充解释器在调用 epoll_create1 前对非正的 size 返回 EINVAL。沿用离线源包校验及 MIT 许可，未改测试盘文件。使用 Codex 辅助编写。
+
+同日，B 在上述 LA musl 1.2.5 源包上增加 [主程序文本重定位补丁](third_party/la-musl/main-textrel.patch)。仅在启动装载时处理内核映射、带 DT_TEXTREL 标记的主程序的绝对符号重定位。对不可写加载段中对齐且完整的目标字，临时将所在页改为可读写、不可执行，写入后立即恢复段权限，权限切换失败则退出。沿用离线源包校验及 MIT 许可，未改测试盘文件。使用 Codex 辅助编写。
