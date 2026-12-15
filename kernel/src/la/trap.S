@@ -257,7 +257,8 @@ __la_memory_load:
     .globl __la_read_and_jump
 __la_read_and_jump:
     .if {nx_guard}
-    li.w   $t0, 5000
+    # Exceed four 4096-instruction batches even with a three-op loop.
+    li.w   $t0, 8192
 1:  ld.w   $a2, $a0, 0
     addi.w $t0, $t0, -1
     bnez   $t0, 1b

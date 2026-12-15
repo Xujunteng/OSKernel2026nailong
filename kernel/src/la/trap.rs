@@ -140,7 +140,11 @@ pub unsafe fn resume_for(
                     }
                 }
                 elapsed = elapsed.wrapping_add(context.user_leave.wrapping_sub(context.user_enter));
-                if ticks.is_some() && (resume || work >= 1024) {
+                // Building a window costs more than interpreting short
+                // bursts between syscalls. Wait for four batches' worth
+                // of work in one dispatch, including repeated short loops.
+                const HOT_WORK: usize = 4 * 4096;
+                if ticks.is_some() && (resume || work >= HOT_WORK) {
                     work = 0;
                     if native(space, context, prmd, &mut elapsed, &mut fresh) {
                         break;

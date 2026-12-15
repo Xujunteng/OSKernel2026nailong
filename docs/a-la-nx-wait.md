@@ -98,7 +98,7 @@ KERNEL_LA="$PWD/build/kernels/la-guard-suite.elf" timeout 95 sh scripts/qemu-la.
 
 之前的保护版在访问 NX 数据时逐条解释指令。长输入的初始化和扩容会跨过大量缺页边界。解析过程中，短循环又反复调用并返回到不同地址。只扩大解释预算无法同时解决这些开销。
 
-- 仅在单核 `la-nx-guard` 已启动定时器时使用新路径。连续解释达到阈值或命中上次缺页的恢复提示时，在 PLV3 执行经过检查的基本块。恢复提示每次调度最多消费一次。无定时器、不能翻译的指令和不满足条件的映射仍走原路径。
+- 仅在单核 `la-nx-guard` 已启动定时器时使用新路径。在一次调度内累计解释达到四个批次的工作量，或命中上次缺页的恢复提示时，在 PLV3 执行经过检查的基本块。恢复提示每次调度最多消费一次。无定时器、不能翻译的指令和不满足条件的映射仍走原路径。
 - 只翻译有 PLV3 执行权限、没有可写 NX 数据别名的代码。新建可写映射、修改写权限或重建地址空间时失效对应缓存。每次进入窗口前重新检查源指令及映射，即使在同一调度片内也要复查。编译结果只有前四页指令映射为 PLV3 只读可执行，元数据留在内核。映射位于普通用户地址空间之外，进出时刷新 TLB。
 - 分支仅能到达窗口内部或陷回内核。间接跳转按实际寄存器值比较后链接，未匹配时重新检查目标。临时寄存器 r21 在退出时恢复，使用该寄存器的原指令回到慢路径。显式访存检查高地址，数据页原有 NX、只读和写时复制属性保留，禁止读取的页面仍走慢路径。
 - 针对原盘中已有的混合权限 ELF 段，窗口内所有可执行映射的临时 TLB 项都清除写权限。写入时先退出窗口，再按原 PC 与原映射重试，不改用户页表。这个限制使原本可写的代码在窗口运行时保持不变。未新增任何用户页的执行权限。
@@ -110,20 +110,26 @@ KERNEL_LA="$PWD/build/kernels/la-guard-suite.elf" timeout 95 sh scripts/qemu-la.
 
 ### 同一候选内核两次冷启动
 
-使用未修改的 QEMU 9.2.1，默认时钟、单核、1 GiB，pre-20250615 的 `sdcard-la.img` 只读。定向 ELF 的 SHA-256 为 `a6fbcdfabd10ea71341de7bea6b71752253543a9f4291f5a0f07ed8469968490`。下表为宿主记录的组 START 至 END 秒数，含装载及回收。原盘子项预算 5 秒，外层仍为 15 秒。两轮六项均由原程序打印 Pass!，QEMU 均退出 0。
+使用未修改的 QEMU 9.2.1，默认时钟、单核、1 GiB，pre-20250615 的 `sdcard-la.img` 只读。定向 ELF 的 SHA-256 为 `1d78ba4681326bb9f3a896de1511f109d1d79eaaded1600ea0448a17445a2487`。下表为宿主记录的组 START 至 END 秒数，含装载及回收。原盘子项预算 5 秒，外层仍为 15 秒。两轮六项均由原程序打印 Pass!，QEMU 均退出 0。
 
 | libc | 链接 | 用例 | 第一轮 | 第二轮 |
 |---|---|---|---:|---:|
-| musl | static | clocale_mbfuncs | 3.739 | 4.172 |
-| musl | static | sscanf_long | 1.617 | 1.665 |
-| musl | dynamic | clocale_mbfuncs | 3.884 | 4.252 |
-| musl | dynamic | sscanf_long | 2.342 | 2.548 |
-| glibc | static | sscanf_long | 3.084 | 3.391 |
-| glibc | dynamic | sscanf_long | 3.411 | 3.511 |
+| musl | static | clocale_mbfuncs | 3.751 | 3.646 |
+| musl | static | sscanf_long | 1.450 | 1.551 |
+| musl | dynamic | clocale_mbfuncs | 4.043 | 3.925 |
+| musl | dynamic | sscanf_long | 2.188 | 2.106 |
+| glibc | static | sscanf_long | 4.531 | 4.456 |
+| glibc | dynamic | sscanf_long | 4.130 | 4.402 |
 
 定向清单两轮均为 18/20。另两项 glibc 的 clocale_mbfuncs 每次均在超时前打印 128 条 mbrtowc 和 128 条 btowc 转换错误。此前默认填充对照也有这些转换错误。仍保留可选实验开关，单核验证无法覆盖多核、全部指令和所有时序。
 
-原盘单独复跑 crash01、dup01 和 gettimeofday，musl 分别为 4.056、3.712、3.290 秒，glibc 分别为 4.720、3.219、2.830 秒。每项限时 15 秒，六项均退出 0。两套 crash01 各一条 TPASS，dup01 各两条，gettimeofday 各有 success 和实测间隔。专项中间版曾因拒绝整个混合权限段而使两个 gettimeofday 超时，修复后才得到这组结果。
+原盘单独复跑 crash01、dup01 和 gettimeofday，musl 分别为 3.110、2.366、2.041 秒，glibc 分别为 2.994、1.903、1.951 秒。每项限时 15 秒，六项均退出 0。两套 crash01 各一条 TPASS，dup01 各两条，gettimeofday 各有 success 和实测间隔。专项中间版曾因拒绝整个混合权限段而使两个 gettimeofday 超时，修复后才得到这组结果。
+
+### 短命令回归
+
+中间提交 `444d16c` 的定向清单同为 18/20，但原盘两套 BusyBox 都在 60 秒超时。改成一次调度内累计四个解释批次再构造执行窗口，避免为大量短命令提前翻译。调整后 musl 和 glibc 脚本分别在 33.277 和 35.659 秒退出 0。自建探针从 5000 轮增加到 8192 轮，确保三指令循环足以触发窗口，原有窗口断言与 8 秒限时保留。这段探针仅在 la-nx-hit-probe 下汇编。
+
+前八组使用 `official,ltp-job-groups,la-nx-guard`，ELF SHA-256 为 `113abd6fdc6aa95297e97ba831af9d0fb8cf6731d7eec92360b6af05bfcaaf4e`。按下文方法在 iozone 入口由宿主停止，未计作自然关机。八个脚本均退出 0。用公开判分参考 `d1bb3a3` 重算原始串口，八组通过名单与历史默认对照逐项相同。BASIC 两套各 30/32，BusyBox 各 54/55，Lua 各 9/9。相对保护版 `1229b1f`，libctest musl 从 213 到 217，glibc 从 179 到 181，恢复项正是上表六项。glibc 的 clocale_mbfuncs 和 setvbuf_unget 各两种链接模式仍超时。该结果只覆盖历史盘的前八组。
 
 ## 上一版跨页调用与读写缓存（1229b1f）
 
