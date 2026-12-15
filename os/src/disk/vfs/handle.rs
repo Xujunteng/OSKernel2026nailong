@@ -91,17 +91,17 @@ impl FileState {
         mount_fd: usize,
         handle_ptr: usize,
         flags: usize,
-    ) -> Result<usize> {
+    ) -> super::IoResult {
         use crate::linux_credentials::CAP_DAC_READ_SEARCH;
         if !self.credentials.capable(CAP_DAC_READ_SEARCH) {
-            return Err(-1); // EPERM
+            return Err((-1).into()); // EPERM
         }
         let known = Self::known_open_flags();
         if flags & !known != 0 || (flags & O_PATH == 0 && flags & 3 == 3) {
-            return Err(EINVAL);
+            return Err(EINVAL.into());
         }
         if handle_ptr == 0 {
-            return Err(EFAULT);
+            return Err(EFAULT.into());
         }
         let mount_fd = mount_fd as i32 as isize as usize;
         let mount_file_mount = if mount_fd as isize != AT_FDCWD {
@@ -118,10 +118,10 @@ impl FileState {
         let handle_bytes = u32::from_le_bytes(header[0..4].try_into().unwrap());
         let handle_type = i32::from_le_bytes(header[4..8].try_into().unwrap());
         if handle_bytes > MAX_HANDLE_SZ {
-            return Err(EINVAL);
+            return Err(EINVAL.into());
         }
         if handle_bytes != HANDLE_BYTES || handle_type != HANDLE_TYPE {
-            return Err(EINVAL);
+            return Err(EINVAL.into());
         }
         let mut raw = [0u8; HANDLE_BYTES as usize];
         U::load(handle_ptr.checked_add(8).ok_or(EFAULT)?, &mut raw)?;
@@ -130,26 +130,26 @@ impl FileState {
         let generation = u32::from_le_bytes(raw[8..12].try_into().unwrap());
 
         if mount_file_mount.is_none_or(|m| m != mount_id) {
-            return Err(ESTALE);
+            return Err(ESTALE.into());
         }
 
         if inode >= FIRST_INODE {
             let ram = self.ram.borrow();
             let current_gen = ram.node_generation(inode).map_err(|_| ESTALE)?;
             if current_gen != generation || ram.unlinked(inode) {
-                return Err(ESTALE);
+                return Err(ESTALE.into());
             }
         }
         let meta = self.metadata(fs, inode).map_err(|_| ESTALE)?;
         if procfs::is_proc(inode) {
-            return Err(ESTALE);
+            return Err(ESTALE.into());
         }
 
         let path_only = flags & O_PATH != 0;
         let fd = self.next_open_fd::<U>()?;
         if path_only {
             if flags & O_DIRECTORY != 0 && !meta.is_directory() {
-                return Err(ENOTDIR);
+                return Err(ENOTDIR.into());
             }
             let slot = self.install(
                 fd,
@@ -161,13 +161,13 @@ impl FileState {
             return Ok(fd);
         }
         if meta.is_symlink() {
-            return Err(ELOOP);
+            return Err(ELOOP.into());
         }
         if flags & O_DIRECTORY != 0 && !meta.is_directory() {
-            return Err(ENOTDIR);
+            return Err(ENOTDIR.into());
         }
         if meta.is_directory() && flags & (3 | O_TRUNC) != 0 {
-            return Err(EISDIR);
+            return Err(EISDIR.into());
         }
         let mut mask = match flags & 3 {
             0 => 4,
@@ -179,7 +179,7 @@ impl FileState {
         }
         self.require(meta, Access::Filesystem, mask)?;
         if flags & O_NOATIME != 0 && !self.owns_or_capable(meta.uid) {
-            return Err(-1);
+            return Err((-1).into());
         }
         let status = flags & !(O_CREAT | O_EXCL | O_TRUNC);
         if meta.mode & 0o170000 == fifo::S_IFIFO {
@@ -193,13 +193,13 @@ impl FileState {
                 0,
             ) {
                 Ok(fd) => Ok(fd),
-                Err(super::pipe::IoError::Errno(e)) => Err(e),
-                Err(super::pipe::IoError::WouldBlock) => Err(super::EAGAIN),
+                Err(super::pipe::IoError::Errno(e)) => Err(e.into()),
+                Err(super::pipe::IoError::WouldBlock) => Err(super::EAGAIN.into()),
             };
         }
         if let Some(number) = meta.device() {
             if self.mount_flags(mount_id) & mount::MS_NODEV != 0 {
-                return Err(-13);
+                return Err((-13).into());
             }
             let device = self.open_device(meta, number)?;
             if (self.blocks.path(device).is_some()
@@ -208,7 +208,7 @@ impl FileState {
                 && flags & 3 != 0
                 && self.blocks.overlaps_mount(device)
             {
-                return Err(super::EBUSY);
+                return Err(super::EBUSY.into());
             }
             if !rtc::is_memory_device(device)
                 && !self.blocks.writable(device)
@@ -216,7 +216,7 @@ impl FileState {
                 && !(super::ramdisk::is_device(device) && self.ramdisk.borrow().writable())
                 && flags & (3 | O_TRUNC) != 0
             {
-                return Err(EROFS);
+                return Err(EROFS.into());
             }
             let slot = self.install(fd, Object::Node(inode), status);
             self.files[slot].as_mut().unwrap().device = Some(device);
@@ -229,22 +229,22 @@ impl FileState {
             if inode >= FIRST_INODE {
                 let fs_flags = self.ram.borrow().fs_flags(inode).unwrap_or(0);
                 if fs_flags & super::ram::FS_IMMUTABLE_FL != 0 {
-                    return Err(-1);
+                    return Err((-1).into());
                 }
                 if fs_flags & super::ram::FS_APPEND_FL != 0
                     && ((flags & 3 != 0 && flags & super::O_APPEND == 0) || flags & O_TRUNC != 0)
                 {
-                    return Err(-1);
+                    return Err((-1).into());
                 }
             } else if !fat::contains(inode) && !overlay::contains(inode) {
-                return Err(EROFS);
+                return Err(EROFS.into());
             }
-            if meta.is_file() {
-                self.check_exec_write_access(inode)?;
+            if overlay::contains(inode) {
+                self.overlay_check_writable(inode)?;
             }
         }
-        if flags & O_TRUNC != 0 && meta.is_file() {
-            self.resize_node::<U, R>(fs, inode, 0)?;
+        if meta.is_file() {
+            self.prepare_file_open::<U, R>(fs, inode, flags)?;
         }
         let slot = self.install(fd, Object::Node(inode), status);
         self.files[slot].as_mut().unwrap().mount = mount_id;

@@ -9879,15 +9879,24 @@ fn overlay_exec_and_lease_denials_precede_copy_up() {
     assert_eq!(call!(53, [cwd, 160, 0o755, 0, 0, 0]), 0);
     let fd = call!(56, [cwd, 192, 0, 0, 0, 0]) as usize;
     assert_eq!(call!(25, [fd, 1024, 0, 0, 0, 0]), 0);
+    HostUser::store(688, &16u32.to_le_bytes()).unwrap();
+    assert_eq!(call!(264, [cwd, 192, 688, 720, 0, 0]), 0);
+    let by_handle = [fd, 688, 0o5001, 0, 0, 0];
     let image = files.exec_identity(&mut fs, "/tmp/o/f").unwrap();
     files.set_exec_identity(image, None);
     let trunc = [cwd, 192, 0o5001, 0, 0, 0];
+    assert_eq!(call!(265, by_handle), -26);
     assert_eq!(call!(56, trunc), -26);
     assert_eq!(call!(25, [fd, 1025, 0, 0, 0, 0]), 0);
     assert_eq!(call!(79, [cwd, 480, 512, 0, 0, 0]), -2);
 
     let lower = files.exec_identity(&mut fs, "/tmp/l/f").unwrap();
     files.set_exec_identity(lower, None);
+    assert_eq!(call!(265, by_handle), -11);
+    assert_eq!(
+        files.syscall_may_block::<HostUser, _>(&mut fs, 265, [fd, 688, 0o1001, 0, 0, 0], 10),
+        None
+    );
     assert_eq!(call!(56, trunc), -11);
     assert_eq!(call!(79, [cwd, 480, 512, 0, 0, 0]), -2);
     assert_eq!(call!(57, [fd, 0, 0, 0, 0, 0]), 0);

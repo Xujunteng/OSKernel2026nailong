@@ -350,7 +350,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                     files.mark_proc_fresh();
                     result = files.syscall_may_block::<UserMemory, _>(fs, id, args, tid);
                 }
-                let wait_rem_ns = if result.is_none() && matches!(id, 45 | 56) {
+                let wait_rem_ns = if result.is_none() && matches!(id, 45 | 56 | 265 | 437) {
                     files
                         .next_lease_deadline_ns()
                         .map(|deadline_ns| deadline_ns.saturating_sub(timer::realtime_ns()))

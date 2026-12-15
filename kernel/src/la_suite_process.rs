@@ -1556,7 +1556,7 @@ pub(super) fn run(
                         && crate::vfs::is_blocking_record_lock(args[1] as u32)
                     {
                         State::RecordLockWait(generation)
-                    } else if matches!(id, 45 | 56)
+                    } else if matches!(id, 45 | 56 | 265 | 437)
                         && let Some(deadline_ns) = fs.descriptors.next_lease_deadline_ns()
                     {
                         let now_ns = crate::la::rtc::unix_nanoseconds().unwrap_or(0);

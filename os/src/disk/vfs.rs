@@ -1297,6 +1297,7 @@ impl FileState {
                 self.record_lock::<U, R>(fs, a, b as u32, c, tid)
             }
             32 => self.flock(a, b as u32),
+            265 => self.open_by_handle_at::<U, R>(fs, a, b, c),
             45 => self.truncate_path::<U, R>(fs, a, b as i64),
             56 => match self.retry_fifo_open::<U>(tid) {
                 Some(result) => result,
@@ -1492,7 +1493,6 @@ impl FileState {
             262 => self.fanotify_init::<U>(a as u32, b as u32),
             263 => self.fanotify_mark::<U, R>(fs, a, b as u32, c as u64, d, e),
             264 => self.name_to_handle_at::<U, R>(fs, a, b, c, d, e),
-            265 => self.open_by_handle_at::<U, R>(fs, a, b, c),
             267 => {
                 let file = self.open_file(a)?.1;
                 if file.object.inode().is_some_and(fat::contains) {
@@ -4014,23 +4014,7 @@ impl FileState {
             return Err(EINVAL.into());
         }
         if file.is_file() && !created {
-            // Check the logical inode and any existing upper before notifying
-            // a lease holder. A blocked open must leave the lower untouched
-            // and must not publish a (possibly empty) upper on retry.
-            if wants_write && !writable_sysctl {
-                self.check_exec_write_access(file.inode)?;
-            }
-            self.break_lease::<U>(
-                file.inode,
-                flags & (3 | O_TRUNC) != 0,
-                flags & O_NONBLOCK != 0,
-            )?;
-        }
-        if wants_write && file.is_file() && overlay::contains(file.inode) {
-            self.overlay_copy_up_file(fs, file.inode, flags & O_TRUNC != 0, U::realtime())?;
-        }
-        if flags & O_TRUNC != 0 && !writable_sysctl && !created {
-            self.resize_node::<U, R>(fs, file.inode, 0)?;
+            self.prepare_file_open::<U, R>(fs, file.inode, flags)?;
         }
         let slot = self.install(fd, Object::Node(file.inode), status);
         self.files[slot].as_mut().unwrap().mount = file.mount;
@@ -4052,6 +4036,29 @@ impl FileState {
             self.notify_inode_by_slot(slot, file.inode, inotify::IN_OPEN, file.is_directory());
         }
         Ok(fd)
+    }
+
+    // Path and handle opens must reject a live image before signalling a
+    // lease holder. A blocked retry cannot publish an empty upper or truncate.
+    fn prepare_file_open<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        flags: usize,
+    ) -> IoResult {
+        let write = flags & (3 | O_TRUNC) != 0;
+        let writable_sysctl = procfs::is_writable_sysctl(inode);
+        if write && !writable_sysctl {
+            self.check_exec_write_access(inode)?;
+        }
+        self.break_lease::<U>(inode, write, flags & O_NONBLOCK != 0)?;
+        if write && overlay::contains(inode) {
+            self.overlay_copy_up_file(fs, inode, flags & O_TRUNC != 0, U::realtime())?;
+        }
+        if flags & O_TRUNC != 0 && !writable_sysctl {
+            self.resize_node::<U, R>(fs, inode, 0)?;
+        }
+        Ok(0)
     }
 
     fn chdir<U: User, R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, ptr: usize) -> Result<usize> {
