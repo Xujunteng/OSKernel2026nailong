@@ -17,6 +17,7 @@ PROBES = (
     ("a_la_resident_io", "a_la_resident_io", b"LA resident file I/O verified"),
     ("b_la_process_probe", "process-probe", b"LA fork TIDs and image, anonymous and file page protections verified"),
     ("a_la_fork_reuse", "fork-clock", b"LA repeated fork, private ELF and clock copyout COW verified"),
+    ("c_file_mapping_probe", "file-mapping", b"C file-backed faults, copyout, EOF and alias lifetime verified"),
     ("a_la_sched", "a_la_sched", b"LA sched_attr, FIFO dispatch and reset-on-fork verified"),
     ("b_rv_vm_shm_probe", "vm-shm-probe", b"LA private mmap, fork copyout and SysV shm lifetime verified"),
 )
@@ -41,6 +42,9 @@ def main():
         build_probe("la", source + ".rs", root / name)
         lines.extend([f'echo "START {name}"', f"/{name}", f'echo "PASS {name}"'])
     (root / "integration_testcode.sh").write_text("\n".join(lines) + "\n")
+    # Same immutable file bytes as the standalone C mapping probe.
+    (root / "immutable-mapping-data").write_bytes(bytes(
+        (37 * (i // 4096) + i % 4096) % 251 for i in range(128 * 4096 + 2)))
     image = root_image(out, root)
     cmd = ["timeout", "-k", "3", "75", "sh", "scripts/qemu-la.sh",
            "-drive", f"file={str(image).replace(',', ',,')},format=raw,if=none,id=d0,readonly=on",

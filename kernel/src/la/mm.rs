@@ -206,6 +206,42 @@ impl<'a> AddressSpace<'a> {
         Ok(())
     }
 
+    /// Map one aligned bitmap word from the suite arena. Each word fits
+    /// within a single leaf table. Protection flags are Linux PROT bits.
+    ///
+    /// # Safety
+    /// As for map_user_access for every frame returned by the callback.
+    #[cfg(feature = "la-suite")]
+    pub(crate) unsafe fn map_vm_word(
+        &mut self,
+        start: usize,
+        mut bits: u64,
+        mut page: impl FnMut(usize) -> Option<(NonNull<u8>, u8)>,
+    ) -> Result<(), MapError> {
+        if start == 0 || start >= USER_END || !start.is_multiple_of(64 * PAGE_SIZE) {
+            return Err(MapError::Address);
+        }
+        let offset = (start / PAGE_SIZE) % ENTRIES;
+        let entries = &mut self.ensure_leaf_table(start)?[offset..offset + 64];
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let Some((address, prot)) = page(i) else {
+                continue;
+            };
+            let pa = user_address(address, PAGE_SIZE).ok_or(MapError::Address)?;
+            if pa as usize & PAGE_MASK != 0 {
+                return Err(MapError::Address);
+            }
+            if entries[i] != 0 {
+                return Err(MapError::AlreadyMapped);
+            }
+            entries[i] =
+                pa | PTE_VALID_USER | access_bits(prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
+        }
+        Ok(())
+    }
+
     fn ensure_leaf_table(&mut self, va: usize) -> Result<&mut [u64; ENTRIES], MapError> {
         #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
         super::tlb::USER_TLB.changed();
@@ -362,6 +398,39 @@ mod tests {
         vm.clear();
         assert!(!vm.contains_user_page(USER_END - PAGE_SIZE));
         set_user_high_ram(0, 0);
+    }
+
+    #[test]
+    fn sparse_word_preserves_permissions_holes_and_existing_entries() {
+        let mut tables = [const { Table::EMPTY }; 3];
+        let mut vm = space(&mut tables);
+        let pa = NonNull::new(LOW_RAM_START as *mut u8).unwrap();
+        let start = USER_END - 64 * PAGE_SIZE;
+        // Synthetic addresses are never installed on the host.
+        let pages = |i| match i {
+            0 => Some((pa, 5)),
+            63 => Some((pa, 3)),
+            _ => None,
+        };
+        let bits = 3 | (1 << 63);
+        unsafe { vm.map_vm_word(start, bits, pages) }.unwrap();
+        assert!(!vm.contains_user_page(start + PAGE_SIZE));
+        for i in [0, 63] {
+            assert_eq!(
+                *vm.user_leaf(start + i * PAGE_SIZE).unwrap(),
+                LOW_RAM_START as u64 | PTE_VALID_USER | access_bits(true, i == 63, i == 0)
+            );
+        }
+        assert_eq!(
+            unsafe { vm.map_vm_word(start, bits, pages) },
+            Err(MapError::AlreadyMapped)
+        );
+        for bad in [0, start + PAGE_SIZE, USER_END] {
+            assert_eq!(
+                unsafe { vm.map_vm_word(bad, bits, pages) },
+                Err(MapError::Address)
+            );
+        }
     }
 
     #[test]

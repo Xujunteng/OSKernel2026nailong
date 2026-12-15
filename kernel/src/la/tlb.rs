@@ -18,6 +18,11 @@ impl CachedRoot {
         }
     }
 
+    pub(crate) fn resume_parent(&self, root: usize, pc: usize) {
+        self.root.store(root, Relaxed);
+        self.syscall_pc.store(pc, Relaxed);
+    }
+
     pub(crate) fn changed(&self) {
         self.root.store(0, Relaxed);
     }
@@ -116,4 +121,84 @@ fn changed_mapping_or_wrong_continuation_always_flushes() {
         cache.trapped(11, nr, 0x4000);
         assert!(cache.needs_flush(4096, 0x4004));
     }
+}
+
+// All user PTEs have G=0. The boot hart starts with ASID zero and
+// a flushed TLB. Allocate a fresh tag for each invalidation until rollover.
+// CSR.ASIDBITS is read-only on LA64 (Vol. 1, Address Space Identifier).
+pub(crate) fn next_asid(csr: usize) -> Option<usize> {
+    let bits = (csr >> 16) & 255;
+    if !(1..=10).contains(&bits) {
+        return None;
+    }
+    let mask = (1usize << bits) - 1;
+    let current = csr & mask;
+    (current < mask).then_some(current + 1)
+}
+
+#[test]
+fn asid_reuse_requires_flush() {
+    for bits in 1..=10 {
+        for id in 0..(1 << bits) - 1 {
+            assert_eq!(next_asid((bits << 16) | id), Some(id + 1));
+        }
+        assert_eq!(next_asid((bits << 16) | ((1 << bits) - 1)), None);
+    }
+    assert_eq!(next_asid(0), None);
+    assert_eq!(next_asid(11 << 16), None);
+}
+
+// Fresh tags always come from the high-water mark, even when temporarily
+// returning to an older parent tag. Never hand out the child's tag twice.
+pub(crate) struct Tags {
+    high: AtomicUsize,
+    saved: AtomicUsize,
+}
+
+impl Tags {
+    pub(crate) const fn new() -> Self {
+        Self {
+            high: AtomicUsize::new(0),
+            saved: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn park(&self, csr: usize) {
+        self.saved.store(csr & 1023, Relaxed);
+    }
+
+    pub(crate) fn take(&self) -> Option<usize> {
+        let tag = self.saved.swap(0, Relaxed);
+        (tag != 0).then_some(tag)
+    }
+
+    pub(crate) fn fresh(&self, csr: usize) -> Option<usize> {
+        let next = next_asid((csr & !1023) | self.high.load(Relaxed));
+        if next.is_none() {
+            self.saved.store(0, Relaxed);
+        }
+        self.high.store(next.unwrap_or_default(), Relaxed);
+        next
+    }
+}
+#[test]
+fn resuming_a_parent_does_not_reissue_the_child_tag() {
+    let tags = Tags::new();
+    let csr = 2 << 16;
+    assert_eq!(tags.fresh(csr), Some(1));
+    tags.park(csr | 1);
+    assert_eq!(tags.fresh(csr | 1), Some(2));
+    assert_eq!(tags.take(), Some(1));
+    assert_eq!(tags.take(), None);
+    assert_eq!(tags.fresh(csr | 1), Some(3));
+    tags.park(csr | 3);
+    assert_eq!(tags.fresh(csr | 3), None);
+    assert_eq!(tags.take(), None);
+    assert_eq!(tags.fresh(csr), Some(1));
+    let root = CachedRoot::new();
+    root.resume_parent(0x8000, 0x8004);
+    assert!(!root.needs_flush(0x8000, 0x8004));
+    root.resume_parent(0x8000, 0x8004);
+    root.changed();
+    assert!(root.needs_flush(0x8000, 0x8004));
 }

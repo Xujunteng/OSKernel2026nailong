@@ -124,7 +124,17 @@ pub(crate) unsafe fn resume_io(
     unsafe {
         #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
         if super::tlb::USER_TLB.needs_flush(space.root(), context.pc) {
-            asm!("dbar 0", "invtlb 0, $zero, $zero", options(nostack));
+            let csr: usize;
+            asm!("dbar 0","csrrd {asid}, 0x18", asid=out(reg) csr,options(nostack));
+            if let Some(tag) = TAGS.fresh(csr) {
+                asm!("csrwr {tag}, 0x18",tag=inout(reg) tag=>_,options(nostack));
+            } else {
+                asm!(
+                    "invtlb 0, $zero, $zero",
+                    "csrwr $zero, 0x18",
+                    options(nostack)
+                );
+            }
         }
         asm!("csrwr {root}, 0x19", "dbar 0", "ibar 0",
             root = inout(reg) space.root() => _, options(nostack));
@@ -163,4 +173,27 @@ pub(crate) unsafe fn resume_io(
         },
         user,
     )
+}
+
+#[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+static TAGS: super::tlb::Tags = super::tlb::Tags::new();
+
+#[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+pub(crate) fn park_parent() {
+    let csr: usize;
+    // SAFETY: boot hart only, PGDL cleared by resume_io.
+    unsafe { asm!("csrrd {csr}, 0x18",csr=out(reg) csr, options(nostack)) };
+    TAGS.park(csr);
+}
+
+#[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
+pub(crate) unsafe fn restore_parent(space: &AddressSpace<'_>, pc: usize) {
+    if let Some(tag) = TAGS.take()
+        && !pc.is_multiple_of(PAGE_SIZE)
+    {
+        // SAFETY: the caller restored the exact parked address space with
+        // no outstanding sharer. A tag rollover would have discarded the tag.
+        unsafe { asm!("dbar 0", "csrwr {tag}, 0x18",tag=inout(reg) tag=>_,options(nostack)) };
+        super::tlb::USER_TLB.resume_parent(space.root(), pc);
+    }
 }

@@ -73,14 +73,76 @@ fn check_deadlines() {
     check(sys(113, [1, usize::MAX, 0, 0, 0, 0]) == -14, 46);
 }
 
+// Exercise the direct child return and its fallback on nested fork, mprotect
+// and reuse of a formerly private address for shared anonymous memory.
+fn check_fork_paths() {
+    let va = sys(222, [0, PAGE, 3, 0x22, usize::MAX, 0]);
+    check(va > 0, 51);
+    let byte = va as *mut u8;
+    unsafe { byte.write_volatile(12) };
+    for step in 0..6 {
+        let child = sys(220, [17, 0, 0, 0, 0, 0]);
+        if child == 0 {
+            check(unsafe { byte.read_volatile() } == 12, 52);
+            unsafe { byte.write_volatile(53) };
+            if step == 3 {
+                let grandchild = sys(220, [17, 0, 0, 0, 0, 0]);
+                if grandchild == 0 {
+                    check(unsafe { byte.read_volatile() } == 53, 54);
+                    unsafe { byte.write_volatile(55) };
+                    exit(0);
+                }
+                wait_for(grandchild, 0);
+                check(unsafe { byte.read_volatile() } == 53, 56);
+            }
+            if step == 4 {
+                check(protect(va as usize, PAGE, 0) == 0, 57);
+            }
+            exit(0);
+        }
+        wait_for(child, 0);
+        check(unsafe { byte.read_volatile() } == 12, 58);
+        unsafe { byte.write_volatile(12) };
+    }
+    check(
+        sys(222, [va as usize, PAGE, 3, 0x31, usize::MAX, 0]) == va,
+        59,
+    );
+    unsafe { byte.write_volatile(61) };
+    let child = sys(220, [17, 0, 0, 0, 0, 0]);
+    if child == 0 {
+        check(unsafe { byte.read_volatile() } == 61, 62);
+        unsafe { byte.write_volatile(63) };
+        exit(0);
+    }
+    wait_for(child, 0);
+    check(unsafe { byte.read_volatile() } == 63, 64);
+    check(sys(215, [va as usize, PAGE, 0, 0, 0, 0]) == 0, 65);
+}
+
+fn check_masks(readonly: usize) {
+    let set = 1u64 << 9;
+    let ptr = (&raw const set) as usize;
+    let mut old = 0u64;
+    let out = (&raw mut old) as usize;
+    check(sys(135, [2, ptr, out, 8, 0, 0]) == 0, 66);
+    let mut seen = 0u64;
+    let dst = (&raw mut seen) as usize;
+    check(sys(135, [1, ptr, readonly, 8, 0, 0]) == -14, 67);
+    check(sys(135, [1, ptr, out, 7, 0, 0]) == -22, 68);
+    check(sys(135, [2, out, dst, 8, 0, 0]) == 0 && seen == set, 69);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     check_deadlines();
+    check_fork_paths();
     let image = unsafe { (&raw mut IMAGE_PAGE.0).cast::<u8>() };
     unsafe { image.write_volatile(73) };
     check(protect(image as usize, PAGE, 1) == 0, 20);
     check(sys(113, [1, image as usize, 0, 0, 0, 0]) == -14, 47);
     check(unsafe { image.read_volatile() } == 73, 48);
+    check_masks(image as usize);
     let va = sys(222, [0, PAGE, 3, 0x22, usize::MAX, 0]);
     check(va > 0, 21);
     let anon = va as *mut u8;
