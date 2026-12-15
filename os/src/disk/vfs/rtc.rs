@@ -148,7 +148,7 @@ impl FileState {
                 return self.loop_ioctl::<U>(dev, cmd, arg);
             }
             if super::ramdisk::is_device(dev) {
-                return self.ramdisk_ioctl::<U>(cmd, arg);
+                return self.ramdisk_ioctl::<U>(dev, cmd, arg);
             }
             if self.blocks.capacity(dev).is_some() {
                 return self.blocks.ioctl::<U>(dev, cmd, arg);

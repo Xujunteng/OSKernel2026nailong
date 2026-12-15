@@ -247,7 +247,7 @@ impl FileState {
         };
         dev.and_then(|d| {
             if super::ramdisk::is_device(d) {
-                Some(super::ramdisk::device_number())
+                super::ramdisk::device_number(d)
             } else if let Some(minor) = super::loopdev::loop_index(d) {
                 Some(DeviceNumber {
                     major: 7,
@@ -309,7 +309,7 @@ impl FileState {
         let dev_writable = if super::loopdev::is_loop(device) {
             self.loops.writable(device)
         } else if super::ramdisk::is_device(device) {
-            self.ramdisk.borrow().writable()
+            self.ramdisk.borrow().writable(device)
         } else {
             self.blocks.writable(device)
         };
@@ -877,7 +877,7 @@ impl FileState {
                 let dev_writable = if super::loopdev::is_loop(device) {
                     self.loops.writable(device)
                 } else if super::ramdisk::is_device(device) {
-                    self.ramdisk.borrow().writable()
+                    self.ramdisk.borrow().writable(device)
                 } else {
                     self.blocks.writable(device)
                 };

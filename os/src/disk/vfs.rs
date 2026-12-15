@@ -273,6 +273,7 @@ enum Object {
     PipeWrite(usize),
     Fifo(pipe::FifoEnd),
     UnixStream(unix::Stream),
+    UnixSocket(unix::BoundUnix),
     FsContext,
     EventFd(usize),
     Epoll(usize),
@@ -664,7 +665,8 @@ pub(crate) struct FileState {
     vm_memory: Option<fn() -> memory::MemoryPages>,
     blocks: blocks::Blocks,
     loops: loopdev::LoopDevices,
-    ramdisk: RefCell<ramdisk::RamDisk>,
+    ramdisk: RefCell<ramdisk::RamDisks>,
+    modules_parent: Option<u32>,
     rtc: Option<rtc::Rtc>,
     runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
     mount: RefCell<fat::Mount>,
@@ -711,7 +713,8 @@ impl FileState {
             vm_memory: None,
             blocks: blocks::Blocks::new(),
             loops: loopdev::LoopDevices::new(),
-            ramdisk: RefCell::new(ramdisk::RamDisk::new()),
+            ramdisk: RefCell::new(ramdisk::RamDisks::new()),
+            modules_parent: None,
             rtc: None,
             runtimes: [None; runtime::SLOTS],
             mount: RefCell::new(fat::Mount::EMPTY),
@@ -750,9 +753,9 @@ impl FileState {
         if loopdev::is_loop(dev) {
             Ok(blocks::FatMedia::Loop(self.loops.disk(dev, self.ram)?))
         } else if ramdisk::is_device(dev) {
-            Ok(blocks::FatMedia::RamDisk(ramdisk::RamDiskMedia::new(
-                self.ramdisk.borrow_mut(),
-            )))
+            Ok(blocks::FatMedia::RamDisk(
+                ramdisk::RamDiskMedia::new(self.ramdisk.borrow_mut(), dev).ok_or(ENXIO)?,
+            ))
         } else {
             Ok(blocks::FatMedia::Block(self.blocks.media()?))
         }
@@ -850,7 +853,18 @@ impl FileState {
             read_time,
             entropy: None,
         });
+        self.refresh_modules_parent(fs);
         Ok(())
+    }
+
+    fn refresh_modules_parent<R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>) {
+        self.modules_parent = None;
+        self.modules_parent = Some(
+            self.resolve(fs, ROOT_PATH, "/lib", true)
+                .ok()
+                .filter(|node| node.is_directory() && !procfs::is_proc(node.inode))
+                .map_or(procfs::LIB_DIR, |node| node.inode),
+        );
     }
 
     fn seed_config<R: ReadAt>(
@@ -1007,6 +1021,7 @@ impl FileState {
                 self.ram.borrow_mut().reset();
                 return Err(error);
             }
+            self.refresh_modules_parent(fs);
         }
         if workspace.is_some() && workspace == self.workspace {
             self.pipes.reset(&mut self.ram.borrow_mut());
@@ -1189,7 +1204,7 @@ impl FileState {
                 | 88
                 | 97
                 | 166
-                | 199
+                | 198..=210
                 | 213
                 | 223
                 | 262..=265
@@ -1425,7 +1440,7 @@ impl FileState {
                     .fd_metadata(fs, a)
                     .and_then(|node| self.statfs::<U, R>(fs, node.path(), b)),
                 Object::PipeRead(_) | Object::PipeWrite(_) => statfs::pipefs::<U>(b),
-                Object::UnixStream(_) => statfs::sockfs::<U>(b),
+                Object::UnixStream(_) | Object::UnixSocket(_) => statfs::sockfs::<U>(b),
                 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
                 Object::Socket(_) => statfs::sockfs::<U>(b),
                 Object::FsContext
@@ -1505,7 +1520,9 @@ impl FileState {
                 &mut self.processes[self.active].umask,
                 a as u16 & 0o777,
             ))),
+            198 => self.new_unix_socket::<U>(a as u32, b as u32 as usize, c as u32),
             199 => self.socket_pair::<U>(a as u32, b as u32 as usize, c as u32, d),
+            200..=210 => self.unix_socket_syscall::<U, R>(fs, id, args),
             213 => self.readahead(fs, a, b as i64, c),
             223 => self.fadvise64(fs, a, b as i64, c as i64, d as u32),
             279 => self.memfd_create::<U>(a, b as u32),
@@ -1835,6 +1852,7 @@ impl FileState {
                 Object::UnixStream(stream) => {
                     stream.close(&mut self.ram.borrow_mut(), &mut self.pipes)
                 }
+                Object::UnixSocket(_) => {}
                 Object::FsContext => self.close_context(slot),
                 Object::EventFd(index) => {
                     self.eventfds.close(index);
@@ -2121,6 +2139,7 @@ impl FileState {
             Object::PipeWrite(index) => self.pipes.events(index, false),
             Object::Fifo(end) => self.pipes.fifo_events(end),
             Object::UnixStream(stream) => stream.events(&self.pipes),
+            Object::UnixSocket(_) => (0, POLLHUP),
             Object::FsContext => (0, 0),
             Object::EventFd(index) => self.eventfds.events(index),
             Object::TimerFd(index) => self.timerfds.events(index),
@@ -2343,7 +2362,7 @@ impl FileState {
             Ok(meta)
         } else if let Some(meta) = ramdisk::metadata(
             inode,
-            self.ramdisk.borrow().read_only(),
+            self.ramdisk.borrow().read_only(inode),
             self.blocks.has_primary_part2(),
         ) {
             Ok(meta)
@@ -2518,7 +2537,7 @@ impl FileState {
         &self,
         parent: u32,
     ) -> [Option<rtc::DeviceEntry>;
-        rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT + loopdev::SLOTS + ramdisk::SLOTS + 2]
+        rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT + loopdev::SLOTS + ramdisk::SLOTS + 3]
     {
         let mut entries = [None;
             rtc::DEVICE_SLOTS
@@ -2526,12 +2545,13 @@ impl FileState {
                 + blocks::COUNT
                 + loopdev::SLOTS
                 + ramdisk::SLOTS
-                + 2];
+                + 3];
         let block_start = rtc::DEVICE_SLOTS + runtime::SLOTS;
         let loop_start = block_start + blocks::COUNT;
         let ramdisk_start = loop_start + loopdev::SLOTS;
         let boot_slot = ramdisk_start + ramdisk::SLOTS;
         let sys_slot = boot_slot + 1;
+        let modules_slot = sys_slot + 1;
         if let Some(rtc) = self.rtc {
             entries[..rtc::DEVICE_SLOTS].copy_from_slice(&rtc.entries(parent));
             if rtc.directory == parent {
@@ -2543,9 +2563,17 @@ impl FileState {
                 );
             }
         }
-        if parent == ext4::ROOT && self.vm_memory.is_some() {
-            entries[boot_slot] = Some((procfs::BOOT, 4, b"boot"));
-            entries[sys_slot] = Some((procfs::SYSFS_ROOT, 4, b"sys"));
+        if self.vm_memory.is_some() {
+            if parent == ext4::ROOT {
+                entries[boot_slot] = Some((procfs::BOOT, 4, b"boot"));
+                entries[sys_slot] = Some((procfs::SYSFS_ROOT, 4, b"sys"));
+                if self.modules_parent == Some(procfs::LIB_DIR) {
+                    entries[modules_slot] = Some((procfs::LIB_DIR, 4, b"lib"));
+                }
+            }
+            if self.modules_parent == Some(parent) && parent != procfs::LIB_DIR {
+                entries[modules_slot] = Some((procfs::LIB_MODULES, 4, b"modules"));
+            }
         }
         for (slot, file) in self.runtimes.iter().enumerate() {
             if file.is_some_and(|file| file.parent == parent) {
@@ -3890,6 +3918,7 @@ impl FileState {
                     }
                 }
                 Object::UnixStream(_)
+                | Object::UnixSocket(_)
                 | Object::FsContext
                 | Object::EventFd(_)
                 | Object::Epoll(_)
@@ -3969,7 +3998,7 @@ impl FileState {
             if !rtc::is_memory_device(device)
                 && !self.blocks.writable(device)
                 && !self.loops.writable(device)
-                && !(ramdisk::is_device(device) && self.ramdisk.borrow().writable())
+                && !(ramdisk::is_device(device) && self.ramdisk.borrow().writable(device))
                 && flags & (3 | O_TRUNC) != 0
             {
                 return Err(EROFS.into());
@@ -4661,6 +4690,9 @@ impl FileState {
             }
             Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ESPIPE.into()),
             Object::UnixStream(_) => return Err(ESPIPE.into()),
+            Object::UnixSocket(_) => {
+                return Err((if offset.is_some() { ESPIPE } else { -107 }).into());
+            }
             Object::Node(_) if file.device == Some(rtc::RTC0) => {
                 // Raw RTC reads wait for interrupts. Only calendar ioctls are supported.
                 return Err((if offset.is_some() { ESPIPE } else { -95 }).into());
@@ -5126,7 +5158,7 @@ impl FileState {
                 + blocks::COUNT
                 + loopdev::SLOTS
                 + ramdisk::SLOTS
-                + 2) as u64;
+                + 3) as u64;
         const MOUNT_COOKIE: u64 = DEVICE_COOKIE - 1;
         let devices = self.overlay_entries(inode);
         if fat::contains(inode) {
@@ -5282,6 +5314,7 @@ impl FileState {
             | Object::PipeWrite(_)
             | Object::Fifo(_)
             | Object::UnixStream(_)
+            | Object::UnixSocket(_)
             | Object::FsContext
             | Object::EventFd(_)
             | Object::Epoll(_)
@@ -5389,7 +5422,7 @@ impl FileState {
         match file.object {
             Object::Node(inode) => self.metadata(fs, inode),
             Object::Fifo(end) => self.metadata(fs, end.inode),
-            Object::UnixStream(_) => Ok(unix::metadata(slot)),
+            Object::UnixStream(_) | Object::UnixSocket(_) => Ok(unix::metadata(slot)),
             Object::FsContext => Ok(fs_context::metadata(slot)),
             Object::EventFd(index) => Ok(eventfd::EventFds::metadata(index)),
             Object::Epoll(index) => Ok(epoll::Epolls::metadata(index)),
@@ -5601,7 +5634,7 @@ impl FileState {
             && !rtc::is_memory_device(node.inode)
             && !self.blocks.writable(node.inode)
             && !self.loops.writable(node.inode)
-            && !(ramdisk::is_device(node.inode) && self.ramdisk.borrow().writable())
+            && !(ramdisk::is_device(node.inode) && self.ramdisk.borrow().writable(node.inode))
             && node.inode < FIRST_INODE
             && (!node.is_directory() || procfs::is_proc(node.inode) || node.inode == rtc::DEV)
         {

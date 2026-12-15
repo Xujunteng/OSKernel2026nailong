@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Independent sparse RAM block device (/dev/ram0) initialized with a valid FAT32 volume.
+//! Independent sparse RAM block devices (/dev/ram0..3, Linux `brd` major 1).
 //!
-//! When the primary VirtIO disk has no MBR partition 2, the device registration layer
-//! exposes a compatibility symlink `/dev/vda2 -> ram0` without altering or masking any
-//! real primary disk partition.
+//! `/dev/ram0` lazily initializes a valid FAT32 volume for Basic mount/umount tests.
+//! `/dev/ram1..3` are blank sparse RAM block devices with zero heap allocation until
+//! accessed. When the primary VirtIO disk has no MBR partition 2, the device layer
+//! exposes a compatibility symlink `/dev/vda2 -> ram0` without altering or masking
+//! any real primary disk partition.
 use super::blocks::DeviceNumber;
 use super::{
     EBUSY, EFAULT, EINVAL, EIO, EROFS, FileState, MAX_RW_COUNT, Metadata, Result, User, ext4, rtc,
@@ -14,14 +16,16 @@ use core::cell::RefMut;
 const ENOSPC: isize = -28;
 const ENOTTY: isize = -25;
 
-pub(super) const SLOTS: usize = 2;
-pub(super) const INODE: u32 = super::loopdev::FIRST - SLOTS as u32;
-pub(super) const ALIAS_INODE: u32 = INODE + 1;
-pub(super) const FIRST: u32 = INODE;
+pub(super) const COUNT: usize = 4;
+pub(super) const SLOTS: usize = COUNT + 1;
+pub(super) const FIRST: u32 = super::loopdev::FIRST - SLOTS as u32;
+pub(super) const ALIAS_INODE: u32 = FIRST + COUNT as u32;
 
 /// Standard Linux RAM disk block major (Documentation/admin-guide/devices.txt).
 pub(super) const RAMDISK_MAJOR: u32 = 1;
-pub(super) const RAMDISK_MINOR: u32 = 0;
+
+const NAMES: [&[u8]; COUNT] = [b"ram0", b"ram1", b"ram2", b"ram3"];
+const PATHS: [&[u8]; COUNT] = [b"/dev/ram0", b"/dev/ram1", b"/dev/ram2", b"/dev/ram3"];
 
 pub(super) const SECTOR_BYTES: usize = 512;
 pub(super) const CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
@@ -57,15 +61,22 @@ const BLKSSZGET: u32 = 0x1268;
 const BLKBSZGET: u32 = 0x8008_1270;
 const BLKGETSIZE64: u32 = 0x8008_1272;
 
-pub(super) const fn device_number() -> DeviceNumber {
-    DeviceNumber {
+pub(super) fn index_of(inode: u32) -> Option<usize> {
+    (FIRST..FIRST + COUNT as u32)
+        .contains(&inode)
+        .then(|| (inode - FIRST) as usize)
+}
+
+pub(super) fn device_number(inode: u32) -> Option<DeviceNumber> {
+    let minor = index_of(inode)? as u32;
+    Some(DeviceNumber {
         major: RAMDISK_MAJOR,
-        minor: RAMDISK_MINOR,
-    }
+        minor,
+    })
 }
 
 pub(super) fn is_device(inode: u32) -> bool {
-    inode == INODE
+    index_of(inode).is_some()
 }
 
 pub(super) fn is_alias(inode: u32) -> bool {
@@ -73,14 +84,18 @@ pub(super) fn is_alias(inode: u32) -> bool {
 }
 
 pub(super) fn find_block(number: (u32, u32)) -> Option<u32> {
-    (number == (RAMDISK_MAJOR, RAMDISK_MINOR)).then_some(INODE)
+    if number.0 == RAMDISK_MAJOR && (number.1 as usize) < COUNT {
+        Some(FIRST + number.1)
+    } else {
+        None
+    }
 }
 
 pub(super) fn path(inode: u32) -> Option<&'static [u8]> {
-    match inode {
-        INODE => Some(b"/dev/ram0"),
-        ALIAS_INODE => Some(b"/dev/vda2"),
-        _ => None,
+    if inode == ALIAS_INODE {
+        Some(b"/dev/vda2")
+    } else {
+        index_of(inode).map(|idx| PATHS[idx])
     }
 }
 
@@ -90,15 +105,17 @@ pub(super) fn alias_target() -> &'static [u8] {
 
 pub(super) fn entries(out: &mut [Option<rtc::DeviceEntry>], has_real_vda2: bool) {
     debug_assert_eq!(out.len(), SLOTS);
-    out[0] = Some((INODE, 6, b"ram0"));
-    out[1] = (!has_real_vda2).then_some((ALIAS_INODE, 10, b"vda2"));
+    for (idx, slot) in out[..COUNT].iter_mut().enumerate() {
+        *slot = Some((FIRST + idx as u32, 6, NAMES[idx]));
+    }
+    out[COUNT] = (!has_real_vda2).then_some((ALIAS_INODE, 10, b"vda2"));
 }
 
 pub(super) fn metadata(inode: u32, read_only: bool, has_real_vda2: bool) -> Option<Metadata> {
-    if inode == INODE {
+    if let Some(number) = device_number(inode) {
         Some(Metadata {
             mode: if read_only { 0o060400 } else { 0o060600 },
-            rdev: device_number().encoded(),
+            rdev: number.encoded(),
             ..rtc::metadata(inode)
         })
     } else if inode == ALIAS_INODE && !has_real_vda2 {
@@ -126,6 +143,7 @@ pub(super) fn seek(current: u64, delta: i64, whence: usize) -> Result<u64> {
 }
 
 pub(super) struct RamDisk {
+    auto_fat32: bool,
     initialized: bool,
     read_only: bool,
     index: Vec<(u32, u16)>,
@@ -134,8 +152,9 @@ pub(super) struct RamDisk {
 }
 
 impl RamDisk {
-    pub(super) const fn new() -> Self {
+    pub(super) const fn new(auto_fat32: bool) -> Self {
         Self {
+            auto_fat32,
             initialized: false,
             read_only: false,
             index: Vec::new(),
@@ -166,7 +185,7 @@ impl RamDisk {
     }
 
     fn ensure_formatted(&mut self) -> core::result::Result<(), ext4::Error> {
-        if self.initialized {
+        if !self.auto_fat32 || self.initialized {
             return Ok(());
         }
         self.format_fat32()?;
@@ -322,11 +341,51 @@ impl RamDisk {
     }
 }
 
-pub(super) struct RamDiskMedia<'a>(RefMut<'a, RamDisk>);
+pub(super) struct RamDisks {
+    disks: [RamDisk; COUNT],
+}
+
+impl RamDisks {
+    pub(super) const fn new() -> Self {
+        Self {
+            disks: [
+                RamDisk::new(true),
+                RamDisk::new(false),
+                RamDisk::new(false),
+                RamDisk::new(false),
+            ],
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        for disk in &mut self.disks {
+            disk.reset();
+        }
+    }
+
+    pub(super) fn read_only(&self, inode: u32) -> bool {
+        index_of(inode).is_some_and(|idx| self.disks[idx].read_only())
+    }
+
+    pub(super) fn writable(&self, inode: u32) -> bool {
+        index_of(inode).is_some_and(|idx| self.disks[idx].writable())
+    }
+
+    #[cfg(test)]
+    pub(super) fn resident_sectors(&self, idx: usize) -> usize {
+        self.disks[idx].resident_sectors()
+    }
+}
+
+pub(super) struct RamDiskMedia<'a> {
+    disks: RefMut<'a, RamDisks>,
+    index: usize,
+}
 
 impl<'a> RamDiskMedia<'a> {
-    pub(super) fn new(disk: RefMut<'a, RamDisk>) -> Self {
-        Self(disk)
+    pub(super) fn new(disks: RefMut<'a, RamDisks>, inode: u32) -> Option<Self> {
+        let index = index_of(inode)?;
+        Some(Self { disks, index })
     }
 }
 
@@ -336,11 +395,11 @@ impl ext4::ReadAt for RamDiskMedia<'_> {
     }
 
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> core::result::Result<(), ext4::Error> {
-        self.0.read_bytes(offset, output)
+        self.disks.disks[self.index].read_bytes(offset, output)
     }
 
     fn can_write(&self) -> bool {
-        self.0.writable()
+        self.disks.disks[self.index].writable()
     }
 
     fn write_sector(
@@ -348,7 +407,7 @@ impl ext4::ReadAt for RamDiskMedia<'_> {
         sector: u64,
         data: &[u8; 512],
     ) -> core::result::Result<(), ext4::Error> {
-        self.0.write_sector_checked(sector, data)
+        self.disks.disks[self.index].write_sector_checked(sector, data)
     }
 
     fn flush(&mut self) -> core::result::Result<(), ext4::Error> {
@@ -357,7 +416,13 @@ impl ext4::ReadAt for RamDiskMedia<'_> {
 }
 
 impl FileState {
-    pub(super) fn ramdisk_ioctl<U: User>(&mut self, cmd: u32, arg: usize) -> Result<usize> {
+    pub(super) fn ramdisk_ioctl<U: User>(
+        &mut self,
+        dev: u32,
+        cmd: u32,
+        arg: usize,
+    ) -> Result<usize> {
+        let idx = index_of(dev).ok_or(super::ENXIO)?;
         match cmd {
             BLKGETSIZE => {
                 U::store(arg, &(CAPACITY_BYTES / SECTOR_BYTES as u64).to_le_bytes())?;
@@ -376,14 +441,14 @@ impl FileState {
                 Ok(0)
             }
             BLKROGET => {
-                let ro = u32::from(self.ramdisk.borrow().read_only);
+                let ro = u32::from(self.ramdisk.borrow().disks[idx].read_only);
                 U::store(arg, &ro.to_le_bytes())?;
                 Ok(0)
             }
             BLKROSET => {
                 let mut raw = [0u8; 4];
                 U::load(arg, &mut raw)?;
-                self.ramdisk.borrow_mut().read_only = i32::from_le_bytes(raw) != 0;
+                self.ramdisk.borrow_mut().disks[idx].read_only = i32::from_le_bytes(raw) != 0;
                 Ok(0)
             }
             BLKFLSBUF => Ok(0),
@@ -399,10 +464,12 @@ impl FileState {
         len: usize,
         write: bool,
     ) -> Result<usize> {
+        let idx = index_of(dev).ok_or(super::ENXIO)?;
         if write && self.blocks.overlaps_mount(dev) {
             return Err(EBUSY);
         }
-        let mut disk = self.ramdisk.borrow_mut();
+        let mut disks = self.ramdisk.borrow_mut();
+        let disk = &mut disks.disks[idx];
         if write && disk.read_only {
             return Err(EROFS);
         }
@@ -448,6 +515,6 @@ impl FileState {
 
     #[cfg(test)]
     pub(crate) fn ramdisk_resident_sectors(&self) -> usize {
-        self.ramdisk.borrow().resident_sectors()
+        self.ramdisk.borrow().resident_sectors(0)
     }
 }

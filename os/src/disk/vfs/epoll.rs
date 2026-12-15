@@ -159,6 +159,7 @@ impl FileState {
                 | Object::PipeWrite(_)
                 | Object::Fifo(_)
                 | Object::UnixStream(_)
+                | Object::UnixSocket(_)
                 | Object::EventFd(_)
                 | Object::TimerFd(_)
                 | Object::Inotify(_)

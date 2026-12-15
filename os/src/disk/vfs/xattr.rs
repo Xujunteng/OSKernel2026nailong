@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Extended attributes (xattr) syscalls for RAM/tmpfs inodes.
 use super::{
-    AT_FDCWD, EBADF, EFAULT, EINVAL, ERANGE, EROFS, Ext4, FIRST_INODE, FileState, MAX_PATH,
+    AT_FDCWD, Access, EBADF, EFAULT, EINVAL, ERANGE, EROFS, Ext4, FIRST_INODE, FileState, MAX_PATH,
     Metadata, O_PATH, Object, ReadAt, Result, User,
 };
 use alloc::vec::Vec;
@@ -42,11 +42,45 @@ fn classify_xattr_name(name: &[u8]) -> Result<Namespace> {
     Ok(ns)
 }
 
-fn check_xattr_permission(meta: Metadata, ns: Namespace, write: bool) -> Result<()> {
-    if ns == Namespace::User && !meta.is_file() && !meta.is_directory() {
-        return Err(if write { EPERM } else { ENODATA });
+impl FileState {
+    fn check_xattr_permission(&self, meta: Metadata, ns: Namespace, write: bool) -> Result<()> {
+        match ns {
+            Namespace::User => {
+                if !meta.is_file() && !meta.is_directory() {
+                    return Err(if write { EPERM } else { ENODATA });
+                }
+                if write {
+                    if meta.is_directory()
+                        && meta.mode & 0o1000 != 0
+                        && !self.owns_or_capable(meta.uid)
+                    {
+                        return Err(EPERM);
+                    }
+                    self.require(meta, Access::Filesystem, 2)?;
+                } else {
+                    self.require(meta, Access::Filesystem, 4)?;
+                }
+            }
+            Namespace::Trusted => {
+                if !self
+                    .credentials
+                    .capable(crate::linux_credentials::CAP_SYS_ADMIN)
+                {
+                    return Err(if write { EPERM } else { ENODATA });
+                }
+            }
+            Namespace::Security => {
+                if write
+                    && !self
+                        .credentials
+                        .capable(crate::linux_credentials::CAP_SYS_ADMIN)
+                {
+                    return Err(EPERM);
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -92,9 +126,14 @@ impl FileState {
                     return Err(EBADF);
                 }
                 match file.object {
-                    Object::Node(_) | Object::Fifo(_) => {
-                        self.fd_metadata(fs, fd as i32 as isize as usize)
-                    }
+                    Object::Node(_)
+                    | Object::Fifo(_)
+                    | Object::PipeRead(_)
+                    | Object::PipeWrite(_)
+                    | Object::UnixStream(_)
+                    | Object::UnixSocket(_) => self.fd_metadata(fs, fd as i32 as isize as usize),
+                    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+                    Object::Socket(_) => self.fd_metadata(fs, fd as i32 as isize as usize),
                     _ => Err(EOPNOTSUPP),
                 }
             }
@@ -156,9 +195,13 @@ impl FileState {
             U::load(value_ptr, &mut value)?;
         }
         let meta = self.xattr_target::<U, R>(fs, target)?;
+        if super::procfs::is_proc(meta.inode) || super::fat::contains(meta.inode) {
+            self.check_mount_write(meta.mount)?;
+            return Err(EOPNOTSUPP);
+        }
         let ns = classify_xattr_name(name)?;
         self.check_mount_write(meta.mount)?;
-        check_xattr_permission(meta.meta, ns, true)?;
+        self.check_xattr_permission(meta.meta, ns, true)?;
         let target_ram = if super::overlay::contains(meta.inode) {
             if meta.is_directory() {
                 self.overlay_ensure_upper_dir(fs, meta.inode, U::realtime())?
@@ -168,13 +211,11 @@ impl FileState {
         } else {
             self.check_tmpfs_writable(meta.inode)?;
             if meta.inode < FIRST_INODE {
-                return Err(
-                    if super::procfs::is_proc(meta.inode) || super::fat::contains(meta.inode) {
-                        EOPNOTSUPP
-                    } else {
-                        EROFS
-                    },
-                );
+                return Err(if !meta.is_file() && !meta.is_directory() {
+                    EOPNOTSUPP
+                } else {
+                    EROFS
+                });
             }
             meta.inode
         };
@@ -209,11 +250,14 @@ impl FileState {
         } else {
             meta.inode
         };
-        if real_inode < FIRST_INODE {
+        if super::procfs::is_proc(real_inode) || super::fat::contains(real_inode) {
             return Err(EOPNOTSUPP);
         }
         let ns = classify_xattr_name(name)?;
-        check_xattr_permission(meta.meta, ns, false)?;
+        self.check_xattr_permission(meta.meta, ns, false)?;
+        if real_inode < FIRST_INODE {
+            return Err(EOPNOTSUPP);
+        }
         let clamped = size.min(XATTR_SIZE_MAX);
         let ram = self.ram.borrow();
         let data = ram.get_xattr(real_inode, name)?;
@@ -251,12 +295,22 @@ impl FileState {
         } else {
             meta.inode
         };
+        if super::procfs::is_proc(real_inode) || super::fat::contains(real_inode) {
+            return Err(EOPNOTSUPP);
+        }
         if real_inode < FIRST_INODE {
+            if !meta.is_file() && !meta.is_directory() {
+                return Ok(0);
+            }
             return Err(EOPNOTSUPP);
         }
         let allow_user = meta.is_file() || meta.is_directory();
+        let allow_trusted = self
+            .credentials
+            .capable(crate::linux_credentials::CAP_SYS_ADMIN);
         let include = |name: &[u8]| {
             (allow_user || !name.starts_with(b"user."))
+                && (allow_trusted || !name.starts_with(b"trusted."))
                 && (!is_overlay || !name.starts_with(b"trusted.overlay."))
         };
         let clamped = size.min(XATTR_LIST_MAX);
@@ -294,9 +348,13 @@ impl FileState {
         let mut name_buf = [0u8; XATTR_NAME_MAX + 2];
         let name = load_xattr_name::<U>(name_ptr, &mut name_buf)?;
         let meta = self.xattr_target::<U, R>(fs, target)?;
+        if super::procfs::is_proc(meta.inode) || super::fat::contains(meta.inode) {
+            self.check_mount_write(meta.mount)?;
+            return Err(EOPNOTSUPP);
+        }
         let ns = classify_xattr_name(name)?;
         self.check_mount_write(meta.mount)?;
-        check_xattr_permission(meta.meta, ns, true)?;
+        self.check_xattr_permission(meta.meta, ns, true)?;
         let target_ram = if super::overlay::contains(meta.inode) {
             if meta.is_directory() {
                 self.overlay_ensure_upper_dir(fs, meta.inode, U::realtime())?
@@ -306,13 +364,11 @@ impl FileState {
         } else {
             self.check_tmpfs_writable(meta.inode)?;
             if meta.inode < FIRST_INODE {
-                return Err(
-                    if super::procfs::is_proc(meta.inode) || super::fat::contains(meta.inode) {
-                        EOPNOTSUPP
-                    } else {
-                        EROFS
-                    },
-                );
+                return Err(if !meta.is_file() && !meta.is_directory() {
+                    EOPNOTSUPP
+                } else {
+                    EROFS
+                });
             }
             meta.inode
         };

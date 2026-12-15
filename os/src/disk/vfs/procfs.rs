@@ -29,7 +29,12 @@ pub(super) const SYSFS_ROOT: u32 = BOOT_CONFIG - 1;
 const SYSFS_BLOCK: u32 = SYSFS_ROOT - 1;
 const SYSFS_LOOP_DIR_FIRST: u32 = SYSFS_BLOCK - super::loopdev::COUNT as u32;
 const SYSFS_LOOP_STAT_FIRST: u32 = SYSFS_LOOP_DIR_FIRST - super::loopdev::COUNT as u32;
-const INOTIFY_DIR: u32 = SYSFS_LOOP_STAT_FIRST - 1;
+pub(super) const LIB_DIR: u32 = SYSFS_LOOP_STAT_FIRST - 1;
+pub(super) const LIB_MODULES: u32 = LIB_DIR - 1;
+const LIB_MODULES_REL: u32 = LIB_MODULES - 1;
+const LIB_MODULES_BUILTIN: u32 = LIB_MODULES_REL - 1;
+const LIB_MODULES_DEP: u32 = LIB_MODULES_BUILTIN - 1;
+const INOTIFY_DIR: u32 = LIB_MODULES_DEP - 1;
 
 fn sysfs_loop_dir_index(inode: u32) -> Option<usize> {
     (SYSFS_LOOP_DIR_FIRST..SYSFS_BLOCK)
@@ -43,11 +48,23 @@ fn sysfs_loop_stat_index(inode: u32) -> Option<usize> {
         .then(|| (inode - SYSFS_LOOP_STAT_FIRST) as usize)
 }
 
+pub(super) const RELEASE_NAME: &[u8] = if cfg!(target_arch = "loongarch64") {
+    b"5.19.0-nailong"
+} else {
+    b"4.15.0-nailong"
+};
+
 pub(super) const BOOT_CONFIG_NAME: &[u8] = if cfg!(target_arch = "loongarch64") {
     b"config-5.19.0-nailong"
 } else {
     b"config-4.15.0-nailong"
 };
+
+const MODULES_BUILTIN_TEXT: &[u8] = b"\
+kernel/drivers/block/brd.ko\n\
+kernel/drivers/block/loop.ko\n\
+kernel/fs/fat/vfat.ko\n\
+kernel/fs/overlayfs/overlay.ko\n";
 
 pub(super) const KERNEL_CONFIG_TEXT: &[u8] = b"\
 CONFIG_64BIT=y\n\
@@ -71,6 +88,7 @@ CONFIG_OVERLAY_FS=y\n\
 CONFIG_EXT4_FS=y\n\
 CONFIG_VFAT_FS=y\n\
 CONFIG_PROC_FS=y\n\
+CONFIG_BLK_DEV_RAM=y\n\
 CONFIG_BLK_DEV_LOOP=y\n\
 CONFIG_UNIX=y\n\
 CONFIG_INET=y\n\
@@ -555,6 +573,28 @@ impl Processes {
                 _ => Err(ENOENT),
             };
         }
+        if parent == LIB_DIR {
+            return match name {
+                b".." => Ok(ext4::ROOT),
+                b"modules" => Ok(LIB_MODULES),
+                _ => Err(ENOENT),
+            };
+        }
+        if parent == LIB_MODULES {
+            return match name {
+                b".." => Ok(LIB_DIR),
+                _ if name == RELEASE_NAME => Ok(LIB_MODULES_REL),
+                _ => Err(ENOENT),
+            };
+        }
+        if parent == LIB_MODULES_REL {
+            return match name {
+                b".." => Ok(LIB_MODULES),
+                b"modules.builtin" => Ok(LIB_MODULES_BUILTIN),
+                b"modules.dep" => Ok(LIB_MODULES_DEP),
+                _ => Err(ENOENT),
+            };
+        }
         if parent == SYS {
             return match name {
                 b".." => Ok(ROOT),
@@ -757,11 +797,14 @@ impl Processes {
             ROOT => (0o40555, 3, 0),
             SYS => (0o40555, 5, 0),
             DROP_CACHES => (0o100200, 1, 0),
-            KERNEL | FS | VM | INOTIFY_DIR | BOOT | SYSFS_ROOT | SYSFS_BLOCK => (0o40555, 2, 0),
+            KERNEL | FS | VM | INOTIFY_DIR | BOOT | SYSFS_ROOT | SYSFS_BLOCK | LIB_DIR
+            | LIB_MODULES | LIB_MODULES_REL => (0o40555, 2, 0),
             _ if sysfs_loop_dir_index(inode).is_some() => (0o40555, 2, 0),
             _ if sysfs_loop_stat_index(inode).is_some() => (0o100444, 1, 0),
             MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION | FILESYSTEMS => (0o100444, 1, 0),
             BOOT_CONFIG => (0o100444, 1, KERNEL_CONFIG_TEXT.len() as u64),
+            LIB_MODULES_BUILTIN => (0o100444, 1, MODULES_BUILTIN_TEXT.len() as u64),
+            LIB_MODULES_DEP => (0o100444, 1, 0),
             TAINTED
             | PIPE_MAX_SIZE
             | PIPE_USER_PAGES_SOFT
@@ -831,6 +874,17 @@ impl Processes {
             output[..count].copy_from_slice(&rest[..count]);
             return Ok(count);
         }
+        if inode == LIB_MODULES_BUILTIN {
+            let rest = MODULES_BUILTIN_TEXT
+                .get(offset as usize..)
+                .unwrap_or_default();
+            let count = rest.len().min(output.len());
+            output[..count].copy_from_slice(&rest[..count]);
+            return Ok(count);
+        }
+        if inode == LIB_MODULES_DEP {
+            return Ok(0);
+        }
         if let Some(idx) = sysfs_loop_stat_index(inode) {
             let (wr_ios, wr_sectors) = super::loopdev::write_stats(idx);
             let mut text = [0u8; 128];
@@ -894,7 +948,17 @@ impl Processes {
             &text[..len]
         } else if matches!(
             inode,
-            ROOT | SYS | KERNEL | FS | VM | INOTIFY_DIR | BOOT | SYSFS_ROOT | SYSFS_BLOCK
+            ROOT | SYS
+                | KERNEL
+                | FS
+                | VM
+                | INOTIFY_DIR
+                | BOOT
+                | SYSFS_ROOT
+                | SYSFS_BLOCK
+                | LIB_DIR
+                | LIB_MODULES
+                | LIB_MODULES_REL
         ) || sysfs_loop_dir_index(inode).is_some()
         {
             return Err(EISDIR);
@@ -956,6 +1020,25 @@ impl Processes {
                 (BOOT, 4, b".", true),
                 (ext4::ROOT, 4, b"..", true),
                 (BOOT_CONFIG, 8, BOOT_CONFIG_NAME, true),
+            ]
+        } else if dir == LIB_DIR {
+            &[
+                (LIB_DIR, 4, b".", true),
+                (ext4::ROOT, 4, b"..", true),
+                (LIB_MODULES, 4, b"modules", true),
+            ]
+        } else if dir == LIB_MODULES {
+            &[
+                (LIB_MODULES, 4, b".", true),
+                (LIB_DIR, 4, b"..", true),
+                (LIB_MODULES_REL, 4, RELEASE_NAME, true),
+            ]
+        } else if dir == LIB_MODULES_REL {
+            &[
+                (LIB_MODULES_REL, 4, b".", true),
+                (LIB_MODULES, 4, b"..", true),
+                (LIB_MODULES_BUILTIN, 8, b"modules.builtin", true),
+                (LIB_MODULES_DEP, 8, b"modules.dep", true),
             ]
         } else if dir == SYSFS_ROOT {
             &[
@@ -1563,7 +1646,7 @@ impl FileState {
                     copy_target(&text[..len], output)
                 }
             }
-            Object::UnixStream(_) => {
+            Object::UnixStream(_) | Object::UnixSocket(_) => {
                 let mut text = [0u8; 32];
                 let mut out = StatBuffer {
                     data: &mut text,
@@ -1796,6 +1879,22 @@ impl FileState {
             }
             SYSFS_ROOT => out.append(b"/sys"),
             SYSFS_BLOCK => out.append(b"/sys/block"),
+            LIB_DIR => out.append(b"/lib"),
+            LIB_MODULES => out.append(b"/lib/modules"),
+            LIB_MODULES_REL => {
+                out.append(b"/lib/modules/");
+                out.append(RELEASE_NAME);
+            }
+            LIB_MODULES_BUILTIN => {
+                out.append(b"/lib/modules/");
+                out.append(RELEASE_NAME);
+                out.append(b"/modules.builtin");
+            }
+            LIB_MODULES_DEP => {
+                out.append(b"/lib/modules/");
+                out.append(RELEASE_NAME);
+                out.append(b"/modules.dep");
+            }
             _ if sysfs_loop_dir_index(inode).is_some() => {
                 let idx = sysfs_loop_dir_index(inode).unwrap();
                 let _ = write!(out, "/sys/block/loop{idx}");

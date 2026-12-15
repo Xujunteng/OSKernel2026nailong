@@ -205,10 +205,16 @@ impl FileState {
             return Err(EINVAL.into());
         }
         let in_is_stream = in_pipe.is_some()
-            || matches!(in_file.object, Object::UnixStream(_) | Object::Stdin)
+            || matches!(
+                in_file.object,
+                Object::UnixStream(_) | Object::UnixSocket(_) | Object::Stdin
+            )
             || in_file.device.is_some();
         let out_is_stream = out_pipe.is_some()
-            || matches!(out_file.object, Object::UnixStream(_) | Object::Console)
+            || matches!(
+                out_file.object,
+                Object::UnixStream(_) | Object::UnixSocket(_) | Object::Console
+            )
             || out_file.device.is_some();
         #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         let (in_is_stream, out_is_stream) = (

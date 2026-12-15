@@ -1788,6 +1788,9 @@ fn rv_dev_lists_null_beside_shm_and_detaches_on_workspace_reset() {
         (b"loop2", 6),
         (b"loop3", 6),
         (b"ram0", 6),
+        (b"ram1", 6),
+        (b"ram2", 6),
+        (b"ram3", 6),
         (b"vda2", 10),
         (b"shm", 4),
     ] {
@@ -9951,5 +9954,126 @@ fn executable_mapping_retains_original_open_mode_until_last_unmap() {
         assert_eq!(call!(57, [3, 0, 0, 0, 0, 0]), 0);
         assert!(files.exec_identity(&mut fs, "/tmp/mapped").is_ok());
         files.release_mapping(&ro);
+    }
+}
+
+#[test]
+fn stage4_xattr_permissions_brd_and_unix_socket() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files
+        .start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($nr:expr,$args:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $nr, $args)
+        };
+    }
+
+    // 1. Create regular file, hard link, symlink, FIFO, chr(1,3), blk(1,3), unknown blk(1,99).
+    HostUser::store(0, b"/tmp/xreg\0").unwrap();
+    HostUser::store(32, b"/tmp/xlink\0").unwrap();
+    HostUser::store(64, b"/tmp/xsym\0").unwrap();
+    HostUser::store(96, b"/tmp/xfifo\0").unwrap();
+    HostUser::store(128, b"/tmp/xchr\0").unwrap();
+    HostUser::store(160, b"/tmp/xblk\0").unwrap();
+    HostUser::store(192, b"/tmp/xbadblk\0").unwrap();
+    HostUser::store(224, b"user.testkey\0").unwrap();
+    HostUser::store(256, b"trusted.tk\0").unwrap();
+    HostUser::store(288, b"security.sk\0").unwrap();
+    HostUser::store(320, b"system.posix_acl_access\0").unwrap();
+    HostUser::store(352, b"val\0bin").unwrap();
+
+    assert_eq!(call!(56, [cwd, 0, 0o102, 0o644, 0, 0]), 3); // open /tmp/xreg
+    assert_eq!(call!(37, [cwd, 0, cwd, 32, 0, 0]), 0); // link /tmp/xreg -> /tmp/xlink
+    assert_eq!(call!(36, [0, cwd, 64, 0, 0, 0]), 0); // symlink /tmp/xreg <- /tmp/xsym
+    assert_eq!(call!(33, [cwd, 96, 0o010777, 0, 0, 0]), 0); // mknod fifo
+    assert_eq!(call!(33, [cwd, 128, 0o020777, (1 << 8) | 3, 0, 0]), 0); // mknod chr 1:3
+    assert_eq!(call!(33, [cwd, 160, 0o060777, (1 << 8) | 3, 0, 0]), 0); // mknod blk 1:3 (/dev/ram3)
+    assert_eq!(call!(33, [cwd, 192, 0o060777, (1 << 8) | 99, 0, 0]), 0); // mknod blk 1:99 (unknown)
+
+    // Unknown block minor (1, 99) must still fail with ENXIO (-6).
+    assert_eq!(call!(56, [cwd, 192, 0, 0, 0, 0]), -6);
+
+    // Block node (1, 3) opens /dev/ram3 and shares backing storage with /dev/ram3.
+    let blk_fd = call!(56, [cwd, 160, 2, 0, 0, 0]);
+    assert!(blk_fd >= 3);
+    assert_eq!(call!(64, [blk_fd as usize, 352, 7, 0, 0, 0]), 7);
+    HostUser::store(400, b"/dev/ram3\0").unwrap();
+    let ram3_fd = call!(56, [cwd, 400, 0, 0, 0, 0]);
+    assert!(ram3_fd >= 3);
+    assert_eq!(call!(63, [ram3_fd as usize, 432, 7, 0, 0, 0]), 7);
+    USER.with_borrow(|m| assert_eq!(&m[432..439], b"val\0bin"));
+    assert_eq!(call!(57, [ram3_fd as usize, 0, 0, 0, 0, 0]), 0);
+
+    // Binary value with embedded NUL preserved across hardlink and rename, and l* does not follow symlink.
+    assert_eq!(call!(7, [3, 224, 352, 7, 1, 0]), 0); // fsetxattr XATTR_CREATE
+    assert_eq!(call!(7, [3, 224, 352, 7, 1, 0]), -17); // EEXIST
+    assert_eq!(call!(8, [32, 224, 464, 7, 0, 0]), 7); // getxattr via hardlink
+    USER.with_borrow(|m| assert_eq!(&m[464..471], b"val\0bin"));
+    assert_eq!(call!(9, [64, 224, 464, 7, 0, 0]), -61); // lgetxattr on symlink -> ENODATA
+    assert_eq!(call!(6, [64, 224, 352, 7, 0, 0]), -1); // lsetxattr user.* on symlink -> EPERM
+    assert_eq!(call!(8, [64, 224, 480, 7, 0, 0]), 7); // getxattr follows symlink -> 7
+    assert_eq!(call!(7, [3, 320, 352, 3, 0, 0]), -95); // system.* -> EOPNOTSUPP
+
+    // Special files (fifo, chr, blk, unix socket) reject user.* set with EPERM and get with ENODATA.
+    let chr_fd = call!(56, [cwd, 128, 0, 0, 0, 0]);
+    assert!(chr_fd >= 3);
+    let fifo_fd = call!(56, [cwd, 96, 0o4000, 0, 0, 0]); // O_RDONLY | O_NONBLOCK
+    assert!(fifo_fd >= 3);
+    let sock_fd = call!(198, [1, 1, 0, 0, 0, 0]); // socket(AF_UNIX, SOCK_STREAM, 0)
+    assert!(sock_fd >= 3);
+    // bind AF_UNIX socket to /tmp/xsock
+    let mut sun = [0u8; 16];
+    sun[0..2].copy_from_slice(&1u16.to_ne_bytes());
+    sun[2..13].copy_from_slice(b"/tmp/xsock\0");
+    HostUser::store(512, &sun).unwrap();
+    assert_eq!(call!(200, [sock_fd as usize, 512, 13, 0, 0, 0]), 0);
+    assert_eq!(call!(200, [sock_fd as usize, 512, 13, 0, 0, 0]), -22); // already bound -> EINVAL
+    for special_fd in [fifo_fd, chr_fd, blk_fd, sock_fd] {
+        assert_eq!(call!(7, [special_fd as usize, 224, 352, 3, 0, 0]), -1); // EPERM
+        assert_eq!(call!(10, [special_fd as usize, 224, 544, 16, 0, 0]), -61); // ENODATA
+        assert_eq!(call!(13, [special_fd as usize, 544, 16, 0, 0, 0]), 0); // flistxattr -> 0
+    }
+
+    // trusted.* and security.* permissions: root succeeds, unprivileged fails.
+    assert_eq!(call!(7, [3, 256, 352, 3, 0, 0]), 0); // root set trusted.tk
+    assert_eq!(call!(7, [3, 288, 352, 3, 0, 0]), 0); // root set security.sk
+    let mut nonroot = linux_credentials::Credentials::ROOT;
+    nonroot.uid.real = 1000;
+    nonroot.uid.effective = 1000;
+    nonroot.uid.fs = 1000;
+    nonroot.gid.real = 1000;
+    nonroot.gid.effective = 1000;
+    nonroot.gid.fs = 1000;
+    nonroot.effective = 0;
+    files.credentials = nonroot;
+    assert_eq!(call!(7, [3, 256, 352, 3, 0, 0]), -1); // non-root set trusted -> EPERM
+    assert_eq!(call!(10, [3, 256, 544, 16, 0, 0]), -61); // non-root get trusted -> ENODATA
+    assert_eq!(call!(7, [3, 288, 352, 3, 0, 0]), -1); // non-root set security -> EPERM
+    assert_eq!(call!(10, [3, 288, 544, 16, 0, 0]), 3); // non-root get security -> ok
+    assert_eq!(call!(7, [3, 224, 352, 3, 0, 0]), -13); // non-root write 0644 root file -> EACCES
+    assert_eq!(call!(10, [3, 224, 544, 16, 0, 0]), 7); // non-root read 0644 root file -> ok
+    // flistxattr as non-root omits trusted.tk.
+    let list_len = call!(13, [3, 560, 128, 0, 0, 0]) as usize;
+    USER.with_borrow(|m| {
+        let s = &m[560..560 + list_len];
+        assert!(s.windows(12).any(|w| w == b"user.testkey"));
+        assert!(s.windows(11).any(|w| w == b"security.sk"));
+        assert!(!s.windows(10).any(|w| w == b"trusted.tk"));
+    });
+    files.credentials = linux_credentials::Credentials::ROOT;
+
+    // Unlink both names while fd 3 is open: fgetxattr continues to work on the live file object.
+    assert_eq!(call!(35, [cwd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(35, [cwd, 32, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(10, [3, 224, 544, 16, 0, 0]), 7);
+
+    for fd in [3, fifo_fd, chr_fd, blk_fd, sock_fd] {
+        assert_eq!(call!(57, [fd as usize, 0, 0, 0, 0, 0]), 0);
     }
 }

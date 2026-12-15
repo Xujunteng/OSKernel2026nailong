@@ -213,7 +213,7 @@ impl FileState {
             if !rtc::is_memory_device(device)
                 && !self.blocks.writable(device)
                 && !self.loops.writable(device)
-                && !(super::ramdisk::is_device(device) && self.ramdisk.borrow().writable())
+                && !(super::ramdisk::is_device(device) && self.ramdisk.borrow().writable(device))
                 && flags & (3 | O_TRUNC) != 0
             {
                 return Err(EROFS.into());
