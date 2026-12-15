@@ -99,10 +99,13 @@ pub unsafe fn resume_for(
     ticks: Option<usize>,
 ) -> Trap {
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
-    // SAFETY: the tables are live and isolated from PLV3 writes. One ASID is
-    // shared by sequential callers, so there are no stale translations.
+    // SAFETY: only the boot hart uses this ASID. Paging setup flushes it
+    // before the first entry. Every trap below clears PGDL and invalidates
+    // all translations before the kernel can edit or switch user tables.
+    // PLV0 runs in the direct windows between entries. Keep the barriers
+    // for new PTEs and instruction fetch, including the NX refill path.
     unsafe {
-        asm!("csrwr {root}, 0x19", "dbar 0", "invtlb 0, $zero, $zero", "ibar 0",
+        asm!("csrwr {root}, 0x19", "dbar 0", "ibar 0",
             root = inout(reg) space.root() => _, options(nostack));
         if let Some(interval) = ticks {
             super::timer::arm(interval);
