@@ -26,6 +26,8 @@ unsafe extern "C" {
     static __la_data_access: u8;
     #[cfg(all(feature = "la-nx-hit-probe", feature = "la-nx-guard"))]
     static __la_split_store: u8;
+    #[cfg(all(feature = "la-nx-hit-probe", feature = "la-nx-guard"))]
+    static __la_read_then_store: u8;
 }
 
 pub fn verify() {
@@ -278,6 +280,7 @@ fn verify_nx_hits(
             &[usize::MAX - 1, 254, usize::MAX - 1, usize::MAX - 1, 0]
         );
         assert_eq!(&ctx.regs[9..12], &[usize::MAX - 1, 0, usize::MAX - 1]);
+        assert_eq!(&ctx.regs[12..14], &[0, 0], "guarded loop across batches");
         assert_eq!(&ctx.regs[14..18], &[usize::MAX - 1, 1, 0, 0]);
         assert_eq!(&ctx.regs[18..20], &[1, 16], "SC status and lock word");
         assert_eq!(ctx.regs[20], 16, "contended lock must skip SC");
@@ -291,6 +294,14 @@ fn verify_nx_hits(
             assert_eq!(tail.read_volatile(), 0x12345678);
         }
         space.protect_user(page, true, false, false).unwrap();
+        let read =
+            va + (addr_of!(__la_read_then_store).addr() - addr_of!(__la_spinner_start).addr());
+        let mut ctx = Context::new(read, sp);
+        // SAFETY: reads on this stack must not authorize a following write.
+        let fault = unsafe { trap::resume(space, &mut ctx) };
+        assert_eq!((fault.plv, fault.code, fault.badv), (3, 4, data));
+        assert_eq!(&ctx.regs[12..14], &[17, 18]);
+        assert_eq!(ctx.pc, read + 12);
         crate::println!("[la-nx] data permissions verified");
     }
     // SAFETY: the sole boot hart owns the inactive probe stack. Both

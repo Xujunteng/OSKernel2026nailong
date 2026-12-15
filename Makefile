@@ -169,6 +169,8 @@ test: test-elf
 	build/la-signals-tests
 	rustc --edition=2024 --test common/klog.rs -o build/kernel-log-tests
 	build/kernel-log-tests
+	rustc --edition=2024 --test kernel/src/la/nx_step.rs -o build/la-nx-step-tests
+	build/la-nx-step-tests
 	rustc --edition=2024 --test kernel/src/la/rtc.rs -o build/la-rtc-tests
 	build/la-rtc-tests
 	rustc --edition=2024 --test common/linux_accounts.rs -o build/linux-accounts-tests

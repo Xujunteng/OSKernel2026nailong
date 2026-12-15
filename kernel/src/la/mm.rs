@@ -207,17 +207,24 @@ impl<'a> AddressSpace<'a> {
 
     /// Fetch only aligned instructions from executable PLV3 mappings.
     #[cfg(feature = "la-nx-guard")]
-    pub(super) fn instruction(&self, pc: usize) -> Option<u32> {
+    pub(super) fn instruction_page(&self, pc: usize) -> Option<NonNull<u8>> {
         let (table, index) = self.leaf_index(pc & !PAGE_MASK).ok()?;
         let pte = self.tables[table].0[index];
         if pc & 3 != 0 || pte & (PTE_VALID_USER | PTE_NX) != PTE_VALID_USER {
             return None;
         }
         let page = (pte & !PTE_NR) as usize & !PAGE_MASK;
-        user_page_address(NonNull::new(page as *mut u8)?)?;
+        let ptr = NonNull::new(page as *mut u8)?;
+        user_page_address(ptr)?;
+        Some(ptr)
+    }
+
+    #[cfg(feature = "la-nx-guard")]
+    pub(super) fn instruction(&self, pc: usize) -> Option<u32> {
+        let page = self.instruction_page(pc)?.as_ptr();
         // SAFETY: map_user_access pins a full backing page. PLV3 is
         // stopped and an aligned 4-byte fetch cannot cross its end.
-        Some(unsafe { ((page | (pc & PAGE_MASK)) as *const u32).read() })
+        Some(unsafe { page.add(pc & PAGE_MASK).cast::<u32>().read() })
     }
 
     /// Only expose live, owned user RAM. Preserve hardware protection

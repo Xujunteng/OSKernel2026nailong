@@ -277,6 +277,22 @@ __la_data_access:
     bnez    $t7, 9f
     li.w    $t8, 0
 9:  ld.w    $t7, $t0, 0
+    li.w    $t0, 71
+    st.w    $t0, $sp, -64
+.Lguard_count:
+    ld.w    $t0, $sp, -64
+    addi.w  $t0, $t0, -1
+    st.w    $t0, $sp, -64
+    slli.w  $t0, $t0, 0
+    blt     $zero, $t0, .Lguard_count
+    ld.w    $t1, $sp, -64
+    break   0
+    .globl __la_read_then_store
+__la_read_then_store:
+    ld.w    $t0, $sp, -16
+    ld.w    $t1, $sp, -16
+    addi.w  $t1, $t1, 1
+    st.w    $t1, $sp, -16
     break   0
     .globl __la_split_store
 __la_split_store:

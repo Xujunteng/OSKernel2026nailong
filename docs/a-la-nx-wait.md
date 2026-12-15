@@ -9,7 +9,9 @@
 | 默认填充 | PIF | 原版 9.2.1 有 PNX 递归风险 | 常规硬件访存 |
 | 内核保护实验 | PIF | PIF，PLV3，BADV 和 ERA 均指向目标 | NX 页访存由 PLV0 处理 |
 
-TLB 填充时两项分别检查，NX 项只在临时翻译里置为无效，不影响同对的可执行页。指令取页无效直接走现有异常处理。用户数据读写触发 PIL/PIS 时，从 BADI 取指令编码，核对有效地址、访问方向、页表用户权限及 RAM 归属。只读写入保留 PME，禁止读取保留 PNR，未映射页交还原有 VM 处理。跨页标量写先检查两页。同一代码页内最多连续处理 8 条标量访存，遇到其他指令、未确认的权限或后续跨页访问立即交还 PLV3。每个调度片只启动一次定时器，累计各段 PLV3 时间。
+TLB 填充时两项分别检查，NX 项只在临时翻译里置为无效，不影响同对的可执行页。指令取页无效直接走现有异常处理。用户数据读写触发 PIL/PIS 时，从 BADI 取指令编码，核对有效地址、访问方向、页表用户权限及 RAM 归属。只读写入保留 PME，禁止读取保留 PNR，未映射页交还原有 VM 处理。跨页标量写先检查两页。同一可执行页内自首条标量访存起，按实际执行路径最多处理 128 条指令，每 16 条检查一次待处理的定时器中断。相邻访存间支持 ADDI.W/D、SLLI.W、BEQ/BNE 和有符号 BLT/BGE。未支持的指令、越出代码页、未确认权限或后续跨页访问均在下一条未执行的 PC 交还 PLV3。每个调度片只启动一次定时器，累计各段 PLV3 时间。
+
+每次陷入内只保留一张通过 PLV3 可执行检查的代码页，以及按读、写分开的各一张已验证 NX 数据页。运行中按实际 PC 重新取指，按完整虚页地址匹配数据页。返回前丢弃缓存，不跨地址空间和权限变更。该前提依赖单核且当前页表在异常处理期间不变。
 
 支持常用整数、标量浮点、指针及索引寻址、对齐的字和双字 AMO。因为异常返回会丢失保留状态，对 LL 后最多八条内的部分寄存器运算、BEQ/BNE 和同地址同宽 SC 做有限处理。向前跳转到 SC 路径时继续核对，跳出时不写内存，匹配时用原子比较交换决定写入是否成功。未覆盖所有原子序列、向量或复杂访存。无法解码时停止并报告非法指令，不重试同一个访问。每次栈访问都可能陷入内核，原盘回归已确认有脚本超时，请保持默认构建。
 
@@ -86,6 +88,73 @@ KERNEL_LA="$PWD/build/kernels/la-guard-suite.elf" timeout 95 sh scripts/qemu-la.
 KERNEL_LA="$PWD/build/kernels/la-guard-suite.elf" timeout 95 sh scripts/qemu-la.sh \
   -drive "file=$LTP_IMAGE,format=raw,if=none,id=d0,readonly=on" \
   -device virtio-blk-pci,drive=d0,disable-legacy=on
+```
+
+## 12 月 15 日追加回归
+
+本轮仅修改 `la-nx-guard` 的单核实验路径。沿用原版 QEMU 9.2.1、默认时钟、1 核 1 GiB 和同一只读历史盘，不链接 #87。单条标量访存后的继续执行受指令数、定时器、代码页及访问权限共同限制。增加两项宿主解码测试，覆盖符号扩展、零寄存器、分支方向及遇到其他指令时不改写状态。带盘、无盘平台探针均通过。新增用户态循环跨越多批次，另在只读页连续读两次后尝试写，核对 PME、故障 PC 和数据原值。29 项 LA Python 测试、格式检查及保护探针 Clippy 通过。
+
+### 实测结果
+
+- 单独运行前两个 BASIC 脚本。musl / glibc 各退出 0，均为 30/32，仍缺 mount、umount。由 running 至 finished 分别为 14.313、14.543 秒。此前 `9d7d249` 两套均在 gettimeofday 超时，各为 14/32。新版本两个 gettimeofday 均产生 success 和实际间隔。两份程序 SHA-256 均为 `1763b2967384d3435f7a858004032f1258ea0741a0c000f94ee7790ad112374b`。
+- 独立开机执行两套 cyclictest 脚本，空载、带载 P1 与 P8 均全员采样。带载 P8 逐线程计数为 musl `326 205 157 113 95 76 57 55`，glibc `363 197 159 118 89 69 62 42`。两套 Hackbench 各核对到 400 次创建和 400 次回收。脚本和 QEMU 均退出 0。当时另有一台 QEMU 在跑前八组，带载 P8 最大延迟分别为 27258、13960 µs。不能由覆盖率推断实时性能符合要求。
+
+- 用上文同一前八组运行方法，到 iozone 入口由宿主停止，这部分不计作自然关机。脚本各自退出 0、组标记完整。公开参考脚本在本机的副本对旧串口重算结果与存档逐项相同，随后用同一份脚本对新串口判定。该轮有并行编译和其他 QEMU 负载，未做吞吐比较。
+
+| 原盘组 | 旧保护版 musl / glibc | 本次保护版 | 历史默认对照 |
+|---|---|---|---|
+| BASIC | 14 / 14 | 30 / 30 | 30 / 30 |
+| BusyBox | 54 / 54 | 54 / 54 | 54 / 54 |
+| Lua | 9 / 9 | 9 / 9 | 9 / 9 |
+| libctest | 207 / 173 | 210 / 176 | 217 / 181 |
+
+**仍不满足默认启用条件。** 两套 libctest 各恢复静态和动态 snprintf，另恢复 musl 静态和 glibc 动态 string_memcpy。与默认记录相比，仍少两套的静态和动态 sscanf_long、string_memset，以及 musl 静态和动态 clocale_mbfuncs、musl 动态 string_memcpy、glibc 静态 string_memcpy。后续需隔离复测其子项超时，并衡量逐指令处理成本。此处没有改变脚本、定时预算、权限或默认特性。
+
+### 六项隔离复跑
+
+同一原盘由内置 BusyBox 顺序执行两套 crash01、dup01 和 BASIC 的 gettimeofday。每个启动项包含环境准备在内均使用 15000 ms 预算。对照保护版使用 `9d7d249` 和相同清单。结果按实际 TPASS、退出状态及完成标记核对。
+
+两轮 musl 和 glibc 的 crash01 均为 1/1，dup01 均为 2/2，全部退出 0。第二轮串行时，按宿主串口 begin 至 end 计时，musl 分别为 1.620 和 1.252 秒，glibc 为 1.877 和 1.355 秒。旧保护版两轮的两个 gettimeofday 启动项均超时。新保护版并发编译期间 musl 通过、glibc 仍超时，串行复跑分别在 9.254 和 9.161 秒退出 0。新旧各两轮 QEMU 均退出 0，不能单凭模拟器退出码判通过。
+
+本轮 SHA-256 如下。
+
+| ELF | SHA-256 |
+|---|---|
+| 保护版前八组 | `0e410a09bca5c031615fcd47b87817b8ef6377a49b46ac249e28f1324a4af277` |
+| 保护版六项 | `e5492d0ecedf7814820fdadc70371c14da7a8a17e5bb6e227c0e31b6134853f2` |
+| 旧保护版六项 | `b4a9d3afcaf52036aad7633ed414aab6b50d4ee6f09413c2404413fbe297bf22` |
+
+```sh
+out=$(mktemp -d)
+PYTHONPATH=scripts python3 - "$LA_IMAGE" >"$out/cases.rs" <<'PY'
+from pathlib import Path
+import sys
+from test_inventory import Image
+from run_disk_suite import manifest
+
+img = Image(Path(sys.argv[1]), "la")
+img.identities(["/musl/busybox", "/glibc/busybox"])
+setup = ('export PATH=/bin:/sbin:/usr/bin:/usr/sbin; '
+         '"$0" mkdir -p /bin /sbin /usr/bin /usr/sbin /tmp || exit 1; '
+         '"$0" --install -s || exit 1; ')
+cases = []
+for lib, app in [(lib, name) for lib in ("musl", "glibc")
+                 for name in ("crash01", "dup01")] + [
+                     ("musl", "gettimeofday"), ("glibc", "gettimeofday")]:
+    path = f"/{lib}/busybox"
+    root = "basic" if app == "gettimeofday" else "ltp/testcases/bin"
+    args = ["sh", "-c", setup + f"exec ./{root}/{app}", path]
+    cases.append((f"probe-{app}-{lib}", dict(path=path, cwd=f"/{lib}",
+                  argv=args, user_timeout_ms=15000, **img.assets[path])))
+sys.stdout.write(manifest(cases))
+PY
+NAILONG_CASES_RS="$out/cases.rs" make build-la \
+  FEATURES=la-suite,la-glibc-runtime,la-nx-guard \
+  LA_TARGET_DIR=target/la-guard LA_KERNEL="$out/nx.elf"
+KERNEL_LA="$out/nx.elf" timeout -k 3 125 sh scripts/qemu-la.sh \
+  -drive "file=$LA_IMAGE,format=raw,if=none,id=d0,readonly=on" \
+  -device virtio-blk-pci,drive=d0,disable-legacy=on >"$out/serial.log" 2>&1
+grep -E 'TPASS|TFAIL|TBROK|interval:|\[c-suite\] (end|complete)' "$out/serial.log"
 ```
 
 ## 只读 LA 原盘扩大回归（2026-12-14）

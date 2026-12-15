@@ -4,6 +4,9 @@
 use super::{AddressSpace, Context, PAGE_SIZE};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
+#[path = "nx_step.rs"]
+mod nx_step;
+
 struct Access {
     address: usize,
     width: usize,
@@ -131,33 +134,62 @@ pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u
             ctx.badv = address;
             return fault(ctx, code);
         }
-        // Retire at most seven more adjacent scalar accesses in the same
-        // executable page. Never speculate past control flow, a permission
-        // check, or a page boundary. Let PLV3 raise any next fault itself.
-        for _ in 1..8 {
-            let pc = ctx.pc + 4;
-            if pc.is_multiple_of(PAGE_SIZE) {
+        // Bound work even for a backward branch. Stay in this executable
+        // page and return to PLV3 on unsupported instructions or faults.
+        let origin = ctx.pc;
+        ctx.pc += 4;
+        let Some(code) = space.instruction_page(origin) else {
+            return true;
+        };
+        // Only valid while this hart owns the unchanged address space.
+        // Keep read and write translations separate (NR / dirty / COW).
+        let mut pages = [None; 2];
+        for i in 1..128 {
+            if (ctx.pc ^ origin) >= PAGE_SIZE {
                 break;
             }
-            let Some(insn) = space.instruction(pc) else {
-                break;
-            };
+            if i % 16 == 0 {
+                let estat: usize;
+                // SAFETY: read the current hart's interrupt status, no ACK.
+                unsafe { core::arch::asm!("csrrd {}, 0x5", out(reg) estat, options(nostack)) };
+                if estat & crate::la::timer::IRQ != 0 {
+                    break;
+                }
+            }
+            // SAFETY: origin is aligned, and step preserves alignment. Read
+            // each instruction anew even when user text has a writable alias.
+            let insn = unsafe { code.as_ptr().add(ctx.pc % PAGE_SIZE).cast::<u32>().read() };
+            if let Some(pc) = nx_step::step(insn, &mut ctx.regs, ctx.pc) {
+                ctx.pc = pc;
+                continue;
+            }
             let Some(next) = decode(insn, &ctx.regs) else {
                 break;
             };
-            if next.address % PAGE_SIZE + next.width > PAGE_SIZE {
+            let offset = next.address % PAGE_SIZE;
+            if offset + next.width > PAGE_SIZE {
                 break;
             }
-            let Some(Ok(ptr)) = space.data_byte(next.address, next.store, true) else {
-                break;
+            let page = next.address - offset;
+            let cached = &mut pages[next.store as usize];
+            let ptr = match *cached {
+                Some((va, base)) if page == va => base,
+                _ => {
+                    let Some(Ok(base)) = space.data_byte(page, next.store, true) else {
+                        break;
+                    };
+                    *cached = Some((page, base));
+                    base
+                }
             };
-            // SAFETY: same ownership as above. The entire operation
-            // fits in this one checked user page.
-            if unsafe { scalar(space, ctx, (insn & 31) as usize, ptr.as_ptr(), next) }.is_err() {
+            // SAFETY: the checked user mapping covers the entire operation.
+            let addr = unsafe { ptr.as_ptr().add(offset) };
+            if unsafe { scalar(space, ctx, (insn & 31) as usize, addr, next) }.is_err() {
                 break;
             }
-            ctx.pc = pc;
+            ctx.pc += 4;
         }
+        return true;
     }
     ctx.pc += 4;
     true
