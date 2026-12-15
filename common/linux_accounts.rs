@@ -8,7 +8,10 @@ pub(crate) const ETC_FILES: &[(&[u8], &[u8])] = &[
         b"passwd",
         b"root:!:0:0:root:/root:/bin/sh\nnobody:!:65534:65534:Unprivileged user:/nonexistent:/usr/sbin/nologin\n",
     ),
-    (b"group", b"root:!:0:\nnobody:!:65534:\n"),
+    (
+        b"group",
+        b"root:!:0:\ndaemon:!:1:\nusers:!:100:\nnobody:!:65534:\n",
+    ),
 ];
 
 #[test]
@@ -20,6 +23,14 @@ fn fallback_users_have_matching_primary_groups() {
     };
     let passwd = records(b"passwd");
     let group = records(b"group");
+    // Service and ordinary group records carry no implicit memberships.
+    for (name, gid) in [("daemon", "1"), ("users", "100")] {
+        assert!(
+            group
+                .lines()
+                .any(|line| line.split(':').eq([name, "!", gid, ""]))
+        );
+    }
     for (user, id) in [("root", "0"), ("nobody", "65534")] {
         assert!(passwd.lines().any(|line| {
             let fields: Vec<_> = line.split(':').collect();
