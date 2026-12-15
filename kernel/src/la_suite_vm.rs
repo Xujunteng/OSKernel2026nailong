@@ -380,10 +380,13 @@ impl FramePool {
         let frame = self.allocate()?;
         // SAFETY: source remains pinned and the newly allocated frame is private.
         unsafe {
-            source
-                .page
-                .address()
-                .copy_to_nonoverlapping(data(frame), PAGE)
+            match source.page {
+                FileResidence::Private(id) => super::copy_private_page(data(id), data(frame)),
+                FileResidence::Shared(_) => source
+                    .page
+                    .address()
+                    .copy_to_nonoverlapping(data(frame), PAGE),
+            }
         };
         self.resident_files[usize::from(slot)] = Some(ResidentFile {
             page: FileResidence::Private(frame),
@@ -709,7 +712,7 @@ impl Manager {
             for va in range.clone().step_by(PAGE) {
                 if let Some(prot) = self.layouts[task].page_prot(va) {
                     let index = (va - BASE) / PAGE;
-                    if self.materialize(index, prot & 2 != 0).is_none() {
+                    if self.materialize(index, prot & 2 != 0, false).is_none() {
                         return Err(-11); // The valid range could not be populated.
                     }
                     let _ = space.unmap_user(va);
@@ -765,7 +768,9 @@ impl Manager {
 
     /// Resolve permitted access to an already reserved page. Unwritten
     /// private pages read as zero. Only a writer allocates a private frame.
-    fn materialize(&mut self, index: usize, write: bool) -> Option<Backing> {
+    /// Only kernel copies without an AddressSpace defer leaf installation.
+    /// Hardware faults, mlock and prefaulting install it before returning.
+    fn materialize(&mut self, index: usize, write: bool, defer_leaf: bool) -> Option<Backing> {
         let pages = &mut self.pages[self.active];
         let backing = pages.get(index);
         if index >= ARENA_PAGES && matches!(backing, Backing::Empty) {
@@ -792,7 +797,9 @@ impl Manager {
                     self.pages[parent].set(index, result);
                 }
                 self.pages[self.active].set(index, result);
-                self.mark_refresh(index);
+                if defer_leaf {
+                    self.mark_refresh(index);
+                }
                 return Some(result);
             }
             Backing::ResidentFile(slot) if write => {
@@ -805,7 +812,9 @@ impl Manager {
                 let result = self.refs.copy_resident(resident)?;
                 self.refs.release_resident(slot);
                 self.pages[self.active].set(index, result);
-                self.mark_refresh(index);
+                if defer_leaf {
+                    self.mark_refresh(index);
+                }
                 return Some(result);
             }
             Backing::Empty if !write => {
@@ -828,7 +837,9 @@ impl Manager {
             }
         }
         self.pages[self.active].set(index, Backing::Anon(id));
-        self.mark_refresh(index);
+        if defer_leaf {
+            self.mark_refresh(index);
+        }
         Some(Backing::Anon(id))
     }
 }
@@ -884,7 +895,7 @@ pub(super) fn resolve_fault(address: usize, ecode: usize, space: &mut AddressSpa
             return false;
         }
         let i = (address - BASE) / PAGE;
-        if vm.materialize(i, access == 2).is_none() {
+        if vm.materialize(i, access == 2, false).is_none() {
             return false;
         }
         let _ = space.unmap_user(BASE + i * PAGE);
@@ -998,7 +1009,7 @@ pub(super) fn syscall(
             let first = (result as usize - BASE) / PAGE;
             let write = args[2] & 2 != 0;
             for index in first..first + args[1].div_ceil(PAGE) {
-                if vm.materialize(index, write).is_none() {
+                if vm.materialize(index, write, false).is_none() {
                     break;
                 }
                 vm.install_page(index, space);
@@ -1115,7 +1126,13 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
                             vm.pages[child].set(index, backing);
                             return;
                         }
-                        if file.users == 1 {
+                        // An already read-only leaf needs no permission revocation.
+                        // A later mprotect recomputes the COW restriction.
+                        if file.users == 1
+                            && vm.layouts[parent]
+                                .page_prot(BASE + index * PAGE)
+                                .is_some_and(|p| p & 2 != 0)
+                        {
                             vm.mark_refresh(index);
                         }
                     }
@@ -1244,7 +1261,7 @@ pub(super) fn chunk(va: usize, write: bool) -> Option<(*mut u8, usize)> {
         let backing = if !write && matches!(vm.pages[task].get(index), Backing::Empty) {
             Backing::Zero
         } else {
-            vm.materialize(index, write)?
+            vm.materialize(index, write, true)?
         }
         .address(&vm.refs)?;
         // SAFETY: page_prot succeeded and the offset is strictly within this page.
