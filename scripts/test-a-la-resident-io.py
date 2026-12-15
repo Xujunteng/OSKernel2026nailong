@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Exercise resident I/O and the scheduler in one LA official kernel boot."""
+
+import argparse
+import os
+import subprocess
+from pathlib import Path
+
+from static_disk_probe import ROOT, build_probe, digest, root_image
+from test_inventory import json_write
+
+PROBES = (
+    ("a_la_resident_io", "a_la_resident_io", b"LA resident file I/O verified"),
+    ("b_la_process_probe", "process-probe", b"LA fork TIDs and image, anonymous and file page protections verified"),
+    ("a_la_sched", "a_la_sched", b"LA sched_attr, FIFO dispatch and reset-on-fork verified"),
+    ("b_rv_vm_shm_probe", "vm-shm-probe", b"LA private mmap, fork copyout and SysV shm lifetime verified"),
+)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kernel", type=Path, required=True)
+    parser.add_argument("--image", type=Path, required=True, help="LA test disk containing /musl/busybox")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    out = args.output.resolve()
+    root = out / "root"
+    out.mkdir(parents=True, exist_ok=False)
+    root.mkdir()
+    # Never attach or write the original image. Build a separate 16 MiB ext4.
+    subprocess.run(["debugfs", "-R", "dump /musl/busybox busybox", args.image.resolve()],
+                   check=True, cwd=root)
+    (root / "busybox").chmod(0o755)
+    lines = ["#!/bin/sh", "set -e"]
+    for source, name, _ in PROBES:
+        build_probe("la", source + ".rs", root / name)
+        lines.extend([f'echo "START {name}"', f"/{name}", f'echo "PASS {name}"'])
+    (root / "integration_testcode.sh").write_text("\n".join(lines) + "\n")
+    image = root_image(out, root)
+    cmd = ["timeout", "-k", "3", "75", "sh", "scripts/qemu-la.sh",
+           "-drive", f"file={str(image).replace(',', ',,')},format=raw,if=none,id=d0,readonly=on",
+           "-device", "virtio-blk-pci,drive=d0,disable-legacy=on"]
+    kernel = args.kernel.resolve()
+    result = subprocess.run(cmd, cwd=ROOT, env=dict(os.environ, KERNEL_LA=str(kernel)),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (out / "serial.log").write_bytes(result.stdout)
+    serial = result.stdout.splitlines()
+    checks = {name: marker in serial and f"PASS {name}".encode() in serial
+              for _, name, marker in PROBES}
+    passed = (result.returncode == 0 and all(checks.values())
+              and b"[contest] finished /integration_testcode.sh: exit 0" in serial
+              and b"[contest] finished all 1 scripts" in serial)
+    json_write(out / "result.json", {"kernel_sha256": digest(kernel), "image_sha256": digest(image),
+                                     "qemu_exit": result.returncode, "probes": checks, "passed": passed})
+    print("LA I/O and dispatch", "PASS" if passed else "FAIL", out)
+    return not passed
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

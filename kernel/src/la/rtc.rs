@@ -172,9 +172,64 @@ pub fn rtc_nanoseconds() -> Option<u64> {
     ns.checked_add(within_second as u64 * 1_000_000_000 / u64::from(HZ))
 }
 
+/// Reuse the decoded UTC second within one uninterrupted run of regular
+/// file transfers. RTCREAD0 still supplies a fresh timestamp for every I/O.
+/// Re-read the calendar on rollover or a missed calibration edge.
+#[cfg(any(feature = "la-suite", test))]
+#[derive(Default)]
+pub(crate) struct FileClock {
+    second: Option<(u64, u32)>,
+}
+
+#[cfg(any(feature = "la-suite", test))]
+impl FileClock {
+    fn within_second(&self, counter: u32) -> Option<u64> {
+        let (ns, base) = self.second?;
+        let elapsed = counter.wrapping_sub(base);
+        if elapsed >= HZ {
+            return None;
+        }
+        ns.checked_add(u64::from(elapsed) * 1_000_000_000 / u64::from(HZ))
+    }
+
+    #[cfg(feature = "la-suite")]
+    pub(crate) fn timestamp(&mut self) -> Option<(i64, u32)> {
+        let raw = if let Some(value) = self.second.and_then(|_| self.within_second(read(COUNTER))) {
+            value
+        } else {
+            let (date, counter) = sample()?;
+            let sec = date.unix_seconds();
+            let ns = sec.checked_mul(1_000_000_000)?;
+            let offset = COUNTER_OFFSET.load(Ordering::Relaxed);
+            if let Ok(offset) = u32::try_from(offset) {
+                let base = (sec as u32).wrapping_mul(HZ).wrapping_add(offset);
+                self.second = Some((ns, base));
+                let diff = counter.wrapping_sub(base) as i32;
+                let part = diff.clamp(0, HZ as i32 - 1) as u64;
+                ns.checked_add(part * 1_000_000_000 / u64::from(HZ))?
+            } else {
+                ns
+            }
+        };
+        let wall = crate::linux_realtime::adjust(raw);
+        Some(((wall / 1_000_000_000) as i64, (wall % 1_000_000_000) as u32))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_time_refreshes_at_second_boundary_and_handles_counter_wrap() {
+        let clock = FileClock {
+            second: Some((3_000_000_000, u32::MAX - 1)),
+        };
+        assert_eq!(clock.within_second(u32::MAX - 2), None);
+        assert_eq!(clock.within_second(0), Some(3_000_061_035));
+        assert_eq!(clock.within_second(HZ - 3), Some(3_999_969_482));
+        assert_eq!(clock.within_second(HZ - 2), None);
+    }
 
     fn toy(month: u32, day: u32, hour: u32, minute: u32, second: u32) -> u32 {
         month << 26 | day << 21 | hour << 16 | minute << 10 | second << 4

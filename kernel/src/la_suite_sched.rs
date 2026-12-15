@@ -40,6 +40,14 @@ impl RtWindow {
         }
     }
 
+    pub(super) fn end(&self) -> u64 {
+        self.end
+    }
+
+    pub(super) fn period(&self) -> u64 {
+        self.period
+    }
+
     pub(super) fn local_turn(&self) -> u64 {
         (self.period / 80).max(1)
     }

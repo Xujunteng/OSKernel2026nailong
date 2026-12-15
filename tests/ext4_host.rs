@@ -9274,3 +9274,89 @@ fn netns_keeps_device_tags_with_processes_and_open_files() {
     assert_eq!(call(&mut f, 63, 3, 64, 16), 4);
     USER.with_borrow(|u| assert_eq!(&u[64..68], b"-23\n"));
 }
+
+#[test]
+fn resident_io_preserves_offsets_bytes_and_fallback() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    HostUser::store(0, b"scratch\0").unwrap();
+    let cwd = -100isize as usize;
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o600, 0, 0]),
+        3
+    );
+    let mut src = *b"hello";
+    assert!(!files.resident_io(3, &mut src, true, None));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 0, 1, 0, 0, 0]),
+        1
+    );
+    assert!(files.resident_io(3, &mut src, true, Some((123, 456))));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]),
+        6
+    );
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    let mut dst = [0; 6];
+    assert!(files.resident_io(3, &mut dst, false, None));
+    assert_eq!(&dst, b"shello");
+    assert!(!files.resident_io(3, &mut dst, false, None));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 4095, 0, 0, 0, 0]),
+        4095
+    );
+    assert!(!files.resident_io(3, &mut src, true, None));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]),
+        4095
+    );
+    assert!(!files.resident_io(1, &mut src, true, None));
+    assert!(!files.resident_io(999, &mut src, true, None));
+}
+
+#[test]
+fn resident_io_waits_for_last_mapping_and_respects_open_mode() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"io-file\0").unwrap();
+    for (fd, flags) in [(3, 0o102), (4, 0), (5, 1), (6, 0o2002)] {
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, flags, 0o600, 0, 0]),
+            fd
+        );
+    }
+    let mut src = *b"new";
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 64, [3, 0, 7, 0, 0, 0]),
+        7
+    );
+    assert!(!files.resident_io(4, &mut src, true, None));
+    assert!(!files.resident_io(5, &mut src, false, None));
+    assert!(!files.resident_io(6, &mut src, true, None));
+    let before = files.memory().free;
+    for _ in 0..128 {
+        let shared = files.map_source(&mut fs, 3, true, true).unwrap();
+        let private = files.map_source(&mut fs, 3, false, false).unwrap();
+        let pin = shared.pin_page(0, |_, _, _| unreachable!()).unwrap();
+        assert!(!files.resident_io(5, &mut src, true, None));
+        shared.release_page(pin);
+        files.release_mapping(&shared);
+        assert!(!files.resident_io(5, &mut src, true, None));
+        files.release_mapping(&private);
+    }
+    assert_eq!(files.memory().free, before);
+    assert!(files.resident_io(5, &mut src, true, None));
+    let mut dst = [0u8; 7];
+    assert!(files.resident_io(4, &mut dst, false, None));
+    assert_eq!(&dst, b"newfile");
+}

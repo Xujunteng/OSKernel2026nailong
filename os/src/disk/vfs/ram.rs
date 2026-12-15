@@ -2149,3 +2149,59 @@ impl Ram {
         Ok(())
     }
 }
+
+#[cfg(any(target_arch = "loongarch64", test))]
+impl Ram {
+    /// Complete a transfer only if it touches one existing, initialized page.
+    /// No allocation, holes, mappings, seals, quotas or partial copies here.
+    pub(super) fn resident_io(
+        &mut self,
+        inode: u32,
+        offset: u64,
+        buf: &mut [u8],
+        write: bool,
+        now: Option<(i64, u32)>,
+    ) -> bool {
+        let node = &mut self.nodes[(inode - FIRST_INODE) as usize];
+        let start = offset as usize;
+        let within = start % BLOCK;
+        if !node.live
+            || node.mode & 0xf000 != 0x8000
+            || node.mappings != 0
+            || node.seals != 0
+            || node.fs_flags != 0
+            || start > node.size
+            || buf.is_empty()
+            || buf.len() > BLOCK - within
+            || buf.len() > MAX_FILE_SIZE.saturating_sub(start)
+            || (!write && buf.len() > node.size - start)
+        {
+            return false;
+        }
+        let Ok(index) = node.page_index(start / BLOCK) else {
+            return false;
+        };
+        let page = &node.pages[index];
+        if !page.initialized {
+            return false;
+        }
+        self.pool.edit(page.slot, |data| {
+            let data = &mut data[within..within + buf.len()];
+            if write {
+                data.copy_from_slice(buf)
+            } else {
+                buf.copy_from_slice(data)
+            }
+        });
+        if write {
+            node.size = node.size.max(start + buf.len());
+            if let Some(time) = now {
+                node.times[1] = time;
+                node.times[2] = time;
+            }
+        } else if let Some(time) = now {
+            node.times[0] = time;
+        }
+        true
+    }
+}

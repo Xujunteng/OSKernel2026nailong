@@ -255,12 +255,9 @@ impl Task {
 static mut SIGNAL_ACTIONS: [Actions; LIMIT] = [Actions::EMPTY; LIMIT];
 static mut PROCESS_CPU: [CpuTimes; LIMIT] = [CpuTimes::ZERO; LIMIT];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DispatchQueue {
-    GlobalOrdinary,
-    LocalOrdinary,
-    Other,
-}
+#[path = "la_suite_turns.rs"]
+mod turns;
+use turns::{DispatchQueue, Turns};
 
 #[derive(Clone, Copy)]
 struct Dispatch {
@@ -274,8 +271,7 @@ struct Tasks<'a> {
     slots: &'a mut [Task; TASKS],
     actions: &'a mut [Actions; LIMIT],
     active: usize,
-    active_queue: DispatchQueue,
-    last_global_normal: usize,
+    turns: Turns,
     rt_window: RtWindow,
     idle_latency: idle::IdleLatency,
     process_end: usize,
@@ -382,8 +378,7 @@ impl<'a> Tasks<'a> {
         Self {
             slots,
             active: 0,
-            active_queue: DispatchQueue::GlobalOrdinary,
-            last_global_normal: 0,
+            turns: Turns::new(),
             rt_window: RtWindow::new(now, hz),
             idle_latency: idle::IdleLatency::new(hz),
             process_end: 1,
@@ -480,13 +475,6 @@ impl<'a> Tasks<'a> {
         }
     }
 
-    fn record_dispatch(&mut self, queue: DispatchQueue) {
-        self.active_queue = queue;
-        if queue == DispatchQueue::GlobalOrdinary {
-            self.last_global_normal = self.active;
-        }
-    }
-
     fn switch(
         &mut self,
         slot: usize,
@@ -503,7 +491,7 @@ impl<'a> Tasks<'a> {
         }
         self.active = slot;
         fs.credentials = self.slots[slot].credentials;
-        self.record_dispatch(queue);
+        self.turns.queue = queue;
         let child_tid = core::mem::take(&mut self.slots[slot].child_set_tid);
         if child_tid != 0 {
             // The new task now owns the active user mappings (schedule_tail).
@@ -558,9 +546,19 @@ impl<'a> Tasks<'a> {
         }
 
         let realtime = self.next_fifo_ready();
-        let (ordinary, prefer_local, boundary) = self.rt_window.phase(now);
+        let (ordinary, prefer_local, mut boundary) = self.rt_window.phase(now);
         if let Some(rt) = realtime {
-            if !ordinary {
+            let fifo_pid = self.slots[rt].id.pid;
+            if !ordinary
+                && self
+                    .turns
+                    .missed_global(fifo_pid, now, self.rt_window.period())
+            {
+                // One bounded dispatch, using the same 100 us allowance as
+                // a late slice below. Fatal signals, new FIFO leaders, sleep
+                // deadlines and the case limit still take precedence.
+                boundary = boundary.min(now.saturating_add((self.rt_window.period() / 200).max(1)));
+            } else if !ordinary {
                 return Some(Dispatch {
                     slot: rt,
                     queue: DispatchQueue::Other,
@@ -581,7 +579,7 @@ impl<'a> Tasks<'a> {
                 if now < turn_end && eligible(self.active) {
                     return Some(Dispatch {
                         slot: self.active,
-                        queue: DispatchQueue::LocalOrdinary,
+                        queue: DispatchQueue::LocalOrdinary { fifo_pid },
                         preempt: false,
                         deadline: boundary.min(turn_end),
                     });
@@ -595,7 +593,7 @@ impl<'a> Tasks<'a> {
                 if let Some(slot) = slot {
                     return Some(Dispatch {
                         slot,
-                        queue: DispatchQueue::LocalOrdinary,
+                        queue: DispatchQueue::LocalOrdinary { fifo_pid },
                         preempt: true,
                         deadline: boundary,
                     });
@@ -604,14 +602,15 @@ impl<'a> Tasks<'a> {
         }
         // Resume after the last global ordinary turn. Preferred local turns
         // keep their own order and yield at the boundary to the global queue.
-        let first = self.last_global_normal + 1;
-        let entering_global = self.active_queue != DispatchQueue::GlobalOrdinary
+        let first = self.turns.first(self.active);
+        let entering_global = self.turns.queue != DispatchQueue::GlobalOrdinary
             || self.slots[self.active].scheduling.priority != 0;
-        let normal = self
-            .used_slots()
-            .skip_while(|&slot| slot < first)
-            .chain(self.used_slots().take_while(|&slot| slot < first))
-            .find(|&slot| self.slots[slot].scheduling.priority == 0 && self.runnable(slot));
+        let normal = self.turns.choose_global(
+            self.used_slots()
+                .skip_while(|&slot| slot < first)
+                .chain(self.used_slots().take_while(|&slot| slot < first))
+                .filter(|&slot| self.slots[slot].scheduling.priority == 0 && self.runnable(slot)),
+        );
         let slot = normal.or(realtime)?;
         Some(Dispatch {
             slot,
@@ -1234,10 +1233,10 @@ pub(super) fn run(
         }
         let mut deadline = tasks.next_deadline().unwrap_or(case_limit).min(case_limit);
         if let Some(next) = selection {
-            if next.slot == tasks.active && next.queue != tasks.active_queue {
+            if next.slot == tasks.active && next.queue != tasks.turns.queue {
                 // The same task can continue under a different queue when a
-                // window ends. Record the turn without restarting its slice.
-                tasks.record_dispatch(next.queue);
+                // window ends. Change class without restarting the slice.
+                tasks.turns.queue = next.queue;
             }
             deadline = deadline.min(next.deadline);
         }
@@ -1272,13 +1271,51 @@ pub(super) fn run(
             break;
         }
         let tgid = tasks.slots[tasks.slots[active].group].id.pid;
+        // No pipe, socket or watch can become ready through resident_io.
+        // Keep CPU timers and pending signals on the normal dispatch path.
+        let allow_io = tasks.posix.len() == 0
+            && limits.fsize.soft == usize::MAX
+            && tasks.slots[active].state == State::Ready
+            && tasks.slots[active].signals.pending.mask == 0
+            && tasks.slots[tasks.slots[active].group].shared_pending.mask == 0;
         let task = &mut tasks.slots[active];
         suite_vm::refresh(space);
         let entered_at = constant_clock::ticks();
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
-        let event = unsafe { trap::resume_for(space, &mut task.context, interval) };
+        let mut file_clock = crate::la::rtc::FileClock::default();
+        let (event, user) = unsafe {
+            trap::resume_io(space, &mut task.context, interval, |ctx| {
+                if !allow_io || !matches!(ctx.regs[11], 63 | 64) {
+                    return false;
+                }
+                let write = ctx.regs[11] == 64;
+                let (fd, ptr, len) = (ctx.regs[4], ctx.regs[5], ctx.regs[6]);
+                // Only ELF/stack pages. VM-backed buffers may need to fault,
+                // break COW or alias a file page. Keep those on the slow path.
+                if len == 0
+                    || len > PAGE_SIZE - ptr % PAGE_SIZE
+                    || task.mapping.private_offset(ptr).is_none()
+                {
+                    return false;
+                }
+                let Some((data, _)) = user_chunk(ptr, !write) else {
+                    return false;
+                };
+                // PLV3 is stopped. The range fits in one task-private page,
+                // disjoint from both the file page pool and the kernel stack.
+                let buf = core::slice::from_raw_parts_mut(data, len);
+                if !fs
+                    .descriptors
+                    .resident_io(fd, buf, write, file_clock.timestamp())
+                {
+                    return false;
+                }
+                ctx.regs[4] = len;
+                true
+            })
+        };
         let trapped_at = constant_clock::ticks();
-        let user = task.context.last_user_ticks();
+        tasks.turns.entered(active, tasks.rt_window.end());
         // Setting up and restoring the trap context used the same hart in PLV0.
         let system = trapped_at.wrapping_sub(entered_at).saturating_sub(user);
         tasks.charge_cpu(active, user, system);
@@ -1651,8 +1688,13 @@ pub(super) fn run(
                 220 => match tasks.fork(args, next_pid, fs.descriptors) {
                     Ok(child) => {
                         forked += 1;
-                        if tasks.slots[active].scheduling.priority == 0
-                            && tasks.active_queue == DispatchQueue::GlobalOrdinary
+                        // A thread joins the ordinary rotation. Handing every
+                        // clone the CPU here would force its creator to wait
+                        // behind every earlier sibling after each successful
+                        // pthread_create. Never restart the creator's slice.
+                        if tasks.slots[child].group != tasks.slots[active].group
+                            && tasks.slots[active].scheduling.priority == 0
+                            && tasks.turns.queue == DispatchQueue::GlobalOrdinary
                         {
                             tasks.switch(
                                 child,
@@ -1691,7 +1733,7 @@ pub(super) fn run(
                     // Preserve only its remaining turn. Re-exec cannot renew it.
                     let first_load = (!task.execed
                         && task.scheduling.priority == 0
-                        && tasks.active_queue == DispatchQueue::GlobalOrdinary)
+                        && tasks.turns.queue == DispatchQueue::GlobalOrdinary)
                         .then(constant_clock::ticks);
                     match task.exec((active, vm), stack_limit, (id, args), space, fs) {
                         Ok(()) => {

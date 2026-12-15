@@ -50,11 +50,6 @@ impl Context {
             user_leave: 0,
         }
     }
-
-    #[cfg(feature = "la-suite")]
-    pub fn last_user_ticks(&self) -> u64 {
-        self.user_leave.wrapping_sub(self.user_enter)
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -93,14 +88,32 @@ pub unsafe fn resume(space: &AddressSpace<'_>, context: &mut Context) -> Trap {
 /// # Safety
 /// Caller must own the context, live user mappings and boot-hart timer, with
 /// kernel interrupts disabled and entry and SP satisfying the user's ABI.
+#[cfg(not(feature = "la-suite"))]
 pub unsafe fn resume_for(
     space: &AddressSpace<'_>,
     context: &mut Context,
     ticks: Option<usize>,
 ) -> Trap {
+    // SAFETY: same entry contract, no in-place syscall completion.
+    unsafe { resume_io(space, context, ticks, |_| false).0 }
+}
+
+/// Keep the original one-shot timer armed for consecutive synchronous I/O.
+/// No cached translation survives a return to the scheduler.
+///
+/// # Safety
+/// As for resume_for. The callback must neither switch tasks nor edit
+/// mappings. It may only complete the syscall at the current PC.
+pub(crate) unsafe fn resume_io(
+    space: &AddressSpace<'_>,
+    context: &mut Context,
+    ticks: Option<usize>,
+    mut complete: impl FnMut(&mut Context) -> bool,
+) -> (Trap, u64) {
+    let mut user = 0u64;
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
     // SAFETY: only the boot hart uses this ASID. Paging setup flushes it
-    // before the first entry. Every trap below clears PGDL and invalidates
+    // before the first entry. Each return to the scheduler clears PGDL and invalidates
     // all translations before the kernel can edit or switch user tables.
     // PLV0 runs in the direct windows between entries. Keep the barriers
     // for new PTEs and instruction fetch, including the NX refill path.
@@ -110,7 +123,19 @@ pub unsafe fn resume_for(
         if let Some(interval) = ticks {
             super::timer::arm(interval);
         }
-        __la_enter(context, if ticks.is_some() { 7 } else { 3 });
+        loop {
+            __la_enter(context, if ticks.is_some() { 7 } else { 3 });
+            user = user.saturating_add(context.user_leave.wrapping_sub(context.user_enter));
+            if context.plv != 3
+                || (context.estat >> 16) & 0x3f != 11
+                || context.estat & super::timer::IRQ != 0
+                || context.pc % PAGE_SIZE >= PAGE_SIZE - 4
+                || !complete(context)
+            {
+                break;
+            }
+            context.pc += 4;
+        }
         if ticks.is_some() {
             super::timer::stop();
         }
@@ -120,10 +145,13 @@ pub unsafe fn resume_for(
             options(nostack)
         );
     }
-    Trap {
-        plv: context.plv,
-        code: (context.estat >> 16) & 0x3f,
-        badv: context.badv,
-        pending: context.estat & 0x1fff,
-    }
+    (
+        Trap {
+            plv: context.plv,
+            code: (context.estat >> 16) & 0x3f,
+            badv: context.badv,
+            pending: context.estat & 0x1fff,
+        },
+        user,
+    )
 }
