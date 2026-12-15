@@ -46,6 +46,8 @@ const PAGE: usize = 4096;
 
 #[repr(align(4096))]
 struct ImagePage([u8; PAGE]);
+static mut COPYOUT_PAGE: ImagePage = ImagePage([0; PAGE]);
+static mut STORE_PAGE: ImagePage = ImagePage([0; PAGE]);
 static mut IMAGE_PAGE: ImagePage = ImagePage([0; PAGE]);
 
 fn protect(addr: usize, bytes: usize, prot: usize) -> isize {
@@ -164,8 +166,33 @@ fn check_sparse_heap() {
     check(sys(215, [base as usize, PAGE * 4, 0, 0, 0, 0]) == 0, 82);
 }
 
+// Repeated child slots must not keep either PLV3 stores or kernel copyout.
+fn check_clean_image() {
+    let store = unsafe { (&raw mut STORE_PAGE.0).cast::<u64>() };
+    let out = unsafe { (&raw mut COPYOUT_PAGE.0).cast::<u64>() };
+    for turn in 0..5 {
+        let child = sys(220, [17, 0, 0, 0, 0, 0]);
+        if child == 0 {
+            check(unsafe { store.read_volatile() } == turn, 83);
+            check(unsafe { out.read_volatile() } == 0, 84);
+            unsafe { store.write_volatile(99) };
+            check(sys(113, [1, out as usize, 0, 0, 0, 0]) == 0, 85);
+            if turn == 1 {
+                unsafe { out.write_volatile(123) };
+                check(unsafe { out.read_volatile() } == 123, 86);
+            }
+            exit(0);
+        }
+        wait_for(child, 0);
+        check(unsafe { out.read_volatile() } == 0, 87);
+        check(unsafe { store.read_volatile() } == turn, 88);
+        unsafe { store.write_volatile(turn + 1) };
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
+    check_clean_image();
     check_deadlines();
     check_sparse_heap();
     check_fork_paths();

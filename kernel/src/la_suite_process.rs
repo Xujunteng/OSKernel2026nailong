@@ -1420,7 +1420,8 @@ pub(super) fn run(
         if event.is_timer() {
             // PC already identifies the interrupted instruction. The common
             // dispatch path wakes due sleepers without advancing that PC.
-        } else if resolve_stack_fault(event.badv, event.code, space)
+        } else if (event.code == 4 && resolve_image_write(event.badv, space))
+            || resolve_stack_fault(event.badv, event.code, space)
             || suite_vm::resolve_fault(event.badv, event.code, space)
         {
             continue; // Retry the instruction using the newly installed leaf.

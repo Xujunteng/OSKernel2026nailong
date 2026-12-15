@@ -28,6 +28,10 @@ fn user_address(backing: NonNull<u8>, bytes: usize) -> Option<u64> {
 }
 
 pub const PAGE_SIZE: usize = 4096;
+/// Software flag on private ELF pages only. Preserve PF_W in the logical
+/// permissions but trap the first user write before the snapshot diverges.
+#[cfg(feature = "la-firstcase")]
+pub(crate) const ELF_CLEAN: u8 = 0x10;
 pub const ECAM: usize = 0x2000_0000;
 pub const PCI_MMIO: usize = 0x4000_0000;
 pub const PCI_MMIO_END: usize = 0x8000_0000;
@@ -197,7 +201,11 @@ impl<'a> AddressSpace<'a> {
                 }
                 *entry = pa
                     | PTE_VALID_USER
-                    | access_bits(access & 4 != 0, access & 2 != 0, access & 1 != 0);
+                    | access_bits(
+                        access & 4 != 0,
+                        access & (2 | ELF_CLEAN) == 2,
+                        access & 1 != 0,
+                    );
                 pa += PAGE_SIZE as u64;
             }
             flags = &flags[count..];
@@ -398,6 +406,24 @@ mod tests {
         vm.clear();
         assert!(!vm.contains_user_page(USER_END - PAGE_SIZE));
         set_user_high_ram(0, 0);
+    }
+
+    #[test]
+    fn tracked_image_traps_first_write_without_changing_read_or_execute() {
+        let mut tables = [const { Table::EMPTY }; 3];
+        let mut vm = space(&mut tables);
+        let pa = NonNull::new(LOW_RAM_START as *mut u8).unwrap();
+        for prot in [2u8, 3, 6, 7] {
+            vm.clear();
+            // No hardware runs and only descriptor bits are inspected here.
+            unsafe { vm.map_image_pages(PAGE_SIZE, pa, &[prot | ELF_CLEAN, prot]) }.unwrap();
+            let tracked = *vm.user_leaf(PAGE_SIZE).unwrap();
+            let ordinary = *vm.user_leaf(2 * PAGE_SIZE).unwrap() - PAGE_SIZE as u64;
+            assert_eq!(ordinary ^ tracked, PTE_DIRTY);
+            vm.protect_user(PAGE_SIZE, prot & 4 != 0, true, prot & 1 != 0)
+                .unwrap();
+            assert_eq!(*vm.user_leaf(PAGE_SIZE).unwrap(), ordinary);
+        }
     }
 
     #[test]

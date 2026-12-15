@@ -217,13 +217,15 @@ pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result
         let fixed = owner < LOW_PROCESSES && group < LOW_PROCESSES;
         let previous = addr_of_mut!(LAST_COPY).replace(fixed.then_some((owner, group)));
         if fixed && previous == Some((owner, group)) {
-            // A permission change in either address space invalidates the
-            // entire match. All writable pages still get a fresh snapshot.
+            // Exec and mprotect invalidate LAST_COPY. Since the last full
+            // snapshot these disjoint slots can diverge on either side, via
+            // PLV3 stores or kernel copyout. A clean pair still matches.
             for (i, &access) in (&*src.flags)[..mapping.used_bytes() / PAGE_SIZE]
                 .iter()
                 .enumerate()
             {
-                if access & 2 != 0 {
+                let both_clean = access & (*dst.flags)[i] & super::ELF_CLEAN != 0;
+                if access & 2 != 0 && !both_clean {
                     let offset = i * PAGE_SIZE;
                     super::copy_private_page(src.image.add(offset), dst.image.add(offset));
                 }
