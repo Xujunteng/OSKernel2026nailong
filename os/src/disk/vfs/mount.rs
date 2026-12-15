@@ -355,7 +355,7 @@ impl FileState {
         let mut name = super::OpenName::EMPTY;
         let node = self.resolve_entry(
             fs,
-            self.processes[self.active].cwd,
+            self.paths[self.fs_index].cwd,
             path,
             true,
             super::ResolveOptions::NONE,
@@ -576,9 +576,9 @@ impl FileState {
     fn instance_busy(&self, id: u32) -> bool {
         self.files.iter().flatten().any(|open| open.mount == id)
             || self
-                .processes
+                .paths
                 .iter()
-                .any(|p| p.pid != 0 && (p.cwd.mount == id || p.root.mount == id))
+                .any(|p| p.users != 0 && (p.cwd.mount == id || p.root.mount == id))
             || self.mapping_refs.iter().any(|r| r.path.mount == id)
             || self.proc.keeps_mount(id)
             || self
@@ -612,7 +612,7 @@ impl FileState {
             let mut path = [0; MAX_PATH];
             let node = self.resolve(
                 fs,
-                self.processes[self.active].cwd,
+                self.paths[self.fs_index].cwd,
                 U::path(target, &mut path)?,
                 true,
             )?;
@@ -630,7 +630,7 @@ impl FileState {
             if flags & MS_REMOUNT != 0 && flags & !(TMPFS_FLAGS | MS_BIND) == 0 {
                 let target = self.resolve(
                     fs,
-                    self.processes[self.active].cwd,
+                    self.paths[self.fs_index].cwd,
                     U::path(target, &mut path)?,
                     true,
                 )?;
@@ -645,7 +645,7 @@ impl FileState {
             if flags & !TMPFS_FLAGS != 0 {
                 return Err(EINVAL);
             }
-            let cwd = self.processes[self.active].cwd;
+            let cwd = self.paths[self.fs_index].cwd;
             let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
             if self.instance_at_root(target.path()).is_none_or(|m| m.bind) {
                 return Err(EINVAL);
@@ -705,7 +705,7 @@ impl FileState {
                 }
                 let source = U::path(source, &mut path)?;
                 let node = self
-                    .resolve(fs, self.processes[self.active].cwd, source, true)
+                    .resolve(fs, self.paths[self.fs_index].cwd, source, true)
                     .map_err(|e| if e == super::ENOENT { ENODEV } else { e })?;
                 if node.mode & 0o170000 != 0o060000 {
                     return Err(-15);
@@ -723,7 +723,7 @@ impl FileState {
                 fat_device = Some(device);
             }
         }
-        let cwd = self.processes[self.active].cwd;
+        let cwd = self.paths[self.fs_index].cwd;
         let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
         if !target.is_directory() {
             return Err(ENOTDIR);
@@ -824,7 +824,7 @@ impl FileState {
             return Err(EINVAL);
         }
         let mut path = [0; MAX_PATH];
-        let cwd = self.processes[self.active].cwd;
+        let cwd = self.paths[self.fs_index].cwd;
         let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
         self.release_instance(target.path())
     }
@@ -928,9 +928,9 @@ impl FileState {
 
     pub(super) fn mount_busy(&self, inside: impl Fn(u32) -> bool) -> bool {
         let process_inside = self
-            .processes
+            .paths
             .iter()
-            .any(|table| table.pid != 0 && (inside(table.cwd.inode) || inside(table.root.inode)));
+            .any(|table| table.users != 0 && (inside(table.cwd.inode) || inside(table.root.inode)));
         let open_inside = self
             .files
             .iter()

@@ -1,34 +1,52 @@
 #!/usr/bin/env python3
-"""Install the historical RV LP64D musl interpreter into a build directory offline."""
+# SPDX-License-Identifier: GPL-3.0-only
+"""Build the supplementary LP64D musl interpreter from pinned sources offline."""
 
 import argparse
 import hashlib
+import os
 from pathlib import Path
-import sys
+import shutil
+import subprocess
+import tarfile
 import tempfile
 
-
 ROOT = Path(__file__).resolve().parents[1]
-LIBC_SHA256 = "0e8d838333fb961d00f40ae687552640f69b98c7225f7d89d782982f4dcd4ac5"
+SOURCE = ROOT / "third_party/musl-rv64"
+VERSION = "musl-b76f37fd5625d038141b52184956fb4b7838e9a5"
+ARCHIVE = SOURCE / (VERSION + ".tar.gz")
+SHA256 = "b65870590770e068c41d6f19d04f65588d52c546360bba78a72d67ac17e62903"
 
 
 def install(destination):
-    source = ROOT / "third_party/musl-rv64/libc.so"
-    data = source.read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != LIBC_SHA256:
-        raise ValueError(f"{source}: expected SHA-256 {LIBC_SHA256}, got {digest}")
-    with tempfile.TemporaryDirectory(dir=destination.parent) as staging:
-        temp = Path(staging) / "libc.so"
-        temp.write_bytes(data)
-        temp.replace(destination)
-    print(source)
+    local = ROOT / ".tools/bin/riscv64-linux-gnu-gcc"
+    cc = os.environ.get("RV_GLIBC_CC") or (
+        str(local) if local.is_file() else "riscv64-linux-gnu-gcc"
+    )
+    compiler = shutil.which(cc)
+    if not compiler:
+        raise SystemExit(f"RV musl needs a Linux cross compiler, set RV_GLIBC_CC (tried {cc})")
+    if hashlib.sha256(ARCHIVE.read_bytes()).hexdigest() != SHA256:
+        raise SystemExit("RV musl source checksum mismatch")
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix="rv-musl-") as tmp:
+        with tarfile.open(ARCHIVE) as archive:
+            archive.extractall(tmp, filter="data")
+        work = Path(tmp) / VERSION
+        with (SOURCE / "clone-arguments.patch").open("rb") as patch:
+            subprocess.run(["patch", "-p1", "--fuzz=0"], cwd=work, stdin=patch, check=True)
+        env = {**os.environ, "CC": str(Path(compiler).absolute()), "LC_ALL": "C",
+               "CFLAGS": "-Os -march=rv64gc -mabi=lp64d",
+               "LDFLAGS": "-Wl,-s,-z,max-page-size=4096"}
+        subprocess.run(["./configure", "--target=riscv64-linux-musl",
+                        "--disable-static", "--disable-gcc-wrapper"],
+                       cwd=work, env=env, check=True)
+        jobs = min(os.cpu_count() or 1, 6)
+        subprocess.run(["make", "-s", f"-j{jobs}", "lib/libc.so"],
+                       cwd=work, env=env, check=True)
+        os.replace(work / "lib/libc.so", destination)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path, help="output ELF in an existing directory")
-    try:
-        install(parser.parse_args().destination)
-    except (OSError, ValueError) as error:
-        sys.exit(f"RV LP64D musl loader: {error}")
+    install(parser.parse_args().destination.resolve())

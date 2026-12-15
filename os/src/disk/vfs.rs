@@ -566,18 +566,26 @@ impl FdTable {
 #[derive(Clone, Copy)]
 struct ProcessFiles {
     pid: usize,
-    // Circular list of processes sharing cwd, root and umask (CLONE_FS).
-    // Singletons have no link. No PID or address-space ownership is implied.
-    fs_next: Option<usize>,
+    fs: usize,
+}
+
+impl ProcessFiles {
+    const EMPTY: Self = Self { pid: 0, fs: 0 };
+}
+
+// Process identity and file tables are independent of CLONE_FS. One user
+// per process (held until its final teardown), plus one per live worker.
+#[derive(Clone, Copy)]
+struct FsPaths {
+    users: usize,
     cwd: PathRef,
     root: PathRef,
     umask: u16,
 }
 
-impl ProcessFiles {
+impl FsPaths {
     const EMPTY: Self = Self {
-        pid: 0,
-        fs_next: None,
+        users: 0,
         cwd: ROOT_PATH,
         root: ROOT_PATH,
         umask: 0o022,
@@ -653,6 +661,8 @@ pub(crate) struct FileState {
     pub(crate) credentials: Credentials,
     workspace: Option<&'static str>,
     processes: [ProcessFiles; MAX_FILE_TABLES],
+    paths: [FsPaths; fd_table::TASKS],
+    fs_index: usize,
     tasks: [fd_table::TaskFiles; fd_table::TASKS],
     tables: [fd_table::SharedTable; fd_table::TASKS],
     current: usize,
@@ -694,6 +704,8 @@ impl FileState {
         Self {
             credentials: Credentials::ROOT,
             processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
+            paths: [FsPaths::EMPTY; fd_table::TASKS],
+            fs_index: 0,
             tasks: [fd_table::TaskFiles::EMPTY; fd_table::TASKS],
             tables: [const { fd_table::SharedTable::EMPTY }; fd_table::TASKS],
             current: 0,
@@ -1004,7 +1016,10 @@ impl FileState {
             ((u32::from(self.slot_generations[0]) + 1) % procfs::FD_GENERATIONS) as u8;
         self.active = 0;
         self.processes[0].pid = UNBOUND_PID;
-        self.processes[0].cwd = PathRef {
+        self.paths.fill(FsPaths::EMPTY);
+        self.fs_index = 0;
+        self.paths[0].users = 1;
+        self.paths[0].cwd = PathRef {
             inode: cwd,
             mount: 1,
         };
@@ -1033,28 +1048,15 @@ impl FileState {
         self.close_active_process();
     }
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-    pub(crate) fn share_fs(&mut self, child: usize) {
-        let slot = self
-            .processes
-            .iter()
-            .position(|p| p.pid == child)
-            .expect("new clone");
-        let next = self.processes[self.active].fs_next.replace(slot);
-        self.processes[slot].fs_next = Some(next.unwrap_or(self.active));
-    }
-
-    fn publish_fs(&mut self) {
-        let context = self.processes[self.active];
-        let Some(mut index) = context.fs_next else {
-            return;
-        };
-        while index != self.active {
-            let peer = &mut self.processes[index];
-            peer.cwd = context.cwd;
-            peer.root = context.root;
-            peer.umask = context.umask;
-            index = peer.fs_next.expect("linked FS context");
+    fn release_paths(&mut self, slot: usize) {
+        self.paths[slot].users -= 1;
+        if self.paths[slot].users == 0 {
+            let FsPaths { cwd, root, .. } = self.paths[slot];
+            self.paths[slot] = FsPaths::EMPTY;
+            self.collect(cwd.inode);
+            self.collect(root.inode);
+            self.release_detached(cwd.mount);
+            self.release_detached(root.mount);
         }
     }
 
@@ -1063,14 +1065,7 @@ impl FileState {
         self.cancel_fifo_process(pid);
         self.record_locks.discard_waiters(pid);
         self.release_process_tables();
-        let ProcessFiles { cwd, root, .. } = self.processes[self.active];
-        if let Some(next) = self.processes[self.active].fs_next {
-            let mut prev = next;
-            while self.processes[prev].fs_next != Some(self.active) {
-                prev = self.processes[prev].fs_next.expect("linked FS context");
-            }
-            self.processes[prev].fs_next = (prev != next).then_some(next);
-        }
+        let paths = self.processes[self.active].fs;
         self.processes[self.active] = ProcessFiles::EMPTY;
         self.slot_generations[self.active] =
             ((u32::from(self.slot_generations[self.active]) + 1) % procfs::FD_GENERATIONS) as u8;
@@ -1078,10 +1073,7 @@ impl FileState {
             self.collect_dentry(exe.entry, exe.inode);
             self.release_detached(exe.mount);
         }
-        self.collect(cwd.inode);
-        self.collect(root.inode);
-        self.release_detached(cwd.mount);
-        self.release_detached(root.mount);
+        self.release_paths(paths);
     }
 
     /// Resolve against this process's cwd and read the complete image without
@@ -1105,7 +1097,7 @@ impl FileState {
         output: &mut [u8],
         cached: &mut Option<(u32, usize)>,
     ) -> Result<usize> {
-        let file = self.resolve(fs, self.processes[self.active].cwd, path, true)?;
+        let file = self.resolve(fs, self.paths[self.fs_index].cwd, path, true)?;
         if !file.is_file()
             || self.require(file.meta, Access::Filesystem, 1).is_err()
             || self.mount_flags(file.mount) & mount::MS_NOEXEC != 0
@@ -1476,8 +1468,7 @@ impl FileState {
             88 => self.set_times::<U, R>(fs, a, b, c, d),
             166 => {
                 let prior =
-                    core::mem::replace(&mut self.processes[self.active].umask, a as u16 & 0o777);
-                self.publish_fs();
+                    core::mem::replace(&mut self.paths[self.fs_index].umask, a as u16 & 0o777);
                 Ok(usize::from(prior))
             }
             199 => self.socket_pair::<U>(a as u32, b as u32 as usize, c as u32, d),
@@ -2266,7 +2257,7 @@ impl FileState {
 
     fn base<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize, path: &str) -> Result<PathRef> {
         if path.starts_with('/') {
-            return Ok(self.processes[self.active].root);
+            return Ok(self.paths[self.fs_index].root);
         }
         self.dirfd_inode(fs, fd)
     }
@@ -2515,7 +2506,7 @@ impl FileState {
         };
         let meta = self.resolve_entry(
             fs,
-            self.processes[self.active].cwd,
+            self.paths[self.fs_index].cwd,
             path,
             true,
             ResolveOptions::NONE,
@@ -2561,7 +2552,7 @@ impl FileState {
         let root_inode = if in_root {
             options.anchor
         } else {
-            self.processes[self.active].root
+            self.paths[self.fs_index].root
         };
         let start_fs = no_xdev.then_some(options.anchor.mount);
         if beneath && path.starts_with('/') {
@@ -2903,9 +2894,9 @@ impl FileState {
             && self.ram.borrow().unlinked(inode)
             && !self.proc.keeps_image(|image| image == inode)
             && !self
-                .processes
+                .paths
                 .iter()
-                .any(|p| p.pid != 0 && (p.cwd.inode == inode || p.root.inode == inode))
+                .any(|p| p.users != 0 && (p.cwd.inode == inode || p.root.inode == inode))
             && !self
                 .files
                 .iter()
@@ -2948,7 +2939,7 @@ impl FileState {
         {
             mode &= !0o2000;
         }
-        (mode & !self.processes[self.active].umask, gid)
+        (mode & !self.paths[self.fs_index].umask, gid)
     }
 
     fn assign_owner(&self, inode: u32, gid: u32) {
@@ -3461,7 +3452,7 @@ impl FileState {
 
     fn dirfd_inode<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<PathRef> {
         if fd as isize == AT_FDCWD {
-            return Ok(self.processes[self.active].cwd);
+            return Ok(self.paths[self.fs_index].cwd);
         }
         let file = self.open_file(fd)?.1;
         match file.object {
@@ -3829,14 +3820,13 @@ impl FileState {
     fn chdir<U: User, R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, ptr: usize) -> Result<usize> {
         let mut path = [0; MAX_PATH];
         let path = U::path(ptr, &mut path)?;
-        let meta = self.resolve(fs, self.processes[self.active].cwd, path, true)?;
+        let meta = self.resolve(fs, self.paths[self.fs_index].cwd, path, true)?;
         if !meta.is_directory() {
             return Err(ENOTDIR);
         }
         self.search(meta.meta, Access::Filesystem)?;
-        let old = self.processes[self.active].cwd;
-        self.processes[self.active].cwd = meta.path();
-        self.publish_fs();
+        let old = self.paths[self.fs_index].cwd;
+        self.paths[self.fs_index].cwd = meta.path();
         self.collect(old.inode);
         self.release_detached(old.mount);
         Ok(0)
@@ -3852,12 +3842,11 @@ impl FileState {
             return Err(ENOTDIR);
         }
         self.search(meta, Access::Filesystem)?;
-        let old = self.processes[self.active].cwd;
-        self.processes[self.active].cwd = PathRef {
+        let old = self.paths[self.fs_index].cwd;
+        self.paths[self.fs_index].cwd = PathRef {
             inode,
             mount: file.mount,
         };
-        self.publish_fs();
         self.collect(old.inode);
         self.release_detached(old.mount);
         Ok(0)
@@ -3866,8 +3855,8 @@ impl FileState {
     fn chroot<U: User, R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, ptr: usize) -> Result<usize> {
         let mut path = [0; MAX_PATH];
         let path = U::path(ptr, &mut path)?;
-        let table = self.active;
-        let directory = self.resolve(fs, self.processes[table].cwd, path, true)?;
+        let table = self.fs_index;
+        let directory = self.resolve(fs, self.paths[table].cwd, path, true)?;
         if !directory.is_directory() {
             return Err(ENOTDIR);
         }
@@ -3878,8 +3867,7 @@ impl FileState {
         {
             return Err(-1);
         }
-        let old_root = core::mem::replace(&mut self.processes[table].root, directory.path());
-        self.publish_fs();
+        let old_root = core::mem::replace(&mut self.paths[table].root, directory.path());
         self.collect(old_root.inode);
         self.release_detached(old_root.mount);
         Ok(0)
@@ -3892,8 +3880,8 @@ impl FileState {
         capacity: usize,
     ) -> Result<usize> {
         let mut result = [0; MAX_PATH];
-        let cwd = self.processes[self.active].cwd;
-        let root = self.processes[self.active].root;
+        let cwd = self.paths[self.fs_index].cwd;
+        let root = self.paths[self.fs_index].root;
         if cwd.inode >= FIRST_INODE && self.ram.borrow().unlinked(cwd.inode) {
             return Err(ENOENT);
         }
@@ -4765,7 +4753,7 @@ impl FileState {
             inode,
             mount: file.mount,
         };
-        let parent_override = if at == self.processes[self.active].root {
+        let parent_override = if at == self.paths[self.fs_index].root {
             Some(inode)
         } else if self.instance_at_root(at).is_some() {
             Some(self.walk(fs, at, b"..")?.inode)
@@ -5330,7 +5318,7 @@ impl FileState {
 
     fn empty_path_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Located> {
         if fd as isize == AT_FDCWD {
-            return self.located(fs, self.processes[self.active].cwd);
+            return self.located(fs, self.paths[self.fs_index].cwd);
         }
         self.fd_metadata(fs, fd)
     }

@@ -4908,7 +4908,7 @@ fn close_range_obeys_fd_flags_sharing_and_final_close() {
     assert_eq!(call(&mut files, 436, [event, max, max, 0, 0, 0]), -22);
     assert_eq!(call(&mut files, 436, [max, max, 0, 0, 0, 0]), 0);
 
-    files.clone_files(10, 10, 12, true, true).unwrap();
+    files.clone_files(10, 10, 12, true, true, true).unwrap();
     files.select_task(10, 12).unwrap();
     assert_eq!(call(&mut files, 436, [event, notify, 6, 0, 0, 0]), 0);
     assert_eq!(call(&mut files, 25, [event, 1, 0, 0, 0, 0]), 1);
@@ -5715,6 +5715,40 @@ fn high_fd_operations_dup_fcntl_close_range_procfs_poll_select_epoll_and_rlimit(
 }
 
 #[test]
+fn worker_fs_context_survives_its_creator_without_affecting_the_leader() {
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let mut mask = |f: &mut vfs::FileState, value| {
+        f.syscall::<HostUser, _>(&mut fs, 166, [value, 0, 0, 0, 0, 0])
+    };
+    assert_eq!(mask(&mut f, 0o027), 0o022);
+    // Share fds, but copy the directory state and creation mask.
+    f.clone_files(10, 10, 11, true, true, false).unwrap();
+    f.select_task(10, 11).unwrap();
+    assert_eq!(mask(&mut f, 0o077), 0o027);
+    f.clone_files(10, 11, 12, true, false, true).unwrap();
+    f.clone_files(10, 11, 13, false, false, true).unwrap();
+    f.exit_task(11);
+    f.select_process(13).unwrap();
+    assert_eq!(mask(&mut f, 0o037), 0o077);
+    f.select_task(10, 12).unwrap();
+    assert_eq!(mask(&mut f, 0o007), 0o037);
+    f.select_process(10).unwrap();
+    assert_eq!(mask(&mut f, 0o022), 0o027);
+    f.exit_process(10);
+    f.select_process(13).unwrap();
+    assert_eq!(mask(&mut f, 0o002), 0o007);
+    for _ in 0..1024 {
+        f.clone_files(13, 13, 14, true, true, false).unwrap();
+        f.exit_task(14);
+    }
+    f.exit_process(13);
+}
+
+#[test]
 fn shared_files_release_only_the_last_holder_and_isolate_detached_waiters() {
     use vfs::User;
     let mut image = sample();
@@ -5726,7 +5760,7 @@ fn shared_files_release_only_the_last_holder_and_isolate_detached_waiters() {
         f.syscall::<HostUser, _>(&mut fs, id, [a, b, c, 0, 0, 0])
     };
     assert_eq!(call(&mut f, 59, 0, 0, 0), 0);
-    f.clone_files(10, 10, 11, false, true).unwrap();
+    f.clone_files(10, 10, 11, false, true, false).unwrap();
     let mut wait = f.local_fd_wait();
     f.select_process(11).unwrap();
     // Invalid ranges must not detach or change the table.
@@ -5748,12 +5782,12 @@ fn shared_files_release_only_the_last_holder_and_isolate_detached_waiters() {
     assert!(!wait.changed(&f));
     f.exit_process(11);
     f.select_process(10).unwrap();
-    f.clone_files(10, 10, 12, true, true).unwrap();
+    f.clone_files(10, 10, 12, true, true, true).unwrap();
     f.exit_task(10);
     f.select_task(10, 12).unwrap();
     assert_eq!(call(&mut f, 25, 1000, 1, 0), 0);
     // Keep a separate reader while the last owner of the shared writer exits.
-    f.clone_files(10, 12, 13, false, false).unwrap();
+    f.clone_files(10, 12, 13, false, false, false).unwrap();
     f.select_process(13).unwrap();
     assert_eq!(call(&mut f, 57, 4, 0, 0), 0);
     HostUser::store(128, &[232, 3, 0, 0, 1, 0, 0, 0]).unwrap();
@@ -5763,7 +5797,7 @@ fn shared_files_release_only_the_last_holder_and_isolate_detached_waiters() {
     assert_eq!(call(&mut f, 63, 1000, 64, 1), 0);
     // Reuse one process slot more times than the pool has slots.
     for _ in 0..150 {
-        f.clone_files(13, 13, 10, false, true).unwrap();
+        f.clone_files(13, 13, 10, false, true, false).unwrap();
         f.exit_process(10);
     }
     f.select_process(13).unwrap();
@@ -5790,7 +5824,7 @@ fn posix_record_locks_follow_shared_and_detached_file_tables() {
         f.syscall::<HostUser, _>(fs, 25, [3, 6, 128, 0, 0, 0])
     };
     assert_eq!(lock(&mut f, &mut fs), 0);
-    f.clone_files(10, 10, 11, false, true).unwrap();
+    f.clone_files(10, 10, 11, false, true, false).unwrap();
     f.select_process(11).unwrap();
     assert_eq!(lock(&mut f, &mut fs), 0);
     assert_eq!(
@@ -8494,7 +8528,7 @@ fn wait_does_not_follow_reused_process_slot() {
     assert!(!live.changed(&f));
     f.select_process(4).unwrap();
     // Another task still shares this table and must retry on fd invalidation.
-    f.clone_files(4, 4, 5, true, true).unwrap();
+    f.clone_files(4, 4, 5, true, true, true).unwrap();
     let before = f.pipe_generation();
     assert_eq!(
         f.syscall::<HostUser, _>(&mut fs, 57, [1023, 0, 0, 0, 0, 0]),

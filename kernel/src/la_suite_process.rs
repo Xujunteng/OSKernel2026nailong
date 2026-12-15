@@ -103,6 +103,9 @@ struct Task {
     group: usize,
     // Processes may share an image without sharing a thread group.
     vm: usize,
+    // PID of the initial member, unique within a VM even if its slot is reused.
+    // A shared VM alone does not imply shared signal dispositions.
+    sighand: usize,
     sid: i32,
     pgid: i32,
     execed: bool,
@@ -140,6 +143,7 @@ impl Task {
         socket_wait: None,
         group: 0,
         vm: 0,
+        sighand: 0,
         sid: 1, // New suite jobs inherit the supervisor’s session and process group.
         pgid: 1,
         execed: false,
@@ -720,14 +724,16 @@ impl<'a> Tasks<'a> {
         next_pid: &mut usize,
         fs: &mut crate::vfs::FileState,
     ) -> Result<usize, isize> {
+        const CLONE_PARENT: usize = 0x8000;
         const CLONE_FILES: usize = 0x400;
-        const THREAD: usize = 0x100 | 0x200 | 0x800 | 0x10000;
+        const THREAD: usize = 0x100 | 0x800 | 0x10000;
         const SETTLS: usize = 0x80000;
         const PARENT_SETTID: usize = 0x100000;
         let extra =
             CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SETTLS | PARENT_SETTID | CLONE_FILES;
-        let thread =
-            args[0] & THREAD == THREAD && args[0] & !(THREAD | extra | 0x40000 | 0x400000) == 0;
+        let thread = args[0] & THREAD == THREAD
+            && matches!(args[0] & 0xff, 0 | SIGCHLD)
+            && args[0] & !(THREAD | CLONE_FS | extra | 0x40000 | 0x400000 | 0xff) == 0;
         const CLONE_VM: usize = 0x100;
         const CLONE_VFORK: usize = 0x4000;
         let vfork = args[0] == (CLONE_VM | CLONE_VFORK | SIGCHLD);
@@ -744,8 +750,9 @@ impl<'a> Tasks<'a> {
         }
         const CLONE_FS: usize = 0x200;
         const CLONE_SIGHAND: usize = 0x800;
-        let shared = args[0] & !(CLONE_FILES | CLONE_FS) == (CLONE_VM | CLONE_SIGHAND | SIGCHLD);
-        if !thread && !vfork && !shared && args[0] & !extra != SIGCHLD {
+        let process_opts = extra | CLONE_PARENT;
+        let shared = args[0] & !(process_opts | CLONE_FS | CLONE_SIGHAND) == (CLONE_VM | SIGCHLD);
+        if !thread && !vfork && !shared && args[0] & !process_opts != SIGCHLD {
             return Err(-22);
         }
         let sp = args[1];
@@ -792,6 +799,7 @@ impl<'a> Tasks<'a> {
         let parent = self.slots[group].id.pid;
         let parent_tid = self.slots[self.active].id.pid;
         let share_files = args[0] & CLONE_FILES != 0;
+        let share_fs = args[0] & CLONE_FS != 0;
         let parent_vm = self.slots[group].vm;
         let vm = if thread || shared || vfork {
             parent_vm
@@ -799,20 +807,19 @@ impl<'a> Tasks<'a> {
             self.vacant_vm(child)?
         };
         if thread {
-            fs.clone_files(parent, parent_tid, pid, true, share_files)?;
+            fs.clone_files(parent, parent_tid, pid, true, share_files, share_fs)?;
         } else {
             if vfork || shared {
-                fs.clone_files(parent, parent_tid, pid, false, share_files)?;
-                if args[0] & CLONE_FS != 0 {
-                    fs.share_fs(pid);
-                }
+                fs.clone_files(parent, parent_tid, pid, false, share_files, share_fs)?;
             } else {
                 let tids = suite_vm::fork_tid_pages(
                     (args[0] & PARENT_SETTID != 0).then_some(args[2]),
                     (args[0] & CLONE_CHILD_SETTID != 0).then_some(child_tid),
                 )?;
                 image_pool::fork(parent_vm, vm, &self.slots[group].mapping)?;
-                if let Err(error) = fs.clone_files(parent, parent_tid, pid, false, share_files) {
+                if let Err(error) =
+                    fs.clone_files(parent, parent_tid, pid, false, share_files, share_fs)
+                {
                     image_pool::release(vm);
                     return Err(error);
                 }
@@ -830,8 +837,12 @@ impl<'a> Tasks<'a> {
             if thread {
                 fs.exit_task(pid);
             } else {
-                suite_vm::discard_fork(vm, fs);
-                image_pool::release(vm);
+                // A VM-only clone can request a parent TID write too. Its
+                // address space still belongs to the caller on rollback.
+                if !shared {
+                    suite_vm::discard_fork(vm, fs);
+                    image_pool::release(vm);
+                }
                 fs.exit_process(pid);
             }
             fs.select_task(parent, parent_tid)?;
@@ -848,6 +859,9 @@ impl<'a> Tasks<'a> {
             ..self.slots[self.active]
         };
         task.vm = vm;
+        if args[0] & CLONE_SIGHAND == 0 {
+            task.sighand = pid;
+        }
         if thread || shared {
             // CLONE_VM without CLONE_VFORK clears the inherited alternate stack.
             task.altstack = AltStack::DISABLED;
@@ -885,7 +899,9 @@ impl<'a> Tasks<'a> {
         }
         task.id = ProcessIdentity {
             pid,
-            parent_pid: if thread {
+            // Parent identity drives wait and SIGCHLD. Timeout accounting
+            // below deliberately follows the creator across reparenting.
+            parent_pid: if thread || args[0] & CLONE_PARENT != 0 {
                 self.slots[group].id.parent_pid
             } else {
                 parent

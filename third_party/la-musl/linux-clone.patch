@@ -1,0 +1,28 @@
+--- a/src/linux/clone.c
++++ b/src/linux/clone.c
+@@ -31,2 +31,12 @@
+-	/* Flags that produce an invalid thread/TLS state are disallowed. */
+-	int badflags = CLONE_THREAD | CLONE_SETTLS | CLONE_CHILD_CLEARTID;
++	/* Raw thread callbacks use the existing CLONE_VM trampoline. Like
++	 * other VM-sharing children they have no independent musl TLS and
++	 * must not use pthread or other thread-state-dependent libc APIs. */
++	int required = CLONE_VM | CLONE_SIGHAND;
++	if (!func || !stack || (flags & CLONE_SETTLS))
++		return __syscall_ret(-EINVAL);
++	if (flags & CLONE_THREAD) {
++		if ((flags & required) != required)
++			return __syscall_ret(-EINVAL);
++	} else if (flags & CLONE_CHILD_CLEARTID) {
++		return __syscall_ret(-EINVAL);
++	}
+@@ -34,3 +44 @@
+-	if ((flags & badflags) || !stack)
+-		return __syscall_ret(-EINVAL);
+-
++	int child_tid = flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID);
+@@ -38 +46 @@
+-	if (flags & (CLONE_PIDFD | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID))
++	if (child_tid || (flags & (CLONE_PIDFD | CLONE_PARENT_SETTID)))
+@@ -40 +48 @@
+-	if (flags & CLONE_CHILD_SETTID) {
++	if (child_tid) {

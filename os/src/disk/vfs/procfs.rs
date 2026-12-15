@@ -1059,7 +1059,9 @@ impl FileState {
                 .or_else(|| mounts_pid(inode))
                 .and_then(|pid| self.process_table_for_pid(pid))
         };
-        table.map_or(super::ROOT_PATH, |index| self.processes[index].root)
+        table.map_or(super::ROOT_PATH, |index| {
+            self.paths[self.processes[index].fs].root
+        })
     }
 
     pub(super) fn proc_directory_target(&self, inode: u32) -> Result<Option<super::PathRef>> {
@@ -1069,7 +1071,7 @@ impl FileState {
             _ => return Ok(None),
         };
         let table = self.process_table_for_pid(pid).ok_or(ENOENT)?;
-        let process = &self.processes[table];
+        let process = &self.paths[self.processes[table].fs];
         Ok(Some(if is_root { process.root } else { process.cwd }))
     }
 
@@ -1081,7 +1083,7 @@ impl FileState {
         output: &mut [u8],
     ) -> Result<usize> {
         let mut path = [0; MAX_PATH];
-        let root = self.processes[self.active].root;
+        let root = self.paths[self.fs_index].root;
         let (start, _) = self.directory_path_from(fs, directory, root, &mut path, true)?;
         format_path_maybe_deleted(
             &path[start..path.len() - 1],
@@ -1479,7 +1481,7 @@ impl FileState {
             let (start, visible) = self.directory_path_from(
                 fs,
                 at,
-                detached.map_or(self.processes[self.active].root, |m| super::PathRef {
+                detached.map_or(self.paths[self.fs_index].root, |m| super::PathRef {
                     inode: m.root,
                     mount,
                 }),

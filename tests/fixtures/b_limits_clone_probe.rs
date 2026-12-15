@@ -4,7 +4,7 @@
 #![no_main]
 
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
 
 fn sys(id: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
     let result;
@@ -36,6 +36,8 @@ fn check(ok: bool, step: usize) {
     }
 }
 
+static MODE: AtomicUsize = AtomicUsize::new(0);
+static TID: AtomicI32 = AtomicI32::new(-1);
 static SHARED: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "riscv64")]
 global_asm!(
@@ -82,6 +84,23 @@ fn wait(pid: isize) {
 #[unsafe(no_mangle)]
 extern "C" fn shared_child() -> ! {
     let parent = SHARED.load(SeqCst);
+    let mode = MODE.load(SeqCst);
+    if mode == 1 {
+        check(TID.load(SeqCst) as isize == sys(172, [0; 6]), 31);
+        let ignore = [1usize, 0, 0];
+        check(
+            sys(134, [10, ignore.as_ptr() as usize, 0, 8, 0, 0]) == 0,
+            32,
+        );
+        SHARED.store(1, SeqCst);
+        finish(93, 0);
+    }
+    if mode == 2 {
+        check(sys(172, [0; 6]) == parent as isize, 33);
+        check(mask(0o077) == 0o022, 34);
+        SHARED.store(2, SeqCst);
+        finish(93, 0);
+    }
     check(
         sys(173, [0; 6]) == parent as isize && sys(172, [0; 6]) != parent as isize,
         21,
@@ -102,6 +121,66 @@ extern "C" fn shared_child() -> ! {
     finish(93, 0)
 }
 
+fn clone_ownership(me: usize, sp: usize) {
+    // The creator cannot wait for its new sibling. Our task must reap both.
+    let creator = sys(220, [17, 0, 0, 0, 0, 0]);
+    if creator == 0 {
+        let peer = sys(220, [0x8000 | 17, 0, 0, 0, 0, 0]);
+        if peer == 0 {
+            check(sys(173, [0; 6]) == me as isize, 35);
+            finish(93, 0);
+        }
+        check(
+            peer > 0 && sys(260, [peer as usize, 0, 1, 0, 0, 0]) == -10,
+            36,
+        );
+        finish(93, 0);
+    }
+    wait(creator);
+    let mut status = -1i32;
+    check(
+        sys(260, [usize::MAX, (&raw mut status) as usize, 0, 0, 0, 0]) > 0 && status == 0,
+        37,
+    );
+    // CLONE_VM with parent TID publication but private signal dispositions.
+    MODE.store(1, SeqCst);
+    check(sys(220, [0x100111, sp, usize::MAX, 0, 0, 0]) == -14, 38);
+    // SAFETY: each previous child has exited before the stack is reused.
+    let pid = unsafe { spawn(0x100111, sp, TID.as_ptr() as usize, 0, 0) };
+    wait(pid);
+    check(
+        SHARED.load(SeqCst) == 1 && TID.load(SeqCst) as isize == pid,
+        39,
+    );
+    let mut action = [usize::MAX; 3];
+    check(
+        sys(134, [10, 0, action.as_mut_ptr() as usize, 8, 0, 0]) == 0 && action[0] == 0,
+        40,
+    );
+    // CLONE_THREAD without CLONE_FS: wait for the kernel's clear-TID store.
+    SHARED.store(me, SeqCst);
+    MODE.store(2, SeqCst);
+    TID.store(-1, SeqCst);
+    // SAFETY: stack and child TID word remain live through thread exit.
+    let worker = unsafe { spawn(0x210911, sp, 0, 0, TID.as_ptr() as usize) };
+    check(worker > 0, 41);
+    let timeout = [2usize, 0];
+    let ret = sys(
+        98,
+        [
+            TID.as_ptr() as usize,
+            0,
+            u32::MAX as usize,
+            timeout.as_ptr() as usize,
+            0,
+            0,
+        ],
+    );
+    check(matches!(ret, 0 | -11) && TID.load(SeqCst) == 0, 42);
+    check(SHARED.load(SeqCst) == 2 && mask(0o022) == 0o022, 43);
+    check(sys(260, [worker as usize, 0, 1, 0, 0, 0]) == -10, 44);
+}
+
 fn set_limit(cur: usize, max: usize) -> isize {
     let values = [cur, max];
     sys(164, [6, values.as_ptr() as usize, 0, 0, 0, 0])
@@ -120,6 +199,7 @@ extern "C" fn _start() -> ! {
     check(SHARED.load(SeqCst) == 0 && mask(0o022) == 0o077, 2);
     check(sys(25, [2, 1, 0, 0, 0, 0]) >= 0, 3);
     check(sys(220, [0x811, 0, 0, 0, 0, 0]) == -22, 4);
+    clone_ownership(me, stack as usize + 16384);
     check(set_limit(1, 1) == 0 && set_limit(2, 2) == 0, 5);
     let unpriv = sys(220, [17, 0, 0, 0, 0, 0]);
     if unpriv == 0 {

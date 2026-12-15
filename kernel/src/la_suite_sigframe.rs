@@ -189,11 +189,13 @@ impl Tasks<'_> {
     // dispositions. A vfork child borrows memory but copies dispositions.
     pub(super) fn publish_handler(&mut self, group: usize, sig: usize) {
         let vm = self.slots[group].vm;
-        let borrowed = self.slots[group].vfork_parent.is_some();
+        let sighand = self.slots[group].sighand;
         let action = self.actions[group].0[sig - 1];
         let bit = 1u64 << (sig - 1);
         for peer in self.slots.iter_mut().filter(|t| t.state.is_live()) {
-            if peer.group != group && (borrowed || peer.vfork_parent.is_some() || peer.vm != vm) {
+            // exec separates a still-shared VM. An ordinary fork, vfork,
+            // or CLONE_VM without CLONE_SIGHAND creates a new handler set.
+            if peer.vm != vm || peer.sighand != sighand {
                 continue;
             }
             self.actions[peer.group].0[sig - 1] = action;

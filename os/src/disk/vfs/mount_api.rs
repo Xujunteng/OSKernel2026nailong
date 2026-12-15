@@ -110,7 +110,7 @@ impl FileState {
             }
             if fd as isize == AT_FDCWD {
                 return Ok((
-                    self.located(fs, self.processes[self.active].cwd)?,
+                    self.located(fs, self.paths[self.fs_index].cwd)?,
                     OpenName::EMPTY,
                 ));
             }

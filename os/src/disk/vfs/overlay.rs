@@ -1181,7 +1181,7 @@ impl FileState {
             return Err(ENOSPC);
         }
         let parsed = parse_overlay_options(options)?;
-        let cwd = self.processes[self.active].cwd;
+        let cwd = self.paths[self.fs_index].cwd;
         let lower_meta = self.resolve(fs, cwd, parsed.lower, true)?;
         let upper_meta = self.resolve(fs, cwd, parsed.upper, true)?;
         let work_meta = self.resolve(fs, cwd, parsed.work, true)?;
@@ -1438,9 +1438,9 @@ impl FileState {
             || self.proc.keeps_image(|image| image == inode)
             || self.inotifies.watches_inode(inode)
             || self
-                .processes
+                .paths
                 .iter()
-                .any(|p| p.pid != 0 && (p.cwd.inode == inode || p.root.inode == inode))
+                .any(|p| p.users != 0 && (p.cwd.inode == inode || p.root.inode == inode))
             || self
                 .files
                 .iter()
@@ -1487,9 +1487,9 @@ impl FileState {
                         .any(|m| m.root == ino || m.covered.inode == ino)
                     || self.proc.keeps_image(|image| image == ino)
                     || self
-                        .processes
+                        .paths
                         .iter()
-                        .any(|p| p.pid != 0 && (p.cwd.inode == ino || p.root.inode == ino))
+                        .any(|p| p.users != 0 && (p.cwd.inode == ino || p.root.inode == ino))
                     || self
                         .files
                         .iter()
