@@ -2511,6 +2511,16 @@ impl FileState {
         )
     }
 
+    // The same process slots pin /proc/PID/exe and its ELF interpreter.
+    // Compare the underlying inode, including through renamed and hard links.
+    // No new reference count is needed across fork, re-exec or last exit.
+    fn check_image_write(&self, inode: u32) -> Result<()> {
+        if self.proc.keeps_image(|image| image == inode) {
+            return Err(-26); // ETXTBSY
+        }
+        Ok(())
+    }
+
     fn check_exec_writers<R: ReadAt>(&self, fs: &Ext4<'_, R>, inode: u32) -> Result<()> {
         // The EXT4 backing is immutable. For writable nodes use the global
         // open descriptions: fork and dup keep a writer until the last close.
@@ -3265,6 +3275,7 @@ impl FileState {
         }
         self.check_mount_write(meta.mount)?;
         self.require(meta.meta, Access::Filesystem, 2)?;
+        self.check_image_write(meta.inode)?;
         self.break_lease::<U>(meta.inode, true, false)?;
         self.resize_node::<U, R>(fs, meta.inode, size as u64)?;
         Ok(0)
@@ -3289,6 +3300,7 @@ impl FileState {
             return Err(EINVAL);
         }
         self.check_mount_write(file.mount)?;
+        self.check_image_write(inode)?;
         self.resize_node::<U, R>(fs, inode, size as u64)?;
         Ok(0)
     }
@@ -3853,6 +3865,10 @@ impl FileState {
         if flags & (3 | O_TRUNC) != 0 {
             self.check_mount_write(file.mount)?;
             self.check_tmpfs_writable(file.inode)?;
+            // Deny before truncation, lease breaking or overlay copy-up.
+            if !created && file.is_file() {
+                self.check_image_write(file.inode)?;
+            }
             if !created && file.inode >= FIRST_INODE {
                 let fs_flags = self.ram.borrow().fs_flags(file.inode).unwrap_or(0);
                 if fs_flags & ram::FS_IMMUTABLE_FL != 0 {

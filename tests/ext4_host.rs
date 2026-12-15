@@ -681,6 +681,64 @@ fn fork_inherits_offsets_but_keeps_separate_fd_tables() {
 }
 
 #[test]
+fn live_images_block_writes_through_aliases_until_last_exit_or_exec() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(41).unwrap();
+    let cwd = -100isize as usize;
+    macro_rules! sys {
+        ($id:expr,$a:expr,$b:expr,$c:expr,$d:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $id, [$a, $b, $c, $d, 0, 0])
+        };
+    }
+    for (ptr, path) in [
+        (0, b"/tmp/prog\0".as_slice()),
+        (32, b"/tmp/ld\0"),
+        (64, b"/tmp/next\0"),
+    ] {
+        HostUser::store(ptr, path).unwrap();
+        assert_eq!(sys!(56, cwd, ptr, 0o101, 0o755), 3);
+        assert_eq!(sys!(64, 3, ptr, 4, 0), 4);
+        assert_eq!(sys!(57, 3, 0, 0, 0), 0);
+    }
+    HostUser::store(96, b"/tmp/alias\0").unwrap();
+    HostUser::store(128, b"/tmp/moved\0").unwrap();
+    assert_eq!(sys!(37, cwd, 0, cwd, 96), 0);
+    let exe = files.exec_identity(&mut fs, "/tmp/prog").unwrap();
+    let ld = files.exec_identity(&mut fs, "/tmp/ld").unwrap();
+    let next = files.exec_identity(&mut fs, "/tmp/next").unwrap();
+    files.set_exec_identity(exe, Some(ld));
+    files.fork_process(41, 52).unwrap();
+    files.select_process(41).unwrap();
+    files.set_exec_identity(next, None);
+    assert_eq!(sys!(38, cwd, 0, cwd, 128), 0);
+    for ptr in [96, 128, 32] {
+        for mode in [1, 2, 0o1000, 0o1101] {
+            assert_eq!(sys!(56, cwd, ptr, mode, 0o755), -26);
+        }
+        assert_eq!(sys!(45, ptr, 0, 0, 0), -26);
+        assert_eq!(sys!(56, cwd, ptr, 0, 0), 3);
+        assert_eq!(sys!(62, 3, 0, 2, 0), 4);
+        assert_eq!(sys!(57, 3, 0, 0, 0), 0);
+    }
+    // The vacated pathname can name a fresh object.
+    assert_eq!(sys!(56, cwd, 0, 0o101, 0o755), 3);
+    assert_eq!(sys!(57, 3, 0, 0, 0), 0);
+    files.exit_process(52);
+    files.select_process(41).unwrap();
+    assert_eq!(sys!(45, 96, 0, 0, 0), 0);
+    assert_eq!(sys!(56, cwd, 32, 2, 0), 3);
+    assert_eq!(sys!(57, 3, 0, 0, 0), 0);
+    assert_eq!(sys!(56, cwd, 64, 1, 0), -26);
+    files.set_exec_identity(exe, None);
+    assert_eq!(sys!(56, cwd, 64, 1, 0), 3);
+    assert_eq!(sys!(57, 3, 0, 0, 0), 0);
+}
+
+#[test]
 fn execution_waits_for_the_last_writable_description_across_fork() {
     use vfs::User;
     let mut image = sample();
