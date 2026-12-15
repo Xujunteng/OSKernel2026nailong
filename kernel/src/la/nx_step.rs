@@ -8,12 +8,26 @@ pub(crate) fn step(insn: u32, regs: &mut [usize; 32], pc: usize) -> Option<usize
     let j = regs[((insn >> 5) & 31) as usize];
     let next = pc.wrapping_add(4);
     let op = insn >> 26;
-    if (0x10..=0x11).contains(&op) || op == 0x14 {
-        // BEQZ/BNEZ use I21, B uses I26. Both place imm[15:0] at bit 10.
-        let shift = if op == 0x14 { 6 } else { 11 };
+    if op == 0x13 {
+        // JIRL reads the old base even when it also receives the link.
+        let target = j.wrapping_add_signed((insn >> 10) as i16 as isize * 4);
+        if target & 3 != 0 {
+            return None;
+        }
+        if rd != 0 {
+            regs[rd] = next;
+        }
+        return Some(target);
+    }
+    if matches!(op, 0x10 | 0x11 | 0x14 | 0x15) {
+        if op == 0x15 {
+            regs[1] = next;
+        }
+        // BEQZ/BNEZ use I21, B/BL use I26. Both place imm[15:0] at bit 10.
+        let shift = if op >= 0x14 { 6 } else { 11 };
         let words = (insn << 16) | ((insn >> 10) & 0xffff);
         let delta = ((words << shift) as i32 >> shift) as isize * 4;
-        return Some(if op == 0x14 || (j == 0) == (op == 0x10) {
+        return Some(if op >= 0x14 || (j == 0) == (op == 0x10) {
             pc.wrapping_add_signed(delta)
         } else {
             next
@@ -42,8 +56,9 @@ pub(crate) fn step(insn: u32, regs: &mut [usize; 32], pc: usize) -> Option<usize
         0xe => j | uimm,
         0xf => j ^ uimm,
         _ if insn >> 25 == 0xa => ((insn << 7) & 0xffff_f000) as i32 as usize, // LU12I.W
-        _ if insn >> 16 == 0x41 => j << (uimm & 63),                           // SLLI.D
-        _ if insn >> 10 == 0x17 => j as i8 as usize,                           // EXT.W.B
+        _ if insn >> 25 == 0xe => pc.wrapping_add(((insn << 7) & 0xffff_f000) as i32 as usize), // PCADDU12I
+        _ if insn >> 16 == 0x41 => j << (uimm & 63), // SLLI.D
+        _ if insn >> 10 == 0x17 => j as i8 as usize, // EXT.W.B
         _ if insn >> 15 == 0x81 => (j << ((insn >> 10) & 31)) as i32 as usize, // SLLI.W
         _ => match insn >> 15 {
             0x20 => j.wrapping_add(k) as i32 as usize,
@@ -111,14 +126,24 @@ pub(crate) fn byte_loop(
         return None;
     }
     let mut done = 0;
-    while done < count && !pending() {
-        let end = (done + 16 / width).min(count);
-        for k in done..end {
-            for &(offset, value) in &stores[..n] {
-                page[offset + k] = value;
-            }
+    if n == 1 {
+        let (offset, value) = stores[0];
+        let range = &mut page[offset..offset + count];
+        while done < count && !pending() {
+            let end = (done + 16 / width).min(count);
+            range[done..end].fill(value);
+            done = end;
         }
-        done = end;
+    } else {
+        while done < count && !pending() {
+            let end = (done + 16 / width).min(count);
+            for k in done..end {
+                for &(offset, value) in &stores[..n] {
+                    page[offset + k] = value;
+                }
+            }
+            done = end;
+        }
     }
     regs[i] = regs[i].wrapping_add(done);
     Some(if regs[i] == regs[limit as usize] {
@@ -128,64 +153,197 @@ pub(crate) fn byte_loop(
     })
 }
 
-/// Fold complete iterations of a word scan. The two comparisons test for
-/// zero and an invariant register, in either order. Stop *before* the first
-/// matching load so the scalar path handles its exact branch and pointer.
-/// Each completed cycle returns to the same load after four instructions.
-pub(crate) fn scan(
-    code: &[u32],
-    pc: usize,
-    regs: &mut [usize; 32],
-    data: &[u32],
-    budget: usize,
-    mut pending: impl FnMut() -> bool,
-) -> usize {
-    let Some(&[load, cmp, third, ..]) = code.get(pc..) else {
-        return 0;
-    };
-    let value = load & 31;
-    let base = (load >> 5) & 31;
-    if load & !0x3ff != 0x2400_0000
-        || value == 0
-        || base == 0
-        || value == base
-        || (cmp >> 5) & 31 != value
-    {
-        return 0;
-    }
-    let inc = 0x02c0_1000 | (base << 5) | base;
-    let key = match cmp >> 26 {
-        // ADDI.D; LDPTR.W; BEQZ; BNE back to ADDI.D
-        0x10 if pc > 0 && code[pc - 1] == inc && third & !31 == (0x5fff_f400 | value << 5) => {
-            third & 31
+/// A single nonzero prefix of pinned RAM, valid only inside one handle().
+/// Call invalidate before any scalar store, including through another VA.
+/// Bulk stores end the batch and therefore also discard this record.
+#[derive(Default)]
+pub(crate) struct Scan {
+    start: usize,
+    size: usize,
+    high: usize,
+}
+
+impl Scan {
+    pub(crate) fn invalidate(&mut self, ptr: usize, width: usize) {
+        if ptr < self.start + self.size && self.start < ptr + width {
+            self.size = 0;
         }
-        // LDPTR.W; BEQ; ADDI.D; BNEZ back to LDPTR.W
-        0x16 if third == inc && code.get(pc + 3) == Some(&(0x47ff_f41f | value << 5)) => cmp & 31,
-        _ => return 0,
-    };
-    if key == base || key == value {
-        return 0;
     }
-    let target = regs[key as usize];
-    let mut done = 0;
-    for &word in data.iter().take(budget / 4) {
-        if done & 15 == 0 && pending() {
-            break;
+
+    /// Fold complete iterations of a word scan. The two comparisons test for
+    /// zero and an invariant register, in either order. Stop *before* the first
+    /// matching load so the scalar path handles its exact branch and pointer.
+    /// Each completed cycle returns to the same load after four instructions.
+    pub(crate) fn run(
+        &mut self,
+        code: &[u32],
+        pc: usize,
+        regs: &mut [usize; 32],
+        data: &[u32],
+        budget: usize,
+        mut pending: impl FnMut() -> bool,
+    ) -> usize {
+        let Some(&[load, cmp, third, ..]) = code.get(pc..) else {
+            return 0;
+        };
+        let value = load & 31;
+        let base = (load >> 5) & 31;
+        if load & !0x3ff != 0x2400_0000
+            || value == 0
+            || base == 0
+            || value == base
+            || (cmp >> 5) & 31 != value
+        {
+            return 0;
         }
-        let word = word as i32 as usize;
-        if word == 0 || word == target {
-            break;
+        let inc = 0x02c0_1000 | (base << 5) | base;
+        let key = match cmp >> 26 {
+            // ADDI.D; LDPTR.W; BEQZ; BNE back to ADDI.D
+            0x10 if pc > 0 && code[pc - 1] == inc && third & !31 == (0x5fff_f400 | value << 5) => {
+                third & 31
+            }
+            // LDPTR.W; BEQ; ADDI.D; BNEZ back to LDPTR.W
+            0x16 if third == inc && code.get(pc + 3) == Some(&(0x47ff_f41f | value << 5)) => {
+                cmp & 31
+            }
+            _ => return 0,
+        };
+        if key == base || key == value {
+            return 0;
         }
-        regs[value as usize] = word;
-        done += 4;
+        let target = regs[key as usize];
+        let window = &data[..data.len().min(budget / 4)];
+        let start = window.as_ptr() as usize;
+        let mut done = 0;
+        // Compare after sign extension. Even a different key cannot occur in
+        // the prefix if it exceeds every previously seen word. Stop before
+        // the original terminating load and preserve the same IRQ polling.
+        let reuse = start == self.start && target > self.high && self.size != 0;
+        let mut high = if reuse { self.high } else { 0 };
+        let mut remaining = window;
+        'scan: while !remaining.is_empty() && !pending() {
+            if reuse && done + 16 <= self.size && remaining.len() >= 4 {
+                done += 16;
+                remaining = &remaining[4..];
+                continue;
+            }
+            let (group, rest) = remaining.split_at(remaining.len().min(4));
+            for &v in group {
+                let w = v as i32 as usize;
+                if w == 0 || w == target {
+                    break 'scan;
+                }
+                high = high.max(w);
+                done += 4;
+            }
+            remaining = rest;
+        }
+        if done >= 64 && (!reuse || done > self.size) {
+            *self = Self {
+                start,
+                size: done,
+                high,
+            };
+        }
+        if done != 0 {
+            regs[value as usize] = window[done / 4 - 1] as i32 as usize;
+        }
+        regs[base as usize] = regs[base as usize].wrapping_add(done);
+        done
     }
-    regs[base as usize] = regs[base as usize].wrapping_add(done);
-    done
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scan(
+        code: &[u32],
+        pc: usize,
+        regs: &mut [usize; 32],
+        data: &[u32],
+        budget: usize,
+        pending: impl FnMut() -> bool,
+    ) -> usize {
+        Scan::default().run(code, pc, regs, data, budget, pending)
+    }
+
+    #[test]
+    fn follow_pc_relative_calls_and_indirect_returns() {
+        let mut r = [0; 32];
+        assert_eq!(step(0x1c00_08af, &mut r, 0x7050), Some(0x7054));
+        assert_eq!(r[15], 0x4c050);
+        assert_eq!(step(0x4c00_01ed, &mut r, 0x7058), Some(0x4c050));
+        assert_eq!(r[13], 0x705c);
+        assert_eq!(step(0x1dff_ffe4, &mut r, 0x400), Some(0x404));
+        assert_eq!(r[4], 0x400usize.wrapping_sub(4096));
+        assert_eq!(
+            step(0x4fff_fc84, &mut r, 0x700),
+            Some(0x400usize.wrapping_sub(4100))
+        );
+        assert_eq!(r[4], 0x704);
+        r[15] = 7;
+        assert_eq!(step(0x4c00_01ed, &mut r, 0), None);
+        assert_eq!(r[13], 0x705c);
+    }
+
+    #[test]
+    fn cached_scan_is_bounded_and_invalidated_by_physical_overlap() {
+        let code = [0x02c0_12f7, 0x2400_02ec, 0x4000_1180, 0x5fff_f585];
+        let mut cache = Scan::default();
+        let mut data = [9; 32];
+        data[21] = 0;
+        let start = data.as_ptr() as usize;
+        let mut r = [0; 32];
+        r[5] = 8;
+        assert_eq!(cache.run(&code, 1, &mut r, &data, 512, || false), 84);
+        assert_eq!(cache.size, 84);
+        r[5] = 10;
+        let saved = r;
+        assert_eq!(cache.run(&code, 1, &mut r, &data, 512, || true), 0);
+        assert_eq!(r, saved);
+        assert_eq!(cache.run(&code, 1, &mut r, &data, 31, || false), 28);
+        assert_eq!(cache.run(&code, 1, &mut r, &data[..2], 512, || false), 8);
+        r[5] = 9;
+        assert_eq!(cache.run(&code, 1, &mut r, &data, 512, || false), 0);
+        let mut polls = 0;
+        r[5] = 11;
+        assert_eq!(
+            cache.run(&code, 1, &mut r, &data, 512, || {
+                polls += 1;
+                polls > 3
+            }),
+            48
+        );
+        assert_eq!(polls, 4);
+        cache.invalidate(start - 8, 8);
+        cache.invalidate(start + 84, 1);
+        assert_eq!(cache.size, 84);
+        cache.invalidate(start + 83, 2);
+        data[20] = 10;
+        r[5] = 10;
+        assert_eq!(cache.run(&code, 1, &mut r, &data, 512, || false), 80);
+        cache.invalidate(start - 1, 2);
+        assert_eq!(cache.size, 0);
+    }
+
+    #[test]
+    fn cached_prefix_polls_again_before_a_boundary_terminator() {
+        let code = [0x02c0_12f7, 0x2400_02ec, 0x4000_1180, 0x5fff_f585];
+        let mut cache = Scan::default();
+        let mut data = [1; 17];
+        data[16] = 0;
+        for target in [2, 3] {
+            let mut regs = [0; 32];
+            regs[5] = target;
+            let mut polls = 0;
+            let done = cache.run(&code, 1, &mut regs, &data, 68, || {
+                polls += 1;
+                false
+            });
+            assert_eq!((done, regs[23], regs[12], polls), (64, 64, 1, 5));
+        }
+    }
 
     #[test]
     fn scan_preserves_the_stop_iteration_and_sign_extension() {
@@ -370,6 +528,18 @@ mod tests {
     }
 
     #[test]
+    fn call_and_return_require_aligned_targets() {
+        let mut r = [0; 32];
+        assert_eq!(step(0x5400_0800, &mut r, 4092), Some(4100));
+        assert_eq!(r[1], 4096);
+        assert_eq!(step(0x4c00_0020, &mut r, 4100), Some(4096));
+        assert_eq!(step(0x57ff_ffff, &mut r, 4100), Some(4096));
+        assert_eq!(r[1], 4104);
+        r[1] = 5;
+        assert_eq!(step(0x4c00_0020, &mut r, 8), None);
+    }
+
+    #[test]
     fn only_take_the_selected_path() {
         let mut regs = [0; 32];
         regs[2] = usize::MAX;
@@ -380,7 +550,7 @@ mod tests {
         assert_eq!(step((0x17 << 26) | back, &mut regs, 16), Some(8));
         let saved = regs;
         assert_eq!(step(0, &mut regs, 16), None);
-        assert_eq!(step(0x4c00_0020, &mut regs, 16), None);
+        assert_eq!(step(0x4800_0040, &mut regs, 16), None);
         assert_eq!(step(0x2800_0000, &mut regs, 16), None);
         assert_eq!(regs, saved);
     }

@@ -142,21 +142,39 @@ pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u
             ctx.badv = address;
             return fault(ctx, code);
         }
-        // Bound work even for a backward branch. Stay in this executable
-        // page and return to PLV3 on unsupported instructions or faults.
-        let origin = ctx.pc;
+        // Bound work even for a backward branch. Revalidate every code
+        // page transition and hand off unsupported operations to PLV3.
+        let mut origin = ctx.pc;
         ctx.pc += 4;
-        let Some(code) = space.instruction_page(origin) else {
+        let Some(mut code) = space.instruction_page(origin) else {
             return true;
         };
         // Only valid while this hart owns the unchanged address space.
         // Keep read and write translations separate (NR / dirty / COW).
-        let mut pages = [None; 2];
-        const BUDGET: usize = 1024;
+        // Hash on the base register to separate interleaved accesses
+        // to stack and heap. Hits still require the full virtual page.
+        let mut pages = [[None; 4]; 2];
+        let mut text_pages = [None; 8];
+        let mut scan = nx_step::Scan::default();
+        const BUDGET: usize = 4096;
         let mut i = 1;
         while i < BUDGET {
-            if (ctx.pc ^ origin) >= PAGE_SIZE || (i % 16 == 0 && timer_pending()) {
+            if i % 16 == 0 && timer_pending() {
                 break;
+            }
+            if (ctx.pc ^ origin) >= PAGE_SIZE {
+                let vpn = ctx.pc / PAGE_SIZE;
+                let slot = &mut text_pages[vpn % 8];
+                let Some(page) = slot
+                    .filter(|(p, _)| *p == vpn)
+                    .map(|(_, p)| p)
+                    .or_else(|| space.instruction_page(ctx.pc))
+                else {
+                    break;
+                };
+                *slot = Some((vpn, page));
+                code = page;
+                origin = ctx.pc;
             }
             // SAFETY: origin is aligned, and step preserves alignment. Read
             // each instruction anew even when user text has a writable alias.
@@ -177,11 +195,13 @@ pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u
                 break;
             }
             let page = next.address - offset;
-            let cached = &mut pages[next.store as usize];
+            let cached = &mut pages[next.store as usize][(insn as usize >> 5) & 3];
             let ptr = match *cached {
                 Some((va, base)) if page == va => base,
                 _ => {
-                    let Some(Ok(base)) = space.data_byte(page, next.store, true) else {
+                    // PLT/constant loads may read an executable page with
+                    // PLV3 read access. Only emulate stores to dirty NX RAM.
+                    let Some(Ok(base)) = space.data_byte(page, next.store, next.store) else {
                         break;
                     };
                     *cached = Some((page, base));
@@ -200,7 +220,7 @@ pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u
                         ),
                     )
                 };
-                let steps = nx_step::scan(
+                let steps = scan.run(
                     text,
                     ctx.pc % PAGE_SIZE / 4,
                     &mut ctx.regs,
@@ -215,6 +235,9 @@ pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u
                     }
                     continue;
                 }
+            }
+            if next.store {
+                scan.invalidate(ptr.as_ptr() as usize + offset, next.width);
             }
             if next.store && insn >> 15 == 0x7020 && ptr != code {
                 // SAFETY: distinct pinned physical pages, user execution is
