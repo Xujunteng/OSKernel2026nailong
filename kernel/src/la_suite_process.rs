@@ -194,28 +194,29 @@ impl Task {
         &mut self,
         (slot, vm): (usize, usize),
         stack_limit: (usize, [usize; 4]),
-        args: [usize; 6],
+        (id, args): (usize, [usize; 6]),
         space: &mut AddressSpace<'_>,
         fs: &mut SuiteFiles<'_, '_>,
     ) -> Result<(), isize> {
         // SAFETY: PLV3 is stopped, there are no concurrent users of the
         // active task or EXEC_INPUT, and no input slice survives this call.
         let input = unsafe { &mut *addr_of_mut!(EXEC_INPUT) };
-        input.capture([args[0], args[1], args[2]], UserMemory::load)?;
+        let at = input.capture_call(id, args, UserMemory::load)?;
         input.with_vectors(|path, argv, envp| {
+            let filename = crate::linux_exec::exec_name(at.0, path);
             let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
-            let exe = headers.resolve(path, fs.elf_buffer, |name, output| {
-                fs.descriptors
-                    .read_exec_cached(fs.disk, name, output, &mut fs.cached_exec)
-            })?;
-            let identity = fs.descriptors.exec_identity(fs.disk, exe.path)?;
+            let (exe, identity) =
+                headers.resolve_at(at, path, &filename, fs.elf_buffer, |dir, name, output| {
+                    fs.descriptors
+                        .load_exec_at(fs.disk, dir, name, output, &mut fs.cached_exec)
+                })?;
             exe.with_argv(argv, |argv| {
                 // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
                 // validates everything before touching the stopped task's pages.
                 let mut interpreter = None;
                 let files = fs.descriptors.prepare_exec_files()?;
                 let program = fs.load_program(exe.size, &mut interpreter)?;
-                let user = image_pool::exec(vm, path, argv, envp, stack_limit, program)?;
+                let user = image_pool::exec(vm, &filename, argv, envp, stack_limit, program)?;
                 // Commit to the new image only after the path, ELF and initial
                 // stack are valid. The current slot and parent/child IDs survive.
                 if self.vm == vm {
@@ -231,7 +232,8 @@ impl Task {
                 activate_image(space, self.mapping, Some(user.sp));
                 fs.descriptors.set_exec_identity(identity, interpreter);
                 fs.descriptors.commit_exec_files(files);
-                fs.descriptors.proc_exec(slot, path, argv.iter().copied());
+                fs.descriptors
+                    .proc_exec(slot, &filename, argv.iter().copied());
                 self.context = Context::new(user.entry, user.sp);
                 self.socket_wait = None;
                 self.credentials.after_exec();
@@ -1637,7 +1639,7 @@ pub(super) fn run(
                         continue;
                     }
                 },
-                221 => {
+                221 | 281 => {
                     if task.group != active {
                         task.complete_syscall(-95); // de-threading a nonleader is not yet supported
                         continue;
@@ -1662,7 +1664,7 @@ pub(super) fn run(
                         && task.scheduling.priority == 0
                         && tasks.active_queue == DispatchQueue::GlobalOrdinary)
                         .then(constant_clock::ticks);
-                    match task.exec((active, vm), stack_limit, args, space, fs) {
+                    match task.exec((active, vm), stack_limit, (id, args), space, fs) {
                         Ok(()) => {
                             if let Some(start) = first_load {
                                 let elapsed = constant_clock::ticks().saturating_sub(start);

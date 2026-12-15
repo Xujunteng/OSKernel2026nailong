@@ -564,6 +564,11 @@ impl Ram {
         node.live.then_some(node).ok_or(ENOENT)
     }
 
+    pub(super) fn primary_entry(&self, inode: u32) -> Result<Entry> {
+        self.get(inode)?;
+        Ok(Entry(Self::index(inode)?))
+    }
+
     pub(super) fn entry(&self, parent: u32, name: &[u8]) -> Option<Entry> {
         let matches =
             |entry: &Dentry| entry.linked && entry.parent == parent && entry.name() == name;

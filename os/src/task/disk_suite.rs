@@ -43,8 +43,8 @@ fn read_interpreter<'a>(
     scratch: &'a mut [u8],
     identity: &mut Option<disk::ExecIdentity>,
 ) -> Result<&'a [u8], isize> {
-    let size = disk::read_exec(name, scratch)?;
-    *identity = Some(disk::exec_identity(name)?);
+    let (size, id) = disk::load_exec_at(crate::linux_exec::CWD, name, scratch, &mut None)?;
+    *identity = Some(id);
     Ok(&scratch[..size])
 }
 
@@ -60,27 +60,26 @@ pub(crate) fn proc_maps(pid: u32) -> Result<disk::ProcMaps, isize> {
     inner.memory_set.proc_maps()
 }
 
-pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
+pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
     let task = current_task().expect("exec from a suite task");
     // Changing a non-leader TID into the former leader PID requires de-threading.
     if task.getpid() != task.tgid() {
         return Err(-95);
     }
     let mut input = EXEC_INPUT.exclusive_access();
-    input.capture(args, disk::load_user_bytes)?;
+    let at = input.capture_call(id, args, disk::load_user_bytes)?;
     input.with_vectors(|path, argv, envp| {
+        let filename = crate::linux_exec::exec_name(at.0, path);
         // SAFETY: run_case finished copying the caller's ELF into user pages
         // before scheduling it. Only one synchronous exec can now use ELF.
         let buffer = unsafe { &mut *addr_of_mut!(ELF) };
         let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
         let mut cached = CACHED_ELF.exclusive_access();
-        let exe = headers.resolve(path, buffer, |name, output| {
-            disk::read_exec_cached(name, output, &mut cached)
-        })?;
+        let (exe, identity) =
+            headers.resolve_at(at, path, &filename, buffer, |dir, name, output| {
+                disk::load_exec_at(dir, name, output, &mut cached)
+            })?;
         drop(cached);
-        // For a shebang this is the script interpreter; for a dynamic ELF
-        // it is the main program, independently of its requested PT_INTERP.
-        let identity = disk::exec_identity(exe.path)?;
         let mut interpreter = None;
         let (program, scratch) = buffer.split_at_mut(exe.size);
         let ids = task.credentials.exclusive_access().auxv();
@@ -88,7 +87,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
             // AT_EXECFN names the original executable, also for scripts.
             crate::mm::MemorySet::from_linux_exec(
                 program,
-                path,
+                &filename,
                 args,
                 envp,
                 ids,
@@ -104,7 +103,7 @@ pub(crate) fn execve(args: [usize; 3]) -> Result<(), isize> {
         }
         robust::cleanup(&task);
         task.replace_image(image, sp, entry);
-        task.inner_exclusive_access().comm = disk::ProcStat::command(path);
+        task.inner_exclusive_access().comm = disk::ProcStat::command(&filename);
         let mut credentials = task.credentials.exclusive_access();
         credentials.after_exec();
         task.inner_exclusive_access().dumpable = credentials.normal_dumpability();

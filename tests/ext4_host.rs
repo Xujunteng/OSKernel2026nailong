@@ -681,6 +681,41 @@ fn fork_inherits_offsets_but_keeps_separate_fd_tables() {
 }
 
 #[test]
+fn execution_waits_for_the_last_writable_description_across_fork() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, 2);
+    files.select_process(11).unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"/tmp/program\0").unwrap();
+    let call = |f: &mut vfs::FileState, fs: &mut Ext4<'_, Image>, id, args| {
+        f.syscall::<HostUser, _>(fs, id, args)
+    };
+    assert_eq!(
+        call(&mut files, &mut fs, 56, [cwd, 0, 0o101, 0o755, 0, 0]),
+        3
+    );
+    assert_eq!(call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]), 4);
+    files.fork_process(11, 12).unwrap();
+    files.select_process(11).unwrap();
+    assert_eq!(call(&mut files, &mut fs, 57, [3, 0, 0, 0, 0, 0]), 0);
+    assert!(matches!(
+        files.load_exec_at(&mut fs, (cwd, 0), "/tmp/program", &mut [0; 16], &mut None),
+        Err(-26)
+    ));
+    files.select_process(12).unwrap();
+    assert_eq!(call(&mut files, &mut fs, 57, [3, 0, 0, 0, 0, 0]), 0);
+    files.select_process(11).unwrap();
+    assert!(
+        files
+            .load_exec_at(&mut fs, (cwd, 0), "/tmp/program", &mut [0; 16], &mut None)
+            .is_ok()
+    );
+}
+
+#[test]
 fn exec_reads_complete_images_from_cwd_and_preserves_state_on_failure() {
     use vfs::User;
     let mut image = sample();

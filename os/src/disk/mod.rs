@@ -18,9 +18,8 @@ mod virtio_blk;
 #[cfg(feature = "disk-suite")]
 pub(crate) use rv_vfs::{
     MappedNode, clone_files, commit_exec, discard_file_waiters, discard_group_file_waiters,
-    exec_identity, exit_files, exit_thread_files, file_syscall, load_user_bytes,
-    prepare_exec_files, read_exec, read_exec_cached, read_mapped_ext4, read_syslog, start_case,
-    sysinfo, write_core,
+    exec_identity, exit_files, exit_thread_files, file_syscall, load_exec_at, load_user_bytes,
+    prepare_exec_files, read_mapped_ext4, read_syslog, start_case, sysinfo, write_core,
 };
 
 #[cfg(feature = "disk-suite")]

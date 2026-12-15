@@ -1086,6 +1086,7 @@ impl FileState {
 
     /// Resolve against this process's cwd and read the complete image without
     /// allocating a descriptor or changing any open file's offset.
+    #[cfg(test)]
     pub(crate) fn read_exec<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
@@ -1098,6 +1099,7 @@ impl FileState {
     /// A single loader can keep the prefix of its private staging buffer across
     /// execs within one mounted case. Always resolve the path and permissions.
     /// Only the read-only EXT4 volume has stable file bytes and inode numbers.
+    #[cfg(test)]
     pub(crate) fn read_exec_cached<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
@@ -1112,6 +1114,16 @@ impl FileState {
         {
             return Err(-13); // EACCES
         }
+        self.copy_exec(fs, file, output, cached)
+    }
+
+    fn copy_exec<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        file: Located,
+        output: &mut [u8],
+        cached: &mut Option<(u32, usize)>,
+    ) -> Result<usize> {
         if file.size > output.len() as u64 {
             return Err(-27); // EFBIG: this suite's image buffer cannot hold the file.
         }
@@ -2499,11 +2511,65 @@ impl FileState {
         )
     }
 
+    fn check_exec_writers<R: ReadAt>(&self, fs: &Ext4<'_, R>, inode: u32) -> Result<()> {
+        // The EXT4 backing is immutable. For writable nodes use the global
+        // open descriptions: fork and dup keep a writer until the last close.
+        if inode > fs.inode_limit()
+            && self.files.iter().flatten().any(|f| {
+                matches!(f.object, Object::Node(n) if n == inode)
+                    && f.flags & O_PATH == 0
+                    && matches!(f.flags & 3, 1 | 2)
+            })
+        {
+            return Err(-26); // ETXTBSY
+        }
+        Ok(())
+    }
+
     pub(crate) fn exec_identity<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
         path: &str,
     ) -> Result<ExecIdentity> {
+        self.exec_target(fs, (AT_FDCWD as usize, 0), path)
+            .map(|(_, id)| id)
+    }
+
+    /// Resolve and read the same object. In particular, do not reopen an
+    /// AT_EMPTY_PATH file by name after its directory entry has changed.
+    pub(crate) fn load_exec_at<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        at: (usize, usize),
+        path: &str,
+        output: &mut [u8],
+        cached: &mut Option<(u32, usize)>,
+    ) -> Result<(usize, ExecIdentity)> {
+        let (file, identity) = self.exec_target(fs, at, path)?;
+        self.check_exec_writers(fs, file.inode)?;
+        let size = self.copy_exec(fs, file, output, cached)?;
+        // An interpreter cannot re-open a script through a closed dirfd.
+        if output[..size].starts_with(b"#!")
+            && at.0 as isize != AT_FDCWD
+            && !path.starts_with('/')
+            && self.fd(at.0)?.cloexec()
+        {
+            return Err(ENOENT);
+        }
+        Ok((size, identity))
+    }
+
+    fn exec_target<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        (fd, flags): (usize, usize),
+        path: &str,
+    ) -> Result<(Located, ExecIdentity)> {
+        const NOFOLLOW: usize = 0x100;
+        const EMPTY_PATH: usize = 0x1000;
+        if flags & !(NOFOLLOW | EMPTY_PATH) != 0 {
+            return Err(EINVAL);
+        }
         let mut identity = ExecIdentity {
             mount: 0,
             inode: 0,
@@ -2512,16 +2578,42 @@ impl FileState {
             name: [0; 255],
             len: 0,
         };
-        let meta = self.resolve_entry(
-            fs,
-            self.paths[self.fs_index].cwd,
-            path,
-            true,
-            ResolveOptions::NONE,
-            Some(&mut identity),
-            None,
-            None,
-        )?;
+        let meta = if path.is_empty() {
+            if flags & EMPTY_PATH == 0 {
+                return Err(ENOENT);
+            }
+            let file = self.fd_metadata(fs, fd)?;
+            let name = self.open_names[self.fd(fd)?.slot()];
+            identity.parent = name.parent;
+            identity.name = name.name;
+            identity.len = name.len;
+            if file.inode >= FIRST_INODE && file.is_file() {
+                let ram = self.ram.borrow();
+                let bytes = &name.name[..usize::from(name.len)];
+                if ram.child(name.parent, bytes) == Some(file.inode) {
+                    identity.entry = ram.entry(name.parent, bytes);
+                } else {
+                    // A rename or unlink can leave the open name stale.
+                    identity.entry = Some(ram.primary_entry(file.inode)?);
+                }
+            }
+            file
+        } else {
+            let base = self.base(fs, fd, path)?;
+            self.resolve_entry(
+                fs,
+                base,
+                path,
+                flags & NOFOLLOW == 0,
+                ResolveOptions::NONE,
+                Some(&mut identity),
+                None,
+                None,
+            )?
+        };
+        if meta.is_symlink() && flags & NOFOLLOW != 0 {
+            return Err(ELOOP);
+        }
         if !meta.is_file()
             || self.require(meta.meta, Access::Filesystem, 1).is_err()
             || self.mount_flags(meta.mount) & mount::MS_NOEXEC != 0
@@ -2530,7 +2622,7 @@ impl FileState {
         }
         identity.mount = meta.mount;
         identity.inode = meta.inode;
-        Ok(identity)
+        Ok((meta, identity))
     }
 
     #[allow(clippy::too_many_arguments)]

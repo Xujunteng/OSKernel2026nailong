@@ -54,8 +54,14 @@ impl SuiteFiles<'_, '_> {
     ) -> Result<la_user_elf::Program<'_>, isize> {
         let (main, scratch) = self.elf_buffer.split_at_mut(size);
         la_user_elf::Program::load(main, |path| {
-            let size = self.descriptors.read_exec(self.disk, path, scratch)?;
-            *interpreter = Some(self.descriptors.exec_identity(self.disk, path)?);
+            let (size, id) = self.descriptors.load_exec_at(
+                self.disk,
+                crate::linux_exec::CWD,
+                path,
+                scratch,
+                &mut None,
+            )?;
+            *interpreter = Some(id);
             Ok(&scratch[..size])
         })
     }

@@ -563,16 +563,13 @@ pub(crate) fn write_core(bytes: &[u8]) -> Result<(), isize> {
     with_files(|files, fs| files.write_core(fs, bytes))
 }
 
-pub(crate) fn read_exec(path: &str, output: &mut [u8]) -> Result<usize, isize> {
-    with_files(|files, fs| files.read_exec(fs, path, output))
-}
-
-pub(crate) fn read_exec_cached(
+pub(crate) fn load_exec_at(
+    at: (usize, usize),
     path: &str,
     output: &mut [u8],
     cached: &mut Option<(u32, usize)>,
-) -> Result<usize, isize> {
-    with_files(|files, fs| files.read_exec_cached(fs, path, output, cached))
+) -> Result<(usize, super::vfs::ExecIdentity), isize> {
+    with_files(|files, fs| files.load_exec_at(fs, at, path, output, cached))
 }
 
 pub(crate) fn exec_identity(path: &str) -> Result<super::vfs::ExecIdentity, isize> {

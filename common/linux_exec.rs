@@ -3,7 +3,51 @@
 #[path = "linux_exec/shebang.rs"]
 pub(crate) mod shebang;
 
+extern crate alloc;
+use alloc::borrow::Cow;
+
+pub(crate) const CWD: (usize, usize) = ((-100isize) as usize, 0);
 const MAX_BYTES: usize = 4096;
+
+/// Preserve the caller's spelling for AT_EXECFN and interpreter arguments.
+/// The initial file is looked up through the actual fd, never this string.
+pub(crate) fn exec_name(fd: usize, path: &str) -> Cow<'_, str> {
+    if fd == CWD.0 || path.starts_with('/') {
+        Cow::Borrowed(path)
+    } else if path.is_empty() {
+        Cow::Owned(alloc::format!("/dev/fd/{fd}"))
+    } else {
+        Cow::Owned(alloc::format!("/dev/fd/{fd}/{path}"))
+    }
+}
+
+impl shebang::ScriptHeaders {
+    /// Only the first lookup is relative to execveat's fd. A script's
+    /// interpreter uses ordinary execve lookup, including for nested scripts.
+    pub(crate) fn resolve_at<'a, I>(
+        &'a mut self,
+        at: (usize, usize),
+        path: &str,
+        filename: &'a str,
+        buffer: &mut [u8],
+        mut load: impl FnMut((usize, usize), &str, &mut [u8]) -> Result<(usize, I), isize>,
+    ) -> Result<(shebang::Executable<'a>, I), isize> {
+        let mut identity = None;
+        let image = self.resolve(filename, buffer, |name, out| {
+            let (dir, lookup) = if identity.is_none() {
+                (at, path)
+            } else {
+                (CWD, name)
+            };
+            let (size, id) = load(dir, lookup, out)?;
+            identity = Some(id);
+            Ok(size)
+        })?;
+        debug_assert!(!image.path.is_empty());
+        Ok((image, identity.expect("resolved executable")))
+    }
+}
+
 const MAX_STRINGS: usize = 32;
 const EFAULT: isize = -14;
 const E2BIG: isize = -7;
@@ -24,9 +68,37 @@ impl ExecInput {
         envc: 0,
     };
 
-    pub(crate) fn capture(
+    pub(crate) fn capture_call(
+        &mut self,
+        id: usize,
+        args: [usize; 6],
+        read: impl FnMut(usize, &mut [u8]) -> Result<(), isize>,
+    ) -> Result<(usize, usize), isize> {
+        if id == 281 {
+            let flags = args[4] as u32 as usize;
+            if flags & !(0x100 | 0x1000) != 0 {
+                return Err(-22);
+            }
+            self.capture_path([args[1], args[2], args[3]], flags & 0x1000 != 0, read)?;
+            Ok((args[0] as i32 as isize as usize, flags))
+        } else {
+            self.capture([args[0], args[1], args[2]], read)?;
+            Ok(CWD)
+        }
+    }
+
+    fn capture(
         &mut self,
         pointers: [usize; 3],
+        read: impl FnMut(usize, &mut [u8]) -> Result<(), isize>,
+    ) -> Result<(), isize> {
+        self.capture_path(pointers, false, read)
+    }
+
+    fn capture_path(
+        &mut self,
+        pointers: [usize; 3],
+        allow_empty: bool,
         mut read: impl FnMut(usize, &mut [u8]) -> Result<(), isize>,
     ) -> Result<(), isize> {
         let [path, argv, envp] = pointers;
@@ -38,7 +110,7 @@ impl ExecInput {
         }
         self.ends[0] = copy_cstr(path, &mut self.bytes, -36, &mut read)?;
         let mut used = self.ends[0];
-        if used == 1 {
+        if used == 1 && !allow_empty {
             return Err(-2);
         }
         // The existing VFS accepts UTF-8 paths. argv and envp are byte strings.
