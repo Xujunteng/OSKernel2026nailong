@@ -153,6 +153,34 @@ impl FileState {
         self.clone_files(parent, parent, child, false, false, false)
     }
 
+    pub(crate) fn clone_process_files(
+        &mut self,
+        parent: usize,
+        tid: usize,
+        child: usize,
+        share_files: bool,
+        share_fs: bool,
+        new_net: bool,
+    ) -> Result<()> {
+        // Reserve before mutating descriptor or directory reference counts.
+        let net = if new_net {
+            Some(self.free_network()?)
+        } else {
+            None
+        };
+        self.clone_files(parent, tid, child, false, share_files, share_fs)?;
+        if let Some(net) = net {
+            self.networks[net] = super::procfs::NetConfig::EMPTY;
+            let slot = self
+                .processes
+                .iter_mut()
+                .find(|p| p.pid == child)
+                .expect("new process");
+            slot.net = net;
+        }
+        Ok(())
+    }
+
     pub(crate) fn clone_files(
         &mut self,
         parent_tgid: usize,
@@ -206,7 +234,11 @@ impl FileState {
             };
         }
         if !thread {
-            self.processes[process] = ProcessFiles { pid: child_tid, fs };
+            self.processes[process] = ProcessFiles {
+                pid: child_tid,
+                net: self.processes[self.active].net,
+                fs,
+            };
             self.proc
                 .inherit_executable(self.active, process, child_tid);
         }

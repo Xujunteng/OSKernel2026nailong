@@ -9034,3 +9034,61 @@ fn stage52_descriptor_failures() {
     assert_eq!(call!(24, [1, 0, 0, 0, 0, 0]), 0);
     assert_eq!(f.mount_resources(), (0, 0, 0));
 }
+
+#[test]
+fn netns_keeps_device_tags_with_processes_and_open_files() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let mut call = |f: &mut vfs::FileState, id, a, b, c| {
+        f.syscall::<HostUser, _>(&mut fs, id, [a, b, c, 0, 0, 0])
+    };
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"/proc/sys/net/ipv4/conf/lo/tag\0").unwrap();
+    HostUser::store(128, b"-23\n").unwrap();
+    HostUser::store(160, b"42\n").unwrap();
+    assert_eq!(call(&mut f, 56, cwd, 0, 2), 3);
+    assert_eq!(call(&mut f, 64, 3, 128, 4), 4);
+    f.clone_process_files(10, 10, 11, false, false, true)
+        .unwrap();
+    f.select_process(11).unwrap();
+    // The inherited fd still holds the initial namespace. A new open uses the child's.
+    assert_eq!(call(&mut f, 62, 3, 0, 0), 0);
+    assert_eq!(call(&mut f, 63, 3, 64, 16), 4);
+    USER.with_borrow(|u| assert_eq!(&u[64..68], b"-23\n"));
+    assert_eq!(call(&mut f, 56, cwd, 0, 2), 4);
+    assert_eq!(call(&mut f, 63, 4, 64, 16), 2);
+    USER.with_borrow(|u| assert_eq!(&u[64..66], b"0\n"));
+    assert_eq!(call(&mut f, 62, 4, 0, 0), 0);
+    assert_eq!(call(&mut f, 64, 4, 160, 3), 3);
+    f.clone_files(11, 11, 12, false, false, false).unwrap();
+    f.exit_process(11);
+    f.select_process(12).unwrap();
+    assert_eq!(call(&mut f, 56, cwd, 0, 2), 5);
+    assert_eq!(call(&mut f, 63, 5, 64, 16), 3);
+    USER.with_borrow(|u| assert_eq!(&u[64..67], b"42\n"));
+    // Sharing descriptors must not merge network state. Keep the old fd
+    // open across teardown and reuse of the process slot.
+    f.clone_process_files(12, 12, 13, true, false, true)
+        .unwrap();
+    f.exit_process(12);
+    f.select_process(13).unwrap();
+    f.clone_process_files(13, 13, 14, false, false, true)
+        .unwrap();
+    f.select_process(14).unwrap();
+    assert_eq!(call(&mut f, 56, cwd, 0, 2), 6);
+    assert_eq!(call(&mut f, 63, 6, 64, 16), 2);
+    USER.with_borrow(|u| assert_eq!(&u[64..66], b"0\n"));
+    assert_eq!(call(&mut f, 62, 4, 0, 0), 0);
+    assert_eq!(call(&mut f, 63, 4, 64, 16), 3);
+    USER.with_borrow(|u| assert_eq!(&u[64..67], b"42\n"));
+    f.exit_process(14);
+    f.exit_process(13);
+    f.select_process(10).unwrap();
+    assert_eq!(call(&mut f, 62, 3, 0, 0), 0);
+    assert_eq!(call(&mut f, 63, 3, 64, 16), 4);
+    USER.with_borrow(|u| assert_eq!(&u[64..68], b"-23\n"));
+}

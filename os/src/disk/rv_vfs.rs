@@ -510,16 +510,28 @@ pub(crate) fn clone_files(
     thread: bool,
     share_files: bool,
     share_fs: bool,
+    new_net: bool,
 ) -> Result<(), isize> {
     let mut files = FILES.exclusive_access();
-    files.clone_files(
-        parent_tgid,
-        parent_tid,
-        child_tid,
-        thread,
-        share_files,
-        share_fs,
-    )
+    if thread {
+        files.clone_files(
+            parent_tgid,
+            parent_tid,
+            child_tid,
+            true,
+            share_files,
+            share_fs,
+        )
+    } else {
+        files.clone_process_files(
+            parent_tgid,
+            parent_tid,
+            child_tid,
+            share_files,
+            share_fs,
+            new_net,
+        )
+    }
 }
 
 fn update_files(op: impl FnOnce(&mut FileState)) {

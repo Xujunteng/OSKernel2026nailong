@@ -800,7 +800,16 @@ impl<'a> Tasks<'a> {
         }
         const CLONE_FS: usize = 0x200;
         const CLONE_SIGHAND: usize = 0x800;
-        let process_opts = extra | CLONE_PARENT;
+        const CLONE_NEWNET: usize = 0x4000_0000;
+        let new_net = args[0] & CLONE_NEWNET != 0;
+        if new_net
+            && !self.slots[self.active]
+                .credentials
+                .capable(crate::linux_credentials::CAP_SYS_ADMIN)
+        {
+            return Err(-1);
+        }
+        let process_opts = extra | CLONE_PARENT | CLONE_NEWNET;
         let shared = args[0] & !(process_opts | CLONE_FS | CLONE_SIGHAND) == (CLONE_VM | SIGCHLD);
         if !thread && !vfork && !shared && args[0] & !process_opts != SIGCHLD {
             return Err(-22);
@@ -860,7 +869,7 @@ impl<'a> Tasks<'a> {
             fs.clone_files(parent, parent_tid, pid, true, share_files, share_fs)?;
         } else {
             if vfork || shared {
-                fs.clone_files(parent, parent_tid, pid, false, share_files, share_fs)?;
+                fs.clone_process_files(parent, parent_tid, pid, share_files, share_fs, new_net)?;
             } else {
                 let tids = suite_vm::fork_tid_pages(
                     (args[0] & PARENT_SETTID != 0).then_some(args[2]),
@@ -868,7 +877,7 @@ impl<'a> Tasks<'a> {
                 )?;
                 image_pool::fork(parent_vm, vm, &self.slots[group].mapping)?;
                 if let Err(error) =
-                    fs.clone_files(parent, parent_tid, pid, false, share_files, share_fs)
+                    fs.clone_process_files(parent, parent_tid, pid, share_files, share_fs, new_net)
                 {
                     image_pool::release(vm);
                     return Err(error);

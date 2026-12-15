@@ -37,7 +37,8 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         && matches!(flags & 0xff, 0 | SIGCHLD)
         && flags & !(THREAD_SHARING | CLONE_FS | CLONE_SYSVSEM | CLONE_DETACHED | supported | 0xff)
             == 0;
-    let process_opts = supported | CLONE_PARENT;
+    const CLONE_NEWNET: usize = 0x4000_0000;
+    let process_opts = supported | CLONE_PARENT | CLONE_NEWNET;
     let fork = flags & !process_opts == SIGCHLD;
     let vfork = flags == (CLONE_VM | CLONE_VFORK | SIGCHLD);
     let shared = flags & !(process_opts | CLONE_FS | CLONE_SIGHAND) == (SIGCHLD | CLONE_VM);
@@ -58,6 +59,14 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         return -22;
     }
     let parent = current_task().expect("clone from a suite task");
+    if flags & CLONE_NEWNET != 0
+        && !parent
+            .credentials
+            .exclusive_access()
+            .capable(crate::linux_credentials::CAP_SYS_ADMIN)
+    {
+        return -1;
+    }
     let counted = crate::linux_rlimit::counted_uid(&parent.credentials.exclusive_access());
     if let Some(uid) = counted {
         let limit = parent.resource_limits.nproc_soft();
@@ -115,6 +124,7 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         thread,
         flags & CLONE_FILES != 0,
         flags & CLONE_FS != 0,
+        flags & CLONE_NEWNET != 0,
     ) {
         if !thread {
             undo_fork();

@@ -40,7 +40,63 @@ static LEASE_BREAK_TIME_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_LEASE_BREA
 const STRIDE: u32 = 12;
 const VM: u32 = INOTIFY_MAX_WATCHES - 1;
 pub(super) const DROP_CACHES: u32 = VM - 1;
-const PID_FIRST: u32 = DROP_CACHES - STRIDE * (PROC_PID_MAX as u32 - 1);
+// The network sysctl file inode encodes both namespace and device. An
+// inherited open description remains bound to the original namespace.
+const NET: u32 = DROP_CACHES - 1;
+const IPV4: u32 = NET - 1;
+const CONF: u32 = IPV4 - 1;
+const ALL: u32 = CONF - 1;
+const DEFAULT: u32 = ALL - 1;
+const LO: u32 = DEFAULT - 1;
+const LAST_TAG: u32 = LO - 1;
+const FIRST_TAG: u32 = LO - 3 * MAX_FILE_TABLES as u32;
+
+#[derive(Clone, Copy)]
+pub(super) struct NetConfig {
+    tags: [i32; 3],
+}
+impl NetConfig {
+    pub(super) const EMPTY: Self = Self { tags: [0; 3] };
+}
+
+fn net_tag(inode: u32) -> Option<(usize, usize)> {
+    if !(FIRST_TAG..=LAST_TAG).contains(&inode) {
+        return None;
+    }
+    let offset = (inode - FIRST_TAG) as usize;
+    Some((offset / 3, offset % 3))
+}
+
+impl FileState {
+    pub(super) fn free_network(&self) -> Result<usize> {
+        // Slot zero owns the boot stack. A namespace survives its creator
+        // while processes or open sysctl descriptions still refer to it.
+        let mut used = [false; MAX_FILE_TABLES];
+        used[0] = true;
+        for p in &self.processes {
+            if p.pid != 0 {
+                used[p.net] = true;
+            }
+        }
+        for f in self.files.iter().flatten() {
+            if let Object::Node(ino) = f.object
+                && let Some((net, _)) = net_tag(ino)
+            {
+                used[net] = true;
+            }
+        }
+        used.iter().position(|u| !u).ok_or(-28)
+    }
+
+    fn scoped_sysctl(&self, inode: u32) -> u32 {
+        if net_tag(inode).is_some() {
+            inode + 3 * self.processes[self.active].net as u32
+        } else {
+            inode
+        }
+    }
+}
+const PID_FIRST: u32 = FIRST_TAG - STRIDE * (PROC_PID_MAX as u32 - 1);
 const STAT: u32 = 1;
 const CMDLINE: u32 = 2;
 const EXE: u32 = 3;
@@ -73,7 +129,7 @@ fn dir_inode(pid: u32) -> u32 {
 
 fn pid_entry(inode: u32) -> Option<(u32, u32)> {
     let index = inode.checked_sub(PID_FIRST)?;
-    if inode >= DROP_CACHES {
+    if inode >= FIRST_TAG {
         return None;
     }
     Some((index / STRIDE + 1, index % STRIDE))
@@ -156,6 +212,9 @@ fn parse_fd_name(name: &[u8]) -> Option<usize> {
 }
 
 pub(super) fn is_writable_sysctl(inode: u32) -> bool {
+    if net_tag(inode).is_some() {
+        return true;
+    }
     matches!(
         inode,
         TAINTED
@@ -473,6 +532,22 @@ impl Processes {
                 b"kernel" => Ok(KERNEL),
                 b"fs" => Ok(FS),
                 b"vm" => Ok(VM),
+                b"net" => Ok(NET),
+                _ => Err(ENOENT),
+            };
+        }
+        if (LO..=NET).contains(&parent) {
+            return match (parent, name) {
+                (NET, b"..") => Ok(SYS),
+                (NET, b"ipv4") => Ok(IPV4),
+                (IPV4, b"..") => Ok(NET),
+                (IPV4, b"conf") => Ok(CONF),
+                (CONF, b"..") => Ok(IPV4),
+                (CONF, b"all") => Ok(ALL),
+                (CONF, b"default") => Ok(DEFAULT),
+                (CONF, b"lo") => Ok(LO),
+                (LO..=ALL, b"..") => Ok(CONF),
+                (LO..=ALL, b"tag") => Ok(FIRST_TAG + (ALL - parent)),
                 _ => Err(ENOENT),
             };
         }
@@ -553,6 +628,12 @@ impl Processes {
             KERNEL => return Ok((b"kernel", SYS)),
             FS => return Ok((b"fs", SYS)),
             VM => return Ok((b"vm", SYS)),
+            NET => return Ok((b"net", SYS)),
+            IPV4 => return Ok((b"ipv4", NET)),
+            CONF => return Ok((b"conf", IPV4)),
+            ALL => return Ok((b"all", CONF)),
+            DEFAULT => return Ok((b"default", CONF)),
+            LO => return Ok((b"lo", CONF)),
             INOTIFY_DIR => return Ok((b"inotify", FS)),
             _ => {}
         }
@@ -660,7 +741,11 @@ impl Processes {
     ) -> Result<Metadata> {
         let (mode, links, size) = match inode {
             ROOT => (0o40555, 3, 0),
-            SYS => (0o40555, 5, 0),
+            SYS => (0o40555, 6, 0),
+            NET | IPV4 => (0o40555, 3, 0),
+            CONF => (0o40555, 5, 0),
+            LO..=ALL => (0o40555, 2, 0),
+            FIRST_TAG..=LAST_TAG => (0o100644, 1, 0),
             DROP_CACHES => (0o100200, 1, 0),
             KERNEL | FS | VM | INOTIFY_DIR => (0o40555, 2, 0),
             MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION => (0o100444, 1, 0),
@@ -766,7 +851,10 @@ impl Processes {
             .unwrap();
             let len = out.len;
             &text[..len]
-        } else if matches!(inode, ROOT | SYS | KERNEL | FS | VM | INOTIFY_DIR) {
+        } else if matches!(
+            inode,
+            ROOT | SYS | KERNEL | FS | VM | INOTIFY_DIR | LO..=NET
+        ) {
             return Err(EISDIR);
         } else {
             let (pid, entry) = pid_entry(inode).ok_or(ENOENT)?;
@@ -827,6 +915,33 @@ impl Processes {
                 (KERNEL, 4, b"kernel", true),
                 (FS, 4, b"fs", true),
                 (VM, 4, b"vm", true),
+                (NET, 4, b"net", true),
+            ]
+        } else if dir == NET {
+            &[
+                (NET, 4, b".", true),
+                (SYS, 4, b"..", true),
+                (IPV4, 4, b"ipv4", true),
+            ]
+        } else if dir == IPV4 {
+            &[
+                (IPV4, 4, b".", true),
+                (NET, 4, b"..", true),
+                (CONF, 4, b"conf", true),
+            ]
+        } else if dir == CONF {
+            &[
+                (CONF, 4, b".", true),
+                (IPV4, 4, b"..", true),
+                (ALL, 4, b"all", true),
+                (DEFAULT, 4, b"default", true),
+                (LO, 4, b"lo", true),
+            ]
+        } else if (LO..=ALL).contains(&dir) {
+            &[
+                (dir, 4, b".", true),
+                (CONF, 4, b"..", true),
+                (FIRST_TAG + (ALL - dir), 8, b"tag", true),
             ]
         } else if dir == VM {
             &[
@@ -939,6 +1054,7 @@ pub(super) fn write_sysctl<U: super::User>(
     len: usize,
     offset: u64,
     cache: &mut super::DirIndex,
+    networks: &mut [NetConfig; MAX_FILE_TABLES],
 ) -> Result<usize> {
     // A numeric sysctl consumes a whole value at the start of the file.
     let mut buf = [0; 64];
@@ -946,6 +1062,13 @@ pub(super) fn write_sysctl<U: super::User>(
         return Err(super::EINVAL);
     }
     U::load(ptr, &mut buf[..len])?;
+    if let Some((net, dev)) = net_tag(inode) {
+        networks[net].tags[dev] = core::str::from_utf8(&buf[..len])
+            .ok()
+            .and_then(|s| s.trim_ascii().parse::<i32>().ok())
+            .ok_or(super::EINVAL)?;
+        return Ok(len);
+    }
     let value = core::str::from_utf8(&buf[..len])
         .ok()
         .and_then(|text| text.trim_ascii().parse::<usize>().ok())
@@ -1152,13 +1275,15 @@ impl FileState {
                 fdinfo_entry_inode(table, generation, fd)
             });
         }
-        self.proc.lookup(
-            parent,
-            name,
-            self.vm_memory.is_some(),
-            self.proc_pid(),
-            |pid| self.process_table_for_pid(pid).is_some(),
-        )
+        self.proc
+            .lookup(
+                parent,
+                name,
+                self.vm_memory.is_some(),
+                self.proc_pid(),
+                |pid| self.process_table_for_pid(pid).is_some(),
+            )
+            .map(|inode| self.scoped_sysctl(inode))
     }
 
     pub(super) fn proc_metadata(&self, inode: u32) -> Result<Metadata> {
@@ -1280,6 +1405,19 @@ impl FileState {
             output[..count].copy_from_slice(&rest[..count]);
             return Ok(count);
         }
+        if let Some((net, dev)) = net_tag(inode) {
+            let mut text = [0u8; 16];
+            let mut out = StatBuffer {
+                data: &mut text,
+                len: 0,
+            };
+            writeln!(out, "{}", self.networks[net].tags[dev]).unwrap();
+            let len = out.len;
+            let rest = text[..len].get(offset as usize..).unwrap_or_default();
+            let count = rest.len().min(output.len());
+            output[..count].copy_from_slice(&rest[..count]);
+            return Ok(count);
+        }
         self.proc.read(inode, offset, output, || self.memory())
     }
 
@@ -1343,7 +1481,7 @@ impl FileState {
             self.vm_memory.is_some(),
             self.proc_pid(),
             &table_pids,
-            emit,
+            |ino, kind, name, off| emit(self.scoped_sysctl(ino), kind, name, off),
         )
     }
 
@@ -1615,6 +1753,16 @@ impl FileState {
             CPUINFO => out.append(b"/proc/cpuinfo"),
             VERSION => out.append(b"/proc/version"),
             SYS => out.append(b"/proc/sys"),
+            NET => out.append(b"/proc/sys/net"),
+            IPV4 => out.append(b"/proc/sys/net/ipv4"),
+            CONF => out.append(b"/proc/sys/net/ipv4/conf"),
+            ALL => out.append(b"/proc/sys/net/ipv4/conf/all"),
+            DEFAULT => out.append(b"/proc/sys/net/ipv4/conf/default"),
+            LO => out.append(b"/proc/sys/net/ipv4/conf/lo"),
+            FIRST_TAG..=LAST_TAG => {
+                let name = ["all", "default", "lo"][(inode - FIRST_TAG) as usize % 3];
+                write!(out, "/proc/sys/net/ipv4/conf/{name}/tag").unwrap()
+            }
             VM => out.append(b"/proc/sys/vm"),
             DROP_CACHES => out.append(b"/proc/sys/vm/drop_caches"),
             KERNEL => out.append(b"/proc/sys/kernel"),

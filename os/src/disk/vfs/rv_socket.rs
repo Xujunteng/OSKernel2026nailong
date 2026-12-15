@@ -359,6 +359,12 @@ impl FileState {
             (SOCK_STREAM, 0 | 6) => Kind::Stream,
             _ => return Err(-93),
         };
+        // A newly created network namespace has no configured interfaces.
+        // Never attach new sockets to the initial namespace's IPv4 stack.
+        // Inherited socket descriptions continue using the original stack.
+        if self.processes[self.active].net != 0 {
+            return Err(-100); // ENETDOWN
+        }
         let number = self.next_open_fd::<U>()?;
         let socket = SocketFile {
             id: match kind {

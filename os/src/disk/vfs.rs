@@ -566,11 +566,16 @@ impl FdTable {
 #[derive(Clone, Copy)]
 struct ProcessFiles {
     pid: usize,
+    net: usize,
     fs: usize,
 }
 
 impl ProcessFiles {
-    const EMPTY: Self = Self { pid: 0, fs: 0 };
+    const EMPTY: Self = Self {
+        pid: 0,
+        net: 0,
+        fs: 0,
+    };
 }
 
 // Process identity and file tables are independent of CLONE_FS. One user
@@ -661,6 +666,7 @@ pub(crate) struct FileState {
     pub(crate) credentials: Credentials,
     workspace: Option<&'static str>,
     processes: [ProcessFiles; MAX_FILE_TABLES],
+    networks: [procfs::NetConfig; MAX_FILE_TABLES],
     paths: [FsPaths; fd_table::TASKS],
     fs_index: usize,
     tasks: [fd_table::TaskFiles; fd_table::TASKS],
@@ -704,6 +710,7 @@ impl FileState {
         Self {
             credentials: Credentials::ROOT,
             processes: [ProcessFiles::EMPTY; MAX_FILE_TABLES],
+            networks: [procfs::NetConfig::EMPTY; MAX_FILE_TABLES],
             paths: [FsPaths::EMPTY; fd_table::TASKS],
             fs_index: 0,
             tasks: [fd_table::TaskFiles::EMPTY; fd_table::TASKS],
@@ -1009,6 +1016,7 @@ impl FileState {
         self.record_locks = record_lock::RecordLocks::new();
         self.leases.reset();
         self.proc.reset();
+        self.networks.fill(procfs::NetConfig::EMPTY);
         self.proc_maps = None;
         self.processes.fill(ProcessFiles::EMPTY);
         self.init_tables();
@@ -4198,6 +4206,7 @@ impl FileState {
                     len,
                     position,
                     self.directory_index.get_mut(),
+                    &mut self.networks,
                 )?;
                 if inode == procfs::DROP_CACHES {
                     self.overlay_drop_caches();
