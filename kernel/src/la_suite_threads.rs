@@ -2,6 +2,14 @@
 //! Blocking Linux waits and lifetime of threads sharing one suite address space.
 use super::*;
 
+pub(super) fn monotonic_timespec(ticks: u64, hz: u64) -> [u8; 16] {
+    let mut ts = [0; 16];
+    ts[..8].copy_from_slice(&(ticks / hz).to_le_bytes());
+    let ns = (u128::from(ticks % hz) * 1_000_000_000 / u128::from(hz)) as u64;
+    ts[8..].copy_from_slice(&ns.to_le_bytes());
+    ts
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FutexKey {
     Process {
@@ -82,7 +90,8 @@ impl Tasks<'_> {
     ) -> usize {
         let mut woken = 0;
         let mut moved = 0;
-        for task in self.slots.iter_mut() {
+        for slot in self.used_slots() {
+            let task = &mut self.slots[slot];
             if let State::Futex {
                 key: from,
                 mask,
@@ -238,10 +247,10 @@ impl Tasks<'_> {
             113 => {
                 let raw = match args[0] as i32 {
                     0 | 5 => crate::la::rtc::unix_nanoseconds(),
-                    1 | 4 | 6 | 7 => Some(
-                        ((u128::from(constant_clock::ticks()) * 1_000_000_000) / u128::from(hz))
-                            as u64,
-                    ),
+                    1 | 4 | 6 | 7 => {
+                        let ts = monotonic_timespec(constant_clock::ticks(), hz);
+                        return Some(UserMemory::store(args[1], &ts).map_or_else(|e| e, |()| 0));
+                    }
                     2 | 3 => {
                         let ticks = if args[0] as i32 == 3 {
                             u128::from(task.thread_cpu.user) + u128::from(task.thread_cpu.system)

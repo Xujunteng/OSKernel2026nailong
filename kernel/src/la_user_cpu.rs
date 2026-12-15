@@ -1,5 +1,6 @@
 //! Connect the serial disk runner to the shared LoongArch 4 KiB user mappings
 //! and synchronous trap entry. The ELF loader and syscall policy stay here.
+use crate::la::mm::ELF_CLEAN;
 use crate::la::mm::{AddressSpace, PAGE_SIZE, Table};
 use crate::la::trap::{self, Context, Trap};
 use crate::la_user_elf::{
@@ -360,7 +361,9 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, initial_s
         for segment in mapping.segments() {
             let first = segment.offset / PAGE_SIZE;
             let pages = (segment.end - segment.start) / PAGE_SIZE;
-            flags[first..first + pages].fill(segment.flags as u8);
+            let access = segment.flags as u8 & 7;
+            let track = cfg!(feature = "la-suite") && access & 2 != 0;
+            flags[first..first + pages].fill(if track { access | ELF_CLEAN } else { access });
         }
         let stack = &mut flags[IMAGE_BYTES / PAGE_SIZE..][..mapping.stack_bytes / PAGE_SIZE];
         let (untouched, initial) =
@@ -372,17 +375,15 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, initial_s
     #[cfg(feature = "la-suite")]
     suite_process::map_sigreturn(space);
     for segment in mapping.segments() {
-        for va in (segment.start..segment.end).step_by(PAGE_SIZE) {
-            let offset = segment.offset + (va - segment.start);
-            // SAFETY: the loader packs page-aligned validated segments into
-            // IMAGE. The sole stopped task owns the backing for this run.
-            unsafe {
-                let page = NonNull::new(backing.image.add(offset)).unwrap();
-                let access = flags[offset / PAGE_SIZE];
-                space.map_user_access(va, page, access & 4 != 0, access & 2 != 0, access & 1 != 0)
-            }
-            .expect("validated LA image mapping");
+        let first = segment.offset / PAGE_SIZE;
+        let pages = (segment.end - segment.start) / PAGE_SIZE;
+        // SAFETY: the loader packs each validated page-aligned segment into
+        // one contiguous extent owned by the stopped group.
+        unsafe {
+            let base = NonNull::new(backing.image.add(segment.offset)).unwrap();
+            space.map_image_pages(segment.start, base, &flags[first..first + pages])
         }
+        .expect("validated LA image mapping");
     }
     let stack_flags = &flags[IMAGE_BYTES / PAGE_SIZE..][..mapping.stack_bytes / PAGE_SIZE];
     for (i, &access) in stack_flags.iter().enumerate() {
@@ -465,6 +466,29 @@ fn resolve_stack_fault(address: usize, ecode: usize, space: &mut AddressSpace<'_
         _ => return false,
     };
     install_stack_leaf(address & !(PAGE_SIZE - 1), required, space)
+}
+
+/// A private ELF leaf can still be write-protected after a kernel copyout
+/// cleared ELF_CLEAN. Always check the logical PF_W and the active mapping.
+#[cfg(feature = "la-suite")]
+fn resolve_image_write(address: usize, space: &mut AddressSpace<'_>) -> bool {
+    let va = address & !(PAGE_SIZE - 1);
+    // SAFETY: the boot hart stopped the active group before trap handling.
+    let mapping = unsafe { &*addr_of!(CURRENT_MAPPING) };
+    let Some(offset) = mapping.private_offset(va).filter(|&i| i < IMAGE_BYTES) else {
+        return false;
+    };
+    // SAFETY: the translation selects a page in the current private image.
+    let flags = unsafe { &mut (*active_view().flags)[offset / PAGE_SIZE] };
+    if *flags & 2 == 0
+        || space
+            .protect_user(va, *flags & 4 != 0, true, *flags & 1 != 0)
+            .is_err()
+    {
+        return false;
+    }
+    *flags &= !ELF_CLEAN;
+    true
 }
 
 /// Return None when the address belongs to the brk/mmap backend.
@@ -666,6 +690,12 @@ fn user_chunk(ptr: usize, write: bool) -> Option<(*mut u8, usize)> {
             return None;
         }
         let physical = if offset < IMAGE_BYTES {
+            // A kernel writer bypasses the user leaf. Invalidate the clean
+            // snapshot before handing out a writable physical pointer.
+            #[cfg(feature = "la-suite")]
+            if write {
+                unsafe { (*backing.flags)[offset / PAGE_SIZE] &= !ELF_CLEAN };
+            }
             unsafe { backing.image.add(offset) }
         } else {
             let stack_offset = offset - IMAGE_BYTES;

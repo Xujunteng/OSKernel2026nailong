@@ -168,7 +168,10 @@ impl Tasks<'_> {
         else {
             return;
         };
-        for task in self.slots.iter_mut() {
+        // Include waiting workers (even those borrowing a process slot),
+        // but avoid touching the unused middle of the task table on each exit.
+        for index in self.used_slots() {
+            let task = &mut self.slots[index];
             if task.group == parent && task.state == State::Waiting {
                 task.state = State::Ready;
             }
@@ -183,16 +186,20 @@ impl Tasks<'_> {
     /// Only a stopped group which loses its last external parent in the same
     /// session needs SIGHUP/SIGCONT. Capture candidates before reparenting.
     pub(super) fn stopped_groups_with_parent(&self) -> [bool; LIMIT] {
-        core::array::from_fn(|slot| self.slots[slot].stopped && !self.orphaned_pgroup(slot))
+        let mut linked = [false; LIMIT];
+        for (slot, entry) in linked[..self.process_end].iter_mut().enumerate() {
+            *entry = self.slots[slot].stopped && !self.orphaned_pgroup(slot);
+        }
+        linked
     }
 
     pub(super) fn resume_new_orphans(&mut self, before: [bool; LIMIT]) {
-        for (member, was_linked) in before.into_iter().enumerate() {
+        for (member, was_linked) in before[..self.process_end].iter().copied().enumerate() {
             // An earlier SIGCONT in this loop already cleared stopped for its whole group.
             if was_linked && self.slots[member].stopped && self.orphaned_pgroup(member) {
                 let pgid = self.slots[member].pgid;
                 for signal in [1, SIGCONT as usize] {
-                    for slot in 0..LIMIT {
+                    for slot in 0..self.process_end {
                         let process = &self.slots[slot];
                         if process.is_process(slot)
                             && process.pgid == pgid

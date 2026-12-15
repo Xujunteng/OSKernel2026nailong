@@ -68,7 +68,7 @@ impl Backing {
             Self::PendingFile(mapping) => mapping,
             Self::ResidentFile(slot) => refs.release_resident(slot),
         };
-        refs.release_mapping(mapping, files);
+        refs.release_mapping(mapping, 1, files);
     }
 }
 
@@ -126,7 +126,10 @@ struct SparsePage {
 
 struct Pages {
     slots: [Backing; ARENA_PAGES],
+    // All backings, including pending file pages, own references.
     resident: PageBits,
+    // Only materialized pages can have hardware leaves.
+    present: PageBits,
     sparse: Vec<SparsePage>,
 }
 
@@ -158,6 +161,9 @@ struct Manager {
     active: usize,
     // A slot hint only. Mapping identity and page offset must still match.
     fork_source: [Option<usize>; LIMIT],
+    // Page indices only, never frame IDs or permissions. Record a small
+    // working set of private pages written by children after fork.
+    child_writes: [[usize; 4]; LIMIT],
     shm: shm::Namespace,
     // Kernel copy-out cannot borrow the active AddressSpace. Publish any new
     // or separated frames just before PLV3 resumes, unless switch remaps them.
@@ -172,6 +178,7 @@ struct Manager {
 static mut VM: Manager = Manager {
     active: 0,
     fork_source: [None; LIMIT],
+    child_writes: [[usize::MAX; 4]; LIMIT],
     shm: shm::Namespace::EMPTY,
     refresh: PageBits::EMPTY,
     needs_refresh: false,
@@ -180,6 +187,7 @@ static mut VM: Manager = Manager {
         Pages {
             slots: [Backing::Empty; ARENA_PAGES],
             resident: PageBits::EMPTY,
+            present: PageBits::EMPTY,
             sparse: Vec::new(),
         }
     }; LIMIT],
@@ -313,17 +321,17 @@ impl FramePool {
         }
     }
 
-    fn retain_mapping(&mut self, slot: u16) {
+    fn retain_mapping(&mut self, slot: u16, count: usize) {
         self.mappings[usize::from(slot)]
             .as_mut()
             .expect("live file mapping")
-            .pages += 1;
+            .pages += count;
     }
 
-    fn release_mapping(&mut self, slot: u16, files: &mut FileState) {
+    fn release_mapping(&mut self, slot: u16, count: usize, files: &mut FileState) {
         let entry = &mut self.mappings[usize::from(slot)];
         let mapping = entry.as_mut().expect("live file mapping");
-        mapping.pages -= 1;
+        mapping.pages -= count;
         if mapping.pages == 0 {
             let mapping = entry.take().expect("last file mapping reference");
             files.release_mapping(&mapping.source);
@@ -493,10 +501,18 @@ impl Pages {
             .map_or(Backing::Empty, |i| self.sparse[i].backing)
     }
 
-    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.resident
-            .indices()
-            .chain(self.sparse.iter().map(|page| page.index))
+    // Pending pages have no frame and no hardware leaf. Coalesce only
+    // adjacent references to the same mapping inside one occupancy word.
+    // Stop on any hole, separately mapped alias or materialized page.
+    fn pending_run(&self, first: usize, bits: u64, mapping: u16) -> Range<usize> {
+        let count = (bits >> (first % 64)).trailing_ones() as usize;
+        let mut end = first + 1;
+        while end < first + count
+            && matches!(self.slots[end], Backing::PendingFile(m) if m == mapping)
+        {
+            end += 1;
+        }
+        first..end
     }
 
     fn set(&mut self, index: usize, backing: Backing) {
@@ -516,6 +532,11 @@ impl Pages {
             return;
         }
         self.slots[index] = backing;
+        if matches!(backing, Backing::Empty | Backing::PendingFile(_)) {
+            self.present.remove(index);
+        } else {
+            self.present.insert(index);
+        }
         if matches!(backing, Backing::Empty) {
             self.resident.remove(index);
         } else {
@@ -557,6 +578,7 @@ impl Pages {
                 frames.shm.unmap_page(frames.task, attach, frames.refs);
             }
             slot.release(frames.refs, files);
+            self.present.remove(index);
             self.resident.remove(index);
         }
     }
@@ -642,12 +664,6 @@ impl Pages {
         }
         Ok(())
     }
-
-    fn detach(&self, space: &mut AddressSpace<'_>) {
-        for index in self.indices() {
-            let _ = space.unmap_user(BASE + index * PAGE);
-        }
-    }
 }
 
 fn physical_prot(slot: Backing, prot: u8, refs: &FramePool) -> u8 {
@@ -671,14 +687,30 @@ impl Manager {
     fn discard(&mut self, task: usize, files: &mut FileState) {
         self.shm.discard(task, &mut self.refs);
         let pages = &mut self.pages[task];
-        for i in pages.resident.indices() {
-            pages.slots[i].release(&mut self.refs, files);
+        for word in 0..pages.resident.end {
+            let mut bits = pages.resident.words[word];
+            while bits != 0 {
+                let i = word * 64 + bits.trailing_zeros() as usize;
+                if let Backing::PendingFile(mapping) = pages.slots[i] {
+                    let run = pages.pending_run(i, bits, mapping);
+                    bits &= u64::MAX
+                        .checked_shl((run.end - word * 64) as u32)
+                        .unwrap_or(0);
+                    self.refs.release_mapping(mapping, run.len(), files);
+                    pages.slots[run].fill(Backing::Empty);
+                } else {
+                    bits &= bits - 1;
+                    pages.slots[i].release(&mut self.refs, files);
+                }
+            }
         }
         pages.resident.clear();
+        pages.present.clear();
         for mut page in core::mem::take(&mut pages.sparse) {
             page.backing.release(&mut self.refs, files);
         }
         self.fork_source[task] = None;
+        self.child_writes[task].fill(usize::MAX);
         self.layouts[task].clear_slot();
         self.locks[task] = MemoryLocks::EMPTY;
     }
@@ -910,6 +942,20 @@ pub(super) fn resolve_fault(address: usize, ecode: usize, space: &mut AddressSpa
             return false;
         }
         let i = (address - BASE) / PAGE;
+        if ecode == 4
+            && i < ARENA_PAGES
+            && let Some(parent) = vm.fork_source[vm.active]
+            && parent != vm.active
+            && matches!((vm.pages[vm.active].get(i), vm.pages[parent].get(i)),
+                (Backing::Anon(a), Backing::Anon(b)) |
+                (Backing::ResidentFile(a), Backing::ResidentFile(b)) if a == b)
+        {
+            let hot = &mut vm.child_writes[parent];
+            if !hot.contains(&i) {
+                hot.rotate_right(1);
+                hot[0] = i;
+            }
+        }
         if vm.materialize(i, access == 2, false).is_none() {
             return false;
         }
@@ -922,7 +968,10 @@ pub(super) fn resolve_fault(address: usize, ecode: usize, space: &mut AddressSpa
 pub(super) fn finish(space: &mut AddressSpace<'_>, files: &mut FileState) {
     with_vm(|vm| {
         // Drop every pin before the runner resets this case's VFS workspace.
-        vm.pages[vm.active].detach(space);
+        // PLV3 has stopped and this entire address space is going away.
+        // Unlink the root before releasing frames. The next image activation
+        // rebuilds all leaves, including the stack and signal trampoline.
+        space.clear();
         for task in 0..LIMIT {
             vm.discard(task, files);
         }
@@ -1036,7 +1085,7 @@ pub(super) fn syscall(
 
 /// The two optional TID writes can each straddle a page boundary.
 pub(super) struct ForkTidPages {
-    private: [usize; 4],
+    private: [usize; 8],
     // Allocate these slots while the fork can still fail without side effects.
     sparse: Vec<SparsePage>,
 }
@@ -1046,7 +1095,7 @@ pub(super) fn fork_tid_pages(
     child_tid: Option<usize>,
 ) -> Result<ForkTidPages, isize> {
     with_vm(|vm| {
-        let mut pages = [ARENA_PAGES; 4];
+        let mut pages = [usize::MAX; 8];
         let mut count = 0;
         for address in [parent_tid, child_tid].into_iter().flatten() {
             let first = address / PAGE;
@@ -1068,6 +1117,31 @@ pub(super) fn fork_tid_pages(
         if count > vm.refs.free {
             Err(ENOMEM)
         } else {
+            // The first four slots are available to mandatory TID writes.
+            // Only split additional hot pages when there is ample headroom.
+            // A stale hint (slot reuse, remap or mprotect) cannot change
+            // access rights or turn a shared page into a private one.
+            let required = count;
+            if vm.refs.free >= FRAMES / 2 {
+                for i in vm.child_writes[vm.active] {
+                    if i == usize::MAX
+                        || pages[..count].contains(&i)
+                        || !vm.layouts[vm.active]
+                            .page_prot(BASE + i * PAGE)
+                            .is_some_and(|p| p & 2 != 0)
+                    {
+                        continue;
+                    }
+                    match vm.pages[vm.active].get(i) {
+                        Backing::Anon(_) => {}
+                        Backing::ResidentFile(id)
+                            if matches!(vm.refs.resident(id).page, FileResidence::Private(_)) => {}
+                        _ => continue,
+                    }
+                    pages[count] = i;
+                    count += 1;
+                }
+            }
             let slots = &mut vm.refs.resident_files;
             let needed = pages[..count]
                 .iter()
@@ -1085,10 +1159,21 @@ pub(super) fn fork_tid_pages(
                     .count()
             };
             let additional = needed - unused;
-            if slots.len() + additional > usize::from(u16::MAX) + 1 {
-                return Err(ENOMEM);
+            if slots.len() + additional > usize::from(u16::MAX) + 1
+                || slots.try_reserve(additional).is_err()
+            {
+                // Speculative copies must never make an otherwise valid fork fail.
+                pages[required..].fill(usize::MAX);
+                let mandatory = pages[..required]
+                    .iter()
+                    .filter(|&&i| matches!(vm.pages[vm.active].get(i), Backing::ResidentFile(_)))
+                    .count();
+                let extra = mandatory.saturating_sub(unused);
+                if slots.len() + extra > usize::from(u16::MAX) + 1 {
+                    return Err(ENOMEM);
+                }
+                slots.try_reserve(extra).map_err(|_| ENOMEM)?;
             }
-            slots.try_reserve(additional).map_err(|_| ENOMEM)?;
             let mut sparse = Vec::new();
             sparse
                 .try_reserve_exact(vm.pages[vm.active].sparse.len())
@@ -1111,6 +1196,21 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
             .expect("fork requires distinct VM slots");
         src.fork_into(dst);
         vm.pages[child].sparse = tids.sparse;
+        // All low slots are inherited one-for-one. Pre-copy just the live
+        // bitmap prefix, then replace private backing IDs in place. Sparse
+        // reservations are still inserted into the preallocated child vector.
+        let [source, target] = vm
+            .pages
+            .get_disjoint_mut([parent, child])
+            .expect("distinct fork slots");
+        for (src, dst) in [
+            (&source.resident, &mut target.resident),
+            (&source.present, &mut target.present),
+        ] {
+            debug_assert_eq!(dst.end, 0);
+            dst.words[..src.end].copy_from_slice(&src.words[..src.end]);
+            dst.end = src.end;
+        }
         let copy_page = |vm: &mut Manager, index: usize| {
             let slot = vm.pages[parent].get(index);
             match slot {
@@ -1132,11 +1232,15 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
                         vm.mark_refresh(index);
                     }
                 }
-                Backing::PendingFile(slot) => vm.refs.retain_mapping(slot),
+                Backing::PendingFile(_) => unreachable!("pending pages are batched"),
                 Backing::ResidentFile(slot) => {
                     let file = vm.refs.resident(slot);
-                    vm.refs.retain_mapping(file.mapping);
-                    if matches!(file.page, FileResidence::Private(_)) {
+                    vm.refs.retain_mapping(file.mapping, 1);
+                    if matches!(file.page, FileResidence::Private(_))
+                        && vm.layouts[parent]
+                            .page_prot(BASE + index * PAGE)
+                            .is_some_and(|p| p & 2 != 0)
+                    {
                         if tids.private.contains(&index) {
                             let backing = vm
                                 .refs
@@ -1147,11 +1251,7 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
                         }
                         // An already read-only leaf needs no permission revocation.
                         // A later mprotect recomputes the COW restriction.
-                        if file.users == 1
-                            && vm.layouts[parent]
-                                .page_prot(BASE + index * PAGE)
-                                .is_some_and(|p| p & 2 != 0)
-                        {
+                        if file.users == 1 {
                             vm.mark_refresh(index);
                         }
                     }
@@ -1159,7 +1259,11 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
                 }
                 _ => {}
             }
-            vm.pages[child].set(index, slot);
+            if index < ARENA_PAGES {
+                vm.pages[child].slots[index] = slot;
+            } else {
+                vm.pages[child].set(index, slot);
+            }
         };
         // copy_page only updates the child's slots and shared reference counts.
         // Snapshot one occupied word at a time before borrowing the manager.
@@ -1167,8 +1271,20 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
             let mut bits = vm.pages[parent].resident.words[word];
             while bits != 0 {
                 let index = word * 64 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                copy_page(vm, index);
+                if let Backing::PendingFile(mapping) = vm.pages[parent].slots[index] {
+                    let run = vm.pages[parent].pending_run(index, bits, mapping);
+                    let rest = bits
+                        & u64::MAX
+                            .checked_shl((run.end - word * 64) as u32)
+                            .unwrap_or(0);
+                    vm.refs.retain_mapping(mapping, run.len());
+                    let dst = &mut vm.pages[child];
+                    dst.slots[run].fill(Backing::PendingFile(mapping));
+                    bits = rest;
+                } else {
+                    bits &= bits - 1;
+                    copy_page(vm, index);
+                }
             }
         }
         for n in 0..vm.pages[parent].sparse.len() {
@@ -1184,14 +1300,49 @@ pub(super) fn discard_fork(child: usize, files: &mut FileState) {
     with_vm(|vm| vm.discard(child, files));
 }
 
+pub(super) fn can_park() -> bool {
+    with_vm(|vm| !vm.needs_refresh)
+}
+
+pub(super) fn restore_parent(task: usize) {
+    with_vm(|vm| {
+        vm.active = task;
+        vm.refresh.clear();
+        vm.needs_refresh = false;
+    });
+}
+
 pub(super) fn select(task: usize, space: &mut AddressSpace<'_>) {
     // The process switch has just cleared and rebuilt the image page tables.
     with_vm(|vm| {
         vm.active = task;
         vm.refresh.clear();
         vm.needs_refresh = false;
-        for i in vm.pages[task].indices() {
-            vm.install_page(i, space);
+        let pages = &vm.pages[task];
+        for word in 0..pages.present.end {
+            let bits = pages.present.words[word];
+            if bits == 0 {
+                continue;
+            }
+            let first = word * 64;
+            let start = BASE + first * PAGE;
+            // SAFETY: all frames remain pinned throughout this dispatch.
+            // Recompute COW restrictions even for previously writable leaves.
+            unsafe {
+                space.map_vm_word(start, bits, |bit| {
+                    let slot = pages.slots[first + bit];
+                    let prot = vm.layouts[task].page_prot(start + bit * PAGE)?;
+                    let prot = physical_prot(slot, prot, &vm.refs);
+                    if prot == 0 {
+                        return None;
+                    }
+                    Some((slot.address(&vm.refs)?, prot))
+                })
+            }
+            .expect("bounded LA suite page tables");
+        }
+        for page in &pages.sparse {
+            vm.install_page(page.index, space);
         }
     });
 }
@@ -1215,6 +1366,7 @@ pub(super) fn invalidate_file(identity: u64, first: usize, space: &mut AddressSp
                     // the last resident reference permits physical reuse.
                     vm.refs.release_resident(slot);
                     pages.slots[index] = Backing::PendingFile(resident.mapping);
+                    pages.present.remove(index);
                 }
             }
         }
@@ -1223,7 +1375,10 @@ pub(super) fn invalidate_file(identity: u64, first: usize, space: &mut AddressSp
 
 pub(super) fn exit(space: &mut AddressSpace<'_>, files: &mut FileState) {
     with_vm(|vm| {
-        vm.pages[vm.active].detach(space);
+        // PLV3 has stopped and this entire address space is going away.
+        // Unlink the root before releasing frames. The next image activation
+        // rebuilds all leaves, including the stack and signal trampoline.
+        space.clear();
         vm.discard(vm.active, files);
     });
 }

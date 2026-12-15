@@ -67,7 +67,7 @@ impl Tasks<'_> {
             .take()
             .unwrap_or(self.slots[owner].pgid);
         let mut live_child = false;
-        for (slot, child) in self.slots[..LIMIT].iter_mut().enumerate() {
+        for (slot, child) in self.slots[..self.process_end].iter_mut().enumerate() {
             if !child.is_process(slot) || child.id.parent_pid != parent {
                 continue;
             }

@@ -5555,3 +5555,43 @@ fn errno(error: ext4::Error) -> isize {
         _ => EIO,
     }
 }
+
+#[cfg(any(target_arch = "loongarch64", test))]
+impl FileState {
+    /// Nonblocking regular-file I/O during a single user dispatch. Caller
+    /// has validated buffer permissions and the file-size limit. Decline
+    /// before modifying anything if the normal syscall path is required.
+    pub(crate) fn resident_io(
+        &mut self,
+        fd: usize,
+        buf: &mut [u8],
+        write: bool,
+        now: Option<(i64, u32)>,
+    ) -> bool {
+        let Ok((slot, file)) = self.open_file(fd) else {
+            return false;
+        };
+        let Object::Node(inode) = file.object else {
+            return false;
+        };
+        if inode < FIRST_INODE
+            || file.device.is_some()
+            || file.flags & (O_PATH | O_APPEND | O_SYNC | O_DIRECT | O_NOATIME | O_ASYNC) != 0
+            || !matches!((file.flags & 3, write), (2, _) | (1, true) | (0, false))
+            || self.inotifies.has_watches()
+            || self.mount_flags(file.mount) != 0
+            || self.check_tmpfs_writable(inode).is_err()
+        {
+            return false;
+        }
+        if !self
+            .ram
+            .borrow_mut()
+            .resident_io(inode, file.offset, buf, write, now)
+        {
+            return false;
+        }
+        self.files[slot].as_mut().unwrap().offset += buf.len() as u64;
+        true
+    }
+}

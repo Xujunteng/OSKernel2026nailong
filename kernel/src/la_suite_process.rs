@@ -255,12 +255,9 @@ impl Task {
 static mut SIGNAL_ACTIONS: [Actions; LIMIT] = [Actions::EMPTY; LIMIT];
 static mut PROCESS_CPU: [CpuTimes; LIMIT] = [CpuTimes::ZERO; LIMIT];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DispatchQueue {
-    GlobalOrdinary,
-    LocalOrdinary,
-    Other,
-}
+#[path = "la_suite_turns.rs"]
+mod turns;
+use turns::{DispatchQueue, Turns};
 
 #[derive(Clone, Copy)]
 struct Dispatch {
@@ -270,12 +267,17 @@ struct Dispatch {
     deadline: u64,
 }
 
+// One spare set of tables for an immediate fork handoff. Never keep
+// a parent across a second switch or restore it while its child is live.
+static mut SPARE_TABLES: [Table; TABLE_COUNT] = [const { Table::EMPTY }; TABLE_COUNT];
+
 struct Tasks<'a> {
+    spare: AddressSpace<'static>,
+    parked_parent: Option<usize>,
     slots: &'a mut [Task; TASKS],
     actions: &'a mut [Actions; LIMIT],
     active: usize,
-    active_queue: DispatchQueue,
-    last_global_normal: usize,
+    turns: Turns,
     rt_window: RtWindow,
     idle_latency: idle::IdleLatency,
     process_end: usize,
@@ -382,8 +384,7 @@ impl<'a> Tasks<'a> {
         Self {
             slots,
             active: 0,
-            active_queue: DispatchQueue::GlobalOrdinary,
-            last_global_normal: 0,
+            turns: Turns::new(),
             rt_window: RtWindow::new(now, hz),
             idle_latency: idle::IdleLatency::new(hz),
             process_end: 1,
@@ -397,6 +398,11 @@ impl<'a> Tasks<'a> {
             scheduled_at: now,
             reschedule_after_dispatch: false,
             kernel_slice: None,
+            // SAFETY: each disk suite runs on the boot hart, with no other
+            // live Tasks or address space borrowing this spare table pool.
+            spare: unsafe { AddressSpace::new(&mut *addr_of_mut!(SPARE_TABLES)) }
+                .expect("spare LA tables"),
+            parked_parent: None,
             actions,
         }
     }
@@ -480,30 +486,38 @@ impl<'a> Tasks<'a> {
         }
     }
 
-    fn record_dispatch(&mut self, queue: DispatchQueue) {
-        self.active_queue = queue;
-        if queue == DispatchQueue::GlobalOrdinary {
-            self.last_global_normal = self.active;
-        }
-    }
-
     fn switch(
         &mut self,
         slot: usize,
         queue: DispatchQueue,
-        space: &mut AddressSpace<'_>,
+        space: &mut AddressSpace<'static>,
         fs: &mut crate::vfs::FileState,
     ) {
         let owner = self.slots[slot].group;
         let vm = self.slots[owner].vm;
+        let parked = self.parked_parent.take();
         if ACTIVE_GROUP.load(Ordering::Relaxed) != vm {
             ACTIVE_GROUP.store(vm, Ordering::Relaxed);
-            activate_image(space, self.slots[owner].mapping, None);
-            suite_vm::select(vm, space);
+            if parked == Some(slot) && !self.slots[self.active].state.is_live() {
+                // The direct child has dropped all inherited references.
+                // No new sharer remains, so pre-fork COW permissions are
+                // valid again. An ASID rollover forces a fresh entry.
+                core::mem::swap(space, &mut self.spare);
+                // SAFETY: as in activate_image, the only hart has stopped PLV3.
+                unsafe { addr_of_mut!(CURRENT_MAPPING).write(self.slots[owner].mapping) };
+                suite_vm::restore_parent(vm);
+                #[cfg(feature = "la-nx-refill")]
+                unsafe {
+                    trap::restore_parent(space, self.slots[slot].context.pc)
+                }
+            } else {
+                activate_image(space, self.slots[owner].mapping, None);
+                suite_vm::select(vm, space);
+            }
         }
         self.active = slot;
         fs.credentials = self.slots[slot].credentials;
-        self.record_dispatch(queue);
+        self.turns.queue = queue;
         let child_tid = core::mem::take(&mut self.slots[slot].child_set_tid);
         if child_tid != 0 {
             // The new task now owns the active user mappings (schedule_tail).
@@ -558,9 +572,19 @@ impl<'a> Tasks<'a> {
         }
 
         let realtime = self.next_fifo_ready();
-        let (ordinary, prefer_local, boundary) = self.rt_window.phase(now);
+        let (ordinary, prefer_local, mut boundary) = self.rt_window.phase(now);
         if let Some(rt) = realtime {
-            if !ordinary {
+            let fifo_pid = self.slots[rt].id.pid;
+            if !ordinary
+                && self
+                    .turns
+                    .missed_global(fifo_pid, now, self.rt_window.period())
+            {
+                // One bounded dispatch, using the same 100 us allowance as
+                // a late slice below. Fatal signals, new FIFO leaders, sleep
+                // deadlines and the case limit still take precedence.
+                boundary = boundary.min(now.saturating_add((self.rt_window.period() / 200).max(1)));
+            } else if !ordinary {
                 return Some(Dispatch {
                     slot: rt,
                     queue: DispatchQueue::Other,
@@ -581,7 +605,7 @@ impl<'a> Tasks<'a> {
                 if now < turn_end && eligible(self.active) {
                     return Some(Dispatch {
                         slot: self.active,
-                        queue: DispatchQueue::LocalOrdinary,
+                        queue: DispatchQueue::LocalOrdinary { fifo_pid },
                         preempt: false,
                         deadline: boundary.min(turn_end),
                     });
@@ -595,7 +619,7 @@ impl<'a> Tasks<'a> {
                 if let Some(slot) = slot {
                     return Some(Dispatch {
                         slot,
-                        queue: DispatchQueue::LocalOrdinary,
+                        queue: DispatchQueue::LocalOrdinary { fifo_pid },
                         preempt: true,
                         deadline: boundary,
                     });
@@ -604,14 +628,15 @@ impl<'a> Tasks<'a> {
         }
         // Resume after the last global ordinary turn. Preferred local turns
         // keep their own order and yield at the boundary to the global queue.
-        let first = self.last_global_normal + 1;
-        let entering_global = self.active_queue != DispatchQueue::GlobalOrdinary
+        let first = self.turns.first(self.active);
+        let entering_global = self.turns.queue != DispatchQueue::GlobalOrdinary
             || self.slots[self.active].scheduling.priority != 0;
-        let normal = self
-            .used_slots()
-            .skip_while(|&slot| slot < first)
-            .chain(self.used_slots().take_while(|&slot| slot < first))
-            .find(|&slot| self.slots[slot].scheduling.priority == 0 && self.runnable(slot));
+        let normal = self.turns.choose_global(
+            self.used_slots()
+                .skip_while(|&slot| slot < first)
+                .chain(self.used_slots().take_while(|&slot| slot < first))
+                .filter(|&slot| self.slots[slot].scheduling.priority == 0 && self.runnable(slot)),
+        );
         let slot = normal.or(realtime)?;
         Some(Dispatch {
             slot,
@@ -794,7 +819,8 @@ impl<'a> Tasks<'a> {
         args: [usize; 6],
         next_pid: &mut usize,
         fs: &mut crate::vfs::FileState,
-    ) -> Result<usize, isize> {
+    ) -> Result<(usize, bool), isize> {
+        let mut parkable = false;
         const CLONE_PARENT: usize = 0x8000;
         const CLONE_FILES: usize = 0x400;
         const THREAD: usize = 0x100 | 0x800 | 0x10000;
@@ -903,6 +929,9 @@ impl<'a> Tasks<'a> {
                     image_pool::release(vm);
                     return Err(error);
                 }
+                // The parent must not have pending leaf changes from
+                // checking the clone buffers, nor a TID copyout after fork.
+                parkable = args[0] & PARENT_SETTID == 0 && suite_vm::can_park();
                 suite_vm::fork(vm, pid, tids);
             }
             self.actions[child] = self.actions[group];
@@ -1004,7 +1033,7 @@ impl<'a> Tasks<'a> {
             trace_process(format_args!("fork parent={} child={}", parent, pid));
         }
         self.slots[self.active].complete_syscall(pid as isize);
-        Ok(child)
+        Ok((child, parkable))
     }
 
     // LA assigns monotonically increasing PIDs within a suite job. A group
@@ -1165,7 +1194,7 @@ impl<'a> Tasks<'a> {
 }
 
 pub(super) fn run(
-    space: &mut AddressSpace<'_>,
+    space: &mut AddressSpace<'static>,
     context: Context,
     mapping: ImageMapping,
     root: ProcessIdentity,
@@ -1234,10 +1263,10 @@ pub(super) fn run(
         }
         let mut deadline = tasks.next_deadline().unwrap_or(case_limit).min(case_limit);
         if let Some(next) = selection {
-            if next.slot == tasks.active && next.queue != tasks.active_queue {
+            if next.slot == tasks.active && next.queue != tasks.turns.queue {
                 // The same task can continue under a different queue when a
-                // window ends. Record the turn without restarting its slice.
-                tasks.record_dispatch(next.queue);
+                // window ends. Change class without restarting the slice.
+                tasks.turns.queue = next.queue;
             }
             deadline = deadline.min(next.deadline);
         }
@@ -1272,13 +1301,102 @@ pub(super) fn run(
             break;
         }
         let tgid = tasks.slots[tasks.slots[active].group].id.pid;
+        // No pipe, socket or watch can become ready through resident_io.
+        // Keep CPU timers and pending signals on the normal dispatch path.
+        let allow_inline = tasks.posix.len() == 0
+            && tasks.slots[active].state == State::Ready
+            && tasks.slots[active].signals.pending.mask == 0
+            && tasks.slots[tasks.slots[active].group].shared_pending.mask == 0;
+        let parked = tasks.parked_parent.is_some();
         let task = &mut tasks.slots[active];
         suite_vm::refresh(space);
         let entered_at = constant_clock::ticks();
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
-        let event = unsafe { trap::resume_for(space, &mut task.context, interval) };
+        let mut file_clock = crate::la::rtc::FileClock::default();
+        let (event, user) = unsafe {
+            trap::resume_io(space, &mut task.context, interval, |ctx| {
+                if !allow_inline {
+                    return false;
+                }
+                // These task-local operations cannot block. The caller has
+                // already ruled out pending signals and CPU timers. Mask
+                // copyout is restricted to the private ELF/stack, as VM
+                // copies can require COW and a return to the page-table path.
+                if ctx.regs[11] == 99 && ctx.regs[5] == 24 {
+                    task.robust = ctx.regs[4];
+                    ctx.regs[4] = 0;
+                    return true;
+                }
+                if matches!(ctx.regs[11], 96 | 178) {
+                    if ctx.regs[11] == 96 {
+                        task.clear_tid = ctx.regs[4];
+                    }
+                    ctx.regs[4] = task.id.pid;
+                    return true;
+                }
+                if ctx.regs[11] == 135 {
+                    if ![ctx.regs[5], ctx.regs[6]].into_iter().all(|ptr| {
+                        ptr == 0
+                            || (ptr % PAGE_SIZE <= PAGE_SIZE - 8
+                                && task.mapping.private_offset(ptr).is_some())
+                    }) {
+                        return false;
+                    }
+                    let args = ctx.regs[4..10].try_into().unwrap();
+                    ctx.regs[4] =
+                        task.signals
+                            .sigprocmask(args, UserMemory::load, UserMemory::store)
+                            as usize;
+                    return true;
+                }
+                if ctx.regs[11] == 113 && matches!(ctx.regs[4] as i32, 1 | 4 | 6 | 7) {
+                    let address = ctx.regs[5];
+                    if address % PAGE_SIZE > PAGE_SIZE - 16
+                        || task.mapping.private_offset(address).is_none()
+                    {
+                        return false;
+                    }
+                    let Some((data, _)) = user_chunk(address, true) else {
+                        return false;
+                    };
+                    // One writable, private page. VM/COW buffers and CPU or
+                    // realtime clocks still use the regular syscall path.
+                    let ts = threads::monotonic_timespec(constant_clock::ticks(), hz);
+                    core::ptr::copy_nonoverlapping(ts.as_ptr(), data, ts.len());
+                    ctx.regs[4] = 0;
+                    return true;
+                }
+                if parked || !matches!(ctx.regs[11], 63 | 64) || limits.fsize.soft != usize::MAX {
+                    return false;
+                }
+                let write = ctx.regs[11] == 64;
+                let (fd, ptr, len) = (ctx.regs[4], ctx.regs[5], ctx.regs[6]);
+                // Only ELF/stack pages. VM-backed buffers may need to fault,
+                // break COW or alias a file page. Keep those on the slow path.
+                if len == 0
+                    || len > PAGE_SIZE - ptr % PAGE_SIZE
+                    || task.mapping.private_offset(ptr).is_none()
+                {
+                    return false;
+                }
+                let Some((data, _)) = user_chunk(ptr, !write) else {
+                    return false;
+                };
+                // PLV3 is stopped. The range fits in one task-private page,
+                // disjoint from both the file page pool and the kernel stack.
+                let buf = core::slice::from_raw_parts_mut(data, len);
+                if !fs
+                    .descriptors
+                    .resident_io(fd, buf, write, file_clock.timestamp())
+                {
+                    return false;
+                }
+                ctx.regs[4] = len;
+                true
+            })
+        };
         let trapped_at = constant_clock::ticks();
-        let user = task.context.last_user_ticks();
+        tasks.turns.entered(active, tasks.rt_window.end());
         // Setting up and restoring the trap context used the same hart in PLV0.
         let system = trapped_at.wrapping_sub(entered_at).saturating_sub(user);
         tasks.charge_cpu(active, user, system);
@@ -1288,10 +1406,22 @@ pub(super) fn run(
         let task = &mut tasks.slots[active];
         let id = task.context.regs[11];
         let args: [usize; 6] = task.context.regs[4..10].try_into().unwrap();
+        // Only keep the one-hop cache across task-local operations and
+        // descriptor control, never clone, exec, mapping changes or file
+        // writes/truncation that may invalidate another VM's backing.
+        if event.code != 11
+            || !matches!(
+                id,
+                20..=22 | 57 | 93 | 94 | 96 | 99 | 113 | 135 | 172 | 173 | 178
+            )
+        {
+            tasks.parked_parent = None;
+        }
         if event.is_timer() {
             // PC already identifies the interrupted instruction. The common
             // dispatch path wakes due sleepers without advancing that PC.
-        } else if resolve_stack_fault(event.badv, event.code, space)
+        } else if (event.code == 4 && resolve_image_write(event.badv, space))
+            || resolve_stack_fault(event.badv, event.code, space)
             || suite_vm::resolve_fault(event.badv, event.code, space)
         {
             continue; // Retry the instruction using the newly installed leaf.
@@ -1649,17 +1779,28 @@ pub(super) fn run(
                     continue;
                 }
                 220 => match tasks.fork(args, next_pid, fs.descriptors) {
-                    Ok(child) => {
+                    Ok((child, parkable)) => {
                         forked += 1;
-                        if tasks.slots[active].scheduling.priority == 0
-                            && tasks.active_queue == DispatchQueue::GlobalOrdinary
+                        // A thread joins the ordinary rotation. Handing every
+                        // clone the CPU here would force its creator to wait
+                        // behind every earlier sibling after each successful
+                        // pthread_create. Never restart the creator's slice.
+                        if tasks.slots[child].group != tasks.slots[active].group
+                            && tasks.slots[active].scheduling.priority == 0
+                            && tasks.turns.queue == DispatchQueue::GlobalOrdinary
                         {
+                            if parkable {
+                                #[cfg(feature = "la-nx-refill")]
+                                trap::park_parent();
+                                core::mem::swap(space, &mut tasks.spare);
+                            }
                             tasks.switch(
                                 child,
                                 DispatchQueue::GlobalOrdinary,
                                 space,
                                 fs.descriptors,
                             );
+                            tasks.parked_parent = parkable.then_some(active);
                         }
                         continue;
                     }
@@ -1691,7 +1832,7 @@ pub(super) fn run(
                     // Preserve only its remaining turn. Re-exec cannot renew it.
                     let first_load = (!task.execed
                         && task.scheduling.priority == 0
-                        && tasks.active_queue == DispatchQueue::GlobalOrdinary)
+                        && tasks.turns.queue == DispatchQueue::GlobalOrdinary)
                         .then(constant_clock::ticks);
                     match task.exec((active, vm), stack_limit, (id, args), space, fs) {
                         Ok(()) => {
