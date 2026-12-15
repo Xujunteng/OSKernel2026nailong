@@ -1,8 +1,11 @@
 //! Single-hart LoongArch paging and device address translation for QEMU virt.
+#[path = "table_reset.rs"]
+mod table_reset;
 use core::arch::asm;
 use core::ptr::NonNull;
 #[cfg(feature = "la-suite")]
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use table_reset::TableWrites;
 
 #[cfg(feature = "la-suite")]
 static USER_RAM_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -80,6 +83,7 @@ pub struct AddressSpace<'a> {
     tables: &'a mut [Table],
     physical: usize,
     used: usize,
+    writes: TableWrites,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,11 +99,13 @@ impl<'a> AddressSpace<'a> {
         let bytes = core::mem::size_of_val(tables);
         let start = NonNull::new(tables.as_mut_ptr().cast()).ok_or(MapError::Address)?;
         let physical = dma_address(start, bytes).ok_or(MapError::Address)? as usize;
-        tables[0] = Table::EMPTY;
+        let mut writes = TableWrites::new();
+        writes.reset(0, &mut tables[0].0);
         Ok(Self {
             tables,
             physical,
             used: 1,
+            writes,
         })
     }
 
@@ -107,7 +113,7 @@ impl<'a> AddressSpace<'a> {
     /// Each table is cleared when reused and resume_for flushes the old TLB.
     #[cfg(feature = "la-firstcase")]
     pub fn clear(&mut self) {
-        self.tables[0] = Table::EMPTY;
+        self.writes.reset(0, &mut self.tables[0].0);
         self.used = 1;
     }
 
@@ -163,7 +169,9 @@ impl<'a> AddressSpace<'a> {
             let entry = self.tables[table].0[index] as usize;
             if entry == 0 {
                 let next = self.used;
-                self.tables[next].0.fill(0);
+                // A child is cleared before the parent can reference it.
+                self.writes.reset(next, &mut self.tables[next].0);
+                self.writes.mark(table, index);
                 self.tables[table].0[index] = (self.physical + next * PAGE_SIZE) as u64;
                 self.used += 1;
                 table = next;
@@ -176,6 +184,9 @@ impl<'a> AddressSpace<'a> {
         if *entry != 0 {
             return Err(MapError::AlreadyMapped);
         }
+        // protect_user and unmap_user only touch an existing leaf. Its
+        // mark survives both operations until this table is reset.
+        self.writes.mark(table, index);
         *entry = pa | PTE_VALID_USER | access_bits(readable, writable, executable);
         Ok(())
     }
