@@ -322,6 +322,10 @@ fn try_run(
 /// slot's brk/mmap leaves before it can reenter user mode.
 fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, initial_sp: Option<usize>) {
     // SAFETY: only this hart owns the active slot and PLV3 has stopped.
+    #[cfg(feature = "la-suite")]
+    if initial_sp.is_some() {
+        image_pool::forget_copy();
+    }
     let backing = active_view();
     let flags = unsafe { &mut *backing.flags };
     if let Some(sp) = initial_sp {
@@ -455,6 +459,7 @@ fn mprotect_image(
     // SAFETY: these views belong to the stopped task on the sole hart.
     let mapping = unsafe { &*addr_of!(CURRENT_MAPPING) };
     mapping.private_offset(addr)?;
+    image_pool::forget_copy();
     if range
         .clone()
         .step_by(PAGE_SIZE)

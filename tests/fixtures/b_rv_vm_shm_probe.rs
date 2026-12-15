@@ -103,6 +103,58 @@ fn copyout_rlimit(address: usize) {
     );
 }
 
+// Reuse a child slot, including a child which changes an inherited
+// page's protection. Let the child fault the executable file in first.
+fn inherited_text() {
+    #[repr(C, align(4096))]
+    struct Data([usize; PAGE / 8]);
+    static mut DATA: Data = Data([17; PAGE / 8]);
+    let image = (&raw mut DATA) as usize;
+    let fd = sys(
+        56,
+        [(-100isize) as usize, PATH.as_ptr() as usize, 0, 0, 0, 0],
+    );
+    check(fd >= 0, 141);
+    let mapped = sys(222, [0, PAGE, 5, 2, fd as usize, 0]);
+    check(
+        mapped > 0 && sys(57, [fd as usize, 0, 0, 0, 0, 0]) == 0,
+        142,
+    );
+    let file = mapped as usize;
+    protect(image, 1);
+    for attempt in 0..5 {
+        let want = if attempt < 4 { 17 } else { 19 };
+        let pid = sys(220, [SIGCHLD, 0, 0, 0, 0, 0]);
+        if pid == 0 {
+            check(
+                read_word(image) == want && read_word(file) as u32 == 0x464c457f,
+                143,
+            );
+            if attempt == 2 {
+                protect(image, 3);
+                write_word(image, 23);
+                protect(image, 1);
+                protect(file, 3);
+                write_word(file, 29);
+                check(read_word(image) == 23 && read_word(file) == 29, 144);
+            }
+            finish(0);
+        }
+        wait_child(pid);
+        check(
+            read_word(image) == want && read_word(file) as u32 == 0x464c457f,
+            145,
+        );
+        if attempt == 3 {
+            protect(image, 3);
+            write_word(image, 19);
+            protect(image, 1);
+        }
+    }
+    protect(image, 3);
+    check(sys(215, [file, PAGE, 0, 0, 0, 0]) == 0, 146);
+}
+
 // A full page so changing its protection never affects unrelated statics.
 #[cfg(target_arch = "riscv64")]
 fn image_fork() {
@@ -579,6 +631,7 @@ extern "C" fn run(stack: *const usize) -> ! {
     }
     #[cfg(target_arch = "riscv64")]
     image_fork();
+    inherited_text();
     prefault_anonymous();
     sparse_reuse();
     large_reservations();

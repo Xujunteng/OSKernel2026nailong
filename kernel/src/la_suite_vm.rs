@@ -141,6 +141,8 @@ impl MemoryLocks {
 
 struct Manager {
     active: usize,
+    // A slot hint only. Mapping identity and page offset must still match.
+    fork_source: [Option<usize>; LIMIT],
     shm: shm::Namespace,
     // Kernel copy-out cannot borrow the active AddressSpace. Publish any new
     // or separated frames just before PLV3 resumes, unless switch remaps them.
@@ -154,6 +156,7 @@ struct Manager {
 
 static mut VM: Manager = Manager {
     active: 0,
+    fork_source: [None; LIMIT],
     shm: shm::Namespace::EMPTY,
     refresh: PageBits::EMPTY,
     needs_refresh: false,
@@ -657,6 +660,7 @@ impl Manager {
         for mut page in core::mem::take(&mut pages.sparse) {
             page.backing.release(&mut self.refs, files);
         }
+        self.fork_source[task] = None;
         self.layouts[task] = VmLayout::new(BASE);
         self.locks[task] = MemoryLocks::EMPTY;
     }
@@ -765,6 +769,23 @@ impl Manager {
         let source = match backing {
             Backing::PendingFile(mapping) => {
                 let result = self.refs.fault_file(mapping, index, write)?;
+                // A child may be the first to execute an inherited library
+                // page. Populate the same pending, read-only disk page in
+                // the inactive parent too. Both slots already own mapping
+                // references. A later write uses normal resident-file COW.
+                if !write
+                    && let Some(parent) = self.fork_source[self.active]
+                    && parent != self.active
+                    && matches!(self.pages[parent].get(index), Backing::PendingFile(m) if m == mapping)
+                    && !self.refs.mapping(mapping).source.is_ram()
+                    && !self.refs.mapping(mapping).source.shared
+                    && self.layouts[parent].page_prot(BASE + index * PAGE) == Some(5)
+                    && self.layouts[self.active].page_prot(BASE + index * PAGE) == Some(5)
+                    && let Backing::ResidentFile(slot) = result
+                {
+                    self.refs.retain_resident(slot);
+                    self.pages[parent].set(index, result);
+                }
                 self.pages[self.active].set(index, result);
                 self.mark_refresh(index);
                 return Some(result);
@@ -1052,6 +1073,7 @@ pub(super) fn fork_tid_pages(
 pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
     with_vm(|vm| {
         let parent = vm.active;
+        vm.fork_source[child] = Some(parent);
         vm.layouts[child] = vm.layouts[parent];
         vm.pages[child].sparse = tids.sparse;
         let copy_page = |vm: &mut Manager, index: usize| {

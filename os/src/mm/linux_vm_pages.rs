@@ -36,7 +36,61 @@ enum Backing {
         slot: usize,
         writable: bool,
     },
-    File(Box<[MappedPage; 1]>),
+    File(FileSlot),
+}
+
+// Read-only private disk mappings share their deferred page descriptors
+// across fork. Keep the array stable while any leaf can reference it and
+// release an individual frame as soon as its last mapping disappears.
+struct TextPage {
+    page: MappedPage,
+    users: core::sync::atomic::AtomicUsize,
+}
+
+enum FileSlot {
+    Single(Box<[MappedPage; 1]>),
+    Text(Arc<Vec<TextPage>>, usize),
+}
+
+impl core::ops::Deref for FileSlot {
+    type Target = MappedPage;
+
+    fn deref(&self) -> &MappedPage {
+        match self {
+            Self::Single(page) => &page[0],
+            Self::Text(pages, index) => &pages[*index].page,
+        }
+    }
+}
+
+impl FileSlot {
+    fn inherit(&self, writable: bool) -> Result<Self, isize> {
+        match self {
+            Self::Text(pages, index) => {
+                debug_assert!(!writable);
+                pages[*index]
+                    .users
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                Ok(Self::Text(Arc::clone(pages), *index))
+            }
+            Self::Single(page) => Ok(Self::Single(page[0].fork(writable)?)),
+        }
+    }
+}
+
+impl Drop for FileSlot {
+    fn drop(&mut self) {
+        if let Self::Text(pages, index) = self {
+            let entry = &pages[*index];
+            if entry
+                .users
+                .fetch_sub(1, core::sync::atomic::Ordering::Relaxed)
+                == 1
+            {
+                entry.page.release_resident();
+            }
+        }
+    }
 }
 
 enum FileResidence {
@@ -60,16 +114,20 @@ pub(super) struct MappedPage {
 }
 
 impl MappedPage {
-    fn reserve(file: Arc<MappedNode>, offset: usize) -> Result<Box<[Self; 1]>, isize> {
-        // A deferred PTE holds this stable descriptor's address.
-        let mut storage = Vec::new();
-        storage.try_reserve_exact(1).map_err(|_| ENOMEM)?;
-        storage.push(Self {
+    fn new(file: Arc<MappedNode>, offset: usize) -> Self {
+        Self {
             file,
             offset,
             // SAFETY: page-in runs synchronously on the sole user hart.
             resident: unsafe { UPSafeCell::new(None) },
-        });
+        }
+    }
+
+    fn reserve(file: Arc<MappedNode>, offset: usize) -> Result<Box<[Self; 1]>, isize> {
+        // A deferred PTE holds this stable descriptor's address.
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1).map_err(|_| ENOMEM)?;
+        storage.push(Self::new(file, offset));
         Ok(storage
             .into_boxed_slice()
             .try_into()
@@ -91,10 +149,7 @@ impl MappedPage {
             }
             Some(FileResidence::Private(parent)) => {
                 let frame = frame_alloc().ok_or(ENOMEM)?;
-                frame
-                    .ppn
-                    .get_bytes_array()
-                    .copy_from_slice(parent.ppn.get_bytes_array());
+                super::frame_allocator::copy_frame(frame.ppn, parent.ppn);
                 Some(FileResidence::Private(Arc::new(frame)))
             }
             None => None,
@@ -175,7 +230,7 @@ impl Backing {
         match self {
             Self::Anonymous(frame) => Some(frame.ppn),
             Self::Sysv { page, .. } => Some(page.ppn),
-            Self::File(page) => page[0].ppn(),
+            Self::File(page) => page.ppn(),
         }
     }
 
@@ -247,8 +302,8 @@ impl FutexKey {
                 .ok_or(-14isize)?;
             if let Backing::File(file) = &page.backing {
                 return Ok(Self {
-                    mapping: FutexMapping::File(file[0].file.0.identity()),
-                    position: file[0].offset + offset,
+                    mapping: FutexMapping::File(file.file.0.identity()),
+                    position: file.offset + offset,
                 });
             }
             return Ok(Self {
@@ -277,7 +332,13 @@ impl UserPage {
         let vpn = VirtAddr::from(self.addr).floor();
         let flags = leaf_flags(self.prot);
         if let Backing::File(page) = &self.backing {
-            table.defer_file(vpn, &page[0], flags);
+            if matches!(page, FileSlot::Text(..))
+                && let Some(ppn) = page.ppn()
+            {
+                table.map(vpn, ppn, flags);
+            } else {
+                table.defer_file(vpn, page, flags);
+            }
         } else {
             table.map(vpn, self.backing.ppn().expect("anonymous backing"), flags);
         }
@@ -348,7 +409,7 @@ impl UserPages {
                 .filter(|page| range.contains(&page.addr))
                 .any(|page| match &page.backing {
                     Backing::File(f) => {
-                        let source = &f[0].file.0;
+                        let source = &f.file.0;
                         (prot & 2 != 0 && !source.may_write) || (prot & 4 != 0 && !source.may_exec)
                     }
                     Backing::Sysv { writable, .. } => prot & 2 != 0 && !writable,
@@ -358,6 +419,18 @@ impl UserPages {
             return Err(-13); // EACCES
         }
 
+        // A writable mapping needs its own descriptor even if its first
+        // write is deferred. Stage every split before touching any PTE.
+        let mut splits = Vec::new();
+        if prot & 2 != 0 {
+            for page in self.entries.iter().filter(|p| range.contains(&p.addr)) {
+                if let Backing::File(file @ FileSlot::Text(..)) = &page.backing {
+                    splits.try_reserve(1).map_err(|_| ENOMEM)?;
+                    splits.push(FileSlot::Single(file.fork(false)?));
+                }
+            }
+        }
+        let mut splits = splits.into_iter();
         if prot != 0 {
             table.prepare_user_range(&range).ok_or(ENOMEM)?;
         }
@@ -370,6 +443,9 @@ impl UserPages {
             .filter(|p| range.contains(&p.addr) && p.prot != prot)
         {
             page.unmap(table);
+            if prot & 2 != 0 && matches!(&page.backing, Backing::File(FileSlot::Text(..))) {
+                page.backing = Backing::File(splits.next().expect("preflighted file split"));
+            }
             page.prot = prot;
             page.map(table);
         }
@@ -414,12 +490,27 @@ impl UserPages {
         self.entries.try_reserve(count).map_err(|_| ENOMEM)?;
         if let Some(file) = file {
             let source = Arc::new(MappedNode::open(file.fd, file.shared, prot)?);
-            for index in 0..count {
-                let offset = file.offset + index * PAGE;
-                fresh.push(Backing::File(MappedPage::reserve(
-                    Arc::clone(&source),
-                    offset,
-                )?));
+            if prot == 5 && !file.shared && !source.0.is_ram() {
+                let mut text = Vec::new();
+                text.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+                for index in 0..count {
+                    text.push(TextPage {
+                        page: MappedPage::new(Arc::clone(&source), file.offset + index * PAGE),
+                        users: core::sync::atomic::AtomicUsize::new(1),
+                    });
+                }
+                let text = Arc::new(text);
+                for index in 0..count {
+                    fresh.push(Backing::File(FileSlot::Text(Arc::clone(&text), index)));
+                }
+            } else {
+                for index in 0..count {
+                    let offset = file.offset + index * PAGE;
+                    fresh.push(Backing::File(FileSlot::Single(MappedPage::reserve(
+                        Arc::clone(&source),
+                        offset,
+                    )?)));
+                }
             }
         } else {
             for _ in 0..count {
@@ -468,7 +559,7 @@ impl GuestVm {
         for (addr, prot, shared, heap) in self.layout.mapped_pages() {
             let (object, offset) = if backing.peek().is_some_and(|page| page.addr == addr) {
                 match &backing.next().unwrap().backing {
-                    Backing::File(page) => (rows.mapped_file(&page[0].file.0)?, page[0].offset),
+                    Backing::File(page) => (rows.mapped_file(&page.file.0)?, page.offset),
                     Backing::Sysv { page, slot, .. } => {
                         let (id, key) = page.maps_identity();
                         let mapping = self.attachments[*slot].as_ref().expect("attached segment");
@@ -502,7 +593,7 @@ impl GuestVm {
             && self.pages.entries.iter().any(|p| {
                 p.addr == page
                     && match &p.backing {
-                        Backing::File(page) => page[0].ppn().is_none(),
+                        Backing::File(page) => page.ppn().is_none(),
                         _ => false,
                     }
             })
@@ -552,7 +643,7 @@ impl GuestVm {
     pub(super) fn private_pages(&self) -> usize {
         self.pages.entries.iter().filter(|entry| {
             entry.prot & 2 != 0 && matches!(&entry.backing, Backing::File(page)
-                if matches!(page[0].resident.exclusive_access().as_ref(), Some(FileResidence::Private(_))))
+                if matches!(page.resident.exclusive_access().as_ref(), Some(FileResidence::Private(_))))
         }).count()
     }
 
@@ -571,21 +662,27 @@ impl GuestVm {
         pages
             .try_reserve_exact(self.pages.entries.len())
             .map_err(|_| ENOMEM)?;
-        for addr in self.private_addresses() {
-            child
-                .prepare_leaf(VirtAddr::from(addr).floor())
-                .ok_or(ENOMEM)?;
-        }
-        for page in &self.pages.entries {
-            if page.prot != 0 {
+        // Adjacent entries in the same Sv39 leaf table need only one
+        // allocation check. Preserve preflight before changing parent PTEs.
+        let mut previous = None;
+        let present = self
+            .pages
+            .entries
+            .iter()
+            .filter(|p| p.prot != 0)
+            .map(|p| p.addr);
+        for addr in self.private_addresses().chain(present) {
+            let table = addr / (PAGE * (PAGE / size_of::<usize>()));
+            if previous != Some(table) {
                 child
-                    .prepare_leaf(VirtAddr::from(page.addr).floor())
+                    .prepare_leaf(VirtAddr::from(addr).floor())
                     .ok_or(ENOMEM)?;
+                previous = Some(table);
             }
         }
         for parent in &self.pages.entries {
             let backing = match &parent.backing {
-                Backing::File(page) => Backing::File(page[0].fork(parent.prot & 2 != 0)?),
+                Backing::File(page) => Backing::File(page.inherit(parent.prot & 2 != 0)?),
                 backing => backing.retain_shared(),
             };
             let prot = self
@@ -624,7 +721,7 @@ impl GuestVm {
     pub(super) fn invalidate_file(&self, table: &mut PageTable, identity: u64, first: usize) {
         for entry in &self.pages.entries {
             if let Backing::File(file) = &entry.backing {
-                let page = &file[0];
+                let page = file;
                 if page.offset >= first
                     && page.file.0.identity() == FileIdentity::Ram(identity)
                     && page.ppn().is_some()
@@ -817,7 +914,7 @@ impl GuestVm {
             let past_eof = lock
                 && self.pages.entries.iter().any(|entry| {
                     entry.addr == addr
-                        && matches!(&entry.backing, Backing::File(file) if file[0].past_eof())
+                        && matches!(&entry.backing, Backing::File(file) if file.past_eof())
                 });
             if !mapped || (lock && !populated_or_deferred) || past_eof {
                 return Err(ENOMEM);
