@@ -1927,6 +1927,19 @@ impl FileState {
         U::store(ptr, &result)
     }
 
+    // Apply pipe-max-size only to newly allocated pipe and FIFO buffers.
+    // Existing descriptions keep their capacity even after a credential change.
+    fn initial_pipe_capacity(&self) -> usize {
+        if self
+            .credentials
+            .capable(crate::linux_credentials::CAP_SYS_RESOURCE)
+        {
+            pipe::DEFAULT_CAPACITY
+        } else {
+            pipe::DEFAULT_CAPACITY.min(procfs::pipe_max_size())
+        }
+    }
+
     fn pipe<U: User>(&mut self, ptr: usize, flags: usize) -> Result<usize> {
         if flags & !(O_NONBLOCK | O_CLOEXEC | O_DIRECT) != 0 {
             return Err(EINVAL);
@@ -1934,7 +1947,8 @@ impl FileState {
         let [first, second] = self.next_fd_pair::<U>()?;
         let index = self.pipes.free_slots().next().ok_or(ENFILE)?;
         Self::store_fd_pair::<U>(ptr, [first, second])?;
-        self.pipes.activate(index, flags & O_DIRECT != 0);
+        self.pipes
+            .activate(index, flags & O_DIRECT != 0, self.initial_pipe_capacity());
         self.install(first, Object::PipeRead(index), flags);
         self.install(second, Object::PipeWrite(index), flags | 1);
         Ok(0)

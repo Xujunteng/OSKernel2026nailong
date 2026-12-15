@@ -88,8 +88,10 @@ impl FileState {
             return Err(EFAULT);
         }
         Self::store_fd_pair::<U>(ptr, fds)?;
-        self.pipes.activate(receive, false);
-        self.pipes.activate(send, false);
+        self.pipes
+            .activate(receive, false, super::pipe::DEFAULT_CAPACITY);
+        self.pipes
+            .activate(send, false, super::pipe::DEFAULT_CAPACITY);
         let flags = 2 | (kind & (O_NONBLOCK | O_CLOEXEC));
         self.install(fds[0], Object::UnixStream(Stream { receive, send }), flags);
         self.install(

@@ -3232,6 +3232,44 @@ fn pipe_growth_uses_the_callers_effective_resource_capability() {
 }
 
 #[test]
+fn new_pipe_and_fifo_capacity_obeys_the_creators_effective_limit() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    macro_rules! sys {
+        ($id:expr,$a:expr,$b:expr,$c:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $id, [$a, $b, $c, 0, 0, 0])
+        };
+    }
+    HostUser::store(8, b"/proc/sys/fs/pipe-max-size\0").unwrap();
+    HostUser::store(48, b"4097\n").unwrap();
+    HostUser::store(64, b"fifo\0").unwrap();
+    assert_eq!(sys!(33, cwd, 64, 0o010666), 0);
+    assert_eq!(sys!(56, cwd, 8, 2), 3);
+    assert_eq!(sys!(64, 3, 48, 5), 5); // rounded to two pages
+    assert_eq!(sys!(57, 3, 0, 0), 0);
+    assert_eq!(sys!(59, 128, 0, 0), 0);
+    files.credentials.effective &= !linux_credentials::CAP_SYS_RESOURCE;
+    assert_eq!(sys!(25, 3, 1032, 0), 65536);
+    assert_eq!(sys!(59, 128, 0o40000, 0), 0);
+    assert_eq!(sys!(25, 5, 1032, 0), 8192);
+    assert_eq!(sys!(25, 6, 1031, 16384), -1);
+    assert_eq!(sys!(56, cwd, 64, 2), 7);
+    assert_eq!(sys!(25, 7, 1032, 0), 8192);
+    files.credentials.effective |= linux_credentials::CAP_SYS_RESOURCE;
+    assert_eq!(sys!(56, cwd, 64, 2), 8);
+    assert_eq!(sys!(25, 8, 1032, 0), 8192);
+    assert_eq!(sys!(25, 5, 1031, 16384), 16384);
+    assert_eq!(sys!(57, 7, 0, 0), 0);
+    assert_eq!(sys!(57, 8, 0, 0), 0);
+    assert_eq!(sys!(56, cwd, 64, 2), 7);
+    assert_eq!(sys!(25, 7, 1032, 0), 65536);
+}
+
+#[test]
 fn pipe_capacity_packet_mode_fionread_and_fstat_follow_linux_semantics() {
     use vfs::User;
     let mut image = sample();

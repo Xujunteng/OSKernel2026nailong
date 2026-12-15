@@ -125,7 +125,7 @@ impl Pipes {
             .filter_map(|(index, queue)| (queue.members == 0).then_some(index))
     }
 
-    pub(super) fn activate(&mut self, index: usize, packet_mode: bool) {
+    pub(super) fn activate(&mut self, index: usize, packet_mode: bool, capacity: usize) {
         let queue = &mut self.queues[index];
         assert_eq!(queue.members, 0);
         debug_assert!(queue.pages.is_empty());
@@ -134,7 +134,7 @@ impl Pipes {
         queue.writers = 1;
         queue.peer_reset = false;
         queue.packet_mode = packet_mode;
-        queue.capacity = DEFAULT_CAPACITY;
+        queue.capacity = capacity;
         queue.head_off = 0;
         queue.count = 0;
         queue.packets.clear();
@@ -231,6 +231,7 @@ impl Pipes {
         inode: u32,
         access: usize,
         nonblock: bool,
+        initial_capacity: usize,
     ) -> super::Result<(FifoEnd, bool)> {
         let existing = self
             .queues
@@ -251,7 +252,7 @@ impl Pipes {
                 open: [0; 2],
                 arrivals: [0; 2],
             });
-            queue.capacity = DEFAULT_CAPACITY;
+            queue.capacity = initial_capacity;
             queue.packet_mode = false;
             queue.head_off = 0;
             queue.count = 0;

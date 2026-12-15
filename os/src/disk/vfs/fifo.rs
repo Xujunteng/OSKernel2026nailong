@@ -87,7 +87,9 @@ impl FileState {
         if access != 2 && !nonblock {
             self.fifo_opens.try_reserve(1).map_err(|_| -12isize)?;
         }
-        let (end, ready) = self.pipes.open_fifo(path.inode, access, nonblock)?;
+        let (end, ready) =
+            self.pipes
+                .open_fifo(path.inode, access, nonblock, self.initial_pipe_capacity())?;
         if ready {
             let slot = self.install(fd, Object::Fifo(end), flags);
             self.files[slot].as_mut().unwrap().mount = path.mount;
