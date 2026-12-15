@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux socket ABI. Descriptors use the normal VFS open-file table.
 use super::{
-    EBADF, EFAULT, EINVAL, FileState, IoError, O_CLOEXEC, O_NONBLOCK, Object, PIPE_BUF, Result,
-    User, read_iovec, unix,
+    EBADF, EFAULT, EINVAL, FileState, IoError, O_CLOEXEC, O_NONBLOCK, O_PATH, Object, PIPE_BUF,
+    Result, User, read_iovec, unix,
 };
 use crate::ipv4::{Endpoint, SocketId, tcp, udp};
 use alloc::vec::Vec;
@@ -394,19 +394,17 @@ impl FileState {
         if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
             return Err(EINVAL);
         }
-        let dest = if address != 0 {
-            Some(Output::check::<U>(address, address_len, 16)?)
-        } else {
-            None
-        };
         let number = self.next_open_fd::<U>()?;
         let accepted = tcp::accept(socket.id);
         let (child, peer) = match accepted {
             Ok(pair) => pair,
             Err(e) => return socket.can_wait(listener_flags & O_NONBLOCK != 0, false, Err(e)),
         };
-        if let Some(out) = dest
-            && let Err(e) = out.address::<U>(peer)
+        // Only a successful accept has a peer to copy out. A non-listener
+        // or an empty nonblocking queue must not touch either user pointer.
+        if address != 0
+            && let Err(e) =
+                Output::check::<U>(address, address_len, 16).and_then(|out| out.address::<U>(peer))
         {
             tcp::close(child);
             return Err(e);
@@ -432,6 +430,9 @@ impl FileState {
             return Ok(Some(Attempt::Done(self.new_socket::<U>(fd, b, c)?)));
         }
         let (slot, file) = self.open_file(fd)?;
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
         if let Object::UnixStream(stream) = file.object {
             if expected.is_some() {
                 return Err(EBADF);
