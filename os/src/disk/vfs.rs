@@ -319,6 +319,9 @@ struct OpenFile {
     async_owner: lease::AsyncOwner,
     async_sig: u32,
     nonotify: bool,
+    // Set only for non-proc, non-device regular file opens so SEEK_SET/SEEK_CUR
+    // can update the open offset directly without redundant metadata/inode lookups.
+    regular_seek: bool,
 }
 
 // Keep each per-process descriptor entry two bytes, including the empty value.
@@ -1756,6 +1759,7 @@ impl FileState {
             async_owner: lease::AsyncOwner::NONE,
             async_sig: 0,
             nonotify: false,
+            regular_seek: false,
         });
         self.open_names[slot].len = 0;
         self.open_names[slot].parent = 0;
@@ -2385,7 +2389,8 @@ impl FileState {
         } else {
             0
         };
-        self.install(fd, Object::Node(inode), status);
+        let slot = self.install(fd, Object::Node(inode), status);
+        self.files[slot].as_mut().unwrap().regular_seek = true;
         Ok(fd)
     }
 
@@ -4055,7 +4060,9 @@ impl FileState {
             };
             let status = flags & !(O_CREAT | O_EXCL | O_TRUNC);
             let slot = self.install(fd, Object::Node(inode), status);
-            self.files[slot].as_mut().unwrap().mount = dir.mount;
+            let open = self.files[slot].as_mut().unwrap();
+            open.mount = dir.mount;
+            open.regular_seek = true;
             return Ok(fd);
         }
         let exclusive = !path_only && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
@@ -4344,7 +4351,9 @@ impl FileState {
             self.prepare_file_open::<U, R>(fs, file.inode, flags)?;
         }
         let slot = self.install(fd, Object::Node(file.inode), status);
-        self.files[slot].as_mut().unwrap().mount = file.mount;
+        let open = self.files[slot].as_mut().unwrap();
+        open.mount = file.mount;
+        open.regular_seek = file.is_file() && !procfs::is_proc(file.inode);
         self.open_names[slot] = resolved_name;
         if created {
             let name = (resolved_name.len != 0)
@@ -4664,6 +4673,15 @@ impl FileState {
             } else {
                 Err(ESPIPE)
             };
+        }
+        if file.regular_seek && whence <= 1 {
+            let base = if whence == 0 { 0 } else { file.offset };
+            let offset = base
+                .checked_add_signed(delta)
+                .filter(|&value| value <= i64::MAX as u64)
+                .ok_or(EINVAL)?;
+            self.files[slot].as_mut().expect("open description").offset = offset;
+            return Ok(offset as usize);
         }
         if inode >= FIRST_INODE && whence <= 2 {
             let (is_dir, size) = self.ram.borrow().seek_info(inode)?;

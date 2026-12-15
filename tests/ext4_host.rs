@@ -9743,6 +9743,7 @@ fn basic_ramdisk_fat32_mount_lifecycle_and_errors() {
     HostUser::store(128, b"/tmp/reg\0").unwrap();
     HostUser::store(160, b"vfat\0").unwrap();
     HostUser::store(176, b"ext2\0").unwrap();
+    HostUser::store(184, b"xfs\0").unwrap();
     HostUser::store(192, b"/dev/vda3\0").unwrap();
     assert_eq!(call!(34, [cwd, 64, 0o755, 0, 0, 0]), 0);
     let ufd = call!(56, [cwd, 96, 0o102, 0o644, 0, 0]) as usize;
@@ -9750,9 +9751,10 @@ fn basic_ramdisk_fat32_mount_lifecycle_and_errors() {
     let rfd = call!(56, [cwd, 128, 0o102, 0o644, 0, 0]) as usize;
     assert_eq!(call!(57, [rfd, 0, 0, 0, 0, 0]), 0);
 
-    // Error paths: non-existent device, wrong fstype, non-directory mountpoint, unmounted umount.
+    // Error paths: non-existent device, wrong fstype, invalid superblock, non-directory mountpoint, unmounted umount.
     assert_eq!(call!(40, [192, 64, 160, 0, 0, 0]), -19); // /dev/vda3 -> ENODEV
-    assert_eq!(call!(40, [0, 64, 176, 0, 0, 0]), -19); // ext2 -> ENODEV
+    assert_eq!(call!(40, [0, 64, 184, 0, 0, 0]), -19); // xfs -> ENODEV
+    assert_eq!(call!(40, [0, 64, 176, 0, 0, 0]), -22); // FAT32 mounted as ext2 -> EINVAL
     assert_eq!(call!(40, [0, 128, 160, 0, 0, 0]), -20); // file mountpoint -> ENOTDIR
     assert_eq!(call!(39, [64, 0, 0, 0, 0, 0]), -22); // umount unmounted -> EINVAL
 
@@ -11265,4 +11267,63 @@ fn stage4e_overlay_on_ext2_copyup_whiteout_inotify_and_e2fsck() {
         String::from_utf8_lossy(&fsck.stdout),
         String::from_utf8_lossy(&fsck.stderr)
     );
+}
+
+#[test]
+fn stage4_regular_seek_fast_path_and_edge_cases() {
+    use vfs::User;
+    stage4_case("seek_fast", |call| {
+        let cwd = (-100isize) as usize;
+        HostUser::store(0, b"/tmp/seek_test.bin\0").unwrap();
+        let fd = call(56, [cwd, 0, 0x40 | 2, 0o644, 0, 0]) as usize;
+        HostUser::store(64, b"0123456789").unwrap();
+        assert_eq!(call(64, [fd, 64, 10, 0, 0, 0]), 10);
+
+        // SEEK_SET, SEEK_CUR, SEEK_END on regular file.
+        assert_eq!(call(62, [fd, 4, 0, 0, 0, 0]), 4);
+        assert_eq!(call(62, [fd, 3, 1, 0, 0, 0]), 7);
+        assert_eq!(call(62, [fd, -2isize as usize, 1, 0, 0, 0]), 5);
+        assert_eq!(call(62, [fd, 0, 2, 0, 0, 0]), 10);
+
+        // Negative result & i64::MAX overflow rejected with EINVAL (-22).
+        assert_eq!(call(62, [fd, -1isize as usize, 0, 0, 0, 0]), -22);
+        assert_eq!(call(62, [fd, -20isize as usize, 1, 0, 0, 0]), -22);
+        assert_eq!(call(62, [fd, i64::MAX as usize, 1, 0, 0, 0]), -22);
+
+        // Shared open file description offset via dup(23).
+        let fd2 = call(23, [fd, 0, 0, 0, 0, 0]) as usize;
+        assert_eq!(call(62, [fd2, 2, 0, 0, 0, 0]), 2);
+        assert_eq!(call(62, [fd, 0, 1, 0, 0, 0]), 2);
+        assert_eq!(call(57, [fd2, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(57, [fd, 0, 0, 0, 0, 0]), 0);
+
+        // O_PATH -> EBADF (-9).
+        let pfd = call(56, [cwd, 0, 0o10000000, 0, 0, 0]) as usize;
+        assert_eq!(call(62, [pfd, 0, 0, 0, 0, 0]), -9);
+        assert_eq!(call(57, [pfd, 0, 0, 0, 0, 0]), 0);
+
+        // Directory rejects non-zero SEEK_SET with EINVAL (-22).
+        HostUser::store(0, b"/tmp\0").unwrap();
+        let dfd = call(56, [cwd, 0, 0x10000, 0, 0, 0]) as usize;
+        assert_eq!(call(62, [dfd, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(62, [dfd, 1, 0, 0, 0, 0]), -22);
+        assert_eq!(call(57, [dfd, 0, 0, 0, 0, 0]), 0);
+
+        // Pipe returns ESPIPE (-29).
+        assert_eq!(call(59, [128, 0, 0, 0, 0, 0]), 0);
+        let mut pfds = [0u8; 8];
+        HostUser::load(128, &mut pfds).unwrap();
+        let rfd = i32::from_le_bytes(pfds[0..4].try_into().unwrap()) as usize;
+        let wfd = i32::from_le_bytes(pfds[4..8].try_into().unwrap()) as usize;
+        assert_eq!(call(62, [rfd, 0, 0, 0, 0, 0]), -29);
+        assert_eq!(call(57, [rfd, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(57, [wfd, 0, 0, 0, 0, 0]), 0);
+
+        // Dynamic procfs file still seeks normally.
+        HostUser::store(0, b"/proc/filesystems\0").unwrap();
+        let proc_fd = call(56, [cwd, 0, 0, 0, 0, 0]) as usize;
+        assert_eq!(call(62, [proc_fd, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(62, [proc_fd, 5, 0, 0, 0, 0]), 5);
+        assert_eq!(call(57, [proc_fd, 0, 0, 0, 0, 0]), 0);
+    });
 }

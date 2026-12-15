@@ -274,7 +274,9 @@ impl FileState {
             self.prepare_file_open::<U, R>(fs, inode, flags)?;
         }
         let slot = self.install(fd, Object::Node(inode), status);
-        self.files[slot].as_mut().unwrap().mount = mount_id;
+        let open = self.files[slot].as_mut().unwrap();
+        open.mount = mount_id;
+        open.regular_seek = meta.is_file() && !procfs::is_proc(inode);
         Ok(fd)
     }
 }
