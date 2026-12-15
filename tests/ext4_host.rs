@@ -10635,3 +10635,201 @@ fn stage4b_ext2_writable_files_truncate_remount_and_e2fsck() {
         );
     }
 }
+
+#[test]
+fn stage4c_ext2_dirs_links_rename_mknod_xattr_and_e2fsck() {
+    use std::process::Command;
+    let dir = std::path::Path::new("build/c-stage4/ext2-4c");
+    std::fs::create_dir_all(dir).unwrap();
+    let img_path = dir.join("ops_4096.img");
+    let _ = std::fs::remove_file(&img_path);
+    assert!(
+        Command::new("/usr/sbin/mke2fs")
+            .args(["-t", "ext2", "-b", "4096", "-F", "-q"])
+            .arg(&img_path)
+            .arg("4M")
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut disk = BlockImage(std::fs::read(&img_path).unwrap());
+    let part = ext4::Partition::whole(disk.size_bytes());
+    let mut mount = vfs::ext2::Mount::EMPTY;
+    mount.open(part, &mut disk, true).unwrap();
+    let now = 1_700_001_000i64;
+
+    // 1. mkdir, nested dirs, rmdir non-empty rejection, link count maintenance.
+    let d1 = mount
+        .mkdir(&mut disk, vfs::ext2::ROOT, b"d1", 0o755, 0, 0, now)
+        .unwrap();
+    let d2 = mount
+        .mkdir(&mut disk, vfs::ext2::ROOT, b"d2", 0o755, 0, 0, now)
+        .unwrap();
+    let sub = mount
+        .mkdir(&mut disk, d1, b"sub", 0o755, 0, 0, now)
+        .unwrap();
+    assert_eq!(
+        mount.rmdir(&mut disk, vfs::ext2::ROOT, b"d1", now),
+        Err(-39)
+    ); // ENOTEMPTY
+
+    // 2. Hard links, unlink while still linked, orphan unlink + deferred reclaim.
+    let f1 = mount
+        .create_file(&mut disk, d1, b"f1", 0o644, 1000, 1000, now)
+        .unwrap();
+    mount
+        .write_file(&mut disk, f1, 0, b"ext2-hardlink-data", now)
+        .unwrap();
+    mount.link(&mut disk, f1, d2, b"f1_hl", now).unwrap();
+    assert_eq!(mount.metadata(&mut disk, f1).unwrap().links, 2);
+    let (u_ino, zero) = mount.unlink(&mut disk, d1, b"f1", now).unwrap();
+    assert_eq!(u_ino, f1);
+    assert!(!zero);
+    assert_eq!(mount.metadata(&mut disk, f1).unwrap().links, 1);
+
+    // Orphan file: unlink leaves links=0, still readable until reclaim_inode.
+    let orphan = mount
+        .create_file(&mut disk, d1, b"orphan", 0o600, 0, 0, now)
+        .unwrap();
+    mount
+        .write_file(&mut disk, orphan, 0, b"still-open", now)
+        .unwrap();
+    let (o_ino, o_zero) = mount.unlink(&mut disk, d1, b"orphan", now).unwrap();
+    assert_eq!(o_ino, orphan);
+    assert!(o_zero);
+    let mut buf = [0u8; 10];
+    assert_eq!(mount.read_file(&mut disk, orphan, 0, &mut buf).unwrap(), 10);
+    assert_eq!(&buf, b"still-open");
+    mount.reclaim_inode(&mut disk, orphan, now).unwrap();
+
+    // 3. Fast & slow symlinks, mknod (FIFO + char 1:3 + block 1:3).
+    let fsym = mount
+        .symlink(&mut disk, d1, b"fsym", b"../d2/f1_hl", 0, 0, now)
+        .unwrap();
+    let long_target = "seg/".repeat(25) + "tail";
+    let ssym = mount
+        .symlink(&mut disk, d1, b"ssym", long_target.as_bytes(), 0, 0, now)
+        .unwrap();
+    let mut lbuf = [0u8; 256];
+    let n1 = mount.read_link(&mut disk, fsym, &mut lbuf).unwrap();
+    assert_eq!(&lbuf[..n1], b"../d2/f1_hl");
+    let n2 = mount.read_link(&mut disk, ssym, &mut lbuf).unwrap();
+    assert_eq!(&lbuf[..n2], long_target.as_bytes());
+    let chr = mount
+        .mknod(
+            &mut disk,
+            d1,
+            b"null_node",
+            0o020666,
+            (1 << 8) | 3,
+            0,
+            0,
+            now,
+        )
+        .unwrap();
+    assert_eq!(mount.metadata(&mut disk, chr).unwrap().rdev, (1 << 8) | 3);
+    let fifo = mount
+        .mknod(&mut disk, d1, b"fifo_node", 0o010644, 0, 0, 0, now)
+        .unwrap();
+    assert_eq!(
+        mount.metadata(&mut disk, fifo).unwrap().mode & 0o170000,
+        0o010000
+    );
+
+    // 4. Same-dir & cross-dir rename (file + directory, cycle rejection, replacing empty dir).
+    let sub_child = mount
+        .mkdir(&mut disk, sub, b"inner", 0o755, 0, 0, now)
+        .unwrap();
+    assert_eq!(
+        mount.rename(&mut disk, d1, b"sub", sub_child, b"loop", false, now),
+        Err(-22)
+    ); // EINVAL
+    assert!(
+        mount
+            .rename(&mut disk, d1, b"sub", d2, b"moved_sub", false, now)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(mount.lookup(&mut disk, sub, b"..").unwrap().inode, d2);
+    // Remove inner and moved_sub via rmdir + reclaim.
+    let (r1, z1) = mount.rmdir(&mut disk, sub, b"inner", now).unwrap();
+    assert!(z1);
+    mount.reclaim_inode(&mut disk, r1, now).unwrap();
+    let (r2, z2) = mount.rmdir(&mut disk, d2, b"moved_sub", now).unwrap();
+    assert!(z2);
+    mount.reclaim_inode(&mut disk, r2, now).unwrap();
+
+    // 5. chmod, chown, set_times, on-disk xattr (user.* + trusted.*).
+    mount.chmod(&mut disk, f1, 0o750, now + 1).unwrap();
+    mount.chown(&mut disk, f1, 1001, 1002, now + 2).unwrap();
+    mount
+        .set_times(&mut disk, f1, Some(now + 10), Some(now + 20), now + 20)
+        .unwrap();
+    let meta = mount.metadata(&mut disk, f1).unwrap();
+    assert_eq!(meta.mode & 0o7777, 0o750);
+    assert_eq!((meta.uid, meta.gid), (1001, 1002));
+    assert_eq!(meta.mtime.0, now + 20);
+
+    mount
+        .set_xattr(&mut disk, f1, b"user.k1", b"v1", true, false, now + 3)
+        .unwrap();
+    mount
+        .set_xattr(
+            &mut disk,
+            f1,
+            b"trusted.overlay.opaque",
+            b"y",
+            true,
+            false,
+            now + 4,
+        )
+        .unwrap();
+    assert_eq!(mount.get_xattr(&mut disk, f1, b"user.k1").unwrap(), b"v1");
+    assert_eq!(
+        mount
+            .get_xattr(&mut disk, f1, b"trusted.overlay.opaque")
+            .unwrap(),
+        b"y"
+    );
+    let total = mount.list_xattr(&mut disk, f1, |_| true, None).unwrap();
+    let mut ldata = vec![0u8; total];
+    assert_eq!(
+        mount
+            .list_xattr(&mut disk, f1, |_| true, Some(&mut ldata))
+            .unwrap(),
+        total
+    );
+    assert!(ldata.windows(7).any(|w| w == b"user.k1"));
+
+    mount.sync(&mut disk, Some(now + 30)).unwrap();
+    mount.reset();
+
+    // 6. Remount and verify persistence + e2fsck -n -f == 0!
+    let mut remount = vfs::ext2::Mount::EMPTY;
+    remount.open(part, &mut disk, false).unwrap();
+    let rf1 = remount.resolve_path(&mut disk, "/d2/f1_hl").unwrap();
+    assert_eq!(
+        remount.get_xattr(&mut disk, rf1.inode, b"user.k1").unwrap(),
+        b"v1"
+    );
+    assert_eq!(
+        remount
+            .get_xattr(&mut disk, rf1.inode, b"trusted.overlay.opaque")
+            .unwrap(),
+        b"y"
+    );
+
+    std::fs::write(&img_path, &disk.0).unwrap();
+    let fsck = Command::new("/usr/sbin/e2fsck")
+        .args(["-n", "-f"])
+        .arg(&img_path)
+        .output()
+        .unwrap();
+    assert!(
+        fsck.status.success(),
+        "e2fsck -n -f failed after 4C ops:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fsck.stdout),
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+}

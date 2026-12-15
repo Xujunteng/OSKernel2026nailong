@@ -7,6 +7,8 @@
 use super::{EINVAL, EIO, ENOENT, ENOTDIR, EROFS, Metadata, ReadAt, Result, ext4::Partition};
 use alloc::vec::Vec;
 
+#[path = "ext2/ops.rs"]
+mod ops;
 #[path = "ext2/write.rs"]
 mod write;
 
@@ -522,7 +524,7 @@ impl Mount {
         Ok(RawInode::parse(&raw, sb.rev_level))
     }
 
-    pub(super) fn metadata(&self, disk: &mut impl ReadAt, vfs_inode: u32) -> Result<Metadata> {
+    pub(crate) fn metadata(&self, disk: &mut impl ReadAt, vfs_inode: u32) -> Result<Metadata> {
         let ino = to_ext2_ino(vfs_inode)?;
         let raw = self.read_inode(disk, ino)?;
         Ok(raw.to_metadata(vfs_inode))
@@ -673,7 +675,7 @@ impl Mount {
         }
     }
 
-    pub(super) fn lookup(
+    pub(crate) fn lookup(
         &self,
         disk: &mut impl ReadAt,
         dir_vfs_inode: u32,

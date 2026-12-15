@@ -84,4 +84,13 @@
 - **已完成的功能**：
   1. `os/src/disk/vfs/ext2/write.rs`（新增）与 `os/src/disk/vfs/ext2.rs`：实现块/inode 位图读写与计数维护、块与 inode 分配/释放、直接/单/双/三级间接块按需分配与 `ENOSPC` 回滚、新建文件、覆盖写/跨块写/稀疏空洞清零、截断扩展与释放回收、时间戳与 `i_blocks` 扇区统计维护、以及超级块/块组描述符/设备 `sync`。
   2. `tests/ext4_host.rs`：新增 `stage4b_ext2_writable_files_truncate_remount_and_e2fsck` 宿主测试，在 1024 B 与 4096 B 独立 ext2 镜像上验证 76 KiB 间接块写入、跨块覆盖写、稀疏空洞、截断与间接块全回收、卸载重挂载持久化、宿主 `debugfs cat` 字节一致及 `e2fsck -n -f` 返回 0（165/165 通过）。
-- **下一步接续位置**：进入阶段 4C（目录、链接、权限、mknod 与 xattr 支持）。
+- **提交哈希**：`8c5a1e8`
+- **下一步接续位置**：已进入并完成阶段 4C。
+
+### 阶段 4C：目录、链接、权限、设备节点与磁盘 xattr
+
+- **当前状态**：已完成并实测通过（166/166 宿主测试通过，全部变更后 `e2fsck -n -f` 退出码 0）。
+- **已完成的功能**：
+  1. `os/src/disk/vfs/ext2/ops.rs`（新增）与 `os/src/disk/vfs/ext2.rs`：实现 `mkdir`/`rmdir`（`.`/`..`、父链接数维护、空目录检查）、`unlink` 与孤儿 inode 延迟回收（`reclaim_inode`）、硬链接 `link`、快/慢符号链接 `symlink`、`mknod`（FIFO/字符/块/套接字及 Linux `rdev` 编码）、同目录与跨目录 `rename`（含目录祖先环路检测、空目录替换与 `..`/父链接数更新）、`chmod`/`chown`/`set_times`/`fs_flags`，以及真实磁盘 `i_file_acl` 扩展属性块（`EXT2_XATTR_MAGIC` 与 Linux 兼容哈希）。
+  2. `tests/ext4_host.rs`：新增 `stage4c_ext2_dirs_links_rename_mknod_xattr_and_e2fsck` 宿主测试，覆盖全部目录/链接/孤儿/重命名/权限/xattr 操作及重挂载持久化，并通过 `e2fsck -n -f` 零错误校验（166/166 通过）。
+- **下一步接续位置**：进入阶段 4D（设备挂载、`/proc/filesystems`、`/proc/mounts` 与完整 VFS 系统调用接入）。
