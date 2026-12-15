@@ -32,8 +32,9 @@ def install(destination):
         with tarfile.open(ARCHIVE) as archive:
             archive.extractall(tmp, filter="data")
         work = Path(tmp) / VERSION
-        with (SOURCE / "clone-arguments.patch").open("rb") as patch:
-            subprocess.run(["patch", "-p1", "--fuzz=0"], cwd=work, stdin=patch, check=True)
+        for name in ("clone-arguments.patch", "epoll-size.patch"):
+            with (SOURCE / name).open("rb") as patch:
+                subprocess.run(["patch", "-p1", "--fuzz=0"], cwd=work, stdin=patch, check=True)
         env = {**os.environ, "CC": str(Path(compiler).absolute()), "LC_ALL": "C",
                "CFLAGS": "-Os -march=rv64gc -mabi=lp64d",
                "LDFLAGS": "-Wl,-s,-z,max-page-size=4096"}

@@ -133,3 +133,5 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 2026-12-15，B 将 RV LP64D 补充解释器改为用仓库已有的 musl 源包 b76f37fd5625d038141b52184956fb4b7838e9a5 离线构建，校验源包 SHA-256 后应用团队编写的 [参数检查补丁](third_party/musl-rv64/clone-arguments.patch)，沿用 musl 的 MIT 许可。clone 函数在汇编向新栈写入之前拒绝空回调或空栈，原始系统调用保留 fork 语义。参考 [clone 接口](https://man7.org/linux/man-pages/man2/clone.2.html)。沿用原有 RV GNU/Linux 编译器，保留旧 SDK 预编译文件作为历史对照，不再用于构建。盘内原程序、脚本、运行库和已有解释器条目不变。
 
 同日，LA 继续使用原有 musl 1.2.5 源包和 MIT 许可。团队编写的 [clone 回调补丁](third_party/la-musl/linux-clone.patch) 经现有 CLONE_VM 汇编入口传递显式请求的线程标志和退出清零地址。仅允许同时具备 VM 与 SIGHAND 的线程，仍拒绝 CLONE_SETTLS。此类低层回调与调用者复用 TLS，不提供独立的 pthread 运行环境，应仅使用不依赖线程局部状态的操作。双架构内核新增的父进程归属和工作目录共享逻辑沿用仓库 GPL-3.0-only。使用 Codex 辅助实现及验证，未导入其他参赛队代码。
+
+2026-12-15，B 在上述 RV musl 源包（b76f37fd5625d038141b52184956fb4b7838e9a5）上增加 [epoll 参数检查](third_party/musl-rv64/epoll-size.patch)。LP64D 补充解释器在调用 epoll_create1 前对非正的 size 返回 EINVAL。沿用离线源包校验及 MIT 许可，未改测试盘文件。使用 Codex 辅助编写。

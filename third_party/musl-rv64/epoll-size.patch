@@ -1,0 +1,8 @@
+--- a/src/linux/epoll.c
++++ b/src/linux/epoll.c
+@@ -7,0 +8,5 @@
++	/* The flags-only syscall cannot validate the legacy size argument. */
++	if (size <= 0) {
++		errno = EINVAL;
++		return -1;
++	}
