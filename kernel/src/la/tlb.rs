@@ -22,10 +22,10 @@ impl CachedRoot {
         self.root.store(0, Relaxed);
     }
 
-    // Limit reuse to timer reads and timed waits. In particular never
+    // Limit reuse to writes, timer reads and timed waits. Never
     // preserve a temporary invalid NX refill across a fault or a signal.
     pub(crate) fn trapped(&self, code: usize, id: usize, pc: usize) {
-        if code == 11 && matches!(id, 22 | 72 | 73 | 101 | 113 | 115 | 169 | 441) {
+        if code == 11 && matches!(id, 22 | 64 | 72 | 73 | 101 | 113 | 115 | 169 | 441) {
             self.syscall_pc.store(pc, Relaxed);
         } else {
             self.changed();
@@ -59,7 +59,7 @@ fn reuse_requires_an_unchanged_root() {
 }
 
 #[test]
-fn only_return_to_a_clock_or_wait_syscall_continuation() {
+fn only_return_to_a_supported_syscall_continuation() {
     let cache = CachedRoot::new();
     assert!(cache.needs_flush(4096, 0x1000));
     cache.trapped(11, 113, 0x1000);
@@ -76,4 +76,23 @@ fn only_return_to_a_clock_or_wait_syscall_continuation() {
         cache.trapped(code, id, pc);
         assert!(cache.needs_flush(4096, next));
     }
+}
+
+#[test]
+fn write_return_requires_unchanged_translation_and_continuation() {
+    let cache = CachedRoot::new();
+    assert!(cache.needs_flush(4096, 0x1000));
+    cache.trapped(11, 64, 0x1000);
+    assert!(!cache.needs_flush(4096, 0x1004));
+    cache.trapped(11, 64, 0x1000);
+    cache.changed();
+    assert!(cache.needs_flush(4096, 0x1004));
+    cache.trapped(11, 64, 0x1000);
+    assert!(cache.needs_flush(8192, 0x1004));
+    cache.trapped(11, 64, 0x1000);
+    assert!(cache.needs_flush(8192, 0x1100));
+    cache.trapped(11, 64, 0x1ffc);
+    assert!(cache.needs_flush(8192, 0x2000));
+    cache.trapped(3, 64, 0x1000);
+    assert!(cache.needs_flush(8192, 0x1004));
 }
