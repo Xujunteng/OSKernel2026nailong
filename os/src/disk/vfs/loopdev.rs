@@ -202,6 +202,12 @@ impl LoopDevices {
         self.slots.iter().any(|slot| slot.backing == Some(inode))
     }
 
+    pub(super) fn uses_any(&self, pred: impl Fn(u32) -> bool) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.backing.is_some_and(&pred))
+    }
+
     pub(super) fn is_bound(&self, device: u32) -> bool {
         loop_index(device).is_some_and(|i| self.slots[i].backing.is_some())
     }

@@ -10833,3 +10833,269 @@ fn stage4c_ext2_dirs_links_rename_mknod_xattr_and_e2fsck() {
         String::from_utf8_lossy(&fsck.stderr)
     );
 }
+
+#[test]
+fn stage4d_ext2_mount_vfs_syscalls_and_e2fsck() {
+    use std::process::Command;
+    use vfs::User;
+
+    let tmp_dir = std::path::PathBuf::from("build/c-stage4/ext2-4d");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let img_path = tmp_dir.join("vfs4d.img");
+    let _ = std::fs::remove_file(&img_path);
+    assert!(
+        Command::new("/usr/sbin/mke2fs")
+            .args(["-q", "-F", "-t", "ext2", "-b", "1024"])
+            .arg(&img_path)
+            .arg("2M")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let orig_bytes = std::fs::read(&img_path).unwrap();
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.attach_rtc(&mut fs, || Some([0; 36])).unwrap();
+    files
+        .start_case(&mut fs, ext4::ROOT, Some("stage4d_ext2"))
+        .unwrap();
+    files.select_process(2).unwrap();
+    let cwd = (-100isize) as usize;
+    let call = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, id, args| {
+        files.syscall::<HostUser, _>(fs, id, args)
+    };
+
+    // Load the ext2 image into /dev/ram1 and mount it via VFS mount("ext2").
+    HostUser::store(0, b"/dev/ram1\0").unwrap();
+    let rfd = call(&mut files, &mut fs, 56, [cwd, 0, 2, 0, 0, 0]);
+    assert!(rfd >= 3, "open /dev/ram1 failed: {rfd}");
+    let mut off = 0usize;
+    while off < orig_bytes.len() {
+        let chunk = (orig_bytes.len() - off).min(512);
+        HostUser::store(256, &orig_bytes[off..off + chunk]).unwrap();
+        assert_eq!(
+            call(&mut files, &mut fs, 64, [rfd as usize, 256, chunk, 0, 0, 0]),
+            chunk as isize
+        );
+        off += chunk;
+    }
+    assert_eq!(
+        call(&mut files, &mut fs, 57, [rfd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // Create mountpoint /tmp/e2mnt and mount read-write.
+    HostUser::store(0, b"/tmp/e2mnt\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    HostUser::store(0, b"/dev/ram1\0").unwrap();
+    HostUser::store(32, b"/tmp/e2mnt\0").unwrap();
+    HostUser::store(64, b"ext2\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 32, 64, 0, 0, 0]), 0);
+
+    // Verify /proc/filesystems, /proc/self/mounts, /proc/self/mountinfo, statfs.
+    let read_text = |files: &mut vfs::FileState, fs: &mut Ext4<'_, _>, path: &[u8]| {
+        HostUser::store(400, path).unwrap();
+        let fd = call(files, fs, 56, [cwd, 400, 0, 0, 0, 0]);
+        assert!(fd >= 3, "open {:?}: {fd}", core::str::from_utf8(path));
+        let mut out = Vec::new();
+        loop {
+            let n = call(files, fs, 63, [fd as usize, 512, 512, 0, 0, 0]);
+            assert!(n >= 0);
+            if n == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; n as usize];
+            HostUser::load(512, &mut chunk).unwrap();
+            out.extend_from_slice(&chunk);
+        }
+        assert_eq!(call(files, fs, 57, [fd as usize, 0, 0, 0, 0, 0]), 0);
+        String::from_utf8(out).unwrap()
+    };
+    let fss = read_text(&mut files, &mut fs, b"/proc/filesystems\0");
+    assert!(fss.contains("\text2\n"), "{fss}");
+    let mounts = read_text(&mut files, &mut fs, b"/proc/self/mounts\0");
+    assert!(mounts.contains("/dev/ram1 /tmp/e2mnt ext2 rw "), "{mounts}");
+    let mountinfo = read_text(&mut files, &mut fs, b"/proc/self/mountinfo\0");
+    assert!(
+        mountinfo.contains(" /tmp/e2mnt rw - ext2 /dev/ram1 "),
+        "{mountinfo}"
+    );
+    HostUser::store(0, b"/tmp/e2mnt\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 43, [0, 512, 0, 0, 0, 0]), 0);
+    assert_eq!(user_word(512), 0xef53); // EXT2_SUPER_MAGIC
+    assert_eq!(user_word(520), 1024); // f_bsize
+
+    // mkdir, create file, cross-block write (18 KiB > 12 direct blocks), pread/pwrite, truncate.
+    HostUser::store(0, b"/tmp/e2mnt/sub\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    HostUser::store(0, b"/tmp/e2mnt/sub/data.bin\0").unwrap();
+    let fd = call(
+        &mut files,
+        &mut fs,
+        56,
+        [cwd, 0, 0x40 | 0x80 | 2, 0o644, 0, 0],
+    );
+    assert!(fd >= 3, "create file failed: {fd}");
+    // O_EXCL rejects duplicate creation.
+    assert_eq!(
+        call(
+            &mut files,
+            &mut fs,
+            56,
+            [cwd, 0, 0x40 | 0x80 | 2, 0o644, 0, 0]
+        ),
+        -17
+    );
+    let mut pattern = [0u8; 512];
+    for i in 0..36usize {
+        pattern.fill((i as u8).wrapping_mul(7).wrapping_add(1));
+        HostUser::store(256, &pattern).unwrap();
+        assert_eq!(
+            call(&mut files, &mut fs, 64, [fd as usize, 256, 512, 0, 0, 0]),
+            512
+        );
+    }
+    // Truncate down to 14000 bytes, verify size and readback.
+    assert_eq!(
+        call(&mut files, &mut fs, 46, [fd as usize, 14000, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call(&mut files, &mut fs, 80, [fd as usize, 256, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(user_word(256 + 48), 14000);
+    assert_eq!(
+        call(
+            &mut files,
+            &mut fs,
+            67,
+            [fd as usize, 512, 16, 13 * 512, 0, 0]
+        ),
+        16
+    );
+    let mut rbuf = [0u8; 16];
+    HostUser::load(512, &mut rbuf).unwrap();
+    assert_eq!(rbuf, [(13u8).wrapping_mul(7).wrapping_add(1); 16]);
+    assert_eq!(
+        call(&mut files, &mut fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // Hard link, symlink, readlink, cross-fs EXDEV, rename, mknod, xattr.
+    HostUser::store(0, b"/tmp/e2mnt/sub/data.bin\0").unwrap();
+    HostUser::store(64, b"/tmp/e2mnt/hard.bin\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 37, [cwd, 0, cwd, 64, 0, 0]), 0);
+    HostUser::store(128, b"/tmp/cross_link\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 37, [cwd, 0, cwd, 128, 0, 0]), -18); // EXDEV
+    assert_eq!(call(&mut files, &mut fs, 38, [cwd, 0, cwd, 128, 0, 0]), -18); // EXDEV
+    HostUser::store(128, b"sub/data.bin\0").unwrap();
+    HostUser::store(160, b"/tmp/e2mnt/sym\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 36, [128, cwd, 160, 0, 0, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 78, [cwd, 160, 256, 64, 0, 0]), 12);
+    HostUser::store(192, b"/tmp/e2mnt/moved.bin\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 38, [cwd, 64, cwd, 192, 0, 0]), 0);
+    HostUser::store(224, b"/tmp/e2mnt/fifo\0").unwrap();
+    assert_eq!(
+        call(&mut files, &mut fs, 33, [cwd, 224, 0o010644, 0, 0, 0]),
+        0
+    );
+
+    // xattr on ext2 via syscalls.
+    HostUser::store(64, b"user.stage4d\0").unwrap();
+    HostUser::store(96, b"hello-ext2").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 5, [192, 64, 96, 10, 1, 0]), 0);
+    assert_eq!(call(&mut files, &mut fs, 8, [192, 64, 256, 32, 0, 0]), 10);
+    let mut xbuf = [0u8; 10];
+    HostUser::load(256, &mut xbuf).unwrap();
+    assert_eq!(&xbuf, b"hello-ext2");
+
+    // Unlink while open -> still readable, /proc/self/fd shows (deleted), last close reclaims.
+    HostUser::store(0, b"/tmp/e2mnt/orphan.txt\0").unwrap();
+    let ofd = call(&mut files, &mut fs, 56, [cwd, 0, 0x40 | 2, 0o600, 0, 0]);
+    assert!(ofd >= 3);
+    HostUser::store(64, b"ephemeral").unwrap();
+    assert_eq!(
+        call(&mut files, &mut fs, 64, [ofd as usize, 64, 9, 0, 0, 0]),
+        9
+    );
+    assert_eq!(call(&mut files, &mut fs, 35, [cwd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        call(&mut files, &mut fs, 67, [ofd as usize, 256, 9, 0, 0, 0]),
+        9
+    );
+    let fdlink = format!("/proc/self/fd/{ofd}\0");
+    HostUser::store(64, fdlink.as_bytes()).unwrap();
+    let n = call(&mut files, &mut fs, 78, [cwd, 64, 512, 128, 0, 0]);
+    assert!(n > 0);
+    let mut lstr = vec![0u8; n as usize];
+    HostUser::load(512, &mut lstr).unwrap();
+    assert_eq!(&lstr, b"/tmp/e2mnt/orphan.txt (deleted)");
+    // Busy unmount fails with EBUSY while ofd is open.
+    HostUser::store(32, b"/tmp/e2mnt\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 39, [32, 0, 0, 0, 0, 0]), -16);
+    assert_eq!(
+        call(&mut files, &mut fs, 57, [ofd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // Clean unmount, then remount MS_RDONLY and verify persistence + write rejection.
+    assert_eq!(call(&mut files, &mut fs, 39, [32, 0, 0, 0, 0, 0]), 0);
+    HostUser::store(0, b"/dev/ram1\0").unwrap();
+    HostUser::store(32, b"/tmp/e2mnt\0").unwrap();
+    HostUser::store(64, b"ext2\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 40, [0, 32, 64, 1, 0, 0]), 0); // MS_RDONLY
+    HostUser::store(128, b"/tmp/e2mnt/ro_blocked\0").unwrap();
+    assert_eq!(
+        call(&mut files, &mut fs, 56, [cwd, 128, 0x40 | 2, 0o644, 0, 0]),
+        -30
+    ); // EROFS
+    assert_eq!(
+        call(&mut files, &mut fs, 33, [cwd, 128, 0o010644, 0, 0, 0]),
+        -30
+    ); // EROFS
+    HostUser::store(192, b"/tmp/e2mnt/moved.bin\0").unwrap();
+    HostUser::store(64, b"user.stage4d\0").unwrap();
+    assert_eq!(call(&mut files, &mut fs, 8, [192, 64, 256, 32, 0, 0]), 10);
+    assert_eq!(call(&mut files, &mut fs, 39, [32, 0, 0, 0, 0, 0]), 0);
+
+    // Read back /dev/ram1 and verify e2fsck -n -f passes with 0 errors!
+    HostUser::store(0, b"/dev/ram1\0").unwrap();
+    let rfd2 = call(&mut files, &mut fs, 56, [cwd, 0, 0, 0, 0, 0]);
+    assert!(rfd2 >= 3);
+    let mut out_bytes = vec![0u8; orig_bytes.len()];
+    let mut pos = 0usize;
+    while pos < out_bytes.len() {
+        let chunk = (out_bytes.len() - pos).min(512);
+        assert_eq!(
+            call(
+                &mut files,
+                &mut fs,
+                63,
+                [rfd2 as usize, 256, chunk, 0, 0, 0]
+            ),
+            chunk as isize
+        );
+        HostUser::load(256, &mut out_bytes[pos..pos + chunk]).unwrap();
+        pos += chunk;
+    }
+    assert_eq!(
+        call(&mut files, &mut fs, 57, [rfd2 as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    std::fs::write(&img_path, &out_bytes).unwrap();
+    let fsck = Command::new("/usr/sbin/e2fsck")
+        .args(["-n", "-f"])
+        .arg(&img_path)
+        .output()
+        .unwrap();
+    assert!(
+        fsck.status.success(),
+        "e2fsck -n -f failed after 4D VFS ops:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fsck.stdout),
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+}

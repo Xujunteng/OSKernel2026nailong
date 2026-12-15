@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The Linux asm-generic LP64 statfs ABI shared by RISC-V and LoongArch.
 use super::{
-    Ext4, FIRST_INODE, FileState, ReadAt, Result, User, errno, ext4, fat, overlay, procfs,
+    Ext4, FIRST_INODE, FileState, ReadAt, Result, User, errno, ext2, ext4, fat, overlay, procfs,
 };
 
 impl FileState {
     pub(super) fn fsid_for(&self, inode: u32) -> u64 {
         if fat::contains(inode) {
             self.mount.borrow().fsid()
+        } else if ext2::contains(inode) {
+            self.ext2_mount.borrow().fsid()
         } else if overlay::contains(inode) {
             let ovl = self.overlay.borrow();
             ovl.mount_for_inode(inode)
@@ -37,6 +39,23 @@ impl FileState {
             let mount = self.mount.borrow();
             let (size, usage) = mount.statfs(&mut self.fat_media()?)?;
             (0x4d44_u64, size, usage, !mount.writable())
+        } else if ext2::contains(inode) {
+            let mount = self.ext2_mount.borrow();
+            let info = mount.statfs()?;
+            let usage = ext4::SpaceUsage {
+                blocks: info.blocks,
+                free_blocks: info.free_blocks,
+                available_blocks: info.avail_blocks,
+                inodes: info.inodes,
+                free_inodes: info.free_inodes,
+                fsid: info.fsid,
+            };
+            (
+                u64::from(ext2::SUPER_MAGIC),
+                info.block_size,
+                usage,
+                !mount.writable(),
+            )
         } else if overlay::contains(inode) {
             let (mount_id, mount_root, upper_root, read_only) = {
                 let ovl = self.overlay.borrow();

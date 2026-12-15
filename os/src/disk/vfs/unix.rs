@@ -168,14 +168,29 @@ impl FileState {
                     Err(error) => return Err(error),
                 }
                 let (mode, gid) = self.creation(self.metadata(fs, parent)?, 0o140777);
-                let inode = if super::overlay::contains(parent) {
-                    self.overlay_mknod(fs, parent, name, mode, 0, U::realtime())?
+                let inode = if super::ext2::contains(parent) {
+                    self.ext2_mount.borrow_mut().mknod(
+                        &mut self.ext2_media()?,
+                        parent,
+                        name,
+                        mode,
+                        0,
+                        self.credentials.uid.fs,
+                        gid,
+                        U::realtime().map_or(0, |t| t.0),
+                    )?
+                } else if super::overlay::contains(parent) {
+                    let inode = self.overlay_mknod(fs, parent, name, mode, 0, U::realtime())?;
+                    self.assign_owner(inode, gid);
+                    inode
                 } else {
-                    self.ram
-                        .borrow_mut()
-                        .add_device(parent, name, mode, 0, U::realtime())?
+                    let inode =
+                        self.ram
+                            .borrow_mut()
+                            .add_device(parent, name, mode, 0, U::realtime())?;
+                    self.assign_owner(inode, gid);
+                    inode
                 };
-                self.assign_owner(inode, gid);
                 if let Some(open) = self.files[slot].as_mut() {
                     open.object = Object::UnixSocket(BoundUnix {
                         kind: sock.kind,

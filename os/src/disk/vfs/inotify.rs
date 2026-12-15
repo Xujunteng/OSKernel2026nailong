@@ -637,7 +637,11 @@ impl FileState {
             } else {
                 (0, None)
             };
-            self.notify_node_event(inode, parent, name, mask, 0, is_dir, false);
+            let unlinked = super::ext2::contains(inode)
+                && self
+                    .ext2_media()
+                    .is_ok_and(|mut disk| self.ext2_mount.borrow().is_unlinked(&mut disk, inode));
+            self.notify_node_event(inode, parent, name, mask, 0, is_dir, unlinked);
         }
     }
 

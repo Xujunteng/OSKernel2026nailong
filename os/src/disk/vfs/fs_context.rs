@@ -2,7 +2,7 @@
 //! Contexts are owned by open descriptions, never by a process fd number.
 use super::{
     EBUSY, EFAULT, EINVAL, ENODEV, ENOMEM, Ext4, FileState, Metadata, O_CLOEXEC, Object, ReadAt,
-    Result, User, fat,
+    Result, User, ext2, fat,
 };
 
 // Internal anon_inodefs, outside the namespace mount list.
@@ -12,6 +12,7 @@ pub(super) const ANON_MOUNT: u32 = 3;
 enum FsKind {
     Tmpfs,
     Vfat,
+    Ext2,
     Reconfigure,
 }
 
@@ -21,6 +22,7 @@ pub(super) struct FsContext {
     options: TmpfsOptions,
     source: Option<alloc::vec::Vec<u8>>,
     read_only: Option<bool>,
+    user_xattr: bool,
     phase: Phase,
 }
 
@@ -103,6 +105,7 @@ impl FileState {
         let kind = match U::path(name, &mut [0; 256])? {
             "tmpfs" => FsKind::Tmpfs,
             "vfat" => FsKind::Vfat,
+            "ext2" => FsKind::Ext2,
             _ => return Err(ENODEV),
         };
         self.contexts.try_reserve(1).map_err(|_| ENOMEM)?;
@@ -119,6 +122,7 @@ impl FileState {
             options: TmpfsOptions::default(),
             source: None,
             read_only: None,
+            user_xattr: true,
             phase: Phase::Configuring,
         });
         Ok(fd)
@@ -166,6 +170,7 @@ impl FileState {
             options: TmpfsOptions::default(),
             source: None,
             read_only: None,
+            user_xattr: true,
             phase: Phase::Reconfiguring(node.mount),
         });
         Ok(fd)
@@ -183,6 +188,16 @@ impl FileState {
                 }
                 self.mount.borrow_mut().clear();
                 self.blocks.mounted = None;
+                if let Some(dev) = mounted_dev {
+                    self.maybe_autoclear_loop(dev);
+                }
+            } else if root == ext2::ROOT {
+                let mounted_dev = self.blocks.ext2_mounted;
+                if let Ok(mut disk) = self.ext2_media() {
+                    let _ = self.ext2_mount.borrow().sync(&mut disk, None);
+                }
+                self.ext2_mount.get_mut().reset();
+                self.blocks.ext2_mounted = None;
                 if let Some(dev) = mounted_dev {
                     self.maybe_autoclear_loop(dev);
                 }
@@ -257,12 +272,18 @@ impl FileState {
             let mut source = self.contexts[index].source.take();
             let ro = self.contexts[index].read_only.unwrap_or(false);
             let options = self.contexts[index].options;
+            let user_xattr = self.contexts[index].user_xattr;
             let created = match kind {
                 FsKind::Tmpfs => self.create_tmpfs::<U>(0, ro, options, &mut source),
                 FsKind::Vfat => {
                     let src_bytes = source.as_deref().ok_or(EINVAL)?;
                     let src_str = core::str::from_utf8(src_bytes).map_err(|_| EINVAL)?;
                     self.attach_vfat_detached(fs, src_str, ro)
+                }
+                FsKind::Ext2 => {
+                    let src_bytes = source.as_deref().ok_or(EINVAL)?;
+                    let src_str = core::str::from_utf8(src_bytes).map_err(|_| EINVAL)?;
+                    self.attach_ext2_detached(fs, src_str, ro, user_xattr)
                 }
                 FsKind::Reconfigure => Err(EINVAL),
             };
@@ -283,6 +304,8 @@ impl FileState {
             0 => match key {
                 "ro" => ctx.read_only = Some(true),
                 "rw" => ctx.read_only = Some(false),
+                "user_xattr" if kind == FsKind::Ext2 => ctx.user_xattr = true,
+                "nouser_xattr" if kind == FsKind::Ext2 => ctx.user_xattr = false,
                 "sync" | "dirsync" | "noatime" | "nodiratime" | "relatime" | "strictatime" => {}
                 _ => return Err(EINVAL),
             },
@@ -302,7 +325,7 @@ impl FileState {
                     ctx.source = Some(source);
                 } else if key == "sync" && matches!(val, "true" | "false") {
                     // Generic VFS boolean sync parameter accepted during reconfigure/create.
-                } else if kind == FsKind::Vfat {
+                } else if matches!(kind, FsKind::Vfat | FsKind::Ext2) {
                     return Err(EINVAL);
                 } else {
                     ctx.options.set(key, val)?;
@@ -325,7 +348,8 @@ impl FileState {
                 if val.is_empty() && cmd == 3 {
                     return Err(super::ENOENT);
                 }
-                if key == "source" && kind == FsKind::Vfat && !val.is_empty() {
+                if key == "source" && matches!(kind, FsKind::Vfat | FsKind::Ext2) && !val.is_empty()
+                {
                     if ctx.source.is_some() {
                         return Err(EINVAL);
                     }

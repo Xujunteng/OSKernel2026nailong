@@ -63,6 +63,7 @@ pub(super) const BOOT_CONFIG_NAME: &[u8] = if cfg!(target_arch = "loongarch64") 
 const MODULES_BUILTIN_TEXT: &[u8] = b"\
 kernel/drivers/block/brd.ko\n\
 kernel/drivers/block/loop.ko\n\
+kernel/fs/ext2/ext2.ko\n\
 kernel/fs/fat/vfat.ko\n\
 kernel/fs/overlayfs/overlay.ko\n";
 
@@ -86,6 +87,8 @@ CONFIG_SHMEM=y\n\
 CONFIG_TMPFS=y\n\
 CONFIG_TMPFS_XATTR=y\n\
 CONFIG_OVERLAY_FS=y\n\
+CONFIG_EXT2_FS=y\n\
+CONFIG_EXT2_FS_XATTR=y\n\
 CONFIG_EXT4_FS=y\n\
 CONFIG_VFAT_FS=y\n\
 CONFIG_PROC_FS=y\n\
@@ -928,7 +931,10 @@ impl Processes {
                 MEMINFO => memory().write_meminfo(&mut out),
                 CPUINFO => write_cpuinfo(&mut out),
                 VERSION => writeln!(out, "Linux version 6.6.0-nailong (rustc) #1 SMP"),
-                FILESYSTEMS => write!(out, "nodev\tproc\nnodev\ttmpfs\nnodev\toverlay\n\text4\n"),
+                FILESYSTEMS => write!(
+                    out,
+                    "nodev\tproc\nnodev\ttmpfs\nnodev\toverlay\n\text4\n\text2\n\tvfat\n"
+                ),
                 PID_MAX => writeln!(out, "{PROC_PID_MAX}"),
                 PIPE_MAX_SIZE => writeln!(out, "{}", pipe_max_size()),
                 PIPE_USER_PAGES_SOFT => {
@@ -1728,7 +1734,8 @@ impl FileState {
             || (mount != self.mount_id(inode)
                 && (inode >= FIRST_INODE
                     || super::overlay::contains(inode)
-                    || fat::contains(inode)))
+                    || fat::contains(inode)
+                    || super::ext2::contains(inode)))
         {
             let mut path = [0; MAX_PATH];
             let (start, visible) = self.directory_path_from(
@@ -1746,6 +1753,9 @@ impl FileState {
             }
             let deleted = if super::overlay::contains(inode) {
                 self.overlay_unlinked(inode)
+            } else if super::ext2::contains(inode) {
+                self.ext2_media()
+                    .is_ok_and(|mut disk| self.ext2_mount.borrow().is_unlinked(&mut disk, inode))
             } else {
                 inode >= FIRST_INODE && self.ram.borrow().unlinked(inode)
             };
@@ -1824,6 +1834,24 @@ impl FileState {
             let start = self.directory_path(fs, parent, &mut path, true)?;
             let base = &path[start..path.len() - 1];
             return format_path_maybe_deleted(base, Some(&fat_name[..name_len]), false, output);
+        }
+        if super::ext2::contains(inode) {
+            let deleted = self
+                .ext2_media()
+                .is_ok_and(|mut disk| self.ext2_mount.borrow().is_unlinked(&mut disk, inode));
+            let open_name = &self.open_names[open_slot];
+            if open_name.len != 0 {
+                let mut path = [0u8; MAX_PATH];
+                if let Ok(start) = self.directory_path(fs, open_name.parent, &mut path, true) {
+                    let base = &path[start..path.len() - 1];
+                    return format_path_maybe_deleted(
+                        base,
+                        Some(&open_name.name[..usize::from(open_name.len)]),
+                        deleted,
+                        output,
+                    );
+                }
+            }
         }
         if let Ok(size) = self.proc_open_name_path(fs, &self.open_names[open_slot], output) {
             return Ok(size);

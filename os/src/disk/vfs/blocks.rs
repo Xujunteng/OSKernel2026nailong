@@ -27,6 +27,7 @@ pub(super) use block::DeviceNumber;
 type Volume = block::Volume<Disk>;
 pub(super) struct Blocks {
     pub(super) mounted: Option<u32>,
+    pub(super) ext2_mounted: Option<u32>,
     pub(super) root: u32,
     slots: [Option<RefCell<Volume>>; COUNT],
 }
@@ -34,6 +35,7 @@ impl Blocks {
     pub(super) const fn new() -> Self {
         Self {
             mounted: None,
+            ext2_mounted: None,
             root: FIRST,
             slots: [const { None }; COUNT],
         }
@@ -50,25 +52,25 @@ impl Blocks {
             }
         }
     }
-    pub(super) fn media(&self) -> Result<core::cell::RefMut<'_, Volume>> {
-        Ok(self
-            .volume(self.mounted.ok_or(ENXIO)?)
-            .ok_or(ENXIO)?
-            .borrow_mut())
+    pub(super) fn media_for(&self, dev: Option<u32>) -> Result<core::cell::RefMut<'_, Volume>> {
+        Ok(self.volume(dev.ok_or(ENXIO)?).ok_or(ENXIO)?.borrow_mut())
     }
     pub(super) fn overlaps_mount(&self, dev: u32) -> bool {
-        self.mounted.is_some_and(|mounted| {
-            if super::loopdev::is_loop(mounted)
-                || super::loopdev::is_loop(dev)
-                || super::ramdisk::is_device(mounted)
-                || super::ramdisk::is_device(dev)
-            {
-                return mounted == dev;
-            }
-            let a = dev - FIRST;
-            let b = mounted - FIRST;
-            a / 5 == b / 5 && (a == b || a.is_multiple_of(5) || b.is_multiple_of(5))
-        })
+        [self.mounted, self.ext2_mounted]
+            .into_iter()
+            .flatten()
+            .any(|mounted| {
+                if super::loopdev::is_loop(mounted)
+                    || super::loopdev::is_loop(dev)
+                    || super::ramdisk::is_device(mounted)
+                    || super::ramdisk::is_device(dev)
+                {
+                    return mounted == dev;
+                }
+                let a = dev - FIRST;
+                let b = mounted - FIRST;
+                a / 5 == b / 5 && (a == b || a.is_multiple_of(5) || b.is_multiple_of(5))
+            })
     }
     pub(super) fn has_primary_part2(&self) -> bool {
         self.slots[2].is_some()

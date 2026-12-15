@@ -53,13 +53,17 @@ impl FileState {
         self.check_mount_write(node.mount)?;
         let overlay = super::overlay::contains(node.inode);
         let on_fat = super::fat::contains(node.inode);
-        if !overlay && !on_fat {
+        let on_ext2 = super::ext2::contains(node.inode);
+        if !overlay && !on_fat && !on_ext2 {
             self.check_tmpfs_writable(node.inode)?;
             if node.inode < FIRST_INODE {
                 return Err(EROFS);
             }
         }
         if on_fat && !self.mount.borrow().writable() {
+            return Err(EROFS);
+        }
+        if on_ext2 && !self.ext2_mount.borrow().writable() {
             return Err(EROFS);
         }
         let all_now = times == 0 || values.iter().all(|&(_, nanos)| matches!(nanos, NOW | OMIT));
@@ -73,6 +77,40 @@ impl FileState {
         let now = U::realtime()
             .filter(|&(_, nanos)| i64::from(nanos) < NS_PER_SECOND)
             .ok_or(ENOSYS)?;
+        if on_ext2 {
+            {
+                let mut disk = self.ext2_media()?;
+                let flags = self
+                    .ext2_mount
+                    .borrow()
+                    .fs_flags(&mut disk, node.inode)
+                    .unwrap_or(0);
+                if flags & super::ram::FS_IMMUTABLE_FL != 0
+                    || (flags & super::ram::FS_APPEND_FL != 0 && !all_now)
+                {
+                    return Err(-1); // EPERM
+                }
+            }
+            let atime = match values[0] {
+                (_, NOW) => Some(now.0),
+                (_, OMIT) => None,
+                (sec, _) => Some(sec),
+            };
+            let mtime = match values[1] {
+                (_, NOW) => Some(now.0),
+                (_, OMIT) => None,
+                (sec, _) => Some(sec),
+            };
+            self.ext2_mount.borrow_mut().set_times(
+                &mut self.ext2_media()?,
+                node.inode,
+                atime,
+                mtime,
+                now.0,
+            )?;
+            self.notify_ram_inode(node.inode, super::inotify::IN_ATTRIB, node.is_directory());
+            return Ok(0);
+        }
         if on_fat {
             let mtime = match values[1] {
                 (_, NOW) => Some(now.0),

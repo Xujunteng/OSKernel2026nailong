@@ -192,6 +192,10 @@ impl FileState {
             if cmd == FS_IOC_GETFLAGS {
                 let flags = if inode >= super::FIRST_INODE {
                     self.ram.borrow().fs_flags(inode)?
+                } else if super::ext2::contains(inode) {
+                    self.ext2_mount
+                        .borrow()
+                        .fs_flags(&mut self.ext2_media()?, inode)?
                 } else {
                     0
                 };
@@ -200,12 +204,24 @@ impl FileState {
             }
             self.check_mount_write(file.mount)?;
             self.check_tmpfs_writable(inode)?;
-            if inode < super::FIRST_INODE {
-                return Err(super::EROFS);
-            }
             let mut raw = [0u8; 4];
             U::load(arg, &mut raw)?;
             let flags = u32::from_le_bytes(raw);
+            if super::ext2::contains(inode) {
+                if !self.ext2_mount.borrow().writable() {
+                    return Err(super::EROFS);
+                }
+                self.ext2_mount.borrow_mut().set_fs_flags(
+                    &mut self.ext2_media()?,
+                    inode,
+                    flags,
+                    U::realtime().map_or(0, |t| t.0),
+                )?;
+                return Ok(0);
+            }
+            if inode < super::FIRST_INODE {
+                return Err(super::EROFS);
+            }
             self.ram
                 .borrow_mut()
                 .set_fs_flags(inode, flags, U::realtime())?;

@@ -391,7 +391,14 @@ impl Mount {
         raw.size = 0;
         raw.blocks = 0;
         raw.links_count = 0;
-        raw.dtime = (now.max(1)) as u32;
+        // Avoid small integers (<= s_inodes_count) which e2fsck interprets as
+        // an ext2 orphan linked-list pointer stored in i_dtime.
+        let fallback_dtime = raw.ctime.max(raw.mtime).max(1_700_000_000);
+        raw.dtime = if now > i64::from(sb.inodes_count) {
+            now as u32
+        } else {
+            fallback_dtime as u32
+        };
         raw.block = [0; 15];
         self.write_inode(disk, ino, &raw, false)?;
 

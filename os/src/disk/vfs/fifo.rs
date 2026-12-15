@@ -56,6 +56,23 @@ impl FileState {
             self.mount
                 .borrow_mut()
                 .create(&mut self.fat_media()?, parent, name)?
+        } else if super::ext2::contains(parent) {
+            let (mode, gid) = self.creation(self.metadata(fs, parent)?, kind | mode & 0o7777);
+            let rdev = if matches!(kind, 0o020000 | 0o060000) {
+                device
+            } else {
+                0
+            };
+            self.ext2_mount.borrow_mut().mknod(
+                &mut self.ext2_media()?,
+                parent,
+                name,
+                mode,
+                rdev,
+                self.credentials.uid.fs,
+                gid,
+                U::realtime().map_or(0, |t| t.0),
+            )?
         } else {
             let (mode, gid) = self.creation(self.metadata(fs, parent)?, kind | mode & 0o7777);
             let rdev = if matches!(kind, 0o020000 | 0o060000) {

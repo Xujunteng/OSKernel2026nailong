@@ -674,6 +674,7 @@ pub(crate) struct FileState {
     rtc: Option<rtc::Rtc>,
     runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
     mount: RefCell<fat::Mount>,
+    ext2_mount: RefCell<ext2::Mount>,
     next_mount_id: u32,
     instances: alloc::vec::Vec<mount::Instance>,
     tmpfs: alloc::vec::Vec<mount::Tmpfs>,
@@ -723,6 +724,7 @@ impl FileState {
             rtc: None,
             runtimes: [None; runtime::SLOTS],
             mount: RefCell::new(fat::Mount::EMPTY),
+            ext2_mount: RefCell::new(ext2::Mount::EMPTY),
             next_mount_id: 1028,
             instances: alloc::vec::Vec::new(),
             tmpfs: alloc::vec::Vec::new(),
@@ -754,8 +756,8 @@ impl FileState {
         self
     }
 
-    fn fat_media(&self) -> Result<blocks::FatMedia<'_>> {
-        let dev = self.blocks.mounted.ok_or(ENXIO)?;
+    fn block_media(&self, dev: Option<u32>) -> Result<blocks::FatMedia<'_>> {
+        let dev = dev.ok_or(ENXIO)?;
         if loopdev::is_loop(dev) {
             Ok(blocks::FatMedia::Loop(self.loops.disk(dev, self.ram)?))
         } else if ramdisk::is_device(dev) {
@@ -763,8 +765,16 @@ impl FileState {
                 ramdisk::RamDiskMedia::new(self.ramdisk.borrow_mut(), dev).ok_or(ENXIO)?,
             ))
         } else {
-            Ok(blocks::FatMedia::Block(self.blocks.media()?))
+            Ok(blocks::FatMedia::Block(self.blocks.media_for(Some(dev))?))
         }
+    }
+
+    fn fat_media(&self) -> Result<blocks::FatMedia<'_>> {
+        self.block_media(self.blocks.mounted)
+    }
+
+    fn ext2_media(&self) -> Result<blocks::FatMedia<'_>> {
+        self.block_media(self.blocks.ext2_mounted)
     }
 
     pub(crate) fn memory(&self) -> memory::MemoryPages {
@@ -951,6 +961,12 @@ impl FileState {
                 .map_err(|_| ext4::Error::Io)?;
             self.blocks.mounted = None;
         }
+        if self.blocks.ext2_mounted.is_some() {
+            if let Ok(mut disk) = self.ext2_media() {
+                let _ = self.ext2_mount.borrow().sync(&mut disk, None);
+            }
+            self.blocks.ext2_mounted = None;
+        }
         self.directory_index.get_mut().invalidate();
         if workspace.is_some() && workspace == self.workspace {
             // Keep directory entries and file contents, but start the new case
@@ -1038,6 +1054,7 @@ impl FileState {
         }
         self.workspace = workspace;
         self.mount.get_mut().clear();
+        self.ext2_mount.get_mut().reset();
         self.tmpfs.clear();
         self.instances.clear();
         self.overlay.get_mut().reset();
@@ -1507,6 +1524,12 @@ impl FileState {
                 if let Ok(mut volume) = self.fat_media() {
                     let _ = self.mount.borrow().flush(&mut volume);
                 }
+                if let Ok(mut volume) = self.ext2_media() {
+                    let _ = self
+                        .ext2_mount
+                        .borrow()
+                        .sync(&mut volume, U::realtime().map(|t| t.0));
+                }
                 Ok(0)
             }
             82 | 83 => self.sync_file(fs, a),
@@ -1521,6 +1544,10 @@ impl FileState {
                 let file = self.open_file(a)?.1;
                 if file.object.inode().is_some_and(fat::contains) {
                     self.mount.borrow().flush(&mut self.fat_media()?)?;
+                } else if file.object.inode().is_some_and(ext2::contains) {
+                    self.ext2_mount
+                        .borrow()
+                        .sync(&mut self.ext2_media()?, U::realtime().map(|t| t.0))?;
                 }
                 Ok(0)
             }
@@ -1614,6 +1641,13 @@ impl FileState {
         }
         if shared_write {
             self.check_tmpfs_writable(real)?;
+            if ext2::contains(real) {
+                return Err(if self.ext2_mount.borrow().writable() {
+                    ENODEV
+                } else {
+                    EROFS
+                });
+            }
             if real < FIRST_INODE {
                 return Err(EROFS);
             }
@@ -1829,6 +1863,9 @@ impl FileState {
                     self.overlay.borrow().node(inode).is_ok_and(|n| n.is_dir)
                 } else if fat::contains(inode) {
                     self.mount.borrow().is_dir(inode)
+                } else if ext2::contains(inode) {
+                    self.ext2_media()
+                        .is_ok_and(|mut disk| self.ext2_mount.borrow().is_dir(&mut disk, inode))
                 } else {
                     false
                 };
@@ -2364,6 +2401,10 @@ impl FileState {
             self.ram.borrow().metadata(inode)
         } else if fat::contains(inode) {
             self.mount.borrow().metadata(inode)
+        } else if ext2::contains(inode) {
+            self.ext2_mount
+                .borrow()
+                .metadata(&mut self.ext2_media()?, inode)
         } else if overlay::contains(inode) {
             self.overlay_metadata(fs, inode)
         } else if let Some(file) = self.runtime_file(inode) {
@@ -2407,6 +2448,18 @@ impl FileState {
                     .mount
                     .borrow_mut()
                     .lookup(&mut self.fat_media()?, parent, name)?,
+            }
+        } else if ext2::contains(parent) {
+            match name {
+                b"." => self.metadata(fs, parent)?,
+                b".." => {
+                    let parent = self.mounted_parent(fs, parent)?;
+                    self.metadata(fs, parent)?
+                }
+                _ => self
+                    .ext2_mount
+                    .borrow()
+                    .lookup(&mut self.ext2_media()?, parent, name)?,
             }
         } else if name == b".."
             && let Some(mount) = self.tmpfs_root(parent)
@@ -2533,10 +2586,12 @@ impl FileState {
             .iter()
             .any(|m| m.covered.inode == inode || m.root == inode)
             || inode == fat::FIRST
+            || inode == ext2::ROOT
             || self.tmpfs_root(inode).is_some()
             || self.overlay_is_mount_root(inode)
             || self.overlay_uses_inode(inode)
             || self.mount.borrow().covered == inode
+            || self.ext2_mount.borrow().covered == inode
             || self.tmpfs.iter().any(|mount| mount.covered == inode)
             || self.rtc.is_some_and(|devices| devices.directory == inode)
         {
@@ -3057,6 +3112,21 @@ impl FileState {
         if procfs::is_proc(inode) || inode == rtc::DEV || (!allow_fat && fat::contains(inode)) {
             return Err(EROFS);
         }
+        if ext2::contains(inode) {
+            if !self.ext2_mount.borrow().writable() {
+                return Err(EROFS);
+            }
+            if self
+                .ext2_media()
+                .and_then(|mut disk| self.ext2_mount.borrow().fs_flags(&mut disk, inode))
+                .unwrap_or(0)
+                & ram::FS_IMMUTABLE_FL
+                != 0
+            {
+                return Err(-1); // EPERM
+            }
+            return Ok(());
+        }
         if overlay::contains(inode) {
             return self.overlay_check_writable(inode);
         }
@@ -3075,6 +3145,12 @@ impl FileState {
         };
         if real >= FIRST_INODE {
             let flags = self.ram.borrow().fs_flags(real).unwrap_or(0) as u64;
+            (flags & ram::STATX_ATTR_SUPPORTED, ram::STATX_ATTR_SUPPORTED)
+        } else if ext2::contains(real) {
+            let flags = self
+                .ext2_media()
+                .and_then(|mut disk| self.ext2_mount.borrow().fs_flags(&mut disk, real))
+                .unwrap_or(0) as u64;
             (flags & ram::STATX_ATTR_SUPPORTED, ram::STATX_ATTR_SUPPORTED)
         } else {
             (0, 0)
@@ -3098,6 +3174,32 @@ impl FileState {
     fn collect(&mut self, mut inode: u32) {
         if overlay::contains(inode) {
             self.collect_overlay(inode);
+            return;
+        }
+        if ext2::contains(inode) {
+            let busy = self.proc.keeps_image(|image| image == inode)
+                || self
+                    .processes
+                    .iter()
+                    .any(|p| p.pid != 0 && (p.cwd.inode == inode || p.root.inode == inode))
+                || self
+                    .files
+                    .iter()
+                    .flatten()
+                    .any(|file| file.object.inode() == Some(inode))
+                || self.mapping_refs.iter().any(|r| r.path.inode == inode)
+                || self.pipes.has_fifo(|owner| owner == inode)
+                || self.loops.uses_inode(inode)
+                || self.overlay_uses_inode(inode);
+            if !busy
+                && self.ext2_mount.borrow().writable()
+                && let Ok(mut disk) = self.ext2_media()
+            {
+                let _ = self
+                    .ext2_mount
+                    .borrow_mut()
+                    .reclaim_inode(&mut disk, inode, 0);
+            }
             return;
         }
         while inode >= FIRST_INODE
@@ -3197,6 +3299,29 @@ impl FileState {
                     );
                     return Ok(0);
                 }
+                if ext2::contains(parent) {
+                    let (mode, gid) =
+                        self.creation(self.metadata(fs, parent)?, 0o040000 | mode & 0o1777);
+                    let inode = self.ext2_mount.borrow_mut().mkdir(
+                        &mut self.ext2_media()?,
+                        parent,
+                        name,
+                        mode,
+                        self.credentials.uid.fs,
+                        gid,
+                        U::realtime().map_or(0, |t| t.0),
+                    )?;
+                    self.notify_node_event(
+                        inode,
+                        parent,
+                        Some(name),
+                        inotify::IN_CREATE,
+                        0,
+                        true,
+                        false,
+                    );
+                    return Ok(0);
+                }
                 let (mode, gid) =
                     self.creation(self.metadata(fs, parent)?, 0o040000 | mode & 0o1777);
                 let inode = if overlay::contains(parent) {
@@ -3252,6 +3377,27 @@ impl FileState {
             Err(error) => return Err(error),
         }
         let (_, gid) = self.creation(self.metadata(fs, parent)?, 0o120777);
+        if ext2::contains(parent) {
+            let inode = self.ext2_mount.borrow_mut().symlink(
+                &mut self.ext2_media()?,
+                parent,
+                name,
+                target.as_bytes(),
+                self.credentials.uid.fs,
+                gid,
+                U::realtime().map_or(0, |t| t.0),
+            )?;
+            self.notify_node_event(
+                inode,
+                parent,
+                Some(name),
+                inotify::IN_CREATE,
+                0,
+                false,
+                false,
+            );
+            return Ok(0);
+        }
         if overlay::contains(parent) {
             let inode = self.overlay_symlink(fs, parent, name, target, U::realtime())?;
             self.assign_owner(inode, gid);
@@ -3367,6 +3513,51 @@ impl FileState {
             }
             return Ok(0);
         }
+        if ext2::contains(meta.inode) {
+            {
+                let mut disk = self.ext2_media()?;
+                let ext2 = self.ext2_mount.borrow();
+                let child_flags = ext2.fs_flags(&mut disk, meta.inode).unwrap_or(0);
+                let parent_flags = ext2.fs_flags(&mut disk, parent).unwrap_or(0);
+                if child_flags & (ram::FS_IMMUTABLE_FL | ram::FS_APPEND_FL) != 0
+                    || parent_flags & ram::FS_APPEND_FL != 0
+                {
+                    return Err(-1); // EPERM
+                }
+            }
+            let now = U::realtime().map_or(0, |t| t.0);
+            let (_, zero) = if directory {
+                self.ext2_mount
+                    .borrow_mut()
+                    .rmdir(&mut self.ext2_media()?, parent, name, now)?
+            } else {
+                self.ext2_mount
+                    .borrow_mut()
+                    .unlink(&mut self.ext2_media()?, parent, name, now)?
+            };
+            self.notify_node_event(
+                meta.inode,
+                parent,
+                Some(name),
+                inotify::IN_DELETE,
+                0,
+                directory,
+                false,
+            );
+            if !directory {
+                self.notify_node_event(meta.inode, 0, None, inotify::IN_ATTRIB, 0, false, false);
+            }
+            if zero {
+                for r in &mut self.mapping_refs {
+                    if r.path.inode == meta.inode {
+                        r.deleted = true;
+                    }
+                }
+                self.notify_delete_self(meta.inode, directory);
+            }
+            self.collect(meta.inode);
+            return Ok(0);
+        }
         if meta.inode < FIRST_INODE {
             return Err(EROFS);
         }
@@ -3474,6 +3665,26 @@ impl FileState {
             )?;
             self.notify_node_event(inode, 0, None, inotify::IN_MODIFY, 0, false, false);
             Ok(())
+        } else if ext2::contains(inode) {
+            {
+                let mut disk = self.ext2_media()?;
+                let flags = self
+                    .ext2_mount
+                    .borrow()
+                    .fs_flags(&mut disk, inode)
+                    .unwrap_or(0);
+                if flags & (ram::FS_IMMUTABLE_FL | ram::FS_APPEND_FL) != 0 {
+                    return Err(-1); // EPERM
+                }
+            }
+            self.ext2_mount.borrow_mut().truncate(
+                &mut self.ext2_media()?,
+                inode,
+                size,
+                U::realtime().map_or(0, |time| time.0),
+            )?;
+            self.notify_node_event(inode, 0, None, inotify::IN_MODIFY, 0, false, false);
+            Ok(())
         } else if overlay::contains(inode) {
             self.file_truncation = self.overlay_truncate(fs, inode, size, U::realtime())?;
             self.notify_ram_inode(inode, inotify::IN_MODIFY, false);
@@ -3571,6 +3782,12 @@ impl FileState {
         self.check_mount_write(file.mount)?;
         if fat::contains(inode) {
             return Err(-95); // FAT has no preallocation support.
+        }
+        if ext2::contains(inode) {
+            if !self.ext2_mount.borrow().writable() {
+                return Err(EROFS);
+            }
+            return Err(-95); // EOPNOTSUPP: Linux ext2 does not support fallocate.
         }
         if overlay::contains(inode) {
             let end = offset.checked_add(size).ok_or(-27isize)?;
@@ -3781,22 +3998,36 @@ impl FileState {
             self.check_tmpfs_writable(dir.inode)?;
             self.require(dir.meta, Access::Filesystem, 3)?;
             let (mode, gid) = self.creation(dir.meta, mode & 0o7777);
-            let parent = if overlay::contains(dir.inode) {
-                self.overlay_ensure_upper_dir(fs, dir.inode, U::realtime())?
+            let inode = if ext2::contains(dir.inode) {
+                if !self.ext2_mount.borrow().writable() {
+                    return Err(EROFS.into());
+                }
+                self.ext2_mount.borrow_mut().create_tmpfile(
+                    &mut self.ext2_media()?,
+                    dir.inode,
+                    mode,
+                    self.credentials.uid.fs,
+                    gid,
+                    U::realtime().map_or(0, |t| t.0),
+                )?
             } else {
-                dir.inode
-            };
-            let inode = self.ram.borrow_mut().add_tmpfile(
-                parent,
-                mode,
-                flags & O_EXCL == 0,
-                U::realtime(),
-            )?;
-            self.assign_owner(inode, gid);
-            let inode = if overlay::contains(dir.inode) {
-                self.overlay_tmpfile(dir.inode, inode)?
-            } else {
-                inode
+                let parent = if overlay::contains(dir.inode) {
+                    self.overlay_ensure_upper_dir(fs, dir.inode, U::realtime())?
+                } else {
+                    dir.inode
+                };
+                let inode = self.ram.borrow_mut().add_tmpfile(
+                    parent,
+                    mode,
+                    flags & O_EXCL == 0,
+                    U::realtime(),
+                )?;
+                self.assign_owner(inode, gid);
+                if overlay::contains(dir.inode) {
+                    self.overlay_tmpfile(dir.inode, inode)?
+                } else {
+                    inode
+                }
             };
             let status = flags & !(O_CREAT | O_EXCL | O_TRUNC);
             let slot = self.install(fd, Object::Node(inode), status);
@@ -3866,6 +4097,18 @@ impl FileState {
                     self.mount
                         .borrow_mut()
                         .create(&mut self.fat_media()?, parent, name)?
+                } else if ext2::contains(parent) {
+                    let (mode, gid) =
+                        self.creation(self.metadata(fs, parent)?, 0o100000 | mode & 0o7777);
+                    self.ext2_mount.borrow_mut().create_file(
+                        &mut self.ext2_media()?,
+                        parent,
+                        name,
+                        mode,
+                        self.credentials.uid.fs,
+                        gid,
+                        U::realtime().map_or(0, |t| t.0),
+                    )?
                 } else if overlay::contains(parent) {
                     let (mode, gid) =
                         self.creation(self.metadata(fs, parent)?, 0o100000 | mode & 0o7777);
@@ -4034,6 +4277,19 @@ impl FileState {
                 {
                     return Err((-1).into()); // EPERM
                 }
+            } else if !created && ext2::contains(file.inode) {
+                let fs_flags = self
+                    .ext2_media()
+                    .and_then(|mut disk| self.ext2_mount.borrow().fs_flags(&mut disk, file.inode))
+                    .unwrap_or(0);
+                if fs_flags & ram::FS_IMMUTABLE_FL != 0 {
+                    return Err((-1).into()); // EPERM
+                }
+                if fs_flags & ram::FS_APPEND_FL != 0
+                    && ((flags & 3 != 0 && flags & O_APPEND == 0) || flags & O_TRUNC != 0)
+                {
+                    return Err((-1).into()); // EPERM
+                }
             }
         }
         let writable_sysctl = procfs::is_writable_sysctl(file.inode);
@@ -4041,11 +4297,17 @@ impl FileState {
         if overlay::contains(file.inode) && wants_write {
             self.overlay_check_writable(file.inode)?;
         } else if !writable_sysctl && file.inode < FIRST_INODE && wants_write {
-            if !fat::contains(file.inode) || !self.mount.get_mut().writable() {
-                return Err(EROFS.into());
-            }
-            if file.mode & 0o222 == 0 {
-                return Err((-13).into()); // EACCES
+            if ext2::contains(file.inode) {
+                if !self.ext2_mount.borrow().writable() {
+                    return Err(EROFS.into());
+                }
+            } else {
+                if !fat::contains(file.inode) || !self.mount.get_mut().writable() {
+                    return Err(EROFS.into());
+                }
+                if file.mode & 0o222 == 0 {
+                    return Err((-13).into()); // EACCES
+                }
             }
         }
         if file.mode & 0o170000 == 0o140000 {
@@ -4173,6 +4435,13 @@ impl FileState {
         if overlay::contains(cwd.inode) && self.overlay_unlinked(cwd.inode) {
             return Err(ENOENT);
         }
+        if ext2::contains(cwd.inode)
+            && self
+                .ext2_media()
+                .is_ok_and(|mut disk| self.ext2_mount.borrow().is_unlinked(&mut disk, cwd.inode))
+        {
+            return Err(ENOENT);
+        }
         let (mut start, reachable) = self.directory_path_from(fs, cwd, root, &mut result, false)?;
         if !reachable {
             let prefix = b"(unreachable)";
@@ -4256,6 +4525,7 @@ impl FileState {
                 || procfs::is_proc(directory)
                 || directory == rtc::DEV
                 || fat::contains(directory)
+                || ext2::contains(directory)
             {
                 let mut pid_name = [0; 10];
                 let mut fat_name = [0; 255];
@@ -4264,6 +4534,13 @@ impl FileState {
                     let mount = self.mount.borrow();
                     let length = mount.name(directory, &mut fat_name)?;
                     (&fat_name[..length], mount.parent(directory)?)
+                } else if ext2::contains(directory) {
+                    let (length, parent) = self.ext2_mount.borrow().directory_name(
+                        &mut self.ext2_media()?,
+                        directory,
+                        &mut fat_name,
+                    )?;
+                    (&fat_name[..length], parent)
                 } else if directory == rtc::DEV {
                     (b"dev".as_slice(), ext4::ROOT)
                 } else if procfs::is_proc(directory) {
@@ -4528,7 +4805,12 @@ impl FileState {
                 }
                 return Ok(count);
             }
-            if write && !fat::contains(inode) && !overlay::contains(inode) && inode < FIRST_INODE {
+            if write
+                && !fat::contains(inode)
+                && !ext2::contains(inode)
+                && !overlay::contains(inode)
+                && inode < FIRST_INODE
+            {
                 return Err(EROFS.into());
             }
             let count = self.transfer_file::<U, R>(fs, inode, position, ptr, len, write)?;
@@ -4827,13 +5109,23 @@ impl FileState {
             let bytes = &mut buffer[..count];
             let moved = if write {
                 U::load(address, bytes)?;
-                self.mount.borrow_mut().write(
-                    &mut self.fat_media()?,
-                    inode,
-                    offset,
-                    bytes,
-                    U::realtime().map(|time| time.0),
-                )?
+                if ext2::contains(inode) {
+                    self.ext2_mount.borrow_mut().write_file(
+                        &mut self.ext2_media()?,
+                        inode,
+                        offset,
+                        bytes,
+                        U::realtime().map_or(0, |time| time.0),
+                    )?
+                } else {
+                    self.mount.borrow_mut().write(
+                        &mut self.fat_media()?,
+                        inode,
+                        offset,
+                        bytes,
+                        U::realtime().map(|time| time.0),
+                    )?
+                }
             } else {
                 let moved = self.read_node(fs, inode, offset, bytes)?;
                 if moved != 0 {
@@ -4914,6 +5206,10 @@ impl FileState {
             self.mount
                 .borrow()
                 .read(&mut self.fat_media()?, inode, offset, output)
+        } else if ext2::contains(inode) {
+            self.ext2_mount
+                .borrow()
+                .read_file(&mut self.ext2_media()?, inode, offset, output)
         } else if overlay::contains(inode) {
             self.overlay_read(fs, inode, offset, output)
         } else if let Some(file) = self.runtime_file(inode) {
@@ -5079,6 +5375,12 @@ impl FileState {
                 && fat::contains(inode)
             {
                 self.mount.borrow().flush(&mut self.fat_media()?)?;
+            } else if let Object::Node(inode) = file.object
+                && ext2::contains(inode)
+            {
+                self.ext2_mount
+                    .borrow()
+                    .sync(&mut self.ext2_media()?, U::realtime().map(|t| t.0))?;
             }
         }
         Ok(total)
@@ -5100,6 +5402,12 @@ impl FileState {
         match file.object {
             Object::Node(inode) if fat::contains(inode) => {
                 self.mount.borrow().flush(&mut self.fat_media()?)?;
+                Ok(0)
+            }
+            Object::Node(inode) if ext2::contains(inode) => {
+                self.ext2_mount
+                    .borrow()
+                    .sync(&mut self.ext2_media()?, None)?;
                 Ok(0)
             }
             Object::Node(_) if file.device.is_none() => Ok(0),
@@ -5125,7 +5433,7 @@ impl FileState {
         if !meta.is_directory() {
             return Err(ENOTDIR);
         }
-        if inode >= FIRST_INODE && meta.links == 0 {
+        if (inode >= FIRST_INODE || ext2::contains(inode)) && meta.links == 0 {
             return Err(ENOENT);
         }
         let mut buffer = [0; IO_BYTES];
@@ -5179,6 +5487,15 @@ impl FileState {
             let parent = self.mounted_parent(fs, inode)?;
             next = self.mount.borrow_mut().directory(
                 &mut self.fat_media()?,
+                inode,
+                next,
+                parent,
+                &mut emit,
+            )?;
+        } else if ext2::contains(inode) {
+            let parent = self.mounted_parent(fs, inode)?;
+            next = self.ext2_mount.borrow().directory(
+                &mut self.ext2_media()?,
                 inode,
                 next,
                 parent,
@@ -5243,7 +5560,11 @@ impl FileState {
             }
             next += 1;
         }
-        if !procfs::is_proc(inode) && !fat::contains(inode) && next >= RAM_COOKIE {
+        if !procfs::is_proc(inode)
+            && !fat::contains(inode)
+            && !ext2::contains(inode)
+            && next >= RAM_COOKIE
+        {
             for (index, child, kind, name) in self
                 .ram
                 .borrow()
@@ -5415,6 +5736,10 @@ impl FileState {
         }
         if fat::contains(inode) {
             self.mount.borrow().flush(&mut self.fat_media()?)?;
+        } else if ext2::contains(inode) {
+            self.ext2_mount
+                .borrow()
+                .sync(&mut self.ext2_media()?, None)?;
         }
         Ok(0)
     }
@@ -5518,6 +5843,10 @@ impl FileState {
         }
         if overlay::contains(meta.inode) {
             self.overlay_link_target(fs, meta.inode, output)
+        } else if ext2::contains(meta.inode) {
+            self.ext2_mount
+                .borrow()
+                .read_link(&mut self.ext2_media()?, meta.inode, output)
         } else if meta.inode >= FIRST_INODE {
             self.ram.borrow().read(meta.inode, 0, output)
         } else {
@@ -5646,6 +5975,19 @@ impl FileState {
             }
             if node.mode & 0o222 == 0 {
                 return Err(-13); // EACCES: FAT read-only attribute.
+            }
+        } else if mode & W_OK != 0 && ext2::contains(node.inode) {
+            if !self.ext2_mount.borrow().writable() {
+                return Err(EROFS);
+            }
+            if self
+                .ext2_media()
+                .and_then(|mut disk| self.ext2_mount.borrow().fs_flags(&mut disk, node.inode))
+                .unwrap_or(0)
+                & ram::FS_IMMUTABLE_FL
+                != 0
+            {
+                return Err(-13); // EACCES: immutable inode
             }
         } else if mode & W_OK != 0
             && !rtc::is_memory_device(node.inode)

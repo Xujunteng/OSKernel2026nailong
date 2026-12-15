@@ -70,6 +70,10 @@ impl FileState {
         }
         let generation = if node.inode >= FIRST_INODE {
             self.ram.borrow().node_generation(node.inode)?
+        } else if super::ext2::contains(node.inode) {
+            self.ext2_mount
+                .borrow()
+                .generation(&mut self.ext2_media()?, node.inode)?
         } else {
             0
         };
@@ -137,6 +141,13 @@ impl FileState {
             let ram = self.ram.borrow();
             let current_gen = ram.node_generation(inode).map_err(|_| ESTALE)?;
             if current_gen != generation || ram.unlinked(inode) {
+                return Err(ESTALE.into());
+            }
+        } else if super::ext2::contains(inode) {
+            let mut disk = self.ext2_media().map_err(|_| ESTALE)?;
+            let ext2 = self.ext2_mount.borrow();
+            let current_gen = ext2.generation(&mut disk, inode).map_err(|_| ESTALE)?;
+            if current_gen != generation || ext2.is_unlinked(&mut disk, inode) {
                 return Err(ESTALE.into());
             }
         }
@@ -228,6 +239,22 @@ impl FileState {
             self.check_tmpfs_writable(inode)?;
             if inode >= FIRST_INODE {
                 let fs_flags = self.ram.borrow().fs_flags(inode).unwrap_or(0);
+                if fs_flags & super::ram::FS_IMMUTABLE_FL != 0 {
+                    return Err((-1).into());
+                }
+                if fs_flags & super::ram::FS_APPEND_FL != 0
+                    && ((flags & 3 != 0 && flags & super::O_APPEND == 0) || flags & O_TRUNC != 0)
+                {
+                    return Err((-1).into());
+                }
+            } else if super::ext2::contains(inode) {
+                if !self.ext2_mount.borrow().writable() {
+                    return Err(EROFS.into());
+                }
+                let fs_flags = self
+                    .ext2_media()
+                    .and_then(|mut disk| self.ext2_mount.borrow().fs_flags(&mut disk, inode))
+                    .unwrap_or(0);
                 if fs_flags & super::ram::FS_IMMUTABLE_FL != 0 {
                     return Err((-1).into());
                 }

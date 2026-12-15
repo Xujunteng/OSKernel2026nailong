@@ -120,6 +120,101 @@ impl FileState {
             }
             return Ok(0);
         }
+        if super::ext2::contains(old_parent) || super::ext2::contains(parent) {
+            if !super::ext2::contains(old_parent) || !super::ext2::contains(parent) {
+                return Err(super::EXDEV);
+            }
+            if flags == RENAME_EXCHANGE {
+                return Err(EINVAL);
+            }
+            {
+                let mut disk = self.ext2_media()?;
+                let ext2 = self.ext2_mount.borrow();
+                let src_flags = ext2.fs_flags(&mut disk, source.inode).unwrap_or(0);
+                let old_p_flags = ext2.fs_flags(&mut disk, old_parent).unwrap_or(0);
+                if src_flags & (super::ram::FS_IMMUTABLE_FL | super::ram::FS_APPEND_FL) != 0
+                    || old_p_flags & super::ram::FS_APPEND_FL != 0
+                {
+                    return Err(-1); // EPERM
+                }
+            }
+            if old_parent != parent && directory {
+                self.require(source, super::Access::Filesystem, 2)?;
+            }
+            let target = match self.lookup(fs, parent, name) {
+                Ok(t) => Some(t),
+                Err(ENOENT) => None,
+                Err(error) => return Err(error),
+            };
+            if let Some(t) = target {
+                if !t.is_directory() && new_trailing {
+                    return Err(ENOTDIR);
+                }
+                self.check_sticky(self.metadata(fs, parent)?, t)?;
+                self.check_unmounted(t.inode)?;
+                let mut disk = self.ext2_media()?;
+                let ext2 = self.ext2_mount.borrow();
+                let dst_flags = ext2.fs_flags(&mut disk, t.inode).unwrap_or(0);
+                let new_p_flags = ext2.fs_flags(&mut disk, parent).unwrap_or(0);
+                if dst_flags & (super::ram::FS_IMMUTABLE_FL | super::ram::FS_APPEND_FL) != 0
+                    || new_p_flags & super::ram::FS_APPEND_FL != 0
+                {
+                    return Err(-1); // EPERM
+                }
+            } else if !directory && new_trailing {
+                return Err(ENOTDIR);
+            }
+            let replaced = self.ext2_mount.borrow_mut().rename(
+                &mut self.ext2_media()?,
+                old_parent,
+                &old_name_buf[..old_name_len],
+                parent,
+                name,
+                flags == RENAME_NOREPLACE,
+                U::realtime().map_or(0, |t| t.0),
+            )?;
+            let cookie = self.inotifies.next_cookie();
+            self.notify_node_event(
+                source.inode,
+                old_parent,
+                Some(&old_name_buf[..old_name_len]),
+                super::inotify::IN_MOVED_FROM,
+                cookie,
+                directory,
+                false,
+            );
+            self.notify_node_event(
+                source.inode,
+                parent,
+                Some(name),
+                super::inotify::IN_MOVED_TO,
+                cookie,
+                directory,
+                false,
+            );
+            self.notify_node_event(
+                source.inode,
+                0,
+                None,
+                super::inotify::IN_MOVE_SELF,
+                0,
+                directory,
+                false,
+            );
+            self.dnotify_rename(old_parent, parent);
+            if let Some((replaced_ino, zero)) = replaced {
+                if zero {
+                    for r in &mut self.mapping_refs {
+                        if r.path.inode == replaced_ino {
+                            r.deleted = true;
+                        }
+                    }
+                    self.notify_delete_self(replaced_ino, directory);
+                }
+                self.collect(replaced_ino);
+            }
+            return Ok(0);
+        }
         if source.inode < FIRST_INODE {
             return Err(EROFS);
         }

@@ -372,12 +372,13 @@ pub(crate) struct StatFsInfo {
     pub(crate) fsid: u64,
 }
 
-#[allow(dead_code)]
 pub(crate) struct Mount {
     partition: Partition,
     sb: Option<Superblock>,
     groups: Vec<GroupDesc>,
     writable: bool,
+    pub(super) covered: u32,
+    user_xattr: bool,
 }
 
 #[allow(dead_code)]
@@ -387,6 +388,8 @@ impl Mount {
         sb: None,
         groups: Vec::new(),
         writable: false,
+        covered: 0,
+        user_xattr: true,
     };
 
     pub(super) fn is_mounted(&self) -> bool {
@@ -395,6 +398,14 @@ impl Mount {
 
     pub(super) fn writable(&self) -> bool {
         self.sb.is_some() && self.writable
+    }
+
+    pub(super) fn user_xattr(&self) -> bool {
+        self.user_xattr
+    }
+
+    pub(super) fn set_user_xattr(&mut self, enabled: bool) {
+        self.user_xattr = enabled;
     }
 
     pub(super) fn set_writable(&mut self, writable: bool) -> Result<()> {
@@ -413,6 +424,8 @@ impl Mount {
         self.sb = None;
         self.groups.clear();
         self.writable = false;
+        self.covered = 0;
+        self.user_xattr = true;
     }
 
     pub(crate) fn open(
@@ -475,10 +488,16 @@ impl Mount {
         self.sb.ok_or(EIO)
     }
 
+    pub(super) fn fsid(&self) -> u64 {
+        self.sb.map_or(0, |sb| {
+            u64::from_le_bytes(sb.uuid[0..8].try_into().unwrap())
+                ^ u64::from_le_bytes(sb.uuid[8..16].try_into().unwrap())
+        })
+    }
+
     pub(crate) fn statfs(&self) -> Result<StatFsInfo> {
         let sb = self.sb.ok_or(EIO)?;
-        let fsid = u64::from_le_bytes(sb.uuid[0..8].try_into().unwrap())
-            ^ u64::from_le_bytes(sb.uuid[8..16].try_into().unwrap());
+        let fsid = self.fsid();
         Ok(StatFsInfo {
             block_size: u64::from(sb.block_size),
             blocks: u64::from(sb.blocks_count),
@@ -488,6 +507,96 @@ impl Mount {
             free_inodes: u64::from(sb.free_inodes_count),
             fsid,
         })
+    }
+
+    pub(super) fn is_dir(&self, disk: &mut impl ReadAt, vfs_inode: u32) -> bool {
+        to_ext2_ino(vfs_inode)
+            .and_then(|ino| self.read_inode(disk, ino))
+            .is_ok_and(|raw| raw.mode & 0o170000 == 0o040000)
+    }
+
+    pub(super) fn is_unlinked(&self, disk: &mut impl ReadAt, vfs_inode: u32) -> bool {
+        to_ext2_ino(vfs_inode)
+            .and_then(|ino| self.read_inode(disk, ino))
+            .is_ok_and(|raw| raw.links_count == 0)
+    }
+
+    pub(super) fn generation(&self, disk: &mut impl ReadAt, vfs_inode: u32) -> Result<u32> {
+        let ino = to_ext2_ino(vfs_inode)?;
+        Ok(self.read_inode(disk, ino)?.generation)
+    }
+
+    pub(super) fn parent(&self, disk: &mut impl ReadAt, dir_vfs: u32) -> Result<u32> {
+        let meta = self.lookup(disk, dir_vfs, b"..")?;
+        Ok(meta.inode)
+    }
+
+    pub(super) fn directory_name(
+        &self,
+        disk: &mut impl ReadAt,
+        dir_vfs: u32,
+        out: &mut [u8; 255],
+    ) -> Result<(usize, u32)> {
+        if dir_vfs == ROOT {
+            return Err(ENOENT);
+        }
+        let parent_vfs = self.parent(disk, dir_vfs)?;
+        let sb = self.sb.ok_or(EIO)?;
+        let target_ino = to_ext2_ino(dir_vfs)?;
+        let parent_ino = to_ext2_ino(parent_vfs)?;
+        let parent = self.read_inode(disk, parent_ino)?;
+        if parent.mode & 0o170000 != 0o040000 {
+            return Err(ENOTDIR);
+        }
+        let bsz = sb.block_size as usize;
+        let blocks = parent.size.div_ceil(u64::from(sb.block_size));
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        for lbn in 0..blocks {
+            let phys = self.map_block(disk, &parent, lbn as u32)?;
+            if phys == 0 {
+                continue;
+            }
+            self.read_block(disk, phys, &mut buf)?;
+            let mut pos = 0usize;
+            while pos + 8 <= bsz {
+                let entry_ino = le32(&buf, pos);
+                let rec_len = usize::from(le16(&buf, pos + 4));
+                let name_len = usize::from(buf[pos + 6]);
+                if rec_len < 8 || rec_len % 4 != 0 || pos + rec_len > bsz {
+                    return Err(EIO);
+                }
+                if entry_ino == target_ino && 8 + name_len <= rec_len {
+                    let name = &buf[pos + 8..pos + 8 + name_len];
+                    if !matches!(name, b"." | b"..") {
+                        out[..name_len].copy_from_slice(name);
+                        return Ok((name_len, parent_vfs));
+                    }
+                }
+                pos += rec_len;
+            }
+        }
+        Err(ENOENT)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_tmpfile(
+        &mut self,
+        disk: &mut impl ReadAt,
+        parent_vfs: u32,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        now: i64,
+    ) -> Result<u32> {
+        self.require_writable(disk)?;
+        let parent_ino = to_ext2_ino(parent_vfs)?;
+        let group = self.inode_group(parent_ino)?;
+        let file_mode = 0o100000 | (mode & 0o7777);
+        let child_ino = self.alloc_inode(disk, group, false, file_mode, uid, gid, 0, now)?;
+        let mut child = self.read_inode(disk, child_ino)?;
+        child.links_count = 0;
+        self.write_inode(disk, child_ino, &child, false)?;
+        to_vfs_inode(child_ino)
     }
 
     fn read_block(&self, disk: &mut impl ReadAt, block: u32, buf: &mut [u8]) -> Result<()> {
