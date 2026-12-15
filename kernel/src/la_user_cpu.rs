@@ -781,7 +781,7 @@ impl crate::vfs::User for UserMemory {
     }
 
     fn realtime() -> Option<(i64, u32)> {
-        let now = crate::la::rtc::unix_nanoseconds()?;
+        let now = crate::la::rtc::file_nanoseconds()?;
         Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
     }
 

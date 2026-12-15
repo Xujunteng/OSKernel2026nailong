@@ -157,6 +157,49 @@ pub fn unix_nanoseconds() -> Option<u64> {
     rtc_nanoseconds().map(crate::linux_realtime::adjust)
 }
 
+// The LS7A time-of-year clock and the counter have the same oscillator.
+// Use the counter only inside the last sampled calendar second. Fall back
+// at both edges (calibration skew), on a stale sample or on counter wrap
+// outside the sampled second. A 32-bit counter alone can alias after 36 h.
+#[cfg(any(feature = "la-suite", test))]
+fn sampled_ns(seconds: u64, offset: u32, counter: u32) -> Option<u64> {
+    let first = (seconds as u32).wrapping_mul(HZ).wrapping_add(offset);
+    let delta = counter.wrapping_sub(first);
+    if !(8..HZ - 8).contains(&delta) {
+        return None;
+    }
+    seconds
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::from(delta) * 1_000_000_000 / u64::from(HZ))
+}
+
+/// File timestamps read the device counter on every operation without
+/// repeatedly decoding an unchanged calendar. Never cache guest adjustments.
+#[cfg(feature = "la-suite")]
+pub fn file_nanoseconds() -> Option<u64> {
+    // One boot hart with interrupts masked throughout the syscall.
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    static EXPIRES: AtomicU64 = AtomicU64::new(0);
+    let now = super::constant_clock::ticks();
+    if now < EXPIRES.load(Ordering::Relaxed)
+        && let Some(ns) = sampled_ns(
+            SECOND.load(Ordering::Relaxed),
+            COUNTER_OFFSET.load(Ordering::Relaxed) as u32,
+            read(COUNTER),
+        )
+    {
+        return Some(crate::linux_realtime::adjust(ns));
+    }
+    let raw = rtc_nanoseconds()?;
+    if COUNTER_OFFSET.load(Ordering::Relaxed) != u64::MAX
+        && let Some(hz) = super::constant_clock::frequency()
+    {
+        SECOND.store(raw / 1_000_000_000, Ordering::Relaxed);
+        EXPIRES.store(now.saturating_add(hz), Ordering::Relaxed);
+    }
+    Some(crate::linux_realtime::adjust(raw))
+}
+
 pub fn rtc_nanoseconds() -> Option<u64> {
     let (date, counter) = sample()?;
     let seconds = date.unix_seconds();
@@ -175,6 +218,20 @@ pub fn rtc_nanoseconds() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampled_second_checks_edges_and_handles_wrapped_counter() {
+        let second = 1_700_000_000u64;
+        let start = u32::MAX - 12;
+        let offset = start.wrapping_sub((second as u32).wrapping_mul(HZ));
+        let sample = |n| sampled_ns(second, offset, start.wrapping_add(n));
+        assert_eq!(sample(0), None);
+        assert_eq!(sample(7), None);
+        assert_eq!(sample(HZ / 2), Some(second * 1_000_000_000 + 500_000_000));
+        assert_eq!(sample(HZ - 8), None);
+        assert_eq!(sample(HZ), None);
+        assert_eq!(sample(u32::MAX), None);
+    }
 
     fn toy(month: u32, day: u32, hour: u32, minute: u32, second: u32) -> u32 {
         month << 26 | day << 21 | hour << 16 | minute << 10 | second << 4
