@@ -16,6 +16,9 @@ pub(crate) mod child_signal;
 pub(crate) mod clock;
 mod core_dump;
 pub(crate) mod futex;
+// Both suite schedulers use the same bounded idle wake-up estimator.
+#[path = "../../../kernel/src/la_suite_idle.rs"]
+mod idle;
 pub(crate) mod itimer;
 mod process;
 pub(crate) mod rlimit;
@@ -273,6 +276,7 @@ fn run_case(case: &Case) -> Outcome {
     #[cfg(feature = "ltp-target-timeout")]
     itimer::start_targets(task.tgid(), case.target_seconds);
     add_task(task);
+    let mut latency = idle::IdleLatency::new(timer::frequency() as u64);
     loop {
         let ran = processor::run_next();
         let mut state = RUN.exclusive_access();
@@ -321,7 +325,22 @@ fn run_case(case: &Case) -> Outcome {
                 if start < case_end {
                     drop(state);
                     let deadline = sleep_end.min(case_end);
-                    processor::idle_until(deadline);
+                    // No task is runnable. Use measured SBI/WFI latency to
+                    // bring the hart up before the next deadline. A spurious
+                    // wake must re-enter the scheduler immediately.
+                    let armed = latency.arm_at(start as u64, deadline as u64) as usize;
+                    if armed > start {
+                        processor::idle_until(armed);
+                        let woke = timer::get_time();
+                        latency.observe(armed as u64, woke as u64);
+                        if woke >= armed {
+                            // Finish at most 1/8 of the idle interval (250 us
+                            // absolute cap). Never expire a user's timer early.
+                            while timer::get_time() < deadline {
+                                core::hint::spin_loop();
+                            }
+                        }
+                    }
                     #[cfg(feature = "ltp-target-timeout")]
                     itimer::account_idle(start, deadline);
                     continue;
