@@ -39,6 +39,18 @@ pub(super) fn fork_target(parent: usize, child: &super::TaskControlBlock) {
         .fork(parent, child.tgid(), timer::get_time() as u64);
 }
 
+#[cfg(feature = "ltp-target-timeout")]
+pub(super) fn account_idle(start: usize, deadline: usize) {
+    let end = timer::get_time().min(deadline);
+    if end > start
+        && let Some(tgid) = crate::task::manager::timed_sleeper(deadline)
+    {
+        TARGETS
+            .exclusive_access()
+            .account_idle(tgid, start as u64, end as u64);
+    }
+}
+
 pub(crate) fn next() -> Option<usize> {
     let alarms = TIMERS.exclusive_access();
     let deadlines = alarms

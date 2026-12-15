@@ -9,6 +9,8 @@ use crate::la_user_elf::ImageMapping;
 use crate::linux_times::{CpuTimes, clock_ticks};
 use crate::vfs::User;
 
+#[path = "la_suite_idle.rs"]
+mod idle;
 #[path = "la_suite_itimer.rs"]
 mod itimer;
 
@@ -273,6 +275,7 @@ struct Tasks<'a> {
     active_queue: DispatchQueue,
     last_global_normal: usize,
     rt_window: RtWindow,
+    idle_latency: idle::IdleLatency,
     process_end: usize,
     thread_end: usize,
     // A process owns this total across worker exits and exec, up to its final reap.
@@ -378,6 +381,7 @@ impl<'a> Tasks<'a> {
             active_queue: DispatchQueue::GlobalOrdinary,
             last_global_normal: 0,
             rt_window: RtWindow::new(now, hz),
+            idle_latency: idle::IdleLatency::new(hz),
             process_end: 1,
             thread_end: LIMIT,
             process_cpu,
@@ -689,7 +693,40 @@ impl<'a> Tasks<'a> {
             if let Some(next) = self.next_ready(now) {
                 return Some(next);
             }
-            timer::idle_until(self.next_deadline()?.min(case_limit));
+            let deadline = self.next_deadline()?.min(case_limit);
+            // Only compensate the timed sleeper responsible for this idle
+            // interval. Job alarms, futex and signal waits retain their timers.
+            let sleeper = self.used_slots().find(|&slot| {
+                matches!(self.slots[slot].state,
+                    State::Sleeping(d) | State::ClockSleep { deadline: d, .. } if d == deadline)
+            });
+            let Some(_slot) = sleeper else {
+                timer::idle_until(deadline);
+                continue;
+            };
+            let start = constant_clock::ticks();
+            let armed = self.idle_latency.arm_at(start, deadline);
+            timer::idle_until(armed);
+            let woke = constant_clock::ticks();
+            if armed > start {
+                self.idle_latency.observe(armed, woke);
+            }
+            // Spurious wakes re-enter the scheduler. For an on-time timer
+            // wake finish only the bounded tail, never returning early.
+            if woke >= armed && woke < deadline {
+                while constant_clock::ticks() < deadline {
+                    core::hint::spin_loop();
+                }
+            }
+            #[cfg(feature = "ltp-target-timeout")]
+            {
+                let group = self.slots[_slot].group;
+                self.target_budget.account_idle(
+                    self.slots[group].id.pid,
+                    start,
+                    woke.min(deadline),
+                );
+            }
         }
     }
 

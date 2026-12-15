@@ -315,9 +315,13 @@ fn run_case(case: &Case) -> Outcome {
         if !ran && state.outcome.is_none() {
             if let Some(sleep_end) = super::manager::next_deadline() {
                 let case_end = state.deadline;
-                if timer::get_time() < case_end {
+                let start = timer::get_time();
+                if start < case_end {
                     drop(state);
-                    processor::idle_until(sleep_end.min(case_end));
+                    let deadline = sleep_end.min(case_end);
+                    processor::idle_until(deadline);
+                    #[cfg(feature = "ltp-target-timeout")]
+                    itimer::account_idle(start, deadline);
                     continue;
                 }
                 state.outcome = Some(Outcome::Timeout);

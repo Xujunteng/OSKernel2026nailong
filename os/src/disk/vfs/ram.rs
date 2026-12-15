@@ -46,9 +46,9 @@ pub(super) enum FallocateMode {
 // Bound resident data and pinned disk pages independently of logical file size.
 const PAGE_COUNT: usize = (40 << 20) / BLOCK;
 const MAX_FILE_SIZE: usize = i64::MAX as usize;
-// Keep enough writable RAM/tmpfs inodes for BusyBox, /etc, tmpfs mounts, and
-// OverlayFS upperdir/workdir/whiteout/copy-up trees.
-pub(super) const SLOTS: usize = 1024;
+// Keep enough writable RAM/tmpfs inodes for BusyBox, /etc, tmpfs mounts,
+// OverlayFS trees, and tests opening up to RLIMIT_NOFILE distinct files.
+pub(super) const SLOTS: usize = 2048;
 pub(super) const FIRST_INODE: u32 = u32::MAX - SLOTS as u32 + 1;
 const MAX_MOUNT_LIMITS: usize = 8;
 const ENOSPC: isize = -28;
