@@ -49,4 +49,19 @@
   - **LA glibc**：`fcntl38` (2)、`fcntl39` (4)、`fcntl38_64` (2)、`fcntl39_64` (4) 全通过（净增 **+12 TPASS**）；回归 `inotify01/02`、`fanotify01/02`（102 TPASS）0 退化。
 - **需 A/B 注意的兼容点**：
   - B 侧信号结构未重构，仅新增 `Event::sigpoll`（RV）与 `SignalInfo::sigpoll` / `kill_with_info`（LA），与 B #97 实时定时器 `SI_TIMER` 改动正交。
-- **下一步接续位置**：进入第三阶段（文件路径解析与权限语义）。
+- **提交哈希**：`72ad752`
+- **下一步接续位置**：已进入并完成第三阶段。
+
+## 第三阶段：文件路径解析与权限语义
+
+- **当前状态**：C 侧权限、路径解析与 `O_PATH` 语义核查与缺陷修复已完成并实测通过；`access02` 实测确认阻塞于 B 侧 `clone(CLONE_VM|CLONE_VFORK)`（已由 B PR #77 修复，未跨分支合入）。
+- **核查与修复前实际状态**（基线 `72ad752` 实跑 Stage 3 候选 10 项）：
+  - **既有已通过（9/10，RV musl & LA musl 一致，265 TPASS/列）**：`access01` (199)、`access03` (8)、`access04` (12)、`faccessat01` (3)、`faccessat02` (2)、`openat01` (5)、`openat02` (6)、`readlinkat01` (12)、`fstatat01` (6)；此外 `faccessat201` (7)、`faccessat202` (6) 亦已通过。
+  - **唯一失败项 `access02`**（12 TPASS / 4 TFAIL）：全部 `F_OK`/`R_OK`/`W_OK` 及符号链接检查均通过，仅执行 `./file_x` 阶段的 `system()` 触发 `[c-suite] enosys 220`（`clone` `CLONE_VM|CLONE_VFORK`），在 RV musl 报 `ENOSYS (38)`、RV glibc 报 `EPERM (1)`、LA musl 报 `EINVAL (22)`。核实 B PR #77（`codex/b-rusage-access-fsize`）已在双架构补齐 `vfork`，本分支不跨成员合入，待集成验证。
+- **已完成的功能与缺陷修复**：
+  1. `os/src/disk/vfs.rs`（`access_at`）：补齐不可变文件（`FS_IMMUTABLE_FL`）上的 `W_OK` 检查，返回 `EACCES (-13)`；核对实/有效 UID/GID、`AT_EACCESS`、补充组、root 对无执行位普通文件 `X_OK` 拒绝、`MS_RDONLY`/`MS_NOEXEC` 与路径解析边界无缺陷。
+  2. `os/src/disk/vfs/rtc.rs`、`lease.rs`、`rv_socket.rs`：补齐 `O_PATH` 描述符在 `ioctl`、`fcntl(F_SETOWN/F_GETOWN/F_SETSIG/F_GETSIG/F_SETOWN_EX/F_GETOWN_EX/F_SETLEASE/F_GETLEASE)` 与共用 `socket_call` 路径上统一返回 `EBADF`（响应 B #91 协作核对），同时保留 `fstat`/`fstatat(AT_EMPTY_PATH)`/`readlinkat("")`/`fchdir` 等合法操作及既有 `FileObjectId` 与执行保护。
+  3. `tests/ext4_host.rs`：新增 `stage4_access_path_resolution_and_opath_semantics` 宿主单测（163/163 通过）。
+- **外部依赖阻塞（明确交接 B）**：
+  - `access02`：`system("./file_x")` 调用 `clone(220, CLONE_VM|CLONE_VFORK)`，属 B 进程创建/ABI 职责，已由 B PR #77 解决。C 侧不放宽权限检查，不合入 B 分支。
+- **下一步接续位置**：立即进入第四阶段（4A–4E：真实可写 ext2 文件系统与 Overlay 兼容）。

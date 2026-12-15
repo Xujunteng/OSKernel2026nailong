@@ -213,6 +213,9 @@ impl FileState {
     ) -> Result<usize> {
         let slot = self.fd(fd)?.slot();
         let file = self.files[slot].as_mut().expect("open description");
+        if file.flags & super::O_PATH != 0 {
+            return Err(super::EBADF);
+        }
         match command {
             F_GETOWN => Ok(match file.async_owner.kind {
                 F_OWNER_PGRP => (-file.async_owner.pid) as isize as usize,
@@ -277,6 +280,9 @@ impl FileState {
         let now = now_ns::<U>();
         self.expire_leases(now);
         let (slot, file) = self.open_file(fd)?;
+        if file.flags & super::O_PATH != 0 {
+            return Err(super::EBADF);
+        }
         let Object::Node(inode) = file.object else {
             return Err(EINVAL);
         };

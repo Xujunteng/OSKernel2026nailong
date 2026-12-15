@@ -5634,6 +5634,9 @@ impl FileState {
                 return self.overlay_check_writable(node.inode).map(|_| 0);
             }
             self.check_tmpfs_writable(node.inode)?;
+            if node.inode >= FIRST_INODE && self.ram.borrow().is_immutable(node.inode) {
+                return Err(-13); // EACCES: immutable inode
+            }
         }
         if mode & W_OK != 0 && fat::contains(node.inode) {
             if !self.mount.borrow().writable() {

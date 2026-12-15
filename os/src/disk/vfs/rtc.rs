@@ -142,6 +142,9 @@ impl FileState {
         const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
         const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
         let (_, file) = self.open_file(fd)?;
+        if file.flags & super::O_PATH != 0 {
+            return Err(super::EBADF);
+        }
         let cmd = request as u32;
         if let Some(dev) = file.device {
             if super::loopdev::contains(dev) {

@@ -406,6 +406,13 @@ impl FileState {
             return Ok(Some(Attempt::Done(self.new_socket::<U>(fd, b, c)?)));
         }
         let (slot, file) = self.open_file(fd)?;
+        if file.flags & super::O_PATH != 0 {
+            return if (63..=66).contains(&call) {
+                Ok(None)
+            } else {
+                Err(EBADF)
+            };
+        }
         if matches!(file.object, Object::UnixSocket(_)) {
             if expected.is_some() {
                 return Err(EBADF);

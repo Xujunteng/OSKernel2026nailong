@@ -10225,3 +10225,88 @@ fn stage4_dnotify_registration_events_and_lifecycle() {
     assert!(files.take_pending_signal().is_none());
     assert_eq!(call!(57, [sfd, 0, 0, 0, 0, 0]), 0);
 }
+
+#[test]
+fn stage4_access_path_resolution_and_opath_semantics() {
+    use vfs::User;
+    const O_PATH: usize = 0o10000000;
+    const O_NOFOLLOW: usize = 0o400000;
+    const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+    const AT_EACCESS: usize = 0x200;
+    const AT_EMPTY_PATH: usize = 0x1000;
+    const FS_IOC_SETFLAGS: usize = 0x4008_6602;
+    const FS_IMMUTABLE_FL: u32 = 0x10;
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files
+        .start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($nr:expr,$args:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $nr, $args)
+        };
+    }
+
+    HostUser::store(0, b"/tmp/s3dir\0").unwrap();
+    HostUser::store(32, b"/tmp/s3dir/file644\0").unwrap();
+    HostUser::store(64, b"/tmp/s3dir/file755\0").unwrap();
+    HostUser::store(96, b"/tmp/s3dir/sym\0").unwrap();
+    HostUser::store(128, b"/tmp/s3dir/immut\0").unwrap();
+    HostUser::store(160, b"\0").unwrap();
+
+    assert_eq!(call!(34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    let fd644 = call!(56, [cwd, 32, 0o102, 0o644, 0, 0]) as usize;
+    let fd755 = call!(56, [cwd, 64, 0o102, 0o755, 0, 0]) as usize;
+    assert_eq!(call!(36, [64, cwd, 96, 0, 0, 0]), 0);
+    let fdimm = call!(56, [cwd, 128, 0o102, 0o644, 0, 0]) as usize;
+    HostUser::store(200, &FS_IMMUTABLE_FL.to_le_bytes()).unwrap();
+    assert_eq!(call!(29, [fdimm, FS_IOC_SETFLAGS, 200, 0, 0, 0]), 0);
+
+    // Root X_OK fails on 0644 regular file (no exec bits), succeeds on 0755 and directory.
+    assert_eq!(call!(48, [cwd, 32, 1, 0, 0, 0]), -13); // EACCES
+    assert_eq!(call!(48, [cwd, 64, 1, 0, 0, 0]), 0);
+    assert_eq!(call!(48, [cwd, 0, 1, 0, 0, 0]), 0);
+    // W_OK on immutable file fails with EACCES (-13) even as root.
+    assert_eq!(call!(48, [cwd, 128, 2, 0, 0, 0]), -13);
+    HostUser::store(200, &0u32.to_le_bytes()).unwrap();
+    assert_eq!(call!(29, [fdimm, FS_IOC_SETFLAGS, 200, 0, 0, 0]), 0);
+    assert_eq!(call!(48, [cwd, 128, 2, 0, 0, 0]), 0);
+
+    // AT_EACCESS vs real UID/GID + supplementary group check.
+    let mut mixed = linux_credentials::Credentials::ROOT;
+    mixed.uid.real = 1000;
+    mixed.uid.effective = 0;
+    mixed.uid.fs = 0;
+    mixed.gid.real = 1000;
+    mixed.gid.effective = 0;
+    mixed.gid.fs = 0;
+    files.credentials = mixed;
+    assert_eq!(call!(439, [cwd, 32, 2, 0, 0, 0]), -13); // real uid 1000 cannot write 0644 root file
+    assert_eq!(call!(439, [cwd, 32, 2, AT_EACCESS, 0, 0]), 0); // effective uid 0 can write
+    files.credentials = linux_credentials::Credentials::ROOT;
+
+    // O_PATH | O_NOFOLLOW on symlink: readlinkat("", ...) and fstatat("", AT_EMPTY_PATH) allowed;
+    // read, ioctl, fcntl(F_SETFL/F_SETOWN/F_SETLEASE/F_NOTIFY), fchmod rejected with EBADF (-9).
+    let opath = call!(56, [cwd, 96, O_PATH | O_NOFOLLOW, 0, 0, 0]) as usize;
+    assert!(opath >= 3);
+    let n = call!(78, [opath, 160, 256, 128, 0, 0]);
+    assert_eq!(n, 18);
+    USER.with_borrow(|m| assert_eq!(&m[256..274], b"/tmp/s3dir/file755"));
+    assert_eq!(call!(79, [opath, 160, 400, AT_EMPTY_PATH, 0, 0]), 0);
+    assert_eq!(call!(63, [opath, 256, 4, 0, 0, 0]), -9); // read -> EBADF
+    assert_eq!(call!(29, [opath, 0x541b, 256, 0, 0, 0]), -9); // ioctl -> EBADF
+    assert_eq!(call!(25, [opath, 4, 0, 0, 0, 0]), -9); // F_SETFL -> EBADF
+    assert_eq!(call!(25, [opath, 8, 10, 0, 0, 0]), -9); // F_SETOWN -> EBADF
+    assert_eq!(call!(25, [opath, 1024, 0, 0, 0, 0]), -9); // F_SETLEASE -> EBADF
+    assert_eq!(call!(25, [opath, 1026, 1, 0, 0, 0]), -9); // F_NOTIFY -> EBADF
+    assert_eq!(call!(52, [opath, 0o600, 0, 0, 0, 0]), -9); // fchmod -> EBADF
+    assert_eq!(call!(439, [cwd, 96, 0, AT_SYMLINK_NOFOLLOW, 0, 0]), 0);
+
+    for fd in [fd644, fd755, fdimm, opath] {
+        assert_eq!(call!(57, [fd, 0, 0, 0, 0, 0]), 0);
+    }
+}
