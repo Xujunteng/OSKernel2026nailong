@@ -333,10 +333,15 @@ impl VmLayout {
         }
         let count = length.div_ceil(PAGE);
         // Read-only private mappings can use sparse zero backing when
-        // the normal arena is fragmented or full. Preserve placement for
-        // writable data, executable images, stacks and linker reservations.
+        // the normal arena is fragmented or full. Guarded pthread stacks
+        // can reserve an inaccessible range the same way, then activate
+        // only their working pages. Keep writable data and linker mappings
+        // in the ordinary arena.
         let sparse = private_anon && self.can_reserve();
-        let fallback = sparse && !fixed && prot == 1 && flags & (MAP_STACK | MAP_DENYWRITE) == 0;
+        let fallback = sparse
+            && !fixed
+            && flags & MAP_DENYWRITE == 0
+            && ((prot == 1 && flags & MAP_STACK == 0) || (prot == 0 && flags & MAP_STACK != 0));
         let capacity = self.limit - HEAP_PAGES;
         if (sparse && fixed && addr >= reservations::START)
             || (sparse && !fixed && prot == 0 && count >= capacity)
@@ -711,6 +716,30 @@ mod tests {
         let mut huge = read;
         huge[1] = reservations::SIZE + 1;
         assert_eq!(vm.mmap(huge, |_, _, _| panic!()), ENOMEM);
+    }
+
+    #[test]
+    fn guarded_stack_can_overflow_the_ordinary_arena_and_be_recycled() {
+        let mut vm = VmLayout::new(BASE);
+        let fill = args(0, MMAP_PAGES * PAGE, MAP_PRIVATE);
+        assert!(vm.mmap(fill, |_, _, _| Ok(())) > 0);
+        let flags = MAP_ANONYMOUS | MAP_PRIVATE | MAP_STACK;
+        let req = [0, 4 * PAGE, 0, flags, usize::MAX, 0];
+        let high = reservations::START;
+        for _ in 0..2 {
+            assert_eq!(vm.mmap(req, |_, _, _| panic!()), high as isize);
+            assert_eq!(vm.page_prot(high + PAGE), Some(0));
+            assert_eq!(
+                vm.mprotect(high + PAGE, 3 * PAGE, 3, |_, _| Err(ENOMEM)),
+                ENOMEM
+            );
+            assert_eq!(vm.page_prot(high + PAGE), Some(0));
+            assert_eq!(vm.mprotect(high + PAGE, 3 * PAGE, 3, |_, _| Ok(())), 0);
+            assert_eq!(vm.page_prot(high), Some(0));
+            assert_eq!(vm.page_prot(high + PAGE), Some(3));
+            assert_eq!(vm.munmap(high, 4 * PAGE, |_| {}), 0);
+            assert_eq!(vm.page_prot(high + PAGE), None);
+        }
     }
 
     #[test]
