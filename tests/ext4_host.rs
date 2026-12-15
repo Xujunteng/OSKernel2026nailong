@@ -3717,6 +3717,27 @@ fn direct_ram_write_user_handles_multipage_partial_faults_and_holes() {
     BIG.with_borrow(|m| {
         assert_eq!(&m[24576..24576 + 9000], &m[100..100 + 9000]);
     });
+
+    // In a page-aligned append, publish only the complete prefix on EFAULT.
+    assert_eq!(call(46, [fd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call(62, [fd, 0, 0, 0, 0, 0]), 0);
+    BIG.with_borrow_mut(|m| {
+        m[4096..8192].fill(0x31);
+        m[8192..12288].fill(0x42);
+        m[12288..16384].fill(0x53);
+    });
+    FAULT_AT.set(Some(8192));
+    assert_eq!(call(64, [fd, 4096, 12288, 0, 0, 0]), 4096);
+    assert_eq!(call(64, [fd, 8192, 8192, 0, 0, 0]), -14);
+    assert_eq!(call(62, [fd, 0, 1, 0, 0, 0]), 4096);
+    assert_eq!(call(62, [fd, 0, 2, 0, 0, 0]), 4096);
+    FAULT_AT.set(None);
+    assert_eq!(call(64, [fd, 8192, 8192, 0, 0, 0]), 8192);
+    assert_eq!(call(62, [fd, 0, 1, 0, 0, 0]), 12288);
+    assert_eq!(call(67, [fd, 24576, 16384, 0, 0, 0]), 12288);
+    BIG.with_borrow(|m| {
+        assert_eq!(&m[24576..36864], &m[4096..16384]);
+    });
 }
 
 #[test]

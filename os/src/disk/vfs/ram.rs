@@ -1538,6 +1538,47 @@ impl Ram {
         if node.seals & F_SEAL_GROW != 0 && offset.saturating_add(len) > node.size {
             return Err(EPERM);
         }
+        // No existing page or reservation can overlap a page-aligned
+        // append past the last recorded block. Publish only complete pages
+        // and release an uncommitted frame on a user fault.
+        if offset == node.size
+            && offset.is_multiple_of(BLOCK)
+            && address.is_multiple_of(BLOCK)
+            && len.is_multiple_of(BLOCK)
+            && node.pages.last().is_none_or(|e| e.logical < offset / BLOCK)
+        {
+            let mut done = 0;
+            while done < len {
+                let result = (|| {
+                    if mount_limit.is_some_and(|limit| mount_used >= limit) {
+                        return Err(ENOSPC);
+                    }
+                    let src = address.checked_add(done).ok_or(super::EFAULT)?;
+                    node.pages.try_reserve(1).map_err(|_| ENOSPC)?;
+                    let slot = self.pool.allocate(false)?;
+                    if let Err(error) = self.pool.edit(slot, |page| U::load(src, page)) {
+                        self.pool.free(slot);
+                        return Err(error);
+                    }
+                    node.pages.push(PageEntry {
+                        logical: (offset + done) / BLOCK,
+                        slot,
+                        initialized: true,
+                    });
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    if done == 0 {
+                        return Err(error);
+                    }
+                    break;
+                }
+                mount_used += 1;
+                done += BLOCK;
+            }
+            node.size += done;
+            return Ok(Some(done));
+        }
         let mut done = 0;
         let mut gapped = false;
         while done < len {
