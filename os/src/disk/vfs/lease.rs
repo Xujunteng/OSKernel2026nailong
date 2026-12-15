@@ -50,6 +50,7 @@ pub(crate) enum SignalTarget {
 pub(crate) struct PendingSignal {
     pub(crate) target: SignalTarget,
     pub(crate) signo: usize,
+    pub(crate) si_fd: Option<i32>,
 }
 
 struct Lease {
@@ -80,9 +81,22 @@ impl Leases {
     }
 
     pub(super) fn push_signal(&mut self, target: SignalTarget, signo: usize) {
+        self.push_signal_with_fd(target, signo, None);
+    }
+
+    pub(super) fn push_signal_with_fd(
+        &mut self,
+        target: SignalTarget,
+        signo: usize,
+        si_fd: Option<i32>,
+    ) {
         let _ = self.signals.try_reserve(1);
         if self.signals.len() < self.signals.capacity() {
-            self.signals.push_back(PendingSignal { target, signo });
+            self.signals.push_back(PendingSignal {
+                target,
+                signo,
+                si_fd,
+            });
         }
     }
 
@@ -376,6 +390,7 @@ impl FileState {
             owner_target(owner, lease.owner_pid).map(|target| PendingSignal {
                 target,
                 signo: if sig != 0 { sig as usize } else { SIGIO },
+                si_fd: None,
             })
         };
         let signal_count = self

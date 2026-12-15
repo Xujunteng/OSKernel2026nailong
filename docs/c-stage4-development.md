@@ -28,4 +28,25 @@
   - `getxattr05`：LTP 编译期已编入 `TCONF: <sys/xattr.h> or <sys/acl.h> does not exist.`。
 - **需 A/B 注意的兼容点**：
   - `rv_socket.rs` 仅在 `socket(AF_UNIX, ...)` 与 `Object::UnixSocket` 时返回 `Ok(None)` 回退 `FileState::syscall`，与 B #91（`O_PATH` 返回 `EBADF` 及 `accept` 校验）无冲突；`bind` 路径解析使用 `AT_FDCWD`，后续合入 B #82（`cwd` 拆分）时已通过既有 `parent_and_name` 自动兼容。
-- **下一步接续位置**：进入第二阶段（Dnotify 目录事件通知：`fcntl(F_NOTIFY)`、目录事件分发、信号投递与 `CONFIG_DNOTIFY=y`）。
+- **提交哈希**：`f6d329d`
+- **下一步接续位置**：已进入并完成第二阶段。
+
+## 第二阶段：Dnotify 目录事件通知
+
+- **当前状态**：已完成并实测通过。
+- **修复前实际失败情况**（基线 `f6d329d` 实跑）：
+  - `fcntl38`、`fcntl39`、`fcntl38_64`、`fcntl39_64` 四项均因 `tst_kconfig.c:531: Constraint 'CONFIG_DNOTIFY=y' not satisfied!` 中止（TCONF，0 TPASS），且内核缺少 `F_NOTIFY` 注册、目录事件分发与 `siginfo_t.si_fd` 投递。
+- **已完成的功能**：
+  1. `os/src/disk/vfs/dnotify.rs`（新增）及 `os/src/disk/vfs.rs`：实现 `fcntl(fd, F_NOTIFY, mask)`（`DN_ACCESS`/`DN_MODIFY`/`DN_CREATE`/`DN_DELETE`/`DN_RENAME`/`DN_ATTRIB`/`DN_MULTISHOT`），校验目录描述符（非目录返回 `ENOTDIR`、`O_PATH` 返回 `EBADF`）、掩码合法性、重复注册掩码累积、`mask == 0` 取消、默认单次通知与 `DN_MULTISHOT` 持续通知、默认 `async_owner` 绑定、`close`/进程退出/目录回收注销及 fd 复用后的槽位身份校验。
+  2. `os/src/disk/vfs/inotify.rs`、`rename.rs`、`overlay.rs`、`vfs.rs`：复用既有 VFS 事件入口分发 `DN_ACCESS`/`DN_MODIFY`/`DN_CREATE`/`DN_DELETE`/`DN_ATTRIB`（子目录自身属性变更同时通知父目录与自身）；重命名按 Linux Dnotify 语义区分同目录重命名（`DN_RENAME`）与跨目录移动（源目录 `DN_DELETE` + 目标目录 `DN_CREATE`，不误报 `DN_RENAME`）。
+  3. `os/src/disk/vfs/lease.rs`、`os/src/task/disk_suite/signals/pending.rs`、`os/src/task/disk_suite/signals.rs`、`os/src/disk/rv_vfs.rs`、`kernel/src/la_signals.rs`、`kernel/src/la_suite_process.rs`：在现有 `PendingSignal` 上最小扩展 `si_fd: Option<i32>`，两架构按 Linux LP64 `siginfo_t` 布局填充 `si_code = POLL_MSG (5)`、`si_band` 与偏移 24 处的 `si_fd`，支持 `SIGIO`、`F_SETOWN`/`F_SETOWN_EX` 与 `F_SETSIG` 实时信号队列投递。
+  4. `os/src/disk/vfs/procfs.rs`：在实际功能完成后于 `/boot/config-<release>` 中开启 `CONFIG_DNOTIFY=y`。
+  5. `tests/ext4_host.rs`：新增 `stage4_dnotify_registration_events_and_lifecycle` 宿主单测（162/162 通过）。
+- **四组合实测结果**（QEMU 9.2.1，本地历史盘，16/16 目标组合 + 16/16 既有通知回归全通过）：
+  - **RV musl**：`fcntl38` (2)、`fcntl39` (4)、`fcntl38_64` (2)、`fcntl39_64` (4) 全通过（净增 **+12 TPASS**）；回归 `inotify01` (7)、`inotify02` (9)、`fanotify01` (156)、`fanotify02` (8) 0 退化。
+  - **LA musl**：`fcntl38` (2)、`fcntl39` (4)、`fcntl38_64` (2)、`fcntl39_64` (4) 全通过（净增 **+12 TPASS**）；回归 `inotify01/02`、`fanotify01/02`（180 TPASS）0 退化。
+  - **RV glibc**：`fcntl38` (2)、`fcntl39` (4)、`fcntl38_64` (2)、`fcntl39_64` (4) 全通过（净增 **+12 TPASS**）；回归 `inotify01/02`、`fanotify01/02`（102 TPASS）0 退化。
+  - **LA glibc**：`fcntl38` (2)、`fcntl39` (4)、`fcntl38_64` (2)、`fcntl39_64` (4) 全通过（净增 **+12 TPASS**）；回归 `inotify01/02`、`fanotify01/02`（102 TPASS）0 退化。
+- **需 A/B 注意的兼容点**：
+  - B 侧信号结构未重构，仅新增 `Event::sigpoll`（RV）与 `SignalInfo::sigpoll` / `kill_with_info`（LA），与 B #97 实时定时器 `SI_TIMER` 改动正交。
+- **下一步接续位置**：进入第三阶段（文件路径解析与权限语义）。

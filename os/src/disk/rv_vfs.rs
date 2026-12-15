@@ -308,18 +308,32 @@ fn poll_until(
 fn deliver_pending_signals() {
     loop {
         let pending = FILES.exclusive_access().take_pending_signal();
-        let Some(PendingSignal { target, signo }) = pending else {
+        let Some(PendingSignal {
+            target,
+            signo,
+            si_fd,
+        }) = pending
+        else {
             break;
         };
         // Release FILES before calling the task/signal layer.
-        match target {
-            SignalTarget::Pid(pid) => {
+        match (target, si_fd) {
+            (SignalTarget::Pid(pid), Some(fd)) => {
+                let _ = signals::send_sigpoll_pid(pid, signo, fd);
+            }
+            (SignalTarget::Tid(tid), Some(fd)) => {
+                let _ = signals::send_sigpoll_tid(tid, signo, fd);
+            }
+            (SignalTarget::Pgrp(pgid), Some(fd)) => {
+                let _ = signals::send_sigpoll_pgrp(pgid, signo, fd);
+            }
+            (SignalTarget::Pid(pid), None) => {
                 let _ = signals::kill(pid, signo);
             }
-            SignalTarget::Tid(tid) => {
+            (SignalTarget::Tid(tid), None) => {
                 let _ = signals::tkill(None, tid, signo);
             }
-            SignalTarget::Pgrp(pgid) => {
+            (SignalTarget::Pgrp(pgid), None) => {
                 let _ = signals::kill((-(pgid as isize)) as usize, signo);
             }
         }

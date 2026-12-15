@@ -117,6 +117,14 @@ impl SignalInfo {
         }
     }
 
+    pub(crate) const fn sigpoll(code: i32, band: i32, fd: i32) -> Self {
+        Self {
+            code,
+            pid: band,
+            status: fd,
+        }
+    }
+
     pub(crate) fn write(self, signal: usize, wire: &mut [u8]) {
         wire[..4].copy_from_slice(&(signal as i32).to_le_bytes());
         wire[8..12].copy_from_slice(&self.code.to_le_bytes());

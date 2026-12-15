@@ -892,13 +892,23 @@ impl<'a> Tasks<'a> {
     }
 
     fn kill(&mut self, selector: i32, signal: usize) -> Result<(), isize> {
+        let sender = self.slots[self.active].group;
+        let info = SignalInfo::process(self.slots[sender].id.pid);
+        self.kill_with_info(selector, signal, info)
+    }
+
+    fn kill_with_info(
+        &mut self,
+        selector: i32,
+        signal: usize,
+        info: SignalInfo,
+    ) -> Result<(), isize> {
         validate_kill(signal)?;
         if selector == 1 {
             // The suite supervisor exists but has no userspace signal handler.
             return if signal == 0 { Ok(()) } else { Err(-1) };
         }
         let sender = self.slots[self.active].group;
-        let info = SignalInfo::process(self.slots[sender].id.pid);
         let mut found = false;
         for group in 0..LIMIT {
             let leader = &self.slots[group];
@@ -1510,14 +1520,40 @@ pub(super) fn run(
                             suite_vm::invalidate_file(file, first, space);
                         }
                         while let Some(sig) = fs.descriptors.take_pending_signal() {
-                            match sig.target {
-                                crate::vfs::SignalTarget::Pid(pid) => {
+                            match (sig.target, sig.si_fd) {
+                                (crate::vfs::SignalTarget::Pid(pid), Some(fd)) => {
+                                    let _ = tasks.kill_with_info(
+                                        pid as i32,
+                                        sig.signo,
+                                        SignalInfo::sigpoll(5, 0x441, fd),
+                                    );
+                                }
+                                (crate::vfs::SignalTarget::Pgrp(pgid), Some(fd)) => {
+                                    let _ = tasks.kill_with_info(
+                                        -(pgid as i32),
+                                        sig.signo,
+                                        SignalInfo::sigpoll(5, 0x441, fd),
+                                    );
+                                }
+                                (crate::vfs::SignalTarget::Tid(tid), Some(fd)) => {
+                                    if let Some(target_slot) = tasks.used_slots().find(|&s| {
+                                        tasks.slots[s].state.is_live()
+                                            && tasks.slots[s].id.pid == tid
+                                    }) {
+                                        let _ = tasks.send_signal(
+                                            target_slot,
+                                            sig.signo,
+                                            SignalInfo::sigpoll(5, 0x441, fd),
+                                        );
+                                    }
+                                }
+                                (crate::vfs::SignalTarget::Pid(pid), None) => {
                                     let _ = tasks.kill(pid as i32, sig.signo);
                                 }
-                                crate::vfs::SignalTarget::Pgrp(pgid) => {
+                                (crate::vfs::SignalTarget::Pgrp(pgid), None) => {
                                     let _ = tasks.kill(-(pgid as i32), sig.signo);
                                 }
-                                crate::vfs::SignalTarget::Tid(tid) => {
+                                (crate::vfs::SignalTarget::Tid(tid), None) => {
                                     let sender_pid = tasks.slots[tasks.slots[active].group].id.pid;
                                     if let Some(target_slot) = tasks.used_slots().find(|&s| {
                                         tasks.slots[s].state.is_live()

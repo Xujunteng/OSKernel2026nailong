@@ -10077,3 +10077,151 @@ fn stage4_xattr_permissions_brd_and_unix_socket() {
         assert_eq!(call!(57, [fd as usize, 0, 0, 0, 0, 0]), 0);
     }
 }
+
+#[test]
+fn stage4_dnotify_registration_events_and_lifecycle() {
+    use vfs::User;
+    const F_SETSIG: usize = 10;
+    const F_NOTIFY: usize = 1026;
+    const DN_ACCESS: usize = 0x1;
+    const DN_MODIFY: usize = 0x2;
+    const DN_CREATE: usize = 0x4;
+    const DN_DELETE: usize = 0x8;
+    const DN_RENAME: usize = 0x10;
+    const DN_ATTRIB: usize = 0x20;
+    const DN_MULTISHOT: usize = 0x8000_0000;
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files
+        .start_rv_case(&mut fs, ext4::ROOT, None, || None, None, None)
+        .unwrap();
+    files.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($nr:expr,$args:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $nr, $args)
+        };
+    }
+
+    HostUser::store(0, b"/tmp/dn_parent\0").unwrap();
+    HostUser::store(32, b"/tmp/dn_parent/sub\0").unwrap();
+    HostUser::store(64, b"/tmp/dn_parent/f1\0").unwrap();
+    HostUser::store(96, b"/tmp/dn_parent/f2\0").unwrap();
+    HostUser::store(128, b"/tmp/dn_parent/sub/f2\0").unwrap();
+    HostUser::store(160, b"/tmp/dn_parent/sub2\0").unwrap();
+    HostUser::store(192, b"hello").unwrap();
+
+    assert_eq!(call!(34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call!(34, [cwd, 32, 0o755, 0, 0, 0]), 0);
+
+    // Non-directory fails with ENOTDIR (-20); invalid mask fails with EINVAL (-22).
+    let file_fd = call!(56, [cwd, 64, 0o102, 0o644, 0, 0]);
+    assert!(file_fd >= 3);
+    assert_eq!(
+        call!(25, [file_fd as usize, F_NOTIFY, DN_CREATE, 0, 0, 0]),
+        -20
+    );
+    assert_eq!(call!(57, [file_fd as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(35, [cwd, 64, 0, 0, 0, 0]), 0);
+
+    let pfd = call!(56, [cwd, 0, 0o200000, 0, 0, 0]) as usize;
+    let sfd = call!(56, [cwd, 32, 0o200000, 0, 0, 0]) as usize;
+    assert_eq!(call!(25, [pfd, F_NOTIFY, 0x4000, 0, 0, 0]), -22);
+    assert_eq!(call!(25, [pfd, F_SETSIG, 35, 0, 0, 0]), 0);
+    assert_eq!(call!(25, [sfd, F_SETSIG, 35, 0, 0, 0]), 0);
+
+    // 1. One-shot DN_CREATE and mask accumulation (DN_CREATE | DN_MODIFY).
+    assert_eq!(call!(25, [pfd, F_NOTIFY, DN_CREATE, 0, 0, 0]), 0);
+    assert_eq!(call!(25, [pfd, F_NOTIFY, DN_MODIFY, 0, 0, 0]), 0);
+    let ffd = call!(56, [cwd, 64, 0o102, 0o644, 0, 0]) as usize;
+    let sig = files.take_pending_signal().expect("DN_CREATE signal");
+    assert_eq!(sig.signo, 35);
+    assert_eq!(sig.si_fd, Some(pfd as i32));
+    // One-shot watch removed: subsequent write produces no signal.
+    assert_eq!(call!(64, [ffd, 192, 5, 0, 0, 0]), 5);
+    assert!(files.take_pending_signal().is_none());
+
+    // 2. DN_MULTISHOT on DN_MODIFY | DN_ACCESS | DN_ATTRIB.
+    assert_eq!(
+        call!(
+            25,
+            [
+                pfd,
+                F_NOTIFY,
+                DN_ACCESS | DN_MODIFY | DN_ATTRIB | DN_MULTISHOT,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(call!(64, [ffd, 192, 5, 0, 0, 0]), 5);
+    assert_eq!(files.take_pending_signal().unwrap().si_fd, Some(pfd as i32));
+    assert_eq!(call!(62, [ffd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(63, [ffd, 224, 5, 0, 0, 0]), 5);
+    assert_eq!(files.take_pending_signal().unwrap().si_fd, Some(pfd as i32));
+    assert_eq!(call!(57, [ffd, 0, 0, 0, 0, 0]), 0);
+
+    // 3. DN_ATTRIB on subdir notifies BOTH parent and subdir (fcntl38).
+    assert_eq!(call!(25, [pfd, F_NOTIFY, 0, 0, 0, 0]), 0); // cancel
+    assert_eq!(
+        call!(25, [pfd, F_NOTIFY, DN_ATTRIB | DN_MULTISHOT, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call!(25, [sfd, F_NOTIFY, DN_ATTRIB | DN_MULTISHOT, 0, 0, 0]),
+        0
+    );
+    assert_eq!(call!(53, [cwd, 32, 0o700, 0, 0, 0]), 0); // fchmodat /tmp/dn_parent/sub
+    let s1 = files.take_pending_signal().expect("first DN_ATTRIB");
+    let s2 = files.take_pending_signal().expect("second DN_ATTRIB");
+    let fds = [s1.si_fd.unwrap(), s2.si_fd.unwrap()];
+    assert!(fds.contains(&(pfd as i32)) && fds.contains(&(sfd as i32)));
+    assert!(files.take_pending_signal().is_none());
+
+    // 4. DN_RENAME: cross-dir move does NOT fire DN_RENAME; same-dir rename fires DN_RENAME on parent (fcntl39).
+    assert_eq!(call!(25, [pfd, F_NOTIFY, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(25, [sfd, F_NOTIFY, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        call!(25, [pfd, F_NOTIFY, DN_RENAME | DN_MULTISHOT, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call!(25, [sfd, F_NOTIFY, DN_RENAME | DN_MULTISHOT, 0, 0, 0]),
+        0
+    );
+    // Same-dir rename f1 -> f2 fires DN_RENAME on parent.
+    assert_eq!(call!(38, [cwd, 64, cwd, 96, 0, 0]), 0);
+    assert_eq!(files.take_pending_signal().unwrap().si_fd, Some(pfd as i32));
+    // Cross-dir rename f2 -> sub/f2 must NOT fire DN_RENAME on either parent or subdir.
+    assert_eq!(call!(38, [cwd, 96, cwd, 128, 0, 0]), 0);
+    assert!(files.take_pending_signal().is_none());
+    // Rename subdir itself: sub -> sub2 fires DN_RENAME on parent only.
+    assert_eq!(call!(38, [cwd, 32, cwd, 160, 0, 0]), 0);
+    assert_eq!(files.take_pending_signal().unwrap().si_fd, Some(pfd as i32));
+    assert!(files.take_pending_signal().is_none());
+
+    // Cross-dir move fires DN_DELETE on src dir and DN_CREATE on dst dir.
+    assert_eq!(call!(25, [pfd, F_NOTIFY, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(25, [sfd, F_NOTIFY, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(25, [pfd, F_NOTIFY, DN_CREATE, 0, 0, 0]), 0);
+    assert_eq!(call!(25, [sfd, F_NOTIFY, DN_DELETE, 0, 0, 0]), 0);
+    HostUser::store(256, b"/tmp/dn_parent/sub2/f2\0").unwrap();
+    assert_eq!(call!(38, [cwd, 256, cwd, 96, 0, 0]), 0);
+    let m1 = files.take_pending_signal().unwrap().si_fd.unwrap();
+    let m2 = files.take_pending_signal().unwrap().si_fd.unwrap();
+    assert!([m1, m2].contains(&(sfd as i32)) && [m1, m2].contains(&(pfd as i32)));
+
+    // Closing fd cancels dnotify watch.
+    assert_eq!(
+        call!(25, [pfd, F_NOTIFY, DN_DELETE | DN_MULTISHOT, 0, 0, 0]),
+        0
+    );
+    assert_eq!(call!(57, [pfd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(35, [cwd, 96, 0, 0, 0, 0]), 0);
+    assert!(files.take_pending_signal().is_none());
+    assert_eq!(call!(57, [sfd, 0, 0, 0, 0, 0]), 0);
+}

@@ -2026,6 +2026,7 @@ impl FileState {
             directory,
             false,
         );
+        self.dnotify_rename(old_parent, new_parent);
         if let Some(target) = target
             && target_last
         {

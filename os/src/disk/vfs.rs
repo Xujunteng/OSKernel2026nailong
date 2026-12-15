@@ -13,6 +13,8 @@ mod accounts;
 mod coredump;
 #[path = "vfs/dir_index.rs"]
 mod dir_index;
+#[path = "vfs/dnotify.rs"]
+mod dnotify;
 #[path = "vfs/epoll.rs"]
 mod epoll;
 #[path = "vfs/eventfd.rs"]
@@ -681,6 +683,7 @@ pub(crate) struct FileState {
     timerfds: timerfd::TimerFds,
     inotifies: inotify::Inotifies,
     fanotifies: fanotify::Fanotifies,
+    dnotifies: dnotify::Dnotifies,
     fifo_opens: alloc::vec::Vec<fifo::PendingOpen>,
     record_locks: record_lock::RecordLocks,
     leases: lease::Leases,
@@ -729,6 +732,7 @@ impl FileState {
             timerfds: timerfd::TimerFds::new(),
             inotifies: inotify::Inotifies::new(),
             fanotifies: fanotify::Fanotifies::new(),
+            dnotifies: dnotify::Dnotifies::new(),
             fifo_opens: alloc::vec::Vec::new(),
             record_locks: record_lock::RecordLocks::new(),
             leases: lease::Leases::new(),
@@ -1041,6 +1045,7 @@ impl FileState {
         self.timerfds.reset();
         self.inotifies.reset();
         self.fanotifies.reset();
+        self.dnotifies.reset();
         self.fifo_opens.clear();
         self.record_locks = record_lock::RecordLocks::new();
         self.leases.reset();
@@ -1086,8 +1091,10 @@ impl FileState {
 
     fn close_active_process(&mut self) {
         let pid = self.processes[self.active].pid;
+        let table = self.table_id();
         self.cancel_fifo_process(pid);
         self.record_locks.discard_waiters(pid);
+        self.dnotifies.remove_table(table);
         self.release_process_tables();
         let ProcessFiles { cwd, root, .. } = self.processes[self.active];
         self.processes[self.active] = ProcessFiles::EMPTY;
@@ -1793,6 +1800,7 @@ impl FileState {
         {
             self.notify_lock_release();
         }
+        self.dnotifies.remove_table_slot(id, slot);
         let file = self.files[slot].as_mut().expect("open description");
         file.references -= 1;
         if file.references == 0 {
@@ -1803,6 +1811,7 @@ impl FileState {
             let nonotify = file.nonotify;
             let locked = file.advisory_lock != AdvisoryLock::Unlocked;
             let leased = self.leases.release_slot(slot);
+            self.dnotifies.remove_slot(slot);
             self.epolls.get_mut().remove_open_slot(slot);
             if let Object::Node(inode) = object
                 && flags & O_PATH == 0
@@ -2222,6 +2231,7 @@ impl FileState {
             | lease::F_SETOWN_EX
             | lease::F_GETOWN_EX => self.fcntl_owner_or_sig::<U>(fd, command, arg),
             lease::F_SETLEASE | lease::F_GETLEASE => self.fcntl_lease::<U, R>(fs, fd, command, arg),
+            dnotify::F_NOTIFY => self.fcntl_notify(fs, fd, arg),
             F_GETPIPE_SZ => match object {
                 Object::PipeRead(index) | Object::PipeWrite(index) => {
                     Ok(self.pipes.capacity(index))
@@ -4529,7 +4539,9 @@ impl FileState {
             }
             if count != 0
                 && !file.nonotify
-                && (self.inotifies.has_watches() || self.fanotifies.has_marks())
+                && (self.inotifies.has_watches()
+                    || self.fanotifies.has_marks()
+                    || self.dnotifies.has_watches())
             {
                 self.notify_inode_by_slot(
                     slot,

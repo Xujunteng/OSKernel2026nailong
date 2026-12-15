@@ -510,7 +510,10 @@ impl FileState {
         is_dir: bool,
         unlinked: bool,
     ) {
-        if !self.inotifies.has_watches() && !self.fanotifies.has_marks() {
+        if !self.inotifies.has_watches()
+            && !self.fanotifies.has_marks()
+            && !self.dnotifies.has_watches()
+        {
             return;
         }
         let mut emitted = false;
@@ -548,6 +551,33 @@ impl FileState {
         if self.fanotifies.has_marks() {
             self.fanotify_emit(inode, parent, name, mask, is_dir);
         }
+        if self.dnotifies.has_watches() {
+            let mut dn_parent = 0u32;
+            if mask & IN_ACCESS != 0 {
+                dn_parent |= super::dnotify::DN_ACCESS;
+            }
+            if mask & IN_MODIFY != 0 {
+                dn_parent |= super::dnotify::DN_MODIFY;
+            }
+            if mask & IN_CREATE != 0 {
+                dn_parent |= super::dnotify::DN_CREATE;
+            }
+            if mask & IN_DELETE != 0 {
+                dn_parent |= super::dnotify::DN_DELETE;
+            }
+            if mask & IN_ATTRIB != 0 {
+                dn_parent |= super::dnotify::DN_ATTRIB;
+            }
+            if parent != 0
+                && dn_parent != 0
+                && self.filesystem_id(parent) == self.filesystem_id(inode)
+            {
+                self.dnotify_emit(parent, dn_parent);
+            }
+            if is_dir && mask & IN_ATTRIB != 0 {
+                self.dnotify_emit(inode, super::dnotify::DN_ATTRIB);
+            }
+        }
     }
 
     pub(super) fn notify_inode_by_slot(
@@ -557,7 +587,10 @@ impl FileState {
         mask: u32,
         is_dir: bool,
     ) {
-        if !self.inotifies.has_watches() && !self.fanotifies.has_marks() {
+        if !self.inotifies.has_watches()
+            && !self.fanotifies.has_marks()
+            && !self.dnotifies.has_watches()
+        {
             return;
         }
         if inode >= super::FIRST_INODE {
@@ -609,7 +642,10 @@ impl FileState {
     }
 
     pub(super) fn notify_ram_inode(&mut self, inode: u32, mask: u32, is_dir: bool) {
-        if !self.inotifies.has_watches() && !self.fanotifies.has_marks() {
+        if !self.inotifies.has_watches()
+            && !self.fanotifies.has_marks()
+            && !self.dnotifies.has_watches()
+        {
             return;
         }
         if inode >= super::FIRST_INODE {
@@ -639,6 +675,9 @@ impl FileState {
     }
 
     pub(super) fn notify_delete_self(&mut self, inode: u32, is_dir: bool) {
+        if is_dir && self.dnotifies.has_watches() {
+            self.dnotifies.remove_inode(inode);
+        }
         if self.fanotifies.has_marks() {
             self.fanotify_emit(inode, 0, None, IN_DELETE_SELF, is_dir);
             self.fanotify_remove_inode(inode);

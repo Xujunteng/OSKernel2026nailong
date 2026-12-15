@@ -114,6 +114,7 @@ impl FileState {
                 directory,
                 false,
             );
+            self.dnotify_rename(old_parent, parent);
             if let Some(t) = target {
                 self.notify_delete_self(t.inode, directory);
             }
@@ -177,6 +178,10 @@ impl FileState {
             }
             let target_entry = self.ram_entry(parent, name)?;
             self.ram.borrow_mut().exchange(source_entry, target_entry);
+            self.dnotify_rename(old_parent, parent);
+            if old_parent != parent {
+                self.dnotify_rename(parent, old_parent);
+            }
             return Ok(0);
         }
         let mut replaced = None;
@@ -257,6 +262,7 @@ impl FileState {
             directory,
             false,
         );
+        self.dnotify_rename(old_parent, parent);
         if let Some((entry, inode)) = replaced {
             let remaining = self.ram.borrow().metadata(inode).map_or(0, |m| m.links);
             if remaining == 0 {
