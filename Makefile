@@ -153,6 +153,8 @@ test-elf:
 	rustc --edition=2024 --test os/src/sha256.rs -o build/sha256-tests
 	build/sha256-tests
 test: test-elf
+	rustc --edition=2024 --test --cfg 'feature="la-firstcase"' --cfg 'feature="la-suite"' kernel/src/la/mm.rs -o build/la-mm-tests
+	build/la-mm-tests
 	rustc --edition=2024 --test kernel/src/la_signals.rs -o build/la-signals-tests
 	build/la-signals-tests
 	rustc --edition=2024 --test common/klog.rs -o build/kernel-log-tests

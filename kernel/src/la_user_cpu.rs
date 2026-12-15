@@ -335,17 +335,15 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, initial_s
     #[cfg(feature = "la-suite")]
     suite_process::map_sigreturn(space);
     for segment in mapping.segments() {
-        for va in (segment.start..segment.end).step_by(PAGE_SIZE) {
-            let offset = segment.offset + (va - segment.start);
-            // SAFETY: the loader packs page-aligned validated segments into
-            // IMAGE. The sole stopped task owns the backing for this run.
-            unsafe {
-                let page = NonNull::new(backing.image.add(offset)).unwrap();
-                let access = flags[offset / PAGE_SIZE];
-                space.map_user_access(va, page, access & 4 != 0, access & 2 != 0, access & 1 != 0)
-            }
-            .expect("validated LA image mapping");
+        let first = segment.offset / PAGE_SIZE;
+        let pages = (segment.end - segment.start) / PAGE_SIZE;
+        // SAFETY: the loader packs each validated page-aligned segment into
+        // one contiguous extent owned by the stopped group.
+        unsafe {
+            let base = NonNull::new(backing.image.add(segment.offset)).unwrap();
+            space.map_image_pages(segment.start, base, &flags[first..first + pages])
         }
+        .expect("validated LA image mapping");
     }
     let stack_flags = &flags[IMAGE_BYTES / PAGE_SIZE..][..mapping.stack_bytes / PAGE_SIZE];
     for (i, &access) in stack_flags.iter().enumerate() {
