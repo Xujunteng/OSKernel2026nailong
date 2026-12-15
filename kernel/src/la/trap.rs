@@ -93,11 +93,46 @@ pub unsafe fn resume(space: &AddressSpace<'_>, context: &mut Context) -> Trap {
 /// # Safety
 /// Caller must own the context, live user mappings and boot-hart timer, with
 /// kernel interrupts disabled and entry and SP satisfying the user's ABI.
+#[cfg(not(feature = "la-suite"))]
 pub unsafe fn resume_for(
     space: &AddressSpace<'_>,
     context: &mut Context,
     ticks: Option<usize>,
 ) -> Trap {
+    if let Some(interval) = ticks {
+        super::timer::arm(interval);
+    }
+    // SAFETY: the caller owns the mappings, context and boot timer.
+    let event = unsafe { enter(space, context, ticks.is_some()) };
+    if ticks.is_some() {
+        super::timer::stop();
+    }
+    event
+}
+
+/// Resume a suite task without extending its existing absolute deadline.
+///
+/// # Safety
+/// The caller owns the boot hart, active mappings, context and timer.
+/// Kernel interrupts remain disabled until the next user entry.
+#[cfg(feature = "la-suite")]
+pub(crate) unsafe fn resume_until(
+    space: &AddressSpace<'_>,
+    context: &mut Context,
+    timer: &mut super::timer::DispatchTimer,
+    deadline: u64,
+) -> Trap {
+    timer.arm_until(deadline);
+    // SAFETY: the suite exclusively owns this hart and stopped user task.
+    let event = unsafe { enter(space, context, true) };
+    // A synchronous exception can also report a pending timer IRQ.
+    if event.pending & super::timer::IRQ != 0 {
+        timer.cancel();
+    }
+    event
+}
+
+unsafe fn enter(space: &AddressSpace<'_>, context: &mut Context, timed: bool) -> Trap {
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
     // SAFETY: only the boot hart uses this ASID. Paging setup flushes it
     // before the first entry. Every trap below clears PGDL and invalidates
@@ -107,13 +142,7 @@ pub unsafe fn resume_for(
     unsafe {
         asm!("csrwr {root}, 0x19", "dbar 0", "ibar 0",
             root = inout(reg) space.root() => _, options(nostack));
-        if let Some(interval) = ticks {
-            super::timer::arm(interval);
-        }
-        __la_enter(context, if ticks.is_some() { 7 } else { 3 });
-        if ticks.is_some() {
-            super::timer::stop();
-        }
+        __la_enter(context, if timed { 7 } else { 3 });
         asm!(
             "csrwr $zero, 0x19",
             "invtlb 0, $zero, $zero",

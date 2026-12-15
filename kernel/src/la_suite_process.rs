@@ -278,6 +278,7 @@ struct Tasks<'a> {
     last_global_normal: usize,
     rt_window: RtWindow,
     idle_latency: idle::IdleLatency,
+    dispatch_timer: timer::DispatchTimer,
     process_end: usize,
     thread_end: usize,
     // A process owns this total across worker exits and exec, up to its final reap.
@@ -386,6 +387,7 @@ impl<'a> Tasks<'a> {
             last_global_normal: 0,
             rt_window: RtWindow::new(now, hz),
             idle_latency: idle::IdleLatency::new(hz),
+            dispatch_timer: timer::DispatchTimer::default(),
             process_end: 1,
             thread_end: LIMIT,
             process_cpu,
@@ -728,6 +730,8 @@ impl<'a> Tasks<'a> {
                 }
             }
             let deadline = self.next_deadline()?.min(case_limit);
+            // IDLE temporarily owns the same hardware timer.
+            self.dispatch_timer.cancel();
             // Only compensate the timed sleeper responsible for this idle
             // interval. Job alarms, futex and signal waits retain their timers.
             let sleeper = self.used_slots().find(|&slot| {
@@ -1255,7 +1259,6 @@ pub(super) fn run(
             };
             deadline = deadline.min(end);
         }
-        let interval = Some(deadline.saturating_sub(now).max(1) as usize);
         let active = tasks.active;
         let limits = tasks.current_limits();
         UserMemory::set_file_limits(limits.nofile.soft, limits.fsize.soft);
@@ -1276,7 +1279,14 @@ pub(super) fn run(
         suite_vm::refresh(space);
         let entered_at = constant_clock::ticks();
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
-        let event = unsafe { trap::resume_for(space, &mut task.context, interval) };
+        let event = unsafe {
+            trap::resume_until(
+                space,
+                &mut task.context,
+                &mut tasks.dispatch_timer,
+                deadline,
+            )
+        };
         let trapped_at = constant_clock::ticks();
         let user = task.context.last_user_ticks();
         // Setting up and restoring the trap context used the same hart in PLV0.
@@ -1883,6 +1893,7 @@ pub(super) fn run(
     // Includes sleeping orphans and live siblings of a timed-out process.
     // Release every remaining descriptor and mapping before the next case
     // can reuse this batch's shared RAM workspace.
+    tasks.dispatch_timer.cancel();
     let reached_limit = constant_clock::ticks() >= case_limit;
     for task in tasks.slots.iter() {
         if task.state.is_live() {
