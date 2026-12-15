@@ -51,6 +51,17 @@ pub(super) fn account_idle(start: usize, deadline: usize) {
     }
 }
 
+#[cfg(feature = "ltp-target-timeout")]
+pub(super) fn check_unarmed_wait() {
+    if TIMERS.exclusive_access().is_empty()
+        && let Some(pid) = crate::task::manager::timed_sleeper(usize::MAX)
+    {
+        TARGETS
+            .exclusive_access()
+            .unarmed_wait(pid, timer::get_time() as u64);
+    }
+}
+
 pub(crate) fn next() -> Option<usize> {
     let alarms = TIMERS.exclusive_access();
     let deadlines = alarms

@@ -3,7 +3,30 @@
 //! setsid and reparenting. Threads share their process's signal and lifetime.
 use alloc::vec::Vec;
 
+// Direct children only. Threads, grandchildren and occasional bursts do
+// not consume the leader's sustained process-creation allowance.
+#[derive(Default)]
+struct ForkWindow {
+    first: u64,
+    last: u64,
+    count: u32,
+}
+
+impl ForkWindow {
+    fn sustained(&mut self, now: u64, hz: u64) -> bool {
+        if self.count == 0 || now < self.last || now - self.last > hz / 3 {
+            self.first = now;
+            self.count = 0;
+        }
+        self.last = now;
+        self.count = self.count.saturating_add(1);
+        self.count >= 128 && now - self.first >= hz.saturating_mul(6)
+    }
+}
+
 struct Member {
+    born: u64,
+    forks: ForkWindow,
     pid: usize,
     root: bool,
     job: u64,
@@ -14,6 +37,7 @@ struct Member {
 
 pub(crate) struct TargetBudget {
     shell: usize,
+    hz: u64,
     limit: u64,
     idle_limit: u64,
     sequence: u64,
@@ -24,6 +48,7 @@ impl TargetBudget {
     pub(crate) const fn new() -> Self {
         Self {
             shell: 0,
+            hz: 0,
             limit: 0,
             idle_limit: 0,
             sequence: 0,
@@ -33,6 +58,7 @@ impl TargetBudget {
 
     pub(crate) fn start(&mut self, shell: usize, hz: u64, seconds: u64) {
         self.shell = shell;
+        self.hz = hz;
         self.limit = hz.saturating_mul(seconds);
         // Cover finite sequences of short waits without allowing a sleeping
         // loop to consume a second full interval. For shorter budgets, cap
@@ -49,6 +75,45 @@ impl TargetBudget {
         self.limit != 0 && parent == self.shell
     }
 
+    // A single task parked indefinitely cannot wake itself in an otherwise
+    // idle guest. The scheduler must exclude all finite sleeps and alarms.
+    pub(crate) fn unarmed_wait(&mut self, pid: usize, now: u64) {
+        if let [m] = self.members.as_mut_slice()
+            && m.root
+            && m.pid == pid
+            && !m.signalled
+        {
+            let grace = now.saturating_add(self.hz.saturating_mul(3));
+            m.deadline = m.deadline.min(grace);
+            m.hard_stop = m.hard_stop.min(grace);
+        }
+    }
+
+    fn limit_forks(&mut self, leader: usize, now: u64) {
+        let root = &mut self.members[leader];
+        if !root.root || root.signalled || !root.forks.sustained(now, self.hz) {
+            return;
+        }
+        // Leave two seconds for a finite burst to finish. Do not shorten a
+        // group with a persistent worker, or extend any previous deadline.
+        let stop = now.saturating_add(self.hz.saturating_mul(2));
+        let job = root.job;
+        if stop >= root.deadline
+            || self
+                .members
+                .iter()
+                .any(|m| m.job == job && !m.root && now.saturating_sub(m.born) >= self.hz)
+        {
+            return;
+        }
+        for m in &mut self.members {
+            if m.job == job && !m.signalled {
+                m.deadline = m.deadline.min(stop);
+                m.hard_stop = m.hard_stop.min(stop);
+            }
+        }
+    }
+
     pub(crate) fn fork(&mut self, parent: usize, child: usize, now: u64) {
         if self.limit == 0 {
             return;
@@ -63,12 +128,16 @@ impl TargetBudget {
                 deadline,
                 deadline.saturating_add(self.idle_limit),
             )
-        } else if let Some(m) = self.members.iter().find(|m| m.pid == parent) {
+        } else if let Some(index) = self.members.iter().position(|m| m.pid == parent) {
+            self.limit_forks(index, now);
+            let m = &self.members[index];
             (m.job, m.deadline, m.hard_stop)
         } else {
             return;
         };
         self.members.push(Member {
+            born: now,
+            forks: ForkWindow::default(),
             pid: child,
             root,
             job,
@@ -239,6 +308,90 @@ mod tests {
             b.account_idle(2, 2, 10_000);
             assert_eq!(b.next(), Some(1 + cap * 100));
         }
+    }
+
+    #[test]
+    fn sustained_forks_shorten_one_tree_once_including_later_descendants() {
+        let mut b = TargetBudget::new();
+        b.start(1, 100, 12);
+        b.fork(1, 2, 0);
+        b.fork(1, 3, 1);
+        for n in 0..150 {
+            b.fork(2, 4, n * 4);
+            b.exit(4);
+        }
+        assert_eq!(b.next(), Some(1200));
+        b.fork(2, 4, 600);
+        b.fork(4, 5, 655);
+        b.account_idle(5, 656, 680);
+        b.fork(2, 6, 690);
+        assert_eq!(b.next(), Some(800));
+        assert_eq!(b.take_expired(799), None);
+        let mut children = [
+            b.take_expired(800),
+            b.take_expired(800),
+            b.take_expired(800),
+        ];
+        children.sort();
+        assert_eq!(children, [Some(4), Some(5), Some(6)]);
+        assert_eq!(b.take_expired(800), Some(2));
+        assert_eq!(b.next(), Some(1201));
+    }
+
+    #[test]
+    fn pauses_and_long_lived_workers_protect_finite_fork_bursts() {
+        let mut b = TargetBudget::new();
+        b.start(1, 100, 12);
+        b.fork(1, 2, 0);
+        b.fork(2, 3, 1);
+        for n in 0..165 {
+            b.fork(2, 4, 2 + n * 4);
+            b.exit(4);
+        }
+        assert_eq!(b.next(), Some(1200));
+        b.exit(3);
+        for n in 0..130 {
+            b.fork(2, 4, 750 + n * 2);
+            b.exit(4);
+        }
+        assert_eq!(b.next(), Some(1200));
+    }
+
+    #[test]
+    fn bounded_fork_series_retains_the_base_and_the_final_grace() {
+        let mut b = TargetBudget::new();
+        b.start(1, 100, 12);
+        b.fork(1, 2, 0);
+        // Spending six seconds cycling through a finite worker list
+        // must not by itself consume the process-creation allowance.
+        for n in 0..127 {
+            b.fork(2, 3, 5 * n);
+            b.exit(3);
+        }
+        assert_eq!(b.next(), Some(1200));
+        b.fork(2, 3, 635);
+        b.exit(3);
+        assert_eq!(b.next(), Some(835));
+        b.exit(2);
+        assert_eq!(b.take_expired(835), None);
+    }
+
+    #[test]
+    fn idle_wait_grace_is_isolated_and_never_restarts() {
+        let mut b = TargetBudget::new();
+        b.start(1, 100, 12);
+        b.fork(1, 2, 0);
+        b.fork(2, 3, 3);
+        b.unarmed_wait(2, 5);
+        assert_eq!(b.next(), Some(1200));
+        b.exit(3);
+        b.unarmed_wait(99, 7);
+        assert_eq!(b.next(), Some(1200));
+        b.unarmed_wait(2, 10);
+        b.unarmed_wait(2, 99);
+        b.account_idle(2, 100, 201);
+        assert_eq!(b.take_expired(309), None);
+        assert_eq!(b.take_expired(310), Some(2));
     }
 
     #[test]

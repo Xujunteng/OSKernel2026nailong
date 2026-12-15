@@ -611,7 +611,7 @@ impl<'a> Tasks<'a> {
         })
     }
 
-    fn next_deadline(&self) -> Option<u64> {
+    fn next_sleep(&self) -> Option<u64> {
         self.used_slots()
             .filter_map(|slot| match self.slots[slot].state {
                 State::Sleeping(deadline)
@@ -624,8 +624,11 @@ impl<'a> Tasks<'a> {
                 State::SignalSuspend { .. } => Some(u64::MAX),
                 _ => None,
             })
-            .chain(self.next_alarm())
             .min()
+    }
+
+    fn next_deadline(&self) -> Option<u64> {
+        self.next_sleep().into_iter().chain(self.next_alarm()).min()
     }
 
     fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> bool {
@@ -692,6 +695,16 @@ impl<'a> Tasks<'a> {
             self.wake_waiters(now, files);
             if let Some(next) = self.next_ready(now) {
                 return Some(next);
+            }
+            #[cfg(feature = "ltp-target-timeout")]
+            if self.real_timers.is_empty() && self.next_sleep() == Some(u64::MAX) {
+                let waiting = self
+                    .used_slots()
+                    .find(|&slot| matches!(self.slots[slot].state, State::SignalSuspend { .. }));
+                if let Some(slot) = waiting {
+                    self.target_budget
+                        .unarmed_wait(self.slots[slot].id.pid, now);
+                }
             }
             let deadline = self.next_deadline()?.min(case_limit);
             // Only compensate the timed sleeper responsible for this idle
