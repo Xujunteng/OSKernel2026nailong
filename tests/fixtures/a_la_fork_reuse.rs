@@ -133,9 +133,41 @@ fn check_masks(readonly: usize) {
     check(sys(135, [2, out, dst, 8, 0, 0]) == 0 && seen == set, 69);
 }
 
+// Reserve the LA low mmap window without touching its frames. A second
+// private allocation must still work, including COW and reuse after unmap.
+fn check_sparse_heap() {
+    const WINDOW: usize = 48 << 20;
+    let base = sys(222, [0, WINDOW, 3, 0x22, usize::MAX, 0]);
+    check(base > 0, 70);
+    let request = [0, PAGE * 4, 3, 0x22, usize::MAX, 0];
+    let va = sys(222, request);
+    check(va >= base + WINDOW as isize, 71);
+    let last = (va as usize + 4 * PAGE - 1) as *mut u8;
+    unsafe { last.write_volatile(23) };
+    let child = sys(220, [17, 0, 0, 0, 0, 0]);
+    if child == 0 {
+        check(unsafe { last.read_volatile() } == 23, 72);
+        unsafe { last.write_volatile(42) };
+        exit(0);
+    }
+    wait_for(child, 0);
+    check(unsafe { last.read_volatile() } == 23, 73);
+    check(protect(va as usize, PAGE, 1) == 0, 74);
+    check(sys(113, [1, va as usize, 0, 0, 0, 0]) == -14, 75);
+    let drop_high = [va as usize, PAGE * 4, 0, 0, 0, 0];
+    check(sys(215, drop_high) == 0, 76);
+    check(sys(222, request) == va, 77);
+    check(unsafe { last.read_volatile() } == 0, 78);
+    check(sys(215, drop_high) == 0, 79);
+    check(sys(215, [base as usize, WINDOW, 0, 0, 0, 0]) == 0, 80);
+    check(sys(222, request) == base, 81);
+    check(sys(215, [base as usize, PAGE * 4, 0, 0, 0, 0]) == 0, 82);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     check_deadlines();
+    check_sparse_heap();
     check_fork_paths();
     let image = unsafe { (&raw mut IMAGE_PAGE.0).cast::<u8>() };
     unsafe { image.write_volatile(73) };

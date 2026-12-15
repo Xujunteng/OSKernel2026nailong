@@ -372,8 +372,8 @@ impl VmLayout {
         // Read-only private mappings can use sparse zero backing when
         // the normal arena is fragmented or full. Guarded pthread stacks
         // can reserve an inaccessible range the same way, then activate
-        // only their working pages. Keep writable data and linker mappings
-        // in the ordinary arena.
+        // only their working pages. Prefer low addresses for writable data.
+        // File mappings must stay in the ordinary arena.
         let sparse = private_anon && self.can_reserve();
         let fallback = sparse
             && !fixed
@@ -435,7 +435,16 @@ impl VmLayout {
                 }
             }
             let Some(page) = start else {
-                if fallback {
+                // LA already demand-pages private writable stacks in the
+                // sparse window. Use the same backing for ordinary allocator
+                // requests only after a low-window search fails. Do not
+                // redirect hints, fixed mappings, files or oversized requests.
+                let spill = cfg!(target_arch = "loongarch64")
+                    && sparse
+                    && addr == 0
+                    && prot == usize::from(RW)
+                    && flags == (MAP_PRIVATE | MAP_ANONYMOUS);
+                if fallback || spill {
                     return self.map_sparse(args, count, map);
                 }
                 return ENOMEM;
