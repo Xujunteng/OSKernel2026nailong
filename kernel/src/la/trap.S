@@ -277,7 +277,7 @@ __la_data_access:
     bnez    $t7, 9f
     li.w    $t8, 0
 9:  ld.w    $t7, $t0, 0
-    li.w    $t0, 71
+    li.w    $t0, 257
     st.w    $t0, $sp, -64
 .Lguard_count:
     ld.w    $t0, $sp, -64
@@ -285,6 +285,26 @@ __la_data_access:
     st.w    $t0, $sp, -64
     slli.w  $t0, $t0, 0
     blt     $zero, $t0, .Lguard_count
+    li.w    $t0, -128
+    li.w    $t1, -96
+.Lguard_fill:
+    stx.b   $t1, $sp, $t0
+    addi.d  $t0, $t0, 1
+    bne     $t0, $t1, .Lguard_fill
+    ld.b    $t0, $sp, -97
+    bne     $t0, $t1, .Lguard_bad
+    li.w    $t0, 8
+.Lguard_unsigned:
+    st.w    $t0, $sp, -64
+    ld.w    $t1, $sp, -64
+    addi.d  $t0, $t0, -1
+    bgeu    $t0, $t1, .Lguard_bad
+    bnez    $t0, .Lguard_unsigned
+    beqz    $t0, .Lguard_done
+.Lguard_bad:
+    break   1
+.Lguard_done:
+    st.w    $t0, $sp, -64
     ld.w    $t1, $sp, -64
     break   0
     .globl __la_read_then_store

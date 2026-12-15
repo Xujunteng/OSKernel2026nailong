@@ -74,6 +74,14 @@ macro_rules! atomic_op {
     }};
 }
 
+#[inline]
+fn timer_pending() -> bool {
+    let estat: usize;
+    // SAFETY: read the current hart's interrupt status, no ACK.
+    unsafe { core::arch::asm!("csrrd {}, 0x5", out(reg) estat, options(nostack)) };
+    estat & crate::la::timer::IRQ != 0
+}
+
 /// # Safety
 /// Same single-hart ownership and backing lifetime as resume_for. Called
 /// only on PLV3 PIL/PIS with BADI read before resuming any user context.
@@ -144,22 +152,18 @@ pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u
         // Only valid while this hart owns the unchanged address space.
         // Keep read and write translations separate (NR / dirty / COW).
         let mut pages = [None; 2];
-        for i in 1..128 {
-            if (ctx.pc ^ origin) >= PAGE_SIZE {
+        const BUDGET: usize = 1024;
+        for i in 1..BUDGET {
+            if (ctx.pc ^ origin) >= PAGE_SIZE || (i % 16 == 0 && timer_pending()) {
                 break;
-            }
-            if i % 16 == 0 {
-                let estat: usize;
-                // SAFETY: read the current hart's interrupt status, no ACK.
-                unsafe { core::arch::asm!("csrrd {}, 0x5", out(reg) estat, options(nostack)) };
-                if estat & crate::la::timer::IRQ != 0 {
-                    break;
-                }
             }
             // SAFETY: origin is aligned, and step preserves alignment. Read
             // each instruction anew even when user text has a writable alias.
             let insn = unsafe { code.as_ptr().add(ctx.pc % PAGE_SIZE).cast::<u32>().read() };
-            if let Some(pc) = nx_step::step(insn, &mut ctx.regs, ctx.pc) {
+            if !(0x24..=0x38).contains(&(insn >> 24)) {
+                let Some(pc) = nx_step::step(insn, &mut ctx.regs, ctx.pc) else {
+                    break;
+                };
                 ctx.pc = pc;
                 continue;
             }
@@ -182,6 +186,27 @@ pub(super) unsafe fn handle(space: &AddressSpace<'_>, ctx: &mut Context, insn: u
                     base
                 }
             };
+            if next.store && insn >> 15 == 0x7020 && ptr != code {
+                // SAFETY: distinct pinned physical pages, user execution is
+                // stopped. Only inspect words in the checked executable page.
+                // The checked dirty NX page is exclusively owned for the run.
+                let (words, data) = unsafe {
+                    let start = ctx.pc % PAGE_SIZE;
+                    (
+                        core::slice::from_raw_parts(
+                            code.as_ptr().add(start).cast::<u32>(),
+                            ((PAGE_SIZE - start) / 4).min(6),
+                        ),
+                        core::slice::from_raw_parts_mut(ptr.as_ptr(), PAGE_SIZE),
+                    )
+                };
+                if let Some(delta) =
+                    nx_step::byte_loop(words, &mut ctx.regs, page, data, BUDGET - i, timer_pending)
+                {
+                    ctx.pc += delta;
+                    break;
+                }
+            }
             // SAFETY: the checked user mapping covers the entire operation.
             let addr = unsafe { ptr.as_ptr().add(offset) };
             if unsafe { scalar(space, ctx, (insn & 31) as usize, addr, next) }.is_err() {

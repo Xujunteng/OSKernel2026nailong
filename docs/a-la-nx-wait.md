@@ -9,9 +9,9 @@
 | 默认填充 | PIF | 原版 9.2.1 有 PNX 递归风险 | 常规硬件访存 |
 | 内核保护实验 | PIF | PIF，PLV3，BADV 和 ERA 均指向目标 | NX 页访存由 PLV0 处理 |
 
-TLB 填充时两项分别检查，NX 项只在临时翻译里置为无效，不影响同对的可执行页。指令取页无效直接走现有异常处理。用户数据读写触发 PIL/PIS 时，从 BADI 取指令编码，核对有效地址、访问方向、页表用户权限及 RAM 归属。只读写入保留 PME，禁止读取保留 PNR，未映射页交还原有 VM 处理。跨页标量写先检查两页。同一可执行页内自首条标量访存起，按实际执行路径最多处理 128 条指令，每 16 条检查一次待处理的定时器中断。相邻访存间支持 ADDI.W/D、SLLI.W、BEQ/BNE 和有符号 BLT/BGE。未支持的指令、越出代码页、未确认权限或后续跨页访问均在下一条未执行的 PC 交还 PLV3。每个调度片只启动一次定时器，累计各段 PLV3 时间。
+TLB 填充时两项分别检查，NX 项只在临时翻译里置为无效，不影响同对的可执行页。指令取页无效直接走现有异常处理。用户数据读写触发 PIL/PIS 时，从 BADI 取指令编码，核对有效地址、访问方向、页表用户权限及 RAM 归属。只读写入保留 PME，禁止读取保留 PNR，未映射页交还原有 VM 处理。跨页标量写先检查两页。同一可执行页内自首条标量访存起，按实际执行路径最多处理 1024 条指令，两次定时器中断状态检查之间最多处理 16 条指令。相邻访存间支持部分整数运算、直接跳转 B、BEQZ/BNEZ、BEQ/BNE 和有符号及无符号比较分支。未支持的指令、越出代码页、未确认权限或后续跨页访问均在下一条未执行的 PC 交还 PLV3。每个调度片只启动一次定时器，累计各段 PLV3 时间。
 
-每次陷入内只保留一张通过 PLV3 可执行检查的代码页，以及按读、写分开的各一张已验证 NX 数据页。运行中按实际 PC 重新取指，按完整虚页地址匹配数据页。返回前丢弃缓存，不跨地址空间和权限变更。该前提依赖单核且当前页表在异常处理期间不变。
+每次陷入内只保留一张通过 PLV3 可执行检查的代码页，以及按读、写分开的各一张已验证 NX 数据页。按完整虚页地址匹配数据页。除下述已排除物理别名的连续写入循环外，按实际 PC 重新取指。返回前丢弃缓存，不跨地址空间和权限变更。该前提依赖单核且当前页表在异常处理期间不变。
 
 支持常用整数、标量浮点、指针及索引寻址、对齐的字和双字 AMO。因为异常返回会丢失保留状态，对 LL 后最多八条内的部分寄存器运算、BEQ/BNE 和同地址同宽 SC 做有限处理。向前跳转到 SC 路径时继续核对，跳出时不写内存，匹配时用原子比较交换决定写入是否成功。未覆盖所有原子序列、向量或复杂访存。无法解码时停止并报告非法指令，不重试同一个访问。每次栈访问都可能陷入内核，原盘回归已确认有脚本超时，请保持默认构建。
 
@@ -90,7 +90,58 @@ KERNEL_LA="$PWD/build/kernels/la-guard-suite.elf" timeout 95 sh scripts/qemu-la.
   -device virtio-blk-pci,drive=d0,disable-legacy=on
 ```
 
-## 12 月 15 日追加回归
+## 12 月 15 日原盘 libctest 追踪
+
+保护模式仍为可选。使用下文的只读原盘、原版 QEMU、单核默认时钟和相同判分口径。没有修改用户程序、脚本和超时。历史默认和 `e3086b9` 的串口用同一份参考脚本重算。只比较前八组，进入 iozone 后由宿主停止。
+
+| 通过项（musl / glibc） | 历史默认 | 上版保护 | 本轮保护 |
+|---|---|---|---|
+| BASIC | 30 / 30 | 30 / 30 | 30 / 30 |
+| BusyBox | 54 / 54 | 54 / 54 | 54 / 54 |
+| Lua | 9 / 9 | 9 / 9 | 9 / 9 |
+| libctest（各 217 项） | 217 / 181 | 210 / 176 | 213 / 179 |
+
+八组均退出 0，标记完整。与上版逐项比较没有丢失通过项或新增异常码。两套均恢复静态和动态 string_memset，另恢复 musl 动态、glibc 静态 string_memcpy。相对默认仍少 musl 两种链接方式的 clocale_mbfuncs 和两套四种组合的 sscanf_long，均为子项超时。glibc 的 clocale_mbfuncs 在默认记录中也超时。glibc 的 fwscanf 与 fgetwc_buffering 仍出现异常码 3，与两个对照一致。该对照不能证明满足默认启用条件。
+
+- 20 个定向子项复跑得到 12 个 Pass!。两套 libc 的静态、动态 string_memcpy、string_memset 和 snprintf 均通过，clocale_mbfuncs 与 sscanf_long 的八个组合均超时。定向结果与全组分开统计。
+- 六项隔离测试的单项预算为 15 秒，两套 crash01 各 1 条 TPASS，dup01 各 2 条 TPASS，gettimeofday 均输出 success。全部退出 0。
+- 原盘两套 cyclictest 空载和带载 P1、P8 均全员采样。带载 P8 各线程计数为 musl `351 221 160 120 90 74 57 48`、glibc `367 205 160 127 86 63 51 39`。两套 Hackbench 各创建和回收 400 个进程。仅验证采样覆盖及回收，不以此判断实时延迟。三次定向运行的 QEMU 均退出 0。
+
+前八组 ELF SHA-256 为 `e06e93ca75b77bfa4fe0948a0e4b710bfbdc80d78609834c4280efebc690e031`。
+
+### 为什么改批处理
+
+对旧保护版单独采样，musl 静态 clocale_mbfuncs 有 338/365 个快照的 ERA 落在 BEQZ。它位于一次读数据之后，旧批处理到此结束。另有字节写入循环频繁经过 STX.B、ADDI.D、BNE。采样只用于定位，判定通过与否时不采样。
+
+新实现支持更多直接分支与整数操作。连续一到四个 STX.B 共享同一个递增寄存器且紧跟单位增量和回跳比较时，可复用一次解码。仅接受写值和上限不随迭代改变的形式。所有目标都要在同一张已经验证可写的 NX 页，且该物理页不能是当前代码页。逐字节保留原写入顺序，包括目标重叠时。按原指令数扣除预算，定时器待处理、下一轮将越页或预算不足时停在下一轮首条指令。条件不符则走原标量路径。
+
+宿主执行 `rustc --edition=2024 --test kernel/src/la/nx_step.rs -o /tmp/la-step-tests && /tmp/la-step-tests`。六项测试覆盖分支编码、整数宽度、零寄存器、写入边界、回退和中断。带盘和无盘 `make smoke-la-nx-guard TIMEOUT=8` 均通过。PLV3 探针增加跨批次计数、连续字节写入和无符号比较。保护探针 Clippy、格式检查和 29 项 LA Python 测试通过。
+
+### 定向重跑
+
+复用下方六项隔离复跑的构建与启动命令。将生成 `cases.rs` 的 Python 部分替换为以下内容，宿主总超时设为 350 秒。每项外层 15 秒，原盘 runtest 的子项预算仍为 5 秒。逐项检查对应 START 和 END 之间唯一的 `Pass!` 及无 FAIL。直接执行的 runtest 即使通过也退出 1，不能用这个状态推断子项是否通过。
+
+```python
+from pathlib import Path
+import sys
+from test_inventory import Image
+from run_disk_suite import manifest
+
+img = Image(Path(sys.argv[1]), "la")
+img.identities(["/musl/runtest.exe", "/glibc/runtest.exe"])
+cases = []
+for lib in ("musl", "glibc"):
+    path = f"/{lib}/runtest.exe"
+    for mode in ("static", "dynamic"):
+        for name in ("clocale_mbfuncs", "sscanf_long", "string_memcpy", "string_memset", "snprintf"):
+            group = f"probe-{mode}{name.replace('_', '')}-{lib}"
+            args = ["-w", f"entry-{mode}.exe", name]
+            cases.append((group, dict(path=path, cwd=f"/{lib}", argv=args,
+                                      user_timeout_ms=15000, **img.assets[path])))
+sys.stdout.write(manifest(cases))
+```
+
+## 上版保护模式回归（e3086b9）
 
 本轮仅修改 `la-nx-guard` 的单核实验路径。沿用原版 QEMU 9.2.1、默认时钟、1 核 1 GiB 和同一只读历史盘，不链接 #87。单条标量访存后的继续执行受指令数、定时器、代码页及访问权限共同限制。增加两项宿主解码测试，覆盖符号扩展、零寄存器、分支方向及遇到其他指令时不改写状态。带盘、无盘平台探针均通过。新增用户态循环跨越多批次，另在只读页连续读两次后尝试写，核对 PME、故障 PC 和数据原值。29 项 LA Python 测试、格式检查及保护探针 Clippy 通过。
 
