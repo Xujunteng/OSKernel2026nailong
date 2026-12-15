@@ -238,6 +238,7 @@ impl Tasks<'_> {
             113 => {
                 let raw = match args[0] as i32 {
                     0 | 5 => crate::la::rtc::unix_nanoseconds(),
+                    11 => crate::la::rtc::unix_nanoseconds().map(crate::linux_realtime::tai),
                     1 | 4 | 6 | 7 => Some(
                         ((u128::from(constant_clock::ticks()) * 1_000_000_000) / u128::from(hz))
                             as u64,

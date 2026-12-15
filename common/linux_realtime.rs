@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! One guest wall clock for both 64-bit suite ABIs. Never reprogram the
 //! emulated RTC or the monotonic counter used for scheduling and timeouts.
-use core::sync::atomic::{AtomicI64, Ordering};
-
-static OFFSET_NS: AtomicI64 = AtomicI64::new(0);
+#[path = "linux_timex.rs"]
+mod timex;
+pub(crate) use timex::{discipline, tai};
 const NS: u128 = 1_000_000_000;
 
 pub(crate) fn adjust(raw: u64) -> u64 {
-    raw.saturating_add_signed(OFFSET_NS.load(Ordering::Relaxed))
+    timex::adjust(raw)
 }
 
 pub(crate) fn set(
@@ -36,13 +36,36 @@ pub(crate) fn set(
     let Ok(offset) = i64::try_from(value as i128 - i128::from(now)) else {
         return -22;
     };
-    OFFSET_NS.store(offset, Ordering::Relaxed);
+    timex::reset(now, offset);
     0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_bad_clock_and_addresses_and_allows_unprivileged_query() {
+        let query = |id, addr| {
+            discipline(
+                id,
+                addr,
+                false,
+                || Some(100_000_000_000),
+                |_, _| Ok(()),
+                |_, b| {
+                    assert_eq!(b.len(), 208);
+                    Ok(())
+                },
+            )
+        };
+        assert_eq!(query(12, 1), -22);
+        assert_eq!(query(1, 1), -95);
+        assert_eq!(query(0, 0), -14);
+        assert_eq!(query(0, usize::MAX), -14);
+        assert_eq!(query(0, 1), 5);
+        assert_eq!(tai(23), 23);
+    }
+
     #[test]
     fn only_a_valid_privileged_realtime_write_changes_the_guest_clock() {
         let write = |id, addr, cap, sec: i64, nsec: i64| {

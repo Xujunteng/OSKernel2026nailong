@@ -1389,6 +1389,24 @@ pub(super) fn run(
                     tasks.slots[active].complete_syscall(result);
                     continue;
                 }
+                171 | 266 => {
+                    let (clock, addr) = if id == 171 {
+                        (0, args[0])
+                    } else {
+                        (args[0] as i32, args[1])
+                    };
+                    let value = crate::linux_realtime::discipline(
+                        clock,
+                        addr,
+                        task.credentials
+                            .capable(crate::linux_credentials::CAP_SYS_TIME),
+                        crate::la::rtc::rtc_nanoseconds,
+                        UserMemory::load,
+                        UserMemory::store,
+                    );
+                    task.complete_syscall(value);
+                    continue;
+                }
                 112 => {
                     let value = crate::linux_realtime::set(
                         args[0] as i32,

@@ -13,6 +13,7 @@ const MONOTONIC_RAW: i32 = 4;
 const REALTIME_COARSE: i32 = 5;
 const MONOTONIC_COARSE: i32 = 6;
 const BOOTTIME: i32 = 7;
+const TAI: i32 = 11;
 const TIMER_ABSTIME: usize = 1;
 const NS_PER_S: u64 = 1_000_000_000;
 
@@ -53,6 +54,33 @@ pub(crate) fn set(clock: i32, addr: usize) -> isize {
     result
 }
 
+pub(crate) fn discipline(id: usize, args: [usize; 6]) -> isize {
+    let (clock, addr) = if id == 171 {
+        (REALTIME, args[0])
+    } else {
+        (args[0] as i32, args[1])
+    };
+    let allowed = current_task()
+        .expect("clock adjustment from a running task")
+        .credentials
+        .exclusive_access()
+        .capable(crate::linux_credentials::CAP_SYS_TIME);
+    let result = crate::linux_realtime::discipline(
+        clock,
+        addr,
+        allowed,
+        || Some(timer::rtc_ns()),
+        disk::load_user_bytes,
+        |p, b| {
+            crate::mm::copy_to_user(crate::task::current_user_token(), p as *mut u8, b).ok_or(-14)
+        },
+    );
+    if result >= 0 {
+        super::itimer::rearm_posix();
+    }
+    result
+}
+
 fn write_timespec(address: usize, value: Duration) -> Result<(), isize> {
     let mut bytes = [0; 16];
     bytes[..8].copy_from_slice(&value.as_secs().to_le_bytes());
@@ -68,11 +96,12 @@ fn write_timespec(address: usize, value: Duration) -> Result<(), isize> {
 pub(crate) fn read(clock: i32, resolution: bool, address: usize) -> isize {
     let hz = timer::frequency() as u64;
     let value = match (clock, resolution) {
-        (REALTIME, true) => Duration::from_nanos(1), // Goldfish RTC reports nanoseconds
+        (REALTIME | TAI, true) => Duration::from_nanos(1), // Goldfish RTC reports nanoseconds
         (REALTIME_COARSE | MONOTONIC_COARSE, true) => Duration::from_nanos(u64::from(COARSE_NS)),
         (REALTIME_COARSE, false) => coarse(Duration::from_nanos(timer::realtime_ns())),
         (MONOTONIC_COARSE, false) => coarse(tick_time(timer::get_time(), hz)),
         (REALTIME, false) => Duration::from_nanos(timer::realtime_ns()),
+        (TAI, false) => Duration::from_nanos(crate::linux_realtime::tai(timer::realtime_ns())),
         (PROCESS_CPU | THREAD_CPU | MONOTONIC | MONOTONIC_RAW | BOOTTIME, true) => {
             Duration::from_nanos(NS_PER_S.div_ceil(hz))
         }
@@ -80,7 +109,7 @@ pub(crate) fn read(clock: i32, resolution: bool, address: usize) -> isize {
             super::usage::cpu_clock_ticks(clock == THREAD_CPU) as usize,
             hz,
         ),
-        // The guest has neither suspend nor a frequency-adjustment interface.
+        // Scheduler clocks are independent of guest wall-time adjustments.
         (MONOTONIC | MONOTONIC_RAW | BOOTTIME, false) => tick_time(timer::get_time(), hz),
         _ => return -22,
     };
