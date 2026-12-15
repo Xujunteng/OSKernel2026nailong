@@ -7,6 +7,8 @@ use core::time::Duration;
 
 const REALTIME: i32 = 0;
 const MONOTONIC: i32 = 1;
+const PROCESS_CPU: i32 = 2;
+const THREAD_CPU: i32 = 3;
 const MONOTONIC_RAW: i32 = 4;
 const REALTIME_COARSE: i32 = 5;
 const MONOTONIC_COARSE: i32 = 6;
@@ -50,7 +52,13 @@ pub(crate) fn read(clock: i32, resolution: bool, address: usize) -> isize {
         (REALTIME_COARSE, false) => coarse(Duration::from_nanos(timer::realtime_ns())),
         (MONOTONIC_COARSE, false) => coarse(tick_time(timer::get_time(), hz)),
         (REALTIME, false) => Duration::from_nanos(timer::realtime_ns()),
-        (MONOTONIC | MONOTONIC_RAW | BOOTTIME, true) => Duration::from_nanos(NS_PER_S.div_ceil(hz)),
+        (PROCESS_CPU | THREAD_CPU | MONOTONIC | MONOTONIC_RAW | BOOTTIME, true) => {
+            Duration::from_nanos(NS_PER_S.div_ceil(hz))
+        }
+        (PROCESS_CPU | THREAD_CPU, false) => tick_time(
+            super::usage::cpu_clock_ticks(clock == THREAD_CPU) as usize,
+            hz,
+        ),
         // The guest has neither suspend nor a frequency-adjustment interface.
         (MONOTONIC | MONOTONIC_RAW | BOOTTIME, false) => tick_time(timer::get_time(), hz),
         _ => return -22,
@@ -85,7 +93,9 @@ impl Timeout {
 pub(crate) fn sleep(clock: i32, flags: usize, request: usize, remaining: usize) -> isize {
     match clock {
         REALTIME | MONOTONIC | BOOTTIME => {}
-        MONOTONIC_RAW | 2 | REALTIME_COARSE | MONOTONIC_COARSE => return -95, // no timers on these clocks
+        MONOTONIC_RAW | PROCESS_CPU | THREAD_CPU | REALTIME_COARSE | MONOTONIC_COARSE => {
+            return -95;
+        } // no timers on these clocks
         _ => return -22,
     }
     let absolute = flags & TIMER_ABSTIME != 0;

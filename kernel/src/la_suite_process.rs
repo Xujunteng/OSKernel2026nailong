@@ -1351,22 +1351,10 @@ pub(super) fn run(
                     }
                 }
                 101 => {
-                    let now = constant_clock::ticks();
-                    let deadline = crate::linux_sleep::deadline(args[0], now, hz, UserMemory::load);
-                    match deadline {
-                        Ok(end) => {
-                            // Ordinary completion leaves rem untouched.
-                            task.complete_syscall(0);
-                            if end > now {
-                                task.state = State::Sleeping(end);
-                            } else {
-                                continue;
-                            }
-                        }
-                        Err(error) => {
-                            task.complete_syscall(error);
-                            continue;
-                        }
+                    // nanosleep is a relative monotonic wait. Save rem until
+                    // the task's mappings are active for signal delivery.
+                    if !task.clock_nanosleep([1, 0, args[0], args[1], 0, 0], hz) {
+                        continue;
                     }
                 }
                 102 | 103 => {
