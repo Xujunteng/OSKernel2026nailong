@@ -1327,6 +1327,17 @@ pub(super) fn run(
                     ctx.regs[4] = 0;
                     return true;
                 }
+                // The active slot and its parent cannot change until we
+                // leave this single-hart dispatch. getpid returns the group
+                // leader, unlike gettid. Re-read both after every dispatch.
+                if matches!(ctx.regs[11], 172 | 173) {
+                    ctx.regs[4] = if ctx.regs[11] == 172 {
+                        tgid
+                    } else {
+                        task.id.parent_pid
+                    };
+                    return true;
+                }
                 if matches!(ctx.regs[11], 96 | 178) {
                     if ctx.regs[11] == 96 {
                         task.clear_tid = ctx.regs[4];
@@ -1385,9 +1396,11 @@ pub(super) fn run(
                 // PLV3 is stopped. The range fits in one task-private page,
                 // disjoint from both the file page pool and the kernel stack.
                 let buf = core::slice::from_raw_parts_mut(data, len);
-                if !fs
-                    .descriptors
-                    .resident_io(fd, buf, write, file_clock.timestamp())
+                // Memory devices neither advance a file offset nor need an RTC read.
+                if !fs.descriptors.resident_device_io(fd, buf, write)
+                    && !fs
+                        .descriptors
+                        .resident_io(fd, buf, write, file_clock.timestamp())
                 {
                     return false;
                 }

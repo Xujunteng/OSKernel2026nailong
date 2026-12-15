@@ -5558,6 +5558,32 @@ fn errno(error: ext4::Error) -> isize {
 
 #[cfg(any(target_arch = "loongarch64", test))]
 impl FileState {
+    /// Complete only full-length, offset-free operations on /dev/null and
+    /// /dev/zero. The caller has already validated the user page and access
+    /// direction. Keep EOF, short reads and all other devices on the normal path.
+    pub(crate) fn resident_device_io(&self, fd: usize, buf: &mut [u8], write: bool) -> bool {
+        let Ok((_, file)) = self.open_file(fd) else {
+            return false;
+        };
+        if !file.device.is_some_and(rtc::is_memory_device)
+            || file.flags & (O_PATH | O_ASYNC | O_DIRECT | O_SYNC) != 0
+            || self.inotifies.has_watches()
+        {
+            return false;
+        }
+        if write {
+            return matches!(file.flags & 3, 1 | 2) && buf.len() <= MAX_RW_COUNT;
+        }
+        if file.device != Some(rtc::ZERO)
+            || !matches!(file.flags & 3, 0 | 2)
+            || buf.len() > IO_BYTES
+        {
+            return false;
+        }
+        buf.fill(0);
+        true
+    }
+
     /// Nonblocking regular-file I/O during a single user dispatch. Caller
     /// has validated buffer permissions and the file-size limit. Decline
     /// before modifying anything if the normal syscall path is required.

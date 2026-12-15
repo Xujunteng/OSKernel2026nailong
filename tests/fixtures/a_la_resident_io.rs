@@ -70,6 +70,28 @@ extern "C" fn _start() -> ! {
         call(63, [ro as usize, ptr, 8, 0, 0, 0]) == 8 && value == 0xabcd,
         12,
     );
+    let dev = |path: &core::ffi::CStr, mode| {
+        let fd = call(
+            56,
+            [(-100isize) as usize, path.as_ptr() as usize, mode, 0, 0, 0],
+        );
+        check(fd >= 0, 13);
+        fd as usize
+    };
+    let zero = dev(c"/dev/zero", 0);
+    let null = dev(c"/dev/null", 2);
+    for _ in 0..256 {
+        value = u64::MAX;
+        check(
+            call(64, [null, ptr, 8, 0, 0, 0]) == 8 && value == u64::MAX,
+            14,
+        );
+        check(call(63, [zero, ptr, 8, 0, 0, 0]) == 8 && value == 0, 15);
+    }
+    check(call(64, [zero, ptr, 1, 0, 0, 0]) == -9, 16);
+    check(call(63, [null, ptr, 1, 0, 0, 0]) == 0, 17);
+    check(call(63, [zero, usize::MAX, 1, 0, 0, 0]) == -14, 18);
+    check(call(64, [null, usize::MAX, 1, 0, 0, 0]) == -14, 19);
     let msg = b"LA resident file I/O verified\n";
     call(64, [1, msg.as_ptr() as usize, msg.len(), 0, 0, 0]);
     exit(0)
