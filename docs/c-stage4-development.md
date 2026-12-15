@@ -75,4 +75,13 @@
 - **已完成的功能**：
   1. `os/src/disk/vfs/ext2.rs`（新增）、`os/src/disk/vfs.rs`、`os/src/disk/ext4.rs`：实现真实 ext2 超级块解析与校验（magic `0xEF53`、1/2/4 KiB 块大小、rev 0/1、128/256 B inode、容量边界、特性位检查并严格拒绝含 extents/journal/64-bit/未知 ro_compat 的镜像）、块组描述符表、inode 表解析、直接/单/双/三级间接块寻址、稀疏空洞清零读、线性目录查找与枚举、快/慢符号链接读取、`statfs` 统计，以及 `ext2::FIRST..END`（262,144 个直接映射 VFS inode 区间）。
   2. `tests/ext4_host.rs`：新增 `stage4a_ext2_format_recognition_and_readonly_access` 宿主测试，使用标准 `mke2fs -t ext2`（1024/2048/4096 B 块大小）与 `debugfs` 构建独立临时镜像，验证列目录、小文件、80 KiB 间接块文件、快/慢符号链接字节一致以及 EXT4 镜像拒绝（164/164 通过）。
-- **下一步接续位置**：进入阶段 4B（ext2 可写基础与位图/空间管理）。
+- **提交哈希**：`79ad526`
+- **下一步接续位置**：已进入并完成阶段 4B。
+
+### 阶段 4B：可写基础与空间管理
+
+- **当前状态**：已完成并实测通过（1 KiB / 4 KiB 镜像写入、截断、重挂载、`debugfs` 读回与 `e2fsck -n -f` 全部 0 错误通过）。
+- **已完成的功能**：
+  1. `os/src/disk/vfs/ext2/write.rs`（新增）与 `os/src/disk/vfs/ext2.rs`：实现块/inode 位图读写与计数维护、块与 inode 分配/释放、直接/单/双/三级间接块按需分配与 `ENOSPC` 回滚、新建文件、覆盖写/跨块写/稀疏空洞清零、截断扩展与释放回收、时间戳与 `i_blocks` 扇区统计维护、以及超级块/块组描述符/设备 `sync`。
+  2. `tests/ext4_host.rs`：新增 `stage4b_ext2_writable_files_truncate_remount_and_e2fsck` 宿主测试，在 1024 B 与 4096 B 独立 ext2 镜像上验证 76 KiB 间接块写入、跨块覆盖写、稀疏空洞、截断与间接块全回收、卸载重挂载持久化、宿主 `debugfs cat` 字节一致及 `e2fsck -n -f` 返回 0（165/165 通过）。
+- **下一步接续位置**：进入阶段 4C（目录、链接、权限、mknod 与 xattr 支持）。

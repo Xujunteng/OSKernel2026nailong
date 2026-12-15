@@ -4,8 +4,11 @@
 //! Stage 4A: Superblock recognition, feature validation, block group descriptors,
 //! inode table reading, direct/indirect block addressing, directory parsing,
 //! regular file and symlink reads, and statfs metadata.
-use super::{EINVAL, EIO, ENOENT, ENOTDIR, Metadata, ReadAt, Result, ext4::Partition};
+use super::{EINVAL, EIO, ENOENT, ENOTDIR, EROFS, Metadata, ReadAt, Result, ext4::Partition};
 use alloc::vec::Vec;
+
+#[path = "ext2/write.rs"]
+mod write;
 
 pub(super) const MAX_INODES: u32 = 262_144;
 pub(super) const END: u32 = super::overlay::FIRST_INODE - super::MAX_OPEN_FILES as u32 - 64;
@@ -404,7 +407,7 @@ impl Mount {
         Ok(())
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.sb = None;
         self.groups.clear();
         self.writable = false;

@@ -10454,3 +10454,184 @@ fn stage4a_ext2_format_recognition_and_readonly_access() {
         Err(-22)
     );
 }
+
+#[test]
+fn stage4b_ext2_writable_files_truncate_remount_and_e2fsck() {
+    use std::process::Command;
+    let dir = std::path::Path::new("build/c-stage4/ext2-4b");
+    std::fs::create_dir_all(dir).unwrap();
+
+    for bsz in [1024u32, 4096u32] {
+        let img_path = dir.join(format!("rw_{bsz}.img"));
+        let _ = std::fs::remove_file(&img_path);
+        assert!(
+            Command::new("/usr/sbin/mke2fs")
+                .args(["-t", "ext2", "-b", &bsz.to_string(), "-F", "-q"])
+                .arg(&img_path)
+                .arg("4M")
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let mut disk = BlockImage(std::fs::read(&img_path).unwrap());
+        let part = ext4::Partition::whole(disk.size_bytes());
+        let mut mount = vfs::ext2::Mount::EMPTY;
+        mount.open(part, &mut disk, true).unwrap();
+        let initial_free = mount.statfs().unwrap().free_blocks;
+
+        // 1. Create and write a multi-block file spanning direct + single-indirect blocks (76 KiB).
+        let big_ino = mount
+            .create_file(
+                &mut disk,
+                vfs::ext2::ROOT,
+                b"big.dat",
+                0o644,
+                0,
+                0,
+                1_700_000_000,
+            )
+            .unwrap();
+        let mut pattern = vec![0u8; 76 * 1024];
+        for (i, b) in pattern.iter_mut().enumerate() {
+            *b = ((i * 73 + 29) & 0xff) as u8;
+        }
+        assert_eq!(
+            mount
+                .write_file(&mut disk, big_ino, 0, &pattern, 1_700_000_001)
+                .unwrap(),
+            pattern.len()
+        );
+        // Overwrite a middle slice across a block boundary.
+        let patch = b"OVERWRITE-PATCH-ACROSS-BOUNDARY!";
+        assert_eq!(
+            mount
+                .write_file(&mut disk, big_ino, 4080, patch, 1_700_000_002)
+                .unwrap(),
+            patch.len()
+        );
+        pattern[4080..4080 + patch.len()].copy_from_slice(patch);
+
+        // 2. Create a sparse file with a hole, verify zeros in hole.
+        let sparse_ino = mount
+            .create_file(
+                &mut disk,
+                vfs::ext2::ROOT,
+                b"sparse.dat",
+                0o644,
+                0,
+                0,
+                1_700_000_003,
+            )
+            .unwrap();
+        assert_eq!(
+            mount
+                .write_file(&mut disk, sparse_ino, 32768, b"TAIL", 1_700_000_004)
+                .unwrap(),
+            4
+        );
+        let mut hole_buf = vec![0xffu8; 64];
+        assert_eq!(
+            mount
+                .read_file(&mut disk, sparse_ino, 16384, &mut hole_buf)
+                .unwrap(),
+            64
+        );
+        assert!(hole_buf.iter().all(|&b| b == 0));
+
+        // 3. Create a file, grow into indirect blocks, then truncate down and check blocks freed.
+        let trunc_ino = mount
+            .create_file(
+                &mut disk,
+                vfs::ext2::ROOT,
+                b"trunc.dat",
+                0o644,
+                0,
+                0,
+                1_700_000_005,
+            )
+            .unwrap();
+        let before_trunc_free = mount.statfs().unwrap().free_blocks;
+        let junk = vec![0x5au8; 64 * 1024];
+        assert_eq!(
+            mount
+                .write_file(&mut disk, trunc_ino, 0, &junk, 1_700_000_006)
+                .unwrap(),
+            junk.len()
+        );
+        assert!(mount.statfs().unwrap().free_blocks < before_trunc_free);
+        mount
+            .truncate(&mut disk, trunc_ino, 500, 1_700_000_007)
+            .unwrap();
+        // Truncate to 0 releases all data + indirect blocks cleanly.
+        mount
+            .truncate(&mut disk, trunc_ino, 0, 1_700_000_008)
+            .unwrap();
+        assert_eq!(mount.statfs().unwrap().free_blocks, before_trunc_free);
+        assert!(mount.statfs().unwrap().free_blocks < initial_free);
+        assert_eq!(
+            mount
+                .write_file(&mut disk, trunc_ino, 0, b"after-trunc", 1_700_000_009)
+                .unwrap(),
+            11
+        );
+
+        mount.sync(&mut disk, Some(1_700_000_010)).unwrap();
+        mount.reset();
+
+        // 4. Remount fresh and verify persisted data.
+        let mut remount = vfs::ext2::Mount::EMPTY;
+        remount.open(part, &mut disk, false).unwrap();
+        let m_big = remount.resolve_path(&mut disk, "/big.dat").unwrap();
+        assert_eq!(m_big.size, pattern.len() as u64);
+        let mut read_back = vec![0u8; pattern.len()];
+        assert_eq!(
+            remount
+                .read_file(&mut disk, m_big.inode, 0, &mut read_back)
+                .unwrap(),
+            pattern.len()
+        );
+        assert_eq!(read_back, pattern);
+
+        let m_sparse = remount.resolve_path(&mut disk, "/sparse.dat").unwrap();
+        assert_eq!(m_sparse.size, 32772);
+        let mut tail = [0u8; 4];
+        assert_eq!(
+            remount
+                .read_file(&mut disk, m_sparse.inode, 32768, &mut tail)
+                .unwrap(),
+            4
+        );
+        assert_eq!(&tail, b"TAIL");
+
+        // 5. Write image to host file, verify host debugfs reads match AND e2fsck -n -f returns 0!
+        std::fs::write(&img_path, &disk.0).unwrap();
+        let cat_big = Command::new("/usr/sbin/debugfs")
+            .args(["-R", "cat /big.dat"])
+            .arg(&img_path)
+            .output()
+            .unwrap();
+        assert!(cat_big.status.success());
+        assert_eq!(cat_big.stdout, pattern);
+
+        let cat_trunc = Command::new("/usr/sbin/debugfs")
+            .args(["-R", "cat /trunc.dat"])
+            .arg(&img_path)
+            .output()
+            .unwrap();
+        assert!(cat_trunc.status.success());
+        assert_eq!(cat_trunc.stdout, b"after-trunc");
+
+        let fsck = Command::new("/usr/sbin/e2fsck")
+            .args(["-n", "-f"])
+            .arg(&img_path)
+            .output()
+            .unwrap();
+        assert!(
+            fsck.status.success(),
+            "e2fsck -n -f failed for bsz={bsz}:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&fsck.stdout),
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+    }
+}
