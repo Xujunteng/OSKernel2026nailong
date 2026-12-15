@@ -280,7 +280,18 @@ impl<'a> AddressSpace<'a> {
         Ok(&mut self.tables[table].0)
     }
 
-    fn user_leaf(&mut self, va: usize) -> Result<&mut u64, MapError> {
+    #[cfg(all(feature = "la-suite", any(test, feature = "la-nx-refill")))]
+    pub(crate) fn can_fetch(&self, pc: usize) -> bool {
+        if !pc.is_multiple_of(4) {
+            return false;
+        }
+        let Ok((table, index)) = self.leaf_index(pc & !PAGE_MASK) else {
+            return false;
+        };
+        self.tables[table].0[index] & (PTE_VALID_USER | PTE_NX) == PTE_VALID_USER
+    }
+
+    fn leaf_index(&self, va: usize) -> Result<(usize, usize), MapError> {
         if va == 0 || va >= USER_END || va & PAGE_MASK != 0 {
             return Err(MapError::Address);
         }
@@ -293,7 +304,12 @@ impl<'a> AddressSpace<'a> {
             }
             table = (entry - self.physical) / PAGE_SIZE;
         }
-        let entry = &mut self.tables[table].0[(va >> 12) & (ENTRIES - 1)];
+        Ok((table, (va >> 12) & (ENTRIES - 1)))
+    }
+
+    fn user_leaf(&mut self, va: usize) -> Result<&mut u64, MapError> {
+        let (table, index) = self.leaf_index(va)?;
+        let entry = &mut self.tables[table].0[index];
         if *entry == 0 {
             return Err(MapError::NotMapped);
         }
@@ -369,6 +385,28 @@ mod tests {
             physical: LOW_RAM_START,
             used: 1,
         }
+    }
+
+    #[test]
+    fn timer_return_checks_real_leaf_permissions_and_alignment() {
+        let mut tables = [const { Table::EMPTY }; 3];
+        let mut vm = space(&mut tables);
+        let pa = NonNull::new(LOW_RAM_START as *mut u8).unwrap();
+        let va = PAGE_SIZE;
+        assert!(!vm.can_fetch(va));
+        // Synthetic physical page, only page-table descriptors are inspected.
+        unsafe { vm.map_user_access(va, pa, false, false, true) }.unwrap();
+        assert!(vm.can_fetch(va));
+        assert!(vm.can_fetch(va + PAGE_SIZE - 4));
+        for invalid in [0, va + 1, va + PAGE_SIZE, USER_END + va, usize::MAX] {
+            assert!(!vm.can_fetch(invalid));
+        }
+        vm.protect_user(va, true, true, false).unwrap();
+        assert!(!vm.can_fetch(va));
+        vm.protect_user(va, true, false, true).unwrap();
+        assert!(vm.can_fetch(va));
+        vm.unmap_user(va).unwrap();
+        assert!(!vm.can_fetch(va));
     }
 
     #[test]

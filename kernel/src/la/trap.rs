@@ -123,7 +123,9 @@ pub(crate) unsafe fn resume_io(
     // a changed root or PTE, or a different continuation forces a flush.
     unsafe {
         #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
-        if super::tlb::USER_TLB.needs_flush(space.root(), context.pc) {
+        if super::tlb::USER_TLB
+            .needs_flush(space.root(), context.pc, || space.can_fetch(context.pc))
+        {
             let csr: usize;
             asm!("dbar 0","csrrd {asid}, 0x18", asid=out(reg) csr,options(nostack));
             if let Some(tag) = TAGS.fresh(csr) {
@@ -162,17 +164,19 @@ pub(crate) unsafe fn resume_io(
         asm!("invtlb 0, $zero, $zero", options(nostack));
     }
     let code = (context.estat >> 16) & 0x3f;
+    let event = Trap {
+        plv: context.plv,
+        code,
+        badv: context.badv,
+        pending: context.estat & 0x1fff,
+    };
     #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
-    super::tlb::USER_TLB.trapped(code, context.regs[11], context.pc);
-    (
-        Trap {
-            plv: context.plv,
-            code,
-            badv: context.badv,
-            pending: context.estat & 0x1fff,
-        },
-        user,
-    )
+    if event.plv == 3 && event.is_timer() {
+        super::tlb::USER_TLB.timer();
+    } else {
+        super::tlb::USER_TLB.trapped(code, context.regs[11], context.pc);
+    }
+    (event, user)
 }
 
 #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
