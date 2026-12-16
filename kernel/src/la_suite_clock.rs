@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux clock_nanosleep on the LoongArch suite's one-hart scheduler.
-use super::{State, Task, User, UserMemory, constant_clock};
+use super::{State, Task, Tasks, User, UserMemory, constant_clock};
 use crate::{la::rtc, linux_sleep};
 use core::time::Duration;
 
@@ -9,6 +9,86 @@ const MONOTONIC: i32 = 1;
 const BOOTTIME: i32 = 7;
 const TIMER_ABSTIME: usize = 1;
 const NS: u64 = 1_000_000_000;
+
+/// Wall and counter clocks do not need to commit a CPU accounting slice.
+/// Process/thread clocks still require a complete scheduler round trip.
+pub(super) fn sample(id: i32, hz: u64) -> Option<u64> {
+    match id {
+        0 | 5 => rtc::unix_nanoseconds(),
+        1 | 4 | 6 | 7 => {
+            Some((u128::from(constant_clock::ticks()) * 1_000_000_000 / u128::from(hz)) as u64)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn timespec(ns: u64) -> [u8; 16] {
+    let mut ts = [0; 16];
+    ts[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+    ts[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
+    ts
+}
+
+// Only absolute CLOCK_REALTIME waits have a wall-clock target. The cached
+// counter value arms the timer, but cannot by itself establish expiration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Deadline {
+    pub(super) ticks: u64,
+    wall_ns: u64,
+}
+
+impl Deadline {
+    pub(super) fn counter(ticks: u64) -> Self {
+        Self { ticks, wall_ns: 0 }
+    }
+
+    pub(super) fn realtime(target: Duration, hz: u64) -> Result<Self, isize> {
+        let wall_ns = u64::try_from(target.as_nanos()).unwrap_or(u64::MAX);
+        let wall = rtc::unix_nanoseconds().ok_or(-5isize)?;
+        let mut deadline = Self { ticks: 0, wall_ns };
+        deadline.project(constant_clock::ticks(), wall, hz);
+        Ok(deadline)
+    }
+
+    fn project(&mut self, now: u64, wall: u64, hz: u64) {
+        let delta = self.wall_ns.saturating_sub(wall);
+        let ns = crate::la_timex::counter_delay(delta);
+        let ticks = (u128::from(ns) * u128::from(hz)).div_ceil(u128::from(NS));
+        self.ticks = now.saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX));
+    }
+
+    pub(super) fn expired(&mut self, now: u64, hz: u64) -> bool {
+        if self.ticks <= now {
+            self.refresh(now, hz);
+        }
+        self.ticks <= now
+    }
+
+    pub(super) fn refresh(&mut self, now: u64, hz: u64) {
+        if self.wall_ns != 0 {
+            if let Some(wall) = rtc::unix_nanoseconds() {
+                self.project(now, wall, hz);
+            } else {
+                // A transient RTC read failure is not an expiration.
+                self.ticks = now.saturating_add((hz / 1000).max(1));
+            }
+        }
+    }
+}
+
+impl Tasks<'_> {
+    // Called on the single hart before choosing the next runnable task.
+    pub(super) fn rearm_realtime(&mut self) {
+        let now = constant_clock::ticks();
+        for slot in self.used_slots() {
+            if let State::ClockSleep { deadline, .. } | State::Futex { deadline, .. } =
+                &mut self.slots[slot].state
+            {
+                deadline.refresh(now, self.timer_hz);
+            }
+        }
+    }
+}
 
 impl Task {
     /// Return true if the scheduler must suspend this task. Relative waits
@@ -23,18 +103,18 @@ impl Task {
                 2..=6 => return Err(-95), // these clocks do not support sleeps here
                 _ => return Err(-22),
             }
-            let mut delay = linux_sleep::read_timespec(request, UserMemory::load)?;
+            let delay = linux_sleep::read_timespec(request, UserMemory::load)?;
             if clock == REALTIME && absolute {
-                let realtime = Duration::from_nanos(rtc::unix_nanoseconds().ok_or(-5isize)?);
-                delay = delay.saturating_sub(realtime);
+                let deadline = Deadline::realtime(delay, hz)?;
+                return Ok((constant_clock::ticks(), deadline));
             }
             let now = constant_clock::ticks();
             let ticks = linux_sleep::ticks(delay, hz)?;
-            let deadline = if absolute && clock != REALTIME {
+            let deadline = Deadline::counter(if absolute {
                 ticks
             } else {
                 now.saturating_add(ticks)
-            };
+            });
             Ok((now, deadline))
         })();
         match result {
@@ -42,9 +122,9 @@ impl Task {
                 self.complete_syscall(errno);
                 false
             }
-            Ok((now, deadline)) => {
+            Ok((now, mut deadline)) => {
                 self.complete_syscall(0);
-                if deadline <= now {
+                if deadline.expired(now, hz) {
                     return false;
                 }
                 self.state = State::ClockSleep {
@@ -60,7 +140,7 @@ impl Task {
     /// user mappings active. A signal may have been withdrawn while queued.
     pub(super) fn interrupt_clock_sleep(&mut self, hz: u64) {
         let State::ClockSleep {
-            deadline,
+            mut deadline,
             remaining,
         } = self.state
         else {
@@ -68,12 +148,12 @@ impl Task {
         };
         self.state = State::Ready;
         let now = constant_clock::ticks();
-        if deadline <= now {
+        if deadline.expired(now, hz) {
             return;
         }
         self.context.regs[4] = -4isize as usize; // EINTR, even for SA_RESTART
         if remaining != 0 {
-            let ticks = deadline - now;
+            let ticks = deadline.ticks - now;
             let mut bytes = [0; 16];
             bytes[..8].copy_from_slice(&(ticks / hz).to_le_bytes());
             let fraction = (u128::from(ticks % hz) * u128::from(NS) / u128::from(hz)) as u64;

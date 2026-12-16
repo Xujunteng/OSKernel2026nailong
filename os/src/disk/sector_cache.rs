@@ -17,7 +17,7 @@ pub(super) const FLUSH: u32 = 4;
 const SLOTS: usize = 256;
 
 #[derive(Clone, Copy)]
-struct Slot {
+pub(super) struct Slot {
     sector: Option<u64>,
     bytes: [u8; SECTOR_BYTES],
 }
@@ -25,6 +25,23 @@ struct Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn differently_sized_devices_keep_independent_tags_and_data() {
+        let mut large = SectorStore::<{ 2 * SLOTS }>::new();
+        let mut small = SectorCache::new();
+        let primary: &mut SectorView = &mut large;
+        let auxiliary: &mut SectorView = &mut small;
+        for device in [&mut *primary, &mut *auxiliary] {
+            device.insert(0, [1; SECTOR_BYTES]);
+            device.insert(SLOTS as u64, [2; SECTOR_BYTES]);
+        }
+        assert!(auxiliary.get(0).is_none());
+        assert_eq!(primary.get(0), Some(&[1; SECTOR_BYTES]));
+        auxiliary.invalidate(SLOTS as u64);
+        assert_eq!(primary.get(SLOTS as u64), Some(&[2; SECTOR_BYTES]));
+        assert!(auxiliary.get(SLOTS as u64).is_none());
+    }
 
     #[test]
     fn compares_full_sector_identity_before_reusing_bytes() {
@@ -85,32 +102,43 @@ mod tests {
     }
 }
 
-pub(super) struct SectorCache([Slot; SLOTS]);
+// Array storage coerces to a slice view without moving cache data or
+// allocating on the boot stack. RV and the auxiliary disk keep 128 KiB.
+pub(super) struct Cache<T: ?Sized>(T);
+pub(super) type SectorStore<const N: usize> = Cache<[Slot; N]>;
+pub(super) type SectorCache = SectorStore<SLOTS>;
+#[cfg(any(test, target_arch = "loongarch64"))]
+pub(super) type SectorView = Cache<[Slot]>;
 
-impl SectorCache {
+impl<const N: usize> SectorStore<N> {
     pub(super) const fn new() -> Self {
         Self(
             [Slot {
                 sector: None,
                 bytes: [0; SECTOR_BYTES],
-            }; SLOTS],
+            }; N],
         )
     }
+}
 
+impl<T: AsRef<[Slot]> + AsMut<[Slot]> + ?Sized> Cache<T> {
     pub(super) fn get(&self, sector: u64) -> Option<&[u8; SECTOR_BYTES]> {
-        let slot = &self.0[sector as usize % SLOTS];
+        let slots = self.0.as_ref();
+        let slot = &slots[sector as usize % slots.len()];
         (slot.sector == Some(sector)).then_some(&slot.bytes)
     }
 
     pub(super) fn invalidate(&mut self, sector: u64) {
-        let slot = &mut self.0[sector as usize % SLOTS];
+        let slots = self.0.as_mut();
+        let slot = &mut slots[sector as usize % slots.len()];
         if slot.sector == Some(sector) {
             slot.sector = None;
         }
     }
 
     pub(super) fn insert(&mut self, sector: u64, bytes: [u8; SECTOR_BYTES]) {
-        self.0[sector as usize % SLOTS] = Slot {
+        let slots = self.0.as_mut();
+        slots[sector as usize % slots.len()] = Slot {
             sector: Some(sector),
             bytes,
         };

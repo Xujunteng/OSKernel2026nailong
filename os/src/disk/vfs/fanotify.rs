@@ -140,6 +140,7 @@ struct Mark {
 
 #[derive(Clone)]
 struct FanEvent {
+    waiter: Option<usize>,
     inode: u32,
     parent: u32,
     mount: u32,
@@ -187,6 +188,24 @@ impl FanEvent {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum Decision {
+    Queued,
+    Delivered(i32),
+    Allow,
+    Deny,
+}
+
+// One outstanding read per task per group. Event fds can be reused before
+// an answer, so retain delivery order and keep the reader's identity separate.
+struct Permission {
+    group: usize,
+    tid: usize,
+    slot: usize,
+    inode: u32,
+    state: Decision,
+}
+
 struct Instance {
     used: bool,
     init_flags: u32,
@@ -211,14 +230,18 @@ impl Instance {
     }
 
     fn push_event(&mut self, event: FanEvent) -> bool {
-        let can_merge = !event.is_overflow()
+        let can_merge = event.waiter.is_none()
+            && !event.is_overflow()
             && self.init_flags & (FAN_REPORT_DIR_FID | FAN_REPORT_NAME) == 0
             && event.mask & FAN_DELETE_SELF == 0;
         if can_merge {
             let new_fid = event.reported_fid(self.init_flags);
             let new_ondir = event.mask & FAN_ONDIR;
             for existing in self.queue.iter_mut().rev().take(128) {
-                if existing.is_overflow() || existing.mask & FAN_DELETE_SELF != 0 {
+                if existing.waiter.is_some()
+                    || existing.is_overflow()
+                    || existing.mask & FAN_DELETE_SELF != 0
+                {
                     continue;
                 }
                 if existing.pid == event.pid
@@ -237,6 +260,7 @@ impl Instance {
             if self.queue.back().is_none_or(|back| !back.is_overflow()) {
                 let _ = self.queue.try_reserve(1);
                 self.queue.push_back(FanEvent {
+                    waiter: None,
                     inode: 0,
                     parent: 0,
                     mount: 0,
@@ -264,6 +288,7 @@ impl Instance {
 pub(super) struct Fanotifies {
     slots: [Instance; SLOTS],
     mark_count: usize,
+    pending: Vec<Permission>,
 }
 
 impl Fanotifies {
@@ -271,6 +296,7 @@ impl Fanotifies {
         Self {
             slots: [const { Instance::EMPTY }; SLOTS],
             mark_count: 0,
+            pending: Vec::new(),
         }
     }
 
@@ -279,6 +305,7 @@ impl Fanotifies {
             *slot = Instance::EMPTY;
         }
         self.mark_count = 0;
+        self.pending.clear();
     }
 
     pub(super) fn has_marks(&self) -> bool {
@@ -309,6 +336,14 @@ impl Fanotifies {
         self.mark_count = self
             .mark_count
             .saturating_sub(self.slots[index].marks.len());
+        // Once answered the result belongs to the waiting syscall. Closing
+        // the group releases only unanswered requests, never a prior denial.
+        for req in &mut self.pending {
+            if req.group == index && matches!(req.state, Decision::Queued | Decision::Delivered(_))
+            {
+                req.state = Decision::Allow;
+            }
+        }
         self.slots[index] = Instance::EMPTY;
     }
 
@@ -786,8 +821,11 @@ impl FileState {
             }
             let real_len = record.len() as u32;
             record[0..4].copy_from_slice(&real_len.to_le_bytes());
-            let dst = ptr.checked_add(written).ok_or(EFAULT)?;
-            if let Err(err) = U::store(dst, &record) {
+            if let Err(err) = ptr
+                .checked_add(written)
+                .ok_or(EFAULT)
+                .and_then(|dst| U::store(dst, &record))
+            {
                 if event_fd >= 0 {
                     let _ = self.close(event_fd as usize);
                 }
@@ -796,6 +834,16 @@ impl FileState {
                     return Err(err.into());
                 }
                 break;
+            }
+            // Do not accept replies until the entire record reached userspace.
+            if let Some(tid) = event.waiter
+                && let Some(req) = self
+                    .fanotifies
+                    .pending
+                    .iter_mut()
+                    .find(|req| req.group == index && req.tid == tid)
+            {
+                req.state = Decision::Delivered(event_fd);
             }
             written += record.len();
         }
@@ -806,7 +854,120 @@ impl FileState {
         Ok(written)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cancel_fanotify_read(&mut self, tid: usize) {
+        self.cancel_permissions(|req| req.tid == tid);
+    }
+
+    pub(super) fn cancel_fanotify_slot(&mut self, slot: usize) {
+        self.cancel_permissions(|req| req.slot == slot);
+    }
+
+    fn cancel_permissions(&mut self, cancel: impl Fn(&Permission) -> bool) {
+        let Fanotifies { slots, pending, .. } = &mut self.fanotifies;
+        pending.retain(|req| {
+            if !cancel(req) {
+                return true;
+            }
+            if req.state == Decision::Queued {
+                slots[req.group]
+                    .queue
+                    .retain(|ev| ev.waiter != Some(req.tid));
+                self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
+            }
+            false
+        });
+    }
+
+    pub(super) fn fanotify_reply<U: User>(
+        &mut self,
+        index: usize,
+        ptr: usize,
+        len: usize,
+    ) -> IoResult {
+        if len < 8 {
+            return Err(EINVAL.into());
+        }
+        let mut raw = [0u8; 8];
+        U::load(ptr, &mut raw)?;
+        let fd = i32::from_le_bytes(raw[..4].try_into().unwrap());
+        let answer = match u32::from_le_bytes(raw[4..].try_into().unwrap()) {
+            1 => Decision::Allow,
+            2 => Decision::Deny,
+            _ => return Err(EINVAL.into()),
+        };
+        let req = self
+            .fanotifies
+            .pending
+            .iter_mut()
+            .find(|req| req.group == index && req.state == Decision::Delivered(fd))
+            .ok_or(super::ENOENT)?;
+        req.state = answer;
+        self.pipes.generation = self.pipes.generation.wrapping_add(1);
+        Ok(8)
+    }
+
+    pub(super) fn fanotify_access(
+        &mut self,
+        slot: usize,
+        inode: u32,
+    ) -> core::result::Result<(), IoError> {
+        if !self.fanotifies.has_marks() && self.fanotifies.pending.is_empty() {
+            return Ok(());
+        }
+        let tid = self.tasks[self.current].tid;
+        let mut allowed = false;
+        let mut waiting = false;
+        for req in self.fanotifies.pending.iter().filter(|req| req.tid == tid) {
+            if (req.slot, req.inode) != (slot, inode) {
+                self.cancel_fanotify_read(tid);
+                return Err(EBADF.into());
+            }
+            match req.state {
+                Decision::Deny => {
+                    self.cancel_fanotify_read(tid);
+                    return Err((-1).into());
+                }
+                Decision::Allow => allowed = true,
+                _ => waiting = true,
+            }
+        }
+        if waiting {
+            return Err(IoError::WouldBlock);
+        }
+        if allowed {
+            self.cancel_fanotify_read(tid);
+            return Ok(());
+        }
+        if !self.fanotifies.has_marks() {
+            return Ok(());
+        }
+        let opened = self.open_names[slot];
+        let parent = if inode >= super::FIRST_INODE {
+            self.ram.borrow().parent(inode).unwrap_or(0)
+        } else {
+            opened.parent
+        };
+        match self.fanotify_dispatch(inode, parent, None, FAN_ACCESS_PERM, false, Some(slot)) {
+            Ok(true) => Err(IoError::WouldBlock),
+            Ok(false) => Ok(()),
+            Err(e) => {
+                self.cancel_fanotify_read(tid);
+                Err(e.into())
+            }
+        }
+    }
+
+    pub(super) fn fanotify_exec(&mut self, exe: &super::ExecIdentity) {
+        let _ = self.fanotify_dispatch(
+            exe.inode,
+            exe.parent,
+            Some(&exe.name[..exe.len as usize]),
+            FAN_OPEN | FAN_OPEN_EXEC,
+            false,
+            None,
+        );
+    }
+
     pub(super) fn fanotify_emit(
         &mut self,
         inode: u32,
@@ -815,14 +976,30 @@ impl FileState {
         in_mask: u32,
         is_dir: bool,
     ) {
-        if !self.fanotifies.has_marks() {
-            return;
+        // Only the low 12 bits are common to inotify and fanotify.
+        let _ = self.fanotify_dispatch(
+            inode,
+            parent,
+            name,
+            u64::from(in_mask & 0x0fff),
+            is_dir,
+            None,
+        );
+    }
+
+    fn fanotify_dispatch(
+        &mut self,
+        inode: u32,
+        parent: u32,
+        name: Option<&[u8]>,
+        base_mask: u64,
+        is_dir: bool,
+        access_slot: Option<usize>,
+    ) -> Result<bool> {
+        if !self.fanotifies.has_marks() || base_mask == 0 {
+            return Ok(false);
         }
-        // Inotify and fanotify share identical low 12 event bits (0x001..0x800).
-        let base_mask = u64::from(in_mask & 0x0fff);
-        if base_mask == 0 {
-            return;
-        }
+        let reader = self.tasks[self.current].tid;
         let fs_id = self.filesystem_id(inode);
         let mount_id = self.mount_id(inode);
         let tgid = self.processes[self.active].pid as i32;
@@ -841,7 +1018,7 @@ impl FileState {
         let is_modify = base_mask & FAN_MODIFY != 0;
 
         let mut emitted = false;
-        for inst in &mut self.fanotifies.slots {
+        for (group, inst) in self.fanotifies.slots.iter_mut().enumerate() {
             if !inst.used || inst.marks.is_empty() {
                 continue;
             }
@@ -901,7 +1078,26 @@ impl FileState {
             {
                 name_vec.extend_from_slice(n);
             }
+            if let Some(slot) = access_slot {
+                // A permission request must never merge or become an overflow
+                // notification: either publish a real request or fail the read.
+                if inst.init_flags & FAN_UNLIMITED_QUEUE == 0
+                    && inst.queue.len() >= DEFAULT_MAX_QUEUED
+                {
+                    return Err(ENOMEM);
+                }
+                self.fanotifies.pending.try_reserve(1).map_err(|_| ENOMEM)?;
+                inst.queue.try_reserve(1).map_err(|_| ENOMEM)?;
+                self.fanotifies.pending.push(Permission {
+                    group,
+                    tid: reader,
+                    slot,
+                    inode,
+                    state: Decision::Queued,
+                });
+            }
             emitted |= inst.push_event(FanEvent {
+                waiter: access_slot.map(|_| reader),
                 inode,
                 parent,
                 mount: mount_id,
@@ -917,6 +1113,7 @@ impl FileState {
             self.pipes.generation = self.pipes.generation.wrapping_add(1);
             self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
         }
+        Ok(emitted)
     }
 
     pub(super) fn fanotify_remove_inode(&mut self, inode: u32) {

@@ -81,6 +81,8 @@ pub struct AddressSpace<'a> {
     tables: &'a mut [Table],
     physical: usize,
     used: usize,
+    #[cfg(feature = "la-suite")]
+    dirty: core::cell::Cell<bool>,
     // Physical frames checked for writable aliases. The executable VA
     // and actual instruction words are still checked on every dispatch.
     #[cfg(feature = "la-nx-guard")]
@@ -105,15 +107,24 @@ impl<'a> AddressSpace<'a> {
             tables,
             physical,
             used: 1,
+            #[cfg(feature = "la-suite")]
+            dirty: core::cell::Cell::new(true),
             #[cfg(feature = "la-nx-guard")]
             immutable: core::array::from_fn(|_| core::cell::Cell::new(0)),
         })
     }
 
+    #[cfg(feature = "la-suite")]
+    pub(super) fn needs_flush(&self, previous: usize) -> bool {
+        self.dirty.replace(false) || previous != self.physical
+    }
+
     /// Recycle every directory after stopping the previous user context.
-    /// Each table is cleared when reused and resume_for flushes the old TLB.
+    /// Each table is cleared on reuse. Flush before the next PLV3 entry.
     #[cfg(feature = "la-firstcase")]
     pub fn clear(&mut self) {
+        #[cfg(feature = "la-suite")]
+        self.dirty.set(true);
         self.tables[0] = Table::EMPTY;
         self.used = 1;
         #[cfg(feature = "la-nx-guard")]
@@ -222,6 +233,8 @@ impl<'a> AddressSpace<'a> {
     }
 
     fn ensure_leaf_table(&mut self, va: usize) -> Result<&mut [u64; ENTRIES], MapError> {
+        #[cfg(feature = "la-suite")]
+        self.dirty.set(true);
         let directory = self.tables[0].0[(va >> 30) & (ENTRIES - 1)] as usize;
         let needed = if directory == 0 {
             2
@@ -360,6 +373,8 @@ impl<'a> AddressSpace<'a> {
         writable: bool,
         executable: bool,
     ) -> Result<(), MapError> {
+        #[cfg(feature = "la-suite")]
+        self.dirty.set(true);
         #[cfg(feature = "la-nx-guard")]
         if writable {
             self.immutable.fill(core::cell::Cell::new(0));
@@ -373,6 +388,8 @@ impl<'a> AddressSpace<'a> {
     /// Remove an inactive mapping. The owner still owns the backing page.
     #[allow(dead_code)] // Used by the suite VM and the platform probe.
     pub fn unmap_user(&mut self, va: usize) -> Result<(), MapError> {
+        #[cfg(feature = "la-suite")]
+        self.dirty.set(true);
         *self.user_leaf(va)? = 0;
         Ok(())
     }
@@ -413,7 +430,43 @@ mod tests {
             tables,
             physical: LOW_RAM_START,
             used: 1,
+            #[cfg(feature = "la-suite")]
+            dirty: core::cell::Cell::new(true),
         }
+    }
+
+    #[test]
+    fn reuse_only_unmodified_translations() {
+        let mut tables = [const { Table::EMPTY }; 3];
+        let mut vm = space(&mut tables);
+        let root = vm.physical;
+        assert!(vm.needs_flush(root)); // recycled root
+        assert!(!vm.needs_flush(root));
+        assert!(vm.needs_flush(root + PAGE_SIZE));
+        let low = NonNull::new(LOW_RAM_START as *mut u8).unwrap();
+        // Only synthetic addresses are installed, never dereferenced.
+        unsafe {
+            vm.map_user_access(PAGE_SIZE, low, true, true, false)
+                .unwrap()
+        };
+        assert!(vm.needs_flush(root));
+        assert!(vm.contains_user_page(PAGE_SIZE));
+        assert!(!vm.needs_flush(root));
+        vm.protect_user(PAGE_SIZE, true, false, true).unwrap();
+        assert!(vm.needs_flush(root));
+        vm.unmap_user(PAGE_SIZE).unwrap();
+        assert!(vm.needs_flush(root));
+        // The first leaf is committed before a new directory fails.
+        let va = (1 << 21) - PAGE_SIZE;
+        assert_eq!(
+            unsafe { vm.map_image_pages(va, low, &[4, 6]) },
+            Err(MapError::OutOfTables)
+        );
+        assert!(vm.contains_user_page(va));
+        assert!(vm.needs_flush(root));
+        vm.clear();
+        assert!(vm.needs_flush(root));
+        assert!(!vm.contains_user_page(va));
     }
 
     #[test]

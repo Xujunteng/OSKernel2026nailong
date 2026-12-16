@@ -58,6 +58,31 @@ pub(super) fn device_number(inode: u32) -> Option<(u32, u32)> {
 }
 
 impl FileState {
+    /// Only offset-free, full transfers on a validated private page can
+    /// return to the same task without going through VFS dispatch.
+    #[cfg(any(target_arch = "loongarch64", test))]
+    pub(crate) fn resident_device_io(&self, fd: usize, buf: &mut [u8], write: bool) -> bool {
+        use super::{IO_BYTES, MAX_RW_COUNT, O_ASYNC, O_DIRECT, O_PATH, O_SYNC};
+        let Ok((_, file)) = self.open_file(fd) else {
+            return false;
+        };
+        if !file.device.is_some_and(is_memory_device)
+            || file.flags & (O_PATH | O_ASYNC | O_DIRECT | O_SYNC) != 0
+            || self.inotifies.has_watches()
+            || self.fanotifies.has_marks()
+        {
+            return false;
+        }
+        if write {
+            return matches!(file.flags & 3, 1 | 2) && buf.len() <= MAX_RW_COUNT;
+        }
+        if file.device != Some(ZERO) || !matches!(file.flags & 3, 0 | 2) || buf.len() > IO_BYTES {
+            return false;
+        }
+        buf.fill(0);
+        true
+    }
+
     pub(super) fn open_device(&self, node: Metadata, number: (u32, u32)) -> Result<u32> {
         if node.mode & 0xf000 == 0x6000 {
             return self

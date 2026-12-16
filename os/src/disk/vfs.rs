@@ -1459,7 +1459,7 @@ impl FileState {
             self.leases.push_signal(lease::SignalTarget::Tid(tid), 25); // SIGXFSZ
         }
         self.proc_fresh = true;
-        match result {
+        let completed = match result {
             Ok(value) => Some(value as isize),
             Err(IoError::Errno(EPROC_STALE)) => {
                 self.needs_proc_retry = true;
@@ -1467,7 +1467,13 @@ impl FileState {
             }
             Err(IoError::Errno(error)) => Some(error),
             Err(IoError::WouldBlock) => None,
+        };
+        // A retry may finish before fanotify_access (e.g. a shared fd
+        // was closed). Never carry its decision into a new read on a dup.
+        if completed.is_some() && matches!(id, 63 | 65 | 67 | 69 | 286) {
+            self.cancel_fanotify_read(self.tasks[self.current].tid);
         }
+        completed
     }
 
     fn ready_syscall<U: User, R: ReadAt>(
@@ -1627,18 +1633,8 @@ impl FileState {
             279 => self.memfd_create::<U>(a, b as u32),
             285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self.metadata_at::<U, R>(fs, a, b, c).and_then(|meta| {
-                let (mut attrs, mut mask) = self.statx_attributes(meta.inode);
-                const MOUNT_ROOT: u64 = 0x2000;
-                if meta.mount != 0 && meta.mount != fs_context::ANON_MOUNT {
-                    mask |= MOUNT_ROOT;
-                    if meta.path() == ROOT_PATH
-                        || meta.inode == procfs::ROOT
-                        || self.instance_at_root(meta.path()).is_some()
-                    {
-                        attrs |= MOUNT_ROOT;
-                    }
-                }
-                write_statx::<U>(e, meta, self.stat_device(meta.inode), attrs, mask)
+                U::store(e, &self.statx_record(meta))?;
+                Ok(0)
             }),
             291 => Err(EINVAL),
             _ => Err(ENOSYS),
@@ -1911,6 +1907,7 @@ impl FileState {
             let nonotify = file.nonotify;
             let locked = file.advisory_lock != AdvisoryLock::Unlocked;
             let leased = self.leases.release_slot(slot);
+            self.cancel_fanotify_slot(slot);
             self.dnotifies.remove_slot(slot);
             self.epolls.get_mut().remove_open_slot(slot);
             if let Object::Node(inode) = object
@@ -3278,6 +3275,44 @@ impl FileState {
             return Err(-1); // EPERM
         }
         Ok(())
+    }
+
+    fn statx_record(&self, meta: Located) -> [u8; 256] {
+        let (mut attrs, mut mask) = self.statx_attributes(meta.inode);
+        const MOUNT_ROOT: u64 = 0x2000;
+        if meta.mount != 0 && meta.mount != fs_context::ANON_MOUNT {
+            mask |= MOUNT_ROOT;
+            if meta.path() == ROOT_PATH
+                || meta.inode == procfs::ROOT
+                || self.instance_at_root(meta.path()).is_some()
+            {
+                attrs |= MOUNT_ROOT;
+            }
+        }
+        encode_statx(meta, self.stat_device(meta.inode), attrs, mask)
+    }
+
+    // Only RAM inodes are guaranteed not to require device access. Re-read
+    // the live inode, mount and flags for every query, including after unlink.
+    #[cfg(any(target_arch = "loongarch64", test))]
+    pub(crate) fn resident_statx(&self, fd: usize, flags: usize, mask: usize) -> Option<[u8; 256]> {
+        const EMPTY_PATH: usize = 0x1000;
+        const NO_AUTOMOUNT: usize = 0x800;
+        if flags & !NO_AUTOMOUNT != EMPTY_PATH || mask & 0x8000_0000 != 0 {
+            return None;
+        }
+        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
+        let Object::Node(inode) = file.object else {
+            return None;
+        };
+        if inode < FIRST_INODE {
+            return None;
+        }
+        let meta = self.ram.borrow().metadata(inode).ok()?;
+        Some(self.statx_record(Located {
+            meta,
+            mount: file.mount,
+        }))
     }
 
     fn statx_attributes(&self, inode: u32) -> (u64, u64) {
@@ -4896,7 +4931,7 @@ impl FileState {
         write: bool,
         offset: Option<i64>,
     ) -> IoResult {
-        self.io_with_append::<U, R>(fs, fd, ptr, len, write, offset, false)
+        self.io_with_append::<U, R>(fs, fd, ptr, len, write, offset, false, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4909,6 +4944,7 @@ impl FileState {
         write: bool,
         offset: Option<i64>,
         force_append: bool,
+        first_chunk: bool,
     ) -> IoResult {
         let (slot, file) = self.open_file(fd)?;
         if file.flags & O_PATH != 0
@@ -4991,7 +5027,9 @@ impl FileState {
                 len
             };
             if write && inode >= FIRST_INODE {
-                self.ram.borrow().write_preflight(inode, position, len, false)?;
+                self.ram
+                    .borrow()
+                    .write_preflight(inode, position, len, false)?;
             }
             if len == 0 {
                 return Ok(0);
@@ -5020,6 +5058,9 @@ impl FileState {
                 && inode < FIRST_INODE
             {
                 return Err(EROFS.into());
+            }
+            if first_chunk && !write && !file.nonotify {
+                self.fanotify_access(slot, inode)?;
             }
             let count = self.transfer_file::<U, R>(fs, inode, position, ptr, len, write)?;
             if !write {
@@ -5109,6 +5150,9 @@ impl FileState {
             }
             Object::Fanotify(index) if offset.is_none() && !write => {
                 return self.read_fanotify::<U>(index, nonblock, ptr, len);
+            }
+            Object::Fanotify(index) if offset.is_none() => {
+                return self.fanotify_reply::<U>(index, ptr, len);
             }
             Object::Fanotify(_) => {
                 return Err((if offset.is_some() { ESPIPE } else { EINVAL }).into());
@@ -5563,7 +5607,16 @@ impl FileState {
                 },
                 None => None,
             };
-            match self.io_with_append::<U, R>(fs, fd, base, len, write, position, force_append) {
+            match self.io_with_append::<U, R>(
+                fs,
+                fd,
+                base,
+                len,
+                write,
+                position,
+                force_append,
+                total == 0,
+            ) {
                 Ok(count) => {
                     total += count;
                     if count < len || total == MAX_RW_COUNT {
@@ -6344,13 +6397,12 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata, device: blocks::DeviceNumber)
     Ok(0)
 }
 
-fn write_statx<U: User>(
-    ptr: usize,
+fn encode_statx(
     meta: Located,
     device: blocks::DeviceNumber,
     attributes: u64,
     attributes_mask: u64,
-) -> Result<usize> {
+) -> [u8; 256] {
     let mut bytes = [0; 256];
     bytes[136..140].copy_from_slice(&device.major.to_le_bytes());
     bytes[140..144].copy_from_slice(&device.minor.to_le_bytes());
@@ -6383,8 +6435,7 @@ fn write_statx<U: User>(
         bytes[offset..offset + 8].copy_from_slice(&seconds.to_le_bytes());
         bytes[offset + 8..offset + 12].copy_from_slice(&nanos.to_le_bytes());
     }
-    U::store(ptr, &bytes)?;
-    Ok(0)
+    bytes
 }
 
 fn errno(error: ext4::Error) -> isize {

@@ -40,3 +40,35 @@ TPASS: partial""".splitlines())
         self.assertEqual(a["tpass_lines"], 1)
         self.assertFalse(a["end_marker"] or b["end_marker"])
         self.assertEqual(a["clean_tpass_lines"] + b["clean_tpass_lines"], 0)
+
+    def test_only_closed_cases_count_and_repeats_replace_earlier_results(self):
+        group, = summarize("""#### OS COMP TEST GROUP START ltp-glibc ####
+RUN LTP CASE first
+Summary:
+passed 8
+FAIL LTP CASE first : 0
+RUN LTP CASE first
+passed 999
+Summary:
+passed 2
+failed 1
+
+passed 100
+Summary:
+passed 3
+FAIL LTP CASE first : 1
+RUN LTP CASE second
+TPASS: no summary
+FAIL LTP CASE second : 0
+RUN LTP CASE third
+Summary:
+passed 10
+FAIL LTP CASE unrelated : 0
+RUN LTP CASE last
+Summary:
+passed 20""".splitlines())
+        self.assertEqual(group["summary_passed"], 5)
+        self.assertEqual(group["positive_cases"], 1)
+        self.assertEqual(group["completed_unique"], 2)
+        self.assertEqual(group["incomplete"], 2)
+        self.assertEqual(group["clean_summary_passed"], 0)

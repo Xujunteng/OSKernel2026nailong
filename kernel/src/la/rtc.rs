@@ -154,7 +154,12 @@ pub fn unix_resolution_nanoseconds() -> u64 {
 
 #[cfg(feature = "la-suite")]
 pub fn unix_nanoseconds() -> Option<u64> {
-    rtc_nanoseconds().map(crate::linux_realtime::adjust)
+    disciplined_nanoseconds().map(crate::linux_realtime::adjust)
+}
+
+#[cfg(feature = "la-suite")]
+pub(crate) fn disciplined_nanoseconds() -> Option<u64> {
+    rtc_nanoseconds().map(crate::la_timex::disciplined)
 }
 
 pub fn rtc_nanoseconds() -> Option<u64> {

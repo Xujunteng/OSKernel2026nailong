@@ -49,10 +49,11 @@ pub(crate) struct SuiteFiles<'a, 'disk> {
 impl SuiteFiles<'_, '_> {
     fn load_program(
         &mut self,
+        offset: usize,
         size: usize,
         interpreter: &mut Option<crate::vfs::ExecIdentity>,
     ) -> Result<la_user_elf::Program<'_>, isize> {
-        let (main, scratch) = self.elf_buffer.split_at_mut(size);
+        let (main, scratch) = self.elf_buffer[offset..].split_at_mut(size);
         la_user_elf::Program::load(main, |path| {
             let (size, id) = self.descriptors.load_exec_at(
                 self.disk,
@@ -72,14 +73,17 @@ impl SuiteFiles<'_, '_> {
 #[cfg(feature = "la-suite")]
 unsafe fn copy_private_page(source: *const u8, target: *mut u8) {
     debug_assert!(source.cast::<u64>().is_aligned() && target.cast::<u64>().is_aligned());
-    for i in 0..PAGE_SIZE / 8 {
-        // SAFETY: both full pages are pinned, aligned and non-overlapping.
-        // Keep the word stores explicit so this cannot turn back into memcpy.
-        unsafe {
-            target
-                .cast::<u64>()
-                .add(i)
-                .write_volatile(source.cast::<u64>().add(i).read());
+    // Copy a cache line per outer iteration on aligned full pages.
+    for first in (0..PAGE_SIZE / 8).step_by(8) {
+        for i in first..first + 8 {
+            // SAFETY: both full pages are pinned, aligned and non-overlapping.
+            // Keep the word stores explicit so this cannot turn back into memcpy.
+            unsafe {
+                target
+                    .cast::<u64>()
+                    .add(i)
+                    .write_volatile(source.cast::<u64>().add(i).read());
+            }
         }
     }
 }
@@ -263,7 +267,7 @@ fn try_run(
     let mut interpreter = None;
     #[cfg(feature = "la-suite")]
     let user = filesystem
-        .load_program(elf_size, &mut interpreter)
+        .load_program(0, elf_size, &mut interpreter)
         .map_err(|err| match err {
             -2 => "ELF interpreter not found",
             -80 => "invalid ELF interpreter",
@@ -307,6 +311,8 @@ fn try_run(
     // SAFETY: the sole hart has stopped PLV3 and owns the page-table pool.
     let mut space =
         unsafe { AddressSpace::new(&mut *addr_of_mut!(TABLES)) }.expect("LA user tables");
+    #[cfg(feature = "la-suite")]
+    image_pool::seed(filesystem.cached_exec, &user.mapping);
     activate_image(&mut space, user.mapping, Some(user.sp));
     let context = Context::new(user.entry, user.sp);
     #[cfg(feature = "la-suite")]
@@ -374,6 +380,9 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, initial_s
         // SAFETY: the loader packs each validated page-aligned segment into
         // one contiguous extent owned by the stopped group.
         unsafe {
+            #[cfg(feature = "la-suite")]
+            let base = NonNull::new(backing.image_at(segment.offset)).unwrap();
+            #[cfg(not(feature = "la-suite"))]
             let base = NonNull::new(backing.image.add(segment.offset)).unwrap();
             space.map_image_pages(segment.start, base, &flags[first..first + pages])
         }
@@ -491,6 +500,29 @@ fn mprotect_image(
     let backing = active_view();
     let flags = unsafe { &mut *backing.flags };
     let (read, write, exec) = (prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
+    if write
+        && backing.shared != 0
+        && range
+            .clone()
+            .step_by(PAGE_SIZE)
+            .any(|va| mapping.private_offset(va).unwrap() < backing.shared)
+    {
+        image_pool::detach(ACTIVE_GROUP.load(Ordering::Relaxed));
+        let segment = &mapping.segments()[0];
+        for va in (segment.start..segment.end).step_by(PAGE_SIZE) {
+            space.unmap_user(va).expect("shared text");
+        }
+        // SAFETY: the entire private prefix was populated above. Retain
+        // per-page permissions until the requested subrange is updated.
+        unsafe {
+            space.map_image_pages(
+                segment.start,
+                NonNull::new(backing.image).unwrap(),
+                &flags[..backing.shared / PAGE_SIZE],
+            )
+        }
+        .expect("replace text in existing tables");
+    }
     let access = (u8::from(read) << 2) | (u8::from(write) << 1) | u8::from(exec);
     for va in range.step_by(PAGE_SIZE) {
         let offset = mapping.private_offset(va).unwrap();
@@ -661,7 +693,14 @@ fn user_chunk(ptr: usize, write: bool) -> Option<(*mut u8, usize)> {
             return None;
         }
         let physical = if offset < IMAGE_BYTES {
-            unsafe { backing.image.add(offset) }
+            #[cfg(feature = "la-suite")]
+            {
+                backing.image_at(offset)
+            }
+            #[cfg(not(feature = "la-suite"))]
+            unsafe {
+                backing.image.add(offset)
+            }
         } else {
             let stack_offset = offset - IMAGE_BYTES;
             #[cfg(feature = "la-suite")]
