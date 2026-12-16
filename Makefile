@@ -60,6 +60,16 @@ official-rv:
 	$(MAKE) build JUDGE_CHECKOUT= FEATURES=official,ltp-job-groups RV_TARGET_DIR="$(TARGET_DIR)/official-rv" RV_KERNEL="$(RV_KERNEL)"
 official-la:
 	$(MAKE) build-la JUDGE_CHECKOUT= FEATURES=official,ltp-job-groups,la-nx-refill LA_TARGET_DIR="$(TARGET_DIR)/official-la" LA_KERNEL="$(LA_KERNEL)"
+# Separate diagnostic artifacts. Never overwrite the two submission images.
+.PHONY: ltp-long-waits
+ltp-long-waits: export CARGO_PROFILE_RELEASE_DEBUG ?= 0
+ltp-long-waits: | official-build-dir
+ifneq ($(JUDGE_CHECKOUT),)
+ltp-long-waits: | restore-judge-cargo
+endif
+ltp-long-waits:
+	$(MAKE) build JUDGE_CHECKOUT= FEATURES=ltp-long-waits RV_TARGET_DIR="$(TARGET_DIR)/waits-rv" RV_KERNEL=build/ltp-long-waits/kernel-rv
+	$(MAKE) build-la JUDGE_CHECKOUT= FEATURES=ltp-long-waits,la-nx-refill LA_TARGET_DIR="$(TARGET_DIR)/waits-la" LA_KERNEL=build/ltp-long-waits/kernel-la
 else ifeq ($(NAILONG_BUILD_PROFILE),historical-disk)
 all: build-disk-kernels
 	cp build/disk-kernels/kernel-rv build/disk-kernels/kernel-la .
