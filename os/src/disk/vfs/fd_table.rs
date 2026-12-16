@@ -49,6 +49,7 @@ pub(crate) struct ExecFiles(Option<FdTable>);
 impl FileState {
     pub(super) fn init_tables(&mut self) {
         self.tasks.fill(TaskFiles::EMPTY);
+        self.task_end = 1;
         self.current = 0;
         self.tasks[0].tid = UNBOUND_PID;
         for table in &mut self.tables {
@@ -246,6 +247,7 @@ impl FileState {
             self.proc
                 .inherit_executable(self.active, process, child_tid);
         }
+        self.task_end = self.task_end.max(index + 1);
         self.tasks[index] = TaskFiles {
             tid: child_tid,
             groups: self.tasks[self.current].groups,
@@ -286,6 +288,9 @@ impl FileState {
             released.closed = released.closed.wrapping_add(1);
         }
         self.tasks[index] = TaskFiles::EMPTY;
+        while self.task_end > 0 && self.tasks[self.task_end - 1].tid == 0 {
+            self.task_end -= 1;
+        }
         if task.tid != self.processes[task.process].pid {
             self.release_paths(task.fs);
         }
@@ -293,7 +298,7 @@ impl FileState {
 
     pub(super) fn release_process_tables(&mut self) {
         let process = self.active;
-        for slot in 0..TASKS {
+        for slot in 0..self.task_end {
             if self.tasks[slot].tid != 0 && self.tasks[slot].process == process {
                 self.release_task(slot);
             }

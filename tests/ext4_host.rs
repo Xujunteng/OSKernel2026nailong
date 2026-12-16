@@ -12076,3 +12076,55 @@ fn resident_statx_and_ready_sets_track_live_file_descriptions() {
         None
     );
 }
+#[test]
+fn reused_table_holes_preserve_live_exec_and_last_writer() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"/tmp/exe\0").unwrap();
+    HostUser::store(32, b"file\0").unwrap();
+    macro_rules! call {
+        ($id:expr,$a:expr,$b:expr,$c:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, [$a, $b, $c, 0o755, 0, 0])
+        };
+    }
+    for turn in 0..3 {
+        let low = 11 + turn * 2;
+        let high = low + 1;
+        for fd in 3..10 {
+            assert_eq!(call!(56, cwd, 32, 0), fd);
+        }
+        assert_eq!(call!(56, cwd, 0, 0o101), 10);
+        f.fork_process(10, low).unwrap();
+        f.fork_process(10, high).unwrap();
+        f.exit_process(low);
+        f.select_process(10).unwrap();
+        for fd in 3..=10 {
+            assert_eq!(call!(57, fd, 0, 0), 0);
+        }
+        assert!(matches!(
+            f.load_exec_at(&mut fs, (cwd, 0), "/tmp/exe", &mut [0; 16], &mut None),
+            Err(-26)
+        ));
+        f.select_process(high).unwrap();
+        assert_eq!(call!(57, 10, 0, 0), 0);
+        let (_, exe) = f
+            .load_exec_at(&mut fs, (cwd, 0), "/tmp/exe", &mut [0; 16], &mut None)
+            .unwrap();
+        f.set_exec_identity(exe, None);
+        f.select_process(10).unwrap();
+        f.fork_process(10, low).unwrap();
+        f.exit_process(low);
+        f.select_process(10).unwrap();
+        assert_eq!(call!(56, cwd, 0, 1), -26);
+        f.exit_process(high);
+        f.select_process(10).unwrap();
+        assert!(f.select_process(high).is_err());
+        assert_eq!(call!(56, cwd, 0, 1), 3);
+        assert_eq!(call!(57, 3, 0, 0), 0);
+    }
+}

@@ -720,6 +720,10 @@ pub(crate) struct FileState {
     active: usize,
     files: [Option<OpenFile>; MAX_OPEN_FILES],
     first_free_file: usize,
+    // Exclusive upper bounds, independent of holes below them. The last
+    // reference can belong to a fork or a descriptor in transit.
+    open_end: usize,
+    task_end: usize,
     open_names: [OpenName; MAX_OPEN_FILES],
     proc_fresh: bool,
     needs_proc_retry: bool,
@@ -777,6 +781,8 @@ impl FileState {
             workspace: None,
             files: [None; MAX_OPEN_FILES],
             first_free_file: 0,
+            open_end: 0,
+            task_end: 0,
             open_names: [OpenName::EMPTY; MAX_OPEN_FILES],
             proc_fresh: true,
             needs_proc_retry: false,
@@ -1190,6 +1196,7 @@ impl FileState {
         crate::ipv4::reset();
         self.files.fill(None);
         self.first_free_file = 0;
+        self.open_end = 0;
         self.proc_fresh = true;
         self.needs_proc_retry = false;
         self.open_names.fill(OpenName::EMPTY);
@@ -1935,6 +1942,7 @@ impl FileState {
             .expect("free description");
         let slot = self.first_free_file + rel;
         self.first_free_file = slot + 1;
+        self.open_end = self.open_end.max(slot + 1);
         self.files[slot] = Some(OpenFile {
             mount: object.inode().map_or(0, |i| self.mount_id(i)),
             object,
@@ -1985,7 +1993,7 @@ impl FileState {
         if requested == AdvisoryLock::Unlocked {
             return Ok(0);
         }
-        if self.files.iter().flatten().any(|other| {
+        if self.files[..self.open_end].iter().flatten().any(|other| {
             matches!(other.object, Object::Node(owner) if owner == inode)
                 && other.advisory_lock != AdvisoryLock::Unlocked
                 && (other.advisory_lock == AdvisoryLock::Exclusive
@@ -2077,6 +2085,9 @@ impl FileState {
                 self.notify_inode_by_slot(slot, inode, mask, is_dir);
             }
             self.files[slot] = None;
+            while self.open_end != 0 && self.files[self.open_end - 1].is_none() {
+                self.open_end -= 1;
+            }
             self.first_free_file = self.first_free_file.min(slot);
             if locked || leased || ofd_locked {
                 self.notify_lock_release();
@@ -3068,7 +3079,7 @@ impl FileState {
                 self.overlay_upper_object_id(other),
             )
         };
-        if self.files.iter().flatten().any(|file| {
+        if self.files[..self.open_end].iter().flatten().any(|file| {
             file.flags & O_PATH == 0
                 && matches!(file.flags & 3, 1 | 2)
                 && file.device.is_none()
@@ -3520,8 +3531,7 @@ impl FileState {
                     .paths
                     .iter()
                     .any(|p| p.users != 0 && (p.cwd.inode == inode || p.root.inode == inode))
-                || self
-                    .files
+                || self.files[..self.open_end]
                     .iter()
                     .flatten()
                     .any(|file| file.object.inode() == Some(inode))
@@ -3547,8 +3557,7 @@ impl FileState {
                 .paths
                 .iter()
                 .any(|p| p.users != 0 && (p.cwd.inode == inode || p.root.inode == inode))
-            && !self
-                .files
+            && !self.files[..self.open_end]
                 .iter()
                 .flatten()
                 .any(|file| file.object.inode() == Some(inode))
@@ -3845,8 +3854,7 @@ impl FileState {
         self.check_sticky(self.metadata(fs, parent)?, meta)?;
         self.check_unmounted(meta.inode)?;
         if fat::contains(meta.inode) {
-            let keep = self
-                .files
+            let keep = self.files[..self.open_end]
                 .iter()
                 .flatten()
                 .any(|f| f.object.inode() == Some(meta.inode));

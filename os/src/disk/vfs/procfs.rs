@@ -549,6 +549,7 @@ pub(super) struct Processes {
     supervisor: Process,
     tasks: [Process; SLOTS],
     images: [RunningImage; MAX_FILE_TABLES],
+    image_end: usize,
 }
 
 impl Processes {
@@ -556,10 +557,12 @@ impl Processes {
         supervisor: Process::EMPTY,
         tasks: [const { Process::EMPTY }; SLOTS],
         images: [RunningImage::EMPTY; MAX_FILE_TABLES],
+        image_end: 0,
     };
 
     pub(super) fn reset(&mut self) {
         self.images.fill(RunningImage::EMPTY);
+        self.image_end = 0;
         for task in &mut self.tasks {
             task.stat = ProcStat::EMPTY;
             task.argv_len = 0;
@@ -586,7 +589,7 @@ impl Processes {
     fn has_pid(&self, pid: u32) -> bool {
         pid != 0
             && (self.processes().any(|p| p.stat.pid == pid)
-                || self.images.iter().any(|p| p.pid == pid))
+                || self.images[..self.image_end].iter().any(|p| p.pid == pid))
     }
 
     pub(super) fn lookup(
@@ -820,7 +823,10 @@ impl Processes {
         if entry != EXE {
             return None;
         }
-        self.images.iter().find(|image| image.pid == pid)?.exe
+        self.images[..self.image_end]
+            .iter()
+            .find(|image| image.pid == pid)?
+            .exe
     }
 
     pub(super) fn self_target(
@@ -849,36 +855,35 @@ impl Processes {
         )
     }
 
-    pub(super) fn keeps_mount(&self, id: u32) -> bool {
-        self.images
+    // Avoid copying two full identities (including the name buffers)
+    // for every unused task on each open for write and dentry release.
+    fn live_objects(&self) -> impl Iterator<Item = &ExecIdentity> {
+        self.images[..self.image_end]
             .iter()
-            .flat_map(RunningImage::objects)
-            .any(|exe| exe.mount == id)
+            .flat_map(|img| img.exe.iter().chain(img.interpreter.iter()))
+    }
+
+    pub(super) fn keeps_mount(&self, id: u32) -> bool {
+        self.live_objects().any(|exe| exe.mount == id)
     }
 
     pub(super) fn keeps_image(&self, check: impl Fn(u32) -> bool) -> bool {
-        self.images
-            .iter()
-            .flat_map(RunningImage::objects)
-            .any(|exe| check(exe.inode))
+        self.live_objects().any(|exe| check(exe.inode))
     }
 
-    pub(super) fn keeps_exec(&self, check: impl Fn(ExecIdentity) -> bool) -> bool {
-        self.images
-            .iter()
-            .flat_map(RunningImage::objects)
-            .any(check)
+    pub(super) fn keeps_exec(&self, check: impl Fn(&ExecIdentity) -> bool) -> bool {
+        self.live_objects().any(check)
     }
 
     pub(super) fn keeps_dentry(&self, entry: super::ram::Entry) -> bool {
-        self.images
-            .iter()
-            .flat_map(RunningImage::objects)
-            .any(|exe| exe.entry == Some(entry))
+        self.live_objects().any(|exe| exe.entry == Some(entry))
     }
 
     pub(super) fn inherit_executable(&mut self, parent: usize, child: usize, pid: usize) {
         self.images[child] = self.images[parent];
+        if self.images[child].exe.is_some() {
+            self.image_end = self.image_end.max(child + 1);
+        }
         self.bind_executable(child, pid);
     }
 
@@ -892,7 +897,11 @@ impl Processes {
         &mut self,
         slot: usize,
     ) -> impl Iterator<Item = ExecIdentity> + use<> {
-        core::mem::replace(&mut self.images[slot], RunningImage::EMPTY).objects()
+        let previous = core::mem::replace(&mut self.images[slot], RunningImage::EMPTY);
+        while self.image_end > 0 && self.images[self.image_end - 1].exe.is_none() {
+            self.image_end -= 1;
+        }
+        previous.objects()
     }
 
     pub(super) fn image_mapping(
@@ -1333,7 +1342,7 @@ impl Processes {
             while let Some(pid) = self
                 .processes()
                 .map(|p| p.stat.pid)
-                .chain(self.images.iter().map(|p| p.pid))
+                .chain(self.images[..self.image_end].iter().map(|p| p.pid))
                 .chain(table_pids.iter().copied())
                 .filter(|&pid| pid != 0 && base + u64::from(pid) > next)
                 .min()
@@ -2252,6 +2261,7 @@ impl FileState {
             self.fanotify_exec(loader);
         }
         let old = self.proc.drop_executable(slot);
+        self.proc.image_end = self.proc.image_end.max(slot + 1);
         self.proc.images[slot].exe = Some(identity);
         self.proc.images[slot].interpreter = interpreter;
         self.proc.bind_executable(slot, self.processes[slot].pid);
