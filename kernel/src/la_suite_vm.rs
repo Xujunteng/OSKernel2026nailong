@@ -1283,6 +1283,26 @@ pub(super) fn file_futex_identity(address: usize) -> Option<(FileIdentity, usize
     })
 }
 
+/// Inspect backing tags only. Sparse addresses and file pages, including
+/// private mappings that may still need COW, take the staged path.
+pub(super) fn independent_ram_buffer(ptr: usize, len: usize) -> bool {
+    let Some(end) = ptr.checked_add(len) else {
+        return false;
+    };
+    let first = ptr.saturating_sub(BASE) / PAGE;
+    let limit = end.saturating_sub(BASE).div_ceil(PAGE);
+    with_vm(|vm| {
+        vm.pages[vm.active]
+            .slots
+            .get(first..limit)
+            .is_some_and(|pages| {
+                pages
+                    .iter()
+                    .all(|p| !matches!(p, Backing::PendingFile(_) | Backing::ResidentFile(_)))
+            })
+    })
+}
+
 /// Translate the current process's user pointer for a synchronous kernel copy.
 /// Adjacent VAs may refer to noncontiguous frames after fork or partial unmap.
 pub(super) fn chunk(va: usize, write: bool) -> Option<(*mut u8, usize)> {

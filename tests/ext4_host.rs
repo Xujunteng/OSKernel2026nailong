@@ -3747,6 +3747,18 @@ fn direct_ram_write_user_handles_multipage_partial_faults_and_holes() {
         assert!(m[16384 + 2048..16384 + 4096].iter().all(|&b| b == 0));
     });
 
+    // The same fault in an already initialized page must preserve its suffix.
+    BIG.with_borrow_mut(|m| m[8192..12288].fill(0x38));
+    assert_eq!(call(68, [fd, 8192, 4096, 0, 0, 0]), 4096);
+    FAULT_AT.set(Some(4096));
+    assert_eq!(call(68, [fd, 2048, 4096, 0, 0, 0]), 2048);
+    FAULT_AT.set(None);
+    assert_eq!(call(67, [fd, 16384, 4096, 0, 0, 0]), 4096);
+    BIG.with_borrow(|m| {
+        assert!(m[16384..16384 + 2048].iter().all(|&b| b == 0x55));
+        assert!(m[16384 + 2048..16384 + 4096].iter().all(|&b| b == 0x38));
+    });
+
     // Multi-page unaligned write + readback.
     BIG.with_borrow_mut(|m| {
         for (i, b) in m[100..100 + 9000].iter_mut().enumerate() {

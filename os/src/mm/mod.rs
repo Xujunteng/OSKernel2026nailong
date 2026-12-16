@@ -59,6 +59,27 @@ pub(crate) fn copy_core_stack(token: usize, address: usize, output: &mut [u8]) -
     Some(4 | (u32::from(writable) << 1) | u32::from(pte.executable()))
 }
 
+/// Direct file I/O must not resolve deferred file pages or write faults
+/// under a borrow of the file cache. Inspect permissions without changing PTEs.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn resident_user_buffer(
+    token: usize,
+    start: usize,
+    len: usize,
+    access: UserAccess,
+) -> bool {
+    let Some(end) = user_buffer::user_buffer_end(start, len) else {
+        return false;
+    };
+    let table = PageTable::from_token(token);
+    let page = crate::config::PAGE_SIZE;
+    (start & !(page - 1)..end).step_by(page).all(|addr| {
+        table
+            .translate(VirtAddr::from(addr).floor())
+            .is_some_and(|pte| access.allows(pte.flags().bits()))
+    })
+}
+
 #[cfg(feature = "disk-suite")]
 pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
     address.is_multiple_of(2)

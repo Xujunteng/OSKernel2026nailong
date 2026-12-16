@@ -1922,7 +1922,9 @@ impl Ram {
                     let count = (page_end - done).min(BLOCK - src % BLOCK);
                     let off = within + (done - page_start);
                     if let Err(error) = U::load(src, &mut page[off..off + count]) {
-                        if !clear && done > page_start {
+                        // Only a newly allocated, uncleared page can contain
+                        // stale bytes. A short overwrite keeps the old suffix.
+                        if !existed && !clear && done > page_start {
                             page[off..].fill(0);
                         }
                         return Err(error);

@@ -259,6 +259,11 @@ pub(crate) trait User {
     fn store(address: usize, input: &[u8]) -> Result<()>;
     fn path(address: usize, output: &mut [u8]) -> Result<&str>;
     fn console_write(bytes: &[u8]);
+    /// Can we copy this buffer without faulting back into the file cache?
+    /// A false result selects staged I/O, never an early EFAULT.
+    fn independent_ram_buffer(_ptr: usize, _len: usize, _store: bool) -> bool {
+        false
+    }
     /// RLIMIT_FSIZE in bytes, or RLIM_INFINITY when unlimited.
     fn fsize_limit() -> usize {
         usize::MAX
@@ -5307,7 +5312,13 @@ impl FileState {
                 && position.is_multiple_of(ram::BLOCK as u64)
                 && len >= ram::BLOCK
                 && len.is_multiple_of(ram::BLOCK));
-        if direct && inode >= FIRST_INODE {
+        // A *different* file can back the user buffer. Its first touch
+        // may need this same RAM store to pin a file page. Do not prefault
+        // the entire request: later pages may be beyond EOF or inaccessible.
+        if direct
+            && inode >= FIRST_INODE
+            && (self.mapping_refs.is_empty() || U::independent_ram_buffer(ptr, len, !write))
+        {
             if write {
                 let mut ram = self.ram.borrow_mut();
                 if let Some(count) = ram.write_user::<U>(inode, position, ptr, len)? {
@@ -5350,15 +5361,14 @@ impl FileState {
                     U::load(address, bytes)
                         .and_then(|()| self.ram.borrow_mut().write(inode, offset, bytes))
                 } else {
-                    self.ram
-                        .borrow()
-                        .read(inode, offset, bytes)
-                        .and_then(|moved| {
-                            if moved != 0 {
-                                U::store(address, &bytes[..moved])?;
-                            }
-                            Ok(moved)
-                        })
+                    // End the borrow before store can fault in a file page.
+                    let read = self.ram.borrow().read(inode, offset, bytes);
+                    read.and_then(|moved| {
+                        if moved != 0 {
+                            U::store(address, &bytes[..moved])?;
+                        }
+                        Ok(moved)
+                    })
                 };
                 match step {
                     Ok(moved) => {

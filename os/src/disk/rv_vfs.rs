@@ -696,6 +696,15 @@ fn vfs_realtime_ns() -> u64 {
 struct UserMemory;
 
 impl User for UserMemory {
+    fn independent_ram_buffer(ptr: usize, len: usize, store: bool) -> bool {
+        let access = if store {
+            UserAccess::Write
+        } else {
+            UserAccess::Read
+        };
+        mm::resident_user_buffer(current_user_token(), ptr, len, access)
+    }
+
     fn fsize_limit() -> usize {
         crate::task::disk_suite::rlimit::fsize_soft_limit()
     }

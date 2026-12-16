@@ -121,6 +121,28 @@ static void step_back(int futex) {
     CHECK(now(1) - start >= 400000000L);
     reap(child);
 }
+// The first kernel copy to or from an untouched mapping can pin file
+// pages. Exercise both directions without touching either page beforehand.
+static void mapped_io(void) {
+    enum { PAGE = 4096 };
+    static unsigned char source[PAGE] __attribute__((aligned(PAGE)));
+    i64 a = SYS(56,-100,"/tmp/data",0102,0600,0,0);
+    i64 b = SYS(56,-100,"/tmp/buffer",0102,0600,0,0);
+    CHECK(a >= 0 && b >= 0);
+    for (int i = 0; i < PAGE; ++i) source[i] = (unsigned char)(i*7+11);
+    CHECK(SYS(64,b,source,PAGE,0,0,0) == PAGE);
+    CHECK(SYS(46,b,2*PAGE,0,0,0,0) == 0);
+    i64 mapping = SYS(222,0,2*PAGE,3,1,b,0); // MAP_SHARED, read/write
+    CHECK(mapping > 0);
+    unsigned char *buf = (unsigned char *)mapping;
+    CHECK(SYS(64,a,buf,PAGE,0,0,0) == PAGE);
+    CHECK(SYS(62,a,0,0,0,0,0) == 0);
+    CHECK(SYS(63,a,buf+PAGE,PAGE,0,0,0) == PAGE);
+    for (int i = 0; i < PAGE; ++i) CHECK(buf[PAGE+i] == source[i]);
+    CHECK(SYS(215,buf,2*PAGE,0,0,0,0) == 0);
+    CHECK(SYS(57,a,0,0,0,0,0) == 0 && SYS(57,b,0,0,0,0,0) == 0);
+    SAY(ARCH " mapped file I/O passed\n");
+}
 void _start(void) {
     int failed = selector();
     tick(9000);
@@ -131,6 +153,7 @@ void _start(void) {
     for (int i = 0; i < 3; i++) step_during_wait(i);
     step_back(0);
     step_back(1);
+    mapped_io();
     SAY(ARCH " wait checks passed\n");
     quit(0);
 }

@@ -803,6 +803,10 @@ fn vfs_realtime_ns() -> Option<u64> {
 
 #[cfg(feature = "la-suite")]
 impl crate::vfs::User for UserMemory {
+    fn independent_ram_buffer(ptr: usize, len: usize, _store: bool) -> bool {
+        suite_vm::independent_ram_buffer(ptr, len)
+    }
+
     fn fsize_limit() -> usize {
         ACTIVE_FSIZE_LIMIT.load(Ordering::Relaxed)
     }
