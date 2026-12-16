@@ -7,6 +7,8 @@ use alloc::collections::VecDeque;
 pub(super) struct Event {
     pub signo: usize,
     pub code: i32,
+    // Scheduler hint only. Never serialized into user siginfo.
+    pub handoff: bool,
     errno: i32,
     // Linux LP64 siginfo union, offset 16. Its largest native member ends
     // at byte 48. The rest of the 128-byte userspace object is padding.
@@ -58,6 +60,7 @@ impl Event {
             } // E2BIG
         }
         Ok(Self {
+            handoff: false,
             signo, // the syscall argument supplies si_signo
             errno: i32::from_ne_bytes(wire[4..8].try_into().unwrap()),
             code,
@@ -143,20 +146,24 @@ impl Pending {
         self.bare &= !bit(signo);
     }
 
-    pub fn push(&mut self, event: Event, room: bool) -> Result<(), isize> {
+    /// Report a newly queued signal, including a newly set bare bit.
+    pub fn push(&mut self, event: Event, room: bool) -> Result<bool, isize> {
         let signo = event.signo;
         let recorded = self.events.iter().any(|e| e.signo == signo);
-        if signo < 32 && (recorded || self.bare & bit(signo) != 0) {
-            return Ok(()); // Standard signals keep the first pending record.
+        let pending = recorded || self.bare & bit(signo) != 0;
+        if signo < 32 && pending {
+            return Ok(false); // Standard signals keep the first pending record.
         }
         if signo != 9 && room && self.events.try_reserve(1).is_ok() {
             self.events.push_back(event);
             self.bare &= !bit(signo);
         } else if signo >= 32 && event.code != 0 {
             return Err(-11); // A queued real-time signal needs its own record.
-        } else if !recorded {
+        } else if !pending {
             self.bare |= bit(signo);
+        } else {
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 }

@@ -316,6 +316,9 @@ impl Tasks<'_> {
             info.write(sig, &mut wire);
             task.push_frame(sig, &wire, action, return_mask)
                 .map_err(|_| 11)?;
+            if task.handoff_signal.take() == Some(sig) {
+                task.handoff_frame = Some(task.context.regs[3]);
+            }
             self.consume_pending(slot, sig);
             self.reset_one_shot(group, sig, action);
         }

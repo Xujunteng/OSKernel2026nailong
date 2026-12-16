@@ -141,6 +141,9 @@ struct Task {
     sid: i32,
     pgid: i32,
     execed: bool,
+    // A directed signal may request one fair turn after its handler.
+    handoff_signal: Option<usize>,
+    handoff_frame: Option<usize>,
     wait_pgid: Option<i32>,
     // Group leader's scheduler gate and last unconsumed job-control transition.
     stopped: bool,
@@ -181,6 +184,8 @@ impl Task {
         sid: 1, // New suite jobs inherit the supervisor’s session and process group.
         pgid: 1,
         execed: false,
+        handoff_signal: None,
+        handoff_frame: None,
         wait_pgid: None,
         stopped: false,
         job_event: None,
@@ -301,6 +306,8 @@ impl Task {
                     self.dumpable = self.credentials.normal_dumpability();
                     fs.descriptors.credentials = self.credentials;
                     self.execed = true;
+                    self.handoff_signal = None;
+                    self.handoff_frame = None;
                     trace_process(format_args!(
                         "exec pid={} parent={} path={:?}",
                         self.id.pid, self.id.parent_pid, exe.path
@@ -1061,6 +1068,8 @@ impl<'a> Tasks<'a> {
             unix_wait: None,
             receive_batch: None,
             signals: self.slots[self.active].signals.fork(),
+            handoff_signal: None,
+            handoff_frame: None,
             stopped: false,
             job_event: None,
             shared_pending: Pending::EMPTY,
@@ -1235,7 +1244,7 @@ impl<'a> Tasks<'a> {
         }
         let sender = self.slots[self.active].group;
         let mut found = false;
-        for group in 0..LIMIT {
+        for group in 0..self.process_end {
             let leader = &self.slots[group];
             if !leader.is_process(group) {
                 continue;
@@ -1253,7 +1262,29 @@ impl<'a> Tasks<'a> {
             if signal == 0 || !leader.state.is_live() {
                 continue;
             }
+            let directed = selector > 0 && group != sender && signal < 32;
+            let notify = directed
+                && leader.state == State::Ready
+                && !leader.stopped
+                && leader.scheduling.priority == 0
+                && self.slots[self.active].scheduling.priority == 0
+                && leader
+                    .signals
+                    .caught_ready(leader.shared_pending.mask)
+                    .is_none();
             self.send_process_signal(group, signal, info)?;
+            if selector > 0 {
+                // A fresh, deliverable handler may be the only way a peer
+                // can make progress. Honour normal queue order and FIFO.
+                let receiver = &self.slots[group];
+                if notify
+                    && receiver.signals.caught_ready(receiver.shared_pending.mask) == Some(signal)
+                {
+                    self.slots[group].handoff_signal = Some(signal);
+                    self.reschedule_after_dispatch = true;
+                }
+                break;
+            }
         }
         if found { Ok(()) } else { Err(-3) } // ESRCH
     }
@@ -1340,9 +1371,11 @@ pub(super) fn run(
     let mut root_session = tasks.slots[0].sid;
     let mut release_detached = false;
     let mut missing = crate::suite::MissingSyscalls::default();
+    let mut after_return = None;
     let mut forked = 0;
     let mut reaped = 0;
     loop {
+        let resumed = after_return.take() == Some(tasks.active);
         let dispatched = matches!(tasks.kernel_slice, Some((slot, _)) if slot == tasks.active);
         tasks.finish_kernel_slice();
         tasks.trim_free_slots();
@@ -1400,6 +1433,12 @@ pub(super) fn run(
             deadline = deadline.min(end);
         }
         let active = tasks.active;
+        // Return to the interrupted code before offering the next turn.
+        // Rotating inside sigreturn would let a sender keep the receiver in
+        // its handler forever. A blocked receiver uses the usual wait path.
+        if resumed && peer.is_some() && tasks.slots[active].scheduling.priority == 0 {
+            tasks.reschedule_after_dispatch = true;
+        }
         let limits = tasks.current_limits();
         UserMemory::set_file_limits(limits.nofile.soft, limits.fsize.soft);
         let stack_limit = limits.stack.soft;
@@ -1746,6 +1785,7 @@ pub(super) fn run(
                     continue;
                 }
                 139 => {
+                    let frame = task.context.regs[3];
                     if task.restore_frame().is_err() {
                         let signal = 11;
                         if tasks.slots[tasks.slots[active].group].id.pid == root.pid {
@@ -1753,6 +1793,10 @@ pub(super) fn run(
                         }
                         tasks.exit_task(active, signal, true, space, fs);
                     } else {
+                        if task.handoff_frame == Some(frame) {
+                            task.handoff_frame = None;
+                            after_return = Some(active);
+                        }
                         continue;
                     }
                 }
