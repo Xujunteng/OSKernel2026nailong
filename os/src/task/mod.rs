@@ -99,7 +99,11 @@ fn requeue_current_and_run_next(enqueue: fn(Arc<TaskControlBlock>)) {
 /// expired deadline returns immediately. The scheduler wakes expired sleepers
 /// before picking the next ready task.
 pub fn sleep_until(deadline: usize) {
-    if crate::timer::get_time() >= deadline {
+    sleep_until_deadline(manager::SleepDeadline::counter(deadline));
+}
+
+fn sleep_until_deadline(deadline: manager::SleepDeadline) {
+    if crate::timer::get_time() >= deadline.ticks {
         return;
     }
     let task = take_current_task().expect("sleep requires a running task");
@@ -107,7 +111,7 @@ pub fn sleep_until(deadline: usize) {
     inner.task_status = TaskStatus::Sleeping;
     let context = &mut inner.task_cx as *mut TaskContext;
     drop(inner);
-    manager::sleep_task(deadline, task);
+    manager::park_until(deadline, task);
     // SAFETY: the sleep queue keeps the task and its saved context alive.
     unsafe { schedule(context) };
 }

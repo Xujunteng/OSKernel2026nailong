@@ -5,7 +5,7 @@
 #[path = "linux_timex.rs"]
 mod timex;
 #[cfg(any(target_arch = "riscv64", test))]
-pub(crate) use timex::{discipline, tai};
+pub(crate) use timex::{counter_delay, discipline, tai};
 
 // LA already disciplines the raw RTC and reprojects absolute waits in
 // la_timex. Apply only the explicit clock_settime offset at this layer.
@@ -82,6 +82,7 @@ mod tests {
         assert_eq!(query(0, usize::MAX), -14);
         assert_eq!(query(0, 1), 5);
         assert_eq!(tai(23), 23);
+        assert_eq!(counter_delay(23), 23);
     }
 
     #[test]

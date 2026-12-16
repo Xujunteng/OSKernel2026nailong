@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Freestanding LA guest on a synthetic disk. No libc or contest files.
+// Freestanding LA/RV guest on a synthetic disk. No libc or contest files.
+#ifdef __riscv
+#define TRAP "ecall"
+#define ARCH "RV"
+#else
+#define TRAP "syscall 0"
+#define ARCH "LA"
+#endif
 typedef long i64;
 typedef struct { i64 sec, ns; } Time;
 static i64 call(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
     register i64 x0 asm("a0") = a, x1 asm("a1") = b, x2 asm("a2") = c;
     register i64 x3 asm("a3") = d, x4 asm("a4") = e, x5 asm("a5") = f;
     register i64 nr asm("a7") = n;
-    asm volatile("syscall 0" : "+r"(x0) : "r"(nr), "r"(x1), "r"(x2),
+    asm volatile(TRAP : "+r"(x0) : "r"(nr), "r"(x1), "r"(x2),
                  "r"(x3), "r"(x4), "r"(x5) : "memory");
     return x0;
 }
@@ -98,6 +105,22 @@ static void step_during_wait(int kind) {
     }
     reap(child);
 }
+// Moving realtime back must not consume an absolute timeout at the old
+// monotonic projection. An early removal would also lose a futex wakeup.
+static void step_back(int futex) {
+    i64 child = SYS(220,17,0,0,0,0,0);
+    CHECK(child >= 0);
+    if (!child) {
+        pause_ms(40);
+        Time past = split(now(0) - 200000000L);
+        CHECK(SYS(112,0,&past,0,0,0,0) == 0);
+        quit(0);
+    }
+    i64 start = now(1);
+    CHECK(absolute_wait(futex, 250000000L) == 0);
+    CHECK(now(1) - start >= 400000000L);
+    reap(child);
+}
 void _start(void) {
     int failed = selector();
     tick(9000);
@@ -106,6 +129,8 @@ void _start(void) {
     tick(10000);
     if (failed) quit(1);
     for (int i = 0; i < 3; i++) step_during_wait(i);
-    SAY("LA wait checks passed\n");
+    step_back(0);
+    step_back(1);
+    SAY(ARCH " wait checks passed\n");
     quit(0);
 }

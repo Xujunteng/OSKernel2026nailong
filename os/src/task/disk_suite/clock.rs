@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! RV disk-suite clocks and interruptible, tick-rounded Linux sleeps.
 
+use super::super::manager::{self, SleepDeadline};
 use super::{RUN, current_task, signals};
 use crate::{disk, linux_sleep, timer};
 use core::time::Duration;
@@ -49,6 +50,7 @@ pub(crate) fn set(clock: i32, addr: usize) -> isize {
         disk::load_user_bytes,
     );
     if result == 0 {
+        manager::rearm_realtime();
         super::itimer::rearm_posix();
     }
     result
@@ -76,6 +78,7 @@ pub(crate) fn discipline(id: usize, args: [usize; 6]) -> isize {
         },
     );
     if result >= 0 {
+        manager::rearm_realtime();
         super::itimer::rearm_posix();
     }
     result
@@ -127,16 +130,17 @@ pub(super) enum Timeout {
 }
 
 impl Timeout {
-    pub(super) fn deadline(self, request: usize) -> Result<usize, isize> {
-        let mut value = linux_sleep::read_timespec(request, disk::load_user_bytes)?;
+    pub(super) fn deadline(self, request: usize) -> Result<SleepDeadline, isize> {
+        let value = linux_sleep::read_timespec(request, disk::load_user_bytes)?;
         if matches!(self, Self::AbsoluteRealtime) {
-            value = value.saturating_sub(Duration::from_nanos(timer::realtime_ns()));
+            let ns = u64::try_from(value.as_nanos()).unwrap_or(u64::MAX);
+            return Ok(SleepDeadline::realtime(ns));
         }
         let ticks = linux_sleep::ticks(value, timer::frequency() as u64)? as usize;
-        Ok(match self {
+        Ok(SleepDeadline::counter(match self {
             Self::AbsoluteMonotonic => ticks,
             _ => timer::get_time().saturating_add(ticks),
-        })
+        }))
     }
 }
 
@@ -156,27 +160,28 @@ pub(crate) fn sleep(clock: i32, flags: usize, request: usize, remaining: usize) 
     };
     let start = timer::get_time();
     let hz = timer::frequency() as u64;
-    let deadline = match timeout.deadline(request) {
+    let mut deadline = match timeout.deadline(request) {
         Ok(end) => end,
         Err(errno) => return errno,
     };
     let woke = loop {
         let now = timer::get_time();
-        if now >= deadline {
+        deadline.refresh(now);
+        if now >= deadline.ticks {
             break now;
         }
         if signals::current_has_deliverable() {
             if !absolute
                 && remaining != 0
-                && let Err(errno) = write_timespec(remaining, tick_time(deadline - now, hz))
+                && let Err(errno) = write_timespec(remaining, tick_time(deadline.ticks - now, hz))
             {
                 return errno;
             }
             return -4; // EINTR; Linux never automatically restarts nanosleep.
         }
-        crate::task::sleep_until(deadline);
+        crate::task::sleep_until_deadline(deadline);
     };
     let pid = current_task().expect("resumed suite process").getpid();
-    RUN.exclusive_access().last_sleep = Some((pid, start, deadline, woke));
+    RUN.exclusive_access().last_sleep = Some((pid, start, deadline.ticks, woke));
     0
 }

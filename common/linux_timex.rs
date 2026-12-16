@@ -87,6 +87,22 @@ impl Clock {
 
     // Return adjusted time and the two unapplied corrections, all in ns.
     // Rate changes are anchored at the update instant, not at UNIX epoch.
+    fn rate_delta(&self) -> i64 {
+        (self.tick.load(Relaxed) - US_PER_TICK) * (100 << 16) + self.freq.load(Relaxed)
+    }
+
+    // Project an absolute wall interval onto the monotonic counter. Both
+    // positive slews may contribute up to 500 ppm. The queue rechecks the
+    // wall target before waking even if either slew ends during the wait.
+    fn counter_delay(&self, ns: u64) -> u64 {
+        const UNIT: i64 = 1_000_000 << 16;
+        let slews =
+            i64::from(self.single.load(Relaxed) > 0) + i64::from(self.phase.load(Relaxed) > 0);
+        let rate = UNIT + self.rate_delta() + slews * (500 << 16);
+        let delay = (u128::from(ns) * UNIT as u128).div_ceil(rate as u128);
+        u64::try_from(delay).unwrap_or(u64::MAX)
+    }
+
     fn sample(&self, raw: u64) -> (u64, i64, i64) {
         let base = raw.saturating_add_signed(self.offset.load(Relaxed));
         let epoch = self.epoch.load(Relaxed);
@@ -94,7 +110,7 @@ impl Clock {
             return (base, 0, 0);
         }
         let elapsed = raw.saturating_sub(epoch);
-        let ppm = (self.tick.load(Relaxed) - US_PER_TICK) * (100 << 16) + self.freq.load(Relaxed);
+        let ppm = self.rate_delta();
         let drift = (i128::from(elapsed) * i128::from(ppm) / (1_000_000 << 16)) as i64;
         let single = self.single.load(Relaxed);
         let phase = self.phase.load(Relaxed);
@@ -254,6 +270,10 @@ pub(super) fn adjust(raw: u64) -> u64 {
     CLOCK.sample(raw).0
 }
 
+pub(crate) fn counter_delay(ns: u64) -> u64 {
+    CLOCK.counter_delay(ns)
+}
+
 pub(crate) fn tai(wall: u64) -> u64 {
     wall.saturating_add((CLOCK.tai.load(Relaxed) * NS) as u64)
 }
@@ -305,6 +325,21 @@ mod tests {
             Ok(())
         })?;
         Ok(out)
+    }
+
+    #[test]
+    fn wall_waits_track_both_rate_limits_without_overflow() {
+        let c = Clock::new();
+        let mut tx = request(TICK);
+        assert_eq!(c.counter_delay(0), 0);
+        assert_eq!(c.counter_delay(1), 1);
+        tx.put(11, 9_000);
+        run(&c, &tx, 1, true).unwrap();
+        assert_eq!(c.counter_delay(900_000_000), 1_000_000_000);
+        assert_eq!(c.counter_delay(u64::MAX), u64::MAX);
+        tx.put(11, 11_000);
+        run(&c, &tx, 2, true).unwrap();
+        assert_eq!(c.counter_delay(1_100_000_000), 1_000_000_000);
     }
 
     #[test]
