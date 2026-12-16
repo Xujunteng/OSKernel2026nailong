@@ -407,6 +407,8 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                 FILES.exclusive_access().cancel_record_lock_wait(tid);
             } else if id == 56 {
                 cancel_fifo_open(tid);
+            } else if matches!(id, 63 | 65 | 67 | 69 | 286) {
+                FILES.exclusive_access().cancel_fanotify_read(tid);
             }
             // trap return decides between restarting this transfer and EINTR
             // according to the action of the signal actually delivered.

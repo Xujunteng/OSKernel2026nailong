@@ -178,3 +178,39 @@ echo "$work"
 `make test` 返回 2。Rust 123 项通过。Python 124 项中 121 项通过，test_build 中过滤隐藏文件、修改链接入口、并行双架构三项均在首轮冷构建触发 120 秒超时。原顺序复跑后，另用 `CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_OPT_LEVEL=1 make test` 诊断，结果相同。此设置只用于该次宿主测试。恢复默认构建后再核对两份 ELF 摘要，均与测试前一致。
 
 另行测量默认构建，未改测试限时。使用 tests/support.py 的 copy_build_tree 在独立临时目录复制源码，移除隐藏项，用空 Cargo 缓存并配置 aliyun 替换源。默认 `make all` 用时 162.158 秒，双架构入口和目标文件内容正确。移除两份发布文件后的第二次 `make all` 用时 0.533 秒，产物与首次相同。仅在该临时目录把 RV 链接入口从 0x80200000 改为 0x80400000，增量 `make -j2 all` 用时 32.903 秒，RV 入口随之变化，LA 入口保持 0x200000。该诊断没有让三项限时测试通过。
+
+## 12 月 16 日第四轮 · LA glibc LTP 通知与进程回收
+
+沿用上文的分组命令、默认时钟和组内顺序。基线为 `b2bfb36`，候选只读副本来自同一个 pre-20250615 原盘。QEMU 9.2.1、单核 1 GiB、单任务基础预算 12 秒、整组 430 秒均保持不变。下文的整组数据来自原版脚本。另在独立副本缩小脚本循环做定向复现，两类记录分别保存。
+
+- [fanotify07](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/fanotify/fanotify07.c) 由 16 个子进程并发读文件。此前父进程一直等待权限事件。现在共享 VFS 在普通文件读和向量读的首次实际传输前检查 FAN_ACCESS_PERM，保存组、线程及打开文件的对应关系。收到有效答复后再传输或返回 EPERM。关闭组释放未答复的读者，已明确拒绝的结果仍然生效。事件 fd 本身不递归触发权限请求。
+- [fanotify12](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/fanotify/fanotify12.c) 原先等不到可执行文件的打开事件。现在在提交执行映像时，对主程序和已记录的解释器用 FAN_OPEN 和 FAN_OPEN_EXEC 的组合掩码匹配监听和忽略标记。查询路径和准备 ELF 不会重复发事件。这里没有实现打开前的 FAN_OPEN_PERM、FAN_OPEN_EXEC_PERM 仲裁，也没有覆盖所有 Linux fanotify 扩展。
+- [epoll-ltp](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/epoll/epoll-ltp.c) 的控制操作在子进程里逐组执行。LA fork 复制稠密页占用位图，逐页维护物理引用和 COW。退出最后一个地址空间使用者时，直接清空页表根并回收引用，重新进入用户态前重建映射。完整私有页按 8 个字一组复制。跟踪计时和预测写入页的试验均未进入提交。
+
+| 原版脚本用例 | 上版秒 / 退出码 | 本轮秒 / 退出码 | 本轮 Summary passed |
+| --- | ---: | ---: | ---: |
+| fanotify07 | 12.042 / 137 | 1.167 / 0 | 2 |
+| fanotify12 | 12.039 / 137 | 0.681 / 0 | 10 |
+| epoll-ltp | 12.022 / 137 | 12.021 / 137 | 0 |
+| copy_file_range01 | 5.578 / 0 | 5.235 / 0 | 6 |
+| cp_tests.sh | 9.812 / 0 | 10.386 / 0 | 10 |
+
+| glibc LTP | 有退出码的不同用例 | 有通过子项的用例 | Summary passed | 干净通过子项 | 超时事件 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| b2bfb36 | 534 | 209 | 1383 | 1375 | 18 |
+| 本轮 | 552 | 222 | 1424 | 1416 | 16 |
+
+上版有干净通过子项的 204 个用例全部保留，逐项数量未下降。新增 41 个干净通过子项，其中 12 个来自两个 fanotify 用例，另外 29 个来自在限时内继续跑到的 flock 和 fork 用例。进度会随宿主负载改变。整组到 fork_exec_loop 触及预算，没有 END 标记，QEMU 退出 0。本地统计不代表正式得分。
+
+epoll-ltp 的 33 条创建检查通过，控制操作仍超时，不将前面的打印计入通过数。同样三例的定向副本中，脚本总 fork 次数从 5328 到 5866，包含外层脚本和其他两例，不能当作已完成的 epoll_ctl 数量。单独的 epoll_ctl01 至 05 均退出 0，epoll_pwait03 两版均有 11 个睡眠过长的失败，退出 1。后续优先检查子进程缺页、地址空间切换和等待定时精度。
+
+宿主 `tests/ext4_host.rs` 单线程 182 项通过。新增回归覆盖重试去重、拒绝后关闭、未答复关闭、多个监听组、向量读、取消等待及执行通知掩码。两架构官方特性 Clippy 和 `make fmt` 均通过，按 rustfmt 规范化了同一 procfs 文件原有的匹配式换行。上一轮 `make test` 的 3 个冷构建超时仍为已知问题，本轮未重跑该全量入口。
+
+`make all` 双架构 locked/offline 构建成功，LA 产物与定向和整组实测 ELF 逐字节一致。RV 使用默认构建产物，在 RV 只读盘副本上只枚举 glibc fanotify07 和 fanotify12，原 ELF 已逐字节核对。QEMU 9.2.1，串口 OpenSBI v1.7，两例分别通过 2、10 项，均退出 0，脚本和 QEMU 退出 0。RV 未跑整组。
+
+| 构建产物 | SHA-256 |
+| --- | --- |
+| kernel-la | `865267f219441ba64c21788fdee019e72f4229809fec4a0bb7fa795afb232b20` |
+| kernel-rv | `f56ed12199c20d502ccbaed0658802e4dfb5cc57531539857b87adf65bba407a` |
+
+`python3 scripts/test-a-la-vm-phases.py --output "$work/vm"` 独立用户态探针通过，覆盖私有页、fork 写时复制和解除映射。LA MM 宿主测试 3 项、LTP 日志统计单元测试 3 项均通过。

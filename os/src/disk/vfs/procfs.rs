@@ -1040,18 +1040,8 @@ impl Processes {
             &text[..len]
         } else if matches!(
             inode,
-            ROOT | SYS
-                | KERNEL
-                | FS
-                | VM
-                | INOTIFY_DIR
-                | LO..=NET
-                | BOOT
-                | SYSFS_ROOT
-                | SYSFS_BLOCK
-                | LIB_DIR
-                | LIB_MODULES
-                | LIB_MODULES_REL
+            ROOT | SYS | KERNEL | FS | VM | INOTIFY_DIR | LO
+                ..=NET | BOOT | SYSFS_ROOT | SYSFS_BLOCK | LIB_DIR | LIB_MODULES | LIB_MODULES_REL
         ) || sysfs_loop_dir_index(inode).is_some()
         {
             return Err(EISDIR);
@@ -2172,6 +2162,10 @@ impl FileState {
         interpreter: Option<ExecIdentity>,
     ) {
         let slot = self.active;
+        self.fanotify_exec(&identity);
+        if let Some(loader) = &interpreter {
+            self.fanotify_exec(loader);
+        }
         let old = self.proc.drop_executable(slot);
         self.proc.images[slot].exe = Some(identity);
         self.proc.images[slot].interpreter = interpreter;

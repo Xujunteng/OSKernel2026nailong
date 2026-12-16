@@ -73,14 +73,17 @@ impl SuiteFiles<'_, '_> {
 #[cfg(feature = "la-suite")]
 unsafe fn copy_private_page(source: *const u8, target: *mut u8) {
     debug_assert!(source.cast::<u64>().is_aligned() && target.cast::<u64>().is_aligned());
-    for i in 0..PAGE_SIZE / 8 {
-        // SAFETY: both full pages are pinned, aligned and non-overlapping.
-        // Keep the word stores explicit so this cannot turn back into memcpy.
-        unsafe {
-            target
-                .cast::<u64>()
-                .add(i)
-                .write_volatile(source.cast::<u64>().add(i).read());
+    // Copy a cache line per outer iteration on aligned full pages.
+    for first in (0..PAGE_SIZE / 8).step_by(8) {
+        for i in first..first + 8 {
+            // SAFETY: both full pages are pinned, aligned and non-overlapping.
+            // Keep the word stores explicit so this cannot turn back into memcpy.
+            unsafe {
+                target
+                    .cast::<u64>()
+                    .add(i)
+                    .write_volatile(source.cast::<u64>().add(i).read());
+            }
         }
     }
 }

@@ -1901,6 +1901,7 @@ impl FileState {
             let nonotify = file.nonotify;
             let locked = file.advisory_lock != AdvisoryLock::Unlocked;
             let leased = self.leases.release_slot(slot);
+            self.cancel_fanotify_slot(slot);
             self.dnotifies.remove_slot(slot);
             self.epolls.get_mut().remove_open_slot(slot);
             if let Object::Node(inode) = object
@@ -4924,7 +4925,7 @@ impl FileState {
         write: bool,
         offset: Option<i64>,
     ) -> IoResult {
-        self.io_with_append::<U, R>(fs, fd, ptr, len, write, offset, false)
+        self.io_with_append::<U, R>(fs, fd, ptr, len, write, offset, false, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4937,6 +4938,7 @@ impl FileState {
         write: bool,
         offset: Option<i64>,
         force_append: bool,
+        first_chunk: bool,
     ) -> IoResult {
         let (slot, file) = self.open_file(fd)?;
         if file.flags & O_PATH != 0
@@ -5051,6 +5053,9 @@ impl FileState {
             {
                 return Err(EROFS.into());
             }
+            if first_chunk && !write && !file.nonotify {
+                self.fanotify_access(slot, inode)?;
+            }
             let count = self.transfer_file::<U, R>(fs, inode, position, ptr, len, write)?;
             if !write {
                 self.file_accessed::<U>(file, inode, false);
@@ -5139,6 +5144,9 @@ impl FileState {
             }
             Object::Fanotify(index) if offset.is_none() && !write => {
                 return self.read_fanotify::<U>(index, nonblock, ptr, len);
+            }
+            Object::Fanotify(index) if offset.is_none() => {
+                return self.fanotify_reply::<U>(index, ptr, len);
             }
             Object::Fanotify(_) => {
                 return Err((if offset.is_some() { ESPIPE } else { EINVAL }).into());
@@ -5593,7 +5601,16 @@ impl FileState {
                 },
                 None => None,
             };
-            match self.io_with_append::<U, R>(fs, fd, base, len, write, position, force_append) {
+            match self.io_with_append::<U, R>(
+                fs,
+                fd,
+                base,
+                len,
+                write,
+                position,
+                force_append,
+                total == 0,
+            ) {
                 Ok(count) => {
                     total += count;
                     if count < len || total == MAX_RW_COUNT {

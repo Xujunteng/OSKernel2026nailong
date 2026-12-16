@@ -9922,6 +9922,166 @@ fn issue80_running_executable_write_protection() {
 }
 
 #[test]
+fn fanotify_access_waits_for_listener_and_cancels_on_close() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($id:expr, $a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    HostUser::store(8, b"/tmp/permission\0").unwrap();
+    HostUser::store(40, b"ab").unwrap();
+    let fd = call!(56, [cwd, 8, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call!(64, [fd, 40, 2, 0, 0, 0]), 2);
+    assert_eq!(call!(62, [fd, 0, 0, 0, 0, 0]), 0);
+    f.fork_process(10, 11).unwrap();
+    f.select_process(10).unwrap();
+    for answer in [2u32, 1, 0] {
+        f.select_process(10).unwrap();
+        let fan = call!(262, [6, 0, 0, 0, 0, 0]) as usize;
+        assert_eq!(call!(263, [fan, 1, 0x20000, cwd, 8, 0]), 0);
+        f.select_process(11).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                f.syscall_may_block::<HostUser, _>(&mut fs, 63, [fd, 80, 1, 0, 0, 0], 11),
+                None
+            );
+        }
+        f.select_process(10).unwrap();
+        assert_eq!(call!(63, [fan, 128, 48, 0, 0, 0]), 24);
+        let event_fd = USER.with_borrow(|m| {
+            assert_eq!(u64::from_le_bytes(m[136..144].try_into().unwrap()), 0x20000);
+            assert_eq!(i32::from_le_bytes(m[148..152].try_into().unwrap()), 11);
+            i32::from_le_bytes(m[144..148].try_into().unwrap()) as usize
+        });
+        assert_eq!(call!(63, [event_fd, 88, 1, 0, 0, 0]), 1);
+        assert_eq!(call!(63, [fan, 192, 24, 0, 0, 0]), -11);
+        HostUser::store(148, &3u32.to_le_bytes()).unwrap();
+        assert_eq!(call!(64, [fan, 144, 8, 0, 0, 0]), -22);
+        if answer != 0 {
+            HostUser::store(148, &answer.to_le_bytes()).unwrap();
+            assert_eq!(call!(64, [fan, 144, 8, 0, 0, 0]), 8);
+            assert_eq!(call!(64, [fan, 144, 8, 0, 0, 0]), -2);
+        }
+        assert_eq!(call!(57, [event_fd, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call!(57, [fan, 0, 0, 0, 0, 0]), 0);
+        f.select_process(11).unwrap();
+        assert_eq!(
+            call!(63, [fd, 80, 1, 0, 0, 0]),
+            if answer == 2 { -1 } else { 1 }
+        );
+        if answer != 2 {
+            USER.with_borrow(|m| assert_eq!(m[80], if answer == 1 { b'a' } else { b'b' }));
+        }
+    }
+}
+
+#[test]
+fn fanotify_readv_needs_every_group_once_and_cancel_removes_waits() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($id:expr, $a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    HostUser::store(8, b"/tmp/readv\0").unwrap();
+    HostUser::store(40, b"ab").unwrap();
+    let fd = call!(56, [cwd, 8, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call!(64, [fd, 40, 2, 0, 0, 0]), 2);
+    assert_eq!(call!(62, [fd, 0, 0, 0, 0, 0]), 0);
+    f.fork_process(10, 11).unwrap();
+    f.select_process(10).unwrap();
+    let groups = [0, 1].map(|_| {
+        let fan = call!(262, [6, 0, 0, 0, 0, 0]) as usize;
+        assert_eq!(call!(263, [fan, 1, 0x20000, cwd, 8, 0]), 0);
+        fan
+    });
+    for (index, value) in [80u64, 1, 88, 1].into_iter().enumerate() {
+        HostUser::store(256 + 8 * index, &value.to_le_bytes()).unwrap();
+    }
+    let args = [fd, 256, 2, 0, 0, 0];
+    f.select_process(11).unwrap();
+    assert_eq!(
+        f.syscall_may_block::<HostUser, _>(&mut fs, 65, args, 11),
+        None
+    );
+    f.cancel_fanotify_read(11);
+    f.select_process(10).unwrap();
+    for fan in groups {
+        assert_eq!(call!(63, [fan, 128, 24, 0, 0, 0]), -11);
+    }
+    for fan in groups {
+        f.select_process(11).unwrap();
+        assert_eq!(
+            f.syscall_may_block::<HostUser, _>(&mut fs, 65, args, 11),
+            None
+        );
+        f.select_process(10).unwrap();
+        assert_eq!(call!(63, [fan, 128, 24, 0, 0, 0]), 24);
+        let event_fd =
+            USER.with_borrow(|m| i32::from_le_bytes(m[144..148].try_into().unwrap()) as usize);
+        HostUser::store(148, &1u32.to_le_bytes()).unwrap();
+        assert_eq!(call!(64, [fan, 144, 8, 0, 0, 0]), 8);
+        assert_eq!(call!(57, [event_fd, 0, 0, 0, 0, 0]), 0);
+    }
+    f.select_process(11).unwrap();
+    assert_eq!(call!(65, args), 2);
+    USER.with_borrow(|m| assert_eq!((m[80], m[88]), (b'a', b'b')));
+    f.select_process(10).unwrap();
+    for fan in groups {
+        assert_eq!(call!(63, [fan, 128, 24, 0, 0, 0]), -11);
+    }
+}
+
+#[test]
+fn fanotify_exec_combines_open_and_exec_but_respects_ignored_masks() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($id:expr, $a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    HostUser::store(8, b"/tmp/prog\0").unwrap();
+    let fd = call!(56, [cwd, 8, 0o101, 0o755, 0, 0]) as usize;
+    assert_eq!(call!(57, [fd, 0, 0, 0, 0, 0]), 0);
+    let fan = call!(262, [2, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(call!(263, [fan, 1, 0x1020, cwd, 8, 0]), 0);
+    let exe = f.exec_identity(&mut fs, "/tmp/prog").unwrap();
+    assert_eq!(call!(63, [fan, 128, 48, 0, 0, 0]), -11);
+    for expected in [0x1020u64, 0x20] {
+        f.set_exec_identity(exe, None);
+        assert_eq!(call!(63, [fan, 128, 48, 0, 0, 0]), 24);
+        let event_fd = USER.with_borrow(|m| {
+            assert_eq!(
+                u64::from_le_bytes(m[136..144].try_into().unwrap()),
+                expected
+            );
+            i32::from_le_bytes(m[144..148].try_into().unwrap()) as usize
+        });
+        assert_eq!(call!(57, [event_fd, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call!(263, [fan, 0x21, 0x1000, cwd, 8, 0]), 0);
+    }
+}
+
+#[test]
 fn stage3_fanotify_init_mark_read_and_errors() {
     use vfs::User;
     let mut image = sample();

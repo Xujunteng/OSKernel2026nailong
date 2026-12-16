@@ -1140,9 +1140,16 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
                 }
                 _ => {}
             }
-            vm.pages[child].set(index, slot);
+            // Dense pages retain the same occupancy even where COW
+            // replaces a frame. Sparse pages still need their own insertion.
+            if index < ARENA_PAGES {
+                vm.pages[child].slots[index] = slot;
+            } else {
+                vm.pages[child].set(index, slot);
+            }
         };
         let resident = vm.pages[parent].resident;
+        vm.pages[child].resident = resident;
         for index in resident.indices() {
             copy_page(vm, index);
         }
@@ -1198,7 +1205,11 @@ pub(super) fn invalidate_file(identity: u64, first: usize, space: &mut AddressSp
 
 pub(super) fn exit(space: &mut AddressSpace<'_>, files: &mut FileState) {
     with_vm(|vm| {
-        vm.pages[vm.active].detach(space);
+        // No surviving task shares this address space. Retire the root
+        // once instead of walking every file reservation (including those
+        // without a leaf). Exec and switch rebuild the next image before
+        // PLV3 entry. Discard still drops every frame and file reference.
+        space.clear();
         vm.discard(vm.active, files);
     });
 }
