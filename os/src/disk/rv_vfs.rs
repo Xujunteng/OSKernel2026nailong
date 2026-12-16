@@ -178,7 +178,7 @@ pub(crate) fn discard_file_waiters() {
 }
 
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
-    if matches!(id, 63..=66 | 198 | 200..=210 | 242)
+    if matches!(id, 63..=66 | 198 | 200..=212 | 242 | 243 | 269)
         && let Some(value) = socket_call(id, args)
     {
         return Some(value);
@@ -345,6 +345,7 @@ fn deliver_pending_signals() {
 
 fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     let mut unix_wait = None;
+    let mut batch_end = None;
     let lock_wait = id == 25 && is_blocking_record_lock(args[1] as u32);
     // Regular-file writes and truncates may queue SIGXFSZ for the caller.
     let tid = crate::task::current_task().unwrap().getpid();
@@ -403,7 +404,14 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
         }
         if let Some(value) = result {
             // sendto(MSG_NOSIGNAL) returns EPIPE without raising SIGPIPE.
-            if value == EPIPE && (id != 206 || args[3] & 0x4000 == 0) {
+            if value == EPIPE
+                && match id {
+                    206 => args[3] & 0x4000 == 0,
+                    269 => args[3] & 0x4000 == 0,
+                    211 => args[2] & 0x4000 == 0,
+                    _ => true,
+                }
+            {
                 signals::broken_pipe();
             }
             return Ok(value);
@@ -424,7 +432,19 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
             let ticks = (u128::from(rem_ns) * timer::frequency() as u128).div_ceil(1_000_000_000);
             (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize
         });
-        park_file_waiter(after, wake_at, interest);
+        if id == 243 && args[4] != 0 {
+            if batch_end.is_none()
+                && let Some(t) = FileState::poll_timeout::<UserMemory>(args[4])?
+            {
+                let ticks = (t.as_nanos() * timer::frequency() as u128).div_ceil(1_000_000_000);
+                batch_end =
+                    Some((timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize);
+            }
+            if batch_end.is_some_and(|end| timer::get_time() >= end) {
+                return Err(-11);
+            }
+        }
+        park_file_waiter(after, batch_end.or(wake_at), interest);
     }
 }
 
@@ -485,6 +505,19 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
         };
         match attempt {
             Attempt::Done(count) => return Some(count as isize),
+            Attempt::Batch(n, datagrams) => {
+                let mut pressure = false;
+                for sent in datagrams {
+                    if let Some(receiver) = sent.readable {
+                        UDP_READERS.wake_matching(|id| *id == receiver);
+                    }
+                    pressure |= sent.pressure;
+                }
+                if pressure {
+                    task::suspend_current_and_run_next();
+                }
+                return Some(n as isize);
+            }
             Attempt::Datagram(sent) => {
                 if let Some(receiver) = sent.readable {
                     UDP_READERS.wake_matching(|id| *id == receiver);
@@ -523,7 +556,9 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                 }
                 expected = Some(socket);
                 let next = network_deadline(deadline);
-                if matches!(id, 63 | 65 | 207) && crate::ipv4::udp::queued(socket).is_some() {
+                if matches!(id, 63 | 65 | 207 | 212 | 243)
+                    && crate::ipv4::udp::queued(socket).is_some()
+                {
                     // Keep the bounded wake for wire traffic, close and signals.
                     UDP_READERS.park_with_interest(socket, Some(next), || {
                         crate::ipv4::udp::queued(socket) == Some(false)

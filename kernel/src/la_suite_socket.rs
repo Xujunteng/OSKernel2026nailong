@@ -7,6 +7,7 @@ pub(super) enum Step {
     Complete,
     Blocked,
     Datagram(crate::ipv4::udp::Sent),
+    Batch(alloc::vec::Vec<crate::ipv4::udp::Sent>),
 }
 
 impl super::Tasks<'_> {
@@ -17,7 +18,7 @@ impl super::Tasks<'_> {
             // restartable. Match the interrupted PC/SP as well as the socket.
             if matches!(task.state, State::Sleeping(_))
                 && task.retrying_socket()
-                && matches!(task.context.regs[11], 63 | 65 | 207)
+                && matches!(task.context.regs[11], 63 | 65 | 207 | 212 | 243)
                 && task.socket_wait.is_some_and(|w| w.socket == receiver)
             {
                 task.make_ready();
@@ -50,7 +51,7 @@ impl Task {
         hz: u64,
         tgid: usize,
     ) -> Option<Step> {
-        if !matches!(call, 63..=66 | 198 | 200..=210 | 242) {
+        if !matches!(call, 63..=66 | 198 | 200..=212 | 242 | 243 | 269) {
             return None;
         }
         let previous = if self.retrying_socket() {
@@ -62,6 +63,10 @@ impl Task {
         match result {
             Ok(None) => return None,
             Ok(Some(Attempt::Done(n))) => self.complete_syscall(n as isize),
+            Ok(Some(Attempt::Batch(n, datagrams))) => {
+                self.complete_syscall(n as isize);
+                return Some(Step::Batch(datagrams));
+            }
             Ok(Some(Attempt::Datagram(sent))) => {
                 self.complete_syscall(sent.bytes as isize);
                 return Some(Step::Datagram(sent));
@@ -74,7 +79,12 @@ impl Task {
                 return Some(Step::Blocked);
             }
             Err(errno) => {
-                if errno == -32 && (call != 206 || args[3] & 0x4000 == 0) {
+                let flags = match call {
+                    206 | 269 => args[3],
+                    211 => args[2], // sendmsg
+                    _ => 0,
+                };
+                if errno == -32 && flags & 0x4000 == 0 {
                     let _ = self
                         .signals
                         .send(13, super::SignalInfo::process(tgid), true);

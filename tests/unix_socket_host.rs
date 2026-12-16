@@ -7,13 +7,16 @@ const AF_UNIX: usize = 1;
 const AF_INET: usize = 2;
 const SOCK_STREAM: usize = 1;
 const SOCK_DGRAM: usize = 2;
+const SOCK_SEQPACKET: usize = 5;
 const NONBLOCK: usize = 0o4000;
 const CLOEXEC: usize = 0o2000000;
 const MSG_PEEK: usize = 2;
 const MSG_TRUNC: usize = 0x20;
 const MSG_DONTWAIT: usize = 0x40;
 const MSG_NOSIGNAL: usize = 0x4000;
+const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
 const EAGAIN: isize = -11;
+const EFAULT: isize = -14;
 const POLLIN: u16 = 1;
 const POLLOUT: u16 = 4;
 const POLLHUP: u16 = 0x10;
@@ -26,6 +29,8 @@ const POLLFD: usize = 64;
 const TIMEOUT: usize = 80;
 const TX: usize = 128;
 const RX: usize = 256;
+const MSG: usize = 768;
+const CONTROL: usize = 896;
 
 fn load<const N: usize>(addr: usize) -> [u8; N] {
     let mut bytes = [0; N];
@@ -295,6 +300,119 @@ fn datagram_vector_io_transfers_one_record_per_call() {
         assert_eq!(&load::<6>(RX), b"ab..cd");
         assert_eq!(v.call(63, [b, RX, 8, 0, 0, 0]), 1);
         assert_eq!(&load::<1>(RX), b"!");
+    });
+}
+
+// A Linux LP64 msghdr followed immediately by its iovec array.
+fn msghdr(iov: &[[usize; 2]], control: usize, len: usize) {
+    let header = [0, 0, MSG + 56, iov.len(), control, len, 0];
+    for (i, &field) in header.iter().chain(iov.as_flattened()).enumerate() {
+        HostUser::store(MSG + 8 * i, &(field as u64).to_ne_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn message_vectors_preserve_records_and_leave_no_prefix_on_fault() {
+    for kind in [SOCK_DGRAM, SOCK_SEQPACKET] {
+        with_vfs(|v| {
+            let [a, b] = v.pair(kind);
+            let send = [a, MSG, 0, 0, 0, 0];
+            let recv = [b, MSG, 0, 0, 0, 0];
+            HostUser::store(TX, b"ab__cde!").unwrap();
+            HostUser::store(RX, b"........").unwrap();
+            msghdr(&[[TX, 2], [1023, 3]], 0, 0);
+            assert_eq!(v.call(211, send), EFAULT);
+            let scatter = [[RX, 1], [RX + 3, 5]];
+            msghdr(&scatter, 0, 0);
+            let before = load::<56>(MSG);
+            assert_eq!(v.call(212, [b, MSG, MSG_DONTWAIT, 0, 0, 0]), EAGAIN);
+            assert_eq!(v.attempt(212, recv), None);
+            assert_eq!(load::<56>(MSG), before);
+            assert_eq!(&load::<8>(RX), b"........");
+
+            msghdr(&[[TX, 2], [TX + 4, 3]], 0, 0);
+            assert_eq!(v.call(211, send), 5);
+            assert_eq!(v.call(64, [a, TX + 7, 1, 0, 0, 0]), 1);
+            msghdr(&scatter, 0, 0);
+            assert_eq!(v.call(212, recv), 5);
+            assert_eq!(&load::<8>(RX), b"a..bcde.");
+            assert_eq!(v.call(212, recv), 1);
+            assert_eq!(&load::<1>(RX), b"!");
+        });
+    }
+}
+
+// One SCM_RIGHTS writer. A nonblocking read distinguishes a live reference
+// (EAGAIN) from the last close (EOF), even if the fd number gets reused.
+fn writer_message(v: &mut Vfs<'_, '_>) -> [usize; 2] {
+    assert_eq!(v.call(59, [PAIR, NONBLOCK, 0, 0, 0, 0]), 0);
+    let writer = word(PAIR + 4);
+    HostUser::store(TX, b"fd").unwrap();
+    HostUser::store(CONTROL, &20u64.to_ne_bytes()).unwrap();
+    for (i, field) in [1u32, 1, writer as u32].into_iter().enumerate() {
+        HostUser::store(CONTROL + 8 + 4 * i, &field.to_ne_bytes()).unwrap();
+    }
+    msghdr(&[[TX, 2]], CONTROL, 24);
+    [word(PAIR), writer]
+}
+
+#[test]
+fn faulting_peek_keeps_rights_queued_until_cloexec_receive() {
+    with_vfs(|v| {
+        let [a, b] = v.pair(SOCK_DGRAM | NONBLOCK);
+        let [reader, writer] = writer_message(v);
+        assert_eq!(v.call(211, [a, MSG, 0, 0, 0, 0]), 2);
+        v.close(writer);
+        let read = [reader, RX, 1, 0, 0, 0];
+        assert_eq!(v.call(63, read), EAGAIN);
+
+        HostUser::store(CONTROL, &[0xff; 32]).unwrap();
+        msghdr(&[[1023, 2]], CONTROL, 32);
+        let peek = [b, MSG, MSG_PEEK | MSG_CMSG_CLOEXEC, 0, 0, 0];
+        assert_eq!(v.call(212, peek), EFAULT);
+        assert_eq!(load::<32>(CONTROL), [0xff; 32]);
+        v.pending(b, 2);
+        assert_eq!(v.call(25, [writer, 1, 0, 0, 0, 0]), -9); // no fd installed
+
+        msghdr(&[[RX, 2]], CONTROL, 32);
+        assert_eq!(v.call(212, [b, MSG, MSG_CMSG_CLOEXEC, 0, 0, 0]), 2);
+        assert_eq!(&load::<2>(RX), b"fd");
+        assert_eq!(u64::from_ne_bytes(load(MSG + 40)), 24);
+        assert_eq!(u64::from_ne_bytes(load(CONTROL)), 20);
+        assert_eq!((word(CONTROL + 8), word(CONTROL + 12)), (1, 1));
+        let received = word(CONTROL + 16);
+        assert_eq!(v.call(25, [received, 1, 0, 0, 0, 0]), 1); // FD_CLOEXEC
+        assert_eq!(v.call(64, [received, TX, 1, 0, 0, 0]), 1);
+        assert_eq!(v.call(63, read), 1);
+        assert_eq!(v.call(63, read), EAGAIN);
+        v.files.close_on_exec();
+        assert_eq!(v.call(25, [received, 1, 0, 0, 0, 0]), -9);
+        assert_eq!(v.call(63, read), 0);
+    });
+}
+
+#[test]
+fn full_datagram_queue_holds_only_accepted_rights_until_close() {
+    with_vfs(|v| {
+        let [a, b] = v.pair(SOCK_DGRAM | NONBLOCK);
+        let send = [a, MSG, 0, 0, 0, 0];
+        let [queued, writer] = writer_message(v);
+        assert_eq!(v.call(211, send), 2);
+        v.close(writer);
+        for _ in 0..1024 {
+            match v.call(64, [a, TX, 1, 0, 0, 0]) {
+                EAGAIN => break,
+                n => assert_eq!(n, 1),
+            }
+        }
+        let [rejected, writer] = writer_message(v);
+        assert_eq!(v.call(211, send), EAGAIN);
+        v.close(writer);
+        assert_eq!(v.call(63, [rejected, RX, 1, 0, 0, 0]), 0);
+        let read = [queued, RX, 1, 0, 0, 0];
+        assert_eq!(v.call(63, read), EAGAIN);
+        v.close(b);
+        assert_eq!(v.call(63, read), 0);
     });
 }
 

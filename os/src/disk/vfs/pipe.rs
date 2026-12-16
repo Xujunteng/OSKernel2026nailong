@@ -9,7 +9,6 @@ const ENOMEM: isize = -12;
 const EBUSY: isize = -16;
 const EINVAL: isize = -22;
 const EPIPE: isize = -32;
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 const ECONNRESET: i32 = 104;
 // A surviving Unix socket may retain two channels after its peer closes.
 // The open-file table still bounds the number of live endpoints.
@@ -420,7 +419,6 @@ impl Pipes {
         self.close(ram, send, false);
     }
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(super) fn take_stream_error(&mut self, receive: usize) -> i32 {
         if core::mem::take(&mut self.queues[receive].peer_reset) {
             self.poll_generation = self.poll_generation.wrapping_add(1);
@@ -430,7 +428,6 @@ impl Pipes {
         }
     }
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(super) fn peek_stream(
         &mut self,
         ram: &Ram,

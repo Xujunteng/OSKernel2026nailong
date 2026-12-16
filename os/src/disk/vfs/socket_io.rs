@@ -122,3 +122,128 @@ impl Buffers {
         Ok(())
     }
 }
+
+/// RV64 and LA64 share the LP64 msghdr layout. Ignore padding, never copy
+/// uninitialized bytes, and update only the three value-result fields.
+#[derive(Clone, Copy)]
+pub(super) struct Message {
+    pub(super) ptr: usize,
+    pub(super) name: usize,
+    pub(super) namelen: usize,
+    pub(super) iov: usize,
+    pub(super) count: usize,
+    pub(super) control: usize,
+    pub(super) space: usize,
+}
+
+impl Message {
+    pub(super) fn load<U: User>(ptr: usize, send: bool) -> Result<Self> {
+        let mut raw = [0; 56];
+        if ptr == 0 || ptr.checked_add(raw.len()).is_none() {
+            return Err(EFAULT);
+        }
+        U::load(ptr, &mut raw)?;
+        let word = |off: usize| usize::from_ne_bytes(raw[off..off + 8].try_into().unwrap());
+        let count = word(24);
+        if count > 1024 {
+            return Err(EMSGSIZE);
+        }
+        let name = word(0);
+        let namelen = if name == 0 { 0 } else { word(8) as i32 };
+        if namelen < 0 {
+            return Err(EINVAL);
+        }
+        if count != 0 && word(16) == 0 {
+            return Err(EFAULT);
+        }
+        if !send && (!U::check(ptr + 8, 4, true) || !U::check(ptr + 40, 12, true)) {
+            return Err(EFAULT);
+        }
+        Ok(Self {
+            ptr,
+            name,
+            namelen: namelen as usize,
+            iov: word(16),
+            count,
+            control: word(32),
+            space: word(40),
+        })
+    }
+    pub(super) fn finish<U: User>(&self, used: usize, flags: usize) -> Result<()> {
+        U::store(self.ptr + 40, &used.to_ne_bytes())?;
+        U::store(self.ptr + 48, &(flags as u32).to_ne_bytes())
+    }
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl Message {
+    /// TCP accepts SOL_SOCKET/SCM_RIGHTS framing but never transfers
+    /// descriptor references across the network. Reject other unsupported
+    /// controls instead of pretending to apply a transport option.
+    pub(super) fn inet_control<U: User>(&self) -> Result<()> {
+        if self.space > 65536 {
+            return Err(-105);
+        }
+        if self.control == 0
+            || self.control.checked_add(self.space).is_none()
+            || !U::check(self.control, self.space, false)
+        {
+            return Err(EFAULT);
+        }
+        let mut offset = 0;
+        while offset + 16 <= self.space {
+            let mut bytes = [0; 16];
+            U::load(self.control + offset, &mut bytes)?;
+            let len = usize::from_ne_bytes(bytes[..8].try_into().unwrap());
+            if len < 16 || len > self.space - offset {
+                return Err(EINVAL);
+            }
+            if bytes[8..12] != 1i32.to_ne_bytes() || bytes[12..] != 1i32.to_ne_bytes() {
+                return Err(-95);
+            }
+            offset += len.next_multiple_of(8);
+        }
+        Ok(())
+    }
+}
+
+/// Both ABIs use a 56-byte msghdr and a padded 32-bit length in each
+/// mmsghdr. After any delivery, return the completed prefix on a fault
+/// or an empty/full queue. Never restart at a previously consumed entry.
+pub(super) fn batch<U: User>(
+    send: bool,
+    [base, count, flags, timeout]: [usize; 4],
+    mut transfer: impl FnMut(usize, usize) -> super::IoResult,
+) -> super::IoResult {
+    const WAITFORONE: usize = 0x10000;
+    const DONTWAIT: usize = 0x40;
+    let limit = (count as u32 as usize).min(1024);
+    let timeout = if send {
+        None
+    } else {
+        super::FileState::poll_timeout::<U>(timeout)?
+    };
+    let flags = if send { flags } else { flags & !WAITFORONE };
+    for index in 0..limit {
+        let mut attempt = || -> super::IoResult {
+            if base == 0 {
+                return Err(EFAULT.into());
+            }
+            let ptr = base.checked_add(index * 64).ok_or(EFAULT)?;
+            if ptr.checked_add(60).is_none() || !U::check(ptr + 56, 4, true) {
+                return Err(EFAULT.into());
+            }
+            let n = transfer(ptr, if index == 0 { flags } else { flags | DONTWAIT })?;
+            U::store(ptr + 56, &(n as u32).to_ne_bytes())?;
+            Ok(n)
+        };
+
+        match attempt() {
+            Err(_) if index != 0 => return Ok(index),
+            Err(e) => return Err(e),
+            Ok(_) if timeout.is_some_and(|d| d.is_zero()) => return Ok(index + 1),
+            Ok(_) => {}
+        }
+    }
+    Ok(limit)
+}

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux socket ABI. Descriptors use the normal VFS open-file table.
-use super::socket_io::{Buffers, Output};
+use super::socket_io::{Buffers, Message, Output};
 use super::{
     EBADF, EINVAL, FileState, IoError, O_CLOEXEC, O_NONBLOCK, O_PATH, Object, PIPE_BUF, Result,
     User, unix,
@@ -45,14 +45,80 @@ pub(crate) struct SocketFile {
 }
 
 impl SocketFile {
+    fn batch<U: User>(
+        mut self,
+        send: bool,
+        args: [usize; 4],
+        status: usize,
+    ) -> Result<Option<Attempt>> {
+        use super::pipe::IoError;
+        let mut datagrams = alloc::vec::Vec::new();
+        if send && self.kind == Kind::Datagram {
+            datagrams
+                .try_reserve_exact(args[1].min(1024))
+                .map_err(|_| -12isize)?;
+        }
+        if !send && let Some(t) = FileState::poll_timeout::<U>(args[3])? {
+            let us = t.as_nanos().div_ceil(1000).min(u64::MAX as u128) as u64;
+            self.receive_timeout_us = Some(self.receive_timeout_us.map_or(us, |d| d.min(us)));
+        }
+        let result = super::socket_io::batch::<U>(send, args, |ptr, flags| {
+            let call = if send { 211 } else { 212 };
+            match self.transfer::<U>(call, [ptr, flags, 0, 0, 0], status | O_NONBLOCK)? {
+                Some(Attempt::Done(n)) => Ok(n),
+                Some(Attempt::Datagram(sent)) => {
+                    let bytes = sent.bytes;
+                    datagrams.push(sent);
+                    Ok(bytes)
+                }
+                _ => Err(EAGAIN.into()),
+            }
+        });
+        match result {
+            Ok(n) if !datagrams.is_empty() => Ok(Some(Attempt::Batch(n, datagrams))),
+            Ok(n) => Ok(Some(Attempt::Done(n))),
+            Err(IoError::Errno(EAGAIN)) if args[2] & 0x2000 == 0 => self.can_wait(
+                status & O_NONBLOCK != 0 || args[2] & MSG_DONTWAIT != 0,
+                send,
+                Err(EAGAIN),
+            ),
+            Err(IoError::Errno(e)) => Err(e),
+            Err(IoError::WouldBlock) => Err(EAGAIN),
+        }
+    }
+
     fn transfer<U: User>(
         self,
         call: usize,
-        [ptr, len, flags, addr, addr_len]: [usize; 5],
+        args: [usize; 5],
         status_flags: usize,
     ) -> Result<Option<Attempt>> {
-        let send = matches!(call, 64 | 66 | 206);
-        let flags = if matches!(call, 206 | 207) { flags } else { 0 };
+        let send = matches!(call, 64 | 66 | 206 | 211);
+        let header = match call {
+            211 | 212 => Some(Message::load::<U>(args[0], send)?),
+            _ => None,
+        };
+        // Map msghdr onto the same vectored I/O and address handling as
+        // readv/writev and recvfrom/sendto. The flags are a syscall argument.
+        let [ptr, len, flags, addr, addr_len] = if let Some(h) = &header {
+            if send && h.space != 0 {
+                h.inet_control::<U>()?;
+            }
+            let name_len = if send { h.namelen } else { h.ptr + 8 };
+            [h.iov, h.count, args[1], h.name, name_len]
+        } else if matches!(call, 206 | 207) {
+            args
+        } else {
+            [args[0], args[1], 0, 0, 0]
+        };
+        // The stack has no queued extended errors and no TCP urgent byte.
+        // Neither query may consume ordinary data or enter the blocking path.
+        if !send && flags & 0x2000 != 0 {
+            return Err(EAGAIN);
+        }
+        if !send && flags & 1 != 0 && self.kind == Kind::Stream {
+            return Err(EINVAL);
+        }
         let allowed = MSG_DONTWAIT
             | if send {
                 MSG_NOSIGNAL
@@ -72,7 +138,7 @@ impl SocketFile {
         let msg = Buffers::from_user::<U>(
             ptr,
             len,
-            matches!(call, 65 | 66),
+            matches!(call, 65 | 66) || header.is_some(),
             send,
             limit,
             send && self.kind == Kind::Datagram,
@@ -80,7 +146,7 @@ impl SocketFile {
         let transfer = if send {
             match msg.send::<U>(
                 self,
-                if call == 206 && addr != 0 && self.kind == Kind::Datagram {
+                if addr != 0 && self.kind == Kind::Datagram {
                     Some(address::<U>(addr, addr_len)?)
                 } else {
                     None
@@ -90,13 +156,13 @@ impl SocketFile {
                 Err(error) => Err(error),
             }
         } else {
-            let from = if call == 207 && addr != 0 {
+            let from = if addr != 0 {
                 let size = if self.kind == Kind::Datagram { 16 } else { 0 };
                 Some(Output::check::<U>(addr, addr_len, size)?)
             } else {
                 None
             };
-            msg.receive::<U>(self, flags, from)
+            msg.receive::<U>(self, flags, from, header.as_ref())
         };
         #[cfg(target_arch = "riscv64")]
         if transfer == Err(-32) && flags & MSG_NOSIGNAL == 0 && self.kind == Kind::Stream {
@@ -300,6 +366,7 @@ impl SocketFile {
 
 pub(crate) enum Attempt {
     Datagram(udp::Sent),
+    Batch(usize, alloc::vec::Vec<udp::Sent>),
     Done(usize),
     WaitLocal(u64),
     Wait {
@@ -442,7 +509,9 @@ impl FileState {
             if expected.is_some() {
                 return Err(EBADF);
             }
-            if matches!(call, 204 | 205) || call == 209 && b == SOL_SOCKET && c == 17 {
+            if matches!(call, 204 | 205 | 211 | 212 | 243 | 269)
+                || matches!(call, 208 | 209) && b == SOL_SOCKET && matches!(c, 16 | 17)
+            {
                 return Ok(None);
             }
             return self.local_socket::<U>(stream, call, [b, c, d, e, f], file.flags);
@@ -460,7 +529,10 @@ impl FileState {
         if expected.is_some_and(|id| id != socket.id) {
             return Err(EBADF);
         }
-        if matches!(call, 63..=66 | 206 | 207) {
+        if matches!(call, 243 | 269) {
+            return socket.batch::<U>(call == 269, [b, c, d, e], file.flags);
+        }
+        if matches!(call, 63..=66 | 206 | 207 | 211 | 212) {
             return socket.transfer::<U>(call, [b, c, d, e, f], file.flags);
         }
         match call {
@@ -579,14 +651,9 @@ impl FileState {
         let mut bytes = buffers.buffer()?;
         let result = if send {
             buffers.gather::<U>(&mut bytes)?;
-            self.pipes.push(
-                &mut self.ram.borrow_mut(),
-                stream.send,
-                &bytes,
-                nonblock,
-                true,
-            )
+            self.write_stream(stream, &bytes, nonblock, Default::default())
         } else {
+            bytes.truncate(self.stream_limit(stream, bytes.len()));
             let from = if call == 207 && addr != 0 {
                 Some(Output::check::<U>(addr, addr_len, 0)?)
             } else {
@@ -601,8 +668,7 @@ impl FileState {
                     from.store::<U>(&[], 0)?;
                 }
                 if flags & MSG_PEEK == 0 {
-                    self.pipes
-                        .consume(&mut self.ram.borrow_mut(), stream.receive, count);
+                    self.consume_stream(stream, count);
                 }
                 Ok(count)
             })
@@ -642,6 +708,7 @@ impl Buffers {
         socket: SocketFile,
         flags: usize,
         from: Option<Output>,
+        header: Option<&Message>,
     ) -> Result<usize> {
         let peek = flags & MSG_PEEK != 0;
         let (full, sender) = match socket.kind {
@@ -667,6 +734,14 @@ impl Buffers {
             } else {
                 out.store::<U>(&[], 0)?;
             }
+        }
+        if let Some(h) = header {
+            if h.name == 0 {
+                U::store(h.ptr + 8, &0u32.to_ne_bytes())?;
+            }
+            // Output MSG_TRUNC reports a short datagram independently of
+            // the caller's request to return the original datagram length.
+            h.finish::<U>(0, if copied < full { MSG_TRUNC } else { 0 })?;
         }
         Ok(if flags & MSG_TRUNC != 0 { full } else { copied })
     }

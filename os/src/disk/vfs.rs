@@ -1337,12 +1337,13 @@ impl FileState {
                 | 88
                 | 97
                 | 166
-                | 198..=210
-                | 242
+                | 198..=212
                 | 213
                 | 223
+                | 242 | 243
                 | 262..=265
                 | 267
+                | 269
                 | 276
                 | 279
                 | 285..=287
@@ -1416,7 +1417,7 @@ impl FileState {
             _ => None,
         };
         match call {
-            63..=66 | 202 | 203 | 206 | 207 | 242 => endpoint(args[0]),
+            63..=66 | 202 | 203 | 206 | 207 | 211 | 212 | 242 | 243 | 269 => endpoint(args[0]),
             71 => endpoint(args[0] as u32 as usize),
             // A blocking splice has at most one socket; the other end is a pipe.
             76 => endpoint(args[0] as u32 as usize).or_else(|| endpoint(args[2] as u32 as usize)),
@@ -1438,15 +1439,15 @@ impl FileState {
     }
 
     pub(crate) fn local_io_wait(&self, syscall: usize, fd: usize) -> Option<LocalFdWait> {
-        if !matches!(syscall, 63..=66 | 206 | 207) {
+        if !matches!(syscall, 63..=66 | 206 | 207 | 211 | 212) {
             return None;
         }
         let (_, file) = self.open_file(fd).ok()?;
         let interest = match (syscall, file.object) {
-            (63 | 65, Object::PipeRead(_)) | (63 | 65 | 207, Object::UnixStream(_)) => POLLIN,
+            (63 | 65, Object::PipeRead(_)) | (63 | 65 | 207 | 212, Object::UnixStream(_)) => POLLIN,
             // Streams can send a prefix. Atomic pipe writes need a specific
             // byte count and must continue to observe every drain instead.
-            (64 | 66 | 206, Object::UnixStream(_)) => POLLOUT,
+            (64 | 66 | 206 | 211, Object::UnixStream(_)) => POLLOUT,
             _ => return None,
         };
         let mut wait = self.local_fd_wait();
@@ -1470,7 +1471,7 @@ impl FileState {
     ) -> Option<isize> {
         let [a, b, c, d, _, flags] = args;
         let result = match id {
-            63..=66 | 200..=210 | 242 if self.is_local_call(id, a) => {
+            63..=66 | 200..=212 | 242 | 243 | 269 if self.is_local_call(id, a) => {
                 self.local_call::<U, R>(fs, id, args)
             }
             25 if record_lock::is_record_lock(b as u32) => {
@@ -1719,7 +1720,7 @@ impl FileState {
             }
             198 => self.new_unix_socket::<U>(a as u32, b as u32 as usize, c as u32),
             199 => self.socket_pair::<U>(a as u32, b as u32 as usize, c as u32, d),
-            200..=210 | 242 => {
+            200..=212 | 242 | 243 | 269 => {
                 self.open_file(a)?;
                 Err(-88)
             }
@@ -1992,6 +1993,12 @@ impl FileState {
             self.notify_lock_release();
         }
         self.dnotifies.remove_table_slot(id, slot);
+        self.release_reference(slot);
+        Ok(())
+    }
+
+    /// Queued SCM_RIGHTS hold open descriptions without occupying an fd.
+    fn release_reference(&mut self, slot: usize) {
         let file = self.files[slot].as_mut().expect("open description");
         file.references -= 1;
         if file.references == 0 {
@@ -2098,7 +2105,6 @@ impl FileState {
             }
             self.release_detached(mount);
         }
-        Ok(())
     }
 
     fn close_range(&mut self, first: u32, last: u32, flags: u32) -> Result<usize> {

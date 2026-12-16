@@ -360,14 +360,22 @@ impl FileState {
                     if read == 0 {
                         break;
                     }
-                    let pushed = self.pipes.push(
-                        &mut self.ram.borrow_mut(),
-                        oq,
-                        &buffer[..read],
-                        true,
-                        true,
-                    )?;
-                    self.pipes.consume(&mut self.ram.borrow_mut(), iq, pushed);
+                    let pushed = if let Object::UnixStream(stream) = out_file.object {
+                        self.write_stream(stream, &buffer[..read], true, Default::default())?
+                    } else {
+                        self.pipes.push(
+                            &mut self.ram.borrow_mut(),
+                            oq,
+                            &buffer[..read],
+                            true,
+                            true,
+                        )?
+                    };
+                    if let Object::UnixStream(stream) = in_file.object {
+                        self.consume_stream(stream, pushed);
+                    } else {
+                        self.pipes.consume(&mut self.ram.borrow_mut(), iq, pushed);
+                    }
                     total += pushed;
                     if pushed < read || self.pipes.is_packet_mode(iq) {
                         break;

@@ -57,7 +57,8 @@ probe() {
     }
     tr -d '\r' < "$dir/log" > "$dir/serial"
     cat "$dir/serial"
-    for check in 'UDP loopback groups' 'UNIX DGRAM' 'UNIX SEQPACKET' 'local socket checks'; do
+    for check in 'UDP loopback groups' 'UNIX DGRAM' 'UNIX SEQPACKET' \
+        'UNIX STREAM sendmsg/recvmsg' 'UNIX DGRAM sendmsg/recvmsg' 'UNIX DGRAM sendmmsg/recvmmsg' 'local socket checks'; do
         grep -Fxq "$label $check passed" "$dir/serial"
     done
     grep -Fxq '[contest] finished /sockets_testcode.sh: exit 0' "$dir/serial"

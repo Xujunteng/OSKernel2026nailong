@@ -63,6 +63,11 @@ use super::{
 };
 use alloc::{collections::VecDeque, vec::Vec};
 
+#[path = "unix_msg.rs"]
+mod message;
+use super::socket_io::Message;
+use message::{Control, Mark};
+
 const STREAM: u8 = 1;
 const DGRAM: u8 = 2;
 const SEQPACKET: u8 = 5;
@@ -147,12 +152,13 @@ enum Binding {
 }
 
 struct Record {
+    control: Control,
     from: Address,
     bytes: Vec<u8>,
 }
 impl Record {
     fn charge(&self) -> usize {
-        RECORD_OVERHEAD + self.bytes.capacity()
+        RECORD_OVERHEAD + self.bytes.capacity() + self.control.cost()
     }
 }
 struct Endpoint {
@@ -168,6 +174,8 @@ struct Endpoint {
     // A pending stream has no fd yet, but owns its side of the two channels.
     pending_stream: Option<Stream>,
     records: VecDeque<Record>,
+    marks: VecDeque<Mark>,
+    passcred: bool,
     bytes: usize,
     epoch: u64,
     space_epoch: u64,
@@ -213,6 +221,8 @@ impl Sockets {
             pending: VecDeque::new(),
             pending_stream: None,
             records: VecDeque::new(),
+            marks: VecDeque::new(),
+            passcred: false,
             bytes: 0,
             epoch: 0,
             space_epoch: 0,
@@ -232,6 +242,9 @@ impl Sockets {
         let s = self.all.swap_remove(pos);
         for msg in &s.records {
             self.charged -= msg.charge();
+        }
+        for mark in &s.marks {
+            self.charged -= mark.charge();
         }
         Some(s)
     }
@@ -287,11 +300,16 @@ impl FileState {
     pub(super) fn close_local(&mut self, id: BoundUnix) {
         if let Some(s) = self.unix.remove(id) {
             for pending in s.pending {
-                if let Some(endpoint) = self.unix.remove(pending)
-                    && let Some(stream) = endpoint.pending_stream
-                {
-                    stream.close(&mut self.ram.borrow_mut(), &mut self.pipes);
-                }
+                self.close_local(pending);
+            }
+            if let Some(stream) = s.pending_stream {
+                stream.close(&mut self.ram.borrow_mut(), &mut self.pipes);
+            }
+            for msg in s.records {
+                msg.control.release(self);
+            }
+            for mark in s.marks {
+                mark.control.release(self);
             }
             self.local_change();
         }
@@ -536,6 +554,7 @@ impl FileState {
             return blocked(nonblock);
         }
         let server_cred = other.credentials;
+        let passcred = other.passcred;
         let client_cred = self.local_cred();
         self.unix.reserve(1)?;
         self.unix
@@ -561,6 +580,7 @@ impl FileState {
         s.remote = from;
         s.peer = Some(client);
         s.credentials = client_cred;
+        s.passcred = passcred;
         s.pending_stream = pending;
         let s = self.unix.get_mut(client)?;
         s.remote = addr;
@@ -614,7 +634,7 @@ impl FileState {
         }
         self.open_file(fd).is_ok_and(|(_, file)| match file.object {
             Object::UnixSocket(_) => true,
-            Object::UnixStream(_) => matches!(call, 204 | 205 | 209),
+            Object::UnixStream(_) => matches!(call, 204 | 205 | 208 | 209 | 211 | 212 | 243 | 269),
             _ => false,
         })
     }
@@ -631,6 +651,7 @@ impl FileState {
             3 => s.kind as i32,
             4 | 38 => 0,
             7 | 8 => MAX_RECORD as i32,
+            16 => i32::from(s.passcred),
             17 => {
                 let mut result = [0; 12];
                 for (dst, n) in result.as_chunks_mut::<4>().0.iter_mut().zip(s.credentials) {
@@ -709,6 +730,19 @@ impl FileState {
                 name.store::<U>(b, c, false)?;
                 Ok(0)
             }
+            243 | 269 => super::socket_io::batch::<U>(call == 269, [b, c, d, e], |ptr, flags| {
+                self.local_message::<U, R>(fs, slot, id, call == 269, ptr, flags)
+            }),
+            211 | 212 => self.local_message::<U, R>(fs, slot, id, call == 211, b, c),
+            208 if b == 1 && c == 16 => {
+                if (e as i32) < 4 {
+                    return Err(EINVAL.into());
+                }
+                let mut buf = [0; 4];
+                U::load(d, &mut buf)?;
+                self.unix.get_mut(id)?.passcred = i32::from_ne_bytes(buf) != 0;
+                Ok(0)
+            }
             209 if b == 1 => self.local_opt::<U>(id, c, d, e).map_err(Into::into),
             208 | 209 => Err((-92).into()),
             210 => {
@@ -771,7 +805,7 @@ impl FileState {
                     };
                     let mut data = bufs.buffer()?;
                     bufs.gather::<U>(&mut data)?;
-                    match self.send_record(id, dest, data) {
+                    match self.send_record(id, dest, data, Control::default()) {
                         Err(EAGAIN) => blocked(nonblock),
                         result => result.map_err(Into::into),
                     }
@@ -781,7 +815,7 @@ impl FileState {
                     } else {
                         None
                     };
-                    self.receive_record::<U>(id, bufs, flags, source, nonblock)
+                    self.receive_record::<U>(id, bufs, flags, source, nonblock, None)
                 }
             }
             _ => Err(EOPNOTSUPP.into()),
@@ -791,7 +825,7 @@ impl FileState {
         let mut data = Vec::new();
         data.try_reserve_exact(bytes.len()).map_err(|_| ENOBUFS)?;
         data.extend_from_slice(bytes);
-        self.send_record(id, None, data)
+        self.send_record(id, None, data, Control::default())
     }
 
     fn send_record(
@@ -799,6 +833,7 @@ impl FileState {
         id: BoundUnix,
         destination: Option<BoundUnix>,
         bytes: Vec<u8>,
+        mut control: Control,
     ) -> Result<usize> {
         let s = self.unix.get(id)?;
         if s.shut_write {
@@ -829,13 +864,23 @@ impl FileState {
         if !dest.room() || len > MAX_RECORD - dest.bytes {
             return Err(EAGAIN);
         }
-        let msg = Record { from, bytes };
+        self.prepare_control(peer, &mut control)?;
+        let msg = Record {
+            from,
+            bytes,
+            control,
+        };
         let charge = msg.charge();
         if self.unix.charged + charge > TOTAL_RECORD_BYTES {
             return Err(ENOBUFS);
         }
-        let dest = self.unix.get_mut(peer)?;
-        dest.records.try_reserve(1).map_err(|_| ENOBUFS)?;
+        self.unix
+            .get_mut(peer)?
+            .records
+            .try_reserve(1)
+            .map_err(|_| ENOBUFS)?;
+        msg.control.retain(self);
+        let dest = self.unix.get_mut(peer).expect("reserved receiver");
         dest.records.push_back(msg);
         dest.bytes += len;
         dest.epoch = dest.epoch.wrapping_add(1);
@@ -851,12 +896,16 @@ impl FileState {
         flags: usize,
         source: Option<(usize, usize)>,
         nonblock: bool,
+        header: Option<Message>,
     ) -> IoResult {
         let s = self.unix.get(id)?;
         let Some(msg) = s.records.front() else {
             if s.shut_read
                 || (s.kind == SEQPACKET && s.peer.is_some_and(|peer| self.unix.get(peer).is_err()))
             {
+                if let Some(h) = header {
+                    self.record_output::<U>(id, h, flags, false)?;
+                }
                 return Ok(0);
             }
             if s.kind == SEQPACKET && s.peer.is_none() {
@@ -870,6 +919,9 @@ impl FileState {
         if let Some((addr, size)) = source {
             msg.from.store::<U>(addr, size, true)?
         }
+        if let Some(h) = header {
+            self.record_output::<U>(id, h, flags, copied < full)?;
+        }
         // Even a zero-length datagram is a record. Do not use the byte
         // count as the queue's readiness flag or split a short receive.
         if flags & MSG_PEEK == 0 {
@@ -881,6 +933,7 @@ impl FileState {
                 s.space_epoch = s.space_epoch.wrapping_add(1);
             }
             self.unix.charged -= msg.charge();
+            msg.control.release(self);
             self.local_change();
         }
         Ok(if flags & MSG_TRUNC == 0 { copied } else { full })
