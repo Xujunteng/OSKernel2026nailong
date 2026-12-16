@@ -735,11 +735,14 @@ pub(crate) fn shutdown(id: SocketId, how: usize) -> Result<()> {
         Ok(())
     })
 }
-/// Poll the device once so each bit in this readiness snapshot describes
-/// the same protocol state. Only SO_ERROR consumes the latched error.
-pub(crate) fn events(id: SocketId) -> (bool, bool, bool, bool, bool) {
+/// One pump advances all TCP sockets. Share its result only within a single
+/// synchronous descriptor scan, never across sleeps or user-mode execution.
+pub(crate) fn events(id: SocketId, polled: &mut bool) -> (bool, bool, bool, bool, bool) {
     with(|n| {
-        n.pump();
+        if !*polled {
+            n.pump();
+            *polled = true;
+        }
         let Ok(i) = n.tcp_index(id) else {
             return (false, false, false, false, false);
         };

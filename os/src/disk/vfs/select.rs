@@ -57,13 +57,14 @@ impl Select {
         let mut result = [[0; BYTES]; 3];
         let mut count = 0;
         let mut sockets = false;
+        let mut tcp_polled = false;
         for fd in 0..self.nfds {
             let index = fd / 8;
             let bit = 1 << (fd % 8);
             if !self.requested.iter().any(|set| set[index] & bit != 0) {
                 continue;
             }
-            let (ready, always, socket) = files.fd_events(fd)?;
+            let (ready, always, socket) = files.fd_events(fd, &mut tcp_polled)?;
             sockets |= socket;
             let events = ready | always;
             let ready_sets = [

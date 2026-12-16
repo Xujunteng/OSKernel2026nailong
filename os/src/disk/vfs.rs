@@ -655,7 +655,7 @@ impl LocalFdWait {
         self.poll.is_none_or(|(fd, requested)| {
             fd >= 0
                 && files
-                    .fd_events_in(self.table, fd as usize)
+                    .fd_events_in(self.table, fd as usize, &mut false)
                     .is_ok_and(|(ready, always, _)| ((requested & ready) | always) != 0)
         })
     }
@@ -2286,6 +2286,7 @@ impl FileState {
         let mut buf = [0u8; POLL_CHUNK * 8];
         let mut count = 0;
         let mut sockets = false;
+        let mut tcp_polled = false;
         let mut offset = 0;
         while offset < nfds {
             let chunk = (nfds - offset).min(POLL_CHUNK);
@@ -2297,7 +2298,9 @@ impl FileState {
                 let requested = u16::from_le_bytes(item[4..6].try_into().unwrap());
                 let events = if fd < 0 {
                     0
-                } else if let Ok((ready, always, is_socket)) = self.fd_events(fd as usize) {
+                } else if let Ok((ready, always, is_socket)) =
+                    self.fd_events(fd as usize, &mut tcp_polled)
+                {
                     sockets |= is_socket;
                     (requested & ready) | always
                 } else {
@@ -2326,7 +2329,8 @@ impl FileState {
                 let requested = u16::from_le_bytes(item[4..6].try_into().unwrap());
                 let events = if fd < 0 {
                     0
-                } else if let Ok((ready, always, _)) = self.fd_events(fd as usize) {
+                } else if let Ok((ready, always, _)) = self.fd_events(fd as usize, &mut tcp_polled)
+                {
                     (requested & ready) | always
                 } else {
                     POLLNVAL
@@ -2340,16 +2344,26 @@ impl FileState {
     }
 
     /// Readiness and unconditional poll flags from the same descriptor snapshot.
-    fn fd_events(&self, fd: usize) -> Result<(u16, u16, bool)> {
-        self.fd_events_in(self.table_id(), fd)
+    fn fd_events(&self, fd: usize, tcp_polled: &mut bool) -> Result<(u16, u16, bool)> {
+        self.fd_events_in(self.table_id(), fd, tcp_polled)
     }
 
-    fn fd_events_in(&self, table: usize, fd: usize) -> Result<(u16, u16, bool)> {
+    fn fd_events_in(
+        &self,
+        table: usize,
+        fd: usize,
+        tcp_polled: &mut bool,
+    ) -> Result<(u16, u16, bool)> {
         let slot = self.fd_in(table, fd)?.slot();
-        self.slot_events(slot, 0).ok_or(EBADF)
+        self.slot_events(slot, 0, tcp_polled).ok_or(EBADF)
     }
 
-    pub(super) fn slot_events(&self, slot: usize, depth: u8) -> Option<(u16, u16, bool)> {
+    pub(super) fn slot_events(
+        &self,
+        slot: usize,
+        depth: u8,
+        _tcp_polled: &mut bool,
+    ) -> Option<(u16, u16, bool)> {
         let file = self.files[slot]?;
         if file.flags & O_PATH != 0 {
             return None;
@@ -2357,7 +2371,7 @@ impl FileState {
         let (ready, always) = match file.object {
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             Object::Socket(socket) => {
-                let (ready, always) = socket.events();
+                let (ready, always) = socket.events(_tcp_polled);
                 return Some((ready, always, true));
             }
             Object::PipeRead(index) => self.pipes.events(index, true),

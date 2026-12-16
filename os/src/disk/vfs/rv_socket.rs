@@ -324,7 +324,7 @@ impl SocketFile {
         }
     }
 
-    pub(super) fn events(self) -> (u16, u16) {
+    pub(super) fn events(self, tcp_polled: &mut bool) -> (u16, u16) {
         let (read, write, rdhup, hup, error) = match self.kind {
             Kind::Datagram => (
                 udp::readable(self.id),
@@ -333,7 +333,7 @@ impl SocketFile {
                 false,
                 false,
             ),
-            Kind::Stream => tcp::events(self.id),
+            Kind::Stream => tcp::events(self.id, tcp_polled),
         };
         let ready = (u16::from(read) * (super::POLLIN | super::POLLRDNORM))
             | (u16::from(write) * (super::POLLOUT | super::POLLWRNORM))

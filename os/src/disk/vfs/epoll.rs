@@ -353,12 +353,15 @@ impl FileState {
         }
         let epolls = self.epolls.borrow();
         let mut has_network = false;
+        let mut tcp_polled = false;
         let mut ready_any = false;
         for entry in &epolls.slots[index].entries {
             if entry.disabled {
                 continue;
             }
-            if let Some((ready, always, net)) = self.slot_events(entry.open_slot, depth + 1) {
+            if let Some((ready, always, net)) =
+                self.slot_events(entry.open_slot, depth + 1, &mut tcp_polled)
+            {
                 has_network |= net;
                 let mask = u32::from(((entry.events as u16) & ready) | always);
                 ready_any |= entry.pending(mask, self.epoll_epochs(entry));
@@ -392,6 +395,7 @@ impl FileState {
         let start = instance.cursor % snapshot.len().max(1);
         let mut out_count = 0usize;
         let mut has_network = false;
+        let mut tcp_polled = false;
         let mut updates = Vec::new();
         let mut last_delivered = None;
         for step in 0..snapshot.len() {
@@ -400,7 +404,8 @@ impl FileState {
             if entry.disabled {
                 continue;
             }
-            let Some((ready, always, net)) = self.slot_events(entry.open_slot, 0) else {
+            let Some((ready, always, net)) = self.slot_events(entry.open_slot, 0, &mut tcp_polled)
+            else {
                 continue;
             };
             has_network |= net;
