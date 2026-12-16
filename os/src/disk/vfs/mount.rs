@@ -71,7 +71,7 @@ const TMPFS_FLAGS: usize = MS_NOSYMFOLLOW
     | MS_NODIRATIME
     | MS_RELATIME
     | MS_STRICTATIME;
-const TMPFS_MOUNTS: usize = 8;
+pub(super) const TMPFS_MOUNTS: usize = 8;
 
 pub(super) struct Tmpfs {
     pub(super) root: u32,
@@ -944,9 +944,21 @@ impl FileState {
         let id = self.next_mount_id;
         let next = id.checked_add(1).ok_or(-28isize)?;
         self.instances.try_reserve(1).map_err(|_| -12isize)?;
+        let mut bind = false;
         let root = match mount_kind {
             MountKind::Cgroup(unified) => {
-                self.mount_cgroup::<U>(target.inode, flags, options, saved_source, unified, id)?
+                let (root, existing) = self.mount_cgroup::<U>(
+                    target.inode,
+                    flags,
+                    options,
+                    saved_source,
+                    unified,
+                    id,
+                )?;
+                // A second view of a named hierarchy shares the same backend
+                // and lifetime rules as a bind mount of its root.
+                bind = existing;
+                root
             }
             MountKind::Tmpfs => {
                 self.attach_tmpfs::<U>(target.inode, flags, options, saved_source)?;
@@ -1024,7 +1036,7 @@ impl FileState {
             id,
             root,
             fs_root: root,
-            bind: false,
+            bind,
             file_names: None,
             covered: target.path(),
             flags,
@@ -1369,7 +1381,7 @@ impl FileState {
                     out.append(b" ");
                     out.append(if super_ro { b"ro" } else { b"rw" });
                     if let Some(h) = self.cgroups.hierarchy(mount.root) {
-                        h.options(&mut out);
+                        h.options(&self.cgroups, &mut out);
                     } else if let Some(tmpfs) = mount.tmpfs {
                         if let Some(size_kib) = tmpfs.size_kib {
                             write!(out, ",size={size_kib}k").unwrap();
@@ -1400,7 +1412,7 @@ impl FileState {
                     out.append(access);
                     append_flags(&mut out, self.mount_flags(id));
                     if let Some(h) = self.cgroups.hierarchy(mount.root) {
-                        h.options(&mut out);
+                        h.options(&self.cgroups, &mut out);
                     }
                     if let Some(ovl) = mount.overlay {
                         out.append(b",lowerdir=");

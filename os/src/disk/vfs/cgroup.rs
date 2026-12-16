@@ -7,7 +7,7 @@ use super::{
     FileState, IO_BYTES, O_TRUNC, Result, UNBOUND_PID, User, fs_context::TmpfsOptions,
     lease::SignalTarget, mount::MS_RDONLY, procfs::ProcOutput,
 };
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 
 const CPUSET: u8 = 1;
@@ -18,8 +18,64 @@ const EACCES: isize = -13;
 const ENOSPC: isize = -28;
 const ENODATA: isize = -61;
 
+// Slot zero is reserved for v2. Each v1 filesystem consumes one RAM mount
+// and one independent membership, even if it has no controllers.
+pub(super) const SLOTS: usize = 1 + super::mount::TMPFS_MOUNTS;
+const MAX_NAME: usize = 63;
+
+struct LegacyOptions<'a> {
+    // None means look up an existing hierarchy by name alone. An explicit
+    // "none" selects an empty controller set and permits creating it.
+    mask: Option<u8>,
+    name: Option<&'a str>,
+    clone_children: bool,
+}
+
+fn legacy_options(options: &str) -> Result<LegacyOptions<'_>> {
+    let mut mask = 0;
+    let mut name = None;
+    let mut none = false;
+    let mut all = false;
+    let mut clone_children = false;
+    for word in options.split(',').filter(|w| !w.is_empty()) {
+        match word {
+            "memory" => mask |= MEMORY,
+            "cpuset" => mask |= CPUSET,
+            "all" => all = true,
+            "none" if !none => none = true,
+            "none" | "name" => return Err(EINVAL),
+            "clone_children" => clone_children = true,
+            _ => {
+                let value = word.strip_prefix("name=").ok_or(ENOENT)?;
+                if name.is_some()
+                    || value.is_empty()
+                    || value.len() > MAX_NAME
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                {
+                    return Err(EINVAL);
+                }
+                name = Some(value);
+            }
+        }
+    }
+    if (none && (all || mask != 0 || name.is_none())) || (all && mask != 0) {
+        return Err(EINVAL);
+    }
+    if all || (mask == 0 && name.is_none()) {
+        mask = CPUSET | MEMORY;
+    }
+    Ok(LegacyOptions {
+        mask: (none || mask != 0).then_some(mask),
+        name,
+        clone_children,
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Hierarchy {
+    slot: u8,
     root: u32,
     id: u32,
     mask: u8,
@@ -30,16 +86,8 @@ impl Hierarchy {
         self.id == 0
     }
 
-    // Separate membership slots for unified, v1 cpuset, and v1 memory.
-    // A co-mounted pair on v1 has just one membership.
     fn slot(self) -> usize {
-        if self.unified() {
-            0
-        } else if self.mask & CPUSET != 0 {
-            1
-        } else {
-            2
-        }
+        self.slot as usize
     }
 
     pub(super) fn kind(self) -> &'static [u8] {
@@ -58,12 +106,16 @@ impl Hierarchy {
         }
     }
 
-    pub(super) fn options(self, out: &mut ProcOutput<'_>) {
+    pub(super) fn options(self, state: &State, out: &mut ProcOutput<'_>) {
         if !self.unified() {
             for &(bit, name) in CONTROLLERS {
                 if self.mask & bit != 0 {
                     write!(out, ",{name}").unwrap();
                 }
+            }
+            let name = &state.names[self.slot()];
+            if !name.is_empty() {
+                write!(out, ",name={name}").unwrap();
             }
         }
     }
@@ -77,12 +129,13 @@ struct Group {
     available: u8,
     enabled: u8,
     clone_children: bool,
+    notify_on_release: bool,
     cpus: bool,
     mems: bool,
 }
 
 const BASE: &[&[u8]] = &[b"cgroup.procs"];
-const LEGACY: &[&[u8]] = &[b"tasks", b"cgroup.clone_children"];
+const LEGACY: &[&[u8]] = &[b"tasks", b"cgroup.clone_children", b"notify_on_release"];
 const UNIFIED: &[&[u8]] = &[
     b"cgroup.controllers",
     b"cgroup.subtree_control",
@@ -121,9 +174,11 @@ impl Group {
 
     fn mode(self, name: &[u8]) -> u16 {
         match name {
-            b"cgroup.procs" | b"tasks" | b"cgroup.subtree_control" | b"cgroup.clone_children" => {
-                0o644
-            }
+            b"cgroup.procs"
+            | b"tasks"
+            | b"cgroup.subtree_control"
+            | b"cgroup.clone_children"
+            | b"notify_on_release" => 0o644,
             b"cpuset.cpus" | b"cpuset.mems" if self.parent != 0 => 0o644,
             b"cgroup.kill" => 0o200,
             _ => 0o444,
@@ -140,6 +195,8 @@ struct Opener {
 
 pub(super) struct State {
     groups: Vec<Group>,
+    // Store names once per hierarchy, not in every copied Group.
+    names: [String; SLOTS],
     // Only writable control descriptions need credentials. dup, fork and
     // SCM_RIGHTS retain the opener even if the writer has changed identity.
     openers: Vec<Opener>,
@@ -149,6 +206,7 @@ impl State {
     pub(super) const fn new() -> Self {
         Self {
             groups: Vec::new(),
+            names: [const { String::new() }; SLOTS],
             openers: Vec::new(),
         }
     }
@@ -239,35 +297,44 @@ impl FileState {
         mut source: Option<Vec<u8>>,
         unified: bool,
         id: u32,
-    ) -> Result<u32> {
+    ) -> Result<(u32, bool)> {
         let busy = self.cgroups.roots().fold(0, |mask, h| mask | h.mask);
-        let mut mask = 0;
-        let mut clone_children = false;
-        for word in options.split(',').filter(|w| !w.is_empty()) {
-            if unified {
+        let mut saved_name = String::new();
+        let (slot, mask, clone_children) = if unified {
+            if options.split(',').any(|w| !w.is_empty()) {
                 return Err(EINVAL);
             }
-            match word {
-                "memory" => mask |= MEMORY,
-                "cpuset" => mask |= CPUSET,
-                "all" => mask |= MEMORY | CPUSET,
-                "clone_children" => clone_children = true,
-                _ => return Err(ENOENT),
-            }
-        }
-        if unified {
             if self.cgroups.roots().any(Hierarchy::unified) {
                 return Err(EBUSY);
             }
-            mask = (CPUSET | MEMORY) & !busy;
+            (0, (CPUSET | MEMORY) & !busy, false)
         } else {
-            if mask == 0 {
-                mask = CPUSET | MEMORY;
+            let opts = legacy_options(options)?;
+            if let Some(name) = opts.name {
+                if let Some(h) = self
+                    .cgroups
+                    .roots()
+                    .find(|h| self.cgroups.names[h.slot()] == name)
+                {
+                    if opts.mask.is_some_and(|mask| mask != h.mask) {
+                        return Err(EBUSY);
+                    }
+                    return Ok((h.root, true));
+                }
+                saved_name
+                    .try_reserve_exact(name.len())
+                    .map_err(|_| ENOMEM)?;
+                saved_name.push_str(name);
             }
+            let mask = opts.mask.ok_or(EINVAL)?;
             if mask & busy != 0 {
                 return Err(EBUSY);
             }
-        }
+            let slot = (1..SLOTS)
+                .find(|&slot| !self.cgroups.roots().any(|h| h.slot() == slot))
+                .ok_or(ENOSPC)?;
+            (slot, mask, opts.clone_children)
+        };
         self.cgroups.groups.try_reserve(1).map_err(|_| ENOMEM)?;
         let params = TmpfsOptions {
             mode: 0o755,
@@ -275,6 +342,7 @@ impl FileState {
         };
         let root = self.create_tmpfs::<U>(covered, flags & MS_RDONLY != 0, params, &mut source)?;
         let hierarchy = Hierarchy {
+            slot: slot as u8,
             root,
             id: if unified { 0 } else { id },
             mask,
@@ -286,6 +354,7 @@ impl FileState {
             available: mask,
             enabled: if unified { 0 } else { mask },
             clone_children,
+            notify_on_release: false,
             cpus: true,
             mems: true,
         };
@@ -294,18 +363,20 @@ impl FileState {
             self.tmpfs.pop();
             return Err(e);
         }
+        self.cgroups.names[slot] = saved_name;
         self.cgroups.groups.push(group);
         for task in &mut self.tasks {
             if task.tid != 0 {
                 task.groups[hierarchy.slot()] = root;
             }
         }
-        Ok(root)
+        Ok((root, false))
     }
 
     pub(super) fn unmount_cgroup(&mut self, root: u32) {
         if let Some(h) = self.cgroups.hierarchy(root) {
             self.cgroups.groups.retain(|g| g.hierarchy.root != root);
+            self.cgroups.names[h.slot()] = String::new();
             for p in &mut self.processes {
                 p.cgroup_ns[h.slot()] = 0;
                 if h.mask & MEMORY != 0 {
@@ -390,6 +461,7 @@ impl FileState {
             available: p.enabled,
             enabled: if p.hierarchy.unified() { 0 } else { p.enabled },
             clone_children: p.clone_children,
+            notify_on_release: p.notify_on_release,
             cpus: p.clone_children && p.cpus,
             mems: p.clone_children && p.mems,
         };
@@ -636,22 +708,28 @@ impl FileState {
                 self.cgroup_kill(group)?;
             }
             b"cgroup.subtree_control" => self.cgroup_subtree(group, text, U::realtime())?,
-            b"cpuset.cpus" | b"cpuset.mems" | b"cgroup.clone_children" => {
-                self.cgroup_cpuset(group, name, text)?
+            b"cpuset.cpus" | b"cpuset.mems" | b"cgroup.clone_children" | b"notify_on_release" => {
+                self.cgroup_configure(group, name, text)?
             }
             _ => return Err(EACCES),
         }
         Ok(len)
     }
 
-    fn cgroup_cpuset(&mut self, group: Group, name: &[u8], text: &str) -> Result<()> {
+    fn cgroup_configure(&mut self, group: Group, name: &[u8], text: &str) -> Result<()> {
         let mut new = group;
-        if name == b"cgroup.clone_children" {
-            new.clone_children = match text {
+        if matches!(name, b"cgroup.clone_children" | b"notify_on_release") {
+            let enabled = match text {
                 "0" => false,
                 "1" => true,
                 _ => return Err(EINVAL),
             };
+            if name == b"notify_on_release" {
+                // Only the inherited setting is supported. No userspace helper.
+                new.notify_on_release = enabled;
+            } else {
+                new.clone_children = enabled;
+            }
         } else {
             // There is one online logical CPU and one allocation node. Empty
             // v2 masks inherit their parent's effective mask. Empty v1 masks
@@ -887,6 +965,7 @@ impl FileState {
             b"cgroup.controllers" => write_controllers(&mut out, g.available, b" "),
             b"cgroup.subtree_control" => write_controllers(&mut out, g.enabled, b" "),
             b"cgroup.clone_children" => writeln!(out, "{}", u8::from(g.clone_children)).unwrap(),
+            b"notify_on_release" => writeln!(out, "{}", u8::from(g.notify_on_release)).unwrap(),
             b"cgroup.events" => {
                 let populated = self
                     .tasks
@@ -927,6 +1006,13 @@ impl FileState {
                 write!(out, "{}:", h.id).unwrap();
                 if !h.unified() {
                     write_controllers(&mut out, h.mask, b",");
+                    let name = &self.cgroups.names[h.slot()];
+                    if !name.is_empty() {
+                        if h.mask != 0 {
+                            out.append(b",");
+                        }
+                        write!(out, "name={name}").unwrap();
+                    }
                 }
                 out.append(b":");
                 let ram = self.ram.borrow();

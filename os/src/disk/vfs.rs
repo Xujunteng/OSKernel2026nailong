@@ -601,7 +601,7 @@ struct ProcessFiles {
     net: usize,
     fs: usize,
     resident: Option<(usize, usize)>,
-    cgroup_ns: [u32; 3],
+    cgroup_ns: [u32; cgroup::SLOTS],
 }
 
 impl ProcessFiles {
@@ -610,7 +610,7 @@ impl ProcessFiles {
         net: 0,
         fs: 0,
         resident: None,
-        cgroup_ns: [0; 3],
+        cgroup_ns: [0; cgroup::SLOTS],
     };
 }
 

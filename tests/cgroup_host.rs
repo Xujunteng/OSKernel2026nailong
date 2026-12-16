@@ -393,3 +393,176 @@ fn vectored_control_write_is_atomic_and_needs_a_fresh_process_table() {
         t.close(fd);
     });
 }
+
+#[test]
+fn named_memberships_are_independent_of_controllers_and_each_other() {
+    run(|t| {
+        for path in ["/tmp/a", "/tmp/b", "/tmp/c", "/tmp/m"] {
+            t.mkdir(path);
+        }
+        let subsystems = t.read("/proc/cgroups");
+        assert_eq!(t.mount("/tmp/a", "cgroup", "none,name=app.test-1_A"), 0);
+        assert!(!t.v.cgroup_memory_active());
+        assert_eq!(t.read("/proc/cgroups"), subsystems);
+        assert!(
+            t.read("/proc/mounts")
+                .contains(" /tmp/a cgroup rw,name=app.test-1_A ")
+        );
+        assert!(
+            t.read("/proc/self/mountinfo")
+                .contains(" - cgroup cgroup rw,name=app.test-1_A\n")
+        );
+        assert_eq!(t.open("/tmp/a/cpuset.cpus", 0), -2);
+        assert_eq!(t.open("/tmp/a/memory.stat", 0), -2);
+        assert_eq!(t.mount("/tmp/m", "cgroup", "memory"), 0);
+        assert_eq!(t.mount("/tmp/c", "cgroup", "cpuset,clone_children"), 0);
+        let subsystems = t.read("/proc/cgroups");
+        assert_eq!(t.mount("/tmp/b", "cgroup", "name=jobs,none"), 0);
+        assert_eq!(t.read("/proc/cgroups"), subsystems);
+        for path in ["/tmp/a/one", "/tmp/b/two", "/tmp/c/cpu", "/tmp/m/mem"] {
+            t.mkdir(path);
+            assert_eq!(t.write(&format!("{path}/cgroup.procs"), "0"), 1);
+        }
+        let paths = t.read("/proc/self/cgroup");
+        assert_eq!(paths.lines().count(), 4);
+        for suffix in [
+            ":name=app.test-1_A:/one",
+            ":name=jobs:/two",
+            ":cpuset:/cpu",
+            ":memory:/mem",
+        ] {
+            assert!(paths.lines().any(|line| line.ends_with(suffix)), "{paths}");
+        }
+        t.v.clone_files(11, 11, 12, true, true, true).unwrap();
+        assert_eq!(t.write("/tmp/a/tasks", "12"), 2);
+        assert_eq!(t.read("/tmp/a/one/tasks"), "11\n");
+        assert_eq!(t.read("/tmp/b/two/tasks"), "11\n12\n");
+        t.v.clone_files(11, 12, 13, false, false, false).unwrap();
+        assert!(t.read("/proc/13/cgroup").contains(":name=app.test-1_A:/\n"));
+        assert_eq!(t.read("/tmp/b/two/cgroup.procs"), "11\n13\n");
+        assert_eq!(t.rmdir("/tmp/a/one"), -16);
+        assert_eq!(t.write("/tmp/a/cgroup.procs", "12"), 2);
+        assert_eq!(t.rmdir("/tmp/a/one"), 0);
+        assert_eq!(t.read("/tmp/c/cpu/tasks"), "11\n12\n13\n");
+        assert_eq!(t.read("/tmp/m/mem/tasks"), "11\n12\n13\n");
+        assert_eq!(t.read("/tmp/b/two/tasks"), "11\n12\n13\n");
+    });
+}
+
+#[test]
+fn legacy_notify_is_inherited_at_creation_and_rejects_invalid_writes() {
+    run(|t| {
+        t.unified();
+        assert_eq!(t.open("/tmp/cg/notify_on_release", 0), -2);
+        t.mkdir("/tmp/n");
+        assert_eq!(t.mount("/tmp/n", "cgroup", "none,name=work"), 0);
+        assert_eq!(t.read("/tmp/n/notify_on_release"), "0\n");
+        assert_eq!(t.write("/tmp/n/notify_on_release", "1\n"), 2);
+        t.mkdir("/tmp/n/sub");
+        assert_eq!(t.write("/tmp/n/notify_on_release", "0"), 1);
+        assert_eq!(t.read("/tmp/n/sub/notify_on_release"), "1\n");
+        for bad in ["2", "-1", "true", "\n", "1 0"] {
+            assert_eq!(t.write("/tmp/n/sub/notify_on_release", bad), -22);
+        }
+        t.mkdir("/tmp/n/sub/child");
+        assert_eq!(t.read("/tmp/n/sub/child/notify_on_release"), "1\n");
+        assert_eq!(t.read("/tmp/n/sub/child/cgroup.clone_children"), "0\n");
+        assert_eq!(t.rmdir("/tmp/n/sub"), -16);
+        assert_eq!(t.write("/tmp/n/sub/child/tasks", "0"), 1);
+        assert_eq!(t.rmdir("/tmp/n/sub/child"), -16);
+        assert_eq!(t.write("/tmp/n/tasks", "0"), 1);
+        let stale = t.open("/tmp/n/sub/child/notify_on_release", 2);
+        assert!(stale >= 3);
+        assert_eq!(t.rmdir("/tmp/n/sub/child"), 0);
+        assert_eq!(t.write_fd(stale, "1"), -19);
+        t.close(stale);
+        assert_eq!(t.rmdir("/tmp/n/sub"), 0);
+        assert_eq!(t.read("/tmp/cg/cgroup.controllers"), "cpuset memory\n");
+        assert_eq!(t.read("/tmp/cg/cgroup.procs"), "11\n");
+    });
+}
+
+#[test]
+fn named_mount_validation_leaves_no_partial_hierarchy() {
+    run(|t| {
+        t.mkdir("/tmp/n");
+        t.mkdir("/tmp/other");
+        for options in [
+            "none",
+            "name=missing",
+            "none,name",
+            "none,name=",
+            "none,name=a,name=b",
+            "none,name=bad:name",
+            "name=bad/name,none",
+            "none,name=a b",
+            "none,name=非",
+            "none,none,name=a",
+            "none,name=a,cpuset",
+            "memory,none,name=b",
+            "all,none,name=c",
+            "none,name=a,all",
+            "all,memory,name=test",
+        ] {
+            assert_eq!(t.mount("/tmp/n", "cgroup", options), -22, "{options}");
+        }
+        assert_eq!(
+            t.mount("/tmp/n", "cgroup", &format!("none,name={}", "a".repeat(64))),
+            -22
+        );
+        assert_eq!(t.mount("/tmp/n", "cgroup2", "none,name=a"), -22);
+        assert_eq!(t.mount("/tmp/n", "cgroup", "none,name=a,bogus"), -2);
+        assert_eq!(t.read("/proc/self/cgroup"), "");
+        assert!(!t.v.cgroup_memory_active());
+        let name = "a".repeat(63);
+        assert_eq!(t.mount("/tmp/n", "cgroup", &format!("none,name={name}")), 0);
+        assert_eq!(
+            t.mount("/tmp/other", "cgroup", &format!("memory,name={name}")),
+            -16
+        );
+        assert_eq!(t.mount("/tmp/other", "cgroup", "memory,name=accounting"), 0);
+        assert!(
+            t.read("/proc/self/cgroup")
+                .contains(":memory,name=accounting:/\n")
+        );
+        assert!(
+            t.read("/proc/mounts")
+                .contains("rw,memory,name=accounting ")
+        );
+    });
+}
+
+#[test]
+fn named_aliases_share_namespace_paths_until_the_last_unmount() {
+    run(|t| {
+        t.mkdir("/tmp/n");
+        t.mkdir("/tmp/view");
+        assert_eq!(t.mount("/tmp/n", "cgroup", "none,name=svc"), 0);
+        t.mkdir("/tmp/n/sub");
+        assert_eq!(t.write("/tmp/n/sub/tasks", "0"), 1);
+        let before = t.read("/proc/self/cgroup");
+        assert_eq!(t.mount("/tmp/view", "cgroup", "name=svc"), 0);
+        assert_eq!(t.read("/tmp/view/sub/tasks"), "11\n");
+        assert_eq!(t.read("/proc/self/cgroup"), before);
+        t.v.fork_process(11, 12).unwrap();
+        t.v.cgroup_new_namespace(12).unwrap();
+        assert_eq!(t.write("/tmp/view/tasks", "0"), 1);
+        t.v.select_process(12).unwrap();
+        assert!(t.read("/proc/self/cgroup").contains(":name=svc:/\n"));
+        assert!(t.read("/proc/11/cgroup").contains(":name=svc:/..\n"));
+        text(16, "/tmp/n");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/view/sub/tasks"), "12\n");
+        assert!(
+            t.read("/proc/self/mountinfo")
+                .contains(" /tmp/view rw - cgroup cgroup rw,name=svc\n")
+        );
+        text(16, "/tmp/view");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/proc/self/cgroup"), "");
+        assert_eq!(t.mount("/tmp/n", "cgroup", "none,name=new"), 0);
+        assert_eq!(t.read("/tmp/n/tasks"), "11\n12\n");
+        assert!(t.read("/proc/self/cgroup").contains(":name=new:/\n"));
+        assert_eq!(t.open("/tmp/n/sub", 0), -2);
+    });
+}

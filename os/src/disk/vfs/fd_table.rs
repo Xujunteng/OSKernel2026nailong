@@ -13,7 +13,7 @@ pub(super) const TASKS: usize = super::MAX_FILE_TABLES;
 pub(super) struct TaskFiles {
     pub(super) tid: usize,
     pub(super) process: usize,
-    pub(super) groups: [u32; 3],
+    pub(super) groups: [u32; super::cgroup::SLOTS],
     fs: usize,
     table: usize,
 }
@@ -22,7 +22,7 @@ impl TaskFiles {
     pub(super) const EMPTY: Self = Self {
         tid: 0,
         process: 0,
-        groups: [0; 3],
+        groups: [0; super::cgroup::SLOTS],
         fs: 0,
         table: 0,
     };
