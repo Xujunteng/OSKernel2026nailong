@@ -68,6 +68,8 @@ mod mount;
 mod overlay;
 #[path = "vfs/pipe.rs"]
 mod pipe;
+#[path = "vfs/process_vm.rs"]
+mod process_vm;
 #[path = "vfs/procfs.rs"]
 mod procfs;
 #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -1346,7 +1348,7 @@ impl FileState {
                 | 242 | 243
                 | 262..=265
                 | 267
-                | 269
+                | 269 | 270
                 | 276
                 | 279
                 | 285..=287
@@ -1742,6 +1744,7 @@ impl FileState {
             }
             213 => self.readahead(fs, a, b as i64, c),
             223 => self.fadvise64(fs, a, b as i64, c as i64, d as u32),
+            270 => self.process_vm_readv::<U>(args),
             279 => self.memfd_create::<U>(a, b as u32),
             285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self.metadata_at::<U, R>(fs, a, b, c).and_then(|meta| {

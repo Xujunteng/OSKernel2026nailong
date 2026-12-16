@@ -439,6 +439,11 @@ static NETWORK: UPSafeCell<Option<Network>> = unsafe { UPSafeCell::new(None) };
 fn with<T>(f: impl FnOnce(&mut Network) -> T) -> T {
     f(NETWORK.exclusive_access().get_or_insert_with(Network::new))
 }
+/// The local IP device is installed once and has no carrier transitions.
+pub(crate) fn loopback_up() -> bool {
+    with(|net| net.iface.has_ip_addr(Ipv4Address::from(LOCAL)))
+}
+
 pub(crate) fn reset() {
     if let Some(n) = NETWORK.exclusive_access().as_mut() {
         n.reset_tcp();

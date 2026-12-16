@@ -239,6 +239,43 @@ static i64 recv_msg(int fd, Msg *msg, int flags) {
     return SYS(212,fd,msg,flags | DONTWAIT,0,0,0);
 }
 
+static void inet_message_errors(void) {
+    int fd = SYS(198,AF_INET,STREAM,0,0,0,0);
+    CHECK(fd >= 0);
+    unsigned char req[40] = {'l', 'o', [18] = '#'};
+    CHECK(SYS(29,fd,0x8913,req,0,0,0) == 0); // SIOCGIFFLAGS
+    CHECK((req[16] & 0x49) == 0x49 && req[17] == 0 && req[18] == '#');
+    req[2] = 'x';
+    CHECK(SYS(29,fd,0x8913,req,0,0,0) == -19);
+    CHECK(SYS(29,fd,0x8913,-1,0,0,0) == -EFAULT);
+    CHECK(SYS(29,1,0x8913,req,0,0,0) == -25); // ENOTTY
+    Iov io = {"a", 1};
+    Msg msg = {.iov = &io, .iovlen = 1};
+    CHECK(send_msg(fd, &msg) == -EPIPE);
+    CHECK(SYS(206,fd,"a",1,NOSIGNAL,0,0) == -EPIPE);
+    CHECK(SYS(205,fd,0,0,0,0,0) == -ENOTCONN);
+    // Only musl's wrapper normalizes its padding. The raw LP64 ABI
+    // must reject a count whose upper word is nonzero.
+    msg.iovlen |= 1UL << 32;
+    CHECK(send_msg(fd, &msg) == -EMSGSIZE);
+    close_fd(fd);
+}
+
+static void self_copy(void) {
+    i64 pid = SYS(172,0,0,0,0,0,0);
+    char out[5] = "....";
+    Iov dst[] = {{out, 1}, {out+2, 2}};
+    Iov src[] = {{"ab", 2}, {(void *)-1, 1}};
+    CHECK(SYS(270,pid,dst,2,src,2,0) == 2);
+    CHECK(out[0] == 'a' && out[1] == '.' && out[2] == 'b' && out[3] == '.');
+    CHECK(SYS(270,pid,dst,2,src+1,1,0) == -EFAULT);
+    CHECK(SYS(270,pid,src+1,1,src,1,0) == -EFAULT);
+    CHECK(SYS(270,pid,-1,1,src,1,0) == -EFAULT);
+    CHECK(SYS(270,pid,dst,1025,src,1,0) == -EINVAL);
+    CHECK(SYS(270,pid,dst,2,src,1,1) == -EINVAL);
+    CHECK(SYS(270,-1,dst,2,src,1,0) < 0);
+}
+
 static i64 send_control(int fd, void *control, unsigned long len) {
     Iov iov = {"!", 1};
     Msg msg = {.iov = &iov, .iovlen = 1, .control = control, .controllen = len};
@@ -657,7 +694,73 @@ static void unix_messages(int kind) {
     close_fd(a);
 }
 
+#ifdef MUSL_MESSAGES
+// musl places int/socklen_t and a padding word in each LP64 length slot.
+// Poison the padding to distinguish conversion from raw syscall forwarding.
+extern i64 sendmsg(int, const Msg *, int);
+extern int recvmmsg(int, Mmsg *, unsigned, unsigned, void *);
+extern int *__errno_location(void);
+#define FAULT(call) do { *__errno_location() = 0; \
+    CHECK((call) == -1 && *__errno_location() == EFAULT); } while (0)
+
+static void musl_messages(void) {
+    int sv[2];
+    CHECK(SYS(199,AF_UNIX,DGRAM,0,sv,0,0) == 0);
+    const unsigned long poison = 0xfeedbeef00000000UL;
+    int a = sv[0], b = sv[1];
+    char out[] = "xyz", in[3] = {0};
+    Iov tx = {out, 3}, rx = {in, 3};
+    Rights cmsg = {{poison | RIGHT_LEN, SOL_SOCKET, SCM_RIGHTS}, {1}}, copied = {0};
+    Msg send = {.iov = &tx, .iovlen = poison | 1,
+                .control = &cmsg, .controllen = poison | sizeof(cmsg)};
+    Mmsg recv = {.hdr = {.iov = &rx, .iovlen = poison | 1,
+                         .control = &copied, .controllen = poison | sizeof(copied)}};
+    FAULT(sendmsg(a,(Msg *)-1,0));
+    FAULT(recvmmsg(b,(Mmsg *)-1,1,DONTWAIT,0));
+    CHECK(sendmsg(a,&send,0) == 3);
+    CHECK(send.iovlen == (poison | 1) && cmsg.hdr.len == (poison | RIGHT_LEN));
+    CHECK(recvmmsg(b,&recv,1,DONTWAIT,0) == 1);
+    CHECK(recv.msg_len == 3 && in[0] == 'x' && in[1] == 'y' && in[2] == 'z');
+    CHECK(recv.hdr.iovlen == 1 && recv.hdr.controllen == sizeof(copied));
+    close_fd(check_right(&copied, 0));
+
+    // A partially readable input must fail before a send. A read-only
+    // receive vector must fail before dequeue. A valid prefix still works.
+    enum { CHUNK = 16384 };
+    i64 base = SYS(222,0,CHUNK*2,3,0x22,-1,0);
+    CHECK(base > 0);
+    char *end = (char *)(base + CHUNK);
+    CHECK(SYS(226,end,CHUNK,0,0,0,0) == 0);
+    FAULT(sendmsg(a,(Msg *)(end-8),0));
+    send.control = end-8;
+    FAULT(sendmsg(a,&send,0));
+    empty(b);
+    FAULT(recvmmsg(b,(Mmsg *)(end-32),1,DONTWAIT,0));
+    send.control = 0;
+    send.controllen = poison;
+    CHECK(sendmsg(a,&send,0) == 3);
+    Mmsg *guard = (Mmsg *)end-1;
+    guard->hdr = (Msg){.iov = &rx, .iovlen = poison | 1, .controllen = poison};
+    CHECK(recvmmsg(b,guard,2,DONTWAIT,0) == 1 && guard->msg_len == 3);
+    CHECK(SYS(226,base,CHUNK,1,0,0,0) == 0);
+    CHECK(sendmsg(a,&guard->hdr,0) == 3);
+    FAULT(recvmmsg(b,guard,1,DONTWAIT,0));
+    CHECK(recvmmsg(b,&recv,1,DONTWAIT,0) == 1);
+    empty(b);
+    CHECK(SYS(215,base,CHUNK*2,0,0,0,0) == 0);
+    close_fd(a);
+    close_fd(b);
+    SAY(ARCH " dynamic musl guarded messages passed\n");
+}
+#endif
+
 void _start(void) {
+#ifdef MUSL_MESSAGES
+    musl_messages();
+#endif
+    self_copy();
+    inet_message_errors();
+    SAY(ARCH " checked message copies and TCP errors passed\n");
     multicast();
     unix_pair(DGRAM);
     SAY(ARCH " UNIX DGRAM passed\n");

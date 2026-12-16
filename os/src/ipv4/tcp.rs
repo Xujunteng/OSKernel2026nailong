@@ -669,7 +669,11 @@ pub(crate) fn accept(id: SocketId) -> Result<(SocketId, Endpoint)> {
 }
 pub(crate) fn send(id: SocketId, data: &[u8]) -> Result<usize> {
     with(|n| {
-        let (i, h) = n.prepare_io(id, true, data.len())?;
+        // A write before connect uses the same EPIPE/SIGPIPE path as a
+        // write after shutdown. Reads and peer queries retain ENOTCONN.
+        let (i, h) = n
+            .prepare_io(id, true, data.len())
+            .map_err(|e| if e == ENOTCONN { -32 } else { e })?;
         if n.tcp.entries[i].write_shut {
             return Err(-32);
         }
