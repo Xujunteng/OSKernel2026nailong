@@ -48,6 +48,17 @@ impl Clock {
         self.phase.clamp(-limit, limit)
     }
 
+    // Convert a wall interval to the earliest plausible raw duration.
+    // Positive phase slew can run at most 500 ppm faster. A slower or
+    // exhausted slew is handled by rechecking the wall target on wake.
+    fn counter_delay(self, ns: u64) -> u64 {
+        const SCALE: i64 = 1_000_000 << 16;
+        let slew = if self.phase > 0 { TOLERANCE } else { 0 };
+        let rate = self.tick * (SCALE / NOMINAL) + self.freq + slew;
+        let delay = (u128::from(ns) * SCALE as u128).div_ceil(rate as u128);
+        u64::try_from(delay).unwrap_or(u64::MAX)
+    }
+
     fn time(self, raw: u64) -> u64 {
         if self.epoch == 0
             && self.base == 0
@@ -148,6 +159,12 @@ impl Clock {
 static mut CLOCK: Clock = Clock::NEW;
 
 #[cfg(not(test))]
+pub(crate) fn counter_delay(ns: u64) -> u64 {
+    // SAFETY: same single-hart ownership as disciplined().
+    unsafe { CLOCK.counter_delay(ns) }
+}
+
+#[cfg(not(test))]
 pub(crate) fn disciplined(raw: u64) -> u64 {
     // SAFETY: suite code runs on one hart with no interrupt-side writers.
     unsafe { CLOCK.time(raw) }
@@ -192,6 +209,21 @@ pub(crate) fn adjust(
 mod tests {
     use super::*;
     use core::convert::identity;
+
+    #[test]
+    fn counter_delay_tracks_rate_and_saturates() {
+        let mut c = Clock::NEW;
+        assert_eq!(c.counter_delay(NS), NS);
+        c.tick = 9000;
+        assert_eq!(c.counter_delay(900_000_000), NS);
+        assert_eq!(c.counter_delay(u64::MAX), u64::MAX);
+        c.tick = 11000;
+        assert_eq!(c.counter_delay(1_100_000_000), NS);
+        c.freq = -TOLERANCE;
+        assert_eq!(c.counter_delay(1_099_500_000), NS);
+        c.phase = 10_000_000;
+        assert_eq!(c.counter_delay(1_100_000_000), NS);
+    }
 
     #[test]
     fn pll_offset_is_separate_from_single_shot_slew() {

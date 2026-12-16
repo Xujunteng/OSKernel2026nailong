@@ -1459,7 +1459,7 @@ impl FileState {
             self.leases.push_signal(lease::SignalTarget::Tid(tid), 25); // SIGXFSZ
         }
         self.proc_fresh = true;
-        match result {
+        let completed = match result {
             Ok(value) => Some(value as isize),
             Err(IoError::Errno(EPROC_STALE)) => {
                 self.needs_proc_retry = true;
@@ -1467,7 +1467,13 @@ impl FileState {
             }
             Err(IoError::Errno(error)) => Some(error),
             Err(IoError::WouldBlock) => None,
+        };
+        // A retry may finish before fanotify_access (e.g. a shared fd
+        // was closed). Never carry its decision into a new read on a dup.
+        if completed.is_some() && matches!(id, 63 | 65 | 67 | 69 | 286) {
+            self.cancel_fanotify_read(self.tasks[self.current].tid);
         }
+        completed
     }
 
     fn ready_syscall<U: User, R: ReadAt>(
