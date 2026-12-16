@@ -123,9 +123,12 @@ pub(super) fn fork_target(parent: usize, child: &super::TaskControlBlock) {
     if TARGETS.exclusive_access().starts_job(parent) {
         child.membership.lead_group(child.pid.clone());
     }
-    TARGETS
-        .exclusive_access()
-        .fork(parent, child.tgid(), timer::get_time() as u64);
+    TARGETS.exclusive_access().fork_with_signals(
+        parent,
+        child.tgid(),
+        timer::get_time() as u64,
+        child.inner_exclusive_access().signals.catches_user_signal(),
+    );
 }
 
 #[cfg(feature = "ltp-target-timeout")]

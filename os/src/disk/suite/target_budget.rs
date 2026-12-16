@@ -162,10 +162,8 @@ impl TargetBudget {
     /// Interpreter re-exec may use the same file. Reset when exec replaces
     /// it with a different program. Never restart the budget across exec.
     pub(crate) fn exec(&mut self, pid: usize, image: u64, script: bool) -> Option<u64> {
-        let [m] = self.members.as_mut_slice() else {
-            return None;
-        };
-        if m.root && !m.signalled && m.pid == pid && !m.spawned {
+        let m = self.members.iter_mut().find(|m| m.pid == pid)?;
+        if m.root && !m.signalled && !m.spawned {
             m.interpreter = (script || m.interpreter == Some(image)).then_some(image);
             return m.interpreter.map(|_| m.effective_deadline(self.hz));
         }
@@ -175,9 +173,9 @@ impl TargetBudget {
     /// Disarm the CPU-only limit before programming the wake timer,
     /// including a first sleep longer than the shorter limit.
     pub(crate) fn idle(&mut self) {
-        if let [m] = self.members.as_mut_slice()
-            && !m.spawned
-        {
+        // A stale adopted sleeper must not keep a new interpreter armed.
+        // This hook only runs when the guest has no runnable tasks.
+        for m in self.members.iter_mut().filter(|m| m.root && !m.spawned) {
             m.interpreter = None;
         }
     }
@@ -185,16 +183,30 @@ impl TargetBudget {
     /// Restrict repeated idle waits to a lone user-signal worker or a
     /// supervising shell running a single delay worker at a time.
     pub(crate) fn observe_idle(&mut self, pid: usize, start: u64, end: u64, user_handler: bool) {
-        let (leader, child) = match self.members.as_slice() {
-            [m] if m.pid == pid && m.root && user_handler && !m.spawned => (0, false),
-            [a, b] if a.job == b.job && a.root && b.direct && b.pid == pid => (0, true),
-            [a, b] if a.job == b.job && b.root && a.direct && a.pid == pid => (1, true),
-            _ => return,
+        // A reparented timer helper can outlive the old job leader.
+        // Count only members of the sleeping task's original job.
+        let Some(owner) = self.members.iter().find(|m| m.pid == pid) else {
+            return;
         };
-        if child && start.saturating_sub(self.members[1 - leader].born) > self.hz / 8 {
+        let job = owner.job;
+        let child = !owner.root;
+        if child && (!owner.direct || start.saturating_sub(owner.born) > self.hz / 8) {
             return;
         }
-        let root = &mut self.members[leader];
+        if !child && (!user_handler || owner.spawned) {
+            return;
+        }
+        if child
+            && self
+                .members
+                .iter()
+                .any(|m| m.job == job && !m.root && m.pid != pid)
+        {
+            return;
+        }
+        let Some(root) = self.members.iter_mut().find(|m| m.job == job && m.root) else {
+            return;
+        };
         if (child && root.interpreter.is_none())
             || root.signalled
             || start >= root.deadline
@@ -204,7 +216,7 @@ impl TargetBudget {
         }
         // Allow the last worker to exit and the parent to reap it.
         let stop = end.saturating_add(self.hz);
-        for m in &mut self.members {
+        for m in self.members.iter_mut().filter(|m| m.job == job) {
             m.deadline = m.deadline.min(stop);
             m.hard_stop = m.hard_stop.min(stop);
         }
@@ -213,18 +225,23 @@ impl TargetBudget {
     // A single task parked indefinitely cannot wake itself in an otherwise
     // idle guest. The scheduler must exclude all finite sleeps and alarms.
     pub(crate) fn unarmed_wait(&mut self, pid: usize, now: u64) {
-        if let [m] = self.members.as_mut_slice()
-            && m.root
-            && m.pid == pid
-            && !m.signalled
+        if let Some(i) = self
+            .members
+            .iter()
+            .position(|m| m.root && m.pid == pid && !m.signalled)
+            && !self
+                .members
+                .iter()
+                .any(|m| m.job == self.members[i].job && !m.root)
         {
+            let m = &mut self.members[i];
             let grace = now.saturating_add(self.hz.saturating_mul(3));
             m.deadline = m.deadline.min(grace);
             m.hard_stop = m.hard_stop.min(grace);
         }
     }
 
-    fn limit_forks(&mut self, leader: usize, now: u64) {
+    fn limit_forks(&mut self, leader: usize, now: u64, signal_worker: bool) {
         let root = &self.members[leader];
         if !root.root || root.signalled || now >= root.deadline {
             return;
@@ -234,14 +251,30 @@ impl TargetBudget {
         // Evaluate only when another direct child is created. A finite burst
         // followed by computation or a wait keeps its original deadline.
         let rapid = root.forks.record(now, self.hz);
+        // A lone interpreter catching an external stop signal can spend
+        // an entire run replacing one short-lived worker at a time. Only
+        // count actual retirements in an uninterrupted busy window. A pool,
+        // an alarm child or any overlapping worker keeps the ordinary rule.
+        let serial = signal_worker
+            && root.interpreter.is_some()
+            && root.forks.busy_windows >= 1
+            && root.forks.completed >= 128;
         let stop = if rapid {
-            now
+            Some(now)
         } else if root.forks.count >= 128 && now - root.forks.first >= self.hz.saturating_mul(6) {
-            now.saturating_add(self.hz.saturating_mul(2))
+            Some(now.saturating_add(self.hz.saturating_mul(2)))
+        } else {
+            None
+        };
+        let deadline = root.deadline;
+        let stop = if serial && !self.members.iter().any(|m| m.job == job && !m.root) {
+            now
+        } else if let Some(stop) = stop {
+            stop
         } else {
             return;
         };
-        if stop >= root.deadline
+        if stop >= deadline
             || self
                 .members
                 .iter()
@@ -257,7 +290,17 @@ impl TargetBudget {
         }
     }
 
-    pub(crate) fn fork(&mut self, parent: usize, child: usize, now: u64) {
+    #[cfg(test)]
+    fn fork(&mut self, parent: usize, child: usize, now: u64) {
+        self.fork_with_signals(parent, child, now, false)
+    }
+    pub(crate) fn fork_with_signals(
+        &mut self,
+        parent: usize,
+        child: usize,
+        now: u64,
+        signal_worker: bool,
+    ) {
         if self.limit == 0 {
             return;
         }
@@ -274,7 +317,7 @@ impl TargetBudget {
             )
         } else if let Some(index) = self.members.iter().position(|m| m.pid == parent) {
             self.members[index].spawned = true;
-            self.limit_forks(index, now);
+            self.limit_forks(index, now, signal_worker);
             let m = &self.members[index];
             (m.job, m.deadline, m.hard_stop, m.root)
         } else {
@@ -409,6 +452,54 @@ extern crate alloc;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn serial_turnover_requires_the_handler_interpreter_and_no_siblings() {
+        for scenario in 0..5 {
+            let mut b = TargetBudget::new();
+            b.start(1, 100, 12);
+            b.fork(1, 2, 0);
+            if scenario != 1 {
+                b.exec(2, 7, true);
+            }
+            if scenario == 2 {
+                b.fork(2, 5, 0);
+            }
+            for i in 0..128 {
+                let now = if scenario == 3 && i >= 80 { i + 40 } else { i };
+                b.fork_with_signals(2, 3, now, scenario != 0);
+                b.exit(3);
+            }
+            assert_eq!(b.next(), Some(1200));
+            b.fork_with_signals(2, 3, if scenario == 3 { 168 } else { 128 }, scenario != 0);
+            assert_eq!(b.next(), Some(if scenario == 4 { 128 } else { 1200 }));
+        }
+    }
+
+    #[test]
+    fn idle_windows_do_not_leak_across_adopted_sleepers_or_reused_pids() {
+        let mut b = TargetBudget::new();
+        b.start(1, 100, 12);
+        b.fork(1, 2, 0);
+        b.fork(2, 3, 5);
+        b.exit(2);
+        b.fork(1, 2, 10);
+        assert_eq!(b.exec(2, 9, true), Some(510));
+        b.idle();
+        for i in 0..6 {
+            let start = 10 + 102 * i;
+            b.observe_idle(2, start, start + 100, true);
+            b.account_idle(2, start, start + 100);
+        }
+        assert_eq!(b.next(), Some(720));
+        assert_eq!(b.take_expired(720), Some(2));
+        b.exit(2);
+        assert_eq!(b.next(), Some(1200));
+        b.fork(1, 2, 730);
+        b.unarmed_wait(2, 735);
+        assert_eq!(b.take_expired(1035), Some(2));
+        assert_eq!(b.next(), Some(1200));
+    }
+
     #[test]
     fn finite_supervision_keeps_a_single_shared_hard_stop() {
         let mut b = TargetBudget::new();

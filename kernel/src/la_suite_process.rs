@@ -1127,8 +1127,14 @@ impl<'a> Tasks<'a> {
         }
         if !thread {
             #[cfg(feature = "ltp-target-timeout")]
-            self.target_budget
-                .fork(parent, pid, self.slots[child].started_at);
+            self.target_budget.fork_with_signals(
+                parent,
+                pid,
+                self.slots[child].started_at,
+                [10, 12]
+                    .into_iter()
+                    .any(|sig: usize| self.actions[group].0[sig - 1].handler > 1),
+            );
             trace_process(format_args!("fork parent={} child={}", parent, pid));
         }
         self.slots[self.active].complete_syscall(pid as isize);
