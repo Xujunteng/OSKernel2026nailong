@@ -42,6 +42,31 @@ mod threads;
 mod wait;
 use sched::{RtWindow, Scheduling};
 pub(super) use sigframe::map_sigreturn;
+// No page faults, COW or lazy stack population while the user translations
+// stay installed. The returned pointer is valid only until the next user entry.
+fn resident(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
+    // SAFETY: only the active hart enters this path with PLV3 stopped.
+    let offset = unsafe { (&*addr_of!(CURRENT_MAPPING)).private_offset(ptr)? };
+    if len == 0 || len > PAGE_SIZE - offset % PAGE_SIZE {
+        return None;
+    }
+    let backing = active_view();
+    // SAFETY: private_offset bounds the byte offset in the image/stack pool.
+    unsafe {
+        let access = (*backing.flags)[offset / PAGE_SIZE];
+        if access & (if write { 2 } else { 4 }) == 0 {
+            return None;
+        }
+        if offset < IMAGE_BYTES {
+            Some(backing.image.add(offset))
+        } else if access & STACK_RESIDENT != 0 {
+            Some(backing.stack.cast::<u8>().add(offset - IMAGE_BYTES))
+        } else {
+            None
+        }
+    }
+}
+
 const SIGCHLD: usize = 17;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
@@ -1288,28 +1313,40 @@ pub(super) fn run(
                         172 => Some(tgid),
                         173 => Some(task.id.parent_pid),
                         178 => Some(task.id.pid),
+                        72 => select::resident_ready(fs.descriptors, &ctx.regs[4..10]),
+                        // statx(fd, "", AT_EMPTY_PATH, mask, buf). Ordinary
+                        // paths, unknown flags and reserved masks go to VFS.
+                        291 => {
+                            if resident(ctx.regs[5], 1, false)?.read() != 0 {
+                                return None;
+                            }
+                            let out = resident(ctx.regs[8], 256, true)?;
+                            let bytes = fs.descriptors.resident_statx(
+                                ctx.regs[4],
+                                ctx.regs[6],
+                                ctx.regs[7],
+                            )?;
+                            out.cast::<[u8; 256]>().write(bytes);
+                            Some(0)
+                        }
+                        169 if ctx.regs[5] == 0 && ctx.regs[4] != 0 => {
+                            resident(ctx.regs[4], 16, true)?;
+                            Some(crate::linux_time_abi::gettimeofday(
+                                [ctx.regs[4], 0, 0],
+                                crate::la::rtc::unix_nanoseconds,
+                                UserMemory::store,
+                            ) as usize)
+                        }
+                        113 => {
+                            let out = resident(ctx.regs[5], 16, true)?;
+                            let ns = clock::sample(ctx.regs[4] as i32, hz)?;
+                            out.cast::<[u8; 16]>().write(clock::timespec(ns));
+                            Some(0)
+                        }
                         call @ (63 | 64) => {
                             let [fd, ptr, len] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
-                            // Do not resolve a VM fault, COW or a lazy stack page
-                            // while retaining live translations across entries.
-                            let offset = (&*addr_of!(CURRENT_MAPPING)).private_offset(ptr)?;
-                            if len == 0 || len > PAGE_SIZE - offset % PAGE_SIZE {
-                                return None;
-                            }
-                            let backing = active_view();
-                            let access = (*backing.flags)[offset / PAGE_SIZE];
                             let write = call == 64;
-                            if access & (if write { 4 } else { 2 }) == 0 {
-                                return None;
-                            }
-                            let data = if offset < IMAGE_BYTES {
-                                backing.image.add(offset)
-                            } else {
-                                if access & STACK_RESIDENT == 0 {
-                                    return None;
-                                }
-                                backing.stack.cast::<u8>().add(offset - IMAGE_BYTES)
-                            };
+                            let data = resident(ptr, len, !write)?;
                             let buf = core::slice::from_raw_parts_mut(data, len);
                             fs.descriptors
                                 .resident_device_io(fd, buf, write)

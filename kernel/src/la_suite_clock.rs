@@ -10,6 +10,25 @@ const BOOTTIME: i32 = 7;
 const TIMER_ABSTIME: usize = 1;
 const NS: u64 = 1_000_000_000;
 
+/// Wall and counter clocks do not need to commit a CPU accounting slice.
+/// Process/thread clocks still require a complete scheduler round trip.
+pub(super) fn sample(id: i32, hz: u64) -> Option<u64> {
+    match id {
+        0 | 5 => rtc::unix_nanoseconds(),
+        1 | 4 | 6 | 7 => {
+            Some((u128::from(constant_clock::ticks()) * 1_000_000_000 / u128::from(hz)) as u64)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn timespec(ns: u64) -> [u8; 16] {
+    let mut ts = [0; 16];
+    ts[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+    ts[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
+    ts
+}
+
 impl Task {
     /// Return true if the scheduler must suspend this task. Relative waits
     /// use the constant clock even when the caller selected wall time.

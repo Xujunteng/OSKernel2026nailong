@@ -1627,18 +1627,8 @@ impl FileState {
             279 => self.memfd_create::<U>(a, b as u32),
             285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self.metadata_at::<U, R>(fs, a, b, c).and_then(|meta| {
-                let (mut attrs, mut mask) = self.statx_attributes(meta.inode);
-                const MOUNT_ROOT: u64 = 0x2000;
-                if meta.mount != 0 && meta.mount != fs_context::ANON_MOUNT {
-                    mask |= MOUNT_ROOT;
-                    if meta.path() == ROOT_PATH
-                        || meta.inode == procfs::ROOT
-                        || self.instance_at_root(meta.path()).is_some()
-                    {
-                        attrs |= MOUNT_ROOT;
-                    }
-                }
-                write_statx::<U>(e, meta, self.stat_device(meta.inode), attrs, mask)
+                U::store(e, &self.statx_record(meta))?;
+                Ok(0)
             }),
             291 => Err(EINVAL),
             _ => Err(ENOSYS),
@@ -3278,6 +3268,44 @@ impl FileState {
             return Err(-1); // EPERM
         }
         Ok(())
+    }
+
+    fn statx_record(&self, meta: Located) -> [u8; 256] {
+        let (mut attrs, mut mask) = self.statx_attributes(meta.inode);
+        const MOUNT_ROOT: u64 = 0x2000;
+        if meta.mount != 0 && meta.mount != fs_context::ANON_MOUNT {
+            mask |= MOUNT_ROOT;
+            if meta.path() == ROOT_PATH
+                || meta.inode == procfs::ROOT
+                || self.instance_at_root(meta.path()).is_some()
+            {
+                attrs |= MOUNT_ROOT;
+            }
+        }
+        encode_statx(meta, self.stat_device(meta.inode), attrs, mask)
+    }
+
+    // Only RAM inodes are guaranteed not to require device access. Re-read
+    // the live inode, mount and flags for every query, including after unlink.
+    #[cfg(any(target_arch = "loongarch64", test))]
+    pub(crate) fn resident_statx(&self, fd: usize, flags: usize, mask: usize) -> Option<[u8; 256]> {
+        const EMPTY_PATH: usize = 0x1000;
+        const NO_AUTOMOUNT: usize = 0x800;
+        if flags & !NO_AUTOMOUNT != EMPTY_PATH || mask & 0x8000_0000 != 0 {
+            return None;
+        }
+        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
+        let Object::Node(inode) = file.object else {
+            return None;
+        };
+        if inode < FIRST_INODE {
+            return None;
+        }
+        let meta = self.ram.borrow().metadata(inode).ok()?;
+        Some(self.statx_record(Located {
+            meta,
+            mount: file.mount,
+        }))
     }
 
     fn statx_attributes(&self, inode: u32) -> (u64, u64) {
@@ -4991,7 +5019,9 @@ impl FileState {
                 len
             };
             if write && inode >= FIRST_INODE {
-                self.ram.borrow().write_preflight(inode, position, len, false)?;
+                self.ram
+                    .borrow()
+                    .write_preflight(inode, position, len, false)?;
             }
             if len == 0 {
                 return Ok(0);
@@ -6344,13 +6374,12 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata, device: blocks::DeviceNumber)
     Ok(0)
 }
 
-fn write_statx<U: User>(
-    ptr: usize,
+fn encode_statx(
     meta: Located,
     device: blocks::DeviceNumber,
     attributes: u64,
     attributes_mask: u64,
-) -> Result<usize> {
+) -> [u8; 256] {
     let mut bytes = [0; 256];
     bytes[136..140].copy_from_slice(&device.major.to_le_bytes());
     bytes[140..144].copy_from_slice(&device.minor.to_le_bytes());
@@ -6383,8 +6412,7 @@ fn write_statx<U: User>(
         bytes[offset..offset + 8].copy_from_slice(&seconds.to_le_bytes());
         bytes[offset + 8..offset + 12].copy_from_slice(&nanos.to_le_bytes());
     }
-    U::store(ptr, &bytes)?;
-    Ok(0)
+    bytes
 }
 
 fn errno(error: ext4::Error) -> isize {

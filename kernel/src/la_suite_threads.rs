@@ -238,11 +238,7 @@ impl Tasks<'_> {
             }
             113 => {
                 let raw = match args[0] as i32 {
-                    0 | 5 => crate::la::rtc::unix_nanoseconds(),
-                    1 | 4 | 6 | 7 => Some(
-                        ((u128::from(constant_clock::ticks()) * 1_000_000_000) / u128::from(hz))
-                            as u64,
-                    ),
+                    id @ (0 | 1 | 4..=7) => clock::sample(id, hz),
                     2 | 3 => {
                         let ticks = if args[0] as i32 == 3 {
                             u128::from(task.thread_cpu.user) + u128::from(task.thread_cpu.system)
@@ -255,10 +251,7 @@ impl Tasks<'_> {
                     _ => return Some(-22),
                 };
                 let Some(ns) = raw else { return Some(-5) };
-                let mut ts = [0; 16];
-                ts[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-                ts[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
-                UserMemory::store(args[1], &ts).map(|()| Some(0))
+                UserMemory::store(args[1], &clock::timespec(ns)).map(|()| Some(0))
             }
             137 => self.sigtimedwait(args, hz),
             _ => unreachable!(),

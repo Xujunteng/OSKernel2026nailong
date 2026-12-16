@@ -11685,3 +11685,76 @@ fn inline_memory_devices_preserve_access_mode_and_eof() {
     assert_eq!(buf, [0; 5]);
     assert!(!files.resident_device_io(3, &mut [1; 4097], false));
 }
+
+#[test]
+fn resident_statx_and_ready_sets_track_live_file_descriptions() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    HostUser::store(0, b"tmpstat\0").unwrap();
+    let open = [-100isize as usize, 0, 0o102, 0o600, 0, 0];
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open), 3);
+    HostUser::store(16, b"\0").unwrap();
+    for size in [0, 3, 4097, 1] {
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 46, [3, size, 0, 0, 0, 0]),
+            0
+        );
+        // musl adds AT_NO_AUTOMOUNT when implementing fstat via statx.
+        for flags in [0x1000, 0x1800] {
+            assert_eq!(
+                files.syscall::<HostUser, _>(&mut fs, 291, [3, 16, flags, 0x7ff, 256, 0]),
+                0
+            );
+            let mut expected = [0; 256];
+            HostUser::load(256, &mut expected).unwrap();
+            assert_eq!(files.resident_statx(3, flags, 0x7ff), Some(expected));
+            assert_eq!(
+                u64::from_le_bytes(expected[40..48].try_into().unwrap()),
+                size as u64
+            );
+        }
+    }
+    for flags in [0, 0x800, 0x1001, 0x7000] {
+        assert!(files.resident_statx(3, flags, 0x7ff).is_none());
+    }
+    assert!(files.resident_statx(3, 0x1800, 0x8000_0000).is_none());
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 24, [3, 70, 0, 0, 0, 0]),
+        70
+    );
+    let mut mask = ((1u128 << 70) | 8).to_le_bytes();
+    assert_eq!(files.regular_ready(71, &mut mask), Some(2));
+    // fd 70 lies just outside nfds. Bits up to the next 64-bit word
+    // must be zeroed on success, even when they refer to an invalid fd.
+    let mut padded = ((1u128 << 127) | u128::from_le_bytes(mask)).to_le_bytes();
+    assert_eq!(files.regular_ready(70, &mut padded), Some(1));
+    assert_eq!(padded, 8u128.to_le_bytes());
+    let mut invalid = ((1u128 << 127) | 24).to_le_bytes();
+    let before = invalid;
+    assert_eq!(files.regular_ready(70, &mut invalid), None);
+    assert_eq!(invalid, before);
+    assert_eq!(files.regular_ready(71, &mut mask[..8]), None);
+    assert_eq!(files.regular_ready(71, &mut [0; 16]), None);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [3, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert!(files.resident_statx(3, 0x1800, 0x7ff).is_none());
+    assert_eq!(files.regular_ready(71, &mut mask), None);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 59, [512, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert!(files.resident_statx(3, 0x1800, 0x7ff).is_none());
+    assert_eq!(files.regular_ready(71, &mut mask), None);
+    HostUser::store(0, b"tmpstat\0").unwrap();
+    let path = files.syscall::<HostUser, _>(&mut fs, 56, [open[0], 0, 0o10000000, 0, 0, 0]);
+    assert!(path >= 0);
+    assert_eq!(
+        files.regular_ready(64, &mut (1u64 << path).to_le_bytes()),
+        None
+    );
+}
