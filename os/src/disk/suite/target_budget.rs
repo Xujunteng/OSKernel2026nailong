@@ -10,17 +10,43 @@ struct ForkWindow {
     first: u64,
     last: u64,
     count: u32,
+    window_start: u64,
+    retired: u32,
+    completed: u32,
+    busy_windows: u8,
 }
 
 impl ForkWindow {
-    fn sustained(&mut self, now: u64, hz: u64) -> bool {
+    fn record(&mut self, now: u64, hz: u64) -> bool {
         if self.count == 0 || now < self.last || now - self.last > hz / 3 {
-            self.first = now;
-            self.count = 0;
+            *self = Self {
+                first: now,
+                window_start: now,
+                ..Self::default()
+            };
+        } else if now - self.window_start >= hz {
+            // Count actual exits in consecutive windows. A large initial
+            // burst, slow replenishment, and a pool of live workers are
+            // different from continuously replacing short-lived children.
+            if self.retired >= 32 {
+                self.busy_windows = self.busy_windows.saturating_add(1);
+            } else {
+                self.busy_windows = 0;
+                self.completed = 0;
+            }
+            self.window_start = now;
+            self.retired = 0;
         }
         self.last = now;
         self.count = self.count.saturating_add(1);
-        self.count >= 128 && now - self.first >= hz.saturating_mul(6)
+        self.busy_windows >= 3 && self.completed >= 128
+    }
+
+    fn retire(&mut self, born: u64) {
+        if born >= self.first {
+            self.retired = self.retired.saturating_add(1);
+            self.completed = self.completed.saturating_add(1);
+        }
     }
 }
 
@@ -29,6 +55,7 @@ struct Member {
     forks: ForkWindow,
     pid: usize,
     root: bool,
+    direct: bool,
     job: u64,
     deadline: u64,
     hard_stop: u64,
@@ -90,14 +117,22 @@ impl TargetBudget {
     }
 
     fn limit_forks(&mut self, leader: usize, now: u64) {
-        let root = &mut self.members[leader];
-        if !root.root || root.signalled || !root.forks.sustained(now, self.hz) {
+        let root = &self.members[leader];
+        if !root.root || root.signalled || now >= root.deadline {
             return;
         }
-        // Leave two seconds for a finite burst to finish. Do not shorten a
-        // group with a persistent worker, or extend any previous deadline.
-        let stop = now.saturating_add(self.hz.saturating_mul(2));
         let job = root.job;
+        let root = &mut self.members[leader];
+        // Evaluate only when another direct child is created. A finite burst
+        // followed by computation or a wait keeps its original deadline.
+        let rapid = root.forks.record(now, self.hz);
+        let stop = if rapid {
+            now
+        } else if root.forks.count >= 128 && now - root.forks.first >= self.hz.saturating_mul(6) {
+            now.saturating_add(self.hz.saturating_mul(2))
+        } else {
+            return;
+        };
         if stop >= root.deadline
             || self
                 .members
@@ -119,7 +154,7 @@ impl TargetBudget {
             return;
         }
         let root = parent == self.shell;
-        let (job, deadline, hard_stop) = if root {
+        let (job, deadline, hard_stop, direct) = if root {
             // PID reuse must not link a new command to surviving descendants.
             self.sequence = self.sequence.wrapping_add(1);
             let deadline = now.saturating_add(self.limit);
@@ -127,11 +162,12 @@ impl TargetBudget {
                 self.sequence,
                 deadline,
                 deadline.saturating_add(self.idle_limit),
+                false,
             )
         } else if let Some(index) = self.members.iter().position(|m| m.pid == parent) {
             self.limit_forks(index, now);
             let m = &self.members[index];
-            (m.job, m.deadline, m.hard_stop)
+            (m.job, m.deadline, m.hard_stop, m.root)
         } else {
             return;
         };
@@ -140,6 +176,7 @@ impl TargetBudget {
             forks: ForkWindow::default(),
             pid: child,
             root,
+            direct,
             job,
             deadline,
             hard_stop,
@@ -175,7 +212,16 @@ impl TargetBudget {
         if let Some(i) = self.members.iter().position(|m| m.pid == pid) {
             // Surviving descendants retain the original deadline even if the
             // leader exits and its numeric PID becomes available again.
-            self.members.swap_remove(i);
+            let child = self.members.swap_remove(i);
+            if child.direct
+                && !child.signalled
+                && let Some(root) = self
+                    .members
+                    .iter_mut()
+                    .find(|m| m.root && m.job == child.job)
+            {
+                root.forks.retire(child.born);
+            }
         }
     }
 
@@ -374,6 +420,85 @@ mod tests {
         assert_eq!(b.next(), Some(835));
         b.exit(2);
         assert_eq!(b.take_expired(835), None);
+    }
+
+    #[test]
+    fn worker_turnover_budget_only_expires_on_another_fork_and_keeps_job_identity() {
+        let mut b = TargetBudget::new();
+        b.start(1, 100, 12);
+        b.fork(1, 2, 0);
+        b.fork(1, 9, 1);
+        for t in 0..300 {
+            b.fork(2, 3, t);
+            b.exit(3);
+        }
+        assert_eq!(b.next(), Some(1200));
+        assert_eq!(b.take_expired(300), None);
+        b.fork(2, 4, 300);
+        b.account_idle(4, 300, 400);
+        assert_eq!(b.take_expired(300), Some(4));
+        assert_eq!(b.take_expired(300), Some(2));
+        assert_eq!(b.next(), Some(1201));
+    }
+
+    #[test]
+    fn gaps_persistent_workers_and_a_slow_interval_protect_ordinary_work() {
+        for scenario in 0..3 {
+            let mut b = TargetBudget::new();
+            b.start(1, 100, 12);
+            b.fork(1, 2, 0);
+            for t in 0..490 {
+                if scenario == 0 && (200..250).contains(&t)
+                    || scenario == 1 && (200..300).contains(&t) && t % 4 != 0
+                {
+                    continue;
+                }
+                if scenario == 2 && t == 200 {
+                    b.fork(2, 4, t);
+                }
+                b.fork(2, 3, t);
+                b.exit(3);
+                // The background worker stays alive through the last fork.
+            }
+            assert_eq!(b.next(), Some(1200));
+        }
+    }
+
+    #[test]
+    fn large_pool_without_retirements_and_grandchildren_do_not_spend_credit() {
+        let mut b = TargetBudget::new();
+        b.start(1, 100, 12);
+        b.fork(1, 2, 0);
+        for t in 0..=350 {
+            b.fork(2, 3 + t as usize, t);
+            b.fork(3 + t as usize, 900, t);
+            b.exit(900);
+        }
+        assert_eq!(b.next(), Some(1200));
+        assert_eq!(b.members[0].forks.completed, 0);
+    }
+
+    #[test]
+    fn batches_share_a_budget_but_retired_children_do_not_follow_recycled_pids() {
+        let mut b = TargetBudget::new();
+        b.start(1, 100, 12);
+        b.fork(1, 2, 0);
+        b.fork(2, 3, 1);
+        b.exit(2);
+        b.fork(1, 2, 2);
+        b.exit(3);
+        assert_eq!(b.members[0].forks.completed, 0);
+        for t in (3..303).step_by(10) {
+            for pid in 10..18 {
+                b.fork(2, pid, t);
+            }
+            for pid in 10..18 {
+                b.exit(pid);
+            }
+        }
+        b.fork(2, 10, 303);
+        assert_eq!(b.take_expired(303), Some(10));
+        assert_eq!(b.take_expired(303), Some(2));
     }
 
     #[test]
