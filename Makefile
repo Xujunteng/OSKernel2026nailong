@@ -173,7 +173,20 @@ test-elf:
 	build/linux-elf-tests
 	rustc --edition=2024 --test os/src/sha256.rs -o build/sha256-tests
 	build/sha256-tests
-test: test-elf
+.PHONY: test-la-dispatch-timer test-platform-waits
+test-la-dispatch-timer:
+	mkdir -p build
+	rustc --edition=2024 --test tests/la_dispatch_timer_host.rs -o build/la-dispatch-timer-tests
+	build/la-dispatch-timer-tests
+
+# Run both probes against one build of the official kernels. Cross GCC is
+# required only for this guest regression, never for make all or make test.
+test-platform-waits: test-la-dispatch-timer
+	$(MAKE) all NAILONG_BUILD_PROFILE=official RV_KERNEL=build/waits-rv LA_KERNEL=build/waits-la
+	KERNEL="$(CURDIR)/build/waits-rv" sh scripts/test-rv-waits.sh
+	KERNEL_LA="$(CURDIR)/build/waits-la" sh scripts/test-la-waits.sh
+
+test: test-elf test-la-dispatch-timer
 	rustc --edition=2024 --test --cfg 'feature="la-firstcase"' --cfg 'feature="la-suite"' tests/la_mm_host.rs -o build/la-mm-tests
 	build/la-mm-tests
 	rustc --edition=2024 --test kernel/src/la_signals.rs -o build/la-signals-tests
