@@ -67,6 +67,7 @@ impl Task {
                 return Some(Step::Datagram(sent));
             }
             Ok(Some(Attempt::WaitLocal(generation))) => {
+                self.save_unix_wait(files, call, &args);
                 self.state = files
                     .local_io_wait(call, args[0])
                     .map_or(State::PipeWait(generation), State::LocalIoWait);

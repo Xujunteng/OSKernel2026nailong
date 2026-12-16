@@ -616,6 +616,11 @@ impl FsPaths {
     };
 }
 
+/// An open UNIX endpoint survives dup and fork. Both fd and file slots can
+/// be recycled while the caller sleeps, so neither is an identity by itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnixWait(unix::BoundUnix);
+
 /// A local wait observes changes to pipe endpoints and to the calling
 /// process's descriptor numbers (including replacement via dup3).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1394,6 +1399,35 @@ impl FileState {
             wait.pipes = self.pipes.poll_generation;
         }
         wait
+    }
+
+    /// Capture only after a blocking attempt, before releasing the VFS.
+    pub(crate) fn unix_wait(&self, call: usize, args: &[usize; 6]) -> Option<UnixWait> {
+        let endpoint = |fd| match self.open_file(fd).ok()?.1.object {
+            Object::UnixSocket(id) => Some(UnixWait(id)),
+            Object::UnixStream(stream) => Some(UnixWait(stream.local)),
+            _ => None,
+        };
+        match call {
+            63..=66 | 202 | 203 | 206 | 207 | 242 => endpoint(args[0]),
+            71 => endpoint(args[0] as u32 as usize),
+            // A blocking splice has at most one socket; the other end is a pipe.
+            76 => endpoint(args[0] as u32 as usize).or_else(|| endpoint(args[2] as u32 as usize)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn check_unix_wait(
+        &self,
+        wait: UnixWait,
+        call: usize,
+        args: &[usize; 6],
+    ) -> Result<()> {
+        if self.unix_wait(call, args) == Some(wait) {
+            Ok(())
+        } else {
+            Err(EBADF)
+        }
     }
 
     pub(crate) fn local_io_wait(&self, syscall: usize, fd: usize) -> Option<LocalFdWait> {

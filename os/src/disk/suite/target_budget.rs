@@ -42,8 +42,13 @@ impl ForkWindow {
         self.busy_windows >= 3 && self.completed >= 128
     }
 
-    fn retire(&mut self, born: u64) {
-        if born >= self.first {
+    fn retire(&mut self, born: u64, hz: u64) {
+        // An overlapping long-lived child (e.g. a shell's alarm helper)
+        // protects the cleanup phase too. Use the last observed fork as
+        // a lower bound on its lifetime, without a clock read on exit.
+        if self.last.saturating_sub(born) >= hz {
+            *self = Self::default();
+        } else if born >= self.first {
             self.retired = self.retired.saturating_add(1);
             self.completed = self.completed.saturating_add(1);
         }
@@ -220,7 +225,7 @@ impl TargetBudget {
                     .iter_mut()
                     .find(|m| m.root && m.job == child.job)
             {
-                root.forks.retire(child.born);
+                root.forks.retire(child.born, self.hz);
             }
         }
     }
@@ -439,6 +444,24 @@ mod tests {
         assert_eq!(b.take_expired(300), Some(4));
         assert_eq!(b.take_expired(300), Some(2));
         assert_eq!(b.next(), Some(1201));
+    }
+
+    #[test]
+    fn retiring_a_long_running_child_protects_cleanup_forks() {
+        let mut b = TargetBudget::new();
+        b.start(1, 100, 12);
+        b.fork(1, 2, 0);
+        b.fork(2, 4, 0);
+        for t in 1..325 {
+            b.fork(2, 3, t);
+            b.exit(3);
+        }
+        b.exit(4);
+        // A shell can reap its monitor before spawning cleanup commands.
+        b.fork(2, 5, 326);
+        assert_eq!(b.next(), Some(1200));
+        b.exit(5);
+        assert_eq!(b.take_expired(327), None);
     }
 
     #[test]

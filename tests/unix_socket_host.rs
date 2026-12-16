@@ -482,3 +482,57 @@ fn pathname_stream_listen_connect_and_accept_keep_stream_semantics() {
         check_stream(v, accepted as usize, client);
     });
 }
+
+#[test]
+fn datagram_writable_edge_survives_a_full_queue_between_waits() {
+    with_vfs(|v| {
+        let [a, b] = v.pair(SOCK_DGRAM | NONBLOCK);
+        let ep = v.call(20, [0; 6]) as usize;
+        let events = u32::from(POLLOUT) | 1 << 31;
+        HostUser::store(POLLFD, &events.to_ne_bytes()).unwrap();
+        HostUser::store(POLLFD + 8, &99u64.to_ne_bytes()).unwrap();
+        assert_eq!(v.call(21, [ep, 1, a, POLLFD, 0, 0]), 0);
+        let wait = [ep, RX, 1, 0, 0, 0];
+        assert_eq!(v.call(22, wait), 1);
+        assert_eq!(v.call(22, wait), 0);
+        let send = [a, TX, 1, 0, 0, 0];
+        let receive = [b, RX, 1, 0, 0, 0];
+        for _ in 0..1024 {
+            if v.call(64, send) == EAGAIN {
+                break;
+            }
+        }
+        assert_eq!(v.call(64, send), EAGAIN);
+        // No intervening epoll_wait sampled the not-writable state.
+        assert_eq!(v.call(63, receive), 1);
+        assert_eq!(v.call(22, wait), 1);
+        assert_eq!(word(RX), usize::from(POLLOUT));
+        assert_eq!(v.call(22, wait), 0);
+        // Draining a queue which still has room is not another edge.
+        assert_eq!(v.call(63, receive), 1);
+        assert_eq!(v.call(22, wait), 0);
+    });
+}
+
+#[test]
+fn blocked_datagram_receive_checks_open_identity_before_retry() {
+    with_vfs(|v| {
+        let [a, b] = v.pair(SOCK_DGRAM);
+        let [c, d] = v.pair(SOCK_DGRAM);
+        let args = [b, RX, 1, 0, 0, 0];
+        assert_eq!(v.attempt(207, args), None);
+        let waiting = v.files.unix_wait(207, &args).unwrap();
+        let alias = v.call(23, [b, 0, 0, 0, 0, 0]) as usize;
+        assert_eq!(v.call(24, [alias, b, 0, 0, 0, 0]), b as isize);
+        assert_eq!(v.files.check_unix_wait(waiting, 207, &args), Ok(()));
+        v.close(alias);
+        HostUser::store(TX, b"Q").unwrap();
+        assert_eq!(v.call(64, [c, TX, 1, 0, 0, 0]), 1);
+        assert_eq!(v.call(24, [d, b, 0, 0, 0, 0]), b as isize);
+        assert_eq!(v.files.check_unix_wait(waiting, 207, &args), Err(-9));
+        // A fresh receive, and only a fresh one, can read the replacement.
+        assert_eq!(v.call(207, args), 1);
+        assert_eq!(&load::<1>(RX), b"Q");
+        v.close(a);
+    });
+}

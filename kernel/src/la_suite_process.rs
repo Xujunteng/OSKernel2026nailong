@@ -126,6 +126,8 @@ impl State {
 struct Task {
     select_wait: Option<select::Wait>,
     socket_wait: Option<socket::Retry>,
+    // Keep a suspended syscall separate from calls made by a signal handler.
+    unix_wait: Option<(usize, usize, crate::vfs::UnixWait)>,
     id: ProcessIdentity,
     group: usize,
     // Processes may share an image without sharing a thread group.
@@ -168,6 +170,7 @@ impl Task {
     const EMPTY: Self = Self {
         select_wait: None,
         socket_wait: None,
+        unix_wait: None,
         group: 0,
         vm: 0,
         sighand: 0,
@@ -207,6 +210,17 @@ impl Task {
 
     fn is_process(&self, slot: usize) -> bool {
         self.group == slot && self.state != State::Free
+    }
+
+    fn retrying_unix(&self) -> bool {
+        self.unix_wait
+            .is_some_and(|(pc, sp, _)| pc == self.context.pc && sp == self.context.regs[3])
+    }
+
+    fn save_unix_wait(&mut self, files: &crate::vfs::FileState, call: usize, args: &[usize; 6]) {
+        if let Some(wait) = files.unix_wait(call, args) {
+            self.unix_wait = Some((self.context.pc, self.context.regs[3], wait));
+        }
     }
 
     fn complete_syscall(&mut self, value: isize) {
@@ -277,6 +291,7 @@ impl Task {
                         .proc_exec(slot, &filename, argv.iter().copied());
                     self.context = Context::new(user.entry, user.sp);
                     self.socket_wait = None;
+                    self.unix_wait = None;
                     self.credentials.after_exec();
                     self.dumpable = self.credentials.normal_dumpability();
                     fs.descriptors.credentials = self.credentials;
@@ -991,6 +1006,7 @@ impl<'a> Tasks<'a> {
         let mut task = Task {
             select_wait: None,
             socket_wait: None,
+            unix_wait: None,
             signals: self.slots[self.active].signals.fork(),
             stopped: false,
             job_event: None,
@@ -1347,7 +1363,8 @@ pub(super) fn run(
             && leader.shared_pending.mask == 0
             && tasks.slots[active].signals.pending.mask == 0
             && tasks.slots[active].wait_pgid.is_none()
-            && tasks.slots[active].select_wait.is_none();
+            && tasks.slots[active].select_wait.is_none()
+            && tasks.slots[active].unix_wait.is_none();
         let task = &mut tasks.slots[active];
         suite_vm::refresh(space);
         let entered_at = constant_clock::ticks();
@@ -1469,6 +1486,14 @@ pub(super) fn run(
                 root_stop = Some(stop);
             }
             tasks.exit_task(active, status, event.code != 11 || id == 94, space, fs);
+        } else if task.retrying_unix()
+            && let Some((_, _, wait)) = task.unix_wait.take()
+            && let Err(error) = fs.descriptors.check_unix_wait(wait, id, &args)
+        {
+            // Validate before either the network or ordinary file path can
+            // interpret the old syscall arguments using a replacement fd.
+            task.complete_syscall(error);
+            continue;
         } else if let Some(step) = task.try_socket(fs.descriptors, id, args, hz, tgid) {
             match step {
                 socket::Step::Complete => continue,
@@ -2005,6 +2030,7 @@ pub(super) fn run(
                     }
                     // No bytes transferred. Preserve both the syscall PC and
                     // arguments so PLV3 retries after the pipe state changes.
+                    tasks.slots[active].save_unix_wait(fs.descriptors, id, &args);
                     let generation = fs.descriptors.pipe_generation();
                     tasks.slots[active].state = if id == 25
                         && crate::vfs::is_blocking_record_lock(args[1] as u32)

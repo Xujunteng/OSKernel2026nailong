@@ -37,17 +37,18 @@ pub(super) struct EpollEntry {
     pub(super) data: u64,
     disabled: bool,
     last_ready: u32,
-    last_read_epoch: u64,
+    last_epochs: (u64, u64),
 }
 
 impl EpollEntry {
     // poll/select and an outer epoll must see the same pending events as
     // epoll_wait, without consuming them.
-    fn pending(&self, current: u32, epoch: u64) -> bool {
+    fn pending(&self, current: u32, epochs: (u64, u64)) -> bool {
         current != 0
             && (self.events & EPOLLET == 0
                 || current & !self.last_ready != 0
-                || (current & EPOLLIN != 0 && self.last_read_epoch != epoch))
+                || (current & EPOLLIN != 0 && self.last_epochs.0 != epochs.0)
+                || (current & EPOLLOUT != 0 && self.last_epochs.1 != epochs.1))
     }
 }
 
@@ -225,7 +226,7 @@ impl FileState {
                     data,
                     disabled: false,
                     last_ready: 0,
-                    last_read_epoch: 0,
+                    last_epochs: (0, 0),
                 });
             }
             EPOLL_CTL_MOD => {
@@ -238,7 +239,7 @@ impl FileState {
                 instance.entries[idx].data = data;
                 instance.entries[idx].disabled = false;
                 instance.entries[idx].last_ready = 0;
-                instance.entries[idx].last_read_epoch = 0;
+                instance.entries[idx].last_epochs = (0, 0);
             }
             EPOLL_CTL_DEL => {
                 let idx = pos.ok_or(ENOENT)?;
@@ -327,22 +328,23 @@ impl FileState {
     }
 
     // Readiness wakeups are global hints. Only activity on the watched
-    // queue can retrigger EPOLLIN while that queue remains readable.
-    fn epoll_read_epoch(&self, entry: &EpollEntry) -> u64 {
+    // queue can retrigger an edge between two readiness samples.
+    fn epoll_epochs(&self, entry: &EpollEntry) -> (u64, u64) {
         if entry.events & EPOLLET == 0 {
-            return 0;
+            return (0, 0);
         }
-        match self.files[entry.open_slot].map(|file| file.object) {
+        let read = match self.files[entry.open_slot].map(|file| file.object) {
             Some(Object::PipeRead(index)) => self.pipes.read_epoch(index),
             Some(Object::Fifo(end)) => self.pipes.read_epoch(end.queue),
             Some(Object::UnixStream(stream)) => self.pipes.read_epoch(stream.receive),
-            Some(Object::UnixSocket(id)) => self.unix.epoch(id),
+            Some(Object::UnixSocket(id)) => return self.unix.epochs(id),
             Some(Object::EventFd(index)) => self.eventfds.read_epoch(index),
             Some(Object::Inotify(index)) => self.inotifies.read_epoch(index),
             Some(Object::Fanotify(index)) => self.fanotifies.read_epoch(index),
             Some(Object::TimerFd(index)) => self.timerfds.read_epoch(index),
             _ => 0,
-        }
+        };
+        (read, 0)
     }
 
     pub(super) fn epoll_events(&self, index: usize, depth: u8) -> (u16, u16, bool) {
@@ -359,7 +361,7 @@ impl FileState {
             if let Some((ready, always, net)) = self.slot_events(entry.open_slot, depth + 1) {
                 has_network |= net;
                 let mask = u32::from(((entry.events as u16) & ready) | always);
-                ready_any |= entry.pending(mask, self.epoll_read_epoch(entry));
+                ready_any |= entry.pending(mask, self.epoll_epochs(entry));
             }
         }
         let out = if ready_any { POLLIN | POLLRDNORM } else { 0 };
@@ -390,7 +392,7 @@ impl FileState {
         let start = instance.cursor % snapshot.len().max(1);
         let mut out_count = 0usize;
         let mut has_network = false;
-        let mut updates: Vec<(usize, Option<bool>, u32, u64)> = Vec::new();
+        let mut updates = Vec::new();
         let mut last_delivered = None;
         for step in 0..snapshot.len() {
             let idx = (start + step) % snapshot.len();
@@ -403,10 +405,10 @@ impl FileState {
             };
             has_network |= net;
             let current = u32::from(((entry.events as u16) & ready) | always);
-            let write_gen = self.epoll_read_epoch(&entry);
-            if !entry.pending(current, write_gen) {
+            let epochs = self.epoll_epochs(&entry);
+            if !entry.pending(current, epochs) {
                 if current == 0 && entry.events & EPOLLET != 0 && entry.last_ready != 0 {
-                    updates.push((idx, None, 0, write_gen));
+                    updates.push((idx, None, 0, epochs));
                 }
                 continue;
             }
@@ -419,20 +421,20 @@ impl FileState {
                 out_count += 1;
                 last_delivered = Some(idx);
                 let disable = (entry.events & EPOLLONESHOT != 0).then_some(true);
-                updates.push((idx, disable, current, write_gen));
+                updates.push((idx, disable, current, epochs));
             }
         }
         drop(epolls);
         if !updates.is_empty() || last_delivered.is_some() {
             let mut epolls = self.epolls.borrow_mut();
             let inst = &mut epolls.slots[ep_index];
-            for (idx, disable, last_ready, wg) in updates {
+            for (idx, disable, last_ready, epochs) in updates {
                 if let Some(entry) = inst.entries.get_mut(idx) {
                     if let Some(d) = disable {
                         entry.disabled = d;
                     }
                     entry.last_ready = last_ready;
-                    entry.last_read_epoch = wg;
+                    entry.last_epochs = epochs;
                 }
             }
             if let Some(last) = last_delivered

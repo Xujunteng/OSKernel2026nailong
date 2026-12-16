@@ -170,6 +170,7 @@ struct Endpoint {
     records: VecDeque<Record>,
     bytes: usize,
     epoch: u64,
+    space_epoch: u64,
     shut_read: bool,
     shut_write: bool,
 }
@@ -214,6 +215,7 @@ impl Sockets {
             records: VecDeque::new(),
             bytes: 0,
             epoch: 0,
+            space_epoch: 0,
             shut_read: false,
             shut_write: false,
         });
@@ -262,8 +264,13 @@ impl Sockets {
         };
         (readable | writable | read_end, hup)
     }
-    pub(super) fn epoch(&self, id: BoundUnix) -> u64 {
-        self.get(id).map_or(0, |s| s.epoch)
+    pub(super) fn epochs(&self, id: BoundUnix) -> (u64, u64) {
+        let Ok(s) = self.get(id) else { return (0, 0) };
+        // A connected sender watches its peer's receive queue for space.
+        let write = s
+            .peer
+            .map_or(0, |peer| self.get(peer).map_or(u64::MAX, |p| p.space_epoch));
+        (s.epoch, write)
     }
     pub(super) fn head(&self, id: BoundUnix) -> Option<usize> {
         self.get(id)
@@ -867,8 +874,12 @@ impl FileState {
         // count as the queue's readiness flag or split a short receive.
         if flags & MSG_PEEK == 0 {
             let s = self.unix.get_mut(id)?;
+            let was_full = !s.room();
             let msg = s.records.pop_front().expect("peeked datagram");
             s.bytes -= full;
+            if was_full && s.room() {
+                s.space_epoch = s.space_epoch.wrapping_add(1);
+            }
             self.unix.charged -= msg.charge();
             self.local_change();
         }

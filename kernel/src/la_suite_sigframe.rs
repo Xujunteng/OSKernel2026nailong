@@ -228,6 +228,12 @@ impl Tasks<'_> {
                     task.complete_syscall(-4);
                 }
             }
+            State::PipeWait(_) | State::LocalIoWait(_) | State::Ready if task.retrying_unix() => {
+                if self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0 {
+                    task.unix_wait = None;
+                    task.complete_syscall(-4);
+                }
+            }
             // Keep its deadline until this task actually takes a signal.
             State::ClockSleep { .. } => return,
             State::Futex { .. } | State::Sleeping(_) => task.context.regs[4] = -4isize as usize,

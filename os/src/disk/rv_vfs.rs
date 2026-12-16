@@ -344,12 +344,16 @@ fn deliver_pending_signals() {
 }
 
 fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
+    let mut unix_wait = None;
     let lock_wait = id == 25 && is_blocking_record_lock(args[1] as u32);
     // Regular-file writes and truncates may queue SIGXFSZ for the caller.
     let tid = crate::task::current_task().unwrap().getpid();
     loop {
         let (result, before, after, truncation, lease_deadline, interest) =
             with_files(|files, fs| {
+                if let Some(wait) = unix_wait {
+                    files.check_unix_wait(wait, id, &args)?;
+                }
                 let before = files.pipe_generation();
                 if let Some(pid) = files.proc_maps_request(id, args) {
                     crate::task::disk_suite::usage::publish_proc_stats(files);
@@ -380,6 +384,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                     files.take_file_truncation(),
                     wait_rem_ns,
                     if result.is_none() {
+                        unix_wait = files.unix_wait(id, &args);
                         files.local_io_wait(id, args[0])
                     } else {
                         None
@@ -454,13 +459,18 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     use super::vfs::rv_socket::Attempt;
     use crate::{task, timer};
     let mut expected = None;
+    let mut unix_wait = None;
     let mut deadline = None;
     loop {
         let mut interest = None;
         let result = with_process_files(|files| {
             let before = files.pipe_generation();
+            if let Some(wait) = unix_wait {
+                files.check_unix_wait(wait, id, &args)?;
+            }
             let attempt = files.socket_call::<UserMemory>(id, args, expected);
             if matches!(attempt, Ok(Some(Attempt::WaitLocal(_)))) {
+                unix_wait = files.unix_wait(id, &args);
                 interest = files.local_io_wait(id, args[0]);
             }
             Ok((attempt, before, files.pipe_generation()))
