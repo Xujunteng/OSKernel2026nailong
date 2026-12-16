@@ -58,7 +58,7 @@ fn resident(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
             return None;
         }
         if offset < IMAGE_BYTES {
-            Some(backing.image.add(offset))
+            Some(backing.image_at(offset))
         } else if access & STACK_RESIDENT != 0 {
             Some(backing.stack.cast::<u8>().add(offset - IMAGE_BYTES))
         } else {
@@ -229,48 +229,72 @@ impl Task {
         let at = input.capture_call(id, args, UserMemory::load)?;
         input.with_vectors(|path, argv, envp| {
             let filename = crate::linux_exec::exec_name(at.0, path);
-            let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
-            let (exe, identity) =
-                headers.resolve_at(at, path, &filename, fs.elf_buffer, |dir, name, output| {
-                    fs.descriptors
-                        .load_exec_at(fs.disk, dir, name, output, &mut fs.cached_exec)
-                })?;
-            exe.with_argv(argv, |argv| {
-                // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
-                // validates everything before touching the stopped task's pages.
-                let mut interpreter = None;
-                let files = fs.descriptors.prepare_exec_files()?;
-                let program = fs.load_program(exe.size, &mut interpreter)?;
-                let user = image_pool::exec(vm, &filename, argv, envp, stack_limit, program)?;
-                // Commit to the new image only after the path, ELF and initial
-                // stack are valid. The current slot and parent/child IDs survive.
-                if self.vm == vm {
-                    suite_vm::exit(space, fs.descriptors);
+            // Keep a large immutable main program hot when a small helper
+            // alternates with it. Use only the unused tail for the helper
+            // and its interpreter. EFBIG before commit retries with the
+            // original full buffer, including full script resolution.
+            const SMALL: usize = 256 * 1024;
+            let offset = fs.cached_exec.map_or(0, |(_, n)| n);
+            let try_tail = offset > SMALL && offset + SMALL <= fs.elf_buffer.len();
+            let mut attempt = |start: usize| {
+                let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
+                let mut temporary = None;
+                let (buffer, cached) = if start == 0 {
+                    (&mut *fs.elf_buffer, &mut fs.cached_exec)
                 } else {
-                    // Select the new empty layout before start_image sets its
-                    // page limit. Never reset the still-shared old layout.
-                    ACTIVE_GROUP.store(vm, Ordering::Relaxed);
-                    suite_vm::select(vm, space);
-                    self.vm = vm;
+                    (&mut fs.elf_buffer[start..start + SMALL], &mut temporary)
+                };
+                let (exe, identity) =
+                    headers.resolve_at(at, path, &filename, buffer, |dir, name, output| {
+                        fs.descriptors
+                            .load_exec_at(fs.disk, dir, name, output, cached)
+                    })?;
+                let key = *cached;
+                exe.with_argv(argv, |argv| {
+                    // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
+                    // validates everything before touching the stopped task's pages.
+                    let mut interpreter = None;
+                    let files = fs.descriptors.prepare_exec_files()?;
+                    let program = fs.load_program(start, exe.size, &mut interpreter)?;
+                    let user =
+                        image_pool::exec(vm, &filename, argv, envp, stack_limit, key, program)?;
+                    // Commit to the new image only after the path, ELF and initial
+                    // stack are valid. The current slot and parent/child IDs survive.
+                    if self.vm == vm {
+                        suite_vm::exit(space, fs.descriptors);
+                    } else {
+                        // Select the new empty layout before start_image sets its
+                        // page limit. Never reset the still-shared old layout.
+                        ACTIVE_GROUP.store(vm, Ordering::Relaxed);
+                        suite_vm::select(vm, space);
+                        self.vm = vm;
+                    }
+                    self.mapping = user.mapping;
+                    activate_image(space, self.mapping, Some(user.sp));
+                    fs.descriptors.set_exec_identity(identity, interpreter);
+                    fs.descriptors.commit_exec_files(files);
+                    fs.descriptors
+                        .proc_exec(slot, &filename, argv.iter().copied());
+                    self.context = Context::new(user.entry, user.sp);
+                    self.socket_wait = None;
+                    self.credentials.after_exec();
+                    self.dumpable = self.credentials.normal_dumpability();
+                    fs.descriptors.credentials = self.credentials;
+                    self.execed = true;
+                    trace_process(format_args!(
+                        "exec pid={} parent={} path={:?}",
+                        self.id.pid, self.id.parent_pid, exe.path
+                    ));
+                    Ok(())
+                })
+            };
+            if try_tail {
+                match attempt(offset) {
+                    Err(-27) => {}
+                    result => return result,
                 }
-                self.mapping = user.mapping;
-                activate_image(space, self.mapping, Some(user.sp));
-                fs.descriptors.set_exec_identity(identity, interpreter);
-                fs.descriptors.commit_exec_files(files);
-                fs.descriptors
-                    .proc_exec(slot, &filename, argv.iter().copied());
-                self.context = Context::new(user.entry, user.sp);
-                self.socket_wait = None;
-                self.credentials.after_exec();
-                self.dumpable = self.credentials.normal_dumpability();
-                fs.descriptors.credentials = self.credentials;
-                self.execed = true;
-                trace_process(format_args!(
-                    "exec pid={} parent={} path={:?}",
-                    self.id.pid, self.id.parent_pid, exe.path
-                ));
-                Ok(())
-            })
+            }
+            attempt(0)
         })
     }
 }
@@ -391,7 +415,6 @@ impl<'a> Tasks<'a> {
         static mut SLOTS: [Task; TASKS] = [const { Task::EMPTY }; TASKS];
         let slots = unsafe { &mut *addr_of_mut!(SLOTS) };
         slots.fill_with(|| Task::EMPTY);
-        image_pool::reset();
         slots[0] = Task {
             id,
             context,
@@ -541,6 +564,18 @@ impl<'a> Tasks<'a> {
             .expect("runnable task has descriptors");
         self.scheduled_at = constant_clock::ticks();
         self.reschedule_after_dispatch = false;
+    }
+
+    // Reap trailing holes once at the dispatch boundary. A burst of forks
+    // must not set the cost of every later timer scan. Keep stopped tasks,
+    // zombies and borrowed worker slots until they are actually free.
+    fn trim_free_slots(&mut self) {
+        while self.process_end > 1 && self.slots[self.process_end - 1].state == State::Free {
+            self.process_end -= 1;
+        }
+        while self.thread_end > LIMIT && self.slots[self.thread_end - 1].state == State::Free {
+            self.thread_end -= 1;
+        }
     }
 
     // Process and worker slots are separate. Avoid traversing the reserved
@@ -1223,6 +1258,7 @@ pub(super) fn run(
     loop {
         let dispatched = matches!(tasks.kernel_slice, Some((slot, _)) if slot == tasks.active);
         tasks.finish_kernel_slice();
+        tasks.trim_free_slots();
         // A busy peer can run until a sleeper is due, but no user process
         // or idle wait is allowed to outlive this case's hardware deadline.
         let now = constant_clock::ticks();

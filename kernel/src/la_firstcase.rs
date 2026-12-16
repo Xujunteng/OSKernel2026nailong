@@ -125,8 +125,8 @@ pub fn run() -> ! {
     let scripts = suite::official::discover(&mut fs).expect("scan EXT4 for contest scripts");
     let mut supervisor = la_user_cpu::SuiteSupervisor::new();
     let execute = |case: &suite::Case<'_>| {
-        let size = match fs.read_file(case.path, buffer) {
-            Ok((_, size)) => size,
+        let (inode, size) = match fs.read_file(case.path, buffer) {
+            Ok(file) => file,
             Err(error) => {
                 suite::reportln!("[c-suite] disk error {:?}", error);
                 return Outcome::Load("disk read");
@@ -148,7 +148,7 @@ pub fn run() -> ! {
             descriptors: files,
             disk: &mut fs,
             elf_buffer: buffer,
-            cached_exec: None,
+            cached_exec: Some((inode, size)),
             user_timeout_ms: case.user_timeout_ms,
             #[cfg(feature = "ltp-target-timeout")]
             target_seconds: case.target_seconds,

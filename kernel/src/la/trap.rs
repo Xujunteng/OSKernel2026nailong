@@ -118,12 +118,20 @@ pub(crate) unsafe fn resume_with(
     mut inline: impl FnMut(&Context) -> Option<usize>,
 ) -> Trap {
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
-    // SAFETY: only the boot hart uses this ASID. Paging setup flushes it
-    // before the first entry. Every trap below clears PGDL and invalidates
-    // all translations before the kernel can edit or switch user tables.
-    // PLV0 runs in the direct windows between entries. Keep the barriers
-    // for new PTEs and instruction fetch, including the NX refill path.
+    // The boot hart is the only ASID owner. PLV0 uses direct windows
+    // with PGDL detached. Reuse translations only for an unchanged
+    // address space. A rebuilt table at the same address starts dirty.
+    #[cfg(feature = "la-suite")]
+    static LAST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    #[cfg(feature = "la-suite")]
+    static NEXT_PC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     unsafe {
+        #[cfg(feature = "la-suite")]
+        if space.needs_flush(LAST.swap(space.root(), core::sync::atomic::Ordering::Relaxed))
+            || context.pc != NEXT_PC.load(core::sync::atomic::Ordering::Relaxed)
+        {
+            asm!("dbar 0", "invtlb 0, $zero, $zero", options(nostack));
+        }
         asm!("csrwr {root}, 0x19", "dbar 0", "ibar 0",
             root = inout(reg) space.root() => _, options(nostack));
         if let Some(interval) = ticks {
@@ -193,11 +201,24 @@ pub(crate) unsafe fn resume_with(
         if ticks.is_some() {
             super::timer::stop();
         }
-        asm!(
-            "csrwr $zero, 0x19",
-            "invtlb 0, $zero, $zero",
-            options(nostack)
-        );
+        asm!("csrwr $zero, 0x19", options(nostack));
+        // Restrict reuse to ordinary file and metadata operations.
+        // In particular restore a cold TLB on signal setup and return:
+        // QEMU 9.2.1 can recurse on a hot fetch from an NX data page.
+        if cfg!(feature = "la-suite")
+            && !cfg!(feature = "la-nx-guard")
+            && context.plv == 3
+            && (context.estat >> 16) & 63 == 11
+            && matches!(context.regs[11], 35..=38 | 45..=49 | 56..=71 | 78..=83 | 285 | 291)
+        {
+            #[cfg(feature = "la-suite")]
+            NEXT_PC.store(
+                context.pc.wrapping_add(4),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        } else {
+            asm!("invtlb 0, $zero, $zero", options(nostack));
+        }
     }
     Trap {
         plv: context.plv,
