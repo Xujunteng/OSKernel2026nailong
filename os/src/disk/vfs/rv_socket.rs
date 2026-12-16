@@ -15,6 +15,9 @@ const SO_REUSEADDR: usize = 2;
 const SO_ERROR: usize = 4;
 const SO_SNDBUF: usize = 7;
 const SO_RCVBUF: usize = 8;
+const IPPROTO_IP: usize = 0;
+const MCAST_JOIN_GROUP: usize = 42;
+const MCAST_LEAVE_GROUP: usize = 45;
 const IPPROTO_TCP: usize = 6;
 const TCP_NODELAY: usize = 1;
 const SO_RCVTIMEO: usize = 20;
@@ -170,6 +173,25 @@ impl SocketFile {
         ptr: usize,
         size: usize,
     ) -> Result<()> {
+        if level == IPPROTO_IP && matches!(name, MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP) {
+            // LP64 group_req has a u32 ifindex, four padding bytes and an
+            // aligned sockaddr_storage. Validate the whole user object.
+            let mut req = [0; 136];
+            if (size as i32) < req.len() as i32 {
+                return Err(EINVAL);
+            }
+            U::load(ptr, &mut req)?;
+            if u16::from_ne_bytes([req[8], req[9]]) != AF_INET {
+                return Err(EINVAL);
+            }
+            let interface = u32::from_ne_bytes(req[..4].try_into().unwrap());
+            let group = req[12..16].try_into().unwrap();
+            let join = name == MCAST_JOIN_GROUP;
+            return match self.kind {
+                Kind::Stream => tcp::membership(self.id, group, interface, join),
+                Kind::Datagram => udp::membership(self.id, group, interface, join),
+            };
+        }
         if (level == SOL_SOCKET && matches!(name, SO_REUSEADDR | SO_SNDBUF | SO_RCVBUF))
             || (level == IPPROTO_TCP && name == TCP_NODELAY && self.kind == Kind::Stream)
         {
