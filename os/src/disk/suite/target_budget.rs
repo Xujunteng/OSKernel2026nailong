@@ -55,9 +55,48 @@ impl ForkWindow {
     }
 }
 
+/// Count repeated guest idle intervals, never the duration requested by a
+/// sleeper whose wait may have been interrupted or overlapped runnable work.
+#[derive(Default)]
+struct IdleSeries {
+    last: u64,
+    period: u64,
+    count: u8,
+    child: bool,
+}
+
+impl IdleSeries {
+    fn observe(&mut self, start: u64, end: u64, hz: u64, child: bool) -> bool {
+        let elapsed = end.saturating_sub(start);
+        if elapsed < hz / 100 {
+            return false; // tail of an early timer wake
+        }
+        if elapsed < hz / 2 || elapsed > hz.saturating_mul(2) {
+            *self = Self::default();
+            return false;
+        }
+        let tolerance = hz / 16;
+        if self.child != child
+            || self.period.abs_diff(elapsed) > tolerance
+            || start < self.last
+            || start - self.last > tolerance
+        {
+            self.count = 0;
+            self.period = elapsed;
+        }
+        self.last = end;
+        self.child = child;
+        self.count = self.count.saturating_add(1);
+        self.count >= 6
+    }
+}
+
 struct Member {
     born: u64,
     forks: ForkWindow,
+    interpreter: Option<u64>,
+    spawned: bool,
+    idle: IdleSeries,
     pid: usize,
     root: bool,
     direct: bool,
@@ -65,6 +104,19 @@ struct Member {
     deadline: u64,
     hard_stop: u64,
     signalled: bool,
+}
+
+impl Member {
+    fn effective_deadline(&self, hz: u64) -> u64 {
+        // Bound a spinning interpreter with no children and no sleep.
+        // Creating a child or sleeping disarms this separate window.
+        if self.interpreter.is_some() && !self.spawned {
+            self.deadline
+                .min(self.born.saturating_add(hz.saturating_mul(5)))
+        } else {
+            self.deadline
+        }
+    }
 }
 
 pub(crate) struct TargetBudget {
@@ -105,6 +157,57 @@ impl TargetBudget {
     #[cfg(feature = "ltp-job-groups")]
     pub(crate) fn starts_job(&self, parent: usize) -> bool {
         self.limit != 0 && parent == self.shell
+    }
+
+    /// Interpreter re-exec may use the same file. Reset when exec replaces
+    /// it with a different program. Never restart the budget across exec.
+    pub(crate) fn exec(&mut self, pid: usize, image: u64, script: bool) -> Option<u64> {
+        let [m] = self.members.as_mut_slice() else {
+            return None;
+        };
+        if m.root && !m.signalled && m.pid == pid && !m.spawned {
+            m.interpreter = (script || m.interpreter == Some(image)).then_some(image);
+            return m.interpreter.map(|_| m.effective_deadline(self.hz));
+        }
+        None
+    }
+
+    /// Disarm the CPU-only limit before programming the wake timer,
+    /// including a first sleep longer than the shorter limit.
+    pub(crate) fn idle(&mut self) {
+        if let [m] = self.members.as_mut_slice()
+            && !m.spawned
+        {
+            m.interpreter = None;
+        }
+    }
+
+    /// Restrict repeated idle waits to a lone user-signal worker or a
+    /// supervising shell running a single delay worker at a time.
+    pub(crate) fn observe_idle(&mut self, pid: usize, start: u64, end: u64, user_handler: bool) {
+        let (leader, child) = match self.members.as_slice() {
+            [m] if m.pid == pid && m.root && user_handler && !m.spawned => (0, false),
+            [a, b] if a.job == b.job && a.root && b.direct && b.pid == pid => (0, true),
+            [a, b] if a.job == b.job && b.root && a.direct && a.pid == pid => (1, true),
+            _ => return,
+        };
+        if child && start.saturating_sub(self.members[1 - leader].born) > self.hz / 8 {
+            return;
+        }
+        let root = &mut self.members[leader];
+        if (child && root.interpreter.is_none())
+            || root.signalled
+            || start >= root.deadline
+            || !root.idle.observe(start, end, self.hz, child)
+        {
+            return;
+        }
+        // Allow the last worker to exit and the parent to reap it.
+        let stop = end.saturating_add(self.hz);
+        for m in &mut self.members {
+            m.deadline = m.deadline.min(stop);
+            m.hard_stop = m.hard_stop.min(stop);
+        }
     }
 
     // A single task parked indefinitely cannot wake itself in an otherwise
@@ -170,6 +273,7 @@ impl TargetBudget {
                 false,
             )
         } else if let Some(index) = self.members.iter().position(|m| m.pid == parent) {
+            self.members[index].spawned = true;
             self.limit_forks(index, now);
             let m = &self.members[index];
             (m.job, m.deadline, m.hard_stop, m.root)
@@ -179,6 +283,9 @@ impl TargetBudget {
         self.members.push(Member {
             born: now,
             forks: ForkWindow::default(),
+            interpreter: None,
+            spawned: false,
+            idle: IdleSeries::default(),
             pid: child,
             root,
             direct,
@@ -234,7 +341,7 @@ impl TargetBudget {
         self.members
             .iter()
             .filter(|m| !m.signalled)
-            .map(|m| m.deadline)
+            .map(|m| m.effective_deadline(self.hz))
             .min()
     }
 
@@ -244,7 +351,7 @@ impl TargetBudget {
         let m = self
             .members
             .iter_mut()
-            .filter(|m| !m.signalled && now >= m.deadline)
+            .filter(|m| !m.signalled && now >= m.effective_deadline(self.hz))
             .min_by_key(|m| (m.deadline, m.root))?;
         m.signalled = true;
         if m.root {
@@ -260,6 +367,65 @@ extern crate alloc;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interpreter_window_never_rearms_on_worker_retirement() {
+        let mut b = TargetBudget::new();
+        b.start(1, 100, 12);
+        b.fork(1, 2, 0);
+        assert_eq!(b.exec(2, 9, false), None);
+        assert_eq!(b.exec(2, 9, true), Some(500));
+        assert_eq!(b.exec(2, 9, false), Some(500));
+        b.idle();
+        assert_eq!(b.next(), Some(1200));
+        b.exec(2, 9, true);
+        b.exec(2, 10, false);
+        assert_eq!(b.next(), Some(1200));
+        b.exec(2, 9, true);
+        b.fork(2, 3, 10);
+        b.fork(2, 4, 160);
+        b.exit(3);
+        b.exit(4);
+        assert_eq!(b.exec(2, 9, true), None);
+        assert_eq!(b.take_expired(510), None);
+        assert_eq!(b.next(), Some(1200));
+    }
+
+    #[test]
+    fn periodic_idle_requires_consecutive_intervals_and_a_waiting_role() {
+        for role in 0..4 {
+            let mut b = TargetBudget::new();
+            b.start(1, 100, 12);
+            b.fork(1, 2, 0);
+            if role == 2 {
+                b.exec(2, 9, true);
+            }
+            for i in 0..6 {
+                let start = i * 102;
+                let pid = if role == 2 {
+                    b.fork(2, 3, start);
+                    3
+                } else {
+                    2
+                };
+                let end = start + if role == 3 && i == 3 { 80 } else { 100 };
+                b.idle();
+                b.observe_idle(pid, start, end, role != 0);
+                b.account_idle(pid, start, end);
+                if role == 2 {
+                    b.exit(3);
+                }
+                if i < 5 {
+                    assert!(b.next().unwrap() >= 1200);
+                }
+            }
+            if role == 1 || role == 2 {
+                assert_eq!(b.next(), Some(710));
+                assert_eq!(b.take_expired(710), Some(2));
+            } else {
+                assert!(b.next().unwrap() >= 1700);
+            }
+        }
+    }
     use super::*;
 
     #[test]

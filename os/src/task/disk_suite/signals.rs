@@ -197,6 +197,13 @@ impl ThreadSignals {
         !self.stopped() || self.next(bit(SIGKILL)).is_some()
     }
 
+    #[cfg(feature = "ltp-target-timeout")]
+    pub(crate) fn catches_user_signal(&self) -> bool {
+        [10, 12]
+            .into_iter()
+            .any(|sig| self.action(sig).handler > SIG_IGN)
+    }
+
     fn action(&self, signo: usize) -> Action {
         self.handlers.exclusive_access().actions[signo - 1]
     }

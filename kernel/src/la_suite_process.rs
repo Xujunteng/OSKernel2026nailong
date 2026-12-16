@@ -236,7 +236,7 @@ impl Task {
         (id, args): (usize, [usize; 6]),
         space: &mut AddressSpace<'_>,
         fs: &mut SuiteFiles<'_, '_>,
-    ) -> Result<(), isize> {
+    ) -> Result<(u64, bool), isize> {
         // SAFETY: PLV3 is stopped, there are no concurrent users of the
         // active task or EXEC_INPUT, and no input slice survives this call.
         let input = unsafe { &mut *addr_of_mut!(EXEC_INPUT) };
@@ -300,7 +300,7 @@ impl Task {
                         "exec pid={} parent={} path={:?}",
                         self.id.pid, self.id.parent_pid, exe.path
                     ));
-                    Ok(())
+                    Ok((identity.image_key(), exe.path != filename))
                 })
             };
             if try_tail {
@@ -787,13 +787,22 @@ impl<'a> Tasks<'a> {
                 return Some(next);
             }
             #[cfg(feature = "ltp-target-timeout")]
+            self.target_budget.idle();
+            #[cfg(feature = "ltp-target-timeout")]
             if self.real_timers.is_empty()
                 && self.posix_deadline().is_none()
                 && self.next_sleep() == Some(u64::MAX)
             {
-                let waiting = self
-                    .used_slots()
-                    .find(|&slot| matches!(self.slots[slot].state, State::SignalSuspend { .. }));
+                let waiting = self.used_slots().find(|&slot| {
+                    matches!(
+                        self.slots[slot].state,
+                        State::SignalSuspend { .. }
+                            | State::SignalWait {
+                                deadline: u64::MAX,
+                                ..
+                            }
+                    )
+                });
                 if let Some(slot) = waiting {
                     self.target_budget
                         .unarmed_wait(self.slots[slot].id.pid, now);
@@ -829,6 +838,17 @@ impl<'a> Tasks<'a> {
             #[cfg(feature = "ltp-target-timeout")]
             {
                 let group = self.slots[_slot].group;
+                if self.real_timers.is_empty() && self.posix.len() == 0 {
+                    let handler = [10, 12]
+                        .into_iter()
+                        .any(|sig: usize| self.actions[group].0[sig - 1].handler > 1);
+                    self.target_budget.observe_idle(
+                        self.slots[group].id.pid,
+                        start,
+                        woke.min(deadline),
+                        handler,
+                    );
+                }
                 self.target_budget.account_idle(
                     self.slots[group].id.pid,
                     start,
@@ -1882,7 +1902,9 @@ pub(super) fn run(
                         && tasks.active_queue == DispatchQueue::GlobalOrdinary)
                         .then(constant_clock::ticks);
                     match task.exec((active, vm), stack_limit, (id, args), space, fs) {
-                        Ok(()) => {
+                        Ok((_image, _script)) => {
+                            #[cfg(feature = "ltp-target-timeout")]
+                            tasks.target_budget.exec(task.id.pid, _image, _script);
                             if let Some(start) = first_load {
                                 let elapsed = constant_clock::ticks().saturating_sub(start);
                                 tasks.scheduled_at = tasks.scheduled_at.saturating_add(elapsed);

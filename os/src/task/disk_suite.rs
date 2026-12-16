@@ -113,6 +113,8 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
         drop(credentials);
         itimer::discard_posix(task.tgid());
         task.membership.did_exec();
+        #[cfg(feature = "ltp-target-timeout")]
+        itimer::target_exec(task.tgid(), identity.image_key(), exe.path != filename);
         disk::commit_exec(identity, interpreter, files);
         process::release_vfork(&task);
         Ok(())

@@ -129,22 +129,32 @@ pub(super) fn fork_target(parent: usize, child: &super::TaskControlBlock) {
 }
 
 #[cfg(feature = "ltp-target-timeout")]
+pub(super) fn target_exec(pid: usize, image: u64, script: bool) {
+    if let Some(deadline) = TARGETS.exclusive_access().exec(pid, image, script) {
+        crate::sbi::set_timer_earlier(deadline as usize);
+    }
+}
+
+#[cfg(feature = "ltp-target-timeout")]
 pub(super) fn account_idle(start: usize, deadline: usize) {
     let end = timer::get_time().min(deadline);
     if end > start
-        && let Some(tgid) = crate::task::manager::timed_sleeper(deadline)
+        && let Some((tgid, handler)) = crate::task::manager::timed_sleeper(deadline)
     {
-        TARGETS
-            .exclusive_access()
-            .account_idle(tgid, start as u64, end as u64);
+        let mut budget = TARGETS.exclusive_access();
+        if TIMERS.exclusive_access().is_empty() && POSIX.exclusive_access().len() == 0 {
+            budget.observe_idle(tgid, start as u64, end as u64, handler);
+        }
+        budget.account_idle(tgid, start as u64, end as u64);
     }
 }
 
 #[cfg(feature = "ltp-target-timeout")]
 pub(super) fn check_unarmed_wait() {
+    TARGETS.exclusive_access().idle();
     if TIMERS.exclusive_access().is_empty()
         && next_posix().is_none()
-        && let Some(pid) = crate::task::manager::timed_sleeper(usize::MAX)
+        && let Some((pid, _)) = crate::task::manager::timed_sleeper(usize::MAX)
     {
         TARGETS
             .exclusive_access()

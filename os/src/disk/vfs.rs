@@ -370,6 +370,13 @@ pub(crate) struct ExecIdentity {
     len: u8,
 }
 
+impl ExecIdentity {
+    #[cfg(any(feature = "ltp-target-timeout", target_arch = "loongarch64"))]
+    pub(crate) fn image_key(&self) -> u64 {
+        u64::from(self.fs_id) << 32 | u64::from(self.inode)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileObjectId {
     fs_id: u32,

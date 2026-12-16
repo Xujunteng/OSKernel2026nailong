@@ -274,11 +274,16 @@ pub(crate) fn wake_sleepers() {
 
 /// A job timer waking the idle hart on its own earns no sleep credit.
 #[cfg(feature = "ltp-target-timeout")]
-pub(super) fn timed_sleeper(deadline: usize) -> Option<usize> {
+pub(super) fn timed_sleeper(deadline: usize) -> Option<(usize, bool)> {
     let manager = TASK_MANAGER.exclusive_access();
     let (end, task) = manager.sleeping.front()?;
-    (end.ticks == deadline && task.inner_exclusive_access().task_status == TaskStatus::Sleeping)
-        .then(|| task.tgid())
+    if end.ticks != deadline {
+        return None;
+    }
+    let inner = task.inner_exclusive_access();
+    (inner.task_status == TaskStatus::Sleeping
+        || (deadline == usize::MAX && matches!(inner.task_status, TaskStatus::WaitingForSignal(_))))
+    .then(|| (task.tgid(), inner.signals.catches_user_signal()))
 }
 
 pub(super) fn next_deadline() -> Option<usize> {
