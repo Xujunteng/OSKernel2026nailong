@@ -1227,6 +1227,19 @@ pub(super) fn discard_fork(child: usize, files: &mut FileState) {
     with_vm(|vm| vm.discard(child, files));
 }
 
+/// Saving stale translations would bypass a delayed fork write protect.
+pub(super) fn can_park(active: usize) -> bool {
+    with_vm(|vm| vm.active == active && !vm.needs_refresh)
+}
+
+pub(super) fn restore(task: usize) {
+    with_vm(|vm| {
+        vm.active = task;
+        vm.refresh.clear();
+        vm.needs_refresh = false;
+    });
+}
+
 pub(super) fn select(task: usize, space: &mut AddressSpace<'_>) {
     // The process switch has just cleared and rebuilt the image page tables.
     with_vm(|vm| {

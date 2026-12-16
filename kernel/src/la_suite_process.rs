@@ -243,7 +243,7 @@ impl Task {
         (slot, vm): (usize, usize),
         stack_limit: (usize, [usize; 4]),
         (id, args): (usize, [usize; 6]),
-        space: &mut AddressSpace<'_>,
+        space: &mut AddressSpace<'static>,
         fs: &mut SuiteFiles<'_, '_>,
     ) -> Result<(u64, bool), isize> {
         // SAFETY: PLV3 is stopped, there are no concurrent users of the
@@ -346,6 +346,23 @@ struct Dispatch {
     deadline: u64,
 }
 
+// Two hardware roots on the sole hart. A short round trip between two
+// processes should not rebuild both ELF images and every resident VMA.
+// The parked root borrows no frames and is never used for kernel copies.
+static mut SPARE_TABLES: [Table; TABLE_COUNT] = [const { Table::EMPTY }; TABLE_COUNT];
+
+fn spare_tables() -> AddressSpace<'static> {
+    // SAFETY: a suite owns the two disjoint static pools until run returns.
+    // PLV3 is stopped. A new suite starts without a saved VM identity.
+    let mut root =
+        unsafe { AddressSpace::new(&mut *addr_of_mut!(SPARE_TABLES)) }.expect("LA standby tables");
+    root.reserve_sparse(
+        crate::linux_vm::RESERVATION_START,
+        crate::linux_vm::RESERVATION_BYTES,
+    );
+    root
+}
+
 struct Tasks<'a> {
     slots: &'a mut [Task; TASKS],
     actions: &'a mut [Actions; LIMIT],
@@ -367,6 +384,8 @@ struct Tasks<'a> {
     // Start of the current CPU turn, shared by all syscalls in this turn.
     scheduled_at: u64,
     reschedule_after_dispatch: bool,
+    spare: AddressSpace<'static>,
+    parked: Option<usize>,
     // The slot whose trap is being serviced. Paused before any scheduler idle.
     kernel_slice: Option<(usize, u64)>,
 }
@@ -473,6 +492,8 @@ impl<'a> Tasks<'a> {
             target_budget: crate::suite::TargetBudget::new(),
             scheduled_at: now,
             reschedule_after_dispatch: false,
+            spare: spare_tables(),
+            parked: None,
             kernel_slice: None,
             actions,
         }
@@ -586,15 +607,32 @@ impl<'a> Tasks<'a> {
         &mut self,
         slot: usize,
         queue: DispatchQueue,
-        space: &mut AddressSpace<'_>,
+        space: &mut AddressSpace<'static>,
         fs: &mut crate::vfs::FileState,
     ) {
         let owner = self.slots[slot].group;
         let vm = self.slots[owner].vm;
-        if ACTIVE_GROUP.load(Ordering::Relaxed) != vm {
+        let old = ACTIVE_GROUP.load(Ordering::Relaxed);
+        if old != vm {
+            let restored = self.parked == Some(vm);
+            // Deferred writes (including COW revocation on fork) need a
+            // rebuild on return. Never remember an exiting group's root.
+            let keep = self.slots[self.active].state.is_live() && suite_vm::can_park(old);
+            if restored || keep {
+                core::mem::swap(space, &mut self.spare);
+                self.parked = keep.then_some(old);
+            }
             ACTIVE_GROUP.store(vm, Ordering::Relaxed);
-            activate_image(space, self.slots[owner].mapping, None);
-            suite_vm::select(vm, space);
+            let mapping = self.slots[owner].mapping;
+            if restored {
+                // SAFETY: switch the software address view with its root
+                // on the only hart. needs_flush checks the physical PGD.
+                unsafe { addr_of_mut!(CURRENT_MAPPING).write(mapping) };
+                suite_vm::restore(vm);
+            } else {
+                activate_image(space, mapping, None);
+                suite_vm::select(vm, space);
+            }
         }
         self.active = slot;
         fs.credentials = self.slots[slot].credentials;
@@ -1340,7 +1378,7 @@ impl<'a> Tasks<'a> {
 }
 
 pub(super) fn run(
-    space: &mut AddressSpace<'_>,
+    space: &mut AddressSpace<'static>,
     context: Context,
     mapping: ImageMapping,
     root: ProcessIdentity,
@@ -1955,6 +1993,8 @@ pub(super) fn run(
                 }
                 220 => match tasks.fork(args, next_pid, fs.descriptors) {
                     Ok(child) => {
+                        // Slot reuse, shared mappings and new COW references.
+                        tasks.parked = None;
                         forked += 1;
                         if tasks.slots[active].scheduling.priority == 0
                             && tasks.active_queue == DispatchQueue::GlobalOrdinary
@@ -2006,6 +2046,7 @@ pub(super) fn run(
                                 let elapsed = constant_clock::ticks().saturating_sub(start);
                                 tasks.scheduled_at = tasks.scheduled_at.saturating_add(elapsed);
                             }
+                            tasks.parked = None;
                             tasks.actions[active].reset_caught();
                             tasks.posix.remove(task.group);
                             task.signals.after_exec();
@@ -2076,6 +2117,8 @@ pub(super) fn run(
                                 .syscall_may_block::<UserMemory, _>(fs.disk, id, args, task_tid);
                         }
                         if let Some((file, first)) = fs.descriptors.take_file_truncation() {
+                            // Truncation may revoke an inactive file leaf.
+                            tasks.parked = None;
                             suite_vm::invalidate_file(file, first, space);
                         }
                         while let Some(sig) = fs.descriptors.take_pending_signal() {
