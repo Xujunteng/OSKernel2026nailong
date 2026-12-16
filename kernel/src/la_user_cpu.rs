@@ -52,6 +52,7 @@ impl SuiteFiles<'_, '_> {
         offset: usize,
         size: usize,
         interpreter: &mut Option<crate::vfs::ExecIdentity>,
+        loader_key: &mut Option<(u32, usize)>,
     ) -> Result<la_user_elf::Program<'_>, isize> {
         let (main, scratch) = self.elf_buffer[offset..].split_at_mut(size);
         la_user_elf::Program::load(main, |path| {
@@ -60,7 +61,7 @@ impl SuiteFiles<'_, '_> {
                 crate::linux_exec::CWD,
                 path,
                 scratch,
-                &mut None,
+                loader_key,
             )?;
             *interpreter = Some(id);
             Ok(&scratch[..size])
@@ -282,7 +283,7 @@ fn try_run(
     let mut interpreter = None;
     #[cfg(feature = "la-suite")]
     let user = filesystem
-        .load_program(0, elf_size, &mut interpreter)
+        .load_program(0, elf_size, &mut interpreter, &mut None)
         .map_err(|err| match err {
             -2 => "ELF interpreter not found",
             -80 => "invalid ELF interpreter",
@@ -521,24 +522,31 @@ fn mprotect_image(
     let flags = unsafe { &mut *backing.flags };
     let (read, write, exec) = (prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
     if write
-        && backing.shared != 0
-        && range
-            .clone()
-            .step_by(PAGE_SIZE)
-            .any(|va| mapping.private_offset(va).unwrap() < backing.shared)
+        && backing.shared.len != 0
+        && range.clone().step_by(PAGE_SIZE).any(|va| {
+            backing
+                .shared
+                .range()
+                .contains(&mapping.private_offset(va).unwrap())
+        })
     {
         image_pool::detach(ACTIVE_GROUP.load(Ordering::Relaxed));
-        let segment = &mapping.segments()[0];
+        let offset = backing.shared.offset;
+        let segment = mapping
+            .segments()
+            .iter()
+            .find(|segment| segment.offset == offset)
+            .expect("shared segment must belong to the active mapping");
         for va in (segment.start..segment.end).step_by(PAGE_SIZE) {
             space.unmap_user(va).expect("shared text");
         }
-        // SAFETY: the entire private prefix was populated above. Retain
+        // SAFETY: the entire private segment was populated above. Retain
         // per-page permissions until the requested subrange is updated.
         unsafe {
             space.map_image_pages(
                 segment.start,
-                NonNull::new(backing.image).unwrap(),
-                &flags[..backing.shared / PAGE_SIZE],
+                NonNull::new(backing.image.add(offset)).unwrap(),
+                &flags[offset / PAGE_SIZE..][..backing.shared.len / PAGE_SIZE],
             )
         }
         .expect("replace text in existing tables");

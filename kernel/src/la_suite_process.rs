@@ -278,9 +278,21 @@ impl Task {
                     // validates everything before touching the stopped task's pages.
                     let mut interpreter = None;
                     let files = fs.descriptors.prepare_exec_files()?;
-                    let program = fs.load_program(start, exe.size, &mut interpreter)?;
-                    let user =
-                        image_pool::exec(vm, &filename, argv, envp, stack_limit, key, program)?;
+                    let mut loader_key = None;
+                    let program =
+                        fs.load_program(start, exe.size, &mut interpreter, &mut loader_key)?;
+                    let user = image_pool::exec(
+                        vm,
+                        &filename,
+                        argv,
+                        envp,
+                        stack_limit,
+                        image_pool::ImageKeys {
+                            main: key,
+                            loader: loader_key,
+                        },
+                        program,
+                    )?;
                     // Commit to the new image only after the path, ELF and initial
                     // stack are valid. The current slot and parent/child IDs survive.
                     if self.vm == vm {
