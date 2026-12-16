@@ -9,6 +9,8 @@ use core::ops::Range;
 mod reservations;
 use reservations::{Change, Reservations};
 #[cfg(target_arch = "loongarch64")]
+pub(crate) const RESERVATION_START: usize = reservations::START;
+#[cfg(target_arch = "loongarch64")]
 pub(crate) const RESERVATION_BYTES: usize = reservations::SIZE;
 
 pub const PAGE: usize = 4096;

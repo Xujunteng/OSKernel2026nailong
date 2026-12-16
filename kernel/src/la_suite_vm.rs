@@ -531,6 +531,8 @@ impl Pages {
         files: &mut FileState,
     ) {
         if range.start >= BASE + VM_BYTES {
+            // Also remove transient zero-page translations with no owner.
+            space.unmap_user_range(range.clone());
             let first = self
                 .sparse
                 .partition_point(|p| BASE + p.index * PAGE < range.start);
@@ -538,7 +540,6 @@ impl Pages {
                 .sparse
                 .partition_point(|p| BASE + p.index * PAGE < range.end);
             for mut page in self.sparse.drain(first..end) {
-                let _ = space.unmap_user(BASE + page.index * PAGE);
                 page.backing.release(frames.refs, files);
             }
             if self.sparse.is_empty() {
@@ -615,10 +616,10 @@ impl Pages {
         space: &mut AddressSpace<'_>,
     ) -> Result<(), isize> {
         if range.start >= BASE + VM_BYTES {
+            space.unmap_user_range(range.clone());
             for page in &self.sparse {
                 let va = BASE + page.index * PAGE;
                 if range.contains(&va) {
-                    let _ = space.unmap_user(va);
                     install(space, va, page.backing, prot, frames.refs);
                 }
             }
@@ -641,12 +642,6 @@ impl Pages {
             }
         }
         Ok(())
-    }
-
-    fn detach(&self, space: &mut AddressSpace<'_>) {
-        for index in self.indices() {
-            let _ = space.unmap_user(BASE + index * PAGE);
-        }
     }
 }
 
@@ -910,6 +905,13 @@ pub(super) fn resolve_fault(address: usize, ecode: usize, space: &mut AddressSpa
             return false;
         }
         let i = (address - BASE) / PAGE;
+        if i >= ARENA_PAGES && access != 2 && matches!(vm.pages[vm.active].get(i), Backing::Empty) {
+            // High VMAs are always private anonymous. A clean zero leaf
+            // has no frame to retain across fork or address-space switches.
+            let _ = space.unmap_user(BASE + i * PAGE);
+            install(space, BASE + i * PAGE, Backing::Zero, prot, &vm.refs);
+            return true;
+        }
         if vm.materialize(i, access == 2, false).is_none() {
             return false;
         }
@@ -922,7 +924,7 @@ pub(super) fn resolve_fault(address: usize, ecode: usize, space: &mut AddressSpa
 pub(super) fn finish(space: &mut AddressSpace<'_>, files: &mut FileState) {
     with_vm(|vm| {
         // Drop every pin before the runner resets this case's VFS workspace.
-        vm.pages[vm.active].detach(space);
+        space.clear();
         for task in 0..LIMIT {
             vm.discard(task, files);
         }
@@ -1024,6 +1026,16 @@ pub(super) fn syscall(
             let first = (result as usize - BASE) / PAGE;
             let write = args[2] & 2 != 0;
             for index in first..first + args[1].div_ceil(PAGE) {
+                if index >= ARENA_PAGES && !write {
+                    install(
+                        space,
+                        BASE + index * PAGE,
+                        Backing::Zero,
+                        args[2] as u8,
+                        &vm.refs,
+                    );
+                    continue;
+                }
                 if vm.materialize(index, write, false).is_none() {
                     break;
                 }

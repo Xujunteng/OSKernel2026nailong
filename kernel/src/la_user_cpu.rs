@@ -153,10 +153,11 @@ fn active_view() -> View {
 // 2 MiB leaf. Each segment also spans at most two 1 GiB directories. Add
 // the root, low directory, stack leaf and VM leaf for the fixed low mappings.
 const LEAF_TABLES_PER_SEGMENT: usize = IMAGE_BYTES.div_ceil(2 << 20) + 1;
-// Only the active address space needs hardware tables. Budget a directory
-// and one leaf per 2 MiB even if sparse faults visit the entire high window.
+// High anonymous mappings can fault back from the logical VM. Keep a
+// directory per GiB but bound the number of resident hardware leaf tables.
 #[cfg(feature = "la-suite")]
-const RESERVATION_TABLES: usize = 1 + crate::linux_vm::RESERVATION_BYTES.div_ceil(2 << 20);
+const RESERVATION_TABLES: usize =
+    crate::linux_vm::RESERVATION_BYTES.div_ceil(1 << 30) + crate::la::mm::SPARSE_LEAVES;
 #[cfg(not(feature = "la-suite"))]
 const RESERVATION_TABLES: usize = 0;
 const TABLE_COUNT: usize = 4
@@ -325,6 +326,11 @@ fn try_run(
     // SAFETY: the sole hart has stopped PLV3 and owns the page-table pool.
     let mut space =
         unsafe { AddressSpace::new(&mut *addr_of_mut!(TABLES)) }.expect("LA user tables");
+    #[cfg(feature = "la-suite")]
+    space.reserve_sparse(
+        crate::linux_vm::RESERVATION_START,
+        crate::linux_vm::RESERVATION_BYTES,
+    );
     #[cfg(feature = "la-suite")]
     image_pool::seed(filesystem.cached_exec, &user.mapping);
     activate_image(&mut space, user.mapping, Some(user.sp));

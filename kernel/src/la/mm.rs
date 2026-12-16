@@ -76,11 +76,26 @@ fn access_bits(readable: bool, writable: bool, executable: bool) -> u64 {
         | (if executable { 0 } else { PTE_NX })
 }
 
+// The high anonymous window can be much larger than physical RAM. Only
+// transient translations use the ring. VmLayout and Pages own all backing.
+#[cfg(feature = "la-suite")]
+pub(crate) const SPARSE_LEAVES: usize = 256;
+#[cfg(feature = "la-suite")]
+struct SparseLeaves {
+    range: core::ops::Range<usize>,
+    next: usize,
+    // Flat parent slot in tables. Zero denotes an unused slot, since a
+    // level-one directory is never table 0 (the root).
+    parent: [u32; SPARSE_LEAVES],
+}
+
 /// Tables remain at stable physical addresses in caller-owned low RAM.
 pub struct AddressSpace<'a> {
     tables: &'a mut [Table],
     physical: usize,
     used: usize,
+    #[cfg(feature = "la-suite")]
+    sparse: Option<SparseLeaves>,
     #[cfg(feature = "la-suite")]
     dirty: core::cell::Cell<bool>,
     // Physical frames checked for writable aliases. The executable VA
@@ -108,6 +123,8 @@ impl<'a> AddressSpace<'a> {
             physical,
             used: 1,
             #[cfg(feature = "la-suite")]
+            sparse: None,
+            #[cfg(feature = "la-suite")]
             dirty: core::cell::Cell::new(true),
             #[cfg(feature = "la-nx-guard")]
             immutable: core::array::from_fn(|_| core::cell::Cell::new(0)),
@@ -127,6 +144,11 @@ impl<'a> AddressSpace<'a> {
         self.dirty.set(true);
         self.tables[0] = Table::EMPTY;
         self.used = 1;
+        #[cfg(feature = "la-suite")]
+        if let Some(pool) = &mut self.sparse {
+            pool.parent.fill(0);
+            pool.next = 0;
+        }
         #[cfg(feature = "la-nx-guard")]
         self.immutable.fill(core::cell::Cell::new(0));
     }
@@ -232,9 +254,72 @@ impl<'a> AddressSpace<'a> {
         Ok(())
     }
 
+    /// Only enable this for VMAs that the fault handler can reconstruct.
+    /// The caller budgets directories separately from this leaf pool.
+    #[cfg(feature = "la-suite")]
+    pub(crate) fn reserve_sparse(&mut self, start: usize, len: usize) {
+        assert!(self.used == 1 && self.tables.len() > SPARSE_LEAVES);
+        assert!(self.tables.len() <= u32::MAX as usize / ENTRIES);
+        assert!(start.is_multiple_of(1 << 30) && len.is_multiple_of(1 << 30));
+        assert!(start <= USER_END && len <= USER_END - start);
+        self.sparse = Some(SparseLeaves {
+            range: start..start + len,
+            next: 0,
+            parent: [0; SPARSE_LEAVES],
+        });
+    }
+
+    #[cfg(feature = "la-suite")]
+    fn sparse_leaf(&mut self, va: usize) -> Result<&mut [u64; ENTRIES], MapError> {
+        let root = (va >> 30) & (ENTRIES - 1);
+        let dir = self.tables[0].0[root] as usize;
+        let first = self.tables.len() - SPARSE_LEAVES;
+        let dir = if dir == 0 {
+            if self.used >= first {
+                return Err(MapError::OutOfTables);
+            }
+            let dir = self.used;
+            self.used += 1;
+            self.tables[dir].0.fill(0);
+            self.tables[0].0[root] = (self.physical + dir * PAGE_SIZE) as u64;
+            dir
+        } else {
+            (dir - self.physical) / PAGE_SIZE
+        };
+        let index = (va >> 21) & (ENTRIES - 1);
+        let entry = self.tables[dir].0[index] as usize;
+        if entry != 0 {
+            return Ok(&mut self.tables[(entry - self.physical) / PAGE_SIZE].0);
+        }
+
+        // PLV3 is stopped and ensure_leaf_table requested a TLB flush on
+        // resume. Unlink the old translation before publishing its reuse.
+        let pool = self.sparse.as_mut().unwrap();
+        let i = pool.next;
+        pool.next = (i + 1) % SPARSE_LEAVES;
+        let old = pool.parent[i] as usize;
+        if old != 0 {
+            self.tables[old / ENTRIES].0[old % ENTRIES] = 0;
+        }
+        pool.parent[i] = (dir * ENTRIES + index) as u32;
+        self.tables[first + i].0.fill(0);
+        self.tables[dir].0[index] = (self.physical + (first + i) * PAGE_SIZE) as u64;
+        Ok(&mut self.tables[first + i].0)
+    }
+
     fn ensure_leaf_table(&mut self, va: usize) -> Result<&mut [u64; ENTRIES], MapError> {
         #[cfg(feature = "la-suite")]
         self.dirty.set(true);
+        let limit = self.tables.len();
+        #[cfg(feature = "la-suite")]
+        let limit = if let Some(pool) = &self.sparse {
+            if pool.range.contains(&va) {
+                return self.sparse_leaf(va);
+            }
+            limit - SPARSE_LEAVES
+        } else {
+            limit
+        };
         let directory = self.tables[0].0[(va >> 30) & (ENTRIES - 1)] as usize;
         let needed = if directory == 0 {
             2
@@ -242,7 +327,7 @@ impl<'a> AddressSpace<'a> {
             let index = (va >> 21) & (ENTRIES - 1);
             usize::from(self.tables[(directory - self.physical) / PAGE_SIZE].0[index] == 0)
         };
-        if needed > self.tables.len() - self.used {
+        if needed > limit - self.used {
             return Err(MapError::OutOfTables);
         }
         let mut table = 0;
@@ -385,6 +470,33 @@ impl<'a> AddressSpace<'a> {
         Ok(())
     }
 
+    /// Discard active-user leaves without allocating missing directories.
+    /// A sparse reservation can include whole GiBs with no hardware tables.
+    #[cfg(feature = "la-suite")]
+    pub(crate) fn unmap_user_range(&mut self, range: core::ops::Range<usize>) {
+        debug_assert!(
+            range.end <= USER_END && range.start & PAGE_MASK == 0 && range.end & PAGE_MASK == 0
+        );
+        const SPAN: usize = ENTRIES * PAGE_SIZE;
+        let mut va = range.start;
+        while va < range.end {
+            let next = ((va | (SPAN - 1)) + 1).min(range.end);
+            let dir = self.tables[0].0[(va >> 30) & (ENTRIES - 1)] as usize;
+            if dir != 0 {
+                let table = self.tables[(dir - self.physical) / PAGE_SIZE].0
+                    [(va >> 21) & (ENTRIES - 1)] as usize;
+                if table != 0 {
+                    let i = (va >> 12) & (ENTRIES - 1);
+                    self.tables[(table - self.physical) / PAGE_SIZE].0
+                        [i..i + (next - va) / PAGE_SIZE]
+                        .fill(0);
+                    self.dirty.set(true);
+                }
+            }
+            va = next;
+        }
+    }
+
     /// Remove an inactive mapping. The owner still owns the backing page.
     #[allow(dead_code)] // Used by the suite VM and the platform probe.
     pub fn unmap_user(&mut self, va: usize) -> Result<(), MapError> {
@@ -431,8 +543,51 @@ mod tests {
             physical: LOW_RAM_START,
             used: 1,
             #[cfg(feature = "la-suite")]
+            sparse: None,
+            #[cfg(feature = "la-suite")]
             dirty: core::cell::Cell::new(true),
         }
+    }
+
+    #[test]
+    fn high_leaf_reuse_preserves_low_mappings_and_unlinks_previous_parent() {
+        let mut tables: Vec<_> = (0..SPARSE_LEAVES + 6).map(|_| Table::EMPTY).collect();
+        let mut vm = space(&mut tables);
+        let high = 1usize << 38;
+        vm.reserve_sparse(high, 2 << 30);
+        let frame = NonNull::new(LOW_RAM_START as *mut u8).unwrap();
+        let low = PAGE_SIZE;
+        let map = |space: &mut AddressSpace<'_>, va| {
+            // SAFETY: synthetic page numbers only, the guest is never entered.
+            unsafe {
+                space
+                    .map_user_access(va, frame, true, false, false)
+                    .unwrap()
+            }
+        };
+        map(&mut vm, low);
+        for i in 0..SPARSE_LEAVES {
+            map(&mut vm, high + (i << 21));
+        }
+        assert!(vm.contains_user_page(high));
+        let root = vm.physical;
+        assert!(vm.needs_flush(root));
+        let next = high + (1 << 30);
+        map(&mut vm, next);
+        assert!(vm.needs_flush(root));
+        assert!(!vm.contains_user_page(high));
+        assert!(vm.contains_user_page(low));
+        assert!(vm.contains_user_page(high + (2 << 20)));
+        assert!(vm.contains_user_page(next));
+        map(&mut vm, next + PAGE_SIZE);
+        vm.unmap_user_range(high..next + PAGE_SIZE);
+        assert!(!vm.contains_user_page(next));
+        assert!(vm.contains_user_page(next + PAGE_SIZE));
+        assert!(vm.contains_user_page(low));
+        vm.clear();
+        map(&mut vm, next);
+        assert!(!vm.contains_user_page(next + PAGE_SIZE));
+        assert!(!vm.contains_user_page(low));
     }
 
     #[test]

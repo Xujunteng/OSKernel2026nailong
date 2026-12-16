@@ -395,8 +395,14 @@ fn run_case(case: &Case) -> Outcome {
             continue;
         }
         state.descendants.retain(|p| {
-            let inner = p.inner_exclusive_access();
-            !(inner.is_zombie() && inner.parent.is_none())
+            let mut inner = p.inner_exclusive_access();
+            if !inner.is_zombie() {
+                return true;
+            }
+            // __switch has returned on the idle stack. No zombie can run
+            // again, even if waitid(WNOWAIT) keeps its exit record alive.
+            drop(inner.kernel_stack.take());
+            inner.parent.is_some()
         });
     }
 }
