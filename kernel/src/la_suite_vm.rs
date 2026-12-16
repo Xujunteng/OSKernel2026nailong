@@ -219,6 +219,28 @@ pub(super) fn proc_maps(task: usize, rows: &mut crate::vfs::ProcMaps) -> Result<
     })
 }
 
+/// Use the saved page owners, not transient translations of the active VM.
+pub(super) fn resident_bytes(task: usize) -> (usize, usize) {
+    with_vm(|vm| {
+        let pages = &vm.pages[task];
+        let mut anon = 0;
+        let mut file = 0;
+        for slot in pages
+            .resident
+            .indices()
+            .map(|i| pages.slots[i])
+            .chain(pages.sparse.iter().map(|s| s.backing))
+        {
+            match slot {
+                Backing::Anon(_) | Backing::Shared(_) | Backing::Shm(..) => anon += PAGE,
+                Backing::ResidentFile(_) => file += PAGE,
+                Backing::Empty | Backing::Zero | Backing::PendingFile(_) => {}
+            }
+        }
+        (anon, file)
+    })
+}
+
 fn data(id: u16) -> *mut u8 {
     debug_assert!((1..=FRAMES).contains(&usize::from(id)));
     // SAFETY: each nonzero frame ID comes from allocate and remains reserved

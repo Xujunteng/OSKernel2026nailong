@@ -500,6 +500,7 @@ impl<'a> Tasks<'a> {
     /// Publish adopted children and zombies while user execution is stopped
     /// so procfs observes a coherent task table.
     fn publish_tasks(&self, files: &mut crate::vfs::FileState, hz: u64) {
+        let accounting = files.cgroup_memory_active();
         let mut threads = [0u16; LIMIT];
         for task in self.slots.iter() {
             if !matches!(
@@ -536,6 +537,23 @@ impl<'a> Tasks<'a> {
                 State::Exited(_) => b'Z',
                 State::Zombie(_) => b'Z',
             };
+            if accounting && task.state.is_live() {
+                let (mut anon, mut file) = suite_vm::resident_bytes(task.vm);
+                let mapping = &task.mapping;
+                for segment in mapping.segments() {
+                    let end = segment.file_end.clamp(segment.start, segment.end);
+                    file += end - segment.start;
+                    anon += segment.end - end;
+                }
+                // SAFETY: PLV3 is stopped and only live groups own these flags.
+                let flags = unsafe { &*image_pool::view(task.vm).flags };
+                anon += flags[IMAGE_BYTES / PAGE_SIZE..][..mapping.stack_bytes / PAGE_SIZE]
+                    .iter()
+                    .filter(|v| **v & STACK_RESIDENT != 0)
+                    .count()
+                    * PAGE_SIZE;
+                files.cgroup_set_memory(task.id.pid, anon, file);
+            }
             files.proc_credentials(slot, task.credentials, task.dumpable);
             files.proc_task(
                 slot,
@@ -919,15 +937,17 @@ impl<'a> Tasks<'a> {
         const CLONE_FS: usize = 0x200;
         const CLONE_SIGHAND: usize = 0x800;
         const CLONE_NEWNET: usize = 0x4000_0000;
+        const CLONE_NEWCGROUP: usize = 0x0200_0000;
+        let new_cgroup = args[0] & CLONE_NEWCGROUP != 0;
         let new_net = args[0] & CLONE_NEWNET != 0;
-        if new_net
+        if (new_net || new_cgroup)
             && !self.slots[self.active]
                 .credentials
                 .capable(crate::linux_credentials::CAP_SYS_ADMIN)
         {
             return Err(-1);
         }
-        let process_opts = extra | CLONE_PARENT | CLONE_NEWNET;
+        let process_opts = extra | CLONE_PARENT | CLONE_NEWNET | CLONE_NEWCGROUP;
         let shared = args[0] & !(process_opts | CLONE_FS | CLONE_SIGHAND) == (CLONE_VM | SIGCHLD);
         if !thread && !vfork && !shared && args[0] & !process_opts != SIGCHLD {
             return Err(-22);
@@ -1006,9 +1026,16 @@ impl<'a> Tasks<'a> {
             self.process_cpu[child] = CpuTimes::ZERO;
             fs.proc_fork(group, child);
         }
-        if args[0] & PARENT_SETTID != 0
-            && let Err(error) = UserMemory::store(args[2], &(pid as i32).to_le_bytes())
-        {
+        let mut prepare = || -> Result<(), isize> {
+            if new_cgroup {
+                fs.cgroup_new_namespace(pid)?;
+            }
+            if args[0] & PARENT_SETTID != 0 {
+                UserMemory::store(args[2], &(pid as i32).to_le_bytes())?;
+            }
+            Ok(())
+        };
+        if let Err(error) = prepare() {
             // The child is not yet runnable. Drop its reference even if it
             // shares the caller's table and restore the caller's selection.
             if thread {

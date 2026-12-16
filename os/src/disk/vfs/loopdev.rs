@@ -531,7 +531,7 @@ impl FileState {
         let Object::Node(inode) = file.object else {
             return Err(EINVAL);
         };
-        if inode < FIRST_INODE {
+        if inode < FIRST_INODE || self.is_cgroup(inode) {
             return Err(EINVAL);
         }
         let meta = self.ram.borrow().metadata(inode)?;

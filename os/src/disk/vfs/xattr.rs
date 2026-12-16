@@ -46,6 +46,9 @@ impl FileState {
     fn check_xattr_permission(&self, meta: Metadata, ns: Namespace, write: bool) -> Result<()> {
         match ns {
             Namespace::User => {
+                if self.is_cgroup(meta.inode) {
+                    return Err(EOPNOTSUPP);
+                }
                 if !meta.is_file() && !meta.is_directory() {
                     return Err(if write { EPERM } else { ENODATA });
                 }

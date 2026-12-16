@@ -256,6 +256,7 @@ fn directory_cursor_and_fast_symlink() {
     );
 }
 
+mod cgroup_host;
 #[path = "../common/linux_credentials.rs"]
 mod linux_credentials;
 #[path = "../common/linux_process_abi.rs"]
@@ -2474,6 +2475,7 @@ fn proc_mount_shadows_a_lower_entry_and_enumerates_once() {
             (b"cpuinfo", 8),
             (b"version", 8),
             (b"filesystems", 8),
+            (b"cgroups", 8),
         ],
     );
     entries(
@@ -2632,6 +2634,7 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
 
     let text = b"Name:\tbusybox\nState:\tR (running)\nTgid:\t17\nPid:\t17\nPPid:\t11\n\
           Uid:\t1001\t1002\t1003\t1004\nGid:\t101\t102\t103\t104\nGroups:\t\nThreads:\t3\n\
+          Cpus_allowed:\t1\nCpus_allowed_list:\t0\nMems_allowed:\t1\nMems_allowed_list:\t0\n\
           CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n";
     let mut text = text.to_vec();
     text.extend_from_slice(
@@ -2643,7 +2646,7 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
     );
     assert_eq!(syscall(&mut files, 63, [status, 256, 7, 0, 0, 0]), 7);
     assert_eq!(
-        syscall(&mut files, 63, [status, 263, 240, 0, 0, 0]),
+        syscall(&mut files, 63, [status, 263, 384, 0, 0, 0]),
         (text.len() - 7) as isize
     );
     assert_eq!(syscall(&mut files, 63, [status, 256, 128, 0, 0, 0]), 0);

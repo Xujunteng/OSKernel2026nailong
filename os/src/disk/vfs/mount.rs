@@ -859,12 +859,15 @@ impl FileState {
             return Ok(0);
         }
         enum MountKind {
+            Cgroup(bool),
             Tmpfs,
             Vfat,
             Ext2,
             Overlay,
         }
         let mount_kind = match U::path(kind, &mut path)? {
+            "cgroup" => MountKind::Cgroup(false),
+            "cgroup2" => MountKind::Cgroup(true),
             "tmpfs" => MountKind::Tmpfs,
             "vfat" => MountKind::Vfat,
             "ext2" => MountKind::Ext2,
@@ -874,7 +877,7 @@ impl FileState {
         let mut block_device = None;
         let mut saved_source = None;
         match mount_kind {
-            MountKind::Tmpfs | MountKind::Overlay => {
+            MountKind::Cgroup(_) | MountKind::Tmpfs | MountKind::Overlay => {
                 if flags & !TMPFS_FLAGS != 0 {
                     return Err(EINVAL);
                 }
@@ -942,6 +945,9 @@ impl FileState {
         let next = id.checked_add(1).ok_or(-28isize)?;
         self.instances.try_reserve(1).map_err(|_| -12isize)?;
         let root = match mount_kind {
+            MountKind::Cgroup(unified) => {
+                self.mount_cgroup::<U>(target.inode, flags, options, saved_source, unified, id)?
+            }
             MountKind::Tmpfs => {
                 self.attach_tmpfs::<U>(target.inode, flags, options, saved_source)?;
                 self.tmpfs.last().unwrap().root
@@ -1115,6 +1121,7 @@ impl FileState {
                 return Err(EBUSY);
             }
             self.notify_unmount_fs(root);
+            self.unmount_cgroup(root);
             self.ram.borrow_mut().remove_mount(root);
             self.tmpfs.remove(slot);
             self.instances.retain(|m| m.id != target.mount);
@@ -1261,7 +1268,10 @@ impl FileState {
             });
         let tmpfs = self.tmpfs.iter().map(|mount| MountView {
             root: mount.root,
-            kind: b"tmpfs",
+            kind: self
+                .cgroups
+                .hierarchy(mount.root)
+                .map_or(b"tmpfs" as &[u8], |h| h.kind()),
             source: mount.source.as_deref().unwrap_or(b"none"),
             read_only: mount.read_only,
             tmpfs: Some(mount),
@@ -1358,7 +1368,9 @@ impl FileState {
                     append_escaped(&mut out, mount.source);
                     out.append(b" ");
                     out.append(if super_ro { b"ro" } else { b"rw" });
-                    if let Some(tmpfs) = mount.tmpfs {
+                    if let Some(h) = self.cgroups.hierarchy(mount.root) {
+                        h.options(&mut out);
+                    } else if let Some(tmpfs) = mount.tmpfs {
                         if let Some(size_kib) = tmpfs.size_kib {
                             write!(out, ",size={size_kib}k").unwrap();
                         }
@@ -1387,6 +1399,9 @@ impl FileState {
                     out.append(b" ");
                     out.append(access);
                     append_flags(&mut out, self.mount_flags(id));
+                    if let Some(h) = self.cgroups.hierarchy(mount.root) {
+                        h.options(&mut out);
+                    }
                     if let Some(ovl) = mount.overlay {
                         out.append(b",lowerdir=");
                         append_escaped(&mut out, &ovl.lower_opt);

@@ -91,6 +91,8 @@ CONFIG_EXT2_FS=y\n\
 CONFIG_EXT2_FS_XATTR=y\n\
 CONFIG_EXT4_FS=y\n\
 CONFIG_VFAT_FS=y\n\
+CONFIG_CGROUPS=y\n\
+CONFIG_CPUSETS=y\n\
 CONFIG_PROC_FS=y\n\
 CONFIG_BLK_DEV_RAM=y\n\
 CONFIG_BLK_DEV_LOOP=y\n\
@@ -111,8 +113,15 @@ static PIPE_USER_PAGES_SOFT_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_PIPE_U
 static LEASE_BREAK_TIME_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_LEASE_BREAK_TIME);
 // Reserve one directory and its entries for each valid PID. The range
 // depends on the PID limit, independently of the open file-table capacity.
-const STRIDE: u32 = 12;
-const VM: u32 = INOTIFY_MAX_WATCHES - 1;
+const STRIDE: u32 = 13;
+const CGROUPS: u32 = INOTIFY_MAX_WATCHES - 1;
+const DEVICES: u32 = CGROUPS - 1;
+const SYSTEM: u32 = DEVICES - 1;
+const CPU: u32 = SYSTEM - 1;
+const NODE: u32 = CPU - 1;
+const CPU_ONLINE: u32 = NODE - 1;
+const NODE_MEMORY: u32 = CPU_ONLINE - 1;
+const VM: u32 = NODE_MEMORY - 1;
 pub(super) const DROP_CACHES: u32 = VM - 1;
 // The network sysctl file inode encodes both namespace and device. An
 // inherited open description remains bound to the original namespace.
@@ -182,6 +191,7 @@ const FD_DIR: u32 = 8;
 const FDINFO_DIR: u32 = 9;
 const MAPS: u32 = 10;
 const MOUNTINFO: u32 = 11;
+const PID_CGROUP: u32 = 12;
 pub(super) const FD_GENERATIONS: u32 = 64;
 const FD_TABLE_SPAN: u32 = MAX_FILE_TABLES as u32 * FD_GENERATIONS * MAX_FDS as u32;
 const FD_ENTRY_FIRST: u32 = PID_FIRST - FD_TABLE_SPAN;
@@ -444,6 +454,9 @@ impl ProcStat {
             write!(out, "{group} ").unwrap();
         }
         writeln!(out, "\nThreads:\t{}", self.threads).unwrap();
+        out.append(
+            b"Cpus_allowed:\t1\nCpus_allowed_list:\t0\nMems_allowed:\t1\nMems_allowed_list:\t0\n",
+        );
         writeln!(
             out,
             "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}",
@@ -592,6 +605,7 @@ impl Processes {
                 b"cpuinfo" => Ok(CPUINFO),
                 b"version" => Ok(VERSION),
                 b"filesystems" => Ok(FILESYSTEMS),
+                b"cgroups" => Ok(CGROUPS),
                 b"sys" => Ok(SYS),
                 b"self" if live_pid(current_pid) => Ok(SELF),
                 b"meminfo" if has_memory => Ok(MEMINFO),
@@ -616,6 +630,20 @@ impl Processes {
             return match name {
                 b".." => Ok(ext4::ROOT),
                 b"block" => Ok(SYSFS_BLOCK),
+                b"devices" => Ok(DEVICES),
+                _ => Err(ENOENT),
+            };
+        }
+        if matches!(parent, DEVICES | SYSTEM | CPU | NODE) {
+            return match (parent, name) {
+                (DEVICES, b"..") => Ok(SYSFS_ROOT),
+                (DEVICES, b"system") => Ok(SYSTEM),
+                (SYSTEM, b"..") => Ok(DEVICES),
+                (SYSTEM, b"cpu") => Ok(CPU),
+                (SYSTEM, b"node") => Ok(NODE),
+                (CPU | NODE, b"..") => Ok(SYSTEM),
+                (CPU, b"online") => Ok(CPU_ONLINE),
+                (NODE, b"has_normal_memory") => Ok(NODE_MEMORY),
                 _ => Err(ENOENT),
             };
         }
@@ -732,6 +760,7 @@ impl Processes {
             b"fdinfo" if has_table_pid(pid) => Ok(parent + FDINFO_DIR),
             b"maps" if has_table_pid(pid) => Ok(parent + MAPS),
             b"mountinfo" if has_table_pid(pid) => Ok(parent + MOUNTINFO),
+            b"cgroup" if has_table_pid(pid) => Ok(parent + PID_CGROUP),
             b"stat" | b"status" | b"cmdline"
                 if let Ok(task) = self.task(pid)
                     && task.stat.state != 0
@@ -756,6 +785,11 @@ impl Processes {
     ) -> Result<(&'a [u8], u32)> {
         match inode {
             ROOT => return Ok((b"proc", ext4::ROOT)),
+            SYSFS_ROOT => return Ok((b"sys", ext4::ROOT)),
+            DEVICES => return Ok((b"devices", SYSFS_ROOT)),
+            SYSTEM => return Ok((b"system", DEVICES)),
+            CPU => return Ok((b"cpu", SYSTEM)),
+            NODE => return Ok((b"node", SYSTEM)),
             SYS => return Ok((b"sys", ROOT)),
             KERNEL => return Ok((b"kernel", SYS)),
             FS => return Ok((b"fs", SYS)),
@@ -886,11 +920,12 @@ impl Processes {
             LO..=ALL => (0o40555, 2, 0),
             FIRST_TAG..=LAST_TAG => (0o100644, 1, 0),
             DROP_CACHES => (0o100200, 1, 0),
-            KERNEL | FS | VM | INOTIFY_DIR | BOOT | SYSFS_ROOT | SYSFS_BLOCK | LIB_DIR
-            | LIB_MODULES | LIB_MODULES_REL => (0o40555, 2, 0),
+            DEVICES | SYSTEM | CPU | NODE | KERNEL | FS | VM | INOTIFY_DIR | BOOT | SYSFS_ROOT
+            | SYSFS_BLOCK | LIB_DIR | LIB_MODULES | LIB_MODULES_REL => (0o40555, 2, 0),
             _ if sysfs_loop_dir_index(inode).is_some() => (0o40555, 2, 0),
             _ if sysfs_loop_stat_index(inode).is_some() => (0o100444, 1, 0),
-            MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION | FILESYSTEMS => (0o100444, 1, 0),
+            CGROUPS | CPU_ONLINE | NODE_MEMORY | MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION
+            | FILESYSTEMS => (0o100444, 1, 0),
             BOOT_CONFIG => (0o100444, 1, KERNEL_CONFIG_TEXT.len() as u64),
             LIB_MODULES_BUILTIN => (0o100444, 1, MODULES_BUILTIN_TEXT.len() as u64),
             LIB_MODULES_DEP => (0o100444, 1, 0),
@@ -914,7 +949,7 @@ impl Processes {
                 } else if (entry == CWD && has_table) || (entry == ROOT_LINK && live) {
                     (0o120777, 1, 0)
                 } else if (entry == PID_MOUNTS && live)
-                    || (matches!(entry, MAPS | MOUNTINFO) && has_table)
+                    || (matches!(entry, MAPS | MOUNTINFO | PID_CGROUP) && has_table)
                     || self.task(pid).is_ok_and(|task| {
                         task.stat.state != 0
                             && match entry {
@@ -999,6 +1034,8 @@ impl Processes {
                 | CPUINFO
                 | VERSION
                 | FILESYSTEMS
+                | CPU_ONLINE
+                | NODE_MEMORY
                 | PID_MAX
                 | TAINTED
                 | PIPE_MAX_SIZE
@@ -1015,10 +1052,11 @@ impl Processes {
             match inode {
                 MEMINFO => memory().write_meminfo(&mut out),
                 CPUINFO => write_cpuinfo(&mut out),
+                CPU_ONLINE | NODE_MEMORY => writeln!(out, "0"),
                 VERSION => writeln!(out, "Linux version 6.6.0-nailong (rustc) #1 SMP"),
                 FILESYSTEMS => write!(
                     out,
-                    "nodev\tproc\nnodev\ttmpfs\nnodev\toverlay\n\text4\n\text2\n\tvfat\n"
+                    "nodev\tproc\nnodev\ttmpfs\nnodev\toverlay\nnodev\tcgroup\nnodev\tcgroup2\n\text4\n\text2\n\tvfat\n"
                 ),
                 PID_MAX => writeln!(out, "{PROC_PID_MAX}"),
                 PIPE_MAX_SIZE => writeln!(out, "{}", pipe_max_size()),
@@ -1097,6 +1135,7 @@ impl Processes {
                 (CPUINFO, 8, b"cpuinfo", true),
                 (VERSION, 8, b"version", true),
                 (FILESYSTEMS, 8, b"filesystems", true),
+                (CGROUPS, 8, b"cgroups", true),
             ]
         } else if dir == BOOT {
             &[
@@ -1128,6 +1167,32 @@ impl Processes {
                 (SYSFS_ROOT, 4, b".", true),
                 (ext4::ROOT, 4, b"..", true),
                 (SYSFS_BLOCK, 4, b"block", true),
+                (DEVICES, 4, b"devices", true),
+            ]
+        } else if dir == DEVICES {
+            &[
+                (DEVICES, 4, b".", true),
+                (SYSFS_ROOT, 4, b"..", true),
+                (SYSTEM, 4, b"system", true),
+            ]
+        } else if dir == SYSTEM {
+            &[
+                (SYSTEM, 4, b".", true),
+                (DEVICES, 4, b"..", true),
+                (CPU, 4, b"cpu", true),
+                (NODE, 4, b"node", true),
+            ]
+        } else if dir == CPU {
+            &[
+                (CPU, 4, b".", true),
+                (SYSTEM, 4, b"..", true),
+                (CPU_ONLINE, 8, b"online", true),
+            ]
+        } else if dir == NODE {
+            &[
+                (NODE, 4, b".", true),
+                (SYSTEM, 4, b"..", true),
+                (NODE_MEMORY, 8, b"has_normal_memory", true),
             ]
         } else if dir == SYSFS_BLOCK {
             &[
@@ -1251,6 +1316,7 @@ impl Processes {
                 (dir + FDINFO_DIR, 4, b"fdinfo", has_table),
                 (dir + MAPS, 8, b"maps", has_table),
                 (dir + MOUNTINFO, 8, b"mountinfo", has_table),
+                (dir + PID_CGROUP, 8, b"cgroup", has_table),
             ]
         };
         for (i, &(inode, kind, name, enabled)) in entries.iter().enumerate().skip(next as usize) {
@@ -1666,7 +1732,18 @@ impl FileState {
             output[..count].copy_from_slice(&rest[..count]);
             return Ok(count);
         }
+        if inode == CGROUPS {
+            return self.cgroup_proc(None, offset, output);
+        }
+        if let Some((pid, PID_CGROUP)) = pid_entry(inode) {
+            return self.cgroup_proc(Some(pid), offset, output);
+        }
         self.proc.read(inode, offset, output, || self.memory())
+    }
+
+    pub(super) fn cgroup_target_uid(&self, pid: u32) -> Option<[u32; 2]> {
+        let ids = self.proc.task(pid).ok()?.stat.credentials.uid;
+        Some([ids.real, ids.saved])
     }
 
     pub(super) fn proc_entries(
@@ -2029,6 +2106,13 @@ impl FileState {
             CPUINFO => out.append(b"/proc/cpuinfo"),
             VERSION => out.append(b"/proc/version"),
             FILESYSTEMS => out.append(b"/proc/filesystems"),
+            CGROUPS => out.append(b"/proc/cgroups"),
+            DEVICES => out.append(b"/sys/devices"),
+            SYSTEM => out.append(b"/sys/devices/system"),
+            CPU => out.append(b"/sys/devices/system/cpu"),
+            NODE => out.append(b"/sys/devices/system/node"),
+            CPU_ONLINE => out.append(b"/sys/devices/system/cpu/online"),
+            NODE_MEMORY => out.append(b"/sys/devices/system/node/has_normal_memory"),
             BOOT => out.append(b"/boot"),
             BOOT_CONFIG => {
                 out.append(b"/boot/");
@@ -2100,6 +2184,7 @@ impl FileState {
                         FDINFO_DIR => "/fdinfo",
                         MAPS => "/maps",
                         MOUNTINFO => "/mountinfo",
+                        PID_CGROUP => "/cgroup",
                         _ => "",
                     };
                     write!(out, "/proc/{pid}{suffix}").unwrap();

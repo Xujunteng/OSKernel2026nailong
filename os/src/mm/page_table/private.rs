@@ -118,6 +118,12 @@ impl PageTable {
         }
     }
 
+    /// PROT_NONE can still hold a frame. The global zero frame is free.
+    pub(in crate::mm) fn private_resident(&self, vpn: VirtPageNum) -> bool {
+        self.find_pte(vpn)
+            .is_some_and(|pte| pte.bits & PRIVATE != 0 && pte.ppn() != zero_ppn())
+    }
+
     /// Materialize private writable reservations without writing a byte or
     /// changing read-only permissions. An existing exclusive PTE needs no work.
     pub(in crate::mm) fn prefault_private_write(&self, vpn: VirtPageNum) -> bool {

@@ -227,7 +227,10 @@ impl FileState {
             let super::Object::Node(inode) = file.object else {
                 return Err(ENOTTY);
             };
-            if file.device.is_some() || super::procfs::is_proc(inode) || super::fat::contains(inode)
+            if self.is_cgroup(inode)
+                || file.device.is_some()
+                || super::procfs::is_proc(inode)
+                || super::fat::contains(inode)
             {
                 return Err(ENOTTY);
             }

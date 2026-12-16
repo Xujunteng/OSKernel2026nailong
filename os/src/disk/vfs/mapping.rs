@@ -170,6 +170,9 @@ impl FileState {
     ) -> Result<MappingSource> {
         let (meta, may_write) = self.mapping_metadata(fs, fd, shared && writable)?;
         let inode = meta.inode;
+        if self.is_cgroup(inode) {
+            return Err(super::ENODEV);
+        }
         let (slot, open) = self.open_file(fd)?;
         let logical = open.object.inode().ok_or(super::ENODEV)?;
         let name = self.open_names[slot];

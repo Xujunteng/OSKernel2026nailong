@@ -12,7 +12,8 @@ pub(super) const TASKS: usize = super::MAX_FILE_TABLES;
 #[derive(Clone, Copy)]
 pub(super) struct TaskFiles {
     pub(super) tid: usize,
-    process: usize,
+    pub(super) process: usize,
+    pub(super) groups: [u32; 3],
     fs: usize,
     table: usize,
 }
@@ -21,6 +22,7 @@ impl TaskFiles {
     pub(super) const EMPTY: Self = Self {
         tid: 0,
         process: 0,
+        groups: [0; 3],
         fs: 0,
         table: 0,
     };
@@ -236,6 +238,8 @@ impl FileState {
         if !thread {
             self.processes[process] = ProcessFiles {
                 pid: child_tid,
+                resident: None,
+                cgroup_ns: self.processes[self.active].cgroup_ns,
                 net: self.processes[self.active].net,
                 fs,
             };
@@ -244,6 +248,7 @@ impl FileState {
         }
         self.tasks[index] = TaskFiles {
             tid: child_tid,
+            groups: self.tasks[self.current].groups,
             process,
             fs,
             table,

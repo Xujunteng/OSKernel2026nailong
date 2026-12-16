@@ -82,12 +82,20 @@ impl FileState {
             usage.fsid = (u64::from(mount_id) << 32) | u64::from(mount_root);
             (0x794c_7630, bsize, usage, read_only)
         } else if let Some(mount) = self.tmpfs_for(inode) {
-            (
-                0x0102_1994,
-                4096,
-                self.ram.borrow().mount_usage(mount.root),
-                mount.read_only,
-            )
+            if let Some(h) = self.cgroups.hierarchy(mount.root) {
+                let usage = ext4::SpaceUsage {
+                    fsid: self.fsid_for(inode),
+                    ..Default::default()
+                };
+                (h.magic(), 4096, usage, mount.read_only)
+            } else {
+                (
+                    0x0102_1994,
+                    4096,
+                    self.ram.borrow().mount_usage(mount.root),
+                    mount.read_only,
+                )
+            }
         } else if procfs::is_proc(inode) {
             (0x9fa0, 4096, ext4::SpaceUsage::default(), true)
         } else if inode >= FIRST_INODE {

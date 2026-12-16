@@ -1842,7 +1842,10 @@ impl FileState {
             return Err(ENOTDIR);
         }
         // Reject synthetic/unsupported lowerdir and non-RAM/read-only upperdir/workdir.
-        if procfs::is_proc(lower_meta.inode)
+        if self.is_cgroup(lower_meta.inode)
+            || self.is_cgroup(upper_meta.inode)
+            || self.is_cgroup(work_meta.inode)
+            || procfs::is_proc(lower_meta.inode)
             || lower_meta.inode == rtc::DEV
             || contains(lower_meta.inode)
         {

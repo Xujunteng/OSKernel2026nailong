@@ -53,6 +53,12 @@ pub(crate) fn publish_proc_stats(files: &mut disk::FileState) {
     let hz = timer::frequency() as u64;
     let ticks = |raw| crate::linux_times::clock_ticks(raw, hz);
     files.proc_supervisor(supervisor, ticks(run.started_at));
+    if files.cgroup_memory_active() {
+        for leader in run.visible_tasks().filter(|t| t.getpid() == t.tgid()) {
+            let (anon, file) = leader.inner_exclusive_access().memory_set.resident_bytes();
+            files.cgroup_set_memory(leader.tgid(), anon, file);
+        }
+    }
     let processes = run
         .visible_tasks()
         .filter(|task| task.getpid() == task.tgid())

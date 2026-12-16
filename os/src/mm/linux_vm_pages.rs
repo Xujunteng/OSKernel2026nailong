@@ -640,6 +640,21 @@ impl GuestVm {
             .chain(self.layout.private_anon_addresses())
     }
 
+    pub(super) fn resident_bytes(&self, table: &PageTable) -> (usize, usize) {
+        let mut anon = self
+            .private_addresses()
+            .filter(|addr| table.private_resident(VirtAddr::from(*addr).floor()))
+            .count();
+        let mut file = 0;
+        for entry in &self.pages.entries {
+            match &entry.backing {
+                Backing::File(page) => file += usize::from(page.ppn().is_some()),
+                Backing::Anonymous(_) | Backing::Sysv { .. } => anon += 1,
+            }
+        }
+        (anon * PAGE, file * PAGE)
+    }
+
     pub(super) fn private_pages(&self) -> usize {
         self.pages.entries.iter().filter(|entry| {
             entry.prot & 2 != 0 && matches!(&entry.backing, Backing::File(page)

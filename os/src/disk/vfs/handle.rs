@@ -58,7 +58,7 @@ impl FileState {
                 None,
             )
         })?;
-        if procfs::is_proc(node.inode) {
+        if procfs::is_proc(node.inode) || self.is_cgroup(node.inode) {
             return Err(EOPNOTSUPP);
         }
         if !U::check(mount_id_ptr, 4, true) {
@@ -152,7 +152,7 @@ impl FileState {
             }
         }
         let meta = self.metadata(fs, inode).map_err(|_| ESTALE)?;
-        if procfs::is_proc(inode) {
+        if procfs::is_proc(inode) || self.is_cgroup(inode) {
             return Err(ESTALE.into());
         }
 

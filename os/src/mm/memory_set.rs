@@ -54,6 +54,34 @@ pub struct TaskAddressSpace {
 
 impl TaskAddressSpace {
     #[cfg(feature = "disk-suite")]
+    pub(crate) fn resident_bytes(&self) -> (usize, usize) {
+        let Some(memory) = &self.memory else {
+            return (0, 0);
+        };
+        let memory = memory.exclusive_access();
+        let (mut anon, mut file) = memory
+            .guest_vm
+            .as_ref()
+            .map_or((0, 0), |vm| vm.resident_bytes(&memory.page_table));
+        // ELF PT_LOAD pages are materialized at exec. Attribute the
+        // page-aligned file extent to the image and the rest to BSS.
+        for area in &memory.areas {
+            if area.map_type != MapType::PrivateImage {
+                continue;
+            }
+            let start = VirtAddr::from(area.vpn_range.get_start()).0;
+            let end = VirtAddr::from(area.vpn_range.get_end()).0;
+            let file_end = area
+                .image_file
+                .as_ref()
+                .map_or(start, |f| f.end.clamp(start, end));
+            file += file_end - start;
+            anon += end - file_end;
+        }
+        (anon, file)
+    }
+
+    #[cfg(feature = "disk-suite")]
     pub(crate) fn proc_maps(&self) -> Result<crate::disk::ProcMaps, isize> {
         use crate::disk::{MapObject, ProcMaps};
         let mut rows = ProcMaps::default();

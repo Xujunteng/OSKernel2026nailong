@@ -105,8 +105,90 @@ static void vm_range(void) {
     SAY(ARCH " sparse fork passed\n");
 }
 
+
+#define DIR "/tmp/memcheck"
+#define GROUP DIR "/group"
+#define CHILD DIR "/child"
+#define CREATE(name) CHECK(SYS(34,-100,name,0755,0,0,0) == 0)
+#define REMOVE(name) CHECK(SYS(35,-100,name,0x200,0,0,0) == 0)
+#define PUT(name,s) put(name,s,sizeof(s)-1)
+static void put(const char *name, const char *text, i64 len) {
+    i64 fd = SYS(56,-100,name,1,0,0,0);
+    CHECK(fd >= 0);
+    CHECK(SYS(64,fd,text,len,0,0,0) == len);
+    CHECK(SYS(57,fd,0,0,0,0,0) == 0);
+}
+
+static i64 number(const char *name) {
+    char buf[96];
+    i64 fd = SYS(56,-100,name,0,0,0,0);
+    CHECK(fd >= 0);
+    i64 n = SYS(63,fd,buf,sizeof buf,0,0,0);
+    CHECK(n > 1 && buf[n-1] == '\n');
+    CHECK(SYS(57,fd,0,0,0,0,0) == 0);
+    i64 value = 0;
+    for (int i = 0; i < n-1; i++) {
+        CHECK(buf[i] >= '0' && buf[i] <= '9');
+        value = value * 10 + buf[i] - '0';
+    }
+    return value;
+}
+
+static void accounting(void) {
+    CREATE(DIR);
+    CHECK(SYS(40,"cgroup2",DIR,"cgroup2",0,0,0) == 0);
+    PUT(DIR "/cgroup.subtree_control","+memory");
+    CREATE(GROUP);
+    CREATE(CHILD);
+    PUT(GROUP "/cgroup.procs","0");
+    CHECK(number(GROUP "/cgroup.procs") == SYS(172,0,0,0,0,0,0));
+    const char *usage = GROUP "/memory.current";
+    i64 base = number(usage);
+    CHECK(base > 0);
+    i64 address = SYS(222,0,65536,3,0x22,-1,0);
+    CHECK(address > 0 && number(usage) == base);
+    volatile unsigned char *p = (volatile unsigned char *)address;
+    CHECK(p[4096] == 0 && number(usage) == base);
+    for (int i = 0; i < 16; i++) p[i*4096] = i;
+    CHECK(number(usage) == base + 65536);
+    i64 child = SYS(220,17,0,0,0,0,0);
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(number(usage) >= 2 * (base + 65536));
+        PUT(CHILD "/cgroup.procs","0");
+        CHECK(number(usage) == base + 65536);
+        CHECK(number(CHILD "/memory.current") >= base + 65536);
+        CHECK(SYS(215,address,65536,0,0,0,0) == 0);
+        CHECK(number(CHILD "/memory.current") == base);
+        quit(0);
+    }
+    int status;
+    CHECK(SYS(260,child,&status,0,0,0,0) == child && !status);
+    CHECK(number(CHILD "/memory.current") == 0);
+    CHECK(p[15*4096] == 15);
+    CHECK(SYS(215,address,65536,0,0,0,0) == 0);
+    CHECK(number(usage) == base);
+    PUT(DIR "/cgroup.procs","0");
+    CHECK(number(usage) == 0);
+    REMOVE(GROUP);
+    REMOVE(CHILD);
+    CHECK(SYS(39,DIR,0,0,0,0,0) == 0);
+
+    CHECK(SYS(40,"cgroup",DIR,"cgroup",0,"memory",0) == 0);
+    CREATE(GROUP);
+    PUT(GROUP "/tasks","0");
+    CHECK(number(GROUP "/memory.usage_in_bytes") == base);
+    PUT(DIR "/tasks","0");
+    CHECK(number(GROUP "/memory.usage_in_bytes") == 0);
+    REMOVE(GROUP);
+    CHECK(SYS(39,DIR,0,0,0,0,0) == 0);
+    REMOVE(DIR);
+    SAY(ARCH " cgroup accounting passed\n");
+}
+
 void _start(void) {
     stack_lifetime();
     vm_range();
+    accounting();
     quit(0);
 }

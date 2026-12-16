@@ -309,6 +309,9 @@ impl FileState {
                 if overlay::contains(dst) {
                     self.overlay_check_writable(dst)?;
                 }
+                if self.is_cgroup(dst) {
+                    return Err(EINVAL.into());
+                }
                 self.check_tmpfs_writable(dst)?;
                 if dst < FIRST_INODE
                     && !fat::contains(dst)
@@ -593,6 +596,9 @@ impl FileState {
         } else {
             inode
         };
+        if self.is_cgroup(real) {
+            return Err(EINVAL);
+        }
         self.check_tmpfs_writable(real)?;
         if real >= FIRST_INODE && self.ram.borrow().is_append(real) {
             return Err(-1);

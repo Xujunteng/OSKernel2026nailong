@@ -2,6 +2,8 @@
 //! Filesystem and Linux fd operations shared by the suite runners.
 #[path = "vfs/blocks.rs"]
 mod blocks;
+#[path = "vfs/cgroup.rs"]
+mod cgroup;
 #[path = "vfs/ramdisk.rs"]
 mod ramdisk;
 use super::ext4::{self, Ext4, Metadata, ReadAt};
@@ -596,6 +598,8 @@ struct ProcessFiles {
     pid: usize,
     net: usize,
     fs: usize,
+    resident: Option<(usize, usize)>,
+    cgroup_ns: [u32; 3],
 }
 
 impl ProcessFiles {
@@ -603,6 +607,8 @@ impl ProcessFiles {
         pid: 0,
         net: 0,
         fs: 0,
+        resident: None,
+        cgroup_ns: [0; 3],
     };
 }
 
@@ -744,6 +750,7 @@ pub(crate) struct FileState {
     leases: lease::Leases,
     fsize_exceeded: bool,
     proc: procfs::Processes,
+    cgroups: cgroup::State,
     mapping_refs: alloc::vec::Vec<mapping::MappingRef>,
     next_mapping_key: u64,
     proc_maps: Option<(u32, Result<maps::ProcMaps>)>,
@@ -799,6 +806,7 @@ impl FileState {
             leases: lease::Leases::new(),
             fsize_exceeded: false,
             proc: procfs::Processes::EMPTY,
+            cgroups: cgroup::State::new(),
             mapping_refs: alloc::vec::Vec::new(),
             next_mapping_key: 1,
             proc_maps: None,
@@ -1142,6 +1150,7 @@ impl FileState {
         self.workspace = workspace;
         self.mount.get_mut().clear();
         self.ext2_mount.get_mut().reset();
+        self.cgroups = cgroup::State::new();
         self.tmpfs.clear();
         self.instances.clear();
         self.overlay.get_mut().reset();
@@ -2027,6 +2036,7 @@ impl FileState {
             let flags = file.flags;
             let nonotify = file.nonotify;
             let locked = file.advisory_lock != AdvisoryLock::Unlocked;
+            self.cgroups.close(slot);
             let leased = self.leases.release_slot(slot);
             let ofd_locked = self.record_locks.release_description(slot);
             self.cancel_fanotify_slot(slot);
@@ -3385,6 +3395,13 @@ impl FileState {
     }
 
     fn check_writable_parent(&self, inode: u32, allow_fat: bool) -> Result<()> {
+        if self.is_cgroup(inode) {
+            return Err(-1); // only mkdir/rmdir may change the control tree
+        }
+        self.check_mutable_directory(inode, allow_fat)
+    }
+
+    fn check_mutable_directory(&self, inode: u32, allow_fat: bool) -> Result<()> {
         if procfs::is_proc(inode) || inode == rtc::DEV || (!allow_fat && fat::contains(inode)) {
             return Err(EROFS);
         }
@@ -3602,7 +3619,10 @@ impl FileState {
     ) -> Result<usize> {
         let mut buffer = [0; MAX_PATH];
         let path = U::path(ptr, &mut buffer)?;
-        let (parent, name) = self.parent_and_name(fs, fd, path, true, true)?;
+        let (parent, name) = self.path_parent(fs, fd, path, true)?;
+        self.check_mount_write(parent.mount)?;
+        self.check_mutable_directory(parent.inode, true)?;
+        self.require(self.metadata(fs, parent.inode)?, Access::Filesystem, 3)?;
         let parent = parent.inode;
         match self.lookup(fs, parent, name) {
             Ok(_) => Err(EEXIST),
@@ -3652,6 +3672,8 @@ impl FileState {
                     self.creation(self.metadata(fs, parent)?, 0o040000 | mode & 0o1777);
                 let inode = if overlay::contains(parent) {
                     self.overlay_mkdir(fs, parent, name, mode, U::realtime())?
+                } else if self.is_cgroup(parent) {
+                    self.cgroup_mkdir(parent, name, mode, gid, U::realtime())?
                 } else {
                     self.ram
                         .borrow_mut()
@@ -3800,7 +3822,10 @@ impl FileState {
         let directory = flags == AT_REMOVEDIR;
         let mut buffer = [0; MAX_PATH];
         let path = U::path(ptr, &mut buffer)?;
-        let (parent, name) = self.parent_and_name(fs, fd, path, directory, true)?;
+        let (parent, name) = self.path_parent(fs, fd, path, directory)?;
+        self.check_mount_write(parent.mount)?;
+        self.check_mutable_directory(parent.inode, true)?;
+        self.require(self.metadata(fs, parent.inode)?, Access::Filesystem, 3)?;
         let parent = parent.inode;
         if overlay::contains(parent) {
             self.overlay_unlink(fs, parent, name, directory, U::realtime())?;
@@ -3895,6 +3920,12 @@ impl FileState {
             {
                 return Err(-1); // EPERM
             }
+        }
+        if self.is_cgroup(parent) {
+            if !directory {
+                return Err(-1);
+            }
+            self.cgroup_rmdir(meta.inode)?;
         }
         if directory && self.ram.borrow().children(meta.inode, 0).next().is_some() {
             return Err(ENOTEMPTY);
@@ -3995,6 +4026,9 @@ impl FileState {
         size: u64,
     ) -> Result<()> {
         self.check_tmpfs_writable(inode)?;
+        if self.is_cgroup(inode) {
+            return Err(EINVAL);
+        }
         // Lowering a limit below the current size must still allow shrinking.
         if size > U::fsize_limit() as u64 && size > self.metadata(fs, inode)?.size {
             return Err(self.fsize_error());
@@ -4123,6 +4157,9 @@ impl FileState {
             return Err(if meta.is_directory() { EISDIR } else { ENODEV });
         }
         self.check_mount_write(file.mount)?;
+        if self.is_cgroup(inode) {
+            return Err(-95);
+        }
         if mode & (KEEP_SIZE | COLLAPSE_RANGE) == 0 {
             let start = if mode == INSERT_RANGE {
                 meta.size
@@ -4347,6 +4384,9 @@ impl FileState {
             }
             self.check_mount_write(dir.mount)?;
             self.check_tmpfs_writable(dir.inode)?;
+            if self.is_cgroup(dir.inode) {
+                return Err((-95).into());
+            }
             self.require(dir.meta, Access::Filesystem, 3)?;
             let (mode, gid) = self.creation(dir.meta, mode & 0o7777);
             let inode = if ext2::contains(dir.inode) {
@@ -4681,10 +4721,20 @@ impl FileState {
         if !file.is_file() && !file.is_directory() {
             return Err(EINVAL.into());
         }
-        if file.is_file() && !created {
+        let control = file.is_file() && self.is_cgroup(file.inode);
+        if control {
+            self.cgroup_prepare_open(file.inode, flags)?;
+        } else if file.is_file() && !created {
             self.prepare_file_open::<U, R>(fs, file.inode, flags)?;
         }
         let slot = self.install(fd, Object::Node(file.inode), status);
+        if control && status & 3 != 0 {
+            self.cgroups.open(
+                slot,
+                self.credentials,
+                self.processes[self.active].cgroup_ns[0],
+            );
+        }
         let open = self.files[slot].as_mut().unwrap();
         open.mount = file.mount;
         open.regular_seek = file.is_file() && !procfs::is_proc(file.inode);
@@ -5157,6 +5207,13 @@ impl FileState {
                 }
                 if append { meta.size } else { position }
             };
+            if self.is_cgroup(inode) {
+                let count = self.cgroup_io::<U>(slot, inode, position, ptr, len, write)?;
+                if offset.is_none() {
+                    self.files[slot].as_mut().unwrap().offset = position + count as u64;
+                }
+                return Ok(count);
+            }
             let len = if write && !procfs::is_writable_sysctl(inode) {
                 self.bounded_write::<U>(position, len)?
             } else {
@@ -5629,6 +5686,8 @@ impl FileState {
                 return Err(EPROC_STALE);
             }
             self.proc_read(fs, inode, offset, output)
+        } else if self.is_cgroup(inode) {
+            self.cgroup_read(inode, offset, output)
         } else if inode >= FIRST_INODE {
             self.ram.borrow().read(inode, offset, output)
         } else {
@@ -5657,7 +5716,7 @@ impl FileState {
         if offset.is_some_and(|position| position < 0) {
             return Err(EINVAL.into());
         }
-        let (_, file) = self.open_file(fd)?;
+        let (slot, file) = self.open_file(fd)?;
         if file.flags & O_PATH != 0 {
             return Err(EBADF.into());
         }
@@ -5699,6 +5758,22 @@ impl FileState {
             .any(|entry| iovec(entry).1 > isize::MAX as usize)
         {
             return Err(EINVAL.into());
+        }
+        if write
+            && let Object::Node(inode) = file.object
+            && self.is_cgroup(inode)
+        {
+            self.check_mount_write(file.mount)?;
+            let count = self.cgroup_write::<U>(slot, inode, entries.iter().map(iovec))?;
+            if offset.is_none() {
+                let position = if file.flags & O_APPEND != 0 || rwf_flags & RWF_APPEND != 0 {
+                    0
+                } else {
+                    file.offset
+                };
+                self.files[slot].as_mut().unwrap().offset = position + count as u64;
+            }
+            return Ok(count);
         }
         // A writev of up to PIPE_BUF is one pipe write, even with many vectors.
         let write_pipe = match file.object {
