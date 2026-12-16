@@ -116,6 +116,8 @@ RV lmbench 的 Linux pselect6、CPU 用量记账、ITIMER_REAL 和同步用户�
 
 LoongArch 的 GNU 用户态 `libgcc_s.so.1` 从 GCC 13.2.0 源码随内核离线编译。源文件、目标配置、glibc 与 Linux 开发头、构建清单及各组件许可证位于 `third_party/la-glibc-libgcc/`。GCC 运行库适用各文件头声明的 GPL 条款与 GCC Runtime Library Exception 3.1，glibc 和 Linux 头文件保留各自的版权与使用条件。团队编写的构建脚本和 VFS 接入采用 GPL-3.0-only。原盘 glibc 负责加载和解析共享库。[来源、校验和复现](third_party/la-glibc-libgcc/README.md)
 
+2026-12-16，A 调整 LA 运行库的离线编译方式。对 GCC 13.2.0 `fixed-bit.c`，同一模式的运算一起编译，类型转换每 32 项生成一个临时编译单元，每次展开后清除模板宏。上游源码归档、校验值和许可不变。构建仍核对全部带版本导出和 glibc 依赖。
+
 2026-12-03，RISC-V 进程组和会话系统调用，以及按进程组发信号和等待子进程的逻辑，由团队按 Linux 接口语义编写，复用仓库的 PID 句柄、进程表、信号和等待队列。未增加第三方源码或依赖。[Linux 进程组和会话接口](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c) · [按组等待](https://github.com/torvalds/linux/blob/v6.12/kernel/exit.c)
 
 2026-12-03，LA iozone 的用户映像、按需匿名页、写时复制与 System V 共享内存由团队在已有 LA 页表和 VM 实现上扩展，采用 GPL-3.0-only。RV 与 LA 共用原有 RV 的 asm-generic 64 位 IPC 元数据布局和验证，测试复用仓库的 RV 用户态探针。原盘 iozone 和解释器用于本地验证。[原盘复跑](docs/b-rv-musl-iozone.md) · [Linux 共享内存接口](https://man7.org/linux/man-pages/man2/shmat.2.html)

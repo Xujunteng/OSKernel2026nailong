@@ -11,7 +11,8 @@ RV_BATCH_KERNEL := $(CURDIR)/build/kernels/rv-two-cases.elf
 DISK_KERNEL := $(CURDIR)/build/kernels/disk-readonly.elf
 LA_DISK_KERNEL := $(CURDIR)/build/kernels/la-disk-readonly.elf
 # Inherited flags must not replace the checked-in per-package linker scripts.
-CARGO := env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS -u CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS cargo
+# Non-recursive recipes do not inherit Make's jobserver descriptors.
+CARGO := env -u MAKEFLAGS -u MFLAGS -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS -u CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS cargo
 CH5_INIT_APP := forkexec
 SMOKE_PROFILE := ch5-forkexec
 FEATURES ?=
@@ -39,7 +40,15 @@ endif
 
 ifeq ($(NAILONG_BUILD_PROFILE),official)
 .PHONY: official-rv official-la official-build-dir
+# A standalone submission builds two independent kernels. Respect an explicit
+# job limit (including -j1) and leave multi-goal workflows in the parent make.
+ifeq ($(strip $(filter-out all,$(MAKECMDGOALS))),)
+all:
+	$(MAKE) $(if $(filter -j% --jobserver%,$(MAKEFLAGS)),,-j2) official-rv official-la
+else
 all: official-rv official-la
+endif
+official-rv official-la: export CARGO_PROFILE_RELEASE_DEBUG ?= 0
 # Cargo stages each target directory next to its final path on a fresh checkout.
 official-rv official-la: | official-build-dir
 official-build-dir:

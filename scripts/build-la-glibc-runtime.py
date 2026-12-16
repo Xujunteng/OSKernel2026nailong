@@ -18,6 +18,46 @@ ARCHIVE = SOURCE / "gcc-13.2.0-la64-src.tar.gz"
 DIGEST = "97f6c714f9261f5228556a2d8b83784bae0ec2d00d2c8073d443b6afe3290a26"
 
 
+def compile_units(work, rows):
+    """Batch GCC's fixed-point templates, retaining every sources.list variant."""
+    ordinary = []
+    modes = {}
+    conversions = []
+    for row in rows:
+        source, *flags = row.split()
+        if source != "libgcc/fixed-bit.c":
+            ordinary.append(row)
+        elif re.fullmatch(r"-DL_\w+ -D\w+_MODE", " ".join(flags)):
+            modes.setdefault(flags[1], []).append(flags[0])
+        elif re.fullmatch(r"-DL_\w+ -DFROM_\w+ -DTO_\w+", " ".join(flags)):
+            conversions.append([flag[2:] for flag in flags])
+        else:
+            raise ValueError(f"unexpected fixed-bit flags: {row}")
+
+    # One mode supports multiple operations in the same translation unit.
+    for mode, operations in modes.items():
+        ordinary.append(" ".join(["libgcc/fixed-bit.c", mode, *operations]))
+
+    # Each conversion has its own FROM/TO pair. Reset the template macros
+    # (including the header guard) before instantiating the next pair.
+    header = (work / "libgcc/fixed-bit.h").read_text()
+    macros = sorted(set(re.findall(r"^\s*#\s*define\s+(\w+)", header, re.M)))
+    cleanup = "\n".join(f"#undef {name}" for name in macros)
+    batch_size = 32
+    for start in range(0, len(conversions), batch_size):
+        name = f"conversions-{start}.c"
+        with (work / name).open("w") as unit:
+            for flags in conversions[start:start + batch_size]:
+                for flag in flags:
+                    print(f"#define {flag} 1", file=unit)
+                print('#include "libgcc/fixed-bit.c"', file=unit)
+                for flag in flags:
+                    print(f"#undef {flag}", file=unit)
+                print(cleanup, file=unit)
+        ordinary.append(name)
+    return ordinary
+
+
 def build(cc, output):
     compiler = shutil.which(cc)
     if compiler is None:
@@ -65,7 +105,7 @@ def build(cc, output):
             return obj
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, 6)) as pool:
-            objects = list(pool.map(compile_object, enumerate(jobs)))
+            objects = list(pool.map(compile_object, enumerate(compile_units(work, jobs))))
         lib = work / "libgcc_s.so.1"
         subprocess.run([*target, "-shared", "-nostdlib", "-Wl,-z,defs,--eh-frame-hdr,-soname,libgcc_s.so.1",
                         "-Wl,--version-script=" + str(version_map), "-s", "-o", lib, *objects,
