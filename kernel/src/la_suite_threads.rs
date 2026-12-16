@@ -237,7 +237,7 @@ impl Tasks<'_> {
             }
             113 => {
                 let raw = match args[0] as i32 {
-                    id @ (0 | 1 | 4..=7) => clock::sample(id, hz),
+                    id @ (0 | 1 | 4..=7 | 11) => clock::sample(id, hz),
                     2 | 3 => {
                         let ticks = if args[0] as i32 == 3 {
                             u128::from(task.thread_cpu.user) + u128::from(task.thread_cpu.system)

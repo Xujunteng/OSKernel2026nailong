@@ -143,6 +143,27 @@ static void mapped_io(void) {
     CHECK(SYS(57,a,0,0,0,0,0) == 0 && SYS(57,b,0,0,0,0,0) == 0);
     SAY(ARCH " mapped file I/O passed\n");
 }
+// Apply an offset in nanoseconds after earlier clock_settime calls. TAI
+// tracks realtime; changing either must leave the monotonic epoch alone.
+static void wall_offset(void) {
+    volatile i64 tx[26];
+    for (int i = 0; i < 26; i++) tx[i] = 0;
+    tx[0] = 0x80; // ADJ_TAI
+    tx[6] = 37;
+    CHECK(SYS(171,tx,0,0,0,0,0) >= 0 && tx[20] == 37);
+    i64 before = now(0);
+    i64 utc = now(11) - 37000000000L;
+    CHECK(before <= utc && utc <= now(0));
+    tx[0] = 0x2100; // ADJ_SETOFFSET | ADJ_NANO
+    tx[9] = 1;
+    tx[10] = 250000000;
+    i64 start = now(1);
+    before = now(0);
+    CHECK(SYS(266,0,tx,0,0,0,0) >= 0);
+    i64 advanced = now(0) - before;
+    CHECK(advanced >= 1250000000L && advanced < 1250000000L + now(1) - start + 10000000L);
+    SAY(ARCH " wall offset and TAI passed\n");
+}
 void _start(void) {
     int failed = selector();
     tick(9000);
@@ -153,6 +174,7 @@ void _start(void) {
     for (int i = 0; i < 3; i++) step_during_wait(i);
     step_back(0);
     step_back(1);
+    wall_offset();
     mapped_io();
     SAY(ARCH " wait checks passed\n");
     quit(0);

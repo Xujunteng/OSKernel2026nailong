@@ -15,6 +15,7 @@ const NS: u64 = 1_000_000_000;
 pub(super) fn sample(id: i32, hz: u64) -> Option<u64> {
     match id {
         0 | 5 => rtc::unix_nanoseconds(),
+        11 => rtc::unix_nanoseconds().map(crate::la_timex::tai),
         1 | 4 | 6 | 7 => {
             Some((u128::from(constant_clock::ticks()) * 1_000_000_000 / u128::from(hz)) as u64)
         }

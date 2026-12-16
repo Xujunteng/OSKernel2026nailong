@@ -54,8 +54,13 @@ pub(crate) fn set(
     let Ok(offset) = i64::try_from(value as i128 - i128::from(now)) else {
         return -22;
     };
-    timex::reset(now, offset);
+    commit_offset(now, offset);
     0
+}
+
+/// Commit a validated offset after all user-memory accesses have succeeded.
+pub(crate) fn commit_offset(raw: u64, offset: i64) {
+    timex::reset(raw, offset);
 }
 
 #[cfg(test)]
