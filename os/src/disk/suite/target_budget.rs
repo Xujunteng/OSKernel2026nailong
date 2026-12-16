@@ -345,14 +345,56 @@ impl TargetBudget {
             .min()
     }
 
-    pub(crate) fn take_expired(&mut self, now: u64) -> Option<usize> {
-        // Queue descendants before their leader can wake the shell. Signal
-        // dispatch stays outside this borrow, via ordinary process cleanup.
-        let m = self
-            .members
-            .iter_mut()
-            .filter(|m| !m.signalled && now >= m.effective_deadline(self.hz))
-            .min_by_key(|m| (m.deadline, m.root))?;
+    #[cfg(test)]
+    fn take_expired(&mut self, now: u64) -> Option<usize> {
+        self.expire_with_sleep(now, |_| None)
+    }
+
+    /// A leader supervising active children can use one long relative sleep
+    /// as a finite run window. At expiry, check the actual sleep queue rather
+    /// than crediting requested time. Never grant an interrupted sleep, a
+    /// sequence of short sleeps, or a second deadline beyond the hard stop.
+    pub(crate) fn expire_with_sleep(
+        &mut self,
+        now: u64,
+        mut sleeping: impl FnMut(usize) -> Option<(u64, u64)>,
+    ) -> Option<usize> {
+        let m = loop {
+            let (index, m) = self
+                .members
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !m.signalled && now >= m.effective_deadline(self.hz))
+                .min_by_key(|(_, m)| (m.deadline, m.root))?;
+            let job = m.job;
+            if m.deadline < m.hard_stop
+                && let Some(root) = self
+                    .members
+                    .iter()
+                    .find(|t| t.job == job && t.root && t.spawned && !t.signalled)
+                && let Some((start, end)) = sleeping(root.pid)
+                && start >= root.born
+                && start <= now
+                && end.saturating_sub(start) > self.limit
+                && end > now
+                && end < root.hard_stop
+                && self
+                    .members
+                    .iter()
+                    .any(|t| t.job == job && t.direct && !t.signalled && t.born <= start)
+            {
+                // Leave at most one second for signalling and reaping.
+                let stop = root.hard_stop.min(end.saturating_add(self.hz));
+                for child in self.members.iter_mut().filter(|t| t.job == job) {
+                    child.deadline = stop;
+                    child.hard_stop = stop;
+                }
+                continue;
+            }
+            // Queue descendants before their leader can wake the shell.
+            // Signal dispatch stays outside this borrow.
+            break &mut self.members[index];
+        };
         m.signalled = true;
         if m.root {
             #[cfg(not(test))]
@@ -367,6 +409,49 @@ extern crate alloc;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finite_supervision_keeps_a_single_shared_hard_stop() {
+        let mut b = TargetBudget::new();
+        b.start(1, 100, 12);
+        b.fork(1, 2, 10);
+        b.fork(2, 3, 20);
+        b.fork(1, 4, 30);
+        assert_eq!(
+            b.expire_with_sleep(1230, |pid| (pid == 2).then_some((40, 1540))),
+            Some(4)
+        );
+        assert_eq!(b.next(), Some(1640));
+        b.fork(2, 5, 1541);
+        b.account_idle(2, 1542, 1780);
+        assert_eq!(b.next(), Some(1640));
+        for pid in [3, 5, 2] {
+            assert_eq!(b.expire_with_sleep(1640, |_| Some((100, 1900))), Some(pid));
+        }
+    }
+
+    #[test]
+    fn supervision_rejects_short_cancelled_or_unbounded_sleeps() {
+        for timer in [
+            None,
+            Some((1000, 1250)),
+            Some((10, 2020)),
+            Some((10, 1200)),
+            Some((10, 1510)),
+        ] {
+            let mut b = TargetBudget::new();
+            b.start(1, 100, 12);
+            b.fork(1, 2, 10);
+            b.fork(2, 3, 20);
+            assert_eq!(b.expire_with_sleep(1210, |_| timer), Some(3));
+        }
+        let mut b = TargetBudget::new();
+        b.start(1, 100, 12);
+        b.fork(1, 2, 10);
+        b.fork(2, 3, 20);
+        b.exit(3);
+        assert_eq!(b.expire_with_sleep(1210, |_| Some((40, 1540))), Some(2));
+    }
+
     #[test]
     fn interpreter_window_never_rearms_on_worker_retirement() {
         let mut b = TargetBudget::new();

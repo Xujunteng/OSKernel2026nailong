@@ -129,6 +129,8 @@ impl Task {
                     return false;
                 }
                 self.state = State::ClockSleep {
+                    #[cfg(feature = "ltp-target-timeout")]
+                    relative_start: if absolute { 0 } else { now },
                     deadline,
                     remaining: if absolute { 0 } else { remaining },
                 };
@@ -143,6 +145,7 @@ impl Task {
         let State::ClockSleep {
             mut deadline,
             remaining,
+            ..
         } = self.state
         else {
             return;

@@ -40,6 +40,8 @@ pub(super) fn rt_phase(now: usize) -> (RtPhase, usize) {
 #[derive(Clone, Copy)]
 pub(super) struct SleepDeadline {
     pub(super) ticks: usize,
+    #[cfg(feature = "ltp-target-timeout")]
+    pub(super) relative_start: usize,
     #[cfg(feature = "disk-suite")]
     wall_ns: Option<u64>,
 }
@@ -48,6 +50,8 @@ impl SleepDeadline {
     pub(super) fn counter(ticks: usize) -> Self {
         Self {
             ticks,
+            #[cfg(feature = "ltp-target-timeout")]
+            relative_start: 0,
             #[cfg(feature = "disk-suite")]
             wall_ns: None,
         }
@@ -57,6 +61,8 @@ impl SleepDeadline {
     pub(super) fn realtime(ns: u64) -> Self {
         let mut d = Self {
             ticks: 0,
+            #[cfg(feature = "ltp-target-timeout")]
+            relative_start: 0,
             wall_ns: Some(ns),
         };
         d.refresh(timer::get_time());
@@ -270,6 +276,14 @@ pub(crate) fn wake_sleepers() {
     #[cfg(feature = "disk-suite")]
     super::disk_suite::itimer::expire();
     TASK_MANAGER.exclusive_access().wake_due(timer::get_time());
+}
+
+#[cfg(feature = "ltp-target-timeout")]
+pub(super) fn relative_sleep(pid: usize) -> Option<(u64, u64)> {
+    let manager = TASK_MANAGER.exclusive_access();
+    let (d, task) = manager.sleeping.iter().find(|(_, t)| t.getpid() == pid)?;
+    (d.relative_start != 0 && task.inner_exclusive_access().task_status == TaskStatus::Sleeping)
+        .then_some((d.relative_start as u64, d.ticks as u64))
 }
 
 /// A job timer waking the idle hart on its own earns no sleep credit.

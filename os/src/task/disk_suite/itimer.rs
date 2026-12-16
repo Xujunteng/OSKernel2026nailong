@@ -212,7 +212,9 @@ pub(crate) fn expire() {
     let now = timer::get_time();
     #[cfg(feature = "ltp-target-timeout")]
     loop {
-        let target = TARGETS.exclusive_access().take_expired(now as u64);
+        let target = TARGETS
+            .exclusive_access()
+            .expire_with_sleep(now as u64, crate::task::manager::relative_sleep);
         let Some(pid) = target else {
             break;
         };

@@ -173,7 +173,18 @@ impl Tasks<'_> {
             }
         }
         #[cfg(feature = "ltp-target-timeout")]
-        while let Some(pid) = self.target_budget.take_expired(now) {
+        while let Some(pid) = self.target_budget.expire_with_sleep(now, |pid| {
+            self.slots.iter().find_map(|task| match task.state {
+                super::State::ClockSleep {
+                    relative_start,
+                    deadline,
+                    ..
+                } if task.id.pid == pid && relative_start != 0 => {
+                    Some((relative_start, deadline.ticks))
+                }
+                _ => None,
+            })
+        }) {
             if let Some(slot) = self
                 .slots
                 .iter()

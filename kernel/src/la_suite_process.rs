@@ -91,6 +91,8 @@ enum State {
     Waiting,
     Sleeping(u64),
     ClockSleep {
+        #[cfg(feature = "ltp-target-timeout")]
+        relative_start: u64,
         deadline: clock::Deadline,
         remaining: usize,
     },

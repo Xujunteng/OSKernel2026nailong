@@ -164,6 +164,10 @@ pub(crate) fn sleep(clock: i32, flags: usize, request: usize, remaining: usize) 
         Ok(end) => end,
         Err(errno) => return errno,
     };
+    #[cfg(feature = "ltp-target-timeout")]
+    if !absolute {
+        deadline.relative_start = start;
+    }
     let woke = loop {
         let now = timer::get_time();
         deadline.refresh(now);
