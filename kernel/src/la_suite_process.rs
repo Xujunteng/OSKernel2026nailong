@@ -1990,7 +1990,10 @@ pub(super) fn run(
                         Some(outcome.value)
                     };
                     if let Some(value) = value {
-                        if value == -32 && matches!(id, 64 | 66 | 75 | 76 | 77) {
+                        if value == -32
+                            && (matches!(id, 64 | 66 | 71 | 75 | 76 | 77)
+                                || (id == 206 && args[3] & 0x4000 == 0))
+                        {
                             let tgid = tasks.slots[tasks.slots[active].group].id.pid;
                             let _ = tasks.send_signal(active, 13, SignalInfo::process(tgid));
                         }

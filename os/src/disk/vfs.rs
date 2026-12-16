@@ -98,6 +98,8 @@ pub(crate) use rtc::EntropySource;
 #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
 #[path = "vfs/select.rs"]
 pub(crate) mod select;
+#[path = "vfs/socket_io.rs"]
+mod socket_io;
 #[path = "vfs/statfs.rs"]
 mod statfs;
 #[path = "vfs/times.rs"]
@@ -712,6 +714,7 @@ pub(crate) struct FileState {
     tmpfs: alloc::vec::Vec<mount::Tmpfs>,
     overlay: RefCell<overlay::OverlayState>,
     pipes: Pipes,
+    unix: unix::Sockets,
     contexts: alloc::vec::Vec<fs_context::FsContext>,
     eventfds: eventfd::EventFds,
     epolls: RefCell<epoll::Epolls>,
@@ -766,6 +769,7 @@ impl FileState {
             tmpfs: alloc::vec::Vec::new(),
             overlay: RefCell::new(overlay::OverlayState::new()),
             pipes: Pipes::new(),
+            unix: unix::Sockets::new(),
             contexts: alloc::vec::Vec::new(),
             eventfds: eventfd::EventFds::new(),
             epolls: RefCell::new(epoll::Epolls::new()),
@@ -1039,6 +1043,7 @@ impl FileState {
             self.blocks = blocks::Blocks::new();
             self.blocks.discover();
             self.blocks.root = blocks::FIRST + u32::from(fs.is_partitioned());
+            self.unix = unix::Sockets::new();
             self.pipes.reset(&mut self.ram.borrow_mut());
             self.loops.reset();
             self.ramdisk.get_mut().reset();
@@ -1110,6 +1115,7 @@ impl FileState {
             self.refresh_modules_parent(fs);
         }
         if workspace.is_some() && workspace == self.workspace {
+            self.unix = unix::Sockets::new();
             self.pipes.reset(&mut self.ram.borrow_mut());
             self.overlay_cleanup_work_dirs();
             for mount in &self.tmpfs {
@@ -1320,6 +1326,7 @@ impl FileState {
                 | 97
                 | 166
                 | 198..=210
+                | 242
                 | 213
                 | 223
                 | 262..=265
@@ -1422,6 +1429,9 @@ impl FileState {
     ) -> Option<isize> {
         let [a, b, c, d, _, flags] = args;
         let result = match id {
+            63..=66 | 200..=210 | 242 if self.is_local_call(id, a) => {
+                self.local_call::<U, R>(fs, id, args)
+            }
             25 if record_lock::is_record_lock(b as u32) => {
                 self.record_lock::<U, R>(fs, a, b as u32, c, tid)
             }
@@ -1444,6 +1454,16 @@ impl FileState {
             {
                 self.splice::<U, R>(fs, [b, c, a, 0, d, 0])
             }
+            71 if self.is_local_call(id, a) => match self.sendfile::<U, R>(fs, a, b, c, d) {
+                Err(EAGAIN)
+                    if self
+                        .open_file(a)
+                        .is_ok_and(|(_, file)| file.flags & O_NONBLOCK == 0) =>
+                {
+                    Err(IoError::WouldBlock)
+                }
+                other => other.map_err(IoError::from),
+            },
             75 => self.vmsplice::<U>(args),
             76 => self.splice::<U, R>(fs, args),
             77 => self.tee(args),
@@ -1658,7 +1678,10 @@ impl FileState {
             }
             198 => self.new_unix_socket::<U>(a as u32, b as u32 as usize, c as u32),
             199 => self.socket_pair::<U>(a as u32, b as u32 as usize, c as u32, d),
-            200..=210 => self.unix_socket_syscall::<U, R>(fs, id, args),
+            200..=210 | 242 => {
+                self.open_file(a)?;
+                Err(-88)
+            }
             213 => self.readahead(fs, a, b as i64, c),
             223 => self.fadvise64(fs, a, b as i64, c as i64, d as u32),
             279 => self.memfd_create::<U>(a, b as u32),
@@ -1990,9 +2013,10 @@ impl FileState {
                 }
                 Object::Fifo(end) => self.close_fifo(end),
                 Object::UnixStream(stream) => {
+                    self.close_local(stream.local);
                     stream.close(&mut self.ram.borrow_mut(), &mut self.pipes)
                 }
-                Object::UnixSocket(_) => {}
+                Object::UnixSocket(id) => self.close_local(id),
                 Object::FsContext => self.close_context(slot),
                 Object::EventFd(index) => {
                     self.eventfds.close(index);
@@ -2293,7 +2317,7 @@ impl FileState {
             Object::PipeWrite(index) => self.pipes.events(index, false),
             Object::Fifo(end) => self.pipes.fifo_events(end),
             Object::UnixStream(stream) => stream.events(&self.pipes),
-            Object::UnixSocket(_) => (0, POLLHUP),
+            Object::UnixSocket(id) => self.unix.events(id),
             Object::FsContext => (0, 0),
             Object::EventFd(index) => self.eventfds.events(index),
             Object::TimerFd(index) => self.timerfds.events(index),
@@ -6391,7 +6415,6 @@ fn with_user_path<U: User, T, E: From<isize>>(
     }
 }
 
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 fn read_iovec<U: User>(address: usize) -> Result<(usize, usize)> {
     let mut entry = [0; 16];
     U::load(address, &mut entry)?;

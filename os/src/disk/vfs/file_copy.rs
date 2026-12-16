@@ -69,7 +69,13 @@ impl FileState {
                 return Err(super::EFAULT);
             }
         }
-        let done = self.copy_node_bytes::<U, R>(fs, source, read..read + len, target, write)?;
+        let done = self.copy_node_bytes::<U, R>(
+            fs,
+            source,
+            read..read + len,
+            Object::Node(target),
+            write,
+        )?;
         if done == 0 {
             return Ok(0);
         }
@@ -118,19 +124,29 @@ impl FileState {
         if output.flags & O_APPEND != 0 {
             return Err(EINVAL);
         }
-        let (Object::Node(source), Object::Node(target)) = (input.object, output.object) else {
+        let Object::Node(source) = input.object else {
             return Err(EINVAL);
         };
-        // Discard bytes via the registered driver even when opened by an alias.
-        let target = output
-            .device
-            .filter(|&device| rtc::is_memory_device(device))
-            .unwrap_or(target);
+        let target = match output.object {
+            // Discard bytes via the registered driver even when opened by an alias.
+            Object::Node(inode) => Object::Node(
+                output
+                    .device
+                    .filter(|&device| rtc::is_memory_device(device))
+                    .unwrap_or(inode),
+            ),
+            Object::UnixSocket(_) => output.object,
+            _ => return Err(EINVAL),
+        };
+        let file_target = match target {
+            Object::Node(inode) if !rtc::is_memory_device(inode) => Some(inode),
+            _ => None,
+        };
         let metadata = self.metadata(fs, source)?;
         if !metadata.is_file() {
             return Err(EINVAL);
         }
-        if !rtc::is_memory_device(target) {
+        if let Some(target) = file_target {
             if !self.metadata(fs, target)?.is_file() {
                 return Err(EINVAL);
             }
@@ -145,7 +161,11 @@ impl FileState {
         }
         let len = (len.min(MAX_RW_COUNT) as u64).min(metadata.size.saturating_sub(position));
         let write = output.offset;
-        if write
+        if matches!(target, Object::UnixSocket(_)) {
+            if offset != 0 && !U::check(offset, 8, true) {
+                return Err(super::EFAULT);
+            }
+        } else if write
             .checked_add(len)
             .is_none_or(|end| end > i64::MAX as u64)
         {
@@ -156,7 +176,7 @@ impl FileState {
         if done != 0 {
             self.file_accessed::<U>(input, source, false);
             self.notify_inode_by_slot(input_slot, source, super::inotify::IN_ACCESS, false);
-            if !rtc::is_memory_device(target) {
+            if let Some(target) = file_target {
                 self.notify_inode_by_slot(output_slot, target, super::inotify::IN_MODIFY, false);
             }
         }
@@ -166,7 +186,7 @@ impl FileState {
                 .expect("open description")
                 .offset = position + done;
         }
-        if !rtc::is_memory_device(target) {
+        if file_target.is_some() {
             self.files[output_slot]
                 .as_mut()
                 .expect("open description")
@@ -587,16 +607,33 @@ impl FileState {
         fs: &mut Ext4<'_, R>,
         source: u32,
         range: Range<u64>,
-        target: u32,
+        target: Object,
         write: u64,
     ) -> Result<u64> {
-        let now = U::realtime();
         let read = range.start;
+        let mut buffer = [0; ram::BLOCK];
+        let target = match target {
+            Object::Node(inode) => inode,
+            Object::UnixSocket(id) => {
+                // One bounded send per call. A short sendfile must not split a
+                // datagram, and EOF must not enqueue a zero-length record.
+                let len = buffer.len().min((range.end - read) as usize);
+                if len == 0 {
+                    return Ok(0);
+                }
+                let count = self.read_node(fs, source, read, &mut buffer[..len])?;
+                if count == 0 {
+                    return Ok(0);
+                }
+                return self.unix_send_bytes(id, &buffer[..count]).map(|n| n as u64);
+            }
+            _ => return Err(EINVAL),
+        };
+        let now = U::realtime();
         let len = self.bounded_write::<U>(write, (range.end - read) as usize)? as u64;
         let target = self.transfer_target(fs, target, now)?;
         let on_fat = fat::contains(target);
         let on_ext2 = super::ext2::contains(target);
-        let mut buffer = [0; ram::BLOCK];
         let mut done = 0;
         while done < len {
             let offset = write + done;

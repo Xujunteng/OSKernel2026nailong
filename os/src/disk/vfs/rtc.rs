@@ -189,6 +189,7 @@ impl FileState {
                 }
                 super::Object::Fifo(end) => Some(self.pipes.queued(end.queue)),
                 super::Object::UnixStream(stream) => Some(self.pipes.queued(stream.receive)),
+                super::Object::UnixSocket(id) => self.unix.head(id),
                 super::Object::Inotify(index) => Some(self.inotifies.queued_bytes(index)),
                 super::Object::Fanotify(index) => Some(self.fanotifies.queued_bytes(index)),
                 _ => None,

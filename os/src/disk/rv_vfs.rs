@@ -397,7 +397,8 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
             notify_poll_change();
         }
         if let Some(value) = result {
-            if value == EPIPE {
+            // sendto(MSG_NOSIGNAL) returns EPIPE without raising SIGPIPE.
+            if value == EPIPE && (id != 206 || args[3] & 0x4000 == 0) {
                 signals::broken_pipe();
             }
             return Ok(value);

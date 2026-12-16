@@ -260,6 +260,7 @@ fn directory_cursor_and_fast_symlink() {
 mod linux_credentials;
 #[path = "../common/linux_process_abi.rs"]
 mod linux_process_abi;
+mod unix_socket_host;
 #[path = "../os/src/disk/vfs.rs"]
 mod vfs;
 

@@ -336,6 +336,7 @@ impl FileState {
             Some(Object::PipeRead(index)) => self.pipes.read_epoch(index),
             Some(Object::Fifo(end)) => self.pipes.read_epoch(end.queue),
             Some(Object::UnixStream(stream)) => self.pipes.read_epoch(stream.receive),
+            Some(Object::UnixSocket(id)) => self.unix.epoch(id),
             Some(Object::EventFd(index)) => self.eventfds.read_epoch(index),
             Some(Object::Inotify(index)) => self.inotifies.read_epoch(index),
             Some(Object::Fanotify(index)) => self.fanotifies.read_epoch(index),
