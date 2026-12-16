@@ -1267,12 +1267,59 @@ pub(super) fn run(
             }
             break;
         }
-        let tgid = tasks.slots[tasks.slots[active].group].id.pid;
+        let leader = &tasks.slots[tasks.slots[active].group];
+        let tgid = leader.id.pid;
+        // Keep every dispatch boundary when CPU timers or pending signals
+        // can require delivery, or a wait must clear its saved selector.
+        let can_inline = tasks.posix.len() == 0
+            && leader.shared_pending.mask == 0
+            && tasks.slots[active].signals.pending.mask == 0
+            && tasks.slots[active].wait_pgid.is_none();
         let task = &mut tasks.slots[active];
         suite_vm::refresh(space);
         let entered_at = constant_clock::ticks();
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
-        let event = unsafe { trap::resume_for(space, &mut task.context, interval) };
+        let event = unsafe {
+            if !can_inline {
+                trap::resume_for(space, &mut task.context, interval)
+            } else {
+                trap::resume_with(space, &mut task.context, interval, |ctx| {
+                    match ctx.regs[11] {
+                        172 => Some(tgid),
+                        173 => Some(task.id.parent_pid),
+                        178 => Some(task.id.pid),
+                        call @ (63 | 64) => {
+                            let [fd, ptr, len] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
+                            // Do not resolve a VM fault, COW or a lazy stack page
+                            // while retaining live translations across entries.
+                            let offset = (&*addr_of!(CURRENT_MAPPING)).private_offset(ptr)?;
+                            if len == 0 || len > PAGE_SIZE - offset % PAGE_SIZE {
+                                return None;
+                            }
+                            let backing = active_view();
+                            let access = (*backing.flags)[offset / PAGE_SIZE];
+                            let write = call == 64;
+                            if access & (if write { 4 } else { 2 }) == 0 {
+                                return None;
+                            }
+                            let data = if offset < IMAGE_BYTES {
+                                backing.image.add(offset)
+                            } else {
+                                if access & STACK_RESIDENT == 0 {
+                                    return None;
+                                }
+                                backing.stack.cast::<u8>().add(offset - IMAGE_BYTES)
+                            };
+                            let buf = core::slice::from_raw_parts_mut(data, len);
+                            fs.descriptors
+                                .resident_device_io(fd, buf, write)
+                                .then_some(len)
+                        }
+                        _ => None,
+                    }
+                })
+            }
+        };
         let trapped_at = constant_clock::ticks();
         let user = task.context.last_user_ticks();
         // Setting up and restoring the trap context used the same hart in PLV0.
@@ -1385,6 +1432,28 @@ pub(super) fn run(
                     tasks.slots[active].complete_syscall(result);
                     continue;
                 }
+                171 | 266 => {
+                    // adjtimex and clock_adjtime(CLOCK_REALTIME) use the
+                    // same LP64 record. Do not discipline monotonic clocks.
+                    let value = if id == 266 && args[0] as i32 != 0 {
+                        if matches!(args[0] as i32, 1..=9 | 11) {
+                            -95
+                        } else {
+                            -22
+                        }
+                    } else {
+                        crate::la_timex::adjust(
+                            args[usize::from(id == 266)],
+                            task.credentials
+                                .capable(crate::linux_credentials::CAP_SYS_TIME),
+                            UserMemory::load,
+                            UserMemory::store,
+                        )
+                        .unwrap_or_else(|err| err)
+                    };
+                    task.complete_syscall(value);
+                    continue;
+                }
                 112 => {
                     let value = crate::linux_realtime::set(
                         args[0] as i32,
@@ -1393,7 +1462,7 @@ pub(super) fn run(
                             .capable(crate::linux_credentials::CAP_SYS_TIME),
                         constant_clock::ticks(),
                         hz,
-                        crate::la::rtc::rtc_nanoseconds,
+                        crate::la::rtc::disciplined_nanoseconds,
                         UserMemory::load,
                     );
                     task.complete_syscall(value);

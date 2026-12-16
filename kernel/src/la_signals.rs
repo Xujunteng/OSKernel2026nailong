@@ -137,6 +137,7 @@ impl SignalInfo {
             code,
             pid: band,
             status: fd,
+            timer_value: [0; 8],
         }
     }
 

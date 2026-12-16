@@ -82,7 +82,8 @@ impl Tasks<'_> {
     ) -> usize {
         let mut woken = 0;
         let mut moved = 0;
-        for task in self.slots.iter_mut() {
+        for slot in self.used_slots() {
+            let task = &mut self.slots[slot];
             if let State::Futex {
                 key: from,
                 mask,
@@ -361,7 +362,8 @@ impl Tasks<'_> {
         // with this group active, also for a signal delivered to a stopped task.
         self.robust_exit(slot);
         self.slots[slot].signals.pending = Pending::EMPTY;
-        let shared = self.slots.iter().enumerate().any(|(i, t)| {
+        let shared = self.used_slots().any(|i| {
+            let t = &self.slots[i];
             i != slot
                 && t.group == group
                 && t.state.is_live()
@@ -371,7 +373,7 @@ impl Tasks<'_> {
             self.clear_worker(slot);
         }
         if whole_group && shared {
-            for worker in 0..TASKS {
+            for worker in self.used_slots() {
                 if worker != group
                     && self.slots[worker].group == group
                     && self.slots[worker].state.is_live()

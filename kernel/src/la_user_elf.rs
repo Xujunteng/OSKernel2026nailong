@@ -256,15 +256,17 @@ impl<'a> Program<'a> {
     }
 
     pub(crate) fn start(
-        self,
+        mut self,
         path: &str,
         args: &[&str],
         image: &mut [u8],
         stack: &mut [u8],
         page_size: usize,
     ) -> Result<UserStart, &'static str> {
-        self.prepare_image(
-            image,
+        if image.len() != IMAGE_BYTES {
+            return Err("wrong size for LoongArch user memory");
+        }
+        let start = self.prepare_stack(
             stack,
             STACK_BYTES,
             |layout| layout.initial_stack(path, args, STACK_BYTES, page_size),
@@ -278,53 +280,89 @@ impl<'a> Program<'a> {
                     stack[offset..offset + arg.len()].copy_from_slice(arg.as_bytes());
                 }
             },
-        )
+        )?;
+        // SAFETY: the full backing is exclusively borrowed and disjoint
+        // from the parsed ELF. install_image initializes every mapped byte.
+        unsafe { self.install_image(&start.mapping, image.as_mut_ptr()) };
+        Ok(start)
     }
 
     #[cfg(feature = "la-suite")]
-    pub(crate) fn exec(
-        self,
+    pub(crate) fn prepare_exec(
+        mut self,
         path: &str,
         argv: &[&[u8]],
         envp: &[&[u8]],
         (stack_limit, ids): (usize, [usize; 4]),
-        image: &mut [u8],
         stack: &mut [u8],
-    ) -> Result<UserStart, isize> {
+    ) -> Result<(Self, UserStart), isize> {
         let bytes = stack_limit.min(STACK_BYTES);
-        self.prepare_image(
-            image,
-            stack,
-            bytes.next_multiple_of(PAGE),
-            |layout| {
-                layout.initial_exec_stack(path, argv, envp, bytes, crate::la::mm::PAGE_SIZE, ids)
-            },
-            |initial, stack| {
-                let Ok(()) = initial.write_exec_strings(path, argv, envp, |va, bytes| {
-                    let offset = va - STACK_BASE;
-                    stack[offset..offset + bytes.len()].copy_from_slice(bytes);
-                    Ok::<(), core::convert::Infallible>(())
-                });
-            },
-        )
-        .map_err(|err| match err {
-            "first-case stack overflow"
-            | "too many initial stack entries"
-            | "initial stack size overflow" => -7,
-            "LoongArch ELF exceeds image backing" => -12,
-            _ => -8,
-        })
+        let start = self
+            .prepare_stack(
+                stack,
+                bytes.next_multiple_of(PAGE),
+                |layout| {
+                    layout.initial_exec_stack(
+                        path,
+                        argv,
+                        envp,
+                        bytes,
+                        crate::la::mm::PAGE_SIZE,
+                        ids,
+                    )
+                },
+                |initial, stack| {
+                    let Ok(()) = initial.write_exec_strings(path, argv, envp, |va, bytes| {
+                        let offset = va - STACK_BASE;
+                        stack[offset..offset + bytes.len()].copy_from_slice(bytes);
+                        Ok::<(), core::convert::Infallible>(())
+                    });
+                },
+            )
+            .map_err(|err| match err {
+                "first-case stack overflow"
+                | "too many initial stack entries"
+                | "initial stack size overflow" => -7isize,
+                "LoongArch ELF exceeds image backing" => -12,
+                _ => -8,
+            })?;
+        Ok((self, start))
     }
 
-    fn prepare_image(
-        mut self,
-        image: &mut [u8],
+    /// # Safety
+    /// The mapping must be the one just prepared for this program. The
+    /// caller exclusively owns mapping.used_bytes() writable bytes at dst,
+    /// disjoint from both ELF inputs. The pages may be uninitialized.
+    pub(crate) unsafe fn install_image(&self, mapping: &ImageMapping, dst: *mut u8) {
+        // SAFETY: the caller reserved the validated packed extent.
+        let image = unsafe {
+            core::slice::from_raw_parts_mut(
+                dst.cast::<core::mem::MaybeUninit<u8>>(),
+                mapping.used_bytes(),
+            )
+        };
+        let mut ranges = mapping.segments().iter();
+        for object in core::iter::once(&self.main).chain(self.loader.as_ref()) {
+            for load in &object.layout.segments[..object.layout.count] {
+                let range = ranges.next().expect("validated image mapping");
+                let end = range.offset + (range.end - range.start);
+                install_segment(
+                    &mut image[range.offset..end],
+                    object.bias + load.vaddr - range.start,
+                    &object.bytes[load.offset..load.offset + load.filesz],
+                );
+            }
+        }
+    }
+
+    fn prepare_stack(
+        &mut self,
         stack: &mut [u8],
         stack_bytes: usize,
         frame: impl FnOnce(&linux_elf::Image) -> Result<linux_elf::InitialStack, &'static str>,
         put_strings: impl FnOnce(&linux_elf::InitialStack, &mut [u8]),
     ) -> Result<UserStart, &'static str> {
-        if image.len() != IMAGE_BYTES || stack.len() != STACK_BYTES {
+        if stack.len() != STACK_BYTES {
             return Err("wrong size for LoongArch user memory");
         }
         let layout = &mut self.main.layout;
@@ -347,18 +385,6 @@ impl<'a> Program<'a> {
         let initial = frame(layout)?;
         #[cfg(feature = "la-suite")]
         let initial = initial.with_random(STACK_BASE, crate::la::entropy::exec_random()?)?;
-        // Clearing the whole mapped extent zeroes bss, partial first/last pages,
-        // and any private bytes left by the previous image in the same pool.
-        image[..mapping.used_bytes()].fill(0);
-        let mut ranges = mapping.segments().iter();
-        for object in core::iter::once(self.main).chain(self.loader) {
-            for load in &object.layout.segments[..object.layout.count] {
-                let range = ranges.next().expect("validated image mapping");
-                let offset = range.offset + (object.bias + load.vaddr - range.start);
-                image[offset..offset + load.filesz]
-                    .copy_from_slice(&object.bytes[load.offset..load.offset + load.filesz]);
-            }
-        }
         stack[initial_stack_offset(initial.sp)..stack_bytes].fill(0);
         put_strings(&initial, stack);
         let offset = initial.sp - STACK_BASE;
@@ -378,10 +404,38 @@ impl<'a> Program<'a> {
     }
 }
 
+// Each PT_LOAD owns a separate packed range. Clear the prefix and
+// BSS/page tail, including an entirely file-less mapping, exactly once.
+fn install_segment(page: &mut [core::mem::MaybeUninit<u8>], prefix: usize, file: &[u8]) {
+    let (head, rest) = page.split_at_mut(prefix);
+    let (body, tail) = rest.split_at_mut(file.len());
+    head.fill(core::mem::MaybeUninit::new(0));
+    body.write_copy_of_slice(file);
+    tail.fill(core::mem::MaybeUninit::new(0));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use linux_elf::{ElfAbi, tests::pie_fixture_for};
+
+    #[test]
+    fn every_segment_replaces_old_data_without_touching_neighbours() {
+        let data = [0x35u8; 257];
+        for prefix in [0, 1, 8, 63] {
+            for len in [0, 1, 63, 64, 65, 128, 257] {
+                let mut backing = [core::mem::MaybeUninit::new(0xa5u8); 512];
+                install_segment(&mut backing[64..448], prefix, &data[..len]);
+                // SAFETY: the buffer was initialized before the call.
+                let bytes = unsafe { backing.assume_init_ref() };
+                assert_eq!(&bytes[..64], &[0xa5; 64]);
+                assert!(bytes[64..64 + prefix].iter().all(|&b| b == 0));
+                assert_eq!(&bytes[64 + prefix..64 + prefix + len], &data[..len]);
+                assert!(bytes[64 + prefix + len..448].iter().all(|&b| b == 0));
+                assert_eq!(&bytes[448..], &[0xa5; 64]);
+            }
+        }
+    }
 
     #[test]
     fn loads_pie_and_builds_rebased_linux_stack() {

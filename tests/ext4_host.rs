@@ -11649,3 +11649,39 @@ fn stage4_regular_seek_fast_path_and_edge_cases() {
         assert_eq!(call(57, [proc_fd, 0, 0, 0, 0, 0]), 0);
     });
 }
+
+#[test]
+fn inline_memory_devices_preserve_access_mode_and_eof() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|err| err.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.attach_rtc(&mut fs, || None).unwrap();
+    let cwd = -100isize as usize;
+    for (fd, path, flags) in [
+        (3, c"/dev/zero", 0),
+        (4, c"/dev/null", 1),
+        (5, c"/dev/null", 0),
+        (6, c"/dev/zero", 2),
+        (7, c"/dev/zero", 0o10000000),
+    ] {
+        HostUser::store(0, path.to_bytes_with_nul()).unwrap();
+        assert_eq!(
+            files.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, flags, 0, 0, 0]),
+            fd
+        );
+    }
+    let mut buf = [0x7b; 5];
+    for (fd, write) in [(3, true), (4, false), (5, false), (7, false), (999, true)] {
+        assert!(!files.resident_device_io(fd, &mut buf, write));
+    }
+    assert!(files.resident_device_io(4, &mut buf, true));
+    assert!(files.resident_device_io(6, &mut buf, true));
+    assert_eq!(buf, [0x7b; 5]);
+    assert!(files.resident_device_io(3, &mut buf[1..4], false));
+    assert_eq!(buf, [0x7b, 0, 0, 0, 0x7b]);
+    assert!(files.resident_device_io(6, &mut buf, false));
+    assert_eq!(buf, [0; 5]);
+    assert!(!files.resident_device_io(3, &mut [1; 4097], false));
+}

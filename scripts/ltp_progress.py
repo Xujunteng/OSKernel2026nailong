@@ -10,6 +10,7 @@ import re
 def summarize(lines):
     groups = []
     group = case = None
+    in_summary = False
     for line in lines:
         line = line.strip()
         start = re.fullmatch(r"#### OS COMP TEST GROUP START (ltp(?:-musl|-glibc)?) ####", line)
@@ -29,7 +30,8 @@ def summarize(lines):
             continue
         begin = re.fullmatch(r"RUN LTP CASE (\S+)", line)
         if begin:
-            case = {"name": begin[1], "exit": None, "expired": False, "TPASS": 0,
+            in_summary = False
+            case = {"summary_passed": 0, "name": begin[1], "exit": None, "expired": False, "TPASS": 0,
                     "TFAIL": 0, "TBROK": 0, "TCONF": 0}
             group["cases"].append(case)
             continue
@@ -41,19 +43,34 @@ def summarize(lines):
             if end[1] == case["name"]:
                 case["exit"] = int(end[2])
             case = None
+        elif line == "Summary:":
+            in_summary = True
+        elif not line:
+            in_summary = False
+        elif in_summary and (passed := re.fullmatch(r"passed\s+([0-9]+)", line)):
+            case["summary_passed"] += int(passed[1])
         elif "[ltp-budget] expired pid=" in line:
             case["expired"] = True
         elif result := re.search(r"\b(TPASS|TFAIL|TBROK|TCONF)\s*:", line):
             case[result[1]] += 1
     for group in groups:
         cases = group["cases"]
-        clean = [c for c in cases if c["exit"] == 0 and not c["expired"]
-                 and not c["TFAIL"] and not c["TBROK"]]
+        def clean(c):
+            return c["exit"] == 0 and not c["expired"] and not c["TFAIL"] and not c["TBROK"]
+
+        # The public parser accumulates multiple Summary blocks per case.
+        # Keep the last closed result per name, including partially successful
+        # runs. Separate clean exits from counts observed before a failure.
+        completed = {c["name"]: c for c in cases if c["exit"] is not None}.values()
         group.update(started=len(cases), last=cases[-1]["name"] if cases else None,
                      expired=sum(c["expired"] for c in cases),
                      incomplete=sum(c["exit"] is None for c in cases),
                      tpass_lines=sum(c["TPASS"] for c in cases),
-                     clean_tpass_lines=sum(c["TPASS"] for c in clean))
+                     clean_tpass_lines=sum(c["TPASS"] for c in cases if clean(c)),
+                     completed_unique=len(completed),
+                     positive_cases=sum(c["summary_passed"] > 0 for c in completed),
+                     summary_passed=sum(c["summary_passed"] for c in completed),
+                     clean_summary_passed=sum(c["summary_passed"] for c in completed if clean(c)))
     return groups
 
 

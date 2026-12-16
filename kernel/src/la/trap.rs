@@ -104,6 +104,19 @@ pub unsafe fn resume_for(
     context: &mut Context,
     ticks: Option<usize>,
 ) -> Trap {
+    // SAFETY: the same entry contract applies. Return on the first syscall.
+    unsafe { resume_with(space, context, ticks, |_| None) }
+}
+
+/// # Safety
+/// As for resume_for. An inline handler must not block, switch tasks, edit
+/// translations or alter interrupt state. None leaves the call untouched.
+pub(crate) unsafe fn resume_with(
+    space: &AddressSpace<'_>,
+    context: &mut Context,
+    ticks: Option<usize>,
+    mut inline: impl FnMut(&Context) -> Option<usize>,
+) -> Trap {
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
     // SAFETY: only the boot hart uses this ASID. Paging setup flushes it
     // before the first entry. Every trap below clears PGDL and invalidates
@@ -120,6 +133,26 @@ pub unsafe fn resume_for(
         asm!("csrwr $zero, 0x33", options(nostack));
         let prmd = if ticks.is_some() { 7 } else { 3 };
         __la_enter(context, prmd);
+        // Preserve the original quantum across short, nonblocking calls.
+        // Bound the batch even with no pending interrupt. Charge only the
+        // PLV3 intervals as user CPU time and retain the last trap verbatim.
+        if ticks.is_some() && !cfg!(feature = "la-nx-guard") {
+            let mut elapsed = 0u64;
+            for _ in 0..32 {
+                if context.plv != 3
+                    || (context.estat >> 16) & 63 != 11
+                    || context.estat & super::timer::IRQ != 0
+                {
+                    break;
+                }
+                let Some(value) = inline(context) else { break };
+                elapsed = elapsed.wrapping_add(context.user_leave.wrapping_sub(context.user_enter));
+                context.regs[4] = value;
+                context.pc += 4;
+                __la_enter(context, prmd);
+            }
+            context.user_enter = context.user_enter.wrapping_sub(elapsed);
+        }
         #[cfg(feature = "la-nx-guard")]
         {
             // Keep the timer running across internal data faults. Sum only

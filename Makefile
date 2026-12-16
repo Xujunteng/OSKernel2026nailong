@@ -165,7 +165,7 @@ test-elf:
 	rustc --edition=2024 --test os/src/sha256.rs -o build/sha256-tests
 	build/sha256-tests
 test: test-elf
-	rustc --edition=2024 --test --cfg 'feature="la-firstcase"' --cfg 'feature="la-suite"' kernel/src/la/mm.rs -o build/la-mm-tests
+	rustc --edition=2024 --test --cfg 'feature="la-firstcase"' --cfg 'feature="la-suite"' tests/la_mm_host.rs -o build/la-mm-tests
 	build/la-mm-tests
 	rustc --edition=2024 --test kernel/src/la_signals.rs -o build/la-signals-tests
 	build/la-signals-tests
@@ -177,6 +177,8 @@ test: test-elf
 	build/la-nx-block-tests
 	rustc --edition=2024 --test kernel/src/la/rtc.rs -o build/la-rtc-tests
 	build/la-rtc-tests
+	rustc --edition=2024 --test kernel/src/la_timex.rs -o build/la-timex-tests
+	build/la-timex-tests
 	rustc --edition=2024 --test common/linux_accounts.rs -o build/linux-accounts-tests
 	build/linux-accounts-tests
 	rustc --edition=2024 --test common/linux_exec.rs -o build/linux-exec-tests

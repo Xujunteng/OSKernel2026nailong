@@ -81,7 +81,7 @@ impl Pool {
             self.mark(old.start + needed..old.end, false);
             old.start
         } else {
-            // exec staged both the ELF and stack in scratch. Its existing
+            // The ELF inputs and prepared stack live outside this pool. Its existing
             // pages may help the new run fit, but remain intact on ENOMEM.
             let mut count = 0;
             let mut first = None;
@@ -257,7 +257,6 @@ pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result
     Ok(())
 }
 
-static mut EXEC_IMAGE: [u8; IMAGE_BYTES] = [0; IMAGE_BYTES];
 static mut EXEC_STACK: [u8; STACK_BYTES] = [0; STACK_BYTES];
 
 pub(super) fn exec(
@@ -268,16 +267,16 @@ pub(super) fn exec(
     stack_input: (usize, [usize; 4]),
     program: super::la_user_elf::Program<'_>,
 ) -> Result<super::la_user_elf::UserStart, isize> {
-    // SAFETY: this synchronous exec exclusively owns the scratch buffers.
+    // SAFETY: only the stopped hart uses the stack scratch. Finish every
+    // fallible operation before replacing any current process bytes.
     unsafe {
-        let image = &mut *addr_of_mut!(EXEC_IMAGE);
         let stack = &mut *addr_of_mut!(EXEC_STACK);
-        let start = program.exec(path, argv, envp, stack_input, image, stack)?;
+        let (program, start) = program.prepare_exec(path, argv, envp, stack_input, stack)?;
         let dst = ensure_image(group, &start.mapping)?;
         forget_copy();
-        image
-            .as_ptr()
-            .copy_to_nonoverlapping(dst.image, start.mapping.used_bytes());
+        // The pool reservation covers exactly the validated image (or a
+        // full low slot). Both ELF inputs live in the separate file buffer.
+        program.install_image(&start.mapping, dst.image);
         let first = super::la_user_elf::initial_stack_offset(start.sp);
         stack.as_ptr().add(first).copy_to_nonoverlapping(
             dst.stack.cast::<u8>().add(first),
