@@ -70,7 +70,15 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
         return Err(-95);
     }
     let mut input = EXEC_INPUT.exclusive_access();
-    let at = input.capture_call(id, args, disk::load_user_bytes)?;
+    let token = super::current_user_token();
+    let at = input.capture_call(id, args, disk::load_user_bytes, |addr, out| {
+        crate::mm::read_user_c_string(token, addr as *const u8, out)
+            .map(|bytes| bytes.len())
+            .map_err(|err| match err {
+                crate::mm::UserStringError::Fault => -14,
+                crate::mm::UserStringError::TooLong => -36,
+            })
+    })?;
     input.with_vectors(|path, argv, envp| {
         let filename = crate::linux_exec::exec_name(at.0, path);
         // SAFETY: run_case finished copying the caller's ELF into user pages

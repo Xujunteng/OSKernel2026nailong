@@ -244,7 +244,7 @@ impl Task {
         // SAFETY: PLV3 is stopped, there are no concurrent users of the
         // active task or EXEC_INPUT, and no input slice survives this call.
         let input = unsafe { &mut *addr_of_mut!(EXEC_INPUT) };
-        let at = input.capture_call(id, args, UserMemory::load)?;
+        let at = input.capture_call(id, args, UserMemory::load, UserMemory::read_c_string)?;
         input.with_vectors(|path, argv, envp| {
             let filename = crate::linux_exec::exec_name(at.0, path);
             // Keep a large immutable main program hot when a small helper

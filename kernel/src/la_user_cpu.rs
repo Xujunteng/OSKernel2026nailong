@@ -693,6 +693,25 @@ static ACTIVE_NOFILE_LIMIT: AtomicUsize = AtomicUsize::new(crate::vfs::MAX_FDS);
 
 #[cfg(feature = "la-suite")]
 impl UserMemory {
+    // Return the byte length before NUL. Only paths require UTF-8.
+    fn read_c_string(address: usize, output: &mut [u8]) -> Result<usize, isize> {
+        let mut written = 0;
+        while written < output.len() {
+            let cur = address.checked_add(written).ok_or(-14isize)?;
+            let (source, available) = user_chunk(cur, false).ok_or(-14isize)?;
+            let step = available.min(output.len() - written);
+            // SAFETY: synchronous trap and the chunk within this single page is mapped readable.
+            let slice = unsafe { core::slice::from_raw_parts(source, step) };
+            if let Some(nul) = slice.iter().position(|&b| b == 0) {
+                output[written..written + nul].copy_from_slice(&slice[..nul]);
+                return Ok(written + nul);
+            }
+            output[written..written + step].copy_from_slice(slice);
+            written += step;
+        }
+        Err(-36)
+    }
+
     fn set_file_limits(limit: usize, fsize: usize) {
         ACTIVE_FSIZE_LIMIT.store(fsize, Ordering::Relaxed);
         ACTIVE_NOFILE_LIMIT.store(limit, Ordering::Relaxed);
@@ -929,21 +948,8 @@ impl crate::vfs::User for UserMemory {
     }
 
     fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
-        let mut written = 0;
-        while written < output.len() {
-            let cur = address.checked_add(written).ok_or(-14isize)?;
-            let (source, available) = user_chunk(cur, false).ok_or(-14isize)?;
-            let step = available.min(output.len() - written);
-            // SAFETY: synchronous trap and the chunk within this single page is mapped readable.
-            let slice = unsafe { core::slice::from_raw_parts(source, step) };
-            if let Some(nul) = slice.iter().position(|&b| b == 0) {
-                output[written..written + nul].copy_from_slice(&slice[..nul]);
-                return core::str::from_utf8(&output[..written + nul]).map_err(|_| -22);
-            }
-            output[written..written + step].copy_from_slice(slice);
-            written += step;
-        }
-        Err(-36)
+        let len = Self::read_c_string(address, output)?;
+        core::str::from_utf8(&output[..len]).map_err(|_| -22)
     }
 
     fn realtime() -> Option<(i64, u32)> {
