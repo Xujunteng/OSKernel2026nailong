@@ -36,6 +36,16 @@ pub(super) struct Retry {
 }
 
 impl Task {
+    pub(super) fn receive_result(&mut self, error: isize) -> isize {
+        if self.context.regs[11] == 243
+            && let Some(batch) = self.receive_batch.take()
+            && batch.done > 0
+        {
+            return batch.done as isize;
+        }
+        error
+    }
+
     // A restartable wait may still be saved while a handler is executing.
     // Do not advance the handler's PC or borrow the interrupted socket there.
     pub(super) fn retrying_socket(&self) -> bool {
@@ -59,7 +69,18 @@ impl Task {
         } else {
             None
         };
-        let result = files.socket_call::<UserMemory>(call, args, previous.map(|w| w.socket));
+        let expected = previous.map(|w| w.socket);
+        let result = if call == 243 {
+            let batch = self.receive_batch.get_or_insert_default();
+            let result =
+                files.receive_many::<UserMemory>(args, expected, batch, hz, constant_clock::ticks);
+            if matches!(result, Ok(Some(Attempt::Done(_)))) {
+                self.receive_batch = None;
+            }
+            result
+        } else {
+            files.socket_call::<UserMemory>(call, args, expected)
+        };
         match result {
             Ok(None) => return None,
             Ok(Some(Attempt::Done(n))) => self.complete_syscall(n as isize),
@@ -73,6 +94,15 @@ impl Task {
             }
             Ok(Some(Attempt::WaitLocal(generation))) => {
                 self.save_unix_wait(files, call, &args);
+                if call == 243
+                    && let Some(end) = self.receive_batch.and_then(|b| b.end)
+                {
+                    self.state = State::LeaseWait {
+                        seen: generation,
+                        deadline: end,
+                    };
+                    return Some(Step::Blocked);
+                }
                 self.state = files
                     .local_io_wait(call, args[0])
                     .map_or(State::PipeWait(generation), State::LocalIoWait);
@@ -89,7 +119,8 @@ impl Task {
                         .signals
                         .send(13, super::SignalInfo::process(tgid), true);
                 }
-                self.complete_syscall(errno);
+                let rc = self.receive_result(errno);
+                self.complete_syscall(rc);
             }
             Ok(Some(Attempt::Wait { socket, timeout_us })) => {
                 let now = constant_clock::ticks();
@@ -99,6 +130,13 @@ impl Task {
                         now.saturating_add(ticks.min(u128::from(u64::MAX)) as u64)
                     })
                 });
+                let end = if call == 243 {
+                    self.receive_batch
+                        .and_then(|b| b.end)
+                        .map_or(end, |d| d.min(end))
+                } else {
+                    end
+                };
                 if now < end {
                     self.socket_wait = Some(Retry {
                         socket,
@@ -109,7 +147,8 @@ impl Task {
                     self.state = State::Sleeping(end.min(now.saturating_add((hz / 1000).max(1))));
                     return Some(Step::Blocked);
                 }
-                self.complete_syscall(if call == 203 { -115 } else { -11 });
+                let rc = self.receive_result(if call == 203 { -115 } else { -11 });
+                self.complete_syscall(rc);
             }
         }
         Some(Step::Complete)

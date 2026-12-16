@@ -626,7 +626,10 @@ impl FsPaths {
 /// An open UNIX endpoint survives dup and fork. Both fd and file slots can
 /// be recycled while the caller sleeps, so neither is an identity by itself.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct UnixWait(unix::BoundUnix);
+pub(crate) struct UnixWait {
+    endpoint: unix::BoundUnix,
+    rights_table: Option<(usize, u64)>,
+}
 
 /// A local wait observes changes to pipe endpoints and to the calling
 /// process's descriptor numbers (including replacement via dup3).
@@ -1409,11 +1412,10 @@ impl FileState {
         wait
     }
 
-    /// Capture only after a blocking attempt, before releasing the VFS.
-    pub(crate) fn unix_wait(&self, call: usize, args: &[usize; 6]) -> Option<UnixWait> {
+    fn unix_endpoint(&self, call: usize, args: &[usize; 6]) -> Option<unix::BoundUnix> {
         let endpoint = |fd| match self.open_file(fd).ok()?.1.object {
-            Object::UnixSocket(id) => Some(UnixWait(id)),
-            Object::UnixStream(stream) => Some(UnixWait(stream.local)),
+            Object::UnixSocket(id) => Some(id),
+            Object::UnixStream(stream) => Some(stream.local),
             _ => None,
         };
         match call {
@@ -1425,13 +1427,27 @@ impl FileState {
         }
     }
 
+    /// Capture immediately after blocking, before releasing the VFS. A retry
+    /// parses SCM_RIGHTS again, so a close or dup3 must invalidate that lookup.
+    pub(crate) fn unix_wait(&self, call: usize, args: &[usize; 6]) -> Option<UnixWait> {
+        Some(UnixWait {
+            endpoint: self.unix_endpoint(call, args)?,
+            rights_table: (matches!(call, 211 | 269) && self.unix.sending_rights)
+                .then(|| (self.table_id(), self.table().closed)),
+        })
+    }
+
     pub(crate) fn check_unix_wait(
         &self,
         wait: UnixWait,
         call: usize,
         args: &[usize; 6],
     ) -> Result<()> {
-        if self.unix_wait(call, args) == Some(wait) {
+        if self.unix_endpoint(call, args) == Some(wait.endpoint)
+            && wait
+                .rights_table
+                .is_none_or(|saved| saved == (self.table_id(), self.table().closed))
+        {
             Ok(())
         } else {
             Err(EBADF)
@@ -2009,6 +2025,7 @@ impl FileState {
             let nonotify = file.nonotify;
             let locked = file.advisory_lock != AdvisoryLock::Unlocked;
             let leased = self.leases.release_slot(slot);
+            let ofd_locked = self.record_locks.release_description(slot);
             self.cancel_fanotify_slot(slot);
             self.dnotifies.remove_slot(slot);
             self.epolls.get_mut().remove_open_slot(slot);
@@ -2041,7 +2058,7 @@ impl FileState {
             }
             self.files[slot] = None;
             self.first_free_file = self.first_free_file.min(slot);
-            if locked || leased {
+            if locked || leased || ofd_locked {
                 self.notify_lock_release();
             }
             match object {

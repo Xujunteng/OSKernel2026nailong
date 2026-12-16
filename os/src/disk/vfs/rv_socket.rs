@@ -2,8 +2,8 @@
 //! Linux socket ABI. Descriptors use the normal VFS open-file table.
 use super::socket_io::{Buffers, Message, Output};
 use super::{
-    EBADF, EINVAL, FileState, IoError, O_CLOEXEC, O_NONBLOCK, O_PATH, Object, PIPE_BUF, Result,
-    User, unix,
+    EBADF, EFAULT, EINVAL, FileState, IoError, O_CLOEXEC, O_NONBLOCK, O_PATH, Object, PIPE_BUF,
+    Result, User, unix,
 };
 use crate::ipv4::{Endpoint, SocketId, tcp, udp};
 
@@ -45,31 +45,22 @@ pub(crate) struct SocketFile {
 }
 
 impl SocketFile {
-    fn batch<U: User>(
-        mut self,
-        send: bool,
-        args: [usize; 4],
-        status: usize,
-    ) -> Result<Option<Attempt>> {
+    fn send_batch<U: User>(self, args: [usize; 3], status: usize) -> Result<Option<Attempt>> {
         use super::pipe::IoError;
         let mut datagrams = alloc::vec::Vec::new();
-        if send && self.kind == Kind::Datagram {
+        if self.kind == Kind::Datagram {
             datagrams
                 .try_reserve_exact(args[1].min(1024))
                 .map_err(|_| -12isize)?;
         }
-        if !send && let Some(t) = FileState::poll_timeout::<U>(args[3])? {
-            let us = t.as_nanos().div_ceil(1000).min(u64::MAX as u128) as u64;
-            self.receive_timeout_us = Some(self.receive_timeout_us.map_or(us, |d| d.min(us)));
-        }
-        let result = super::socket_io::batch::<U>(send, args, |ptr, flags| {
-            let call = if send { 211 } else { 212 };
-            match self.transfer::<U>(call, [ptr, flags, 0, 0, 0], status | O_NONBLOCK)? {
-                Some(Attempt::Done(n)) => Ok(n),
+        let result = super::socket_io::send_batch::<U>(args, |ptr, flags| {
+            let requested = Message::stream_send_len::<U>(ptr, self.kind == Kind::Stream)?;
+            match self.transfer::<U>(211, [ptr, flags, 0, 0, 0], status | O_NONBLOCK)? {
+                Some(Attempt::Done(n)) => Ok((n, n < requested)),
                 Some(Attempt::Datagram(sent)) => {
-                    let bytes = sent.bytes;
+                    let result = (sent.bytes, sent.pressure);
                     datagrams.push(sent);
-                    Ok(bytes)
+                    Ok(result)
                 }
                 _ => Err(EAGAIN.into()),
             }
@@ -77,9 +68,9 @@ impl SocketFile {
         match result {
             Ok(n) if !datagrams.is_empty() => Ok(Some(Attempt::Batch(n, datagrams))),
             Ok(n) => Ok(Some(Attempt::Done(n))),
-            Err(IoError::Errno(EAGAIN)) if args[2] & 0x2000 == 0 => self.can_wait(
+            Err(IoError::Errno(EAGAIN)) => self.can_wait(
                 status & O_NONBLOCK != 0 || args[2] & MSG_DONTWAIT != 0,
-                send,
+                true,
                 Err(EAGAIN),
             ),
             Err(IoError::Errno(e)) => Err(e),
@@ -509,7 +500,7 @@ impl FileState {
             if expected.is_some() {
                 return Err(EBADF);
             }
-            if matches!(call, 204 | 205 | 211 | 212 | 243 | 269)
+            if matches!(call, 204 | 205 | 211 | 212 | 269)
                 || matches!(call, 208 | 209) && b == SOL_SOCKET && matches!(c, 16 | 17)
             {
                 return Ok(None);
@@ -529,8 +520,8 @@ impl FileState {
         if expected.is_some_and(|id| id != socket.id) {
             return Err(EBADF);
         }
-        if matches!(call, 243 | 269) {
-            return socket.batch::<U>(call == 269, [b, c, d, e], file.flags);
+        if call == 269 {
+            return socket.send_batch::<U>([b, c, d], file.flags);
         }
         if matches!(call, 63..=66 | 206 | 207 | 211 | 212) {
             return socket.transfer::<U>(call, [b, c, d, e, f], file.flags);
@@ -744,5 +735,87 @@ impl Buffers {
             h.finish::<U>(0, if copied < full { MSG_TRUNC } else { 0 })?;
         }
         Ok(if flags & MSG_TRUNC != 0 { full } else { copied })
+    }
+}
+
+// A partially filled recvmmsg belongs to the waiting task, never to the
+// shared socket or descriptor table. A retry must not replay a delivery.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ReceiveBatch {
+    pub(crate) done: usize,
+    pub(crate) end: Option<u64>,
+}
+
+impl FileState {
+    pub(crate) fn receive_many<U: User>(
+        &mut self,
+        args: [usize; 6],
+        expected: Option<SocketId>,
+        pending: &mut ReceiveBatch,
+        hz: u64,
+        now: impl Fn() -> u64,
+    ) -> Result<Option<Attempt>> {
+        let [fd, base, count, flags, ts, _] = args;
+        let (_, file) = self.open_file(fd)?;
+        if !matches!(
+            file.object,
+            Object::Socket(_) | Object::UnixSocket(_) | Object::UnixStream(_)
+        ) {
+            return Err(-88);
+        }
+        if pending.end.is_none()
+            && let Some(d) = Self::poll_timeout::<U>(ts)?
+        {
+            let ticks = (d.as_nanos() * u128::from(hz)).div_ceil(1_000_000_000);
+            pending.end = Some(now().saturating_add(ticks.min(u128::from(u64::MAX)) as u64));
+        }
+        let limit = (count as u32 as usize).min(1024);
+        while pending.done < limit {
+            if pending.done != 0 && pending.end.is_some_and(|end| now() >= end) {
+                break;
+            }
+            let flags = if pending.done != 0 && flags & 0x10000 != 0 {
+                flags | MSG_DONTWAIT
+            } else {
+                flags
+            } & !0x10000;
+            let mut step = || -> Result<Attempt> {
+                if base == 0 {
+                    return Err(EFAULT);
+                }
+                let ptr = base.checked_add(pending.done * 64).ok_or(EFAULT)?;
+                if ptr.checked_add(60).is_none() || !U::check(ptr + 56, 4, true) {
+                    return Err(EFAULT);
+                }
+                let result =
+                    match self.socket_call::<U>(212, [fd, ptr, flags, 0, 0, 0], expected)? {
+                        Some(a) => a,
+                        None => match self.receive_local_message::<U>(fd, ptr, flags) {
+                            Ok(n) => Attempt::Done(n),
+                            Err(IoError::Errno(e)) => return Err(e),
+                            Err(IoError::WouldBlock) => Attempt::WaitLocal(self.pipe_generation()),
+                        },
+                    };
+                if let Attempt::Done(n) = result {
+                    U::store(ptr + 56, &(n as u32).to_ne_bytes())?;
+                }
+                Ok(result)
+            };
+            match step() {
+                Ok(Attempt::Done(_)) => pending.done += 1,
+                Ok(wait) if pending.end.is_none_or(|end| now() < end) => return Ok(Some(wait)),
+                Err(e) if pending.done == 0 => return Err(e),
+                Ok(_) if pending.done == 0 => return Err(EAGAIN),
+                _ => break,
+            }
+        }
+        if let Some(end) = pending.end {
+            let ns = u128::from(end.saturating_sub(now())) * 1_000_000_000 / u128::from(hz);
+            let mut timeout = [0u8; 16];
+            timeout[..8].copy_from_slice(&((ns / 1_000_000_000) as u64).to_ne_bytes());
+            timeout[8..].copy_from_slice(&((ns % 1_000_000_000) as u64).to_ne_bytes());
+            U::store(ts, &timeout)?;
+        }
+        Ok(Some(Attempt::Done(pending.done)))
     }
 }

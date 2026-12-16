@@ -347,13 +347,106 @@ fn message_vectors_preserve_records_and_leave_no_prefix_on_fault() {
 fn writer_message(v: &mut Vfs<'_, '_>) -> [usize; 2] {
     assert_eq!(v.call(59, [PAIR, NONBLOCK, 0, 0, 0, 0]), 0);
     let writer = word(PAIR + 4);
+    rights_message(writer);
+    [word(PAIR), writer]
+}
+
+fn rights_message(fd: usize) {
     HostUser::store(TX, b"fd").unwrap();
     HostUser::store(CONTROL, &20u64.to_ne_bytes()).unwrap();
-    for (i, field) in [1u32, 1, writer as u32].into_iter().enumerate() {
+    for (i, field) in [1u32, 1, fd as u32].into_iter().enumerate() {
         HostUser::store(CONTROL + 8 + 4 * i, &field.to_ne_bytes()).unwrap();
     }
     msghdr(&[[TX, 2]], CONTROL, 24);
-    [word(PAIR), writer]
+}
+
+#[test]
+fn discarding_last_queued_right_releases_ofd_lock() {
+    with_vfs(|v| {
+        let [a, b] = v.pair(SOCK_DGRAM);
+        HostUser::store(TX, b"/tmp/ofd\0").unwrap();
+        let open = [(-100isize) as usize, TX, 0o102, 0o600, 0, 0];
+        let owner = v.call(56, open) as usize;
+        let other = v.call(56, open) as usize;
+        let mut lock = [0; 32];
+        lock[0] = 1; // F_WRLCK
+        HostUser::store(RX, &lock).unwrap();
+        assert_eq!(v.call(25, [owner, 37, RX, 0, 0, 0]), 0);
+        rights_message(owner);
+        assert_eq!(v.call(211, [a, MSG, 0, 0, 0, 0]), 2);
+        v.close(owner);
+        let acquire = [other, 37, RX, 0, 0, 0];
+        assert_eq!(v.call(25, acquire), EAGAIN);
+        v.close(b);
+        assert_eq!(v.call(25, acquire), 0);
+    });
+}
+
+#[test]
+fn stream_coalesces_credentials_but_bounds_and_drains_rights() {
+    with_vfs(|v| {
+        let [a, b] = v.pair(SOCK_STREAM | NONBLOCK);
+        HostUser::store(VALUE, &1u32.to_ne_bytes()).unwrap();
+        assert_eq!(v.call(208, [b, 1, 16, VALUE, 4, 0]), 0);
+        let send = [a, MSG, 0, 0, 0, 0];
+        let recv = [b, MSG, 0, 0, 0, 0];
+        msghdr(&[[TX, 1]], 0, 0);
+        for _ in 0..256 {
+            assert_eq!(v.call(211, send), 1);
+        }
+        msghdr(&[[RX, 256]], 0, 0);
+        assert_eq!(v.call(212, recv), 256);
+
+        let [reader, writer] = writer_message(v);
+        for _ in 0..128 {
+            assert_eq!(v.call(211, send), 2);
+        }
+        assert_eq!(v.call(211, send), -105); // ENOBUFS, no extra data or right
+        v.close(writer);
+        msghdr(&[[RX, 2]], 0, 0);
+        for _ in 0..127 {
+            assert_eq!(v.call(212, recv), 2);
+        }
+        let read = [reader, RX, 1, 0, 0, 0];
+        assert_eq!(v.call(63, read), EAGAIN);
+        msghdr(&[[RX, 1]], 0, 0);
+        assert_eq!(v.call(212, recv), 1);
+        assert_eq!(v.call(63, read), 0); // only credentials remain
+        assert_eq!(v.call(212, recv), 1);
+        assert_eq!(v.call(212, recv), EAGAIN);
+        v.close(b);
+    });
+}
+
+#[test]
+fn blocked_rights_send_rejects_shared_fd_replacement() {
+    with_vfs(|v| {
+        v.files
+            .clone_files(100, 100, 101, true, true, true)
+            .unwrap();
+        let [a, _] = v.pair(SOCK_DGRAM);
+        for _ in 0..128 {
+            assert_eq!(v.call(64, [a, TX, 1, 0, 0, 0]), 1);
+        }
+        let [reader, writer] = writer_message(v);
+        let send = [a, MSG, 0, 0, 0, 0];
+        let batch = [a, MSG, 1, 0, 0, 0];
+        assert_eq!(v.attempt(211, send), None);
+        let rights = v.files.unix_wait(211, &send).unwrap();
+        assert_eq!(v.attempt(269, batch), None);
+        let rights_batch = v.files.unix_wait(269, &batch).unwrap();
+        v.files.select_task(100, 101).unwrap();
+        msghdr(&[[TX, 1]], 0, 0);
+        assert_eq!(v.attempt(211, send), None);
+        let plain = v.files.unix_wait(211, &send).unwrap();
+        assert_eq!(v.files.check_unix_wait(rights, 211, &send), Ok(()));
+        assert_eq!(v.call(24, [reader, writer, 0, 0, 0, 0]), writer as isize);
+        v.files.select_task(100, 100).unwrap();
+        assert_eq!(v.files.check_unix_wait(rights, 211, &send), Err(-9));
+        assert_eq!(v.files.check_unix_wait(rights_batch, 269, &batch), Err(-9));
+        assert_eq!(v.files.check_unix_wait(plain, 211, &send), Ok(()));
+        assert_eq!(v.call(63, [reader, RX, 1, 0, 0, 0]), 0);
+    });
 }
 
 #[test]

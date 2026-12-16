@@ -55,12 +55,6 @@ pub(super) struct Mark {
     pub(super) control: Control,
 }
 
-impl Mark {
-    pub(super) fn charge(&self) -> usize {
-        size_of::<Self>() + self.control.cost()
-    }
-}
-
 impl FileState {
     fn sender(&self) -> [i32; 3] {
         [
@@ -265,31 +259,52 @@ impl FileState {
             return Err((-32).into());
         }
         self.prepare_control(peer, &mut c)?;
-        let marked = c.cred.is_some() || !c.files.is_empty();
-        if marked {
-            if self.unix.charged + size_of::<Mark>() + c.cost() > TOTAL_RECORD_BYTES {
-                return Err(ENOBUFS.into());
-            }
-            self.unix
-                .get_mut(peer)?
-                .marks
-                .try_reserve(1)
-                .map_err(|_| ENOBUFS)?;
-        }
         let start = self.pipes.queued(s.send);
-        let count = self
-            .pipes
-            .push(&mut self.ram.borrow_mut(), s.send, data, nb, true)?;
-        if marked && count != 0 {
-            c.retain(self);
-            let mark = Mark {
-                start,
-                end: start + count,
-                control: c,
-            };
-            self.unix.charged += mark.charge();
-            self.unix.get_mut(peer)?.marks.push_back(mark);
+        let mut push = || {
+            self.pipes
+                .push(&mut self.ram.borrow_mut(), s.send, data, nb, true)
+        };
+        if c.cred.is_none() && c.files.is_empty() {
+            return push();
         }
+        let budget = TOTAL_RECORD_BYTES.saturating_sub(self.unix.charged);
+        let marks = &mut self.unix.get_mut(peer)?.marks;
+        if c.files.is_empty()
+            && let Some(last) = marks.back_mut()
+            && last.end == start
+            && last.control.files.is_empty()
+            && last.control.cred == c.cred
+        {
+            let count = push()?;
+            last.end += count;
+            return Ok(count);
+        }
+        // Stage growth until the pipe accepts data. A blocked write owns no storage.
+        let mut grown = VecDeque::new();
+        let mut charge = c.cost();
+        if marks.len() >= PACKET_LIMIT {
+            return Err(ENOBUFS.into());
+        }
+        if marks.len() == marks.capacity() {
+            let next = (marks.len() * 2).clamp(1, PACKET_LIMIT);
+            grown.try_reserve_exact(next).map_err(|_| ENOBUFS)?;
+            charge += (grown.capacity() - marks.capacity()) * size_of::<Mark>();
+        }
+        if charge > budget {
+            return Err(ENOBUFS.into());
+        }
+        let count = push()?;
+        if grown.capacity() != 0 {
+            grown.append(marks);
+            *marks = grown;
+        }
+        c.retain(self);
+        self.unix.charged += charge;
+        self.unix.get_mut(peer)?.marks.push_back(Mark {
+            start,
+            end: start + count,
+            control: c,
+        });
         Ok(count)
     }
 
@@ -297,7 +312,7 @@ impl FileState {
     /// byte of the send. Plain read and splice discard attached rights.
     pub(in super::super) fn consume_stream(&mut self, s: Stream, n: usize) {
         self.pipes.consume(&mut self.ram.borrow_mut(), s.receive, n);
-        if n == 0 {
+        if n == 0 || self.unix.get(s.local).is_ok_and(|ep| ep.marks.is_empty()) {
             return;
         }
         while let Some(m) = self.unix.get_mut(s.local).unwrap().marks.front_mut() {
@@ -319,12 +334,18 @@ impl FileState {
                 .marks
                 .pop_front()
                 .unwrap();
-            self.unix.charged -= mark.charge();
+            self.unix.charged -= mark.control.cost();
             mark.control.release(self);
         }
-        for mark in &mut self.unix.get_mut(s.local).unwrap().marks {
+        let marks = &mut self.unix.get_mut(s.local).unwrap().marks;
+        if marks.is_empty() {
+            let capacity = core::mem::take(marks).capacity();
+            self.unix.charged -= capacity * size_of::<Mark>();
+            return;
+        }
+        for mark in marks {
             mark.start = mark.start.saturating_sub(n);
-            mark.end -= n;
+            mark.end = mark.end.saturating_sub(n);
         }
     }
 
@@ -370,12 +391,11 @@ impl FileState {
         Ok(n)
     }
 
-    pub(super) fn local_message<U: User, R: ReadAt>(
+    pub(super) fn send_local_message<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
         slot: usize,
         id: BoundUnix,
-        send: bool,
         ptr: usize,
         flags: usize,
     ) -> IoResult {
@@ -387,47 +407,77 @@ impl FileState {
             _ => None,
         };
         let nonblock = file.flags & O_NONBLOCK != 0 || flags & MSG_DONTWAIT != 0;
-        let allowed = MSG_DONTWAIT
-            | if send {
-                MSG_NOSIGNAL | 0x8000 | 0x80
-            } else {
-                MSG_CMSG_CLOEXEC | MSG_PEEK | MSG_TRUNC
-            };
+        let allowed = MSG_DONTWAIT | MSG_NOSIGNAL | 0x8000 | 0x80;
         if flags & !allowed != 0 {
             return Err(EOPNOTSUPP.into());
         }
-        let h = Message::load::<U>(ptr, send)?;
+        let h = Message::load::<U>(ptr, true)?;
         let bufs = Buffers::from_user::<U>(
             h.iov,
             h.count,
             true,
-            send,
+            true,
             if record { MAX_RECORD } else { PIPE_BUF },
-            send && record,
+            record,
         )?;
         if !record && stream.is_none() {
             return Err(ENOTCONN.into());
         }
-        if send {
-            let dest = if h.namelen != 0 {
-                if ep.kind != DGRAM {
-                    return Err((-106).into());
-                }
-                Some(self.local_address(fs, Address::read::<U>(h.name, h.namelen)?, DGRAM)?)
-            } else {
-                None
-            };
-            let control = self.parse_control::<U>(h)?;
-            let mut bytes = bufs.buffer()?;
-            bufs.gather::<U>(&mut bytes)?;
-            if let Some(s) = stream {
-                return self.write_stream(s, &bytes, nonblock, control);
+
+        let dest = if h.namelen != 0 {
+            if ep.kind != DGRAM {
+                return Err((-106).into());
             }
-            match self.send_record(id, dest, bytes, control) {
-                Err(EAGAIN) => blocked(nonblock),
-                r => r.map_err(Into::into),
-            }
-        } else if let Some(s) = stream {
+            Some(self.local_address(fs, Address::read::<U>(h.name, h.namelen)?, DGRAM)?)
+        } else {
+            None
+        };
+        let control = self.parse_control::<U>(h)?;
+        self.unix.sending_rights = !control.files.is_empty();
+        let mut bytes = bufs.buffer()?;
+        bufs.gather::<U>(&mut bytes)?;
+        if let Some(s) = stream {
+            return self.write_stream(s, &bytes, nonblock, control);
+        }
+        match self.send_record(id, dest, bytes, control) {
+            Err(EAGAIN) => blocked(nonblock),
+            r => r.map_err(Into::into),
+        }
+    }
+
+    pub(in super::super) fn receive_local_message<U: User>(
+        &mut self,
+        fd: usize,
+        ptr: usize,
+        flags: usize,
+    ) -> IoResult {
+        let (slot, file) = self.open_file(fd)?;
+        let id = self.endpoint_slot(slot).ok_or(-88isize)?;
+
+        let ep = self.unix.get(id)?;
+        let record = ep.kind != STREAM;
+        let stream = match file.object {
+            Object::UnixStream(s) => Some(s),
+            _ => None,
+        };
+        let nonblock = file.flags & O_NONBLOCK != 0 || flags & MSG_DONTWAIT != 0;
+        let allowed = MSG_DONTWAIT | MSG_CMSG_CLOEXEC | MSG_PEEK | MSG_TRUNC;
+        if flags & !allowed != 0 {
+            return Err(EOPNOTSUPP.into());
+        }
+        let h = Message::load::<U>(ptr, false)?;
+        let bufs = Buffers::from_user::<U>(
+            h.iov,
+            h.count,
+            true,
+            false,
+            if record { MAX_RECORD } else { PIPE_BUF },
+            false,
+        )?;
+        if !record && stream.is_none() {
+            return Err(ENOTCONN.into());
+        }
+        if let Some(s) = stream {
             self.read_message_stream::<U>(s, h, bufs, flags, nonblock)
         } else {
             self.receive_record::<U>(id, bufs, flags, None, nonblock, Some(h))

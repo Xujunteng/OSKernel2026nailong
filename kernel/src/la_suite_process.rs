@@ -127,7 +127,8 @@ struct Task {
     select_wait: Option<select::Wait>,
     socket_wait: Option<socket::Retry>,
     // Keep a suspended syscall separate from calls made by a signal handler.
-    unix_wait: Option<(usize, usize, crate::vfs::UnixWait, Option<u64>)>,
+    unix_wait: Option<(usize, usize, crate::vfs::UnixWait)>,
+    receive_batch: Option<crate::vfs::rv_socket::ReceiveBatch>,
     id: ProcessIdentity,
     group: usize,
     // Processes may share an image without sharing a thread group.
@@ -171,6 +172,7 @@ impl Task {
         select_wait: None,
         socket_wait: None,
         unix_wait: None,
+        receive_batch: None,
         group: 0,
         vm: 0,
         sighand: 0,
@@ -214,12 +216,12 @@ impl Task {
 
     fn retrying_unix(&self) -> bool {
         self.unix_wait
-            .is_some_and(|(pc, sp, _, _)| pc == self.context.pc && sp == self.context.regs[3])
+            .is_some_and(|(pc, sp, _)| pc == self.context.pc && sp == self.context.regs[3])
     }
 
     fn save_unix_wait(&mut self, files: &crate::vfs::FileState, call: usize, args: &[usize; 6]) {
         if let Some(wait) = files.unix_wait(call, args) {
-            self.unix_wait = Some((self.context.pc, self.context.regs[3], wait, None));
+            self.unix_wait = Some((self.context.pc, self.context.regs[3], wait));
         }
     }
 
@@ -292,6 +294,7 @@ impl Task {
                     self.context = Context::new(user.entry, user.sp);
                     self.socket_wait = None;
                     self.unix_wait = None;
+                    self.receive_batch = None;
                     self.credentials.after_exec();
                     self.dumpable = self.credentials.normal_dumpability();
                     fs.descriptors.credentials = self.credentials;
@@ -1027,6 +1030,7 @@ impl<'a> Tasks<'a> {
             select_wait: None,
             socket_wait: None,
             unix_wait: None,
+            receive_batch: None,
             signals: self.slots[self.active].signals.fork(),
             stopped: false,
             job_event: None,
@@ -1457,11 +1461,6 @@ pub(super) fn run(
         let shared = tasks.slots[tasks.slots[active].group].shared_pending.mask;
         let task = &mut tasks.slots[active];
         let id = task.context.regs[11];
-        let batch_end = if task.retrying_unix() {
-            task.unix_wait.and_then(|w| w.3)
-        } else {
-            None
-        };
         let args: [usize; 6] = task.context.regs[4..10].try_into().unwrap();
         if event.is_timer() {
             // PC already identifies the interrupted instruction. The common
@@ -1512,12 +1511,13 @@ pub(super) fn run(
             }
             tasks.exit_task(active, status, event.code != 11 || id == 94, space, fs);
         } else if task.retrying_unix()
-            && let Some((_, _, wait, _)) = task.unix_wait.take()
+            && let Some((_, _, wait)) = task.unix_wait.take()
             && let Err(error) = fs.descriptors.check_unix_wait(wait, id, &args)
         {
             // Validate before either the network or ordinary file path can
             // interpret the old syscall arguments using a replacement fd.
-            task.complete_syscall(error);
+            let rc = task.receive_result(error);
+            task.complete_syscall(rc);
             continue;
         } else if let Some(step) = task.try_socket(fs.descriptors, id, args, hz, tgid) {
             match step {
@@ -2077,29 +2077,6 @@ pub(super) fn run(
                         && crate::vfs::is_blocking_record_lock(args[1] as u32)
                     {
                         State::RecordLockWait(generation)
-                    } else if id == 243 && args[4] != 0 {
-                        let now = constant_clock::ticks();
-                        // The batch decoder already validated this timespec.
-                        let limit = crate::vfs::FileState::poll_timeout::<UserMemory>(args[4])
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
-                        let end = batch_end.unwrap_or_else(|| {
-                            let ticks = (limit.as_nanos() * u128::from(hz)).div_ceil(1_000_000_000);
-                            now.saturating_add(ticks.min(u128::from(u64::MAX)) as u64)
-                        });
-                        if now >= end {
-                            tasks.slots[active].unix_wait = None;
-                            tasks.slots[active].complete_syscall(-11);
-                            continue;
-                        }
-                        if let Some(wait) = &mut tasks.slots[active].unix_wait {
-                            wait.3 = Some(end);
-                        }
-                        State::LeaseWait {
-                            seen: generation,
-                            deadline: end,
-                        }
                     } else if matches!(id, 45 | 56 | 265 | 437)
                         && let Some(deadline_ns) = fs.descriptors.next_lease_deadline_ns()
                     {

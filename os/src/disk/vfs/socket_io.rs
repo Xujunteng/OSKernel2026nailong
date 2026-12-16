@@ -169,6 +169,21 @@ impl Message {
             space: word(40),
         })
     }
+    // Compare a stream send with the original iovecs, before Buffers clips
+    // their lengths to PIPE_BUF or the TCP ring. Datagram sends are atomic.
+    pub(super) fn stream_send_len<U: User>(ptr: usize, stream_send: bool) -> Result<usize> {
+        if !stream_send {
+            return Ok(0);
+        }
+        let msg = Self::load::<U>(ptr, true)?;
+        let mut total = 0usize;
+        for i in 0..msg.count {
+            let (_, len) = read_iovec::<U>(msg.iov.checked_add(i * 16).ok_or(EFAULT)?)?;
+            total = total.saturating_add(len);
+        }
+        Ok(total)
+    }
+
     pub(super) fn finish<U: User>(&self, used: usize, flags: usize) -> Result<()> {
         U::store(self.ptr + 40, &used.to_ne_bytes())?;
         U::store(self.ptr + 48, &(flags as u32).to_ne_bytes())
@@ -210,22 +225,14 @@ impl Message {
 /// Both ABIs use a 56-byte msghdr and a padded 32-bit length in each
 /// mmsghdr. After any delivery, return the completed prefix on a fault
 /// or an empty/full queue. Never restart at a previously consumed entry.
-pub(super) fn batch<U: User>(
-    send: bool,
-    [base, count, flags, timeout]: [usize; 4],
-    mut transfer: impl FnMut(usize, usize) -> super::IoResult,
+pub(super) fn send_batch<U: User>(
+    [base, count, flags]: [usize; 3],
+    mut transfer: impl FnMut(usize, usize) -> core::result::Result<(usize, bool), super::IoError>,
 ) -> super::IoResult {
-    const WAITFORONE: usize = 0x10000;
     const DONTWAIT: usize = 0x40;
     let limit = (count as u32 as usize).min(1024);
-    let timeout = if send {
-        None
-    } else {
-        super::FileState::poll_timeout::<U>(timeout)?
-    };
-    let flags = if send { flags } else { flags & !WAITFORONE };
     for index in 0..limit {
-        let mut attempt = || -> super::IoResult {
+        let mut attempt = || -> core::result::Result<bool, super::IoError> {
             if base == 0 {
                 return Err(EFAULT.into());
             }
@@ -233,15 +240,15 @@ pub(super) fn batch<U: User>(
             if ptr.checked_add(60).is_none() || !U::check(ptr + 56, 4, true) {
                 return Err(EFAULT.into());
             }
-            let n = transfer(ptr, if index == 0 { flags } else { flags | DONTWAIT })?;
+            let (n, stop) = transfer(ptr, if index == 0 { flags } else { flags | DONTWAIT })?;
             U::store(ptr + 56, &(n as u32).to_ne_bytes())?;
-            Ok(n)
+            Ok(stop)
         };
 
         match attempt() {
             Err(_) if index != 0 => return Ok(index),
             Err(e) => return Err(e),
-            Ok(_) if timeout.is_some_and(|d| d.is_zero()) => return Ok(index + 1),
+            Ok(true) => return Ok(index + 1),
             Ok(_) => {}
         }
     }

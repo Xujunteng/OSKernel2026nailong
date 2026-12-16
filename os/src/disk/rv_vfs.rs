@@ -345,7 +345,6 @@ fn deliver_pending_signals() {
 
 fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     let mut unix_wait = None;
-    let mut batch_end = None;
     let lock_wait = id == 25 && is_blocking_record_lock(args[1] as u32);
     // Regular-file writes and truncates may queue SIGXFSZ for the caller.
     let tid = crate::task::current_task().unwrap().getpid();
@@ -432,19 +431,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
             let ticks = (u128::from(rem_ns) * timer::frequency() as u128).div_ceil(1_000_000_000);
             (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize
         });
-        if id == 243 && args[4] != 0 {
-            if batch_end.is_none()
-                && let Some(t) = FileState::poll_timeout::<UserMemory>(args[4])?
-            {
-                let ticks = (t.as_nanos() * timer::frequency() as u128).div_ceil(1_000_000_000);
-                batch_end =
-                    Some((timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize);
-            }
-            if batch_end.is_some_and(|end| timer::get_time() >= end) {
-                return Err(-11);
-            }
-        }
-        park_file_waiter(after, batch_end.or(wake_at), interest);
+        park_file_waiter(after, wake_at, interest);
     }
 }
 
@@ -476,7 +463,8 @@ fn network_deadline(deadline: Option<usize>) -> usize {
 /// Wait outside both the VFS and network borrows so another thread can send.
 /// Check the original socket ID after waking in case its fd was closed/reused.
 fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
-    use super::vfs::rv_socket::Attempt;
+    use super::vfs::rv_socket::{Attempt, ReceiveBatch};
+    let mut batch = ReceiveBatch::default();
     use crate::{task, timer};
     let mut expected = None;
     let mut unix_wait = None;
@@ -488,7 +476,17 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
             if let Some(wait) = unix_wait {
                 files.check_unix_wait(wait, id, &args)?;
             }
-            let attempt = files.socket_call::<UserMemory>(id, args, expected);
+            let attempt = if id == 243 {
+                files.receive_many::<UserMemory>(
+                    args,
+                    expected,
+                    &mut batch,
+                    timer::frequency() as u64,
+                    || timer::get_time() as u64,
+                )
+            } else {
+                files.socket_call::<UserMemory>(id, args, expected)
+            };
             if matches!(attempt, Ok(Some(Attempt::WaitLocal(_)))) {
                 unix_wait = files.unix_wait(id, &args);
                 interest = files.local_io_wait(id, args[0]);
@@ -501,6 +499,7 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
         });
         let attempt = match result {
             Ok(attempt) => attempt?,
+            Err(_) if batch.done != 0 => return Some(batch.done as isize),
             Err(e) => return Some(e),
         };
         match attempt {
@@ -530,9 +529,12 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
             }
             Attempt::WaitLocal(generation) => {
                 if task::disk_suite::signals::current_has_deliverable() {
+                    if batch.done != 0 {
+                        return Some(batch.done as isize);
+                    }
                     return Some(task::disk_suite::signals::ERESTARTSYS);
                 }
-                park_file_waiter(generation, None, interest);
+                park_file_waiter(generation, batch.end.map(|t| t as usize), interest);
             }
             Attempt::Wait { socket, timeout_us } => {
                 let now = timer::get_time();
@@ -544,10 +546,19 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                         .min(usize::MAX as u128) as usize;
                     deadline = Some(now.saturating_add(ticks));
                 }
+                if let Some(end) = batch.end {
+                    deadline = Some(deadline.map_or(end as usize, |d| d.min(end as usize)));
+                }
                 if deadline.is_some_and(|end| now >= end) {
+                    if batch.done != 0 {
+                        return Some(batch.done as isize);
+                    }
                     return Some(if id == 203 { -115 } else { -11 });
                 }
                 if task::disk_suite::signals::current_has_deliverable() {
+                    if batch.done != 0 {
+                        return Some(batch.done as isize);
+                    }
                     return Some(if deadline.is_some() {
                         -4
                     } else {

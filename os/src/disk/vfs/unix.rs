@@ -191,6 +191,7 @@ pub(super) struct Sockets {
     all: Vec<Endpoint>,
     last: u64,
     charged: usize,
+    pub(super) sending_rights: bool,
 }
 impl Sockets {
     pub(super) const fn new() -> Self {
@@ -198,6 +199,7 @@ impl Sockets {
             all: Vec::new(),
             last: 0,
             charged: 0,
+            sending_rights: false,
         }
     }
     fn reserve(&mut self, n: usize) -> Result<()> {
@@ -243,8 +245,9 @@ impl Sockets {
         for msg in &s.records {
             self.charged -= msg.charge();
         }
+        self.charged -= s.marks.capacity() * size_of::<Mark>();
         for mark in &s.marks {
-            self.charged -= mark.charge();
+            self.charged -= mark.control.cost();
         }
         Some(s)
     }
@@ -634,7 +637,7 @@ impl FileState {
         }
         self.open_file(fd).is_ok_and(|(_, file)| match file.object {
             Object::UnixSocket(_) => true,
-            Object::UnixStream(_) => matches!(call, 204 | 205 | 208 | 209 | 211 | 212 | 243 | 269),
+            Object::UnixStream(_) => matches!(call, 204 | 205 | 208 | 209 | 211 | 212 | 269),
             _ => false,
         })
     }
@@ -730,10 +733,13 @@ impl FileState {
                 name.store::<U>(b, c, false)?;
                 Ok(0)
             }
-            243 | 269 => super::socket_io::batch::<U>(call == 269, [b, c, d, e], |ptr, flags| {
-                self.local_message::<U, R>(fs, slot, id, call == 269, ptr, flags)
+            269 => super::socket_io::send_batch::<U>([b, c, d], |ptr, flags| {
+                let requested = Message::stream_send_len::<U>(ptr, kind == STREAM)?;
+                let n = self.send_local_message::<U, R>(fs, slot, id, ptr, flags)?;
+                Ok((n, n < requested))
             }),
-            211 | 212 => self.local_message::<U, R>(fs, slot, id, call == 211, b, c),
+            211 => self.send_local_message::<U, R>(fs, slot, id, b, c),
+            212 => self.receive_local_message::<U>(fd, b, c),
             208 if b == 1 && c == 16 => {
                 if (e as i32) < 4 {
                     return Err(EINVAL.into());

@@ -503,10 +503,37 @@ static void addressed_datagram(void) {
     close_fd(b);
 }
 
+typedef struct { Msg hdr; unsigned int msg_len; } Mmsg;
+_Static_assert(sizeof(Mmsg) == 64 && __builtin_offsetof(Mmsg, msg_len) == 56, "LP64 mmsghdr");
+
+static void stream_batch(void) {
+    int sv[2];
+    CHECK(SYS(199,AF_UNIX,STREAM | NONBLOCK,0,sv,0,0) == 0);
+    // The first message crosses PIPE_BUF. Its tail must precede the next message.
+    static char block[4096];
+    Iov src[] = {{block, sizeof(block)}, {"A", 1}, {"B", 1}};
+    Mmsg tx[2] = {0};
+    tx[0].hdr.iov = src;
+    tx[0].hdr.iovlen = 2;
+    tx[1].hdr.iov = &src[2];
+    tx[1].hdr.iovlen = 1;
+    tx[1].msg_len = 99;
+    CHECK(SYS(269,sv[0],tx,2,0,0,0) == 1);
+    CHECK(tx[0].msg_len == sizeof(block) && tx[1].msg_len == 99);
+    CHECK(SYS(63,sv[1],block,sizeof(block),0,0,0) == sizeof(block));
+    empty(sv[1]);
+
+    tx[0].hdr.iov = &src[1];
+    tx[0].hdr.iovlen = 1;
+    CHECK(SYS(269,sv[0],tx,2,0,0,0) == 2);
+    CHECK(tx[0].msg_len == 1 && tx[1].msg_len == 1);
+    CHECK(SYS(63,sv[1],block,2,0,0,0) == 2 && block[0] == 'A' && block[1] == 'B');
+    close_fd(sv[0]);
+    close_fd(sv[1]);
+}
+
 static void datagram_batch(void) {
     enum { MSG_WAITFORONE = 0x10000 };
-    typedef struct { Msg hdr; unsigned int msg_len; } Mmsg;
-    _Static_assert(sizeof(Mmsg) == 64 && __builtin_offsetof(Mmsg, msg_len) == 56, "LP64 mmsghdr");
     int sv[2];
     CHECK(SYS(199,AF_UNIX,DGRAM,0,sv,0,0) == 0);
     int a = sv[0], b = sv[1];
@@ -553,6 +580,29 @@ static void datagram_batch(void) {
     CHECK(rx[0].msg_len == 1 && x[0] == 'a' && rx[1].msg_len == 99);
     int pending = 0; // The bad iovec pointer faults before the second dequeue.
     CHECK(SYS(29,b,0x541b,&pending,0,0,0) == 0 && pending == 2); // FIONREAD
+    // A normal blocking batch waits for the second datagram, even when
+    // the first was already available. A timed partial return keeps it.
+    rx[1].hdr.iov = &dst[1];
+    y[0] = x[0] = 0;
+    i64 child = SYS(220,17,0,0,0,0,0);
+    CHECK(child >= 0);
+    if (!child) {
+        i64 delay[] = {0, 20000000};
+        CHECK(SYS(101,delay,0,0,0,0,0) == 0);
+        CHECK(SYS(64,a,"cd",2,0,0,0) == 2);
+        quit(0);
+    }
+    i64 limit[] = {2, 0};
+    CHECK(SYS(243,b,rx,2,0,limit,0) == 2);
+    CHECK(rx[0].msg_len == 1 && x[0] == 'X' && y[0] == 'c' && y[1] == 'd');
+    CHECK(limit[0] >= 0 && limit[0] < 2);
+    int status = -1;
+    CHECK(SYS(260,child,&status,0,0,0,0) == child && status == 0);
+    CHECK(SYS(64,a,"k",1,0,0,0) == 1);
+    limit[0] = 0;
+    limit[1] = 15000000;
+    CHECK(SYS(243,b,rx,2,0,limit,0) == 1 && x[0] == 'k');
+    CHECK(limit[0] == 0 && limit[1] == 0);
     close_fd(a);
     close_fd(b);
 }
@@ -618,6 +668,7 @@ void _start(void) {
     unix_messages(DGRAM);
     addressed_datagram();
     SAY(ARCH " UNIX DGRAM sendmsg/recvmsg passed\n");
+    stream_batch();
     datagram_batch();
     SAY(ARCH " UNIX DGRAM sendmmsg/recvmmsg passed\n");
     SAY(ARCH " local socket checks passed\n");
