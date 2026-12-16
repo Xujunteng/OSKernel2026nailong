@@ -201,6 +201,11 @@ impl ThreadSignals {
         }
     }
 
+    pub(super) fn on_group_exit(&mut self) {
+        self.private = Pending::default();
+        self.shared.exclusive_access().pending = Pending::default();
+    }
+
     pub(crate) fn exec(&mut self) {
         self.turn = SignalTurn::None;
         self.handoff_frame = None;

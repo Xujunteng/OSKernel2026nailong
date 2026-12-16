@@ -110,7 +110,12 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
         {
             let mut run = RUN.exclusive_access();
             threads::stop_siblings(&run, &task);
-            run.reap_pending = true;
+            // Only the leader may exec. All other members have left
+            // the queues and cannot be executing on this hart. Retire
+            // their old trap pages and stacks before the new image can
+            // allocate again, without touching unrelated children.
+            run.descendants
+                .retain(|t| t.tgid() != task.tgid() || t.getpid() == task.getpid());
         }
         robust::cleanup(&task);
         task.replace_image(image, sp, entry);
@@ -402,8 +407,20 @@ fn run_case(case: &Case) -> Outcome {
         if !core::mem::take(&mut state.reap_pending) {
             continue;
         }
+        // The leader may call SYS_exit while its workers continue.
+        // It still owns process metadata and a VM, but never resumes.
+        if let Some(root) = &state.child {
+            let mut inner = root.inner_exclusive_access();
+            if inner.task_status == super::TaskStatus::ExitedThread {
+                drop(inner.kernel_stack.take());
+            }
+        }
         state.descendants.retain(|p| {
             let mut inner = p.inner_exclusive_access();
+            if inner.task_status == super::TaskStatus::ExitedThread {
+                drop(inner.kernel_stack.take());
+                return true;
+            }
             if !inner.is_zombie() {
                 return true;
             }

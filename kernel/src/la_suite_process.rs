@@ -532,7 +532,8 @@ impl<'a> Tasks<'a> {
     fn publish_tasks(&self, files: &mut crate::vfs::FileState, hz: u64) {
         let accounting = files.cgroup_memory_active();
         let mut threads = [0u16; LIMIT];
-        for task in self.slots.iter() {
+        for index in self.used_slots() {
+            let task = &self.slots[index];
             if !matches!(
                 task.state,
                 State::Free | State::Exited(_) | State::Zombie(_)
@@ -2056,12 +2057,16 @@ pub(super) fn run(
                             if let Some(parent) = task.vfork_parent.take() {
                                 tasks.slots[parent].vfork_wait = false;
                             }
-                            for (slot, worker) in tasks.slots.iter_mut().enumerate() {
+                            for slot in tasks.used_slots() {
+                                let worker = &mut tasks.slots[slot];
                                 if slot != active
                                     && worker.group == active
                                     && worker.state.is_live()
                                 {
+                                    fs.descriptors.cancel_record_lock_wait(worker.id.pid);
+                                    fs.descriptors.cancel_fifo_open(worker.id.pid);
                                     fs.descriptors.exit_task(worker.id.pid);
+                                    worker.signals.pending = Pending::EMPTY;
                                     worker.state = State::Free;
                                 }
                             }

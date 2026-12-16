@@ -57,7 +57,8 @@ probe() {
     }
     tr -d '\r' < "$dir/log" > "$dir/serial"
     cat "$dir/serial"
-    for check in 'delayed wait' 'sparse fork' 'cgroup accounting'; do
+    grep -Fxq "$label worker outlived leader" "$dir/serial"
+    for check in 'leader exit' 'delayed wait' 'sparse fork' 'cgroup accounting'; do
         grep -Fxq "$label $check passed" "$dir/serial"
     done
     grep -Fxq '[contest] finished /memory_testcode.sh: exit 0' "$dir/serial"

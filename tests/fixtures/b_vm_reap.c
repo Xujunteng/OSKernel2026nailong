@@ -186,7 +186,50 @@ static void accounting(void) {
     SAY(ARCH " cgroup accounting passed\n");
 }
 
+// The leader exits while a worker holds the shared address space. Use a
+// fresh stack without returning to a compiler frame from the old stack.
+static volatile int leader_tid, worker_done;
+static volatile i64 available;
+static char worker_stack[16384] __attribute__((aligned(16)));
+extern i64 start_worker(i64 flags, void *sp, i64 ptid, i64 tls, i64 ctid);
+#ifdef __riscv
+asm(".text\n.global start_worker\nstart_worker:\nli a7,220\necall\n"
+    "bnez a0,1f\ntail run_worker\n1: ret\n");
+#else
+asm(".text\n.global start_worker\nstart_worker:\nli.w $a7,220\nsyscall 0\n"
+    "bnez $a0,1f\nb run_worker\n1: jirl $zero,$ra,0\n");
+#endif
+
+void run_worker(void) {
+    for (int i = 0; leader_tid && i < 128; ++i) SYS(124,0,0,0,0,0,0);
+    if (leader_tid) quit(1);
+#ifdef __riscv
+    // One worker stack remains, replacing the dead leader's kernel stack.
+    if (free_pages() + 8 < available) quit(2);
+#endif
+    worker_done = 1;
+    SAY(ARCH " worker outlived leader\n");
+    quit(0);
+}
+
+static void leader_exit(void) {
+    i64 child = SYS(220,17,0,0,0,0,0);
+    CHECK(child >= 0);
+    if (!child) {
+        leader_tid = SYS(96,&leader_tid,0,0,0,0,0);
+        CHECK(leader_tid > 0);
+        available = free_pages();
+        CHECK(start_worker(0x10900,worker_stack + sizeof(worker_stack),0,0,0) > 0);
+        quit(13);
+    }
+    int status;
+    CHECK(SYS(260,child,&status,0,0,0,0) == child && status == (13 << 8));
+    CHECK(worker_done == 0);
+    SAY(ARCH " leader exit passed\n");
+}
+
 void _start(void) {
+    leader_exit();
     stack_lifetime();
     vm_range();
     accounting();

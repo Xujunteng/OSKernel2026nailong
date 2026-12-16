@@ -244,7 +244,11 @@ pub(super) fn finish_child(run: &super::Run, task: &Arc<TaskControlBlock>, code:
     // The wait calls only need exit status and usage. Release the child's file-page pins
     // and address space now, even if its parent waits much later.
     inner.memory_set.recycle_data_pages();
-    for orphan in inner.children.drain(..) {
+    // A delayed wait only needs the leader's status and usage. Release
+    // the child vector capacity and any no-longer-consumable queue storage.
+    inner.signals.on_group_exit();
+    inner.wait_group = None;
+    for orphan in core::mem::take(&mut inner.children) {
         orphan.inner_exclusive_access().parent = None;
     }
     drop(inner);
