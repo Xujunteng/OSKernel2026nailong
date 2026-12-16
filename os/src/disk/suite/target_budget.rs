@@ -10,34 +10,17 @@ struct ForkWindow {
     first: u64,
     last: u64,
     count: u32,
-    window: u64,
-    in_window: u32,
-    busy_seconds: u8,
 }
 
 impl ForkWindow {
     fn sustained(&mut self, now: u64, hz: u64) -> bool {
         if self.count == 0 || now < self.last || now - self.last > hz / 3 {
-            *self = Self {
-                first: now,
-                window: now,
-                ..Self::default()
-            };
-        } else if now - self.window >= hz {
-            // Require three successive high-rate intervals. One burst followed
-            // by occasional forks is not sustained process churn.
-            self.busy_seconds = if self.in_window >= 32 {
-                self.busy_seconds.saturating_add(1)
-            } else {
-                0
-            };
-            self.window = now;
-            self.in_window = 0;
+            self.first = now;
+            self.count = 0;
         }
-        self.in_window = self.in_window.saturating_add(1);
         self.last = now;
         self.count = self.count.saturating_add(1);
-        self.count >= 128 && (self.busy_seconds >= 3 || now - self.first >= hz.saturating_mul(6))
+        self.count >= 128 && now - self.first >= hz.saturating_mul(6)
     }
 }
 
@@ -115,21 +98,12 @@ impl TargetBudget {
         // group with a persistent worker, or extend any previous deadline.
         let stop = now.saturating_add(self.hz.saturating_mul(2));
         let job = root.job;
-        if stop >= root.deadline {
-            return;
-        }
-        let early = now - root.forks.first < self.hz.saturating_mul(6);
-        // The current fork is not installed yet. Subtract *all* live
-        // descendants, including grandchildren, to get a conservative lower
-        // bound on the direct children already retired within this window.
-        let mut retired = root.forks.count - 1;
-        for m in self.members.iter().filter(|m| m.job == job && !m.root) {
-            if now.saturating_sub(m.born) >= self.hz {
-                return;
-            }
-            retired = retired.saturating_sub(1);
-        }
-        if early && retired < 128 {
+        if stop >= root.deadline
+            || self
+                .members
+                .iter()
+                .any(|m| m.job == job && !m.root && now.saturating_sub(m.born) >= self.hz)
+        {
             return;
         }
         for m in &mut self.members {
@@ -418,52 +392,6 @@ mod tests {
         b.account_idle(2, 100, 201);
         assert_eq!(b.take_expired(309), None);
         assert_eq!(b.take_expired(310), Some(2));
-    }
-
-    #[test]
-    fn rapid_turnover_needs_completed_children_and_keeps_cleanup_grace() {
-        let mut b = TargetBudget::new();
-        b.start(1, 128, 12);
-        b.fork(1, 2, 0);
-        for n in 0..128 {
-            b.fork(2, 3 + n, n as u64 * 4);
-            if n < 124 {
-                b.exit(3 + n);
-            }
-        }
-        b.fork(2, 131, 512);
-        assert_eq!(b.next(), Some(1536));
-        for n in 124..128 {
-            b.exit(3 + n);
-        }
-        b.fork(2, 132, 516);
-        b.account_idle(2, 520, 620);
-        assert_eq!(b.next(), Some(772));
-        b.fork(131, 133, 630);
-        assert_eq!(b.take_expired(771), None);
-        assert_eq!(b.take_expired(772), Some(131));
-        assert_eq!(b.take_expired(772), Some(132));
-        assert_eq!(b.take_expired(772), Some(133));
-        assert_eq!(b.take_expired(772), Some(2));
-    }
-
-    #[test]
-    fn fast_start_then_low_rate_and_long_lived_worker_keep_normal_deadline() {
-        for worker in [false, true] {
-            let mut b = TargetBudget::new();
-            b.start(1, 100, 12);
-            b.fork(1, 2, 0);
-            if worker {
-                b.fork(2, 3, 0);
-            }
-            for t in 0..510 {
-                if worker || t < 150 || t % 10 == 0 {
-                    b.fork(2, 4, t);
-                    b.exit(4);
-                }
-            }
-            assert_eq!(b.next(), Some(1200));
-        }
     }
 
     #[test]

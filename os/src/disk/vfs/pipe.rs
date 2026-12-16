@@ -26,6 +26,7 @@ struct Queue {
     writers: u16,
     peer_reset: bool,
     packet_mode: bool,
+    owner_uid: u32,
     capacity: usize,
     head_off: usize,
     count: usize,
@@ -42,6 +43,7 @@ impl Queue {
         writers: 0,
         peer_reset: false,
         packet_mode: false,
+        owner_uid: 0,
         capacity: DEFAULT_CAPACITY,
         head_off: 0,
         count: 0,
@@ -114,6 +116,7 @@ impl Pipes {
             queue.writers = 0;
             queue.peer_reset = false;
             queue.packet_mode = false;
+            queue.owner_uid = 0;
             queue.capacity = DEFAULT_CAPACITY;
         }
     }
@@ -125,7 +128,32 @@ impl Pipes {
             .filter_map(|(index, queue)| (queue.members == 0).then_some(index))
     }
 
+    fn user_pages(&self, uid: u32) -> usize {
+        self.queues
+            .iter()
+            .filter(|q| q.members != 0 && q.owner_uid == uid)
+            .map(|q| q.capacity / BLOCK)
+            .sum()
+    }
+
     pub(super) fn activate(&mut self, index: usize, packet_mode: bool, capacity: usize) {
+        self.activate_for_user(index, packet_mode, 0, true, capacity);
+    }
+
+    pub(super) fn activate_for_user(
+        &mut self,
+        index: usize,
+        packet_mode: bool,
+        owner_uid: u32,
+        privileged: bool,
+        capacity: usize,
+    ) {
+        let soft = super::procfs::pipe_user_pages_soft();
+        let initial_cap = if !privileged && soft != 0 && self.user_pages(owner_uid) >= soft {
+            PIPE_BUF.min(capacity)
+        } else {
+            capacity
+        };
         let queue = &mut self.queues[index];
         assert_eq!(queue.members, 0);
         debug_assert!(queue.pages.is_empty());
@@ -134,7 +162,8 @@ impl Pipes {
         queue.writers = 1;
         queue.peer_reset = false;
         queue.packet_mode = packet_mode;
-        queue.capacity = capacity;
+        queue.owner_uid = owner_uid;
+        queue.capacity = initial_cap;
         queue.head_off = 0;
         queue.count = 0;
         queue.packets.clear();

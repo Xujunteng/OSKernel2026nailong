@@ -5,6 +5,39 @@ use super::{State, Task, User, UserMemory, constant_clock};
 use crate::vfs::{FileState, LocalFdWait, select::Select};
 use alloc::{boxed::Box, vec::Vec};
 
+/// For a single ready set, only padding bits need to be cleared. Avoid
+/// allocating a wait record, but require writable output
+/// and fall back before changing anything for a real mask, timeout or wait.
+pub(super) fn resident_ready(files: &FileState, args: &[usize]) -> Option<usize> {
+    let &[n, read, write, except, timeout, sigarg] = args else {
+        return None;
+    };
+    if !(1..=256).contains(&n) || except != 0 || (read == 0) == (write == 0) {
+        return None;
+    }
+    // SAFETY: PLV3 is stopped. Each read stays inside a checked, resident
+    // private page and uses alignment one, including for unaligned pointers.
+    unsafe {
+        if sigarg != 0 {
+            let mask = super::resident(sigarg, 16, false)?;
+            if mask.cast::<[u8; 8]>().read() != [0; 8] {
+                return None;
+            }
+        }
+        if timeout != 0 {
+            let ts = super::resident(timeout, 16, false)?;
+            if ts.cast::<[u8; 16]>().read() != [0; 16] {
+                return None;
+            }
+        }
+        let len = n.div_ceil(64) * 8;
+        let set = read | write;
+        super::resident(set, len, false)?;
+        let output = super::resident(set, len, true)?;
+        files.regular_ready(n, core::slice::from_raw_parts_mut(output, len))
+    }
+}
+
 pub(super) struct Wait {
     interest: Interest,
     local_events: Option<LocalFdWait>,

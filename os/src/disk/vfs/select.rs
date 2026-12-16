@@ -90,3 +90,40 @@ impl Select {
         Ok((Some(count), sockets))
     }
 }
+
+#[cfg(any(target_arch = "loongarch64", test))]
+impl FileState {
+    /// A read or write set of regular files is ready immediately. As in
+    /// Select::ready, ignore bits above nfds and clear them in the result.
+    /// Do not change the caller's set unless the whole request qualifies.
+    pub(crate) fn regular_ready(&self, n: usize, set: &mut [u8]) -> Option<usize> {
+        if n > MAX_FDS || set.len() != n.div_ceil(64) * 8 {
+            return None;
+        }
+        let entries = &self.table().entries;
+        let mut count = 0;
+        for (index, byte) in set.iter().copied().enumerate() {
+            let mut bits = byte;
+            while bits != 0 {
+                let fd = index * 8 + bits.trailing_zeros() as usize;
+                if fd >= n {
+                    break;
+                }
+                let file = self.files[entries.get(fd)?.slot()].as_ref()?;
+                if !file.regular_seek || file.flags & super::O_PATH != 0 {
+                    return None;
+                }
+                count += 1;
+                bits &= bits - 1;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        if !n.is_multiple_of(8) {
+            set[n / 8] &= (1 << (n % 8)) - 1;
+        }
+        set[n.div_ceil(8)..].fill(0);
+        Some(count)
+    }
+}

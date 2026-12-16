@@ -427,11 +427,24 @@ impl FileState {
         expected: Option<SocketId>,
     ) -> Result<Option<Attempt>> {
         if call == 198 {
+            if fd == usize::from(unix::AF_UNIX) {
+                return Ok(None);
+            }
             return Ok(Some(Attempt::Done(self.new_socket::<U>(fd, b, c)?)));
         }
         let (slot, file) = self.open_file(fd)?;
         if file.flags & O_PATH != 0 {
-            return Err(EBADF);
+            return if (63..=66).contains(&call) {
+                Ok(None)
+            } else {
+                Err(EBADF)
+            };
+        }
+        if matches!(file.object, Object::UnixSocket(_)) {
+            if expected.is_some() {
+                return Err(EBADF);
+            }
+            return Ok(None);
         }
         if let Object::UnixStream(stream) = file.object {
             if expected.is_some() {

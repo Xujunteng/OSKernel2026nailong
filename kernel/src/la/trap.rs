@@ -3,6 +3,10 @@ use super::mm::{AddressSpace, PAGE_SIZE, USER_VA_BITS};
 use core::arch::{asm, global_asm};
 use core::mem::offset_of;
 
+#[cfg(feature = "la-nx-guard")]
+#[path = "nx.rs"]
+mod nx;
+
 global_asm!(include_str!("trap.S"),
     fp = const offset_of!(Context, fp),
     fcc = const offset_of!(Context, fcc),
@@ -15,7 +19,9 @@ global_asm!(include_str!("trap.S"),
     user_enter = const offset_of!(Context, user_enter),
     user_leave = const offset_of!(Context, user_leave),
     user_va_bits = const USER_VA_BITS,
-    nx_refill = const cfg!(feature = "la-nx-refill") as u8,
+    nx_probe = const cfg!(feature = "la-nx-hit-probe") as u8,
+    nx_refill = const cfg!(all(feature = "la-nx-refill", not(feature = "la-nx-guard"))) as u8,
+    nx_guard = const cfg!(feature = "la-nx-guard") as u8,
 );
 
 #[repr(C)]
@@ -102,59 +108,139 @@ pub unsafe fn resume_for(
     if let Some(interval) = ticks {
         super::timer::arm(interval);
     }
-    // SAFETY: the caller owns the mappings, context and boot timer.
-    let event = unsafe { enter(space, context, ticks.is_some()) };
+    // SAFETY: the same entry contract applies. Return on the first syscall.
+    let event = unsafe { enter(space, context, ticks.is_some(), |_| None) };
     if ticks.is_some() {
         super::timer::stop();
     }
     event
 }
 
-/// Resume a suite task without extending its existing absolute deadline.
-///
 /// # Safety
-/// The caller owns the boot hart, active mappings, context and timer.
-/// Kernel interrupts remain disabled until the next user entry.
+/// As for resume_for. An inline handler must not block, switch tasks, edit
+/// translations or alter interrupt state. None leaves the call untouched.
 #[cfg(feature = "la-suite")]
 pub(crate) unsafe fn resume_until(
     space: &AddressSpace<'_>,
     context: &mut Context,
     timer: &mut super::timer::DispatchTimer,
     deadline: u64,
+    inline: impl FnMut(&Context) -> Option<usize>,
 ) -> Trap {
     timer.arm_until(deadline);
-    // SAFETY: the suite exclusively owns this hart and stopped user task.
-    let event = unsafe { enter(space, context, true) };
-    // A synchronous exception can also report a pending timer IRQ.
+    // SAFETY: the suite owns the timer and mappings through the whole batch.
+    let event = unsafe { enter(space, context, true, inline) };
+    // A synchronous exception may also report a pending timer interrupt.
     if event.pending & super::timer::IRQ != 0 {
         timer.cancel();
     }
     event
 }
 
-unsafe fn enter(space: &AddressSpace<'_>, context: &mut Context, timed: bool) -> Trap {
+/// # Safety
+/// As for resume_until. The caller arms and acknowledges the timer.
+unsafe fn enter(
+    space: &AddressSpace<'_>,
+    context: &mut Context,
+    timed: bool,
+    mut inline: impl FnMut(&Context) -> Option<usize>,
+) -> Trap {
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
-    #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
-    let task = core::ptr::from_ref(context).addr();
-    // SAFETY: the sole hart uses one suite page-table root. PLV0 accesses
-    // memory via direct windows with PGDL cleared. Flush before PLV3 unless
-    // this is an unchanged, same-context syscall continuation. The first
-    // entry and every page-table edit force a flush, even on root reuse.
+    // The boot hart is the only ASID owner. PLV0 uses direct windows
+    // with PGDL detached. Reuse translations only for an unchanged
+    // address space. A rebuilt table at the same address starts dirty.
+    #[cfg(feature = "la-suite")]
+    static LAST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    #[cfg(feature = "la-suite")]
+    static NEXT_PC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     unsafe {
-        #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
-        if !space.can_resume(task, context.pc) {
+        #[cfg(feature = "la-suite")]
+        if space.needs_flush(LAST.swap(space.root(), core::sync::atomic::Ordering::Relaxed))
+            || context.pc != NEXT_PC.load(core::sync::atomic::Ordering::Relaxed)
+        {
             asm!("dbar 0", "invtlb 0, $zero, $zero", options(nostack));
         }
         asm!("csrwr {root}, 0x19", "dbar 0", "ibar 0",
             root = inout(reg) space.root() => _, options(nostack));
-        __la_enter(context, if timed { 7 } else { 3 });
+        #[cfg(feature = "la-nx-guard")]
+        asm!("csrwr $zero, 0x33", options(nostack));
+        let prmd = if timed { 7 } else { 3 };
+        __la_enter(context, prmd);
+        // Preserve the original quantum across short, nonblocking calls.
+        // Bound the batch even with no pending interrupt. Charge only the
+        // PLV3 intervals as user CPU time and retain the last trap verbatim.
+        if timed && !cfg!(feature = "la-nx-guard") {
+            let mut elapsed = 0u64;
+            for _ in 0..32 {
+                if context.plv != 3
+                    || (context.estat >> 16) & 63 != 11
+                    || context.estat & super::timer::IRQ != 0
+                {
+                    break;
+                }
+                let Some(value) = inline(context) else { break };
+                elapsed = elapsed.wrapping_add(context.user_leave.wrapping_sub(context.user_enter));
+                context.regs[4] = value;
+                context.pc += 4;
+                __la_enter(context, prmd);
+            }
+            context.user_enter = context.user_enter.wrapping_sub(elapsed);
+        }
+        #[cfg(feature = "la-nx-guard")]
+        {
+            // Keep the timer running across internal data faults. Sum only
+            // the PLV3 intervals for the scheduler's user CPU accounting.
+            let mut elapsed = 0u64;
+            let mut work = 0;
+            let mut fresh = true;
+
+            // A translated load/store may just have brought in a lazy page.
+            // Try that PC once per dispatch, even if the access spans pages.
+            // This is only a hint. Revalidate the whole block below.
+            let mut retry = RETRY.swap(usize::MAX, core::sync::atomic::Ordering::Relaxed);
+            while context.plv == 3 && matches!((context.estat >> 16) & 63, 1 | 2) {
+                let resume = timed && context.pc == retry;
+                retry = usize::MAX;
+                if !resume {
+                    let instruction: usize;
+                    asm!("csrrd {}, 0x8", out(reg) instruction, options(nostack));
+                    if !nx::handle(space, context, instruction as u32, &mut work) {
+                        break;
+                    }
+                }
+                elapsed = elapsed.wrapping_add(context.user_leave.wrapping_sub(context.user_enter));
+                // Building a window costs more than interpreting short
+                // bursts between syscalls. Wait for four batches' worth
+                // of work in one dispatch, including repeated short loops.
+                const HOT_WORK: usize = 4 * 4096;
+                if timed && (resume || work >= HOT_WORK) {
+                    work = 0;
+                    if native(space, context, prmd, &mut elapsed, &mut fresh) {
+                        break;
+                    }
+                }
+                __la_enter(context, prmd);
+            }
+            context.user_enter = context.user_enter.wrapping_sub(elapsed);
+        }
         asm!("csrwr $zero, 0x19", options(nostack));
-        #[cfg(not(all(feature = "la-suite", feature = "la-nx-refill")))]
-        asm!("invtlb 0, $zero, $zero", options(nostack));
-    }
-    #[cfg(all(feature = "la-suite", feature = "la-nx-refill"))]
-    if context.plv == 3 {
-        space.trapped(task, context.pc, context.regs[11], context.estat);
+        // Restrict reuse to ordinary file and metadata operations.
+        // In particular restore a cold TLB on signal setup and return:
+        // QEMU 9.2.1 can recurse on a hot fetch from an NX data page.
+        if cfg!(feature = "la-suite")
+            && !cfg!(feature = "la-nx-guard")
+            && context.plv == 3
+            && (context.estat >> 16) & 63 == 11
+            && matches!(context.regs[11], 35..=38 | 45..=49 | 56..=71 | 78..=83 | 285 | 291)
+        {
+            #[cfg(feature = "la-suite")]
+            NEXT_PC.store(
+                context.pc.wrapping_add(4),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        } else {
+            asm!("invtlb 0, $zero, $zero", options(nostack));
+        }
     }
     Trap {
         plv: context.plv,
@@ -163,3 +249,106 @@ unsafe fn enter(space: &AddressSpace<'_>, context: &mut Context, timed: bool) ->
         pending: context.estat & 0x1fff,
     }
 }
+
+#[cfg(feature = "la-nx-guard")]
+#[path = "nx_block.rs"]
+mod nx_block;
+
+#[cfg(feature = "la-nx-guard")]
+static RETRY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+#[cfg(feature = "la-nx-guard")]
+/// Run hot code only at PLV3 with the caller's timer still armed.
+/// Returns true on interrupt. Otherwise restart at the exact user PC.
+/// # Safety
+/// Same single-hart and mapping lifetime as resume_for.
+unsafe fn native(
+    space: &AddressSpace<'_>,
+    ctx: &mut Context,
+    prmd: usize,
+    elapsed: &mut u64,
+    fresh: &mut bool,
+) -> bool {
+    const BASE: usize = 1 << 45;
+    // SAFETY: one boot hart, no interrupts at PLV0. This buffer is never
+    // writable at PLV3, and only its four-page code array is mapped while running.
+    static mut BLOCK: nx_block::Block = nx_block::Block::EMPTY;
+    let block = unsafe { &mut *core::ptr::addr_of_mut!(BLOCK) };
+
+    let mut pages = [None; 32];
+    let mut fetch = |pc: usize| {
+        if pc & 3 != 0 {
+            return None;
+        }
+        let va = pc & !(PAGE_SIZE - 1);
+        let slot = &mut pages[(va / PAGE_SIZE) % 32];
+        let ptr = match *slot {
+            Some((tag, p)) if tag == va => p,
+            _ => {
+                let p = space.immutable_text(pc)?;
+                *slot = Some((va, p));
+                p
+            }
+        };
+        // SAFETY: aligned, validated, immutable user code.
+        Some(unsafe { ptr.as_ptr().add(pc - va).cast::<u32>().read() })
+    };
+    // Ordinary code can modify mixed-permission text between windows.
+    // Always recheck bytes and permissions. Within a dispatch a new
+    // basic block can join the current graph even on an entry miss.
+    let reusable = if *fresh {
+        block.valid(ctx.pc, &mut fetch)
+    } else {
+        block.unchanged(&mut fetch)
+    };
+    if !reusable {
+        block.clear();
+    }
+    *fresh = false;
+    let Some(mut at) = block.start(ctx.pc, &ctx.regs, &mut fetch) else {
+        *fresh = true;
+        return false;
+    };
+    let temp = ctx.regs[21];
+    let leaf = block.words.as_ptr() as usize | super::mm::PTE_VALID_USER as usize;
+    // SAFETY: invalidate both ways on entry and exit. SAVE3 is only
+    // active while the checked block is the sole PLV3 control-flow graph.
+    unsafe {
+        asm!("csrwr {leaf}, 0x33","invtlb 0, $zero, $zero",leaf=inout(reg) leaf=>_,options(nostack));
+        #[cfg(feature = "la-nx-hit-probe")]
+        WINDOW_USED.store(true, core::sync::atomic::Ordering::Relaxed);
+        loop {
+            ctx.pc = BASE + at * 4;
+            asm!("dbar 0", "ibar 0", options(nostack));
+            __la_enter(ctx, prmd);
+            // The final interrupt already contributes its own user interval.
+            if (ctx.estat >> 16) & 63 != 0 {
+                *elapsed = elapsed.wrapping_add(ctx.user_leave.wrapping_sub(ctx.user_enter));
+            }
+            let slot = (ctx.pc - BASE) / 4;
+            ctx.pc = block.original[slot];
+            if (ctx.estat >> 16) & 63 != 12 {
+                break;
+            }
+            let Some(next) = block.follow(slot, &ctx.regs, &mut fetch) else {
+                break;
+            };
+            at = next;
+        }
+        asm!(
+            "csrwr $zero, 0x33",
+            "invtlb 0, $zero, $zero",
+            "ibar 0",
+            options(nostack)
+        );
+    }
+    if matches!(ctx.estat >> 16 & 63, 1 | 2) {
+        RETRY.store(ctx.pc, core::sync::atomic::Ordering::Relaxed);
+    }
+    ctx.regs[21] = temp;
+    // All other exits retry at the exact original PC under normal guard.
+    (ctx.estat >> 16) & 63 == 0
+}
+
+#[cfg(all(feature = "la-nx-hit-probe", feature = "la-nx-guard"))]
+pub(super) static WINDOW_USED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);

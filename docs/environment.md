@@ -63,7 +63,11 @@ docker build --network=host --build-arg HTTPS_PROXY --build-arg HTTP_PROXY --bui
 
 可选make demo需要已有Pillow/FFmpeg/libx264/fontconfig/Noto CJK字体，cast-only仅标准库。视频是实际输出回放，不是桌面录屏或官方跑分。make clean只清本工程target/build/ELF；vendor是源码，.tools是环境，不删除。
 
-普通 `make -j all` 可并行构建两个架构。教学套件使用独立的内核构建目录和 ELF，适用于 `make build smoke-ch5-tests smoke`。故障矩阵和演示会检查并恢复根目录 ELF，两者显式固定产物路径。不同终端运行共享根产物的工作流时，请使用独立 worktree。
+正式构建单独执行 `make` 或 `make all` 时，默认让 RV 和 LA 两个独立目标并行。显式 `make -j1 all` 可串行构建这两个目标，Cargo 和运行库内部仍各自管理编译任务。混合目标和其他构建配置沿用原来的依赖关系。正式构建默认关闭 Rust 的调试信息，保留 release 优化。需要调试信息时用 `CARGO_PROFILE_RELEASE_DEBUG=true make all`。
+
+教学套件使用独立的内核构建目录和 ELF，适用于 `make build smoke-ch5-tests smoke`。故障矩阵和演示会检查并恢复根目录 ELF，两者显式固定产物路径。不同终端运行共享根产物的工作流时，请使用独立 worktree。
+
+将独立检出放在其他 Rust 仓库之外。Cargo 会合并祖先目录中的 `.cargo/config.toml`，嵌套两份本项目会给 LA 链接器重复传入 `-Tkernel/linker-loongarch64.ld`。若 QEMU 提示 `The image segments are too big to load`，可用 `readelf -lW kernel-la` 检查 LOAD 的 MemSiz，并在独立目录重新构建。
 
 ### 双架构正式构建的本地回归时限
 

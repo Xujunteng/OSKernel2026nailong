@@ -11,7 +11,7 @@ pub(super) const TASKS: usize = super::MAX_FILE_TABLES;
 
 #[derive(Clone, Copy)]
 pub(super) struct TaskFiles {
-    tid: usize,
+    pub(super) tid: usize,
     process: usize,
     fs: usize,
     table: usize,
@@ -263,6 +263,7 @@ impl FileState {
 
     fn release_task(&mut self, index: usize) {
         let task = self.tasks[index];
+        self.cancel_fanotify_read(task.tid);
         self.active = task.process;
         self.fs_index = task.fs;
         self.current = index;

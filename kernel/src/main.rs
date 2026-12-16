@@ -51,6 +51,8 @@ mod la_signals;
 #[cfg(feature = "la-suite")]
 #[path = "../../common/linux_syslog.rs"]
 mod la_syslog;
+#[cfg(feature = "la-suite")]
+mod la_timex;
 #[cfg(feature = "la-firstcase")]
 mod la_user_cpu;
 #[cfg(feature = "la-firstcase")]

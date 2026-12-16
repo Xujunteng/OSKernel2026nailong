@@ -1,9 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! One guest wall clock for both 64-bit suite ABIs. Never reprogram the
 //! emulated RTC or the monotonic counter used for scheduling and timeouts.
+#[cfg(any(target_arch = "riscv64", test))]
 #[path = "linux_timex.rs"]
 mod timex;
+#[cfg(any(target_arch = "riscv64", test))]
 pub(crate) use timex::{discipline, tai};
+
+// LA already disciplines the raw RTC and reprojects absolute waits in
+// la_timex. Apply only the explicit clock_settime offset at this layer.
+#[cfg(not(any(target_arch = "riscv64", test)))]
+mod timex {
+    use core::sync::atomic::{AtomicI64, Ordering};
+    static OFFSET_NS: AtomicI64 = AtomicI64::new(0);
+
+    pub(super) fn reset(_raw: u64, offset: i64) {
+        OFFSET_NS.store(offset, Ordering::Relaxed);
+    }
+
+    pub(super) fn adjust(raw: u64) -> u64 {
+        raw.saturating_add_signed(OFFSET_NS.load(Ordering::Relaxed))
+    }
+}
 const NS: u128 = 1_000_000_000;
 
 pub(crate) fn adjust(raw: u64) -> u64 {

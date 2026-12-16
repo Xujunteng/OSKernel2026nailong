@@ -170,9 +170,11 @@ impl FileState {
                 | Object::PipeWrite(_)
                 | Object::Fifo(_)
                 | Object::UnixStream(_)
+                | Object::UnixSocket(_)
                 | Object::EventFd(_)
                 | Object::TimerFd(_)
                 | Object::Inotify(_)
+                | Object::Fanotify(_)
                 | Object::Epoll(_)
         ) && !Self::is_epollable_socket(target_file.object)
         {
@@ -336,6 +338,7 @@ impl FileState {
             Some(Object::UnixStream(stream)) => self.pipes.read_epoch(stream.receive),
             Some(Object::EventFd(index)) => self.eventfds.read_epoch(index),
             Some(Object::Inotify(index)) => self.inotifies.read_epoch(index),
+            Some(Object::Fanotify(index)) => self.fanotifies.read_epoch(index),
             Some(Object::TimerFd(index)) => self.timerfds.read_epoch(index),
             _ => 0,
         }

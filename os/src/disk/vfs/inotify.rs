@@ -517,37 +517,72 @@ impl FileState {
         is_dir: bool,
         unlinked: bool,
     ) {
-        if !self.inotifies.has_watches() {
+        if !self.inotifies.has_watches()
+            && !self.fanotifies.has_marks()
+            && !self.dnotifies.has_watches()
+        {
             return;
         }
         let mut emitted = false;
-        if parent != 0
-            && mask & !SELF_ONLY_EVENTS != 0
-            && name.is_some()
-            && self.filesystem_id(parent) == self.filesystem_id(inode)
-        {
-            emitted |= self.inotifies.emit_to_inode(
-                parent,
-                mask & !SELF_ONLY_EVENTS,
-                cookie,
-                name,
-                is_dir,
-                unlinked,
-            );
-        }
-        if mask & !PARENT_ONLY_EVENTS != 0 {
-            emitted |= self.inotifies.emit_to_inode(
-                inode,
-                mask & !PARENT_ONLY_EVENTS,
-                cookie,
-                None,
-                is_dir && mask & SELF_ONLY_EVENTS == 0,
-                false,
-            );
+        if self.inotifies.has_watches() {
+            if parent != 0
+                && mask & !SELF_ONLY_EVENTS != 0
+                && name.is_some()
+                && self.filesystem_id(parent) == self.filesystem_id(inode)
+            {
+                emitted |= self.inotifies.emit_to_inode(
+                    parent,
+                    mask & !SELF_ONLY_EVENTS,
+                    cookie,
+                    name,
+                    is_dir,
+                    unlinked,
+                );
+            }
+            if mask & !PARENT_ONLY_EVENTS != 0 {
+                emitted |= self.inotifies.emit_to_inode(
+                    inode,
+                    mask & !PARENT_ONLY_EVENTS,
+                    cookie,
+                    None,
+                    is_dir && mask & SELF_ONLY_EVENTS == 0,
+                    false,
+                );
+            }
         }
         if emitted {
             self.pipes.generation = self.pipes.generation.wrapping_add(1);
             self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
+        }
+        if self.fanotifies.has_marks() {
+            self.fanotify_emit(inode, parent, name, mask, is_dir);
+        }
+        if self.dnotifies.has_watches() {
+            let mut dn_parent = 0u32;
+            if mask & IN_ACCESS != 0 {
+                dn_parent |= super::dnotify::DN_ACCESS;
+            }
+            if mask & IN_MODIFY != 0 {
+                dn_parent |= super::dnotify::DN_MODIFY;
+            }
+            if mask & IN_CREATE != 0 {
+                dn_parent |= super::dnotify::DN_CREATE;
+            }
+            if mask & IN_DELETE != 0 {
+                dn_parent |= super::dnotify::DN_DELETE;
+            }
+            if mask & IN_ATTRIB != 0 {
+                dn_parent |= super::dnotify::DN_ATTRIB;
+            }
+            if parent != 0
+                && dn_parent != 0
+                && self.filesystem_id(parent) == self.filesystem_id(inode)
+            {
+                self.dnotify_emit(parent, dn_parent);
+            }
+            if is_dir && mask & IN_ATTRIB != 0 {
+                self.dnotify_emit(inode, super::dnotify::DN_ATTRIB);
+            }
         }
     }
 
@@ -558,7 +593,10 @@ impl FileState {
         mask: u32,
         is_dir: bool,
     ) {
-        if !self.inotifies.has_watches() {
+        if !self.inotifies.has_watches()
+            && !self.fanotifies.has_marks()
+            && !self.dnotifies.has_watches()
+        {
             return;
         }
         if inode >= super::FIRST_INODE {
@@ -605,12 +643,19 @@ impl FileState {
             } else {
                 (0, None)
             };
-            self.notify_node_event(inode, parent, name, mask, 0, is_dir, false);
+            let unlinked = super::ext2::contains(inode)
+                && self
+                    .ext2_media()
+                    .is_ok_and(|mut disk| self.ext2_mount.borrow().is_unlinked(&mut disk, inode));
+            self.notify_node_event(inode, parent, name, mask, 0, is_dir, unlinked);
         }
     }
 
     pub(super) fn notify_ram_inode(&mut self, inode: u32, mask: u32, is_dir: bool) {
-        if !self.inotifies.has_watches() {
+        if !self.inotifies.has_watches()
+            && !self.fanotifies.has_marks()
+            && !self.dnotifies.has_watches()
+        {
             return;
         }
         if inode >= super::FIRST_INODE {
@@ -639,7 +684,14 @@ impl FileState {
         }
     }
 
-    pub(super) fn notify_delete_self(&mut self, inode: u32) {
+    pub(super) fn notify_delete_self(&mut self, inode: u32, is_dir: bool) {
+        if is_dir && self.dnotifies.has_watches() {
+            self.dnotifies.remove_inode(inode);
+        }
+        if self.fanotifies.has_marks() {
+            self.fanotify_emit(inode, 0, None, IN_DELETE_SELF, is_dir);
+            self.fanotify_remove_inode(inode);
+        }
         if !self.inotifies.has_watches() {
             return;
         }
@@ -650,6 +702,7 @@ impl FileState {
     }
 
     pub(super) fn notify_unmount_fs(&mut self, fs_id: u32) {
+        self.fanotify_unmount_fs(fs_id);
         if !self.inotifies.has_watches() {
             return;
         }

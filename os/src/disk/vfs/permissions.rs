@@ -77,15 +77,95 @@ impl FileState {
         } else {
             self.check_tmpfs_writable(node.inode)?;
             if node.inode < FIRST_INODE {
-                // FAT has synthetic, mount-wide ownership and permission masks.
+                if super::ext2::contains(node.inode) {
+                    if !self.ext2_mount.borrow().writable() {
+                        return Err(EROFS);
+                    }
+                    {
+                        let mut disk = self.ext2_media()?;
+                        let flags = self
+                            .ext2_mount
+                            .borrow()
+                            .fs_flags(&mut disk, node.inode)
+                            .unwrap_or(0);
+                        if flags & (super::ram::FS_IMMUTABLE_FL | super::ram::FS_APPEND_FL) != 0 {
+                            return Err(-1); // EPERM
+                        }
+                    }
+                    let sec = now.map_or(0, |t| t.0);
+                    if let Some((uid, gid)) = owner {
+                        self.ext2_mount.borrow_mut().chown(
+                            &mut self.ext2_media()?,
+                            node.inode,
+                            uid,
+                            gid,
+                            sec,
+                        )?;
+                    } else {
+                        let mut mode = if id == 52 { path } else { third };
+                        if !self.in_group(node.gid) && !self.credentials.capable(CAP_FSETID) {
+                            mode &= !0o2000;
+                        }
+                        self.ext2_mount.borrow_mut().chmod(
+                            &mut self.ext2_media()?,
+                            node.inode,
+                            mode as u16,
+                            sec,
+                        )?;
+                    }
+                    self.notify_ram_inode(
+                        node.inode,
+                        super::inotify::IN_ATTRIB,
+                        node.is_directory(),
+                    );
+                    return Ok(0);
+                }
                 if fat::contains(node.inode) && self.mount.borrow().writable() {
-                    return Err(EOPNOTSUPP);
+                    if let Some((uid, gid)) = owner {
+                        // Linux VFAT rejects chown to non-mount uid/gid with EPERM.
+                        if (uid == u32::MAX || uid == node.uid)
+                            && (gid == u32::MAX || gid == node.gid)
+                        {
+                            return Ok(0);
+                        }
+                        return Err(-1);
+                    }
+                    let mode = if id == 52 { path } else { third };
+                    let read_only = !node.is_directory() && (mode & 0o222 == 0);
+                    self.mount.borrow_mut().set_readonly(
+                        &mut self.fat_media()?,
+                        node.inode,
+                        read_only,
+                    )?;
+                    return Ok(0);
                 }
                 return Err(EROFS);
             }
             node.inode
         };
-        if let Some((uid, gid)) = owner {
+        if super::ext2::contains(target_ram) {
+            let sec = now.map_or(0, |t| t.0);
+            if let Some((uid, gid)) = owner {
+                self.ext2_mount.borrow_mut().chown(
+                    &mut self.ext2_media()?,
+                    target_ram,
+                    uid,
+                    gid,
+                    sec,
+                )?;
+            } else {
+                let mut mode = if id == 52 { path } else { third };
+                if !self.in_group(node.gid) && !self.credentials.capable(CAP_FSETID) {
+                    mode &= !0o2000;
+                }
+                self.ext2_mount.borrow_mut().chmod(
+                    &mut self.ext2_media()?,
+                    target_ram,
+                    mode as u16,
+                    sec,
+                )?;
+            }
+        } else if let Some((uid, gid)) = owner {
             self.ram.borrow_mut().chown(target_ram, uid, gid, now)?;
         } else {
             let mut mode = if id == 52 { path } else { third };

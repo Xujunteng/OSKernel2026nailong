@@ -81,7 +81,7 @@ impl Pool {
             self.mark(old.start + needed..old.end, false);
             old.start
         } else {
-            // exec staged both the ELF and stack in scratch. Its existing
+            // The ELF inputs and prepared stack live outside this pool. Its existing
             // pages may help the new run fit, but remain intact on ENOMEM.
             let mut count = 0;
             let mut first = None;
@@ -132,11 +132,69 @@ pub(super) fn process_limit() -> usize {
 static mut FLAGS: [[u8; PRIVATE_PAGES]; PROCESSES - LOW_PROCESSES] =
     [[0; PRIVATE_PAGES]; PROCESSES - LOW_PROCESSES];
 
+// A script's initial EXT4 executable is often re-execed by its children.
+// Cache only its first, read-only PT_LOAD (including initialized padding).
+// Private slots retain their full reservations so granting write access
+// never needs a fallible allocation.
+#[repr(align(4096))]
+struct Text([u8; IMAGE_BYTES]);
+static mut TEXT: Text = Text([0; IMAGE_BYTES]);
+#[derive(Clone, Copy)]
+struct TextSource {
+    key: (u32, usize),
+    len: usize,
+}
+static mut SOURCE: Option<TextSource> = None;
+static mut SHARED: [usize; PROCESSES] = [0; PROCESSES];
+
+pub(super) fn seed(key: Option<(u32, usize)>, mapping: &ImageMapping) {
+    reset();
+    // SAFETY: all previous tasks have stopped. Slot zero has just been loaded.
+    unsafe {
+        SHARED = [0; PROCESSES];
+        SOURCE = None;
+        if let Some(key) = key
+            && let Some(first) = mapping.segments().first()
+            && first.offset == 0
+            && first.flags & 2 == 0
+        {
+            let len = first.end - first.start;
+            view(0)
+                .image
+                .copy_to_nonoverlapping(addr_of_mut!(TEXT.0).cast(), len);
+            SHARED[0] = len;
+            SOURCE = Some(TextSource { key, len });
+        }
+    }
+}
+
+pub(super) fn detach(group: usize) {
+    // SAFETY: PLV3 is stopped and the caller immediately replaces the PTEs.
+    unsafe {
+        addr_of_mut!(TEXT.0)
+            .cast::<u8>()
+            .copy_to_nonoverlapping(view(group).image, SHARED[group]);
+        SHARED[group] = 0;
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct View {
+    pub shared: usize,
     pub image: *mut u8,
     pub stack: *mut [u8],
     pub flags: *mut [u8; PRIVATE_PAGES],
+}
+
+impl View {
+    pub(super) fn image_at(self, offset: usize) -> *mut u8 {
+        if offset < self.shared {
+            // SAFETY: only the boot CPU accesses this static. Never writable from PLV3.
+            unsafe { addr_of_mut!(TEXT.0).cast::<u8>().add(offset) }
+        } else {
+            self.image.wrapping_add(offset)
+        }
+    }
 }
 
 pub(super) fn view(group: usize) -> View {
@@ -155,6 +213,7 @@ pub(super) fn view(group: usize) -> View {
         // SAFETY: use raw component pointers while PLV3 is stopped.
         return unsafe {
             View {
+                shared: SHARED[group],
                 image: addr_of_mut!((*base).image).cast(),
                 stack: addr_of_mut!((*base).stack),
                 flags: addr_of_mut!((*base).flags),
@@ -168,6 +227,7 @@ pub(super) fn view(group: usize) -> View {
         let image = START + extent.first * PAGE_SIZE;
         let stack = image + extent.image_pages * PAGE_SIZE;
         View {
+            shared: SHARED[group],
             image: image as *mut u8,
             stack: slice_from_raw_parts_mut(stack as *mut u8, extent.stack_pages * PAGE_SIZE),
             flags: addr_of_mut!(FLAGS[group - LOW_PROCESSES]),
@@ -200,7 +260,7 @@ pub(super) fn forget_copy() {
     unsafe { addr_of_mut!(LAST_COPY).write(None) };
 }
 
-pub(super) fn reset() {
+fn reset() {
     forget_copy();
     // SAFETY: no task from a preceding case survives the runner.
     let pool = unsafe { &mut *addr_of_mut!(POOL) };
@@ -214,6 +274,8 @@ pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result
     let dst = ensure_image(group, mapping)?;
     // SAFETY: groups own disjoint extents. PLV3 remains stopped.
     unsafe {
+        // Inherit the immutable mapping, not uninitialized private bytes.
+        SHARED[group] = src.shared;
         let fixed = owner < LOW_PROCESSES && group < LOW_PROCESSES;
         let previous = addr_of_mut!(LAST_COPY).replace(fixed.then_some((owner, group)));
         if fixed && previous == Some((owner, group)) {
@@ -229,8 +291,17 @@ pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result
                 }
             }
         } else {
-            src.image
-                .copy_to_nonoverlapping(dst.image, mapping.used_bytes());
+            // The loader packs whole aligned pages. Move eight words per
+            // iteration instead of branching once per word in generic memcpy.
+            let bytes = mapping.used_bytes();
+            assert!(bytes.is_multiple_of(PAGE_SIZE));
+            let from = src.image.cast::<core::mem::MaybeUninit<u64>>();
+            let to = dst.image.cast::<core::mem::MaybeUninit<u64>>();
+            for base in (src.shared / 8..bytes / 8).step_by(8) {
+                for word in base..base + 8 {
+                    to.add(word).write(from.add(word).read());
+                }
+            }
         }
         let stack_flags =
             &(&*src.flags)[IMAGE_BYTES / PAGE_SIZE..][..mapping.stack_bytes / PAGE_SIZE];
@@ -248,7 +319,6 @@ pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result
     Ok(())
 }
 
-static mut EXEC_IMAGE: [u8; IMAGE_BYTES] = [0; IMAGE_BYTES];
 static mut EXEC_STACK: [u8; STACK_BYTES] = [0; STACK_BYTES];
 
 pub(super) fn exec(
@@ -257,18 +327,34 @@ pub(super) fn exec(
     argv: &[&[u8]],
     envp: &[&[u8]],
     stack_input: (usize, [usize; 4]),
+    key: Option<(u32, usize)>,
     program: super::la_user_elf::Program<'_>,
 ) -> Result<super::la_user_elf::UserStart, isize> {
-    // SAFETY: this synchronous exec exclusively owns the scratch buffers.
+    // SAFETY: only the stopped hart uses the stack scratch. Finish every
+    // fallible operation before replacing any current process bytes.
     unsafe {
-        let image = &mut *addr_of_mut!(EXEC_IMAGE);
         let stack = &mut *addr_of_mut!(EXEC_STACK);
-        let start = program.exec(path, argv, envp, stack_input, image, stack)?;
+        let (program, start) = program.prepare_exec(path, argv, envp, stack_input, stack)?;
         let dst = ensure_image(group, &start.mapping)?;
         forget_copy();
-        image
-            .as_ptr()
-            .copy_to_nonoverlapping(dst.image, start.mapping.used_bytes());
+        // The pool reservation covers exactly the validated image (or a
+        // full low slot). Both ELF inputs live in the separate file buffer.
+        // load_exec_at resolves and checks permissions each time. Only
+        // immutable EXT4 bytes have a cache key. Recheck the segment layout
+        // before skipping any initialization in the private reservation.
+        let shared = match (SOURCE, start.mapping.segments().first()) {
+            (Some(src), Some(first))
+                if Some(src.key) == key
+                    && first.offset == 0
+                    && first.flags & 2 == 0
+                    && first.end - first.start == src.len =>
+            {
+                src.len
+            }
+            _ => 0,
+        };
+        SHARED[group] = shared;
+        program.install_image(&start.mapping, dst.image, shared);
         let first = super::la_user_elf::initial_stack_offset(start.sp);
         stack.as_ptr().add(first).copy_to_nonoverlapping(
             dst.stack.cast::<u8>().add(first),

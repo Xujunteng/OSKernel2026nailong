@@ -52,16 +52,78 @@ impl FileState {
         }
         self.check_mount_write(node.mount)?;
         let overlay = super::overlay::contains(node.inode);
-        if !overlay {
+        let on_fat = super::fat::contains(node.inode);
+        let on_ext2 = super::ext2::contains(node.inode);
+        if !overlay && !on_fat && !on_ext2 {
             self.check_tmpfs_writable(node.inode)?;
             if node.inode < FIRST_INODE {
                 return Err(EROFS);
             }
         }
+        if on_fat && !self.mount.borrow().writable() {
+            return Err(EROFS);
+        }
+        if on_ext2 && !self.ext2_mount.borrow().writable() {
+            return Err(EROFS);
+        }
+        let all_now = times == 0 || values.iter().all(|&(_, nanos)| matches!(nanos, NOW | OMIT));
+        if !self.owns_or_capable(node.uid) {
+            if !all_now {
+                return Err(-1); // EPERM
+            }
+            self.require(node.meta, super::Access::Filesystem, 2)?;
+        }
         // Ctime also needs a real wall clock even when both times are explicit.
         let now = U::realtime()
             .filter(|&(_, nanos)| i64::from(nanos) < NS_PER_SECOND)
             .ok_or(ENOSYS)?;
+        if on_ext2 {
+            {
+                let mut disk = self.ext2_media()?;
+                let flags = self
+                    .ext2_mount
+                    .borrow()
+                    .fs_flags(&mut disk, node.inode)
+                    .unwrap_or(0);
+                if flags & super::ram::FS_IMMUTABLE_FL != 0
+                    || (flags & super::ram::FS_APPEND_FL != 0 && !all_now)
+                {
+                    return Err(-1); // EPERM
+                }
+            }
+            let atime = match values[0] {
+                (_, NOW) => Some(now.0),
+                (_, OMIT) => None,
+                (sec, _) => Some(sec),
+            };
+            let mtime = match values[1] {
+                (_, NOW) => Some(now.0),
+                (_, OMIT) => None,
+                (sec, _) => Some(sec),
+            };
+            self.ext2_mount.borrow_mut().set_times(
+                &mut self.ext2_media()?,
+                node.inode,
+                atime,
+                mtime,
+                now.0,
+            )?;
+            self.notify_ram_inode(node.inode, super::inotify::IN_ATTRIB, node.is_directory());
+            return Ok(0);
+        }
+        if on_fat {
+            let mtime = match values[1] {
+                (_, NOW) => Some(now.0),
+                (_, OMIT) => None,
+                (sec, _) => Some(sec),
+            };
+            if let Some(sec) = mtime {
+                self.mount
+                    .borrow_mut()
+                    .set_mtime(&mut self.fat_media()?, node.inode, sec)?;
+            }
+            return Ok(0);
+        }
         let target_ram = if overlay {
             if node.is_directory() {
                 self.overlay_ensure_upper_dir(fs, node.inode, Some(now))?
@@ -71,12 +133,32 @@ impl FileState {
         } else {
             node.inode
         };
-        let updates = values.map(|(seconds, nanos)| match nanos {
-            NOW => Some(now),
-            OMIT => None,
-            _ => Some((seconds, nanos as u32)),
-        });
-        self.ram.borrow_mut().set_times(target_ram, updates, now)?;
+        if super::ext2::contains(target_ram) {
+            let atime = match values[0] {
+                (_, NOW) => Some(now.0),
+                (_, OMIT) => None,
+                (sec, _) => Some(sec),
+            };
+            let mtime = match values[1] {
+                (_, NOW) => Some(now.0),
+                (_, OMIT) => None,
+                (sec, _) => Some(sec),
+            };
+            self.ext2_mount.borrow_mut().set_times(
+                &mut self.ext2_media()?,
+                target_ram,
+                atime,
+                mtime,
+                now.0,
+            )?;
+        } else {
+            let updates = values.map(|(seconds, nanos)| match nanos {
+                NOW => Some(now),
+                OMIT => None,
+                _ => Some((seconds, nanos as u32)),
+            });
+            self.ram.borrow_mut().set_times(target_ram, updates, now)?;
+        }
         self.notify_ram_inode(node.inode, super::inotify::IN_ATTRIB, node.is_directory());
         Ok(0)
     }
@@ -89,13 +171,12 @@ impl FileState {
         inode: u32,
         directory: bool,
     ) {
-        use super::mount::{MS_NOATIME, MS_NODIRATIME, MS_RELATIME};
+        use super::mount::{MS_NOATIME, MS_NODIRATIME, MS_RDONLY, MS_RELATIME};
+        if file.flags & super::O_NOATIME != 0 {
+            return;
+        }
         let flags = self.mount_flags(file.mount);
-        if file.flags & super::O_NOATIME != 0
-            || flags & MS_NOATIME != 0
-            || directory && flags & MS_NODIRATIME != 0
-            || self.check_mount_write(file.mount).is_err()
-        {
+        if flags & (MS_NOATIME | MS_RDONLY) != 0 || directory && flags & MS_NODIRATIME != 0 {
             return;
         }
         // Reading a lower file must never cause copy-up.
@@ -110,13 +191,14 @@ impl FileState {
         } else {
             inode
         };
-        if real >= FIRST_INODE
-            && self.check_tmpfs_writable(real).is_ok()
-            && let Some(now) = U::realtime()
-        {
-            self.ram
-                .borrow_mut()
-                .accessed(real, now, flags & MS_RELATIME != 0);
+        if real >= FIRST_INODE && self.check_tmpfs_writable(real).is_ok() {
+            let mut ram = self.ram.borrow_mut();
+            if ram.has_noatime(real) {
+                return;
+            }
+            if let Some(now) = U::realtime() {
+                ram.accessed(real, now, flags & MS_RELATIME != 0);
+            }
         }
     }
 }

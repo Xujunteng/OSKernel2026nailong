@@ -16,6 +16,7 @@ enum Source {
     Ram,
     Ext4(Box<[ext4::MappedFile; 1]>),
     Runtime(RuntimeFile, u64),
+    Snapshot(Box<[u8]>),
 }
 
 // One record per VM source (shared by fork and split VMAs). Slot reuse
@@ -25,6 +26,9 @@ pub(super) struct MappingRef {
     pub(super) path: super::PathRef,
     pub(super) name: OpenName,
     pub(super) writable: bool,
+    // mmap holds the open description even after close. Its original write
+    // access is independent of MAP_PRIVATE and the current page permissions.
+    pub(super) opened_for_write: bool,
     pub(super) deleted: bool,
 }
 
@@ -59,6 +63,7 @@ impl MappingSource {
             Source::Ram => self.ram.borrow().file_size(self.backing_inode),
             Source::Ext4(file) => file[0].size(),
             Source::Runtime(_, size) => *size,
+            Source::Snapshot(data) => data.len() as u64,
         }
     }
 
@@ -83,13 +88,20 @@ impl MappingSource {
             return read_ext4(&file[0], offset as u64, bytes).map_err(errno);
         }
         let expected = (size - offset as u64).min(BLOCK as u64) as usize;
-        let count = match self.source {
+        let count = match &self.source {
             Source::Ram => {
                 self.ram
                     .borrow()
                     .read(self.backing_inode, offset as u64, &mut bytes[..expected])?
             }
             Source::Runtime(file, _) => file.read(offset as u64, &mut bytes[..expected]),
+            Source::Snapshot(data) => {
+                let start = offset.min(data.len());
+                let end = (start + expected).min(data.len());
+                let n = end - start;
+                bytes[..n].copy_from_slice(&data[start..end]);
+                n
+            }
             Source::Ext4(_) => unreachable!(),
         };
         bytes[expected..].fill(0);
@@ -172,6 +184,36 @@ impl FileState {
                 .borrow_mut()
                 .retain_mapping(inode, shared && may_write)?;
             (Source::Ram, FileIdentity::Ram(id))
+        } else if super::ext2::contains(inode) {
+            if shared && writable {
+                return Err(if self.ext2_mount.borrow().writable() {
+                    super::ENODEV
+                } else {
+                    EROFS
+                });
+            }
+            let size = usize::try_from(meta.size).map_err(|_| super::ENOMEM)?;
+            if size > 16 * 1024 * 1024 {
+                return Err(super::ENOMEM);
+            }
+            let mut data = Vec::new();
+            data.try_reserve_exact(size).map_err(|_| super::ENOMEM)?;
+            data.resize(size, 0);
+            if size != 0 {
+                let read = self.ext2_mount.borrow().read_file(
+                    &mut self.ext2_media()?,
+                    inode,
+                    0,
+                    &mut data,
+                )?;
+                if read != size {
+                    return Err(EIO);
+                }
+            }
+            (
+                Source::Snapshot(data.into_boxed_slice()),
+                FileIdentity::Disk(inode),
+            )
         } else {
             if shared && writable {
                 return Err(EROFS);
@@ -200,7 +242,12 @@ impl FileState {
             },
             name,
             writable: shared && may_write,
-            deleted: super::overlay::contains(logical) && self.overlay_unlinked(logical),
+            opened_for_write: open.flags & 3 == 2,
+            deleted: (super::overlay::contains(logical) && self.overlay_unlinked(logical))
+                || (super::ext2::contains(logical)
+                    && self.ext2_media().is_ok_and(|mut disk| {
+                        self.ext2_mount.borrow().is_unlinked(&mut disk, logical)
+                    })),
         });
         Ok(MappingSource {
             backing_inode: inode,
@@ -234,6 +281,9 @@ impl FileState {
             {
                 self.collect(source.backing_inode);
             }
+        }
+        if super::ext2::contains(source.backing_inode) {
+            self.collect(source.backing_inode);
         }
         if super::overlay::contains(source.logical) {
             self.collect_overlay(source.logical);

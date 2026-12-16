@@ -49,10 +49,11 @@ pub(crate) struct SuiteFiles<'a, 'disk> {
 impl SuiteFiles<'_, '_> {
     fn load_program(
         &mut self,
+        offset: usize,
         size: usize,
         interpreter: &mut Option<crate::vfs::ExecIdentity>,
     ) -> Result<la_user_elf::Program<'_>, isize> {
-        let (main, scratch) = self.elf_buffer.split_at_mut(size);
+        let (main, scratch) = self.elf_buffer[offset..].split_at_mut(size);
         la_user_elf::Program::load(main, |path| {
             let (size, id) = self.descriptors.load_exec_at(
                 self.disk,
@@ -72,16 +73,16 @@ impl SuiteFiles<'_, '_> {
 #[cfg(feature = "la-suite")]
 unsafe fn copy_private_page(source: *const u8, target: *mut u8) {
     debug_assert!(source.cast::<u64>().is_aligned() && target.cast::<u64>().is_aligned());
-    // Keep the loop branch outside each group of aligned loads/stores.
-    // A volatile word store prevents lowering this back to byte memcpy.
-    for base in (0..PAGE_SIZE / 8).step_by(8) {
-        for i in 0..8 {
-            // SAFETY: the callers own disjoint pinned pages, aligned above.
+    // Copy a cache line per outer iteration on aligned full pages.
+    for first in (0..PAGE_SIZE / 8).step_by(8) {
+        for i in first..first + 8 {
+            // SAFETY: both full pages are pinned, aligned and non-overlapping.
+            // Keep the word stores explicit so this cannot turn back into memcpy.
             unsafe {
                 target
                     .cast::<u64>()
-                    .add(base + i)
-                    .write_volatile(source.cast::<u64>().add(base + i).read());
+                    .add(i)
+                    .write_volatile(source.cast::<u64>().add(i).read());
             }
         }
     }
@@ -280,7 +281,7 @@ fn try_run(
     let mut interpreter = None;
     #[cfg(feature = "la-suite")]
     let user = filesystem
-        .load_program(elf_size, &mut interpreter)
+        .load_program(0, elf_size, &mut interpreter)
         .map_err(|err| match err {
             -2 => "ELF interpreter not found",
             -80 => "invalid ELF interpreter",
@@ -324,6 +325,8 @@ fn try_run(
     // SAFETY: the sole hart has stopped PLV3 and owns the page-table pool.
     let mut space =
         unsafe { AddressSpace::new(&mut *addr_of_mut!(TABLES)) }.expect("LA user tables");
+    #[cfg(feature = "la-suite")]
+    image_pool::seed(filesystem.cached_exec, &user.mapping);
     activate_image(&mut space, user.mapping, Some(user.sp));
     let context = Context::new(user.entry, user.sp);
     #[cfg(feature = "la-suite")]
@@ -386,17 +389,18 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, initial_s
     #[cfg(feature = "la-suite")]
     suite_process::map_sigreturn(space);
     for segment in mapping.segments() {
-        for va in (segment.start..segment.end).step_by(PAGE_SIZE) {
-            let offset = segment.offset + (va - segment.start);
-            // SAFETY: the loader packs page-aligned validated segments into
-            // IMAGE. The sole stopped task owns the backing for this run.
-            unsafe {
-                let page = NonNull::new(backing.image.add(offset)).unwrap();
-                let access = flags[offset / PAGE_SIZE];
-                space.map_user_access(va, page, access & 4 != 0, access & 2 != 0, access & 1 != 0)
-            }
-            .expect("validated LA image mapping");
+        let first = segment.offset / PAGE_SIZE;
+        let pages = (segment.end - segment.start) / PAGE_SIZE;
+        // SAFETY: the loader packs each validated page-aligned segment into
+        // one contiguous extent owned by the stopped group.
+        unsafe {
+            #[cfg(feature = "la-suite")]
+            let base = NonNull::new(backing.image_at(segment.offset)).unwrap();
+            #[cfg(not(feature = "la-suite"))]
+            let base = NonNull::new(backing.image.add(segment.offset)).unwrap();
+            space.map_image_pages(segment.start, base, &flags[first..first + pages])
         }
+        .expect("validated LA image mapping");
     }
     let stack_flags = &flags[IMAGE_BYTES / PAGE_SIZE..][..mapping.stack_bytes / PAGE_SIZE];
     for (i, &access) in stack_flags.iter().enumerate() {
@@ -510,6 +514,29 @@ fn mprotect_image(
     let backing = active_view();
     let flags = unsafe { &mut *backing.flags };
     let (read, write, exec) = (prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
+    if write
+        && backing.shared != 0
+        && range
+            .clone()
+            .step_by(PAGE_SIZE)
+            .any(|va| mapping.private_offset(va).unwrap() < backing.shared)
+    {
+        image_pool::detach(ACTIVE_GROUP.load(Ordering::Relaxed));
+        let segment = &mapping.segments()[0];
+        for va in (segment.start..segment.end).step_by(PAGE_SIZE) {
+            space.unmap_user(va).expect("shared text");
+        }
+        // SAFETY: the entire private prefix was populated above. Retain
+        // per-page permissions until the requested subrange is updated.
+        unsafe {
+            space.map_image_pages(
+                segment.start,
+                NonNull::new(backing.image).unwrap(),
+                &flags[..backing.shared / PAGE_SIZE],
+            )
+        }
+        .expect("replace text in existing tables");
+    }
     let access = (u8::from(read) << 2) | (u8::from(write) << 1) | u8::from(exec);
     for va in range.step_by(PAGE_SIZE) {
         let offset = mapping.private_offset(va).unwrap();
@@ -680,7 +707,14 @@ fn user_chunk(ptr: usize, write: bool) -> Option<(*mut u8, usize)> {
             return None;
         }
         let physical = if offset < IMAGE_BYTES {
-            unsafe { backing.image.add(offset) }
+            #[cfg(feature = "la-suite")]
+            {
+                backing.image_at(offset)
+            }
+            #[cfg(not(feature = "la-suite"))]
+            unsafe {
+                backing.image.add(offset)
+            }
         } else {
             let stack_offset = offset - IMAGE_BYTES;
             #[cfg(feature = "la-suite")]
@@ -726,6 +760,48 @@ fn walk_user(
 }
 
 #[cfg(feature = "la-suite")]
+static VFS_REALTIME_BASE_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "la-suite")]
+static VFS_REALTIME_BASE_TICKS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "la-suite")]
+static VFS_REALTIME_LAST_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "la-suite")]
+static VFS_REALTIME_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "la-suite")]
+fn vfs_realtime_ns() -> Option<u64> {
+    let mut hz = VFS_REALTIME_HZ.load(Ordering::Relaxed);
+    if hz == 0 {
+        hz = crate::la::constant_clock::frequency().unwrap_or(u64::MAX);
+        VFS_REALTIME_HZ.store(hz, Ordering::Relaxed);
+    }
+    if hz == u64::MAX {
+        return crate::la::rtc::unix_nanoseconds();
+    }
+    let now_ticks = crate::la::constant_clock::ticks();
+    let base_ns = VFS_REALTIME_BASE_NS.load(Ordering::Relaxed);
+    let base_ticks = VFS_REALTIME_BASE_TICKS.load(Ordering::Relaxed);
+    let resync = (hz / 20).max(1);
+    if base_ns != 0 && now_ticks >= base_ticks && now_ticks - base_ticks < resync {
+        let delta_ns =
+            ((u128::from(now_ticks - base_ticks) * 1_000_000_000) / u128::from(hz)) as u64;
+        let est = base_ns.saturating_add(delta_ns);
+        let last = VFS_REALTIME_LAST_NS.load(Ordering::Relaxed);
+        let ns = est.max(last);
+        VFS_REALTIME_LAST_NS.store(ns, Ordering::Relaxed);
+        return Some(ns);
+    }
+    let sampled = crate::la::rtc::unix_nanoseconds()?;
+    let last = VFS_REALTIME_LAST_NS.load(Ordering::Relaxed);
+    let ns = sampled.max(last);
+    VFS_REALTIME_BASE_NS.store(ns, Ordering::Relaxed);
+    VFS_REALTIME_BASE_TICKS.store(now_ticks, Ordering::Relaxed);
+    VFS_REALTIME_LAST_NS.store(ns, Ordering::Relaxed);
+    Some(ns)
+}
+
+#[cfg(feature = "la-suite")]
 impl crate::vfs::User for UserMemory {
     fn fsize_limit() -> usize {
         ACTIVE_FSIZE_LIMIT.load(Ordering::Relaxed)
@@ -747,13 +823,44 @@ impl crate::vfs::User for UserMemory {
             unsafe { copy_user_bytes(page, output.as_mut_ptr(), output.len()) };
             return Ok(());
         }
-        if !Self::check(address, output.len(), false) {
+        let len = output.len();
+        if len == 0 {
+            return Ok(());
+        }
+        address.checked_add(len).ok_or(-14isize)?;
+        let (first_src, first_avail) = user_chunk(address, false).ok_or(-14isize)?;
+        if first_avail >= len {
+            // SAFETY: single validated readable user page while PLV3 is stopped.
+            unsafe { first_src.copy_to_nonoverlapping(output.as_mut_ptr(), len) };
+            return Ok(());
+        }
+        const STACK_CHUNKS: usize = 16;
+        let mut chunks = [(core::ptr::null_mut::<u8>(), 0usize); STACK_CHUNKS];
+        chunks[0] = (first_src, first_avail);
+        let mut count = 1;
+        let mut done = first_avail;
+        while done < len && count < STACK_CHUNKS {
+            let (src, avail) = user_chunk(address + done, false).ok_or(-14isize)?;
+            let step = avail.min(len - done);
+            chunks[count] = (src, step);
+            count += 1;
+            done += step;
+        }
+        if done < len && !Self::check(address + done, len - done, false) {
             return Err(-14);
         }
-        walk_user(address, output.len(), false, |source, offset, len| {
+        let mut out_off = 0;
+        for &(src, step) in &chunks[..count] {
             // SAFETY: complete user range was validated and PLV3 is stopped.
-            unsafe { source.copy_to_nonoverlapping(output.as_mut_ptr().add(offset), len) };
-        });
+            unsafe { src.copy_to_nonoverlapping(output.as_mut_ptr().add(out_off), step) };
+            out_off += step;
+        }
+        if done < len {
+            walk_user(address + done, len - done, false, |source, offset, n| {
+                // SAFETY: remaining pages were validated above while PLV3 is stopped.
+                unsafe { source.copy_to_nonoverlapping(output.as_mut_ptr().add(done + offset), n) };
+            });
+        }
         Ok(())
     }
 
@@ -765,37 +872,72 @@ impl crate::vfs::User for UserMemory {
             unsafe { copy_user_bytes(input.as_ptr(), page, input.len()) };
             return Ok(());
         }
-        if !Self::check(address, input.len(), true) {
+        let len = input.len();
+        if len == 0 {
+            return Ok(());
+        }
+        address.checked_add(len).ok_or(-14isize)?;
+        let (first_dst, first_avail) = user_chunk(address, true).ok_or(-14isize)?;
+        if first_avail >= len {
+            // SAFETY: single validated writable user page while PLV3 is stopped.
+            unsafe { input.as_ptr().copy_to_nonoverlapping(first_dst, len) };
+            return Ok(());
+        }
+        const STACK_CHUNKS: usize = 16;
+        let mut chunks = [(core::ptr::null_mut::<u8>(), 0usize); STACK_CHUNKS];
+        chunks[0] = (first_dst, first_avail);
+        let mut count = 1;
+        let mut done = first_avail;
+        while done < len && count < STACK_CHUNKS {
+            let (dst, avail) = user_chunk(address + done, true).ok_or(-14isize)?;
+            let step = avail.min(len - done);
+            chunks[count] = (dst, step);
+            count += 1;
+            done += step;
+        }
+        if done < len && !Self::check(address + done, len - done, true) {
             return Err(-14);
         }
-        walk_user(address, input.len(), true, |target, offset, len| {
-            // SAFETY: check verified writable backing for all bytes before the first store.
-            unsafe {
-                input
-                    .as_ptr()
-                    .add(offset)
-                    .copy_to_nonoverlapping(target, len)
-            };
-        });
+        let mut in_off = 0;
+        for &(dst, step) in &chunks[..count] {
+            // SAFETY: complete user range was validated writable before the first store.
+            unsafe { input.as_ptr().add(in_off).copy_to_nonoverlapping(dst, step) };
+            in_off += step;
+        }
+        if done < len {
+            walk_user(address + done, len - done, true, |target, offset, n| {
+                // SAFETY: remaining pages were validated writable above while PLV3 is stopped.
+                unsafe {
+                    input
+                        .as_ptr()
+                        .add(done + offset)
+                        .copy_to_nonoverlapping(target, n)
+                };
+            });
+        }
         Ok(())
     }
 
     fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
-        for i in 0..output.len() {
-            let (source, _) =
-                user_chunk(address.checked_add(i).ok_or(-14isize)?, false).ok_or(-14isize)?;
-            // SAFETY: synchronous trap and the single byte is mapped.
-            let byte = unsafe { source.read() };
-            if byte == 0 {
-                return core::str::from_utf8(&output[..i]).map_err(|_| -22);
+        let mut written = 0;
+        while written < output.len() {
+            let cur = address.checked_add(written).ok_or(-14isize)?;
+            let (source, available) = user_chunk(cur, false).ok_or(-14isize)?;
+            let step = available.min(output.len() - written);
+            // SAFETY: synchronous trap and the chunk within this single page is mapped readable.
+            let slice = unsafe { core::slice::from_raw_parts(source, step) };
+            if let Some(nul) = slice.iter().position(|&b| b == 0) {
+                output[written..written + nul].copy_from_slice(&slice[..nul]);
+                return core::str::from_utf8(&output[..written + nul]).map_err(|_| -22);
             }
-            output[i] = byte;
+            output[written..written + step].copy_from_slice(slice);
+            written += step;
         }
         Err(-36)
     }
 
     fn realtime() -> Option<(i64, u32)> {
-        let now = crate::la::rtc::file_nanoseconds()?;
+        let now = vfs_realtime_ns()?;
         Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
     }
 

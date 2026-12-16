@@ -235,6 +235,19 @@ pub(super) fn verify() {
     signal(child, 9);
     check(wait(child, 0) == (child, 9), 149);
 
+    // Match the foreground shell: consume a stop, then collect the same
+    // PID's termination with WUNTRACED. A stop must never reap a child.
+    let child = fork();
+    if child == 0 {
+        signal(pid(), SIGSTOP);
+        finish(157);
+    }
+    check(wait(-1, WSTOPPED) == (child, (SIGSTOP << 8) | 0x7f), 158);
+    check(wait(child, WSTOPPED | WNOHANG).0 == 0, 159);
+    signal(child, 9);
+    check(wait(-1, WSTOPPED) == (child, 9), 160);
+    check(wait(child, WSTOPPED | WNOHANG).0 == -10, 161);
+
     #[cfg(target_arch = "riscv64")]
     let message = b"RV job control: leader and worker stopped, WNOWAIT twice, consumed stop and continue, resumed and killed verified\n";
     #[cfg(target_arch = "loongarch64")]

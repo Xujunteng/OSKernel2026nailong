@@ -116,6 +116,8 @@ RV lmbench 的 Linux pselect6、CPU 用量记账、ITIMER_REAL 和同步用户�
 
 LoongArch 的 GNU 用户态 `libgcc_s.so.1` 从 GCC 13.2.0 源码随内核离线编译。源文件、目标配置、glibc 与 Linux 开发头、构建清单及各组件许可证位于 `third_party/la-glibc-libgcc/`。GCC 运行库适用各文件头声明的 GPL 条款与 GCC Runtime Library Exception 3.1，glibc 和 Linux 头文件保留各自的版权与使用条件。团队编写的构建脚本和 VFS 接入采用 GPL-3.0-only。原盘 glibc 负责加载和解析共享库。[来源、校验和复现](third_party/la-glibc-libgcc/README.md)
 
+2026-12-16，A 调整 LA 运行库的离线编译方式。对 GCC 13.2.0 `fixed-bit.c`，同一模式的运算一起编译，类型转换每 32 项生成一个临时编译单元，每次展开后清除模板宏。上游源码归档、校验值和许可不变。构建仍核对全部带版本导出和 glibc 依赖。
+
 2026-12-03，RISC-V 进程组和会话系统调用，以及按进程组发信号和等待子进程的逻辑，由团队按 Linux 接口语义编写，复用仓库的 PID 句柄、进程表、信号和等待队列。未增加第三方源码或依赖。[Linux 进程组和会话接口](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c) · [按组等待](https://github.com/torvalds/linux/blob/v6.12/kernel/exit.c)
 
 2026-12-03，LA iozone 的用户映像、按需匿名页、写时复制与 System V 共享内存由团队在已有 LA 页表和 VM 实现上扩展，采用 GPL-3.0-only。RV 与 LA 共用原有 RV 的 asm-generic 64 位 IPC 元数据布局和验证，测试复用仓库的 RV 用户态探针。原盘 iozone 和解释器用于本地验证。[原盘复跑](docs/b-rv-musl-iozone.md) · [Linux 共享内存接口](https://man7.org/linux/man-pages/man2/shmat.2.html)
@@ -135,3 +137,7 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 同日，LA 继续使用原有 musl 1.2.5 源包和 MIT 许可。团队编写的 [clone 回调补丁](third_party/la-musl/linux-clone.patch) 经现有 CLONE_VM 汇编入口传递显式请求的线程标志和退出清零地址。仅允许同时具备 VM 与 SIGHAND 的线程，仍拒绝 CLONE_SETTLS。此类低层回调与调用者复用 TLS，不提供独立的 pthread 运行环境，应仅使用不依赖线程局部状态的操作。双架构内核新增的父进程归属和工作目录共享逻辑沿用仓库 GPL-3.0-only。使用 Codex 辅助实现及验证，未导入其他参赛队代码。
 
 2026-12-15，B 在上述 RV musl 源包（b76f37fd5625d038141b52184956fb4b7838e9a5）上增加 [epoll 参数检查](third_party/musl-rv64/epoll-size.patch)。LP64D 补充解释器在调用 epoll_create1 前对非正的 size 返回 EINVAL。沿用离线源包校验及 MIT 许可，未改测试盘文件。使用 Codex 辅助编写。
+
+## LoongArch 本地模拟器对照
+
+2026-12-13，`tools/qemu-9.2.1-la-pnx.patch` 针对 [QEMU v9.2.1 的 target/loongarch/cpu.c](https://gitlab.com/qemu-project/qemu/-/blob/v9.2.1/target/loongarch/cpu.c)，原文件 © 2021 Loongson Technology Corporation Limited，补丁沿用 GPL-2.0-or-later。仅把 PNX 移到无需重新取指更新 BADI 的异常路径。[QEMU 源包](https://download.qemu.org/qemu-9.2.1.tar.xz) SHA-256 为 `72874fe9c395ced0c7fd7c22c43744072697f7ee1926a72237bd81784b2faf62`。没有引入 QEMU 二进制。仅用于开发机上独立构建和对照，默认构建、比赛内核和原始模拟器均不应用该补丁。见 [复跑说明](docs/a-la-nx-wait.md)。

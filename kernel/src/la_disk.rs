@@ -22,7 +22,7 @@ mod sector_cache;
 use pci::Pci;
 use sector_cache::{
     BLOCK_BYTES, FLUSH, FLUSH_FEATURE, MAX_TRANSFER_BYTES, READ, READAHEAD_BLOCKS,
-    SECTORS_PER_BLOCK, SectorCache, WRITE,
+    SECTORS_PER_BLOCK, SectorCache, SectorView, WRITE,
 };
 #[cfg(all(feature = "la-disk", not(feature = "la-firstcase")))]
 mod probe;
@@ -78,8 +78,15 @@ struct Dma {
 
 // Zero is valid for all integer fields of the DMA ring and request.
 static mut DMA: [Dma; DEVICE_COUNT] = unsafe { core::mem::zeroed() };
-// Keep the 128 KiB sector cache in BSS rather than on the 64 KiB boot stack.
-static mut CACHE: [SectorCache; DEVICE_COUNT] = [const { SectorCache::new() }; DEVICE_COUNT];
+// Repeated execs alternate a multi-MiB shell with unrelated programs.
+// Keep the boot disk working set in BSS, not on the 64 KiB boot stack.
+// Writes invalidate the same sector tags as on the smaller auxiliary disk.
+#[cfg(feature = "la-suite")]
+type BootCache = sector_cache::SectorStore<{ 8 * 1024 * 1024 / SECTOR }>;
+#[cfg(not(feature = "la-suite"))]
+type BootCache = SectorCache;
+static mut BOOT_CACHE: BootCache = BootCache::new();
+static mut AUX_CACHE: SectorCache = SectorCache::new();
 
 fn dma<T>(ptr: *mut T) -> Result<u64, &'static str> {
     let ptr = NonNull::new(ptr.cast()).ok_or("null DMA buffer")?;
@@ -203,7 +210,7 @@ struct DiskDevice {
     writable: bool,
     read_data: Descriptor,
     status: Descriptor,
-    cache: &'static mut SectorCache,
+    cache: &'static mut SectorView,
 }
 
 impl DiskDevice {
@@ -298,7 +305,13 @@ impl DiskDevice {
             sectors
         );
         // SAFETY: this device exclusively owns the cache matching its DMA index.
-        let cache = unsafe { &mut *addr_of_mut!(CACHE).cast::<SectorCache>().add(index) };
+        let cache: &mut SectorView = unsafe {
+            match index {
+                0 => &mut *addr_of_mut!(BOOT_CACHE),
+                1 => &mut *addr_of_mut!(AUX_CACHE),
+                _ => unreachable!("device index checked at open"),
+            }
+        };
         Ok(Self {
             pci,
             dma: memory,

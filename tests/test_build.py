@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from scripts.elfcheck import inspect_elf
 from support import copy_build_tree, qemu_environment, qemu_tool
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,7 +60,8 @@ class BuildTests(unittest.TestCase):
                     disk_kernel = (root / "target" / artifact).read_bytes()
                     published = root / name
                     self.assertEqual(published.read_bytes(), disk_kernel)
-                    self.assertEqual(int.from_bytes(disk_kernel[18:20], "little"), machine)
+                    arch = "riscv64" if name == "kernel-rv" else "loongarch64"
+                    self.assertEqual(inspect_elf(published, arch)["machine"], machine)
                     if attempt == 0:
                         published.unlink()
 
@@ -103,9 +105,11 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             for name, machine, entry in (("kernel-rv", 243, 0x80200000),
                                          ("kernel-la", 258, 0x200000)):
-                data = (root / name).read_bytes()
-                self.assertEqual(int.from_bytes(data[18:20], "little"), machine)
-                self.assertEqual(int.from_bytes(data[24:32], "little"), entry)
+                # The ELF entry can be correct even when a LOAD segment overflows.
+                arch = "riscv64" if name == "kernel-rv" else "loongarch64"
+                elf = inspect_elf(root / name, arch)
+                self.assertEqual(elf["machine"], machine)
+                self.assertEqual(elf["entry"], entry)
 
     def test_historical_disk_build_profile_publishes_the_judge_root_elfs(self):
         with tempfile.TemporaryDirectory(prefix="nailong-historical-profile-") as directory:

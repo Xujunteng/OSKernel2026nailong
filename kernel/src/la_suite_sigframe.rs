@@ -284,6 +284,7 @@ impl Tasks<'_> {
             task.interrupt_clock_sleep(hz);
             let action = self.actions[task.group].0[sig - 1];
             files.cancel_fifo_open(task.id.pid);
+            files.cancel_fanotify_read(task.id.pid);
             if files.cancel_record_lock_wait(task.id.pid) && action.flags & 0x1000_0000 == 0 {
                 task.complete_syscall(-4);
             }

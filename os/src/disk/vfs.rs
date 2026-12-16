@@ -2,6 +2,8 @@
 //! Filesystem and Linux fd operations shared by the suite runners.
 #[path = "vfs/blocks.rs"]
 mod blocks;
+#[path = "vfs/ramdisk.rs"]
+mod ramdisk;
 use super::ext4::{self, Ext4, Metadata, ReadAt};
 use crate::linux_credentials::{Access, Credentials};
 use core::{cell::RefCell, num::NonZeroU16, time::Duration};
@@ -11,10 +13,14 @@ mod accounts;
 mod coredump;
 #[path = "vfs/dir_index.rs"]
 mod dir_index;
+#[path = "vfs/dnotify.rs"]
+mod dnotify;
 #[path = "vfs/epoll.rs"]
 mod epoll;
 #[path = "vfs/eventfd.rs"]
 mod eventfd;
+#[path = "vfs/fanotify.rs"]
+mod fanotify;
 #[path = "vfs/inotify.rs"]
 mod inotify;
 #[path = "vfs/timerfd.rs"]
@@ -30,6 +36,8 @@ pub(crate) use lease::SignalTarget;
 #[path = "vfs/link.rs"]
 mod link;
 use dir_index::DirIndex;
+#[path = "vfs/ext2.rs"]
+pub(crate) mod ext2;
 #[path = "vfs/fat.rs"]
 mod fat;
 #[path = "vfs/fd_table.rs"]
@@ -42,6 +50,10 @@ mod file_copy;
 #[path = "vfs/fs_context.rs"]
 mod fs_context;
 #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
+#[path = "vfs/handle.rs"]
+mod handle;
+#[path = "vfs/loopdev.rs"]
+mod loopdev;
 #[path = "vfs/mapping.rs"]
 mod mapping;
 #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -116,6 +128,7 @@ const EISDIR: isize = -21;
 const EINVAL: isize = -22;
 const ENFILE: isize = -23;
 const EMFILE: isize = -24;
+const ETXTBSY: isize = -26;
 const ESPIPE: isize = -29;
 const EROFS: isize = -30;
 const ERANGE: isize = -34;
@@ -268,11 +281,13 @@ enum Object {
     PipeWrite(usize),
     Fifo(pipe::FifoEnd),
     UnixStream(unix::Stream),
+    UnixSocket(unix::BoundUnix),
     FsContext,
     EventFd(usize),
     Epoll(usize),
     TimerFd(usize),
     Inotify(usize),
+    Fanotify(usize),
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     Socket(rv_socket::SocketFile),
     Node(u32),
@@ -307,6 +322,10 @@ struct OpenFile {
     advisory_lock: AdvisoryLock,
     async_owner: lease::AsyncOwner,
     async_sig: u32,
+    nonotify: bool,
+    // Set only for non-proc, non-device regular file opens so SEEK_SET/SEEK_CUR
+    // can update the open offset directly without redundant metadata/inode lookups.
+    regular_seek: bool,
 }
 
 // Keep each per-process descriptor entry two bytes, including the empty value.
@@ -336,6 +355,7 @@ impl Fd {
 #[derive(Clone, Copy)]
 pub(crate) struct ExecIdentity {
     mount: u32,
+    fs_id: u32,
     inode: u32,
     entry: Option<ram::Entry>,
     parent: u32,
@@ -343,18 +363,31 @@ pub(crate) struct ExecIdentity {
     len: u8,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileObjectId {
+    fs_id: u32,
+    inode: u32,
+}
+
+const EPROC_STALE: isize = -4095;
+const FD_WORDS: usize = MAX_FDS / 64;
+const _: () = assert!(FD_WORDS * 64 == MAX_FDS);
+
 struct FdTable {
+    used: [u64; FD_WORDS],
     inline: [Option<Fd>; INLINE_FDS],
     high: [Option<alloc::boxed::Box<[Option<Fd>; FD_CHUNK_SIZE]>>; HIGH_FD_CHUNKS],
 }
 
 impl FdTable {
     const EMPTY: Self = Self {
+        used: [0; FD_WORDS],
         inline: [None; INLINE_FDS],
         high: [const { None }; HIGH_FD_CHUNKS],
     };
 
     fn reset(&mut self) {
+        self.used.fill(0);
         self.inline.fill(None);
         self.high.fill(None);
     }
@@ -399,6 +432,7 @@ impl FdTable {
     }
 
     fn set_reserved(&mut self, fd: usize, value: Fd) {
+        self.used[fd >> 6] |= 1u64 << (fd & 63);
         if fd < INLINE_FDS {
             self.inline[fd] = Some(value);
         } else {
@@ -411,25 +445,22 @@ impl FdTable {
     }
 
     fn clear(&mut self, fd: usize, reclaim_empty: bool) -> Option<Fd> {
+        if fd >= MAX_FDS {
+            return None;
+        }
+        self.used[fd >> 6] &= !(1u64 << (fd & 63));
         if fd < INLINE_FDS {
             self.inline[fd].take()
-        } else if fd < MAX_FDS {
+        } else {
             let offset = fd - INLINE_FDS;
             let chunk_index = offset / FD_CHUNK_SIZE;
             let taken = self.high[chunk_index]
                 .as_deref_mut()
                 .and_then(|chunk| chunk[offset % FD_CHUNK_SIZE].take());
-            if reclaim_empty
-                && taken.is_some()
-                && self.high[chunk_index]
-                    .as_deref()
-                    .is_some_and(|chunk| chunk.iter().all(Option::is_none))
-            {
+            if reclaim_empty && taken.is_some() && self.used[1 + chunk_index] == 0 {
                 self.high[chunk_index] = None;
             }
             taken
-        } else {
-            None
         }
     }
 
@@ -438,30 +469,17 @@ impl FdTable {
         if minimum >= limit {
             return Err(EMFILE);
         }
-        let inline_end = limit.min(INLINE_FDS);
-        if minimum < inline_end
-            && let Some(fd) = (minimum..inline_end).find(|&fd| self.inline[fd].is_none())
-        {
-            return Ok(fd);
-        }
-        let high_start = minimum.max(INLINE_FDS);
-        if high_start >= limit {
-            return Err(EMFILE);
-        }
-        let first_chunk = (high_start - INLINE_FDS) / FD_CHUNK_SIZE;
-        let last_chunk = (limit - 1 - INLINE_FDS) / FD_CHUNK_SIZE;
-        for chunk_index in first_chunk..=last_chunk {
-            let base = INLINE_FDS + chunk_index * FD_CHUNK_SIZE;
-            let start = high_start.saturating_sub(base);
-            let end = (limit - base).min(FD_CHUNK_SIZE);
-            match self.high[chunk_index].as_deref() {
-                None => return Ok(base + start),
-                Some(chunk) => {
-                    if let Some(rel) = (start..end).find(|&i| chunk[i].is_none()) {
-                        return Ok(base + rel);
-                    }
-                }
+        let mut word_idx = minimum >> 6;
+        let last_word = (limit - 1) >> 6;
+        let mut bit = minimum & 63;
+        while word_idx <= last_word {
+            let free_bits = !self.used[word_idx] & (!0u64 << bit);
+            if free_bits != 0 {
+                let fd = (word_idx << 6) + free_bits.trailing_zeros() as usize;
+                return if fd < limit { Ok(fd) } else { Err(EMFILE) };
             }
+            word_idx += 1;
+            bit = 0;
         }
         Err(EMFILE)
     }
@@ -470,45 +488,30 @@ impl FdTable {
         if start >= MAX_FDS {
             return None;
         }
-        if start < INLINE_FDS {
-            for (fd, entry) in self.inline.iter().enumerate().skip(start) {
-                if let Some(entry) = *entry {
-                    return Some((fd, entry));
-                }
+        let mut word_idx = start >> 6;
+        let mut bit = start & 63;
+        while word_idx < FD_WORDS {
+            let live_bits = self.used[word_idx] & (!0u64 << bit);
+            if live_bits != 0 {
+                let fd = (word_idx << 6) + live_bits.trailing_zeros() as usize;
+                return self.get(fd).map(|entry| (fd, entry));
             }
-        }
-        let high_start = start.max(INLINE_FDS);
-        let first_chunk = (high_start - INLINE_FDS) / FD_CHUNK_SIZE;
-        for chunk_index in first_chunk..HIGH_FD_CHUNKS {
-            let Some(chunk) = self.high[chunk_index].as_deref() else {
-                continue;
-            };
-            let base = INLINE_FDS + chunk_index * FD_CHUNK_SIZE;
-            let offset = high_start.saturating_sub(base);
-            for (rel, entry) in chunk.iter().enumerate().skip(offset) {
-                if let Some(entry) = *entry {
-                    return Some((base + rel, entry));
-                }
-            }
+            word_idx += 1;
+            bit = 0;
         }
         None
     }
 
     fn for_each_open(&self, mut f: impl FnMut(usize, Fd)) {
-        for (fd, entry) in self.inline.iter().enumerate() {
-            if let Some(entry) = *entry {
-                f(fd, entry);
-            }
-        }
-        for (chunk_index, chunk) in self.high.iter().enumerate() {
-            let Some(chunk) = chunk.as_deref() else {
-                continue;
-            };
-            let base = INLINE_FDS + chunk_index * FD_CHUNK_SIZE;
-            for (rel, entry) in chunk.iter().enumerate() {
-                if let Some(entry) = *entry {
-                    f(base + rel, entry);
+        for (word_idx, &word) in self.used.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let fd = (word_idx << 6) + bit;
+                if let Some(entry) = self.get(fd) {
+                    f(fd, entry);
                 }
+                bits &= bits - 1;
             }
         }
     }
@@ -518,26 +521,34 @@ impl FdTable {
         if start > end {
             return;
         }
-        if start < INLINE_FDS {
-            let inline_end = end.min(INLINE_FDS - 1);
-            for entry in self.inline[start..=inline_end].iter_mut().flatten() {
-                *entry = Fd::new(entry.slot(), true);
-            }
-        }
-        if end >= INLINE_FDS {
-            let high_start = start.max(INLINE_FDS);
-            let first_chunk = (high_start - INLINE_FDS) / FD_CHUNK_SIZE;
-            let last_chunk = (end - INLINE_FDS) / FD_CHUNK_SIZE;
-            for chunk_index in first_chunk..=last_chunk {
-                let Some(chunk) = self.high[chunk_index].as_deref_mut() else {
-                    continue;
-                };
-                let base = INLINE_FDS + chunk_index * FD_CHUNK_SIZE;
-                let lo = high_start.saturating_sub(base);
-                let hi = (end - base).min(FD_CHUNK_SIZE - 1);
-                for entry in chunk[lo..=hi].iter_mut().flatten() {
-                    *entry = Fd::new(entry.slot(), true);
+        let first_word = start >> 6;
+        let last_word = end >> 6;
+        for word_idx in first_word..=last_word {
+            let lo = if word_idx == first_word {
+                start & 63
+            } else {
+                0
+            };
+            let hi = if word_idx == last_word { end & 63 } else { 63 };
+            let mask = (!0u64 >> (63 - (hi - lo))) << lo;
+            let mut bits = self.used[word_idx] & mask;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let fd = (word_idx << 6) + bit;
+                if fd < INLINE_FDS {
+                    if let Some(entry) = self.inline[fd].as_mut() {
+                        *entry = Fd::new(entry.slot(), true);
+                    }
+                } else {
+                    let offset = fd - INLINE_FDS;
+                    if let Some(entry) = self.high[offset / FD_CHUNK_SIZE]
+                        .as_deref_mut()
+                        .and_then(|chunk| chunk[offset % FD_CHUNK_SIZE].as_mut())
+                    {
+                        *entry = Fd::new(entry.slot(), true);
+                    }
                 }
+                bits &= bits - 1;
             }
         }
     }
@@ -552,6 +563,7 @@ impl FdTable {
             }
         }
         Ok(Self {
+            used: self.used,
             inline: self.inline,
             high,
         })
@@ -675,14 +687,21 @@ pub(crate) struct FileState {
     slot_generations: [u8; MAX_FILE_TABLES],
     active: usize,
     files: [Option<OpenFile>; MAX_OPEN_FILES],
+    first_free_file: usize,
     open_names: [OpenName; MAX_OPEN_FILES],
+    proc_fresh: bool,
+    needs_proc_retry: bool,
     ram: &'static RamStorage,
     file_truncation: Option<(u64, usize)>,
     vm_memory: Option<fn() -> memory::MemoryPages>,
     blocks: blocks::Blocks,
+    loops: loopdev::LoopDevices,
+    ramdisk: RefCell<ramdisk::RamDisks>,
+    modules_parent: Option<u32>,
     rtc: Option<rtc::Rtc>,
     runtimes: [Option<runtime::RuntimeFile>; runtime::SLOTS],
     mount: RefCell<fat::Mount>,
+    ext2_mount: RefCell<ext2::Mount>,
     next_mount_id: u32,
     instances: alloc::vec::Vec<mount::Instance>,
     tmpfs: alloc::vec::Vec<mount::Tmpfs>,
@@ -693,6 +712,8 @@ pub(crate) struct FileState {
     epolls: RefCell<epoll::Epolls>,
     timerfds: timerfd::TimerFds,
     inotifies: inotify::Inotifies,
+    fanotifies: fanotify::Fanotifies,
+    dnotifies: dnotify::Dnotifies,
     fifo_opens: alloc::vec::Vec<fifo::PendingOpen>,
     record_locks: record_lock::RecordLocks,
     leases: lease::Leases,
@@ -720,14 +741,21 @@ impl FileState {
             active: 0,
             workspace: None,
             files: [None; MAX_OPEN_FILES],
+            first_free_file: 0,
             open_names: [OpenName::EMPTY; MAX_OPEN_FILES],
+            proc_fresh: true,
+            needs_proc_retry: false,
             ram,
             file_truncation: None,
             vm_memory: None,
             blocks: blocks::Blocks::new(),
+            loops: loopdev::LoopDevices::new(),
+            ramdisk: RefCell::new(ramdisk::RamDisks::new()),
+            modules_parent: None,
             rtc: None,
             runtimes: [None; runtime::SLOTS],
             mount: RefCell::new(fat::Mount::EMPTY),
+            ext2_mount: RefCell::new(ext2::Mount::EMPTY),
             next_mount_id: 1028,
             instances: alloc::vec::Vec::new(),
             tmpfs: alloc::vec::Vec::new(),
@@ -738,6 +766,8 @@ impl FileState {
             epolls: RefCell::new(epoll::Epolls::new()),
             timerfds: timerfd::TimerFds::new(),
             inotifies: inotify::Inotifies::new(),
+            fanotifies: fanotify::Fanotifies::new(),
+            dnotifies: dnotify::Dnotifies::new(),
             fifo_opens: alloc::vec::Vec::new(),
             record_locks: record_lock::RecordLocks::new(),
             leases: lease::Leases::new(),
@@ -758,6 +788,27 @@ impl FileState {
         self
     }
 
+    fn block_media(&self, dev: Option<u32>) -> Result<blocks::FatMedia<'_>> {
+        let dev = dev.ok_or(ENXIO)?;
+        if loopdev::is_loop(dev) {
+            Ok(blocks::FatMedia::Loop(self.loops.disk(dev, self.ram)?))
+        } else if ramdisk::is_device(dev) {
+            Ok(blocks::FatMedia::RamDisk(
+                ramdisk::RamDiskMedia::new(self.ramdisk.borrow_mut(), dev).ok_or(ENXIO)?,
+            ))
+        } else {
+            Ok(blocks::FatMedia::Block(self.blocks.media_for(Some(dev))?))
+        }
+    }
+
+    fn fat_media(&self) -> Result<blocks::FatMedia<'_>> {
+        self.block_media(self.blocks.mounted)
+    }
+
+    fn ext2_media(&self) -> Result<blocks::FatMedia<'_>> {
+        self.block_media(self.blocks.ext2_mounted)
+    }
+
     pub(crate) fn memory(&self) -> memory::MemoryPages {
         let files = self.ram.borrow().memory();
         match self.vm_memory {
@@ -766,8 +817,18 @@ impl FileState {
         }
     }
 
+    pub(super) fn logical_fallocate_budget(&self) -> usize {
+        if self.vm_memory.is_some() {
+            // Standard tmpfs 50% of 1 GiB guest RAM for sparse zero-backed fallocate
+            // (resident non-zero pages remain bounded by PagePool).
+            (512 << 20) / ram::BLOCK
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn supports<R: ReadAt>(fs: &Ext4<'_, R>) -> bool {
-        fs.inode_limit() < overlay::FIRST_INODE
+        fs.inode_limit() < ext2::FIRST
     }
 
     /// Give RV Linux programs the POSIX shared-memory directory expected by
@@ -840,7 +901,18 @@ impl FileState {
             read_time,
             entropy: None,
         });
+        self.refresh_modules_parent(fs);
         Ok(())
+    }
+
+    fn refresh_modules_parent<R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>) {
+        self.modules_parent = None;
+        self.modules_parent = Some(
+            self.resolve(fs, ROOT_PATH, "/lib", true)
+                .ok()
+                .filter(|node| node.is_directory() && !procfs::is_proc(node.inode))
+                .map_or(procfs::LIB_DIR, |node| node.inode),
+        );
     }
 
     fn seed_config<R: ReadAt>(
@@ -922,9 +994,15 @@ impl FileState {
         if self.blocks.mounted.is_some() {
             self.mount
                 .borrow()
-                .flush(&mut *self.blocks.media().map_err(|_| ext4::Error::Io)?)
+                .flush(&mut self.fat_media().map_err(|_| ext4::Error::Io)?)
                 .map_err(|_| ext4::Error::Io)?;
             self.blocks.mounted = None;
+        }
+        if self.blocks.ext2_mounted.is_some() {
+            if let Ok(mut disk) = self.ext2_media() {
+                let _ = self.ext2_mount.borrow().sync(&mut disk, None);
+            }
+            self.blocks.ext2_mounted = None;
         }
         self.directory_index.get_mut().invalidate();
         if workspace.is_some() && workspace == self.workspace {
@@ -957,6 +1035,8 @@ impl FileState {
             self.blocks.discover();
             self.blocks.root = blocks::FIRST + u32::from(fs.is_partitioned());
             self.pipes.reset(&mut self.ram.borrow_mut());
+            self.loops.reset();
+            self.ramdisk.get_mut().reset();
             self.ram.borrow_mut().reset();
             self.runtimes = [None; runtime::SLOTS];
             #[cfg(target_arch = "loongarch64")]
@@ -1018,9 +1098,11 @@ impl FileState {
                 .seed_config(fs, b"etc", 0o100644, files)
                 .and_then(|_| self.seed_config(fs, b"boot", 0o100444, boot))
             {
+                self.loops.reset();
                 self.ram.borrow_mut().reset();
                 return Err(error);
             }
+            self.refresh_modules_parent(fs);
         }
         if workspace.is_some() && workspace == self.workspace {
             self.pipes.reset(&mut self.ram.borrow_mut());
@@ -1031,6 +1113,7 @@ impl FileState {
         }
         self.workspace = workspace;
         self.mount.get_mut().clear();
+        self.ext2_mount.get_mut().reset();
         self.tmpfs.clear();
         self.instances.clear();
         self.overlay.get_mut().reset();
@@ -1039,6 +1122,8 @@ impl FileState {
         self.epolls.get_mut().reset();
         self.timerfds.reset();
         self.inotifies.reset();
+        self.fanotifies.reset();
+        self.dnotifies.reset();
         self.fifo_opens.clear();
         self.record_locks = record_lock::RecordLocks::new();
         self.leases.reset();
@@ -1062,6 +1147,9 @@ impl FileState {
         #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         crate::ipv4::reset();
         self.files.fill(None);
+        self.first_free_file = 0;
+        self.proc_fresh = true;
+        self.needs_proc_retry = false;
         self.open_names.fill(OpenName::EMPTY);
         for (fd, object) in [Object::Stdin, Object::Console, Object::Console]
             .into_iter()
@@ -1097,8 +1185,10 @@ impl FileState {
 
     fn close_active_process(&mut self) {
         let pid = self.processes[self.active].pid;
+        let table = self.table_id();
         self.cancel_fifo_process(pid);
         self.record_locks.discard_waiters(pid);
+        self.dnotifies.remove_table(table);
         self.release_process_tables();
         let paths = self.processes[self.active].fs;
         self.processes[self.active] = ProcessFiles::EMPTY;
@@ -1141,6 +1231,7 @@ impl FileState {
         {
             return Err(-13); // EACCES
         }
+        self.check_exec_no_writers(file.inode)?;
         self.copy_exec(fs, file, output, cached)
     }
 
@@ -1223,15 +1314,16 @@ impl FileState {
                 | 88
                 | 97
                 | 166
-                | 199
+                | 198..=210
                 | 213
                 | 223
+                | 262..=265
                 | 267
                 | 276
                 | 279
                 | 285..=287
                 | 291
-                | 428..=432
+                | 428..=433
                 | 436..=437
                 | 439
                 | 441..=442
@@ -1251,20 +1343,23 @@ impl FileState {
     }
 
     /// The task table is copied on demand for calls that can inspect procfs.
+    /// Arm lazy procfs snapshot checks for the next syscall_may_block call.
     #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
-    pub(crate) fn needs_proc_snapshot(&self, syscall: usize, args: [usize; 6]) -> bool {
-        match syscall {
-            // Descriptor management and readiness do not inspect procfs.
-            19..=26 | 28 | 32 | 57 | 59 | 73 | 85..=87 | 199 | 279 | 441 => false,
-            97 | 436 => false,
-            // Only regular and special nodes can route through procfs.
-            // This includes lseek (62): seeking on a proc node may query
-            // its metadata, but a regular file never needs a task scan.
-            61..=70 | 80 | 286 | 287 => self.open_file(args[0]).is_ok_and(
-                |(_, file)| matches!(file.object, Object::Node(inode) if procfs::is_proc(inode)),
-            ),
-            _ => true,
-        }
+    pub(crate) fn begin_lazy_proc(&mut self) {
+        self.proc_fresh = false;
+        self.needs_proc_retry = false;
+    }
+
+    /// Mark the procfs snapshot fresh before retrying a syscall that touched procfs.
+    #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn mark_proc_fresh(&mut self) {
+        self.proc_fresh = true;
+        self.needs_proc_retry = false;
+    }
+
+    #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn take_needs_proc_retry(&mut self) -> bool {
+        core::mem::replace(&mut self.needs_proc_retry, false)
     }
 
     pub(crate) fn local_fd_wait(&self) -> LocalFdWait {
@@ -1326,6 +1421,7 @@ impl FileState {
                 self.record_lock::<U, R>(fs, a, b as u32, c, tid)
             }
             32 => self.flock(a, b as u32),
+            265 => self.open_by_handle_at::<U, R>(fs, a, b, c),
             45 => self.truncate_path::<U, R>(fs, a, b as i64),
             56 => match self.retry_fifo_open::<U>(tid) {
                 Some(result) => result,
@@ -1388,11 +1484,22 @@ impl FileState {
         if core::mem::take(&mut self.fsize_exceeded) && matches!(result, Err(IoError::Errno(-27))) {
             self.leases.push_signal(lease::SignalTarget::Tid(tid), 25); // SIGXFSZ
         }
-        match result {
+        self.proc_fresh = true;
+        let completed = match result {
             Ok(value) => Some(value as isize),
+            Err(IoError::Errno(EPROC_STALE)) => {
+                self.needs_proc_retry = true;
+                None
+            }
             Err(IoError::Errno(error)) => Some(error),
             Err(IoError::WouldBlock) => None,
+        };
+        // A retry may finish before fanotify_access (e.g. a shared fd
+        // was closed). Never carry its decision into a new read on a dup.
+        if completed.is_some() && matches!(id, 63 | 65 | 67 | 69 | 286) {
+            self.cancel_fanotify_read(self.tasks[self.current].tid);
         }
+        completed
     }
 
     fn ready_syscall<U: User, R: ReadAt>(
@@ -1432,7 +1539,7 @@ impl FileState {
             36 => self.symlink_at::<U, R>(fs, a, b, c),
             37 => self.link_at::<U, R>(fs, a, b, c, d, e as u32),
             38 | 276 => self.rename::<U, R>(fs, a, b, c, d, if id == 38 { 0 } else { e }),
-            39 | 40 | 428 | 429 | 430 | 432 | 442
+            39 | 40 | 428 | 429 | 430 | 432 | 433 | 442
                 if (id != 428 || c & 1 != 0)
                     && !self
                         .credentials
@@ -1448,11 +1555,21 @@ impl FileState {
             44 if matches!(self.open_file(a)?.1.object, Object::FsContext) => {
                 statfs::anonymous::<U>(b)
             }
-            44 => match self.open_file(a)?.1.object.inode() {
-                Some(_) => self
+            44 => match self.open_file(a)?.1.object {
+                Object::Node(_) | Object::Fifo(_) => self
                     .fd_metadata(fs, a)
                     .and_then(|node| self.statfs::<U, R>(fs, node.path(), b)),
-                None => Err(EBADF),
+                Object::PipeRead(_) | Object::PipeWrite(_) => statfs::pipefs::<U>(b),
+                Object::UnixStream(_) | Object::UnixSocket(_) => statfs::sockfs::<U>(b),
+                #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+                Object::Socket(_) => statfs::sockfs::<U>(b),
+                Object::FsContext
+                | Object::EventFd(_)
+                | Object::Epoll(_)
+                | Object::TimerFd(_)
+                | Object::Inotify(_)
+                | Object::Fanotify(_) => statfs::anonymous::<U>(b),
+                Object::Stdin | Object::Console => statfs::anonymous::<U>(b),
             },
             46 => self.truncate_file::<U, R>(fs, a, b as i64),
             47 => self.fallocate::<U, R>(fs, a, b as u32, c as i64, d as i64),
@@ -1481,8 +1598,9 @@ impl FileState {
             428 => self.open_tree::<U, R>(fs, a, b, c as u32 as usize),
             429 => self.move_mount_at::<U, R>(fs, args),
             430 => self.fsopen::<U>(a, b as u32),
-            431 => self.fsconfig::<U>(a as u32 as usize, b as u32, c, d, e as i32),
+            431 => self.fsconfig::<U, R>(fs, a as u32 as usize, b as u32, c, d, e as i32),
             432 => self.fsmount::<U>(a as u32 as usize, b as u32, c as u32),
+            433 => self.fspick::<U, R>(fs, a, b, c as u32),
             436 => self.close_range(a as u32, b as u32, c as u32),
             59 => self.pipe::<U>(a, b),
             61 => self.getdents::<U, R>(fs, a, b, c),
@@ -1497,8 +1615,14 @@ impl FileState {
             81 => {
                 // Linux sync has no error return. Only writable mounts can
                 // contain outstanding device writes.
-                if let Ok(mut volume) = self.blocks.media() {
-                    let _ = self.mount.borrow().flush(&mut *volume);
+                if let Ok(mut volume) = self.fat_media() {
+                    let _ = self.mount.borrow().flush(&mut volume);
+                }
+                if let Ok(mut volume) = self.ext2_media() {
+                    let _ = self
+                        .ext2_mount
+                        .borrow()
+                        .sync(&mut volume, U::realtime().map(|t| t.0));
                 }
                 Ok(0)
             }
@@ -1507,10 +1631,17 @@ impl FileState {
             85 => self.timerfd_create::<U>(a as i32, b),
             86 => self.timerfd_settime::<U>(a, b, c, d),
             87 => self.timerfd_gettime::<U>(a, b),
+            262 => self.fanotify_init::<U>(a as u32, b as u32),
+            263 => self.fanotify_mark::<U, R>(fs, a, b as u32, c as u64, d, e),
+            264 => self.name_to_handle_at::<U, R>(fs, a, b, c, d, e),
             267 => {
                 let file = self.open_file(a)?.1;
                 if file.object.inode().is_some_and(fat::contains) {
-                    self.mount.borrow().flush(&mut *self.blocks.media()?)?;
+                    self.mount.borrow().flush(&mut self.fat_media()?)?;
+                } else if file.object.inode().is_some_and(ext2::contains) {
+                    self.ext2_mount
+                        .borrow()
+                        .sync(&mut self.ext2_media()?, U::realtime().map(|t| t.0))?;
                 }
                 Ok(0)
             }
@@ -1520,24 +1651,16 @@ impl FileState {
                     core::mem::replace(&mut self.paths[self.fs_index].umask, a as u16 & 0o777);
                 Ok(usize::from(prior))
             }
+            198 => self.new_unix_socket::<U>(a as u32, b as u32 as usize, c as u32),
             199 => self.socket_pair::<U>(a as u32, b as u32 as usize, c as u32, d),
+            200..=210 => self.unix_socket_syscall::<U, R>(fs, id, args),
             213 => self.readahead(fs, a, b as i64, c),
             223 => self.fadvise64(fs, a, b as i64, c as i64, d as u32),
             279 => self.memfd_create::<U>(a, b as u32),
             285 => self.copy_file_range::<U, R>(fs, args),
             291 if d & 0x8000_0000 == 0 => self.metadata_at::<U, R>(fs, a, b, c).and_then(|meta| {
-                let (mut attrs, mut mask) = self.statx_attributes(meta.inode);
-                const MOUNT_ROOT: u64 = 0x2000;
-                if meta.mount != 0 && meta.mount != fs_context::ANON_MOUNT {
-                    mask |= MOUNT_ROOT;
-                    if meta.path() == ROOT_PATH
-                        || meta.inode == procfs::ROOT
-                        || self.instance_at_root(meta.path()).is_some()
-                    {
-                        attrs |= MOUNT_ROOT;
-                    }
-                }
-                write_statx::<U>(e, meta, self.stat_device(meta.inode), attrs, mask)
+                U::store(e, &self.statx_record(meta))?;
+                Ok(0)
             }),
             291 => Err(EINVAL),
             _ => Err(ENOSYS),
@@ -1603,6 +1726,13 @@ impl FileState {
         }
         if shared_write {
             self.check_tmpfs_writable(real)?;
+            if ext2::contains(real) {
+                return Err(if self.ext2_mount.borrow().writable() {
+                    ENODEV
+                } else {
+                    EROFS
+                });
+            }
             if real < FIRST_INODE {
                 return Err(EROFS);
             }
@@ -1682,7 +1812,11 @@ impl FileState {
 
     fn next_open_fd<U: User>(&mut self) -> Result<usize> {
         let fd = self.next_fd::<U>(0)?;
-        if self.files.iter().all(Option::is_some) {
+        if self.first_free_file >= MAX_OPEN_FILES
+            || self.files[self.first_free_file..]
+                .iter()
+                .all(Option::is_some)
+        {
             return Err(ENFILE);
         }
         self.table_mut().entries.ensure_slot(fd)?;
@@ -1690,11 +1824,12 @@ impl FileState {
     }
 
     fn install(&mut self, fd: usize, object: Object, flags: usize) -> usize {
-        let slot = self
-            .files
+        let rel = self.files[self.first_free_file..]
             .iter()
             .position(Option::is_none)
             .expect("free description");
+        let slot = self.first_free_file + rel;
+        self.first_free_file = slot + 1;
         self.files[slot] = Some(OpenFile {
             mount: object.inode().map_or(0, |i| self.mount_id(i)),
             object,
@@ -1705,8 +1840,11 @@ impl FileState {
             advisory_lock: AdvisoryLock::Unlocked,
             async_owner: lease::AsyncOwner::NONE,
             async_sig: 0,
+            nonotify: false,
+            regular_seek: false,
         });
-        self.open_names[slot] = OpenName::EMPTY;
+        self.open_names[slot].len = 0;
+        self.open_names[slot].parent = 0;
         self.table_mut()
             .entries
             .set_reserved(fd, Fd::new(slot, flags & O_CLOEXEC != 0));
@@ -1784,18 +1922,24 @@ impl FileState {
         {
             self.notify_lock_release();
         }
+        self.dnotifies.remove_table_slot(id, slot);
         let file = self.files[slot].as_mut().expect("open description");
         file.references -= 1;
         if file.references == 0 {
             let object = file.object;
+            let device = file.device;
             let mount = file.mount;
             let flags = file.flags;
+            let nonotify = file.nonotify;
             let locked = file.advisory_lock != AdvisoryLock::Unlocked;
             let leased = self.leases.release_slot(slot);
+            self.cancel_fanotify_slot(slot);
+            self.dnotifies.remove_slot(slot);
             self.epolls.get_mut().remove_open_slot(slot);
             if let Object::Node(inode) = object
                 && flags & O_PATH == 0
-                && self.inotifies.has_watches()
+                && !nonotify
+                && (self.inotifies.has_watches() || self.fanotifies.has_marks())
             {
                 let is_dir = if inode >= FIRST_INODE {
                     self.ram
@@ -1804,6 +1948,11 @@ impl FileState {
                         .is_ok_and(|m| m.is_directory())
                 } else if overlay::contains(inode) {
                     self.overlay.borrow().node(inode).is_ok_and(|n| n.is_dir)
+                } else if fat::contains(inode) {
+                    self.mount.borrow().is_dir(inode)
+                } else if ext2::contains(inode) {
+                    self.ext2_media()
+                        .is_ok_and(|mut disk| self.ext2_mount.borrow().is_dir(&mut disk, inode))
                 } else {
                     false
                 };
@@ -1815,11 +1964,17 @@ impl FileState {
                 self.notify_inode_by_slot(slot, inode, mask, is_dir);
             }
             self.files[slot] = None;
+            self.first_free_file = self.first_free_file.min(slot);
             if locked || leased {
                 self.notify_lock_release();
             }
             match object {
-                Object::Node(inode) => self.collect(inode),
+                Object::Node(inode) => {
+                    if let Some(dev) = device {
+                        self.maybe_autoclear_loop(dev);
+                    }
+                    self.collect(inode);
+                }
                 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
                 Object::Socket(socket) => socket.close(),
                 Object::PipeRead(index) => {
@@ -1832,6 +1987,7 @@ impl FileState {
                 Object::UnixStream(stream) => {
                     stream.close(&mut self.ram.borrow_mut(), &mut self.pipes)
                 }
+                Object::UnixSocket(_) => {}
                 Object::FsContext => self.close_context(slot),
                 Object::EventFd(index) => {
                     self.eventfds.close(index);
@@ -1860,6 +2016,11 @@ impl FileState {
                     for ino in watched {
                         self.collect_overlay(ino);
                     }
+                    self.pipes.generation = self.pipes.generation.wrapping_add(1);
+                    self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
+                }
+                Object::Fanotify(index) => {
+                    self.fanotifies.close(index);
                     self.pipes.generation = self.pipes.generation.wrapping_add(1);
                     self.pipes.poll_generation = self.pipes.poll_generation.wrapping_add(1);
                 }
@@ -1976,8 +2137,16 @@ impl FileState {
         let [first, second] = self.next_fd_pair::<U>()?;
         let index = self.pipes.free_slots().next().ok_or(ENFILE)?;
         Self::store_fd_pair::<U>(ptr, [first, second])?;
-        self.pipes
-            .activate(index, flags & O_DIRECT != 0, self.initial_pipe_capacity());
+        let privileged = self.credentials.capable(
+            crate::linux_credentials::CAP_SYS_RESOURCE | crate::linux_credentials::CAP_SYS_ADMIN,
+        );
+        self.pipes.activate_for_user(
+            index,
+            flags & O_DIRECT != 0,
+            self.credentials.uid.effective,
+            privileged,
+            self.initial_pipe_capacity(),
+        );
         self.install(first, Object::PipeRead(index), flags);
         self.install(second, Object::PipeWrite(index), flags | 1);
         Ok(0)
@@ -2119,10 +2288,12 @@ impl FileState {
             Object::PipeWrite(index) => self.pipes.events(index, false),
             Object::Fifo(end) => self.pipes.fifo_events(end),
             Object::UnixStream(stream) => stream.events(&self.pipes),
+            Object::UnixSocket(_) => (0, POLLHUP),
             Object::FsContext => (0, 0),
             Object::EventFd(index) => self.eventfds.events(index),
             Object::TimerFd(index) => self.timerfds.events(index),
             Object::Inotify(index) => self.inotifies.events(index),
+            Object::Fanotify(index) => self.fanotifies.events(index),
             Object::Epoll(index) => return Some(self.epoll_events(index, depth)),
             Object::Node(_) if file.device == Some(rtc::RTC0) => (0, 0),
             // Regular files, console output and suite stdin (EOF) never block.
@@ -2200,6 +2371,7 @@ impl FileState {
             | lease::F_SETOWN_EX
             | lease::F_GETOWN_EX => self.fcntl_owner_or_sig::<U>(fd, command, arg),
             lease::F_SETLEASE | lease::F_GETLEASE => self.fcntl_lease::<U, R>(fs, fd, command, arg),
+            dnotify::F_NOTIFY => self.fcntl_notify(fs, fd, arg),
             F_GETPIPE_SZ => match object {
                 Object::PipeRead(index) | Object::PipeWrite(index) => {
                     Ok(self.pipes.capacity(index))
@@ -2314,7 +2486,8 @@ impl FileState {
         } else {
             0
         };
-        self.install(fd, Object::Node(inode), status);
+        let slot = self.install(fd, Object::Node(inode), status);
+        self.files[slot].as_mut().unwrap().regular_seek = true;
         Ok(fd)
     }
 
@@ -2326,20 +2499,35 @@ impl FileState {
     }
 
     fn metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, inode: u32) -> Result<Metadata> {
-        if fat::contains(inode) {
+        if inode >= FIRST_INODE {
+            self.ram.borrow().metadata(inode)
+        } else if fat::contains(inode) {
             self.mount.borrow().metadata(inode)
+        } else if ext2::contains(inode) {
+            self.ext2_mount
+                .borrow()
+                .metadata(&mut self.ext2_media()?, inode)
         } else if overlay::contains(inode) {
             self.overlay_metadata(fs, inode)
         } else if let Some(file) = self.runtime_file(inode) {
             Ok(file.metadata(inode))
         } else if let Some(meta) = self.blocks.metadata(inode) {
             Ok(meta)
+        } else if let Some(meta) = loopdev::metadata(inode) {
+            Ok(meta)
+        } else if let Some(meta) = ramdisk::metadata(
+            inode,
+            self.ramdisk.borrow().read_only(inode),
+            self.blocks.has_primary_part2(),
+        ) {
+            Ok(meta)
         } else if inode == rtc::DEV || rtc::device_number(inode).is_some() {
             Ok(rtc::metadata(inode))
         } else if procfs::is_proc(inode) {
+            if !self.proc_fresh {
+                return Err(EPROC_STALE);
+            }
             self.proc_metadata(inode)
-        } else if inode >= FIRST_INODE {
-            self.ram.borrow().metadata(inode)
         } else {
             self.directory_index.borrow_mut().metadata(fs, inode)
         }
@@ -2361,7 +2549,19 @@ impl FileState {
                 _ => self
                     .mount
                     .borrow_mut()
-                    .lookup(&mut *self.blocks.media()?, parent, name)?,
+                    .lookup(&mut self.fat_media()?, parent, name)?,
+            }
+        } else if ext2::contains(parent) {
+            match name {
+                b"." => self.metadata(fs, parent)?,
+                b".." => {
+                    let parent = self.mounted_parent(fs, parent)?;
+                    self.metadata(fs, parent)?
+                }
+                _ => self
+                    .ext2_mount
+                    .borrow()
+                    .lookup(&mut self.ext2_media()?, parent, name)?,
             }
         } else if name == b".."
             && let Some(mount) = self.tmpfs_root(parent)
@@ -2488,10 +2688,12 @@ impl FileState {
             .iter()
             .any(|m| m.covered.inode == inode || m.root == inode)
             || inode == fat::FIRST
+            || inode == ext2::ROOT
             || self.tmpfs_root(inode).is_some()
             || self.overlay_is_mount_root(inode)
             || self.overlay_uses_inode(inode)
             || self.mount.borrow().covered == inode
+            || self.ext2_mount.borrow().covered == inode
             || self.tmpfs.iter().any(|mount| mount.covered == inode)
             || self.rtc.is_some_and(|devices| devices.directory == inode)
         {
@@ -2503,13 +2705,43 @@ impl FileState {
     fn overlay_entries(
         &self,
         parent: u32,
-    ) -> [Option<rtc::DeviceEntry>; rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT] {
-        let mut entries = [None; rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT];
+    ) -> [Option<rtc::DeviceEntry>;
+        rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT + loopdev::SLOTS + ramdisk::SLOTS + 3]
+    {
+        let mut entries = [None;
+            rtc::DEVICE_SLOTS
+                + runtime::SLOTS
+                + blocks::COUNT
+                + loopdev::SLOTS
+                + ramdisk::SLOTS
+                + 3];
+        let block_start = rtc::DEVICE_SLOTS + runtime::SLOTS;
+        let loop_start = block_start + blocks::COUNT;
+        let ramdisk_start = loop_start + loopdev::SLOTS;
+        let boot_slot = ramdisk_start + ramdisk::SLOTS;
+        let sys_slot = boot_slot + 1;
+        let modules_slot = sys_slot + 1;
         if let Some(rtc) = self.rtc {
             entries[..rtc::DEVICE_SLOTS].copy_from_slice(&rtc.entries(parent));
             if rtc.directory == parent {
-                self.blocks
-                    .entries(&mut entries[rtc::DEVICE_SLOTS + runtime::SLOTS..]);
+                self.blocks.entries(&mut entries[block_start..loop_start]);
+                loopdev::entries(&mut entries[loop_start..ramdisk_start]);
+                ramdisk::entries(
+                    &mut entries[ramdisk_start..boot_slot],
+                    self.blocks.has_primary_part2(),
+                );
+            }
+        }
+        if self.vm_memory.is_some() {
+            if parent == ext4::ROOT {
+                entries[boot_slot] = Some((procfs::BOOT, 4, b"boot"));
+                entries[sys_slot] = Some((procfs::SYSFS_ROOT, 4, b"sys"));
+                if self.modules_parent == Some(procfs::LIB_DIR) {
+                    entries[modules_slot] = Some((procfs::LIB_DIR, 4, b"lib"));
+                }
+            }
+            if self.modules_parent == Some(parent) && parent != procfs::LIB_DIR {
+                entries[modules_slot] = Some((procfs::LIB_MODULES, 4, b"modules"));
             }
         }
         for (slot, file) in self.runtimes.iter().enumerate() {
@@ -2554,31 +2786,6 @@ impl FileState {
         )
     }
 
-    // The same process slots pin /proc/PID/exe and its ELF interpreter.
-    // Compare the underlying inode, including through renamed and hard links.
-    // No new reference count is needed across fork, re-exec or last exit.
-    fn check_image_write(&self, inode: u32) -> Result<()> {
-        if self.proc.keeps_image(|image| image == inode) {
-            return Err(-26); // ETXTBSY
-        }
-        Ok(())
-    }
-
-    fn check_exec_writers<R: ReadAt>(&self, fs: &Ext4<'_, R>, inode: u32) -> Result<()> {
-        // The EXT4 backing is immutable. For writable nodes use the global
-        // open descriptions: fork and dup keep a writer until the last close.
-        if inode > fs.inode_limit()
-            && self.files.iter().flatten().any(|f| {
-                matches!(f.object, Object::Node(n) if n == inode)
-                    && f.flags & O_PATH == 0
-                    && matches!(f.flags & 3, 1 | 2)
-            })
-        {
-            return Err(-26); // ETXTBSY
-        }
-        Ok(())
-    }
-
     pub(crate) fn exec_identity<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
@@ -2599,7 +2806,6 @@ impl FileState {
         cached: &mut Option<(u32, usize)>,
     ) -> Result<(usize, ExecIdentity)> {
         let (file, identity) = self.exec_target(fs, at, path)?;
-        self.check_exec_writers(fs, file.inode)?;
         let size = self.copy_exec(fs, file, output, cached)?;
         // An interpreter cannot re-open a script through a closed dirfd.
         if output[..size].starts_with(b"#!")
@@ -2625,6 +2831,7 @@ impl FileState {
         }
         let mut identity = ExecIdentity {
             mount: 0,
+            fs_id: 0,
             inode: 0,
             entry: None,
             parent: 0,
@@ -2673,9 +2880,80 @@ impl FileState {
         {
             return Err(-13);
         }
+        self.check_exec_no_writers(meta.inode)?;
         identity.mount = meta.mount;
+        identity.fs_id = self.filesystem_id(meta.inode);
         identity.inode = meta.inode;
         Ok((meta, identity))
+    }
+
+    fn file_object_id(&self, inode: u32) -> FileObjectId {
+        FileObjectId {
+            fs_id: self.filesystem_id(inode),
+            inode,
+        }
+    }
+
+    fn overlay_upper_object_id(&self, inode: u32) -> Option<FileObjectId> {
+        if !overlay::contains(inode) {
+            return None;
+        }
+        let upper = self.overlay.borrow().node(inode).ok()?.upper?;
+        Some(self.file_object_id(upper))
+    }
+
+    fn same_writable_object(
+        a: FileObjectId,
+        a_upper: Option<FileObjectId>,
+        b: FileObjectId,
+        b_upper: Option<FileObjectId>,
+    ) -> bool {
+        a == b
+            || a_upper.is_some_and(|upper| upper == b)
+            || b_upper.is_some_and(|upper| upper == a)
+            || (a_upper.is_some() && a_upper == b_upper)
+    }
+
+    pub(super) fn check_exec_write_access(&self, inode: u32) -> Result<()> {
+        let target = self.file_object_id(inode);
+        let target_upper = self.overlay_upper_object_id(inode);
+        if self.proc.keeps_exec(|exe| {
+            let exe_id = FileObjectId {
+                fs_id: exe.fs_id,
+                inode: exe.inode,
+            };
+            let exe_upper = self.overlay_upper_object_id(exe.inode);
+            Self::same_writable_object(target, target_upper, exe_id, exe_upper)
+        }) {
+            return Err(ETXTBSY);
+        }
+        Ok(())
+    }
+
+    fn check_exec_no_writers(&self, inode: u32) -> Result<()> {
+        let target = self.file_object_id(inode);
+        let target_upper = self.overlay_upper_object_id(inode);
+        let aliases_target = |other| {
+            Self::same_writable_object(
+                target,
+                target_upper,
+                self.file_object_id(other),
+                self.overlay_upper_object_id(other),
+            )
+        };
+        if self.files.iter().flatten().any(|file| {
+            file.flags & O_PATH == 0
+                && matches!(file.flags & 3, 1 | 2)
+                && file.device.is_none()
+                && matches!(file.object, Object::Node(other) if aliases_target(other))
+        }) || self
+            .mapping_refs
+            .iter()
+            .any(|r| r.opened_for_write && aliases_target(r.path.inode))
+        {
+            return Err(ETXTBSY);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3000,6 +3278,21 @@ impl FileState {
         if procfs::is_proc(inode) || inode == rtc::DEV || (!allow_fat && fat::contains(inode)) {
             return Err(EROFS);
         }
+        if ext2::contains(inode) {
+            if !self.ext2_mount.borrow().writable() {
+                return Err(EROFS);
+            }
+            if self
+                .ext2_media()
+                .and_then(|mut disk| self.ext2_mount.borrow().fs_flags(&mut disk, inode))
+                .unwrap_or(0)
+                & ram::FS_IMMUTABLE_FL
+                != 0
+            {
+                return Err(-1); // EPERM
+            }
+            return Ok(());
+        }
         if overlay::contains(inode) {
             return self.overlay_check_writable(inode);
         }
@@ -3010,6 +3303,44 @@ impl FileState {
         Ok(())
     }
 
+    fn statx_record(&self, meta: Located) -> [u8; 256] {
+        let (mut attrs, mut mask) = self.statx_attributes(meta.inode);
+        const MOUNT_ROOT: u64 = 0x2000;
+        if meta.mount != 0 && meta.mount != fs_context::ANON_MOUNT {
+            mask |= MOUNT_ROOT;
+            if meta.path() == ROOT_PATH
+                || meta.inode == procfs::ROOT
+                || self.instance_at_root(meta.path()).is_some()
+            {
+                attrs |= MOUNT_ROOT;
+            }
+        }
+        encode_statx(meta, self.stat_device(meta.inode), attrs, mask)
+    }
+
+    // Only RAM inodes are guaranteed not to require device access. Re-read
+    // the live inode, mount and flags for every query, including after unlink.
+    #[cfg(any(target_arch = "loongarch64", test))]
+    pub(crate) fn resident_statx(&self, fd: usize, flags: usize, mask: usize) -> Option<[u8; 256]> {
+        const EMPTY_PATH: usize = 0x1000;
+        const NO_AUTOMOUNT: usize = 0x800;
+        if flags & !NO_AUTOMOUNT != EMPTY_PATH || mask & 0x8000_0000 != 0 {
+            return None;
+        }
+        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
+        let Object::Node(inode) = file.object else {
+            return None;
+        };
+        if inode < FIRST_INODE {
+            return None;
+        }
+        let meta = self.ram.borrow().metadata(inode).ok()?;
+        Some(self.statx_record(Located {
+            meta,
+            mount: file.mount,
+        }))
+    }
+
     fn statx_attributes(&self, inode: u32) -> (u64, u64) {
         let real = if overlay::contains(inode) {
             self.overlay_real_inode(inode).unwrap_or(inode)
@@ -3018,6 +3349,12 @@ impl FileState {
         };
         if real >= FIRST_INODE {
             let flags = self.ram.borrow().fs_flags(real).unwrap_or(0) as u64;
+            (flags & ram::STATX_ATTR_SUPPORTED, ram::STATX_ATTR_SUPPORTED)
+        } else if ext2::contains(real) {
+            let flags = self
+                .ext2_media()
+                .and_then(|mut disk| self.ext2_mount.borrow().fs_flags(&mut disk, real))
+                .unwrap_or(0) as u64;
             (flags & ram::STATX_ATTR_SUPPORTED, ram::STATX_ATTR_SUPPORTED)
         } else {
             (0, 0)
@@ -3043,6 +3380,32 @@ impl FileState {
             self.collect_overlay(inode);
             return;
         }
+        if ext2::contains(inode) {
+            let busy = self.proc.keeps_image(|image| image == inode)
+                || self
+                    .paths
+                    .iter()
+                    .any(|p| p.users != 0 && (p.cwd.inode == inode || p.root.inode == inode))
+                || self
+                    .files
+                    .iter()
+                    .flatten()
+                    .any(|file| file.object.inode() == Some(inode))
+                || self.mapping_refs.iter().any(|r| r.path.inode == inode)
+                || self.pipes.has_fifo(|owner| owner == inode)
+                || self.loops.uses_inode(inode)
+                || self.overlay_uses_inode(inode);
+            if !busy
+                && self.ext2_mount.borrow().writable()
+                && let Ok(mut disk) = self.ext2_media()
+            {
+                let _ = self
+                    .ext2_mount
+                    .borrow_mut()
+                    .reclaim_inode(&mut disk, inode, 0);
+            }
+            return;
+        }
         while inode >= FIRST_INODE
             && self.ram.borrow().unlinked(inode)
             && !self.proc.keeps_image(|image| image == inode)
@@ -3056,6 +3419,7 @@ impl FileState {
                 .flatten()
                 .any(|file| file.object.inode() == Some(inode))
             && !self.pipes.has_fifo(|owner| owner == inode)
+            && !self.loops.uses_inode(inode)
         {
             let Some(parent) = self.ram.borrow_mut().collect(inode) else {
                 break;
@@ -3102,6 +3466,18 @@ impl FileState {
         } else {
             inode
         };
+        if ext2::contains(inode) {
+            if let Ok(mut disk) = self.ext2_media() {
+                let _ = self.ext2_mount.borrow_mut().chown(
+                    &mut disk,
+                    inode,
+                    self.credentials.uid.fs,
+                    gid,
+                    0,
+                );
+            }
+            return;
+        }
         self.ram
             .borrow_mut()
             .initialize_owner(inode, self.credentials.uid.fs, gid);
@@ -3116,11 +3492,52 @@ impl FileState {
     ) -> Result<usize> {
         let mut buffer = [0; MAX_PATH];
         let path = U::path(ptr, &mut buffer)?;
-        let (parent, name) = self.parent_and_name(fs, fd, path, true, false)?;
+        let (parent, name) = self.parent_and_name(fs, fd, path, true, true)?;
         let parent = parent.inode;
         match self.lookup(fs, parent, name) {
             Ok(_) => Err(EEXIST),
             Err(ENOENT) => {
+                if fat::contains(parent) {
+                    let inode = self.mount.borrow_mut().mkdir(
+                        &mut self.fat_media()?,
+                        parent,
+                        name,
+                        U::realtime().map(|t| t.0),
+                    )?;
+                    self.notify_node_event(
+                        inode,
+                        parent,
+                        Some(name),
+                        inotify::IN_CREATE,
+                        0,
+                        true,
+                        false,
+                    );
+                    return Ok(0);
+                }
+                if ext2::contains(parent) {
+                    let (mode, gid) =
+                        self.creation(self.metadata(fs, parent)?, 0o040000 | mode & 0o1777);
+                    let inode = self.ext2_mount.borrow_mut().mkdir(
+                        &mut self.ext2_media()?,
+                        parent,
+                        name,
+                        mode,
+                        self.credentials.uid.fs,
+                        gid,
+                        U::realtime().map_or(0, |t| t.0),
+                    )?;
+                    self.notify_node_event(
+                        inode,
+                        parent,
+                        Some(name),
+                        inotify::IN_CREATE,
+                        0,
+                        true,
+                        false,
+                    );
+                    return Ok(0);
+                }
                 let (mode, gid) =
                     self.creation(self.metadata(fs, parent)?, 0o040000 | mode & 0o1777);
                 let inode = if overlay::contains(parent) {
@@ -3160,8 +3577,15 @@ impl FileState {
         if target.is_empty() || path.is_empty() {
             return Err(ENOENT);
         }
-        let (parent, name) = self.parent_and_name(fs, dirfd, path, true, false)?;
+        let (parent, name) = self.parent_and_name(fs, dirfd, path, true, true)?;
         let parent = parent.inode;
+        if fat::contains(parent) {
+            return Err(if self.mount.borrow().writable() {
+                -1 // EPERM: Linux VFAT rejects symlinks with EPERM.
+            } else {
+                EROFS
+            });
+        }
         match self.lookup(fs, parent, name) {
             Ok(_) => return Err(EEXIST),
             Err(ENOENT) if path.ends_with('/') => return Err(ENOENT),
@@ -3169,6 +3593,27 @@ impl FileState {
             Err(error) => return Err(error),
         }
         let (_, gid) = self.creation(self.metadata(fs, parent)?, 0o120777);
+        if ext2::contains(parent) {
+            let inode = self.ext2_mount.borrow_mut().symlink(
+                &mut self.ext2_media()?,
+                parent,
+                name,
+                target.as_bytes(),
+                self.credentials.uid.fs,
+                gid,
+                U::realtime().map_or(0, |t| t.0),
+            )?;
+            self.notify_node_event(
+                inode,
+                parent,
+                Some(name),
+                inotify::IN_CREATE,
+                0,
+                false,
+                false,
+            );
+            return Ok(0);
+        }
         if overlay::contains(parent) {
             let inode = self.overlay_symlink(fs, parent, name, target, U::realtime())?;
             self.assign_owner(inode, gid);
@@ -3245,7 +3690,7 @@ impl FileState {
         let directory = flags == AT_REMOVEDIR;
         let mut buffer = [0; MAX_PATH];
         let path = U::path(ptr, &mut buffer)?;
-        let (parent, name) = self.parent_and_name(fs, fd, path, directory, false)?;
+        let (parent, name) = self.parent_and_name(fs, fd, path, directory, true)?;
         let parent = parent.inode;
         if overlay::contains(parent) {
             self.overlay_unlink(fs, parent, name, directory, U::realtime())?;
@@ -3257,6 +3702,78 @@ impl FileState {
         }
         self.check_sticky(self.metadata(fs, parent)?, meta)?;
         self.check_unmounted(meta.inode)?;
+        if fat::contains(meta.inode) {
+            let keep = self
+                .files
+                .iter()
+                .flatten()
+                .any(|f| f.object.inode() == Some(meta.inode));
+            self.mount.borrow_mut().unlink(
+                &mut self.fat_media()?,
+                parent,
+                meta.inode,
+                directory,
+                keep,
+            )?;
+            self.notify_node_event(
+                meta.inode,
+                parent,
+                Some(name),
+                inotify::IN_DELETE,
+                0,
+                directory,
+                false,
+            );
+            if !keep {
+                self.notify_delete_self(meta.inode, directory);
+            }
+            return Ok(0);
+        }
+        if ext2::contains(meta.inode) {
+            {
+                let mut disk = self.ext2_media()?;
+                let ext2 = self.ext2_mount.borrow();
+                let child_flags = ext2.fs_flags(&mut disk, meta.inode).unwrap_or(0);
+                let parent_flags = ext2.fs_flags(&mut disk, parent).unwrap_or(0);
+                if child_flags & (ram::FS_IMMUTABLE_FL | ram::FS_APPEND_FL) != 0
+                    || parent_flags & ram::FS_APPEND_FL != 0
+                {
+                    return Err(-1); // EPERM
+                }
+            }
+            let now = U::realtime().map_or(0, |t| t.0);
+            let (_, zero) = if directory {
+                self.ext2_mount
+                    .borrow_mut()
+                    .rmdir(&mut self.ext2_media()?, parent, name, now)?
+            } else {
+                self.ext2_mount
+                    .borrow_mut()
+                    .unlink(&mut self.ext2_media()?, parent, name, now)?
+            };
+            self.notify_node_event(
+                meta.inode,
+                parent,
+                Some(name),
+                inotify::IN_DELETE,
+                0,
+                directory,
+                false,
+            );
+            if !directory {
+                self.notify_node_event(meta.inode, 0, None, inotify::IN_ATTRIB, 0, false, false);
+            }
+            if zero {
+                for r in &mut self.mapping_refs {
+                    if r.path.inode == meta.inode {
+                        r.deleted = true;
+                    }
+                }
+                self.notify_delete_self(meta.inode, directory);
+            }
+            self.collect(meta.inode);
+            return Ok(0);
+        }
         if meta.inode < FIRST_INODE {
             return Err(EROFS);
         }
@@ -3297,7 +3814,7 @@ impl FileState {
             .metadata(meta.inode)
             .map_or(0, |m| m.links);
         if remaining_links == 0 {
-            self.notify_delete_self(meta.inode);
+            self.notify_delete_self(meta.inode, directory);
         }
         self.collect_dentry(Some(entry), meta.inode);
         Ok(0)
@@ -3318,7 +3835,7 @@ impl FileState {
         }
         self.check_mount_write(meta.mount)?;
         self.require(meta.meta, Access::Filesystem, 2)?;
-        self.check_image_write(meta.inode)?;
+        self.check_exec_write_access(meta.inode)?;
         self.break_lease::<U>(meta.inode, true, false)?;
         self.resize_node::<U, R>(fs, meta.inode, size as u64)?;
         Ok(0)
@@ -3343,7 +3860,7 @@ impl FileState {
             return Err(EINVAL);
         }
         self.check_mount_write(file.mount)?;
-        self.check_image_write(inode)?;
+        self.check_exec_write_access(inode)?;
         self.resize_node::<U, R>(fs, inode, size as u64)?;
         Ok(0)
     }
@@ -3373,12 +3890,34 @@ impl FileState {
             return Err(self.fsize_error());
         }
         if fat::contains(inode) {
-            self.mount.get_mut().resize(
-                &mut *self.blocks.media()?,
+            self.mount.borrow_mut().resize(
+                &mut self.fat_media()?,
                 inode,
                 size,
                 U::realtime().map(|time| time.0),
-            )
+            )?;
+            self.notify_node_event(inode, 0, None, inotify::IN_MODIFY, 0, false, false);
+            Ok(())
+        } else if ext2::contains(inode) {
+            {
+                let mut disk = self.ext2_media()?;
+                let flags = self
+                    .ext2_mount
+                    .borrow()
+                    .fs_flags(&mut disk, inode)
+                    .unwrap_or(0);
+                if flags & (ram::FS_IMMUTABLE_FL | ram::FS_APPEND_FL) != 0 {
+                    return Err(-1); // EPERM
+                }
+            }
+            self.ext2_mount.borrow_mut().truncate(
+                &mut self.ext2_media()?,
+                inode,
+                size,
+                U::realtime().map_or(0, |time| time.0),
+            )?;
+            self.notify_node_event(inode, 0, None, inotify::IN_MODIFY, 0, false, false);
+            Ok(())
         } else if overlay::contains(inode) {
             self.file_truncation = self.overlay_truncate(fs, inode, size, U::realtime())?;
             self.notify_ram_inode(inode, inotify::IN_MODIFY, false);
@@ -3474,9 +4013,6 @@ impl FileState {
             return Err(if meta.is_directory() { EISDIR } else { ENODEV });
         }
         self.check_mount_write(file.mount)?;
-        if fat::contains(inode) {
-            return Err(-95); // FAT has no preallocation support.
-        }
         if mode & (KEEP_SIZE | COLLAPSE_RANGE) == 0 {
             let start = if mode == INSERT_RANGE {
                 meta.size
@@ -3488,21 +4024,37 @@ impl FileState {
                 return Err(self.fsize_error());
             }
         }
+        if ext2::contains(inode) {
+            if !self.ext2_mount.borrow().writable() {
+                return Err(EROFS);
+            }
+            return Err(-95); // EOPNOTSUPP: Linux ext2 does not support fallocate.
+        }
         if overlay::contains(inode) {
             let end = offset.checked_add(size).ok_or(-27isize)?;
             self.file_truncation =
                 self.overlay_fallocate(fs, inode, offset as u64..end as u64, op, U::realtime())?;
             return Ok(0);
         }
+        if fat::contains(inode) {
+            if !self.mount.borrow().writable() {
+                return Err(EROFS);
+            }
+            return Err(-95); // EOPNOTSUPP: Linux VFAT does not support fallocate.
+        }
         if inode < FIRST_INODE {
             return Err(EROFS);
         }
         self.check_tmpfs_writable(inode)?;
         let end = offset.checked_add(size).ok_or(-27isize)?;
-        self.file_truncation =
-            self.ram
-                .borrow_mut()
-                .fallocate(inode, offset as u64..end as u64, op, U::realtime())?;
+        let budget = self.logical_fallocate_budget();
+        self.file_truncation = self.ram.borrow_mut().fallocate(
+            inode,
+            offset as u64..end as u64,
+            op,
+            U::realtime(),
+            budget,
+        )?;
         Ok(0)
     }
 
@@ -3646,8 +4198,24 @@ impl FileState {
         {
             return Err(EINVAL.into());
         }
-        let mut path = [0; MAX_PATH];
-        let path = U::path(pointer, &mut path)?;
+        with_user_path::<U, _, IoError>(pointer, |path| {
+            self.open_path::<U, R>(fs, dirfd, path, flags, mode, resolve, tid)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_path<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        dirfd: usize,
+        path: &str,
+        flags: usize,
+        mode: u16,
+        resolve: u64,
+        tid: usize,
+    ) -> IoResult {
+        let path_only = flags & O_PATH != 0;
+        let tmpfile = !path_only && flags & O_TMPFILE_BIT != 0;
         let base = if resolve & RESOLVE_IN_ROOT != 0 {
             self.dirfd_inode(fs, dirfd)?
         } else {
@@ -3671,26 +4239,54 @@ impl FileState {
             self.check_tmpfs_writable(dir.inode)?;
             self.require(dir.meta, Access::Filesystem, 3)?;
             let (mode, gid) = self.creation(dir.meta, mode & 0o7777);
-            let parent = if overlay::contains(dir.inode) {
-                self.overlay_ensure_upper_dir(fs, dir.inode, U::realtime())?
+            let inode = if ext2::contains(dir.inode) {
+                if !self.ext2_mount.borrow().writable() {
+                    return Err(EROFS.into());
+                }
+                self.ext2_mount.borrow_mut().create_tmpfile(
+                    &mut self.ext2_media()?,
+                    dir.inode,
+                    mode,
+                    self.credentials.uid.fs,
+                    gid,
+                    U::realtime().map_or(0, |t| t.0),
+                )?
             } else {
-                dir.inode
-            };
-            let inode = self.ram.borrow_mut().add_tmpfile(
-                parent,
-                mode,
-                flags & O_EXCL == 0,
-                U::realtime(),
-            )?;
-            self.assign_owner(inode, gid);
-            let inode = if overlay::contains(dir.inode) {
-                self.overlay_tmpfile(dir.inode, inode)?
-            } else {
-                inode
+                let parent = if overlay::contains(dir.inode) {
+                    self.overlay_ensure_upper_dir(fs, dir.inode, U::realtime())?
+                } else {
+                    dir.inode
+                };
+                let inode = if ext2::contains(parent) {
+                    self.ext2_mount.borrow_mut().create_tmpfile(
+                        &mut self.ext2_media()?,
+                        parent,
+                        mode,
+                        self.credentials.uid.fs,
+                        gid,
+                        U::realtime().map_or(0, |t| t.0),
+                    )?
+                } else {
+                    let inode = self.ram.borrow_mut().add_tmpfile(
+                        parent,
+                        mode,
+                        flags & O_EXCL == 0,
+                        U::realtime(),
+                    )?;
+                    self.assign_owner(inode, gid);
+                    inode
+                };
+                if overlay::contains(dir.inode) {
+                    self.overlay_tmpfile(dir.inode, inode)?
+                } else {
+                    inode
+                }
             };
             let status = flags & !(O_CREAT | O_EXCL | O_TRUNC);
             let slot = self.install(fd, Object::Node(inode), status);
-            self.files[slot].as_mut().unwrap().mount = dir.mount;
+            let open = self.files[slot].as_mut().unwrap();
+            open.mount = dir.mount;
+            open.regular_seek = true;
             return Ok(fd);
         }
         let exclusive = !path_only && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
@@ -3754,8 +4350,20 @@ impl FileState {
                 }
                 let inode = if fat::contains(parent) {
                     self.mount
-                        .get_mut()
-                        .create(&mut *self.blocks.media()?, parent, name)?
+                        .borrow_mut()
+                        .create(&mut self.fat_media()?, parent, name)?
+                } else if ext2::contains(parent) {
+                    let (mode, gid) =
+                        self.creation(self.metadata(fs, parent)?, 0o100000 | mode & 0o7777);
+                    self.ext2_mount.borrow_mut().create_file(
+                        &mut self.ext2_media()?,
+                        parent,
+                        name,
+                        mode,
+                        self.credentials.uid.fs,
+                        gid,
+                        U::realtime().map_or(0, |t| t.0),
+                    )?
                 } else if overlay::contains(parent) {
                     let (mode, gid) =
                         self.creation(self.metadata(fs, parent)?, 0o100000 | mode & 0o7777);
@@ -3820,11 +4428,13 @@ impl FileState {
                     }
                 }
                 Object::UnixStream(_)
+                | Object::UnixSocket(_)
                 | Object::FsContext
                 | Object::EventFd(_)
                 | Object::Epoll(_)
                 | Object::TimerFd(_)
-                | Object::Inotify(_) => {
+                | Object::Inotify(_)
+                | Object::Fanotify(_) => {
                     return Err(ENXIO.into());
                 }
                 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -3887,7 +4497,9 @@ impl FileState {
                 return Err((-13).into());
             }
             let device = self.open_device(file.meta, number)?;
-            if self.blocks.path(device).is_some()
+            if (self.blocks.path(device).is_some()
+                || loopdev::is_loop(device)
+                || ramdisk::is_device(device))
                 && flags & 3 != 0
                 && self.blocks.overlaps_mount(device)
             {
@@ -3895,6 +4507,8 @@ impl FileState {
             }
             if !rtc::is_memory_device(device)
                 && !self.blocks.writable(device)
+                && !self.loops.writable(device)
+                && !(ramdisk::is_device(device) && self.ramdisk.borrow().writable(device))
                 && flags & (3 | O_TRUNC) != 0
             {
                 return Err(EROFS.into());
@@ -3908,12 +4522,21 @@ impl FileState {
         if flags & (3 | O_TRUNC) != 0 {
             self.check_mount_write(file.mount)?;
             self.check_tmpfs_writable(file.inode)?;
-            // Deny before truncation, lease breaking or overlay copy-up.
-            if !created && file.is_file() {
-                self.check_image_write(file.inode)?;
-            }
             if !created && file.inode >= FIRST_INODE {
                 let fs_flags = self.ram.borrow().fs_flags(file.inode).unwrap_or(0);
+                if fs_flags & ram::FS_IMMUTABLE_FL != 0 {
+                    return Err((-1).into()); // EPERM
+                }
+                if fs_flags & ram::FS_APPEND_FL != 0
+                    && ((flags & 3 != 0 && flags & O_APPEND == 0) || flags & O_TRUNC != 0)
+                {
+                    return Err((-1).into()); // EPERM
+                }
+            } else if !created && ext2::contains(file.inode) {
+                let fs_flags = self
+                    .ext2_media()
+                    .and_then(|mut disk| self.ext2_mount.borrow().fs_flags(&mut disk, file.inode))
+                    .unwrap_or(0);
                 if fs_flags & ram::FS_IMMUTABLE_FL != 0 {
                     return Err((-1).into()); // EPERM
                 }
@@ -3925,17 +4548,21 @@ impl FileState {
             }
         }
         let writable_sysctl = procfs::is_writable_sysctl(file.inode);
-        if overlay::contains(file.inode) && flags & (3 | O_TRUNC) != 0 {
+        let wants_write = matches!(flags & 3, 1 | 2) || flags & O_TRUNC != 0;
+        if overlay::contains(file.inode) && wants_write {
             self.overlay_check_writable(file.inode)?;
-            if file.is_file() {
-                self.overlay_copy_up_file(fs, file.inode, flags & O_TRUNC != 0, U::realtime())?;
-            }
-        } else if !writable_sysctl && file.inode < FIRST_INODE && flags & (3 | O_TRUNC) != 0 {
-            if !fat::contains(file.inode) || !self.mount.get_mut().writable() {
-                return Err(EROFS.into());
-            }
-            if file.mode & 0o222 == 0 {
-                return Err((-13).into()); // EACCES
+        } else if !writable_sysctl && file.inode < FIRST_INODE && wants_write {
+            if ext2::contains(file.inode) {
+                if !self.ext2_mount.borrow().writable() {
+                    return Err(EROFS.into());
+                }
+            } else {
+                if !fat::contains(file.inode) || !self.mount.get_mut().writable() {
+                    return Err(EROFS.into());
+                }
+                if file.mode & 0o222 == 0 {
+                    return Err((-13).into()); // EACCES
+                }
             }
         }
         if file.mode & 0o170000 == 0o140000 {
@@ -3945,17 +4572,12 @@ impl FileState {
             return Err(EINVAL.into());
         }
         if file.is_file() && !created {
-            self.break_lease::<U>(
-                file.inode,
-                flags & (3 | O_TRUNC) != 0,
-                flags & O_NONBLOCK != 0,
-            )?;
-        }
-        if flags & O_TRUNC != 0 && !writable_sysctl && !created {
-            self.resize_node::<U, R>(fs, file.inode, 0)?;
+            self.prepare_file_open::<U, R>(fs, file.inode, flags)?;
         }
         let slot = self.install(fd, Object::Node(file.inode), status);
-        self.files[slot].as_mut().unwrap().mount = file.mount;
+        let open = self.files[slot].as_mut().unwrap();
+        open.mount = file.mount;
+        open.regular_seek = file.is_file() && !procfs::is_proc(file.inode);
         self.open_names[slot] = resolved_name;
         if created {
             let name = (resolved_name.len != 0)
@@ -3974,6 +4596,29 @@ impl FileState {
             self.notify_inode_by_slot(slot, file.inode, inotify::IN_OPEN, file.is_directory());
         }
         Ok(fd)
+    }
+
+    // Path and handle opens must reject a live image before signalling a
+    // lease holder. A blocked retry cannot publish an empty upper or truncate.
+    fn prepare_file_open<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        inode: u32,
+        flags: usize,
+    ) -> IoResult {
+        let write = flags & (3 | O_TRUNC) != 0;
+        let writable_sysctl = procfs::is_writable_sysctl(inode);
+        if write && !writable_sysctl {
+            self.check_exec_write_access(inode)?;
+        }
+        self.break_lease::<U>(inode, write, flags & O_NONBLOCK != 0)?;
+        if write && overlay::contains(inode) {
+            self.overlay_copy_up_file(fs, inode, flags & O_TRUNC != 0, U::realtime())?;
+        }
+        if flags & O_TRUNC != 0 && !writable_sysctl {
+            self.resize_node::<U, R>(fs, inode, 0)?;
+        }
+        Ok(0)
     }
 
     fn chdir<U: User, R: ReadAt>(&mut self, fs: &mut Ext4<'_, R>, ptr: usize) -> Result<usize> {
@@ -4045,6 +4690,13 @@ impl FileState {
             return Err(ENOENT);
         }
         if overlay::contains(cwd.inode) && self.overlay_unlinked(cwd.inode) {
+            return Err(ENOENT);
+        }
+        if ext2::contains(cwd.inode)
+            && self
+                .ext2_media()
+                .is_ok_and(|mut disk| self.ext2_mount.borrow().is_unlinked(&mut disk, cwd.inode))
+        {
             return Err(ENOENT);
         }
         let (mut start, reachable) = self.directory_path_from(fs, cwd, root, &mut result, false)?;
@@ -4130,6 +4782,7 @@ impl FileState {
                 || procfs::is_proc(directory)
                 || directory == rtc::DEV
                 || fat::contains(directory)
+                || ext2::contains(directory)
             {
                 let mut pid_name = [0; 10];
                 let mut fat_name = [0; 255];
@@ -4138,9 +4791,19 @@ impl FileState {
                     let mount = self.mount.borrow();
                     let length = mount.name(directory, &mut fat_name)?;
                     (&fat_name[..length], mount.parent(directory)?)
+                } else if ext2::contains(directory) {
+                    let (length, parent) = self.ext2_mount.borrow().directory_name(
+                        &mut self.ext2_media()?,
+                        directory,
+                        &mut fat_name,
+                    )?;
+                    (&fat_name[..length], parent)
                 } else if directory == rtc::DEV {
                     (b"dev".as_slice(), ext4::ROOT)
                 } else if procfs::is_proc(directory) {
+                    if !self.proc_fresh {
+                        return Err(EPROC_STALE);
+                    }
                     self.proc_dir_name(directory, &mut pid_name)?
                 } else {
                     ram = self.ram.borrow();
@@ -4211,15 +4874,22 @@ impl FileState {
         let Object::Node(inode) = file.object else {
             return Err(ESPIPE);
         };
-        if file.flags & O_PATH != 0 {
-            return Err(EBADF);
-        }
-        if let Some(dev) = file.device
-            && self.blocks.capacity(dev).is_some()
-        {
-            let pos = self.blocks.seek(dev, file.offset, delta, whence)?;
-            self.files[slot].as_mut().unwrap().offset = pos;
-            return Ok(pos as usize);
+        if let Some(dev) = file.device {
+            if loopdev::is_loop(dev) {
+                let pos = self.loop_seek(dev, file.offset, delta, whence)?;
+                self.files[slot].as_mut().unwrap().offset = pos;
+                return Ok(pos as usize);
+            }
+            if ramdisk::is_device(dev) {
+                let pos = ramdisk::seek(file.offset, delta, whence)?;
+                self.files[slot].as_mut().unwrap().offset = pos;
+                return Ok(pos as usize);
+            }
+            if self.blocks.capacity(dev).is_some() {
+                let pos = self.blocks.seek(dev, file.offset, delta, whence)?;
+                self.files[slot].as_mut().unwrap().offset = pos;
+                return Ok(pos as usize);
+            }
         }
         if let Some(device) = file.device {
             return if rtc::is_memory_device(device) && whence <= 2 {
@@ -4227,6 +4897,32 @@ impl FileState {
             } else {
                 Err(ESPIPE)
             };
+        }
+        if file.regular_seek && whence <= 1 {
+            let base = if whence == 0 { 0 } else { file.offset };
+            let offset = base
+                .checked_add_signed(delta)
+                .filter(|&value| value <= i64::MAX as u64)
+                .ok_or(EINVAL)?;
+            self.files[slot].as_mut().expect("open description").offset = offset;
+            return Ok(offset as usize);
+        }
+        if inode >= FIRST_INODE && whence <= 2 {
+            let (is_dir, size) = self.ram.borrow().seek_info(inode)?;
+            if is_dir && !(whence == 0 && delta == 0) && !(whence == 1 && delta == 0) {
+                return Err(EINVAL);
+            }
+            let base = match whence {
+                0 => 0,
+                1 => file.offset,
+                _ => size,
+            };
+            let offset = base
+                .checked_add_signed(delta)
+                .filter(|&value| value <= i64::MAX as u64)
+                .ok_or(EINVAL)?;
+            self.files[slot].as_mut().expect("open description").offset = offset;
+            return Ok(offset as usize);
         }
         let meta = self.metadata(fs, inode)?;
         if meta.is_directory() && !(whence == 0 && delta == 0) && !(whence == 1 && delta == 0) {
@@ -4261,7 +4957,7 @@ impl FileState {
         write: bool,
         offset: Option<i64>,
     ) -> IoResult {
-        self.io_with_append::<U, R>(fs, fd, ptr, len, write, offset, false)
+        self.io_with_append::<U, R>(fs, fd, ptr, len, write, offset, false, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4274,6 +4970,7 @@ impl FileState {
         write: bool,
         offset: Option<i64>,
         force_append: bool,
+        first_chunk: bool,
     ) -> IoResult {
         let (slot, file) = self.open_file(fd)?;
         if file.flags & O_PATH != 0
@@ -4287,17 +4984,31 @@ impl FileState {
             Some(value) => value as u64,
             None => file.offset,
         };
-        if let Some(dev) = file.device
-            && self.blocks.capacity(dev).is_some()
-        {
-            let count = self.blocks.transfer::<U>(dev, position, ptr, len, write)?;
-            if write && count > 0 && file.flags & O_DSYNC != 0 {
-                self.blocks.flush(dev)?;
+        if let Some(dev) = file.device {
+            if loopdev::is_loop(dev) {
+                let count = self.loop_transfer::<U>(dev, position, ptr, len, write)?;
+                if offset.is_none() {
+                    self.files[slot].as_mut().unwrap().offset = position + count as u64;
+                }
+                return Ok(count);
             }
-            if offset.is_none() {
-                self.files[slot].as_mut().unwrap().offset = position + count as u64;
+            if ramdisk::is_device(dev) {
+                let count = self.ramdisk_transfer::<U>(dev, position, ptr, len, write)?;
+                if offset.is_none() {
+                    self.files[slot].as_mut().unwrap().offset = position + count as u64;
+                }
+                return Ok(count);
             }
-            return Ok(count);
+            if self.blocks.capacity(dev).is_some() {
+                let count = self.blocks.transfer::<U>(dev, position, ptr, len, write)?;
+                if write && count > 0 && file.flags & O_DSYNC != 0 {
+                    self.blocks.flush(dev)?;
+                }
+                if offset.is_none() {
+                    self.files[slot].as_mut().unwrap().offset = position + count as u64;
+                }
+                return Ok(count);
+            }
         }
         if let Some(device) = file.device
             && rtc::is_memory_device(device)
@@ -4325,19 +5036,16 @@ impl FileState {
             if write {
                 self.check_mount_write(file.mount)?;
             }
-            let size = if inode >= FIRST_INODE {
-                self.ram.borrow().regular_size(inode)?
+            let append = write && (file.flags & O_APPEND != 0 || force_append);
+            let position = if inode >= FIRST_INODE {
+                let size = self.ram.borrow().regular_size(inode)?;
+                if append { size } else { position }
             } else {
                 let meta = self.metadata(fs, inode)?;
                 if meta.is_directory() {
                     return Err(EISDIR.into());
                 }
-                meta.size
-            };
-            let position = if write && (file.flags & O_APPEND != 0 || force_append) {
-                size
-            } else {
-                position
+                if append { meta.size } else { position }
             };
             let len = if write && !procfs::is_writable_sysctl(inode) {
                 self.bounded_write::<U>(position, len)?
@@ -4345,7 +5053,9 @@ impl FileState {
                 len
             };
             if write && inode >= FIRST_INODE {
-                self.ram.borrow().check_write_seals(inode, position, len)?;
+                self.ram
+                    .borrow()
+                    .write_preflight(inode, position, len, false)?;
             }
             if len == 0 {
                 return Ok(0);
@@ -4367,8 +5077,16 @@ impl FileState {
                 }
                 return Ok(count);
             }
-            if write && !fat::contains(inode) && !overlay::contains(inode) && inode < FIRST_INODE {
+            if write
+                && !fat::contains(inode)
+                && !ext2::contains(inode)
+                && !overlay::contains(inode)
+                && inode < FIRST_INODE
+            {
                 return Err(EROFS.into());
+            }
+            if first_chunk && !write && !file.nonotify {
+                self.fanotify_access(slot, inode)?;
             }
             let count = self.transfer_file::<U, R>(fs, inode, position, ptr, len, write)?;
             if !write {
@@ -4378,7 +5096,12 @@ impl FileState {
                 self.files[slot].as_mut().expect("open description").offset =
                     position + count as u64;
             }
-            if count != 0 {
+            if count != 0
+                && !file.nonotify
+                && (self.inotifies.has_watches()
+                    || self.fanotifies.has_marks()
+                    || self.dnotifies.has_watches())
+            {
                 self.notify_inode_by_slot(
                     slot,
                     inode,
@@ -4449,6 +5172,15 @@ impl FileState {
                 return self.inotify_read::<U>(index, ptr, len, nonblock);
             }
             Object::Inotify(_) => {
+                return Err((if offset.is_some() { ESPIPE } else { EINVAL }).into());
+            }
+            Object::Fanotify(index) if offset.is_none() && !write => {
+                return self.read_fanotify::<U>(index, nonblock, ptr, len);
+            }
+            Object::Fanotify(index) if offset.is_none() => {
+                return self.fanotify_reply::<U>(index, ptr, len);
+            }
+            Object::Fanotify(_) => {
                 return Err((if offset.is_some() { ESPIPE } else { EINVAL }).into());
             }
             Object::PipeRead(index) if offset.is_none() => {
@@ -4532,6 +5264,9 @@ impl FileState {
             }
             Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ESPIPE.into()),
             Object::UnixStream(_) => return Err(ESPIPE.into()),
+            Object::UnixSocket(_) => {
+                return Err((if offset.is_some() { ESPIPE } else { -107 }).into());
+            }
             Object::Node(_) if file.device == Some(rtc::RTC0) => {
                 // Raw RTC reads wait for interrupts. Only calendar ioctls are supported.
                 return Err((if offset.is_some() { ESPIPE } else { -95 }).into());
@@ -4592,6 +5327,57 @@ impl FileState {
 
         let mut buffer = self.io_scratch.borrow_mut();
         let mut done = 0;
+        if inode >= FIRST_INODE {
+            // Specialized buffered path for RAM files (used on LoongArch and for
+            // mapped RAM files on RISC-V). Avoids redundant backend dispatch and
+            // updates mtime/ctime once per syscall rather than per page chunk.
+            while done < len {
+                let address = match ptr.checked_add(done) {
+                    Some(addr) => addr,
+                    None if done != 0 => break,
+                    None => return Err(EFAULT),
+                };
+                let offset = position + done as u64;
+                let max_step = (len - done).min(IO_BYTES);
+                let count = max_step.min(ram::BLOCK - address % ram::BLOCK);
+                let count = if write {
+                    count.min(ram::BLOCK - (offset % ram::BLOCK as u64) as usize)
+                } else {
+                    count
+                };
+                let bytes = &mut buffer[..count];
+                let step = if write {
+                    U::load(address, bytes)
+                        .and_then(|()| self.ram.borrow_mut().write(inode, offset, bytes))
+                } else {
+                    self.ram
+                        .borrow()
+                        .read(inode, offset, bytes)
+                        .and_then(|moved| {
+                            if moved != 0 {
+                                U::store(address, &bytes[..moved])?;
+                            }
+                            Ok(moved)
+                        })
+                };
+                match step {
+                    Ok(moved) => {
+                        done += moved;
+                        if moved < count {
+                            break;
+                        }
+                    }
+                    Err(_) if done != 0 => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            if write && done != 0 {
+                self.ram
+                    .borrow_mut()
+                    .touch_times(inode, true, true, U::realtime());
+            }
+            return Ok(done);
+        }
         let mut transfer = |done: usize, count: usize| -> Result<(usize, usize)> {
             let address = ptr.checked_add(done).ok_or(EFAULT)?;
             let offset = position + done as u64;
@@ -4606,21 +5392,22 @@ impl FileState {
             let bytes = &mut buffer[..count];
             let moved = if write {
                 U::load(address, bytes)?;
-                if fat::contains(inode) {
+                if ext2::contains(inode) {
+                    self.ext2_mount.borrow_mut().write_file(
+                        &mut self.ext2_media()?,
+                        inode,
+                        offset,
+                        bytes,
+                        U::realtime().map_or(0, |time| time.0),
+                    )?
+                } else {
                     self.mount.borrow_mut().write(
-                        &mut *self.blocks.media()?,
+                        &mut self.fat_media()?,
                         inode,
                         offset,
                         bytes,
                         U::realtime().map(|time| time.0),
                     )?
-                } else {
-                    let mut ram = self.ram.borrow_mut();
-                    let moved = ram.write(inode, offset, bytes)?;
-                    if moved != 0 {
-                        ram.touch_times(inode, true, true, U::realtime());
-                    }
-                    moved
                 }
             } else {
                 let moved = self.read_node(fs, inode, offset, bytes)?;
@@ -4701,7 +5488,11 @@ impl FileState {
         if fat::contains(inode) {
             self.mount
                 .borrow()
-                .read(&mut *self.blocks.media()?, inode, offset, output)
+                .read(&mut self.fat_media()?, inode, offset, output)
+        } else if ext2::contains(inode) {
+            self.ext2_mount
+                .borrow()
+                .read_file(&mut self.ext2_media()?, inode, offset, output)
         } else if overlay::contains(inode) {
             self.overlay_read(fs, inode, offset, output)
         } else if let Some(file) = self.runtime_file(inode) {
@@ -4719,6 +5510,9 @@ impl FileState {
         } else if let Some(pid) = procfs::maps_pid(inode) {
             self.read_proc_maps(fs, pid, offset, output)
         } else if procfs::is_proc(inode) {
+            if !self.proc_fresh {
+                return Err(EPROC_STALE);
+            }
             self.proc_read(fs, inode, offset, output)
         } else if inode >= FIRST_INODE {
             self.ram.borrow().read(inode, offset, output)
@@ -4844,7 +5638,16 @@ impl FileState {
                 },
                 None => None,
             };
-            match self.io_with_append::<U, R>(fs, fd, base, len, write, position, force_append) {
+            match self.io_with_append::<U, R>(
+                fs,
+                fd,
+                base,
+                len,
+                write,
+                position,
+                force_append,
+                total == 0,
+            ) {
                 Ok(count) => {
                     total += count;
                     if count < len || total == MAX_RW_COUNT {
@@ -4863,7 +5666,13 @@ impl FileState {
             } else if let Object::Node(inode) = file.object
                 && fat::contains(inode)
             {
-                self.mount.borrow().flush(&mut *self.blocks.media()?)?;
+                self.mount.borrow().flush(&mut self.fat_media()?)?;
+            } else if let Object::Node(inode) = file.object
+                && ext2::contains(inode)
+            {
+                self.ext2_mount
+                    .borrow()
+                    .sync(&mut self.ext2_media()?, U::realtime().map(|t| t.0))?;
             }
         }
         Ok(total)
@@ -4874,14 +5683,23 @@ impl FileState {
         if file.flags & O_PATH != 0 {
             return Err(EBADF);
         }
-        if let Some(dev) = file.device
-            && self.blocks.capacity(dev).is_some()
-        {
-            return self.blocks.flush(dev);
+        if let Some(dev) = file.device {
+            if loopdev::is_loop(dev) || ramdisk::is_device(dev) {
+                return Ok(0);
+            }
+            if self.blocks.capacity(dev).is_some() {
+                return self.blocks.flush(dev);
+            }
         }
         match file.object {
             Object::Node(inode) if fat::contains(inode) => {
-                self.mount.borrow().flush(&mut *self.blocks.media()?)?;
+                self.mount.borrow().flush(&mut self.fat_media()?)?;
+                Ok(0)
+            }
+            Object::Node(inode) if ext2::contains(inode) => {
+                self.ext2_mount
+                    .borrow()
+                    .sync(&mut self.ext2_media()?, None)?;
                 Ok(0)
             }
             Object::Node(_) if file.device.is_none() => Ok(0),
@@ -4907,7 +5725,7 @@ impl FileState {
         if !meta.is_directory() {
             return Err(ENOTDIR);
         }
-        if inode >= FIRST_INODE && meta.links == 0 {
+        if (inode >= FIRST_INODE || ext2::contains(inode)) && meta.links == 0 {
             return Err(ENOENT);
         }
         let mut buffer = [0; IO_BYTES];
@@ -4948,14 +5766,28 @@ impl FileState {
         let mut next = file.offset;
         // Disk entries precede the root's mount point and then RAM entries.
         // The mount-point cookie is beyond the maximum EXT4 directory size.
-        const DEVICE_COOKIE: u64 =
-            RAM_COOKIE - (rtc::DEVICE_SLOTS + runtime::SLOTS + blocks::COUNT) as u64;
+        const DEVICE_COOKIE: u64 = RAM_COOKIE
+            - (rtc::DEVICE_SLOTS
+                + runtime::SLOTS
+                + blocks::COUNT
+                + loopdev::SLOTS
+                + ramdisk::SLOTS
+                + 3) as u64;
         const MOUNT_COOKIE: u64 = DEVICE_COOKIE - 1;
         let devices = self.overlay_entries(inode);
         if fat::contains(inode) {
             let parent = self.mounted_parent(fs, inode)?;
             next = self.mount.borrow_mut().directory(
-                &mut *self.blocks.media()?,
+                &mut self.fat_media()?,
+                inode,
+                next,
+                parent,
+                &mut emit,
+            )?;
+        } else if ext2::contains(inode) {
+            let parent = self.mounted_parent(fs, inode)?;
+            next = self.ext2_mount.borrow().directory(
+                &mut self.ext2_media()?,
                 inode,
                 next,
                 parent,
@@ -5020,7 +5852,11 @@ impl FileState {
             }
             next += 1;
         }
-        if !procfs::is_proc(inode) && !fat::contains(inode) && next >= RAM_COOKIE {
+        if !procfs::is_proc(inode)
+            && !fat::contains(inode)
+            && !ext2::contains(inode)
+            && next >= RAM_COOKIE
+        {
             for (index, child, kind, name) in self
                 .ram
                 .borrow()
@@ -5105,11 +5941,13 @@ impl FileState {
             | Object::PipeWrite(_)
             | Object::Fifo(_)
             | Object::UnixStream(_)
+            | Object::UnixSocket(_)
             | Object::FsContext
             | Object::EventFd(_)
             | Object::Epoll(_)
             | Object::TimerFd(_)
-            | Object::Inotify(_) => {
+            | Object::Inotify(_)
+            | Object::Fanotify(_) => {
                 return Err(ESPIPE);
             }
             #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -5189,7 +6027,11 @@ impl FileState {
             return Err(ESPIPE);
         }
         if fat::contains(inode) {
-            self.mount.borrow().flush(&mut *self.blocks.media()?)?;
+            self.mount.borrow().flush(&mut self.fat_media()?)?;
+        } else if ext2::contains(inode) {
+            self.ext2_mount
+                .borrow()
+                .sync(&mut self.ext2_media()?, None)?;
         }
         Ok(0)
     }
@@ -5211,12 +6053,13 @@ impl FileState {
         match file.object {
             Object::Node(inode) => self.metadata(fs, inode),
             Object::Fifo(end) => self.metadata(fs, end.inode),
-            Object::UnixStream(_) => Ok(unix::metadata(slot)),
+            Object::UnixStream(_) | Object::UnixSocket(_) => Ok(unix::metadata(slot)),
             Object::FsContext => Ok(fs_context::metadata(slot)),
             Object::EventFd(index) => Ok(eventfd::EventFds::metadata(index)),
             Object::Epoll(index) => Ok(epoll::Epolls::metadata(index)),
             Object::TimerFd(index) => Ok(timerfd::TimerFds::metadata(index)),
             Object::Inotify(index) => Ok(inotify::Inotifies::metadata(index)),
+            Object::Fanotify(index) => Ok(fanotify::Fanotifies::metadata(index)),
             Object::PipeRead(index) | Object::PipeWrite(index) => Ok(Metadata {
                 inode: PIPE_FIRST_INODE + index as u32,
                 mode: 0o010600,
@@ -5259,6 +6102,9 @@ impl FileState {
         if !meta.is_symlink() {
             return Err(EINVAL);
         }
+        if procfs::is_proc(meta.inode) && !self.proc_fresh {
+            return Err(EPROC_STALE);
+        }
         if let Some(result) = self.proc.self_target(
             meta.inode,
             self.proc_pid(),
@@ -5276,11 +6122,23 @@ impl FileState {
         if let Some((table, generation, fd)) = procfs::decode_fd_entry(meta.inode) {
             return self.proc_fd_link_target(fs, table, generation, fd, output);
         }
+        if ramdisk::is_alias(meta.inode) && !self.blocks.has_primary_part2() {
+            let target = ramdisk::alias_target();
+            if target.len() > output.len() {
+                return Err(ENAMETOOLONG);
+            }
+            output[..target.len()].copy_from_slice(target);
+            return Ok(target.len());
+        }
         if meta.size > output.len() as u64 {
             return Err(ENAMETOOLONG);
         }
         if overlay::contains(meta.inode) {
             self.overlay_link_target(fs, meta.inode, output)
+        } else if ext2::contains(meta.inode) {
+            self.ext2_mount
+                .borrow()
+                .read_link(&mut self.ext2_media()?, meta.inode, output)
         } else if meta.inode >= FIRST_INODE {
             self.ram.borrow().read(meta.inode, 0, output)
         } else {
@@ -5399,6 +6257,9 @@ impl FileState {
                 return self.overlay_check_writable(node.inode).map(|_| 0);
             }
             self.check_tmpfs_writable(node.inode)?;
+            if node.inode >= FIRST_INODE && self.ram.borrow().is_immutable(node.inode) {
+                return Err(-13); // EACCES: immutable inode
+            }
         }
         if mode & W_OK != 0 && fat::contains(node.inode) {
             if !self.mount.borrow().writable() {
@@ -5407,9 +6268,24 @@ impl FileState {
             if node.mode & 0o222 == 0 {
                 return Err(-13); // EACCES: FAT read-only attribute.
             }
+        } else if mode & W_OK != 0 && ext2::contains(node.inode) {
+            if !self.ext2_mount.borrow().writable() {
+                return Err(EROFS);
+            }
+            if self
+                .ext2_media()
+                .and_then(|mut disk| self.ext2_mount.borrow().fs_flags(&mut disk, node.inode))
+                .unwrap_or(0)
+                & ram::FS_IMMUTABLE_FL
+                != 0
+            {
+                return Err(-13); // EACCES: immutable inode
+            }
         } else if mode & W_OK != 0
             && !rtc::is_memory_device(node.inode)
             && !self.blocks.writable(node.inode)
+            && !self.loops.writable(node.inode)
+            && !(ramdisk::is_device(node.inode) && self.ramdisk.borrow().writable(node.inode))
             && node.inode < FIRST_INODE
             && (!node.is_directory() || procfs::is_proc(node.inode) || node.inode == rtc::DEV)
         {
@@ -5457,28 +6333,28 @@ impl FileState {
         {
             return Err(EINVAL);
         }
-        let mut buffer = [0; MAX_PATH];
-        let path = U::path(path, &mut buffer)?;
-        if path.is_empty() {
-            if flags & EMPTY_PATH == 0 {
-                return Err(ENOENT);
+        with_user_path::<U, _, isize>(path, |path| {
+            if path.is_empty() {
+                if flags & EMPTY_PATH == 0 {
+                    return Err(ENOENT);
+                }
+                return self.empty_path_metadata(fs, fd);
             }
-            return self.empty_path_metadata(fs, fd);
-        }
-        let base = self.base(fs, fd, path)?;
-        self.resolve_entry(
-            fs,
-            base,
-            path,
-            flags & NOFOLLOW == 0,
-            ResolveOptions {
-                access,
-                ..ResolveOptions::NONE
-            },
-            None,
-            None,
-            None,
-        )
+            let base = self.base(fs, fd, path)?;
+            self.resolve_entry(
+                fs,
+                base,
+                path,
+                flags & NOFOLLOW == 0,
+                ResolveOptions {
+                    access,
+                    ..ResolveOptions::NONE
+                },
+                None,
+                None,
+                None,
+            )
+        })
     }
 
     fn empty_path_metadata<R: ReadAt>(&self, fs: &mut Ext4<'_, R>, fd: usize) -> Result<Located> {
@@ -5486,6 +6362,22 @@ impl FileState {
             return self.located(fs, self.paths[self.fs_index].cwd);
         }
         self.fd_metadata(fs, fd)
+    }
+}
+
+fn with_user_path<U: User, T, E: From<isize>>(
+    pointer: usize,
+    f: impl FnOnce(&str) -> core::result::Result<T, E>,
+) -> core::result::Result<T, E> {
+    let mut short = [0u8; 128];
+    match U::path(pointer, &mut short) {
+        Ok(path) => f(path),
+        Err(ENAMETOOLONG) => {
+            let mut long = [0u8; MAX_PATH];
+            let path = U::path(pointer, &mut long)?;
+            f(path)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -5536,13 +6428,12 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata, device: blocks::DeviceNumber)
     Ok(0)
 }
 
-fn write_statx<U: User>(
-    ptr: usize,
+fn encode_statx(
     meta: Located,
     device: blocks::DeviceNumber,
     attributes: u64,
     attributes_mask: u64,
-) -> Result<usize> {
+) -> [u8; 256] {
     let mut bytes = [0; 256];
     bytes[136..140].copy_from_slice(&device.major.to_le_bytes());
     bytes[140..144].copy_from_slice(&device.minor.to_le_bytes());
@@ -5575,8 +6466,7 @@ fn write_statx<U: User>(
         bytes[offset..offset + 8].copy_from_slice(&seconds.to_le_bytes());
         bytes[offset + 8..offset + 12].copy_from_slice(&nanos.to_le_bytes());
     }
-    U::store(ptr, &bytes)?;
-    Ok(0)
+    bytes
 }
 
 fn errno(error: ext4::Error) -> isize {
