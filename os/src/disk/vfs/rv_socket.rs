@@ -15,10 +15,13 @@ const SO_REUSEADDR: usize = 2;
 const SO_ERROR: usize = 4;
 const SO_SNDBUF: usize = 7;
 const SO_RCVBUF: usize = 8;
+const SO_OOBINLINE: usize = 10;
 const IPPROTO_IP: usize = 0;
 const MCAST_JOIN_GROUP: usize = 42;
 const MCAST_LEAVE_GROUP: usize = 45;
 const IPPROTO_TCP: usize = 6;
+const IPPROTO_UDP: usize = 17;
+const IPPROTO_UDPLITE: usize = 136;
 const TCP_NODELAY: usize = 1;
 const SO_RCVTIMEO: usize = 20;
 const SO_SNDTIMEO: usize = 21;
@@ -28,6 +31,7 @@ const MSG_DONTWAIT: usize = 0x40;
 const MSG_NOSIGNAL: usize = 0x4000;
 const MAX_DATAGRAM: usize = 65535 - 20 - 8;
 const EAGAIN: isize = -11;
+const ENOPROTOOPT: isize = -92;
 const EOPNOTSUPP: isize = -95;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,6 +44,9 @@ enum Kind {
 pub(crate) struct SocketFile {
     id: SocketId,
     kind: Kind,
+    // Shared by dup and copied into accepted sockets. smoltcp keeps all
+    // payload inline and does not expose a separate TCP urgent byte.
+    oob_inline: bool,
     receive_timeout_us: Option<u64>,
     send_timeout_us: Option<u64>,
 }
@@ -170,18 +177,34 @@ impl SocketFile {
             let out = Output::check::<U>(ptr, size, 4)?;
             return out.store::<U>(&i32::from(tcp::nodelay(self.id)?).to_ne_bytes(), out.size);
         }
-        if level != SOL_SOCKET {
-            return Err(-92);
-        }
-        let len = match name {
-            SO_REUSEADDR | 3 | 4 | SO_SNDBUF | SO_RCVBUF | 30 | 38 | 39 => 4,
-            SO_RCVTIMEO | SO_SNDTIMEO => 16,
-            _ => return Err(-92),
+        // A foreign protocol level fails before looking at user memory.
+        // A known level with an unknown option instead yields ENOPROTOOPT.
+        let len = match (level, self.kind, name) {
+            (
+                SOL_SOCKET,
+                _,
+                SO_REUSEADDR | 3 | SO_ERROR | SO_SNDBUF | SO_RCVBUF | SO_OOBINLINE | 30 | 38 | 39,
+            ) => 4,
+            (SOL_SOCKET, _, SO_RCVTIMEO | SO_SNDTIMEO) => 16,
+            (SOL_SOCKET | IPPROTO_IP, _, _)
+            | (IPPROTO_TCP, Kind::Stream, _)
+            | (IPPROTO_UDP | IPPROTO_UDPLITE, Kind::Datagram, _) => {
+                // Only optlen is an input. An unknown option never writes optval.
+                let mut raw = [0; 4];
+                U::load(size, &mut raw)?;
+                return Err(if i32::from_ne_bytes(raw) < 0 {
+                    EINVAL
+                } else {
+                    ENOPROTOOPT
+                });
+            }
+            _ => return Err(EOPNOTSUPP),
         };
         let out = Output::check::<U>(ptr, size, len)?;
         let mut raw = [0; 16];
         if len == 4 {
             let value: i32 = match name {
+                SO_OOBINLINE => i32::from(self.oob_inline),
                 SO_REUSEADDR => i32::from(match self.kind {
                     Kind::Stream => tcp::reuse_address(self.id)?,
                     Kind::Datagram => udp::reuse_address(self.id)?,
@@ -197,7 +220,7 @@ impl SocketFile {
                         2
                     }
                 } // SO_TYPE
-                4 if self.kind == Kind::Stream => tcp::error(self.id)?,
+                SO_ERROR if self.kind == Kind::Stream => tcp::error(self.id)?,
                 30 if self.kind == Kind::Stream => i32::from(tcp::listening(self.id)),
                 38 => {
                     if self.kind == Kind::Stream {
@@ -229,6 +252,9 @@ impl SocketFile {
         ptr: usize,
         size: usize,
     ) -> Result<()> {
+        if (size as i32) < 0 {
+            return Err(EINVAL);
+        }
         if level == IPPROTO_IP && matches!(name, MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP) {
             // LP64 group_req has a u32 ifindex, four padding bytes and an
             // aligned sockaddr_storage. Validate the whole user object.
@@ -248,7 +274,8 @@ impl SocketFile {
                 Kind::Datagram => udp::membership(self.id, group, interface, join),
             };
         }
-        if (level == SOL_SOCKET && matches!(name, SO_REUSEADDR | SO_SNDBUF | SO_RCVBUF))
+        if (level == SOL_SOCKET
+            && matches!(name, SO_REUSEADDR | SO_SNDBUF | SO_RCVBUF | SO_OOBINLINE))
             || (level == IPPROTO_TCP && name == TCP_NODELAY && self.kind == Kind::Stream)
         {
             if (size as i32) < 4 {
@@ -269,6 +296,10 @@ impl SocketFile {
                 };
             }
             let enabled = value != 0;
+            if name == SO_OOBINLINE {
+                self.oob_inline = enabled;
+                return Ok(());
+            }
             return match (level, self.kind) {
                 (IPPROTO_TCP, _) => tcp::set_nodelay(self.id, enabled),
                 (_, Kind::Stream) => tcp::set_reuse_address(self.id, enabled),
@@ -276,7 +307,7 @@ impl SocketFile {
             };
         }
         if level != SOL_SOCKET || !matches!(name, SO_RCVTIMEO | SO_SNDTIMEO) {
-            return Err(-92);
+            return Err(ENOPROTOOPT);
         }
         if (size as i32) < 16 {
             return Err(EINVAL);
@@ -422,6 +453,7 @@ impl FileState {
                 Kind::Stream => tcp::open()?,
             },
             kind,
+            oob_inline: false,
             receive_timeout_us: None,
             send_timeout_us: None,
         };

@@ -37,6 +37,8 @@ const SOL_SOCKET: usize = 1;
 const REUSE: usize = 2;
 const SNDBUF: usize = 7;
 const RCVBUF: usize = 8;
+const OOBINLINE: usize = 10;
+const UDP: usize = 17;
 const TCP: usize = 6;
 const NODELAY: usize = 1;
 
@@ -141,6 +143,60 @@ fn buffer_limits() {
     }
 }
 
+fn option_arguments() {
+    let fd = socket(SOCK_STREAM);
+    let read = |value, len| sys(209, [fd, SOL_SOCKET, OOBINLINE, value, len, 0]);
+    let mut bytes = [0x55u8; 4];
+    let ptr = bytes.as_mut_ptr() as usize;
+    let mut len = 4i32;
+    let size = (&raw mut len) as usize;
+
+    expect(get(fd, SOL_SOCKET, OOBINLINE), 0, 180);
+    expect(read(0, size), -14, 181);
+    expect(read(ptr, 0), -14, 182);
+    len = -1;
+    expect(read(ptr, size), -22, 183);
+    expect(len as isize, -1, 205);
+    len = 0;
+    expect(read(0, size), 0, 184);
+    expect(len as isize, 0, 185);
+
+    let alias = sys(23, [fd, 0, 0, 0, 0, 0]);
+    if alias < 0 {
+        finish(186)
+    }
+    expect(set(alias as usize, SOL_SOCKET, OOBINLINE, -7), 0, 187);
+    close(alias as usize);
+    expect(sys(208, [fd, SOL_SOCKET, OOBINLINE, 0, 4, 0]), -14, 188);
+    expect(sys(208, [fd, SOL_SOCKET, OOBINLINE, 0, 0, 0]), -22, 189);
+    expect(get(fd, SOL_SOCKET, OOBINLINE), 1, 190);
+    len = 1;
+    expect(read(ptr, size), 0, 191);
+    if len != 1 || bytes != [1, 0x55, 0x55, 0x55] {
+        finish(192)
+    }
+
+    // Protocol dispatch precedes getsockopt's length load. A negative
+    // setsockopt length is rejected even before protocol dispatch.
+    expect(sys(209, [fd, UDP, OOBINLINE, 0, 0, 0]), -95, 206);
+    expect(sys(209, [fd, TCP, usize::MAX, 0, 0, 0]), -14, 207);
+    expect(sys(208, [fd, UDP, OOBINLINE, 0, usize::MAX, 0]), -22, 208);
+    for level in [UDP, 500] {
+        expect(get(fd, level, OOBINLINE), -95, 193);
+        expect(set(fd, level, OOBINLINE, 1), -92, 194);
+    }
+    for level in [0, SOL_SOCKET, TCP] {
+        expect(get(fd, level, usize::MAX), -92, 195);
+        expect(set(fd, level, usize::MAX, 1), -92, 196);
+    }
+    close(fd);
+    let udp = socket(SOCK_DGRAM);
+    expect(get(udp, TCP, NODELAY), -95, 197);
+    expect(get(udp, UDP, usize::MAX), -92, 198);
+    expect(get(udp, SOL_SOCKET, OOBINLINE), 0, 199);
+    close(udp);
+}
+
 fn tcp_options() {
     let a = socket(SOCK_STREAM);
     let b = socket(SOCK_STREAM);
@@ -160,6 +216,7 @@ fn tcp_options() {
     expect(set(a, SOL_SOCKET, 123456, 1), -92, 15);
     expect(get(a, TCP, NODELAY), 0, 16);
     expect(set(a, TCP, NODELAY, 1), 0, 17);
+    expect(set(a, SOL_SOCKET, OOBINLINE, 1), 0, 200);
     close(b);
     let client = socket(SOCK_STREAM);
     expect(addr_call(203, client, 23230), 0, 18);
@@ -168,6 +225,10 @@ fn tcp_options() {
         finish(19)
     }
     let accepted = incoming as usize;
+    expect(get(accepted, SOL_SOCKET, OOBINLINE), 1, 201);
+    expect(set(accepted, SOL_SOCKET, OOBINLINE, 0), 0, 202);
+    expect(get(accepted, SOL_SOCKET, OOBINLINE), 0, 203);
+    expect(get(a, SOL_SOCKET, OOBINLINE), 1, 204);
     expect(get(accepted, TCP, NODELAY), 1, 20);
     expect(get(accepted, SOL_SOCKET, REUSE), 1, 21);
     expect(set(accepted, TCP, NODELAY, 0), 0, 22);
@@ -582,6 +643,7 @@ fn interrupt_retry() {
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     privileged_bind();
+    option_arguments();
     buffer_limits();
     tcp_options();
     tcp_vectored();
