@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Freestanding LA guest on a synthetic disk. No libc or contest files.
+typedef long i64;
+typedef struct { i64 sec, ns; } Time;
+static i64 call(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
+    register i64 x0 asm("a0") = a, x1 asm("a1") = b, x2 asm("a2") = c;
+    register i64 x3 asm("a3") = d, x4 asm("a4") = e, x5 asm("a5") = f;
+    register i64 nr asm("a7") = n;
+    asm volatile("syscall 0" : "+r"(x0) : "r"(nr), "r"(x1), "r"(x2),
+                 "r"(x3), "r"(x4), "r"(x5) : "memory");
+    return x0;
+}
+#define SYS(n,a,b,c,d,e,f) call(n,(i64)(a),(i64)(b),(i64)(c),(i64)(d),(i64)(e),(i64)(f))
+#define SAY(s) SYS(64,1,s,sizeof(s)-1,0,0,0)
+static void quit(int status) {
+    SYS(93,status,0,0,0,0,0);
+    __builtin_unreachable();
+}
+#define CHECK(c) do { if (!(c)) { SAY("failed " #c "\n"); quit(1); } } while (0)
+static i64 now(int id) {
+    Time ts;
+    CHECK(SYS(113,id,&ts,0,0,0,0) == 0);
+    return ts.sec*1000000000 + ts.ns;
+}
+static Time split(i64 ns) {
+    return (Time){ns/1000000000,ns%1000000000};
+}
+static void tick(int usec) {
+    volatile i64 tx[26];
+    for (int i = 0; i < 26; i++) tx[i] = 0;
+    tx[0] = 0x4000;
+    tx[11] = usec;
+    CHECK(SYS(171,tx,0,0,0,0,0) >= 0);
+}
+static void pause_ms(int ms) {
+    Time ts = split(ms*1000000);
+    CHECK(SYS(115,1,0,&ts,0,0,0) == 0);
+}
+static void reap(i64 child) {
+    int status = -1;
+    CHECK(SYS(260,child,&status,0,0,0,0) == child && status == 0);
+}
+static int selector(void) {
+    int p[2];
+    CHECK(SYS(59,p,0,0,0,0,0) == 0);
+    i64 fd = SYS(56,-100,"/busybox",0,0,0,0);
+    CHECK(fd >= 0 && p[0] < 64);
+    i64 child = SYS(220,0x411,0,0,0,0,0); // CLONE_FILES | SIGCHLD
+    CHECK(child >= 0);
+    if (!child) {
+        pause_ms(40);
+        CHECK(SYS(24,fd,p[0],0,0,0,0) == p[0]);
+        quit(0);
+    }
+    i64 reads = 1L << p[0];
+    Time zero = {0,0};
+    CHECK(SYS(72,p[0]+1,&reads,0,0,0,0) == 1);
+    i64 a = SYS(73,0,0,&zero,0,0,0);
+    i64 b = SYS(73,0,0,&zero,0,0,0);
+    reap(child);
+    if (a == 0 && b == 0) { SAY("selector clean\n"); return 0; }
+    SAY("stale selector\n");
+    return 1;
+}
+static int absolute_wait(int futex, i64 duration) {
+    int word = 0;
+    i64 end = now(0) + duration;
+    Time ts = split(end);
+    if (futex) {
+        CHECK(SYS(98,&word,265,0,&ts,0,-1) == -110);
+    } else {
+        CHECK(SYS(115,0,1,&ts,0,0,0) == 0);
+    }
+    if (now(0) >= end) return 0;
+    if (futex) SAY("early futex\n");
+    else SAY("early sleep\n");
+    return 1;
+}
+// Jump the guest's wall clock across an already armed wait. The relative
+// CLOCK_REALTIME control must still wait for the full monotonic interval.
+static void step_during_wait(int kind) {
+    i64 child = SYS(220,17,0,0,0,0,0);
+    CHECK(child >= 0);
+    if (!child) {
+        pause_ms(40);
+        Time future = split(now(0) + 4000000000L);
+        CHECK(SYS(112,0,&future,0,0,0,0) == 0);
+        quit(0);
+    }
+    i64 start = now(1);
+    if (kind == 2) {
+        Time delay = split(200000000);
+        CHECK(SYS(115,0,0,&delay,0,0,0) == 0);
+        CHECK(now(1) - start >= 200000000);
+    } else {
+        CHECK(absolute_wait(kind, 3000000000L) == 0);
+        CHECK(now(1) - start < 2000000000L);
+    }
+    reap(child);
+}
+void _start(void) {
+    int failed = selector();
+    tick(9000);
+    failed |= absolute_wait(0, 250000000);
+    failed |= absolute_wait(1, 250000000);
+    tick(10000);
+    if (failed) quit(1);
+    for (int i = 0; i < 3; i++) step_during_wait(i);
+    SAY("LA wait checks passed\n");
+    quit(0);
+}

@@ -214,3 +214,26 @@ epoll-ltp 的 33 条创建检查通过，控制操作仍超时，不将前面的
 | kernel-rv | `f56ed12199c20d502ccbaed0658802e4dfb5cc57531539857b87adf65bba407a` |
 
 `python3 scripts/test-a-la-vm-phases.py --output "$work/vm"` 独立用户态探针通过，覆盖私有页、fork 写时复制和解除映射。LA MM 宿主测试 3 项、LTP 日志统计单元测试 3 项均通过。
+
+## 2026-12-16 · #105 评审回归
+
+基线为 `815ad24`。以下只验证评审中的三条路径，不替代前面的整组原序成绩。
+
+- LA 的 `pselect6` 若保留有等待记录，必须回到 `wait_fds` 消费该记录并恢复原状态。合成探针让子进程经共享 fd 表将管道读端替换为普通文件，要求父进程醒来后连续两次空集合零超时 `ppoll` 均返回 0。
+- 普通文件读在返回用户态前清理本次权限请求，仅内部重试保留。宿主回归让监听者允许一次读后关闭原 fd。重试应返回 EBADF，随后读 dup 应重新阻塞、生成新的 24 字节事件，并在第二次允许后读到首字节。
+- LA 的绝对实时睡眠和实时 futex 同时保留墙上时钟目标与下一次计数器唤醒时间。调速或设置时间后重新换算，到期前重新读取实时时钟。探针用 ADJ_TICK=9000 验证不会提前到期，恢复 10000 后用另一个进程向前调整客体时钟跨过截止时间，验证两种等待及时结束、相对睡眠不受影响。该操作只在一次性 QEMU 客体内执行。
+
+在独立检出中设置团队交叉工具链，`LA_JITTER_CC` 指向 LA GCC。依次执行以下命令。
+
+```sh
+make all
+sh scripts/test-la-waits.sh
+rustc --edition=2024 --test kernel/src/la_timex.rs -o /tmp/la-timex
+/tmp/la-timex
+rustc --edition=2024 --test tests/ext4_host.rs -o /tmp/la-vfs
+/tmp/la-vfs --test-threads=1
+```
+
+QEMU 9.2.1 默认时钟，合成盘探针使用 15 秒宿主看门狗。相同探针在旧内核上三轮均打印 stale selector、early sleep 和 early futex，修复后三轮均以 0 退出，每轮回收 4 个子进程。时钟单测 7/7，VFS 183/183。用例 `fanotify_closed_read_cannot_authorize_a_new_read_on_dup` 在旧代码上第二次读返回 Some(1)，修复后先得到 None。
+
+定向 LTP 使用 pre-20250615 两架构镜像的只读副本，仅保留 musl、glibc 的 LTP 入口并将脚本枚举范围收窄为 fanotify07 和 fanotify12。逐个核对盘内 ELF 与原件字节一致。四种组合分别通过 2 和 10 个子项，失败、跳过、损坏、警告均为 0，两组脚本与 QEMU 均退出 0。该结果仅代表这两个用例。

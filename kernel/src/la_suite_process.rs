@@ -91,7 +91,7 @@ enum State {
     Waiting,
     Sleeping(u64),
     ClockSleep {
-        deadline: u64,
+        deadline: clock::Deadline,
         remaining: usize,
     },
     PipeWait(u64),
@@ -111,7 +111,7 @@ enum State {
     Futex {
         key: threads::FutexKey,
         mask: u32,
-        deadline: u64,
+        deadline: clock::Deadline,
     },
     Exited(i32), // A leader that called SYS_exit while workers are still alive.
     Zombie(i32),
@@ -681,10 +681,11 @@ impl<'a> Tasks<'a> {
         self.used_slots()
             .filter_map(|slot| match self.slots[slot].state {
                 State::Sleeping(deadline)
-                | State::ClockSleep { deadline, .. }
                 | State::LeaseWait { deadline, .. }
-                | State::SignalWait { deadline, .. }
-                | State::Futex { deadline, .. } => Some(deadline),
+                | State::SignalWait { deadline, .. } => Some(deadline),
+                State::ClockSleep { deadline, .. } | State::Futex { deadline, .. } => {
+                    Some(deadline.ticks)
+                }
                 // With no alarm armed the caller still waits for a signal,
                 // up to the outer suite deadline.
                 State::SignalSuspend { .. } => Some(u64::MAX),
@@ -706,6 +707,12 @@ impl<'a> Tasks<'a> {
                 _ => 0,
             };
             let task = &mut self.slots[slot];
+            if let State::ClockSleep { deadline, .. } | State::Futex { deadline, .. } =
+                &mut task.state
+                && deadline.ticks <= now
+            {
+                deadline.refresh(now, self.timer_hz);
+            }
             let ready = match task.state {
                 State::Sleeping(end) => {
                     end <= now
@@ -714,8 +721,8 @@ impl<'a> Tasks<'a> {
                             .as_mut()
                             .is_some_and(|w| w.local_change(files))
                 }
-                State::ClockSleep { deadline: end, .. } => end <= now,
-                State::Futex { deadline, .. } if deadline <= now => {
+                State::ClockSleep { deadline, .. } => deadline.ticks <= now,
+                State::Futex { deadline, .. } if deadline.ticks <= now => {
                     task.context.regs[4] = -110isize as usize;
                     true
                 }
@@ -780,7 +787,7 @@ impl<'a> Tasks<'a> {
             // interval. Job alarms, futex and signal waits retain their timers.
             let sleeper = self.used_slots().find(|&slot| {
                 matches!(self.slots[slot].state,
-                    State::Sleeping(d) | State::ClockSleep { deadline: d, .. } if d == deadline)
+                    State::Sleeping(d) | State::ClockSleep { deadline: clock::Deadline { ticks: d, .. }, .. } if d == deadline)
             });
             let Some(_slot) = sleeper else {
                 timer::idle_until(deadline);
@@ -1335,7 +1342,8 @@ pub(super) fn run(
         let can_inline = tasks.posix.len() == 0
             && leader.shared_pending.mask == 0
             && tasks.slots[active].signals.pending.mask == 0
-            && tasks.slots[active].wait_pgid.is_none();
+            && tasks.slots[active].wait_pgid.is_none()
+            && tasks.slots[active].select_wait.is_none();
         let task = &mut tasks.slots[active];
         suite_vm::refresh(space);
         let entered_at = constant_clock::ticks();
@@ -1525,6 +1533,9 @@ pub(super) fn run(
                         .unwrap_or_else(|err| err)
                     };
                     task.complete_syscall(value);
+                    if value >= 0 {
+                        tasks.rearm_realtime();
+                    }
                     continue;
                 }
                 112 => {
@@ -1539,6 +1550,9 @@ pub(super) fn run(
                         UserMemory::load,
                     );
                     task.complete_syscall(value);
+                    if value >= 0 {
+                        tasks.rearm_realtime();
+                    }
                     continue;
                 }
                 115 => {

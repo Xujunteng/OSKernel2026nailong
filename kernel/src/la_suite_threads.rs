@@ -52,24 +52,23 @@ const WAKE_BITSET: u32 = 10;
 const PRIVATE: u32 = 128;
 const CLOCK_REALTIME: u32 = 256;
 
-/// Convert the wait to the monotonic ticks used by the LA scheduler. glibc
+/// Keep the realtime target through wakeups and futex requeues. glibc
 /// supplies an absolute timespec to WAIT_BITSET, even on the realtime clock.
-fn futex_deadline(request: usize, op: u32, hz: u64) -> Result<u64, isize> {
+fn futex_deadline(request: usize, op: u32, hz: u64) -> Result<clock::Deadline, isize> {
     use crate::linux_sleep::{read_timespec, ticks};
-
     if request == 0 {
-        return Ok(u64::MAX);
+        return Ok(clock::Deadline::counter(u64::MAX));
     }
     let time = read_timespec(request, UserMemory::load)?;
-    match op & !PRIVATE {
-        WAIT => Ok(constant_clock::ticks().saturating_add(ticks(time, hz)?)),
-        WAIT_BITSET => ticks(time, hz),
-        _ => {
-            let ns = crate::la::rtc::unix_nanoseconds().ok_or(-5isize)?;
-            let remaining = time.saturating_sub(core::time::Duration::from_nanos(ns));
-            Ok(constant_clock::ticks().saturating_add(ticks(remaining, hz)?))
-        }
+    if op & CLOCK_REALTIME != 0 {
+        return clock::Deadline::realtime(time, hz);
     }
+    let ticks = ticks(time, hz)?;
+    Ok(clock::Deadline::counter(if op & !PRIVATE == WAIT {
+        constant_clock::ticks().saturating_add(ticks)
+    } else {
+        ticks
+    }))
 }
 
 impl Tasks<'_> {
@@ -127,7 +126,7 @@ impl Tasks<'_> {
         match command {
             WAIT | WAIT_BITSET => {
                 // Linux reads the timespec before checking the mask or futex word.
-                let deadline = futex_deadline(arg4, op, hz)?;
+                let mut deadline = futex_deadline(arg4, op, hz)?;
                 if mask == 0 {
                     return Err(-22);
                 }
@@ -135,7 +134,7 @@ impl Tasks<'_> {
                 if u32::from_le_bytes(word(addr)?) != val as u32 {
                     return Err(-11);
                 }
-                if deadline <= constant_clock::ticks() {
+                if deadline.expired(constant_clock::ticks(), hz) {
                     return Err(-110);
                 }
                 let task = &mut self.slots[self.active];

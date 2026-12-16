@@ -9983,6 +9983,54 @@ fn fanotify_access_waits_for_listener_and_cancels_on_close() {
 }
 
 #[test]
+fn fanotify_closed_read_cannot_authorize_a_new_read_on_dup() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($id:expr, $a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    HostUser::store(8, b"/tmp/permission\0").unwrap();
+    HostUser::store(40, b"ab").unwrap();
+    let fd = call!(56, [cwd, 8, 0o102, 0o644, 0, 0]) as usize;
+    assert_eq!(call!(64, [fd, 40, 2, 0, 0, 0]), 2);
+    assert_eq!(call!(62, [fd, 0, 0, 0, 0, 0]), 0);
+    let dup = call!(23, [fd, 0, 0, 0, 0, 0]) as usize;
+    let fan = call!(262, [6, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(call!(263, [fan, 1, 0x20000, cwd, 8, 0]), 0);
+    f.clone_files(10, 10, 11, false, true, false).unwrap();
+    for target in [fd, dup] {
+        f.select_process(11).unwrap();
+        let read = [target, 80, 1, 0, 0, 0];
+        assert_eq!(
+            f.syscall_may_block::<HostUser, _>(&mut fs, 63, read, 11),
+            None
+        );
+        f.select_process(10).unwrap();
+        assert_eq!(call!(63, [fan, 128, 48, 0, 0, 0]), 24);
+        let event = USER.with_borrow(|m| i32::from_le_bytes(m[144..148].try_into().unwrap()));
+        HostUser::store(148, &1u32.to_le_bytes()).unwrap();
+        assert_eq!(call!(64, [fan, 144, 8, 0, 0, 0]), 8);
+        assert_eq!(call!(57, [event as usize, 0, 0, 0, 0, 0]), 0);
+        if target == fd {
+            assert_eq!(call!(57, [fd, 0, 0, 0, 0, 0]), 0);
+        }
+        f.select_process(11).unwrap();
+        assert_eq!(
+            f.syscall_may_block::<HostUser, _>(&mut fs, 63, read, 11),
+            Some(if target == fd { -9 } else { 1 })
+        );
+    }
+    USER.with_borrow(|m| assert_eq!(m[80], b'a'));
+}
+
+#[test]
 fn fanotify_readv_needs_every_group_once_and_cancel_removes_waits() {
     use vfs::User;
     let mut image = sample();
