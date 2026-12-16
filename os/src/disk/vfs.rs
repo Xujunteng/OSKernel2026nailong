@@ -106,6 +106,8 @@ pub(crate) mod select;
 mod socket_io;
 #[path = "vfs/statfs.rs"]
 mod statfs;
+#[path = "vfs/sysv_sem.rs"]
+mod sysv_sem;
 #[path = "vfs/times.rs"]
 mod times;
 #[path = "vfs/unix.rs"]
@@ -741,6 +743,7 @@ pub(crate) struct FileState {
     contexts: alloc::vec::Vec<fs_context::FsContext>,
     eventfds: eventfd::EventFds,
     epolls: RefCell<epoll::Epolls>,
+    semaphores: sysv_sem::Namespace,
     timerfds: timerfd::TimerFds,
     inotifies: inotify::Inotifies,
     fanotifies: fanotify::Fanotifies,
@@ -797,6 +800,7 @@ impl FileState {
             contexts: alloc::vec::Vec::new(),
             eventfds: eventfd::EventFds::new(),
             epolls: RefCell::new(epoll::Epolls::new()),
+            semaphores: sysv_sem::Namespace::new(),
             timerfds: timerfd::TimerFds::new(),
             inotifies: inotify::Inotifies::new(),
             fanotifies: fanotify::Fanotifies::new(),
@@ -1157,6 +1161,7 @@ impl FileState {
         self.contexts.clear();
         self.eventfds.reset();
         self.epolls.get_mut().reset();
+        self.semaphores = sysv_sem::Namespace::new();
         self.timerfds.reset();
         self.inotifies.reset();
         self.fanotifies.reset();
@@ -1351,6 +1356,7 @@ impl FileState {
                 | 88
                 | 97
                 | 166
+                | 190..=193
                 | 198..=212
                 | 213
                 | 223
@@ -1745,6 +1751,7 @@ impl FileState {
                     core::mem::replace(&mut self.paths[self.fs_index].umask, a as u16 & 0o777);
                 Ok(usize::from(prior))
             }
+            190..=193 => self.semaphore_call::<U>(id, args),
             198 => self.new_unix_socket::<U>(a as u32, b as u32 as usize, c as u32),
             199 => self.socket_pair::<U>(a as u32, b as u32 as usize, c as u32, d),
             200..=212 | 242 | 243 | 269 => {
