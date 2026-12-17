@@ -415,7 +415,9 @@ fn install_segment(page: &mut [core::mem::MaybeUninit<u8>], prefix: usize, file:
     let (head, rest) = page.split_at_mut(prefix);
     let (body, tail) = rest.split_at_mut(file.len());
     head.fill(core::mem::MaybeUninit::new(0));
-    body.write_copy_of_slice(file);
+    for (dst, &src) in body.iter_mut().zip(file) {
+        dst.write(src);
+    }
     tail.fill(core::mem::MaybeUninit::new(0));
 }
 

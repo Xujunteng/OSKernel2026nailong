@@ -39,6 +39,8 @@ __alltraps:
     csrr t2, sscratch
     sd t2, 2*8(sp)
     .if {disk_fp}
+    .option push
+    .option arch, +f, +d
     # FS=Off makes FP instructions illegal, including reading fcsr.
     li t2, 0x6000
     and t2, t2, t0
@@ -51,6 +53,7 @@ __alltraps:
     frcsr t2
     sw t2, 69*8(sp)
 1:
+    .option pop
     .endif
     # load kernel_satp into t0
     ld t0, 34*8(sp)
@@ -78,6 +81,8 @@ __restore:
     csrw sstatus, t0
     csrw sepc, t1
     .if {disk_fp}
+    .option push
+    .option arch, +f, +d
     li t2, 0x6000
     and t2, t2, t0
     beqz t2, 2f
@@ -90,6 +95,7 @@ __restore:
     fscsr t2
     csrw sstatus, t0
 2:
+    .option pop
     .endif
     # Restore the user registers, including tp; sp is restored last.
     ld x1, 1*8(sp)

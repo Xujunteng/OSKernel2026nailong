@@ -8,8 +8,10 @@ _start:
     # Uncached instruction/data access suffices for this single-hart probe.
     ori $t0, $zero, 8
     csrwr $t0, 0x0
-    # Rust's LP64D ABI may use floating-point registers.
-    ori $t0, $zero, 1
+    # Enable scalar FPU (FPE, bit 0) and LSX (SXE, bit 1): Rust's LP64D ABI
+    # and nightly-2025-05-20's prebuilt loongarch64-unknown-none core/alloc
+    # may execute floating-point or LSX instructions in kernel mode.
+    ori $t0, $zero, 3
     csrwr $t0, 0x2
     la.local $sp, boot_stack_top
     # One aligned entry for all general exceptions (ECFG.VS=0, IRQs off).
