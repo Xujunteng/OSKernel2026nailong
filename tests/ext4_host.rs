@@ -8782,6 +8782,61 @@ fn stage44_backing() {
 }
 
 #[test]
+fn madvise_remove_retires_only_punched_pins_after_close() {
+    use vfs::{FileInvalidation, User};
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($id:expr, $args:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $id, $args)
+        };
+    }
+    HostUser::store(32, b"/tmp/adv\0").unwrap();
+    let fd = call!(56, [cwd, 32, 0o102, 0o600, 0, 0]) as usize;
+    HostUser::store(64, b"x").unwrap();
+    for offset in [0, 4096, 8192] {
+        assert_eq!(call!(68, [fd, 64, 1, offset, 0, 0]), 1);
+    }
+    let ro = call!(56, [cwd, 32, 0, 0, 0, 0]) as usize;
+    let read_only = files.map_source(&mut fs, ro, true, false).unwrap();
+    let shared = files.map_source(&mut fs, fd, true, true).unwrap();
+    let private = files.map_source(&mut fs, fd, false, true).unwrap();
+    let first = shared.pin_page(0, |_, _, _| unreachable!()).unwrap();
+    let middle = shared.pin_page(4096, |_, _, _| unreachable!()).unwrap();
+    let alias = read_only.pin_page(4096, |_, _, _| unreachable!()).unwrap();
+    let last = shared.pin_page(8192, |_, _, _| unreachable!()).unwrap();
+    assert_eq!(call!(57, [fd, 0, 0, 0, 0, 0]), 0);
+    for bad in [&private, &read_only] {
+        assert_eq!(files.remove_mapped::<HostUser>(bad, 4096, 4096), Err(-13));
+    }
+    let removed = FileInvalidation::Removed;
+    assert!(!removed.matches(&shared, 4096, Some(middle)));
+    files.remove_mapped::<HostUser>(&shared, 4096, 4096).unwrap();
+    assert!(removed.matches(&shared, 4096, Some(middle)));
+    assert!(removed.matches(&read_only, 4096, Some(alias)));
+    assert!(!removed.matches(&private, 4096, None)); // private COW frame
+    assert!(!removed.matches(&shared, 0, Some(first)));
+    assert!(!removed.matches(&shared, 8192, Some(last)));
+    assert_eq!(shared.size(), 8193);
+    assert_eq!(call!(62, [ro, 0, 4, 0, 0, 0]), 4096); // SEEK_HOLE
+    for (offset, expected) in [(0, b'x'), (4096, 0), (8192, b'x')] {
+        assert_eq!(call!(67, [ro, 96, 1, offset, 0, 0]), 1);
+        USER.with_borrow(|buf| assert_eq!(buf[96], expected));
+    }
+    for page in [first, middle, last] {
+        shared.release_page(page);
+    }
+    read_only.release_page(alias);
+    for source in [shared, read_only, private] {
+        files.release_mapping(&source);
+    }
+    assert_eq!(call!(57, [ro, 0, 0, 0, 0, 0]), 0);
+}
+
+#[test]
 fn stage44_lifetime() {
     use vfs::User;
     let mut image = sample();

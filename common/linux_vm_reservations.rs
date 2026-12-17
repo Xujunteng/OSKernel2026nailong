@@ -36,6 +36,7 @@ struct Span {
     // RV keeps private leaves (including COW data) across PROT_NONE.
     activated: bool,
     shared_file: bool,
+    fork_flags: u8,
 }
 
 impl Span {
@@ -45,6 +46,7 @@ impl Span {
         prot: 0,
         activated: false,
         shared_file: false,
+        fork_flags: 0,
     };
 
     fn bytes(self) -> Range<usize> {
@@ -69,17 +71,53 @@ impl Reservations {
         self.len = 0;
     }
 
-    #[cfg(any(target_arch = "loongarch64", all(test, not(target_arch = "riscv64"))))]
     pub(super) fn copy_live(&mut self, source: &Self) {
-        self.spans[..source.len].copy_from_slice(source.used());
-        self.len = source.len;
+        self.len = 0;
+        for &span in source.used() {
+            if span.fork_flags & super::madvise::OMIT == 0 {
+                self.spans[self.len] = span;
+                self.len += 1;
+            }
+        }
     }
 
     fn used(&self) -> &[Span] {
         &self.spans[..self.len]
     }
 
-    fn find(&self, addr: usize) -> Option<&Span> {
+    pub(super) fn all_file_kind(&self, range: &Range<usize>, file: bool) -> bool {
+        self.used().iter().all(|s| {
+            let bytes = s.bytes();
+            range.end <= bytes.start || range.start >= bytes.end || s.shared_file == file
+        })
+    }
+
+    pub(super) fn covers(&self, range: &Range<usize>) -> bool {
+        let mut cursor = range.start;
+        for span in self.used() {
+            let bytes = span.bytes();
+            if cursor < bytes.start {
+                break;
+            }
+            if cursor < bytes.end {
+                cursor = bytes.end;
+                if cursor >= range.end {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn prot(&self, addr: usize) -> Option<u8> {
+        self.span(addr).map(|s| s.prot)
+    }
+
+    pub(super) fn fork_flags(&self, addr: usize) -> u8 {
+        self.span(addr).map_or(0, |s| s.fork_flags)
+    }
+
+    fn span(&self, addr: usize) -> Option<&Span> {
         if !(START..END).contains(&addr) {
             return None;
         }
@@ -88,12 +126,8 @@ impl Reservations {
         self.used().get(i).filter(|s| s.first <= page)
     }
 
-    pub(super) fn prot(&self, addr: usize) -> Option<u8> {
-        self.find(addr).map(|s| s.prot)
-    }
-
     pub(super) fn shared_file(&self, addr: usize) -> bool {
-        self.find(addr).is_some_and(|s| s.shared_file)
+        self.span(addr).is_some_and(|s| s.shared_file)
     }
 
     #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
@@ -119,6 +153,7 @@ impl Reservations {
                 && prev.prot == span.prot
                 && prev.activated == span.activated
                 && prev.shared_file == span.shared_file
+                && prev.fork_flags == span.fork_flags
             {
                 prev.end = span.end;
                 return Ok(());
@@ -163,17 +198,26 @@ impl Reservations {
                     Change::Map {
                         no_replace: true, ..
                     } => return Err(EEXIST),
-                    Change::Protect(prot) => {
+                    Change::Protect(_) | Change::Advise { .. } => {
                         if left != covered {
                             return Err(ENOMEM);
                         }
-                        next.push(Span {
+                        let mut middle = Span {
                             first: left,
                             end: right,
-                            prot,
-                            activated: s.activated || (prot != 0 && !s.shared_file),
-                            shared_file: s.shared_file,
-                        })?;
+                            ..s
+                        };
+                        match change {
+                            Change::Protect(prot) => {
+                                middle.prot = prot;
+                                middle.activated |= prot != 0 && !s.shared_file;
+                            }
+                            Change::Advise { mask, value } => {
+                                middle.fork_flags = (s.fork_flags & !mask) | value;
+                            }
+                            _ => unreachable!(),
+                        }
+                        next.push(middle)?;
                         covered = right;
                     }
                     _ => {}
@@ -181,7 +225,7 @@ impl Reservations {
             }
         }
         match change {
-            Change::Protect(_) if covered != end => return Err(ENOMEM),
+            Change::Protect(_) | Change::Advise { .. } if covered != end => return Err(ENOMEM),
             Change::Map {
                 prot, shared_file, ..
             } => next.push(Span {
@@ -190,6 +234,7 @@ impl Reservations {
                 prot,
                 activated: prot != 0 && !shared_file,
                 shared_file,
+                fork_flags: 0,
             })?,
             _ => {}
         }
@@ -227,6 +272,10 @@ pub(super) enum Change {
         shared_file: bool,
     },
     Protect(u8),
+    Advise {
+        mask: u8,
+        value: u8,
+    },
     Unmap,
 }
 

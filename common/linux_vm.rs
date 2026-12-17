@@ -5,6 +5,8 @@
 
 use core::ops::Range;
 
+#[path = "linux_madvise.rs"]
+pub(crate) mod madvise;
 #[path = "linux_vm_reservations.rs"]
 mod reservations;
 use reservations::{Change, Reservations};
@@ -119,6 +121,7 @@ pub struct VmLayout {
     base: usize,
     program_break: usize,
     reservations: Reservations,
+    has_omissions: bool,
     // Every mmap page before this cursor is occupied. It equals limit when full.
     first_free: usize,
     limit: usize,
@@ -139,6 +142,7 @@ impl VmLayout {
             base,
             program_break: base,
             reservations: Reservations::EMPTY,
+            has_omissions: false,
             first_free: HEAP_PAGES,
             limit: PAGES,
             #[cfg(not(target_arch = "riscv64"))]
@@ -167,6 +171,7 @@ impl VmLayout {
         self.first_free = HEAP_PAGES;
         self.limit = PAGES;
         self.reservations.clear();
+        self.has_omissions = false;
     }
 
     #[cfg(any(target_arch = "loongarch64", all(test, not(target_arch = "riscv64"))))]
@@ -182,6 +187,8 @@ impl VmLayout {
         child.first_free = self.first_free;
         child.limit = self.limit;
         child.reservations.copy_live(&self.reservations);
+        child.has_omissions = self.has_omissions;
+        child.omit_child_pages(end);
     }
 
     fn ensure_metadata(&mut self, end: usize) -> Result<(), isize> {
@@ -206,8 +213,10 @@ impl VmLayout {
         child.ensure_metadata(self.pages.len())?;
         child.pages.copy_from_slice(&self.pages);
         child.program_break = self.program_break;
-        child.reservations = self.reservations;
+        child.reservations.copy_live(&self.reservations);
         child.first_free = self.first_free;
+        child.has_omissions = self.has_omissions;
+        child.omit_child_pages(self.pages.len());
         Ok(child)
     }
 

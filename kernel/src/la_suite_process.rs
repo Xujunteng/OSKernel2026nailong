@@ -2021,8 +2021,14 @@ pub(super) fn run(
                     task.complete_syscall(suite_vm::shm::syscall(id, args, tgid, space, fs));
                     continue;
                 }
-                214 | 215 | 222 | 226..=229 => {
-                    task.complete_syscall(suite_vm::syscall(id, args, space, fs));
+                214 | 215 | 222 | 226..=229 | 233 => {
+                    let result = suite_vm::syscall(id, args, space, fs);
+                    if id == 233 && args[2] as i32 == 9 {
+                        // MADV_REMOVE can affect aliases in parked address spaces.
+                        tasks.parked = None;
+                        suite_vm::invalidate_file(crate::vfs::FileInvalidation::Removed, space);
+                    }
+                    task.complete_syscall(result);
                     continue;
                 }
                 220 => match tasks.fork(args, next_pid, fs.descriptors) {
@@ -2157,7 +2163,10 @@ pub(super) fn run(
                         if let Some((file, first)) = fs.descriptors.take_file_truncation() {
                             // Truncation may revoke an inactive file leaf.
                             tasks.parked = None;
-                            suite_vm::invalidate_file(file, first, space);
+                            suite_vm::invalidate_file(
+                                crate::vfs::FileInvalidation::Truncate(file, first),
+                                space,
+                            );
                         }
                         while let Some(sig) = fs.descriptors.take_pending_signal() {
                             match (sig.target, sig.si_fd) {

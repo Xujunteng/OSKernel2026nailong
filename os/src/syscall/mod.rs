@@ -133,11 +133,19 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         179 => crate::disk::sysinfo(args[0]),
         194 => crate::mm::sysv_shm::get(args[0] as i32, args[1], args[2]),
         195 => crate::mm::sysv_shm::control(args[0] as i32, args[1], args[2]),
-        196 | 197 | 214 | 215 | 222 | 226..=229 => crate::task::current_task()
-            .expect("suite task")
-            .inner_exclusive_access()
-            .memory_set
-            .linux_vm_syscall(id, args),
+        196 | 197 | 214 | 215 | 222 | 226..=229 | 233 => {
+            let result = crate::task::current_task()
+                .expect("suite task")
+                .inner_exclusive_access()
+                .memory_set
+                .linux_vm_syscall(id, args);
+            // MADV_REMOVE may span several files. Drop the current VM borrow
+            // before revoking pins, including after a partially completed call.
+            if id == 233 && args[2] as i32 == 9 {
+                crate::task::disk_suite::invalidate_file(crate::disk::FileInvalidation::Removed);
+            }
+            result
+        }
         SYSCALL_FORK => crate::task::disk_suite::clone_process(args),
         SYSCALL_EXEC | 281 => match crate::task::disk_suite::execve(id, args) {
             // The caller's continuation was replaced. Enter the pristine

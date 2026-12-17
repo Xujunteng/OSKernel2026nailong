@@ -26,8 +26,8 @@ pub(crate) use rv_vfs::{
 pub(crate) use vfs::memory::MemoryPages;
 #[cfg(feature = "disk-suite")]
 pub(crate) use vfs::{
-    ExecIdentity, FileIdentity, FilePage, FileState, MAX_FDS, MAX_FILE_TABLES, MapObject,
-    PROC_PID_MAX, ProcMaps, ProcStat,
+    ExecIdentity, FileIdentity, FileInvalidation, FilePage, FileState, MAX_FDS, MAX_FILE_TABLES,
+    MapObject, PROC_PID_MAX, ProcMaps, ProcStat,
 };
 
 use crate::sync::UPSafeCell;

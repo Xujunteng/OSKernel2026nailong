@@ -392,7 +392,9 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                 ))
             })?;
         if let Some((file, first)) = truncation {
-            crate::task::disk_suite::invalidate_file(file, first);
+            crate::task::disk_suite::invalidate_file(super::FileInvalidation::Truncate(
+                file, first,
+            ));
         }
         deliver_pending_signals();
         notify_pipe_change(before, after);
@@ -692,6 +694,12 @@ pub(crate) fn load_user_bytes(address: usize, output: &mut [u8]) -> Result<(), i
 pub(crate) struct MappedNode(pub(crate) MappingSource);
 
 impl MappedNode {
+    pub(crate) fn remove(&self, offset: usize, len: usize) -> Result<(), isize> {
+        FILES
+            .exclusive_access()
+            .remove_mapped::<UserMemory>(&self.0, offset, len)
+    }
+
     pub(crate) fn open(fd: usize, shared: bool, prot: u8) -> Result<Self, isize> {
         with_files(|files, fs| files.map_source_prot(fs, fd, shared, prot).map(Self))
     }

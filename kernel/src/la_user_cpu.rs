@@ -492,6 +492,26 @@ fn resolve_stack_fault(address: usize, ecode: usize, space: &mut AddressSpace<'_
     install_stack_leaf(address & !(PAGE_SIZE - 1), required, space)
 }
 
+#[cfg(feature = "la-suite")]
+fn discard_stack(
+    range: core::ops::Range<usize>,
+    space: &mut AddressSpace<'_>,
+) -> Result<(), isize> {
+    if !stack_contains(range.start) || !stack_contains(range.end - 1) {
+        return Err(-22); // No reload source for ELF image pages.
+    }
+    image_pool::forget_copy();
+    space.unmap_user_range(range.clone());
+    let backing = active_view();
+    for va in range.step_by(PAGE_SIZE) {
+        let index = (IMAGE_BYTES + va - STACK_BASE) / PAGE_SIZE;
+        // SAFETY: the range is wholly in this stopped group's stack. Both
+        // user access and kernel copies zero the page on its next use.
+        unsafe { (*backing.flags)[index] &= !STACK_RESIDENT };
+    }
+    Ok(())
+}
+
 /// Return None when the address belongs to the brk/mmap backend.
 #[cfg(feature = "la-suite")]
 fn mprotect_image(

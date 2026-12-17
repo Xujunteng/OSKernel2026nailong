@@ -59,7 +59,7 @@ mod loopdev;
 #[path = "vfs/mapping.rs"]
 mod mapping;
 #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
-pub(crate) use mapping::{FileIdentity, MappingSource};
+pub(crate) use mapping::{FileIdentity, FileInvalidation, MappingSource};
 #[path = "vfs/maps.rs"]
 mod maps;
 #[path = "vfs/memory.rs"]

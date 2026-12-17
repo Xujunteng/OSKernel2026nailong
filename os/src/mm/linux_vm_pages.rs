@@ -697,7 +697,12 @@ impl GuestVm {
             .iter()
             .filter(|p| p.prot != 0)
             .map(|p| p.addr);
-        for addr in self.private_addresses().chain(present) {
+        let private = self
+            .stack
+            .clone()
+            .step_by(PAGE)
+            .chain(layout.private_anon_addresses());
+        for addr in private.chain(present) {
             let table = addr / (PAGE * (PAGE / size_of::<usize>()));
             if previous != Some(table) {
                 child
@@ -707,14 +712,13 @@ impl GuestVm {
             }
         }
         for parent in &self.pages.entries {
+            let Some(prot) = layout.page_prot(parent.addr) else {
+                continue; // MADV_DONTFORK
+            };
             let backing = match &parent.backing {
                 Backing::File(page) => Backing::File(page.inherit(parent.prot & 2 != 0)?),
                 backing => backing.retain_shared(),
             };
-            let prot = self
-                .layout
-                .page_prot(parent.addr)
-                .expect("reserved Linux VM page");
             let page = UserPage {
                 addr: parent.addr,
                 backing,
@@ -723,14 +727,34 @@ impl GuestVm {
             page.map(child);
             pages.push(page);
         }
-        for addr in self.private_addresses() {
-            parent_table.fork_private(VirtAddr::from(addr).floor(), child);
+        for addr in self
+            .stack
+            .clone()
+            .step_by(PAGE)
+            .chain(layout.private_anon_addresses())
+        {
+            let vpn = VirtAddr::from(addr).floor();
+            if layout.wipe_on_fork(addr) {
+                child.map_private_zero(
+                    vpn,
+                    layout.page_prot(addr).expect("inherited anonymous page"),
+                );
+            } else {
+                parent_table.fork_private(vpn, child);
+            }
         }
-        attachments.extend(self.attachments.iter().map(|mapping| {
-            mapping.as_ref().map(|m| ShmMapping {
-                address: m.address,
-                _handle: m._handle.inherit(child_pid),
-            })
+        attachments.extend(self.attachments.iter().enumerate().map(|(slot, mapping)| {
+            mapping
+                .as_ref()
+                .filter(|_| {
+                    pages.iter().any(
+                        |p| matches!(p.backing, Backing::Sysv { slot: owner, .. } if owner == slot),
+                    )
+                })
+                .map(|m| ShmMapping {
+                    address: m.address,
+                    _handle: m._handle.inherit(child_pid),
+                })
         }));
         Ok(Self {
             stack: self.stack.clone(),
@@ -744,14 +768,20 @@ impl GuestVm {
         })
     }
 
-    pub(super) fn invalidate_file(&self, table: &mut PageTable, identity: u64, first: usize) {
+    pub(super) fn invalidate_file(
+        &self,
+        table: &mut PageTable,
+        change: crate::disk::FileInvalidation,
+    ) {
         for entry in &self.pages.entries {
             if let Backing::File(file) = &entry.backing {
                 let page = file;
-                if page.offset >= first
-                    && page.file.0.identity() == FileIdentity::Ram(identity)
-                    && page.ppn().is_some()
-                {
+                let pin = match page.resident.exclusive_access().as_ref() {
+                    Some(FileResidence::Shared(pin)) => Some(*pin),
+                    Some(FileResidence::Private(_)) => None,
+                    None => continue,
+                };
+                if change.matches(&page.file.0, page.offset, pin) {
                     entry.unmap(table);
                     page.release_resident();
                     // Keep the mapping and its lock reservation. A future
@@ -969,7 +999,118 @@ impl GuestVm {
         Ok(())
     }
 
+    fn advise(&mut self, table: &mut PageTable, args: [usize; 6]) -> Result<(), isize> {
+        use super::linux_vm::madvise::Advice;
+        let action = self.layout.madvise(
+            args,
+            super::USER_END,
+            |range| !self.pages.locked_indices(range).is_empty(),
+            |addr| {
+                table
+                    .translate(VirtAddr::from(addr).floor())
+                    .is_some_and(|pte| pte.flags().contains(PTEFlags::U))
+            },
+        )?;
+        match action {
+            Advice::Done => {}
+            Advice::Prefetch(range) => {
+                // Anonymous reads already use present zero leaves. Avoid
+                // writable prefaults here: they would break private COW.
+                for page in &self.pages.entries {
+                    if range.contains(&page.addr)
+                        && page.prot & 1 != 0
+                        && matches!(page.backing, Backing::File(_))
+                    {
+                        table.resolve_file(VirtAddr::from(page.addr).floor(), PTEFlags::R);
+                    }
+                }
+            }
+            Advice::Discard(range) => {
+                if self.layout.page_prot(range.start).is_none()
+                    && !(self.stack.contains(&range.start) && range.end <= self.stack.end)
+                {
+                    return Err(-22); // No reload source for the ELF image.
+                }
+                for addr in range.clone().step_by(PAGE) {
+                    let vpn = VirtAddr::from(addr).floor();
+                    if table.private_resident(vpn) {
+                        let prot = self
+                            .layout
+                            .page_prot(addr)
+                            .unwrap_or_else(|| super::memory_set::image_prot(table, addr));
+                        table.unmap_private(vpn);
+                        table.map_private_zero(vpn, prot);
+                    }
+                }
+                for entry in self
+                    .pages
+                    .entries
+                    .iter()
+                    .filter(|p| range.contains(&p.addr))
+                {
+                    // Shared anonymous and SysV frames are the backing store.
+                    // File leaves can instead drop their cache pin or private
+                    // snapshot and refault from the original inode and offset.
+                    if let Backing::File(file) = &entry.backing {
+                        entry.unmap(table);
+                        if let FileSlot::Text(pages, index) = file
+                            && pages[*index]
+                                .users
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                                > 1
+                        {
+                            // Other tasks can still have valid translations
+                            // into this immutable descriptor's resident page.
+                            if entry.prot != 0 {
+                                table.defer_file(
+                                    VirtAddr::from(entry.addr).floor(),
+                                    file,
+                                    leaf_flags(entry.prot),
+                                );
+                            }
+                        } else {
+                            file.release_resident();
+                            entry.map(table);
+                        }
+                    }
+                }
+            }
+            Advice::Remove(range) => {
+                let mut entries = Vec::new();
+                entries
+                    .try_reserve_exact(range.len() / PAGE)
+                    .map_err(|_| ENOMEM)?;
+                for page in self
+                    .pages
+                    .entries
+                    .iter()
+                    .filter(|p| range.contains(&p.addr))
+                {
+                    let Backing::File(file) = &page.backing else {
+                        return Err(-22);
+                    };
+                    entries.push((page.addr, file));
+                }
+                entries.sort_unstable_by_key(|entry| entry.0);
+                let mut i = 0;
+                while i < entries.len() {
+                    let file = entries[i].1;
+                    let mut j = i + 1;
+                    while j < entries.len() && Arc::ptr_eq(&entries[j].1.file, &file.file) {
+                        j += 1;
+                    }
+                    file.file.remove(file.offset, (j - i) * PAGE)?;
+                    i = j;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn syscall(&mut self, table: &mut PageTable, id: usize, args: [usize; 6]) -> isize {
+        if id == 233 {
+            return self.advise(table, args).map_or_else(|e| e, |()| 0);
+        }
         if id == 227 {
             return sync_mapped_range(
                 args,

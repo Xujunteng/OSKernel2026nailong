@@ -212,7 +212,7 @@ impl TaskAddressSpace {
     }
 
     #[cfg(feature = "disk-suite")]
-    pub(crate) fn invalidate_file(&self, identity: u64, first: usize) {
+    pub(crate) fn invalidate_file(&self, change: crate::disk::FileInvalidation) {
         if let Some(memory) = &self.memory {
             let mut memory = memory.exclusive_access();
             let MemorySet {
@@ -221,7 +221,7 @@ impl TaskAddressSpace {
                 ..
             } = &mut *memory;
             if let Some(vm) = guest_vm {
-                vm.invalidate_file(page_table, identity, first);
+                vm.invalidate_file(page_table, change);
             }
         }
     }

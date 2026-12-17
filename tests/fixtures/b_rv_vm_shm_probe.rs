@@ -578,6 +578,105 @@ fn shared_futex_identity() {
     check(sys(215, [gate, PAGE, 0, 0, 0, 0]) == 0, 72);
 }
 
+// Inspect contents and access after the syscall. A successful return alone
+// cannot prove COW isolation, zero-fill, or file and shared alias coherence.
+fn advice() {
+    let advise = |addr, len, op| sys(233, [addr, len, op, 0, 0, 0]);
+    let anon = sys(222, [0, 4 * PAGE, 3, PRIVATE_ANON, usize::MAX, 0]);
+    let shared = sys(222, [0, PAGE, 3, 0x21, usize::MAX, 0]);
+    check(anon > 0 && shared > 0, 151);
+    let (a, shared) = (anon as usize, shared as usize);
+    let (b, c, d) = (a + PAGE, a + 2 * PAGE, a + 3 * PAGE);
+    for (page, value) in [(a, 11), (b, 22), (c, 33), (d, 44), (shared, 55)] {
+        write_word(page, value);
+    }
+    check(
+        advise(a + 1, PAGE, 0) == -22 && advise(a, 0, 1234) == -22,
+        152,
+    );
+    check(
+        sys(228, [a, PAGE, 0, 0, 0, 0]) == 0 && advise(a, PAGE, 4) == -22,
+        153,
+    );
+    check(sys(229, [a, PAGE, 0, 0, 0, 0]) == 0, 154);
+    check(
+        advise(shared, PAGE, 18) == -22 && advise(shared, PAGE, 8) == -22,
+        155,
+    );
+    check(advise(shared, PAGE, 4) == 0 && read_word(shared) == 55, 156);
+    check(advise(a, 2 * PAGE, 18) == 0 && advise(b, 1, 19) == 0, 157);
+    check(advise(c, 0, 18) == 0 && advise(d, 1, 10) == 0, 158);
+    let child = sys(220, [SIGCHLD, 0, 0, 0, 0, 0]);
+    if child == 0 {
+        check(
+            read_word(a) == 0 && read_word(b) == 22 && read_word(c) == 33,
+            159,
+        );
+        check(advise(d, 1, 0) == -12, 160);
+        write_word(a, 77);
+        protect(c, 0);
+        check(
+            advise(c, 1, 4) == 0 && sys(163, [7, c, 0, 0, 0, 0]) == -14,
+            161,
+        );
+        protect(c, 3);
+        check(read_word(c) == 0, 162);
+        write_word(c, 88);
+        let grandchild = sys(220, [SIGCHLD, 0, 0, 0, 0, 0]);
+        if grandchild == 0 {
+            check(read_word(a) == 0 && read_word(c) == 88, 163);
+            write_word(shared, 66);
+            finish(0);
+        }
+        wait_child(grandchild);
+        check(read_word(a) == 77, 164);
+        finish(0);
+    }
+    wait_child(child);
+    check(
+        read_word(a) == 11 && read_word(c) == 33 && read_word(d) == 44 && read_word(shared) == 66,
+        165,
+    );
+    check(advise(b, PAGE + 1, 4) == 0, 166);
+    check(
+        read_word(a) == 11 && read_word(b) == 0 && read_word(c) == 0 && read_word(d) == 44,
+        167,
+    );
+    check(sys(215, [a, 4 * PAGE, 0, 0, 0, 0]) == 0, 168);
+    check(sys(215, [shared, PAGE, 0, 0, 0, 0]) == 0, 169);
+
+    let path = c"/tmp/adv-file".as_ptr() as usize;
+    let fd = sys(56, [(-100isize) as usize, path, 0o102, 0o600, 0, 0]);
+    check(
+        fd >= 0 && sys(46, [fd as usize, PAGE, 0, 0, 0, 0]) == 0,
+        170,
+    );
+    let map = |flags| sys(222, [0, PAGE, 3, flags, fd as usize, 0]);
+    let (file, alias, private) = (map(1), map(1), map(2));
+    check(file > 0 && alias > 0 && private > 0, 171);
+    check(sys(57, [fd as usize, 0, 0, 0, 0, 0]) == 0, 172);
+    let (file, alias, private) = (file as usize, alias as usize, private as usize);
+    write_word(file, 90);
+    write_word(private, 91);
+    check(
+        advise(private, PAGE, 4) == 0 && read_word(private) == 90,
+        173,
+    );
+    check(advise(file, PAGE, 4) == 0 && read_word(alias) == 90, 174);
+    write_word(private, 92);
+    check(
+        advise(private, PAGE, 9) == -13 && advise(file, PAGE, 9) == 0,
+        175,
+    );
+    check(
+        read_word(alias) == 0 && read_word(file) == 0 && read_word(private) == 92,
+        176,
+    );
+    for addr in [file, alias, private] {
+        check(sys(215, [addr, PAGE, 0, 0, 0, 0]) == 0, 177);
+    }
+}
+
 fn exec_attachment() {
     let id = segment();
     let child = sys(220, [SIGCHLD, 0, 0, 0, 0, 0]);
@@ -632,6 +731,7 @@ extern "C" fn run(stack: *const usize) -> ! {
     #[cfg(target_arch = "riscv64")]
     image_fork();
     inherited_text();
+    advice();
     prefault_anonymous();
     sparse_reuse();
     large_reservations();

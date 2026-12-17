@@ -2566,6 +2566,11 @@ impl Ram {
         self.pin(page.inode, page.slot);
     }
 
+    pub(super) fn retired(&self, page: FilePage) -> bool {
+        self.generation == page.generation
+            && self.pool.slots[usize::from(page.slot)].owner == Owner::Retired
+    }
+
     pub(super) fn release(&mut self, page: FilePage) -> Option<u32> {
         if page.generation != self.generation {
             return None;
