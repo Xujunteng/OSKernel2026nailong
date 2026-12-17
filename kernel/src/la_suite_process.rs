@@ -67,6 +67,17 @@ fn resident(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
     }
 }
 
+fn resident_io_buf(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
+    if let Some(p) = resident(ptr, len, write) {
+        return Some(p);
+    }
+    if len == 0 {
+        return None;
+    }
+    let (p, avail) = suite_vm::resident_chunk(ptr, write)?;
+    (len <= avail).then_some(p)
+}
+
 const SIGCHLD: usize = 17;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
@@ -1390,11 +1401,9 @@ pub(super) fn run(
                         call @ (63 | 64) => {
                             let [fd, ptr, len] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
                             let write = call == 64;
-                            let data = resident(ptr, len, !write)?;
+                            let data = resident_io_buf(ptr, len, !write)?;
                             let buf = core::slice::from_raw_parts_mut(data, len);
-                            fs.descriptors
-                                .resident_device_io(fd, buf, write)
-                                .then_some(len)
+                            fs.descriptors.resident_io::<UserMemory>(fd, buf, write)
                         }
                         _ => None,
                     }

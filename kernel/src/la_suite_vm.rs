@@ -1279,3 +1279,32 @@ pub(super) fn chunk(va: usize, write: bool) -> Option<(*mut u8, usize)> {
         Some((unsafe { backing.as_ptr().add(offset) }, PAGE - offset))
     })
 }
+
+/// Non-mutating lookup for an already-resident user page in the active VM.
+/// Never allocates frames, splits COW pages, or edits hardware page tables.
+pub(super) fn resident_chunk(va: usize, write: bool) -> Option<(*mut u8, usize)> {
+    with_vm(|vm| {
+        let task = vm.active;
+        let prot = vm.layouts[task].page_prot(va)?;
+        let required = if write { 2 } else { 1 };
+        if prot & required == 0 {
+            return None;
+        }
+        let offset = va % PAGE;
+        let index = va.checked_sub(BASE)? / PAGE;
+        let backing = vm.pages[task].get(index);
+        let ok = match backing {
+            Backing::Anon(id) => !write || vm.refs.users(id) == 1,
+            Backing::Zero | Backing::Shared(_) | Backing::Shm(_, _) | Backing::ResidentFile(_) => {
+                !write
+            }
+            Backing::Empty | Backing::PendingFile(_) => false,
+        };
+        if !ok {
+            return None;
+        }
+        let ptr = backing.address(&vm.refs)?;
+        // SAFETY: page_prot succeeded and the offset is strictly within this page.
+        Some((unsafe { ptr.as_ptr().add(offset) }, PAGE - offset))
+    })
+}

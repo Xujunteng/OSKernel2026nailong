@@ -363,6 +363,19 @@ impl<'a> AddressSpace<'a> {
         self.user_leaf(va).is_ok()
     }
 
+    /// True when `pc` is 4-byte aligned and backed by a valid, executable user leaf.
+    #[cfg(feature = "la-suite")]
+    pub(super) fn is_user_executable(&self, pc: usize) -> bool {
+        if pc & 3 != 0 {
+            return false;
+        }
+        let Ok((table, index)) = self.leaf_index(pc & !PAGE_MASK) else {
+            return false;
+        };
+        let pte = self.tables[table].0[index];
+        pte & (PTE_VALID_USER | PTE_NX) == PTE_VALID_USER
+    }
+
     /// Change permissions while the address space is inactive; PLV3 resume
     /// flushes the TLB before using the tables again.
     #[allow(dead_code)] // Also used by future B address-space callers.

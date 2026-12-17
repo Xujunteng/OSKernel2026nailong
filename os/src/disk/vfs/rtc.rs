@@ -83,6 +83,88 @@ impl FileState {
         true
     }
 
+    /// Fast inline read/write on an already-validated single resident user page.
+    /// Handles `/dev/null`, `/dev/zero`, and ordinary regular RAM files when no
+    /// watchers, special open flags, or RLIMIT_FSIZE/permission edge cases apply.
+    /// Returns `None` to fall back to full VFS dispatch on any edge case.
+    #[cfg(any(target_arch = "loongarch64", test))]
+    pub(crate) fn resident_io<U: super::User>(
+        &mut self,
+        fd: usize,
+        buf: &mut [u8],
+        write: bool,
+    ) -> Option<usize> {
+        use super::{FIRST_INODE, IO_BYTES, O_APPEND, O_ASYNC, O_DIRECT, O_PATH, O_SYNC, Object};
+        if self.resident_device_io(fd, buf, write) {
+            return Some(buf.len());
+        }
+        if buf.is_empty() || buf.len() > IO_BYTES {
+            return None;
+        }
+        let (slot, file) = self.open_file(fd).ok()?;
+        let Object::Node(inode) = file.object else {
+            return None;
+        };
+        if file.device.is_some()
+            || inode < FIRST_INODE
+            || file.flags & (O_PATH | O_ASYNC | O_DIRECT | O_SYNC) != 0
+            || self.inotifies.has_watches()
+            || self.fanotifies.has_marks()
+            || self.dnotifies.has_watches()
+        {
+            return None;
+        }
+        let acc = file.flags & 3;
+        if write {
+            if !matches!(acc, 1 | 2)
+                || self.check_mount_write(file.mount).is_err()
+                || self.check_tmpfs_writable(inode).is_err()
+            {
+                return None;
+            }
+            let size = self.ram.borrow().regular_size(inode).ok()?;
+            let position = if file.flags & O_APPEND != 0 {
+                size
+            } else {
+                file.offset
+            };
+            let fsize = U::fsize_limit();
+            if fsize != usize::MAX && position.saturating_add(buf.len() as u64) > fsize as u64 {
+                return None;
+            }
+            self.ram
+                .borrow()
+                .write_preflight(inode, position, buf.len(), false)
+                .ok()?;
+            let moved = {
+                let mut ram = self.ram.borrow_mut();
+                let moved = ram.write(inode, position, buf).ok()?;
+                if moved != 0 {
+                    ram.touch_times(inode, true, true, U::realtime());
+                }
+                moved
+            };
+            if moved != 0 {
+                self.files[slot].as_mut().expect("open description").offset =
+                    position + moved as u64;
+            }
+            Some(moved)
+        } else {
+            if !matches!(acc, 0 | 2) {
+                return None;
+            }
+            let _ = self.ram.borrow().regular_size(inode).ok()?;
+            let position = file.offset;
+            let moved = self.ram.borrow().read(inode, position, buf).ok()?;
+            self.file_accessed::<U>(file, inode, false);
+            if moved != 0 {
+                self.files[slot].as_mut().expect("open description").offset =
+                    position + moved as u64;
+            }
+            Some(moved)
+        }
+    }
+
     pub(super) fn open_device(&self, node: Metadata, number: (u32, u32)) -> Result<u32> {
         if node.mode & 0xf000 == 0x6000 {
             return self

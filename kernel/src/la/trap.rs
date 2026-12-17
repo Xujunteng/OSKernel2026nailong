@@ -125,12 +125,22 @@ pub(crate) unsafe fn resume_with(
     static LAST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     #[cfg(feature = "la-suite")]
     static NEXT_PC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    #[cfg(feature = "la-suite")]
+    static RETAINED_TIMER: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
     unsafe {
         #[cfg(feature = "la-suite")]
-        if space.needs_flush(LAST.swap(space.root(), core::sync::atomic::Ordering::Relaxed))
-            || context.pc != NEXT_PC.load(core::sync::atomic::Ordering::Relaxed)
         {
-            asm!("dbar 0", "invtlb 0, $zero, $zero", options(nostack));
+            let expected_pc = NEXT_PC.swap(0, core::sync::atomic::Ordering::Relaxed);
+            let from_timer = RETAINED_TIMER.swap(false, core::sync::atomic::Ordering::Relaxed);
+            let same_clean_root =
+                !space.needs_flush(LAST.swap(space.root(), core::sync::atomic::Ordering::Relaxed));
+            let retain = same_clean_root
+                && (context.pc == expected_pc
+                    || (from_timer && space.is_user_executable(context.pc)));
+            if !retain {
+                asm!("dbar 0", "invtlb 0, $zero, $zero", options(nostack));
+            }
         }
         asm!("csrwr {root}, 0x19", "dbar 0", "ibar 0",
             root = inout(reg) space.root() => _, options(nostack));
@@ -146,7 +156,7 @@ pub(crate) unsafe fn resume_with(
         // PLV3 intervals as user CPU time and retain the last trap verbatim.
         if ticks.is_some() && !cfg!(feature = "la-nx-guard") {
             let mut elapsed = 0u64;
-            for _ in 0..32 {
+            for _ in 0..64 {
                 if context.plv != 3
                     || (context.estat >> 16) & 63 != 11
                     || context.estat & super::timer::IRQ != 0
@@ -202,8 +212,9 @@ pub(crate) unsafe fn resume_with(
             super::timer::stop();
         }
         asm!("csrwr $zero, 0x19", options(nostack));
-        // Restrict reuse to ordinary file and metadata operations.
-        // In particular restore a cold TLB on signal setup and return:
+        // Restrict reuse to ordinary file/metadata operations and timer
+        // preemptions on an unmodified executable user page. Restore a cold
+        // TLB on faults, signal setup/return, and non-executable targets:
         // QEMU 9.2.1 can recurse on a hot fetch from an NX data page.
         if cfg!(feature = "la-suite")
             && !cfg!(feature = "la-nx-guard")
@@ -216,6 +227,14 @@ pub(crate) unsafe fn resume_with(
                 context.pc.wrapping_add(4),
                 core::sync::atomic::Ordering::Relaxed,
             );
+        } else if cfg!(feature = "la-suite")
+            && !cfg!(feature = "la-nx-guard")
+            && context.plv == 3
+            && (context.estat >> 16) & 63 == 0
+            && context.estat & super::timer::IRQ != 0
+        {
+            #[cfg(feature = "la-suite")]
+            RETAINED_TIMER.store(true, core::sync::atomic::Ordering::Relaxed);
         } else {
             asm!("invtlb 0, $zero, $zero", options(nostack));
         }
