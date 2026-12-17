@@ -68,10 +68,23 @@ pub(super) fn idle_until(deadline: usize) {
 pub(super) fn run_next() -> bool {
     #[cfg(feature = "disk-suite")]
     super::disk_suite::itimer::expire();
-    let mut processor = PROCESSOR.exclusive_access();
     let Some(task) = fetch_task() else {
         return false;
     };
+    dispatch(task, false);
+    true
+}
+
+/// As for run_next, but the sole ordinary sleeper already owns the
+/// next alarm. Keep the same post-dispatch outcome and reaping path.
+#[cfg(feature = "disk-suite")]
+pub(super) fn run_prepared(task: Arc<TaskControlBlock>) -> bool {
+    dispatch(task, true);
+    true
+}
+
+fn dispatch(task: Arc<TaskControlBlock>, _alarm_prepared: bool) {
+    let mut processor = PROCESSOR.exclusive_access();
     let idle_task_cx_ptr = processor.get_idle_task_cx_ptr();
     let mut task_inner = task.inner_exclusive_access();
     let next_task_cx_ptr = &task_inner.task_cx as *const TaskContext;
@@ -91,7 +104,9 @@ pub(super) fn run_next() -> bool {
     let slice_armed = processor.slice_armed;
     drop(processor);
     #[cfg(feature = "disk-suite")]
-    arm_dispatch_timer(slice_armed, priority);
+    if !_alarm_prepared {
+        arm_dispatch_timer(slice_armed, priority);
+    }
     #[cfg(not(feature = "disk-suite"))]
     {
         let slice_end = crate::timer::slice_deadline();
@@ -101,7 +116,6 @@ pub(super) fn run_next() -> bool {
     }
     // The processor keeps the next task alive until control reaches its stack.
     unsafe { __switch(idle_task_cx_ptr, next_task_cx_ptr) };
-    true
 }
 
 #[cfg(feature = "disk-suite")]

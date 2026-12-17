@@ -154,18 +154,25 @@ pub(crate) fn sleep(clock: i32, flags: usize, request: usize, remaining: usize) 
         _ => return -22,
     }
     let absolute = flags & TIMER_ABSTIME != 0;
-    let timeout = match (absolute, clock) {
-        (false, _) => Timeout::Relative,
-        (true, REALTIME) => Timeout::AbsoluteRealtime,
-        (true, _) => Timeout::AbsoluteMonotonic,
-    };
-    let start = timer::get_time();
+    // charge_user_until recorded this ecall's entry, before copying the
+    // timespec. Do not restart a relative wait after argument validation.
+    let start = current_task()
+        .unwrap()
+        .inner_exclusive_access()
+        .cpu_interval_start as usize;
     let hz = timer::frequency() as u64;
-    let mut deadline = match timeout.deadline(request) {
+    let end = if !absolute {
+        linux_sleep::deadline(request, start as u64, hz, disk::load_user_bytes)
+            .map(|ticks| SleepDeadline::counter(ticks as usize))
+    } else if clock == REALTIME {
+        Timeout::AbsoluteRealtime.deadline(request)
+    } else {
+        Timeout::AbsoluteMonotonic.deadline(request)
+    };
+    let mut deadline = match end {
         Ok(end) => end,
         Err(errno) => return errno,
     };
-    #[cfg(feature = "ltp-target-timeout")]
     if !absolute {
         deadline.relative_start = start;
     }

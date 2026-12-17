@@ -1314,6 +1314,48 @@ impl<'a> Tasks<'a> {
         })
     }
 
+    fn queue_signal(&mut self, [pid, signal, address, ..]: [usize; 6]) -> Result<(), isize> {
+        let pid = pid as i32;
+        let signal = signal as u32 as usize;
+        let info = SignalInfo::from_user(signal, address, UserMemory::load)?;
+        let sender = &self.slots[self.active];
+        // Only the calling thread can send itself a reserved si_code.
+        if (info.code >= 0 || info.code == -6) && pid != sender.id.pid as i32 {
+            return Err(-1);
+        }
+        // Unlike kill, PID 0 and negative PIDs never select a process group.
+        if pid <= 0 {
+            return Err(-3);
+        }
+        if pid == 1 {
+            return self.kill_with_info(pid, signal, info);
+        }
+        let target = self
+            .slots
+            .iter()
+            .find(|t| t.state != State::Free && t.id.pid == pid as usize)
+            .ok_or(-3isize)?;
+        validate_kill(signal)?;
+        let group = target.group;
+        let uid = sender.credentials.uid;
+        let dest = target.credentials.uid;
+        // Check the actual credentials, never the caller-controlled si_uid.
+        let allowed = group == sender.group
+            || [uid.real, uid.effective]
+                .iter()
+                .any(|id| *id == dest.real || *id == dest.saved)
+            || sender
+                .credentials
+                .capable(crate::linux_credentials::CAP_KILL)
+            || (signal == SIGCONT as usize
+                && self.slots[sender.group].sid == self.slots[group].sid);
+        if !allowed {
+            return Err(-1);
+        }
+        // A worker TID is valid, but the event belongs to its process.
+        self.kill_with_info(self.slots[group].id.pid as i32, signal, info)
+    }
+
     fn kill(&mut self, selector: i32, signal: usize) -> Result<(), isize> {
         let sender = self.slots[self.active].group;
         let info = SignalInfo::process(self.slots[sender].id.pid);
@@ -1821,8 +1863,9 @@ pub(super) fn run(
                         continue;
                     }
                 }
-                129..=131 | 134 | 135 => {
+                129..=131 | 134 | 135 | 138 => {
                     let result = match id {
+                        138 => tasks.queue_signal(args).map_or_else(|errno| errno, |()| 0),
                         129 => tasks
                             .kill(args[0] as i32, args[1] as u32 as usize)
                             .map_or_else(|errno| errno, |()| 0),

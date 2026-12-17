@@ -57,6 +57,12 @@ impl Context {
         }
     }
 
+    /// Counter sampled by the trap entry before saving the user registers.
+    #[cfg(feature = "la-suite")]
+    pub(crate) fn trap_ticks(&self) -> u64 {
+        self.user_leave
+    }
+
     #[cfg(feature = "la-suite")]
     pub fn last_user_ticks(&self) -> u64 {
         self.user_leave.wrapping_sub(self.user_enter)
@@ -224,14 +230,16 @@ unsafe fn enter(
             context.user_enter = context.user_enter.wrapping_sub(elapsed);
         }
         asm!("csrwr $zero, 0x19", options(nostack));
-        // Restrict reuse to ordinary file and metadata operations.
+        // Like file calls, nanosleep and clock_nanosleep normally resume
+        // at pc + 4. IDLE by itself does not invalidate user translations.
+        // Re-entry still checks root, mapping changes and continuation PC.
         // In particular restore a cold TLB on signal setup and return:
         // QEMU 9.2.1 can recurse on a hot fetch from an NX data page.
         if cfg!(feature = "la-suite")
             && !cfg!(feature = "la-nx-guard")
             && context.plv == 3
             && (context.estat >> 16) & 63 == 11
-            && matches!(context.regs[11], 35..=38 | 45..=49 | 56..=71 | 78..=83 | 285 | 291)
+            && matches!(context.regs[11], 35..=38 | 45..=49 | 56..=71 | 78..=83 | 101 | 115 | 285 | 291)
         {
             #[cfg(feature = "la-suite")]
             NEXT_PC.store(

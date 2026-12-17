@@ -2,7 +2,7 @@
 ENTRY(_start)
 PHDRS { load PT_LOAD FILEHDR PHDRS FLAGS(7); }
 SECTIONS {
-    . = 0x10000 + SIZEOF_HEADERS;
+    . = (DEFINED(probe_base) ? probe_base : 0x10000) + SIZEOF_HEADERS;
     .text : { *(.text .text.*) } :load
     .rodata : { *(.rodata .rodata.*) *(.srodata .srodata.*) } :load
     .data : { *(.data .data.*) *(.sdata .sdata.*) *(.got .got.*) } :load

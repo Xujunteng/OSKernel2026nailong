@@ -29,6 +29,27 @@ static void busy_peer(void) {
     CHECK(now(1) - start >= 20000000);
     SAY(ARCH " busy peer and idle wake passed\n");
 }
+// Alternate both relative sleep ABIs. Reap immediately after a timed wake
+// and verify that the next sleeper still receives its own one-shot.
+static void idle_turns(void) {
+    for (int round = 0; round < 2; ++round) {
+        i64 child = SYS(220,17,0,0,0,0,0);
+        CHECK(child >= 0);
+        if (!child) {
+            for (int i = 0; i < 48; ++i) {
+                i64 ns = 1000000L + (i % 4)*250000L;
+                Time ts = split(ns);
+                i64 start = now(1);
+                i64 rc = (i & 1) ? SYS(101,&ts,0,0,0,0,0) : SYS(115,1,0,&ts,0,0,0);
+                CHECK(rc == 0 && now(1) - start >= ns);
+            }
+            pause_ms(2);
+            quit(0);
+        }
+        reap(child);
+    }
+    SAY(ARCH " relative sleep and reap passed\n");
+}
 static int selector(void) {
     int p[2];
     CHECK(SYS(59,p,0,0,0,0,0) == 0);
@@ -148,6 +169,7 @@ static void wall_offset(void) {
 }
 void _start(void) {
     busy_peer();
+    idle_turns();
     int failed = selector();
     tick(9000);
     failed |= absolute_wait(0, 250000000);
