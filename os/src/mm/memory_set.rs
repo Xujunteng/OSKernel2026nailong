@@ -237,16 +237,17 @@ impl TaskAddressSpace {
     }
 
     pub(crate) fn recycle_data_pages(&mut self) {
-        if let Some(memory) = self.memory.take() {
-            #[cfg(feature = "disk-suite")]
-            if self.trap_address != TRAP_CONTEXT {
-                memory
-                    .exclusive_access()
-                    .remove_area_with_start_vpn(VirtAddr::from(self.trap_address).floor());
-            }
-            if Arc::strong_count(&memory) == 1 {
-                memory.exclusive_access().recycle_data_pages();
-            }
+        let Some(memory) = self.memory.take() else {
+            return;
+        };
+        #[cfg(feature = "disk-suite")]
+        if self.trap_address != TRAP_CONTEXT {
+            memory
+                .exclusive_access()
+                .remove_area_with_start_vpn(VirtAddr::from(self.trap_address).floor());
+        }
+        if Arc::strong_count(&memory) == 1 {
+            memory.exclusive_access().recycle_data_pages();
         }
     }
 }

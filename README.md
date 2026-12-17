@@ -16,7 +16,7 @@ B分支新增可选的真实磁盘首题：C只读VirtIO/EXT4接入ch5，加载p
 ```bash
 git clone https://github.com/Xujunteng/OSKernel2026nailong.git
 cd OSKernel2026nailong
-rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --target riscv64gc-unknown-none-elf,loongarch64-unknown-none
+rustup toolchain install nightly-2025-05-20 --profile minimal --component rustfmt,clippy --target riscv64gc-unknown-none-elf,loongarch64-unknown-none
 python3 scripts/setup_ubuntu.py
 make all
 make check

@@ -92,7 +92,7 @@ pub(crate) fn init(dtb_pa: usize, _hart_id: usize) {
         .or_else(|| cpus.iter().next().map(|cpu| cpu.timebase_frequency()))
         .expect("missing timebase-frequency in device tree") as usize;
     CLOCK_FREQ.store(clock_freq, Ordering::Relaxed);
-    info!("CLOCK_FREQ from device tree: {}", clock_freq);
+    info!("CLOCK_FREQ from device tree: {clock_freq}");
 }
 
 /// End of the physical page pool and its kernel identity mapping.

@@ -1,5 +1,4 @@
 [toolchain]
-channel = "1.99.1"
+channel = "nightly-2025-05-20"
 profile = "minimal"
-components = ["rustfmt", "clippy"]
 targets = ["riscv64gc-unknown-none-elf", "loongarch64-unknown-none"]

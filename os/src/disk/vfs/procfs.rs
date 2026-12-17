@@ -765,9 +765,9 @@ impl Processes {
             b"mountinfo" if has_table_pid(pid) => Ok(parent + MOUNTINFO),
             b"cgroup" if has_table_pid(pid) => Ok(parent + PID_CGROUP),
             b"stat" | b"status" | b"cmdline"
-                if let Ok(task) = self.task(pid)
-                    && task.stat.state != 0
-                    && (name != b"cmdline" || self.has_cmdline(task)) =>
+                if self.task(pid).is_ok_and(|task| {
+                    task.stat.state != 0 && (name != b"cmdline" || self.has_cmdline(task))
+                }) =>
             {
                 Ok(parent
                     + match name {

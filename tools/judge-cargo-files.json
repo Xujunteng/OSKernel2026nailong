@@ -1,6 +1,6 @@
 {
   "configs": {
-    ".cargo/config.toml": "[build]\ntarget = \"loongarch64-unknown-none\"\n\n[target.loongarch64-unknown-none]\nrustflags = [\"-C\", \"link-arg=-Tkernel/linker-loongarch64.ld\", \"-C\", \"force-frame-pointers=yes\"]\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.vendored-sources]\ndirectory = \"vendor\"\n",
+    ".cargo/config.toml": "[build]\ntarget = \"loongarch64-unknown-none\"\n\n[target.loongarch64-unknown-none]\nrustflags = [\"-C\", \"link-arg=-Tkernel/linker-loongarch64.ld\", \"-C\", \"force-frame-pointers=yes\", \"-C\", \"target-feature=-lsx,-lasx\"]\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.vendored-sources]\ndirectory = \"vendor\"\n",
     "os/.cargo/config.toml": "[build]\ntarget = \"riscv64gc-unknown-none-elf\"\n\n[target.riscv64gc-unknown-none-elf]\nrustflags = [\n    \"-Clink-arg=-Tsrc/linker-qemu.ld\", \"-Cforce-frame-pointers=yes\"\n]\n",
     "user/.cargo/config.toml": "[build]\ntarget = \"riscv64gc-unknown-none-elf\"\n\n[target.riscv64gc-unknown-none-elf]\nrustflags = [\n    \"-Clink-args=-Tsrc/linker.ld\", \"-Cforce-frame-pointers=yes\"\n]\n"
   },
