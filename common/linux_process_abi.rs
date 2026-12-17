@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux user ABI shared by the RISC-V and LoongArch disk-suite processes.
 
-pub(crate) fn release(machine: &[u8]) -> (&'static [u8], &'static [u8]) {
+pub const UTS_VERSION: &[u8] = b"Nailong 0.1.0";
+
+/// Single source of truth for each architecture's Linux compatibility release
+/// and `/boot/config-<release>` filename.
+pub const fn release(machine: &[u8]) -> (&'static [u8], &'static [u8]) {
     macro_rules! version {
         ($release:literal) => {
             ($release.as_bytes(), concat!("config-", $release).as_bytes())
@@ -14,6 +18,15 @@ pub(crate) fn release(machine: &[u8]) -> (&'static [u8], &'static [u8]) {
     }
 }
 
+pub const CURRENT_MACHINE: &[u8] = if cfg!(target_arch = "loongarch64") {
+    b"loongarch64"
+} else {
+    b"riscv64"
+};
+
+pub const CURRENT_RELEASE: &[u8] = release(CURRENT_MACHINE).0;
+pub const CURRENT_BOOT_CONFIG: &[u8] = release(CURRENT_MACHINE).1;
+
 const UTS_FIELD_LEN: usize = 65;
 
 /// Encode Linux new_utsname as six separately NUL-terminated byte arrays.
@@ -23,7 +36,7 @@ pub fn utsname(machine: &[u8]) -> [u8; 6 * UTS_FIELD_LEN] {
     // version in the version field, separate from the compatibility release.
     let (release, _) = release(machine);
     let version: &[u8] = match machine {
-        b"riscv64" | b"loongarch64" => b"Nailong 0.1.0",
+        b"riscv64" | b"loongarch64" => UTS_VERSION,
         _ => b"Nailong",
     };
     let fields: [&[u8]; 6] = [b"Linux", b"nailong", release, version, machine, b"(none)"];

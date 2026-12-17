@@ -4,7 +4,7 @@ use super::super::{AT_FDCWD, EFAULT, ENOENT, Ext4, Located, MAX_PATH, ReadAt, Re
 use super::super::{
     EINVAL, ENOMEM, FileState, O_CLOEXEC, O_PATH, Object, OpenName, PathRef, Result, User,
 };
-use super::{Instance, MS_NOATIME, MS_NODIRATIME, MS_RELATIME, MS_STRICTATIME, Propagation};
+use super::{Instance, MS_NOATIME, MS_NODIRATIME, MS_RELATIME, MS_STRICTATIME};
 
 const ATIME: u64 = 0x70;
 const NOSYMFOLLOW: u64 = 0x200000;
@@ -75,7 +75,10 @@ impl FileState {
         self.detached_descriptor::<U>(
             Instance {
                 id: self.next_mount_id,
-                propagation: Propagation::Private,
+                ns: 0,
+                peer_group: 0,
+                master_group: 0,
+                unbindable: false,
                 fs_root: root,
                 root,
                 bind: false,
@@ -196,7 +199,7 @@ impl FileState {
         if super::procfs::is_proc(src.inode) || !(src.is_directory() || src.is_file()) {
             return Err(-95);
         }
-        let instance = self.clone_instance(src, name, DETACHED, OpenName::EMPTY)?;
+        let instance = self.clone_instance(src, name, DETACHED, OpenName::EMPTY, 0)?;
         self.detached_descriptor::<U>(instance, cloexec)
     }
 }
@@ -204,7 +207,7 @@ impl FileState {
 struct AttributeChange {
     clear: usize,
     set: usize,
-    private: bool,
+    propagation: usize,
 }
 
 impl AttributeChange {
@@ -237,12 +240,13 @@ impl AttributeChange {
         if (set | clear) & !ATTR_MASK != 0 {
             return Err(EINVAL);
         }
-        if propagation != 0 && propagation != super::MS_PRIVATE as u64 {
-            return Err(if matches!(propagation, 0x20000 | 0x80000 | 0x100000) {
-                -95
-            } else {
-                EINVAL
-            });
+        if propagation != 0
+            && !matches!(
+                propagation as usize,
+                super::MS_PRIVATE | super::MS_SHARED | super::MS_SLAVE | super::MS_UNBINDABLE
+            )
+        {
+            return Err(EINVAL);
         }
         // Atime is a field. RELATIME is encoded as zero, so changing it
         // requires clearing the entire field before applying the new value.
@@ -260,7 +264,7 @@ impl AttributeChange {
         Ok(Self {
             clear: remove,
             set: insert,
-            private: propagation != 0,
+            propagation: propagation as usize,
         })
     }
 }
@@ -285,17 +289,16 @@ impl FileState {
             flags & EMPTY_PATH != 0,
             flags & NOFOLLOW == 0,
         )?;
-        if self.instance_at_root(node.path()).is_none() {
-            if node.path() == super::super::ROOT_PATH || node.inode == super::procfs::ROOT {
-                if change.set | change.clear != 0 {
-                    return Err(-95);
-                }
-                return self.set_private(node.path(), flags & RECURSIVE != 0);
-            }
+        let recursive = flags & RECURSIVE != 0;
+        let Some(target_inst) = self.instance_at_root(node.path()) else {
             return Err(EINVAL);
+        };
+        if (target_inst.is_ns_root() || target_inst.is_proc_base())
+            && (change.set | change.clear != 0)
+        {
+            return Err(-95);
         }
-        let applies =
-            |id| id == node.mount || flags & RECURSIVE != 0 && self.in_subtree(id, node.mount);
+        let applies = |id| id == node.mount || recursive && self.in_subtree(id, node.mount);
         let mut updates = alloc::vec::Vec::new();
         for (index, m) in self
             .instances
@@ -303,6 +306,9 @@ impl FileState {
             .enumerate()
             .filter(|(_, m)| applies(m.id))
         {
+            if m.is_ns_root() || m.is_proc_base() {
+                continue;
+            }
             let flags = (m.flags & !change.clear) | change.set;
             self.validate_mount_flags(m, flags)?;
             updates.try_reserve(1).map_err(|_| ENOMEM)?;
@@ -310,9 +316,9 @@ impl FileState {
         }
         for (index, flags) in updates {
             self.instances[index].flags = flags;
-            if change.private {
-                self.instances[index].propagation = Propagation::Private;
-            }
+        }
+        if change.propagation != 0 {
+            self.set_propagation(node.path(), change.propagation, recursive)?;
         }
         Ok(0)
     }

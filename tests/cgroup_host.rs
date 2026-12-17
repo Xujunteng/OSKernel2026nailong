@@ -296,7 +296,7 @@ fn namespace_path_and_migration_scope_outlive_the_opener() {
         t.mkdir("/tmp/cg/a/sub");
         t.v.fork_process(11, 12).unwrap();
         assert_eq!(t.write("/tmp/cg/a/cgroup.procs", "0"), 1);
-        t.v.clone_process_files(11, 11, 13, true, false, false)
+        t.v.clone_process_files(11, 11, 13, true, false, false, false)
             .unwrap();
         t.v.cgroup_new_namespace(13).unwrap();
         t.v.select_process(13).unwrap();

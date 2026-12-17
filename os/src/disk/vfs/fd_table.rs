@@ -16,6 +16,7 @@ pub(super) struct TaskFiles {
     pub(super) groups: [u32; super::cgroup::SLOTS],
     fs: usize,
     table: usize,
+    pub(super) mnt_ns: u32,
 }
 
 impl TaskFiles {
@@ -25,6 +26,7 @@ impl TaskFiles {
         groups: [0; super::cgroup::SLOTS],
         fs: 0,
         table: 0,
+        mnt_ns: 0,
     };
 }
 
@@ -52,6 +54,7 @@ impl FileState {
         self.task_end = 1;
         self.current = 0;
         self.tasks[0].tid = UNBOUND_PID;
+        self.tasks[0].mnt_ns = 1;
         for table in &mut self.tables {
             if table.users != 0 {
                 table.entries.reset();
@@ -151,11 +154,35 @@ impl FileState {
         Ok(())
     }
 
+    pub(super) fn unshare_fs(&mut self) -> Result<()> {
+        let old = self.fs_index;
+        if self.paths[old].users <= 1 {
+            return Ok(());
+        }
+        let slot = self
+            .paths
+            .iter()
+            .position(|p| p.users == 0)
+            .ok_or(-11isize)?;
+        self.paths[slot] = super::FsPaths {
+            users: 1,
+            ..self.paths[old]
+        };
+        self.paths[old].users -= 1;
+        self.tasks[self.current].fs = slot;
+        if self.tasks[self.current].tid == self.processes[self.active].pid {
+            self.processes[self.active].fs = slot;
+        }
+        self.fs_index = slot;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn fork_process(&mut self, parent: usize, child: usize) -> Result<()> {
         self.clone_files(parent, parent, child, false, false, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn clone_process_files(
         &mut self,
         parent: usize,
@@ -164,7 +191,11 @@ impl FileState {
         share_files: bool,
         share_fs: bool,
         new_net: bool,
+        new_mnt: bool,
     ) -> Result<()> {
+        if new_mnt && share_fs {
+            return Err(EINVAL);
+        }
         // Reserve before mutating descriptor or directory reference counts.
         let net = if new_net {
             Some(self.free_network()?)
@@ -180,6 +211,34 @@ impl FileState {
                 .find(|p| p.pid == child)
                 .expect("new process");
             slot.net = net;
+        }
+        if new_mnt {
+            let parent_ns = self.tasks[self.current].mnt_ns.max(1);
+            let (new_ns, id_map) = match self.clone_mount_ns(parent_ns) {
+                Ok(res) => res,
+                Err(error) => {
+                    self.exit_process(child);
+                    return Err(error);
+                }
+            };
+            let remap = |mount: u32| {
+                id_map
+                    .iter()
+                    .find(|&&(old, _)| old == mount)
+                    .map_or(mount, |&(_, new)| new)
+            };
+            let proc_slot = self
+                .processes
+                .iter()
+                .position(|p| p.pid == child)
+                .expect("new process");
+            let fs_slot = self.processes[proc_slot].fs;
+            self.paths[fs_slot].cwd.mount = remap(self.paths[fs_slot].cwd.mount);
+            self.paths[fs_slot].root.mount = remap(self.paths[fs_slot].root.mount);
+            self.processes[proc_slot].mnt_ns = new_ns;
+            if let Some(task_slot) = self.tasks.iter_mut().find(|t| t.tid == child) {
+                task_slot.mnt_ns = new_ns;
+            }
         }
         Ok(())
     }
@@ -236,6 +295,7 @@ impl FileState {
                 ..self.paths[self.fs_index]
             };
         }
+        let parent_ns = self.tasks[self.current].mnt_ns.max(1);
         if !thread {
             self.processes[process] = ProcessFiles {
                 pid: child_tid,
@@ -243,6 +303,7 @@ impl FileState {
                 cgroup_ns: self.processes[self.active].cgroup_ns,
                 net: self.processes[self.active].net,
                 fs,
+                mnt_ns: parent_ns,
             };
             self.proc
                 .inherit_executable(self.active, process, child_tid);
@@ -254,6 +315,7 @@ impl FileState {
             process,
             fs,
             table,
+            mnt_ns: parent_ns,
         };
         Ok(())
     }
@@ -293,6 +355,7 @@ impl FileState {
         }
         if task.tid != self.processes[task.process].pid {
             self.release_paths(task.fs);
+            self.release_mount_ns(task.mnt_ns);
         }
     }
 
