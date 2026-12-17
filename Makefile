@@ -187,6 +187,8 @@ test: test-elf
 	build/la-mm-tests
 	rustc --edition=2024 --test kernel/src/la_signals.rs -o build/la-signals-tests
 	build/la-signals-tests
+	rustc --edition=2024 --test kernel/src/la_suite_turns.rs -o build/la-turns-tests
+	build/la-turns-tests
 	rustc --edition=2024 --test common/klog.rs -o build/kernel-log-tests
 	build/kernel-log-tests
 	rustc --edition=2024 --test kernel/src/la/nx_step.rs -o build/la-nx-step-tests

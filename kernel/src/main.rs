@@ -144,10 +144,20 @@ unsafe extern "C" {
 fn clear_bss() {
     let mut cursor = addr_of_mut!(sbss);
     let end = addr_of_mut!(ebss);
-    while cursor < end {
-        // SAFETY: the linker bounds the writable BSS; the active boot stack
-        // is deliberately before sbss and must not be cleared here.
-        unsafe {
+    // The official image has over 160 MiB of BSS. Avoid a byte store
+    // and a loop branch for every byte before the first user dispatch.
+    // SAFETY: the linker places the active stack before [sbss, ebss).
+    // Use only aligned complete words, and never round ebss upwards.
+    unsafe {
+        while cursor < end && !cursor.cast::<usize>().is_aligned() {
+            write_volatile(cursor, 0);
+            cursor = cursor.add(1);
+        }
+        while (end as usize).saturating_sub(cursor as usize) >= size_of::<usize>() {
+            write_volatile(cursor.cast::<usize>(), 0);
+            cursor = cursor.add(size_of::<usize>());
+        }
+        while cursor < end {
             write_volatile(cursor, 0);
             cursor = cursor.add(1);
         }

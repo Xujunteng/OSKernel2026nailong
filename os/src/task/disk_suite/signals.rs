@@ -218,6 +218,9 @@ impl ThreadSignals {
 
     fn next(&self, mask: u64) -> Option<(PendingSource, Event)> {
         let table = self.shared.exclusive_access();
+        if self.private.is_empty() && table.pending.is_empty() {
+            return None;
+        }
         self.pending(&table)
             .filter(|(_, ev)| mask & bit(ev.signo) != 0)
             .min_by_key(|(source, ev)| (!matches!(source, PendingSource::Thread(_)), ev.signo))
@@ -720,6 +723,9 @@ pub(crate) fn dequeue_waited(
 
 fn next_action(inner: &TaskControlBlockInner) -> Option<Action> {
     let table = inner.signals.shared.exclusive_access();
+    if inner.signals.private.is_empty() && table.pending.is_empty() {
+        return None;
+    }
     inner
         .signals
         .pending(&table)
