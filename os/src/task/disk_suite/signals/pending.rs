@@ -110,6 +110,10 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.bare == 0
+    }
+
     pub fn records(&self) -> usize {
         self.events.len()
     }

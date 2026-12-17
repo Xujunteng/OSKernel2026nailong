@@ -163,6 +163,15 @@ pub(super) fn verify() {
     queued.code = -1;
     set_limit(0);
     check(queued.send_to(worker, RT) == -11, 190);
+    // No siginfo slots. Both process and thread queues can still have
+    // pending bits. Dequeue one, then check the other queue in isolation.
+    check(standard.send_to(me, USR1) == 0, 202);
+    check(sys(131, me, me, USR1) == 0, 203);
+    check(got.poll(USR1) == USR1, 204);
+    check(got.poll(USR1) == USR1, 205);
+    check(got.poll(USR1) == -11, 206);
+    check(sys(131, me, me, USR1) == 0, 207);
+    check(got.poll(USR1) == USR1 && got.poll(USR1) == -11, 208);
     set_limit(2);
     for value in [VALUE, !VALUE] {
         queued.value = value;
