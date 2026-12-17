@@ -116,6 +116,12 @@ pub(crate) fn open_block(
 }
 
 impl ext4::ReadAt for BlockHandle {
+    fn drop_read_cache(&mut self) {
+        if let Some(disk) = self.storage().exclusive_access().as_mut() {
+            ext4::ReadAt::drop_read_cache(disk);
+        }
+    }
+
     fn size_bytes(&self) -> u64 {
         self.storage()
             .exclusive_access()
@@ -158,6 +164,10 @@ pub(crate) fn official_scripts() -> Result<alloc::vec::Vec<crate::suite::officia
 }
 
 impl ext4::ReadAt for BlockDevice {
+    fn drop_read_cache(&mut self) {
+        self.discard_clean();
+    }
+
     fn can_write(&self) -> bool {
         self.can_write()
     }
