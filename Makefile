@@ -238,6 +238,8 @@ test: test-elf test-la-dispatch-timer
 	build/linux-vm-tests
 	rustc --edition=2024 --test --cfg 'feature="ltp-job-groups"' os/src/disk/suite/target_budget.rs -o build/ltp-budget-tests
 	build/ltp-budget-tests
+	rustc --edition=2024 --test --cfg 'feature="ltp-job-groups"' --cfg 'feature="ltp-early-stop"' os/src/disk/suite/target_budget.rs -o build/ltp-early-tests
+	build/ltp-early-tests
 	python3 -m unittest discover -s tests -v
 fmt:
 	cargo fmt --all -- --check

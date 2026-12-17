@@ -36,9 +36,12 @@ fn next_posix() -> Option<usize> {
         return None;
     }
     timers
-        .next(timer::get_time() as u64, timer::frequency() as u64, || {
-            Some(timer::realtime_ns())
-        })
+        .next(
+            timer::get_time() as u64,
+            timer::frequency() as u64,
+            || Some(timer::realtime_ns()),
+            crate::linux_realtime::counter_delay,
+        )
         .map(|t| t as usize)
 }
 
