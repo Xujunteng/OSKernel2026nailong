@@ -48,17 +48,8 @@ fn sysfs_loop_stat_index(inode: u32) -> Option<usize> {
         .then(|| (inode - SYSFS_LOOP_STAT_FIRST) as usize)
 }
 
-pub(super) const RELEASE_NAME: &[u8] = if cfg!(target_arch = "loongarch64") {
-    b"5.19.0-nailong"
-} else {
-    b"4.15.0-nailong"
-};
-
-pub(super) const BOOT_CONFIG_NAME: &[u8] = if cfg!(target_arch = "loongarch64") {
-    b"config-5.19.0-nailong"
-} else {
-    b"config-4.15.0-nailong"
-};
+pub(super) const RELEASE_NAME: &[u8] = crate::linux_process_abi::CURRENT_RELEASE;
+pub(super) const BOOT_CONFIG_NAME: &[u8] = crate::linux_process_abi::CURRENT_BOOT_CONFIG;
 
 const MODULES_BUILTIN_TEXT: &[u8] = b"\
 kernel/drivers/block/brd.ko\n\
@@ -75,7 +66,6 @@ CONFIG_FUTEX=y\n\
 CONFIG_EPOLL=y\n\
 CONFIG_EVENTFD=y\n\
 CONFIG_TIMERFD=y\n\
-CONFIG_SIGNALFD=y\n\
 CONFIG_FHANDLE=y\n\
 CONFIG_INOTIFY_USER=y\n\
 CONFIG_FANOTIFY=y\n\
@@ -1035,7 +1025,12 @@ impl Processes {
             match inode {
                 MEMINFO => memory().write_meminfo(&mut out),
                 CPUINFO => write_cpuinfo(&mut out),
-                VERSION => writeln!(out, "Linux version 6.6.0-nailong (rustc) #1 SMP"),
+                VERSION => {
+                    let rel = core::str::from_utf8(RELEASE_NAME).unwrap_or("0.1.0");
+                    let ver =
+                        core::str::from_utf8(crate::linux_process_abi::UTS_VERSION).unwrap_or("");
+                    writeln!(out, "Linux version {rel} (rustc) #1 SMP {ver}")
+                }
                 FILESYSTEMS => write!(
                     out,
                     "nodev\tproc\nnodev\ttmpfs\nnodev\toverlay\n\text4\n\text2\n\tvfat\n"

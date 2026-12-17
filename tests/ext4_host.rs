@@ -9,6 +9,8 @@ macro_rules! println {
 mod block;
 #[path = "../os/src/disk/ext4.rs"]
 mod ext4;
+#[path = "../common/linux_process_abi.rs"]
+mod linux_process_abi;
 #[path = "../os/src/disk/suite/ltp_device.rs"]
 mod ltp_device;
 #[path = "../os/src/disk/sector_cache.rs"]
@@ -12386,4 +12388,74 @@ fn mount_namespace_isolation_setns_and_cleanup() {
         0
     );
     assert_eq!(f.mount_resources(), (0, 0, 0));
+}
+
+#[test]
+fn boot_config_and_version_sources_are_unified() {
+    use vfs::{User, memory::MemoryPages};
+    static CFG_FILES: std::sync::Mutex<vfs::FileState> =
+        std::sync::Mutex::new(vfs::FileState::new(&RAM).with_vm_memory(|| MemoryPages {
+            total: 4096,
+            free: 2048,
+            cached: 0,
+            shared: 0,
+        }));
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = CFG_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = (-100isize) as usize;
+
+    let rel = core::str::from_utf8(linux_process_abi::CURRENT_RELEASE).unwrap();
+    let cfg_name = core::str::from_utf8(linux_process_abi::CURRENT_BOOT_CONFIG).unwrap();
+    assert_eq!(cfg_name, format!("config-{rel}"));
+    let uts = linux_process_abi::utsname(linux_process_abi::CURRENT_MACHINE);
+    let uts_rel = core::str::from_utf8(&uts[130..130 + rel.len()]).unwrap();
+    assert_eq!(uts_rel, rel);
+
+    // /proc/version matches uname release and UTS_VERSION.
+    HostUser::store(0, b"/proc/version\0").unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]);
+    assert!(fd >= 3);
+    let n = f.syscall::<HostUser, _>(&mut fs, 63, [fd as usize, 128, 256, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|m| {
+        let ver = std::str::from_utf8(&m[128..128 + n as usize]).unwrap();
+        assert!(ver.starts_with(&format!("Linux version {rel} ")), "{ver}");
+        assert!(ver.contains("Nailong 0.1.0"), "{ver}");
+        assert!(!ver.contains("6.6.0-nailong"), "{ver}");
+    });
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // /boot/config-<release> uses the same unified release name and does not advertise unimplemented CONFIG_SIGNALFD.
+    let cfg_path = format!("/boot/{cfg_name}\0");
+    HostUser::store(0, cfg_path.as_bytes()).unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]);
+    assert!(fd >= 3, "open {cfg_path} failed: {fd}");
+    let n = f.syscall::<HostUser, _>(&mut fs, 63, [fd as usize, 128, 896, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|m| {
+        let cfg = std::str::from_utf8(&m[128..128 + n as usize]).unwrap();
+        assert!(cfg.contains("CONFIG_EVENTFD=y\n"), "{cfg}");
+        assert!(cfg.contains("CONFIG_EXT2_FS_XATTR=y\n"), "{cfg}");
+        assert!(!cfg.contains("CONFIG_SIGNALFD=y"), "{cfg}");
+    });
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // /lib/modules/<release>/modules.builtin matches the same release.
+    let mod_path = format!("/lib/modules/{rel}/modules.builtin\0");
+    HostUser::store(0, mod_path.as_bytes()).unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]);
+    assert!(fd >= 3, "open {mod_path} failed: {fd}");
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
 }
