@@ -6,7 +6,7 @@ use super::*;
 use crate::la::{constant_clock, timer};
 use crate::la_signals::{Actions, Pending, SIGCONT, SIGSTOP, SignalInfo, Signals, validate_kill};
 use crate::la_user_elf::ImageMapping;
-use crate::linux_times::{CpuTimes, clock_ticks};
+use crate::linux_times::{CpuTimes, clock_ticks, itimer::CpuTimers};
 use crate::vfs::User;
 
 #[path = "la_suite_idle.rs"]
@@ -163,6 +163,8 @@ struct Task {
     altstack: AltStack,
     started_at: u64,
     thread_cpu: CpuTimes,
+    // Only the group leader owns these, even if its own thread has exited.
+    cpu_timers: CpuTimers,
     // A vfork child has its own PID and files but borrows the caller's VM.
     vfork_parent: Option<usize>,
     vfork_wait: bool,
@@ -213,6 +215,7 @@ impl Task {
         altstack: AltStack::DISABLED,
         started_at: 0,
         thread_cpu: CpuTimes::ZERO,
+        cpu_timers: CpuTimers::EMPTY,
         vfork_parent: None,
         vfork_wait: false,
     };
@@ -525,9 +528,14 @@ impl<'a> Tasks<'a> {
         let thread = &mut self.slots[slot];
         thread.thread_cpu.add_user(user);
         thread.thread_cpu.add_system(system);
-        let process = &mut self.process_cpu[thread.group];
+        let group = thread.group;
+        let process = &mut self.process_cpu[group];
         process.add_user(user);
         process.add_system(system);
+        let due = self.slots[group].cpu_timers.poll(*process);
+        for signal in due.into_iter().flatten() {
+            let _ = self.send_process_signal(group, signal, SignalInfo::KERNEL);
+        }
     }
 
     fn finish_kernel_slice(&mut self) {
@@ -1147,6 +1155,8 @@ impl<'a> Tasks<'a> {
             unix_wait: None,
             receive_batch: None,
             signals: self.slots[self.active].signals.fork(),
+            // A new group never inherits itimers. Threads use the leader's pair.
+            cpu_timers: CpuTimers::EMPTY,
             handoff_signal: None,
             handoff_frame: None,
             stopped: false,
@@ -1379,6 +1389,7 @@ impl<'a> Tasks<'a> {
         self.target_budget.exit(id.pid);
         fs.exit_process(id.pid);
         self.posix.remove(slot);
+        self.slots[slot].cpu_timers = CpuTimers::EMPTY;
         self.real_timers.retain(|timer| timer.group != slot);
 
         self.slots[slot].signals.pending = Pending::EMPTY;
@@ -1536,7 +1547,9 @@ pub(super) fn run(
         let tgid = leader.id.pid;
         // Keep every dispatch boundary when CPU timers or pending signals
         // can require delivery, or a wait must clear its saved selector.
+        let cpu_delay = leader.cpu_timers.delay(tasks.process_cpu[leader.group], hz);
         let can_inline = tasks.posix.len() == 0
+            && cpu_delay.is_none()
             && leader.shared_pending.mask == 0
             && tasks.slots[active].signals.pending.mask == 0
             && tasks.slots[active].wait_pgid.is_none()
@@ -1545,6 +1558,11 @@ pub(super) fn run(
         let task = &mut tasks.slots[active];
         suite_vm::refresh(space);
         let entered_at = constant_clock::ticks();
+        // A lone busy group can run without a scheduling quantum. Never
+        // include CPU timers in next_deadline(), which also drives IDLE.
+        if let Some(delay) = cpu_delay {
+            deadline = deadline.min(entered_at.saturating_add(delay));
+        }
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
         let event = unsafe {
             trap::resume_until(

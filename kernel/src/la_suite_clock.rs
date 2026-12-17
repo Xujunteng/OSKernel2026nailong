@@ -13,7 +13,7 @@ const NS: u64 = 1_000_000_000;
 /// Wall and counter clocks do not need to commit a CPU accounting slice.
 /// Process/thread clocks still require a complete scheduler round trip.
 pub(super) fn sample(id: i32, hz: u64) -> Option<u64> {
-    match id {
+    match crate::linux_times::read_clock_id(id) {
         0 | 5 => rtc::unix_nanoseconds(),
         11 => rtc::unix_nanoseconds().map(crate::la_timex::tai),
         1 | 4 | 6 | 7 => {

@@ -1,6 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux CPU time accounting for the RISC-V and LoongArch 64-bit userspace ABIs.
 
+#[path = "linux_itimer.rs"]
+pub mod itimer;
+
+/// Alarm clocks share the time and resolution of their base clocks.
+/// This mapping applies only to reads, never to setting or arming clocks.
+pub fn read_clock_id(clock: i32) -> i32 {
+    match clock {
+        8 => 0, // CLOCK_REALTIME_ALARM
+        9 => 7, // CLOCK_BOOTTIME_ALARM
+        _ => clock,
+    }
+}
+
 /// Keep hardware ticks until copyout so many short dispatches, or short-lived
 /// children, can contribute an entire userspace tick between them.
 #[derive(Clone, Copy, Debug, Default)]

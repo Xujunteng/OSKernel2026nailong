@@ -394,6 +394,11 @@ pub(super) fn raise_posix(n: crate::linux_posix_timers::Notice) -> bool {
         })
 }
 
+pub(super) fn raise_cpu(tgid: usize, signal: usize) {
+    // Process-directed SI_KERNEL, not a POSIX timer ID or thread signal.
+    send_group(&RUN.exclusive_access(), tgid, Event::new(signal, 128, 0));
+}
+
 pub(super) fn raise_alarm(tgid: usize) -> bool {
     let run = RUN.exclusive_access();
     let live = || {
@@ -976,6 +981,9 @@ pub(crate) fn page_fault(address: usize, access: u8) -> Result<(), usize> {
 
 pub(crate) fn deliver_current() {
     let fatal = loop {
+        // A stopped group or sigsuspend may reschedule inside this loop.
+        // Refresh the CPU sampling interrupt on each return from a wait.
+        super::itimer::before_user_return();
         let task = current_task().unwrap();
         let mut inner = task.inner_exclusive_access();
         if inner.signals.stopped() {

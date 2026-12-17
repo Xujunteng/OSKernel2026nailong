@@ -98,6 +98,7 @@ fn write_timespec(address: usize, value: Duration) -> Result<(), isize> {
 
 pub(crate) fn read(clock: i32, resolution: bool, address: usize) -> isize {
     let hz = timer::frequency() as u64;
+    let clock = crate::linux_times::read_clock_id(clock);
     let value = match (clock, resolution) {
         (REALTIME | TAI, true) => Duration::from_nanos(1), // Goldfish RTC reports nanoseconds
         (REALTIME_COARSE | MONOTONIC_COARSE, true) => Duration::from_nanos(u64::from(COARSE_NS)),
