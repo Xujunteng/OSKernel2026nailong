@@ -972,6 +972,7 @@ impl FileState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_propagation_receivers<R: ReadAt>(
         &self,
         fs: &mut Ext4<'_, R>,
