@@ -209,8 +209,8 @@ fn try_fast_ram_io(write: bool, fd: usize, ptr: usize, len: usize) -> Option<isi
     } else if !UserMemory::check(ptr, len, true) {
         return None;
     }
-    let moved = with_process_files(|files| Ok(files.resident_io::<UserMemory>(fd, buf, write)))
-        .ok()??;
+    let moved =
+        with_process_files(|files| Ok(files.resident_io::<UserMemory>(fd, buf, write))).ok()??;
     if !write && moved != 0 {
         // User range was already validated writable above.
         let _ = UserMemory::store(ptr, &buf[..moved]);
