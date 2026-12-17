@@ -5312,15 +5312,13 @@ impl FileState {
                 return Ok(0);
             }
             if write && procfs::is_writable_sysctl(inode) {
-                let count = procfs::write_sysctl::<U>(
-                    inode,
-                    ptr,
-                    len,
-                    position,
-                    self.directory_index.get_mut(),
-                    &mut self.networks,
-                )?;
-                if inode == procfs::DROP_CACHES {
+                let (count, drop_mask) =
+                    procfs::write_sysctl::<U>(inode, ptr, len, position, &mut self.networks)?;
+                if drop_mask & 1 != 0 {
+                    fs.storage().drop_read_cache();
+                }
+                if drop_mask & 2 != 0 {
+                    self.directory_index.get_mut().invalidate();
                     self.overlay_drop_caches();
                 }
                 if offset.is_none() {

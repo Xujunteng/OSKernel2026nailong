@@ -1426,9 +1426,8 @@ pub(super) fn write_sysctl<U: super::User>(
     ptr: usize,
     len: usize,
     offset: u64,
-    cache: &mut super::DirIndex,
     networks: &mut [NetConfig; MAX_FILE_TABLES],
-) -> Result<usize> {
+) -> Result<(usize, u8)> {
     // A numeric sysctl consumes a whole value at the start of the file.
     let mut buf = [0; 64];
     if offset != 0 || len > buf.len() {
@@ -1440,7 +1439,7 @@ pub(super) fn write_sysctl<U: super::User>(
             .ok()
             .and_then(|s| s.trim_ascii().parse::<i32>().ok())
             .ok_or(super::EINVAL)?;
-        return Ok(len);
+        return Ok((len, 0));
     }
     let value = core::str::from_utf8(&buf[..len])
         .ok()
@@ -1448,8 +1447,8 @@ pub(super) fn write_sysctl<U: super::User>(
         .ok_or(super::EINVAL)?;
     match inode {
         DROP_CACHES => match value {
-            2 => cache.invalidate(),
-            1 | 3 | 4 => return Err(-95),
+            1..=3 => return Ok((len, value as u8)),
+            4 => return Err(-95),
             _ => return Err(super::EINVAL),
         },
         TAINTED => {
@@ -1499,7 +1498,7 @@ pub(super) fn write_sysctl<U: super::User>(
         }
         _ => return Err(super::EROFS),
     }
-    Ok(len)
+    Ok((len, 0))
 }
 
 fn decimal_usize(mut value: usize, buf: &mut [u8; 10]) -> &[u8] {

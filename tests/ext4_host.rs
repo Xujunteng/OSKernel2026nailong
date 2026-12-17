@@ -12914,3 +12914,60 @@ fn ipc_unix_rebind_ofd_locks_and_clone_files_dup3() {
         );
     }
 }
+
+#[test]
+fn sysctl_cache_mask_evicts_disk_copies_without_changing_file_contents() {
+    use vfs::User;
+    struct Cached(Image, usize);
+    impl ReadAt for Cached {
+        fn size_bytes(&self) -> u64 {
+            self.0.size_bytes()
+        }
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+            self.0.read_at(offset, out)
+        }
+        fn drop_read_cache(&mut self) {
+            self.1 += 1;
+        }
+    }
+    let mut disk = Cached(sample(), 0);
+    let mut fs = Ext4::open(&mut disk).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(32, b"/proc/sys/vm/drop_caches\0").unwrap();
+    HostUser::store(128, b"/tmp/pinned\0").unwrap();
+    HostUser::store(160, b"keep").unwrap();
+    let data = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 128, 0o102, 0o600, 0, 0]);
+    assert!(data >= 3);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 64, [data as usize, 160, 4, 0, 0, 0]),
+        4
+    );
+    for (value, status, evictions) in [
+        (b"2", 1, 0),
+        (b"1", 1, 1),
+        (b"3", 1, 2),
+        (b"0", -22, 2),
+        (b"9", -22, 2),
+    ] {
+        let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 32, 1, 0, 0, 0]);
+        assert!(fd >= 3);
+        HostUser::store(80, value).unwrap();
+        assert_eq!(
+            f.syscall::<HostUser, _>(&mut fs, 64, [fd as usize, 80, 1, 0, 0, 0]),
+            status
+        );
+        assert_eq!(
+            f.syscall::<HostUser, _>(&mut fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(fs.storage().1, evictions);
+        assert_eq!(
+            f.syscall::<HostUser, _>(&mut fs, 67, [data as usize, 192, 4, 0, 0, 0]),
+            4
+        );
+        USER.with_borrow(|buf| assert_eq!(&buf[192..196], b"keep"));
+    }
+}

@@ -36,6 +36,12 @@ use ext4::ReadAt;
 struct DiskView;
 
 impl ReadAt for DiskView {
+    fn drop_read_cache(&mut self) {
+        if let Some(disk) = DISK.exclusive_access().as_mut() {
+            disk.discard_clean();
+        }
+    }
+
     fn size_bytes(&self) -> u64 {
         DISK.exclusive_access()
             .as_ref()
