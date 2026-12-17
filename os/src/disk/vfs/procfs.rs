@@ -111,7 +111,7 @@ static PIPE_USER_PAGES_SOFT_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_PIPE_U
 static LEASE_BREAK_TIME_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_LEASE_BREAK_TIME);
 // Reserve one directory and its entries for each valid PID. The range
 // depends on the PID limit, independently of the open file-table capacity.
-const STRIDE: u32 = 12;
+const STRIDE: u32 = 14;
 const VM: u32 = INOTIFY_MAX_WATCHES - 1;
 pub(super) const DROP_CACHES: u32 = VM - 1;
 // The network sysctl file inode encodes both namespace and device. An
@@ -182,6 +182,9 @@ const FD_DIR: u32 = 8;
 const FDINFO_DIR: u32 = 9;
 const MAPS: u32 = 10;
 const MOUNTINFO: u32 = 11;
+const NS_DIR: u32 = 12;
+const NS_MNT: u32 = 13;
+pub(super) const MNT_NS_INO_BASE: u32 = 0xf000_0000;
 pub(super) const FD_GENERATIONS: u32 = 64;
 const FD_TABLE_SPAN: u32 = MAX_FILE_TABLES as u32 * FD_GENERATIONS * MAX_FDS as u32;
 const FD_ENTRY_FIRST: u32 = PID_FIRST - FD_TABLE_SPAN;
@@ -267,6 +270,10 @@ fn mounts_pid(inode: u32) -> Option<u32> {
 
 pub(super) fn mountinfo_pid(inode: u32) -> Option<u32> {
     pid_entry(inode).and_then(|(pid, entry)| (entry == MOUNTINFO).then_some(pid))
+}
+
+pub(super) fn ns_mnt_pid(inode: u32) -> Option<u32> {
+    pid_entry(inode).and_then(|(pid, entry)| (entry == NS_MNT).then_some(pid))
 }
 
 fn parse_fd_name(name: &[u8]) -> Option<usize> {
@@ -719,6 +726,13 @@ impl Processes {
         }
         // lookup's caller already resolved the parent to a live directory.
         let (pid, entry) = pid_entry(parent).ok_or(ENOENT)?;
+        if entry == NS_DIR && has_table_pid(pid) {
+            return match name {
+                b".." => Ok(dir_inode(pid)),
+                b"mnt" => Ok(dir_inode(pid) + NS_MNT),
+                _ => Err(ENOENT),
+            };
+        }
         if entry != 0 {
             return Err(ENOENT);
         }
@@ -732,6 +746,7 @@ impl Processes {
             b"fdinfo" if has_table_pid(pid) => Ok(parent + FDINFO_DIR),
             b"maps" if has_table_pid(pid) => Ok(parent + MAPS),
             b"mountinfo" if has_table_pid(pid) => Ok(parent + MOUNTINFO),
+            b"ns" if has_table_pid(pid) => Ok(parent + NS_DIR),
             b"stat" | b"status" | b"cmdline"
                 if let Ok(task) = self.task(pid)
                     && task.stat.state != 0
@@ -777,6 +792,7 @@ impl Processes {
             0 => Ok((decimal(pid, buf), ROOT)),
             FD_DIR if has_table_pid(pid) => Ok((b"fd", dir_inode(pid))),
             FDINFO_DIR if has_table_pid(pid) => Ok((b"fdinfo", dir_inode(pid))),
+            NS_DIR if has_table_pid(pid) => Ok((b"ns", dir_inode(pid))),
             _ => Err(ENOENT),
         }
     }
@@ -911,7 +927,11 @@ impl Processes {
                     (0o40555, 2, 0)
                 } else if matches!(entry, FD_DIR | FDINFO_DIR) && has_table {
                     (0o40500, 2, 0)
-                } else if (entry == CWD && has_table) || (entry == ROOT_LINK && live) {
+                } else if entry == NS_DIR && has_table {
+                    (0o40511, 2, 0)
+                } else if (matches!(entry, CWD | NS_MNT) && has_table)
+                    || (entry == ROOT_LINK && live)
+                {
                     (0o120777, 1, 0)
                 } else if (entry == PID_MOUNTS && live)
                     || (matches!(entry, MAPS | MOUNTINFO) && has_table)
@@ -1221,6 +1241,23 @@ impl Processes {
                 (INOTIFY_MAX_INSTANCES, 8, b"max_user_instances", true),
                 (INOTIFY_MAX_WATCHES, 8, b"max_user_watches", true),
             ]
+        } else if let Some((pid, NS_DIR)) = pid_entry(dir) {
+            let parent = dir_inode(pid);
+            let ns_entries = [
+                (dir, 4u8, b".".as_slice(), true),
+                (parent, 4, b"..", true),
+                (parent + NS_MNT, 10, b"mnt", has_table_pid(pid)),
+            ];
+            for (i, &(inode, kind, name, enabled)) in
+                ns_entries.iter().enumerate().skip(next as usize)
+            {
+                let cookie = i as u64 + 1;
+                if enabled && !emit(inode, kind, name, cookie) {
+                    return next;
+                }
+                next = cookie;
+            }
+            return next;
         } else {
             &[
                 (dir, 4, b".", true),
@@ -1251,6 +1288,7 @@ impl Processes {
                 (dir + FDINFO_DIR, 4, b"fdinfo", has_table),
                 (dir + MAPS, 8, b"maps", has_table),
                 (dir + MOUNTINFO, 8, b"mountinfo", has_table),
+                (dir + NS_DIR, 4, b"ns", has_table),
             ]
         };
         for (i, &(inode, kind, name, enabled)) in entries.iter().enumerate().skip(next as usize) {
@@ -1423,16 +1461,34 @@ pub(super) fn format_path_maybe_deleted(
 
 impl FileState {
     pub(super) fn proc_mount_root(&self, inode: u32) -> super::PathRef {
-        let table = if inode == MOUNTS {
-            Some(self.active)
-        } else {
-            mountinfo_pid(inode)
-                .or_else(|| mounts_pid(inode))
-                .and_then(|pid| self.process_table_for_pid(pid))
-        };
+        if inode == MOUNTS {
+            return self.paths[self.fs_index].root;
+        }
+        let table = mountinfo_pid(inode)
+            .or_else(|| mounts_pid(inode))
+            .and_then(|pid| self.process_table_for_pid(pid));
         table.map_or(super::ROOT_PATH, |index| {
             self.paths[self.processes[index].fs].root
         })
+    }
+
+    pub(super) fn proc_ns_mnt_id(&self, inode: u32) -> Result<Option<u32>> {
+        let Some(pid) = ns_mnt_pid(inode) else {
+            return Ok(None);
+        };
+        let table = self.process_table_for_pid(pid).ok_or(ENOENT)?;
+        Ok(Some(self.processes[table].mnt_ns.max(1)))
+    }
+
+    pub(super) fn format_mnt_ns_link(ns: u32, output: &mut [u8]) -> Result<usize> {
+        let mut text = [0u8; 32];
+        let mut out = StatBuffer {
+            data: &mut text,
+            len: 0,
+        };
+        write!(out, "mnt:[{}]", MNT_NS_INO_BASE + ns).unwrap();
+        let len = out.len;
+        copy_target(&text[..len], output)
     }
 
     pub(super) fn proc_directory_target(&self, inode: u32) -> Result<Option<super::PathRef>> {
@@ -1794,6 +1850,7 @@ impl FileState {
                 }
             }
             Object::FsContext => copy_target(b"anon_inode:[fscontext]", output),
+            Object::MountNs(ns) => Self::format_mnt_ns_link(ns, output),
             Object::EventFd(_) => copy_target(b"anon_inode:[eventfd]", output),
             Object::Epoll(_) => copy_target(b"anon_inode:[eventpoll]", output),
             Object::TimerFd(_) => copy_target(b"anon_inode:[timerfd]", output),
@@ -2100,6 +2157,8 @@ impl FileState {
                         FDINFO_DIR => "/fdinfo",
                         MAPS => "/maps",
                         MOUNTINFO => "/mountinfo",
+                        NS_DIR => "/ns",
+                        NS_MNT => "/ns/mnt",
                         _ => "",
                     };
                     write!(out, "/proc/{pid}{suffix}").unwrap();

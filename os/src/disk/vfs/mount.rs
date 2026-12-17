@@ -257,6 +257,188 @@ impl FileState {
         self.instances.iter().find(|m| m.id == id)
     }
 
+    pub(super) fn ns_root_mount(&self, ns: u32) -> Option<u32> {
+        self.instances
+            .iter()
+            .find(|m| m.ns == ns && m.is_ns_root())
+            .map(|m| m.id)
+    }
+
+    pub(super) fn clone_mount_ns(&mut self, old_ns: u32) -> Result<(u32, Vec<(u32, u32)>)> {
+        let old_root = self
+            .instances
+            .iter()
+            .find(|m| m.ns == old_ns && m.is_ns_root())
+            .copied()
+            .ok_or(EINVAL)?;
+        let new_ns = self.next_mnt_ns.checked_add(1).ok_or(-28isize)?;
+        let mut next_id = self.next_mount_id;
+        let new_root_id = next_id;
+        next_id = next_id.checked_add(1).ok_or(-28isize)?;
+        let mut staged: Vec<Instance> = Vec::new();
+        let mut id_map: Vec<(u32, u32)> = Vec::new();
+        let mut queue: Vec<(u32, u32)> = Vec::new();
+        staged.try_reserve(2).map_err(|_| super::ENOMEM)?;
+        id_map.try_reserve(2).map_err(|_| super::ENOMEM)?;
+        queue.try_reserve(2).map_err(|_| super::ENOMEM)?;
+        staged.push(Instance {
+            id: new_root_id,
+            ns: new_ns,
+            peer_group: old_root.peer_group,
+            master_group: old_root.master_group,
+            unbindable: old_root.unbindable,
+            fs_root: old_root.fs_root,
+            bind: old_root.bind,
+            file_names: old_root.file_names,
+            root: old_root.root,
+            covered: super::PathRef {
+                inode: old_root.root,
+                mount: new_root_id,
+            },
+            flags: old_root.flags,
+        });
+        id_map.push((old_root.id, new_root_id));
+        queue.push((old_root.id, new_root_id));
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let (orig_parent, new_parent) = queue[cursor];
+            cursor += 1;
+            for child in &self.instances {
+                if child.ns != old_ns
+                    || child.detached()
+                    || child.is_ns_root()
+                    || child.covered.mount != orig_parent
+                {
+                    continue;
+                }
+                let id = next_id;
+                next_id = id.checked_add(1).ok_or(-28isize)?;
+                staged.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                id_map.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                queue.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                staged.push(Instance {
+                    id,
+                    ns: new_ns,
+                    peer_group: child.peer_group,
+                    master_group: child.master_group,
+                    unbindable: child.unbindable,
+                    fs_root: child.fs_root,
+                    bind: !child.is_proc_base(),
+                    file_names: child.file_names,
+                    root: child.root,
+                    covered: super::PathRef {
+                        inode: child.covered.inode,
+                        mount: new_parent,
+                    },
+                    flags: child.flags,
+                });
+                id_map.push((child.id, id));
+                queue.push((child.id, id));
+            }
+        }
+        self.instances
+            .try_reserve(staged.len())
+            .map_err(|_| super::ENOMEM)?;
+        self.instances.extend(staged);
+        self.next_mount_id = next_id;
+        self.next_mnt_ns = new_ns;
+        Ok((new_ns, id_map))
+    }
+
+    pub(super) fn release_mount_ns(&mut self, ns: u32) {
+        if ns <= 1 {
+            return;
+        }
+        let still_used = self.tasks.iter().any(|t| t.tid != 0 && t.mnt_ns == ns)
+            || self.processes.iter().any(|p| p.pid != 0 && p.mnt_ns == ns)
+            || self
+                .files
+                .iter()
+                .flatten()
+                .any(|f| matches!(f.object, Object::MountNs(n) if n == ns));
+        if still_used {
+            return;
+        }
+        let mut ns_ids: Vec<u32> = Vec::new();
+        for m in &self.instances {
+            if m.ns == ns {
+                ns_ids.push(m.id);
+            }
+        }
+        for id in ns_ids {
+            self.detach_from_peer_group(id);
+            if let Some(m) = self.instances.iter_mut().find(|m| m.id == id) {
+                m.covered = super::PathRef { inode: 0, mount: 0 };
+                m.ns = 0;
+                m.peer_group = 0;
+                m.master_group = 0;
+                m.unbindable = false;
+                if m.is_proc_base() {
+                    m.bind = true;
+                }
+            }
+        }
+        self.reap_detached();
+    }
+
+    pub(super) fn unshare_mount_ns(&mut self) -> Result<()> {
+        self.unshare_fs()?;
+        let old_ns = self.tasks[self.current].mnt_ns.max(1);
+        let (new_ns, id_map) = self.clone_mount_ns(old_ns)?;
+        let remap = |mount: u32| {
+            id_map
+                .iter()
+                .find(|&&(old, _)| old == mount)
+                .map_or(mount, |&(_, new)| new)
+        };
+        let old_cwd = self.paths[self.fs_index].cwd;
+        let old_root = self.paths[self.fs_index].root;
+        self.paths[self.fs_index].cwd.mount = remap(old_cwd.mount);
+        self.paths[self.fs_index].root.mount = remap(old_root.mount);
+        self.tasks[self.current].mnt_ns = new_ns;
+        if self.tasks[self.current].tid == self.processes[self.active].pid {
+            self.processes[self.active].mnt_ns = new_ns;
+        }
+        self.release_detached(old_cwd.mount);
+        self.release_detached(old_root.mount);
+        self.release_mount_ns(old_ns);
+        Ok(())
+    }
+
+    pub(super) fn setns(&mut self, fd: usize, nstype: usize) -> Result<usize> {
+        const CLONE_NEWNS: usize = 0x0002_0000;
+        if nstype != 0 && nstype != CLONE_NEWNS {
+            return Err(EINVAL);
+        }
+        let (_, file) = self.open_file(fd)?;
+        let Object::MountNs(target_ns) = file.object else {
+            return Err(EINVAL);
+        };
+        if self.paths[self.fs_index].users > 1 {
+            return Err(EINVAL);
+        }
+        let new_root_id = self.ns_root_mount(target_ns).ok_or(EINVAL)?;
+        let old_ns = self.tasks[self.current].mnt_ns.max(1);
+        let old_cwd = self.paths[self.fs_index].cwd;
+        let old_root = self.paths[self.fs_index].root;
+        let new_root = super::PathRef {
+            inode: ext4::ROOT,
+            mount: new_root_id,
+        };
+        self.paths[self.fs_index].root = new_root;
+        self.paths[self.fs_index].cwd = new_root;
+        self.tasks[self.current].mnt_ns = target_ns;
+        if self.tasks[self.current].tid == self.processes[self.active].pid {
+            self.processes[self.active].mnt_ns = target_ns;
+        }
+        self.collect(old_cwd.inode);
+        self.collect(old_root.inode);
+        self.release_detached(old_cwd.mount);
+        self.release_detached(old_root.mount);
+        self.release_mount_ns(old_ns);
+        Ok(0)
+    }
+
     pub(super) fn is_ns_root(&self, path: super::PathRef) -> bool {
         path == super::ROOT_PATH
             || self
@@ -2025,6 +2207,7 @@ impl FileState {
         // The backend outlives its original attachment if aliases remain.
         // No filesystem-wide watch or page is released on an intermediate detach.
         if root == ext4::ROOT
+            || root == procfs::ROOT
             || self
                 .instances
                 .iter()

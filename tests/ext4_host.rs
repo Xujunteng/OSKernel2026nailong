@@ -9287,7 +9287,7 @@ fn netns_keeps_device_tags_with_processes_and_open_files() {
     HostUser::store(160, b"42\n").unwrap();
     assert_eq!(call(&mut f, 56, cwd, 0, 2), 3);
     assert_eq!(call(&mut f, 64, 3, 128, 4), 4);
-    f.clone_process_files(10, 10, 11, false, false, true)
+    f.clone_process_files(10, 10, 11, false, false, true, false)
         .unwrap();
     f.select_process(11).unwrap();
     // The inherited fd still holds the initial namespace. A new open uses the child's.
@@ -9307,11 +9307,11 @@ fn netns_keeps_device_tags_with_processes_and_open_files() {
     USER.with_borrow(|u| assert_eq!(&u[64..67], b"42\n"));
     // Sharing descriptors must not merge network state. Keep the old fd
     // open across teardown and reuse of the process slot.
-    f.clone_process_files(12, 12, 13, true, false, true)
+    f.clone_process_files(12, 12, 13, true, false, true, false)
         .unwrap();
     f.exit_process(12);
     f.select_process(13).unwrap();
-    f.clone_process_files(13, 13, 14, false, false, true)
+    f.clone_process_files(13, 13, 14, false, false, true, false)
         .unwrap();
     f.select_process(14).unwrap();
     assert_eq!(call(&mut f, 56, cwd, 0, 2), 6);
@@ -12221,5 +12221,169 @@ fn mount_rbind_overmount_propagation_and_detach() {
     assert_eq!(call!(57, [s1a_fd as usize, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call!(39, [64, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(f.mount_resources(), (0, 0, 0));
+}
+
+#[test]
+fn mount_namespace_isolation_setns_and_cleanup() {
+    use vfs::User;
+    const MS_BIND: usize = 4096;
+    const MS_REC: usize = 1 << 14;
+    const MS_SHARED: usize = 1 << 20;
+    const CLONE_NEWNS: usize = 0x0002_0000;
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = (-100isize) as usize;
+    let store = |addr: usize, text: &str| {
+        HostUser::store(addr, format!("{text}\0").as_bytes()).unwrap();
+    };
+    let read_text = |f: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &str| -> String {
+        HostUser::store(512, format!("{p}\0").as_bytes()).unwrap();
+        let fd = f.syscall::<HostUser, _>(fs, 56, [cwd, 512, 0, 0, 0, 0]);
+        assert!(fd >= 0, "open {p} failed: {fd}");
+        let mut out = String::new();
+        loop {
+            let n = f.syscall::<HostUser, _>(fs, 63, [fd as usize, 640, 384, 0, 0, 0]);
+            assert!(n >= 0);
+            if n == 0 {
+                break;
+            }
+            USER.with_borrow(|m| {
+                out.push_str(std::str::from_utf8(&m[640..640 + n as usize]).unwrap())
+            });
+        }
+        assert_eq!(
+            f.syscall::<HostUser, _>(fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+            0
+        );
+        out
+    };
+
+    for p in [
+        "/tmp/d1",
+        "/tmp/d1/a",
+        "/tmp/d2",
+        "/tmp/d2/b",
+        "/tmp/priv",
+        "/tmp/shr",
+        "/tmp/shr/sub",
+    ] {
+        store(32, p);
+        assert_eq!(
+            f.syscall::<HostUser, _>(&mut fs, 34, [cwd, 32, 0o777, 0, 0, 0]),
+            0
+        );
+    }
+
+    // Bind /tmp/shr as shared, /tmp/priv stays under private root.
+    store(32, "/tmp/shr");
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 40, [32, 32, 0, MS_BIND, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 40, [0, 32, 0, MS_SHARED | MS_REC, 0, 0]),
+        0
+    );
+
+    // Clone pid 11 into a new mount namespace.
+    assert_eq!(
+        f.clone_process_files(10, 10, 11, false, false, false, true),
+        Ok(())
+    );
+    // Verify /proc/10/ns/mnt != /proc/11/ns/mnt via readlink.
+    store(64, "/proc/10/ns/mnt");
+    store(96, "/proc/11/ns/mnt");
+    let n10 = f.syscall::<HostUser, _>(&mut fs, 78, [cwd, 64, 256, 64, 0, 0]);
+    let n11 = f.syscall::<HostUser, _>(&mut fs, 78, [cwd, 96, 320, 64, 0, 0]);
+    assert!(n10 > 0 && n11 > 0);
+    USER.with_borrow(|m| {
+        let s10 = std::str::from_utf8(&m[256..256 + n10 as usize]).unwrap();
+        let s11 = std::str::from_utf8(&m[320..320 + n11 as usize]).unwrap();
+        assert!(s10.starts_with("mnt:["), "{s10}");
+        assert!(s11.starts_with("mnt:["), "{s11}");
+        assert_ne!(s10, s11);
+    });
+
+    // In pid 11: private mount /tmp/d1 -> /tmp/priv is invisible to pid 10;
+    // shared mount /tmp/d2 -> /tmp/shr/sub propagates to pid 10!
+    f.select_process(11).unwrap();
+    store(32, "/tmp/d1");
+    store(64, "/tmp/priv");
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 40, [32, 64, 0, MS_BIND, 0, 0]),
+        0
+    );
+    store(96, "/tmp/d2");
+    store(128, "/tmp/shr/sub");
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 40, [96, 128, 0, MS_BIND, 0, 0]),
+        0
+    );
+    let info11 = read_text(&mut f, &mut fs, "/proc/11/mountinfo");
+    assert!(info11.contains("/tmp/priv "), "{info11}");
+    assert!(info11.contains("/tmp/shr/sub "), "{info11}");
+
+    f.select_process(10).unwrap();
+    store(160, "/tmp/priv/a");
+    store(192, "/tmp/shr/sub/b");
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 79, [cwd, 160, 512, 0, 0, 0]),
+        -2
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 79, [cwd, 192, 512, 0, 0, 0]),
+        0
+    );
+    let info10 = read_text(&mut f, &mut fs, "/proc/self/mountinfo");
+    assert!(!info10.contains("/tmp/priv "), "{info10}");
+    assert!(info10.contains("/tmp/shr/sub "), "{info10}");
+
+    // Clone pid 12 in ns 1, open /proc/11/ns/mnt and setns into pid 11's ns -> sees /tmp/priv/a!
+    assert_eq!(
+        f.clone_process_files(10, 10, 12, false, false, false, false),
+        Ok(())
+    );
+    f.select_process(12).unwrap();
+    store(64, "/proc/11/ns/mnt");
+    let ns_fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 64, 0, 0, 0, 0]);
+    assert!(ns_fd >= 3);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 268, [ns_fd as usize, CLONE_NEWNS, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 79, [cwd, 160, 512, 0, 0, 0]),
+        0
+    );
+    // Unshare CLONE_NEWNS in pid 12 creates a 3rd distinct namespace.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 97, [CLONE_NEWNS, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [ns_fd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // Exit pid 11 and pid 12 -> their namespaces and all private mounts are reclaimed!
+    f.exit_process(11);
+    f.exit_process(12);
+    f.select_process(10).unwrap();
+    // Unmount remaining shared mounts in ns 1 -> returns to exact baseline (0, 0, 0)!
+    store(128, "/tmp/shr/sub");
+    store(32, "/tmp/shr");
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 39, [128, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 39, [32, 0, 0, 0, 0, 0]),
+        0
+    );
     assert_eq!(f.mount_resources(), (0, 0, 0));
 }
