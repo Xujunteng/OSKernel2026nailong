@@ -703,6 +703,8 @@ pub(crate) struct FileState {
     mount: RefCell<fat::Mount>,
     ext2_mount: RefCell<ext2::Mount>,
     next_mount_id: u32,
+    next_peer_group: u32,
+    next_mnt_ns: u32,
     instances: alloc::vec::Vec<mount::Instance>,
     tmpfs: alloc::vec::Vec<mount::Tmpfs>,
     overlay: RefCell<overlay::OverlayState>,
@@ -757,6 +759,8 @@ impl FileState {
             mount: RefCell::new(fat::Mount::EMPTY),
             ext2_mount: RefCell::new(ext2::Mount::EMPTY),
             next_mount_id: 1028,
+            next_peer_group: 1,
+            next_mnt_ns: 1,
             instances: alloc::vec::Vec::new(),
             tmpfs: alloc::vec::Vec::new(),
             overlay: RefCell::new(overlay::OverlayState::new()),
@@ -1088,7 +1092,7 @@ impl FileState {
         self.mount.get_mut().clear();
         self.ext2_mount.get_mut().reset();
         self.tmpfs.clear();
-        self.instances.clear();
+        self.init_mount_table();
         self.overlay.get_mut().reset();
         self.contexts.clear();
         self.eventfds.reset();
@@ -1262,7 +1266,11 @@ impl FileState {
 
     #[cfg(test)]
     pub(crate) fn mount_resources(&self) -> (usize, usize, usize) {
-        (self.contexts.len(), self.instances.len(), self.tmpfs.len())
+        (
+            self.contexts.len(),
+            self.instances.iter().filter(|m| m.id > 2).count(),
+            self.tmpfs.len(),
+        )
     }
 
     #[cfg(test)]
@@ -2569,23 +2577,34 @@ impl FileState {
                 if m.detached() {
                     return self.located(fs, parent);
                 }
+                if m.is_ns_root() {
+                    break;
+                }
                 parent = m.covered;
             }
         }
         let meta = self.lookup(fs, parent.inode, name)?;
         let mount = if procfs::is_proc(meta.inode) {
-            2
-        } else if parent.mount == 2 {
-            1
+            if procfs::is_proc(parent.inode) {
+                parent.mount
+            } else {
+                self.proc_mount_for_root(parent.mount)
+            }
+        } else if let Some(m) = self.instance_by_id(parent.mount)
+            && m.is_proc_base()
+        {
+            m.covered.mount
         } else {
             parent.mount
         };
         let mut node = Located { meta, mount };
         if !matches!(name, b"." | b"..") {
-            while let Some(m) = self
-                .instances
-                .iter()
-                .find(|m| m.covers(node.path(), parent.inode, name))
+            let mut steps = 0;
+            while steps < self.instances.len()
+                && let Some(m) = self
+                    .instances
+                    .iter()
+                    .find(|m| m.covers(node.path(), parent.inode, name))
             {
                 node = self.located(
                     fs,
@@ -2594,6 +2613,7 @@ impl FileState {
                         mount: m.id,
                     },
                 )?;
+                steps += 1;
             }
         }
         Ok(node)
@@ -2657,11 +2677,9 @@ impl FileState {
     }
 
     fn check_unmounted(&self, inode: u32) -> Result<()> {
-        if self
-            .instances
-            .iter()
-            .any(|m| m.covered.inode == inode || m.root == inode)
-            || inode == fat::FIRST
+        if self.instances.iter().any(|m| {
+            !m.is_ns_root() && !m.is_proc_base() && (m.covered.inode == inode || m.root == inode)
+        }) || inode == fat::FIRST
             || inode == ext2::ROOT
             || self.tmpfs_root(inode).is_some()
             || self.overlay_is_mount_root(inode)
@@ -4718,13 +4736,24 @@ impl FileState {
         allow_detached: bool,
     ) -> Result<(usize, bool)> {
         let mut cursor = result.len() - 1;
-        while at != root && at != ROOT_PATH {
+        while at != root && !self.is_ns_root(at) {
             if let Some(m) = self.instance_at_root(at) {
-                if m.detached() {
+                if m.detached() || m.is_ns_root() {
                     break;
                 }
+                let file_name = m.file_names.map(|(_, name)| name);
                 at = m.covered;
-                if let Some((_, name)) = &m.file_names {
+                if let Some(name) = file_name {
+                    let mut steps = 0;
+                    while steps < self.instances.len()
+                        && let Some(under) = self.instance_at_root(at)
+                    {
+                        if under.file_names.is_none() || under.detached() || under.is_ns_root() {
+                            break;
+                        }
+                        at = under.covered;
+                        steps += 1;
+                    }
                     let len = name.len as usize;
                     cursor = cursor.checked_sub(len + 1).ok_or(ENAMETOOLONG)?;
                     result[cursor] = b'/';
@@ -4734,9 +4763,6 @@ impl FileState {
                 continue;
             }
             let directory = at.inode;
-            if directory == procfs::ROOT {
-                at.mount = 1;
-            }
             if overlay::contains(directory) {
                 let (parent, name, unlinked) = self.overlay_node_name(directory)?;
                 if unlinked && !allow_detached {

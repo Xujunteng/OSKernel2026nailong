@@ -28,6 +28,10 @@ const MS_UNBINDABLE: usize = 1 << 17;
 const MS_PRIVATE: usize = 1 << 18;
 const MS_SLAVE: usize = 1 << 19;
 const MS_SHARED: usize = 1 << 20;
+const MNT_FORCE: usize = 1;
+const MNT_DETACH: usize = 2;
+const MNT_EXPIRE: usize = 4;
+const UMOUNT_NOFOLLOW: usize = 8;
 pub(super) const MS_RELATIME: usize = 1 << 21;
 pub(super) const MS_STRICTATIME: usize = 1 << 24;
 const MS_MGC_MSK: usize = 0xffff_0000;
@@ -114,22 +118,19 @@ fn parse_mount_op(raw_flags: usize) -> Result<MountOp> {
     })
 }
 
-// No shared peer groups exist in this namespace. Attachments are keyed
-// by the parent mount, so a peer seeing the same inode never inherits them.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Propagation {
-    Private,
-}
-
+#[derive(Clone, Copy)]
 pub(super) struct Instance {
-    propagation: Propagation,
     pub(super) id: u32,
-    fs_root: u32,
-    bind: bool,
+    pub(super) ns: u32,
+    pub(super) peer_group: u32,
+    pub(super) master_group: u32,
+    pub(super) unbindable: bool,
+    pub(super) fs_root: u32,
+    pub(super) bind: bool,
     pub(super) file_names: Option<(super::OpenName, super::OpenName)>,
     pub(super) root: u32,
     pub(super) covered: super::PathRef,
-    flags: usize,
+    pub(super) flags: usize,
 }
 
 impl Instance {
@@ -138,13 +139,37 @@ impl Instance {
         self.covered.mount == 0
     }
 
+    pub(super) fn is_ns_root(&self) -> bool {
+        self.covered.mount == self.id
+    }
+
+    pub(super) fn is_proc_base(&self) -> bool {
+        !self.bind && self.root == procfs::ROOT
+    }
+
+    pub(super) fn is_shared(&self) -> bool {
+        self.peer_group != 0
+    }
+
     pub(super) fn covers(&self, path: super::PathRef, parent: u32, name: &[u8]) -> bool {
         !self.detached()
+            && !self.is_ns_root()
+            && !self.is_proc_base()
             && self.covered == path
             && self.file_names.as_ref().is_none_or(|(_, entry)| {
                 entry.parent == parent && &entry.name[..entry.len as usize] == name
             })
     }
+}
+
+#[derive(Clone, Copy)]
+struct PropReceiver {
+    target_id: u32,
+    target_ns: u32,
+    peer_group: u32,
+    master_group: u32,
+    is_slave_copy: bool,
+    receiver_peer_group: u32,
 }
 
 const TMPFS_MOUNTS: usize = 8;
@@ -189,6 +214,63 @@ struct MountView<'a> {
 }
 
 impl FileState {
+    pub(super) fn init_mount_table(&mut self) {
+        self.instances.clear();
+        self.next_mount_id = 1028;
+        self.next_peer_group = 1;
+        self.next_mnt_ns = 1;
+        self.instances.push(Instance {
+            id: 1,
+            ns: 1,
+            peer_group: 0,
+            master_group: 0,
+            unbindable: false,
+            fs_root: ext4::ROOT,
+            bind: false,
+            file_names: None,
+            root: ext4::ROOT,
+            covered: super::PathRef {
+                inode: ext4::ROOT,
+                mount: 1,
+            },
+            flags: 0,
+        });
+        self.instances.push(Instance {
+            id: 2,
+            ns: 1,
+            peer_group: 0,
+            master_group: 0,
+            unbindable: false,
+            fs_root: procfs::ROOT,
+            bind: false,
+            file_names: None,
+            root: procfs::ROOT,
+            covered: super::PathRef {
+                inode: procfs::ROOT,
+                mount: 1,
+            },
+            flags: 0,
+        });
+    }
+
+    pub(super) fn instance_by_id(&self, id: u32) -> Option<&Instance> {
+        self.instances.iter().find(|m| m.id == id)
+    }
+
+    pub(super) fn is_ns_root(&self, path: super::PathRef) -> bool {
+        path == super::ROOT_PATH
+            || self
+                .instance_by_id(path.mount)
+                .is_some_and(|m| m.is_ns_root() && m.root == path.inode)
+    }
+
+    pub(super) fn proc_mount_for_root(&self, root_mount: u32) -> u32 {
+        self.instances
+            .iter()
+            .find(|m| m.is_proc_base() && m.covered.mount == root_mount)
+            .map_or(2, |m| m.id)
+    }
+
     pub(super) fn instance_at_root(&self, path: super::PathRef) -> Option<&Instance> {
         self.instances
             .iter()
@@ -602,12 +684,383 @@ impl FileState {
         Ok((node, name))
     }
 
+    fn inode_under_root_in_fs<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        root_inode: u32,
+        mut node: u32,
+    ) -> bool {
+        if root_inode == node {
+            return true;
+        }
+        if self.filesystem_id(root_inode) != self.filesystem_id(node) {
+            return false;
+        }
+        if root_inode >= FIRST_INODE && node >= FIRST_INODE {
+            return self.ram.borrow().is_ancestor(root_inode, node);
+        }
+        for _ in 0..128 {
+            if node == root_inode {
+                return true;
+            }
+            if node == ext4::ROOT
+                || node == 0
+                || node == fat::FIRST
+                || node == ext2::ROOT
+                || procfs::is_proc(node)
+                || self.tmpfs_root(node).is_some()
+                || self.overlay_is_mount_root(node)
+            {
+                return false;
+            }
+            let parent = if node >= FIRST_INODE {
+                match self.ram.borrow().parent(node) {
+                    Ok(p) => p,
+                    Err(_) => return false,
+                }
+            } else if fat::contains(node) {
+                match self.mount.borrow().parent(node) {
+                    Ok(p) => p,
+                    Err(_) => return false,
+                }
+            } else if ext2::contains(node) {
+                match self
+                    .ext2_media()
+                    .and_then(|mut disk| self.ext2_mount.borrow().parent(&mut disk, node))
+                {
+                    Ok(p) => p,
+                    Err(_) => return false,
+                }
+            } else if overlay::contains(node) {
+                match self.overlay_parent_inode(fs, node) {
+                    Ok(p) => p,
+                    Err(_) => return false,
+                }
+            } else {
+                match self.lookup_underlying(fs, node, b"..") {
+                    Ok(meta) => meta.inode,
+                    Err(_) => return false,
+                }
+            };
+            if parent == node {
+                return false;
+            }
+            node = parent;
+        }
+        false
+    }
+
+    fn mountpoint_visible_in<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        mount_root: u32,
+        mp_inode: u32,
+        file_dst_name: Option<super::OpenName>,
+    ) -> bool {
+        if mount_root == mp_inode {
+            return true;
+        }
+        if let Some(name) = file_dst_name {
+            name.parent != 0 && self.inode_under_root_in_fs(fs, mount_root, name.parent)
+        } else {
+            self.inode_under_root_in_fs(fs, mount_root, mp_inode)
+        }
+    }
+
+    fn detach_from_peer_group(&mut self, id: u32) {
+        let Some((old_pg, old_mg)) = self
+            .instance_by_id(id)
+            .map(|m| (m.peer_group, m.master_group))
+        else {
+            return;
+        };
+        if old_pg == 0 {
+            return;
+        }
+        let has_other_peer = self
+            .instances
+            .iter()
+            .any(|m| m.id != id && m.peer_group == old_pg);
+        if !has_other_peer {
+            for m in &mut self.instances {
+                if m.master_group == old_pg {
+                    m.master_group = old_mg;
+                }
+            }
+        }
+    }
+
+    fn collect_propagation_receivers<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        dst_id: u32,
+        mp_inode: u32,
+        file_dst_name: Option<super::OpenName>,
+        primary_pg: u32,
+        primary_mg: u32,
+        next_pg: &mut u32,
+    ) -> Result<Vec<PropReceiver>> {
+        let Some(dst_inst) = self.instance_by_id(dst_id) else {
+            return Ok(Vec::new());
+        };
+        if dst_inst.detached() || !dst_inst.is_shared() {
+            return Ok(Vec::new());
+        }
+        let root_pg = dst_inst.peer_group;
+        let mut group_map: Vec<(u32, u32)> = Vec::new();
+        group_map.try_reserve(4).map_err(|_| super::ENOMEM)?;
+        group_map.push((root_pg, primary_pg));
+        let mut queue: Vec<u32> = Vec::new();
+        queue.try_reserve(4).map_err(|_| super::ENOMEM)?;
+        queue.push(root_pg);
+        let mut receivers: Vec<PropReceiver> = Vec::new();
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let g = queue[cursor];
+            cursor += 1;
+            let child_g = group_map.iter().find(|&&(k, _)| k == g).unwrap().1;
+            if g == root_pg {
+                for m in &self.instances {
+                    if m.id == dst_id || m.detached() || m.peer_group != root_pg {
+                        continue;
+                    }
+                    if !self.mountpoint_visible_in(fs, m.root, mp_inode, file_dst_name) {
+                        continue;
+                    }
+                    receivers.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                    receivers.push(PropReceiver {
+                        target_id: m.id,
+                        target_ns: m.ns,
+                        peer_group: primary_pg,
+                        master_group: primary_mg,
+                        is_slave_copy: false,
+                        receiver_peer_group: m.peer_group,
+                    });
+                }
+            }
+            for m in &self.instances {
+                if m.id == dst_id || m.detached() || m.master_group != g {
+                    continue;
+                }
+                let slave_pg = if m.peer_group != 0 {
+                    if let Some(&(_, mapped)) = group_map.iter().find(|&&(k, _)| k == m.peer_group)
+                    {
+                        mapped
+                    } else {
+                        let new_g = *next_pg;
+                        *next_pg = new_g.checked_add(1).ok_or(-28isize)?;
+                        group_map.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                        group_map.push((m.peer_group, new_g));
+                        queue.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                        queue.push(m.peer_group);
+                        new_g
+                    }
+                } else {
+                    0
+                };
+                if !self.mountpoint_visible_in(fs, m.root, mp_inode, file_dst_name) {
+                    continue;
+                }
+                receivers.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                receivers.push(PropReceiver {
+                    target_id: m.id,
+                    target_ns: m.ns,
+                    peer_group: slave_pg,
+                    master_group: child_g,
+                    is_slave_copy: true,
+                    receiver_peer_group: m.peer_group,
+                });
+            }
+        }
+        Ok(receivers)
+    }
+
+    fn collect_propagation_closure(&self, start_id: u32) -> Result<Vec<u32>> {
+        let Some(start) = self.instance_by_id(start_id) else {
+            return Ok(Vec::new());
+        };
+        if start.detached() || !start.is_shared() {
+            return Ok(Vec::new());
+        }
+        let root_pg = start.peer_group;
+        let mut visited_groups: Vec<u32> = Vec::new();
+        visited_groups.try_reserve(4).map_err(|_| super::ENOMEM)?;
+        visited_groups.push(root_pg);
+        let mut peers: Vec<u32> = Vec::new();
+        let mut cursor = 0;
+        while cursor < visited_groups.len() {
+            let g = visited_groups[cursor];
+            cursor += 1;
+            if g == root_pg {
+                for m in &self.instances {
+                    if m.id != start_id && !m.detached() && m.peer_group == root_pg {
+                        peers.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                        peers.push(m.id);
+                    }
+                }
+            }
+            for m in &self.instances {
+                if m.id == start_id || m.detached() || m.master_group != g {
+                    continue;
+                }
+                if m.peer_group != 0 && !visited_groups.contains(&m.peer_group) {
+                    visited_groups.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                    visited_groups.push(m.peer_group);
+                }
+                if !peers.contains(&m.id) {
+                    peers.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                    peers.push(m.id);
+                }
+            }
+        }
+        Ok(peers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_subtree_children<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        orig_root_mount: u32,
+        orig_root_inode: u32,
+        new_root_id: u32,
+        target_ns: u32,
+        copy_unbindable: bool,
+        is_slave_copy: bool,
+        receiver_pg: u32,
+        sub_group_map: &mut Vec<(u32, u32, u32)>,
+        next_id: &mut u32,
+        next_pg: &mut u32,
+        out: &mut Vec<Instance>,
+    ) -> Result<()> {
+        let mut queue: Vec<(u32, u32, u32)> = Vec::new();
+        queue.try_reserve(4).map_err(|_| super::ENOMEM)?;
+        queue.push((orig_root_mount, orig_root_inode, new_root_id));
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let (orig_parent, orig_inode, new_parent) = queue[cursor];
+            cursor += 1;
+            for child in &self.instances {
+                if child.detached() || child.is_ns_root() || child.covered.mount != orig_parent {
+                    continue;
+                }
+                if child.is_proc_base() && !copy_unbindable {
+                    continue;
+                }
+                if child.unbindable && !copy_unbindable {
+                    continue;
+                }
+                let child_file_dst = child.file_names.map(|(_, d)| d);
+                if !child.is_proc_base()
+                    && !self.mountpoint_visible_in(
+                        fs,
+                        orig_inode,
+                        child.covered.inode,
+                        child_file_dst,
+                    )
+                {
+                    continue;
+                }
+                let id = *next_id;
+                *next_id = id.checked_add(1).ok_or(-28isize)?;
+                let (peer_group, master_group, unbindable) = if copy_unbindable {
+                    (child.peer_group, child.master_group, child.unbindable)
+                } else if is_slave_copy {
+                    let mg = if child.peer_group != 0 {
+                        child.peer_group
+                    } else {
+                        child.master_group
+                    };
+                    let pg =
+                        if receiver_pg != 0 && (child.peer_group != 0 || child.master_group != 0) {
+                            if let Some(&(_, _, mapped)) = sub_group_map
+                                .iter()
+                                .find(|&&(rpg, cid, _)| rpg == receiver_pg && cid == child.id)
+                            {
+                                mapped
+                            } else {
+                                let new_g = *next_pg;
+                                *next_pg = new_g.checked_add(1).ok_or(-28isize)?;
+                                sub_group_map.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                                sub_group_map.push((receiver_pg, child.id, new_g));
+                                new_g
+                            }
+                        } else {
+                            0
+                        };
+                    (pg, mg, false)
+                } else {
+                    (child.peer_group, child.master_group, false)
+                };
+                out.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                out.push(Instance {
+                    id,
+                    ns: target_ns,
+                    peer_group,
+                    master_group,
+                    unbindable,
+                    fs_root: child.fs_root,
+                    bind: if copy_unbindable { child.bind } else { true },
+                    file_names: child.file_names,
+                    root: child.root,
+                    covered: super::PathRef {
+                        inode: child.covered.inode,
+                        mount: new_parent,
+                    },
+                    flags: child.flags,
+                });
+                queue.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                queue.push((child.id, child.root, id));
+            }
+        }
+        Ok(())
+    }
+
+    fn tuck_existing_cover(
+        &mut self,
+        parent_id: u32,
+        mp_inode: u32,
+        file_dst_name: Option<super::OpenName>,
+        new_id: u32,
+        new_root: u32,
+    ) {
+        let target = super::PathRef {
+            inode: mp_inode,
+            mount: parent_id,
+        };
+        for m in &mut self.instances {
+            if m.id == new_id || m.detached() || m.is_ns_root() || m.is_proc_base() {
+                continue;
+            }
+            if m.covered != target {
+                continue;
+            }
+            let name_match = match (file_dst_name, m.file_names) {
+                (Some(expected), Some((_, actual))) => {
+                    expected.parent == actual.parent
+                        && expected.len == actual.len
+                        && expected.name[..expected.len as usize]
+                            == actual.name[..actual.len as usize]
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if name_match {
+                m.covered = super::PathRef {
+                    inode: new_root,
+                    mount: new_id,
+                };
+                break;
+            }
+        }
+    }
+
     #[inline(never)]
     fn bind_mount<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
         source: usize,
         target: usize,
+        recursive: bool,
         path: &mut [u8; MAX_PATH],
     ) -> Result<usize> {
         let (src, src_name) = self.mount_point(fs, U::path(source, path)?)?;
@@ -622,45 +1075,138 @@ impl FileState {
         {
             return Err(EINVAL);
         }
-        if self
-            .instances
-            .iter()
-            .any(|m| m.id == dst.mount && m.detached())
-        {
+        let src_inst = self.instance_by_id(src.mount).copied().ok_or(EINVAL)?;
+        if src_inst.unbindable {
             return Err(EINVAL);
         }
-        if self.instance_at_root(dst.path()).is_some() && src.path() != dst.path() {
-            return Err(EBUSY);
-        }
-        if src.is_directory()
-            && src.path() != dst.path()
-            && self.dir_is_same_or_ancestor(fs, src.inode, dst.inode)
-        {
+        let dst_inst = self.instance_by_id(dst.mount).copied().ok_or(EINVAL)?;
+        if dst_inst.detached() {
             return Err(EINVAL);
         }
-        let instance = self.clone_instance(src, src_name, dst.path(), dst_name)?;
-        self.instances.try_reserve(1).map_err(|_| super::ENOMEM)?;
-        self.next_mount_id = instance.id.checked_add(1).ok_or(-28isize)?;
-        self.instances.push(instance);
+        let mut next_id = self.next_mount_id;
+        let mut next_pg = self.next_peer_group;
+        let mut primary = self.clone_instance(src, src_name, dst.path(), dst_name, dst_inst.ns)?;
+        primary.id = next_id;
+        next_id = next_id.checked_add(1).ok_or(-28isize)?;
+        // Determine primary propagation state from source + destination parent.
+        if src_inst.peer_group != 0 {
+            primary.peer_group = src_inst.peer_group;
+            primary.master_group = src_inst.master_group;
+        } else if dst_inst.is_shared() {
+            primary.peer_group = next_pg;
+            next_pg = next_pg.checked_add(1).ok_or(-28isize)?;
+            primary.master_group = src_inst.master_group;
+        } else {
+            primary.peer_group = 0;
+            primary.master_group = src_inst.master_group;
+        }
+        let mut staged: Vec<Instance> = Vec::new();
+        staged.try_reserve(1).map_err(|_| super::ENOMEM)?;
+        staged.push(primary);
+        let mut sub_group_map: Vec<(u32, u32, u32)> = Vec::new();
+        if recursive {
+            self.stage_subtree_children(
+                fs,
+                src.mount,
+                src.inode,
+                primary.id,
+                dst_inst.ns,
+                false,
+                false,
+                0,
+                &mut sub_group_map,
+                &mut next_id,
+                &mut next_pg,
+                &mut staged,
+            )?;
+        }
+        let file_dst = primary.file_names.map(|(_, d)| d);
+        let receivers = self.collect_propagation_receivers(
+            fs,
+            dst.mount,
+            dst.inode,
+            file_dst,
+            primary.peer_group,
+            primary.master_group,
+            &mut next_pg,
+        )?;
+        let mut prop_roots: Vec<(u32, u32, Option<super::OpenName>, u32, u32)> = Vec::new();
+        for recv in receivers {
+            let prop_id = next_id;
+            next_id = next_id.checked_add(1).ok_or(-28isize)?;
+            let mut copy = primary;
+            copy.id = prop_id;
+            copy.ns = recv.target_ns;
+            copy.covered = super::PathRef {
+                inode: dst.inode,
+                mount: recv.target_id,
+            };
+            copy.peer_group = recv.peer_group;
+            copy.master_group = recv.master_group;
+            copy.unbindable = false;
+            staged.try_reserve(1).map_err(|_| super::ENOMEM)?;
+            staged.push(copy);
+            prop_roots.try_reserve(1).map_err(|_| super::ENOMEM)?;
+            prop_roots.push((recv.target_id, dst.inode, file_dst, prop_id, copy.root));
+            if recursive {
+                self.stage_subtree_children(
+                    fs,
+                    src.mount,
+                    src.inode,
+                    prop_id,
+                    recv.target_ns,
+                    false,
+                    recv.is_slave_copy,
+                    recv.receiver_peer_group,
+                    &mut sub_group_map,
+                    &mut next_id,
+                    &mut next_pg,
+                    &mut staged,
+                )?;
+            }
+        }
+        self.instances
+            .try_reserve(staged.len())
+            .map_err(|_| super::ENOMEM)?;
+        for (parent_id, mp_inode, f_dst, new_id, new_root) in prop_roots {
+            self.tuck_existing_cover(parent_id, mp_inode, f_dst, new_id, new_root);
+        }
+        self.instances.extend(staged);
+        self.next_mount_id = next_id;
+        self.next_peer_group = next_pg;
         Ok(0)
     }
 
-    fn clone_instance(
+    pub(super) fn clone_instance(
         &self,
         src: super::Located,
         mut src_name: super::OpenName,
         covered: super::PathRef,
         dst_name: super::OpenName,
+        ns: u32,
     ) -> Result<Instance> {
         let original = self.instances.iter().find(|m| m.id == src.mount);
-        let flags = original.map_or(
-            if src.inode < FIRST_INODE {
-                MS_RDONLY
-            } else {
-                0
-            },
-            |m| m.flags,
-        );
+        if original.is_some_and(|m| m.unbindable) {
+            return Err(EINVAL);
+        }
+        let flags = match original {
+            Some(m) if !m.is_ns_root() => m.flags,
+            Some(m) => {
+                m.flags
+                    | if src.inode < FIRST_INODE {
+                        MS_RDONLY
+                    } else {
+                        0
+                    }
+            }
+            None => {
+                if src.inode < FIRST_INODE {
+                    MS_RDONLY
+                } else {
+                    0
+                }
+            }
+        };
         let file_names = if src.is_file() {
             if let Some((name, _)) = original.and_then(|m| m.file_names) {
                 src_name = name;
@@ -677,8 +1223,11 @@ impl FileState {
             root => root,
         };
         Ok(Instance {
-            propagation: Propagation::Private,
             id: self.next_mount_id,
+            ns,
+            peer_group: 0,
+            master_group: 0,
+            unbindable: false,
             fs_root,
             bind: true,
             file_names,
@@ -688,16 +1237,17 @@ impl FileState {
         })
     }
 
-    fn in_subtree(&self, mut id: u32, ancestor: u32) -> bool {
+    pub(super) fn in_subtree(&self, mut id: u32, ancestor: u32) -> bool {
+        let mut steps = 0;
         while id != ancestor {
-            if id == 2 {
-                id = 1;
-                continue;
-            }
-            let Some(m) = self.instances.iter().find(|m| m.id == id) else {
+            let Some(m) = self.instance_by_id(id) else {
                 return false;
             };
+            if m.detached() || m.is_ns_root() || steps >= self.instances.len() {
+                return false;
+            }
             id = m.covered.mount;
+            steps += 1;
         }
         true
     }
@@ -715,22 +1265,23 @@ impl FileState {
         self.relocate(fs, src, dst, name)
     }
 
-    fn relocate<R: ReadAt>(
+    pub(super) fn relocate<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
         src: super::Located,
         dst: super::Located,
         name: super::OpenName,
     ) -> Result<usize> {
-        let current = self.instance_at_root(src.path()).ok_or(EINVAL)?;
+        let current = *self.instance_at_root(src.path()).ok_or(EINVAL)?;
+        if current.is_ns_root() || current.is_proc_base() {
+            return Err(EINVAL);
+        }
         if dst.links == 0 {
             return Err(super::ENOENT);
         }
+        let dst_inst = self.instance_by_id(dst.mount).copied().ok_or(EINVAL)?;
         // No namespace for a new attachment below a detached tree.
-        if self
-            .instances
-            .iter()
-            .any(|m| m.id == dst.mount && m.detached())
+        if dst_inst.detached()
             || self
                 .instances
                 .iter()
@@ -738,30 +1289,94 @@ impl FileState {
         {
             return Err(EBUSY);
         }
-        if current.propagation != Propagation::Private || self.in_subtree(dst.mount, src.mount) {
+        // Linux forbids moving a mount whose current parent is shared, or
+        // moving an unbindable mount onto a shared parent.
+        if !current.detached()
+            && self
+                .instance_by_id(current.covered.mount)
+                .is_some_and(Instance::is_shared)
+        {
+            return Err(EINVAL);
+        }
+        if current.unbindable && dst_inst.is_shared() {
+            return Err(EINVAL);
+        }
+        if self.in_subtree(dst.mount, src.mount) {
             return Err(EINVAL);
         }
         if src.is_directory() != dst.is_directory() {
             return Err(ENOTDIR);
         }
-        if self.instance_at_root(dst.path()).is_some()
-            || dst.inode == ext4::ROOT
-            || procfs::is_proc(dst.inode)
-            || dst.inode == rtc::DEV
-        {
+        if dst.inode == ext4::ROOT || procfs::is_proc(dst.inode) || dst.inode == rtc::DEV {
             return Err(EBUSY);
         }
         if !dst.is_directory() && (!dst.is_file() || name.len == 0) {
             return Err(EINVAL);
         }
-        if current.bind
-            && src.is_directory()
-            && self.dir_is_same_or_ancestor(fs, src.inode, dst.inode)
-        {
-            return Err(EINVAL);
+        let mut next_id = self.next_mount_id;
+        let mut next_pg = self.next_peer_group;
+        let promoted_pg = if dst_inst.is_shared() && current.peer_group == 0 {
+            let g = next_pg;
+            next_pg = next_pg.checked_add(1).ok_or(-28isize)?;
+            g
+        } else {
+            current.peer_group
+        };
+        let file_dst = current.file_names.map(|_| name);
+        let mut staged: Vec<Instance> = Vec::new();
+        let mut prop_roots: Vec<(u32, u32, Option<super::OpenName>, u32, u32)> = Vec::new();
+        if dst_inst.is_shared() {
+            let receivers = self.collect_propagation_receivers(
+                fs,
+                dst.mount,
+                dst.inode,
+                file_dst,
+                promoted_pg,
+                current.master_group,
+                &mut next_pg,
+            )?;
+            let mut sub_group_map: Vec<(u32, u32, u32)> = Vec::new();
+            for recv in receivers {
+                let prop_id = next_id;
+                next_id = next_id.checked_add(1).ok_or(-28isize)?;
+                let mut copy = current;
+                copy.id = prop_id;
+                copy.ns = recv.target_ns;
+                copy.bind = true;
+                copy.covered = super::PathRef {
+                    inode: dst.inode,
+                    mount: recv.target_id,
+                };
+                if let Some((_, dst_n)) = &mut copy.file_names {
+                    *dst_n = name;
+                }
+                copy.peer_group = recv.peer_group;
+                copy.master_group = recv.master_group;
+                copy.unbindable = false;
+                staged.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                staged.push(copy);
+                prop_roots.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                prop_roots.push((recv.target_id, dst.inode, file_dst, prop_id, copy.root));
+                self.stage_subtree_children(
+                    fs,
+                    current.id,
+                    current.root,
+                    prop_id,
+                    recv.target_ns,
+                    false,
+                    recv.is_slave_copy,
+                    recv.receiver_peer_group,
+                    &mut sub_group_map,
+                    &mut next_id,
+                    &mut next_pg,
+                    &mut staged,
+                )?;
+            }
         }
-        // All fallible checks precede the update. Child attachments, open
-        // descriptions and cwd refer to the unchanged instance ID.
+        self.instances
+            .try_reserve(staged.len())
+            .map_err(|_| super::ENOMEM)?;
+        // All fallible checks and reservations precede the update.
         if !current.bind {
             if src.inode == fat::FIRST {
                 self.mount.get_mut().covered = dst.inode;
@@ -783,35 +1398,123 @@ impl FileState {
                     .covered = dst.inode;
             }
         }
+        let target_ns = dst_inst.ns;
+        for index in 0..self.instances.len() {
+            let id = self.instances[index].id;
+            if id == src.mount || self.in_subtree(id, src.mount) {
+                self.instances[index].ns = target_ns;
+            }
+        }
         let moved = self
             .instances
             .iter_mut()
             .find(|m| m.id == src.mount)
             .unwrap();
         moved.covered = dst.path();
+        moved.peer_group = promoted_pg;
         if let Some((_, dst_name)) = &mut moved.file_names {
             *dst_name = name;
         }
+        for (parent_id, mp_inode, f_dst, new_id, new_root) in prop_roots {
+            self.tuck_existing_cover(parent_id, mp_inode, f_dst, new_id, new_root);
+        }
+        self.instances.extend(staged);
+        self.next_mount_id = next_id;
+        self.next_peer_group = next_pg;
         Ok(0)
     }
 
-    fn set_private(&mut self, path: super::PathRef, recursive: bool) -> Result<usize> {
-        if path != super::ROOT_PATH
-            && path.inode != procfs::ROOT
-            && self.instance_at_root(path).is_none()
-        {
+    pub(super) fn set_propagation(
+        &mut self,
+        path: super::PathRef,
+        flag: usize,
+        recursive: bool,
+    ) -> Result<usize> {
+        if self.instance_at_root(path).is_none() {
             return Err(EINVAL);
         }
-        for index in 0..self.instances.len() {
-            let id = self.instances[index].id;
-            if id == path.mount || recursive && self.in_subtree(id, path.mount) {
-                self.instances[index].propagation = Propagation::Private;
+        let mut ids: Vec<u32> = Vec::new();
+        for m in &self.instances {
+            if m.id == path.mount || (recursive && self.in_subtree(m.id, path.mount)) {
+                ids.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                ids.push(m.id);
+            }
+        }
+        for id in ids {
+            match flag {
+                MS_PRIVATE => {
+                    self.detach_from_peer_group(id);
+                    if let Some(m) = self.instances.iter_mut().find(|m| m.id == id) {
+                        m.peer_group = 0;
+                        m.master_group = 0;
+                        m.unbindable = false;
+                    }
+                }
+                MS_UNBINDABLE => {
+                    self.detach_from_peer_group(id);
+                    if let Some(m) = self.instances.iter_mut().find(|m| m.id == id) {
+                        m.peer_group = 0;
+                        m.master_group = 0;
+                        m.unbindable = true;
+                    }
+                }
+                MS_SHARED => {
+                    let needs_pg = self.instance_by_id(id).is_some_and(|m| m.peer_group == 0);
+                    let new_pg = if needs_pg {
+                        let g = self.next_peer_group;
+                        self.next_peer_group = g.checked_add(1).ok_or(-28isize)?;
+                        Some(g)
+                    } else {
+                        None
+                    };
+                    if let Some(m) = self.instances.iter_mut().find(|m| m.id == id) {
+                        m.unbindable = false;
+                        if let Some(g) = new_pg {
+                            m.peer_group = g;
+                        }
+                    }
+                }
+                MS_SLAVE => {
+                    let Some((old_pg, old_mg)) = self
+                        .instance_by_id(id)
+                        .map(|m| (m.peer_group, m.master_group))
+                    else {
+                        continue;
+                    };
+                    if old_pg != 0 {
+                        let has_other_peer = self
+                            .instances
+                            .iter()
+                            .any(|m| m.id != id && m.peer_group == old_pg);
+                        if has_other_peer {
+                            if let Some(m) = self.instances.iter_mut().find(|m| m.id == id) {
+                                m.peer_group = 0;
+                                m.master_group = old_pg;
+                                m.unbindable = false;
+                            }
+                        } else {
+                            for m in &mut self.instances {
+                                if m.master_group == old_pg {
+                                    m.master_group = old_mg;
+                                }
+                            }
+                            if let Some(m) = self.instances.iter_mut().find(|m| m.id == id) {
+                                m.peer_group = 0;
+                                m.master_group = old_mg;
+                                m.unbindable = false;
+                            }
+                        }
+                    } else if let Some(m) = self.instances.iter_mut().find(|m| m.id == id) {
+                        m.unbindable = false;
+                    }
+                }
+                _ => return Err(EINVAL),
             }
         }
         Ok(0)
     }
 
-    fn instance_busy(&self, id: u32) -> bool {
+    fn instance_busy_excluding(&self, id: u32, ignore_children: &[u32]) -> bool {
         self.files.iter().flatten().any(|open| open.mount == id)
             || self
                 .paths
@@ -826,7 +1529,13 @@ impl FileState {
                 .iter()
                 .any(|m| m.backing_mounts.contains(&id))
             || self.fifo_opens.iter().any(|pending| pending.mount == id)
-            || self.instances.iter().any(|m| m.covered.mount == id)
+            || self.instances.iter().any(|m| {
+                !m.is_ns_root() && m.covered.mount == id && !ignore_children.contains(&m.id)
+            })
+    }
+
+    fn instance_busy(&self, id: u32) -> bool {
+        self.instance_busy_excluding(id, &[])
     }
 
     // Keep the mount pathname buffer off the general syscall dispatch frame.
@@ -845,16 +1554,13 @@ impl FileState {
         let attrs = match op {
             MountOp::Move => return self.move_mount::<U, R>(fs, source, target, &mut path),
             MountOp::Propagation { flag, recursive } => {
-                if flag != MS_PRIVATE {
-                    return Err(EINVAL);
-                }
                 let node = self.resolve(
                     fs,
                     self.paths[self.fs_index].cwd,
                     U::path(target, &mut path)?,
                     true,
                 )?;
-                return self.set_private(node.path(), recursive);
+                return self.set_propagation(node.path(), flag, recursive);
             }
             MountOp::BindRemount { attrs } => {
                 let target = self.resolve(
@@ -866,10 +1572,7 @@ impl FileState {
                 return self.bind_remount(target.path(), attrs);
             }
             MountOp::Bind { recursive } => {
-                if recursive {
-                    return Err(EINVAL);
-                }
-                return self.bind_mount::<U, R>(fs, source, target, &mut path);
+                return self.bind_mount::<U, R>(fs, source, target, recursive, &mut path);
             }
             MountOp::Remount { attrs } => {
                 let cwd = self.paths[self.fs_index].cwd;
@@ -975,19 +1678,13 @@ impl FileState {
         if !target.is_directory() {
             return Err(ENOTDIR);
         }
-        if self
-            .instances
-            .iter()
-            .any(|m| m.id == target.mount && m.detached())
-            || self.instance_at_root(target.path()).is_some()
-            || matches!(
-                target.inode,
-                ext4::ROOT | rtc::DEV | fat::FIRST | ext2::ROOT
-            )
+        let dst_inst = self.instance_by_id(target.mount).copied().ok_or(EINVAL)?;
+        if dst_inst.detached()
+            || matches!(target.inode, ext4::ROOT | rtc::DEV)
             || procfs::is_proc(target.inode)
-            || self.tmpfs_root(target.inode).is_some()
-            || self.overlay_is_mount_root(target.inode)
-            || self.overlay_root_for_covered(target.inode).is_some()
+            || (matches!(mount_kind, MountKind::Overlay)
+                && (self.overlay_is_mount_root(target.inode)
+                    || self.overlay_root_for_covered(target.inode).is_some()))
         {
             return Err(EBUSY);
         }
@@ -996,9 +1693,33 @@ impl FileState {
         } else {
             U::path(options, &mut path)?
         };
-        let id = self.next_mount_id;
-        let next = id.checked_add(1).ok_or(-28isize)?;
-        self.instances.try_reserve(1).map_err(|_| -12isize)?;
+        let mut next_id = self.next_mount_id;
+        let mut next_pg = self.next_peer_group;
+        let id = next_id;
+        next_id = id.checked_add(1).ok_or(-28isize)?;
+        let primary_pg = if dst_inst.is_shared() {
+            let g = next_pg;
+            next_pg = g.checked_add(1).ok_or(-28isize)?;
+            g
+        } else {
+            0
+        };
+        let receivers = if dst_inst.is_shared() {
+            self.collect_propagation_receivers(
+                fs,
+                target.mount,
+                target.inode,
+                None,
+                primary_pg,
+                0,
+                &mut next_pg,
+            )?
+        } else {
+            Vec::new()
+        };
+        self.instances
+            .try_reserve(1 + receivers.len())
+            .map_err(|_| -12isize)?;
         let root = match mount_kind {
             MountKind::Tmpfs => {
                 self.attach_tmpfs::<U>(target.inode, flags, options, saved_source)?;
@@ -1070,10 +1791,12 @@ impl FileState {
                 ext2::ROOT
             }
         };
-        self.next_mount_id = next;
         self.instances.push(Instance {
-            propagation: Propagation::Private,
             id,
+            ns: dst_inst.ns,
+            peer_group: primary_pg,
+            master_group: 0,
+            unbindable: false,
             root,
             fs_root: root,
             bind: false,
@@ -1081,6 +1804,29 @@ impl FileState {
             covered: target.path(),
             flags,
         });
+        for recv in receivers {
+            let prop_id = next_id;
+            next_id = next_id.checked_add(1).ok_or(-28isize)?;
+            self.tuck_existing_cover(recv.target_id, target.inode, None, prop_id, root);
+            self.instances.push(Instance {
+                id: prop_id,
+                ns: recv.target_ns,
+                peer_group: recv.peer_group,
+                master_group: recv.master_group,
+                unbindable: false,
+                root,
+                fs_root: root,
+                bind: true,
+                file_names: None,
+                covered: super::PathRef {
+                    inode: target.inode,
+                    mount: recv.target_id,
+                },
+                flags,
+            });
+        }
+        self.next_mount_id = next_id;
+        self.next_peer_group = next_pg;
         Ok(0)
     }
 
@@ -1091,32 +1837,190 @@ impl FileState {
         target: usize,
         flags: usize,
     ) -> Result<usize> {
-        if flags != 0 {
+        if flags & !(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW) != 0
+            || (flags & MNT_EXPIRE != 0 && flags & (MNT_FORCE | MNT_DETACH) != 0)
+        {
             return Err(EINVAL);
         }
         let mut path = [0; MAX_PATH];
         let cwd = self.paths[self.fs_index].cwd;
-        let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
-        self.release_instance(target.path())
+        let follow = flags & UMOUNT_NOFOLLOW == 0;
+        let target = self.resolve(fs, cwd, U::path(target, &mut path)?, follow)?;
+        if flags & MNT_DETACH != 0 {
+            self.detach_mount(target.path())
+        } else {
+            self.unmount_with_propagation(target.path())
+        }
+    }
+
+    fn collect_propagated_unmounts(&self, target: &Instance) -> Result<Vec<u32>> {
+        let mut extra = Vec::new();
+        if target.detached() || target.is_ns_root() || target.is_proc_base() {
+            return Ok(extra);
+        }
+        let parent_id = target.covered.mount;
+        let mp_inode = target.covered.inode;
+        let mp_file = target.file_names.map(|(_, d)| d);
+        let peers = self.collect_propagation_closure(parent_id)?;
+        for peer_id in peers {
+            for m in &self.instances {
+                if m.id == target.id || m.detached() || m.is_ns_root() || m.is_proc_base() {
+                    continue;
+                }
+                if m.covered.mount != peer_id || m.covered.inode != mp_inode {
+                    continue;
+                }
+                let name_match = match (mp_file, m.file_names) {
+                    (Some(a), Some((_, b))) => {
+                        a.parent == b.parent
+                            && a.len == b.len
+                            && a.name[..a.len as usize] == b.name[..b.len as usize]
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                if name_match && !extra.contains(&m.id) {
+                    extra.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                    extra.push(m.id);
+                }
+            }
+        }
+        Ok(extra)
+    }
+
+    fn try_untuck_and_release(&mut self, id: u32) {
+        let Some(m) = self.instance_by_id(id).copied() else {
+            return;
+        };
+        if m.is_ns_root() || m.is_proc_base() {
+            return;
+        }
+        // Check if `m` was tucked underneath a single cover mounted directly
+        // on `m`'s root (just like Linux's propagate_umount reparenting).
+        let cover_id = {
+            let mut found = None;
+            let mut count = 0usize;
+            for child in &self.instances {
+                if !child.detached() && !child.is_ns_root() && child.covered.mount == m.id {
+                    count += 1;
+                    if child.covered.inode == m.root {
+                        found = Some(child.id);
+                    }
+                }
+            }
+            if count == 1 { found } else { None }
+        };
+        if let Some(top_id) = cover_id {
+            if !self.instance_busy_excluding(m.id, &[top_id]) {
+                if let Some(top) = self.instances.iter_mut().find(|x| x.id == top_id) {
+                    top.covered = m.covered;
+                }
+                let _ = self.release_instance(super::PathRef {
+                    inode: m.root,
+                    mount: m.id,
+                });
+            }
+        } else if !self.instance_busy(m.id) {
+            let _ = self.release_instance(super::PathRef {
+                inode: m.root,
+                mount: m.id,
+            });
+        }
+    }
+
+    fn unmount_with_propagation(&mut self, target: super::PathRef) -> Result<usize> {
+        let inst = *self.instance_at_root(target).ok_or(EINVAL)?;
+        if inst.is_ns_root() || inst.is_proc_base() {
+            return Err(EBUSY);
+        }
+        if self.instance_busy(inst.id) {
+            return Err(EBUSY);
+        }
+        let propagated = self.collect_propagated_unmounts(&inst)?;
+        // First release any unbusy (or tucked) propagated siblings so backends
+        // stay alive until the last instance is released.
+        for id in propagated {
+            self.try_untuck_and_release(id);
+        }
+        self.release_instance(target)
+    }
+
+    fn detach_mount(&mut self, target: super::PathRef) -> Result<usize> {
+        let inst = *self.instance_at_root(target).ok_or(EINVAL)?;
+        if inst.is_ns_root() || inst.is_proc_base() {
+            return Err(EBUSY);
+        }
+        let mut roots = Vec::new();
+        roots.try_reserve(1).map_err(|_| super::ENOMEM)?;
+        roots.push(inst.id);
+        let propagated = self.collect_propagated_unmounts(&inst)?;
+        for id in propagated {
+            if !roots.contains(&id) {
+                roots.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                roots.push(id);
+            }
+        }
+        let mut detached_ids = Vec::new();
+        for &r in &roots {
+            for m in &self.instances {
+                if (m.id == r || self.in_subtree(m.id, r)) && !detached_ids.contains(&m.id) {
+                    detached_ids.try_reserve(1).map_err(|_| super::ENOMEM)?;
+                    detached_ids.push(m.id);
+                }
+            }
+        }
+        for &id in &detached_ids {
+            self.detach_from_peer_group(id);
+            if let Some(m) = self.instances.iter_mut().find(|m| m.id == id) {
+                m.covered = super::PathRef { inode: 0, mount: 0 };
+                m.peer_group = 0;
+                m.master_group = 0;
+                m.unbindable = false;
+                m.ns = 0;
+            }
+        }
+        self.reap_detached();
+        Ok(0)
+    }
+
+    pub(super) fn reap_detached(&mut self) {
+        loop {
+            let candidate = self
+                .instances
+                .iter()
+                .rev()
+                .find(|m| m.detached() && !self.instance_busy(m.id))
+                .map(|m| super::PathRef {
+                    inode: m.root,
+                    mount: m.id,
+                });
+            let Some(path) = candidate else {
+                break;
+            };
+            if self.release_instance(path).is_err() {
+                break;
+            }
+        }
     }
 
     pub(super) fn release_detached(&mut self, id: u32) {
         if id <= super::fs_context::ANON_MOUNT {
             return;
         }
-        if let Some(m) = self.instances.iter().find(|m| m.id == id && m.detached()) {
-            let _ = self.release_instance(super::PathRef {
-                inode: m.root,
-                mount: id,
-            });
+        if self.instances.iter().any(|m| m.id == id && m.detached()) {
+            self.reap_detached();
         }
     }
 
     fn release_instance(&mut self, target: super::PathRef) -> Result<usize> {
-        let instance = self.instance_at_root(target).ok_or(EINVAL)?;
+        let instance = *self.instance_at_root(target).ok_or(EINVAL)?;
+        if instance.is_ns_root() || instance.is_proc_base() {
+            return Err(EBUSY);
+        }
         if self.instance_busy(instance.id) {
             return Err(EBUSY);
         }
+        self.detach_from_peer_group(instance.id);
         let root = instance.fs_root;
         // The backend outlives its original attachment if aliases remain.
         // No filesystem-wide watch or page is released on an intermediate detach.
@@ -1132,19 +2036,17 @@ impl FileState {
                 } else if root == ext2::ROOT {
                     self.ext2_mount.get_mut().covered = 0;
                 } else if overlay::contains(root) {
-                    self.overlay
+                    if let Some(m) = self
+                        .overlay
                         .get_mut()
                         .mounts
                         .iter_mut()
                         .find(|m| m.root == root)
-                        .ok_or(EINVAL)?
-                        .covered = 0;
-                } else {
-                    self.tmpfs
-                        .iter_mut()
-                        .find(|m| m.root == root)
-                        .ok_or(EINVAL)?
-                        .covered = 0;
+                    {
+                        m.covered = 0;
+                    }
+                } else if let Some(m) = self.tmpfs.iter_mut().find(|m| m.root == root) {
+                    m.covered = 0;
                 }
             }
             self.instances.retain(|m| m.id != target.mount);
@@ -1263,24 +2165,6 @@ impl FileState {
         } else {
             b"/dev/vda"
         };
-        let fixed = [
-            MountView {
-                root: ext4::ROOT,
-                kind: b"ext4",
-                source: ext4_source,
-                read_only: true,
-                tmpfs: None,
-                overlay: None,
-            },
-            MountView {
-                root: procfs::ROOT,
-                kind: b"proc",
-                source: b"proc",
-                read_only: true,
-                tmpfs: None,
-                overlay: None,
-            },
-        ];
         let fat = self.mount.borrow();
         let vfat = self
             .blocks
@@ -1317,144 +2201,193 @@ impl FileState {
                 tmpfs: None,
                 overlay: None,
             });
-        let tmpfs = self.tmpfs.iter().map(|mount| MountView {
-            root: mount.root,
-            kind: b"tmpfs",
-            source: mount.source.as_deref().unwrap_or(b"none"),
-            read_only: mount.read_only,
-            tmpfs: Some(mount),
-            overlay: None,
-        });
         let overlay_summaries = self.overlay_mount_views();
-        let overlays = overlay_summaries.iter().map(|mount| MountView {
-            root: mount.root,
-            kind: b"overlay",
-            source: &mount.source,
-            read_only: mount.read_only,
-            tmpfs: None,
-            overlay: Some(mount),
-        });
+        let target_ns = self.instance_by_id(root.mount).map_or(1, |m| m.ns);
         let mut out = ProcOutput {
             offset,
             output,
             len: 0,
         };
         let mut path = [0; MAX_PATH];
-        for mount in fixed
-            .into_iter()
-            .chain(vfat)
-            .chain(ext2_view)
-            .chain(tmpfs)
-            .chain(overlays)
-        {
-            let fixed_id = match mount.root {
-                ext4::ROOT => Some(1),
-                procfs::ROOT => Some(2),
-                _ => None,
+        for inst in &self.instances {
+            if inst.detached() || inst.ns != target_ns {
+                continue;
+            }
+            if out.len == out.output.len() {
+                return Ok(out.len);
+            }
+            let mount = match inst.fs_root {
+                ext4::ROOT => MountView {
+                    root: ext4::ROOT,
+                    kind: b"ext4",
+                    source: ext4_source,
+                    read_only: true,
+                    tmpfs: None,
+                    overlay: None,
+                },
+                procfs::ROOT => MountView {
+                    root: procfs::ROOT,
+                    kind: b"proc",
+                    source: b"proc",
+                    read_only: true,
+                    tmpfs: None,
+                    overlay: None,
+                },
+                fat::FIRST => {
+                    let Some(view) = vfat.as_ref() else {
+                        continue;
+                    };
+                    MountView {
+                        root: view.root,
+                        kind: view.kind,
+                        source: view.source,
+                        read_only: view.read_only,
+                        tmpfs: None,
+                        overlay: None,
+                    }
+                }
+                ext2::ROOT => {
+                    let Some(view) = ext2_view.as_ref() else {
+                        continue;
+                    };
+                    MountView {
+                        root: view.root,
+                        kind: view.kind,
+                        source: view.source,
+                        read_only: view.read_only,
+                        tmpfs: None,
+                        overlay: None,
+                    }
+                }
+                fs_root if overlay::contains(fs_root) => {
+                    let Some(ovl) = overlay_summaries.iter().find(|o| o.root == fs_root) else {
+                        continue;
+                    };
+                    MountView {
+                        root: ovl.root,
+                        kind: b"overlay",
+                        source: &ovl.source,
+                        read_only: ovl.read_only,
+                        tmpfs: None,
+                        overlay: Some(ovl),
+                    }
+                }
+                fs_root => {
+                    let Some(t) = self.tmpfs.iter().find(|t| t.root == fs_root) else {
+                        continue;
+                    };
+                    MountView {
+                        root: t.root,
+                        kind: b"tmpfs",
+                        source: t.source.as_deref().unwrap_or(b"none"),
+                        read_only: t.read_only,
+                        tmpfs: Some(t),
+                        overlay: None,
+                    }
+                }
             };
-            let views = fixed_id.map(|id| (id, 1, mount.root)).into_iter().chain(
-                self.instances
-                    .iter()
-                    .filter(|m| !m.detached() && m.fs_root == mount.root)
-                    .map(|m| (m.id, m.covered.mount, m.root)),
-            );
-            for (id, parent, inode) in views {
-                if out.len == out.output.len() {
-                    return Ok(out.len);
+            let id = inst.id;
+            let parent = if inst.is_ns_root() {
+                inst.id
+            } else {
+                inst.covered.mount
+            };
+            let inode = inst.root;
+            let at = super::PathRef { inode, mount: id };
+            let (start, visible) = self.directory_path_from(fs, at, root, &mut path, false)?;
+            if !visible {
+                continue;
+            }
+            let path = &path[start..MAX_PATH - 1];
+            let super_ro = mount.read_only && !(inode >= FIRST_INODE && mount.root == ext4::ROOT);
+            let access = if super_ro || self.check_mount_write(id).is_err() {
+                b"ro"
+            } else {
+                b"rw"
+            };
+            if mountinfo {
+                let super::blocks::DeviceNumber { major, minor } = self.stat_device(inode);
+                write!(out, "{id} {parent} {major}:{minor} ").unwrap();
+                let source_name = inst.file_names.as_ref().map(|(src, _)| src);
+                let mut source_path = [0; MAX_PATH];
+                let (start, _) = self.directory_path_from(
+                    fs,
+                    super::PathRef {
+                        inode: source_name.map_or(inode, |src| src.parent),
+                        mount: 0,
+                    },
+                    super::PathRef {
+                        inode: mount.root,
+                        mount: 0,
+                    },
+                    &mut source_path,
+                    false,
+                )?;
+                append_escaped(&mut out, &source_path[start..MAX_PATH - 1]);
+                if let Some(src) = source_name {
+                    if start != MAX_PATH - 2 {
+                        out.append(b"/");
+                    }
+                    append_escaped(&mut out, &src.name[..src.len as usize]);
                 }
-                let at = super::PathRef { inode, mount: id };
-                let (start, visible) = self.directory_path_from(fs, at, root, &mut path, false)?;
-                if !visible {
-                    continue;
+                out.append(b" ");
+                append_escaped(&mut out, path);
+                out.append(b" ");
+                out.append(access);
+                append_flags(&mut out, self.mount_flags(id));
+                if inst.peer_group != 0 {
+                    write!(out, " shared:{}", inst.peer_group).unwrap();
                 }
-                let path = &path[start..MAX_PATH - 1];
-                let super_ro =
-                    mount.read_only && !(inode >= FIRST_INODE && mount.root == ext4::ROOT);
-                let access = if super_ro || self.check_mount_write(id).is_err() {
-                    b"ro"
-                } else {
-                    b"rw"
-                };
-                if mountinfo {
-                    let super::blocks::DeviceNumber { major, minor } = self.stat_device(inode);
-                    write!(out, "{id} {parent} {major}:{minor} ").unwrap();
-                    let primary = self.mount_id(mount.root);
-                    let source_name = self
-                        .instances
-                        .iter()
-                        .find(|m| m.id == id)
-                        .and_then(|m| m.file_names.as_ref().map(|(src, _)| src));
-                    let mut source_path = [0; MAX_PATH];
-                    let (start, _) = self.directory_path_from(
-                        fs,
-                        super::PathRef {
-                            inode: source_name.map_or(inode, |src| src.parent),
-                            mount: primary,
-                        },
-                        super::PathRef {
-                            inode: mount.root,
-                            mount: primary,
-                        },
-                        &mut source_path,
-                        false,
-                    )?;
-                    append_escaped(&mut out, &source_path[start..MAX_PATH - 1]);
-                    if let Some(src) = source_name {
-                        if start != MAX_PATH - 2 {
-                            out.append(b"/");
-                        }
-                        append_escaped(&mut out, &src.name[..src.len as usize]);
-                    }
-                    out.append(b" ");
-                    append_escaped(&mut out, path);
-                    out.append(b" ");
-                    out.append(access);
-                    append_flags(&mut out, self.mount_flags(id));
-                    out.append(b" - ");
-                    out.append(mount.kind);
-                    out.append(b" ");
-                    append_escaped(&mut out, mount.source);
-                    out.append(b" ");
-                    out.append(if super_ro { b"ro" } else { b"rw" });
-                    if let Some(tmpfs) = mount.tmpfs {
-                        if let Some(size_kib) = tmpfs.size_kib {
-                            write!(out, ",size={size_kib}k").unwrap();
-                        }
-                        write!(
-                            out,
-                            ",mode={:o},uid={},gid={}",
-                            tmpfs.mode, tmpfs.uid, tmpfs.gid
-                        )
-                        .unwrap();
-                    }
-                    if let Some(ovl) = mount.overlay {
-                        out.append(b",lowerdir=");
-                        append_escaped(&mut out, &ovl.lower_opt);
-                        out.append(b",upperdir=");
-                        append_escaped(&mut out, &ovl.upper_opt);
-                        out.append(b",workdir=");
-                        append_escaped(&mut out, &ovl.work_opt);
-                    }
-                    out.append(b"\n");
-                } else {
-                    append_escaped(&mut out, mount.source);
-                    out.append(b" ");
-                    append_escaped(&mut out, path);
-                    out.append(b" ");
-                    out.append(mount.kind);
-                    out.append(b" ");
-                    out.append(access);
-                    append_flags(&mut out, self.mount_flags(id));
-                    if let Some(ovl) = mount.overlay {
-                        out.append(b",lowerdir=");
-                        append_escaped(&mut out, &ovl.lower_opt);
-                        out.append(b",upperdir=");
-                        append_escaped(&mut out, &ovl.upper_opt);
-                        out.append(b",workdir=");
-                        append_escaped(&mut out, &ovl.work_opt);
-                    }
-                    out.append(b" 0 0\n");
+                if inst.master_group != 0 {
+                    write!(out, " master:{}", inst.master_group).unwrap();
                 }
+                if inst.unbindable {
+                    out.append(b" unbindable");
+                }
+                out.append(b" - ");
+                out.append(mount.kind);
+                out.append(b" ");
+                append_escaped(&mut out, mount.source);
+                out.append(b" ");
+                out.append(if super_ro { b"ro" } else { b"rw" });
+                if let Some(tmpfs) = mount.tmpfs {
+                    if let Some(size_kib) = tmpfs.size_kib {
+                        write!(out, ",size={size_kib}k").unwrap();
+                    }
+                    write!(
+                        out,
+                        ",mode={:o},uid={},gid={}",
+                        tmpfs.mode, tmpfs.uid, tmpfs.gid
+                    )
+                    .unwrap();
+                }
+                if let Some(ovl) = mount.overlay {
+                    out.append(b",lowerdir=");
+                    append_escaped(&mut out, &ovl.lower_opt);
+                    out.append(b",upperdir=");
+                    append_escaped(&mut out, &ovl.upper_opt);
+                    out.append(b",workdir=");
+                    append_escaped(&mut out, &ovl.work_opt);
+                }
+                out.append(b"\n");
+            } else {
+                append_escaped(&mut out, mount.source);
+                out.append(b" ");
+                append_escaped(&mut out, path);
+                out.append(b" ");
+                out.append(mount.kind);
+                out.append(b" ");
+                out.append(access);
+                append_flags(&mut out, self.mount_flags(id));
+                if let Some(ovl) = mount.overlay {
+                    out.append(b",lowerdir=");
+                    append_escaped(&mut out, &ovl.lower_opt);
+                    out.append(b",upperdir=");
+                    append_escaped(&mut out, &ovl.upper_opt);
+                    out.append(b",workdir=");
+                    append_escaped(&mut out, &ovl.work_opt);
+                }
+                out.append(b" 0 0\n");
             }
         }
         Ok(out.len)

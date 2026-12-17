@@ -8347,7 +8347,16 @@ fn stage40_private() {
         assert_eq!(call(40, [0, 32, 0, private, 0, 0]), -22);
         assert_eq!(call(40, [32, 64, 0, 4096, 0, 0]), 0);
         assert_eq!(call(40, [0, 64, 0, private, 0, 0]), 0);
-        for flag in [private | 4096, private | 1, 1 << 20, 1 << 19] {
+        let shared = 1 << 20;
+        let slave = 1 << 19;
+        let unbindable = 1 << 17;
+        for flag in [
+            private | 4096,
+            private | 1,
+            private | shared,
+            private | slave,
+            private | unbindable,
+        ] {
             assert_eq!(call(40, [0, 64, 0, flag, 0, 0]), -22);
         }
         assert_eq!(call(40, [0, 128, 160, 0, 0, 0]), 0);
@@ -9017,6 +9026,7 @@ fn stage51_noexec() {
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
     f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
     let cwd = (-100isize) as usize;
     for (addr, name) in [(16, "tmpfs"), (32, "/tmp/m"), (64, "/tmp/m/run")] {
         HostUser::store(addr, format!("{name}\0").as_bytes()).unwrap();
@@ -12044,4 +12054,172 @@ fn mount_silent_and_flag_dispatch() {
         );
         assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), 0);
     });
+}
+
+#[test]
+fn mount_rbind_overmount_propagation_and_detach() {
+    use vfs::User;
+    const MS_BIND: usize = 4096;
+    const MS_MOVE: usize = 8192;
+    const MS_REC: usize = 1 << 14;
+    const MS_SILENT: usize = 1 << 15;
+    const MS_UNBINDABLE: usize = 1 << 17;
+    const MS_SLAVE: usize = 1 << 19;
+    const MS_SHARED: usize = 1 << 20;
+    const MNT_DETACH: usize = 2;
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = (-100isize) as usize;
+    let store = |addr: usize, text: &str| {
+        HostUser::store(addr, format!("{text}\0").as_bytes()).unwrap();
+    };
+    macro_rules! call {
+        ($id:expr, $args:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $args)
+        };
+    }
+    let read_text = |f: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &str| -> String {
+        HostUser::store(512, format!("{p}\0").as_bytes()).unwrap();
+        let fd = f.syscall::<HostUser, _>(fs, 56, [cwd, 512, 0, 0, 0, 0]);
+        assert!(fd >= 0, "open {p} failed: {fd}");
+        let mut out = String::new();
+        loop {
+            let n = f.syscall::<HostUser, _>(fs, 63, [fd as usize, 640, 384, 0, 0, 0]);
+            assert!(n >= 0);
+            if n == 0 {
+                break;
+            }
+            USER.with_borrow(|m| {
+                out.push_str(std::str::from_utf8(&m[640..640 + n as usize]).unwrap())
+            });
+        }
+        assert_eq!(
+            f.syscall::<HostUser, _>(fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+            0
+        );
+        out
+    };
+
+    for p in [
+        "/tmp/d1",
+        "/tmp/d1/a",
+        "/tmp/d2",
+        "/tmp/d2/b",
+        "/tmp/d3",
+        "/tmp/d3/c",
+        "/tmp/p1",
+        "/tmp/p2",
+        "/tmp/s1",
+        "/tmp/u1",
+        "/tmp/rb_src",
+        "/tmp/rb_src/sub",
+        "/tmp/rb_src/unb",
+        "/tmp/rb_dst",
+    ] {
+        store(32, p);
+        assert_eq!(call!(34, [cwd, 32, 0o777, 0, 0, 0]), 0);
+    }
+
+    // 1. Stacked overmount: self-bind /tmp/p1, open fd to lower layer, overmount /tmp/d1,
+    // verify top layer visible while old fd still sees lower layer, then reverse unmount.
+    store(32, "/tmp/p1");
+    store(64, "/tmp/d1");
+    store(96, "/tmp/p1/a");
+    assert_eq!(call!(40, [32, 32, 0, MS_BIND | MS_SILENT, 0, 0]), 0);
+    let lower_fd = call!(56, [cwd, 32, 0, 0, 0, 0]);
+    assert!(lower_fd >= 3);
+    assert_eq!(call!(40, [64, 32, 0, MS_BIND | MS_SILENT, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 96, 512, 0, 0, 0]), 0);
+    store(128, "a");
+    assert_eq!(call!(79, [lower_fd as usize, 128, 512, 0, 0, 0]), -2);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 96, 512, 0, 0, 0]), -2);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), -16);
+    assert_eq!(call!(57, [lower_fd as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(f.mount_resources(), (0, 0, 0));
+
+    // 2. Recursive bind + unbindable pruning.
+    store(32, "/tmp/rb_src");
+    store(64, "/tmp/rb_src/sub");
+    store(96, "/tmp/rb_src/unb");
+    store(128, "/tmp/d1");
+    store(160, "/tmp/d2");
+    store(192, "/tmp/rb_dst");
+    assert_eq!(call!(40, [32, 32, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(40, [128, 64, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(40, [160, 96, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(40, [0, 96, 0, MS_UNBINDABLE, 0, 0]), 0);
+    assert_eq!(call!(40, [96, 192, 0, MS_BIND, 0, 0]), -22);
+    assert_eq!(
+        call!(40, [32, 192, 0, MS_BIND | MS_REC | MS_SILENT, 0, 0]),
+        0
+    );
+    store(224, "/tmp/rb_dst/sub/a");
+    store(256, "/tmp/rb_dst/unb/b");
+    assert_eq!(call!(79, [cwd, 224, 512, 0, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 256, 512, 0, 0, 0]), -2);
+    let info = read_text(&mut f, &mut fs, "/proc/self/mountinfo");
+    assert!(info.contains(" unbindable - "), "{info}");
+    store(288, "/tmp/rb_dst/sub");
+    assert_eq!(call!(39, [288, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [192, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [96, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [64, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(f.mount_resources(), (0, 0, 0));
+
+    // 3. Shared peer group + master/slave one-way propagation + mountinfo tags + unmount propagation.
+    store(32, "/tmp/p1");
+    store(64, "/tmp/p2");
+    store(96, "/tmp/s1");
+    store(128, "/tmp/d1");
+    store(160, "/tmp/d2");
+    store(192, "/tmp/d3");
+    assert_eq!(call!(40, [128, 32, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(
+        call!(40, [0, 32, 0, MS_SHARED | MS_REC | MS_SILENT, 0, 0]),
+        0
+    );
+    assert_eq!(call!(40, [32, 64, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(40, [32, 96, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(40, [0, 96, 0, MS_SLAVE, 0, 0]), 0);
+    let info = read_text(&mut f, &mut fs, "/proc/self/mountinfo");
+    assert!(info.contains("/tmp/p1 rw shared:"), "{info}");
+    assert!(info.contains("/tmp/p2 rw shared:"), "{info}");
+    assert!(info.contains("/tmp/s1 rw master:"), "{info}");
+    store(224, "/tmp/p1/a");
+    store(256, "/tmp/p2/a/b");
+    store(288, "/tmp/s1/a/b");
+    assert_eq!(call!(40, [160, 224, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 256, 512, 0, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 288, 512, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [224, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 256, 512, 0, 0, 0]), -2);
+    assert_eq!(call!(79, [cwd, 288, 512, 0, 0, 0]), -2);
+    store(320, "/tmp/s1/a");
+    store(352, "/tmp/s1/a/c");
+    store(384, "/tmp/p1/a/c");
+    assert_eq!(call!(40, [192, 320, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 352, 512, 0, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 384, 512, 0, 0, 0]), -2);
+    assert_eq!(call!(40, [160, 224, 0, MS_BIND, 0, 0]), 0);
+    store(416, "/tmp/u1");
+    assert_eq!(call!(40, [224, 416, 0, MS_MOVE, 0, 0]), -22);
+    assert_eq!(call!(39, [224, 0, 0, 0, 0, 0]), 0);
+    let s1a_fd = call!(56, [cwd, 320, 0, 0, 0, 0]);
+    assert!(s1a_fd >= 3);
+    assert_eq!(call!(39, [96, MNT_DETACH, 0, 0, 0, 0]), 0);
+    let info = read_text(&mut f, &mut fs, "/proc/self/mountinfo");
+    assert!(!info.contains("/tmp/s1"), "{info}");
+    store(448, "c");
+    assert_eq!(call!(79, [s1a_fd as usize, 448, 512, 0, 0, 0]), 0);
+    assert_eq!(call!(57, [s1a_fd as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [64, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(f.mount_resources(), (0, 0, 0));
 }
