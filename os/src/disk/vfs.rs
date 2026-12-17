@@ -5192,6 +5192,58 @@ impl FileState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// On RV the initial fd dispatch already owns the selected process table.
+    /// Complete ordinary RAM writes there without a second fd lookup, disk
+    /// borrow or socket/wait setup. None leaves all state for the general path.
+    #[cfg(any(target_arch = "riscv64", test))]
+    pub(crate) fn try_ram_write<U: User>(
+        &mut self,
+        fd: usize,
+        ptr: usize,
+        len: usize,
+    ) -> Result<Option<usize>> {
+        let slot = self.fd(fd)?.slot();
+        let file = self.files[slot].as_ref().expect("open description");
+        let Object::Node(inode) = file.object else {
+            return Ok(None);
+        };
+        if !file.regular_seek
+            || inode < FIRST_INODE
+            || file.device.is_some()
+            || file.flags & (O_PATH | O_APPEND) != 0
+            || file.flags & 3 == 0
+            || len == 0
+            || len > MAX_RW_COUNT
+            || self.is_cgroup(inode)
+            || self.inotifies.has_watches()
+            || self.fanotifies.has_marks()
+            || self.dnotifies.has_watches()
+        {
+            return Ok(None);
+        }
+        let position = file.offset;
+        // The full dispatcher clips writes at RLIMIT_FSIZE and sends SIGXFSZ.
+        if len as u64 > (U::fsize_limit() as u64).saturating_sub(position)
+            || (!self.mapping_refs.is_empty() && !U::independent_ram_buffer(ptr, len, false))
+        {
+            return Ok(None);
+        }
+        self.check_mount_write(file.mount)?;
+        self.ram
+            .borrow()
+            .write_preflight(inode, position, len, false)?;
+        self.check_tmpfs_writable(inode)?;
+        let mut ram = self.ram.borrow_mut();
+        let Some(moved) = ram.write_user::<U>(inode, position, ptr, len)? else {
+            return Ok(None);
+        };
+        if moved != 0 {
+            ram.touch_times(inode, true, true, U::realtime());
+            self.files[slot].as_mut().unwrap().offset = position + moved as u64;
+        }
+        Ok(Some(moved))
+    }
+
     fn io<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,

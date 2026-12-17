@@ -12971,3 +12971,52 @@ fn sysctl_cache_mask_evicts_disk_copies_without_changing_file_contents() {
         USER.with_borrow(|buf| assert_eq!(&buf[192..196], b"keep"));
     }
 }
+
+#[test]
+fn plain_ram_writes_keep_dup_offsets_and_defer_special_cases() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/ram-write\0").unwrap();
+    HostUser::store(64, b"abcd").unwrap();
+    let open = |f: &mut vfs::FileState, fs: &mut Ext4<'_, Image>, flags| {
+        f.syscall::<HostUser, _>(fs, 56, [cwd, 16, flags, 0o600, 0, 0])
+    };
+    assert_eq!(open(&mut f, &mut fs, 0o102), 3);
+    assert_eq!(f.syscall::<HostUser, _>(&mut fs, 23, [3, 0, 0, 0, 0, 0]), 4);
+    assert_eq!(f.try_ram_write::<HostUser>(3, 64, 2), Ok(Some(2)));
+    assert_eq!(f.try_ram_write::<HostUser>(4, usize::MAX, 2), Err(-14));
+    assert_eq!(f.try_ram_write::<HostUser>(4, 66, 2), Ok(Some(2)));
+    assert_eq!(f.syscall::<HostUser, _>(&mut fs, 62, [3, 0, 1, 0, 0, 0]), 4);
+    assert_eq!(open(&mut f, &mut fs, 0o2001), 5);
+    assert_eq!(f.try_ram_write::<HostUser>(5, 64, 1), Ok(None));
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 64, [5, 64, 1, 0, 0, 0]),
+        1
+    );
+    assert_eq!(open(&mut f, &mut fs, 0), 6);
+    assert_eq!(f.try_ram_write::<HostUser>(6, 64, 1), Ok(None));
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 63, [6, 96, 8, 0, 0, 0]),
+        5
+    );
+    USER.with_borrow(|b| assert_eq!(&b[96..101], b"abcda"));
+    assert_eq!(f.syscall::<HostUser, _>(&mut fs, 26, [0, 0, 0, 0, 0, 0]), 7);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 27, [7, 16, 2, 0, 0, 0]),
+        1
+    );
+    assert_eq!(f.try_ram_write::<HostUser>(3, 64, 1), Ok(None));
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 64, [3, 64, 1, 0, 0, 0]),
+        1
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 63, [7, 112, 64, 0, 0, 0]),
+        16
+    );
+}

@@ -480,6 +480,14 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     loop {
         let mut interest = None;
         let result = with_process_files(|files| {
+            if id == 64
+                && expected.is_none()
+                && unix_wait.is_none()
+                && let Some(n) = files.try_ram_write::<UserMemory>(args[0], args[1], args[2])?
+            {
+                let generation = files.pipe_generation();
+                return Ok((Ok(Some(Attempt::Done(n))), generation, generation));
+            }
             let before = files.pipe_generation();
             if let Some(wait) = unix_wait {
                 files.check_unix_wait(wait, id, &args)?;
