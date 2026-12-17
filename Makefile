@@ -21,6 +21,15 @@ FEATURES ?=
 NAILONG_BUILD_PROFILE ?= official
 JUDGE_CHECKOUT := $(if $(wildcard .gitignore),,$(wildcard tools/judge-cargo-files.json))
 ifneq ($(JUDGE_CHECKOUT),)
+# rustup checks development components before Cargo can honor --offline.
+# Only the filtered judge checkout may reuse an equivalent local installation.
+ifeq ($(strip $(RUSTUP_TOOLCHAIN)),)
+JUDGE_LOCAL_RUST := $(shell sh scripts/judge_local_rust.sh $(TARGET) $(LA_TARGET))
+ifneq ($(JUDGE_LOCAL_RUST),)
+export RUSTUP_TOOLCHAIN := $(JUDGE_LOCAL_RUST)
+$(info judge: using installed Rust toolchain $(JUDGE_LOCAL_RUST))
+endif
+endif
 .PHONY: restore-judge-cargo
 restore-judge-cargo:
 	python3 scripts/restore_judge_cargo.py
