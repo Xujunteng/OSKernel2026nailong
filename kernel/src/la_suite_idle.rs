@@ -4,6 +4,7 @@
 
 pub(super) struct IdleLatency {
     estimate: u64,
+    peak: u64,
     cap: u64,
 }
 
@@ -11,6 +12,7 @@ impl IdleLatency {
     pub(super) fn new(hz: u64) -> Self {
         Self {
             estimate: 0,
+            peak: 0,
             // WFI/IDLE can arrive more than half a millisecond late in TCG.
             // Clamp outliers before smoothing, not the user's deadline.
             cap: hz / 4_000 * 3, // up to 750 us
@@ -24,14 +26,19 @@ impl IdleLatency {
         // one observed lag so the entire lead decays on fast hardware.
         let span = deadline.saturating_sub(start);
         let jitter = self.estimate / 4 + self.estimate.min(span / 256);
-        let lead = (self.estimate + jitter).min(self.cap);
+        let lead = (self.estimate + jitter).max(self.peak).min(self.cap);
         deadline - lead.min(span / 2)
     }
 
     pub(super) fn observe(&mut self, armed: u64, woke: u64) {
         if let Some(lag) = woke.checked_sub(armed) {
             // Smooth isolated host stalls and ignore spurious early wakes.
-            self.estimate = (self.estimate * 3 + lag.min(self.cap)) / 4;
+            let lag = lag.min(self.cap);
+            self.estimate = (self.estimate * 3 + lag) / 4;
+            // Host stalls tend to come in bursts. Retain a high sample
+            // across a few quieter wakes without adding it to the EWMA.
+            // Round the decay up so no permanent polling floor remains.
+            self.peak = lag.max(self.peak - self.peak.div_ceil(8));
         }
     }
 }

@@ -30,6 +30,11 @@ __alltraps:
         SAVE_GP %n
         .set n, n+1
     .endr
+    .if {disk_fp}
+    # User a0 is saved. Pass the trap timestamp to Rust before saving FP
+    # state and switching page tables. The trampoline does not touch a0 again.
+    rdtime a0
+    .endif
     # we can use t0/t1/t2 freely, because they have been saved in TrapContext
     csrr t0, sstatus
     csrr t1, sepc

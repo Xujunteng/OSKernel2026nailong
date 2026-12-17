@@ -115,3 +115,28 @@ fn long_idle_allows_for_late_wakes_without_burning_short_sleeps() {
     }
     assert_eq!(100_000 - estimator.arm_at(0, 100_000), 0);
 }
+
+#[test]
+fn idle_keeps_headroom_between_bursts_and_recovers_afterwards() {
+    let mut timer = idle::IdleLatency::new(1_000_000);
+    let lead = |timer: &idle::IdleLatency| 1000 - timer.arm_at(0, 1000);
+    for _ in 0..32 {
+        timer.observe(0, 100);
+    }
+    let steady = lead(&timer);
+    for _ in 0..4 {
+        timer.observe(0, 600);
+        for _ in 0..3 {
+            timer.observe(0, 100);
+        }
+        // The EWMA alone forgets most of a burst before the next late wake.
+        assert!((350..=500).contains(&lead(&timer)));
+        let before = lead(&timer);
+        timer.observe(10, 9);
+        assert_eq!(lead(&timer), before);
+    }
+    for _ in 0..48 {
+        timer.observe(0, 100);
+    }
+    assert!(lead(&timer).abs_diff(steady) <= 4);
+}
