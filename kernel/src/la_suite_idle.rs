@@ -11,13 +11,21 @@ impl IdleLatency {
     pub(super) fn new(hz: u64) -> Self {
         Self {
             estimate: 0,
-            cap: hz / 4000, // At most 250 us of final polling.
+            // WFI/IDLE can arrive more than half a millisecond late in TCG.
+            // Clamp outliers before smoothing, not the user's deadline.
+            cap: hz / 4_000 * 3, // up to 750 us
         }
     }
 
     pub(super) fn arm_at(&self, start: u64, deadline: u64) -> u64 {
-        // Keep at least 7/8 of even the shortest wait in hardware IDLE.
-        deadline - self.estimate.min(deadline.saturating_sub(start) / 8)
+        // Keep at least half of even the shortest wait in hardware IDLE.
+        // Longer idle intervals had wider wake-up tails in both guests.
+        // Spend at most 1/256 of the interval on extra jitter, capped at
+        // one observed lag so the entire lead decays on fast hardware.
+        let span = deadline.saturating_sub(start);
+        let jitter = self.estimate / 4 + self.estimate.min(span / 256);
+        let lead = (self.estimate + jitter).min(self.cap);
+        deadline - lead.min(span / 2)
     }
 
     pub(super) fn observe(&mut self, armed: u64, woke: u64) {
@@ -40,8 +48,8 @@ mod tests {
             latency.observe(100, u64::MAX);
         }
         let arm = latency.arm_at(100, 10_100);
-        assert!((9850..10_100).contains(&arm));
-        assert_eq!(latency.arm_at(20, 100), 90);
+        assert!((9350..10_100).contains(&arm));
+        assert_eq!(latency.arm_at(20, 100), 60);
         assert_eq!(latency.arm_at(100, 101), 101);
         assert_eq!(latency.arm_at(200, 100), 100);
         latency.observe(arm, arm - 1);

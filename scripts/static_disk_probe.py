@@ -19,10 +19,12 @@ def digest(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def build_probe(arch, source, elf, extra=()):
+def build_probe(arch, source, elf, extra=(), *, base=None):
     fixture = ROOT / "tests" / "fixtures"
     target, align = ARCH[arch]
     flags = ["-static", "-z", f"max-page-size={align}", f"-T{fixture / 'c_vfat_probe.ld'}"]
+    if base is not None:
+        flags.insert(0, f"--defsym=probe_base={base:#x}")
     subprocess.run(["rustc", "--edition=2024", "--target", target, "-C", "panic=abort",
                     "-C", "opt-level=2", "-C", "relocation-model=static",
                     *(f"-Clink-arg={flag}" for flag in flags), *extra,

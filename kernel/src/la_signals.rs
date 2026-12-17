@@ -75,31 +75,24 @@ impl Actions {
     }
 }
 
-/// Linux siginfo fields shared by user sends and child notifications. The
-/// suite runs as uid 0, so the zero-initialized wire image already has si_uid.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SignalInfo {
-    code: i32,
-    pid: i32,
-    status: i32,
-    timer_value: [u8; 8],
-}
+#[path = "../../common/linux_siginfo.rs"]
+mod linux_siginfo;
+pub(crate) use linux_siginfo::QueuedInfo as SignalInfo;
 
 impl SignalInfo {
     pub(crate) const KERNEL: Self = Self {
-        code: 0x80, // SI_KERNEL
-        pid: 0,
-        status: 0,
-        timer_value: [0; 8],
+        code: 128,
+        errno: 0,
+        fields: [0; 32],
     };
 
-    pub(crate) const fn process(pid: usize) -> Self {
-        Self {
+    pub(crate) fn process(pid: usize) -> Self {
+        let mut info = Self {
             code: 0,
-            pid: pid as i32,
-            status: 0,
-            timer_value: [0; 8],
-        } // SI_USER
+            ..Self::KERNEL
+        };
+        info.fields[..4].copy_from_slice(&(pid as i32).to_ne_bytes());
+        info
     }
 
     pub(crate) fn bypasses_queue_limit(self, number: u32) -> bool {
@@ -115,42 +108,42 @@ impl SignalInfo {
 
     pub(crate) fn child(pid: usize, wait_status: i32) -> Self {
         let (code, status) = linux_child_status::decode(wait_status);
-        Self {
+        let mut info = Self {
             code,
-            pid: pid as i32,
-            status,
-            timer_value: [0; 8],
-        }
+            ..Self::process(pid)
+        };
+        info.fields[8..12].copy_from_slice(&status.to_ne_bytes());
+        info
     }
 
     pub(crate) fn timer(id: i32, overrun: i32, value: u64) -> Self {
-        Self {
+        let mut info = Self {
             code: -2,
-            pid: id,
-            status: overrun,
-            timer_value: value.to_ne_bytes(),
-        }
+            ..Self::KERNEL
+        };
+        info.fields[..4].copy_from_slice(&id.to_ne_bytes());
+        info.fields[4..8].copy_from_slice(&overrun.to_ne_bytes());
+        info.fields[8..16].copy_from_slice(&value.to_ne_bytes());
+        info
     }
 
-    pub(crate) const fn sigpoll(code: i32, band: i32, fd: i32) -> Self {
-        Self {
+    pub(crate) fn sigpoll(code: i32, band: i32, fd: i32) -> Self {
+        let mut info = Self {
             code,
-            pid: band,
-            status: fd,
-            timer_value: [0; 8],
-        }
+            ..Self::KERNEL
+        };
+        info.fields[..8].copy_from_slice(&i64::from(band).to_ne_bytes());
+        info.fields[8..12].copy_from_slice(&fd.to_ne_bytes());
+        info
     }
 
     pub(crate) fn write(self, signal: usize, wire: &mut [u8]) {
-        wire[..4].copy_from_slice(&(signal as i32).to_le_bytes());
-        wire[8..12].copy_from_slice(&self.code.to_le_bytes());
-        wire[16..20].copy_from_slice(&self.pid.to_le_bytes());
-        if self.code == -2 {
-            wire[20..24].copy_from_slice(&self.status.to_le_bytes());
-            wire[24..32].copy_from_slice(&self.timer_value);
-        } else {
-            wire[24..28].copy_from_slice(&self.status.to_le_bytes());
-        }
+        wire[..4].copy_from_slice(&(signal as i32).to_ne_bytes());
+        wire[4..8].copy_from_slice(&self.errno.to_ne_bytes());
+        wire[8..12].copy_from_slice(&self.code.to_ne_bytes());
+        // waitid uses a shorter prefix than signal frames and sigtimedwait.
+        let len = self.fields.len().min(wire.len() - 16);
+        wire[16..16 + len].copy_from_slice(&self.fields[..len]);
     }
 }
 
@@ -166,7 +159,7 @@ pub(crate) struct Pending {
 impl Pending {
     pub(crate) const EMPTY: Self = Self {
         mask: 0,
-        standard_info: [SignalInfo::process(0); 31],
+        standard_info: [SignalInfo::KERNEL; 31],
         standard_records: 0,
         queued_info: Vec::new(),
     };
@@ -645,8 +638,11 @@ mod tests {
         assert_eq!(state.pending.mask, 0);
         for (status, expected_code, expected_signal) in [(0x147f, 5, 20), (0xffff, 6, 18)] {
             let info = SignalInfo::child(9, status);
+            let mut wire = [0u8; 28];
+            info.write(17, &mut wire);
+            let field = |pos: usize| i32::from_ne_bytes(wire[pos..pos + 4].try_into().unwrap());
             assert_eq!(
-                (info.pid, info.code, info.status),
+                (field(16), field(8), field(24)),
                 (9, expected_code, expected_signal)
             );
         }

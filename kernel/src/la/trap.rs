@@ -57,6 +57,12 @@ impl Context {
         }
     }
 
+    /// Counter sampled by the trap entry before saving the user registers.
+    #[cfg(feature = "la-suite")]
+    pub(crate) fn trap_ticks(&self) -> u64 {
+        self.user_leave
+    }
+
     #[cfg(feature = "la-suite")]
     pub fn last_user_ticks(&self) -> u64 {
         self.user_leave.wrapping_sub(self.user_enter)

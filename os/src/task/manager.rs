@@ -40,7 +40,7 @@ pub(super) fn rt_phase(now: usize) -> (RtPhase, usize) {
 #[derive(Clone, Copy)]
 pub(super) struct SleepDeadline {
     pub(super) ticks: usize,
-    #[cfg(feature = "ltp-target-timeout")]
+    #[cfg(feature = "disk-suite")]
     pub(super) relative_start: usize,
     #[cfg(feature = "disk-suite")]
     wall_ns: Option<u64>,
@@ -50,7 +50,7 @@ impl SleepDeadline {
     pub(super) fn counter(ticks: usize) -> Self {
         Self {
             ticks,
-            #[cfg(feature = "ltp-target-timeout")]
+            #[cfg(feature = "disk-suite")]
             relative_start: 0,
             #[cfg(feature = "disk-suite")]
             wall_ns: None,
@@ -61,7 +61,6 @@ impl SleepDeadline {
     pub(super) fn realtime(ns: u64) -> Self {
         let mut d = Self {
             ticks: 0,
-            #[cfg(feature = "ltp-target-timeout")]
             relative_start: 0,
             wall_ns: Some(ns),
         };
@@ -298,6 +297,48 @@ pub(super) fn timed_sleeper(deadline: usize) -> Option<(usize, bool)> {
     (inner.task_status == TaskStatus::Sleeping
         || (deadline == usize::MAX && matches!(inner.task_status, TaskStatus::WaitingForSignal(_))))
     .then(|| (task.tgid(), inner.signals.catches_user_signal()))
+}
+
+/// A sole ordinary relative sleeper can have its next SBI timer prepared
+/// during the idle tail. Keep it parked until the real deadline. No other
+/// hart can enqueue work here, and local interrupts remain masked.
+#[cfg(feature = "disk-suite")]
+pub(super) fn idle_sleeper(deadline: usize, case_end: usize) -> Option<Arc<TaskControlBlock>> {
+    let alarm = super::disk_suite::itimer::next().unwrap_or(usize::MAX);
+    let mut manager = TASK_MANAGER.exclusive_access();
+    let (end, task) = manager.sleeping.front()?;
+    if !manager.ready_queue.is_empty() || end.ticks != deadline || end.relative_start == 0 {
+        return None;
+    }
+    {
+        let inner = task.inner_exclusive_access();
+        if inner.task_status != TaskStatus::Sleeping
+            || inner.scheduling.priority != 0
+            || !inner.signals.can_dispatch()
+        {
+            return None;
+        }
+    }
+    let other = manager
+        .sleeping
+        .get(1)
+        .map_or(usize::MAX, |(next, _)| next.ticks);
+    let next = alarm.min(other).min(case_end);
+    if next <= deadline {
+        return None;
+    }
+    crate::sbi::set_timer(next);
+    let mut now = timer::get_time();
+    while now < deadline {
+        core::hint::spin_loop();
+        now = timer::get_time();
+    }
+    // A late wake may have made other tasks runnable. Preserve queue order
+    // and let the normal timer path handle all ties and expired alarms.
+    if now >= next {
+        return None;
+    }
+    manager.sleeping.pop_front().map(|(_, task)| task)
 }
 
 pub(super) fn next_deadline() -> Option<usize> {

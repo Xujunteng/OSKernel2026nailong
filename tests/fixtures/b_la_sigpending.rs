@@ -113,6 +113,16 @@ fn check_quota() {
         require(sys(164, SIGPENDING, limits.as_ptr() as isize, 0) == 0, 228);
     };
     let me = pid();
+    // A dropped-privilege child cannot signal the root parent by forging si_uid.
+    let denied = fork();
+    if denied == 0 {
+        let mut forged = [0i32; 32];
+        forged[2] = -1;
+        require(sys(146, 1001, 0, 0) == 0, 114);
+        require(sys(138, me, RT, forged.as_ptr() as isize) == -1, 115);
+        finish(0);
+    }
+    require(wait(denied, 0) == (denied, 0), 116);
     mask(0);
     set_soft(1);
     let gate = pipe();
@@ -138,6 +148,9 @@ fn check_quota() {
     consume(RT, -6);
 
     set_soft(0);
+    let mut queue = [0i32; 32];
+    queue[2] = -1;
+    require(sys(138, me, RT, queue.as_ptr() as isize) == -11, 113);
     require(sys(131, me, me, 0) == 0 && sys(131, me, me, RT) == -11, 234);
     require(sys(131, me, me, USR1) == 0, 235);
     for _ in 0..2 {
@@ -259,6 +272,55 @@ fn check_suspend() {
     );
 }
 
+// A worker TID must address the shared queue, so the leader can consume
+// these records while the worker sleeps. Check both halves of si_value.
+fn check_queued(tid: isize) {
+    let mut record = [0i32; 32];
+    record[..8].copy_from_slice(&[1, 42, -1, 0, pid() as i32, 71, 0, -17]);
+    let ptr = record.as_ptr() as isize;
+    require(sys(138, tid, RT, 0) == -14, 101);
+    require(sys(138, 0, RT, ptr) == -3, 102);
+    require(sys(138, tid, 65, ptr) == -22, 103);
+    require(sys(138, tid, 0, ptr) == 0 && pending() == 0, 104);
+    for code in [0, -6, 128] {
+        record[2] = code;
+        require(sys(138, tid, RT, ptr) == -1, 105);
+    }
+    record[2] = -100;
+    record[31] = 1;
+    require(sys(138, tid, RT, ptr) == -7, 106);
+    record[2] = -1;
+    for value in [91, 92] {
+        record[6] = value;
+        require(sys(138, tid, RT, ptr) == 0, 107);
+    }
+    for value in [91, 92] {
+        let set = bit(RT);
+        let timeout = [0u64; 2];
+        let mut out = [0i32; 32];
+        require(
+            sys4(
+                137,
+                (&raw const set) as isize,
+                out.as_mut_ptr() as isize,
+                timeout.as_ptr() as isize,
+                8,
+            ) == RT,
+            108,
+        );
+        require(
+            out[..8] == [RT as i32, 42, -1, 0, pid() as i32, 71, value, -17],
+            109,
+        );
+        require(out[8..].iter().all(|v| *v == 0), 110);
+    }
+    require(pending() == 0, 111);
+    require(
+        writeln!(Stdout, "LA queued siginfo FIFO and sigval64 verified").is_ok(),
+        112,
+    );
+}
+
 pub(super) fn verify() {
     require(pending() == 0, 210);
     let action = [handler as *const () as usize, 0, 0];
@@ -270,6 +332,7 @@ pub(super) fn verify() {
     receive(ready[0]);
     let tid = TID.load(Relaxed);
     require(tid > 0 && tid != pid(), 212);
+    check_queued(tid);
 
     for sig in [USR1, USR1, RT, RT] {
         require(sys(129, pid(), sig, 0) == 0, 213);

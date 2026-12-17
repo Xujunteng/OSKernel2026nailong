@@ -292,8 +292,11 @@ fn run_case(case: &Case) -> Outcome {
     itimer::start_targets(task.tgid(), case.target_seconds);
     add_task(task);
     let mut latency = idle::IdleLatency::new(timer::frequency() as u64);
+    let mut prepared = None;
     loop {
-        let ran = processor::run_next();
+        let ran = prepared
+            .take()
+            .map_or_else(processor::run_next, processor::run_prepared);
         let mut state = RUN.exclusive_access();
         if let Some(until) = state.drain_until {
             // Never idle waiting for a daemon. A fault or the original case
@@ -348,16 +351,20 @@ fn run_case(case: &Case) -> Outcome {
                         processor::idle_until(armed);
                         let woke = timer::get_time();
                         latency.observe(armed as u64, woke as u64);
-                        if woke >= armed {
-                            // Finish at most 1/8 of the idle interval (250 us
+                        #[cfg(feature = "ltp-target-timeout")]
+                        itimer::account_idle(start, deadline);
+                        if woke >= armed && woke < deadline {
+                            prepared = super::manager::idle_sleeper(deadline, case_end);
+                            if prepared.is_some() {
+                                continue;
+                            }
+                            // Finish at most half of the idle interval (750 us
                             // absolute cap). Never expire a user's timer early.
                             while timer::get_time() < deadline {
                                 core::hint::spin_loop();
                             }
                         }
                     }
-                    #[cfg(feature = "ltp-target-timeout")]
-                    itimer::account_idle(start, deadline);
                     continue;
                 }
                 state.outcome = Some(Outcome::Timeout);

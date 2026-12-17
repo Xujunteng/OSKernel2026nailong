@@ -104,19 +104,24 @@ impl Task {
                 2..=6 => return Err(-95), // these clocks do not support sleeps here
                 _ => return Err(-22),
             }
+            if !absolute {
+                // Include argument validation in the relative interval. Still
+                // compare against the current clock before parking below.
+                let end = linux_sleep::deadline(
+                    request,
+                    self.context.trap_ticks(),
+                    hz,
+                    UserMemory::load,
+                )?;
+                return Ok((constant_clock::ticks(), Deadline::counter(end)));
+            }
             let delay = linux_sleep::read_timespec(request, UserMemory::load)?;
-            if clock == REALTIME && absolute {
+            if clock == REALTIME {
                 let deadline = Deadline::realtime(delay, hz)?;
                 return Ok((constant_clock::ticks(), deadline));
             }
-            let now = constant_clock::ticks();
             let ticks = linux_sleep::ticks(delay, hz)?;
-            let deadline = Deadline::counter(if absolute {
-                ticks
-            } else {
-                now.saturating_add(ticks)
-            });
-            Ok((now, deadline))
+            Ok((constant_clock::ticks(), Deadline::counter(ticks)))
         })();
         match result {
             Err(errno) => {
