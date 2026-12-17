@@ -20,5 +20,6 @@ timeout 15 sh scripts/qemu.sh -m 1G -nic none \
     exit 1
 }
 cat "$tmp/log"
+tr -d '\r' < "$tmp/log" | grep -Fxq 'RV busy peer and idle wake passed'
 tr -d '\r' < "$tmp/log" | grep -Fxq 'RV wait checks passed'
 grep -Fq '[contest] finished /waits_testcode.sh: exit 0' "$tmp/log"

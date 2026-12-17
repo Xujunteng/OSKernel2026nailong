@@ -47,6 +47,34 @@ static void reap(i64 child) {
     int status = -1;
     CHECK(SYS(260,child,&status,0,0,0,0) == child && status == 0);
 }
+// On a single hart, a peer that never enters the kernel must be preempted
+// both to let its parent run and to wake it from a timed sleep. The outer
+// probe timeout catches a lost interrupt without a cooperative fallback.
+static void busy_peer(void) {
+    i64 addr = SYS(222,0,4096,3,0x21,-1,0); // MAP_SHARED | MAP_ANONYMOUS
+    CHECK(addr > 0);
+    int *gate = (int *)addr;
+    __atomic_store_n(gate, 0, __ATOMIC_RELAXED);
+    i64 child = SYS(220,17,0,0,0,0,0);
+    CHECK(child >= 0);
+    if (!child) {
+        __atomic_store_n(gate, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(gate, __ATOMIC_ACQUIRE) == 1) {}
+        quit(0);
+    }
+    while (!__atomic_load_n(gate, __ATOMIC_ACQUIRE)) pause_ms(1);
+    i64 start = now(1);
+    pause_ms(20);
+    CHECK(now(1) - start >= 20000000);
+    __atomic_store_n(gate, 2, __ATOMIC_RELEASE);
+    reap(child);
+    CHECK(SYS(215,addr,4096,0,0,0,0) == 0);
+    // With the peer gone, the idle path must install a fresh one-shot.
+    start = now(1);
+    pause_ms(20);
+    CHECK(now(1) - start >= 20000000);
+    SAY(ARCH " busy peer and idle wake passed\n");
+}
 static int selector(void) {
     int p[2];
     CHECK(SYS(59,p,0,0,0,0,0) == 0);
@@ -165,6 +193,7 @@ static void wall_offset(void) {
     SAY(ARCH " wall offset and TAI passed\n");
 }
 void _start(void) {
+    busy_peer();
     int failed = selector();
     tick(9000);
     failed |= absolute_wait(0, 250000000);
