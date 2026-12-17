@@ -9,9 +9,14 @@ pin=$(awk -F '"' '/^channel *=/ { print $2; exit }' rust-toolchain.toml)
 cd / || exit 0
 export RUSTUP_AUTO_INSTALL=0
 for tc in $(rustup toolchain list 2>/dev/null | awk '{print $1}'); do
-    case "$tc" in "$pin"|"$pin"-*|stable|stable-*) ;; *) continue ;; esac
-    case "$(rustup run "$tc" rustc -V 2>/dev/null)" in
-        "rustc $pin "*) ;;
+    case "$tc" in
+        "$pin"|"$pin"-*) ;;
+        stable|stable-*)
+            case "$(rustup run "$tc" rustc -V 2>/dev/null)" in
+                "rustc $pin "*) ;;
+                *) continue ;;
+            esac
+            ;;
         *) continue ;;
     esac
     root=$(rustup run "$tc" rustc --print sysroot 2>/dev/null) || continue

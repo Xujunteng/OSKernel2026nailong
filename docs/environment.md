@@ -4,7 +4,7 @@
 
 | 组件 | 固定/实测版本 | 说明 |
 |---|---|---|
-| Rust/Cargo | 1.99.1 | 当前ch5上游采用stable，本版本已实际构建，无需换nightly |
+| Rust/Cargo | nightly-2025-05-20 (`rustc 1.89.0-nightly`) | 2026-12-17 切换以对齐赛方官方镜像 `zhouzhouyi/os-contest:20260510` 预装工具链，实现正式构建完全离线；过渡期仍兼容 `1.99.1` |
 | Rust目标 | riscv64gc-unknown-none-elf、loongarch64-unknown-none | 自带 core 与 rust-lld，LA 用户程序的 CPU 抖动采集器另用交叉 GCC |
 | QEMU | 8.2.2，Ubuntu1:8.2.2+ds-0ubuntu1.18 | RV128MiB、LA1GiB、单hart；本地基线，不冒称本届官方固定版本 |
 | OpenSBI | 1.7，Ubuntu1.7-1~24.04.1 | RV generic/fw_dynamic.bin；LA直接ELF，无SBI |
@@ -16,7 +16,7 @@
 
 ## 准备
 
-README的rustup命令安装明确1.99.1及两个目标，保留系统默认配置。已有QEMU/OpenSBI可跳过helper；否则`python3 scripts/setup_ubuntu.py`从Ubuntu官方源下载固定版本/校验包到.tools，普通构建不下载。首次工具准备需要网络，vendor和三个Cargo.lock已固定实际依赖源码，后续构建locked/offline，不需要registry缓存。
+README 的 rustup 命令安装明确 `nightly-2025-05-20` 及两个目标（赛方官方镜像 `zhouzhouyi/os-contest:20260510` 已预装该工具链，可直接离线构建），保留系统默认配置。已有QEMU/OpenSBI可跳过helper；否则`python3 scripts/setup_ubuntu.py`从Ubuntu官方源下载固定版本/校验包到.tools，普通构建不下载。首次工具准备需要网络，vendor和三个Cargo.lock已固定实际依赖源码，后续构建locked/offline，不需要registry缓存。
 
 helper仅支持Ubuntu24.04 amd64并复用宿主基本动态库。缺工具可在团队授权系统安装时使用Ubuntu的make/python3/git/qemu-system-misc/opensbi/gdb-multiarch/gcc/libc6-dev；先复用已有可用版本，不自动升级。固定旧包被归档后helper明确失败，不能静默换到未知固件或镜像。
 

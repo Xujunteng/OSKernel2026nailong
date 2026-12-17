@@ -296,7 +296,7 @@ impl PageTable {
     #[allow(unused)]
     pub fn map(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
         let pte = self.find_pte_create(vpn).unwrap();
-        assert_eq!(pte.bits, 0, "vpn {:?} is mapped before mapping", vpn);
+        assert_eq!(pte.bits, 0, "vpn {vpn:?} is mapped before mapping");
         *pte = PageTableEntry::new(ppn, flags | PTEFlags::V);
     }
     /// Record a pinned file frame in an invalid Sv39 leaf. The first allowed
@@ -347,7 +347,7 @@ impl PageTable {
         let mapped = pte.is_valid() || pte.flags() == PTEFlags::U;
         #[cfg(feature = "disk-suite")]
         let mapped = mapped || pte.deferred_file();
-        assert!(mapped, "vpn {:?} is unmapped before unmapping", vpn);
+        assert!(mapped, "vpn {vpn:?} is unmapped before unmapping");
         #[cfg(feature = "disk-suite")]
         if pte.is_file_cow() {
             let mut pages = FILE_COW.exclusive_access();
