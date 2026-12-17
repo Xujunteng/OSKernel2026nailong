@@ -8,28 +8,29 @@ const EINVAL: isize = -22;
 const UNCHANGED: u32 = u32::MAX;
 // Inline storage bounds the cost of fork and avoids allocation in syscall paths.
 const MAX_GROUPS: usize = 32;
-pub(crate) const CAP_CHOWN: u32 = 1;
-pub(crate) const CAP_DAC_OVERRIDE: u32 = 1 << 1;
-pub(crate) const CAP_DAC_READ_SEARCH: u32 = 1 << 2;
-pub(crate) const CAP_FOWNER: u32 = 1 << 3;
-pub(crate) const CAP_FSETID: u32 = 1 << 4;
-pub(crate) const CAP_KILL: u32 = 1 << 5;
-const CAP_SETPCAP: u32 = 1 << 8;
-const CAP_NET_RAW: u32 = 1 << 13;
-const CAP_SETGID: u32 = 1 << 6;
-const CAP_SETUID: u32 = 1 << 7;
-pub(crate) const CAP_NET_BIND_SERVICE: u32 = 1 << 10;
-pub(crate) const CAP_SYS_CHROOT: u32 = 1 << 18;
-const CAP_SYS_PTRACE: u32 = 1 << 19;
-pub(crate) const CAP_SYS_ADMIN: u32 = 1 << 21;
-pub(crate) const CAP_SYS_NICE: u32 = 1 << 23;
-pub(crate) const CAP_SYS_RESOURCE: u32 = 1 << 24;
-pub(crate) const CAP_SYS_TIME: u32 = 1 << 25;
-pub(crate) const CAP_MKNOD: u32 = 1 << 27;
+pub(crate) const CAP_CHOWN: u64 = 1;
+pub(crate) const CAP_DAC_OVERRIDE: u64 = 1 << 1;
+pub(crate) const CAP_DAC_READ_SEARCH: u64 = 1 << 2;
+pub(crate) const CAP_FOWNER: u64 = 1 << 3;
+pub(crate) const CAP_FSETID: u64 = 1 << 4;
+pub(crate) const CAP_KILL: u64 = 1 << 5;
+const CAP_SETPCAP: u64 = 1 << 8;
+const CAP_NET_RAW: u64 = 1 << 13;
+const CAP_SETGID: u64 = 1 << 6;
+const CAP_SETUID: u64 = 1 << 7;
+pub(crate) const CAP_NET_BIND_SERVICE: u64 = 1 << 10;
+pub(crate) const CAP_SYS_CHROOT: u64 = 1 << 18;
+const CAP_SYS_PTRACE: u64 = 1 << 19;
+pub(crate) const CAP_SYS_ADMIN: u64 = 1 << 21;
+pub(crate) const CAP_SYS_NICE: u64 = 1 << 23;
+pub(crate) const CAP_SYS_RESOURCE: u64 = 1 << 24;
+pub(crate) const CAP_SYS_TIME: u64 = 1 << 25;
+pub(crate) const CAP_MKNOD: u64 = 1 << 27;
+pub(crate) const CAP_WAKE_ALARM: u64 = 1 << 35;
 // Linux CAP_FS_MASK includes device creation, but not mount administration.
-const FS_CAPS: u32 =
+const FS_CAPS: u64 =
     CAP_CHOWN | CAP_DAC_OVERRIDE | CAP_DAC_READ_SEARCH | CAP_FOWNER | CAP_FSETID | CAP_MKNOD;
-const SUPPORTED: u32 = FS_CAPS
+const SUPPORTED: u64 = FS_CAPS
     | CAP_KILL
     | CAP_SETPCAP
     | CAP_NET_RAW
@@ -41,7 +42,8 @@ const SUPPORTED: u32 = FS_CAPS
     | CAP_SYS_ADMIN
     | CAP_SYS_NICE
     | CAP_SYS_RESOURCE
-    | CAP_SYS_TIME;
+    | CAP_SYS_TIME
+    | CAP_WAKE_ALARM;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Ids {
@@ -144,11 +146,11 @@ pub(crate) struct Credentials {
     pub gid: Ids,
     groups: [u32; MAX_GROUPS],
     count: usize,
-    pub effective: u32,
-    pub permitted: u32,
-    pub inheritable: u32,
+    pub effective: u64,
+    pub permitted: u64,
+    pub inheritable: u64,
     // Per-thread ceiling. Fork copies it, exec must never reset it.
-    pub bounding: u32,
+    pub bounding: u64,
 }
 
 impl Default for Credentials {
@@ -182,7 +184,7 @@ impl Credentials {
     }
 
     /// Pass CAP_* masks, not Linux capability numbers.
-    pub fn capable(&self, cap: u32) -> bool {
+    pub fn capable(&self, cap: u64) -> bool {
         self.effective & cap == cap
     }
 
@@ -327,12 +329,16 @@ impl Credentials {
                         other = lookup(target as usize).ok_or(-3isize)?;
                         &other
                     };
-                    for (out, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([
-                        cred.effective,
-                        cred.permitted,
-                        cred.inheritable,
-                    ]) {
-                        out.copy_from_slice(&value.to_ne_bytes());
+                    // Two consecutive Linux capability records, each with
+                    // effective, permitted and inheritable 32-bit words.
+                    for (i, mask) in [cred.effective, cred.permitted, cred.inheritable]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let off = i * 4;
+                        bytes[off..off + 4].copy_from_slice(&(mask as u32).to_ne_bytes());
+                        bytes[12 + off..16 + off]
+                            .copy_from_slice(&((mask >> 32) as u32).to_ne_bytes());
                     }
                     store(b, &bytes[..size])?;
                 } else {
@@ -340,14 +346,17 @@ impl Credentials {
                         return Err(EPERM);
                     }
                     load(b, &mut bytes[..size])?;
-                    let [eff, perm, inh] =
-                        [0, 4, 8].map(|n| u32::from_ne_bytes(bytes[n..n + 4].try_into().unwrap()));
+                    // V1 only supplied the low record. The high record
+                    // remains zero, so it cannot silently retain privileges.
+                    let part = |n: usize| {
+                        u64::from(u32::from_ne_bytes(bytes[n..n + 4].try_into().unwrap()))
+                    };
+                    let [eff, perm, inh] = [0, 4, 8].map(|n| part(n) | (part(n + 12) << 32));
                     if eff & !perm != 0
                         || perm & !self.permitted != 0
                         || inh & !(self.bounding | self.inheritable) != 0
                         || (!self.capable(CAP_SETPCAP)
                             && inh & !(self.permitted | self.inheritable) != 0)
-                        || bytes[12..].iter().any(|&byte| byte != 0)
                     {
                         return Err(EPERM);
                     }
@@ -410,12 +419,12 @@ impl Credentials {
             }
             // PR_CAPBSET_READ / PR_CAPBSET_DROP. The Linux ABI numbers
             // through CAP_CHECKPOINT_RESTORE are defined; capabilities not
-            // implemented in our low word are absent from the bounding set.
+            // implemented by the kernel are absent from the bounding set.
             167 if matches!(r, 23 | 24) => {
                 if e > 40 {
                     return Err(EINVAL);
                 }
-                let mask = 1u32.checked_shl(e).unwrap_or(0);
+                let mask = 1u64 << e;
                 if r == 23 {
                     return Ok(isize::from(self.bounding & mask != 0));
                 }
@@ -571,6 +580,18 @@ mod tests {
     }
 
     #[test]
+    fn wake_alarm_bound_uses_the_high_word_and_survives_exec() {
+        let mut c = Credentials::ROOT;
+        assert_eq!(change(&mut c, 167, 23, 35, 0), Ok(1));
+        assert_eq!(change(&mut c, 167, 24, 35, 0), Ok(0));
+        assert_eq!(change(&mut c, 167, 23, 35, 0), Ok(0));
+        assert_eq!(change(&mut c, 167, 23, 3, 0), Ok(1));
+        c.after_exec();
+        assert_eq!(change(&mut c, 167, 23, 35, 0), Ok(0));
+        assert!(c.capable(CAP_FOWNER));
+    }
+
+    #[test]
     fn capability_ceiling_is_private_monotonic_and_survives_exec() {
         let mut c = Credentials::ROOT;
         let mut sibling = c;
@@ -642,30 +663,37 @@ mod tests {
         assert_eq!(
             apply(
                 &mut restricted,
-                [CAP_SETPCAP, CAP_SETPCAP, CAP_NET_RAW, 0, 0, 0]
+                [
+                    CAP_SETPCAP as u32,
+                    CAP_SETPCAP as u32,
+                    CAP_NET_RAW as u32,
+                    0,
+                    0,
+                    0
+                ]
             ),
             Ok(0)
         );
         assert_eq!(change(&mut restricted, 167, 24, 5, 0), Ok(0));
         let before = restricted;
         assert_eq!(
-            apply(&mut restricted, [0, 0, CAP_KILL, 0, 0, 0]),
+            apply(&mut restricted, [0, 0, CAP_KILL as u32, 0, 0, 0]),
             Err(EPERM)
         );
         assert_eq!(restricted, before);
         assert_eq!(apply(&mut restricted, [0, 0, 0, 0, 0, 0]), Ok(0));
         assert_eq!(
-            apply(&mut restricted, [0, 0, CAP_NET_RAW, 0, 0, 0]),
+            apply(&mut restricted, [0, 0, CAP_NET_RAW as u32, 0, 0, 0]),
             Err(EPERM)
         );
 
-        data[1] = CAP_SYS_CHROOT;
+        data[1] = CAP_SYS_CHROOT as u32;
         assert_eq!(apply(&mut c, data), Ok(0));
         assert!(!c.capable(CAP_SYS_CHROOT));
-        data[0] = CAP_SYS_CHROOT;
+        data[0] = CAP_SYS_CHROOT as u32;
         assert_eq!(apply(&mut c, data), Ok(0));
         assert!(c.capable(CAP_SYS_CHROOT));
-        data[1] |= CAP_SETUID;
+        data[1] |= CAP_SETUID as u32;
         assert_eq!(apply(&mut c, data), Err(EPERM));
         assert_eq!(c.permitted, CAP_SYS_CHROOT);
     }

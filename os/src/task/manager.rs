@@ -43,7 +43,7 @@ pub(super) struct SleepDeadline {
     #[cfg(feature = "disk-suite")]
     pub(super) relative_start: usize,
     #[cfg(feature = "disk-suite")]
-    wall_ns: Option<u64>,
+    wall_ns: Option<crate::linux_sleep::WallTarget>,
 }
 
 impl SleepDeadline {
@@ -58,7 +58,7 @@ impl SleepDeadline {
     }
 
     #[cfg(feature = "disk-suite")]
-    pub(super) fn realtime(ns: u64) -> Self {
+    pub(super) fn wall(ns: crate::linux_sleep::WallTarget) -> Self {
         let mut d = Self {
             ticks: 0,
             relative_start: 0,
@@ -72,7 +72,7 @@ impl SleepDeadline {
     #[cfg(feature = "disk-suite")]
     pub(super) fn refresh(&mut self, now: usize) {
         if let Some(target) = self.wall_ns {
-            let left = target.saturating_sub(timer::realtime_ns());
+            let left = target.remaining(timer::realtime_ns(), crate::linux_realtime::tai);
             let ns = crate::linux_realtime::counter_delay(left);
             let delta = (u128::from(ns) * timer::frequency() as u128).div_ceil(1_000_000_000);
             self.ticks = now.saturating_add(usize::try_from(delta).unwrap_or(usize::MAX));
@@ -82,7 +82,7 @@ impl SleepDeadline {
     #[cfg(feature = "disk-suite")]
     pub(super) fn expired(&self) -> bool {
         match self.wall_ns {
-            Some(target) => timer::realtime_ns() >= target,
+            Some(target) => target.remaining(timer::realtime_ns(), crate::linux_realtime::tai) == 0,
             None => timer::get_time() >= self.ticks,
         }
     }

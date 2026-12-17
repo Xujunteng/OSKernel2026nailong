@@ -61,7 +61,7 @@ fn futex_deadline(request: usize, op: u32, hz: u64) -> Result<clock::Deadline, i
     }
     let time = read_timespec(request, UserMemory::load)?;
     if op & CLOCK_REALTIME != 0 {
-        return clock::Deadline::realtime(time, hz);
+        return clock::Deadline::wall(time, hz, false);
     }
     let ticks = ticks(time, hz)?;
     Ok(clock::Deadline::counter(if op & !PRIVATE == WAIT {

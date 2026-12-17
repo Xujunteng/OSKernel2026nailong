@@ -14,6 +14,8 @@ const MONOTONIC_RAW: i32 = 4;
 const REALTIME_COARSE: i32 = 5;
 const MONOTONIC_COARSE: i32 = 6;
 const BOOTTIME: i32 = 7;
+const REALTIME_ALARM: i32 = 8;
+const BOOTTIME_ALARM: i32 = 9;
 const TAI: i32 = 11;
 const TIMER_ABSTIME: usize = 1;
 const NS_PER_S: u64 = 1_000_000_000;
@@ -128,14 +130,19 @@ pub(super) enum Timeout {
     Relative,
     AbsoluteMonotonic,
     AbsoluteRealtime,
+    AbsoluteTai,
 }
 
 impl Timeout {
     pub(super) fn deadline(self, request: usize) -> Result<SleepDeadline, isize> {
         let value = linux_sleep::read_timespec(request, disk::load_user_bytes)?;
-        if matches!(self, Self::AbsoluteRealtime) {
+        if matches!(self, Self::AbsoluteRealtime | Self::AbsoluteTai) {
             let ns = u64::try_from(value.as_nanos()).unwrap_or(u64::MAX);
-            return Ok(SleepDeadline::realtime(ns));
+            return Ok(SleepDeadline::wall(if matches!(self, Self::AbsoluteTai) {
+                linux_sleep::WallTarget::Tai(ns)
+            } else {
+                linux_sleep::WallTarget::Realtime(ns)
+            }));
         }
         let ticks = linux_sleep::ticks(value, timer::frequency() as u64)? as usize;
         Ok(SleepDeadline::counter(match self {
@@ -147,7 +154,20 @@ impl Timeout {
 
 pub(crate) fn sleep(clock: i32, flags: usize, request: usize, remaining: usize) -> isize {
     match clock {
-        REALTIME | MONOTONIC | BOOTTIME => {}
+        REALTIME | MONOTONIC | BOOTTIME | TAI => {}
+        REALTIME_ALARM | BOOTTIME_ALARM => {
+            if flags as u32 & !1 != 0 {
+                return -22;
+            }
+            if !current_task()
+                .unwrap()
+                .credentials
+                .exclusive_access()
+                .capable(crate::linux_credentials::CAP_WAKE_ALARM)
+            {
+                return -1;
+            }
+        }
         MONOTONIC_RAW | PROCESS_CPU | THREAD_CPU | REALTIME_COARSE | MONOTONIC_COARSE => {
             return -95;
         } // no timers on these clocks
@@ -164,7 +184,9 @@ pub(crate) fn sleep(clock: i32, flags: usize, request: usize, remaining: usize) 
     let end = if !absolute {
         linux_sleep::deadline(request, start as u64, hz, disk::load_user_bytes)
             .map(|ticks| SleepDeadline::counter(ticks as usize))
-    } else if clock == REALTIME {
+    } else if clock == TAI {
+        Timeout::AbsoluteTai.deadline(request)
+    } else if matches!(clock, REALTIME | REALTIME_ALARM) {
         Timeout::AbsoluteRealtime.deadline(request)
     } else {
         Timeout::AbsoluteMonotonic.deadline(request)

@@ -34,7 +34,7 @@ const SETALL: u32 = 17;
 const READ: u32 = 4;
 const ALTER: u32 = 2;
 // The shared credential policy does not currently grant this capability.
-const CAP_IPC_OWNER: u32 = 1 << 15;
+const CAP_IPC_OWNER: u64 = 1 << 15;
 const SEMVMX: u16 = 32767;
 const SEMOPM: usize = 500;
 const SEMMSL: usize = 32000;
