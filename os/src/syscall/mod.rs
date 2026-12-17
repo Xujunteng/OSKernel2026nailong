@@ -76,7 +76,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         100 => crate::task::disk_suite::robust::get(args[0] as i32, args[1], args[2]),
         SYSCALL_YIELD => sys_yield(),
         116 => crate::disk::read_syslog(args[0] as i32, args[1], args[2] as i32),
-        118..=123 | 125 | 126 => crate::task::disk_suite::sched::syscall(id, args),
+        118..=123 | 125 | 126 | 140 | 141 => crate::task::disk_suite::sched::syscall(id, args),
         129 => signals::kill(args[0], args[1]),
         130 => signals::tkill(None, args[0], args[1]),
         131 => signals::tkill(Some(args[0] as i32), args[1], args[2]),

@@ -33,6 +33,10 @@ impl ProcessLimits {
         self.0.exclusive_access().nproc.soft
     }
 
+    pub(super) fn nice_soft(&self) -> usize {
+        self.0.exclusive_access().nice.soft
+    }
+
     pub(super) fn core_soft(&self) -> usize {
         self.0.exclusive_access().core.soft
     }

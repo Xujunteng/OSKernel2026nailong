@@ -1,0 +1,11 @@
+--- a/src/unistd/nice.c
++++ b/src/unistd/nice.c
+@@ -1,0 +2 @@
++#include <errno.h>
+@@ -15 +16,5 @@
+-	return setpriority(PRIO_PROCESS, 0, prio) ? -1 : prio;
++	if (!setpriority(PRIO_PROCESS, 0, prio))
++		return prio;
++	/* nice(3) reports a denied priority increase as EPERM. */
++	if (errno == EACCES) errno = EPERM;
++	return -1;

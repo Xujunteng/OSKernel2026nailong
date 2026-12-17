@@ -53,6 +53,7 @@ pub(crate) fn publish_proc_stats(files: &mut disk::FileState) {
     let hz = timer::frequency() as u64;
     let ticks = |raw| crate::linux_times::clock_ticks(raw, hz);
     files.proc_supervisor(supervisor, ticks(run.started_at));
+    files.proc_priority(None, run.supervisor_nice, 0);
     if files.cgroup_memory_active() {
         for leader in run.visible_tasks().filter(|t| t.getpid() == t.tgid()) {
             let (anon, file) = leader.inner_exclusive_access().memory_set.resident_bytes();
@@ -83,6 +84,8 @@ pub(crate) fn publish_proc_stats(files: &mut disk::FileState) {
                 pgid: leader.membership.pgid() as i32,
                 sid: leader.membership.sid() as i32,
                 state,
+                nice: inner.scheduling.nice,
+                rt_priority: inner.scheduling.priority as u8,
                 threads,
                 cpu_ticks: [cpu.user, cpu.system, cpu.children_user, cpu.children_system]
                     .map(ticks),

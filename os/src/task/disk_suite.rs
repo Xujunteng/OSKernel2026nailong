@@ -137,6 +137,7 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
 struct Run {
     // This boot-stack supervisor creates each disk process and owns it until reap.
     pid: Arc<PidHandle>,
+    supervisor_nice: i8,
     started_at: u64,
     child: Option<Arc<TaskControlBlock>>,
     descendants: Vec<Arc<TaskControlBlock>>,
@@ -207,6 +208,7 @@ lazy_static! {
     // SAFETY: the boot stack and this hart's trap handler take short, disjoint borrows.
     static ref RUN: UPSafeCell<Run> = unsafe { UPSafeCell::new(Run {
         pid: Arc::new(pid_alloc()),
+        supervisor_nice: 0,
         started_at: timer::get_time() as u64,
         child: None,
         descendants: Vec::new(),
@@ -286,6 +288,7 @@ fn run_case(case: &Case) -> Outcome {
         state.deadline = (deadline_ms as u128 * timer::frequency() as u128)
             .div_ceil(1000)
             .min(usize::MAX as u128) as usize;
+        state.supervisor_nice = 0;
         state.missing = MissingSyscalls::default();
     }
     #[cfg(feature = "ltp-target-timeout")]

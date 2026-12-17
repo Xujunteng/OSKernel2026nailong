@@ -32,7 +32,12 @@ def install(destination):
         with tarfile.open(ARCHIVE) as archive:
             archive.extractall(tmp, filter="data")
         work = Path(tmp) / VERSION
-        for name in ("clone-arguments.patch", "epoll-size.patch", "../musl-message.patch"):
+        for name in (
+            "clone-arguments.patch",
+            "epoll-size.patch",
+            "nice-errno.patch",
+            "../musl-message.patch",
+        ):
             with (SOURCE / name).open("rb") as patch:
                 subprocess.run(["patch", "-p1", "--fuzz=0"], cwd=work, stdin=patch, check=True)
         env = {**os.environ, "CC": str(Path(compiler).absolute()), "LC_ALL": "C",

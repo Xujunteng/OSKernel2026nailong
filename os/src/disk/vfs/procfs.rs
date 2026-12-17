@@ -349,6 +349,8 @@ pub(crate) struct ProcStat {
     pub pgid: i32,
     pub sid: i32,
     pub state: u8,
+    pub nice: i8,
+    pub rt_priority: u8,
     pub cpu_ticks: [u64; 4], // utime, stime, cutime and cstime, in USER_HZ
     pub threads: usize,
     pub start_ticks: u64,
@@ -364,6 +366,8 @@ impl ProcStat {
         pgid: 0,
         sid: 0,
         state: 0,
+        nice: 0,
+        rt_priority: 0,
         cpu_ticks: [0; 4],
         threads: 0,
         start_ticks: 0,
@@ -392,9 +396,15 @@ impl ProcStat {
             .position(|&byte| byte == 0)
             .unwrap_or(self.comm.len());
         out.append(&self.comm[..len]);
+        // Linux stat fields 18 and 19 distinguish priority from nice.
+        let priority = if self.rt_priority == 0 {
+            20 + i32::from(self.nice)
+        } else {
+            -1 - i32::from(self.rt_priority)
+        };
         write!(
             out,
-            ") {} {} {} {} 0 -1 0 0 0 0 0 {} {} {} {} 20 0 {} 0 {}",
+            ") {} {} {} {} 0 -1 0 0 0 0 0 {} {} {} {} {} {} {} 0 {}",
             self.state as char,
             self.ppid,
             self.pgid,
@@ -403,12 +413,19 @@ impl ProcStat {
             self.cpu_ticks[1],
             self.cpu_ticks[2],
             self.cpu_ticks[3],
+            priority,
+            self.nice,
             self.threads,
             self.start_ticks
         )
         .unwrap();
         for field in 23..=52 {
-            out.append(if field == 38 { b" 17" } else { b" 0" });
+            match field {
+                38 => out.append(b" 17"),
+                40 => write!(out, " {}", self.rt_priority).unwrap(),
+                41 if self.rt_priority != 0 => out.append(b" 1"), // SCHED_FIFO
+                _ => out.append(b" 0"),
+            }
         }
         out.append(b"\n");
         out.len
@@ -2280,6 +2297,16 @@ impl FileState {
             comm: ProcStat::command("suite-init"),
             ..ProcStat::EMPTY
         };
+    }
+
+    /// The supervisor has no userspace slot. RV publishes other tasks by value.
+    pub(crate) fn proc_priority(&mut self, slot: Option<usize>, nice: i8, rt_priority: u8) {
+        let stat = match slot {
+            Some(index) => &mut self.proc.tasks[index].stat,
+            None => &mut self.proc.supervisor.stat,
+        };
+        stat.nice = nice;
+        stat.rt_priority = rt_priority;
     }
 
     /// Consult the published target snapshot, not the thread reading procfs.

@@ -2684,6 +2684,17 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
     );
     USER.with_borrow(|user| assert_eq!(&user[256..256 + inherited.len()], inherited));
 
+    files.proc_priority(Some(1), -7, 0);
+    let n = syscall(&mut files, 67, [stat, 128, 800, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|user| {
+        let stat = std::str::from_utf8(&user[128..128 + n as usize]).unwrap();
+        let fields: Vec<_> = stat.split_ascii_whitespace().collect();
+        assert_eq!(&fields[17..19], &["13", "-7"]);
+        assert_eq!(&fields[39..41], &["0", "0"]);
+    });
+
+    files.proc_priority(Some(1), -7, 30);
     files.proc_task(1, (17, 11), (17, 17), (b'Z', 1), 19, 53);
     let n = syscall(&mut files, 63, [stat, 128, 800, 0, 0, 0]);
     assert!(n > 0);
@@ -2692,6 +2703,8 @@ fn proc_describes_the_la_task_and_keeps_an_open_pid_distinct_from_a_reused_slot(
         let fields: Vec<_> = stat.split_ascii_whitespace().collect();
         assert_eq!(&fields[..6], &["17", "(busybox)", "Z", "11", "17", "17"]);
         assert_eq!((fields[13], fields[21]), ("19", "53"));
+        assert_eq!(&fields[17..19], &["-31", "-7"]);
+        assert_eq!(&fields[39..41], &["30", "1"]);
     });
     assert_eq!(syscall(&mut files, 67, [args, 256, 128, 0, 0, 0]), 0);
 

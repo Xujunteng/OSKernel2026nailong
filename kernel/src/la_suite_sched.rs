@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Single-hart FIFO scheduling and the Linux sched_attr ABI.
 use super::{State, Task, Tasks, User, UserMemory};
+use crate::linux_priority::{Request, checked_nice, child_nice};
 use core::sync::atomic::{AtomicI64, Ordering::Relaxed};
 
 const OTHER: u32 = 0;
@@ -70,6 +71,8 @@ impl RtWindow {
 #[derive(Clone, Copy)]
 pub(super) struct Scheduling {
     pub(super) priority: u32,
+    // Ordinary time slices do not currently weight nice.
+    pub(super) nice: i8,
     reset_on_fork: bool,
     order: i64,
 }
@@ -77,6 +80,7 @@ pub(super) struct Scheduling {
 impl Scheduling {
     pub(super) const NORMAL: Self = Self {
         priority: 0,
+        nice: 0,
         reset_on_fork: false,
         order: 0,
     };
@@ -92,8 +96,12 @@ impl Scheduling {
     }
 
     pub(super) fn child(mut self) -> Self {
+        self.nice = child_nice(self.nice, self.priority != 0, self.reset_on_fork);
         if self.reset_on_fork {
-            return Self::NORMAL;
+            return Self {
+                nice: self.nice,
+                ..Self::NORMAL
+            };
         }
         self.at_tail();
         self
@@ -142,6 +150,31 @@ impl Tasks<'_> {
             })
     }
 
+    fn priority_call(&mut self, id: usize, args: [usize; 6]) -> Result<isize, isize> {
+        let caller = &self.slots[self.active];
+        let cred = caller.credentials;
+        let pgid = self.slots[caller.group].pgid as usize;
+        let mut request = Request::new(id, args, caller.id.pid, pgid, &cred)?;
+        request.visit_supervisor(1, &mut self.supervisor_nice);
+        for slot in self.used_slots() {
+            if self.slots[slot].state == State::Free {
+                continue;
+            }
+            // setpgid and prlimit update the group leader, not worker copies.
+            let leader = &self.slots[self.slots[slot].group];
+            let (pgid, limit) = (leader.pgid as usize, leader.limits.nice.soft);
+            let task = &mut self.slots[slot];
+            request.visit(
+                task.id.pid,
+                pgid,
+                &task.credentials,
+                limit,
+                &mut task.scheduling.nice,
+            );
+        }
+        request.finish()
+    }
+
     fn scheduling_slot(&self, pid: i32) -> Result<usize, isize> {
         match pid {
             0 => Ok(self.active),
@@ -158,6 +191,7 @@ impl Tasks<'_> {
         let [target, address, bits, flags, ..] = args;
         let pid = target as i32;
         match id {
+            140 | 141 => return self.priority_call(id, args),
             274 => {
                 if address == 0 || pid < 0 || bits as u32 != 0 {
                     return Err(-22);
@@ -171,15 +205,25 @@ impl Tasks<'_> {
                 {
                     return Err(-22);
                 }
-                if flags & !RESET_ON_FORK != 0 || (policy == OTHER && u32_at(16) != 0) {
+                if flags & !RESET_ON_FORK != 0 {
                     return Err(-95);
                 }
                 let slot = self.scheduling_slot(pid)?;
-                self.slots[slot].scheduling.change(
-                    policy,
-                    u32_at(20),
-                    flags & RESET_ON_FORK != 0,
-                )?;
+                let task = &self.slots[slot];
+                let mut next = task.scheduling;
+                if policy == OTHER && u32_at(20) == 0 {
+                    // sched_setattr reports permission failures as EPERM.
+                    next.nice = checked_nice(
+                        &self.slots[self.active].credentials,
+                        &task.credentials,
+                        self.slots[task.group].limits.nice.soft,
+                        next.nice,
+                        u32_at(16) as i32,
+                    )
+                    .map_err(|_| -1isize)?;
+                }
+                next.change(policy, u32_at(20), flags & RESET_ON_FORK != 0)?;
+                self.slots[slot].scheduling = next;
             }
             275 => {
                 let size = bits as u32 as usize;
@@ -196,6 +240,9 @@ impl Tasks<'_> {
                 b[..4].copy_from_slice(&(copied as u32).to_le_bytes());
                 b[4..8].copy_from_slice(&scheduling.policy().to_le_bytes());
                 b[8..16].copy_from_slice(&u64::from(scheduling.reset_on_fork).to_le_bytes());
+                if scheduling.policy() == OTHER {
+                    b[16..20].copy_from_slice(&i32::from(scheduling.nice).to_le_bytes());
+                }
                 b[20..24].copy_from_slice(&scheduling.priority.to_le_bytes());
                 b[52..56].copy_from_slice(&1024u32.to_le_bytes());
                 UserMemory::store(address, &b[..copied])?;

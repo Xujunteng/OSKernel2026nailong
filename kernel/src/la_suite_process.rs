@@ -377,6 +377,7 @@ struct Tasks<'a> {
     actions: &'a mut [Actions; LIMIT],
     active: usize,
     turns: Turns,
+    supervisor_nice: i8,
     rt_window: RtWindow,
     idle_latency: idle::IdleLatency,
     dispatch_timer: timer::DispatchTimer,
@@ -486,6 +487,7 @@ impl<'a> Tasks<'a> {
             slots,
             active: 0,
             turns: Turns::new(),
+            supervisor_nice: 0,
             rt_window: RtWindow::new(now, hz),
             idle_latency: idle::IdleLatency::new(hz),
             dispatch_timer: timer::DispatchTimer::default(),
@@ -537,6 +539,7 @@ impl<'a> Tasks<'a> {
     /// Publish adopted children and zombies while user execution is stopped
     /// so procfs observes a coherent task table.
     fn publish_tasks(&self, files: &mut crate::vfs::FileState, hz: u64) {
+        files.proc_priority(None, self.supervisor_nice, 0);
         let accounting = files.cgroup_memory_active();
         let mut threads = [0u16; LIMIT];
         for index in self.used_slots() {
@@ -593,6 +596,11 @@ impl<'a> Tasks<'a> {
                 files.cgroup_set_memory(task.id.pid, anon, file);
             }
             files.proc_credentials(slot, task.credentials, task.dumpable);
+            files.proc_priority(
+                Some(slot),
+                task.scheduling.nice,
+                task.scheduling.priority as u8,
+            );
             files.proc_task(
                 slot,
                 (task.id.pid, task.id.parent_pid),
@@ -2131,7 +2139,7 @@ pub(super) fn run(
                     tasks.slots[active].complete_syscall(pid as isize);
                     continue;
                 }
-                118..=121 | 125 | 126 | 274 | 275 => {
+                118..=121 | 125 | 126 | 140 | 141 | 274 | 275 => {
                     let result = tasks.scheduler_call(id, args);
                     tasks.slots[active].complete_syscall(result.unwrap_or_else(|error| error));
                     continue;
