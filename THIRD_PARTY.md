@@ -138,6 +138,8 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 
 2026-12-15，B 在上述 RV musl 源包（b76f37fd5625d038141b52184956fb4b7838e9a5）上增加 [epoll 参数检查](third_party/musl-rv64/epoll-size.patch)。LP64D 补充解释器在调用 epoll_create1 前对非正的 size 返回 EINVAL。沿用离线源包校验及 MIT 许可，未改测试盘文件。使用 Codex 辅助编写。
 
+同日，B 在上述 LA musl 1.2.5 源包上增加 [主程序文本重定位补丁](third_party/la-musl/main-textrel.patch)。仅在启动装载时处理内核映射、带 DT_TEXTREL 标记的主程序的绝对符号重定位。对不可写加载段中对齐且完整的目标字，临时将所在页改为可读写、不可执行，写入后立即恢复段权限，权限切换失败则退出。沿用离线源包校验及 MIT 许可，未改测试盘文件。使用 Codex 辅助编写。
+
 ## LoongArch 本地模拟器对照
 
 2026-12-13，`tools/qemu-9.2.1-la-pnx.patch` 针对 [QEMU v9.2.1 的 target/loongarch/cpu.c](https://gitlab.com/qemu-project/qemu/-/blob/v9.2.1/target/loongarch/cpu.c)，原文件 © 2021 Loongson Technology Corporation Limited，补丁沿用 GPL-2.0-or-later。仅把 PNX 移到无需重新取指更新 BADI 的异常路径。[QEMU 源包](https://download.qemu.org/qemu-9.2.1.tar.xz) SHA-256 为 `72874fe9c395ced0c7fd7c22c43744072697f7ee1926a72237bd81784b2faf62`。没有引入 QEMU 二进制。仅用于开发机上独立构建和对照，默认构建、比赛内核和原始模拟器均不应用该补丁。见 [复跑说明](docs/a-la-nx-wait.md)。

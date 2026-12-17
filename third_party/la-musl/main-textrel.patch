@@ -1,0 +1,36 @@
+--- a/ldso/dynlink.c
++++ b/ldso/dynlink.c
+@@ -381,0 +382,26 @@
++/* The kernel maps the main executable before musl runs. A DT_TEXTREL
++ * absolute relocation may point into a non-writable load. Write one
++ * aligned word without granting simultaneous write and execute access. */
++static int store_text_word(struct dso *p, size_t offset, size_t value)
++{
++	Phdr *ph = p->phdr;
++	for (size_t i=0; i<p->phnum; i++, ph=(void *)((char *)ph+p->phentsize)) {
++		if (ph->p_type != PT_LOAD || offset < ph->p_vaddr ||
++		    offset - ph->p_vaddr >= ph->p_memsz) continue;
++		if (ph->p_flags & PF_W) return 0;
++		size_t *target = laddr(p, offset);
++		if (ph->p_memsz - (offset-ph->p_vaddr) < sizeof *target ||
++		    (size_t)target % sizeof *target) _exit(127);
++		void *page = (void *)((size_t)target & -PAGE_SIZE);
++		int prot = ((ph->p_flags & PF_R) ? PROT_READ : 0) |
++			((ph->p_flags & PF_X) ? PROT_EXEC : 0);
++		if (__syscall(SYS_mprotect, page, PAGE_SIZE, PROT_READ|PROT_WRITE))
++			_exit(127);
++		*target = value;
++		if (__syscall(SYS_mprotect, page, PAGE_SIZE, prot))
++			_exit(127);
++		return 1;
++	}
++	_exit(127);
++}
++
+@@ -397,0 +424,3 @@
++	size_t tag;
++	int textrel = dso != &ldso && dso->kernel_mapped && !runtime &&
++		search_vec(dso->dynv, &tag, DT_TEXTREL);
+@@ -472,0 +502,2 @@
++			if (textrel && type == REL_SYMBOLIC &&
++			    store_text_word(dso, rel[0], sym_val+addend)) break;

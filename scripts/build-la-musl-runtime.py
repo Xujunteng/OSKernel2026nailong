@@ -26,7 +26,7 @@ def build(cc, output):
         with tarfile.open(ARCHIVE) as archive:
             archive.extractall(tmp, filter="data")
         work = Path(tmp) / "musl-1.2.5"
-        for name in ("linux-scheduler.patch", "linux-clone.patch"):
+        for name in ("linux-scheduler.patch", "linux-clone.patch", "main-textrel.patch"):
             with (SOURCE / name).open("rb") as patch:
                 subprocess.run(["patch", "-p1", "--fuzz=0"], cwd=work, stdin=patch, check=True)
         # The judge provides both GNU and musl cross compilers. musl builds
