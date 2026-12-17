@@ -13,15 +13,106 @@ mod mount_api;
 pub(super) use mount_api::mount_bits;
 
 pub(super) const MS_RDONLY: usize = 1;
+const MS_NOSUID: usize = 2;
 pub(super) const MS_NODEV: usize = 4;
 pub(super) const MS_NOEXEC: usize = 8;
+const MS_REMOUNT: usize = 32;
+const MS_NOSYMFOLLOW: usize = 256;
 pub(super) const MS_NOATIME: usize = 1024;
 pub(super) const MS_NODIRATIME: usize = 2048;
+const MS_BIND: usize = 4096;
+const MS_MOVE: usize = 8192;
+const MS_REC: usize = 1 << 14;
+const MS_SILENT: usize = 1 << 15;
+const MS_UNBINDABLE: usize = 1 << 17;
+const MS_PRIVATE: usize = 1 << 18;
+const MS_SLAVE: usize = 1 << 19;
+const MS_SHARED: usize = 1 << 20;
 pub(super) const MS_RELATIME: usize = 1 << 21;
 pub(super) const MS_STRICTATIME: usize = 1 << 24;
-const MS_MOVE: usize = 8192;
-const MS_PRIVATE: usize = 1 << 18;
-const MS_REC: usize = 1 << 14;
+const MS_MGC_MSK: usize = 0xffff_0000;
+const MS_MGC_VAL: usize = 0xc0ed_0000;
+const MS_PROPAGATION: usize = MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED;
+
+/// Mount instance attribute flags (excluding operation flags and MS_SILENT).
+const MOUNT_ATTR_FLAGS: usize = MS_RDONLY
+    | MS_NOSUID
+    | MS_NODEV
+    | MS_NOEXEC
+    | MS_NOSYMFOLLOW
+    | MS_NOATIME
+    | MS_NODIRATIME
+    | MS_RELATIME
+    | MS_STRICTATIME;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MountOp {
+    New { attrs: usize },
+    Remount { attrs: usize },
+    BindRemount { attrs: usize },
+    Bind { recursive: bool },
+    Move,
+    Propagation { flag: usize, recursive: bool },
+}
+
+fn parse_mount_op(raw_flags: usize) -> Result<MountOp> {
+    let mut flags = raw_flags;
+    if flags & MS_MGC_MSK == MS_MGC_VAL {
+        flags &= !MS_MGC_MSK;
+    }
+    flags &= !MS_SILENT;
+    if (flags & (MS_NOATIME | MS_RELATIME | MS_STRICTATIME)).count_ones() > 1 {
+        return Err(EINVAL);
+    }
+    if flags & MS_REMOUNT != 0 {
+        if flags & (MS_MOVE | MS_PROPAGATION | MS_REC) != 0 {
+            return Err(EINVAL);
+        }
+        if flags & MS_BIND != 0 {
+            if flags & !(MS_REMOUNT | MS_BIND | MOUNT_ATTR_FLAGS) != 0 {
+                return Err(EINVAL);
+            }
+            return Ok(MountOp::BindRemount {
+                attrs: flags & MOUNT_ATTR_FLAGS,
+            });
+        }
+        if flags & !(MS_REMOUNT | MOUNT_ATTR_FLAGS) != 0 {
+            return Err(EINVAL);
+        }
+        return Ok(MountOp::Remount {
+            attrs: flags & MOUNT_ATTR_FLAGS,
+        });
+    }
+    if flags & MS_BIND != 0 {
+        if flags & !(MS_BIND | MS_REC) != 0 {
+            return Err(EINVAL);
+        }
+        return Ok(MountOp::Bind {
+            recursive: flags & MS_REC != 0,
+        });
+    }
+    if flags & MS_PROPAGATION != 0 {
+        if (flags & MS_PROPAGATION).count_ones() != 1 || flags & !(MS_PROPAGATION | MS_REC) != 0 {
+            return Err(EINVAL);
+        }
+        return Ok(MountOp::Propagation {
+            flag: flags & MS_PROPAGATION,
+            recursive: flags & MS_REC != 0,
+        });
+    }
+    if flags & MS_MOVE != 0 {
+        if flags != MS_MOVE {
+            return Err(EINVAL);
+        }
+        return Ok(MountOp::Move);
+    }
+    if flags & !MOUNT_ATTR_FLAGS != 0 {
+        return Err(EINVAL);
+    }
+    Ok(MountOp::New {
+        attrs: flags & MOUNT_ATTR_FLAGS,
+    })
+}
 
 // No shared peer groups exist in this namespace. Attachments are keyed
 // by the parent mount, so a peer seeing the same inode never inherits them.
@@ -29,10 +120,6 @@ const MS_REC: usize = 1 << 14;
 enum Propagation {
     Private,
 }
-
-const MS_BIND: usize = 4096;
-const MS_REMOUNT: usize = 32;
-const MS_NOSYMFOLLOW: usize = 256;
 
 pub(super) struct Instance {
     propagation: Propagation,
@@ -60,17 +147,6 @@ impl Instance {
     }
 }
 
-const TMPFS_FLAGS: usize = MS_NOSYMFOLLOW
-    | MS_RDONLY
-    | 2
-    | 4
-    | 8
-    | MS_REMOUNT
-    | 32768
-    | MS_NOATIME
-    | MS_NODIRATIME
-    | MS_RELATIME
-    | MS_STRICTATIME;
 const TMPFS_MOUNTS: usize = 8;
 
 pub(super) struct Tmpfs {
@@ -140,17 +216,17 @@ impl FileState {
         }
     }
 
-    fn bind_remount(&mut self, path: super::PathRef, flags: usize) -> Result<usize> {
+    fn bind_remount(&mut self, path: super::PathRef, attrs: usize) -> Result<usize> {
         let instance = self.instance_at_root(path).ok_or(EINVAL)?;
         if !instance.bind {
             return Err(EINVAL);
         }
-        self.validate_mount_flags(instance, flags)?;
+        self.validate_mount_flags(instance, attrs)?;
         self.instances
             .iter_mut()
             .find(|m| m.id == path.mount)
             .ok_or(EINVAL)?
-            .flags = flags & !(MS_BIND | MS_REMOUNT);
+            .flags = attrs;
         Ok(0)
     }
 
@@ -761,103 +837,95 @@ impl FileState {
         source: usize,
         target: usize,
         kind: usize,
-        flags: usize,
+        raw_flags: usize,
         options: usize,
     ) -> Result<usize> {
-        if flags == MS_MOVE {
-            return self.move_mount::<U, R>(fs, source, target, &mut [0; MAX_PATH]);
-        }
-        if flags & MS_PRIVATE != 0 {
-            if flags & !(MS_PRIVATE | MS_REC) != 0 {
-                return Err(EINVAL);
-            }
-            let mut path = [0; MAX_PATH];
-            let node = self.resolve(
-                fs,
-                self.paths[self.fs_index].cwd,
-                U::path(target, &mut path)?,
-                true,
-            )?;
-            return self.set_private(node.path(), flags & MS_REC != 0);
-        }
-        if (flags & (MS_NOATIME | MS_RELATIME | MS_STRICTATIME)).count_ones() > 1 {
-            return Err(EINVAL);
-        }
-        const ACCEPTED: usize = TMPFS_FLAGS | MS_BIND;
-        if flags & !ACCEPTED != 0 {
-            return Err(EINVAL);
-        }
+        let op = parse_mount_op(raw_flags)?;
         let mut path = [0; MAX_PATH];
-        if flags & MS_BIND != 0 {
-            if flags & MS_REMOUNT != 0 && flags & !(TMPFS_FLAGS | MS_BIND) == 0 {
+        let attrs = match op {
+            MountOp::Move => return self.move_mount::<U, R>(fs, source, target, &mut path),
+            MountOp::Propagation { flag, recursive } => {
+                if flag != MS_PRIVATE {
+                    return Err(EINVAL);
+                }
+                let node = self.resolve(
+                    fs,
+                    self.paths[self.fs_index].cwd,
+                    U::path(target, &mut path)?,
+                    true,
+                )?;
+                return self.set_private(node.path(), recursive);
+            }
+            MountOp::BindRemount { attrs } => {
                 let target = self.resolve(
                     fs,
                     self.paths[self.fs_index].cwd,
                     U::path(target, &mut path)?,
                     true,
                 )?;
-                return self.bind_remount(target.path(), flags);
+                return self.bind_remount(target.path(), attrs);
             }
-            if flags != MS_BIND {
-                return Err(EINVAL);
-            }
-            return self.bind_mount::<U, R>(fs, source, target, &mut path);
-        }
-        if flags & MS_REMOUNT != 0 {
-            if flags & !TMPFS_FLAGS != 0 {
-                return Err(EINVAL);
-            }
-            let cwd = self.paths[self.fs_index].cwd;
-            let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
-            if self.instance_at_root(target.path()).is_none_or(|m| m.bind) {
-                return Err(EINVAL);
-            }
-            if options != 0 && !U::path(options, &mut path)?.is_empty() {
-                return Err(EINVAL);
-            }
-            if self.overlay_is_mount_root(target.inode) {
-                self.remount_overlay(target.inode, flags & MS_RDONLY != 0)?;
-            } else if target.inode == fat::FIRST {
-                if self.mount.borrow().writable() == (flags & MS_RDONLY != 0) {
-                    return Err(EROFS);
+            MountOp::Bind { recursive } => {
+                if recursive {
+                    return Err(EINVAL);
                 }
-            } else if target.inode == ext2::ROOT {
-                let ro = flags & MS_RDONLY != 0;
-                let was_writable = self.ext2_mount.borrow().writable();
-                if ro && was_writable {
-                    if self.files.iter().flatten().any(|f| {
-                        f.mount == target.mount
-                            && f.flags & 3 != 0
-                            && f.device.is_none()
-                            && matches!(f.object, Object::Node(_))
-                    }) || self
-                        .mapping_refs
-                        .iter()
-                        .any(|r| r.path.mount == target.mount && r.writable)
-                    {
-                        return Err(EBUSY);
-                    }
-                    self.ext2_mount
-                        .borrow()
-                        .sync(&mut self.ext2_media()?, U::realtime().map(|t| t.0))?;
-                    self.ext2_mount.borrow_mut().set_writable(false)?;
-                } else if !ro && !was_writable {
-                    let dev = self.blocks.ext2_mounted.ok_or(EINVAL)?;
-                    if !self.block_device_writable(dev) {
+                return self.bind_mount::<U, R>(fs, source, target, &mut path);
+            }
+            MountOp::Remount { attrs } => {
+                let cwd = self.paths[self.fs_index].cwd;
+                let target = self.resolve(fs, cwd, U::path(target, &mut path)?, true)?;
+                if self.instance_at_root(target.path()).is_none_or(|m| m.bind) {
+                    return Err(EINVAL);
+                }
+                if options != 0 && !U::path(options, &mut path)?.is_empty() {
+                    return Err(EINVAL);
+                }
+                if self.overlay_is_mount_root(target.inode) {
+                    self.remount_overlay(target.inode, attrs & MS_RDONLY != 0)?;
+                } else if target.inode == fat::FIRST {
+                    if self.mount.borrow().writable() == (attrs & MS_RDONLY != 0) {
                         return Err(EROFS);
                     }
-                    self.ext2_mount.borrow_mut().set_writable(true)?;
+                } else if target.inode == ext2::ROOT {
+                    let ro = attrs & MS_RDONLY != 0;
+                    let was_writable = self.ext2_mount.borrow().writable();
+                    if ro && was_writable {
+                        if self.files.iter().flatten().any(|f| {
+                            f.mount == target.mount
+                                && f.flags & 3 != 0
+                                && f.device.is_none()
+                                && matches!(f.object, Object::Node(_))
+                        }) || self
+                            .mapping_refs
+                            .iter()
+                            .any(|r| r.path.mount == target.mount && r.writable)
+                        {
+                            return Err(EBUSY);
+                        }
+                        self.ext2_mount
+                            .borrow()
+                            .sync(&mut self.ext2_media()?, U::realtime().map(|t| t.0))?;
+                        self.ext2_mount.borrow_mut().set_writable(false)?;
+                    } else if !ro && !was_writable {
+                        let dev = self.blocks.ext2_mounted.ok_or(EINVAL)?;
+                        if !self.block_device_writable(dev) {
+                            return Err(EROFS);
+                        }
+                        self.ext2_mount.borrow_mut().set_writable(true)?;
+                    }
+                } else {
+                    self.remount_tmpfs(target.inode, attrs & MS_RDONLY != 0)?;
                 }
-            } else {
-                self.remount_tmpfs(target.inode, flags & MS_RDONLY != 0)?;
+                self.instances
+                    .iter_mut()
+                    .find(|m| m.id == target.mount)
+                    .ok_or(EINVAL)?
+                    .flags = attrs;
+                return Ok(0);
             }
-            self.instances
-                .iter_mut()
-                .find(|m| m.id == target.mount)
-                .ok_or(EINVAL)?
-                .flags = flags & !MS_REMOUNT;
-            return Ok(0);
-        }
+            MountOp::New { attrs } => attrs,
+        };
+        let flags = attrs;
         enum MountKind {
             Tmpfs,
             Vfat,
@@ -875,9 +943,6 @@ impl FileState {
         let mut saved_source = None;
         match mount_kind {
             MountKind::Tmpfs | MountKind::Overlay => {
-                if flags & !TMPFS_FLAGS != 0 {
-                    return Err(EINVAL);
-                }
                 if source != 0 {
                     let name = U::path(source, &mut path)?.as_bytes();
                     let mut saved = Vec::new();
@@ -887,10 +952,6 @@ impl FileState {
                 }
             }
             MountKind::Vfat => {
-                // Preserve the original VFAT flag set.
-                if flags & 32768 != 0 {
-                    return Err(EINVAL);
-                }
                 if self.instances.iter().any(|m| m.fs_root == fat::FIRST)
                     || self.blocks.mounted.is_some()
                 {
@@ -900,9 +961,6 @@ impl FileState {
                 block_device = Some(self.resolve_block_mount_device(fs, source)?);
             }
             MountKind::Ext2 => {
-                if flags & !TMPFS_FLAGS != 0 {
-                    return Err(EINVAL);
-                }
                 if self.instances.iter().any(|m| m.fs_root == ext2::ROOT)
                     || self.blocks.ext2_mounted.is_some()
                 {

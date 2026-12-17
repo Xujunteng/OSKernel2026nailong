@@ -11966,3 +11966,82 @@ fn resident_statx_and_ready_sets_track_live_file_descriptions() {
         None
     );
 }
+
+#[test]
+fn mount_silent_and_flag_dispatch() {
+    use vfs::User;
+    const MS_RDONLY: usize = 1;
+    const MS_REMOUNT: usize = 32;
+    const MS_BIND: usize = 4096;
+    const MS_MOVE: usize = 8192;
+    const MS_REC: usize = 1 << 14;
+    const MS_SILENT: usize = 1 << 15;
+    const MS_UNBINDABLE: usize = 1 << 17;
+    const MS_PRIVATE: usize = 1 << 18;
+    const MS_SLAVE: usize = 1 << 19;
+    const MS_SHARED: usize = 1 << 20;
+    const MS_MGC_VAL: usize = 0xc0ed_0000;
+
+    stage4_case("mount_flags", |call| {
+        let cwd = (-100isize) as usize;
+        for (addr, text) in [
+            (32, "/tmp/src"),
+            (64, "/tmp/dst"),
+            (96, "/tmp/moved"),
+            (128, "tmpfs"),
+        ] {
+            HostUser::store(addr, format!("{text}\0").as_bytes()).unwrap();
+        }
+        for addr in [32, 64, 96] {
+            assert_eq!(call(34, [cwd, addr, 0o777, 0, 0, 0]), 0);
+        }
+        // Self-bind with MS_SILENT (0x9000) and private with MS_SILENT (0x48000).
+        assert_eq!(call(40, [32, 32, 0, MS_BIND | MS_SILENT, 0, 0]), 0);
+        assert_eq!(call(40, [0, 32, 0, MS_PRIVATE | MS_SILENT, 0, 0]), 0);
+        // Bind with MS_SILENT and MS_MGC_VAL.
+        assert_eq!(
+            call(40, [32, 64, 0, MS_MGC_VAL | MS_BIND | MS_SILENT, 0, 0]),
+            0
+        );
+        // Bind-remount with MS_SILENT updates attributes without leaking MS_SILENT.
+        assert_eq!(
+            call(
+                40,
+                [0, 64, 0, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_SILENT, 0, 0]
+            ),
+            0
+        );
+        assert!(stage4_text(call, b"/proc/self/mounts\0").contains("/tmp/dst ext4 ro"));
+        // Move with MS_SILENT.
+        assert_eq!(call(40, [64, 96, 0, MS_MOVE | MS_SILENT, 0, 0]), 0);
+        // Illegal combinations remain rejected with EINVAL.
+        for bad in [
+            MS_PRIVATE | MS_BIND,
+            MS_PRIVATE | MS_RDONLY,
+            MS_PRIVATE | MS_SHARED,
+            MS_PRIVATE | MS_SLAVE,
+            MS_PRIVATE | MS_UNBINDABLE,
+            MS_MOVE | MS_REC,
+            MS_MOVE | MS_BIND,
+            MS_MOVE | MS_RDONLY,
+            MS_REMOUNT | MS_REC,
+            MS_REMOUNT | MS_MOVE,
+            MS_REMOUNT | MS_PRIVATE,
+            MS_REC,
+            MS_BIND | MS_RDONLY,
+            1 << 30,
+        ] {
+            assert_eq!(call(40, [32, 96, 0, bad, 0, 0]), -22, "bad=0x{bad:x}");
+        }
+        // Clean unmount back to baseline.
+        assert_eq!(call(39, [96, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(39, [32, 0, 0, 0, 0, 0]), 0);
+        // New tmpfs mount with MS_SILENT + remount with MS_SILENT.
+        assert_eq!(call(40, [0, 64, 128, MS_SILENT, 0, 0]), 0);
+        assert_eq!(
+            call(40, [0, 64, 0, MS_REMOUNT | MS_RDONLY | MS_SILENT, 0, 0]),
+            0
+        );
+        assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), 0);
+    });
+}
