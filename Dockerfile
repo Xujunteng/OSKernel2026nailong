@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh \
-    && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.99.1 \
+    && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain nightly-2025-05-20 \
        --component rustfmt,clippy --target riscv64gc-unknown-none-elf,loongarch64-unknown-none \
     && rm /tmp/rustup-init.sh
 WORKDIR /work
