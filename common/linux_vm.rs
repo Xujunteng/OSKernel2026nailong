@@ -244,6 +244,9 @@ impl VmLayout {
     }
 
     pub fn page_shared(&self, addr: usize) -> bool {
+        if addr >= reservations::START && self.can_reserve() {
+            return self.reservations.shared_file(addr);
+        }
         addr.checked_sub(self.base())
             .and_then(|off| self.pages.get(off / PAGE))
             .is_some_and(|page| page & SHARED != 0)
@@ -303,7 +306,23 @@ impl VmLayout {
         count: usize,
         map: impl FnOnce(Range<usize>, u8, Option<FileMapping>) -> Result<(), isize>,
     ) -> isize {
-        let [addr, _, prot, flags, _, _] = args;
+        let [addr, _, prot, flags, fd, offset] = args;
+        let shared_file = flags & MAP_ANONYMOUS == 0;
+        let file = if shared_file {
+            if count > reservations::FILE_BYTES / PAGE {
+                return ENOMEM;
+            }
+            if offset.checked_add(count * PAGE).is_none() {
+                return EOVERFLOW;
+            }
+            Some(FileMapping {
+                fd,
+                offset,
+                shared: true,
+            })
+        } else {
+            None
+        };
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
         let Some(start) = (if fixed {
             Some(addr)
@@ -316,6 +335,7 @@ impl VmLayout {
             return ENOMEM;
         };
         let change = Change::Map {
+            shared_file,
             prot: prot as u8,
             no_replace: flags & MAP_FIXED_NOREPLACE != 0,
         };
@@ -323,10 +343,10 @@ impl VmLayout {
             Ok(next) => next,
             Err(e) => return e,
         };
-        // Fresh PROT_NONE ranges have no leaves. A fixed replacement must
-        // still invalidate any previous contents and memory locks.
-        if (fixed || prot != 0)
-            && let Err(e) = map(start..end, prot as u8, None)
+        // Even PROT_NONE files must validate and retain their open description.
+        // Only a fresh inaccessible anonymous range can skip the backend.
+        if (fixed || prot != 0 || shared_file)
+            && let Err(e) = map(start..end, prot as u8, file)
         {
             return e;
         }
@@ -382,7 +402,11 @@ impl VmLayout {
             && flags & MAP_DENYWRITE == 0
             && ((prot == 1 && flags & MAP_STACK == 0) || (prot == 0 && flags & MAP_STACK != 0));
         let capacity = self.limit - HEAP_PAGES;
-        if (sparse && fixed && addr >= reservations::START)
+        // Keep small file mappings in the ordinary arena. Oversize shared
+        // files and fixed replacements in the high window use lazy file pages.
+        let sparse_file = shared && flags & MAP_ANONYMOUS == 0 && self.can_reserve();
+        if ((sparse || sparse_file) && fixed && addr >= reservations::START)
+            || (sparse_file && !fixed && count > capacity)
             || (sparse && !fixed && prot == 0 && count >= capacity)
             || (fallback && count > capacity)
         {
@@ -659,6 +683,85 @@ mod tests {
             request[3] = unsupported;
             assert_eq!(vm.mmap(request, |_, _, _| panic!()), EOPNOTSUPP);
         }
+    }
+
+    #[test]
+    fn large_shared_file_keeps_offset_rights_and_separate_fork_state() {
+        let mut vm = VmLayout::new(BASE);
+        let len = 100 << 20;
+        let request = [0, len, 0, MAP_SHARED, 9, 7 * PAGE];
+        let start = reservations::START;
+        assert_eq!(vm.mmap(request, |_, _, _| Err(-9)), -9);
+        assert_eq!(vm.page_prot(start), None);
+        assert_eq!(
+            vm.mmap(request, |range, prot, mapping| {
+                assert_eq!(range, start..start + len);
+                assert_eq!(prot, 0);
+                assert_eq!(
+                    mapping,
+                    Some(FileMapping {
+                        fd: 9,
+                        offset: 7 * PAGE,
+                        shared: true
+                    })
+                );
+                Ok(())
+            }),
+            start as isize
+        );
+        assert_eq!(vm.page_prot(start + len - 1), Some(0));
+        assert!(vm.page_shared(start + len - 1));
+        assert_eq!(vm.mprotect(start, len, 3, |_, _| Err(-13)), -13);
+        assert_eq!(vm.page_prot(start), Some(0));
+        assert_eq!(vm.mprotect(start, len, 3, |_, _| Ok(())), 0);
+        assert_eq!(
+            vm.mmap(
+                [start, PAGE, 1, MAP_SHARED | MAP_FIXED_NOREPLACE, 8, 0],
+                |_, _, _| panic!()
+            ),
+            EEXIST
+        );
+        let mut child = VmLayout::new(BASE);
+        vm.fork_into(&mut child);
+        assert_eq!(child.munmap(start + PAGE, PAGE, |_| {}), 0);
+        assert!(!child.page_shared(start + PAGE));
+        assert_eq!(child.mprotect(start, len, 1, |_, _| panic!()), ENOMEM);
+        assert!(vm.page_shared(start + PAGE));
+        assert_eq!(
+            child.mmap(
+                args(start + PAGE, PAGE, MAP_PRIVATE | MAP_FIXED),
+                |_, _, _| Ok(())
+            ),
+            (start + PAGE) as isize
+        );
+        assert!(!child.page_shared(start + PAGE));
+        assert!(child.page_shared(start + 2 * PAGE));
+        child.clear_slot();
+        assert_eq!(child.page_prot(start), None);
+        assert_eq!(vm.page_prot(start), Some(3));
+    }
+
+    #[test]
+    fn sparse_file_budget_tracks_live_bytes_including_fixed_replacements() {
+        let mut vm = VmLayout::new(BASE);
+        let start = reservations::START;
+        let len = reservations::FILE_BYTES;
+        let req = [0, len, 3, MAP_SHARED_VALIDATE, 7, 0];
+        let mut bad = req;
+        bad[5] = usize::MAX & !(PAGE - 1);
+        assert_eq!(vm.mmap(bad, |_, _, _| panic!()), EOVERFLOW);
+        assert_eq!(vm.mmap(req, |_, _, _| Ok(())), start as isize);
+        let mut fixed = [start + len, PAGE, 1, MAP_FIXED | MAP_SHARED, 8, 0];
+        assert_eq!(vm.mmap(fixed, |_, _, _| panic!()), ENOMEM);
+        fixed[0] -= PAGE;
+        assert_eq!(vm.mmap(fixed, |_, _, _| Err(-9)), -9);
+        assert_eq!(vm.page_prot(fixed[0]), Some(3));
+        assert_eq!(vm.mmap(fixed, |_, _, _| Ok(())), fixed[0] as isize);
+        assert_eq!(vm.munmap(start, PAGE, |_| {}), 0);
+        fixed[0] += PAGE;
+        assert_eq!(vm.mmap(fixed, |_, _, _| Ok(())), fixed[0] as isize);
+        assert_eq!(vm.munmap(start, len + PAGE, |_| {}), 0);
+        assert_eq!(vm.mmap(req, |_, _, _| Ok(())), start as isize);
     }
 
     #[test]

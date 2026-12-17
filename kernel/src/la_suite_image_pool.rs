@@ -34,6 +34,9 @@ impl Extent {
 
 struct Pool {
     pages: usize,
+    free: usize,
+    // Images grow from the bottom; loan individual file pages from the top.
+    file_end: usize,
     // All pages below this hint are allocated. A freed extent can move it back.
     first_free: usize,
     used: [u64; MAX_PAGES.div_ceil(64)],
@@ -43,6 +46,8 @@ struct Pool {
 impl Pool {
     const EMPTY: Self = Self {
         pages: 0,
+        free: 0,
+        file_end: 0,
         first_free: 0,
         used: [0; MAX_PAGES.div_ceil(64)],
         extents: [Extent::EMPTY; PROCESSES],
@@ -53,11 +58,14 @@ impl Pool {
             return;
         }
         if used {
+            self.free -= pages.len();
             if pages.contains(&self.first_free) {
                 self.first_free = pages.end;
             }
         } else {
             self.first_free = self.first_free.min(pages.start);
+            self.file_end = self.file_end.max(pages.end);
+            self.free += pages.len();
         }
         for index in pages {
             let bit = 1 << (index % 64);
@@ -68,6 +76,23 @@ impl Pool {
                 *word &= !bit;
             }
         }
+    }
+
+    fn file_capacity(&self) -> usize {
+        // Keep space for exec/fork even if RAM files consume the VFS budget.
+        self.free.saturating_sub(MIN_POOL_BYTES / PAGE_SIZE)
+    }
+
+    fn lend_page(&mut self) -> Option<usize> {
+        if self.file_capacity() == 0 {
+            return None;
+        }
+        let i = (self.first_free..self.file_end)
+            .rev()
+            .find(|&i| self.used[i / 64] & (1 << (i % 64)) == 0)?;
+        self.mark(i..i + 1, true);
+        self.file_end = i;
+        Some(START + i * PAGE_SIZE)
     }
 
     fn reserve(&mut self, group: usize, mapping: &ImageMapping) -> Result<(), isize> {
@@ -117,6 +142,25 @@ impl Pool {
 }
 
 static mut POOL: Pool = Pool::EMPTY;
+
+// The VFS holds these loans until the last file/cache reference is gone.
+// SAFETY: the sole hart never runs VFS code while editing image extents.
+pub(crate) fn available_file_pages() -> usize {
+    unsafe { (&*addr_of_mut!(POOL)).file_capacity() }
+}
+
+pub(crate) fn borrow_file_page() -> Option<usize> {
+    // SAFETY: the VM is stopped, and lend_page excludes all image extents.
+    unsafe { (&mut *addr_of_mut!(POOL)).lend_page() }
+}
+
+/// # Safety
+/// The address must be a current loan with all aliases revoked.
+pub(crate) unsafe fn return_file_page(address: usize) {
+    let i = (address - START) / PAGE_SIZE;
+    // SAFETY: the caller owns this loan exclusively on the sole hart.
+    unsafe { (&mut *addr_of_mut!(POOL)).mark(i..i + 1, false) };
+}
 static mut LOW_IMAGES: [PrivateBacking; LOW_PROCESSES - 1] =
     [const { PrivateBacking::EMPTY }; LOW_PROCESSES - 1];
 
@@ -300,11 +344,10 @@ pub(super) fn forget_copy() {
 
 fn reset() {
     forget_copy();
-    // SAFETY: no task from a preceding case survives the runner.
-    let pool = unsafe { &mut *addr_of_mut!(POOL) };
-    pool.first_free = 0;
-    pool.used.fill(0);
-    pool.extents.fill(Extent::EMPTY);
+    // VFS files can outlive one program. Only release image extents here.
+    for group in LOW_PROCESSES..PROCESSES {
+        release(group);
+    }
 }
 
 pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result<(), isize> {
@@ -480,7 +523,12 @@ pub(super) unsafe fn init(dtb: usize) {
     }
     let pages = bytes / PAGE_SIZE;
     // SAFETY: init runs once on the boot hart before any user process.
-    unsafe { (*addr_of_mut!(POOL)).pages = pages };
+    unsafe {
+        let pool = &mut *addr_of_mut!(POOL);
+        pool.pages = pages;
+        pool.free = pages;
+        pool.file_end = pages;
+    }
     crate::la::mm::set_user_high_ram(START, START + pages * PAGE_SIZE);
     crate::println!("[la-image-pool] pages={}", pages);
 }

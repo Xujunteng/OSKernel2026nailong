@@ -44,7 +44,13 @@ pub(super) enum FallocateMode {
     InsertRange,
 }
 // Bound resident data and pinned disk pages independently of logical file size.
-const PAGE_COUNT: usize = (40 << 20) / BLOCK;
+const BASE_PAGES: usize = (40 << 20) / BLOCK;
+const PAGE_COUNT: usize = if cfg!(any(target_arch = "riscv64", target_arch = "loongarch64")) {
+    (128 << 20) / BLOCK
+} else {
+    BASE_PAGES
+};
+const _: () = assert!(PAGE_COUNT <= u16::MAX as usize);
 const MAX_FILE_SIZE: usize = i64::MAX as usize;
 // Keep enough writable RAM/tmpfs inodes for BusyBox, /etc, tmpfs mounts,
 // OverlayFS trees, and tests opening up to RLIMIT_NOFILE distinct files.
@@ -54,12 +60,12 @@ const MAX_MOUNT_LIMITS: usize = 8;
 const ENOSPC: isize = -28;
 const EFBIG: isize = -27;
 
-// LA uses its reserved low RAM for file PTEs. RV keeps the original
-// eight MiB of RAM backing and borrows frames only beyond that footprint.
+// Keep both existing static footprints. Additional pages use the RV frame
+// allocator or LA's validated high RAM, only as they become resident.
 const RESERVED_PAGES: usize = if cfg!(target_arch = "riscv64") {
     (8 << 20) / BLOCK
 } else {
-    PAGE_COUNT
+    BASE_PAGES
 };
 
 #[repr(C, align(4096))]
@@ -69,6 +75,8 @@ pub(crate) struct FilePages {
     reserved: [Block; RESERVED_PAGES],
     #[cfg(target_arch = "riscv64")]
     extra: [Option<crate::mm::FrameTracker>; PAGE_COUNT - RESERVED_PAGES],
+    #[cfg(target_arch = "loongarch64")]
+    extra: [usize; PAGE_COUNT - RESERVED_PAGES],
 }
 
 impl FilePages {
@@ -77,6 +85,8 @@ impl FilePages {
             reserved: [const { Block(UnsafeCell::new([0; BLOCK])) }; RESERVED_PAGES],
             #[cfg(target_arch = "riscv64")]
             extra: [const { None }; PAGE_COUNT - RESERVED_PAGES],
+            #[cfg(target_arch = "loongarch64")]
+            extra: [0; PAGE_COUNT - RESERVED_PAGES],
         }
     }
 
@@ -88,7 +98,11 @@ impl FilePages {
             const VM_RESERVE: usize = (32 << 20) / BLOCK;
             crate::mm::frame_memory().free.saturating_sub(VM_RESERVE)
         }
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "loongarch64")]
+        {
+            crate::la_user_cpu::image_pool::available_file_pages()
+        }
+        #[cfg(not(any(target_arch = "loongarch64", target_arch = "riscv64")))]
         0
     }
 
@@ -101,6 +115,11 @@ impl FilePages {
             self.extra[slot - RESERVED_PAGES] = Some(crate::mm::frame_alloc().ok_or(ENOSPC)?);
             return Ok(());
         }
+        #[cfg(target_arch = "loongarch64")]
+        if slot >= RESERVED_PAGES {
+            let address = crate::la_user_cpu::image_pool::borrow_file_page().ok_or(ENOSPC)?;
+            self.extra[slot - RESERVED_PAGES] = address;
+        }
         if clear {
             self.edit(slot, |bytes| bytes.fill(0));
         }
@@ -112,6 +131,12 @@ impl FilePages {
         if _slot >= RESERVED_PAGES {
             drop(self.extra[_slot - RESERVED_PAGES].take());
         }
+        #[cfg(target_arch = "loongarch64")]
+        if _slot >= RESERVED_PAGES {
+            let address = core::mem::take(&mut self.extra[_slot - RESERVED_PAGES]);
+            // SAFETY: a slot is freed only after retiring its final mapping pin.
+            unsafe { crate::la_user_cpu::image_pool::return_file_page(address) };
+        }
     }
 
     fn pointer(&self, slot: usize) -> *mut [u8; BLOCK] {
@@ -121,6 +146,12 @@ impl FilePages {
                 .as_ref()
                 .expect("live file frame");
             let address = crate::mm::PhysAddr::from(frame.ppn).0;
+            return core::ptr::with_exposed_provenance_mut(address);
+        }
+        #[cfg(target_arch = "loongarch64")]
+        if slot >= RESERVED_PAGES {
+            let address = self.extra[slot - RESERVED_PAGES];
+            debug_assert_ne!(address, 0);
             return core::ptr::with_exposed_provenance_mut(address);
         }
         self.reserved[slot].0.get()
@@ -663,10 +694,18 @@ impl Ram {
 
     pub(super) fn memory(&self) -> super::memory::MemoryPages {
         let used = self.pool.used;
+        // RV counts borrowed frames in its VM provider. LA's image
+        // allocator is separate, so include lendable and lent pages here.
+        #[cfg(target_arch = "loongarch64")]
+        let (total, free) = {
+            let free = self.pool.available();
+            (used + free, free)
+        };
+        #[cfg(not(target_arch = "loongarch64"))]
+        let (total, free) = (RESERVED_PAGES, self.pool.reserved_free());
         super::memory::MemoryPages {
-            // Frames borrowed from RV are already included in its VM provider.
-            total: RESERVED_PAGES,
-            free: self.pool.reserved_free(),
+            total,
+            free,
             shared: used - self.pool.disk.len(),
             cached: used,
         }
@@ -2221,7 +2260,9 @@ impl Ram {
                     return Err(EPERM);
                 }
                 let page_range = start / BLOCK..end.div_ceil(BLOCK);
-                if !has_mount_limit && missing_pages > self.pool.available() {
+                // Large fallocate reservations keep their original logical
+                // allocation policy even on machines that can lend more RAM.
+                if !has_mount_limit && missing_pages > self.pool.available().min(BASE_PAGES) {
                     let target_logical = page_range
                         .end
                         .saturating_sub(node.pages.len())

@@ -229,6 +229,72 @@ fn check_sparse_mapping() {
     expect(syscall(215, [private, LENGTH, 0, 0, 0, 0]), 0, 93);
 }
 
+// Exceed both ordinary mmap arenas without depending on a fixed VA.
+// Count allocated blocks independently from the size of the reservation.
+fn check_large_shared_mapping() {
+    const LEN: usize = 100 << 20;
+    const OFFSET: usize = 5 * PAGE;
+    let path = c"/large-map".as_ptr() as usize;
+    let fd = checked(syscall(56, [CWD, path, 0o302, 0o600, 0, 0]), 195);
+    expect(syscall(46, [fd, LEN + OFFSET, 0, 0, 0, 0]), 0, 196);
+    let view = checked(syscall(222, [0, LEN, 0, SHARED, fd, OFFSET]), 197);
+    expect(blocks(fd, 198), 0, 199);
+    expect(syscall(226, [view, LEN, RW, 0, 0, 0]), 0, 200);
+    expect(blocks(fd, 201), 0, 202);
+    let end = view + LEN - PAGE;
+    store(end, 42);
+    expect(blocks(fd, 203), 8, 204);
+    let alias = checked(
+        syscall(222, [0, PAGE, READ, SHARED, fd, OFFSET + LEN - PAGE]),
+        205,
+    );
+    expect(byte(alias), 42, 206);
+    child_status(
+        207,
+        || {
+            store(end, 43);
+            store(view, 17);
+        },
+        0,
+    );
+    expect(byte(alias), 43, 208);
+    expect(byte(view), 17, 209);
+    expect(blocks(fd, 210), 16, 211);
+    expect(syscall(226, [end, PAGE, READ, 0, 0, 0]), 0, 212);
+    child_status(213, || store(end, 44), 11);
+    expect(syscall(46, [fd, LEN + OFFSET - PAGE, 0, 0, 0, 0]), 0, 214);
+    child_status(
+        215,
+        || {
+            byte(end);
+        },
+        7,
+    );
+    expect(syscall(46, [fd, LEN + OFFSET, 0, 0, 0, 0]), 0, 216);
+    expect(byte(end), 0, 217);
+    expect(syscall(215, [alias, PAGE, 0, 0, 0, 0]), 0, 218);
+    expect(syscall(226, [end, PAGE, RW, 0, 0, 0]), 0, 219);
+    // Compile this probe with --cfg sparse_full on a large-memory guest.
+    // The default RV probe also runs under 128 MiB with a smaller page pool.
+    if cfg!(sparse_full) {
+        for i in 0..LEN / PAGE {
+            store(view + i * PAGE, i as u8);
+        }
+        expect(blocks(fd, 220), (LEN / 512) as isize, 221);
+    } else {
+        store(end, (LEN / PAGE - 1) as u8);
+    }
+    expect(syscall(227, [view, LEN, 4, 0, 0, 0]), 0, 222);
+    expect(syscall(215, [view + PAGE, PAGE, 0, 0, 0, 0]), 0, 223);
+    expect(syscall(226, [view, LEN, READ, 0, 0, 0]), -12, 224);
+    expect(byte(end), (LEN / PAGE - 1) as u8 as isize, 225);
+    expect(syscall(215, [view, LEN, 0, 0, 0, 0]), 0, 226);
+    expect(syscall(46, [fd, 0, 0, 0, 0, 0]), 0, 227);
+    expect(blocks(fd, 228), 0, 229);
+    expect(syscall(57, [fd, 0, 0, 0, 0, 0]), 0, 230);
+    expect(syscall(35, [CWD, path, 0, 0, 0, 0]), 0, 231);
+}
+
 fn check_truncate_mapping() {
     const LEN: usize = 4 * PAGE;
     let path = c"/truncate-map".as_ptr() as usize;
@@ -431,6 +497,7 @@ extern "C" fn _start() -> ! {
     check_mapping_exec();
     check_ext4_mapping();
     check_sparse_mapping();
+    check_large_shared_mapping();
     check_truncate_mapping();
     check_truncate_reuse();
     let path = c"/mapping-data".as_ptr() as usize;

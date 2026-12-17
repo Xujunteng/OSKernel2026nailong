@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(feature = "la-suite")]
 #[path = "la_suite_image_pool.rs"]
-mod image_pool;
+pub(crate) mod image_pool;
 #[cfg(feature = "la-suite")]
 pub(crate) use image_pool::PROCESSES as SUITE_PROCESSES;
 #[cfg(feature = "la-suite")]
