@@ -8827,7 +8827,9 @@ fn madvise_remove_retires_only_punched_pins_after_close() {
     }
     let removed = FileInvalidation::Removed;
     assert!(!removed.matches(&shared, 4096, Some(middle)));
-    files.remove_mapped::<HostUser>(&shared, 4096, 4096).unwrap();
+    files
+        .remove_mapped::<HostUser>(&shared, 4096, 4096)
+        .unwrap();
     assert!(removed.matches(&shared, 4096, Some(middle)));
     assert!(removed.matches(&read_only, 4096, Some(alias)));
     assert!(!removed.matches(&private, 4096, None)); // private COW frame

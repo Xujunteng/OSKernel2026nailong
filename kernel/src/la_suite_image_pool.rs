@@ -146,12 +146,12 @@ static mut POOL: Pool = Pool::EMPTY;
 // The VFS holds these loans until the last file/cache reference is gone.
 // SAFETY: the sole hart never runs VFS code while editing image extents.
 pub(crate) fn available_file_pages() -> usize {
-    unsafe { (&*addr_of_mut!(POOL)).file_capacity() }
+    unsafe { (*addr_of_mut!(POOL)).file_capacity() }
 }
 
 pub(crate) fn borrow_file_page() -> Option<usize> {
     // SAFETY: the VM is stopped, and lend_page excludes all image extents.
-    unsafe { (&mut *addr_of_mut!(POOL)).lend_page() }
+    unsafe { (*addr_of_mut!(POOL)).lend_page() }
 }
 
 /// # Safety
@@ -159,7 +159,7 @@ pub(crate) fn borrow_file_page() -> Option<usize> {
 pub(crate) unsafe fn return_file_page(address: usize) {
     let i = (address - START) / PAGE_SIZE;
     // SAFETY: the caller owns this loan exclusively on the sole hart.
-    unsafe { (&mut *addr_of_mut!(POOL)).mark(i..i + 1, false) };
+    unsafe { (*addr_of_mut!(POOL)).mark(i..i + 1, false) };
 }
 static mut LOW_IMAGES: [PrivateBacking; LOW_PROCESSES - 1] =
     [const { PrivateBacking::EMPTY }; LOW_PROCESSES - 1];
