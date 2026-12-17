@@ -57,13 +57,13 @@ pub fn enable_timer_interrupt() {
 
 #[unsafe(no_mangle)]
 /// handle an interrupt, exception, or system call from user space
-pub fn trap_handler() -> ! {
+pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) -> ! {
     set_kernel_trap_entry();
     #[cfg(feature = "disk-suite")]
     crate::task::current_task()
         .expect("trap from a running disk task")
         .inner_exclusive_access()
-        .charge_user_until(crate::timer::get_time() as u64);
+        .charge_user_until(entered as u64);
     let scause = scause::read();
     let stval = stval::read();
     let trap: Trap<Interrupt, Exception> = match scause.cause().try_into() {
