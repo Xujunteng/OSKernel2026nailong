@@ -1,5 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Relative Linux nanosleep requests on the two 64-bit disk-suite ABIs.
+//! Linux nanosleep requests on the two 64-bit disk-suite ABIs.
+
+/// Absolute requests retain the requested time scale across clock steps.
+/// In particular ADJ_TAI can change the offset while the task sleeps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WallTarget {
+    Realtime(u64),
+    Tai(u64),
+}
+
+impl WallTarget {
+    pub fn remaining(self, wall: u64, tai: impl FnOnce(u64) -> u64) -> u64 {
+        match self {
+            Self::Realtime(end) => end.saturating_sub(wall),
+            Self::Tai(end) => end.saturating_sub(tai(wall)),
+        }
+    }
+}
 
 /// Read the complete user timespec and convert it to an absolute deadline on
 /// the monotonic hardware clock. Round up: a positive sub-tick duration must

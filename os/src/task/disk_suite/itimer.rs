@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux ITIMER_REAL: one monotonic interval timer per process, shared by its threads.
 use super::{current_task, signals};
-use crate::linux_posix_timers::{Clock, Timers, ns};
+use crate::linux_posix_timers::{Caller, Clock, Timers, ns};
 use crate::{disk, mm::copy_to_user, sync::UPSafeCell, timer};
 use alloc::vec::Vec;
 
@@ -11,6 +11,7 @@ static POSIX: UPSafeCell<Timers> = unsafe { UPSafeCell::new(Timers::new()) };
 fn sample(clock: Clock) -> Option<u64> {
     let ticks = match clock {
         Clock::Wall => return Some(timer::realtime_ns()),
+        Clock::Tai => return Some(crate::linux_realtime::tai(timer::realtime_ns())),
         Clock::Mono => timer::get_time() as u64,
         Clock::Process(group) => {
             let run = super::RUN.exclusive_access();
@@ -39,7 +40,7 @@ fn next_posix() -> Option<usize> {
         .next(
             timer::get_time() as u64,
             timer::frequency() as u64,
-            || Some(timer::realtime_ns()),
+            sample,
             crate::linux_realtime::counter_delay,
         )
         .map(|t| t as usize)
@@ -70,10 +71,18 @@ pub(crate) fn posix_syscall(id: usize, args: [usize; 6]) -> isize {
     let task = current_task().expect("timer syscall from a running task");
     task.inner_exclusive_access()
         .charge_kernel_until(timer::get_time() as u64);
+    let wake_alarm = task
+        .credentials
+        .exclusive_access()
+        .capable(crate::linux_credentials::CAP_WAKE_ALARM);
     let result = POSIX.exclusive_access().syscall(
         id,
         args,
-        (task.tgid(), task.getpid()),
+        Caller {
+            group: task.tgid(),
+            tid: task.getpid(),
+            wake_alarm,
+        },
         sample,
         disk::load_user_bytes,
         |addr, bytes| {

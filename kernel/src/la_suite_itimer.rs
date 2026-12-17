@@ -4,7 +4,7 @@ use super::{SignalInfo, Tasks, User, UserMemory, constant_clock};
 use core::time::Duration;
 
 const SIGALRM: usize = 14;
-use crate::linux_posix_timers::{Clock, ns};
+use crate::linux_posix_timers::{Caller, Clock, ns};
 
 fn sample(
     clock: Clock,
@@ -14,6 +14,7 @@ fn sample(
 ) -> Option<u64> {
     let time = match clock {
         Clock::Wall => return crate::la::rtc::unix_nanoseconds(),
+        Clock::Tai => return crate::la::rtc::unix_nanoseconds().map(crate::la_timex::tai),
         Clock::Mono => return Some(ns(constant_clock::ticks(), hz)),
         Clock::Process(group) => cpu[group],
         Clock::Thread(group, tid) => {
@@ -68,7 +69,13 @@ impl Tasks<'_> {
             .syscall(
                 id,
                 args,
-                (task.group, task.id.pid),
+                Caller {
+                    group: task.group,
+                    tid: task.id.pid,
+                    wake_alarm: task
+                        .credentials
+                        .capable(crate::linux_credentials::CAP_WAKE_ALARM),
+                },
                 |clock| sample(clock, self.slots, self.process_cpu, self.timer_hz),
                 UserMemory::load,
                 UserMemory::store,
@@ -83,7 +90,7 @@ impl Tasks<'_> {
         self.posix.next(
             constant_clock::ticks(),
             self.timer_hz,
-            crate::la::rtc::unix_nanoseconds,
+            |clock| sample(clock, self.slots, self.process_cpu, self.timer_hz),
             crate::la_timex::counter_delay,
         )
     }

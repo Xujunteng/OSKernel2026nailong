@@ -5,8 +5,8 @@ use super::{State, Tasks, User, UserMemory};
 
 pub(super) fn clock_resolution(clock: i32, address: usize, hz: u64) -> Result<isize, isize> {
     let ns = match clock {
-        0 | 5 | 11 => crate::la::rtc::unix_resolution_nanoseconds(),
-        1..=4 | 6 | 7 => 1_000_000_000u64.div_ceil(hz),
+        0 | 5 | 8 | 11 => crate::la::rtc::unix_resolution_nanoseconds(),
+        1..=4 | 6 | 7 | 9 => 1_000_000_000u64.div_ceil(hz),
         _ => return Err(-22),
     };
     if address != 0 {

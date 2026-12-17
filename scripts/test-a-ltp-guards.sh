@@ -17,10 +17,11 @@ for arch in "$@"; do
         set -- scripts/qemu-la.sh -device virtio-blk-pci,drive=d0,disable-legacy=on ;;
     *) exit 2 ;;
     esac
-    for mode in FORK_BATCH PERIODIC SPIN RATE; do
+    for mode in FORK_BATCH PERIODIC SPIN RATE ALARMS; do
         echo "$arch $mode"
         src=a_ltp_guard
         if [ "$mode" = RATE ]; then src=a_posix_rate; fi
+        if [ "$mode" = ALARMS ]; then src=a_alarm_clocks; fi
         "$cc" -O2 -ffreestanding -fno-stack-protector -nostdlib -static $flags \
             -Wl,-z,noseparate-code "-D$mode" "tests/fixtures/$src.c" -o "$tmp/root/busybox"
         echo 'synthetic supervisor' > "$tmp/root/ltp_testcode.sh"
@@ -33,7 +34,9 @@ for arch in "$@"; do
         tr -d '\r' < "$tmp/log" > "$tmp/serial"
         cat "$tmp/serial"
         grep -Fxq '[contest] finished /ltp_testcode.sh: exit 0' "$tmp/serial"
-        if [ "$mode" = RATE ]; then
+        if [ "$mode" = ALARMS ]; then
+            grep -Fq 'alarm clocks and TAI passed' "$tmp/serial"
+        elif [ "$mode" = RATE ]; then
             grep -Fq 'POSIX timer rate passed' "$tmp/serial"
         else
             grep -Fq 'job guard passed' "$tmp/serial"

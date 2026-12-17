@@ -14,6 +14,8 @@ const MONOTONIC_RAW: i32 = 4;
 const REALTIME_COARSE: i32 = 5;
 const MONOTONIC_COARSE: i32 = 6;
 const BOOTTIME: i32 = 7;
+const REALTIME_ALARM: i32 = 8;
+const BOOTTIME_ALARM: i32 = 9;
 const TAI: i32 = 11;
 const TIMER_ABSTIME: usize = 1;
 const NS_PER_S: u64 = 1_000_000_000;
@@ -99,21 +101,24 @@ fn write_timespec(address: usize, value: Duration) -> Result<(), isize> {
 pub(crate) fn read(clock: i32, resolution: bool, address: usize) -> isize {
     let hz = timer::frequency() as u64;
     let value = match (clock, resolution) {
-        (REALTIME | TAI, true) => Duration::from_nanos(1), // Goldfish RTC reports nanoseconds
+        (REALTIME | REALTIME_ALARM | TAI, true) => Duration::from_nanos(1), // Goldfish RTC reports nanoseconds
         (REALTIME_COARSE | MONOTONIC_COARSE, true) => Duration::from_nanos(u64::from(COARSE_NS)),
         (REALTIME_COARSE, false) => coarse(Duration::from_nanos(timer::realtime_ns())),
         (MONOTONIC_COARSE, false) => coarse(tick_time(timer::get_time(), hz)),
-        (REALTIME, false) => Duration::from_nanos(timer::realtime_ns()),
+        (REALTIME | REALTIME_ALARM, false) => Duration::from_nanos(timer::realtime_ns()),
         (TAI, false) => Duration::from_nanos(crate::linux_realtime::tai(timer::realtime_ns())),
-        (PROCESS_CPU | THREAD_CPU | MONOTONIC | MONOTONIC_RAW | BOOTTIME, true) => {
-            Duration::from_nanos(NS_PER_S.div_ceil(hz))
-        }
+        (
+            PROCESS_CPU | THREAD_CPU | MONOTONIC | MONOTONIC_RAW | BOOTTIME | BOOTTIME_ALARM,
+            true,
+        ) => Duration::from_nanos(NS_PER_S.div_ceil(hz)),
         (PROCESS_CPU | THREAD_CPU, false) => tick_time(
             super::usage::cpu_clock_ticks(clock == THREAD_CPU) as usize,
             hz,
         ),
         // Scheduler clocks are independent of guest wall-time adjustments.
-        (MONOTONIC | MONOTONIC_RAW | BOOTTIME, false) => tick_time(timer::get_time(), hz),
+        (MONOTONIC | MONOTONIC_RAW | BOOTTIME | BOOTTIME_ALARM, false) => {
+            tick_time(timer::get_time(), hz)
+        }
         _ => return -22,
     };
     if resolution && address == 0 {
@@ -127,14 +132,19 @@ pub(super) enum Timeout {
     Relative,
     AbsoluteMonotonic,
     AbsoluteRealtime,
+    AbsoluteTai,
 }
 
 impl Timeout {
     pub(super) fn deadline(self, request: usize) -> Result<SleepDeadline, isize> {
         let value = linux_sleep::read_timespec(request, disk::load_user_bytes)?;
-        if matches!(self, Self::AbsoluteRealtime) {
+        if matches!(self, Self::AbsoluteRealtime | Self::AbsoluteTai) {
             let ns = u64::try_from(value.as_nanos()).unwrap_or(u64::MAX);
-            return Ok(SleepDeadline::realtime(ns));
+            return Ok(SleepDeadline::wall(if matches!(self, Self::AbsoluteTai) {
+                linux_sleep::WallTarget::Tai(ns)
+            } else {
+                linux_sleep::WallTarget::Realtime(ns)
+            }));
         }
         let ticks = linux_sleep::ticks(value, timer::frequency() as u64)? as usize;
         Ok(SleepDeadline::counter(match self {
@@ -146,7 +156,20 @@ impl Timeout {
 
 pub(crate) fn sleep(clock: i32, flags: usize, request: usize, remaining: usize) -> isize {
     match clock {
-        REALTIME | MONOTONIC | BOOTTIME => {}
+        REALTIME | MONOTONIC | BOOTTIME | TAI => {}
+        REALTIME_ALARM | BOOTTIME_ALARM => {
+            if flags as u32 & !1 != 0 {
+                return -22;
+            }
+            if !current_task()
+                .unwrap()
+                .credentials
+                .exclusive_access()
+                .capable(crate::linux_credentials::CAP_WAKE_ALARM)
+            {
+                return -1;
+            }
+        }
         MONOTONIC_RAW | PROCESS_CPU | THREAD_CPU | REALTIME_COARSE | MONOTONIC_COARSE => {
             return -95;
         } // no timers on these clocks
@@ -163,7 +186,9 @@ pub(crate) fn sleep(clock: i32, flags: usize, request: usize, remaining: usize) 
     let end = if !absolute {
         linux_sleep::deadline(request, start as u64, hz, disk::load_user_bytes)
             .map(|ticks| SleepDeadline::counter(ticks as usize))
-    } else if clock == REALTIME {
+    } else if clock == TAI {
+        Timeout::AbsoluteTai.deadline(request)
+    } else if matches!(clock, REALTIME | REALTIME_ALARM) {
         Timeout::AbsoluteRealtime.deadline(request)
     } else {
         Timeout::AbsoluteMonotonic.deadline(request)
