@@ -12459,3 +12459,227 @@ fn boot_config_and_version_sources_are_unified() {
         0
     );
 }
+
+#[test]
+fn large_sparse_shared_file_mapping_lifecycle() {
+    use vfs::User;
+    const HUNDRED_MIB: usize = 100 * 1024 * 1024;
+    const HALF_MIB_TAIL: usize = 50 * 1024 * 1024 + 123;
+    const PAGE: usize = 4096;
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = (-100isize) as usize;
+
+    HostUser::store(0, b"/tmp/sparse100m.bin\0").unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o600, 0, 0]);
+    assert!(fd >= 3);
+    // 1. 100 MiB sparse file length is decoupled from resident pages.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 46, [fd as usize, HUNDRED_MIB, 0, 0, 0, 0]),
+        0
+    );
+    let source = f.map_source(&mut fs, fd as usize, true, true).unwrap();
+    assert!(source.shared && source.may_write);
+    assert_eq!(source.size(), HUNDRED_MIB as u64);
+
+    // 2. On-demand faulting of page 0, page at 50 MiB, and last page (100 MiB - 4 KiB).
+    let p0 = source.pin_page(0, |_, _, _| unreachable!()).unwrap();
+    let p0_fork = source.pin_page(0, |_, _, _| unreachable!()).unwrap();
+    assert_eq!(p0.address(), p0_fork.address());
+    let p_mid = source
+        .pin_page(50 * 1024 * 1024, |_, _, _| unreachable!())
+        .unwrap();
+    let p_end = source
+        .pin_page(HUNDRED_MIB - PAGE, |_, _, _| unreachable!())
+        .unwrap();
+    // Write through shared mapping aliases (visible across both fork refs).
+    unsafe {
+        let mid_slice = core::slice::from_raw_parts_mut(p_mid.address() as *mut u8, PAGE);
+        mid_slice.fill(0x5a);
+        *(p0.address() as *mut u8) = 0x42;
+        assert_eq!(*(p0_fork.address() as *const u8), 0x42);
+    }
+    // Beyond-EOF page fault returns -6 (ENXIO -> SIGBUS).
+    assert_eq!(
+        source.pin_page(HUNDRED_MIB, |_, _, _| unreachable!()).err(),
+        Some(-6)
+    );
+
+    // 3. Shrink via ftruncate to 50 MiB + 123: tail of page 50 MiB is zeroed,
+    // invalidation range starts at 50 MiB + 4 KiB, and whole pages beyond EOF return -6.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 46, [fd as usize, HALF_MIB_TAIL, 0, 0, 0, 0]),
+        0
+    );
+    let inv = f.take_file_truncation();
+    assert_eq!(inv.map(|(_, off)| off), Some(50 * 1024 * 1024 + PAGE));
+    unsafe {
+        let mid_slice = core::slice::from_raw_parts(p_mid.address() as *const u8, PAGE);
+        assert!(mid_slice[..123].iter().all(|&b| b == 0x5a));
+        assert!(mid_slice[123..].iter().all(|&b| b == 0));
+    }
+    assert_eq!(
+        source
+            .pin_page(50 * 1024 * 1024 + PAGE, |_, _, _| unreachable!())
+            .err(),
+        Some(-6)
+    );
+    assert_eq!(
+        source
+            .pin_page(HUNDRED_MIB - PAGE, |_, _, _| unreachable!())
+            .err(),
+        Some(-6)
+    );
+
+    // 4. Close and unlink while mapped: mapping remains valid until final release.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 35, [cwd, 0, 0, 0, 0, 0]),
+        0
+    );
+    unsafe {
+        assert_eq!(*(p0_fork.address() as *const u8), 0x42);
+    }
+    source.release_page(p0);
+    source.release_page(p0_fork);
+    source.release_page(p_mid);
+    source.release_page(p_end);
+    f.release_mapping(&source);
+    assert_eq!(f.mount_resources(), (0, 0, 0));
+}
+
+#[test]
+fn ipc_unix_rebind_ofd_locks_and_clone_files_dup3() {
+    use vfs::User;
+    const F_OFD_GETLK: usize = 36;
+    const F_OFD_SETLK: usize = 37;
+    const F_WRLCK: i16 = 1;
+    const F_UNLCK: i16 = 2;
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = (-100isize) as usize;
+
+    // 1. UNIX socket bind, EADDRINUSE, unlink, and rebind with fresh inode.
+    HostUser::store(0, b"/tmp/u.sock\0").unwrap();
+    let mut sun = [0u8; 16];
+    sun[0..2].copy_from_slice(&1u16.to_ne_bytes()); // AF_UNIX
+    sun[2..13].copy_from_slice(b"/tmp/u.sock");
+    HostUser::store(32, &sun).unwrap();
+    let s1 = f.syscall::<HostUser, _>(&mut fs, 198, [1, 1, 0, 0, 0, 0]);
+    let s2 = f.syscall::<HostUser, _>(&mut fs, 198, [1, 1, 0, 0, 0, 0]);
+    assert!(s1 >= 3 && s2 >= 3);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 200, [s1 as usize, 32, 14, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 200, [s2 as usize, 32, 14, 0, 0, 0]),
+        -98
+    );
+    // Query (inode, generation) via name_to_handle_at before unlink and after rebind.
+    let read_handle_id = |f: &mut vfs::FileState, fs: &mut Ext4<'_, _>| -> (u32, u32) {
+        HostUser::store(256, &16u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            f.syscall::<HostUser, _>(fs, 264, [cwd, 0, 256, 300, 0, 0]),
+            0
+        );
+        USER.with_borrow(|m| {
+            let ino = u32::from_le_bytes(m[268..272].try_into().unwrap());
+            let generation = u32::from_le_bytes(m[272..276].try_into().unwrap());
+            (ino, generation)
+        })
+    };
+    let id1 = read_handle_id(&mut f, &mut fs);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 35, [cwd, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 200, [s2 as usize, 32, 14, 0, 0, 0]),
+        0
+    );
+    let id2 = read_handle_id(&mut f, &mut fs);
+    assert_ne!(
+        id1, id2,
+        "rebound socket must have a new (inode, generation)"
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [s1 as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [s2 as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // 2. OFD lock lifetime across dup, CLONE_FILES, and dup3 replacement.
+    HostUser::store(64, b"/tmp/lockf\0").unwrap();
+    HostUser::store(96, b"/tmp/otherf\0").unwrap();
+    let f1 = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 64, 0o102, 0o600, 0, 0]);
+    let f2 = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 64, 2, 0, 0, 0]);
+    let other = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 96, 0o102, 0o600, 0, 0]);
+    assert!(f1 >= 3 && f2 >= 3 && other >= 3);
+    let store_flock = |addr: usize, ltype: i16| {
+        let mut fl = [0u8; 32];
+        fl[0..2].copy_from_slice(&ltype.to_ne_bytes());
+        HostUser::store(addr, &fl).unwrap();
+    };
+    store_flock(128, F_WRLCK);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 25, [f1 as usize, F_OFD_SETLK, 128, 0, 0, 0]),
+        0
+    );
+    let dup_fd = f.syscall::<HostUser, _>(&mut fs, 23, [f1 as usize, 0, 0, 0, 0, 0]);
+    assert!(dup_fd >= 3);
+    // Share fd table with pid 11 via CLONE_FILES.
+    assert_eq!(
+        f.clone_process_files(10, 10, 11, true, false, false, false),
+        Ok(())
+    );
+    // Closing f1 leaves dup_fd holding the OFD lock.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [f1 as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+    store_flock(160, F_WRLCK);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 25, [f2 as usize, F_OFD_GETLK, 160, 0, 0, 0]),
+        0
+    );
+    USER.with_borrow(|m| {
+        assert_eq!(i16::from_ne_bytes([m[160], m[161]]), F_WRLCK);
+    });
+    // Pid 11 replaces dup_fd via dup3(other, dup_fd, 0) -> releases the last OFD reference and its lock!
+    f.select_process(11).unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 24, [other as usize, dup_fd as usize, 0, 0, 0, 0]),
+        dup_fd
+    );
+    f.select_process(10).unwrap();
+    store_flock(160, F_WRLCK);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 25, [f2 as usize, F_OFD_GETLK, 160, 0, 0, 0]),
+        0
+    );
+    USER.with_borrow(|m| {
+        assert_eq!(i16::from_ne_bytes([m[160], m[161]]), F_UNLCK);
+    });
+    f.exit_process(11);
+    f.select_process(10).unwrap();
+    for fd in [f2, other, dup_fd] {
+        assert_eq!(
+            f.syscall::<HostUser, _>(&mut fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+            0
+        );
+    }
+}

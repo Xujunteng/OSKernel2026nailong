@@ -3883,7 +3883,7 @@ impl FileState {
         Ok(0)
     }
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(crate) fn take_file_truncation(&mut self) -> Option<(u64, usize)> {
         self.file_truncation.take()
     }
