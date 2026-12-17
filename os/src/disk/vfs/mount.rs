@@ -366,17 +366,7 @@ impl FileState {
             }
         }
         for id in ns_ids {
-            self.detach_from_peer_group(id);
-            if let Some(m) = self.instances.iter_mut().find(|m| m.id == id) {
-                m.covered = super::PathRef { inode: 0, mount: 0 };
-                m.ns = 0;
-                m.peer_group = 0;
-                m.master_group = 0;
-                m.unbindable = false;
-                if m.is_proc_base() {
-                    m.bind = true;
-                }
-            }
+            self.detach_instance(id);
         }
         self.reap_detached();
     }
@@ -2171,17 +2161,33 @@ impl FileState {
             }
         }
         for &id in &detached_ids {
-            self.detach_from_peer_group(id);
-            if let Some(m) = self.instances.iter_mut().find(|m| m.id == id) {
-                m.covered = super::PathRef { inode: 0, mount: 0 };
-                m.peer_group = 0;
-                m.master_group = 0;
-                m.unbindable = false;
-                m.ns = 0;
-            }
+            self.detach_instance(id);
         }
         self.reap_detached();
         Ok(0)
+    }
+
+    fn detach_instance(&mut self, id: u32) {
+        self.detach_from_peer_group(id);
+        let Some(m) = self.instances.iter_mut().find(|m| m.id == id) else {
+            return;
+        };
+        // A directory may be removed immediately after MNT_DETACH. Open
+        // references keep the superblock, not its former mountpoint, alive.
+        // Namespace copies and bind mounts never own the primary attachment.
+        if !m.bind
+            && let Some(t) = self.tmpfs.iter_mut().find(|t| t.root == m.fs_root)
+        {
+            t.covered = 0;
+        }
+        m.covered = super::PathRef { inode: 0, mount: 0 };
+        m.ns = 0;
+        m.peer_group = 0;
+        m.master_group = 0;
+        m.unbindable = false;
+        if m.is_proc_base() {
+            m.bind = true;
+        }
     }
 
     pub(super) fn reap_detached(&mut self) {

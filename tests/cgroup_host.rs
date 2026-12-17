@@ -566,3 +566,53 @@ fn named_aliases_share_namespace_paths_until_the_last_unmount() {
         assert_eq!(t.open("/tmp/n/sub", 0), -2);
     });
 }
+
+#[test]
+fn lazy_unmount_releases_the_covered_dir_before_the_last_cgroup_fd() {
+    run(|t| {
+        t.unified();
+        let fd = t.open("/tmp/cg/cgroup.procs", 0);
+        assert!(fd >= 3);
+        text(16, "/tmp/cg");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), -16);
+        assert_eq!(t.syscall(39, [16, 2, 0, 0, 0, 0]), 0);
+        assert_eq!(t.rmdir("/tmp/cg"), 0);
+        assert_eq!(t.syscall(63, [fd as usize, 256, 16, 0, 0, 0]), 3);
+        USER.with_borrow(|b| assert_eq!(&b[256..259], b"11\n"));
+        t.close(fd);
+        assert!(!t.v.cgroup_memory_active());
+        t.unified();
+        assert_eq!(t.read("/tmp/cg/cgroup.procs"), "11\n");
+    });
+}
+
+#[test]
+fn mount_and_cgroup_namespaces_have_independent_proc_views_and_lifetimes() {
+    run(|t| {
+        t.unified();
+        t.mkdir("/tmp/cg/sub");
+        assert_eq!(t.write("/tmp/cg/sub/cgroup.procs", "0"), 1);
+        t.v.clone_process_files(11, 11, 12, false, false, false, true)
+            .unwrap();
+        t.v.cgroup_new_namespace(12).unwrap();
+        t.v.select_process(12).unwrap();
+        assert_eq!(t.read("/proc/self/cgroup"), "0::/\n");
+        text(16, "/proc/11/ns/mnt");
+        text(64, "/proc/self/ns/mnt");
+        let n = t.syscall(78, [CWD, 16, 256, 64, 0, 0]);
+        let m = t.syscall(78, [CWD, 64, 320, 64, 0, 0]);
+        assert!(n > 0 && m > 0);
+        USER.with_borrow(|b| assert_ne!(&b[256..256 + n as usize], &b[320..320 + m as usize]));
+        text(16, "/tmp/cg");
+        assert_eq!(t.syscall(39, [16, 2, 0, 0, 0, 0]), 0);
+        assert!(!t.read("/proc/self/mountinfo").contains(" /tmp/cg "));
+        t.v.exit_process(12);
+        t.v.select_process(11).unwrap();
+        assert_eq!(t.read("/proc/self/cgroup"), "0::/sub\n");
+        assert_eq!(t.read("/tmp/cg/sub/cgroup.procs"), "11\n");
+        assert!(
+            t.read("/proc/self/mountinfo")
+                .contains(" /tmp/cg rw - cgroup2 ")
+        );
+    });
+}
