@@ -60,7 +60,7 @@ pub(super) fn device_number(inode: u32) -> Option<(u32, u32)> {
 impl FileState {
     /// Only offset-free, full transfers on a validated private page can
     /// return to the same task without going through VFS dispatch.
-    #[cfg(any(target_arch = "loongarch64", test))]
+    #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64", test))]
     pub(crate) fn resident_device_io(&self, fd: usize, buf: &mut [u8], write: bool) -> bool {
         use super::{IO_BYTES, MAX_RW_COUNT, O_ASYNC, O_DIRECT, O_PATH, O_SYNC};
         let Ok((_, file)) = self.open_file(fd) else {
@@ -87,7 +87,7 @@ impl FileState {
     /// Handles `/dev/null`, `/dev/zero`, and ordinary regular RAM files when no
     /// watchers, special open flags, or RLIMIT_FSIZE/permission edge cases apply.
     /// Returns `None` to fall back to full VFS dispatch on any edge case.
-    #[cfg(any(target_arch = "loongarch64", test))]
+    #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64", test))]
     pub(crate) fn resident_io<U: super::User>(
         &mut self,
         fd: usize,

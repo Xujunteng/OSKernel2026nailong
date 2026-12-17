@@ -178,6 +178,11 @@ pub(crate) fn discard_file_waiters() {
 }
 
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
+    if matches!(id, 63 | 64)
+        && let Some(value) = try_fast_ram_io(id == 64, args[0], args[1], args[2])
+    {
+        return Some(value);
+    }
     if matches!(id, 63..=66 | 198 | 200..=210 | 242)
         && let Some(value) = socket_call(id, args)
     {
@@ -187,6 +192,30 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
         return Some(wait_fds(id, args).unwrap_or_else(|error| error));
     }
     FileState::handles(id).then(|| file_transfer(id, args).unwrap_or_else(|error| error))
+}
+
+/// Single-lock fast path for small resident RAM regular file read/write on RV,
+/// avoiding redundant socket probing, EXT4 volume locking, and signal-queue re-locks.
+fn try_fast_ram_io(write: bool, fd: usize, ptr: usize, len: usize) -> Option<isize> {
+    if len == 0 || len > 256 {
+        return None;
+    }
+    let mut scratch = [0u8; 256];
+    let buf = &mut scratch[..len];
+    if write {
+        if UserMemory::load(ptr, buf).is_err() {
+            return None;
+        }
+    } else if !UserMemory::check(ptr, len, true) {
+        return None;
+    }
+    let moved = with_process_files(|files| Ok(files.resident_io::<UserMemory>(fd, buf, write)))
+        .ok()??;
+    if !write && moved != 0 {
+        // User range was already validated writable above.
+        let _ = UserMemory::store(ptr, &buf[..moved]);
+    }
+    Some(moved as isize)
 }
 
 fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {

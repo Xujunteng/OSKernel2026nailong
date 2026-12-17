@@ -220,7 +220,6 @@ pub fn trap_return() -> ! {
     let restore_va = linker_symbol_addr!(__restore) - linker_symbol_addr!(__alltraps) + TRAMPOLINE;
     unsafe {
         asm!(
-            "fence.i",
             "jr {restore_va}",
             restore_va = in(reg) restore_va,
             in("a0") trap_cx_ptr,

@@ -453,6 +453,7 @@ impl MemorySet {
             ),
             None,
         );
+        unsafe { asm!("fence.i") };
         (
             memory_set,
             user_stack_top,
@@ -694,6 +695,7 @@ impl MemorySet {
             )?;
             // The fresh frame is zeroed, including the BSS tail.
         }
+        unsafe { asm!("fence.i") };
         Ok(())
     }
 
@@ -770,7 +772,7 @@ impl MemorySet {
         let satp = self.page_table.token();
         unsafe {
             satp::write(satp::Satp::from_bits(satp));
-            asm!("sfence.vma");
+            asm!("sfence.vma", "fence.i");
         }
     }
     ///Translate throuth pagetable
@@ -801,10 +803,14 @@ impl MemorySet {
 
     #[cfg(feature = "disk-suite")]
     pub(crate) fn linux_vm_syscall(&mut self, id: usize, args: [usize; 6]) -> isize {
-        match self.guest_vm.as_deref_mut() {
+        let result = match self.guest_vm.as_deref_mut() {
             Some(vm) => vm.syscall(&mut self.page_table, id, args),
             None => -38,
+        };
+        if result >= 0 && matches!(id, 222 | 226) && args[2] & 4 != 0 {
+            unsafe { asm!("fence.i") };
         }
+        result
     }
 }
 /// map area structure, controls a contiguous piece of virtual memory

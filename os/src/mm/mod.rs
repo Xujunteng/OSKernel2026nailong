@@ -86,8 +86,12 @@ pub(crate) fn handle_user_page_fault(token: usize, address: usize, access: u8) -
         4 => PTEFlags::X,
         _ => return false,
     };
-    table.resolve_file(vpn, required)
-        || (required == PTEFlags::W && table.resolve_private_store(vpn))
+    let resolved = table.resolve_file(vpn, required)
+        || (required == PTEFlags::W && table.resolve_private_store(vpn));
+    if resolved && access == 4 {
+        unsafe { core::arch::asm!("fence.i") };
+    }
+    resolved
 }
 
 /// initiate heap allocator, frame allocator and kernel space
