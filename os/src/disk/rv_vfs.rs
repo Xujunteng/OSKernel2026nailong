@@ -525,6 +525,7 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn clone_files(
     parent_tgid: usize,
     parent_tid: usize,
@@ -533,6 +534,7 @@ pub(crate) fn clone_files(
     share_files: bool,
     share_fs: bool,
     new_net: bool,
+    new_mnt: bool,
 ) -> Result<(), isize> {
     let mut files = FILES.exclusive_access();
     if thread {
@@ -552,6 +554,7 @@ pub(crate) fn clone_files(
             share_files,
             share_fs,
             new_net,
+            new_mnt,
         )
     }
 }

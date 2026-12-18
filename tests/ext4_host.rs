@@ -9,6 +9,8 @@ macro_rules! println {
 mod block;
 #[path = "../os/src/disk/ext4.rs"]
 mod ext4;
+#[path = "../common/linux_process_abi.rs"]
+mod linux_process_abi;
 #[path = "../os/src/disk/suite/ltp_device.rs"]
 mod ltp_device;
 #[path = "../os/src/disk/sector_cache.rs"]
@@ -8347,7 +8349,16 @@ fn stage40_private() {
         assert_eq!(call(40, [0, 32, 0, private, 0, 0]), -22);
         assert_eq!(call(40, [32, 64, 0, 4096, 0, 0]), 0);
         assert_eq!(call(40, [0, 64, 0, private, 0, 0]), 0);
-        for flag in [private | 4096, private | 1, 1 << 20, 1 << 19] {
+        let shared = 1 << 20;
+        let slave = 1 << 19;
+        let unbindable = 1 << 17;
+        for flag in [
+            private | 4096,
+            private | 1,
+            private | shared,
+            private | slave,
+            private | unbindable,
+        ] {
             assert_eq!(call(40, [0, 64, 0, flag, 0, 0]), -22);
         }
         assert_eq!(call(40, [0, 128, 160, 0, 0, 0]), 0);
@@ -9017,6 +9028,7 @@ fn stage51_noexec() {
     let mut fs = Ext4::open(&mut image).unwrap();
     let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
     f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
     let cwd = (-100isize) as usize;
     for (addr, name) in [(16, "tmpfs"), (32, "/tmp/m"), (64, "/tmp/m/run")] {
         HostUser::store(addr, format!("{name}\0").as_bytes()).unwrap();
@@ -9277,7 +9289,7 @@ fn netns_keeps_device_tags_with_processes_and_open_files() {
     HostUser::store(160, b"42\n").unwrap();
     assert_eq!(call(&mut f, 56, cwd, 0, 2), 3);
     assert_eq!(call(&mut f, 64, 3, 128, 4), 4);
-    f.clone_process_files(10, 10, 11, false, false, true)
+    f.clone_process_files(10, 10, 11, false, false, true, false)
         .unwrap();
     f.select_process(11).unwrap();
     // The inherited fd still holds the initial namespace. A new open uses the child's.
@@ -9297,11 +9309,11 @@ fn netns_keeps_device_tags_with_processes_and_open_files() {
     USER.with_borrow(|u| assert_eq!(&u[64..67], b"42\n"));
     // Sharing descriptors must not merge network state. Keep the old fd
     // open across teardown and reuse of the process slot.
-    f.clone_process_files(12, 12, 13, true, false, true)
+    f.clone_process_files(12, 12, 13, true, false, true, false)
         .unwrap();
     f.exit_process(12);
     f.select_process(13).unwrap();
-    f.clone_process_files(13, 13, 14, false, false, true)
+    f.clone_process_files(13, 13, 14, false, false, true, false)
         .unwrap();
     f.select_process(14).unwrap();
     assert_eq!(call(&mut f, 56, cwd, 0, 2), 6);
@@ -11965,4 +11977,709 @@ fn resident_statx_and_ready_sets_track_live_file_descriptions() {
         files.regular_ready(64, &mut (1u64 << path).to_le_bytes()),
         None
     );
+}
+
+#[test]
+fn mount_silent_and_flag_dispatch() {
+    use vfs::User;
+    const MS_RDONLY: usize = 1;
+    const MS_REMOUNT: usize = 32;
+    const MS_BIND: usize = 4096;
+    const MS_MOVE: usize = 8192;
+    const MS_REC: usize = 1 << 14;
+    const MS_SILENT: usize = 1 << 15;
+    const MS_UNBINDABLE: usize = 1 << 17;
+    const MS_PRIVATE: usize = 1 << 18;
+    const MS_SLAVE: usize = 1 << 19;
+    const MS_SHARED: usize = 1 << 20;
+    const MS_MGC_VAL: usize = 0xc0ed_0000;
+
+    stage4_case("mount_flags", |call| {
+        let cwd = (-100isize) as usize;
+        for (addr, text) in [
+            (32, "/tmp/src"),
+            (64, "/tmp/dst"),
+            (96, "/tmp/moved"),
+            (128, "tmpfs"),
+        ] {
+            HostUser::store(addr, format!("{text}\0").as_bytes()).unwrap();
+        }
+        for addr in [32, 64, 96] {
+            assert_eq!(call(34, [cwd, addr, 0o777, 0, 0, 0]), 0);
+        }
+        // Self-bind with MS_SILENT (0x9000) and private with MS_SILENT (0x48000).
+        assert_eq!(call(40, [32, 32, 0, MS_BIND | MS_SILENT, 0, 0]), 0);
+        assert_eq!(call(40, [0, 32, 0, MS_PRIVATE | MS_SILENT, 0, 0]), 0);
+        // Bind with MS_SILENT and MS_MGC_VAL.
+        assert_eq!(
+            call(40, [32, 64, 0, MS_MGC_VAL | MS_BIND | MS_SILENT, 0, 0]),
+            0
+        );
+        // Bind-remount with MS_SILENT updates attributes without leaking MS_SILENT.
+        assert_eq!(
+            call(
+                40,
+                [0, 64, 0, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_SILENT, 0, 0]
+            ),
+            0
+        );
+        assert!(stage4_text(call, b"/proc/self/mounts\0").contains("/tmp/dst ext4 ro"));
+        // Move with MS_SILENT.
+        assert_eq!(call(40, [64, 96, 0, MS_MOVE | MS_SILENT, 0, 0]), 0);
+        // Illegal combinations remain rejected with EINVAL.
+        for bad in [
+            MS_PRIVATE | MS_BIND,
+            MS_PRIVATE | MS_RDONLY,
+            MS_PRIVATE | MS_SHARED,
+            MS_PRIVATE | MS_SLAVE,
+            MS_PRIVATE | MS_UNBINDABLE,
+            MS_MOVE | MS_REC,
+            MS_MOVE | MS_BIND,
+            MS_MOVE | MS_RDONLY,
+            MS_REMOUNT | MS_REC,
+            MS_REMOUNT | MS_MOVE,
+            MS_REMOUNT | MS_PRIVATE,
+            MS_REC,
+            MS_BIND | MS_RDONLY,
+            1 << 30,
+        ] {
+            assert_eq!(call(40, [32, 96, 0, bad, 0, 0]), -22, "bad=0x{bad:x}");
+        }
+        // Clean unmount back to baseline.
+        assert_eq!(call(39, [96, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(39, [32, 0, 0, 0, 0, 0]), 0);
+        // New tmpfs mount with MS_SILENT + remount with MS_SILENT.
+        assert_eq!(call(40, [0, 64, 128, MS_SILENT, 0, 0]), 0);
+        assert_eq!(
+            call(40, [0, 64, 0, MS_REMOUNT | MS_RDONLY | MS_SILENT, 0, 0]),
+            0
+        );
+        assert_eq!(call(39, [64, 0, 0, 0, 0, 0]), 0);
+    });
+}
+
+#[test]
+fn mount_rbind_overmount_propagation_and_detach() {
+    use vfs::User;
+    const MS_BIND: usize = 4096;
+    const MS_MOVE: usize = 8192;
+    const MS_REC: usize = 1 << 14;
+    const MS_SILENT: usize = 1 << 15;
+    const MS_UNBINDABLE: usize = 1 << 17;
+    const MS_SLAVE: usize = 1 << 19;
+    const MS_SHARED: usize = 1 << 20;
+    const MNT_DETACH: usize = 2;
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = (-100isize) as usize;
+    let store = |addr: usize, text: &str| {
+        HostUser::store(addr, format!("{text}\0").as_bytes()).unwrap();
+    };
+    macro_rules! call {
+        ($id:expr, $args:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $args)
+        };
+    }
+    let read_text = |f: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &str| -> String {
+        HostUser::store(512, format!("{p}\0").as_bytes()).unwrap();
+        let fd = f.syscall::<HostUser, _>(fs, 56, [cwd, 512, 0, 0, 0, 0]);
+        assert!(fd >= 0, "open {p} failed: {fd}");
+        let mut out = String::new();
+        loop {
+            let n = f.syscall::<HostUser, _>(fs, 63, [fd as usize, 640, 384, 0, 0, 0]);
+            assert!(n >= 0);
+            if n == 0 {
+                break;
+            }
+            USER.with_borrow(|m| {
+                out.push_str(std::str::from_utf8(&m[640..640 + n as usize]).unwrap())
+            });
+        }
+        assert_eq!(
+            f.syscall::<HostUser, _>(fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+            0
+        );
+        out
+    };
+
+    for p in [
+        "/tmp/d1",
+        "/tmp/d1/a",
+        "/tmp/d2",
+        "/tmp/d2/b",
+        "/tmp/d3",
+        "/tmp/d3/c",
+        "/tmp/p1",
+        "/tmp/p2",
+        "/tmp/s1",
+        "/tmp/u1",
+        "/tmp/rb_src",
+        "/tmp/rb_src/sub",
+        "/tmp/rb_src/unb",
+        "/tmp/rb_dst",
+    ] {
+        store(32, p);
+        assert_eq!(call!(34, [cwd, 32, 0o777, 0, 0, 0]), 0);
+    }
+
+    // 1. Stacked overmount: self-bind /tmp/p1, open fd to lower layer, overmount /tmp/d1,
+    // verify top layer visible while old fd still sees lower layer, then reverse unmount.
+    store(32, "/tmp/p1");
+    store(64, "/tmp/d1");
+    store(96, "/tmp/p1/a");
+    assert_eq!(call!(40, [32, 32, 0, MS_BIND | MS_SILENT, 0, 0]), 0);
+    let lower_fd = call!(56, [cwd, 32, 0, 0, 0, 0]);
+    assert!(lower_fd >= 3);
+    assert_eq!(call!(40, [64, 32, 0, MS_BIND | MS_SILENT, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 96, 512, 0, 0, 0]), 0);
+    store(128, "a");
+    assert_eq!(call!(79, [lower_fd as usize, 128, 512, 0, 0, 0]), -2);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 96, 512, 0, 0, 0]), -2);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), -16);
+    assert_eq!(call!(57, [lower_fd as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(f.mount_resources(), (0, 0, 0));
+
+    // 2. Recursive bind + unbindable pruning.
+    store(32, "/tmp/rb_src");
+    store(64, "/tmp/rb_src/sub");
+    store(96, "/tmp/rb_src/unb");
+    store(128, "/tmp/d1");
+    store(160, "/tmp/d2");
+    store(192, "/tmp/rb_dst");
+    assert_eq!(call!(40, [32, 32, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(40, [128, 64, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(40, [160, 96, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(40, [0, 96, 0, MS_UNBINDABLE, 0, 0]), 0);
+    assert_eq!(call!(40, [96, 192, 0, MS_BIND, 0, 0]), -22);
+    assert_eq!(
+        call!(40, [32, 192, 0, MS_BIND | MS_REC | MS_SILENT, 0, 0]),
+        0
+    );
+    store(224, "/tmp/rb_dst/sub/a");
+    store(256, "/tmp/rb_dst/unb/b");
+    assert_eq!(call!(79, [cwd, 224, 512, 0, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 256, 512, 0, 0, 0]), -2);
+    let info = read_text(&mut f, &mut fs, "/proc/self/mountinfo");
+    assert!(info.contains(" unbindable - "), "{info}");
+    store(288, "/tmp/rb_dst/sub");
+    assert_eq!(call!(39, [288, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [192, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [96, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [64, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(f.mount_resources(), (0, 0, 0));
+
+    // 3. Shared peer group + master/slave one-way propagation + mountinfo tags + unmount propagation.
+    store(32, "/tmp/p1");
+    store(64, "/tmp/p2");
+    store(96, "/tmp/s1");
+    store(128, "/tmp/d1");
+    store(160, "/tmp/d2");
+    store(192, "/tmp/d3");
+    assert_eq!(call!(40, [128, 32, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(
+        call!(40, [0, 32, 0, MS_SHARED | MS_REC | MS_SILENT, 0, 0]),
+        0
+    );
+    assert_eq!(call!(40, [32, 64, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(40, [32, 96, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(40, [0, 96, 0, MS_SLAVE, 0, 0]), 0);
+    let info = read_text(&mut f, &mut fs, "/proc/self/mountinfo");
+    assert!(info.contains("/tmp/p1 rw shared:"), "{info}");
+    assert!(info.contains("/tmp/p2 rw shared:"), "{info}");
+    assert!(info.contains("/tmp/s1 rw master:"), "{info}");
+    store(224, "/tmp/p1/a");
+    store(256, "/tmp/p2/a/b");
+    store(288, "/tmp/s1/a/b");
+    assert_eq!(call!(40, [160, 224, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 256, 512, 0, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 288, 512, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [224, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 256, 512, 0, 0, 0]), -2);
+    assert_eq!(call!(79, [cwd, 288, 512, 0, 0, 0]), -2);
+    store(320, "/tmp/s1/a");
+    store(352, "/tmp/s1/a/c");
+    store(384, "/tmp/p1/a/c");
+    assert_eq!(call!(40, [192, 320, 0, MS_BIND, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 352, 512, 0, 0, 0]), 0);
+    assert_eq!(call!(79, [cwd, 384, 512, 0, 0, 0]), -2);
+    assert_eq!(call!(40, [160, 224, 0, MS_BIND, 0, 0]), 0);
+    store(416, "/tmp/u1");
+    assert_eq!(call!(40, [224, 416, 0, MS_MOVE, 0, 0]), -22);
+    assert_eq!(call!(39, [224, 0, 0, 0, 0, 0]), 0);
+    let s1a_fd = call!(56, [cwd, 320, 0, 0, 0, 0]);
+    assert!(s1a_fd >= 3);
+    assert_eq!(call!(39, [96, MNT_DETACH, 0, 0, 0, 0]), 0);
+    let info = read_text(&mut f, &mut fs, "/proc/self/mountinfo");
+    assert!(!info.contains("/tmp/s1"), "{info}");
+    store(448, "c");
+    assert_eq!(call!(79, [s1a_fd as usize, 448, 512, 0, 0, 0]), 0);
+    assert_eq!(call!(57, [s1a_fd as usize, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [64, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(call!(39, [32, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(f.mount_resources(), (0, 0, 0));
+}
+
+#[test]
+fn mount_namespace_isolation_setns_and_cleanup() {
+    use vfs::User;
+    const MS_BIND: usize = 4096;
+    const MS_REC: usize = 1 << 14;
+    const MS_SHARED: usize = 1 << 20;
+    const CLONE_NEWNS: usize = 0x0002_0000;
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = (-100isize) as usize;
+    let store = |addr: usize, text: &str| {
+        HostUser::store(addr, format!("{text}\0").as_bytes()).unwrap();
+    };
+    let read_text = |f: &mut vfs::FileState, fs: &mut Ext4<'_, _>, p: &str| -> String {
+        HostUser::store(512, format!("{p}\0").as_bytes()).unwrap();
+        let fd = f.syscall::<HostUser, _>(fs, 56, [cwd, 512, 0, 0, 0, 0]);
+        assert!(fd >= 0, "open {p} failed: {fd}");
+        let mut out = String::new();
+        loop {
+            let n = f.syscall::<HostUser, _>(fs, 63, [fd as usize, 640, 384, 0, 0, 0]);
+            assert!(n >= 0);
+            if n == 0 {
+                break;
+            }
+            USER.with_borrow(|m| {
+                out.push_str(std::str::from_utf8(&m[640..640 + n as usize]).unwrap())
+            });
+        }
+        assert_eq!(
+            f.syscall::<HostUser, _>(fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+            0
+        );
+        out
+    };
+
+    for p in [
+        "/tmp/d1",
+        "/tmp/d1/a",
+        "/tmp/d2",
+        "/tmp/d2/b",
+        "/tmp/priv",
+        "/tmp/shr",
+        "/tmp/shr/sub",
+    ] {
+        store(32, p);
+        assert_eq!(
+            f.syscall::<HostUser, _>(&mut fs, 34, [cwd, 32, 0o777, 0, 0, 0]),
+            0
+        );
+    }
+
+    // Bind /tmp/shr as shared, /tmp/priv stays under private root.
+    store(32, "/tmp/shr");
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 40, [32, 32, 0, MS_BIND, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 40, [0, 32, 0, MS_SHARED | MS_REC, 0, 0]),
+        0
+    );
+
+    // Clone pid 11 into a new mount namespace.
+    assert_eq!(
+        f.clone_process_files(10, 10, 11, false, false, false, true),
+        Ok(())
+    );
+    // Verify /proc/10/ns/mnt != /proc/11/ns/mnt via readlink.
+    store(64, "/proc/10/ns/mnt");
+    store(96, "/proc/11/ns/mnt");
+    let n10 = f.syscall::<HostUser, _>(&mut fs, 78, [cwd, 64, 256, 64, 0, 0]);
+    let n11 = f.syscall::<HostUser, _>(&mut fs, 78, [cwd, 96, 320, 64, 0, 0]);
+    assert!(n10 > 0 && n11 > 0);
+    USER.with_borrow(|m| {
+        let s10 = std::str::from_utf8(&m[256..256 + n10 as usize]).unwrap();
+        let s11 = std::str::from_utf8(&m[320..320 + n11 as usize]).unwrap();
+        assert!(s10.starts_with("mnt:["), "{s10}");
+        assert!(s11.starts_with("mnt:["), "{s11}");
+        assert_ne!(s10, s11);
+    });
+
+    // In pid 11: private mount /tmp/d1 -> /tmp/priv is invisible to pid 10;
+    // shared mount /tmp/d2 -> /tmp/shr/sub propagates to pid 10!
+    f.select_process(11).unwrap();
+    store(32, "/tmp/d1");
+    store(64, "/tmp/priv");
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 40, [32, 64, 0, MS_BIND, 0, 0]),
+        0
+    );
+    store(96, "/tmp/d2");
+    store(128, "/tmp/shr/sub");
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 40, [96, 128, 0, MS_BIND, 0, 0]),
+        0
+    );
+    let info11 = read_text(&mut f, &mut fs, "/proc/11/mountinfo");
+    assert!(info11.contains("/tmp/priv "), "{info11}");
+    assert!(info11.contains("/tmp/shr/sub "), "{info11}");
+
+    f.select_process(10).unwrap();
+    store(160, "/tmp/priv/a");
+    store(192, "/tmp/shr/sub/b");
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 79, [cwd, 160, 512, 0, 0, 0]),
+        -2
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 79, [cwd, 192, 512, 0, 0, 0]),
+        0
+    );
+    let info10 = read_text(&mut f, &mut fs, "/proc/self/mountinfo");
+    assert!(!info10.contains("/tmp/priv "), "{info10}");
+    assert!(info10.contains("/tmp/shr/sub "), "{info10}");
+
+    // Clone pid 12 in ns 1, open /proc/11/ns/mnt and setns into pid 11's ns -> sees /tmp/priv/a!
+    assert_eq!(
+        f.clone_process_files(10, 10, 12, false, false, false, false),
+        Ok(())
+    );
+    f.select_process(12).unwrap();
+    store(64, "/proc/11/ns/mnt");
+    let ns_fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 64, 0, 0, 0, 0]);
+    assert!(ns_fd >= 3);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 268, [ns_fd as usize, CLONE_NEWNS, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 79, [cwd, 160, 512, 0, 0, 0]),
+        0
+    );
+    // Unshare CLONE_NEWNS in pid 12 creates a 3rd distinct namespace.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 97, [CLONE_NEWNS, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [ns_fd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // Exit pid 11 and pid 12 -> their namespaces and all private mounts are reclaimed!
+    f.exit_process(11);
+    f.exit_process(12);
+    f.select_process(10).unwrap();
+    // Unmount remaining shared mounts in ns 1 -> returns to exact baseline (0, 0, 0)!
+    store(128, "/tmp/shr/sub");
+    store(32, "/tmp/shr");
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 39, [128, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 39, [32, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(f.mount_resources(), (0, 0, 0));
+}
+
+#[test]
+fn boot_config_and_version_sources_are_unified() {
+    use vfs::{User, memory::MemoryPages};
+    static CFG_FILES: std::sync::Mutex<vfs::FileState> =
+        std::sync::Mutex::new(vfs::FileState::new(&RAM).with_vm_memory(|| MemoryPages {
+            total: 4096,
+            free: 2048,
+            cached: 0,
+            shared: 0,
+        }));
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = CFG_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = (-100isize) as usize;
+
+    let rel = core::str::from_utf8(linux_process_abi::CURRENT_RELEASE).unwrap();
+    let cfg_name = core::str::from_utf8(linux_process_abi::CURRENT_BOOT_CONFIG).unwrap();
+    assert_eq!(cfg_name, format!("config-{rel}"));
+    let uts = linux_process_abi::utsname(linux_process_abi::CURRENT_MACHINE);
+    let uts_rel = core::str::from_utf8(&uts[130..130 + rel.len()]).unwrap();
+    assert_eq!(uts_rel, rel);
+
+    // /proc/version matches uname release and UTS_VERSION.
+    HostUser::store(0, b"/proc/version\0").unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]);
+    assert!(fd >= 3);
+    let n = f.syscall::<HostUser, _>(&mut fs, 63, [fd as usize, 128, 256, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|m| {
+        let ver = std::str::from_utf8(&m[128..128 + n as usize]).unwrap();
+        assert!(ver.starts_with(&format!("Linux version {rel} ")), "{ver}");
+        assert!(ver.contains("Nailong 0.1.0"), "{ver}");
+        assert!(!ver.contains("6.6.0-nailong"), "{ver}");
+    });
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // /boot/config-<release> uses the same unified release name and does not advertise unimplemented CONFIG_SIGNALFD.
+    let cfg_path = format!("/boot/{cfg_name}\0");
+    HostUser::store(0, cfg_path.as_bytes()).unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]);
+    assert!(fd >= 3, "open {cfg_path} failed: {fd}");
+    let n = f.syscall::<HostUser, _>(&mut fs, 63, [fd as usize, 128, 896, 0, 0, 0]);
+    assert!(n > 0);
+    USER.with_borrow(|m| {
+        let cfg = std::str::from_utf8(&m[128..128 + n as usize]).unwrap();
+        assert!(cfg.contains("CONFIG_EVENTFD=y\n"), "{cfg}");
+        assert!(cfg.contains("CONFIG_EXT2_FS_XATTR=y\n"), "{cfg}");
+        assert!(!cfg.contains("CONFIG_SIGNALFD=y"), "{cfg}");
+    });
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // /lib/modules/<release>/modules.builtin matches the same release.
+    let mod_path = format!("/lib/modules/{rel}/modules.builtin\0");
+    HostUser::store(0, mod_path.as_bytes()).unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]);
+    assert!(fd >= 3, "open {mod_path} failed: {fd}");
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+}
+
+#[test]
+fn large_sparse_shared_file_mapping_lifecycle() {
+    use vfs::User;
+    const HUNDRED_MIB: usize = 100 * 1024 * 1024;
+    const HALF_MIB_TAIL: usize = 50 * 1024 * 1024 + 123;
+    const PAGE: usize = 4096;
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    let cwd = (-100isize) as usize;
+
+    HostUser::store(0, b"/tmp/sparse100m.bin\0").unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o600, 0, 0]);
+    assert!(fd >= 3);
+    // 1. 100 MiB sparse file length is decoupled from resident pages.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 46, [fd as usize, HUNDRED_MIB, 0, 0, 0, 0]),
+        0
+    );
+    let source = f.map_source(&mut fs, fd as usize, true, true).unwrap();
+    assert!(source.shared && source.may_write);
+    assert_eq!(source.size(), HUNDRED_MIB as u64);
+
+    // 2. On-demand faulting of page 0, page at 50 MiB, and last page (100 MiB - 4 KiB).
+    let p0 = source.pin_page(0, |_, _, _| unreachable!()).unwrap();
+    let p0_fork = source.pin_page(0, |_, _, _| unreachable!()).unwrap();
+    assert_eq!(p0.address(), p0_fork.address());
+    let p_mid = source
+        .pin_page(50 * 1024 * 1024, |_, _, _| unreachable!())
+        .unwrap();
+    let p_end = source
+        .pin_page(HUNDRED_MIB - PAGE, |_, _, _| unreachable!())
+        .unwrap();
+    // Write through shared mapping aliases (visible across both fork refs).
+    unsafe {
+        let mid_slice = core::slice::from_raw_parts_mut(p_mid.address() as *mut u8, PAGE);
+        mid_slice.fill(0x5a);
+        *(p0.address() as *mut u8) = 0x42;
+        assert_eq!(*(p0_fork.address() as *const u8), 0x42);
+    }
+    // Beyond-EOF page fault returns -6 (ENXIO -> SIGBUS).
+    assert_eq!(
+        source.pin_page(HUNDRED_MIB, |_, _, _| unreachable!()).err(),
+        Some(-6)
+    );
+
+    // 3. Shrink via ftruncate to 50 MiB + 123: tail of page 50 MiB is zeroed,
+    // invalidation range starts at 50 MiB + 4 KiB, and whole pages beyond EOF return -6.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 46, [fd as usize, HALF_MIB_TAIL, 0, 0, 0, 0]),
+        0
+    );
+    let inv = f.take_file_truncation();
+    assert_eq!(inv.map(|(_, off)| off), Some(50 * 1024 * 1024 + PAGE));
+    unsafe {
+        let mid_slice = core::slice::from_raw_parts(p_mid.address() as *const u8, PAGE);
+        assert!(mid_slice[..123].iter().all(|&b| b == 0x5a));
+        assert!(mid_slice[123..].iter().all(|&b| b == 0));
+    }
+    assert_eq!(
+        source
+            .pin_page(50 * 1024 * 1024 + PAGE, |_, _, _| unreachable!())
+            .err(),
+        Some(-6)
+    );
+    assert_eq!(
+        source
+            .pin_page(HUNDRED_MIB - PAGE, |_, _, _| unreachable!())
+            .err(),
+        Some(-6)
+    );
+
+    // 4. Close and unlink while mapped: mapping remains valid until final release.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 35, [cwd, 0, 0, 0, 0, 0]),
+        0
+    );
+    unsafe {
+        assert_eq!(*(p0_fork.address() as *const u8), 0x42);
+    }
+    source.release_page(p0);
+    source.release_page(p0_fork);
+    source.release_page(p_mid);
+    source.release_page(p_end);
+    f.release_mapping(&source);
+    assert_eq!(f.mount_resources(), (0, 0, 0));
+}
+
+#[test]
+fn ipc_unix_rebind_ofd_locks_and_clone_files_dup3() {
+    use vfs::User;
+    const F_OFD_GETLK: usize = 36;
+    const F_OFD_SETLK: usize = 37;
+    const F_WRLCK: i16 = 1;
+    const F_UNLCK: i16 = 2;
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = (-100isize) as usize;
+
+    // 1. UNIX socket bind, EADDRINUSE, unlink, and rebind with fresh inode.
+    HostUser::store(0, b"/tmp/u.sock\0").unwrap();
+    let mut sun = [0u8; 16];
+    sun[0..2].copy_from_slice(&1u16.to_ne_bytes()); // AF_UNIX
+    sun[2..13].copy_from_slice(b"/tmp/u.sock");
+    HostUser::store(32, &sun).unwrap();
+    let s1 = f.syscall::<HostUser, _>(&mut fs, 198, [1, 1, 0, 0, 0, 0]);
+    let s2 = f.syscall::<HostUser, _>(&mut fs, 198, [1, 1, 0, 0, 0, 0]);
+    assert!(s1 >= 3 && s2 >= 3);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 200, [s1 as usize, 32, 14, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 200, [s2 as usize, 32, 14, 0, 0, 0]),
+        -98
+    );
+    // Query (inode, generation) via name_to_handle_at before unlink and after rebind.
+    let read_handle_id = |f: &mut vfs::FileState, fs: &mut Ext4<'_, _>| -> (u32, u32) {
+        HostUser::store(256, &16u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            f.syscall::<HostUser, _>(fs, 264, [cwd, 0, 256, 300, 0, 0]),
+            0
+        );
+        USER.with_borrow(|m| {
+            let ino = u32::from_le_bytes(m[268..272].try_into().unwrap());
+            let generation = u32::from_le_bytes(m[272..276].try_into().unwrap());
+            (ino, generation)
+        })
+    };
+    let id1 = read_handle_id(&mut f, &mut fs);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 35, [cwd, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 200, [s2 as usize, 32, 14, 0, 0, 0]),
+        0
+    );
+    let id2 = read_handle_id(&mut f, &mut fs);
+    assert_ne!(
+        id1, id2,
+        "rebound socket must have a new (inode, generation)"
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [s1 as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [s2 as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+
+    // 2. OFD lock lifetime across dup, CLONE_FILES, and dup3 replacement.
+    HostUser::store(64, b"/tmp/lockf\0").unwrap();
+    HostUser::store(96, b"/tmp/otherf\0").unwrap();
+    let f1 = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 64, 0o102, 0o600, 0, 0]);
+    let f2 = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 64, 2, 0, 0, 0]);
+    let other = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 96, 0o102, 0o600, 0, 0]);
+    assert!(f1 >= 3 && f2 >= 3 && other >= 3);
+    let store_flock = |addr: usize, ltype: i16| {
+        let mut fl = [0u8; 32];
+        fl[0..2].copy_from_slice(&ltype.to_ne_bytes());
+        HostUser::store(addr, &fl).unwrap();
+    };
+    store_flock(128, F_WRLCK);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 25, [f1 as usize, F_OFD_SETLK, 128, 0, 0, 0]),
+        0
+    );
+    let dup_fd = f.syscall::<HostUser, _>(&mut fs, 23, [f1 as usize, 0, 0, 0, 0, 0]);
+    assert!(dup_fd >= 3);
+    // Share fd table with pid 11 via CLONE_FILES.
+    assert_eq!(
+        f.clone_process_files(10, 10, 11, true, false, false, false),
+        Ok(())
+    );
+    // Closing f1 leaves dup_fd holding the OFD lock.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [f1 as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+    store_flock(160, F_WRLCK);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 25, [f2 as usize, F_OFD_GETLK, 160, 0, 0, 0]),
+        0
+    );
+    USER.with_borrow(|m| {
+        assert_eq!(i16::from_ne_bytes([m[160], m[161]]), F_WRLCK);
+    });
+    // Pid 11 replaces dup_fd via dup3(other, dup_fd, 0) -> releases the last OFD reference and its lock!
+    f.select_process(11).unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 24, [other as usize, dup_fd as usize, 0, 0, 0, 0]),
+        dup_fd
+    );
+    f.select_process(10).unwrap();
+    store_flock(160, F_WRLCK);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 25, [f2 as usize, F_OFD_GETLK, 160, 0, 0, 0]),
+        0
+    );
+    USER.with_borrow(|m| {
+        assert_eq!(i16::from_ne_bytes([m[160], m[161]]), F_UNLCK);
+    });
+    f.exit_process(11);
+    f.select_process(10).unwrap();
+    for fd in [f2, other, dup_fd] {
+        assert_eq!(
+            f.syscall::<HostUser, _>(&mut fs, 57, [fd as usize, 0, 0, 0, 0, 0]),
+            0
+        );
+    }
 }

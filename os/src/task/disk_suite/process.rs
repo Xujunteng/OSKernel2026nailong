@@ -37,12 +37,14 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         && matches!(flags & 0xff, 0 | SIGCHLD)
         && flags & !(THREAD_SHARING | CLONE_FS | CLONE_SYSVSEM | CLONE_DETACHED | supported | 0xff)
             == 0;
+    const CLONE_NEWNS: usize = 0x0002_0000;
     const CLONE_NEWNET: usize = 0x4000_0000;
-    let process_opts = supported | CLONE_PARENT | CLONE_NEWNET;
-    let fork = flags & !process_opts == SIGCHLD;
+    let new_mnt = flags & CLONE_NEWNS != 0;
+    let process_opts = supported | CLONE_PARENT | CLONE_NEWNET | CLONE_NEWNS;
+    let fork = flags & !process_opts == SIGCHLD || (new_mnt && flags & !process_opts == 0);
     let vfork = flags == (CLONE_VM | CLONE_VFORK | SIGCHLD);
     let shared = flags & !(process_opts | CLONE_FS | CLONE_SIGHAND) == (SIGCHLD | CLONE_VM);
-    if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 {
+    if (flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0) || (new_mnt && flags & CLONE_FS != 0) {
         return -22;
     }
     if !thread && !fork && !vfork && !shared {
@@ -59,7 +61,7 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         return -22;
     }
     let parent = current_task().expect("clone from a suite task");
-    if flags & CLONE_NEWNET != 0
+    if (flags & (CLONE_NEWNET | CLONE_NEWNS) != 0)
         && !parent
             .credentials
             .exclusive_access()
@@ -125,6 +127,7 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         flags & CLONE_FILES != 0,
         flags & CLONE_FS != 0,
         flags & CLONE_NEWNET != 0,
+        new_mnt,
     ) {
         if !thread {
             undo_fork();

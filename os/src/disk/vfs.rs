@@ -283,6 +283,7 @@ enum Object {
     UnixStream(unix::Stream),
     UnixSocket(unix::BoundUnix),
     FsContext,
+    MountNs(u32),
     EventFd(usize),
     Epoll(usize),
     TimerFd(usize),
@@ -580,6 +581,7 @@ struct ProcessFiles {
     pid: usize,
     net: usize,
     fs: usize,
+    mnt_ns: u32,
 }
 
 impl ProcessFiles {
@@ -587,6 +589,7 @@ impl ProcessFiles {
         pid: 0,
         net: 0,
         fs: 0,
+        mnt_ns: 0,
     };
 }
 
@@ -703,6 +706,8 @@ pub(crate) struct FileState {
     mount: RefCell<fat::Mount>,
     ext2_mount: RefCell<ext2::Mount>,
     next_mount_id: u32,
+    next_peer_group: u32,
+    next_mnt_ns: u32,
     instances: alloc::vec::Vec<mount::Instance>,
     tmpfs: alloc::vec::Vec<mount::Tmpfs>,
     overlay: RefCell<overlay::OverlayState>,
@@ -757,6 +762,8 @@ impl FileState {
             mount: RefCell::new(fat::Mount::EMPTY),
             ext2_mount: RefCell::new(ext2::Mount::EMPTY),
             next_mount_id: 1028,
+            next_peer_group: 1,
+            next_mnt_ns: 1,
             instances: alloc::vec::Vec::new(),
             tmpfs: alloc::vec::Vec::new(),
             overlay: RefCell::new(overlay::OverlayState::new()),
@@ -1088,7 +1095,7 @@ impl FileState {
         self.mount.get_mut().clear();
         self.ext2_mount.get_mut().reset();
         self.tmpfs.clear();
-        self.instances.clear();
+        self.init_mount_table();
         self.overlay.get_mut().reset();
         self.contexts.clear();
         self.eventfds.reset();
@@ -1109,6 +1116,7 @@ impl FileState {
             ((u32::from(self.slot_generations[0]) + 1) % procfs::FD_GENERATIONS) as u8;
         self.active = 0;
         self.processes[0].pid = UNBOUND_PID;
+        self.processes[0].mnt_ns = 1;
         self.paths.fill(FsPaths::EMPTY);
         self.fs_index = 0;
         self.paths[0].users = 1;
@@ -1164,6 +1172,7 @@ impl FileState {
         self.dnotifies.remove_table(table);
         self.release_process_tables();
         let paths = self.processes[self.active].fs;
+        let mnt_ns = self.processes[self.active].mnt_ns;
         self.processes[self.active] = ProcessFiles::EMPTY;
         self.slot_generations[self.active] =
             ((u32::from(self.slot_generations[self.active]) + 1) % procfs::FD_GENERATIONS) as u8;
@@ -1172,6 +1181,7 @@ impl FileState {
             self.release_detached(exe.mount);
         }
         self.release_paths(paths);
+        self.release_mount_ns(mnt_ns);
     }
 
     /// Resolve against this process's cwd and read the complete image without
@@ -1262,7 +1272,11 @@ impl FileState {
 
     #[cfg(test)]
     pub(crate) fn mount_resources(&self) -> (usize, usize, usize) {
-        (self.contexts.len(), self.instances.len(), self.tmpfs.len())
+        (
+            self.contexts.len(),
+            self.instances.iter().filter(|m| m.id > 2).count(),
+            self.tmpfs.len(),
+        )
     }
 
     #[cfg(test)]
@@ -1291,7 +1305,7 @@ impl FileState {
                 | 213
                 | 223
                 | 262..=265
-                | 267
+                | 267..=268
                 | 276
                 | 279
                 | 285..=287
@@ -1513,7 +1527,7 @@ impl FileState {
             36 => self.symlink_at::<U, R>(fs, a, b, c),
             37 => self.link_at::<U, R>(fs, a, b, c, d, e as u32),
             38 | 276 => self.rename::<U, R>(fs, a, b, c, d, if id == 38 { 0 } else { e }),
-            39 | 40 | 428 | 429 | 430 | 432 | 433 | 442
+            39 | 40 | 268 | 428 | 429 | 430 | 432 | 433 | 442
                 if (id != 428 || c & 1 != 0)
                     && !self
                         .credentials
@@ -1538,6 +1552,7 @@ impl FileState {
                 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
                 Object::Socket(_) => statfs::sockfs::<U>(b),
                 Object::FsContext
+                | Object::MountNs(_)
                 | Object::EventFd(_)
                 | Object::Epoll(_)
                 | Object::TimerFd(_)
@@ -1560,11 +1575,27 @@ impl FileState {
             52..=55 | 452 => self.change_permissions::<U, R>(fs, id, args),
             57 => self.close(a as i32 as isize as usize).map(|()| 0),
             97 => {
-                if a & !0x400 != 0 {
+                const CLONE_FS: usize = 0x200;
+                const CLONE_FILES: usize = 0x400;
+                const CLONE_NEWNS: usize = 0x0002_0000;
+                if a & !(CLONE_FS | CLONE_FILES | CLONE_NEWNS) != 0 {
                     return Err(EINVAL);
                 }
-                if a != 0 {
+                if a & CLONE_NEWNS != 0
+                    && !self
+                        .credentials
+                        .capable(crate::linux_credentials::CAP_SYS_ADMIN)
+                {
+                    return Err(-1);
+                }
+                if a & CLONE_FILES != 0 {
                     self.unshare_files()?;
+                }
+                if a & CLONE_FS != 0 {
+                    self.unshare_fs()?;
+                }
+                if a & CLONE_NEWNS != 0 {
+                    self.unshare_mount_ns()?;
                 }
                 Ok(0)
             }
@@ -1619,6 +1650,7 @@ impl FileState {
                 }
                 Ok(0)
             }
+            268 => self.setns(a as i32 as isize as usize, b),
             88 => self.set_times::<U, R>(fs, a, b, c, d),
             166 => {
                 let prior =
@@ -1963,6 +1995,7 @@ impl FileState {
                 }
                 Object::UnixSocket(_) => {}
                 Object::FsContext => self.close_context(slot),
+                Object::MountNs(ns) => self.release_mount_ns(ns),
                 Object::EventFd(index) => {
                     self.eventfds.close(index);
                     self.pipes.generation = self.pipes.generation.wrapping_add(1);
@@ -2263,7 +2296,7 @@ impl FileState {
             Object::Fifo(end) => self.pipes.fifo_events(end),
             Object::UnixStream(stream) => stream.events(&self.pipes),
             Object::UnixSocket(_) => (0, POLLHUP),
-            Object::FsContext => (0, 0),
+            Object::FsContext | Object::MountNs(_) => (0, 0),
             Object::EventFd(index) => self.eventfds.events(index),
             Object::TimerFd(index) => self.timerfds.events(index),
             Object::Inotify(index) => self.inotifies.events(index),
@@ -2569,23 +2602,34 @@ impl FileState {
                 if m.detached() {
                     return self.located(fs, parent);
                 }
+                if m.is_ns_root() {
+                    break;
+                }
                 parent = m.covered;
             }
         }
         let meta = self.lookup(fs, parent.inode, name)?;
         let mount = if procfs::is_proc(meta.inode) {
-            2
-        } else if parent.mount == 2 {
-            1
+            if procfs::is_proc(parent.inode) {
+                parent.mount
+            } else {
+                self.proc_mount_for_root(parent.mount)
+            }
+        } else if let Some(m) = self.instance_by_id(parent.mount)
+            && m.is_proc_base()
+        {
+            m.covered.mount
         } else {
             parent.mount
         };
         let mut node = Located { meta, mount };
         if !matches!(name, b"." | b"..") {
-            while let Some(m) = self
-                .instances
-                .iter()
-                .find(|m| m.covers(node.path(), parent.inode, name))
+            let mut steps = 0;
+            while steps < self.instances.len()
+                && let Some(m) = self
+                    .instances
+                    .iter()
+                    .find(|m| m.covers(node.path(), parent.inode, name))
             {
                 node = self.located(
                     fs,
@@ -2594,6 +2638,7 @@ impl FileState {
                         mount: m.id,
                     },
                 )?;
+                steps += 1;
             }
         }
         Ok(node)
@@ -2657,11 +2702,9 @@ impl FileState {
     }
 
     fn check_unmounted(&self, inode: u32) -> Result<()> {
-        if self
-            .instances
-            .iter()
-            .any(|m| m.covered.inode == inode || m.root == inode)
-            || inode == fat::FIRST
+        if self.instances.iter().any(|m| {
+            !m.is_ns_root() && !m.is_proc_base() && (m.covered.inode == inode || m.root == inode)
+        }) || inode == fat::FIRST
             || inode == ext2::ROOT
             || self.tmpfs_root(inode).is_some()
             || self.overlay_is_mount_root(inode)
@@ -3030,6 +3073,7 @@ impl FileState {
                 let is_magic = self.proc.executable(meta.inode).is_some()
                     || procfs::cwd_pid(meta.inode).is_some()
                     || procfs::root_link_pid(meta.inode).is_some()
+                    || procfs::ns_mnt_pid(meta.inode).is_some()
                     || procfs::decode_fd_entry(meta.inode).is_some();
                 if is_magic {
                     if no_magic {
@@ -3074,6 +3118,30 @@ impl FileState {
                     parent_meta = None;
                     cursor = end + 1;
                     continue;
+                }
+                if let Some(ns) = self.proc_ns_mnt_id(meta.inode)? {
+                    if end < len {
+                        return Err(ENOTDIR);
+                    }
+                    if let Some(magic) = magic_target {
+                        *magic = Some(MagicTarget::NonNode(Object::MountNs(ns)));
+                    }
+                    return Ok(Located {
+                        meta: Metadata {
+                            inode: procfs::MNT_NS_INO_BASE + ns,
+                            mode: 0o100444,
+                            size: 0,
+                            uid: 0,
+                            gid: 0,
+                            rdev: 0,
+                            links: 1,
+                            blocks: 0,
+                            atime: (0, 0),
+                            mtime: (0, 0),
+                            ctime: (0, 0),
+                        },
+                        mount: meta.mount,
+                    });
                 }
                 if let Some((table, generation, fd)) = procfs::decode_fd_entry(meta.inode) {
                     let (entry, open) = self.resolve_proc_fd_slot(table, generation, fd)?;
@@ -3815,7 +3883,7 @@ impl FileState {
         Ok(0)
     }
 
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(any(test, target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(crate) fn take_file_truncation(&mut self) -> Option<(u64, usize)> {
         self.file_truncation.take()
     }
@@ -4401,6 +4469,7 @@ impl FileState {
                         Object::Stdin
                     }
                 }
+                Object::MountNs(ns) => Object::MountNs(ns),
                 Object::UnixStream(_)
                 | Object::UnixSocket(_)
                 | Object::FsContext
@@ -4718,13 +4787,24 @@ impl FileState {
         allow_detached: bool,
     ) -> Result<(usize, bool)> {
         let mut cursor = result.len() - 1;
-        while at != root && at != ROOT_PATH {
+        while at != root && !self.is_ns_root(at) {
             if let Some(m) = self.instance_at_root(at) {
-                if m.detached() {
+                if m.detached() || m.is_ns_root() {
                     break;
                 }
+                let file_name = m.file_names.map(|(_, name)| name);
                 at = m.covered;
-                if let Some((_, name)) = &m.file_names {
+                if let Some(name) = file_name {
+                    let mut steps = 0;
+                    while steps < self.instances.len()
+                        && let Some(under) = self.instance_at_root(at)
+                    {
+                        if under.file_names.is_none() || under.detached() || under.is_ns_root() {
+                            break;
+                        }
+                        at = under.covered;
+                        steps += 1;
+                    }
                     let len = name.len as usize;
                     cursor = cursor.checked_sub(len + 1).ok_or(ENAMETOOLONG)?;
                     result[cursor] = b'/';
@@ -4734,9 +4814,6 @@ impl FileState {
                 continue;
             }
             let directory = at.inode;
-            if directory == procfs::ROOT {
-                at.mount = 1;
-            }
             if overlay::contains(directory) {
                 let (parent, name, unlinked) = self.overlay_node_name(directory)?;
                 if unlinked && !allow_detached {
@@ -5122,7 +5199,7 @@ impl FileState {
             Object::EventFd(index) if offset.is_none() => {
                 return self.eventfd_io::<U>(index, ptr, len, write, nonblock);
             }
-            Object::FsContext => {
+            Object::FsContext | Object::MountNs(_) => {
                 return Err((if offset.is_some() {
                     ESPIPE
                 } else if write {
@@ -5912,6 +5989,7 @@ impl FileState {
             | Object::UnixStream(_)
             | Object::UnixSocket(_)
             | Object::FsContext
+            | Object::MountNs(_)
             | Object::EventFd(_)
             | Object::Epoll(_)
             | Object::TimerFd(_)
@@ -6024,6 +6102,19 @@ impl FileState {
             Object::Fifo(end) => self.metadata(fs, end.inode),
             Object::UnixStream(_) | Object::UnixSocket(_) => Ok(unix::metadata(slot)),
             Object::FsContext => Ok(fs_context::metadata(slot)),
+            Object::MountNs(ns) => Ok(Metadata {
+                inode: procfs::MNT_NS_INO_BASE + ns,
+                mode: 0o100444,
+                size: 0,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                links: 1,
+                blocks: 0,
+                atime: (0, 0),
+                mtime: (0, 0),
+                ctime: (0, 0),
+            }),
             Object::EventFd(index) => Ok(eventfd::EventFds::metadata(index)),
             Object::Epoll(index) => Ok(epoll::Epolls::metadata(index)),
             Object::TimerFd(index) => Ok(timerfd::TimerFds::metadata(index)),
@@ -6087,6 +6178,9 @@ impl FileState {
         }
         if let Some(inode) = self.proc_directory_target(meta.inode)? {
             return self.proc_directory_path(fs, inode, output);
+        }
+        if let Some(ns) = self.proc_ns_mnt_id(meta.inode)? {
+            return Self::format_mnt_ns_link(ns, output);
         }
         if let Some((table, generation, fd)) = procfs::decode_fd_entry(meta.inode) {
             return self.proc_fd_link_target(fs, table, generation, fd, output);
