@@ -407,15 +407,15 @@ impl VmLayout {
         // on demand. Prefer ordinary holes and preserve stack placement.
         let sparse = private_anon && self.can_reserve();
         // Some libcs reserve a guard and a stack without MAP_STACK.
-        let la_unhinted = cfg!(target_arch = "loongarch64") && addr == 0;
-        let large_guard = la_unhinted && prot == 0 && count >= HEAP_PAGES;
+        let large_guard = addr == 0 && prot == 0 && count >= HEAP_PAGES;
         let fallback = sparse
             && !fixed
             && flags & MAP_DENYWRITE == 0
             && ((prot == 1 && flags & MAP_STACK == 0)
                 || (prot == 0 && flags & MAP_STACK != 0)
                 || large_guard
-                || (la_unhinted
+                || (cfg!(target_arch = "loongarch64")
+                    && addr == 0
                     && prot == usize::from(RW)
                     && flags == (MAP_PRIVATE | MAP_ANONYMOUS)));
         let capacity = self.limit - HEAP_PAGES;
@@ -484,16 +484,16 @@ impl VmLayout {
             };
             page
         };
-        // dlopen and file mappings still need the ordinary arena. Avoid
-        // spending its last contiguous tail on an unhinted guard stack.
-        // Keep half the LA arena for ordinary mappings under large guard
-        // reservations. A full sparse arena must not prevent using a low hole.
-        let margin = if large_guard {
-            capacity / 2
+        // Ordinary RW allocations cannot spill on RV, so prefer high
+        // reservations for large guards. LA can spill RW pages and keeps
+        // half the low arena free. Keep the low hole if the high table fills.
+        let remaining = self.limit - start - count;
+        let prefer_high = if large_guard {
+            cfg!(target_arch = "riscv64") || remaining < capacity / 2
         } else {
-            count.min((1 << 20) / PAGE)
+            remaining < count.min((1 << 20) / PAGE)
         };
-        if fallback && prot == 0 && addr == 0 && self.limit - start - count < margin {
+        if fallback && prot == 0 && addr == 0 && prefer_high {
             // Fresh non-fixed PROT_NONE reservations never install a leaf.
             let high = self.map_sparse(args, count, |_, _, _| Err(ENOMEM));
             if high >= 0 {
