@@ -227,6 +227,13 @@ impl ThreadSignals {
         self.shared.exclusive_access().stopped
     }
 
+    pub(crate) fn can_batch_queries(&self) -> bool {
+        matches!(self.turn, SignalTurn::None)
+            && self.restore_mask.is_none()
+            && self.private.is_empty()
+            && self.shared.exclusive_access().pending.is_empty()
+    }
+
     pub(crate) fn can_dispatch(&self) -> bool {
         !self.stopped() || self.next(bit(SIGKILL)).is_some()
     }

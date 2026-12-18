@@ -188,6 +188,35 @@ pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) ->
     trap_return();
 }
 
+/// On one hart an identity cannot change between two user ecalls without
+/// another trap. Recompute it *after* rescheduling and signal delivery.
+/// Never take an answer from a user register or a saved signal frame.
+#[cfg(feature = "disk-suite")]
+fn prepare_identity_batch() {
+    let task = current_task().unwrap();
+    let inner = task.inner_exclusive_access();
+    let cx = inner.get_trap_cx();
+    cx.remaining = 0;
+    cx.system_ticks = 0;
+    let query = cx.x[17];
+    if !matches!(query, 172 | 173 | 178)
+        || !inner.signals.can_batch_queries()
+        || !crate::task::disk_suite::itimer::can_batch_queries()
+    {
+        return;
+    }
+    drop(inner);
+    let answer = match query {
+        172 => task.tgid(),
+        173 => crate::task::disk_suite::parent_pid() as usize,
+        _ => task.getpid(),
+    };
+    let cx = task.inner_exclusive_access().get_trap_cx();
+    cx.query = query;
+    cx.answer = answer;
+    cx.remaining = 32;
+}
+
 #[unsafe(no_mangle)]
 /// set the new addr of __restore asm function in TRAMPOLINE page,
 /// set the reg a0 = trap_cx_ptr, reg a1 = phy addr of usr page table,
@@ -204,6 +233,8 @@ pub fn trap_return() -> ! {
         crate::task::schedule_on_user_return();
         crate::task::disk_suite::signals::deliver_current();
     }
+    #[cfg(feature = "disk-suite")]
+    prepare_identity_batch();
     set_user_trap_entry();
     let (trap_cx_ptr, user_satp) = {
         let task = current_task().expect("return to a user task");

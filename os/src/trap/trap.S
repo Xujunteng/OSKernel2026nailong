@@ -31,9 +31,41 @@ __alltraps:
         .set n, n+1
     .endr
     .if {disk_fp}
-    # User a0 is saved. Pass the trap timestamp to Rust before saving FP
-    # state and switching page tables. The trampoline does not touch a0 again.
+    # All integer registers are saved. Only repeat an identity query armed
+    # by Rust. Never cross an interrupt, a fault, or another system call.
     rdtime a0
+    ld t0, 72*8(sp)
+    beqz t0, .Lfull_trap
+    csrr t1, scause
+    li t2, 8
+    bne t1, t2, .Lfull_trap
+    ld t1, 70*8(sp)
+    bne t1, a7, .Lfull_trap
+    csrr t1, sip
+    csrr t2, sie
+    and t1, t1, t2
+    bnez t1, .Lfull_trap
+    addi t0, t0, -1
+    sd t0, 72*8(sp)
+    ld t1, 71*8(sp)
+    sd t1, 10*8(sp)
+    csrr t1, sepc
+    addi t1, t1, 4
+    csrw sepc, t1
+    csrrw t1, sscratch, sp
+    sd t1, 2*8(sp)
+    # No floating-point access, page-table change, or user memory write.
+    ld t1, 73*8(sp)
+    rdtime t2
+    sub t2, t2, a0
+    add t1, t1, t2
+    sd t1, 73*8(sp)
+    j .Lrestore_gp
+.Lfull_trap:
+    # Move the previous inline kernel intervals out of the user interval.
+    # charge_kernel_until accounts for them once on the full kernel path.
+    ld t0, 73*8(sp)
+    sub a0, a0, t0
     .endif
     # we can use t0/t1/t2 freely, because they have been saved in TrapContext
     csrr t0, sstatus
@@ -102,6 +134,7 @@ __restore:
 2:
     .option pop
     .endif
+.Lrestore_gp:
     # Restore the user registers, including tp; sp is restored last.
     ld x1, 1*8(sp)
     ld x3, 3*8(sp)

@@ -54,6 +54,22 @@ impl Select {
         files: &FileState,
         expired: bool,
     ) -> Result<(Option<usize>, bool)> {
+        // Work on the validated snapshot. An all-regular read or write set
+        // is ready immediately. Preserve the usual mask, timeout and copyout
+        // handling, and fall through untouched for mixed sets or bad fds.
+        let single = match self.addresses {
+            [r, 0, 0] if r != 0 => Some(0),
+            [0, w, 0] if w != 0 => Some(1),
+            _ => None,
+        };
+        let bytes = self.nfds.div_ceil(64) * 8;
+        if let Some(index) = single {
+            let mut set = self.requested[index];
+            if let Some(count) = files.regular_ready(self.nfds, &mut set[..bytes]) {
+                U::store(self.addresses[index], &set[..bytes])?;
+                return Ok((Some(count), false));
+            }
+        }
         let mut result = [[0; BYTES]; 3];
         let mut count = 0;
         let mut sockets = false;
@@ -82,7 +98,6 @@ impl Select {
         if count == 0 && !expired {
             return Ok((None, sockets));
         }
-        let bytes = self.nfds.div_ceil(64) * 8;
         for (set, addr) in result.iter().zip(self.addresses) {
             if bytes != 0 && addr != 0 {
                 U::store(addr, &set[..bytes])?;
@@ -92,7 +107,6 @@ impl Select {
     }
 }
 
-#[cfg(any(target_arch = "loongarch64", test))]
 impl FileState {
     /// A read or write set of regular files is ready immediately. As in
     /// Select::ready, ignore bits above nfds and clear them in the result.

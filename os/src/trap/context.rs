@@ -25,12 +25,25 @@ pub struct TrapContext {
     pub(crate) fp: [u64; 32],
     #[cfg(feature = "disk-suite")]
     pub(crate) fcsr: u32,
+    // S-mode only. Reset on every full return, including fork and sigreturn.
+    #[cfg(feature = "disk-suite")]
+    pub(crate) query: usize,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) answer: usize,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) remaining: usize,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) system_ticks: usize,
 }
 
 #[cfg(feature = "disk-suite")]
 const _: () = {
     assert!(core::mem::offset_of!(TrapContext, fp) == 37 * 8);
     assert!(core::mem::offset_of!(TrapContext, fcsr) == 69 * 8);
+    assert!(core::mem::offset_of!(TrapContext, query) == 70 * 8);
+    assert!(core::mem::offset_of!(TrapContext, answer) == 71 * 8);
+    assert!(core::mem::offset_of!(TrapContext, remaining) == 72 * 8);
+    assert!(core::mem::offset_of!(TrapContext, system_ticks) == 73 * 8);
 };
 
 impl TrapContext {
@@ -60,6 +73,14 @@ impl TrapContext {
             fp: [0; 32],
             #[cfg(feature = "disk-suite")]
             fcsr: 0,
+            #[cfg(feature = "disk-suite")]
+            query: 0,
+            #[cfg(feature = "disk-suite")]
+            answer: 0,
+            #[cfg(feature = "disk-suite")]
+            remaining: 0,
+            #[cfg(feature = "disk-suite")]
+            system_ticks: 0,
         };
         cx.set_sp(sp);
         cx

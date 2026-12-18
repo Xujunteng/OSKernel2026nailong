@@ -128,6 +128,13 @@ static TIMERS: UPSafeCell<Vec<Timer>> = unsafe { UPSafeCell::new(Vec::new()) };
 // distinct TGID and starts without an entry. Release before posting signals.
 static CPU_TIMERS: UPSafeCell<Vec<(usize, CpuTimers)>> = unsafe { UPSafeCell::new(Vec::new()) };
 
+/// Preserve the ordinary per-call accounting boundary while timers are active.
+pub(crate) fn can_batch_queries() -> bool {
+    CPU_TIMERS.exclusive_access().is_empty()
+        && POSIX.exclusive_access().len() == 0
+        && TIMERS.exclusive_access().is_empty()
+}
+
 fn post_cpu(group: usize, due: [Option<usize>; 2]) {
     for signal in due.into_iter().flatten() {
         signals::raise_cpu(group, signal);
