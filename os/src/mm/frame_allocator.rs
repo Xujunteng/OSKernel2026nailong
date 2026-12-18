@@ -201,12 +201,12 @@ pub fn frame_alloc() -> Option<FrameTracker> {
 }
 
 #[cfg(feature = "disk-suite")]
-pub(super) fn free_frames() -> usize {
+pub(super) fn have_frames(needed: usize) -> bool {
     let mut a = FRAME_ALLOCATOR.exclusive_access();
-    if a.end - a.current + a.recycled.len() < 4096 {
+    if a.end - a.current + a.recycled.len() < needed {
         a.clear_text();
     }
-    a.end - a.current + a.recycled.len()
+    a.end - a.current + a.recycled.len() >= needed
 }
 
 /// The caller rechecks permissions and obtains this key only from

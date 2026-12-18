@@ -303,6 +303,9 @@ fn run_case(case: &Case) -> Outcome {
             .take()
             .map_or_else(processor::run_next, processor::run_prepared);
         let mut state = RUN.exclusive_access();
+        // Also reap while a background process is draining. No kernel
+        // stack in this set is running on the idle stack.
+        state.reap_detached();
         if let Some(until) = state.drain_until {
             // Never idle waiting for a daemon. A fault or the original case
             // deadline still takes precedence over the root's exit status.
@@ -414,21 +417,26 @@ fn run_case(case: &Case) -> Outcome {
             drop(task);
             return outcome;
         }
+    }
+}
+
+impl Run {
+    fn reap_detached(&mut self) {
         // Reap finished orphans on the idle stack; nobody can wait for them.
         // Only exit and successful exec can detach dead tasks. Avoid walking
         // the entire process tree on every yield, time slice or blocking I/O.
-        if !core::mem::take(&mut state.reap_pending) {
-            continue;
+        if !core::mem::take(&mut self.reap_pending) {
+            return;
         }
         // The leader may call SYS_exit while its workers continue.
         // It still owns process metadata and a VM, but never resumes.
-        if let Some(root) = &state.child {
+        if let Some(root) = &self.child {
             let mut inner = root.inner_exclusive_access();
             if inner.task_status == super::TaskStatus::ExitedThread {
                 drop(inner.kernel_stack.take());
             }
         }
-        state.descendants.retain(|p| {
+        self.descendants.retain(|p| {
             let mut inner = p.inner_exclusive_access();
             if inner.task_status == super::TaskStatus::ExitedThread {
                 drop(inner.kernel_stack.take());

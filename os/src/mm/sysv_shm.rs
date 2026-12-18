@@ -2,7 +2,7 @@
 //! System V shared memory namespace for the RV Linux disk suite.
 //! A live key holds its segment until IPC_RMID. After removal only attached
 //! address spaces keep the pages alive, and a new segment can reuse the key.
-use super::frame_allocator::{alloc_shared_anon, free_frames};
+use super::frame_allocator::{alloc_shared_anon, have_frames};
 use super::{FrameTracker, PhysPageNum};
 use crate::config::PAGE_SIZE;
 use crate::sync::UPSafeCell;
@@ -129,7 +129,7 @@ impl Namespace {
             return Err(-28);
         }
         let count = size.div_ceil(PAGE_SIZE);
-        if count > free_frames() {
+        if !have_frames(count) {
             return Err(ENOMEM);
         }
         self.entries.try_reserve(1).map_err(|_| ENOMEM)?;

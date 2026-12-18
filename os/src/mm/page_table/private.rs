@@ -106,7 +106,19 @@ impl PageTable {
     ) -> Option<FrameTracker> {
         let dest = self.find_pte_create(vpn)?;
         assert_eq!(dest.bits, 0);
-        let frame = crate::mm::frame_allocator::clone_frame(src.ppn())?;
+        // The register frame may contain struct padding. A raw copy
+        // preserves uninitialized bytes without reading them as u64.
+        let frame = frame_alloc()?;
+        let src_pa = PhysAddr::from(src.ppn()).0;
+        let dst_pa = PhysAddr::from(frame.ppn).0;
+        // SAFETY: both frames are pinned, distinct and identity mapped.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::with_exposed_provenance::<u8>(src_pa),
+                core::ptr::with_exposed_provenance_mut::<u8>(dst_pa),
+                PAGE_SIZE,
+            );
+        }
         *dest = PageTableEntry::new(frame.ppn, src.flags());
         Some(frame)
     }
@@ -173,7 +185,6 @@ impl PageTable {
         child: &mut PageTable,
     ) {
         self.private_chunks(first, end, |vpn, parents| {
-            child.prepare_leaf(vpn).expect("fork page table budget");
             let frame = child.leaf_frame(vpn).expect("prepared fork table");
             let index = vpn.indexes()[2];
             for (parent, dest) in parents.iter_mut().zip(&mut frame.get_pte_array()[index..]) {

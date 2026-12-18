@@ -185,9 +185,9 @@ impl TaskAddressSpace {
     pub(crate) fn share_for_thread(&self, tid: usize) -> Result<Self, isize> {
         // One trap frame and one kernel stack, plus up to two intermediate
         // Sv39 tables for the trap page and four for a stack crossing a boundary.
-        if super::frame_allocator::free_frames()
-            < 1 + crate::config::KERNEL_STACK_SIZE / PAGE_SIZE + 6
-        {
+        if !super::frame_allocator::have_frames(
+            1 + crate::config::KERNEL_STACK_SIZE / PAGE_SIZE + 6,
+        ) {
             return Err(-12);
         }
         let trap_address = tid
@@ -274,8 +274,9 @@ impl MemorySet {
         let data: usize = self.areas.iter().map(|area| area.data_frames.len()).sum();
         let private_pages = self.guest_vm.as_deref().map_or(0, GuestVm::private_pages);
         let stack = crate::config::KERNEL_STACK_SIZE / PAGE_SIZE;
-        data + private_pages + self.page_table.table_frames() + stack + 3
-            <= super::frame_allocator::free_frames()
+        super::frame_allocator::have_frames(
+            data + private_pages + self.page_table.table_frames() + stack + 3,
+        )
     }
 
     ///Create an empty `MemorySet`
@@ -591,7 +592,7 @@ impl MemorySet {
         // envp and auxv need real pages, plus the page tables and trap context.
         let stack_size = stack_limit.next_multiple_of(PAGE_SIZE);
         let used_pages = (image.stack_bottom + stack_size - stack.sp).div_ceil(PAGE_SIZE);
-        if frames + used_pages + 13 > super::frame_allocator::free_frames() {
+        if !super::frame_allocator::have_frames(frames + used_pages + 13) {
             return Err(-12);
         }
         let mut memory =
@@ -781,6 +782,21 @@ impl MemorySet {
         let mut memory_set = Self::new_bare();
         // map trampoline
         memory_set.map_trampoline();
+        // Allocate leaf tables before sharing any image references. A
+        // failed reservation leaves no partially owned image behind.
+        #[cfg(feature = "disk-suite")]
+        for area in user_space
+            .areas
+            .iter()
+            .filter(|area| area.map_type == MapType::PrivateImage)
+        {
+            let start = VirtAddr::from(area.vpn_range.get_start()).0;
+            let end = VirtAddr::from(area.vpn_range.get_end()).0;
+            memory_set
+                .page_table
+                .prepare_user_range(&(start..end))
+                .ok_or(-12isize)?;
+        }
         // copy data sections/trap_context/user_stack
         for area in user_space.areas.iter() {
             // A process fork copies the caller's registers into its fixed trap
