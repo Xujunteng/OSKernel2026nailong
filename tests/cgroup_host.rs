@@ -924,3 +924,96 @@ fn cpuset_v1_v2_mount_reuse_and_exclusive_control_semantics() {
         assert_eq!(t.v.mount_resources(), baseline);
     });
 }
+
+#[test]
+fn loop_file_aliases_and_pressure_preserve_data_and_exclude_backing_charges() {
+    run(|t| {
+        t.v.start_rv_case(&mut t.fs, 2, None, || None, None, None)
+            .unwrap();
+        t.v.select_process(11).unwrap();
+        let image = super::fat_image().0;
+        let backing = usize::try_from(t.open("/tmp/backing", 0o102)).unwrap();
+        assert_eq!(t.syscall(46, [backing, image.len(), 0, 0, 0, 0]), 0);
+        // Only the boot sector and the start of the FAT are nonzero.
+        for pos in [0, 32 * 512] {
+            HostUser::store(256, &image[pos..pos + 512]).unwrap();
+            assert_eq!(t.syscall(68, [backing, 256, 512, pos, 0, 0]), 512);
+        }
+        let mut loops = [0; 2];
+        for (idx, fd) in loops.iter_mut().enumerate() {
+            *fd = usize::try_from(t.open(&format!("/dev/loop{idx}"), 2)).unwrap();
+            assert_eq!(t.syscall(29, [*fd, 0x4c00, backing, 0, 0, 0]), 0);
+        }
+        t.close(loops[0] as isize);
+        t.mkdir("/tmp/m");
+        text(16, "/dev/loop0");
+        text(64, "/tmp/m");
+        text(128, "vfat");
+        assert_eq!(t.syscall(40, [16, 64, 128, 0, 0, 0]), 0);
+        t.unified();
+        assert_eq!(t.write("/tmp/cg/cgroup.subtree_control", "+memory"), 7);
+        t.mkdir("/tmp/cg/a");
+        assert_eq!(t.write("/tmp/cg/a/cgroup.procs", "0"), 1);
+        t.v.cgroup_set_memory(11, 0, 0);
+        t.v.mark_proc_fresh();
+
+        // A raw write allocates real backing storage, never a buffered file page.
+        HostUser::store(256, &[0x33; 512]).unwrap();
+        let before = t.v.memory().free;
+        assert_eq!(
+            t.syscall(68, [loops[1], 256, 512, image.len() - 512, 0, 0]),
+            512
+        );
+        assert_eq!(t.v.memory().free + 1, before);
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "0\n");
+
+        let file = usize::try_from(t.open("/tmp/m/data", 0o102)).unwrap();
+        HostUser::store(256, &[0x41; 512]).unwrap();
+        for pos in (0..8192).step_by(512) {
+            assert_eq!(t.syscall(68, [file, 256, 512, pos, 0, 0]), 512);
+        }
+        // No pinned disk mappings here. Any extra disk pages must be
+        // reclaimable, and each charged page must have a physical slot.
+        let m = t.v.memory();
+        let clean = m.cached - m.shared;
+        assert!(clean <= 2);
+        assert_eq!(
+            t.read("/tmp/cg/a/memory.current"),
+            format!("{}\n", clean * 4096)
+        );
+        let check = |t: &mut Test<'_>, byte| {
+            assert_eq!(t.syscall(67, [file, 256, 1, 4096, 0, 0]), 1);
+            USER.with_borrow(|b| assert_eq!(b[256], byte));
+        };
+        check(t, 0x41);
+        // Cluster 2 is the root directory. Data starts at cluster 3.
+        let pos = (32 + 512 + 1) * 512 + 4096;
+        for (fd, byte) in [(loops[1], 0x42), (backing, 0x43)] {
+            HostUser::store(256, &[byte]).unwrap();
+            assert_eq!(t.syscall(68, [fd, 256, 1, pos, 0, 0]), 1);
+            check(t, byte);
+        }
+        let map = t.v.map_source(&mut t.fs, backing, true, true).unwrap();
+        let pin = map.pin_page(pos & !4095, |_, _, _| unreachable!()).unwrap();
+        // SAFETY: the test mutex serializes this store and the pin keeps the page live.
+        unsafe { (pin.address() as *mut u8).add(pos % 4096).write(0x44) };
+        check(t, 0x44);
+        map.release_page(pin);
+        t.v.release_mapping(&map);
+
+        // Repopulate after mapping invalidation, before exhausting the page pool.
+        HostUser::store(256, &[0x45; 512]).unwrap();
+        for pos in (0..8192).step_by(512) {
+            assert_eq!(t.syscall(68, [file, 256, 512, pos, 0, 0]), 512);
+        }
+        let fill = usize::try_from(t.open("/tmp/fill", 0o102)).unwrap();
+        let m = t.v.memory();
+        let room = (m.free + m.cached - m.shared) * 4096;
+        assert_eq!(t.syscall(47, [fill, 0, 0, room, 0, 0]), 0);
+        assert_eq!(t.v.memory().free, 0);
+        check(t, 0x45);
+        assert_eq!(t.syscall(46, [fill, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(t.syscall(46, [file, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "0\n");
+    });
+}
