@@ -651,10 +651,15 @@ impl GuestVm {
             .private_addresses()
             .filter(|addr| table.private_resident(VirtAddr::from(*addr).floor()))
             .count();
-        let mut file = 0;
+        let file = 0;
         for entry in &self.pages.entries {
             match &entry.backing {
-                Backing::File(page) => file += usize::from(page.ppn().is_some()),
+                Backing::File(page) => match page.resident.exclusive_access().as_ref() {
+                    Some(FileResidence::Private(_)) => anon += 1,
+                    // Shared RAM and disk cache pages are accounted once per
+                    // physical slot in VFS ram::PagePool (Slot.memcg).
+                    Some(FileResidence::Shared(_)) | None => {}
+                },
                 Backing::Anonymous(_) | Backing::Sysv { .. } => anon += 1,
             }
         }

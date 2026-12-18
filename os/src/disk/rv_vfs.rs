@@ -184,6 +184,16 @@ pub(crate) fn discard_file_waiters() {
     POLL_WAITERS.clear();
 }
 
+pub(crate) fn sync_current_memcg() {
+    let mut files = FILES.exclusive_access();
+    if !files.cgroup_memory_active() {
+        return;
+    }
+    if let Some(task) = crate::task::current_task() {
+        let _ = files.select_task(task.tgid(), task.getpid());
+    }
+}
+
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     if matches!(id, 63..=66 | 198 | 200..=212 | 242 | 243 | 269)
         && let Some(value) = socket_call(id, args)

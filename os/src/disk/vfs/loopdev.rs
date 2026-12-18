@@ -304,10 +304,11 @@ impl ext4::ReadAt for LoopDisk<'_> {
         {
             return Err(ext4::Error::Io);
         }
-        self.ram
-            .borrow_mut()
-            .write_sparse(self.inode, self.offset + byte_offset, data)
-            .map_err(|_| ext4::Error::Io)?;
+        let mut ram = self.ram.borrow_mut();
+        let saved = ram.set_current_memcg(0);
+        let result = ram.write_sparse(self.inode, self.offset + byte_offset, data);
+        ram.set_current_memcg(saved);
+        result.map_err(|_| ext4::Error::Io)?;
         record_write(self.idx, 1);
         Ok(())
     }
@@ -628,9 +629,11 @@ impl FileState {
             let off = slot.offset + position + done as u64;
             let step = if write {
                 U::load(addr, &mut buf[..chunk]).and_then(|()| {
-                    self.ram
-                        .borrow_mut()
-                        .write_sparse(inode, off, &buf[..chunk])
+                    let mut ram = self.ram.borrow_mut();
+                    let saved = ram.set_current_memcg(0);
+                    let res = ram.write_sparse(inode, off, &buf[..chunk]);
+                    ram.set_current_memcg(saved);
+                    res
                 })
             } else {
                 self.ram

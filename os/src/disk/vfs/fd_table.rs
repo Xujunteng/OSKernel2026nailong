@@ -62,6 +62,7 @@ impl FileState {
             }
         }
         self.tables[0].users = 1;
+        self.sync_memcg();
     }
 
     pub(super) fn table_id(&self) -> usize {
@@ -105,6 +106,7 @@ impl FileState {
         }
         self.active = self.tasks[self.current].process;
         self.fs_index = self.tasks[self.current].fs;
+        self.sync_memcg();
         Ok(())
     }
 

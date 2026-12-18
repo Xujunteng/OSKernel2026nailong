@@ -237,7 +237,7 @@ pub(super) fn resident_bytes(task: usize) -> (usize, usize) {
     with_vm(|vm| {
         let pages = &vm.pages[task];
         let mut anon = 0;
-        let mut file = 0;
+        let file = 0;
         for slot in pages
             .resident
             .indices()
@@ -246,7 +246,13 @@ pub(super) fn resident_bytes(task: usize) -> (usize, usize) {
         {
             match slot {
                 Backing::Anon(_) | Backing::Shared(_) | Backing::Shm(..) => anon += PAGE,
-                Backing::ResidentFile(_) => file += PAGE,
+                Backing::ResidentFile(slot) => {
+                    if matches!(vm.refs.resident(slot).page, FileResidence::Private(_)) {
+                        anon += PAGE;
+                    }
+                    // Shared RAM and disk cache pages are accounted once per
+                    // physical slot in VFS ram::PagePool (Slot.memcg).
+                }
                 Backing::Empty | Backing::Zero | Backing::PendingFile(_) => {}
             }
         }

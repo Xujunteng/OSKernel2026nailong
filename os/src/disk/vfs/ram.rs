@@ -177,12 +177,14 @@ enum Owner {
 struct Slot {
     owner: Owner,
     pins: u32,
+    memcg: u32,
 }
 
 impl Slot {
     const FREE: Self = Self {
         owner: Owner::Free,
         pins: 0,
+        memcg: 0,
     };
 }
 
@@ -198,6 +200,8 @@ struct PagePool {
     first_free: usize,
     used: usize,
     disk: Vec<DiskPage>,
+    current_memcg: u32,
+    memcg_pages: Vec<(u32, usize)>,
 }
 
 impl PagePool {
@@ -208,6 +212,36 @@ impl PagePool {
             first_free: 0,
             used: 0,
             disk: Vec::new(),
+            current_memcg: 0,
+            memcg_pages: Vec::new(),
+        }
+    }
+
+    fn charge_memcg(&mut self, dir: u32) -> u32 {
+        if dir == 0 {
+            return 0;
+        }
+        if let Some((_, count)) = self.memcg_pages.iter_mut().find(|(d, _)| *d == dir) {
+            *count += 1;
+            return dir;
+        }
+        if self.memcg_pages.try_reserve(1).is_err() {
+            return 0;
+        }
+        self.memcg_pages.push((dir, 1));
+        dir
+    }
+
+    fn uncharge_memcg(&mut self, dir: u32) {
+        if dir == 0 {
+            return;
+        }
+        if let Some(pos) = self.memcg_pages.iter().position(|(d, _)| *d == dir) {
+            if self.memcg_pages[pos].1 <= 1 {
+                self.memcg_pages.swap_remove(pos);
+            } else {
+                self.memcg_pages[pos].1 -= 1;
+            }
         }
     }
 
@@ -235,7 +269,13 @@ impl PagePool {
         self.backing.allocate(index, clear)?;
         self.first_free = index + 1;
         self.used += 1;
+        let memcg = if matches!(owner, Owner::File | Owner::Disk) {
+            self.charge_memcg(self.current_memcg)
+        } else {
+            0
+        };
         self.slots[index].owner = owner;
+        self.slots[index].memcg = memcg;
         Ok(index as u16)
     }
 
@@ -245,6 +285,8 @@ impl PagePool {
 
     fn free(&mut self, slot: u16) {
         let index = usize::from(slot);
+        let memcg = self.slots[index].memcg;
+        self.uncharge_memcg(memcg);
         self.slots[index] = Slot::FREE;
         self.first_free = self.first_free.min(index);
         self.used -= 1;
@@ -270,6 +312,8 @@ impl PagePool {
         self.first_free = 0;
         self.used = 0;
         self.disk.clear();
+        self.current_memcg = 0;
+        self.memcg_pages.clear();
     }
 
     fn edit<T>(&self, slot: u16, f: impl FnOnce(&mut [u8; BLOCK]) -> T) -> T {
@@ -690,6 +734,63 @@ impl Ram {
 
     pub(super) fn node_generation(&self, inode: u32) -> Result<u32> {
         Ok(self.get(inode)?.generation)
+    }
+
+    pub(super) fn set_current_memcg(&mut self, dir: u32) -> u32 {
+        core::mem::replace(&mut self.pool.current_memcg, dir)
+    }
+
+    pub(super) fn reparent_memcg(&mut self, from: u32, to: u32) {
+        if from == 0 || from == to {
+            return;
+        }
+        let Some(pos) = self.pool.memcg_pages.iter().position(|(d, _)| *d == from) else {
+            return;
+        };
+        let (_, moved) = self.pool.memcg_pages.swap_remove(pos);
+        let mut target = to;
+        if target != 0 {
+            if let Some((_, count)) = self.pool.memcg_pages.iter_mut().find(|(d, _)| *d == target) {
+                *count += moved;
+            } else if self.pool.memcg_pages.try_reserve(1).is_ok() {
+                self.pool.memcg_pages.push((target, moved));
+            } else {
+                target = 0;
+            }
+        }
+        for slot in &mut self.pool.slots {
+            if slot.memcg == from {
+                slot.memcg = target;
+            }
+        }
+        if self.pool.current_memcg == from {
+            self.pool.current_memcg = target;
+        }
+    }
+
+    pub(super) fn clear_memcg(&mut self) {
+        if !self.pool.memcg_pages.is_empty() {
+            for slot in &mut self.pool.slots {
+                slot.memcg = 0;
+            }
+            self.pool.memcg_pages.clear();
+        }
+        self.pool.current_memcg = 0;
+    }
+
+    pub(super) fn memcg_bytes(&self, dir: u32, inside: impl Fn(u32) -> bool) -> (usize, usize) {
+        let mut direct = 0usize;
+        let mut total = 0usize;
+        for &(owner, pages) in &self.pool.memcg_pages {
+            if inside(owner) {
+                let bytes = pages.saturating_mul(BLOCK);
+                total = total.saturating_add(bytes);
+                if owner == dir {
+                    direct = direct.saturating_add(bytes);
+                }
+            }
+        }
+        (direct, total)
     }
 
     pub(super) fn memory(&self) -> super::memory::MemoryPages {

@@ -126,14 +126,15 @@ pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) ->
                     Exception::InstructionPageFault => Some(4), // PROT_EXEC
                     _ => None,
                 };
-                if let Some(access) = access
-                    && crate::mm::handle_user_page_fault(
+                if let Some(access) = access {
+                    crate::disk::sync_current_memcg();
+                    if crate::mm::handle_user_page_fault(
                         crate::task::current_user_token(),
                         stval,
                         access,
-                    )
-                {
-                    trap_return();
+                    ) {
+                        trap_return();
+                    }
                 }
                 access.map(|access| {
                     match crate::task::disk_suite::signals::page_fault(stval, access) {

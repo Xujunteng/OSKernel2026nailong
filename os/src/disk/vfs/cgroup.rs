@@ -370,6 +370,7 @@ impl FileState {
                 task.groups[hierarchy.slot()] = root;
             }
         }
+        self.sync_memcg();
         Ok((root, false))
     }
 
@@ -383,6 +384,9 @@ impl FileState {
                     p.resident = None;
                 }
             }
+            if h.mask & MEMORY != 0 {
+                self.ram.borrow_mut().clear_memcg();
+            }
             if h.unified() {
                 for f in &mut self.cgroups.openers {
                     f.unified_root = 0;
@@ -391,6 +395,7 @@ impl FileState {
             for task in &mut self.tasks {
                 task.groups[h.slot()] = 0;
             }
+            self.sync_memcg();
         }
     }
 
@@ -491,6 +496,9 @@ impl FileState {
             }
         }
         self.cgroup_clear(g);
+        if g.hierarchy.mask & MEMORY != 0 {
+            self.ram.borrow_mut().reparent_memcg(dir, g.parent);
+        }
         self.cgroups.groups.retain(|item| item.dir != dir);
         Ok(())
     }
@@ -834,6 +842,7 @@ impl FileState {
                 task.groups[slot] = dest.dir;
             }
         }
+        self.sync_memcg();
         Ok(())
     }
 
@@ -856,6 +865,20 @@ impl FileState {
             self.leases.push_signal(SignalTarget::Pid(pid), 9);
         }
         Ok(())
+    }
+
+    /// Keep RAM file-page memcg charging aligned with the active task.
+    pub(super) fn sync_memcg(&self) {
+        let dir = self
+            .cgroups
+            .roots()
+            .find(|h| h.mask & MEMORY != 0)
+            .and_then(|h| {
+                let task = self.tasks.get(self.current)?;
+                live(task.tid).then_some(task.groups[h.slot()])
+            })
+            .unwrap_or(0);
+        self.ram.borrow_mut().set_current_memcg(dir);
     }
 
     /// Called by the runners before publishing a fresh proc snapshot.
@@ -900,6 +923,14 @@ impl FileState {
         // physical-page ownership or a promise to enforce a charge limit.
         let (mut anon, mut file) = (0usize, 0usize);
         let (mut total_anon, mut total_file) = (0usize, 0usize);
+        // Add RAM and disk-mapped file pages charged once per physical slot
+        // in ram::PagePool, avoiding double-counting across fork or aliases.
+        let (cached_file, total_cached_file) = self
+            .ram
+            .borrow()
+            .memcg_bytes(group.dir, |d| self.cgroups.inside(d, group.dir));
+        file = file.saturating_add(cached_file);
+        total_file = total_file.saturating_add(total_cached_file);
         for (index, p) in self.processes.iter().enumerate() {
             if !live(p.pid) {
                 continue;

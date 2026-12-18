@@ -768,3 +768,84 @@ fn lazy_unmount_overlay_releases_covered_dir_before_last_fd_closes() {
         assert_eq!(t.v.mount_resources(), baseline);
     });
 }
+
+#[test]
+fn memcg_accounts_ram_pagecache_once_across_write_mmap_fork_truncate_and_release() {
+    run(|t| {
+        t.unified();
+        assert_eq!(t.write("/tmp/cg/cgroup.subtree_control", "+memory"), 7);
+        t.mkdir("/tmp/cg/a");
+        t.mkdir("/tmp/cg/b");
+        // Idle baseline must be 0.
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "0\n");
+        assert_eq!(t.read("/tmp/cg/a/memory.stat"), "anon 0\nfile 0\n");
+
+        // Move process 11 into /tmp/cg/a and publish zero anon/image RSS.
+        assert_eq!(t.write("/tmp/cg/a/cgroup.procs", "0"), 1);
+        t.v.cgroup_set_memory(11, 0, 0);
+        t.v.mark_proc_fresh();
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "0\n");
+
+        // Write 3 pages (offsets 0, 4096, 8192) to an unmapped RAM file: must charge 12288 to file.
+        let fd = t.open("/tmp/memcg-file", 0o102);
+        assert!(fd >= 3);
+        text(256, "page-data");
+        for page_off in [0usize, 4096, 8192] {
+            assert_eq!(t.syscall(68, [fd as usize, 256, 9, page_off, 0, 0]), 9);
+        }
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "12288\n");
+        assert_eq!(t.read("/tmp/cg/a/memory.stat"), "anon 0\nfile 12288\n");
+
+        // Extend file logically to 5 pages (hole at pages 3..4): no pages allocated yet.
+        assert_eq!(t.syscall(46, [fd as usize, 20480, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "12288\n");
+
+        // Shared mapping (two aliases + fork) must charge page 3 ONCE on first fault,
+        // never double-counting aliases or forked children.
+        let map1 = t.v.map_source(&mut t.fs, fd as usize, true, true).unwrap();
+        let map2 = t.v.map_source(&mut t.fs, fd as usize, true, true).unwrap();
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "12288\n"); // still unallocated
+        let p3_a = map1.pin_page(12288, |_, _, _| unreachable!()).unwrap();
+        let p3_b = map2.pin_page(12288, |_, _, _| unreachable!()).unwrap();
+        assert_eq!(p3_a.address(), p3_b.address());
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "16384\n");
+        assert_eq!(t.read("/tmp/cg/a/memory.stat"), "anon 0\nfile 16384\n");
+
+        // Fork child 12 in the same cgroup; shared file pages do not double.
+        t.v.fork_process(11, 12).unwrap();
+        t.v.cgroup_set_memory(12, 4096, 0);
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "20480\n");
+        assert_eq!(t.read("/tmp/cg/a/memory.stat"), "anon 4096\nfile 16384\n");
+        t.v.exit_process(12);
+        t.v.select_process(11).unwrap();
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "16384\n");
+
+        // Truncate down to 1 page (4096): unpinned pages 1 & 2 free immediately (8192 freed),
+        // pinned page 3 frees once pins drop.
+        assert_eq!(t.syscall(46, [fd as usize, 4096, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "8192\n"); // page 0 + pinned retired page 3
+        map1.release_page(p3_a);
+        map2.release_page(p3_b);
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "4096\n"); // only page 0 remains
+
+        // Migrate process 11 to /tmp/cg/b: existing page 0 stays charged to /tmp/cg/a,
+        // new file written in /tmp/cg/b charges /tmp/cg/b.
+        assert_eq!(t.write("/tmp/cg/b/cgroup.procs", "0"), 1);
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "4096\n");
+        assert_eq!(t.read("/tmp/cg/b/memory.current"), "0\n");
+        assert_eq!(t.write("/tmp/memcg-b", "hello"), 5);
+        assert_eq!(t.read("/tmp/cg/b/memory.current"), "4096\n");
+
+        // Release mappings, close and unlink files: both cgroups return to 0.
+        t.v.release_mapping(&map1);
+        t.v.release_mapping(&map2);
+        t.close(fd);
+        text(16, "/tmp/memcg-file");
+        assert_eq!(t.syscall(35, [CWD, 16, 0, 0, 0, 0]), 0);
+        text(16, "/tmp/memcg-b");
+        assert_eq!(t.syscall(35, [CWD, 16, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "0\n");
+        assert_eq!(t.read("/tmp/cg/b/memory.current"), "0\n");
+        assert_eq!(t.read("/tmp/cg/a/memory.stat"), "anon 0\nfile 0\n");
+    });
+}
