@@ -22,7 +22,13 @@ pub(super) const SIZE: usize = if cfg!(target_arch = "loongarch64") {
 };
 const _: () = assert!(START.is_multiple_of(1 << 30) && (START + SIZE) / PAGE <= u32::MAX as usize);
 const END: usize = START + SIZE;
-const CAPACITY: usize = 64;
+// Guarded LA stacks need two spans each, alongside libc arenas and files.
+// Keep the larger bound local to LA and retain the current virtual windows.
+const CAPACITY: usize = if cfg!(target_arch = "loongarch64") {
+    320
+} else {
+    64
+};
 // Bound deferred file descriptors across all high VMAs, including fixed
 // replacements. Neither architecture allocates file data at reservation.
 pub(super) const FILE_BYTES: usize = 128 << 20;

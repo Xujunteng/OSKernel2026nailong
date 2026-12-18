@@ -22,6 +22,10 @@ pub(super) mod shm;
 // populate an admitted private range even when a libc buffer is growing and
 // its previous allocation is still live. Untouched pages remain lazy.
 const FRAMES: usize = ARENA_PAGES;
+// Only sparse private writes can borrow high RAM. Bound the ID space and
+// metadata independently of the virtual window and the fixed low-RAM pool.
+const MAX_LOANS: usize = (128 << 20) / PAGE;
+const _: () = assert!(FRAMES + MAX_LOANS <= u16::MAX as usize);
 const ENOMEM: isize = -12;
 const _: () = assert!(PAGE == PAGE_SIZE && FRAMES < u16::MAX as usize && LIMIT < 32768);
 // Fixed-address images may shorten this per-process brk/mmap interval.
@@ -53,7 +57,8 @@ impl Backing {
         match self {
             Self::Empty | Self::PendingFile(_) => None,
             Self::Zero => NonNull::new(ZERO.0.as_ptr().cast_mut()),
-            Self::Anon(id) | Self::Shared(id) | Self::Shm(id, _) => NonNull::new(data(id)),
+            Self::Anon(id) => NonNull::new(refs.anon_data(id)),
+            Self::Shared(id) | Self::Shm(id, _) => NonNull::new(data(id)),
             Self::ResidentFile(slot) => NonNull::new(refs.resident(slot).page.address()),
         }
     }
@@ -267,6 +272,12 @@ fn data(id: u16) -> *mut u8 {
     unsafe { addr_of_mut!(DATA[usize::from(id) - 1].0).cast() }
 }
 
+struct Loan {
+    address: usize,
+    users: u16,
+    next: Option<u16>,
+}
+
 // IDs are one-based. Unissued IDs form the initial free range; recycled IDs
 // form a singly linked list, so first-write faults never scan occupied frames.
 struct FramePool {
@@ -274,6 +285,10 @@ struct FramePool {
     resident_files: Vec<Option<ResidentFile>>,
     // Avoid searching a potentially large populated prefix on every fault.
     first_vacant: usize,
+    // IDs above FRAMES index this table. A loan survives until the last
+    // private COW alias disappears, even if its original process exits.
+    loans: Vec<Loan>,
+    free_loan: Option<u16>,
     users: [u16; FRAMES],
     recycled: [u16; FRAMES],
     head: u16,
@@ -343,6 +358,8 @@ impl FramePool {
         mappings: Vec::new(),
         resident_files: Vec::new(),
         first_vacant: 0,
+        loans: Vec::new(),
+        free_loan: None,
         users: [0; FRAMES],
         recycled: [0; FRAMES],
         head: 0,
@@ -483,6 +500,40 @@ impl FramePool {
         Some(id)
     }
 
+    fn borrow_anon(&mut self) -> Option<u16> {
+        if self.free_loan.is_none() {
+            if self.loans.len() == MAX_LOANS {
+                return None;
+            }
+            self.loans.try_reserve(1).ok()?;
+        }
+        let address = super::image_pool::borrow_file_page()?;
+        let loan = Loan {
+            address,
+            users: 1,
+            next: None,
+        };
+        let slot = if let Some(slot) = self.free_loan {
+            let old = core::mem::replace(&mut self.loans[usize::from(slot)], loan);
+            self.free_loan = old.next;
+            usize::from(slot)
+        } else {
+            self.loans.push(loan);
+            self.loans.len() - 1
+        };
+        Some((FRAMES + slot + 1) as u16)
+    }
+
+    fn anon_data(&self, id: u16) -> *mut u8 {
+        let i = usize::from(id) - 1;
+        if i < FRAMES {
+            return data(id);
+        }
+        let loan = &self.loans[i - FRAMES];
+        debug_assert_ne!(loan.users, 0);
+        core::ptr::with_exposed_provenance_mut(loan.address)
+    }
+
     fn allocate_shared(&mut self) -> Option<u16> {
         let id = self.allocate()?;
         self.users[usize::from(id) - 1] |= Self::SHARED;
@@ -491,17 +542,38 @@ impl FramePool {
     }
 
     fn users(&self, id: u16) -> u16 {
-        self.users[usize::from(id) - 1] & !Self::SHARED
+        let i = usize::from(id) - 1;
+        if i < FRAMES {
+            self.users[i] & !Self::SHARED
+        } else {
+            self.loans[i - FRAMES].users
+        }
     }
 
     fn retain(&mut self, id: u16) {
         debug_assert!(self.users(id) > 0 && self.users(id) < LIMIT as u16);
-        self.users[usize::from(id) - 1] += 1;
+        let i = usize::from(id) - 1;
+        if i < FRAMES {
+            self.users[i] += 1;
+        } else {
+            self.loans[i - FRAMES].users += 1;
+        }
     }
 
     fn release(&mut self, id: u16) {
         let i = usize::from(id) - 1;
         debug_assert_ne!(self.users(id), 0);
+        if i >= FRAMES {
+            let slot = i - FRAMES;
+            let loan = &mut self.loans[slot];
+            loan.users -= 1;
+            if loan.users == 0 {
+                // SAFETY: PLV3 is stopped and the final mapping is retiring.
+                unsafe { super::image_pool::return_file_page(loan.address) };
+                loan.next = self.free_loan.replace(slot as u16);
+            }
+            return;
+        }
         self.users[i] -= 1;
         if self.users(id) == 0 {
             if self.users[i] & Self::SHARED != 0 {
@@ -515,7 +587,7 @@ impl FramePool {
     }
 }
 
-/// Physical anonymous frames. File cache, ELF images and stacks are separate.
+/// Only dedicated low frames. High loans are charged once by the image pool.
 pub(crate) fn memory() -> crate::vfs::memory::MemoryPages {
     with_vm(|vm| crate::vfs::memory::MemoryPages {
         total: FRAMES,
@@ -528,7 +600,7 @@ pub(crate) fn memory() -> crate::vfs::memory::MemoryPages {
 fn install(space: &mut AddressSpace<'_>, va: usize, backing: Backing, prot: u8, refs: &FramePool) {
     let prot = physical_prot(backing, prot, refs);
     if let Some(address) = backing.address(refs).filter(|_| prot != 0) {
-        // SAFETY: both pools only hand out aligned, reserved low RAM pages.
+        // SAFETY: all pools hand out aligned low or validated high RAM pages.
         // PLV3 is stopped, and TLB entries are invalidated before resuming it.
         unsafe { space.map_user_access(va, address, prot & 1 != 0, prot & 2 != 0, prot & 4 != 0) }
             .expect("bounded LA suite page tables");
@@ -1021,15 +1093,22 @@ impl Manager {
             Backing::Anon(id) if write && self.refs.users(id) > 1 => Some(id),
             other => return Some(other),
         };
-        let id = self.refs.allocate()?;
+        // Leave the fixed pool available for dense/shared mappings and
+        // preflighted fork TID writes. Small guests may have only low RAM.
+        let id = if index >= ARENA_PAGES {
+            self.refs.borrow_anon().or_else(|| self.refs.allocate())?
+        } else {
+            self.refs.allocate()?
+        };
+        let dst = self.refs.anon_data(id);
         // SAFETY: the new frame is exclusive; any source remains pinned by
         // another private mapping for the whole copy.
         unsafe {
             if let Some(source) = source {
-                super::copy_private_page(data(source), data(id));
+                super::copy_private_page(self.refs.anon_data(source), dst);
                 self.refs.release(source);
             } else {
-                data(id).write_bytes(0, PAGE);
+                dst.write_bytes(0, PAGE);
             }
         }
         self.pages[self.active].set(index, Backing::Anon(id));
@@ -1119,6 +1198,9 @@ pub(super) fn finish(space: &mut AddressSpace<'_>, files: &mut FileState) {
         vm.refresh.clear();
         vm.needs_refresh = false;
         vm.shm.finish(&mut vm.refs);
+        debug_assert!(vm.refs.loans.iter().all(|loan| loan.users == 0));
+        vm.refs.loans = Vec::new();
+        vm.refs.free_loan = None;
         debug_assert!(vm.refs.mappings.iter().all(Option::is_none));
         debug_assert!(vm.refs.resident_files.iter().all(Option::is_none));
     });
@@ -1365,7 +1447,7 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
                     // process has consumed every remaining frame in the meantime.
                     let frame = vm.refs.allocate().expect("fork TID pages preflight");
                     // SAFETY: the new frame is exclusive and id remains pinned by the parent.
-                    unsafe { super::copy_private_page(data(id), data(frame)) };
+                    unsafe { super::copy_private_page(vm.refs.anon_data(id), data(frame)) };
                     vm.pages[child].set(index, Backing::Anon(frame));
                     return;
                 }

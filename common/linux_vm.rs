@@ -403,13 +403,21 @@ impl VmLayout {
         // Read-only private mappings can use sparse zero backing when
         // the normal arena is fragmented or full. Guarded pthread stacks
         // can reserve an inaccessible range the same way, then activate
-        // only their working pages. Keep writable data and linker mappings
-        // in the ordinary arena.
+        // only their working pages. LA also faults private allocator pages
+        // on demand. Prefer ordinary holes and preserve stack placement.
         let sparse = private_anon && self.can_reserve();
+        // Some libcs reserve a guard and a stack without MAP_STACK.
+        let la_unhinted = cfg!(target_arch = "loongarch64") && addr == 0;
+        let large_guard = la_unhinted && prot == 0 && count >= HEAP_PAGES;
         let fallback = sparse
             && !fixed
             && flags & MAP_DENYWRITE == 0
-            && ((prot == 1 && flags & MAP_STACK == 0) || (prot == 0 && flags & MAP_STACK != 0));
+            && ((prot == 1 && flags & MAP_STACK == 0)
+                || (prot == 0 && flags & MAP_STACK != 0)
+                || large_guard
+                || (la_unhinted
+                    && prot == usize::from(RW)
+                    && flags == (MAP_PRIVATE | MAP_ANONYMOUS)));
         let capacity = self.limit - HEAP_PAGES;
         // Keep small file mappings in the ordinary arena. Oversize shared
         // files and fixed replacements in the high window use lazy file pages.
@@ -478,13 +486,14 @@ impl VmLayout {
         };
         // dlopen and file mappings still need the ordinary arena. Avoid
         // spending its last contiguous tail on an unhinted guard stack.
-        // Leave at most one stack (capped at 1 MiB) when sparse placement
-        // succeeds. A full sparse arena must not prevent using a low hole.
-        if fallback
-            && prot == 0
-            && addr == 0
-            && self.limit - start - count < count.min((1 << 20) / PAGE)
-        {
+        // Keep half the LA arena for ordinary mappings under large guard
+        // reservations. A full sparse arena must not prevent using a low hole.
+        let margin = if large_guard {
+            capacity / 2
+        } else {
+            count.min((1 << 20) / PAGE)
+        };
+        if fallback && prot == 0 && addr == 0 && self.limit - start - count < margin {
             // Fresh non-fixed PROT_NONE reservations never install a leaf.
             let high = self.map_sparse(args, count, |_, _, _| Err(ENOMEM));
             if high >= 0 {
