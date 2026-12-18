@@ -6,6 +6,11 @@ use alloc::vec::Vec;
 use core::cell::{Ref, RefCell, RefMut, UnsafeCell};
 use core::ops::Range;
 
+#[path = "ram/loop_cache.rs"]
+mod loop_cache;
+pub(super) use loop_cache::LoopCache;
+use loop_cache::LoopPages;
+
 pub(super) const BLOCK: usize = 4096;
 pub(super) const F_SEAL_SEAL: u32 = 0x0001;
 pub(super) const F_SEAL_SHRINK: u32 = 0x0002;
@@ -206,6 +211,8 @@ struct PagePool {
     first_free: usize,
     used: usize,
     disk: Vec<DiskPage>,
+    clean: [LoopPages; super::loopdev::COUNT],
+    cache_enabled: bool,
     pipe_used: u16,
     current_memcg: u32,
     memcg_pages: Vec<(u32, usize)>,
@@ -219,6 +226,8 @@ impl PagePool {
             first_free: 0,
             used: 0,
             disk: Vec::new(),
+            clean: [const { LoopPages::EMPTY }; super::loopdev::COUNT],
+            cache_enabled: false,
             pipe_used: 0,
             current_memcg: 0,
             memcg_pages: Vec::new(),
@@ -265,10 +274,21 @@ impl PagePool {
 
     fn available(&self) -> usize {
         let reserved = self.reserved_free();
-        reserved + (PAGE_COUNT - self.used - reserved).min(self.backing.available_extra())
+        reserved
+            + (PAGE_COUNT - self.used - reserved).min(self.backing.available_extra())
+            + self.clean_count()
     }
 
     fn allocate_kind(&mut self, clear: bool, owner: Owner) -> Result<u16> {
+        loop {
+            match self.try_allocate(clear, owner) {
+                Err(ENOSPC) if self.reclaim_one() => continue,
+                result => return result,
+            }
+        }
+    }
+
+    fn try_allocate(&mut self, clear: bool, owner: Owner) -> Result<u16> {
         let relative = self.slots[self.first_free..]
             .iter()
             .position(|slot| slot.owner == Owner::Free)
@@ -320,6 +340,8 @@ impl PagePool {
         self.first_free = 0;
         self.used = 0;
         self.disk.clear();
+        self.clean = [const { LoopPages::EMPTY }; super::loopdev::COUNT];
+        self.cache_enabled = false;
         self.pipe_used = 0;
         self.current_memcg = 0;
         self.memcg_pages.clear();
@@ -777,7 +799,15 @@ impl Ram {
         }
     }
 
+    pub(super) fn set_loop_cache_enabled(&mut self, enabled: bool) {
+        self.pool.cache_enabled = enabled;
+    }
+
     pub(super) fn clear_memcg(&mut self) {
+        for index in 0..self.pool.clean.len() {
+            self.pool.discard_loop(index);
+        }
+        self.pool.cache_enabled = false;
         if !self.pool.memcg_pages.is_empty() {
             for slot in &mut self.pool.slots {
                 slot.memcg = 0;
@@ -816,7 +846,7 @@ impl Ram {
         super::memory::MemoryPages {
             total,
             free,
-            shared: used - self.pool.disk.len(),
+            shared: used - self.pool.disk.len() - self.pool.clean_count(),
             cached: used,
         }
     }
@@ -1948,6 +1978,7 @@ impl Ram {
             .filter(|_| dst.pages.get(last).is_none_or(|page| page.logical != last))
             .map(|limit| limit.saturating_sub(self.mount_blocks(dst.mount)))
             .unwrap_or(usize::MAX);
+        self.pool.invalidate_backing(target, None);
         let [src, dst] = self
             .nodes
             .get_disjoint_mut([Self::index(source)?, Self::index(target)?])
@@ -2083,6 +2114,7 @@ impl Ram {
         if node.seals & F_SEAL_GROW != 0 && offset.saturating_add(len) > node.size {
             return Err(EPERM);
         }
+        self.pool.invalidate_backing(inode, None);
         // Fast path for a single-page write from a single user page (e.g. 1 KiB
         // or 4 KiB writes into an existing or newly extended RAM file).
         let within = offset % BLOCK;
@@ -2262,6 +2294,9 @@ impl Ram {
 
     pub(super) fn write(&mut self, inode: u32, offset: u64, input: &[u8]) -> Result<usize> {
         let index = Self::index(inode)?;
+        if !input.is_empty() {
+            self.pool.invalidate_backing(inode, None);
+        }
         if self.nodes[index].logical_reserved_pages != 0 {
             return self.write_sparse(inode, offset, input);
         }
@@ -2499,6 +2534,7 @@ impl Ram {
         let has_mount_limit = self.mount_limit(mount).is_some();
         let start = range.start as usize;
         let end = range.end as usize;
+        self.pool.invalidate_backing(inode, None);
         let mut missing_pages = 0usize;
         if matches!(
             mode,
@@ -2707,6 +2743,7 @@ impl Ram {
         if size > node.size && node.seals & F_SEAL_GROW != 0 {
             return Err(EPERM);
         }
+        self.pool.invalidate_backing(inode, None);
         let first = size.div_ceil(BLOCK);
         let invalidation = if size <= node.size {
             let first_removed = node.pages.partition_point(|page| page.logical < first);
@@ -2762,6 +2799,9 @@ impl Ram {
         if node.mapping_id == 0 {
             self.next_mapping_id = self.next_mapping_id.checked_add(1).ok_or(-12isize)?;
             node.mapping_id = self.next_mapping_id;
+        }
+        if may_write {
+            self.pool.invalidate_backing(inode, None);
         }
         node.mappings += 1;
         node.writable_mappings += usize::from(may_write);

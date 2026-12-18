@@ -381,6 +381,9 @@ impl Mount {
                     0o020000 | 0o060000 | 0o010000 | 0o140000
                 );
         if has_data_blocks {
+            if let Some(cache) = self.cache {
+                cache.truncate(to_vfs_inode(ino)?, 0);
+            }
             self.truncate_inode_blocks(disk, &mut raw, 0)?;
         }
         if raw.file_acl != 0 {
@@ -849,6 +852,25 @@ impl Mount {
         data: &[u8],
         now: i64,
     ) -> Result<usize> {
+        let result = self.write_file_data(disk, vfs_inode, offset, data, now);
+        if let Some(cache) = self.cache {
+            match result {
+                Ok(n) => cache.write(vfs_inode, offset, &data[..n]),
+                // A failed sector write can leave part of the old page changed.
+                Err(_) => cache.truncate(vfs_inode, 0),
+            }
+        }
+        result
+    }
+
+    fn write_file_data(
+        &mut self,
+        disk: &mut impl ReadAt,
+        vfs_inode: u32,
+        offset: u64,
+        data: &[u8],
+        now: i64,
+    ) -> Result<usize> {
         self.require_writable(disk)?;
         let sb = self.sb.ok_or(EIO)?;
         let ino = to_ext2_ino(vfs_inode)?;
@@ -911,6 +933,9 @@ impl Mount {
             return Err(EINVAL);
         }
         if new_size < raw.size {
+            if let Some(cache) = self.cache {
+                cache.truncate(vfs_inode, new_size);
+            }
             self.truncate_inode_blocks(disk, &mut raw, new_size)?;
         } else {
             raw.size = new_size;

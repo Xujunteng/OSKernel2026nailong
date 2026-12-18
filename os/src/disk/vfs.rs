@@ -802,7 +802,7 @@ impl FileState {
             modules_parent: None,
             rtc: None,
             runtimes: [None; runtime::SLOTS],
-            mount: RefCell::new(fat::Mount::EMPTY),
+            mount: RefCell::new(fat::Mount::empty()),
             ext2_mount: RefCell::new(ext2::Mount::EMPTY),
             next_mount_id: 1028,
             next_peer_group: 1,

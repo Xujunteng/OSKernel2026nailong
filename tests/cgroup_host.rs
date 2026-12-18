@@ -1154,3 +1154,177 @@ fn self_propagated_move_unmount_releases_parent_peer_chain() {
         assert_eq!(t.v.mount_resources(), baseline);
     });
 }
+
+#[test]
+fn sparse_loop_reservation_and_raw_zero_writes_do_not_allocate_file_pages() {
+    // As on the runners, enable the logical fallocate budget. Serialize the
+    // shared RAM store with the host suite's normal lock.
+    static VM: std::sync::Mutex<vfs::FileState> = std::sync::Mutex::new(
+        vfs::FileState::new(&super::RAM).with_vm_memory(vfs::memory::MemoryPages::default),
+    );
+    let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = VM.lock().unwrap_or_else(|e| e.into_inner());
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    state
+        .start_rv_case(&mut fs, 2, None, || None, None, None)
+        .unwrap();
+    state.select_process(11).unwrap();
+    let mut t = Test { v: &mut state, fs };
+    t.unified();
+    assert_eq!(t.write("/tmp/cg/cgroup.subtree_control", "+memory"), 7);
+    t.mkdir("/tmp/cg/a");
+    assert_eq!(t.write("/tmp/cg/a/cgroup.procs", "0"), 1);
+    t.v.cgroup_set_memory(11, 0, 0);
+    t.v.mark_proc_fresh();
+    let free = t.v.memory().free;
+    let backing = usize::try_from(t.open("/tmp/spare", 0o102)).unwrap();
+    let size = 300 << 20;
+    assert_eq!(t.syscall(47, [backing, 0, 0, size, 0, 0]), 0);
+    let dev = usize::try_from(t.open("/dev/loop0", 2)).unwrap();
+    assert_eq!(t.syscall(29, [dev, 0x4c00, backing, 0, 0, 0]), 0);
+    HostUser::store(256, &[0; 512]).unwrap();
+    for offset in (size - 4096..size).step_by(512) {
+        assert_eq!(t.syscall(68, [dev, 256, 512, offset, 0, 0]), 512);
+    }
+    assert_eq!(t.v.memory().free, free);
+    assert_eq!(t.read("/tmp/cg/a/memory.current"), "0\n");
+    assert_eq!(t.syscall(29, [dev, 0x4c01, 0, 0, 0, 0]), 0);
+    t.close(dev as isize);
+    t.close(backing as isize);
+}
+
+fn check_loop_file_pages(kind: &str, image: &[u8]) {
+    run(|t| {
+        t.v.start_rv_case(&mut t.fs, 2, None, || None, None, None)
+            .unwrap();
+        t.v.select_process(11).unwrap();
+        let backing = usize::try_from(t.open("/tmp/image", 0o102)).unwrap();
+        assert_eq!(t.syscall(46, [backing, image.len(), 0, 0, 0, 0]), 0);
+        for (sector, bytes) in image.chunks_exact(512).enumerate() {
+            if bytes.iter().any(|&b| b != 0) {
+                HostUser::store(256, bytes).unwrap();
+                assert_eq!(t.syscall(68, [backing, 256, 512, sector * 512, 0, 0]), 512);
+            }
+        }
+        let dev = usize::try_from(t.open("/dev/loop0", 2)).unwrap();
+        assert_eq!(t.syscall(29, [dev, 0x4c00, backing, 0, 0, 0]), 0);
+        t.close(dev as isize);
+        t.mkdir("/tmp/vol");
+        text(16, "/dev/loop0");
+        text(64, "/tmp/vol");
+        text(128, kind);
+        assert_eq!(t.syscall(40, [16, 64, 128, 0, 0, 0]), 0);
+        t.unified();
+        assert_eq!(t.write("/tmp/cg/cgroup.subtree_control", "+memory"), 7);
+        t.mkdir("/tmp/cg/p");
+        assert_eq!(t.write("/tmp/cg/p/cgroup.subtree_control", "+memory"), 7);
+        t.mkdir("/tmp/cg/p/a");
+        t.mkdir("/tmp/cg/b");
+        assert_eq!(t.write("/tmp/cg/p/a/cgroup.procs", "0"), 1);
+        t.v.cgroup_set_memory(11, 0, 0);
+        t.v.mark_proc_fresh();
+        let file = usize::try_from(t.open("/tmp/vol/payload", 0o102)).unwrap();
+        // Extending the file and zeroing a new cluster are not file writes.
+        assert_eq!(t.syscall(46, [file, 12288, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/cg/p/a/memory.current"), "0\n");
+        let clean = |t: &Test<'_>| {
+            let m = t.v.memory();
+            m.cached - m.shared
+        };
+        assert_eq!(clean(t), 0);
+        let write_page = |t: &mut Test<'_>, pos| {
+            HostUser::store(256, &[0; 512]).unwrap();
+            for off in (pos..pos + 4096).step_by(512) {
+                assert_eq!(t.syscall(68, [file, 256, 512, off, 0, 0]), 512);
+            }
+        };
+        if kind == "vfat" {
+            // In this synthetic volume cluster 2 is the root. Cluster 3
+            // starts the file. Repopulate the cache before each alias write.
+            let pos = (32 + 512 + 1) * 512;
+            let alias = usize::try_from(t.open("/dev/loop1", 2)).unwrap();
+            assert_eq!(t.syscall(29, [alias, 0x4c00, backing, 0, 0, 0]), 0);
+            let check_byte = |t: &mut Test<'_>, expected| {
+                assert_eq!(t.syscall(67, [file, 256, 1, 0, 0, 0]), 1);
+                USER.with_borrow(|user| assert_eq!(user[256], expected));
+            };
+            for (fd, byte) in [(alias, 0x31), (backing, 0x32)] {
+                write_page(t, 0);
+                assert_eq!(clean(t), 1);
+                check_byte(t, 0);
+                HostUser::store(256, &[byte]).unwrap();
+                assert_eq!(t.syscall(68, [fd, 256, 1, pos, 0, 0]), 1);
+                assert_eq!(clean(t), 0);
+                check_byte(t, byte);
+            }
+            write_page(t, 0);
+            let map = t.v.map_source(&mut t.fs, backing, true, true).unwrap();
+            assert_eq!(clean(t), 0);
+            let pin = map.pin_page(pos & !4095, |_, _, _| unreachable!()).unwrap();
+            write_page(t, 0);
+            assert_eq!(clean(t), 0);
+            // SAFETY: the test holds the shared workspace lock and a live pin.
+            unsafe { (pin.address() as *mut u8).add(pos % 4096).write(0x33) };
+            check_byte(t, 0x33);
+            map.release_page(pin);
+            t.v.release_mapping(&map);
+            t.close(alias as isize);
+        }
+        let before = t.v.memory();
+        write_page(t, 8192);
+        write_page(t, 0);
+        let after = t.v.memory();
+        assert_eq!(clean(t), 2);
+        assert_eq!(before.free - after.free, after.shared - before.shared + 2);
+        assert_eq!(t.read("/tmp/cg/p/a/memory.current"), "8192\n");
+        assert_eq!(t.read("/tmp/cg/p/a/memory.stat"), "anon 0\nfile 8192\n");
+        assert_eq!(t.write("/tmp/cg/b/cgroup.procs", "0"), 1);
+        write_page(t, 0);
+        write_page(t, 4096);
+        assert_eq!(t.read("/tmp/cg/p/a/memory.current"), "8192\n");
+        assert_eq!(t.read("/tmp/cg/b/memory.current"), "4096\n");
+        assert_eq!(t.rmdir("/tmp/cg/p/a"), 0);
+        t.mkdir("/tmp/cg/p/a");
+        assert_eq!(t.read("/tmp/cg/p/a/memory.current"), "0\n");
+        assert_eq!(t.read("/tmp/cg/p/memory.current"), "8192\n");
+        assert_eq!(t.syscall(46, [file, 512, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/cg/p/memory.current"), "4096\n");
+        assert_eq!(t.read("/tmp/cg/b/memory.current"), "0\n");
+        t.close(file as isize);
+        text(16, "/tmp/vol/payload");
+        assert_eq!(t.syscall(35, [CWD, 16, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/cg/p/memory.current"), "0\n");
+        assert_eq!(clean(t), 0);
+        assert_eq!(t.write("/tmp/vol/another", "new"), 3);
+        assert_eq!(t.read("/tmp/cg/b/memory.current"), "4096\n");
+        text(16, "/tmp/vol");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/cg/b/memory.current"), "0\n");
+        assert_eq!(clean(t), 0);
+        t.close(backing as isize);
+    });
+}
+
+#[test]
+fn vfat_zero_pages_follow_first_writer_and_are_reclaimed() {
+    check_loop_file_pages("vfat", &super::fat_image().0);
+}
+
+#[test]
+fn ext2_zero_pages_follow_first_writer_and_are_reclaimed() {
+    let path = std::env::temp_dir().join(format!("ext2-loop-{}.img", std::process::id()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    file.set_len(4 << 20).unwrap();
+    assert!(
+        std::process::Command::new("/usr/sbin/mke2fs")
+            .args(["-t", "ext2", "-b", "1024", "-q", "-F"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let image = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    check_loop_file_pages("ext2", &image);
+}

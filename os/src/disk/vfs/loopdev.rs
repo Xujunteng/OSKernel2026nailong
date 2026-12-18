@@ -224,7 +224,7 @@ impl LoopDevices {
         Some(self.slots[idx].effective_size(ram))
     }
 
-    pub(super) fn disk<'a>(&self, device: u32, ram: &'a RamStorage) -> Result<LoopDisk<'a>> {
+    pub(super) fn disk(&self, device: u32, ram: &'static RamStorage) -> Result<LoopDisk> {
         let idx = loop_index(device).ok_or(ENXIO)?;
         let slot = self.slots[idx];
         let inode = slot.backing.ok_or(ENXIO)?;
@@ -253,8 +253,8 @@ impl LoopDevices {
     }
 }
 
-pub(super) struct LoopDisk<'a> {
-    ram: &'a RamStorage,
+pub(super) struct LoopDisk {
+    ram: &'static RamStorage,
     idx: usize,
     inode: u32,
     offset: u64,
@@ -262,7 +262,17 @@ pub(super) struct LoopDisk<'a> {
     writable: bool,
 }
 
-impl ext4::ReadAt for LoopDisk<'_> {
+impl LoopDisk {
+    pub(super) fn file_cache(&self) -> ram::LoopCache {
+        ram::LoopCache {
+            ram: self.ram,
+            index: self.idx,
+            backing: self.inode,
+        }
+    }
+}
+
+impl ext4::ReadAt for LoopDisk {
     fn size_bytes(&self) -> u64 {
         self.size
     }
@@ -306,9 +316,12 @@ impl ext4::ReadAt for LoopDisk<'_> {
         }
         let mut ram = self.ram.borrow_mut();
         let saved = ram.set_current_memcg(0);
+        ram.invalidate_loop_aliases(self.inode, Some(self.idx));
         let result = ram.write_sparse(self.inode, self.offset + byte_offset, data);
         ram.set_current_memcg(saved);
-        result.map_err(|_| ext4::Error::Io)?;
+        if result != Ok(data.len()) {
+            return Err(ext4::Error::Io);
+        }
         record_write(self.idx, 1);
         Ok(())
     }
@@ -373,7 +386,7 @@ impl FileState {
                 let Some(backing) = self.loops.slots[idx].backing else {
                     return Err(ENXIO);
                 };
-                if self.blocks.mounted == Some(dev) {
+                if self.blocks.overlaps_mount(dev) {
                     self.loops.slots[idx].flags |= LO_FLAGS_AUTOCLEAR;
                     return Ok(0);
                 }
@@ -423,9 +436,7 @@ impl FileState {
                 Ok(0)
             }
             LOOP_SET_STATUS => {
-                if self.loops.slots[idx].backing.is_none() {
-                    return Err(ENXIO);
-                }
+                let backing = self.loops.slots[idx].backing.ok_or(ENXIO)?;
                 let mut buf = [0u8; 160];
                 U::load(arg, &mut buf)?;
                 let offset = i32::from_le_bytes(buf[20..24].try_into().unwrap());
@@ -434,6 +445,7 @@ impl FileState {
                 }
                 let flags = u32::from_le_bytes(buf[32..36].try_into().unwrap());
                 let ro = self.loops.slots[idx].flags & LO_FLAGS_READ_ONLY;
+                self.ram.borrow_mut().invalidate_loop_aliases(backing, None);
                 self.loops.slots[idx].offset = offset as u64;
                 self.loops.slots[idx].flags = ro | (flags & !LO_FLAGS_READ_ONLY);
                 copy_name(
@@ -503,6 +515,9 @@ impl FileState {
         let sizelimit = u64::from_le_bytes(buf[32..40].try_into().unwrap());
         let flags = u32::from_le_bytes(buf[52..56].try_into().unwrap());
         let ro = self.loops.slots[idx].flags & LO_FLAGS_READ_ONLY;
+        if let Some(backing) = self.loops.slots[idx].backing {
+            self.ram.borrow_mut().invalidate_loop_aliases(backing, None);
+        }
         self.loops.slots[idx].offset = offset;
         self.loops.slots[idx].sizelimit = sizelimit;
         self.loops.slots[idx].flags = ro | (flags & !LO_FLAGS_READ_ONLY);
@@ -631,6 +646,7 @@ impl FileState {
                 U::load(addr, &mut buf[..chunk]).and_then(|()| {
                     let mut ram = self.ram.borrow_mut();
                     let saved = ram.set_current_memcg(0);
+                    ram.invalidate_loop_aliases(inode, None);
                     let res = ram.write_sparse(inode, off, &buf[..chunk]);
                     ram.set_current_memcg(saved);
                     res
@@ -658,7 +674,7 @@ impl FileState {
     }
 
     pub(super) fn maybe_autoclear_loop(&mut self, dev: u32) {
-        if !is_loop(dev) || self.blocks.mounted == Some(dev) {
+        if !is_loop(dev) || self.blocks.overlaps_mount(dev) {
             return;
         }
         if self

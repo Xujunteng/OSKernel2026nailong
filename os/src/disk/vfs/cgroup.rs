@@ -628,6 +628,7 @@ impl FileState {
                 }
             }
         }
+        self.sync_memcg();
         Ok(())
     }
 
@@ -982,7 +983,23 @@ impl FileState {
                 live(task.tid).then_some(task.groups[h.slot()])
             })
             .unwrap_or(0);
-        self.ram.borrow_mut().set_current_memcg(dir);
+        // A v2 root without a delegated memory controller has no file
+        // counter. Descendants can still contribute to an enabled ancestor.
+        let mut at = dir;
+        let mut enabled = false;
+        while at != 0 {
+            let Ok(group) = self.cgroups.group(at) else {
+                break;
+            };
+            if group.available & MEMORY != 0 && (!group.hierarchy.unified() || group.parent != 0) {
+                enabled = true;
+                break;
+            }
+            at = group.parent;
+        }
+        let mut ram = self.ram.borrow_mut();
+        ram.set_current_memcg(dir);
+        ram.set_loop_cache_enabled(enabled);
     }
 
     /// Called by the runners before publishing a fresh proc snapshot.
