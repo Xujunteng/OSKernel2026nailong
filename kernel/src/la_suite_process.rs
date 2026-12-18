@@ -2101,19 +2101,21 @@ pub(super) fn run(
                     continue;
                 }
                 220 => match tasks.fork(args, next_pid, fs.descriptors) {
-                    Ok(child) => {
+                    Ok(_child) => {
                         // Slot reuse, shared mappings and new COW references.
                         tasks.parked = None;
                         forked += 1;
                         if tasks.slots[active].scheduling.priority == 0
                             && tasks.turns.queue == DispatchQueue::GlobalOrdinary
                         {
-                            tasks.switch(
-                                child,
-                                DispatchQueue::GlobalOrdinary,
-                                space,
-                                fs.descriptors,
-                            );
+                            // Keep the child-first handoff when it is the only
+                            // peer. Otherwise a stream of reused child slots
+                            // could jump past an already woken sleeper forever.
+                            if let Some(next) = tasks.next_ready(constant_clock::ticks())
+                                && next.slot != active
+                            {
+                                tasks.switch(next.slot, next.queue, space, fs.descriptors);
+                            }
                         }
                         continue;
                     }

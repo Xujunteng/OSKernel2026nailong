@@ -3,8 +3,8 @@
 //! setsid and reparenting. Threads share their process's signal and lifetime.
 use alloc::vec::Vec;
 
-// A finite workload can look identical to a loop until its last iteration.
-// Keep the observations available for explicit diagnostic builds only.
+// Frequency, CPU time alone and repeated sleeps do not prove that a job
+// is unbounded. Keep those heuristics in diagnostic builds only.
 const EARLY_STOP: bool = cfg!(feature = "ltp-early-stop");
 
 // Direct children only. Threads, grandchildren and occasional bursts do
@@ -98,7 +98,6 @@ impl IdleSeries {
 // Resource limits apply only to a serial chain of direct children. A
 // concurrent pool, a waiting supervisor or a break in the chain permanently
 // disqualifies the command. Count actual retirements, never wall clock rate.
-const SERIAL_CHILDREN: u32 = 4096;
 const SIGNAL_SHELL_CHILDREN: u32 = 256;
 
 struct Member {
@@ -335,11 +334,13 @@ impl TargetBudget {
         } else if let Some(index) = self.members.iter().position(|m| m.pid == parent) {
             let job = self.members[index].job;
             let root = self.members[index].root;
-            let overlap = root && self.members.iter().any(|m| m.job == job && !m.root);
+            let overlap = root
+                && self.members[index].serial.is_some()
+                && self.members.iter().any(|m| m.job == job && !m.root);
             let leader = &mut self.members[index];
             leader.spawned = true;
             leader.signal_chain &= signal_worker;
-            if overlap {
+            if overlap || !leader.signal_chain || leader.interpreter.is_none() {
                 leader.serial = None;
             }
             if EARLY_STOP {
@@ -348,12 +349,7 @@ impl TargetBudget {
                 // An interpreter handling an external stop signal has a
                 // separate subprocess allowance. Launching the next child
                 // after exhausting it expires both sides of the fork.
-                let cap = if leader.interpreter.is_some() && leader.signal_chain {
-                    SIGNAL_SHELL_CHILDREN
-                } else {
-                    SERIAL_CHILDREN
-                };
-                if completed >= cap && now < leader.deadline {
+                if completed >= SIGNAL_SHELL_CHILDREN && now < leader.deadline {
                     #[cfg(not(test))]
                     crate::suite::reportln!(
                         "[ltp-budget] serial child limit pid={} retired={}",
@@ -579,11 +575,12 @@ mod tests {
     #[cfg(not(feature = "ltp-early-stop"))]
     #[test]
     fn serial_work_limit_needs_a_new_fork_and_is_isolated_by_job() {
-        for (script, handler, cap) in [
-            (false, true, SERIAL_CHILDREN),
-            (true, false, SERIAL_CHILDREN),
-            (true, true, SIGNAL_SHELL_CHILDREN),
-        ] {
+        for (script, handler) in [(false, true), (true, false), (true, true)] {
+            let cap = if script && handler {
+                SIGNAL_SHELL_CHILDREN
+            } else {
+                4096
+            };
             let mut b = TargetBudget::new();
             b.start(1, 1000, 12);
             b.fork(1, 2, 0);
@@ -596,6 +593,10 @@ mod tests {
             // A command using the whole allowance can still finish normally.
             assert_eq!(b.next(), Some(12000));
             b.fork_with_signals(2, 3, 5000, handler);
+            if !script || !handler {
+                assert_eq!(b.next(), Some(12000));
+                continue;
+            }
             b.fork(3, 4, 5001);
             b.account_idle(2, 5001, 6000);
             let mut first = [b.take_expired(6000), b.take_expired(6000)];
