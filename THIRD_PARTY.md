@@ -17,6 +17,8 @@
 | os/src/mm/address.rs、frame_allocator.rs、memory_set.rs；sync/up.rs；task/pid.rs、processor.rs；trap/mod.rs | 当前Clippy的文档/contains/自动解引用/同型转换等兼容修正；schedule标为unsafe并明确调用前提；只允许上游教学构造器new_without_default风格，Rust warnings仍deny |
 | os/.cargo、os/Makefile、user/Makefile | 明确链接脚本与根入口；取消编译时自动安装工具；依赖锁定/离线；用户库include链接脚本使布局变化触发重建；保留原有user程序源码 |
 
+2026-12-18，B 在上述 ch5 的 `os/src/mm` 和 `os/src/task` 基础上调整 RV 的帧初始化、只读 ELF 整页复用、Sv39 批量页表遍历、派生与退出回收。新增的 [RV 隔离测试](scripts/test-b-exec-pages.sh) 使用团队自写的 [测试程序](tests/fixtures/b_exec_pages.c) 和现有系统调用头文件，无新增第三方依赖。
+
 各Rust/汇编/链接脚本文件头记录完整ch5提交及本次适配时间。逐文件原始哈希可用于对照原版；后续改动以Git diff为准，不伪称仍是原样源码。
 
 额外兼容修正：os/src/syscall/fs.rs按SBI legacy规范把usize::MAX（-1）识别为无输入，保留有效NUL，修复OpenSBI1.7下交互shell空闲时喷出0xff并分配失败。应用枚举只取.rs及main.rs目录，与Cargo自动发现一致。监督器/恢复显式固定入口和profile；混合运行工作流在同一make内串行，普通双架构all保持并行。以上均有实际失败回归与修复记录。
