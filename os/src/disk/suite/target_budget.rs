@@ -3,6 +3,10 @@
 //! setsid and reparenting. Threads share their process's signal and lifetime.
 use alloc::vec::Vec;
 
+// A finite workload can look identical to a loop until its last iteration.
+// Keep the observations available for explicit diagnostic builds only.
+const EARLY_STOP: bool = cfg!(feature = "ltp-early-stop");
+
 // Direct children only. Threads, grandchildren and occasional bursts do
 // not consume the leader's sustained process-creation allowance.
 #[derive(Default)]
@@ -110,7 +114,7 @@ impl Member {
     fn effective_deadline(&self, hz: u64) -> u64 {
         // Bound a spinning interpreter with no children and no sleep.
         // Creating a child or sleeping disarms this separate window.
-        if self.interpreter.is_some() && !self.spawned {
+        if EARLY_STOP && self.interpreter.is_some() && !self.spawned {
             self.deadline
                 .min(self.born.saturating_add(hz.saturating_mul(5)))
         } else {
@@ -183,6 +187,9 @@ impl TargetBudget {
     /// Restrict repeated idle waits to a lone user-signal worker or a
     /// supervising shell running a single delay worker at a time.
     pub(crate) fn observe_idle(&mut self, pid: usize, start: u64, end: u64, user_handler: bool) {
+        if !EARLY_STOP {
+            return;
+        }
         // A reparented timer helper can outlive the old job leader.
         // Count only members of the sleeping task's original job.
         let Some(owner) = self.members.iter().find(|m| m.pid == pid) else {
@@ -317,7 +324,9 @@ impl TargetBudget {
             )
         } else if let Some(index) = self.members.iter().position(|m| m.pid == parent) {
             self.members[index].spawned = true;
-            self.limit_forks(index, now, signal_worker);
+            if EARLY_STOP {
+                self.limit_forks(index, now, signal_worker);
+            }
             let m = &self.members[index];
             (m.job, m.deadline, m.hard_stop, m.root)
         } else {
@@ -368,7 +377,8 @@ impl TargetBudget {
             // Surviving descendants retain the original deadline even if the
             // leader exits and its numeric PID becomes available again.
             let child = self.members.swap_remove(i);
-            if child.direct
+            if EARLY_STOP
+                && child.direct
                 && !child.signalled
                 && let Some(root) = self
                     .members
@@ -452,6 +462,57 @@ extern crate alloc;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "ltp-early-stop"))]
+    #[test]
+    fn finite_workers_keep_the_budget_and_a_loop_expires_in_child_first_order() {
+        let mut b = TargetBudget::new();
+        b.start(1, 1000, 12);
+        b.fork(1, 2, 0);
+        for i in 0..600 {
+            let now = i * 20;
+            b.fork(2, 3, now);
+            assert_eq!(b.take_expired(now), None);
+            if i < 599 {
+                b.exit(3);
+            }
+        }
+        assert_eq!(b.next(), Some(12000));
+        assert_eq!(b.take_expired(12000), Some(3));
+        assert_eq!(b.take_expired(12000), Some(2));
+        assert_eq!(b.take_expired(12000), None);
+    }
+
+    #[cfg(not(feature = "ltp-early-stop"))]
+    #[test]
+    fn periodic_waits_keep_bounded_idle_credit() {
+        for child in [false, true] {
+            let mut b = TargetBudget::new();
+            b.start(1, 1000, 12);
+            b.fork(1, 2, 0);
+            if child {
+                b.exec(2, 9, true);
+            }
+            for i in 0..20 {
+                let start = i * 1000;
+                let pid = if child {
+                    b.fork(2, 3, start);
+                    3
+                } else {
+                    2
+                };
+                b.idle();
+                b.observe_idle(pid, start, start + 1000, !child);
+                b.account_idle(pid, start, start + 1000);
+                if child {
+                    b.exit(3);
+                }
+                assert_eq!(b.take_expired(start + 999), None);
+            }
+            assert_eq!(b.take_expired(20000), Some(2));
+        }
+    }
+
+    #[cfg(feature = "ltp-early-stop")]
     #[test]
     fn serial_turnover_requires_the_handler_interpreter_and_no_siblings() {
         for scenario in 0..5 {
@@ -475,6 +536,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ltp-early-stop")]
     #[test]
     fn idle_windows_do_not_leak_across_adopted_sleepers_or_reused_pids() {
         let mut b = TargetBudget::new();
@@ -543,6 +605,7 @@ mod tests {
         assert_eq!(b.expire_with_sleep(1210, |_| Some((40, 1540))), Some(2));
     }
 
+    #[cfg(feature = "ltp-early-stop")]
     #[test]
     fn interpreter_window_never_rearms_on_worker_retirement() {
         let mut b = TargetBudget::new();
@@ -566,6 +629,7 @@ mod tests {
         assert_eq!(b.next(), Some(1200));
     }
 
+    #[cfg(feature = "ltp-early-stop")]
     #[test]
     fn periodic_idle_requires_consecutive_intervals_and_a_waiting_role() {
         for role in 0..4 {
@@ -703,6 +767,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ltp-early-stop")]
     #[test]
     fn sustained_forks_shorten_one_tree_once_including_later_descendants() {
         let mut b = TargetBudget::new();
@@ -750,6 +815,7 @@ mod tests {
         assert_eq!(b.next(), Some(1200));
     }
 
+    #[cfg(feature = "ltp-early-stop")]
     #[test]
     fn bounded_fork_series_retains_the_base_and_the_final_grace() {
         let mut b = TargetBudget::new();
@@ -769,6 +835,7 @@ mod tests {
         assert_eq!(b.take_expired(835), None);
     }
 
+    #[cfg(feature = "ltp-early-stop")]
     #[test]
     fn worker_turnover_budget_only_expires_on_another_fork_and_keeps_job_identity() {
         let mut b = TargetBudget::new();
@@ -843,6 +910,7 @@ mod tests {
         assert_eq!(b.members[0].forks.completed, 0);
     }
 
+    #[cfg(feature = "ltp-early-stop")]
     #[test]
     fn batches_share_a_budget_but_retired_children_do_not_follow_recycled_pids() {
         let mut b = TargetBudget::new();

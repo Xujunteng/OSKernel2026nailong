@@ -41,8 +41,7 @@ impl PidAllocator {
         assert!(pid < self.current);
         assert!(
             !self.recycled.contains(&pid),
-            "pid {} has been deallocated!",
-            pid
+            "pid {pid} has been deallocated!"
         );
         self.recycled.push(pid);
     }

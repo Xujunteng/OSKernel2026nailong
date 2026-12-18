@@ -45,3 +45,5 @@ A 负责两架构构建、平台和自动关机、干净源码复现。B 负责�
 2026-11-22，B 的第二周个人分支在团队 LoongArch 内核新增可选的单进程磁盘首题入口。固定 #8 的历史镜像，复用团队 ch5 工程的 EXT4、ELF 检查与初始栈逻辑。默认 LA 构建仍用于启动验证，首题构建通过 `make smoke-la-firstcase` 单独验收。命令、串口证据口径和当前范围见 `docs/b-la-firstcase.md`。
 
 2026-11-27 新的七天冲刺从重新开工起算。沿用 RV ch5 和现有 LA 内核。B 负责进程、内存、Linux 系统调用与 libc 兼容；A 负责调度、架构和网络底层；C 负责磁盘、文件系统、运行入口与回归。团队按 11 组、42 个适用组合逐项记录真实断言和平台结果。第 1 天先对照历史盘跑 BASIC，B 的实现与复现见 [进程验收](b-seven-day1-process.md)。
+
+2026-12-17 工具链切换：按赛方公开镜像 `zhouzhouyi/os-contest:20260510` 预装环境，将仓库默认 Rust 工具链由 `1.99.1` 切换为 `nightly-2025-05-20`（`rustc 1.89.0-nightly`，含 `riscv64gc-unknown-none-elf` 与 `loongarch64-unknown-none`），以实现断网冷构建 `make -j2 official-rv official-la`。所有新增代码与未合入分支需兼容该工具链，不得引入仅 Rust 1.90+ 可用的语法或 API。

@@ -217,7 +217,13 @@ impl Timers {
 
     // Sample CPU timers at accounting boundaries. A periodic sample also
     // keeps a single busy task from running past its CPU alarm indefinitely.
-    pub fn next(&self, ticks: u64, hz: u64, wall: impl Fn() -> Option<u64>) -> Option<u64> {
+    pub fn next(
+        &self,
+        ticks: u64,
+        hz: u64,
+        wall: impl Fn() -> Option<u64>,
+        counter_delay: impl Fn(u64) -> u64,
+    ) -> Option<u64> {
         self.entries
             .iter()
             .filter_map(|t| {
@@ -226,7 +232,9 @@ impl Timers {
                     return None;
                 }
                 let left = match t.source {
-                    Clock::Wall => end.saturating_sub(wall()?),
+                    // Re-project on each arm, including after adjtimex. Relative
+                    // realtime timers were converted to Mono at settime.
+                    Clock::Wall => counter_delay(end.saturating_sub(wall()?)),
                     Clock::Mono => end.saturating_sub(ns(ticks, hz)),
                     _ => return Some(ticks.saturating_add(hz.div_ceil(100))),
                 };
@@ -319,12 +327,28 @@ mod tests {
         mem.borrow_mut()[24..32].copy_from_slice(&1u64.to_ne_bytes());
         assert_eq!(call(&mut timers, GROUP, 110, [0, 0, 8, 0], &mem), Ok(0));
         // A relative realtime timer measures an interval on the monotonic clock.
-        assert_eq!(timers.next(1000, 1000, || Some(50 * NS)), Some(2000));
+        assert_eq!(
+            timers.next(
+                1000,
+                1000,
+                || Some(50 * NS),
+                |_| panic!("relative timer used wall rate")
+            ),
+            Some(2000)
+        );
         assert_eq!(
             call(&mut timers, GROUP, 110, [0, 1, 8, 115], &mem),
             Err(EFAULT)
         );
-        assert_eq!(timers.next(1000, 1000, || Some(50 * NS)), Some(2000));
+        assert_eq!(
+            timers.next(
+                1000,
+                1000,
+                || Some(50 * NS),
+                |_| panic!("relative timer used wall rate")
+            ),
+            Some(2000)
+        );
         assert!(timers.poll(0, |_| Some(2 * NS - 1)).is_none());
         let alarm = timers.poll(0, |_| Some(2 * NS)).unwrap();
         assert_eq!((alarm.signal, alarm.id, alarm.value), (14, 0, 0));
@@ -344,8 +368,29 @@ mod tests {
         mem.borrow_mut()[80..88].copy_from_slice(&100u64.to_ne_bytes());
         mem.borrow_mut()[88..96].copy_from_slice(&12u64.to_ne_bytes());
         assert_eq!(call(&mut timers, GROUP, 110, [0, 1, 72, 0], &mem), Ok(0));
-        assert_eq!(timers.next(1000, 1000, || Some(11 * NS)), Some(2000));
-        assert_eq!(timers.next(1000, 1000, || Some(13 * NS)), Some(1000));
+        assert_eq!(
+            timers.next(1000, 1000, || Some(11 * NS), |ns| ns),
+            Some(2000)
+        );
+        assert_eq!(
+            timers.next(1000, 1000, || Some(13 * NS), |ns| ns),
+            Some(1000)
+        );
+        // One absolute timer, re-armed at different rates. An early
+        // projection still cannot post a signal before the wall target.
+        for tick in [9000u64, 11000] {
+            let left = tick * 100_000;
+            assert_eq!(
+                timers.next(
+                    1000,
+                    1000,
+                    || Some(12 * NS - left),
+                    |delta| (delta * 10_000).div_ceil(tick)
+                ),
+                Some(2000)
+            );
+        }
+        assert!(timers.poll(0, |_| Some(12 * NS - 1)).is_none());
         let alarm = timers.poll(0, |_| Some(12 * NS + 305)).unwrap();
         assert_eq!((alarm.signal, alarm.value, alarm.overrun), (6, value, 3));
         assert!(timers.poll(0, |_| Some(12 * NS + 501)).is_none());

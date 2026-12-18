@@ -84,6 +84,7 @@ impl Tasks<'_> {
             constant_clock::ticks(),
             self.timer_hz,
             crate::la::rtc::unix_nanoseconds,
+            crate::la_timex::counter_delay,
         )
     }
 

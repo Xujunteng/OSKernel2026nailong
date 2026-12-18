@@ -420,7 +420,9 @@ fn install_segment(page: &mut [core::mem::MaybeUninit<u8>], prefix: usize, file:
     let (head, rest) = page.split_at_mut(prefix);
     let (body, tail) = rest.split_at_mut(file.len());
     head.fill(core::mem::MaybeUninit::new(0));
-    body.write_copy_of_slice(file);
+    for (dst, &src) in body.iter_mut().zip(file) {
+        dst.write(src);
+    }
     tail.fill(core::mem::MaybeUninit::new(0));
 }
 
@@ -437,7 +439,7 @@ mod tests {
                 let mut backing = [core::mem::MaybeUninit::new(0xa5u8); 512];
                 install_segment(&mut backing[64..448], prefix, &data[..len]);
                 // SAFETY: the buffer was initialized before the call.
-                let bytes = unsafe { backing.assume_init_ref() };
+                let bytes = backing.map(|byte| unsafe { byte.assume_init() });
                 assert_eq!(&bytes[..64], &[0xa5; 64]);
                 assert!(bytes[64..64 + prefix].iter().all(|&b| b == 0));
                 assert_eq!(&bytes[64 + prefix..64 + prefix + len], &data[..len]);
