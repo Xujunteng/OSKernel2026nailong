@@ -50,7 +50,11 @@ const PAGE_COUNT: usize = if cfg!(any(target_arch = "riscv64", target_arch = "lo
 } else {
     BASE_PAGES
 };
-const _: () = assert!(PAGE_COUNT <= u16::MAX as usize);
+// A full writable filesystem must not starve the kernel's IPC paths.
+// Keep one default pipe's worth of kernel storage shared by all queues,
+// outside file capacity, mmap pins, memcg file charges and resize limits.
+const PIPE_RESERVE: usize = u16::BITS as usize;
+const _: () = assert!(PAGE_COUNT + PIPE_RESERVE <= u16::MAX as usize);
 const MAX_FILE_SIZE: usize = i64::MAX as usize;
 // Keep enough writable RAM/tmpfs inodes for BusyBox, /etc, tmpfs mounts,
 // OverlayFS trees, and tests opening up to RLIMIT_NOFILE distinct files.
@@ -73,6 +77,7 @@ struct Block(UnsafeCell<[u8; BLOCK]>);
 
 pub(crate) struct FilePages {
     reserved: [Block; RESERVED_PAGES],
+    pipe_reserve: [Block; PIPE_RESERVE],
     #[cfg(target_arch = "riscv64")]
     extra: [Option<crate::mm::FrameTracker>; PAGE_COUNT - RESERVED_PAGES],
     #[cfg(target_arch = "loongarch64")]
@@ -83,6 +88,7 @@ impl FilePages {
     pub(crate) const fn new() -> Self {
         Self {
             reserved: [const { Block(UnsafeCell::new([0; BLOCK])) }; RESERVED_PAGES],
+            pipe_reserve: [const { Block(UnsafeCell::new([0; BLOCK])) }; PIPE_RESERVE],
             #[cfg(target_arch = "riscv64")]
             extra: [const { None }; PAGE_COUNT - RESERVED_PAGES],
             #[cfg(target_arch = "loongarch64")]
@@ -200,6 +206,7 @@ struct PagePool {
     first_free: usize,
     used: usize,
     disk: Vec<DiskPage>,
+    pipe_used: u16,
     current_memcg: u32,
     memcg_pages: Vec<(u32, usize)>,
 }
@@ -212,6 +219,7 @@ impl PagePool {
             first_free: 0,
             used: 0,
             disk: Vec::new(),
+            pipe_used: 0,
             current_memcg: 0,
             memcg_pages: Vec::new(),
         }
@@ -312,6 +320,7 @@ impl PagePool {
         self.first_free = 0;
         self.used = 0;
         self.disk.clear();
+        self.pipe_used = 0;
         self.current_memcg = 0;
         self.memcg_pages.clear();
     }
@@ -1365,15 +1374,36 @@ impl Ram {
     }
 
     pub(super) fn alloc_pipe_page(&mut self) -> Result<u16> {
-        self.pool.allocate_kind(false, Owner::Pipe)
+        match self.pool.allocate_kind(false, Owner::Pipe) {
+            Err(ENOSPC) if self.pool.pipe_used != u16::MAX => {
+                let index = self.pool.pipe_used.trailing_ones() as usize;
+                self.pool.pipe_used |= 1 << index;
+                Ok((PAGE_COUNT + index) as u16)
+            }
+            other => other,
+        }
     }
 
     pub(super) fn free_pipe_page(&mut self, slot: u16) {
-        self.pool.free(slot);
+        if let Some(index) = usize::from(slot).checked_sub(PAGE_COUNT) {
+            debug_assert_ne!(self.pool.pipe_used & (1 << index), 0);
+            self.pool.pipe_used &= !(1 << index);
+        } else {
+            self.pool.free(slot);
+        }
     }
 
     pub(super) fn edit_pipe_page<T>(&self, slot: u16, f: impl FnOnce(&mut [u8; BLOCK]) -> T) -> T {
-        self.pool.edit(slot, f)
+        if let Some(index) = usize::from(slot).checked_sub(PAGE_COUNT) {
+            debug_assert_ne!(self.pool.pipe_used & (1 << index), 0);
+            // SAFETY: just like FilePages::edit, the VFS serializes queue
+            // access. The page belongs to one live queue, is never mapped,
+            // and only bytes covered by the committed count can be read.
+            let page = self.pool.backing.pipe_reserve[index].0.get();
+            unsafe { f(&mut *page) }
+        } else {
+            self.pool.edit(slot, f)
+        }
     }
 
     pub(super) fn pipe_available_pages(&self) -> usize {
