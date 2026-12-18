@@ -31,6 +31,7 @@ for arch in "$@"; do
     tr -d '\r' < "$tmp/log" > "$tmp/serial"
     cat "$tmp/serial"
     grep -Fxq '[contest] finished /ltp_testcode.sh: exit 0' "$tmp/serial"
+    grep -Fq 'memory device permissions and inherited dups passed' "$tmp/serial"
     grep -Fq 'trap checks passed' "$tmp/serial"
     if grep -Fq '[ltp-budget] expired pid=' "$tmp/serial"; then
         exit 1
