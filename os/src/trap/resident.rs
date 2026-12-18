@@ -57,6 +57,7 @@ fn attempt(regs: &[usize; 32]) -> Option<usize> {
     let [a, b, c, _, _, _] = args;
     match regs[17] {
         64 => crate::disk::resident_write(a, b, c),
+        72 => crate::disk::resident_select(args),
         113 if matches!(a as i32, 1 | 4 | 7) => {
             if !resident(crate::task::current_user_token(), b, 16, UserAccess::Write) {
                 return None;

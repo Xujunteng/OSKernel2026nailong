@@ -1626,6 +1626,19 @@ pub(super) fn run(
             && tasks.slots[active].wait_pgid.is_none()
             && tasks.slots[active].select_wait.is_none()
             && tasks.slots[active].unix_wait.is_none();
+        // A change to a shared disposition must reach all live peers.
+        // Check only after an rt_sigaction, once per batch. No task can
+        // fork, exit or change its VM during this single-hart window.
+        let private_actions = can_inline
+            && tasks.slots[active].context.regs[11] == 134
+            && leader.group == active
+            && !tasks.used_slots().any(|i| {
+                let other = &tasks.slots[i];
+                i != active
+                    && other.state.is_live()
+                    && other.vm == leader.vm
+                    && other.sighand == leader.sighand
+            });
         let task = &mut tasks.slots[active];
         suite_vm::refresh(space);
         let entered_at = constant_clock::ticks();
@@ -1650,6 +1663,40 @@ pub(super) fn run(
                         173 => Some(task.id.parent_pid),
                         178 => Some(task.id.pid),
                         72 => select::resident_ready(fs.descriptors, &ctx.regs[4..10]),
+                        134 if private_actions => {
+                            // Only private resident pages, with permissions
+                            // checked separately even if new aliases old.
+                            let args: [usize; 6] = ctx.regs[4..10].try_into().ok()?;
+                            let [_, new, old, ..] = args;
+                            if new != 0 {
+                                resident(new, 24, false)?;
+                            }
+                            if old != 0 {
+                                resident(old, 24, true)?;
+                            }
+                            Some(task.signals.sigaction(
+                                &mut tasks.actions[active],
+                                args,
+                                |ptr, bytes| {
+                                    let src = resident(ptr, bytes.len(), false).ok_or(-14isize)?;
+                                    core::ptr::copy_nonoverlapping(
+                                        src,
+                                        bytes.as_mut_ptr(),
+                                        bytes.len(),
+                                    );
+                                    Ok(())
+                                },
+                                |ptr, bytes| {
+                                    let dst = resident(ptr, bytes.len(), true).ok_or(-14isize)?;
+                                    core::ptr::copy_nonoverlapping(
+                                        bytes.as_ptr(),
+                                        dst,
+                                        bytes.len(),
+                                    );
+                                    Ok(())
+                                },
+                            ) as usize)
+                        }
                         // statx(fd, "", AT_EMPTY_PATH, mask, buf). Ordinary
                         // paths, unknown flags and reserved masks go to VFS.
                         291 => {

@@ -20,17 +20,14 @@
 __alltraps:
     csrrw sp, sscratch, sp
     # now sp->*TrapContext in user space, sscratch->user stack
-    # save other general purpose registers
-    sd x1, 1*8(sp)
-    # skip sp(x2), we will save it later
-    sd x3, 3*8(sp)
-    # The userspace TLS pointer (x4) belongs to this task across traps.
-    .set n, 4
-    .rept 28
-        SAVE_GP %n
-        .set n, n+1
-    .endr
     .if {disk_fp}
+    # Save only the scratch registers we actually use before deciding
+    # whether to enter Rust. Keep a0/a1 intact for the full dispatcher.
+    sd t0, 5*8(sp)
+    sd t1, 6*8(sp)
+    sd t2, 7*8(sp)
+    sd a0, 10*8(sp)
+    sd a1, 11*8(sp)
     # Kernel-armed identity or resident calls only. Interrupts and faults
     # always enter the full handler, even when a batch has calls left.
     rdtime a0
@@ -55,24 +52,35 @@ __alltraps:
     bne t1, a7, .Lfull_trap
     addi t0, t0, -1
     sd t0, 72*8(sp)
-    ld t1, 71*8(sp)
-    sd t1, 10*8(sp)
     csrr t1, sepc
     addi t1, t1, 4
     csrw sepc, t1
-    csrrw t1, sscratch, sp
-    sd t1, 2*8(sp)
     # No floating-point access, page-table change, or user memory write.
     ld t1, 73*8(sp)
     rdtime t2
     sub t2, t2, a0
     add t1, t1, t2
     sd t1, 73*8(sp)
-    j .Lrestore_gp
+    ld a0, 71*8(sp)
+    ld a1, 11*8(sp)
+    ld t0, 5*8(sp)
+    ld t1, 6*8(sp)
+    ld t2, 7*8(sp)
+    csrrw sp, sscratch, sp
+    sret
 .Lfull_trap:
     # Keep the actual rdtime in a0, including for relative sleeps. Rust
     # consumes system_ticks separately before dispatching this syscall.
     .endif
+    sd x1, 1*8(sp)
+    sd x3, 3*8(sp)
+    .set n, 4
+    .rept 28
+        .if !{disk_fp} || (n != 5 && n != 6 && n != 7 && n != 10 && n != 11)
+            SAVE_GP %n
+        .endif
+        .set n, n+1
+    .endr
     # we can use t0/t1/t2 freely, because they have been saved in TrapContext
     csrr t0, sstatus
     csrr t1, sepc

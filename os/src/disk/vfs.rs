@@ -398,6 +398,10 @@ const FD_WORDS: usize = MAX_FDS / 64;
 const _: () = assert!(FD_WORDS * 64 == MAX_FDS);
 
 struct FdTable {
+    // Lazily verified regular files, keyed by descriptor in this table.
+    // regular_seek and O_PATH are stable for a published open file.
+    // No readiness or descriptor cache survives a slot replacement.
+    regular: [core::cell::Cell<u64>; FD_WORDS],
     used: [u64; FD_WORDS],
     inline: [Option<Fd>; INLINE_FDS],
     high: [Option<alloc::boxed::Box<[Option<Fd>; FD_CHUNK_SIZE]>>; HIGH_FD_CHUNKS],
@@ -405,12 +409,14 @@ struct FdTable {
 
 impl FdTable {
     const EMPTY: Self = Self {
+        regular: [const { core::cell::Cell::new(0) }; FD_WORDS],
         used: [0; FD_WORDS],
         inline: [None; INLINE_FDS],
         high: [const { None }; HIGH_FD_CHUNKS],
     };
 
     fn reset(&mut self) {
+        self.regular.fill(core::cell::Cell::new(0));
         self.used.fill(0);
         self.inline.fill(None);
         self.high.fill(None);
@@ -456,6 +462,7 @@ impl FdTable {
     }
 
     fn set_reserved(&mut self, fd: usize, value: Fd) {
+        *self.regular[fd >> 6].get_mut() &= !(1u64 << (fd & 63));
         self.used[fd >> 6] |= 1u64 << (fd & 63);
         if fd < INLINE_FDS {
             self.inline[fd] = Some(value);
@@ -472,6 +479,7 @@ impl FdTable {
         if fd >= MAX_FDS {
             return None;
         }
+        *self.regular[fd >> 6].get_mut() &= !(1u64 << (fd & 63));
         self.used[fd >> 6] &= !(1u64 << (fd & 63));
         if fd < INLINE_FDS {
             self.inline[fd].take()
@@ -587,6 +595,7 @@ impl FdTable {
             }
         }
         Ok(Self {
+            regular: [const { core::cell::Cell::new(0) }; FD_WORDS],
             used: self.used,
             inline: self.inline,
             high,

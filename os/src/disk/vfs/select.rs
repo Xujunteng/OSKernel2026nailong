@@ -117,20 +117,22 @@ impl FileState {
         }
         let entries = &self.table().entries;
         let mut count = 0;
-        for (index, byte) in set.iter().copied().enumerate() {
-            let mut bits = byte;
+        for (index, word) in set.chunks_exact(8).enumerate() {
+            let width = (n - index * 64).min(64);
+            let requested =
+                u64::from_le_bytes(word.try_into().unwrap()) & (u64::MAX >> (64 - width));
+            let cached = &entries.regular[index];
+            let mut bits = requested & !cached.get();
             while bits != 0 {
-                let fd = index * 8 + bits.trailing_zeros() as usize;
-                if fd >= n {
-                    break;
-                }
+                let fd = index * 64 + bits.trailing_zeros() as usize;
                 let file = self.files[entries.get(fd)?.slot()].as_ref()?;
                 if !file.regular_seek || file.flags & super::O_PATH != 0 {
                     return None;
                 }
-                count += 1;
                 bits &= bits - 1;
             }
+            cached.set(cached.get() | requested);
+            count += requested.count_ones() as usize;
         }
         if count == 0 {
             return None;

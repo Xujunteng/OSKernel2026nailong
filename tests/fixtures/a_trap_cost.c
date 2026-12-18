@@ -39,6 +39,22 @@ static void files(void) {
         }
         report("select-ns", now(1) - start, 1000);
     }
+    // A dup3 replacement must invalidate a warm entry in the high fd chunk.
+    int fds[2];
+    CHECK(SYS(59,fds,0,0,0,0,0) == 0);
+    unsigned long one[2] = {0,1UL<<6};
+    Time zero = {0,0};
+    CHECK(SYS(72,71,one,0,0,&zero,0) == 1);
+    CHECK(SYS(24,fds[0],70,0,0,0,0) == 70);
+    CHECK(SYS(72,71,one,0,0,&zero,0) == 0 && !one[1]);
+    CHECK(SYS(24,fd,70,0,0,0,0) == 70);
+    one[1] = 1UL<<6;
+    CHECK(SYS(72,71,0,one,0,&zero,0) == 1);
+    CHECK(SYS(72,71,0,one,0,-1,0) == -14);
+    CHECK(SYS(72,71,0,one,0,&zero,-1) == -14);
+    CHECK(SYS(57,fds[0],0,0,0,0,0) == 0);
+    CHECK(SYS(57,fds[1],0,0,0,0,0) == 0);
+    SAY(ARCH " select replacement and fault fallback passed\n");
     CHECK(SYS(57,70,0,0,0,0,0) == 0);
     unsigned long bad[2] = {~0UL << 16, ~0UL};
     CHECK(SYS(72,116,0,bad,0,0,0) == -9 && bad[1] == ~0UL);
@@ -75,6 +91,21 @@ static volatile int caught;
 static void handler(int signal) { caught = signal; }
 
 #ifdef __riscv
+// Cover entry, fast return and the next full trap. Express each sentinel
+// as an output so GCC checks its actual value after the ecall.
+static void registers(i64 pid) {
+    for (i64 i = 0; i < 140; i++) {
+        register i64 x asm("t0") = 101 + i, y asm("t1") = 202 + i;
+        register i64 z asm("t2") = 303 + i, arg asm("a1") = 404 + i;
+        register i64 result asm("a0") = -1, nr asm("a7") = 172;
+        asm volatile("ecall" : "+r"(x), "+r"(y), "+r"(z), "+r"(arg),
+                     "+r"(result), "+r"(nr) :: "memory");
+        CHECK(result == pid && nr == 172 && arg == 404 + i);
+        CHECK(x == 101 + i && y == 202 + i && z == 303 + i);
+    }
+    SAY("RV identity register preservation passed\n");
+}
+
 static i64 counter(void) {
     i64 ticks;
     asm volatile("rdtime %0" : "=r"(ticks) :: "memory");
@@ -90,7 +121,9 @@ static void sleeps(i64 pid, i64 ppid) {
     int ids[] = {172,173,178};
     Time delay = split(2000000);
     for (int i = 0; i < 3; i++) {
-        for (int n = 32; n <= 34; n++) {
+        const int counts[] = {32, 33, 34, 64, 65, 66};
+        for (int jn = 0; jn < 6; jn++) {
+            int n = counts[jn];
             for (int which = 0; which < 2; which++) {
                 for (int j = 0; j < n; j++)
                     CHECK(SYS(ids[i],0,0,0,0,0,0) == (i == 1 ? ppid : pid));
@@ -220,6 +253,7 @@ void _start(void) {
     files();
     transfers();
 #ifdef __riscv
+    registers(self);
     sleeps(self, parent);
     accounting(self);
     related(self, parent);

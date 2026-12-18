@@ -207,6 +207,46 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     FileState::handles(id).then(|| file_transfer(id, args).unwrap_or_else(|error| error))
 }
 
+/// Only a ready, single regular-file set without a mask or nonzero timeout.
+/// The original syscall handles faults, mixed sets and any need to sleep.
+pub(crate) fn resident_select([n, read, write, except, time, sigarg]: [usize; 6]) -> Option<usize> {
+    if !(1..=super::vfs::MAX_FDS).contains(&n) || except != 0 || (read == 0) == (write == 0) {
+        return None;
+    }
+    let token = current_user_token();
+    let readable = |ptr, len| {
+        len <= crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE
+            && mm::resident_user_buffer(token, ptr, len, UserAccess::Read)
+    };
+    if sigarg != 0
+        && (!readable(sigarg, 16) || Select::signal_arg::<UserMemory>(sigarg).ok()?.0 != 0)
+    {
+        return None;
+    }
+    let ptr = read | write;
+    let len = n.div_ceil(64) * 8;
+    if time != 0 {
+        // The full path also writes back the remaining duration last.
+        if !readable(time, 16) || (ptr < time.checked_add(16)? && time < ptr.checked_add(len)?) {
+            return None;
+        }
+        let mut ts = [0; 16];
+        UserMemory::load(time, &mut ts).ok()?;
+        if ts != [0; 16] {
+            return None;
+        }
+    }
+    if !readable(ptr, len) || !mm::resident_user_buffer(token, ptr, len, UserAccess::Write) {
+        return None;
+    }
+    let mut buf = [0; super::vfs::MAX_FDS.div_ceil(64) * 8];
+    let set = &mut buf[..len];
+    UserMemory::load(ptr, set).ok()?;
+    let ready = with_process_files(|files| Ok(files.regular_ready(n, set))).ok()??;
+    UserMemory::store(ptr, set).ok()?;
+    Some(ready)
+}
+
 fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {
     let [nfds, r, w, e, time, sigarg] = args;
     let is_epoll = matches!(id, EPOLL_PWAIT | EPOLL_PWAIT2);
