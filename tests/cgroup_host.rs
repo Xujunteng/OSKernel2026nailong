@@ -1017,3 +1017,72 @@ fn loop_file_aliases_and_pressure_preserve_data_and_exclude_backing_charges() {
         assert_eq!(t.read("/tmp/cg/a/memory.current"), "0\n");
     });
 }
+
+#[test]
+fn anonymous_pipe_reuses_pages_under_ram_file_pressure() {
+    run(|t| {
+        t.unified();
+        assert_eq!(t.write("/tmp/cg/cgroup.subtree_control", "+memory"), 7);
+        t.mkdir("/tmp/cg/a");
+        assert_eq!(t.write("/tmp/cg/a/cgroup.procs", "0"), 1);
+        t.v.cgroup_set_memory(11, 0, 0);
+        t.v.mark_proc_fresh();
+
+        let fill = usize::try_from(t.open("/tmp/fill", 0o102)).unwrap();
+        let m = t.v.memory();
+        let room = (m.free + m.cached - m.shared) * 4096;
+        assert!(room >= 4096);
+        assert_eq!(t.syscall(47, [fill, 0, 0, room, 0, 0]), 0);
+        let check_pressure = |t: &mut Test<'_>| {
+            assert_eq!(t.v.memory().free, 0);
+            // Force a physical allocation beyond EOF, not a logical reservation.
+            HostUser::store(512, &[0xa5]).unwrap();
+            assert_eq!(t.syscall(68, [fill, 512, 1, room, 0, 0]), -28); // ENOSPC
+            assert_eq!(t.syscall(67, [fill, 512, 1, room, 0, 0]), 0);
+            assert_eq!(t.read("/tmp/cg/a/memory.current"), format!("{room}\n"));
+            assert_eq!(
+                t.read("/tmp/cg/a/memory.stat"),
+                format!("anon 0\nfile {room}\n")
+            );
+        };
+        check_pressure(t);
+
+        // Exceed the 16-page reserve even if only the final close leaks a page.
+        for round in 0..17u8 {
+            assert_eq!(t.syscall(59, [128, 0, 0, 0, 0, 0]), 0);
+            let [reader, writer] = USER.with_borrow(|b| {
+                [128, 132].map(|i| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize)
+            });
+            // HostUser has 1 KiB. Queue a full page before reading any of it.
+            for chunk in 0..8 {
+                HostUser::store(512, &[1 + round * 8 + chunk; 512]).unwrap();
+                assert_eq!(
+                    t.syscall(64, [writer, 512, 512, 0, 0, 0]),
+                    512,
+                    "round {round}"
+                );
+            }
+            check_pressure(t);
+            for chunk in 0..8 {
+                HostUser::store(512, &[0; 512]).unwrap();
+                assert_eq!(t.syscall(63, [reader, 512, 512, 0, 0, 0]), 512);
+                USER.with_borrow(|b| assert_eq!(&b[512..], &[1 + round * 8 + chunk; 512]));
+            }
+            // Leave data queued so close must reclaim a page independently of read.
+            HostUser::store(512, &[0xff]).unwrap();
+            assert_eq!(t.syscall(64, [writer, 512, 1, 0, 0, 0]), 1);
+            t.close(writer as isize);
+            t.close(reader as isize);
+        }
+        check_pressure(t);
+        for pos in [0, room - 512] {
+            HostUser::store(512, &[0xff; 512]).unwrap();
+            assert_eq!(t.syscall(67, [fill, 512, 512, pos, 0, 0]), 512);
+            USER.with_borrow(|b| assert_eq!(&b[512..], &[0; 512]));
+        }
+        assert_eq!(t.syscall(46, [fill, 0, 0, 0, 0, 0]), 0);
+        t.close(fill as isize);
+        assert_eq!(t.read("/tmp/cg/a/memory.current"), "0\n");
+        assert_eq!(t.read("/tmp/cg/a/memory.stat"), "anon 0\nfile 0\n");
+    });
+}
