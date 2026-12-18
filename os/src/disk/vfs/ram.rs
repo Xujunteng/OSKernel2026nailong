@@ -795,15 +795,15 @@ impl Ram {
 
     pub(super) fn memory(&self) -> super::memory::MemoryPages {
         let used = self.pool.used;
-        // RV counts borrowed frames in its VM provider. LA's image
-        // allocator is separate, so include lendable and lent pages here.
+        // The RV VM already counts loans. On LA this is the only place
+        // accounting for the shared high bank. Do not count borrowed slots
+        // again, or mistake the VFS slot cap for the physical RAM limit.
+        let (total, free) = (RESERVED_PAGES, self.pool.reserved_free());
         #[cfg(target_arch = "loongarch64")]
         let (total, free) = {
-            let free = self.pool.available();
-            (used + free, free)
+            let (pages, available) = crate::la_user_cpu::image_pool::high_ram_pages();
+            (total + pages, free + available)
         };
-        #[cfg(not(target_arch = "loongarch64"))]
-        let (total, free) = (RESERVED_PAGES, self.pool.reserved_free());
         super::memory::MemoryPages {
             total,
             free,

@@ -143,6 +143,15 @@ impl Pool {
 
 static mut POOL: Pool = Pool::EMPTY;
 
+/// Count the validated bank once, independently of the file slot limit.
+/// Images, file pages and private VM loans all occupy bits in this pool.
+/// A missing or untrusted FDT leaves both counters at zero.
+pub(crate) fn high_ram_pages() -> (usize, usize) {
+    // SAFETY: only the boot hart changes the pool with user execution stopped.
+    let pool = unsafe { &*core::ptr::addr_of!(POOL) };
+    (pool.pages, pool.free)
+}
+
 // The VFS holds these loans until the last file/cache reference is gone.
 // SAFETY: the sole hart never runs VFS code while editing image extents.
 pub(crate) fn available_file_pages() -> usize {
