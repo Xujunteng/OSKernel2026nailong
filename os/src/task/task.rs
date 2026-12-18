@@ -287,7 +287,7 @@ impl TaskControlBlock {
     pub(crate) fn clone_vm(self: &Arc<Self>, thread: bool) -> Result<Arc<Self>, isize> {
         let mut parent = self.inner_exclusive_access();
         let pid = Arc::new(try_pid_alloc()?);
-        let space = parent.memory_set.share_for_thread(pid.0)?;
+        let space = parent.memory_set.share_for_thread(pid.mapping_slot())?;
         let child = self.child_task(&parent, pid, space, thread);
         if !thread {
             parent.children.push(Arc::clone(&child));
