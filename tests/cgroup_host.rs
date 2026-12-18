@@ -618,6 +618,37 @@ fn mount_and_cgroup_namespaces_have_independent_proc_views_and_lifetimes() {
 }
 
 #[test]
+fn private_job_mounts_survive_the_leader_and_release_the_controller_on_last_exit() {
+    run(|t| {
+        t.mkdir("/tmp/owned");
+        t.mkdir("/tmp/common");
+        assert_eq!(t.mount("/tmp/common", "tmpfs", ""), 0);
+        assert_eq!(t.write("/tmp/common/data", "shared"), 6);
+        let baseline = t.v.mount_resources();
+        for _ in 0..24 {
+            t.v.clone_process_files(11, 11, 12, false, false, false, true)
+                .unwrap();
+            t.v.select_process(12).unwrap();
+            assert_eq!(t.mount("/tmp/owned", "cgroup", "memory"), 0);
+            t.v.fork_process(12, 13).unwrap();
+            t.v.exit_process(12);
+            t.v.select_process(11).unwrap();
+            assert!(!t.read("/proc/mounts").contains(" /tmp/owned "));
+            t.v.select_process(13).unwrap();
+            assert!(t.read("/proc/mounts").contains(" /tmp/owned cgroup "));
+            assert_eq!(t.read("/tmp/common/data"), "shared");
+            t.v.exit_process(13);
+            t.v.select_process(11).unwrap();
+            assert!(!t.v.cgroup_memory_active());
+            assert_eq!(t.read("/tmp/common/data"), "shared");
+            assert_eq!(t.v.mount_resources(), baseline);
+        }
+        t.unified();
+        assert_eq!(t.read("/tmp/cg/cgroup.controllers"), "cpuset memory\n");
+    });
+}
+
+#[test]
 fn lazy_unmount_32_rounds_remount_fork_mmap_and_bind_aliases() {
     run(|t| {
         let baseline = t.v.mount_resources();
@@ -1084,5 +1115,363 @@ fn anonymous_pipe_reuses_pages_under_ram_file_pressure() {
         t.close(fill as isize);
         assert_eq!(t.read("/tmp/cg/a/memory.current"), "0\n");
         assert_eq!(t.read("/tmp/cg/a/memory.stat"), "anon 0\nfile 0\n");
+    });
+}
+
+#[test]
+fn self_propagated_move_unmount_releases_parent_peer_chain() {
+    run(|t| {
+        const MS_BIND: usize = 4096;
+        const MS_MOVE: usize = 8192;
+        const MS_REC: usize = 16384;
+        const MS_PRIVATE: usize = 1 << 18;
+        const MS_SHARED: usize = 1 << 20;
+        let baseline = t.v.mount_resources();
+        t.mkdir("/tmp/sb");
+        text(16, "/tmp/sb");
+        assert_eq!(t.syscall(40, [16, 16, 0, MS_BIND, 0, 0]), 0);
+        assert_eq!(t.syscall(40, [0, 16, 0, MS_PRIVATE, 0, 0]), 0);
+        t.mkdir("/tmp/sb/d1");
+        t.mkdir("/tmp/sb/d1/a");
+        t.mkdir("/tmp/sb/p1");
+        t.mkdir("/tmp/sb/p2");
+        text(16, "/tmp/sb/d1");
+        text(48, "/tmp/sb/p1");
+        assert_eq!(t.syscall(40, [16, 48, 0, MS_BIND, 0, 0]), 0);
+        assert_eq!(t.syscall(40, [0, 48, 0, MS_SHARED | MS_REC, 0, 0]), 0);
+        text(80, "/tmp/sb/p2");
+        assert_eq!(t.syscall(40, [48, 80, 0, MS_BIND, 0, 0]), 0);
+        // Move p1 onto p2/a -> propagates to p2/a/a (parent/child peer chain).
+        text(112, "/tmp/sb/p2/a");
+        assert_eq!(t.syscall(40, [48, 112, 0, MS_MOVE, 0, 0]), 0);
+        // Unmounting p2/a/a must also release its parent peer p2/a.
+        text(144, "/tmp/sb/p2/a/a");
+        assert_eq!(t.syscall(39, [144, 0, 0, 0, 0, 0]), 0);
+        // Now p2 and sb must unmount cleanly with zero leftover mounts.
+        assert_eq!(t.syscall(39, [80, 0, 0, 0, 0, 0]), 0);
+        text(16, "/tmp/sb");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(t.v.mount_resources(), baseline);
+    });
+}
+
+#[test]
+fn sparse_loop_reservation_and_raw_zero_writes_do_not_allocate_file_pages() {
+    // As on the runners, enable the logical fallocate budget. Serialize the
+    // shared RAM store with the host suite's normal lock.
+    static VM: std::sync::Mutex<vfs::FileState> = std::sync::Mutex::new(
+        vfs::FileState::new(&super::RAM).with_vm_memory(vfs::memory::MemoryPages::default),
+    );
+    let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = VM.lock().unwrap_or_else(|e| e.into_inner());
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    state
+        .start_rv_case(&mut fs, 2, None, || None, None, None)
+        .unwrap();
+    state.select_process(11).unwrap();
+    let mut t = Test { v: &mut state, fs };
+    t.unified();
+    assert_eq!(t.write("/tmp/cg/cgroup.subtree_control", "+memory"), 7);
+    t.mkdir("/tmp/cg/a");
+    assert_eq!(t.write("/tmp/cg/a/cgroup.procs", "0"), 1);
+    t.v.cgroup_set_memory(11, 0, 0);
+    t.v.mark_proc_fresh();
+    let free = t.v.memory().free;
+    let backing = usize::try_from(t.open("/tmp/spare", 0o102)).unwrap();
+    let size = 300 << 20;
+    assert_eq!(t.syscall(47, [backing, 0, 0, size, 0, 0]), 0);
+    let dev = usize::try_from(t.open("/dev/loop0", 2)).unwrap();
+    assert_eq!(t.syscall(29, [dev, 0x4c00, backing, 0, 0, 0]), 0);
+    HostUser::store(256, &[0; 512]).unwrap();
+    for offset in (size - 4096..size).step_by(512) {
+        assert_eq!(t.syscall(68, [dev, 256, 512, offset, 0, 0]), 512);
+    }
+    assert_eq!(t.v.memory().free, free);
+    assert_eq!(t.read("/tmp/cg/a/memory.current"), "0\n");
+    assert_eq!(t.syscall(29, [dev, 0x4c01, 0, 0, 0, 0]), 0);
+    t.close(dev as isize);
+    t.close(backing as isize);
+}
+
+fn check_loop_file_pages(kind: &str, image: &[u8]) {
+    run(|t| {
+        t.v.start_rv_case(&mut t.fs, 2, None, || None, None, None)
+            .unwrap();
+        t.v.select_process(11).unwrap();
+        let backing = usize::try_from(t.open("/tmp/image", 0o102)).unwrap();
+        assert_eq!(t.syscall(46, [backing, image.len(), 0, 0, 0, 0]), 0);
+        for (sector, bytes) in image.chunks_exact(512).enumerate() {
+            if bytes.iter().any(|&b| b != 0) {
+                HostUser::store(256, bytes).unwrap();
+                assert_eq!(t.syscall(68, [backing, 256, 512, sector * 512, 0, 0]), 512);
+            }
+        }
+        let dev = usize::try_from(t.open("/dev/loop0", 2)).unwrap();
+        assert_eq!(t.syscall(29, [dev, 0x4c00, backing, 0, 0, 0]), 0);
+        t.close(dev as isize);
+        t.mkdir("/tmp/vol");
+        text(16, "/dev/loop0");
+        text(64, "/tmp/vol");
+        text(128, kind);
+        assert_eq!(t.syscall(40, [16, 64, 128, 0, 0, 0]), 0);
+        t.unified();
+        assert_eq!(t.write("/tmp/cg/cgroup.subtree_control", "+memory"), 7);
+        t.mkdir("/tmp/cg/p");
+        assert_eq!(t.write("/tmp/cg/p/cgroup.subtree_control", "+memory"), 7);
+        t.mkdir("/tmp/cg/p/a");
+        t.mkdir("/tmp/cg/b");
+        assert_eq!(t.write("/tmp/cg/p/a/cgroup.procs", "0"), 1);
+        t.v.cgroup_set_memory(11, 0, 0);
+        t.v.mark_proc_fresh();
+        let file = usize::try_from(t.open("/tmp/vol/payload", 0o102)).unwrap();
+        // Extending the file and zeroing a new cluster are not file writes.
+        assert_eq!(t.syscall(46, [file, 12288, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/cg/p/a/memory.current"), "0\n");
+        let clean = |t: &Test<'_>| {
+            let m = t.v.memory();
+            m.cached - m.shared
+        };
+        assert_eq!(clean(t), 0);
+        let write_page = |t: &mut Test<'_>, pos| {
+            HostUser::store(256, &[0; 512]).unwrap();
+            for off in (pos..pos + 4096).step_by(512) {
+                assert_eq!(t.syscall(68, [file, 256, 512, off, 0, 0]), 512);
+            }
+        };
+        if kind == "vfat" {
+            // In this synthetic volume cluster 2 is the root. Cluster 3
+            // starts the file. Repopulate the cache before each alias write.
+            let pos = (32 + 512 + 1) * 512;
+            let alias = usize::try_from(t.open("/dev/loop1", 2)).unwrap();
+            assert_eq!(t.syscall(29, [alias, 0x4c00, backing, 0, 0, 0]), 0);
+            let check_byte = |t: &mut Test<'_>, expected| {
+                assert_eq!(t.syscall(67, [file, 256, 1, 0, 0, 0]), 1);
+                USER.with_borrow(|user| assert_eq!(user[256], expected));
+            };
+            for (fd, byte) in [(alias, 0x31), (backing, 0x32)] {
+                write_page(t, 0);
+                assert_eq!(clean(t), 1);
+                check_byte(t, 0);
+                HostUser::store(256, &[byte]).unwrap();
+                assert_eq!(t.syscall(68, [fd, 256, 1, pos, 0, 0]), 1);
+                assert_eq!(clean(t), 0);
+                check_byte(t, byte);
+            }
+            write_page(t, 0);
+            let map = t.v.map_source(&mut t.fs, backing, true, true).unwrap();
+            assert_eq!(clean(t), 0);
+            let pin = map.pin_page(pos & !4095, |_, _, _| unreachable!()).unwrap();
+            write_page(t, 0);
+            assert_eq!(clean(t), 0);
+            // SAFETY: the test holds the shared workspace lock and a live pin.
+            unsafe { (pin.address() as *mut u8).add(pos % 4096).write(0x33) };
+            check_byte(t, 0x33);
+            map.release_page(pin);
+            t.v.release_mapping(&map);
+            t.close(alias as isize);
+        }
+        let before = t.v.memory();
+        write_page(t, 8192);
+        write_page(t, 0);
+        let after = t.v.memory();
+        assert_eq!(clean(t), 2);
+        assert_eq!(before.free - after.free, after.shared - before.shared + 2);
+        assert_eq!(t.read("/tmp/cg/p/a/memory.current"), "8192\n");
+        assert_eq!(t.read("/tmp/cg/p/a/memory.stat"), "anon 0\nfile 8192\n");
+        assert_eq!(t.write("/tmp/cg/b/cgroup.procs", "0"), 1);
+        write_page(t, 0);
+        write_page(t, 4096);
+        assert_eq!(t.read("/tmp/cg/p/a/memory.current"), "8192\n");
+        assert_eq!(t.read("/tmp/cg/b/memory.current"), "4096\n");
+        assert_eq!(t.rmdir("/tmp/cg/p/a"), 0);
+        t.mkdir("/tmp/cg/p/a");
+        assert_eq!(t.read("/tmp/cg/p/a/memory.current"), "0\n");
+        assert_eq!(t.read("/tmp/cg/p/memory.current"), "8192\n");
+        assert_eq!(t.syscall(46, [file, 512, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/cg/p/memory.current"), "4096\n");
+        assert_eq!(t.read("/tmp/cg/b/memory.current"), "0\n");
+        t.close(file as isize);
+        text(16, "/tmp/vol/payload");
+        assert_eq!(t.syscall(35, [CWD, 16, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/cg/p/memory.current"), "0\n");
+        assert_eq!(clean(t), 0);
+        assert_eq!(t.write("/tmp/vol/another", "new"), 3);
+        assert_eq!(t.read("/tmp/cg/b/memory.current"), "4096\n");
+        text(16, "/tmp/vol");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/cg/b/memory.current"), "0\n");
+        assert_eq!(clean(t), 0);
+        t.close(backing as isize);
+    });
+}
+
+#[test]
+fn vfat_zero_pages_follow_first_writer_and_are_reclaimed() {
+    check_loop_file_pages("vfat", &super::fat_image().0);
+}
+
+#[test]
+fn ext2_zero_pages_follow_first_writer_and_are_reclaimed() {
+    let path = std::env::temp_dir().join(format!("ext2-loop-{}.img", std::process::id()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    file.set_len(4 << 20).unwrap();
+    assert!(
+        std::process::Command::new("/usr/sbin/mke2fs")
+            .args(["-t", "ext2", "-b", "1024", "-q", "-F"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let image = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    check_loop_file_pages("ext2", &image);
+}
+
+#[test]
+fn child_joins_only_a_delegated_unified_directory_before_first_run() {
+    run(|t| {
+        t.unified();
+        t.mkdir("/tmp/cg/sub");
+        t.mkdir("/tmp/old");
+        assert_eq!(t.mount("/tmp/old", "cgroup", "none,name=jobs"), 0);
+        let dir = t.open("/tmp/cg/sub", 0x200000);
+        let old = t.open("/tmp/old", 0);
+        let file = t.open("/tmp/cg/sub/cgroup.procs", 0);
+        assert!(dir >= 3 && old >= 3 && file >= 3);
+        let mut nobody = Credentials::ROOT;
+        nobody.uid.fs = 65534;
+        nobody.uid.effective = 65534;
+        nobody.effective = 0;
+        for (fd, who, err) in [
+            (-1, Credentials::ROOT, -9),
+            (file, Credentials::ROOT, -9),
+            (old, Credentials::ROOT, -95),
+            (dir, nobody, -13),
+        ] {
+            t.v.fork_process(11, 12).unwrap();
+            assert_eq!(t.v.cgroup_move_child(12, fd as usize, who), Err(err));
+            t.v.exit_process(12);
+            t.v.select_task(11, 11).unwrap();
+            assert_eq!(t.read("/tmp/cg/sub/cgroup.procs"), "");
+            assert_eq!(t.read("/tmp/cg/cgroup.procs"), "11\n");
+        }
+        t.v.fork_process(11, 12).unwrap();
+        t.v.cgroup_move_child(12, dir as usize, Credentials::ROOT)
+            .unwrap();
+        assert_eq!(t.read("/tmp/cg/sub/cgroup.procs"), "12\n");
+        assert_eq!(t.read("/tmp/cg/cgroup.procs"), "11\n");
+        t.v.exit_process(12);
+        t.v.select_task(11, 11).unwrap();
+        assert_eq!(t.read("/tmp/cg/sub/cgroup.procs"), "");
+        for fd in [dir, old, file] {
+            t.close(fd);
+        }
+        assert_eq!(t.rmdir("/tmp/cg/sub"), 0);
+    });
+}
+
+#[test]
+fn supervised_scratch_survives_parent_and_reclaims_abandoned_loop_on_last_exit() {
+    static VM: std::sync::Mutex<vfs::FileState> = std::sync::Mutex::new(
+        vfs::FileState::new(&super::RAM).with_vm_memory(vfs::memory::MemoryPages::default),
+    );
+    let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = VM.lock().unwrap_or_else(|e| e.into_inner());
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    state
+        .start_rv_case(&mut fs, 2, None, || None, None, None)
+        .unwrap();
+    state.select_process(11).unwrap();
+    let mut t = Test { v: &mut state, fs };
+    let big = 300 << 20;
+    let keep = t.open("/tmp/keep", 0o102);
+    assert!(keep >= 3);
+    t.close(keep);
+    for round in 0..5 {
+        t.v.clone_process_files(11, 11, 12, false, false, false, true)
+            .unwrap();
+        t.v.begin_scratch(12);
+        t.v.select_process(12).unwrap();
+        assert_eq!(t.v.take_scratch(true).as_deref(), Some("TMPDIR=/tmp/jc"));
+        assert!(t.v.take_scratch(true).is_none());
+        t.mkdir("/tmp/jc/data");
+        let fd = t.open("/tmp/jc/data/image", 0o102);
+        assert!(fd >= 3);
+        assert_eq!(
+            t.syscall(47, [fd as usize, 0, 0, big, 0, 0]),
+            0,
+            "round {round}"
+        );
+        let dev = t.open("/dev/loop0", 2);
+        assert!(dev >= 3);
+        assert_eq!(
+            t.syscall(29, [dev as usize, 0x4c00, fd as usize, 0, 0, 0]),
+            0
+        );
+        t.close(fd);
+        t.close(dev);
+        t.v.fork_process(12, 13).unwrap();
+        t.v.exit_process(12);
+        t.v.select_process(13).unwrap();
+        let held = t.open("/tmp/jc/data/image", 0);
+        assert!(held >= 3);
+        let check = t.open("/dev/loop0", 2);
+        assert_eq!(t.syscall(29, [check as usize, 0x4c05, 256, 0, 0, 0]), 0);
+        t.v.exit_process(13);
+        t.v.select_process(11).unwrap();
+        assert_eq!(t.open("/tmp/jc", 0), -2);
+        let check = t.open("/dev/loop0", 2);
+        assert_eq!(t.syscall(29, [check as usize, 0x4c05, 256, 0, 0, 0]), -6);
+        t.close(check);
+    }
+    assert!(t.open("/tmp/keep", 0) >= 3);
+}
+
+#[test]
+fn job_temp_does_not_adopt_existing_or_reused_paths() {
+    run(|t| {
+        t.mkdir("/tmp/jc");
+        t.v.fork_process(11, 12).unwrap();
+        t.v.begin_scratch(12);
+        t.v.select_process(12).unwrap();
+        assert!(t.v.take_scratch(true).is_none());
+        t.v.exit_process(12);
+        t.v.select_process(11).unwrap();
+        assert_eq!(t.rmdir("/tmp/jc"), 0);
+        t.v.fork_process(11, 12).unwrap();
+        t.v.begin_scratch(12);
+        t.v.select_process(12).unwrap();
+        assert!(t.v.take_scratch(true).is_some());
+        assert_eq!(t.rmdir("/tmp/jc"), 0);
+        t.mkdir("/tmp/jc");
+        let f = t.open("/tmp/jc/survives", 0o102);
+        assert!(f >= 3);
+        t.close(f);
+        t.v.exit_process(12);
+        t.v.select_process(11).unwrap();
+        assert!(t.open("/tmp/jc/survives", 0) >= 3);
+    });
+}
+
+#[test]
+fn moving_an_existing_tree_into_scratch_does_not_transfer_ownership() {
+    run(|t| {
+        t.mkdir("/tmp/before");
+        let fd = t.open("/tmp/before/data", 0o102);
+        assert!(fd >= 3);
+        t.close(fd);
+        t.v.fork_process(11, 12).unwrap();
+        t.v.begin_scratch(12);
+        t.v.select_process(12).unwrap();
+        assert!(t.v.take_scratch(true).is_some());
+        text(16, "/tmp/before");
+        text(128, "/tmp/jc/moved");
+        assert_eq!(t.syscall(276, [CWD, 16, CWD, 128, 0, 0]), 0);
+        t.v.exit_process(12);
+        t.v.select_process(11).unwrap();
+        assert!(t.open("/tmp/jc/moved/data", 0) >= 3);
     });
 }

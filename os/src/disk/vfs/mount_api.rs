@@ -63,6 +63,7 @@ impl FileState {
         let fd = self.path_descriptor::<U>(path, name, cloexec)?;
         self.instances.push(instance);
         self.next_mount_id = next;
+        self.refresh_mount_index();
         Ok(fd)
     }
 

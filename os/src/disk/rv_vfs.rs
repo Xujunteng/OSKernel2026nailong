@@ -38,6 +38,7 @@ struct DiskView;
 impl ReadAt for DiskView {
     fn drop_read_cache(&mut self) {
         crate::mm::select_exec_text(None);
+        crate::task::disk_suite::clear_exec_cache();
         if let Some(disk) = DISK.exclusive_access().as_mut() {
             disk.drop_read_cache();
         }
@@ -609,6 +610,17 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     }
 }
 
+#[cfg(feature = "ltp-job-groups")]
+pub(crate) fn begin_scratch(pid: usize) {
+    FILES.exclusive_access().begin_scratch(pid);
+}
+#[cfg(feature = "ltp-job-groups")]
+pub(crate) fn take_scratch(allow: bool) -> Option<alloc::string::String> {
+    with_process_files(|files| Ok(files.take_scratch(allow)))
+        .ok()
+        .flatten()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn clone_files(
     parent_tgid: usize,
@@ -617,7 +629,7 @@ pub(crate) fn clone_files(
     thread: bool,
     share_files: bool,
     share_fs: bool,
-    (new_net, new_cgroup, new_mnt): (bool, bool, bool),
+    (new_net, new_cgroup, new_mnt, into): (bool, bool, bool, Option<usize>),
 ) -> Result<(), isize> {
     let mut files = FILES.exclusive_access();
     if thread {
@@ -639,7 +651,18 @@ pub(crate) fn clone_files(
             new_net,
             new_mnt,
         )?;
-        if new_cgroup && let Err(e) = files.cgroup_new_namespace(child_tid) {
+        let mut prepare = || -> Result<(), isize> {
+            if let Some(fd) = into {
+                let caller = crate::task::current_task().ok_or(-3isize)?;
+                let credentials = *caller.credentials.exclusive_access();
+                files.cgroup_move_child(child_tid, fd, credentials)?;
+            }
+            if new_cgroup {
+                files.cgroup_new_namespace(child_tid)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = prepare() {
             files.exit_process(child_tid);
             files.select_task(parent_tgid, parent_tid)?;
             return Err(e);
@@ -684,6 +707,15 @@ pub(crate) fn load_exec_at(
     cached: &mut Option<(u32, usize)>,
 ) -> Result<(usize, super::vfs::ExecIdentity), isize> {
     with_files(|files, fs| files.load_exec_at(fs, at, path, output, cached))
+}
+
+pub(crate) fn load_exec_cached(
+    at: (usize, usize),
+    path: &str,
+    buffer: &mut [u8],
+    cache: &mut crate::linux_exec::ExecBufferCache,
+) -> Result<crate::linux_exec::CachedExec<usize, super::vfs::ExecIdentity>, isize> {
+    with_files(|files, fs| files.load_exec_cached(fs, at, path, buffer, cache))
 }
 
 pub(crate) fn exec_identity(path: &str) -> Result<super::vfs::ExecIdentity, isize> {

@@ -765,6 +765,9 @@ impl Mount {
             Ok(())
         })();
         self.check_io(result)?;
+        if let Some(cache) = self.cache {
+            cache.truncate(inode, 0);
+        }
         if !keep_clusters {
             self.nodes[(inode - FIRST) as usize] = Node::EMPTY;
         }
@@ -826,6 +829,9 @@ impl Mount {
                 let dst = self.node(target)?;
                 volume.delete_entry(disk, new_dir.cluster, dst.key)?;
                 self.free_chain(disk, volume, dst.cluster)?;
+                if let Some(cache) = self.cache {
+                    cache.truncate(target, 0);
+                }
                 self.nodes[(target - FIRST) as usize] = Node::EMPTY;
             }
             let mut encoded = build_dir_entries(volume, disk, new_dir.cluster, new_name, attr)?;
@@ -1078,6 +1084,13 @@ impl Mount {
             }
             volume.update_entry(disk, node)
         })();
+        if let Some(cache) = self.cache {
+            match (result, write) {
+                (Ok(()), Some((offset, data))) => cache.write(inode, offset, data),
+                (Ok(()), None) => cache.truncate(inode, u64::from(size)),
+                (Err(_), _) => cache.truncate(inode, 0),
+            }
+        }
         self.check_io(result)?;
         self.nodes[(inode - FIRST) as usize] = node;
         Ok(())

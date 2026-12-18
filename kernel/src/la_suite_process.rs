@@ -253,90 +253,80 @@ impl Task {
         // active task or EXEC_INPUT, and no input slice survives this call.
         let input = unsafe { &mut *addr_of_mut!(EXEC_INPUT) };
         let at = input.capture_call(id, args, UserMemory::load, UserMemory::read_c_string)?;
+        #[cfg(feature = "ltp-job-groups")]
+        input.default_tmpdir(|allow| fs.descriptors.take_scratch(allow));
         input.with_vectors(|path, argv, envp| {
             let filename = crate::linux_exec::exec_name(at.0, path);
-            // Keep a large immutable main program hot when a small helper
-            // alternates with it. Use only the unused tail for the helper
-            // and its interpreter. EFBIG before commit retries with the
-            // original full buffer, including full script resolution.
-            const SMALL: usize = 256 * 1024;
-            let offset = fs.cached_exec.map_or(0, |(_, n)| n);
-            let try_tail = offset > SMALL && offset + SMALL <= fs.elf_buffer.len();
-            let mut attempt = |start: usize| {
-                let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
-                let mut temporary = None;
-                let (buffer, cached) = if start == 0 {
-                    (&mut *fs.elf_buffer, &mut fs.cached_exec)
-                } else {
-                    (&mut fs.elf_buffer[start..start + SMALL], &mut temporary)
-                };
-                let (exe, identity) =
-                    headers.resolve_at(at, path, &filename, buffer, |dir, name, output| {
-                        fs.descriptors
-                            .load_exec_at(fs.disk, dir, name, output, cached)
-                    })?;
-                let key = *cached;
-                exe.with_argv(argv, |argv| {
-                    // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
-                    // validates everything before touching the stopped task's pages.
-                    let mut interpreter = None;
-                    let files = fs.descriptors.prepare_exec_files()?;
-                    let mut loader_key = None;
-                    let program =
-                        fs.load_program(start, exe.size, &mut interpreter, &mut loader_key)?;
-                    let user = image_pool::exec(
-                        vm,
-                        &filename,
-                        argv,
-                        envp,
-                        stack_limit,
-                        image_pool::ImageKeys {
-                            main: key,
-                            loader: loader_key,
-                        },
-                        program,
-                    )?;
-                    // Commit to the new image only after the path, ELF and initial
-                    // stack are valid. The current slot and parent/child IDs survive.
-                    if self.vm == vm {
-                        suite_vm::exit(space, fs.descriptors);
-                    } else {
-                        // Select the new empty layout before start_image sets its
-                        // page limit. Never reset the still-shared old layout.
-                        ACTIVE_GROUP.store(vm, Ordering::Relaxed);
-                        suite_vm::select(vm, space);
-                        self.vm = vm;
-                    }
-                    self.mapping = user.mapping;
-                    activate_image(space, self.mapping, Some(user.sp));
-                    fs.descriptors.set_exec_identity(identity, interpreter);
-                    fs.descriptors.commit_exec_files(files);
+            let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
+            let (start, exe, identity, key) = headers.resolve_at_cached(
+                at,
+                path,
+                &filename,
+                fs.elf_buffer,
+                |dir, name, buf| {
                     fs.descriptors
-                        .proc_exec(slot, &filename, argv.iter().copied());
-                    self.context = Context::new(user.entry, user.sp);
-                    self.socket_wait = None;
-                    self.unix_wait = None;
-                    self.receive_batch = None;
-                    self.credentials.after_exec();
-                    self.dumpable = self.credentials.normal_dumpability();
-                    fs.descriptors.credentials = self.credentials;
-                    self.execed = true;
-                    self.handoff_signal = None;
-                    self.handoff_frame = None;
-                    trace_process(format_args!(
-                        "exec pid={} parent={} path={:?}",
-                        self.id.pid, self.id.parent_pid, exe.path
-                    ));
-                    Ok((identity.image_key(), exe.path != filename))
-                })
-            };
-            if try_tail {
-                match attempt(offset) {
-                    Err(-27) => {}
-                    result => return result,
+                        .load_exec_cached(fs.disk, dir, name, buf, &mut fs.exec_cache)
+                },
+            )?;
+            let scratch_off = (fs.exec_cache.used().max(start + exe.size) + 15) & !15;
+            exe.with_argv(argv, |argv| {
+                // SAFETY: path/argv/envp now reside in kernel RAM. prepare_exec
+                // validates everything before touching the stopped task's pages.
+                let mut interpreter = None;
+                let files = fs.descriptors.prepare_exec_files()?;
+                let mut loader_key = None;
+                let program = fs.load_program(
+                    start,
+                    exe.size,
+                    scratch_off,
+                    &mut interpreter,
+                    &mut loader_key,
+                )?;
+                let user = image_pool::exec(
+                    vm,
+                    &filename,
+                    argv,
+                    envp,
+                    stack_limit,
+                    image_pool::ImageKeys {
+                        main: key,
+                        loader: loader_key,
+                    },
+                    program,
+                )?;
+                // Commit to the new image only after the path, ELF and initial
+                // stack are valid. The current slot and parent/child IDs survive.
+                if self.vm == vm {
+                    suite_vm::exit(space, fs.descriptors);
+                } else {
+                    // Select the new empty layout before start_image sets its
+                    // page limit. Never reset the still-shared old layout.
+                    ACTIVE_GROUP.store(vm, Ordering::Relaxed);
+                    suite_vm::select(vm, space);
+                    self.vm = vm;
                 }
-            }
-            attempt(0)
+                self.mapping = user.mapping;
+                activate_image(space, self.mapping, Some(user.sp));
+                fs.descriptors.set_exec_identity(identity, interpreter);
+                fs.descriptors.commit_exec_files(files);
+                fs.descriptors
+                    .proc_exec(slot, &filename, argv.iter().copied());
+                self.context = Context::new(user.entry, user.sp);
+                self.socket_wait = None;
+                self.unix_wait = None;
+                self.receive_batch = None;
+                self.credentials.after_exec();
+                self.dumpable = self.credentials.normal_dumpability();
+                fs.descriptors.credentials = self.credentials;
+                self.execed = true;
+                self.handoff_signal = None;
+                self.handoff_frame = None;
+                trace_process(format_args!(
+                    "exec pid={} parent={} path={:?}",
+                    self.id.pid, self.id.parent_pid, exe.path
+                ));
+                Ok((identity.image_key(), exe.path != filename))
+            })
         })
     }
 }
@@ -996,10 +986,22 @@ impl<'a> Tasks<'a> {
 
     fn fork(
         &mut self,
+        id: usize,
         args: [usize; 6],
         next_pid: &mut usize,
         fs: &mut crate::vfs::FileState,
     ) -> Result<usize, isize> {
+        let (args, into) = if id == 435 {
+            let (mut raw, into) =
+                crate::linux_process_abi::decode_clone3(args, UserMemory::load, |addr, len| {
+                    UserMemory::check(addr, len, true)
+                })?;
+            // LoongArch legacy clone puts child_tid before tls.
+            raw.swap(3, 4);
+            (raw, into)
+        } else {
+            (args, None)
+        };
         const CLONE_PARENT: usize = 0x8000;
         const CLONE_FILES: usize = 0x400;
         const THREAD: usize = 0x100 | 0x800 | 0x10000;
@@ -1094,6 +1096,12 @@ impl<'a> Tasks<'a> {
         let parent_tid = self.slots[self.active].id.pid;
         let share_files = args[0] & CLONE_FILES != 0;
         let share_fs = args[0] & CLONE_FS != 0;
+        // Use the same supervisor boundary as process groups. Nested forks
+        // inherit the job's mounts, even after the job leader has exited.
+        #[cfg(feature = "ltp-job-groups")]
+        let starts_job = !thread && self.target_budget.starts_job(parent);
+        #[cfg(feature = "ltp-job-groups")]
+        let new_mnt = new_mnt || (starts_job && !share_fs);
         let parent_vm = self.slots[group].vm;
         let vm = if thread || shared || vfork {
             parent_vm
@@ -1138,6 +1146,9 @@ impl<'a> Tasks<'a> {
             fs.proc_fork(group, child);
         }
         let mut prepare = || -> Result<(), isize> {
+            if let Some(fd) = into {
+                fs.cgroup_move_child(pid, fd, self.slots[self.active].credentials)?;
+            }
             if new_cgroup {
                 fs.cgroup_new_namespace(pid)?;
             }
@@ -1192,7 +1203,8 @@ impl<'a> Tasks<'a> {
         task.sid = self.slots[group].sid;
         task.pgid = self.slots[group].pgid;
         #[cfg(feature = "ltp-job-groups")]
-        if !thread && self.target_budget.starts_job(parent) {
+        if starts_job {
+            fs.begin_scratch(pid);
             task.pgid = pid as i32;
         }
         task.execed = false;
@@ -2130,7 +2142,7 @@ pub(super) fn run(
                     task.complete_syscall(result);
                     continue;
                 }
-                220 => match tasks.fork(args, next_pid, fs.descriptors) {
+                220 | 435 => match tasks.fork(id, args, next_pid, fs.descriptors) {
                     Ok(_child) => {
                         // Slot reuse, shared mappings and new COW references.
                         tasks.parked = None;

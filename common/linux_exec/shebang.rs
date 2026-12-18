@@ -50,20 +50,35 @@ impl ScriptHeaders {
         buffer: &mut [u8],
         mut read_exec: impl FnMut(&str, &mut [u8]) -> Result<usize, isize>,
     ) -> Result<Executable<'a>, isize> {
+        self.resolve_ranges(path, buffer, |name, buf| {
+            read_exec(name, buf).map(|size| (0, size))
+        })
+        .map(|(_, exe)| exe)
+    }
+
+    pub(crate) fn resolve_ranges<'a>(
+        &'a mut self,
+        path: &'a str,
+        buffer: &mut [u8],
+        mut read_exec: impl FnMut(&str, &mut [u8]) -> Result<(usize, usize), isize>,
+    ) -> Result<(usize, Executable<'a>), isize> {
         let mut next = path;
         let mut headers = self.0.iter_mut();
         let mut prefix: [&[u8]; 2 * MAX_SCRIPTS] = [&[]; 2 * MAX_SCRIPTS];
         let mut count = 0;
         loop {
-            let size = read_exec(next, buffer)?;
-            let image = &buffer[..size];
+            let (offset, size) = read_exec(next, buffer)?;
+            let image = &buffer[offset..offset + size];
             if !image.starts_with(b"#!") {
-                return Ok(Executable {
-                    size,
-                    path: next,
-                    prefix,
-                    count,
-                });
+                return Ok((
+                    offset,
+                    Executable {
+                        size,
+                        path: next,
+                        prefix,
+                        count,
+                    },
+                ));
             }
             let saved = headers.next().ok_or(ELOOP)?;
             let len = image.len().min(HEADER_BYTES);

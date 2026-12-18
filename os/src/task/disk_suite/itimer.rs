@@ -223,11 +223,17 @@ pub(super) fn start_targets(shell: usize, seconds: u64) {
         .start(shell, timer::frequency() as u64, seconds);
 }
 
+#[cfg(feature = "ltp-job-groups")]
+pub(super) fn starts_job(parent: usize) -> bool {
+    TARGETS.exclusive_access().starts_job(parent)
+}
+
 #[cfg(feature = "ltp-target-timeout")]
 pub(super) fn fork_target(parent: usize, child: &super::TaskControlBlock) {
     #[cfg(feature = "ltp-job-groups")]
-    if TARGETS.exclusive_access().starts_job(parent) {
+    if starts_job(parent) {
         child.membership.lead_group(child.pid.clone());
+        disk::begin_scratch(child.tgid());
     }
     TARGETS.exclusive_access().fork_with_signals(
         parent,

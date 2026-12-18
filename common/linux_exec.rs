@@ -21,9 +21,144 @@ pub(crate) fn exec_name(fd: usize, path: &str) -> Cow<'_, str> {
     }
 }
 
+/// Offset in the reusable buffer, image, file identity and immutable backing key.
+pub(crate) type CachedExec<T, I> = (usize, T, I, Option<(u32, usize)>);
+
+#[derive(Clone, Copy)]
+struct ExecSlot {
+    inode: u32,
+    size: usize,
+    offset: usize,
+}
+
+/// Multi-slot read-only EXT4 binary cache packed inside the existing static
+/// ELF buffer, keeping alternating shell/helper binaries (such as busybox,
+/// tst_res and tst_ns_exec) hot without extra RAM or VirtIO re-reads.
+pub(crate) struct ExecBufferCache {
+    slots: [Option<ExecSlot>; 4],
+    used: usize,
+}
+
+impl ExecBufferCache {
+    // Keep enough tail space for dynamic linkers (PT_INTERP) and scripts.
+    const SCRATCH_RESERVE: usize = 3 * 1024 * 1024;
+    const MIN_CACHE_BYTES: usize = 16 * 1024;
+
+    pub(crate) const EMPTY: Self = Self {
+        slots: [None; 4],
+        used: 0,
+    };
+
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn seeded(initial: Option<(u32, usize)>, buf_len: usize) -> Self {
+        let mut cache = Self::EMPTY;
+        if let Some((inode, size)) = initial
+            && size >= Self::MIN_CACHE_BYTES
+            && size.saturating_add(Self::SCRATCH_RESERVE) <= buf_len
+        {
+            cache.slots[0] = Some(ExecSlot {
+                inode,
+                size,
+                offset: 0,
+            });
+            cache.used = (size + 15) & !15;
+        }
+        cache
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.slots = [None; 4];
+        self.used = 0;
+    }
+
+    pub(crate) fn used(&self) -> usize {
+        self.used
+    }
+
+    // Slots are ordered by recent use. The bytes stay in place when a
+    // program is reused, and may only belong to an immutable volume.
+    pub(crate) fn find(&mut self, inode: u32, size: usize) -> Option<usize> {
+        let index = self
+            .slots
+            .iter()
+            .position(|entry| entry.is_some_and(|slot| (slot.inode, slot.size) == (inode, size)))?;
+        self.slots[..=index].rotate_right(1);
+        self.slots[0].map(|slot| slot.offset)
+    }
+
+    fn room(&self, len: usize, limit: usize) -> Option<usize> {
+        // A slot can be at any offset. Skip each overlapping extent at
+        // most once, even if the last read changed the recency order.
+        let mut start = 0;
+        while start <= limit.checked_sub(len)? {
+            let Some(hit) = self
+                .slots
+                .iter()
+                .flatten()
+                .find(|s| s.offset < start + len && start < s.offset + s.size)
+            else {
+                return Some(start);
+            };
+            start = (hit.offset + hit.size).next_multiple_of(16);
+        }
+        None
+    }
+
+    /// Reserve space before reading. An error or a short read must not leave
+    /// a stale key for any bytes which may have been overwritten.
+    pub(crate) fn prepare_miss(
+        &mut self,
+        size: usize,
+        buf_len: usize,
+        cacheable: bool,
+    ) -> Result<(usize, bool), isize> {
+        if size > buf_len {
+            return Err(-27);
+        }
+        let aligned = size.checked_next_multiple_of(16).ok_or(-27isize)?;
+        let limit = buf_len.saturating_sub(Self::SCRATCH_RESERVE);
+        if cacheable && size >= Self::MIN_CACHE_BYTES && aligned <= limit {
+            let mut n = self.slots.iter().flatten().count();
+            while n == self.slots.len() || self.room(aligned, limit).is_none() {
+                n -= 1;
+                self.slots[n] = None;
+            }
+            self.used = self
+                .slots
+                .iter()
+                .flatten()
+                .map(|s| (s.offset + s.size).next_multiple_of(16))
+                .max()
+                .unwrap_or(0);
+            return Ok((
+                self.room(aligned, limit).expect("space after eviction"),
+                true,
+            ));
+        }
+        // Keep scripts and writable images out of the cache. Do not let
+        // cached data crowd out interpreter scratch on larger images.
+        if self.used.saturating_add(aligned) > limit {
+            self.clear();
+        }
+        Ok((self.used, false))
+    }
+
+    pub(crate) fn commit(&mut self, inode: u32, size: usize, offset: usize) {
+        debug_assert!(self.slots.last().unwrap().is_none());
+        self.slots.rotate_right(1);
+        self.slots[0] = Some(ExecSlot {
+            inode,
+            size,
+            offset,
+        });
+        self.used = self.used.max((offset + size).next_multiple_of(16));
+    }
+}
+
 impl shebang::ScriptHeaders {
     /// Only the first lookup is relative to execveat's fd. A script's
     /// interpreter uses ordinary execve lookup, including for nested scripts.
+    #[allow(dead_code)]
     pub(crate) fn resolve_at<'a, I>(
         &'a mut self,
         at: (usize, usize),
@@ -45,6 +180,33 @@ impl shebang::ScriptHeaders {
         })?;
         debug_assert!(!image.path.is_empty());
         Ok((image, identity.expect("resolved executable")))
+    }
+
+    /// Cached sibling of `resolve_at`: each lookup may hit an existing offset
+    /// in `buffer` without re-reading or evicting other cached binaries.
+    pub(crate) fn resolve_at_cached<'a, I>(
+        &'a mut self,
+        at: (usize, usize),
+        path: &str,
+        filename: &'a str,
+        buffer: &mut [u8],
+        mut load: impl FnMut((usize, usize), &str, &mut [u8]) -> Result<CachedExec<usize, I>, isize>,
+    ) -> Result<CachedExec<shebang::Executable<'a>, I>, isize> {
+        let mut identity = None;
+        let mut key = None;
+        let (offset, image) = self.resolve_ranges(filename, buffer, |name, out| {
+            let (dir, lookup) = if identity.is_none() {
+                (at, path)
+            } else {
+                (CWD, name)
+            };
+            let (off, size, id, ro_key) = load(dir, lookup, out)?;
+            identity = Some(id);
+            key = ro_key;
+            Ok((off, size))
+        })?;
+        debug_assert!(!image.path.is_empty());
+        Ok((offset, image, identity.expect("resolved executable"), key))
     }
 }
 
@@ -128,6 +290,35 @@ impl ExecInput {
         Ok(at)
     }
 
+    /// The job supervisor may supply a private temporary directory when the
+    /// initial caller left TMPDIR unset. Never displace arguments or env vars.
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    pub(crate) fn default_tmpdir(
+        &mut self,
+        take: impl FnOnce(bool) -> Option<alloc::string::String>,
+    ) {
+        let n = self.argc + self.envc;
+        let start = self.ends[n];
+        let eligible = n < MAX_STRINGS
+            && self.bytes.len() - start >= 31
+            && !(self.argc..n)
+                .any(|i| self.bytes[self.ends[i]..self.ends[i + 1]].starts_with(b"TMPDIR="));
+        let Some(item) = take(eligible) else {
+            return;
+        };
+        if !eligible {
+            return;
+        }
+        let end = start + item.len();
+        if end >= self.bytes.len() {
+            return;
+        }
+        self.bytes[start..end].copy_from_slice(item.as_bytes());
+        self.bytes[end] = 0;
+        self.envc += 1;
+        self.ends[n + 1] = end + 1;
+    }
+
     pub(crate) fn with_vectors<T>(&self, action: impl FnOnce(&str, &[&[u8]], &[&[u8]]) -> T) -> T {
         let path =
             core::str::from_utf8(&self.bytes[..self.ends[0] - 1]).expect("validated exec path");
@@ -166,6 +357,47 @@ fn copy_cstr(
 mod tests {
     use super::*;
 
+    #[test]
+    fn read_only_cache_reuses_cold_slots_without_overwriting_an_active_image() {
+        let mut cache = ExecBufferCache::EMPTY;
+        let len = ExecBufferCache::MIN_CACHE_BYTES;
+        let total = ExecBufferCache::SCRATCH_RESERVE + 4 * len;
+        for i in 0..4 {
+            let (at, store) = cache.prepare_miss(len, total, true).unwrap();
+            assert!(store);
+            assert_eq!(at, i * len);
+            cache.commit(i as u32, len, at);
+        }
+        assert_eq!(cache.find(0, len), Some(0));
+        let (at, store) = cache.prepare_miss(len - 1, total, false).unwrap();
+        assert!(!store);
+        assert_eq!(at, 0);
+        assert_eq!(cache.used(), 0);
+
+        for i in 0..4 {
+            let (at, _) = cache.prepare_miss(len, total, true).unwrap();
+            cache.commit(i, len, at);
+        }
+        assert_eq!(cache.find(0, len), Some(0));
+        let (at, store) = cache.prepare_miss(len, total, true).unwrap();
+        assert!(store);
+        assert_eq!(at, len);
+        // Simulate a failed read. The overwritten image must stay invalid.
+        assert_eq!(cache.find(1, len), None);
+        assert_eq!(cache.find(0, len), Some(0));
+        assert_eq!(cache.find(0, len + 1), None);
+        assert_eq!(cache.find(3, len), Some(3 * len));
+        let (at, store) = cache.prepare_miss(2 * len - 3, total, true).unwrap();
+        assert!(store);
+        assert_eq!(at, len);
+        cache.commit(10, 2 * len - 3, at);
+        assert_eq!(cache.find(2, len), None);
+        assert_eq!(cache.find(0, len), Some(0));
+        assert_eq!(cache.find(3, len), Some(3 * len));
+        assert_eq!(cache.used(), 4 * len);
+        assert_eq!(cache.prepare_miss(total + 1, total, true), Err(-27));
+    }
+
     // Model a readable prefix followed by an unmapped page. Count calls to
     // the string reader independently from exact-width vector loads.
     fn capture(
@@ -195,6 +427,27 @@ mod tests {
                 Ok(len)
             },
         )
+    }
+
+    #[test]
+    fn scratch_environment_is_only_a_default() {
+        let mut input = ExecInput::EMPTY;
+        input.bytes[..2].copy_from_slice(b"x\0");
+        input.ends[0] = 2;
+        input.default_tmpdir(|ok| {
+            assert!(ok);
+            Some("TMPDIR=/custom".into())
+        });
+        input.default_tmpdir(|ok| {
+            assert!(!ok);
+            None
+        });
+        input.with_vectors(|_, _, env| assert_eq!(env, &[b"TMPDIR=/custom"]));
+        input.envc = MAX_STRINGS;
+        input.default_tmpdir(|ok| {
+            assert!(!ok);
+            None
+        });
     }
 
     #[test]

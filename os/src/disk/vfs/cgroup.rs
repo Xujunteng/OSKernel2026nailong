@@ -628,6 +628,7 @@ impl FileState {
                 }
             }
         }
+        self.sync_memcg();
         Ok(())
     }
 
@@ -884,6 +885,39 @@ impl FileState {
         Ok(())
     }
 
+    /// Move a newly cloned process before it can execute user code. The
+    /// selected descriptor table and delegation root still belong to the caller.
+    pub(crate) fn cgroup_move_child(
+        &mut self,
+        child: usize,
+        fd: usize,
+        credentials: Credentials,
+    ) -> Result<()> {
+        let (slot, file) = self.open_file(fd)?;
+        let super::Object::Node(dir) = file.object else {
+            return Err(super::EBADF);
+        };
+        let dest = self.cgroups.group(dir).map_err(|_| super::EBADF)?;
+        if !dest.hierarchy.unified() {
+            return Err(-95);
+        }
+        self.check_mount_write(file.mount)?;
+        self.check_tmpfs_writable(dir)?;
+        {
+            let ram = self.ram.borrow();
+            let meta = ram.metadata(ram.child(dir, b"cgroup.procs").ok_or(ENODEV)?)?;
+            if !credentials.allows(Access::Filesystem, meta.uid, meta.gid, meta.mode, 2) {
+                return Err(EACCES);
+            }
+        }
+        let opener = Opener {
+            slot,
+            credentials,
+            unified_root: self.processes[self.active].cgroup_ns[0],
+        };
+        self.cgroup_migrate(dest, child, false, &opener)
+    }
+
     fn cgroup_migrate(
         &mut self,
         dest: Group,
@@ -982,7 +1016,23 @@ impl FileState {
                 live(task.tid).then_some(task.groups[h.slot()])
             })
             .unwrap_or(0);
-        self.ram.borrow_mut().set_current_memcg(dir);
+        // A v2 root without a delegated memory controller has no file
+        // counter. Descendants can still contribute to an enabled ancestor.
+        let mut at = dir;
+        let mut enabled = false;
+        while at != 0 {
+            let Ok(group) = self.cgroups.group(at) else {
+                break;
+            };
+            if group.available & MEMORY != 0 && (!group.hierarchy.unified() || group.parent != 0) {
+                enabled = true;
+                break;
+            }
+            at = group.parent;
+        }
+        let mut ram = self.ram.borrow_mut();
+        ram.set_current_memcg(dir);
+        ram.set_loop_cache_enabled(enabled);
     }
 
     /// Called by the runners before publishing a fresh proc snapshot.

@@ -378,6 +378,7 @@ pub(crate) struct Mount {
     groups: Vec<GroupDesc>,
     writable: bool,
     pub(super) covered: u32,
+    cache: Option<super::ram::LoopCache>,
     user_xattr: bool,
 }
 
@@ -389,6 +390,7 @@ impl Mount {
         groups: Vec::new(),
         writable: false,
         covered: 0,
+        cache: None,
         user_xattr: true,
     };
 
@@ -421,6 +423,9 @@ impl Mount {
     }
 
     pub(crate) fn reset(&mut self) {
+        if let Some(cache) = self.cache.take() {
+            cache.clear();
+        }
         self.sb = None;
         self.groups.clear();
         self.writable = false;
@@ -431,7 +436,7 @@ impl Mount {
     pub(crate) fn open(
         &mut self,
         partition: Partition,
-        disk: &mut impl ReadAt,
+        disk: &mut impl super::blocks::FileMedia,
         writable: bool,
     ) -> Result<()> {
         if partition.bytes < 2048 {
@@ -470,6 +475,7 @@ impl Mount {
             groups.push(gd);
         }
 
+        self.cache = disk.file_cache();
         self.partition = partition;
         self.sb = Some(sb);
         self.groups = groups;
@@ -721,6 +727,12 @@ impl Mount {
         let sb = self.sb.ok_or(EIO)?;
         let ino = to_ext2_ino(vfs_inode)?;
         let raw = self.read_inode(disk, ino)?;
+        if let Some(cache) = self.cache {
+            let n = (raw.size.saturating_sub(offset) as usize).min(output.len());
+            if cache.read(vfs_inode, offset, &mut output[..n]) {
+                return Ok(n);
+            }
+        }
         self.read_inode_data(disk, &raw, sb.block_size, offset, output)
     }
 

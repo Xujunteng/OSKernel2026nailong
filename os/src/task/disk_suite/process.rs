@@ -25,7 +25,23 @@ const THREAD_SHARING: usize = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
 pub(super) const MAX_CASE_TASKS: usize = (32 * 1024 * 1024) / crate::config::KERNEL_STACK_SIZE;
 const _: () = assert!(MAX_CASE_TASKS <= disk::MAX_FILE_TABLES);
 
-pub(crate) fn clone_process(args: [usize; 6]) -> isize {
+pub(crate) fn clone_process(id: usize, args: [usize; 6]) -> isize {
+    let (args, into) = if id == 435 {
+        match crate::linux_process_abi::decode_clone3(args, disk::load_user_bytes, |addr, len| {
+            translated_byte_buffer(
+                crate::task::current_user_token(),
+                addr as *const u8,
+                len,
+                UserAccess::Write,
+            )
+            .is_some()
+        }) {
+            Ok(decoded) => decoded,
+            Err(e) => return e,
+        }
+    } else {
+        (args, None)
+    };
     let [flags, stack, parent_tid, tls, child_tid, _] = args;
     // Descriptor sharing is independent of VM and thread-group membership.
     let supported = CLONE_FILES
@@ -120,6 +136,11 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
             .children
             .retain(|p| !Arc::ptr_eq(p, &child))
     };
+    // A supervised shell job owns its mounts for the lifetime of the job,
+    // including any surviving descendants. Keep explicit FS sharing intact.
+    #[cfg(feature = "ltp-job-groups")]
+    let new_mnt =
+        new_mnt || (!thread && flags & CLONE_FS == 0 && super::itimer::starts_job(parent.tgid()));
     if let Err(error) = disk::clone_files(
         parent.tgid(),
         parent.getpid(),
@@ -131,6 +152,7 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
             flags & CLONE_NEWNET != 0,
             flags & CLONE_NEWCGROUP != 0,
             new_mnt,
+            into,
         ),
     ) {
         if !thread {

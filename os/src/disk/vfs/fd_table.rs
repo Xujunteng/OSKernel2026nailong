@@ -301,6 +301,8 @@ impl FileState {
         let parent_ns = self.tasks[self.current].mnt_ns.max(1);
         if !thread {
             self.processes[process] = ProcessFiles {
+                #[cfg(any(test, feature = "ltp-job-groups"))]
+                scratch: self.processes[self.active].scratch,
                 pid: child_tid,
                 resident: None,
                 cgroup_ns: self.processes[self.active].cgroup_ns,
