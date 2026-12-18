@@ -37,6 +37,56 @@ probe'
             "$0" chmod 755 /bin/sh || exit 1
         fi
     fi
+    # Supply missing GNU-style formatted stat through BusyBox's real -c
+    # conversion. Keep native stat and the disk's programs untouched.
+    if [ -n "$new_sh" ] && [ ! -e /usr/local/bin/stat ] &&
+       [ ! -L /usr/local/bin/stat ] && ! stat --printf= / >/dev/null 2>&1 &&
+       "$0" stat -c %s / >/dev/null 2>&1; then
+        "$0" mkdir -p /usr/local/bin || exit 1
+        "$0" cat > /usr/local/bin/stat <<'STAT_APPLET' || exit 1
+#!/bin/sh
+bb=/bin/busybox
+fs= link= found= next=
+for arg do
+    if [ "$next" ]; then fmt=$arg; next=; continue; fi
+    case "$arg" in
+        --) break ;;
+        --printf=*) fmt=${arg#*=}; found=1 ;;
+        --printf) next=1; found=1 ;;
+        -f|--file-system) fs=-f ;;
+        -L|--dereference) link=-L ;;
+        -fL|-Lf) fs=-f; link=-L ;;
+        -) ;;
+        -*) exec "$bb" stat "$@" ;;
+    esac
+done
+[ "$found" ] && [ ! "$next" ] || exec "$bb" stat "$@"
+# A sentinel preserves trailing newlines in both command substitutions.
+fmt=$(printf '%b_' "$fmt") || exit 1
+end= seen= rc=0
+for arg do
+    if [ "$next" ]; then next=; continue; fi
+    if [ ! "$end" ]; then
+        case "$arg" in
+            --) end=1; continue ;;
+            --printf) next=1; continue ;;
+            -) ;;
+            -*) continue ;;
+        esac
+    fi
+    seen=1
+    if out=$("$bb" stat $fs $link -c "$fmt" -- "$arg"); then
+        printf '%s' "${out%_}" || exit 1
+    else
+        rc=1
+    fi
+done
+[ "$seen" ] || exec "$bb" stat
+exit "$rc"
+STAT_APPLET
+        "$0" chmod 755 /usr/local/bin/stat || exit 1
+        export PATH="/usr/local/bin:$PATH"
+    fi
     set -- "$0" "$1"
 fi
 if [ -n "$ltp_bin" ] && [ -d "$ltp_bin" ]; then
