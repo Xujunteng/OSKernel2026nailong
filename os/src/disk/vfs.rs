@@ -4,6 +4,9 @@
 mod blocks;
 #[path = "vfs/cgroup.rs"]
 mod cgroup;
+#[cfg(any(test, feature = "ltp-job-groups"))]
+#[path = "vfs/job_tmp.rs"]
+mod job_tmp;
 #[path = "vfs/ramdisk.rs"]
 mod ramdisk;
 use super::ext4::{self, Ext4, Metadata, ReadAt};
@@ -598,6 +601,8 @@ impl FdTable {
 
 #[derive(Clone, Copy)]
 struct ProcessFiles {
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    scratch: job_tmp::Scratch,
     pid: usize,
     net: usize,
     fs: usize,
@@ -608,6 +613,8 @@ struct ProcessFiles {
 
 impl ProcessFiles {
     const EMPTY: Self = Self {
+        #[cfg(any(test, feature = "ltp-job-groups"))]
+        scratch: job_tmp::Scratch::Inactive,
         pid: 0,
         net: 0,
         fs: 0,
@@ -1244,6 +1251,8 @@ impl FileState {
         self.release_process_tables();
         let paths = self.processes[self.active].fs;
         let mnt_ns = self.processes[self.active].mnt_ns;
+        #[cfg(any(test, feature = "ltp-job-groups"))]
+        let scratch = self.processes[self.active].scratch;
         self.processes[self.active] = ProcessFiles::EMPTY;
         self.slot_generations[self.active] =
             ((u32::from(self.slot_generations[self.active]) + 1) % procfs::FD_GENERATIONS) as u8;
@@ -1253,6 +1262,8 @@ impl FileState {
         }
         self.release_paths(paths);
         self.release_mount_ns(mnt_ns);
+        #[cfg(any(test, feature = "ltp-job-groups"))]
+        self.finish_scratch(scratch);
     }
 
     /// Resolve against this process's cwd and read the complete image without
@@ -3770,9 +3781,15 @@ impl FileState {
             }
             return;
         }
-        self.ram
-            .borrow_mut()
-            .initialize_owner(inode, self.credentials.uid.fs, gid);
+        let mut ram = self.ram.borrow_mut();
+        ram.initialize_owner(inode, self.credentials.uid.fs, gid);
+        #[cfg(any(test, feature = "ltp-job-groups"))]
+        if let job_tmp::Scratch::Directory {
+            root, generation, ..
+        } = self.processes[self.active].scratch
+        {
+            ram.stamp_scratch(inode, root, generation);
+        }
     }
 
     fn mkdir<U: User, R: ReadAt>(

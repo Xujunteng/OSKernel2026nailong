@@ -443,6 +443,8 @@ fn dentry_bucket(parent: u32, name: &[u8]) -> usize {
 }
 
 struct Node {
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    scratch_origin: Option<(u32, u32)>,
     live: bool,
     linkable: bool,
     is_memfd: bool,
@@ -471,6 +473,8 @@ struct Node {
 
 impl Node {
     const EMPTY: Self = Self {
+        #[cfg(any(test, feature = "ltp-job-groups"))]
+        scratch_origin: None,
         live: false,
         linkable: false,
         is_memfd: false,
@@ -979,6 +983,25 @@ impl Ram {
         self.adjust_parent_counts(parent, 1, i32::from(mode & 0xf000 == 0x4000));
         self.touch_times(parent, true, true, now);
         Ok(Self::inode(index))
+    }
+
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    pub(super) fn stamp_scratch(&mut self, inode: u32, root: u32, generation: u32) {
+        if self.in_subtree(root, inode)
+            && self.node_generation(root) == Ok(generation)
+            && let Ok(index) = Self::index(inode)
+        {
+            self.nodes[index].scratch_origin = Some((root, generation));
+        }
+    }
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    pub(super) fn owned_scratch(&self, inode: u32, root: u32, generation: u32) -> bool {
+        self.get(inode).is_ok_and(|n| {
+            n.scratch_origin == Some((root, generation))
+                && n.links == 1
+                && n.mappings == 0
+                && n.fs_flags == 0
+        })
     }
 
     pub(super) fn initialize_owner(&mut self, inode: u32, uid: u32, gid: u32) {
@@ -1532,6 +1555,26 @@ impl Ram {
             node.times[2] = now;
         }
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    pub(super) fn in_subtree(&self, root: u32, mut inode: u32) -> bool {
+        for _ in 0..SLOTS {
+            if root == inode {
+                return true;
+            }
+            if inode < FIRST_INODE {
+                return false;
+            }
+            let Ok(p) = self.parent(inode) else {
+                return false;
+            };
+            if p == inode {
+                return false;
+            }
+            inode = p;
+        }
+        false
     }
 
     pub(super) fn parent(&self, inode: u32) -> Result<u32> {

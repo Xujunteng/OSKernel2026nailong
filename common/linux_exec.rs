@@ -290,6 +290,35 @@ impl ExecInput {
         Ok(at)
     }
 
+    /// The job supervisor may supply a private temporary directory when the
+    /// initial caller left TMPDIR unset. Never displace arguments or env vars.
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    pub(crate) fn default_tmpdir(
+        &mut self,
+        take: impl FnOnce(bool) -> Option<alloc::string::String>,
+    ) {
+        let n = self.argc + self.envc;
+        let start = self.ends[n];
+        let eligible = n < MAX_STRINGS
+            && self.bytes.len() - start >= 31
+            && !(self.argc..n)
+                .any(|i| self.bytes[self.ends[i]..self.ends[i + 1]].starts_with(b"TMPDIR="));
+        let Some(item) = take(eligible) else {
+            return;
+        };
+        if !eligible {
+            return;
+        }
+        let end = start + item.len();
+        if end >= self.bytes.len() {
+            return;
+        }
+        self.bytes[start..end].copy_from_slice(item.as_bytes());
+        self.bytes[end] = 0;
+        self.envc += 1;
+        self.ends[n + 1] = end + 1;
+    }
+
     pub(crate) fn with_vectors<T>(&self, action: impl FnOnce(&str, &[&[u8]], &[&[u8]]) -> T) -> T {
         let path =
             core::str::from_utf8(&self.bytes[..self.ends[0] - 1]).expect("validated exec path");
@@ -398,6 +427,27 @@ mod tests {
                 Ok(len)
             },
         )
+    }
+
+    #[test]
+    fn scratch_environment_is_only_a_default() {
+        let mut input = ExecInput::EMPTY;
+        input.bytes[..2].copy_from_slice(b"x\0");
+        input.ends[0] = 2;
+        input.default_tmpdir(|ok| {
+            assert!(ok);
+            Some("TMPDIR=/custom".into())
+        });
+        input.default_tmpdir(|ok| {
+            assert!(!ok);
+            None
+        });
+        input.with_vectors(|_, _, env| assert_eq!(env, &[b"TMPDIR=/custom"]));
+        input.envc = MAX_STRINGS;
+        input.default_tmpdir(|ok| {
+            assert!(!ok);
+            None
+        });
     }
 
     #[test]

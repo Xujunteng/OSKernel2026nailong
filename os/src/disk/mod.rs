@@ -8,6 +8,8 @@ pub(crate) mod block;
 pub(crate) mod ext4;
 #[cfg(feature = "disk-suite")]
 mod rv_vfs;
+#[cfg(feature = "ltp-job-groups")]
+pub(crate) use rv_vfs::{begin_scratch, take_scratch};
 mod sector_cache;
 #[cfg(feature = "disk-suite")]
 #[path = "../../../common/linux_syslog.rs"]

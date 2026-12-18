@@ -253,6 +253,8 @@ impl Task {
         // active task or EXEC_INPUT, and no input slice survives this call.
         let input = unsafe { &mut *addr_of_mut!(EXEC_INPUT) };
         let at = input.capture_call(id, args, UserMemory::load, UserMemory::read_c_string)?;
+        #[cfg(feature = "ltp-job-groups")]
+        input.default_tmpdir(|allow| fs.descriptors.take_scratch(allow));
         input.with_vectors(|path, argv, envp| {
             let filename = crate::linux_exec::exec_name(at.0, path);
             let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
@@ -1187,6 +1189,7 @@ impl<'a> Tasks<'a> {
         task.pgid = self.slots[group].pgid;
         #[cfg(feature = "ltp-job-groups")]
         if starts_job {
+            fs.begin_scratch(pid);
             task.pgid = pid as i32;
         }
         task.execed = false;

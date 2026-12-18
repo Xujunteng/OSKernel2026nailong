@@ -227,6 +227,7 @@ pub(super) fn fork_target(parent: usize, child: &super::TaskControlBlock) {
     #[cfg(feature = "ltp-job-groups")]
     if starts_job(parent) {
         child.membership.lead_group(child.pid.clone());
+        disk::begin_scratch(child.tgid());
     }
     TARGETS.exclusive_access().fork_with_signals(
         parent,

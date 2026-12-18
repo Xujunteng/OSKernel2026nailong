@@ -143,6 +143,8 @@ pub(super) fn metadata(inode: u32) -> Option<Metadata> {
 
 #[derive(Clone, Copy)]
 struct LoopSlot {
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    scratch: super::job_tmp::Scratch,
     backing: Option<u32>,
     offset: u64,
     sizelimit: u64,
@@ -153,6 +155,8 @@ struct LoopSlot {
 
 impl LoopSlot {
     const EMPTY: Self = Self {
+        #[cfg(any(test, feature = "ltp-job-groups"))]
+        scratch: super::job_tmp::Scratch::Inactive,
         backing: None,
         offset: 0,
         sizelimit: 0,
@@ -557,6 +561,15 @@ impl FileState {
         }
         let ro = (file.flags & 3) == 0;
         let mut slot = LoopSlot {
+            #[cfg(any(test, feature = "ltp-job-groups"))]
+            scratch: match self.processes[self.active].scratch {
+                tmp @ super::job_tmp::Scratch::Directory { root, .. }
+                    if self.ram.borrow().in_subtree(root, inode) =>
+                {
+                    tmp
+                }
+                _ => super::job_tmp::Scratch::Inactive,
+            },
             backing: Some(inode),
             offset: 0,
             sizelimit: 0,
@@ -671,6 +684,34 @@ impl FileState {
             record_write(idx, (done as u64).div_ceil(512));
         }
         Ok(done)
+    }
+
+    // Never arm autoclear at initial bind: mkfs may close and reopen the fd.
+    // Request teardown only when the entire owning job has exited.
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    pub(super) fn retire_scratch_loops(&mut self, owner: super::job_tmp::Scratch, root: u32) {
+        for idx in 0..COUNT {
+            let slot = self.loops.slots[idx];
+            if slot.scratch != owner {
+                continue;
+            }
+            let Some(inode) = slot.backing else { continue };
+            if !self.ram.borrow().in_subtree(root, inode) {
+                continue;
+            }
+            let dev = FIRST + idx as u32;
+            if self.blocks.overlaps_mount(dev)
+                || self.files[..self.open_end]
+                    .iter()
+                    .flatten()
+                    .any(|file| file.device == Some(dev))
+            {
+                continue;
+            }
+            self.loops.slots[idx] = LoopSlot::EMPTY;
+            clear_stats(idx);
+            self.collect(inode);
+        }
     }
 
     pub(super) fn maybe_autoclear_loop(&mut self, dev: u32) {

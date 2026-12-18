@@ -2420,6 +2420,9 @@ impl FileState {
     }
 
     pub(super) fn mount_busy(&self, inside: impl Fn(u32) -> bool) -> bool {
+        self.mount_busy_except_loops(&inside) || self.loops.uses_any(inside)
+    }
+    pub(super) fn mount_busy_except_loops(&self, inside: impl Fn(u32) -> bool) -> bool {
         let process_inside = self
             .paths
             .iter()
@@ -2432,7 +2435,6 @@ impl FileState {
         process_inside
             || open_inside
             || self.mapping_refs.iter().any(|r| inside(r.path.inode))
-            || self.loops.uses_any(&inside)
             || self.pipes.has_fifo(&inside)
             || self.proc.keeps_image(inside)
     }

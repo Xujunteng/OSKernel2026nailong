@@ -610,6 +610,17 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     }
 }
 
+#[cfg(feature = "ltp-job-groups")]
+pub(crate) fn begin_scratch(pid: usize) {
+    FILES.exclusive_access().begin_scratch(pid);
+}
+#[cfg(feature = "ltp-job-groups")]
+pub(crate) fn take_scratch(allow: bool) -> Option<alloc::string::String> {
+    with_process_files(|files| Ok(files.take_scratch(allow)))
+        .ok()
+        .flatten()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn clone_files(
     parent_tgid: usize,

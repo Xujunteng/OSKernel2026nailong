@@ -1371,3 +1371,107 @@ fn child_joins_only_a_delegated_unified_directory_before_first_run() {
         assert_eq!(t.rmdir("/tmp/cg/sub"), 0);
     });
 }
+
+#[test]
+fn supervised_scratch_survives_parent_and_reclaims_abandoned_loop_on_last_exit() {
+    static VM: std::sync::Mutex<vfs::FileState> = std::sync::Mutex::new(
+        vfs::FileState::new(&super::RAM).with_vm_memory(vfs::memory::MemoryPages::default),
+    );
+    let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = VM.lock().unwrap_or_else(|e| e.into_inner());
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    state
+        .start_rv_case(&mut fs, 2, None, || None, None, None)
+        .unwrap();
+    state.select_process(11).unwrap();
+    let mut t = Test { v: &mut state, fs };
+    let big = 300 << 20;
+    let keep = t.open("/tmp/keep", 0o102);
+    assert!(keep >= 3);
+    t.close(keep);
+    for round in 0..5 {
+        t.v.clone_process_files(11, 11, 12, false, false, false, true)
+            .unwrap();
+        t.v.begin_scratch(12);
+        t.v.select_process(12).unwrap();
+        assert_eq!(t.v.take_scratch(true).as_deref(), Some("TMPDIR=/tmp/jc"));
+        assert!(t.v.take_scratch(true).is_none());
+        t.mkdir("/tmp/jc/data");
+        let fd = t.open("/tmp/jc/data/image", 0o102);
+        assert!(fd >= 3);
+        assert_eq!(
+            t.syscall(47, [fd as usize, 0, 0, big, 0, 0]),
+            0,
+            "round {round}"
+        );
+        let dev = t.open("/dev/loop0", 2);
+        assert!(dev >= 3);
+        assert_eq!(
+            t.syscall(29, [dev as usize, 0x4c00, fd as usize, 0, 0, 0]),
+            0
+        );
+        t.close(fd);
+        t.close(dev);
+        t.v.fork_process(12, 13).unwrap();
+        t.v.exit_process(12);
+        t.v.select_process(13).unwrap();
+        let held = t.open("/tmp/jc/data/image", 0);
+        assert!(held >= 3);
+        let check = t.open("/dev/loop0", 2);
+        assert_eq!(t.syscall(29, [check as usize, 0x4c05, 256, 0, 0, 0]), 0);
+        t.v.exit_process(13);
+        t.v.select_process(11).unwrap();
+        assert_eq!(t.open("/tmp/jc", 0), -2);
+        let check = t.open("/dev/loop0", 2);
+        assert_eq!(t.syscall(29, [check as usize, 0x4c05, 256, 0, 0, 0]), -6);
+        t.close(check);
+    }
+    assert!(t.open("/tmp/keep", 0) >= 3);
+}
+
+#[test]
+fn job_temp_does_not_adopt_existing_or_reused_paths() {
+    run(|t| {
+        t.mkdir("/tmp/jc");
+        t.v.fork_process(11, 12).unwrap();
+        t.v.begin_scratch(12);
+        t.v.select_process(12).unwrap();
+        assert!(t.v.take_scratch(true).is_none());
+        t.v.exit_process(12);
+        t.v.select_process(11).unwrap();
+        assert_eq!(t.rmdir("/tmp/jc"), 0);
+        t.v.fork_process(11, 12).unwrap();
+        t.v.begin_scratch(12);
+        t.v.select_process(12).unwrap();
+        assert!(t.v.take_scratch(true).is_some());
+        assert_eq!(t.rmdir("/tmp/jc"), 0);
+        t.mkdir("/tmp/jc");
+        let f = t.open("/tmp/jc/survives", 0o102);
+        assert!(f >= 3);
+        t.close(f);
+        t.v.exit_process(12);
+        t.v.select_process(11).unwrap();
+        assert!(t.open("/tmp/jc/survives", 0) >= 3);
+    });
+}
+
+#[test]
+fn moving_an_existing_tree_into_scratch_does_not_transfer_ownership() {
+    run(|t| {
+        t.mkdir("/tmp/before");
+        let fd = t.open("/tmp/before/data", 0o102);
+        assert!(fd >= 3);
+        t.close(fd);
+        t.v.fork_process(11, 12).unwrap();
+        t.v.begin_scratch(12);
+        t.v.select_process(12).unwrap();
+        assert!(t.v.take_scratch(true).is_some());
+        text(16, "/tmp/before");
+        text(128, "/tmp/jc/moved");
+        assert_eq!(t.syscall(276, [CWD, 16, CWD, 128, 0, 0]), 0);
+        t.v.exit_process(12);
+        t.v.select_process(11).unwrap();
+        assert!(t.open("/tmp/jc/moved/data", 0) >= 3);
+    });
+}

@@ -84,6 +84,8 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
                 crate::mm::UserStringError::TooLong => -36,
             })
     })?;
+    #[cfg(feature = "ltp-job-groups")]
+    input.default_tmpdir(disk::take_scratch);
     input.with_vectors(|path, argv, envp| {
         let filename = crate::linux_exec::exec_name(at.0, path);
         // SAFETY: run_case finished copying the caller's ELF into user pages
