@@ -755,7 +755,7 @@ pub(crate) fn read_syslog(action: i32, address: usize, len: i32) -> isize {
     super::syslog::syslog::<UserMemory>(action, address, len, mm::USER_END)
 }
 
-fn vfs_realtime_ns() -> u64 {
+fn sample_vfs_time(refresh: bool) -> Option<u64> {
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     static BASE_NS: AtomicU64 = AtomicU64::new(0);
     static BASE_TICKS: AtomicUsize = AtomicUsize::new(0);
@@ -766,7 +766,7 @@ fn vfs_realtime_ns() -> u64 {
     if hz == 0 {
         hz = timer::frequency();
         if hz == 0 {
-            return timer::realtime_ns();
+            return refresh.then(timer::realtime_ns);
         }
         HZ.store(hz, Ordering::Relaxed);
     }
@@ -780,15 +780,30 @@ fn vfs_realtime_ns() -> u64 {
         let last = LAST_NS.load(Ordering::Relaxed);
         let ns = est.max(last);
         LAST_NS.store(ns, Ordering::Relaxed);
-        return ns;
+        return Some(ns);
     }
-    let sampled = timer::realtime_ns();
+    let sampled = refresh.then(timer::realtime_ns)?;
     let last = LAST_NS.load(Ordering::Relaxed);
     let ns = sampled.max(last);
     BASE_NS.store(ns, Ordering::Relaxed);
     BASE_TICKS.store(now_ticks, Ordering::Relaxed);
     LAST_NS.store(ns, Ordering::Relaxed);
-    ns
+    Some(ns)
+}
+
+// The supervisor window has RAM only. Fall back before touching the file
+// if this timestamp needs a hardware RTC sample or the source needs a fault.
+pub(crate) fn resident_write(fd: usize, ptr: usize, len: usize) -> Option<usize> {
+    if len == 0
+        || len > crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE
+        || !mm::resident_user_buffer(current_user_token(), ptr, len, UserAccess::Read)
+    {
+        return None;
+    }
+    let now = sample_vfs_time(false)?;
+    let timestamp = || Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32));
+    with_process_files(|files| files.try_ram_write_at::<UserMemory>(fd, ptr, len, timestamp))
+        .unwrap_or_else(|errno| Some(errno as usize))
 }
 
 struct UserMemory;
@@ -839,7 +854,7 @@ impl User for UserMemory {
     }
 
     fn realtime() -> Option<(i64, u32)> {
-        let now = vfs_realtime_ns();
+        let now = sample_vfs_time(true)?;
         Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
     }
 

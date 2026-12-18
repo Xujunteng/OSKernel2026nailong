@@ -99,9 +99,9 @@ impl TaskControlBlockInner {
 
     #[cfg(feature = "disk-suite")]
     pub(crate) fn charge_user_until(&mut self, now: u64) {
+        let inline = core::mem::take(&mut self.get_trap_cx().system_ticks);
         self.cpu_times
-            .add_user(now.wrapping_sub(self.cpu_interval_start));
-        self.cpu_interval_start = now;
+            .finish_user(&mut self.cpu_interval_start, now, inline as u64);
     }
 
     /*

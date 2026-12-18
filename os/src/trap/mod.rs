@@ -14,6 +14,8 @@
 //! was. For example, timer interrupts trigger task preemption, and syscalls go
 //! to [`syscall()`].
 mod context;
+#[cfg(feature = "disk-suite")]
+mod resident;
 
 use crate::config::TRAMPOLINE;
 #[cfg(not(feature = "disk-suite"))]
@@ -192,18 +194,25 @@ pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) ->
 /// another trap. Recompute it *after* rescheduling and signal delivery.
 /// Never take an answer from a user register or a saved signal frame.
 #[cfg(feature = "disk-suite")]
-fn prepare_identity_batch() {
-    let task = current_task().unwrap();
+fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize) -> usize {
     let inner = task.inner_exclusive_access();
     let cx = inner.get_trap_cx();
     cx.remaining = 0;
     cx.system_ticks = 0;
     let query = cx.x[17];
-    if !matches!(query, 172 | 173 | 178)
+    if !matches!(query, 64 | 113 | 134 | 172 | 173 | 178)
         || !inner.signals.can_batch_queries()
         || !crate::task::disk_suite::itimer::can_batch_queries()
     {
-        return;
+        return user;
+    }
+    cx.inline_until = crate::task::disk_suite::itimer::next().unwrap_or(usize::MAX);
+    if matches!(query, 64 | 113 | 134) {
+        let Some(shadow) = resident::prepare(cx, user) else {
+            return user;
+        };
+        cx.remaining = 32;
+        return shadow;
     }
     drop(inner);
     let answer = match query {
@@ -215,6 +224,7 @@ fn prepare_identity_batch() {
     cx.query = query;
     cx.answer = answer;
     cx.remaining = 32;
+    user
 }
 
 #[unsafe(no_mangle)]
@@ -233,18 +243,20 @@ pub fn trap_return() -> ! {
         crate::task::schedule_on_user_return();
         crate::task::disk_suite::signals::deliver_current();
     }
-    #[cfg(feature = "disk-suite")]
-    prepare_identity_batch();
-    set_user_trap_entry();
+
     let (trap_cx_ptr, user_satp) = {
         let task = current_task().expect("return to a user task");
+        let user = task.inner_exclusive_access().get_user_token();
+        #[cfg(feature = "disk-suite")]
+        let user = prepare_batch(&task, user);
         let inner = task.inner_exclusive_access();
         #[cfg(feature = "disk-suite")]
         let mut inner = inner;
         #[cfg(feature = "disk-suite")]
         inner.charge_kernel_until(crate::timer::get_time() as u64);
-        (inner.memory_set.trap_address(), inner.get_user_token())
+        (inner.memory_set.trap_address(), user)
     };
+    set_user_trap_entry();
     unsafe extern "C" {
         unsafe fn __alltraps();
         unsafe fn __restore();

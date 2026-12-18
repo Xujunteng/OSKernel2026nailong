@@ -31,20 +31,28 @@ __alltraps:
         .set n, n+1
     .endr
     .if {disk_fp}
-    # All integer registers are saved. Only repeat an identity query armed
-    # by Rust. Never cross an interrupt, a fault, or another system call.
+    # Kernel-armed identity or resident calls only. Interrupts and faults
+    # always enter the full handler, even when a batch has calls left.
     rdtime a0
+    li a1, 0
     ld t0, 72*8(sp)
     beqz t0, .Lfull_trap
+    ld t1, 75*8(sp)
+    bgeu a0, t1, .Lfull_trap
     csrr t1, scause
     li t2, 8
     bne t1, t2, .Lfull_trap
-    ld t1, 70*8(sp)
-    bne t1, a7, .Lfull_trap
     csrr t1, sip
     csrr t2, sie
     and t1, t1, t2
     bnez t1, .Lfull_trap
+    ld t1, 70*8(sp)
+    bnez t1, .Lidentity
+    # A nonblocking resident attempt also saves FP and CSR state.
+    ld a1, 71*8(sp)
+    j .Lfull_trap
+.Lidentity:
+    bne t1, a7, .Lfull_trap
     addi t0, t0, -1
     sd t0, 72*8(sp)
     ld t1, 71*8(sp)
@@ -62,10 +70,8 @@ __alltraps:
     sd t1, 73*8(sp)
     j .Lrestore_gp
 .Lfull_trap:
-    # Move the previous inline kernel intervals out of the user interval.
-    # charge_kernel_until accounts for them once on the full kernel path.
-    ld t0, 73*8(sp)
-    sub a0, a0, t0
+    # Keep the actual rdtime in a0, including for relative sleeps. Rust
+    # consumes system_ticks separately before dispatching this syscall.
     .endif
     # we can use t0/t1/t2 freely, because they have been saved in TrapContext
     csrr t0, sstatus
@@ -91,6 +97,34 @@ __alltraps:
     sw t2, 69*8(sp)
 1:
     .option pop
+    beqz a1, .Lswitch_root
+    # Rust runs on the sole hart's S-only stack with interrupts masked.
+    # s0 and s1 are callee-saved. The real entry tick survives a miss.
+    mv s0, sp
+    mv s1, a0
+    mv a0, sp
+    ld sp, 74*8(sp)
+    jalr a1
+    mv sp, s0
+    mv t0, a0
+    mv a0, s1
+    beqz t0, .Lswitch_root
+    # A successful copyout might have modified executable user bytes.
+    fence.i
+    ld t0, 72*8(sp)
+    addi t0, t0, -1
+    sd t0, 72*8(sp)
+    ld t0, 33*8(sp)
+    addi t0, t0, 4
+    sd t0, 33*8(sp)
+    ld t0, 73*8(sp)
+    rdtime t1
+    sub t1, t1, a0
+    add t0, t0, t1
+    sd t0, 73*8(sp)
+    csrw sscratch, sp
+    j .Lrestore_state
+.Lswitch_root:
     .endif
     # load kernel_satp into t0
     ld t0, 34*8(sp)
@@ -112,6 +146,7 @@ __restore:
     csrw sscratch, a0
     mv sp, a0
     # now sp points to TrapContext in user space, start restoring based on it
+.Lrestore_state:
     # restore sstatus/sepc
     ld t0, 32*8(sp)
     ld t1, 33*8(sp)

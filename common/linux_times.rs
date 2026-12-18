@@ -35,6 +35,17 @@ impl CpuTimes {
         children_system: 0,
     };
 
+    /// Split a user turn at the actual trap timestamp. Inline supervisor
+    /// intervals have already elapsed and must be visible to this syscall.
+    #[cfg(any(target_arch = "riscv64", test))]
+    pub fn finish_user(&mut self, start: &mut u64, entered: u64, inline: u64) {
+        let elapsed = entered.wrapping_sub(*start);
+        let system = inline.min(elapsed);
+        self.add_user(elapsed - system);
+        self.add_system(system);
+        *start = entered;
+    }
+
     pub fn add_user(&mut self, delta: u64) {
         self.user = self.user.saturating_add(delta);
     }
@@ -113,6 +124,19 @@ pub fn times(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_intervals_keep_the_actual_trap_boundary() {
+        let mut cpu = CpuTimes::ZERO;
+        let mut start = 120;
+        cpu.finish_user(&mut start, 200, 31);
+        assert_eq!((start, cpu.user, cpu.system), (200, 49, 31));
+        cpu.finish_user(&mut start, 205, 0);
+        assert_eq!((start, cpu.user, cpu.system), (205, 54, 31));
+        start = u64::MAX - 5;
+        cpu.finish_user(&mut start, 3, 4);
+        assert_eq!((start, cpu.user, cpu.system), (3, 59, 35));
+    }
 
     #[test]
     fn writes_own_and_reaped_descendants_in_user_ticks() {

@@ -44,8 +44,136 @@ static void files(void) {
     CHECK(SYS(72,116,0,bad,0,0,0) == -9 && bad[1] == ~0UL);
 }
 
+// Exercise real payloads and verify that a failed copy does not advance
+// the file offset. Alternate small writes and monotonic clock samples.
+static void transfers(void) {
+    static unsigned char data[8192] __attribute__((aligned(4096)));
+    static unsigned char readback[8192] __attribute__((aligned(4096)));
+    i64 fd = SYS(56,-100,"/tmp/trap-bytes",0102|01000,0600,0,0);
+    CHECK(fd >= 0);
+    i64 start = now(1);
+    for (int i = 0; i < 80; i++) {
+        for (int j = 0; j < 64; j++) data[j] = i+j+1;
+        CHECK(SYS(64,fd,data,64,0,0,0) == 64);
+        CHECK(now(1) >= start);
+    }
+    CHECK(SYS(64,fd,-1,64,0,0,0) == -14);
+    CHECK(SYS(113,1,-1,0,0,0,0) == -14);
+    for (int i = 0; i < 128; i++) data[4050+i] = 255-i;
+    CHECK(SYS(64,fd,data+4050,128,0,0,0) == 128);
+    CHECK(SYS(62,fd,0,1,0,0,0) == 5248);
+    CHECK(SYS(62,fd,0,0,0,0,0) == 0);
+    CHECK(SYS(63,fd,readback,sizeof(readback),0,0,0) == 5248);
+    for (int i = 0; i < 5120; i++)
+        CHECK(readback[i] == i/64 + i%64 + 1);
+    for (int i = 0; i < 128; i++) CHECK(readback[5120+i] == 255-i);
+    CHECK(SYS(57,fd,0,0,0,0,0) == 0);
+    SAY(ARCH " RAM write and fallback passed\n");
+}
+
 static volatile int caught;
 static void handler(int signal) { caught = signal; }
+
+#ifdef __riscv
+static i64 counter(void) {
+    i64 ticks;
+    asm volatile("rdtime %0" : "=r"(ticks) :: "memory");
+    return ticks;
+}
+
+static void sleeps(i64 pid, i64 ppid) {
+    Time resolution;
+    CHECK(SYS(114,1,&resolution,0,0,0,0) == 0);
+    // QEMU virt's 10 MHz timebase. No intervening syscall between the
+    // last identity query and entry into the relative sleep.
+    CHECK(resolution.sec == 0 && resolution.ns == 100);
+    int ids[] = {172,173,178};
+    Time delay = split(2000000);
+    for (int i = 0; i < 3; i++) {
+        for (int n = 32; n <= 34; n++) {
+            for (int which = 0; which < 2; which++) {
+                for (int j = 0; j < n; j++)
+                    CHECK(SYS(ids[i],0,0,0,0,0,0) == (i == 1 ? ppid : pid));
+                i64 begin = counter();
+                i64 rc = which ? SYS(101,&delay,0,0,0,0,0)
+                               : SYS(115,1,0,&delay,0,0,0);
+                i64 end = counter();
+                CHECK(rc == 0 && (end-begin)*resolution.ns >= delay.ns);
+            }
+        }
+    }
+    SAY("RV relative sleep boundaries passed\n");
+}
+
+static void accounting(i64 pid) {
+    i64 fd = SYS(56,-100,"/proc/self/stat",0,0,0,0);
+    CHECK(fd >= 0);
+    char data[1024];
+    i64 before[4], after[4], usage[18];
+    CHECK(SYS(153,before,0,0,0,0,0) >= 0);
+    for (int i = 0; i < 20000; i++)
+        CHECK(SYS(172,0,0,0,0,0,0) == pid);
+    i64 n = SYS(63,fd,data,sizeof(data),0,0,0);
+    CHECK(n > 0 && n < sizeof(data));
+    CHECK(SYS(165,0,usage,0,0,0,0) == 0);
+    CHECK(SYS(153,after,0,0,0,0,0) >= 0);
+    // The guest executable's comm has no spaces. Field 15 is stime.
+    int i = 0;
+    for (int j = 0; j < 14; j++) {
+        while (i < n && data[i] != ' ') i++;
+        CHECK(i++ < n);
+    }
+    i64 system = 0;
+    while (i < n && data[i] >= '0' && data[i] <= '9')
+        system = system*10 + data[i++] - '0';
+    i64 ru = usage[2]*100 + usage[3]/10000;
+    CHECK(before[1] < system && system <= ru && ru <= after[1]);
+    CHECK(SYS(57,fd,0,0,0,0,0) == 0);
+    SAY("RV proc times and rusage passed\n");
+}
+
+asm(".global start_worker\nstart_worker: li a7,220\necall\nbeqz a0,worker\nret\n");
+extern i64 start_worker(i64,void *,i64,i64,i64);
+static char stack[16384] __attribute__((aligned(16)));
+static volatile int tid = 1;
+static volatile i64 worker_id, group_id;
+void worker(void) {
+    i64 me = SYS(178,0,0,0,0,0,0);
+    for (int i = 0; i < 100; i++) CHECK(SYS(178,0,0,0,0,0,0) == me);
+    group_id = SYS(172,0,0,0,0,0,0);
+    worker_id = me;
+    quit(0);
+}
+
+static void related(i64 self, i64 supervisor) {
+    i64 child = start_worker(0x210f00,stack+sizeof(stack),0,0,(i64)&tid);
+    CHECK(child > 0 && child != self);
+    while (tid) SYS(124,0,0,0,0,0,0);
+    CHECK(worker_id == child && group_id == self);
+    int pipe[2];
+    CHECK(SYS(59,pipe,0,0,0,0,0) == 0);
+    child = SYS(220,17,0,0,0,0,0);
+    CHECK(child >= 0);
+    if (!child) {
+        i64 me = SYS(172,0,0,0,0,0,0);
+        i64 grandchild = SYS(220,17,0,0,0,0,0);
+        CHECK(grandchild >= 0);
+        if (grandchild) { pause_ms(10); quit(0); }
+        i64 parent = SYS(173,0,0,0,0,0,0);
+        CHECK(parent == me);
+        while (parent == me) parent = SYS(173,0,0,0,0,0,0);
+        CHECK(SYS(64,pipe[1],&parent,sizeof(parent),0,0,0) == sizeof(parent));
+        quit(0);
+    }
+    CHECK(SYS(57,pipe[1],0,0,0,0,0) == 0);
+    reap(child);
+    i64 adopt = 0;
+    CHECK(SYS(63,pipe[0],&adopt,sizeof(adopt),0,0,0) == sizeof(adopt));
+    CHECK(adopt == supervisor);
+    CHECK(SYS(57,pipe[0],0,0,0,0,0) == 0);
+    SAY("RV worker TID and orphan PPID passed\n");
+}
+#endif
 
 void _start(void) {
     i64 self = SYS(172,0,0,0,0,0,0), parent = SYS(173,0,0,0,0,0,0);
@@ -90,6 +218,12 @@ void _start(void) {
     reap(child);
     CHECK(SYS(172,0,0,0,0,0,0) == self);
     files();
+    transfers();
+#ifdef __riscv
+    sleeps(self, parent);
+    accounting(self);
+    related(self, parent);
+#endif
     SAY("trap checks passed\n");
     quit(0);
 }

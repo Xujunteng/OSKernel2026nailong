@@ -128,11 +128,10 @@ static TIMERS: UPSafeCell<Vec<Timer>> = unsafe { UPSafeCell::new(Vec::new()) };
 // distinct TGID and starts without an entry. Release before posting signals.
 static CPU_TIMERS: UPSafeCell<Vec<(usize, CpuTimers)>> = unsafe { UPSafeCell::new(Vec::new()) };
 
-/// Preserve the ordinary per-call accounting boundary while timers are active.
+/// CPU and POSIX timers may need sampling at every accounting boundary.
+/// Wall alarms are covered by the absolute deadline checked on every entry.
 pub(crate) fn can_batch_queries() -> bool {
-    CPU_TIMERS.exclusive_access().is_empty()
-        && POSIX.exclusive_access().len() == 0
-        && TIMERS.exclusive_access().is_empty()
+    CPU_TIMERS.exclusive_access().is_empty() && POSIX.exclusive_access().len() == 0
 }
 
 fn post_cpu(group: usize, due: [Option<usize>; 2]) {

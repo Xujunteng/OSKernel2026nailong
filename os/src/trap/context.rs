@@ -34,6 +34,10 @@ pub struct TrapContext {
     pub(crate) remaining: usize,
     #[cfg(feature = "disk-suite")]
     pub(crate) system_ticks: usize,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) inline_sp: usize,
+    #[cfg(feature = "disk-suite")]
+    pub(crate) inline_until: usize,
 }
 
 #[cfg(feature = "disk-suite")]
@@ -44,6 +48,8 @@ const _: () = {
     assert!(core::mem::offset_of!(TrapContext, answer) == 71 * 8);
     assert!(core::mem::offset_of!(TrapContext, remaining) == 72 * 8);
     assert!(core::mem::offset_of!(TrapContext, system_ticks) == 73 * 8);
+    assert!(core::mem::offset_of!(TrapContext, inline_sp) == 74 * 8);
+    assert!(core::mem::offset_of!(TrapContext, inline_until) == 75 * 8);
 };
 
 impl TrapContext {
@@ -81,6 +87,10 @@ impl TrapContext {
             remaining: 0,
             #[cfg(feature = "disk-suite")]
             system_ticks: 0,
+            #[cfg(feature = "disk-suite")]
+            inline_sp: 0,
+            #[cfg(feature = "disk-suite")]
+            inline_until: 0,
         };
         cx.set_sp(sp);
         cx

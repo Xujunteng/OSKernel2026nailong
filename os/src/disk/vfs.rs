@@ -5208,6 +5208,17 @@ impl FileState {
         ptr: usize,
         len: usize,
     ) -> Result<Option<usize>> {
+        self.try_ram_write_at::<U>(fd, ptr, len, U::realtime)
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    pub(crate) fn try_ram_write_at<U: User>(
+        &mut self,
+        fd: usize,
+        ptr: usize,
+        len: usize,
+        timestamp: impl FnOnce() -> Option<(i64, u32)>,
+    ) -> Result<Option<usize>> {
         let slot = self.fd(fd)?.slot();
         let file = self.files[slot].as_ref().expect("open description");
         let Object::Node(inode) = file.object else {
@@ -5241,7 +5252,7 @@ impl FileState {
             return Ok(None);
         };
         if moved != 0 {
-            ram.touch_times(inode, true, true, U::realtime());
+            ram.touch_times(inode, true, true, timestamp());
             self.files[slot].as_mut().unwrap().offset = position + moved as u64;
         }
         Ok(Some(moved))
