@@ -1074,10 +1074,9 @@ impl GuestVm {
                 }
             }
             Advice::Remove(range) => {
+                let page_count = range.len() / PAGE;
                 let mut entries = Vec::new();
-                entries
-                    .try_reserve_exact(range.len() / PAGE)
-                    .map_err(|_| ENOMEM)?;
+                entries.try_reserve_exact(page_count).map_err(|_| ENOMEM)?;
                 for page in self
                     .pages
                     .entries
@@ -1089,12 +1088,19 @@ impl GuestVm {
                     };
                     entries.push((page.addr, file));
                 }
+                // Anonymous pages have no backing entry; MADV_REMOVE rejects them.
+                if entries.len() != page_count {
+                    return Err(-22);
+                }
                 entries.sort_unstable_by_key(|entry| entry.0);
                 let mut i = 0;
                 while i < entries.len() {
                     let file = entries[i].1;
                     let mut j = i + 1;
-                    while j < entries.len() && Arc::ptr_eq(&entries[j].1.file, &file.file) {
+                    while j < entries.len()
+                        && Arc::ptr_eq(&entries[j].1.file, &file.file)
+                        && entries[j].1.offset == file.offset + (j - i) * PAGE
+                    {
                         j += 1;
                     }
                     file.file.remove(file.offset, (j - i) * PAGE)?;

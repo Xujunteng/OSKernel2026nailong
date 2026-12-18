@@ -5198,10 +5198,10 @@ impl FileState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// On RV the initial fd dispatch already owns the selected process table.
-    /// Complete ordinary RAM writes there without a second fd lookup, disk
-    /// borrow or socket/wait setup. None leaves all state for the general path.
-    #[cfg(any(target_arch = "riscv64", test))]
+    /// Complete ordinary unmapped RAM writes on RV and LA without a second fd
+    /// lookup, disk borrow, staging copy, or socket/wait setup. None leaves
+    /// all state for the general path.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     pub(crate) fn try_ram_write<U: User>(
         &mut self,
         fd: usize,
@@ -5235,9 +5235,6 @@ impl FileState {
             return Ok(None);
         }
         self.check_mount_write(file.mount)?;
-        self.ram
-            .borrow()
-            .write_preflight(inode, position, len, false)?;
         self.check_tmpfs_writable(inode)?;
         let mut ram = self.ram.borrow_mut();
         let Some(moved) = ram.write_user::<U>(inode, position, ptr, len)? else {

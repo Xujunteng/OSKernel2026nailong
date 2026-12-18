@@ -1926,6 +1926,9 @@ impl Ram {
         if !node.live {
             return Err(ENOENT);
         }
+        if node.mode & 0o170000 == 0o040000 {
+            return Err(super::EISDIR);
+        }
         if node.fs_flags & FS_IMMUTABLE_FL != 0
             || node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
         {
@@ -1944,6 +1947,50 @@ impl Ram {
         let len = len.min(MAX_FILE_SIZE - offset);
         if node.seals & F_SEAL_GROW != 0 && offset.saturating_add(len) > node.size {
             return Err(EPERM);
+        }
+        // Fast path for a single-page write from a single user page (e.g. 1 KiB
+        // or 4 KiB writes into an existing or newly extended RAM file).
+        let within = offset % BLOCK;
+        if len <= BLOCK - within
+            && len <= BLOCK - address % BLOCK
+            && address.checked_add(len).is_some()
+        {
+            let logical = offset / BLOCK;
+            let (page_idx, existed) = match node.page_index(logical) {
+                Ok(idx) => (idx, true),
+                Err(insert_idx) => {
+                    if mount_limit.is_some_and(|limit| mount_used >= limit) {
+                        return Err(ENOSPC);
+                    }
+                    node.pages.try_reserve(1).map_err(|_| ENOSPC)?;
+                    let slot = self.pool.allocate(len != BLOCK)?;
+                    node.pages.insert(
+                        insert_idx,
+                        PageEntry {
+                            logical,
+                            slot,
+                            initialized: false,
+                        },
+                    );
+                    (insert_idx, false)
+                }
+            };
+            if offset > node.size {
+                node.zero_growth_gap(&self.pool, offset);
+            }
+            let slot = node.pages[page_idx].slot;
+            if let Err(error) = self.pool.edit(slot, |page| {
+                U::load(address, &mut page[within..within + len])
+            }) {
+                if !existed {
+                    let removed = node.pages.remove(page_idx);
+                    self.pool.free(removed.slot);
+                }
+                return Err(error);
+            }
+            node.pages[page_idx].initialized = true;
+            node.size = node.size.max(offset + len);
+            return Ok(Some(len));
         }
         // No existing page or reservation can overlap a page-aligned
         // append past the last recorded block. Publish only complete pages

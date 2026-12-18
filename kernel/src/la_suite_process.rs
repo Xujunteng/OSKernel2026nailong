@@ -2213,6 +2213,22 @@ pub(super) fn run(
                 }
                 _ => {
                     let task_tid = task.id.pid;
+                    if id == 64 {
+                        match fs
+                            .descriptors
+                            .try_ram_write::<UserMemory>(args[0], args[1], args[2])
+                        {
+                            Ok(Some(n)) => {
+                                task.complete_syscall(n as isize);
+                                continue;
+                            }
+                            Err(error) => {
+                                task.complete_syscall(error);
+                                continue;
+                            }
+                            Ok(None) => {}
+                        }
+                    }
                     let value = if crate::vfs::FileState::handles(id) {
                         if let Some(pid) = fs.descriptors.proc_maps_request(id, args) {
                             tasks.publish_tasks(fs.descriptors, hz);

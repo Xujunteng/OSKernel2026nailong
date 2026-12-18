@@ -13140,3 +13140,118 @@ fn plain_ram_writes_keep_dup_offsets_and_defer_special_cases() {
         16
     );
 }
+
+#[test]
+fn shared_mapping_consistency_truncate_drop_caches_and_unlink() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/shared-consistency\0").unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 16, 0o102, 0o600, 0, 0]) as usize;
+    assert_eq!(fd, 3);
+    // Extend to 1.5 pages (6144 bytes) and write distinct bytes on page 0 and page 1.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 46, [fd, 6144, 0, 0, 0, 0]),
+        0
+    );
+    HostUser::store(64, b"HEAD").unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 68, [fd, 64, 4, 0, 0, 0]),
+        4
+    );
+    HostUser::store(64, b"TAIL").unwrap();
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 68, [fd, 64, 4, 5000, 0, 0]),
+        4
+    );
+    // Two MAP_SHARED aliases must share the exact same physical page identity & address.
+    let map_a = f.map_source(&mut fs, fd, true, true).unwrap();
+    let map_b = f.map_source(&mut fs, fd, true, true).unwrap();
+    assert_eq!(map_a.identity(), map_b.identity());
+    let p0_a = map_a.pin_page(0, |_, _, _| unreachable!()).unwrap();
+    let p0_b = map_b.pin_page(0, |_, _, _| unreachable!()).unwrap();
+    assert_eq!(p0_a.address(), p0_b.address());
+    let p1_a = map_a.pin_page(4096, |_, _, _| unreachable!()).unwrap();
+    // Past-EOF page must return -6 (ENXIO -> SIGBUS).
+    assert_eq!(
+        map_a.pin_page(8192, |_, _, _| unreachable!()).unwrap_err(),
+        -6
+    );
+    // Mutating through the mapped page is immediately visible via read() and map_b.
+    unsafe {
+        let ptr = p0_a.address() as *mut u8;
+        core::ptr::copy_nonoverlapping(b"MMAP".as_ptr(), ptr, 4);
+        // Dirty the past-EOF tail on page 1 (offset 6144..8192) to verify zeroing on growth.
+        let tail = (p1_a.address() as *mut u8).add(2048);
+        core::ptr::write_bytes(tail, 0xAB, 64);
+    }
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 67, [fd, 128, 4, 0, 0, 0]),
+        4
+    );
+    USER.with_borrow(|b| assert_eq!(&b[128..132], b"MMAP"));
+    // drop_caches (3 = pagecache + dentries) must NOT evict or corrupt pinned RAM mappings.
+    HostUser::store(200, b"/proc/sys/vm/drop_caches\0").unwrap();
+    HostUser::store(256, b"3\n").unwrap();
+    let dc = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 200, 1, 0, 0, 0]) as usize;
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 64, [dc, 256, 2, 0, 0, 0]),
+        2
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [dc, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 67, [fd, 128, 4, 0, 0, 0]),
+        4
+    );
+    USER.with_borrow(|b| assert_eq!(&b[128..132], b"MMAP"));
+    // Re-extending file past 6144 must zero the dirty tail (no historical dirty data leak).
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 46, [fd, 8192, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 67, [fd, 128, 16, 6144, 0, 0]),
+        16
+    );
+    USER.with_borrow(|b| assert_eq!(&b[128..144], &[0u8; 16]));
+    // Shrinking to 2048 must signal truncation at page 1 (4096) and zero 2048..4096 on page 0.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 46, [fd, 2048, 0, 0, 0, 0]),
+        0
+    );
+    let trunc = f.take_file_truncation().unwrap();
+    assert_eq!(vfs::FileIdentity::Ram(trunc.0), map_a.identity());
+    assert_eq!(trunc.1, 4096);
+    assert_eq!(
+        map_a.pin_page(4096, |_, _, _| unreachable!()).unwrap_err(),
+        -6
+    );
+    // Unlink and close fd: mappings stay valid until released.
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 35, [cwd, 16, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 57, [fd, 0, 0, 0, 0, 0]),
+        0
+    );
+    let mut buf = [0u8; 4096];
+    map_b
+        .read_page(0, &mut buf, |_, _, _| unreachable!())
+        .unwrap();
+    assert_eq!(&buf[..4], b"MMAP");
+    assert_eq!(&buf[2048..2064], &[0u8; 16]);
+    // Release pins and mappings cleanly.
+    map_a.release_page(p0_a);
+    map_a.release_page(p1_a);
+    map_b.release_page(p0_b);
+    f.release_mapping(&map_a);
+    f.release_mapping(&map_b);
+}

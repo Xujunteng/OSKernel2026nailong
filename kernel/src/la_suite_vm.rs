@@ -1547,8 +1547,17 @@ pub(super) fn independent_ram_buffer(ptr: usize, len: usize) -> bool {
     let Some(end) = ptr.checked_add(len) else {
         return false;
     };
-    let first = ptr.saturating_sub(BASE) / PAGE;
-    let limit = end.saturating_sub(BASE).div_ceil(PAGE);
+    let res_start = crate::linux_vm::RESERVATION_START;
+    let res_end = res_start + crate::linux_vm::RESERVATION_BYTES;
+    // ELF image and stack regions never hold file-backed RAM pages.
+    if end <= BASE || (ptr >= BASE + VM_BYTES && (end <= res_start || ptr >= res_end)) {
+        return true;
+    }
+    if ptr < BASE || end > BASE + VM_BYTES {
+        return false;
+    }
+    let first = (ptr - BASE) / PAGE;
+    let limit = (end - BASE).div_ceil(PAGE);
     with_vm(|vm| {
         vm.pages[vm.active]
             .slots
