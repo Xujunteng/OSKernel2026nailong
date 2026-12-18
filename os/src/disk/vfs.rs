@@ -745,6 +745,8 @@ pub(crate) struct FileState {
     next_peer_group: u32,
     next_mnt_ns: u32,
     instances: alloc::vec::Vec<mount::Instance>,
+    covered_bloom: u64,
+    extra_mounts: bool,
     tmpfs: alloc::vec::Vec<mount::Tmpfs>,
     overlay: RefCell<overlay::OverlayState>,
     pipes: Pipes,
@@ -806,6 +808,8 @@ impl FileState {
             next_peer_group: 1,
             next_mnt_ns: 1,
             instances: alloc::vec::Vec::new(),
+            covered_bloom: 0,
+            extra_mounts: false,
             tmpfs: alloc::vec::Vec::new(),
             overlay: RefCell::new(overlay::OverlayState::new()),
             pipes: Pipes::new(),
@@ -2769,7 +2773,9 @@ impl FileState {
             } else {
                 self.proc_mount_for_root(parent.mount)
             }
-        } else if let Some(m) = self.instance_by_id(parent.mount)
+        } else if parent.mount != 1
+            && procfs::is_proc(parent.inode)
+            && let Some(m) = self.instance_by_id(parent.mount)
             && m.is_proc_base()
         {
             m.covered.mount
@@ -2777,9 +2783,10 @@ impl FileState {
             parent.mount
         };
         let mut node = Located { meta, mount };
-        if !matches!(name, b"." | b"..") {
+        if self.extra_mounts && !matches!(name, b"." | b"..") {
             let mut steps = 0;
-            while steps < self.instances.len()
+            while (self.covered_bloom >> (node.inode & 63)) & 1 != 0
+                && steps < self.instances.len()
                 && let Some(m) = self
                     .instances
                     .iter()
@@ -2814,12 +2821,7 @@ impl FileState {
             }
             return self.metadata(fs, procfs::ROOT);
         }
-        if let Some((inode, _, _)) = self
-            .overlay_entries(parent)
-            .into_iter()
-            .flatten()
-            .find(|(_, _, child)| name == *child)
-        {
+        if let Some(inode) = self.synthetic_overlay_lookup(parent, name) {
             return self.metadata(fs, inode);
         }
         if parent == rtc::DEV && name == b".." {
@@ -2871,6 +2873,56 @@ impl FileState {
             return Err(EBUSY);
         }
         Ok(())
+    }
+
+    /// Direct lookup for synthetic overlay entries without zero-initializing
+    /// and scanning the full `overlay_entries` array on every path component.
+    fn synthetic_overlay_lookup(&self, parent: u32, name: &[u8]) -> Option<u32> {
+        if self.vm_memory.is_some() {
+            if parent == ext4::ROOT {
+                match name {
+                    b"boot" => return Some(procfs::BOOT),
+                    b"sys" => return Some(procfs::SYSFS_ROOT),
+                    b"lib" if self.modules_parent == Some(procfs::LIB_DIR) => {
+                        return Some(procfs::LIB_DIR);
+                    }
+                    _ => {}
+                }
+            } else if self.modules_parent == Some(parent)
+                && parent != procfs::LIB_DIR
+                && name == b"modules"
+            {
+                return Some(procfs::LIB_MODULES);
+            }
+        }
+        if let Some(rtc) = self.rtc
+            && (parent == ext4::ROOT || parent == rtc.directory)
+        {
+            for (inode, _, child) in rtc.entries(parent).into_iter().flatten() {
+                if name == child {
+                    return Some(inode);
+                }
+            }
+            if rtc.directory == parent {
+                let mut dev = [None; blocks::COUNT + loopdev::SLOTS + ramdisk::SLOTS];
+                let loop_start = blocks::COUNT;
+                let ramdisk_start = loop_start + loopdev::SLOTS;
+                self.blocks.entries(&mut dev[..loop_start]);
+                loopdev::entries(&mut dev[loop_start..ramdisk_start]);
+                ramdisk::entries(&mut dev[ramdisk_start..], self.blocks.has_primary_part2());
+                for (inode, _, child) in dev.into_iter().flatten() {
+                    if name == child {
+                        return Some(inode);
+                    }
+                }
+            }
+        }
+        for (slot, file) in self.runtimes.iter().enumerate() {
+            if file.is_some_and(|file| file.parent == parent) && name == runtime::NAMES[slot] {
+                return Some(runtime::FIRST_INODE + slot as u32);
+            }
+        }
+        None
     }
 
     fn overlay_entries(
@@ -2987,6 +3039,45 @@ impl FileState {
             return Err(ENOENT);
         }
         Ok((size, identity))
+    }
+
+    /// Resolve and load an executable using the multi-slot read-only EXT4
+    /// cache packed inside `buffer`, avoiding repeated VirtIO reads when
+    /// shell scripts alternate between busybox and test helpers.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn load_exec_cached<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        at: (usize, usize),
+        path: &str,
+        buffer: &mut [u8],
+        cache: &mut crate::linux_exec::ExecBufferCache,
+    ) -> Result<(usize, usize, ExecIdentity, Option<(u32, usize)>)> {
+        let (file, identity) = self.exec_target(fs, at, path)?;
+        let size = usize::try_from(file.size).map_err(|_| -27isize)?;
+        let ro_key = (file.inode <= fs.inode_limit()).then_some((file.inode, size));
+        let offset = if let Some((inode, sz)) = ro_key
+            && let Some(hit) = cache.find(inode, sz)
+        {
+            hit
+        } else {
+            let (off, commit) = cache.prepare_miss(size, buffer.len(), ro_key.is_some())?;
+            if self.read_node(fs, file.inode, 0, &mut buffer[off..off + size])? != size {
+                return Err(EIO);
+            }
+            if commit && let Some((inode, sz)) = ro_key {
+                cache.commit(inode, sz, off);
+            }
+            off
+        };
+        if buffer[offset..offset + size].starts_with(b"#!")
+            && at.0 as isize != AT_FDCWD
+            && !path.starts_with('/')
+            && self.fd(at.0)?.cloexec()
+        {
+            return Err(ENOENT);
+        }
+        Ok((offset, size, identity, ro_key))
     }
 
     fn exec_target<R: ReadAt>(
