@@ -149,3 +149,7 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 ## LoongArch 本地模拟器对照
 
 2026-12-13，`tools/qemu-9.2.1-la-pnx.patch` 针对 [QEMU v9.2.1 的 target/loongarch/cpu.c](https://gitlab.com/qemu-project/qemu/-/blob/v9.2.1/target/loongarch/cpu.c)，原文件 © 2021 Loongson Technology Corporation Limited，补丁沿用 GPL-2.0-or-later。仅把 PNX 移到无需重新取指更新 BADI 的异常路径。[QEMU 源包](https://download.qemu.org/qemu-9.2.1.tar.xz) SHA-256 为 `72874fe9c395ced0c7fd7c22c43744072697f7ee1926a72237bd81784b2faf62`。没有引入 QEMU 二进制。仅用于开发机上独立构建和对照，默认构建、比赛内核和原始模拟器均不应用该补丁。见 [复跑说明](docs/a-la-nx-wait.md)。
+
+2026-12-18，B 单独移植团队提交 `cec7243` 的 [LA musl 主程序文本重定位补丁](third_party/la-musl/main-textrel.patch)，使用上述 musl 1.2.5 固定源包及 MIT 许可。仅在启动时处理有 DT_TEXTREL 的主程序绝对符号重定位。目标字须对齐且位于加载段内，非可写页先临时改为读写、不可执行，完成后恢复原权限。保留原有调度、克隆和消息补丁。
+
+团队另在 ch5 进程链路分开管理 RV 用户进程号与内核栈映射槽。LA 重新适配团队 `4ec7567`、`9ab7cfc` 的线程栈和私有匿名映射思路，复用已验证的高地址物理内存。文件读取在现有权限检查后复制，未引入旧版绕开检查的 resident_io 入口。无新增第三方依赖。
