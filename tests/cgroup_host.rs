@@ -1117,3 +1117,40 @@ fn anonymous_pipe_reuses_pages_under_ram_file_pressure() {
         assert_eq!(t.read("/tmp/cg/a/memory.stat"), "anon 0\nfile 0\n");
     });
 }
+
+#[test]
+fn self_propagated_move_unmount_releases_parent_peer_chain() {
+    run(|t| {
+        const MS_BIND: usize = 4096;
+        const MS_MOVE: usize = 8192;
+        const MS_REC: usize = 16384;
+        const MS_PRIVATE: usize = 1 << 18;
+        const MS_SHARED: usize = 1 << 20;
+        let baseline = t.v.mount_resources();
+        t.mkdir("/tmp/sb");
+        text(16, "/tmp/sb");
+        assert_eq!(t.syscall(40, [16, 16, 0, MS_BIND, 0, 0]), 0);
+        assert_eq!(t.syscall(40, [0, 16, 0, MS_PRIVATE, 0, 0]), 0);
+        t.mkdir("/tmp/sb/d1");
+        t.mkdir("/tmp/sb/d1/a");
+        t.mkdir("/tmp/sb/p1");
+        t.mkdir("/tmp/sb/p2");
+        text(16, "/tmp/sb/d1");
+        text(48, "/tmp/sb/p1");
+        assert_eq!(t.syscall(40, [16, 48, 0, MS_BIND, 0, 0]), 0);
+        assert_eq!(t.syscall(40, [0, 48, 0, MS_SHARED | MS_REC, 0, 0]), 0);
+        text(80, "/tmp/sb/p2");
+        assert_eq!(t.syscall(40, [48, 80, 0, MS_BIND, 0, 0]), 0);
+        // Move p1 onto p2/a -> propagates to p2/a/a (parent/child peer chain).
+        text(112, "/tmp/sb/p2/a");
+        assert_eq!(t.syscall(40, [48, 112, 0, MS_MOVE, 0, 0]), 0);
+        // Unmounting p2/a/a must also release its parent peer p2/a.
+        text(144, "/tmp/sb/p2/a/a");
+        assert_eq!(t.syscall(39, [144, 0, 0, 0, 0, 0]), 0);
+        // Now p2 and sb must unmount cleanly with zero leftover mounts.
+        assert_eq!(t.syscall(39, [80, 0, 0, 0, 0, 0]), 0);
+        text(16, "/tmp/sb");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(t.v.mount_resources(), baseline);
+    });
+}

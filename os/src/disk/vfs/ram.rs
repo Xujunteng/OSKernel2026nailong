@@ -907,8 +907,12 @@ impl Ram {
             .enumerate()
             .skip(start)
             .map(|(index, node)| (index, Self::inode(index), node.mode, &node.location));
-        let aliases = self
-            .aliases
+        let alias_slice = if self.alias_count == 0 {
+            &[][..]
+        } else {
+            &self.aliases[..]
+        };
+        let aliases = alias_slice
             .iter()
             .enumerate()
             .skip(start.saturating_sub(SLOTS))

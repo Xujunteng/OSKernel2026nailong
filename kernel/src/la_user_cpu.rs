@@ -37,9 +37,10 @@ pub(crate) struct SuiteFiles<'a, 'disk> {
     pub disk: &'a mut crate::ext4::Ext4<'disk, crate::la_disk::Disk>,
     // First used by the supervisor and then reused by exec while PLV3 is stopped.
     pub elf_buffer: &'a mut [u8],
-    // Identifies the immutable main image at the start of elf_buffer. Any
-    // PT_INTERP reads use scratch after that prefix.
+    // Identifies the immutable main image at the start of elf_buffer.
     pub cached_exec: Option<(u32, usize)>,
+    // Multi-slot cache of read-only EXT4 binaries packed in elf_buffer[0..used].
+    pub exec_cache: crate::linux_exec::ExecBufferCache,
     pub user_timeout_ms: usize,
     #[cfg(feature = "ltp-target-timeout")]
     pub target_seconds: u64,
@@ -51,10 +52,12 @@ impl SuiteFiles<'_, '_> {
         &mut self,
         offset: usize,
         size: usize,
+        scratch_offset: usize,
         interpreter: &mut Option<crate::vfs::ExecIdentity>,
         loader_key: &mut Option<(u32, usize)>,
     ) -> Result<la_user_elf::Program<'_>, isize> {
-        let (main, scratch) = self.elf_buffer[offset..].split_at_mut(size);
+        let (prefix, scratch) = self.elf_buffer.split_at_mut(scratch_offset);
+        let main = &prefix[offset..offset + size];
         la_user_elf::Program::load(main, |path| {
             let (size, id) = self.descriptors.load_exec_at(
                 self.disk,
@@ -283,7 +286,13 @@ fn try_run(
     let mut interpreter = None;
     #[cfg(feature = "la-suite")]
     let user = filesystem
-        .load_program(0, elf_size, &mut interpreter, &mut None)
+        .load_program(
+            0,
+            elf_size,
+            (elf_size + 15) & !15,
+            &mut interpreter,
+            &mut None,
+        )
         .map_err(|err| match err {
             -2 => "ELF interpreter not found",
             -80 => "invalid ELF interpreter",

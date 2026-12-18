@@ -38,6 +38,7 @@ struct DiskView;
 impl ReadAt for DiskView {
     fn drop_read_cache(&mut self) {
         crate::mm::select_exec_text(None);
+        crate::task::disk_suite::clear_exec_cache();
         if let Some(disk) = DISK.exclusive_access().as_mut() {
             disk.drop_read_cache();
         }
@@ -684,6 +685,15 @@ pub(crate) fn load_exec_at(
     cached: &mut Option<(u32, usize)>,
 ) -> Result<(usize, super::vfs::ExecIdentity), isize> {
     with_files(|files, fs| files.load_exec_at(fs, at, path, output, cached))
+}
+
+pub(crate) fn load_exec_cached(
+    at: (usize, usize),
+    path: &str,
+    buffer: &mut [u8],
+    cache: &mut crate::linux_exec::ExecBufferCache,
+) -> Result<(usize, usize, super::vfs::ExecIdentity, Option<(u32, usize)>), isize> {
+    with_files(|files, fs| files.load_exec_cached(fs, at, path, buffer, cache))
 }
 
 pub(crate) fn exec_identity(path: &str) -> Result<super::vfs::ExecIdentity, isize> {
