@@ -111,6 +111,7 @@ impl Task {
         let [clock, flags, request, remaining, ..] = args;
         let clock = clock as i32;
         let absolute = flags & TIMER_ABSTIME != 0;
+        let start = self.context.trap_ticks();
         let result = (|| {
             match clock {
                 REALTIME | MONOTONIC | BOOTTIME | TAI => (),
@@ -131,12 +132,7 @@ impl Task {
             if !absolute {
                 // Include argument validation in the relative interval. Still
                 // compare against the current clock before parking below.
-                let end = linux_sleep::deadline(
-                    request,
-                    self.context.trap_ticks(),
-                    hz,
-                    UserMemory::load,
-                )?;
+                let end = linux_sleep::deadline(request, start, hz, UserMemory::load)?;
                 return Ok((constant_clock::ticks(), Deadline::counter(end)));
             }
             let delay = linux_sleep::read_timespec(request, UserMemory::load)?;
@@ -159,7 +155,7 @@ impl Task {
                 }
                 self.state = State::ClockSleep {
                     #[cfg(feature = "ltp-target-timeout")]
-                    relative_start: if absolute { 0 } else { now },
+                    relative_start: if absolute { 0 } else { start },
                     deadline,
                     remaining: if absolute { 0 } else { remaining },
                 };

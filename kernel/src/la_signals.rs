@@ -180,8 +180,9 @@ impl Pending {
             }
         } else if room && self.queued_info.try_reserve(1).is_ok() {
             self.queued_info.push((number as u8, info));
-        } else if info.code < 0 {
-            // A directed real-time send needs its own queue entry (SI_TKILL).
+        } else if info.code != 0 {
+            // Only SI_USER can fall back to a bare realtime bit. Self
+            // delivery of a positive code must keep the supplied payload.
             return Err(-11);
         }
         // kill(2) still sets a pending bit if the queue cannot hold siginfo.
@@ -583,6 +584,18 @@ mod tests {
             .send(SIGCHLD as usize, SignalInfo::child(8, 9), true)
             .unwrap();
         assert_eq!(signals.pending.info(SIGCHLD as usize), child);
+    }
+
+    #[test]
+    fn realtime_payload_cannot_downgrade_to_a_bare_bit() {
+        let mut signals = Signals::EMPTY;
+        let plain = SignalInfo::process(7);
+        let queued = SignalInfo { code: 1, ..plain };
+        assert_eq!(signals.send(33, queued, false), Err(-11));
+        assert_eq!(signals.pending.mask, 0);
+        assert_eq!(signals.send(33, plain, false), Ok(()));
+        assert_eq!(signals.pending.mask, bit(33));
+        assert_eq!(signals.pending.records(), 0);
     }
 
     #[test]

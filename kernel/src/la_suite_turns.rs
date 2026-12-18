@@ -47,7 +47,12 @@ impl Turns {
         // The last local worker has already had CPU. Do not give it
         // the global half as well if another ordinary task is waiting.
         let first = ready.next()?;
-        if self.local.is_some_and(|(_, _, served)| served == first) {
+        // After switching to global but before entering PLV3 the local
+        // marker still exists. This scan is for a preempting peer. Skipping
+        // that peer again could leave the new task without a time slice.
+        if self.queue != DispatchQueue::GlobalOrdinary
+            && self.local.is_some_and(|(_, _, served)| served == first)
+        {
             return ready.next().or(Some(first));
         }
         Some(first)
@@ -126,6 +131,9 @@ mod tests {
         assert_eq!(turns.choose_global([4].into_iter()), Some(4));
         assert_eq!(turns.choose_global([].into_iter()), None);
         turns.queue = GlobalOrdinary;
+        // A demoted FIFO leader is active and the only other runnable
+        // worker just had the last local turn. Still arm the time slice.
+        assert_eq!(turns.choose_global([4, 1].into_iter()), Some(4));
         turns.entered(1, 20);
         assert_eq!(turns.choose_global([4, 2].into_iter()), Some(4));
     }

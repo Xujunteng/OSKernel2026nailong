@@ -727,11 +727,13 @@ fn send_to(
     destination: Destination,
 ) -> isize {
     let signo = event.signo;
-    // All disk tasks have UID zero. Count each shared queue once, including a
-    // group whose leader exited while other threads are still running.
+    // Account per real UID, counting a shared queue only at its leader
+    // even when that leader has exited before its last worker.
     let room = signo == 0 || (signo < 32 && event.code >= 0) || {
+        let uid = target.credentials.exclusive_access().uid.real;
         let used: usize = run
             .tasks()
+            .filter(|task| task.credentials.exclusive_access().uid.real == uid)
             .map(|task| {
                 let inner = task.inner_exclusive_access();
                 let private = if matches!(
