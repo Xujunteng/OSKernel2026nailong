@@ -136,6 +136,8 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 
 同日，LA 继续使用原有 musl 1.2.5 源包和 MIT 许可。团队编写的 [clone 回调补丁](third_party/la-musl/linux-clone.patch) 经现有 CLONE_VM 汇编入口传递显式请求的线程标志和退出清零地址。仅允许同时具备 VM 与 SIGHAND 的线程，仍拒绝 CLONE_SETTLS。此类低层回调与调用者复用 TLS，不提供独立的 pthread 运行环境，应仅使用不依赖线程局部状态的操作。双架构内核新增的父进程归属和工作目录共享逻辑沿用仓库 GPL-3.0-only。使用 Codex 辅助实现及验证，未导入其他参赛队代码。
 
+2026-12-18，A 在 RV LP64D 补充解释器使用的同一份 musl 源包（`b76f37fd5625d038141b52184956fb4b7838e9a5`）上增加[调度查询补丁](third_party/musl-rv64/sched-queries.patch)。参考团队已有的 [LA 实现](third_party/la-musl/linux-scheduler.patch)，仅将 sched_getparam 与 sched_getscheduler 转发到 Linux 系统调用，沿用 musl 的 MIT 许可和 [COPYRIGHT](third_party/musl-rv64/COPYRIGHT)。保留归档摘要校验和只读原盘，不替换已有解释器。使用 Codex 辅助编写。
+
 2026-12-15，B 在上述 RV musl 源包（b76f37fd5625d038141b52184956fb4b7838e9a5）上增加 [epoll 参数检查](third_party/musl-rv64/epoll-size.patch)。LP64D 补充解释器在调用 epoll_create1 前对非正的 size 返回 EINVAL。沿用离线源包校验及 MIT 许可，未改测试盘文件。使用 Codex 辅助编写。
 
 2026-12-16，B 在 RV 的 b76f37fd5625d038141b52184956fb4b7838e9a5 和 LA 的 musl 1.2.5 源包上共用 [LP64 消息补丁](third_party/musl-message.patch)。补丁沿用 musl 的 MIT 许可，版权与条款见 [RV COPYRIGHT](third_party/musl-rv64/COPYRIGHT) 和 [LA COPYRIGHT](third_party/la-musl/COPYRIGHT)。离线构建仍校验原始归档。补充解释器用同进程 process_vm_readv 处理 recvmmsg 的两个填充字和 sendmsg 的消息头、控制数据，保留原有长度转换与取消点。内核的同进程向量复制、回环状态查询、TCP 发送错误处理和独立探针由团队按 GPL-3.0-only 编写，使用 Codex 辅助。未引入依赖，未替换测试盘文件。跨进程复制和回环状态修改未实现。
