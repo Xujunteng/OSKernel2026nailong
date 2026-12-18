@@ -167,7 +167,54 @@ static void wall_offset(void) {
     CHECK(advanced >= 1250000000L && advanced < 1250000000L + now(1) - start + 10000000L);
     SAY(ARCH " wall offset and TAI passed\n");
 }
+// The four LA fd waits may keep translations only on a normal return.
+// Exercise immediate completion, delayed resumption, and a different
+// process writing through the same virtual address between wait and wake.
+#ifndef __riscv
+static void fd_wait_returns(void) {
+    i64 ep = SYS(20,0,0,0,0,0,0);
+    CHECK(ep >= 0);
+    i64 event[4];
+    for (int i = 0; i < 64; i++) {
+        Time zero = {0,0};
+        CHECK(SYS(22,ep,event,1,0,0,8) == 0);
+        CHECK(SYS(441,ep,event,1,&zero,0,8) == 0);
+        CHECK(SYS(72,0,0,0,0,&zero,0) == 0);
+        CHECK(SYS(73,0,0,&zero,0,8,0) == 0);
+    }
+    Time delay = split(1000000);
+    i64 start = now(1);
+    CHECK(SYS(441,ep,event,1,&delay,0,8) == 0);
+    CHECK(now(1) - start >= 1000000);
+    CHECK(SYS(57,ep,0,0,0,0,0) == 0);
+
+    int pipe[2];
+    CHECK(SYS(59,pipe,0,0,0,0,0) == 0);
+    volatile i64 canary = 11;
+    i64 child = SYS(220,17,0,0,0,0,0);
+    CHECK(child >= 0);
+    if (!child) {
+        canary = 22;
+        pause_ms(2);
+        CHECK(SYS(64,pipe[1],&canary,8,0,0,0) == 8);
+        quit(0);
+    }
+    struct { int fd; short events, revents; } p = { pipe[0], 1, 0 };
+    delay = split(1000000000);
+    CHECK(SYS(73,&p,1,&delay,0,8,0) == 1 && (p.revents & 1));
+    CHECK(canary == 11);
+    i64 sent = 0;
+    CHECK(SYS(63,pipe[0],&sent,8,0,0,0) == 8 && sent == 22);
+    reap(child);
+    CHECK(SYS(57,pipe[0],0,0,0,0,0) == 0);
+    CHECK(SYS(57,pipe[1],0,0,0,0,0) == 0);
+    SAY("LA fd wait returns passed\n");
+}
+#endif
 void _start(void) {
+#ifndef __riscv
+    fd_wait_returns();
+#endif
     busy_peer();
     idle_turns();
     int failed = selector();

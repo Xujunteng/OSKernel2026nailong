@@ -239,7 +239,13 @@ unsafe fn enter(
             && !cfg!(feature = "la-nx-guard")
             && context.plv == 3
             && (context.estat >> 16) & 63 == 11
-            && matches!(context.regs[11], 35..=38 | 45..=49 | 56..=71 | 78..=83 | 101 | 115 | 285 | 291)
+            && match context.regs[11] {
+                // Only a same-page continuation of an fd wait. A retry at
+                // the syscall PC or delivery to a handler misses NEXT_PC.
+                22 | 72 | 73 | 441 => context.pc % PAGE_SIZE < PAGE_SIZE - 4,
+                35..=38 | 45..=49 | 56..=71 | 78..=83 | 101 | 115 | 285 | 291 => true,
+                _ => false,
+            }
         {
             #[cfg(feature = "la-suite")]
             NEXT_PC.store(
