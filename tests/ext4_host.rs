@@ -10232,6 +10232,114 @@ fn issue80_running_executable_write_protection() {
 }
 
 #[test]
+fn fanotify_resident_ram_checks_read_and_pread_before_copy() {
+    use vfs::User;
+    // Observe whether copyout used the file page or the alias-safe staging
+    // buffer. The synthetic user memory is disjoint from both.
+    thread_local! {
+        static SOURCE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+    struct Reader;
+    impl User for Reader {
+        fn independent_ram_buffer(_: usize, _: usize, _: bool) -> bool {
+            true
+        }
+        fn check(ptr: usize, len: usize, write: bool) -> bool {
+            HostUser::check(ptr, len, write)
+        }
+        fn load(ptr: usize, out: &mut [u8]) -> Result<(), isize> {
+            HostUser::load(ptr, out)
+        }
+        fn store(ptr: usize, data: &[u8]) -> Result<(), isize> {
+            assert_eq!(SOURCE.replace(Some(data.as_ptr() as usize)), None);
+            HostUser::store(ptr, data)
+        }
+        fn path(ptr: usize, out: &mut [u8]) -> Result<&str, isize> {
+            HostUser::path(ptr, out)
+        }
+        fn console_write(_: &[u8]) {
+            unreachable!()
+        }
+    }
+
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    let cwd = -100isize as usize;
+    macro_rules! call {
+        ($id:expr, $a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    HostUser::store(8, b"/tmp/resident\0").unwrap();
+    HostUser::store(40, b"abcde").unwrap();
+    let fd = call!(56, [cwd, 8, 0o102, 0o600, 0, 0]) as usize;
+    assert_eq!(f.try_ram_write::<HostUser>(fd, 40, 5), Ok(Some(5)));
+    let ro = call!(56, [cwd, 8, 0, 0, 0, 0]) as usize;
+    let wo = call!(56, [cwd, 8, 1, 0, 0, 0]) as usize;
+    assert!(matches!(f.map_source_prot(&mut fs, wo, false, 1), Err(-13)));
+    assert!(matches!(f.map_source_prot(&mut fs, ro, true, 3), Err(-13)));
+    let mapping = f.map_source_prot(&mut fs, ro, true, 1).unwrap();
+    assert!(mapping.is_ram() && !mapping.may_write);
+    let pin = mapping.pin_page(0, |_, _, _| unreachable!()).unwrap();
+    let page = pin.address();
+    mapping.release_page(pin);
+    f.fork_process(10, 11).unwrap();
+
+    for mapped in [true, false] {
+        if !mapped {
+            f.release_mapping(&mapping);
+        }
+        for (id, start, bytes) in [(63, 1, b"bc"), (67, 3, b"de")] {
+            for answer in [2u32, 1] {
+                f.select_process(10).unwrap();
+                assert_eq!(call!(62, [fd, 1, 0, 0, 0, 0]), 1);
+                let fan = call!(262, [6, 0, 0, 0, 0, 0]) as usize;
+                assert_eq!(call!(263, [fan, 1, 0x20000, cwd, 8, 0]), 0);
+                f.select_process(11).unwrap();
+                assert_eq!(f.try_ram_write::<HostUser>(fd, 40, 2), Ok(None));
+                assert!(!f.resident_device_io(fd, &mut [0; 2], false));
+                HostUser::store(81, b"??").unwrap();
+                let args = [fd, 81, 2, 3, 0, 0];
+                assert_eq!(
+                    f.syscall_may_block::<Reader, _>(&mut fs, id, args, 11),
+                    None
+                );
+                assert_eq!(SOURCE.get(), None);
+                f.select_process(10).unwrap();
+                assert_eq!(call!(62, [fd, 0, 1, 0, 0, 0]), 1);
+                assert_eq!(call!(63, [fan, 128, 48, 0, 0, 0]), 24);
+                let event = USER.with_borrow(|m| {
+                    assert_eq!(u64::from_le_bytes(m[136..144].try_into().unwrap()), 0x20000);
+                    i32::from_le_bytes(m[144..148].try_into().unwrap()) as usize
+                });
+                HostUser::store(148, &answer.to_le_bytes()).unwrap();
+                assert_eq!(call!(64, [fan, 144, 8, 0, 0, 0]), 8);
+                assert_eq!(call!(57, [event, 0, 0, 0, 0, 0]), 0);
+                // No mark remains on retry. A pending denial still binds.
+                assert_eq!(call!(57, [fan, 0, 0, 0, 0, 0]), 0);
+                f.select_process(11).unwrap();
+                assert!(!f.resident_device_io(fd, &mut [0; 2], false));
+                let result = f.syscall_may_block::<Reader, _>(&mut fs, id, args, 11);
+                if answer == 2 {
+                    assert_eq!(result, Some(-1));
+                    assert_eq!(SOURCE.get(), None);
+                    USER.with_borrow(|m| assert_eq!(&m[81..83], b"??"));
+                } else {
+                    assert_eq!(result, Some(2));
+                    assert_eq!(SOURCE.take().unwrap() == page + start, !mapped);
+                    USER.with_borrow(|m| assert_eq!(&m[81..83], bytes));
+                }
+                let cursor = if answer == 1 && id == 63 { 3 } else { 1 };
+                assert_eq!(call!(62, [fd, 0, 1, 0, 0, 0]), cursor);
+            }
+        }
+    }
+}
+
+#[test]
 fn fanotify_access_waits_for_listener_and_cancels_on_close() {
     use vfs::User;
     let mut image = sample();

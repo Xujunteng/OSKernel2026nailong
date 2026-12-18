@@ -5604,9 +5604,13 @@ impl FileState {
             let mut buffer = self.io_scratch.borrow_mut();
             return Self::read_ext4::<U, R>(fs.storage(), &file, position, ptr, len, &mut buffer);
         }
-        // On LA only bypass staging for page-aligned whole-block transfers.
-        // Mapped files retain the alias-safe fallback in read_user/write_user.
+        // Keep direct reads downstream of fanotify_access, even on retry
+        // after the last mark disappeared. On LA a fragment contained in
+        // both pages needs just one permission-checked U::store.
         let direct = cfg!(any(target_arch = "riscv64", test))
+            || (!write
+                && len <= ram::BLOCK - ptr % ram::BLOCK
+                && len <= ram::BLOCK - position as usize % ram::BLOCK)
             || (ptr.is_multiple_of(ram::BLOCK)
                 && position.is_multiple_of(ram::BLOCK as u64)
                 && len >= ram::BLOCK
