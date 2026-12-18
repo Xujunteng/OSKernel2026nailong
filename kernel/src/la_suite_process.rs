@@ -1079,6 +1079,12 @@ impl<'a> Tasks<'a> {
         let parent_tid = self.slots[self.active].id.pid;
         let share_files = args[0] & CLONE_FILES != 0;
         let share_fs = args[0] & CLONE_FS != 0;
+        // Use the same supervisor boundary as process groups. Nested forks
+        // inherit the job's mounts, even after the job leader has exited.
+        #[cfg(feature = "ltp-job-groups")]
+        let starts_job = !thread && self.target_budget.starts_job(parent);
+        #[cfg(feature = "ltp-job-groups")]
+        let new_mnt = new_mnt || (starts_job && !share_fs);
         let parent_vm = self.slots[group].vm;
         let vm = if thread || shared || vfork {
             parent_vm
@@ -1177,7 +1183,7 @@ impl<'a> Tasks<'a> {
         task.sid = self.slots[group].sid;
         task.pgid = self.slots[group].pgid;
         #[cfg(feature = "ltp-job-groups")]
-        if !thread && self.target_budget.starts_job(parent) {
+        if starts_job {
             task.pgid = pid as i32;
         }
         task.execed = false;

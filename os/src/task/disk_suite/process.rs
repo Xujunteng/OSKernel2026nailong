@@ -120,6 +120,11 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
             .children
             .retain(|p| !Arc::ptr_eq(p, &child))
     };
+    // A supervised shell job owns its mounts for the lifetime of the job,
+    // including any surviving descendants. Keep explicit FS sharing intact.
+    #[cfg(feature = "ltp-job-groups")]
+    let new_mnt =
+        new_mnt || (!thread && flags & CLONE_FS == 0 && super::itimer::starts_job(parent.tgid()));
     if let Err(error) = disk::clone_files(
         parent.tgid(),
         parent.getpid(),

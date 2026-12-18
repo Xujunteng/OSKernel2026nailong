@@ -618,6 +618,37 @@ fn mount_and_cgroup_namespaces_have_independent_proc_views_and_lifetimes() {
 }
 
 #[test]
+fn private_job_mounts_survive_the_leader_and_release_the_controller_on_last_exit() {
+    run(|t| {
+        t.mkdir("/tmp/owned");
+        t.mkdir("/tmp/common");
+        assert_eq!(t.mount("/tmp/common", "tmpfs", ""), 0);
+        assert_eq!(t.write("/tmp/common/data", "shared"), 6);
+        let baseline = t.v.mount_resources();
+        for _ in 0..24 {
+            t.v.clone_process_files(11, 11, 12, false, false, false, true)
+                .unwrap();
+            t.v.select_process(12).unwrap();
+            assert_eq!(t.mount("/tmp/owned", "cgroup", "memory"), 0);
+            t.v.fork_process(12, 13).unwrap();
+            t.v.exit_process(12);
+            t.v.select_process(11).unwrap();
+            assert!(!t.read("/proc/mounts").contains(" /tmp/owned "));
+            t.v.select_process(13).unwrap();
+            assert!(t.read("/proc/mounts").contains(" /tmp/owned cgroup "));
+            assert_eq!(t.read("/tmp/common/data"), "shared");
+            t.v.exit_process(13);
+            t.v.select_process(11).unwrap();
+            assert!(!t.v.cgroup_memory_active());
+            assert_eq!(t.read("/tmp/common/data"), "shared");
+            assert_eq!(t.v.mount_resources(), baseline);
+        }
+        t.unified();
+        assert_eq!(t.read("/tmp/cg/cgroup.controllers"), "cpuset memory\n");
+    });
+}
+
+#[test]
 fn lazy_unmount_32_rounds_remount_fork_mmap_and_bind_aliases() {
     run(|t| {
         let baseline = t.v.mount_resources();
