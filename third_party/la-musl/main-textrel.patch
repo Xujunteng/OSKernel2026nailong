@@ -10,10 +10,10 @@
 +	for (size_t i=0; i<p->phnum; i++, ph=(void *)((char *)ph+p->phentsize)) {
 +		if (ph->p_type != PT_LOAD || offset < ph->p_vaddr ||
 +		    offset - ph->p_vaddr >= ph->p_memsz) continue;
-+		if (ph->p_flags & PF_W) return 0;
 +		size_t *target = laddr(p, offset);
 +		if (ph->p_memsz - (offset-ph->p_vaddr) < sizeof *target ||
 +		    (size_t)target % sizeof *target) _exit(127);
++		if (ph->p_flags & PF_W) return 0;
 +		void *page = (void *)((size_t)target & -PAGE_SIZE);
 +		int prot = ((ph->p_flags & PF_R) ? PROT_READ : 0) |
 +			((ph->p_flags & PF_X) ? PROT_EXEC : 0);

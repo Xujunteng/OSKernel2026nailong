@@ -239,10 +239,11 @@ static void large_private(void) {
         CHECK(base > 0);
         volatile unsigned char *mem = (volatile unsigned char *)base;
         CHECK(free_pages() == before);
-        for (i64 off = 0; off < bytes; off += 4096) {
+        for (i64 off = 0; off < bytes; off += 4096)
             CHECK(mem[off] == 0);
+        CHECK(free_pages() == before);
+        for (i64 off = 0; off < bytes; off += 4096)
             mem[off] = (off / 4096) % 251 + 1;
-        }
         CHECK(free_pages() + pages == before);
         i64 pid = SYS(220,17,0,0,0,0,0);
         CHECK(pid >= 0);
