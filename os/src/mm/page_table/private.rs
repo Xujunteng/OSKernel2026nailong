@@ -98,32 +98,100 @@ impl PageTable {
         false
     }
 
-    pub(in crate::mm) fn unmap_private(&mut self, vpn: VirtPageNum) {
-        if let Some(pte) = self.find_pte(vpn)
-            && pte.bits & PRIVATE != 0
-        {
-            let frame = pte.ppn();
-            *pte = PageTableEntry::empty();
-            if frame != zero_ppn() {
-                release_private(frame);
+    /// Preserve the actual PTE permissions, including an inaccessible leaf.
+    pub(in crate::mm) fn clone_framed(
+        &mut self,
+        vpn: VirtPageNum,
+        src: PageTableEntry,
+    ) -> Option<FrameTracker> {
+        let dest = self.find_pte_create(vpn)?;
+        assert_eq!(dest.bits, 0);
+        let frame = crate::mm::frame_allocator::clone_frame(src.ppn())?;
+        *dest = PageTableEntry::new(frame.ppn, src.flags());
+        Some(frame)
+    }
+
+    // Whole stack and ELF extents have stable, non-overlapping user
+    // ranges. Walk each Sv39 leaf table once, still testing ownership per
+    // entry so holes, PROT_NONE and mprotect changes survive fork.
+    fn leaf_frame(&self, vpn: VirtPageNum) -> Option<PhysPageNum> {
+        let mut ppn = self.root_ppn;
+        for &index in &vpn.indexes()[..2] {
+            let entry = ppn.get_pte_array()[index];
+            if !entry.is_valid()
+                || entry
+                    .flags()
+                    .intersects(PTEFlags::R | PTEFlags::W | PTEFlags::X)
+            {
+                return None;
             }
+            ppn = entry.ppn();
+        }
+        Some(ppn)
+    }
+
+    fn private_chunks(
+        &self,
+        mut first: VirtPageNum,
+        end: VirtPageNum,
+        mut visit: impl FnMut(VirtPageNum, &mut [PageTableEntry]),
+    ) {
+        while first < end {
+            let index = first.indexes()[2];
+            let count = (512 - index).min(end.0 - first.0);
+            if let Some(frame) = self.leaf_frame(first) {
+                visit(first, &mut frame.get_pte_array()[index..index + count]);
+            }
+            first.0 += count;
         }
     }
 
-    /// Page tables are inactive and the caller has budgeted the child's
-    /// intermediate page tables. Both mappings become hardware read-only.
-    pub(in crate::mm) fn fork_private(&self, vpn: VirtPageNum, child: &mut PageTable) {
-        if let Some(parent) = self.find_pte(vpn)
-            && parent.bits & PRIVATE != 0
-        {
-            let dest = child.find_pte_create(vpn).expect("fork page table budget");
-            assert_eq!(dest.bits, 0);
-            if parent.ppn() != zero_ppn() {
-                retain_private(parent.ppn());
+    pub(in crate::mm) fn unmap_private(&mut self, vpn: VirtPageNum) {
+        self.release_private_range(vpn, VirtPageNum(vpn.0 + 1));
+    }
+
+    pub(in crate::mm) fn release_private_range(&mut self, first: VirtPageNum, end: VirtPageNum) {
+        self.private_chunks(first, end, |_, leaves| {
+            for pte in leaves {
+                if pte.bits & PRIVATE != 0 {
+                    let frame = pte.ppn();
+                    *pte = PageTableEntry::empty();
+                    if frame != zero_ppn() {
+                        release_private(frame);
+                    }
+                }
             }
-            parent.bits &= !usize::from(PTEFlags::W.bits());
-            *dest = *parent;
-        }
+        });
+    }
+
+    /// The two page tables are distinct and inactive. Retain physical
+    /// ownership before exposing a child leaf, never propagate hardware W.
+    pub(in crate::mm) fn fork_private_range(
+        &self,
+        first: VirtPageNum,
+        end: VirtPageNum,
+        child: &mut PageTable,
+    ) {
+        self.private_chunks(first, end, |vpn, parents| {
+            child.prepare_leaf(vpn).expect("fork page table budget");
+            let frame = child.leaf_frame(vpn).expect("prepared fork table");
+            let index = vpn.indexes()[2];
+            for (parent, dest) in parents.iter_mut().zip(&mut frame.get_pte_array()[index..]) {
+                if parent.bits & PRIVATE == 0 {
+                    continue;
+                }
+                assert_eq!(dest.bits, 0);
+                if parent.ppn() != zero_ppn() {
+                    retain_private(parent.ppn());
+                }
+                parent.bits &= !usize::from(PTEFlags::W.bits());
+                *dest = *parent;
+            }
+        });
+    }
+
+    pub(in crate::mm) fn fork_private(&self, vpn: VirtPageNum, child: &mut PageTable) {
+        self.fork_private_range(vpn, VirtPageNum(vpn.0 + 1), child);
     }
 
     /// PROT_NONE can still hold a frame. The global zero frame is free.

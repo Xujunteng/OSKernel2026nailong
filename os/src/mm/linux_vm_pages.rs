@@ -625,12 +625,11 @@ impl GuestVm {
         if base > SIGNAL_RETURN_ADDR - ARENA_PAGES * PAGE {
             return Err("Linux VM arena exceeds Sv39 user space");
         }
+        table
+            .prepare_user_range(&stack)
+            .ok_or("no page table for user stack")?;
         for address in stack.clone().step_by(PAGE) {
-            let vpn = VirtAddr::from(address).floor();
-            table
-                .prepare_leaf(vpn)
-                .ok_or("no page table for user stack")?;
-            table.map_private_zero(vpn, 3);
+            table.map_private_zero(VirtAddr::from(address).floor(), 3);
         }
         Ok(Self {
             stack,
@@ -693,11 +692,8 @@ impl GuestVm {
             .iter()
             .filter(|p| p.prot != 0)
             .map(|p| p.addr);
-        let private = self
-            .stack
-            .clone()
-            .step_by(PAGE)
-            .chain(layout.private_anon_addresses());
+        child.prepare_user_range(&self.stack).ok_or(ENOMEM)?;
+        let private = layout.private_anon_addresses();
         for addr in private.chain(present) {
             let table = addr / (PAGE * (PAGE / size_of::<usize>()));
             if previous != Some(table) {
@@ -723,12 +719,14 @@ impl GuestVm {
             page.map(child);
             pages.push(page);
         }
-        for addr in self
-            .stack
-            .clone()
-            .step_by(PAGE)
-            .chain(layout.private_anon_addresses())
-        {
+        // The fixed stack lies below the layout's anonymous arena and
+        // cannot carry arena-specific WIPEONFORK or DONTFORK policies.
+        parent_table.fork_private_range(
+            VirtAddr::from(self.stack.start).floor(),
+            VirtAddr::from(self.stack.end).ceil(),
+            child,
+        );
+        for addr in layout.private_anon_addresses() {
             let vpn = VirtAddr::from(addr).floor();
             if layout.wipe_on_fork(addr) {
                 child.map_private_zero(
@@ -789,7 +787,11 @@ impl GuestVm {
     }
 
     pub(super) fn release(&self, table: &mut PageTable) {
-        for addr in self.private_addresses() {
+        table.release_private_range(
+            VirtAddr::from(self.stack.start).floor(),
+            VirtAddr::from(self.stack.end).ceil(),
+        );
+        for addr in self.layout.private_anon_addresses() {
             table.unmap_private(VirtAddr::from(addr).floor());
         }
         for page in &self.pages.entries {

@@ -794,10 +794,28 @@ impl MemorySet {
             let new_area = MapArea::from_another(area);
             #[cfg(feature = "disk-suite")]
             if area.map_type == MapType::PrivateImage {
+                user_space.page_table.fork_private_range(
+                    area.vpn_range.get_start(),
+                    area.vpn_range.get_end(),
+                    &mut memory_set.page_table,
+                );
+                memory_set.areas.push(new_area);
+                continue;
+            }
+            #[cfg(feature = "disk-suite")]
+            if area.map_type == MapType::Framed {
+                let mut new_area = new_area;
+                new_area
+                    .data_frames
+                    .try_reserve_exact(area.data_frames.len())
+                    .map_err(|_| -12isize)?;
                 for vpn in area.vpn_range {
-                    user_space
+                    let src = user_space.page_table.translate(vpn).expect("framed parent");
+                    let frame = memory_set
                         .page_table
-                        .fork_private(vpn, &mut memory_set.page_table);
+                        .clone_framed(vpn, src)
+                        .ok_or(-12isize)?;
+                    new_area.data_frames.push(frame);
                 }
                 memory_set.areas.push(new_area);
                 continue;
@@ -836,9 +854,8 @@ impl MemorySet {
     fn release_image_pages(&mut self) {
         for area in &self.areas {
             if area.map_type == MapType::PrivateImage {
-                for vpn in area.vpn_range {
-                    self.page_table.unmap_private(vpn);
-                }
+                self.page_table
+                    .release_private_range(area.vpn_range.get_start(), area.vpn_range.get_end());
             }
         }
     }
