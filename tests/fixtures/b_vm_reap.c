@@ -68,6 +68,44 @@ static void stack_lifetime(void) {
     SAY(ARCH " delayed wait passed\n");
 }
 
+// Keep allocator reservations live while splitting guarded pthread stacks.
+// Alternate requests with and without MAP_STACK, then check a late RW mmap.
+static void guarded_stacks(void) {
+    enum { PAGE = 4096, SIZE = (2 << 20) + PAGE, ARENA = 64 << 20 };
+    enum { ARENAS = 8, STACKS = 144 };
+    enum { PRIVATE_ANON = 0x22, NORESERVE = 0x4000, STACK = 0x20000 };
+    i64 arenas[ARENAS], stacks[STACKS];
+    for (int i = 0; i < ARENAS; ++i) {
+        arenas[i] = SYS(222,0,ARENA,0,PRIVATE_ANON | NORESERVE,-1,0);
+        CHECK(arenas[i] > 0);
+        CHECK(SYS(226,arenas[i],PAGE,3,0,0,0) == 0);
+    }
+    for (int i = 0; i < STACKS; ++i) {
+        i64 flags = PRIVATE_ANON | (i % 2 ? STACK : 0);
+        i64 p = SYS(222,0,SIZE,0,flags,-1,0);
+        CHECK(p > 0);
+        CHECK(SYS(226,p+PAGE,SIZE-PAGE,3,0,0,0) == 0);
+        CHECK(SYS(113,1,p,0,0,0,0) == -14); // clock_gettime cannot write the guard
+        *(volatile unsigned char *)(p+SIZE-1) = i + 1;
+        stacks[i] = p;
+    }
+    // Late worker allocations can need more than half the RV low arena.
+    const i64 bytes = 40L << 20;
+    i64 data = SYS(222,0,bytes,3,PRIVATE_ANON,-1,0);
+    CHECK(data > 0);
+    *(volatile unsigned char *)(data+bytes-1) = 73;
+    CHECK(*(volatile unsigned char *)data == 0);
+    CHECK(*(volatile unsigned char *)(data+bytes-1) == 73);
+    CHECK(SYS(215,data,bytes,0,0,0,0) == 0);
+    for (int i = STACKS - 1; i >= 0; --i) {
+        CHECK(*(volatile unsigned char *)(stacks[i]+SIZE-1) == i + 1);
+        CHECK(SYS(215,stacks[i],SIZE,0,0,0,0) == 0);
+    }
+    for (int i = ARENAS - 1; i >= 0; --i)
+        CHECK(SYS(215,arenas[i],ARENA,0,0,0,0) == 0);
+    SAY(ARCH " guarded stacks passed\n");
+}
+
 static void vm_range(void) {
     const i64 size = 640L << 20, span = 2L << 20;
     const i64 r = SYS(222,0,size,1,0x8022,-1,0);
@@ -267,6 +305,7 @@ static void large_private(void) {
 void _start(void) {
     leader_exit();
     stack_lifetime();
+    guarded_stacks();
     vm_range();
 #ifdef __loongarch__
     large_private();
