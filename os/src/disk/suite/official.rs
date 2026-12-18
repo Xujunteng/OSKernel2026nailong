@@ -182,8 +182,8 @@ pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outc
                 "cyclictest" => 180_000,
                 // Expand per-combination budgets within the shared 7200 s
                 // platform limit so lmbench and LTP cover later cases.
-                "lmbench" => 800_000,
-                "ltp" => 900_000,
+                "lmbench" => 1_300_000,
+                "ltp" => 1_200_000,
                 "unixbench" => 120_000,
                 _ => 60_000,
             },
