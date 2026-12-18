@@ -928,6 +928,10 @@ impl User for UserMemory {
         mm::copy_to_user(active_user_token(), address as *mut u8, input).ok_or(-14isize)
     }
 
+    fn zero_user(address: usize, len: usize) -> Result<(), isize> {
+        mm::zero_user(active_user_token(), address as *mut u8, len).ok_or(-14isize)
+    }
+
     fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
         let bytes = mm::read_user_c_string(active_user_token(), address as *const u8, output)
             .map_err(|error| match error {

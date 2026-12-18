@@ -79,6 +79,31 @@ pub(crate) struct FilePages {
     extra: [usize; PAGE_COUNT - RESERVED_PAGES],
 }
 
+fn zero_slice_fast(bytes: &mut [u8]) {
+    let ptr = bytes.as_mut_ptr();
+    let len = bytes.len();
+    if len >= 64 && ptr.cast::<u64>().is_aligned() {
+        let words = len / 8;
+        let dst = ptr.cast::<u64>();
+        let mut i = 0;
+        while i + 8 <= words {
+            for j in i..i + 8 {
+                // SAFETY: aligned writable slice within `bytes`.
+                unsafe { dst.add(j).write_volatile(0) };
+            }
+            i += 8;
+        }
+        while i < words {
+            // SAFETY: remaining aligned words within `bytes`.
+            unsafe { dst.add(i).write_volatile(0) };
+            i += 1;
+        }
+        bytes[words * 8..].fill(0);
+    } else {
+        bytes.fill(0);
+    }
+}
+
 impl FilePages {
     pub(crate) const fn new() -> Self {
         Self {
@@ -121,7 +146,7 @@ impl FilePages {
             self.extra[slot - RESERVED_PAGES] = address;
         }
         if clear {
-            self.edit(slot, |bytes| bytes.fill(0));
+            self.edit(slot, |bytes| zero_slice_fast(bytes));
         }
         Ok(())
     }
@@ -281,6 +306,11 @@ impl PagePool {
 
     fn allocate(&mut self, clear: bool) -> Result<u16> {
         self.allocate_kind(clear, Owner::File)
+    }
+
+    #[inline]
+    fn slot_prezeroed(slot: u16) -> bool {
+        cfg!(target_arch = "riscv64") && usize::from(slot) >= RESERVED_PAGES
     }
 
     fn free(&mut self, slot: u16) {
@@ -1971,7 +2001,6 @@ impl Ram {
         address: usize,
         len: usize,
     ) -> Result<Option<usize>> {
-        static ZERO: [u8; BLOCK] = [0; BLOCK];
         let node = self.get(inode)?;
         if node.mappings != 0 {
             return Ok(None);
@@ -1992,7 +2021,7 @@ impl Ram {
                 self.pool
                     .edit(slot, |page| U::store(address, &page[within..within + len]))?;
             } else {
-                U::store(address, &ZERO[..len])?;
+                U::zero_user(address, len)?;
             }
             return Ok(Some(len));
         }
@@ -2000,29 +2029,70 @@ impl Ram {
         let mut hint = offset / BLOCK;
         while done < len {
             let position = offset + done;
-            let within = position % BLOCK;
-            let start = done;
-            let end = done + (BLOCK - within).min(len - done);
-            let mut store = |page: &[u8; BLOCK]| -> Result<()> {
-                while done < end {
-                    let dst = address.checked_add(done).ok_or(super::EFAULT)?;
-                    let count = (end - done).min(BLOCK - dst % BLOCK);
-                    let page_start = within + (done - start);
-                    U::store(dst, &page[page_start..page_start + count])?;
-                    done += count;
+            let logical = position / BLOCK;
+            match node.page_index_hint(logical, hint) {
+                Ok(idx) => {
+                    hint = idx + 1;
+                    let slot = node.pages[idx].slot;
+                    let within = position % BLOCK;
+                    let start = done;
+                    let end = done + (BLOCK - within).min(len - done);
+                    let status = self.pool.edit(slot, |page| -> Result<()> {
+                        while done < end {
+                            let dst = address.checked_add(done).ok_or(super::EFAULT)?;
+                            let count = (end - done).min(BLOCK - dst % BLOCK);
+                            let page_start = within + (done - start);
+                            U::store(dst, &page[page_start..page_start + count])?;
+                            done += count;
+                        }
+                        Ok(())
+                    });
+                    if let Err(error) = status {
+                        if done == 0 {
+                            return Err(error);
+                        }
+                        break;
+                    }
                 }
-                Ok(())
-            };
-            let status = if let Some(slot) = node.page_with_hint(position / BLOCK, &mut hint) {
-                self.pool.edit(slot, |page| store(page))
-            } else {
-                store(&ZERO)
-            };
-            if let Err(error) = status {
-                if done == 0 {
-                    return Err(error);
+                Err(insert_idx) => {
+                    // Batch the entire contiguous verified sparse hole up to
+                    // the next allocated page into one direct zero_user pass.
+                    hint = insert_idx;
+                    let next_alloc_off = node
+                        .pages
+                        .get(insert_idx)
+                        .map_or(offset + len, |p| p.logical.saturating_mul(BLOCK));
+                    let hole_len = next_alloc_off.saturating_sub(position).min(len - done);
+                    let Some(dst) = address.checked_add(done) else {
+                        if done == 0 {
+                            return Err(super::EFAULT);
+                        }
+                        break;
+                    };
+                    if U::zero_user(dst, hole_len).is_ok() {
+                        done += hole_len;
+                        continue;
+                    }
+                    // Fallback page-by-page so a partial user buffer still
+                    // receives every valid prefix page before EFAULT.
+                    let target_end = done + hole_len;
+                    while done < target_end {
+                        let Some(page_dst) = address.checked_add(done) else {
+                            if done == 0 {
+                                return Err(super::EFAULT);
+                            }
+                            return Ok(Some(done));
+                        };
+                        let count = (target_end - done).min(BLOCK - page_dst % BLOCK);
+                        if let Err(error) = U::zero_user(page_dst, count) {
+                            if done == 0 {
+                                return Err(error);
+                            }
+                            return Ok(Some(done));
+                        }
+                        done += count;
+                    }
                 }
-                break;
             }
         }
         Ok(Some(done))
@@ -2088,7 +2158,10 @@ impl Ram {
                     }
                     let node = &mut self.nodes[index];
                     node.pages.try_reserve(1).map_err(|_| ENOSPC)?;
-                    let slot = self.pool.allocate(len != BLOCK)?;
+                    // Defer zeroing the untouched prefix/suffix until after
+                    // U::load succeeds so we never overwrite freshly zeroed
+                    // bytes or waste cycles on a faulting user pointer.
+                    let slot = self.pool.allocate(false)?;
                     node.pages.insert(
                         insert_idx,
                         PageEntry {
@@ -2106,7 +2179,16 @@ impl Ram {
             }
             let slot = node.pages[page_idx].slot;
             if let Err(error) = self.pool.edit(slot, |page| {
-                U::load(address, &mut page[within..within + len])
+                U::load(address, &mut page[within..within + len])?;
+                if !existed && len != BLOCK && !PagePool::slot_prezeroed(slot) {
+                    if within != 0 {
+                        zero_slice_fast(&mut page[..within]);
+                    }
+                    if within + len < BLOCK {
+                        zero_slice_fast(&mut page[within + len..]);
+                    }
+                }
+                Ok(())
             }) {
                 if !existed {
                     let removed = node.pages.remove(page_idx);

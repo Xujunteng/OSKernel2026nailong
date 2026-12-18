@@ -13235,6 +13235,67 @@ fn try_ram_fast_io_covers_seek_pread_pwrite_vector_and_fstat() {
 }
 
 #[test]
+fn sparse_hole_batched_read_and_truncate_reexpand_preserve_zeros() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(12).unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/sparse-batch\0").unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 16, 0o102, 0o600, 0, 0]);
+    assert_eq!(fd, 3);
+    // ftruncate to 100 MiB must not allocate physical pages.
+    let hundred_mib = 100 * 1024 * 1024usize;
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 46, [3, hundred_mib, 0, 0, 0, 0]),
+        0
+    );
+    let free_after_trunc = f.memory().free;
+    // Write a single 6-byte island at offset 8192 + 10.
+    HostUser::store(64, b"ISLAND").unwrap();
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(68, [3, 64, 6, 8192 + 10, 0, 0]),
+        Ok(Some(6))
+    );
+    assert_eq!(f.memory().free, free_after_trunc - 1);
+    // Pre-fill user buffer with 0xAA and read from a multi-page hole at 64 MiB.
+    USER.with_borrow_mut(|b| b[256..768].fill(0xAA));
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(67, [3, 256, 512, 64 * 1024 * 1024, 0, 0]),
+        Ok(Some(512))
+    );
+    USER.with_borrow(|b| assert!(b[256..768].iter().all(|&byte| byte == 0)));
+    // Reading a sparse hole must not allocate physical pages.
+    assert_eq!(f.memory().free, free_after_trunc - 1);
+    // Read across hole + island boundary (offset 8192 - 4, len 24).
+    USER.with_borrow_mut(|b| b[256..280].fill(0x55));
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(67, [3, 256, 24, 8188, 0, 0]),
+        Ok(Some(24))
+    );
+    USER.with_borrow(|b| {
+        assert_eq!(&b[256..270], &[0u8; 14]);
+        assert_eq!(&b[270..276], b"ISLAND");
+        assert_eq!(&b[276..280], &[0u8; 4]);
+    });
+    // Truncate to 0 and re-expand to 16 KiB: old island must be gone.
+    assert_eq!(f.syscall::<HostUser, _>(&mut fs, 46, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(f.memory().free, free_after_trunc);
+    assert_eq!(
+        f.syscall::<HostUser, _>(&mut fs, 46, [3, 16384, 0, 0, 0, 0]),
+        0
+    );
+    USER.with_borrow_mut(|b| b[256..280].fill(0x77));
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(67, [3, 256, 24, 8188, 0, 0]),
+        Ok(Some(24))
+    );
+    USER.with_borrow(|b| assert_eq!(&b[256..280], &[0u8; 24]));
+}
+
+#[test]
 fn shared_mapping_consistency_truncate_drop_caches_and_unlink() {
     use vfs::User;
     let mut image = sample();

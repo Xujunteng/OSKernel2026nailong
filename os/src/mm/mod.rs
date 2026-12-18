@@ -37,7 +37,7 @@ pub use memory_set::{KERNEL_SPACE, MapPermission, MemorySet, TaskAddressSpace};
 pub use page_table::PageTableEntry;
 use page_table::{PTEFlags, PageTable};
 #[cfg(feature = "disk-suite")]
-pub(crate) use page_table::{check_user_range, copy_from_user};
+pub(crate) use page_table::{check_user_range, copy_from_user, zero_user};
 pub(crate) use page_table::{
     copy_to_user, read_user_c_string, translated_byte_buffer, writable_user_byte,
 };

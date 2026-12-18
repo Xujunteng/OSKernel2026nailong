@@ -265,6 +265,19 @@ pub(crate) trait User {
     fn check(address: usize, len: usize, write: bool) -> bool;
     fn load(address: usize, output: &mut [u8]) -> Result<()>;
     fn store(address: usize, input: &[u8]) -> Result<()>;
+    /// Zero `len` writable user bytes starting at `address`. Implementations
+    /// may override this with a direct page-table zeroing pass.
+    fn zero_user(address: usize, len: usize) -> Result<()> {
+        static ZERO: [u8; ram::BLOCK] = [0; ram::BLOCK];
+        let mut done = 0;
+        while done < len {
+            let dst = address.checked_add(done).ok_or(EFAULT)?;
+            let step = (len - done).min(ram::BLOCK - dst % ram::BLOCK);
+            Self::store(dst, &ZERO[..step])?;
+            done += step;
+        }
+        Ok(())
+    }
     fn path(address: usize, output: &mut [u8]) -> Result<&str>;
     fn console_write(bytes: &[u8]);
     /// Can we copy this buffer without faulting back into the file cache?

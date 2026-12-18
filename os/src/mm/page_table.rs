@@ -630,3 +630,58 @@ pub(crate) fn copy_to_user(token: usize, ptr: *mut u8, mut bytes: &[u8]) -> Opti
     }
     Some(())
 }
+
+/// Zero `len` writable user bytes after validating every destination page.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn zero_user(token: usize, ptr: *mut u8, len: usize) -> Option<()> {
+    if len == 0 {
+        return Some(());
+    }
+    let start = ptr as usize;
+    let end = user_buffer_end(start, len)?;
+    let page_table = PageTable::from_token(token);
+    let va = VirtAddr::from(start);
+    let first_len = (end - start).min(PAGE_SIZE - va.page_offset());
+    let first_dst = page_table.user_byte_address(va, UserAccess::Write)?;
+    if first_len == len {
+        // SAFETY: single validated writable user page on this non-scheduling hart.
+        unsafe { core::ptr::write_bytes(first_dst, 0, len) };
+        return Some(());
+    }
+    const STACK_CHUNKS: usize = 32;
+    let mut chunks = [(core::ptr::null_mut::<u8>(), 0usize); STACK_CHUNKS];
+    chunks[0] = (first_dst, first_len);
+    let mut count = 1;
+    let mut cur = start + first_len;
+    while cur < end && count < STACK_CHUNKS {
+        let vpn = VirtAddr::from(cur).floor();
+        let l0 = page_table.find_l0_table(vpn)?;
+        let mut idx = vpn.indexes()[2];
+        while cur < end && idx < 512 && count < STACK_CHUNKS {
+            let offset = cur & (PAGE_SIZE - 1);
+            let dst = PageTable::resolve_leaf_pte(&mut l0[idx], offset, UserAccess::Write)?;
+            let step = (end - cur).min(PAGE_SIZE - offset);
+            chunks[count] = (dst, step);
+            count += 1;
+            cur += step;
+            idx += 1;
+        }
+    }
+    if cur < end {
+        let tail = translated_byte_buffer(token, cur as *const u8, end - cur, UserAccess::Write)?;
+        for &(address, length) in &chunks[..count] {
+            // SAFETY: every page in the full range was validated writable before the first store.
+            unsafe { core::ptr::write_bytes(address, 0, length) };
+        }
+        for (address, length) in tail {
+            // SAFETY: every page in the full range was validated writable before the first store.
+            unsafe { core::ptr::write_bytes(address, 0, length) };
+        }
+        return Some(());
+    }
+    for &(address, length) in &chunks[..count] {
+        // SAFETY: every page in the full range was validated writable before the first store.
+        unsafe { core::ptr::write_bytes(address, 0, length) };
+    }
+    Some(())
+}

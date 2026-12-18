@@ -92,7 +92,8 @@ unsafe fn copy_private_page(source: *const u8, target: *mut u8) {
     }
 }
 
-// The same aligned copy also works for a whole validated user page.
+// The same aligned word copy also accelerates aligned sub-page transfers
+// (such as 1 KiB iozone/dio_sparse blocks) on freestanding loongarch64.
 /// # Safety
 /// The two ranges must be disjoint, valid for len bytes and stable throughout.
 #[cfg(feature = "la-suite")]
@@ -100,9 +101,66 @@ unsafe fn copy_user_bytes(src: *const u8, dst: *mut u8, len: usize) {
     if len == PAGE_SIZE && src.cast::<u64>().is_aligned() && dst.cast::<u64>().is_aligned() {
         // SAFETY: the disjoint ranges are complete word-aligned pages.
         unsafe { copy_private_page(src, dst) };
+    } else if len >= 64 && src.cast::<u64>().is_aligned() && dst.cast::<u64>().is_aligned() {
+        let words = len / 8;
+        let mut i = 0;
+        let src_w = src.cast::<u64>();
+        let dst_w = dst.cast::<u64>();
+        while i + 8 <= words {
+            for j in i..i + 8 {
+                // SAFETY: aligned disjoint word range within validated buffers.
+                unsafe { dst_w.add(j).write_volatile(src_w.add(j).read()) };
+            }
+            i += 8;
+        }
+        while i < words {
+            // SAFETY: remaining aligned words within validated buffers.
+            unsafe { dst_w.add(i).write_volatile(src_w.add(i).read()) };
+            i += 1;
+        }
+        let rem = len & 7;
+        if rem != 0 {
+            // SAFETY: trailing bytes within validated buffers.
+            unsafe {
+                src.add(words * 8)
+                    .copy_to_nonoverlapping(dst.add(words * 8), rem)
+            };
+        }
     } else {
         // SAFETY: byte alignment suffices for the caller's valid ranges.
         unsafe { src.copy_to_nonoverlapping(dst, len) };
+    }
+}
+
+/// Zero a validated writable user range using 64-bit stores on aligned spans.
+/// # Safety
+/// `dst..dst+len` must be valid writable memory while PLV3 is stopped.
+#[cfg(feature = "la-suite")]
+unsafe fn zero_user_bytes(dst: *mut u8, len: usize) {
+    if len >= 64 && dst.cast::<u64>().is_aligned() {
+        let words = len / 8;
+        let dst_w = dst.cast::<u64>();
+        let mut i = 0;
+        while i + 8 <= words {
+            for j in i..i + 8 {
+                // SAFETY: aligned writable word range within validated buffer.
+                unsafe { dst_w.add(j).write_volatile(0) };
+            }
+            i += 8;
+        }
+        while i < words {
+            // SAFETY: remaining aligned words within validated buffer.
+            unsafe { dst_w.add(i).write_volatile(0) };
+            i += 1;
+        }
+        let rem = len & 7;
+        if rem != 0 {
+            // SAFETY: trailing bytes within validated buffer.
+            unsafe { core::ptr::write_bytes(dst.add(words * 8), 0, rem) };
+        }
+    } else {
+        // SAFETY: validated writable user range.
+        unsafe { core::ptr::write_bytes(dst, 0, len) };
     }
 }
 
@@ -900,7 +958,7 @@ impl crate::vfs::User for UserMemory {
             unsafe { first_src.copy_to_nonoverlapping(output.as_mut_ptr(), len) };
             return Ok(());
         }
-        const STACK_CHUNKS: usize = 16;
+        const STACK_CHUNKS: usize = 32;
         let mut chunks = [(core::ptr::null_mut::<u8>(), 0usize); STACK_CHUNKS];
         chunks[0] = (first_src, first_avail);
         let mut count = 1;
@@ -918,13 +976,13 @@ impl crate::vfs::User for UserMemory {
         let mut out_off = 0;
         for &(src, step) in &chunks[..count] {
             // SAFETY: complete user range was validated and PLV3 is stopped.
-            unsafe { src.copy_to_nonoverlapping(output.as_mut_ptr().add(out_off), step) };
+            unsafe { copy_user_bytes(src, output.as_mut_ptr().add(out_off), step) };
             out_off += step;
         }
         if done < len {
             walk_user(address + done, len - done, false, |source, offset, n| {
                 // SAFETY: remaining pages were validated above while PLV3 is stopped.
-                unsafe { source.copy_to_nonoverlapping(output.as_mut_ptr().add(done + offset), n) };
+                unsafe { copy_user_bytes(source, output.as_mut_ptr().add(done + offset), n) };
             });
         }
         Ok(())
@@ -946,10 +1004,10 @@ impl crate::vfs::User for UserMemory {
         let (first_dst, first_avail) = user_chunk(address, true).ok_or(-14isize)?;
         if first_avail >= len {
             // SAFETY: single validated writable user page while PLV3 is stopped.
-            unsafe { input.as_ptr().copy_to_nonoverlapping(first_dst, len) };
+            unsafe { copy_user_bytes(input.as_ptr(), first_dst, len) };
             return Ok(());
         }
-        const STACK_CHUNKS: usize = 16;
+        const STACK_CHUNKS: usize = 32;
         let mut chunks = [(core::ptr::null_mut::<u8>(), 0usize); STACK_CHUNKS];
         chunks[0] = (first_dst, first_avail);
         let mut count = 1;
@@ -967,18 +1025,51 @@ impl crate::vfs::User for UserMemory {
         let mut in_off = 0;
         for &(dst, step) in &chunks[..count] {
             // SAFETY: complete user range was validated writable before the first store.
-            unsafe { input.as_ptr().add(in_off).copy_to_nonoverlapping(dst, step) };
+            unsafe { copy_user_bytes(input.as_ptr().add(in_off), dst, step) };
             in_off += step;
         }
         if done < len {
             walk_user(address + done, len - done, true, |target, offset, n| {
                 // SAFETY: remaining pages were validated writable above while PLV3 is stopped.
-                unsafe {
-                    input
-                        .as_ptr()
-                        .add(done + offset)
-                        .copy_to_nonoverlapping(target, n)
-                };
+                unsafe { copy_user_bytes(input.as_ptr().add(done + offset), target, n) };
+            });
+        }
+        Ok(())
+    }
+
+    fn zero_user(address: usize, len: usize) -> Result<(), isize> {
+        if len == 0 {
+            return Ok(());
+        }
+        if len <= PAGE_SIZE - address % PAGE_SIZE {
+            let (page, _) = user_chunk(address, true).ok_or(-14isize)?;
+            // SAFETY: single validated writable user page while PLV3 is stopped.
+            unsafe { zero_user_bytes(page, len) };
+            return Ok(());
+        }
+        address.checked_add(len).ok_or(-14isize)?;
+        const STACK_CHUNKS: usize = 32;
+        let mut chunks = [(core::ptr::null_mut::<u8>(), 0usize); STACK_CHUNKS];
+        let mut count = 0;
+        let mut done = 0;
+        while done < len && count < STACK_CHUNKS {
+            let (dst, avail) = user_chunk(address + done, true).ok_or(-14isize)?;
+            let step = avail.min(len - done);
+            chunks[count] = (dst, step);
+            count += 1;
+            done += step;
+        }
+        if done < len && !Self::check(address + done, len - done, true) {
+            return Err(-14);
+        }
+        for &(dst, step) in &chunks[..count] {
+            // SAFETY: complete user range was validated writable before zeroing.
+            unsafe { zero_user_bytes(dst, step) };
+        }
+        if done < len {
+            walk_user(address + done, len - done, true, |target, _, n| {
+                // SAFETY: remaining pages were validated writable above while PLV3 is stopped.
+                unsafe { zero_user_bytes(target, n) };
             });
         }
         Ok(())
