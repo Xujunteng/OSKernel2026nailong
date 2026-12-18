@@ -1974,6 +1974,24 @@ impl Ram {
         }
         let offset = usize::try_from(offset).map_err(|_| EINVAL)?;
         let len = len.min(node.size.saturating_sub(offset));
+        if len == 0 {
+            return Ok(Some(0));
+        }
+        // Fast path for a single-page read into a single user page (e.g. 1 KiB
+        // or 4 KiB reads from a resident RAM file or sparse hole).
+        let within = offset % BLOCK;
+        if len <= BLOCK - within
+            && len <= BLOCK - address % BLOCK
+            && address.checked_add(len).is_some()
+        {
+            if let Some(slot) = node.page(offset / BLOCK) {
+                self.pool
+                    .edit(slot, |page| U::store(address, &page[within..within + len]))?;
+            } else {
+                U::store(address, &ZERO[..len])?;
+            }
+            return Ok(Some(len));
+        }
         let mut done = 0;
         let mut hint = offset / BLOCK;
         while done < len {
@@ -2018,12 +2036,10 @@ impl Ram {
         let index = Self::index(inode)?;
         let mount = self.nodes[index].mount;
         let mount_limit = self.mount_limit(mount);
-        let mut mount_used = if mount_limit.is_some() {
-            self.mount_blocks(mount)
-        } else {
-            0
-        };
-        let node = &mut self.nodes[index];
+        // Compute mount_used lazily only if a new block must be allocated,
+        // avoiding an O(inodes) scan on every in-place overwrite.
+        let mut mount_used: Option<usize> = None;
+        let node = &self.nodes[index];
         if !node.live {
             return Err(ENOENT);
         }
@@ -2057,12 +2073,16 @@ impl Ram {
             && address.checked_add(len).is_some()
         {
             let logical = offset / BLOCK;
-            let (page_idx, existed) = match node.page_index(logical) {
+            let (page_idx, existed) = match self.nodes[index].page_index(logical) {
                 Ok(idx) => (idx, true),
                 Err(insert_idx) => {
-                    if mount_limit.is_some_and(|limit| mount_used >= limit) {
-                        return Err(ENOSPC);
+                    if let Some(limit) = mount_limit {
+                        let used = self.mount_blocks(mount);
+                        if used >= limit {
+                            return Err(ENOSPC);
+                        }
                     }
+                    let node = &mut self.nodes[index];
                     node.pages.try_reserve(1).map_err(|_| ENOSPC)?;
                     let slot = self.pool.allocate(len != BLOCK)?;
                     node.pages.insert(
@@ -2076,6 +2096,7 @@ impl Ram {
                     (insert_idx, false)
                 }
             };
+            let node = &mut self.nodes[index];
             if offset > node.size {
                 node.zero_growth_gap(&self.pool, offset);
             }
@@ -2096,16 +2117,25 @@ impl Ram {
         // No existing page or reservation can overlap a page-aligned
         // append past the last recorded block. Publish only complete pages
         // and release an uncommitted frame on a user fault.
-        if offset == node.size
+        if offset == self.nodes[index].size
             && offset.is_multiple_of(BLOCK)
             && address.is_multiple_of(BLOCK)
             && len.is_multiple_of(BLOCK)
-            && node.pages.last().is_none_or(|e| e.logical < offset / BLOCK)
+            && self.nodes[index]
+                .pages
+                .last()
+                .is_none_or(|e| e.logical < offset / BLOCK)
         {
+            let mut used = if mount_limit.is_some() {
+                self.mount_blocks(mount)
+            } else {
+                0
+            };
+            let node = &mut self.nodes[index];
             let mut done = 0;
             while done < len {
                 let result = (|| {
-                    if mount_limit.is_some_and(|limit| mount_used >= limit) {
+                    if mount_limit.is_some_and(|limit| used >= limit) {
                         return Err(ENOSPC);
                     }
                     let src = address.checked_add(done).ok_or(super::EFAULT)?;
@@ -2128,32 +2158,35 @@ impl Ram {
                     }
                     break;
                 }
-                mount_used += 1;
+                used += 1;
                 done += BLOCK;
             }
             node.size += done;
             return Ok(Some(done));
         }
         let mut done = 0;
-        let mut gapped = offset <= node.size;
+        let mut gapped = offset <= self.nodes[index].size;
         let mut hint = offset / BLOCK;
         while done < len {
             let position = offset + done;
             let logical = position / BLOCK;
             let within = position % BLOCK;
             let page_target = (BLOCK - within).min(len - done);
-            let (page_idx, existed, clear) = match node.page_index_hint(logical, hint) {
+            let (page_idx, existed, clear) = match self.nodes[index].page_index_hint(logical, hint)
+            {
                 Ok(idx) => (idx, true, false),
                 Err(insert_idx) => {
-                    if let Some(max_blocks) = mount_limit
-                        && mount_used >= max_blocks
-                    {
-                        if done == 0 {
-                            return Err(ENOSPC);
+                    if let Some(max_blocks) = mount_limit {
+                        let used = *mount_used.get_or_insert_with(|| self.mount_blocks(mount));
+                        if used >= max_blocks {
+                            if done == 0 {
+                                return Err(ENOSPC);
+                            }
+                            break;
                         }
-                        break;
                     }
                     let clear = page_target != BLOCK;
+                    let node = &mut self.nodes[index];
                     if node.pages.try_reserve(1).is_err() {
                         if done == 0 {
                             return Err(ENOSPC);
@@ -2177,10 +2210,13 @@ impl Ram {
                             initialized: false,
                         },
                     );
-                    mount_used += 1;
+                    if let Some(used) = mount_used.as_mut() {
+                        *used += 1;
+                    }
                     (insert_idx, false, clear)
                 }
             };
+            let node = &mut self.nodes[index];
             hint = page_idx + 1;
             if !gapped {
                 node.zero_growth_gap(&self.pool, offset);
@@ -2221,6 +2257,7 @@ impl Ram {
             }
         }
         if done != 0 {
+            let node = &mut self.nodes[index];
             node.size = node.size.max(offset + done);
         }
         Ok(Some(done))

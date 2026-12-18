@@ -195,6 +195,11 @@ pub(crate) fn sync_current_memcg() {
 }
 
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
+    if matches!(id, 62..=70 | 80)
+        && let Some(value) = try_fast_ram_syscall(id, args)
+    {
+        return Some(value);
+    }
     if matches!(id, 63..=66 | 198 | 200..=212 | 242 | 243 | 269)
         && let Some(value) = socket_call(id, args)
     {
@@ -204,6 +209,23 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
         return Some(wait_fds(id, args).unwrap_or_else(|error| error));
     }
     FileState::handles(id).then(|| file_transfer(id, args).unwrap_or_else(|error| error))
+}
+
+/// Complete ordinary unmapped RAM read/write/seek/vector/fstat syscalls in a
+/// single `FILES` borrow without touching the EXT4 volume, credentials,
+/// socket dispatch or signal queue.
+fn try_fast_ram_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
+    let (tgid, tid, token, fsize) = crate::task::current_fast_io_ctx()?;
+    let _guard = FastUserGuard::enter(token, fsize);
+    let mut files = FILES.exclusive_access();
+    if let Err(error) = files.select_task(tgid, tid) {
+        return Some(error);
+    }
+    match files.try_ram_fast_io::<UserMemory>(id, args) {
+        Ok(Some(value)) => Some(value as isize),
+        Ok(None) => None,
+        Err(error) => Some(error),
+    }
 }
 
 fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {
@@ -366,7 +388,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
     // Regular-file writes and truncates may queue SIGXFSZ for the caller.
     let tid = crate::task::current_task().unwrap().getpid();
     loop {
-        let (result, before, after, truncation, lease_deadline, interest) =
+        let (result, before, after, truncation, lease_deadline, interest, has_signals) =
             with_files(|files, fs| {
                 if let Some(wait) = unix_wait {
                     files.check_unix_wait(wait, id, &args)?;
@@ -406,6 +428,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                     } else {
                         None
                     },
+                    files.has_pending_signals(),
                 ))
             })?;
         if let Some((file, first)) = truncation {
@@ -413,7 +436,9 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                 file, first,
             ));
         }
-        deliver_pending_signals();
+        if has_signals {
+            deliver_pending_signals();
+        }
         notify_pipe_change(before, after);
         // close and dup3 can invalidate a descriptor without closing the
         // underlying endpoint when another description still references it.
@@ -491,14 +516,6 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     loop {
         let mut interest = None;
         let result = with_process_files(|files| {
-            if id == 64
-                && expected.is_none()
-                && unix_wait.is_none()
-                && let Some(n) = files.try_ram_write::<UserMemory>(args[0], args[1], args[2])?
-            {
-                let generation = files.pipe_generation();
-                return Ok((Ok(Some(Attempt::Done(n))), generation, generation));
-            }
             let before = files.pipe_generation();
             if let Some(wait) = unix_wait {
                 files.check_unix_wait(wait, id, &args)?;
@@ -755,40 +772,109 @@ pub(crate) fn read_syslog(action: i32, address: usize, len: i32) -> isize {
     super::syslog::syslog::<UserMemory>(action, address, len, mm::USER_END)
 }
 
-fn vfs_realtime_ns() -> u64 {
-    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    static BASE_NS: AtomicU64 = AtomicU64::new(0);
+fn vfs_realtime() -> (i64, u32) {
+    use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    static BASE_SEC: AtomicI64 = AtomicI64::new(0);
+    static BASE_NSEC: AtomicU32 = AtomicU32::new(0);
     static BASE_TICKS: AtomicUsize = AtomicUsize::new(0);
-    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    static LAST_SEC: AtomicI64 = AtomicI64::new(0);
+    static LAST_NSEC: AtomicU32 = AtomicU32::new(0);
     static HZ: AtomicUsize = AtomicUsize::new(0);
+    // Exact nanoseconds per tick when 1e9 is divisible by HZ (e.g. 100 at 10 MHz).
+    static NS_PER_TICK: AtomicU64 = AtomicU64::new(0);
 
     let mut hz = HZ.load(Ordering::Relaxed);
     if hz == 0 {
         hz = timer::frequency();
         if hz == 0 {
-            return timer::realtime_ns();
+            let ns = timer::realtime_ns();
+            return ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32);
         }
         HZ.store(hz, Ordering::Relaxed);
+        if 1_000_000_000usize.is_multiple_of(hz) {
+            NS_PER_TICK.store((1_000_000_000 / hz) as u64, Ordering::Relaxed);
+        }
     }
     let now_ticks = timer::get_time();
-    let base_ns = BASE_NS.load(Ordering::Relaxed);
+    let base_sec = BASE_SEC.load(Ordering::Relaxed);
     let base_ticks = BASE_TICKS.load(Ordering::Relaxed);
     let resync = (hz / 20).max(1);
-    if base_ns != 0 && now_ticks >= base_ticks && now_ticks - base_ticks < resync {
-        let delta_ns = ((now_ticks - base_ticks) as u128 * 1_000_000_000 / hz as u128) as u64;
-        let est = base_ns.saturating_add(delta_ns);
-        let last = LAST_NS.load(Ordering::Relaxed);
-        let ns = est.max(last);
-        LAST_NS.store(ns, Ordering::Relaxed);
-        return ns;
+    if base_sec != 0 && now_ticks >= base_ticks && now_ticks - base_ticks < resync {
+        let dt = now_ticks - base_ticks;
+        let ns_per_tick = NS_PER_TICK.load(Ordering::Relaxed);
+        let delta_ns = if ns_per_tick != 0 {
+            (dt as u64).saturating_mul(ns_per_tick)
+        } else {
+            ((dt as u128 * 1_000_000_000) / hz as u128) as u64
+        };
+        let mut sec = base_sec;
+        let mut nsec = u64::from(BASE_NSEC.load(Ordering::Relaxed)) + delta_ns;
+        if nsec >= 1_000_000_000 {
+            sec += (nsec / 1_000_000_000) as i64;
+            nsec %= 1_000_000_000;
+        }
+        let nsec = nsec as u32;
+        let last = (
+            LAST_SEC.load(Ordering::Relaxed),
+            LAST_NSEC.load(Ordering::Relaxed),
+        );
+        let pair = if (sec, nsec) >= last {
+            (sec, nsec)
+        } else {
+            last
+        };
+        LAST_SEC.store(pair.0, Ordering::Relaxed);
+        LAST_NSEC.store(pair.1, Ordering::Relaxed);
+        return pair;
     }
     let sampled = timer::realtime_ns();
-    let last = LAST_NS.load(Ordering::Relaxed);
-    let ns = sampled.max(last);
-    BASE_NS.store(ns, Ordering::Relaxed);
+    let cur = (
+        (sampled / 1_000_000_000) as i64,
+        (sampled % 1_000_000_000) as u32,
+    );
+    let last = (
+        LAST_SEC.load(Ordering::Relaxed),
+        LAST_NSEC.load(Ordering::Relaxed),
+    );
+    let pair = if cur >= last { cur } else { last };
+    BASE_SEC.store(pair.0, Ordering::Relaxed);
+    BASE_NSEC.store(pair.1, Ordering::Relaxed);
     BASE_TICKS.store(now_ticks, Ordering::Relaxed);
-    LAST_NS.store(ns, Ordering::Relaxed);
-    ns
+    LAST_SEC.store(pair.0, Ordering::Relaxed);
+    LAST_NSEC.store(pair.1, Ordering::Relaxed);
+    pair
+}
+
+// Single-hart scoped cache populated only during non-scheduling fast syscalls.
+static FAST_TOKEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static FAST_FSIZE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+struct FastUserGuard;
+
+impl FastUserGuard {
+    fn enter(token: usize, fsize: usize) -> Self {
+        use core::sync::atomic::Ordering;
+        FAST_TOKEN.store(token, Ordering::Relaxed);
+        FAST_FSIZE.store(fsize, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for FastUserGuard {
+    fn drop(&mut self) {
+        use core::sync::atomic::Ordering;
+        FAST_TOKEN.store(0, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn active_user_token() -> usize {
+    let cached = FAST_TOKEN.load(core::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        cached
+    } else {
+        current_user_token()
+    }
 }
 
 struct UserMemory;
@@ -800,11 +886,15 @@ impl User for UserMemory {
         } else {
             UserAccess::Read
         };
-        mm::resident_user_buffer(current_user_token(), ptr, len, access)
+        mm::resident_user_buffer(active_user_token(), ptr, len, access)
     }
 
     fn fsize_limit() -> usize {
-        crate::task::disk_suite::rlimit::fsize_soft_limit()
+        if FAST_TOKEN.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+            FAST_FSIZE.load(core::sync::atomic::Ordering::Relaxed)
+        } else {
+            crate::task::disk_suite::rlimit::fsize_soft_limit()
+        }
     }
 
     fn nofile_limit() -> usize {
@@ -817,20 +907,19 @@ impl User for UserMemory {
         } else {
             UserAccess::Read
         };
-        mm::translated_byte_buffer(current_user_token(), address as *const u8, len, access)
-            .is_some()
+        mm::check_user_range(active_user_token(), address as *const u8, len, access)
     }
 
     fn load(address: usize, output: &mut [u8]) -> Result<(), isize> {
-        mm::copy_from_user(current_user_token(), address as *const u8, output).ok_or(-14)
+        mm::copy_from_user(active_user_token(), address as *const u8, output).ok_or(-14)
     }
 
     fn store(address: usize, input: &[u8]) -> Result<(), isize> {
-        mm::copy_to_user(current_user_token(), address as *mut u8, input).ok_or(-14isize)
+        mm::copy_to_user(active_user_token(), address as *mut u8, input).ok_or(-14isize)
     }
 
     fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
-        let bytes = mm::read_user_c_string(current_user_token(), address as *const u8, output)
+        let bytes = mm::read_user_c_string(active_user_token(), address as *const u8, output)
             .map_err(|error| match error {
                 UserStringError::Fault => -14isize,
                 UserStringError::TooLong => -36,
@@ -839,8 +928,7 @@ impl User for UserMemory {
     }
 
     fn realtime() -> Option<(i64, u32)> {
-        let now = vfs_realtime_ns();
-        Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
+        Some(vfs_realtime())
     }
 
     fn console_write(bytes: &[u8]) {

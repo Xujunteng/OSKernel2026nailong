@@ -165,15 +165,33 @@ pub fn current_task() -> Option<Arc<TaskControlBlock>> {
 }
 ///Get token of the address space of current task
 pub fn current_user_token() -> usize {
-    let task = current_task().unwrap();
-    task.inner_exclusive_access().get_user_token()
+    let processor = PROCESSOR.exclusive_access();
+    processor
+        .current
+        .as_ref()
+        .unwrap()
+        .inner_exclusive_access()
+        .get_user_token()
 }
 ///Get the mutable reference to trap context of current task
 pub fn current_trap_cx() -> &'static mut TrapContext {
-    current_task()
+    let processor = PROCESSOR.exclusive_access();
+    processor
+        .current
+        .as_ref()
         .unwrap()
         .inner_exclusive_access()
         .get_trap_cx()
+}
+/// Snapshot current task identity, address-space token and RLIMIT_FSIZE in one
+/// processor borrow without cloning the task Arc.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn current_fast_io_ctx() -> Option<(usize, usize, usize, usize)> {
+    let processor = PROCESSOR.exclusive_access();
+    let task = processor.current.as_ref()?;
+    let token = task.inner_exclusive_access().get_user_token();
+    let fsize = task.resource_limits.fsize_soft();
+    Some((task.tgid(), task.getpid(), token, fsize))
 }
 ///Return to idle control flow for new scheduling
 ///

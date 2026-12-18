@@ -160,6 +160,11 @@ fn now_ns<U: User>() -> u64 {
 }
 
 impl FileState {
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn has_pending_signals(&self) -> bool {
+        !self.leases.signals.is_empty()
+    }
+
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     pub(crate) fn take_pending_signal(&mut self) -> Option<PendingSignal> {
         self.leases.take_signal()

@@ -13142,6 +13142,99 @@ fn plain_ram_writes_keep_dup_offsets_and_defer_special_cases() {
 }
 
 #[test]
+fn try_ram_fast_io_covers_seek_pread_pwrite_vector_and_fstat() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(11).unwrap();
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/ram-fast-io\0").unwrap();
+    HostUser::store(64, b"hello-world!").unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 16, 0o102, 0o600, 0, 0]);
+    assert_eq!(fd, 3);
+    // pwrite64 does not move cursor.
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(68, [3, 64, 6, 4, 0, 0]),
+        Ok(Some(6))
+    );
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(62, [3, 0, 1, 0, 0, 0]),
+        Ok(Some(0))
+    );
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(62, [3, 0, 2, 0, 0, 0]),
+        Ok(Some(10))
+    );
+    // Negative offset for pread64/pwrite64 returns EINVAL.
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(67, [3, 128, 4, (-1isize) as usize, 0, 0]),
+        Err(-22)
+    );
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(68, [3, 64, 4, (-1isize) as usize, 0, 0]),
+        Err(-22)
+    );
+    // pread64 reads hole + written bytes without moving cursor (still at 10).
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(67, [3, 128, 10, 0, 0, 0]),
+        Ok(Some(10))
+    );
+    USER.with_borrow(|b| assert_eq!(&b[128..138], b"\0\0\0\0hello-"));
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(62, [3, 0, 1, 0, 0, 0]),
+        Ok(Some(10))
+    );
+    // lseek SEEK_SET + read advances cursor.
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(62, [3, 4, 0, 0, 0, 0]),
+        Ok(Some(4))
+    );
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(63, [3, 160, 6, 0, 0, 0]),
+        Ok(Some(6))
+    );
+    USER.with_borrow(|b| assert_eq!(&b[160..166], b"hello-"));
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(62, [3, 0, 1, 0, 0, 0]),
+        Ok(Some(10))
+    );
+    // pwritev + preadv with 2 vectors.
+    let mut iovs = [0u8; 32];
+    iovs[0..8].copy_from_slice(&70u64.to_le_bytes()); // "world!"
+    iovs[8..16].copy_from_slice(&3u64.to_le_bytes());
+    iovs[16..24].copy_from_slice(&73u64.to_le_bytes());
+    iovs[24..32].copy_from_slice(&3u64.to_le_bytes());
+    HostUser::store(256, &iovs).unwrap();
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(70, [3, 256, 2, 10, 0, 0]),
+        Ok(Some(6))
+    );
+    let mut riovs = [0u8; 32];
+    riovs[0..8].copy_from_slice(&320u64.to_le_bytes());
+    riovs[8..16].copy_from_slice(&6u64.to_le_bytes());
+    riovs[16..24].copy_from_slice(&336u64.to_le_bytes());
+    riovs[24..32].copy_from_slice(&6u64.to_le_bytes());
+    HostUser::store(288, &riovs).unwrap();
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(69, [3, 288, 2, 4, 0, 0]),
+        Ok(Some(12))
+    );
+    USER.with_borrow(|b| {
+        assert_eq!(&b[320..326], b"hello-");
+        assert_eq!(&b[336..342], b"world!");
+    });
+    // fstat reports updated size 16.
+    assert_eq!(
+        f.try_ram_fast_io::<HostUser>(80, [3, 512, 0, 0, 0, 0]),
+        Ok(Some(0))
+    );
+    let size = USER.with_borrow(|b| u64::from_le_bytes(b[512 + 48..512 + 56].try_into().unwrap()));
+    assert_eq!(size, 16);
+}
+
+#[test]
 fn shared_mapping_consistency_truncate_drop_caches_and_unlink() {
     use vfs::User;
     let mut image = sample();

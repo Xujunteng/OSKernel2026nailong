@@ -29,6 +29,10 @@ impl ProcessLimits {
         Self(Arc::new(unsafe { UPSafeCell::new(value) }))
     }
 
+    pub(crate) fn fsize_soft(&self) -> usize {
+        self.0.exclusive_access().fsize.soft
+    }
+
     pub(super) fn nproc_soft(&self) -> usize {
         self.0.exclusive_access().nproc.soft
     }
