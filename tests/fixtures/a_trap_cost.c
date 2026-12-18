@@ -60,6 +60,37 @@ static void files(void) {
     CHECK(SYS(72,116,0,bad,0,0,0) == -9 && bad[1] == ~0UL);
 }
 
+#ifdef __riscv
+// Compare live fstat and newfstatat(AT_EMPTY_PATH) with the first full
+// query, including padding. Neither call may cache a size or an fd.
+static void attributes(i64 fd) {
+    static unsigned long words[1024] __attribute__((aligned(4096)));
+    unsigned long *out = words + 16;
+    CHECK(SYS(80,fd,words,0,0,0,0) == 0 && words[6] == 5248);
+    for (int k = 0; k < 3; ++k) {
+        i64 start = now(1);
+        for (int i = 0; i < 1000; ++i)
+            CHECK(SYS(80,fd,out,0,0,0,0) == 0);
+        report("fstat-ns", now(1)-start, 1000);
+        for (int i = 0; i < 16; ++i) CHECK(words[i] == out[i]);
+        start = now(1);
+        for (int i = 0; i < 1000; ++i)
+            CHECK(SYS(79,fd,"",out,4096,0,0) == 0);
+        report("fstatat-ns", now(1)-start, 1000);
+        for (int i = 0; i < 16; ++i) CHECK(words[i] == out[i]);
+    }
+    CHECK(SYS(46,fd,23,0,0,0,0) == 0);
+    CHECK(SYS(80,fd,out,0,0,0,0) == 0 && out[6] == 23);
+    CHECK(SYS(79,fd,"",words+504,4096,0,0) == 0 && words[510] == 23);
+    CHECK(SYS(79,fd,"",out,0,0,0) == -2);
+    CHECK(SYS(79,fd,-1,out,4096,0,0) == -14);
+    CHECK(SYS(80,fd,out,0,0,0,0) == 0);
+    CHECK(SYS(80,fd,-1,0,0,0,0) == -14);
+    CHECK(SYS(80,-1,out,0,0,0,0) == -9);
+    SAY("RV live fd metadata and fallback passed\n");
+}
+#endif
+
 // Exercise real payloads and verify that a failed copy does not advance
 // the file offset. Alternate small writes and monotonic clock samples.
 static void transfers(void) {
@@ -83,6 +114,9 @@ static void transfers(void) {
     for (int i = 0; i < 5120; i++)
         CHECK(readback[i] == i/64 + i%64 + 1);
     for (int i = 0; i < 128; i++) CHECK(readback[5120+i] == 255-i);
+#ifdef __riscv
+    attributes(fd);
+#endif
     CHECK(SYS(57,fd,0,0,0,0,0) == 0);
     SAY(ARCH " RAM write and fallback passed\n");
 }

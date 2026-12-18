@@ -50,8 +50,9 @@ fn read_interpreter<'a>(
     name: &str,
     scratch: &'a mut [u8],
     identity: &mut Option<disk::ExecIdentity>,
+    key: &mut Option<(u32, usize)>,
 ) -> Result<&'a [u8], isize> {
-    let (size, id) = disk::load_exec_at(crate::linux_exec::CWD, name, scratch, &mut None)?;
+    let (size, id) = disk::load_exec_at(crate::linux_exec::CWD, name, scratch, key)?;
     *identity = Some(id);
     Ok(&scratch[..size])
 }
@@ -113,7 +114,7 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
                 envp,
                 ids,
                 rlimit::stack_soft_limit(),
-                |name| read_interpreter(name, scratch, &mut interpreter),
+                |name, key| read_interpreter(name, scratch, &mut interpreter, key),
             )
         })?;
         let files = disk::prepare_exec_files()?;
@@ -276,7 +277,7 @@ fn run_case(case: &Case) -> Outcome {
     };
     let mut interpreter = None;
     let task = match TaskControlBlock::new_linux_elf(elf, case.path, case.args, |name| {
-        read_interpreter(name, scratch, &mut interpreter)
+        read_interpreter(name, scratch, &mut interpreter, &mut None)
     }) {
         Ok(task) => task,
         Err(error) => return Outcome::Load(error),

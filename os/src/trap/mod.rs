@@ -200,14 +200,14 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize) -> usize {
     cx.remaining = 0;
     cx.system_ticks = 0;
     let query = cx.x[17];
-    if !matches!(query, 64 | 72 | 113 | 134 | 172 | 173 | 178)
+    if !matches!(query, 64 | 72 | 79 | 80 | 113 | 134 | 172 | 173 | 178)
         || !inner.signals.can_batch_queries()
         || !crate::task::disk_suite::itimer::can_batch_queries()
     {
         return user;
     }
     cx.inline_until = crate::task::disk_suite::itimer::next().unwrap_or(usize::MAX);
-    if matches!(query, 64 | 72 | 113 | 134) {
+    if matches!(query, 64 | 72 | 79 | 80 | 113 | 134) {
         let Some(shadow) = resident::prepare(cx, user) else {
             return user;
         };
