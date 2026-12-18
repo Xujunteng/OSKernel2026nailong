@@ -885,6 +885,39 @@ impl FileState {
         Ok(())
     }
 
+    /// Move a newly cloned process before it can execute user code. The
+    /// selected descriptor table and delegation root still belong to the caller.
+    pub(crate) fn cgroup_move_child(
+        &mut self,
+        child: usize,
+        fd: usize,
+        credentials: Credentials,
+    ) -> Result<()> {
+        let (slot, file) = self.open_file(fd)?;
+        let super::Object::Node(dir) = file.object else {
+            return Err(super::EBADF);
+        };
+        let dest = self.cgroups.group(dir).map_err(|_| super::EBADF)?;
+        if !dest.hierarchy.unified() {
+            return Err(-95);
+        }
+        self.check_mount_write(file.mount)?;
+        self.check_tmpfs_writable(dir)?;
+        {
+            let ram = self.ram.borrow();
+            let meta = ram.metadata(ram.child(dir, b"cgroup.procs").ok_or(ENODEV)?)?;
+            if !credentials.allows(Access::Filesystem, meta.uid, meta.gid, meta.mode, 2) {
+                return Err(EACCES);
+            }
+        }
+        let opener = Opener {
+            slot,
+            credentials,
+            unified_root: self.processes[self.active].cgroup_ns[0],
+        };
+        self.cgroup_migrate(dest, child, false, &opener)
+    }
+
     fn cgroup_migrate(
         &mut self,
         dest: Group,

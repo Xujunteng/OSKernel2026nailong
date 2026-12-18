@@ -969,10 +969,22 @@ impl<'a> Tasks<'a> {
 
     fn fork(
         &mut self,
+        id: usize,
         args: [usize; 6],
         next_pid: &mut usize,
         fs: &mut crate::vfs::FileState,
     ) -> Result<usize, isize> {
+        let (args, into) = if id == 435 {
+            let (mut raw, into) =
+                crate::linux_process_abi::decode_clone3(args, UserMemory::load, |addr, len| {
+                    UserMemory::check(addr, len, true)
+                })?;
+            // LoongArch legacy clone puts child_tid before tls.
+            raw.swap(3, 4);
+            (raw, into)
+        } else {
+            (args, None)
+        };
         const CLONE_PARENT: usize = 0x8000;
         const CLONE_FILES: usize = 0x400;
         const THREAD: usize = 0x100 | 0x800 | 0x10000;
@@ -1117,6 +1129,9 @@ impl<'a> Tasks<'a> {
             fs.proc_fork(group, child);
         }
         let mut prepare = || -> Result<(), isize> {
+            if let Some(fd) = into {
+                fs.cgroup_move_child(pid, fd, self.slots[self.active].credentials)?;
+            }
             if new_cgroup {
                 fs.cgroup_new_namespace(pid)?;
             }
@@ -2094,7 +2109,7 @@ pub(super) fn run(
                     task.complete_syscall(result);
                     continue;
                 }
-                220 => match tasks.fork(args, next_pid, fs.descriptors) {
+                220 | 435 => match tasks.fork(id, args, next_pid, fs.descriptors) {
                     Ok(_child) => {
                         // Slot reuse, shared mappings and new COW references.
                         tasks.parked = None;

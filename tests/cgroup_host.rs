@@ -1328,3 +1328,46 @@ fn ext2_zero_pages_follow_first_writer_and_are_reclaimed() {
     std::fs::remove_file(&path).unwrap();
     check_loop_file_pages("ext2", &image);
 }
+
+#[test]
+fn child_joins_only_a_delegated_unified_directory_before_first_run() {
+    run(|t| {
+        t.unified();
+        t.mkdir("/tmp/cg/sub");
+        t.mkdir("/tmp/old");
+        assert_eq!(t.mount("/tmp/old", "cgroup", "none,name=jobs"), 0);
+        let dir = t.open("/tmp/cg/sub", 0x200000);
+        let old = t.open("/tmp/old", 0);
+        let file = t.open("/tmp/cg/sub/cgroup.procs", 0);
+        assert!(dir >= 3 && old >= 3 && file >= 3);
+        let mut nobody = Credentials::ROOT;
+        nobody.uid.fs = 65534;
+        nobody.uid.effective = 65534;
+        nobody.effective = 0;
+        for (fd, who, err) in [
+            (-1, Credentials::ROOT, -9),
+            (file, Credentials::ROOT, -9),
+            (old, Credentials::ROOT, -95),
+            (dir, nobody, -13),
+        ] {
+            t.v.fork_process(11, 12).unwrap();
+            assert_eq!(t.v.cgroup_move_child(12, fd as usize, who), Err(err));
+            t.v.exit_process(12);
+            t.v.select_task(11, 11).unwrap();
+            assert_eq!(t.read("/tmp/cg/sub/cgroup.procs"), "");
+            assert_eq!(t.read("/tmp/cg/cgroup.procs"), "11\n");
+        }
+        t.v.fork_process(11, 12).unwrap();
+        t.v.cgroup_move_child(12, dir as usize, Credentials::ROOT)
+            .unwrap();
+        assert_eq!(t.read("/tmp/cg/sub/cgroup.procs"), "12\n");
+        assert_eq!(t.read("/tmp/cg/cgroup.procs"), "11\n");
+        t.v.exit_process(12);
+        t.v.select_task(11, 11).unwrap();
+        assert_eq!(t.read("/tmp/cg/sub/cgroup.procs"), "");
+        for fd in [dir, old, file] {
+            t.close(fd);
+        }
+        assert_eq!(t.rmdir("/tmp/cg/sub"), 0);
+    });
+}

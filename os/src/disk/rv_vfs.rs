@@ -618,7 +618,7 @@ pub(crate) fn clone_files(
     thread: bool,
     share_files: bool,
     share_fs: bool,
-    (new_net, new_cgroup, new_mnt): (bool, bool, bool),
+    (new_net, new_cgroup, new_mnt, into): (bool, bool, bool, Option<usize>),
 ) -> Result<(), isize> {
     let mut files = FILES.exclusive_access();
     if thread {
@@ -640,7 +640,18 @@ pub(crate) fn clone_files(
             new_net,
             new_mnt,
         )?;
-        if new_cgroup && let Err(e) = files.cgroup_new_namespace(child_tid) {
+        let mut prepare = || -> Result<(), isize> {
+            if let Some(fd) = into {
+                let caller = crate::task::current_task().ok_or(-3isize)?;
+                let credentials = *caller.credentials.exclusive_access();
+                files.cgroup_move_child(child_tid, fd, credentials)?;
+            }
+            if new_cgroup {
+                files.cgroup_new_namespace(child_tid)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = prepare() {
             files.exit_process(child_tid);
             files.select_task(parent_tgid, parent_tid)?;
             return Err(e);

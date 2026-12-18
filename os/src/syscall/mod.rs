@@ -146,7 +146,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
             }
             result
         }
-        SYSCALL_FORK => crate::task::disk_suite::clone_process(args),
+        SYSCALL_FORK | 435 => crate::task::disk_suite::clone_process(id, args),
         SYSCALL_EXEC | 281 => match crate::task::disk_suite::execve(id, args) {
             // The caller's continuation was replaced. Enter the pristine
             // new CPU context without writing a syscall return value to it.
