@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! File transfers through kernel buffers with independent descriptor positions.
+//! File transfers with independent descriptor positions.
 use super::pipe::{IoError, IoResult};
 use super::{
     EAGAIN, EBADF, EINVAL, EISDIR, EROFS, ESPIPE, Ext4, FIRST_INODE, FileState, MAX_RW_COUNT,
@@ -625,12 +625,12 @@ impl FileState {
         write: u64,
     ) -> Result<u64> {
         let read = range.start;
-        let mut buffer = [0; ram::BLOCK];
         let target = match target {
             Object::Node(inode) => inode,
             Object::UnixSocket(id) => {
                 // One bounded send per call. A short sendfile must not split a
                 // datagram, and EOF must not enqueue a zero-length record.
+                let mut buffer = [0; ram::BLOCK];
                 let len = buffer.len().min((range.end - read) as usize);
                 if len == 0 {
                     return Ok(0);
@@ -644,8 +644,46 @@ impl FileState {
             _ => return Err(EINVAL),
         };
         let now = U::realtime();
-        let len = self.bounded_write::<U>(write, (range.end - read) as usize)? as u64;
+        let len = self.bounded_write::<U>(write, (range.end - read) as usize)?;
         let target = self.transfer_target(fs, target, now)?;
+        let direct = if source >= FIRST_INODE && target >= FIRST_INODE && !self.is_cgroup(source) {
+            self.ram
+                .borrow_mut()
+                .try_copy_range(source, read, target, write, len)?
+        } else {
+            None
+        };
+        let done = match direct {
+            Some(count) => count as u64,
+            None => self.copy_buffered(fs, source, read..read + len as u64, target, write, now)?,
+        };
+        if done == 0 {
+            return Ok(0);
+        }
+        if target >= FIRST_INODE
+            && let Some(now) = now
+        {
+            self.ram
+                .borrow_mut()
+                .set_times(target, [None, Some(now)], now)?;
+        }
+        Ok(done)
+    }
+
+    fn copy_buffered<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        source: u32,
+        range: Range<u64>,
+        target: u32,
+        write: u64,
+        now: Option<(i64, u32)>,
+    ) -> Result<u64> {
+        let read = range.start;
+        let len = range.end - read;
+        // Reuse the file I/O page. Only the prefix filled by read_node
+        // is ever forwarded, even for an unaligned or short read.
+        let mut buffer = self.io_scratch.borrow_mut();
         let on_fat = fat::contains(target);
         let on_ext2 = super::ext2::contains(target);
         let mut done = 0;
@@ -684,16 +722,6 @@ impl FileState {
                 Err(_) if done != 0 => break,
                 Err(error) => return Err(error),
             }
-        }
-        if done == 0 {
-            return Ok(0);
-        }
-        if target >= FIRST_INODE
-            && let Some(now) = now
-        {
-            self.ram
-                .borrow_mut()
-                .set_times(target, [None, Some(now)], now)?;
         }
         Ok(done)
     }

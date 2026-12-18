@@ -515,6 +515,125 @@ fn copy_file_range_advances_each_offset_and_updates_target_times() {
 }
 
 #[test]
+fn copy_file_range_crosses_sparse_pages_and_updates_live_mappings() {
+    use vfs::User;
+    const PAGE: usize = 4096;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    let cwd = -100isize as usize;
+    HostUser::store(0, b"src\0dst\0").unwrap();
+    HostUser::store(16, b"abcd").unwrap();
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    assert_eq!(call(56, [cwd, 0, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(56, [cwd, 4, 0o102, 0o600, 0, 0]), 4);
+    assert_eq!(call(68, [3, 16, 2, PAGE - 2, 0, 0]), 2);
+    assert_eq!(call(68, [3, 18, 2, 2 * PAGE, 0, 0]), 2);
+    assert_eq!(call(68, [4, 16, 1, 0, 0, 0]), 1);
+    let src = files.map_file_page(&mut fs, 3, 0, true).unwrap();
+    let dst = files.map_file_page(&mut fs, 4, 0, true).unwrap();
+    // SAFETY: both pages stay pinned, with guest accesses serialized by FILES.
+    let mapped = dst.address() as *mut u8;
+    unsafe {
+        (src.address() as *mut u8).add(PAGE - 1).write(b'Z');
+        mapped.add(1).write(0xaa); // dirty padding beyond EOF
+        mapped.add(9).write(0xbb);
+    }
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    HostUser::store(32, &((PAGE - 2) as u64).to_le_bytes()).unwrap();
+    HostUser::store(40, &5u64.to_le_bytes()).unwrap();
+    assert_eq!(call(285, [3, 32, 4, 40, 3 * PAGE, 0]), (PAGE + 4) as isize);
+    assert_eq!((user_word(32), user_word(40)), (8194, 4105));
+    assert_eq!(call(62, [3, 0, 1, 0, 0, 0]), 0);
+    assert_eq!(call(62, [4, 0, 1, 0, 0, 0]), 0);
+    // SAFETY: the pins still own the same pages under the mutex.
+    unsafe {
+        assert_eq!(std::slice::from_raw_parts(mapped, 7), b"a\0\0\0\0aZ");
+        assert!(
+            std::slice::from_raw_parts(mapped.add(7), PAGE - 7)
+                .iter()
+                .all(|&b| b == 0)
+        );
+        mapped.add(6).write(b'!');
+        assert_eq!((src.address() as *const u8).add(PAGE - 1).read(), b'Z');
+    }
+    assert_eq!(call(67, [4, 64, 10, PAGE, 0, 0]), 9);
+    USER.with_borrow(|b| assert_eq!(&b[64..73], b"\0\0\0\0\0\0\0cd"));
+
+    // Rewrite two whole pages, including the hole, without inheriting old
+    // bytes from either the mapped destination or the previous short copy.
+    assert_eq!(call(285, [3, 0, 4, 0, 2 * PAGE, 0]), (2 * PAGE) as isize);
+    assert_eq!(call(67, [4, 64, 5, PAGE - 2, 0, 0]), 5);
+    USER.with_borrow(|b| assert_eq!(&b[64..69], b"aZ\0\0\0"));
+    assert_eq!(call(67, [4, 64, 2, PAGE + 7, 0, 0]), 2);
+    USER.with_borrow(|b| assert_eq!(&b[64..66], b"\0\0"));
+    assert_eq!(call(62, [4, 0, 2, 0, 0, 0]), (2 * PAGE) as isize);
+    files.release_file_page(src);
+    files.release_file_page(dst);
+}
+
+#[test]
+fn copy_file_range_quota_commits_only_the_prefix_and_permits_overwrites() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(2).unwrap();
+    let cwd = -100isize as usize;
+    let mut call = |id, args| files.syscall::<HostUser, _>(&mut fs, id, args);
+    HostUser::store(0, b"/tmp/m\0").unwrap();
+    HostUser::store(16, b"tmpfs\0").unwrap();
+    HostUser::store(32, b"size=8k\0").unwrap();
+    HostUser::store(48, b"/tmp/m/s\0").unwrap();
+    HostUser::store(64, b"/tmp/m/d\0").unwrap();
+    HostUser::store(80, b"abcdef").unwrap();
+    assert_eq!(call(34, [cwd, 0, 0o755, 0, 0, 0]), 0);
+    assert_eq!(call(40, [16, 0, 16, 0, 32, 0]), 0);
+    assert_eq!(call(56, [cwd, 48, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call(56, [cwd, 64, 0o102, 0o600, 0, 0]), 4);
+    assert_eq!(call(68, [3, 80, 6, 0, 0, 0]), 6);
+    assert_eq!(call(62, [4, 4093, 0, 0, 0, 0]), 4093);
+    assert_eq!(call(285, [3, 0, 4, 0, 6, 0]), 3);
+    assert_eq!(call(285, [3, 0, 4, 0, 3, 0]), -28);
+    assert_eq!(call(62, [3, 0, 1, 0, 0, 0]), 3);
+    assert_eq!(call(62, [4, 0, 1, 0, 0, 0]), 4096);
+    assert_eq!(call(67, [4, 128, 5, 4092, 0, 0]), 4);
+    USER.with_borrow(|b| assert_eq!(&b[128..132], b"\0abc"));
+    assert_eq!(call(62, [4, 4093, 0, 0, 0, 0]), 4093);
+    assert_eq!(call(71, [4, 3, 0, 6, 0, 0]), 3);
+    assert_eq!(call(67, [4, 128, 3, 4093, 0, 0]), 3);
+    USER.with_borrow(|b| assert_eq!(&b[128..131], b"def"));
+}
+
+#[test]
+fn copy_file_range_preserves_seals_and_same_inode_checks() {
+    use vfs::User;
+    stage4_case("copy-seals", |call| {
+        HostUser::store(16, b"data\0").unwrap();
+        for fd in 3..=5 {
+            assert_eq!(call(279, [16, 2, 0, 0, 0, 0]), fd);
+        }
+        assert_eq!(call(68, [3, 16, 4, 0, 0, 0]), 4);
+        assert_eq!(call(25, [4, 1033, 8, 0, 0, 0]), 0); // F_SEAL_WRITE
+        assert_eq!(call(285, [3, 0, 4, 0, 4, 0]), -1);
+        assert_eq!(call(46, [5, 4096, 0, 0, 0, 0]), 0);
+        assert_eq!(call(25, [5, 1033, 4, 0, 0, 0]), 0); // F_SEAL_GROW
+        assert_eq!(call(62, [5, 4094, 0, 0, 0, 0]), 4094);
+        assert_eq!(call(285, [3, 0, 5, 0, 4, 0]), 2);
+        assert_eq!(call(285, [3, 0, 5, 0, 2, 0]), -1);
+        assert_eq!(call(62, [3, 0, 1, 0, 0, 0]), 2);
+        HostUser::store(32, &0u64.to_le_bytes()).unwrap();
+        HostUser::store(40, &2u64.to_le_bytes()).unwrap();
+        assert_eq!(call(285, [3, 32, 3, 40, 4, 0]), -22);
+        assert_eq!(call(285, [3, 32, 3, 40, 2, 0]), 2);
+        assert_eq!(call(67, [3, 64, 4, 0, 0, 0]), 4);
+        USER.with_borrow(|b| assert_eq!(&b[64..68], b"dada"));
+    });
+}
+
+#[test]
 fn shared_file_pages_alias_syscalls_and_outlive_unlink_and_close() {
     use vfs::User;
     let mut image = sample();

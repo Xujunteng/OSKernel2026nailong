@@ -1741,16 +1741,24 @@ impl Ram {
         if len == 0 {
             return Ok(0);
         }
+        Self::read_pages(&self.pool, node, offset, &mut output[..len]);
+        Ok(len)
+    }
+
+    // The caller clips the range at EOF. A missing page reads as zero even
+    // when the destination already contains data.
+    fn read_pages(pool: &PagePool, node: &Node, offset: usize, output: &mut [u8]) {
+        let len = output.len();
         let within = offset % BLOCK;
         if len <= BLOCK - within {
             if let Some(slot) = node.page(offset / BLOCK) {
-                self.pool.edit(slot, |data| {
-                    output[..len].copy_from_slice(&data[within..within + len])
+                pool.edit(slot, |data| {
+                    output.copy_from_slice(&data[within..within + len])
                 });
             } else {
-                output[..len].fill(0);
+                output.fill(0);
             }
-            return Ok(len);
+            return;
         }
         let mut done = 0;
         let mut hint = offset / BLOCK;
@@ -1760,7 +1768,7 @@ impl Ram {
             let count = (BLOCK - within).min(len - done);
             let bytes = &mut output[done..done + count];
             if let Some(slot) = node.page_with_hint(position / BLOCK, &mut hint) {
-                self.pool.edit(slot, |data| {
+                pool.edit(slot, |data| {
                     bytes.copy_from_slice(&data[within..within + count])
                 });
             } else {
@@ -1768,7 +1776,85 @@ impl Ram {
             }
             done += count;
         }
-        Ok(len)
+    }
+
+    /// Copy directly between distinct RAM inodes. None leaves the request
+    /// untouched for the buffered path, including its per-page grow-seal
+    /// checks and accounting for logically reserved sparse images.
+    pub(super) fn try_copy_range(
+        &mut self,
+        source: u32,
+        read: u64,
+        target: u32,
+        write: u64,
+        len: usize,
+    ) -> Result<Option<usize>> {
+        let dst = self.get(target)?;
+        if source == target || dst.logical_reserved_pages != 0 || dst.seals & F_SEAL_GROW != 0 {
+            return Ok(None);
+        }
+        let read = usize::try_from(read).map_err(|_| EINVAL)?;
+        let len = len.min(self.get(source)?.size.saturating_sub(read));
+        if len == 0 {
+            return Ok(Some(0));
+        }
+        self.write_preflight(target, write, len, false)?;
+        let write = usize::try_from(write).map_err(|_| EFBIG)?;
+        if len > MAX_FILE_SIZE.saturating_sub(write) {
+            return Err(EFBIG);
+        }
+
+        // No other writer can run during this borrow. Charge only new pages,
+        // so an overwrite still succeeds on a full mount.
+        // A dense prefix through the last page cannot require allocation.
+        let last = (write + len - 1) / BLOCK;
+        let mut quota = self
+            .mount_limit(dst.mount)
+            .filter(|_| dst.pages.get(last).is_none_or(|page| page.logical != last))
+            .map(|limit| limit.saturating_sub(self.mount_blocks(dst.mount)))
+            .unwrap_or(usize::MAX);
+        let [src, dst] = self
+            .nodes
+            .get_disjoint_mut([Self::index(source)?, Self::index(target)?])
+            .map_err(|_| EINVAL)?;
+        let mut done = 0;
+        while done < len {
+            let pos = write + done;
+            let logical = pos / BLOCK;
+            let within = pos % BLOCK;
+            let count = (BLOCK - within).min(len - done);
+            let before = dst.pages.len();
+            let page = if quota == 0 && dst.page(logical).is_none() {
+                Err(ENOSPC)
+            } else {
+                dst.ensure_page(&mut self.pool, logical, count != BLOCK)
+            };
+            let index = match page {
+                Ok(index) => index,
+                Err(_) if done != 0 => break,
+                Err(error) => return Err(error),
+            };
+            quota -= dst.pages.len() - before;
+            if done == 0 {
+                dst.zero_growth_gap(&self.pool, write);
+            }
+            // Live RAM inodes own disjoint slots. Fill the destination in
+            // place to keep existing shared mappings coherent, never alias
+            // the source page or publish uninitialized bytes.
+            let page = &mut dst.pages[index];
+            self.pool.edit(page.slot, |data| {
+                Self::read_pages(
+                    &self.pool,
+                    src,
+                    read + done,
+                    &mut data[within..within + count],
+                );
+            });
+            page.initialized = true;
+            done += count;
+        }
+        dst.size = dst.size.max(write + done);
+        Ok(Some(done))
     }
 
     /// Copy an unmapped file directly to userspace. A mapped file may alias
