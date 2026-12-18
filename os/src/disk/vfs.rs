@@ -5048,6 +5048,14 @@ impl FileState {
                     if !self.proc_fresh {
                         return Err(EPROC_STALE);
                     }
+                    // /sys uses procfs inodes but its parent is on the covering
+                    // mount. Match walk("..") when reconstructing the path.
+                    if directory == procfs::SYSFS_ROOT
+                        && let Some(m) = self.instance_by_id(at.mount)
+                        && m.is_proc_base()
+                    {
+                        at.mount = m.covered.mount;
+                    }
                     self.proc_dir_name(directory, &mut pid_name)?
                 } else {
                     ram = self.ram.borrow();

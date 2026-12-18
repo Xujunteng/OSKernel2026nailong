@@ -110,7 +110,12 @@ const SYSTEM: u32 = DEVICES - 1;
 const CPU: u32 = SYSTEM - 1;
 const NODE: u32 = CPU - 1;
 const CPU_ONLINE: u32 = NODE - 1;
-const NODE_MEMORY: u32 = CPU_ONLINE - 1;
+// Both ports run only the boot CPU. It has no per-CPU hotplug control.
+const CPU0: u32 = CPU_ONLINE - 1;
+const CPU_POSSIBLE: u32 = CPU0 - 1;
+const CPU_PRESENT: u32 = CPU_POSSIBLE - 1;
+const CPU_OFFLINE: u32 = CPU_PRESENT - 1;
+const NODE_MEMORY: u32 = CPU_OFFLINE - 1;
 const VM: u32 = NODE_MEMORY - 1;
 pub(super) const DROP_CACHES: u32 = VM - 1;
 // The network sysctl file inode encodes both namespace and device. An
@@ -651,7 +656,7 @@ impl Processes {
                 _ => Err(ENOENT),
             };
         }
-        if matches!(parent, DEVICES | SYSTEM | CPU | NODE) {
+        if matches!(parent, DEVICES | SYSTEM | CPU | CPU0 | NODE) {
             return match (parent, name) {
                 (DEVICES, b"..") => Ok(SYSFS_ROOT),
                 (DEVICES, b"system") => Ok(SYSTEM),
@@ -659,7 +664,12 @@ impl Processes {
                 (SYSTEM, b"cpu") => Ok(CPU),
                 (SYSTEM, b"node") => Ok(NODE),
                 (CPU | NODE, b"..") => Ok(SYSTEM),
+                (CPU, b"cpu0") => Ok(CPU0),
+                (CPU0, b"..") => Ok(CPU),
                 (CPU, b"online") => Ok(CPU_ONLINE),
+                (CPU, b"possible") => Ok(CPU_POSSIBLE),
+                (CPU, b"present") => Ok(CPU_PRESENT),
+                (CPU, b"offline") => Ok(CPU_OFFLINE),
                 (NODE, b"has_normal_memory") => Ok(NODE_MEMORY),
                 _ => Err(ENOENT),
             };
@@ -814,6 +824,7 @@ impl Processes {
             DEVICES => return Ok((b"devices", SYSFS_ROOT)),
             SYSTEM => return Ok((b"system", DEVICES)),
             CPU => return Ok((b"cpu", SYSTEM)),
+            CPU0 => return Ok((b"cpu0", CPU)),
             NODE => return Ok((b"node", SYSTEM)),
             SYS => return Ok((b"sys", ROOT)),
             KERNEL => return Ok((b"kernel", SYS)),
@@ -947,16 +958,17 @@ impl Processes {
         let (mode, links, size) = match inode {
             ROOT => (0o40555, 3, 0),
             SYS => (0o40555, 6, 0),
-            NET | IPV4 => (0o40555, 3, 0),
+            NET | IPV4 | CPU => (0o40555, 3, 0),
             CONF => (0o40555, 5, 0),
             LO..=ALL => (0o40555, 2, 0),
             FIRST_TAG..=LAST_TAG => (0o100644, 1, 0),
             DROP_CACHES => (0o100200, 1, 0),
-            DEVICES | SYSTEM | CPU | NODE | KERNEL | FS | VM | INOTIFY_DIR | BOOT | SYSFS_ROOT
+            DEVICES | SYSTEM | CPU0 | NODE | KERNEL | FS | VM | INOTIFY_DIR | BOOT | SYSFS_ROOT
             | SYSFS_BLOCK | LIB_DIR | LIB_MODULES | LIB_MODULES_REL => (0o40555, 2, 0),
             _ if sysfs_loop_dir_index(inode).is_some() => (0o40555, 2, 0),
             _ if sysfs_loop_stat_index(inode).is_some() => (0o100444, 1, 0),
-            CGROUPS | CPU_ONLINE | NODE_MEMORY | MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION
+            CPU_ONLINE | CPU_POSSIBLE | CPU_PRESENT | CPU_OFFLINE => (0o100444, 1, 0),
+            CGROUPS | NODE_MEMORY | MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION
             | FILESYSTEMS => (0o100444, 1, 0),
             BOOT_CONFIG => (0o100444, 1, KERNEL_CONFIG_TEXT.len() as u64),
             LIB_MODULES_BUILTIN => (0o100444, 1, MODULES_BUILTIN_TEXT.len() as u64),
@@ -1071,6 +1083,9 @@ impl Processes {
                 | VERSION
                 | FILESYSTEMS
                 | CPU_ONLINE
+                | CPU_POSSIBLE
+                | CPU_PRESENT
+                | CPU_OFFLINE
                 | NODE_MEMORY
                 | PID_MAX
                 | TAINTED
@@ -1088,7 +1103,8 @@ impl Processes {
             match inode {
                 MEMINFO => memory().write_meminfo(&mut out),
                 CPUINFO => write_cpuinfo(&mut out),
-                CPU_ONLINE | NODE_MEMORY => writeln!(out, "0"),
+                CPU_ONLINE | CPU_POSSIBLE | CPU_PRESENT | NODE_MEMORY => writeln!(out, "0"),
+                CPU_OFFLINE => writeln!(out),
                 VERSION => {
                     let rel = core::str::from_utf8(RELEASE_NAME).unwrap_or("0.1.0");
                     let ver =
@@ -1121,7 +1137,8 @@ impl Processes {
             inode,
             ROOT | SYS | KERNEL | FS | VM | INOTIFY_DIR | LO
                 ..=NET | BOOT | SYSFS_ROOT | SYSFS_BLOCK | LIB_DIR | LIB_MODULES | LIB_MODULES_REL
-        ) || sysfs_loop_dir_index(inode).is_some()
+        ) || matches!(inode, DEVICES | SYSTEM | CPU | CPU0 | NODE)
+            || sysfs_loop_dir_index(inode).is_some()
         {
             return Err(EISDIR);
         } else {
@@ -1228,7 +1245,13 @@ impl Processes {
                 (CPU, 4, b".", true),
                 (SYSTEM, 4, b"..", true),
                 (CPU_ONLINE, 8, b"online", true),
+                (CPU0, 4, b"cpu0", true),
+                (CPU_POSSIBLE, 8, b"possible", true),
+                (CPU_PRESENT, 8, b"present", true),
+                (CPU_OFFLINE, 8, b"offline", true),
             ]
+        } else if dir == CPU0 {
+            &[(CPU0, 4, b".", true), (CPU, 4, b"..", true)]
         } else if dir == NODE {
             &[
                 (NODE, 4, b".", true),
@@ -2188,7 +2211,11 @@ impl FileState {
             SYSTEM => out.append(b"/sys/devices/system"),
             CPU => out.append(b"/sys/devices/system/cpu"),
             NODE => out.append(b"/sys/devices/system/node"),
+            CPU0 => out.append(b"/sys/devices/system/cpu/cpu0"),
             CPU_ONLINE => out.append(b"/sys/devices/system/cpu/online"),
+            CPU_POSSIBLE => out.append(b"/sys/devices/system/cpu/possible"),
+            CPU_PRESENT => out.append(b"/sys/devices/system/cpu/present"),
+            CPU_OFFLINE => out.append(b"/sys/devices/system/cpu/offline"),
             NODE_MEMORY => out.append(b"/sys/devices/system/node/has_normal_memory"),
             BOOT => out.append(b"/boot"),
             BOOT_CONFIG => {

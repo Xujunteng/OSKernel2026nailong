@@ -257,6 +257,7 @@ fn directory_cursor_and_fast_symlink() {
 }
 
 mod cgroup_host;
+mod cpu_sysfs_host;
 #[path = "../common/linux_credentials.rs"]
 mod linux_credentials;
 #[path = "../common/linux_process_abi.rs"]
