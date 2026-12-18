@@ -265,6 +265,19 @@ pub(crate) trait User {
     fn check(address: usize, len: usize, write: bool) -> bool;
     fn load(address: usize, output: &mut [u8]) -> Result<()>;
     fn store(address: usize, input: &[u8]) -> Result<()>;
+    /// Zero `len` writable user bytes starting at `address`. Implementations
+    /// may override this with a direct page-table zeroing pass.
+    fn zero_user(address: usize, len: usize) -> Result<()> {
+        static ZERO: [u8; ram::BLOCK] = [0; ram::BLOCK];
+        let mut done = 0;
+        while done < len {
+            let dst = address.checked_add(done).ok_or(EFAULT)?;
+            let step = (len - done).min(ram::BLOCK - dst % ram::BLOCK);
+            Self::store(dst, &ZERO[..step])?;
+            done += step;
+        }
+        Ok(())
+    }
     fn path(address: usize, output: &mut [u8]) -> Result<&str>;
     fn console_write(bytes: &[u8]);
     /// Can we copy this buffer without faulting back into the file cache?
@@ -745,6 +758,8 @@ pub(crate) struct FileState {
     next_peer_group: u32,
     next_mnt_ns: u32,
     instances: alloc::vec::Vec<mount::Instance>,
+    covered_bloom: u64,
+    extra_mounts: bool,
     tmpfs: alloc::vec::Vec<mount::Tmpfs>,
     overlay: RefCell<overlay::OverlayState>,
     pipes: Pipes,
@@ -806,6 +821,8 @@ impl FileState {
             next_peer_group: 1,
             next_mnt_ns: 1,
             instances: alloc::vec::Vec::new(),
+            covered_bloom: 0,
+            extra_mounts: false,
             tmpfs: alloc::vec::Vec::new(),
             overlay: RefCell::new(overlay::OverlayState::new()),
             pipes: Pipes::new(),
@@ -2769,7 +2786,9 @@ impl FileState {
             } else {
                 self.proc_mount_for_root(parent.mount)
             }
-        } else if let Some(m) = self.instance_by_id(parent.mount)
+        } else if parent.mount != 1
+            && procfs::is_proc(parent.inode)
+            && let Some(m) = self.instance_by_id(parent.mount)
             && m.is_proc_base()
         {
             m.covered.mount
@@ -2777,9 +2796,10 @@ impl FileState {
             parent.mount
         };
         let mut node = Located { meta, mount };
-        if !matches!(name, b"." | b"..") {
+        if self.extra_mounts && !matches!(name, b"." | b"..") {
             let mut steps = 0;
-            while steps < self.instances.len()
+            while (self.covered_bloom >> (node.inode & 63)) & 1 != 0
+                && steps < self.instances.len()
                 && let Some(m) = self
                     .instances
                     .iter()
@@ -2814,12 +2834,7 @@ impl FileState {
             }
             return self.metadata(fs, procfs::ROOT);
         }
-        if let Some((inode, _, _)) = self
-            .overlay_entries(parent)
-            .into_iter()
-            .flatten()
-            .find(|(_, _, child)| name == *child)
-        {
+        if let Some(inode) = self.synthetic_overlay_lookup(parent, name) {
             return self.metadata(fs, inode);
         }
         if parent == rtc::DEV && name == b".." {
@@ -2871,6 +2886,56 @@ impl FileState {
             return Err(EBUSY);
         }
         Ok(())
+    }
+
+    /// Direct lookup for synthetic overlay entries without zero-initializing
+    /// and scanning the full `overlay_entries` array on every path component.
+    fn synthetic_overlay_lookup(&self, parent: u32, name: &[u8]) -> Option<u32> {
+        if self.vm_memory.is_some() {
+            if parent == ext4::ROOT {
+                match name {
+                    b"boot" => return Some(procfs::BOOT),
+                    b"sys" => return Some(procfs::SYSFS_ROOT),
+                    b"lib" if self.modules_parent == Some(procfs::LIB_DIR) => {
+                        return Some(procfs::LIB_DIR);
+                    }
+                    _ => {}
+                }
+            } else if self.modules_parent == Some(parent)
+                && parent != procfs::LIB_DIR
+                && name == b"modules"
+            {
+                return Some(procfs::LIB_MODULES);
+            }
+        }
+        if let Some(rtc) = self.rtc
+            && (parent == ext4::ROOT || parent == rtc.directory)
+        {
+            for (inode, _, child) in rtc.entries(parent).into_iter().flatten() {
+                if name == child {
+                    return Some(inode);
+                }
+            }
+            if rtc.directory == parent {
+                let mut dev = [None; blocks::COUNT + loopdev::SLOTS + ramdisk::SLOTS];
+                let loop_start = blocks::COUNT;
+                let ramdisk_start = loop_start + loopdev::SLOTS;
+                self.blocks.entries(&mut dev[..loop_start]);
+                loopdev::entries(&mut dev[loop_start..ramdisk_start]);
+                ramdisk::entries(&mut dev[ramdisk_start..], self.blocks.has_primary_part2());
+                for (inode, _, child) in dev.into_iter().flatten() {
+                    if name == child {
+                        return Some(inode);
+                    }
+                }
+            }
+        }
+        for (slot, file) in self.runtimes.iter().enumerate() {
+            if file.is_some_and(|file| file.parent == parent) && name == runtime::NAMES[slot] {
+                return Some(runtime::FIRST_INODE + slot as u32);
+            }
+        }
+        None
     }
 
     fn overlay_entries(
@@ -2987,6 +3052,45 @@ impl FileState {
             return Err(ENOENT);
         }
         Ok((size, identity))
+    }
+
+    /// Resolve and load an executable using the multi-slot read-only EXT4
+    /// cache packed inside `buffer`, avoiding repeated VirtIO reads when
+    /// shell scripts alternate between busybox and test helpers.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn load_exec_cached<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        at: (usize, usize),
+        path: &str,
+        buffer: &mut [u8],
+        cache: &mut crate::linux_exec::ExecBufferCache,
+    ) -> Result<(usize, usize, ExecIdentity, Option<(u32, usize)>)> {
+        let (file, identity) = self.exec_target(fs, at, path)?;
+        let size = usize::try_from(file.size).map_err(|_| -27isize)?;
+        let ro_key = (file.inode <= fs.inode_limit()).then_some((file.inode, size));
+        let offset = if let Some((inode, sz)) = ro_key
+            && let Some(hit) = cache.find(inode, sz)
+        {
+            hit
+        } else {
+            let (off, commit) = cache.prepare_miss(size, buffer.len(), ro_key.is_some())?;
+            if self.read_node(fs, file.inode, 0, &mut buffer[off..off + size])? != size {
+                return Err(EIO);
+            }
+            if commit && let Some((inode, sz)) = ro_key {
+                cache.commit(inode, sz, off);
+            }
+            off
+        };
+        if buffer[offset..offset + size].starts_with(b"#!")
+            && at.0 as isize != AT_FDCWD
+            && !path.starts_with('/')
+            && self.fd(at.0)?.cloexec()
+        {
+            return Err(ENOENT);
+        }
+        Ok((offset, size, identity, ro_key))
     }
 
     fn exec_target<R: ReadAt>(
@@ -5197,16 +5301,126 @@ impl FileState {
         Ok(offset as usize)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    /// Complete ordinary unmapped RAM writes on RV and LA without a second fd
-    /// lookup, disk borrow, staging copy, or socket/wait setup. None leaves
-    /// all state for the general path.
+    /// Complete ordinary unmapped RAM I/O, lseek, vector I/O and fstat on RV
+    /// and LA without a second fd lookup, disk borrow, staging copy, or
+    /// socket/wait setup. None leaves all state untouched for the general path.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    pub(crate) fn try_ram_fast_io<U: User>(
+        &mut self,
+        id: usize,
+        args: [usize; 6],
+    ) -> Result<Option<usize>> {
+        let [a, b, c, d, _, _] = args;
+        match id {
+            62 => self.try_ram_lseek(a, b as i64, c),
+            63 => self.try_ram_read::<U>(a, b, c, None),
+            64 => self.try_ram_write_at::<U>(a, b, c, None),
+            65 | 66 => self.try_ram_vector::<U>(a, b, c, id == 66, None),
+            67 => self.try_ram_read::<U>(a, b, c, Some(d as i64)),
+            68 => self.try_ram_write_at::<U>(a, b, c, Some(d as i64)),
+            69 | 70 => self.try_ram_vector::<U>(a, b, c, id == 70, Some(d as i64)),
+            80 => self.try_ram_fstat::<U>(a, b),
+            _ => Ok(None),
+        }
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    fn try_ram_lseek(&mut self, fd: usize, delta: i64, whence: usize) -> Result<Option<usize>> {
+        if whence > 2 {
+            return Ok(None);
+        }
+        let slot = self.fd(fd)?.slot();
+        let file = self.files[slot].as_ref().expect("open description");
+        if !file.regular_seek || file.device.is_some() || file.flags & O_PATH != 0 {
+            return Ok(None);
+        }
+        let Object::Node(inode) = file.object else {
+            return Ok(None);
+        };
+        if inode < FIRST_INODE || self.is_cgroup(inode) {
+            return Ok(None);
+        }
+        let base = match whence {
+            0 => 0,
+            1 => file.offset,
+            _ => self.ram.borrow().regular_size(inode)?,
+        };
+        let offset = base
+            .checked_add_signed(delta)
+            .filter(|&value| value <= i64::MAX as u64)
+            .ok_or(EINVAL)?;
+        self.files[slot].as_mut().expect("open description").offset = offset;
+        Ok(Some(offset as usize))
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    fn try_ram_read<U: User>(
+        &mut self,
+        fd: usize,
+        ptr: usize,
+        len: usize,
+        offset: Option<i64>,
+    ) -> Result<Option<usize>> {
+        let slot = self.fd(fd)?.slot();
+        let file = *self.files[slot].as_ref().expect("open description");
+        let Object::Node(inode) = file.object else {
+            return Ok(None);
+        };
+        if !file.regular_seek
+            || inode < FIRST_INODE
+            || file.device.is_some()
+            || file.flags & O_PATH != 0
+            || file.flags & 3 == 1
+            || len > MAX_RW_COUNT
+            || self.is_cgroup(inode)
+            || self.inotifies.has_watches()
+            || self.fanotifies.has_marks()
+            || self.dnotifies.has_watches()
+        {
+            return Ok(None);
+        }
+        let position = match offset {
+            Some(value) if value < 0 => return Err(EINVAL),
+            Some(value) => value as u64,
+            None => file.offset,
+        };
+        if len == 0 {
+            return Ok(Some(0));
+        }
+        if !self.mapping_refs.is_empty() && !U::independent_ram_buffer(ptr, len, true) {
+            return Ok(None);
+        }
+        let Some(moved) = self
+            .ram
+            .borrow()
+            .read_user::<U>(inode, position, ptr, len)?
+        else {
+            return Ok(None);
+        };
+        self.file_accessed::<U>(file, inode, false);
+        if offset.is_none() && moved != 0 {
+            self.files[slot].as_mut().unwrap().offset = position + moved as u64;
+        }
+        Ok(Some(moved))
+    }
+
+    #[cfg(test)]
     pub(crate) fn try_ram_write<U: User>(
         &mut self,
         fd: usize,
         ptr: usize,
         len: usize,
+    ) -> Result<Option<usize>> {
+        self.try_ram_write_at::<U>(fd, ptr, len, None)
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    fn try_ram_write_at<U: User>(
+        &mut self,
+        fd: usize,
+        ptr: usize,
+        len: usize,
+        offset: Option<i64>,
     ) -> Result<Option<usize>> {
         let slot = self.fd(fd)?.slot();
         let file = self.files[slot].as_ref().expect("open description");
@@ -5227,7 +5441,11 @@ impl FileState {
         {
             return Ok(None);
         }
-        let position = file.offset;
+        let position = match offset {
+            Some(value) if value < 0 => return Err(EINVAL),
+            Some(value) => value as u64,
+            None => file.offset,
+        };
         // The full dispatcher clips writes at RLIMIT_FSIZE and sends SIGXFSZ.
         if len as u64 > (U::fsize_limit() as u64).saturating_sub(position)
             || (!self.mapping_refs.is_empty() && !U::independent_ram_buffer(ptr, len, false))
@@ -5242,9 +5460,168 @@ impl FileState {
         };
         if moved != 0 {
             ram.touch_times(inode, true, true, U::realtime());
-            self.files[slot].as_mut().unwrap().offset = position + moved as u64;
+            if offset.is_none() {
+                self.files[slot].as_mut().unwrap().offset = position + moved as u64;
+            }
         }
         Ok(Some(moved))
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    fn try_ram_vector<U: User>(
+        &mut self,
+        fd: usize,
+        ptr: usize,
+        vectors: usize,
+        write: bool,
+        offset: Option<i64>,
+    ) -> Result<Option<usize>> {
+        if vectors == 0 || vectors > 8 {
+            return Ok(None);
+        }
+        let slot = self.fd(fd)?.slot();
+        let file = *self.files[slot].as_ref().expect("open description");
+        let Object::Node(inode) = file.object else {
+            return Ok(None);
+        };
+        if !file.regular_seek
+            || inode < FIRST_INODE
+            || file.device.is_some()
+            || file.flags & O_PATH != 0
+            || (write && (file.flags & O_APPEND != 0 || file.flags & 3 == 0))
+            || (!write && file.flags & 3 == 1)
+            || self.is_cgroup(inode)
+            || self.inotifies.has_watches()
+            || self.fanotifies.has_marks()
+            || self.dnotifies.has_watches()
+        {
+            return Ok(None);
+        }
+        let start = match offset {
+            Some(value) if value < 0 => return Err(EINVAL),
+            Some(value) => value as u64,
+            None => file.offset,
+        };
+        let mut inline = [0u8; 8 * 16];
+        let bytes = vectors * 16;
+        U::load(ptr, &mut inline[..bytes])?;
+        let entries = inline[..bytes].as_chunks::<16>().0;
+        let mut planned = 0usize;
+        let mut has_nonzero = false;
+        let mapped_exist = !self.mapping_refs.is_empty();
+        for entry in entries {
+            let (base, len) = iovec(entry);
+            if len > isize::MAX as usize {
+                return Err(EINVAL);
+            }
+            if len == 0 {
+                continue;
+            }
+            has_nonzero = true;
+            let step = len.min(MAX_RW_COUNT - planned);
+            if step == 0 {
+                break;
+            }
+            if mapped_exist && !U::independent_ram_buffer(base, step, !write) {
+                return Ok(None);
+            }
+            planned += step;
+        }
+        if !has_nonzero {
+            return Ok(Some(0));
+        }
+        if write {
+            if planned as u64 > (U::fsize_limit() as u64).saturating_sub(start) {
+                return Ok(None);
+            }
+            self.check_mount_write(file.mount)?;
+            self.check_tmpfs_writable(inode)?;
+            let mut ram = self.ram.borrow_mut();
+            let mut total = 0usize;
+            for entry in entries {
+                let (base, len) = iovec(entry);
+                let step = len.min(MAX_RW_COUNT - total);
+                if step == 0 {
+                    continue;
+                }
+                let Some(pos) = start.checked_add(total as u64) else {
+                    if total != 0 {
+                        break;
+                    }
+                    return Err(EINVAL);
+                };
+                match ram.write_user::<U>(inode, pos, base, step) {
+                    Ok(Some(moved)) => {
+                        total += moved;
+                        if moved < step {
+                            break;
+                        }
+                    }
+                    Ok(None) => return Ok(None),
+                    Err(_) if total != 0 => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            if total != 0 {
+                ram.touch_times(inode, true, true, U::realtime());
+                if offset.is_none() {
+                    self.files[slot].as_mut().unwrap().offset = start + total as u64;
+                }
+            }
+            Ok(Some(total))
+        } else {
+            let mut total = 0usize;
+            {
+                let ram = self.ram.borrow();
+                for entry in entries {
+                    let (base, len) = iovec(entry);
+                    let step = len.min(MAX_RW_COUNT - total);
+                    if step == 0 {
+                        continue;
+                    }
+                    let Some(pos) = start.checked_add(total as u64) else {
+                        if total != 0 {
+                            break;
+                        }
+                        return Err(EINVAL);
+                    };
+                    match ram.read_user::<U>(inode, pos, base, step) {
+                        Ok(Some(moved)) => {
+                            total += moved;
+                            if moved < step {
+                                break;
+                            }
+                        }
+                        Ok(None) => return Ok(None),
+                        Err(_) if total != 0 => break,
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            self.file_accessed::<U>(file, inode, false);
+            if offset.is_none() && total != 0 {
+                self.files[slot].as_mut().unwrap().offset = start + total as u64;
+            }
+            Ok(Some(total))
+        }
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    fn try_ram_fstat<U: User>(&self, fd: usize, ptr: usize) -> Result<Option<usize>> {
+        let slot = self.fd(fd)?.slot();
+        let file = self.files[slot].as_ref().expect("open description");
+        if file.device.is_some() {
+            return Ok(None);
+        }
+        let Object::Node(inode) = file.object else {
+            return Ok(None);
+        };
+        if inode < FIRST_INODE || self.is_cgroup(inode) {
+            return Ok(None);
+        }
+        let meta = self.ram.borrow().metadata(inode)?;
+        write_stat::<U>(ptr, meta, self.stat_device(inode))?;
+        Ok(Some(0))
     }
 
     fn io<U: User, R: ReadAt>(

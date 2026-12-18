@@ -101,9 +101,13 @@ impl FileState {
             self.proc.bind_executable(0, tgid);
         }
         let matches = |t: &TaskFiles| t.tid == tid && self.processes[t.process].pid == tgid;
-        if !matches(&self.tasks[self.current]) {
-            self.current = self.tasks.iter().position(matches).ok_or(-3isize)?;
+        if matches(&self.tasks[self.current])
+            && self.active == self.tasks[self.current].process
+            && self.fs_index == self.tasks[self.current].fs
+        {
+            return Ok(());
         }
+        self.current = self.tasks.iter().position(matches).ok_or(-3isize)?;
         self.active = self.tasks[self.current].process;
         self.fs_index = self.tasks[self.current].fs;
         self.sync_memcg();

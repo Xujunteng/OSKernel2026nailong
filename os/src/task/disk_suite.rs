@@ -35,8 +35,13 @@ pub(crate) use wait::{wait4, waitid};
 
 static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
 // SAFETY: only the boot supervisor and synchronous exec touch the staging
-// buffer. This key describes its main-image prefix, not interpreter scratch.
-static CACHED_ELF: UPSafeCell<Option<(u32, usize)>> = unsafe { UPSafeCell::new(None) };
+// buffer. Slots keep alternating read-only EXT4 binaries hot in ELF[0..used].
+static EXEC_CACHE: UPSafeCell<crate::linux_exec::ExecBufferCache> =
+    unsafe { UPSafeCell::new(crate::linux_exec::ExecBufferCache::EMPTY) };
+
+pub(crate) fn clear_exec_cache() {
+    EXEC_CACHE.exclusive_access().clear();
+}
 // SAFETY: exec does not schedule, and the suite activates a single guest hart.
 static EXEC_INPUT: UPSafeCell<crate::linux_exec::ExecInput> =
     unsafe { UPSafeCell::new(crate::linux_exec::ExecInput::EMPTY) };
@@ -85,15 +90,17 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
         // before scheduling it. Only one synchronous exec can now use ELF.
         let buffer = unsafe { &mut *addr_of_mut!(ELF) };
         let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
-        let mut cached = CACHED_ELF.exclusive_access();
-        let (exe, identity) =
-            headers.resolve_at(at, path, &filename, buffer, |dir, name, output| {
-                disk::load_exec_at(dir, name, output, &mut cached)
+        let mut cache = EXEC_CACHE.exclusive_access();
+        let (prog_off, exe, identity, key) =
+            headers.resolve_at_cached(at, path, &filename, buffer, |dir, name, buf| {
+                disk::load_exec_cached(dir, name, buf, &mut cache)
             })?;
-        crate::mm::select_exec_text(*cached);
-        drop(cached);
+        crate::mm::select_exec_text(key);
+        let scratch_off = (cache.used().max(prog_off + exe.size) + 15) & !15;
+        drop(cache);
         let mut interpreter = None;
-        let (program, scratch) = buffer.split_at_mut(exe.size);
+        let (prefix, scratch) = buffer.split_at_mut(scratch_off);
+        let program = &prefix[prog_off..prog_off + exe.size];
         let ids = task.credentials.exclusive_access().auxv();
         let (image, sp, entry) = exe.with_argv(argv, |args| {
             // AT_EXECFN names the original executable, also for scripts.
@@ -241,7 +248,7 @@ pub(crate) fn run() -> ! {
 }
 
 fn run_case(case: &Case) -> Outcome {
-    *CACHED_ELF.exclusive_access() = None;
+    EXEC_CACHE.exclusive_access().clear();
     crate::mm::select_exec_text(None);
     // SAFETY: only called on the boot stack. The task receives copied user pages.
     let buffer = unsafe { &mut *addr_of_mut!(ELF) };

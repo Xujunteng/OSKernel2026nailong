@@ -21,9 +21,118 @@ pub(crate) fn exec_name(fd: usize, path: &str) -> Cow<'_, str> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ExecSlot {
+    inode: u32,
+    size: usize,
+    offset: usize,
+}
+
+/// Multi-slot read-only EXT4 binary cache packed inside the existing static
+/// ELF buffer, keeping alternating shell/helper binaries (such as busybox,
+/// tst_res and tst_ns_exec) hot without extra RAM or VirtIO re-reads.
+pub(crate) struct ExecBufferCache {
+    slots: [Option<ExecSlot>; 4],
+    used: usize,
+}
+
+impl ExecBufferCache {
+    // Keep enough tail space for dynamic linkers (PT_INTERP) and scripts.
+    const SCRATCH_RESERVE: usize = 3 * 1024 * 1024;
+    const MIN_CACHE_BYTES: usize = 16 * 1024;
+
+    pub(crate) const EMPTY: Self = Self {
+        slots: [None; 4],
+        used: 0,
+    };
+
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn seeded(initial: Option<(u32, usize)>, buf_len: usize) -> Self {
+        let mut cache = Self::EMPTY;
+        if let Some((inode, size)) = initial
+            && size >= Self::MIN_CACHE_BYTES
+            && size.saturating_add(Self::SCRATCH_RESERVE) <= buf_len
+        {
+            cache.slots[0] = Some(ExecSlot {
+                inode,
+                size,
+                offset: 0,
+            });
+            cache.used = (size + 15) & !15;
+        }
+        cache
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.slots = [None; 4];
+        self.used = 0;
+    }
+
+    pub(crate) fn used(&self) -> usize {
+        self.used
+    }
+
+    pub(crate) fn find(&self, inode: u32, size: usize) -> Option<usize> {
+        for slot in self.slots.into_iter().flatten() {
+            if slot.inode == inode && slot.size == size {
+                return Some(slot.offset);
+            }
+        }
+        None
+    }
+
+    /// Choose an offset in `buffer` for a cache miss. Returns `(offset, should_commit)`.
+    /// Small scripts and one-off binaries use the tail without evicting cached
+    /// binaries; only when a binary does not fit in the remaining tail do we
+    /// reset the cache from offset 0.
+    pub(crate) fn prepare_miss(
+        &mut self,
+        size: usize,
+        buf_len: usize,
+        cacheable: bool,
+    ) -> Result<(usize, bool), isize> {
+        if size > buf_len {
+            return Err(-27);
+        }
+        let aligned = (size + 15) & !15;
+        let has_slot = self.slots.iter().any(Option::is_none);
+        if cacheable
+            && size >= Self::MIN_CACHE_BYTES
+            && has_slot
+            && self
+                .used
+                .saturating_add(aligned)
+                .saturating_add(Self::SCRATCH_RESERVE)
+                <= buf_len
+        {
+            return Ok((self.used, true));
+        }
+        if self.used.saturating_add(size) <= buf_len {
+            return Ok((self.used, false));
+        }
+        self.clear();
+        let store = cacheable
+            && size >= Self::MIN_CACHE_BYTES
+            && aligned.saturating_add(Self::SCRATCH_RESERVE) <= buf_len;
+        Ok((0, store))
+    }
+
+    pub(crate) fn commit(&mut self, inode: u32, size: usize, offset: usize) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(ExecSlot {
+                inode,
+                size,
+                offset,
+            });
+            self.used = self.used.max((offset + size + 15) & !15);
+        }
+    }
+}
+
 impl shebang::ScriptHeaders {
     /// Only the first lookup is relative to execveat's fd. A script's
     /// interpreter uses ordinary execve lookup, including for nested scripts.
+    #[allow(dead_code)]
     pub(crate) fn resolve_at<'a, I>(
         &'a mut self,
         at: (usize, usize),
@@ -45,6 +154,37 @@ impl shebang::ScriptHeaders {
         })?;
         debug_assert!(!image.path.is_empty());
         Ok((image, identity.expect("resolved executable")))
+    }
+
+    /// Cached sibling of `resolve_at`: each lookup may hit an existing offset
+    /// in `buffer` without re-reading or evicting other cached binaries.
+    pub(crate) fn resolve_at_cached<'a, I>(
+        &'a mut self,
+        at: (usize, usize),
+        path: &str,
+        filename: &'a str,
+        buffer: &mut [u8],
+        mut load: impl FnMut(
+            (usize, usize),
+            &str,
+            &mut [u8],
+        ) -> Result<(usize, usize, I, Option<(u32, usize)>), isize>,
+    ) -> Result<(usize, shebang::Executable<'a>, I, Option<(u32, usize)>), isize> {
+        let mut identity = None;
+        let mut key = None;
+        let (offset, image) = self.resolve_ranges(filename, buffer, |name, out| {
+            let (dir, lookup) = if identity.is_none() {
+                (at, path)
+            } else {
+                (CWD, name)
+            };
+            let (off, size, id, ro_key) = load(dir, lookup, out)?;
+            identity = Some(id);
+            key = ro_key;
+            Ok((off, size))
+        })?;
+        debug_assert!(!image.path.is_empty());
+        Ok((offset, image, identity.expect("resolved executable"), key))
     }
 }
 
