@@ -148,8 +148,7 @@ impl MappedPage {
                 Some(FileResidence::Private(Arc::clone(parent)))
             }
             Some(FileResidence::Private(parent)) => {
-                let frame = frame_alloc().ok_or(ENOMEM)?;
-                super::frame_allocator::copy_frame(frame.ppn, parent.ppn);
+                let frame = super::frame_allocator::clone_frame(parent.ppn).ok_or(ENOMEM)?;
                 Some(FileResidence::Private(Arc::new(frame)))
             }
             None => None,
@@ -181,10 +180,7 @@ impl MappedPage {
             if !write {
                 return Some((frame.ppn, true));
             }
-            let new = frame_alloc()?;
-            new.ppn
-                .get_bytes_array()
-                .copy_from_slice(frame.ppn.get_bytes_array());
+            let new = super::frame_allocator::clone_frame(frame.ppn)?;
             *frame = Arc::new(new);
         }
         let copy = write && private_ram && matches!(slot.as_ref(), Some(FileResidence::Shared(_)));

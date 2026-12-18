@@ -71,13 +71,20 @@ pub struct StackFrameAllocator {
     current: usize,
     end: usize,
     recycled: Vec<usize>,
-    // Only private anonymous PTEs use positive reference counts. The free
-    // marker also keeps release of a large sparse mapping linear in its size.
+    // Only private anonymous and ELF PTEs use positive reference counts.
+    // The free marker keeps release of sparse mappings linear in their size.
     #[cfg(feature = "disk-suite")]
     private_refs: Vec<u32>,
 }
 
 impl StackFrameAllocator {
+    #[cfg(feature = "disk-suite")]
+    fn alloc_private(&mut self) -> Option<PhysPageNum> {
+        let ppn = self.alloc()?;
+        self.private_refs[ppn.0 - self.start] = 1;
+        Some(ppn)
+    }
+
     pub fn init(&mut self, l: PhysPageNum, r: PhysPageNum) {
         self.start = l.0;
         self.current = l.0;
@@ -166,13 +173,11 @@ pub(super) fn free_frames() -> usize {
     frame_memory().free
 }
 
-/// Copy a pinned page into a freshly allocated, disjoint frame. As in
-/// clear_frame, avoid lowering aligned page operations to byte loops.
+/// Copy a complete, aligned page into a fresh frame. Like clear_frame,
+/// keep the RV compiler from lowering the loop to byte operations.
 #[cfg(feature = "disk-suite")]
-pub(super) fn copy_frame(dst: PhysPageNum, src: PhysPageNum) {
+fn copy_words(dst: PhysPageNum, input: &[[u64; 8]; PAGE_SIZE / 64]) {
     const { assert!(PAGE_SIZE.is_multiple_of(64)) };
-    assert_ne!(dst, src);
-    let input = src.get_mut::<[[u64; 8]; PAGE_SIZE / 64]>();
     let output = dst.get_mut::<[[u64; 8]; PAGE_SIZE / 64]>();
     for (source, target) in input.iter().zip(output) {
         for (word, value) in target.iter_mut().zip(source) {
@@ -180,6 +185,39 @@ pub(super) fn copy_frame(dst: PhysPageNum, src: PhysPageNum) {
             unsafe { core::ptr::write_volatile(word, *value) };
         }
     }
+}
+
+/// Allocate a file snapshot without clearing a frame we overwrite in full.
+#[cfg(feature = "disk-suite")]
+pub(super) fn clone_frame(src: PhysPageNum) -> Option<FrameTracker> {
+    let ppn = FRAME_ALLOCATOR.exclusive_access().alloc()?;
+    assert_ne!(ppn, src);
+    copy_words(ppn, src.get_mut());
+    Some(FrameTracker {
+        ppn,
+        shared_anon: false,
+    })
+}
+
+/// Initialize the whole PT_LOAD page before publishing it. Only complete
+/// file pages may bypass clearing. Interpreter scratch can be unaligned.
+#[cfg(feature = "disk-suite")]
+pub(super) fn image_frame(offset: usize, bytes: &[u8]) -> Option<PhysPageNum> {
+    let ppn = FRAME_ALLOCATOR.exclusive_access().alloc_private()?;
+    if offset == 0 && bytes.len() == PAGE_SIZE {
+        // SAFETY: the input is one initialized page. Every bit pattern is
+        // valid for u64, and the cast is used only for aligned staging data.
+        if bytes.as_ptr().cast::<u64>().is_aligned() {
+            let words = unsafe { &*bytes.as_ptr().cast::<[[u64; 8]; PAGE_SIZE / 64]>() };
+            copy_words(ppn, words);
+        } else {
+            ppn.get_bytes_array().copy_from_slice(bytes);
+        }
+    } else {
+        clear_frame(ppn);
+        ppn.get_bytes_array()[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+    Some(ppn)
 }
 
 /// Resolve a write into private anonymous memory. Each resident leaf owns
@@ -193,12 +231,12 @@ pub(super) fn make_private_writable(source: Option<PhysPageNum>) -> Option<PhysP
     {
         return Some(ppn);
     }
-    let fresh = allocator.alloc()?;
-    allocator.private_refs[fresh.0 - start] = 1;
+    let fresh = allocator.alloc_private()?;
     if let Some(ppn) = source {
         let refs = &mut allocator.private_refs[ppn.0 - start];
         assert!((2..u32::MAX).contains(refs));
-        copy_frame(fresh, ppn);
+        assert_ne!(fresh, ppn);
+        copy_words(fresh, ppn.get_mut());
         *refs -= 1;
     } else {
         clear_frame(fresh);

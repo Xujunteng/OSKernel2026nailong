@@ -691,37 +691,50 @@ impl MemorySet {
             if segment.flags & 1 != 0 {
                 permission |= MapPermission::X;
             }
-            self.push(
-                MapArea::new(
-                    segment.vaddr.into(),
-                    (segment.vaddr + segment.memsz).into(),
-                    #[cfg(feature = "disk-suite")]
-                    MapType::PrivateImage,
-                    #[cfg(not(feature = "disk-suite"))]
-                    MapType::Framed,
-                    permission,
-                ),
-                None,
+            let area = MapArea::new(
+                segment.vaddr.into(),
+                (segment.vaddr + segment.memsz).into(),
+                #[cfg(feature = "disk-suite")]
+                MapType::PrivateImage,
+                #[cfg(not(feature = "disk-suite"))]
+                MapType::Framed,
+                permission,
             );
+            let bytes = &data[segment.offset..segment.offset + segment.filesz];
             #[cfg(feature = "disk-suite")]
-            if segment.filesz != 0 {
-                self.areas.last_mut().unwrap().image_file = Some(ImageFilePages {
-                    offset: segment.offset / PAGE_SIZE * PAGE_SIZE,
-                    end: (segment.vaddr + segment.filesz).next_multiple_of(PAGE_SIZE),
-                    object: if interpreter {
-                        crate::disk::MapObject::Interpreter
-                    } else {
-                        crate::disk::MapObject::Executable
-                    },
-                });
+            {
+                // The ELF parser checked the file bounds, filesz <= memsz and
+                // page disjointness. Populate each private frame in one pass.
+                let flags = PTEFlags::from_bits(permission.bits).unwrap();
+                let mut remaining = bytes;
+                let mut offset = segment.vaddr % PAGE_SIZE;
+                for vpn in area.vpn_range {
+                    let count = remaining.len().min(PAGE_SIZE - offset);
+                    let (page, rest) = remaining.split_at(count);
+                    self.page_table.map_private_image(vpn, flags, offset, page);
+                    offset = 0;
+                    remaining = rest;
+                }
+                debug_assert!(remaining.is_empty());
+                let mut area = area;
+                if segment.filesz != 0 {
+                    area.image_file = Some(ImageFilePages {
+                        offset: segment.offset / PAGE_SIZE * PAGE_SIZE,
+                        end: (segment.vaddr + segment.filesz).next_multiple_of(PAGE_SIZE),
+                        object: if interpreter {
+                            crate::disk::MapObject::Interpreter
+                        } else {
+                            crate::disk::MapObject::Executable
+                        },
+                    });
+                }
+                self.areas.push(area);
             }
-            // A PT_LOAD may start in the middle of a page; the original teaching
-            // copy_data starts at the page boundary and must not be used here.
-            self.write_mapped(
-                segment.vaddr,
-                &data[segment.offset..segment.offset + segment.filesz],
-            )?;
-            // The fresh frame is zeroed, including the BSS tail.
+            #[cfg(not(feature = "disk-suite"))]
+            {
+                self.push(area, None);
+                self.write_mapped(segment.vaddr, bytes)?;
+            }
         }
         Ok(())
     }
@@ -904,7 +917,7 @@ impl MapArea {
                 MapType::Identical => PhysPageNum(vpn.0),
                 #[cfg(feature = "disk-suite")]
                 MapType::PrivateImage => {
-                    page_table.map_private_image(vpn, flags);
+                    page_table.map_private_image(vpn, flags, 0, &[]);
                     continue;
                 }
                 MapType::Framed => {

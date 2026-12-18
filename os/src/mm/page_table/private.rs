@@ -58,12 +58,19 @@ impl PageTableEntry {
 impl PageTable {
     /// A freshly loaded ELF page is exclusive until fork. Keep the initial
     /// access bits, including X, and let the private leaf own the frame.
-    pub(in crate::mm) fn map_private_image(&mut self, vpn: VirtPageNum, flags: PTEFlags) {
+    pub(in crate::mm) fn map_private_image(
+        &mut self,
+        vpn: VirtPageNum,
+        flags: PTEFlags,
+        offset: usize,
+        bytes: &[u8],
+    ) {
         let pte = self
             .find_pte_create(vpn)
             .expect("preflighted image page table");
         assert_eq!(pte.bits, 0, "overlapping image");
-        let frame = make_private_writable(None).expect("preflighted ELF frame");
+        let frame =
+            crate::mm::frame_allocator::image_frame(offset, bytes).expect("preflighted ELF frame");
         *pte = PageTableEntry::new(frame, flags | PTEFlags::V);
         pte.bits |= if flags.contains(PTEFlags::W) {
             PRIVATE_WRITABLE

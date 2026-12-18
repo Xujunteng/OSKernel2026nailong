@@ -7,10 +7,16 @@ use crate::mm::copy_to_user;
 use crate::task::TaskStatus;
 
 pub(super) fn process_usage(run: &Run, leader: &TaskControlBlock) -> (CpuTimes, usize) {
+    let inner = leader.inner_exclusive_access();
+    let mut total = inner.cpu_times_with_retired_workers();
+    // finish_worker charges every retired thread before the leader becomes
+    // waitable. SIGCHLD, wait and /proc can use that final sum directly.
+    // ExitedThread still has live workers and must take the normal path.
+    if inner.is_zombie() {
+        return (total, 1);
+    }
+    drop(inner);
     let group = leader.tgid();
-    let mut total = leader
-        .inner_exclusive_access()
-        .cpu_times_with_retired_workers();
     let mut threads = 1;
     for worker in run
         .tasks()
