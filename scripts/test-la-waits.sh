@@ -18,5 +18,6 @@ timeout 15 sh scripts/qemu-la.sh \
     exit 1
 }
 cat "$tmp/log"
+grep -Fxq 'LA busy peer and idle wake passed' "$tmp/log"
 grep -Fxq 'LA wait checks passed' "$tmp/log"
 grep -Fq '[contest] finished /waits_testcode.sh: exit 0' "$tmp/log"

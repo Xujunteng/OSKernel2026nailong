@@ -187,6 +187,10 @@ impl BlockDevice {
         self.capacity
     }
 
+    pub(super) fn discard_clean(&mut self) {
+        self.cache.discard_clean();
+    }
+
     pub(super) fn cached_sector(&mut self, sector: u64) -> Result<&[u8; SECTOR_SIZE], Error> {
         if self.failed {
             return Err(Error::Io);

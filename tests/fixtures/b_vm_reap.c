@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Freestanding RV64/LA64 probe. The syscall convention follows a_la_waits.c.
+#ifdef __riscv
+#define TRAP "ecall"
+#define ARCH "RV"
+#elif defined(__loongarch__)
+#define TRAP "syscall 0"
+#define ARCH "LA"
+#else
+#error "Expected RV64 or LA64"
+#endif
+
+typedef long i64;
+static i64 call(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
+    register i64 x0 asm("a0") = a, x1 asm("a1") = b, x2 asm("a2") = c;
+    register i64 x3 asm("a3") = d, x4 asm("a4") = e, x5 asm("a5") = f;
+    register i64 nr asm("a7") = n;
+    asm volatile(TRAP : "+r"(x0) : "r"(nr), "r"(x1), "r"(x2),
+                 "r"(x3), "r"(x4), "r"(x5) : "memory");
+    return x0;
+}
+#define SYS(n,a,b,c,d,e,f) call(n,(i64)(a),(i64)(b),(i64)(c),(i64)(d),(i64)(e),(i64)(f))
+#define SAY(s) SYS(64,1,s,sizeof(s)-1,0,0,0)
+static void quit(int status) {
+    SYS(93,status,0,0,0,0,0);
+    __builtin_unreachable();
+}
+#define STR1(n) #n
+#define STR(n) STR1(n)
+#define CHECK(c) do { if (!(c)) { \
+    SAY(ARCH " memory probe failed line " STR(__LINE__) " " #c "\n"); quit(1); \
+} } while (0)
+
+
+// Hold exited children without reaping them. The kernel stacks should be
+// gone, but the exit code must still be available on every WNOWAIT read.
+static i64 free_pages(void) {
+    i64 info[14];
+    CHECK(SYS(179,info,0,0,0,0,0) == 0);
+    return info[5];
+}
+
+static void stack_lifetime(void) {
+    int children[24], status;
+    int si[32];
+    i64 start = free_pages();
+    for (int i = 0; i < 24; i++) {
+        i64 child = SYS(220,17,0,0,0,0,0);
+        CHECK(child >= 0);
+        if (!child) quit(i + 1);
+        children[i] = child;
+        for (int j = 0; j < 2; j++) {
+            CHECK(SYS(95,1,child,si,0x1000004,0,0) == 0);
+            CHECK(si[4] == child && si[6] == i + 1);
+        }
+    }
+#ifdef __riscv
+    // Allow a few new kernel stack directory pages, not 24 live stacks.
+    CHECK(free_pages() + 8 >= start);
+#else
+    (void)start;
+#endif
+    for (int i = 23; i >= 0; i--) {
+        CHECK(SYS(260,children[i],&status,0,0,0,0) == children[i]);
+        CHECK(status == (i + 1) * 256);
+    }
+    CHECK(SYS(260,-1,&status,1,0,0,0) == -10);
+    SAY(ARCH " delayed wait passed\n");
+}
+
+static void vm_range(void) {
+    const i64 size = 640L << 20, span = 2L << 20;
+    const i64 r = SYS(222,0,size,1,0x8022,-1,0);
+    CHECK(r > 0);
+    volatile unsigned char *a = (volatile unsigned char *)r;
+    CHECK(a[0] == 0 && a[size - 1] == 0);
+    CHECK(SYS(226,r,4096,3,0,0,0) == 0);
+    a[0] = 31;
+    // Access more leaf tables than fit in the LA translation pool.
+    for (i64 i = span; i < size; i += span) CHECK(a[i] == 0);
+    CHECK(a[0] == 31);
+    CHECK(SYS(226,r+span,4096,3,0,0,0) == 0);
+    a[span] = 57;
+    for (int n = 0; n < 3; n++) {
+        i64 child = SYS(220,17,0,0,0,0,0);
+        CHECK(child >= 0);
+        if (!child) {
+            CHECK(a[0] == 31 && a[span] == 57);
+            a[0] = 29;
+            for (i64 i = 2*span; i < size; i += span) CHECK(a[i] == 0);
+            CHECK(a[0] == 29);
+            quit(0);
+        }
+        int s;
+        CHECK(SYS(260,child,&s,0,0,0,0) == child && !s);
+        CHECK(a[0] == 31 && a[span] == 57);
+    }
+    CHECK(SYS(226,r,4096,0,0,0,0) == 0);
+    CHECK(SYS(226,r,4096,1,0,0,0) == 0 && a[0] == 31);
+    CHECK(SYS(215,r+span,4096,0,0,0,0) == 0);
+    CHECK(SYS(226,r+span,4096,1,0,0,0) == -12);
+    CHECK(SYS(222,r+span,4096,3,0x100022,-1,0) == r+span);
+    CHECK(a[span] == 0 && a[0] == 31);
+    CHECK(SYS(215,r,size,0,0,0,0) == 0);
+    SAY(ARCH " sparse fork passed\n");
+}
+
+
+#define DIR "/tmp/memcheck"
+#define GROUP DIR "/group"
+#define CHILD DIR "/child"
+#define CREATE(name) CHECK(SYS(34,-100,name,0755,0,0,0) == 0)
+#define REMOVE(name) CHECK(SYS(35,-100,name,0x200,0,0,0) == 0)
+#define PUT(name,s) put(name,s,sizeof(s)-1)
+static void put(const char *name, const char *text, i64 len) {
+    i64 fd = SYS(56,-100,name,1,0,0,0);
+    CHECK(fd >= 0);
+    CHECK(SYS(64,fd,text,len,0,0,0) == len);
+    CHECK(SYS(57,fd,0,0,0,0,0) == 0);
+}
+
+static i64 number(const char *name) {
+    char buf[96];
+    i64 fd = SYS(56,-100,name,0,0,0,0);
+    CHECK(fd >= 0);
+    i64 n = SYS(63,fd,buf,sizeof buf,0,0,0);
+    CHECK(n > 1 && buf[n-1] == '\n');
+    CHECK(SYS(57,fd,0,0,0,0,0) == 0);
+    i64 value = 0;
+    for (int i = 0; i < n-1; i++) {
+        CHECK(buf[i] >= '0' && buf[i] <= '9');
+        value = value * 10 + buf[i] - '0';
+    }
+    return value;
+}
+
+static void accounting(void) {
+    CREATE(DIR);
+    CHECK(SYS(40,"cgroup2",DIR,"cgroup2",0,0,0) == 0);
+    PUT(DIR "/cgroup.subtree_control","+memory");
+    CREATE(GROUP);
+    CREATE(CHILD);
+    PUT(GROUP "/cgroup.procs","0");
+    CHECK(number(GROUP "/cgroup.procs") == SYS(172,0,0,0,0,0,0));
+    const char *usage = GROUP "/memory.current";
+    i64 base = number(usage);
+    CHECK(base > 0);
+    i64 address = SYS(222,0,65536,3,0x22,-1,0);
+    CHECK(address > 0 && number(usage) == base);
+    volatile unsigned char *p = (volatile unsigned char *)address;
+    CHECK(p[4096] == 0 && number(usage) == base);
+    for (int i = 0; i < 16; i++) p[i*4096] = i;
+    CHECK(number(usage) == base + 65536);
+    i64 child = SYS(220,17,0,0,0,0,0);
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(number(usage) >= 2 * (base + 65536));
+        PUT(CHILD "/cgroup.procs","0");
+        CHECK(number(usage) == base + 65536);
+        CHECK(number(CHILD "/memory.current") >= base + 65536);
+        CHECK(SYS(215,address,65536,0,0,0,0) == 0);
+        CHECK(number(CHILD "/memory.current") == base);
+        quit(0);
+    }
+    int status;
+    CHECK(SYS(260,child,&status,0,0,0,0) == child && !status);
+    CHECK(number(CHILD "/memory.current") == 0);
+    CHECK(p[15*4096] == 15);
+    CHECK(SYS(215,address,65536,0,0,0,0) == 0);
+    CHECK(number(usage) == base);
+    PUT(DIR "/cgroup.procs","0");
+    CHECK(number(usage) == 0);
+    REMOVE(GROUP);
+    REMOVE(CHILD);
+    CHECK(SYS(39,DIR,0,0,0,0,0) == 0);
+
+    CHECK(SYS(40,"cgroup",DIR,"cgroup",0,"memory",0) == 0);
+    CREATE(GROUP);
+    PUT(GROUP "/tasks","0");
+    CHECK(number(GROUP "/memory.usage_in_bytes") == base);
+    PUT(DIR "/tasks","0");
+    CHECK(number(GROUP "/memory.usage_in_bytes") == 0);
+    REMOVE(GROUP);
+    CHECK(SYS(39,DIR,0,0,0,0,0) == 0);
+    REMOVE(DIR);
+    SAY(ARCH " cgroup accounting passed\n");
+}
+
+// The leader exits while a worker holds the shared address space. Use a
+// fresh stack without returning to a compiler frame from the old stack.
+static volatile int leader_tid, worker_done;
+static volatile i64 available;
+static char worker_stack[16384] __attribute__((aligned(16)));
+extern i64 start_worker(i64 flags, void *sp, i64 ptid, i64 tls, i64 ctid);
+#ifdef __riscv
+asm(".text\n.global start_worker\nstart_worker:\nli a7,220\necall\n"
+    "bnez a0,1f\ntail run_worker\n1: ret\n");
+#else
+asm(".text\n.global start_worker\nstart_worker:\nli.w $a7,220\nsyscall 0\n"
+    "bnez $a0,1f\nb run_worker\n1: jirl $zero,$ra,0\n");
+#endif
+
+void run_worker(void) {
+    for (int i = 0; leader_tid && i < 128; ++i) SYS(124,0,0,0,0,0,0);
+    if (leader_tid) quit(1);
+#ifdef __riscv
+    // One worker stack remains, replacing the dead leader's kernel stack.
+    if (free_pages() + 8 < available) quit(2);
+#endif
+    worker_done = 1;
+    SAY(ARCH " worker outlived leader\n");
+    quit(0);
+}
+
+static void leader_exit(void) {
+    i64 child = SYS(220,17,0,0,0,0,0);
+    CHECK(child >= 0);
+    if (!child) {
+        leader_tid = SYS(96,&leader_tid,0,0,0,0,0);
+        CHECK(leader_tid > 0);
+        available = free_pages();
+        CHECK(start_worker(0x10900,worker_stack + sizeof(worker_stack),0,0,0) > 0);
+        quit(13);
+    }
+    int status;
+    CHECK(SYS(260,child,&status,0,0,0,0) == child && status == (13 << 8));
+    CHECK(worker_done == 0);
+    SAY(ARCH " leader exit passed\n");
+}
+
+#ifdef __loongarch__
+// Exercise the high anonymous window on the 1 GiB virt machine. A second
+// mapping must see zeroes, and only resident pages may consume high RAM.
+static void large_private(void) {
+    const i64 bytes = 50L << 20, pages = bytes / 4096;
+    const i64 before = free_pages();
+    for (int pass = 0; pass < 2; ++pass) {
+        i64 base = SYS(222,0,bytes,3,0x22,-1,0);
+        CHECK(base > 0);
+        volatile unsigned char *mem = (volatile unsigned char *)base;
+        CHECK(free_pages() == before);
+        for (i64 off = 0; off < bytes; off += 4096)
+            CHECK(mem[off] == 0);
+        CHECK(free_pages() == before);
+        for (i64 off = 0; off < bytes; off += 4096)
+            mem[off] = (off / 4096) % 251 + 1;
+        CHECK(free_pages() + pages == before);
+        i64 pid = SYS(220,17,0,0,0,0,0);
+        CHECK(pid >= 0);
+        if (!pid) {
+            mem[0] = 99;
+            mem[bytes-4096] = 0;
+            CHECK(mem[0] == 99 && mem[bytes-4096] == 0);
+            quit(0);
+        }
+        int status = -1;
+        CHECK(SYS(260,pid,&status,0,0,0,0) == pid && status == 0);
+        for (i64 off = 0; off < bytes; off += 4096)
+            CHECK(mem[off] == (off / 4096) % 251 + 1);
+        CHECK(SYS(215,base,bytes,0,0,0,0) == 0);
+        CHECK(free_pages() == before);
+    }
+    SAY("LA high anonymous mapping passed\n");
+}
+#endif
+
+void _start(void) {
+    leader_exit();
+    stack_lifetime();
+    vm_range();
+#ifdef __loongarch__
+    large_private();
+#endif
+    accounting();
+    quit(0);
+}

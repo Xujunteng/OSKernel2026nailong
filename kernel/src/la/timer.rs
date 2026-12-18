@@ -8,6 +8,12 @@ use core::arch::asm;
 ))]
 pub use super::constant_clock::{frequency, ticks};
 
+#[cfg(feature = "la-suite")]
+#[path = "dispatch_timer.rs"]
+mod dispatch_timer;
+#[cfg(feature = "la-suite")]
+pub(crate) use dispatch_timer::DispatchTimer;
+
 pub(super) const IRQ: usize = 1 << 11;
 const MAX_TICKS: usize = (1 << 48) - 4;
 
@@ -15,7 +21,7 @@ pub(super) fn arm(interval: usize) {
     // TCFG.InitVal uses bits 47:2. Round up to a nonzero multiple of four.
     let value = ((interval.clamp(4, MAX_TICKS) + 3) & !3) | 1;
     // SAFETY: only the dispatch path uses the timer. Kernel interrupts stay
-    // masked; ECFG's timer line is enabled only for this dispatch.
+    // masked; the suite can leave this one-shot armed between user entries.
     unsafe {
         asm!(
             "csrwr {clear}, 0x44",
@@ -31,7 +37,7 @@ pub(super) fn arm(interval: usize) {
 }
 
 pub(super) fn stop() {
-    // SAFETY: called with kernel IRQs off immediately after user trap entry.
+    // SAFETY: called with kernel IRQs off by the current owner of the one-shot.
     unsafe {
         asm!(
             "csrwr $zero, 0x41",

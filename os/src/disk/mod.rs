@@ -8,6 +8,8 @@ pub(crate) mod block;
 pub(crate) mod ext4;
 #[cfg(feature = "disk-suite")]
 mod rv_vfs;
+#[cfg(feature = "ltp-job-groups")]
+pub(crate) use rv_vfs::{begin_scratch, take_scratch};
 mod sector_cache;
 #[cfg(feature = "disk-suite")]
 #[path = "../../../common/linux_syslog.rs"]
@@ -18,16 +20,17 @@ mod virtio_blk;
 #[cfg(feature = "disk-suite")]
 pub(crate) use rv_vfs::{
     MappedNode, clone_files, commit_exec, discard_file_waiters, discard_group_file_waiters,
-    exec_identity, exit_files, exit_thread_files, file_syscall, load_exec_at, load_user_bytes,
-    prepare_exec_files, read_mapped_ext4, read_syslog, start_case, sysinfo, write_core,
+    exec_identity, exit_files, exit_thread_files, file_syscall, load_exec_at, load_exec_cached,
+    load_user_bytes, prepare_exec_files, read_mapped_ext4, read_syslog, start_case,
+    sync_current_memcg, sysinfo, write_core,
 };
 
 #[cfg(feature = "disk-suite")]
 pub(crate) use vfs::memory::MemoryPages;
 #[cfg(feature = "disk-suite")]
 pub(crate) use vfs::{
-    ExecIdentity, FileIdentity, FilePage, FileState, MAX_FDS, MAX_FILE_TABLES, MapObject,
-    PROC_PID_MAX, ProcMaps, ProcStat,
+    ExecIdentity, FileIdentity, FileInvalidation, FilePage, FileState, MAX_FDS, MAX_FILE_TABLES,
+    MapObject, PROC_PID_MAX, ProcMaps, ProcStat,
 };
 
 use crate::sync::UPSafeCell;
@@ -116,6 +119,12 @@ pub(crate) fn open_block(
 }
 
 impl ext4::ReadAt for BlockHandle {
+    fn drop_read_cache(&mut self) {
+        if let Some(disk) = self.storage().exclusive_access().as_mut() {
+            ext4::ReadAt::drop_read_cache(disk);
+        }
+    }
+
     fn size_bytes(&self) -> u64 {
         self.storage()
             .exclusive_access()
@@ -158,6 +167,10 @@ pub(crate) fn official_scripts() -> Result<alloc::vec::Vec<crate::suite::officia
 }
 
 impl ext4::ReadAt for BlockDevice {
+    fn drop_read_cache(&mut self) {
+        self.discard_clean();
+    }
+
     fn can_write(&self) -> bool {
         self.can_write()
     }

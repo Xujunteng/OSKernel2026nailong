@@ -3,8 +3,8 @@
 //! A listener owns passive handshake slots. Accept transfers an established
 //! slot intact, including data the peer sent before the application accepted.
 use super::{
-    BufferSizes, Endpoint, FIRST_PORT, LOCAL, MAX_SOCKETS, NIC, Network, Result, SocketId, UNBOUND,
-    WILDCARD, endpoint, now, with,
+    BufferSizes, Endpoint, FIRST_PORT, LOCAL, MAX_SOCKETS, Memberships, NIC, Network, Result,
+    SocketId, UNBOUND, WILDCARD, endpoint, now, with,
 };
 use alloc::vec::Vec;
 use smoltcp::{
@@ -44,6 +44,7 @@ struct Descriptor {
     local: Endpoint,
     peer: Option<Endpoint>,
     phase: Phase,
+    groups: Memberships,
     read_shut: bool,
     write_shut: bool,
     peer_fin: bool,
@@ -59,6 +60,7 @@ impl Descriptor {
             local: UNBOUND,
             peer: None,
             phase: Phase::Fresh,
+            groups: Memberships::default(),
             read_shut: false,
             write_shut: false,
             peer_fin: false,
@@ -371,6 +373,7 @@ impl Network {
         } else {
             slots.swap_remove(at);
         }
+        // IP memberships belong to the listener alone.
         let mut accepted = Descriptor::fresh(id);
         accepted.local = local;
         accepted.peer = Some(peer);
@@ -577,6 +580,12 @@ impl Network {
         }
     }
 }
+pub(crate) fn membership(id: SocketId, group: [u8; 4], interface: u32, join: bool) -> Result<()> {
+    with(|n| {
+        let i = n.tcp_index(id)?;
+        n.tcp.entries[i].groups.update(group, interface, join)
+    })
+}
 pub(crate) fn reuse_address(id: SocketId) -> Result<bool> {
     with(|n| Ok(n.tcp.entries[n.tcp_index(id)?].reuse_address))
 }
@@ -660,7 +669,11 @@ pub(crate) fn accept(id: SocketId) -> Result<(SocketId, Endpoint)> {
 }
 pub(crate) fn send(id: SocketId, data: &[u8]) -> Result<usize> {
     with(|n| {
-        let (i, h) = n.prepare_io(id, true, data.len())?;
+        // A write before connect uses the same EPIPE/SIGPIPE path as a
+        // write after shutdown. Reads and peer queries retain ENOTCONN.
+        let (i, h) = n
+            .prepare_io(id, true, data.len())
+            .map_err(|e| if e == ENOTCONN { -32 } else { e })?;
         if n.tcp.entries[i].write_shut {
             return Err(-32);
         }
@@ -726,11 +739,14 @@ pub(crate) fn shutdown(id: SocketId, how: usize) -> Result<()> {
         Ok(())
     })
 }
-/// Poll the device once so each bit in this readiness snapshot describes
-/// the same protocol state. Only SO_ERROR consumes the latched error.
-pub(crate) fn events(id: SocketId) -> (bool, bool, bool, bool, bool) {
+/// One pump advances all TCP sockets. Share its result only within a single
+/// synchronous descriptor scan, never across sleeps or user-mode execution.
+pub(crate) fn events(id: SocketId, polled: &mut bool) -> (bool, bool, bool, bool, bool) {
     with(|n| {
-        n.pump();
+        if !*polled {
+            n.pump();
+            *polled = true;
+        }
         let Ok(i) = n.tcp_index(id) else {
             return (false, false, false, false, false);
         };

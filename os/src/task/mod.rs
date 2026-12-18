@@ -60,18 +60,27 @@ pub(crate) fn preempt_current() {
 /// Apply scheduling decisions for tasks woken during a kernel operation.
 #[cfg(feature = "disk-suite")]
 pub(crate) fn schedule_on_user_return() {
-    let priority = current_task()
-        .unwrap()
-        .inner_exclusive_access()
-        .scheduling
-        .priority;
+    let (priority, signal_yield) = {
+        let task = current_task().unwrap();
+        let mut inner = task.inner_exclusive_access();
+        (inner.scheduling.priority, inner.signals.take_yield())
+    };
     let ordinary = manager::rt_phase(crate::timer::get_time()).0 != manager::RtPhase::Realtime;
     if (ordinary && priority != 0 && manager::has_ready_normal_task())
         || ((!ordinary || priority != 0) && manager::has_higher_priority_ready(priority))
     {
         preempt_current();
     } else if priority == 0 {
-        processor::arm_slice_for_ready_peer();
+        // Keep FIFO windows and ordinary queue ordering intact. No task or
+        // run-queue reference from the signal path survives this switch.
+        if signal_yield
+            && !manager::has_higher_priority_ready(0)
+            && manager::has_ready_normal_task()
+        {
+            preempt_current();
+        } else {
+            processor::arm_slice_for_ready_peer();
+        }
     }
 }
 
@@ -99,7 +108,11 @@ fn requeue_current_and_run_next(enqueue: fn(Arc<TaskControlBlock>)) {
 /// expired deadline returns immediately. The scheduler wakes expired sleepers
 /// before picking the next ready task.
 pub fn sleep_until(deadline: usize) {
-    if crate::timer::get_time() >= deadline {
+    sleep_until_deadline(manager::SleepDeadline::counter(deadline));
+}
+
+fn sleep_until_deadline(deadline: manager::SleepDeadline) {
+    if crate::timer::get_time() >= deadline.ticks {
         return;
     }
     let task = take_current_task().expect("sleep requires a running task");
@@ -107,7 +120,7 @@ pub fn sleep_until(deadline: usize) {
     inner.task_status = TaskStatus::Sleeping;
     let context = &mut inner.task_cx as *mut TaskContext;
     drop(inner);
-    manager::sleep_task(deadline, task);
+    manager::park_until(deadline, task);
     // SAFETY: the sleep queue keeps the task and its saved context alive.
     unsafe { schedule(context) };
 }

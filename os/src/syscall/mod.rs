@@ -59,6 +59,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         102 | 103 => crate::task::disk_suite::itimer::syscall(id, args),
         101 => crate::task::disk_suite::clock::sleep(1, 0, args[0], args[1]),
         107..=111 => crate::task::disk_suite::itimer::posix_syscall(id, args),
+        171 | 266 => crate::task::disk_suite::clock::discipline(id, args),
         112 => crate::task::disk_suite::clock::set(args[0] as i32, args[1]),
         113 | 114 => crate::task::disk_suite::clock::read(args[0] as i32, id == 114, args[1]),
         115 => crate::task::disk_suite::clock::sleep(args[0] as i32, args[1], args[2], args[3]),
@@ -75,7 +76,7 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         100 => crate::task::disk_suite::robust::get(args[0] as i32, args[1], args[2]),
         SYSCALL_YIELD => sys_yield(),
         116 => crate::disk::read_syslog(args[0] as i32, args[1], args[2] as i32),
-        118..=123 | 125 | 126 => crate::task::disk_suite::sched::syscall(id, args),
+        118..=123 | 125 | 126 | 140 | 141 => crate::task::disk_suite::sched::syscall(id, args),
         129 => signals::kill(args[0], args[1]),
         130 => signals::tkill(None, args[0], args[1]),
         131 => signals::tkill(Some(args[0] as i32), args[1], args[2]),
@@ -122,7 +123,9 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
                 args,
             )
         }
-        90 | 91 | 143..=152 | 158 | 159 | 174..=177 => {
+        90 | 91 | 143..=152 | 158 | 159 | 167 | 174..=177
+            if id != 167 || matches!(args[0] as u32, 23 | 24) =>
+        {
             crate::task::disk_suite::credentials(id, args)
         }
         178 => sys_getpid(),
@@ -130,12 +133,20 @@ pub(crate) fn linux_syscall(id: usize, args: [usize; 6]) -> isize {
         179 => crate::disk::sysinfo(args[0]),
         194 => crate::mm::sysv_shm::get(args[0] as i32, args[1], args[2]),
         195 => crate::mm::sysv_shm::control(args[0] as i32, args[1], args[2]),
-        196 | 197 | 214 | 215 | 222 | 226..=229 => crate::task::current_task()
-            .expect("suite task")
-            .inner_exclusive_access()
-            .memory_set
-            .linux_vm_syscall(id, args),
-        SYSCALL_FORK => crate::task::disk_suite::clone_process(args),
+        196 | 197 | 214 | 215 | 222 | 226..=229 | 233 => {
+            let result = crate::task::current_task()
+                .expect("suite task")
+                .inner_exclusive_access()
+                .memory_set
+                .linux_vm_syscall(id, args);
+            // MADV_REMOVE may span several files. Drop the current VM borrow
+            // before revoking pins, including after a partially completed call.
+            if id == 233 && args[2] as i32 == 9 {
+                crate::task::disk_suite::invalidate_file(crate::disk::FileInvalidation::Removed);
+            }
+            result
+        }
+        SYSCALL_FORK | 435 => crate::task::disk_suite::clone_process(id, args),
         SYSCALL_EXEC | 281 => match crate::task::disk_suite::execve(id, args) {
             // The caller's continuation was replaced. Enter the pristine
             // new CPU context without writing a syscall return value to it.

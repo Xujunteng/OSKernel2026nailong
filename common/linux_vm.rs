@@ -5,9 +5,13 @@
 
 use core::ops::Range;
 
+#[path = "linux_madvise.rs"]
+pub(crate) mod madvise;
 #[path = "linux_vm_reservations.rs"]
 mod reservations;
 use reservations::{Change, Reservations};
+#[cfg(target_arch = "loongarch64")]
+pub(crate) const RESERVATION_START: usize = reservations::START;
 #[cfg(target_arch = "loongarch64")]
 pub(crate) const RESERVATION_BYTES: usize = reservations::SIZE;
 
@@ -117,11 +121,16 @@ pub struct VmLayout {
     base: usize,
     program_break: usize,
     reservations: Reservations,
+    has_omissions: bool,
     // Every mmap page before this cursor is occupied. It equals limit when full.
     first_free: usize,
     limit: usize,
     #[cfg(not(target_arch = "riscv64"))]
     pages: [u8; PAGES],
+    // Upper bound for nonzero metadata in the fixed array. Retaining it
+    // after munmap is safe: the next fork may copy a few extra zero bytes.
+    #[cfg(not(target_arch = "riscv64"))]
+    tracked_end: usize,
     #[cfg(target_arch = "riscv64")]
     pages: Vec<u8>,
 }
@@ -133,10 +142,13 @@ impl VmLayout {
             base,
             program_break: base,
             reservations: Reservations::EMPTY,
+            has_omissions: false,
             first_free: HEAP_PAGES,
             limit: PAGES,
             #[cfg(not(target_arch = "riscv64"))]
             pages: [0; PAGES],
+            #[cfg(not(target_arch = "riscv64"))]
+            tracked_end: 0,
             #[cfg(target_arch = "riscv64")]
             pages: Vec::new(),
         }
@@ -149,8 +161,42 @@ impl VmLayout {
         self.limit = limit;
     }
 
+    /// An unused process slot owns no live mappings. Clearing only the
+    /// initialized prefix maintains a zero tail for the next occupant.
+    #[cfg(any(target_arch = "loongarch64", all(test, not(target_arch = "riscv64"))))]
+    pub fn clear_slot(&mut self) {
+        self.pages[..self.tracked_end].fill(0);
+        self.tracked_end = 0;
+        self.program_break = self.base;
+        self.first_free = HEAP_PAGES;
+        self.limit = PAGES;
+        self.reservations.clear();
+        self.has_omissions = false;
+    }
+
+    #[cfg(any(target_arch = "loongarch64", all(test, not(target_arch = "riscv64"))))]
+    pub fn fork_into(&self, child: &mut Self) {
+        let end = self.tracked_end;
+        if child.tracked_end > end {
+            child.pages[end..child.tracked_end].fill(0);
+        }
+        child.pages[..end].copy_from_slice(&self.pages[..end]);
+        child.tracked_end = end;
+        child.base = self.base;
+        child.program_break = self.program_break;
+        child.first_free = self.first_free;
+        child.limit = self.limit;
+        child.reservations.copy_live(&self.reservations);
+        child.has_omissions = self.has_omissions;
+        child.omit_child_pages(end);
+    }
+
     fn ensure_metadata(&mut self, end: usize) -> Result<(), isize> {
         debug_assert!(end <= self.limit);
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            self.tracked_end = self.tracked_end.max(end);
+        }
         #[cfg(target_arch = "riscv64")]
         if end > self.pages.len() {
             self.pages
@@ -167,8 +213,10 @@ impl VmLayout {
         child.ensure_metadata(self.pages.len())?;
         child.pages.copy_from_slice(&self.pages);
         child.program_break = self.program_break;
-        child.reservations = self.reservations;
+        child.reservations.copy_live(&self.reservations);
         child.first_free = self.first_free;
+        child.has_omissions = self.has_omissions;
+        child.omit_child_pages(self.pages.len());
         Ok(child)
     }
 
@@ -205,6 +253,9 @@ impl VmLayout {
     }
 
     pub fn page_shared(&self, addr: usize) -> bool {
+        if addr >= reservations::START && self.can_reserve() {
+            return self.reservations.shared_file(addr);
+        }
         addr.checked_sub(self.base())
             .and_then(|off| self.pages.get(off / PAGE))
             .is_some_and(|page| page & SHARED != 0)
@@ -264,7 +315,23 @@ impl VmLayout {
         count: usize,
         map: impl FnOnce(Range<usize>, u8, Option<FileMapping>) -> Result<(), isize>,
     ) -> isize {
-        let [addr, _, prot, flags, _, _] = args;
+        let [addr, _, prot, flags, fd, offset] = args;
+        let shared_file = flags & MAP_ANONYMOUS == 0;
+        let file = if shared_file {
+            if count > reservations::FILE_BYTES / PAGE {
+                return ENOMEM;
+            }
+            if offset.checked_add(count * PAGE).is_none() {
+                return EOVERFLOW;
+            }
+            Some(FileMapping {
+                fd,
+                offset,
+                shared: true,
+            })
+        } else {
+            None
+        };
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
         let Some(start) = (if fixed {
             Some(addr)
@@ -277,6 +344,7 @@ impl VmLayout {
             return ENOMEM;
         };
         let change = Change::Map {
+            shared_file,
             prot: prot as u8,
             no_replace: flags & MAP_FIXED_NOREPLACE != 0,
         };
@@ -284,10 +352,10 @@ impl VmLayout {
             Ok(next) => next,
             Err(e) => return e,
         };
-        // Fresh PROT_NONE ranges have no leaves. A fixed replacement must
-        // still invalidate any previous contents and memory locks.
-        if (fixed || prot != 0)
-            && let Err(e) = map(start..end, prot as u8, None)
+        // Even PROT_NONE files must validate and retain their open description.
+        // Only a fresh inaccessible anonymous range can skip the backend.
+        if (fixed || prot != 0 || shared_file)
+            && let Err(e) = map(start..end, prot as u8, file)
         {
             return e;
         }
@@ -335,15 +403,27 @@ impl VmLayout {
         // Read-only private mappings can use sparse zero backing when
         // the normal arena is fragmented or full. Guarded pthread stacks
         // can reserve an inaccessible range the same way, then activate
-        // only their working pages. Keep writable data and linker mappings
-        // in the ordinary arena.
+        // only their working pages. LA also faults private allocator pages
+        // on demand. Prefer ordinary holes and preserve stack placement.
         let sparse = private_anon && self.can_reserve();
+        // Some libcs reserve a guard and a stack without MAP_STACK.
+        let la_unhinted = cfg!(target_arch = "loongarch64") && addr == 0;
+        let large_guard = la_unhinted && prot == 0 && count >= HEAP_PAGES;
         let fallback = sparse
             && !fixed
             && flags & MAP_DENYWRITE == 0
-            && ((prot == 1 && flags & MAP_STACK == 0) || (prot == 0 && flags & MAP_STACK != 0));
+            && ((prot == 1 && flags & MAP_STACK == 0)
+                || (prot == 0 && flags & MAP_STACK != 0)
+                || large_guard
+                || (la_unhinted
+                    && prot == usize::from(RW)
+                    && flags == (MAP_PRIVATE | MAP_ANONYMOUS)));
         let capacity = self.limit - HEAP_PAGES;
-        if (sparse && fixed && addr >= reservations::START)
+        // Keep small file mappings in the ordinary arena. Oversize shared
+        // files and fixed replacements in the high window use lazy file pages.
+        let sparse_file = shared && flags & MAP_ANONYMOUS == 0 && self.can_reserve();
+        if ((sparse || sparse_file) && fixed && addr >= reservations::START)
+            || (sparse_file && !fixed && count > capacity)
             || (sparse && !fixed && prot == 0 && count >= capacity)
             || (fallback && count > capacity)
         {
@@ -406,13 +486,14 @@ impl VmLayout {
         };
         // dlopen and file mappings still need the ordinary arena. Avoid
         // spending its last contiguous tail on an unhinted guard stack.
-        // Leave at most one stack (capped at 1 MiB) when sparse placement
-        // succeeds. A full sparse arena must not prevent using a low hole.
-        if fallback
-            && prot == 0
-            && addr == 0
-            && self.limit - start - count < count.min((1 << 20) / PAGE)
-        {
+        // Keep half the LA arena for ordinary mappings under large guard
+        // reservations. A full sparse arena must not prevent using a low hole.
+        let margin = if large_guard {
+            capacity / 2
+        } else {
+            count.min((1 << 20) / PAGE)
+        };
+        if fallback && prot == 0 && addr == 0 && self.limit - start - count < margin {
             // Fresh non-fixed PROT_NONE reservations never install a leaf.
             let high = self.map_sparse(args, count, |_, _, _| Err(ENOMEM));
             if high >= 0 {
@@ -554,6 +635,41 @@ impl VmLayout {
 mod tests {
     use super::*;
     const BASE: usize = 0x0040_0000;
+    #[test]
+    #[cfg(not(target_arch = "riscv64"))]
+    fn fork_reused_slot_discards_old_high_pages_and_sparse_spans() {
+        let mut child = VmLayout::new(BASE);
+        let mut parent = VmLayout::new(BASE);
+        let mut flags = MAP_ANONYMOUS | MAP_PRIVATE;
+        let high = BASE + (PAGES - 1) * PAGE;
+        let guard = [0, 64 << 20, 0, flags, usize::MAX, 0];
+        flags |= MAP_FIXED;
+        let at = |vm: &mut VmLayout, addr: usize| {
+            let result = vm.mmap([addr, PAGE, 3, flags, usize::MAX, 0], |_, _, _| Ok(()));
+            assert_eq!(result, addr as isize);
+        };
+        at(&mut child, high);
+        let empty = child.mmap(guard, |_, _, _| panic!());
+        assert!(empty > 0);
+        let low = BASE + HEAP_PAGES * PAGE;
+        at(&mut parent, low);
+        parent.fork_into(&mut child);
+        assert_eq!(child.page_prot(low), Some(3));
+        assert_eq!(child.page_prot(high), None);
+        assert_eq!(child.page_prot(empty as usize), None);
+        at(&mut parent, high);
+        assert_eq!(parent.mmap(guard, |_, _, _| panic!()), empty);
+        parent.fork_into(&mut child);
+        parent.clear_slot();
+        assert_eq!(child.page_prot(high), Some(3));
+        assert_eq!(child.page_prot(empty as usize), Some(0));
+        assert_eq!(parent.page_prot(low), None);
+        assert_eq!(parent.page_prot(high), None);
+        assert_eq!(parent.page_prot(empty as usize), None);
+        child.clear_slot();
+        assert_eq!(child.page_prot(high), None);
+        assert_eq!(child.page_prot(empty as usize), None);
+    }
     fn args(addr: usize, len: usize, flags: usize) -> [usize; 6] {
         [addr, len, 3, flags | MAP_ANONYMOUS, usize::MAX, 0]
     }
@@ -585,6 +701,85 @@ mod tests {
             request[3] = unsupported;
             assert_eq!(vm.mmap(request, |_, _, _| panic!()), EOPNOTSUPP);
         }
+    }
+
+    #[test]
+    fn large_shared_file_keeps_offset_rights_and_separate_fork_state() {
+        let mut vm = VmLayout::new(BASE);
+        let len = 100 << 20;
+        let request = [0, len, 0, MAP_SHARED, 9, 7 * PAGE];
+        let start = reservations::START;
+        assert_eq!(vm.mmap(request, |_, _, _| Err(-9)), -9);
+        assert_eq!(vm.page_prot(start), None);
+        assert_eq!(
+            vm.mmap(request, |range, prot, mapping| {
+                assert_eq!(range, start..start + len);
+                assert_eq!(prot, 0);
+                assert_eq!(
+                    mapping,
+                    Some(FileMapping {
+                        fd: 9,
+                        offset: 7 * PAGE,
+                        shared: true
+                    })
+                );
+                Ok(())
+            }),
+            start as isize
+        );
+        assert_eq!(vm.page_prot(start + len - 1), Some(0));
+        assert!(vm.page_shared(start + len - 1));
+        assert_eq!(vm.mprotect(start, len, 3, |_, _| Err(-13)), -13);
+        assert_eq!(vm.page_prot(start), Some(0));
+        assert_eq!(vm.mprotect(start, len, 3, |_, _| Ok(())), 0);
+        assert_eq!(
+            vm.mmap(
+                [start, PAGE, 1, MAP_SHARED | MAP_FIXED_NOREPLACE, 8, 0],
+                |_, _, _| panic!()
+            ),
+            EEXIST
+        );
+        let mut child = VmLayout::new(BASE);
+        vm.fork_into(&mut child);
+        assert_eq!(child.munmap(start + PAGE, PAGE, |_| {}), 0);
+        assert!(!child.page_shared(start + PAGE));
+        assert_eq!(child.mprotect(start, len, 1, |_, _| panic!()), ENOMEM);
+        assert!(vm.page_shared(start + PAGE));
+        assert_eq!(
+            child.mmap(
+                args(start + PAGE, PAGE, MAP_PRIVATE | MAP_FIXED),
+                |_, _, _| Ok(())
+            ),
+            (start + PAGE) as isize
+        );
+        assert!(!child.page_shared(start + PAGE));
+        assert!(child.page_shared(start + 2 * PAGE));
+        child.clear_slot();
+        assert_eq!(child.page_prot(start), None);
+        assert_eq!(vm.page_prot(start), Some(3));
+    }
+
+    #[test]
+    fn sparse_file_budget_tracks_live_bytes_including_fixed_replacements() {
+        let mut vm = VmLayout::new(BASE);
+        let start = reservations::START;
+        let len = reservations::FILE_BYTES;
+        let req = [0, len, 3, MAP_SHARED_VALIDATE, 7, 0];
+        let mut bad = req;
+        bad[5] = usize::MAX & !(PAGE - 1);
+        assert_eq!(vm.mmap(bad, |_, _, _| panic!()), EOVERFLOW);
+        assert_eq!(vm.mmap(req, |_, _, _| Ok(())), start as isize);
+        let mut fixed = [start + len, PAGE, 1, MAP_FIXED | MAP_SHARED, 8, 0];
+        assert_eq!(vm.mmap(fixed, |_, _, _| panic!()), ENOMEM);
+        fixed[0] -= PAGE;
+        assert_eq!(vm.mmap(fixed, |_, _, _| Err(-9)), -9);
+        assert_eq!(vm.page_prot(fixed[0]), Some(3));
+        assert_eq!(vm.mmap(fixed, |_, _, _| Ok(())), fixed[0] as isize);
+        assert_eq!(vm.munmap(start, PAGE, |_| {}), 0);
+        fixed[0] += PAGE;
+        assert_eq!(vm.mmap(fixed, |_, _, _| Ok(())), fixed[0] as isize);
+        assert_eq!(vm.munmap(start, len + PAGE, |_| {}), 0);
+        assert_eq!(vm.mmap(req, |_, _, _| Ok(())), start as isize);
     }
 
     #[test]

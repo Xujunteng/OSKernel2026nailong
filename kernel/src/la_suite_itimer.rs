@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! ITIMER_REAL belongs to the process, survives exec and is cleared at the last thread's exit.
+//! Interval timers belong to the process and survive exec.
 use super::{SignalInfo, Tasks, User, UserMemory, constant_clock};
-use core::time::Duration;
+use crate::linux_times::itimer::{encode, read};
 
 const SIGALRM: usize = 14;
-use crate::linux_posix_timers::{Clock, ns};
+use crate::linux_posix_timers::{Caller, Clock, ns};
 
 fn sample(
     clock: Clock,
@@ -14,6 +14,7 @@ fn sample(
 ) -> Option<u64> {
     let time = match clock {
         Clock::Wall => return crate::la::rtc::unix_nanoseconds(),
+        Clock::Tai => return crate::la::rtc::unix_nanoseconds().map(crate::la_timex::tai),
         Clock::Mono => return Some(ns(constant_clock::ticks(), hz)),
         Clock::Process(group) => cpu[group],
         Clock::Thread(group, tid) => {
@@ -34,33 +35,6 @@ pub(super) struct RealTimer {
     waiting_for_dequeue: bool,
 }
 
-fn read_itimerval(address: usize, hz: u64) -> Result<[u64; 2], isize> {
-    let mut ticks = [0; 2];
-    if address != 0 {
-        let mut wire = [0u8; 32];
-        UserMemory::load(address, &mut wire)?;
-        for (tick, tv) in ticks.iter_mut().zip(wire.as_chunks::<16>().0) {
-            let sec = i64::from_le_bytes(tv[..8].try_into().unwrap());
-            let us = i64::from_le_bytes(tv[8..].try_into().unwrap());
-            if sec < 0 || !(0..1_000_000).contains(&us) {
-                return Err(-22);
-            }
-            *tick = crate::linux_sleep::ticks(Duration::new(sec as u64, us as u32 * 1000), hz)?;
-        }
-    }
-    Ok(ticks) // Linux also accepts setitimer(which, NULL, old) to disarm.
-}
-
-fn write_itimerval(address: usize, values: [u64; 2], hz: u64) -> Result<(), isize> {
-    let mut wire = [0u8; 32];
-    for (tv, ticks) in wire.as_chunks_mut::<16>().0.iter_mut().zip(values) {
-        tv[..8].copy_from_slice(&(ticks / hz).to_le_bytes());
-        let micros = (u128::from(ticks % hz) * 1_000_000 / u128::from(hz)) as u64;
-        tv[8..].copy_from_slice(&micros.to_le_bytes());
-    }
-    UserMemory::store(address, &wire)
-}
-
 impl Tasks<'_> {
     pub(super) fn posix_syscall(&mut self, id: usize, args: [usize; 6]) -> isize {
         let task = &self.slots[self.active];
@@ -68,7 +42,13 @@ impl Tasks<'_> {
             .syscall(
                 id,
                 args,
-                (task.group, task.id.pid),
+                Caller {
+                    group: task.group,
+                    tid: task.id.pid,
+                    wake_alarm: task
+                        .credentials
+                        .capable(crate::linux_credentials::CAP_WAKE_ALARM),
+                },
                 |clock| sample(clock, self.slots, self.process_cpu, self.timer_hz),
                 UserMemory::load,
                 UserMemory::store,
@@ -83,7 +63,8 @@ impl Tasks<'_> {
         self.posix.next(
             constant_clock::ticks(),
             self.timer_hz,
-            crate::la::rtc::unix_nanoseconds,
+            |clock| sample(clock, self.slots, self.process_cpu, self.timer_hz),
+            crate::la_timex::counter_delay,
         )
     }
 
@@ -93,14 +74,32 @@ impl Tasks<'_> {
         [which, address, old, ..]: [usize; 6],
         hz: u64,
     ) -> Result<(), isize> {
-        match which as i32 {
-            0 => (),
-            1 | 2 => return Err(-95), // ITIMER_VIRTUAL and ITIMER_PROF need CPU time.
-            _ => return Err(-22),
+        let which = which as i32;
+        if !(0..=2).contains(&which) {
+            return Err(-22);
         }
+        let new = (id == 103)
+            .then(|| read(address, hz, UserMemory::load))
+            .transpose()?;
         let group = self.slots[self.active].group;
-        let index = self.real_timers.iter().position(|t| t.group == group);
         let now = constant_clock::ticks();
+        if which != 0 {
+            // Close just the elapsed part of this syscall. The scheduler
+            // will charge the rest once, including the old-value copyout.
+            if let Some((slot, start)) = self.kernel_slice {
+                self.kernel_slice = Some((slot, now));
+                self.charge_cpu(slot, 0, now.wrapping_sub(start));
+            }
+            let previous = self.slots[group]
+                .cpu_timers
+                .update(which, self.process_cpu[group], new);
+            let out = if new.is_some() { old } else { address };
+            if new.is_none() || out != 0 {
+                UserMemory::store(out, &encode(previous, hz))?;
+            }
+            return Ok(());
+        }
+        let index = self.real_timers.iter().position(|t| t.group == group);
         let previous = index.map_or([0, 0], |i| {
             let t = &self.real_timers[i];
             [
@@ -112,11 +111,9 @@ impl Tasks<'_> {
                 },
             ]
         });
-        if id == 102 {
-            return write_itimerval(address, previous, hz);
-        }
-        // Read the entire input before copying the old value: both pointers may alias.
-        let [interval, value] = read_itimerval(address, hz)?;
+        let Some([interval, value]) = new else {
+            return UserMemory::store(address, &encode(previous, hz));
+        };
         if value == 0 {
             if let Some(i) = index {
                 self.real_timers.swap_remove(i);
@@ -136,7 +133,7 @@ impl Tasks<'_> {
             }
         }
         if old != 0 {
-            write_itimerval(old, previous, hz)?;
+            UserMemory::store(old, &encode(previous, hz))?;
         }
         Ok(())
     }
@@ -173,7 +170,18 @@ impl Tasks<'_> {
             }
         }
         #[cfg(feature = "ltp-target-timeout")]
-        while let Some(pid) = self.target_budget.take_expired(now) {
+        while let Some(pid) = self.target_budget.expire_with_sleep(now, |pid| {
+            self.slots.iter().find_map(|task| match task.state {
+                super::State::ClockSleep {
+                    relative_start,
+                    deadline,
+                    ..
+                } if task.id.pid == pid && relative_start != 0 => {
+                    Some((relative_start, deadline.ticks))
+                }
+                _ => None,
+            })
+        }) {
             if let Some(slot) = self
                 .slots
                 .iter()

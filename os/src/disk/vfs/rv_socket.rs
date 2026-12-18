@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux socket ABI. Descriptors use the normal VFS open-file table.
+use super::socket_io::{Buffers, Message, Output};
 use super::{
     EBADF, EFAULT, EINVAL, FileState, IoError, O_CLOEXEC, O_NONBLOCK, O_PATH, Object, PIPE_BUF,
-    Result, User, read_iovec, unix,
+    Result, User, unix,
 };
 use crate::ipv4::{Endpoint, SocketId, tcp, udp};
-use alloc::vec::Vec;
 
 const AF_INET: u16 = 2;
 const SOCK_STREAM: usize = 1;
@@ -15,7 +15,13 @@ const SO_REUSEADDR: usize = 2;
 const SO_ERROR: usize = 4;
 const SO_SNDBUF: usize = 7;
 const SO_RCVBUF: usize = 8;
+const SO_OOBINLINE: usize = 10;
+const IPPROTO_IP: usize = 0;
+const MCAST_JOIN_GROUP: usize = 42;
+const MCAST_LEAVE_GROUP: usize = 45;
 const IPPROTO_TCP: usize = 6;
+const IPPROTO_UDP: usize = 17;
+const IPPROTO_UDPLITE: usize = 136;
 const TCP_NODELAY: usize = 1;
 const SO_RCVTIMEO: usize = 20;
 const SO_SNDTIMEO: usize = 21;
@@ -25,7 +31,7 @@ const MSG_DONTWAIT: usize = 0x40;
 const MSG_NOSIGNAL: usize = 0x4000;
 const MAX_DATAGRAM: usize = 65535 - 20 - 8;
 const EAGAIN: isize = -11;
-const EMSGSIZE: isize = -90;
+const ENOPROTOOPT: isize = -92;
 const EOPNOTSUPP: isize = -95;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,19 +44,79 @@ enum Kind {
 pub(crate) struct SocketFile {
     id: SocketId,
     kind: Kind,
+    // Shared by dup and copied into accepted sockets. smoltcp keeps all
+    // payload inline and does not expose a separate TCP urgent byte.
+    oob_inline: bool,
     receive_timeout_us: Option<u64>,
     send_timeout_us: Option<u64>,
 }
 
 impl SocketFile {
+    fn send_batch<U: User>(self, args: [usize; 3], status: usize) -> Result<Option<Attempt>> {
+        use super::pipe::IoError;
+        let mut datagrams = alloc::vec::Vec::new();
+        if self.kind == Kind::Datagram {
+            datagrams
+                .try_reserve_exact(args[1].min(1024))
+                .map_err(|_| -12isize)?;
+        }
+        let result = super::socket_io::send_batch::<U>(args, |ptr, flags| {
+            let requested = Message::stream_send_len::<U>(ptr, self.kind == Kind::Stream)?;
+            match self.transfer::<U>(211, [ptr, flags, 0, 0, 0], status | O_NONBLOCK)? {
+                Some(Attempt::Done(n)) => Ok((n, n < requested)),
+                Some(Attempt::Datagram(sent)) => {
+                    let result = (sent.bytes, sent.pressure);
+                    datagrams.push(sent);
+                    Ok(result)
+                }
+                _ => Err(EAGAIN.into()),
+            }
+        });
+        match result {
+            Ok(n) if !datagrams.is_empty() => Ok(Some(Attempt::Batch(n, datagrams))),
+            Ok(n) => Ok(Some(Attempt::Done(n))),
+            Err(IoError::Errno(EAGAIN)) => self.can_wait(
+                status & O_NONBLOCK != 0 || args[2] & MSG_DONTWAIT != 0,
+                true,
+                Err(EAGAIN),
+            ),
+            Err(IoError::Errno(e)) => Err(e),
+            Err(IoError::WouldBlock) => Err(EAGAIN),
+        }
+    }
+
     fn transfer<U: User>(
         self,
         call: usize,
-        [ptr, len, flags, addr, addr_len]: [usize; 5],
+        args: [usize; 5],
         status_flags: usize,
     ) -> Result<Option<Attempt>> {
-        let send = matches!(call, 64 | 66 | 206);
-        let flags = if matches!(call, 206 | 207) { flags } else { 0 };
+        let send = matches!(call, 64 | 66 | 206 | 211);
+        let header = match call {
+            211 | 212 => Some(Message::load::<U>(args[0], send)?),
+            _ => None,
+        };
+        // Map msghdr onto the same vectored I/O and address handling as
+        // readv/writev and recvfrom/sendto. The flags are a syscall argument.
+        let [ptr, len, flags, addr, addr_len] = if let Some(h) = &header {
+            if send && h.space != 0 {
+                h.inet_control::<U>()?;
+            }
+            let name_len = if send { h.namelen } else { h.ptr + 8 };
+            [h.iov, h.count, args[1], h.name, name_len]
+        } else if matches!(call, 206 | 207) {
+            args
+        } else {
+            [args[0], args[1], 0, 0, 0]
+        };
+        // The stack has no queued extended errors and no TCP urgent byte.
+        // Neither query may consume ordinary data or enter the blocking path.
+        if !send && flags & 0x2000 != 0 {
+            return Err(EAGAIN);
+        }
+        if !send && flags & 1 != 0 && self.kind == Kind::Stream {
+            return Err(EINVAL);
+        }
         let allowed = MSG_DONTWAIT
             | if send {
                 MSG_NOSIGNAL
@@ -70,7 +136,7 @@ impl SocketFile {
         let msg = Buffers::from_user::<U>(
             ptr,
             len,
-            matches!(call, 65 | 66),
+            matches!(call, 65 | 66) || header.is_some(),
             send,
             limit,
             send && self.kind == Kind::Datagram,
@@ -78,7 +144,7 @@ impl SocketFile {
         let transfer = if send {
             match msg.send::<U>(
                 self,
-                if call == 206 && addr != 0 && self.kind == Kind::Datagram {
+                if addr != 0 && self.kind == Kind::Datagram {
                     Some(address::<U>(addr, addr_len)?)
                 } else {
                     None
@@ -88,13 +154,13 @@ impl SocketFile {
                 Err(error) => Err(error),
             }
         } else {
-            let from = if call == 207 && addr != 0 {
+            let from = if addr != 0 {
                 let size = if self.kind == Kind::Datagram { 16 } else { 0 };
                 Some(Output::check::<U>(addr, addr_len, size)?)
             } else {
                 None
             };
-            msg.receive::<U>(self, flags, from)
+            msg.receive::<U>(self, flags, from, header.as_ref())
         };
         #[cfg(target_arch = "riscv64")]
         if transfer == Err(-32) && flags & MSG_NOSIGNAL == 0 && self.kind == Kind::Stream {
@@ -111,18 +177,34 @@ impl SocketFile {
             let out = Output::check::<U>(ptr, size, 4)?;
             return out.store::<U>(&i32::from(tcp::nodelay(self.id)?).to_ne_bytes(), out.size);
         }
-        if level != SOL_SOCKET {
-            return Err(-92);
-        }
-        let len = match name {
-            SO_REUSEADDR | 3 | 4 | SO_SNDBUF | SO_RCVBUF | 30 | 38 | 39 => 4,
-            SO_RCVTIMEO | SO_SNDTIMEO => 16,
-            _ => return Err(-92),
+        // A foreign protocol level fails before looking at user memory.
+        // A known level with an unknown option instead yields ENOPROTOOPT.
+        let len = match (level, self.kind, name) {
+            (
+                SOL_SOCKET,
+                _,
+                SO_REUSEADDR | 3 | SO_ERROR | SO_SNDBUF | SO_RCVBUF | SO_OOBINLINE | 30 | 38 | 39,
+            ) => 4,
+            (SOL_SOCKET, _, SO_RCVTIMEO | SO_SNDTIMEO) => 16,
+            (SOL_SOCKET | IPPROTO_IP, _, _)
+            | (IPPROTO_TCP, Kind::Stream, _)
+            | (IPPROTO_UDP | IPPROTO_UDPLITE, Kind::Datagram, _) => {
+                // Only optlen is an input. An unknown option never writes optval.
+                let mut raw = [0; 4];
+                U::load(size, &mut raw)?;
+                return Err(if i32::from_ne_bytes(raw) < 0 {
+                    EINVAL
+                } else {
+                    ENOPROTOOPT
+                });
+            }
+            _ => return Err(EOPNOTSUPP),
         };
         let out = Output::check::<U>(ptr, size, len)?;
         let mut raw = [0; 16];
         if len == 4 {
             let value: i32 = match name {
+                SO_OOBINLINE => i32::from(self.oob_inline),
                 SO_REUSEADDR => i32::from(match self.kind {
                     Kind::Stream => tcp::reuse_address(self.id)?,
                     Kind::Datagram => udp::reuse_address(self.id)?,
@@ -138,7 +220,7 @@ impl SocketFile {
                         2
                     }
                 } // SO_TYPE
-                4 if self.kind == Kind::Stream => tcp::error(self.id)?,
+                SO_ERROR if self.kind == Kind::Stream => tcp::error(self.id)?,
                 30 if self.kind == Kind::Stream => i32::from(tcp::listening(self.id)),
                 38 => {
                     if self.kind == Kind::Stream {
@@ -170,7 +252,30 @@ impl SocketFile {
         ptr: usize,
         size: usize,
     ) -> Result<()> {
-        if (level == SOL_SOCKET && matches!(name, SO_REUSEADDR | SO_SNDBUF | SO_RCVBUF))
+        if (size as i32) < 0 {
+            return Err(EINVAL);
+        }
+        if level == IPPROTO_IP && matches!(name, MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP) {
+            // LP64 group_req has a u32 ifindex, four padding bytes and an
+            // aligned sockaddr_storage. Validate the whole user object.
+            let mut req = [0; 136];
+            if (size as i32) < req.len() as i32 {
+                return Err(EINVAL);
+            }
+            U::load(ptr, &mut req)?;
+            if u16::from_ne_bytes([req[8], req[9]]) != AF_INET {
+                return Err(EINVAL);
+            }
+            let interface = u32::from_ne_bytes(req[..4].try_into().unwrap());
+            let group = req[12..16].try_into().unwrap();
+            let join = name == MCAST_JOIN_GROUP;
+            return match self.kind {
+                Kind::Stream => tcp::membership(self.id, group, interface, join),
+                Kind::Datagram => udp::membership(self.id, group, interface, join),
+            };
+        }
+        if (level == SOL_SOCKET
+            && matches!(name, SO_REUSEADDR | SO_SNDBUF | SO_RCVBUF | SO_OOBINLINE))
             || (level == IPPROTO_TCP && name == TCP_NODELAY && self.kind == Kind::Stream)
         {
             if (size as i32) < 4 {
@@ -191,6 +296,10 @@ impl SocketFile {
                 };
             }
             let enabled = value != 0;
+            if name == SO_OOBINLINE {
+                self.oob_inline = enabled;
+                return Ok(());
+            }
             return match (level, self.kind) {
                 (IPPROTO_TCP, _) => tcp::set_nodelay(self.id, enabled),
                 (_, Kind::Stream) => tcp::set_reuse_address(self.id, enabled),
@@ -198,7 +307,7 @@ impl SocketFile {
             };
         }
         if level != SOL_SOCKET || !matches!(name, SO_RCVTIMEO | SO_SNDTIMEO) {
-            return Err(-92);
+            return Err(ENOPROTOOPT);
         }
         if (size as i32) < 16 {
             return Err(EINVAL);
@@ -237,7 +346,7 @@ impl SocketFile {
         }
     }
 
-    pub(super) fn events(self) -> (u16, u16) {
+    pub(super) fn events(self, tcp_polled: &mut bool) -> (u16, u16) {
         let (read, write, rdhup, hup, error) = match self.kind {
             Kind::Datagram => (
                 udp::readable(self.id),
@@ -246,7 +355,7 @@ impl SocketFile {
                 false,
                 false,
             ),
-            Kind::Stream => tcp::events(self.id),
+            Kind::Stream => tcp::events(self.id, tcp_polled),
         };
         let ready = (u16::from(read) * (super::POLLIN | super::POLLRDNORM))
             | (u16::from(write) * (super::POLLOUT | super::POLLWRNORM))
@@ -279,6 +388,7 @@ impl SocketFile {
 
 pub(crate) enum Attempt {
     Datagram(udp::Sent),
+    Batch(usize, alloc::vec::Vec<udp::Sent>),
     Done(usize),
     WaitLocal(u64),
     Wait {
@@ -302,36 +412,7 @@ fn address<U: User>(ptr: usize, len: usize) -> Result<Endpoint> {
     })
 }
 
-/// Linux value-result buffers copy only the caller's capacity and return the
-/// full result length, including for a zero-capacity query.
-struct Output {
-    ptr: usize,
-    len_ptr: usize,
-    size: usize,
-}
-
 impl Output {
-    fn check<U: User>(ptr: usize, len_ptr: usize, full: usize) -> Result<Self> {
-        let mut len = [0; 4];
-        U::load(len_ptr, &mut len)?;
-        let capacity = i32::from_ne_bytes(len);
-        if capacity < 0 {
-            return Err(EINVAL);
-        }
-        let size = (capacity as usize).min(full);
-        if !U::check(len_ptr, 4, true) || (size != 0 && !U::check(ptr, size, true)) {
-            return Err(EFAULT);
-        }
-        Ok(Self { ptr, len_ptr, size })
-    }
-
-    fn store<U: User>(&self, bytes: &[u8], reported: usize) -> Result<()> {
-        if self.size != 0 {
-            U::store(self.ptr, &bytes[..self.size])?;
-        }
-        U::store(self.len_ptr, &(reported as u32).to_ne_bytes())
-    }
-
     fn address<U: User>(&self, endpoint: Endpoint) -> Result<()> {
         let mut bytes = [0; 16];
         bytes[..2].copy_from_slice(&AF_INET.to_ne_bytes());
@@ -372,6 +453,7 @@ impl FileState {
                 Kind::Stream => tcp::open()?,
             },
             kind,
+            oob_inline: false,
             receive_timeout_us: None,
             send_timeout_us: None,
         };
@@ -450,6 +532,11 @@ impl FileState {
             if expected.is_some() {
                 return Err(EBADF);
             }
+            if matches!(call, 204 | 205 | 211 | 212 | 269)
+                || matches!(call, 208 | 209) && b == SOL_SOCKET && matches!(c, 16 | 17)
+            {
+                return Ok(None);
+            }
             return self.local_socket::<U>(stream, call, [b, c, d, e, f], file.flags);
         }
         let Object::Socket(socket) = file.object else {
@@ -465,7 +552,10 @@ impl FileState {
         if expected.is_some_and(|id| id != socket.id) {
             return Err(EBADF);
         }
-        if matches!(call, 63..=66 | 206 | 207) {
+        if call == 269 {
+            return socket.send_batch::<U>([b, c, d], file.flags);
+        }
+        if matches!(call, 63..=66 | 206 | 207 | 211 | 212) {
             return socket.transfer::<U>(call, [b, c, d, e, f], file.flags);
         }
         match call {
@@ -548,10 +638,6 @@ impl FileState {
     ) -> Result<Option<Attempt>> {
         if !matches!(call, 63..=66 | 206 | 207) {
             match call {
-                204 | 205 => {
-                    let name = unix::AF_UNIX.to_ne_bytes();
-                    Output::check::<U>(ptr, len, name.len())?.store::<U>(&name, name.len())?;
-                }
                 209 if ptr == SOL_SOCKET => {
                     let value: i32 = match len {
                         3 | 39 => 1,             // SO_TYPE and SO_DOMAIN
@@ -588,14 +674,9 @@ impl FileState {
         let mut bytes = buffers.buffer()?;
         let result = if send {
             buffers.gather::<U>(&mut bytes)?;
-            self.pipes.push(
-                &mut self.ram.borrow_mut(),
-                stream.send,
-                &bytes,
-                nonblock,
-                true,
-            )
+            self.write_stream(stream, &bytes, nonblock, Default::default())
         } else {
+            bytes.truncate(self.stream_limit(stream, bytes.len()));
             let from = if call == 207 && addr != 0 {
                 Some(Output::check::<U>(addr, addr_len, 0)?)
             } else {
@@ -610,8 +691,7 @@ impl FileState {
                     from.store::<U>(&[], 0)?;
                 }
                 if flags & MSG_PEEK == 0 {
-                    self.pipes
-                        .consume(&mut self.ram.borrow_mut(), stream.receive, count);
+                    self.consume_stream(stream, count);
                 }
                 Ok(count)
             })
@@ -630,95 +710,7 @@ impl FileState {
     }
 }
 
-/// Datagram writes must remain atomic. Streams may transfer a prefix. Validate
-/// the scatter/gather output before consuming bytes from either socket.
-struct Buffers {
-    // Keep the common scalar case inline. Larger vectors still have all
-    // their ranges checked before the first byte moves.
-    first: Option<(usize, usize)>,
-    rest: Vec<(usize, usize)>,
-    capacity: usize,
-}
-
 impl Buffers {
-    fn from_user<U: User>(
-        ptr: usize,
-        len: usize,
-        vectored: bool,
-        send: bool,
-        limit: usize,
-        atomic: bool,
-    ) -> Result<Self> {
-        let count = if vectored { len } else { 1 };
-        if count > 1024 {
-            return Err(EINVAL);
-        }
-        let mut first = None;
-        let mut rest = Vec::new();
-        rest.try_reserve_exact(count.saturating_sub(1))
-            .map_err(|_| -12isize)?;
-        let mut capacity: usize = 0;
-        for index in 0..count {
-            let (addr, size) = if vectored {
-                read_iovec::<U>(ptr.checked_add(index * 16).ok_or(EFAULT)?)?
-            } else {
-                (ptr, len)
-            };
-            if atomic && size > limit - capacity {
-                return Err(EMSGSIZE);
-            }
-            let part = size.min(limit - capacity);
-            if part != 0 && !U::check(addr, part, !send) {
-                return Err(EFAULT);
-            }
-            if index == 0 {
-                first = Some((addr, part));
-            } else {
-                rest.push((addr, part));
-            }
-            capacity += part;
-        }
-        Ok(Self {
-            first,
-            rest,
-            capacity,
-        })
-    }
-
-    fn buffer(&self) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(self.capacity)
-            .map_err(|_| -12isize)?;
-        bytes.resize(self.capacity, 0);
-        Ok(bytes)
-    }
-
-    fn gather<U: User>(&self, bytes: &mut [u8]) -> Result<()> {
-        let mut cursor = 0;
-        for &(ptr, len) in self.first.iter().chain(&self.rest) {
-            if len != 0 {
-                U::load(ptr, &mut bytes[cursor..cursor + len])?;
-            }
-            cursor += len;
-        }
-        Ok(())
-    }
-
-    fn scatter<U: User>(&self, mut bytes: &[u8]) -> Result<()> {
-        for &(ptr, len) in self.first.iter().chain(&self.rest) {
-            let (chunk, rest) = bytes.split_at(len.min(bytes.len()));
-            if !chunk.is_empty() {
-                U::store(ptr, chunk)?;
-            }
-            bytes = rest;
-            if bytes.is_empty() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
     fn send<U: User>(&self, socket: SocketFile, to: Option<Endpoint>) -> Result<Attempt> {
         let mut bytes = self.buffer()?;
         self.gather::<U>(&mut bytes)?;
@@ -739,6 +731,7 @@ impl Buffers {
         socket: SocketFile,
         flags: usize,
         from: Option<Output>,
+        header: Option<&Message>,
     ) -> Result<usize> {
         let peek = flags & MSG_PEEK != 0;
         let (full, sender) = match socket.kind {
@@ -765,6 +758,96 @@ impl Buffers {
                 out.store::<U>(&[], 0)?;
             }
         }
+        if let Some(h) = header {
+            if h.name == 0 {
+                U::store(h.ptr + 8, &0u32.to_ne_bytes())?;
+            }
+            // Output MSG_TRUNC reports a short datagram independently of
+            // the caller's request to return the original datagram length.
+            h.finish::<U>(0, if copied < full { MSG_TRUNC } else { 0 })?;
+        }
         Ok(if flags & MSG_TRUNC != 0 { full } else { copied })
+    }
+}
+
+// A partially filled recvmmsg belongs to the waiting task, never to the
+// shared socket or descriptor table. A retry must not replay a delivery.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ReceiveBatch {
+    pub(crate) done: usize,
+    pub(crate) end: Option<u64>,
+}
+
+impl FileState {
+    pub(crate) fn receive_many<U: User>(
+        &mut self,
+        args: [usize; 6],
+        expected: Option<SocketId>,
+        pending: &mut ReceiveBatch,
+        hz: u64,
+        now: impl Fn() -> u64,
+    ) -> Result<Option<Attempt>> {
+        let [fd, base, count, flags, ts, _] = args;
+        let (_, file) = self.open_file(fd)?;
+        if !matches!(
+            file.object,
+            Object::Socket(_) | Object::UnixSocket(_) | Object::UnixStream(_)
+        ) {
+            return Err(-88);
+        }
+        if pending.end.is_none()
+            && let Some(d) = Self::poll_timeout::<U>(ts)?
+        {
+            let ticks = (d.as_nanos() * u128::from(hz)).div_ceil(1_000_000_000);
+            pending.end = Some(now().saturating_add(ticks.min(u128::from(u64::MAX)) as u64));
+        }
+        let limit = (count as u32 as usize).min(1024);
+        while pending.done < limit {
+            if pending.done != 0 && pending.end.is_some_and(|end| now() >= end) {
+                break;
+            }
+            let flags = if pending.done != 0 && flags & 0x10000 != 0 {
+                flags | MSG_DONTWAIT
+            } else {
+                flags
+            } & !0x10000;
+            let mut step = || -> Result<Attempt> {
+                if base == 0 {
+                    return Err(EFAULT);
+                }
+                let ptr = base.checked_add(pending.done * 64).ok_or(EFAULT)?;
+                if ptr.checked_add(60).is_none() || !U::check(ptr + 56, 4, true) {
+                    return Err(EFAULT);
+                }
+                let result =
+                    match self.socket_call::<U>(212, [fd, ptr, flags, 0, 0, 0], expected)? {
+                        Some(a) => a,
+                        None => match self.receive_local_message::<U>(fd, ptr, flags) {
+                            Ok(n) => Attempt::Done(n),
+                            Err(IoError::Errno(e)) => return Err(e),
+                            Err(IoError::WouldBlock) => Attempt::WaitLocal(self.pipe_generation()),
+                        },
+                    };
+                if let Attempt::Done(n) = result {
+                    U::store(ptr + 56, &(n as u32).to_ne_bytes())?;
+                }
+                Ok(result)
+            };
+            match step() {
+                Ok(Attempt::Done(_)) => pending.done += 1,
+                Ok(wait) if pending.end.is_none_or(|end| now() < end) => return Ok(Some(wait)),
+                Err(e) if pending.done == 0 => return Err(e),
+                Ok(_) if pending.done == 0 => return Err(EAGAIN),
+                _ => break,
+            }
+        }
+        if let Some(end) = pending.end {
+            let ns = u128::from(end.saturating_sub(now())) * 1_000_000_000 / u128::from(hz);
+            let mut timeout = [0u8; 16];
+            timeout[..8].copy_from_slice(&((ns / 1_000_000_000) as u64).to_ne_bytes());
+            timeout[8..].copy_from_slice(&((ns % 1_000_000_000) as u64).to_ne_bytes());
+            U::store(ts, &timeout)?;
+        }
+        Ok(Some(Attempt::Done(pending.done)))
     }
 }

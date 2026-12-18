@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Sparse, private anonymous VMAs outside the ordinary brk/mmap arena.
-//! Use one bounded interval table per address space. A PROT_NONE reservation
+//! Sparse private anonymous and shared file VMAs outside the ordinary brk/mmap arena.
+//! Use one bounded interval table per address space. An anonymous PROT_NONE reservation
 //! does not cost a page-table entry or a backing slot for every virtual page.
 
 use super::{EEXIST, ENOMEM, PAGE};
@@ -12,10 +12,26 @@ use core::ops::Range;
 #[cfg(target_arch = "loongarch64")]
 pub(super) const START: usize = 1 << 38;
 #[cfg(not(target_arch = "loongarch64"))]
-pub(super) const START: usize = 255 << 30;
-pub(super) const SIZE: usize = 512 << 20;
+pub(super) const START: usize = 251 << 30;
+// This is a virtual window, not an allocation of RAM. Leave the upper GiB
+// on Sv39 clear for signal delivery. Both backends use 1 GiB directories.
+pub(super) const SIZE: usize = if cfg!(target_arch = "loongarch64") {
+    64 << 30
+} else {
+    4 << 30
+};
+const _: () = assert!(START.is_multiple_of(1 << 30) && (START + SIZE) / PAGE <= u32::MAX as usize);
 const END: usize = START + SIZE;
-const CAPACITY: usize = 64;
+// Guarded LA stacks need two spans each, alongside libc arenas and files.
+// Keep the larger bound local to LA and retain the current virtual windows.
+const CAPACITY: usize = if cfg!(target_arch = "loongarch64") {
+    320
+} else {
+    64
+};
+// Bound deferred file descriptors across all high VMAs, including fixed
+// replacements. Neither architecture allocates file data at reservation.
+pub(super) const FILE_BYTES: usize = 128 << 20;
 
 #[derive(Clone, Copy)]
 struct Span {
@@ -25,6 +41,8 @@ struct Span {
     prot: u8,
     // RV keeps private leaves (including COW data) across PROT_NONE.
     activated: bool,
+    shared_file: bool,
+    fork_flags: u8,
 }
 
 impl Span {
@@ -33,6 +51,8 @@ impl Span {
         end: 0,
         prot: 0,
         activated: false,
+        shared_file: false,
+        fork_flags: 0,
     };
 
     fn bytes(self) -> Range<usize> {
@@ -52,20 +72,68 @@ impl Reservations {
         len: 0,
     };
 
+    #[cfg(any(target_arch = "loongarch64", all(test, not(target_arch = "riscv64"))))]
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub(super) fn copy_live(&mut self, source: &Self) {
+        self.len = 0;
+        for &span in source.used() {
+            if span.fork_flags & super::madvise::OMIT == 0 {
+                self.spans[self.len] = span;
+                self.len += 1;
+            }
+        }
+    }
+
     fn used(&self) -> &[Span] {
         &self.spans[..self.len]
     }
 
+    pub(super) fn all_file_kind(&self, range: &Range<usize>, file: bool) -> bool {
+        self.used().iter().all(|s| {
+            let bytes = s.bytes();
+            range.end <= bytes.start || range.start >= bytes.end || s.shared_file == file
+        })
+    }
+
+    pub(super) fn covers(&self, range: &Range<usize>) -> bool {
+        let mut cursor = range.start;
+        for span in self.used() {
+            let bytes = span.bytes();
+            if cursor < bytes.start {
+                break;
+            }
+            if cursor < bytes.end {
+                cursor = bytes.end;
+                if cursor >= range.end {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(super) fn prot(&self, addr: usize) -> Option<u8> {
+        self.span(addr).map(|s| s.prot)
+    }
+
+    pub(super) fn fork_flags(&self, addr: usize) -> u8 {
+        self.span(addr).map_or(0, |s| s.fork_flags)
+    }
+
+    fn span(&self, addr: usize) -> Option<&Span> {
         if !(START..END).contains(&addr) {
             return None;
         }
         let page = (addr / PAGE) as u32;
         let i = self.used().partition_point(|span| span.end <= page);
-        self.used()
-            .get(i)
-            .filter(|s| s.first <= page)
-            .map(|s| s.prot)
+        self.used().get(i).filter(|s| s.first <= page)
+    }
+
+    pub(super) fn shared_file(&self, addr: usize) -> bool {
+        self.span(addr).is_some_and(|s| s.shared_file)
     }
 
     #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
@@ -87,7 +155,11 @@ impl Reservations {
         }
         if self.len != 0 {
             let prev = &mut self.spans[self.len - 1];
-            if prev.end == span.first && prev.prot == span.prot && prev.activated == span.activated
+            if prev.end == span.first
+                && prev.prot == span.prot
+                && prev.activated == span.activated
+                && prev.shared_file == span.shared_file
+                && prev.fork_flags == span.fork_flags
             {
                 prev.end = span.end;
                 return Ok(());
@@ -132,16 +204,26 @@ impl Reservations {
                     Change::Map {
                         no_replace: true, ..
                     } => return Err(EEXIST),
-                    Change::Protect(prot) => {
+                    Change::Protect(_) | Change::Advise { .. } => {
                         if left != covered {
                             return Err(ENOMEM);
                         }
-                        next.push(Span {
+                        let mut middle = Span {
                             first: left,
                             end: right,
-                            prot,
-                            activated: s.activated || prot != 0,
-                        })?;
+                            ..s
+                        };
+                        match change {
+                            Change::Protect(prot) => {
+                                middle.prot = prot;
+                                middle.activated |= prot != 0 && !s.shared_file;
+                            }
+                            Change::Advise { mask, value } => {
+                                middle.fork_flags = (s.fork_flags & !mask) | value;
+                            }
+                            _ => unreachable!(),
+                        }
+                        next.push(middle)?;
                         covered = right;
                     }
                     _ => {}
@@ -149,12 +231,16 @@ impl Reservations {
             }
         }
         match change {
-            Change::Protect(_) if covered != end => return Err(ENOMEM),
-            Change::Map { prot, .. } => next.push(Span {
+            Change::Protect(_) | Change::Advise { .. } if covered != end => return Err(ENOMEM),
+            Change::Map {
+                prot, shared_file, ..
+            } => next.push(Span {
                 first,
                 end,
                 prot,
-                activated: prot != 0,
+                activated: prot != 0 && !shared_file,
+                shared_file,
+                fork_flags: 0,
             })?,
             _ => {}
         }
@@ -164,14 +250,38 @@ impl Reservations {
                 ..s
             })?;
         }
+        if matches!(
+            change,
+            Change::Map {
+                shared_file: true,
+                ..
+            }
+        ) && next
+            .used()
+            .iter()
+            .filter(|s| s.shared_file)
+            .map(|s| s.bytes().len())
+            .sum::<usize>()
+            > FILE_BYTES
+        {
+            return Err(ENOMEM);
+        }
         Ok(next)
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Change {
-    Map { prot: u8, no_replace: bool },
+    Map {
+        prot: u8,
+        no_replace: bool,
+        shared_file: bool,
+    },
     Protect(u8),
+    Advise {
+        mask: u8,
+        value: u8,
+    },
     Unmap,
 }
 
@@ -182,6 +292,7 @@ mod tests {
     #[test]
     fn fragmented_table_rejects_splits_and_reuses_trimmed_ranges() {
         let map = Change::Map {
+            shared_file: false,
             prot: 0,
             no_replace: true,
         };
@@ -213,6 +324,7 @@ mod tests {
     #[test]
     fn reservations_cannot_cross_window_or_protect_holes() {
         let map = Change::Map {
+            shared_file: false,
             prot: 0,
             no_replace: false,
         };

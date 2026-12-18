@@ -69,6 +69,16 @@ official-rv:
 	$(MAKE) build JUDGE_CHECKOUT= FEATURES=official,ltp-job-groups RV_TARGET_DIR="$(TARGET_DIR)/official-rv" RV_KERNEL="$(RV_KERNEL)"
 official-la:
 	$(MAKE) build-la JUDGE_CHECKOUT= FEATURES=official,ltp-job-groups,la-nx-refill LA_TARGET_DIR="$(TARGET_DIR)/official-la" LA_KERNEL="$(LA_KERNEL)"
+# Separate diagnostic artifacts. Never overwrite the two submission images.
+.PHONY: ltp-long-waits
+ltp-long-waits: export CARGO_PROFILE_RELEASE_DEBUG ?= 0
+ltp-long-waits: | official-build-dir
+ifneq ($(JUDGE_CHECKOUT),)
+ltp-long-waits: | restore-judge-cargo
+endif
+ltp-long-waits:
+	$(MAKE) build JUDGE_CHECKOUT= FEATURES=ltp-long-waits RV_TARGET_DIR="$(TARGET_DIR)/waits-rv" RV_KERNEL=build/ltp-long-waits/kernel-rv
+	$(MAKE) build-la JUDGE_CHECKOUT= FEATURES=ltp-long-waits,la-nx-refill LA_TARGET_DIR="$(TARGET_DIR)/waits-la" LA_KERNEL=build/ltp-long-waits/kernel-la
 else ifeq ($(NAILONG_BUILD_PROFILE),historical-disk)
 all: build-disk-kernels
 	cp build/disk-kernels/kernel-rv build/disk-kernels/kernel-la .
@@ -182,11 +192,26 @@ test-elf:
 	build/linux-elf-tests
 	rustc --edition=2024 --test os/src/sha256.rs -o build/sha256-tests
 	build/sha256-tests
-test: test-elf
+.PHONY: test-la-dispatch-timer test-platform-waits
+test-la-dispatch-timer:
+	mkdir -p build
+	rustc --edition=2024 --test tests/la_dispatch_timer_host.rs -o build/la-dispatch-timer-tests
+	build/la-dispatch-timer-tests
+
+# Run both probes against one build of the official kernels. Cross GCC is
+# required only for this guest regression, never for make all or make test.
+test-platform-waits: test-la-dispatch-timer
+	$(MAKE) all NAILONG_BUILD_PROFILE=official RV_KERNEL=build/waits-rv LA_KERNEL=build/waits-la
+	KERNEL="$(CURDIR)/build/waits-rv" sh scripts/test-rv-waits.sh
+	KERNEL_LA="$(CURDIR)/build/waits-la" sh scripts/test-la-waits.sh
+
+test: test-elf test-la-dispatch-timer
 	rustc --edition=2024 --test --cfg 'feature="la-firstcase"' --cfg 'feature="la-suite"' tests/la_mm_host.rs -o build/la-mm-tests
 	build/la-mm-tests
 	rustc --edition=2024 --test kernel/src/la_signals.rs -o build/la-signals-tests
 	build/la-signals-tests
+	rustc --edition=2024 --test kernel/src/la_suite_turns.rs -o build/la-turns-tests
+	build/la-turns-tests
 	rustc --edition=2024 --test common/klog.rs -o build/kernel-log-tests
 	build/kernel-log-tests
 	rustc --edition=2024 --test kernel/src/la/nx_step.rs -o build/la-nx-step-tests
@@ -203,6 +228,8 @@ test: test-elf
 	build/linux-exec-tests
 	rustc --edition=2024 --test common/linux_process_abi.rs -o build/linux-process-abi-tests
 	build/linux-process-abi-tests
+	rustc --edition=2024 --test tests/priority_host.rs -o build/priority-host-tests
+	build/priority-host-tests
 	rustc --edition=2024 --test common/linux_time_abi.rs -o build/linux-time-abi-tests
 	build/linux-time-abi-tests
 	rustc --edition=2024 --test common/linux_times.rs -o build/linux-times-tests
@@ -215,6 +242,8 @@ test: test-elf
 	build/linux-vm-tests
 	rustc --edition=2024 --test --cfg 'feature="ltp-job-groups"' os/src/disk/suite/target_budget.rs -o build/ltp-budget-tests
 	build/ltp-budget-tests
+	rustc --edition=2024 --test --cfg 'feature="ltp-job-groups"' --cfg 'feature="ltp-early-stop"' os/src/disk/suite/target_budget.rs -o build/ltp-early-tests
+	build/ltp-early-tests
 	python3 -m unittest discover -s tests -v
 fmt:
 	cargo fmt --all -- --check

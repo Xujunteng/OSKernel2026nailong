@@ -23,6 +23,9 @@ debug = true
 [features]
 ltp-target-timeout = ["official"]
 ltp-job-groups = ["ltp-target-timeout"]
+ltp-long-waits = ["ltp-job-groups"]
+# Diagnostic only. Heuristic early stops can also match finite programs.
+ltp-early-stop = ["ltp-job-groups"]
 rv-entropy = []
 timer-platform = []
 net-platform = ["dep:smoltcp"]

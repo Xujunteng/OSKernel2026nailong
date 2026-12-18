@@ -24,6 +24,11 @@ pub enum Error {
 }
 
 pub trait ReadAt {
+    /// Evict clean sector copies when this reader maintains a cache.
+    /// RAM files and pinned file pages remain owned by their mappings.
+    #[allow(dead_code)]
+    fn drop_read_cache(&mut self) {}
+
     fn size_bytes(&self) -> u64;
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<(), Error>;
 

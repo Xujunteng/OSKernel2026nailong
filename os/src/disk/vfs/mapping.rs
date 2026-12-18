@@ -146,7 +146,63 @@ impl MappingSource {
     }
 }
 
+// A hole punch retires only the original cache pages. In particular,
+// detached MAP_PRIVATE copies and pages beyond the hole must survive.
+#[derive(Clone, Copy)]
+pub(crate) enum FileInvalidation {
+    Truncate(u64, usize),
+    Removed,
+}
+
+impl FileInvalidation {
+    pub(crate) fn matches(
+        self,
+        source: &MappingSource,
+        offset: usize,
+        pin: Option<FilePage>,
+    ) -> bool {
+        match self {
+            Self::Truncate(id, first) => {
+                offset >= first && source.identity() == FileIdentity::Ram(id)
+            }
+            Self::Removed => pin.is_some_and(|page| source.ram.borrow().retired(page)),
+        }
+    }
+}
+
 impl FileState {
+    // The mapping retains its own open mode and mount after close(fd).
+    // The caller revokes retired pins in every address space before user return.
+    pub(crate) fn remove_mapped<U: super::User>(
+        &self,
+        source: &MappingSource,
+        offset: usize,
+        len: usize,
+    ) -> Result<()> {
+        if !source.shared || !source.may_write {
+            return Err(-13); // EACCES
+        }
+        if !source.is_ram() {
+            return Err(-95); // EOPNOTSUPP
+        }
+        let mapping = self
+            .mapping_refs
+            .iter()
+            .find(|r| r.key == source.key)
+            .ok_or(super::EINVAL)?;
+        self.check_mount_write(mapping.path.mount)?;
+        self.check_tmpfs_writable(source.backing_inode)?;
+        let end = offset.checked_add(len).ok_or(-27isize)?;
+        self.ram.borrow_mut().fallocate(
+            source.backing_inode,
+            offset as u64..end as u64,
+            super::ram::FallocateMode::PunchHole,
+            U::realtime(),
+            0, // PunchHole cannot reserve space.
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn map_source_prot<R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,
@@ -170,6 +226,9 @@ impl FileState {
     ) -> Result<MappingSource> {
         let (meta, may_write) = self.mapping_metadata(fs, fd, shared && writable)?;
         let inode = meta.inode;
+        if self.is_cgroup(inode) {
+            return Err(super::ENODEV);
+        }
         let (slot, open) = self.open_file(fd)?;
         let logical = open.object.inode().ok_or(super::ENODEV)?;
         let name = self.open_names[slot];

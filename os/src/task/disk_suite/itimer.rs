@@ -1,21 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Linux ITIMER_REAL: one monotonic interval timer per process, shared by its threads.
+//! Linux interval timers are shared by a thread group and survive exec.
 use super::{current_task, signals};
-use crate::linux_posix_timers::{Clock, Timers, ns};
+use crate::linux_posix_timers::{Caller, Clock, Timers, ns};
+use crate::linux_times::{
+    CpuTimes,
+    itimer::{CpuTimers, encode, read},
+};
 use crate::{disk, mm::copy_to_user, sync::UPSafeCell, timer};
 use alloc::vec::Vec;
 
 // SAFETY: the boot hart releases this borrow before posting signals.
 static POSIX: UPSafeCell<Timers> = unsafe { UPSafeCell::new(Timers::new()) };
 
+fn group_cpu(group: usize) -> Option<CpuTimes> {
+    let run = super::RUN.exclusive_access();
+    let leader = run.tasks().find(|t| t.getpid() == group)?;
+    Some(super::usage::process_usage(&run, leader).0)
+}
+
 fn sample(clock: Clock) -> Option<u64> {
     let ticks = match clock {
         Clock::Wall => return Some(timer::realtime_ns()),
+        Clock::Tai => return Some(crate::linux_realtime::tai(timer::realtime_ns())),
         Clock::Mono => timer::get_time() as u64,
         Clock::Process(group) => {
-            let run = super::RUN.exclusive_access();
-            let leader = run.tasks().find(|t| t.getpid() == group)?;
-            let time = super::usage::process_usage(&run, leader).0;
+            let time = group_cpu(group)?;
             time.user.saturating_add(time.system)
         }
         Clock::Thread(group, tid) => {
@@ -36,9 +45,12 @@ fn next_posix() -> Option<usize> {
         return None;
     }
     timers
-        .next(timer::get_time() as u64, timer::frequency() as u64, || {
-            Some(timer::realtime_ns())
-        })
+        .next(
+            timer::get_time() as u64,
+            timer::frequency() as u64,
+            sample,
+            crate::linux_realtime::counter_delay,
+        )
         .map(|t| t as usize)
 }
 
@@ -67,10 +79,18 @@ pub(crate) fn posix_syscall(id: usize, args: [usize; 6]) -> isize {
     let task = current_task().expect("timer syscall from a running task");
     task.inner_exclusive_access()
         .charge_kernel_until(timer::get_time() as u64);
+    let wake_alarm = task
+        .credentials
+        .exclusive_access()
+        .capable(crate::linux_credentials::CAP_WAKE_ALARM);
     let result = POSIX.exclusive_access().syscall(
         id,
         args,
-        (task.tgid(), task.getpid()),
+        Caller {
+            group: task.tgid(),
+            tid: task.getpid(),
+            wake_alarm,
+        },
         sample,
         disk::load_user_bytes,
         |addr, bytes| {
@@ -104,6 +124,86 @@ struct Timer {
 // SAFETY: all timer mutations run on the boot hart; no borrow crosses a context switch.
 static TIMERS: UPSafeCell<Vec<Timer>> = unsafe { UPSafeCell::new(Vec::new()) };
 
+// SAFETY: only the boot hart samples group CPU usage. A fork gets a
+// distinct TGID and starts without an entry. Release before posting signals.
+static CPU_TIMERS: UPSafeCell<Vec<(usize, CpuTimers)>> = unsafe { UPSafeCell::new(Vec::new()) };
+
+fn post_cpu(group: usize, due: [Option<usize>; 2]) {
+    for signal in due.into_iter().flatten() {
+        signals::raise_cpu(group, signal);
+    }
+}
+
+// A blocking syscall and a retiring worker can finish a kernel slice
+// without returning to user mode. Check those totals before idling.
+fn poll_cpu() {
+    let count = CPU_TIMERS.exclusive_access().len();
+    for i in (0..count).rev() {
+        let mut timers = CPU_TIMERS.exclusive_access();
+        let group = timers[i].0;
+        if let Some(cpu) = group_cpu(group) {
+            let due = timers[i].1.poll(cpu);
+            if timers[i].1 == CpuTimers::EMPTY {
+                timers.swap_remove(i);
+            }
+            drop(timers);
+            post_cpu(group, due);
+        }
+    }
+}
+
+/// A sole runnable thread need not have a scheduling quantum. Arm a
+/// sampling interrupt for its group only, never for a sleeping process.
+pub(super) fn before_user_return() {
+    let mut timers = CPU_TIMERS.exclusive_access();
+    if timers.is_empty() {
+        return;
+    }
+    let task = current_task().unwrap();
+    let group = task.tgid();
+    let Some((_, pair)) = timers.iter_mut().find(|(id, _)| *id == group) else {
+        return;
+    };
+    let now = timer::get_time();
+    task.inner_exclusive_access()
+        .charge_kernel_until(now as u64);
+    let cpu = group_cpu(group).expect("running group");
+    let due = pair.poll(cpu);
+    let delay = pair.delay(cpu, timer::frequency() as u64);
+    drop(timers);
+    post_cpu(group, due);
+    if let Some(delay) = delay {
+        crate::sbi::set_timer_earlier(now.saturating_add(delay as usize));
+    }
+}
+
+fn cpu_setting(which: i32, new: Option<[u64; 2]>) -> Result<[u64; 2], isize> {
+    let task = current_task().unwrap();
+    let group = task.tgid();
+    task.inner_exclusive_access()
+        .charge_kernel_until(timer::get_time() as u64);
+    let cpu = group_cpu(group).expect("running group");
+    let mut timers = CPU_TIMERS.exclusive_access();
+    let index = timers.iter().position(|(id, _)| *id == group);
+    let mut pair = index.map_or(CpuTimers::EMPTY, |i| timers[i].1);
+    // Account for an expiration up to the instant of replacement.
+    let due = pair.poll(cpu);
+    let previous = pair.update(which, cpu, new);
+    if let Some(i) = index {
+        if pair == CpuTimers::EMPTY {
+            timers.swap_remove(i);
+        } else {
+            timers[i].1 = pair;
+        }
+    } else if pair != CpuTimers::EMPTY {
+        timers.try_reserve(1).map_err(|_| -12isize)?;
+        timers.push((group, pair));
+    }
+    drop(timers);
+    post_cpu(group, due);
+    Ok(previous)
+}
+
 #[cfg(feature = "ltp-target-timeout")]
 // SAFETY: Like TIMERS, only the boot hart accesses this state. Release the
 // borrow before delivering signals since the wake path also queries timers.
@@ -117,34 +217,53 @@ pub(super) fn start_targets(shell: usize, seconds: u64) {
         .start(shell, timer::frequency() as u64, seconds);
 }
 
+#[cfg(feature = "ltp-job-groups")]
+pub(super) fn starts_job(parent: usize) -> bool {
+    TARGETS.exclusive_access().starts_job(parent)
+}
+
 #[cfg(feature = "ltp-target-timeout")]
 pub(super) fn fork_target(parent: usize, child: &super::TaskControlBlock) {
     #[cfg(feature = "ltp-job-groups")]
-    if TARGETS.exclusive_access().starts_job(parent) {
+    if starts_job(parent) {
         child.membership.lead_group(child.pid.clone());
+        disk::begin_scratch(child.tgid());
     }
-    TARGETS
-        .exclusive_access()
-        .fork(parent, child.tgid(), timer::get_time() as u64);
+    TARGETS.exclusive_access().fork_with_signals(
+        parent,
+        child.tgid(),
+        timer::get_time() as u64,
+        child.inner_exclusive_access().signals.catches_user_signal(),
+    );
+}
+
+#[cfg(feature = "ltp-target-timeout")]
+pub(super) fn target_exec(pid: usize, image: u64, script: bool) {
+    if let Some(deadline) = TARGETS.exclusive_access().exec(pid, image, script) {
+        crate::sbi::set_timer_earlier(deadline as usize);
+    }
 }
 
 #[cfg(feature = "ltp-target-timeout")]
 pub(super) fn account_idle(start: usize, deadline: usize) {
     let end = timer::get_time().min(deadline);
     if end > start
-        && let Some(tgid) = crate::task::manager::timed_sleeper(deadline)
+        && let Some((tgid, handler)) = crate::task::manager::timed_sleeper(deadline)
     {
-        TARGETS
-            .exclusive_access()
-            .account_idle(tgid, start as u64, end as u64);
+        let mut budget = TARGETS.exclusive_access();
+        if TIMERS.exclusive_access().is_empty() && POSIX.exclusive_access().len() == 0 {
+            budget.observe_idle(tgid, start as u64, end as u64, handler);
+        }
+        budget.account_idle(tgid, start as u64, end as u64);
     }
 }
 
 #[cfg(feature = "ltp-target-timeout")]
 pub(super) fn check_unarmed_wait() {
+    TARGETS.exclusive_access().idle();
     if TIMERS.exclusive_access().is_empty()
         && next_posix().is_none()
-        && let Some(pid) = crate::task::manager::timed_sleeper(usize::MAX)
+        && let Some((pid, _)) = crate::task::manager::timed_sleeper(usize::MAX)
     {
         TARGETS
             .exclusive_access()
@@ -165,6 +284,9 @@ pub(crate) fn next() -> Option<usize> {
 
 pub(crate) fn cancel(tgid: usize) {
     discard_posix(tgid);
+    CPU_TIMERS
+        .exclusive_access()
+        .retain(|(group, _)| *group != tgid);
     #[cfg(feature = "ltp-target-timeout")]
     TARGETS.exclusive_access().exit(tgid);
     TIMERS.exclusive_access().retain(|t| t.tgid != tgid);
@@ -173,6 +295,7 @@ pub(crate) fn cancel(tgid: usize) {
 pub(crate) fn clear() {
     *POSIX.exclusive_access() = Timers::new();
     TIMERS.exclusive_access().clear();
+    CPU_TIMERS.exclusive_access().clear();
     #[cfg(feature = "ltp-target-timeout")]
     TARGETS.exclusive_access().start(0, 0, 0);
 }
@@ -198,11 +321,14 @@ pub(super) fn consumed(tgid: usize) {
 }
 
 pub(crate) fn expire() {
+    poll_cpu();
     poll_posix();
     let now = timer::get_time();
     #[cfg(feature = "ltp-target-timeout")]
     loop {
-        let target = TARGETS.exclusive_access().take_expired(now as u64);
+        let target = TARGETS
+            .exclusive_access()
+            .expire_with_sleep(now as u64, crate::task::manager::relative_sleep);
         let Some(pid) = target else {
             break;
         };
@@ -231,94 +357,73 @@ pub(crate) fn expire() {
     }
 }
 
-fn read_timer(address: usize, hz: usize) -> Result<(usize, usize), isize> {
-    if address == 0 {
-        return Ok((0, 0));
-    } // Linux treats setitimer(NULL) as a disarm.
-    let mut wire = [0u8; 32];
-    disk::load_user_bytes(address, &mut wire)?;
-    let mut ticks = [0; 2];
-    for (dst, tv) in ticks.iter_mut().zip(wire.as_chunks::<16>().0) {
-        let sec = i64::from_ne_bytes(tv[..8].try_into().unwrap());
-        let us = i64::from_ne_bytes(tv[8..].try_into().unwrap());
-        if sec < 0 || !(0..1_000_000).contains(&us) {
-            return Err(-22);
-        }
-        let value = sec as u128 * hz as u128 + (us as u128 * hz as u128).div_ceil(1_000_000);
-        *dst = usize::try_from(value).unwrap_or(usize::MAX);
-    }
-    Ok((ticks[0], ticks[1]))
-}
-
 pub(crate) fn syscall(id: usize, [which, address, old, ..]: [usize; 6]) -> isize {
-    match which as i32 {
-        0 => (),
-        1 | 2 => return -95, // CPU-time interval timers are not implemented.
-        _ => return -22,
+    let which = which as i32;
+    if !(0..=2).contains(&which) {
+        return -22;
     }
     let set = id == 103;
-    let hz = timer::frequency();
+    let hz = timer::frequency() as u64;
     let new = if set {
-        match read_timer(address, hz) {
+        match read(address, hz, disk::load_user_bytes) {
             Ok(new) => Some(new),
             Err(error) => return error,
         }
     } else {
         None
     };
-    let task = current_task().unwrap();
-    let tgid = task.tgid();
+    let previous = if which == 0 {
+        real_setting(new)
+    } else {
+        cpu_setting(which, new)
+    };
+    let previous = match previous {
+        Ok(value) => value,
+        Err(e) => return e,
+    };
+    let out = if set { old } else { address };
+    if (!set || out != 0)
+        && copy_to_user(
+            crate::task::current_user_token(),
+            out as *mut u8,
+            &encode(previous, hz),
+        )
+        .is_none()
+    {
+        return -14;
+    }
+    0
+}
+
+fn real_setting(new: Option<[u64; 2]>) -> Result<[u64; 2], isize> {
+    let tgid = current_task().unwrap().tgid();
     let now = timer::get_time();
     let mut timers = TIMERS.exclusive_access();
     let old_timer = timers.iter().position(|t| t.tgid == tgid);
-    let out = if set { old } else { address };
-    if !set || out != 0 {
-        let mut wire = [0u8; 32];
-        if let Some(i) = old_timer {
-            let t = timers[i];
-            let remaining = if t.awaiting_signal {
-                0
-            } else {
-                t.deadline.saturating_sub(now)
-            };
-            for (tv, ticks) in wire
-                .as_chunks_mut::<16>()
-                .0
-                .iter_mut()
-                .zip([t.interval, remaining])
-            {
-                tv[..8].copy_from_slice(&(ticks / hz).to_ne_bytes());
-                let micros = ((ticks % hz) as u128 * 1_000_000 / hz as u128) as u64;
-                tv[8..].copy_from_slice(&micros.to_ne_bytes());
-            }
-        }
-        if copy_to_user(
-            task.inner_exclusive_access().get_user_token(),
-            out as *mut u8,
-            &wire,
-        )
-        .is_none()
-        {
-            return -14;
-        }
-    }
-    if let Some((interval, value)) = new {
+    let previous = old_timer.map_or([0, 0], |i| {
+        let t = timers[i];
+        let remaining = if t.awaiting_signal {
+            0
+        } else {
+            t.deadline.saturating_sub(now)
+        };
+        [t.interval as u64, remaining as u64]
+    });
+    if let Some([interval, value]) = new {
         if let Some(i) = old_timer {
             timers.swap_remove(i);
         }
         if value != 0 {
-            if timers.try_reserve(1).is_err() {
-                return -12;
-            }
-            let deadline = now.saturating_add(value);
+            timers.try_reserve(1).map_err(|_| -12isize)?;
+            let deadline = now.saturating_add(value as usize);
             timers.push(Timer {
                 tgid,
                 deadline,
-                interval,
+                interval: interval as usize,
                 awaiting_signal: false,
             });
             crate::sbi::set_timer_earlier(deadline);
         }
     }
-    0
+    Ok(previous)
 }

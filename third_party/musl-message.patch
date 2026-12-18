@@ -1,0 +1,53 @@
+--- a/src/network/recvmmsg.c
++++ b/src/network/recvmmsg.c
+@@ -5,0 +6 @@
++#include <stddef.h>
+@@ -16,4 +17,21 @@
+-	struct mmsghdr *mh = msgvec;
+-	unsigned int i;
+-	for (i = vlen; i; i--, mh++)
+-		mh->msg_hdr.__pad1 = mh->msg_hdr.__pad2 = 0;
++	/* Linux reads two size_t fields, musl exposes their low words.
++	 * Let the kernel check both padding writes, even for a guarded
++	 * vector. A later fault still permits delivery to the prefix. */
++	if (vlen > IOV_MAX) vlen = IOV_MAX;
++	int zero[2] = {0};
++	struct iovec src = {zero, sizeof zero};
++	long pid = __syscall(SYS_getpid);
++	unsigned long p = (unsigned long)msgvec;
++	for (unsigned i = 0; i < vlen; i++, p += sizeof *msgvec) {
++		long r = -EFAULT;
++		if (p && p <= ULONG_MAX - sizeof *msgvec) {
++			struct iovec dst[] = {
++				{(void *)(p + offsetof(struct msghdr, __pad1)), sizeof(int)},
++				{(void *)(p + offsetof(struct msghdr, __pad2)), sizeof(int)}
++			};
++			r = __syscall(SYS_process_vm_readv, pid, dst, 2, &src, 1, 0);
++		}
++		if (r == sizeof zero) continue;
++		if (!i) return __syscall_ret(r < 0 ? r : -EFAULT);
++		vlen = i;
++	}
+--- a/src/network/sendmsg.c
++++ b/src/network/sendmsg.c
+@@ -5,0 +6,11 @@
++
++/* Copy through the kernel before normalizing LP64 padding. The input
++ * header and ancillary data can be read-only or inaccessible. */
++static long copy_input(long pid, void *dst, const void *src, size_t len)
++{
++	struct iovec local = {dst, len};
++	struct iovec remote = {(void *)src, len};
++	long r = __syscall(SYS_process_vm_readv, pid, &local, 1, &remote, 1, 0);
++	if (r < 0) return r;
++	return r == len ? 0 : -EFAULT;
++}
+@@ -16 +27,3 @@
+-		h = *msg;
++		long pid = __syscall(SYS_getpid);
++		long error = copy_input(pid, &h, msg, sizeof h);
++		if (error) return __syscall_ret(error);
+@@ -24 +37,2 @@
+-			memcpy(chbuf, h.msg_control, h.msg_controllen);
++			error = copy_input(pid, chbuf, h.msg_control, h.msg_controllen);
++			if (error) return __syscall_ret(error);

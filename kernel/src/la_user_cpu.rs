@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(feature = "la-suite")]
 #[path = "la_suite_image_pool.rs"]
-mod image_pool;
+pub(crate) mod image_pool;
 #[cfg(feature = "la-suite")]
 pub(crate) use image_pool::PROCESSES as SUITE_PROCESSES;
 #[cfg(feature = "la-suite")]
@@ -37,9 +37,10 @@ pub(crate) struct SuiteFiles<'a, 'disk> {
     pub disk: &'a mut crate::ext4::Ext4<'disk, crate::la_disk::Disk>,
     // First used by the supervisor and then reused by exec while PLV3 is stopped.
     pub elf_buffer: &'a mut [u8],
-    // Identifies the immutable main image at the start of elf_buffer. Any
-    // PT_INTERP reads use scratch after that prefix.
+    // Identifies the immutable main image at the start of elf_buffer.
     pub cached_exec: Option<(u32, usize)>,
+    // Multi-slot cache of read-only EXT4 binaries packed in elf_buffer[0..used].
+    pub exec_cache: crate::linux_exec::ExecBufferCache,
     pub user_timeout_ms: usize,
     #[cfg(feature = "ltp-target-timeout")]
     pub target_seconds: u64,
@@ -51,16 +52,19 @@ impl SuiteFiles<'_, '_> {
         &mut self,
         offset: usize,
         size: usize,
+        scratch_offset: usize,
         interpreter: &mut Option<crate::vfs::ExecIdentity>,
+        loader_key: &mut Option<(u32, usize)>,
     ) -> Result<la_user_elf::Program<'_>, isize> {
-        let (main, scratch) = self.elf_buffer[offset..].split_at_mut(size);
+        let (prefix, scratch) = self.elf_buffer.split_at_mut(scratch_offset);
+        let main = &prefix[offset..offset + size];
         la_user_elf::Program::load(main, |path| {
             let (size, id) = self.descriptors.load_exec_at(
                 self.disk,
                 crate::linux_exec::CWD,
                 path,
                 scratch,
-                &mut None,
+                loader_key,
             )?;
             *interpreter = Some(id);
             Ok(&scratch[..size])
@@ -85,6 +89,20 @@ unsafe fn copy_private_page(source: *const u8, target: *mut u8) {
                     .write_volatile(source.cast::<u64>().add(i).read());
             }
         }
+    }
+}
+
+// The same aligned copy also works for a whole validated user page.
+/// # Safety
+/// The two ranges must be disjoint, valid for len bytes and stable throughout.
+#[cfg(feature = "la-suite")]
+unsafe fn copy_user_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    if len == PAGE_SIZE && src.cast::<u64>().is_aligned() && dst.cast::<u64>().is_aligned() {
+        // SAFETY: the disjoint ranges are complete word-aligned pages.
+        unsafe { copy_private_page(src, dst) };
+    } else {
+        // SAFETY: byte alignment suffices for the caller's valid ranges.
+        unsafe { src.copy_to_nonoverlapping(dst, len) };
     }
 }
 
@@ -139,10 +157,11 @@ fn active_view() -> View {
 // 2 MiB leaf. Each segment also spans at most two 1 GiB directories. Add
 // the root, low directory, stack leaf and VM leaf for the fixed low mappings.
 const LEAF_TABLES_PER_SEGMENT: usize = IMAGE_BYTES.div_ceil(2 << 20) + 1;
-// Only the active address space needs hardware tables. Budget a directory
-// and one leaf per 2 MiB even if sparse faults visit the entire high window.
+// High anonymous mappings can fault back from the logical VM. Keep a
+// directory per GiB but bound the number of resident hardware leaf tables.
 #[cfg(feature = "la-suite")]
-const RESERVATION_TABLES: usize = 1 + crate::linux_vm::RESERVATION_BYTES.div_ceil(2 << 20);
+const RESERVATION_TABLES: usize =
+    crate::linux_vm::RESERVATION_BYTES.div_ceil(1 << 30) + crate::la::mm::SPARSE_LEAVES;
 #[cfg(not(feature = "la-suite"))]
 const RESERVATION_TABLES: usize = 0;
 const TABLE_COUNT: usize = 4
@@ -267,7 +286,13 @@ fn try_run(
     let mut interpreter = None;
     #[cfg(feature = "la-suite")]
     let user = filesystem
-        .load_program(0, elf_size, &mut interpreter)
+        .load_program(
+            0,
+            elf_size,
+            (elf_size + 15) & !15,
+            &mut interpreter,
+            &mut None,
+        )
         .map_err(|err| match err {
             -2 => "ELF interpreter not found",
             -80 => "invalid ELF interpreter",
@@ -311,6 +336,11 @@ fn try_run(
     // SAFETY: the sole hart has stopped PLV3 and owns the page-table pool.
     let mut space =
         unsafe { AddressSpace::new(&mut *addr_of_mut!(TABLES)) }.expect("LA user tables");
+    #[cfg(feature = "la-suite")]
+    space.reserve_sparse(
+        crate::linux_vm::RESERVATION_START,
+        crate::linux_vm::RESERVATION_BYTES,
+    );
     #[cfg(feature = "la-suite")]
     image_pool::seed(filesystem.cached_exec, &user.mapping);
     activate_image(&mut space, user.mapping, Some(user.sp));
@@ -471,6 +501,26 @@ fn resolve_stack_fault(address: usize, ecode: usize, space: &mut AddressSpace<'_
     install_stack_leaf(address & !(PAGE_SIZE - 1), required, space)
 }
 
+#[cfg(feature = "la-suite")]
+fn discard_stack(
+    range: core::ops::Range<usize>,
+    space: &mut AddressSpace<'_>,
+) -> Result<(), isize> {
+    if !stack_contains(range.start) || !stack_contains(range.end - 1) {
+        return Err(-22); // No reload source for ELF image pages.
+    }
+    image_pool::forget_copy();
+    space.unmap_user_range(range.clone());
+    let backing = active_view();
+    for va in range.step_by(PAGE_SIZE) {
+        let index = (IMAGE_BYTES + va - STACK_BASE) / PAGE_SIZE;
+        // SAFETY: the range is wholly in this stopped group's stack. Both
+        // user access and kernel copies zero the page on its next use.
+        unsafe { (*backing.flags)[index] &= !STACK_RESIDENT };
+    }
+    Ok(())
+}
+
 /// Return None when the address belongs to the brk/mmap backend.
 #[cfg(feature = "la-suite")]
 fn mprotect_image(
@@ -501,24 +551,31 @@ fn mprotect_image(
     let flags = unsafe { &mut *backing.flags };
     let (read, write, exec) = (prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
     if write
-        && backing.shared != 0
-        && range
-            .clone()
-            .step_by(PAGE_SIZE)
-            .any(|va| mapping.private_offset(va).unwrap() < backing.shared)
+        && backing.shared.len != 0
+        && range.clone().step_by(PAGE_SIZE).any(|va| {
+            backing
+                .shared
+                .range()
+                .contains(&mapping.private_offset(va).unwrap())
+        })
     {
         image_pool::detach(ACTIVE_GROUP.load(Ordering::Relaxed));
-        let segment = &mapping.segments()[0];
+        let offset = backing.shared.offset;
+        let segment = mapping
+            .segments()
+            .iter()
+            .find(|segment| segment.offset == offset)
+            .expect("shared segment must belong to the active mapping");
         for va in (segment.start..segment.end).step_by(PAGE_SIZE) {
             space.unmap_user(va).expect("shared text");
         }
-        // SAFETY: the entire private prefix was populated above. Retain
+        // SAFETY: the entire private segment was populated above. Retain
         // per-page permissions until the requested subrange is updated.
         unsafe {
             space.map_image_pages(
                 segment.start,
-                NonNull::new(backing.image).unwrap(),
-                &flags[..backing.shared / PAGE_SIZE],
+                NonNull::new(backing.image.add(offset)).unwrap(),
+                &flags[offset / PAGE_SIZE..][..backing.shared.len / PAGE_SIZE],
             )
         }
         .expect("replace text in existing tables");
@@ -673,6 +730,25 @@ static ACTIVE_NOFILE_LIMIT: AtomicUsize = AtomicUsize::new(crate::vfs::MAX_FDS);
 
 #[cfg(feature = "la-suite")]
 impl UserMemory {
+    // Return the byte length before NUL. Only paths require UTF-8.
+    fn read_c_string(address: usize, output: &mut [u8]) -> Result<usize, isize> {
+        let mut written = 0;
+        while written < output.len() {
+            let cur = address.checked_add(written).ok_or(-14isize)?;
+            let (source, available) = user_chunk(cur, false).ok_or(-14isize)?;
+            let step = available.min(output.len() - written);
+            // SAFETY: synchronous trap and the chunk within this single page is mapped readable.
+            let slice = unsafe { core::slice::from_raw_parts(source, step) };
+            if let Some(nul) = slice.iter().position(|&b| b == 0) {
+                output[written..written + nul].copy_from_slice(&slice[..nul]);
+                return Ok(written + nul);
+            }
+            output[written..written + step].copy_from_slice(slice);
+            written += step;
+        }
+        Err(-36)
+    }
+
     fn set_file_limits(limit: usize, fsize: usize) {
         ACTIVE_FSIZE_LIMIT.store(fsize, Ordering::Relaxed);
         ACTIVE_NOFILE_LIMIT.store(limit, Ordering::Relaxed);
@@ -789,6 +865,10 @@ fn vfs_realtime_ns() -> Option<u64> {
 
 #[cfg(feature = "la-suite")]
 impl crate::vfs::User for UserMemory {
+    fn independent_ram_buffer(ptr: usize, len: usize, _store: bool) -> bool {
+        suite_vm::independent_ram_buffer(ptr, len)
+    }
+
     fn fsize_limit() -> usize {
         ACTIVE_FSIZE_LIMIT.load(Ordering::Relaxed)
     }
@@ -805,8 +885,8 @@ impl crate::vfs::User for UserMemory {
         if !output.is_empty() && output.len() <= PAGE_SIZE - address % PAGE_SIZE {
             // A single translation validates the entire copy, including permissions.
             let (page, _) = user_chunk(address, false).ok_or(-14isize)?;
-            // SAFETY: user execution is stopped and the range fits this page.
-            unsafe { page.copy_to_nonoverlapping(output.as_mut_ptr(), output.len()) };
+            // SAFETY: the stopped task and disjoint kernel buffer cover this page fragment.
+            unsafe { copy_user_bytes(page, output.as_mut_ptr(), output.len()) };
             return Ok(());
         }
         let len = output.len();
@@ -854,8 +934,8 @@ impl crate::vfs::User for UserMemory {
         if !input.is_empty() && input.len() <= PAGE_SIZE - address % PAGE_SIZE {
             // A single translation validates the entire copy, including permissions.
             let (page, _) = user_chunk(address, true).ok_or(-14isize)?;
-            // SAFETY: user execution is stopped and the range fits this page.
-            unsafe { input.as_ptr().copy_to_nonoverlapping(page, input.len()) };
+            // SAFETY: the stopped task and disjoint kernel buffer cover this page fragment.
+            unsafe { copy_user_bytes(input.as_ptr(), page, input.len()) };
             return Ok(());
         }
         let len = input.len();
@@ -905,21 +985,8 @@ impl crate::vfs::User for UserMemory {
     }
 
     fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
-        let mut written = 0;
-        while written < output.len() {
-            let cur = address.checked_add(written).ok_or(-14isize)?;
-            let (source, available) = user_chunk(cur, false).ok_or(-14isize)?;
-            let step = available.min(output.len() - written);
-            // SAFETY: synchronous trap and the chunk within this single page is mapped readable.
-            let slice = unsafe { core::slice::from_raw_parts(source, step) };
-            if let Some(nul) = slice.iter().position(|&b| b == 0) {
-                output[written..written + nul].copy_from_slice(&slice[..nul]);
-                return core::str::from_utf8(&output[..written + nul]).map_err(|_| -22);
-            }
-            output[written..written + step].copy_from_slice(slice);
-            written += step;
-        }
-        Err(-36)
+        let len = Self::read_c_string(address, output)?;
+        core::str::from_utf8(&output[..len]).map_err(|_| -22)
     }
 
     fn realtime() -> Option<(i64, u32)> {

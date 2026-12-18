@@ -80,6 +80,10 @@ impl Leases {
         self.signals.clear();
     }
 
+    pub(super) fn reserve_signals(&mut self, additional: usize) -> Result<()> {
+        self.signals.try_reserve(additional).map_err(|_| ENOMEM)
+    }
+
     pub(super) fn push_signal(&mut self, target: SignalTarget, signo: usize) {
         self.push_signal_with_fd(target, signo, None);
     }

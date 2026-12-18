@@ -73,6 +73,9 @@ mod linux_exec;
 #[path = "../../common/linux_posix_timers.rs"]
 mod linux_posix_timers;
 #[cfg(feature = "disk-suite")]
+#[path = "../../common/linux_priority.rs"]
+mod linux_priority;
+#[cfg(feature = "disk-suite")]
 #[path = "../../common/linux_process_abi.rs"]
 mod linux_process_abi;
 #[cfg(feature = "disk-suite")]

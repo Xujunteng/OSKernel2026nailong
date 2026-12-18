@@ -223,9 +223,23 @@ impl Tasks<'_> {
             // signal is delivered. The syscall still awaits its retry at the
             // same PC, so a non-restarting handler must see EINTR in both states.
             State::Sleeping(_) | State::Ready if task.retrying_socket() => {
-                if self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0 {
+                if task.receive_batch.is_some_and(|b| b.done > 0)
+                    || self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0
+                {
                     task.socket_wait = None;
-                    task.complete_syscall(-4);
+                    let rc = task.receive_result(-4);
+                    task.complete_syscall(rc);
+                }
+            }
+            State::PipeWait(_) | State::LocalIoWait(_) | State::LeaseWait { .. } | State::Ready
+                if task.retrying_unix() =>
+            {
+                if task.receive_batch.is_some_and(|b| b.done > 0)
+                    || self.actions[task.group].0[signal - 1].flags & 0x1000_0000 == 0
+                {
+                    task.unix_wait = None;
+                    let rc = task.receive_result(-4);
+                    task.complete_syscall(rc);
                 }
             }
             // Keep its deadline until this task actually takes a signal.
@@ -302,6 +316,9 @@ impl Tasks<'_> {
             info.write(sig, &mut wire);
             task.push_frame(sig, &wire, action, return_mask)
                 .map_err(|_| 11)?;
+            if task.handoff_signal.take() == Some(sig) {
+                task.handoff_frame = Some(task.context.regs[3]);
+            }
             self.consume_pending(slot, sig);
             self.reset_one_shot(group, sig, action);
         }

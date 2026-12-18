@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Linux task scheduling ABI for the boot hart. The run queue enforces FIFO
 //! priorities; there is a single possible affinity after intersection with
-//! the online CPU set. Suite tasks share the root credentials of the runner.
+//! the online CPU set. Ordinary time slices do not currently weight nice.
 use super::{RUN, TaskControlBlock, current_task};
+use crate::linux_priority::{Request, child_nice};
 use crate::mm::{copy_from_user, copy_to_user};
 use crate::task::{current_user_token, manager};
 use alloc::sync::Arc;
@@ -15,15 +16,16 @@ const RESET_ON_FORK: i32 = 0x4000_0000;
 pub(crate) struct Scheduling {
     /// Zero for time-sharing, 1..=99 for real-time FIFO.
     pub(crate) priority: i32,
+    pub(crate) nice: i8,
     reset_on_fork: bool,
 }
 
 impl Scheduling {
     pub(crate) fn child(self) -> Self {
-        if self.reset_on_fork {
-            Self::default()
-        } else {
-            self
+        Self {
+            nice: child_nice(self.nice, self.priority != 0, self.reset_on_fork),
+            priority: if self.reset_on_fork { 0 } else { self.priority },
+            reset_on_fork: false,
         }
     }
 
@@ -35,6 +37,25 @@ impl Scheduling {
             policy
         }
     }
+}
+
+fn priority_call(id: usize, args: [usize; 6]) -> Result<isize, isize> {
+    let caller = current_task().expect("running thread");
+    let cred = *caller.credentials.exclusive_access();
+    let mut request = Request::new(id, args, caller.getpid(), caller.membership.pgid(), &cred)?;
+    let mut run = RUN.exclusive_access();
+    let pid = run.pid.0;
+    request.visit_supervisor(pid, &mut run.supervisor_nice);
+    for task in run.visible_tasks() {
+        request.visit(
+            task.getpid(),
+            task.membership.pgid(),
+            &task.credentials.exclusive_access(),
+            task.resource_limits.nice_soft(),
+            &mut task.inner_exclusive_access().scheduling.nice,
+        );
+    }
+    request.finish()
 }
 
 fn target(tid: i32) -> Result<Arc<TaskControlBlock>, isize> {
@@ -123,6 +144,7 @@ fn schedule_call(id: usize, [first, second, third, ..]: [usize; 6]) -> Result<is
     task.inner_exclusive_access().scheduling = Scheduling {
         priority,
         reset_on_fork: policy & RESET_ON_FORK != 0,
+        nice: old.nice,
     };
     if old.priority != priority {
         manager::reprioritize(&task, old.priority, priority);
@@ -131,5 +153,9 @@ fn schedule_call(id: usize, [first, second, third, ..]: [usize; 6]) -> Result<is
 }
 
 pub(crate) fn syscall(id: usize, args: [usize; 6]) -> isize {
-    schedule_call(id, args).unwrap_or_else(|errno| errno)
+    match id {
+        140 | 141 => priority_call(id, args),
+        _ => schedule_call(id, args),
+    }
+    .unwrap_or_else(|errno| errno)
 }

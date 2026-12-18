@@ -144,11 +144,13 @@ pub fn run() -> ! {
             crate::suite::reportln!("[c-suite] workspace: {:?}", error);
             return Outcome::Load("cannot prepare case workspace");
         }
+        let buf_len = buffer.len();
         let mut suite_files = la_user_cpu::SuiteFiles {
             descriptors: files,
             disk: &mut fs,
             elf_buffer: buffer,
             cached_exec: Some((inode, size)),
+            exec_cache: crate::linux_exec::ExecBufferCache::seeded(Some((inode, size)), buf_len),
             user_timeout_ms: case.user_timeout_ms,
             #[cfg(feature = "ltp-target-timeout")]
             target_seconds: case.target_seconds,

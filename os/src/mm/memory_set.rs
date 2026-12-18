@@ -54,6 +54,34 @@ pub struct TaskAddressSpace {
 
 impl TaskAddressSpace {
     #[cfg(feature = "disk-suite")]
+    pub(crate) fn resident_bytes(&self) -> (usize, usize) {
+        let Some(memory) = &self.memory else {
+            return (0, 0);
+        };
+        let memory = memory.exclusive_access();
+        let (mut anon, mut file) = memory
+            .guest_vm
+            .as_ref()
+            .map_or((0, 0), |vm| vm.resident_bytes(&memory.page_table));
+        // ELF PT_LOAD pages are materialized at exec. Attribute the
+        // page-aligned file extent to the image and the rest to BSS.
+        for area in &memory.areas {
+            if area.map_type != MapType::PrivateImage {
+                continue;
+            }
+            let start = VirtAddr::from(area.vpn_range.get_start()).0;
+            let end = VirtAddr::from(area.vpn_range.get_end()).0;
+            let file_end = area
+                .image_file
+                .as_ref()
+                .map_or(start, |f| f.end.clamp(start, end));
+            file += file_end - start;
+            anon += end - file_end;
+        }
+        (anon, file)
+    }
+
+    #[cfg(feature = "disk-suite")]
     pub(crate) fn proc_maps(&self) -> Result<crate::disk::ProcMaps, isize> {
         use crate::disk::{MapObject, ProcMaps};
         let mut rows = ProcMaps::default();
@@ -157,9 +185,9 @@ impl TaskAddressSpace {
     pub(crate) fn share_for_thread(&self, tid: usize) -> Result<Self, isize> {
         // One trap frame and one kernel stack, plus up to two intermediate
         // Sv39 tables for the trap page and four for a stack crossing a boundary.
-        if super::frame_allocator::free_frames()
-            < 1 + crate::config::KERNEL_STACK_SIZE / PAGE_SIZE + 6
-        {
+        if !super::frame_allocator::have_frames(
+            1 + crate::config::KERNEL_STACK_SIZE / PAGE_SIZE + 6,
+        ) {
             return Err(-12);
         }
         let trap_address = tid
@@ -184,7 +212,7 @@ impl TaskAddressSpace {
     }
 
     #[cfg(feature = "disk-suite")]
-    pub(crate) fn invalidate_file(&self, identity: u64, first: usize) {
+    pub(crate) fn invalidate_file(&self, change: crate::disk::FileInvalidation) {
         if let Some(memory) = &self.memory {
             let mut memory = memory.exclusive_access();
             let MemorySet {
@@ -193,7 +221,7 @@ impl TaskAddressSpace {
                 ..
             } = &mut *memory;
             if let Some(vm) = guest_vm {
-                vm.invalidate_file(page_table, identity, first);
+                vm.invalidate_file(page_table, change);
             }
         }
     }
@@ -246,8 +274,9 @@ impl MemorySet {
         let data: usize = self.areas.iter().map(|area| area.data_frames.len()).sum();
         let private_pages = self.guest_vm.as_deref().map_or(0, GuestVm::private_pages);
         let stack = crate::config::KERNEL_STACK_SIZE / PAGE_SIZE;
-        data + private_pages + self.page_table.table_frames() + stack + 3
-            <= super::frame_allocator::free_frames()
+        super::frame_allocator::have_frames(
+            data + private_pages + self.page_table.table_frames() + stack + 3,
+        )
     }
 
     ///Create an empty `MemorySet`
@@ -563,7 +592,7 @@ impl MemorySet {
         // envp and auxv need real pages, plus the page tables and trap context.
         let stack_size = stack_limit.next_multiple_of(PAGE_SIZE);
         let used_pages = (image.stack_bottom + stack_size - stack.sp).div_ceil(PAGE_SIZE);
-        if frames + used_pages + 13 > super::frame_allocator::free_frames() {
+        if !super::frame_allocator::have_frames(frames + used_pages + 13) {
             return Err(-12);
         }
         let mut memory =
@@ -663,37 +692,63 @@ impl MemorySet {
             if segment.flags & 1 != 0 {
                 permission |= MapPermission::X;
             }
-            self.push(
-                MapArea::new(
-                    segment.vaddr.into(),
-                    (segment.vaddr + segment.memsz).into(),
-                    #[cfg(feature = "disk-suite")]
-                    MapType::PrivateImage,
-                    #[cfg(not(feature = "disk-suite"))]
-                    MapType::Framed,
-                    permission,
-                ),
-                None,
+            let area = MapArea::new(
+                segment.vaddr.into(),
+                (segment.vaddr + segment.memsz).into(),
+                #[cfg(feature = "disk-suite")]
+                MapType::PrivateImage,
+                #[cfg(not(feature = "disk-suite"))]
+                MapType::Framed,
+                permission,
             );
+            let bytes = &data[segment.offset..segment.offset + segment.filesz];
             #[cfg(feature = "disk-suite")]
-            if segment.filesz != 0 {
-                self.areas.last_mut().unwrap().image_file = Some(ImageFilePages {
-                    offset: segment.offset / PAGE_SIZE * PAGE_SIZE,
-                    end: (segment.vaddr + segment.filesz).next_multiple_of(PAGE_SIZE),
-                    object: if interpreter {
-                        crate::disk::MapObject::Interpreter
-                    } else {
-                        crate::disk::MapObject::Executable
-                    },
-                });
+            {
+                // The ELF parser checked the file bounds, filesz <= memsz and
+                // page disjointness. Populate each private frame in one pass.
+                let flags = PTEFlags::from_bits(permission.bits).unwrap();
+                let mut remaining = bytes;
+                let mut offset = segment.vaddr % PAGE_SIZE;
+                // Interpreter data comes from different scratch. Writable
+                // segments, partial pages and BSS always remain per-exec.
+                let text = !interpreter
+                    && segment.offset == 0
+                    && offset == 0
+                    && flags.contains(PTEFlags::X)
+                    && !flags.contains(PTEFlags::W);
+                for (index, vpn) in area.vpn_range.into_iter().enumerate() {
+                    let count = remaining.len().min(PAGE_SIZE - offset);
+                    let (page, rest) = remaining.split_at(count);
+                    self.page_table.map_private_image(
+                        vpn,
+                        flags,
+                        offset,
+                        page,
+                        text.then_some(index),
+                    );
+                    offset = 0;
+                    remaining = rest;
+                }
+                debug_assert!(remaining.is_empty());
+                let mut area = area;
+                if segment.filesz != 0 {
+                    area.image_file = Some(ImageFilePages {
+                        offset: segment.offset / PAGE_SIZE * PAGE_SIZE,
+                        end: (segment.vaddr + segment.filesz).next_multiple_of(PAGE_SIZE),
+                        object: if interpreter {
+                            crate::disk::MapObject::Interpreter
+                        } else {
+                            crate::disk::MapObject::Executable
+                        },
+                    });
+                }
+                self.areas.push(area);
             }
-            // A PT_LOAD may start in the middle of a page; the original teaching
-            // copy_data starts at the page boundary and must not be used here.
-            self.write_mapped(
-                segment.vaddr,
-                &data[segment.offset..segment.offset + segment.filesz],
-            )?;
-            // The fresh frame is zeroed, including the BSS tail.
+            #[cfg(not(feature = "disk-suite"))]
+            {
+                self.push(area, None);
+                self.write_mapped(segment.vaddr, bytes)?;
+            }
         }
         Ok(())
     }
@@ -727,6 +782,21 @@ impl MemorySet {
         let mut memory_set = Self::new_bare();
         // map trampoline
         memory_set.map_trampoline();
+        // Allocate leaf tables before sharing any image references. A
+        // failed reservation leaves no partially owned image behind.
+        #[cfg(feature = "disk-suite")]
+        for area in user_space
+            .areas
+            .iter()
+            .filter(|area| area.map_type == MapType::PrivateImage)
+        {
+            let start = VirtAddr::from(area.vpn_range.get_start()).0;
+            let end = VirtAddr::from(area.vpn_range.get_end()).0;
+            memory_set
+                .page_table
+                .prepare_user_range(&(start..end))
+                .ok_or(-12isize)?;
+        }
         // copy data sections/trap_context/user_stack
         for area in user_space.areas.iter() {
             // A process fork copies the caller's registers into its fixed trap
@@ -740,10 +810,28 @@ impl MemorySet {
             let new_area = MapArea::from_another(area);
             #[cfg(feature = "disk-suite")]
             if area.map_type == MapType::PrivateImage {
+                user_space.page_table.fork_private_range(
+                    area.vpn_range.get_start(),
+                    area.vpn_range.get_end(),
+                    &mut memory_set.page_table,
+                );
+                memory_set.areas.push(new_area);
+                continue;
+            }
+            #[cfg(feature = "disk-suite")]
+            if area.map_type == MapType::Framed {
+                let mut new_area = new_area;
+                new_area
+                    .data_frames
+                    .try_reserve_exact(area.data_frames.len())
+                    .map_err(|_| -12isize)?;
                 for vpn in area.vpn_range {
-                    user_space
+                    let src = user_space.page_table.translate(vpn).expect("framed parent");
+                    let frame = memory_set
                         .page_table
-                        .fork_private(vpn, &mut memory_set.page_table);
+                        .clone_framed(vpn, src)
+                        .ok_or(-12isize)?;
+                    new_area.data_frames.push(frame);
                 }
                 memory_set.areas.push(new_area);
                 continue;
@@ -782,9 +870,8 @@ impl MemorySet {
     fn release_image_pages(&mut self) {
         for area in &self.areas {
             if area.map_type == MapType::PrivateImage {
-                for vpn in area.vpn_range {
-                    self.page_table.unmap_private(vpn);
-                }
+                self.page_table
+                    .release_private_range(area.vpn_range.get_start(), area.vpn_range.get_end());
             }
         }
     }
@@ -876,7 +963,7 @@ impl MapArea {
                 MapType::Identical => PhysPageNum(vpn.0),
                 #[cfg(feature = "disk-suite")]
                 MapType::PrivateImage => {
-                    page_table.map_private_image(vpn, flags);
+                    page_table.map_private_image(vpn, flags, 0, &[], None);
                     continue;
                 }
                 MapType::Framed => {

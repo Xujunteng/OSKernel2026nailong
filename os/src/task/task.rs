@@ -24,7 +24,6 @@ pub struct TaskControlBlock {
     pub(crate) membership: super::disk_suite::session::Membership,
     #[cfg(feature = "disk-suite")]
     pub(crate) resource_limits: super::disk_suite::rlimit::ProcessLimits,
-    pub kernel_stack: KernelStack,
     // Kept outside inner: a file-backed page fault may already borrow the VM.
     #[cfg(feature = "disk-suite")]
     pub(crate) credentials: UPSafeCell<crate::linux_credentials::Credentials>,
@@ -33,6 +32,9 @@ pub struct TaskControlBlock {
 }
 
 pub struct TaskControlBlockInner {
+    // A waitable zombie keeps its PID, exit status and usage, not the stack
+    // used to deliver the exit syscall. Only the idle context retires it.
+    pub(super) kernel_stack: Option<KernelStack>,
     pub trap_cx_ppn: PhysPageNum,
     #[allow(unused)]
     pub base_size: usize,
@@ -171,9 +173,9 @@ impl TaskControlBlock {
             // SAFETY: only the single active hart accesses a task’s credentials.
             credentials: unsafe { UPSafeCell::new(crate::linux_credentials::Credentials::ROOT) },
             pid: pid_handle,
-            kernel_stack,
             inner: unsafe {
                 UPSafeCell::new(TaskControlBlockInner {
+                    kernel_stack: Some(kernel_stack),
                     trap_cx_ppn,
                     base_size: user_sp,
                     task_cx: TaskContext::goto_trap_return(kernel_stack_top),
@@ -258,7 +260,11 @@ impl TaskControlBlock {
             entry_point,
             user_sp,
             KERNEL_SPACE.exclusive_access().token(),
-            self.kernel_stack.get_top(),
+            inner
+                .kernel_stack
+                .as_ref()
+                .expect("live exec stack")
+                .get_top(),
             linker_symbol_addr!(trap_handler),
         );
         // **** release inner automatically
@@ -281,7 +287,7 @@ impl TaskControlBlock {
     pub(crate) fn clone_vm(self: &Arc<Self>, thread: bool) -> Result<Arc<Self>, isize> {
         let mut parent = self.inner_exclusive_access();
         let pid = Arc::new(try_pid_alloc()?);
-        let space = parent.memory_set.share_for_thread(pid.0)?;
+        let space = parent.memory_set.share_for_thread(pid.mapping_slot())?;
         let child = self.child_task(&parent, pid, space, thread);
         if !thread {
             parent.children.push(Arc::clone(&child));
@@ -316,10 +322,10 @@ impl TaskControlBlock {
             // SAFETY: the single guest hart snapshots the calling thread at clone.
             credentials: unsafe { UPSafeCell::new(*self.credentials.exclusive_access()) },
             pid,
-            kernel_stack,
             // SAFETY: tasks and their registers are accessed on a single hart.
             inner: unsafe {
                 UPSafeCell::new(TaskControlBlockInner {
+                    kernel_stack: Some(kernel_stack),
                     trap_cx_ppn,
                     base_size: parent.base_size,
                     task_cx: TaskContext::goto_trap_return(top),

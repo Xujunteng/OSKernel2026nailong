@@ -10,7 +10,11 @@ const MAXERROR: i64 = 4;
 const ESTERROR: i64 = 8;
 const STATUS: i64 = 16;
 const TIMECONST: i64 = 32;
+const TAI: i64 = 0x80;
+const SETOFFSET: i64 = 0x100;
 const MICRO: i64 = 0x1000;
+const NANO: i64 = 0x2000;
+const STA_NANO: i64 = 0x2000;
 const TICK: i64 = 0x4000;
 const SINGLE: i64 = 0x8001;
 const READ: i64 = 0xa001;
@@ -28,6 +32,8 @@ struct Clock {
     maxerror: i64,
     esterror: i64,
     constant: i64,
+    tai: i64,
+    nano: bool,
 }
 
 impl Clock {
@@ -40,6 +46,8 @@ impl Clock {
         maxerror: 0,
         esterror: 0,
         constant: 0,
+        tai: 0,
+        nano: false,
     };
 
     fn applied(self, elapsed: u64) -> i64 {
@@ -77,6 +85,8 @@ impl Clock {
 
     // u32 modes and i32 status occupy the low half of their LP64 slots.
     // Rebase only on a successful change, preserving accumulated corrections.
+    // Return a pending clock_settime offset separately. The caller commits
+    // it with the candidate clock only after the user copy succeeds.
     fn update(
         &mut self,
         w: &mut [i64; WORDS],
@@ -84,7 +94,7 @@ impl Clock {
         raw: u64,
         precision: i64,
         wall: impl FnOnce(u64) -> u64,
-    ) -> Result<isize, isize> {
+    ) -> Result<Option<i64>, isize> {
         let mode = i64::from(w[0] as u32);
         if mode & 0x8000 != 0 && !matches!(mode, SINGLE | READ) {
             return Err(-22);
@@ -94,6 +104,8 @@ impl Clock {
             return Err(-1);
         }
         let now = self.time(raw);
+        let mut reported = wall(now);
+        let mut offset = None;
         let remaining = self.phase - self.applied(raw.saturating_sub(self.epoch));
         if changing {
             let mut next = *self;
@@ -103,10 +115,22 @@ impl Clock {
             if mode == SINGLE {
                 next.phase = w[1].checked_mul(1000).ok_or(-22isize)?;
             } else {
-                let supported =
-                    OFFSET | FREQUENCY | MAXERROR | ESTERROR | STATUS | TIMECONST | MICRO | TICK;
-                // No NTP peer, PLL, PPS, leap-second or nanosecond mode.
-                if mode & !supported != 0 || (mode & STATUS != 0 && w[5] as u32 != UNSYNC as u32) {
+                let supported = OFFSET
+                    | FREQUENCY
+                    | MAXERROR
+                    | ESTERROR
+                    | STATUS
+                    | TIMECONST
+                    | MICRO
+                    | NANO
+                    | TAI
+                    | SETOFFSET
+                    | TICK;
+                // No NTP peer, PLL, PPS or leap-second scheduler. STA_NANO
+                // is a read-only flag, controlled by ADJ_NANO/ADJ_MICRO.
+                if mode & !supported != 0
+                    || (mode & STATUS != 0 && w[5] as u32 & !(STA_NANO as u32) != UNSYNC as u32)
+                {
                     return Err(-95);
                 }
                 if mode & TICK != 0 {
@@ -117,7 +141,33 @@ impl Clock {
                 }
                 // Like Linux ntp_update_offset, ADJ_OFFSET has no effect
                 // without STA_PLL. It must not replace an adjtime slew.
-                // MICRO selects the only supported reporting precision.
+                if mode & MICRO != 0 {
+                    next.nano = false;
+                }
+                if mode & NANO != 0 {
+                    next.nano = true;
+                }
+                if mode & TAI != 0 {
+                    // ADJ_TAI uses constant for input and tai for output.
+                    if mode & TIMECONST != 0 || !(0..=i32::MAX as i64).contains(&w[6]) {
+                        return Err(-22);
+                    }
+                    next.tai = w[6];
+                }
+                if mode & SETOFFSET != 0 {
+                    let scale = if mode & NANO != 0 { 1 } else { 1000 };
+                    if !(0..NS as i64 / scale).contains(&w[10]) {
+                        return Err(-22);
+                    }
+                    let target = i128::from(reported)
+                        + i128::from(w[9]) * i128::from(NS)
+                        + i128::from(w[10] * scale);
+                    if !(0..=i128::from(i64::MAX)).contains(&target) {
+                        return Err(-22);
+                    }
+                    offset = Some(i64::try_from(target - i128::from(now)).map_err(|_| -22isize)?);
+                    reported = target as u64;
+                }
                 if mode & FREQUENCY != 0 {
                     next.freq = w[2].clamp(-TOLERANCE, TOLERANCE);
                 }
@@ -143,20 +193,26 @@ impl Clock {
         w[2] = self.freq;
         w[3] = self.maxerror;
         w[4] = self.esterror;
-        w[5] = UNSYNC;
+        w[5] = UNSYNC | if self.nano { STA_NANO } else { 0 };
         w[6] = self.constant;
         w[7] = precision;
         w[8] = TOLERANCE;
-        let now = wall(now);
-        w[9] = (now / NS) as i64;
-        w[10] = ((now % NS) / 1000) as i64;
+        w[9] = (reported / NS) as i64;
+        w[10] = ((reported % NS) / if self.nano { 1 } else { 1000 }) as i64;
         w[11] = self.tick;
-        Ok(5) // TIME_ERROR: no external synchronization source.
+        w[20] = self.tai;
+        Ok(offset)
     }
 }
 
 #[cfg(not(test))]
 static mut CLOCK: Clock = Clock::NEW;
+
+#[cfg(not(test))]
+pub(crate) fn tai(wall: u64) -> u64 {
+    // SAFETY: the suite is single-hart, and no IRQ handler adjusts CLOCK.
+    wall.saturating_add(unsafe { CLOCK.tai } as u64 * NS)
+}
 
 #[cfg(not(test))]
 pub(crate) fn counter_delay(ns: u64) -> u64 {
@@ -189,7 +245,7 @@ pub(crate) fn adjust(
     let mut candidate = unsafe { CLOCK };
     let raw = crate::la::rtc::rtc_nanoseconds().ok_or(-5isize)?;
     let precision = crate::la::rtc::unix_resolution_nanoseconds().div_ceil(1000);
-    let result = candidate.update(
+    let offset = candidate.update(
         &mut words,
         allowed,
         raw,
@@ -202,7 +258,10 @@ pub(crate) fn adjust(
     store(address, &wire)?;
     // SAFETY: commit only after a successful copy out on the same hart.
     unsafe { CLOCK = candidate };
-    Ok(result)
+    if let Some(offset) = offset {
+        crate::linux_realtime::commit_offset(raw, offset);
+    }
+    Ok(5) // TIME_ERROR: no external synchronization source.
 }
 
 #[cfg(test)]
@@ -264,7 +323,7 @@ mod tests {
         query[0] = 0xFFFF_0000_i64 << 32;
         assert_eq!(
             clock.update(&mut query, false, NS, 31, |t| t + 2 * NS),
-            Ok(5)
+            Ok(None)
         );
         assert_eq!(query[5], UNSYNC);
         assert_eq!(query[9..12], [3, 0, NOMINAL]);
@@ -273,9 +332,40 @@ mod tests {
         query[2] = i64::MAX;
         query[3] = 120;
         query[4] = 40;
-        assert_eq!(clock.update(&mut query, true, NS, 31, identity), Ok(5));
+        assert_eq!(clock.update(&mut query, true, NS, 31, identity), Ok(None));
         assert_eq!(query[2..5], [TOLERANCE, 120, 40]);
         assert_eq!(clock.time(2 * NS), 2 * NS + 500_000);
+    }
+
+    #[test]
+    fn tai_and_wall_steps_preserve_rate_and_reject_invalid_fractions() {
+        let mut clock = Clock::NEW;
+        let mut w = [0; WORDS];
+        w[0] = TAI | NANO | SETOFFSET | TICK;
+        w[6] = 37;
+        w[9] = -1;
+        w[10] = 250_000_000;
+        w[11] = 11000;
+        assert_eq!(clock.update(&mut w, false, NS, 31, identity), Err(-1));
+        let delta = clock.update(&mut w, true, NS, 31, |t| t + 2 * NS).unwrap();
+        assert_eq!(delta, Some(1_250_000_000));
+        assert_eq!([w[9], w[10], w[20]], [2, 250_000_000, 37]);
+        assert_eq!(w[5] & STA_NANO, STA_NANO);
+        assert_eq!(clock.time(2 * NS), NS + 1_100_000_000);
+        w[0] = TAI | SETOFFSET | MICRO;
+        w[6] = 12;
+        w[10] = 1_000_000;
+        assert_eq!(clock.update(&mut w, true, 2 * NS, 31, identity), Err(-22));
+        assert_eq!(clock.tai, 37);
+        assert!(clock.nano);
+        w[0] = MICRO | SETOFFSET;
+        w[9] = 0;
+        w[10] = 500;
+        assert_eq!(
+            clock.update(&mut w, true, 2 * NS, 31, identity),
+            Ok(Some(500_000))
+        );
+        assert_eq!([w[9], w[10], w[20]], [2, 100_500, 37]);
     }
 
     #[test]
@@ -306,7 +396,7 @@ mod tests {
             (TICK, 11_001, true, -22),
             (0x8000, 0, true, -22),
             (0x8002, 0, true, -22),
-            (0x100, 0, true, -95),
+            (0x200, 0, true, -95),
         ] {
             let mut words = [0; WORDS];
             words[0] = mode;

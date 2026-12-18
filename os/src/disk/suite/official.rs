@@ -18,6 +18,15 @@ fn ltp_scratch_available() -> bool {
     open_block(block::Unit::Auxiliary, 0).is_ok_and(|mut disk| ltp_device::blank_scratch(&mut disk))
 }
 
+// Diagnostic builds give every supervised job the same longer interval.
+// No filename checks, changes to guest clocks or extension to the group.
+#[cfg(feature = "ltp-target-timeout")]
+const LTP_JOB_SECONDS: u64 = if cfg!(feature = "ltp-long-waits") {
+    95
+} else {
+    12
+};
+
 pub(crate) struct Script {
     cwd: &'static str,
     group: String,
@@ -159,7 +168,11 @@ pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outc
             // Each shell job gets the same base interval. Bounded scheduler
             // idle credit never changes the independent whole-script deadline.
             #[cfg(feature = "ltp-target-timeout")]
-            target_seconds: if script.group == "ltp" { 12 } else { 0 },
+            target_seconds: if script.group == "ltp" {
+                LTP_JOB_SECONDS
+            } else {
+                0
+            },
             // A stalled script must release the guest for the next group.
             user_timeout_ms: match script.group.as_str() {
                 // Whole-script limits include all children (all eight iozone commands,

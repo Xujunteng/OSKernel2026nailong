@@ -29,9 +29,9 @@ mod user_buffer;
 
 pub use address::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
 use address::{StepByOne, VPNRange};
-#[cfg(feature = "disk-suite")]
-pub(crate) use frame_allocator::frame_memory;
 pub use frame_allocator::{FrameTracker, frame_alloc};
+#[cfg(feature = "disk-suite")]
+pub(crate) use frame_allocator::{frame_memory, select_exec_text};
 pub use memory_set::remap_test;
 pub use memory_set::{KERNEL_SPACE, MapPermission, MemorySet, TaskAddressSpace};
 pub use page_table::PageTableEntry;
@@ -57,6 +57,27 @@ pub(crate) fn copy_core_stack(token: usize, address: usize, output: &mut [u8]) -
     let pte = PageTable::from_token(token).translate(VirtAddr::from(address).floor())?;
     let writable = pte.writable() || pte.private_write_allowed();
     Some(4 | (u32::from(writable) << 1) | u32::from(pte.executable()))
+}
+
+/// Direct file I/O must not resolve deferred file pages or write faults
+/// under a borrow of the file cache. Inspect permissions without changing PTEs.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn resident_user_buffer(
+    token: usize,
+    start: usize,
+    len: usize,
+    access: UserAccess,
+) -> bool {
+    let Some(end) = user_buffer::user_buffer_end(start, len) else {
+        return false;
+    };
+    let table = PageTable::from_token(token);
+    let page = crate::config::PAGE_SIZE;
+    (start & !(page - 1)..end).step_by(page).all(|addr| {
+        table
+            .translate(VirtAddr::from(addr).floor())
+            .is_some_and(|pte| access.allows(pte.flags().bits()))
+    })
 }
 
 #[cfg(feature = "disk-suite")]

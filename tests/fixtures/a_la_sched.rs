@@ -65,19 +65,36 @@ global_asm!(
     ".global start_fifo_worker",
     "start_fifo_worker:",
     "move $t0, $a0",
+    "move $t3, $a2",
+    "move $t4, $a3",
+    "move $a2, $zero",
+    "move $a3, $zero",
     "li.w $a0, 0x10f00",
     "li.w $a7, 220",
     "syscall 0",
     "bnez $a0, 1f",
     "beqz $t0, 2f",
     "li.w $t1, 1",
-    "0: amadd_db.w $t2, $t1, $t0",
+    // A tight identity loop must stay preemptible. Stop advancing the
+    // counter on any PID/PPID/TID mix-up so the parent detects it.
+    "0: li.w $a7, 172",
+    "syscall 0",
+    "bne $a0, $t3, 2f",
+    "li.w $a7, 173",
+    "syscall 0",
+    "bne $a0, $t4, 2f",
+    "li.w $a7, 178",
+    "syscall 0",
+    "beq $a0, $t3, 2f",
+    "blez $a0, 2f",
+    "amadd_db.w $t2, $t1, $t0",
     "b 0b",
     "1: ret",
     "2: b 2b",
 );
 unsafe extern "C" {
-    fn start_fifo_worker(counter: usize, child_stack: usize) -> isize;
+    fn start_fifo_worker(counter: usize, child_stack: usize, leader: usize, parent: usize)
+    -> isize;
 }
 
 fn monotonic_ns() -> u64 {
@@ -142,6 +159,7 @@ impl RotationCounters {
 
 fn check_ordinary_rotation(counters: &RotationCounters, with_local_worker: bool) {
     check(set(0, 50, 1) == 0, 57); // The two forked children start as SCHED_OTHER.
+    let parent = call(172, [0; 6]) as usize;
     let mut pids = [0; 3];
     for index in 0..2 {
         pids[index] = fork();
@@ -158,7 +176,11 @@ fn check_ordinary_rotation(counters: &RotationCounters, with_local_worker: bool)
             let stack = call(222, [0, 4096, 3, 0x22, usize::MAX, 0]);
             check(stack > 0, 70);
             let counter = &counters.progress[3] as *const AtomicU32 as usize;
-            let worker = unsafe { start_fifo_worker(counter, stack as usize + 4096) };
+            let leader = call(178, [0; 6]) as usize;
+            check(call(172, [0; 6]) as usize == leader, 74);
+            check(call(173, [0; 6]) as usize == parent, 75);
+            let worker =
+                unsafe { start_fifo_worker(counter, stack as usize + 4096, leader, parent) };
             check(worker > 0 && set(worker as usize, 0, 0) == 0, 71);
             get(worker as usize, 0, 72);
         }
@@ -323,7 +345,7 @@ extern "C" fn _start() -> ! {
     if leader == 0 {
         let stack = call(222, [0, 4096, 3, 0x22, usize::MAX, 0]);
         check(stack > 0, 40);
-        let tid = unsafe { start_fifo_worker(0, stack as usize + 4096) };
+        let tid = unsafe { start_fifo_worker(0, stack as usize + 4096, 0, 0) };
         check(tid > 0, 41);
         unsafe { ptr::write_volatile(word, tid as u32) };
         check(set(parent, 50, 0) == 0, 47);

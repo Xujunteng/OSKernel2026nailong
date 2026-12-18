@@ -143,6 +143,8 @@ pub(super) fn metadata(inode: u32) -> Option<Metadata> {
 
 #[derive(Clone, Copy)]
 struct LoopSlot {
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    scratch: super::job_tmp::Scratch,
     backing: Option<u32>,
     offset: u64,
     sizelimit: u64,
@@ -153,6 +155,8 @@ struct LoopSlot {
 
 impl LoopSlot {
     const EMPTY: Self = Self {
+        #[cfg(any(test, feature = "ltp-job-groups"))]
+        scratch: super::job_tmp::Scratch::Inactive,
         backing: None,
         offset: 0,
         sizelimit: 0,
@@ -224,7 +228,7 @@ impl LoopDevices {
         Some(self.slots[idx].effective_size(ram))
     }
 
-    pub(super) fn disk<'a>(&self, device: u32, ram: &'a RamStorage) -> Result<LoopDisk<'a>> {
+    pub(super) fn disk(&self, device: u32, ram: &'static RamStorage) -> Result<LoopDisk> {
         let idx = loop_index(device).ok_or(ENXIO)?;
         let slot = self.slots[idx];
         let inode = slot.backing.ok_or(ENXIO)?;
@@ -253,8 +257,8 @@ impl LoopDevices {
     }
 }
 
-pub(super) struct LoopDisk<'a> {
-    ram: &'a RamStorage,
+pub(super) struct LoopDisk {
+    ram: &'static RamStorage,
     idx: usize,
     inode: u32,
     offset: u64,
@@ -262,7 +266,17 @@ pub(super) struct LoopDisk<'a> {
     writable: bool,
 }
 
-impl ext4::ReadAt for LoopDisk<'_> {
+impl LoopDisk {
+    pub(super) fn file_cache(&self) -> ram::LoopCache {
+        ram::LoopCache {
+            ram: self.ram,
+            index: self.idx,
+            backing: self.inode,
+        }
+    }
+}
+
+impl ext4::ReadAt for LoopDisk {
     fn size_bytes(&self) -> u64 {
         self.size
     }
@@ -304,10 +318,14 @@ impl ext4::ReadAt for LoopDisk<'_> {
         {
             return Err(ext4::Error::Io);
         }
-        self.ram
-            .borrow_mut()
-            .write_sparse(self.inode, self.offset + byte_offset, data)
-            .map_err(|_| ext4::Error::Io)?;
+        let mut ram = self.ram.borrow_mut();
+        let saved = ram.set_current_memcg(0);
+        ram.invalidate_loop_aliases(self.inode, Some(self.idx));
+        let result = ram.write_sparse(self.inode, self.offset + byte_offset, data);
+        ram.set_current_memcg(saved);
+        if result != Ok(data.len()) {
+            return Err(ext4::Error::Io);
+        }
         record_write(self.idx, 1);
         Ok(())
     }
@@ -372,13 +390,14 @@ impl FileState {
                 let Some(backing) = self.loops.slots[idx].backing else {
                     return Err(ENXIO);
                 };
-                if self.blocks.mounted == Some(dev) {
+                if self.blocks.overlaps_mount(dev) {
                     self.loops.slots[idx].flags |= LO_FLAGS_AUTOCLEAR;
                     return Ok(0);
                 }
                 self.loops.slots[idx] = LoopSlot::EMPTY;
                 clear_stats(idx);
                 self.collect(backing);
+                self.reap_detached();
                 Ok(0)
             }
             LOOP_GET_STATUS64 => {
@@ -421,9 +440,7 @@ impl FileState {
                 Ok(0)
             }
             LOOP_SET_STATUS => {
-                if self.loops.slots[idx].backing.is_none() {
-                    return Err(ENXIO);
-                }
+                let backing = self.loops.slots[idx].backing.ok_or(ENXIO)?;
                 let mut buf = [0u8; 160];
                 U::load(arg, &mut buf)?;
                 let offset = i32::from_le_bytes(buf[20..24].try_into().unwrap());
@@ -432,6 +449,7 @@ impl FileState {
                 }
                 let flags = u32::from_le_bytes(buf[32..36].try_into().unwrap());
                 let ro = self.loops.slots[idx].flags & LO_FLAGS_READ_ONLY;
+                self.ram.borrow_mut().invalidate_loop_aliases(backing, None);
                 self.loops.slots[idx].offset = offset as u64;
                 self.loops.slots[idx].flags = ro | (flags & !LO_FLAGS_READ_ONLY);
                 copy_name(
@@ -501,6 +519,9 @@ impl FileState {
         let sizelimit = u64::from_le_bytes(buf[32..40].try_into().unwrap());
         let flags = u32::from_le_bytes(buf[52..56].try_into().unwrap());
         let ro = self.loops.slots[idx].flags & LO_FLAGS_READ_ONLY;
+        if let Some(backing) = self.loops.slots[idx].backing {
+            self.ram.borrow_mut().invalidate_loop_aliases(backing, None);
+        }
         self.loops.slots[idx].offset = offset;
         self.loops.slots[idx].sizelimit = sizelimit;
         self.loops.slots[idx].flags = ro | (flags & !LO_FLAGS_READ_ONLY);
@@ -531,7 +552,7 @@ impl FileState {
         let Object::Node(inode) = file.object else {
             return Err(EINVAL);
         };
-        if inode < FIRST_INODE {
+        if inode < FIRST_INODE || self.is_cgroup(inode) {
             return Err(EINVAL);
         }
         let meta = self.ram.borrow().metadata(inode)?;
@@ -540,6 +561,15 @@ impl FileState {
         }
         let ro = (file.flags & 3) == 0;
         let mut slot = LoopSlot {
+            #[cfg(any(test, feature = "ltp-job-groups"))]
+            scratch: match self.processes[self.active].scratch {
+                tmp @ super::job_tmp::Scratch::Directory { root, .. }
+                    if self.ram.borrow().in_subtree(root, inode) =>
+                {
+                    tmp
+                }
+                _ => super::job_tmp::Scratch::Inactive,
+            },
             backing: Some(inode),
             offset: 0,
             sizelimit: 0,
@@ -627,9 +657,12 @@ impl FileState {
             let off = slot.offset + position + done as u64;
             let step = if write {
                 U::load(addr, &mut buf[..chunk]).and_then(|()| {
-                    self.ram
-                        .borrow_mut()
-                        .write_sparse(inode, off, &buf[..chunk])
+                    let mut ram = self.ram.borrow_mut();
+                    let saved = ram.set_current_memcg(0);
+                    ram.invalidate_loop_aliases(inode, None);
+                    let res = ram.write_sparse(inode, off, &buf[..chunk]);
+                    ram.set_current_memcg(saved);
+                    res
                 })
             } else {
                 self.ram
@@ -653,8 +686,36 @@ impl FileState {
         Ok(done)
     }
 
+    // Never arm autoclear at initial bind: mkfs may close and reopen the fd.
+    // Request teardown only when the entire owning job has exited.
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    pub(super) fn retire_scratch_loops(&mut self, owner: super::job_tmp::Scratch, root: u32) {
+        for idx in 0..COUNT {
+            let slot = self.loops.slots[idx];
+            if slot.scratch != owner {
+                continue;
+            }
+            let Some(inode) = slot.backing else { continue };
+            if !self.ram.borrow().in_subtree(root, inode) {
+                continue;
+            }
+            let dev = FIRST + idx as u32;
+            if self.blocks.overlaps_mount(dev)
+                || self.files[..self.open_end]
+                    .iter()
+                    .flatten()
+                    .any(|file| file.device == Some(dev))
+            {
+                continue;
+            }
+            self.loops.slots[idx] = LoopSlot::EMPTY;
+            clear_stats(idx);
+            self.collect(inode);
+        }
+    }
+
     pub(super) fn maybe_autoclear_loop(&mut self, dev: u32) {
-        if !is_loop(dev) || self.blocks.mounted == Some(dev) {
+        if !is_loop(dev) || self.blocks.overlaps_mount(dev) {
             return;
         }
         if self
@@ -667,6 +728,7 @@ impl FileState {
         }
         if let Some(backing) = self.loops.autoclear(dev) {
             self.collect(backing);
+            self.reap_detached();
         }
     }
 }

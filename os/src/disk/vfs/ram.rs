@@ -6,6 +6,11 @@ use alloc::vec::Vec;
 use core::cell::{Ref, RefCell, RefMut, UnsafeCell};
 use core::ops::Range;
 
+#[path = "ram/loop_cache.rs"]
+mod loop_cache;
+pub(super) use loop_cache::LoopCache;
+use loop_cache::LoopPages;
+
 pub(super) const BLOCK: usize = 4096;
 pub(super) const F_SEAL_SEAL: u32 = 0x0001;
 pub(super) const F_SEAL_SHRINK: u32 = 0x0002;
@@ -44,7 +49,17 @@ pub(super) enum FallocateMode {
     InsertRange,
 }
 // Bound resident data and pinned disk pages independently of logical file size.
-const PAGE_COUNT: usize = (40 << 20) / BLOCK;
+const BASE_PAGES: usize = (40 << 20) / BLOCK;
+const PAGE_COUNT: usize = if cfg!(any(target_arch = "riscv64", target_arch = "loongarch64")) {
+    (128 << 20) / BLOCK
+} else {
+    BASE_PAGES
+};
+// A full writable filesystem must not starve the kernel's IPC paths.
+// Keep one default pipe's worth of kernel storage shared by all queues,
+// outside file capacity, mmap pins, memcg file charges and resize limits.
+const PIPE_RESERVE: usize = u16::BITS as usize;
+const _: () = assert!(PAGE_COUNT + PIPE_RESERVE <= u16::MAX as usize);
 const MAX_FILE_SIZE: usize = i64::MAX as usize;
 // Keep enough writable RAM/tmpfs inodes for BusyBox, /etc, tmpfs mounts,
 // OverlayFS trees, and tests opening up to RLIMIT_NOFILE distinct files.
@@ -54,12 +69,12 @@ const MAX_MOUNT_LIMITS: usize = 8;
 const ENOSPC: isize = -28;
 const EFBIG: isize = -27;
 
-// LA uses its reserved low RAM for file PTEs. RV keeps the original
-// eight MiB of RAM backing and borrows frames only beyond that footprint.
+// Keep both existing static footprints. Additional pages use the RV frame
+// allocator or LA's validated high RAM, only as they become resident.
 const RESERVED_PAGES: usize = if cfg!(target_arch = "riscv64") {
     (8 << 20) / BLOCK
 } else {
-    PAGE_COUNT
+    BASE_PAGES
 };
 
 #[repr(C, align(4096))]
@@ -67,16 +82,22 @@ struct Block(UnsafeCell<[u8; BLOCK]>);
 
 pub(crate) struct FilePages {
     reserved: [Block; RESERVED_PAGES],
+    pipe_reserve: [Block; PIPE_RESERVE],
     #[cfg(target_arch = "riscv64")]
     extra: [Option<crate::mm::FrameTracker>; PAGE_COUNT - RESERVED_PAGES],
+    #[cfg(target_arch = "loongarch64")]
+    extra: [usize; PAGE_COUNT - RESERVED_PAGES],
 }
 
 impl FilePages {
     pub(crate) const fn new() -> Self {
         Self {
             reserved: [const { Block(UnsafeCell::new([0; BLOCK])) }; RESERVED_PAGES],
+            pipe_reserve: [const { Block(UnsafeCell::new([0; BLOCK])) }; PIPE_RESERVE],
             #[cfg(target_arch = "riscv64")]
             extra: [const { None }; PAGE_COUNT - RESERVED_PAGES],
+            #[cfg(target_arch = "loongarch64")]
+            extra: [0; PAGE_COUNT - RESERVED_PAGES],
         }
     }
 
@@ -88,7 +109,11 @@ impl FilePages {
             const VM_RESERVE: usize = (32 << 20) / BLOCK;
             crate::mm::frame_memory().free.saturating_sub(VM_RESERVE)
         }
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "loongarch64")]
+        {
+            crate::la_user_cpu::image_pool::available_file_pages()
+        }
+        #[cfg(not(any(target_arch = "loongarch64", target_arch = "riscv64")))]
         0
     }
 
@@ -101,6 +126,11 @@ impl FilePages {
             self.extra[slot - RESERVED_PAGES] = Some(crate::mm::frame_alloc().ok_or(ENOSPC)?);
             return Ok(());
         }
+        #[cfg(target_arch = "loongarch64")]
+        if slot >= RESERVED_PAGES {
+            let address = crate::la_user_cpu::image_pool::borrow_file_page().ok_or(ENOSPC)?;
+            self.extra[slot - RESERVED_PAGES] = address;
+        }
         if clear {
             self.edit(slot, |bytes| bytes.fill(0));
         }
@@ -112,6 +142,12 @@ impl FilePages {
         if _slot >= RESERVED_PAGES {
             drop(self.extra[_slot - RESERVED_PAGES].take());
         }
+        #[cfg(target_arch = "loongarch64")]
+        if _slot >= RESERVED_PAGES {
+            let address = core::mem::take(&mut self.extra[_slot - RESERVED_PAGES]);
+            // SAFETY: a slot is freed only after retiring its final mapping pin.
+            unsafe { crate::la_user_cpu::image_pool::return_file_page(address) };
+        }
     }
 
     fn pointer(&self, slot: usize) -> *mut [u8; BLOCK] {
@@ -121,6 +157,12 @@ impl FilePages {
                 .as_ref()
                 .expect("live file frame");
             let address = crate::mm::PhysAddr::from(frame.ppn).0;
+            return core::ptr::with_exposed_provenance_mut(address);
+        }
+        #[cfg(target_arch = "loongarch64")]
+        if slot >= RESERVED_PAGES {
+            let address = self.extra[slot - RESERVED_PAGES];
+            debug_assert_ne!(address, 0);
             return core::ptr::with_exposed_provenance_mut(address);
         }
         self.reserved[slot].0.get()
@@ -146,12 +188,14 @@ enum Owner {
 struct Slot {
     owner: Owner,
     pins: u32,
+    memcg: u32,
 }
 
 impl Slot {
     const FREE: Self = Self {
         owner: Owner::Free,
         pins: 0,
+        memcg: 0,
     };
 }
 
@@ -167,6 +211,11 @@ struct PagePool {
     first_free: usize,
     used: usize,
     disk: Vec<DiskPage>,
+    clean: [LoopPages; super::loopdev::COUNT],
+    cache_enabled: bool,
+    pipe_used: u16,
+    current_memcg: u32,
+    memcg_pages: Vec<(u32, usize)>,
 }
 
 impl PagePool {
@@ -177,6 +226,39 @@ impl PagePool {
             first_free: 0,
             used: 0,
             disk: Vec::new(),
+            clean: [const { LoopPages::EMPTY }; super::loopdev::COUNT],
+            cache_enabled: false,
+            pipe_used: 0,
+            current_memcg: 0,
+            memcg_pages: Vec::new(),
+        }
+    }
+
+    fn charge_memcg(&mut self, dir: u32) -> u32 {
+        if dir == 0 {
+            return 0;
+        }
+        if let Some((_, count)) = self.memcg_pages.iter_mut().find(|(d, _)| *d == dir) {
+            *count += 1;
+            return dir;
+        }
+        if self.memcg_pages.try_reserve(1).is_err() {
+            return 0;
+        }
+        self.memcg_pages.push((dir, 1));
+        dir
+    }
+
+    fn uncharge_memcg(&mut self, dir: u32) {
+        if dir == 0 {
+            return;
+        }
+        if let Some(pos) = self.memcg_pages.iter().position(|(d, _)| *d == dir) {
+            if self.memcg_pages[pos].1 <= 1 {
+                self.memcg_pages.swap_remove(pos);
+            } else {
+                self.memcg_pages[pos].1 -= 1;
+            }
         }
     }
 
@@ -192,10 +274,21 @@ impl PagePool {
 
     fn available(&self) -> usize {
         let reserved = self.reserved_free();
-        reserved + (PAGE_COUNT - self.used - reserved).min(self.backing.available_extra())
+        reserved
+            + (PAGE_COUNT - self.used - reserved).min(self.backing.available_extra())
+            + self.clean_count()
     }
 
     fn allocate_kind(&mut self, clear: bool, owner: Owner) -> Result<u16> {
+        loop {
+            match self.try_allocate(clear, owner) {
+                Err(ENOSPC) if self.reclaim_one() => continue,
+                result => return result,
+            }
+        }
+    }
+
+    fn try_allocate(&mut self, clear: bool, owner: Owner) -> Result<u16> {
         let relative = self.slots[self.first_free..]
             .iter()
             .position(|slot| slot.owner == Owner::Free)
@@ -204,7 +297,13 @@ impl PagePool {
         self.backing.allocate(index, clear)?;
         self.first_free = index + 1;
         self.used += 1;
+        let memcg = if matches!(owner, Owner::File | Owner::Disk) {
+            self.charge_memcg(self.current_memcg)
+        } else {
+            0
+        };
         self.slots[index].owner = owner;
+        self.slots[index].memcg = memcg;
         Ok(index as u16)
     }
 
@@ -214,6 +313,8 @@ impl PagePool {
 
     fn free(&mut self, slot: u16) {
         let index = usize::from(slot);
+        let memcg = self.slots[index].memcg;
+        self.uncharge_memcg(memcg);
         self.slots[index] = Slot::FREE;
         self.first_free = self.first_free.min(index);
         self.used -= 1;
@@ -239,6 +340,11 @@ impl PagePool {
         self.first_free = 0;
         self.used = 0;
         self.disk.clear();
+        self.clean = [const { LoopPages::EMPTY }; super::loopdev::COUNT];
+        self.cache_enabled = false;
+        self.pipe_used = 0;
+        self.current_memcg = 0;
+        self.memcg_pages.clear();
     }
 
     fn edit<T>(&self, slot: u16, f: impl FnOnce(&mut [u8; BLOCK]) -> T) -> T {
@@ -337,6 +443,8 @@ fn dentry_bucket(parent: u32, name: &[u8]) -> usize {
 }
 
 struct Node {
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    scratch_origin: Option<(u32, u32)>,
     live: bool,
     linkable: bool,
     is_memfd: bool,
@@ -365,6 +473,8 @@ struct Node {
 
 impl Node {
     const EMPTY: Self = Self {
+        #[cfg(any(test, feature = "ltp-job-groups"))]
+        scratch_origin: None,
         live: false,
         linkable: false,
         is_memfd: false,
@@ -661,13 +771,86 @@ impl Ram {
         Ok(self.get(inode)?.generation)
     }
 
+    pub(super) fn set_current_memcg(&mut self, dir: u32) -> u32 {
+        core::mem::replace(&mut self.pool.current_memcg, dir)
+    }
+
+    pub(super) fn reparent_memcg(&mut self, from: u32, to: u32) {
+        if from == 0 || from == to {
+            return;
+        }
+        let Some(pos) = self.pool.memcg_pages.iter().position(|(d, _)| *d == from) else {
+            return;
+        };
+        let (_, moved) = self.pool.memcg_pages.swap_remove(pos);
+        let mut target = to;
+        if target != 0 {
+            if let Some((_, count)) = self.pool.memcg_pages.iter_mut().find(|(d, _)| *d == target) {
+                *count += moved;
+            } else if self.pool.memcg_pages.try_reserve(1).is_ok() {
+                self.pool.memcg_pages.push((target, moved));
+            } else {
+                target = 0;
+            }
+        }
+        for slot in &mut self.pool.slots {
+            if slot.memcg == from {
+                slot.memcg = target;
+            }
+        }
+        if self.pool.current_memcg == from {
+            self.pool.current_memcg = target;
+        }
+    }
+
+    pub(super) fn set_loop_cache_enabled(&mut self, enabled: bool) {
+        self.pool.cache_enabled = enabled;
+    }
+
+    pub(super) fn clear_memcg(&mut self) {
+        for index in 0..self.pool.clean.len() {
+            self.pool.discard_loop(index);
+        }
+        self.pool.cache_enabled = false;
+        if !self.pool.memcg_pages.is_empty() {
+            for slot in &mut self.pool.slots {
+                slot.memcg = 0;
+            }
+            self.pool.memcg_pages.clear();
+        }
+        self.pool.current_memcg = 0;
+    }
+
+    pub(super) fn memcg_bytes(&self, dir: u32, inside: impl Fn(u32) -> bool) -> (usize, usize) {
+        let mut direct = 0usize;
+        let mut total = 0usize;
+        for &(owner, pages) in &self.pool.memcg_pages {
+            if inside(owner) {
+                let bytes = pages.saturating_mul(BLOCK);
+                total = total.saturating_add(bytes);
+                if owner == dir {
+                    direct = direct.saturating_add(bytes);
+                }
+            }
+        }
+        (direct, total)
+    }
+
     pub(super) fn memory(&self) -> super::memory::MemoryPages {
         let used = self.pool.used;
+        // The RV VM already counts loans. On LA this is the only place
+        // accounting for the shared high bank. Do not count borrowed slots
+        // again, or mistake the VFS slot cap for the physical RAM limit.
+        let (total, free) = (RESERVED_PAGES, self.pool.reserved_free());
+        #[cfg(target_arch = "loongarch64")]
+        let (total, free) = {
+            let (pages, available) = crate::la_user_cpu::image_pool::high_ram_pages();
+            (total + pages, free + available)
+        };
         super::memory::MemoryPages {
-            // Frames borrowed from RV are already included in its VM provider.
-            total: RESERVED_PAGES,
-            free: self.pool.reserved_free(),
-            shared: used - self.pool.disk.len(),
+            total,
+            free,
+            shared: used - self.pool.disk.len() - self.pool.clean_count(),
             cached: used,
         }
     }
@@ -758,8 +941,12 @@ impl Ram {
             .enumerate()
             .skip(start)
             .map(|(index, node)| (index, Self::inode(index), node.mode, &node.location));
-        let aliases = self
-            .aliases
+        let alias_slice = if self.alias_count == 0 {
+            &[][..]
+        } else {
+            &self.aliases[..]
+        };
+        let aliases = alias_slice
             .iter()
             .enumerate()
             .skip(start.saturating_sub(SLOTS))
@@ -796,6 +983,25 @@ impl Ram {
         self.adjust_parent_counts(parent, 1, i32::from(mode & 0xf000 == 0x4000));
         self.touch_times(parent, true, true, now);
         Ok(Self::inode(index))
+    }
+
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    pub(super) fn stamp_scratch(&mut self, inode: u32, root: u32, generation: u32) {
+        if self.in_subtree(root, inode)
+            && self.node_generation(root) == Ok(generation)
+            && let Ok(index) = Self::index(inode)
+        {
+            self.nodes[index].scratch_origin = Some((root, generation));
+        }
+    }
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    pub(super) fn owned_scratch(&self, inode: u32, root: u32, generation: u32) -> bool {
+        self.get(inode).is_ok_and(|n| {
+            n.scratch_origin == Some((root, generation))
+                && n.links == 1
+                && n.mappings == 0
+                && n.fs_flags == 0
+        })
     }
 
     pub(super) fn initialize_owner(&mut self, inode: u32, uid: u32, gid: u32) {
@@ -1225,15 +1431,36 @@ impl Ram {
     }
 
     pub(super) fn alloc_pipe_page(&mut self) -> Result<u16> {
-        self.pool.allocate_kind(false, Owner::Pipe)
+        match self.pool.allocate_kind(false, Owner::Pipe) {
+            Err(ENOSPC) if self.pool.pipe_used != u16::MAX => {
+                let index = self.pool.pipe_used.trailing_ones() as usize;
+                self.pool.pipe_used |= 1 << index;
+                Ok((PAGE_COUNT + index) as u16)
+            }
+            other => other,
+        }
     }
 
     pub(super) fn free_pipe_page(&mut self, slot: u16) {
-        self.pool.free(slot);
+        if let Some(index) = usize::from(slot).checked_sub(PAGE_COUNT) {
+            debug_assert_ne!(self.pool.pipe_used & (1 << index), 0);
+            self.pool.pipe_used &= !(1 << index);
+        } else {
+            self.pool.free(slot);
+        }
     }
 
     pub(super) fn edit_pipe_page<T>(&self, slot: u16, f: impl FnOnce(&mut [u8; BLOCK]) -> T) -> T {
-        self.pool.edit(slot, f)
+        if let Some(index) = usize::from(slot).checked_sub(PAGE_COUNT) {
+            debug_assert_ne!(self.pool.pipe_used & (1 << index), 0);
+            // SAFETY: just like FilePages::edit, the VFS serializes queue
+            // access. The page belongs to one live queue, is never mapped,
+            // and only bytes covered by the committed count can be read.
+            let page = self.pool.backing.pipe_reserve[index].0.get();
+            unsafe { f(&mut *page) }
+        } else {
+            self.pool.edit(slot, f)
+        }
     }
 
     pub(super) fn pipe_available_pages(&self) -> usize {
@@ -1328,6 +1555,26 @@ impl Ram {
             node.times[2] = now;
         }
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "ltp-job-groups"))]
+    pub(super) fn in_subtree(&self, root: u32, mut inode: u32) -> bool {
+        for _ in 0..SLOTS {
+            if root == inode {
+                return true;
+            }
+            if inode < FIRST_INODE {
+                return false;
+            }
+            let Ok(p) = self.parent(inode) else {
+                return false;
+            };
+            if p == inode {
+                return false;
+            }
+            inode = p;
+        }
+        false
     }
 
     pub(super) fn parent(&self, inode: u32) -> Result<u32> {
@@ -1702,16 +1949,24 @@ impl Ram {
         if len == 0 {
             return Ok(0);
         }
+        Self::read_pages(&self.pool, node, offset, &mut output[..len]);
+        Ok(len)
+    }
+
+    // The caller clips the range at EOF. A missing page reads as zero even
+    // when the destination already contains data.
+    fn read_pages(pool: &PagePool, node: &Node, offset: usize, output: &mut [u8]) {
+        let len = output.len();
         let within = offset % BLOCK;
         if len <= BLOCK - within {
             if let Some(slot) = node.page(offset / BLOCK) {
-                self.pool.edit(slot, |data| {
-                    output[..len].copy_from_slice(&data[within..within + len])
+                pool.edit(slot, |data| {
+                    output.copy_from_slice(&data[within..within + len])
                 });
             } else {
-                output[..len].fill(0);
+                output.fill(0);
             }
-            return Ok(len);
+            return;
         }
         let mut done = 0;
         let mut hint = offset / BLOCK;
@@ -1721,7 +1976,7 @@ impl Ram {
             let count = (BLOCK - within).min(len - done);
             let bytes = &mut output[done..done + count];
             if let Some(slot) = node.page_with_hint(position / BLOCK, &mut hint) {
-                self.pool.edit(slot, |data| {
+                pool.edit(slot, |data| {
                     bytes.copy_from_slice(&data[within..within + count])
                 });
             } else {
@@ -1729,12 +1984,90 @@ impl Ram {
             }
             done += count;
         }
-        Ok(len)
+    }
+
+    /// Copy directly between distinct RAM inodes. None leaves the request
+    /// untouched for the buffered path, including its per-page grow-seal
+    /// checks and accounting for logically reserved sparse images.
+    pub(super) fn try_copy_range(
+        &mut self,
+        source: u32,
+        read: u64,
+        target: u32,
+        write: u64,
+        len: usize,
+    ) -> Result<Option<usize>> {
+        let dst = self.get(target)?;
+        if source == target || dst.logical_reserved_pages != 0 || dst.seals & F_SEAL_GROW != 0 {
+            return Ok(None);
+        }
+        let read = usize::try_from(read).map_err(|_| EINVAL)?;
+        let len = len.min(self.get(source)?.size.saturating_sub(read));
+        if len == 0 {
+            return Ok(Some(0));
+        }
+        self.write_preflight(target, write, len, false)?;
+        let write = usize::try_from(write).map_err(|_| EFBIG)?;
+        if len > MAX_FILE_SIZE.saturating_sub(write) {
+            return Err(EFBIG);
+        }
+
+        // No other writer can run during this borrow. Charge only new pages,
+        // so an overwrite still succeeds on a full mount.
+        // A dense prefix through the last page cannot require allocation.
+        let last = (write + len - 1) / BLOCK;
+        let mut quota = self
+            .mount_limit(dst.mount)
+            .filter(|_| dst.pages.get(last).is_none_or(|page| page.logical != last))
+            .map(|limit| limit.saturating_sub(self.mount_blocks(dst.mount)))
+            .unwrap_or(usize::MAX);
+        self.pool.invalidate_backing(target, None);
+        let [src, dst] = self
+            .nodes
+            .get_disjoint_mut([Self::index(source)?, Self::index(target)?])
+            .map_err(|_| EINVAL)?;
+        let mut done = 0;
+        while done < len {
+            let pos = write + done;
+            let logical = pos / BLOCK;
+            let within = pos % BLOCK;
+            let count = (BLOCK - within).min(len - done);
+            let before = dst.pages.len();
+            let page = if quota == 0 && dst.page(logical).is_none() {
+                Err(ENOSPC)
+            } else {
+                dst.ensure_page(&mut self.pool, logical, count != BLOCK)
+            };
+            let index = match page {
+                Ok(index) => index,
+                Err(_) if done != 0 => break,
+                Err(error) => return Err(error),
+            };
+            quota -= dst.pages.len() - before;
+            if done == 0 {
+                dst.zero_growth_gap(&self.pool, write);
+            }
+            // Live RAM inodes own disjoint slots. Fill the destination in
+            // place to keep existing shared mappings coherent, never alias
+            // the source page or publish uninitialized bytes.
+            let page = &mut dst.pages[index];
+            self.pool.edit(page.slot, |data| {
+                Self::read_pages(
+                    &self.pool,
+                    src,
+                    read + done,
+                    &mut data[within..within + count],
+                );
+            });
+            page.initialized = true;
+            done += count;
+        }
+        dst.size = dst.size.max(write + done);
+        Ok(Some(done))
     }
 
     /// Copy an unmapped file directly to userspace. A mapped file may alias
     /// the destination, so the caller must use its staging buffer for it.
-    #[cfg(any(target_arch = "riscv64", test))]
     pub(super) fn read_user<U: super::User>(
         &self,
         inode: u32,
@@ -1783,7 +2116,6 @@ impl Ram {
 
     /// Copy directly from userspace into an unmapped RAM file. Mapped files
     /// fall back to the staging buffer so overlapping mappings stay coherent.
-    #[cfg(any(target_arch = "riscv64", test))]
     pub(super) fn write_user<U: super::User>(
         &mut self,
         inode: u32,
@@ -1803,6 +2135,9 @@ impl Ram {
         if !node.live {
             return Err(ENOENT);
         }
+        if node.mode & 0o170000 == 0o040000 {
+            return Err(super::EISDIR);
+        }
         if node.fs_flags & FS_IMMUTABLE_FL != 0
             || node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
         {
@@ -1821,6 +2156,92 @@ impl Ram {
         let len = len.min(MAX_FILE_SIZE - offset);
         if node.seals & F_SEAL_GROW != 0 && offset.saturating_add(len) > node.size {
             return Err(EPERM);
+        }
+        self.pool.invalidate_backing(inode, None);
+        // Fast path for a single-page write from a single user page (e.g. 1 KiB
+        // or 4 KiB writes into an existing or newly extended RAM file).
+        let within = offset % BLOCK;
+        if len <= BLOCK - within
+            && len <= BLOCK - address % BLOCK
+            && address.checked_add(len).is_some()
+        {
+            let logical = offset / BLOCK;
+            let (page_idx, existed) = match node.page_index(logical) {
+                Ok(idx) => (idx, true),
+                Err(insert_idx) => {
+                    if mount_limit.is_some_and(|limit| mount_used >= limit) {
+                        return Err(ENOSPC);
+                    }
+                    node.pages.try_reserve(1).map_err(|_| ENOSPC)?;
+                    let slot = self.pool.allocate(len != BLOCK)?;
+                    node.pages.insert(
+                        insert_idx,
+                        PageEntry {
+                            logical,
+                            slot,
+                            initialized: false,
+                        },
+                    );
+                    (insert_idx, false)
+                }
+            };
+            if offset > node.size {
+                node.zero_growth_gap(&self.pool, offset);
+            }
+            let slot = node.pages[page_idx].slot;
+            if let Err(error) = self.pool.edit(slot, |page| {
+                U::load(address, &mut page[within..within + len])
+            }) {
+                if !existed {
+                    let removed = node.pages.remove(page_idx);
+                    self.pool.free(removed.slot);
+                }
+                return Err(error);
+            }
+            node.pages[page_idx].initialized = true;
+            node.size = node.size.max(offset + len);
+            return Ok(Some(len));
+        }
+        // No existing page or reservation can overlap a page-aligned
+        // append past the last recorded block. Publish only complete pages
+        // and release an uncommitted frame on a user fault.
+        if offset == node.size
+            && offset.is_multiple_of(BLOCK)
+            && address.is_multiple_of(BLOCK)
+            && len.is_multiple_of(BLOCK)
+            && node.pages.last().is_none_or(|e| e.logical < offset / BLOCK)
+        {
+            let mut done = 0;
+            while done < len {
+                let result = (|| {
+                    if mount_limit.is_some_and(|limit| mount_used >= limit) {
+                        return Err(ENOSPC);
+                    }
+                    let src = address.checked_add(done).ok_or(super::EFAULT)?;
+                    node.pages.try_reserve(1).map_err(|_| ENOSPC)?;
+                    let slot = self.pool.allocate(false)?;
+                    if let Err(error) = self.pool.edit(slot, |page| U::load(src, page)) {
+                        self.pool.free(slot);
+                        return Err(error);
+                    }
+                    node.pages.push(PageEntry {
+                        logical: (offset + done) / BLOCK,
+                        slot,
+                        initialized: true,
+                    });
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    if done == 0 {
+                        return Err(error);
+                    }
+                    break;
+                }
+                mount_used += 1;
+                done += BLOCK;
+            }
+            node.size += done;
+            return Ok(Some(done));
         }
         let mut done = 0;
         let mut gapped = offset <= node.size;
@@ -1883,7 +2304,9 @@ impl Ram {
                     let count = (page_end - done).min(BLOCK - src % BLOCK);
                     let off = within + (done - page_start);
                     if let Err(error) = U::load(src, &mut page[off..off + count]) {
-                        if !clear && done > page_start {
+                        // Only a newly allocated, uncleared page can contain
+                        // stale bytes. A short overwrite keeps the old suffix.
+                        if !existed && !clear && done > page_start {
                             page[off..].fill(0);
                         }
                         return Err(error);
@@ -1914,6 +2337,9 @@ impl Ram {
 
     pub(super) fn write(&mut self, inode: u32, offset: u64, input: &[u8]) -> Result<usize> {
         let index = Self::index(inode)?;
+        if !input.is_empty() {
+            self.pool.invalidate_backing(inode, None);
+        }
         if self.nodes[index].logical_reserved_pages != 0 {
             return self.write_sparse(inode, offset, input);
         }
@@ -2151,6 +2577,7 @@ impl Ram {
         let has_mount_limit = self.mount_limit(mount).is_some();
         let start = range.start as usize;
         let end = range.end as usize;
+        self.pool.invalidate_backing(inode, None);
         let mut missing_pages = 0usize;
         if matches!(
             mode,
@@ -2180,7 +2607,9 @@ impl Ram {
                     return Err(EPERM);
                 }
                 let page_range = start / BLOCK..end.div_ceil(BLOCK);
-                if !has_mount_limit && missing_pages > self.pool.available() {
+                // Large fallocate reservations keep their original logical
+                // allocation policy even on machines that can lend more RAM.
+                if !has_mount_limit && missing_pages > self.pool.available().min(BASE_PAGES) {
                     let target_logical = page_range
                         .end
                         .saturating_sub(node.pages.len())
@@ -2357,6 +2786,7 @@ impl Ram {
         if size > node.size && node.seals & F_SEAL_GROW != 0 {
             return Err(EPERM);
         }
+        self.pool.invalidate_backing(inode, None);
         let first = size.div_ceil(BLOCK);
         let invalidation = if size <= node.size {
             let first_removed = node.pages.partition_point(|page| page.logical < first);
@@ -2412,6 +2842,9 @@ impl Ram {
         if node.mapping_id == 0 {
             self.next_mapping_id = self.next_mapping_id.checked_add(1).ok_or(-12isize)?;
             node.mapping_id = self.next_mapping_id;
+        }
+        if may_write {
+            self.pool.invalidate_backing(inode, None);
         }
         node.mappings += 1;
         node.writable_mappings += usize::from(may_write);
@@ -2482,6 +2915,11 @@ impl Ram {
     pub(super) fn retain(&mut self, page: FilePage) {
         assert_eq!(self.generation, page.generation);
         self.pin(page.inode, page.slot);
+    }
+
+    pub(super) fn retired(&self, page: FilePage) -> bool {
+        self.generation == page.generation
+            && self.pool.slots[usize::from(page.slot)].owner == Owner::Retired
     }
 
     pub(super) fn release(&mut self, page: FilePage) -> Option<u32> {

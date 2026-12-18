@@ -17,6 +17,8 @@
 | os/src/mm/address.rs、frame_allocator.rs、memory_set.rs；sync/up.rs；task/pid.rs、processor.rs；trap/mod.rs | 当前Clippy的文档/contains/自动解引用/同型转换等兼容修正；schedule标为unsafe并明确调用前提；只允许上游教学构造器new_without_default风格，Rust warnings仍deny |
 | os/.cargo、os/Makefile、user/Makefile | 明确链接脚本与根入口；取消编译时自动安装工具；依赖锁定/离线；用户库include链接脚本使布局变化触发重建；保留原有user程序源码 |
 
+2026-12-18，B 在上述 ch5 的 `os/src/mm` 和 `os/src/task` 基础上调整 RV 的帧初始化、只读 ELF 整页复用、Sv39 批量页表遍历、派生与退出回收。新增的 [RV 隔离测试](scripts/test-b-exec-pages.sh) 使用团队自写的 [测试程序](tests/fixtures/b_exec_pages.c) 和现有系统调用头文件，无新增第三方依赖。
+
 各Rust/汇编/链接脚本文件头记录完整ch5提交及本次适配时间。逐文件原始哈希可用于对照原版；后续改动以Git diff为准，不伪称仍是原样源码。
 
 额外兼容修正：os/src/syscall/fs.rs按SBI legacy规范把usize::MAX（-1）识别为无输入，保留有效NUL，修复OpenSBI1.7下交互shell空闲时喷出0xff并分配失败。应用枚举只取.rs及main.rs目录，与Cargo自动发现一致。监督器/恢复显式固定入口和profile；混合运行工作流在同一make内串行，普通双架构all保持并行。以上均有实际失败回归与修复记录。
@@ -136,8 +138,18 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 
 同日，LA 继续使用原有 musl 1.2.5 源包和 MIT 许可。团队编写的 [clone 回调补丁](third_party/la-musl/linux-clone.patch) 经现有 CLONE_VM 汇编入口传递显式请求的线程标志和退出清零地址。仅允许同时具备 VM 与 SIGHAND 的线程，仍拒绝 CLONE_SETTLS。此类低层回调与调用者复用 TLS，不提供独立的 pthread 运行环境，应仅使用不依赖线程局部状态的操作。双架构内核新增的父进程归属和工作目录共享逻辑沿用仓库 GPL-3.0-only。使用 Codex 辅助实现及验证，未导入其他参赛队代码。
 
+2026-12-18，A 在 RV LP64D 补充解释器使用的同一份 musl 源包（`b76f37fd5625d038141b52184956fb4b7838e9a5`）上增加[调度查询补丁](third_party/musl-rv64/sched-queries.patch)。参考团队已有的 [LA 实现](third_party/la-musl/linux-scheduler.patch)，仅将 sched_getparam 与 sched_getscheduler 转发到 Linux 系统调用，沿用 musl 的 MIT 许可和 [COPYRIGHT](third_party/musl-rv64/COPYRIGHT)。保留归档摘要校验和只读原盘，不替换已有解释器。使用 Codex 辅助编写。
+
 2026-12-15，B 在上述 RV musl 源包（b76f37fd5625d038141b52184956fb4b7838e9a5）上增加 [epoll 参数检查](third_party/musl-rv64/epoll-size.patch)。LP64D 补充解释器在调用 epoll_create1 前对非正的 size 返回 EINVAL。沿用离线源包校验及 MIT 许可，未改测试盘文件。使用 Codex 辅助编写。
+
+2026-12-16，B 在 RV 的 b76f37fd5625d038141b52184956fb4b7838e9a5 和 LA 的 musl 1.2.5 源包上共用 [LP64 消息补丁](third_party/musl-message.patch)。补丁沿用 musl 的 MIT 许可，版权与条款见 [RV COPYRIGHT](third_party/musl-rv64/COPYRIGHT) 和 [LA COPYRIGHT](third_party/la-musl/COPYRIGHT)。离线构建仍校验原始归档。补充解释器用同进程 process_vm_readv 处理 recvmmsg 的两个填充字和 sendmsg 的消息头、控制数据，保留原有长度转换与取消点。内核的同进程向量复制、回环状态查询、TCP 发送错误处理和独立探针由团队按 GPL-3.0-only 编写，使用 Codex 辅助。未引入依赖，未替换测试盘文件。跨进程复制和回环状态修改未实现。
+
+2026-12-17，B 在 RV 补充解释器的原有 musl 源包（固定提交 `b76f37fd5625d038141b52184956fb4b7838e9a5`）上应用自写的 [nice 错误转换补丁](third_party/musl-rv64/nice-errno.patch)，沿用 [MIT 许可](third_party/musl-rv64/COPYRIGHT)。仅在 nice 调用受限时将 setpriority 的 EACCES 转为 EPERM。双架构的优先级查询、权限和继承按 [Linux v6.12 系统调用](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c)、[调度接口](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/syscalls.c) 和 [能力检查](https://github.com/torvalds/linux/blob/v6.12/security/commoncap.c) 自写，使用 Codex 辅助。未修改原始归档、赛题或镜像。普通任务时间片仍未按 nice 加权。
 
 ## LoongArch 本地模拟器对照
 
 2026-12-13，`tools/qemu-9.2.1-la-pnx.patch` 针对 [QEMU v9.2.1 的 target/loongarch/cpu.c](https://gitlab.com/qemu-project/qemu/-/blob/v9.2.1/target/loongarch/cpu.c)，原文件 © 2021 Loongson Technology Corporation Limited，补丁沿用 GPL-2.0-or-later。仅把 PNX 移到无需重新取指更新 BADI 的异常路径。[QEMU 源包](https://download.qemu.org/qemu-9.2.1.tar.xz) SHA-256 为 `72874fe9c395ced0c7fd7c22c43744072697f7ee1926a72237bd81784b2faf62`。没有引入 QEMU 二进制。仅用于开发机上独立构建和对照，默认构建、比赛内核和原始模拟器均不应用该补丁。见 [复跑说明](docs/a-la-nx-wait.md)。
+
+2026-12-18，B 单独移植团队提交 `cec7243` 的 [LA musl 主程序文本重定位补丁](third_party/la-musl/main-textrel.patch)，使用上述 musl 1.2.5 固定源包及 MIT 许可。仅在启动时处理有 DT_TEXTREL 的主程序绝对符号重定位。目标字须对齐且位于加载段内，非可写页先临时改为读写、不可执行，完成后恢复原权限。保留原有调度、克隆和消息补丁。
+
+团队另在 ch5 进程链路分开管理 RV 用户进程号与内核栈映射槽。LA 重新适配团队 `4ec7567`、`9ab7cfc` 的线程栈和私有匿名映射思路，复用已验证的高地址物理内存。文件读取在现有权限检查后复制，未引入旧版绕开检查的 resident_io 入口。无新增第三方依赖。

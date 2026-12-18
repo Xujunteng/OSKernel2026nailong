@@ -276,6 +276,33 @@ fn stack_bounds(bytes: usize) {
 fn stack_checks() {
     check(get(STACK, 40) == INITIAL_STACK, 41);
     stack_bounds(INITIAL_STACK[0]);
+    let unlimited = [usize::MAX; 2];
+    set(STACK, unlimited, 201);
+    check(get(STACK, 202) == unlimited, 203);
+    set(STACK, INITIAL_STACK, 204);
+    let child = sys(220, [17, 0, 0, 0, 0, 0]);
+    check(child >= 0, 205);
+    if child == 0 {
+        check(sys(146, [65534, 0, 0, 0, 0, 0]) == 0, 206);
+        check(
+            sys(164, [STACK, unlimited.as_ptr() as usize, 0, 0, 0, 0]) == -1,
+            207,
+        );
+        check(get(STACK, 208) == INITIAL_STACK, 209);
+        sys(93, [0; 6]);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    let mut status = -1i32;
+    check(
+        sys(
+            260,
+            [child as usize, (&raw mut status) as usize, 0, 0, 0, 0],
+        ) == child
+            && status == 0,
+        210,
+    );
     #[cfg(target_arch = "loongarch64")]
     deep_stack_frame();
     let changed = [24576usize, INITIAL_STACK[1]];

@@ -35,12 +35,65 @@ pub(super) fn rt_phase(now: usize) -> (RtPhase, usize) {
     };
     (phase, now.saturating_add(end - elapsed))
 }
-///A array of `TaskControlBlock` that is thread-safe
+/// A relative or monotonic wait is fully represented by its counter tick.
+/// For an absolute realtime wait that tick only tells us when to resample.
+#[derive(Clone, Copy)]
+pub(super) struct SleepDeadline {
+    pub(super) ticks: usize,
+    #[cfg(feature = "disk-suite")]
+    pub(super) relative_start: usize,
+    #[cfg(feature = "disk-suite")]
+    wall_ns: Option<crate::linux_sleep::WallTarget>,
+}
+
+impl SleepDeadline {
+    pub(super) fn counter(ticks: usize) -> Self {
+        Self {
+            ticks,
+            #[cfg(feature = "disk-suite")]
+            relative_start: 0,
+            #[cfg(feature = "disk-suite")]
+            wall_ns: None,
+        }
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn wall(ns: crate::linux_sleep::WallTarget) -> Self {
+        let mut d = Self {
+            ticks: 0,
+            relative_start: 0,
+            wall_ns: Some(ns),
+        };
+        d.refresh(timer::get_time());
+        d
+    }
+
+    /// A clock step can move an existing wait in either direction.
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn refresh(&mut self, now: usize) {
+        if let Some(target) = self.wall_ns {
+            let left = target.remaining(timer::realtime_ns(), crate::linux_realtime::tai);
+            let ns = crate::linux_realtime::counter_delay(left);
+            let delta = (u128::from(ns) * timer::frequency() as u128).div_ceil(1_000_000_000);
+            self.ticks = now.saturating_add(usize::try_from(delta).unwrap_or(usize::MAX));
+        }
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn expired(&self) -> bool {
+        match self.wall_ns {
+            Some(target) => target.remaining(timer::realtime_ns(), crate::linux_realtime::tai) == 0,
+            None => timer::get_time() >= self.ticks,
+        }
+    }
+}
+
+/// A ready queue and a sorted sleep queue.
 pub struct TaskManager {
     ready_queue: VecDeque<Arc<TaskControlBlock>>,
     #[cfg(feature = "disk-suite")]
     alternate: bool,
-    sleeping: VecDeque<(usize, Arc<TaskControlBlock>)>,
+    sleeping: VecDeque<(SleepDeadline, Arc<TaskControlBlock>)>,
 }
 
 /// A simple FIFO scheduler.
@@ -63,13 +116,33 @@ impl TaskManager {
         }
         self.ready_queue.push_back(task);
     }
+    fn park(&mut self, deadline: SleepDeadline, task: Arc<TaskControlBlock>) {
+        let index = self
+            .sleeping
+            .partition_point(|(other, _)| other.ticks <= deadline.ticks);
+        self.sleeping.insert(index, (deadline, task));
+    }
+
     fn wake_due(&mut self, now: usize) {
         while self
             .sleeping
             .front()
-            .is_some_and(|(deadline, _)| *deadline <= now)
+            .is_some_and(|(deadline, _)| deadline.ticks <= now)
         {
-            let (_, task) = self.sleeping.pop_front().unwrap();
+            let (deadline, task) = self.sleeping.pop_front().unwrap();
+            #[cfg(feature = "disk-suite")]
+            if deadline.wall_ns.is_some() {
+                let mut actual = deadline;
+                actual.refresh(now);
+                // Keep the original futex key and bitset registered until
+                // expiration. Do not expose a speculative wake to userspace.
+                if actual.ticks > now {
+                    self.park(actual, task);
+                    continue;
+                }
+            }
+            #[cfg(not(feature = "disk-suite"))]
+            let _ = deadline;
             task.inner_exclusive_access().task_status = TaskStatus::Ready;
             self.add(task);
         }
@@ -127,11 +200,34 @@ pub fn add_task(task: Arc<TaskControlBlock>) {
 }
 
 pub(super) fn sleep_task(deadline: usize, task: Arc<TaskControlBlock>) {
+    park_until(SleepDeadline::counter(deadline), task);
+}
+
+pub(super) fn park_until(deadline: SleepDeadline, task: Arc<TaskControlBlock>) {
+    TASK_MANAGER.exclusive_access().park(deadline, task);
+}
+
+/// Reorder only after changing wall time. Preserve FIFO order at equal ticks.
+#[cfg(feature = "disk-suite")]
+pub(super) fn rearm_realtime() {
     let mut manager = TASK_MANAGER.exclusive_access();
-    let index = manager
-        .sleeping
-        .partition_point(|(other, _)| *other <= deadline);
-    manager.sleeping.insert(index, (deadline, task));
+    let now = timer::get_time();
+    let mut changed = false;
+    for (deadline, _) in &mut manager.sleeping {
+        if deadline.wall_ns.is_some() {
+            deadline.refresh(now);
+            changed = true;
+        }
+    }
+    if changed {
+        manager
+            .sleeping
+            .make_contiguous()
+            .sort_by_key(|(d, _)| d.ticks);
+        if let Some((first, _)) = manager.sleeping.front() {
+            crate::sbi::set_timer_earlier(first.ticks);
+        }
+    }
 }
 /// Cancel the timer when an event wakes a timed waiter first.
 pub(super) fn cancel_sleep(task: &Arc<TaskControlBlock>) {
@@ -181,13 +277,68 @@ pub(crate) fn wake_sleepers() {
     TASK_MANAGER.exclusive_access().wake_due(timer::get_time());
 }
 
+#[cfg(feature = "ltp-target-timeout")]
+pub(super) fn relative_sleep(pid: usize) -> Option<(u64, u64)> {
+    let manager = TASK_MANAGER.exclusive_access();
+    let (d, task) = manager.sleeping.iter().find(|(_, t)| t.getpid() == pid)?;
+    (d.relative_start != 0 && task.inner_exclusive_access().task_status == TaskStatus::Sleeping)
+        .then_some((d.relative_start as u64, d.ticks as u64))
+}
+
 /// A job timer waking the idle hart on its own earns no sleep credit.
 #[cfg(feature = "ltp-target-timeout")]
-pub(super) fn timed_sleeper(deadline: usize) -> Option<usize> {
+pub(super) fn timed_sleeper(deadline: usize) -> Option<(usize, bool)> {
     let manager = TASK_MANAGER.exclusive_access();
     let (end, task) = manager.sleeping.front()?;
-    (*end == deadline && task.inner_exclusive_access().task_status == TaskStatus::Sleeping)
-        .then(|| task.tgid())
+    if end.ticks != deadline {
+        return None;
+    }
+    let inner = task.inner_exclusive_access();
+    (inner.task_status == TaskStatus::Sleeping
+        || (deadline == usize::MAX && matches!(inner.task_status, TaskStatus::WaitingForSignal(_))))
+    .then(|| (task.tgid(), inner.signals.catches_user_signal()))
+}
+
+/// A sole ordinary relative sleeper can have its next SBI timer prepared
+/// during the idle tail. Keep it parked until the real deadline. No other
+/// hart can enqueue work here, and local interrupts remain masked.
+#[cfg(feature = "disk-suite")]
+pub(super) fn idle_sleeper(deadline: usize, case_end: usize) -> Option<Arc<TaskControlBlock>> {
+    let alarm = super::disk_suite::itimer::next().unwrap_or(usize::MAX);
+    let mut manager = TASK_MANAGER.exclusive_access();
+    let (end, task) = manager.sleeping.front()?;
+    if !manager.ready_queue.is_empty() || end.ticks != deadline || end.relative_start == 0 {
+        return None;
+    }
+    {
+        let inner = task.inner_exclusive_access();
+        if inner.task_status != TaskStatus::Sleeping
+            || inner.scheduling.priority != 0
+            || !inner.signals.can_dispatch()
+        {
+            return None;
+        }
+    }
+    let other = manager
+        .sleeping
+        .get(1)
+        .map_or(usize::MAX, |(next, _)| next.ticks);
+    let next = alarm.min(other).min(case_end);
+    if next <= deadline {
+        return None;
+    }
+    crate::sbi::set_timer(next);
+    let mut now = timer::get_time();
+    while now < deadline {
+        core::hint::spin_loop();
+        now = timer::get_time();
+    }
+    // A late wake may have made other tasks runnable. Preserve queue order
+    // and let the normal timer path handle all ties and expired alarms.
+    if now >= next {
+        return None;
+    }
+    manager.sleeping.pop_front().map(|(_, task)| task)
 }
 
 pub(super) fn next_deadline() -> Option<usize> {
@@ -195,7 +346,7 @@ pub(super) fn next_deadline() -> Option<usize> {
         .exclusive_access()
         .sleeping
         .front()
-        .map(|(deadline, _)| *deadline);
+        .map(|(deadline, _)| deadline.ticks);
     #[cfg(feature = "disk-suite")]
     let sleep = sleep
         .into_iter()

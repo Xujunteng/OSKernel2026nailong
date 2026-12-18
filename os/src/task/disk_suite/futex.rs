@@ -3,7 +3,6 @@
 use super::super::{TaskContext, TaskStatus, current_task, manager, schedule, take_current_task};
 use super::{clock::Timeout, signals};
 use crate::mm::{FutexKey, UserAccess, translated_byte_buffer};
-use crate::timer;
 
 fn word(address: usize, private: bool) -> Result<(FutexKey, *const u32), isize> {
     if !address.is_multiple_of(4) {
@@ -57,7 +56,7 @@ pub(crate) fn syscall([addr, op, val, arg4, addr2, val3]: [usize; 6]) -> isize {
             Err(errno) => return errno,
         }
     } else {
-        usize::MAX
+        manager::SleepDeadline::counter(usize::MAX)
     };
     if mask == 0 {
         return -22;
@@ -82,7 +81,7 @@ pub(crate) fn syscall([addr, op, val, arg4, addr2, val3]: [usize; 6]) -> isize {
     if unsafe { value_ptr.read_volatile() } != val as u32 {
         return -11; // EAGAIN
     }
-    if timer::get_time() >= deadline {
+    if deadline.expired() {
         return -110;
     }
     let interrupted = if arg4 == 0 { signals::ERESTARTSYS } else { -4 }; // EINTR
@@ -95,7 +94,7 @@ pub(crate) fn syscall([addr, op, val, arg4, addr2, val3]: [usize; 6]) -> isize {
     inner.task_status = TaskStatus::WaitingForFutex { key, mask };
     let context: *mut TaskContext = &mut inner.task_cx;
     drop(inner);
-    manager::sleep_task(deadline, task);
+    manager::park_until(deadline, task);
     // SAFETY: the scheduler owns the saved stack until resumption or group exit.
     unsafe { schedule(context) };
     let task = current_task().expect("resumed futex waiter");
@@ -104,7 +103,7 @@ pub(crate) fn syscall([addr, op, val, arg4, addr2, val3]: [usize; 6]) -> isize {
         0
     } else if signals::has_deliverable(&inner) {
         interrupted
-    } else if timer::get_time() >= deadline {
+    } else if deadline.expired() {
         -110 // ETIMEDOUT
     } else {
         // A signal can become ignored between wakeup and dispatch. Userspace

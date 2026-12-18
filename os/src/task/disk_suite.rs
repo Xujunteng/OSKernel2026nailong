@@ -16,6 +16,9 @@ pub(crate) mod child_signal;
 pub(crate) mod clock;
 mod core_dump;
 pub(crate) mod futex;
+// Both suite schedulers use the same bounded idle wake-up estimator.
+#[path = "../../../kernel/src/la_suite_idle.rs"]
+mod idle;
 pub(crate) mod itimer;
 mod process;
 pub(crate) mod rlimit;
@@ -32,8 +35,13 @@ pub(crate) use wait::{wait4, waitid};
 
 static mut ELF: [u8; suite::MAX_ELF_BYTES] = [0; suite::MAX_ELF_BYTES];
 // SAFETY: only the boot supervisor and synchronous exec touch the staging
-// buffer. This key describes its main-image prefix, not interpreter scratch.
-static CACHED_ELF: UPSafeCell<Option<(u32, usize)>> = unsafe { UPSafeCell::new(None) };
+// buffer. Slots keep alternating read-only EXT4 binaries hot in ELF[0..used].
+static EXEC_CACHE: UPSafeCell<crate::linux_exec::ExecBufferCache> =
+    unsafe { UPSafeCell::new(crate::linux_exec::ExecBufferCache::EMPTY) };
+
+pub(crate) fn clear_exec_cache() {
+    EXEC_CACHE.exclusive_access().clear();
+}
 // SAFETY: exec does not schedule, and the suite activates a single guest hart.
 static EXEC_INPUT: UPSafeCell<crate::linux_exec::ExecInput> =
     unsafe { UPSafeCell::new(crate::linux_exec::ExecInput::EMPTY) };
@@ -67,21 +75,34 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
         return Err(-95);
     }
     let mut input = EXEC_INPUT.exclusive_access();
-    let at = input.capture_call(id, args, disk::load_user_bytes)?;
+    let token = super::current_user_token();
+    let at = input.capture_call(id, args, disk::load_user_bytes, |addr, out| {
+        crate::mm::read_user_c_string(token, addr as *const u8, out)
+            .map(|bytes| bytes.len())
+            .map_err(|err| match err {
+                crate::mm::UserStringError::Fault => -14,
+                crate::mm::UserStringError::TooLong => -36,
+            })
+    })?;
+    #[cfg(feature = "ltp-job-groups")]
+    input.default_tmpdir(disk::take_scratch);
     input.with_vectors(|path, argv, envp| {
         let filename = crate::linux_exec::exec_name(at.0, path);
         // SAFETY: run_case finished copying the caller's ELF into user pages
         // before scheduling it. Only one synchronous exec can now use ELF.
         let buffer = unsafe { &mut *addr_of_mut!(ELF) };
         let mut headers = crate::linux_exec::shebang::ScriptHeaders::EMPTY;
-        let mut cached = CACHED_ELF.exclusive_access();
-        let (exe, identity) =
-            headers.resolve_at(at, path, &filename, buffer, |dir, name, output| {
-                disk::load_exec_at(dir, name, output, &mut cached)
+        let mut cache = EXEC_CACHE.exclusive_access();
+        let (prog_off, exe, identity, key) =
+            headers.resolve_at_cached(at, path, &filename, buffer, |dir, name, buf| {
+                disk::load_exec_cached(dir, name, buf, &mut cache)
             })?;
-        drop(cached);
+        crate::mm::select_exec_text(key);
+        let scratch_off = (cache.used().max(prog_off + exe.size) + 15) & !15;
+        drop(cache);
         let mut interpreter = None;
-        let (program, scratch) = buffer.split_at_mut(exe.size);
+        let (prefix, scratch) = buffer.split_at_mut(scratch_off);
+        let program = &prefix[prog_off..prog_off + exe.size];
         let ids = task.credentials.exclusive_access().auxv();
         let (image, sp, entry) = exe.with_argv(argv, |args| {
             // AT_EXECFN names the original executable, also for scripts.
@@ -99,7 +120,12 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
         {
             let mut run = RUN.exclusive_access();
             threads::stop_siblings(&run, &task);
-            run.reap_pending = true;
+            // Only the leader may exec. All other members have left
+            // the queues and cannot be executing on this hart. Retire
+            // their old trap pages and stacks before the new image can
+            // allocate again, without touching unrelated children.
+            run.descendants
+                .retain(|t| t.tgid() != task.tgid() || t.getpid() == task.getpid());
         }
         robust::cleanup(&task);
         task.replace_image(image, sp, entry);
@@ -110,6 +136,8 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
         drop(credentials);
         itimer::discard_posix(task.tgid());
         task.membership.did_exec();
+        #[cfg(feature = "ltp-target-timeout")]
+        itimer::target_exec(task.tgid(), identity.image_key(), exe.path != filename);
         disk::commit_exec(identity, interpreter, files);
         process::release_vfork(&task);
         Ok(())
@@ -119,6 +147,7 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
 struct Run {
     // This boot-stack supervisor creates each disk process and owns it until reap.
     pid: Arc<PidHandle>,
+    supervisor_nice: i8,
     started_at: u64,
     child: Option<Arc<TaskControlBlock>>,
     descendants: Vec<Arc<TaskControlBlock>>,
@@ -189,6 +218,7 @@ lazy_static! {
     // SAFETY: the boot stack and this hart's trap handler take short, disjoint borrows.
     static ref RUN: UPSafeCell<Run> = unsafe { UPSafeCell::new(Run {
         pid: Arc::new(pid_alloc()),
+        supervisor_nice: 0,
         started_at: timer::get_time() as u64,
         child: None,
         descendants: Vec::new(),
@@ -220,7 +250,8 @@ pub(crate) fn run() -> ! {
 }
 
 fn run_case(case: &Case) -> Outcome {
-    *CACHED_ELF.exclusive_access() = None;
+    EXEC_CACHE.exclusive_access().clear();
+    crate::mm::select_exec_text(None);
     // SAFETY: only called on the boot stack. The task receives copied user pages.
     let buffer = unsafe { &mut *addr_of_mut!(ELF) };
     let length = match disk::read_file(case.path, buffer) {
@@ -268,14 +299,22 @@ fn run_case(case: &Case) -> Outcome {
         state.deadline = (deadline_ms as u128 * timer::frequency() as u128)
             .div_ceil(1000)
             .min(usize::MAX as u128) as usize;
+        state.supervisor_nice = 0;
         state.missing = MissingSyscalls::default();
     }
     #[cfg(feature = "ltp-target-timeout")]
     itimer::start_targets(task.tgid(), case.target_seconds);
     add_task(task);
+    let mut latency = idle::IdleLatency::new(timer::frequency() as u64);
+    let mut prepared = None;
     loop {
-        let ran = processor::run_next();
+        let ran = prepared
+            .take()
+            .map_or_else(processor::run_next, processor::run_prepared);
         let mut state = RUN.exclusive_access();
+        // Also reap while a background process is draining. No kernel
+        // stack in this set is running on the idle stack.
+        state.reap_detached();
         if let Some(until) = state.drain_until {
             // Never idle waiting for a daemon. A fault or the original case
             // deadline still takes precedence over the root's exit status.
@@ -301,6 +340,7 @@ fn run_case(case: &Case) -> Outcome {
             let pid = root.getpid();
             let mut inner = root.inner_exclusive_access();
             inner.task_status = super::TaskStatus::Zombie;
+            inner.memory_set.recycle_data_pages();
             for child in inner.children.drain(..) {
                 child.inner_exclusive_access().parent = None;
             }
@@ -321,9 +361,28 @@ fn run_case(case: &Case) -> Outcome {
                 if start < case_end {
                     drop(state);
                     let deadline = sleep_end.min(case_end);
-                    processor::idle_until(deadline);
-                    #[cfg(feature = "ltp-target-timeout")]
-                    itimer::account_idle(start, deadline);
+                    // No task is runnable. Use measured SBI/WFI latency to
+                    // bring the hart up before the next deadline. A spurious
+                    // wake must re-enter the scheduler immediately.
+                    let armed = latency.arm_at(start as u64, deadline as u64) as usize;
+                    if armed > start {
+                        processor::idle_until(armed);
+                        let woke = timer::get_time();
+                        latency.observe(armed as u64, woke as u64);
+                        #[cfg(feature = "ltp-target-timeout")]
+                        itimer::account_idle(start, deadline);
+                        if woke >= armed && woke < deadline {
+                            prepared = super::manager::idle_sleeper(deadline, case_end);
+                            if prepared.is_some() {
+                                continue;
+                            }
+                            // Finish at most half of the idle interval (750 us
+                            // absolute cap). Never expire a user's timer early.
+                            while timer::get_time() < deadline {
+                                core::hint::spin_loop();
+                            }
+                        }
+                    }
                     continue;
                 }
                 state.outcome = Some(Outcome::Timeout);
@@ -350,6 +409,7 @@ fn run_case(case: &Case) -> Outcome {
             // This profile owns the queue. Abandon any remaining children from
             // this case here, where none of their kernel stacks are executing.
             itimer::clear();
+            crate::mm::select_exec_text(None);
             disk::discard_file_waiters();
             super::manager::discard_case_tasks();
             for process in &remaining {
@@ -367,15 +427,38 @@ fn run_case(case: &Case) -> Outcome {
             drop(task);
             return outcome;
         }
+    }
+}
+
+impl Run {
+    fn reap_detached(&mut self) {
         // Reap finished orphans on the idle stack; nobody can wait for them.
         // Only exit and successful exec can detach dead tasks. Avoid walking
         // the entire process tree on every yield, time slice or blocking I/O.
-        if !core::mem::take(&mut state.reap_pending) {
-            continue;
+        if !core::mem::take(&mut self.reap_pending) {
+            return;
         }
-        state.descendants.retain(|p| {
-            let inner = p.inner_exclusive_access();
-            !(inner.is_zombie() && inner.parent.is_none())
+        // The leader may call SYS_exit while its workers continue.
+        // It still owns process metadata and a VM, but never resumes.
+        if let Some(root) = &self.child {
+            let mut inner = root.inner_exclusive_access();
+            if inner.task_status == super::TaskStatus::ExitedThread {
+                drop(inner.kernel_stack.take());
+            }
+        }
+        self.descendants.retain(|p| {
+            let mut inner = p.inner_exclusive_access();
+            if inner.task_status == super::TaskStatus::ExitedThread {
+                drop(inner.kernel_stack.take());
+                return true;
+            }
+            if !inner.is_zombie() {
+                return true;
+            }
+            // __switch has returned on the idle stack. No zombie can run
+            // again, even if waitid(WNOWAIT) keeps its exit record alive.
+            drop(inner.kernel_stack.take());
+            inner.parent.is_some()
         });
     }
 }
@@ -400,12 +483,12 @@ pub(crate) fn parent_pid() -> isize {
 
 /// Shared thread address spaces may appear more than once in RUN. Revocation
 /// is idempotent, and this includes a live worker whose leader already exited.
-pub(crate) fn invalidate_file(file: u64, first: usize) {
+pub(crate) fn invalidate_file(change: crate::disk::FileInvalidation) {
     let run = RUN.exclusive_access();
     for task in run.tasks() {
         task.inner_exclusive_access()
             .memory_set
-            .invalidate_file(file, first);
+            .invalidate_file(change);
     }
     // User SATP is inactive here. __restore flushes translations when it is
     // installed, including for address spaces that are currently sleeping.

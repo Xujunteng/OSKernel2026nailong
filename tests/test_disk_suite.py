@@ -29,6 +29,31 @@ class DiskSuiteTests(unittest.TestCase):
             self.assertEqual(result.returncode, 7, result.stderr)
             self.assertEqual(result.stdout.splitlines(), [str(script)])
 
+    def test_busybox_stat_printf_uses_real_values_and_propagates_errors(self):
+        setup = (ROOT / "os/src/disk/suite/run-test-group.sh").read_text()
+        wrapper = setup.split("<<'STAT_APPLET' || exit 1\n", 1)[1].split("\nSTAT_APPLET\n", 1)[0]
+        # On the host, use env to dispatch the same ordinary stat -c commands.
+        wrapper = wrapper.replace("bb=/bin/busybox", "bb=env")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "with spaces").write_bytes(b"123")
+            (root / "-file").write_bytes(b"abcde")
+
+            def run(*args):
+                return subprocess.run(["sh", "-c", wrapper, "stat", *args],
+                                      cwd=root, capture_output=True, timeout=4)
+
+            actual = run("-f", ".", "--printf=%b:%f:%s")
+            expected = subprocess.check_output(["stat", "-f", "-c", "%b:%f:%s", "."], cwd=root)
+            self.assertEqual(actual.returncode, 0, actual.stderr)
+            self.assertEqual(actual.stdout, expected.rstrip(b"\n"))
+            self.assertEqual(run("--printf", r"%s\n\n", "--", "with spaces", "-file").stdout,
+                             b"3\n\n5\n\n")
+            self.assertEqual(run("-c", "%s", "with spaces").stdout, b"3\n")
+            failed = run("--printf=%s", "missing", "with spaces")
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(failed.stdout, b"3")
+
     def test_lp64d_loader_is_an_opt_in_rv_build_feature(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

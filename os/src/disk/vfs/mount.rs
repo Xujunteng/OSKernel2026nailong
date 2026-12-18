@@ -172,7 +172,7 @@ struct PropReceiver {
     receiver_peer_group: u32,
 }
 
-const TMPFS_MOUNTS: usize = 8;
+pub(super) const TMPFS_MOUNTS: usize = 8;
 
 pub(super) struct Tmpfs {
     pub(super) root: u32,
@@ -251,10 +251,33 @@ impl FileState {
             },
             flags: 0,
         });
+        self.refresh_mount_index();
+    }
+
+    pub(super) fn refresh_mount_index(&mut self) {
+        let mut bloom = 0u64;
+        let mut extra = false;
+        for m in &self.instances {
+            if !m.detached() && !m.is_ns_root() && !m.is_proc_base() {
+                extra = true;
+                bloom |= 1u64 << (m.covered.inode & 63);
+            }
+        }
+        self.covered_bloom = bloom;
+        self.extra_mounts = extra;
     }
 
     pub(super) fn instance_by_id(&self, id: u32) -> Option<&Instance> {
-        self.instances.iter().find(|m| m.id == id)
+        if id == 1
+            && let Some(first) = self.instances.first()
+            && first.id == 1
+        {
+            return Some(first);
+        }
+        self.instances
+            .binary_search_by_key(&id, |m| m.id)
+            .ok()
+            .map(|idx| &self.instances[idx])
     }
 
     pub(super) fn ns_root_mount(&self, ns: u32) -> Option<u32> {
@@ -342,6 +365,7 @@ impl FileState {
         self.instances.extend(staged);
         self.next_mount_id = next_id;
         self.next_mnt_ns = new_ns;
+        self.refresh_mount_index();
         Ok((new_ns, id_map))
     }
 
@@ -366,17 +390,7 @@ impl FileState {
             }
         }
         for id in ns_ids {
-            self.detach_from_peer_group(id);
-            if let Some(m) = self.instances.iter_mut().find(|m| m.id == id) {
-                m.covered = super::PathRef { inode: 0, mount: 0 };
-                m.ns = 0;
-                m.peer_group = 0;
-                m.master_group = 0;
-                m.unbindable = false;
-                if m.is_proc_base() {
-                    m.bind = true;
-                }
-            }
+            self.detach_instance(id);
         }
         self.reap_detached();
     }
@@ -1357,6 +1371,7 @@ impl FileState {
         self.instances.extend(staged);
         self.next_mount_id = next_id;
         self.next_peer_group = next_pg;
+        self.refresh_mount_index();
         Ok(0)
     }
 
@@ -1604,6 +1619,7 @@ impl FileState {
         self.instances.extend(staged);
         self.next_mount_id = next_id;
         self.next_peer_group = next_pg;
+        self.refresh_mount_index();
         Ok(0)
     }
 
@@ -1813,12 +1829,15 @@ impl FileState {
         };
         let flags = attrs;
         enum MountKind {
+            Cgroup(bool),
             Tmpfs,
             Vfat,
             Ext2,
             Overlay,
         }
         let mount_kind = match U::path(kind, &mut path)? {
+            "cgroup" => MountKind::Cgroup(false),
+            "cgroup2" => MountKind::Cgroup(true),
             "tmpfs" => MountKind::Tmpfs,
             "vfat" => MountKind::Vfat,
             "ext2" => MountKind::Ext2,
@@ -1828,7 +1847,7 @@ impl FileState {
         let mut block_device = None;
         let mut saved_source = None;
         match mount_kind {
-            MountKind::Tmpfs | MountKind::Overlay => {
+            MountKind::Cgroup(_) | MountKind::Tmpfs | MountKind::Overlay => {
                 if source != 0 {
                     let name = U::path(source, &mut path)?.as_bytes();
                     let mut saved = Vec::new();
@@ -1903,7 +1922,25 @@ impl FileState {
         self.instances
             .try_reserve(1 + receivers.len())
             .map_err(|_| -12isize)?;
+        next_id
+            .checked_add(receivers.len() as u32)
+            .ok_or(-28isize)?;
+        let mut bind = false;
         let root = match mount_kind {
+            MountKind::Cgroup(unified) => {
+                let (root, existing) = self.mount_cgroup::<U>(
+                    target.inode,
+                    flags,
+                    options,
+                    saved_source,
+                    unified,
+                    id,
+                )?;
+                // A second view of a named hierarchy shares the same backend
+                // and lifetime rules as a bind mount of its root.
+                bind = existing;
+                root
+            }
             MountKind::Tmpfs => {
                 self.attach_tmpfs::<U>(target.inode, flags, options, saved_source)?;
                 self.tmpfs.last().unwrap().root
@@ -1982,7 +2019,7 @@ impl FileState {
             unbindable: false,
             root,
             fs_root: root,
-            bind: false,
+            bind,
             file_names: None,
             covered: target.path(),
             flags,
@@ -2010,6 +2047,7 @@ impl FileState {
         }
         self.next_mount_id = next_id;
         self.next_peer_group = next_pg;
+        self.refresh_mount_index();
         Ok(0)
     }
 
@@ -2071,12 +2109,12 @@ impl FileState {
         Ok(extra)
     }
 
-    fn try_untuck_and_release(&mut self, id: u32) {
+    fn try_untuck_and_release(&mut self, id: u32) -> bool {
         let Some(m) = self.instance_by_id(id).copied() else {
-            return;
+            return false;
         };
         if m.is_ns_root() || m.is_proc_base() {
-            return;
+            return false;
         }
         // Check if `m` was tucked underneath a single cover mounted directly
         // on `m`'s root (just like Linux's propagate_umount reparenting).
@@ -2098,17 +2136,22 @@ impl FileState {
                 if let Some(top) = self.instances.iter_mut().find(|x| x.id == top_id) {
                     top.covered = m.covered;
                 }
-                let _ = self.release_instance(super::PathRef {
-                    inode: m.root,
-                    mount: m.id,
-                });
+                return self
+                    .release_instance(super::PathRef {
+                        inode: m.root,
+                        mount: m.id,
+                    })
+                    .is_ok();
             }
         } else if !self.instance_busy(m.id) {
-            let _ = self.release_instance(super::PathRef {
-                inode: m.root,
-                mount: m.id,
-            });
+            return self
+                .release_instance(super::PathRef {
+                    inode: m.root,
+                    mount: m.id,
+                })
+                .is_ok();
         }
+        false
     }
 
     fn unmount_with_propagation(&mut self, target: super::PathRef) -> Result<usize> {
@@ -2119,13 +2162,29 @@ impl FileState {
         if self.instance_busy(inst.id) {
             return Err(EBUSY);
         }
-        let propagated = self.collect_propagated_unmounts(&inst)?;
-        // First release any unbusy (or tucked) propagated siblings so backends
-        // stay alive until the last instance is released.
-        for id in propagated {
-            self.try_untuck_and_release(id);
+        let mut propagated = self.collect_propagated_unmounts(&inst)?;
+        // Release `target` first so a self-propagated parent/child chain
+        // (e.g. moving a shared mount onto a subdirectory of its own peer)
+        // clears `target` as a child before evaluating its parent peer.
+        // Any shared superblock remains pinned by remaining instances until
+        // the last one is released.
+        let result = self.release_instance(target)?;
+        loop {
+            let mut progress = false;
+            let mut idx = 0;
+            while idx < propagated.len() {
+                if self.try_untuck_and_release(propagated[idx]) {
+                    propagated.swap_remove(idx);
+                    progress = true;
+                } else {
+                    idx += 1;
+                }
+            }
+            if !progress {
+                break;
+            }
         }
-        self.release_instance(target)
+        Ok(result)
     }
 
     fn detach_mount(&mut self, target: super::PathRef) -> Result<usize> {
@@ -2153,34 +2212,71 @@ impl FileState {
             }
         }
         for &id in &detached_ids {
-            self.detach_from_peer_group(id);
-            if let Some(m) = self.instances.iter_mut().find(|m| m.id == id) {
-                m.covered = super::PathRef { inode: 0, mount: 0 };
-                m.peer_group = 0;
-                m.master_group = 0;
-                m.unbindable = false;
-                m.ns = 0;
-            }
+            self.detach_instance(id);
         }
         self.reap_detached();
         Ok(0)
     }
 
+    fn detach_instance(&mut self, id: u32) {
+        self.detach_from_peer_group(id);
+        let Some(m) = self.instances.iter_mut().find(|m| m.id == id) else {
+            return;
+        };
+        let bind = m.bind;
+        let root = m.fs_root;
+        m.covered = super::PathRef { inode: 0, mount: 0 };
+        m.ns = 0;
+        m.peer_group = 0;
+        m.master_group = 0;
+        m.unbindable = false;
+        if m.is_proc_base() {
+            m.bind = true;
+        }
+        // A directory may be removed immediately after MNT_DETACH. Open
+        // references keep the superblock, not its former mountpoint, alive.
+        // Namespace copies and bind mounts never own the primary attachment.
+        if !bind {
+            if root == fat::FIRST {
+                self.mount.get_mut().covered = 0;
+            } else if root == ext2::ROOT {
+                self.ext2_mount.get_mut().covered = 0;
+            } else if overlay::contains(root) {
+                if let Some(ovl) = self
+                    .overlay
+                    .get_mut()
+                    .mounts
+                    .iter_mut()
+                    .find(|ovl| ovl.root == root)
+                {
+                    ovl.covered = 0;
+                }
+            } else if let Some(t) = self.tmpfs.iter_mut().find(|t| t.root == root) {
+                t.covered = 0;
+            }
+        }
+        self.refresh_mount_index();
+    }
+
     pub(super) fn reap_detached(&mut self) {
         loop {
-            let candidate = self
-                .instances
-                .iter()
-                .rev()
-                .find(|m| m.detached() && !self.instance_busy(m.id))
-                .map(|m| super::PathRef {
-                    inode: m.root,
-                    mount: m.id,
-                });
-            let Some(path) = candidate else {
-                break;
-            };
-            if self.release_instance(path).is_err() {
+            let mut candidates = Vec::new();
+            for m in self.instances.iter().rev() {
+                if m.detached() && !self.instance_busy(m.id) {
+                    candidates.push(super::PathRef {
+                        inode: m.root,
+                        mount: m.id,
+                    });
+                }
+            }
+            let mut released = false;
+            for path in candidates {
+                if self.release_instance(path).is_ok() {
+                    released = true;
+                    break;
+                }
+            }
+            if !released {
                 break;
             }
         }
@@ -2234,11 +2330,13 @@ impl FileState {
                 }
             }
             self.instances.retain(|m| m.id != target.mount);
+            self.refresh_mount_index();
             return Ok(0);
         }
         if self.overlay_is_mount_root(root) {
             self.unmount_overlay(root)?;
             self.instances.retain(|m| m.id != target.mount);
+            self.refresh_mount_index();
             return Ok(0);
         }
         if let Some(slot) = self.tmpfs.iter().position(|mount| mount.root == root) {
@@ -2259,9 +2357,11 @@ impl FileState {
                 return Err(EBUSY);
             }
             self.notify_unmount_fs(root);
+            self.unmount_cgroup(root);
             self.ram.borrow_mut().remove_mount(root);
             self.tmpfs.remove(slot);
             self.instances.retain(|m| m.id != target.mount);
+            self.refresh_mount_index();
             return Ok(0);
         }
         if root == ext2::ROOT {
@@ -2288,6 +2388,7 @@ impl FileState {
                 self.maybe_autoclear_loop(dev);
             }
             self.instances.retain(|m| m.id != target.mount);
+            self.refresh_mount_index();
             return Ok(0);
         }
         if root != fat::FIRST {
@@ -2314,10 +2415,14 @@ impl FileState {
             self.maybe_autoclear_loop(dev);
         }
         self.instances.retain(|m| m.id != target.mount);
+        self.refresh_mount_index();
         Ok(0)
     }
 
     pub(super) fn mount_busy(&self, inside: impl Fn(u32) -> bool) -> bool {
+        self.mount_busy_except_loops(&inside) || self.loops.uses_any(inside)
+    }
+    pub(super) fn mount_busy_except_loops(&self, inside: impl Fn(u32) -> bool) -> bool {
         let process_inside = self
             .paths
             .iter()
@@ -2330,7 +2435,6 @@ impl FileState {
         process_inside
             || open_inside
             || self.mapping_refs.iter().any(|r| inside(r.path.inode))
-            || self.loops.uses_any(&inside)
             || self.pipes.has_fifo(&inside)
             || self.proc.keeps_image(inside)
     }
@@ -2462,7 +2566,10 @@ impl FileState {
                     };
                     MountView {
                         root: t.root,
-                        kind: b"tmpfs",
+                        kind: self
+                            .cgroups
+                            .hierarchy(t.root)
+                            .map_or(b"tmpfs" as &[u8], |h| h.kind()),
                         source: t.source.as_deref().unwrap_or(b"none"),
                         read_only: t.read_only,
                         tmpfs: Some(t),
@@ -2534,7 +2641,9 @@ impl FileState {
                 append_escaped(&mut out, mount.source);
                 out.append(b" ");
                 out.append(if super_ro { b"ro" } else { b"rw" });
-                if let Some(tmpfs) = mount.tmpfs {
+                if let Some(h) = self.cgroups.hierarchy(mount.root) {
+                    h.options(&self.cgroups, &mut out);
+                } else if let Some(tmpfs) = mount.tmpfs {
                     if let Some(size_kib) = tmpfs.size_kib {
                         write!(out, ",size={size_kib}k").unwrap();
                     }
@@ -2563,6 +2672,9 @@ impl FileState {
                 out.append(b" ");
                 out.append(access);
                 append_flags(&mut out, self.mount_flags(id));
+                if let Some(h) = self.cgroups.hierarchy(mount.root) {
+                    h.options(&self.cgroups, &mut out);
+                }
                 if let Some(ovl) = mount.overlay {
                     out.append(b",lowerdir=");
                     append_escaped(&mut out, &ovl.lower_opt);

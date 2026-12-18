@@ -160,6 +160,12 @@ pub(crate) fn open_block(
 }
 
 impl ReadAt for Disk {
+    fn drop_read_cache(&mut self) {
+        if let Some(disk) = self.device().borrow_mut().as_mut() {
+            disk.cache.discard_clean();
+        }
+    }
+
     fn can_write(&self) -> bool {
         self.device()
             .borrow()

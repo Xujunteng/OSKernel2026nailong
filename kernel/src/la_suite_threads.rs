@@ -61,7 +61,7 @@ fn futex_deadline(request: usize, op: u32, hz: u64) -> Result<clock::Deadline, i
     }
     let time = read_timespec(request, UserMemory::load)?;
     if op & CLOCK_REALTIME != 0 {
-        return clock::Deadline::realtime(time, hz);
+        return clock::Deadline::wall(time, hz, false);
     }
     let ticks = ticks(time, hz)?;
     Ok(clock::Deadline::counter(if op & !PRIVATE == WAIT {
@@ -237,7 +237,7 @@ impl Tasks<'_> {
             }
             113 => {
                 let raw = match args[0] as i32 {
-                    id @ (0 | 1 | 4..=7) => clock::sample(id, hz),
+                    id @ (0 | 1 | 4..=9 | 11) => clock::sample(id, hz),
                     2 | 3 => {
                         let ticks = if args[0] as i32 == 3 {
                             u128::from(task.thread_cpu.user) + u128::from(task.thread_cpu.system)

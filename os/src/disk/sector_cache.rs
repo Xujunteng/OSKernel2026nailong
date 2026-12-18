@@ -27,6 +27,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_drop_evicts_all_sector_tags_and_allows_refill() {
+        let mut cache = SectorStore::<4>::new();
+        cache.insert(8, [3; SECTOR_BYTES]);
+        cache.insert(11, [4; SECTOR_BYTES]);
+        cache.discard_clean();
+        assert!(cache.get(8).is_none());
+        assert!(cache.get(11).is_none());
+        cache.insert(11, [9; SECTOR_BYTES]);
+        assert_eq!(cache.get(11).unwrap()[0], 9);
+    }
+
+    #[test]
     fn differently_sized_devices_keep_independent_tags_and_data() {
         let mut large = SectorStore::<{ 2 * SLOTS }>::new();
         let mut small = SectorCache::new();
@@ -126,6 +138,14 @@ impl<T: AsRef<[Slot]> + AsMut<[Slot]> + ?Sized> Cache<T> {
         let slots = self.0.as_ref();
         let slot = &slots[sector as usize % slots.len()];
         (slot.sector == Some(sector)).then_some(&slot.bytes)
+    }
+
+    pub(super) fn discard_clean(&mut self) {
+        // Writes already invalidate their sector before submitting I/O.
+        // These are clean read-through copies, never dirty writeback data.
+        for slot in self.0.as_mut() {
+            slot.sector = None;
+        }
     }
 
     pub(super) fn invalidate(&mut self, sector: u64) {

@@ -57,6 +57,8 @@ pid 1: got child info:: pid 2, exit code: 0
 | `make smoke-firstcase SD_IMAGE=/absolute/path/sdcard-rv.img` | 核对固定历史镜像SHA，真实读盘/装载/运行首题；显式SBI路径见B文档 |
 | `make smoke-ch5-tests` | 用独立的 `build/kernels/ch5-usertests.elf` 运行上游教学套件（11 项正常、1 项预期失败） |
 | `make run CH5_INIT_APP=initproc` | 原版initproc+交互shell，手动输入程序名；手动停止QEMU |
+| `make test-la-dispatch-timer` | 宿主验证 LA 单次定时器复用、取消、重装和截止时间边界，随 `make test` 执行 |
+| `make test-platform-waits` | 用正式配置构建 `build/waits-rv` 和 `build/waits-la`，在两架构的合成只读盘上验证忙进程抢占、空闲唤醒、校时与映射 I/O。需要 `mke2fs` 和两套交叉 GCC，可用 `RV_CC`、`LA_JITTER_CC` 指定。每次 QEMU 限时 15 秒 |
 | `make test` / `make check` | 回归；check另含格式、两架构Clippy和真实冒烟 |
 | `make validate` | 两架构14项运行矩阵、源码/工具/ELF证据，恢复默认forkexec和LA正常内核 |
 | `python3 scripts/export_release.py` | 从干净 Git 提交导出开发源码、历史盘演练源码和校验清单。[四周交付](docs/four-week-release.md) |

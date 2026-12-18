@@ -182,6 +182,26 @@ impl FileState {
                 return self.blocks.ioctl::<U>(dev, cmd, arg);
             }
         }
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        if cmd == 0x8913 && matches!(file.object, super::Object::Socket(_)) {
+            // SIOCGIFFLAGS: native ifreq is IFNAMSIZ plus a 24-byte union.
+            // IPv4 sockets always belong to the original network namespace.
+            let mut req = [0u8; 40];
+            U::load(arg, &mut req)?;
+            if &req[..3] != b"lo\0" {
+                return Err(super::ENODEV);
+            }
+            const IFF_LOOPBACK: u16 = 0x8;
+            const IFF_UP: u16 = 0x1;
+            const IFF_RUNNING: u16 = 0x40;
+            let mut flags = IFF_LOOPBACK;
+            if crate::ipv4::loopback_up() {
+                flags |= IFF_UP | IFF_RUNNING;
+            }
+            req[16..18].copy_from_slice(&flags.to_ne_bytes());
+            U::store(arg, &req)?;
+            return Ok(0);
+        }
         if cmd == FIONREAD {
             let queued = match file.object {
                 super::Object::PipeRead(index) | super::Object::PipeWrite(index) => {
@@ -189,6 +209,7 @@ impl FileState {
                 }
                 super::Object::Fifo(end) => Some(self.pipes.queued(end.queue)),
                 super::Object::UnixStream(stream) => Some(self.pipes.queued(stream.receive)),
+                super::Object::UnixSocket(id) => self.unix.head(id),
                 super::Object::Inotify(index) => Some(self.inotifies.queued_bytes(index)),
                 super::Object::Fanotify(index) => Some(self.fanotifies.queued_bytes(index)),
                 _ => None,
@@ -206,7 +227,10 @@ impl FileState {
             let super::Object::Node(inode) = file.object else {
                 return Err(ENOTTY);
             };
-            if file.device.is_some() || super::procfs::is_proc(inode) || super::fat::contains(inode)
+            if self.is_cgroup(inode)
+                || file.device.is_some()
+                || super::procfs::is_proc(inode)
+                || super::fat::contains(inode)
             {
                 return Err(ENOTTY);
             }

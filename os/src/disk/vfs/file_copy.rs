@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! File transfers through kernel buffers with independent descriptor positions.
+//! File transfers with independent descriptor positions.
 use super::pipe::{IoError, IoResult};
 use super::{
     EAGAIN, EBADF, EINVAL, EISDIR, EROFS, ESPIPE, Ext4, FIRST_INODE, FileState, MAX_RW_COUNT,
@@ -69,7 +69,13 @@ impl FileState {
                 return Err(super::EFAULT);
             }
         }
-        let done = self.copy_node_bytes::<U, R>(fs, source, read..read + len, target, write)?;
+        let done = self.copy_node_bytes::<U, R>(
+            fs,
+            source,
+            read..read + len,
+            Object::Node(target),
+            write,
+        )?;
         if done == 0 {
             return Ok(0);
         }
@@ -118,19 +124,29 @@ impl FileState {
         if output.flags & O_APPEND != 0 {
             return Err(EINVAL);
         }
-        let (Object::Node(source), Object::Node(target)) = (input.object, output.object) else {
+        let Object::Node(source) = input.object else {
             return Err(EINVAL);
         };
-        // Discard bytes via the registered driver even when opened by an alias.
-        let target = output
-            .device
-            .filter(|&device| rtc::is_memory_device(device))
-            .unwrap_or(target);
+        let target = match output.object {
+            // Discard bytes via the registered driver even when opened by an alias.
+            Object::Node(inode) => Object::Node(
+                output
+                    .device
+                    .filter(|&device| rtc::is_memory_device(device))
+                    .unwrap_or(inode),
+            ),
+            Object::UnixSocket(_) => output.object,
+            _ => return Err(EINVAL),
+        };
+        let file_target = match target {
+            Object::Node(inode) if !rtc::is_memory_device(inode) => Some(inode),
+            _ => None,
+        };
         let metadata = self.metadata(fs, source)?;
         if !metadata.is_file() {
             return Err(EINVAL);
         }
-        if !rtc::is_memory_device(target) {
+        if let Some(target) = file_target {
             if !self.metadata(fs, target)?.is_file() {
                 return Err(EINVAL);
             }
@@ -145,7 +161,11 @@ impl FileState {
         }
         let len = (len.min(MAX_RW_COUNT) as u64).min(metadata.size.saturating_sub(position));
         let write = output.offset;
-        if write
+        if matches!(target, Object::UnixSocket(_)) {
+            if offset != 0 && !U::check(offset, 8, true) {
+                return Err(super::EFAULT);
+            }
+        } else if write
             .checked_add(len)
             .is_none_or(|end| end > i64::MAX as u64)
         {
@@ -156,7 +176,7 @@ impl FileState {
         if done != 0 {
             self.file_accessed::<U>(input, source, false);
             self.notify_inode_by_slot(input_slot, source, super::inotify::IN_ACCESS, false);
-            if !rtc::is_memory_device(target) {
+            if let Some(target) = file_target {
                 self.notify_inode_by_slot(output_slot, target, super::inotify::IN_MODIFY, false);
             }
         }
@@ -166,7 +186,7 @@ impl FileState {
                 .expect("open description")
                 .offset = position + done;
         }
-        if !rtc::is_memory_device(target) {
+        if file_target.is_some() {
             self.files[output_slot]
                 .as_mut()
                 .expect("open description")
@@ -289,6 +309,9 @@ impl FileState {
                 if overlay::contains(dst) {
                     self.overlay_check_writable(dst)?;
                 }
+                if self.is_cgroup(dst) {
+                    return Err(EINVAL.into());
+                }
                 self.check_tmpfs_writable(dst)?;
                 if dst < FIRST_INODE
                     && !fat::contains(dst)
@@ -340,14 +363,22 @@ impl FileState {
                     if read == 0 {
                         break;
                     }
-                    let pushed = self.pipes.push(
-                        &mut self.ram.borrow_mut(),
-                        oq,
-                        &buffer[..read],
-                        true,
-                        true,
-                    )?;
-                    self.pipes.consume(&mut self.ram.borrow_mut(), iq, pushed);
+                    let pushed = if let Object::UnixStream(stream) = out_file.object {
+                        self.write_stream(stream, &buffer[..read], true, Default::default())?
+                    } else {
+                        self.pipes.push(
+                            &mut self.ram.borrow_mut(),
+                            oq,
+                            &buffer[..read],
+                            true,
+                            true,
+                        )?
+                    };
+                    if let Object::UnixStream(stream) = in_file.object {
+                        self.consume_stream(stream, pushed);
+                    } else {
+                        self.pipes.consume(&mut self.ram.borrow_mut(), iq, pushed);
+                    }
                     total += pushed;
                     if pushed < read || self.pipes.is_packet_mode(iq) {
                         break;
@@ -565,6 +596,9 @@ impl FileState {
         } else {
             inode
         };
+        if self.is_cgroup(real) {
+            return Err(EINVAL);
+        }
         self.check_tmpfs_writable(real)?;
         if real >= FIRST_INODE && self.ram.borrow().is_append(real) {
             return Err(-1);
@@ -587,16 +621,71 @@ impl FileState {
         fs: &mut Ext4<'_, R>,
         source: u32,
         range: Range<u64>,
-        target: u32,
+        target: Object,
         write: u64,
     ) -> Result<u64> {
-        let now = U::realtime();
         let read = range.start;
-        let len = self.bounded_write::<U>(write, (range.end - read) as usize)? as u64;
+        let target = match target {
+            Object::Node(inode) => inode,
+            Object::UnixSocket(id) => {
+                // One bounded send per call. A short sendfile must not split a
+                // datagram, and EOF must not enqueue a zero-length record.
+                let mut buffer = [0; ram::BLOCK];
+                let len = buffer.len().min((range.end - read) as usize);
+                if len == 0 {
+                    return Ok(0);
+                }
+                let count = self.read_node(fs, source, read, &mut buffer[..len])?;
+                if count == 0 {
+                    return Ok(0);
+                }
+                return self.unix_send_bytes(id, &buffer[..count]).map(|n| n as u64);
+            }
+            _ => return Err(EINVAL),
+        };
+        let now = U::realtime();
+        let len = self.bounded_write::<U>(write, (range.end - read) as usize)?;
         let target = self.transfer_target(fs, target, now)?;
+        let direct = if source >= FIRST_INODE && target >= FIRST_INODE && !self.is_cgroup(source) {
+            self.ram
+                .borrow_mut()
+                .try_copy_range(source, read, target, write, len)?
+        } else {
+            None
+        };
+        let done = match direct {
+            Some(count) => count as u64,
+            None => self.copy_buffered(fs, source, read..read + len as u64, target, write, now)?,
+        };
+        if done == 0 {
+            return Ok(0);
+        }
+        if target >= FIRST_INODE
+            && let Some(now) = now
+        {
+            self.ram
+                .borrow_mut()
+                .set_times(target, [None, Some(now)], now)?;
+        }
+        Ok(done)
+    }
+
+    fn copy_buffered<R: ReadAt>(
+        &self,
+        fs: &mut Ext4<'_, R>,
+        source: u32,
+        range: Range<u64>,
+        target: u32,
+        write: u64,
+        now: Option<(i64, u32)>,
+    ) -> Result<u64> {
+        let read = range.start;
+        let len = range.end - read;
+        // Reuse the file I/O page. Only the prefix filled by read_node
+        // is ever forwarded, even for an unaligned or short read.
+        let mut buffer = self.io_scratch.borrow_mut();
         let on_fat = fat::contains(target);
         let on_ext2 = super::ext2::contains(target);
-        let mut buffer = [0; ram::BLOCK];
         let mut done = 0;
         while done < len {
             let offset = write + done;
@@ -633,16 +722,6 @@ impl FileState {
                 Err(_) if done != 0 => break,
                 Err(error) => return Err(error),
             }
-        }
-        if done == 0 {
-            return Ok(0);
-        }
-        if target >= FIRST_INODE
-            && let Some(now) = now
-        {
-            self.ram
-                .borrow_mut()
-                .set_times(target, [None, Some(now)], now)?;
         }
         Ok(done)
     }

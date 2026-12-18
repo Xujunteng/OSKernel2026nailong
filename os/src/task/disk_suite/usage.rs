@@ -7,10 +7,16 @@ use crate::mm::copy_to_user;
 use crate::task::TaskStatus;
 
 pub(super) fn process_usage(run: &Run, leader: &TaskControlBlock) -> (CpuTimes, usize) {
+    let inner = leader.inner_exclusive_access();
+    let mut total = inner.cpu_times_with_retired_workers();
+    // finish_worker charges every retired thread before the leader becomes
+    // waitable. SIGCHLD, wait and /proc can use that final sum directly.
+    // ExitedThread still has live workers and must take the normal path.
+    if inner.is_zombie() {
+        return (total, 1);
+    }
+    drop(inner);
     let group = leader.tgid();
-    let mut total = leader
-        .inner_exclusive_access()
-        .cpu_times_with_retired_workers();
     let mut threads = 1;
     for worker in run
         .tasks()
@@ -53,6 +59,13 @@ pub(crate) fn publish_proc_stats(files: &mut disk::FileState) {
     let hz = timer::frequency() as u64;
     let ticks = |raw| crate::linux_times::clock_ticks(raw, hz);
     files.proc_supervisor(supervisor, ticks(run.started_at));
+    files.proc_priority(None, run.supervisor_nice, 0);
+    if files.cgroup_memory_active() {
+        for leader in run.visible_tasks().filter(|t| t.getpid() == t.tgid()) {
+            let (anon, file) = leader.inner_exclusive_access().memory_set.resident_bytes();
+            files.cgroup_set_memory(leader.tgid(), anon, file);
+        }
+    }
     let processes = run
         .visible_tasks()
         .filter(|task| task.getpid() == task.tgid())
@@ -77,6 +90,8 @@ pub(crate) fn publish_proc_stats(files: &mut disk::FileState) {
                 pgid: leader.membership.pgid() as i32,
                 sid: leader.membership.sid() as i32,
                 state,
+                nice: inner.scheduling.nice,
+                rt_priority: inner.scheduling.priority as u8,
                 threads,
                 cpu_ticks: [cpu.user, cpu.system, cpu.children_user, cpu.children_system]
                     .map(ticks),

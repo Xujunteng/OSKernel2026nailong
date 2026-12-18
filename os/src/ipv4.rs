@@ -17,10 +17,14 @@ use smoltcp::{
     },
 };
 
+#[path = "ipv4/multicast.rs"]
+mod multicast;
 #[path = "ipv4/tcp.rs"]
 pub(crate) mod tcp;
 #[path = "ipv4/udp_rx.rs"]
 mod udp_rx;
+
+use multicast::{Memberships, is_group};
 
 const LOCAL: [u8; 4] = [127, 0, 0, 1];
 const NIC: [u8; 4] = [10, 0, 2, 15]; // QEMU user networking default guest address
@@ -182,13 +186,17 @@ struct Socket {
     peer: Option<Endpoint>,
     reuse_address: bool,
     buffers: BufferSizes,
+    groups: Memberships,
     received: udp_rx::Queue,
     last_wire_poll: Option<Instant>,
     wire_handle: Option<SocketHandle>,
 }
 impl Socket {
     fn wire_peer(&self) -> bool {
-        self.wire_handle.is_some() && self.peer.is_some_and(|p| p.addr[0] != 127 && p.addr != NIC)
+        self.wire_handle.is_some()
+            && self
+                .peer
+                .is_some_and(|p| p.addr[0] != 127 && p.addr != NIC && !is_group(p.addr))
     }
     fn receive_limit(&self) -> usize {
         if self.wire_peer() {
@@ -264,6 +272,7 @@ impl Network {
             peer: None,
             reuse_address: false,
             buffers: BufferSizes::new(UDP_MAX),
+            groups: Memberships::default(),
             received: udp_rx::Queue::default(),
             last_wire_poll: None,
             wire_handle: None,
@@ -298,6 +307,7 @@ impl Network {
         }
         if local.addr != WILDCARD
             && local.addr[0] != 127
+            && !is_group(local.addr)
             && !(local.addr == NIC && self.wire.is_some())
         {
             return Err(-99);
@@ -317,7 +327,7 @@ impl Network {
         } else if !self.available(local, self.descriptors[index].reuse_address) {
             return Err(-98);
         }
-        let wire_socket = if self.wire.is_some() && local.addr[0] != 127 {
+        let wire_socket = if self.wire.is_some() && local.addr[0] != 127 && !is_group(local.addr) {
             Some(bound_socket(local, WIRE_BUFFER)?)
         } else {
             None
@@ -343,10 +353,16 @@ impl Network {
             Err(-101)
         }
     }
+    fn udp_source(&self, dest: Endpoint) -> Result<[u8; 4]> {
+        if is_group(dest.addr) && dest.port != 0 {
+            return Ok(LOCAL);
+        }
+        self.source(dest)
+    }
     fn connect(&mut self, id: SocketId, to: Option<Endpoint>) -> Result<()> {
         let index = self.slot(id)?;
         if let Some(dest) = to {
-            let source = self.source(dest)?;
+            let source = self.udp_source(dest)?;
             if self.descriptors[index].local.port == 0 {
                 self.bind(
                     id,
@@ -368,11 +384,12 @@ impl Network {
     }
     fn send(&mut self, id: SocketId, mut to: Endpoint, data: Vec<u8>) -> Result<udp::Sent> {
         let before = self.get(id)?;
-        let source = self.source(to)?;
+        let source = self.udp_source(to)?;
         if to.addr == WILDCARD {
             to.addr = LOCAL;
         }
-        let is_local = to.addr[0] == 127 || to.addr == NIC;
+        let multicast = is_group(to.addr);
+        let is_local = to.addr[0] == 127 || to.addr == NIC || multicast;
         if data.len() > before.buffers.tx || (!is_local && data.len() > WIRE_MAX) {
             return Err(-90);
         }
@@ -384,13 +401,16 @@ impl Network {
         }
         let s = self.get(id)?;
         let peer = Endpoint {
-            addr: if s.local.addr == WILDCARD {
+            addr: if s.local.addr == WILDCARD || is_group(s.local.addr) {
                 source
             } else {
                 s.local.addr
             },
             port: s.local.port,
         };
+        if multicast {
+            return Ok(self.deliver_multicast(id, to, peer, data));
+        }
         if is_local {
             // UDP send completion does not depend on the recipient having
             // space. Transfer the validated payload, including empty datagrams.
@@ -419,6 +439,11 @@ static NETWORK: UPSafeCell<Option<Network>> = unsafe { UPSafeCell::new(None) };
 fn with<T>(f: impl FnOnce(&mut Network) -> T) -> T {
     f(NETWORK.exclusive_access().get_or_insert_with(Network::new))
 }
+/// The local IP device is installed once and has no carrier transitions.
+pub(crate) fn loopback_up() -> bool {
+    with(|net| net.iface.has_ip_addr(Ipv4Address::from(LOCAL)))
+}
+
 pub(crate) fn reset() {
     if let Some(n) = NETWORK.exclusive_access().as_mut() {
         n.reset_tcp();
@@ -434,6 +459,17 @@ pub(crate) fn reset() {
 
 pub(crate) mod udp {
     use super::*;
+    pub(crate) fn membership(
+        id: SocketId,
+        group: [u8; 4],
+        interface: u32,
+        join: bool,
+    ) -> Result<()> {
+        with(|n| {
+            let i = n.slot(id)?;
+            n.descriptors[i].groups.update(group, interface, join)
+        })
+    }
     pub(crate) fn reuse_address(id: SocketId) -> Result<bool> {
         with(|n| Ok(n.get(id)?.reuse_address))
     }
@@ -527,7 +563,9 @@ pub(crate) mod udp {
             };
             // Local delivery has no outstanding transmit queue. Unconnected
             // sockets can choose a local destination even if the NIC is busy.
-            if s.peer.is_some_and(|p| p.addr[0] == 127 || p.addr == NIC) {
+            if s.peer
+                .is_some_and(|p| p.addr[0] == 127 || p.addr == NIC || is_group(p.addr))
+            {
                 return true;
             }
             let unconnected = s.peer.is_none();

@@ -81,6 +81,8 @@ CONFIG_EXT2_FS=y\n\
 CONFIG_EXT2_FS_XATTR=y\n\
 CONFIG_EXT4_FS=y\n\
 CONFIG_VFAT_FS=y\n\
+CONFIG_CGROUPS=y\n\
+CONFIG_CPUSETS=y\n\
 CONFIG_PROC_FS=y\n\
 CONFIG_BLK_DEV_RAM=y\n\
 CONFIG_BLK_DEV_LOOP=y\n\
@@ -101,8 +103,20 @@ static PIPE_USER_PAGES_SOFT_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_PIPE_U
 static LEASE_BREAK_TIME_VALUE: AtomicUsize = AtomicUsize::new(DEFAULT_LEASE_BREAK_TIME);
 // Reserve one directory and its entries for each valid PID. The range
 // depends on the PID limit, independently of the open file-table capacity.
-const STRIDE: u32 = 14;
-const VM: u32 = INOTIFY_MAX_WATCHES - 1;
+const STRIDE: u32 = 15;
+const CGROUPS: u32 = INOTIFY_MAX_WATCHES - 1;
+const DEVICES: u32 = CGROUPS - 1;
+const SYSTEM: u32 = DEVICES - 1;
+const CPU: u32 = SYSTEM - 1;
+const NODE: u32 = CPU - 1;
+const CPU_ONLINE: u32 = NODE - 1;
+// Both ports run only the boot CPU. It has no per-CPU hotplug control.
+const CPU0: u32 = CPU_ONLINE - 1;
+const CPU_POSSIBLE: u32 = CPU0 - 1;
+const CPU_PRESENT: u32 = CPU_POSSIBLE - 1;
+const CPU_OFFLINE: u32 = CPU_PRESENT - 1;
+const NODE_MEMORY: u32 = CPU_OFFLINE - 1;
+const VM: u32 = NODE_MEMORY - 1;
 pub(super) const DROP_CACHES: u32 = VM - 1;
 // The network sysctl file inode encodes both namespace and device. An
 // inherited open description remains bound to the original namespace.
@@ -172,8 +186,9 @@ const FD_DIR: u32 = 8;
 const FDINFO_DIR: u32 = 9;
 const MAPS: u32 = 10;
 const MOUNTINFO: u32 = 11;
-const NS_DIR: u32 = 12;
-const NS_MNT: u32 = 13;
+const PID_CGROUP: u32 = 12;
+const NS_DIR: u32 = 13;
+const NS_MNT: u32 = 14;
 pub(super) const MNT_NS_INO_BASE: u32 = 0xf000_0000;
 pub(super) const FD_GENERATIONS: u32 = 64;
 const FD_TABLE_SPAN: u32 = MAX_FILE_TABLES as u32 * FD_GENERATIONS * MAX_FDS as u32;
@@ -339,6 +354,8 @@ pub(crate) struct ProcStat {
     pub pgid: i32,
     pub sid: i32,
     pub state: u8,
+    pub nice: i8,
+    pub rt_priority: u8,
     pub cpu_ticks: [u64; 4], // utime, stime, cutime and cstime, in USER_HZ
     pub threads: usize,
     pub start_ticks: u64,
@@ -354,6 +371,8 @@ impl ProcStat {
         pgid: 0,
         sid: 0,
         state: 0,
+        nice: 0,
+        rt_priority: 0,
         cpu_ticks: [0; 4],
         threads: 0,
         start_ticks: 0,
@@ -382,9 +401,15 @@ impl ProcStat {
             .position(|&byte| byte == 0)
             .unwrap_or(self.comm.len());
         out.append(&self.comm[..len]);
+        // Linux stat fields 18 and 19 distinguish priority from nice.
+        let priority = if self.rt_priority == 0 {
+            20 + i32::from(self.nice)
+        } else {
+            -1 - i32::from(self.rt_priority)
+        };
         write!(
             out,
-            ") {} {} {} {} 0 -1 0 0 0 0 0 {} {} {} {} 20 0 {} 0 {}",
+            ") {} {} {} {} 0 -1 0 0 0 0 0 {} {} {} {} {} {} {} 0 {}",
             self.state as char,
             self.ppid,
             self.pgid,
@@ -393,12 +418,19 @@ impl ProcStat {
             self.cpu_ticks[1],
             self.cpu_ticks[2],
             self.cpu_ticks[3],
+            priority,
+            self.nice,
             self.threads,
             self.start_ticks
         )
         .unwrap();
         for field in 23..=52 {
-            out.append(if field == 38 { b" 17" } else { b" 0" });
+            match field {
+                38 => out.append(b" 17"),
+                40 => write!(out, " {}", self.rt_priority).unwrap(),
+                41 if self.rt_priority != 0 => out.append(b" 1"), // SCHED_FIFO
+                _ => out.append(b" 0"),
+            }
         }
         out.append(b"\n");
         out.len
@@ -441,10 +473,13 @@ impl ProcStat {
             write!(out, "{group} ").unwrap();
         }
         writeln!(out, "\nThreads:\t{}", self.threads).unwrap();
+        out.append(
+            b"Cpus_allowed:\t1\nCpus_allowed_list:\t0\nMems_allowed:\t1\nMems_allowed_list:\t0\n",
+        );
         writeln!(
             out,
-            "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}",
-            cred.inheritable, cred.permitted, cred.effective
+            "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}",
+            cred.inheritable, cred.permitted, cred.effective, cred.bounding
         )
         .unwrap();
         out.len
@@ -533,6 +568,7 @@ pub(super) struct Processes {
     supervisor: Process,
     tasks: [Process; SLOTS],
     images: [RunningImage; MAX_FILE_TABLES],
+    image_end: usize,
 }
 
 impl Processes {
@@ -540,10 +576,12 @@ impl Processes {
         supervisor: Process::EMPTY,
         tasks: [const { Process::EMPTY }; SLOTS],
         images: [RunningImage::EMPTY; MAX_FILE_TABLES],
+        image_end: 0,
     };
 
     pub(super) fn reset(&mut self) {
         self.images.fill(RunningImage::EMPTY);
+        self.image_end = 0;
         for task in &mut self.tasks {
             task.stat = ProcStat::EMPTY;
             task.argv_len = 0;
@@ -570,7 +608,7 @@ impl Processes {
     fn has_pid(&self, pid: u32) -> bool {
         pid != 0
             && (self.processes().any(|p| p.stat.pid == pid)
-                || self.images.iter().any(|p| p.pid == pid))
+                || self.images[..self.image_end].iter().any(|p| p.pid == pid))
     }
 
     pub(super) fn lookup(
@@ -589,6 +627,7 @@ impl Processes {
                 b"cpuinfo" => Ok(CPUINFO),
                 b"version" => Ok(VERSION),
                 b"filesystems" => Ok(FILESYSTEMS),
+                b"cgroups" => Ok(CGROUPS),
                 b"sys" => Ok(SYS),
                 b"self" if live_pid(current_pid) => Ok(SELF),
                 b"meminfo" if has_memory => Ok(MEMINFO),
@@ -613,6 +652,25 @@ impl Processes {
             return match name {
                 b".." => Ok(ext4::ROOT),
                 b"block" => Ok(SYSFS_BLOCK),
+                b"devices" => Ok(DEVICES),
+                _ => Err(ENOENT),
+            };
+        }
+        if matches!(parent, DEVICES | SYSTEM | CPU | CPU0 | NODE) {
+            return match (parent, name) {
+                (DEVICES, b"..") => Ok(SYSFS_ROOT),
+                (DEVICES, b"system") => Ok(SYSTEM),
+                (SYSTEM, b"..") => Ok(DEVICES),
+                (SYSTEM, b"cpu") => Ok(CPU),
+                (SYSTEM, b"node") => Ok(NODE),
+                (CPU | NODE, b"..") => Ok(SYSTEM),
+                (CPU, b"cpu0") => Ok(CPU0),
+                (CPU0, b"..") => Ok(CPU),
+                (CPU, b"online") => Ok(CPU_ONLINE),
+                (CPU, b"possible") => Ok(CPU_POSSIBLE),
+                (CPU, b"present") => Ok(CPU_PRESENT),
+                (CPU, b"offline") => Ok(CPU_OFFLINE),
+                (NODE, b"has_normal_memory") => Ok(NODE_MEMORY),
                 _ => Err(ENOENT),
             };
         }
@@ -736,6 +794,7 @@ impl Processes {
             b"fdinfo" if has_table_pid(pid) => Ok(parent + FDINFO_DIR),
             b"maps" if has_table_pid(pid) => Ok(parent + MAPS),
             b"mountinfo" if has_table_pid(pid) => Ok(parent + MOUNTINFO),
+            b"cgroup" if has_table_pid(pid) => Ok(parent + PID_CGROUP),
             b"ns" if has_table_pid(pid) => Ok(parent + NS_DIR),
             b"stat" | b"status" | b"cmdline"
                 if self.task(pid).is_ok_and(|task| {
@@ -761,6 +820,16 @@ impl Processes {
     ) -> Result<(&'a [u8], u32)> {
         match inode {
             ROOT => return Ok((b"proc", ext4::ROOT)),
+            SYSFS_ROOT => return Ok((b"sys", ext4::ROOT)),
+            DEVICES => return Ok((b"devices", SYSFS_ROOT)),
+            SYSTEM => return Ok((b"system", DEVICES)),
+            CPU => return Ok((b"cpu", SYSTEM)),
+            CPU0 => return Ok((b"cpu0", CPU)),
+            CPU_ONLINE => return Ok((b"online", CPU)),
+            CPU_POSSIBLE => return Ok((b"possible", CPU)),
+            CPU_PRESENT => return Ok((b"present", CPU)),
+            CPU_OFFLINE => return Ok((b"offline", CPU)),
+            NODE => return Ok((b"node", SYSTEM)),
             SYS => return Ok((b"sys", ROOT)),
             KERNEL => return Ok((b"kernel", SYS)),
             FS => return Ok((b"fs", SYS)),
@@ -792,7 +861,10 @@ impl Processes {
         if entry != EXE {
             return None;
         }
-        self.images.iter().find(|image| image.pid == pid)?.exe
+        self.images[..self.image_end]
+            .iter()
+            .find(|image| image.pid == pid)?
+            .exe
     }
 
     pub(super) fn self_target(
@@ -821,36 +893,35 @@ impl Processes {
         )
     }
 
-    pub(super) fn keeps_mount(&self, id: u32) -> bool {
-        self.images
+    // Avoid copying two full identities (including the name buffers)
+    // for every unused task on each open for write and dentry release.
+    fn live_objects(&self) -> impl Iterator<Item = &ExecIdentity> {
+        self.images[..self.image_end]
             .iter()
-            .flat_map(RunningImage::objects)
-            .any(|exe| exe.mount == id)
+            .flat_map(|img| img.exe.iter().chain(img.interpreter.iter()))
+    }
+
+    pub(super) fn keeps_mount(&self, id: u32) -> bool {
+        self.live_objects().any(|exe| exe.mount == id)
     }
 
     pub(super) fn keeps_image(&self, check: impl Fn(u32) -> bool) -> bool {
-        self.images
-            .iter()
-            .flat_map(RunningImage::objects)
-            .any(|exe| check(exe.inode))
+        self.live_objects().any(|exe| check(exe.inode))
     }
 
-    pub(super) fn keeps_exec(&self, check: impl Fn(ExecIdentity) -> bool) -> bool {
-        self.images
-            .iter()
-            .flat_map(RunningImage::objects)
-            .any(check)
+    pub(super) fn keeps_exec(&self, check: impl Fn(&ExecIdentity) -> bool) -> bool {
+        self.live_objects().any(check)
     }
 
     pub(super) fn keeps_dentry(&self, entry: super::ram::Entry) -> bool {
-        self.images
-            .iter()
-            .flat_map(RunningImage::objects)
-            .any(|exe| exe.entry == Some(entry))
+        self.live_objects().any(|exe| exe.entry == Some(entry))
     }
 
     pub(super) fn inherit_executable(&mut self, parent: usize, child: usize, pid: usize) {
         self.images[child] = self.images[parent];
+        if self.images[child].exe.is_some() {
+            self.image_end = self.image_end.max(child + 1);
+        }
         self.bind_executable(child, pid);
     }
 
@@ -864,7 +935,11 @@ impl Processes {
         &mut self,
         slot: usize,
     ) -> impl Iterator<Item = ExecIdentity> + use<> {
-        core::mem::replace(&mut self.images[slot], RunningImage::EMPTY).objects()
+        let previous = core::mem::replace(&mut self.images[slot], RunningImage::EMPTY);
+        while self.image_end > 0 && self.images[self.image_end - 1].exe.is_none() {
+            self.image_end -= 1;
+        }
+        previous.objects()
     }
 
     pub(super) fn image_mapping(
@@ -887,16 +962,20 @@ impl Processes {
         let (mode, links, size) = match inode {
             ROOT => (0o40555, 3, 0),
             SYS => (0o40555, 6, 0),
-            NET | IPV4 => (0o40555, 3, 0),
+            NET | IPV4 | CPU => (0o40555, 3, 0),
             CONF => (0o40555, 5, 0),
             LO..=ALL => (0o40555, 2, 0),
             FIRST_TAG..=LAST_TAG => (0o100644, 1, 0),
             DROP_CACHES => (0o100200, 1, 0),
-            KERNEL | FS | VM | INOTIFY_DIR | BOOT | SYSFS_ROOT | SYSFS_BLOCK | LIB_DIR
-            | LIB_MODULES | LIB_MODULES_REL => (0o40555, 2, 0),
+            DEVICES | SYSTEM | CPU0 | NODE | KERNEL | FS | VM | INOTIFY_DIR | BOOT | SYSFS_ROOT
+            | SYSFS_BLOCK | LIB_DIR | LIB_MODULES | LIB_MODULES_REL => (0o40555, 2, 0),
             _ if sysfs_loop_dir_index(inode).is_some() => (0o40555, 2, 0),
             _ if sysfs_loop_stat_index(inode).is_some() => (0o100444, 1, 0),
-            MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION | FILESYSTEMS => (0o100444, 1, 0),
+            // sysfs exposes a page-sized text attribute. Readers still
+            // stop at the actual end, including sendfile and splice.
+            CPU_ONLINE | CPU_POSSIBLE | CPU_PRESENT | CPU_OFFLINE => (0o100444, 1, 4096),
+            CGROUPS | NODE_MEMORY | MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION
+            | FILESYSTEMS => (0o100444, 1, 0),
             BOOT_CONFIG => (0o100444, 1, KERNEL_CONFIG_TEXT.len() as u64),
             LIB_MODULES_BUILTIN => (0o100444, 1, MODULES_BUILTIN_TEXT.len() as u64),
             LIB_MODULES_DEP => (0o100444, 1, 0),
@@ -924,7 +1003,7 @@ impl Processes {
                 {
                     (0o120777, 1, 0)
                 } else if (entry == PID_MOUNTS && live)
-                    || (matches!(entry, MAPS | MOUNTINFO) && has_table)
+                    || (matches!(entry, MAPS | MOUNTINFO | PID_CGROUP) && has_table)
                     || self.task(pid).is_ok_and(|task| {
                         task.stat.state != 0
                             && match entry {
@@ -1009,6 +1088,11 @@ impl Processes {
                 | CPUINFO
                 | VERSION
                 | FILESYSTEMS
+                | CPU_ONLINE
+                | CPU_POSSIBLE
+                | CPU_PRESENT
+                | CPU_OFFLINE
+                | NODE_MEMORY
                 | PID_MAX
                 | TAINTED
                 | PIPE_MAX_SIZE
@@ -1025,6 +1109,8 @@ impl Processes {
             match inode {
                 MEMINFO => memory().write_meminfo(&mut out),
                 CPUINFO => write_cpuinfo(&mut out),
+                CPU_ONLINE | CPU_POSSIBLE | CPU_PRESENT | NODE_MEMORY => writeln!(out, "0"),
+                CPU_OFFLINE => writeln!(out),
                 VERSION => {
                     let rel = core::str::from_utf8(RELEASE_NAME).unwrap_or("0.1.0");
                     let ver =
@@ -1033,7 +1119,7 @@ impl Processes {
                 }
                 FILESYSTEMS => write!(
                     out,
-                    "nodev\tproc\nnodev\ttmpfs\nnodev\toverlay\n\text4\n\text2\n\tvfat\n"
+                    "nodev\tproc\nnodev\ttmpfs\nnodev\toverlay\nnodev\tcgroup\nnodev\tcgroup2\n\text4\n\text2\n\tvfat\n"
                 ),
                 PID_MAX => writeln!(out, "{PROC_PID_MAX}"),
                 PIPE_MAX_SIZE => writeln!(out, "{}", pipe_max_size()),
@@ -1057,7 +1143,8 @@ impl Processes {
             inode,
             ROOT | SYS | KERNEL | FS | VM | INOTIFY_DIR | LO
                 ..=NET | BOOT | SYSFS_ROOT | SYSFS_BLOCK | LIB_DIR | LIB_MODULES | LIB_MODULES_REL
-        ) || sysfs_loop_dir_index(inode).is_some()
+        ) || matches!(inode, DEVICES | SYSTEM | CPU | CPU0 | NODE)
+            || sysfs_loop_dir_index(inode).is_some()
         {
             return Err(EISDIR);
         } else {
@@ -1112,6 +1199,7 @@ impl Processes {
                 (CPUINFO, 8, b"cpuinfo", true),
                 (VERSION, 8, b"version", true),
                 (FILESYSTEMS, 8, b"filesystems", true),
+                (CGROUPS, 8, b"cgroups", true),
             ]
         } else if dir == BOOT {
             &[
@@ -1143,6 +1231,38 @@ impl Processes {
                 (SYSFS_ROOT, 4, b".", true),
                 (ext4::ROOT, 4, b"..", true),
                 (SYSFS_BLOCK, 4, b"block", true),
+                (DEVICES, 4, b"devices", true),
+            ]
+        } else if dir == DEVICES {
+            &[
+                (DEVICES, 4, b".", true),
+                (SYSFS_ROOT, 4, b"..", true),
+                (SYSTEM, 4, b"system", true),
+            ]
+        } else if dir == SYSTEM {
+            &[
+                (SYSTEM, 4, b".", true),
+                (DEVICES, 4, b"..", true),
+                (CPU, 4, b"cpu", true),
+                (NODE, 4, b"node", true),
+            ]
+        } else if dir == CPU {
+            &[
+                (CPU, 4, b".", true),
+                (SYSTEM, 4, b"..", true),
+                (CPU_ONLINE, 8, b"online", true),
+                (CPU0, 4, b"cpu0", true),
+                (CPU_POSSIBLE, 8, b"possible", true),
+                (CPU_PRESENT, 8, b"present", true),
+                (CPU_OFFLINE, 8, b"offline", true),
+            ]
+        } else if dir == CPU0 {
+            &[(CPU0, 4, b".", true), (CPU, 4, b"..", true)]
+        } else if dir == NODE {
+            &[
+                (NODE, 4, b".", true),
+                (SYSTEM, 4, b"..", true),
+                (NODE_MEMORY, 8, b"has_normal_memory", true),
             ]
         } else if dir == SYSFS_BLOCK {
             &[
@@ -1283,6 +1403,7 @@ impl Processes {
                 (dir + FDINFO_DIR, 4, b"fdinfo", has_table),
                 (dir + MAPS, 8, b"maps", has_table),
                 (dir + MOUNTINFO, 8, b"mountinfo", has_table),
+                (dir + PID_CGROUP, 8, b"cgroup", has_table),
                 (dir + NS_DIR, 4, b"ns", has_table),
             ]
         };
@@ -1300,7 +1421,7 @@ impl Processes {
             while let Some(pid) = self
                 .processes()
                 .map(|p| p.stat.pid)
-                .chain(self.images.iter().map(|p| p.pid))
+                .chain(self.images[..self.image_end].iter().map(|p| p.pid))
                 .chain(table_pids.iter().copied())
                 .filter(|&pid| pid != 0 && base + u64::from(pid) > next)
                 .min()
@@ -1334,9 +1455,8 @@ pub(super) fn write_sysctl<U: super::User>(
     ptr: usize,
     len: usize,
     offset: u64,
-    cache: &mut super::DirIndex,
     networks: &mut [NetConfig; MAX_FILE_TABLES],
-) -> Result<usize> {
+) -> Result<(usize, u8)> {
     // A numeric sysctl consumes a whole value at the start of the file.
     let mut buf = [0; 64];
     if offset != 0 || len > buf.len() {
@@ -1348,7 +1468,7 @@ pub(super) fn write_sysctl<U: super::User>(
             .ok()
             .and_then(|s| s.trim_ascii().parse::<i32>().ok())
             .ok_or(super::EINVAL)?;
-        return Ok(len);
+        return Ok((len, 0));
     }
     let value = core::str::from_utf8(&buf[..len])
         .ok()
@@ -1356,8 +1476,8 @@ pub(super) fn write_sysctl<U: super::User>(
         .ok_or(super::EINVAL)?;
     match inode {
         DROP_CACHES => match value {
-            2 => cache.invalidate(),
-            1 | 3 | 4 => return Err(-95),
+            1..=3 => return Ok((len, value as u8)),
+            4 => return Err(-95),
             _ => return Err(super::EINVAL),
         },
         TAINTED => {
@@ -1407,7 +1527,7 @@ pub(super) fn write_sysctl<U: super::User>(
         }
         _ => return Err(super::EROFS),
     }
-    Ok(len)
+    Ok((len, 0))
 }
 
 fn decimal_usize(mut value: usize, buf: &mut [u8; 10]) -> &[u8] {
@@ -1717,7 +1837,18 @@ impl FileState {
             output[..count].copy_from_slice(&rest[..count]);
             return Ok(count);
         }
+        if inode == CGROUPS {
+            return self.cgroup_proc(None, offset, output);
+        }
+        if let Some((pid, PID_CGROUP)) = pid_entry(inode) {
+            return self.cgroup_proc(Some(pid), offset, output);
+        }
         self.proc.read(inode, offset, output, || self.memory())
+    }
+
+    pub(super) fn cgroup_target_uid(&self, pid: u32) -> Option<[u32; 2]> {
+        let ids = self.proc.task(pid).ok()?.stat.credentials.uid;
+        Some([ids.real, ids.saved])
     }
 
     pub(super) fn proc_entries(
@@ -1910,6 +2041,10 @@ impl FileState {
             .iter()
             .find(|m| m.id == mount && m.detached());
         if detached.is_some()
+            || matches!(
+                inode,
+                CPU | CPU0 | CPU_ONLINE | CPU_POSSIBLE | CPU_PRESENT | CPU_OFFLINE
+            )
             || self.instance_at_root(at).is_some()
             || (mount != self.mount_id(inode)
                 && (inode >= FIRST_INODE
@@ -2081,6 +2216,17 @@ impl FileState {
             CPUINFO => out.append(b"/proc/cpuinfo"),
             VERSION => out.append(b"/proc/version"),
             FILESYSTEMS => out.append(b"/proc/filesystems"),
+            CGROUPS => out.append(b"/proc/cgroups"),
+            DEVICES => out.append(b"/sys/devices"),
+            SYSTEM => out.append(b"/sys/devices/system"),
+            CPU => out.append(b"/sys/devices/system/cpu"),
+            NODE => out.append(b"/sys/devices/system/node"),
+            CPU0 => out.append(b"/sys/devices/system/cpu/cpu0"),
+            CPU_ONLINE => out.append(b"/sys/devices/system/cpu/online"),
+            CPU_POSSIBLE => out.append(b"/sys/devices/system/cpu/possible"),
+            CPU_PRESENT => out.append(b"/sys/devices/system/cpu/present"),
+            CPU_OFFLINE => out.append(b"/sys/devices/system/cpu/offline"),
+            NODE_MEMORY => out.append(b"/sys/devices/system/node/has_normal_memory"),
             BOOT => out.append(b"/boot"),
             BOOT_CONFIG => {
                 out.append(b"/boot/");
@@ -2152,6 +2298,7 @@ impl FileState {
                         FDINFO_DIR => "/fdinfo",
                         MAPS => "/maps",
                         MOUNTINFO => "/mountinfo",
+                        PID_CGROUP => "/cgroup",
                         NS_DIR => "/ns",
                         NS_MNT => "/ns/mnt",
                         _ => "",
@@ -2188,6 +2335,16 @@ impl FileState {
         };
     }
 
+    /// The supervisor has no userspace slot. RV publishes other tasks by value.
+    pub(crate) fn proc_priority(&mut self, slot: Option<usize>, nice: i8, rt_priority: u8) {
+        let stat = match slot {
+            Some(index) => &mut self.proc.tasks[index].stat,
+            None => &mut self.proc.supervisor.stat,
+        };
+        stat.nice = nice;
+        stat.rt_priority = rt_priority;
+    }
+
     /// Consult the published target snapshot, not the thread reading procfs.
     #[allow(dead_code)] // Consumer on C's /proc/<pid>/maps branch.
     pub(crate) fn can_read_maps(&self, pid: u32) -> Result<bool> {
@@ -2221,6 +2378,7 @@ impl FileState {
             self.fanotify_exec(loader);
         }
         let old = self.proc.drop_executable(slot);
+        self.proc.image_end = self.proc.image_end.max(slot + 1);
         self.proc.images[slot].exe = Some(identity);
         self.proc.images[slot].interpreter = interpreter;
         self.proc.bind_executable(slot, self.processes[slot].pid);

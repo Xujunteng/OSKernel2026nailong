@@ -4,14 +4,41 @@
 use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE};
 use crate::mm::{KERNEL_SPACE, MapPermission, VirtAddr};
 use crate::sync::UPSafeCell;
+#[cfg(not(feature = "disk-suite"))]
 use alloc::vec::Vec;
 use lazy_static::*;
-///Pid Allocator struct
+
+#[cfg(feature = "disk-suite")]
+mod suite;
+
+/// Linux tasks share one PID/TID namespace bounded by procfs.
+#[cfg(feature = "disk-suite")]
+pub struct PidAllocator {
+    ids: suite::Pool<{ crate::disk::PROC_PID_MAX }>,
+}
+
+#[cfg(feature = "disk-suite")]
+impl PidAllocator {
+    /// Start with the supervisor's PID.
+    pub fn new() -> Self {
+        Self {
+            ids: suite::Pool::new(),
+        }
+    }
+
+    fn try_alloc(&mut self) -> Option<PidHandle> {
+        self.ids.alloc().map(|(pid, slot)| PidHandle(pid, slot))
+    }
+}
+
+/// Teaching tasks retain ch5's immediate PID recycling.
+#[cfg(not(feature = "disk-suite"))]
 pub struct PidAllocator {
     current: usize,
     recycled: Vec<usize>,
 }
 
+#[cfg(not(feature = "disk-suite"))]
 impl PidAllocator {
     ///Create an empty `PidAllocator`
     pub fn new() -> Self {
@@ -20,17 +47,9 @@ impl PidAllocator {
             recycled: Vec::new(),
         }
     }
-    ///Allocate a pid
-    pub fn alloc(&mut self) -> PidHandle {
-        self.try_alloc().expect("boot PID")
-    }
     fn try_alloc(&mut self) -> Option<PidHandle> {
         if let Some(pid) = self.recycled.pop() {
             return Some(PidHandle(pid));
-        }
-        #[cfg(feature = "disk-suite")]
-        if self.current >= crate::disk::PROC_PID_MAX {
-            return None;
         }
         let pid = self.current;
         self.current += 1;
@@ -47,17 +66,42 @@ impl PidAllocator {
     }
 }
 
+impl PidAllocator {
+    ///Allocate a pid
+    pub fn alloc(&mut self) -> PidHandle {
+        self.try_alloc().expect("boot PID")
+    }
+}
+
 lazy_static! {
     pub static ref PID_ALLOCATOR: UPSafeCell<PidAllocator> =
         unsafe { UPSafeCell::new(PidAllocator::new()) };
 }
 ///Bind pid lifetime to `PidHandle`
-pub struct PidHandle(pub usize);
+pub struct PidHandle(pub usize, #[cfg(feature = "disk-suite")] usize);
+
+impl PidHandle {
+    // Sv39 retains intermediate tables after unmap. Index stacks and shared
+    // trap pages by peak simultaneous handles, never by the growing Linux ID.
+    pub(super) fn mapping_slot(&self) -> usize {
+        #[cfg(feature = "disk-suite")]
+        {
+            self.1
+        }
+        #[cfg(not(feature = "disk-suite"))]
+        {
+            self.0
+        }
+    }
+}
 
 impl Drop for PidHandle {
     fn drop(&mut self) {
-        //println!("drop pid {}", self.0);
-        PID_ALLOCATOR.exclusive_access().dealloc(self.0);
+        let mut allocator = PID_ALLOCATOR.exclusive_access();
+        #[cfg(feature = "disk-suite")]
+        allocator.ids.release(self.0, self.mapping_slot());
+        #[cfg(not(feature = "disk-suite"))]
+        allocator.dealloc(self.0);
     }
 }
 ///Allocate a pid from PID_ALLOCATOR
@@ -71,27 +115,27 @@ pub(super) fn try_pid_alloc() -> Result<PidHandle, isize> {
 }
 
 /// Return (bottom, top) of a kernel stack in kernel space.
-pub fn kernel_stack_position(app_id: usize) -> (usize, usize) {
-    let top = TRAMPOLINE - app_id * (KERNEL_STACK_SIZE + PAGE_SIZE);
+pub fn kernel_stack_position(slot: usize) -> (usize, usize) {
+    let top = TRAMPOLINE - slot * (KERNEL_STACK_SIZE + PAGE_SIZE);
     let bottom = top - KERNEL_STACK_SIZE;
     (bottom, top)
 }
 ///Kernelstack for app
 pub struct KernelStack {
-    pid: usize,
+    slot: usize,
 }
 
 impl KernelStack {
     ///Create a kernelstack from pid
     pub fn new(pid_handle: &PidHandle) -> Self {
-        let pid = pid_handle.0;
-        let (kernel_stack_bottom, kernel_stack_top) = kernel_stack_position(pid);
+        let slot = pid_handle.mapping_slot();
+        let (kernel_stack_bottom, kernel_stack_top) = kernel_stack_position(slot);
         KERNEL_SPACE.exclusive_access().insert_framed_area(
             kernel_stack_bottom.into(),
             kernel_stack_top.into(),
             MapPermission::R | MapPermission::W,
         );
-        KernelStack { pid: pid_handle.0 }
+        KernelStack { slot }
     }
     #[allow(unused)]
     ///Push a value on top of kernelstack
@@ -108,20 +152,20 @@ impl KernelStack {
     }
     ///Get the value on the top of kernelstack
     pub fn get_top(&self) -> usize {
-        let (_, kernel_stack_top) = kernel_stack_position(self.pid);
+        let (_, kernel_stack_top) = kernel_stack_position(self.slot);
         kernel_stack_top
     }
 }
 
 impl Drop for KernelStack {
     fn drop(&mut self) {
-        let (kernel_stack_bottom, _) = kernel_stack_position(self.pid);
+        let (kernel_stack_bottom, _) = kernel_stack_position(self.slot);
         let kernel_stack_bottom_va: VirtAddr = kernel_stack_bottom.into();
         KERNEL_SPACE
             .exclusive_access()
             .remove_area_with_start_vpn(kernel_stack_bottom_va.into());
         // Flush stale kernel-stack TLB translations before the freed physical
-        // frames or the same PID's kernel stack VA range are reused.
+        // frames or the same virtual slot are reused.
         unsafe { core::arch::asm!("sfence.vma") };
     }
 }

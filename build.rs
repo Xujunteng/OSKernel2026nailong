@@ -37,6 +37,7 @@ fn main() {
     });
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=third_party/la-musl");
+    println!("cargo:rerun-if-changed=third_party/musl-message.patch");
     println!("cargo:rerun-if-changed=scripts/build-la-musl-runtime.py");
     let status = Command::new("python3")
         .arg("scripts/build-la-musl-runtime.py")

@@ -118,7 +118,17 @@ enum SavedMask {
     Suspend(u64),
 }
 
+#[derive(Default)]
+enum SignalTurn {
+    #[default]
+    None,
+    Resume,
+    Yield,
+}
+
 pub(crate) struct ThreadSignals {
+    turn: SignalTurn,
+    handoff_frame: Option<usize>,
     pub(super) blocked: u64,
     shared: Arc<UPSafeCell<ProcessSignals>>,
     handlers: Arc<UPSafeCell<Handlers>>,
@@ -142,6 +152,8 @@ impl ThreadSignals {
     fn new(blocked: u64, table: Handlers) -> Self {
         // SAFETY: only the active hart reads/writes this table, without scheduling.
         Self {
+            turn: SignalTurn::None,
+            handoff_frame: None,
             blocked,
             handlers: Arc::new(unsafe { UPSafeCell::new(table) }),
             // SAFETY: process state is accessed on the same single hart.
@@ -159,6 +171,8 @@ impl ThreadSignals {
     pub(crate) fn child(&self, thread: bool) -> Self {
         if thread {
             Self {
+                turn: SignalTurn::None,
+                handoff_frame: None,
                 blocked: self.blocked,
                 shared: self.shared.clone(),
                 handlers: self.handlers.clone(),
@@ -174,7 +188,27 @@ impl ThreadSignals {
         self.handlers = Arc::clone(&parent.handlers);
     }
 
+    /// Called once per return to user mode. After sigreturn let the restored
+    /// context run until its next trap before offering another ordinary turn.
+    pub(crate) fn take_yield(&mut self) -> bool {
+        match core::mem::take(&mut self.turn) {
+            SignalTurn::None => false,
+            SignalTurn::Yield => true,
+            SignalTurn::Resume => {
+                self.turn = SignalTurn::Yield;
+                false
+            }
+        }
+    }
+
+    pub(super) fn on_group_exit(&mut self) {
+        self.private = Pending::default();
+        self.shared.exclusive_access().pending = Pending::default();
+    }
+
     pub(crate) fn exec(&mut self) {
+        self.turn = SignalTurn::None;
+        self.handoff_frame = None;
         if Arc::strong_count(&self.handlers) > 1 {
             let snapshot = *self.handlers.exclusive_access();
             // SAFETY: the new image is not running yet on this single hart.
@@ -195,6 +229,13 @@ impl ThreadSignals {
 
     pub(crate) fn can_dispatch(&self) -> bool {
         !self.stopped() || self.next(bit(SIGKILL)).is_some()
+    }
+
+    #[cfg(feature = "ltp-target-timeout")]
+    pub(crate) fn catches_user_signal(&self) -> bool {
+        [10, 12]
+            .into_iter()
+            .any(|sig| self.action(sig).handler > SIG_IGN)
     }
 
     fn action(&self, signo: usize) -> Action {
@@ -218,6 +259,9 @@ impl ThreadSignals {
 
     fn next(&self, mask: u64) -> Option<(PendingSource, Event)> {
         let table = self.shared.exclusive_access();
+        if self.private.is_empty() && table.pending.is_empty() {
+            return None;
+        }
         self.pending(&table)
             .filter(|(_, ev)| mask & bit(ev.signo) != 0)
             .min_by_key(|(source, ev)| (!matches!(source, PendingSource::Thread(_)), ev.signo))
@@ -296,10 +340,10 @@ pub(crate) fn auto_reap(parent: &TaskControlBlockInner) -> bool {
 
 fn queue(
     inner: &mut TaskControlBlockInner,
-    event: Event,
+    mut event: Event,
     room: bool,
     destination: Destination,
-) -> Result<bool, isize> {
+) -> Result<(bool, bool), isize> {
     let signo = event.signo;
     let action = inner.signals.action(signo);
     let blocked = inner.signals.blocked & bit(signo) != 0;
@@ -307,9 +351,16 @@ fn queue(
         matches!(inner.task_status, TaskStatus::WaitingForSignal(set) if set & bit(signo) != 0);
     // A blocked signal is still available to sigtimedwait.
     if action.ignored(signo) && !blocked && !waited {
-        return Ok(false);
+        return Ok((false, false));
     }
-    match destination {
+    event.handoff = event.handoff
+        && action.handler > SIG_IGN
+        && !blocked
+        && !waited
+        && inner.scheduling.priority == 0
+        && !matches!(inner.task_status, TaskStatus::WaitingForVfork(_))
+        && !inner.signals.stopped();
+    let fresh = match destination {
         Destination::Process => inner
             .signals
             .shared
@@ -317,8 +368,11 @@ fn queue(
             .pending
             .push(event, room)?,
         Destination::Thread => inner.signals.private.push(event, room)?,
-    }
-    Ok(waited || (!blocked && !action.ignored(signo)))
+    };
+    Ok((
+        waited || (!blocked && !action.ignored(signo)),
+        fresh && event.handoff,
+    ))
 }
 
 #[cfg(feature = "ltp-target-timeout")]
@@ -338,6 +392,11 @@ pub(super) fn raise_posix(n: crate::linux_posix_timers::Notice) -> bool {
             let table = inner.signals.shared.exclusive_access();
             table.pending.iter().any(|(_, ev)| ev.signo == n.signal)
         })
+}
+
+pub(super) fn raise_cpu(tgid: usize, signal: usize) {
+    // Process-directed SI_KERNEL, not a POSIX timer ID or thread signal.
+    send_group(&RUN.exclusive_access(), tgid, Event::new(signal, 128, 0));
 }
 
 pub(super) fn raise_alarm(tgid: usize) -> bool {
@@ -471,6 +530,21 @@ pub(crate) fn send_sigpoll_pgrp(pgid: usize, signo: usize, fd: i32) -> isize {
     0
 }
 
+// Only directed, standard signals between ordinary tasks request a turn.
+// A broadcast must finish visiting its targets before any dispatch.
+fn directed_event(
+    caller: &crate::task::TaskControlBlock,
+    signo: usize,
+    code: i32,
+    peer: bool,
+) -> Event {
+    let mut event = Event::new(signo, code, caller.tgid());
+    event.handoff = peer
+        && (1..32).contains(&signo)
+        && caller.inner_exclusive_access().scheduling.priority == 0;
+    event
+}
+
 pub(crate) fn tkill(tgid: Option<i32>, tid: usize, signo: usize) -> isize {
     let tid = tid as i32;
     let signo = signo as i32;
@@ -484,10 +558,16 @@ pub(crate) fn tkill(tgid: Option<i32>, tid: usize, signo: usize) -> isize {
     let Some(target) = target else {
         return -3;
     };
+    let caller = current_task().unwrap();
     send_to(
         &run,
         target,
-        Event::new(signo as usize, -6, current_task().unwrap().tgid()),
+        directed_event(
+            &caller,
+            signo as usize,
+            -6,
+            target.getpid() != caller.getpid(),
+        ),
         Destination::Thread,
     )
 }
@@ -516,7 +596,11 @@ pub(crate) fn kill(pid: usize, signo: usize) -> isize {
             return -3;
         }
         drop(inner);
-        return send_group(&run, pid as usize, Event::new(signo, 0, sender));
+        return send_group(
+            &run,
+            pid as usize,
+            directed_event(&caller, signo, 0, pid as usize != sender),
+        );
     }
     let mut found = false;
     for leader in run.visible_tasks().filter(|t| t.getpid() == t.tgid()) {
@@ -643,11 +727,13 @@ fn send_to(
     destination: Destination,
 ) -> isize {
     let signo = event.signo;
-    // All disk tasks have UID zero. Count each shared queue once, including a
-    // group whose leader exited while other threads are still running.
+    // Account per real UID, counting a shared queue only at its leader
+    // even when that leader has exited before its last worker.
     let room = signo == 0 || (signo < 32 && event.code >= 0) || {
+        let uid = target.credentials.exclusive_access().uid.real;
         let used: usize = run
             .tasks()
+            .filter(|task| task.credentials.exclusive_access().uid.real == uid)
             .map(|task| {
                 let inner = task.inner_exclusive_access();
                 let private = if matches!(
@@ -693,12 +779,22 @@ fn send_to(
         return -95; // Default terminal stops require orphaned-process-group handling.
     }
     match queue(&mut inner, event, room, destination) {
-        Ok(true) => {
+        Ok((wake, handoff)) => {
             drop(inner);
-            manager::interrupt_for_signal(target.clone());
+            if wake {
+                manager::interrupt_for_signal(target.clone());
+            }
+            // RUN and the caller's task references still exist here. Only
+            // request a yield. The user-return path performs the switch.
+            if handoff {
+                current_task()
+                    .unwrap()
+                    .inner_exclusive_access()
+                    .signals
+                    .turn = SignalTurn::Yield;
+            }
             0
         }
-        Ok(false) => 0,
         Err(e) => e,
     }
 }
@@ -720,6 +816,9 @@ pub(crate) fn dequeue_waited(
 
 fn next_action(inner: &TaskControlBlockInner) -> Option<Action> {
     let table = inner.signals.shared.exclusive_access();
+    if inner.signals.private.is_empty() && table.pending.is_empty() {
+        return None;
+    }
     inner
         .signals
         .pending(&table)
@@ -884,6 +983,9 @@ pub(crate) fn page_fault(address: usize, access: u8) -> Result<(), usize> {
 
 pub(crate) fn deliver_current() {
     let fatal = loop {
+        // A stopped group or sigsuspend may reschedule inside this loop.
+        // Refresh the CPU sampling interrupt on each return from a wait.
+        super::itimer::before_user_return();
         let task = current_task().unwrap();
         let mut inner = task.inner_exclusive_access();
         if inner.signals.stopped() {
@@ -932,6 +1034,10 @@ pub(crate) fn deliver_current() {
         if install_handler(&mut inner, event.signo, &event.info(), action, outer_mask).is_err() {
             break 11; // invalid handler, return trampoline or user stack
         }
+        if event.handoff && inner.scheduling.priority == 0 {
+            let frame = inner.get_trap_cx().x[2];
+            inner.signals.handoff_frame = Some(frame);
+        }
         return;
     };
     super::fatal_signal(fatal);
@@ -941,9 +1047,14 @@ pub(crate) fn sigreturn() -> ! {
     let ok = {
         let t = current_task().unwrap();
         let mut inner = t.inner_exclusive_access();
+        let frame = inner.get_trap_cx().x[2];
         match signal_frame::restore(&mut inner) {
             Ok(mask) => {
                 inner.signals.blocked = mask & !UNMASKABLE;
+                if inner.signals.handoff_frame == Some(frame) {
+                    inner.signals.handoff_frame = None;
+                    inner.signals.turn = SignalTurn::Resume;
+                }
                 true
             }
             Err(_) => false,

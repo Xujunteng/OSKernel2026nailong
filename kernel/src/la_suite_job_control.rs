@@ -51,7 +51,7 @@ impl Tasks<'_> {
         }
     }
 
-    // All suite tasks have real UID 0. Count that user's queued records, but
+    // Count records belonging to the receiver's real UID, but
     // compare with the receiving thread group's limit. An exited leader can
     // still own the shared queue on behalf of its surviving workers.
     fn sigqueue_room(&self, group: usize, number: u32, info: SignalInfo) -> bool {
@@ -59,10 +59,11 @@ impl Tasks<'_> {
             return true;
         }
         let limit = self.slots[group].limits.sigpending.soft;
+        let uid = self.slots[group].credentials.uid.real;
         let used: usize = self
             .slots
             .iter()
-            .filter(|t| t.state.is_live())
+            .filter(|t| t.state.is_live() && t.credentials.uid.real == uid)
             .map(|t| t.signals.pending.records() + t.shared_pending.records())
             .sum();
         used < limit

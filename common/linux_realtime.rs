@@ -1,13 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! One guest wall clock for both 64-bit suite ABIs. Never reprogram the
 //! emulated RTC or the monotonic counter used for scheduling and timeouts.
-use core::sync::atomic::{AtomicI64, Ordering};
+#[cfg(any(target_arch = "riscv64", test))]
+#[path = "linux_timex.rs"]
+mod timex;
+#[cfg(any(target_arch = "riscv64", test))]
+pub(crate) use timex::{counter_delay, discipline, tai};
 
-static OFFSET_NS: AtomicI64 = AtomicI64::new(0);
+// LA already disciplines the raw RTC and reprojects absolute waits in
+// la_timex. Apply only the explicit clock_settime offset at this layer.
+#[cfg(not(any(target_arch = "riscv64", test)))]
+mod timex {
+    use core::sync::atomic::{AtomicI64, Ordering};
+    static OFFSET_NS: AtomicI64 = AtomicI64::new(0);
+
+    pub(super) fn reset(_raw: u64, offset: i64) {
+        OFFSET_NS.store(offset, Ordering::Relaxed);
+    }
+
+    pub(super) fn adjust(raw: u64) -> u64 {
+        raw.saturating_add_signed(OFFSET_NS.load(Ordering::Relaxed))
+    }
+}
 const NS: u128 = 1_000_000_000;
 
 pub(crate) fn adjust(raw: u64) -> u64 {
-    raw.saturating_add_signed(OFFSET_NS.load(Ordering::Relaxed))
+    timex::adjust(raw)
 }
 
 pub(crate) fn set(
@@ -36,13 +54,42 @@ pub(crate) fn set(
     let Ok(offset) = i64::try_from(value as i128 - i128::from(now)) else {
         return -22;
     };
-    OFFSET_NS.store(offset, Ordering::Relaxed);
+    commit_offset(now, offset);
     0
+}
+
+/// Commit a validated offset after all user-memory accesses have succeeded.
+pub(crate) fn commit_offset(raw: u64, offset: i64) {
+    timex::reset(raw, offset);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_bad_clock_and_addresses_and_allows_unprivileged_query() {
+        let query = |id, addr| {
+            discipline(
+                id,
+                addr,
+                false,
+                || Some(100_000_000_000),
+                |_, _| Ok(()),
+                |_, b| {
+                    assert_eq!(b.len(), 208);
+                    Ok(())
+                },
+            )
+        };
+        assert_eq!(query(12, 1), -22);
+        assert_eq!(query(1, 1), -95);
+        assert_eq!(query(0, 0), -14);
+        assert_eq!(query(0, usize::MAX), -14);
+        assert_eq!(query(0, 1), 5);
+        assert_eq!(tai(23), 23);
+        assert_eq!(counter_delay(23), 23);
+    }
+
     #[test]
     fn only_a_valid_privileged_realtime_write_changes_the_guest_clock() {
         let write = |id, addr, cap, sec: i64, nsec: i64| {

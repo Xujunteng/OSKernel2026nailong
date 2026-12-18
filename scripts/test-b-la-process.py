@@ -19,7 +19,8 @@ def main():
     elf = disk / "process-probe"
     build_probe("la", "b_la_process_probe.rs", elf)
     pgroup = disk / "b_pgroup"
-    build_probe("la", "b_pgroup.rs", pgroup)
+    # Keep the growing probe away from the LA stack guard below 0x20000.
+    build_probe("la", "b_pgroup.rs", pgroup, base=0x100000)
     image = root_image(out, disk)
     media = {"path": str(image), "sha256": digest(image)}
     result = run_probe("la", elf, media, out / "boot")
@@ -53,7 +54,9 @@ def main():
                                               (value.decode() for value in masks.groups())))
     quota = b"LA sigpending UID quota, target limit, exit, dequeue and kill fallback verified"
     groups["sigpending_quota"] = quota in serial.splitlines()
-    groups["sigpending"] = bool(masks and pending in serial.splitlines() and groups["sigpending_quota"])
+    groups["sigqueue"] = b"LA queued siginfo FIFO and sigval64 verified" in serial.splitlines()
+    groups["sigpending"] = bool(masks and pending in serial.splitlines()
+                                and groups["sigpending_quota"] and groups["sigqueue"])
     suspend = b"LA sigsuspend pending and timer EINTR, handler mask and restored mask verified"
     groups["sigsuspend"] = suspend in serial.splitlines()
     waitid = b"LA waitid exit 123, EINVAL, WNOHANG, WNOWAIT, group and signal status verified"

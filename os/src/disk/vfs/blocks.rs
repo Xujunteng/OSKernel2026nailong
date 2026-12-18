@@ -229,8 +229,28 @@ impl Blocks {
 
 pub(super) enum FatMedia<'a> {
     Block(core::cell::RefMut<'a, Volume>),
-    Loop(super::loopdev::LoopDisk<'a>),
+    Loop(super::loopdev::LoopDisk),
     RamDisk(super::ramdisk::RamDiskMedia<'a>),
+}
+
+pub(crate) trait FileMedia: ReadAt {
+    fn file_cache(&self) -> Option<super::ram::LoopCache> {
+        None
+    }
+}
+
+#[cfg(test)]
+impl FileMedia for crate::Image {}
+#[cfg(test)]
+impl FileMedia for crate::BlockImage {}
+
+impl FileMedia for FatMedia<'_> {
+    fn file_cache(&self) -> Option<super::ram::LoopCache> {
+        match self {
+            Self::Loop(disk) => Some(disk.file_cache()),
+            _ => None,
+        }
+    }
 }
 
 impl ReadAt for FatMedia<'_> {

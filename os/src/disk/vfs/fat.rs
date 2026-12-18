@@ -390,6 +390,7 @@ impl Node {
 pub(super) struct Mount {
     volume: Option<Volume>,
     pub(super) covered: u32,
+    cache: Option<super::ram::LoopCache>,
     nodes: [Node; SLOTS],
     used: usize,
     free_clusters: Option<u32>,
@@ -398,25 +399,29 @@ pub(super) struct Mount {
 }
 
 impl Mount {
-    pub(super) const EMPTY: Self = Self {
-        volume: None,
-        covered: 0,
-        nodes: [Node::EMPTY; SLOTS],
-        used: 0,
-        free_clusters: None,
-        next_free: 2,
-        failed: false,
-    };
+    pub(super) const fn empty() -> Self {
+        Self {
+            volume: None,
+            covered: 0,
+            cache: None,
+            nodes: [Node::EMPTY; SLOTS],
+            used: 0,
+            free_clusters: None,
+            next_free: 2,
+            failed: false,
+        }
+    }
 
     pub(super) fn attach(
         &mut self,
         covered: u32,
         partition: Partition,
         writable: bool,
-        disk: &mut impl ReadAt,
+        disk: &mut impl super::blocks::FileMedia,
     ) -> Result<()> {
         let (volume, cluster) = Volume::open(partition, disk)?;
         let free_clusters = writable.then(|| volume.count_free(disk)).transpose()?;
+        self.cache = disk.file_cache();
         self.volume = Some(volume);
         self.free_clusters = free_clusters;
         self.failed = false;
@@ -432,6 +437,9 @@ impl Mount {
     }
 
     pub(super) fn clear(&mut self) {
+        if let Some(cache) = self.cache.take() {
+            cache.clear();
+        }
         self.volume = None;
         self.covered = 0;
         self.used = 0;
@@ -586,9 +594,16 @@ impl Mount {
         offset: u64,
         out: &mut [u8],
     ) -> Result<usize> {
+        let node = self.node(inode)?;
+        if let Some(cache) = self.cache {
+            let n = (u64::from(node.size).saturating_sub(offset) as usize).min(out.len());
+            if cache.read(inode, offset, &mut out[..n]) {
+                return Ok(n);
+            }
+        }
         self.volume
             .ok_or(ENOENT)?
-            .read_file(disk, self.node(inode)?, offset, out)
+            .read_file(disk, node, offset, out)
     }
 
     pub(super) fn fsid(&self) -> u64 {

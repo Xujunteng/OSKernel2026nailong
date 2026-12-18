@@ -33,6 +33,10 @@ impl ProcessLimits {
         self.0.exclusive_access().nproc.soft
     }
 
+    pub(super) fn nice_soft(&self) -> usize {
+        self.0.exclusive_access().nice.soft
+    }
+
     pub(super) fn core_soft(&self) -> usize {
         self.0.exclusive_access().core.soft
     }
@@ -68,6 +72,9 @@ pub(crate) fn stack_soft_limit() -> usize {
         .exclusive_access()
         .stack
         .soft
+        // Clamp before page rounding. RLIM_INFINITY must not overflow or
+        // expand a stack through the next fixed mapping at exec.
+        .min(RV_DISK_STACK_SIZE)
 }
 
 /// Exclusive upper bound on newly allocated fd numbers for the calling process.

@@ -32,9 +32,17 @@ def install(destination):
         with tarfile.open(ARCHIVE) as archive:
             archive.extractall(tmp, filter="data")
         work = Path(tmp) / VERSION
-        for name in ("clone-arguments.patch", "epoll-size.patch"):
+        for name in (
+            "clone-arguments.patch",
+            "epoll-size.patch",
+            "nice-errno.patch",
+            "../musl-message.patch",
+        ):
             with (SOURCE / name).open("rb") as patch:
                 subprocess.run(["patch", "-p1", "--fuzz=0"], cwd=work, stdin=patch, check=True)
+        # Forward Linux thread queries only. Keep musl's policy setters unchanged.
+        subprocess.run(["patch", "-p1", "--fuzz=0", "-i", SOURCE / "sched-queries.patch"],
+                       cwd=work, check=True)
         env = {**os.environ, "CC": str(Path(compiler).absolute()), "LC_ALL": "C",
                "CFLAGS": "-Os -march=rv64gc -mabi=lp64d",
                "LDFLAGS": "-Wl,-s,-z,max-page-size=4096"}

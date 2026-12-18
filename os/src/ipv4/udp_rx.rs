@@ -80,16 +80,45 @@ impl Queue {
     }
 }
 
+impl Socket {
+    fn accepts(&self, to: Endpoint, peer: Endpoint) -> bool {
+        self.local.port == to.port
+            && (self.local.addr == WILDCARD || self.local.addr == to.addr)
+            && self.peer.is_none_or(|remote| remote == peer)
+    }
+
+    // Apply the same queue limits and scheduling hints to each local copy.
+    // A full receiver drops its own datagram without blocking the sender.
+    fn enqueue_local(
+        &mut self,
+        sender: SocketId,
+        peer: Endpoint,
+        data: Vec<u8>,
+        storage: &mut usize,
+        sent: &mut udp::Sent,
+    ) {
+        let queue = &mut self.received;
+        if !queue.push(peer, data, self.buffers.rx, storage) {
+            return;
+        }
+        if queue.packets.len() == 1 {
+            // One direct wakeup per send. Other readers recheck their queues
+            // on the existing bounded network tick.
+            sent.readable.get_or_insert(self.id);
+        } else if self.id != sender {
+            // Yield on a burst when the next equal-sized packet would not fit.
+            sent.pressure |=
+                queue.packets.len() == MAX_PACKETS || queue.bytes + sent.bytes > self.buffers.rx;
+        }
+    }
+}
+
 // A connected receiver can share its local port with a wildcard socket.
 // Address and peer selection is identical for host-local and NIC delivery.
 fn recipient(entries: &mut [Socket], to: Endpoint, peer: Endpoint) -> Option<&mut Socket> {
     entries
         .iter_mut()
-        .filter(|s| {
-            s.local.port == to.port
-                && (s.local.addr == WILDCARD || s.local.addr == to.addr)
-                && s.peer.is_none_or(|remote| remote == peer)
-        })
+        .filter(|s| s.accepts(to, peer))
         .max_by_key(|s| (s.peer.is_some(), s.local.addr != WILDCARD, s.id))
 }
 
@@ -102,20 +131,37 @@ impl Network {
         data: Vec<u8>,
     ) -> udp::Sent {
         let mut sent = udp::Sent::new(data.len());
-        let Some(target) = recipient(&mut self.descriptors, to, peer) else {
+        if let Some(target) = recipient(&mut self.descriptors, to, peer) {
+            target.enqueue_local(sender, peer, data, &mut self.udp_storage, &mut sent);
+        }
+        sent
+    }
+
+    pub(super) fn deliver_multicast(
+        &mut self,
+        sender: SocketId,
+        to: Endpoint,
+        peer: Endpoint,
+        data: Vec<u8>,
+    ) -> udp::Sent {
+        let mut sent = udp::Sent::new(data.len());
+        let mut targets = self
+            .descriptors
+            .iter_mut()
+            .filter(|s| s.accepts(to, peer) && s.groups.contains(to.addr));
+        // Give the last matching socket the original allocation. Even when
+        // a copy fails, other subscribers can still receive the datagram.
+        let Some(last) = targets.next_back() else {
             return sent;
         };
-        let queue = &mut target.received;
-        if queue.push(peer, data, target.buffers.rx, &mut self.udp_storage) {
-            if queue.packets.len() == 1 {
-                sent.readable = Some(target.id);
-            } else if target.id != sender {
-                // Yield on a burst when the next equal-sized packet would not
-                // fit. A full queue still drops without blocking the sender.
-                sent.pressure = queue.packets.len() == MAX_PACKETS
-                    || queue.bytes + sent.bytes > target.buffers.rx;
+        for target in targets {
+            let mut copy = Vec::new();
+            if copy.try_reserve_exact(data.len()).is_ok() {
+                copy.extend_from_slice(&data);
+                target.enqueue_local(sender, peer, copy, &mut self.udp_storage, &mut sent);
             }
         }
+        last.enqueue_local(sender, peer, data, &mut self.udp_storage, &mut sent);
         sent
     }
 

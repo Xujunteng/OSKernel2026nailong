@@ -25,7 +25,23 @@ const THREAD_SHARING: usize = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
 pub(super) const MAX_CASE_TASKS: usize = (32 * 1024 * 1024) / crate::config::KERNEL_STACK_SIZE;
 const _: () = assert!(MAX_CASE_TASKS <= disk::MAX_FILE_TABLES);
 
-pub(crate) fn clone_process(args: [usize; 6]) -> isize {
+pub(crate) fn clone_process(id: usize, args: [usize; 6]) -> isize {
+    let (args, into) = if id == 435 {
+        match crate::linux_process_abi::decode_clone3(args, disk::load_user_bytes, |addr, len| {
+            translated_byte_buffer(
+                crate::task::current_user_token(),
+                addr as *const u8,
+                len,
+                UserAccess::Write,
+            )
+            .is_some()
+        }) {
+            Ok(decoded) => decoded,
+            Err(e) => return e,
+        }
+    } else {
+        (args, None)
+    };
     let [flags, stack, parent_tid, tls, child_tid, _] = args;
     // Descriptor sharing is independent of VM and thread-group membership.
     let supported = CLONE_FILES
@@ -39,8 +55,9 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
             == 0;
     const CLONE_NEWNS: usize = 0x0002_0000;
     const CLONE_NEWNET: usize = 0x4000_0000;
+    const CLONE_NEWCGROUP: usize = 0x0200_0000;
     let new_mnt = flags & CLONE_NEWNS != 0;
-    let process_opts = supported | CLONE_PARENT | CLONE_NEWNET | CLONE_NEWNS;
+    let process_opts = supported | CLONE_PARENT | CLONE_NEWNET | CLONE_NEWCGROUP | CLONE_NEWNS;
     let fork = flags & !process_opts == SIGCHLD || (new_mnt && flags & !process_opts == 0);
     let vfork = flags == (CLONE_VM | CLONE_VFORK | SIGCHLD);
     let shared = flags & !(process_opts | CLONE_FS | CLONE_SIGHAND) == (SIGCHLD | CLONE_VM);
@@ -61,7 +78,7 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         return -22;
     }
     let parent = current_task().expect("clone from a suite task");
-    if (flags & (CLONE_NEWNET | CLONE_NEWNS) != 0)
+    if flags & (CLONE_NEWNET | CLONE_NEWCGROUP | CLONE_NEWNS) != 0
         && !parent
             .credentials
             .exclusive_access()
@@ -119,6 +136,11 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
             .children
             .retain(|p| !Arc::ptr_eq(p, &child))
     };
+    // A supervised shell job owns its mounts for the lifetime of the job,
+    // including any surviving descendants. Keep explicit FS sharing intact.
+    #[cfg(feature = "ltp-job-groups")]
+    let new_mnt =
+        new_mnt || (!thread && flags & CLONE_FS == 0 && super::itimer::starts_job(parent.tgid()));
     if let Err(error) = disk::clone_files(
         parent.tgid(),
         parent.getpid(),
@@ -126,8 +148,12 @@ pub(crate) fn clone_process(args: [usize; 6]) -> isize {
         thread,
         flags & CLONE_FILES != 0,
         flags & CLONE_FS != 0,
-        flags & CLONE_NEWNET != 0,
-        new_mnt,
+        (
+            flags & CLONE_NEWNET != 0,
+            flags & CLONE_NEWCGROUP != 0,
+            new_mnt,
+            into,
+        ),
     ) {
         if !thread {
             undo_fork();
@@ -246,7 +272,11 @@ pub(super) fn finish_child(run: &super::Run, task: &Arc<TaskControlBlock>, code:
     // The wait calls only need exit status and usage. Release the child's file-page pins
     // and address space now, even if its parent waits much later.
     inner.memory_set.recycle_data_pages();
-    for orphan in inner.children.drain(..) {
+    // A delayed wait only needs the leader's status and usage. Release
+    // the child vector capacity and any no-longer-consumable queue storage.
+    inner.signals.on_group_exit();
+    inner.wait_group = None;
+    for orphan in core::mem::take(&mut inner.children) {
         orphan.inner_exclusive_access().parent = None;
     }
     drop(inner);

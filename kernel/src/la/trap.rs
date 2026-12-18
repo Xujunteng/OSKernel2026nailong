@@ -57,6 +57,12 @@ impl Context {
         }
     }
 
+    /// Counter sampled by the trap entry before saving the user registers.
+    #[cfg(feature = "la-suite")]
+    pub(crate) fn trap_ticks(&self) -> u64 {
+        self.user_leave
+    }
+
     #[cfg(feature = "la-suite")]
     pub fn last_user_ticks(&self) -> u64 {
         self.user_leave.wrapping_sub(self.user_enter)
@@ -99,22 +105,50 @@ pub unsafe fn resume(space: &AddressSpace<'_>, context: &mut Context) -> Trap {
 /// # Safety
 /// Caller must own the context, live user mappings and boot-hart timer, with
 /// kernel interrupts disabled and entry and SP satisfying the user's ABI.
+#[cfg(not(feature = "la-suite"))]
 pub unsafe fn resume_for(
     space: &AddressSpace<'_>,
     context: &mut Context,
     ticks: Option<usize>,
 ) -> Trap {
+    if let Some(interval) = ticks {
+        super::timer::arm(interval);
+    }
     // SAFETY: the same entry contract applies. Return on the first syscall.
-    unsafe { resume_with(space, context, ticks, |_| None) }
+    let event = unsafe { enter(space, context, ticks.is_some(), |_| None) };
+    if ticks.is_some() {
+        super::timer::stop();
+    }
+    event
 }
 
 /// # Safety
 /// As for resume_for. An inline handler must not block, switch tasks, edit
 /// translations or alter interrupt state. None leaves the call untouched.
-pub(crate) unsafe fn resume_with(
+#[cfg(feature = "la-suite")]
+pub(crate) unsafe fn resume_until(
     space: &AddressSpace<'_>,
     context: &mut Context,
-    ticks: Option<usize>,
+    timer: &mut super::timer::DispatchTimer,
+    deadline: u64,
+    inline: impl FnMut(&Context) -> Option<usize>,
+) -> Trap {
+    timer.arm_until(deadline);
+    // SAFETY: the suite owns the timer and mappings through the whole batch.
+    let event = unsafe { enter(space, context, true, inline) };
+    // A synchronous exception may also report a pending timer interrupt.
+    if event.pending & super::timer::IRQ != 0 {
+        timer.cancel();
+    }
+    event
+}
+
+/// # Safety
+/// As for resume_until. The caller arms and acknowledges the timer.
+unsafe fn enter(
+    space: &AddressSpace<'_>,
+    context: &mut Context,
+    timed: bool,
     mut inline: impl FnMut(&Context) -> Option<usize>,
 ) -> Trap {
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
@@ -134,17 +168,14 @@ pub(crate) unsafe fn resume_with(
         }
         asm!("csrwr {root}, 0x19", "dbar 0", "ibar 0",
             root = inout(reg) space.root() => _, options(nostack));
-        if let Some(interval) = ticks {
-            super::timer::arm(interval);
-        }
         #[cfg(feature = "la-nx-guard")]
         asm!("csrwr $zero, 0x33", options(nostack));
-        let prmd = if ticks.is_some() { 7 } else { 3 };
+        let prmd = if timed { 7 } else { 3 };
         __la_enter(context, prmd);
         // Preserve the original quantum across short, nonblocking calls.
         // Bound the batch even with no pending interrupt. Charge only the
         // PLV3 intervals as user CPU time and retain the last trap verbatim.
-        if ticks.is_some() && !cfg!(feature = "la-nx-guard") {
+        if timed && !cfg!(feature = "la-nx-guard") {
             let mut elapsed = 0u64;
             for _ in 0..32 {
                 if context.plv != 3
@@ -174,7 +205,7 @@ pub(crate) unsafe fn resume_with(
             // This is only a hint. Revalidate the whole block below.
             let mut retry = RETRY.swap(usize::MAX, core::sync::atomic::Ordering::Relaxed);
             while context.plv == 3 && matches!((context.estat >> 16) & 63, 1 | 2) {
-                let resume = ticks.is_some() && context.pc == retry;
+                let resume = timed && context.pc == retry;
                 retry = usize::MAX;
                 if !resume {
                     let instruction: usize;
@@ -188,7 +219,7 @@ pub(crate) unsafe fn resume_with(
                 // bursts between syscalls. Wait for four batches' worth
                 // of work in one dispatch, including repeated short loops.
                 const HOT_WORK: usize = 4 * 4096;
-                if ticks.is_some() && (resume || work >= HOT_WORK) {
+                if timed && (resume || work >= HOT_WORK) {
                     work = 0;
                     if native(space, context, prmd, &mut elapsed, &mut fresh) {
                         break;
@@ -198,18 +229,17 @@ pub(crate) unsafe fn resume_with(
             }
             context.user_enter = context.user_enter.wrapping_sub(elapsed);
         }
-        if ticks.is_some() {
-            super::timer::stop();
-        }
         asm!("csrwr $zero, 0x19", options(nostack));
-        // Restrict reuse to ordinary file and metadata operations.
+        // Like file calls, nanosleep and clock_nanosleep normally resume
+        // at pc + 4. IDLE by itself does not invalidate user translations.
+        // Re-entry still checks root, mapping changes and continuation PC.
         // In particular restore a cold TLB on signal setup and return:
         // QEMU 9.2.1 can recurse on a hot fetch from an NX data page.
         if cfg!(feature = "la-suite")
             && !cfg!(feature = "la-nx-guard")
             && context.plv == 3
             && (context.estat >> 16) & 63 == 11
-            && matches!(context.regs[11], 35..=38 | 45..=49 | 56..=71 | 78..=83 | 285 | 291)
+            && matches!(context.regs[11], 35..=38 | 45..=49 | 56..=71 | 78..=83 | 101 | 115 | 285 | 291)
         {
             #[cfg(feature = "la-suite")]
             NEXT_PC.store(

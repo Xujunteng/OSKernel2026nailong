@@ -37,6 +37,7 @@ pub(crate) struct Limits {
     pub nproc: Limit,
     pub nofile: Limit,
     pub sigpending: Limit,
+    pub nice: Limit,
 }
 
 impl Limits {
@@ -51,6 +52,7 @@ impl Limits {
             nproc: Limit::fixed(tasks),
             nofile: Limit::fixed(nofile),
             sigpending: Limit::fixed(sigpending),
+            nice: Limit::fixed(0),
         }
     }
 
@@ -67,16 +69,17 @@ impl Limits {
             6 => &mut self.nproc,
             7 => &mut self.nofile,
             11 => &mut self.sigpending,
+            13 => &mut self.nice,
             // No per-process cap on CPU, data, RSS, locked memory, AS,
             // locks or RT runtime. Physical/VM capacity is independent.
             0 | 2 | 5 | 8..=10 | 15 => return query_only(usize::MAX, change),
-            // No POSIX MQ quota or unprivileged nice/RT priority boost.
-            12..=14 => return query_only(0, change),
+            // No POSIX MQ quota or unprivileged RT priority boost.
+            12 | 14 => return query_only(0, change),
             _ => return Err(-22),
         };
-        // NPROC is independent of the fixed capacity of each task table.
-        // Keep the pre-existing ceilings on other managed resources.
-        current.update(change, resource == 6 && privileged)
+        // STACK, NPROC and NICE are policy limits.
+        // Each loader still bounds the actual stack by its address layout.
+        current.update(change, matches!(resource, 3 | 6 | 13) && privileged)
     }
 }
 

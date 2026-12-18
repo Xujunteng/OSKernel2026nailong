@@ -36,6 +36,14 @@ use ext4::ReadAt;
 struct DiskView;
 
 impl ReadAt for DiskView {
+    fn drop_read_cache(&mut self) {
+        crate::mm::select_exec_text(None);
+        crate::task::disk_suite::clear_exec_cache();
+        if let Some(disk) = DISK.exclusive_access().as_mut() {
+            disk.drop_read_cache();
+        }
+    }
+
     fn size_bytes(&self) -> u64 {
         DISK.exclusive_access()
             .as_ref()
@@ -177,8 +185,18 @@ pub(crate) fn discard_file_waiters() {
     POLL_WAITERS.clear();
 }
 
+pub(crate) fn sync_current_memcg() {
+    let mut files = FILES.exclusive_access();
+    if !files.cgroup_memory_active() {
+        return;
+    }
+    if let Some(task) = crate::task::current_task() {
+        let _ = files.select_task(task.tgid(), task.getpid());
+    }
+}
+
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
-    if matches!(id, 63..=66 | 198 | 200..=210 | 242)
+    if matches!(id, 63..=66 | 198 | 200..=212 | 242 | 243 | 269)
         && let Some(value) = socket_call(id, args)
     {
         return Some(value);
@@ -344,12 +362,16 @@ fn deliver_pending_signals() {
 }
 
 fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
+    let mut unix_wait = None;
     let lock_wait = id == 25 && is_blocking_record_lock(args[1] as u32);
     // Regular-file writes and truncates may queue SIGXFSZ for the caller.
     let tid = crate::task::current_task().unwrap().getpid();
     loop {
         let (result, before, after, truncation, lease_deadline, interest) =
             with_files(|files, fs| {
+                if let Some(wait) = unix_wait {
+                    files.check_unix_wait(wait, id, &args)?;
+                }
                 let before = files.pipe_generation();
                 if let Some(pid) = files.proc_maps_request(id, args) {
                     crate::task::disk_suite::usage::publish_proc_stats(files);
@@ -380,6 +402,7 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                     files.take_file_truncation(),
                     wait_rem_ns,
                     if result.is_none() {
+                        unix_wait = files.unix_wait(id, &args);
                         files.local_io_wait(id, args[0])
                     } else {
                         None
@@ -387,7 +410,9 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
                 ))
             })?;
         if let Some((file, first)) = truncation {
-            crate::task::disk_suite::invalidate_file(file, first);
+            crate::task::disk_suite::invalidate_file(super::FileInvalidation::Truncate(
+                file, first,
+            ));
         }
         deliver_pending_signals();
         notify_pipe_change(before, after);
@@ -397,7 +422,15 @@ fn file_transfer(id: usize, args: [usize; 6]) -> Result<isize, isize> {
             notify_poll_change();
         }
         if let Some(value) = result {
-            if value == EPIPE {
+            // sendto(MSG_NOSIGNAL) returns EPIPE without raising SIGPIPE.
+            if value == EPIPE
+                && match id {
+                    206 => args[3] & 0x4000 == 0,
+                    269 => args[3] & 0x4000 == 0,
+                    211 => args[2] & 0x4000 == 0,
+                    _ => true,
+                }
+            {
                 signals::broken_pipe();
             }
             return Ok(value);
@@ -450,16 +483,40 @@ fn network_deadline(deadline: Option<usize>) -> usize {
 /// Wait outside both the VFS and network borrows so another thread can send.
 /// Check the original socket ID after waking in case its fd was closed/reused.
 fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
-    use super::vfs::rv_socket::Attempt;
+    use super::vfs::rv_socket::{Attempt, ReceiveBatch};
+    let mut batch = ReceiveBatch::default();
     use crate::{task, timer};
     let mut expected = None;
+    let mut unix_wait = None;
     let mut deadline = None;
     loop {
         let mut interest = None;
         let result = with_process_files(|files| {
+            if id == 64
+                && expected.is_none()
+                && unix_wait.is_none()
+                && let Some(n) = files.try_ram_write::<UserMemory>(args[0], args[1], args[2])?
+            {
+                let generation = files.pipe_generation();
+                return Ok((Ok(Some(Attempt::Done(n))), generation, generation));
+            }
             let before = files.pipe_generation();
-            let attempt = files.socket_call::<UserMemory>(id, args, expected);
+            if let Some(wait) = unix_wait {
+                files.check_unix_wait(wait, id, &args)?;
+            }
+            let attempt = if id == 243 {
+                files.receive_many::<UserMemory>(
+                    args,
+                    expected,
+                    &mut batch,
+                    timer::frequency() as u64,
+                    || timer::get_time() as u64,
+                )
+            } else {
+                files.socket_call::<UserMemory>(id, args, expected)
+            };
             if matches!(attempt, Ok(Some(Attempt::WaitLocal(_)))) {
+                unix_wait = files.unix_wait(id, &args);
                 interest = files.local_io_wait(id, args[0]);
             }
             Ok((attempt, before, files.pipe_generation()))
@@ -470,10 +527,24 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
         });
         let attempt = match result {
             Ok(attempt) => attempt?,
+            Err(_) if batch.done != 0 => return Some(batch.done as isize),
             Err(e) => return Some(e),
         };
         match attempt {
             Attempt::Done(count) => return Some(count as isize),
+            Attempt::Batch(n, datagrams) => {
+                let mut pressure = false;
+                for sent in datagrams {
+                    if let Some(receiver) = sent.readable {
+                        UDP_READERS.wake_matching(|id| *id == receiver);
+                    }
+                    pressure |= sent.pressure;
+                }
+                if pressure {
+                    task::suspend_current_and_run_next();
+                }
+                return Some(n as isize);
+            }
             Attempt::Datagram(sent) => {
                 if let Some(receiver) = sent.readable {
                     UDP_READERS.wake_matching(|id| *id == receiver);
@@ -486,9 +557,12 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
             }
             Attempt::WaitLocal(generation) => {
                 if task::disk_suite::signals::current_has_deliverable() {
+                    if batch.done != 0 {
+                        return Some(batch.done as isize);
+                    }
                     return Some(task::disk_suite::signals::ERESTARTSYS);
                 }
-                park_file_waiter(generation, None, interest);
+                park_file_waiter(generation, batch.end.map(|t| t as usize), interest);
             }
             Attempt::Wait { socket, timeout_us } => {
                 let now = timer::get_time();
@@ -500,10 +574,19 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                         .min(usize::MAX as u128) as usize;
                     deadline = Some(now.saturating_add(ticks));
                 }
+                if let Some(end) = batch.end {
+                    deadline = Some(deadline.map_or(end as usize, |d| d.min(end as usize)));
+                }
                 if deadline.is_some_and(|end| now >= end) {
+                    if batch.done != 0 {
+                        return Some(batch.done as isize);
+                    }
                     return Some(if id == 203 { -115 } else { -11 });
                 }
                 if task::disk_suite::signals::current_has_deliverable() {
+                    if batch.done != 0 {
+                        return Some(batch.done as isize);
+                    }
                     return Some(if deadline.is_some() {
                         -4
                     } else {
@@ -512,7 +595,9 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                 }
                 expected = Some(socket);
                 let next = network_deadline(deadline);
-                if matches!(id, 63 | 65 | 207) && crate::ipv4::udp::queued(socket).is_some() {
+                if matches!(id, 63 | 65 | 207 | 212 | 243)
+                    && crate::ipv4::udp::queued(socket).is_some()
+                {
                     // Keep the bounded wake for wire traffic, close and signals.
                     UDP_READERS.park_with_interest(socket, Some(next), || {
                         crate::ipv4::udp::queued(socket) == Some(false)
@@ -525,6 +610,17 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
     }
 }
 
+#[cfg(feature = "ltp-job-groups")]
+pub(crate) fn begin_scratch(pid: usize) {
+    FILES.exclusive_access().begin_scratch(pid);
+}
+#[cfg(feature = "ltp-job-groups")]
+pub(crate) fn take_scratch(allow: bool) -> Option<alloc::string::String> {
+    with_process_files(|files| Ok(files.take_scratch(allow)))
+        .ok()
+        .flatten()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn clone_files(
     parent_tgid: usize,
@@ -533,8 +629,7 @@ pub(crate) fn clone_files(
     thread: bool,
     share_files: bool,
     share_fs: bool,
-    new_net: bool,
-    new_mnt: bool,
+    (new_net, new_cgroup, new_mnt, into): (bool, bool, bool, Option<usize>),
 ) -> Result<(), isize> {
     let mut files = FILES.exclusive_access();
     if thread {
@@ -555,7 +650,24 @@ pub(crate) fn clone_files(
             share_fs,
             new_net,
             new_mnt,
-        )
+        )?;
+        let mut prepare = || -> Result<(), isize> {
+            if let Some(fd) = into {
+                let caller = crate::task::current_task().ok_or(-3isize)?;
+                let credentials = *caller.credentials.exclusive_access();
+                files.cgroup_move_child(child_tid, fd, credentials)?;
+            }
+            if new_cgroup {
+                files.cgroup_new_namespace(child_tid)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = prepare() {
+            files.exit_process(child_tid);
+            files.select_task(parent_tgid, parent_tid)?;
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -597,6 +709,15 @@ pub(crate) fn load_exec_at(
     with_files(|files, fs| files.load_exec_at(fs, at, path, output, cached))
 }
 
+pub(crate) fn load_exec_cached(
+    at: (usize, usize),
+    path: &str,
+    buffer: &mut [u8],
+    cache: &mut crate::linux_exec::ExecBufferCache,
+) -> Result<crate::linux_exec::CachedExec<usize, super::vfs::ExecIdentity>, isize> {
+    with_files(|files, fs| files.load_exec_cached(fs, at, path, buffer, cache))
+}
+
 pub(crate) fn exec_identity(path: &str) -> Result<super::vfs::ExecIdentity, isize> {
     with_files(|files, fs| files.exec_identity(fs, path))
 }
@@ -630,6 +751,12 @@ pub(crate) fn load_user_bytes(address: usize, output: &mut [u8]) -> Result<(), i
 pub(crate) struct MappedNode(pub(crate) MappingSource);
 
 impl MappedNode {
+    pub(crate) fn remove(&self, offset: usize, len: usize) -> Result<(), isize> {
+        FILES
+            .exclusive_access()
+            .remove_mapped::<UserMemory>(&self.0, offset, len)
+    }
+
     pub(crate) fn open(fd: usize, shared: bool, prot: u8) -> Result<Self, isize> {
         with_files(|files, fs| files.map_source_prot(fs, fd, shared, prot).map(Self))
     }
@@ -699,6 +826,15 @@ fn vfs_realtime_ns() -> u64 {
 struct UserMemory;
 
 impl User for UserMemory {
+    fn independent_ram_buffer(ptr: usize, len: usize, store: bool) -> bool {
+        let access = if store {
+            UserAccess::Write
+        } else {
+            UserAccess::Read
+        };
+        mm::resident_user_buffer(current_user_token(), ptr, len, access)
+    }
+
     fn fsize_limit() -> usize {
         crate::task::disk_suite::rlimit::fsize_soft_limit()
     }

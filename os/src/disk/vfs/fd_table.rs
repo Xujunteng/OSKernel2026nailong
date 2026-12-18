@@ -12,7 +12,8 @@ pub(super) const TASKS: usize = super::MAX_FILE_TABLES;
 #[derive(Clone, Copy)]
 pub(super) struct TaskFiles {
     pub(super) tid: usize,
-    process: usize,
+    pub(super) process: usize,
+    pub(super) groups: [u32; super::cgroup::SLOTS],
     fs: usize,
     table: usize,
     pub(super) mnt_ns: u32,
@@ -22,6 +23,7 @@ impl TaskFiles {
     pub(super) const EMPTY: Self = Self {
         tid: 0,
         process: 0,
+        groups: [0; super::cgroup::SLOTS],
         fs: 0,
         table: 0,
         mnt_ns: 0,
@@ -49,6 +51,7 @@ pub(crate) struct ExecFiles(Option<FdTable>);
 impl FileState {
     pub(super) fn init_tables(&mut self) {
         self.tasks.fill(TaskFiles::EMPTY);
+        self.task_end = 1;
         self.current = 0;
         self.tasks[0].tid = UNBOUND_PID;
         self.tasks[0].mnt_ns = 1;
@@ -59,6 +62,7 @@ impl FileState {
             }
         }
         self.tables[0].users = 1;
+        self.sync_memcg();
     }
 
     pub(super) fn table_id(&self) -> usize {
@@ -102,6 +106,7 @@ impl FileState {
         }
         self.active = self.tasks[self.current].process;
         self.fs_index = self.tasks[self.current].fs;
+        self.sync_memcg();
         Ok(())
     }
 
@@ -215,6 +220,7 @@ impl FileState {
                 Ok(res) => res,
                 Err(error) => {
                     self.exit_process(child);
+                    let _ = self.select_task(parent, tid);
                     return Err(error);
                 }
             };
@@ -295,7 +301,11 @@ impl FileState {
         let parent_ns = self.tasks[self.current].mnt_ns.max(1);
         if !thread {
             self.processes[process] = ProcessFiles {
+                #[cfg(any(test, feature = "ltp-job-groups"))]
+                scratch: self.processes[self.active].scratch,
                 pid: child_tid,
+                resident: None,
+                cgroup_ns: self.processes[self.active].cgroup_ns,
                 net: self.processes[self.active].net,
                 fs,
                 mnt_ns: parent_ns,
@@ -303,8 +313,10 @@ impl FileState {
             self.proc
                 .inherit_executable(self.active, process, child_tid);
         }
+        self.task_end = self.task_end.max(index + 1);
         self.tasks[index] = TaskFiles {
             tid: child_tid,
+            groups: self.tasks[self.current].groups,
             process,
             fs,
             table,
@@ -332,6 +344,7 @@ impl FileState {
         let table = &mut self.tables[task.table];
         table.users -= 1;
         if table.users == 0 {
+            self.dnotifies.remove_table(task.table);
             let mut start = 0;
             while let Some((fd, _)) = self.tables[task.table].entries.next_open_from(start) {
                 self.close(fd).expect("live descriptor");
@@ -343,6 +356,9 @@ impl FileState {
             released.closed = released.closed.wrapping_add(1);
         }
         self.tasks[index] = TaskFiles::EMPTY;
+        while self.task_end > 0 && self.tasks[self.task_end - 1].tid == 0 {
+            self.task_end -= 1;
+        }
         if task.tid != self.processes[task.process].pid {
             self.release_paths(task.fs);
             self.release_mount_ns(task.mnt_ns);
@@ -351,7 +367,7 @@ impl FileState {
 
     pub(super) fn release_process_tables(&mut self) {
         let process = self.active;
-        for slot in 0..TASKS {
+        for slot in 0..self.task_end {
             if self.tasks[slot].tid != 0 && self.tasks[slot].process == process {
                 self.release_task(slot);
             }

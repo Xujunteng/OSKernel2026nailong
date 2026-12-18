@@ -180,10 +180,8 @@ impl RecordLocks {
     pub(super) fn close(&mut self, table: usize, fd: usize, slot: usize, file: OpenFile) -> bool {
         let identity = File::of(slot, file.object);
         let before = self.held.len();
-        self.held.retain(|lock| {
-            !(lock.file == identity && lock.owner == Owner::Table(table)
-                || file.references == 1 && lock.owner == Owner::Description(slot))
-        });
+        self.held
+            .retain(|lock| lock.file != identity || lock.owner != Owner::Table(table));
         let mut wake = self.held.len() != before;
         for wait in &mut self.waiters {
             if wait.table == table && wait.fd == fd && !wait.closed {
@@ -192,6 +190,14 @@ impl RecordLocks {
             }
         }
         wake
+    }
+
+    // A queued SCM_RIGHTS may outlive every fd referring to this description.
+    pub(super) fn release_description(&mut self, slot: usize) -> bool {
+        let before = self.held.len();
+        self.held
+            .retain(|lock| lock.owner != Owner::Description(slot));
+        self.held.len() != before
     }
 
     pub(super) fn discard_waiters(&mut self, pid: usize) {

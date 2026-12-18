@@ -283,7 +283,7 @@ impl<'a> Program<'a> {
         )?;
         // SAFETY: the full backing is exclusively borrowed and disjoint
         // from the parsed ELF. install_image initializes every mapped byte.
-        unsafe { self.install_image(&start.mapping, image.as_mut_ptr(), 0) };
+        unsafe { self.install_image(&start.mapping, image.as_mut_ptr(), 0..0) };
         Ok(start)
     }
 
@@ -333,9 +333,14 @@ impl<'a> Program<'a> {
     /// The mapping must be the one just prepared for this program. The
     /// caller exclusively owns mapping.used_bytes() writable bytes at dst,
     /// disjoint from both ELF inputs. The pages may be uninitialized.
-    /// A nonzero shared prefix is a whole read-only first PT_LOAD
-    /// already installed in a separate immutable backing.
-    pub(crate) unsafe fn install_image(&self, mapping: &ImageMapping, dst: *mut u8, shared: usize) {
+    /// A nonempty shared interval is one entire read-only PT_LOAD
+    /// installed separately by the caller (main image or interpreter).
+    pub(crate) unsafe fn install_image(
+        &self,
+        mapping: &ImageMapping,
+        dst: *mut u8,
+        shared: core::ops::Range<usize>,
+    ) {
         // SAFETY: the caller reserved the validated packed extent.
         let image = unsafe {
             core::slice::from_raw_parts_mut(
@@ -348,7 +353,7 @@ impl<'a> Program<'a> {
             for load in &object.layout.segments[..object.layout.count] {
                 let range = ranges.next().expect("validated image mapping");
                 let end = range.offset + (range.end - range.start);
-                if end <= shared {
+                if shared == (range.offset..end) {
                     continue;
                 }
                 install_segment(
@@ -434,7 +439,7 @@ mod tests {
                 let mut backing = [core::mem::MaybeUninit::new(0xa5u8); 512];
                 install_segment(&mut backing[64..448], prefix, &data[..len]);
                 // SAFETY: the buffer was initialized before the call.
-                let bytes = unsafe { backing.assume_init_ref() };
+                let bytes = backing.map(|byte| unsafe { byte.assume_init() });
                 assert_eq!(&bytes[..64], &[0xa5; 64]);
                 assert!(bytes[64..64 + prefix].iter().all(|&b| b == 0));
                 assert_eq!(&bytes[64 + prefix..64 + prefix + len], &data[..len]);
@@ -442,6 +447,39 @@ mod tests {
                 assert_eq!(&bytes[448..], &[0xa5; 64]);
             }
         }
+    }
+
+    #[test]
+    fn shared_loader_segment_does_not_skip_the_private_program() {
+        let bytes = pie_fixture_for(ElfAbi::LoongArch64);
+        let object = |bias, flags| {
+            let mut layout = linux_elf::parse_for(&bytes, ElfAbi::LoongArch64, IMAGE_BASE).unwrap();
+            layout.self_contained_pie = false;
+            layout.segments[0].flags = flags;
+            Object {
+                bytes: &bytes,
+                layout,
+                bias,
+            }
+        };
+        let main = object(IMAGE_BASE, 6);
+        let loader = object(IMAGE_BASE + PAGE * 2, 5);
+        let mut mapping = ImageMapping::from_elf(&main.layout, main.bias).unwrap();
+        mapping.append(&loader.layout, loader.bias).unwrap();
+        let program = Program {
+            main,
+            loader: Some(loader),
+        };
+        let mut dst = [0xa5u8; IMAGE_BYTES];
+        assert_eq!(mapping.used_bytes(), 2 * PAGE);
+        // SAFETY: this private buffer covers both disjoint slots. The
+        // loader's whole segment resides in a separate read-only image.
+        unsafe { program.install_image(&mapping, dst.as_mut_ptr(), PAGE..2 * PAGE) };
+        assert_eq!(&dst[..PAGE], &bytes[..PAGE]);
+        assert!(dst[PAGE..].iter().all(|&x| x == 0xa5));
+        // An imprecise range is never enough to skip a complete segment.
+        unsafe { program.install_image(&mapping, dst.as_mut_ptr(), PAGE..2 * PAGE - 1) };
+        assert_eq!(&dst[PAGE..2 * PAGE], &bytes[..PAGE]);
     }
 
     #[test]
