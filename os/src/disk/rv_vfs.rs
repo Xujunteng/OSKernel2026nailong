@@ -703,7 +703,7 @@ pub(crate) fn load_exec_cached(
     path: &str,
     buffer: &mut [u8],
     cache: &mut crate::linux_exec::ExecBufferCache,
-) -> Result<(usize, usize, super::vfs::ExecIdentity, Option<(u32, usize)>), isize> {
+) -> Result<crate::linux_exec::CachedExec<usize, super::vfs::ExecIdentity>, isize> {
     with_files(|files, fs| files.load_exec_cached(fs, at, path, buffer, cache))
 }
 

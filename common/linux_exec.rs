@@ -21,6 +21,9 @@ pub(crate) fn exec_name(fd: usize, path: &str) -> Cow<'_, str> {
     }
 }
 
+/// Offset in the reusable buffer, image, file identity and immutable backing key.
+pub(crate) type CachedExec<T, I> = (usize, T, I, Option<(u32, usize)>);
+
 #[derive(Clone, Copy)]
 struct ExecSlot {
     inode: u32,
@@ -187,12 +190,8 @@ impl shebang::ScriptHeaders {
         path: &str,
         filename: &'a str,
         buffer: &mut [u8],
-        mut load: impl FnMut(
-            (usize, usize),
-            &str,
-            &mut [u8],
-        ) -> Result<(usize, usize, I, Option<(u32, usize)>), isize>,
-    ) -> Result<(usize, shebang::Executable<'a>, I, Option<(u32, usize)>), isize> {
+        mut load: impl FnMut((usize, usize), &str, &mut [u8]) -> Result<CachedExec<usize, I>, isize>,
+    ) -> Result<CachedExec<shebang::Executable<'a>, I>, isize> {
         let mut identity = None;
         let mut key = None;
         let (offset, image) = self.resolve_ranges(filename, buffer, |name, out| {

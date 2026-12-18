@@ -3052,7 +3052,7 @@ impl FileState {
         path: &str,
         buffer: &mut [u8],
         cache: &mut crate::linux_exec::ExecBufferCache,
-    ) -> Result<(usize, usize, ExecIdentity, Option<(u32, usize)>)> {
+    ) -> Result<crate::linux_exec::CachedExec<usize, ExecIdentity>> {
         let (file, identity) = self.exec_target(fs, at, path)?;
         let size = usize::try_from(file.size).map_err(|_| -27isize)?;
         let ro_key = (file.inode <= fs.inode_limit()).then_some((file.inode, size));
