@@ -825,6 +825,10 @@ impl Processes {
             SYSTEM => return Ok((b"system", DEVICES)),
             CPU => return Ok((b"cpu", SYSTEM)),
             CPU0 => return Ok((b"cpu0", CPU)),
+            CPU_ONLINE => return Ok((b"online", CPU)),
+            CPU_POSSIBLE => return Ok((b"possible", CPU)),
+            CPU_PRESENT => return Ok((b"present", CPU)),
+            CPU_OFFLINE => return Ok((b"offline", CPU)),
             NODE => return Ok((b"node", SYSTEM)),
             SYS => return Ok((b"sys", ROOT)),
             KERNEL => return Ok((b"kernel", SYS)),
@@ -967,7 +971,9 @@ impl Processes {
             | SYSFS_BLOCK | LIB_DIR | LIB_MODULES | LIB_MODULES_REL => (0o40555, 2, 0),
             _ if sysfs_loop_dir_index(inode).is_some() => (0o40555, 2, 0),
             _ if sysfs_loop_stat_index(inode).is_some() => (0o100444, 1, 0),
-            CPU_ONLINE | CPU_POSSIBLE | CPU_PRESENT | CPU_OFFLINE => (0o100444, 1, 0),
+            // sysfs exposes a page-sized text attribute. Readers still
+            // stop at the actual end, including sendfile and splice.
+            CPU_ONLINE | CPU_POSSIBLE | CPU_PRESENT | CPU_OFFLINE => (0o100444, 1, 4096),
             CGROUPS | NODE_MEMORY | MOUNTS | MEMINFO | PID_MAX | CPUINFO | VERSION
             | FILESYSTEMS => (0o100444, 1, 0),
             BOOT_CONFIG => (0o100444, 1, KERNEL_CONFIG_TEXT.len() as u64),
@@ -2035,6 +2041,10 @@ impl FileState {
             .iter()
             .find(|m| m.id == mount && m.detached());
         if detached.is_some()
+            || matches!(
+                inode,
+                CPU | CPU0 | CPU_ONLINE | CPU_POSSIBLE | CPU_PRESENT | CPU_OFFLINE
+            )
             || self.instance_at_root(at).is_some()
             || (mount != self.mount_id(inode)
                 && (inode >= FIRST_INODE

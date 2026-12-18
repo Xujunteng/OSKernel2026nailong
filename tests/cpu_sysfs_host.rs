@@ -87,6 +87,8 @@ fn cpu_lists_are_read_only_and_report_no_offline_cpus() {
             let fd = call(56, [CWD, path(&file), 0, 0, 0, 0]);
             assert!(fd >= 3, "open {file}: {fd}");
             let fd = fd as usize;
+            assert_eq!(call(80, [fd, 384, 0, 0, 0, 0]), 0);
+            assert_eq!(user_word(384 + 48), 4096);
             let link = format!("/proc/self/fd/{fd}");
             assert_eq!(
                 call(78, [CWD, path(&link), 256, 128, 0, 0]),
