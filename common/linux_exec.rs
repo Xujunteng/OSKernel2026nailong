@@ -72,19 +72,37 @@ impl ExecBufferCache {
         self.used
     }
 
-    pub(crate) fn find(&self, inode: u32, size: usize) -> Option<usize> {
-        for slot in self.slots.into_iter().flatten() {
-            if slot.inode == inode && slot.size == size {
-                return Some(slot.offset);
-            }
+    // Slots are ordered by recent use. The bytes stay in place when a
+    // program is reused, and may only belong to an immutable volume.
+    pub(crate) fn find(&mut self, inode: u32, size: usize) -> Option<usize> {
+        let index = self
+            .slots
+            .iter()
+            .position(|entry| entry.is_some_and(|slot| (slot.inode, slot.size) == (inode, size)))?;
+        self.slots[..=index].rotate_right(1);
+        self.slots[0].map(|slot| slot.offset)
+    }
+
+    fn room(&self, len: usize, limit: usize) -> Option<usize> {
+        // A slot can be at any offset. Skip each overlapping extent at
+        // most once, even if the last read changed the recency order.
+        let mut start = 0;
+        while start <= limit.checked_sub(len)? {
+            let Some(hit) = self
+                .slots
+                .iter()
+                .flatten()
+                .find(|s| s.offset < start + len && start < s.offset + s.size)
+            else {
+                return Some(start);
+            };
+            start = (hit.offset + hit.size).next_multiple_of(16);
         }
         None
     }
 
-    /// Choose an offset in `buffer` for a cache miss. Returns `(offset, should_commit)`.
-    /// Small scripts and one-off binaries use the tail without evicting cached
-    /// binaries; only when a binary does not fit in the remaining tail do we
-    /// reset the cache from offset 0.
+    /// Reserve space before reading. An error or a short read must not leave
+    /// a stale key for any bytes which may have been overwritten.
     pub(crate) fn prepare_miss(
         &mut self,
         size: usize,
@@ -94,38 +112,43 @@ impl ExecBufferCache {
         if size > buf_len {
             return Err(-27);
         }
-        let aligned = (size + 15) & !15;
-        let has_slot = self.slots.iter().any(Option::is_none);
-        if cacheable
-            && size >= Self::MIN_CACHE_BYTES
-            && has_slot
-            && self
-                .used
-                .saturating_add(aligned)
-                .saturating_add(Self::SCRATCH_RESERVE)
-                <= buf_len
-        {
-            return Ok((self.used, true));
+        let aligned = size.checked_next_multiple_of(16).ok_or(-27isize)?;
+        let limit = buf_len.saturating_sub(Self::SCRATCH_RESERVE);
+        if cacheable && size >= Self::MIN_CACHE_BYTES && aligned <= limit {
+            let mut n = self.slots.iter().flatten().count();
+            while n == self.slots.len() || self.room(aligned, limit).is_none() {
+                n -= 1;
+                self.slots[n] = None;
+            }
+            self.used = self
+                .slots
+                .iter()
+                .flatten()
+                .map(|s| (s.offset + s.size).next_multiple_of(16))
+                .max()
+                .unwrap_or(0);
+            return Ok((
+                self.room(aligned, limit).expect("space after eviction"),
+                true,
+            ));
         }
-        if self.used.saturating_add(size) <= buf_len {
-            return Ok((self.used, false));
+        // Keep scripts and writable images out of the cache. Do not let
+        // cached data crowd out interpreter scratch on larger images.
+        if self.used.saturating_add(aligned) > limit {
+            self.clear();
         }
-        self.clear();
-        let store = cacheable
-            && size >= Self::MIN_CACHE_BYTES
-            && aligned.saturating_add(Self::SCRATCH_RESERVE) <= buf_len;
-        Ok((0, store))
+        Ok((self.used, false))
     }
 
     pub(crate) fn commit(&mut self, inode: u32, size: usize, offset: usize) {
-        if let Some(slot) = self.slots.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(ExecSlot {
-                inode,
-                size,
-                offset,
-            });
-            self.used = self.used.max((offset + size + 15) & !15);
-        }
+        debug_assert!(self.slots.last().unwrap().is_none());
+        self.slots.rotate_right(1);
+        self.slots[0] = Some(ExecSlot {
+            inode,
+            size,
+            offset,
+        });
+        self.used = self.used.max((offset + size).next_multiple_of(16));
     }
 }
 
@@ -305,6 +328,47 @@ fn copy_cstr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_cache_reuses_cold_slots_without_overwriting_an_active_image() {
+        let mut cache = ExecBufferCache::EMPTY;
+        let len = ExecBufferCache::MIN_CACHE_BYTES;
+        let total = ExecBufferCache::SCRATCH_RESERVE + 4 * len;
+        for i in 0..4 {
+            let (at, store) = cache.prepare_miss(len, total, true).unwrap();
+            assert!(store);
+            assert_eq!(at, i * len);
+            cache.commit(i as u32, len, at);
+        }
+        assert_eq!(cache.find(0, len), Some(0));
+        let (at, store) = cache.prepare_miss(len - 1, total, false).unwrap();
+        assert!(!store);
+        assert_eq!(at, 0);
+        assert_eq!(cache.used(), 0);
+
+        for i in 0..4 {
+            let (at, _) = cache.prepare_miss(len, total, true).unwrap();
+            cache.commit(i, len, at);
+        }
+        assert_eq!(cache.find(0, len), Some(0));
+        let (at, store) = cache.prepare_miss(len, total, true).unwrap();
+        assert!(store);
+        assert_eq!(at, len);
+        // Simulate a failed read. The overwritten image must stay invalid.
+        assert_eq!(cache.find(1, len), None);
+        assert_eq!(cache.find(0, len), Some(0));
+        assert_eq!(cache.find(0, len + 1), None);
+        assert_eq!(cache.find(3, len), Some(3 * len));
+        let (at, store) = cache.prepare_miss(2 * len - 3, total, true).unwrap();
+        assert!(store);
+        assert_eq!(at, len);
+        cache.commit(10, 2 * len - 3, at);
+        assert_eq!(cache.find(2, len), None);
+        assert_eq!(cache.find(0, len), Some(0));
+        assert_eq!(cache.find(3, len), Some(3 * len));
+        assert_eq!(cache.used(), 4 * len);
+        assert_eq!(cache.prepare_miss(total + 1, total, true), Err(-27));
+    }
 
     // Model a readable prefix followed by an unmapped page. Count calls to
     // the string reader independently from exact-width vector loads.
