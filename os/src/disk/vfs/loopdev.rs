@@ -379,6 +379,7 @@ impl FileState {
                 self.loops.slots[idx] = LoopSlot::EMPTY;
                 clear_stats(idx);
                 self.collect(backing);
+                self.reap_detached();
                 Ok(0)
             }
             LOOP_GET_STATUS64 => {
@@ -667,6 +668,7 @@ impl FileState {
         }
         if let Some(backing) = self.loops.autoclear(dev) {
             self.collect(backing);
+            self.reap_detached();
         }
     }
 }

@@ -218,6 +218,7 @@ impl FileState {
                 Ok(res) => res,
                 Err(error) => {
                     self.exit_process(child);
+                    let _ = self.select_task(parent, tid);
                     return Err(error);
                 }
             };
@@ -339,6 +340,7 @@ impl FileState {
         let table = &mut self.tables[task.table];
         table.users -= 1;
         if table.users == 0 {
+            self.dnotifies.remove_table(task.table);
             let mut start = 0;
             while let Some((fd, _)) = self.tables[task.table].entries.next_open_from(start) {
                 self.close(fd).expect("live descriptor");

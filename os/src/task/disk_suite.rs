@@ -331,6 +331,7 @@ fn run_case(case: &Case) -> Outcome {
             let pid = root.getpid();
             let mut inner = root.inner_exclusive_access();
             inner.task_status = super::TaskStatus::Zombie;
+            inner.memory_set.recycle_data_pages();
             for child in inner.children.drain(..) {
                 child.inner_exclusive_access().parent = None;
             }

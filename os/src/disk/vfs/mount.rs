@@ -1896,6 +1896,9 @@ impl FileState {
         self.instances
             .try_reserve(1 + receivers.len())
             .map_err(|_| -12isize)?;
+        next_id
+            .checked_add(receivers.len() as u32)
+            .ok_or(-28isize)?;
         let mut bind = false;
         let root = match mount_kind {
             MountKind::Cgroup(unified) => {
@@ -2172,14 +2175,8 @@ impl FileState {
         let Some(m) = self.instances.iter_mut().find(|m| m.id == id) else {
             return;
         };
-        // A directory may be removed immediately after MNT_DETACH. Open
-        // references keep the superblock, not its former mountpoint, alive.
-        // Namespace copies and bind mounts never own the primary attachment.
-        if !m.bind
-            && let Some(t) = self.tmpfs.iter_mut().find(|t| t.root == m.fs_root)
-        {
-            t.covered = 0;
-        }
+        let bind = m.bind;
+        let root = m.fs_root;
         m.covered = super::PathRef { inode: 0, mount: 0 };
         m.ns = 0;
         m.peer_group = 0;
@@ -2188,23 +2185,49 @@ impl FileState {
         if m.is_proc_base() {
             m.bind = true;
         }
+        // A directory may be removed immediately after MNT_DETACH. Open
+        // references keep the superblock, not its former mountpoint, alive.
+        // Namespace copies and bind mounts never own the primary attachment.
+        if !bind {
+            if root == fat::FIRST {
+                self.mount.get_mut().covered = 0;
+            } else if root == ext2::ROOT {
+                self.ext2_mount.get_mut().covered = 0;
+            } else if overlay::contains(root) {
+                if let Some(ovl) = self
+                    .overlay
+                    .get_mut()
+                    .mounts
+                    .iter_mut()
+                    .find(|ovl| ovl.root == root)
+                {
+                    ovl.covered = 0;
+                }
+            } else if let Some(t) = self.tmpfs.iter_mut().find(|t| t.root == root) {
+                t.covered = 0;
+            }
+        }
     }
 
     pub(super) fn reap_detached(&mut self) {
         loop {
-            let candidate = self
-                .instances
-                .iter()
-                .rev()
-                .find(|m| m.detached() && !self.instance_busy(m.id))
-                .map(|m| super::PathRef {
-                    inode: m.root,
-                    mount: m.id,
-                });
-            let Some(path) = candidate else {
-                break;
-            };
-            if self.release_instance(path).is_err() {
+            let mut candidates = Vec::new();
+            for m in self.instances.iter().rev() {
+                if m.detached() && !self.instance_busy(m.id) {
+                    candidates.push(super::PathRef {
+                        inode: m.root,
+                        mount: m.id,
+                    });
+                }
+            }
+            let mut released = false;
+            for path in candidates {
+                if self.release_instance(path).is_ok() {
+                    released = true;
+                    break;
+                }
+            }
+            if !released {
                 break;
             }
         }

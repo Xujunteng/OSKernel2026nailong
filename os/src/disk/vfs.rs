@@ -1235,10 +1235,8 @@ impl FileState {
 
     fn close_active_process(&mut self) {
         let pid = self.processes[self.active].pid;
-        let table = self.table_id();
         self.cancel_fifo_process(pid);
         self.record_locks.discard_waiters(pid);
-        self.dnotifies.remove_table(table);
         self.release_process_tables();
         let paths = self.processes[self.active].fs;
         let mnt_ns = self.processes[self.active].mnt_ns;

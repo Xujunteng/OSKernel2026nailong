@@ -616,3 +616,155 @@ fn mount_and_cgroup_namespaces_have_independent_proc_views_and_lifetimes() {
         );
     });
 }
+
+#[test]
+fn lazy_unmount_32_rounds_remount_fork_mmap_and_bind_aliases() {
+    run(|t| {
+        let baseline = t.v.mount_resources();
+        t.mkdir("/tmp/m");
+        t.mkdir("/tmp/alias");
+        // Verify ordinary umount returns EBUSY for fd, cwd, and mmap,
+        // while MNT_DETACH hides path, preserves old fd/cwd/mmap, and allows remount.
+        assert_eq!(t.mount("/tmp/m", "tmpfs", ""), 0);
+        assert_eq!(t.write("/tmp/m/data", "old"), 3);
+        t.mkdir("/tmp/m/sub");
+        let fd = t.open("/tmp/m/data", 0);
+        let dir_fd = t.open("/tmp/m/sub", 0o200000);
+        assert!(fd >= 3 && dir_fd >= 3);
+        let mapped = t.v.map_source(&mut t.fs, fd as usize, true, false).unwrap();
+        // Bind alias keeps backend alive even if primary is detached and reaped.
+        text(16, "/tmp/m");
+        text(64, "/tmp/alias");
+        assert_eq!(t.syscall(40, [16, 64, 0, 4096, 0, 0]), 0); // MS_BIND
+        // Ordinary unmount must return EBUSY while fd/dir_fd/mmap exist.
+        text(16, "/tmp/m");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), -16);
+        // Move cwd into /tmp/m/sub and fork a child sharing the open fd.
+        text(16, "/tmp/m/sub");
+        assert_eq!(t.syscall(49, [16, 0, 0, 0, 0, 0]), 0); // chdir
+        t.v.fork_process(11, 12).unwrap();
+        // Lazy detach /tmp/m.
+        text(16, "/tmp/m");
+        assert_eq!(t.syscall(39, [16, 2, 0, 0, 0, 0]), 0);
+        assert_eq!(t.open("/tmp/m/data", 0), -2);
+        // Remount a fresh tmpfs at /tmp/m with distinct content.
+        assert_eq!(t.mount("/tmp/m", "tmpfs", ""), 0);
+        assert_eq!(t.write("/tmp/m/data", "new"), 3);
+        assert_eq!(t.read("/tmp/m/data"), "new");
+        // Old fd, mmap, and bind alias still observe the old instance.
+        assert_eq!(t.syscall(63, [fd as usize, 256, 8, 0, 0, 0]), 3);
+        USER.with_borrow(|b| assert_eq!(&b[256..259], b"old"));
+        let mut page = [0u8; 4096];
+        mapped
+            .read_page(0, &mut page, |_, _, _| unreachable!())
+            .unwrap();
+        assert_eq!(&page[..3], b"old");
+        assert_eq!(t.read("/tmp/alias/data"), "old");
+        // Release parent's fd, dir_fd, cwd, and mmap; child 12 still holds old instance.
+        t.close(fd);
+        t.close(dir_fd);
+        text(16, "/");
+        assert_eq!(t.syscall(49, [16, 0, 0, 0, 0, 0]), 0);
+        t.v.release_mapping(&mapped);
+        // Child 12 can still read old fd (at offset 0 via pread64) before exiting.
+        t.v.select_process(12).unwrap();
+        assert_eq!(t.syscall(67, [fd as usize, 256, 8, 0, 0, 0]), 3);
+        USER.with_borrow(|b| assert_eq!(&b[256..259], b"old"));
+        t.v.exit_process(12);
+        t.v.select_process(11).unwrap();
+        // Alias still works after detached primary instance is reaped.
+        assert_eq!(t.read("/tmp/alias/data"), "old");
+        text(16, "/tmp/alias");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), 0);
+        text(16, "/tmp/m");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(t.v.mount_resources(), baseline);
+
+        // 32 consecutive rounds of mount -> open -> MNT_DETACH -> close must not leak.
+        for round in 0..32u32 {
+            assert_eq!(t.mount("/tmp/m", "tmpfs", ""), 0, "round {round}");
+            let payload = format!("round-{round}");
+            assert_eq!(t.write("/tmp/m/f", &payload), payload.len() as isize);
+            let f = t.open("/tmp/m/f", 0);
+            assert!(f >= 3);
+            text(16, "/tmp/m");
+            assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), -16);
+            assert_eq!(t.syscall(39, [16, 2, 0, 0, 0, 0]), 0);
+            assert_eq!(t.open("/tmp/m/f", 0), -2);
+            let n = t.syscall(63, [f as usize, 256, 32, 0, 0, 0]);
+            assert_eq!(n as usize, payload.len());
+            USER.with_borrow(|b| assert_eq!(&b[256..256 + payload.len()], payload.as_bytes()));
+            t.close(f);
+            assert_eq!(t.v.mount_resources(), baseline, "leak at round {round}");
+        }
+    });
+}
+
+#[test]
+fn reap_detached_skips_loop_pinned_mount_and_reclaims_on_loop_clear() {
+    run(|t| {
+        t.v.start_rv_case(&mut t.fs, 2, None, || None, None, None)
+            .unwrap();
+        t.v.select_process(11).unwrap();
+        let baseline = t.v.mount_resources();
+        t.mkdir("/tmp/ta");
+        t.mkdir("/tmp/tb");
+        assert_eq!(t.mount("/tmp/ta", "tmpfs", ""), 0);
+        assert_eq!(t.mount("/tmp/tb", "tmpfs", ""), 0);
+        assert_eq!(t.write("/tmp/ta/a", "aaa"), 3);
+        assert_eq!(t.write("/tmp/tb/img", "bbbb"), 4);
+        let fa = t.open("/tmp/ta/a", 0);
+        let fb = t.open("/tmp/tb/img", 2);
+        let loop_fd = t.open("/dev/loop0", 2);
+        assert!(fa >= 3 && fb >= 3 && loop_fd >= 3);
+        assert_eq!(
+            t.syscall(29, [loop_fd as usize, 0x4c00, fb as usize, 0, 0, 0]),
+            0
+        ); // LOOP_SET_FD
+        t.close(fb);
+        // Detach both: /tmp/tb is later in instances and pinned only by loop0.
+        text(16, "/tmp/ta");
+        assert_eq!(t.syscall(39, [16, 2, 0, 0, 0, 0]), 0);
+        text(16, "/tmp/tb");
+        assert_eq!(t.syscall(39, [16, 2, 0, 0, 0, 0]), 0);
+        assert_eq!(t.rmdir("/tmp/ta"), 0);
+        assert_eq!(t.rmdir("/tmp/tb"), 0);
+        // Closing fa must reap /tmp/ta even though /tmp/tb stays pinned by loop0.
+        t.close(fa);
+        assert_eq!(t.v.mount_resources().1, baseline.1 + 1);
+        assert_eq!(t.v.mount_resources().2, baseline.2 + 1);
+        // Clearing loop0 must reap /tmp/tb immediately back to baseline.
+        assert_eq!(t.syscall(29, [loop_fd as usize, 0x4c01, 0, 0, 0, 0]), 0); // LOOP_CLR_FD
+        t.close(loop_fd);
+        assert_eq!(t.v.mount_resources(), baseline);
+    });
+}
+
+#[test]
+fn lazy_unmount_overlay_releases_covered_dir_before_last_fd_closes() {
+    run(|t| {
+        let baseline = t.v.mount_resources();
+        for dir in ["/tmp/ovl_l", "/tmp/ovl_u", "/tmp/ovl_w", "/tmp/ovl_m"] {
+            t.mkdir(dir);
+        }
+        assert_eq!(t.write("/tmp/ovl_l/f", "ovl"), 3);
+        assert_eq!(
+            t.mount(
+                "/tmp/ovl_m",
+                "overlay",
+                "lowerdir=/tmp/ovl_l,upperdir=/tmp/ovl_u,workdir=/tmp/ovl_w"
+            ),
+            0
+        );
+        let fd = t.open("/tmp/ovl_m/f", 0);
+        assert!(fd >= 3);
+        text(16, "/tmp/ovl_m");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), -16);
+        assert_eq!(t.syscall(39, [16, 2, 0, 0, 0, 0]), 0);
+        assert_eq!(t.rmdir("/tmp/ovl_m"), 0);
+        assert_eq!(t.syscall(63, [fd as usize, 256, 8, 0, 0, 0]), 3);
+        USER.with_borrow(|b| assert_eq!(&b[256..259], b"ovl"));
+        t.close(fd);
+        assert_eq!(t.v.mount_resources(), baseline);
+    });
+}
