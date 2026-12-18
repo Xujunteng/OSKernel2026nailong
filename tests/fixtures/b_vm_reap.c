@@ -228,10 +228,48 @@ static void leader_exit(void) {
     SAY(ARCH " leader exit passed\n");
 }
 
+#ifdef __loongarch__
+// Exercise the high anonymous window on the 1 GiB virt machine. A second
+// mapping must see zeroes, and only resident pages may consume high RAM.
+static void large_private(void) {
+    const i64 bytes = 50L << 20, pages = bytes / 4096;
+    const i64 before = free_pages();
+    for (int pass = 0; pass < 2; ++pass) {
+        i64 base = SYS(222,0,bytes,3,0x22,-1,0);
+        CHECK(base > 0);
+        volatile unsigned char *mem = (volatile unsigned char *)base;
+        CHECK(free_pages() == before);
+        for (i64 off = 0; off < bytes; off += 4096) {
+            CHECK(mem[off] == 0);
+            mem[off] = (off / 4096) % 251 + 1;
+        }
+        CHECK(free_pages() + pages == before);
+        i64 pid = SYS(220,17,0,0,0,0,0);
+        CHECK(pid >= 0);
+        if (!pid) {
+            mem[0] = 99;
+            mem[bytes-4096] = 0;
+            CHECK(mem[0] == 99 && mem[bytes-4096] == 0);
+            quit(0);
+        }
+        int status = -1;
+        CHECK(SYS(260,pid,&status,0,0,0,0) == pid && status == 0);
+        for (i64 off = 0; off < bytes; off += 4096)
+            CHECK(mem[off] == (off / 4096) % 251 + 1);
+        CHECK(SYS(215,base,bytes,0,0,0,0) == 0);
+        CHECK(free_pages() == before);
+    }
+    SAY("LA high anonymous mapping passed\n");
+}
+#endif
+
 void _start(void) {
     leader_exit();
     stack_lifetime();
     vm_range();
+#ifdef __loongarch__
+    large_private();
+#endif
     accounting();
     quit(0);
 }
