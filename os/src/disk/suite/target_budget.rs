@@ -3,8 +3,8 @@
 //! setsid and reparenting. Threads share their process's signal and lifetime.
 use alloc::vec::Vec;
 
-// Frequency, CPU time alone and repeated sleeps do not prove that a job
-// is unbounded. Keep those heuristics in diagnostic builds only.
+// A finite workload can look identical to a loop until its last iteration.
+// Keep the observations available for explicit diagnostic builds only.
 const EARLY_STOP: bool = cfg!(feature = "ltp-early-stop");
 
 // Direct children only. Threads, grandchildren and occasional bursts do
@@ -95,15 +95,7 @@ impl IdleSeries {
     }
 }
 
-// Resource limits apply only to a serial chain of direct children. A
-// concurrent pool, a waiting supervisor or a break in the chain permanently
-// disqualifies the command. Count actual retirements, never wall clock rate.
-const SIGNAL_SHELL_CHILDREN: u32 = 256;
-
 struct Member {
-    serial: Option<u32>,
-    signal_chain: bool,
-    phases: u8,
     born: u64,
     forks: ForkWindow,
     interpreter: Option<u64>,
@@ -189,7 +181,6 @@ impl TargetBudget {
         // This hook only runs when the guest has no runnable tasks.
         for m in self.members.iter_mut().filter(|m| m.root && !m.spawned) {
             m.interpreter = None;
-            m.serial = None;
         }
     }
 
@@ -332,33 +323,9 @@ impl TargetBudget {
                 false,
             )
         } else if let Some(index) = self.members.iter().position(|m| m.pid == parent) {
-            let job = self.members[index].job;
-            let root = self.members[index].root;
-            let overlap = root
-                && self.members[index].serial.is_some()
-                && self.members.iter().any(|m| m.job == job && !m.root);
-            let leader = &mut self.members[index];
-            leader.spawned = true;
-            leader.signal_chain &= signal_worker;
-            if overlap || !leader.signal_chain || leader.interpreter.is_none() {
-                leader.serial = None;
-            }
+            self.members[index].spawned = true;
             if EARLY_STOP {
                 self.limit_forks(index, now, signal_worker);
-            } else if root && let Some(completed) = leader.serial {
-                // An interpreter handling an external stop signal has a
-                // separate subprocess allowance. Launching the next child
-                // after exhausting it expires both sides of the fork.
-                if completed >= SIGNAL_SHELL_CHILDREN && now < leader.deadline {
-                    #[cfg(not(test))]
-                    crate::suite::reportln!(
-                        "[ltp-budget] serial child limit pid={} retired={}",
-                        parent,
-                        completed
-                    );
-                    leader.deadline = now;
-                    leader.hard_stop = now;
-                }
             }
             let m = &self.members[index];
             (m.job, m.deadline, m.hard_stop, m.root)
@@ -366,9 +333,6 @@ impl TargetBudget {
             return;
         };
         self.members.push(Member {
-            serial: root.then_some(0),
-            signal_chain: true,
-            phases: 0,
             born: now,
             forks: ForkWindow::default(),
             interpreter: None,
@@ -404,7 +368,6 @@ impl TargetBudget {
         for m in &mut self.members {
             if m.job == job && !m.signalled {
                 m.deadline = deadline;
-                m.serial = None;
             }
         }
     }
@@ -414,18 +377,15 @@ impl TargetBudget {
             // Surviving descendants retain the original deadline even if the
             // leader exits and its numeric PID becomes available again.
             let child = self.members.swap_remove(i);
-            if child.direct
+            if EARLY_STOP
+                && child.direct
                 && !child.signalled
                 && let Some(root) = self
                     .members
                     .iter_mut()
                     .find(|m| m.root && m.job == child.job)
             {
-                if EARLY_STOP {
-                    root.forks.retire(child.born, self.hz);
-                } else if let Some(n) = &mut root.serial {
-                    *n = n.saturating_add(1);
-                }
+                root.forks.retire(child.born, self.hz);
             }
         }
     }
@@ -441,64 +401,6 @@ impl TargetBudget {
     #[cfg(test)]
     fn take_expired(&mut self, now: u64) -> Option<usize> {
         self.expire_with_sleep(now, |_| None)
-    }
-
-    /// A shell may delegate its finite run window to a child while its
-    /// workers fork under signal control. Inspect live relative timers only
-    /// at expiry. Never extend a lone loop or a background watchdog.
-    fn supervised_phase(
-        &self,
-        job: u64,
-        now: u64,
-        sleeping: &mut impl FnMut(usize) -> Option<(u64, u64)>,
-    ) -> Option<u64> {
-        let root = self.members.iter().find(|m| m.job == job && m.root)?;
-        if root.phases >= 2
-            || root.signalled
-            || root.interpreter.is_none()
-            || root.serial.is_some()
-            || (root.phases == 0 && root.deadline >= root.hard_stop)
-        {
-            return None;
-        }
-        let direct = || {
-            self.members
-                .iter()
-                .filter(|m| m.job == job && m.direct && !m.signalled)
-        };
-        let mut window = None;
-        for child in direct() {
-            let Some((start, end)) = sleeping(child.pid) else {
-                continue;
-            };
-            let span = end.saturating_sub(start);
-            if start < child.born
-                || start > now
-                || end <= now
-                || span <= self.limit
-                || span > self.limit.saturating_mul(3)
-            {
-                continue;
-            }
-            // Reject ambiguous windows and unrelated sleeps. Both workers
-            // must already exist when the supervisor starts the delay.
-            if window.is_some()
-                || direct()
-                    .filter(|m| {
-                        m.spawned && m.signal_chain && m.born <= start && m.pid != child.pid
-                    })
-                    .take(2)
-                    .count()
-                    < 2
-            {
-                return None;
-            }
-            window = Some(end);
-        }
-        let end = window?;
-        let maximum = root.born.saturating_add(self.limit.saturating_mul(7));
-        let stop = end.saturating_add(self.limit).min(maximum);
-        (stop > end && stop > now).then_some(stop)
     }
 
     /// A leader supervising active children can use one long relative sleep
@@ -542,18 +444,6 @@ impl TargetBudget {
                 }
                 continue;
             }
-            if !EARLY_STOP && let Some(stop) = self.supervised_phase(job, now, &mut sleeping) {
-                #[cfg(not(test))]
-                crate::suite::reportln!("[ltp-budget] supervised phase job={}", job);
-                for t in self.members.iter_mut().filter(|t| t.job == job) {
-                    t.phases += 1;
-                    t.deadline = stop;
-                    // No idle credit on a phase, but allow a second actual
-                    // phase if new workers and a fresh timer are present.
-                    t.hard_stop = stop;
-                }
-                continue;
-            }
             // Queue descendants before their leader can wake the shell.
             // Signal dispatch stays outside this borrow.
             break &mut self.members[index];
@@ -572,115 +462,6 @@ extern crate alloc;
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(feature = "ltp-early-stop"))]
-    #[test]
-    fn serial_work_limit_needs_a_new_fork_and_is_isolated_by_job() {
-        for (script, handler) in [(false, true), (true, false), (true, true)] {
-            let cap = if script && handler {
-                SIGNAL_SHELL_CHILDREN
-            } else {
-                4096
-            };
-            let mut b = TargetBudget::new();
-            b.start(1, 1000, 12);
-            b.fork(1, 2, 0);
-            b.exec(2, 4, script);
-            b.fork(1, 9, 1);
-            for i in 0..u64::from(cap) {
-                b.fork_with_signals(2, 3, i, handler);
-                b.exit(3);
-            }
-            // A command using the whole allowance can still finish normally.
-            assert_eq!(b.next(), Some(12000));
-            b.fork_with_signals(2, 3, 5000, handler);
-            if !script || !handler {
-                assert_eq!(b.next(), Some(12000));
-                continue;
-            }
-            b.fork(3, 4, 5001);
-            b.account_idle(2, 5001, 6000);
-            let mut first = [b.take_expired(6000), b.take_expired(6000)];
-            first.sort();
-            assert_eq!(first, [Some(3), Some(4)]);
-            assert_eq!(b.take_expired(6000), Some(2));
-            assert_eq!(b.next(), Some(12001));
-            b.exit(2);
-            b.fork(1, 2, 6001);
-            b.fork(2, 5, 6002);
-            assert_eq!(b.take_expired(6003), None);
-        }
-    }
-
-    #[cfg(not(feature = "ltp-early-stop"))]
-    #[test]
-    fn overlap_idle_or_a_missing_handler_protects_serial_shells() {
-        for kind in 0..3 {
-            let mut b = TargetBudget::new();
-            b.start(1, 1000, 12);
-            b.fork(1, 2, 0);
-            b.exec(2, 9, true);
-            for i in 0..600 {
-                b.fork_with_signals(2, 3, i, kind != 0 || i != 100);
-                if i == 100 && kind == 1 {
-                    b.fork_with_signals(2, 4, i, true);
-                    b.exit(4);
-                }
-                if i == 100 && kind == 2 {
-                    b.account_idle(3, i, i + 1);
-                }
-                b.exit(3);
-            }
-            assert_eq!(b.take_expired(11999), None);
-        }
-    }
-
-    #[cfg(not(feature = "ltp-early-stop"))]
-    #[test]
-    fn bounded_supervision_requires_live_workers_and_a_unique_delay() {
-        for kind in 0..7 {
-            let mut b = TargetBudget::new();
-            b.start(1, 100, 12);
-            b.fork(1, 2, 10);
-            b.exec(2, 77, true);
-            for (worker, child) in [(3, 8), (4, 9)] {
-                b.fork(2, worker, 20);
-                b.fork_with_signals(worker, child, 25, kind != 2 || worker == 3);
-                b.exit(child);
-            }
-            b.fork(2, 5, 30);
-            b.fork(2, 6, 31);
-            if kind == 1 {
-                b.exit(3);
-            }
-            let result = b.expire_with_sleep(1210, |pid| match (pid, kind) {
-                (5, 3) => Some((35, 40_000)),
-                (5, 4) => Some((35, 1200)),
-                (5, 5) => None,
-                (5, _) | (6, 6) => Some((35, 3035)),
-                _ => None,
-            });
-            if kind != 0 {
-                assert!(result.is_some());
-                continue;
-            }
-            assert_eq!(result, None);
-            assert_eq!(b.next(), Some(4235));
-            b.exit(5);
-            b.fork(2, 5, 3100);
-            assert_eq!(
-                b.expire_with_sleep(4235, |pid| (pid == 5).then_some((3150, 6150))),
-                None
-            );
-            assert_eq!(b.next(), Some(7350));
-            b.exit(5);
-            b.fork(2, 5, 6200);
-            assert!(
-                b.expire_with_sleep(7350, |pid| (pid == 5).then_some((6250, 8000)))
-                    .is_some()
-            );
-        }
-    }
-
     #[cfg(not(feature = "ltp-early-stop"))]
     #[test]
     fn finite_workers_keep_the_budget_and_a_loop_expires_in_child_first_order() {
