@@ -132,6 +132,9 @@ struct Group {
     notify_on_release: bool,
     cpus: bool,
     mems: bool,
+    cpu_exclusive: bool,
+    mem_exclusive: bool,
+    sched_load_balance: bool,
 }
 
 const BASE: &[&[u8]] = &[b"cgroup.procs"];
@@ -143,6 +146,11 @@ const UNIFIED: &[&[u8]] = &[
 ];
 const DOMAIN: &[&[u8]] = &[b"cgroup.events", b"cgroup.kill"];
 const CPU_FILES: &[&[u8]] = &[b"cpuset.cpus", b"cpuset.mems"];
+const CPU_V1_FILES: &[&[u8]] = &[
+    b"cpuset.cpu_exclusive",
+    b"cpuset.mem_exclusive",
+    b"cpuset.sched_load_balance",
+];
 const EFFECTIVE: &[&[u8]] = &[b"cpuset.cpus.effective", b"cpuset.mems.effective"];
 const RSS_V1: &[&[u8]] = &[
     b"memory.stat",
@@ -163,6 +171,7 @@ impl Group {
             (unified, UNIFIED),
             (unified && !root, DOMAIN),
             (cpuset && (!unified || !root), CPU_FILES),
+            (cpuset && !unified, CPU_V1_FILES),
             (cpuset && unified, EFFECTIVE),
             (memory && !unified, RSS_V1),
             (memory && unified && !root, RSS_V2),
@@ -178,7 +187,10 @@ impl Group {
             | b"tasks"
             | b"cgroup.subtree_control"
             | b"cgroup.clone_children"
-            | b"notify_on_release" => 0o644,
+            | b"notify_on_release"
+            | b"cpuset.cpu_exclusive"
+            | b"cpuset.mem_exclusive"
+            | b"cpuset.sched_load_balance" => 0o644,
             b"cpuset.cpus" | b"cpuset.mems" if self.parent != 0 => 0o644,
             b"cgroup.kill" => 0o200,
             _ => 0o444,
@@ -304,8 +316,8 @@ impl FileState {
             if options.split(',').any(|w| !w.is_empty()) {
                 return Err(EINVAL);
             }
-            if self.cgroups.roots().any(Hierarchy::unified) {
-                return Err(EBUSY);
+            if let Some(h) = self.cgroups.roots().find(|h| h.unified()) {
+                return Ok((h.root, true));
             }
             (0, (CPUSET | MEMORY) & !busy, false)
         } else {
@@ -327,6 +339,13 @@ impl FileState {
                 saved_name.push_str(name);
             }
             let mask = opts.mask.ok_or(EINVAL)?;
+            if opts.name.is_none()
+                && let Some(h) = self.cgroups.roots().find(|h| {
+                    !h.unified() && self.cgroups.names[h.slot()].is_empty() && h.mask == mask
+                })
+            {
+                return Ok((h.root, true));
+            }
             if mask & busy != 0 {
                 return Err(EBUSY);
             }
@@ -357,6 +376,9 @@ impl FileState {
             notify_on_release: false,
             cpus: true,
             mems: true,
+            cpu_exclusive: true,
+            mem_exclusive: true,
+            sched_load_balance: true,
         };
         if let Err(e) = self.cgroup_populate(group, U::realtime()) {
             self.ram.borrow_mut().remove_mount(root);
@@ -469,6 +491,9 @@ impl FileState {
             notify_on_release: p.notify_on_release,
             cpus: p.clone_children && p.cpus,
             mems: p.clone_children && p.mems,
+            cpu_exclusive: false,
+            mem_exclusive: false,
+            sched_load_balance: true,
         };
         if let Err(e) = self.cgroup_populate(g, now) {
             self.cgroup_detach(dir);
@@ -716,9 +741,13 @@ impl FileState {
                 self.cgroup_kill(group)?;
             }
             b"cgroup.subtree_control" => self.cgroup_subtree(group, text, U::realtime())?,
-            b"cpuset.cpus" | b"cpuset.mems" | b"cgroup.clone_children" | b"notify_on_release" => {
-                self.cgroup_configure(group, name, text)?
-            }
+            b"cpuset.cpus"
+            | b"cpuset.mems"
+            | b"cpuset.cpu_exclusive"
+            | b"cpuset.mem_exclusive"
+            | b"cpuset.sched_load_balance"
+            | b"cgroup.clone_children"
+            | b"notify_on_release" => self.cgroup_configure(group, name, text)?,
             _ => return Err(EACCES),
         }
         Ok(len)
@@ -726,17 +755,73 @@ impl FileState {
 
     fn cgroup_configure(&mut self, group: Group, name: &[u8], text: &str) -> Result<()> {
         let mut new = group;
-        if matches!(name, b"cgroup.clone_children" | b"notify_on_release") {
+        if matches!(
+            name,
+            b"cgroup.clone_children"
+                | b"notify_on_release"
+                | b"cpuset.cpu_exclusive"
+                | b"cpuset.mem_exclusive"
+                | b"cpuset.sched_load_balance"
+        ) {
             let enabled = match text {
                 "0" => false,
                 "1" => true,
                 _ => return Err(EINVAL),
             };
-            if name == b"notify_on_release" {
-                // Only the inherited setting is supported. No userspace helper.
-                new.notify_on_release = enabled;
-            } else {
-                new.clone_children = enabled;
+            match name {
+                b"notify_on_release" => {
+                    // Only the inherited setting is supported. No userspace helper.
+                    new.notify_on_release = enabled;
+                }
+                b"cgroup.clone_children" => {
+                    new.clone_children = enabled;
+                }
+                b"cpuset.sched_load_balance" => {
+                    new.sched_load_balance = enabled;
+                }
+                b"cpuset.cpu_exclusive" | b"cpuset.mem_exclusive" => {
+                    let cpu = name == b"cpuset.cpu_exclusive";
+                    if group.parent == 0 {
+                        // Root cpuset is always exclusive on Linux v1.
+                        if !enabled {
+                            return Err(EINVAL);
+                        }
+                    } else if enabled {
+                        let parent = self.cgroups.group(group.parent)?;
+                        if !(if cpu {
+                            parent.cpu_exclusive
+                        } else {
+                            parent.mem_exclusive
+                        }) {
+                            return Err(EINVAL);
+                        }
+                        let owns = if cpu { group.cpus } else { group.mems };
+                        if owns
+                            && self.cgroups.groups.iter().any(|s| {
+                                s.parent == group.parent
+                                    && s.dir != group.dir
+                                    && if cpu { s.cpus } else { s.mems }
+                            })
+                        {
+                            return Err(EINVAL);
+                        }
+                    } else if self.cgroups.groups.iter().any(|c| {
+                        c.parent == group.dir
+                            && if cpu {
+                                c.cpu_exclusive
+                            } else {
+                                c.mem_exclusive
+                            }
+                    }) {
+                        return Err(EBUSY);
+                    }
+                    if cpu {
+                        new.cpu_exclusive = enabled;
+                    } else {
+                        new.mem_exclusive = enabled;
+                    }
+                }
+                _ => unreachable!(),
             }
         } else {
             // There is one online logical CPU and one allocation node. Empty
@@ -752,6 +837,25 @@ impl FileState {
                 let parent = self.cgroups.group(group.parent)?;
                 if set && !(if cpu { parent.cpus } else { parent.mems }) {
                     return Err(EACCES);
+                }
+                if set {
+                    let self_excl = if cpu {
+                        group.cpu_exclusive
+                    } else {
+                        group.mem_exclusive
+                    };
+                    let conflict = self.cgroups.groups.iter().any(|s| {
+                        s.parent == group.parent
+                            && s.dir != group.dir
+                            && if cpu {
+                                s.cpus && (self_excl || s.cpu_exclusive)
+                            } else {
+                                s.mems && (self_excl || s.mem_exclusive)
+                            }
+                    });
+                    if conflict {
+                        return Err(EINVAL);
+                    }
                 }
                 if !set
                     && (self.cgroup_occupied(group)
@@ -1010,6 +1114,11 @@ impl FileState {
             | b"cpuset.mems"
             | b"cpuset.cpus.effective"
             | b"cpuset.mems.effective" => out.append(b"0\n"),
+            b"cpuset.cpu_exclusive" => writeln!(out, "{}", u8::from(g.cpu_exclusive)).unwrap(),
+            b"cpuset.mem_exclusive" => writeln!(out, "{}", u8::from(g.mem_exclusive)).unwrap(),
+            b"cpuset.sched_load_balance" => {
+                writeln!(out, "{}", u8::from(g.sched_load_balance)).unwrap()
+            }
             b"memory.use_hierarchy" => out.append(b"1\n"),
             b"memory.stat" | b"memory.usage_in_bytes" | b"memory.current" => {
                 self.cgroup_memory(g, name, &mut out)?

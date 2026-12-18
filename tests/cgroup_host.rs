@@ -849,3 +849,78 @@ fn memcg_accounts_ram_pagecache_once_across_write_mmap_fork_truncate_and_release
         assert_eq!(t.read("/tmp/cg/a/memory.stat"), "anon 0\nfile 0\n");
     });
 }
+
+#[test]
+fn cpuset_v1_v2_mount_reuse_and_exclusive_control_semantics() {
+    run(|t| {
+        let baseline = t.v.mount_resources();
+        // 1. cgroup v2 must NOT expose v1-only cpuset.cpu_exclusive/mem_exclusive/sched_load_balance,
+        //    and mounting cgroup2 a second time reuses the unified hierarchy.
+        t.unified();
+        t.mkdir("/tmp/cg2");
+        assert_eq!(t.mount("/tmp/cg2", "cgroup2", ""), 0);
+        t.mkdir("/tmp/cg/child");
+        assert_eq!(t.write("/tmp/cg/cgroup.subtree_control", "+cpuset"), 7);
+        assert_eq!(t.read("/tmp/cg/child/cpuset.cpus.effective"), "0\n");
+        assert_eq!(t.read("/tmp/cg2/child/cpuset.mems.effective"), "0\n");
+        assert_eq!(t.open("/tmp/cg/cpuset.cpu_exclusive", 0), -2);
+        assert_eq!(t.open("/tmp/cg/child/cpuset.cpu_exclusive", 0), -2);
+        assert_eq!(t.open("/tmp/cg/child/cpuset.mem_exclusive", 0), -2);
+        assert_eq!(t.open("/tmp/cg/child/cpuset.sched_load_balance", 0), -2);
+        // Unmounting first v2 view keeps the second view alive until last unmount.
+        text(16, "/tmp/cg");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/cg2/child/cpuset.cpus.effective"), "0\n");
+        assert_eq!(t.rmdir("/tmp/cg2/child"), 0);
+        text(16, "/tmp/cg2");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(t.v.mount_resources(), baseline);
+
+        // 2. cgroup v1 cpuset exposes cpu_exclusive, mem_exclusive, sched_load_balance
+        //    with real validation, reuses exact same controller mask, and rejects conflicts.
+        t.mkdir("/tmp/c1");
+        t.mkdir("/tmp/c2");
+        t.mkdir("/tmp/c3");
+        assert_eq!(t.mount("/tmp/c1", "cgroup", "cpuset"), 0);
+        assert_eq!(t.mount("/tmp/c2", "cgroup", "cpuset"), 0);
+        assert_eq!(t.mount("/tmp/c3", "cgroup", "cpuset,memory"), -16); // conflicting controller set
+        assert_eq!(t.read("/tmp/c1/cpuset.cpu_exclusive"), "1\n");
+        assert_eq!(t.read("/tmp/c1/cpuset.mem_exclusive"), "1\n");
+        assert_eq!(t.read("/tmp/c1/cpuset.sched_load_balance"), "1\n");
+        assert_eq!(t.write("/tmp/c1/cpuset.cpu_exclusive", "0"), -22); // root stays exclusive
+        assert_eq!(t.write("/tmp/c1/cpuset.cpu_exclusive", "1"), 1);
+        assert_eq!(t.write("/tmp/c1/cpuset.sched_load_balance", "2"), -22);
+        assert_eq!(t.write("/tmp/c1/cpuset.sched_load_balance", "0"), 1);
+        assert_eq!(t.read("/tmp/c2/cpuset.sched_load_balance"), "0\n");
+
+        // Regression scenario: create testdir, set cpu_exclusive=1 before setting cpus=0.
+        t.mkdir("/tmp/c1/testdir");
+        t.mkdir("/tmp/c1/other");
+        assert_eq!(t.read("/tmp/c1/testdir/cpuset.cpu_exclusive"), "0\n");
+        assert_eq!(t.write("/tmp/c1/testdir/cpuset.cpu_exclusive", "1"), 1);
+        assert_eq!(t.read("/tmp/c1/testdir/cpuset.cpu_exclusive"), "1\n");
+        assert_eq!(t.write("/tmp/c1/testdir/cpuset.cpus", "0"), 1);
+        assert_eq!(t.read("/tmp/c1/testdir/cpuset.cpus"), "0\n");
+        // Exclusive sibling owns CPU 0, so another sibling cannot also claim CPU 0.
+        assert_eq!(t.write("/tmp/c1/other/cpuset.cpus", "0"), -22);
+        // Clearing exclusive while a grandchild is exclusive returns EBUSY.
+        t.mkdir("/tmp/c1/testdir/sub");
+        assert_eq!(t.write("/tmp/c1/testdir/sub/cpuset.cpu_exclusive", "1"), 1);
+        assert_eq!(t.write("/tmp/c1/testdir/cpuset.cpu_exclusive", "0"), -16);
+        assert_eq!(t.rmdir("/tmp/c1/testdir/sub"), 0);
+        // Once exclusive is cleared, sibling can share CPU 0.
+        assert_eq!(t.write("/tmp/c1/testdir/cpuset.cpu_exclusive", "0"), 1);
+        assert_eq!(t.write("/tmp/c1/other/cpuset.cpus", "0"), 1);
+        // Cannot set exclusive when sibling already overlaps CPU 0.
+        assert_eq!(t.write("/tmp/c1/other/cpuset.cpu_exclusive", "1"), -22);
+        // Cleanup and verify unmount frees all control files and instances.
+        assert_eq!(t.rmdir("/tmp/c1/testdir"), 0);
+        assert_eq!(t.rmdir("/tmp/c1/other"), 0);
+        text(16, "/tmp/c1");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(t.read("/tmp/c2/cpuset.cpu_exclusive"), "1\n");
+        text(16, "/tmp/c2");
+        assert_eq!(t.syscall(39, [16, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(t.v.mount_resources(), baseline);
+    });
+}
