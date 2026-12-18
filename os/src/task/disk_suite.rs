@@ -90,6 +90,7 @@ pub(crate) fn execve(id: usize, args: [usize; 6]) -> Result<(), isize> {
             headers.resolve_at(at, path, &filename, buffer, |dir, name, output| {
                 disk::load_exec_at(dir, name, output, &mut cached)
             })?;
+        crate::mm::select_exec_text(*cached);
         drop(cached);
         let mut interpreter = None;
         let (program, scratch) = buffer.split_at_mut(exe.size);
@@ -241,6 +242,7 @@ pub(crate) fn run() -> ! {
 
 fn run_case(case: &Case) -> Outcome {
     *CACHED_ELF.exclusive_access() = None;
+    crate::mm::select_exec_text(None);
     // SAFETY: only called on the boot stack. The task receives copied user pages.
     let buffer = unsafe { &mut *addr_of_mut!(ELF) };
     let length = match disk::read_file(case.path, buffer) {
@@ -394,6 +396,7 @@ fn run_case(case: &Case) -> Outcome {
             // This profile owns the queue. Abandon any remaining children from
             // this case here, where none of their kernel stacks are executing.
             itimer::clear();
+            crate::mm::select_exec_text(None);
             disk::discard_file_waiters();
             super::manager::discard_case_tasks();
             for process in &remaining {

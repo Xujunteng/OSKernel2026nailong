@@ -37,6 +37,7 @@ struct DiskView;
 
 impl ReadAt for DiskView {
     fn drop_read_cache(&mut self) {
+        crate::mm::select_exec_text(None);
         if let Some(disk) = DISK.exclusive_access().as_mut() {
             disk.drop_read_cache();
         }

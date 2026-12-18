@@ -64,13 +64,14 @@ impl PageTable {
         flags: PTEFlags,
         offset: usize,
         bytes: &[u8],
+        text_index: Option<usize>,
     ) {
         let pte = self
             .find_pte_create(vpn)
             .expect("preflighted image page table");
         assert_eq!(pte.bits, 0, "overlapping image");
-        let frame =
-            crate::mm::frame_allocator::image_frame(offset, bytes).expect("preflighted ELF frame");
+        let frame = crate::mm::frame_allocator::image_frame(offset, bytes, text_index)
+            .expect("preflighted ELF frame");
         *pte = PageTableEntry::new(frame, flags | PTEFlags::V);
         pte.bits |= if flags.contains(PTEFlags::W) {
             PRIVATE_WRITABLE

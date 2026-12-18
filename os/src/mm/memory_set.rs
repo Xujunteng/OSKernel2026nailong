@@ -708,10 +708,23 @@ impl MemorySet {
                 let flags = PTEFlags::from_bits(permission.bits).unwrap();
                 let mut remaining = bytes;
                 let mut offset = segment.vaddr % PAGE_SIZE;
-                for vpn in area.vpn_range {
+                // Interpreter data comes from different scratch. Writable
+                // segments, partial pages and BSS always remain per-exec.
+                let text = !interpreter
+                    && segment.offset == 0
+                    && offset == 0
+                    && flags.contains(PTEFlags::X)
+                    && !flags.contains(PTEFlags::W);
+                for (index, vpn) in area.vpn_range.into_iter().enumerate() {
                     let count = remaining.len().min(PAGE_SIZE - offset);
                     let (page, rest) = remaining.split_at(count);
-                    self.page_table.map_private_image(vpn, flags, offset, page);
+                    self.page_table.map_private_image(
+                        vpn,
+                        flags,
+                        offset,
+                        page,
+                        text.then_some(index),
+                    );
                     offset = 0;
                     remaining = rest;
                 }
@@ -917,7 +930,7 @@ impl MapArea {
                 MapType::Identical => PhysPageNum(vpn.0),
                 #[cfg(feature = "disk-suite")]
                 MapType::PrivateImage => {
-                    page_table.map_private_image(vpn, flags, 0, &[]);
+                    page_table.map_private_image(vpn, flags, 0, &[], None);
                     continue;
                 }
                 MapType::Framed => {
