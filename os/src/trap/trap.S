@@ -20,21 +20,67 @@
 __alltraps:
     csrrw sp, sscratch, sp
     # now sp->*TrapContext in user space, sscratch->user stack
-    # save other general purpose registers
+    .if {disk_fp}
+    # Save only the scratch registers we actually use before deciding
+    # whether to enter Rust. Keep a0/a1 intact for the full dispatcher.
+    sd t0, 5*8(sp)
+    sd t1, 6*8(sp)
+    sd t2, 7*8(sp)
+    sd a0, 10*8(sp)
+    sd a1, 11*8(sp)
+    # Kernel-armed identity or resident calls only. Interrupts and faults
+    # always enter the full handler, even when a batch has calls left.
+    rdtime a0
+    li a1, 0
+    ld t0, 72*8(sp)
+    beqz t0, .Lfull_trap
+    ld t1, 75*8(sp)
+    bgeu a0, t1, .Lfull_trap
+    csrr t1, scause
+    li t2, 8
+    bne t1, t2, .Lfull_trap
+    csrr t1, sip
+    csrr t2, sie
+    and t1, t1, t2
+    bnez t1, .Lfull_trap
+    ld t1, 70*8(sp)
+    bnez t1, .Lidentity
+    # A nonblocking resident attempt also saves FP and CSR state.
+    ld a1, 71*8(sp)
+    j .Lfull_trap
+.Lidentity:
+    bne t1, a7, .Lfull_trap
+    addi t0, t0, -1
+    sd t0, 72*8(sp)
+    csrr t1, sepc
+    addi t1, t1, 4
+    csrw sepc, t1
+    # No floating-point access, page-table change, or user memory write.
+    ld t1, 73*8(sp)
+    rdtime t2
+    sub t2, t2, a0
+    add t1, t1, t2
+    sd t1, 73*8(sp)
+    ld a0, 71*8(sp)
+    ld a1, 11*8(sp)
+    ld t0, 5*8(sp)
+    ld t1, 6*8(sp)
+    ld t2, 7*8(sp)
+    csrrw sp, sscratch, sp
+    sret
+.Lfull_trap:
+    # Keep the actual rdtime in a0, including for relative sleeps. Rust
+    # consumes system_ticks separately before dispatching this syscall.
+    .endif
     sd x1, 1*8(sp)
-    # skip sp(x2), we will save it later
     sd x3, 3*8(sp)
-    # The userspace TLS pointer (x4) belongs to this task across traps.
     .set n, 4
     .rept 28
-        SAVE_GP %n
+        .if !{disk_fp} || (n != 5 && n != 6 && n != 7 && n != 10 && n != 11)
+            SAVE_GP %n
+        .endif
         .set n, n+1
     .endr
-    .if {disk_fp}
-    # User a0 is saved. Pass the trap timestamp to Rust before saving FP
-    # state and switching page tables. The trampoline does not touch a0 again.
-    rdtime a0
-    .endif
     # we can use t0/t1/t2 freely, because they have been saved in TrapContext
     csrr t0, sstatus
     csrr t1, sepc
@@ -59,6 +105,34 @@ __alltraps:
     sw t2, 69*8(sp)
 1:
     .option pop
+    beqz a1, .Lswitch_root
+    # Rust runs on the sole hart's S-only stack with interrupts masked.
+    # s0 and s1 are callee-saved. The real entry tick survives a miss.
+    mv s0, sp
+    mv s1, a0
+    mv a0, sp
+    ld sp, 74*8(sp)
+    jalr a1
+    mv sp, s0
+    mv t0, a0
+    mv a0, s1
+    beqz t0, .Lswitch_root
+    # A successful copyout might have modified executable user bytes.
+    fence.i
+    ld t0, 72*8(sp)
+    addi t0, t0, -1
+    sd t0, 72*8(sp)
+    ld t0, 33*8(sp)
+    addi t0, t0, 4
+    sd t0, 33*8(sp)
+    ld t0, 73*8(sp)
+    rdtime t1
+    sub t1, t1, a0
+    add t0, t0, t1
+    sd t0, 73*8(sp)
+    csrw sscratch, sp
+    j .Lrestore_state
+.Lswitch_root:
     .endif
     # load kernel_satp into t0
     ld t0, 34*8(sp)
@@ -80,6 +154,7 @@ __restore:
     csrw sscratch, a0
     mv sp, a0
     # now sp points to TrapContext in user space, start restoring based on it
+.Lrestore_state:
     # restore sstatus/sepc
     ld t0, 32*8(sp)
     ld t1, 33*8(sp)
@@ -102,6 +177,7 @@ __restore:
 2:
     .option pop
     .endif
+.Lrestore_gp:
     # Restore the user registers, including tp; sp is restored last.
     ld x1, 1*8(sp)
     ld x3, 3*8(sp)

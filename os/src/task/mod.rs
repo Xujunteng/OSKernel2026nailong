@@ -36,7 +36,8 @@ use alloc::sync::Arc;
 use lazy_static::*;
 pub use manager::{TaskManager, fetch_task};
 use switch::__switch;
-use task::{TaskControlBlock, TaskStatus};
+pub(crate) use task::TaskControlBlock;
+use task::TaskStatus;
 
 pub use context::TaskContext;
 pub use manager::add_task;

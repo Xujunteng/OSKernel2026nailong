@@ -192,10 +192,13 @@ impl Tasks<'_> {
         let sighand = self.slots[group].sighand;
         let action = self.actions[group].0[sig - 1];
         let bit = 1u64 << (sig - 1);
-        for peer in self.slots.iter_mut().filter(|t| t.state.is_live()) {
+        // A handler change only concerns live process and thread slots.
+        // Avoid touching every unused Task (including its signal frame).
+        for slot in self.used_slots() {
+            let peer = &mut self.slots[slot];
             // exec separates a still-shared VM. An ordinary fork, vfork,
             // or CLONE_VM without CLONE_SIGHAND creates a new handler set.
-            if peer.vm != vm || peer.sighand != sighand {
+            if !peer.state.is_live() || peer.vm != vm || peer.sighand != sighand {
                 continue;
             }
             self.actions[peer.group].0[sig - 1] = action;

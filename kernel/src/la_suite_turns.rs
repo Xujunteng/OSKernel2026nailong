@@ -70,9 +70,56 @@ impl Turns {
     }
 }
 
+/// Bound the quantum adjustment. Never change a FIFO window or shorten
+/// the only runnable family's turns. Thread slots do not count as forks.
+pub(crate) fn family_divisor(
+    parent: usize,
+    ready: impl Iterator<Item = (usize, bool, bool)>,
+) -> u64 {
+    let mut peers = 0;
+    let mut other = false;
+    for (ppid, realtime, process) in ready {
+        if realtime {
+            return 1;
+        }
+        if process {
+            if ppid == parent {
+                peers += 1;
+            } else {
+                other = true;
+            }
+        }
+    }
+    if other && peers >= 8 {
+        peers.min(16)
+    } else {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DispatchQueue::*, Turns};
+
+    #[test]
+    fn fork_burst_shares_a_turn_only_across_competing_ordinary_families() {
+        let fork = (7, false, true);
+        let other = (3, false, true);
+        let family = |n| core::iter::repeat_n(fork, n);
+        let share = |n| super::family_divisor(7, family(n).chain([other]));
+        assert_eq!(share(7), 1);
+        assert_eq!(share(8), 8);
+        assert_eq!(share(80), 16);
+        assert_eq!(super::family_divisor(7, family(16)), 1);
+        assert_eq!(
+            super::family_divisor(7, family(16).chain([other, (3, true, false)])),
+            1
+        );
+        assert_eq!(
+            super::family_divisor(7, family(7).chain([other, (7, false, false)])),
+            1
+        );
+    }
 
     #[test]
     fn lost_window_preserves_the_unserved_turn() {

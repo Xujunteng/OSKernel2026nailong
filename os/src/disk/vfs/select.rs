@@ -54,6 +54,22 @@ impl Select {
         files: &FileState,
         expired: bool,
     ) -> Result<(Option<usize>, bool)> {
+        // Work on the validated snapshot. An all-regular read or write set
+        // is ready immediately. Preserve the usual mask, timeout and copyout
+        // handling, and fall through untouched for mixed sets or bad fds.
+        let single = match self.addresses {
+            [r, 0, 0] if r != 0 => Some(0),
+            [0, w, 0] if w != 0 => Some(1),
+            _ => None,
+        };
+        let bytes = self.nfds.div_ceil(64) * 8;
+        if let Some(index) = single {
+            let mut set = self.requested[index];
+            if let Some(count) = files.regular_ready(self.nfds, &mut set[..bytes]) {
+                U::store(self.addresses[index], &set[..bytes])?;
+                return Ok((Some(count), false));
+            }
+        }
         let mut result = [[0; BYTES]; 3];
         let mut count = 0;
         let mut sockets = false;
@@ -82,7 +98,6 @@ impl Select {
         if count == 0 && !expired {
             return Ok((None, sockets));
         }
-        let bytes = self.nfds.div_ceil(64) * 8;
         for (set, addr) in result.iter().zip(self.addresses) {
             if bytes != 0 && addr != 0 {
                 U::store(addr, &set[..bytes])?;
@@ -92,7 +107,6 @@ impl Select {
     }
 }
 
-#[cfg(any(target_arch = "loongarch64", test))]
 impl FileState {
     /// A read or write set of regular files is ready immediately. As in
     /// Select::ready, ignore bits above nfds and clear them in the result.
@@ -103,20 +117,22 @@ impl FileState {
         }
         let entries = &self.table().entries;
         let mut count = 0;
-        for (index, byte) in set.iter().copied().enumerate() {
-            let mut bits = byte;
+        for (index, word) in set.chunks_exact(8).enumerate() {
+            let width = (n - index * 64).min(64);
+            let requested =
+                u64::from_le_bytes(word.try_into().unwrap()) & (u64::MAX >> (64 - width));
+            let cached = &entries.regular[index];
+            let mut bits = requested & !cached.get();
             while bits != 0 {
-                let fd = index * 8 + bits.trailing_zeros() as usize;
-                if fd >= n {
-                    break;
-                }
+                let fd = index * 64 + bits.trailing_zeros() as usize;
                 let file = self.files[entries.get(fd)?.slot()].as_ref()?;
                 if !file.regular_seek || file.flags & super::O_PATH != 0 {
                     return None;
                 }
-                count += 1;
                 bits &= bits - 1;
             }
+            cached.set(cached.get() | requested);
+            count += requested.count_ones() as usize;
         }
         if count == 0 {
             return None;

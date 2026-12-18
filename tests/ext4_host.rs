@@ -12386,6 +12386,50 @@ fn resident_statx_and_ready_sets_track_live_file_descriptions() {
 }
 
 #[test]
+fn select_regular_cache_follows_table_sharing_and_high_fd_reuse() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    HostUser::store(0, b"warm-fd\0").unwrap();
+    let open = [-100isize as usize, 0, 0o102, 0o600, 0, 0];
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open), 3);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 24, [3, 70, 0, 0, 0, 0]),
+        70
+    );
+    let mut set = (1u128 << 70).to_le_bytes();
+    assert_eq!(files.regular_ready(71, &mut set), Some(1));
+    files.fork_process(10, 11).unwrap();
+    files.clone_files(10, 10, 12, true, true, true).unwrap();
+    files.select_task(10, 12).unwrap();
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 59, [512, 0, 0, 0, 0, 0]),
+        0
+    );
+    let mut pipe = [0u8; 8];
+    HostUser::load(512, &mut pipe).unwrap();
+    let read = u32::from_le_bytes(pipe[..4].try_into().unwrap()) as usize;
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 24, [read, 70, 0, 0, 0, 0]),
+        70
+    );
+    files.select_process(10).unwrap();
+    assert_eq!(files.regular_ready(71, &mut set), None);
+    files.select_process(11).unwrap();
+    assert_eq!(files.regular_ready(71, &mut set), Some(1));
+    files.close_on_exec();
+    assert_eq!(files.regular_ready(71, &mut set), Some(1));
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 57, [70, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(files.regular_ready(71, &mut set), None);
+}
+
+#[test]
 fn reused_table_holes_preserve_live_exec_and_last_writer() {
     use vfs::User;
     let mut image = sample();

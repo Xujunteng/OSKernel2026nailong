@@ -385,6 +385,7 @@ struct Tasks<'a> {
     target_budget: crate::suite::TargetBudget,
     // Start of the current CPU turn, shared by all syscalls in this turn.
     scheduled_at: u64,
+    family_divisor: u64,
     reschedule_after_dispatch: bool,
     spare: AddressSpace<'static>,
     parked: Option<usize>,
@@ -493,6 +494,7 @@ impl<'a> Tasks<'a> {
             #[cfg(feature = "ltp-target-timeout")]
             target_budget: crate::suite::TargetBudget::new(),
             scheduled_at: now,
+            family_divisor: 1,
             reschedule_after_dispatch: false,
             spare: spare_tables(),
             parked: None,
@@ -654,6 +656,19 @@ impl<'a> Tasks<'a> {
         // Only slots whose descriptor state was created successfully are runnable.
         fs.select_task(pid, self.slots[slot].id.pid)
             .expect("runnable task has descriptors");
+        // Large fork bursts should not give one family nearly the entire
+        // CPU. Keep the round-robin cursor, but share a quantum between
+        // runnable siblings while another ordinary family is runnable.
+        self.family_divisor = 1;
+        if queue == DispatchQueue::GlobalOrdinary && self.process_end > 8 {
+            self.family_divisor = turns::family_divisor(
+                self.slots[owner].id.parent_pid,
+                self.used_slots().filter(|&i| self.runnable(i)).map(|i| {
+                    let t = &self.slots[i];
+                    (t.id.parent_pid, t.scheduling.priority != 0, i < LIMIT)
+                }),
+            );
+        }
         self.scheduled_at = constant_clock::ticks();
         self.reschedule_after_dispatch = false;
     }
@@ -1545,7 +1560,9 @@ pub(super) fn run(
         }
         let selection = tasks.next_ready(now);
         let peer = selection.filter(|next| next.slot != tasks.active);
-        let slice_end = tasks.scheduled_at.saturating_add((hz / 100).max(4));
+        let slice_end = tasks
+            .scheduled_at
+            .saturating_add((hz / 100 / tasks.family_divisor).max(4));
         let preempt = woke || now >= slice_end || tasks.reschedule_after_dispatch;
         if let Some(next) = peer
             && (next.preempt || (dispatched && preempt))
@@ -1609,6 +1626,19 @@ pub(super) fn run(
             && tasks.slots[active].wait_pgid.is_none()
             && tasks.slots[active].select_wait.is_none()
             && tasks.slots[active].unix_wait.is_none();
+        // A change to a shared disposition must reach all live peers.
+        // Check only after an rt_sigaction, once per batch. No task can
+        // fork, exit or change its VM during this single-hart window.
+        let private_actions = can_inline
+            && tasks.slots[active].context.regs[11] == 134
+            && leader.group == active
+            && !tasks.used_slots().any(|i| {
+                let other = &tasks.slots[i];
+                i != active
+                    && other.state.is_live()
+                    && other.vm == leader.vm
+                    && other.sighand == leader.sighand
+            });
         let task = &mut tasks.slots[active];
         suite_vm::refresh(space);
         let entered_at = constant_clock::ticks();
@@ -1633,6 +1663,40 @@ pub(super) fn run(
                         173 => Some(task.id.parent_pid),
                         178 => Some(task.id.pid),
                         72 => select::resident_ready(fs.descriptors, &ctx.regs[4..10]),
+                        134 if private_actions => {
+                            // Only private resident pages, with permissions
+                            // checked separately even if new aliases old.
+                            let args: [usize; 6] = ctx.regs[4..10].try_into().ok()?;
+                            let [_, new, old, ..] = args;
+                            if new != 0 {
+                                resident(new, 24, false)?;
+                            }
+                            if old != 0 {
+                                resident(old, 24, true)?;
+                            }
+                            Some(task.signals.sigaction(
+                                &mut tasks.actions[active],
+                                args,
+                                |ptr, bytes| {
+                                    let src = resident(ptr, bytes.len(), false).ok_or(-14isize)?;
+                                    core::ptr::copy_nonoverlapping(
+                                        src,
+                                        bytes.as_mut_ptr(),
+                                        bytes.len(),
+                                    );
+                                    Ok(())
+                                },
+                                |ptr, bytes| {
+                                    let dst = resident(ptr, bytes.len(), true).ok_or(-14isize)?;
+                                    core::ptr::copy_nonoverlapping(
+                                        bytes.as_ptr(),
+                                        dst,
+                                        bytes.len(),
+                                    );
+                                    Ok(())
+                                },
+                            ) as usize)
+                        }
                         // statx(fd, "", AT_EMPTY_PATH, mask, buf). Ordinary
                         // paths, unknown flags and reserved masks go to VFS.
                         291 => {
@@ -1665,6 +1729,19 @@ pub(super) fn run(
                         call @ (63 | 64) => {
                             let [fd, ptr, len] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
                             let write = call == 64;
+                            // Use the same nonblocking RAM write as the full
+                            // path. A miss has no side effects. Leave device
+                            // I/O, mappings and fault handling to their owners.
+                            if write
+                                && len <= PAGE_SIZE
+                                && suite_vm::independent_ram_buffer(ptr, len)
+                            {
+                                match fs.descriptors.try_ram_write::<UserMemory>(fd, ptr, len) {
+                                    Ok(Some(n)) => return Some(n),
+                                    Err(e) => return Some(e as usize),
+                                    Ok(None) => {}
+                                }
+                            }
                             let data = resident(ptr, len, !write)?;
                             let buf = core::slice::from_raw_parts_mut(data, len);
                             fs.descriptors
