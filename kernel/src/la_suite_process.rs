@@ -1888,15 +1888,15 @@ pub(super) fn run(
                     tasks.slots[active].scheduling.at_tail();
                 }
                 socket::Step::Datagram(sent) => {
-                    if let Some(receiver) = sent.readable {
-                        tasks.wake_udp_readers(receiver);
-                    }
-                    // Normal reads can run as soon as the sender blocks.
-                    // Under pressure, use the ordinary scheduling boundary.
-                    if !sent.pressure {
+                    // Always wake actual readers. A reply that woke a blocked
+                    // reader may reschedule before the sender blocks on the
+                    // next request. One-way traffic can keep filling the FIFO.
+                    let woke = sent.readable.is_some_and(|id| tasks.wake_udp_readers(id));
+                    if sent.pressure {
+                        tasks.slots[active].scheduling.at_tail();
+                    } else if !sent.reply || !woke || tasks.slots[active].scheduling.priority != 0 {
                         continue;
                     }
-                    tasks.slots[active].scheduling.at_tail();
                 }
             }
         } else {

@@ -12,7 +12,8 @@ pub(super) enum Step {
 }
 
 impl super::Tasks<'_> {
-    pub(super) fn wake_udp_readers(&mut self, receiver: crate::ipv4::SocketId) {
+    pub(super) fn wake_udp_readers(&mut self, receiver: crate::ipv4::SocketId) -> bool {
+        let mut woke = false;
         for slot in self.used_slots() {
             let task = &mut self.slots[slot];
             // A signal handler can itself sleep while the original read is
@@ -23,8 +24,10 @@ impl super::Tasks<'_> {
                 && task.socket_wait.is_some_and(|w| w.socket == receiver)
             {
                 task.make_ready();
+                woke = true;
             }
         }
+        woke
     }
 }
 

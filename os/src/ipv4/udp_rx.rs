@@ -200,6 +200,14 @@ impl Network {
         let mut sent = udp::Sent::new(data.len());
         if let Some(target) = recipient(&mut self.descriptors, to, peer) {
             target.enqueue_local(sender, peer, data, &mut self.udp_storage, &mut sent);
+            #[cfg(target_arch = "loongarch64")]
+            if sent.readable.is_some() && target.id != sender {
+                // Two opposite empty-to-readable transitions suggest a
+                // reply. This is only a scheduling hint. Interleaved traffic
+                // may lose the hint, never a wakeup. Socket IDs do not repeat.
+                let previous = self.udp_turn.replace((sender, target.id));
+                sent.reply = previous == Some((target.id, sender));
+            }
             #[cfg(target_arch = "riscv64")]
             if sent.readable.is_some() && !sent.pressure && target.id != sender {
                 self.local_sender = Some(sender);

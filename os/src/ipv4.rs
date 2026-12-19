@@ -297,6 +297,8 @@ struct Network {
     next_id: SocketId,
     #[cfg(target_arch = "riscv64")]
     local_sender: Option<SocketId>,
+    #[cfg(target_arch = "loongarch64")]
+    udp_turn: Option<(SocketId, SocketId)>,
     next_port: u16,
 }
 impl Network {
@@ -329,6 +331,8 @@ impl Network {
             next_id: 1,
             #[cfg(target_arch = "riscv64")]
             local_sender: None,
+            #[cfg(target_arch = "loongarch64")]
+            udp_turn: None,
             next_port: FIRST_PORT,
         }
     }
@@ -623,6 +627,8 @@ pub(crate) mod udp {
         pub bytes: usize,
         pub readable: Option<SocketId>,
         pub pressure: bool,
+        #[cfg(target_arch = "loongarch64")]
+        pub reply: bool,
     }
     impl Sent {
         pub(super) fn new(bytes: usize) -> Self {
@@ -630,6 +636,8 @@ pub(crate) mod udp {
                 bytes,
                 readable: None,
                 pressure: false,
+                #[cfg(target_arch = "loongarch64")]
+                reply: false,
             }
         }
     }
