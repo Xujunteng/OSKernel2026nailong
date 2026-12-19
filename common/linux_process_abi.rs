@@ -77,8 +77,8 @@ pub fn wait4_without_children(raw_pid: usize, raw_options: usize) -> isize {
 }
 
 /// Decode Linux clone_args before allocating a PID or taking a reference.
-/// This implements the fork-like subset. Keep unsupported VM/thread creation
-/// on libc's legacy clone fallback, without truncating high bits into clone.
+/// Only forward flags implemented by both backends. Other requests can
+/// still fall back to clone without silently dropping unsupported fields.
 pub fn decode_clone3(
     [addr, len, ..]: [usize; 6],
     mut load: impl FnMut(usize, &mut [u8]) -> Result<(), isize>,
@@ -93,6 +93,7 @@ pub fn decode_clone3(
     const PARENT: usize = 0x8000;
     const THREAD: usize = 0x10000;
     const NEWNS: usize = 0x20000;
+    const SYSVSEM: usize = 0x40000;
     const DETACHED: usize = 0x400000;
     const FILES: usize = 0x400;
     const SETTLS: usize = 0x80000;
@@ -153,6 +154,17 @@ pub fn decode_clone3(
     }
     if flags & PIDFD != 0 && !writable(pidfd, 4) {
         return Err(-14);
+    }
+    // The common pthread subset shares the legacy clone ownership path.
+    // clone3 supplies a stack base and size, and always uses a zero exit
+    // signal for threads. Never translate pidfds, set_tid or cgroup moves.
+    let sharing = VM | SIGHAND | THREAD;
+    let optional = FS | FILES | SYSVSEM | SETTLS | PARENT_SETTID | CHILD_SETTID | CHILD_CLEARTID;
+    if flags & sharing == sharing && flags & !(sharing | optional) == 0 && count == 0 {
+        if stack == 0 || !top.is_multiple_of(16) {
+            return Err(-22);
+        }
+        return Ok(([flags, top, parent, tls, child, 0], None));
     }
     let available = INTO
         | FILES
@@ -221,6 +233,30 @@ mod tests {
         fields[0] = 0;
         fields[6] = usize::MAX;
         assert_eq!(decode(fields, 88, 0), Err(-22));
+
+        let thread = [0x3d0f00, 0, 2, 3, 0, 16, 64, 4, 0, 0, 0];
+        for size in [64, 80, 88] {
+            assert_eq!(
+                decode(thread, size, 0),
+                Ok(([0x3d0f00, 80, 3, 4, 2, 0], None))
+            );
+        }
+        for (index, value, error) in [
+            (0, 0x3d0f00 | into, -95),
+            (0, 0x3d0f00 | (1 << 32), -22),
+            (0, 0x3d0f00 | 0x4000, -38),
+            (4, 17, -22),
+            (5, 0, -22),
+            (6, 63, -22),
+            (6, usize::MAX, -22),
+        ] {
+            let mut bad = thread;
+            bad[index] = value;
+            assert_eq!(decode(bad, 88, 0), Err(error));
+        }
+        let mut explicit = thread;
+        explicit[8..10].copy_from_slice(&[16, 1]);
+        assert_eq!(decode(explicit, 88, 0), Err(-38));
     }
 
     #[test]

@@ -404,14 +404,19 @@ impl TaskManager {
                 .as_ref()
                 .map(alloc::sync::Weak::as_ptr)
         };
+        // Workers have no waitable parent of their own. Never let that
+        // make a thread creator jump its own workers as a different family.
+        let group = self.ready_queue[first].tgid();
         let head = family(&self.ready_queue[first]);
         self.ready_queue
             .iter()
             .enumerate()
             .skip(first + 1)
             .find_map(|(i, t)| {
-                (family(t) != head && t.inner_exclusive_access().signals.can_dispatch())
-                    .then_some(i)
+                (t.tgid() != group
+                    && family(t) != head
+                    && t.inner_exclusive_access().signals.can_dispatch())
+                .then_some(i)
             })
             .unwrap_or(first)
     }

@@ -14,8 +14,13 @@ impl Tasks<'_> {
         if group.stopped {
             return task.signals.kill_pending(shared);
         }
-        task.state == State::Ready
-            || task.signals.default_stop(shared).is_some()
+        if matches!(task.state, State::Ready) {
+            return true;
+        }
+        if task.signals.pending.mask | shared == 0 {
+            return false;
+        }
+        task.signals.default_stop(shared).is_some()
             || task.signals.caught_ready(shared).is_some()
             || task.signals.fatal(shared).is_some()
             || matches!(task.state, State::SignalWait { mask, .. }

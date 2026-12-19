@@ -52,6 +52,7 @@ impl FileState {
     pub(super) fn init_tables(&mut self) {
         self.tasks.fill(TaskFiles::EMPTY);
         self.task_end = 1;
+        self.process_end = 1;
         self.current = 0;
         self.tasks[0].tid = UNBOUND_PID;
         self.tasks[0].mnt_ns = 1;
@@ -102,7 +103,10 @@ impl FileState {
         }
         let matches = |t: &TaskFiles| t.tid == tid && self.processes[t.process].pid == tgid;
         if !matches(&self.tasks[self.current]) {
-            self.current = self.tasks.iter().position(matches).ok_or(-3isize)?;
+            self.current = self.tasks[..self.task_end]
+                .iter()
+                .position(matches)
+                .ok_or(-3isize)?;
         }
         self.active = self.tasks[self.current].process;
         self.fs_index = self.tasks[self.current].fs;
@@ -258,8 +262,12 @@ impl FileState {
         self.select_task(parent_tgid, parent_tid)?;
         if child_tid == 0
             || child_tid == UNBOUND_PID
-            || self.tasks.iter().any(|t| t.tid == child_tid)
-            || self.processes.iter().any(|p| p.pid == child_tid)
+            || self.tasks[..self.task_end]
+                .iter()
+                .any(|t| t.tid == child_tid)
+            || self.processes[..self.process_end]
+                .iter()
+                .any(|p| p.pid == child_tid)
         {
             return Err(EINVAL);
         }
@@ -300,6 +308,7 @@ impl FileState {
         }
         let parent_ns = self.tasks[self.current].mnt_ns.max(1);
         if !thread {
+            self.process_end = self.process_end.max(process + 1);
             self.processes[process] = ProcessFiles {
                 #[cfg(any(test, feature = "ltp-job-groups"))]
                 scratch: self.processes[self.active].scratch,
@@ -329,7 +338,9 @@ impl FileState {
     // live until the process teardown, independently of the leader's fds.
     pub(crate) fn exit_task(&mut self, tid: usize) {
         if tid != 0
-            && let Some(index) = self.tasks.iter().position(|t| t.tid == tid)
+            && let Some(index) = self.tasks[..self.task_end]
+                .iter()
+                .position(|t| t.tid == tid)
         {
             self.release_task(index);
         }

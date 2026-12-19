@@ -6251,6 +6251,9 @@ fn shared_files_release_only_the_last_holder_and_isolate_detached_waiters() {
     f.clone_files(10, 10, 12, true, true, true).unwrap();
     f.exit_task(10);
     f.select_task(10, 12).unwrap();
+    // The process still owns its PID, even with the leader slot free.
+    assert_eq!(f.clone_files(10, 12, 10, false, true, false), Err(-22));
+    assert_eq!(f.clone_files(10, 12, 12, true, true, true), Err(-22));
     assert_eq!(call(&mut f, 25, 1000, 1, 0), 0);
     // Keep a separate reader while the last owner of the shared writer exits.
     f.clone_files(10, 12, 13, false, false, false).unwrap();

@@ -229,16 +229,41 @@ static void accounting(void) {
 static volatile int leader_tid, worker_done;
 static volatile i64 available;
 static char worker_stack[16384] __attribute__((aligned(16)));
-extern i64 start_worker(i64 flags, void *sp, i64 ptid, i64 tls, i64 ctid);
+extern i64 start_worker(i64 flags, void *sp, i64 ptid, i64 arg3, i64 arg4);
+extern i64 start_worker3(i64 *args, i64 size);
 #ifdef __riscv
+asm(".text\n.global start_worker3\nstart_worker3:\nli a7,435\necall\n"
+    "bnez a0,1f\ntail run_worker\n1: ret\n");
 asm(".text\n.global start_worker\nstart_worker:\nli a7,220\necall\n"
     "bnez a0,1f\ntail run_worker\n1: ret\n");
 #else
+asm(".text\n.global start_worker3\nstart_worker3:\nli.w $a7,435\nsyscall 0\n"
+    "bnez $a0,1f\nb run_worker\n1: jirl $zero,$ra,0\n");
 asm(".text\n.global start_worker\nstart_worker:\nli.w $a7,220\nsyscall 0\n"
     "bnez $a0,1f\nb run_worker\n1: jirl $zero,$ra,0\n");
 #endif
 
+enum { WORKERS = 48 };
+static int gate, entered, completed, tids[WORKERS], tokens[WORKERS];
+
 void run_worker(void) {
+    if (__atomic_load_n(&gate, __ATOMIC_ACQUIRE)) {
+        // Use TLS to find the matching TID. TLS and clear_tid must not swap.
+        i64 tp;
+#ifdef __riscv
+        asm volatile("mv %0,tp" : "=r"(tp));
+#else
+        asm volatile("or %0,$tp,$zero" : "=r"(tp));
+#endif
+        CHECK(tp >= (i64)tokens && tp < (i64)(tokens + WORKERS) && !(tp & 3));
+        int slot = (tp - (i64)tokens) / sizeof(int);
+        CHECK(__atomic_load_n(&tids[slot], __ATOMIC_ACQUIRE) == SYS(178,0,0,0,0,0,0));
+        __atomic_add_fetch(&entered, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&gate, __ATOMIC_ACQUIRE) == 1)
+            SYS(98,&gate,128,1,0,0,0);
+        __atomic_add_fetch(&completed, 1, __ATOMIC_RELEASE);
+        quit(0);
+    }
     for (int i = 0; leader_tid && i < 128; ++i) SYS(124,0,0,0,0,0,0);
     if (leader_tid) quit(1);
 #ifdef __riscv
@@ -249,6 +274,74 @@ void run_worker(void) {
     SAY(ARCH " worker outlived leader\n");
     quit(0);
 }
+
+// Borrow process slots on LA and cross the RV scheduler's short queue.
+// Keep all workers alive across fork/wait, then check every clear_tid.
+static void many_workers(void) {
+    enum { STACK = 16384, SPAN = WORKERS * STACK };
+    i64 start = SYS(222,0,SPAN,3,0x22,-1,0);
+    CHECK(start > 0);
+    __atomic_store_n(&gate, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < WORKERS; i++) {
+        void *sp = (void *)(start + (i+1)*STACK);
+        i64 addr = (i64)&tids[i];
+        // Share the VM, fs, files, signals and semaphore undo list.
+        // Request SETTLS, PARENT_SETTID and CHILD_CLEARTID on both ABIs.
+        const i64 flags = 0x3d0f00;
+        i64 tls = (i64)&tokens[i];
+        i64 args[11] = {flags,0,addr,addr,0,(i64)sp-STACK,STACK,tls,0,0,0};
+        i64 tid;
+        if (i % 2)
+            tid = start_worker3(args,sizeof(args));
+        else
+#ifdef __riscv
+            tid = start_worker(flags,sp,addr,tls,addr);
+#else
+            tid = start_worker(flags,sp,addr,addr,tls);
+#endif
+        CHECK(tid > 0 && tids[i] == tid);
+    }
+    for (int i = 0; i < 2048 && __atomic_load_n(&entered, __ATOMIC_ACQUIRE) < WORKERS; i++)
+        SYS(124,0,0,0,0,0,0);
+    CHECK(__atomic_load_n(&entered, __ATOMIC_ACQUIRE) == WORKERS);
+    i64 pid = SYS(220,17,0,0,0,0,0);
+    CHECK(pid >= 0);
+    if (!pid) quit(37);
+    int status = -1;
+    CHECK(SYS(260,pid,&status,0,0,0,0) == pid && status == (37 << 8));
+    __atomic_store_n(&gate, 2, __ATOMIC_RELEASE);
+    CHECK(SYS(98,&gate,129,WORKERS,0,0,0) >= 0);
+    for (int j = 0; j < WORKERS; j++) {
+        for (int i = 0; i < 2048 && __atomic_load_n(&tids[j], __ATOMIC_ACQUIRE); i++)
+            SYS(124,0,0,0,0,0,0);
+        CHECK(__atomic_load_n(&tids[j], __ATOMIC_ACQUIRE) == 0);
+    }
+    CHECK(__atomic_load_n(&completed, __ATOMIC_ACQUIRE) == WORKERS);
+    CHECK(SYS(215,start,SPAN,0,0,0,0) == 0);
+    SAY(ARCH " concurrent workers passed\n");
+}
+
+#ifdef __riscv
+// A large writable reservation spans many leaf tables. Exercise both ends,
+// a leaf boundary, a hole, and fresh zeroes after reuse.
+static void wide_private(void) {
+    enum { SIZE = 80 << 20, PAGE = 4096 };
+    for (int pass = 0; pass < 2; pass++) {
+        i64 p = SYS(222,0,SIZE,3,0x22,-1,0);
+        CHECK(p > 0);
+        i64 edge = (p + (2 << 20)) & ~((2L << 20) - 1);
+        volatile char *a = (volatile char *)p;
+        volatile char *b = (volatile char *)edge;
+        CHECK(!a[0] && !a[SIZE-1] && !b[-1] && !b[0]);
+        a[0] = a[SIZE-1] = b[-1] = b[0] = 1;
+        CHECK(SYS(215,edge-PAGE,2*PAGE,0,0,0,0) == 0);
+        CHECK(SYS(222,edge-PAGE,2*PAGE,3,0x32,-1,0) == edge-PAGE);
+        CHECK(!b[-1] && !b[0] && a[SIZE-1] == 1);
+        CHECK(SYS(215,p,SIZE,0,0,0,0) == 0);
+    }
+    SAY("RV wide private mapping passed\n");
+}
+#endif
 
 static void leader_exit(void) {
     i64 child = SYS(220,17,0,0,0,0,0);
@@ -302,9 +395,31 @@ static void large_private(void) {
 }
 #endif
 
+// A private MAP_FIXED guard may replace part of brk without moving it.
+static void heap_guard(void) {
+    i64 base = SYS(214,0,0,0,0,0,0);
+    i64 end = base + 8192;
+    CHECK(base > 0 && SYS(214,end,0,0,0,0,0) == end);
+    volatile char *p = (volatile char *)base;
+    p[0] = 3;
+    p[4096] = 7;
+    CHECK(SYS(222,base,4096,0,0x32,-1,0) == base);
+    CHECK(SYS(113,1,base,0,0,0,0) == -14);
+    CHECK(SYS(214,0,0,0,0,0,0) == end && p[4096] == 7);
+    CHECK(SYS(226,base,4096,3,0,0,0) == 0);
+    CHECK(!p[0] && p[4096] == 7);
+    CHECK(SYS(214,base,0,0,0,0,0) == base);
+    SAY(ARCH " heap guard passed\n");
+}
+
 void _start(void) {
+    heap_guard();
     leader_exit();
     stack_lifetime();
+    many_workers();
+#ifdef __riscv
+    wide_private();
+#endif
     guarded_stacks();
     vm_range();
 #ifdef __loongarch__

@@ -743,6 +743,8 @@ pub(crate) struct FileState {
     // reference can belong to a fork or a descriptor in transit.
     open_end: usize,
     task_end: usize,
+    // Exclusive bounds are independent: a leader may exit before its workers.
+    process_end: usize,
     open_names: [OpenName; MAX_OPEN_FILES],
     proc_fresh: bool,
     needs_proc_retry: bool,
@@ -806,6 +808,7 @@ impl FileState {
             first_free_file: 0,
             open_end: 0,
             task_end: 0,
+            process_end: 0,
             open_names: [OpenName::EMPTY; MAX_OPEN_FILES],
             proc_fresh: true,
             needs_proc_retry: false,
@@ -1263,6 +1266,9 @@ impl FileState {
         #[cfg(any(test, feature = "ltp-job-groups"))]
         let scratch = self.processes[self.active].scratch;
         self.processes[self.active] = ProcessFiles::EMPTY;
+        while self.process_end > 0 && self.processes[self.process_end - 1].pid == 0 {
+            self.process_end -= 1;
+        }
         self.slot_generations[self.active] =
             ((u32::from(self.slot_generations[self.active]) + 1) % procfs::FD_GENERATIONS) as u8;
         for exe in self.proc.drop_executable(self.active) {

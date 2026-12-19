@@ -375,6 +375,7 @@ struct Tasks<'a> {
     idle_latency: idle::IdleLatency,
     dispatch_timer: timer::DispatchTimer,
     process_end: usize,
+    thread_start: usize,
     thread_end: usize,
     // A process owns this total across worker exits and exec, up to its final reap.
     process_cpu: &'a mut [CpuTimes; LIMIT],
@@ -486,6 +487,7 @@ impl<'a> Tasks<'a> {
             idle_latency: idle::IdleLatency::new(hz),
             dispatch_timer: timer::DispatchTimer::default(),
             process_end: 1,
+            thread_start: LIMIT,
             thread_end: LIMIT,
             process_cpu,
             real_timers: alloc::vec::Vec::new(),
@@ -665,7 +667,7 @@ impl<'a> Tasks<'a> {
                 self.slots[owner].id.parent_pid,
                 self.used_slots().filter(|&i| self.runnable(i)).map(|i| {
                     let t = &self.slots[i];
-                    (t.id.parent_pid, t.scheduling.priority != 0, i < LIMIT)
+                    (t.id.parent_pid, t.scheduling.priority != 0, t.group == i)
                 }),
             );
         }
@@ -677,18 +679,28 @@ impl<'a> Tasks<'a> {
     // must not set the cost of every later timer scan. Keep stopped tasks,
     // zombies and borrowed worker slots until they are actually free.
     fn trim_free_slots(&mut self) {
-        while self.process_end > 1 && self.slots[self.process_end - 1].state == State::Free {
+        while self.process_end > 1
+            && !self.slots[self.process_end - 1].is_process(self.process_end - 1)
+        {
             self.process_end -= 1;
+        }
+        while self.thread_start < LIMIT {
+            let slot = &self.slots[self.thread_start];
+            if slot.state != State::Free && slot.group != self.thread_start {
+                break;
+            }
+            self.thread_start += 1;
         }
         while self.thread_end > LIMIT && self.slots[self.thread_end - 1].state == State::Free {
             self.thread_end -= 1;
         }
     }
 
-    // Process and worker slots are separate. Avoid traversing the reserved
-    // slots between them when computing timer deadlines and runnable tasks.
+    // Leaders grow from zero. Workers fill the dedicated range, then
+    // borrow slots just below LIMIT. Preserve ascending order and visit
+    // each slot once even after a hole changes hands between the two.
     fn used_slots(&self) -> impl Iterator<Item = usize> + use<> {
-        (0..self.process_end).chain(LIMIT..self.thread_end)
+        (0..self.process_end).chain(self.thread_start.max(self.process_end)..self.thread_end)
     }
 
     fn next_ready(&self, now: u64) -> Option<Dispatch> {
@@ -795,28 +807,15 @@ impl<'a> Tasks<'a> {
         })
     }
 
-    fn next_sleep(&self) -> Option<u64> {
-        self.used_slots()
-            .filter_map(|slot| match self.slots[slot].state {
-                State::Sleeping(deadline)
-                | State::LeaseWait { deadline, .. }
-                | State::SignalWait { deadline, .. } => Some(deadline),
-                State::ClockSleep { deadline, .. } | State::Futex { deadline, .. } => {
-                    Some(deadline.ticks)
-                }
-                // With no alarm armed the caller still waits for a signal,
-                // up to the outer suite deadline.
-                State::SignalSuspend { .. } => Some(u64::MAX),
-                _ => None,
-            })
-            .min()
+    fn next_deadline(&self, sleep: Option<u64>) -> Option<u64> {
+        sleep.into_iter().chain(self.next_alarm()).min()
     }
 
-    fn next_deadline(&self) -> Option<u64> {
-        self.next_sleep().into_iter().chain(self.next_alarm()).min()
-    }
-
-    fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> bool {
+    // A wake check already examines every sleeper. Keep the earliest
+    // remaining deadline from this pass, after refreshing wall-clock waits.
+    // Recompute on every pass; no cached state survives a user dispatch.
+    fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> (bool, Option<u64>) {
+        let mut sleep = None;
         let mut woke = self.expire_alarms(now);
         let io_generation = files.pipe_generation();
         for slot in self.used_slots() {
@@ -867,9 +866,21 @@ impl<'a> Tasks<'a> {
             if ready {
                 task.make_ready();
                 woke = true;
+                continue;
             }
+            let tick = match task.state {
+                State::Sleeping(end)
+                | State::LeaseWait { deadline: end, .. }
+                | State::SignalWait { deadline: end, .. } => end,
+                State::ClockSleep { deadline, .. } | State::Futex { deadline, .. } => {
+                    deadline.ticks
+                }
+                State::SignalSuspend { .. } => u64::MAX,
+                _ => continue,
+            };
+            sleep = Some(sleep.map_or(tick, |old: u64| old.min(tick)));
         }
-        woke
+        (woke, sleep)
     }
 
     fn next_runnable(
@@ -883,7 +894,7 @@ impl<'a> Tasks<'a> {
                 return None;
             }
             self.rt_window.advance(now);
-            self.wake_waiters(now, files);
+            let (_, sleep) = self.wake_waiters(now, files);
             if let Some(next) = self.next_ready(now) {
                 return Some(next);
             }
@@ -892,7 +903,7 @@ impl<'a> Tasks<'a> {
             #[cfg(feature = "ltp-target-timeout")]
             if self.real_timers.is_empty()
                 && self.posix_deadline().is_none()
-                && self.next_sleep() == Some(u64::MAX)
+                && sleep == Some(u64::MAX)
             {
                 let waiting = self.used_slots().find(|&slot| {
                     matches!(
@@ -909,7 +920,7 @@ impl<'a> Tasks<'a> {
                         .unarmed_wait(self.slots[slot].id.pid, now);
                 }
             }
-            let deadline = self.next_deadline()?.min(case_limit);
+            let deadline = self.next_deadline(sleep)?.min(case_limit);
             // IDLE temporarily owns the same hardware timer.
             self.dispatch_timer.cancel();
             // Only compensate the timed sleeper responsible for this idle
@@ -1245,7 +1256,8 @@ impl<'a> Tasks<'a> {
             task.context.regs[3] = sp;
         }
         self.slots[child] = task;
-        if child >= LIMIT {
+        if thread {
+            self.thread_start = self.thread_start.min(child);
             self.thread_end = self.thread_end.max(child + 1);
         } else {
             self.process_end = self.process_end.max(child + 1);
@@ -1547,7 +1559,7 @@ pub(super) fn run(
         tasks.rt_window.advance(now);
         // Pipe endpoints can also close during exec, dup replacement or exit.
         // Observe all such transitions before running another user instruction.
-        let woke = tasks.wake_waiters(now, fs.descriptors);
+        let (woke, sleep) = tasks.wake_waiters(now, fs.descriptors);
         // A default stop may target a thread blocked in a syscall. Retain its
         // original wait until another process continues the entire thread group.
         tasks.take_job_stop();
@@ -1570,7 +1582,10 @@ pub(super) fn run(
             tasks.switch(next.slot, next.queue, space, fs.descriptors);
             continue;
         }
-        let mut deadline = tasks.next_deadline().unwrap_or(case_limit).min(case_limit);
+        let mut deadline = tasks
+            .next_deadline(sleep)
+            .unwrap_or(case_limit)
+            .min(case_limit);
         if let Some(next) = selection {
             if next.slot == tasks.active && next.queue != tasks.turns.queue {
                 // The same task can continue under a different queue when a
