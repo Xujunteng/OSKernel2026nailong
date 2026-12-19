@@ -284,7 +284,8 @@ unsafe fn inline_other(
     hz: u64,
     private_actions: bool,
     signals: &mut Signals,
-    actions: &mut Actions,
+    actions: &mut [Actions; LIMIT],
+    group: usize,
 ) -> Option<usize> {
     match ctx.regs[11] {
         172 => Some(tgid),
@@ -301,7 +302,8 @@ unsafe fn inline_other(
                 resident(old, 24, true)?;
             }
             Some(signals.sigaction(
-                actions,
+                // Only group leaders own dispositions. Worker slots may exceed LIMIT.
+                actions.get_mut(group)?,
                 args,
                 |ptr, bytes| {
                     let src = resident(ptr, bytes.len(), false).ok_or(-14isize)?;
@@ -2050,7 +2052,8 @@ pub(super) fn run(
                             hz,
                             private_actions,
                             &mut task.signals,
-                            &mut tasks.actions[active],
+                            tasks.actions,
+                            task.group,
                         ),
                     }
                 },
@@ -2550,7 +2553,7 @@ pub(super) fn run(
                                 tasks.scheduled_at = tasks.scheduled_at.saturating_add(elapsed);
                             }
                             tasks.parked = None;
-                            tasks.actions[active].reset_caught();
+                            tasks.actions[task.group].reset_caught();
                             tasks.posix.remove(task.group);
                             task.signals.after_exec();
                             task.altstack = AltStack::DISABLED;

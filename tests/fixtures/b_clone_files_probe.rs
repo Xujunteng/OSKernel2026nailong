@@ -138,14 +138,59 @@ fn share(flags: usize) {
     check(call(436, 3, KEEP, 0) == 0, 27);
 }
 
+// SIGUSR1's disposition belongs to the group even when the first worker
+// runs in LA's first worker-only slot (LIMIT). Return the previous handler.
+fn replace_handler(handler: usize) -> usize {
+    let new = [handler, 0, 0, 0];
+    let mut old = [0usize; 4];
+    check(
+        sys(
+            134,
+            [
+                10,
+                new.as_ptr() as usize,
+                old.as_mut_ptr() as usize,
+                8,
+                0,
+                0,
+            ],
+        ) == 0,
+        50,
+    );
+    old[0]
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn worker() -> ! {
+    check(get(178) != get(172), 51);
+    let fd = sys(
+        56,
+        [
+            (-100isize) as usize,
+            c"/tmp/worker".as_ptr() as usize,
+            0x242,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    check(fd >= 0, 52);
+    let fd = fd as usize;
+    let mut stat = [0u64; 16];
+    check(call(64, fd, b"ram".as_ptr() as usize, 3) == 3, 53);
+    check(
+        call(80, fd, stat.as_mut_ptr() as usize, 0) == 0 && stat[6] == 3,
+        54,
+    );
+    check(call(57, fd, 0, 0) == 0, 55);
+    check(replace_handler(1) == worker as *const () as usize, 56);
     duplicate(0, 43);
     check(call(436, 43, KEEP, UNSHARE) == 0 && getfd(43) == -9, 30);
     check(call(49, c"/tmp".as_ptr() as usize, 0, 0) == 0, 31);
     let child = call(220, 17, 0, 0);
     if child == 0 {
         check(getfd(43) == -9, 32);
+        check(replace_handler(0) == 1, 57); // fork has a private copy
         finish(0);
     }
     wait(child);
@@ -177,6 +222,8 @@ extern "C" fn inspect(stack: *const usize) -> ! {
     }
     wait(child);
     check(getfd(42) == 0, 3);
+    check(replace_handler(0) == 0, 58);
+    check(replace_handler(worker as *const () as usize) == 0, 59);
     let mem = sys(222, [0, 16384, 3, 0x22, KEEP, 0]);
     check(mem > 0, 4);
     // SAFETY: a dedicated aligned stack, no TID/TLS pointer arguments.
@@ -187,6 +234,7 @@ extern "C" fn inspect(stack: *const usize) -> ! {
     while DONE.load(SeqCst) == 0 {
         get(124);
     }
+    check(replace_handler(0) == 1, 60); // shared update survived the fork
     let mut cwd = [0u8; 32];
     check(
         call(17, cwd.as_mut_ptr() as usize, cwd.len(), 0) == 5 && &cwd[..5] == b"/tmp\0",
