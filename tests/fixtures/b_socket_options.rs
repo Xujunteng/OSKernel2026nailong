@@ -516,7 +516,19 @@ fn tcp_transition() {
         }
     }
     expect(sys(63, [rx, out, 1, 0, 0, 0]), 0, 222);
-    for fd in [reused, rx, listener] {
+    close(rx);
+    // Discarding a full receive queue must also release the writer.
+    expect(set(reused, SOL_SOCKET, SNDBUF, 2500), 0, 223);
+    expect(addr_call(203, reused, 23327), 0, 224);
+    let other = sys(202, [listener, 0, 0, 0, 0, 0]) as usize;
+    for _ in 0..2 {
+        expect(sys(206, [reused, a, 5000, 0x40, 0, 0]), 5000, 225);
+    }
+    expect(sys(206, [reused, b, 1, 0x40, 0, 0]), -11, 226);
+    expect(sys(210, [other, 0, 0, 0, 0, 0]), 0, 227);
+    expect(sys(207, [other, out, 1, 0x40, 0, 0]), 0, 228);
+    expect(sys(206, [reused, b, 1, 0x40, 0, 0]), 1, 229);
+    for fd in [reused, other, listener] {
         close(fd);
     }
 }
@@ -1032,6 +1044,15 @@ fn udp_burst() {
     let next = socket(SOCK_DGRAM);
     expect(addr_call(200, next, 23237), 0, 123);
     expect(sys(207, [next, ptr, 1, 0x40, 0, 0]), -11, 124);
+    // A fault while filling a recycled packet must publish nothing.
+    expect(sys(206, [tx, usize::MAX, 512, 0x40, 0, 0]), -14, 125);
+    expect(sys(207, [next, ptr, 512, 0x40, 0, 0]), -11, 126);
+    send(19);
+    expect(sys(207, [next, ptr, 512, 0x42, 0, 0]), 512, 127);
+    if out[1..513] != [19; 512] {
+        finish(128);
+    }
+    expect(sys(207, [next, ptr, 512, 0x40, 0, 0]), 512, 129);
     close(next);
     close(tx);
 }

@@ -126,6 +126,12 @@ impl Network {
                 && self.sock(client).remote_endpoint() == self.sock(h).local_endpoint()
         });
         if let Some(i) = peer {
+            // A promoted stream can be busy for longer than the active
+            // open timeout without sending any more IP payload. Both SYNs
+            // have completed. Keep FIN and TIME_WAIT timers on the stack.
+            if let Phase::Stream(client) = self.tcp.entries[i].phase {
+                self.sock_mut(client).set_timeout(None);
+            }
             let active = &mut self.tcp.entries[i];
             accepted.local_stream.peer = Some(active.id);
             active.local_stream.peer = Some(accepted.id);
@@ -152,13 +158,13 @@ impl Network {
         let current = &self.tcp.entries[j].local_stream.queue;
         let pending = current.as_ref().map_or(0, |b| b.len());
         let room = current.as_ref().map_or(0, |b| b.capacity());
-        if room == limit || pending + len <= room {
+        if room == limit || pending + len < room {
             return;
         }
         // Keep request/response connections small. A stream may use at
         // most the existing receive and transmit credits combined.
-        let cap = if pending + len <= 4096 && room == 0 {
-            (pending + len)
+        let cap = if pending + len < 4096 && room == 0 {
+            (pending + len + 1)
                 .next_power_of_two()
                 .clamp(256, 4096)
                 .min(limit)

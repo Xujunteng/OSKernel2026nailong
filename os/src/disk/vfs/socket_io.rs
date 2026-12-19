@@ -2,7 +2,7 @@
 //! User memory checked by both IPv4 and local socket syscalls.
 use super::{EFAULT, EINVAL, Result, User, read_iovec};
 use alloc::vec::Vec;
-const EMSGSIZE: isize = -90;
+pub(super) const EMSGSIZE: isize = -90;
 /// Linux value-result buffers copy only the caller's capacity and return the
 /// full result length, including for a zero-capacity query.
 pub(super) struct Output {

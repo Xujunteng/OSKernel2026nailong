@@ -86,6 +86,55 @@ impl SocketFile {
         }
     }
 
+    fn scalar_datagram<U: User>(
+        self,
+        ptr: usize,
+        len: usize,
+        flags: usize,
+        send: bool,
+        nonblocking: bool,
+    ) -> Result<Option<Attempt>> {
+        // A contiguous payload with no ancillary outputs is atomic.
+        // The checked copy is the validation: enqueue only after load
+        // succeeds and consume the packet only after store succeeds.
+        let size = len.min(MAX_DATAGRAM);
+        let result = if send {
+            if size != len {
+                return Err(super::socket_io::EMSGSIZE);
+            }
+            match udp::send(self.id, None, size, |b| {
+                if b.is_empty() {
+                    Ok(())
+                } else {
+                    U::load(ptr, b)
+                }
+            }) {
+                Ok(sent) => return Ok(Some(Attempt::Datagram(sent))),
+                Err(e) => Err(e),
+            }
+        } else {
+            let checked = || size == 0 || U::check(ptr, size, true);
+            let packet = udp::recv(self.id, flags & MSG_PEEK != 0, |b| {
+                // Check an unused suffix too, just like the vector path.
+                if b.len() < size && !checked() {
+                    return Err(EFAULT);
+                }
+                let n = b.len().min(size);
+                if n != 0 {
+                    U::store(ptr, &b[..n])?;
+                }
+                Ok(())
+            });
+            match packet {
+                Ok((n, _)) if flags & MSG_TRUNC != 0 => Ok(n),
+                Ok((n, _)) => Ok(n.min(size)),
+                Err(e) if e != EFAULT && !checked() => Err(EFAULT),
+                Err(e) => Err(e),
+            }
+        };
+        self.can_wait(nonblocking, send, result)
+    }
+
     fn transfer<U: User>(
         self,
         call: usize,
@@ -126,6 +175,15 @@ impl SocketFile {
             };
         if flags & !allowed != 0 {
             return Err(EOPNOTSUPP);
+        }
+        if self.kind == Kind::Datagram && addr == 0 && matches!(call, 63 | 64 | 206 | 207) {
+            return self.scalar_datagram::<U>(
+                ptr,
+                len,
+                flags,
+                send,
+                status_flags & O_NONBLOCK != 0 || flags & MSG_DONTWAIT != 0,
+            );
         }
         // A single smoltcp stream operation can transfer at most one
         // ring's capacity. Avoid staging a datagram-sized copy on every
