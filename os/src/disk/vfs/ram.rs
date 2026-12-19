@@ -153,6 +153,7 @@ impl FilePages {
         }
     }
 
+    #[inline]
     fn pointer(&self, slot: usize) -> *mut [u8; BLOCK] {
         #[cfg(target_arch = "riscv64")]
         if slot >= RESERVED_PAGES {
@@ -171,6 +172,7 @@ impl FilePages {
         self.reserved[slot].0.get()
     }
 
+    #[inline]
     fn edit<T>(&self, slot: usize, f: impl FnOnce(&mut [u8; BLOCK]) -> T) -> T {
         // SAFETY: the workspace serializes transfers and stops the guest while
         // bytes are borrowed. No reference to the bytes escapes the closure.
@@ -358,6 +360,7 @@ impl PagePool {
         self.memcg_pages.clear();
     }
 
+    #[inline]
     fn edit<T>(&self, slot: u16, f: impl FnOnce(&mut [u8; BLOCK]) -> T) -> T {
         self.backing.edit(usize::from(slot), f)
     }
@@ -511,6 +514,17 @@ impl Node {
         xattrs: Vec::new(),
     };
 
+    #[cold]
+    #[inline(never)]
+    fn page_index_slow(&self, logical: usize) -> core::result::Result<usize, usize> {
+        if self.pages.last().is_none_or(|page| page.logical < logical) {
+            return Err(self.pages.len());
+        }
+        self.pages
+            .binary_search_by_key(&logical, |page| page.logical)
+    }
+
+    #[inline]
     fn page_index(&self, logical: usize) -> core::result::Result<usize, usize> {
         if self
             .pages
@@ -519,13 +533,10 @@ impl Node {
         {
             return Ok(logical);
         }
-        if self.pages.last().is_none_or(|page| page.logical < logical) {
-            return Err(self.pages.len());
-        }
-        self.pages
-            .binary_search_by_key(&logical, |page| page.logical)
+        self.page_index_slow(logical)
     }
 
+    #[inline]
     fn page_index_hint(&self, logical: usize, hint: usize) -> core::result::Result<usize, usize> {
         if let Some(page) = self.pages.get(hint) {
             if page.logical == logical {
@@ -538,6 +549,7 @@ impl Node {
         self.page_index(logical)
     }
 
+    #[inline]
     fn page(&self, logical: usize) -> Option<u16> {
         self.page_index(logical)
             .ok()

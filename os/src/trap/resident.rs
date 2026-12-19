@@ -96,22 +96,20 @@ fn attempt_other(regs: &[usize; 32], now_ticks: usize) -> Option<(usize, bool)> 
 #[inline]
 fn attempt(regs: &[usize; 32], now_ticks: usize) -> Option<(usize, bool)> {
     match regs[17] {
-        63 => crate::disk::resident_ram_rw(regs[10], regs[11], regs[12], None, false, now_ticks),
-        64 => crate::disk::resident_ram_rw(regs[10], regs[11], regs[12], None, true, now_ticks),
-        67 => crate::disk::resident_ram_rw(
+        63 => crate::disk::resident_ram_read(regs[10], regs[11], regs[12], None, now_ticks),
+        64 => crate::disk::resident_ram_write(regs[10], regs[11], regs[12], None, now_ticks),
+        67 => crate::disk::resident_ram_read(
             regs[10],
             regs[11],
             regs[12],
             Some(regs[13] as i64),
-            false,
             now_ticks,
         ),
-        68 => crate::disk::resident_ram_rw(
+        68 => crate::disk::resident_ram_write(
             regs[10],
             regs[11],
             regs[12],
             Some(regs[13] as i64),
-            true,
             now_ticks,
         ),
         62 => crate::disk::resident_lseek(regs[10], regs[11] as i64, regs[12]),

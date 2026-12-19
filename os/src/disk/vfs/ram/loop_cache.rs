@@ -61,15 +61,20 @@ impl PagePool {
 
     // Writes to the backing inode bypass file offsets. Invalidate all aliases
     // except the mounted writer, which updates its own file pages after I/O.
-    #[inline]
-    pub(super) fn invalidate_backing(&mut self, inode: u32, writer: Option<usize>) {
-        if !self.clean_active {
-            return;
-        }
+    #[cold]
+    #[inline(never)]
+    fn invalidate_backing_slow(&mut self, inode: u32, writer: Option<usize>) {
         for index in 0..self.clean.len() {
             if self.clean[index].backing == inode && Some(index) != writer {
                 self.discard_loop(index);
             }
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate_backing(&mut self, inode: u32, writer: Option<usize>) {
+        if self.clean_active {
+            self.invalidate_backing_slow(inode, writer);
         }
     }
 }

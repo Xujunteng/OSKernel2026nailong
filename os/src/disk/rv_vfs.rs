@@ -1004,10 +1004,13 @@ static mut VFS_CLOCK: VfsClock = VfsClock {
     last_nsec: 0,
 };
 
-#[inline]
-fn sample_vfs_time_at(refresh: bool, now_ticks: usize) -> Option<(i64, u32)> {
-    // SAFETY: single hart with interrupts masked during kernel/resident syscalls.
-    let clk = unsafe { &mut *core::ptr::addr_of_mut!(VFS_CLOCK) };
+#[cold]
+#[inline(never)]
+fn sample_vfs_time_slow(
+    clk: &mut VfsClock,
+    refresh: bool,
+    now_ticks: usize,
+) -> Option<(i64, u32)> {
     if clk.hz == 0 {
         let hz = timer::frequency();
         if hz == 0 {
@@ -1024,11 +1027,7 @@ fn sample_vfs_time_at(refresh: bool, now_ticks: usize) -> Option<(i64, u32)> {
     }
     if clk.base_sec != 0 && now_ticks >= clk.base_ticks && now_ticks - clk.base_ticks < clk.resync {
         let dt = (now_ticks - clk.base_ticks) as u64;
-        let delta_ns = if clk.ns_per_tick != 0 {
-            dt.wrapping_mul(clk.ns_per_tick)
-        } else {
-            ((u128::from(dt) * 1_000_000_000) / clk.hz as u128) as u64
-        };
+        let delta_ns = ((u128::from(dt) * 1_000_000_000) / clk.hz as u128) as u64;
         let mut sec = clk.base_sec;
         let mut nsec = u64::from(clk.base_nsec) + delta_ns;
         if nsec >= 1_000_000_000 {
@@ -1057,6 +1056,33 @@ fn sample_vfs_time_at(refresh: bool, now_ticks: usize) -> Option<(i64, u32)> {
     clk.last_sec = sec;
     clk.last_nsec = nsec;
     Some((sec as i64, nsec))
+}
+
+#[inline]
+fn sample_vfs_time_at(refresh: bool, now_ticks: usize) -> Option<(i64, u32)> {
+    // SAFETY: single hart with interrupts masked during kernel/resident syscalls.
+    let clk = unsafe { &mut *core::ptr::addr_of_mut!(VFS_CLOCK) };
+    if clk.ns_per_tick != 0
+        && clk.base_sec != 0
+        && now_ticks >= clk.base_ticks
+        && now_ticks - clk.base_ticks < clk.resync
+    {
+        let delta_ns = ((now_ticks - clk.base_ticks) as u64).wrapping_mul(clk.ns_per_tick);
+        let mut sec = clk.base_sec;
+        let mut nsec = u64::from(clk.base_nsec) + delta_ns;
+        if nsec >= 1_000_000_000 {
+            sec = sec.saturating_add(1);
+            nsec -= 1_000_000_000;
+        }
+        let nsec = nsec as u32;
+        if (sec, nsec) < (clk.last_sec, clk.last_nsec) {
+            return Some((clk.last_sec as i64, clk.last_nsec));
+        }
+        clk.last_sec = sec;
+        clk.last_nsec = nsec;
+        return Some((sec as i64, nsec));
+    }
+    sample_vfs_time_slow(clk, refresh, now_ticks)
 }
 
 #[inline]
@@ -1130,49 +1156,85 @@ fn resident_ram_rw_crosspage(
 }
 
 #[inline(never)]
-pub(crate) fn resident_ram_rw(
+pub(crate) fn resident_ram_read(
     fd: usize,
     ptr: usize,
     len: usize,
     offset: Option<i64>,
-    write: bool,
     now_ticks: usize,
 ) -> Option<(usize, bool)> {
     if len == 0 {
         return None;
     }
-    let access = if write {
-        UserAccess::Read
-    } else {
-        UserAccess::Write
-    };
     // SAFETY: single hart, interrupts masked; RESIDENT_BATCH cleared on every batch entry.
     let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
-    let Some((raw_ptr, is_exec)) = resident_tlb_slice(batch, ptr, len, access) else {
-        return resident_ram_rw_crosspage(batch, fd, ptr, len, offset, write, access, now_ticks);
+    let Some((raw_ptr, is_exec)) = resident_tlb_slice(batch, ptr, len, UserAccess::Write) else {
+        return resident_ram_rw_crosspage(
+            batch,
+            fd,
+            ptr,
+            len,
+            offset,
+            false,
+            UserAccess::Write,
+            now_ticks,
+        );
     };
     let now = sample_vfs_time_at(false, now_ticks)?;
     let mut files = FILES.exclusive_access();
-    let res = if write {
-        // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident readable single user page.
-        unsafe {
-            files.fast_ram_write_raw(
-                &mut batch.fd,
-                fd,
-                raw_ptr.cast_const(),
-                len,
-                offset,
-                batch.fsize_limit,
-                || Some(now),
-            )
-        }
-    } else {
-        // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident writable single user page.
-        unsafe { files.fast_ram_read_raw(&mut batch.fd, fd, raw_ptr, len, offset, || Some(now)) }
+    // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident writable single user page.
+    let res =
+        unsafe { files.fast_ram_read_raw(&mut batch.fd, fd, raw_ptr, len, offset, || Some(now)) };
+    sync_resident_seek_hint(&mut files, batch);
+    match res {
+        Ok(Some(n)) => Some((n, is_exec)),
+        Err(errno) => Some((errno as usize, false)),
+        Ok(None) => None,
+    }
+}
+
+#[inline(never)]
+pub(crate) fn resident_ram_write(
+    fd: usize,
+    ptr: usize,
+    len: usize,
+    offset: Option<i64>,
+    now_ticks: usize,
+) -> Option<(usize, bool)> {
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: single hart, interrupts masked; RESIDENT_BATCH cleared on every batch entry.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
+    let Some((raw_ptr, _)) = resident_tlb_slice(batch, ptr, len, UserAccess::Read) else {
+        return resident_ram_rw_crosspage(
+            batch,
+            fd,
+            ptr,
+            len,
+            offset,
+            true,
+            UserAccess::Read,
+            now_ticks,
+        );
+    };
+    let now = sample_vfs_time_at(false, now_ticks)?;
+    let mut files = FILES.exclusive_access();
+    // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident readable single user page.
+    let res = unsafe {
+        files.fast_ram_write_raw(
+            &mut batch.fd,
+            fd,
+            raw_ptr.cast_const(),
+            len,
+            offset,
+            batch.fsize_limit,
+            || Some(now),
+        )
     };
     sync_resident_seek_hint(&mut files, batch);
     match res {
-        Ok(Some(n)) => Some((n, !write && is_exec)),
+        Ok(Some(n)) => Some((n, false)),
         Err(errno) => Some((errno as usize, false)),
         Ok(None) => None,
     }

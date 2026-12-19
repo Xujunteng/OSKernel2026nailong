@@ -842,10 +842,9 @@ static mut VFS_CLOCK: VfsClock = VfsClock {
 };
 
 #[cfg(feature = "la-suite")]
-#[inline]
-pub(super) fn vfs_realtime_at(now_ticks: u64) -> Option<(i64, u32)> {
-    // SAFETY: single boot hart with interrupts masked during kernel/inline calls.
-    let clk = unsafe { &mut *core::ptr::addr_of_mut!(VFS_CLOCK) };
+#[cold]
+#[inline(never)]
+fn vfs_realtime_slow(clk: &mut VfsClock, now_ticks: u64) -> Option<(i64, u32)> {
     if clk.hz == 0 {
         let hz = crate::la::constant_clock::frequency().unwrap_or(u64::MAX);
         clk.hz = hz;
@@ -862,11 +861,7 @@ pub(super) fn vfs_realtime_at(now_ticks: u64) -> Option<(i64, u32)> {
     }
     if clk.base_sec != 0 && now_ticks >= clk.base_ticks && now_ticks - clk.base_ticks < clk.resync {
         let dt = now_ticks - clk.base_ticks;
-        let delta_ns = if clk.ns_per_tick != 0 {
-            dt.wrapping_mul(clk.ns_per_tick)
-        } else {
-            ((u128::from(dt) * 1_000_000_000) / u128::from(clk.hz)) as u64
-        };
+        let delta_ns = ((u128::from(dt) * 1_000_000_000) / u128::from(clk.hz)) as u64;
         let mut sec = clk.base_sec;
         let mut nsec = u64::from(clk.base_nsec) + delta_ns;
         if nsec >= 1_000_000_000 {
@@ -895,6 +890,34 @@ pub(super) fn vfs_realtime_at(now_ticks: u64) -> Option<(i64, u32)> {
     clk.last_sec = sec;
     clk.last_nsec = nsec;
     Some((sec as i64, nsec))
+}
+
+#[cfg(feature = "la-suite")]
+#[inline]
+pub(super) fn vfs_realtime_at(now_ticks: u64) -> Option<(i64, u32)> {
+    // SAFETY: single boot hart with interrupts masked during kernel/inline calls.
+    let clk = unsafe { &mut *core::ptr::addr_of_mut!(VFS_CLOCK) };
+    if clk.ns_per_tick != 0
+        && clk.base_sec != 0
+        && now_ticks >= clk.base_ticks
+        && now_ticks - clk.base_ticks < clk.resync
+    {
+        let delta_ns = (now_ticks - clk.base_ticks).wrapping_mul(clk.ns_per_tick);
+        let mut sec = clk.base_sec;
+        let mut nsec = u64::from(clk.base_nsec) + delta_ns;
+        if nsec >= 1_000_000_000 {
+            sec = sec.saturating_add(1);
+            nsec -= 1_000_000_000;
+        }
+        let nsec = nsec as u32;
+        if (sec, nsec) < (clk.last_sec, clk.last_nsec) {
+            return Some((clk.last_sec as i64, clk.last_nsec));
+        }
+        clk.last_sec = sec;
+        clk.last_nsec = nsec;
+        return Some((sec as i64, nsec));
+    }
+    vfs_realtime_slow(clk, now_ticks)
 }
 
 #[cfg(feature = "la-suite")]
