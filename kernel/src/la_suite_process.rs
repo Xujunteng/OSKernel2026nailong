@@ -67,6 +67,23 @@ fn resident(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
     }
 }
 
+// Recheck both pages of an unaligned short buffer before moving any
+// bytes. A miss leaves the call for the ordinary fault-capable path.
+fn socket_buffer(ptr: usize, len: usize, write: bool) -> bool {
+    let Some(end) = ptr.checked_add(len) else {
+        return false;
+    };
+    let mut pos = ptr;
+    while pos < end {
+        let n = (PAGE_SIZE - pos % PAGE_SIZE).min(end - pos);
+        if resident(pos, n, write).is_none() && !suite_vm::resident_anon(pos, write) {
+            return false;
+        }
+        pos += n;
+    }
+    true
+}
+
 const SIGCHLD: usize = 17;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
@@ -1683,6 +1700,15 @@ pub(super) fn run(
                         172 => Some(tgid),
                         173 => Some(task.id.parent_pid),
                         178 => Some(task.id.pid),
+                        op @ (206 | 207)
+                            if task.socket_wait.is_none() && task.receive_batch.is_none() =>
+                        {
+                            fs.descriptors.resident_socket_io::<UserMemory>(
+                                op,
+                                ctx.regs[4..10].try_into().ok()?,
+                                socket_buffer,
+                            )
+                        }
                         72 => select::resident_ready(fs.descriptors, &ctx.regs[4..10]),
                         134 if private_actions => {
                             // Only private resident pages, with permissions

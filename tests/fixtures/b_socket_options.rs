@@ -851,6 +851,34 @@ fn tcp_burst() {
             finish(222);
         }
         let rx = rx as usize;
+        if mode == 0 {
+            // Repeated sendto/recvfrom with no addresses. Keep the FIFO
+            // nonempty over faults, a short peek and a change of direction.
+            for tag in 1..=12 {
+                let msg = [tag as u8; 127];
+                expect(
+                    sys(206, [tx, msg.as_ptr() as usize, 127, 0, 0, 0]),
+                    127,
+                    231,
+                );
+                if tag == 6 {
+                    expect(sys(206, [tx, usize::MAX, 127, 0, 0, 0]), -14, 232);
+                }
+            }
+            let mut block = [0u8; 129];
+            let dst = block.as_mut_ptr() as usize + 1;
+            for tag in 1..=12 {
+                if tag == 7 {
+                    expect(sys(207, [rx, usize::MAX, 127, 0, 0, 0]), -14, 233);
+                    expect(sys(207, [rx, dst, 11, 2, 0, 0]), 11, 234);
+                }
+                expect(sys(207, [rx, dst, 127, 0, 0, 0]), 127, 235);
+                if block[1..128] != [tag as u8; 127] || block[0] != 0 || block[128] != 0 {
+                    finish(236)
+                }
+            }
+            expect(sys(207, [rx, dst, 1, 0x40, 0, 0]), -11, 237);
+        }
         let mut data = [0u8; 256];
         for i in 0..data.len() {
             data[i] = i as u8;
@@ -1039,6 +1067,47 @@ fn udp_burst() {
     expect(sys(206, [tx, 0, 0, 0, 0, 0]), 0, 120);
     expect(sys(207, [rx, ptr, 1, 0x42, 0, 0]), 0, 121);
     expect(sys(207, [rx, ptr, 1, 0x40, 0, 0]), 0, 122);
+    // Alternate connected and explicit destinations within one burst. A
+    // bad input or output in the middle must not insert or consume a packet.
+    let destination = addr(23237);
+    let address = destination.as_ptr() as usize;
+    for tag in 1..=12u8 {
+        let bytes = [tag; 64];
+        let to = if tag % 2 == 0 { address } else { 0 };
+        expect(
+            sys(206, [tx, bytes.as_ptr() as usize, 64, 0, to, 16]),
+            64,
+            137,
+        );
+        if tag == 5 {
+            expect(sys(206, [tx, usize::MAX, 64, 0, address, 16]), -14, 138);
+        }
+    }
+    for tag in 1..=12u8 {
+        size = 16;
+        let size_ptr = (&raw mut size) as usize;
+        if tag == 6 {
+            expect(sys(207, [rx, ptr, 64, 0, usize::MAX, size_ptr]), -14, 139);
+            expect(sys(207, [rx, usize::MAX, 64, 0, 0, 0]), -14, 140);
+        }
+        let len = if tag % 3 == 0 { 31 } else { 64 };
+        from.fill(0);
+        out.fill(0xcc);
+        expect(
+            sys(207, [rx, ptr, len, 0, from.as_mut_ptr() as usize, size_ptr]),
+            len as isize,
+            141,
+        );
+        if size != 16
+            || from != source
+            || out[0] != 0xcc
+            || out[1 + len] != 0xcc
+            || out[1..1 + len].iter().any(|b| *b != tag)
+        {
+            finish(142);
+        }
+    }
+    expect(sys(207, [rx, ptr, 64, 0x40, 0, 0]), -11, 143);
     send(18);
     close(rx);
     let next = socket(SOCK_DGRAM);
@@ -1150,6 +1219,28 @@ fn udp_fragments() {
     expect(sys(226, [ptr + 2 * N, 2 * N, 0, 0, 0, 0]), 0, 224);
     expect(sys(206, [a, dst, N, 0x40, 0, 0]), -14, 225);
     expect(sys(207, [b, ptr, N, 0x40, 0, 0]), -11, 226);
+    // With other packets queued, a fault on the second page must still
+    // leave the packet and the previously writable prefix untouched.
+    let edge = ptr + 2 * N - 25;
+    let fill = [0x9cu8; 63];
+    for _ in 0..8 {
+        expect(sys(206, [a, fill.as_ptr() as usize, 63, 0, 0, 0]), 63, 238);
+    }
+    let prefix = &mut area[2 * N - 25..2 * N];
+    prefix.fill(0x7e);
+    expect(sys(206, [a, edge, 63, 0, 0, 0]), -14, 239);
+    expect(sys(207, [b, ptr, 63, 0, 0, 0]), 63, 240);
+    expect(sys(207, [b, edge, 63, 0, 0, 0]), -14, 241);
+    if *prefix != [0x7e; 25] {
+        finish(242)
+    }
+    for _ in 0..7 {
+        expect(sys(207, [b, ptr, 63, 0, 0, 0]), 63, 243);
+        if area[..63] != fill {
+            finish(244)
+        }
+    }
+    expect(sys(207, [b, ptr, 63, 0x40, 0, 0]), -11, 245);
     expect(sys(215, [ptr, 4 * N, 0, 0, 0, 0]), 0, 227);
     for fd in [a, b, c, d] {
         close(fd)

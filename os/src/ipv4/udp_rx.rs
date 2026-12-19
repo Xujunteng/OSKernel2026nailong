@@ -316,3 +316,60 @@ impl Network {
             .receive(&mut self.udp_storage, peek, copy)
     }
 }
+
+// Only use the resident window in the middle of a burst. No auto-bind,
+// receiver wakeup, pressure transition, device access or scheduling is
+// possible here. A miss replays the original call on the full kernel stack.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn burst(bytes: usize) -> bool {
+    NETWORK.exclusive_access().as_ref().is_some_and(|n| {
+        n.descriptors.iter().any(|s| s.received.packets.len() > 1) || n.stream_burst(bytes)
+    })
+}
+
+pub(crate) fn push_resident(
+    id: SocketId,
+    to: Option<Endpoint>,
+    len: usize,
+    copy: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Option<usize> {
+    let mut net = NETWORK.exclusive_access();
+    let n = net.as_mut()?;
+    let sender = n.get(id).ok()?;
+    let to = to.or(sender.peer)?;
+    if to.addr[0] != 127 || sender.local.port == 0 || len > sender.buffers.tx {
+        return None;
+    }
+    let peer = n.udp_peer(sender, n.udp_source(to).ok()?);
+    let target = recipient(&mut n.descriptors, to, peer)?;
+    let queue = &mut target.received;
+    let limit = target.buffers.rx;
+    if queue.is_empty() || queue.packets.len() + 1 >= MAX_PACKETS || queue.bytes + 2 * len > limit {
+        return None;
+    }
+    let mut data = n.udp_storage.take(len).ok()?;
+    copy(&mut data).ok()?;
+    queue
+        .push(peer, data, limit, &mut n.udp_storage)
+        .then_some(len)
+}
+
+pub(crate) fn pop_resident(
+    id: SocketId,
+    copy: impl FnOnce(&[u8], Endpoint) -> Result<()>,
+) -> Option<usize> {
+    let mut net = NETWORK.exclusive_access();
+    let n = net.as_mut()?;
+    let i = n.slot(id).ok()?;
+    let s = &mut n.descriptors[i];
+    // The ordinary pending() must run if a NIC poll is due. Check once
+    // and use the queue directly so the clock cannot introduce a poll.
+    if s.wire_handle.is_some() && s.last_wire_poll != Some(now()) {
+        return None;
+    }
+    let peer = s.received.packets.front()?.peer;
+    s.received
+        .receive(&mut n.udp_storage, false, |data| copy(data, peer))
+        .ok()
+        .map(|(n, _)| n)
+}

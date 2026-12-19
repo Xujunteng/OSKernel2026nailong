@@ -213,6 +213,13 @@ pub(crate) fn sync_current_memcg() {
     }
 }
 
+pub(crate) fn resident_socket_io(id: usize, args: [usize; 6]) -> Option<usize> {
+    with_process_files(|files| {
+        Ok(files.resident_socket_io::<UserMemory>(id, args, UserMemory::independent_ram_buffer))
+    })
+    .ok()?
+}
+
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     if matches!(id, 63..=66 | 198 | 200..=212 | 242 | 243 | 269)
         && let Some(value) = socket_call(id, args)

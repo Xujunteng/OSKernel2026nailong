@@ -87,6 +87,8 @@ RISC-V 盘内 TCP 沿用同一版本 smoltcp 及上述网卡适配，启用 `soc
 
 同日，B 在上述实现上使用 Codex 辅助编写本机 TCP 已建立连接的有界接收队列、UDP 载荷存储复用、RV 本机应答等待及回归测试。队列使用现有 smoltcp 的公开环形缓冲接口，握手、未接收连接、外部网卡和连接关闭仍由原协议栈处理。未修改第三方库或引入外部代码。
 
+同日，B 在团队已有的 RV 和 LA 短系统调用路径中接入本机 TCP、UDP 连续收发。仅复用已验证的驻留页和原收发队列，保留页故障、唤醒和背压处理。使用 Codex 辅助编写实现和回归用例，沿用 GPL-3.0-only，未增加外部依赖。
+
 LA 本机 IP 设备沿用 [smoltcp 0.12.0 的回环设备](vendor/smoltcp/src/phy/loopback.rs)及其 Device、TxToken、RxToken 接口（0BSD）。仅在原分配块有余量时将大报文起点错开一页，避免收发环与报文缓冲的地址转换缓存冲突。定位时对照本地 QEMU 9.2.1 的 [tlb_index](https://gitlab.com/qemu-project/qemu/-/blob/v9.2.1/accel/tcg/cputlb.c) 及[默认缓存配置](https://gitlab.com/qemu-project/qemu/-/blob/v9.2.1/include/exec/cpu-defs.h)。未移植 QEMU 代码。延续本队 GPL-3.0-only，未修改依赖、外部网卡路径、原盘或判分器。
 
 为核对只读 TCP_MAXSEG 与 TCP_CONGESTION 的职责，查阅了[别急我在自旋队的套接字选项分发](https://gitlab.eduxiji.net/T2026106999912729/oskernel2026-spin/-/blob/32eaebfce521028e0b0289a5561378072c8c83d2/os/src/syscall/net.rs)。仅对照接口边界，没有移植外部代码。网卡对端的协商值未由当前依赖公开，继续报告不支持。

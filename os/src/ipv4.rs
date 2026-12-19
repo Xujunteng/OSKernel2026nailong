@@ -23,6 +23,8 @@ mod multicast;
 pub(crate) mod tcp;
 #[path = "ipv4/udp_rx.rs"]
 mod udp_rx;
+#[cfg(target_arch = "riscv64")]
+pub(crate) use udp_rx::burst as local_burst;
 
 use multicast::{Memberships, is_group};
 
@@ -464,6 +466,16 @@ impl Network {
         });
         Ok(())
     }
+    fn udp_peer(&self, s: &Socket, source: [u8; 4]) -> Endpoint {
+        Endpoint {
+            addr: if s.local.addr == WILDCARD || is_group(s.local.addr) {
+                source
+            } else {
+                s.local.addr
+            },
+            port: s.local.port,
+        }
+    }
     fn send(&mut self, id: SocketId, to: Option<Endpoint>, data: Vec<u8>) -> Result<udp::Sent> {
         let before = self.get(id)?;
         let mut to = to.or(before.peer).ok_or(-89isize)?;
@@ -485,14 +497,7 @@ impl Network {
         } else {
             before
         };
-        let peer = Endpoint {
-            addr: if s.local.addr == WILDCARD || is_group(s.local.addr) {
-                source
-            } else {
-                s.local.addr
-            },
-            port: s.local.port,
-        };
+        let peer = self.udp_peer(s, source);
         if multicast {
             return Ok(self.deliver_multicast(id, to, peer, data));
         }
@@ -550,6 +555,7 @@ pub(crate) fn reset() {
 }
 
 pub(crate) mod udp {
+    pub(crate) use super::udp_rx::{pop_resident, push_resident};
     use super::*;
     pub(crate) fn membership(
         id: SocketId,

@@ -221,3 +221,61 @@ impl Network {
         result
     }
 }
+
+#[cfg(target_arch = "riscv64")]
+impl Network {
+    pub(in crate::ipv4) fn stream_burst(&self, bytes: usize) -> bool {
+        self.tcp.entries.iter().any(|entry| {
+            entry
+                .local_stream
+                .queue
+                .as_ref()
+                .is_some_and(|q| q.len() > bytes)
+        })
+    }
+}
+
+// No pump, ring resize, waiter wakeup or voluntary yield while running on
+// the temporary root. The regular path owns the first byte and both edges
+// of backpressure. Read and write still use the same checked ring operations.
+pub(crate) fn resident_stream(
+    id: SocketId,
+    send: bool,
+    len: usize,
+    mut load: impl FnMut(usize, &mut [u8]) -> Result<()>,
+    mut store: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Option<usize> {
+    let mut net = super::super::NETWORK.exclusive_access();
+    let n = net.as_mut()?;
+    let i = n.tcp_index(id).ok()?;
+    let entry = &n.tcp.entries[i];
+    let Phase::Stream(h) = entry.phase else {
+        return None;
+    };
+    if h.device != Device::Local
+        || n.sock(h).state() != State::Established
+        || n.tcp.burst.as_ref().is_some_and(|b| b.pending)
+        || len > entry.buffers.get(send)
+    {
+        return None;
+    }
+    if send {
+        if entry.write_shut || !n.sock(h).can_send() {
+            return None;
+        }
+        let j = n.local_peer(i)?;
+        let q = n.tcp.entries[j].local_stream.queue.as_ref()?;
+        if q.is_empty() || q.window() <= len {
+            return None;
+        }
+        n.deliver_stream(i, h, len, &mut load)?.ok()
+    } else {
+        if entry.read_shut || entry.local_stream.full() {
+            return None;
+        }
+        n.tcp.entries[i]
+            .local_stream
+            .receive(len, false, &mut store)?
+            .ok()
+    }
+}

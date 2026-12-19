@@ -512,6 +512,77 @@ impl Output {
 }
 
 impl FileState {
+    // Never resolve a COW/deferred page or switch tasks under the transient
+    // supervisor root. Other flags and indirect layouts use normal socket I/O.
+    pub(crate) fn resident_socket_io<U: User>(
+        &self,
+        op: usize,
+        [fd, ptr, len, flags, addr, size]: [usize; 6],
+        resident: impl Fn(usize, usize, bool) -> bool,
+    ) -> Option<usize> {
+        let allowed = MSG_DONTWAIT | if op == 206 { MSG_NOSIGNAL } else { 0 };
+        if !matches!(op, 206 | 207)
+            || !(1..=super::IO_BYTES).contains(&len)
+            || flags & !allowed != 0
+        {
+            return None;
+        }
+        let (_, file) = self.open_file(fd).ok()?;
+        let Object::Socket(socket) = file.object else {
+            return None;
+        };
+        if file.flags & O_PATH != 0 || !resident(ptr, len, op == 207) {
+            return None;
+        }
+        if socket.kind == Kind::Stream {
+            if addr != 0 {
+                return None;
+            }
+            return tcp::resident_stream(
+                socket.id,
+                op == 206,
+                len,
+                |off, dst| U::load(ptr + off, dst),
+                |off, src| U::store(ptr + off, src),
+            );
+        }
+        match op {
+            206 => {
+                let to = if addr == 0 {
+                    None
+                } else {
+                    if !resident(addr, 16, false) {
+                        return None;
+                    }
+                    Some(address::<U>(addr, size).ok()?)
+                };
+                udp::push_resident(socket.id, to, len, |dst| U::load(ptr, dst))
+            }
+            207 => {
+                let out = if addr == 0 {
+                    None
+                } else {
+                    if !resident(size, 4, false)
+                        || !resident(size, 4, true)
+                        || !resident(addr, 16, true)
+                    {
+                        return None;
+                    }
+                    Some(Output::check::<U>(addr, size, 16).ok()?)
+                };
+                udp::pop_resident(socket.id, |src, peer| {
+                    U::store(ptr, &src[..len.min(src.len())])?;
+                    if let Some(out) = out {
+                        out.address::<U>(peer)?;
+                    }
+                    Ok(())
+                })
+                .map(|n| len.min(n))
+            }
+            _ => None,
+        }
+    }
+
     fn new_socket<U: User>(
         &mut self,
         family: usize,
