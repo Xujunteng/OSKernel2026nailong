@@ -6,10 +6,13 @@
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
 
+// Mirror the RV disk-suite stack budget in task/disk_suite/process.rs.
+// Keep the first excess creation and post-reap slot reuse checks below.
+const TASKS: usize = (32 << 20) / (64 << 10);
 // One suite root and its blocked thread occupy the other two task slots.
-const FORK_CHILDREN: usize = 126;
+const FORK_CHILDREN: usize = TASKS - 2;
 // A single process can use the same budget for threads.
-const WORKERS: usize = 127;
+const WORKERS: usize = TASKS - 1;
 const EAGAIN: isize = -11;
 const STACK_BYTES: usize = 1024;
 const THREAD_FLAGS: usize = 0x1_0f00 | 0x10_0000 | 0x20_0000; // sharing, PARENT_SETTID, CHILD_CLEARTID
