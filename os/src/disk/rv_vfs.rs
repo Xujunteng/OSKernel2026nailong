@@ -675,13 +675,18 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                     && matches!(id, 63 | 65 | 207 | 212)
                     && crate::ipv4::take_local_turn(socket);
                 expected = Some(socket);
-                if starting || reply {
-                    // One dispatch for a local SYN or a possible response
-                    // to a local send. Recheck the same binding on return.
-                    // An empty retry takes the normal timed wait.
+                if reply || starting {
+                    // Let another runnable local endpoint make progress once.
+                    // A reply or completed handshake needs an immediate retry.
                     task::suspend_current_and_run_next();
-                    continue;
+                    if reply || !crate::ipv4::tcp::connecting_locally(socket) {
+                        continue;
+                    }
                 }
+                // A SYN still queued after that turn uses the normal TCP
+                // waiter. listen() installs its passive slots before polling.
+                // With no listener the next regular network poll delivers
+                // the RST. Never resubmit a failed active open.
                 let next = network_deadline(deadline);
                 if let Some(send) = tcp_send {
                     TCP_WAITERS.park_with_interest((socket, send), Some(next), || {
