@@ -5,6 +5,7 @@ use crate::vfs::{FileState, rv_socket::Attempt};
 
 pub(super) enum Step {
     Complete,
+    Yield,
     Blocked,
     Datagram(crate::ipv4::udp::Sent),
     Batch(alloc::vec::Vec<crate::ipv4::udp::Sent>),
@@ -102,6 +103,10 @@ impl Task {
         match result {
             Ok(None) => return None,
             Ok(Some(Attempt::Done(n))) => self.complete_syscall(n as isize),
+            Ok(Some(Attempt::Yield(n))) => {
+                self.complete_syscall(n as isize);
+                return Some(Step::Yield);
+            }
             Ok(Some(Attempt::Batch(n, datagrams))) => {
                 self.complete_syscall(n as isize);
                 return Some(Step::Batch(datagrams));

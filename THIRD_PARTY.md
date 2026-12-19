@@ -81,7 +81,9 @@ RISC-V 盘内 UDP 复用 A 的以太帧适配、VirtIO 队列和 MMIO 传输代�
 
 RISC-V 盘内 TCP 沿用同一版本 smoltcp 及上述网卡适配，启用 `socket-tcp`。回环与 VirtIO 使用相同的 TCP 状态机，本地接口为监听队列、文件描述符收发和关闭保留各连接的 smoltcp socket。
 
-2026-12-19，B 在共享 IPv4 接口、RV ch5 文件等待队列和 LA 阻塞调用重试路径实现本机 TCP 按连接唤醒、连续小写入合并、接收窗口与环形缓冲区复制优化。同时调整 UDP 队列满时的让出行为、pselect 位图遍历和团队自测。使用 Codex 辅助编写，沿用 GPL-3.0-only，未引入新依赖，未改动 smoltcp、测试盘和判分器。
+2026-12-19，B 在共享 IPv4、RV ch5 文件等待队列和 LA 阻塞调用重试路径实现本机 TCP 握手结果检查、按连接唤醒、按需收发窗口、相邻小写入合并、分段复制与端口保护。回环设备的 TCP_MAXSEG 按本仓 smoltcp 0.12.0 两端 SYN 使用的 IPv4 MTU 和首部长度推导。另调整 UDP 队列满时的让出行为、pselect 位图遍历和团队自测。使用 Codex 辅助编写，沿用 GPL-3.0-only，未引入新依赖，未改动 smoltcp、测试盘和判分器。
+
+为核对只读 TCP_MAXSEG 与 TCP_CONGESTION 的职责，查阅了[别急我在自旋队的套接字选项分发](https://gitlab.eduxiji.net/T2026106999912729/oskernel2026-spin/-/blob/32eaebfce521028e0b0289a5561378072c8c83d2/os/src/syscall/net.rs)。仅对照接口边界，没有移植外部代码。网卡对端的协商值未由当前依赖公开，继续报告不支持。
 
 B 的盘内 stat 复用 C 在 #24 提交的 /dev/null 字符设备、设备号编码和原生读写测试。在 B 的 RISC-V 命名空间中将该设备与已有的 /dev/shm 注册到同一个目录；进程有效身份与 ELF 辅助向量使用相同的 UID 和 GID。[C 的原提交](https://github.com/Xujunteng/OSKernel2026nailong/commit/b0271cb93066e250e38626ca53cbe9eeeaac4d7e)
 

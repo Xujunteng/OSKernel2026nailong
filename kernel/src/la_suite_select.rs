@@ -41,6 +41,7 @@ pub(super) fn resident_ready(files: &FileState, args: &[usize]) -> Option<usize>
 pub(super) struct Wait {
     interest: Interest,
     local_events: Option<LocalFdWait>,
+    network: crate::vfs::select::SocketWatch,
     timeout: usize,
     deadline: u64,
     hz: u64,
@@ -178,6 +179,7 @@ impl Wait {
         Ok(Self {
             interest,
             local_events: None,
+            network: Default::default(),
             timeout,
             deadline,
             hz,
@@ -185,9 +187,11 @@ impl Wait {
         })
     }
     pub(super) fn local_change(&mut self, files: &FileState) -> bool {
-        self.local_events
-            .as_mut()
-            .is_some_and(|events| events.changed(files))
+        self.network.changed()
+            || self
+                .local_events
+                .as_mut()
+                .is_some_and(|events| events.changed(files))
     }
 
     /// Linux updates a writable raw timespec with time remaining. libc may
@@ -234,6 +238,9 @@ impl Task {
             Ok((None, network)) => {
                 // Local pipe and Unix stream transitions share the VFS generation.
                 // External network readiness still needs periodic device polling.
+                if network && let Interest::Select(request) = &wait.interest {
+                    wait.network.watch(files, &request[0]);
+                }
                 wait.local_events = match &wait.interest {
                     Interest::Poll { fds, nfds: 1 } if !network => {
                         Some(files.local_poll_wait::<UserMemory>(*fds))

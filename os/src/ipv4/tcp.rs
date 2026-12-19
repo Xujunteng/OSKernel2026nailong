@@ -25,6 +25,16 @@ pub(crate) fn local_progress() -> usize {
 
 const RING: usize = 8192;
 const MAX_RING: usize = 32 * 1024;
+const LOCAL_RINGS: BufferSizes = BufferSizes {
+    rx: 96 * 1024,
+    tx: 32 * 1024,
+};
+// Leave most of the shared heap free for file mappings, I/O and future
+// accepts. Explicitly sized sockets still use normal fallible allocation.
+#[cfg(target_arch = "loongarch64")]
+const AUTO_BUDGET: usize = 3 * 1024 * 1024;
+#[cfg(target_arch = "riscv64")]
+const AUTO_BUDGET: usize = 12 * 1024 * 1024;
 const MAX_BACKLOG: usize = 8;
 const CONNECT_LIMIT_MS: i64 = 30_000;
 const EAGAIN: isize = -11;
@@ -61,6 +71,8 @@ struct Descriptor {
     reuse_address: bool,
     nodelay: bool,
     buffers: BufferSizes,
+    // An explicit request, even for the default size, opts out of auto-sizing.
+    buffers_fixed: bool,
 }
 impl Descriptor {
     fn fresh(id: SocketId) -> Self {
@@ -76,17 +88,19 @@ impl Descriptor {
             pending_error: 0,
             reuse_address: false,
             nodelay: false,
-            // Make room for a burst of writes before advertising a zero
-            // window. SO_RCVBUF and SO_SNDBUF override these independently.
-            buffers: BufferSizes {
-                rx: MAX_RING,
-                tx: RING,
-            },
+            buffers: BufferSizes::new(RING),
+            buffers_fixed: false,
         }
     }
 }
+#[derive(Clone, Copy)]
+enum Retained {
+    Socket(Handle),
+    LocalTimeWait { peer: Endpoint, until: Instant },
+}
+
 struct Closing {
-    handle: Handle,
+    retained: Retained,
     local: Endpoint,
     reuse_address: bool,
 }
@@ -96,6 +110,7 @@ pub(super) struct Table {
     entries: Vec<Descriptor>,
     closing: Vec<Closing>,
     burst: Option<Burst>,
+    settled: Option<Instant>,
 }
 struct Burst {
     sender: SocketId,
@@ -106,6 +121,9 @@ impl Table {
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
+}
+fn ring_storage(s: &tcp::Socket<'_>) -> usize {
+    s.recv_capacity().next_power_of_two() + s.send_capacity().next_power_of_two()
 }
 fn tcp_socket(nodelay: bool, sizes: BufferSizes) -> Result<tcp::Socket<'static>> {
     fn buffer(bytes: usize) -> Result<tcp::SocketBuffer<'static>> {
@@ -170,6 +188,7 @@ impl Network {
     }
     fn pump(&mut self) {
         self.tcp.burst = None;
+        self.tcp.settled = None;
         let stamp = now();
         // A local SYN, SYN-ACK, and final ACK traverse the IP device. No
         // endpoint is promoted merely because a listening descriptor exists.
@@ -193,6 +212,7 @@ impl Network {
                 .poll_egress(stamp, &mut self.loopback, &mut self.sockets)
                 == PollResult::None
             {
+                self.tcp.settled = Some(stamp);
                 break;
             }
         }
@@ -222,6 +242,9 @@ impl Network {
                         self.remove(handle);
                         let e = &mut self.tcp.entries[i];
                         e.phase = Phase::Failed(errno);
+                        if !e.buffers_fixed {
+                            e.buffers = BufferSizes::new(RING);
+                        }
                         e.pending_error = errno;
                     }
                 }
@@ -255,6 +278,12 @@ impl Network {
                         };
                         let h = slots[j];
                         if self.sock(h).state() == State::Closed {
+                            let listener = &self.tcp.entries[i];
+                            if self.sock(h).recv_capacity() != listener.buffers.rx
+                                && let Ok(s) = tcp_socket(listener.nodelay, listener.buffers)
+                            {
+                                *self.sock_mut(h) = s;
+                            }
                             let _ = self.sock_mut(h).listen(local.listen());
                         }
                     }
@@ -263,11 +292,33 @@ impl Network {
             }
         }
         for i in (0..self.tcp.closing.len()).rev() {
-            let h = self.tcp.closing[i].handle;
-            if self.sock(h).state() == State::Closed {
-                self.remove(h);
-                // Preserve retirement order for bounded TIME_WAIT retention.
-                self.tcp.closing.remove(i);
+            match self.tcp.closing[i].retained {
+                Retained::Socket(h) => {
+                    let s = self.sock(h);
+                    if s.state() == State::Closed {
+                        self.remove(h);
+                        self.tcp.closing.remove(i);
+                    } else if h.device == Device::Local
+                        && s.state() == State::TimeWait
+                        && ring_storage(s) > 2 * RING
+                        && let Some(remote) = s.remote_endpoint()
+                    {
+                        // On loopback both FINs are acknowledged in memory.
+                        // Release enlarged rings, but keep the tuple in the
+                        // original retirement order for smoltcp 0.12's
+                        // CLOSE_DELAY. The wire keeps the complete state.
+                        self.tcp.closing[i].retained = Retained::LocalTimeWait {
+                            peer: endpoint(remote),
+                            until: stamp + Duration::from_secs(10),
+                        };
+                        self.remove(h);
+                    }
+                }
+                Retained::LocalTimeWait { until, .. } => {
+                    if stamp >= until {
+                        self.tcp.closing.remove(i);
+                    }
+                }
             }
         }
     }
@@ -276,11 +327,11 @@ impl Network {
             e.id == id
                 || !e.local.overlaps(addr)
                 || (reuse && e.reuse_address && !matches!(e.phase, Phase::Listener { .. }))
-        }) && self
-            .tcp
-            .closing
-            .iter()
-            .all(|e| !e.local.overlaps(addr) || (reuse && e.reuse_address))
+        }) && self.tcp.closing.iter().all(|e| {
+            !e.local.overlaps(addr)
+                || (reuse && e.reuse_address)
+                || matches!(e.retained, Retained::LocalTimeWait{until,..} if now() >= until)
+        })
     }
     fn tcp_bind(&mut self, id: SocketId, mut addr: Endpoint) -> Result<()> {
         let index = self.tcp_index(id)?;
@@ -320,7 +371,6 @@ impl Network {
         Ok(self.install(device, s))
     }
     fn listen_tcp(&mut self, id: SocketId, backlog: usize) -> Result<()> {
-        self.pump();
         let index = self.tcp_index(id)?;
         if !matches!(
             self.tcp.entries[index].phase,
@@ -371,6 +421,8 @@ impl Network {
                 backlog: target,
             };
         }
+        // Install passive slots before polling for any queued local SYN.
+        self.pump();
         Ok(())
     }
     fn ready_slot(&self, index: usize) -> Result<Option<(usize, Handle)>> {
@@ -414,13 +466,61 @@ impl Network {
         accepted.peer = Some(peer);
         accepted.reuse_address = self.tcp.entries[i].reuse_address;
         accepted.nodelay = self.tcp.entries[i].nodelay;
-        accepted.buffers = self.tcp.entries[i].buffers;
+        // Report the rings actually used during the handshake.
+        accepted.buffers = BufferSizes {
+            rx: self.sock(h).recv_capacity(),
+            tx: self.sock(h).send_capacity(),
+        };
         self.sock_mut(h).set_nagle_enabled(!accepted.nodelay);
         accepted.phase = Phase::Stream(h);
         self.tcp.entries.push(accepted);
         Ok((id, peer))
     }
-    fn connect_tcp(&mut self, id: SocketId, mut to: Endpoint) -> Result<()> {
+    // A passive slot has no peer until the stack processes a SYN. On
+    // loopback only, a local connect lets us size one empty slot before
+    // that SYN. Do not charge the larger ring to every backlog entry.
+    // Replacing an idle listener must not disturb any in-flight handshake.
+    fn prepare_local_pair(
+        &self,
+        to: Endpoint,
+        nodelay: bool,
+    ) -> Option<(tcp::Socket<'static>, Handle, tcp::Socket<'static>)> {
+        let listener = self
+            .tcp
+            .entries
+            .iter()
+            .find(|e| matches!(e.phase, Phase::Listener { .. }) && e.local.overlaps(to))?;
+        if listener.buffers_fixed {
+            return None;
+        }
+        let Phase::Listener { slots, .. } = &listener.phase else {
+            return None;
+        };
+        // smoltcp delivers to the first matching socket in set order.
+        let h = slots
+            .iter()
+            .copied()
+            .filter(|h| h.device == Device::Local && self.sock(*h).state() == State::Listen)
+            .min_by_key(|h| h.socket)?;
+        let used: usize = self
+            .sockets
+            .iter()
+            .chain(self.wire.iter().flat_map(|w| w.sockets.iter()))
+            .map(|(_, socket)| match socket {
+                smoltcp::socket::Socket::Tcp(s) => ring_storage(s),
+                _ => 0,
+            })
+            .sum();
+        let extra = LOCAL_RINGS.rx.next_power_of_two() + LOCAL_RINGS.tx.next_power_of_two();
+        if used + 2 * extra > AUTO_BUDGET {
+            return None;
+        }
+        let mut passive = tcp_socket(listener.nodelay, LOCAL_RINGS).ok()?;
+        passive.listen(listener.local.listen()).ok()?;
+        let active = tcp_socket(nodelay, LOCAL_RINGS).ok()?;
+        Some((active, h, passive))
+    }
+    fn connect_tcp(&mut self, id: SocketId, mut to: Endpoint, nonblocking: bool) -> Result<()> {
         self.pump();
         let i = self.tcp_index(id)?;
         match self.tcp.entries[i].phase {
@@ -460,12 +560,25 @@ impl Network {
                 && other.peer == Some(to)
                 && matches!(other.phase, Phase::Stream(_) | Phase::Connecting { .. })
         }) || self.tcp.closing.iter().any(|e| {
-            e.local == local && self.sock(e.handle).remote_endpoint().map(endpoint) == Some(to)
+            e.local == local
+                && match e.retained {
+                    Retained::Socket(h) => self.sock(h).remote_endpoint().map(endpoint) == Some(to),
+                    Retained::LocalTimeWait { peer, .. } => peer == to,
+                }
         }) {
             return Err(-99);
         }
         let e = &self.tcp.entries[i];
-        let mut s = tcp_socket(e.nodelay, e.buffers)?;
+        // Only auto-size a local pair when neither end pinned a buffer.
+        // If allocation fails, fall back without disturbing the passive slot.
+        let (mut s, pending) = if device == Device::Local
+            && !e.buffers_fixed
+            && let Some((active, h, passive)) = self.prepare_local_pair(to, e.nodelay)
+        {
+            (active, Some((h, passive)))
+        } else {
+            (tcp_socket(e.nodelay, e.buffers)?, None)
+        };
         s.set_timeout(Some(Duration::from_millis(CONNECT_LIMIT_MS as u64)));
         let iface = match device {
             Device::Local => &mut self.iface,
@@ -477,8 +590,16 @@ impl Network {
             local.listen(),
         )
         .map_err(|_| -99isize)?;
+        if let Some((h, passive)) = pending {
+            *self.sock_mut(h) = passive;
+        }
+        let sizes = BufferSizes {
+            rx: s.recv_capacity(),
+            tx: s.send_capacity(),
+        };
         let h = self.install(device, s);
         let e = &mut self.tcp.entries[i];
+        e.buffers = sizes;
         e.local = local;
         e.peer = Some(to);
         e.phase = Phase::Connecting {
@@ -486,12 +607,34 @@ impl Network {
             since: now(),
         };
         e.pending_error = 0;
+        // Let the normal interface poll dispatch a pending local SYN if
+        // the peer is not listening yet. This is a single active open:
+        // a received RST is final. Nonblocking callers poll immediately.
+        if !nonblocking
+            && device == Device::Local
+            && !self
+                .tcp
+                .entries
+                .iter()
+                .any(|s| matches!(s.phase, Phase::Listener { .. }) && s.local.overlaps(to))
+        {
+            return Err(-115);
+        }
         self.pump();
-        Err(-115)
+        // A local handshake or reset can finish in this very pump. Check
+        // the actual result before parking a blocking caller. Keep the
+        // nonblocking EINPROGRESS and subsequent SO_ERROR observation.
+        if nonblocking {
+            Err(-115)
+        } else {
+            self.connect_result(i)
+        }
     }
     fn connected_tcp(&mut self, id: SocketId) -> Result<()> {
         self.pump();
-        let i = self.tcp_index(id)?;
+        self.connect_result(self.tcp_index(id)?)
+    }
+    fn connect_result(&mut self, i: usize) -> Result<()> {
         match self.tcp.entries[i].phase {
             Phase::Stream(_) => Ok(()),
             Phase::Connecting { .. } => Err(EAGAIN),
@@ -535,24 +678,6 @@ impl Network {
             _ => Err(ENOTCONN),
         }
     }
-    // Larger rings must not let detached loopback TIME_WAIT sockets consume
-    // the heap needed by accept. Keep the old 32 x 2 x 8 KiB budget, counting
-    // buddy allocator blocks. Never evict a stream still flushing data or FIN.
-    fn trim_local_time_wait(&mut self) {
-        let mut bytes = 0;
-        for i in (0..self.tcp.closing.len()).rev() {
-            let h = self.tcp.closing[i].handle;
-            if h.device != Device::Local || self.sock(h).state() != State::TimeWait {
-                continue;
-            }
-            let s = self.sock(h);
-            bytes += s.recv_capacity().next_power_of_two() + s.send_capacity().next_power_of_two();
-            if bytes > MAX_SOCKETS * 2 * RING {
-                self.tcp.closing.remove(i);
-                self.remove(h);
-            }
-        }
-    }
     fn retire(&mut self, h: Handle, local: Endpoint, reuse: bool) {
         self.sock_mut(h).close();
         if self.sock(h).state() == State::Closed {
@@ -561,8 +686,9 @@ impl Network {
         }
         // Keep the smoltcp socket after the last fd closes so queued payload
         // and FIN can be delivered and acknowledged. Bound detached resources.
-        if self.tcp.closing.len() >= MAX_SOCKETS {
-            let old = self.tcp.closing.remove(0).handle;
+        if self.tcp.closing.len() >= MAX_SOCKETS
+            && let Retained::Socket(old) = self.tcp.closing.remove(0).retained
+        {
             self.sock_mut(old).abort();
             self.poll_local(now());
             if let Some(wire) = self.wire.as_mut() {
@@ -571,7 +697,7 @@ impl Network {
             self.remove(old);
         }
         self.tcp.closing.push(Closing {
-            handle: h,
+            retained: Retained::Socket(h),
             local,
             reuse_address: reuse,
         });
@@ -599,10 +725,10 @@ impl Network {
             _ => {}
         }
         self.pump();
-        self.trim_local_time_wait();
     }
     pub(super) fn reset_tcp(&mut self) {
         self.tcp.burst = None;
+        self.tcp.settled = None;
         while let Some(e) = self.tcp.entries.pop() {
             match e.phase {
                 Phase::Listener { slots, .. } => {
@@ -615,7 +741,9 @@ impl Network {
             }
         }
         while let Some(entry) = self.tcp.closing.pop() {
-            self.remove(entry.handle);
+            if let Retained::Socket(h) = entry.retained {
+                self.remove(h);
+            }
         }
     }
 }
@@ -649,7 +777,27 @@ pub(crate) fn set_buffer_capacity(id: SocketId, send: bool, bytes: usize) -> Res
             return Err(-16); // EBUSY
         }
         e.buffers.set(send, size);
+        e.buffers_fixed = true;
         Ok(())
+    })
+}
+// Both SYNs on loopback advertise the local IP MTU less the IPv4 and
+// TCP headers. A wire peer can advertise a different MSS which the
+// current stack does not expose. Never substitute the local MTU there.
+pub(crate) fn max_segment(id: SocketId) -> Result<usize> {
+    use smoltcp::{
+        phy::Device as _,
+        wire::{IPV4_HEADER_LEN, TCP_HEADER_LEN},
+    };
+    with(|n| {
+        let i = n.tcp_index(id)?;
+        if let Phase::Stream(h) = n.tcp.entries[i].phase
+            && h.device == Device::Local
+        {
+            Ok(n.loopback.capabilities().ip_mtu() - IPV4_HEADER_LEN - TCP_HEADER_LEN)
+        } else {
+            Err(-92)
+        }
     })
 }
 pub(crate) fn nodelay(id: SocketId) -> Result<bool> {
@@ -697,8 +845,17 @@ pub(crate) fn listening(id: SocketId) -> bool {
             .is_ok_and(|i| matches!(n.tcp.entries[i].phase, Phase::Listener { .. }))
     })
 }
-pub(crate) fn connect(id: SocketId, to: Endpoint) -> Result<()> {
-    with(|n| n.connect_tcp(id, to))
+pub(crate) fn connect(id: SocketId, to: Endpoint, nonblocking: bool) -> Result<()> {
+    with(|n| n.connect_tcp(id, to, nonblocking))
+}
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn connecting_locally(id: SocketId) -> bool {
+    with(|n| {
+        n.tcp_index(id).is_ok_and(|i| {
+            matches!(n.tcp.entries[i].phase, Phase::Connecting {handle,..}
+                if handle.device == Device::Local)
+        })
+    })
 }
 pub(crate) fn connected(id: SocketId) -> Result<()> {
     with(|n| n.connected_tcp(id))
@@ -775,6 +932,9 @@ pub(crate) fn send(
             return Ok(count);
         }
         n.pump();
+        if h.device == Device::Local && !n.sock(h).can_send() {
+            super::note_pressure();
+        }
         if small && n.sock(h).send_queue() == 0 && n.sock(h).state() == State::Established {
             n.tcp.burst = Some(Burst {
                 sender: id,
@@ -785,6 +945,40 @@ pub(crate) fn send(
         Ok(count)
     })
 }
+/// A synchronous local ACK can free a whole transmit ring before the
+/// writer returns. Use at most one peer window of extra work per syscall.
+/// A later fault or a full queue never rolls back the committed prefix.
+pub(crate) fn extend_send(
+    id: SocketId,
+    requested: usize,
+    mut done: usize,
+    mut copy: impl FnMut(usize, &mut [u8]) -> Result<()>,
+) -> usize {
+    let budget = with(|n| {
+        let i = n.tcp_index(id).ok()?;
+        let h = n.stream(i).ok()?;
+        let sizes = n.tcp.entries[i].buffers;
+        (h.device == Device::Local && sizes.rx > MAX_RING && n.sock(h).send_queue() == 0)
+            .then_some(sizes.rx + sizes.tx)
+    });
+    let Some(budget) = budget else {
+        return done;
+    };
+    let ring = done;
+    let limit = requested.min(budget);
+    while done < limit && ring != 0 {
+        let size = (limit - done).min(ring);
+        let Ok(sent) = send(id, size, |dst| copy(done, dst)) else {
+            break;
+        };
+        done += sent;
+        if sent < size {
+            break;
+        }
+    }
+    done
+}
+
 pub(crate) fn recv(
     id: SocketId,
     len: usize,
@@ -810,6 +1004,7 @@ pub(crate) fn recv(
         let s = n.sock_mut(h);
         // Delay consumption until all user stores succeed, including
         // across a ring wrap. PEEK leaves both fragments queued.
+        let full = h.device == Device::Local && !peek && s.recv_queue() == s.recv_capacity();
         let count = len.min(s.recv_queue());
         let src = s.peek(count).map_err(|_| ENOTCONN)?;
         if src.len() == count {
@@ -831,7 +1026,20 @@ pub(crate) fn recv(
                     .map_err(|_| ENOTCONN)?;
             }
         }
-        n.pump();
+        // Adjacent short reads can share a loopback window update.
+        // Flush an opening window, the last byte of a burst and any
+        // state transition immediately. Wire polls remain unconditional.
+        if full
+            || h.device != Device::Local
+            || s.state() != State::Established
+            || !s.can_recv()
+            || n.tcp.settled != Some(now())
+        {
+            n.pump();
+        }
+        if full {
+            super::note_pressure();
+        }
         Ok(count)
     })
 }
@@ -864,13 +1072,23 @@ pub(crate) fn retry_ready(id: SocketId, send: bool) -> bool {
 /// synchronous descriptor scan, never across sleeps or user-mode execution.
 pub(crate) fn events(id: SocketId, polled: &mut bool) -> (bool, bool, bool, bool, bool) {
     with(|n| {
-        if !*polled {
-            n.pump();
-            *polled = true;
-        }
         let Ok(i) = n.tcp_index(id) else {
             return (false, false, false, false, false);
         };
+        // Re-read live queue state, but don't re-run a drained loopback
+        // device at the same stack timestamp. A later wire fd in this
+        // scan must still get its own device poll.
+        if !*polled {
+            let settled = matches!(
+                n.tcp.entries[i].phase,
+                Phase::Stream(h) if h.device == Device::Local && n.sock(h).state() == State::Established
+            ) && !n.tcp.burst.as_ref().is_some_and(|b| b.pending)
+                && n.tcp.settled == Some(now());
+            if !settled {
+                n.pump();
+                *polled = true;
+            }
+        }
         let e = &n.tcp.entries[i];
         let error = e.pending_error != 0;
         match e.phase {

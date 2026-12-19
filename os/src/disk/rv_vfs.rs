@@ -152,9 +152,13 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
         files.select_task(task.tgid(), task.getpid())?;
         files.credentials = *task.credentials.exclusive_access();
     }
+    let pressure = crate::ipv4::pressure_epoch();
     let before = crate::ipv4::tcp::local_progress();
     let result = op(&mut files);
     drop(files);
+    if pressure != crate::ipv4::pressure_epoch() {
+        NETWORK_POLLERS.wake_matching(|wait| wait.changed());
+    }
     if crate::ipv4::tcp::local_progress() != before {
         TCP_WAITERS.wake_matching(|(id, send)| crate::ipv4::tcp::retry_ready(*id, *send));
     }
@@ -166,11 +170,13 @@ lazy_static! {
     static ref TCP_WAITERS: WaitQueue<(crate::ipv4::SocketId, bool)> = WaitQueue::new();
     static ref UDP_READERS: WaitQueue<crate::ipv4::SocketId> = WaitQueue::new();
     static ref PIPE_WAITERS: WaitQueue = WaitQueue::new();
+    static ref NETWORK_POLLERS: WaitQueue<super::vfs::select::SocketWatch> = WaitQueue::new();
 }
 
 fn notify_pipe_change(before: u64, after: u64) {
     if before != after {
         while PIPE_WAITERS.wake_one() {}
+        NETWORK_POLLERS.wake_matching(|_| true);
         notify_poll_change();
     }
 }
@@ -179,6 +185,7 @@ pub(crate) fn discard_group_file_waiters(tgid: usize) {
     TCP_WAITERS.discard_group(tgid);
     UDP_READERS.discard_group(tgid);
     PIPE_WAITERS.discard_group(tgid);
+    NETWORK_POLLERS.discard_group(tgid);
     POLL_WAITERS.discard_group(tgid);
 }
 
@@ -191,6 +198,7 @@ pub(crate) fn discard_file_waiters() {
     TCP_WAITERS.clear();
     UDP_READERS.clear();
     PIPE_WAITERS.clear();
+    NETWORK_POLLERS.clear();
     POLL_WAITERS.clear();
 }
 
@@ -371,7 +379,16 @@ fn poll_until(
             let tfd_wake = (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize;
             wake_at = Some(wake_at.map_or(tfd_wake, |cur| cur.min(tfd_wake)));
         }
-        park_file_waiter(generation, wake_at, interest);
+        if sockets && let Some(s) = select {
+            let mut watch = super::vfs::select::SocketWatch::default();
+            watch.watch(&FILES.exclusive_access(), s);
+            NETWORK_POLLERS.park_with_interest(watch, wake_at, || {
+                FILES.exclusive_access().pipe_generation() == generation
+                    && !signals::current_has_deliverable()
+            });
+        } else {
+            park_file_waiter(generation, wake_at, interest);
+        }
     }
 }
 
@@ -581,6 +598,10 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
         };
         match attempt {
             Attempt::Done(count) => return Some(count as isize),
+            Attempt::Yield(count) => {
+                task::suspend_current_and_run_next();
+                return Some(count as isize);
+            }
             Attempt::Batch(n, datagrams) => {
                 let mut pressure = false;
                 for sent in datagrams {
@@ -646,7 +667,16 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                         task::disk_suite::signals::ERESTARTSYS
                     });
                 }
+                let starting =
+                    id == 203 && expected.is_none() && crate::ipv4::tcp::connecting_locally(socket);
                 expected = Some(socket);
+                if starting {
+                    // Dispatch other ready tasks once while the SYN is
+                    // queued. Recheck this same socket on return. Wire
+                    // handshakes keep the usual timed wait.
+                    task::suspend_current_and_run_next();
+                    continue;
+                }
                 let next = network_deadline(deadline);
                 if let Some(send) = tcp_send {
                     TCP_WAITERS.park_with_interest((socket, send), Some(next), || {

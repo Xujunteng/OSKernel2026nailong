@@ -109,10 +109,13 @@ impl Socket {
             // One direct wakeup per send. Other readers recheck their queues
             // on the existing bounded network tick.
             sent.readable.get_or_insert(self.id);
-        } else if self.id != sender {
-            // Yield on a burst when the next equal-sized packet would not fit.
-            sent.pressure |=
-                queue.packets.len() == MAX_PACKETS || queue.bytes + sent.bytes > self.buffers.rx;
+        }
+        // A single large datagram may already fill the receive queue.
+        if self.id != sender
+            && (queue.packets.len() == MAX_PACKETS || queue.bytes + sent.bytes > self.buffers.rx)
+        {
+            sent.pressure = true;
+            note_pressure();
         }
     }
 }
@@ -210,8 +213,7 @@ impl Network {
         }
     }
 
-    pub(super) fn pending(&mut self, id: SocketId) -> Result<usize> {
-        let i = self.slot(id)?;
+    pub(super) fn pending(&mut self, i: usize, tcp_polled: bool) -> Result<()> {
         let socket = &mut self.descriptors[i];
         let mut status = Ok(());
         if socket.wire_handle.is_some() {
@@ -221,7 +223,12 @@ impl Network {
             if socket.received.is_empty() || socket.last_wire_poll != Some(stamp) {
                 socket.last_wire_poll = Some(stamp);
                 let port = socket.local.port;
-                status = self.wire.as_mut().unwrap().poll(stamp);
+                // A preceding TCP readiness check in this same synchronous
+                // scan also polled the shared NIC. Still route staged packets
+                // for this port under the current binding and peer filters.
+                if !tcp_polled {
+                    status = self.wire.as_mut().unwrap().poll(stamp);
+                }
                 self.drain_port(port);
             }
         }
@@ -229,7 +236,7 @@ impl Network {
             status?;
             return Err(-11);
         }
-        Ok(i)
+        Ok(())
     }
 
     pub(super) fn receive(
@@ -238,7 +245,8 @@ impl Network {
         peek: bool,
         copy: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<(usize, Endpoint)> {
-        let i = self.pending(id)?;
+        let i = self.slot(id)?;
+        self.pending(i, false)?;
         self.descriptors[i]
             .received
             .receive(&mut self.udp_storage, peek, copy)

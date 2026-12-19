@@ -23,6 +23,7 @@ const IPPROTO_TCP: usize = 6;
 const IPPROTO_UDP: usize = 17;
 const IPPROTO_UDPLITE: usize = 136;
 const TCP_NODELAY: usize = 1;
+const TCP_MAXSEG: usize = 2;
 const SO_RCVTIMEO: usize = 20;
 const SO_SNDTIMEO: usize = 21;
 const MSG_PEEK: usize = 0x02;
@@ -142,6 +143,7 @@ impl SocketFile {
             send && self.kind == Kind::Datagram,
         )?;
         let transfer = if send {
+            let before = crate::ipv4::pressure_epoch();
             match msg.send::<U>(
                 self,
                 if addr != 0 && self.kind == Kind::Datagram {
@@ -150,6 +152,20 @@ impl SocketFile {
                     None
                 },
             ) {
+                Ok(Attempt::Done(mut n)) if self.kind == Kind::Stream => {
+                    // Advance a contiguous pointer only. A vector or msghdr
+                    // still has its regular short-transfer semantics.
+                    if matches!(call, 64 | 206) && n == limit && n > 0 && len > n {
+                        n = tcp::extend_send(self.id, len, n, |off, bytes| {
+                            U::load(ptr.checked_add(off).ok_or(EFAULT)?, bytes)
+                        });
+                    }
+                    return Ok(Some(if n != 0 && before != crate::ipv4::pressure_epoch() {
+                        Attempt::Yield(n)
+                    } else {
+                        Attempt::Done(n)
+                    }));
+                }
                 Ok(done) => return Ok(Some(done)),
                 Err(error) => Err(error),
             }
@@ -173,9 +189,17 @@ impl SocketFile {
         )
     }
     fn get_option<U: User>(self, level: usize, name: usize, ptr: usize, size: usize) -> Result<()> {
-        if level == IPPROTO_TCP && name == TCP_NODELAY && self.kind == Kind::Stream {
+        if level == IPPROTO_TCP
+            && self.kind == Kind::Stream
+            && matches!(name, TCP_NODELAY | TCP_MAXSEG)
+        {
             let out = Output::check::<U>(ptr, size, 4)?;
-            return out.store::<U>(&i32::from(tcp::nodelay(self.id)?).to_ne_bytes(), out.size);
+            let value = if name == TCP_NODELAY {
+                i32::from(tcp::nodelay(self.id)?)
+            } else {
+                tcp::max_segment(self.id)? as i32
+            };
+            return out.store::<U>(&value.to_ne_bytes(), out.size);
         }
         // A foreign protocol level fails before looking at user memory.
         // A known level with an unknown option instead yields ENOPROTOOPT.
@@ -346,15 +370,17 @@ impl SocketFile {
         }
     }
 
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(super) fn wait_key(self) -> (SocketId, bool) {
+        (self.id, self.kind == Kind::Stream)
+    }
+
     pub(super) fn events(self, tcp_polled: &mut bool) -> (u16, u16) {
         let (read, write, rdhup, hup, error) = match self.kind {
-            Kind::Datagram => (
-                udp::readable(self.id),
-                udp::writable(self.id),
-                false,
-                false,
-                false,
-            ),
+            Kind::Datagram => {
+                let (read, write) = udp::events(self.id, *tcp_polled);
+                (read, write, false, false, false)
+            }
             Kind::Stream => tcp::events(self.id, tcp_polled),
         };
         let ready = (u16::from(read) * (super::POLLIN | super::POLLRDNORM))
@@ -391,6 +417,9 @@ pub(crate) enum Attempt {
     Datagram(udp::Sent),
     Batch(usize, alloc::vec::Vec<udp::Sent>),
     Done(usize),
+    // A completed write filled both ends of a local TCP connection.
+    // Offer the peer a turn after releasing all network and file borrows.
+    Yield(usize),
     WaitLocal(u64),
     Wait {
         socket: SocketId,
@@ -588,7 +617,7 @@ impl FileState {
                 let result = if expected.is_some() {
                     tcp::connected(socket.id)
                 } else {
-                    tcp::connect(socket.id, address::<U>(b, c)?)
+                    tcp::connect(socket.id, address::<U>(b, c)?, file.flags & O_NONBLOCK != 0)
                 };
                 if file.flags & O_NONBLOCK == 0 && matches!(result, Err(-115 | EAGAIN)) {
                     return socket.can_wait(false, true, Err(EAGAIN));
@@ -721,11 +750,7 @@ impl Buffers {
             Kind::Datagram => {
                 let mut bytes = self.buffer()?;
                 self.gather::<U>(&mut bytes)?;
-                let dest = match to {
-                    Some(ep) => ep,
-                    None => udp::peer(socket.id).map_err(|e| if e == -107 { -89 } else { e })?,
-                };
-                udp::send(socket.id, dest, bytes).map(Attempt::Datagram)
+                udp::send(socket.id, to, bytes).map(Attempt::Datagram)
             }
         }
     }

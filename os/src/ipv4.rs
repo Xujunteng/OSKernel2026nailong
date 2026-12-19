@@ -36,6 +36,16 @@ const WIRE_BUFFER: usize = 2 * WIRE_MAX;
 const FIRST_PORT: u16 = 49152;
 const MAX_SOCKETS: usize = 32;
 pub(crate) type SocketId = usize;
+
+// Backpressure is a reason to recheck local network descriptors before the
+// next device tick. It never establishes readiness or changes the timeout.
+static PRESSURE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(crate) fn pressure_epoch() -> usize {
+    PRESSURE.load(core::sync::atomic::Ordering::Relaxed)
+}
+fn note_pressure() {
+    PRESSURE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
 type Result<T> = core::result::Result<T, isize>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,8 +392,9 @@ impl Network {
         });
         Ok(())
     }
-    fn send(&mut self, id: SocketId, mut to: Endpoint, data: Vec<u8>) -> Result<udp::Sent> {
+    fn send(&mut self, id: SocketId, to: Option<Endpoint>, data: Vec<u8>) -> Result<udp::Sent> {
         let before = self.get(id)?;
+        let mut to = to.or(before.peer).ok_or(-89isize)?;
         let source = self.udp_source(to)?;
         if to.addr == WILDCARD {
             to.addr = LOCAL;
@@ -396,10 +407,12 @@ impl Network {
         if !is_local && before.local.addr[0] == 127 {
             return Err(-101);
         }
-        if before.local.port == 0 {
+        let s = if before.local.port == 0 {
             self.bind(id, UNBOUND)?;
-        }
-        let s = self.get(id)?;
+            self.get(id)?
+        } else {
+            before
+        };
         let peer = Endpoint {
             addr: if s.local.addr == WILDCARD || is_group(s.local.addr) {
                 source
@@ -535,7 +548,7 @@ pub(crate) mod udp {
             }
         }
     }
-    pub(crate) fn send(id: SocketId, to: Endpoint, data: Vec<u8>) -> Result<Sent> {
+    pub(crate) fn send(id: SocketId, to: Option<Endpoint>, data: Vec<u8>) -> Result<Sent> {
         with(|n| n.send(id, to, data))
     }
     // User ranges have already been checked. The copy runs synchronously
@@ -549,33 +562,34 @@ pub(crate) mod udp {
     }
     // A waiter only needs to recheck the local queue before parking.
     // The ordinary timed retry still polls the NIC.
-    #[cfg(target_arch = "riscv64")]
     pub(crate) fn queued(id: SocketId) -> Option<bool> {
         with(|n| n.get(id).ok().map(|s| !s.received.is_empty()))
     }
-    pub(crate) fn readable(id: SocketId) -> bool {
-        with(|n| n.pending(id).is_ok())
-    }
-    pub(crate) fn writable(id: SocketId) -> bool {
+    pub(crate) fn events(id: SocketId, tcp_polled: bool) -> (bool, bool) {
         with(|n| {
-            let Ok(s) = n.get(id) else {
-                return false;
+            let Ok(i) = n.slot(id) else {
+                return (false, false);
             };
+            let read = n.pending(i, tcp_polled).is_ok();
+            let s = &n.descriptors[i];
             // Local delivery has no outstanding transmit queue. Unconnected
             // sockets can choose a local destination even if the NIC is busy.
             if s.peer
                 .is_some_and(|p| p.addr[0] == 127 || p.addr == NIC || is_group(p.addr))
             {
-                return true;
+                return (read, true);
             }
             let unconnected = s.peer.is_none();
             let tx = s.buffers.tx;
             let (Some(h), Some(w)) = (s.wire_handle, n.wire.as_mut()) else {
-                return unconnected;
+                return (read, unconnected);
             };
             let status = w.poll(now());
             let socket = w.sockets.get::<datagram::Socket>(h);
-            unconnected || (status.is_ok() && socket.can_send() && socket.send_queue() < tx)
+            (
+                read,
+                unconnected || (status.is_ok() && socket.can_send() && socket.send_queue() < tx),
+            )
         })
     }
 }

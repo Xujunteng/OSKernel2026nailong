@@ -1832,6 +1832,7 @@ pub(super) fn run(
         } else if let Some(step) = task.try_socket(fs.descriptors, id, args, hz, tgid) {
             match step {
                 socket::Step::Complete => continue,
+                socket::Step::Yield => tasks.slots[active].scheduling.at_tail(),
                 socket::Step::Blocked => {}
                 socket::Step::Batch(datagrams) => {
                     let mut pressure = false;

@@ -41,6 +41,7 @@ const OOBINLINE: usize = 10;
 const UDP: usize = 17;
 const TCP: usize = 6;
 const NODELAY: usize = 1;
+const MAXSEG: usize = 2;
 
 fn socket(kind: usize) -> usize {
     let fd = sys(198, [2, kind, 0, 0, 0, 0]);
@@ -197,6 +198,131 @@ fn option_arguments() {
     close(udp);
 }
 
+// Refusal completes a blocking connect immediately. The asynchronous
+// path reports its pending error exactly once through SO_ERROR.
+fn tcp_handshake() {
+    const NONBLOCK: usize = 0x800;
+    const ERROR: usize = 4;
+    let tx = socket(SOCK_STREAM);
+    expect(addr_call(203, tx, 23355), -111, 247);
+    expect(get(tx, SOL_SOCKET, ERROR), 0, 248);
+    close(tx);
+    let async_tx = socket(SOCK_STREAM | NONBLOCK);
+    expect(addr_call(203, async_tx, 23355), -115, 249);
+    expect(get(async_tx, SOL_SOCKET, ERROR), 111, 250);
+    expect(get(async_tx, SOL_SOCKET, ERROR), 0, 251);
+    close(async_tx);
+
+    let server = socket(SOCK_STREAM);
+    expect(addr_call(200, server, 23355), 0, 252);
+    expect(sys(201, [server, 1, 0, 0, 0, 0]), 0, 253);
+    let tx = socket(SOCK_STREAM | NONBLOCK);
+    expect(addr_call(203, tx, 23355), -115, 254);
+    let rx = sys(202, [server, 0, 0, 0, 0, 0]);
+    if rx < 0 {
+        finish(255)
+    }
+    expect(get(tx, SOL_SOCKET, ERROR), 0, 249);
+    expect(addr_call(203, tx, 23355), -106, 250);
+    close(tx);
+    close(rx as usize);
+    close(server);
+}
+
+// A single contiguous write may span several acknowledged segments.
+// Drain exactly the prefix accepted. An inaccessible suffix may not
+// undo that prefix or leave stale bytes in the user's receive buffer.
+fn tcp_long_write() {
+    const CHUNK: usize = 128 * 1024;
+    let server = socket(SOCK_STREAM);
+    expect(addr_call(200, server, 23356), 0, 250);
+    expect(sys(201, [server, 1, 0, 0, 0, 0]), 0, 251);
+    let tx = socket(SOCK_STREAM);
+    expect(addr_call(203, tx, 23356), 0, 252);
+    let peer = sys(202, [server, 0, 0, 0, 0, 0]);
+    if peer < 0 {
+        finish(253)
+    }
+    let rx = peer as usize;
+    let map = sys(222, [0, 2 * CHUNK, 3, 0x22, usize::MAX, 0]);
+    if map < 0 {
+        finish(254)
+    }
+    // SAFETY: exclusive writable anonymous mapping of these two buffers.
+    let area = unsafe { core::slice::from_raw_parts_mut(map as *mut u8, 2 * CHUNK) };
+    let (src, dst) = area.split_at_mut(CHUNK);
+    for (i, b) in src.iter_mut().enumerate() {
+        *b = (i ^ (i >> 8) ^ (i >> 16)) as u8;
+    }
+    let first = get(tx, SOL_SOCKET, SNDBUF) as usize;
+    let p = src.as_mut_ptr() as usize;
+    let q = dst.as_mut_ptr() as usize;
+    if first == 0 || first >= CHUNK {
+        finish(255)
+    }
+    for fault in [false, true, false] {
+        dst.fill(0xbd);
+        if fault {
+            expect(sys(226, [p + first, CHUNK - first, 0, 0, 0, 0]), 0, 251);
+        }
+        let n = sys(206, [tx, p, CHUNK, 0x40, 0, 0]);
+        if fault {
+            expect(sys(226, [p + first, CHUNK - first, 3, 0, 0, 0]), 0, 252);
+            expect(n, first as isize, 253);
+        }
+        if n <= 0 || n as usize > CHUNK || (!fault && n as usize <= first) {
+            finish(254)
+        }
+        let n = n as usize;
+        let mut got = 0;
+        while got < n {
+            let rc = sys(207, [rx, q + got, n - got, 0x40, 0, 0]);
+            if rc <= 0 || rc as usize > n - got {
+                finish(255)
+            }
+            got += rc as usize;
+        }
+        if dst[..n] != src[..n] || dst[n..].iter().any(|&x| x != 0xbd) {
+            finish(249)
+        }
+        expect(sys(207, [rx, q, 1, 0x40, 0, 0]), -11, 250);
+    }
+    expect(sys(215, [p, 2 * CHUNK, 0, 0, 0, 0]), 0, 251);
+    close(tx);
+    close(rx);
+    close(server);
+}
+
+// Releasing large rings must preserve the bounded local TIME_WAIT history.
+fn time_wait_ports() {
+    let listener = socket(SOCK_STREAM);
+    expect(addr_call(200, listener, 23800), 0, 200);
+    expect(sys(201, [listener, 2, 0, 0, 0, 0]), 0, 201);
+    for p in 23801..=23818 {
+        let tx = socket(SOCK_STREAM);
+        // Include fixed rings that together exceed the detached byte
+        // budget, as well as automatically sized loopback pairs.
+        if p <= 23812 {
+            expect(set(tx, SOL_SOCKET, SNDBUF, 32768), 0, 206);
+            expect(set(tx, SOL_SOCKET, RCVBUF, 32768), 0, 207);
+        }
+        expect(addr_call(200, tx, p), 0, 202);
+        expect(addr_call(203, tx, 23800), 0, 203);
+        let peer = sys(202, [listener, 0, 0, 0, 0, 0]);
+        if peer < 0 {
+            finish(204)
+        }
+        close(tx);
+        close(peer as usize);
+    }
+    close(listener);
+    for p in 23801..=23818 {
+        let tx = socket(SOCK_STREAM);
+        expect(addr_call(200, tx, p), -98, 205);
+        close(tx);
+    }
+}
+
 fn tcp_options() {
     let a = socket(SOCK_STREAM);
     let b = socket(SOCK_STREAM);
@@ -215,6 +341,8 @@ fn tcp_options() {
     expect(sys(208, [a, SOL_SOCKET, REUSE, 0, 4, 0]), -14, 14);
     expect(set(a, SOL_SOCKET, 123456, 1), -92, 15);
     expect(get(a, TCP, NODELAY), 0, 16);
+    expect(get(a, TCP, MAXSEG), -92, 243);
+    expect(set(a, TCP, MAXSEG, 1000), -92, 244);
     expect(set(a, TCP, NODELAY, 1), 0, 17);
     expect(set(a, SOL_SOCKET, OOBINLINE, 1), 0, 200);
     close(b);
@@ -230,6 +358,9 @@ fn tcp_options() {
     expect(get(accepted, SOL_SOCKET, OOBINLINE), 0, 203);
     expect(get(a, SOL_SOCKET, OOBINLINE), 1, 204);
     expect(get(accepted, TCP, NODELAY), 1, 20);
+    // With no IP options, both SYNs advertise the loopback MTU minus 40.
+    expect(get(client, TCP, MAXSEG), 65535 - 40, 245);
+    expect(get(accepted, TCP, MAXSEG), 65535 - 40, 246);
     expect(get(accepted, SOL_SOCKET, REUSE), 1, 21);
     expect(set(accepted, TCP, NODELAY, 0), 0, 22);
     expect(get(a, TCP, NODELAY), 1, 23);
@@ -335,6 +466,11 @@ fn tcp_progress() {
     };
     let (tx, rx) = pair();
     let (other_tx, other_rx) = pair();
+    let tx_len = get(tx, SOL_SOCKET, SNDBUF);
+    let rx_len = get(rx, SOL_SOCKET, RCVBUF);
+    if tx_len <= 0 || rx_len <= 0 || tx_len + rx_len > 131072 {
+        finish(247)
+    }
     let payload = [0x5au8; 2048];
     let ptr = payload.as_ptr() as usize;
     let mut received = [0u8; 2048];
@@ -350,7 +486,7 @@ fn tcp_progress() {
         }
         total += n as usize;
     }
-    if total == 0 {
+    if total == 0 || total > (rx_len + tx_len) as usize {
         finish(156)
     }
     for tag in 1u8..=32 {
@@ -484,6 +620,87 @@ fn repeated_connect() {
         }
         close(client);
         close(child);
+    }
+    close(listener);
+}
+
+// Wildcard listeners reserve slots on both network devices. A larger
+// loopback window must not be allocated to every idle backlog entry.
+fn tcp_listeners() {
+    let mut listeners = [0usize; 28];
+    for (i, fd) in listeners.iter_mut().enumerate() {
+        *fd = socket(SOCK_STREAM);
+        let mut sa = addr(23300 + i as u16);
+        sa[4..8].fill(0);
+        expect(sys(200, [*fd, sa.as_ptr() as usize, 16, 0, 0, 0]), 0, 231);
+        expect(sys(201, [*fd, 8, 0, 0, 0, 0]), 0, 232);
+    }
+    let mut pairs = [(0usize, 0usize); 2];
+    for (tx, rx) in &mut pairs {
+        *tx = socket(SOCK_STREAM);
+        expect(addr_call(203, *tx, 23300), 0, 231);
+        let accepted = sys(202, [listeners[0], 0, 0, 0, 0, 0]);
+        if accepted < 0 {
+            finish(232)
+        }
+        *rx = accepted as usize;
+        expect(sys(64, [*tx, b"ok".as_ptr() as usize, 2, 0, 0, 0]), 2, 231);
+    }
+    for (tx, rx) in pairs {
+        let mut data = [0; 2];
+        expect(
+            sys(63, [rx, data.as_mut_ptr() as usize, 2, 0, 0, 0]),
+            2,
+            232,
+        );
+        if data != *b"ok" {
+            finish(231)
+        }
+        close(tx);
+        close(rx);
+    }
+    for fd in listeners {
+        close(fd);
+    }
+
+    // Explicitly request the default capacity. It must stay fixed even
+    // when several connections arrive before the first accept.
+    let listener = socket(SOCK_STREAM);
+    expect(set(listener, SOL_SOCKET, RCVBUF, 4096), 0, 233);
+    expect(addr_call(200, listener, 23316), 0, 234);
+    expect(sys(201, [listener, 4, 0, 0, 0, 0]), 0, 235);
+    let mut clients = [0usize; 4];
+    for (i, fd) in clients.iter_mut().enumerate() {
+        *fd = socket(SOCK_STREAM);
+        expect(set(*fd, SOL_SOCKET, RCVBUF, 4096), 0, 236);
+        expect(addr_call(203, *fd, 23316), 0, 237);
+        expect(get(*fd, SOL_SOCKET, RCVBUF), 8192, 238);
+        let tag = i as u8;
+        expect(
+            sys(64, [*fd, (&raw const tag) as usize, 1, 0, 0, 0]),
+            1,
+            239,
+        );
+    }
+    let mut seen = 0usize;
+    for _ in 0..4 {
+        let fd = sys(202, [listener, 0, 0, 0, 0, 0]);
+        if fd < 0 {
+            finish(240)
+        }
+        let fd = fd as usize;
+        expect(get(fd, SOL_SOCKET, RCVBUF), 8192, 241);
+        let mut byte = 255u8;
+        expect(sys(63, [fd, (&raw mut byte) as usize, 1, 0, 0, 0]), 1, 242);
+        if byte >= 4 {
+            finish(243)
+        }
+        seen |= 1 << byte;
+        close(fd);
+    }
+    expect(seen as isize, 15, 244);
+    for fd in clients {
+        close(fd);
     }
     close(listener);
 }
@@ -747,6 +964,48 @@ fn udp_burst() {
     close(tx);
 }
 
+// An IP-sized datagram fills the local queue in a single send. Check the
+// size boundary, partial peek, complete data and guard bytes across pages.
+fn udp_large() {
+    const MAX: usize = 65535 - 20 - 8;
+    let rx = socket(SOCK_DGRAM);
+    let tx = socket(SOCK_DGRAM);
+    expect(addr_call(200, rx, 23245), 0, 139);
+    expect(addr_call(203, tx, 23245), 0, 140);
+    let map = sys(222, [0, 65536, 3, 0x22, usize::MAX, 0]);
+    if map < 0 {
+        finish(141)
+    }
+    // SAFETY: private writable mmap of the exact slice size, released below.
+    let area = unsafe { core::slice::from_raw_parts_mut(map as *mut u8, 65536) };
+    let p = map as usize + 1;
+    expect(sys(206, [tx, p, MAX + 1, 0x40, 0, 0]), -90, 142);
+    for len in [65535 - 40, MAX] {
+        for (i, b) in area[1..=len].iter_mut().enumerate() {
+            *b = (i ^ (i >> 8)) as u8;
+        }
+        expect(sys(206, [tx, p, len, 0x40, 0, 0]), len as isize, 143);
+        area.fill(0xab);
+        expect(sys(207, [rx, p, 1, 0x62, 0, 0]), len as isize, 144);
+        if area[..3] != [0xab, 0, 0xab] {
+            finish(145)
+        }
+        expect(sys(207, [rx, p, MAX, 0x40, 0, 0]), len as isize, 146);
+        if area[0] != 0xab || area[len + 1] != 0xab {
+            finish(147)
+        }
+        for (i, &b) in area[1..=len].iter().enumerate() {
+            if b != (i ^ (i >> 8)) as u8 {
+                finish(148)
+            }
+        }
+        expect(sys(207, [rx, p, 1, 0x40, 0, 0]), -11, 149);
+    }
+    expect(sys(215, [map as usize, 65536, 0, 0, 0, 0]), 0, 150);
+    close(tx);
+    close(rx);
+}
+
 // The receiving process blocks before its child sends. Check a second
 // empty read still obeys SO_RCVTIMEO after that wakeup.
 fn udp_blocking() {
@@ -835,14 +1094,19 @@ extern "C" fn _start() -> ! {
     privileged_bind();
     option_arguments();
     buffer_limits();
+    tcp_listeners();
+    tcp_handshake();
+    time_wait_ports();
     tcp_options();
     tcp_vectored();
     tcp_progress();
+    tcp_long_write();
     tcp_wait();
     tcp_capacity();
     tcp_burst();
     udp_peer_routing();
     udp_burst();
+    udp_large();
     udp_blocking();
     repeated_connect();
     #[cfg(target_arch = "loongarch64")]

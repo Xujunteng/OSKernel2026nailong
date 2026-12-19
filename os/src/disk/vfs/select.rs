@@ -124,6 +124,54 @@ impl Select {
     }
 }
 
+/// Hint for a sleeping select, keyed by socket identity instead of fd.
+/// No user pointers survive. Regular polling still handles wire events,
+/// faults, signals, fd reuse and the original deadline.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[derive(Default)]
+pub(crate) struct SocketWatch {
+    keys: alloc::vec::Vec<(crate::ipv4::SocketId, bool, bool, bool)>,
+    epoch: usize,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl SocketWatch {
+    pub(crate) fn watch(&mut self, files: &FileState, select: &Select) {
+        self.keys.clear();
+        self.epoch = crate::ipv4::pressure_epoch();
+        for fd in select.requested_fds() {
+            let Ok((_, file)) = files.open_file(fd) else {
+                continue;
+            };
+            let super::Object::Socket(socket) = file.object else {
+                continue;
+            };
+            let wants = |set: usize| select.requested[set][fd / 8] & (1 << (fd % 8)) != 0;
+            let (id, tcp) = socket.wait_key();
+            if self.keys.try_reserve(1).is_err() {
+                break;
+            }
+            self.keys.push((id, tcp, wants(0), wants(1)));
+        }
+    }
+
+    pub(crate) fn changed(&mut self) -> bool {
+        let epoch = crate::ipv4::pressure_epoch();
+        if self.epoch == epoch || self.keys.is_empty() {
+            return false;
+        }
+        self.epoch = epoch;
+        self.keys.iter().any(|&(id, tcp, read, write)| {
+            if !tcp {
+                return read && crate::ipv4::udp::queued(id) == Some(true);
+            }
+            let mut polled = true;
+            let (r, w, _, hup, err) = crate::ipv4::tcp::events(id, &mut polled);
+            (read && (r || hup || err)) || (write && (w || err))
+        })
+    }
+}
+
 impl FileState {
     /// A read or write set of regular files is ready immediately. As in
     /// Select::ready, ignore bits above nfds and clear them in the result.
