@@ -1165,6 +1165,15 @@ fn resident_ram_rw_crosspage(
     match res {
         Ok(Some(n)) => Some((n, wrote_exec)),
         Err(errno) => Some((errno as usize, false)),
+        Ok(None) if offset.is_none() && files.resident_device_fd(fd, len, write) => {
+            if !write {
+                for &(dst, n) in &slices[..count] {
+                    // SAFETY: all slices were preflighted as writable above.
+                    unsafe { super::vfs::fast_zero_bytes(dst, n) };
+                }
+            }
+            Some((len, wrote_exec))
+        }
         Ok(None) => None,
     }
 }
@@ -1203,6 +1212,11 @@ pub(crate) fn resident_ram_read(
     match res {
         Ok(Some(n)) => Some((n, is_exec)),
         Err(errno) => Some((errno as usize, false)),
+        Ok(None) if offset.is_none() && files.resident_device_fd(fd, len, false) => {
+            // SAFETY: validated writable slice, only /dev/zero reads reach here.
+            unsafe { super::vfs::fast_zero_bytes(raw_ptr, len) };
+            Some((len, is_exec))
+        }
         Ok(None) => None,
     }
 }
@@ -1250,6 +1264,9 @@ pub(crate) fn resident_ram_write(
     match res {
         Ok(Some(n)) => Some((n, false)),
         Err(errno) => Some((errno as usize, false)),
+        Ok(None) if offset.is_none() && files.resident_device_fd(fd, len, true) => {
+            Some((len, false))
+        }
         Ok(None) => None,
     }
 }

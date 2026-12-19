@@ -49,14 +49,10 @@ pub(super) fn prepare(cx: &mut TrapContext, user: usize) -> Option<usize> {
 
 #[cold]
 #[inline(never)]
-fn attempt_other(regs: &[usize; 32], now_ticks: usize) -> Option<(usize, bool)> {
+fn attempt_other(regs: &[usize; 32]) -> Option<(usize, bool)> {
     let args: [usize; 6] = regs[10..16].try_into().unwrap();
     let [a, b, c, d, e, _] = args;
     match regs[17] {
-        65 => crate::disk::resident_ram_iov(a, b, c, None, false, now_ticks),
-        66 => crate::disk::resident_ram_iov(a, b, c, None, true, now_ticks),
-        69 => crate::disk::resident_ram_iov(a, b, c, Some(d as i64), false, now_ticks),
-        70 => crate::disk::resident_ram_iov(a, b, c, Some(d as i64), true, now_ticks),
         72 => crate::disk::resident_select(args),
         79 if d == 0x1000 => crate::disk::resident_stat(a, Some(b), c),
         80 => crate::disk::resident_stat(a, None, b),
@@ -96,24 +92,17 @@ fn attempt_other(regs: &[usize; 32], now_ticks: usize) -> Option<(usize, bool)> 
 #[inline]
 fn attempt(regs: &[usize; 32], now_ticks: usize) -> Option<(usize, bool)> {
     match regs[17] {
-        63 => crate::disk::resident_ram_read(regs[10], regs[11], regs[12], None, now_ticks),
-        64 => crate::disk::resident_ram_write(regs[10], regs[11], regs[12], None, now_ticks),
-        67 => crate::disk::resident_ram_read(
-            regs[10],
-            regs[11],
-            regs[12],
-            Some(regs[13] as i64),
-            now_ticks,
-        ),
-        68 => crate::disk::resident_ram_write(
-            regs[10],
-            regs[11],
-            regs[12],
-            Some(regs[13] as i64),
-            now_ticks,
-        ),
+        op @ 63..=70 => {
+            let [fd, ptr, len, pos] = [regs[10], regs[11], regs[12], regs[13]];
+            let off = (op >= 67).then_some(pos as i64);
+            match op {
+                63 | 67 => crate::disk::resident_ram_read(fd, ptr, len, off, now_ticks),
+                64 | 68 => crate::disk::resident_ram_write(fd, ptr, len, off, now_ticks),
+                _ => crate::disk::resident_ram_iov(fd, ptr, len, off, matches!(op, 66 | 70), now_ticks),
+            }
+        }
         62 => crate::disk::resident_lseek(regs[10], regs[11] as i64, regs[12]),
-        _ => attempt_other(regs, now_ticks),
+        _ => attempt_other(regs),
     }
 }
 

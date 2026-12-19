@@ -157,3 +157,5 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 2026-12-20，C 在 #129 复用本队 B 的 [私有零页检查](https://github.com/Xujunteng/OSKernel2026nailong/commit/a37ec0ed041a0ef0618feecb34faa3b8453937bb) 与 [重试协议](https://github.com/Xujunteng/OSKernel2026nailong/commit/a37bc86ea1db6f36e787664aa4acb452c09388ba)，接入 ch5 的驻留陷入入口，增加批内软件翻译失效和可执行页写出、原指令重试探针。沿用 GPL-3.0-only，无新增依赖。
 
 同日，C 复用本队 B [#128 的 udp_large 探针与 LA 链接地址](https://github.com/Xujunteng/OSKernel2026nailong/tree/8f7844df5d64d215570bbc70ad7ecf423a350c8f)，保持原报文、边界和逐字节断言。LA 上下文与信号帧按交叉工具链的 Linux LoongArch asm/sigcontext.h 中 LSX 布局自写，保存 32 个完整向量。未引入外部实现。
+
+C 同时沿用 #127 的空设备及零设备权限检查（同一 a37bc86e），把跨页预检和实际传输接入 FastRamFd 分派，移除对只读用户源构造可变引用的做法。

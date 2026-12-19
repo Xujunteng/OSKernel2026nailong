@@ -83,7 +83,7 @@ fn resident_cached(ptr: usize, len: usize, write: bool, tlb: &mut InlineTlb) -> 
     let va_page = ptr & !(PAGE_SIZE - 1);
     let slot = (va_page >> 12) & 7;
     let entry = tlb[slot];
-    if entry.0 == va_page && (!write || entry.2) {
+    if entry.0 == va_page && write == entry.2 {
         // SAFETY: `offset + len <= PAGE_SIZE`, cached within this single-hart non-VM batch.
         return Some(unsafe { entry.1.add(offset) });
     }
@@ -166,38 +166,41 @@ unsafe fn inline_rw_slow(
     fsize_limit: usize,
     ticks: u64,
 ) -> Option<usize> {
-    if len != 0 {
-        const MAX_INLINE_SLICES: usize = 16;
-        let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_SLICES];
-        let mut count = 0usize;
-        if push_resident_slices(ptr, len, !write, inline_tlb, &mut slices, &mut count) {
-            // SAFETY: every slice was validated resident with required permission.
-            let res = unsafe {
-                files.fast_ram_vector_raw(
-                    fast_fd,
-                    fd,
-                    &slices[..count],
-                    write,
-                    off,
-                    fsize_limit,
-                    || super::vfs_realtime_at(ticks),
-                )
-            };
-            sync_la_seek_hint(files, fast_fd, ctx);
-            match res {
-                Ok(Some(n)) => return Some(n),
-                Err(e) => return Some(e as usize),
-                Ok(None) => {}
-            }
+    if len == 0 {
+        return None;
+    }
+    const MAX_INLINE_SLICES: usize = 16;
+    let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_SLICES];
+    let mut count = 0usize;
+    if !push_resident_slices(ptr, len, !write, inline_tlb, &mut slices, &mut count) {
+        return None;
+    }
+    // A single resident slice already tried the scalar RAM operation.
+    if count > 1 {
+        // SAFETY: every slice was validated resident with required permission.
+        let res = unsafe {
+            files.fast_ram_vector_raw(
+                fast_fd, fd, &slices[..count], write, off, fsize_limit,
+                || super::vfs_realtime_at(ticks),
+            )
+        };
+        sync_la_seek_hint(files, fast_fd, ctx);
+        match res {
+            Ok(Some(n)) => return Some(n),
+            Err(e) => return Some(e as usize),
+            Ok(None) => {}
         }
     }
-    if matches!(call, 63 | 64) {
-        let data = resident(ptr, len, !write)?;
-        // SAFETY: validated resident single-page buffer.
-        let buf = unsafe { core::slice::from_raw_parts_mut(data, len) };
-        return files.resident_device_io(fd, buf, write).then_some(len);
+    if !matches!(call, 63 | 64) || !files.resident_device_fd(fd, len, write) {
+        return None;
     }
-    None
+    if !write {
+        for &(dst, n) in &slices[..count] {
+            // SAFETY: all destinations passed writable resident checks above.
+            unsafe { crate::vfs::fast_zero_bytes(dst, n) };
+        }
+    }
+    Some(len)
 }
 
 #[inline(never)]

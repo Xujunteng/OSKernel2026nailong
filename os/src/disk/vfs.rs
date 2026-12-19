@@ -5414,8 +5414,8 @@ impl FileState {
         if !file.regular_seek
             || inode < FIRST_INODE
             || file.device.is_some()
-            || file.flags & (O_PATH | O_APPEND) != 0
-            || file.flags & 3 == 0
+            || file.flags & (O_PATH | O_APPEND | O_DIRECT | O_SYNC | O_ASYNC) != 0
+            || !matches!(file.flags & 3, 1 | 2)
             || len == 0
             || len > MAX_RW_COUNT
             || self.is_cgroup(inode)
@@ -5470,8 +5470,8 @@ impl FileState {
         if !file.regular_seek
             || inode < FIRST_INODE
             || file.device.is_some()
-            || file.flags & O_PATH != 0
-            || file.flags & 3 == 1
+            || file.flags & (O_PATH | O_DIRECT | O_SYNC | O_ASYNC) != 0
+            || !matches!(file.flags & 3, 0 | 2)
             || len > MAX_RW_COUNT
             || self.is_cgroup(inode)
             || self.inotifies.has_watches()
@@ -5500,14 +5500,12 @@ impl FileState {
         Ok(Some(moved))
     }
 
-    /// Direct unmapped RAM read into a pre-validated, resident, contiguous
-    /// physical user buffer `dst..dst+len` (skipping a second page-table walk).
-    ///
+    /// Check the open description and notification state once per batch.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     fn populate_fast_ram_fd(&self, cache: &mut FastRamFd, fd: usize) -> Result<bool> {
         let slot = self.fd(fd)?.slot();
         let file = *self.files[slot].as_ref().expect("open description");
-        if file.flags & O_PATH != 0 || file.device.is_some() || !file.regular_seek {
+        if file.flags & (O_PATH | O_DIRECT | O_SYNC | O_ASYNC) != 0 || file.device.is_some() || !file.regular_seek {
             return Ok(false);
         }
         let Object::Node(inode) = file.object else {
@@ -5522,11 +5520,11 @@ impl FileState {
             && !self.fanotifies.guards_access()
             && !self.dnotifies.has_watches();
         let access = file.flags & 3;
-        let can_read = no_notify && node.can_read && access != 1;
+        let can_read = no_notify && node.can_read && matches!(access, 0 | 2);
         let tmpfs_writable = self.check_tmpfs_writable(inode).is_ok();
         let can_write = no_notify
             && node.can_write
-            && access != 0
+            && matches!(access, 1 | 2)
             && file.flags & O_APPEND == 0
             && self.check_mount_write(file.mount).is_ok()
             && tmpfs_writable;
@@ -5560,7 +5558,7 @@ impl FileState {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     #[inline]
     fn ensure_fast_ram_fd(&self, cache: &mut FastRamFd, fd: usize) -> Result<bool> {
-        if cache.fd == fd {
+        if cache.fd == fd && fd != usize::MAX {
             return Ok(true);
         }
         self.populate_fast_ram_fd(cache, fd)
@@ -5796,7 +5794,7 @@ impl FileState {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     #[inline]
     pub(crate) fn fast_ram_sync(&mut self, cache: &mut FastRamFd, fd: usize) -> Result<Option<usize>> {
-        if cache.fd == fd {
+        if cache.fd == fd && fd != usize::MAX {
             return Ok(Some(0));
         }
         self.try_ram_sync(fd)

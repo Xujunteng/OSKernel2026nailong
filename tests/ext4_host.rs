@@ -13520,6 +13520,10 @@ fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
         Ok(None)
     );
 
+    // An invalid fd must never match the empty cache or seek via slot zero.
+    let mut empty = vfs::FastRamFd::EMPTY;
+    assert_eq!(f.fast_ram_lseek(&mut empty, usize::MAX, 0, 0), Err(-9));
+    assert_eq!(f.fast_ram_sync(&mut empty, usize::MAX), Err(-9));
     // Batch-cached FastRamFd across repeated seek/write/read/vector/sync & fd switch.
     let mut cache = vfs::FastRamFd::EMPTY;
     assert_eq!(f.fast_ram_lseek(&mut cache, fd, 0, 0), Ok(Some(0)));

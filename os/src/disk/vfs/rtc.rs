@@ -58,28 +58,46 @@ pub(super) fn device_number(inode: u32) -> Option<(u32, u32)> {
 }
 
 impl FileState {
-    /// Only offset-free, full transfers on a validated private page can
-    /// return to the same task without going through VFS dispatch.
-    #[cfg(any(target_arch = "loongarch64", test))]
-    pub(crate) fn resident_device_io(&self, fd: usize, buf: &mut [u8], write: bool) -> bool {
+    // Only /dev/null and /dev/zero are independent of offsets and MMIO.
+    // Use the same permission and notification guards on both architectures.
+    #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64", test))]
+    pub(super) fn resident_device_allowed(
+        &self,
+        file: &super::OpenFile,
+        len: usize,
+        write: bool,
+    ) -> bool {
         use super::{IO_BYTES, MAX_RW_COUNT, O_ASYNC, O_DIRECT, O_PATH, O_SYNC};
-        let Ok((_, file)) = self.open_file(fd) else {
-            return false;
-        };
         if !file.device.is_some_and(is_memory_device)
             || file.flags & (O_PATH | O_ASYNC | O_DIRECT | O_SYNC) != 0
             || self.inotifies.has_watches()
-            || self.fanotifies.has_marks()
+            || self.fanotifies.guards_access()
+            || self.dnotifies.has_watches()
         {
             return false;
         }
         if write {
-            return matches!(file.flags & 3, 1 | 2) && buf.len() <= MAX_RW_COUNT;
+            matches!(file.flags & 3, 1 | 2) && len <= MAX_RW_COUNT
+        } else {
+            file.device == Some(ZERO) && matches!(file.flags & 3, 0 | 2) && len <= IO_BYTES
         }
-        if file.device != Some(ZERO) || !matches!(file.flags & 3, 0 | 2) || buf.len() > IO_BYTES {
+    }
+
+    /// Call only after preflighting the complete buffer, including write
+    /// sources ignored by /dev/null. No user references are needed.
+    #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64", test))]
+    pub(crate) fn resident_device_fd(&self, fd: usize, len: usize, write: bool) -> bool {
+        self.open_file(fd).is_ok_and(|(_, file)| self.resident_device_allowed(&file, len, write))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resident_device_io(&self, fd: usize, buf: &mut [u8], write: bool) -> bool {
+        if !self.resident_device_fd(fd, buf.len(), write) {
             return false;
         }
-        buf.fill(0);
+        if !write {
+            buf.fill(0);
+        }
         true
     }
 
