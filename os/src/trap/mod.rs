@@ -30,7 +30,14 @@ use core::arch::{asm, global_asm};
 use riscv::interrupt::{Exception, Interrupt, Trap};
 use riscv::register::{mtvec::TrapMode, scause, sie, stval, stvec};
 
-global_asm!(include_str!("trap.S"), disk_fp = const cfg!(feature = "disk-suite") as usize);
+// Values 1 and 2 are reserved for completed ecalls (including a copyout
+// needing fence.i). A store retry must never advance sepc or replace a0.
+const RETRY_STORE: usize = 3;
+global_asm!(
+    include_str!("trap.S"),
+    disk_fp = const cfg!(feature = "disk-suite") as usize,
+    retry_store = const RETRY_STORE,
+);
 /// initialize CSR `stvec` as the entry of `__alltraps`
 pub fn init() {
     set_kernel_trap_entry();

@@ -104,7 +104,7 @@ extern "C" fn handle(cx: &mut TrapContext) -> usize {
         let resolved = !crate::disk::memory_accounting_active()
             && mm::inline_zero_store(crate::task::current_user_token(), super::stval::read());
         super::set_user_trap_entry();
-        return if resolved { 2 } else { 0 };
+        return if resolved { super::RETRY_STORE } else { 0 };
     }
     let result = attempt(&cx.x);
     super::set_user_trap_entry();

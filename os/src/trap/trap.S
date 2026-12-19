@@ -122,7 +122,7 @@ __alltraps:
     mv t0, a0
     mv a0, s1
     beqz t0, .Lswitch_root
-    li t1, 2
+    li t1, {retry_store}
     beq t0, t1, .Lretry_store
     # A successful copyout might have modified executable user bytes.
     fence.i
