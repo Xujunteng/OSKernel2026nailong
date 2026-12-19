@@ -23,6 +23,9 @@ pub(crate) fn local_progress() -> usize {
     LOCAL_PROGRESS.load(Ordering::Relaxed)
 }
 
+#[path = "tcp/local.rs"]
+mod local;
+
 const RING: usize = 8192;
 const MAX_RING: usize = 32 * 1024;
 const LOCAL_RINGS: BufferSizes = BufferSizes {
@@ -64,6 +67,7 @@ struct Descriptor {
     peer: Option<Endpoint>,
     phase: Phase,
     groups: Memberships,
+    local_stream: local::Delivery,
     read_shut: bool,
     write_shut: bool,
     peer_fin: bool,
@@ -82,6 +86,7 @@ impl Descriptor {
             peer: None,
             phase: Phase::Fresh,
             groups: Memberships::default(),
+            local_stream: local::Delivery::default(),
             read_shut: false,
             write_shut: false,
             peer_fin: false,
@@ -489,8 +494,27 @@ impl Network {
         };
         self.sock_mut(h).set_nagle_enabled(!accepted.nodelay);
         accepted.phase = Phase::Stream(h);
+        self.pair_after_accept(&mut accepted, h);
         self.tcp.entries.push(accepted);
         Ok((id, peer))
+    }
+    fn tcp_storage(&self) -> usize {
+        let rings: usize = self
+            .sockets
+            .iter()
+            .chain(self.wire.iter().flat_map(|w| w.sockets.iter()))
+            .map(|(_, socket)| match socket {
+                smoltcp::socket::Socket::Tcp(s) => ring_storage(s),
+                _ => 0,
+            })
+            .sum();
+        rings
+            + self
+                .tcp
+                .entries
+                .iter()
+                .map(|e| e.local_stream.storage())
+                .sum::<usize>()
     }
     // A passive slot has no peer until the stack processes a SYN. On
     // loopback only, a local connect lets us size one empty slot before
@@ -518,15 +542,7 @@ impl Network {
             .copied()
             .filter(|h| h.device == Device::Local && self.sock(*h).state() == State::Listen)
             .min_by_key(|h| h.socket)?;
-        let used: usize = self
-            .sockets
-            .iter()
-            .chain(self.wire.iter().flat_map(|w| w.sockets.iter()))
-            .map(|(_, socket)| match socket {
-                smoltcp::socket::Socket::Tcp(s) => ring_storage(s),
-                _ => 0,
-            })
-            .sum();
+        let used = self.tcp_storage();
         let extra = LOCAL_RINGS.rx.next_power_of_two() + LOCAL_RINGS.tx.next_power_of_two();
         if used + 2 * extra > AUTO_BUDGET {
             return None;
@@ -678,7 +694,7 @@ impl Network {
             && if send {
                 !entry.write_shut && self.sock(h).can_send()
             } else {
-                !entry.read_shut && self.sock(h).can_recv()
+                !entry.read_shut && (entry.local_stream.promoted() || self.sock(h).can_recv())
             }
         {
             return Ok((i, h));
@@ -889,7 +905,7 @@ fn staging(count: usize) -> Result<Vec<u8>> {
 pub(crate) fn send(
     id: SocketId,
     len: usize,
-    mut copy: impl FnMut(&mut [u8]) -> Result<()>,
+    mut copy: impl FnMut(usize, &mut [u8]) -> Result<()>,
 ) -> Result<usize> {
     with(|n| {
         // A write before connect uses the same EPIPE/SIGPIPE path as a
@@ -899,6 +915,12 @@ pub(crate) fn send(
             .map_err(|e| if e == ENOTCONN { -32 } else { e })?;
         if n.tcp.entries[i].write_shut {
             return Err(-32);
+        }
+        if h.device == Device::Local
+            && len != 0
+            && let Some(result) = n.deliver_stream(i, h, len, &mut copy)
+        {
+            return result;
         }
         let s = n.sock_mut(h);
         if !s.may_send() {
@@ -917,7 +939,7 @@ pub(crate) fn send(
                 if dst.len() < count {
                     return (0, Ok(false));
                 }
-                match copy(&mut dst[..count]) {
+                match copy(0, &mut dst[..count]) {
                     Ok(()) => (count, Ok(true)),
                     Err(e) => (0, Err(e)),
                 }
@@ -927,7 +949,7 @@ pub(crate) fn send(
             count
         } else {
             let mut bytes = staging(count)?;
-            copy(&mut bytes)?;
+            copy(0, &mut bytes)?;
             s.send_slice(&bytes).map_err(|_| -32isize)?
         };
         // Dispatch the first write immediately. After its ACK, consecutive
@@ -992,7 +1014,7 @@ pub(crate) fn extend_send(
     let limit = requested.min(budget);
     while done < limit && ring != 0 {
         let size = (limit - done).min(ring);
-        let Ok(sent) = send(id, size, |dst| copy(done, dst)) else {
+        let Ok(sent) = send(id, size, |offset, dst| copy(done + offset, dst)) else {
             break;
         };
         done += sent;
@@ -1013,6 +1035,9 @@ pub(crate) fn recv(
         let (i, h) = n.prepare_io(id, false, len)?;
         if n.tcp.entries[i].read_shut || len == 0 {
             return Ok(0);
+        }
+        if let Some(result) = n.tcp.entries[i].local_stream.receive(len, peek, &mut copy) {
+            return result;
         }
         if !n.sock(h).can_recv() {
             let err = core::mem::take(&mut n.tcp.entries[i].pending_error);
@@ -1088,6 +1113,7 @@ pub(crate) fn shutdown(id: SocketId, how: usize) -> Result<()> {
         let h = n.stream(i)?;
         if how != 1 {
             n.tcp.entries[i].read_shut = true;
+            n.tcp.entries[i].local_stream.discard();
         }
         if how != 0 {
             n.tcp.entries[i].write_shut = true;
@@ -1118,7 +1144,8 @@ pub(crate) fn events(id: SocketId, polled: &mut bool) -> (bool, bool, bool, bool
                 n.tcp.entries[i].phase,
                 Phase::Stream(h) if h.device == Device::Local && n.sock(h).state() == State::Established
             ) && !n.tcp.burst.as_ref().is_some_and(|b| b.pending)
-                && n.tcp.settled == Some(now());
+                && (n.tcp.settled == Some(now())
+                    || (n.tcp.entries[i].local_stream.promoted() && !n.peer_unsettled(i)));
             if !settled {
                 n.pump();
                 *polled = true;
@@ -1136,10 +1163,12 @@ pub(crate) fn events(id: SocketId, polled: &mut bool) -> (bool, bool, bool, bool
             ),
             Phase::Stream(h) => {
                 let socket = n.sock(h);
+                let queued = e.local_stream.readable();
                 let rdhup = e.read_shut || !socket.may_recv();
+                let writable = socket.can_send() && !n.peer_full(i);
                 (
-                    rdhup || socket.can_recv() || error,
-                    e.write_shut || socket.can_send() || !socket.may_send(),
+                    rdhup || queued || socket.can_recv() || error,
+                    e.write_shut || writable || !socket.may_send(),
                     rdhup,
                     !socket.may_recv() && !socket.may_send(),
                     error,

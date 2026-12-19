@@ -466,6 +466,61 @@ fn tcp_vectored() {
     close(listener);
 }
 
+// Mix data sent before and after accept. Force a wrap in the middle
+// of a non-empty iovec. A later close and fd reuse must not change it.
+fn tcp_transition() {
+    let listener = socket(SOCK_STREAM);
+    let tx = socket(SOCK_STREAM);
+    expect(set(listener, SOL_SOCKET, RCVBUF, 2500), 0, 201);
+    expect(set(tx, SOL_SOCKET, SNDBUF, 2500), 0, 202);
+    expect(addr_call(200, listener, 23327), 0, 203);
+    expect(sys(201, [listener, 1, 0, 0, 0, 0]), 0, 204);
+    expect(addr_call(203, tx, 23327), 0, 205);
+    let before = b"before".as_ptr() as usize;
+    let after = b"after".as_ptr() as usize;
+    expect(sys(64, [tx, before, 6, 0, 0, 0]), 6, 206);
+    let rx = sys(202, [listener, 0, 0, 0, 0, 0]) as usize;
+    if rx >= 64 {
+        finish(207);
+    }
+    let mut buf = [0u8; 5000];
+    let out = buf.as_mut_ptr() as usize;
+    expect(sys(64, [tx, after, 5, 0, 0, 0]), 5, 208);
+    expect(sys(63, [rx, out, 11, 0, 0, 0]), 11, 209);
+    if &buf[..11] != b"beforeafter" {
+        finish(210);
+    }
+    static A: [u8; 5000] = [0x23; 5000];
+    static B: [u8; 3000] = [0x57; 3000];
+    let a = A.as_ptr() as usize;
+    let b = B.as_ptr() as usize;
+    expect(sys(64, [tx, a, 5000, 0, 0, 0]), 5000, 211);
+    expect(sys(63, [rx, out, 3000, 0, 0, 0]), 3000, 212);
+    expect(sys(64, [tx, b, 3000, 0, 0, 0]), 3000, 213);
+    let src = [a, 1000, usize::MAX, 0, b, 3000];
+    expect(sys(66, [tx, src.as_ptr() as usize, 3, 0, 0, 0]), 4000, 214);
+    expect(sys(63, [rx, out, 5000, 0, 0, 0]), 5000, 215);
+    if buf[..2000] != A[..2000] || buf[2000..] != B {
+        finish(216);
+    }
+    expect(sys(210, [tx, 1, 0, 0, 0, 0]), 0, 217);
+    expect(sys(64, [rx, before, 6, 0, 0, 0]), 6, 218);
+    expect(sys(63, [tx, out, 6, 0, 0, 0]), 6, 219);
+    close(tx);
+    let reused = socket(SOCK_STREAM);
+    for flags in [0x42, 0x40] {
+        buf.fill(0);
+        expect(sys(207, [rx, out, 5000, flags, 0, 0]), 4000, 220);
+        if buf[..1000] != A[..1000] || buf[1000..4000] != B || buf[4000] != 0 {
+            finish(221);
+        }
+    }
+    expect(sys(63, [rx, out, 1, 0, 0, 0]), 0, 222);
+    for fd in [reused, rx, listener] {
+        close(fd);
+    }
+}
+
 // Keep one pair backpressured while a second stream exchanges bytes.
 // No write readiness may be inferred solely from activity on another fd.
 fn tcp_progress() {
@@ -1314,6 +1369,7 @@ extern "C" fn _start() -> ! {
     time_wait_ports();
     tcp_options();
     tcp_vectored();
+    tcp_transition();
     tcp_progress();
     tcp_long_write();
     tcp_wait();

@@ -156,10 +156,11 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
     let before = crate::ipv4::tcp::local_progress();
     let result = op(&mut files);
     drop(files);
-    if pressure != crate::ipv4::pressure_epoch() {
+    let progress = crate::ipv4::tcp::local_progress() != before;
+    if progress || pressure != crate::ipv4::pressure_epoch() {
         NETWORK_POLLERS.wake_matching(|wait| wait.changed());
     }
-    if crate::ipv4::tcp::local_progress() != before {
+    if progress {
         TCP_WAITERS.wake_matching(|(id, send)| crate::ipv4::tcp::retry_ready(*id, *send));
     }
     result

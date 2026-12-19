@@ -744,9 +744,10 @@ impl FileState {
 impl Buffers {
     fn send<U: User>(&self, socket: SocketFile, to: Option<Endpoint>) -> Result<Attempt> {
         match socket.kind {
-            Kind::Stream => {
-                tcp::send(socket.id, self.capacity, |b| self.gather::<U>(b)).map(Attempt::Done)
-            }
+            Kind::Stream => tcp::send(socket.id, self.capacity, |offset, b| {
+                self.gather_at::<U>(offset, b)
+            })
+            .map(Attempt::Done),
             Kind::Datagram => {
                 let mut bytes = self.buffer()?;
                 self.gather::<U>(&mut bytes)?;
