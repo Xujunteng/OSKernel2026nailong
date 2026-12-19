@@ -322,6 +322,125 @@ static void many_workers(void) {
 }
 
 #ifdef __riscv
+// Short repeated calls must use the ordinary thread's mask and list.
+// On unblocking a pending signal the kernel must dispatch it before exit.
+static void thread_state(void) {
+    i64 original, observed, saved, size;
+    i64 list[3] = {0,0,0};
+    list[0]=(i64)list;
+    CHECK(SYS(135,0,0,&original,8,0,0)==0);
+    CHECK(SYS(100,0,&saved,&size,0,0,0)==0 && size==24);
+    i64 mask=1L<<9, empty=0;
+    CHECK(SYS(135,2,&empty,0,8,0,0)==0);
+    for (int i=0; i<72; ++i) {
+        i64 both=mask | (1L<<8) | (1L<<18);
+        CHECK(SYS(135,2,&both,&both,8,0,0)==0 && both==0);
+        CHECK(SYS(99,list,24,0,0,0,0)==0);
+        CHECK(SYS(135,0,0,&observed,8,0,0)==0 && observed==mask);
+        CHECK(SYS(135,1,&mask,&observed,8,0,0)==0 && observed==mask);
+    }
+    CHECK(SYS(135,2,&mask,-1,8,0,0)==-14);
+    CHECK(SYS(135,2,-1,&observed,8,0,0)==-14);
+    CHECK(SYS(135,3,&mask,0,8,0,0)==-22);
+    CHECK(SYS(135,0,0,&observed,8,0,0)==0 && observed==0);
+    CHECK(SYS(99,0,23,0,0,0,0)==-22);
+    CHECK(SYS(100,0,&observed,&size,0,0,0)==0 && observed==(i64)list && size==24);
+    CHECK(SYS(99,saved,24,0,0,0,0)==0);
+    i64 pid=SYS(220,17,0,0,0,0,0);
+    CHECK(pid>=0);
+    if (!pid) {
+        CHECK(SYS(135,0,&mask,0,8,0,0)==0);
+        CHECK(SYS(129,SYS(172,0,0,0,0,0,0),10,0,0,0,0)==0);
+        CHECK(SYS(135,0,0,&observed,8,0,0)==0 && observed==mask);
+        SYS(135,1,&mask,0,8,0,0);
+        quit(2);
+    }
+    int status=0;
+    CHECK(SYS(260,pid,&status,0,0,0,0)==pid && (status&127)==10);
+    CHECK(SYS(135,2,&original,0,8,0,0)==0);
+    SAY("RV thread state passed\n");
+}
+
+// Consecutive first writes cross both page and trap-window boundaries.
+// The faulting store must replay exactly. Its input registers must survive.
+static void zero_stores(void) {
+    enum { PAGES = 640, PAGE = 4096 };
+    i64 r = SYS(222,0,PAGES*PAGE,3,0x22,-1,0);
+    CHECK(r > 0);
+    volatile i64 *p = (volatile i64 *)r;
+    for (int n=0; n<2; ++n) {
+        for (i64 i=0; i<PAGES; ++i) {
+            i64 index = n ? PAGES-i-1 : i;
+            register i64 value asm("a0") = 0x123400L + index;
+            register i64 addr asm("a1") = r + index*PAGE;
+            asm volatile("sd %0, 0(%1)" : "+r"(value), "+r"(addr) : : "memory");
+            CHECK(value == 0x123400L + index && addr == r + index*PAGE);
+        }
+        for (i64 i=0; i<PAGES; ++i) {
+            CHECK(p[i*PAGE/8] == 0x123400L+i);
+            CHECK(p[i*PAGE/8+1] == 0);
+        }
+        CHECK(SYS(233,r,PAGES*PAGE,4,0,0,0) == 0);
+        for (i64 i=0; i<PAGES; ++i) CHECK(!p[i*PAGE/8]);
+    }
+    CHECK(SYS(215,r,PAGES*PAGE,0,0,0,0) == 0);
+    // Read-only zero pages must never gain write permission on a retry.
+    // The adjacent writable page arms the same sequence of user stores.
+    for (int prot=0; prot<=1; ++prot) {
+        i64 q=SYS(222,0,8192,3,0x22,-1,0);
+        CHECK(q>0 && SYS(226,q+4096,4096,prot,0,0,0)==0);
+        i64 child=SYS(220,17,0,0,0,0,0);
+        CHECK(child>=0);
+        if (!child) {
+            *(volatile unsigned char *)q=5;
+            *(volatile unsigned char *)(q+4096)=7;
+            quit(3);
+        }
+        int status=0;
+        CHECK(SYS(260,child,&status,0,0,0,0)==child && (status&127)==11);
+        CHECK(SYS(226,q+4096,4096,3,0,0,0)==0);
+        CHECK(!*(volatile unsigned char *)q && !*(volatile unsigned char *)(q+4096));
+        CHECK(SYS(215,q,8192,0,0,0,0)==0);
+    }
+    SAY("RV private stores passed\n");
+}
+
+// MADV_DONTNEED must reset only the selected private pages, even when
+// fork shares their frames and the interval straddles an Sv39 leaf table.
+static void discard_private(void) {
+    enum { PAGE = 4096, SIZE = 6 << 20 };
+    i64 base = SYS(222,0,SIZE,3,0x22,-1,0);
+    CHECK(base > 0);
+    i64 edge = (base + (4L << 20)) & ~((2L << 20) - 1);
+    volatile char *p = (volatile char *)edge;
+    for (int j=-3; j<=2; ++j) p[j*PAGE] = 10+j;
+    CHECK(SYS(226,edge-PAGE,PAGE,1,0,0,0) == 0);
+    CHECK(SYS(226,edge,PAGE,0,0,0,0) == 0);
+    i64 child = SYS(220,17,0,0,0,0,0);
+    CHECK(child >= 0);
+    if (!child) {
+        for (int j=0; j<2; ++j) {
+            CHECK(SYS(233,edge-2*PAGE,4*PAGE,4,0,0,0) == 0);
+            CHECK(p[-3*PAGE] == 7 && p[2*PAGE] == 12);
+            CHECK(!p[-2*PAGE] && !p[-PAGE] && !p[PAGE]);
+            CHECK(SYS(113,1,edge-PAGE,0,0,0,0) == -14);
+            CHECK(SYS(113,1,edge,0,0,0,0) == -14);
+            p[PAGE] = 42;
+        }
+        CHECK(SYS(226,edge-PAGE,2*PAGE,3,0,0,0) == 0);
+        CHECK(!p[-PAGE] && !p[0]);
+        p[0] = 17;
+        CHECK(!p[-PAGE] && p[PAGE] == 42);
+        quit(0);
+    }
+    int status;
+    CHECK(SYS(260,child,&status,0,0,0,0) == child && !status);
+    CHECK(SYS(226,edge-PAGE,2*PAGE,3,0,0,0) == 0);
+    for (int j=-3; j<=2; ++j) CHECK(p[j*PAGE] == 10+j);
+    CHECK(SYS(215,base,SIZE,0,0,0,0) == 0);
+    SAY("RV private discard passed\n");
+}
+
 // A large writable reservation spans many leaf tables. Exercise both ends,
 // a leaf boundary, a hole, and fresh zeroes after reuse.
 static void wide_private(void) {
@@ -445,6 +564,52 @@ static void file_buffers(void) {
     CHECK(SYS(63,dup,map+8190,4,0,0,0)==2);
     CHECK(SYS(63,fd,map+8192,2,0,0,0)==-14);
     CHECK(SYS(62,fd,0,1,0,0,0)==10);
+    // Preserve the shared seek position over scalar and vectored requests.
+    unsigned char src[8] = { 3, 5, 7, 11, 13, 17, 19, 23 }, dst[8];
+    i64 put[4] = { (i64)src,3,(i64)(src+3),5 };
+    i64 get[4] = { (i64)dst,5,(i64)(dst+5),3 };
+    for (i64 n=0; n<40; ++n) {
+        src[0] = (unsigned char)n;
+        CHECK(SYS(68,fd,src,8,4093,0,0)==8);
+        CHECK(SYS(69,dup,get,2,4093,0,0)==8);
+        for (int k=0;k<8;k++) CHECK(src[k]==dst[k]);
+        src[1] = (unsigned char)(n+9);
+        CHECK(SYS(70,dup,put,2,8189,0,0)==8);
+        CHECK(SYS(67,fd,dst,8,8189,0,0)==8);
+        for (int k=0;k<8;k++) CHECK(src[k]==dst[k]);
+    }
+    CHECK(SYS(67,fd,dst,8,-1,0,0)==-22);
+    CHECK(SYS(62,dup,0,1,0,0,0)==10);
+    CHECK(SYS(62,fd,4093,0,0,0,0)==4093);
+    CHECK(SYS(65,dup,get,2,0,0,0)==8);
+    // Guard bytes, aligned blocks, unaligned edges and a final byte
+    // immediately before a PROT_NONE page.
+    unsigned char *block = (void *)(map+4096);
+    for (int i=0; i<4096; ++i) block[i]=(i*37+3)&255;
+    CHECK(SYS(68,fd,block,4096,0,0,0)==4096);
+    for (int n=1; n<=136; ++n) {
+        int start=4096-n;
+        block[start-1]=0xa7;
+        for (int i=start; i<4096; ++i) block[i]=0xcc;
+        CHECK(SYS(67,dup,block+start,n,start,0,0)==n);
+        CHECK(block[start-1]==0xa7);
+        for (int i=start; i<4096; ++i) CHECK(block[i]==((i*37+3)&255));
+    }
+    for (int i=0; i<4096; ++i) block[i]=0;
+    CHECK(SYS(67,dup,block,4096,0,0,0)==4096);
+    for (int i=0; i<4096; ++i) CHECK(block[i]==((i*37+3)&255));
+    // The preflight covers every page, including a fault at the very end.
+    unsigned char *wide=(void *)map;
+    for (int k=0;k<8192;k++) wide[k]=(k*5+21)&255;
+    for (int i=0;i<37;i++) {
+        CHECK(SYS(68,fd,map,8192,0,0,0)==8192);
+        wide[0]=wide[4095]=wide[4096]=wide[8191]=0;
+        CHECK(SYS(67,dup,map,8192,0,0,0)==8192);
+        CHECK(wide[0]==21 && wide[4095]==16 && wide[4096]==21 && wide[8191]==16);
+    }
+    CHECK(SYS(67,dup,map,8193,0,0,0)==8192);
+    for (int k=0;k<8192;k++) CHECK(wide[k]==((k*5+21)&255));
+    CHECK(SYS(62,fd,0,1,0,0,0)==4101);
     CHECK(SYS(215,map,12288,0,0,0,0)==0);
     CHECK(SYS(57,dup,0,0,0,0,0)==0);
     CHECK(SYS(57,fd,0,0,0,0,0)==0);
@@ -462,6 +627,9 @@ void _start(void) {
 #ifdef __riscv
     file_buffers();
     wide_private();
+    discard_private();
+    zero_stores();
+    thread_state();
 #endif
     guarded_stacks();
     vm_range();

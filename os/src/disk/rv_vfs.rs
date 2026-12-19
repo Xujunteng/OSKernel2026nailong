@@ -185,6 +185,10 @@ pub(crate) fn discard_file_waiters() {
     POLL_WAITERS.clear();
 }
 
+pub(crate) fn memory_accounting_active() -> bool {
+    FILES.exclusive_access().cgroup_memory_active()
+}
+
 pub(crate) fn sync_current_memcg() {
     let mut files = FILES.exclusive_access();
     if !files.cgroup_memory_active() {
@@ -871,7 +875,13 @@ fn sample_vfs_time(refresh: bool) -> Option<u64> {
     let base_ticks = BASE_TICKS.load(Ordering::Relaxed);
     let resync = (hz / 20).max(1);
     if base_ns != 0 && now_ticks >= base_ticks && now_ticks - base_ticks < resync {
-        let delta_ns = ((now_ticks - base_ticks) as u128 * 1_000_000_000 / hz as u128) as u64;
+        // The resync interval is 50 ms. Use native division for short
+        // deltas without sacrificing precision on high-frequency clocks.
+        let ticks = (now_ticks - base_ticks) as u64;
+        let delta_ns = match ticks.checked_mul(1_000_000_000) {
+            Some(scaled) => scaled / hz as u64,
+            None => (ticks as u128 * 1_000_000_000 / hz as u128) as u64,
+        };
         let est = base_ns.saturating_add(delta_ns);
         let last = LAST_NS.load(Ordering::Relaxed);
         let ns = est.max(last);
@@ -889,12 +899,12 @@ fn sample_vfs_time(refresh: bool) -> Option<u64> {
 
 // The supervisor window has RAM only. Fall back before touching the file
 // if the timestamp needs a hardware RTC sample or a buffer needs a fault.
-pub(crate) fn resident_ram_io(op: usize, fd: usize, ptr: usize, len: usize) -> Option<usize> {
+pub(crate) fn resident_ram_io(op: usize, args: [usize; 6]) -> Option<usize> {
     let timestamp = || {
         let now = sample_vfs_time(false)?;
         Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
     };
-    with_process_files(|files| files.resident_ram::<UserMemory>(op, fd, ptr, len, timestamp))
+    with_process_files(|files| files.resident_ram::<UserMemory>(op, args, timestamp))
         .unwrap_or_else(|errno| Some(errno as usize))
 }
 

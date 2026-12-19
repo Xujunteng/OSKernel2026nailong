@@ -10306,7 +10306,7 @@ fn fanotify_resident_ram_checks_read_and_pread_before_copy() {
                 assert!(!f.resident_device_io(fd, &mut [0; 2], false));
                 // Includes a denied read after the final mark disappeared.
                 assert_eq!(
-                    f.resident_ram::<Reader>(63, fd, 81, 2, || Some((42, 0))),
+                    f.resident_ram::<Reader>(id, [fd, 81, 2, 3, 0, 0], || Some((42, 0))),
                     Ok(None)
                 );
                 assert_eq!(SOURCE.get(), None);
@@ -10333,7 +10333,7 @@ fn fanotify_resident_ram_checks_read_and_pread_before_copy() {
                 assert!(!f.resident_device_io(fd, &mut [0; 2], false));
                 // Includes a denied read after the final mark disappeared.
                 assert_eq!(
-                    f.resident_ram::<Reader>(63, fd, 81, 2, || Some((42, 0))),
+                    f.resident_ram::<Reader>(id, [fd, 81, 2, 3, 0, 0], || Some((42, 0))),
                     Ok(None)
                 );
                 assert_eq!(SOURCE.get(), None);
@@ -11123,14 +11123,13 @@ fn stage4_dnotify_registration_events_and_lifecycle() {
         ),
         0
     );
-    assert_eq!(
-        files.resident_ram::<ResidentUser>(64, ffd, 192, 5, || Some((42, 0))),
-        Ok(None)
-    );
-    assert_eq!(
-        files.resident_ram::<ResidentUser>(63, ffd, 224, 5, || Some((42, 0))),
-        Ok(None)
-    );
+    for op in 63..=70 {
+        let ptr = if op % 2 == 0 { 192 } else { 224 };
+        assert_eq!(
+            files.resident_ram::<ResidentUser>(op, [ffd, ptr, 5, 1, 0, 0], || panic!("watched fd")),
+            Ok(None)
+        );
+    }
     assert!(files.take_pending_signal().is_none());
     assert_eq!(call!(64, [ffd, 192, 5, 0, 0, 0]), 5);
     assert_eq!(files.take_pending_signal().unwrap().si_fd, Some(pfd as i32));
@@ -12340,25 +12339,25 @@ fn inline_memory_devices_preserve_access_mode_and_eof() {
     let no_rtc = || panic!("memory devices must not sample the RTC");
     for (fd, op) in [(3, 64), (4, 63), (5, 63), (7, 63), (999, 64), (3, 66)] {
         assert_eq!(
-            files.resident_ram::<ResidentUser>(op, fd, 128, 5, no_rtc),
+            files.resident_ram::<ResidentUser>(op, [fd, 128, 5, 0, 0, 0], no_rtc),
             Ok(None)
         );
     }
     HostUser::store(128, &[0x71; 7]).unwrap();
     assert_eq!(
-        files.resident_ram::<ResidentUser>(64, 4, 129, 5, no_rtc),
+        files.resident_ram::<ResidentUser>(64, [4, 129, 5, 0, 0, 0], no_rtc),
         Ok(Some(5))
     );
     assert_eq!(
-        files.resident_ram::<ResidentUser>(63, 3, 1023, 5, no_rtc),
+        files.resident_ram::<ResidentUser>(63, [3, 1023, 5, 0, 0, 0], no_rtc),
         Ok(None)
     );
     assert_eq!(
-        files.resident_ram::<ResidentUser>(64, 4, 1023, 5, no_rtc),
+        files.resident_ram::<ResidentUser>(64, [4, 1023, 5, 0, 0, 0], no_rtc),
         Ok(None)
     );
     assert_eq!(
-        files.resident_ram::<ResidentUser>(63, 3, 129, 5, no_rtc),
+        files.resident_ram::<ResidentUser>(63, [3, 129, 5, 0, 0, 0], no_rtc),
         Ok(Some(5))
     );
     let mut result = [0; 7];
@@ -13352,55 +13351,89 @@ fn resident_ram_vector_snapshot_partial_faults_and_atime() {
     for (addr, n) in [(1023, 2), (65, 15), (65, usize::MAX), (usize::MAX, 1)] {
         entry(2, addr, n);
         assert_eq!(
-            f.resident_ram::<ResidentUser>(66, 3, 256, 3, || Some((10, 0))),
+            f.resident_ram::<ResidentUser>(66, [3, 256, 3, 0, 0, 0], || Some((10, 0))),
             Ok(None)
         );
         assert_eq!(call!(62, [4, 0, 2, 0, 0, 0]), 0);
     }
     entry(2, 66, 2);
     assert_eq!(
-        f.resident_ram::<ResidentUser>(66, 3, 256, 3, || Some((10, 0))),
+        f.resident_ram::<ResidentUser>(66, [3, 256, 3, 0, 0, 0], || Some((10, 0))),
         Ok(Some(4))
     );
     assert_eq!(call!(62, [4, 0, 1, 0, 0, 0]), 4);
     assert_eq!(call!(62, [3, 0, 0, 0, 0, 0]), 0);
     assert_eq!(
-        f.resident_ram::<ResidentUser>(63, 4, 1023, 4, || Some((20, 0))),
+        f.resident_ram::<ResidentUser>(63, [4, 1023, 4, 0, 0, 0], || Some((20, 0))),
         Ok(None)
     );
     assert_eq!(
-        f.resident_ram::<ResidentUser>(63, 3, 128, 2, || Some((20, 0))),
+        f.resident_ram::<ResidentUser>(63, [3, 128, 2, 0, 0, 0], || Some((20, 0))),
         Ok(Some(2))
     );
     assert_eq!(
-        f.resident_ram::<ResidentUser>(63, 4, 130, 5, || Some((21, 0))),
+        f.resident_ram::<ResidentUser>(63, [4, 130, 5, 0, 0, 0], || Some((21, 0))),
         Ok(Some(2))
     );
     assert_eq!(
-        f.resident_ram::<ResidentUser>(63, 4, 132, 1, || Some((22, 0))),
+        f.resident_ram::<ResidentUser>(63, [4, 132, 1, 0, 0, 0], || Some((22, 0))),
         Ok(Some(0))
     );
     USER.with_borrow(|b| assert_eq!(&b[128..132], b"abcd"));
     assert_eq!(call!(80, [4, 512, 0, 0, 0, 0]), 0);
     assert!(user_word(584) >= 20);
     assert_eq!(user_word(600), 10);
+
+    // Offsets belong to the positioned request, never to the dup pair.
+    let mut io =
+        |op, p, n, off| f.resident_ram::<ResidentUser>(op, [3, p, n, off, 0, 0], || Some((22, 1)));
+    assert_eq!(io(67, 128, 2, usize::MAX), Ok(None));
+    assert_eq!(io(68, 64, 4, 13), Ok(None)); // RLIMIT_FSIZE
+    assert_eq!(io(68, 64, 4, 4), Ok(Some(4)));
+    assert_eq!(io(67, 132, 6, 5), Ok(Some(3)));
+    USER.with_borrow(|b| assert_eq!(&b[132..135], b"bcd"));
+    entry(0, 64, 2);
+    entry(1, 66, 2);
+    assert_eq!(io(70, 256, 2, 8), Ok(Some(4)));
+    // The first read overwrites the address of the second iovec.
+    entry(0, 272, 2);
+    entry(1, 144, 3);
+    assert_eq!(io(69, 256, 2, 8), Ok(Some(4)));
+    USER.with_borrow(|b| {
+        assert_eq!(&b[272..274], b"ab");
+        assert_eq!(&b[144..146], b"cd");
+    });
+    entry(0, 148, 2);
+    entry(1, 1023, 3);
+    HostUser::store(148, b"XX").unwrap();
+    assert_eq!(io(65, 256, 2, 0), Ok(None));
+    USER.with_borrow(|b| assert_eq!(&b[148..150], b"XX"));
+    assert_eq!(call!(62, [4, 0, 1, 0, 0, 0]), 4);
+    entry(1, 150, 2);
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(65, [4, 256, 2, 0, 0, 0], || Some((22, 2))),
+        Ok(Some(4))
+    );
+    USER.with_borrow(|b| assert_eq!(&b[148..152], b"abcd"));
+    assert_eq!(call!(62, [3, 0, 1, 0, 0, 0]), 8);
+    assert_eq!(call!(62, [4, 4, 0, 0, 0, 0]), 4);
     assert_eq!(call!(56, [cwd, 16, 0o2001, 0, 0, 0]), 5);
     assert_eq!(
-        f.resident_ram::<ResidentUser>(66, 5, 256, 3, || Some((23, 0))),
+        f.resident_ram::<ResidentUser>(66, [5, 256, 3, 0, 0, 0], || Some((23, 0))),
         Ok(None)
     );
     assert_eq!(
-        f.resident_ram::<ResidentUser>(63, 5, 128, 2, || Some((23, 0))),
+        f.resident_ram::<ResidentUser>(63, [5, 128, 2, 0, 0, 0], || Some((23, 0))),
         Ok(None)
     );
     assert_eq!(call!(26, [0, 0, 0, 0, 0, 0]), 6);
     assert_eq!(call!(27, [6, 16, 3, 0, 0, 0]), 1);
     assert_eq!(
-        f.resident_ram::<ResidentUser>(63, 4, 128, 2, || Some((24, 0))),
+        f.resident_ram::<ResidentUser>(63, [4, 128, 2, 0, 0, 0], || Some((24, 0))),
         Ok(None)
     );
     assert_eq!(
-        f.resident_ram::<ResidentUser>(66, 3, 256, 3, || Some((24, 0))),
+        f.resident_ram::<ResidentUser>(66, [3, 256, 3, 0, 0, 0], || Some((24, 0))),
         Ok(None)
     );
     assert_eq!(call!(62, [4, 0, 1, 0, 0, 0]), 4);

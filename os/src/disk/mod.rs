@@ -12,6 +12,8 @@ mod rv_vfs;
 pub(crate) use rv_vfs::{begin_scratch, take_scratch};
 mod sector_cache;
 #[cfg(feature = "disk-suite")]
+pub(crate) use rv_vfs::memory_accounting_active;
+#[cfg(feature = "disk-suite")]
 #[path = "../../../common/linux_syslog.rs"]
 pub(crate) mod syslog;
 #[cfg(feature = "disk-suite")]
@@ -30,7 +32,7 @@ pub(crate) use vfs::memory::MemoryPages;
 #[cfg(feature = "disk-suite")]
 pub(crate) use vfs::{
     ExecIdentity, FileIdentity, FileInvalidation, FilePage, FileState, MAX_FDS, MAX_FILE_TABLES,
-    MapObject, PROC_PID_MAX, ProcMaps, ProcStat,
+    MapObject, PROC_PID_MAX, ProcMaps, ProcStat, RESIDENT_FILE_BYTES,
 };
 
 use crate::sync::UPSafeCell;

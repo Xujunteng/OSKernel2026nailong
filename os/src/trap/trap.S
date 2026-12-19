@@ -28,8 +28,8 @@ __alltraps:
     sd t2, 7*8(sp)
     sd a0, 10*8(sp)
     sd a1, 11*8(sp)
-    # Kernel-armed identity or resident calls only. Interrupts and faults
-    # always enter the full handler, even when a batch has calls left.
+    # Only the resident root can also retry a first write into a zero
+    # leaf. Interrupts and all other faults always take the full handler.
     rdtime a0
     li a1, 0
     ld t0, 72*8(sp)
@@ -38,7 +38,12 @@ __alltraps:
     bgeu a0, t1, .Lfull_trap
     csrr t1, scause
     li t2, 8
+    beq t1, t2, .Lcheck_interrupts
+    li t2, 15
     bne t1, t2, .Lfull_trap
+    ld t1, 70*8(sp)
+    bnez t1, .Lfull_trap
+.Lcheck_interrupts:
     csrr t1, sip
     csrr t2, sie
     and t1, t1, t2
@@ -117,14 +122,23 @@ __alltraps:
     mv t0, a0
     mv a0, s1
     beqz t0, .Lswitch_root
+    li t1, 2
+    beq t0, t1, .Lretry_store
     # A successful copyout might have modified executable user bytes.
     fence.i
-    ld t0, 72*8(sp)
-    addi t0, t0, -1
-    sd t0, 72*8(sp)
     ld t0, 33*8(sp)
     addi t0, t0, 4
     sd t0, 33*8(sp)
+    j .Lcharge
+.Lretry_store:
+    # The Sv39 root and all non-leaf entries are unchanged. Publish the
+    # new private leaf before retrying the exact same user instruction.
+    csrr t0, stval
+    sfence.vma t0, zero
+.Lcharge:
+    ld t0, 72*8(sp)
+    addi t0, t0, -1
+    sd t0, 72*8(sp)
     ld t0, 73*8(sp)
     rdtime t1
     sub t1, t1, a0

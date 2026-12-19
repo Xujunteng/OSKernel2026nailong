@@ -65,7 +65,10 @@ probe() {
         grep -Fxq 'LA high anonymous mapping passed' "$dir/serial"
     else
         grep -Fxq 'RV file buffers passed' "$dir/serial"
+        grep -Fxq 'RV thread state passed' "$dir/serial"
+        grep -Fxq 'RV private stores passed' "$dir/serial"
         grep -Fxq 'RV wide private mapping passed' "$dir/serial"
+        grep -Fxq 'RV private discard passed' "$dir/serial"
     fi
     grep -Fxq '[contest] finished /memory_testcode.sh: exit 0' "$dir/serial"
 }

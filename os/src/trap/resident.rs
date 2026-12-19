@@ -2,7 +2,8 @@
 //! Single-hart, nonblocking calls with the user page table still active.
 //! A transient root shares the user's subtrees and the kernel's S-only
 //! identity map for RAM. No device map or kernel-stack mapping is imported.
-//! Never mutate either original root. A colliding ELF uses normal traps.
+//! Neither original root is edited. A first store may materialize an
+//! eligible shared zero leaf. A colliding ELF uses normal traps.
 use super::context::TrapContext;
 use crate::mm::{self, UserAccess};
 use core::ptr::addr_of_mut;
@@ -56,10 +57,25 @@ fn attempt(regs: &[usize; 32]) -> Option<usize> {
     let args = regs[10..16].try_into().unwrap();
     let [a, b, c, _, _, _] = args;
     match regs[17] {
-        op @ (63 | 64 | 66) => crate::disk::resident_ram_io(op, a, b, c),
+        op @ 63..=70 => crate::disk::resident_ram_io(op, args),
         72 => crate::disk::resident_select(args),
         79 if args[3] == 0x1000 => crate::disk::resident_stat(a, Some(b), c),
         80 => crate::disk::resident_stat(a, None, b),
+        // set_robust_list records the user address and checks only its
+        // declared size. Dereferences remain in the normal exit path.
+        99 => Some(crate::task::disk_suite::robust::set(a, b) as usize),
+        135 if args[3] == 8 => {
+            // prepare_batch excludes even blocked pending signals. There
+            // are no senders, waits or timeouts inside this single-hart
+            // window. Use the ordinary mask change, including aliased sets.
+            let token = crate::task::current_user_token();
+            if (b != 0 && !resident(token, b, 8, UserAccess::Read))
+                || (c != 0 && !resident(token, c, 8, UserAccess::Write))
+            {
+                return None;
+            }
+            Some(crate::task::disk_suite::child_signal::sigprocmask(args) as usize)
+        }
         113 if matches!(a as i32, 1 | 4 | 7) => {
             if !resident(crate::task::current_user_token(), b, 16, UserAccess::Write) {
                 return None;
@@ -81,6 +97,15 @@ fn attempt(regs: &[usize; 32]) -> Option<usize> {
 
 extern "C" fn handle(cx: &mut TrapContext) -> usize {
     super::set_kernel_trap_entry();
+    // The assembly admits just user ecalls and store page faults here.
+    // A handled fault retries the faulting instruction with *all* user
+    // registers intact, including a0. It does not advance the saved PC.
+    if matches!(super::scause::read().cause(), super::Trap::Exception(15)) {
+        let resolved = !crate::disk::memory_accounting_active()
+            && mm::inline_zero_store(crate::task::current_user_token(), super::stval::read());
+        super::set_user_trap_entry();
+        return if resolved { 2 } else { 0 };
+    }
     let result = attempt(&cx.x);
     super::set_user_trap_entry();
     if let Some(value) = result {

@@ -254,6 +254,10 @@ pub(crate) const PROC_PID_MAX: usize = 1 << 22;
 const UNBOUND_PID: usize = usize::MAX;
 const MAX_PATH: usize = 4096;
 const IO_BYTES: usize = 4096;
+// Bound work between interrupt/deadline checks. RAM I/O transfers straight
+// to or from the validated buffer and never enlarges the scratch array.
+#[cfg(any(target_arch = "riscv64", test))]
+pub(crate) const RESIDENT_FILE_BYTES: usize = 4 * IO_BYTES;
 const MAX_RW_COUNT: usize = 0x7fff_f000;
 const POLLIN: u16 = 0x001;
 const POLLOUT: u16 = 0x004;
@@ -5397,9 +5401,7 @@ impl FileState {
     pub(crate) fn resident_ram<U: User>(
         &mut self,
         op: usize,
-        fd: usize,
-        ptr: usize,
-        len: usize,
+        [fd, ptr, len, offset, ..]: [usize; 6],
         timestamp: impl FnOnce() -> Option<(i64, u32)>,
     ) -> Result<Option<usize>> {
         let Ok((slot, file)) = self.open_file(fd) else {
@@ -5429,7 +5431,7 @@ impl FileState {
         if len == 0
             || !file.regular_seek
             || inode < FIRST_INODE
-            || file.flags & O_PATH != 0
+            || file.flags & (O_PATH | O_ASYNC | O_DIRECT | O_SYNC) != 0
             || self.is_cgroup(inode)
             || !self.mapping_refs.is_empty()
             || self.inotifies.has_watches()
@@ -5438,66 +5440,99 @@ impl FileState {
         {
             return Ok(None);
         }
-        let Some(now) = timestamp() else {
+        let write = matches!(op, 64 | 66 | 68 | 70);
+        let vectored = matches!(op, 65 | 66 | 69 | 70);
+        let positioned = op >= 67;
+        if !(63..=70).contains(&op)
+            || (positioned && (offset as i64) < 0)
+            || (write && (file.flags & 3 == 0 || file.flags & O_APPEND != 0))
+            || (!write && file.flags & 3 == 1)
+        {
             return Ok(None);
+        }
+        // A read may overwrite its own iovec array. Keep one raw snapshot
+        // for both passes; the scalar path needs no vector storage at all.
+        let mut snapshot;
+        let entries: &[[u8; 16]] = if vectored {
+            if len > 8 || !U::independent_ram_buffer(ptr, len * 16, false) {
+                return Ok(None);
+            }
+            snapshot = [[0u8; 16]; 8];
+            U::load(ptr, snapshot[..len].as_flattened_mut())?;
+            &snapshot[..len]
+        } else {
+            &[]
         };
-        if op == 63 {
-            if file.flags & 3 == 1 || len > IO_BYTES || !U::independent_ram_buffer(ptr, len, true) {
-                return Ok(None);
-            }
-            let Some(moved) = self
-                .ram
-                .borrow()
-                .read_user::<U>(inode, file.offset, ptr, len)?
-            else {
-                return Ok(None);
-            };
-            self.file_accessed_at(file, inode, false, || Some(now));
-            self.files[slot].as_mut().unwrap().offset += moved as u64;
-            return Ok(Some(moved));
-        }
-        if file.flags & 3 == 0 || file.flags & O_APPEND != 0 {
-            return Ok(None);
-        }
-        if op == 64 {
-            if len > IO_BYTES || !U::independent_ram_buffer(ptr, len, false) {
-                return Ok(None);
-            }
-            return self.try_ram_write_at::<U>(fd, ptr, len, || Some(now));
-        }
-        if op != 66 || len > 8 || !U::independent_ram_buffer(ptr, len * 16, false) {
-            return Ok(None);
-        }
-        // Snapshot every vector first. Preserve the ordinary vector path
-        // for faults, limits, and requests larger than one block in total.
-        let mut snapshot = [[0u8; 16]; 8];
-        let entries = &mut snapshot[..len];
-        U::load(ptr, entries.as_flattened_mut())?;
+        let parts = entries
+            .iter()
+            .map(iovec)
+            .chain((!vectored).then_some((ptr, len)));
         let mut total = 0;
-        for (base, part) in entries.iter().map(iovec) {
-            if part > IO_BYTES - total
-                || (part != 0 && !U::independent_ram_buffer(base, part, false))
+        for (base, part) in parts.clone() {
+            if part > RESIDENT_FILE_BYTES - total
+                || (part != 0 && !U::independent_ram_buffer(base, part, !write))
             {
                 return Ok(None);
             }
             total += part;
         }
-        if total == 0 || total as u64 > (U::fsize_limit() as u64).saturating_sub(file.offset) {
+        let start = if positioned {
+            offset as u64
+        } else {
+            file.offset
+        };
+        if total == 0
+            || (write
+                && total as u64
+                    > (U::fsize_limit() as u64)
+                        .min(i64::MAX as u64)
+                        .saturating_sub(start))
+        {
             return Ok(None);
         }
+        let Some(now) = timestamp() else {
+            return Ok(None);
+        };
+        if write {
+            self.check_mount_write(file.mount)?;
+            self.check_tmpfs_writable(inode)?;
+        }
         let mut done = 0;
-        for (base, part) in entries.iter().map(iovec).filter(|&(_, size)| size != 0) {
-            match self.try_ram_write_at::<U>(fd, base, part, || Some(now)) {
+        for (base, part) in parts {
+            if part == 0 {
+                continue;
+            }
+            let pos = start + done as u64;
+            let result = if write {
+                // write_user itself checks seals (including growth), the
+                // immutable bit, mapping references and allocation limits.
+                self.ram
+                    .borrow_mut()
+                    .write_user::<U>(inode, pos, base, part)
+            } else {
+                self.ram.borrow().read_user::<U>(inode, pos, base, part)
+            };
+            match result {
                 Ok(Some(n)) => {
                     done += n;
                     if n != part {
                         break;
                     }
                 }
-                // Never retry a committed prefix through the full dispatcher.
+                // No fallback may replay a prefix or advance a shared cursor twice.
                 other if done == 0 => return other,
                 _ => break,
             }
+        }
+        if !write {
+            self.file_accessed_at(file, inode, false, || Some(now));
+        } else if done != 0 {
+            self.ram
+                .borrow_mut()
+                .touch_times(inode, true, true, Some(now));
+        }
+        if !positioned && done != 0 {
+            self.files[slot].as_mut().unwrap().offset = start + done as u64;
         }
         Ok(Some(done))
     }

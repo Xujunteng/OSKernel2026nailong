@@ -135,7 +135,7 @@ pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) ->
                         stval,
                         access,
                     ) {
-                        trap_return();
+                        resume_user(access == 2);
                     }
                 }
                 access.map(|access| {
@@ -194,20 +194,24 @@ pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) ->
 /// another trap. Recompute it *after* rescheduling and signal delivery.
 /// Never take an answer from a user register or a saved signal frame.
 #[cfg(feature = "disk-suite")]
-fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize) -> usize {
+fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize, retry_store: bool) -> usize {
     let inner = task.inner_exclusive_access();
     let cx = inner.get_trap_cx();
     cx.remaining = 0;
     cx.system_ticks = 0;
     let query = cx.x[17];
-    // Use the last result only as an arming hint. Large stream transfers,
+    // A resolved store or a prior result is only a hint. Large transfers,
     // EOF and failed calls don't justify copying a root page for the next
     // ecall. The handler rechecks the actual operation and all arguments.
-    let window = match query {
-        63 | 64 | 66 => (1..=crate::config::PAGE_SIZE).contains(&cx.x[10]),
-        72 | 79 | 80 | 113 | 134 => true,
-        _ => false,
-    };
+    let window = retry_store
+        || match query {
+            63..=70 => (1..=crate::disk::RESIDENT_FILE_BYTES).contains(&cx.x[10]),
+            72 | 79 | 80 | 113 | 134 | 135 => true,
+            // Thread startup and hand-off often lead directly to signal mask
+            // or robust-list registration. This hint never answers a syscall.
+            98 | 99 | 220 | 226 | 435 => (cx.x[10] as isize) >= 0,
+            _ => false,
+        };
     if !(window || matches!(query, 172 | 173 | 178))
         || !inner.signals.can_batch_queries()
         || !crate::task::disk_suite::itimer::can_batch_queries()
@@ -242,6 +246,10 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize) -> usize {
 /// set the reg a0 = trap_cx_ptr, reg a1 = phy addr of usr page table,
 /// finally, jump to new addr of __restore asm function
 pub fn trap_return() -> ! {
+    resume_user(false)
+}
+
+fn resume_user(_retry_store: bool) -> ! {
     #[cfg(all(feature = "timer-platform", not(feature = "disk-suite")))]
     {
         crate::timer::verify_sleep_once();
@@ -258,7 +266,7 @@ pub fn trap_return() -> ! {
         let task = current_task().expect("return to a user task");
         let user = task.inner_exclusive_access().get_user_token();
         #[cfg(feature = "disk-suite")]
-        let user = prepare_batch(&task, user);
+        let user = prepare_batch(&task, user, _retry_store);
         let inner = task.inner_exclusive_access();
         #[cfg(feature = "disk-suite")]
         let mut inner = inner;

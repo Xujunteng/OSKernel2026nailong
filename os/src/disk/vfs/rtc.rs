@@ -71,7 +71,7 @@ impl FileState {
         if !file.device.is_some_and(is_memory_device)
             || file.flags & (O_PATH | O_ASYNC | O_DIRECT | O_SYNC) != 0
             || self.inotifies.has_watches()
-            || self.fanotifies.has_marks()
+            || self.fanotifies.guards_access()
             || self.dnotifies.has_watches()
         {
             return false;

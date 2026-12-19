@@ -1039,17 +1039,10 @@ impl GuestVm {
                 {
                     return Err(-22); // No reload source for the ELF image.
                 }
-                for addr in range.clone().step_by(PAGE) {
-                    let vpn = VirtAddr::from(addr).floor();
-                    if table.private_resident(vpn) {
-                        let prot = self
-                            .layout
-                            .page_prot(addr)
-                            .unwrap_or_else(|| super::memory_set::image_prot(table, addr));
-                        table.unmap_private(vpn);
-                        table.map_private_zero(vpn, prot);
-                    }
-                }
+                table.discard_private_range(
+                    VirtAddr::from(range.start).floor(),
+                    VirtAddr::from(range.end).floor(),
+                );
                 for entry in self
                     .pages
                     .entries
