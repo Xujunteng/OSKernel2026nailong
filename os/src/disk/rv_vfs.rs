@@ -1010,6 +1010,15 @@ fn small_io(
     }
 }
 
+// One hart. Start a new window after any slow call, fault or dispatch,
+// before the first bounded series of resident syscalls.
+static PATH_WINDOW: UPSafeCell<super::vfs::PathWindow> =
+    unsafe { UPSafeCell::new(super::vfs::PathWindow::new()) };
+
+pub(crate) fn start_path_window() {
+    PATH_WINDOW.exclusive_access().clear();
+}
+
 pub(crate) fn resident_fs(token: usize, op: usize, args: [usize; 6]) -> Option<usize> {
     if op == 57 {
         return selected(|files| files.resident_close(args[0]));
@@ -1027,8 +1036,11 @@ pub(crate) fn resident_fs(token: usize, op: usize, args: [usize; 6]) -> Option<u
     let path = core::str::from_utf8(&bytes[..end]).ok()?;
     let now = sample_vfs_time(false)?;
     let timestamp = ((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32);
-    with_process_files(|files| Ok(files.resident_path::<UserMemory>(op, args, path, timestamp)))
-        .ok()?
+    with_process_files(|files| {
+        let mut window = PATH_WINDOW.exclusive_access();
+        Ok(files.resident_path::<UserMemory>(&mut window, op, args, path, timestamp))
+    })
+    .ok()?
 }
 
 pub(crate) fn resident_io(token: usize, op: usize, args: [usize; 6]) -> Option<usize> {

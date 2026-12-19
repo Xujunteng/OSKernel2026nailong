@@ -2002,6 +2002,7 @@ pub(super) fn run(
             deadline = deadline.min(entered_at.saturating_add(delay));
         }
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
+        let mut paths = crate::vfs::PathWindow::new();
         let event = unsafe {
             trap::resume_until(
                 space,
@@ -2039,6 +2040,7 @@ pub(super) fn run(
                             let end = bytes[..n].iter().position(|&b| b == 0)?;
                             let path = core::str::from_utf8(&bytes[..end]).ok()?;
                             fs.descriptors.resident_path::<UserMemory>(
+                                &mut paths,
                                 op,
                                 args,
                                 path,

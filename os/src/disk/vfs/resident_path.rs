@@ -1,9 +1,68 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Nonblocking namespace operations for the single-hart supervisor window.
-//! Only the immutable lower cache may survive a call. Rewalk live RAM
-//! dentries and recheck credentials, permissions, mounts and fd limits.
+//! An optional parent shortcut is limited to one nonpreemptible entry, with
+//! fixed credentials, cwd, root and mount table. Always rewalk the leaf.
 //! None always means replay via the ordinary syscall with no mutation.
 use super::*;
+
+/// A path window is invalid at the next full syscall, fault or dispatch.
+/// Only regular-file create and unlink can modify the namespace in a
+/// window. They cannot replace a directory on an already traversed path.
+pub(crate) struct PathWindow {
+    prefix: [u8; 128],
+    len: usize,
+    dir: Option<Located>,
+}
+
+impl PathWindow {
+    pub(crate) const fn new() -> Self {
+        Self {
+            prefix: [0; 128],
+            len: 0,
+            dir: None,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.dir = None;
+    }
+
+    fn parent<'a>(
+        &mut self,
+        files: &FileState,
+        fd: usize,
+        path: &'a str,
+    ) -> Option<(Located, &'a [u8])> {
+        let bytes = path.as_bytes();
+        if !bytes.starts_with(b"/") && fd as isize != AT_FDCWD {
+            return None;
+        }
+        if let Some(dir) = self.dir
+            && bytes.starts_with(&self.prefix[..self.len])
+            && !bytes[self.len..].contains(&b'/')
+        {
+            let name = &bytes[self.len..];
+            if matches!(name, b"" | b"." | b"..")
+                || name.len() > 255
+                || files.synthetic_overlay_lookup(dir.inode, name).is_some()
+            {
+                return None;
+            }
+            return Some((dir, name));
+        }
+        let (dir, name) = files.resident_parent(fd, path)?;
+        self.clear();
+        // The key includes the last slash. A relative leaf without a slash
+        // can only hit another relative leaf in this same cwd.
+        let n = bytes.len() - name.len();
+        if n <= self.prefix.len() {
+            self.prefix[..n].copy_from_slice(&bytes[..n]);
+            self.len = n;
+            self.dir = Some(dir);
+        }
+        Some((dir, name))
+    }
+}
 
 impl FileState {
     fn quiet_files(&self) -> bool {
@@ -100,6 +159,7 @@ impl FileState {
 
     pub(crate) fn resident_path<U: User>(
         &mut self,
+        window: &mut PathWindow,
         op: usize,
         [dirfd, _, flags, mode, ..]: [usize; 6],
         path: &str,
@@ -114,7 +174,7 @@ impl FileState {
         if !self.quiet_files() {
             return None;
         }
-        let (dir, name) = self.resident_parent(dirfd, path)?;
+        let (dir, name) = window.parent(self, dirfd, path)?;
         self.check_mount_write(dir.mount).ok()?;
         self.check_writable_parent(dir.inode, true).ok()?;
         self.require(dir.meta, Access::Filesystem, 3).ok()?;

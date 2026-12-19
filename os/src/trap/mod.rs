@@ -250,6 +250,7 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize, retry_store:
         let Some(shadow) = shadow else {
             return user;
         };
+        crate::disk::start_path_window();
         cx.remaining = 32;
         return shadow;
     }

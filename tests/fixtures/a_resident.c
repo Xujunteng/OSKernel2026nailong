@@ -179,6 +179,42 @@ static void ring(int n, int trips, const char *name) {
     }
 }
 
+static void path_window(void) {
+    const char *a = "/tmp/window-a", *b = "/tmp/window-b";
+    const char *names[] = { "/tmp/window-a/x", "/tmp/window-a/z", "/tmp/window-b/x" };
+    i64 st[16];
+    CHECK(!SYS(34, -100, a, 0700, 0, 0, 0));
+    CHECK(!SYS(34, -100, b, 0700, 0, 0, 0));
+    for (int i = 0; i < 24; i++) {
+        const char *name = names[i % 3];
+        int fd = SYS(56, -100, name, 0302, 0600, 0, 0);
+        CHECK(fd >= 3);
+        close_fd(fd);
+        CHECK(!SYS(35, -100, name, 0, 0, 0, 0));
+    }
+    int fd = SYS(56, -100, names[0], 0302, 0600, 0, 0);
+    CHECK(fd >= 3);
+    close_fd(fd);
+    CHECK(SYS(56, -100, "/tmp/window-a/.", 0302, 0600, 0, 0) < 0);
+    CHECK(SYS(56, fd, "z", 0302, 0600, 0, 0) == -9);
+    // Relative leaves must follow chdir, even if the last leaf is identical.
+    CHECK(!SYS(49, a, 0, 0, 0, 0, 0));
+    fd = SYS(56, -100, "z", 0302, 0600, 0, 0);
+    CHECK(fd >= 3);
+    close_fd(fd);
+    CHECK(!SYS(49, b, 0, 0, 0, 0, 0));
+    fd = SYS(56, -100, "z", 0302, 0600, 0, 0);
+    CHECK(fd >= 3);
+    close_fd(fd);
+    CHECK(!SYS(35, -100, "z", 0, 0, 0, 0));
+    CHECK(!SYS(79, -100, names[1], st, 0, 0, 0));
+    CHECK(SYS(79, -100, "z", st, 0, 0, 0) == -2);
+    CHECK(!SYS(49, "/", 0, 0, 0, 0, 0));
+    for (int i = 0; i < 2; i++) CHECK(!SYS(35, -100, names[i], 0, 0, 0, 0));
+    CHECK(!SYS(35, -100, a, 0x200, 0, 0, 0));
+    CHECK(!SYS(35, -100, b, 0x200, 0, 0, 0));
+}
+
 static void names(void) {
     const char *file = "/tmp/test-resident";
     for (int n = 0; n < 64; n++) {
@@ -365,6 +401,7 @@ void _start(void) {
     files();
     pipe_pages();
     names();
+    path_window();
     write_pages();
     signals();
     wake_reader();

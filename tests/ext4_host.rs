@@ -3819,7 +3819,7 @@ fn short_ram_paths_resolve_again_after_aliases_permissions_and_replacement() {
     let create = [cwd, 0, 0o1101, 0o666, 0, 0];
     let delete = [cwd, 0, 0, 0, 0, 0];
     let change = |f: &mut vfs::FileState, op, args, path| {
-        f.resident_path::<HostUser>(op, args, path, (74, 1234))
+        f.resident_path::<HostUser>(&mut vfs::PathWindow::new(), op, args, path, (74, 1234))
     };
     f.select_process(12).unwrap();
     // Resolve the immutable root normally before any cache-only lookup.

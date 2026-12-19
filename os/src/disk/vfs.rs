@@ -94,6 +94,7 @@ mod record_lock;
 mod resident_path;
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 pub(crate) use record_lock::is_blocking_record_lock;
+pub(crate) use resident_path::PathWindow;
 #[path = "vfs/rename.rs"]
 mod rename;
 #[path = "vfs/rtc.rs"]
