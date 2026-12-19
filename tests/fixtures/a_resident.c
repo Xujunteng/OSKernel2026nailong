@@ -93,6 +93,30 @@ static void mappings(int fd) {
     CHECK(!SYS(215, p, PAGE*2, 0, 0, 0, 0));
 }
 
+static void write_pages(void) {
+    const int bytes = 4 * PAGE;
+    unsigned char *p = (void *)SYS(222, 0, 5*PAGE, 3, 0x22, -1, 0);
+    CHECK((i64)p > 0);
+    for (int j = 0; j < 5*PAGE; j++) p[j] = (unsigned char)(j*19 + j/PAGE);
+    CHECK(!SYS(226, p, 5*PAGE, 1, 0, 0, 0));
+    const char *path = "/tmp/test-write-pages";
+    int fd = SYS(56, -100, path, 0302, 0600, 0, 0);
+    CHECK(fd >= 3);
+    CHECK(SYS(64, fd, p+31, bytes, 0, 0, 0) == bytes);
+    CHECK(!SYS(226, p+bytes, PAGE, 0, 0, 0, 0));
+    CHECK(SYS(64, fd, p+31, bytes, 0, 0, 0) == bytes-31);
+    CHECK(SYS(62, fd, 0, 1, 0, 0, 0) == bytes*2-31);
+    CHECK(!SYS(62, fd, 0, 0, 0, 0, 0));
+    CHECK(SYS(63, fd, dst, bytes*2, 0, 0, 0) == bytes*2-31);
+    for (int j = 0; j < bytes*2-31; j++) {
+        int offset = j%bytes+31;
+        CHECK(dst[j] == (unsigned char)(offset*19 + offset/PAGE));
+    }
+    close_fd(fd);
+    CHECK(!SYS(35, -100, path, 0, 0, 0, 0));
+    CHECK(!SYS(215, p, 5*PAGE, 0, 0, 0, 0));
+}
+
 static void files(void) {
     int fd = SYS(56, -100, "/tmp/f", 0102|01000, 0600, 0, 0);
     CHECK(fd >= 3);
@@ -341,6 +365,7 @@ void _start(void) {
     files();
     pipe_pages();
     names();
+    write_pages();
     signals();
     wake_reader();
     int pipe[2];

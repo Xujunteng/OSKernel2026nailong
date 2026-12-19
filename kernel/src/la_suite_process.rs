@@ -68,6 +68,33 @@ fn resident(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
     }
 }
 
+fn small_write_source(ptr: usize, len: usize) -> bool {
+    if len <= PAGE_SIZE {
+        return suite_vm::independent_ram_buffer(ptr, len);
+    }
+    // Keep the work per trap bounded. A multi-page write may remain
+    // in this dispatch window only for resident, readable and non-file
+    // fragments. Let the ordinary path handle demand faults and short I/O.
+    if len > 4 * PAGE_SIZE {
+        return false;
+    }
+    let Some(end) = ptr.checked_add(len) else {
+        return false;
+    };
+    let mut at = ptr;
+    while at < end {
+        let n = (PAGE_SIZE - at % PAGE_SIZE).min(end - at);
+        if resident(at, n, false)
+            .or_else(|| suite_vm::anonymous_resident(at, n, false))
+            .is_none()
+        {
+            return false;
+        }
+        at += n;
+    }
+    true
+}
+
 // Fast I/O still uses the regular pipe queue. When a peer might need
 // a wake, commit only in the outer dispatcher, so it checks that peer
 // before running another user instruction. Only the dispatcher can park.
@@ -490,6 +517,7 @@ struct Tasks<'a> {
     active: usize,
     turns: Turns,
     quiet: parked::Parked<{ TASKS.div_ceil(64) }>,
+    readers: [Option<u16>; TASKS],
     supervisor_nice: i8,
     rt_window: RtWindow,
     idle_latency: idle::IdleLatency,
@@ -617,6 +645,7 @@ impl<'a> Tasks<'a> {
             active: 0,
             turns: Turns::new(),
             quiet: parked::Parked::default(),
+            readers: [None; TASKS],
             supervisor_nice: 0,
             rt_window: RtWindow::new(now, hz, 8),
             idle_latency: idle::IdleLatency::new(hz),
@@ -986,7 +1015,8 @@ impl<'a> Tasks<'a> {
     fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> (bool, Option<u64>) {
         let mut sleep = None;
         let mut woke = self.expire_alarms(now);
-        self.quiet.update(files.local_poll_generation());
+        self.quiet
+            .observe(files.local_poll_generation(), &self.readers);
         let io_generation = files.pipe_generation();
         self.quiet.forget_ordinary(self.active);
         for slot in self.events() {
@@ -1035,6 +1065,7 @@ impl<'a> Tasks<'a> {
                 match task.state {
                     State::Ready if task.scheduling.priority == 0 => self.quiet.ordinary(slot),
                     State::LocalIoWait(w) if w.independent_poll(files) => {
+                        self.readers[slot] = w.reader_queue();
                         self.quiet.sleep(slot, false)
                     }
                     State::Sleeping(u64::MAX)
@@ -1043,6 +1074,7 @@ impl<'a> Tasks<'a> {
                             .as_ref()
                             .is_some_and(|w| w.independent_poll(files)) =>
                     {
+                        self.readers[slot] = None;
                         self.quiet.sleep(slot, true)
                     }
                     _ => {}
@@ -2118,10 +2150,7 @@ pub(super) fn run(
                             // Use the same nonblocking RAM write as the full
                             // path. A miss has no side effects. Leave device
                             // I/O, mappings and fault handling to their owners.
-                            if write
-                                && len <= PAGE_SIZE
-                                && suite_vm::independent_ram_buffer(ptr, len)
-                            {
+                            if write && small_write_source(ptr, len) {
                                 match fs.descriptors.try_ram_write::<UserMemory>(fd, ptr, len) {
                                     Ok(Some(n)) => return Some(n),
                                     Err(e) => return Some(e as usize),

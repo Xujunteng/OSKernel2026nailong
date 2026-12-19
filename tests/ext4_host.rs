@@ -3926,17 +3926,22 @@ fn parked_pipe_reader_tracks_fork_alias_eof_and_descriptor_replacement() {
     assert!(!files.selected_task(2, 3));
     let mut data = *b"abc";
     assert_eq!(files.resident_pipe_io(6, &mut data, true), Some(3));
+    let other_queue = files.local_poll_generation().1.unwrap();
+    assert_ne!(watch.reader_queue(), Some(other_queue));
     assert!(!watch.changed(&files)); // other pipe
     assert_eq!(call!(23, 4, 0), 7);
     assert_eq!(call!(57, 4, 0), 0);
     assert!(!watch.changed(&files)); // writer still held
     assert_eq!(files.resident_pipe_io(7, &mut data, true), Some(3));
+    assert!(watch.reader_queue().is_some());
+    assert_eq!(files.local_poll_generation().1, watch.reader_queue());
     assert!(watch.changed(&files));
     files.select_process(2).unwrap();
     assert_eq!(files.resident_pipe_io(3, &mut data, false), Some(3));
     let mut eof = files.empty_pipe_wait(3).unwrap();
     files.exit_process(3);
     files.select_process(2).unwrap();
+    assert_eq!(files.local_poll_generation().1, None); // last writer closed
     assert!(eof.changed(&files));
     assert_eq!(files.resident_pipe_io(3, &mut data, false), Some(0));
 

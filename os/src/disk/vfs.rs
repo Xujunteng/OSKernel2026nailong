@@ -687,6 +687,11 @@ impl LocalFdWait {
         self.poll.is_some() && files.tables[self.table].users == 1
     }
 
+    #[cfg(any(test, target_arch = "loongarch64"))]
+    pub(crate) fn reader_queue(&self) -> Option<u16> {
+        self.pipe_reader
+    }
+
     /// Resolve both tables and compare queues, not fd numbers. Peers
     /// sharing the watched pipe, including dup/fork aliases, need a wake.
     #[cfg(any(test, target_arch = "loongarch64"))]
@@ -1607,9 +1612,14 @@ impl FileState {
         Some(wait)
     }
 
-    #[cfg(target_arch = "loongarch64")]
-    pub(crate) fn local_poll_generation(&self) -> u64 {
-        self.pipes.poll_generation
+    #[cfg(any(test, target_arch = "loongarch64"))]
+    pub(crate) fn local_poll_generation(&self) -> (u64, Option<u16>) {
+        let generation = self.pipes.poll_generation;
+        let queue = self
+            .pipes
+            .last_transfer
+            .and_then(|(seen, q)| (seen == generation).then_some(q));
+        (generation, queue)
     }
 
     pub(crate) fn pipe_generation(&self) -> u64 {
