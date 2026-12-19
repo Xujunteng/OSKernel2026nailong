@@ -149,7 +149,11 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
     // While loading the first task, start_case has selected its fresh table.
     // Each retry must use the caller's fd table, including a detached worker.
     if let Some((tgid, pid, cred)) = crate::task::with_current_task_ref(|task| {
-        (task.tgid(), task.getpid(), *task.credentials.exclusive_access())
+        (
+            task.tgid(),
+            task.getpid(),
+            *task.credentials.exclusive_access(),
+        )
     }) {
         files.select_task(tgid, pid)?;
         files.credentials = cred;
@@ -349,10 +353,34 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     if matches!(id, 62 | 63 | 64 | 67 | 68 | 82 | 83) {
         let fast = with_process_files(|files| match id {
             62 => files.try_ram_lseek(args[0], args[1] as i64, args[2]),
-            63 => files.try_ram_read_at::<UserMemory>(args[0], args[1], args[2], None, UserMemory::realtime),
-            64 => files.try_ram_write_at::<UserMemory>(args[0], args[1], args[2], None, UserMemory::realtime),
-            67 => files.try_ram_read_at::<UserMemory>(args[0], args[1], args[2], Some(args[3] as i64), UserMemory::realtime),
-            68 => files.try_ram_write_at::<UserMemory>(args[0], args[1], args[2], Some(args[3] as i64), UserMemory::realtime),
+            63 => files.try_ram_read_at::<UserMemory>(
+                args[0],
+                args[1],
+                args[2],
+                None,
+                UserMemory::realtime,
+            ),
+            64 => files.try_ram_write_at::<UserMemory>(
+                args[0],
+                args[1],
+                args[2],
+                None,
+                UserMemory::realtime,
+            ),
+            67 => files.try_ram_read_at::<UserMemory>(
+                args[0],
+                args[1],
+                args[2],
+                Some(args[3] as i64),
+                UserMemory::realtime,
+            ),
+            68 => files.try_ram_write_at::<UserMemory>(
+                args[0],
+                args[1],
+                args[2],
+                Some(args[3] as i64),
+                UserMemory::realtime,
+            ),
             82 | 83 => files.try_ram_sync(args[0]),
             _ => Ok(None),
         });
@@ -376,7 +404,9 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
 /// Only a ready, single regular-file set without a mask or nonzero timeout.
 /// The original syscall handles faults, mixed sets and any need to sleep.
 #[inline(never)]
-pub(crate) fn resident_select([n, read, write, except, time, sigarg]: [usize; 6]) -> Option<(usize, bool)> {
+pub(crate) fn resident_select(
+    [n, read, write, except, time, sigarg]: [usize; 6],
+) -> Option<(usize, bool)> {
     if !(1..=super::vfs::MAX_FDS).contains(&n) || except != 0 || (read == 0) == (write == 0) {
         return None;
     }
@@ -1020,11 +1050,7 @@ static mut VFS_CLOCK: VfsClock = VfsClock {
 
 #[cold]
 #[inline(never)]
-fn sample_vfs_time_slow(
-    clk: &mut VfsClock,
-    refresh: bool,
-    now_ticks: usize,
-) -> Option<(i64, u32)> {
+fn sample_vfs_time_slow(clk: &mut VfsClock, refresh: bool, now_ticks: usize) -> Option<(i64, u32)> {
     if clk.hz == 0 {
         let hz = timer::frequency();
         if hz == 0 {
@@ -1148,8 +1174,16 @@ fn resident_ram_rw_crosspage(
     let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_SLICES];
     let mut count = 0usize;
     let mut wrote_exec = false;
-    if !push_resident_slices(batch, ptr, len, access, !write, &mut slices, &mut count, &mut wrote_exec)
-    {
+    if !push_resident_slices(
+        batch,
+        ptr,
+        len,
+        access,
+        !write,
+        &mut slices,
+        &mut count,
+        &mut wrote_exec,
+    ) {
         return None;
     }
     let now = sample_vfs_time_at(false, now_ticks)?;
@@ -1157,9 +1191,15 @@ fn resident_ram_rw_crosspage(
     let mut files = FILES.exclusive_access();
     // SAFETY: every slice in `slices[..count]` was validated resident with required permission.
     let res = unsafe {
-        files.fast_ram_vector_raw(&mut batch.fd, fd, &slices[..count], write, offset, fsize, || {
-            Some(now)
-        })
+        files.fast_ram_vector_raw(
+            &mut batch.fd,
+            fd,
+            &slices[..count],
+            write,
+            offset,
+            fsize,
+            || Some(now),
+        )
     };
     sync_resident_seek_hint(&mut files, batch);
     match res {
@@ -1384,9 +1424,15 @@ pub(crate) fn resident_ram_iov(
     let mut files = FILES.exclusive_access();
     // SAFETY: every slice in `slices[..count]` was validated resident with required permission.
     let res = unsafe {
-        files.fast_ram_vector_raw(&mut batch.fd, fd, &slices[..count], write, offset, fsize, || {
-            Some(now)
-        })
+        files.fast_ram_vector_raw(
+            &mut batch.fd,
+            fd,
+            &slices[..count],
+            write,
+            offset,
+            fsize,
+            || Some(now),
+        )
     };
     sync_resident_seek_hint(&mut files, batch);
     match res {

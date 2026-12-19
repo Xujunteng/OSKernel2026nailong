@@ -5490,7 +5490,11 @@ impl FileState {
             Some(v) => v as u64,
             None => file.offset,
         };
-        let Some(moved) = self.ram.borrow().read_user::<U>(inode, position, ptr, len)? else {
+        let Some(moved) = self
+            .ram
+            .borrow()
+            .read_user::<U>(inode, position, ptr, len)?
+        else {
             return Ok(None);
         };
         self.file_accessed_at(file, inode, false, timestamp);
@@ -5505,7 +5509,10 @@ impl FileState {
     fn populate_fast_ram_fd(&self, cache: &mut FastRamFd, fd: usize) -> Result<bool> {
         let slot = self.fd(fd)?.slot();
         let file = *self.files[slot].as_ref().expect("open description");
-        if file.flags & (O_PATH | O_DIRECT | O_SYNC | O_ASYNC) != 0 || file.device.is_some() || !file.regular_seek {
+        if file.flags & (O_PATH | O_DIRECT | O_SYNC | O_ASYNC) != 0
+            || file.device.is_some()
+            || !file.regular_seek
+        {
             return Ok(false);
         }
         let Object::Node(inode) = file.object else {
@@ -5528,19 +5535,19 @@ impl FileState {
             && file.flags & O_APPEND == 0
             && self.check_mount_write(file.mount).is_ok()
             && tmpfs_writable;
-        let atime_mode = if !can_read || file.flags & O_NOATIME != 0 || node.noatime || !tmpfs_writable
-        {
-            0
-        } else {
-            let flags = self.mount_flags(file.mount);
-            if flags & (mount::MS_NOATIME | mount::MS_RDONLY) != 0 {
+        let atime_mode =
+            if !can_read || file.flags & O_NOATIME != 0 || node.noatime || !tmpfs_writable {
                 0
-            } else if flags & mount::MS_RELATIME != 0 {
-                2
             } else {
-                1
-            }
-        };
+                let flags = self.mount_flags(file.mount);
+                if flags & (mount::MS_NOATIME | mount::MS_RDONLY) != 0 {
+                    0
+                } else if flags & mount::MS_RELATIME != 0 {
+                    2
+                } else {
+                    1
+                }
+            };
         *cache = FastRamFd {
             fd,
             slot,
@@ -5636,7 +5643,10 @@ impl FileState {
         if offset.is_some_and(|v| v < 0) {
             return Err(EINVAL);
         }
-        if !self.ensure_fast_ram_fd(cache, fd)? || !cache.can_write || len == 0 || len > MAX_RW_COUNT
+        if !self.ensure_fast_ram_fd(cache, fd)?
+            || !cache.can_write
+            || len == 0
+            || len > MAX_RW_COUNT
         {
             return Ok(None);
         }
@@ -5793,7 +5803,11 @@ impl FileState {
     /// Batch-cached `fsync`/`fdatasync` for regular RAM files.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     #[inline]
-    pub(crate) fn fast_ram_sync(&mut self, cache: &mut FastRamFd, fd: usize) -> Result<Option<usize>> {
+    pub(crate) fn fast_ram_sync(
+        &mut self,
+        cache: &mut FastRamFd,
+        fd: usize,
+    ) -> Result<Option<usize>> {
         if cache.fd == fd && fd != usize::MAX {
             return Ok(Some(0));
         }
@@ -5855,7 +5869,17 @@ impl FileState {
     ) -> Result<Option<usize>> {
         let mut cache = FastRamFd::EMPTY;
         // SAFETY: caller upholds `fast_ram_vector_raw` buffer contract.
-        unsafe { self.fast_ram_vector_raw(&mut cache, fd, slices, write, offset, fsize_limit, timestamp) }
+        unsafe {
+            self.fast_ram_vector_raw(
+                &mut cache,
+                fd,
+                slices,
+                write,
+                offset,
+                fsize_limit,
+                timestamp,
+            )
+        }
     }
 
     /// Fast `lseek` for regular RAM files without borrowing the block device.
@@ -6244,7 +6268,11 @@ impl FileState {
         // Keep direct reads downstream of fanotify_access, even on retry
         // after the last mark disappeared. Both RV and LA use unrolled word
         // copies directly into/out of resident RAM pages when unmapped.
-        let direct = cfg!(any(target_arch = "riscv64", target_arch = "loongarch64", test));
+        let direct = cfg!(any(
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            test
+        ));
         // A *different* file can back the user buffer. Its first touch
         // may need this same RAM store to pin a file page. Do not prefault
         // the entire request: later pages may be beyond EOF or inaccessible.

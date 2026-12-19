@@ -208,10 +208,7 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize) -> usize {
     cx.remaining = 0;
     cx.system_ticks = 0;
     let query = cx.x[17];
-    let resident_call = matches!(
-        query,
-        62..=70 | 72 | 79 | 80 | 82 | 83 | 113 | 134 | 291
-    );
+    let resident_call = matches!(query, 62..=70 | 72 | 79 | 80 | 82 | 83 | 113 | 134 | 291);
     if !(resident_call || matches!(query, 172 | 173 | 178))
         || !inner.signals.can_batch_queries()
         || !crate::task::disk_suite::itimer::can_batch_queries()

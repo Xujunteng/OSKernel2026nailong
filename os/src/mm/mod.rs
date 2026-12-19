@@ -35,9 +35,9 @@ pub(crate) use frame_allocator::{frame_memory, select_exec_text};
 pub use memory_set::remap_test;
 pub use memory_set::{KERNEL_SPACE, MapPermission, MemorySet, TaskAddressSpace};
 pub use page_table::PageTableEntry;
+use page_table::{PTEFlags, PageTable};
 #[cfg(feature = "disk-suite")]
 pub(crate) use page_table::{copy_from_user, resident_user_slice, zero_user};
-use page_table::{PTEFlags, PageTable};
 pub(crate) use page_table::{
     copy_to_user, read_user_c_string, translated_byte_buffer, writable_user_byte,
 };

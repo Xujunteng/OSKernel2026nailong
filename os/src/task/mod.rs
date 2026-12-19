@@ -43,11 +43,11 @@ pub use context::TaskContext;
 pub use manager::add_task;
 pub(crate) use manager::wake_sleepers;
 pub use pid::{KernelStack, PidAllocator, PidHandle, pid_alloc};
+pub(crate) use processor::set_current_user_token;
 pub use processor::{
     Processor, current_task, current_trap_cx, current_user_token, run_tasks, schedule,
     take_current_task,
 };
-pub(crate) use processor::set_current_user_token;
 #[cfg(feature = "disk-suite")]
 pub(crate) use processor::{cached_fsize_limit, set_current_fsize_limit, with_current_task_ref};
 pub use wait::WaitQueue;

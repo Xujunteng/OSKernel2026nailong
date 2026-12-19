@@ -2166,7 +2166,6 @@ impl Ram {
         }
         Ok(Some(done))
     }
-
 }
 
 /// Pre-validated immutable metadata for a regular RAM node during a single
@@ -2351,7 +2350,9 @@ impl Ram {
                         if let Some(slot) = node.page_with_hint(pos >> 12, &mut hint) {
                             self.pool.edit(slot, |page| {
                                 // SAFETY: validated writable disjoint user slice.
-                                unsafe { fast_copy_bytes(page.as_ptr().add(within), target, count) };
+                                unsafe {
+                                    fast_copy_bytes(page.as_ptr().add(within), target, count)
+                                };
                             });
                         } else {
                             // SAFETY: validated writable user slice.
@@ -2542,7 +2543,13 @@ impl Ram {
             let (page_idx, existed) = match self.nodes[index].page_index(logical) {
                 Ok(idx) => (idx, true),
                 Err(insert_idx) => (
-                    self.alloc_single_page_fast(index, mount_root, mount_limit, logical, insert_idx)?,
+                    self.alloc_single_page_fast(
+                        index,
+                        mount_root,
+                        mount_limit,
+                        logical,
+                        insert_idx,
+                    )?,
                     false,
                 ),
             };
@@ -2579,9 +2586,7 @@ impl Ram {
             return Ok(len);
         }
         // SAFETY: caller validated `src..src+len`.
-        unsafe {
-            self.write_raw_fast_multi(index, mount_root, mount_limit, offset, src, len, now)
-        }
+        unsafe { self.write_raw_fast_multi(index, mount_root, mount_limit, offset, src, len, now) }
     }
 
     /// Direct gather write into a batch-validated unmapped RAM node (`index`)
@@ -2885,7 +2890,8 @@ impl Ram {
             let logical = position / BLOCK;
             let within = position % BLOCK;
             let page_target = (BLOCK - within).min(len - done);
-            let (page_idx, existed, clear) = match self.nodes[index].page_index_hint(logical, hint) {
+            let (page_idx, existed, clear) = match self.nodes[index].page_index_hint(logical, hint)
+            {
                 Ok(idx) => (idx, true, false),
                 Err(insert_idx) => {
                     if let Some(max_blocks) = mount_limit {

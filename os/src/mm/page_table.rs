@@ -491,7 +491,10 @@ pub(crate) fn resident_user_slice(
         return None;
     }
     let page: PhysAddr = pte.ppn().into();
-    Some(((usize::from(page) + offset) as *mut u8, flags.contains(PTEFlags::X)))
+    Some((
+        (usize::from(page) + offset) as *mut u8,
+        flags.contains(PTEFlags::X),
+    ))
 }
 
 /// Read from a live user mapping. Exit handlers may be visiting another TID.

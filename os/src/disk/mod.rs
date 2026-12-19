@@ -23,8 +23,8 @@ pub(crate) use rv_vfs::{
     exec_identity, exit_files, exit_thread_files, file_syscall, load_exec_at, load_exec_cached,
     load_user_bytes, prepare_exec_files, prepare_resident_batch, read_mapped_ext4, read_syslog,
     resident_lseek, resident_ram_iov, resident_ram_read, resident_ram_write, resident_seek_hint,
-    resident_select, resident_stat, resident_statx, resident_sync, resident_zero_store, start_case, sync_current_memcg,
-    sysinfo, write_core,
+    resident_select, resident_stat, resident_statx, resident_sync, resident_zero_store, start_case,
+    sync_current_memcg, sysinfo, write_core,
 };
 
 #[cfg(feature = "disk-suite")]

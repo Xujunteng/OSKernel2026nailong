@@ -13425,10 +13425,16 @@ fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
     }
     for src_off in 0..8usize {
         for dst_off in 0..8usize {
-            for &len in &[0usize, 1, 7, 8, 15, 16, 23, 31, 32, 39, 40, 63, 64, 95, 129, 1024] {
+            for &len in &[
+                0usize, 1, 7, 8, 15, 16, 23, 31, 32, 39, 40, 63, 64, 95, 129, 1024,
+            ] {
                 let mut dst = [0xAAu8; 1056];
                 unsafe {
-                    vfs::fast_copy_bytes(src.as_ptr().add(src_off), dst.as_mut_ptr().add(dst_off), len);
+                    vfs::fast_copy_bytes(
+                        src.as_ptr().add(src_off),
+                        dst.as_mut_ptr().add(dst_off),
+                        len,
+                    );
                 }
                 assert!(dst[..dst_off].iter().all(|&b| b == 0xAA));
                 assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
@@ -13449,9 +13455,14 @@ fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
     let payload = [0x5Au8; 1024];
     assert_eq!(
         unsafe {
-            f.try_ram_write_raw(fd, payload.as_ptr(), payload.len(), Some(1024), usize::MAX, || {
-                Some((1000, 1))
-            })
+            f.try_ram_write_raw(
+                fd,
+                payload.as_ptr(),
+                payload.len(),
+                Some(1024),
+                usize::MAX,
+                || Some((1000, 1)),
+            )
         },
         Ok(Some(1024))
     );
@@ -13467,9 +13478,14 @@ fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
     // Sparse hole read across page boundary + lseek SEEK_SET/CUR/END + fsync + resident_stat.
     assert_eq!(
         unsafe {
-            f.try_ram_write_raw(fd, payload.as_ptr(), 512, Some(8192 + 512), usize::MAX, || {
-                Some((1002, 3))
-            })
+            f.try_ram_write_raw(
+                fd,
+                payload.as_ptr(),
+                512,
+                Some(8192 + 512),
+                usize::MAX,
+                || Some((1002, 3)),
+            )
         },
         Ok(Some(512))
     );
@@ -13486,7 +13502,10 @@ fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
     assert_eq!(f.try_ram_lseek(fd, -1, 0), Err(-22));
     assert_eq!(f.try_ram_sync(fd), Ok(Some(0)));
     let st = f.resident_stat(fd).expect("RAM file resident_stat");
-    assert_eq!(u64::from_le_bytes(st[48..56].try_into().unwrap()), 8192 + 1024);
+    assert_eq!(
+        u64::from_le_bytes(st[48..56].try_into().unwrap()),
+        8192 + 1024
+    );
 
     // Vector raw write + vector raw read across two slices.
     let mut v1 = [0x11u8; 300];
@@ -13494,9 +13513,14 @@ fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
     let write_slices = [(v1.as_mut_ptr(), v1.len()), (v2.as_mut_ptr(), v2.len())];
     assert_eq!(
         unsafe {
-            f.try_ram_vector_raw(fd, &write_slices, true, Some(4096 - 100), usize::MAX, || {
-                Some((1004, 5))
-            })
+            f.try_ram_vector_raw(
+                fd,
+                &write_slices,
+                true,
+                Some(4096 - 100),
+                usize::MAX,
+                || Some((1004, 5)),
+            )
         },
         Ok(Some(1024))
     );
@@ -13505,9 +13529,14 @@ fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
     let read_slices = [(r1.as_mut_ptr(), r1.len()), (r2.as_mut_ptr(), r2.len())];
     assert_eq!(
         unsafe {
-            f.try_ram_vector_raw(fd, &read_slices, false, Some(4096 - 100), usize::MAX, || {
-                Some((1005, 6))
-            })
+            f.try_ram_vector_raw(
+                fd,
+                &read_slices,
+                false,
+                Some(4096 - 100),
+                usize::MAX,
+                || Some((1005, 6)),
+            )
         },
         Ok(Some(1024))
     );
@@ -13528,14 +13557,28 @@ fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
     let mut cache = vfs::FastRamFd::EMPTY;
     assert_eq!(f.fast_ram_lseek(&mut cache, fd, 0, 0), Ok(Some(0)));
     assert_eq!(
-        unsafe { f.fast_ram_write_raw(&mut cache, fd, payload.as_ptr(), 1024, None, usize::MAX, || Some((2000, 1))) },
+        unsafe {
+            f.fast_ram_write_raw(
+                &mut cache,
+                fd,
+                payload.as_ptr(),
+                1024,
+                None,
+                usize::MAX,
+                || Some((2000, 1)),
+            )
+        },
         Ok(Some(1024))
     );
     assert_eq!(f.fast_ram_lseek(&mut cache, fd, 0, 1), Ok(Some(1024)));
     assert_eq!(f.fast_ram_lseek(&mut cache, fd, 0, 0), Ok(Some(0)));
     let mut back = [0u8; 1024];
     assert_eq!(
-        unsafe { f.fast_ram_read_raw(&mut cache, fd, back.as_mut_ptr(), 1024, None, || Some((2001, 2))) },
+        unsafe {
+            f.fast_ram_read_raw(&mut cache, fd, back.as_mut_ptr(), 1024, None, || {
+                Some((2001, 2))
+            })
+        },
         Ok(Some(1024))
     );
     assert_eq!(back, payload);
@@ -13546,12 +13589,26 @@ fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
     assert_eq!(f.fast_ram_lseek(&mut cache, ro_fd, 0, 0), Ok(Some(0)));
     let mut ro_buf = [0u8; 64];
     assert_eq!(
-        unsafe { f.fast_ram_read_raw(&mut cache, ro_fd, ro_buf.as_mut_ptr(), 64, None, || Some((2002, 3))) },
+        unsafe {
+            f.fast_ram_read_raw(&mut cache, ro_fd, ro_buf.as_mut_ptr(), 64, None, || {
+                Some((2002, 3))
+            })
+        },
         Ok(Some(64))
     );
     assert_eq!(&ro_buf[..], &payload[..64]);
     assert_eq!(
-        unsafe { f.fast_ram_write_raw(&mut cache, ro_fd, payload.as_ptr(), 64, None, usize::MAX, || Some((2003, 4))) },
+        unsafe {
+            f.fast_ram_write_raw(
+                &mut cache,
+                ro_fd,
+                payload.as_ptr(),
+                64,
+                None,
+                usize::MAX,
+                || Some((2003, 4)),
+            )
+        },
         Ok(None)
     );
 }

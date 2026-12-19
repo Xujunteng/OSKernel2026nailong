@@ -180,7 +180,12 @@ unsafe fn inline_rw_slow(
         // SAFETY: every slice was validated resident with required permission.
         let res = unsafe {
             files.fast_ram_vector_raw(
-                fast_fd, fd, &slices[..count], write, off, fsize_limit,
+                fast_fd,
+                fd,
+                &slices[..count],
+                write,
+                off,
+                fsize_limit,
                 || super::vfs_realtime_at(ticks),
             )
         };
@@ -229,7 +234,14 @@ unsafe fn inline_iov(
     } else {
         let mut iov_slices = [(core::ptr::null_mut::<u8>(), 0usize); 2];
         let mut iov_count = 0usize;
-        if !push_resident_slices(ptr, iov_bytes, false, inline_tlb, &mut iov_slices, &mut iov_count) {
+        if !push_resident_slices(
+            ptr,
+            iov_bytes,
+            false,
+            inline_tlb,
+            &mut iov_slices,
+            &mut iov_count,
+        ) {
             return None;
         }
         let mut copied = 0usize;
@@ -248,7 +260,8 @@ unsafe fn inline_iov(
         if part > isize::MAX as usize {
             return Some(-22isize as usize);
         }
-        if part != 0 && !push_resident_slices(base, part, !write, inline_tlb, &mut slices, &mut count)
+        if part != 0
+            && !push_resident_slices(base, part, !write, inline_tlb, &mut slices, &mut count)
         {
             return None;
         }
@@ -2613,7 +2626,9 @@ pub(super) fn run(
                     let task_tid = task.id.pid;
                     if matches!(id, 62 | 63 | 64 | 67 | 68 | 82 | 83) {
                         let fast = match id {
-                            62 => fs.descriptors.try_ram_lseek(args[0], args[1] as i64, args[2]),
+                            62 => fs
+                                .descriptors
+                                .try_ram_lseek(args[0], args[1] as i64, args[2]),
                             63 => fs.descriptors.try_ram_read_at::<UserMemory>(
                                 args[0],
                                 args[1],

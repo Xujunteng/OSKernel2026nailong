@@ -59,8 +59,12 @@ fn attempt_other(regs: &[usize; 32]) -> Option<(usize, bool)> {
         82 | 83 => crate::disk::resident_sync(a),
         291 => crate::disk::resident_statx(a, b, c, d, e),
         113 if matches!(a as i32, 1 | 4 | 7) => {
-            let (_, is_exec) =
-                mm::resident_user_slice(crate::task::current_user_token(), b, 16, UserAccess::Write)?;
+            let (_, is_exec) = mm::resident_user_slice(
+                crate::task::current_user_token(),
+                b,
+                16,
+                UserAccess::Write,
+            )?;
             Some((
                 crate::task::disk_suite::clock::read(a as i32, false, b) as usize,
                 is_exec,
@@ -98,7 +102,14 @@ fn attempt(regs: &[usize; 32], now_ticks: usize) -> Option<(usize, bool)> {
             match op {
                 63 | 67 => crate::disk::resident_ram_read(fd, ptr, len, off, now_ticks),
                 64 | 68 => crate::disk::resident_ram_write(fd, ptr, len, off, now_ticks),
-                _ => crate::disk::resident_ram_iov(fd, ptr, len, off, matches!(op, 66 | 70), now_ticks),
+                _ => crate::disk::resident_ram_iov(
+                    fd,
+                    ptr,
+                    len,
+                    off,
+                    matches!(op, 66 | 70),
+                    now_ticks,
+                ),
             }
         }
         62 => crate::disk::resident_lseek(regs[10], regs[11] as i64, regs[12]),
