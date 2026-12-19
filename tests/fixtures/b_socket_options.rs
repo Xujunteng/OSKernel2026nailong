@@ -444,6 +444,23 @@ fn tcp_vectored() {
         finish(179)
     }
     expect(sys(207, [rx, base, 1, 0x40, 0, 0]), -11, 180);
+    // The wrap lies in the last slice. Skip an empty invalid vector
+    // without overwriting either the gap or the unused suffix.
+    expect(sys(66, [tx, src.as_ptr() as usize, 2, 0, 0, 0]), 5000, 181);
+    out.fill(0xcc);
+    let split = [base, 3000, usize::MAX, 0, base + 3011, 2000];
+    expect(
+        sys(65, [rx, split.as_ptr() as usize, 3, 0, 0, 0]),
+        5000,
+        182,
+    );
+    if out[..3000] != HEAD
+        || out[3000..3011] != [0xcc; 11]
+        || out[3011..5011] != TAIL[..2000]
+        || out[5011..] != [0xcc; 989]
+    {
+        finish(183)
+    }
     close(tx);
     close(rx);
     close(listener);

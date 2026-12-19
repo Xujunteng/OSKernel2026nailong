@@ -765,9 +765,9 @@ impl Buffers {
         let peek = flags & MSG_PEEK != 0;
         let (full, sender) = match socket.kind {
             Kind::Stream => {
-                let n = tcp::recv(socket.id, self.capacity, peek, |bytes| {
+                let n = tcp::recv(socket.id, self.capacity, peek, |offset, bytes| {
                     if flags & MSG_TRUNC == 0 {
-                        self.scatter::<U>(bytes)?;
+                        self.scatter_at::<U>(offset, bytes)?;
                     }
                     Ok(())
                 })?;

@@ -983,7 +983,7 @@ pub(crate) fn recv(
     id: SocketId,
     len: usize,
     peek: bool,
-    copy: impl FnOnce(&[u8]) -> Result<()>,
+    mut copy: impl FnMut(usize, &[u8]) -> Result<()>,
 ) -> Result<usize> {
     with(|n| {
         let (i, h) = n.prepare_io(id, false, len)?;
@@ -1002,28 +1002,39 @@ pub(crate) fn recv(
             };
         }
         let s = n.sock_mut(h);
-        // Delay consumption until all user stores succeed, including
-        // across a ring wrap. PEEK leaves both fragments queued.
         let full = h.device == Device::Local && !peek && s.recv_queue() == s.recv_capacity();
         let count = len.min(s.recv_queue());
-        let src = s.peek(count).map_err(|_| ENOTCONN)?;
-        if src.len() == count {
-            copy(src)?;
-        } else {
-            let mut bytes = staging(count)?;
-            let seen = s.peek_slice(&mut bytes).map_err(|_| ENOTCONN)?;
-            debug_assert_eq!(seen, count);
-            copy(&bytes[..seen])?;
+        let mut moved = 0;
+        if peek {
+            let src = s.peek(count).map_err(|_| ENOTCONN)?;
+            if src.len() == count {
+                copy(0, src)?;
+            } else {
+                let mut bytes = staging(count)?;
+                let seen = s.peek_slice(&mut bytes).map_err(|_| ENOTCONN)?;
+                debug_assert_eq!(seen, count);
+                copy(0, &bytes[..seen])?;
+            }
+            moved = count;
         }
-        if !peek {
-            let mut left = count;
-            while left > 0 {
-                left -= s
-                    .recv(|part| {
-                        let take = part.len().min(left);
-                        (take, take)
-                    })
-                    .map_err(|_| ENOTCONN)?;
+        // All output ranges were checked up front. For a ring wrap copy
+        // each contiguous fragment directly into its part of the iovec.
+        // Only consume a fragment after a successful store. A later fault
+        // returns the transferred prefix without discarding the tail.
+        while moved < count {
+            let result = s
+                .recv(|part| {
+                    let take = part.len().min(count - moved);
+                    match copy(moved, &part[..take]) {
+                        Ok(()) => (take, Ok(take)),
+                        Err(error) => (0, Err(error)),
+                    }
+                })
+                .map_err(|_| ENOTCONN)?;
+            match result {
+                Ok(n) if n != 0 => moved += n,
+                Err(e) if moved == 0 => return Err(e),
+                _ => break,
             }
         }
         // Adjacent short reads can share a loopback window update.
@@ -1040,7 +1051,7 @@ pub(crate) fn recv(
         if full {
             super::note_pressure();
         }
-        Ok(count)
+        Ok(moved)
     })
 }
 pub(crate) fn shutdown(id: SocketId, how: usize) -> Result<()> {

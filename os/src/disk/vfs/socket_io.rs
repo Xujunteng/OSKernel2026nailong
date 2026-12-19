@@ -113,12 +113,21 @@ impl Buffers {
         Ok(())
     }
 
-    pub(super) fn scatter<U: User>(&self, mut bytes: &[u8]) -> Result<()> {
+    pub(super) fn scatter<U: User>(&self, bytes: &[u8]) -> Result<()> {
+        self.scatter_at::<U>(0, bytes)
+    }
+
+    pub(super) fn scatter_at<U: User>(&self, mut offset: usize, mut bytes: &[u8]) -> Result<()> {
         for &(ptr, len) in self.first.iter().chain(&self.rest) {
-            let (chunk, rest) = bytes.split_at(len.min(bytes.len()));
-            if !chunk.is_empty() {
-                U::store(ptr, chunk)?;
+            if offset >= len {
+                offset -= len;
+                continue;
             }
+            let (chunk, rest) = bytes.split_at((len - offset).min(bytes.len()));
+            if !chunk.is_empty() {
+                U::store(ptr.checked_add(offset).ok_or(EFAULT)?, chunk)?;
+            }
+            offset = 0;
             bytes = rest;
             if bytes.is_empty() {
                 break;
