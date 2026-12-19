@@ -890,8 +890,10 @@ fn sample_vfs_time(refresh: bool) -> Option<u64> {
 // The supervisor window has RAM only. Fall back before touching the file
 // if the timestamp needs a hardware RTC sample or a buffer needs a fault.
 pub(crate) fn resident_ram_io(op: usize, fd: usize, ptr: usize, len: usize) -> Option<usize> {
-    let now = sample_vfs_time(false)?;
-    let timestamp = ((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32);
+    let timestamp = || {
+        let now = sample_vfs_time(false)?;
+        Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
+    };
     with_process_files(|files| files.resident_ram::<UserMemory>(op, fd, ptr, len, timestamp))
         .unwrap_or_else(|errno| Some(errno as usize))
 }

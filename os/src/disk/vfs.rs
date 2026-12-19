@@ -5400,17 +5400,34 @@ impl FileState {
         fd: usize,
         ptr: usize,
         len: usize,
-        now: (i64, u32),
+        timestamp: impl FnOnce() -> Option<(i64, u32)>,
     ) -> Result<Option<usize>> {
         let Ok((slot, file)) = self.open_file(fd) else {
             return Ok(None);
         };
+        if file.device.is_some() {
+            let write = op == 64;
+            if !matches!(op, 63 | 64)
+                || len == 0
+                || len > IO_BYTES
+                || !self.resident_device_allowed(&file, len, write)
+                || !U::independent_ram_buffer(ptr, len, !write)
+            {
+                return Ok(None);
+            }
+            // No device access or timestamp. A write still requires all
+            // source pages to be readable. Use the normal checked store for
+            // /dev/zero, never create a Rust reference to a user alias.
+            if !write {
+                U::store(ptr, &[0; IO_BYTES][..len])?;
+            }
+            return Ok(Some(len));
+        }
         let Object::Node(inode) = file.object else {
             return Ok(None);
         };
         if len == 0
             || !file.regular_seek
-            || file.device.is_some()
             || inode < FIRST_INODE
             || file.flags & O_PATH != 0
             || self.is_cgroup(inode)
@@ -5421,6 +5438,9 @@ impl FileState {
         {
             return Ok(None);
         }
+        let Some(now) = timestamp() else {
+            return Ok(None);
+        };
         if op == 63 {
             if file.flags & 3 == 1 || len > IO_BYTES || !U::independent_ram_buffer(ptr, len, true) {
                 return Ok(None);
