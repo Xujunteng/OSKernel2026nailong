@@ -1728,6 +1728,31 @@ pub(super) fn independent_ram_buffer(ptr: usize, len: usize) -> bool {
     })
 }
 
+/// Resolve one resident, private anonymous fragment for synchronous pipe I/O.
+/// Never satisfy a store using memory still shared with a fork child.
+pub(super) fn anonymous_resident(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
+    let offset = ptr % PAGE;
+    if len > PAGE - offset || !(BASE..BASE + VM_BYTES).contains(&ptr) {
+        return None;
+    }
+    with_vm(|vm| {
+        let index = (ptr - BASE) / PAGE;
+        let required = if write { 2 } else { 1 };
+        if vm.layouts[vm.active].page_prot(ptr)? & required == 0 {
+            return None;
+        }
+        let Backing::Anon(id) = vm.pages[vm.active].get(index) else {
+            return None;
+        };
+        if write && vm.refs.users(id) != 1 {
+            return None;
+        }
+        // SAFETY: this is the live per-process backing, not a mapped file.
+        // The caller copies synchronously and does not fault in pages.
+        Some(unsafe { vm.refs.anon_data(id).add(offset) })
+    })
+}
+
 /// Translate the current process's user pointer for a synchronous kernel copy.
 /// Adjacent VAs may refer to noncontiguous frames after fork or partial unmap.
 pub(super) fn chunk(va: usize, write: bool) -> Option<(*mut u8, usize)> {

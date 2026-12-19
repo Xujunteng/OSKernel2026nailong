@@ -102,6 +102,60 @@ fn short_io(
     None
 }
 
+// The current task is stopped for the whole transfer. Resolve only
+// existing image, stack and anonymous pages, disjoint from the VFS page
+// pool. Any COW store, shared file or absent mapping goes to normal I/O.
+fn pipe_pages(
+    address: usize,
+    len: usize,
+    to_user: bool,
+) -> Option<impl FnMut(usize, &mut [u8; PAGE_SIZE])> {
+    const PAGE: usize = PAGE_SIZE;
+    if len == 0 || len > 16 * PAGE || !len.is_multiple_of(PAGE) {
+        return None;
+    }
+    let end = address.checked_add(len)?;
+    // 16 blocks can straddle 17 independently backed user pages.
+    let mut pages = [core::ptr::null_mut(); 17];
+    let first = PAGE - address % PAGE;
+    let mut at = address;
+    for slot in &mut pages {
+        let n = (PAGE - at % PAGE).min(end - at);
+        *slot =
+            resident(at, n, to_user).or_else(|| suite_vm::anonymous_resident(at, n, to_user))?;
+        at += n;
+        if at == end {
+            break;
+        }
+    }
+    Some(move |index: usize, buffer: &mut [u8; PAGE]| {
+        assert!(index < len / PAGE);
+        // SAFETY: every fragment passed its own permission check above.
+        // No page can fault, move, be freed or be remapped until this
+        // synchronous callback returns. The pipe owns a distinct RAM page.
+        let move_bytes = |user: *mut u8, bytes: &mut [u8]| unsafe {
+            if to_user {
+                crate::user_copy::copy(bytes.as_ptr(), user, bytes.len());
+            } else {
+                crate::user_copy::copy(user, bytes.as_mut_ptr(), bytes.len());
+            }
+        };
+        // Only the first resolution starts at the exact user pointer.
+        // Every following page pointer starts at its aligned base.
+        let start = if index == 0 {
+            pages[0]
+        } else {
+            // SAFETY: non-final pages are fully resolved up to this
+            // starting offset plus the leading fragment's length.
+            unsafe { pages[index].add(address % PAGE) }
+        };
+        move_bytes(start, &mut buffer[..first]);
+        if first < PAGE {
+            move_bytes(pages[index + 1], &mut buffer[first..]);
+        }
+    })
+}
+
 fn dispatch_pipe(
     files: &mut crate::vfs::FileState,
     id: usize,
@@ -109,6 +163,11 @@ fn dispatch_pipe(
 ) -> Option<Result<usize, crate::vfs::LocalFdWait>> {
     if !matches!(id, 63 | 64) {
         return None;
+    }
+    if len >= PAGE_SIZE
+        && let Some(n) = files.page_pipe_io(fd, len, id == 64, || pipe_pages(ptr, len, id == 63))
+    {
+        return Some(Ok(n));
     }
     if let Some(n) = short_io(files, fd, ptr, len, id == 64, true) {
         return Some(Ok(n));

@@ -258,8 +258,64 @@ static void wake_reader(void) {
     CHECK(!SYS(215, addr, PAGE, 0, 0, 0, 0));
 }
 
+// Adjacent virtual pages can reside in disjoint COW frames. An invalid
+// first page must leave a pipe untouched, even if the rest is writable.
+static void pipe_pages(void) {
+    int fd[2];
+    CHECK(!SYS(59,fd,0,0,0,0,0));
+    i64 map = SYS(222,0,BLOCK+PAGE,3,0x22,-1,0);
+    CHECK(map > 0);
+    unsigned char *p = (unsigned char *)map;
+    for (int i=0; i<BLOCK+PAGE; i++) p[i]=(unsigned char)(i*43+7);
+    i64 pid = SYS(220,17,0,0,0,0,0);
+    CHECK(pid>=0);
+    if (!pid) {
+        close_fd(fd[0]);
+        for (int off=3; off<=16; off+=13) {
+            p[off]=(unsigned char)off;
+            p[off+BLOCK-1]=(unsigned char)~off;
+            CHECK(SYS(64,fd[1],p+off,BLOCK,0,0,0)==BLOCK);
+            p[off]=(unsigned char)(off*43+7);
+            p[off+BLOCK-1]=(unsigned char)((off+BLOCK-1)*43+7);
+        }
+        close_fd(fd[1]);
+        quit(0);
+    }
+    close_fd(fd[1]);
+    CHECK(!SYS(226,p,PAGE,1,0,0,0));
+    CHECK(SYS(63,fd[0],p+16,BLOCK,0,0,0)==-14);
+    CHECK(p[3]==(unsigned char)(3*43+7));
+    CHECK(!SYS(226,p,PAGE,3,0,0,0));
+    for (int off=3; off<=16; off+=13) {
+        unsigned char guard=p[BLOCK+16];
+        CHECK(SYS(63,fd[0],p+16,BLOCK,0,0,0)==BLOCK);
+        CHECK(p[16]==(unsigned char)off && p[BLOCK+15]==(unsigned char)~off);
+        for (int i=1; i<BLOCK-1; i++) CHECK(p[i+16]==(unsigned char)((off+i)*43+7));
+        CHECK(p[BLOCK+16]==guard && p[15]==(unsigned char)(15*43+7));
+    }
+    CHECK(SYS(63,fd[0],p,1,0,0,0)==0);
+    close_fd(fd[0]);
+    reap(pid);
+
+    // A fault after a complete first page returns the prefix. Retrying
+    // must deliver the second page exactly once, with no silent skip.
+    CHECK(!SYS(59,fd,0,0,0,0,0));
+    for (int i=0; i<2*PAGE; i++) src[i]=(unsigned char)(i/PAGE+2);
+    CHECK(SYS(64,fd[1],src,PAGE*2,0,0,0)==PAGE*2);
+    close_fd(fd[1]);
+    CHECK(!SYS(226,p+PAGE,PAGE,1,0,0,0));
+    CHECK(SYS(63,fd[0],p,PAGE*2,0,0,0)==PAGE);
+    CHECK(!SYS(226,p+PAGE,PAGE,3,0,0,0));
+    CHECK(SYS(63,fd[0],p+PAGE,PAGE,0,0,0)==PAGE);
+    for (int i=0; i<2*PAGE; i++) CHECK(p[i]==src[i]);
+    CHECK(!SYS(63,fd[0],p,PAGE,0,0,0));
+    close_fd(fd[0]);
+    CHECK(!SYS(215,p,BLOCK+PAGE,0,0,0,0));
+}
+
 void _start(void) {
     files();
+    pipe_pages();
     names();
     signals();
     wake_reader();

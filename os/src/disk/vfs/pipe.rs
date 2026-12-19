@@ -27,6 +27,25 @@ impl super::FileState {
         self.local_io_wait(63, fd)
     }
 
+    /// A nonblocking fast path may only touch anonymous byte streams
+    /// that require neither a notification nor open-description work.
+    fn plain_pipe(&self, fd: usize, write: bool) -> Option<usize> {
+        use super::{O_ASYNC, O_DIRECT, O_PATH, Object};
+        if self.leases.owner_set || self.inotifies.has_watches() || self.fanotifies.has_marks() {
+            return None;
+        }
+        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
+        if file.flags & (O_PATH | O_ASYNC | O_DIRECT) != 0 {
+            return None;
+        }
+        let q = match (file.object, write) {
+            (Object::PipeWrite(q), true) if file.flags & 3 == 1 => q,
+            (Object::PipeRead(q), false) if file.flags & 3 == 0 => q,
+            _ => return None,
+        };
+        (!self.pipes.is_packet_mode(q)).then_some(q)
+    }
+
     /// Only a checked single-page buffer and a plain anonymous pipe.
     /// The caller either knows no one is parked, or returns to the scheduler
     /// to process the generation change. A miss transfers no bytes.
@@ -36,38 +55,82 @@ impl super::FileState {
         buf: &mut [u8],
         write: bool,
     ) -> Option<usize> {
-        use super::{O_ASYNC, O_DIRECT, O_PATH, Object};
-        if buf.is_empty()
-            || buf.len() > PIPE_BUF
-            || self.leases.owner_set
-            || self.inotifies.has_watches()
-            || self.fanotifies.has_marks()
-        {
+        if buf.is_empty() || buf.len() > PIPE_BUF {
             return None;
         }
-        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
-        if file.flags & (O_PATH | O_ASYNC | O_DIRECT) != 0 {
+        let q = self.plain_pipe(fd, write)?;
+        if write {
+            // Any miss, including EPIPE or pressure, leaves signal delivery
+            // and parking to the full syscall path.
+            self.pipes
+                .push(&mut self.ram.borrow_mut(), q, buf, true, false)
+                .ok()
+        } else {
+            let count = self.pipes.peek(&self.ram.borrow(), q, buf, true).ok()?;
+            self.pipes.consume(&mut self.ram.borrow_mut(), q, count);
+            Some(count)
+        }
+    }
+
+    /// Complete exactly one bounded whole-page transfer. Check the queue
+    /// first, then resolve the entire private user range without a RAM borrow.
+    /// A miss leaves all bytes for the ordinary blocking/partial I/O path.
+    #[cfg(any(test, target_arch = "loongarch64"))]
+    pub(crate) fn page_pipe_io<F>(
+        &mut self,
+        fd: usize,
+        len: usize,
+        write: bool,
+        prepare: impl FnOnce() -> Option<F>,
+    ) -> Option<usize>
+    where
+        F: FnMut(usize, &mut [u8; BLOCK]),
+    {
+        if len == 0 || len > DEFAULT_CAPACITY || !len.is_multiple_of(BLOCK) {
             return None;
         }
-        match (file.object, write) {
-            (Object::PipeWrite(q), true)
-                if file.flags & 3 == 1 && !self.pipes.is_packet_mode(q) =>
-            {
-                // Atomic writes either commit in full or fall back, including
-                // EPIPE and pressure. The full path owns SIGPIPE and parking.
-                self.pipes
-                    .push(&mut self.ram.borrow_mut(), q, buf, true, false)
-                    .ok()
-            }
-            (Object::PipeRead(q), false)
-                if file.flags & 3 == 0 && !self.pipes.is_packet_mode(q) =>
-            {
-                let count = self.pipes.peek(&self.ram.borrow(), q, buf, true).ok()?;
-                self.pipes.consume(&mut self.ram.borrow_mut(), q, count);
-                Some(count)
-            }
-            _ => None,
+        let q = self.plain_pipe(fd, write)?;
+        let queue = &mut self.pipes.queues[q];
+        if queue.head_off != 0 || !queue.count.is_multiple_of(BLOCK) {
+            return None;
         }
+        let blocks = len / BLOCK;
+        debug_assert_eq!(queue.pages.len(), queue.count / BLOCK);
+        if write {
+            if queue.readers == 0
+                || queue.writers == 0
+                || queue.capacity.saturating_sub(queue.count) < len
+            {
+                return None;
+            }
+        } else if queue.count < len {
+            return None;
+        }
+        let mut transfer = prepare()?;
+        let mut ram = self.ram.borrow_mut();
+        if write {
+            queue.pages.try_reserve(blocks).ok()?;
+            let tail = queue.pages.len();
+            for _ in 0..blocks {
+                let Ok(slot) = ram.alloc_pipe_page() else {
+                    while queue.pages.len() > tail {
+                        ram.free_pipe_page(queue.pages.pop_back().unwrap());
+                    }
+                    return None;
+                };
+                queue.pages.push_back(slot);
+            }
+            for i in 0..blocks {
+                ram.edit_pipe_page(queue.pages[tail + i], |page| transfer(i, page));
+            }
+            self.pipes.commit_push(q, len);
+        } else {
+            for i in 0..blocks {
+                ram.edit_pipe_page(queue.pages[i], |page| transfer(i, page));
+            }
+            self.pipes.consume(&mut ram, q, len);
+        }
+        Some(len)
     }
 }
 use alloc::collections::VecDeque;

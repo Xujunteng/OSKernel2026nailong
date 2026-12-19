@@ -4043,6 +4043,67 @@ fn resident_pipe_matches_slow_io_and_defers_blocking_signals_and_packets() {
 }
 
 #[test]
+fn pipe_page_transfers_validate_before_publishing_and_preserve_fallbacks() {
+    const PAGE: usize = 4096;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, 2);
+    files.select_process(2).unwrap();
+    macro_rules! call {
+        ($id:expr, $fd:expr, $a:expr, $b:expr) => {
+            files.syscall::<HostUser, _>(&mut fs, $id, [$fd, $a, $b, 0, 0, 0])
+        };
+    }
+    fn reject() -> Option<fn(usize, &mut [u8; PAGE])> {
+        panic!("invalid transfer reached user memory")
+    }
+    fn fault() -> Option<fn(usize, &mut [u8; PAGE])> {
+        None
+    }
+    assert_eq!(call!(59, 0, 0, 0), 0);
+    let mut wait = files.empty_pipe_wait(3).unwrap();
+    let generation = files.pipe_generation();
+    assert_eq!(files.page_pipe_io(3, PAGE, false, reject), None);
+    assert_eq!(files.page_pipe_io(3, PAGE, true, reject), None);
+    assert_eq!(files.page_pipe_io(4, PAGE, false, reject), None);
+    for n in [0, 1, PAGE - 1, PAGE + 1, 17 * PAGE] {
+        assert_eq!(files.page_pipe_io(4, n, true, reject), None);
+    }
+    assert_eq!(files.page_pipe_io(4, 2 * PAGE, true, fault), None);
+    assert_eq!(files.pipe_generation(), generation);
+    assert!(!wait.changed(&files));
+    assert_eq!(call!(23, 4, 0, 0), 5);
+    let fill = || Some(|i: usize, p: &mut [u8; PAGE]| p.fill((i + 1) as u8));
+    assert_eq!(files.page_pipe_io(5, 2 * PAGE, true, fill), Some(2 * PAGE));
+    assert!(wait.changed(&files));
+    let generation = files.pipe_generation();
+    assert_eq!(files.page_pipe_io(4, 16 * PAGE, true, reject), None);
+    assert_eq!(files.page_pipe_io(3, 3 * PAGE, false, reject), None);
+    assert_eq!(files.page_pipe_io(3, 2 * PAGE, false, fault), None);
+    assert_eq!(files.pipe_generation(), generation);
+    let verify =
+        || Some(|i: usize, p: &mut [u8; PAGE]| assert!(p.iter().all(|&b| b == (i + 1) as u8)));
+    assert_eq!(
+        files.page_pipe_io(3, 2 * PAGE, false, verify),
+        Some(2 * PAGE)
+    );
+    assert!(files.empty_pipe_wait(3).is_some());
+    assert_eq!(files.page_pipe_io(4, 2 * PAGE, true, fill), Some(2 * PAGE));
+    assert_eq!(call!(63, 3, 128, 1), 1);
+    assert_eq!(files.page_pipe_io(3, PAGE, false, reject), None);
+    assert_eq!(files.page_pipe_io(4, PAGE, true, reject), None);
+    assert_eq!(call!(57, 3, 0, 0), 0);
+    assert_eq!(files.page_pipe_io(4, PAGE, true, reject), None);
+    assert_eq!(call!(57, 4, 0, 0), 0);
+    assert_eq!(call!(57, 5, 0, 0), 0);
+    assert_eq!(call!(59, 0, 0o40000, 0), 0);
+    assert_eq!(files.page_pipe_io(4, PAGE, true, reject), None);
+    assert_eq!(call!(57, 3, 0, 0), 0);
+    assert_eq!(call!(57, 4, 0, 0), 0);
+}
+
+#[test]
 fn pipe_notification_tracks_owners_across_dup_close_and_reuse() {
     use vfs::{SignalTarget, User};
     let mut image = sample();
