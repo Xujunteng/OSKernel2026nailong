@@ -91,7 +91,9 @@ impl<const N: usize> Parked<N> {
                 })
             })
         };
-        range(0..end).chain(range(threads))
+        // Threads can borrow high process slots. Fork and reap move the
+        // process frontier through that range, so visit overlaps once.
+        range(0..end).chain(range(threads.start.max(end)..threads.end))
     }
 }
 
@@ -134,6 +136,24 @@ mod tests {
         assert_eq!(p.events(4, 64..65).collect::<Vec<_>>(), [0, 1, 3, 64]);
         p.forget_ordinary(2);
         assert_eq!(p.events(4, 64..65).count(), 5);
+    }
+
+    #[test]
+    fn borrowed_process_slots_survive_process_frontier_changes() {
+        let mut p = Parked::<8>::default();
+        p.sleep(402, false);
+        p.ordinary(418);
+        for end in [2, 397, 405, 416, 3] {
+            let live = (0..end).chain(397.max(end)..424).filter(|&i| i != 402);
+            assert_eq!(
+                p.candidates(end, 397..424).collect::<Vec<_>>(),
+                live.clone().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                p.events(end, 397..424).collect::<Vec<_>>(),
+                live.filter(|&i| i != 418).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

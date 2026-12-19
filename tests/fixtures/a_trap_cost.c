@@ -178,7 +178,10 @@ static void accounting(i64 pid) {
     char data[1024];
     i64 before[4], after[4], usage[18];
     CHECK(SYS(153,before,0,0,0,0,0) >= 0);
-    for (int i = 0; i < 20000; i++)
+    // /proc and times(2) expose whole 10 ms ticks. A 20k batch can
+    // finish within one tick on fast hosts, even with correct accounting.
+    // Keep the same assertions and check every identity query.
+    for (int i = 0; i < 80000; i++)
         CHECK(SYS(172,0,0,0,0,0,0) == pid);
     i64 n = SYS(63,fd,data,sizeof(data),0,0,0);
     CHECK(n > 0 && n < sizeof(data));

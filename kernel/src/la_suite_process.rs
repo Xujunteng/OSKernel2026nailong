@@ -789,13 +789,14 @@ impl<'a> Tasks<'a> {
 
     fn candidates(&self) -> impl Iterator<Item = usize> + use<> {
         self.quiet
-            .candidates(self.process_end, LIMIT..self.thread_end)
+            .candidates(self.process_end, self.thread_start..self.thread_end)
     }
 
     // No task except the active one can enter a new wait. Signals, exit,
     // exec and remote policy changes invalidate the corresponding hints.
     fn events(&self) -> impl Iterator<Item = usize> + use<> {
-        self.quiet.events(self.process_end, LIMIT..self.thread_end)
+        self.quiet
+            .events(self.process_end, self.thread_start..self.thread_end)
     }
 
     fn next_ready(&self, now: u64) -> Option<Dispatch> {
@@ -827,9 +828,10 @@ impl<'a> Tasks<'a> {
         // turn before traversing a long queue of unrelated processes.
         // Charge the turn against the same bandwidth as the FIFO group.
         let companion = || {
-            (LIMIT..self.thread_end).find(|&slot| {
+            (self.thread_start..self.thread_end).find(|&slot| {
                 let t = &self.slots[slot];
-                t.scheduling.priority != 0
+                t.group != slot
+                    && t.scheduling.priority != 0
                     && matches!(t.state, State::ClockSleep { .. })
                     && !self.slots[t.group].stopped
             })
@@ -1834,6 +1836,7 @@ pub(super) fn run(
             && matches!(tasks.slots[active].context.regs[11], 63 | 64)
             && !tasks.reschedule_after_dispatch
             && tasks.process_end <= 8
+            && tasks.thread_start == LIMIT
             && tasks.thread_end == LIMIT
             && tasks.used_slots().all(|i| {
                 if i == active {
