@@ -119,6 +119,10 @@ impl Buffers {
                 break;
             }
         }
+        // A recycled datagram must never expose a previous payload.
+        if !bytes.is_empty() {
+            return Err(EFAULT);
+        }
         Ok(())
     }
 

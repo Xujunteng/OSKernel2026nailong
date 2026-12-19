@@ -748,11 +748,8 @@ impl Buffers {
                 self.gather_at::<U>(offset, b)
             })
             .map(Attempt::Done),
-            Kind::Datagram => {
-                let mut bytes = self.buffer()?;
-                self.gather::<U>(&mut bytes)?;
-                udp::send(socket.id, to, bytes).map(Attempt::Datagram)
-            }
+            Kind::Datagram => udp::send(socket.id, to, self.capacity, |b| self.gather::<U>(b))
+                .map(Attempt::Datagram),
         }
     }
 

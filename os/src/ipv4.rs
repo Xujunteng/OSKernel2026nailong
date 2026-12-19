@@ -290,7 +290,7 @@ struct Network {
     sockets: SocketSet<'static>,
     wire: Option<Wire>,
     descriptors: Vec<Socket>,
-    udp_storage: usize,
+    udp_storage: udp_rx::Payloads,
     tcp: tcp::Table,
     next_id: SocketId,
     next_port: u16,
@@ -320,7 +320,7 @@ impl Network {
             sockets: SocketSet::new(Vec::new()),
             wire,
             descriptors: Vec::new(),
-            udp_storage: 0,
+            udp_storage: udp_rx::Payloads::default(),
             tcp: tcp::Table::default(),
             next_id: 1,
             next_port: FIRST_PORT,
@@ -360,7 +360,8 @@ impl Network {
         if let Ok(i) = self.slot(id) {
             self.drain_port(self.descriptors[i].local.port);
             let s = self.descriptors.swap_remove(i);
-            self.udp_storage -= s.received.storage();
+            self.udp_storage
+                .close(&s.received, self.descriptors.is_empty());
             if let Some(h) = s.wire_handle {
                 self.wire.as_mut().unwrap().sockets.remove(h);
             }
@@ -615,8 +616,19 @@ pub(crate) mod udp {
             }
         }
     }
-    pub(crate) fn send(id: SocketId, to: Option<Endpoint>, data: Vec<u8>) -> Result<Sent> {
-        with(|n| n.send(id, to, data))
+    // As with recv, copy is synchronous and must not schedule or re-enter
+    // the network. Publish only a completely overwritten datagram.
+    pub(crate) fn send(
+        id: SocketId,
+        to: Option<Endpoint>,
+        len: usize,
+        copy: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<Sent> {
+        with(|n| {
+            let mut data = n.udp_storage.take(len)?;
+            copy(&mut data)?;
+            n.send(id, to, data)
+        })
     }
     // User ranges have already been checked. The copy runs synchronously
     // on this hart and must not re-enter the network or schedule a task.

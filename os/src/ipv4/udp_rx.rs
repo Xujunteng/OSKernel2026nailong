@@ -24,6 +24,58 @@ fn allocation(capacity: usize) -> usize {
     }
 }
 
+// Idle buffers share the existing payload budget with queued data. Only
+// recycle completely consumed packets and only at exactly the same length.
+// No binding, source address or other metadata outlives the packet.
+#[derive(Default)]
+pub(super) struct Payloads {
+    queued: usize,
+    idle: usize,
+    spare: Vec<Vec<u8>>,
+}
+
+impl Payloads {
+    fn trim(&mut self) {
+        self.spare.clear();
+        self.idle = 0;
+    }
+
+    pub(super) fn close(&mut self, queue: &Queue, last: bool) {
+        self.queued -= queue.storage();
+        if last {
+            self.trim();
+        }
+    }
+
+    pub(super) fn take(&mut self, len: usize) -> Result<Vec<u8>> {
+        if let Some(i) = self.spare.iter().rposition(|b| b.len() == len) {
+            let data = self.spare.swap_remove(i);
+            self.idle -= allocation(data.capacity());
+            return Ok(data);
+        }
+        let mut data = Vec::new();
+        if data.try_reserve_exact(len).is_err() {
+            self.trim();
+            data.try_reserve_exact(len).map_err(|_| -12isize)?;
+        }
+        data.resize(len, 0);
+        Ok(data)
+    }
+
+    fn recycle(&mut self, data: Vec<u8>) {
+        let bytes = allocation(data.capacity());
+        self.queued -= bytes;
+        if bytes != 0
+            && self.idle + bytes <= MAX_STORAGE / 4
+            && self.spare.len() < MAX_PACKETS
+            && self.spare.try_reserve(1).is_ok()
+        {
+            self.idle += bytes;
+            self.spare.push(data);
+        }
+    }
+}
+
 struct Message {
     peer: Endpoint,
     data: Vec<u8>,
@@ -40,23 +92,32 @@ impl Queue {
         self.packets.is_empty()
     }
 
-    pub(super) fn storage(&self) -> usize {
+    fn storage(&self) -> usize {
         self.packets
             .iter()
             .map(|m| allocation(m.data.capacity()))
             .sum()
     }
 
-    fn push(&mut self, peer: Endpoint, data: Vec<u8>, limit: usize, storage: &mut usize) -> bool {
+    fn push(
+        &mut self,
+        peer: Endpoint,
+        data: Vec<u8>,
+        limit: usize,
+        storage: &mut Payloads,
+    ) -> bool {
         let charge = allocation(data.capacity());
         if self.packets.len() >= MAX_PACKETS
             || self.bytes + data.len() > limit
-            || *storage + charge > MAX_STORAGE
+            || storage.queued + charge > MAX_STORAGE
             || self.packets.try_reserve(1).is_err()
         {
             return false;
         }
-        *storage += charge;
+        storage.queued += charge;
+        if storage.queued + storage.idle > MAX_STORAGE {
+            storage.trim();
+        }
         self.bytes += data.len();
         self.packets.push_back(Message { peer, data });
         true
@@ -64,7 +125,7 @@ impl Queue {
 
     fn receive(
         &mut self,
-        storage: &mut usize,
+        storage: &mut Payloads,
         peek: bool,
         copy: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<(usize, Endpoint)> {
@@ -72,9 +133,8 @@ impl Queue {
         copy(&m.data)?;
         let result = (m.data.len(), m.peer);
         if !peek {
-            *storage -= allocation(m.data.capacity());
             self.bytes -= m.data.len();
-            self.packets.pop_front();
+            storage.recycle(self.packets.pop_front().unwrap().data);
         }
         Ok(result)
     }
@@ -94,7 +154,7 @@ impl Socket {
         sender: SocketId,
         peer: Endpoint,
         data: Vec<u8>,
-        storage: &mut usize,
+        storage: &mut Payloads,
         sent: &mut udp::Sent,
     ) {
         let queue = &mut self.received;
