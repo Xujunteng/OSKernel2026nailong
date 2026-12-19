@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Physical backing for the disk suite's heap, anonymous VMAs and mapped files.
 use super::linux_vm::{
-    ARENA_PAGES, FileMapping, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, PAGE,
-    VmLayout, populate_private, protect_range, sync_mapped_range,
+    FileMapping, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, PAGE, VmLayout,
+    populate_private, protect_range, sync_mapped_range,
 };
 use super::sysv_shm::{Attachment, SegmentPage};
 use super::{FrameTracker, PTEFlags, PageTable, PhysPageNum, VirtAddr, frame_alloc};
@@ -377,9 +377,10 @@ impl UserPages {
     }
 
     fn remove(&mut self, table: &mut PageTable, range: Range<usize>) {
-        for addr in range.clone().step_by(PAGE) {
-            table.unmap_private(VirtAddr::from(addr).floor());
-        }
+        table.release_private_range(
+            VirtAddr::from(range.start).floor(),
+            VirtAddr::from(range.end).floor(),
+        );
         let locked = self.locked_indices(&range);
         self.locked.drain(locked);
         self.entries.retain(|page| {
@@ -467,14 +468,12 @@ impl UserPages {
             }
             // Readable private mappings already have present zero leaves.
             // Eagerly break COW for writable pages until the first shortage.
-            let mut prefault = prot & 2 != 0 && populate_private(flags, prot);
-            for addr in range.step_by(PAGE) {
-                let vpn = VirtAddr::from(addr).floor();
-                table.map_private_zero(vpn, prot);
-                if prefault {
-                    prefault = table.prefault_private_write(vpn);
-                }
-            }
+            table.map_private_zeros(
+                VirtAddr::from(range.start).floor(),
+                VirtAddr::from(range.end).floor(),
+                prot,
+                prot & 2 != 0 && populate_private(flags, prot),
+            );
             return Ok(());
         }
 
@@ -622,9 +621,8 @@ impl GuestVm {
             .checked_add(PAGE)
             .ok_or("Linux stack exceeds Sv39 user space")?
             .max(0x40_0000);
-        if base > SIGNAL_RETURN_ADDR - ARENA_PAGES * PAGE {
-            return Err("Linux VM arena exceeds Sv39 user space");
-        }
+        let layout = VmLayout::new_rv(base, SIGNAL_RETURN_ADDR)
+            .ok_or("Linux VM arena exceeds Sv39 user space")?;
         table
             .prepare_user_range(&stack)
             .ok_or("no page table for user stack")?;
@@ -633,7 +631,7 @@ impl GuestVm {
         }
         Ok(Self {
             stack,
-            layout: VmLayout::new(base),
+            layout,
             pages: UserPages::default(),
             attachments: Vec::new(),
         })
@@ -796,8 +794,15 @@ impl GuestVm {
             VirtAddr::from(self.stack.start).floor(),
             VirtAddr::from(self.stack.end).ceil(),
         );
-        for addr in self.layout.private_anon_addresses() {
-            table.unmap_private(VirtAddr::from(addr).floor());
+        // Table walks skip unallocated directories and only release private
+        // PTEs. File and shared ownership remains with the entries below.
+        let ordinary = self.layout.base()..self.layout.arena_end();
+        let high = self.layout.reserved_ranges().map(|(range, _)| range);
+        for range in core::iter::once(ordinary).chain(high) {
+            table.release_private_range(
+                VirtAddr::from(range.start).floor(),
+                VirtAddr::from(range.end).floor(),
+            );
         }
         for page in &self.pages.entries {
             page.unmap(table);
@@ -1144,7 +1149,7 @@ impl GuestVm {
         if id == 197 {
             return self.shmdt(table, args[0]).map_or_else(|e| e, |()| 0);
         }
-        let arena_end = self.layout.base() + ARENA_PAGES * PAGE;
+        let arena_end = self.layout.arena_end();
         let pages = &mut self.pages;
         let result = match id {
             214 => self.layout.brk(args[0], |range, prot| match prot {

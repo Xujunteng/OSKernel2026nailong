@@ -272,6 +272,21 @@ fn data(id: u16) -> *mut u8 {
     unsafe { addr_of_mut!(DATA[usize::from(id) - 1].0).cast() }
 }
 
+/// # Safety
+/// The caller must own a full, aligned frame with no live readers.
+unsafe fn clear_frame(dst: *mut u8) {
+    const { assert!(PAGE.is_multiple_of(64)) };
+    let words = dst.cast::<u64>();
+    debug_assert!(words.is_aligned());
+    for base in (0..PAGE / 8).step_by(8) {
+        for i in base..base + 8 {
+            // SAFETY: the caller pins this page for the entire clear.
+            // Keep aligned stores rather than lowering to byte memset.
+            unsafe { words.add(i).write_volatile(0) };
+        }
+    }
+}
+
 struct Loan {
     address: usize,
     users: u16,
@@ -724,7 +739,7 @@ impl Pages {
                     .allocate_shared()
                     .expect("shared range preflight");
                 // SAFETY: this freshly allocated page is exclusive and not yet mapped.
-                unsafe { data(id).write_bytes(0, PAGE) };
+                unsafe { clear_frame(data(id)) };
                 self.set(index, Backing::Shared(id));
                 install(space, va, self.slots[index], prot, frames.refs);
             }
@@ -1108,7 +1123,7 @@ impl Manager {
                 super::copy_private_page(self.refs.anon_data(source), dst);
                 self.refs.release(source);
             } else {
-                dst.write_bytes(0, PAGE);
+                clear_frame(dst);
             }
         }
         self.pages[self.active].set(index, Backing::Anon(id));
@@ -1434,7 +1449,7 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
                 if !omitted && tids.private.contains(&index) {
                     let frame = vm.refs.allocate().expect("fork TID pages preflight");
                     // SAFETY: freshly allocated exclusively for the child.
-                    unsafe { data(frame).write_bytes(0, PAGE) };
+                    unsafe { clear_frame(data(frame)) };
                     vm.pages[child].set(index, Backing::Anon(frame));
                 }
                 return;
