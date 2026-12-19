@@ -1879,6 +1879,11 @@ impl Ram {
         Some(parent)
     }
 
+    pub(super) fn linked_regular(&self, inode: u32) -> bool {
+        self.get(inode)
+            .is_ok_and(|node| node.links != 0 && node.mode & 0xf000 == 0x8000)
+    }
+
     pub(super) fn unlinked(&self, inode: u32) -> bool {
         self.get(inode).is_ok_and(|node| node.links == 0)
     }

@@ -733,7 +733,7 @@ impl LocalFdWait {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq)]
 struct OpenName {
     parent: u32,
     name: [u8; 255],
@@ -754,6 +754,15 @@ impl OpenLookup {
     };
 }
 
+// A reused slot can retain bytes beyond len. Compare only the live path.
+impl PartialEq for OpenName {
+    fn eq(&self, other: &Self) -> bool {
+        self.parent == other.parent
+            && self.len == other.len
+            && self.name[..usize::from(self.len)] == other.name[..usize::from(other.len)]
+    }
+}
+
 impl OpenName {
     const EMPTY: Self = Self {
         parent: 0,
@@ -764,11 +773,15 @@ impl OpenName {
     fn from_parts(parent: u32, name: &[u8]) -> Self {
         let mut entry = Self::EMPTY;
         if name.len() <= entry.name.len() {
-            entry.parent = parent;
-            entry.len = name.len() as u8;
-            entry.name[..name.len()].copy_from_slice(name);
+            entry.set_parts(parent, name);
         }
         entry
+    }
+
+    fn set_parts(&mut self, parent: u32, name: &[u8]) {
+        self.name[..name.len()].copy_from_slice(name);
+        self.parent = parent;
+        self.len = name.len() as u8;
     }
 }
 
@@ -2141,12 +2154,25 @@ impl FileState {
         self.close_inner(fd, true)
     }
 
+    fn clear_fd(&mut self, fd: usize, reclaim_empty: bool) {
+        let table = self.table_mut();
+        table.entries.clear(fd, reclaim_empty);
+        table.closed = table.closed.wrapping_add(1);
+    }
+
+    fn retire_slot(&mut self, slot: usize) {
+        self.files[slot] = None;
+        while self.open_end != 0 && self.files[self.open_end - 1].is_none() {
+            self.open_end -= 1;
+        }
+        self.first_free_file = self.first_free_file.min(slot);
+    }
+
     fn close_inner(&mut self, fd: usize, reclaim_empty: bool) -> Result<()> {
         let slot = self.fd(fd)?.slot();
         let id = self.table_id();
-        let table = &mut self.tables[id];
-        table.entries.clear(fd, reclaim_empty);
-        table.closed = table.closed.wrapping_add(1);
+        self.clear_fd(fd, reclaim_empty);
+        let table = &self.tables[id];
         // Only a shared table can have another task waiting on this fd.
         // Final endpoint release publishes its own readiness change below.
         if self
@@ -2205,11 +2231,7 @@ impl FileState {
                 };
                 self.notify_inode_by_slot(slot, inode, mask, is_dir);
             }
-            self.files[slot] = None;
-            while self.open_end != 0 && self.files[self.open_end - 1].is_none() {
-                self.open_end -= 1;
-            }
-            self.first_free_file = self.first_free_file.min(slot);
+            self.retire_slot(slot);
             if locked || leased || ofd_locked {
                 self.notify_lock_release();
             }
@@ -4248,6 +4270,13 @@ impl FileState {
             let mut ram = self.ram.borrow_mut();
             ram.detach(entry)?;
             ram.touch_times(parent, true, true, now);
+        }
+        if !self.inotifies.has_watches()
+            && !self.fanotifies.has_marks()
+            && !self.dnotifies.has_watches()
+        {
+            self.collect_dentry(Some(entry), meta.inode);
+            return Ok(0);
         }
         self.notify_node_event(
             meta.inode,

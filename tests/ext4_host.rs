@@ -3821,9 +3821,32 @@ fn short_ram_paths_resolve_again_after_aliases_permissions_and_replacement() {
     let change = |f: &mut vfs::FileState, op, args, path| {
         f.resident_path::<HostUser>(op, args, path, (74, 1234))
     };
+    f.select_process(12).unwrap();
     // Resolve the immutable root normally before any cache-only lookup.
     HostUser::store(0, b"/tmp\0").unwrap();
     assert_eq!(call!(79, [cwd, 0, 256, 0, 0, 0]), 0);
+    // Exercise the linked, unshared last close. Names and CLOEXEC must
+    // not leak across slot reuse, and unlink must release the file only
+    // after the new open description drops its last reference.
+    for path in ["/tmp/abcdef", "/tmp/x"] {
+        let mut with_cloexec = create;
+        with_cloexec[2] |= 0o2000000;
+        assert_eq!(change(&mut f, 56, with_cloexec, path), Some(3));
+        HostUser::store(400, b"/proc/self/fd/3\0").unwrap();
+        let n = call!(78, [cwd, 400, 512, 128, 0, 0]);
+        assert_eq!(n, path.len() as isize);
+        USER.with_borrow(|u| assert_eq!(&u[512..512 + n as usize], path.as_bytes()));
+        assert_eq!(call!(25, [3, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(f.resident_close(3), Some(0));
+        assert_eq!(call!(80, [3, 256, 0, 0, 0, 0]), -9);
+        HostUser::store(0, format!("{path}\0").as_bytes()).unwrap();
+        assert_eq!(call!(56, [cwd, 0, 0, 0, 0, 0]), 3);
+        assert_eq!(call!(25, [3, 1, 0, 0, 0, 0]), 0);
+        assert_eq!(change(&mut f, 35, delete, path), Some(0));
+        assert_eq!(call!(80, [3, 256, 0, 0, 0, 0]), 0);
+        assert_eq!(f.resident_close(3), Some(0));
+        assert_eq!(call!(79, [cwd, 0, 256, 0, 0, 0]), -2);
+    }
     assert_eq!(change(&mut f, 56, create, "/tmp/a"), Some(3));
     assert!(f.node_descriptor(3));
     assert_eq!(call!(80, [3, 256, 0, 0, 0, 0]), 0);

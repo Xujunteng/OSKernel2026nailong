@@ -18,7 +18,8 @@ impl FileState {
     }
 
     pub(crate) fn resident_close(&mut self, fd: usize) -> Option<usize> {
-        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
+        let slot = self.fd(fd).ok()?.slot();
+        let file = self.files[slot].as_ref()?;
         if !file.regular_seek
             || file.advisory_lock != AdvisoryLock::Unlocked
             || !matches!(file.object, Object::Node(i) if i >= FIRST_INODE && !self.is_cgroup(i))
@@ -26,8 +27,27 @@ impl FileState {
         {
             return None;
         }
-        // Use close_inner, including final reference release and fd reuse.
-        self.close(fd).ok().map(|()| 0)
+        let Object::Node(inode) = file.object else {
+            return None;
+        };
+        // This is the last reference to a linked regular RAM file. Such
+        // files cannot be epoll targets. quiet_files rules out lock state,
+        // descriptor sharing and notifications. Still cancel any stale
+        // permission request and release the mount after removing the fd.
+        if file.references != 1
+            || file.device.is_some()
+            || file.nonotify
+            || !self.ram.borrow().linked_regular(inode)
+        {
+            return self.close(fd).ok().map(|()| 0);
+        }
+        let mount = file.mount;
+        self.clear_fd(fd, true);
+        self.cgroups.close(slot);
+        self.cancel_fanotify_slot(slot);
+        self.retire_slot(slot);
+        self.release_detached(mount);
+        Some(0)
     }
 
     fn resident_parent<'a>(&self, fd: usize, path: &'a str) -> Option<(Located, &'a [u8])> {
@@ -107,20 +127,17 @@ impl FileState {
             let inode = self
                 .create_ram(dir.meta, name, mode as u16, Some(now))
                 .ok()?;
-            // From here on the new file is committed. A live inode always
-            // has metadata; never hand a committed request back for replay.
-            let meta = self.ram.borrow().metadata(inode).expect("fresh RAM file");
-            self.install_open_node(
+            // create_ram always installs a regular file. No filesystem
+            // notification can be active in this private-table path.
+            let slot = self.install(
                 fd,
-                Located {
-                    meta,
-                    mount: dir.mount,
-                },
+                Object::Node(inode),
                 flags & !(O_CREAT | O_EXCL | O_TRUNC),
-                false,
-                true,
-                OpenName::from_parts(dir.inode, name),
             );
+            let file = self.files[slot].as_mut().unwrap();
+            file.regular_seek = true;
+            file.mount = dir.mount;
+            self.open_names[slot].set_parts(dir.inode, name);
             return Some(fd);
         }
         let entry = entry?;
@@ -142,4 +159,15 @@ impl FileState {
         self.detach_ram(dir.inode, name, meta, entry, Some(now))
             .ok()
     }
+}
+
+// The inactive bytes in a reused descriptor slot are not part of its name.
+#[test]
+fn shorter_open_name_keeps_the_same_identity_as_a_fresh_lookup() {
+    let mut name = OpenName::from_parts(5, b"abcdef");
+    name.set_parts(5, b"x");
+    assert!(name == OpenName::from_parts(5, b"x"));
+    assert!(name != OpenName::from_parts(6, b"x"));
+    assert!(name != OpenName::from_parts(5, b"xb"));
+    assert!(name != OpenName::from_parts(5, b"y"));
 }
