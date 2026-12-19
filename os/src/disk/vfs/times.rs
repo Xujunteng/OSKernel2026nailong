@@ -171,6 +171,16 @@ impl FileState {
         inode: u32,
         directory: bool,
     ) {
+        self.file_accessed_at(file, inode, directory, U::realtime)
+    }
+
+    pub(super) fn file_accessed_at(
+        &self,
+        file: super::OpenFile,
+        inode: u32,
+        directory: bool,
+        timestamp: impl FnOnce() -> Option<(i64, u32)>,
+    ) {
         use super::mount::{MS_NOATIME, MS_NODIRATIME, MS_RDONLY, MS_RELATIME};
         if file.flags & super::O_NOATIME != 0 {
             return;
@@ -196,7 +206,7 @@ impl FileState {
             if ram.has_noatime(real) {
                 return;
             }
-            if let Some(now) = U::realtime() {
+            if let Some(now) = timestamp() {
                 ram.accessed(real, now, flags & MS_RELATIME != 0);
             }
         }

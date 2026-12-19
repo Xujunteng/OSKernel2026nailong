@@ -200,14 +200,22 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize) -> usize {
     cx.remaining = 0;
     cx.system_ticks = 0;
     let query = cx.x[17];
-    if !matches!(query, 64 | 72 | 113 | 134 | 172 | 173 | 178)
+    // Use the last result only as an arming hint. Large stream transfers,
+    // EOF and failed calls don't justify copying a root page for the next
+    // ecall. The handler rechecks the actual operation and all arguments.
+    let window = match query {
+        63 | 64 | 66 => (1..=crate::config::PAGE_SIZE).contains(&cx.x[10]),
+        72 | 113 | 134 => true,
+        _ => false,
+    };
+    if !(window || matches!(query, 172 | 173 | 178))
         || !inner.signals.can_batch_queries()
         || !crate::task::disk_suite::itimer::can_batch_queries()
     {
         return user;
     }
     cx.inline_until = crate::task::disk_suite::itimer::next().unwrap_or(usize::MAX);
-    if matches!(query, 64 | 72 | 113 | 134) {
+    if window {
         let Some(shadow) = resident::prepare(cx, user) else {
             return user;
         };

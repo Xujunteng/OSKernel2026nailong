@@ -412,12 +412,55 @@ static void heap_guard(void) {
     SAY(ARCH " heap guard passed\n");
 }
 
+#ifdef __riscv
+// Repeated transfers can take the resident window. Exercise a two-page
+// buffer and the ordinary short-transfer fallback at an inaccessible page.
+static void file_buffers(void) {
+    const char path[] = "/tmp/resident-data";
+    i64 fd = SYS(56,-100,path,0102,0600,0,0);
+    CHECK(fd >= 3);
+    i64 dup = SYS(23,fd,0,0,0,0,0);
+    CHECK(dup >= 3 && dup != fd);
+    i64 map = SYS(222,0,12288,3,0x22,-1,0);
+    CHECK(map > 0 && SYS(226,map+8192,4096,0,0,0,0) == 0);
+    unsigned char *data = (void *)(map+4095);
+    for (int i=0; i<1025; ++i) data[i]=(i*31+7)&255;
+    i64 v[] = { (i64)data, 1024, -1, 0, (i64)data+1024, 1 };
+    for (int i=0; i<12; ++i) CHECK(SYS(66,fd,v,3,0,0,0)==1025);
+    CHECK(SYS(62,dup,0,1,0,0,0)==12300);
+    CHECK(SYS(62,dup,0,0,0,0,0)==0);
+    for (int i=0; i<12; ++i) {
+        for (int j=0; j<1025; ++j) data[j]=0;
+        CHECK(SYS(63,fd,data,1025,0,0,0)==1025);
+        for (int j=0; j<1025; ++j) CHECK(data[j]==((j*31+7)&255));
+    }
+    CHECK(SYS(63,dup,data,4,0,0,0)==0);
+    v[1]=2;
+    v[4]=map+8192;
+    CHECK(SYS(66,fd,v,3,0,0,0)==2);
+    CHECK(SYS(66,fd,v,3,0,0,0)==2);
+    CHECK(SYS(62,dup,0,1,0,0,0)==12304);
+    CHECK(SYS(62,fd,0,0,0,0,0)==0);
+    CHECK(SYS(63,dup,data,8,0,0,0)==8);
+    CHECK(SYS(63,dup,map+8190,4,0,0,0)==2);
+    CHECK(SYS(63,fd,map+8192,2,0,0,0)==-14);
+    CHECK(SYS(62,fd,0,1,0,0,0)==10);
+    CHECK(SYS(215,map,12288,0,0,0,0)==0);
+    CHECK(SYS(57,dup,0,0,0,0,0)==0);
+    CHECK(SYS(57,fd,0,0,0,0,0)==0);
+    CHECK(SYS(35,-100,path,0,0,0,0)==0);
+    SAY("RV file buffers passed\n");
+}
+#endif
+
+
 void _start(void) {
     heap_guard();
     leader_exit();
     stack_lifetime();
     many_workers();
 #ifdef __riscv
+    file_buffers();
     wide_private();
 #endif
     guarded_stacks();

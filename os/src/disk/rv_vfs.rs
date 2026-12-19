@@ -864,17 +864,11 @@ fn sample_vfs_time(refresh: bool) -> Option<u64> {
 }
 
 // The supervisor window has RAM only. Fall back before touching the file
-// if this timestamp needs a hardware RTC sample or the source needs a fault.
-pub(crate) fn resident_write(fd: usize, ptr: usize, len: usize) -> Option<usize> {
-    if len == 0
-        || len > crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE
-        || !mm::resident_user_buffer(current_user_token(), ptr, len, UserAccess::Read)
-    {
-        return None;
-    }
+// if the timestamp needs a hardware RTC sample or a buffer needs a fault.
+pub(crate) fn resident_ram_io(op: usize, fd: usize, ptr: usize, len: usize) -> Option<usize> {
     let now = sample_vfs_time(false)?;
-    let timestamp = || Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32));
-    with_process_files(|files| files.try_ram_write_at::<UserMemory>(fd, ptr, len, timestamp))
+    let timestamp = ((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32);
+    with_process_files(|files| files.resident_ram::<UserMemory>(op, fd, ptr, len, timestamp))
         .unwrap_or_else(|errno| Some(errno as usize))
 }
 

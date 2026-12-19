@@ -5381,6 +5381,97 @@ impl FileState {
         Ok(Some(moved))
     }
 
+    // No device memory, user faults or sleeps are available in the RV
+    // supervisor window. A miss must leave the entire request replayable.
+    #[cfg(any(target_arch = "riscv64", test))]
+    pub(crate) fn resident_ram<U: User>(
+        &mut self,
+        op: usize,
+        fd: usize,
+        ptr: usize,
+        len: usize,
+        now: (i64, u32),
+    ) -> Result<Option<usize>> {
+        let Ok((slot, file)) = self.open_file(fd) else {
+            return Ok(None);
+        };
+        let Object::Node(inode) = file.object else {
+            return Ok(None);
+        };
+        if len == 0
+            || !file.regular_seek
+            || file.device.is_some()
+            || inode < FIRST_INODE
+            || file.flags & O_PATH != 0
+            || self.is_cgroup(inode)
+            || !self.mapping_refs.is_empty()
+            || self.inotifies.has_watches()
+            || self.fanotifies.guards_access()
+            || self.dnotifies.has_watches()
+        {
+            return Ok(None);
+        }
+        if op == 63 {
+            if file.flags & 3 == 1 || len > IO_BYTES || !U::independent_ram_buffer(ptr, len, true) {
+                return Ok(None);
+            }
+            let Some(moved) = self
+                .ram
+                .borrow()
+                .read_user::<U>(inode, file.offset, ptr, len)?
+            else {
+                return Ok(None);
+            };
+            self.file_accessed_at(file, inode, false, || Some(now));
+            self.files[slot].as_mut().unwrap().offset += moved as u64;
+            return Ok(Some(moved));
+        }
+        if file.flags & 3 == 0 || file.flags & O_APPEND != 0 {
+            return Ok(None);
+        }
+        if op == 64 {
+            if len > IO_BYTES || !U::independent_ram_buffer(ptr, len, false) {
+                return Ok(None);
+            }
+            return self.try_ram_write_at::<U>(fd, ptr, len, || Some(now));
+        }
+        if op != 66 || len > 8 || !U::independent_ram_buffer(ptr, len * 16, false) {
+            return Ok(None);
+        }
+        // Snapshot every vector first. Preserve the ordinary vector path
+        // for faults, limits, and requests larger than one block in total.
+        let mut snapshot = [[0u8; 16]; 8];
+        let entries = &mut snapshot[..len];
+        U::load(ptr, entries.as_flattened_mut())?;
+        let mut total = 0;
+        for (base, part) in entries.iter().map(iovec) {
+            if part > IO_BYTES - total
+                || (part != 0 && !U::independent_ram_buffer(base, part, false))
+            {
+                return Ok(None);
+            }
+            total += part;
+        }
+        if total == 0 || total as u64 > (U::fsize_limit() as u64).saturating_sub(file.offset) {
+            return Ok(None);
+        }
+        let mut done = 0;
+        for (base, part) in entries.iter().map(iovec).filter(|&(_, size)| size != 0) {
+            match self.try_ram_write_at::<U>(fd, base, part, || Some(now)) {
+                Ok(Some(n)) => {
+                    done += n;
+                    if n != part {
+                        break;
+                    }
+                }
+                // Never retry a committed prefix through the full dispatcher.
+                other if done == 0 => return other,
+                _ => break,
+            }
+        }
+        Ok(Some(done))
+    }
+
     fn io<U: User, R: ReadAt>(
         &mut self,
         fs: &mut Ext4<'_, R>,

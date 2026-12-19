@@ -10304,6 +10304,9 @@ fn fanotify_resident_ram_checks_read_and_pread_before_copy() {
                 f.select_process(11).unwrap();
                 assert_eq!(f.try_ram_write::<HostUser>(fd, 40, 2), Ok(None));
                 assert!(!f.resident_device_io(fd, &mut [0; 2], false));
+                // Includes a denied read after the final mark disappeared.
+                assert_eq!(f.resident_ram::<Reader>(63, fd, 81, 2, (42, 0)), Ok(None));
+                assert_eq!(SOURCE.get(), None);
                 HostUser::store(81, b"??").unwrap();
                 let args = [fd, 81, 2, 3, 0, 0];
                 assert_eq!(
@@ -10325,6 +10328,9 @@ fn fanotify_resident_ram_checks_read_and_pread_before_copy() {
                 assert_eq!(call!(57, [fan, 0, 0, 0, 0, 0]), 0);
                 f.select_process(11).unwrap();
                 assert!(!f.resident_device_io(fd, &mut [0; 2], false));
+                // Includes a denied read after the final mark disappeared.
+                assert_eq!(f.resident_ram::<Reader>(63, fd, 81, 2, (42, 0)), Ok(None));
+                assert_eq!(SOURCE.get(), None);
                 let result = f.syscall_may_block::<Reader, _>(&mut fs, id, args, 11);
                 if answer == 2 {
                     assert_eq!(result, Some(-1));
@@ -11111,6 +11117,15 @@ fn stage4_dnotify_registration_events_and_lifecycle() {
         ),
         0
     );
+    assert_eq!(
+        files.resident_ram::<ResidentUser>(64, ffd, 192, 5, (42, 0)),
+        Ok(None)
+    );
+    assert_eq!(
+        files.resident_ram::<ResidentUser>(63, ffd, 224, 5, (42, 0)),
+        Ok(None)
+    );
+    assert!(files.take_pending_signal().is_none());
     assert_eq!(call!(64, [ffd, 192, 5, 0, 0, 0]), 5);
     assert_eq!(files.take_pending_signal().unwrap().si_fd, Some(pfd as i32));
     assert_eq!(call!(62, [ffd, 0, 0, 0, 0, 0]), 0);
@@ -13245,6 +13260,114 @@ fn sysctl_cache_mask_evicts_disk_copies_without_changing_file_contents() {
         );
         USER.with_borrow(|buf| assert_eq!(&buf[192..196], b"keep"));
     }
+}
+
+// Synthetic user pages are disjoint from the file store. A deliberately
+// small limit also exercises the no-side-effects miss before SIGXFSZ.
+struct ResidentUser;
+impl vfs::User for ResidentUser {
+    fn independent_ram_buffer(p: usize, n: usize, w: bool) -> bool {
+        HostUser::check(p, n, w)
+    }
+    fn check(p: usize, n: usize, w: bool) -> bool {
+        HostUser::check(p, n, w)
+    }
+    fn load(p: usize, b: &mut [u8]) -> Result<(), isize> {
+        HostUser::load(p, b)
+    }
+    fn store(p: usize, b: &[u8]) -> Result<(), isize> {
+        HostUser::store(p, b)
+    }
+    fn path(p: usize, b: &mut [u8]) -> Result<&str, isize> {
+        HostUser::path(p, b)
+    }
+    fn console_write(_: &[u8]) {
+        unreachable!()
+    }
+    fn fsize_limit() -> usize {
+        16
+    }
+}
+
+#[test]
+fn resident_ram_vector_snapshot_partial_faults_and_atime() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(10).unwrap();
+    macro_rules! call {
+        ($id:expr, $a:expr) => {
+            f.syscall::<HostUser, _>(&mut fs, $id, $a)
+        };
+    }
+    let cwd = -100isize as usize;
+    HostUser::store(16, b"/tmp/v-io\0").unwrap();
+    HostUser::store(64, b"abcd").unwrap();
+    assert_eq!(call!(56, [cwd, 16, 0o102, 0o600, 0, 0]), 3);
+    assert_eq!(call!(23, [3, 0, 0, 0, 0, 0]), 4);
+    let entry = |i: usize, p: usize, n: usize| {
+        HostUser::store(256 + 16 * i, &p.to_le_bytes()).unwrap();
+        HostUser::store(264 + 16 * i, &n.to_le_bytes()).unwrap();
+    };
+    entry(0, 64, 2);
+    entry(1, usize::MAX, 0);
+    for (addr, n) in [(1023, 2), (65, 15), (65, usize::MAX), (usize::MAX, 1)] {
+        entry(2, addr, n);
+        assert_eq!(
+            f.resident_ram::<ResidentUser>(66, 3, 256, 3, (10, 0)),
+            Ok(None)
+        );
+        assert_eq!(call!(62, [4, 0, 2, 0, 0, 0]), 0);
+    }
+    entry(2, 66, 2);
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(66, 3, 256, 3, (10, 0)),
+        Ok(Some(4))
+    );
+    assert_eq!(call!(62, [4, 0, 1, 0, 0, 0]), 4);
+    assert_eq!(call!(62, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(63, 4, 1023, 4, (20, 0)),
+        Ok(None)
+    );
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(63, 3, 128, 2, (20, 0)),
+        Ok(Some(2))
+    );
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(63, 4, 130, 5, (21, 0)),
+        Ok(Some(2))
+    );
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(63, 4, 132, 1, (22, 0)),
+        Ok(Some(0))
+    );
+    USER.with_borrow(|b| assert_eq!(&b[128..132], b"abcd"));
+    assert_eq!(call!(80, [4, 512, 0, 0, 0, 0]), 0);
+    assert!(user_word(584) >= 20);
+    assert_eq!(user_word(600), 10);
+    assert_eq!(call!(56, [cwd, 16, 0o2001, 0, 0, 0]), 5);
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(66, 5, 256, 3, (23, 0)),
+        Ok(None)
+    );
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(63, 5, 128, 2, (23, 0)),
+        Ok(None)
+    );
+    assert_eq!(call!(26, [0, 0, 0, 0, 0, 0]), 6);
+    assert_eq!(call!(27, [6, 16, 3, 0, 0, 0]), 1);
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(63, 4, 128, 2, (24, 0)),
+        Ok(None)
+    );
+    assert_eq!(
+        f.resident_ram::<ResidentUser>(66, 3, 256, 3, (24, 0)),
+        Ok(None)
+    );
+    assert_eq!(call!(62, [4, 0, 1, 0, 0, 0]), 4);
 }
 
 #[test]
