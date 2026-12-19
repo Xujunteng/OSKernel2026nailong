@@ -293,6 +293,8 @@ struct Network {
     udp_storage: udp_rx::Payloads,
     tcp: tcp::Table,
     next_id: SocketId,
+    #[cfg(target_arch = "riscv64")]
+    local_sender: Option<SocketId>,
     next_port: u16,
 }
 impl Network {
@@ -323,6 +325,8 @@ impl Network {
             udp_storage: udp_rx::Payloads::default(),
             tcp: tcp::Table::default(),
             next_id: 1,
+            #[cfg(target_arch = "riscv64")]
+            local_sender: None,
             next_port: FIRST_PORT,
         }
     }
@@ -520,6 +524,13 @@ static NETWORK: UPSafeCell<Option<Network>> = unsafe { UPSafeCell::new(None) };
 fn with<T>(f: impl FnOnce(&mut Network) -> T) -> T {
     f(NETWORK.exclusive_access().get_or_insert_with(Network::new))
 }
+// A hint for one voluntary yield before parking, never proof of readiness.
+// IDs do not repeat. A stale hint can only cost a single retry.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn take_local_turn(id: SocketId) -> bool {
+    with(|n| n.local_sender.take() == Some(id))
+}
+
 /// The local IP device is installed once and has no carrier transitions.
 pub(crate) fn loopback_up() -> bool {
     with(|net| net.iface.has_ip_addr(Ipv4Address::from(LOCAL)))

@@ -670,11 +670,15 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                 }
                 let starting =
                     id == 203 && expected.is_none() && crate::ipv4::tcp::connecting_locally(socket);
+                let reply = expected.is_none()
+                    && deadline.is_none()
+                    && matches!(id, 63 | 65 | 207 | 212)
+                    && crate::ipv4::take_local_turn(socket);
                 expected = Some(socket);
-                if starting {
-                    // Dispatch other ready tasks once while the SYN is
-                    // queued. Recheck this same socket on return. Wire
-                    // handshakes keep the usual timed wait.
+                if starting || reply {
+                    // One dispatch for a local SYN or a possible response
+                    // to a local send. Recheck the same binding on return.
+                    // An empty retry takes the normal timed wait.
                     task::suspend_current_and_run_next();
                     continue;
                 }

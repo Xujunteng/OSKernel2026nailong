@@ -200,6 +200,10 @@ impl Network {
         let mut sent = udp::Sent::new(data.len());
         if let Some(target) = recipient(&mut self.descriptors, to, peer) {
             target.enqueue_local(sender, peer, data, &mut self.udp_storage, &mut sent);
+            #[cfg(target_arch = "riscv64")]
+            if sent.readable.is_some() && !sent.pressure && target.id != sender {
+                self.local_sender = Some(sender);
+            }
         }
         sent
     }

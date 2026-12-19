@@ -207,6 +207,11 @@ impl Network {
         }
         let limit = self.sock(rx).recv_capacity() + self.sock(h).send_capacity();
         self.reserve_delivery(j, len, limit);
-        self.tcp.entries[j].local_stream.push(len, copy)
+        let result = self.tcp.entries[j].local_stream.push(len, copy);
+        #[cfg(target_arch = "riscv64")]
+        if matches!(result, Some(Ok(_))) {
+            self.local_sender = Some(self.tcp.entries[i].id);
+        }
+        result
     }
 }
