@@ -45,7 +45,42 @@ __alltraps:
     bnez t1, .Lfull_trap
     ld t1, 70*8(sp)
     bnez t1, .Lidentity
-    # A nonblocking resident attempt also saves FP and CSR state.
+    # In-trap fast path for batch-cached regular RAM lseek(SEEK_SET | SEEK_CUR).
+    li t1, 62
+    bne a7, t1, .Lresident_go
+    li t1, 1
+    bltu t1, a2, .Lresident_go
+    ld t1, 10*8(sp)
+    ld t2, 76*8(sp)
+    bne t1, t2, .Lresident_go
+    ld t2, 11*8(sp)
+    ld t1, 77*8(sp)
+    beqz a2, .Lseek_check
+    ld t1, 0(t1)
+    add t2, t2, t1
+    ld t1, 77*8(sp)
+.Lseek_check:
+    bltz t2, .Lresident_go
+    sd t2, 0(t1)
+    addi t0, t0, -1
+    sd t0, 72*8(sp)
+    csrr t1, sepc
+    addi t1, t1, 4
+    csrw sepc, t1
+    ld t1, 73*8(sp)
+    rdtime t0
+    sub t0, t0, a0
+    add t1, t1, t0
+    sd t1, 73*8(sp)
+    mv a0, t2
+    ld a1, 11*8(sp)
+    ld t0, 5*8(sp)
+    ld t1, 6*8(sp)
+    ld t2, 7*8(sp)
+    csrrw sp, sscratch, sp
+    sret
+.Lresident_go:
+    # A nonblocking resident attempt also saves caller-saved GP state.
     ld a1, 71*8(sp)
     j .Lfull_trap
 .Lidentity:

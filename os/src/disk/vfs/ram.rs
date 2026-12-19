@@ -2216,6 +2216,38 @@ impl Ram {
         }
     }
 
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    #[cold]
+    #[inline(never)]
+    unsafe fn read_raw_fast_multi(
+        &mut self,
+        index: usize,
+        offset: usize,
+        dst: *mut u8,
+        len: usize,
+    ) {
+        let node = &self.nodes[index];
+        let mut done = 0;
+        let mut hint = offset >> 12;
+        while done < len {
+            let position = offset + done;
+            let within = position & (BLOCK - 1);
+            let count = (BLOCK - within).min(len - done);
+            // SAFETY: `done + count <= len`.
+            let target = unsafe { dst.add(done) };
+            if let Some(slot) = node.page_with_hint(position >> 12, &mut hint) {
+                self.pool.edit(slot, |page| {
+                    // SAFETY: disjoint valid page slice and validated user slice.
+                    unsafe { fast_copy_bytes(page.as_ptr().add(within), target, count) };
+                });
+            } else {
+                // SAFETY: validated writable user slice.
+                unsafe { fast_zero_bytes(target, count) };
+            }
+            done += count;
+        }
+    }
+
     /// Direct read from a batch-validated unmapped RAM node (`index`) into a
     /// pre-validated, resident, contiguous physical user buffer `dst..dst+len`.
     ///
@@ -2249,28 +2281,11 @@ impl Ram {
                     unsafe { fast_zero_bytes(dst, len) };
                 }
             } else {
-                let mut done = 0;
-                let mut hint = offset >> 12;
-                while done < len {
-                    let position = offset + done;
-                    let within = position & (BLOCK - 1);
-                    let count = (BLOCK - within).min(len - done);
-                    // SAFETY: `done + count <= len`.
-                    let target = unsafe { dst.add(done) };
-                    if let Some(slot) = node.page_with_hint(position >> 12, &mut hint) {
-                        self.pool.edit(slot, |page| {
-                            // SAFETY: disjoint valid page slice and validated user slice.
-                            unsafe { fast_copy_bytes(page.as_ptr().add(within), target, count) };
-                        });
-                    } else {
-                        // SAFETY: validated writable user slice.
-                        unsafe { fast_zero_bytes(target, count) };
-                    }
-                    done += count;
-                }
+                // SAFETY: caller validated `dst..dst+len`.
+                unsafe { self.read_raw_fast_multi(index, offset, dst, len) };
             }
         }
-        Self::update_atime_fast(node, atime);
+        Self::update_atime_fast(&mut self.nodes[index], atime);
         Ok(len)
     }
 
@@ -2343,94 +2358,50 @@ impl Ram {
         Ok(total)
     }
 
-    /// Direct write into a batch-validated unmapped RAM node (`index`) from a
-    /// pre-validated, resident, contiguous physical user buffer `src..src+len`,
-    /// updating `mtime`/`ctime` in place.
-    ///
-    /// # Safety
-    /// Caller must ensure `index`/`mount_root`/`mount_limit` were validated by
-    /// `inspect_fast_node` in the current non-blocking batch with `can_write == true`,
-    /// and `src..src+len` is a valid, readable, non-aliased resident user buffer.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn write_raw_fast(
+    #[cold]
+    #[inline(never)]
+    fn alloc_single_page_fast(
         &mut self,
         index: usize,
-        inode: u32,
         mount_root: u32,
         mount_limit: Option<usize>,
-        offset: u64,
+        logical: usize,
+        insert_idx: usize,
+    ) -> Result<usize> {
+        if let Some(limit) = mount_limit
+            && self.mount_blocks(mount_root) >= limit
+        {
+            return Err(ENOSPC);
+        }
+        let node = &mut self.nodes[index];
+        node.pages.try_reserve(1).map_err(|_| ENOSPC)?;
+        let slot = self.pool.allocate(false)?;
+        node.pages.insert(
+            insert_idx,
+            PageEntry {
+                logical,
+                slot,
+                initialized: false,
+            },
+        );
+        Ok(insert_idx)
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn write_raw_fast_multi(
+        &mut self,
+        index: usize,
+        mount_root: u32,
+        mount_limit: Option<usize>,
+        offset: usize,
         src: *const u8,
         len: usize,
         now: Option<(i64, u32)>,
     ) -> Result<usize> {
-        if len == 0 {
-            return Ok(0);
-        }
-        let offset = usize::try_from(offset).map_err(|_| EFBIG)?;
-        if offset >= MAX_FILE_SIZE {
-            return Err(EFBIG);
-        }
-        let len = len.min(MAX_FILE_SIZE - offset);
-        self.pool.invalidate_backing(inode, None);
-        let within = offset & (BLOCK - 1);
-        if len <= BLOCK - within {
-            let logical = offset >> 12;
-            let (page_idx, existed) = match self.nodes[index].page_index(logical) {
-                Ok(idx) => (idx, true),
-                Err(insert_idx) => {
-                    if let Some(limit) = mount_limit
-                        && self.mount_blocks(mount_root) >= limit
-                    {
-                        return Err(ENOSPC);
-                    }
-                    let node = &mut self.nodes[index];
-                    node.pages.try_reserve(1).map_err(|_| ENOSPC)?;
-                    let slot = self.pool.allocate(false)?;
-                    node.pages.insert(
-                        insert_idx,
-                        PageEntry {
-                            logical,
-                            slot,
-                            initialized: false,
-                        },
-                    );
-                    (insert_idx, false)
-                }
-            };
-            let node = &mut self.nodes[index];
-            if offset > node.size {
-                node.zero_growth_gap(&self.pool, offset);
-            }
-            let slot = node.pages[page_idx].slot;
-            self.pool.edit(slot, |page| {
-                // SAFETY: `src..src+len` is validated readable and disjoint from `page`.
-                unsafe { fast_copy_bytes(src, page.as_mut_ptr().add(within), len) };
-                if !existed && len != BLOCK && !PagePool::slot_prezeroed(slot) {
-                    if within != 0 {
-                        // SAFETY: `within <= BLOCK`, inside `page`.
-                        unsafe { fast_zero_bytes(page.as_mut_ptr(), within) };
-                    }
-                    if within + len < BLOCK {
-                        // SAFETY: `within + len <= BLOCK`, inside `page`.
-                        unsafe {
-                            fast_zero_bytes(
-                                page.as_mut_ptr().add(within + len),
-                                BLOCK - (within + len),
-                            )
-                        };
-                    }
-                }
-            });
-            node.pages[page_idx].initialized = true;
-            node.size = node.size.max(offset + len);
-            if let Some(ts) = now {
-                node.times[1] = ts;
-                node.times[2] = ts;
-            }
-            return Ok(len);
-        }
         let mut mount_used: Option<usize> = None;
         let mut done = 0;
         let mut gapped = offset <= self.nodes[index].size;
@@ -2520,6 +2491,85 @@ impl Ram {
             }
         }
         Ok(done)
+    }
+
+    /// Direct write into a batch-validated unmapped RAM node (`index`) from a
+    /// pre-validated, resident, contiguous physical user buffer `src..src+len`,
+    /// updating `mtime`/`ctime` in place.
+    ///
+    /// # Safety
+    /// Caller must ensure `index`/`mount_root`/`mount_limit` were validated by
+    /// `inspect_fast_node` in the current non-blocking batch with `can_write == true`,
+    /// and `src..src+len` is a valid, readable, non-aliased resident user buffer.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn write_raw_fast(
+        &mut self,
+        index: usize,
+        inode: u32,
+        mount_root: u32,
+        mount_limit: Option<usize>,
+        offset: u64,
+        src: *const u8,
+        len: usize,
+        now: Option<(i64, u32)>,
+    ) -> Result<usize> {
+        if len == 0 {
+            return Ok(0);
+        }
+        let offset = usize::try_from(offset).map_err(|_| EFBIG)?;
+        if offset >= MAX_FILE_SIZE {
+            return Err(EFBIG);
+        }
+        let len = len.min(MAX_FILE_SIZE - offset);
+        self.pool.invalidate_backing(inode, None);
+        let within = offset & (BLOCK - 1);
+        if len <= BLOCK - within {
+            let logical = offset >> 12;
+            let (page_idx, existed) = match self.nodes[index].page_index(logical) {
+                Ok(idx) => (idx, true),
+                Err(insert_idx) => (
+                    self.alloc_single_page_fast(index, mount_root, mount_limit, logical, insert_idx)?,
+                    false,
+                ),
+            };
+            let node = &mut self.nodes[index];
+            if offset > node.size {
+                node.zero_growth_gap(&self.pool, offset);
+            }
+            let slot = node.pages[page_idx].slot;
+            self.pool.edit(slot, |page| {
+                // SAFETY: `src..src+len` is validated readable and disjoint from `page`.
+                unsafe { fast_copy_bytes(src, page.as_mut_ptr().add(within), len) };
+                if !existed && len != BLOCK && !PagePool::slot_prezeroed(slot) {
+                    if within != 0 {
+                        // SAFETY: `within <= BLOCK`, inside `page`.
+                        unsafe { fast_zero_bytes(page.as_mut_ptr(), within) };
+                    }
+                    if within + len < BLOCK {
+                        // SAFETY: `within + len <= BLOCK`, inside `page`.
+                        unsafe {
+                            fast_zero_bytes(
+                                page.as_mut_ptr().add(within + len),
+                                BLOCK - (within + len),
+                            )
+                        };
+                    }
+                }
+            });
+            node.pages[page_idx].initialized = true;
+            node.size = node.size.max(offset + len);
+            if let Some(ts) = now {
+                node.times[1] = ts;
+                node.times[2] = ts;
+            }
+            return Ok(len);
+        }
+        // SAFETY: caller validated `src..src+len`.
+        unsafe {
+            self.write_raw_fast_multi(index, mount_root, mount_limit, offset, src, len, now)
+        }
     }
 
     /// Direct gather write into a batch-validated unmapped RAM node (`index`)
@@ -3635,7 +3685,7 @@ impl Ram {
 ///
 /// # Safety
 /// `src..src+len` and `dst..dst+len` must be valid, readable/writable, and non-overlapping.
-#[inline]
+#[inline(never)]
 pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
     if len == 0 {
         return;
@@ -3763,7 +3813,7 @@ pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut l
 ///
 /// # Safety
 /// `dst..dst+len` must be valid and writable.
-#[inline]
+#[inline(never)]
 pub(crate) unsafe fn fast_zero_bytes(mut dst: *mut u8, mut len: usize) {
     if len == 0 {
         return;

@@ -5802,6 +5802,19 @@ impl FileState {
         self.try_ram_sync(fd)
     }
 
+    /// Return `(fd, &mut offset)` for the currently cached batch-scoped regular
+    /// RAM fd so single-hart trap assembly can serve `lseek(SEEK_SET|SEEK_CUR)`
+    /// without leaving trap mode. Valid only until the end of the active batch.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[inline]
+    pub(crate) fn fast_ram_offset_ptr(&mut self, cache: &FastRamFd) -> Option<(usize, *mut u64)> {
+        if cache.fd == usize::MAX {
+            return None;
+        }
+        let file = self.files[cache.slot].as_mut()?;
+        Some((cache.fd, core::ptr::addr_of_mut!(file.offset)))
+    }
+
     #[cfg(test)]
     pub(crate) unsafe fn try_ram_read_raw(
         &mut self,

@@ -42,24 +42,19 @@ pub(super) fn prepare(cx: &mut TrapContext, user: usize) -> Option<usize> {
     cx.inline_sp = addr_of_mut!(STACK) as usize + core::mem::size_of::<Stack>();
     cx.answer = handle as *const () as usize;
     cx.query = 0;
+    cx.seek_fd = usize::MAX;
+    cx.seek_off_ptr = 0;
     Some((8usize << 60) | ((shadow as usize) >> 12))
 }
 
-// All calls must finish synchronously. A miss must have no visible
-// effects: the original ecall is retried on the full kernel stack.
-// Returns `Some((retval, wrote_exec))` where `wrote_exec` indicates whether
-// any executable user page was written (requiring `fence.i`).
-fn attempt(regs: &[usize; 32], now_ticks: usize) -> Option<(usize, bool)> {
-    let args = regs[10..16].try_into().unwrap();
+#[cold]
+#[inline(never)]
+fn attempt_other(regs: &[usize; 32], now_ticks: usize) -> Option<(usize, bool)> {
+    let args: [usize; 6] = regs[10..16].try_into().unwrap();
     let [a, b, c, d, e, _] = args;
     match regs[17] {
-        62 => crate::disk::resident_lseek(a, b as i64, c),
-        63 => crate::disk::resident_ram_rw(a, b, c, None, false, now_ticks),
-        64 => crate::disk::resident_ram_rw(a, b, c, None, true, now_ticks),
         65 => crate::disk::resident_ram_iov(a, b, c, None, false, now_ticks),
         66 => crate::disk::resident_ram_iov(a, b, c, None, true, now_ticks),
-        67 => crate::disk::resident_ram_rw(a, b, c, Some(d as i64), false, now_ticks),
-        68 => crate::disk::resident_ram_rw(a, b, c, Some(d as i64), true, now_ticks),
         69 => crate::disk::resident_ram_iov(a, b, c, Some(d as i64), false, now_ticks),
         70 => crate::disk::resident_ram_iov(a, b, c, Some(d as i64), true, now_ticks),
         72 => crate::disk::resident_select(args),
@@ -94,11 +89,46 @@ fn attempt(regs: &[usize; 32], now_ticks: usize) -> Option<(usize, bool)> {
     }
 }
 
+// All calls must finish synchronously. A miss must have no visible
+// effects: the original ecall is retried on the full kernel stack.
+// Returns `Some((retval, wrote_exec))` where `wrote_exec` indicates whether
+// any executable user page was written (requiring `fence.i`).
+#[inline]
+fn attempt(regs: &[usize; 32], now_ticks: usize) -> Option<(usize, bool)> {
+    match regs[17] {
+        63 => crate::disk::resident_ram_rw(regs[10], regs[11], regs[12], None, false, now_ticks),
+        64 => crate::disk::resident_ram_rw(regs[10], regs[11], regs[12], None, true, now_ticks),
+        67 => crate::disk::resident_ram_rw(
+            regs[10],
+            regs[11],
+            regs[12],
+            Some(regs[13] as i64),
+            false,
+            now_ticks,
+        ),
+        68 => crate::disk::resident_ram_rw(
+            regs[10],
+            regs[11],
+            regs[12],
+            Some(regs[13] as i64),
+            true,
+            now_ticks,
+        ),
+        62 => crate::disk::resident_lseek(regs[10], regs[11] as i64, regs[12]),
+        _ => attempt_other(regs, now_ticks),
+    }
+}
+
 extern "C" fn handle(cx: &mut TrapContext, now_ticks: usize) -> usize {
     // Interrupts are masked and all user pointers are validated before access,
     // so stvec remains at TRAMPOLINE across resident hits (avoiding two csrw
     // stvec EXIT_TBs per syscall). Misses restore trap_from_kernel in trap_handler.
     if let Some((value, wrote_exec)) = attempt(&cx.x, now_ticks) {
+        let (seek_fd, seek_off_ptr) = crate::disk::resident_seek_hint();
+        if cx.seek_fd != seek_fd {
+            cx.seek_fd = seek_fd;
+            cx.seek_off_ptr = seek_off_ptr;
+        }
         cx.x[10] = value;
         if wrote_exec { 2 } else { 1 }
     } else {

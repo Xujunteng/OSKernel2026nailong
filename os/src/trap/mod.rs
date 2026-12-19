@@ -218,7 +218,8 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize) -> usize {
         let tgid = task.tgid();
         let pid = task.getpid();
         let cred = *task.credentials.exclusive_access();
-        if !crate::disk::prepare_resident_batch(tgid, pid, cred) {
+        let fsize = crate::task::disk_suite::rlimit::fsize_soft_limit();
+        if !crate::disk::prepare_resident_batch(tgid, pid, cred, user, fsize) {
             return user;
         }
         cx.remaining = 4096;

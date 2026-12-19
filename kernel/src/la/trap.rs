@@ -18,6 +18,9 @@ global_asm!(include_str!("trap.S"),
     account_cpu = const cfg!(feature = "la-suite") as u8,
     user_enter = const offset_of!(Context, user_enter),
     user_leave = const offset_of!(Context, user_leave),
+    seek_fd = const offset_of!(Context, seek_fd),
+    seek_off_ptr = const offset_of!(Context, seek_off_ptr),
+    seek_rem = const offset_of!(Context, seek_rem),
     user_va_bits = const USER_VA_BITS,
     nx_probe = const cfg!(feature = "la-nx-hit-probe") as u8,
     nx_refill = const cfg!(all(feature = "la-nx-refill", not(feature = "la-nx-guard"))) as u8,
@@ -37,6 +40,9 @@ pub struct Context {
     plv: usize,
     user_enter: u64,
     user_leave: u64,
+    pub(crate) seek_fd: usize,
+    pub(crate) seek_off_ptr: usize,
+    pub(crate) seek_rem: usize,
 }
 
 impl Context {
@@ -54,6 +60,9 @@ impl Context {
             plv: 0,
             user_enter: 0,
             user_leave: 0,
+            seek_fd: usize::MAX,
+            seek_off_ptr: 0,
+            seek_rem: 0,
         }
     }
 
@@ -140,7 +149,7 @@ pub(crate) unsafe fn resume_until(
     context: &mut Context,
     timer: &mut super::timer::DispatchTimer,
     deadline: u64,
-    inline: impl FnMut(&Context) -> Option<usize>,
+    inline: impl FnMut(&mut Context) -> Option<usize>,
 ) -> Trap {
     timer.arm_until(deadline);
     // SAFETY: the suite owns the timer and mappings through the whole batch.
@@ -158,7 +167,7 @@ unsafe fn enter(
     space: &AddressSpace<'_>,
     context: &mut Context,
     timed: bool,
-    mut inline: impl FnMut(&Context) -> Option<usize>,
+    mut inline: impl FnMut(&mut Context) -> Option<usize>,
 ) -> Trap {
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
     // The boot hart is the only ASID owner. PLV0 uses direct windows
@@ -190,6 +199,9 @@ unsafe fn enter(
                 f: [0; 8],
                 fcsr: 0,
             };
+            context.seek_fd = usize::MAX;
+            context.seek_off_ptr = 0;
+            context.seek_rem = 4096;
             __la_fp_enter(context, &mut kfp);
             __la_enter_nofp(context, prmd);
             let mut elapsed = 0u64;
@@ -206,6 +218,9 @@ unsafe fn enter(
                 context.pc += 4;
                 __la_enter_nofp(context, prmd);
             }
+            context.seek_fd = usize::MAX;
+            context.seek_off_ptr = 0;
+            context.seek_rem = 0;
             __la_fp_exit(context, &kfp);
             context.user_enter = context.user_enter.wrapping_sub(elapsed);
         } else {
