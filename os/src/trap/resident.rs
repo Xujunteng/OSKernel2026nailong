@@ -58,6 +58,8 @@ fn attempt(regs: &[usize; 32]) -> Option<usize> {
     match regs[17] {
         op @ (63 | 64 | 66) => crate::disk::resident_ram_io(op, a, b, c),
         72 => crate::disk::resident_select(args),
+        79 if args[3] == 0x1000 => crate::disk::resident_stat(a, Some(b), c),
+        80 => crate::disk::resident_stat(a, None, b),
         113 if matches!(a as i32, 1 | 4 | 7) => {
             if !resident(crate::task::current_user_token(), b, 16, UserAccess::Write) {
                 return None;

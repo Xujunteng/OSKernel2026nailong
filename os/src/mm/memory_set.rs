@@ -514,7 +514,7 @@ impl MemorySet {
                     &[],
                     crate::linux_credentials::Credentials::ROOT.auxv(),
                     RV_DISK_STACK_SIZE,
-                    read_interpreter,
+                    |name, _| read_interpreter(name),
                 )
                 .map_err(|err| match err {
                     -2 => "initial ELF interpreter not found",
@@ -560,12 +560,15 @@ impl MemorySet {
         envp: &[&[u8]],
         ids: [usize; 4],
         stack_limit: usize,
-        read_interpreter: impl FnOnce(&str) -> Result<&'a [u8], isize>,
+        read_interpreter: impl FnOnce(&str, &mut Option<(u32, usize)>) -> Result<&'a [u8], isize>,
     ) -> Result<(Self, usize, usize), isize> {
         let (mut image, interpreter) =
             super::linux_elf::parse_program(data).map_err(|_| -8isize)?;
+        // Always start with an empty scratch key. The read itself may not
+        // be skipped: only full immutable executable pages can be reused.
+        let mut loader_key = None;
         let loader = if let Some(name) = interpreter {
-            let bytes = read_interpreter(name)?;
+            let bytes = read_interpreter(name, &mut loader_key)?;
             let ld = super::linux_elf::parse_interpreter(bytes, &image).map_err(|_| -80isize)?; // ELIBBAD
             image.stack_bottom = ld.stack_bottom;
             image.interpreter_base = ld.interpreter_base;
@@ -605,6 +608,7 @@ impl MemorySet {
             })
             .map_err(|_| -8isize)?;
         let entry = if let Some((ld, bytes)) = loader {
+            super::select_exec_text(loader_key);
             memory
                 .map_linux_segments(bytes, &ld, true)
                 .map_err(|_| -80isize)?;
@@ -711,10 +715,9 @@ impl MemorySet {
                 let flags = PTEFlags::from_bits(permission.bits).unwrap();
                 let mut remaining = bytes;
                 let mut offset = segment.vaddr % PAGE_SIZE;
-                // Interpreter data comes from different scratch. Writable
-                // segments, partial pages and BSS always remain per-exec.
-                let text = !interpreter
-                    && segment.offset == 0
+                // The loader selects the corresponding file key separately
+                // for PT_INTERP. Writable, partial and BSS pages stay private.
+                let text = segment.offset == 0
                     && offset == 0
                     && flags.contains(PTEFlags::X)
                     && !flags.contains(PTEFlags::W);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Synthetic RV guest. Use two equal-sized immutable files with different
+// Synthetic RV guest. Use four equal-sized immutable files with different
 // bytes. Every exec sees the original bytes even after a private write.
 #include "a_wait_guest.h"
 
@@ -48,6 +48,11 @@ void _start(void) {
         execute("/one");
         execute("/one");
         execute("/two");
+        execute("/two");
+        // Hit an older image, evict the least recently used, then reload.
+        execute("/three");
+        execute("/one");
+        execute("/four");
         execute("/two");
     }
     SAY("RV exec text and private fork pages verified\n");

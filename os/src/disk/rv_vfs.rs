@@ -207,6 +207,30 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     FileState::handles(id).then(|| file_transfer(id, args).unwrap_or_else(|error| error))
 }
 
+/// Read the current RAM inode every time. Do not resolve paths or fault
+/// while the temporary root is active. No VFS borrow spans the copy out.
+pub(crate) fn resident_stat(fd: usize, path: Option<usize>, out: usize) -> Option<usize> {
+    let token = current_user_token();
+    if let Some(addr) = path {
+        if !mm::resident_user_buffer(token, addr, 1, UserAccess::Read) {
+            return None;
+        }
+        let mut first = [0];
+        UserMemory::load(addr, &mut first).ok()?;
+        if first[0] != 0 {
+            return None;
+        }
+    }
+    if 128 > crate::config::PAGE_SIZE - out % crate::config::PAGE_SIZE
+        || !mm::resident_user_buffer(token, out, 128, UserAccess::Write)
+    {
+        return None;
+    }
+    let bytes = with_process_files(|files| Ok(files.resident_stat(fd))).ok()??;
+    UserMemory::store(out, &bytes).ok()?;
+    Some(0)
+}
+
 /// Only a ready, single regular-file set without a mask or nonzero timeout.
 /// The original syscall handles faults, mixed sets and any need to sleep.
 pub(crate) fn resident_select([n, read, write, except, time, sigarg]: [usize; 6]) -> Option<usize> {

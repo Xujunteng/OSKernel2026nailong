@@ -205,7 +205,7 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize) -> usize {
     // ecall. The handler rechecks the actual operation and all arguments.
     let window = match query {
         63 | 64 | 66 => (1..=crate::config::PAGE_SIZE).contains(&cx.x[10]),
-        72 | 113 | 134 => true,
+        72 | 79 | 80 | 113 | 134 => true,
         _ => false,
     };
     if !(window || matches!(query, 172 | 173 | 178))

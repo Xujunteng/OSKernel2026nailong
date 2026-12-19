@@ -75,12 +75,17 @@ pub struct StackFrameAllocator {
     // The free marker keeps release of sparse mappings linear in their size.
     #[cfg(feature = "disk-suite")]
     private_refs: Vec<u32>,
-    // Only consecutive executions of one read-only EXT4 image share text.
-    // Each cached page owns a reference independent of the user mappings.
+    // Active image first, then most recently used. A shell helper, its
+    // interpreter and the next executable can alternate without thrashing.
     #[cfg(feature = "disk-suite")]
-    text_key: Option<(u32, usize)>,
-    #[cfg(feature = "disk-suite")]
-    text: Vec<PhysPageNum>,
+    text: [TextImage; 3],
+}
+
+#[cfg(feature = "disk-suite")]
+#[derive(Default)]
+struct TextImage {
+    key: Option<(u32, usize)>,
+    pages: Vec<PhysPageNum>,
 }
 
 impl StackFrameAllocator {
@@ -102,13 +107,18 @@ impl StackFrameAllocator {
     }
 
     #[cfg(feature = "disk-suite")]
-    fn clear_text(&mut self) {
-        self.text_key = None;
-        while let Some(ppn) = self.text.pop() {
+    fn clear_image(&mut self, index: usize) {
+        self.text[index].key = None;
+        while let Some(ppn) = self.text[index].pages.pop() {
             self.release_private(ppn);
         }
     }
-
+    #[cfg(feature = "disk-suite")]
+    fn clear_text(&mut self) {
+        for i in 0..self.text.len() {
+            self.clear_image(i);
+        }
+    }
     pub fn init(&mut self, l: PhysPageNum, r: PhysPageNum) {
         self.start = l.0;
         self.current = l.0;
@@ -130,9 +140,7 @@ impl FrameAllocator for StackFrameAllocator {
             #[cfg(feature = "disk-suite")]
             private_refs: Vec::new(),
             #[cfg(feature = "disk-suite")]
-            text_key: None,
-            #[cfg(feature = "disk-suite")]
-            text: Vec::new(),
+            text: Default::default(),
         }
     }
     fn alloc(&mut self) -> Option<PhysPageNum> {
@@ -209,15 +217,27 @@ pub(super) fn have_frames(needed: usize) -> bool {
     a.end - a.current + a.recycled.len() >= needed
 }
 
-/// The caller rechecks permissions and obtains this key only from
-/// FileState::copy_exec. Writable files and synthetic views have no key.
+/// Both executable and PT_INTERP loaders resolve permissions on every exec.
+/// Only immutable EXT4 data has a key. None also invalidates at group
+/// boundaries and on drop_caches. Live PTEs keep their own references.
 #[cfg(feature = "disk-suite")]
 pub(crate) fn select_exec_text(key: Option<(u32, usize)>) {
     let mut a = FRAME_ALLOCATOR.exclusive_access();
-    if a.text_key != key {
+    if key.is_none() {
         a.clear_text();
-        a.text_key = key;
+        return;
     }
+    let index = a
+        .text
+        .iter()
+        .position(|image| image.key == key)
+        .unwrap_or_else(|| {
+            let last = a.text.len() - 1;
+            a.clear_image(last);
+            a.text[last].key = key;
+            last
+        });
+    a.text[..=index].rotate_right(1);
 }
 
 /// Copy a complete, aligned page into a fresh frame. Like clear_frame,
@@ -256,9 +276,9 @@ pub(super) fn image_frame(
 ) -> Option<PhysPageNum> {
     let mut a = FRAME_ALLOCATOR.exclusive_access();
     let index = text_index
-        .filter(|&i| i < 512 && offset == 0 && bytes.len() == PAGE_SIZE && a.text_key.is_some());
+        .filter(|&i| i < 512 && offset == 0 && bytes.len() == PAGE_SIZE && a.text[0].key.is_some());
     if let Some(i) = index
-        && let Some(&ppn) = a.text.get(i)
+        && let Some(&ppn) = a.text[0].pages.get(i)
     {
         drop(a);
         retain_private(ppn);
@@ -278,12 +298,15 @@ pub(super) fn image_frame(
         clear_frame(ppn);
         ppn.get_bytes_array()[offset..offset + bytes.len()].copy_from_slice(bytes);
     }
-    // Keep at most 2 MiB of contiguous, complete, immutable file pages.
+    // Keep at most 2 MiB per image of contiguous, complete, immutable file pages.
     // No copy or user mapping is published until initialization finishes.
-    if index == Some(a.text.len()) && a.text_key.is_some() && a.text.try_reserve(1).is_ok() {
+    if index == Some(a.text[0].pages.len())
+        && a.text[0].key.is_some()
+        && a.text[0].pages.try_reserve(1).is_ok()
+    {
         let start = a.start;
         a.private_refs[ppn.0 - start] += 1;
-        a.text.push(ppn);
+        a.text[0].pages.push(ppn);
     }
     Some(ppn)
 }
@@ -350,7 +373,7 @@ pub(crate) fn frame_memory() -> crate::disk::MemoryPages {
         total: a.end - a.start,
         free: a.end - a.current + a.recycled.len(),
         shared: a.shared_anon,
-        cached: a.shared_anon + a.text.len(),
+        cached: a.shared_anon + a.text.iter().map(|image| image.pages.len()).sum::<usize>(),
     }
 }
 

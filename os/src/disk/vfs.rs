@@ -3647,6 +3647,16 @@ impl FileState {
         if flags & !NO_AUTOMOUNT != EMPTY_PATH || mask & 0x8000_0000 != 0 {
             return None;
         }
+        Some(self.statx_record(self.resident_metadata(fd)?))
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn resident_stat(&self, fd: usize) -> Option<[u8; 128]> {
+        let node = self.resident_metadata(fd)?;
+        Some(encode_stat(node.meta, self.stat_device(node.inode)))
+    }
+
+    fn resident_metadata(&self, fd: usize) -> Option<Located> {
         let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
         let Object::Node(inode) = file.object else {
             return None;
@@ -3655,10 +3665,10 @@ impl FileState {
             return None;
         }
         let meta = self.ram.borrow().metadata(inode).ok()?;
-        Some(self.statx_record(Located {
+        Some(Located {
             meta,
             mount: file.mount,
-        }))
+        })
     }
 
     fn statx_attributes(&self, inode: u32) -> (u64, u64) {
@@ -6970,6 +6980,11 @@ fn iovec(entry: &[u8; 16]) -> (usize, usize) {
 }
 
 fn write_stat<U: User>(ptr: usize, meta: Metadata, device: blocks::DeviceNumber) -> Result<usize> {
+    U::store(ptr, &encode_stat(meta, device))?;
+    Ok(0)
+}
+
+fn encode_stat(meta: Metadata, device: blocks::DeviceNumber) -> [u8; 128] {
     let mut bytes = [0; 128];
     let dev = device.encoded();
     bytes[..8].copy_from_slice(&u64::from(dev).to_le_bytes());
@@ -6996,8 +7011,7 @@ fn write_stat<U: User>(ptr: usize, meta: Metadata, device: blocks::DeviceNumber)
     ] {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
-    U::store(ptr, &bytes)?;
-    Ok(0)
+    bytes
 }
 
 fn encode_statx(
