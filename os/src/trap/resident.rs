@@ -49,19 +49,19 @@ pub(super) fn prepare(cx: &mut TrapContext, user: usize) -> Option<usize> {
 // effects: the original ecall is retried on the full kernel stack.
 // Returns `Some((retval, wrote_exec))` where `wrote_exec` indicates whether
 // any executable user page was written (requiring `fence.i`).
-fn attempt(regs: &[usize; 32]) -> Option<(usize, bool)> {
+fn attempt(regs: &[usize; 32], now_ticks: usize) -> Option<(usize, bool)> {
     let args = regs[10..16].try_into().unwrap();
     let [a, b, c, d, e, _] = args;
     match regs[17] {
         62 => crate::disk::resident_lseek(a, b as i64, c),
-        63 => crate::disk::resident_ram_rw(a, b, c, None, false),
-        64 => crate::disk::resident_ram_rw(a, b, c, None, true),
-        65 => crate::disk::resident_ram_iov(a, b, c, None, false),
-        66 => crate::disk::resident_ram_iov(a, b, c, None, true),
-        67 => crate::disk::resident_ram_rw(a, b, c, Some(d as i64), false),
-        68 => crate::disk::resident_ram_rw(a, b, c, Some(d as i64), true),
-        69 => crate::disk::resident_ram_iov(a, b, c, Some(d as i64), false),
-        70 => crate::disk::resident_ram_iov(a, b, c, Some(d as i64), true),
+        63 => crate::disk::resident_ram_rw(a, b, c, None, false, now_ticks),
+        64 => crate::disk::resident_ram_rw(a, b, c, None, true, now_ticks),
+        65 => crate::disk::resident_ram_iov(a, b, c, None, false, now_ticks),
+        66 => crate::disk::resident_ram_iov(a, b, c, None, true, now_ticks),
+        67 => crate::disk::resident_ram_rw(a, b, c, Some(d as i64), false, now_ticks),
+        68 => crate::disk::resident_ram_rw(a, b, c, Some(d as i64), true, now_ticks),
+        69 => crate::disk::resident_ram_iov(a, b, c, Some(d as i64), false, now_ticks),
+        70 => crate::disk::resident_ram_iov(a, b, c, Some(d as i64), true, now_ticks),
         72 => crate::disk::resident_select(args),
         79 if d == 0x1000 => crate::disk::resident_stat(a, Some(b), c),
         80 => crate::disk::resident_stat(a, None, b),
@@ -94,9 +94,9 @@ fn attempt(regs: &[usize; 32]) -> Option<(usize, bool)> {
     }
 }
 
-extern "C" fn handle(cx: &mut TrapContext) -> usize {
+extern "C" fn handle(cx: &mut TrapContext, now_ticks: usize) -> usize {
     super::set_kernel_trap_entry();
-    let result = attempt(&cx.x);
+    let result = attempt(&cx.x, now_ticks);
     super::set_user_trap_entry();
     if let Some((value, wrote_exec)) = result {
         cx.x[10] = value;

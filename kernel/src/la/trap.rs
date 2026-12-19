@@ -83,8 +83,17 @@ impl Trap {
     }
 }
 
+#[repr(C)]
+struct KernelFp {
+    f: [u64; 8],
+    fcsr: u32,
+}
+
 unsafe extern "C" {
     fn __la_enter(context: *mut Context, prmd: usize);
+    fn __la_enter_nofp(context: *mut Context, prmd: usize);
+    fn __la_fp_enter(context: *const Context, kfp: *mut KernelFp);
+    fn __la_fp_exit(context: *mut Context, kfp: *const KernelFp);
 }
 
 /// Enter PLV3 and return to the kernel caller on the next synchronous trap.
@@ -171,11 +180,18 @@ unsafe fn enter(
         #[cfg(feature = "la-nx-guard")]
         asm!("csrwr $zero, 0x33", options(nostack));
         let prmd = if timed { 7 } else { 3 };
-        __la_enter(context, prmd);
         // Preserve the original quantum across short, nonblocking calls.
         // Bound the batch even with no pending interrupt. Charge only the
         // PLV3 intervals as user CPU time and retain the last trap verbatim.
+        // The inline handlers are pure integer code (zero FP instructions),
+        // so load/save user FP state once around the entire inline batch.
         if timed && !cfg!(feature = "la-nx-guard") {
+            let mut kfp = KernelFp {
+                f: [0; 8],
+                fcsr: 0,
+            };
+            __la_fp_enter(context, &mut kfp);
+            __la_enter_nofp(context, prmd);
             let mut elapsed = 0u64;
             for _ in 0..512 {
                 if context.plv != 3
@@ -188,9 +204,12 @@ unsafe fn enter(
                 elapsed = elapsed.wrapping_add(context.user_leave.wrapping_sub(context.user_enter));
                 context.regs[4] = value;
                 context.pc += 4;
-                __la_enter(context, prmd);
+                __la_enter_nofp(context, prmd);
             }
+            __la_fp_exit(context, &kfp);
             context.user_enter = context.user_enter.wrapping_sub(elapsed);
+        } else {
+            __la_enter(context, prmd);
         }
         #[cfg(feature = "la-nx-guard")]
         {

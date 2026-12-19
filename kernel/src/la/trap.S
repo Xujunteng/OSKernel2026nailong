@@ -1,8 +1,56 @@
 # GPL-3.0-only. LoongArch Vol. 1, PLV, DMW, TLB refill and ERTN.
 # SAVE0 holds a trusted kernel stack, SAVE1 and SAVE2 are trap scratch.
     .section .text.la_platform_trap, "ax"
+    .globl __la_fp_enter
+__la_fp_enter:
+    # a0 = *const Context, a1 = *mut KernelFp (8x u64 + u32 fcsr)
+    .irp n, 24,25,26,27,28,29,30,31
+        fst.d $f\n, $a1, 8 * (\n - 24)
+    .endr
+    movfcsr2gr $t0, $fcsr0
+    st.w    $t0, $a1, 64
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        fld.d $f\n, $a0, {fp} + 8 * \n
+    .endr
+    .irp n, 0,1,2,3,4,5,6,7
+        ld.bu $t1, $a0, {fcc} + \n
+        movgr2cf $fcc\n, $t1
+    .endr
+    ld.wu   $t1, $a0, {fcsr}
+    movgr2fcsr $fcsr0, $t1
+    la.local $t0, __la_exception
+    csrwr   $t0, 0x0c
+    ret
+
+    .globl __la_fp_exit
+__la_fp_exit:
+    # a0 = *mut Context, a1 = *const KernelFp
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        fst.d $f\n, $a0, {fp} + 8 * \n
+    .endr
+    .irp n, 0,1,2,3,4,5,6,7
+        movcf2gr $t1, $fcc\n
+        st.b $t1, $a0, {fcc} + \n
+    .endr
+    movfcsr2gr $t1, $fcsr0
+    st.w    $t1, $a0, {fcsr}
+    .irp n, 24,25,26,27,28,29,30,31
+        fld.d $f\n, $a1, 8 * (\n - 24)
+    .endr
+    ld.wu   $t0, $a1, 64
+    movgr2fcsr $fcsr0, $t0
+    ret
+
     .globl __la_enter
 __la_enter:
+    move    $t2, $zero
+    b       .Lla_enter_common
+
+    .globl __la_enter_nofp
+__la_enter_nofp:
+    li.w    $t2, 1
+
+.Lla_enter_common:
     addi.d  $sp, $sp, -192
     st.d    $a0, $sp, 0
     st.d    $ra, $sp, 8
@@ -10,21 +58,27 @@ __la_enter:
     .irp n, 21,22,23,24,25,26,27,28,29,30,31
         st.d $r\n, $sp, 24 + 8 * (\n - 21)
     .endr
+    st.d    $t2, $sp, 184
+    bnez    $t2, .Lskip_fp_enter_save
     .irp n, 24,25,26,27,28,29,30,31
         fst.d $f\n, $sp, 112 + 8 * (\n - 24)
     .endr
     movfcsr2gr $t0, $fcsr0
     st.w    $t0, $sp, 176
+.Lskip_fp_enter_save:
     move    $t0, $sp
     csrwr   $t0, 0x30
+    bnez    $t2, .Lskip_eentry_set
     la.local $t0, __la_exception
     csrwr   $t0, 0x0c
+.Lskip_eentry_set:
 
     move    $t0, $a0
     ld.d    $t1, $t0, {pc}
     csrwr   $t1, 0x06
     move    $t1, $a1
     csrwr   $t1, 0x01
+    bnez    $t2, .Lskip_fp_enter_load
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
         fld.d $f\n, $t0, {fp} + 8 * \n
     .endr
@@ -34,6 +88,7 @@ __la_enter:
     .endr
     ld.wu   $t1, $t0, {fcsr}
     movgr2fcsr $fcsr0, $t1
+.Lskip_fp_enter_load:
     .irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
         .if \n != 12
             ld.d $r\n, $t0, 8 * \n
@@ -71,6 +126,9 @@ __la_exception:
     st.d    $t1, $t0, 8 * 12
     csrrd   $t1, 0x32
     st.d    $t1, $t0, 8 * 13
+    csrrd   $t1, 0x30
+    ld.d    $t1, $t1, 184
+    bnez    $t1, .Lskip_fp_exit_save
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
         fst.d $f\n, $t0, {fp} + 8 * \n
     .endr
@@ -80,6 +138,7 @@ __la_exception:
     .endr
     movfcsr2gr $t1, $fcsr0
     st.w    $t1, $t0, {fcsr}
+.Lskip_fp_exit_save:
     csrrd   $t1, 0x06
     st.d    $t1, $t0, {pc}
     csrrd   $t1, 0x07
@@ -96,11 +155,14 @@ __la_exception:
     .irp n, 21,22,23,24,25,26,27,28,29,30,31
         ld.d $r\n, $sp, 24 + 8 * (\n - 21)
     .endr
+    ld.d    $t0, $sp, 184
+    bnez    $t0, .Lskip_fp_exit_restore
     .irp n, 24,25,26,27,28,29,30,31
         fld.d $f\n, $sp, 112 + 8 * (\n - 24)
     .endr
     ld.wu   $t0, $sp, 176
     movgr2fcsr $fcsr0, $t0
+.Lskip_fp_exit_restore:
     addi.d  $sp, $sp, 192
     ret
 

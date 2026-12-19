@@ -2156,6 +2156,77 @@ impl Ram {
     }
 
     /// Copy an unmapped RAM file directly into a pre-validated, resident,
+    /// contiguous physical user buffer `dst..dst+len` without re-translating,
+    /// optionally updating `atime` under the same mutable borrow.
+    ///
+    /// # Safety
+    /// Caller must ensure `dst..dst+len` is a valid, writable, non-aliased
+    /// resident user buffer while guest execution is stopped on this hart.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    pub(super) unsafe fn read_raw_atime(
+        &mut self,
+        inode: u32,
+        offset: u64,
+        dst: *mut u8,
+        len: usize,
+        atime: Option<((i64, u32), bool)>,
+    ) -> Result<Option<usize>> {
+        let index = Self::index(inode)?;
+        let node = &mut self.nodes[index];
+        if !node.live {
+            return Err(ENOENT);
+        }
+        if node.mappings != 0 {
+            return Ok(None);
+        }
+        let offset = usize::try_from(offset).map_err(|_| EINVAL)?;
+        let len = len.min(node.size.saturating_sub(offset));
+        if len != 0 {
+            let within = offset % BLOCK;
+            if len <= BLOCK - within {
+                if let Some(slot) = node.page(offset / BLOCK) {
+                    self.pool.edit(slot, |page| {
+                        // SAFETY: `dst..dst+len` is validated writable and disjoint from `page`.
+                        unsafe { fast_copy_bytes(page.as_ptr().add(within), dst, len) };
+                    });
+                } else {
+                    // SAFETY: `dst..dst+len` is validated writable.
+                    unsafe { fast_zero_bytes(dst, len) };
+                }
+            } else {
+                let mut done = 0;
+                let mut hint = offset / BLOCK;
+                while done < len {
+                    let position = offset + done;
+                    let within = position % BLOCK;
+                    let count = (BLOCK - within).min(len - done);
+                    // SAFETY: `done + count <= len`, so `dst.add(done)..dst.add(done+count)` is valid.
+                    let target = unsafe { dst.add(done) };
+                    if let Some(slot) = node.page_with_hint(position / BLOCK, &mut hint) {
+                        self.pool.edit(slot, |page| {
+                            // SAFETY: disjoint valid page slice and validated user slice.
+                            unsafe { fast_copy_bytes(page.as_ptr().add(within), target, count) };
+                        });
+                    } else {
+                        // SAFETY: validated writable user slice.
+                        unsafe { fast_zero_bytes(target, count) };
+                    }
+                    done += count;
+                }
+            }
+        }
+        if let Some((now, relative)) = atime
+            && node.fs_flags & FS_NOATIME_FL == 0
+        {
+            let [at, mt, ct] = node.times;
+            if !relative || at <= mt || at <= ct || now.0.saturating_sub(at.0) >= 86400 {
+                node.times[0] = now;
+            }
+        }
+        Ok(Some(len))
+    }
+
+    /// Copy an unmapped RAM file directly into a pre-validated, resident,
     /// contiguous physical user buffer `dst..dst+len` without re-translating.
     ///
     /// # Safety
@@ -3425,27 +3496,58 @@ pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut l
         src = s.cast::<u8>();
         dst = d.cast::<u8>();
     } else if len >= 32 {
-        while len >= 32 {
-            // SAFETY: disjoint valid ranges of at least 32 bytes; unaligned u64 access is safe.
+        // Align `dst` to 8 bytes and advance at least `skew` bytes so every
+        // aligned 64-bit load from `src - skew` stays strictly inside `[src, src+len)`.
+        let mut head = (8 - (dst as usize & 7)) & 7;
+        let skew = (src as usize + head) & 7;
+        if head < skew {
+            head += 8;
+        }
+        for _ in 0..head {
+            // SAFETY: `head <= 15 < len`, within valid non-overlapping bounds.
             unsafe {
-                let w0 = src.cast::<u64>().read_unaligned();
-                let w1 = src.add(8).cast::<u64>().read_unaligned();
-                let w2 = src.add(16).cast::<u64>().read_unaligned();
-                let w3 = src.add(24).cast::<u64>().read_unaligned();
-                dst.cast::<u64>().write_unaligned(w0);
-                dst.add(8).cast::<u64>().write_unaligned(w1);
-                dst.add(16).cast::<u64>().write_unaligned(w2);
-                dst.add(24).cast::<u64>().write_unaligned(w3);
+                dst.write(src.read());
+                src = src.add(1);
+                dst = dst.add(1);
+            }
+        }
+        len -= head;
+        let rshift = skew * 8;
+        let lshift = 64 - rshift;
+        // SAFETY: `head >= skew`, so `src.sub(skew)` is 8-byte aligned and `>= original_src`.
+        let mut s = unsafe { src.sub(skew) }.cast::<u64>();
+        let mut d = dst.cast::<u64>();
+        // SAFETY: `s` is 8-byte aligned inside `[original_src, original_src + original_len)`.
+        let mut prev = unsafe { s.read() };
+        // SAFETY: advancing to the next 8-byte aligned word inside the buffer.
+        s = unsafe { s.add(1) };
+        while len >= 40 {
+            // SAFETY: `s..s+4` reads up to `src + (8 - skew) + 31 <= src + 38 < src + len`.
+            unsafe {
+                let w0 = s.read();
+                let w1 = s.add(1).read();
+                let w2 = s.add(2).read();
+                let w3 = s.add(3).read();
+                d.write_volatile((prev >> rshift) | (w0 << lshift));
+                d.add(1).write_volatile((w0 >> rshift) | (w1 << lshift));
+                d.add(2).write_volatile((w1 >> rshift) | (w2 << lshift));
+                d.add(3).write_volatile((w2 >> rshift) | (w3 << lshift));
+                prev = w3;
+                s = s.add(4);
+                d = d.add(4);
                 src = src.add(32);
                 dst = dst.add(32);
             }
             len -= 32;
         }
-        while len >= 8 {
-            // SAFETY: disjoint valid ranges of at least 8 bytes.
+        while len >= 16 {
+            // SAFETY: `s` reads up to `src + (8 - skew) + 7 <= src + 14 < src + len`.
             unsafe {
-                dst.cast::<u64>()
-                    .write_unaligned(src.cast::<u64>().read_unaligned());
+                let w = s.read();
+                d.write_volatile((prev >> rshift) | (w << lshift));
+                prev = w;
+                s = s.add(1);
+                d = d.add(1);
                 src = src.add(8);
                 dst = dst.add(8);
             }

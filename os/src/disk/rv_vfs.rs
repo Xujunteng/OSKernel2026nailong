@@ -157,6 +157,70 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
     op(&mut files)
 }
 
+// Batch-scoped 4-entry direct-mapped software TLB for single-hart RV resident
+// calls. Cleared on every prepare_resident_batch(); no VM/PTE mutation can occur
+// while a resident batch is active.
+#[derive(Clone, Copy)]
+struct ResidentTlbEntry {
+    va_page: usize,
+    phys_page: usize,
+    perm: u8, // bit 0: read, bit 1: write, bit 2: exec
+}
+
+impl ResidentTlbEntry {
+    const EMPTY: Self = Self {
+        va_page: usize::MAX,
+        phys_page: 0,
+        perm: 0,
+    };
+}
+
+static mut RESIDENT_TLB: [ResidentTlbEntry; 4] = [ResidentTlbEntry::EMPTY; 4];
+
+#[inline]
+fn resident_tlb_slice(
+    token: usize,
+    start: usize,
+    len: usize,
+    access: UserAccess,
+) -> Option<(*mut u8, bool)> {
+    const PAGE: usize = crate::config::PAGE_SIZE;
+    let offset = start & (PAGE - 1);
+    if len == 0 || len > PAGE - offset {
+        return None;
+    }
+    let va_page = start & !(PAGE - 1);
+    let slot = (va_page >> 12) & 3;
+    let need = match access {
+        UserAccess::Read => 1u8,
+        UserAccess::Write => 2u8,
+    };
+    // SAFETY: single hart, interrupts masked during resident batch; cleared on every batch entry.
+    let entry = unsafe { (*core::ptr::addr_of!(RESIDENT_TLB))[slot] };
+    if entry.va_page == va_page && entry.perm & need == need {
+        return Some((
+            core::ptr::with_exposed_provenance_mut(entry.phys_page + offset),
+            entry.perm & 4 != 0,
+        ));
+    }
+    let (raw_ptr, is_exec) = mm::resident_user_slice(token, start, len, access)?;
+    let phys_page = raw_ptr.expose_provenance() - offset;
+    let mut perm = need | if is_exec { 4 } else { 0 };
+    if matches!(access, UserAccess::Write) {
+        // Writable user pages in Linux/Sv39 are also readable in this kernel.
+        perm |= 1;
+    }
+    // SAFETY: single hart, interrupts masked; invalidated before any VM change.
+    unsafe {
+        (*core::ptr::addr_of_mut!(RESIDENT_TLB))[slot] = ResidentTlbEntry {
+            va_page,
+            phys_page,
+            perm,
+        };
+    }
+    Some((raw_ptr, is_exec))
+}
+
 /// Pre-select the active task and its credentials once before entering a
 /// single-hart resident batch. No task switch or credential change can happen
 /// while the batch runs.
@@ -165,6 +229,10 @@ pub(crate) fn prepare_resident_batch(
     pid: usize,
     cred: crate::linux_credentials::Credentials,
 ) -> bool {
+    // SAFETY: single hart, interrupts masked before returning to user mode.
+    unsafe {
+        *core::ptr::addr_of_mut!(RESIDENT_TLB) = [ResidentTlbEntry::EMPTY; 4];
+    }
     let mut files = FILES.exclusive_access();
     if files.select_task(tgid, pid).is_err() {
         return false;
@@ -863,7 +931,7 @@ pub(crate) fn read_syslog(action: i32, address: usize, len: i32) -> isize {
     super::syslog::syslog::<UserMemory>(action, address, len, mm::USER_END)
 }
 
-fn sample_vfs_time(refresh: bool) -> Option<(i64, u32)> {
+fn sample_vfs_time_at(refresh: bool, now_ticks: usize) -> Option<(i64, u32)> {
     use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     static BASE_SEC: AtomicU64 = AtomicU64::new(0);
     static BASE_NSEC: AtomicU32 = AtomicU32::new(0);
@@ -889,7 +957,6 @@ fn sample_vfs_time(refresh: bool) -> Option<(i64, u32)> {
         NS_PER_TICK.store(ns_per_tick, Ordering::Relaxed);
         HZ.store(hz, Ordering::Relaxed);
     }
-    let now_ticks = timer::get_time();
     let base_sec = BASE_SEC.load(Ordering::Relaxed);
     let base_ticks = BASE_TICKS.load(Ordering::Relaxed);
     let resync = (hz / 20).max(1);
@@ -936,6 +1003,11 @@ fn sample_vfs_time(refresh: bool) -> Option<(i64, u32)> {
     Some((sec as i64, nsec))
 }
 
+#[inline]
+fn sample_vfs_time(refresh: bool) -> Option<(i64, u32)> {
+    sample_vfs_time_at(refresh, timer::get_time())
+}
+
 // The supervisor window has RAM only. FILES already has the active task and
 // credentials selected by prepare_resident_batch(). Fall back cleanly before
 // touching file state if the timestamp needs RTC or a buffer needs a fault.
@@ -961,6 +1033,7 @@ pub(crate) fn resident_ram_rw(
     len: usize,
     offset: Option<i64>,
     write: bool,
+    now_ticks: usize,
 ) -> Option<(usize, bool)> {
     if len == 0 {
         return None;
@@ -971,22 +1044,81 @@ pub(crate) fn resident_ram_rw(
     } else {
         UserAccess::Write
     };
-    let (raw_ptr, is_exec) = mm::resident_user_slice(token, ptr, len, access)?;
-    let now = sample_vfs_time(false)?;
-    let mut files = FILES.exclusive_access();
-    let res = if write {
-        let fsize = UserMemory::fsize_limit();
-        // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident readable single user page.
-        unsafe { files.try_ram_write_raw(fd, raw_ptr.cast_const(), len, offset, fsize, || Some(now)) }
+    if let Some((raw_ptr, is_exec)) = resident_tlb_slice(token, ptr, len, access) {
+        let now = sample_vfs_time_at(false, now_ticks)?;
+        let mut files = FILES.exclusive_access();
+        let res = if write {
+            let fsize = UserMemory::fsize_limit();
+            // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident readable single user page.
+            unsafe {
+                files.try_ram_write_raw(fd, raw_ptr.cast_const(), len, offset, fsize, || Some(now))
+            }
+        } else {
+            // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident writable single user page.
+            unsafe { files.try_ram_read_raw(fd, raw_ptr, len, offset, || Some(now)) }
+        };
+        return match res {
+            Ok(Some(n)) => Some((n, !write && is_exec)),
+            Err(errno) => Some((errno as usize, false)),
+            Ok(None) => None,
+        };
+    }
+    // Cross-page resident buffer (e.g. unaligned 1 KiB / 4 KiB / 16 KiB buffers).
+    const MAX_INLINE_SLICES: usize = 16;
+    let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_SLICES];
+    let mut count = 0usize;
+    let mut wrote_exec = false;
+    if !push_resident_slices(token, ptr, len, access, !write, &mut slices, &mut count, &mut wrote_exec) {
+        return None;
+    }
+    let now = sample_vfs_time_at(false, now_ticks)?;
+    let fsize = if write {
+        UserMemory::fsize_limit()
     } else {
-        // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident writable single user page.
-        unsafe { files.try_ram_read_raw(fd, raw_ptr, len, offset, || Some(now)) }
+        usize::MAX
     };
-    match res {
-        Ok(Some(n)) => Some((n, !write && is_exec)),
+    let mut files = FILES.exclusive_access();
+    // SAFETY: every slice in `slices[..count]` was validated resident with required permission.
+    match unsafe {
+        files.try_ram_vector_raw(fd, &slices[..count], write, offset, fsize, || Some(now))
+    } {
+        Ok(Some(n)) => Some((n, wrote_exec)),
         Err(errno) => Some((errno as usize, false)),
         Ok(None) => None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_resident_slices(
+    token: usize,
+    mut base: usize,
+    mut rem: usize,
+    access: UserAccess,
+    track_exec: bool,
+    slices: &mut [(*mut u8, usize)],
+    count: &mut usize,
+    wrote_exec: &mut bool,
+) -> bool {
+    while rem > 0 {
+        if *count >= slices.len() {
+            return false;
+        }
+        let step = rem.min(crate::config::PAGE_SIZE - (base & (crate::config::PAGE_SIZE - 1)));
+        let Some((raw_ptr, is_exec)) = resident_tlb_slice(token, base, step, access) else {
+            return false;
+        };
+        slices[*count] = (raw_ptr, step);
+        *count += 1;
+        if track_exec && is_exec {
+            *wrote_exec = true;
+        }
+        base = match base.checked_add(step) {
+            Some(next) => next,
+            None => return false,
+        };
+        rem -= step;
+    }
+    true
 }
 
 pub(crate) fn resident_ram_iov(
@@ -995,40 +1127,74 @@ pub(crate) fn resident_ram_iov(
     vectors: usize,
     offset: Option<i64>,
     write: bool,
+    now_ticks: usize,
 ) -> Option<(usize, bool)> {
     const MAX_INLINE_IOV: usize = 8;
+    const MAX_INLINE_SLICES: usize = 16;
     if vectors == 0 || vectors > MAX_INLINE_IOV {
         return None;
     }
     let token = current_user_token();
     let iov_bytes = vectors * 16;
-    let (iov_ptr, _) = mm::resident_user_slice(token, ptr, iov_bytes, UserAccess::Read)?;
+    let mut iov_buf = [0u8; MAX_INLINE_IOV * 16];
+    if let Some((iov_ptr, _)) = resident_tlb_slice(token, ptr, iov_bytes, UserAccess::Read) {
+        // SAFETY: validated `iov_bytes` readable iovec array in one resident page.
+        unsafe { core::ptr::copy_nonoverlapping(iov_ptr, iov_buf.as_mut_ptr(), iov_bytes) };
+    } else {
+        // Handle an iovec array spanning a page boundary without faulting.
+        let mut iov_slices = [(core::ptr::null_mut::<u8>(), 0usize); 2];
+        let mut iov_count = 0usize;
+        let mut dummy = false;
+        if !push_resident_slices(
+            token,
+            ptr,
+            iov_bytes,
+            UserAccess::Read,
+            false,
+            &mut iov_slices,
+            &mut iov_count,
+            &mut dummy,
+        ) {
+            return None;
+        }
+        let mut copied = 0usize;
+        for &(src, step) in &iov_slices[..iov_count] {
+            // SAFETY: validated readable resident slices totaling `iov_bytes`.
+            unsafe { core::ptr::copy_nonoverlapping(src, iov_buf.as_mut_ptr().add(copied), step) };
+            copied += step;
+        }
+    }
     let access = if write {
         UserAccess::Read
     } else {
         UserAccess::Write
     };
-    let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_IOV];
+    let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_SLICES];
     let mut count = 0usize;
     let mut wrote_exec = false;
     for i in 0..vectors {
-        // SAFETY: validated `vectors * 16` readable iovec array in one resident page.
-        let entry = unsafe { core::slice::from_raw_parts(iov_ptr.add(i * 16), 16) };
+        let entry = &iov_buf[i * 16..(i + 1) * 16];
         let base = usize::from_le_bytes(entry[..8].try_into().unwrap());
         let part = usize::from_le_bytes(entry[8..16].try_into().unwrap());
         if part > isize::MAX as usize {
             return Some((-22isize as usize, false)); // EINVAL
         }
-        if part != 0 {
-            let (raw_ptr, is_exec) = mm::resident_user_slice(token, base, part, access)?;
-            slices[count] = (raw_ptr, part);
-            count += 1;
-            if !write && is_exec {
-                wrote_exec = true;
-            }
+        if part != 0
+            && !push_resident_slices(
+                token,
+                base,
+                part,
+                access,
+                !write,
+                &mut slices,
+                &mut count,
+                &mut wrote_exec,
+            )
+        {
+            return None;
         }
     }
-    let now = sample_vfs_time(false)?;
+    let now = sample_vfs_time_at(false, now_ticks)?;
     let fsize = if write {
         UserMemory::fsize_limit()
     } else {

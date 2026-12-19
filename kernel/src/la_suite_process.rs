@@ -72,6 +72,58 @@ fn resident_any(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
     resident(ptr, len, write).or_else(|| suite_vm::resident_slice(ptr, len, write))
 }
 
+#[inline]
+fn resident_cached(
+    ptr: usize,
+    len: usize,
+    write: bool,
+    tlb: &mut [(usize, *mut u8, bool); 4],
+) -> Option<*mut u8> {
+    let offset = ptr & (PAGE_SIZE - 1);
+    if len == 0 || len > PAGE_SIZE - offset {
+        return None;
+    }
+    let va_page = ptr & !(PAGE_SIZE - 1);
+    let slot = (va_page >> 12) & 3;
+    let entry = tlb[slot];
+    if entry.0 == va_page && (!write || entry.2) {
+        // SAFETY: `offset + len <= PAGE_SIZE`, cached within this single-hart non-VM batch.
+        return Some(unsafe { entry.1.add(offset) });
+    }
+    let raw_ptr = resident_any(ptr, len, write)?;
+    // SAFETY: `raw_ptr` is `offset` bytes inside its resident physical page.
+    let phys_page = unsafe { raw_ptr.sub(offset) };
+    tlb[slot] = (va_page, phys_page, write);
+    Some(raw_ptr)
+}
+
+fn push_resident_slices(
+    mut base: usize,
+    mut rem: usize,
+    write: bool,
+    tlb: &mut [(usize, *mut u8, bool); 4],
+    slices: &mut [(*mut u8, usize)],
+    count: &mut usize,
+) -> bool {
+    while rem > 0 {
+        if *count >= slices.len() {
+            return false;
+        }
+        let step = rem.min(PAGE_SIZE - (base & (PAGE_SIZE - 1)));
+        let Some(raw_ptr) = resident_cached(base, step, write, tlb) else {
+            return false;
+        };
+        slices[*count] = (raw_ptr, step);
+        *count += 1;
+        base = match base.checked_add(step) {
+            Some(next) => next,
+            None => return false,
+        };
+        rem -= step;
+    }
+    true
+}
+
 const SIGCHLD: usize = 17;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
@@ -1652,6 +1704,9 @@ pub(super) fn run(
         if let Some(delay) = cpu_delay {
             deadline = deadline.min(entered_at.saturating_add(delay));
         }
+        // Batch-scoped 4-entry software TLB; lives only for this resume_until
+        // call while no VM operation can alter user mappings.
+        let mut inline_tlb = [(usize::MAX, core::ptr::null_mut::<u8>(), false); 4];
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
         let event = unsafe {
             trap::resume_until(
@@ -1705,10 +1760,11 @@ pub(super) fn run(
                         // statx(fd, "", AT_EMPTY_PATH, mask, buf). Ordinary
                         // paths, unknown flags and reserved masks go to VFS.
                         291 => {
-                            if resident_any(ctx.regs[5], 1, false)?.read() != 0 {
+                            if resident_cached(ctx.regs[5], 1, false, &mut inline_tlb)?.read() != 0
+                            {
                                 return None;
                             }
-                            let out = resident_any(ctx.regs[8], 256, true)?;
+                            let out = resident_cached(ctx.regs[8], 256, true, &mut inline_tlb)?;
                             let bytes = fs.descriptors.resident_statx(
                                 ctx.regs[4],
                                 ctx.regs[6],
@@ -1718,16 +1774,17 @@ pub(super) fn run(
                             Some(0)
                         }
                         79 if ctx.regs[7] == 0x1000 => {
-                            if resident_any(ctx.regs[5], 1, false)?.read() != 0 {
+                            if resident_cached(ctx.regs[5], 1, false, &mut inline_tlb)?.read() != 0
+                            {
                                 return None;
                             }
-                            let out = resident_any(ctx.regs[6], 128, true)?;
+                            let out = resident_cached(ctx.regs[6], 128, true, &mut inline_tlb)?;
                             let bytes = fs.descriptors.resident_stat(ctx.regs[4])?;
                             crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128);
                             Some(0)
                         }
                         80 => {
-                            let out = resident_any(ctx.regs[5], 128, true)?;
+                            let out = resident_cached(ctx.regs[5], 128, true, &mut inline_tlb)?;
                             let bytes = fs.descriptors.resident_stat(ctx.regs[4])?;
                             crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128);
                             Some(0)
@@ -1755,7 +1812,7 @@ pub(super) fn run(
                             ) as usize)
                         }
                         113 => {
-                            let out = resident_any(ctx.regs[5], 16, true)?;
+                            let out = resident_cached(ctx.regs[5], 16, true, &mut inline_tlb)?;
                             let ns = clock::sample(ctx.regs[4] as i32, hz)?;
                             out.cast::<[u8; 16]>().write_unaligned(clock::timespec(ns));
                             Some(0)
@@ -1764,31 +1821,59 @@ pub(super) fn run(
                             let [fd, ptr, len] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
                             let write = matches!(call, 64 | 68);
                             let off = (call >= 67).then_some(ctx.regs[7] as i64);
-                            if len != 0
-                                && let Some(raw_ptr) = resident_any(ptr, len, !write)
-                            {
-                                let res = if write {
-                                    fs.descriptors.try_ram_write_raw(
-                                        fd,
-                                        raw_ptr.cast_const(),
-                                        len,
-                                        off,
-                                        limits.fsize.soft,
-                                        super::vfs_realtime,
-                                    )
+                            if len != 0 {
+                                if let Some(raw_ptr) =
+                                    resident_cached(ptr, len, !write, &mut inline_tlb)
+                                {
+                                    let res = if write {
+                                        fs.descriptors.try_ram_write_raw(
+                                            fd,
+                                            raw_ptr.cast_const(),
+                                            len,
+                                            off,
+                                            limits.fsize.soft,
+                                            super::vfs_realtime,
+                                        )
+                                    } else {
+                                        fs.descriptors.try_ram_read_raw(
+                                            fd,
+                                            raw_ptr,
+                                            len,
+                                            off,
+                                            super::vfs_realtime,
+                                        )
+                                    };
+                                    match res {
+                                        Ok(Some(n)) => return Some(n),
+                                        Err(e) => return Some(e as usize),
+                                        Ok(None) => {}
+                                    }
                                 } else {
-                                    fs.descriptors.try_ram_read_raw(
-                                        fd,
-                                        raw_ptr,
+                                    const MAX_INLINE_SLICES: usize = 16;
+                                    let mut slices =
+                                        [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_SLICES];
+                                    let mut count = 0usize;
+                                    if push_resident_slices(
+                                        ptr,
                                         len,
-                                        off,
-                                        super::vfs_realtime,
-                                    )
-                                };
-                                match res {
-                                    Ok(Some(n)) => return Some(n),
-                                    Err(e) => return Some(e as usize),
-                                    Ok(None) => {}
+                                        !write,
+                                        &mut inline_tlb,
+                                        &mut slices,
+                                        &mut count,
+                                    ) {
+                                        match fs.descriptors.try_ram_vector_raw(
+                                            fd,
+                                            &slices[..count],
+                                            write,
+                                            off,
+                                            limits.fsize.soft,
+                                            super::vfs_realtime,
+                                        ) {
+                                            Ok(Some(n)) => return Some(n),
+                                            Err(e) => return Some(e as usize),
+                                            Ok(None) => {}
+                                        }
+                                    }
                                 }
                             }
                             if matches!(call, 63 | 64) {
@@ -1803,26 +1888,67 @@ pub(super) fn run(
                         }
                         call @ (65 | 66 | 69 | 70) => {
                             const MAX_INLINE_IOV: usize = 8;
+                            const MAX_INLINE_SLICES: usize = 16;
                             let [fd, ptr, vectors] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
                             if vectors == 0 || vectors > MAX_INLINE_IOV {
                                 return None;
                             }
                             let write = matches!(call, 66 | 70);
                             let off = (call >= 69).then_some(ctx.regs[7] as i64);
-                            let iov_ptr = resident_any(ptr, vectors * 16, false)?;
-                            let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_IOV];
+                            let iov_bytes = vectors * 16;
+                            let mut iov_buf = [0u8; MAX_INLINE_IOV * 16];
+                            if let Some(iov_ptr) =
+                                resident_cached(ptr, iov_bytes, false, &mut inline_tlb)
+                            {
+                                core::ptr::copy_nonoverlapping(
+                                    iov_ptr,
+                                    iov_buf.as_mut_ptr(),
+                                    iov_bytes,
+                                );
+                            } else {
+                                let mut iov_slices = [(core::ptr::null_mut::<u8>(), 0usize); 2];
+                                let mut iov_count = 0usize;
+                                if !push_resident_slices(
+                                    ptr,
+                                    iov_bytes,
+                                    false,
+                                    &mut inline_tlb,
+                                    &mut iov_slices,
+                                    &mut iov_count,
+                                ) {
+                                    return None;
+                                }
+                                let mut copied = 0usize;
+                                for &(src, step) in &iov_slices[..iov_count] {
+                                    core::ptr::copy_nonoverlapping(
+                                        src,
+                                        iov_buf.as_mut_ptr().add(copied),
+                                        step,
+                                    );
+                                    copied += step;
+                                }
+                            }
+                            let mut slices =
+                                [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_SLICES];
                             let mut count = 0usize;
                             for i in 0..vectors {
-                                let entry = core::slice::from_raw_parts(iov_ptr.add(i * 16), 16);
+                                let entry = &iov_buf[i * 16..(i + 1) * 16];
                                 let base = usize::from_le_bytes(entry[..8].try_into().unwrap());
                                 let part = usize::from_le_bytes(entry[8..16].try_into().unwrap());
                                 if part > isize::MAX as usize {
                                     return Some(-22isize as usize);
                                 }
-                                if part != 0 {
-                                    let raw_ptr = resident_any(base, part, !write)?;
-                                    slices[count] = (raw_ptr, part);
-                                    count += 1;
+                                if part != 0
+                                    && !push_resident_slices(
+                                        base,
+                                        part,
+                                        !write,
+                                        &mut inline_tlb,
+                                        &mut slices,
+                                        &mut count,
+                                    )
+                                {
+                                    return None;
                                 }
                             }
                             match fs.descriptors.try_ram_vector_raw(

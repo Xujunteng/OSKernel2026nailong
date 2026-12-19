@@ -5512,12 +5512,24 @@ impl FileState {
             Some(v) => v as u64,
             None => file.offset,
         };
+        let atime = if file.flags & O_NOATIME != 0 {
+            None
+        } else {
+            let flags = self.mount_flags(file.mount);
+            if flags & (mount::MS_NOATIME | mount::MS_RDONLY) != 0
+                || self.check_tmpfs_writable(inode).is_err()
+            {
+                None
+            } else {
+                timestamp().map(|now| (now, flags & mount::MS_RELATIME != 0))
+            }
+        };
         // SAFETY: caller validated `dst..dst+len` as resident, writable, non-aliased.
-        let Some(moved) = (unsafe { self.ram.borrow().read_raw(inode, position, dst, len)? })
+        let Some(moved) =
+            (unsafe { self.ram.borrow_mut().read_raw_atime(inode, position, dst, len, atime)? })
         else {
             return Ok(None);
         };
-        self.file_accessed_at(file, inode, false, timestamp);
         if offset.is_none() && moved != 0 {
             self.files[slot].as_mut().unwrap().offset = position + moved as u64;
         }

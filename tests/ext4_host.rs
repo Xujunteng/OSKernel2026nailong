@@ -13418,28 +13418,29 @@ fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
     f.select_process(77).unwrap();
     let cwd = -100isize as usize;
 
-    // Verify fast_copy_bytes / fast_zero_bytes across aligned, misaligned, and small sizes.
-    for &(src_off, dst_off, len) in &[
-        (0, 0, 1024),
-        (0, 0, 4096),
-        (3, 3, 137),
-        (1, 5, 259),
-        (7, 2, 7),
-        (0, 0, 64),
-    ] {
-        let mut src = [0u8; 4128];
-        let mut dst = [0xAAu8; 4128];
-        for (i, b) in src.iter_mut().enumerate() {
-            *b = (i.wrapping_mul(37).wrapping_add(11)) as u8;
+    // Verify fast_copy_bytes / fast_zero_bytes across all 64 alignment pairs and edge lengths.
+    let mut src = [0u8; 4128];
+    for (i, b) in src.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(37).wrapping_add(11)) as u8;
+    }
+    for src_off in 0..8usize {
+        for dst_off in 0..8usize {
+            for &len in &[0usize, 1, 7, 8, 15, 16, 23, 31, 32, 39, 40, 63, 64, 95, 129, 1024] {
+                let mut dst = [0xAAu8; 1056];
+                unsafe {
+                    vfs::fast_copy_bytes(src.as_ptr().add(src_off), dst.as_mut_ptr().add(dst_off), len);
+                }
+                assert!(dst[..dst_off].iter().all(|&b| b == 0xAA));
+                assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
+                assert!(dst[dst_off + len..].iter().all(|&b| b == 0xAA));
+                unsafe {
+                    vfs::fast_zero_bytes(dst.as_mut_ptr().add(dst_off), len);
+                }
+                assert!(dst[..dst_off].iter().all(|&b| b == 0xAA));
+                assert!(dst[dst_off..dst_off + len].iter().all(|&b| b == 0));
+                assert!(dst[dst_off + len..].iter().all(|&b| b == 0xAA));
+            }
         }
-        unsafe {
-            vfs::fast_copy_bytes(src.as_ptr().add(src_off), dst.as_mut_ptr().add(dst_off), len);
-        }
-        assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
-        unsafe {
-            vfs::fast_zero_bytes(dst.as_mut_ptr().add(dst_off), len);
-        }
-        assert!(dst[dst_off..dst_off + len].iter().all(|&b| b == 0));
     }
 
     // Create a RAM file in /tmp, write mid-page first to test deferred partial zeroing.
