@@ -153,3 +153,5 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 2026-12-18，B 单独移植团队提交 `cec7243` 的 [LA musl 主程序文本重定位补丁](third_party/la-musl/main-textrel.patch)，使用上述 musl 1.2.5 固定源包及 MIT 许可。仅在启动时处理有 DT_TEXTREL 的主程序绝对符号重定位。目标字须对齐且位于加载段内，非可写页先临时改为读写、不可执行，完成后恢复原权限。保留原有调度、克隆和消息补丁。
 
 团队另在 ch5 进程链路分开管理 RV 用户进程号与内核栈映射槽。LA 重新适配团队 `4ec7567`、`9ab7cfc` 的线程栈和私有匿名映射思路，复用已验证的高地址物理内存。文件读取在现有权限检查后复制，未引入旧版绕开检查的 resident_io 入口。无新增第三方依赖。
+
+2026-12-20，C 在 #129 复用本队 B 的 [私有零页检查](https://github.com/Xujunteng/OSKernel2026nailong/commit/a37ec0ed041a0ef0618feecb34faa3b8453937bb) 与 [重试协议](https://github.com/Xujunteng/OSKernel2026nailong/commit/a37bc86ea1db6f36e787664aa4acb452c09388ba)，接入 ch5 的驻留陷入入口，增加批内软件翻译失效和可执行页写出、原指令重试探针。沿用 GPL-3.0-only，无新增依赖。

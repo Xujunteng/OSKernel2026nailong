@@ -28,21 +28,26 @@ __alltraps:
     sd t2, 7*8(sp)
     sd a0, 10*8(sp)
     sd a1, 11*8(sp)
-    # Kernel-armed identity or resident calls only. Interrupts and faults
-    # always enter the full handler, even when a batch has calls left.
+    # Only a resident root can retry a store page fault.
     rdtime a0
     li a1, 0
     ld t0, 72*8(sp)
     beqz t0, .Lfull_trap
     ld t1, 75*8(sp)
     bgeu a0, t1, .Lfull_trap
-    csrr t1, scause
-    li t2, 8
-    bne t1, t2, .Lfull_trap
     csrr t1, sip
     csrr t2, sie
     and t1, t1, t2
     bnez t1, .Lfull_trap
+    csrr t1, scause
+    li t2, 8
+    beq t1, t2, .Lecall
+    li t2, 15
+    bne t1, t2, .Lfull_trap
+    ld t1, 70*8(sp)
+    bnez t1, .Lfull_trap
+    j .Lresident_go
+.Lecall:
     ld t1, 70*8(sp)
     bnez t1, .Lidentity
     # In-trap fast path for batch-cached regular RAM lseek(SEEK_SET | SEEK_CUR).
@@ -55,6 +60,7 @@ __alltraps:
     bne t1, t2, .Lresident_go
     ld t2, 11*8(sp)
     ld t1, 77*8(sp)
+    beqz t1, .Lresident_go
     beqz a2, .Lseek_check
     ld t1, 0(t1)
     add t2, t2, t1
@@ -141,17 +147,23 @@ __alltraps:
     mv t0, a0
     mv a0, s1
     beqz t0, .Lresident_miss
-    # Skip fence.i unless a copyout modified an executable user page (t0 == 2).
-    li t1, 1
-    beq t0, t1, .Lskip_fence_i
+    li t1, {retry_store}
+    beq t0, t1, .Lretry_store
+    li t1, {copyout_exec}
+    bne t0, t1, .Lskip_fence_i
     fence.i
 .Lskip_fence_i:
-    ld t0, 72*8(sp)
-    addi t0, t0, -1
-    sd t0, 72*8(sp)
     csrr t1, sepc
     addi t1, t1, 4
     csrw sepc, t1
+    j .Lcharge
+.Lretry_store:
+    csrr t1, stval
+    sfence.vma t1, zero
+.Lcharge:
+    ld t0, 72*8(sp)
+    addi t0, t0, -1
+    sd t0, 72*8(sp)
     ld t0, 73*8(sp)
     rdtime t1
     sub t1, t1, a0

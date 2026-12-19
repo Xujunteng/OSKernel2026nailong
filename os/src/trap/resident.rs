@@ -2,7 +2,7 @@
 //! Single-hart, nonblocking calls with the user page table still active.
 //! A transient root shares the user's subtrees and the kernel's S-only
 //! identity map for RAM. No device map or kernel-stack mapping is imported.
-//! Never mutate either original root. A colliding ELF uses normal traps.
+//! Only eligible zero leaves may change. A colliding ELF uses normal traps.
 use super::context::TrapContext;
 use crate::mm::{self, UserAccess};
 use core::ptr::addr_of_mut;
@@ -121,6 +121,15 @@ extern "C" fn handle(cx: &mut TrapContext, now_ticks: usize) -> usize {
     // Interrupts are masked and all user pointers are validated before access,
     // so stvec remains at TRAMPOLINE across resident hits (avoiding two csrw
     // stvec EXIT_TBs per syscall). Misses restore trap_from_kernel in trap_handler.
+    // An interrupted store can have any a7, including SYS_lseek or SYS_write.
+    // Do not dispatch it or overwrite a0, even when resolution fails.
+    if matches!(super::scause::read().cause(), super::Trap::Exception(15)) {
+        return if crate::disk::resident_zero_store(super::stval::read()) {
+            super::RETRY_STORE
+        } else {
+            0
+        };
+    }
     if let Some((value, wrote_exec)) = attempt(&cx.x, now_ticks) {
         let (seek_fd, seek_off_ptr) = crate::disk::resident_seek_hint();
         if cx.seek_fd != seek_fd {
@@ -128,7 +137,7 @@ extern "C" fn handle(cx: &mut TrapContext, now_ticks: usize) -> usize {
             cx.seek_off_ptr = seek_off_ptr;
         }
         cx.x[10] = value;
-        if wrote_exec { 2 } else { 1 }
+        if wrote_exec { super::COPYOUT_EXEC } else { 1 }
     } else {
         0
     }

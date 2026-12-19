@@ -221,6 +221,15 @@ impl PageTable {
         })
     }
 
+    // Only a present, originally writable private zero leaf can be
+    // materialized under the temporary supervisor root. Actual COW copies,
+    // executable pages, file faults and permission failures take a full trap.
+    pub(in crate::mm) fn resolve_zero_store(&self, vpn: VirtPageNum) -> bool {
+        self.find_pte(vpn).is_some_and(|pte| {
+            pte.ppn() == zero_ppn() && !pte.executable() && pte.resolve_private_store()
+        })
+    }
+
     pub(in crate::mm) fn resolve_private_store(&self, vpn: VirtPageNum) -> bool {
         self.find_pte(vpn)
             .is_some_and(PageTableEntry::resolve_private_store)

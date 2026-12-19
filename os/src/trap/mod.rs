@@ -30,7 +30,15 @@ use core::arch::{asm, global_asm};
 use riscv::interrupt::{Exception, Interrupt, Trap};
 use riscv::register::{mtvec::TrapMode, scause, sie, stval, stvec};
 
-global_asm!(include_str!("trap.S"), disk_fp = const cfg!(feature = "disk-suite") as usize);
+// Resident handler ABI. Only completed ecalls replace a0 and advance sepc.
+const COPYOUT_EXEC: usize = 2;
+const RETRY_STORE: usize = 3;
+global_asm!(
+    include_str!("trap.S"),
+    disk_fp = const cfg!(feature = "disk-suite") as usize,
+    copyout_exec = const COPYOUT_EXEC,
+    retry_store = const RETRY_STORE,
+);
 /// initialize CSR `stvec` as the entry of `__alltraps`
 pub fn init() {
     set_kernel_trap_entry();

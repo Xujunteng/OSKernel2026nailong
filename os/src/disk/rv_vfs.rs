@@ -159,7 +159,7 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
 
 // Batch-scoped 8-entry direct-mapped 16-byte software TLB and cached batch
 // identity for single-hart RV resident calls. Cleared on every
-// prepare_resident_batch(); no VM/fd/rlimit mutation can occur during a batch.
+// prepare_resident_batch(); only resident_zero_store may replace a leaf during a batch.
 #[derive(Clone, Copy)]
 struct ResidentTlbEntry {
     va_page: usize,
@@ -319,6 +319,20 @@ pub(crate) fn discard_file_waiters() {
     UDP_READERS.clear();
     PIPE_WAITERS.clear();
     POLL_WAITERS.clear();
+}
+
+// A zero-page store changes the leaf shared by the shadow and user roots.
+// Drop the old read translation too, before another resident write can use it.
+pub(crate) fn resident_zero_store(address: usize) -> bool {
+    // SAFETY: sole hart, interrupts masked, outside any file transfer.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
+    if FILES.exclusive_access().cgroup_memory_active()
+        || !mm::inline_zero_store(batch.token, address)
+    {
+        return false;
+    }
+    batch.tlb[(address / crate::config::PAGE_SIZE) & 7] = ResidentTlbEntry::EMPTY;
+    true
 }
 
 pub(crate) fn sync_current_memcg() {

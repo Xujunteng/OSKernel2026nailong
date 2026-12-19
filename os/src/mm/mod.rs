@@ -92,6 +92,15 @@ pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
             })
 }
 
+/// The temporary root shares leaf tables with the original user root.
+/// Avoid reclaim here. The full fault handler owns memory pressure and files.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn inline_zero_store(token: usize, address: usize) -> bool {
+    user_buffer::user_buffer_end(address, 1).is_some()
+        && frame_memory().free > 0
+        && PageTable::from_token(token).resolve_zero_store(VirtAddr::from(address).floor())
+}
+
 /// The guest is stopped and trap.S has already switched to the kernel page
 /// table. __restore performs an sfence.vma before retrying the user store.
 #[cfg(feature = "disk-suite")]
