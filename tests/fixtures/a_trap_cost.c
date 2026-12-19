@@ -178,7 +178,9 @@ static void accounting(i64 pid) {
     char data[1024];
     i64 before[4], after[4], usage[18];
     CHECK(SYS(153,before,0,0,0,0,0) >= 0);
-    for (int i = 0; i < 20000; i++)
+    // Cross a 10 ms accounting tick even on fast hosts. Keep the strict
+    // ordering check below and the separate latency probes unchanged.
+    for (int i = 0; i < 200000; i++)
         CHECK(SYS(172,0,0,0,0,0,0) == pid);
     i64 n = SYS(63,fd,data,sizeof(data),0,0,0);
     CHECK(n > 0 && n < sizeof(data));

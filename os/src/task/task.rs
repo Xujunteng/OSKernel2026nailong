@@ -250,6 +250,7 @@ impl TaskControlBlock {
         }
         // substitute memory_set
         inner.memory_set = memory_set;
+        super::set_current_user_token(inner.get_user_token());
         // update trap_cx ppn
         inner.trap_cx_ppn = trap_cx_ppn;
         // initialize base_size

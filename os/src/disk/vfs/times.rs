@@ -171,7 +171,7 @@ impl FileState {
         inode: u32,
         directory: bool,
     ) {
-        self.file_accessed_at(file, inode, directory, U::realtime)
+        self.file_accessed_at(file, inode, directory, U::realtime);
     }
 
     pub(super) fn file_accessed_at(

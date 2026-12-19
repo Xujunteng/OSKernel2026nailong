@@ -291,7 +291,7 @@ unsafe fn scalar(
 ) -> Result<(), (usize, usize)> {
     let address = access.address;
     let value = if access.float {
-        ctx.fp[rd]
+        ctx.fp[rd][0]
     } else {
         ctx.regs[rd] as u64
     };
@@ -335,7 +335,7 @@ unsafe fn scalar(
         }
     };
     if access.float {
-        ctx.fp[rd] = if access.width == 4 {
+        ctx.fp[rd][0] = if access.width == 4 {
             value | 0xffff_ffff_0000_0000
         } else {
             value

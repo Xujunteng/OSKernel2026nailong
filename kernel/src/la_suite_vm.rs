@@ -1693,6 +1693,37 @@ pub(super) fn resident_anon(va: usize, write: bool) -> bool {
     })
 }
 
+/// Translate a single-page user buffer that is already resident and requires no
+/// COW split, lazy allocation, or VFS file page-in. Returns `None` if the page
+/// needs materialization or `AddressSpace` refresh, leaving state untouched.
+pub(super) fn resident_slice(va: usize, len: usize, write: bool) -> Option<*mut u8> {
+    let offset = va % PAGE;
+    if len == 0 || len > PAGE - offset {
+        return None;
+    }
+    let end = va.checked_add(len)?;
+    if va < BASE || end > BASE + VM_BYTES {
+        return None;
+    }
+    with_vm(|vm| {
+        let task = vm.active;
+        let prot = vm.layouts[task].page_prot(va)?;
+        let required = if write { 2 } else { 1 };
+        if prot & required == 0 {
+            return None;
+        }
+        let index = (va - BASE) / PAGE;
+        let base = match vm.pages[task].slots[index] {
+            Backing::Anon(id) if !write || vm.refs.users(id) == 1 => vm.refs.anon_data(id),
+            Backing::Shared(id) | Backing::Shm(id, _) => data(id),
+            Backing::Zero | Backing::Empty if !write => ZERO.0.as_ptr().cast_mut(),
+            _ => return None,
+        };
+        // SAFETY: `offset + len <= PAGE`, and `base` points to a pinned live frame.
+        Some(unsafe { base.add(offset) })
+    })
+}
+
 /// Translate the current process's user pointer for a synchronous kernel copy.
 /// Adjacent VAs may refer to noncontiguous frames after fork or partial unmap.
 pub(super) fn chunk(va: usize, write: bool) -> Option<(*mut u8, usize)> {
