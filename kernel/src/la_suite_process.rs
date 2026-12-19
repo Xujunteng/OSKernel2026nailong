@@ -72,7 +72,9 @@ fn resident_any(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
     resident(ptr, len, write).or_else(|| suite_vm::resident_slice(ptr, len, write))
 }
 
-type InlineTlb = [(usize, *mut u8, bool); 8];
+// Read and write permissions are independent. Keep both after each has
+// been checked for the same translation in the current batch.
+type InlineTlb = [(usize, *mut u8, u8); 8];
 
 #[inline]
 fn resident_cached(ptr: usize, len: usize, write: bool, tlb: &mut InlineTlb) -> Option<*mut u8> {
@@ -83,7 +85,7 @@ fn resident_cached(ptr: usize, len: usize, write: bool, tlb: &mut InlineTlb) -> 
     let va_page = ptr & !(PAGE_SIZE - 1);
     let slot = (va_page >> 12) & 7;
     let entry = tlb[slot];
-    if entry.0 == va_page && write == entry.2 {
+    if entry.0 == va_page && entry.2 & (1 << u8::from(write)) != 0 {
         // SAFETY: `offset + len <= PAGE_SIZE`, cached within this single-hart non-VM batch.
         return Some(unsafe { entry.1.add(offset) });
     }
@@ -104,7 +106,11 @@ fn resident_cached_fill(
     let raw_ptr = resident_any(ptr, len, write)?;
     // SAFETY: `raw_ptr` is `offset` bytes inside its resident physical page.
     let phys_page = unsafe { raw_ptr.sub(offset) };
-    tlb[slot] = (va_page, phys_page, write);
+    let entry = &mut tlb[slot];
+    if entry.0 != va_page || entry.1 != phys_page {
+        *entry = (va_page, phys_page, 0);
+    }
+    entry.2 |= 1 << u8::from(write);
     Some(raw_ptr)
 }
 
@@ -1970,7 +1976,7 @@ pub(super) fn run(
         }
         // Batch-scoped 8-entry software TLB and 1-slot regular RAM fd cache;
         // live only for this resume_until call while no VM/fd/mount op can run.
-        let mut inline_tlb: InlineTlb = [(usize::MAX, core::ptr::null_mut::<u8>(), false); 8];
+        let mut inline_tlb: InlineTlb = [(usize::MAX, core::ptr::null_mut::<u8>(), 0); 8];
         let mut fast_fd = crate::vfs::FastRamFd::EMPTY;
         let task_id = task.id;
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
