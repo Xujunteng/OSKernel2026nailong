@@ -298,7 +298,7 @@ fn time_wait_ports() {
     let listener = socket(SOCK_STREAM);
     expect(addr_call(200, listener, 23800), 0, 200);
     expect(sys(201, [listener, 2, 0, 0, 0, 0]), 0, 201);
-    for p in 23801..=23818 {
+    for p in 23801..=23864 {
         let tx = socket(SOCK_STREAM);
         // Include fixed rings that together exceed the detached byte
         // budget, as well as automatically sized loopback pairs.
@@ -316,7 +316,7 @@ fn time_wait_ports() {
         close(peer as usize);
     }
     close(listener);
-    for p in 23801..=23818 {
+    for p in 23801..=23864 {
         let tx = socket(SOCK_STREAM);
         expect(addr_call(200, tx, p), -98, 205);
         close(tx);
@@ -1023,6 +1023,63 @@ fn udp_large() {
     close(rx);
 }
 
+// Complete a same-size datagram on a different socket pair after a short
+// consumer. Neither a bad source nor a bad destination may leak a prefix.
+fn udp_fragments() {
+    const N: usize = 8192;
+    let a = socket(SOCK_DGRAM);
+    let b = socket(SOCK_DGRAM);
+    let c = socket(SOCK_DGRAM);
+    let d = socket(SOCK_DGRAM);
+    expect(addr_call(200, b, 23247), 0, 210);
+    expect(addr_call(200, d, 23248), 0, 211);
+    expect(addr_call(203, a, 23247), 0, 212);
+    expect(addr_call(203, c, 23248), 0, 213);
+    let map = sys(222, [0, 4 * N, 3, 0x22, usize::MAX, 0]);
+    if map < 0 {
+        finish(214)
+    }
+    let ptr = map as usize;
+    // SAFETY: the private writable mapping remains live until the final munmap.
+    let area = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, 4 * N) };
+    area.fill(0x51);
+    expect(sys(64, [a, ptr + 7, N, 0, 0, 0]), N as isize, 215);
+    expect(sys(207, [b, ptr, 1, 0x40, 0, 0]), 1, 216);
+    area[..N].fill(0x36);
+    area[0..257].fill(0x71);
+    // The source order crosses the page boundary and has an empty entry.
+    let input = [ptr + 257, N - 257, usize::MAX, 0, ptr, 257];
+    expect(
+        sys(66, [c, input.as_ptr() as usize, 3, 0, 0, 0]),
+        N as isize,
+        217,
+    );
+    let dst = ptr + N + 3;
+    let bad = [dst, 13, usize::MAX, N - 13];
+    expect(sys(65, [d, bad.as_ptr() as usize, 2, 0, 0, 0]), -14, 218);
+    if area[N + 3..N + 16] != [0x51; 13] {
+        finish(219)
+    }
+    expect(sys(207, [d, dst, N, 0x40, 0, 0]), N as isize, 220);
+    if area[N + 3..2 * N + 3 - 257].iter().any(|b| *b != 0x36)
+        || area[2 * N + 3 - 257..2 * N + 3].iter().any(|b| *b != 0x71)
+        || area[N + 2] != 0x51
+        || area[2 * N + 3] != 0x51
+    {
+        finish(221)
+    }
+    expect(sys(66, [c, bad.as_ptr() as usize, 2, 0, 0, 0]), -14, 222);
+    expect(sys(207, [d, dst, N, 0x40, 0, 0]), -11, 223);
+    // Force the last page to be unreadable after the first one passed.
+    expect(sys(226, [ptr + 2 * N, 2 * N, 0, 0, 0, 0]), 0, 224);
+    expect(sys(206, [a, dst, N, 0x40, 0, 0]), -14, 225);
+    expect(sys(207, [b, ptr, N, 0x40, 0, 0]), -11, 226);
+    expect(sys(215, [ptr, 4 * N, 0, 0, 0, 0]), 0, 227);
+    for fd in [a, b, c, d] {
+        close(fd)
+    }
+}
+
 // The receiving process blocks before its child sends. Check a second
 // empty read still obeys SO_RCVTIMEO after that wakeup.
 fn udp_blocking() {
@@ -1062,6 +1119,147 @@ fn udp_blocking() {
     expect(sys(207, [rx, ptr, 2, 0, 0, 0]), -11, 135);
     close(tx);
     close(rx);
+}
+
+// Delay multiple polling intervals, then replace the sleeping descriptor
+// atomically in its shared fd table. Only the new socket has a datagram.
+fn select_reuse() {
+    let rx = socket(SOCK_DGRAM);
+    let other = socket(SOCK_DGRAM);
+    let tx = socket(SOCK_DGRAM);
+    expect(addr_call(200, rx, 23301), 0, 230);
+    expect(addr_call(200, other, 23302), 0, 231);
+    expect(addr_call(203, tx, 23302), 0, 232);
+    let mut mask = 1usize << rx;
+    let read = (&raw mut mask) as usize;
+    let mut timeout = [0u64, 12_000_000];
+    let args = [rx + 1, read, 0, 0, timeout.as_mut_ptr() as usize, 0];
+    expect(sys(72, args), 0, 233);
+    if mask != 0 || timeout != [0; 2] {
+        finish(234);
+    }
+    let child = sys(220, [17 | 0x400, 0, 0, 0, 0, 0]); // CLONE_FILES
+    if child < 0 {
+        finish(235);
+    }
+    if child == 0 {
+        let delay = [0u64, 15_000_000];
+        expect(sys(101, [delay.as_ptr() as usize, 0, 0, 0, 0, 0]), 0, 236);
+        expect(sys(24, [other, rx, 0, 0, 0, 0]), rx as isize, 237);
+        expect(sys(64, [tx, b"fd".as_ptr() as usize, 2, 0, 0, 0]), 2, 238);
+        finish(0);
+    }
+    mask = 1usize << rx;
+    timeout = [1, 0];
+    expect(sys(72, args), 1, 239);
+    if mask != 1usize << rx || timeout == [0; 2] {
+        finish(240);
+    }
+    let mut bytes = [0u8; 2];
+    expect(
+        sys(207, [rx, bytes.as_mut_ptr() as usize, 2, 0x40, 0, 0]),
+        2,
+        241,
+    );
+    if &bytes != b"fd" {
+        finish(242);
+    }
+    let mut status = -1i32;
+    expect(
+        sys(
+            260,
+            [child as usize, (&raw mut status) as usize, 0, 0, 0, 0],
+        ),
+        child,
+        243,
+    );
+    expect(status as isize, 0, 244);
+    close(rx);
+    close(other);
+    close(tx);
+}
+
+// The temporary pselect mask must stay installed across idle polls.
+// The mask from before the call must be restored after signal delivery.
+#[cfg(target_arch = "loongarch64")]
+fn select_signal() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static CAUGHT: AtomicBool = AtomicBool::new(false);
+    extern "C" fn caught(_: i32) {
+        CAUGHT.store(true, Ordering::Relaxed);
+    }
+    let fd = socket(SOCK_DGRAM);
+    expect(addr_call(200, fd, 23303), 0, 245);
+    let action = [caught as *const () as usize, 0x2000_0000, 0];
+    expect(sys(134, [14, action.as_ptr() as usize, 0, 8, 0, 0]), 0, 246);
+    let blocked = 1u64 << 13;
+    let mut old = 0u64;
+    expect(
+        sys(
+            135,
+            [
+                0,
+                (&raw const blocked) as usize,
+                (&raw mut old) as usize,
+                8,
+                0,
+                0,
+            ],
+        ),
+        0,
+        247,
+    );
+    let parent = sys(172, [0; 6]) as usize;
+    let child = sys(220, [17, 0, 0, 0, 0, 0]);
+    if child < 0 {
+        finish(248);
+    }
+    if child == 0 {
+        let delay = [0u64, 15_000_000];
+        expect(sys(101, [delay.as_ptr() as usize, 0, 0, 0, 0, 0]), 0, 249);
+        expect(sys(129, [parent, 14, 0, 0, 0, 0]), 0, 250);
+        finish(0);
+    }
+    let mut rd = 1usize << fd;
+    let mut ts = [1u64, 0];
+    let temporary = 0u64;
+    let sigarg = [(&raw const temporary) as usize, 8];
+    expect(
+        sys(
+            72,
+            [
+                fd + 1,
+                (&raw mut rd) as usize,
+                0,
+                0,
+                ts.as_mut_ptr() as usize,
+                sigarg.as_ptr() as usize,
+            ],
+        ),
+        -4,
+        251,
+    );
+    let mut restored = 0u64;
+    expect(
+        sys(
+            135,
+            [
+                2,
+                (&raw const old) as usize,
+                (&raw mut restored) as usize,
+                8,
+                0,
+                0,
+            ],
+        ),
+        0,
+        252,
+    );
+    if !CAUGHT.load(Ordering::Relaxed) || restored != (old | blocked) || ts == [0, 0] {
+        finish(253);
+    }
+    expect(sys(260, [child as usize, 0, 0, 0, 0, 0]), child, 254);
+    close(fd);
 }
 
 // Make the retry deadline pass while the receiver is stopped. On resume a
@@ -1124,7 +1322,11 @@ extern "C" fn _start() -> ! {
     udp_peer_routing();
     udp_burst();
     udp_large();
+    udp_fragments();
     udp_blocking();
+    select_reuse();
+    #[cfg(target_arch = "loongarch64")]
+    select_signal();
     repeated_connect();
     #[cfg(target_arch = "loongarch64")]
     interrupt_retry();

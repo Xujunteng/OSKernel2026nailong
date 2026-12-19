@@ -77,6 +77,16 @@ impl FileState {
         &mut self.tables[self.tasks[self.current].table]
     }
 
+    // Look up the sleeper's current descriptor table without switching the
+    // active VFS context. A worker may have unshared its leader's table.
+    #[cfg(target_arch = "loongarch64")]
+    pub(super) fn table_for_waiter(&self, tid: usize) -> Option<usize> {
+        self.tasks[..self.task_end]
+            .iter()
+            .find(|task| task.tid == tid && tid != 0 && tid != UNBOUND_PID)
+            .map(|task| task.table)
+    }
+
     // /proc/<tgid>/fd refers to the leader, even when a worker has unshared.
     pub(super) fn leader_table(&self, process: usize) -> Option<&SharedTable> {
         let pid = self.processes[process].pid;

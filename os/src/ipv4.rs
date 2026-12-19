@@ -8,7 +8,7 @@ use crate::{
 use alloc::{vec, vec::Vec};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
-    phy::{Loopback, Medium},
+    phy::Medium,
     socket::udp as datagram,
     time::Instant,
     wire::{
@@ -213,6 +213,73 @@ impl Socket {
             self.buffers.rx.min(WIRE_BUFFER)
         } else {
             self.buffers.rx
+        }
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+use local_ip::Loopback;
+#[cfg(not(target_arch = "loongarch64"))]
+use smoltcp::phy::Loopback;
+
+// The kernel's page-aligned buddy allocator can put both the socket ring
+// and an IP packet at identical page indexes in QEMU's translation cache.
+// Offset the packet by a page when this fits the existing allocation class.
+// Give smoltcp exactly the original byte slice in both directions.
+#[cfg(target_arch = "loongarch64")]
+mod local_ip {
+    use alloc::{collections::VecDeque, vec, vec::Vec};
+    use smoltcp::{phy, time::Instant};
+
+    pub(super) struct Packet {
+        storage: Vec<u8>,
+        start: usize,
+    }
+
+    pub(super) struct Loopback(VecDeque<Packet>);
+
+    impl Loopback {
+        pub(super) fn new(medium: phy::Medium) -> Self {
+            debug_assert_eq!(medium, phy::Medium::Ip);
+            Self(VecDeque::new())
+        }
+    }
+
+    impl phy::Device for Loopback {
+        type RxToken<'a> = Packet;
+        type TxToken<'a> = &'a mut Self;
+
+        fn capabilities(&self) -> phy::DeviceCapabilities {
+            phy::Loopback::new(phy::Medium::Ip).capabilities()
+        }
+
+        fn receive(&mut self, _: Instant) -> Option<(Packet, &mut Self)> {
+            Some((self.0.pop_front()?, self))
+        }
+
+        fn transmit(&mut self, _: Instant) -> Option<&mut Self> {
+            Some(self)
+        }
+    }
+
+    impl phy::TxToken for &mut Loopback {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, emit: F) -> R {
+            let page = crate::la::mm::PAGE_SIZE;
+            let start = if len.next_power_of_two() - len >= page {
+                page
+            } else {
+                0
+            };
+            let mut storage = vec![0; len + start];
+            let result = emit(&mut storage[start..]);
+            self.0.push_back(Packet { storage, start });
+            result
+        }
+    }
+
+    impl phy::RxToken for Packet {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, receive: F) -> R {
+            receive(&self.storage[self.start..])
         }
     }
 }

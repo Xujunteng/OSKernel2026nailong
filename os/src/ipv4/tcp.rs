@@ -6,7 +6,7 @@ use super::{
     BufferSizes, Endpoint, FIRST_PORT, LOCAL, MAX_SOCKETS, Memberships, NIC, Network, Result,
     SocketId, UNBOUND, WILDCARD, endpoint, now, with,
 };
-use alloc::vec::Vec;
+use alloc::{collections::VecDeque, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use smoltcp::{
     iface::{PollIngressSingleResult, PollResult, SocketHandle},
@@ -93,22 +93,28 @@ impl Descriptor {
         }
     }
 }
-#[derive(Clone, Copy)]
-enum Retained {
-    Socket(Handle),
-    LocalTimeWait { peer: Endpoint, until: Instant },
-}
-
 struct Closing {
-    retained: Retained,
+    handle: Handle,
     local: Endpoint,
     reuse_address: bool,
 }
+
+// One page of compact tuples is enough to protect several generations of
+// loopback ports without evicting a socket still delivering data or a FIN.
+struct TimeWait {
+    local: Endpoint,
+    peer: Endpoint,
+    reuse_address: bool,
+    until: Instant,
+}
+const LOCAL_TIME_WAIT: usize = 4 * MAX_SOCKETS;
+const _: () = assert!(core::mem::size_of::<TimeWait>() * LOCAL_TIME_WAIT <= 4096);
 
 #[derive(Default)]
 pub(super) struct Table {
     entries: Vec<Descriptor>,
     closing: Vec<Closing>,
+    quiet: VecDeque<TimeWait>,
     burst: Option<Burst>,
     settled: Option<Instant>,
 }
@@ -291,34 +297,39 @@ impl Network {
                 _ => {}
             }
         }
+        // The queue is chronological. Leave live handshakes and sockets on
+        // the wire in smoltcp, without walking the retired tuples each poll.
+        while self.tcp.quiet.front().is_some_and(|t| stamp >= t.until) {
+            self.tcp.quiet.pop_front();
+        }
         for i in (0..self.tcp.closing.len()).rev() {
-            match self.tcp.closing[i].retained {
-                Retained::Socket(h) => {
-                    let s = self.sock(h);
-                    if s.state() == State::Closed {
-                        self.remove(h);
-                        self.tcp.closing.remove(i);
-                    } else if h.device == Device::Local
-                        && s.state() == State::TimeWait
-                        && ring_storage(s) > 2 * RING
-                        && let Some(remote) = s.remote_endpoint()
-                    {
-                        // On loopback both FINs are acknowledged in memory.
-                        // Release enlarged rings, but keep the tuple in the
-                        // original retirement order for smoltcp 0.12's
-                        // CLOSE_DELAY. The wire keeps the complete state.
-                        self.tcp.closing[i].retained = Retained::LocalTimeWait {
-                            peer: endpoint(remote),
-                            until: stamp + Duration::from_secs(10),
-                        };
-                        self.remove(h);
-                    }
+            let entry = &self.tcp.closing[i];
+            let h = entry.handle;
+            let s = self.sock(h);
+            if s.state() == State::Closed {
+                self.remove(h);
+                self.tcp.closing.remove(i);
+            } else if h.device == Device::Local
+                && s.state() == State::TimeWait
+                && let Some(remote) = s.remote_endpoint()
+            {
+                // Both local FINs have crossed the in-memory IP device.
+                // Keep the endpoints for smoltcp 0.12's CLOSE_DELAY.
+                let quiet = TimeWait {
+                    local: entry.local,
+                    peer: endpoint(remote),
+                    reuse_address: entry.reuse_address,
+                    until: stamp + Duration::from_secs(10),
+                };
+                if self.tcp.quiet.len() == LOCAL_TIME_WAIT {
+                    self.tcp.quiet.pop_front();
+                } else if self.tcp.quiet.try_reserve(1).is_err() {
+                    // No room for a tuple. Keep the original socket instead.
+                    continue;
                 }
-                Retained::LocalTimeWait { until, .. } => {
-                    if stamp >= until {
-                        self.tcp.closing.remove(i);
-                    }
-                }
+                self.tcp.quiet.push_back(quiet);
+                self.remove(h);
+                self.tcp.closing.remove(i);
             }
         }
     }
@@ -327,11 +338,16 @@ impl Network {
             e.id == id
                 || !e.local.overlaps(addr)
                 || (reuse && e.reuse_address && !matches!(e.phase, Phase::Listener { .. }))
-        }) && self.tcp.closing.iter().all(|e| {
-            !e.local.overlaps(addr)
-                || (reuse && e.reuse_address)
-                || matches!(e.retained, Retained::LocalTimeWait{until,..} if now() >= until)
-        })
+        }) && self
+            .tcp
+            .closing
+            .iter()
+            .all(|e| !e.local.overlaps(addr) || (reuse && e.reuse_address))
+            && self
+                .tcp
+                .quiet
+                .iter()
+                .all(|e| !e.local.overlaps(addr) || (reuse && e.reuse_address) || now() >= e.until)
     }
     fn tcp_bind(&mut self, id: SocketId, mut addr: Endpoint) -> Result<()> {
         let index = self.tcp_index(id)?;
@@ -560,12 +576,13 @@ impl Network {
                 && other.peer == Some(to)
                 && matches!(other.phase, Phase::Stream(_) | Phase::Connecting { .. })
         }) || self.tcp.closing.iter().any(|e| {
-            e.local == local
-                && match e.retained {
-                    Retained::Socket(h) => self.sock(h).remote_endpoint().map(endpoint) == Some(to),
-                    Retained::LocalTimeWait { peer, .. } => peer == to,
-                }
-        }) {
+            e.local == local && self.sock(e.handle).remote_endpoint().map(endpoint) == Some(to)
+        }) || self
+            .tcp
+            .quiet
+            .iter()
+            .any(|t| t.local == local && t.peer == to)
+        {
             return Err(-99);
         }
         let e = &self.tcp.entries[i];
@@ -686,9 +703,8 @@ impl Network {
         }
         // Keep the smoltcp socket after the last fd closes so queued payload
         // and FIN can be delivered and acknowledged. Bound detached resources.
-        if self.tcp.closing.len() >= MAX_SOCKETS
-            && let Retained::Socket(old) = self.tcp.closing.remove(0).retained
-        {
+        if self.tcp.closing.len() >= MAX_SOCKETS {
+            let old = self.tcp.closing.remove(0).handle;
             self.sock_mut(old).abort();
             self.poll_local(now());
             if let Some(wire) = self.wire.as_mut() {
@@ -697,7 +713,7 @@ impl Network {
             self.remove(old);
         }
         self.tcp.closing.push(Closing {
-            retained: Retained::Socket(h),
+            handle: h,
             local,
             reuse_address: reuse,
         });
@@ -741,10 +757,9 @@ impl Network {
             }
         }
         while let Some(entry) = self.tcp.closing.pop() {
-            if let Retained::Socket(h) = entry.retained {
-                self.remove(h);
-            }
+            self.remove(entry.handle);
         }
+        self.tcp.quiet.clear();
     }
 }
 pub(crate) fn membership(id: SocketId, group: [u8; 4], interface: u32, join: bool) -> Result<()> {
@@ -932,8 +947,17 @@ pub(crate) fn send(
             return Ok(count);
         }
         n.pump();
-        if h.device == Device::Local && !n.sock(h).can_send() {
-            super::note_pressure();
+        // A local pump includes immediate ACKs. Bytes still queued after
+        // that exchange signal backpressure, even if our ring has space.
+        // Give the peer a turn before both rings fill and each short read
+        // has to reopen a zero window for just one more segment.
+        if h.device == Device::Local {
+            let socket = n.sock(h);
+            if !socket.can_send()
+                || (socket.state() == State::Established && socket.send_queue() != 0)
+            {
+                super::note_pressure();
+            }
         }
         if small && n.sock(h).send_queue() == 0 && n.sock(h).state() == State::Established {
             n.tcp.burst = Some(Burst {

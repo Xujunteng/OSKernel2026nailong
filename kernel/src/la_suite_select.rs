@@ -186,6 +186,28 @@ impl Wait {
             old_mask,
         })
     }
+    // A poll interval is not the caller's deadline. Poll the device on
+    // schedule, but only restore the waiting address space for a real
+    // retry. Completion and copyout stay on the normal syscall path.
+    pub(super) fn refresh_network(&self, files: &FileState, tid: usize, now: u64) -> Option<u64> {
+        let Interest::Select(request) = &self.interest else {
+            return None;
+        };
+        if self.deadline <= now
+            || files.next_timerfd_wait_ns().is_some()
+            || !self.network.still_waiting(files, tid, &request[0])
+        {
+            return None;
+        }
+        let current = constant_clock::ticks();
+        (current < self.deadline).then(|| self.poll_deadline(current))
+    }
+
+    fn poll_deadline(&self, now: u64) -> u64 {
+        self.deadline
+            .min(now.saturating_add((self.hz / 1000).max(1)))
+    }
+
     pub(super) fn local_change(&mut self, files: &FileState) -> bool {
         self.network.changed()
             || self
@@ -248,19 +270,17 @@ impl Task {
                     interest if interest.has_fds() && !network => Some(files.local_fd_wait()),
                     _ => None,
                 };
-                let deadline = wait.deadline;
+                let mut next = if network {
+                    wait.poll_deadline(constant_clock::ticks())
+                } else {
+                    wait.deadline
+                };
                 self.select_wait = Some(wait);
                 if self.signals.caught_ready(shared).is_some()
                     || self.signals.fatal(shared).is_some()
                 {
                     return true;
                 }
-                let mut next = if network {
-                    let refresh = constant_clock::ticks().saturating_add((hz / 1000).max(1));
-                    deadline.min(refresh)
-                } else {
-                    deadline
-                };
                 if let Some(rem_ns) = files.next_timerfd_wait_ns() {
                     let ticks = (u128::from(rem_ns) * u128::from(hz))
                         .div_ceil(1_000_000_000)

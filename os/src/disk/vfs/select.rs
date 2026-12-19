@@ -155,6 +155,46 @@ impl SocketWatch {
         }
     }
 
+    // Keep an idle select asleep only for an intact, all-IPv4 request.
+    // Re-read every descriptor in the waiter's own table on this tick.
+    // A changed binding, incomplete snapshot or mixed set needs a full retry.
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn still_waiting(&self, files: &FileState, tid: usize, select: &Select) -> bool {
+        if self.keys.is_empty() {
+            return false;
+        }
+        let Some(table) = files.table_for_waiter(tid) else {
+            return false;
+        };
+        let mut keys = self.keys.iter();
+        let mut polled = false;
+        for fd in select.requested_fds() {
+            let Some(&(id, tcp, read, write)) = keys.next() else {
+                return false;
+            };
+            let Ok(entry) = files.fd_in(table, fd) else {
+                return false;
+            };
+            let Some(file) = files.files[entry.slot()] else {
+                return false;
+            };
+            let super::Object::Socket(socket) = file.object else {
+                return false;
+            };
+            if socket.wait_key() != (id, tcp) || file.flags & super::O_PATH != 0 {
+                return false;
+            }
+            let (ready, always) = socket.events(&mut polled);
+            if always != 0
+                || (read && ready & super::POLLIN != 0)
+                || (write && ready & super::POLLOUT != 0)
+            {
+                return false;
+            }
+        }
+        keys.next().is_none()
+    }
+
     pub(crate) fn changed(&mut self) -> bool {
         let epoch = crate::ipv4::pressure_epoch();
         if self.epoch == epoch || self.keys.is_empty() {

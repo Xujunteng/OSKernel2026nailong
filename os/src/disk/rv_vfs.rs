@@ -951,8 +951,7 @@ impl User for UserMemory {
         } else {
             UserAccess::Read
         };
-        mm::translated_byte_buffer(current_user_token(), address as *const u8, len, access)
-            .is_some()
+        mm::check_user_range(current_user_token(), address, len, access)
     }
 
     fn load(address: usize, output: &mut [u8]) -> Result<(), isize> {

@@ -385,6 +385,30 @@ impl PageTable {
         8usize << 60 | self.root_ppn.0
     }
 }
+/// Preflight a vector without building a list of physical addresses. The
+/// caller copies separately, and must never rely on a saved translation.
+/// Use the same leaf resolution as the copy, including deferred and COW pages.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn check_user_range(
+    token: usize,
+    mut start: usize,
+    len: usize,
+    access: UserAccess,
+) -> bool {
+    let Some(end) = user_buffer_end(start, len) else {
+        return false;
+    };
+    let table = PageTable::from_token(token);
+    while start < end {
+        let va = VirtAddr::from(start);
+        if table.user_byte_address(va, access).is_none() {
+            return false;
+        }
+        start += (end - start).min(PAGE_SIZE - va.page_offset());
+    }
+    true
+}
+
 /// Resolve the complete user buffer before the caller accesses any of its bytes.
 /// Returned raw pointers are usable only while the same process mapping is live.
 pub(crate) fn translated_byte_buffer(

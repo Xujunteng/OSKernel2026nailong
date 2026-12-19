@@ -821,7 +821,9 @@ impl<'a> Tasks<'a> {
         let io_generation = files.pipe_generation();
         for slot in self.used_slots() {
             let signal_mask = match self.slots[slot].state {
-                State::SignalWait { .. } => self.slots[self.slots[slot].group].shared_pending.mask,
+                State::SignalWait { .. } | State::Sleeping(_) => {
+                    self.slots[self.slots[slot].group].shared_pending.mask
+                }
                 _ => 0,
             };
             let task = &mut self.slots[slot];
@@ -840,11 +842,23 @@ impl<'a> Tasks<'a> {
                         task.make_ready();
                         continue;
                     }
-                    end <= now
-                        || task
-                            .select_wait
-                            .as_mut()
-                            .is_some_and(|w| w.local_change(files))
+                    if end <= now
+                        && signal_mask == 0
+                        && task.signals.pending.mask == 0
+                        && let Some(wait) = &task.select_wait
+                        && let Some(next) = wait.refresh_network(files, task.id.pid, now)
+                    {
+                        // Keep the refreshed deadline visible to the
+                        // scheduler even when every task is asleep.
+                        task.state = State::Sleeping(next);
+                        false
+                    } else {
+                        end <= now
+                            || task
+                                .select_wait
+                                .as_mut()
+                                .is_some_and(|w| w.local_change(files))
+                    }
                 }
                 State::ClockSleep { deadline, .. } => deadline.ticks <= now,
                 State::Futex { deadline, .. } if deadline.ticks <= now => {
