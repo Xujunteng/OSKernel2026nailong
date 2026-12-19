@@ -44,9 +44,29 @@ impl Select {
         ))
     }
 
+    // Visit a descriptor only once even when several sets request it.
+    // Ignore padding bits in the last native word, including on retries.
+    fn requested_fds(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.nfds.div_ceil(64)).flat_map(|word| {
+            let offset = word * 8;
+            let width = (self.nfds - word * 64).min(64);
+            let mut bits = self.requested.iter().fold(0u64, |bits, set| {
+                bits | u64::from_le_bytes(set[offset..offset + 8].try_into().unwrap())
+            }) & (u64::MAX >> (64 - width));
+            core::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let fd = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(fd)
+            })
+        })
+    }
+
     #[cfg(target_arch = "loongarch64")]
     pub(crate) fn has_fds(&self) -> bool {
-        self.requested.iter().flatten().any(|&byte| byte != 0)
+        self.requested_fds().next().is_some()
     }
 
     pub(crate) fn ready<U: User>(
@@ -74,12 +94,9 @@ impl Select {
         let mut count = 0;
         let mut sockets = false;
         let mut tcp_polled = false;
-        for fd in 0..self.nfds {
+        for fd in self.requested_fds() {
             let index = fd / 8;
             let bit = 1 << (fd % 8);
-            if !self.requested.iter().any(|set| set[index] & bit != 0) {
-                continue;
-            }
             let (ready, always, socket) = files.fd_events(fd, &mut tcp_polled)?;
             sockets |= socket;
             let events = ready | always;

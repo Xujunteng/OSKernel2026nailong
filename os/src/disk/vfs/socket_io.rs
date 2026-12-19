@@ -97,13 +97,18 @@ impl Buffers {
         Ok(bytes)
     }
 
-    pub(super) fn gather<U: User>(&self, bytes: &mut [u8]) -> Result<()> {
-        let mut cursor = 0;
+    /// TCP can accept a prefix of the already validated vector.
+    pub(super) fn gather<U: User>(&self, mut bytes: &mut [u8]) -> Result<()> {
+        debug_assert!(bytes.len() <= self.capacity);
         for &(ptr, len) in self.first.iter().chain(&self.rest) {
-            if len != 0 {
-                U::load(ptr, &mut bytes[cursor..cursor + len])?;
+            let (chunk, rest) = bytes.split_at_mut(len.min(bytes.len()));
+            if !chunk.is_empty() {
+                U::load(ptr, chunk)?;
             }
-            cursor += len;
+            bytes = rest;
+            if bytes.is_empty() {
+                break;
+            }
         }
         Ok(())
     }

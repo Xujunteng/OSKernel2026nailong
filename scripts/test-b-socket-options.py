@@ -18,7 +18,8 @@ def main():
     disk = out / "root"
     disk.mkdir(parents=True, exist_ok=False)
     elf = disk / "socket-probe"
-    build_probe(args.arch, "b_socket_options.rs", elf)
+    # Keep this static test image clear of the LA stack guard below 0x20000.
+    build_probe(args.arch, "b_socket_options.rs", elf, base=0x100000 if args.arch == "la" else None)
     image = root_image(out, disk)
     media = {"path": str(image), "sha256": digest(image)}
     result = run_probe(args.arch, elf, media, out / "boot")

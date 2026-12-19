@@ -833,6 +833,13 @@ impl<'a> Tasks<'a> {
             }
             let ready = match task.state {
                 State::Sleeping(end) => {
+                    if end > now && task.socket_changed() {
+                        // Queue the TCP peer immediately. A short write need
+                        // not preempt a running ordinary task before its
+                        // quantum ends. FIFO and signal dispatch still apply.
+                        task.make_ready();
+                        continue;
+                    }
                     end <= now
                         || task
                             .select_wait

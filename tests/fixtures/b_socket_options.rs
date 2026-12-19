@@ -291,6 +291,28 @@ fn tcp_vectored() {
     if out[3000..] != TAIL {
         finish(111)
     }
+
+    // The next full write and read both straddle the end of the ring.
+    // A fault commits no bytes. PEEK and TRUNC have independent effects.
+    expect(sys(206, [tx, usize::MAX, 5000, 0x40, 0, 0]), -14, 170);
+    expect(sys(207, [rx, base, 1, 0x40, 0, 0]), -11, 171);
+    expect(sys(66, [tx, src.as_ptr() as usize, 2, 0, 0, 0]), 5000, 172);
+    expect(sys(207, [rx, usize::MAX, 5000, 0x40, 0, 0]), -14, 173);
+    out.fill(0xcc);
+    expect(sys(207, [rx, base, 5000, 0x42, 0, 0]), 5000, 174);
+    if out[..3000] != HEAD || out[3000..5000] != TAIL[..2000] || out[5000..] != [0xcc; 1000] {
+        finish(175)
+    }
+    out.fill(0xcc);
+    expect(sys(207, [rx, base, 1000, 0x60, 0, 0]), 1000, 176);
+    if out[..1000] != [0xcc; 1000] {
+        finish(177)
+    }
+    expect(sys(63, [rx, base, 5000, 0, 0, 0]), 4000, 178);
+    if out[..2000] != HEAD[..2000] || out[2000..4000] != TAIL[..2000] || out[4000] != 0xcc {
+        finish(179)
+    }
+    expect(sys(207, [rx, base, 1, 0x40, 0, 0]), -11, 180);
     close(tx);
     close(rx);
     close(listener);
@@ -363,6 +385,70 @@ fn tcp_progress() {
     }
 }
 
+// Wait on a TCP descriptor, then block on its peer's close. The held
+// descriptor must not acquire readiness from the other direction.
+fn tcp_wait() {
+    let listener = socket(SOCK_STREAM);
+    let tx = socket(SOCK_STREAM);
+    expect(addr_call(200, listener, 23240), 0, 181);
+    expect(sys(201, [listener, 1, 0, 0, 0, 0]), 0, 182);
+    expect(addr_call(203, tx, 23240), 0, 183);
+    let rx = sys(202, [listener, 0, 0, 0, 0, 0]) as usize;
+    if rx >= 64 {
+        finish(184);
+    }
+    let child = sys(220, [17, 0, 0, 0, 0, 0]);
+    if child < 0 {
+        finish(185);
+    }
+    if child == 0 {
+        close(rx);
+        let delay = [0u64, 15_000_000];
+        expect(sys(101, [delay.as_ptr() as usize, 0, 0, 0, 0, 0]), 0, 186);
+        expect(sys(64, [tx, b"ok".as_ptr() as usize, 2, 0, 0, 0]), 2, 187);
+        expect(sys(101, [delay.as_ptr() as usize, 0, 0, 0, 0, 0]), 0, 188);
+        expect(sys(210, [tx, 1, 0, 0, 0, 0]), 0, 189);
+        finish(0);
+    }
+    close(tx);
+    let mut mask = 1usize << rx;
+    let mut end = [1u64, 0];
+    let read = (&raw mut mask) as usize;
+    expect(
+        sys(72, [rx + 1, read, 0, 0, end.as_mut_ptr() as usize, 0]),
+        1,
+        190,
+    );
+    if mask != 1usize << rx {
+        finish(191);
+    }
+    let mut bytes = [0u8; 2];
+    let ptr = bytes.as_mut_ptr() as usize;
+    expect(sys(207, [rx, ptr, 2, 0x40, 0, 0]), 2, 192);
+    if &bytes != b"ok" {
+        finish(193);
+    }
+    let timeout = [1u64, 0];
+    expect(
+        sys(208, [rx, SOL_SOCKET, 20, timeout.as_ptr() as usize, 16, 0]),
+        0,
+        194,
+    );
+    expect(sys(63, [rx, ptr, 2, 0, 0, 0]), 0, 195);
+    let mut status = -1i32;
+    expect(
+        sys(
+            260,
+            [child as usize, (&raw mut status) as usize, 0, 0, 0, 0],
+        ),
+        child,
+        196,
+    );
+    expect(status as isize, 0, 197);
+    close(rx);
+    close(listener);
+}
+
 // Retired loopback connections must leave room for new handshakes, including
 // the replacement listen slot. Exercise both directions on each connection.
 fn repeated_connect() {
@@ -398,6 +484,110 @@ fn repeated_connect() {
         }
         close(client);
         close(child);
+    }
+    close(listener);
+}
+
+// Fill the common socket table twice, including the listener and an idle
+// datagram endpoint. Closing the streams must release new admission slots.
+fn tcp_capacity() {
+    for port in [23241, 23242] {
+        let listener = socket(SOCK_STREAM);
+        let spare = socket(SOCK_DGRAM);
+        expect(addr_call(200, listener, port), 0, 211);
+        expect(sys(201, [listener, 8, 0, 0, 0, 0]), 0, 212);
+        let mut pairs = [(0usize, 0usize); 15];
+        for pair in &mut pairs {
+            let tx = socket(SOCK_STREAM);
+            expect(addr_call(203, tx, port), 0, 213);
+            let rx = sys(202, [listener, 0, 0, 0, 0, 0]);
+            if rx < 0 {
+                finish(214)
+            }
+            *pair = (tx, rx as usize);
+        }
+        expect(sys(198, [2, SOCK_STREAM, 0, 0, 0, 0]), -23, 215);
+        for (i, (tx, _)) in pairs.iter().enumerate() {
+            let message = [i as u8; 1027];
+            expect(
+                sys(64, [*tx, message.as_ptr() as usize + 1, 1025, 0, 0, 0]),
+                1025,
+                216,
+            );
+        }
+        for (i, (tx, rx)) in pairs.into_iter().enumerate() {
+            let mut message = [0xffu8; 1027];
+            expect(
+                sys(
+                    207,
+                    [rx, message.as_mut_ptr() as usize + 1, 1025, 0x40, 0, 0],
+                ),
+                1025,
+                217,
+            );
+            if message[0] != 0xff || message[1..1026] != [i as u8; 1025] || message[1026] != 0xff {
+                finish(218)
+            }
+            close(tx);
+            close(rx);
+        }
+        close(spare);
+        close(listener);
+    }
+}
+
+// Back-to-back short writes must remain visible to PEEK and survive
+// both shutdown and close. Toggle NODELAY while data may still be queued.
+fn tcp_burst() {
+    let listener = socket(SOCK_STREAM);
+    expect(addr_call(200, listener, 23243), 0, 219);
+    expect(sys(201, [listener, 2, 0, 0, 0, 0]), 0, 220);
+    for mode in 0..3 {
+        let tx = socket(SOCK_STREAM);
+        expect(addr_call(203, tx, 23243), 0, 221);
+        let rx = sys(202, [listener, 0, 0, 0, 0, 0]);
+        if rx < 0 {
+            finish(222);
+        }
+        let rx = rx as usize;
+        let mut data = [0u8; 256];
+        for i in 0..data.len() {
+            data[i] = i as u8;
+            expect(
+                sys(64, [tx, data.as_ptr() as usize + i, 1, 0, 0, 0]),
+                1,
+                223,
+            );
+            if i == 128 && mode == 1 {
+                expect(set(tx, TCP, NODELAY, 1), 0, 224);
+            }
+        }
+        let mut out = [0u8; 256];
+        let ptr = out.as_mut_ptr() as usize;
+        if mode == 0 {
+            expect(sys(207, [rx, ptr, 256, 0x42, 0, 0]), 256, 225);
+            if data != out {
+                finish(226);
+            }
+            out.fill(0);
+        }
+        if mode == 1 {
+            expect(sys(210, [tx, 1, 0, 0, 0, 0]), 0, 227);
+        }
+        close(tx);
+        let mut done = 0;
+        while done < 256 {
+            let n = sys(63, [rx, ptr + done, 256 - done, 0, 0, 0]);
+            if n <= 0 {
+                finish(228);
+            }
+            done += n as usize;
+        }
+        if data != out {
+            finish(229);
+        }
+        expect(sys(63, [rx, ptr, 1, 0, 0, 0]), 0, 230);
+        close(rx);
     }
     close(listener);
 }
@@ -648,6 +838,9 @@ extern "C" fn _start() -> ! {
     tcp_options();
     tcp_vectored();
     tcp_progress();
+    tcp_wait();
+    tcp_capacity();
+    tcp_burst();
     udp_peer_routing();
     udp_burst();
     udp_blocking();

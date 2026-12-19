@@ -8,7 +8,7 @@ use core::mem::size_of;
 // budget without inheriting the small Ethernet staging queue's eight slots.
 const MAX_PACKETS: usize = 64;
 
-// Limit retained payloads separately from SO_RCVBUF. LA has a 2 MiB heap
+// Limit retained payloads separately from SO_RCVBUF. LA has an 8 MiB heap
 // and RV's disk suite has 32 MiB. Metadata is bounded by MAX_SOCKETS and
 // MAX_PACKETS even for an arbitrarily long series of empty sends.
 #[cfg(target_arch = "loongarch64")]
@@ -99,6 +99,10 @@ impl Socket {
     ) {
         let queue = &mut self.received;
         if !queue.push(peer, data, self.buffers.rx, storage) {
+            // A sender can run again before the receiver gets scheduled.
+            // Preserve UDP drop semantics but keep yielding on a full FIFO.
+            sent.pressure |=
+                self.id != sender && !queue.is_empty() && sent.bytes <= self.buffers.rx;
             return;
         }
         if queue.packets.len() == 1 {

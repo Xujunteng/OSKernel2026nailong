@@ -375,6 +375,7 @@ impl SocketFile {
         match result {
             Err(EAGAIN) if !nonblocking => Ok(Some(Attempt::Wait {
                 socket: self.id,
+                tcp_send: (self.kind == Kind::Stream).then_some(send),
                 timeout_us: if send {
                     self.send_timeout_us
                 } else {
@@ -393,6 +394,7 @@ pub(crate) enum Attempt {
     WaitLocal(u64),
     Wait {
         socket: SocketId,
+        tcp_send: Option<bool>,
         timeout_us: Option<u64>,
     },
 }
@@ -712,11 +714,13 @@ impl FileState {
 
 impl Buffers {
     fn send<U: User>(&self, socket: SocketFile, to: Option<Endpoint>) -> Result<Attempt> {
-        let mut bytes = self.buffer()?;
-        self.gather::<U>(&mut bytes)?;
         match socket.kind {
-            Kind::Stream => tcp::send(socket.id, &bytes).map(Attempt::Done),
+            Kind::Stream => {
+                tcp::send(socket.id, self.capacity, |b| self.gather::<U>(b)).map(Attempt::Done)
+            }
             Kind::Datagram => {
+                let mut bytes = self.buffer()?;
+                self.gather::<U>(&mut bytes)?;
                 let dest = match to {
                     Some(ep) => ep,
                     None => udp::peer(socket.id).map_err(|e| if e == -107 { -89 } else { e })?,
@@ -736,11 +740,12 @@ impl Buffers {
         let peek = flags & MSG_PEEK != 0;
         let (full, sender) = match socket.kind {
             Kind::Stream => {
-                let mut bytes = self.buffer()?;
-                let n = tcp::recv(socket.id, &mut bytes, peek)?;
-                if flags & MSG_TRUNC == 0 {
-                    self.scatter::<U>(&bytes[..n.min(bytes.len())])?;
-                }
+                let n = tcp::recv(socket.id, self.capacity, peek, |bytes| {
+                    if flags & MSG_TRUNC == 0 {
+                        self.scatter::<U>(bytes)?;
+                    }
+                    Ok(())
+                })?;
                 (n, None)
             }
             Kind::Datagram => {

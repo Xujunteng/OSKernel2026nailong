@@ -81,6 +81,8 @@ RISC-V 盘内 UDP 复用 A 的以太帧适配、VirtIO 队列和 MMIO 传输代�
 
 RISC-V 盘内 TCP 沿用同一版本 smoltcp 及上述网卡适配，启用 `socket-tcp`。回环与 VirtIO 使用相同的 TCP 状态机，本地接口为监听队列、文件描述符收发和关闭保留各连接的 smoltcp socket。
 
+2026-12-19，B 在共享 IPv4 接口、RV ch5 文件等待队列和 LA 阻塞调用重试路径实现本机 TCP 按连接唤醒、连续小写入合并、接收窗口与环形缓冲区复制优化。同时调整 UDP 队列满时的让出行为、pselect 位图遍历和团队自测。使用 Codex 辅助编写，沿用 GPL-3.0-only，未引入新依赖，未改动 smoltcp、测试盘和判分器。
+
 B 的盘内 stat 复用 C 在 #24 提交的 /dev/null 字符设备、设备号编码和原生读写测试。在 B 的 RISC-V 命名空间中将该设备与已有的 /dev/shm 注册到同一个目录；进程有效身份与 ELF 辅助向量使用相同的 UID 和 GID。[C 的原提交](https://github.com/Xujunteng/OSKernel2026nailong/commit/b0271cb93066e250e38626ca53cbe9eeeaac4d7e)
 
 2026-11-29，B 扩展既有 RV 资源限制模块，支持进程级 RLIMIT_NOFILE、fork 继承及线程共享。ABI 对照 [Linux v6.12 kernel/sys.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c) 和 [asm-generic/resource.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/resource.h)，未复制实现。新增独立用户态探针及运行脚本采用 GPL-3.0-only，无新增第三方依赖；比赛原盘与判分器不变。范围和 C 的分配接口见 [B 资源限制交接](docs/b-rlimit-nofile.md)。

@@ -12386,6 +12386,42 @@ fn resident_statx_and_ready_sets_track_live_file_descriptions() {
 }
 
 #[test]
+fn select_sparse_mixed_sets_mask_padding_and_validate_requested_fds() {
+    use vfs::{User, select::Select};
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.reset(&mut fs, ext4::ROOT);
+    files.select_process(10).unwrap();
+    HostUser::store(0, b"sparse-fd\0").unwrap();
+    let open = [-100isize as usize, 0, 0o102, 0o600, 0, 0];
+    assert_eq!(files.syscall::<HostUser, _>(&mut fs, 56, open), 3);
+    assert_eq!(
+        files.syscall::<HostUser, _>(&mut fs, 24, [3, 70, 0, 0, 0, 0]),
+        70
+    );
+    let high = 1u128 << 70;
+    let padding = 1u128 << 127;
+    let addresses = [16, 32, 48];
+    for (addr, bits) in addresses.into_iter().zip([high | 8, high, high]) {
+        HostUser::store(addr, &(bits | padding).to_le_bytes()).unwrap();
+    }
+    let select = Select::load::<HostUser>(71, addresses).unwrap();
+    assert_eq!(
+        select.ready::<HostUser>(&files, false),
+        Ok((Some(3), false))
+    );
+    for (addr, bits) in addresses.into_iter().zip([high | 8, high, 0]) {
+        let mut result = [0; 16];
+        HostUser::load(addr, &mut result).unwrap();
+        assert_eq!(u128::from_le_bytes(result), bits);
+    }
+    HostUser::store(16, &(high | 16).to_le_bytes()).unwrap();
+    let bad = Select::load::<HostUser>(71, addresses).unwrap();
+    assert_eq!(bad.ready::<HostUser>(&files, false), Err(-9));
+}
+
+#[test]
 fn select_regular_cache_follows_table_sharing_and_high_fd_reuse() {
     use vfs::User;
     let mut image = sample();

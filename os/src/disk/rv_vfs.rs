@@ -152,11 +152,18 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
         files.select_task(task.tgid(), task.getpid())?;
         files.credentials = *task.credentials.exclusive_access();
     }
-    op(&mut files)
+    let before = crate::ipv4::tcp::local_progress();
+    let result = op(&mut files);
+    drop(files);
+    if crate::ipv4::tcp::local_progress() != before {
+        TCP_WAITERS.wake_matching(|(id, send)| crate::ipv4::tcp::retry_ready(*id, *send));
+    }
+    result
 }
 
 lazy_static! {
     static ref POLL_WAITERS: WaitQueue<super::vfs::LocalFdWait> = WaitQueue::new();
+    static ref TCP_WAITERS: WaitQueue<(crate::ipv4::SocketId, bool)> = WaitQueue::new();
     static ref UDP_READERS: WaitQueue<crate::ipv4::SocketId> = WaitQueue::new();
     static ref PIPE_WAITERS: WaitQueue = WaitQueue::new();
 }
@@ -169,6 +176,7 @@ fn notify_pipe_change(before: u64, after: u64) {
 }
 
 pub(crate) fn discard_group_file_waiters(tgid: usize) {
+    TCP_WAITERS.discard_group(tgid);
     UDP_READERS.discard_group(tgid);
     PIPE_WAITERS.discard_group(tgid);
     POLL_WAITERS.discard_group(tgid);
@@ -180,6 +188,7 @@ fn notify_poll_change() {
 }
 
 pub(crate) fn discard_file_waiters() {
+    TCP_WAITERS.clear();
     UDP_READERS.clear();
     PIPE_WAITERS.clear();
     POLL_WAITERS.clear();
@@ -604,7 +613,11 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                 }
                 park_file_waiter(generation, batch.end.map(|t| t as usize), interest);
             }
-            Attempt::Wait { socket, timeout_us } => {
+            Attempt::Wait {
+                socket,
+                tcp_send,
+                timeout_us,
+            } => {
                 let now = timer::get_time();
                 if expected.is_none()
                     && let Some(timeout_us) = timeout_us
@@ -635,7 +648,11 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                 }
                 expected = Some(socket);
                 let next = network_deadline(deadline);
-                if matches!(id, 63 | 65 | 207 | 212 | 243)
+                if let Some(send) = tcp_send {
+                    TCP_WAITERS.park_with_interest((socket, send), Some(next), || {
+                        !signals::current_has_deliverable()
+                    });
+                } else if matches!(id, 63 | 65 | 207 | 212 | 243)
                     && crate::ipv4::udp::queued(socket).is_some()
                 {
                     // Keep the bounded wake for wire traffic, close and signals.

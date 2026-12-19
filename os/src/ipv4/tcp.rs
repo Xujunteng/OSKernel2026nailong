@@ -7,12 +7,21 @@ use super::{
     SocketId, UNBOUND, WILDCARD, endpoint, now, with,
 };
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use smoltcp::{
-    iface::{PollResult, SocketHandle},
+    iface::{PollIngressSingleResult, PollResult, SocketHandle},
     socket::tcp::{self, State},
     time::{Duration, Instant},
     wire::IpEndpoint,
 };
+
+// Both suites use a single hart. This is just a hint to recheck readiness.
+// It never replaces the descriptor lookup or polling for wire traffic.
+static LOCAL_PROGRESS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn local_progress() -> usize {
+    LOCAL_PROGRESS.load(Ordering::Relaxed)
+}
 
 const RING: usize = 8192;
 const MAX_RING: usize = 32 * 1024;
@@ -67,7 +76,12 @@ impl Descriptor {
             pending_error: 0,
             reuse_address: false,
             nodelay: false,
-            buffers: BufferSizes::new(RING),
+            // Make room for a burst of writes before advertising a zero
+            // window. SO_RCVBUF and SO_SNDBUF override these independently.
+            buffers: BufferSizes {
+                rx: MAX_RING,
+                tx: RING,
+            },
         }
     }
 }
@@ -81,6 +95,12 @@ struct Closing {
 pub(super) struct Table {
     entries: Vec<Descriptor>,
     closing: Vec<Closing>,
+    burst: Option<Burst>,
+}
+struct Burst {
+    sender: SocketId,
+    stamp: Instant,
+    pending: bool,
 }
 impl Table {
     pub(super) fn len(&self) -> usize {
@@ -149,20 +169,35 @@ impl Network {
         };
     }
     fn pump(&mut self) {
+        self.tcp.burst = None;
         let stamp = now();
         // A local SYN, SYN-ACK, and final ACK traverse the IP device. No
         // endpoint is promoted merely because a listening descriptor exists.
-        // One poll drains ingress before dispatching egress. Once a pass
-        // changes nothing, another pass at this timestamp is redundant.
-        // Keep the original four-pass bound for active exchanges.
+        // Drain incoming packets (including immediate replies) before
+        // polling the transmit queues. Only egress can leave more local
+        // traffic after that drain. Keep the bound for active exchanges.
+        let mut changed = false;
         for _ in 0..4 {
+            loop {
+                match self
+                    .iface
+                    .poll_ingress_single(stamp, &mut self.loopback, &mut self.sockets)
+                {
+                    PollIngressSingleResult::None => break,
+                    PollIngressSingleResult::SocketStateChanged => changed = true,
+                    PollIngressSingleResult::PacketProcessed => {}
+                }
+            }
             if self
                 .iface
-                .poll(stamp, &mut self.loopback, &mut self.sockets)
+                .poll_egress(stamp, &mut self.loopback, &mut self.sockets)
                 == PollResult::None
             {
                 break;
             }
+        }
+        if changed {
+            LOCAL_PROGRESS.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(wire) = self.wire.as_mut() {
             let _ = wire.poll(stamp);
@@ -467,11 +502,14 @@ impl Network {
             _ => Err(ENOTCONN),
         }
     }
-    // A ready local stream can transfer immediately. Its mandatory
-    // post-transfer pump still services timers, other sockets and the NIC.
-    // For control states, empty requests or backpressure poll before testing.
+    // Flush coalesced local segments before any read, even a peek.
+    // Control states, empty requests and backpressure still force a poll.
     fn prepare_io(&mut self, id: SocketId, send: bool, len: usize) -> Result<(usize, Handle)> {
         let i = self.tcp_index(id)?;
+        if !send && self.tcp.burst.as_ref().is_some_and(|b| b.pending) {
+            self.pump();
+            return Ok((i, self.stream(i)?));
+        }
         let entry = &self.tcp.entries[i];
         if let Phase::Stream(h) = entry.phase
             && h.device == Device::Local
@@ -564,6 +602,7 @@ impl Network {
         self.trim_local_time_wait();
     }
     pub(super) fn reset_tcp(&mut self) {
+        self.tcp.burst = None;
         while let Some(e) = self.tcp.entries.pop() {
             match e.phase {
                 Phase::Listener { slots, .. } => {
@@ -667,12 +706,24 @@ pub(crate) fn connected(id: SocketId) -> Result<()> {
 pub(crate) fn accept(id: SocketId) -> Result<(SocketId, Endpoint)> {
     with(|n| n.accept_tcp(id))
 }
-pub(crate) fn send(id: SocketId, data: &[u8]) -> Result<usize> {
+// Staging is only needed when the accepted prefix straddles the ring end.
+fn staging(count: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(count).map_err(|_| -12isize)?;
+    data.resize(count, 0);
+    Ok(data)
+}
+
+pub(crate) fn send(
+    id: SocketId,
+    len: usize,
+    mut copy: impl FnMut(&mut [u8]) -> Result<()>,
+) -> Result<usize> {
     with(|n| {
         // A write before connect uses the same EPIPE/SIGPIPE path as a
         // write after shutdown. Reads and peer queries retain ENOTCONN.
         let (i, h) = n
-            .prepare_io(id, true, data.len())
+            .prepare_io(id, true, len)
             .map_err(|e| if e == ENOTCONN { -32 } else { e })?;
         if n.tcp.entries[i].write_shut {
             return Err(-32);
@@ -681,21 +732,68 @@ pub(crate) fn send(id: SocketId, data: &[u8]) -> Result<usize> {
         if !s.may_send() {
             return Err(-32);
         }
-        if data.is_empty() {
+        if len == 0 {
             return Ok(0);
         }
         if !s.can_send() {
             return Err(EAGAIN);
         }
-        let count = s.send_slice(data).map_err(|_| -32isize)?;
+        let count = len.min(s.send_capacity() - s.send_queue());
+        // Returning zero on a copy fault leaves the write cursor unchanged.
+        let direct = s
+            .send(|dst| {
+                if dst.len() < count {
+                    return (0, Ok(false));
+                }
+                match copy(&mut dst[..count]) {
+                    Ok(()) => (count, Ok(true)),
+                    Err(e) => (0, Err(e)),
+                }
+            })
+            .map_err(|_| -32isize)??;
+        let count = if direct {
+            count
+        } else {
+            let mut bytes = staging(count)?;
+            copy(&mut bytes)?;
+            s.send_slice(&bytes).map_err(|_| -32isize)?
+        };
+        // Dispatch the first write immediately. After its ACK, consecutive
+        // short writes to this local stream may share a segment in the same
+        // clock tick. A read, readiness poll, close, NODELAY or pressure
+        // forces the usual IP/TCP processing. No extra payload allocation.
+        let small = h.device == Device::Local
+            && s.state() == State::Established
+            && s.send_queue() < s.send_capacity() / 2
+            && !n.tcp.entries[i].nodelay;
+        if small
+            && let Some(b) = n.tcp.burst.as_mut()
+            && b.sender == id
+            && b.stamp == now()
+        {
+            b.pending = true;
+            return Ok(count);
+        }
         n.pump();
+        if small && n.sock(h).send_queue() == 0 && n.sock(h).state() == State::Established {
+            n.tcp.burst = Some(Burst {
+                sender: id,
+                stamp: now(),
+                pending: false,
+            });
+        }
         Ok(count)
     })
 }
-pub(crate) fn recv(id: SocketId, data: &mut [u8], peek: bool) -> Result<usize> {
+pub(crate) fn recv(
+    id: SocketId,
+    len: usize,
+    peek: bool,
+    copy: impl FnOnce(&[u8]) -> Result<()>,
+) -> Result<usize> {
     with(|n| {
-        let (i, h) = n.prepare_io(id, false, data.len())?;
-        if n.tcp.entries[i].read_shut || data.is_empty() {
+        let (i, h) = n.prepare_io(id, false, len)?;
+        if n.tcp.entries[i].read_shut || len == 0 {
             return Ok(0);
         }
         if !n.sock(h).can_recv() {
@@ -710,12 +808,29 @@ pub(crate) fn recv(id: SocketId, data: &mut [u8], peek: bool) -> Result<usize> {
             };
         }
         let s = n.sock_mut(h);
-        let count = (if peek {
-            s.peek_slice(data)
+        // Delay consumption until all user stores succeed, including
+        // across a ring wrap. PEEK leaves both fragments queued.
+        let count = len.min(s.recv_queue());
+        let src = s.peek(count).map_err(|_| ENOTCONN)?;
+        if src.len() == count {
+            copy(src)?;
         } else {
-            s.recv_slice(data)
-        })
-        .map_err(|_| ENOTCONN)?;
+            let mut bytes = staging(count)?;
+            let seen = s.peek_slice(&mut bytes).map_err(|_| ENOTCONN)?;
+            debug_assert_eq!(seen, count);
+            copy(&bytes[..seen])?;
+        }
+        if !peek {
+            let mut left = count;
+            while left > 0 {
+                left -= s
+                    .recv(|part| {
+                        let take = part.len().min(left);
+                        (take, take)
+                    })
+                    .map_err(|_| ENOTCONN)?;
+            }
+        }
         n.pump();
         Ok(count)
     })
@@ -738,6 +853,12 @@ pub(crate) fn shutdown(id: SocketId, how: usize) -> Result<()> {
         n.pump();
         Ok(())
     })
+}
+/// Inspect the state produced by the last pump without recursing into it.
+pub(crate) fn retry_ready(id: SocketId, send: bool) -> bool {
+    let mut polled = true;
+    let (read, write, _, hung_up, error) = events(id, &mut polled);
+    hung_up || error || if send { write } else { read }
 }
 /// One pump advances all TCP sockets. Share its result only within a single
 /// synchronous descriptor scan, never across sleeps or user-mode execution.
