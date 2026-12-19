@@ -188,6 +188,30 @@ static void names(void) {
     CHECK(fd >= 3);
     close_fd(fd);
     CHECK(!SYS(35, -100, file, 0, 0, 0, 0));
+    // Anonymous names may be readable without being writable. The
+    // supervisor must recheck protection on every use and fall back to
+    // the full copy if the terminating NUL is in another page.
+    char *mapped = (char *)SYS(222, 0, PAGE * 2, 3, 0x22, -1, 0);
+    CHECK((i64)mapped > 0);
+    const char path[] = "/tmp/test-mapped-name";
+    char *cross = mapped + PAGE - 3;
+    for (unsigned n = 0; n < sizeof(path); n++) {
+        mapped[n] = path[n];
+        cross[n] = path[n];
+    }
+    CHECK(!SYS(226, mapped, PAGE, 0, 0, 0, 0));
+    CHECK(SYS(56, -100, mapped, 0302, 0600, 0, 0) == -14);
+    CHECK(!SYS(226, mapped, PAGE, 1, 0, 0, 0));
+    fd = SYS(56, -100, mapped, 0302, 0600, 0, 0);
+    CHECK(fd >= 3);
+    close_fd(fd);
+    CHECK(!SYS(226, mapped + PAGE, PAGE, 0, 0, 0, 0));
+    CHECK(SYS(35, -100, cross, 0, 0, 0, 0) == -14);
+    CHECK(SYS(56, -100, mapped, 0302, 0600, 0, 0) == -17);
+    CHECK(!SYS(226, mapped + PAGE, PAGE, 1, 0, 0, 0));
+    CHECK(!SYS(35, -100, cross, 0, 0, 0, 0));
+    CHECK(SYS(35, -100, mapped, 0, 0, 0, 0) == -2);
+    CHECK(!SYS(215, mapped, PAGE * 2, 0, 0, 0, 0));
 }
 
 static volatile int hits, change_return;

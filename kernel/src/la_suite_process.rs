@@ -2001,7 +2001,9 @@ pub(super) fn run(
                             let n = bytes.len().min(PAGE_SIZE - ptr % PAGE_SIZE);
                             // A live, readable single page. Resolve the full
                             // pathname normally on a cross-page component.
-                            resident(ptr, n, false)?.copy_to_nonoverlapping(bytes.as_mut_ptr(), n);
+                            resident(ptr, n, false)
+                                .or_else(|| suite_vm::anonymous_resident(ptr, n, false))?
+                                .copy_to_nonoverlapping(bytes.as_mut_ptr(), n);
                             let end = bytes[..n].iter().position(|&b| b == 0)?;
                             let path = core::str::from_utf8(&bytes[..end]).ok()?;
                             fs.descriptors.resident_path::<UserMemory>(
