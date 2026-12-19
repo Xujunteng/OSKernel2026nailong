@@ -2,6 +2,74 @@
 //! Single-hart pipe queues backed by the shared VFS page pool.
 //! The scheduler consumes WouldBlock after releasing the fd lock.
 use super::ram::{BLOCK, Ram};
+
+impl super::FileState {
+    /// An empty, blocking anonymous reader can use the same fd snapshot
+    /// and wait queue as the normal dispatcher. Other misses (including
+    /// EOF, nonblocking, async, packet and named pipes) need full dispatch.
+    pub(crate) fn empty_pipe_wait(&self, fd: usize) -> Option<super::LocalFdWait> {
+        use super::{O_ASYNC, O_DIRECT, O_NONBLOCK, O_PATH, Object};
+        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
+        let Object::PipeRead(q) = file.object else {
+            return None;
+        };
+        let queue = &self.pipes.queues[q];
+        if self.leases.owner_set
+            || self.inotifies.has_watches()
+            || self.fanotifies.has_marks()
+            || file.flags & (3 | O_PATH | O_ASYNC | O_DIRECT | O_NONBLOCK) != 0
+            || queue.packet_mode
+            || queue.count != 0
+            || queue.writers == 0
+        {
+            return None;
+        }
+        self.local_io_wait(63, fd)
+    }
+
+    /// Only a checked single-page buffer and a plain anonymous pipe.
+    /// The caller either knows no one is parked, or returns to the scheduler
+    /// to process the generation change. A miss transfers no bytes.
+    pub(crate) fn resident_pipe_io(
+        &mut self,
+        fd: usize,
+        buf: &mut [u8],
+        write: bool,
+    ) -> Option<usize> {
+        use super::{O_ASYNC, O_DIRECT, O_PATH, Object};
+        if buf.is_empty()
+            || buf.len() > PIPE_BUF
+            || self.leases.owner_set
+            || self.inotifies.has_watches()
+            || self.fanotifies.has_marks()
+        {
+            return None;
+        }
+        let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
+        if file.flags & (O_PATH | O_ASYNC | O_DIRECT) != 0 {
+            return None;
+        }
+        match (file.object, write) {
+            (Object::PipeWrite(q), true)
+                if file.flags & 3 == 1 && !self.pipes.is_packet_mode(q) =>
+            {
+                // Atomic writes either commit in full or fall back, including
+                // EPIPE and pressure. The full path owns SIGPIPE and parking.
+                self.pipes
+                    .push(&mut self.ram.borrow_mut(), q, buf, true, false)
+                    .ok()
+            }
+            (Object::PipeRead(q), false)
+                if file.flags & 3 == 0 && !self.pipes.is_packet_mode(q) =>
+            {
+                let count = self.pipes.peek(&self.ram.borrow(), q, buf, true).ok()?;
+                self.pipes.consume(&mut self.ram.borrow_mut(), q, count);
+                Some(count)
+            }
+            _ => None,
+        }
+    }
+}
 use alloc::collections::VecDeque;
 
 const EAGAIN: isize = -11;
@@ -17,7 +85,12 @@ pub(super) const PIPE_BUF: usize = 4096;
 pub(super) const DEFAULT_CAPACITY: usize = 16 * BLOCK;
 const MAX_CAPACITY: usize = 32 << 20;
 
+const SMALL: usize = 32;
+
 struct Queue {
+    // An empty page list stores the live head..tail in this buffer. If an
+    // append spills, materialize the prefix only after reserving every page.
+    small: [u8; SMALL],
     read_epoch: u64,
     members: u16,
     fifo: Option<Fifo>,
@@ -29,12 +102,13 @@ struct Queue {
     capacity: usize,
     head_off: usize,
     count: usize,
-    pages: VecDeque<u16>,
+    pages: VecDeque<u32>,
     packets: VecDeque<usize>,
 }
 
 impl Queue {
     const EMPTY: Self = Self {
+        small: [0; SMALL],
         members: 0,
         read_epoch: 0,
         fifo: None,
@@ -78,6 +152,9 @@ pub(super) struct FifoEnd {
 
 pub(super) struct Pipes {
     queues: [Queue; SLOTS],
+    // High-water mark of named pipes. Anonymous pairs and socket queues
+    // do not keep pathnames alive during unlink and mount reclamation.
+    fifo_end: usize,
     pub(super) generation: u64,
     // Poll observes readiness, including close and peer reset, rather than
     // each successful transfer while the same endpoint remains ready.
@@ -101,12 +178,14 @@ impl Pipes {
     pub(super) const fn new() -> Self {
         Self {
             queues: [const { Queue::EMPTY }; SLOTS],
+            fifo_end: 0,
             generation: 0,
             poll_generation: 0,
         }
     }
 
     pub(super) fn reset(&mut self, ram: &mut Ram) {
+        self.fifo_end = 0;
         for queue in &mut self.queues {
             queue.release_pages(ram);
             queue.members = 0;
@@ -249,7 +328,7 @@ impl Pipes {
     }
 
     pub(super) fn has_fifo(&self, inside: impl Fn(u32) -> bool) -> bool {
-        self.queues
+        self.queues[..self.fifo_end]
             .iter()
             .any(|queue| queue.fifo.as_ref().is_some_and(|fifo| inside(fifo.inode)))
     }
@@ -261,8 +340,7 @@ impl Pipes {
         nonblock: bool,
         initial_capacity: usize,
     ) -> super::Result<(FifoEnd, bool)> {
-        let existing = self
-            .queues
+        let existing = self.queues[..self.fifo_end]
             .iter()
             .position(|queue| queue.fifo.as_ref().is_some_and(|fifo| fifo.inode == inode));
         if access == 1 && nonblock && existing.is_none_or(|index| self.queues[index].readers == 0) {
@@ -275,6 +353,7 @@ impl Pipes {
         };
         let queue = &mut self.queues[index];
         if queue.members == 0 {
+            self.fifo_end = self.fifo_end.max(index + 1);
             queue.fifo = Some(Fifo {
                 inode,
                 open: [0; 2],
@@ -337,6 +416,9 @@ impl Pipes {
         self.generation = self.generation.wrapping_add(1);
         self.poll_generation = self.poll_generation.wrapping_add(1);
         queue.read_epoch = queue.read_epoch.wrapping_add(1);
+        while self.fifo_end > 0 && self.queues[self.fifo_end - 1].fifo.is_none() {
+            self.fifo_end -= 1;
+        }
     }
 
     pub(super) fn fifo_events(&self, end: FifoEnd) -> (u16, u16) {
@@ -508,6 +590,10 @@ impl Pipes {
                 Err(IoError::WouldBlock)
             };
         }
+        if count != 0 && queue.pages.is_empty() {
+            output[..count].copy_from_slice(&queue.small[queue.head_off..queue.head_off + count]);
+            return Ok(count);
+        }
         let mut read = 0;
         while read < count {
             let pos = queue.head_off + read;
@@ -576,6 +662,12 @@ impl Pipes {
             };
         }
         let tail_span = queue.head_off + queue.count;
+        let from_small = queue.pages.is_empty();
+        if from_small && !queue.packet_mode && tail_span + count <= SMALL {
+            queue.small[tail_span..tail_span + count].copy_from_slice(&bytes[..count]);
+            self.commit_push(index, count);
+            return Ok(count);
+        }
         let needed_pages = (tail_span + count).div_ceil(BLOCK);
         let extra = needed_pages.saturating_sub(queue.pages.len());
         if extra > 0 {
@@ -604,6 +696,12 @@ impl Pipes {
                 }
             }
         }
+        if from_small && queue.count != 0 {
+            let prefix = queue.head_off..tail_span;
+            ram.edit_pipe_page(queue.pages[0], |page| {
+                page[prefix.clone()].copy_from_slice(&queue.small[prefix]);
+            });
+        }
         let mut written = 0;
         while written < count {
             let pos = tail_span + written;
@@ -615,6 +713,12 @@ impl Pipes {
             });
             written += chunk;
         }
+        self.commit_push(index, count);
+        Ok(count)
+    }
+
+    fn commit_push(&mut self, index: usize, count: usize) {
+        let queue = &mut self.queues[index];
         let was_empty = queue.count == 0;
         queue.count += count;
         if queue.packet_mode {
@@ -630,7 +734,51 @@ impl Pipes {
         }
         self.generation = self.generation.wrapping_add(1);
         queue.read_epoch = queue.read_epoch.wrapping_add(1);
-        Ok(count)
+    }
+
+    /// Avoid the staging page when moving an entire pipe block. User
+    /// addresses need not be aligned. Preserve the normal short/packet,
+    /// blocking and EPIPE paths. No queue state is published before a
+    /// successful copy, including when the second user page faults.
+    pub(super) fn transfer_block<U: super::User>(
+        &mut self,
+        storage: &super::RamStorage,
+        index: usize,
+        ptr: usize,
+        write: bool,
+    ) -> Option<super::Result<()>> {
+        let queue = &mut self.queues[index];
+        if queue.packet_mode || !U::independent_ram_buffer(ptr, BLOCK, !write) {
+            return None;
+        }
+        if write {
+            if queue.readers == 0
+                || queue.writers == 0
+                || !(queue.head_off + queue.count).is_multiple_of(BLOCK)
+                || queue.capacity.saturating_sub(queue.count) < BLOCK
+            {
+                return None;
+            }
+            queue.pages.try_reserve(1).ok()?;
+            let mut ram = storage.borrow_mut();
+            let slot = ram.alloc_pipe_page().ok()?;
+            if let Err(err) = ram.edit_pipe_page(slot, |page| U::load(ptr, page)) {
+                ram.free_pipe_page(slot);
+                return Some(Err(err));
+            }
+            queue.pages.push_back(slot);
+            self.commit_push(index, BLOCK);
+        } else {
+            if queue.head_off != 0 || queue.count < BLOCK {
+                return None;
+            }
+            let mut ram = storage.borrow_mut();
+            if let Err(err) = ram.edit_pipe_page(queue.pages[0], |page| U::store(ptr, page)) {
+                return Some(Err(err));
+            }
+            self.consume(&mut ram, index, BLOCK);
+        }
+        Some(Ok(()))
     }
 
     pub(super) fn has_reader(&self, index: usize) -> bool {
@@ -649,6 +797,10 @@ impl Pipes {
             return 0;
         }
         let abs_start = queue.head_off + skip;
+        if queue.pages.is_empty() {
+            output[..target].copy_from_slice(&queue.small[abs_start..abs_start + target]);
+            return target;
+        }
         let mut page_idx = abs_start / BLOCK;
         let mut off = abs_start % BLOCK;
         let mut copied = 0;

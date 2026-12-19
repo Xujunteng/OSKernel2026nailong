@@ -16,22 +16,49 @@ pub fn console_getchar() -> usize {
 }
 
 #[cfg(feature = "disk-suite")]
-use core::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(feature = "disk-suite")]
-static PROGRAMMED: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[path = "sbi_alarm.rs"]
+mod alarm;
 
-/// Arming an interval timer in a syscall must not postpone the active time slice.
+// SAFETY: boot hart only, SIE masked. No scheduler or idle transition
+// holds a reference into this cell.
+#[cfg(feature = "disk-suite")]
+static TIMER: crate::sync::UPSafeCell<alarm::Alarm> =
+    unsafe { crate::sync::UPSafeCell::new(alarm::Alarm::NEW) };
+
 #[cfg(feature = "disk-suite")]
 pub(crate) fn set_timer_earlier(deadline: usize) {
-    if deadline < PROGRAMMED.load(Ordering::Relaxed) {
-        set_timer(deadline);
+    if let Some(t) = TIMER
+        .exclusive_access()
+        .shorten(crate::timer::get_time(), deadline)
+    {
+        sbi_rt::set_timer(t as _);
     }
 }
 
-/// use sbi call to set timer
+#[cfg(feature = "disk-suite")]
+pub(crate) fn dispatch_timer(deadline: usize, ordinary: bool) {
+    if let Some(t) = TIMER
+        .exclusive_access()
+        .set(crate::timer::get_time(), deadline, ordinary)
+    {
+        sbi_rt::set_timer(t as _);
+    }
+}
+
+#[cfg(feature = "disk-suite")]
+pub(crate) fn early_timer_irq() -> bool {
+    if let Some(t) = TIMER.exclusive_access().early_irq(crate::timer::get_time()) {
+        sbi_rt::set_timer(t as _);
+        return true;
+    }
+    false
+}
+
+/// Idle sleeps and prearmed wakeups require an exact interrupt.
 pub fn set_timer(timer: usize) {
     #[cfg(feature = "disk-suite")]
-    PROGRAMMED.store(timer, Ordering::Relaxed);
+    dispatch_timer(timer, false);
+    #[cfg(not(feature = "disk-suite"))]
     sbi_rt::set_timer(timer as _);
 }
 

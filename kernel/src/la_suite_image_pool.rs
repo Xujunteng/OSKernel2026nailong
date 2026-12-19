@@ -185,22 +185,20 @@ pub(super) fn process_limit() -> usize {
 static mut FLAGS: [[u8; PRIVATE_PAGES]; PROCESSES - LOW_PROCESSES] =
     [[0; PRIVATE_PAGES]; PROCESSES - LOW_PROCESSES];
 
-// A script's initial EXT4 executable is often re-execed by its children.
-// Cache only its first, read-only PT_LOAD (including initialized padding).
-// Private slots retain their full reservations so granting write access
-// never needs a fallible allocation.
+// Store complete read-only PT_LOAD segments of immutable executables.
+// Slots are append-only until all processes in a suite have stopped. The
+// private reservation is retained for infallible detachment on mprotect.
 #[repr(align(4096))]
 struct Text([u8; IMAGE_BYTES]);
 static mut TEXT: Text = Text([0; IMAGE_BYTES]);
 #[derive(Clone, Copy)]
 struct TextSource {
     key: (u32, usize),
+    base: usize,
     len: usize,
 }
-static mut SOURCE: Option<TextSource> = None;
-// The remaining space holds one immutable interpreter segment. Both keys
-// are valid for a single read-only filesystem and reset between suites.
-static mut INTERPRETER: Option<TextSource> = None;
+const TEXT_SLOTS: usize = 16;
+static mut SOURCES: [Option<TextSource>; TEXT_SLOTS] = [None; TEXT_SLOTS];
 
 pub(super) struct ImageKeys {
     pub main: Option<(u32, usize)>,
@@ -225,49 +223,84 @@ impl SharedText {
     }
 }
 
-static mut SHARED: [SharedText; PROCESSES] = [SharedText::NONE; PROCESSES];
+// First main segment, then first loader segment, in packed image order.
+type Segments = [SharedText; 2];
+const PRIVATE: Segments = [SharedText::NONE; 2];
+static mut SHARED: [Segments; PROCESSES] = [PRIVATE; PROCESSES];
+
+/// Return a published slot or copy a fully initialized first segment into
+/// free space. Never use an address or path as a cache key: only trusted
+/// immutable files are eligible. Relocation biases are page aligned.
+unsafe fn text_slot(
+    key: Option<(u32, usize)>,
+    segment: Option<&super::la_user_elf::LoadRange>,
+    image: Option<*mut u8>,
+) -> SharedText {
+    let (Some(key), Some(segment)) = (key, segment) else {
+        return SharedText::NONE;
+    };
+    if segment.flags & 2 != 0 {
+        return SharedText::NONE;
+    }
+    let len = segment.end - segment.start;
+    let offset = segment.offset;
+    let mut base = 0;
+    // SAFETY: only this hart touches the table, while all user tasks are stopped.
+    for slot in unsafe { &mut *addr_of_mut!(SOURCES) } {
+        if let Some(src) = slot {
+            if src.key == key && src.len == len {
+                return SharedText {
+                    offset,
+                    len,
+                    base: src.base,
+                };
+            }
+            base = src.base + src.len;
+            continue;
+        }
+        if let Some(image) = image
+            && len <= IMAGE_BYTES - base
+        {
+            // SAFETY: callers specify one complete, initialized segment in
+            // their private buffer, disjoint from this unpublished slot.
+            unsafe {
+                image
+                    .add(offset)
+                    .copy_to_nonoverlapping(addr_of_mut!(TEXT.0).cast::<u8>().add(base), len);
+            }
+            *slot = Some(TextSource { key, base, len });
+            return SharedText { offset, len, base };
+        }
+        break;
+    }
+    SharedText::NONE
+}
 
 pub(super) fn seed(key: Option<(u32, usize)>, mapping: &ImageMapping) {
     reset();
     // SAFETY: all previous tasks have stopped. Slot zero has just been loaded.
     unsafe {
-        SHARED = [SharedText::NONE; PROCESSES];
-        INTERPRETER = None;
-        SOURCE = None;
-        if let Some(key) = key
-            && let Some(first) = mapping.segments().first()
-            && first.offset == 0
-            && first.flags & 2 == 0
-        {
-            let len = first.end - first.start;
-            view(0)
-                .image
-                .copy_to_nonoverlapping(addr_of_mut!(TEXT.0).cast(), len);
-            SHARED[0] = SharedText {
-                offset: 0,
-                len,
-                base: 0,
-            };
-            SOURCE = Some(TextSource { key, len });
-        }
+        SHARED = [PRIVATE; PROCESSES];
+        SOURCES = [None; TEXT_SLOTS];
+        SHARED[0][0] = text_slot(key, mapping.segments().first(), Some(view(0).image));
     }
 }
 
-pub(super) fn detach(group: usize) {
+pub(super) fn detach(group: usize, index: usize) {
     // SAFETY: PLV3 is stopped and the caller immediately replaces the PTEs.
     unsafe {
-        let text = SHARED[group];
+        let text = SHARED[group][index];
         addr_of_mut!(TEXT.0)
             .cast::<u8>()
             .add(text.base)
             .copy_to_nonoverlapping(view(group).image.add(text.offset), text.len);
-        SHARED[group] = SharedText::NONE;
+        SHARED[group][index] = SharedText::NONE;
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct View {
-    pub shared: SharedText,
+    pub shared: Segments,
     pub image: *mut u8,
     pub stack: *mut [u8],
     pub flags: *mut [u8; PRIVATE_PAGES],
@@ -275,12 +308,16 @@ pub(super) struct View {
 
 impl View {
     pub(super) fn image_at(self, offset: usize) -> *mut u8 {
-        if self.shared.range().contains(&offset) {
+        if let Some(text) = self
+            .shared
+            .iter()
+            .find(|text| text.range().contains(&offset))
+        {
             // SAFETY: only the boot CPU accesses this static. Never writable from PLV3.
             unsafe {
                 addr_of_mut!(TEXT.0)
                     .cast::<u8>()
-                    .add(self.shared.base + offset - self.shared.offset)
+                    .add(text.base + offset - text.offset)
             }
         } else {
             self.image.wrapping_add(offset)
@@ -387,8 +424,12 @@ pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result
             assert!(bytes.is_multiple_of(PAGE_SIZE));
             let from = src.image.cast::<core::mem::MaybeUninit<u64>>();
             let to = dst.image.cast::<core::mem::MaybeUninit<u64>>();
-            let skip = src.shared.range();
-            for part in [0..skip.start, skip.end..bytes] {
+            let [main, loader] = src.shared;
+            let tail = loader.range();
+            let first = main.range();
+            debug_assert_eq!(first.start, 0);
+            let split = if tail.is_empty() { bytes } else { tail.start };
+            for part in [first.end..split, tail.end.max(split)..bytes] {
                 for base in (part.start / 8..part.end / 8).step_by(8) {
                     for word in base..base + 8 {
                         to.add(word).write(from.add(word).read());
@@ -436,46 +477,17 @@ pub(super) fn exec(
         // immutable EXT4 bytes have a cache key. Recheck the segment layout
         // before skipping any initialization in the private reservation.
         let segments = start.mapping.segments();
-        let mut text = SharedText::NONE;
-        let mut seed = None;
-        if let Some(src) = SOURCE
-            && Some(src.key) == keys.main
-            && let Some(first) = segments.first()
-            && first.offset == 0
-            && first.flags & 2 == 0
-            && first.end - first.start == src.len
-        {
-            text.len = src.len;
-        } else if let Some(key) = keys.loader
-            && let Some(segment) = segments.get(start.mapping.executable_ranges)
-            && segment.flags & 2 == 0
-        {
-            let base = SOURCE.map_or(0, |s| s.len);
-            let len = segment.end - segment.start;
-            let region = SharedText {
-                offset: segment.offset,
-                len,
-                base,
-            };
-            match INTERPRETER {
-                Some(src) if src.key == key && src.len == len => text = region,
-                None if len <= IMAGE_BYTES - base => seed = Some((key, region)),
-                _ => {}
+        let targets = [
+            (keys.main, segments.first()),
+            (keys.loader, segments.get(start.mapping.executable_ranges)),
+        ];
+        let mut text = targets.map(|(key, segment)| text_slot(key, segment, None));
+        program.install_image(&start.mapping, dst.image, text.map(|t| t.range()));
+        // Give the loader first choice of any remaining cache space.
+        for (slot, (key, seg)) in text.iter_mut().zip(targets).rev() {
+            if slot.len == 0 {
+                *slot = text_slot(key, seg, Some(dst.image));
             }
-        }
-        program.install_image(&start.mapping, dst.image, text.range());
-        if let Some((key, region)) = seed {
-            // Publish only after copying the complete validated segment,
-            // including initialized padding. Never replace a live slot.
-            dst.image.add(region.offset).copy_to_nonoverlapping(
-                addr_of_mut!(TEXT.0).cast::<u8>().add(region.base),
-                region.len,
-            );
-            INTERPRETER = Some(TextSource {
-                key,
-                len: region.len,
-            });
-            text = region;
         }
         SHARED[group] = text;
         let first = super::la_user_elf::initial_stack_offset(start.sp);

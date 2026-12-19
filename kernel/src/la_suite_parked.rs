@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Skip stable ordinary tasks and private local I/O waits. The task remains
+//! authoritative. A change in endpoint readiness or a signal discards the
+//! index before dispatch. Membership never hides a task from process APIs.
+
+use core::ops::Range;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Parked<const N: usize> {
+    masks: [u64; N],
+    ordinary: [u64; N],
+    indefinite: bool,
+    generation: u64,
+}
+
+impl<const N: usize> Default for Parked<N> {
+    fn default() -> Self {
+        Self {
+            masks: [0; N],
+            ordinary: [0; N],
+            indefinite: false,
+            generation: 0,
+        }
+    }
+}
+
+impl<const N: usize> Parked<N> {
+    pub(crate) fn sleep(&mut self, slot: usize, indefinite: bool) {
+        self.indefinite |= indefinite;
+        self.masks[slot / 64] |= 1 << (slot % 64);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.ordinary.fill(0);
+        self.unpark();
+    }
+
+    pub(crate) fn forget_ordinary(&mut self, slot: usize) {
+        self.ordinary[slot / 64] &= !(1 << (slot % 64));
+    }
+
+    pub(crate) fn ordinary(&mut self, slot: usize) {
+        self.ordinary[slot / 64] |= 1 << (slot % 64);
+    }
+
+    fn unpark(&mut self) {
+        self.indefinite = false;
+        self.masks.fill(0);
+    }
+
+    pub(crate) fn update(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.unpark();
+            self.generation = generation;
+        }
+    }
+
+    pub(crate) fn indefinite(&self) -> bool {
+        self.indefinite
+    }
+
+    pub(crate) fn events(
+        mut self,
+        end: usize,
+        threads: Range<usize>,
+    ) -> impl Iterator<Item = usize> {
+        for (wait, normal) in self.masks.iter_mut().zip(self.ordinary) {
+            *wait |= normal;
+        }
+        self.candidates(end, threads)
+    }
+
+    pub(crate) fn candidates(
+        self,
+        end: usize,
+        threads: Range<usize>,
+    ) -> impl Iterator<Item = usize> {
+        let range = move |range: Range<usize>| {
+            (range.start / 64..range.end.div_ceil(64)).flat_map(move |word| {
+                let base = word * 64;
+                let mut bits = !self.masks[word]
+                    & (u64::MAX << range.start.saturating_sub(base))
+                    & (u64::MAX >> (base + 64).saturating_sub(range.end));
+                core::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let index = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    Some(base + index as usize)
+                })
+            })
+        };
+        range(0..end).chain(range(threads))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parked_holes_do_not_hide_threads_or_reused_slots() {
+        let mut parked = Parked::<7>::default();
+        for slot in 1..399 {
+            parked.sleep(slot, true);
+        }
+        parked.sleep(418, true);
+        let remaining = |parked: &Parked<7>| parked.candidates(401, 416..420).collect::<Vec<_>>();
+        assert_eq!(remaining(&parked), [0, 399, 400, 416, 417, 419]);
+        assert!(parked.indefinite());
+        parked.update(0);
+        assert_eq!(remaining(&parked), [0, 399, 400, 416, 417, 419]);
+        parked.update(1);
+        assert!(!parked.indefinite());
+        assert_eq!(parked.candidates(63, 416..416).count(), 63);
+        parked.sleep(1, true);
+        parked.clear();
+        assert_eq!(
+            parked.candidates(2, 416..418).collect::<Vec<_>>(),
+            [0, 1, 416, 417]
+        );
+    }
+
+    #[test]
+    fn ordinary_tasks_stay_runnable_but_not_in_event_scans() {
+        let mut p = Parked::<2>::default();
+        p.ordinary(2);
+        p.sleep(3, false);
+        assert!(!p.indefinite());
+        assert_eq!(p.events(4, 64..65).collect::<Vec<_>>(), [0, 1, 64]);
+        assert_eq!(p.candidates(4, 64..65).collect::<Vec<_>>(), [0, 1, 2, 64]);
+        p.update(1);
+        assert_eq!(p.events(4, 64..65).collect::<Vec<_>>(), [0, 1, 3, 64]);
+        p.forget_ordinary(2);
+        assert_eq!(p.events(4, 64..65).count(), 5);
+    }
+
+    #[test]
+    fn half_open_word_boundaries() {
+        let mut parked = Parked::<7>::default();
+        for n in 0..=416 {
+            if n > 0 && n % 7 == 0 {
+                parked.sleep(n - 1, true);
+            }
+            let actual = parked.candidates(n, 416..440).collect::<Vec<_>>();
+            let expected = (0..n)
+                .filter(|i| (i + 1) % 7 != 0)
+                .chain(416..440)
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+        }
+    }
+}

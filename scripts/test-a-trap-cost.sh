@@ -7,6 +7,13 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/root"
+case ${PROBE:-trap} in
+    trap) source=a_trap_cost.c; marker='trap checks passed' ;;
+    resident) source=a_resident.c; marker='resident checks passed' ;;
+    fileset) source=a_fileset.c; marker='large fileset checks passed' ;;
+    fifo) source=a_fifo_load.c; marker='FIFO checks passed' ;;
+    *) echo 'Expected PROBE=trap, resident, fileset or fifo' >&2; exit 2 ;;
+esac
 if [ "$#" -eq 0 ]; then set -- rv la; fi
 for arch in "$@"; do
     case "$arch" in
@@ -20,7 +27,7 @@ for arch in "$@"; do
     esac
     echo "$arch syscall timings"
     "$cc" -O2 -ffreestanding -fno-stack-protector -nostdlib -static $flags \
-        -Wl,-z,noseparate-code "tests/fixtures/a_trap_cost.c" -o "$tmp/root/busybox"
+        -Wl,-z,noseparate-code "tests/fixtures/$source" -o "$tmp/root/busybox"
     echo 'synthetic supervisor' > "$tmp/root/ltp_testcode.sh"
     truncate -s 16M "$tmp/$arch.img"
     mke2fs -F -q -t ext4 -b 4096 -d "$tmp/root" "$tmp/$arch.img"
@@ -31,7 +38,9 @@ for arch in "$@"; do
     tr -d '\r' < "$tmp/log" > "$tmp/serial"
     cat "$tmp/serial"
     grep -Fxq '[contest] finished /ltp_testcode.sh: exit 0' "$tmp/serial"
-    grep -Fq 'trap checks passed' "$tmp/serial"
+    grep -Fq "$marker" "$tmp/serial"
+    grep -Fxq '[contest] finished all 1 scripts' "$tmp/serial"
+    if grep -Eiq 'panic|^failed ' "$tmp/serial"; then exit 1; fi
     if grep -Fq '[ltp-budget] expired pid=' "$tmp/serial"; then
         exit 1
     fi

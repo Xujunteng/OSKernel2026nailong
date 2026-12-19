@@ -116,12 +116,14 @@ fn dispatch(task: Arc<TaskControlBlock>, _alarm_prepared: bool) {
     }
     // The processor keeps the next task alive until control reaches its stack.
     unsafe { __switch(idle_task_cx_ptr, next_task_cx_ptr) };
+    #[cfg(feature = "disk-suite")]
+    super::manager::rt_phase(crate::timer::get_time(), false);
 }
 
 #[cfg(feature = "disk-suite")]
 fn arm_dispatch_timer(slice_armed: bool, priority: i32) {
     let mut deadline = super::disk_suite::case_deadline();
-    if let Some(wake) = super::manager::next_deadline() {
+    if let Some(wake) = super::manager::dispatch_wake(priority) {
         deadline = deadline.min(wake);
     }
     if slice_armed {
@@ -132,9 +134,32 @@ fn arm_dispatch_timer(slice_armed: bool, priority: i32) {
         });
     }
     if priority != 0 || super::manager::has_higher_priority_ready(0) {
-        deadline = deadline.min(super::manager::rt_phase(crate::timer::get_time()).1);
+        deadline =
+            deadline.min(super::manager::rt_phase(crate::timer::get_time(), priority != 0).1);
     }
-    crate::sbi::set_timer(deadline);
+    crate::sbi::dispatch_timer(deadline, priority == 0);
+}
+
+/// Wakeups of lower/equal priorities do not rotate SCHED_FIFO. Keep
+/// the current stack and rearm the next event. The ordinary scheduler,
+/// case reaper and signal path still run at their normal boundaries.
+#[cfg(feature = "disk-suite")]
+pub(super) fn keep_fifo_turn() -> bool {
+    let priority = {
+        let task = current_task().unwrap();
+        let inner = task.inner_exclusive_access();
+        if inner.scheduling.priority == 0 || !inner.signals.can_dispatch() {
+            return false;
+        }
+        inner.scheduling.priority
+    };
+    if crate::timer::get_time() >= super::disk_suite::case_deadline() {
+        return false;
+    }
+    // schedule_on_user_return tests the class budget and higher priorities
+    // after all timer delivery, before another user instruction can run.
+    arm_dispatch_timer(true, priority);
+    true
 }
 
 /// Time spent running alone does not use up the slice shared with newly

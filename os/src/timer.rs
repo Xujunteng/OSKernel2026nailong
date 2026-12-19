@@ -28,7 +28,7 @@ pub(crate) fn slice_deadline() -> usize {
 /// Read nanoseconds since the Unix epoch from QEMU virt's Goldfish RTC.
 #[cfg(feature = "disk-suite")]
 pub(crate) fn rtc_ns() -> u64 {
-    let base = crate::board::GOLDFISH_RTC_BASE as *const u32;
+    let base = crate::board::register(crate::board::GOLDFISH_RTC_BASE) as *const u32;
     // Reading TIME_LOW latches TIME_HIGH on the device. Both words are in
     // the board's supervisor MMIO mapping; order the two device reads.
     unsafe {

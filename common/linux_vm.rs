@@ -216,6 +216,13 @@ impl VmLayout {
         child.omit_child_pages(end);
     }
 
+    // Dense file mappings never support WIPEONFORK. A child can therefore
+    // inherit their backing references in bulk unless DONTFORK was used.
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn can_inherit_dense_files(&self) -> bool {
+        !self.has_omissions
+    }
+
     fn ensure_metadata(&mut self, end: usize) -> Result<(), isize> {
         debug_assert!(end <= self.limit);
         #[cfg(not(target_arch = "riscv64"))]

@@ -1,5 +1,5 @@
 //! SPDX-License-Identifier: GPL-3.0-only
-//! RISC-V VirtIO network registers in QEMU virt's identity-mapped MMIO range.
+//! RISC-V VirtIO network registers in QEMU virt's MMIO range.
 
 #[path = "../../common/virtio_net.rs"]
 mod driver;
@@ -28,7 +28,7 @@ impl Mmio {
     fn discover() -> Option<Self> {
         (1..=8)
             .map(|slot| Self {
-                base: 0x1000_0000 + slot * 0x1000,
+                base: crate::board::register(0x1000_0000 + slot * 0x1000),
                 version: 0,
             })
             .find(|candidate| candidate.get(0) == 0x7472_6976 && candidate.get(8) == 1)

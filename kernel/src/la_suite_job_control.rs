@@ -14,7 +14,7 @@ impl Tasks<'_> {
         if group.stopped {
             return task.signals.kill_pending(shared);
         }
-        if matches!(task.state, State::Ready) {
+        if task.state == State::Ready {
             return true;
         }
         if task.signals.pending.mask | shared == 0 {
@@ -38,6 +38,8 @@ impl Tasks<'_> {
     }
 
     fn prepare_job_signal(&mut self, group: usize, signal: u32) {
+        // Both process and thread signals can interrupt an indefinite poll.
+        self.quiet.clear();
         if !(SIGCONT..=22).contains(&signal) {
             return;
         }

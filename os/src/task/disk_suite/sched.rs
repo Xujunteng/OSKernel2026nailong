@@ -148,6 +148,10 @@ fn schedule_call(id: usize, [first, second, third, ..]: [usize; 6]) -> Result<is
     };
     if old.priority != priority {
         manager::reprioritize(&task, old.priority, priority);
+        // A current or sleeping FIFO peer may now have a different rank.
+        if let Some(wake) = manager::next_deadline() {
+            crate::sbi::set_timer_earlier(wake);
+        }
     }
     Ok(0)
 }

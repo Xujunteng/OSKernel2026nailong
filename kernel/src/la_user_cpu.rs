@@ -72,38 +72,13 @@ impl SuiteFiles<'_, '_> {
     }
 }
 
-// The freestanding byte-copy fallback is costly on full pages. Callers
-// supply disjoint aligned RAM pages and stop user execution during the copy.
+#[cfg(feature = "la-suite")]
+use crate::user_copy::copy as copy_user_bytes;
+
 #[cfg(feature = "la-suite")]
 unsafe fn copy_private_page(source: *const u8, target: *mut u8) {
-    debug_assert!(source.cast::<u64>().is_aligned() && target.cast::<u64>().is_aligned());
-    // Copy a cache line per outer iteration on aligned full pages.
-    for first in (0..PAGE_SIZE / 8).step_by(8) {
-        for i in first..first + 8 {
-            // SAFETY: both full pages are pinned, aligned and non-overlapping.
-            // Keep the word stores explicit so this cannot turn back into memcpy.
-            unsafe {
-                target
-                    .cast::<u64>()
-                    .add(i)
-                    .write_volatile(source.cast::<u64>().add(i).read());
-            }
-        }
-    }
-}
-
-// The same aligned copy also works for a whole validated user page.
-/// # Safety
-/// The two ranges must be disjoint, valid for len bytes and stable throughout.
-#[cfg(feature = "la-suite")]
-unsafe fn copy_user_bytes(src: *const u8, dst: *mut u8, len: usize) {
-    if len == PAGE_SIZE && src.cast::<u64>().is_aligned() && dst.cast::<u64>().is_aligned() {
-        // SAFETY: the disjoint ranges are complete word-aligned pages.
-        unsafe { copy_private_page(src, dst) };
-    } else {
-        // SAFETY: byte alignment suffices for the caller's valid ranges.
-        unsafe { src.copy_to_nonoverlapping(dst, len) };
-    }
+    // SAFETY: callers hold two disjoint, validated RAM pages.
+    unsafe { copy_user_bytes(source, target, PAGE_SIZE) };
 }
 
 #[repr(C, align(4096))]
@@ -550,17 +525,18 @@ fn mprotect_image(
     let backing = active_view();
     let flags = unsafe { &mut *backing.flags };
     let (read, write, exec) = (prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
-    if write
-        && backing.shared.len != 0
-        && range.clone().step_by(PAGE_SIZE).any(|va| {
-            backing
-                .shared
-                .range()
-                .contains(&mapping.private_offset(va).unwrap())
-        })
-    {
-        image_pool::detach(ACTIVE_GROUP.load(Ordering::Relaxed));
-        let offset = backing.shared.offset;
+    for (index, text) in backing.shared.into_iter().enumerate() {
+        if !write
+            || text.len == 0
+            || !range
+                .clone()
+                .step_by(PAGE_SIZE)
+                .any(|va| text.range().contains(&mapping.private_offset(va).unwrap()))
+        {
+            continue;
+        }
+        image_pool::detach(ACTIVE_GROUP.load(Ordering::Relaxed), index);
+        let offset = text.offset;
         let segment = mapping
             .segments()
             .iter()
@@ -575,7 +551,7 @@ fn mprotect_image(
             space.map_image_pages(
                 segment.start,
                 NonNull::new(backing.image.add(offset)).unwrap(),
-                &flags[offset / PAGE_SIZE..][..backing.shared.len / PAGE_SIZE],
+                &flags[offset / PAGE_SIZE..][..text.len / PAGE_SIZE],
             )
         }
         .expect("replace text in existing tables");
@@ -897,7 +873,7 @@ impl crate::vfs::User for UserMemory {
         let (first_src, first_avail) = user_chunk(address, false).ok_or(-14isize)?;
         if first_avail >= len {
             // SAFETY: single validated readable user page while PLV3 is stopped.
-            unsafe { first_src.copy_to_nonoverlapping(output.as_mut_ptr(), len) };
+            unsafe { copy_user_bytes(first_src, output.as_mut_ptr(), len) };
             return Ok(());
         }
         const STACK_CHUNKS: usize = 16;
@@ -918,13 +894,13 @@ impl crate::vfs::User for UserMemory {
         let mut out_off = 0;
         for &(src, step) in &chunks[..count] {
             // SAFETY: complete user range was validated and PLV3 is stopped.
-            unsafe { src.copy_to_nonoverlapping(output.as_mut_ptr().add(out_off), step) };
+            unsafe { copy_user_bytes(src, output.as_mut_ptr().add(out_off), step) };
             out_off += step;
         }
         if done < len {
             walk_user(address + done, len - done, false, |source, offset, n| {
                 // SAFETY: remaining pages were validated above while PLV3 is stopped.
-                unsafe { source.copy_to_nonoverlapping(output.as_mut_ptr().add(done + offset), n) };
+                unsafe { copy_user_bytes(source, output.as_mut_ptr().add(done + offset), n) };
             });
         }
         Ok(())
@@ -946,7 +922,7 @@ impl crate::vfs::User for UserMemory {
         let (first_dst, first_avail) = user_chunk(address, true).ok_or(-14isize)?;
         if first_avail >= len {
             // SAFETY: single validated writable user page while PLV3 is stopped.
-            unsafe { input.as_ptr().copy_to_nonoverlapping(first_dst, len) };
+            unsafe { copy_user_bytes(input.as_ptr(), first_dst, len) };
             return Ok(());
         }
         const STACK_CHUNKS: usize = 16;
@@ -967,18 +943,13 @@ impl crate::vfs::User for UserMemory {
         let mut in_off = 0;
         for &(dst, step) in &chunks[..count] {
             // SAFETY: complete user range was validated writable before the first store.
-            unsafe { input.as_ptr().add(in_off).copy_to_nonoverlapping(dst, step) };
+            unsafe { copy_user_bytes(input.as_ptr().add(in_off), dst, step) };
             in_off += step;
         }
         if done < len {
             walk_user(address + done, len - done, true, |target, offset, n| {
                 // SAFETY: remaining pages were validated writable above while PLV3 is stopped.
-                unsafe {
-                    input
-                        .as_ptr()
-                        .add(done + offset)
-                        .copy_to_nonoverlapping(target, n)
-                };
+                unsafe { copy_user_bytes(input.as_ptr().add(done + offset), target, n) };
             });
         }
         Ok(())

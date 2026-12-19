@@ -40,7 +40,8 @@ mod sigframe;
 mod threads;
 #[path = "la_suite_wait.rs"]
 mod wait;
-use sched::{RtWindow, Scheduling};
+use crate::rt_window::{RtPhase, RtWindow};
+use sched::Scheduling;
 pub(super) use sigframe::map_sigreturn;
 // No page faults, COW or lazy stack population while the user translations
 // stay installed. The returned pointer is valid only until the next user entry.
@@ -65,6 +66,57 @@ fn resident(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
             None
         }
     }
+}
+
+// Fast I/O still uses the regular pipe queue. When a peer might need
+// a wake, commit only in the outer dispatcher, so it checks that peer
+// before running another user instruction. Only the dispatcher can park.
+fn short_io(
+    files: &mut crate::vfs::FileState,
+    fd: usize,
+    ptr: usize,
+    len: usize,
+    write: bool,
+    pipe: bool,
+) -> Option<usize> {
+    let data = resident(ptr, len, !write)?;
+    let mut scratch = [0; 128];
+    // SAFETY: the resident translation is in private image or stack
+    // storage and the task cannot run while we borrow this buffer.
+    // A write source can be shared code, so do not borrow it mutably.
+    let buf = unsafe {
+        if write {
+            let buf = scratch.get_mut(..len)?;
+            data.copy_to_nonoverlapping(buf.as_mut_ptr(), len);
+            buf
+        } else {
+            core::slice::from_raw_parts_mut(data, len)
+        }
+    };
+    if files.resident_device_io(fd, buf, write) {
+        return Some(len);
+    }
+    if pipe {
+        return files.resident_pipe_io(fd, buf, write);
+    }
+    None
+}
+
+fn dispatch_pipe(
+    files: &mut crate::vfs::FileState,
+    id: usize,
+    [fd, ptr, len, ..]: [usize; 6],
+) -> Option<Result<usize, crate::vfs::LocalFdWait>> {
+    if !matches!(id, 63 | 64) {
+        return None;
+    }
+    if let Some(n) = short_io(files, fd, ptr, len, id == 64, true) {
+        return Some(Ok(n));
+    }
+    if id == 63 && resident(ptr, len, true).is_some() {
+        return files.empty_pipe_wait(fd).map(Err);
+    }
+    None
 }
 
 const SIGCHLD: usize = 17;
@@ -126,6 +178,7 @@ impl State {
 }
 
 struct Task {
+    retry_pipe_read: bool,
     select_wait: Option<select::Wait>,
     socket_wait: Option<socket::Retry>,
     // Keep a suspended syscall separate from calls made by a signal handler.
@@ -176,6 +229,7 @@ static mut EXEC_INPUT: crate::linux_exec::ExecInput = crate::linux_exec::ExecInp
 
 impl Task {
     const EMPTY: Self = Self {
+        retry_pipe_read: false,
         select_wait: None,
         socket_wait: None,
         unix_wait: None,
@@ -336,6 +390,8 @@ impl Task {
 static mut SIGNAL_ACTIONS: [Actions; LIMIT] = [Actions::EMPTY; LIMIT];
 static mut PROCESS_CPU: [CpuTimes; LIMIT] = [CpuTimes::ZERO; LIMIT];
 
+#[path = "la_suite_parked.rs"]
+mod parked;
 #[path = "la_suite_turns.rs"]
 mod turns;
 use turns::{DispatchQueue, Turns};
@@ -348,16 +404,20 @@ struct Dispatch {
     deadline: u64,
 }
 
-// Two hardware roots on the sole hart. A short round trip between two
-// processes should not rebuild both ELF images and every resident VMA.
-// The parked root borrows no frames and is never used for kernel copies.
-static mut SPARE_TABLES: [Table; TABLE_COUNT] = [const { Table::EMPTY }; TABLE_COUNT];
+// A small bounded set of reusable page tables. Only the selected root
+// participates in translations. The remaining metadata stays in the VM
+// and file owners. Never make a parked root responsible for frame lifetime.
+const STANDBY: usize = 7;
+type Spare = Option<AddressSpace<'static>>;
+static mut SPARE_TABLES: [[Table; TABLE_COUNT]; STANDBY] =
+    [const { [const { Table::EMPTY }; TABLE_COUNT] }; STANDBY];
 
-fn spare_tables() -> AddressSpace<'static> {
-    // SAFETY: a suite owns the two disjoint static pools until run returns.
-    // PLV3 is stopped. A new suite starts without a saved VM identity.
-    let mut root =
-        unsafe { AddressSpace::new(&mut *addr_of_mut!(SPARE_TABLES)) }.expect("LA standby tables");
+fn spare_tables(index: usize) -> AddressSpace<'static> {
+    // SAFETY: the sole hart creates one address space per disjoint bank.
+    // No previous suite holds a live root here. Never initialize twice
+    // while a bank may be selected as the active user page table.
+    let mut root = unsafe { AddressSpace::new(&mut (*addr_of_mut!(SPARE_TABLES))[index]) }
+        .expect("LA standby tables");
     root.reserve_sparse(
         crate::linux_vm::RESERVATION_START,
         crate::linux_vm::RESERVATION_BYTES,
@@ -370,6 +430,7 @@ struct Tasks<'a> {
     actions: &'a mut [Actions; LIMIT],
     active: usize,
     turns: Turns,
+    quiet: parked::Parked<{ TASKS.div_ceil(64) }>,
     supervisor_nice: i8,
     rt_window: RtWindow,
     idle_latency: idle::IdleLatency,
@@ -388,10 +449,19 @@ struct Tasks<'a> {
     scheduled_at: u64,
     family_divisor: u64,
     reschedule_after_dispatch: bool,
-    spare: AddressSpace<'static>,
-    parked: Option<usize>,
+    spare: &'a mut [Spare; STANDBY],
+    parked: [Option<usize>; STANDBY],
+    evict: usize,
     // The slot whose trap is being serviced. Paused before any scheduler idle.
     kernel_slice: Option<(usize, u64)>,
+}
+
+impl Drop for Tasks<'_> {
+    fn drop(&mut self) {
+        // A switch may have left the primary table in a standby slot.
+        // Release every borrow before the next case reinitializes it.
+        self.spare.fill_with(|| None);
+    }
 }
 
 impl<'a> Tasks<'a> {
@@ -465,6 +535,11 @@ impl<'a> Tasks<'a> {
         // Only the boot hart enters a case. Keep the saved GPR/FPU contexts out of the trap stack.
         static mut SLOTS: [Task; TASKS] = [const { Task::EMPTY }; TASKS];
         let slots = unsafe { &mut *addr_of_mut!(SLOTS) };
+        static mut SPARE: [Spare; STANDBY] = [const { None }; STANDBY];
+        // SAFETY: same exclusive case lifetime as SLOTS. Keep the bank
+        // descriptors out of the boot stack, allocate them on first use.
+        let spare = unsafe { &mut *addr_of_mut!(SPARE) };
+        debug_assert!(spare.iter().all(Option::is_none));
         slots.fill_with(|| Task::EMPTY);
         slots[0] = Task {
             id,
@@ -482,8 +557,9 @@ impl<'a> Tasks<'a> {
             slots,
             active: 0,
             turns: Turns::new(),
+            quiet: parked::Parked::default(),
             supervisor_nice: 0,
-            rt_window: RtWindow::new(now, hz),
+            rt_window: RtWindow::new(now, hz, 8),
             idle_latency: idle::IdleLatency::new(hz),
             dispatch_timer: timer::DispatchTimer::default(),
             process_end: 1,
@@ -498,8 +574,9 @@ impl<'a> Tasks<'a> {
             scheduled_at: now,
             family_divisor: 1,
             reschedule_after_dispatch: false,
-            spare: spare_tables(),
-            parked: None,
+            spare,
+            parked: [None; STANDBY],
+            evict: 0,
             kernel_slice: None,
             actions,
         }
@@ -625,13 +702,20 @@ impl<'a> Tasks<'a> {
         let vm = self.slots[owner].vm;
         let old = ACTIVE_GROUP.load(Ordering::Relaxed);
         if old != vm {
-            let restored = self.parked == Some(vm);
+            let previous = self.parked.iter().position(|&id| id == Some(vm));
+            let restored = previous.is_some();
             // Deferred writes (including COW revocation on fork) need a
             // rebuild on return. Never remember an exiting group's root.
             let keep = self.slots[self.active].state.is_live() && suite_vm::can_park(old);
             if restored || keep {
-                core::mem::swap(space, &mut self.spare);
-                self.parked = keep.then_some(old);
+                let bank = previous.unwrap_or_else(|| {
+                    let cursor = self.evict;
+                    self.evict = (cursor + 1) % STANDBY;
+                    cursor
+                });
+                let spare = self.spare[bank].get_or_insert_with(|| spare_tables(bank));
+                core::mem::swap(space, spare);
+                self.parked[bank] = keep.then_some(old);
             }
             ACTIVE_GROUP.store(vm, Ordering::Relaxed);
             let mapping = self.slots[owner].mapping;
@@ -665,7 +749,7 @@ impl<'a> Tasks<'a> {
         if queue == DispatchQueue::GlobalOrdinary && self.process_end > 8 {
             self.family_divisor = turns::family_divisor(
                 self.slots[owner].id.parent_pid,
-                self.used_slots().filter(|&i| self.runnable(i)).map(|i| {
+                self.candidates().filter(|&i| self.runnable(i)).map(|i| {
                     let t = &self.slots[i];
                     (t.id.parent_pid, t.scheduling.priority != 0, t.group == i)
                 }),
@@ -703,10 +787,21 @@ impl<'a> Tasks<'a> {
         (0..self.process_end).chain(self.thread_start.max(self.process_end)..self.thread_end)
     }
 
+    fn candidates(&self) -> impl Iterator<Item = usize> + use<> {
+        self.quiet
+            .candidates(self.process_end, LIMIT..self.thread_end)
+    }
+
+    // No task except the active one can enter a new wait. Signals, exit,
+    // exec and remote policy changes invalidate the corresponding hints.
+    fn events(&self) -> impl Iterator<Item = usize> + use<> {
+        self.quiet.events(self.process_end, LIMIT..self.thread_end)
+    }
+
     fn next_ready(&self, now: u64) -> Option<Dispatch> {
         // A higher-priority thread must not prevent its group from being
         // terminated. Fatal signals also bypass the class window.
-        if let Some(slot) = self.used_slots().find(|&slot| {
+        if let Some(slot) = self.events().find(|&slot| {
             self.slots[slot]
                 .has_fatal_signal(self.slots[self.slots[slot].group].shared_pending.mask)
                 && self.runnable(slot)
@@ -725,19 +820,32 @@ impl<'a> Tasks<'a> {
         }
 
         let realtime = self.next_fifo_ready();
-        let (ordinary, prefer_local, mut boundary) = self.rt_window.phase(now);
-        if let Some(rt) = realtime {
+        let (phase, mut boundary) = self.rt_window.phase(now);
+        let ordinary = phase != RtPhase::Realtime;
+        // Sleeping FIFO workers still depend on ordinary peers for
+        // startup, wakeups and joins. Give those peers a bounded local
+        // turn before traversing a long queue of unrelated processes.
+        // Charge the turn against the same bandwidth as the FIFO group.
+        let companion = || {
+            (LIMIT..self.thread_end).find(|&slot| {
+                let t = &self.slots[slot];
+                t.scheduling.priority != 0
+                    && matches!(t.state, State::ClockSleep { .. })
+                    && !self.slots[t.group].stopped
+            })
+        };
+        if let Some(rt) = realtime.or_else(|| (!ordinary).then(companion).flatten()) {
             let fifo_pid = self.slots[rt].id.pid;
             if !ordinary
                 && self
                     .turns
-                    .missed_global(fifo_pid, now, self.rt_window.period())
+                    .missed_global(fifo_pid, now, self.rt_window.period)
             {
                 // One bounded dispatch, using the same 100 us allowance as
                 // a late slice below. Fatal signals, new FIFO leaders, sleep
                 // deadlines and the case limit still take precedence.
-                boundary = boundary.min(now.saturating_add((self.rt_window.period() / 200).max(1)));
-            } else if !ordinary {
+                boundary = boundary.min(now.saturating_add((self.rt_window.period / 200).max(1)));
+            } else if !ordinary && realtime.is_some() {
                 return Some(Dispatch {
                     slot: rt,
                     queue: DispatchQueue::Other,
@@ -745,7 +853,7 @@ impl<'a> Tasks<'a> {
                     deadline: boundary,
                 });
             }
-            if prefer_local {
+            if phase == RtPhase::LocalOrdinary || realtime.is_none() {
                 let group = self.slots[rt].group;
                 let eligible = |slot: usize| {
                     self.slots[slot].group == group
@@ -754,7 +862,7 @@ impl<'a> Tasks<'a> {
                 };
                 let turn_end = self
                     .scheduled_at
-                    .saturating_add(self.rt_window.local_turn());
+                    .saturating_add((self.rt_window.period / 80).max(1));
                 if now < turn_end && eligible(self.active) {
                     return Some(Dispatch {
                         slot: self.active,
@@ -765,9 +873,9 @@ impl<'a> Tasks<'a> {
                 }
                 let first = self.active + 1;
                 let slot = self
-                    .used_slots()
+                    .candidates()
                     .skip_while(|&slot| slot < first)
-                    .chain(self.used_slots().take_while(|&slot| slot < first))
+                    .chain(self.candidates().take_while(|&slot| slot < first))
                     .find(|&slot| eligible(slot));
                 if let Some(slot) = slot {
                     return Some(Dispatch {
@@ -785,9 +893,9 @@ impl<'a> Tasks<'a> {
         let entering_global = self.turns.queue != DispatchQueue::GlobalOrdinary
             || self.slots[self.active].scheduling.priority != 0;
         let normal = self.turns.choose_global(
-            self.used_slots()
+            self.candidates()
                 .skip_while(|&slot| slot < first)
-                .chain(self.used_slots().take_while(|&slot| slot < first))
+                .chain(self.candidates().take_while(|&slot| slot < first))
                 .filter(|&slot| self.slots[slot].scheduling.priority == 0 && self.runnable(slot)),
         );
         let slot = normal.or(realtime)?;
@@ -817,12 +925,11 @@ impl<'a> Tasks<'a> {
     fn wake_waiters(&mut self, now: u64, files: &crate::vfs::FileState) -> (bool, Option<u64>) {
         let mut sleep = None;
         let mut woke = self.expire_alarms(now);
+        self.quiet.update(files.local_poll_generation());
         let io_generation = files.pipe_generation();
-        for slot in self.used_slots() {
-            let signal_mask = match self.slots[slot].state {
-                State::SignalWait { .. } => self.slots[self.slots[slot].group].shared_pending.mask,
-                _ => 0,
-            };
+        self.quiet.forget_ordinary(self.active);
+        for slot in self.events() {
+            let signal_mask = self.slots[self.slots[slot].group].shared_pending.mask;
             let task = &mut self.slots[slot];
             if let State::ClockSleep { deadline, .. } | State::Futex { deadline, .. } =
                 &mut task.state
@@ -863,8 +970,25 @@ impl<'a> Tasks<'a> {
                 State::LeaseWait { seen, deadline } => seen != io_generation || deadline <= now,
                 _ => false,
             };
+            if !ready && task.signals.pending.mask == 0 && signal_mask == 0 {
+                match task.state {
+                    State::Ready if task.scheduling.priority == 0 => self.quiet.ordinary(slot),
+                    State::LocalIoWait(w) if w.independent_poll(files) => {
+                        self.quiet.sleep(slot, false)
+                    }
+                    State::Sleeping(u64::MAX)
+                        if task
+                            .select_wait
+                            .as_ref()
+                            .is_some_and(|w| w.independent_poll(files)) =>
+                    {
+                        self.quiet.sleep(slot, true)
+                    }
+                    _ => {}
+                }
+            }
             if ready {
-                task.make_ready();
+                self.slots[slot].make_ready();
                 woke = true;
                 continue;
             }
@@ -880,7 +1004,42 @@ impl<'a> Tasks<'a> {
             };
             sleep = Some(sleep.map_or(tick, |old: u64| old.min(tick)));
         }
-        (woke, sleep)
+        (
+            woke,
+            sleep.or_else(|| self.quiet.indefinite().then_some(u64::MAX)),
+        )
+    }
+
+    // Before switching page tables, check the first timed event once.
+    // Keep fatal dispatch, the reserved ordinary turn, and earlier alarms.
+    fn near_fifo(&mut self, sleep: Option<u64>, next: &Dispatch, now: u64, limit: u64) -> bool {
+        if next.queue == DispatchQueue::Other || self.rt_window.phase(now).0 != RtPhase::Realtime {
+            return false;
+        }
+        let Some(end) = sleep else {
+            return false;
+        };
+        if !self.rt_window.near(now, end, limit.min(next.deadline))
+            || !self.events().any(|slot| {
+                let t = &self.slots[slot];
+                t.scheduling.priority > 0
+                    && matches!(t.state, State::ClockSleep {deadline, ..} if deadline.ticks == end)
+                    && !self.slots[t.group].stopped
+                    && !self
+                        .turns
+                        .missed_global(t.id.pid, now, self.rt_window.period)
+            })
+            || self.next_alarm().is_some_and(|alarm| alarm <= end)
+            || self.next_fifo_ready().is_some()
+        {
+            return false;
+        }
+        self.rt_window.running(now, true);
+        while constant_clock::ticks() < end {
+            core::hint::spin_loop();
+        }
+        self.rt_window.running(constant_clock::ticks(), false);
+        true
     }
 
     fn next_runnable(
@@ -893,9 +1052,12 @@ impl<'a> Tasks<'a> {
             if now >= case_limit {
                 return None;
             }
-            self.rt_window.advance(now);
+            self.rt_window.running(now, false);
             let (_, sleep) = self.wake_waiters(now, files);
             if let Some(next) = self.next_ready(now) {
+                if self.near_fifo(sleep, &next, now, case_limit) {
+                    continue;
+                }
                 return Some(next);
             }
             #[cfg(feature = "ltp-target-timeout")]
@@ -934,17 +1096,32 @@ impl<'a> Tasks<'a> {
                 continue;
             };
             let start = constant_clock::ticks();
-            let armed = self.idle_latency.arm_at(start, deadline);
-            timer::idle_until(armed);
-            let woke = constant_clock::ticks();
+            // Avoid a hardware idle transition for a short FIFO wait
+            // when no other thread is runnable. Never skip a deadline.
+            let horizon = start.saturating_add(self.timer_hz / 1000);
+            let armed = if deadline <= horizon && self.events().any(|slot| {
+                let t = &self.slots[slot];
+                t.scheduling.priority > 0 && !self.slots[t.group].stopped
+                    && matches!(t.state, State::ClockSleep { deadline, .. } if deadline.ticks <= horizon)
+            })
+            {
+                start
+            } else {
+                self.idle_latency.arm_at(start, deadline)
+            };
+            if armed > start {
+                timer::idle_until(armed);
+            }
+            let mut woke = constant_clock::ticks();
             if armed > start {
                 self.idle_latency.observe(armed, woke);
             }
             // Spurious wakes re-enter the scheduler. For an on-time timer
             // wake finish only the bounded tail, never returning early.
             if woke >= armed && woke < deadline {
-                while constant_clock::ticks() < deadline {
+                while woke < deadline {
                     core::hint::spin_loop();
+                    woke = constant_clock::ticks();
                 }
             }
             #[cfg(feature = "ltp-target-timeout")]
@@ -1556,7 +1733,7 @@ pub(super) fn run(
         if now >= case_limit {
             break;
         }
-        tasks.rt_window.advance(now);
+        tasks.rt_window.running(now, false);
         // Pipe endpoints can also close during exec, dup replacement or exit.
         // Observe all such transitions before running another user instruction.
         let (woke, sleep) = tasks.wake_waiters(now, fs.descriptors);
@@ -1579,6 +1756,9 @@ pub(super) fn run(
         if let Some(next) = peer
             && (next.preempt || (dispatched && preempt))
         {
+            if tasks.near_fifo(sleep, &next, now, case_limit) {
+                continue;
+            }
             tasks.switch(next.slot, next.queue, space, fs.descriptors);
             continue;
         }
@@ -1618,6 +1798,10 @@ pub(super) fn run(
         let limits = tasks.current_limits();
         UserMemory::set_file_limits(limits.nofile.soft, limits.fsize.soft);
         let stack_limit = limits.stack.soft;
+        let retry_read = core::mem::take(&mut tasks.slots[active].retry_pipe_read)
+            && tasks.slots[active].state == State::Ready
+            && tasks.slots[active].signals.pending.mask == 0
+            && tasks.slots[tasks.slots[active].group].shared_pending.mask == 0;
         if let Err(sig) = tasks.deliver_active(hz, fs.descriptors) {
             if tasks.slots[tasks.slots[active].group].id.pid == root.pid {
                 root_stop = Some(Stop::Fault);
@@ -1641,22 +1825,83 @@ pub(super) fn run(
             && tasks.slots[active].wait_pgid.is_none()
             && tasks.slots[active].select_wait.is_none()
             && tasks.slots[active].unix_wait.is_none();
+        // A ready peer is already eligible and has a timer-backed quantum.
+        // Neither it nor a parent in wait4 needs a new pipe wake. With one
+        // local waiter recheck the actual queue on *every* transfer, even
+        // across dup/fork. Never batch at an outstanding reschedule point.
+        let mut observer = None;
+        let inline_pipes = can_inline
+            && matches!(tasks.slots[active].context.regs[11], 63 | 64)
+            && !tasks.reschedule_after_dispatch
+            && tasks.process_end <= 8
+            && tasks.thread_end == LIMIT
+            && tasks.used_slots().all(|i| {
+                if i == active {
+                    return true;
+                }
+                match tasks.slots[i].state {
+                    State::Free | State::Waiting | State::Zombie(_) | State::Exited(_) => true,
+                    State::Ready => !tasks.slots[i].stopped,
+                    State::LocalIoWait(w) if observer.is_none() => {
+                        observer = Some(w);
+                        true
+                    }
+                    State::Sleeping(_) if observer.is_none() => {
+                        observer = tasks.slots[i]
+                            .select_wait
+                            .as_ref()
+                            .and_then(|w| w.local_poll());
+                        observer.is_some()
+                    }
+                    _ => false,
+                }
+            });
         // A change to a shared disposition must reach all live peers.
         // Check only after an rt_sigaction, once per batch. No task can
         // fork, exit or change its VM during this single-hart window.
         let private_actions = can_inline
-            && tasks.slots[active].context.regs[11] == 134
+            && matches!(tasks.slots[active].context.regs[11], 129 | 134 | 139)
             && leader.group == active
             && !tasks.used_slots().any(|i| {
                 let other = &tasks.slots[i];
                 i != active
                     && other.state.is_live()
-                    && other.vm == leader.vm
-                    && other.sighand == leader.sighand
+                    && (other.group == active
+                        || (other.vm == leader.vm && other.sighand == leader.sighand))
             });
+        let local_signals = private_actions
+            && leader.state == State::Ready
+            && !tasks.reschedule_after_dispatch
+            && leader.socket_wait.is_none()
+            && leader.receive_batch.is_none()
+            && leader.handoff_frame.is_none()
+            && leader.handoff_signal.is_none();
         let task = &mut tasks.slots[active];
         suite_vm::refresh(space);
+        // The waiter is scheduled again in its own address space. Retry
+        // the interrupted read before executing a redundant syscall trap.
+        // Recheck the actual fd, queue and page just as on first entry.
         let entered_at = constant_clock::ticks();
+        if retry_read && can_inline && task.context.regs[11] == 63 {
+            let [fd, ptr, len] = [
+                task.context.regs[4],
+                task.context.regs[5],
+                task.context.regs[6],
+            ];
+            if let Some(n) = short_io(fs.descriptors, fd, ptr, len, false, true) {
+                task.complete_syscall(n as isize);
+                if !inline_pipes || observer.is_some_and(|w| !w.unrelated_pipe(fs.descriptors, fd))
+                {
+                    tasks.charge_cpu(active, 0, constant_clock::ticks().wrapping_sub(entered_at));
+                    continue;
+                }
+            }
+        }
+        tasks.rt_window.running(
+            entered_at,
+            task.scheduling.priority != 0
+                || matches!(tasks.turns.queue, DispatchQueue::LocalOrdinary { .. }),
+        );
         // A lone busy group can run without a scheduling quantum. Never
         // include CPU timers in next_deadline(), which also drives IDLE.
         if let Some(delay) = cpu_delay {
@@ -1674,9 +1919,37 @@ pub(super) fn run(
                         return None;
                     }
                     match ctx.regs[11] {
+                        99 if ctx.regs[5] == 24 => {
+                            task.robust = ctx.regs[4];
+                            Some(0)
+                        }
+                        129 | 139 if local_signals => sigframe::FrameState {
+                            context: ctx,
+                            signals: &mut task.signals,
+                            altstack: &mut task.altstack,
+                        }
+                        .resident_call(space, tgid, &tasks.actions[active]),
                         172 => Some(tgid),
                         173 => Some(task.id.parent_pid),
                         178 => Some(task.id.pid),
+                        op @ (35 | 56) => {
+                            let args = ctx.regs[4..10].try_into().ok()?;
+                            let ptr = ctx.regs[5];
+                            let mut bytes = [0u8; 128];
+                            let n = bytes.len().min(PAGE_SIZE - ptr % PAGE_SIZE);
+                            // A live, readable single page. Resolve the full
+                            // pathname normally on a cross-page component.
+                            resident(ptr, n, false)?.copy_to_nonoverlapping(bytes.as_mut_ptr(), n);
+                            let end = bytes[..n].iter().position(|&b| b == 0)?;
+                            let path = core::str::from_utf8(&bytes[..end]).ok()?;
+                            fs.descriptors.resident_path::<UserMemory>(
+                                op,
+                                args,
+                                path,
+                                UserMemory::realtime()?,
+                            )
+                        }
+                        57 => fs.descriptors.resident_close(ctx.regs[4]),
                         72 => select::resident_ready(fs.descriptors, &ctx.regs[4..10]),
                         134 if private_actions => {
                             // Only private resident pages, with permissions
@@ -1711,6 +1984,40 @@ pub(super) fn run(
                                     Ok(())
                                 },
                             ) as usize)
+                        }
+                        // With neither pending signals nor a mask-restoring
+                        // wait, this task can only change its own mask. No
+                        // user fault is allowed during the inline attempt.
+                        135 => {
+                            let args: [usize; 6] = ctx.regs[4..10].try_into().ok()?;
+                            let [_, set, old, ..] = args;
+                            if set != 0 {
+                                resident(set, 8, false)?;
+                            }
+                            if old != 0 {
+                                resident(old, 8, true)?;
+                            }
+                            Some(
+                                task.signals
+                                    .sigprocmask(args, UserMemory::load, UserMemory::store)
+                                    as usize,
+                            )
+                        }
+                        79 | 80 => {
+                            let ptr = if ctx.regs[11] == 80 {
+                                ctx.regs[5]
+                            } else {
+                                if !matches!(ctx.regs[7], 0x1000 | 0x1800)
+                                    || resident(ctx.regs[5], 1, false)?.read() != 0
+                                {
+                                    return None;
+                                }
+                                ctx.regs[6]
+                            };
+                            let out = resident(ptr, 128, true)?;
+                            let bytes = fs.descriptors.resident_stat(ctx.regs[4])?;
+                            out.cast::<[u8; 128]>().write(bytes);
+                            Some(0)
                         }
                         // statx(fd, "", AT_EMPTY_PATH, mask, buf). Ordinary
                         // paths, unknown flags and reserved masks go to VFS.
@@ -1757,11 +2064,9 @@ pub(super) fn run(
                                     Ok(None) => {}
                                 }
                             }
-                            let data = resident(ptr, len, !write)?;
-                            let buf = core::slice::from_raw_parts_mut(data, len);
-                            fs.descriptors
-                                .resident_device_io(fd, buf, write)
-                                .then_some(len)
+                            let pipe = inline_pipes
+                                && observer.is_none_or(|w| w.unrelated_pipe(fs.descriptors, fd));
+                            short_io(fs.descriptors, fd, ptr, len, write, pipe)
                         }
                         _ => None,
                     }
@@ -1769,7 +2074,7 @@ pub(super) fn run(
             )
         };
         let trapped_at = constant_clock::ticks();
-        tasks.turns.entered(active, tasks.rt_window.end());
+        tasks.turns.entered(active, tasks.rt_window.end);
         let user = task.context.last_user_ticks();
         // Setting up and restoring the trap context used the same hart in PLV0.
         let system = trapped_at.wrapping_sub(entered_at).saturating_sub(user);
@@ -1828,6 +2133,19 @@ pub(super) fn run(
                 root_stop = Some(stop);
             }
             tasks.exit_task(active, status, event.code != 11 || id == 94, space, fs);
+        } else if can_inline && let Some(io) = dispatch_pipe(fs.descriptors, id, args) {
+            match io {
+                Ok(n) => {
+                    task.complete_syscall(n as isize);
+                    continue;
+                }
+                // Keep the PC and registers on the blocked read. A retry
+                // must check the current fd, data and permissions again.
+                Err(wait) => {
+                    task.retry_pipe_read = true;
+                    task.state = State::LocalIoWait(wait);
+                }
+            }
         } else if task.retrying_unix()
             && let Some((_, _, wait)) = task.unix_wait.take()
             && let Err(error) = fs.descriptors.check_unix_wait(wait, id, &args)
@@ -1947,6 +2265,27 @@ pub(super) fn run(
                 }
                 115 => {
                     if !task.clock_nanosleep(args, hz) {
+                        continue;
+                    }
+                    // With a sole ready FIFO task, keep its active mappings
+                    // and avoid two rotations through the idle queue. The
+                    // pre-dispatch deadline covers all other waits, alarms
+                    // and the case limit. Only use absolute counter time.
+                    if can_inline
+                        && task.scheduling.priority > 0
+                        && matches!(args[0] as i32, 1 | 7)
+                        && args[1] & 1 != 0
+                        && let State::ClockSleep { deadline: wake, .. } = task.state
+                        && wake.ticks < deadline
+                        && wake.ticks.saturating_sub(trapped_at) <= hz / 1000
+                        && !tasks.used_slots().any(|i| i != active && tasks.runnable(i))
+                    {
+                        tasks.finish_kernel_slice();
+                        tasks.rt_window.running(constant_clock::ticks(), false);
+                        while constant_clock::ticks() < wake.ticks {
+                            core::hint::spin_loop();
+                        }
+                        tasks.slots[active].make_ready();
                         continue;
                     }
                 }
@@ -2198,16 +2537,25 @@ pub(super) fn run(
                     let result = suite_vm::syscall(id, args, space, fs);
                     if id == 233 && args[2] as i32 == 9 {
                         // MADV_REMOVE can affect aliases in parked address spaces.
-                        tasks.parked = None;
+                        tasks.parked.fill(None);
                         suite_vm::invalidate_file(crate::vfs::FileInvalidation::Removed, space);
                     }
                     task.complete_syscall(result);
                     continue;
                 }
                 220 | 435 => match tasks.fork(id, args, next_pid, fs.descriptors) {
-                    Ok(_child) => {
-                        // Slot reuse, shared mappings and new COW references.
-                        tasks.parked = None;
+                    Ok(child) => {
+                        // Only the new VM can reuse a parked slot. The active
+                        // parent has no parked copy. Publish its COW write
+                        // protections before parking it during child-first
+                        // handoff, so a later wake can restore it safely.
+                        let vm = tasks.slots[child].vm;
+                        for entry in &mut tasks.parked {
+                            if *entry == Some(vm) {
+                                *entry = None;
+                            }
+                        }
+                        suite_vm::refresh(space);
                         forked += 1;
                         if tasks.slots[active].scheduling.priority == 0
                             && tasks.turns.queue == DispatchQueue::GlobalOrdinary
@@ -2253,6 +2601,7 @@ pub(super) fn run(
                         && task.scheduling.priority == 0
                         && tasks.turns.queue == DispatchQueue::GlobalOrdinary)
                         .then(constant_clock::ticks);
+                    tasks.quiet.clear();
                     match task.exec((active, vm), stack_limit, (id, args), space, fs) {
                         Ok((_image, _script)) => {
                             #[cfg(feature = "ltp-target-timeout")]
@@ -2261,7 +2610,7 @@ pub(super) fn run(
                                 let elapsed = constant_clock::ticks().saturating_sub(start);
                                 tasks.scheduled_at = tasks.scheduled_at.saturating_add(elapsed);
                             }
-                            tasks.parked = None;
+                            tasks.parked.fill(None);
                             tasks.actions[active].reset_caught();
                             tasks.posix.remove(task.group);
                             task.signals.after_exec();
@@ -2353,7 +2702,7 @@ pub(super) fn run(
                         }
                         if let Some((file, first)) = fs.descriptors.take_file_truncation() {
                             // Truncation may revoke an inactive file leaf.
-                            tasks.parked = None;
+                            tasks.parked.fill(None);
                             suite_vm::invalidate_file(
                                 crate::vfs::FileInvalidation::Truncate(file, first),
                                 space,

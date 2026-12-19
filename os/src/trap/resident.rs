@@ -1,49 +1,85 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Single-hart, nonblocking calls with the user page table still active.
-//! A transient root shares the user's subtrees and the kernel's S-only
-//! identity map for RAM. No device map or kernel-stack mapping is imported.
-//! Neither original root is edited. A first store may materialize an
-//! eligible shared zero leaf. A colliding ELF uses normal traps.
+//! One hart, SIE masked. The scratch root combines live user subtrees with
+//! supervisor-only RAM, kernel stacks and MMIO. The real user root is still
+//! the sole input to checked user copies. A first store may
+//! privatize a zero leaf. No top-level entries of either input root change.
 use super::context::TrapContext;
 use crate::mm::{self, UserAccess};
 use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use riscv::register::satp;
 
 #[repr(C, align(4096))]
 struct Root([usize; 512]);
 #[repr(C, align(16))]
 struct Stack([u8; crate::config::KERNEL_STACK_SIZE]);
 
-static mut ROOT: Root = Root([0; 512]);
+// Install a different address space in the inactive root. Never rewrite
+// a live supervisor mapping, even transiently during the 4 KiB copy.
+static mut ROOTS: [Root; 2] = [const { Root([0; 512]) }; 2];
 static mut STACK: Stack = Stack([0; crate::config::KERNEL_STACK_SIZE]);
+static KERNEL: AtomicUsize = AtomicUsize::new(0);
+static OWNER: AtomicUsize = AtomicUsize::new(0);
+static CHANGED: AtomicBool = AtomicBool::new(false);
+
+// A synchronous copyout can itself materialise a deferred or COW leaf.
+// Remember that even if this was not a VM syscall. The return path will
+// flush before the next user access, including after a failed operation.
+pub(crate) fn translations_changed() {
+    CHANGED.store(true, Relaxed);
+}
+
+// Revert before releasing any borrowed mapping. The idle stack lives
+// in the RAM direct map. Every kernel stack is in the same supervisor
+// subtree. Switching stacks alone doesn't require a user translation.
+pub(crate) fn leave() {
+    let kernel = KERNEL.load(Relaxed);
+    if kernel != 0 {
+        // SAFETY: both roots map this supervisor stack and kernel text.
+        unsafe {
+            satp::write(satp::Satp::from_bits(kernel));
+            core::arch::asm!("sfence.vma", options(nostack));
+        }
+        KERNEL.store(0, Relaxed);
+    }
+}
 
 fn root(token: usize) -> *const Root {
     ((token & ((1usize << 44) - 1)) << 12) as *const Root
 }
 
 pub(super) fn prepare(cx: &mut TrapContext, user: usize) -> Option<usize> {
-    const RAM: usize = 2; // Sv39 [0x80000000, 0xc0000000)
-    if crate::device_tree::memory_end() > (RAM + 1) << 30 {
-        return None;
-    }
-    let shadow = addr_of_mut!(ROOT);
-    // SAFETY: called with the kernel root active and SIE off. There is
-    // one hart. Both roots are live, identity-mapped page frames. Reuse
-    // only after the previous full entry has switched satp and flushed.
-    unsafe {
-        if (*root(user)).0[RAM] != 0 {
+    cx.inline_sp = 0;
+    let active = satp::read().bits();
+    let mut resume = active;
+    if KERNEL.load(Relaxed) == 0 || CHANGED.load(Relaxed) || OWNER.load(Relaxed) != user {
+        let roots = addr_of_mut!(ROOTS).cast::<Root>();
+        let shadow = roots.wrapping_add(usize::from(root(active) == roots.cast_const()));
+        // SAFETY: the scratch root is inactive. The kernel and user roots
+        // are distinct live page frames, both directly addressable.
+        let installed = unsafe {
+            mm::suite_root::compose(
+                &mut (*shadow).0,
+                &(*root(user)).0,
+                &(*root(cx.kernel_satp)).0,
+                crate::device_tree::memory_end(),
+                cx.kernel_sp
+                    .saturating_sub(crate::config::KERNEL_STACK_SIZE),
+            )
+        };
+        if !installed {
+            leave();
             return None;
         }
-        let subtree = (*root(cx.kernel_satp)).0[RAM];
-        if subtree & 0x1f != 1 {
-            return None;
-        }
-        shadow.copy_from_nonoverlapping(root(user), 1);
-        (*shadow).0[RAM] = subtree;
+        resume = (8usize << 60) | ((shadow as usize) >> 12);
+        OWNER.store(user, Relaxed);
+        CHANGED.store(false, Relaxed);
+        KERNEL.store(cx.kernel_satp, Relaxed);
     }
     cx.inline_sp = addr_of_mut!(STACK) as usize + core::mem::size_of::<Stack>();
     cx.answer = handle as *const () as usize;
     cx.query = 0;
-    Some((8usize << 60) | ((shadow as usize) >> 12))
+    Some(resume)
 }
 
 fn resident(token: usize, ptr: usize, len: usize, access: UserAccess) -> bool {
@@ -56,11 +92,15 @@ fn resident(token: usize, ptr: usize, len: usize, access: UserAccess) -> bool {
 fn attempt(regs: &[usize; 32]) -> Option<usize> {
     let args = regs[10..16].try_into().unwrap();
     let [a, b, c, _, _, _] = args;
+    // prepare() pins this token for the duration of the non-sleeping
+    // window. The shadow root itself is never used to validate user I/O.
+    let token = OWNER.load(Relaxed);
     match regs[17] {
-        op @ 63..=70 => crate::disk::resident_ram_io(op, args),
-        72 => crate::disk::resident_select(args),
-        79 if args[3] == 0x1000 => crate::disk::resident_stat(a, Some(b), c),
-        80 => crate::disk::resident_stat(a, None, b),
+        op @ (35 | 56 | 57) => crate::disk::resident_fs(token, op, args),
+        op @ 63..=70 => crate::disk::resident_io(token, op, args),
+        72 => crate::disk::resident_select(token, args),
+        79 | 80 | 291 => crate::disk::resident_stat(token, regs[17], args),
+        113 => crate::task::disk_suite::clock::resident_read(a as i32, b),
         // set_robust_list records the user address and checks only its
         // declared size. Dereferences remain in the normal exit path.
         99 => Some(crate::task::disk_suite::robust::set(a, b) as usize),
@@ -68,7 +108,6 @@ fn attempt(regs: &[usize; 32]) -> Option<usize> {
             // prepare_batch excludes even blocked pending signals. There
             // are no senders, waits or timeouts inside this single-hart
             // window. Use the ordinary mask change, including aliased sets.
-            let token = crate::task::current_user_token();
             if (b != 0 && !resident(token, b, 8, UserAccess::Read))
                 || (c != 0 && !resident(token, c, 8, UserAccess::Write))
             {
@@ -76,14 +115,7 @@ fn attempt(regs: &[usize; 32]) -> Option<usize> {
             }
             Some(crate::task::disk_suite::child_signal::sigprocmask(args) as usize)
         }
-        113 if matches!(a as i32, 1 | 4 | 7) => {
-            if !resident(crate::task::current_user_token(), b, 16, UserAccess::Write) {
-                return None;
-            }
-            Some(crate::task::disk_suite::clock::read(a as i32, false, b) as usize)
-        }
         134 if a != 14 => {
-            let token = crate::task::current_user_token();
             if (b != 0 && !resident(token, b, 32, UserAccess::Read))
                 || (c != 0 && !resident(token, c, 32, UserAccess::Write))
             {
@@ -106,12 +138,17 @@ extern "C" fn handle(cx: &mut TrapContext) -> usize {
         super::set_user_trap_entry();
         return if resolved { super::RETRY_STORE } else { 0 };
     }
-    let result = attempt(&cx.x);
-    super::set_user_trap_entry();
-    if let Some(value) = result {
+    // Signal delivery and sigreturn select the continuation from the
+    // verified context. Other calls simply advance past the ecall.
+    let done = if matches!(cx.x[17], 129 | 139) {
+        crate::task::disk_suite::signals::resident_signal(cx).is_some()
+    } else if let Some(value) = attempt(&cx.x) {
         cx.x[10] = value;
-        1
+        cx.sepc += 4;
+        true
     } else {
-        0
-    }
+        false
+    };
+    super::set_user_trap_entry();
+    usize::from(done)
 }

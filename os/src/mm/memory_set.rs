@@ -241,6 +241,8 @@ impl TaskAddressSpace {
             return;
         };
         #[cfg(feature = "disk-suite")]
+        crate::trap::leave_resident();
+        #[cfg(feature = "disk-suite")]
         if self.trap_address != TRAP_CONTEXT {
             memory
                 .exclusive_access()
@@ -411,6 +413,17 @@ impl MemorySet {
         );
         println!("mapping memory-mapped registers");
         for pair in MMIO {
+            // Device registers must not share a root slot with low user
+            // code. DMA descriptors and the RAM direct map stay physical.
+            #[cfg(feature = "disk-suite")]
+            for addr in (pair.0..pair.0 + pair.1).step_by(PAGE_SIZE) {
+                memory_set.page_table.map(
+                    VirtAddr::from(crate::board::register(addr)).floor(),
+                    PhysAddr::from(addr).floor(),
+                    PTEFlags::R | PTEFlags::W,
+                );
+            }
+            #[cfg(not(feature = "disk-suite"))]
             memory_set.push(
                 MapArea::new(
                     pair.0.into(),
@@ -419,6 +432,17 @@ impl MemorySet {
                     MapPermission::R | MapPermission::W,
                 ),
                 None,
+            );
+        }
+        #[cfg(feature = "disk-suite")]
+        for slot in 1..=super::suite_root::WARM_STACKS {
+            let (bottom, top) =
+                super::suite_root::stack(slot, crate::config::KERNEL_STACK_SIZE, PAGE_SIZE)
+                    .expect("supervisor stack window");
+            memory_set.insert_framed_area(
+                bottom.into(),
+                top.into(),
+                MapPermission::R | MapPermission::W,
             );
         }
         memory_set
@@ -884,7 +908,10 @@ impl MemorySet {
     ///Remove all `MapArea`
     pub fn recycle_data_pages(&mut self) {
         #[cfg(feature = "disk-suite")]
-        self.release_image_pages();
+        {
+            crate::trap::leave_resident();
+            self.release_image_pages();
+        }
         self.areas.clear();
         #[cfg(feature = "disk-suite")]
         if let Some(vm) = self.guest_vm.take() {

@@ -54,12 +54,16 @@ pub struct PageTableEntry {
 impl PageTableEntry {
     ///Create a PTE from ppn
     pub fn new(ppn: PhysPageNum, flags: PTEFlags) -> Self {
+        #[cfg(feature = "disk-suite")]
+        crate::trap::translations_changed();
         PageTableEntry {
             bits: ppn.0 << 10 | flags.bits as usize,
         }
     }
     ///Return an empty PTE
     pub fn empty() -> Self {
+        #[cfg(feature = "disk-suite")]
+        crate::trap::translations_changed();
         PageTableEntry { bits: 0 }
     }
     #[cfg(feature = "disk-suite")]
@@ -68,14 +72,17 @@ impl PageTableEntry {
     }
 
     #[cfg(feature = "disk-suite")]
+    fn pending(&self) -> &super::linux_vm_pages::MappedPage {
+        debug_assert!(self.deferred_file());
+        // SAFETY: the owning UserPage survives publication and remains live
+        // for the duration of this non-scheduling, single-hart operation.
+        unsafe { &*core::ptr::with_exposed_provenance(self.ppn().0) }
+    }
+
+    #[cfg(feature = "disk-suite")]
     fn publish_file(&mut self, write: bool) -> bool {
         let address = self.ppn().0;
-        // SAFETY: UserPage owns this stable descriptor until the leaf is
-        // cleared. Both hardware faults and user copies run on one hart.
-        let pending = unsafe {
-            &*core::ptr::with_exposed_provenance::<super::linux_vm_pages::MappedPage>(address)
-        };
-        let Some((ppn, clean)) = pending.load(write) else {
+        let Some((ppn, clean)) = self.pending().load(write) else {
             return false;
         };
         let mut flags = self.flags() | PTEFlags::V;
@@ -318,6 +325,38 @@ impl PageTable {
     }
 
     #[cfg(feature = "disk-suite")]
+    pub(super) fn read_fault(&self, vpn: VirtPageNum) -> bool {
+        let Some(leaf) = self.find_pte(vpn) else {
+            return false;
+        };
+        let first = *leaf;
+        if !first.deferred_file()
+            || !first.flags().contains(PTEFlags::U | PTEFlags::R)
+            || !leaf.publish_file(false)
+        {
+            return false;
+        }
+        // Fault around the requested page only on a hardware read. Stop
+        // before a permission, mapping, cache or page-table boundary.
+        let ro = PTEFlags::U | PTEFlags::R;
+        if first.flags() == ro {
+            for distance in 1..32.min(512 - vpn.0 % 512) {
+                let Some(next) = self.find_pte(VirtPageNum(vpn.0 + distance)) else {
+                    break;
+                };
+                if !next.deferred_file() || next.flags() != ro {
+                    break;
+                }
+                let Some(ppn) = next.pending().pin_neighbor(first.pending(), distance) else {
+                    break;
+                };
+                *next = PageTableEntry::new(ppn, ro | PTEFlags::V);
+            }
+        }
+        true
+    }
+
+    #[cfg(feature = "disk-suite")]
     pub(super) fn resolve_file(&self, vpn: VirtPageNum, access: PTEFlags) -> bool {
         let Some(pte) = self.find_pte(vpn) else {
             return false;
@@ -464,7 +503,7 @@ pub(crate) fn copy_from_user(token: usize, ptr: *const u8, mut output: &mut [u8]
     let first_src = page_table.user_byte_address(va, UserAccess::Read)?;
     if first_len == len {
         // SAFETY: single validated readable user page on this non-scheduling hart.
-        unsafe { core::ptr::copy_nonoverlapping(first_src, output.as_mut_ptr(), len) };
+        unsafe { crate::user_copy::copy(first_src, output.as_mut_ptr(), len) };
         return Some(());
     }
     const STACK_CHUNKS: usize = 16;
@@ -485,13 +524,13 @@ pub(crate) fn copy_from_user(token: usize, ptr: *const u8, mut output: &mut [u8]
         for &(source, step) in &chunks[..count] {
             let (part, rest) = output.split_at_mut(step);
             // SAFETY: every page in the full range was validated for read access.
-            unsafe { core::ptr::copy_nonoverlapping(source, part.as_mut_ptr(), step) };
+            unsafe { crate::user_copy::copy(source, part.as_mut_ptr(), step) };
             output = rest;
         }
         for (source, step) in tail {
             let (part, rest) = output.split_at_mut(step);
             // SAFETY: every page in the full range was validated for read access.
-            unsafe { core::ptr::copy_nonoverlapping(source, part.as_mut_ptr(), step) };
+            unsafe { crate::user_copy::copy(source, part.as_mut_ptr(), step) };
             output = rest;
         }
         return Some(());
@@ -499,7 +538,7 @@ pub(crate) fn copy_from_user(token: usize, ptr: *const u8, mut output: &mut [u8]
     for &(source, step) in &chunks[..count] {
         let (part, rest) = output.split_at_mut(step);
         // SAFETY: every page in the full range was validated for read access.
-        unsafe { core::ptr::copy_nonoverlapping(source, part.as_mut_ptr(), step) };
+        unsafe { crate::user_copy::copy(source, part.as_mut_ptr(), step) };
         output = rest;
     }
     Some(())
@@ -519,7 +558,7 @@ pub(crate) fn copy_to_user(token: usize, ptr: *mut u8, mut bytes: &[u8]) -> Opti
     let first_dst = page_table.user_byte_address(va, UserAccess::Write)?;
     if first_len == len {
         // SAFETY: single validated writable user page on this non-scheduling hart.
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), first_dst, len) };
+        unsafe { crate::user_copy::copy(bytes.as_ptr(), first_dst, len) };
         return Some(());
     }
     const STACK_CHUNKS: usize = 16;
@@ -540,13 +579,13 @@ pub(crate) fn copy_to_user(token: usize, ptr: *mut u8, mut bytes: &[u8]) -> Opti
         for &(address, length) in &chunks[..count] {
             let (part, remaining) = bytes.split_at(length);
             // SAFETY: every page in the full range was validated writable before the first store.
-            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), address, length) };
+            unsafe { crate::user_copy::copy(part.as_ptr(), address, length) };
             bytes = remaining;
         }
         for (address, length) in tail {
             let (part, remaining) = bytes.split_at(length);
             // SAFETY: every page in the full range was validated writable before the first store.
-            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), address, length) };
+            unsafe { crate::user_copy::copy(part.as_ptr(), address, length) };
             bytes = remaining;
         }
         return Some(());
@@ -554,7 +593,7 @@ pub(crate) fn copy_to_user(token: usize, ptr: *mut u8, mut bytes: &[u8]) -> Opti
     for &(address, length) in &chunks[..count] {
         let (part, remaining) = bytes.split_at(length);
         // SAFETY: every page in the full range was validated writable before the first store.
-        unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), address, length) };
+        unsafe { crate::user_copy::copy(part.as_ptr(), address, length) };
         bytes = remaining;
     }
     Some(())

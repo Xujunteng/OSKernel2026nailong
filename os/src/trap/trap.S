@@ -126,9 +126,7 @@ __alltraps:
     beq t0, t1, .Lretry_store
     # A successful copyout might have modified executable user bytes.
     fence.i
-    ld t0, 33*8(sp)
-    addi t0, t0, 4
-    sd t0, 33*8(sp)
+    # Rust advanced the ecall or selected the signal continuation.
     j .Lcharge
 .Lretry_store:
     # The Sv39 root and all non-leaf entries are unchanged. Publish the
@@ -152,19 +150,34 @@ __alltraps:
     ld t0, 34*8(sp)
     # load trap_handler into t1
     ld t1, 36*8(sp)
+    .if {disk_fp}
+    # Nonzero inline_sp certifies this scratch root includes the S-only
+    # kernel stack. The original trampoline is used on layout conflicts.
+    ld t2, 74*8(sp)
+    .endif
     # move to kernel_sp
     ld sp, 35*8(sp)
+    .if {disk_fp}
+    bnez t2, .Lhandler
+    .endif
     # switch to kernel space
     csrw satp, t0
     sfence.vma
+.Lhandler:
     # jump to trap_handler
     jr t1
 
 __restore:
     # a0: supervisor-only TrapContext VA for this task; a1: user space token
     # switch to user space
+    .if {disk_fp}
+    # A matching token is possible only for a retained, unmodified root.
+    csrr t0, satp
+    beq t0, a1, .Lsame_root
+    .endif
     csrw satp, a1
     sfence.vma
+.Lsame_root:
     csrw sscratch, a0
     mv sp, a0
     # now sp points to TrapContext in user space, start restoring based on it

@@ -168,6 +168,45 @@ class DiskSuiteTests(unittest.TestCase):
         case["shell_command"] = './busybox echo "$(date)" > test.txt'
         self.assertFalse(stand_alone("busybox", case, True, True))
 
+    def test_split_lmbench_install_preserves_existing_files_and_script_status(self):
+        setup = (ROOT / "os/src/disk/suite/run-lmbench.sh").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "tmp"
+            dest.mkdir()
+            prefix = root / "code"
+            setup = setup.replace("/tmp/", f"{dest}/").replace("/code/lmbench_src/bin/build", str(prefix))
+            tool = root / "lmbench_all"
+            tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 23\n')
+            tool.chmod(0o755)
+            wrapper = f'{prefix}/lmbench_all hello "$@"\n'
+            (root / "hello").write_text(wrapper)
+            script = root / "launch"
+            script.write_text(f'exec {dest}/hello arg\n')
+            def launch():
+                return subprocess.run(
+                    ["/bin/sh", "-c", setup, "/bin/sh", "sh", str(script)],
+                    cwd=root, capture_output=True, timeout=5,
+                )
+
+            result = launch()
+            self.assertEqual(result.returncode, 23, result.stderr)
+            self.assertEqual(result.stdout, b"hello\narg\n")
+            self.assertEqual((dest / "hello").read_text(), "#!/bin/sh\n" + wrapper)
+            self.assertEqual((root / "hello").read_text(), wrapper)
+            installed = prefix / "lmbench_all"
+            self.assertEqual(installed.resolve(), tool)
+            installed.unlink()
+            installed.write_bytes(b"installed")
+            (dest / "hello").write_text("#!/bin/sh\nexit 39\n")
+            self.assertEqual(launch().returncode, 39)
+            self.assertEqual(installed.read_bytes(), b"installed")
+            (dest / "hello").unlink()
+            (root / "hello").write_bytes(Path("/bin/true").read_bytes())
+            (root / "hello").chmod(0o755)
+            self.assertEqual(launch().returncode, 0)
+            self.assertEqual((dest / "hello").read_bytes(), (root / "hello").read_bytes())
+
     def test_lmbench_runs_the_disk_script_after_guest_applet_setup(self):
         script = {"path": "/musl/lmbench_testcode.sh", "sha256": "ab" * 32, "bytes": 100}
         shell = {"path": "/musl/busybox", "cwd": "/musl", "kind": "elf",
@@ -179,8 +218,15 @@ class DiskSuiteTests(unittest.TestCase):
         self.assertEqual(probe["cwd"], "/musl")
         self.assertEqual(probe["argv"], ["sh", script["path"]])
         launch = installed_busybox_argv(probe, prepare_tmp=True)
-        self.assertIn("mkdir -p /tmp", launch[2])
-        self.assertEqual(launch[3:], [shell["path"], "sh", script["path"]])
+        setup = (ROOT / "os/src/disk/suite/run-lmbench.sh").read_text()
+        self.assertEqual(launch, ["sh", "-c", setup, shell["path"], "sh", script["path"]])
+        probe["launch_argv"] = launch
+        self.assertIn("lmbench_all", manifest([("probe-lmbench-musl", probe)]))
+        for index in [2, 5]:
+            bad = launch.copy()
+            bad[index] += "\nexit 0"
+            with self.assertRaisesRegex(ValueError, "control character"):
+                manifest([("probe-lmbench-musl", dict(probe, launch_argv=bad))])
         shell["cwd"] = "/glibc"
         with self.assertRaisesRegex(ValueError, "script path or shell cwd"):
             original_script_probe(group, shell)

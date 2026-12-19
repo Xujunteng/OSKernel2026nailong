@@ -16,7 +16,7 @@ pub(crate) struct LoopCache {
 struct CleanPage {
     offset: u64,
     inode: u32,
-    slot: u16,
+    slot: u32,
     start: u16,
     end: u16,
 }
@@ -154,7 +154,7 @@ impl LoopCache {
                     let Ok(slot) = pool.try_allocate(count != BLOCK, Owner::Disk) else {
                         continue;
                     };
-                    if pool.slots[usize::from(slot)].memcg == 0 {
+                    if pool.slots[slot as usize].memcg == 0 {
                         pool.free(slot);
                         continue;
                     }

@@ -92,6 +92,16 @@ impl FileState {
         self.select_task(pid, pid)
     }
 
+    // A read-only query may use the already selected description table.
+    // A switch, exec or shared-table replacement must be observed at once.
+    #[cfg(any(target_arch = "riscv64", test))]
+    pub(crate) fn selected_task(&self, tgid: usize, tid: usize) -> bool {
+        let current = self.tasks[self.current];
+        current.tid == tid
+            && current.process == self.active
+            && self.processes[self.active].pid == tgid
+    }
+
     pub(crate) fn select_task(&mut self, tgid: usize, tid: usize) -> Result<()> {
         if tid == 0 || tid == UNBOUND_PID || tgid == 0 || tgid == UNBOUND_PID {
             return Err(-3);

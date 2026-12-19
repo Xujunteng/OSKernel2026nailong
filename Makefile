@@ -212,6 +212,16 @@ test: test-elf test-la-dispatch-timer
 	build/la-signals-tests
 	rustc --edition=2024 --test kernel/src/la_suite_turns.rs -o build/la-turns-tests
 	build/la-turns-tests
+	rustc --edition=2024 --test common/rt_window.rs -o build/rt-window-tests
+	build/rt-window-tests
+	rustc --edition=2024 --test common/user_copy.rs -o build/user-copy-tests
+	build/user-copy-tests
+	rustc --edition=2024 --test os/src/mm/suite_root.rs -o build/rv-suite-root-tests
+	build/rv-suite-root-tests
+	rustc --edition=2024 --test os/src/sbi_alarm.rs -o build/rv-sbi-alarm-tests
+	build/rv-sbi-alarm-tests
+	rustc --edition=2024 --test kernel/src/la_suite_parked.rs -o build/la-parked-tests
+	build/la-parked-tests
 	rustc --edition=2024 --test common/klog.rs -o build/kernel-log-tests
 	build/kernel-log-tests
 	rustc --edition=2024 --test kernel/src/la/nx_step.rs -o build/la-nx-step-tests

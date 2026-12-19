@@ -63,19 +63,28 @@ struct Lease {
 }
 
 pub(super) struct Leases {
+    // Only F_SETOWN[_EX] can register an owner for pipe or FIFO reads.
+    // A conservative positive stays set through close and descriptor reuse.
+    pub(super) owner_set: bool,
     held: Vec<Lease>,
     signals: VecDeque<PendingSignal>,
 }
 
 impl Leases {
+    pub(super) fn idle(&self) -> bool {
+        !self.owner_set && self.held.is_empty() && self.signals.is_empty()
+    }
+
     pub(super) const fn new() -> Self {
         Self {
+            owner_set: false,
             held: Vec::new(),
             signals: VecDeque::new(),
         }
     }
 
     pub(super) fn reset(&mut self) {
+        self.owner_set = false;
         self.held.clear();
         self.signals.clear();
     }
@@ -180,9 +189,12 @@ impl FileState {
     }
 
     pub(super) fn notify_async_pipe_read(&mut self, queue: usize) {
+        if !self.leases.owner_set {
+            return;
+        }
         let mut to_send = [None; 8];
         let mut count = 0;
-        for file in self.files.iter().flatten() {
+        for file in self.files[..self.open_end].iter().flatten() {
             if file.flags & super::O_ASYNC == 0 || file.async_owner.pid <= 0 {
                 continue;
             }
@@ -231,6 +243,7 @@ impl FileState {
                 if value == i32::MIN {
                     return Err(EINVAL);
                 }
+                self.leases.owner_set |= value != 0;
                 file.async_owner = if value < 0 {
                     AsyncOwner {
                         kind: F_OWNER_PGRP,
@@ -259,6 +272,7 @@ impl FileState {
                 if !matches!(kind, F_OWNER_TID | F_OWNER_PID | F_OWNER_PGRP) || pid < 0 {
                     return Err(EINVAL);
                 }
+                self.leases.owner_set |= pid > 0;
                 file.async_owner = AsyncOwner { kind, pid };
                 Ok(0)
             }

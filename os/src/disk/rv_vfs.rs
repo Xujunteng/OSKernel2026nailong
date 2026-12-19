@@ -164,7 +164,9 @@ lazy_static! {
 fn notify_pipe_change(before: u64, after: u64) {
     if before != after {
         while PIPE_WAITERS.wake_one() {}
-        notify_poll_change();
+        if !POLL_WAITERS.is_empty() {
+            notify_poll_change();
+        }
     }
 }
 
@@ -200,6 +202,11 @@ pub(crate) fn sync_current_memcg() {
 }
 
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
+    if matches!(id, 63 | 64)
+        && let Some(value) = small_io(args[0], args[1], args[2], id == 64, None)
+    {
+        return Some(value as isize);
+    }
     if matches!(id, 63..=66 | 198 | 200..=212 | 242 | 243 | 269)
         && let Some(value) = socket_call(id, args)
     {
@@ -211,68 +218,57 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     FileState::handles(id).then(|| file_transfer(id, args).unwrap_or_else(|error| error))
 }
 
-/// Read the current RAM inode every time. Do not resolve paths or fault
-/// while the temporary root is active. No VFS borrow spans the copy out.
-pub(crate) fn resident_stat(fd: usize, path: Option<usize>, out: usize) -> Option<usize> {
-    let token = current_user_token();
-    if let Some(addr) = path {
-        if !mm::resident_user_buffer(token, addr, 1, UserAccess::Read) {
-            return None;
-        }
-        let mut first = [0];
-        UserMemory::load(addr, &mut first).ok()?;
-        if first[0] != 0 {
-            return None;
-        }
+// For read-only descriptor queries and anonymous pipes only. Neither
+// depends on credentials or on the current file-page charge owner. After
+// a task switch the usual path must reselect the table before a transfer.
+fn selected<T>(op: impl FnOnce(&mut FileState) -> Option<T>) -> Option<T> {
+    let mut files = FILES.exclusive_access();
+    let task = crate::task::current_task()?;
+    if files.selected_task(task.tgid(), task.getpid()) {
+        op(&mut files)
+    } else {
+        None
     }
-    if 128 > crate::config::PAGE_SIZE - out % crate::config::PAGE_SIZE
-        || !mm::resident_user_buffer(token, out, 128, UserAccess::Write)
-    {
-        return None;
-    }
-    let bytes = with_process_files(|files| Ok(files.resident_stat(fd))).ok()??;
-    UserMemory::store(out, &bytes).ok()?;
-    Some(0)
 }
 
 /// Only a ready, single regular-file set without a mask or nonzero timeout.
 /// The original syscall handles faults, mixed sets and any need to sleep.
-pub(crate) fn resident_select([n, read, write, except, time, sigarg]: [usize; 6]) -> Option<usize> {
+pub(crate) fn resident_select(
+    token: usize,
+    [n, read, write, except, time, sigarg]: [usize; 6],
+) -> Option<usize> {
     if !(1..=super::vfs::MAX_FDS).contains(&n) || except != 0 || (read == 0) == (write == 0) {
         return None;
     }
-    let token = current_user_token();
-    let readable = |ptr, len| {
-        len <= crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE
-            && mm::resident_user_buffer(token, ptr, len, UserAccess::Read)
-    };
-    if sigarg != 0
-        && (!readable(sigarg, 16) || Select::signal_arg::<UserMemory>(sigarg).ok()?.0 != 0)
-    {
-        return None;
-    }
-    let ptr = read | write;
-    let len = n.div_ceil(64) * 8;
-    if time != 0 {
-        // The full path also writes back the remaining duration last.
-        if !readable(time, 16) || (ptr < time.checked_add(16)? && time < ptr.checked_add(len)?) {
-            return None;
+    // SAFETY: each pointer is confined to one checked resident page.
+    // Snapshot inputs before the only store, with no VFS borrow or alias
+    // into the user's mapping alive during copyout. A miss stores nothing.
+    unsafe {
+        if sigarg != 0 {
+            let pair = mm::resident_ptr(token, sigarg, 16, UserAccess::Read)?;
+            if pair.cast::<usize>().read_unaligned() != 0 {
+                return None;
+            }
         }
-        let mut ts = [0; 16];
-        UserMemory::load(time, &mut ts).ok()?;
-        if ts != [0; 16] {
-            return None;
+        let ptr = read | write;
+        let len = n.div_ceil(64) * 8;
+        if time != 0 {
+            let ts = mm::resident_ptr(token, time, 16, UserAccess::Read)?;
+            if (ptr < time.checked_add(16)? && time < ptr.checked_add(len)?)
+                || ts.cast::<[u8; 16]>().read() != [0; 16]
+            {
+                return None;
+            }
         }
+        let p = mm::resident_ptr(token, ptr, len, UserAccess::Read)?;
+        mm::resident_ptr(token, ptr, len, UserAccess::Write)?;
+        let mut buf = [0; super::vfs::MAX_FDS.div_ceil(64) * 8];
+        let set = &mut buf[..len];
+        p.copy_to_nonoverlapping(set.as_mut_ptr(), len);
+        let ready = selected(|files| files.regular_ready(n, set))?;
+        set.as_ptr().copy_to_nonoverlapping(p, len);
+        Some(ready)
     }
-    if !readable(ptr, len) || !mm::resident_user_buffer(token, ptr, len, UserAccess::Write) {
-        return None;
-    }
-    let mut buf = [0; super::vfs::MAX_FDS.div_ceil(64) * 8];
-    let set = &mut buf[..len];
-    UserMemory::load(ptr, set).ok()?;
-    let ready = with_process_files(|files| Ok(files.regular_ready(n, set))).ok()??;
-    UserMemory::store(ptr, set).ok()?;
-    Some(ready)
 }
 
 fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {
@@ -364,8 +360,15 @@ fn poll_until(
                 } else {
                     None
                 };
-                let interest = (ready.is_none() && !sockets && select.is_none() && args[1] == 1)
-                    .then(|| files.local_poll_wait::<UserMemory>(args[0]));
+                let interest = if ready.is_some() || sockets || is_epoll {
+                    None
+                } else if let Some(set) = select {
+                    set.pipe_interest(files)
+                } else if args[1] == 1 {
+                    Some(files.local_poll_wait::<UserMemory>(args[0]))
+                } else {
+                    None
+                };
                 Ok((
                     ready,
                     sockets,
@@ -897,9 +900,150 @@ fn sample_vfs_time(refresh: bool) -> Option<u64> {
     Some(ns)
 }
 
-// The supervisor window has RAM only. Fall back before touching the file
-// if the timestamp needs a hardware RTC sample or a buffer needs a fault.
-pub(crate) fn resident_ram_io(op: usize, args: [usize; 6]) -> Option<usize> {
+// Use the ordinary ABI encoder only for fully resident RAM metadata.
+pub(crate) fn resident_stat(
+    token: usize,
+    id: usize,
+    [fd, path, arg, mask, out, _]: [usize; 6],
+) -> Option<usize> {
+    // SAFETY: interrupts stay masked and both translations remain pinned
+    // until the result is copied. Read the entire empty path first, so it
+    // can alias the destination. Paths and COW faults use the full VFS.
+    unsafe {
+        if id != 80 && mm::resident_ptr(token, path, 1, UserAccess::Read)?.read() != 0 {
+            return None;
+        }
+        if id == 291 {
+            let dst = mm::resident_ptr(token, out, 256, UserAccess::Write)?;
+            let bytes = selected(|fs| fs.resident_statx(fd, arg, mask))?;
+            dst.cast::<[u8; 256]>().write(bytes);
+        } else {
+            let ptr = match id {
+                80 => path,
+                79 if matches!(mask, 0x1000 | 0x1800) => arg,
+                _ => return None,
+            };
+            let dst = mm::resident_ptr(token, ptr, 128, UserAccess::Write)?;
+            let bytes = selected(|fs| fs.resident_stat(fd))?;
+            dst.cast::<[u8; 128]>().write(bytes);
+        }
+    }
+    Some(0)
+}
+
+// Keep a single implementation for inline calls and the full kernel
+// stack. Only the latter may wake another task or park the current one.
+fn small_io(
+    fd: usize,
+    ptr: usize,
+    len: usize,
+    write: bool,
+    window: Option<usize>,
+) -> Option<usize> {
+    let inline = window.is_some();
+    const SMALL: usize = 128;
+    if len == 0 || len > SMALL {
+        return None;
+    }
+    let access = if write {
+        UserAccess::Read
+    } else {
+        UserAccess::Write
+    };
+    let mut scratch = [0u8; SMALL];
+    let buf = &mut scratch[..len];
+    loop {
+        let mut park = None;
+        let (before, after, count) = {
+            // SAFETY: a checked, resident single-page translation with no
+            // switch or VM edit between lookup and copy. Do not alias a
+            // shared file page with the RAM pool while borrowing the VFS.
+            let page =
+                mm::resident_ptr(window.unwrap_or_else(current_user_token), ptr, len, access)?;
+            if write {
+                unsafe { page.copy_to_nonoverlapping(buf.as_mut_ptr(), len) };
+            }
+            let mut transfer = |files: &mut FileState| {
+                let before = files.pipe_generation();
+                let count = if files.resident_device_io(fd, buf, write) {
+                    Some(len)
+                } else {
+                    files.resident_pipe_io(fd, buf, write)
+                };
+                if count.is_none() && !inline && !write {
+                    park = files.empty_pipe_wait(fd);
+                }
+                (before, files.pipe_generation(), count)
+            };
+            let result = if inline {
+                selected(|files| Some(transfer(files)))?
+            } else {
+                // Only descriptor identity matters for these operations.
+                // Neither anonymous pipe pages nor zero/null charge files.
+                let mut files = FILES.exclusive_access();
+                let caller = crate::task::current_task()?;
+                if !files.selected_task(caller.tgid(), caller.getpid()) {
+                    files.select_task(caller.tgid(), caller.getpid()).ok()?;
+                }
+                transfer(&mut files)
+            };
+            if !write && let Some(n) = result.2 {
+                // SAFETY: the VFS borrow has ended. The page is still
+                // writable, and peek only initialized the returned prefix.
+                unsafe { buf.as_ptr().copy_to_nonoverlapping(page, n) };
+            }
+            result
+        };
+        if inline {
+            return count;
+        }
+        if let Some(n) = count {
+            notify_pipe_change(before, after);
+            return Some(n);
+        }
+        let interest = park?;
+        if signals::current_has_deliverable() {
+            return Some(signals::ERESTARTSYS as usize);
+        }
+        park_file_waiter(after, None, Some(interest));
+        // After a wake, repeat both the page walk and the fd lookup.
+    }
+}
+
+pub(crate) fn resident_fs(token: usize, op: usize, args: [usize; 6]) -> Option<usize> {
+    if op == 57 {
+        return selected(|files| files.resident_close(args[0]));
+    }
+    let ptr = args[1];
+    let mut bytes = [0u8; 128];
+    let n = bytes
+        .len()
+        .min(crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE);
+    let src = mm::resident_ptr(token, ptr, n, UserAccess::Read)?;
+    // SAFETY: one checked user page, no switch. Take a snapshot before
+    // borrowing the VFS; the source can itself be file-backed.
+    unsafe { src.copy_to_nonoverlapping(bytes.as_mut_ptr(), n) };
+    let end = bytes[..n].iter().position(|&b| b == 0)?;
+    let path = core::str::from_utf8(&bytes[..end]).ok()?;
+    let now = sample_vfs_time(false)?;
+    let timestamp = ((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32);
+    with_process_files(|files| Ok(files.resident_path::<UserMemory>(op, args, path, timestamp)))
+        .ok()?
+}
+
+pub(crate) fn resident_io(token: usize, op: usize, args: [usize; 6]) -> Option<usize> {
+    let [fd, ptr, len, ..] = args;
+    if matches!(op, 63 | 64) && len <= 128 {
+        if (!PIPE_WAITERS.is_empty() || !POLL_WAITERS.is_empty())
+            && !selected(|files| Some(files.node_descriptor(fd)))?
+        {
+            return None;
+        }
+        if let Some(n) = small_io(fd, ptr, len, op == 64, Some(token)) {
+            return Some(n);
+        }
+    }
+
     let timestamp = || {
         let now = sample_vfs_time(false)?;
         Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))

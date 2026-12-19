@@ -61,6 +61,40 @@ impl Task {
         action: crate::la_signals::Action,
         return_mask: u64,
     ) -> Result<(), isize> {
+        self.frame_state()
+            .save(signal, info, action, return_mask, UserMemory::store)
+    }
+
+    pub(super) fn restore_frame(&mut self) -> Result<(), isize> {
+        self.frame_state().restore(UserMemory::load, |_| true)
+    }
+
+    fn frame_state(&mut self) -> FrameState<'_> {
+        FrameState {
+            context: &mut self.context,
+            signals: &mut self.signals,
+            altstack: &mut self.altstack,
+        }
+    }
+}
+
+// The resident and faultable paths share all ucontext, mask, stack and FP
+// handling. A failed save/load/PC check precedes any state change.
+pub(super) struct FrameState<'a> {
+    pub context: &'a mut Context,
+    pub signals: &'a mut Signals,
+    pub altstack: &'a mut AltStack,
+}
+
+impl FrameState<'_> {
+    fn save(
+        &mut self,
+        signal: usize,
+        info: &[u8; INFO],
+        action: crate::la_signals::Action,
+        return_mask: u64,
+        store: impl FnOnce(usize, &[u8]) -> Result<(), isize>,
+    ) -> Result<(), isize> {
         let addr = self
             .altstack
             .frame_address(
@@ -79,7 +113,7 @@ impl Task {
             .as_chunks_mut::<8>()
             .0
             .iter_mut()
-            .zip(ctx.regs)
+            .zip(&ctx.regs)
         {
             *out = reg.to_le_bytes();
         }
@@ -90,7 +124,7 @@ impl Task {
             .as_chunks_mut::<8>()
             .0
             .iter_mut()
-            .zip(ctx.fp)
+            .zip(&ctx.fp)
         {
             *out = reg.to_le_bytes();
         }
@@ -101,7 +135,7 @@ impl Task {
             .fold(0u64, |bits, (i, b)| bits | (u64::from(*b & 1) << (i * 8)));
         frame[FPU + 256..FPU + 264].copy_from_slice(&fcc.to_le_bytes());
         frame[FPU + 264..FPU + 268].copy_from_slice(&ctx.fcsr.to_le_bytes());
-        UserMemory::store(addr, &frame)?;
+        store(addr, &frame)?;
         self.altstack.after_delivery();
         let block = if action.flags & 0x4000_0000 != 0 {
             0
@@ -119,13 +153,17 @@ impl Task {
         Ok(())
     }
 
-    pub(super) fn restore_frame(&mut self) -> Result<(), isize> {
+    fn restore(
+        &mut self,
+        load: impl FnOnce(usize, &mut [u8]) -> Result<(), isize>,
+        mapped: impl FnOnce(usize) -> bool,
+    ) -> Result<(), isize> {
         let mut frame = [0; FRAME];
         let addr = self.context.regs[3];
         if !addr.is_multiple_of(16) {
             return Err(-14);
         }
-        UserMemory::load(addr, &mut frame)?;
+        load(addr, &mut frame)?;
         let word = |i: usize| u64::from_le_bytes(frame[i..i + 8].try_into().unwrap());
         let u32_at = |i: usize| u32::from_le_bytes(frame[i..i + 4].try_into().unwrap());
         let pc = word(MCONTEXT) as usize;
@@ -135,6 +173,7 @@ impl Task {
             || u32_at(EXT + 4) as usize != END - EXT
             || u32_at(END) != 0
             || u32_at(END + 4) != 0
+            || !mapped(pc)
         {
             return Err(-14);
         }
@@ -155,6 +194,65 @@ impl Task {
             self.context.regs[3],
         );
         Ok(())
+    }
+
+    /// Only for a ready sole thread, no pending signals, handoff or saved
+    /// wait mask. The trap supplies the post-syscall PC. Unmapped frames,
+    /// job control and disposition changes use the normal dispatch.
+    pub(super) fn resident_call(
+        &mut self,
+        space: &AddressSpace<'_>,
+        tgid: usize,
+        actions: &Actions,
+    ) -> Option<usize> {
+        if self.context.regs[11] == 139 {
+            self.restore(
+                |ptr, bytes| {
+                    let src = resident(ptr, bytes.len(), false).ok_or(-14isize)?;
+                    // SAFETY: a single checked, resident user page and a kernel buffer.
+                    unsafe { core::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), bytes.len()) };
+                    Ok(())
+                },
+                |pc| space.user_code(pc),
+            )
+            .ok()?;
+        } else {
+            let original = self.context.regs[4];
+            let pid = original as i32;
+            let signal = self.context.regs[5] as u32 as usize;
+            if pid <= 1 || pid as usize != tgid {
+                return None;
+            }
+            if signal == 0 {
+                return Some(0);
+            }
+            if signal >= 32
+                || matches!(signal, 9 | 18..=22)
+                || self.signals.blocked & (1 << (signal - 1)) != 0
+            {
+                return None;
+            }
+            let action = actions.0[signal - 1];
+            if action.flags & 0x8000_0000 != 0 || !space.user_code(action.handler as usize) {
+                return None;
+            }
+            let mut wire = [0; INFO];
+            SignalInfo::process(tgid).write(signal, &mut wire);
+            self.context.regs[4] = 0;
+            if self
+                .save(signal, &wire, action, self.signals.blocked, |ptr, bytes| {
+                    let dst = resident(ptr, bytes.len(), true).ok_or(-14isize)?;
+                    // SAFETY: destination is private, resident and writable throughout.
+                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+                    Ok(())
+                })
+                .is_err()
+            {
+                self.context.regs[4] = original;
+                return None;
+            }
+        }
+        Some(self.context.regs[4])
     }
 }
 

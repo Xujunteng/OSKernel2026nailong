@@ -83,12 +83,12 @@ impl FileState {
         }
     }
 
-    #[cfg(any(target_arch = "loongarch64", test))]
+    #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64", test))]
     pub(crate) fn resident_device_io(&self, fd: usize, buf: &mut [u8], write: bool) -> bool {
-        let Ok((_, file)) = self.open_file(fd) else {
+        let Some(file) = self.fd(fd).ok().and_then(|f| self.files[f.slot()].as_ref()) else {
             return false;
         };
-        if !self.resident_device_allowed(&file, buf.len(), write) {
+        if !self.resident_device_allowed(file, buf.len(), write) {
             return false;
         }
         if !write {

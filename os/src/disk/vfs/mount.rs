@@ -866,7 +866,7 @@ impl FileState {
         fs: &mut Ext4<'_, R>,
         path: &str,
     ) -> Result<(super::Located, super::OpenName)> {
-        let mut name = super::OpenName::EMPTY;
+        let mut found = super::OpenLookup::EMPTY;
         let node = self.resolve_entry(
             fs,
             self.paths[self.fs_index].cwd,
@@ -875,9 +875,9 @@ impl FileState {
             super::ResolveOptions::NONE,
             None,
             None,
-            Some(&mut name),
+            Some(&mut found),
         )?;
-        Ok((node, name))
+        Ok((node, found.name))
     }
 
     fn inode_under_root_in_fs<R: ReadAt>(

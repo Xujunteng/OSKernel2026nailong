@@ -147,7 +147,11 @@ pub(crate) fn run(scripts: &[Script], mut execute: impl FnMut(&Case<'_>) -> Outc
         let args = [
             "sh",
             "-c",
-            SETUP,
+            if script.group == "lmbench" {
+                include_str!("run-lmbench.sh")
+            } else {
+                SETUP
+            },
             shell,
             shell_applet,
             &script.path,

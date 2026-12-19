@@ -16,6 +16,8 @@
 mod context;
 #[cfg(feature = "disk-suite")]
 mod resident;
+#[cfg(feature = "disk-suite")]
+pub(crate) use resident::{leave as leave_resident, translations_changed};
 
 use crate::config::TRAMPOLINE;
 #[cfg(not(feature = "disk-suite"))]
@@ -83,6 +85,18 @@ pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) ->
             stval
         ),
     };
+    #[cfg(feature = "disk-suite")]
+    if !matches!(trap, Trap::Exception(Exception::UserEnvCall))
+        || !matches!(current_trap_cx().x[17],
+            17 | 23..=25 | 29 | 34..=38 | 43..=50 | 53..=80 | 82..=84
+                | 96 | 98..=101 | 113..=116 | 123..=125 | 129..=135 | 139
+                | 153 | 160 | 163 | 165 | 169 | 172..=179 | 260 | 261 | 278 | 291)
+    {
+        // In particular fork, exec, exit, VM changes, faults and interrupts
+        // begin under the kernel root. Blocked calls can resume with the
+        // same supervisor mappings. prepare() rechecks the VM on return.
+        resident::leave();
+    }
     match trap {
         Trap::Exception(Exception::UserEnvCall) => {
             // jump to next instruction anyway
@@ -175,6 +189,12 @@ pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) ->
             exit_current_and_run_next(-3);
         }
         Trap::Interrupt(Interrupt::SupervisorTimer) => {
+            // A stale quantum from a previous ordinary task can fire
+            // before any current deadline. Acknowledge it without rotating.
+            #[cfg(feature = "disk-suite")]
+            if crate::sbi::early_timer_irq() {
+                trap_return();
+            }
             // Expired sleepers go ahead of the preempted task.
             wake_sleepers();
             #[cfg(feature = "disk-suite")]
@@ -182,7 +202,7 @@ pub extern "C" fn trap_handler(#[cfg(feature = "disk-suite")] entered: usize) ->
                 crate::task::disk_suite::exit(crate::suite::Outcome::Timeout);
             }
             #[cfg(feature = "disk-suite")]
-            crate::task::preempt_current();
+            crate::task::on_tick();
             #[cfg(not(feature = "disk-suite"))]
             suspend_current_and_run_next();
         }
@@ -207,15 +227,13 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize, retry_store:
     cx.remaining = 0;
     cx.system_ticks = 0;
     let query = cx.x[17];
-    // A resolved store or a prior result is only a hint. Large transfers,
-    // EOF and failed calls don't justify copying a root page for the next
-    // ecall. The handler rechecks the actual operation and all arguments.
+    let shadow = resident::prepare(cx, user);
+    let resume = shadow.unwrap_or(user);
+    // Only the arming hint is shared. Each inline path must recheck the
+    // actual trap, its arguments, pending work and the timeout boundary.
     let window = retry_store
         || match query {
-            63..=70 => (1..=crate::disk::RESIDENT_FILE_BYTES).contains(&cx.x[10]),
-            72 | 79 | 80 | 113 | 134 | 135 => true,
-            // Thread startup and hand-off often lead directly to signal mask
-            // or robust-list registration. This hint never answers a syscall.
+            35 | 56 | 57 | 63..=70 | 72 | 79 | 80 | 113 | 115 | 129 | 134 | 135 | 139 | 291 => true,
             98 | 99 | 220 | 226 | 435 => (cx.x[10] as isize) >= 0,
             _ => false,
         };
@@ -223,11 +241,13 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize, retry_store:
         || !inner.signals.can_batch_queries()
         || !crate::task::disk_suite::itimer::can_batch_queries()
     {
-        return user;
+        return resume;
     }
     cx.inline_until = crate::task::disk_suite::itimer::next().unwrap_or(usize::MAX);
+    // A sleep always runs through the full scheduler. Once it returns
+    // we can service the next synchronous query, e.g. a fresh timestamp.
     if window {
-        let Some(shadow) = resident::prepare(cx, user) else {
+        let Some(shadow) = shadow else {
             return user;
         };
         cx.remaining = 32;
@@ -245,7 +265,7 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize, retry_store:
     // Register-only calls touch neither user memory nor other tasks.
     // The assembly checks interrupts and wall deadlines on every entry.
     cx.remaining = 64;
-    user
+    resume
 }
 
 #[unsafe(no_mangle)]

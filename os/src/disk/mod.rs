@@ -23,7 +23,7 @@ mod virtio_blk;
 pub(crate) use rv_vfs::{
     MappedNode, clone_files, commit_exec, discard_file_waiters, discard_group_file_waiters,
     exec_identity, exit_files, exit_thread_files, file_syscall, load_exec_at, load_exec_cached,
-    load_user_bytes, prepare_exec_files, read_mapped_ext4, read_syslog, resident_ram_io,
+    load_user_bytes, prepare_exec_files, read_mapped_ext4, read_syslog, resident_fs, resident_io,
     resident_select, resident_stat, start_case, sync_current_memcg, sysinfo, write_core,
 };
 
@@ -32,7 +32,7 @@ pub(crate) use vfs::memory::MemoryPages;
 #[cfg(feature = "disk-suite")]
 pub(crate) use vfs::{
     ExecIdentity, FileIdentity, FileInvalidation, FilePage, FileState, MAX_FDS, MAX_FILE_TABLES,
-    MapObject, PROC_PID_MAX, ProcMaps, ProcStat, RESIDENT_FILE_BYTES,
+    MapObject, PROC_PID_MAX, ProcMaps, ProcStat,
 };
 
 use crate::sync::UPSafeCell;

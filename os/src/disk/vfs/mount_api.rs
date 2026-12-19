@@ -2,7 +2,8 @@
 //! Linux mount descriptors share the normal O_PATH open description.
 use super::super::{AT_FDCWD, EFAULT, ENOENT, Ext4, Located, MAX_PATH, ReadAt, ResolveOptions};
 use super::super::{
-    EINVAL, ENOMEM, FileState, O_CLOEXEC, O_PATH, Object, OpenName, PathRef, Result, User,
+    EINVAL, ENOMEM, FileState, O_CLOEXEC, O_PATH, Object, OpenLookup, OpenName, PathRef, Result,
+    User,
 };
 use super::{Instance, MS_NOATIME, MS_NODIRATIME, MS_RELATIME, MS_STRICTATIME};
 
@@ -134,7 +135,7 @@ impl FileState {
             ));
         }
         let base = self.base(fs, fd, path)?;
-        let mut name = OpenName::EMPTY;
+        let mut found = OpenLookup::EMPTY;
         let node = self.resolve_entry(
             fs,
             base,
@@ -143,9 +144,9 @@ impl FileState {
             ResolveOptions::NONE,
             None,
             None,
-            Some(&mut name),
+            Some(&mut found),
         )?;
-        Ok((node, name))
+        Ok((node, found.name))
     }
 
     pub(in super::super) fn move_mount_at<U: User, R: ReadAt>(

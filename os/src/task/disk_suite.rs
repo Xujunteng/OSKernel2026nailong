@@ -365,6 +365,19 @@ fn run_case(case: &Case) -> Outcome {
                     // No task is runnable. Use measured SBI/WFI latency to
                     // bring the hart up before the next deadline. A spurious
                     // wake must re-enter the scheduler immediately.
+                    if deadline.saturating_sub(start) <= timer::frequency() / 1000
+                        && super::manager::idle_fifo(
+                            deadline,
+                            start.saturating_add(timer::frequency() / 1000),
+                        )
+                    {
+                        while timer::get_time() < deadline {
+                            core::hint::spin_loop();
+                        }
+                        #[cfg(feature = "ltp-target-timeout")]
+                        itimer::account_idle(start, deadline);
+                        continue;
+                    }
                     let armed = latency.arm_at(start as u64, deadline as u64) as usize;
                     if armed > start {
                         processor::idle_until(armed);
@@ -551,6 +564,7 @@ pub(crate) fn exit(outcome: Outcome) -> ! {
 }
 
 fn exit_task(outcome: Outcome, group: bool) -> ! {
+    crate::trap::leave_resident();
     let task = take_current_task().expect("active suite task");
     {
         let mut state = RUN.exclusive_access();
