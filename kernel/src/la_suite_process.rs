@@ -67,6 +67,23 @@ fn resident(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
     }
 }
 
+// Recheck both pages of an unaligned short buffer before moving any
+// bytes. A miss leaves the call for the ordinary fault-capable path.
+fn socket_buffer(ptr: usize, len: usize, write: bool) -> bool {
+    let Some(end) = ptr.checked_add(len) else {
+        return false;
+    };
+    let mut pos = ptr;
+    while pos < end {
+        let n = (PAGE_SIZE - pos % PAGE_SIZE).min(end - pos);
+        if resident(pos, n, write).is_none() && !suite_vm::resident_anon(pos, write) {
+            return false;
+        }
+        pos += n;
+    }
+    true
+}
+
 const SIGCHLD: usize = 17;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
@@ -820,7 +837,9 @@ impl<'a> Tasks<'a> {
         let io_generation = files.pipe_generation();
         for slot in self.used_slots() {
             let signal_mask = match self.slots[slot].state {
-                State::SignalWait { .. } => self.slots[self.slots[slot].group].shared_pending.mask,
+                State::SignalWait { .. } | State::Sleeping(_) => {
+                    self.slots[self.slots[slot].group].shared_pending.mask
+                }
                 _ => 0,
             };
             let task = &mut self.slots[slot];
@@ -832,11 +851,30 @@ impl<'a> Tasks<'a> {
             }
             let ready = match task.state {
                 State::Sleeping(end) => {
-                    end <= now
-                        || task
-                            .select_wait
-                            .as_mut()
-                            .is_some_and(|w| w.local_change(files))
+                    if end > now && task.socket_changed() {
+                        // Queue the TCP peer immediately. A short write need
+                        // not preempt a running ordinary task before its
+                        // quantum ends. FIFO and signal dispatch still apply.
+                        task.make_ready();
+                        continue;
+                    }
+                    if end <= now
+                        && signal_mask == 0
+                        && task.signals.pending.mask == 0
+                        && let Some(wait) = &task.select_wait
+                        && let Some(next) = wait.refresh_network(files, task.id.pid, now)
+                    {
+                        // Keep the refreshed deadline visible to the
+                        // scheduler even when every task is asleep.
+                        task.state = State::Sleeping(next);
+                        false
+                    } else {
+                        end <= now
+                            || task
+                                .select_wait
+                                .as_mut()
+                                .is_some_and(|w| w.local_change(files))
+                    }
                 }
                 State::ClockSleep { deadline, .. } => deadline.ticks <= now,
                 State::Futex { deadline, .. } if deadline.ticks <= now => {
@@ -1677,6 +1715,15 @@ pub(super) fn run(
                         172 => Some(tgid),
                         173 => Some(task.id.parent_pid),
                         178 => Some(task.id.pid),
+                        op @ (206 | 207)
+                            if task.socket_wait.is_none() && task.receive_batch.is_none() =>
+                        {
+                            fs.descriptors.resident_socket_io::<UserMemory>(
+                                op,
+                                ctx.regs[4..10].try_into().ok()?,
+                                socket_buffer,
+                            )
+                        }
                         72 => select::resident_ready(fs.descriptors, &ctx.regs[4..10]),
                         134 if private_actions => {
                             // Only private resident pages, with permissions
@@ -1840,6 +1887,7 @@ pub(super) fn run(
         } else if let Some(step) = task.try_socket(fs.descriptors, id, args, hz, tgid) {
             match step {
                 socket::Step::Complete => continue,
+                socket::Step::Yield => tasks.slots[active].scheduling.at_tail(),
                 socket::Step::Blocked => {}
                 socket::Step::Batch(datagrams) => {
                     let mut pressure = false;
@@ -1855,15 +1903,15 @@ pub(super) fn run(
                     tasks.slots[active].scheduling.at_tail();
                 }
                 socket::Step::Datagram(sent) => {
-                    if let Some(receiver) = sent.readable {
-                        tasks.wake_udp_readers(receiver);
-                    }
-                    // Normal reads can run as soon as the sender blocks.
-                    // Under pressure, use the ordinary scheduling boundary.
-                    if !sent.pressure {
+                    // Always wake actual readers. A reply that woke a blocked
+                    // reader may reschedule before the sender blocks on the
+                    // next request. One-way traffic can keep filling the FIFO.
+                    let woke = sent.readable.is_some_and(|id| tasks.wake_udp_readers(id));
+                    if sent.pressure {
+                        tasks.slots[active].scheduling.at_tail();
+                    } else if !sent.reply || !woke || tasks.slots[active].scheduling.priority != 0 {
                         continue;
                     }
-                    tasks.slots[active].scheduling.at_tail();
                 }
             }
         } else {

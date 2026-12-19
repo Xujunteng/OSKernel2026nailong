@@ -8,7 +8,7 @@ use core::mem::size_of;
 // budget without inheriting the small Ethernet staging queue's eight slots.
 const MAX_PACKETS: usize = 64;
 
-// Limit retained payloads separately from SO_RCVBUF. LA has a 2 MiB heap
+// Limit retained payloads separately from SO_RCVBUF. LA has an 8 MiB heap
 // and RV's disk suite has 32 MiB. Metadata is bounded by MAX_SOCKETS and
 // MAX_PACKETS even for an arbitrarily long series of empty sends.
 #[cfg(target_arch = "loongarch64")]
@@ -21,6 +21,58 @@ fn allocation(capacity: usize) -> usize {
     match capacity {
         0 => 0,
         n => n.next_power_of_two().max(size_of::<usize>()),
+    }
+}
+
+// Idle buffers share the existing payload budget with queued data. Only
+// recycle completely consumed packets and only at exactly the same length.
+// No binding, source address or other metadata outlives the packet.
+#[derive(Default)]
+pub(super) struct Payloads {
+    queued: usize,
+    idle: usize,
+    spare: Vec<Vec<u8>>,
+}
+
+impl Payloads {
+    fn trim(&mut self) {
+        self.spare.clear();
+        self.idle = 0;
+    }
+
+    pub(super) fn close(&mut self, queue: &Queue, last: bool) {
+        self.queued -= queue.storage();
+        if last {
+            self.trim();
+        }
+    }
+
+    pub(super) fn take(&mut self, len: usize) -> Result<Vec<u8>> {
+        if let Some(i) = self.spare.iter().rposition(|b| b.len() == len) {
+            let data = self.spare.swap_remove(i);
+            self.idle -= allocation(data.capacity());
+            return Ok(data);
+        }
+        let mut data = Vec::new();
+        if data.try_reserve_exact(len).is_err() {
+            self.trim();
+            data.try_reserve_exact(len).map_err(|_| -12isize)?;
+        }
+        data.resize(len, 0);
+        Ok(data)
+    }
+
+    fn recycle(&mut self, data: Vec<u8>) {
+        let bytes = allocation(data.capacity());
+        self.queued -= bytes;
+        if bytes != 0
+            && self.idle + bytes <= MAX_STORAGE / 4
+            && self.spare.len() < MAX_PACKETS
+            && self.spare.try_reserve(1).is_ok()
+        {
+            self.idle += bytes;
+            self.spare.push(data);
+        }
     }
 }
 
@@ -40,23 +92,32 @@ impl Queue {
         self.packets.is_empty()
     }
 
-    pub(super) fn storage(&self) -> usize {
+    fn storage(&self) -> usize {
         self.packets
             .iter()
             .map(|m| allocation(m.data.capacity()))
             .sum()
     }
 
-    fn push(&mut self, peer: Endpoint, data: Vec<u8>, limit: usize, storage: &mut usize) -> bool {
+    fn push(
+        &mut self,
+        peer: Endpoint,
+        data: Vec<u8>,
+        limit: usize,
+        storage: &mut Payloads,
+    ) -> bool {
         let charge = allocation(data.capacity());
         if self.packets.len() >= MAX_PACKETS
             || self.bytes + data.len() > limit
-            || *storage + charge > MAX_STORAGE
+            || storage.queued + charge > MAX_STORAGE
             || self.packets.try_reserve(1).is_err()
         {
             return false;
         }
-        *storage += charge;
+        storage.queued += charge;
+        if storage.queued + storage.idle > MAX_STORAGE {
+            storage.trim();
+        }
         self.bytes += data.len();
         self.packets.push_back(Message { peer, data });
         true
@@ -64,7 +125,7 @@ impl Queue {
 
     fn receive(
         &mut self,
-        storage: &mut usize,
+        storage: &mut Payloads,
         peek: bool,
         copy: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<(usize, Endpoint)> {
@@ -72,9 +133,8 @@ impl Queue {
         copy(&m.data)?;
         let result = (m.data.len(), m.peer);
         if !peek {
-            *storage -= allocation(m.data.capacity());
             self.bytes -= m.data.len();
-            self.packets.pop_front();
+            storage.recycle(self.packets.pop_front().unwrap().data);
         }
         Ok(result)
     }
@@ -94,21 +154,28 @@ impl Socket {
         sender: SocketId,
         peer: Endpoint,
         data: Vec<u8>,
-        storage: &mut usize,
+        storage: &mut Payloads,
         sent: &mut udp::Sent,
     ) {
         let queue = &mut self.received;
         if !queue.push(peer, data, self.buffers.rx, storage) {
+            // A sender can run again before the receiver gets scheduled.
+            // Preserve UDP drop semantics but keep yielding on a full FIFO.
+            sent.pressure |=
+                self.id != sender && !queue.is_empty() && sent.bytes <= self.buffers.rx;
             return;
         }
         if queue.packets.len() == 1 {
             // One direct wakeup per send. Other readers recheck their queues
             // on the existing bounded network tick.
             sent.readable.get_or_insert(self.id);
-        } else if self.id != sender {
-            // Yield on a burst when the next equal-sized packet would not fit.
-            sent.pressure |=
-                queue.packets.len() == MAX_PACKETS || queue.bytes + sent.bytes > self.buffers.rx;
+        }
+        // A single large datagram may already fill the receive queue.
+        if self.id != sender
+            && (queue.packets.len() == MAX_PACKETS || queue.bytes + sent.bytes > self.buffers.rx)
+        {
+            sent.pressure = true;
+            note_pressure();
         }
     }
 }
@@ -133,6 +200,18 @@ impl Network {
         let mut sent = udp::Sent::new(data.len());
         if let Some(target) = recipient(&mut self.descriptors, to, peer) {
             target.enqueue_local(sender, peer, data, &mut self.udp_storage, &mut sent);
+            #[cfg(target_arch = "loongarch64")]
+            if sent.readable.is_some() && target.id != sender {
+                // Two opposite empty-to-readable transitions suggest a
+                // reply. This is only a scheduling hint. Interleaved traffic
+                // may lose the hint, never a wakeup. Socket IDs do not repeat.
+                let previous = self.udp_turn.replace((sender, target.id));
+                sent.reply = previous == Some((target.id, sender));
+            }
+            #[cfg(target_arch = "riscv64")]
+            if sent.readable.is_some() && !sent.pressure && target.id != sender {
+                self.local_sender = Some(sender);
+            }
         }
         sent
     }
@@ -206,8 +285,7 @@ impl Network {
         }
     }
 
-    pub(super) fn pending(&mut self, id: SocketId) -> Result<usize> {
-        let i = self.slot(id)?;
+    pub(super) fn pending(&mut self, i: usize, tcp_polled: bool) -> Result<()> {
         let socket = &mut self.descriptors[i];
         let mut status = Ok(());
         if socket.wire_handle.is_some() {
@@ -217,7 +295,12 @@ impl Network {
             if socket.received.is_empty() || socket.last_wire_poll != Some(stamp) {
                 socket.last_wire_poll = Some(stamp);
                 let port = socket.local.port;
-                status = self.wire.as_mut().unwrap().poll(stamp);
+                // A preceding TCP readiness check in this same synchronous
+                // scan also polled the shared NIC. Still route staged packets
+                // for this port under the current binding and peer filters.
+                if !tcp_polled {
+                    status = self.wire.as_mut().unwrap().poll(stamp);
+                }
                 self.drain_port(port);
             }
         }
@@ -225,7 +308,7 @@ impl Network {
             status?;
             return Err(-11);
         }
-        Ok(i)
+        Ok(())
     }
 
     pub(super) fn receive(
@@ -234,9 +317,67 @@ impl Network {
         peek: bool,
         copy: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<(usize, Endpoint)> {
-        let i = self.pending(id)?;
+        let i = self.slot(id)?;
+        self.pending(i, false)?;
         self.descriptors[i]
             .received
             .receive(&mut self.udp_storage, peek, copy)
     }
+}
+
+// Only use the resident window in the middle of a burst. No auto-bind,
+// receiver wakeup, pressure transition, device access or scheduling is
+// possible here. A miss replays the original call on the full kernel stack.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn burst(bytes: usize) -> bool {
+    NETWORK.exclusive_access().as_ref().is_some_and(|n| {
+        n.descriptors.iter().any(|s| s.received.packets.len() > 1) || n.stream_burst(bytes)
+    })
+}
+
+pub(crate) fn push_resident(
+    id: SocketId,
+    to: Option<Endpoint>,
+    len: usize,
+    copy: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Option<usize> {
+    let mut net = NETWORK.exclusive_access();
+    let n = net.as_mut()?;
+    let sender = n.get(id).ok()?;
+    let to = to.or(sender.peer)?;
+    if to.addr[0] != 127 || sender.local.port == 0 || len > sender.buffers.tx {
+        return None;
+    }
+    let peer = n.udp_peer(sender, n.udp_source(to).ok()?);
+    let target = recipient(&mut n.descriptors, to, peer)?;
+    let queue = &mut target.received;
+    let limit = target.buffers.rx;
+    if queue.is_empty() || queue.packets.len() + 1 >= MAX_PACKETS || queue.bytes + 2 * len > limit {
+        return None;
+    }
+    let mut data = n.udp_storage.take(len).ok()?;
+    copy(&mut data).ok()?;
+    queue
+        .push(peer, data, limit, &mut n.udp_storage)
+        .then_some(len)
+}
+
+pub(crate) fn pop_resident(
+    id: SocketId,
+    copy: impl FnOnce(&[u8], Endpoint) -> Result<()>,
+) -> Option<usize> {
+    let mut net = NETWORK.exclusive_access();
+    let n = net.as_mut()?;
+    let i = n.slot(id).ok()?;
+    let s = &mut n.descriptors[i];
+    // The ordinary pending() must run if a NIC poll is due. Check once
+    // and use the queue directly so the clock cannot introduce a poll.
+    if s.wire_handle.is_some() && s.last_wire_poll != Some(now()) {
+        return None;
+    }
+    let peer = s.received.packets.front()?.peer;
+    s.received
+        .receive(&mut n.udp_storage, false, |data| copy(data, peer))
+        .ok()
+        .map(|(n, _)| n)
 }

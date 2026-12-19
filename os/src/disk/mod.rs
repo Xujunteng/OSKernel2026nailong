@@ -8,6 +8,8 @@ pub(crate) mod block;
 pub(crate) mod ext4;
 #[cfg(feature = "disk-suite")]
 mod rv_vfs;
+#[cfg(feature = "disk-suite")]
+pub(crate) use rv_vfs::resident_socket_io;
 #[cfg(feature = "ltp-job-groups")]
 pub(crate) use rv_vfs::{begin_scratch, take_scratch};
 mod sector_cache;

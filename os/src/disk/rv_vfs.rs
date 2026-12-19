@@ -152,25 +152,41 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
         files.select_task(task.tgid(), task.getpid())?;
         files.credentials = *task.credentials.exclusive_access();
     }
-    op(&mut files)
+    let pressure = crate::ipv4::pressure_epoch();
+    let before = crate::ipv4::tcp::local_progress();
+    let result = op(&mut files);
+    drop(files);
+    let progress = crate::ipv4::tcp::local_progress() != before;
+    if progress || pressure != crate::ipv4::pressure_epoch() {
+        NETWORK_POLLERS.wake_matching(|wait| wait.changed());
+    }
+    if progress {
+        TCP_WAITERS.wake_matching(|(id, send)| crate::ipv4::tcp::retry_ready(*id, *send));
+    }
+    result
 }
 
 lazy_static! {
     static ref POLL_WAITERS: WaitQueue<super::vfs::LocalFdWait> = WaitQueue::new();
+    static ref TCP_WAITERS: WaitQueue<(crate::ipv4::SocketId, bool)> = WaitQueue::new();
     static ref UDP_READERS: WaitQueue<crate::ipv4::SocketId> = WaitQueue::new();
     static ref PIPE_WAITERS: WaitQueue = WaitQueue::new();
+    static ref NETWORK_POLLERS: WaitQueue<super::vfs::select::SocketWatch> = WaitQueue::new();
 }
 
 fn notify_pipe_change(before: u64, after: u64) {
     if before != after {
         while PIPE_WAITERS.wake_one() {}
+        NETWORK_POLLERS.wake_matching(|_| true);
         notify_poll_change();
     }
 }
 
 pub(crate) fn discard_group_file_waiters(tgid: usize) {
+    TCP_WAITERS.discard_group(tgid);
     UDP_READERS.discard_group(tgid);
     PIPE_WAITERS.discard_group(tgid);
+    NETWORK_POLLERS.discard_group(tgid);
     POLL_WAITERS.discard_group(tgid);
 }
 
@@ -180,8 +196,10 @@ fn notify_poll_change() {
 }
 
 pub(crate) fn discard_file_waiters() {
+    TCP_WAITERS.clear();
     UDP_READERS.clear();
     PIPE_WAITERS.clear();
+    NETWORK_POLLERS.clear();
     POLL_WAITERS.clear();
 }
 
@@ -197,6 +215,13 @@ pub(crate) fn sync_current_memcg() {
     if let Some(task) = crate::task::current_task() {
         let _ = files.select_task(task.tgid(), task.getpid());
     }
+}
+
+pub(crate) fn resident_socket_io(id: usize, args: [usize; 6]) -> Option<usize> {
+    with_process_files(|files| {
+        Ok(files.resident_socket_io::<UserMemory>(id, args, UserMemory::independent_ram_buffer))
+    })
+    .ok()?
 }
 
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
@@ -390,7 +415,16 @@ fn poll_until(
             let tfd_wake = (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize;
             wake_at = Some(wake_at.map_or(tfd_wake, |cur| cur.min(tfd_wake)));
         }
-        park_file_waiter(generation, wake_at, interest);
+        if sockets && let Some(s) = select {
+            let mut watch = super::vfs::select::SocketWatch::default();
+            watch.watch(&FILES.exclusive_access(), s);
+            NETWORK_POLLERS.park_with_interest(watch, wake_at, || {
+                FILES.exclusive_access().pipe_generation() == generation
+                    && !signals::current_has_deliverable()
+            });
+        } else {
+            park_file_waiter(generation, wake_at, interest);
+        }
     }
 }
 
@@ -600,6 +634,10 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
         };
         match attempt {
             Attempt::Done(count) => return Some(count as isize),
+            Attempt::Yield(count) => {
+                task::suspend_current_and_run_next();
+                return Some(count as isize);
+            }
             Attempt::Batch(n, datagrams) => {
                 let mut pressure = false;
                 for sent in datagrams {
@@ -632,7 +670,11 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                 }
                 park_file_waiter(generation, batch.end.map(|t| t as usize), interest);
             }
-            Attempt::Wait { socket, timeout_us } => {
+            Attempt::Wait {
+                socket,
+                tcp_send,
+                timeout_us,
+            } => {
                 let now = timer::get_time();
                 if expected.is_none()
                     && let Some(timeout_us) = timeout_us
@@ -661,9 +703,31 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                         task::disk_suite::signals::ERESTARTSYS
                     });
                 }
+                let starting =
+                    id == 203 && expected.is_none() && crate::ipv4::tcp::connecting_locally(socket);
+                let reply = expected.is_none()
+                    && deadline.is_none()
+                    && matches!(id, 63 | 65 | 207 | 212)
+                    && crate::ipv4::take_local_turn(socket);
                 expected = Some(socket);
+                if reply || starting {
+                    // Let another runnable local endpoint make progress once.
+                    // A reply or completed handshake needs an immediate retry.
+                    task::suspend_current_and_run_next();
+                    if reply || !crate::ipv4::tcp::connecting_locally(socket) {
+                        continue;
+                    }
+                }
+                // A SYN still queued after that turn uses the normal TCP
+                // waiter. listen() installs its passive slots before polling.
+                // With no listener the next regular network poll delivers
+                // the RST. Never resubmit a failed active open.
                 let next = network_deadline(deadline);
-                if matches!(id, 63 | 65 | 207 | 212 | 243)
+                if let Some(send) = tcp_send {
+                    TCP_WAITERS.park_with_interest((socket, send), Some(next), || {
+                        !signals::current_has_deliverable()
+                    });
+                } else if matches!(id, 63 | 65 | 207 | 212 | 243)
                     && crate::ipv4::udp::queued(socket).is_some()
                 {
                     // Keep the bounded wake for wire traffic, close and signals.
@@ -934,8 +998,7 @@ impl User for UserMemory {
         } else {
             UserAccess::Read
         };
-        mm::translated_byte_buffer(current_user_token(), address as *const u8, len, access)
-            .is_some()
+        mm::check_user_range(current_user_token(), address, len, access)
     }
 
     fn load(address: usize, output: &mut [u8]) -> Result<(), isize> {

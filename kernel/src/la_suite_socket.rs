@@ -5,13 +5,15 @@ use crate::vfs::{FileState, rv_socket::Attempt};
 
 pub(super) enum Step {
     Complete,
+    Yield,
     Blocked,
     Datagram(crate::ipv4::udp::Sent),
     Batch(alloc::vec::Vec<crate::ipv4::udp::Sent>),
 }
 
 impl super::Tasks<'_> {
-    pub(super) fn wake_udp_readers(&mut self, receiver: crate::ipv4::SocketId) {
+    pub(super) fn wake_udp_readers(&mut self, receiver: crate::ipv4::SocketId) -> bool {
+        let mut woke = false;
         for slot in self.used_slots() {
             let task = &mut self.slots[slot];
             // A signal handler can itself sleep while the original read is
@@ -22,14 +24,18 @@ impl super::Tasks<'_> {
                 && task.socket_wait.is_some_and(|w| w.socket == receiver)
             {
                 task.make_ready();
+                woke = true;
             }
         }
+        woke
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Retry {
     socket: crate::ipv4::SocketId,
+    tcp_send: Option<bool>,
+    progress: usize,
     end: u64,
     pc: usize,
     sp: usize,
@@ -51,6 +57,22 @@ impl Task {
     pub(super) fn retrying_socket(&self) -> bool {
         self.socket_wait
             .is_some_and(|w| w.pc == self.context.pc && w.sp == self.context.regs[3])
+    }
+
+    pub(super) fn socket_changed(&mut self) -> bool {
+        if !self.retrying_socket() {
+            return false;
+        }
+        let Some(w) = self.socket_wait.as_mut() else {
+            return false;
+        };
+        let Some(send) = w.tcp_send else { return false };
+        let now = crate::ipv4::tcp::local_progress();
+        if w.progress == now {
+            return false;
+        }
+        w.progress = now;
+        crate::ipv4::tcp::retry_ready(w.socket, send)
     }
 
     pub(super) fn try_socket(
@@ -84,6 +106,10 @@ impl Task {
         match result {
             Ok(None) => return None,
             Ok(Some(Attempt::Done(n))) => self.complete_syscall(n as isize),
+            Ok(Some(Attempt::Yield(n))) => {
+                self.complete_syscall(n as isize);
+                return Some(Step::Yield);
+            }
             Ok(Some(Attempt::Batch(n, datagrams))) => {
                 self.complete_syscall(n as isize);
                 return Some(Step::Batch(datagrams));
@@ -122,7 +148,11 @@ impl Task {
                 let rc = self.receive_result(errno);
                 self.complete_syscall(rc);
             }
-            Ok(Some(Attempt::Wait { socket, timeout_us })) => {
+            Ok(Some(Attempt::Wait {
+                socket,
+                tcp_send,
+                timeout_us,
+            })) => {
                 let now = constant_clock::ticks();
                 let end = previous.map(|w| w.end).unwrap_or_else(|| {
                     timeout_us.map_or(u64::MAX, |us| {
@@ -140,6 +170,8 @@ impl Task {
                 if now < end {
                     self.socket_wait = Some(Retry {
                         socket,
+                        tcp_send,
+                        progress: crate::ipv4::tcp::local_progress(),
                         end,
                         pc: self.context.pc,
                         sp: self.context.regs[3],
