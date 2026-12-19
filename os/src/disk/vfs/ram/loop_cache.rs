@@ -56,11 +56,16 @@ impl PagePool {
         for page in cache.pages {
             self.free(page.slot);
         }
+        self.clean_active = self.clean.iter().any(|c| c.backing != 0);
     }
 
     // Writes to the backing inode bypass file offsets. Invalidate all aliases
     // except the mounted writer, which updates its own file pages after I/O.
+    #[inline]
     pub(super) fn invalidate_backing(&mut self, inode: u32, writer: Option<usize>) {
+        if !self.clean_active {
+            return;
+        }
         for index in 0..self.clean.len() {
             if self.clean[index].backing == inode && Some(index) != writer {
                 self.discard_loop(index);
@@ -160,6 +165,7 @@ impl LoopCache {
                     }
                     let cache = &mut pool.clean[self.index];
                     cache.backing = self.backing;
+                    pool.clean_active = true;
                     cache.pages.insert(
                         i,
                         CleanPage {

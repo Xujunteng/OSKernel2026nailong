@@ -13407,3 +13407,115 @@ fn shared_mapping_consistency_truncate_drop_caches_and_unlink() {
     f.release_mapping(&map_a);
     f.release_mapping(&map_b);
 }
+
+#[test]
+fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
+    use vfs::User;
+    let mut image = sample();
+    let mut fs = Ext4::open(&mut image).unwrap();
+    let mut f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    f.reset(&mut fs, ext4::ROOT);
+    f.select_process(77).unwrap();
+    let cwd = -100isize as usize;
+
+    // Verify fast_copy_bytes / fast_zero_bytes across aligned, misaligned, and small sizes.
+    for &(src_off, dst_off, len) in &[
+        (0, 0, 1024),
+        (0, 0, 4096),
+        (3, 3, 137),
+        (1, 5, 259),
+        (7, 2, 7),
+        (0, 0, 64),
+    ] {
+        let mut src = [0u8; 4128];
+        let mut dst = [0xAAu8; 4128];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(11)) as u8;
+        }
+        unsafe {
+            vfs::fast_copy_bytes(src.as_ptr().add(src_off), dst.as_mut_ptr().add(dst_off), len);
+        }
+        assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
+        unsafe {
+            vfs::fast_zero_bytes(dst.as_mut_ptr().add(dst_off), len);
+        }
+        assert!(dst[dst_off..dst_off + len].iter().all(|&b| b == 0));
+    }
+
+    // Create a RAM file in /tmp, write mid-page first to test deferred partial zeroing.
+    HostUser::store(0, b"/tmp/iozone_fast_raw\0").unwrap();
+    let fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0o102, 0o644, 0, 0]) as usize;
+    let payload = [0x5Au8; 1024];
+    assert_eq!(
+        unsafe {
+            f.try_ram_write_raw(fd, payload.as_ptr(), payload.len(), Some(1024), usize::MAX, || {
+                Some((1000, 1))
+            })
+        },
+        Ok(Some(1024))
+    );
+    // Prefix 0..1024 must be zeroed (never exposing stale page bytes).
+    let mut out = [0xFFu8; 2048];
+    assert_eq!(
+        unsafe { f.try_ram_read_raw(fd, out.as_mut_ptr(), 2048, Some(0), || Some((1001, 2))) },
+        Ok(Some(2048))
+    );
+    assert!(out[..1024].iter().all(|&b| b == 0));
+    assert!(out[1024..2048].iter().all(|&b| b == 0x5A));
+
+    // Sparse hole read across page boundary + lseek SEEK_SET/CUR/END + fsync + resident_stat.
+    assert_eq!(
+        unsafe {
+            f.try_ram_write_raw(fd, payload.as_ptr(), 512, Some(8192 + 512), usize::MAX, || {
+                Some((1002, 3))
+            })
+        },
+        Ok(Some(512))
+    );
+    let mut hole = [0xEEu8; 2048];
+    assert_eq!(
+        unsafe { f.try_ram_read_raw(fd, hole.as_mut_ptr(), 2048, Some(4096), || Some((1003, 4))) },
+        Ok(Some(2048))
+    );
+    assert!(hole.iter().all(|&b| b == 0));
+
+    assert_eq!(f.try_ram_lseek(fd, 0, 2), Ok(Some(8192 + 1024)));
+    assert_eq!(f.try_ram_lseek(fd, -1024, 1), Ok(Some(8192)));
+    assert_eq!(f.try_ram_lseek(fd, 512, 0), Ok(Some(512)));
+    assert_eq!(f.try_ram_lseek(fd, -1, 0), Err(-22));
+    assert_eq!(f.try_ram_sync(fd), Ok(Some(0)));
+    let st = f.resident_stat(fd).expect("RAM file resident_stat");
+    assert_eq!(u64::from_le_bytes(st[48..56].try_into().unwrap()), 8192 + 1024);
+
+    // Vector raw write + vector raw read across two slices.
+    let mut v1 = [0x11u8; 300];
+    let mut v2 = [0x22u8; 724];
+    let write_slices = [(v1.as_mut_ptr(), v1.len()), (v2.as_mut_ptr(), v2.len())];
+    assert_eq!(
+        unsafe {
+            f.try_ram_vector_raw(fd, &write_slices, true, Some(4096 - 100), usize::MAX, || {
+                Some((1004, 5))
+            })
+        },
+        Ok(Some(1024))
+    );
+    let mut r1 = [0u8; 300];
+    let mut r2 = [0u8; 724];
+    let read_slices = [(r1.as_mut_ptr(), r1.len()), (r2.as_mut_ptr(), r2.len())];
+    assert_eq!(
+        unsafe {
+            f.try_ram_vector_raw(fd, &read_slices, false, Some(4096 - 100), usize::MAX, || {
+                Some((1005, 6))
+            })
+        },
+        Ok(Some(1024))
+    );
+    assert_eq!(r1, v1);
+    assert_eq!(r2, v2);
+
+    // RLIMIT_FSIZE overflow must return Ok(None) so full path clips & sends SIGXFSZ.
+    assert_eq!(
+        unsafe { f.try_ram_write_raw(fd, payload.as_ptr(), 1024, Some(0), 512, || None) },
+        Ok(None)
+    );
+}

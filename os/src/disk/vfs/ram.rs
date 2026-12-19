@@ -132,7 +132,10 @@ impl FilePages {
             self.extra[slot - RESERVED_PAGES] = address;
         }
         if clear {
-            self.edit(slot, |bytes| bytes.fill(0));
+            self.edit(slot, |bytes| {
+                // SAFETY: `bytes` is a 4096-byte aligned exclusive page buffer.
+                unsafe { fast_zero_bytes(bytes.as_mut_ptr(), BLOCK) };
+            });
         }
         Ok(())
     }
@@ -212,6 +215,7 @@ struct PagePool {
     used: usize,
     disk: Vec<DiskPage>,
     clean: [LoopPages; super::loopdev::COUNT],
+    pub(super) clean_active: bool,
     cache_enabled: bool,
     pipe_used: u16,
     current_memcg: u32,
@@ -227,6 +231,7 @@ impl PagePool {
             used: 0,
             disk: Vec::new(),
             clean: [const { LoopPages::EMPTY }; super::loopdev::COUNT],
+            clean_active: false,
             cache_enabled: false,
             pipe_used: 0,
             current_memcg: 0,
@@ -307,6 +312,11 @@ impl PagePool {
         Ok(index as u16)
     }
 
+    #[inline]
+    fn slot_prezeroed(slot: u16) -> bool {
+        cfg!(target_arch = "riscv64") && usize::from(slot) >= RESERVED_PAGES
+    }
+
     fn allocate(&mut self, clear: bool) -> Result<u16> {
         self.allocate_kind(clear, Owner::File)
     }
@@ -341,6 +351,7 @@ impl PagePool {
         self.used = 0;
         self.disk.clear();
         self.clean = [const { LoopPages::EMPTY }; super::loopdev::COUNT];
+        self.clean_active = false;
         self.cache_enabled = false;
         self.pipe_used = 0;
         self.current_memcg = 0;
@@ -2075,13 +2086,28 @@ impl Ram {
         address: usize,
         len: usize,
     ) -> Result<Option<usize>> {
-        static ZERO: [u8; BLOCK] = [0; BLOCK];
         let node = self.get(inode)?;
         if node.mappings != 0 {
             return Ok(None);
         }
         let offset = usize::try_from(offset).map_err(|_| EINVAL)?;
         let len = len.min(node.size.saturating_sub(offset));
+        if len == 0 {
+            return Ok(Some(0));
+        }
+        let within = offset % BLOCK;
+        if len <= BLOCK - within
+            && len <= BLOCK - address % BLOCK
+            && address.checked_add(len).is_some()
+        {
+            if let Some(slot) = node.page(offset / BLOCK) {
+                self.pool
+                    .edit(slot, |page| U::store(address, &page[within..within + len]))?;
+            } else {
+                U::zero_user(address, len)?;
+            }
+            return Ok(Some(len));
+        }
         let mut done = 0;
         let mut hint = offset / BLOCK;
         while done < len {
@@ -2089,20 +2115,35 @@ impl Ram {
             let within = position % BLOCK;
             let start = done;
             let end = done + (BLOCK - within).min(len - done);
-            let mut store = |page: &[u8; BLOCK]| -> Result<()> {
+            let status = if let Some(slot) = node.page_with_hint(position / BLOCK, &mut hint) {
+                self.pool.edit(slot, |page| -> Result<()> {
+                    while done < end {
+                        let dst = address.checked_add(done).ok_or(super::EFAULT)?;
+                        let count = (end - done).min(BLOCK - dst % BLOCK);
+                        let page_start = within + (done - start);
+                        U::store(dst, &page[page_start..page_start + count])?;
+                        done += count;
+                    }
+                    Ok(())
+                })
+            } else {
+                let mut result = Ok(());
                 while done < end {
-                    let dst = address.checked_add(done).ok_or(super::EFAULT)?;
+                    let dst = match address.checked_add(done) {
+                        Some(dst) => dst,
+                        None => {
+                            result = Err(super::EFAULT);
+                            break;
+                        }
+                    };
                     let count = (end - done).min(BLOCK - dst % BLOCK);
-                    let page_start = within + (done - start);
-                    U::store(dst, &page[page_start..page_start + count])?;
+                    if let Err(error) = U::zero_user(dst, count) {
+                        result = Err(error);
+                        break;
+                    }
                     done += count;
                 }
-                Ok(())
-            };
-            let status = if let Some(slot) = node.page_with_hint(position / BLOCK, &mut hint) {
-                self.pool.edit(slot, |page| store(page))
-            } else {
-                store(&ZERO)
+                result
             };
             if let Err(error) = status {
                 if done == 0 {
@@ -2110,6 +2151,245 @@ impl Ram {
                 }
                 break;
             }
+        }
+        Ok(Some(done))
+    }
+
+    /// Copy an unmapped RAM file directly into a pre-validated, resident,
+    /// contiguous physical user buffer `dst..dst+len` without re-translating.
+    ///
+    /// # Safety
+    /// Caller must ensure `dst..dst+len` is a valid, writable, non-aliased
+    /// resident user buffer while guest execution is stopped on this hart.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    pub(super) unsafe fn read_raw(
+        &self,
+        inode: u32,
+        offset: u64,
+        dst: *mut u8,
+        len: usize,
+    ) -> Result<Option<usize>> {
+        let node = self.get(inode)?;
+        if node.mappings != 0 {
+            return Ok(None);
+        }
+        let offset = usize::try_from(offset).map_err(|_| EINVAL)?;
+        let len = len.min(node.size.saturating_sub(offset));
+        if len == 0 {
+            return Ok(Some(0));
+        }
+        let within = offset % BLOCK;
+        if len <= BLOCK - within {
+            if let Some(slot) = node.page(offset / BLOCK) {
+                self.pool.edit(slot, |page| {
+                    // SAFETY: `dst..dst+len` is validated writable and disjoint from `page`.
+                    unsafe { fast_copy_bytes(page.as_ptr().add(within), dst, len) };
+                });
+            } else {
+                // SAFETY: `dst..dst+len` is validated writable.
+                unsafe { fast_zero_bytes(dst, len) };
+            }
+            return Ok(Some(len));
+        }
+        let mut done = 0;
+        let mut hint = offset / BLOCK;
+        while done < len {
+            let position = offset + done;
+            let within = position % BLOCK;
+            let count = (BLOCK - within).min(len - done);
+            // SAFETY: `done + count <= len`, so `dst.add(done)..dst.add(done+count)` is valid.
+            let target = unsafe { dst.add(done) };
+            if let Some(slot) = node.page_with_hint(position / BLOCK, &mut hint) {
+                self.pool.edit(slot, |page| {
+                    // SAFETY: disjoint valid page slice and validated user slice.
+                    unsafe { fast_copy_bytes(page.as_ptr().add(within), target, count) };
+                });
+            } else {
+                // SAFETY: validated writable user slice.
+                unsafe { fast_zero_bytes(target, count) };
+            }
+            done += count;
+        }
+        Ok(Some(done))
+    }
+
+    /// Copy from a pre-validated, resident, contiguous physical user buffer
+    /// `src..src+len` directly into an unmapped RAM file without re-translating.
+    ///
+    /// # Safety
+    /// Caller must ensure `src..src+len` is a valid, readable, non-aliased
+    /// resident user buffer while guest execution is stopped on this hart.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    pub(super) unsafe fn write_raw(
+        &mut self,
+        inode: u32,
+        offset: u64,
+        src: *const u8,
+        len: usize,
+    ) -> Result<Option<usize>> {
+        let index = Self::index(inode)?;
+        let mount = self.nodes[index].mount;
+        let mount_limit = self.mount_limit(mount);
+        let node = &self.nodes[index];
+        if !node.live {
+            return Err(ENOENT);
+        }
+        if node.mode & 0o170000 == 0o040000 {
+            return Err(super::EISDIR);
+        }
+        if node.fs_flags & FS_IMMUTABLE_FL != 0
+            || node.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
+        {
+            return Err(EPERM);
+        }
+        if node.mappings != 0 || node.logical_reserved_pages != 0 {
+            return Ok(None);
+        }
+        if len == 0 {
+            return Ok(Some(0));
+        }
+        let offset = usize::try_from(offset).map_err(|_| EFBIG)?;
+        if offset >= MAX_FILE_SIZE {
+            return Err(EFBIG);
+        }
+        let len = len.min(MAX_FILE_SIZE - offset);
+        if node.seals & F_SEAL_GROW != 0 && offset.saturating_add(len) > node.size {
+            return Err(EPERM);
+        }
+        self.pool.invalidate_backing(inode, None);
+        let within = offset % BLOCK;
+        if len <= BLOCK - within {
+            let logical = offset / BLOCK;
+            let (page_idx, existed) = match self.nodes[index].page_index(logical) {
+                Ok(idx) => (idx, true),
+                Err(insert_idx) => {
+                    if let Some(limit) = mount_limit
+                        && self.mount_blocks(mount) >= limit
+                    {
+                        return Err(ENOSPC);
+                    }
+                    let node = &mut self.nodes[index];
+                    node.pages.try_reserve(1).map_err(|_| ENOSPC)?;
+                    let slot = self.pool.allocate(false)?;
+                    node.pages.insert(
+                        insert_idx,
+                        PageEntry {
+                            logical,
+                            slot,
+                            initialized: false,
+                        },
+                    );
+                    (insert_idx, false)
+                }
+            };
+            let node = &mut self.nodes[index];
+            if offset > node.size {
+                node.zero_growth_gap(&self.pool, offset);
+            }
+            let slot = node.pages[page_idx].slot;
+            self.pool.edit(slot, |page| {
+                // SAFETY: `src..src+len` is validated readable and disjoint from `page`.
+                unsafe { fast_copy_bytes(src, page.as_mut_ptr().add(within), len) };
+                if !existed && len != BLOCK && !PagePool::slot_prezeroed(slot) {
+                    if within != 0 {
+                        // SAFETY: `within <= BLOCK`, inside `page`.
+                        unsafe { fast_zero_bytes(page.as_mut_ptr(), within) };
+                    }
+                    if within + len < BLOCK {
+                        // SAFETY: `within + len <= BLOCK`, inside `page`.
+                        unsafe {
+                            fast_zero_bytes(page.as_mut_ptr().add(within + len), BLOCK - (within + len))
+                        };
+                    }
+                }
+            });
+            node.pages[page_idx].initialized = true;
+            node.size = node.size.max(offset + len);
+            return Ok(Some(len));
+        }
+        let mut mount_used: Option<usize> = None;
+        let mut done = 0;
+        let mut gapped = offset <= self.nodes[index].size;
+        let mut hint = offset / BLOCK;
+        while done < len {
+            let position = offset + done;
+            let logical = position / BLOCK;
+            let within = position % BLOCK;
+            let count = (BLOCK - within).min(len - done);
+            let (page_idx, existed) = match self.nodes[index].page_index_hint(logical, hint) {
+                Ok(idx) => (idx, true),
+                Err(insert_idx) => {
+                    if let Some(limit) = mount_limit {
+                        let used = *mount_used.get_or_insert_with(|| self.mount_blocks(mount));
+                        if used >= limit {
+                            if done == 0 {
+                                return Err(ENOSPC);
+                            }
+                            break;
+                        }
+                    }
+                    let node = &mut self.nodes[index];
+                    if node.pages.try_reserve(1).is_err() {
+                        if done == 0 {
+                            return Err(ENOSPC);
+                        }
+                        break;
+                    }
+                    let slot = match self.pool.allocate(false) {
+                        Ok(slot) => slot,
+                        Err(error) => {
+                            if done == 0 {
+                                return Err(error);
+                            }
+                            break;
+                        }
+                    };
+                    node.pages.insert(
+                        insert_idx,
+                        PageEntry {
+                            logical,
+                            slot,
+                            initialized: false,
+                        },
+                    );
+                    if let Some(used) = mount_used.as_mut() {
+                        *used += 1;
+                    }
+                    (insert_idx, false)
+                }
+            };
+            hint = page_idx + 1;
+            let node = &mut self.nodes[index];
+            if !gapped {
+                node.zero_growth_gap(&self.pool, offset);
+                gapped = true;
+            }
+            let slot = node.pages[page_idx].slot;
+            self.pool.edit(slot, |page| {
+                // SAFETY: `done + count <= len`, disjoint valid source and destination.
+                unsafe { fast_copy_bytes(src.add(done), page.as_mut_ptr().add(within), count) };
+                if !existed && count != BLOCK && !PagePool::slot_prezeroed(slot) {
+                    if within != 0 {
+                        // SAFETY: inside `page`.
+                        unsafe { fast_zero_bytes(page.as_mut_ptr(), within) };
+                    }
+                    if within + count < BLOCK {
+                        // SAFETY: inside `page`.
+                        unsafe {
+                            fast_zero_bytes(
+                                page.as_mut_ptr().add(within + count),
+                                BLOCK - (within + count),
+                            )
+                        };
+                    }
+                }
+            });
+            node.pages[page_idx].initialized = true;
+            done += count;
+        }
+        if done != 0 {
+            let node = &mut self.nodes[index];
+            node.size = node.size.max(offset + done);
         }
         Ok(Some(done))
     }
@@ -2126,12 +2406,10 @@ impl Ram {
         let index = Self::index(inode)?;
         let mount = self.nodes[index].mount;
         let mount_limit = self.mount_limit(mount);
-        let mut mount_used = if mount_limit.is_some() {
-            self.mount_blocks(mount)
-        } else {
-            0
-        };
-        let node = &mut self.nodes[index];
+        // Compute mount_used lazily only when allocating a new page, avoiding
+        // an O(inodes) scan on every in-place overwrite.
+        let mut mount_used: Option<usize> = None;
+        let node = &self.nodes[index];
         if !node.live {
             return Err(ENOENT);
         }
@@ -2166,14 +2444,17 @@ impl Ram {
             && address.checked_add(len).is_some()
         {
             let logical = offset / BLOCK;
-            let (page_idx, existed) = match node.page_index(logical) {
+            let (page_idx, existed) = match self.nodes[index].page_index(logical) {
                 Ok(idx) => (idx, true),
                 Err(insert_idx) => {
-                    if mount_limit.is_some_and(|limit| mount_used >= limit) {
+                    if let Some(limit) = mount_limit
+                        && self.mount_blocks(mount) >= limit
+                    {
                         return Err(ENOSPC);
                     }
+                    let node = &mut self.nodes[index];
                     node.pages.try_reserve(1).map_err(|_| ENOSPC)?;
-                    let slot = self.pool.allocate(len != BLOCK)?;
+                    let slot = self.pool.allocate(false)?;
                     node.pages.insert(
                         insert_idx,
                         PageEntry {
@@ -2185,12 +2466,29 @@ impl Ram {
                     (insert_idx, false)
                 }
             };
+            let node = &mut self.nodes[index];
             if offset > node.size {
                 node.zero_growth_gap(&self.pool, offset);
             }
             let slot = node.pages[page_idx].slot;
             if let Err(error) = self.pool.edit(slot, |page| {
-                U::load(address, &mut page[within..within + len])
+                U::load(address, &mut page[within..within + len])?;
+                if !existed && len != BLOCK && !PagePool::slot_prezeroed(slot) {
+                    if within != 0 {
+                        // SAFETY: `within <= BLOCK`, inside `page`.
+                        unsafe { fast_zero_bytes(page.as_mut_ptr(), within) };
+                    }
+                    if within + len < BLOCK {
+                        // SAFETY: `within + len <= BLOCK`, inside `page`.
+                        unsafe {
+                            fast_zero_bytes(
+                                page.as_mut_ptr().add(within + len),
+                                BLOCK - (within + len),
+                            )
+                        };
+                    }
+                }
+                Ok(())
             }) {
                 if !existed {
                     let removed = node.pages.remove(page_idx);
@@ -2205,16 +2503,25 @@ impl Ram {
         // No existing page or reservation can overlap a page-aligned
         // append past the last recorded block. Publish only complete pages
         // and release an uncommitted frame on a user fault.
-        if offset == node.size
+        if offset == self.nodes[index].size
             && offset.is_multiple_of(BLOCK)
             && address.is_multiple_of(BLOCK)
             && len.is_multiple_of(BLOCK)
-            && node.pages.last().is_none_or(|e| e.logical < offset / BLOCK)
+            && self.nodes[index]
+                .pages
+                .last()
+                .is_none_or(|e| e.logical < offset / BLOCK)
         {
+            let mut used = if mount_limit.is_some() {
+                self.mount_blocks(mount)
+            } else {
+                0
+            };
+            let node = &mut self.nodes[index];
             let mut done = 0;
             while done < len {
                 let result = (|| {
-                    if mount_limit.is_some_and(|limit| mount_used >= limit) {
+                    if mount_limit.is_some_and(|limit| used >= limit) {
                         return Err(ENOSPC);
                     }
                     let src = address.checked_add(done).ok_or(super::EFAULT)?;
@@ -2237,32 +2544,34 @@ impl Ram {
                     }
                     break;
                 }
-                mount_used += 1;
+                used += 1;
                 done += BLOCK;
             }
             node.size += done;
             return Ok(Some(done));
         }
         let mut done = 0;
-        let mut gapped = offset <= node.size;
+        let mut gapped = offset <= self.nodes[index].size;
         let mut hint = offset / BLOCK;
         while done < len {
             let position = offset + done;
             let logical = position / BLOCK;
             let within = position % BLOCK;
             let page_target = (BLOCK - within).min(len - done);
-            let (page_idx, existed, clear) = match node.page_index_hint(logical, hint) {
+            let (page_idx, existed, clear) = match self.nodes[index].page_index_hint(logical, hint) {
                 Ok(idx) => (idx, true, false),
                 Err(insert_idx) => {
-                    if let Some(max_blocks) = mount_limit
-                        && mount_used >= max_blocks
-                    {
-                        if done == 0 {
-                            return Err(ENOSPC);
+                    if let Some(max_blocks) = mount_limit {
+                        let used = *mount_used.get_or_insert_with(|| self.mount_blocks(mount));
+                        if used >= max_blocks {
+                            if done == 0 {
+                                return Err(ENOSPC);
+                            }
+                            break;
                         }
-                        break;
                     }
                     let clear = page_target != BLOCK;
+                    let node = &mut self.nodes[index];
                     if node.pages.try_reserve(1).is_err() {
                         if done == 0 {
                             return Err(ENOSPC);
@@ -2286,11 +2595,14 @@ impl Ram {
                             initialized: false,
                         },
                     );
-                    mount_used += 1;
+                    if let Some(used) = mount_used.as_mut() {
+                        *used += 1;
+                    }
                     (insert_idx, false, clear)
                 }
             };
             hint = page_idx + 1;
+            let node = &mut self.nodes[index];
             if !gapped {
                 node.zero_growth_gap(&self.pool, offset);
                 gapped = true;
@@ -2330,6 +2642,7 @@ impl Ram {
             }
         }
         if done != 0 {
+            let node = &mut self.nodes[index];
             node.size = node.size.max(offset + done);
         }
         Ok(Some(done))
@@ -3050,5 +3363,157 @@ impl Ram {
             node.times[2] = now;
         }
         Ok(())
+    }
+}
+
+/// Unrolled 64-byte word copy for disjoint valid ranges.
+///
+/// # Safety
+/// `src..src+len` and `dst..dst+len` must be valid, readable/writable, and non-overlapping.
+#[inline]
+pub(crate) unsafe fn fast_copy_bytes(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+    if len == 0 {
+        return;
+    }
+    if len >= 16 && (src as usize & 7) == (dst as usize & 7) {
+        let head = (8 - (dst as usize & 7)) & 7;
+        for _ in 0..head {
+            // SAFETY: within valid non-overlapping bounds.
+            unsafe {
+                dst.write(src.read());
+                src = src.add(1);
+                dst = dst.add(1);
+            }
+        }
+        len -= head;
+        let mut s = src.cast::<u64>();
+        let mut d = dst.cast::<u64>();
+        while len >= 64 {
+            // SAFETY: 8-byte aligned disjoint ranges of at least 64 bytes.
+            // Volatile word stores keep LLVM from lowering back to byte/single-word memcpy.
+            unsafe {
+                let w0 = s.read();
+                let w1 = s.add(1).read();
+                let w2 = s.add(2).read();
+                let w3 = s.add(3).read();
+                let w4 = s.add(4).read();
+                let w5 = s.add(5).read();
+                let w6 = s.add(6).read();
+                let w7 = s.add(7).read();
+                d.write_volatile(w0);
+                d.add(1).write_volatile(w1);
+                d.add(2).write_volatile(w2);
+                d.add(3).write_volatile(w3);
+                d.add(4).write_volatile(w4);
+                d.add(5).write_volatile(w5);
+                d.add(6).write_volatile(w6);
+                d.add(7).write_volatile(w7);
+                s = s.add(8);
+                d = d.add(8);
+            }
+            len -= 64;
+        }
+        while len >= 8 {
+            // SAFETY: 8-byte aligned disjoint ranges of at least 8 bytes.
+            unsafe {
+                d.write_volatile(s.read());
+                s = s.add(1);
+                d = d.add(1);
+            }
+            len -= 8;
+        }
+        src = s.cast::<u8>();
+        dst = d.cast::<u8>();
+    } else if len >= 32 {
+        while len >= 32 {
+            // SAFETY: disjoint valid ranges of at least 32 bytes; unaligned u64 access is safe.
+            unsafe {
+                let w0 = src.cast::<u64>().read_unaligned();
+                let w1 = src.add(8).cast::<u64>().read_unaligned();
+                let w2 = src.add(16).cast::<u64>().read_unaligned();
+                let w3 = src.add(24).cast::<u64>().read_unaligned();
+                dst.cast::<u64>().write_unaligned(w0);
+                dst.add(8).cast::<u64>().write_unaligned(w1);
+                dst.add(16).cast::<u64>().write_unaligned(w2);
+                dst.add(24).cast::<u64>().write_unaligned(w3);
+                src = src.add(32);
+                dst = dst.add(32);
+            }
+            len -= 32;
+        }
+        while len >= 8 {
+            // SAFETY: disjoint valid ranges of at least 8 bytes.
+            unsafe {
+                dst.cast::<u64>()
+                    .write_unaligned(src.cast::<u64>().read_unaligned());
+                src = src.add(8);
+                dst = dst.add(8);
+            }
+            len -= 8;
+        }
+    }
+    while len > 0 {
+        // SAFETY: remaining tail within valid non-overlapping bounds.
+        unsafe {
+            dst.write(src.read());
+            src = src.add(1);
+            dst = dst.add(1);
+        }
+        len -= 1;
+    }
+}
+
+/// Unrolled 64-byte word zeroing for a valid writable range.
+///
+/// # Safety
+/// `dst..dst+len` must be valid and writable.
+#[inline]
+pub(crate) unsafe fn fast_zero_bytes(mut dst: *mut u8, mut len: usize) {
+    if len == 0 {
+        return;
+    }
+    if len >= 16 {
+        let head = (8 - (dst as usize & 7)) & 7;
+        for _ in 0..head {
+            // SAFETY: within valid writable bounds.
+            unsafe {
+                dst.write(0);
+                dst = dst.add(1);
+            }
+        }
+        len -= head;
+        let mut d = dst.cast::<u64>();
+        while len >= 64 {
+            // SAFETY: 8-byte aligned writable range of at least 64 bytes.
+            unsafe {
+                d.write_volatile(0);
+                d.add(1).write_volatile(0);
+                d.add(2).write_volatile(0);
+                d.add(3).write_volatile(0);
+                d.add(4).write_volatile(0);
+                d.add(5).write_volatile(0);
+                d.add(6).write_volatile(0);
+                d.add(7).write_volatile(0);
+                d = d.add(8);
+            }
+            len -= 64;
+        }
+        while len >= 8 {
+            // SAFETY: 8-byte aligned writable range of at least 8 bytes.
+            unsafe {
+                d.write_volatile(0);
+                d = d.add(1);
+            }
+            len -= 8;
+        }
+        dst = d.cast::<u8>();
+    }
+    while len > 0 {
+        // SAFETY: remaining tail within valid writable bounds.
+        unsafe {
+            dst.write(0);
+            dst = dst.add(1);
+        }
+        len -= 1;
     }
 }
