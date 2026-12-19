@@ -200,18 +200,28 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize) -> usize {
     cx.remaining = 0;
     cx.system_ticks = 0;
     let query = cx.x[17];
-    if !matches!(query, 64 | 72 | 113 | 134 | 172 | 173 | 178)
+    let resident_call = matches!(
+        query,
+        62..=70 | 72 | 79 | 80 | 82 | 83 | 113 | 134 | 291
+    );
+    if !(resident_call || matches!(query, 172 | 173 | 178))
         || !inner.signals.can_batch_queries()
         || !crate::task::disk_suite::itimer::can_batch_queries()
     {
         return user;
     }
     cx.inline_until = crate::task::disk_suite::itimer::next().unwrap_or(usize::MAX);
-    if matches!(query, 64 | 72 | 113 | 134) {
+    if resident_call {
         let Some(shadow) = resident::prepare(cx, user) else {
             return user;
         };
-        cx.remaining = 32;
+        let tgid = task.tgid();
+        let pid = task.getpid();
+        let cred = *task.credentials.exclusive_access();
+        if !crate::disk::prepare_resident_batch(tgid, pid, cred) {
+            return user;
+        }
+        cx.remaining = 512;
         return shadow;
     }
     drop(inner);

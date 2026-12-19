@@ -148,11 +148,29 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
     let mut files = FILES.exclusive_access();
     // While loading the first task, start_case has selected its fresh table.
     // Each retry must use the caller's fd table, including a detached worker.
-    if let Some(task) = crate::task::current_task() {
-        files.select_task(task.tgid(), task.getpid())?;
-        files.credentials = *task.credentials.exclusive_access();
+    if let Some((tgid, pid, cred)) = crate::task::with_current_task_ref(|task| {
+        (task.tgid(), task.getpid(), *task.credentials.exclusive_access())
+    }) {
+        files.select_task(tgid, pid)?;
+        files.credentials = cred;
     }
     op(&mut files)
+}
+
+/// Pre-select the active task and its credentials once before entering a
+/// single-hart resident batch. No task switch or credential change can happen
+/// while the batch runs.
+pub(crate) fn prepare_resident_batch(
+    tgid: usize,
+    pid: usize,
+    cred: crate::linux_credentials::Credentials,
+) -> bool {
+    let mut files = FILES.exclusive_access();
+    if files.select_task(tgid, pid).is_err() {
+        return false;
+    }
+    files.credentials = cred;
+    true
 }
 
 lazy_static! {
@@ -196,6 +214,22 @@ pub(crate) fn sync_current_memcg() {
 }
 
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
+    if matches!(id, 62 | 63 | 64 | 67 | 68 | 82 | 83) {
+        let fast = with_process_files(|files| match id {
+            62 => files.try_ram_lseek(args[0], args[1] as i64, args[2]),
+            63 => files.try_ram_read_at::<UserMemory>(args[0], args[1], args[2], None, UserMemory::realtime),
+            64 => files.try_ram_write_at::<UserMemory>(args[0], args[1], args[2], None, UserMemory::realtime),
+            67 => files.try_ram_read_at::<UserMemory>(args[0], args[1], args[2], Some(args[3] as i64), UserMemory::realtime),
+            68 => files.try_ram_write_at::<UserMemory>(args[0], args[1], args[2], Some(args[3] as i64), UserMemory::realtime),
+            82 | 83 => files.try_ram_sync(args[0]),
+            _ => Ok(None),
+        });
+        match fast {
+            Ok(Some(value)) => return Some(value as isize),
+            Err(error) => return Some(error),
+            Ok(None) => {}
+        }
+    }
     if matches!(id, 63..=66 | 198 | 200..=212 | 242 | 243 | 269)
         && let Some(value) = socket_call(id, args)
     {
@@ -209,42 +243,44 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
 
 /// Only a ready, single regular-file set without a mask or nonzero timeout.
 /// The original syscall handles faults, mixed sets and any need to sleep.
-pub(crate) fn resident_select([n, read, write, except, time, sigarg]: [usize; 6]) -> Option<usize> {
+pub(crate) fn resident_select([n, read, write, except, time, sigarg]: [usize; 6]) -> Option<(usize, bool)> {
     if !(1..=super::vfs::MAX_FDS).contains(&n) || except != 0 || (read == 0) == (write == 0) {
         return None;
     }
     let token = current_user_token();
-    let readable = |ptr, len| {
-        len <= crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE
-            && mm::resident_user_buffer(token, ptr, len, UserAccess::Read)
-    };
-    if sigarg != 0
-        && (!readable(sigarg, 16) || Select::signal_arg::<UserMemory>(sigarg).ok()?.0 != 0)
-    {
-        return None;
+    if sigarg != 0 {
+        let (sig_ptr, _) = mm::resident_user_slice(token, sigarg, 16, UserAccess::Read)?;
+        // SAFETY: validated 16-byte readable slice on this stopped hart.
+        let mask_ptr = unsafe { sig_ptr.cast::<usize>().read_unaligned() };
+        if mask_ptr != 0 {
+            return None;
+        }
     }
     let ptr = read | write;
     let len = n.div_ceil(64) * 8;
     if time != 0 {
         // The full path also writes back the remaining duration last.
-        if !readable(time, 16) || (ptr < time.checked_add(16)? && time < ptr.checked_add(len)?) {
+        if ptr < time.checked_add(16)? && time < ptr.checked_add(len)? {
             return None;
         }
-        let mut ts = [0; 16];
-        UserMemory::load(time, &mut ts).ok()?;
+        let (ts_ptr, _) = mm::resident_user_slice(token, time, 16, UserAccess::Read)?;
+        // SAFETY: validated 16-byte readable slice on this stopped hart.
+        let ts = unsafe { core::slice::from_raw_parts(ts_ptr, 16) };
         if ts != [0; 16] {
             return None;
         }
     }
-    if !readable(ptr, len) || !mm::resident_user_buffer(token, ptr, len, UserAccess::Write) {
-        return None;
-    }
+    let (set_ptr, is_exec) = mm::resident_user_slice(token, ptr, len, UserAccess::Write)?;
+    // Verify read permission too (in case of write-only mapping).
+    mm::resident_user_slice(token, ptr, len, UserAccess::Read)?;
     let mut buf = [0; super::vfs::MAX_FDS.div_ceil(64) * 8];
     let set = &mut buf[..len];
-    UserMemory::load(ptr, set).ok()?;
-    let ready = with_process_files(|files| Ok(files.regular_ready(n, set))).ok()??;
-    UserMemory::store(ptr, set).ok()?;
-    Some(ready)
+    // SAFETY: validated readable/writable slice on this stopped hart.
+    unsafe { core::ptr::copy_nonoverlapping(set_ptr, set.as_mut_ptr(), len) };
+    let ready = FILES.exclusive_access().regular_ready(n, set)?;
+    // SAFETY: validated writable slice on this stopped hart.
+    unsafe { core::ptr::copy_nonoverlapping(set.as_ptr(), set_ptr, len) };
+    Some((ready, is_exec))
 }
 
 fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {
@@ -827,55 +863,222 @@ pub(crate) fn read_syslog(action: i32, address: usize, len: i32) -> isize {
     super::syslog::syslog::<UserMemory>(action, address, len, mm::USER_END)
 }
 
-fn sample_vfs_time(refresh: bool) -> Option<u64> {
-    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    static BASE_NS: AtomicU64 = AtomicU64::new(0);
+fn sample_vfs_time(refresh: bool) -> Option<(i64, u32)> {
+    use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    static BASE_SEC: AtomicU64 = AtomicU64::new(0);
+    static BASE_NSEC: AtomicU32 = AtomicU32::new(0);
     static BASE_TICKS: AtomicUsize = AtomicUsize::new(0);
-    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    static LAST_SEC: AtomicU64 = AtomicU64::new(0);
+    static LAST_NSEC: AtomicU32 = AtomicU32::new(0);
     static HZ: AtomicUsize = AtomicUsize::new(0);
+    static NS_PER_TICK: AtomicU64 = AtomicU64::new(0);
 
     let mut hz = HZ.load(Ordering::Relaxed);
+    let mut ns_per_tick = NS_PER_TICK.load(Ordering::Relaxed);
     if hz == 0 {
         hz = timer::frequency();
         if hz == 0 {
-            return refresh.then(timer::realtime_ns);
+            let ns = refresh.then(timer::realtime_ns)?;
+            return Some(((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32));
         }
+        ns_per_tick = if 1_000_000_000usize.is_multiple_of(hz) {
+            (1_000_000_000usize / hz) as u64
+        } else {
+            0
+        };
+        NS_PER_TICK.store(ns_per_tick, Ordering::Relaxed);
         HZ.store(hz, Ordering::Relaxed);
     }
     let now_ticks = timer::get_time();
-    let base_ns = BASE_NS.load(Ordering::Relaxed);
+    let base_sec = BASE_SEC.load(Ordering::Relaxed);
     let base_ticks = BASE_TICKS.load(Ordering::Relaxed);
     let resync = (hz / 20).max(1);
-    if base_ns != 0 && now_ticks >= base_ticks && now_ticks - base_ticks < resync {
-        let delta_ns = ((now_ticks - base_ticks) as u128 * 1_000_000_000 / hz as u128) as u64;
-        let est = base_ns.saturating_add(delta_ns);
-        let last = LAST_NS.load(Ordering::Relaxed);
-        let ns = est.max(last);
-        LAST_NS.store(ns, Ordering::Relaxed);
-        return Some(ns);
+    if base_sec != 0 && now_ticks >= base_ticks && now_ticks - base_ticks < resync {
+        let dt = (now_ticks - base_ticks) as u64;
+        let delta_ns = if ns_per_tick != 0 {
+            dt.wrapping_mul(ns_per_tick)
+        } else {
+            ((u128::from(dt) * 1_000_000_000) / hz as u128) as u64
+        };
+        let mut sec = base_sec;
+        let mut nsec = u64::from(BASE_NSEC.load(Ordering::Relaxed)) + delta_ns;
+        if nsec >= 1_000_000_000 {
+            sec = sec.saturating_add(1);
+            nsec -= 1_000_000_000;
+        }
+        let nsec = nsec as u32;
+        let last_sec = LAST_SEC.load(Ordering::Relaxed);
+        let last_nsec = LAST_NSEC.load(Ordering::Relaxed);
+        let (sec, nsec) = if (sec, nsec) < (last_sec, last_nsec) {
+            (last_sec, last_nsec)
+        } else {
+            LAST_SEC.store(sec, Ordering::Relaxed);
+            LAST_NSEC.store(nsec, Ordering::Relaxed);
+            (sec, nsec)
+        };
+        return Some((sec as i64, nsec));
     }
     let sampled = refresh.then(timer::realtime_ns)?;
-    let last = LAST_NS.load(Ordering::Relaxed);
-    let ns = sampled.max(last);
-    BASE_NS.store(ns, Ordering::Relaxed);
+    let sec = sampled / 1_000_000_000;
+    let nsec = (sampled % 1_000_000_000) as u32;
+    let last_sec = LAST_SEC.load(Ordering::Relaxed);
+    let last_nsec = LAST_NSEC.load(Ordering::Relaxed);
+    let (sec, nsec) = if (sec, nsec) < (last_sec, last_nsec) {
+        (last_sec, last_nsec)
+    } else {
+        (sec, nsec)
+    };
+    BASE_SEC.store(sec, Ordering::Relaxed);
+    BASE_NSEC.store(nsec, Ordering::Relaxed);
     BASE_TICKS.store(now_ticks, Ordering::Relaxed);
-    LAST_NS.store(ns, Ordering::Relaxed);
-    Some(ns)
+    LAST_SEC.store(sec, Ordering::Relaxed);
+    LAST_NSEC.store(nsec, Ordering::Relaxed);
+    Some((sec as i64, nsec))
 }
 
-// The supervisor window has RAM only. Fall back before touching the file
-// if this timestamp needs a hardware RTC sample or the source needs a fault.
-pub(crate) fn resident_write(fd: usize, ptr: usize, len: usize) -> Option<usize> {
-    if len == 0
-        || len > crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE
-        || !mm::resident_user_buffer(current_user_token(), ptr, len, UserAccess::Read)
-    {
+// The supervisor window has RAM only. FILES already has the active task and
+// credentials selected by prepare_resident_batch(). Fall back cleanly before
+// touching file state if the timestamp needs RTC or a buffer needs a fault.
+pub(crate) fn resident_lseek(fd: usize, delta: i64, whence: usize) -> Option<(usize, bool)> {
+    match FILES.exclusive_access().try_ram_lseek(fd, delta, whence) {
+        Ok(Some(pos)) => Some((pos, false)),
+        Err(errno) => Some((errno as usize, false)),
+        Ok(None) => None,
+    }
+}
+
+pub(crate) fn resident_sync(fd: usize) -> Option<(usize, bool)> {
+    match FILES.exclusive_access().try_ram_sync(fd) {
+        Ok(Some(val)) => Some((val, false)),
+        Err(errno) => Some((errno as usize, false)),
+        Ok(None) => None,
+    }
+}
+
+pub(crate) fn resident_ram_rw(
+    fd: usize,
+    ptr: usize,
+    len: usize,
+    offset: Option<i64>,
+    write: bool,
+) -> Option<(usize, bool)> {
+    if len == 0 {
         return None;
     }
+    let token = current_user_token();
+    let access = if write {
+        UserAccess::Read
+    } else {
+        UserAccess::Write
+    };
+    let (raw_ptr, is_exec) = mm::resident_user_slice(token, ptr, len, access)?;
     let now = sample_vfs_time(false)?;
-    let timestamp = || Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32));
-    with_process_files(|files| files.try_ram_write_at::<UserMemory>(fd, ptr, len, timestamp))
-        .unwrap_or_else(|errno| Some(errno as usize))
+    let mut files = FILES.exclusive_access();
+    let res = if write {
+        let fsize = UserMemory::fsize_limit();
+        // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident readable single user page.
+        unsafe { files.try_ram_write_raw(fd, raw_ptr.cast_const(), len, offset, fsize, || Some(now)) }
+    } else {
+        // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident writable single user page.
+        unsafe { files.try_ram_read_raw(fd, raw_ptr, len, offset, || Some(now)) }
+    };
+    match res {
+        Ok(Some(n)) => Some((n, !write && is_exec)),
+        Err(errno) => Some((errno as usize, false)),
+        Ok(None) => None,
+    }
+}
+
+pub(crate) fn resident_ram_iov(
+    fd: usize,
+    ptr: usize,
+    vectors: usize,
+    offset: Option<i64>,
+    write: bool,
+) -> Option<(usize, bool)> {
+    const MAX_INLINE_IOV: usize = 8;
+    if vectors == 0 || vectors > MAX_INLINE_IOV {
+        return None;
+    }
+    let token = current_user_token();
+    let iov_bytes = vectors * 16;
+    let (iov_ptr, _) = mm::resident_user_slice(token, ptr, iov_bytes, UserAccess::Read)?;
+    let access = if write {
+        UserAccess::Read
+    } else {
+        UserAccess::Write
+    };
+    let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_IOV];
+    let mut count = 0usize;
+    let mut wrote_exec = false;
+    for i in 0..vectors {
+        // SAFETY: validated `vectors * 16` readable iovec array in one resident page.
+        let entry = unsafe { core::slice::from_raw_parts(iov_ptr.add(i * 16), 16) };
+        let base = usize::from_le_bytes(entry[..8].try_into().unwrap());
+        let part = usize::from_le_bytes(entry[8..16].try_into().unwrap());
+        if part > isize::MAX as usize {
+            return Some((-22isize as usize, false)); // EINVAL
+        }
+        if part != 0 {
+            let (raw_ptr, is_exec) = mm::resident_user_slice(token, base, part, access)?;
+            slices[count] = (raw_ptr, part);
+            count += 1;
+            if !write && is_exec {
+                wrote_exec = true;
+            }
+        }
+    }
+    let now = sample_vfs_time(false)?;
+    let fsize = if write {
+        UserMemory::fsize_limit()
+    } else {
+        usize::MAX
+    };
+    let mut files = FILES.exclusive_access();
+    // SAFETY: every slice in `slices[..count]` was validated resident with required permission.
+    match unsafe {
+        files.try_ram_vector_raw(fd, &slices[..count], write, offset, fsize, || Some(now))
+    } {
+        Ok(Some(n)) => Some((n, wrote_exec)),
+        Err(errno) => Some((errno as usize, false)),
+        Ok(None) => None,
+    }
+}
+
+pub(crate) fn resident_stat(fd: usize, path: Option<usize>, out: usize) -> Option<(usize, bool)> {
+    let token = current_user_token();
+    if let Some(addr) = path {
+        let (p, _) = mm::resident_user_slice(token, addr, 1, UserAccess::Read)?;
+        // SAFETY: validated 1-byte readable user slice.
+        if unsafe { p.read() } != 0 {
+            return None;
+        }
+    }
+    let (dst, is_exec) = mm::resident_user_slice(token, out, 128, UserAccess::Write)?;
+    let bytes = FILES.exclusive_access().resident_stat(fd)?;
+    // SAFETY: validated 128-byte writable user slice.
+    unsafe { super::vfs::fast_copy_bytes(bytes.as_ptr(), dst, 128) };
+    Some((0, is_exec))
+}
+
+pub(crate) fn resident_statx(
+    fd: usize,
+    path: usize,
+    flags: usize,
+    mask: usize,
+    out: usize,
+) -> Option<(usize, bool)> {
+    let token = current_user_token();
+    let (p, _) = mm::resident_user_slice(token, path, 1, UserAccess::Read)?;
+    // SAFETY: validated 1-byte readable user slice.
+    if unsafe { p.read() } != 0 {
+        return None;
+    }
+    let (dst, is_exec) = mm::resident_user_slice(token, out, 256, UserAccess::Write)?;
+    let bytes = FILES.exclusive_access().resident_statx(fd, flags, mask)?;
+    // SAFETY: validated 256-byte writable user slice.
+    unsafe { super::vfs::fast_copy_bytes(bytes.as_ptr(), dst, 256) };
+    Some((0, is_exec))
 }
 
 struct UserMemory;
@@ -916,6 +1119,10 @@ impl User for UserMemory {
         mm::copy_to_user(current_user_token(), address as *mut u8, input).ok_or(-14isize)
     }
 
+    fn zero_user(address: usize, len: usize) -> Result<(), isize> {
+        mm::zero_user(current_user_token(), address as *mut u8, len).ok_or(-14isize)
+    }
+
     fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
         let bytes = mm::read_user_c_string(current_user_token(), address as *const u8, output)
             .map_err(|error| match error {
@@ -926,8 +1133,7 @@ impl User for UserMemory {
     }
 
     fn realtime() -> Option<(i64, u32)> {
-        let now = sample_vfs_time(true)?;
-        Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
+        sample_vfs_time(true)
     }
 
     fn console_write(bytes: &[u8]) {

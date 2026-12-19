@@ -359,12 +359,29 @@ impl PageTable {
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
         self.find_pte(vpn).map(|pte| *pte)
     }
-    fn user_byte_address(&self, va: VirtAddr, access: UserAccess) -> Option<*mut u8> {
-        let pte = self.find_pte(va.floor())?;
+    fn find_l0_table(&self, vpn: VirtPageNum) -> Option<&mut [PageTableEntry]> {
+        let idxs = vpn.indexes();
+        let mut ppn = self.root_ppn;
+        for &idx in &idxs[..2] {
+            let pte = &ppn.get_pte_array()[idx];
+            if !pte.is_valid()
+                || pte
+                    .flags()
+                    .intersects(PTEFlags::R | PTEFlags::W | PTEFlags::X)
+            {
+                return None;
+            }
+            ppn = pte.ppn();
+        }
+        Some(ppn.get_pte_array())
+    }
+    fn resolve_leaf_pte(
+        pte: &mut PageTableEntry,
+        offset: usize,
+        access: UserAccess,
+    ) -> Option<*mut u8> {
         #[cfg(feature = "disk-suite")]
         {
-            // Kernel copies may target a sleeping thread or a fork child.
-            // Resolve the leaf of the supplied address space before exposing it.
             if pte.deferred_file()
                 && access.allows((pte.flags() | PTEFlags::V).bits())
                 && !pte.publish_file(matches!(access, UserAccess::Write))
@@ -379,7 +396,11 @@ impl PageTable {
             return None;
         }
         let page: PhysAddr = pte.ppn().into();
-        Some((usize::from(page) + va.page_offset()) as *mut u8)
+        Some((usize::from(page) + offset) as *mut u8)
+    }
+    fn user_byte_address(&self, va: VirtAddr, access: UserAccess) -> Option<*mut u8> {
+        let pte = self.find_pte(va.floor())?;
+        Self::resolve_leaf_pte(pte, va.page_offset(), access)
     }
     pub fn token(&self) -> usize {
         8usize << 60 | self.root_ppn.0
@@ -449,6 +470,30 @@ pub(crate) fn read_user_c_string(
     Err(UserStringError::TooLong)
 }
 
+/// Validate and translate a single-page resident user buffer in one Sv39 walk
+/// without mutating PTEs. Returns `(phys_ptr, is_executable)`.
+#[cfg(feature = "disk-suite")]
+#[inline]
+pub(crate) fn resident_user_slice(
+    token: usize,
+    start: usize,
+    len: usize,
+    access: UserAccess,
+) -> Option<(*mut u8, bool)> {
+    let offset = start & (PAGE_SIZE - 1);
+    if len == 0 || len > PAGE_SIZE - offset {
+        return None;
+    }
+    user_buffer_end(start, len)?;
+    let pte = PageTable::from_token(token).translate(VirtAddr::from(start).floor())?;
+    let flags = pte.flags();
+    if !access.allows(flags.bits()) {
+        return None;
+    }
+    let page: PhysAddr = pte.ppn().into();
+    Some(((usize::from(page) + offset) as *mut u8, flags.contains(PTEFlags::X)))
+}
+
 /// Read from a live user mapping. Exit handlers may be visiting another TID.
 #[cfg(feature = "disk-suite")]
 pub(crate) fn copy_from_user(token: usize, ptr: *const u8, mut output: &mut [u8]) -> Option<()> {
@@ -464,34 +509,40 @@ pub(crate) fn copy_from_user(token: usize, ptr: *const u8, mut output: &mut [u8]
     let first_src = page_table.user_byte_address(va, UserAccess::Read)?;
     if first_len == len {
         // SAFETY: single validated readable user page on this non-scheduling hart.
-        unsafe { core::ptr::copy_nonoverlapping(first_src, output.as_mut_ptr(), len) };
+        unsafe { crate::disk::fast_copy_bytes(first_src, output.as_mut_ptr(), len) };
         return Some(());
     }
-    const STACK_CHUNKS: usize = 16;
+    const STACK_CHUNKS: usize = 32;
     let mut chunks = [(core::ptr::null_mut::<u8>(), 0usize); STACK_CHUNKS];
     chunks[0] = (first_src, first_len);
     let mut count = 1;
     let mut cur = start + first_len;
     while cur < end && count < STACK_CHUNKS {
-        let va = VirtAddr::from(cur);
-        let src = page_table.user_byte_address(va, UserAccess::Read)?;
-        let step = (end - cur).min(PAGE_SIZE - va.page_offset());
-        chunks[count] = (src, step);
-        count += 1;
-        cur += step;
+        let vpn = VirtAddr::from(cur).floor();
+        let l0 = page_table.find_l0_table(vpn)?;
+        let mut idx = vpn.indexes()[2];
+        while cur < end && idx < 512 && count < STACK_CHUNKS {
+            let offset = cur & (PAGE_SIZE - 1);
+            let src = PageTable::resolve_leaf_pte(&mut l0[idx], offset, UserAccess::Read)?;
+            let step = (end - cur).min(PAGE_SIZE - offset);
+            chunks[count] = (src, step);
+            count += 1;
+            cur += step;
+            idx += 1;
+        }
     }
     if cur < end {
         let tail = translated_byte_buffer(token, cur as *const u8, end - cur, UserAccess::Read)?;
         for &(source, step) in &chunks[..count] {
             let (part, rest) = output.split_at_mut(step);
             // SAFETY: every page in the full range was validated for read access.
-            unsafe { core::ptr::copy_nonoverlapping(source, part.as_mut_ptr(), step) };
+            unsafe { crate::disk::fast_copy_bytes(source, part.as_mut_ptr(), step) };
             output = rest;
         }
         for (source, step) in tail {
             let (part, rest) = output.split_at_mut(step);
             // SAFETY: every page in the full range was validated for read access.
-            unsafe { core::ptr::copy_nonoverlapping(source, part.as_mut_ptr(), step) };
+            unsafe { crate::disk::fast_copy_bytes(source, part.as_mut_ptr(), step) };
             output = rest;
         }
         return Some(());
@@ -499,7 +550,7 @@ pub(crate) fn copy_from_user(token: usize, ptr: *const u8, mut output: &mut [u8]
     for &(source, step) in &chunks[..count] {
         let (part, rest) = output.split_at_mut(step);
         // SAFETY: every page in the full range was validated for read access.
-        unsafe { core::ptr::copy_nonoverlapping(source, part.as_mut_ptr(), step) };
+        unsafe { crate::disk::fast_copy_bytes(source, part.as_mut_ptr(), step) };
         output = rest;
     }
     Some(())
@@ -519,34 +570,61 @@ pub(crate) fn copy_to_user(token: usize, ptr: *mut u8, mut bytes: &[u8]) -> Opti
     let first_dst = page_table.user_byte_address(va, UserAccess::Write)?;
     if first_len == len {
         // SAFETY: single validated writable user page on this non-scheduling hart.
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), first_dst, len) };
+        #[cfg(feature = "disk-suite")]
+        unsafe {
+            crate::disk::fast_copy_bytes(bytes.as_ptr(), first_dst, len);
+        }
+        #[cfg(not(feature = "disk-suite"))]
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), first_dst, len);
+        }
         return Some(());
     }
-    const STACK_CHUNKS: usize = 16;
+    const STACK_CHUNKS: usize = 32;
     let mut chunks = [(core::ptr::null_mut::<u8>(), 0usize); STACK_CHUNKS];
     chunks[0] = (first_dst, first_len);
     let mut count = 1;
     let mut cur = start + first_len;
     while cur < end && count < STACK_CHUNKS {
-        let va = VirtAddr::from(cur);
-        let dst = page_table.user_byte_address(va, UserAccess::Write)?;
-        let step = (end - cur).min(PAGE_SIZE - va.page_offset());
-        chunks[count] = (dst, step);
-        count += 1;
-        cur += step;
+        let vpn = VirtAddr::from(cur).floor();
+        let l0 = page_table.find_l0_table(vpn)?;
+        let mut idx = vpn.indexes()[2];
+        while cur < end && idx < 512 && count < STACK_CHUNKS {
+            let offset = cur & (PAGE_SIZE - 1);
+            let dst = PageTable::resolve_leaf_pte(&mut l0[idx], offset, UserAccess::Write)?;
+            let step = (end - cur).min(PAGE_SIZE - offset);
+            chunks[count] = (dst, step);
+            count += 1;
+            cur += step;
+            idx += 1;
+        }
     }
     if cur < end {
         let tail = translated_byte_buffer(token, cur as *const u8, end - cur, UserAccess::Write)?;
         for &(address, length) in &chunks[..count] {
             let (part, remaining) = bytes.split_at(length);
             // SAFETY: every page in the full range was validated writable before the first store.
-            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), address, length) };
+            #[cfg(feature = "disk-suite")]
+            unsafe {
+                crate::disk::fast_copy_bytes(part.as_ptr(), address, length);
+            }
+            #[cfg(not(feature = "disk-suite"))]
+            unsafe {
+                core::ptr::copy_nonoverlapping(part.as_ptr(), address, length);
+            }
             bytes = remaining;
         }
         for (address, length) in tail {
             let (part, remaining) = bytes.split_at(length);
             // SAFETY: every page in the full range was validated writable before the first store.
-            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), address, length) };
+            #[cfg(feature = "disk-suite")]
+            unsafe {
+                crate::disk::fast_copy_bytes(part.as_ptr(), address, length);
+            }
+            #[cfg(not(feature = "disk-suite"))]
+            unsafe {
+                core::ptr::copy_nonoverlapping(part.as_ptr(), address, length);
+            }
             bytes = remaining;
         }
         return Some(());
@@ -554,8 +632,70 @@ pub(crate) fn copy_to_user(token: usize, ptr: *mut u8, mut bytes: &[u8]) -> Opti
     for &(address, length) in &chunks[..count] {
         let (part, remaining) = bytes.split_at(length);
         // SAFETY: every page in the full range was validated writable before the first store.
-        unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), address, length) };
+        #[cfg(feature = "disk-suite")]
+        unsafe {
+            crate::disk::fast_copy_bytes(part.as_ptr(), address, length);
+        }
+        #[cfg(not(feature = "disk-suite"))]
+        unsafe {
+            core::ptr::copy_nonoverlapping(part.as_ptr(), address, length);
+        }
         bytes = remaining;
+    }
+    Some(())
+}
+
+/// Zero `len` writable user bytes after validating every destination page.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn zero_user(token: usize, ptr: *mut u8, len: usize) -> Option<()> {
+    if len == 0 {
+        return Some(());
+    }
+    let start = ptr as usize;
+    let end = user_buffer_end(start, len)?;
+    let page_table = PageTable::from_token(token);
+    let va = VirtAddr::from(start);
+    let first_len = (end - start).min(PAGE_SIZE - va.page_offset());
+    let first_dst = page_table.user_byte_address(va, UserAccess::Write)?;
+    if first_len == len {
+        // SAFETY: single validated writable user page on this non-scheduling hart.
+        unsafe { crate::disk::fast_zero_bytes(first_dst, len) };
+        return Some(());
+    }
+    const STACK_CHUNKS: usize = 32;
+    let mut chunks = [(core::ptr::null_mut::<u8>(), 0usize); STACK_CHUNKS];
+    chunks[0] = (first_dst, first_len);
+    let mut count = 1;
+    let mut cur = start + first_len;
+    while cur < end && count < STACK_CHUNKS {
+        let vpn = VirtAddr::from(cur).floor();
+        let l0 = page_table.find_l0_table(vpn)?;
+        let mut idx = vpn.indexes()[2];
+        while cur < end && idx < 512 && count < STACK_CHUNKS {
+            let offset = cur & (PAGE_SIZE - 1);
+            let dst = PageTable::resolve_leaf_pte(&mut l0[idx], offset, UserAccess::Write)?;
+            let step = (end - cur).min(PAGE_SIZE - offset);
+            chunks[count] = (dst, step);
+            count += 1;
+            cur += step;
+            idx += 1;
+        }
+    }
+    if cur < end {
+        let tail = translated_byte_buffer(token, cur as *const u8, end - cur, UserAccess::Write)?;
+        for &(address, length) in &chunks[..count] {
+            // SAFETY: every page in the full range was validated writable before the first store.
+            unsafe { crate::disk::fast_zero_bytes(address, length) };
+        }
+        for (address, length) in tail {
+            // SAFETY: every page in the full range was validated writable before the first store.
+            unsafe { crate::disk::fast_zero_bytes(address, length) };
+        }
+        return Some(());
+    }
+    for &(address, length) in &chunks[..count] {
+        // SAFETY: every page in the full range was validated writable before the first store.
+        unsafe { crate::disk::fast_zero_bytes(address, length) };
     }
     Some(())
 }

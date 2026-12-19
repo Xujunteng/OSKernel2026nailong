@@ -177,7 +177,7 @@ unsafe fn enter(
         // PLV3 intervals as user CPU time and retain the last trap verbatim.
         if timed && !cfg!(feature = "la-nx-guard") {
             let mut elapsed = 0u64;
-            for _ in 0..32 {
+            for _ in 0..512 {
                 if context.plv != 3
                     || (context.estat >> 16) & 63 != 11
                     || context.estat & super::timer::IRQ != 0

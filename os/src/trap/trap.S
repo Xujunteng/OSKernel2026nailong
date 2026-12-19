@@ -117,8 +117,11 @@ __alltraps:
     mv t0, a0
     mv a0, s1
     beqz t0, .Lswitch_root
-    # A successful copyout might have modified executable user bytes.
+    # Skip fence.i unless a copyout modified an executable user page (t0 == 2).
+    li t1, 1
+    beq t0, t1, .Lskip_fence_i
     fence.i
+.Lskip_fence_i:
     ld t0, 72*8(sp)
     addi t0, t0, -1
     sd t0, 72*8(sp)

@@ -67,6 +67,11 @@ fn resident(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
     }
 }
 
+#[inline]
+fn resident_any(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
+    resident(ptr, len, write).or_else(|| suite_vm::resident_slice(ptr, len, write))
+}
+
 const SIGCHLD: usize = 17;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
@@ -1700,18 +1705,47 @@ pub(super) fn run(
                         // statx(fd, "", AT_EMPTY_PATH, mask, buf). Ordinary
                         // paths, unknown flags and reserved masks go to VFS.
                         291 => {
-                            if resident(ctx.regs[5], 1, false)?.read() != 0 {
+                            if resident_any(ctx.regs[5], 1, false)?.read() != 0 {
                                 return None;
                             }
-                            let out = resident(ctx.regs[8], 256, true)?;
+                            let out = resident_any(ctx.regs[8], 256, true)?;
                             let bytes = fs.descriptors.resident_statx(
                                 ctx.regs[4],
                                 ctx.regs[6],
                                 ctx.regs[7],
                             )?;
-                            out.cast::<[u8; 256]>().write(bytes);
+                            crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 256);
                             Some(0)
                         }
+                        79 if ctx.regs[7] == 0x1000 => {
+                            if resident_any(ctx.regs[5], 1, false)?.read() != 0 {
+                                return None;
+                            }
+                            let out = resident_any(ctx.regs[6], 128, true)?;
+                            let bytes = fs.descriptors.resident_stat(ctx.regs[4])?;
+                            crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128);
+                            Some(0)
+                        }
+                        80 => {
+                            let out = resident_any(ctx.regs[5], 128, true)?;
+                            let bytes = fs.descriptors.resident_stat(ctx.regs[4])?;
+                            crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128);
+                            Some(0)
+                        }
+                        62 => match fs.descriptors.try_ram_lseek(
+                            ctx.regs[4],
+                            ctx.regs[5] as i64,
+                            ctx.regs[6],
+                        ) {
+                            Ok(Some(pos)) => Some(pos),
+                            Err(e) => Some(e as usize),
+                            Ok(None) => None,
+                        },
+                        82 | 83 => match fs.descriptors.try_ram_sync(ctx.regs[4]) {
+                            Ok(Some(v)) => Some(v),
+                            Err(e) => Some(e as usize),
+                            Ok(None) => None,
+                        },
                         169 if ctx.regs[5] == 0 && ctx.regs[4] != 0 => {
                             resident(ctx.regs[4], 16, true)?;
                             Some(crate::linux_time_abi::gettimeofday(
@@ -1721,32 +1755,88 @@ pub(super) fn run(
                             ) as usize)
                         }
                         113 => {
-                            let out = resident(ctx.regs[5], 16, true)?;
+                            let out = resident_any(ctx.regs[5], 16, true)?;
                             let ns = clock::sample(ctx.regs[4] as i32, hz)?;
-                            out.cast::<[u8; 16]>().write(clock::timespec(ns));
+                            out.cast::<[u8; 16]>().write_unaligned(clock::timespec(ns));
                             Some(0)
                         }
-                        call @ (63 | 64) => {
+                        call @ (63 | 64 | 67 | 68) => {
                             let [fd, ptr, len] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
-                            let write = call == 64;
-                            // Use the same nonblocking RAM write as the full
-                            // path. A miss has no side effects. Leave device
-                            // I/O, mappings and fault handling to their owners.
-                            if write
-                                && len <= PAGE_SIZE
-                                && suite_vm::independent_ram_buffer(ptr, len)
+                            let write = matches!(call, 64 | 68);
+                            let off = (call >= 67).then_some(ctx.regs[7] as i64);
+                            if len != 0
+                                && let Some(raw_ptr) = resident_any(ptr, len, !write)
                             {
-                                match fs.descriptors.try_ram_write::<UserMemory>(fd, ptr, len) {
+                                let res = if write {
+                                    fs.descriptors.try_ram_write_raw(
+                                        fd,
+                                        raw_ptr.cast_const(),
+                                        len,
+                                        off,
+                                        limits.fsize.soft,
+                                        super::vfs_realtime,
+                                    )
+                                } else {
+                                    fs.descriptors.try_ram_read_raw(
+                                        fd,
+                                        raw_ptr,
+                                        len,
+                                        off,
+                                        super::vfs_realtime,
+                                    )
+                                };
+                                match res {
                                     Ok(Some(n)) => return Some(n),
                                     Err(e) => return Some(e as usize),
                                     Ok(None) => {}
                                 }
                             }
-                            let data = resident(ptr, len, !write)?;
-                            let buf = core::slice::from_raw_parts_mut(data, len);
-                            fs.descriptors
-                                .resident_device_io(fd, buf, write)
-                                .then_some(len)
+                            if matches!(call, 63 | 64) {
+                                let data = resident(ptr, len, !write)?;
+                                let buf = core::slice::from_raw_parts_mut(data, len);
+                                return fs
+                                    .descriptors
+                                    .resident_device_io(fd, buf, write)
+                                    .then_some(len);
+                            }
+                            None
+                        }
+                        call @ (65 | 66 | 69 | 70) => {
+                            const MAX_INLINE_IOV: usize = 8;
+                            let [fd, ptr, vectors] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
+                            if vectors == 0 || vectors > MAX_INLINE_IOV {
+                                return None;
+                            }
+                            let write = matches!(call, 66 | 70);
+                            let off = (call >= 69).then_some(ctx.regs[7] as i64);
+                            let iov_ptr = resident_any(ptr, vectors * 16, false)?;
+                            let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_IOV];
+                            let mut count = 0usize;
+                            for i in 0..vectors {
+                                let entry = core::slice::from_raw_parts(iov_ptr.add(i * 16), 16);
+                                let base = usize::from_le_bytes(entry[..8].try_into().unwrap());
+                                let part = usize::from_le_bytes(entry[8..16].try_into().unwrap());
+                                if part > isize::MAX as usize {
+                                    return Some(-22isize as usize);
+                                }
+                                if part != 0 {
+                                    let raw_ptr = resident_any(base, part, !write)?;
+                                    slices[count] = (raw_ptr, part);
+                                    count += 1;
+                                }
+                            }
+                            match fs.descriptors.try_ram_vector_raw(
+                                fd,
+                                &slices[..count],
+                                write,
+                                off,
+                                limits.fsize.soft,
+                                super::vfs_realtime,
+                            ) {
+                                Ok(Some(n)) => Some(n),
+                                Err(e) => Some(e as usize),
+                                Ok(None) => None,
+                            }
                         }
                         _ => None,
                     }
@@ -2302,11 +2392,41 @@ pub(super) fn run(
                 }
                 _ => {
                     let task_tid = task.id.pid;
-                    if id == 64 {
-                        match fs
-                            .descriptors
-                            .try_ram_write::<UserMemory>(args[0], args[1], args[2])
-                        {
+                    if matches!(id, 62 | 63 | 64 | 67 | 68 | 82 | 83) {
+                        let fast = match id {
+                            62 => fs.descriptors.try_ram_lseek(args[0], args[1] as i64, args[2]),
+                            63 => fs.descriptors.try_ram_read_at::<UserMemory>(
+                                args[0],
+                                args[1],
+                                args[2],
+                                None,
+                                super::vfs_realtime,
+                            ),
+                            64 => fs.descriptors.try_ram_write_at::<UserMemory>(
+                                args[0],
+                                args[1],
+                                args[2],
+                                None,
+                                super::vfs_realtime,
+                            ),
+                            67 => fs.descriptors.try_ram_read_at::<UserMemory>(
+                                args[0],
+                                args[1],
+                                args[2],
+                                Some(args[3] as i64),
+                                super::vfs_realtime,
+                            ),
+                            68 => fs.descriptors.try_ram_write_at::<UserMemory>(
+                                args[0],
+                                args[1],
+                                args[2],
+                                Some(args[3] as i64),
+                                super::vfs_realtime,
+                            ),
+                            82 | 83 => fs.descriptors.try_ram_sync(args[0]),
+                            _ => Ok(None),
+                        };
+                        match fast {
                             Ok(Some(n)) => {
                                 task.complete_syscall(n as isize);
                                 continue;

@@ -45,33 +45,50 @@ pub(super) fn prepare(cx: &mut TrapContext, user: usize) -> Option<usize> {
     Some((8usize << 60) | ((shadow as usize) >> 12))
 }
 
-fn resident(token: usize, ptr: usize, len: usize, access: UserAccess) -> bool {
-    len <= crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE
-        && mm::resident_user_buffer(token, ptr, len, access)
-}
-
 // All calls must finish synchronously. A miss must have no visible
 // effects: the original ecall is retried on the full kernel stack.
-fn attempt(regs: &[usize; 32]) -> Option<usize> {
+// Returns `Some((retval, wrote_exec))` where `wrote_exec` indicates whether
+// any executable user page was written (requiring `fence.i`).
+fn attempt(regs: &[usize; 32]) -> Option<(usize, bool)> {
     let args = regs[10..16].try_into().unwrap();
-    let [a, b, c, _, _, _] = args;
+    let [a, b, c, d, e, _] = args;
     match regs[17] {
-        64 => crate::disk::resident_write(a, b, c),
+        62 => crate::disk::resident_lseek(a, b as i64, c),
+        63 => crate::disk::resident_ram_rw(a, b, c, None, false),
+        64 => crate::disk::resident_ram_rw(a, b, c, None, true),
+        65 => crate::disk::resident_ram_iov(a, b, c, None, false),
+        66 => crate::disk::resident_ram_iov(a, b, c, None, true),
+        67 => crate::disk::resident_ram_rw(a, b, c, Some(d as i64), false),
+        68 => crate::disk::resident_ram_rw(a, b, c, Some(d as i64), true),
+        69 => crate::disk::resident_ram_iov(a, b, c, Some(d as i64), false),
+        70 => crate::disk::resident_ram_iov(a, b, c, Some(d as i64), true),
         72 => crate::disk::resident_select(args),
+        79 if d == 0x1000 => crate::disk::resident_stat(a, Some(b), c),
+        80 => crate::disk::resident_stat(a, None, b),
+        82 | 83 => crate::disk::resident_sync(a),
+        291 => crate::disk::resident_statx(a, b, c, d, e),
         113 if matches!(a as i32, 1 | 4 | 7) => {
-            if !resident(crate::task::current_user_token(), b, 16, UserAccess::Write) {
-                return None;
-            }
-            Some(crate::task::disk_suite::clock::read(a as i32, false, b) as usize)
+            let (_, is_exec) =
+                mm::resident_user_slice(crate::task::current_user_token(), b, 16, UserAccess::Write)?;
+            Some((
+                crate::task::disk_suite::clock::read(a as i32, false, b) as usize,
+                is_exec,
+            ))
         }
         134 if a != 14 => {
             let token = crate::task::current_user_token();
-            if (b != 0 && !resident(token, b, 32, UserAccess::Read))
-                || (c != 0 && !resident(token, c, 32, UserAccess::Write))
-            {
+            if b != 0 && mm::resident_user_slice(token, b, 32, UserAccess::Read).is_none() {
                 return None;
             }
-            Some(crate::task::disk_suite::signals::sigaction(args) as usize)
+            let wrote_exec = if c != 0 {
+                mm::resident_user_slice(token, c, 32, UserAccess::Write)?.1
+            } else {
+                false
+            };
+            Some((
+                crate::task::disk_suite::signals::sigaction(args) as usize,
+                wrote_exec,
+            ))
         }
         _ => None,
     }
@@ -81,9 +98,9 @@ extern "C" fn handle(cx: &mut TrapContext) -> usize {
     super::set_kernel_trap_entry();
     let result = attempt(&cx.x);
     super::set_user_trap_entry();
-    if let Some(value) = result {
+    if let Some((value, wrote_exec)) = result {
         cx.x[10] = value;
-        1
+        if wrote_exec { 2 } else { 1 }
     } else {
         0
     }
