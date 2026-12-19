@@ -95,10 +95,10 @@ fn attempt(regs: &[usize; 32], now_ticks: usize) -> Option<(usize, bool)> {
 }
 
 extern "C" fn handle(cx: &mut TrapContext, now_ticks: usize) -> usize {
-    super::set_kernel_trap_entry();
-    let result = attempt(&cx.x, now_ticks);
-    super::set_user_trap_entry();
-    if let Some((value, wrote_exec)) = result {
+    // Interrupts are masked and all user pointers are validated before access,
+    // so stvec remains at TRAMPOLINE across resident hits (avoiding two csrw
+    // stvec EXIT_TBs per syscall). Misses restore trap_from_kernel in trap_handler.
+    if let Some((value, wrote_exec)) = attempt(&cx.x, now_ticks) {
         cx.x[10] = value;
         if wrote_exec { 2 } else { 1 }
     } else {

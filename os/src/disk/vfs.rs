@@ -89,6 +89,37 @@ mod permissions;
 #[path = "vfs/ram.rs"]
 mod ram;
 pub(crate) use ram::{fast_copy_bytes, fast_zero_bytes};
+
+/// Batch-scoped cache for a regular RAM file descriptor during a single
+/// non-blocking resident/inline syscall batch (no fd/mount/mmap/notify edits).
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+#[derive(Clone, Copy)]
+pub(crate) struct FastRamFd {
+    fd: usize,
+    slot: usize,
+    node_index: usize,
+    inode: u32,
+    mount_root: u32,
+    mount_limit: Option<usize>,
+    can_read: bool,
+    can_write: bool,
+    atime_mode: u8,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+impl FastRamFd {
+    pub(crate) const EMPTY: Self = Self {
+        fd: usize::MAX,
+        slot: 0,
+        node_index: 0,
+        inode: 0,
+        mount_root: 0,
+        mount_limit: None,
+        can_read: false,
+        can_write: false,
+        atime_mode: 0,
+    };
+}
 #[path = "vfs/record_lock.rs"]
 mod record_lock;
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -5472,12 +5503,81 @@ impl FileState {
     /// Direct unmapped RAM read into a pre-validated, resident, contiguous
     /// physical user buffer `dst..dst+len` (skipping a second page-table walk).
     ///
-    /// # Safety
-    /// Caller must ensure `dst..dst+len` is a valid, resident, writable,
-    /// non-file-aliased user buffer while guest execution is stopped.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
-    pub(crate) unsafe fn try_ram_read_raw(
+    fn populate_fast_ram_fd(&self, cache: &mut FastRamFd, fd: usize) -> Result<bool> {
+        let slot = self.fd(fd)?.slot();
+        let file = *self.files[slot].as_ref().expect("open description");
+        if file.flags & O_PATH != 0 || file.device.is_some() || !file.regular_seek {
+            return Ok(false);
+        }
+        let Object::Node(inode) = file.object else {
+            return Ok(false);
+        };
+        if inode < FIRST_INODE {
+            return Ok(false);
+        }
+        let node = self.ram.borrow().inspect_fast_node(inode)?;
+        let no_notify = !self.is_cgroup(inode)
+            && !self.inotifies.has_watches()
+            && !self.fanotifies.guards_access()
+            && !self.dnotifies.has_watches();
+        let access = file.flags & 3;
+        let can_read = no_notify && node.can_read && access != 1;
+        let tmpfs_writable = self.check_tmpfs_writable(inode).is_ok();
+        let can_write = no_notify
+            && node.can_write
+            && access != 0
+            && file.flags & O_APPEND == 0
+            && self.check_mount_write(file.mount).is_ok()
+            && tmpfs_writable;
+        let atime_mode = if !can_read || file.flags & O_NOATIME != 0 || node.noatime || !tmpfs_writable
+        {
+            0
+        } else {
+            let flags = self.mount_flags(file.mount);
+            if flags & (mount::MS_NOATIME | mount::MS_RDONLY) != 0 {
+                0
+            } else if flags & mount::MS_RELATIME != 0 {
+                2
+            } else {
+                1
+            }
+        };
+        *cache = FastRamFd {
+            fd,
+            slot,
+            node_index: node.index,
+            inode,
+            mount_root: node.mount_root,
+            mount_limit: node.mount_limit,
+            can_read,
+            can_write,
+            atime_mode,
+        };
+        Ok(true)
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    #[inline]
+    fn ensure_fast_ram_fd(&self, cache: &mut FastRamFd, fd: usize) -> Result<bool> {
+        if cache.fd == fd {
+            return Ok(true);
+        }
+        self.populate_fast_ram_fd(cache, fd)
+    }
+
+    /// Direct unmapped RAM read into a pre-validated, resident, contiguous
+    /// physical user buffer `dst..dst+len` using a batch-scoped `FastRamFd` cache.
+    ///
+    /// # Safety
+    /// Caller must ensure `cache` was cleared at batch entry with no intervening
+    /// fd/mount/mmap/notify/flag mutations, and `dst..dst+len` is a valid,
+    /// resident, writable, non-aliased user buffer while guest execution is stopped.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    #[inline]
+    pub(crate) unsafe fn fast_ram_read_raw(
         &mut self,
+        cache: &mut FastRamFd,
         fd: usize,
         dst: *mut u8,
         len: usize,
@@ -5487,48 +5587,27 @@ impl FileState {
         if offset.is_some_and(|v| v < 0) {
             return Err(EINVAL);
         }
-        let slot = self.fd(fd)?.slot();
-        let file = *self.files[slot].as_ref().expect("open description");
-        let Object::Node(inode) = file.object else {
-            return Ok(None);
-        };
-        if !file.regular_seek
-            || inode < FIRST_INODE
-            || file.device.is_some()
-            || file.flags & O_PATH != 0
-            || file.flags & 3 == 1
-            || len > MAX_RW_COUNT
-            || self.is_cgroup(inode)
-            || self.inotifies.has_watches()
-            || self.fanotifies.guards_access()
-            || self.dnotifies.has_watches()
-        {
+        if !self.ensure_fast_ram_fd(cache, fd)? || !cache.can_read || len > MAX_RW_COUNT {
             return Ok(None);
         }
         if len == 0 {
             return Ok(Some(0));
         }
+        let slot = cache.slot;
         let position = match offset {
             Some(v) => v as u64,
-            None => file.offset,
+            None => self.files[slot].as_ref().expect("open description").offset,
         };
-        let atime = if file.flags & O_NOATIME != 0 {
-            None
-        } else {
-            let flags = self.mount_flags(file.mount);
-            if flags & (mount::MS_NOATIME | mount::MS_RDONLY) != 0
-                || self.check_tmpfs_writable(inode).is_err()
-            {
-                None
-            } else {
-                timestamp().map(|now| (now, flags & mount::MS_RELATIME != 0))
-            }
+        let atime = match cache.atime_mode {
+            0 => None,
+            1 => timestamp().map(|now| (now, false)),
+            _ => timestamp().map(|now| (now, true)),
         };
-        // SAFETY: caller validated `dst..dst+len` as resident, writable, non-aliased.
-        let Some(moved) =
-            (unsafe { self.ram.borrow_mut().read_raw_atime(inode, position, dst, len, atime)? })
-        else {
-            return Ok(None);
+        // SAFETY: `cache` is valid for this batch and `dst..dst+len` is validated writable.
+        let moved = unsafe {
+            self.ram
+                .borrow_mut()
+                .read_raw_fast(cache.node_index, position, dst, len, atime)?
         };
         if offset.is_none() && moved != 0 {
             self.files[slot].as_mut().unwrap().offset = position + moved as u64;
@@ -5537,14 +5616,18 @@ impl FileState {
     }
 
     /// Direct unmapped RAM write from a pre-validated, resident, contiguous
-    /// physical user buffer `src..src+len` (skipping a second page-table walk).
+    /// physical user buffer `src..src+len` using a batch-scoped `FastRamFd` cache.
     ///
     /// # Safety
-    /// Caller must ensure `src..src+len` is a valid, resident, readable,
-    /// non-file-aliased user buffer while guest execution is stopped.
+    /// Caller must ensure `cache` was cleared at batch entry with no intervening
+    /// fd/mount/mmap/notify/flag mutations, and `src..src+len` is a valid,
+    /// resident, readable, non-aliased user buffer while guest execution is stopped.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
-    pub(crate) unsafe fn try_ram_write_raw(
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn fast_ram_write_raw(
         &mut self,
+        cache: &mut FastRamFd,
         fd: usize,
         src: *const u8,
         len: usize,
@@ -5555,57 +5638,47 @@ impl FileState {
         if offset.is_some_and(|v| v < 0) {
             return Err(EINVAL);
         }
-        let slot = self.fd(fd)?.slot();
-        let file = self.files[slot].as_ref().expect("open description");
-        let Object::Node(inode) = file.object else {
-            return Ok(None);
-        };
-        if !file.regular_seek
-            || inode < FIRST_INODE
-            || file.device.is_some()
-            || file.flags & (O_PATH | O_APPEND) != 0
-            || file.flags & 3 == 0
-            || len == 0
-            || len > MAX_RW_COUNT
-            || self.is_cgroup(inode)
-            || self.inotifies.has_watches()
-            || self.fanotifies.guards_access()
-            || self.dnotifies.has_watches()
+        if !self.ensure_fast_ram_fd(cache, fd)? || !cache.can_write || len == 0 || len > MAX_RW_COUNT
         {
             return Ok(None);
         }
+        let slot = cache.slot;
         let position = match offset {
             Some(v) => v as u64,
-            None => file.offset,
+            None => self.files[slot].as_ref().expect("open description").offset,
         };
         if len as u64 > (fsize_limit as u64).saturating_sub(position) {
             return Ok(None);
         }
-        self.check_mount_write(file.mount)?;
-        self.check_tmpfs_writable(inode)?;
-        let mut ram = self.ram.borrow_mut();
-        // SAFETY: caller validated `src..src+len` as resident, readable, non-aliased.
-        let Some(moved) = (unsafe { ram.write_raw(inode, position, src, len)? }) else {
-            return Ok(None);
+        // SAFETY: `cache` is valid for this batch and `src..src+len` is validated readable.
+        let moved = unsafe {
+            self.ram.borrow_mut().write_raw_fast(
+                cache.node_index,
+                cache.inode,
+                cache.mount_root,
+                cache.mount_limit,
+                position,
+                src,
+                len,
+                timestamp(),
+            )?
         };
-        if moved != 0 {
-            ram.touch_times(inode, true, true, timestamp());
-            if offset.is_none() {
-                self.files[slot].as_mut().unwrap().offset = position + moved as u64;
-            }
+        if offset.is_none() && moved != 0 {
+            self.files[slot].as_mut().unwrap().offset = position + moved as u64;
         }
         Ok(Some(moved))
     }
 
-    /// Direct unmapped RAM vector I/O over pre-validated resident physical slices.
+    /// Direct unmapped RAM vector I/O over pre-validated resident physical slices
+    /// using a batch-scoped `FastRamFd` cache.
     ///
     /// # Safety
-    /// Each `(ptr, len)` slice must be a valid, resident, non-aliased user buffer
-    /// with the required read/write permission while guest execution is stopped.
+    /// Same preconditions as `fast_ram_read_raw` / `fast_ram_write_raw` for all slices.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn try_ram_vector_raw(
+    pub(crate) unsafe fn fast_ram_vector_raw(
         &mut self,
+        cache: &mut FastRamFd,
         fd: usize,
         slices: &[(*mut u8, usize)],
         write: bool,
@@ -5616,22 +5689,10 @@ impl FileState {
         if offset.is_some_and(|v| v < 0) {
             return Err(EINVAL);
         }
-        let slot = self.fd(fd)?.slot();
-        let file = *self.files[slot].as_ref().expect("open description");
-        let Object::Node(inode) = file.object else {
+        if !self.ensure_fast_ram_fd(cache, fd)? {
             return Ok(None);
-        };
-        if !file.regular_seek
-            || inode < FIRST_INODE
-            || file.device.is_some()
-            || file.flags & O_PATH != 0
-            || (write && (file.flags & O_APPEND != 0 || file.flags & 3 == 0))
-            || (!write && file.flags & 3 == 1)
-            || self.is_cgroup(inode)
-            || self.inotifies.has_watches()
-            || self.fanotifies.guards_access()
-            || self.dnotifies.has_watches()
-        {
+        }
+        if (write && !cache.can_write) || (!write && !cache.can_read) {
             return Ok(None);
         }
         let mut total_req = 0usize;
@@ -5647,73 +5708,143 @@ impl FileState {
         if total_req == 0 {
             return Ok(Some(0));
         }
+        let slot = cache.slot;
         let base_pos = match offset {
             Some(v) => v as u64,
-            None => file.offset,
+            None => self.files[slot].as_ref().expect("open description").offset,
         };
         if write {
             if total_req as u64 > (fsize_limit as u64).saturating_sub(base_pos) {
                 return Ok(None);
             }
-            self.check_mount_write(file.mount)?;
-            self.check_tmpfs_writable(inode)?;
-            let mut ram = self.ram.borrow_mut();
-            let mut done = 0usize;
-            for &(ptr, len) in slices {
-                if len == 0 {
-                    continue;
-                }
-                // SAFETY: caller pre-validated each slice as readable and resident.
-                match unsafe { ram.write_raw(inode, base_pos + done as u64, ptr.cast_const(), len) }
-                {
-                    Ok(Some(n)) => {
-                        done += n;
-                        if n < len {
-                            break;
-                        }
-                    }
-                    Ok(None) if done == 0 => return Ok(None),
-                    Ok(None) => break,
-                    Err(e) if done == 0 => return Err(e),
-                    Err(_) => break,
-                }
-            }
-            if done != 0 {
-                ram.touch_times(inode, true, true, timestamp());
-                if offset.is_none() {
-                    self.files[slot].as_mut().unwrap().offset = base_pos + done as u64;
-                }
+            // SAFETY: `cache` is valid for this batch and all slices are validated readable.
+            let done = unsafe {
+                self.ram.borrow_mut().write_slices_fast(
+                    cache.node_index,
+                    cache.inode,
+                    cache.mount_root,
+                    cache.mount_limit,
+                    base_pos,
+                    slices,
+                    timestamp(),
+                )?
+            };
+            if offset.is_none() && done != 0 {
+                self.files[slot].as_mut().unwrap().offset = base_pos + done as u64;
             }
             Ok(Some(done))
         } else {
-            let mut done = 0usize;
-            {
-                let ram = self.ram.borrow();
-                for &(ptr, len) in slices {
-                    if len == 0 {
-                        continue;
-                    }
-                    // SAFETY: caller pre-validated each slice as writable and resident.
-                    match unsafe { ram.read_raw(inode, base_pos + done as u64, ptr, len) } {
-                        Ok(Some(n)) => {
-                            done += n;
-                            if n < len {
-                                break;
-                            }
-                        }
-                        Ok(None) if done == 0 => return Ok(None),
-                        Ok(None) => break,
-                        Err(e) if done == 0 => return Err(e),
-                        Err(_) => break,
-                    }
-                }
-            }
-            self.file_accessed_at(file, inode, false, timestamp);
+            let atime = match cache.atime_mode {
+                0 => None,
+                1 => timestamp().map(|now| (now, false)),
+                _ => timestamp().map(|now| (now, true)),
+            };
+            // SAFETY: `cache` is valid for this batch and all slices are validated writable.
+            let done = unsafe {
+                self.ram
+                    .borrow_mut()
+                    .read_slices_fast(cache.node_index, base_pos, slices, atime)?
+            };
             if offset.is_none() && done != 0 {
                 self.files[slot].as_mut().unwrap().offset = base_pos + done as u64;
             }
             Ok(Some(done))
         }
+    }
+
+    /// Batch-cached `lseek` for regular RAM files without borrowing the block device.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    #[inline]
+    pub(crate) fn fast_ram_lseek(
+        &mut self,
+        cache: &mut FastRamFd,
+        fd: usize,
+        delta: i64,
+        whence: usize,
+    ) -> Result<Option<usize>> {
+        if whence > 2 {
+            return Ok(None);
+        }
+        if !self.ensure_fast_ram_fd(cache, fd)? {
+            return Ok(None);
+        }
+        let slot = cache.slot;
+        let offset = match whence {
+            0 => {
+                if delta < 0 {
+                    return Err(EINVAL);
+                }
+                delta as u64
+            }
+            1 => self.files[slot]
+                .as_ref()
+                .expect("open description")
+                .offset
+                .checked_add_signed(delta)
+                .filter(|&value| value <= i64::MAX as u64)
+                .ok_or(EINVAL)?,
+            _ => (self.ram.borrow().node_size_fast(cache.node_index) as u64)
+                .checked_add_signed(delta)
+                .filter(|&value| value <= i64::MAX as u64)
+                .ok_or(EINVAL)?,
+        };
+        self.files[slot].as_mut().expect("open description").offset = offset;
+        Ok(Some(offset as usize))
+    }
+
+    /// Batch-cached `fsync`/`fdatasync` for regular RAM files.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
+    #[inline]
+    pub(crate) fn fast_ram_sync(&mut self, cache: &mut FastRamFd, fd: usize) -> Result<Option<usize>> {
+        if cache.fd == fd {
+            return Ok(Some(0));
+        }
+        self.try_ram_sync(fd)
+    }
+
+    #[cfg(test)]
+    pub(crate) unsafe fn try_ram_read_raw(
+        &mut self,
+        fd: usize,
+        dst: *mut u8,
+        len: usize,
+        offset: Option<i64>,
+        timestamp: impl FnOnce() -> Option<(i64, u32)>,
+    ) -> Result<Option<usize>> {
+        let mut cache = FastRamFd::EMPTY;
+        // SAFETY: caller upholds `fast_ram_read_raw` buffer contract.
+        unsafe { self.fast_ram_read_raw(&mut cache, fd, dst, len, offset, timestamp) }
+    }
+
+    #[cfg(test)]
+    pub(crate) unsafe fn try_ram_write_raw(
+        &mut self,
+        fd: usize,
+        src: *const u8,
+        len: usize,
+        offset: Option<i64>,
+        fsize_limit: usize,
+        timestamp: impl FnOnce() -> Option<(i64, u32)>,
+    ) -> Result<Option<usize>> {
+        let mut cache = FastRamFd::EMPTY;
+        // SAFETY: caller upholds `fast_ram_write_raw` buffer contract.
+        unsafe { self.fast_ram_write_raw(&mut cache, fd, src, len, offset, fsize_limit, timestamp) }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn try_ram_vector_raw(
+        &mut self,
+        fd: usize,
+        slices: &[(*mut u8, usize)],
+        write: bool,
+        offset: Option<i64>,
+        fsize_limit: usize,
+        timestamp: impl FnOnce() -> Option<(i64, u32)>,
+    ) -> Result<Option<usize>> {
+        let mut cache = FastRamFd::EMPTY;
+        // SAFETY: caller upholds `fast_ram_vector_raw` buffer contract.
+        unsafe { self.fast_ram_vector_raw(&mut cache, fd, slices, write, offset, fsize_limit, timestamp) }
     }
 
     /// Fast `lseek` for regular RAM files without borrowing the block device.
@@ -5724,31 +5855,8 @@ impl FileState {
         delta: i64,
         whence: usize,
     ) -> Result<Option<usize>> {
-        if whence > 2 {
-            return Ok(None);
-        }
-        let slot = self.fd(fd)?.slot();
-        let file = self.files[slot].as_ref().expect("open description");
-        if file.flags & O_PATH != 0 || file.device.is_some() || !file.regular_seek {
-            return Ok(None);
-        }
-        let Object::Node(inode) = file.object else {
-            return Ok(None);
-        };
-        if inode < FIRST_INODE {
-            return Ok(None);
-        }
-        let base = match whence {
-            0 => 0,
-            1 => file.offset,
-            _ => self.ram.borrow().regular_size(inode)?,
-        };
-        let offset = base
-            .checked_add_signed(delta)
-            .filter(|&value| value <= i64::MAX as u64)
-            .ok_or(EINVAL)?;
-        self.files[slot].as_mut().expect("open description").offset = offset;
-        Ok(Some(offset as usize))
+        let mut cache = FastRamFd::EMPTY;
+        self.fast_ram_lseek(&mut cache, fd, delta, whence)
     }
 
     /// Fast `fsync`/`fdatasync` for regular RAM files.

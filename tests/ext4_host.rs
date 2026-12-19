@@ -13519,4 +13519,35 @@ fn ram_fast_raw_vector_lseek_sync_stat_and_deferred_partial_zeroing() {
         unsafe { f.try_ram_write_raw(fd, payload.as_ptr(), 1024, Some(0), 512, || None) },
         Ok(None)
     );
+
+    // Batch-cached FastRamFd across repeated seek/write/read/vector/sync & fd switch.
+    let mut cache = vfs::FastRamFd::EMPTY;
+    assert_eq!(f.fast_ram_lseek(&mut cache, fd, 0, 0), Ok(Some(0)));
+    assert_eq!(
+        unsafe { f.fast_ram_write_raw(&mut cache, fd, payload.as_ptr(), 1024, None, usize::MAX, || Some((2000, 1))) },
+        Ok(Some(1024))
+    );
+    assert_eq!(f.fast_ram_lseek(&mut cache, fd, 0, 1), Ok(Some(1024)));
+    assert_eq!(f.fast_ram_lseek(&mut cache, fd, 0, 0), Ok(Some(0)));
+    let mut back = [0u8; 1024];
+    assert_eq!(
+        unsafe { f.fast_ram_read_raw(&mut cache, fd, back.as_mut_ptr(), 1024, None, || Some((2001, 2))) },
+        Ok(Some(1024))
+    );
+    assert_eq!(back, payload);
+    assert_eq!(f.fast_ram_sync(&mut cache, fd), Ok(Some(0)));
+
+    // Open second file O_RDONLY: seek & read hit fast path, write must fall back.
+    let ro_fd = f.syscall::<HostUser, _>(&mut fs, 56, [cwd, 0, 0, 0, 0, 0]) as usize;
+    assert_eq!(f.fast_ram_lseek(&mut cache, ro_fd, 0, 0), Ok(Some(0)));
+    let mut ro_buf = [0u8; 64];
+    assert_eq!(
+        unsafe { f.fast_ram_read_raw(&mut cache, ro_fd, ro_buf.as_mut_ptr(), 64, None, || Some((2002, 3))) },
+        Ok(Some(64))
+    );
+    assert_eq!(&ro_buf[..], &payload[..64]);
+    assert_eq!(
+        unsafe { f.fast_ram_write_raw(&mut cache, ro_fd, payload.as_ptr(), 64, None, usize::MAX, || Some((2003, 4))) },
+        Ok(None)
+    );
 }

@@ -1681,7 +1681,7 @@ pub(super) fn resident_slice(va: usize, len: usize, write: bool) -> Option<*mut 
         let base = match vm.pages[task].slots[index] {
             Backing::Anon(id) if !write || vm.refs.users(id) == 1 => vm.refs.anon_data(id),
             Backing::Shared(id) | Backing::Shm(id, _) => data(id),
-            Backing::Zero if !write => ZERO.0.as_ptr().cast_mut(),
+            Backing::Zero | Backing::Empty if !write => ZERO.0.as_ptr().cast_mut(),
             _ => return None,
         };
         // SAFETY: `offset + len <= PAGE`, and `base` points to a pinned live frame.

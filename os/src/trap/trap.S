@@ -90,11 +90,8 @@ __alltraps:
     sd x29, 29*8(sp)
     sd x30, 30*8(sp)
     sd x31, 31*8(sp)
-    csrr t1, sepc
-    sd t1, 33*8(sp)
-    csrr t2, sscratch
-    sd t2, 2*8(sp)
     # Rust runs on the sole hart's S-only stack with interrupts masked.
+    # sepc and sscratch (user_sp) stay live across resident hits.
     # s0 and s1 are callee-saved. The real entry tick survives a miss.
     mv s0, sp
     mv s1, a0
@@ -117,7 +114,7 @@ __alltraps:
     ld t0, 72*8(sp)
     addi t0, t0, -1
     sd t0, 72*8(sp)
-    ld t1, 33*8(sp)
+    csrr t1, sepc
     addi t1, t1, 4
     csrw sepc, t1
     ld t0, 73*8(sp)
@@ -125,7 +122,6 @@ __alltraps:
     sub t1, t1, a0
     add t0, t0, t1
     sd t0, 73*8(sp)
-    csrw sscratch, sp
     # Restore only caller-saved GP regs + s0/s1 + user sp (sstatus unchanged!).
     ld x1, 1*8(sp)
     ld x5, 5*8(sp)
@@ -145,10 +141,10 @@ __alltraps:
     ld x29, 29*8(sp)
     ld x30, 30*8(sp)
     ld x31, 31*8(sp)
-    ld sp, 2*8(sp)
+    csrrw sp, sscratch, sp
     sret
 .Lresident_miss:
-    # Complete saving callee-saved GP regs and sstatus before full trap entry.
+    # Complete saving callee-saved GP regs and CSRs before full trap entry.
     sd x3, 3*8(sp)
     sd x4, 4*8(sp)
     .set n, 18
@@ -157,7 +153,11 @@ __alltraps:
         .set n, n+1
     .endr
     csrr t0, sstatus
+    csrr t1, sepc
     sd t0, 32*8(sp)
+    sd t1, 33*8(sp)
+    csrr t2, sscratch
+    sd t2, 2*8(sp)
     j .Lsave_fp_and_switch
 .Lsave_all_gp:
     .endif

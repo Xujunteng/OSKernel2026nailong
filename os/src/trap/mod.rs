@@ -221,7 +221,7 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize) -> usize {
         if !crate::disk::prepare_resident_batch(tgid, pid, cred) {
             return user;
         }
-        cx.remaining = 512;
+        cx.remaining = 4096;
         return shadow;
     }
     drop(inner);

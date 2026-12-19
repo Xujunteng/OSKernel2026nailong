@@ -818,87 +818,89 @@ fn walk_user(
 }
 
 #[cfg(feature = "la-suite")]
-static VFS_REALTIME_BASE_SEC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-#[cfg(feature = "la-suite")]
-static VFS_REALTIME_BASE_NSEC: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-#[cfg(feature = "la-suite")]
-static VFS_REALTIME_BASE_TICKS: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-#[cfg(feature = "la-suite")]
-static VFS_REALTIME_LAST_SEC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-#[cfg(feature = "la-suite")]
-static VFS_REALTIME_LAST_NSEC: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-#[cfg(feature = "la-suite")]
-static VFS_REALTIME_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-#[cfg(feature = "la-suite")]
-static VFS_REALTIME_NS_PER_TICK: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+struct VfsClock {
+    hz: u64,
+    ns_per_tick: u64,
+    resync: u64,
+    base_ticks: u64,
+    base_sec: u64,
+    base_nsec: u32,
+    last_sec: u64,
+    last_nsec: u32,
+}
 
 #[cfg(feature = "la-suite")]
-pub(super) fn vfs_realtime() -> Option<(i64, u32)> {
-    let mut hz = VFS_REALTIME_HZ.load(Ordering::Relaxed);
-    let mut ns_per_tick = VFS_REALTIME_NS_PER_TICK.load(Ordering::Relaxed);
-    if hz == 0 {
-        hz = crate::la::constant_clock::frequency().unwrap_or(u64::MAX);
-        ns_per_tick = if hz != u64::MAX && 1_000_000_000u64.is_multiple_of(hz) {
+static mut VFS_CLOCK: VfsClock = VfsClock {
+    hz: 0,
+    ns_per_tick: 0,
+    resync: 1,
+    base_ticks: 0,
+    base_sec: 0,
+    base_nsec: 0,
+    last_sec: 0,
+    last_nsec: 0,
+};
+
+#[cfg(feature = "la-suite")]
+#[inline]
+pub(super) fn vfs_realtime_at(now_ticks: u64) -> Option<(i64, u32)> {
+    // SAFETY: single boot hart with interrupts masked during kernel/inline calls.
+    let clk = unsafe { &mut *core::ptr::addr_of_mut!(VFS_CLOCK) };
+    if clk.hz == 0 {
+        let hz = crate::la::constant_clock::frequency().unwrap_or(u64::MAX);
+        clk.hz = hz;
+        clk.ns_per_tick = if hz != u64::MAX && 1_000_000_000u64.is_multiple_of(hz) {
             1_000_000_000u64 / hz
         } else {
             0
         };
-        VFS_REALTIME_NS_PER_TICK.store(ns_per_tick, Ordering::Relaxed);
-        VFS_REALTIME_HZ.store(hz, Ordering::Relaxed);
+        clk.resync = if hz == u64::MAX { 0 } else { (hz / 20).max(1) };
     }
-    if hz == u64::MAX {
+    if clk.hz == u64::MAX {
         let ns = crate::la::rtc::unix_nanoseconds()?;
         return Some(((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32));
     }
-    let now_ticks = crate::la::constant_clock::ticks();
-    let base_sec = VFS_REALTIME_BASE_SEC.load(Ordering::Relaxed);
-    let base_ticks = VFS_REALTIME_BASE_TICKS.load(Ordering::Relaxed);
-    let resync = (hz / 20).max(1);
-    if base_sec != 0 && now_ticks >= base_ticks && now_ticks - base_ticks < resync {
-        let dt = now_ticks - base_ticks;
-        let delta_ns = if ns_per_tick != 0 {
-            dt.wrapping_mul(ns_per_tick)
+    if clk.base_sec != 0 && now_ticks >= clk.base_ticks && now_ticks - clk.base_ticks < clk.resync {
+        let dt = now_ticks - clk.base_ticks;
+        let delta_ns = if clk.ns_per_tick != 0 {
+            dt.wrapping_mul(clk.ns_per_tick)
         } else {
-            ((u128::from(dt) * 1_000_000_000) / u128::from(hz)) as u64
+            ((u128::from(dt) * 1_000_000_000) / u128::from(clk.hz)) as u64
         };
-        let mut sec = base_sec;
-        let mut nsec = u64::from(VFS_REALTIME_BASE_NSEC.load(Ordering::Relaxed)) + delta_ns;
+        let mut sec = clk.base_sec;
+        let mut nsec = u64::from(clk.base_nsec) + delta_ns;
         if nsec >= 1_000_000_000 {
             sec = sec.saturating_add(1);
             nsec -= 1_000_000_000;
         }
         let nsec = nsec as u32;
-        let last_sec = VFS_REALTIME_LAST_SEC.load(Ordering::Relaxed);
-        let last_nsec = VFS_REALTIME_LAST_NSEC.load(Ordering::Relaxed);
-        let (sec, nsec) = if (sec, nsec) < (last_sec, last_nsec) {
-            (last_sec, last_nsec)
-        } else {
-            VFS_REALTIME_LAST_SEC.store(sec, Ordering::Relaxed);
-            VFS_REALTIME_LAST_NSEC.store(nsec, Ordering::Relaxed);
-            (sec, nsec)
-        };
+        if (sec, nsec) < (clk.last_sec, clk.last_nsec) {
+            return Some((clk.last_sec as i64, clk.last_nsec));
+        }
+        clk.last_sec = sec;
+        clk.last_nsec = nsec;
         return Some((sec as i64, nsec));
     }
     let sampled = crate::la::rtc::unix_nanoseconds()?;
     let sec = sampled / 1_000_000_000;
     let nsec = (sampled % 1_000_000_000) as u32;
-    let last_sec = VFS_REALTIME_LAST_SEC.load(Ordering::Relaxed);
-    let last_nsec = VFS_REALTIME_LAST_NSEC.load(Ordering::Relaxed);
-    let (sec, nsec) = if (sec, nsec) < (last_sec, last_nsec) {
-        (last_sec, last_nsec)
+    let (sec, nsec) = if (sec, nsec) < (clk.last_sec, clk.last_nsec) {
+        (clk.last_sec, clk.last_nsec)
     } else {
         (sec, nsec)
     };
-    VFS_REALTIME_BASE_SEC.store(sec, Ordering::Relaxed);
-    VFS_REALTIME_BASE_NSEC.store(nsec, Ordering::Relaxed);
-    VFS_REALTIME_BASE_TICKS.store(now_ticks, Ordering::Relaxed);
-    VFS_REALTIME_LAST_SEC.store(sec, Ordering::Relaxed);
-    VFS_REALTIME_LAST_NSEC.store(nsec, Ordering::Relaxed);
+    clk.base_sec = sec;
+    clk.base_nsec = nsec;
+    clk.base_ticks = now_ticks;
+    clk.last_sec = sec;
+    clk.last_nsec = nsec;
     Some((sec as i64, nsec))
+}
+
+#[cfg(feature = "la-suite")]
+#[inline]
+pub(super) fn vfs_realtime() -> Option<(i64, u32)> {
+    vfs_realtime_at(crate::la::constant_clock::ticks())
 }
 
 #[cfg(feature = "la-suite")]

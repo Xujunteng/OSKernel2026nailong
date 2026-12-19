@@ -193,7 +193,7 @@ unsafe fn enter(
             __la_fp_enter(context, &mut kfp);
             __la_enter_nofp(context, prmd);
             let mut elapsed = 0u64;
-            for _ in 0..512 {
+            for _ in 0..4096 {
                 if context.plv != 3
                     || (context.estat >> 16) & 63 != 11
                     || context.estat & super::timer::IRQ != 0

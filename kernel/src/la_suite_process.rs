@@ -1704,9 +1704,10 @@ pub(super) fn run(
         if let Some(delay) = cpu_delay {
             deadline = deadline.min(entered_at.saturating_add(delay));
         }
-        // Batch-scoped 4-entry software TLB; lives only for this resume_until
-        // call while no VM operation can alter user mappings.
+        // Batch-scoped 4-entry software TLB and 1-slot regular RAM fd cache;
+        // live only for this resume_until call while no VM/fd/mount op can run.
         let mut inline_tlb = [(usize::MAX, core::ptr::null_mut::<u8>(), false); 4];
+        let mut fast_fd = crate::vfs::FastRamFd::EMPTY;
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
         let event = unsafe {
             trap::resume_until(
@@ -1789,7 +1790,8 @@ pub(super) fn run(
                             crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128);
                             Some(0)
                         }
-                        62 => match fs.descriptors.try_ram_lseek(
+                        62 => match fs.descriptors.fast_ram_lseek(
+                            &mut fast_fd,
                             ctx.regs[4],
                             ctx.regs[5] as i64,
                             ctx.regs[6],
@@ -1798,7 +1800,7 @@ pub(super) fn run(
                             Err(e) => Some(e as usize),
                             Ok(None) => None,
                         },
-                        82 | 83 => match fs.descriptors.try_ram_sync(ctx.regs[4]) {
+                        82 | 83 => match fs.descriptors.fast_ram_sync(&mut fast_fd, ctx.regs[4]) {
                             Ok(Some(v)) => Some(v),
                             Err(e) => Some(e as usize),
                             Ok(None) => None,
@@ -1821,26 +1823,29 @@ pub(super) fn run(
                             let [fd, ptr, len] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
                             let write = matches!(call, 64 | 68);
                             let off = (call >= 67).then_some(ctx.regs[7] as i64);
+                            let ticks = ctx.trap_ticks();
                             if len != 0 {
                                 if let Some(raw_ptr) =
                                     resident_cached(ptr, len, !write, &mut inline_tlb)
                                 {
                                     let res = if write {
-                                        fs.descriptors.try_ram_write_raw(
+                                        fs.descriptors.fast_ram_write_raw(
+                                            &mut fast_fd,
                                             fd,
                                             raw_ptr.cast_const(),
                                             len,
                                             off,
                                             limits.fsize.soft,
-                                            super::vfs_realtime,
+                                            || super::vfs_realtime_at(ticks),
                                         )
                                     } else {
-                                        fs.descriptors.try_ram_read_raw(
+                                        fs.descriptors.fast_ram_read_raw(
+                                            &mut fast_fd,
                                             fd,
                                             raw_ptr,
                                             len,
                                             off,
-                                            super::vfs_realtime,
+                                            || super::vfs_realtime_at(ticks),
                                         )
                                     };
                                     match res {
@@ -1861,13 +1866,14 @@ pub(super) fn run(
                                         &mut slices,
                                         &mut count,
                                     ) {
-                                        match fs.descriptors.try_ram_vector_raw(
+                                        match fs.descriptors.fast_ram_vector_raw(
+                                            &mut fast_fd,
                                             fd,
                                             &slices[..count],
                                             write,
                                             off,
                                             limits.fsize.soft,
-                                            super::vfs_realtime,
+                                            || super::vfs_realtime_at(ticks),
                                         ) {
                                             Ok(Some(n)) => return Some(n),
                                             Err(e) => return Some(e as usize),
@@ -1951,13 +1957,15 @@ pub(super) fn run(
                                     return None;
                                 }
                             }
-                            match fs.descriptors.try_ram_vector_raw(
+                            let ticks = ctx.trap_ticks();
+                            match fs.descriptors.fast_ram_vector_raw(
+                                &mut fast_fd,
                                 fd,
                                 &slices[..count],
                                 write,
                                 off,
                                 limits.fsize.soft,
-                                super::vfs_realtime,
+                                || super::vfs_realtime_at(ticks),
                             ) {
                                 Ok(Some(n)) => Some(n),
                                 Err(e) => Some(e as usize),

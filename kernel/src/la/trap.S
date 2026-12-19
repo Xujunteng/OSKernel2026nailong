@@ -18,13 +18,15 @@ __la_fp_enter:
     .endr
     ld.wu   $t1, $a0, {fcsr}
     movgr2fcsr $fcsr0, $t1
-    la.local $t0, __la_exception
+    la.local $t0, __la_exception_nofp
     csrwr   $t0, 0x0c
     ret
 
     .globl __la_fp_exit
 __la_fp_exit:
     # a0 = *mut Context, a1 = *const KernelFp
+    la.local $t0, __la_exception
+    csrwr   $t0, 0x0c
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
         fst.d $f\n, $a0, {fp} + 8 * \n
     .endr
@@ -41,44 +43,60 @@ __la_fp_exit:
     movgr2fcsr $fcsr0, $t0
     ret
 
-    .globl __la_enter
-__la_enter:
-    move    $t2, $zero
-    b       .Lla_enter_common
-
     .globl __la_enter_nofp
 __la_enter_nofp:
-    li.w    $t2, 1
-
-.Lla_enter_common:
-    addi.d  $sp, $sp, -192
+    addi.d  $sp, $sp, -128
     st.d    $a0, $sp, 0
     st.d    $ra, $sp, 8
     st.d    $tp, $sp, 16
     .irp n, 21,22,23,24,25,26,27,28,29,30,31
         st.d $r\n, $sp, 24 + 8 * (\n - 21)
     .endr
-    st.d    $t2, $sp, 184
-    bnez    $t2, .Lskip_fp_enter_save
-    .irp n, 24,25,26,27,28,29,30,31
-        fst.d $f\n, $sp, 112 + 8 * (\n - 24)
-    .endr
-    movfcsr2gr $t0, $fcsr0
-    st.w    $t0, $sp, 176
-.Lskip_fp_enter_save:
     move    $t0, $sp
     csrwr   $t0, 0x30
-    bnez    $t2, .Lskip_eentry_set
-    la.local $t0, __la_exception
-    csrwr   $t0, 0x0c
-.Lskip_eentry_set:
 
     move    $t0, $a0
     ld.d    $t1, $t0, {pc}
     csrwr   $t1, 0x06
     move    $t1, $a1
     csrwr   $t1, 0x01
-    bnez    $t2, .Lskip_fp_enter_load
+    .irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        .if \n != 12
+            ld.d $r\n, $t0, 8 * \n
+        .endif
+    .endr
+    .if {account_cpu}
+        rdtime.d $t1, $zero
+        st.d     $t1, $t0, {user_enter}
+        ld.d     $t1, $t0, 8 * 13
+    .endif
+    ld.d    $t0, $t0, 8 * 12
+    ertn
+
+    .globl __la_enter
+__la_enter:
+    addi.d  $sp, $sp, -184
+    st.d    $a0, $sp, 0
+    st.d    $ra, $sp, 8
+    st.d    $tp, $sp, 16
+    .irp n, 21,22,23,24,25,26,27,28,29,30,31
+        st.d $r\n, $sp, 24 + 8 * (\n - 21)
+    .endr
+    .irp n, 24,25,26,27,28,29,30,31
+        fst.d $f\n, $sp, 112 + 8 * (\n - 24)
+    .endr
+    movfcsr2gr $t0, $fcsr0
+    st.w    $t0, $sp, 176
+    move    $t0, $sp
+    csrwr   $t0, 0x30
+    la.local $t0, __la_exception
+    csrwr   $t0, 0x0c
+
+    move    $t0, $a0
+    ld.d    $t1, $t0, {pc}
+    csrwr   $t1, 0x06
+    move    $t1, $a1
+    csrwr   $t1, 0x01
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
         fld.d $f\n, $t0, {fp} + 8 * \n
     .endr
@@ -88,7 +106,6 @@ __la_enter_nofp:
     .endr
     ld.wu   $t1, $t0, {fcsr}
     movgr2fcsr $fcsr0, $t1
-.Lskip_fp_enter_load:
     .irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
         .if \n != 12
             ld.d $r\n, $t0, 8 * \n
@@ -102,6 +119,51 @@ __la_enter_nofp:
     .endif
     ld.d    $t0, $t0, 8 * 12
     ertn
+
+    .balign 4096
+__la_exception_nofp:
+    csrwr   $t0, 0x31
+    csrrd   $t0, 0x01
+    andi    $t0, $t0, 3
+    beqz    $t0, __boot_exception
+    csrwr   $t1, 0x32
+    csrrd   $t0, 0x30
+    ld.d    $t0, $t0, 0
+    .if {account_cpu}
+        rdtime.d $t1, $zero
+        st.d     $t1, $t0, {user_leave}
+    .endif
+    .irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        .if \n != 12 && \n != 13
+            st.d $r\n, $t0, 8 * \n
+        .endif
+    .endr
+    csrrd   $t1, 0x31
+    st.d    $t1, $t0, 8 * 12
+    csrrd   $t1, 0x32
+    st.d    $t1, $t0, 8 * 13
+    csrrd   $t1, 0x06
+    st.d    $t1, $t0, {pc}
+    csrrd   $t1, 0x05
+    st.d    $t1, $t0, {estat}
+    bstrpick.d $t1, $t1, 21, 16
+    addi.d  $t1, $t1, -11
+    beqz    $t1, .Lnofp_skip_badv
+    csrrd   $t1, 0x07
+    st.d    $t1, $t0, {badv}
+.Lnofp_skip_badv:
+    csrrd   $t1, 0x01
+    andi    $t1, $t1, 3
+    st.d    $t1, $t0, {plv}
+
+    csrrd   $sp, 0x30
+    ld.d    $ra, $sp, 8
+    ld.d    $tp, $sp, 16
+    .irp n, 21,22,23,24,25,26,27,28,29,30,31
+        ld.d $r\n, $sp, 24 + 8 * (\n - 21)
+    .endr
+    addi.d  $sp, $sp, 128
+    ret
 
     .balign 4096
 __la_exception:
@@ -126,9 +188,6 @@ __la_exception:
     st.d    $t1, $t0, 8 * 12
     csrrd   $t1, 0x32
     st.d    $t1, $t0, 8 * 13
-    csrrd   $t1, 0x30
-    ld.d    $t1, $t1, 184
-    bnez    $t1, .Lskip_fp_exit_save
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
         fst.d $f\n, $t0, {fp} + 8 * \n
     .endr
@@ -138,7 +197,6 @@ __la_exception:
     .endr
     movfcsr2gr $t1, $fcsr0
     st.w    $t1, $t0, {fcsr}
-.Lskip_fp_exit_save:
     csrrd   $t1, 0x06
     st.d    $t1, $t0, {pc}
     csrrd   $t1, 0x07
@@ -155,15 +213,12 @@ __la_exception:
     .irp n, 21,22,23,24,25,26,27,28,29,30,31
         ld.d $r\n, $sp, 24 + 8 * (\n - 21)
     .endr
-    ld.d    $t0, $sp, 184
-    bnez    $t0, .Lskip_fp_exit_restore
     .irp n, 24,25,26,27,28,29,30,31
         fld.d $f\n, $sp, 112 + 8 * (\n - 24)
     .endr
     ld.wu   $t0, $sp, 176
     movgr2fcsr $fcsr0, $t0
-.Lskip_fp_exit_restore:
-    addi.d  $sp, $sp, 192
+    addi.d  $sp, $sp, 184
     ret
 
     .balign 4096
