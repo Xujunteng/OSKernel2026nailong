@@ -155,3 +155,5 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 团队另在 ch5 进程链路分开管理 RV 用户进程号与内核栈映射槽。LA 重新适配团队 `4ec7567`、`9ab7cfc` 的线程栈和私有匿名映射思路，复用已验证的高地址物理内存。文件读取在现有权限检查后复制，未引入旧版绕开检查的 resident_io 入口。无新增第三方依赖。
 
 2026-12-20，C 在 #129 复用本队 B 的 [私有零页检查](https://github.com/Xujunteng/OSKernel2026nailong/commit/a37ec0ed041a0ef0618feecb34faa3b8453937bb) 与 [重试协议](https://github.com/Xujunteng/OSKernel2026nailong/commit/a37bc86ea1db6f36e787664aa4acb452c09388ba)，接入 ch5 的驻留陷入入口，增加批内软件翻译失效和可执行页写出、原指令重试探针。沿用 GPL-3.0-only，无新增依赖。
+
+同日，C 复用本队 B [#128 的 udp_large 探针与 LA 链接地址](https://github.com/Xujunteng/OSKernel2026nailong/tree/8f7844df5d64d215570bbc70ad7ecf423a350c8f)，保持原报文、边界和逐字节断言。LA 上下文与信号帧按交叉工具链的 Linux LoongArch asm/sigcontext.h 中 LSX 布局自写，保存 32 个完整向量。未引入外部实现。

@@ -1,81 +1,9 @@
 # GPL-3.0-only. LoongArch Vol. 1, PLV, DMW, TLB refill and ERTN.
 # SAVE0 holds a trusted kernel stack, SAVE1 and SAVE2 are trap scratch.
     .section .text.la_platform_trap, "ax"
-    .globl __la_fp_enter
-__la_fp_enter:
-    # a0 = *const Context, a1 = *mut KernelFp (8x u64 + u32 fcsr)
-    .irp n, 24,25,26,27,28,29,30,31
-        fst.d $f\n, $a1, 8 * (\n - 24)
-    .endr
-    movfcsr2gr $t0, $fcsr0
-    st.w    $t0, $a1, 64
-    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-        fld.d $f\n, $a0, {fp} + 8 * \n
-    .endr
-    .irp n, 0,1,2,3,4,5,6,7
-        ld.bu $t1, $a0, {fcc} + \n
-        movgr2cf $fcc\n, $t1
-    .endr
-    ld.wu   $t1, $a0, {fcsr}
-    movgr2fcsr $fcsr0, $t1
-    la.local $t0, __la_exception_nofp
-    csrwr   $t0, 0x0c
-    ret
-
-    .globl __la_fp_exit
-__la_fp_exit:
-    # a0 = *mut Context, a1 = *const KernelFp
-    la.local $t0, __la_exception
-    csrwr   $t0, 0x0c
-    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-        fst.d $f\n, $a0, {fp} + 8 * \n
-    .endr
-    .irp n, 0,1,2,3,4,5,6,7
-        movcf2gr $t1, $fcc\n
-        st.b $t1, $a0, {fcc} + \n
-    .endr
-    movfcsr2gr $t1, $fcsr0
-    st.w    $t1, $a0, {fcsr}
-    .irp n, 24,25,26,27,28,29,30,31
-        fld.d $f\n, $a1, 8 * (\n - 24)
-    .endr
-    ld.wu   $t0, $a1, 64
-    movgr2fcsr $fcsr0, $t0
-    ret
-
-    .globl __la_enter_nofp
-__la_enter_nofp:
-    addi.d  $sp, $sp, -128
-    st.d    $a0, $sp, 0
-    st.d    $ra, $sp, 8
-    st.d    $tp, $sp, 16
-    .irp n, 21,22,23,24,25,26,27,28,29,30,31
-        st.d $r\n, $sp, 24 + 8 * (\n - 21)
-    .endr
-    move    $t0, $sp
-    csrwr   $t0, 0x30
-
-    move    $t0, $a0
-    ld.d    $t1, $t0, {pc}
-    csrwr   $t1, 0x06
-    move    $t1, $a1
-    csrwr   $t1, 0x01
-    .irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-        .if \n != 12
-            ld.d $r\n, $t0, 8 * \n
-        .endif
-    .endr
-    .if {account_cpu}
-        rdtime.d $t1, $zero
-        st.d     $t1, $t0, {user_enter}
-        ld.d     $t1, $t0, 8 * 13
-    .endif
-    ld.d    $t0, $t0, 8 * 12
-    ertn
-
     .globl __la_enter
 __la_enter:
-    addi.d  $sp, $sp, -184
+    addi.d  $sp, $sp, -192
     st.d    $a0, $sp, 0
     st.d    $ra, $sp, 8
     st.d    $tp, $sp, 16
@@ -98,7 +26,7 @@ __la_enter:
     move    $t1, $a1
     csrwr   $t1, 0x01
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-        fld.d $f\n, $t0, {fp} + 8 * \n
+        vld $vr\n, $t0, {fp} + 16 * \n
     .endr
     .irp n, 0,1,2,3,4,5,6,7
         ld.bu $t1, $t0, {fcc} + \n
@@ -121,7 +49,7 @@ __la_enter:
     ertn
 
     .balign 4096
-__la_exception_nofp:
+__la_exception:
     csrwr   $t0, 0x31
     csrrd   $t0, 0x01
     andi    $t0, $t0, 3
@@ -131,30 +59,31 @@ __la_exception_nofp:
     ld.d    $t0, $t0, 0
     # In-trap fast path for batch-cached regular RAM lseek(SEEK_SET | SEEK_CUR).
     addi.d  $t1, $a7, -62
-    bnez    $t1, .Lnofp_full
+    bnez    $t1, .Lfull
     li.w    $t1, 1
-    bltu    $t1, $a2, .Lnofp_full
+    bltu    $t1, $a2, .Lfull
     ld.d    $t1, $t0, {seek_fd}
-    bne     $t1, $a0, .Lnofp_full
+    bne     $t1, $a0, .Lfull
     ld.d    $t1, $t0, {seek_rem}
-    beqz    $t1, .Lnofp_full
+    beqz    $t1, .Lfull
     csrrd   $t1, 0x05
     bstrpick.d $t1, $t1, 21, 16
     addi.d  $t1, $t1, -11
-    bnez    $t1, .Lnofp_full
+    bnez    $t1, .Lfull
     csrrd   $t1, 0x05
     srli.d  $t1, $t1, 11
     andi    $t1, $t1, 1
-    bnez    $t1, .Lnofp_full
+    bnez    $t1, .Lfull
     st.d    $t2, $t0, 8 * 14
     ld.d    $t1, $t0, {seek_off_ptr}
+    beqz    $t1, .Lseek_fail
     move    $t2, $a1
-    beqz    $a2, .Lnofp_seek_check
+    beqz    $a2, .Lseek_check
     ld.d    $t1, $t1, 0
     add.d   $t2, $t2, $t1
     ld.d    $t1, $t0, {seek_off_ptr}
-.Lnofp_seek_check:
-    blt     $t2, $zero, .Lnofp_seek_fail
+.Lseek_check:
+    blt     $t2, $zero, .Lseek_fail
     st.d    $t2, $t1, 0
     ld.d    $t1, $t0, {seek_rem}
     addi.d  $t1, $t1, -1
@@ -167,54 +96,9 @@ __la_exception_nofp:
     csrrd   $t1, 0x32
     csrrd   $t0, 0x31
     ertn
-.Lnofp_seek_fail:
+.Lseek_fail:
     ld.d    $t2, $t0, 8 * 14
-.Lnofp_full:
-    .if {account_cpu}
-        rdtime.d $t1, $zero
-        st.d     $t1, $t0, {user_leave}
-    .endif
-    .irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-        .if \n != 12 && \n != 13
-            st.d $r\n, $t0, 8 * \n
-        .endif
-    .endr
-    csrrd   $t1, 0x31
-    st.d    $t1, $t0, 8 * 12
-    csrrd   $t1, 0x32
-    st.d    $t1, $t0, 8 * 13
-    csrrd   $t1, 0x06
-    st.d    $t1, $t0, {pc}
-    csrrd   $t1, 0x05
-    st.d    $t1, $t0, {estat}
-    bstrpick.d $t1, $t1, 21, 16
-    addi.d  $t1, $t1, -11
-    beqz    $t1, .Lnofp_skip_badv
-    csrrd   $t1, 0x07
-    st.d    $t1, $t0, {badv}
-.Lnofp_skip_badv:
-    csrrd   $t1, 0x01
-    andi    $t1, $t1, 3
-    st.d    $t1, $t0, {plv}
-
-    csrrd   $sp, 0x30
-    ld.d    $ra, $sp, 8
-    ld.d    $tp, $sp, 16
-    .irp n, 21,22,23,24,25,26,27,28,29,30,31
-        ld.d $r\n, $sp, 24 + 8 * (\n - 21)
-    .endr
-    addi.d  $sp, $sp, 128
-    ret
-
-    .balign 4096
-__la_exception:
-    csrwr   $t0, 0x31
-    csrrd   $t0, 0x01
-    andi    $t0, $t0, 3
-    beqz    $t0, __boot_exception
-    csrwr   $t1, 0x32
-    csrrd   $t0, 0x30
-    ld.d    $t0, $t0, 0
+.Lfull:
     .if {account_cpu}
         # Both scratch registers are saved. Exclude register saves and syscall work.
         rdtime.d $t1, $zero
@@ -230,7 +114,7 @@ __la_exception:
     csrrd   $t1, 0x32
     st.d    $t1, $t0, 8 * 13
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-        fst.d $f\n, $t0, {fp} + 8 * \n
+        vst $vr\n, $t0, {fp} + 16 * \n
     .endr
     .irp n, 0,1,2,3,4,5,6,7
         movcf2gr $t1, $fcc\n
@@ -259,7 +143,7 @@ __la_exception:
     .endr
     ld.wu   $t0, $sp, 176
     movgr2fcsr $fcsr0, $t0
-    addi.d  $sp, $sp, 184
+    addi.d  $sp, $sp, 192
     ret
 
     .balign 4096

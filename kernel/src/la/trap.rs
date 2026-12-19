@@ -31,7 +31,7 @@ global_asm!(include_str!("trap.S"),
 #[derive(Clone, Copy)]
 pub struct Context {
     pub regs: [usize; 32],
-    pub(crate) fp: [u64; 32],
+    pub(crate) fp: [[u64; 2]; 32],
     pub(crate) fcc: [u8; 8],
     pub(crate) fcsr: u32,
     pub pc: usize,
@@ -51,7 +51,7 @@ impl Context {
         regs[3] = stack;
         Self {
             regs,
-            fp: [0; 32],
+            fp: [[0; 2]; 32],
             fcc: [0; 8],
             fcsr: 0,
             pc: entry,
@@ -92,17 +92,8 @@ impl Trap {
     }
 }
 
-#[repr(C)]
-struct KernelFp {
-    f: [u64; 8],
-    fcsr: u32,
-}
-
 unsafe extern "C" {
     fn __la_enter(context: *mut Context, prmd: usize);
-    fn __la_enter_nofp(context: *mut Context, prmd: usize);
-    fn __la_fp_enter(context: *const Context, kfp: *mut KernelFp);
-    fn __la_fp_exit(context: *mut Context, kfp: *const KernelFp);
 }
 
 /// Enter PLV3 and return to the kernel caller on the next synchronous trap.
@@ -192,18 +183,14 @@ unsafe fn enter(
         // Preserve the original quantum across short, nonblocking calls.
         // Bound the batch even with no pending interrupt. Charge only the
         // PLV3 intervals as user CPU time and retain the last trap verbatim.
-        // The inline handlers are pure integer code (zero FP instructions),
-        // so load/save user FP state once around the entire inline batch.
+        // The prebuilt core/alloc (including memset) can use LSX even
+        // with -lsx on this crate. Preserve both halves before any Rust
+        // handler runs, including a fault retry in a vectorized loop.
         if timed && !cfg!(feature = "la-nx-guard") {
-            let mut kfp = KernelFp {
-                f: [0; 8],
-                fcsr: 0,
-            };
             context.seek_fd = usize::MAX;
             context.seek_off_ptr = 0;
             context.seek_rem = 4096;
-            __la_fp_enter(context, &mut kfp);
-            __la_enter_nofp(context, prmd);
+            __la_enter(context, prmd);
             let mut elapsed = 0u64;
             for _ in 0..4096 {
                 if context.plv != 3
@@ -216,12 +203,11 @@ unsafe fn enter(
                 elapsed = elapsed.wrapping_add(context.user_leave.wrapping_sub(context.user_enter));
                 context.regs[4] = value;
                 context.pc += 4;
-                __la_enter_nofp(context, prmd);
+                __la_enter(context, prmd);
             }
             context.seek_fd = usize::MAX;
             context.seek_off_ptr = 0;
             context.seek_rem = 0;
-            __la_fp_exit(context, &kfp);
             context.user_enter = context.user_enter.wrapping_sub(elapsed);
         } else {
             __la_enter(context, prmd);
