@@ -7,8 +7,8 @@
 完整陷入和返回仍各切换一次 satp，执行 sfence.vma，完整返回保留 fence.i。单 hart 仅在调度、信号处理之后准备以下两种互斥的连续调用，每次完整返回先清空上一轮的额度。
 
 - 身份查询只允许重复准备好的 getpid、getppid 或 gettid。答案来自当前任务，存在仅 S 态可访问的陷阱上下文中。汇编只改返回值和返回 PC，不碰浮点寄存器。
-- 上次调用为 write、pselect6、clock_gettime 或 rt_sigaction 时，可以为这四类调用准备临时页表。仅当用户 Sv39 根的第 2 项为空、RAM 末端不超过 0xc0000000，才复制根页并借用内核该项的 S 态 RAM 子树。原始两张根表均不改，不引入设备区。使用独立的 S 态栈，保留整数、浮点和 CSR 状态，返回前执行 fence.i。**这会在用户运行期间保留受特权位保护的内核 RAM 映射**，依赖内核子树不授予 U 权限和单 hart 串行复用。若需要严格的内核页表隔离或引入 SMP，应先禁用此路径或重做映射与并发保护。
-- Rust 入口仅接受单页常驻缓冲区，按原用户页表检查范围和读写权限。只处理单调时钟系、非 SIGALRM 的信号动作、立即就绪的普通文件单集合查询和可同步完成的普通 RAM 文件写入。沿用原信号表、文件表和 VFS 写入实现。需要 RTC 采样、写入限额处理、文件监视、映射同步或缺页等时转回完整处理。跨页也回退，不在临时根下处理设备 I/O 或阻塞。
+- 上次调用为 write、pselect6、newfstatat、fstat、clock_gettime 或 rt_sigaction 时，可以为这些调用准备临时页表。仅当用户 Sv39 根的第 2 项为空、RAM 末端不超过 0xc0000000，才复制根页并借用内核该项的 S 态 RAM 子树。原始两张根表均不改，不引入设备区。使用独立的 S 态栈，保留整数、浮点和 CSR 状态，返回前执行 fence.i。**这会在用户运行期间保留受特权位保护的内核 RAM 映射**，依赖内核子树不授予 U 权限和单 hart 串行复用。若需要严格的内核页表隔离或引入 SMP，应先禁用此路径或重做映射与并发保护。
+- Rust 入口仅接受单页常驻缓冲区，按原用户页表检查范围和读写权限。只处理单调时钟系、非 SIGALRM 的信号动作、立即就绪的普通文件单集合查询、RAM 节点的 fd 属性查询和可同步完成的普通 RAM 文件写入。沿用原信号表、文件表和 VFS 写入实现。需要 RTC 采样、写入限额处理、文件监视、映射同步或缺页等时转回完整处理。跨页也回退，不在临时根下处理设备 I/O 或阻塞。
 - 身份查询只保存 t0–t2 和 a0–a1，最多连续 64 次。其他内联调用保留 32 次上限。非用户 ecall、已使能的待处理中断、最早墙钟或目标截止时间到达时立即回完整入口。信号交接、排队信号、待恢复掩码、CPU 或 POSIX 定时器阻止启动。单独存在尚未到期的墙钟闹钟不会禁用整批。完整陷入时把真实 rdtime 交给 Rust，先按累计内核区间拆分用户和系统时间，再发布统计和计算睡眠截止时间。内联计时不含最开始保存和最后恢复寄存器的指令。
 - RV 常驻 pselect6 仅接受一个立即就绪的普通文件读集合或写集合。不改变信号掩码，要求无超时参数或全零时长，超时缓冲区与结果重叠时回退。两架构共用文件表中的位图，每位只表示对应 fd 已确认是非 O_PATH 的普通文件。关闭、替换和重置清除对应位，复制表从空缓存开始，CLONE_FILES 共享同一份。管道、套接字和混合集合仍走原有事件检查。
 
@@ -77,7 +77,7 @@ python3 scripts/test-a-dio-traps.py --rv-image "$RV_IMG" --la-image "$LA_IMG" --
 
 四组 `dio_sparse` 都有 16 个不同的读进程、零值读取 TPASS 和退出 0，未见跳过或预算到期。四组 `clock_nanosleep02`、`copy_file_range01` 均退出 0。RV glibc 的 `cp_tests.sh` 在准备目录和文件时触发 12 秒上限并退出 137，其余三组退出 0。
 
-为区分本次改动和既有问题，另在只保留 LTP 入口并缩小循环范围的只读副本上，用未筛选的 official 内核按旧、新、新、旧的顺序运行。核对两套 `cp_tests.sh` 与原盘内容相同。RV glibc 在 `baebf5a` 两轮为 12.085 和 12.070 秒，新版为 12.076 和 12.080 秒，四次都在创建测试树时超时退出 137。RV musl 四次均退出 0，各有 10 条通过。此对照证实旧版也会超时，尚未解决该问题。
+为区分本次改动和既有问题，另在只保留 LTP 入口并缩小循环范围的只读副本上，用未筛选的 official 内核按旧、新、新、旧的顺序运行。核对两套 `cp_tests.sh` 与原盘内容相同。RV glibc 在 `baebf5a` 两轮为 12.085 和 12.070 秒，新版为 12.076 和 12.080 秒，四次都在创建测试树时超时退出 137。RV musl 四次均退出 0，各有 10 条通过。此对照证实旧版也会超时。后续修复见文末定向回归。
 
 ### 交替对照
 
@@ -117,4 +117,95 @@ KERNEL_LA="$src/kernel-la" timeout -k 5 7200 sh scripts/qemu-la.sh \
   -drive "file=$LA_IMG,format=raw,if=none,id=d0,readonly=on" > la.log 2>&1
 python3 scripts/ltp_progress.py rv.log > rv.json
 python3 scripts/ltp_progress.py la.log > la.json
+```
+
+## 2026-12-18 追加回归，RV glibc 复制脚本和文件属性查询
+
+### 为什么超时
+
+`11fa6d8` 在 RV glibc 上创建目录树时超时，带执行跟踪的复现到第 75 次 `/bin/touch` 就已耗尽预算。测试反复交替执行动态链接的 `tst_rod`、其解释器和 BusyBox。单槽只保留最近一个主程序的代码页。改成两个主程序槽后同一只读副本实测 11.893 秒，仍接近 12 秒上限。
+
+现在按最近使用顺序保留三份只读 EXT4 映像，以 inode 和文件长度区分，主程序和 PT_INTERP 各自解析和验权。解释器读取从空键开始，避免用主程序或上次读取的键跳过加载。每份最多 512 个完整的只读可执行页，合计最多 6 MiB。非对齐页、可写段和 BSS 保持私有。淘汰只释放缓存引用，已有映射继续持有页。无键、组切换、drop_caches 或页帧不足时可以清空缓存。四个等长且内容不同的 ELF 探针覆盖交替执行、淘汰后重载和 fork 后私有写入。
+
+用未筛选的 official 内核在上节同一只读缩减副本上复测，RV musl 6.530 秒，glibc 6.589 秒，各 10 条 TPASS、退出 0。下表另用两张未改写原盘验证。
+
+### RV fstat
+
+对 RAM 节点的 fstat 和空字符串加 AT_EMPTY_PATH 的 newfstatat，复用已有的单页常驻入口。每次重新查询当前文件表和 inode，与完整路径共用 128 字节的编码函数。提交前先检查用户页权限，写回时没有 VFS 借用。其他路径、标志、缺页、跨页输出或无法确认的 fd 回完整路径。探针逐字节比对结果，检查截断后的长度、跨页、错误标志、坏地址和无效 fd。
+
+同一探针每种调用测三批，每批 1000 次，取每次调用耗时的批间中位数。RV fstat 从 `11fa6d8` 的 87.442 μs 降至 11.102 μs，newfstatat 从 93.310 μs 降至 11.768 μs。探针与下表的原盘程序分开计时。
+
+### 两轮原盘定向验证
+
+沿用上节 QEMU 9.2.1、RV OpenSBI v1.7、默认时钟、单核 1 GiB 和全部预算。每轮 RV、LA 并行冷启动，各自串行执行两套 libc 的 lmbench 指令和 LTP 用例。只在临时源码副本限定执行范围，原盘只读，前后 SHA-256 与仓库记录一致。表内两数依次为第一、二轮。秒数为宿主收到开始与返回行之间的时间，微秒数取自 lmbench 的 Simple fstat。
+
+| 组合 | cp_tests.sh 秒 | dio_sparse 秒 | fstat μs |
+| --- | ---: | ---: | ---: |
+| RV musl | 6.807 / 6.630 | 9.519 / 9.655 | 13.2263 / 12.9138 |
+| RV glibc | 6.545 / 6.510 | 8.856 / 9.190 | 13.0040 / 13.0021 |
+| LA musl | 10.312 / 10.452 | 6.650 / 6.353 | 4.8887 / 4.3510 |
+| LA glibc | 6.023 / 5.830 | 6.663 / 6.562 | 4.8429 / 4.1151 |
+
+八次 cp_tests.sh 各有 10 条 TPASS，failed、broken、skipped 均为 0。八次 dio_sparse 各见 16 个不同读进程和零值读取 TPASS。三项命令全部退出 0，四台客机正常关机。LA musl 的复制测试最接近上限。全组仍以上节旧版本记录为准，本轮只验证这三项。
+
+### #121 合入后的追加核对
+
+前一张表使用 `11fa6d8` 加本次修复，组预算为 LTP 900 秒和 lmbench 800 秒。验证期间 #122 和 #121 先后进入 main。以 `389aa8e` 为基线后，上游唯一的源码差异是 #122 已将组预算分别改为 1200 和 1300 秒。本次补丁不包含预算修改。保留 LTP 单项 12 秒，重新构建并重复相同的两轮原盘验证，复现命令见下节。
+
+| 组合 | cp_tests.sh 秒 | dio_sparse 秒 | fstat μs |
+| --- | ---: | ---: | ---: |
+| RV musl | 6.957 / 6.712 | 9.711 / 9.604 | 13.1818 / 12.7743 |
+| RV glibc | 6.652 / 6.556 | 9.212 / 9.004 | 13.2996 / 12.9252 |
+| LA musl | 10.522 / 10.748 | 6.651 / 6.500 | 4.6280 / 4.4995 |
+| LA glibc | 5.949 / 5.983 | 6.808 / 6.594 | 4.5248 / 4.4800 |
+
+八次复制测试各通过 10 项。八次稀疏读测试各有 16 个不同读进程和零值读取 TPASS，均退出 0。四台客机正常关机，无单项超时。
+
+### 复现定向执行
+
+先在干净检出中导出上节环境变量，执行以下命令。第一次临时启动器超过 4095 字节，未运行测试。下面的临时副本仅删去脚本注释行以容纳定向指令，保留原参数上限。构建后用上节两条 QEMU 命令，分别保存每轮串口。
+
+```sh
+make fmt && make lint && make lint-la && make -j2 official-rv official-la
+sh scripts/test-b-exec-pages.sh
+sh scripts/test-a-trap-cost.sh rv la
+src=$(mktemp -d /tmp/nailong-fstat.XXXXXXXX)
+git archive HEAD | tar -xf - -C "$src"
+cd "$src"
+python3 - <<'PY'
+from pathlib import Path
+p=Path("os/src/disk/suite/official.rs")
+s=p.read_text()
+assert s.count('    scripts.sort_by_key')==1
+p.write_text(s.replace('    scripts.sort_by_key','    scripts.retain(|s| matches!(s.group.as_str(), "ltp" | "lmbench"));\n    scripts.sort_by_key'))
+p=Path("os/src/disk/suite/run-test-group.sh")
+s=p.read_text()
+assert s.count('exec "$@" "$script"')==1
+p.write_text(s.replace('exec "$@" "$script"',"""case "$script" in
+    */ltp_testcode.sh)
+        exec "$@" -c '
+            for file in ltp/testcases/bin/cp_tests.sh ltp/testcases/bin/dio_sparse; do
+                echo "START $file"
+                "$file"
+                rc=$?
+                echo "RETURN $file $rc"
+                [ "$rc" = 0 ] || exit "$rc"
+            done'
+        ;;
+    */lmbench_testcode.sh)
+        exec "$@" -c '
+            ./busybox mkdir -p /var/tmp || exit 1
+            ./busybox touch /var/tmp/lmbench || exit 1
+            ./lmbench_all lat_syscall -P 1 fstat /var/tmp/lmbench
+            rc=$?
+            echo "RETURN fstat $rc"
+            exit "$rc"'
+        ;;
+esac
+exec "$@" "$script"
+"""))
+p.write_text("".join(line for line in p.read_text().splitlines(keepends=True) if not line.lstrip().startswith("# ") ))
+PY
+make -j2 official-rv official-la
+sha256sum kernel-rv kernel-la "$RV_IMG" "$LA_IMG"
 ```

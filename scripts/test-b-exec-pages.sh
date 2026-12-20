@@ -18,7 +18,11 @@ RV_CC=${RV_CC:-riscv64-linux-gnu-gcc}
 compile busybox
 compile one -DMARK=41
 compile two -DMARK=52
-test "$(stat -c %s "$tmp/root/one")" = "$(stat -c %s "$tmp/root/two")"
+compile three -DMARK=63
+compile four -DMARK=74
+for other in two three four; do
+    test "$(stat -c %s "$tmp/root/one")" = "$(stat -c %s "$tmp/root/$other")"
+done
 echo 'synthetic supervisor' > "$tmp/root/ltp_testcode.sh"
 truncate -s 16M "$tmp/test.img"
 mke2fs -F -q -t ext4 -b 4096 -d "$tmp/root" "$tmp/test.img"
