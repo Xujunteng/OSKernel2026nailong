@@ -2028,8 +2028,11 @@ pub(super) fn run(
             deadline = deadline.min(entered_at.saturating_add(delay));
         }
         // Batch-scoped 8-entry software TLB and 1-slot regular RAM fd cache;
-        // live only for this resume_until call while no VM/fd/mount op can run.
-        let mut inline_tlb: InlineTlb = [(usize::MAX, core::ptr::null_mut::<u8>(), 0); 8];
+        // no VM/fd/mount syscall may run here. A first-access fault can
+        // replace a cached read-only zero page. Invalidate both permissions
+        // before the next inline syscall consults the cache.
+        const NO_TRANSLATIONS: InlineTlb = [(usize::MAX, core::ptr::null_mut::<u8>(), 0); 8];
+        let mut inline_tlb = NO_TRANSLATIONS;
         let mut fast_fd = crate::vfs::FastRamFd::EMPTY;
         let task_id = task.id;
         // SAFETY: the sole hart owns the active slot, its pages and the timer.
@@ -2039,9 +2042,13 @@ pub(super) fn run(
                 &mut task.context,
                 &mut tasks.dispatch_timer,
                 deadline,
-                |ctx| {
+                |root, va, write| can_inline && suite_vm::first_access(root, va, write),
+                |ctx, changed| {
                     if !can_inline {
                         return None;
+                    }
+                    if changed {
+                        inline_tlb = NO_TRANSLATIONS;
                     }
                     match ctx.regs[11] {
                         op @ (206 | 207)

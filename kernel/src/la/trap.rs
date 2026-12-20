@@ -96,6 +96,31 @@ unsafe extern "C" {
     fn __la_enter(context: *mut Context, prmd: usize);
 }
 
+/// Invalidate a single non-global pair installed in the current ASID.
+/// # Safety
+/// Only the boot hart may call this, with PLV3 paused, the original
+/// PGDL active and exactly one changed non-global data leaf.
+#[cfg(feature = "la-suite")]
+unsafe fn invalidate_pair(va: usize) {
+    let asid: usize;
+    // SAFETY: page-table writes precede the invalidation. Use the full
+    // fallback for an unfamiliar ASID width, as on a normal root change.
+    unsafe {
+        asm!("csrrd {}, 0x18", out(reg) asid, options(nostack));
+        if (asid >> 16) & 0xff == 10 {
+            asm!("dbar 0", "invtlb 0x5, {tag}, {va}", "ibar 0",
+                tag = in(reg) asid & 0x3ff, va = in(reg) va, options(nostack));
+        } else {
+            asm!(
+                "dbar 0",
+                "invtlb 0, $zero, $zero",
+                "ibar 0",
+                options(nostack)
+            );
+        }
+    }
+}
+
 /// Enter PLV3 and return to the kernel caller on the next synchronous trap.
 ///
 /// # Safety
@@ -124,7 +149,7 @@ pub unsafe fn resume_for(
         super::timer::arm(interval);
     }
     // SAFETY: the same entry contract applies. Return on the first syscall.
-    let event = unsafe { enter(space, context, ticks.is_some(), |_| None) };
+    let event = unsafe { enter(space, context, ticks.is_some(), |_, _| None) };
     if ticks.is_some() {
         super::timer::stop();
     }
@@ -134,17 +159,21 @@ pub unsafe fn resume_for(
 /// # Safety
 /// As for resume_for. An inline handler must not block, switch tasks, edit
 /// translations or alter interrupt state. None leaves the call untouched.
+/// Only the data fault handler can replace one non-global data leaf. It
+/// must not change any mapping on failure. The inline handler must drop
+/// cached translations before using any of them when its flag is true.
 #[cfg(feature = "la-suite")]
 pub(crate) unsafe fn resume_until(
-    space: &AddressSpace<'_>,
+    space: &mut AddressSpace<'_>,
     context: &mut Context,
     timer: &mut super::timer::DispatchTimer,
     deadline: u64,
-    inline: impl FnMut(&mut Context) -> Option<usize>,
+    fault: impl FnMut(&mut AddressSpace<'_>, usize, bool) -> bool,
+    inline: impl FnMut(&mut Context, bool) -> Option<usize>,
 ) -> Trap {
     timer.arm_until(deadline);
     // SAFETY: the suite owns the timer and mappings through the whole batch.
-    let event = unsafe { enter(space, context, true, inline) };
+    let event = unsafe { enter(space, context, true, fault, inline) };
     // A synchronous exception may also report a pending timer interrupt.
     if event.pending & super::timer::IRQ != 0 {
         timer.cancel();
@@ -155,10 +184,12 @@ pub(crate) unsafe fn resume_until(
 /// # Safety
 /// As for resume_until. The caller arms and acknowledges the timer.
 unsafe fn enter(
-    space: &AddressSpace<'_>,
+    #[cfg(feature = "la-suite")] space: &mut AddressSpace<'_>,
+    #[cfg(not(feature = "la-suite"))] space: &AddressSpace<'_>,
     context: &mut Context,
     timed: bool,
-    mut inline: impl FnMut(&mut Context) -> Option<usize>,
+    #[cfg(feature = "la-suite")] mut fault: impl FnMut(&mut AddressSpace<'_>, usize, bool) -> bool,
+    mut inline: impl FnMut(&mut Context, bool) -> Option<usize>,
 ) -> Trap {
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
     // The boot hart is the only ASID owner. PLV0 uses direct windows
@@ -192,17 +223,33 @@ unsafe fn enter(
             context.seek_rem = 4096;
             __la_enter(context, prmd);
             let mut elapsed = 0u64;
+            let mut changed = false;
+            #[cfg(feature = "la-suite")]
+            let mut faults = 0;
             for _ in 0..4096 {
-                if context.plv != 3
-                    || (context.estat >> 16) & 63 != 11
-                    || context.estat & super::timer::IRQ != 0
-                {
+                if context.plv != 3 || context.estat & super::timer::IRQ != 0 {
                     break;
                 }
-                let Some(value) = inline(context) else { break };
+                let code = (context.estat >> 16) & 63;
+                match code {
+                    #[cfg(feature = "la-suite")]
+                    1 | 2 | 4 if faults < 32 && fault(space, context.badv, code != 1) => {
+                        // No syscall result, PC advance or register edits on a fault.
+                        // PLV3 can retry only after the old hardware pair is gone.
+                        invalidate_pair(context.badv);
+                        changed = true;
+                        faults += 1;
+                    }
+                    11 => {
+                        let Some(value) = inline(context, core::mem::take(&mut changed)) else {
+                            break;
+                        };
+                        context.regs[4] = value;
+                        context.pc += 4;
+                    }
+                    _ => break,
+                }
                 elapsed = elapsed.wrapping_add(context.user_leave.wrapping_sub(context.user_enter));
-                context.regs[4] = value;
-                context.pc += 4;
                 __la_enter(context, prmd);
             }
             context.seek_fd = usize::MAX;

@@ -118,6 +118,10 @@ LA 与 RV 共用仓库里的 `fdt 0.2.0-alpha3`（MPL-2.0）解析设备树。QE
 
 LA musl libctest 的装载、进程资源、线程和信号适配沿用本队的 RV 磁盘内核、LA 页表及用户态切换代码，团队新增部分采用 GPL-3.0-only。LA 套接字复用仓库已有的 smoltcp 0.12.0（0BSD）、buddy_system_allocator 0.6.0（MIT）和团队的 VirtIO PCI 网络驱动。原盘 BusyBox ash、musl 解释器和测试文件由只读镜像提供。Linux 原生 LoongArch 信号帧按用户态 ABI 布局实现。[LoongArch UAPI](https://github.com/torvalds/linux/tree/v6.12/arch/loongarch/include/uapi/asm) · [依赖许可证](docs/dependencies.md)
 
+2026-12-20，B 使用 Codex 辅助，在团队 LA 单核用户态入口和匿名映射管理器上独立实现数据页首次访问重试。设计参考 [cips-1 的单页对失效说明](https://gitlab.eduxiji.net/T2026116539914039/cips-1/-/blob/84fb82275c76087eb416df7451a62edeea32e7c8/DESIGN.md)，指令语义核对 [LoongArch 卷一 §4.2.4.7](https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html) 和 [Linux v6.12 的 LA TLB 处理](https://github.com/torvalds/linux/blob/v6.12/arch/loongarch/mm/tlb.c)。只在同一用户根、单个非全局匿名叶项、原调度期限内重试，保留 VM 普通处理。未移入外队或 Linux 的代码、二进制和依赖，新增实现沿用 GPL-3.0-only。
+
+B 针对合入 #131 后的新主线更新了该路径。LA 首次缺页成功后，在下一次驻留系统调用前丢弃该批次的读写翻译，保留原指令、LSX 上下文和硬件期限。使用 Codex 辅助，未新增依赖。
+
 2026-11-29，B 在 RV 磁盘内核原有的 ch5 页表与页框分配器上实现私有匿名零页和 fork 写时复制，使用 Sv39 为内核保留的 RSW 位。System V 共享内存登记、映射和探针为团队新增代码，采用 GPL-3.0-only。接口与结构体布局对照 Linux v6.12，未引入第三方实现。历史盘内的 iozone 3.506 和 musl 仅作只读验证。[Linux shm 实现与 ABI](https://github.com/torvalds/linux/blob/v6.12/ipc/shm.c) · [RISC-V supervisor 规范](https://docs.riscv.org/reference/isa/priv/supervisor.html)
 
 2026-11-29，RV 磁盘内核为只读历史盘内的 LP64D musl 程序提供对应用户态解释器。运行库来自 musl.cc 的 riscv64-linux-musl-cross 工具链（GCC 11.2.1 20211120），随库标记为 musl 1.2.2-git-50-gb76f37fd。仓库随附 SDK sysroot 中未经修改的 `third_party/musl-rv64/libc.so`。RV 的 official 构建在嵌入前校验其 SHA-256 `0e8d838333fb961d00f40ae687552640f69b98c7225f7d89d782982f4dcd4ac5`。对应 musl 源码固定于 `b76f37fd5625d038141b52184956fb4b7838e9a5`，完整上游快照和 COPYRIGHT 位于 `third_party/musl-rv64/`，快照 SHA-256 为 `b65870590770e068c41d6f19d04f65588d52c546360bba78a72d67ac17e62903`。musl 以 MIT 为主，其他组件条款见上游 COPYRIGHT。运行库供用户态执行，新增 VFS、ABI 校验和离线安装脚本由团队编写。比赛镜像、测试二进制和交叉编译器由本地环境提供。[上游 musl 源码](https://git.musl-libc.org/cgit/musl/commit/?id=b76f37fd5625d038141b52184956fb4b7838e9a5) · [SDK 校验清单](https://musl.cc/SHA512SUMS) · [复跑与 VFS 交接](docs/b-rv-musl-file-ltp.md)
