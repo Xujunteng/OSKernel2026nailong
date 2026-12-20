@@ -74,10 +74,9 @@ impl Turns {
 /// the only runnable family's turns. Thread slots do not count as forks.
 pub(crate) fn family_divisor(
     parent: usize,
+    (mut peers, mut other): (u64, bool),
     ready: impl Iterator<Item = (usize, bool, bool)>,
 ) -> u64 {
-    let mut peers = 0;
-    let mut other = false;
     for (ppid, realtime, process) in ready {
         if realtime {
             return 1;
@@ -106,17 +105,26 @@ mod tests {
         let fork = (7, false, true);
         let other = (3, false, true);
         let family = |n| core::iter::repeat_n(fork, n);
-        let share = |n| super::family_divisor(7, family(n).chain([other]));
+        let share = |n| super::family_divisor(7, (0, false), family(n).chain([other]));
         assert_eq!(share(7), 1);
         assert_eq!(share(8), 8);
-        assert_eq!(share(80), 16);
-        assert_eq!(super::family_divisor(7, family(16)), 1);
+        assert_eq!(super::family_divisor(7, (7, true), family(1)), 8);
         assert_eq!(
-            super::family_divisor(7, family(16).chain([other, (3, true, false)])),
+            super::family_divisor(7, (16, false), [other].into_iter()),
+            16
+        );
+        assert_eq!(
+            super::family_divisor(7, (16, true), [(7, true, false)].into_iter()),
+            1
+        );
+        assert_eq!(share(80), 16);
+        assert_eq!(super::family_divisor(7, (0, false), family(16)), 1);
+        assert_eq!(
+            super::family_divisor(7, (0, false), family(16).chain([other, (3, true, false)])),
             1
         );
         assert_eq!(
-            super::family_divisor(7, family(7).chain([other, (7, false, false)])),
+            super::family_divisor(7, (0, false), family(7).chain([other, (7, false, false)])),
             1
         );
     }

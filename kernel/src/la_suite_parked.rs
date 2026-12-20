@@ -9,6 +9,11 @@ use core::ops::Range;
 pub(crate) struct Parked<const N: usize> {
     masks: [u64; N],
     ordinary: [u64; N],
+    // Subsets of ordinary. Account for a burst of forked leaders without
+    // loading every Task on every switch. Thread slots are never leaders.
+    leaders: [u64; N],
+    siblings: [u64; N],
+    family: usize,
     indefinite: bool,
     generation: u64,
 }
@@ -18,6 +23,9 @@ impl<const N: usize> Default for Parked<N> {
         Self {
             masks: [0; N],
             ordinary: [0; N],
+            leaders: [0; N],
+            siblings: [0; N],
+            family: 0,
             indefinite: false,
             generation: 0,
         }
@@ -31,16 +39,53 @@ impl<const N: usize> Parked<N> {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.ordinary.fill(0);
         self.unpark();
+        self.reset_ordinary();
+    }
+
+    fn reset_ordinary(&mut self) {
+        self.ordinary.fill(0);
+        self.leaders.fill(0);
+        self.siblings.fill(0);
     }
 
     pub(crate) fn forget_ordinary(&mut self, slot: usize) {
-        self.ordinary[slot / 64] &= !(1 << (slot % 64));
+        let keep = !(1 << (slot % 64));
+        self.ordinary[slot / 64] &= keep;
+        self.leaders[slot / 64] &= keep;
+        self.siblings[slot / 64] &= keep;
     }
 
     pub(crate) fn ordinary(&mut self, slot: usize) {
         self.ordinary[slot / 64] |= 1 << (slot % 64);
+    }
+
+    pub(crate) fn leader(&mut self, slot: usize, parent: usize) {
+        self.ordinary(slot);
+        self.leaders[slot / 64] |= 1 << (slot % 64);
+        if self.family == parent {
+            self.siblings[slot / 64] |= 1 << (slot % 64);
+        }
+    }
+
+    /// The caller still checks all dynamic events, including FIFO and
+    /// signal wakeups. A different large family takes the full scan. Once
+    /// the current family is small, change focus by dropping the summary.
+    pub(crate) fn known_family(&mut self, parent: usize) -> Option<(u64, bool)> {
+        let peers = self
+            .siblings
+            .iter()
+            .map(|bits| u64::from(bits.count_ones()))
+            .sum();
+        if self.family == parent {
+            return Some((peers, self.leaders != self.siblings));
+        }
+        if peers >= 8 {
+            return None;
+        }
+        self.reset_ordinary();
+        self.family = parent;
+        Some((0, false))
     }
 
     fn unpark(&mut self) {
@@ -83,40 +128,98 @@ impl<const N: usize> Parked<N> {
     }
 
     pub(crate) fn events(
-        mut self,
+        &self,
         end: usize,
         threads: Range<usize>,
-    ) -> impl Iterator<Item = usize> {
-        for (wait, normal) in self.masks.iter_mut().zip(self.ordinary) {
-            *wait |= normal;
-        }
-        self.candidates(end, threads)
+    ) -> impl Iterator<Item = usize> + use<N> {
+        self.scan(end, threads, true)
     }
 
     pub(crate) fn candidates(
-        self,
+        &self,
         end: usize,
         threads: Range<usize>,
-    ) -> impl Iterator<Item = usize> {
-        let range = move |range: Range<usize>| {
-            (range.start / 64..range.end.div_ceil(64)).flat_map(move |word| {
-                let base = word * 64;
-                let mut bits = !self.masks[word]
-                    & (u64::MAX << range.start.saturating_sub(base))
-                    & (u64::MAX >> (base + 64).saturating_sub(range.end));
-                core::iter::from_fn(move || {
-                    if bits == 0 {
-                        return None;
-                    }
-                    let index = bits.trailing_zeros();
-                    bits &= bits - 1;
-                    Some(base + index as usize)
-                })
-            })
+    ) -> impl Iterator<Item = usize> + use<N> {
+        self.scan(end, threads, false)
+    }
+
+    pub(crate) fn rotated(
+        &self,
+        end: usize,
+        threads: Range<usize>,
+        first: usize,
+    ) -> impl Iterator<Item = usize> + use<N> {
+        let mut scan = self.scan(end, threads, false);
+        let word = first / 64;
+        if first != 0 && word < scan.words {
+            let mask = u64::MAX << (first % 64);
+            // Start in the middle of this word. Its prefix is visited only
+            // on wrap, after every earlier word, including borrowed slots.
+            scan.pos = word;
+            scan.wrap = Some((word, scan.ready[word] & !mask));
+            scan.ready[word] &= mask;
+        }
+        scan
+    }
+
+    // Snapshot just the eligible bits. Slots can be woken while walking the
+    // snapshot. A thread borrowing a process slot must appear exactly once.
+    fn scan(&self, end: usize, threads: Range<usize>, events: bool) -> Scan<N> {
+        let last = if threads.is_empty() {
+            end
+        } else {
+            end.max(threads.end)
         };
-        // Threads can borrow high process slots. Fork and reap move the
-        // process frontier through that range, so visit overlaps once.
-        range(0..end).chain(range(threads.start.max(end)..threads.end))
+        let words = last.div_ceil(64);
+        let mut ready = [0; N];
+        for (word, dest) in ready[..words].iter_mut().enumerate() {
+            let begin = word * 64;
+            let below = |limit: usize| -> u64 {
+                if limit <= begin {
+                    0
+                } else {
+                    u64::MAX >> (begin + 64).saturating_sub(limit)
+                }
+            };
+            let live = below(end) | (below(threads.end) & !below(threads.start));
+            let exclude = self.masks[word] | if events { self.ordinary[word] } else { 0 };
+            *dest = live & !exclude;
+        }
+        Scan {
+            ready,
+            pos: 0,
+            words,
+            wrap: None,
+        }
+    }
+}
+
+struct Scan<const N: usize> {
+    ready: [u64; N],
+    pos: usize,
+    words: usize,
+    wrap: Option<(usize, u64)>,
+}
+
+impl<const N: usize> Iterator for Scan<N> {
+    type Item = usize;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.pos >= self.words {
+                let (word, bits) = self.wrap.take()?;
+                self.ready[word] = bits;
+                self.pos = 0;
+                self.words = word + 1;
+            }
+            let bits = &mut self.ready[self.pos];
+            if *bits != 0 {
+                let first = bits.trailing_zeros() as usize;
+                *bits &= *bits - 1;
+                return Some(self.pos * 64 + first);
+            }
+            self.pos += 1;
+        }
     }
 }
 
@@ -209,6 +312,62 @@ mod tests {
                 p.events(end, 397..424).collect::<Vec<_>>(),
                 live.filter(|&i| i != 418).collect::<Vec<_>>()
             );
+        }
+    }
+
+    #[test]
+    fn accounting_keeps_other_parents_and_threads_out_of_the_sibling_count() {
+        let mut p = Parked::<3>::default();
+        assert_eq!(p.known_family(7), Some((0, false)));
+        for i in 60..78 {
+            p.leader(i, 7);
+        }
+        p.ordinary(80);
+        // A thread alone cannot shorten a quantum.
+        assert_eq!(p.known_family(7), Some((18, false)));
+        p.leader(128, 3);
+        assert_eq!(p.known_family(7), Some((18, true)));
+        assert_eq!(p.known_family(3), None);
+        p.forget_ordinary(128);
+        assert_eq!(p.known_family(7), Some((18, false)));
+        for i in 60..74 {
+            p.forget_ordinary(i);
+        }
+        assert_eq!(p.known_family(7), Some((4, false)));
+        // A new focus must expose every previously cached slot to the
+        // event pass before subsequent summaries can omit it.
+        assert_eq!(p.known_family(3), Some((0, false)));
+        assert_eq!(p.events(130, 130..130).count(), 130);
+        p.leader(75, 3);
+        assert_eq!(p.known_family(3), Some((1, false)));
+        p.clear();
+        assert_eq!(p.known_family(3), Some((0, false)));
+    }
+
+    #[test]
+    fn rotation_scans_each_eligible_slot_exactly_once() {
+        let mut parked = Parked::<7>::default();
+        for i in (0..440).step_by(5) {
+            parked.sleep(i, false);
+        }
+        for (end, threads) in [
+            (0, 440..440),
+            (1, 440..440),
+            (64, 10..65),
+            (127, 416..440),
+            (416, 397..424),
+            (416, 440..440),
+        ] {
+            let all = (0..end)
+                .chain(threads.start.max(end)..threads.end)
+                .filter(|i| i % 5 != 0);
+            for start in 0..=441 {
+                let expected = all
+                    .clone()
+                    .filter(|&i| i >= start)
+                    .chain(all.clone().filter(|&i| i < start));
+                assert!(parked.rotated(end, threads.clone(), start).eq(expected));
+            }
         }
     }
 

@@ -162,6 +162,7 @@ impl Tasks<'_> {
     }
 
     fn job_transition(&mut self, group: usize, stopped: bool, status: i32) {
+        self.quiet.forget_ordinary(group);
         self.slots[group].stopped = stopped;
         self.slots[group].job_event = Some(status);
         self.notify_parent(group, status, true);

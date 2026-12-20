@@ -835,13 +835,25 @@ impl<'a> Tasks<'a> {
         // runnable siblings while another ordinary family is runnable.
         self.family_divisor = 1;
         if queue == DispatchQueue::GlobalOrdinary && self.process_end > 8 {
-            self.family_divisor = turns::family_divisor(
-                self.slots[owner].id.parent_pid,
-                self.candidates().filter(|&i| self.runnable(i)).map(|i| {
-                    let t = &self.slots[i];
-                    (t.id.parent_pid, t.scheduling.priority != 0, t.group == i)
-                }),
-            );
+            let parent = self.slots[owner].id.parent_pid;
+            let known = self.quiet.known_family(parent);
+            let info = |i: usize| {
+                let t = &self.slots[i];
+                (t.id.parent_pid, t.scheduling.priority != 0, t.group == i)
+            };
+            self.family_divisor = if let Some(counts) = known {
+                turns::family_divisor(
+                    parent,
+                    counts,
+                    self.events().filter(|&i| self.runnable(i)).map(info),
+                )
+            } else {
+                turns::family_divisor(
+                    parent,
+                    (0, false),
+                    self.candidates().filter(|&i| self.runnable(i)).map(info),
+                )
+            };
         }
         self.scheduled_at = constant_clock::ticks();
         self.reschedule_after_dispatch = false;
@@ -882,6 +894,11 @@ impl<'a> Tasks<'a> {
 
     // No task except the active one can enter a new wait. Signals, exit,
     // exec and remote policy changes invalidate the corresponding hints.
+    fn rotated(&self, first: usize) -> impl Iterator<Item = usize> + use<> {
+        self.quiet
+            .rotated(self.process_end, self.thread_start..self.thread_end, first)
+    }
+
     fn events(&self) -> impl Iterator<Item = usize> + use<> {
         self.quiet
             .events(self.process_end, self.thread_start..self.thread_end)
@@ -962,11 +979,7 @@ impl<'a> Tasks<'a> {
                     });
                 }
                 let first = self.active + 1;
-                let slot = self
-                    .candidates()
-                    .skip_while(|&slot| slot < first)
-                    .chain(self.candidates().take_while(|&slot| slot < first))
-                    .find(|&slot| eligible(slot));
+                let slot = self.rotated(first).find(|&slot| eligible(slot));
                 if let Some(slot) = slot {
                     return Some(Dispatch {
                         slot,
@@ -983,9 +996,7 @@ impl<'a> Tasks<'a> {
         let entering_global = self.turns.queue != DispatchQueue::GlobalOrdinary
             || self.slots[self.active].scheduling.priority != 0;
         let normal = self.turns.choose_global(
-            self.candidates()
-                .skip_while(|&slot| slot < first)
-                .chain(self.candidates().take_while(|&slot| slot < first))
+            self.rotated(first)
                 .filter(|&slot| self.slots[slot].scheduling.priority == 0 && self.runnable(slot)),
         );
         let slot = normal.or(realtime)?;
@@ -1063,7 +1074,13 @@ impl<'a> Tasks<'a> {
             };
             if !ready && task.signals.pending.mask == 0 && signal_mask == 0 {
                 match task.state {
-                    State::Ready if task.scheduling.priority == 0 => self.quiet.ordinary(slot),
+                    State::Ready if task.scheduling.priority == 0 => {
+                        if task.group != slot {
+                            self.quiet.ordinary(slot);
+                        } else if !task.stopped && !task.vfork_wait {
+                            self.quiet.leader(slot, task.id.parent_pid);
+                        }
+                    }
                     State::LocalIoWait(w) if w.independent_poll(files) => {
                         self.readers[slot] = w.reader_queue();
                         self.quiet.sleep(slot, false)
@@ -1508,6 +1525,7 @@ impl<'a> Tasks<'a> {
         task.started_at = constant_clock::ticks();
         task.thread_cpu = CpuTimes::ZERO;
         if vfork {
+            self.quiet.forget_ordinary(self.active);
             self.slots[self.active].vfork_wait = true;
             task.vfork_parent = Some(self.active);
         }
@@ -1525,6 +1543,7 @@ impl<'a> Tasks<'a> {
         if sp != 0 {
             task.context.regs[3] = sp;
         }
+        self.quiet.forget_ordinary(child);
         self.slots[child] = task;
         if thread {
             self.thread_start = self.thread_start.min(child);
@@ -1755,6 +1774,7 @@ impl<'a> Tasks<'a> {
         } else {
             State::Zombie(wait_status)
         };
+        self.quiet.forget_ordinary(slot);
         self.slots[slot].stopped = false;
         self.slots[slot].job_event = None;
         self.notify_parent(slot, wait_status, false);
@@ -1764,6 +1784,7 @@ impl<'a> Tasks<'a> {
                 continue;
             }
             if task.id.parent_pid == id.pid {
+                self.quiet.forget_ordinary(index);
                 task.id.parent_pid = 1; // suite supervisor adopts orphans
                 crate::suite::reportln!("[la-process] adopted={} from={}", task.id.pid, id.pid);
                 if let State::Zombie(status) = task.state {
