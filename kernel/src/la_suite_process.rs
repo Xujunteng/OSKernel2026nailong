@@ -1175,6 +1175,15 @@ impl<'a> Tasks<'a> {
             .events(self.process_end, self.thread_start..self.thread_end)
     }
 
+    // Start charging at selection, including address-space installation and
+    // the next scheduler pass. A short-period FIFO wake can otherwise spend
+    // most of a window switching roots without ever exhausting its budget.
+    fn charge_dispatch(&mut self, slot: usize, queue: DispatchQueue, now: u64) {
+        let realtime = self.slots[slot].scheduling.priority != 0
+            || matches!(queue, DispatchQueue::LocalOrdinary { .. });
+        self.rt_window.running(now, realtime);
+    }
+
     fn next_ready(&self, now: u64) -> Option<Dispatch> {
         // A higher-priority thread must not prevent its group from being
         // terminated. Fatal signals also bypass the class window.
@@ -1458,6 +1467,7 @@ impl<'a> Tasks<'a> {
                 if self.near_fifo(sleep, &next, now, case_limit) {
                     continue;
                 }
+                self.charge_dispatch(next.slot, next.queue, now);
                 return Some(next);
             }
             #[cfg(feature = "ltp-target-timeout")]
@@ -2137,7 +2147,7 @@ pub(super) fn run(
         if now >= case_limit {
             break;
         }
-        tasks.rt_window.running(now, false);
+        tasks.charge_dispatch(tasks.active, tasks.turns.queue, now);
         // Pipe endpoints can also close during exec, dup replacement or exit.
         // Observe all such transitions before running another user instruction.
         let (woke, sleep) = tasks.wake_waiters(now, fs.descriptors);
@@ -2163,6 +2173,7 @@ pub(super) fn run(
             if tasks.near_fifo(sleep, &next, now, case_limit) {
                 continue;
             }
+            tasks.charge_dispatch(next.slot, next.queue, now);
             tasks.switch(next.slot, next.queue, space, fs.descriptors);
             continue;
         }
