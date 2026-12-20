@@ -36,6 +36,8 @@ pub use memory_set::remap_test;
 pub use memory_set::{KERNEL_SPACE, MapPermission, MemorySet, TaskAddressSpace};
 pub use page_table::PageTableEntry;
 #[cfg(feature = "disk-suite")]
+pub(crate) use page_table::check_user_range;
+#[cfg(feature = "disk-suite")]
 pub(crate) use page_table::copy_from_user;
 use page_table::{PTEFlags, PageTable};
 pub(crate) use page_table::{

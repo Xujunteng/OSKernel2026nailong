@@ -44,9 +44,29 @@ impl Select {
         ))
     }
 
+    // Visit a descriptor only once even when several sets request it.
+    // Ignore padding bits in the last native word, including on retries.
+    fn requested_fds(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.nfds.div_ceil(64)).flat_map(|word| {
+            let offset = word * 8;
+            let width = (self.nfds - word * 64).min(64);
+            let mut bits = self.requested.iter().fold(0u64, |bits, set| {
+                bits | u64::from_le_bytes(set[offset..offset + 8].try_into().unwrap())
+            }) & (u64::MAX >> (64 - width));
+            core::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let fd = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(fd)
+            })
+        })
+    }
+
     #[cfg(target_arch = "loongarch64")]
     pub(crate) fn has_fds(&self) -> bool {
-        self.requested.iter().flatten().any(|&byte| byte != 0)
+        self.requested_fds().next().is_some()
     }
 
     pub(crate) fn ready<U: User>(
@@ -74,12 +94,9 @@ impl Select {
         let mut count = 0;
         let mut sockets = false;
         let mut tcp_polled = false;
-        for fd in 0..self.nfds {
+        for fd in self.requested_fds() {
             let index = fd / 8;
             let bit = 1 << (fd % 8);
-            if !self.requested.iter().any(|set| set[index] & bit != 0) {
-                continue;
-            }
             let (ready, always, socket) = files.fd_events(fd, &mut tcp_polled)?;
             sockets |= socket;
             let events = ready | always;
@@ -104,6 +121,98 @@ impl Select {
             }
         }
         Ok((Some(count), sockets))
+    }
+}
+
+/// Hint for a sleeping select, keyed by socket identity instead of fd.
+/// No user pointers survive. Regular polling still handles wire events,
+/// faults, signals, fd reuse and the original deadline.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[derive(Default)]
+pub(crate) struct SocketWatch {
+    keys: alloc::vec::Vec<(crate::ipv4::SocketId, bool, bool, bool)>,
+    epoch: usize,
+    tcp_progress: usize,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl SocketWatch {
+    pub(crate) fn watch(&mut self, files: &FileState, select: &Select) {
+        self.keys.clear();
+        self.epoch = crate::ipv4::pressure_epoch();
+        self.tcp_progress = crate::ipv4::tcp::local_progress();
+        for fd in select.requested_fds() {
+            let Ok((_, file)) = files.open_file(fd) else {
+                continue;
+            };
+            let super::Object::Socket(socket) = file.object else {
+                continue;
+            };
+            let wants = |set: usize| select.requested[set][fd / 8] & (1 << (fd % 8)) != 0;
+            let (id, tcp) = socket.wait_key();
+            if self.keys.try_reserve(1).is_err() {
+                break;
+            }
+            self.keys.push((id, tcp, wants(0), wants(1)));
+        }
+    }
+
+    // Keep an idle select asleep only for an intact, all-IPv4 request.
+    // Re-read every descriptor in the waiter's own table on this tick.
+    // A changed binding, incomplete snapshot or mixed set needs a full retry.
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn still_waiting(&self, files: &FileState, tid: usize, select: &Select) -> bool {
+        if self.keys.is_empty() {
+            return false;
+        }
+        let Some(table) = files.table_for_waiter(tid) else {
+            return false;
+        };
+        let mut keys = self.keys.iter();
+        let mut polled = false;
+        for fd in select.requested_fds() {
+            let Some(&(id, tcp, read, write)) = keys.next() else {
+                return false;
+            };
+            let Ok(entry) = files.fd_in(table, fd) else {
+                return false;
+            };
+            let Some(file) = files.files[entry.slot()] else {
+                return false;
+            };
+            let super::Object::Socket(socket) = file.object else {
+                return false;
+            };
+            if socket.wait_key() != (id, tcp) || file.flags & super::O_PATH != 0 {
+                return false;
+            }
+            let (ready, always) = socket.events(&mut polled);
+            if always != 0
+                || (read && ready & super::POLLIN != 0)
+                || (write && ready & super::POLLOUT != 0)
+            {
+                return false;
+            }
+        }
+        keys.next().is_none()
+    }
+
+    pub(crate) fn changed(&mut self) -> bool {
+        let epoch = crate::ipv4::pressure_epoch();
+        let tcp = crate::ipv4::tcp::local_progress();
+        if (self.epoch == epoch && self.tcp_progress == tcp) || self.keys.is_empty() {
+            return false;
+        }
+        self.epoch = epoch;
+        self.tcp_progress = tcp;
+        self.keys.iter().any(|&(id, tcp, read, write)| {
+            if !tcp {
+                return read && crate::ipv4::udp::queued(id) == Some(true);
+            }
+            let mut polled = true;
+            let (r, w, _, hup, err) = crate::ipv4::tcp::events(id, &mut polled);
+            (read && (r || hup || err)) || (write && (w || err))
+        })
     }
 }
 

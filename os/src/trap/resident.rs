@@ -75,6 +75,7 @@ fn attempt(regs: &[usize; 32]) -> Option<usize> {
             }
             Some(crate::task::disk_suite::signals::sigaction(args) as usize)
         }
+        op @ (206 | 207) => crate::disk::resident_socket_io(op, args),
         _ => None,
     }
 }

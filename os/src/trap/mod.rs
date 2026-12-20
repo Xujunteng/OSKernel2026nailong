@@ -199,6 +199,23 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize) -> usize {
     let cx = inner.get_trap_cx();
     cx.remaining = 0;
     cx.system_ticks = 0;
+    // A queue hint is only used to amortize a shadow-root copy. Every
+    // entry still resolves the current fd, addresses and live queue limits.
+    if matches!(cx.x[17], 206 | 207) {
+        if !(1..=crate::config::PAGE_SIZE).contains(&cx.x[10])
+            || !crate::ipv4::local_burst(cx.x[10])
+            || !inner.signals.can_batch_queries()
+            || !crate::task::disk_suite::itimer::can_batch_queries()
+        {
+            return user;
+        }
+        let Some(shadow) = resident::prepare(cx, user) else {
+            return user;
+        };
+        cx.inline_until = crate::task::disk_suite::itimer::next().unwrap_or(usize::MAX);
+        cx.remaining = 32;
+        return shadow;
+    }
     let query = cx.x[17];
     if !matches!(query, 64 | 72 | 79 | 80 | 113 | 134 | 172 | 173 | 178)
         || !inner.signals.can_batch_queries()

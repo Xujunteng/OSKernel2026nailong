@@ -918,13 +918,13 @@ impl crate::vfs::User for UserMemory {
         let mut out_off = 0;
         for &(src, step) in &chunks[..count] {
             // SAFETY: complete user range was validated and PLV3 is stopped.
-            unsafe { src.copy_to_nonoverlapping(output.as_mut_ptr().add(out_off), step) };
+            unsafe { copy_user_bytes(src, output.as_mut_ptr().add(out_off), step) };
             out_off += step;
         }
         if done < len {
             walk_user(address + done, len - done, false, |source, offset, n| {
                 // SAFETY: remaining pages were validated above while PLV3 is stopped.
-                unsafe { source.copy_to_nonoverlapping(output.as_mut_ptr().add(done + offset), n) };
+                unsafe { copy_user_bytes(source, output.as_mut_ptr().add(done + offset), n) };
             });
         }
         Ok(())
@@ -967,18 +967,13 @@ impl crate::vfs::User for UserMemory {
         let mut in_off = 0;
         for &(dst, step) in &chunks[..count] {
             // SAFETY: complete user range was validated writable before the first store.
-            unsafe { input.as_ptr().add(in_off).copy_to_nonoverlapping(dst, step) };
+            unsafe { copy_user_bytes(input.as_ptr().add(in_off), dst, step) };
             in_off += step;
         }
         if done < len {
             walk_user(address + done, len - done, true, |target, offset, n| {
                 // SAFETY: remaining pages were validated writable above while PLV3 is stopped.
-                unsafe {
-                    input
-                        .as_ptr()
-                        .add(done + offset)
-                        .copy_to_nonoverlapping(target, n)
-                };
+                unsafe { copy_user_bytes(input.as_ptr().add(done + offset), target, n) };
             });
         }
         Ok(())
