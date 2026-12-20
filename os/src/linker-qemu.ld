@@ -16,6 +16,11 @@ SECTIONS
         strampoline = .;
         *(.text.trampoline);
         . = ALIGN(4K);
+        /* Group hot memory primitives at the start of the next kernel
+         * text page. Keep inner loops (including unaligned byte ranges)
+         * from straddling instruction pages as unrelated code changes.
+         * The trampoline stays isolated. No extra padding is required. */
+        *(.text.*memcpy* .text.*memmove* .text.memset .text.memcmp)
         *(.text .text.*)
     }
 

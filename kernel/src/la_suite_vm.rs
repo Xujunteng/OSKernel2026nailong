@@ -1187,6 +1187,40 @@ pub(super) fn refresh(space: &mut AddressSpace<'_>) {
     });
 }
 
+/// Try one private first access with the active user root still installed.
+/// Do not enter file or COW code, allocate sparse directories (which may
+/// evict other translations), or change executable mappings. A miss leaves
+/// the fault for the normal signal / VM path. The caller invalidates the
+/// affected pair before re-entry, keeping the full flush on the next switch.
+pub(super) fn first_access(space: &mut AddressSpace<'_>, address: usize, write: bool) -> bool {
+    if !(BASE..BASE + VM_BYTES).contains(&address) || address >= crate::linux_vm::RESERVATION_START
+    {
+        return false;
+    }
+    with_vm(|vm| {
+        let layout = &vm.layouts[vm.active];
+        let index = (address - BASE) / PAGE;
+        let Some(prot @ (1 | 3)) = layout.page_prot(address) else {
+            return false;
+        };
+        if (write && prot & 2 == 0) || layout.page_shared(address) {
+            return false;
+        }
+        match vm.pages[vm.active].get(index) {
+            Backing::Empty => {}
+            Backing::Zero if write => {}
+            _ => return false,
+        }
+        let Some(backing) = vm.materialize(index, write, false) else {
+            return false;
+        };
+        let va = BASE + index * PAGE;
+        let _ = space.unmap_user(va);
+        install(space, va, backing, prot, &vm.refs);
+        true
+    })
+}
+
 /// Retry a permitted missing-page or write-protection fault. Illegal reads,
 /// writes and instruction fetches continue to the existing signal path.
 pub(super) fn resolve_fault(address: usize, ecode: usize, space: &mut AddressSpace<'_>) -> bool {
@@ -1728,28 +1762,55 @@ pub(super) fn independent_ram_buffer(ptr: usize, len: usize) -> bool {
     })
 }
 
-/// Resolve one resident, private anonymous fragment for synchronous pipe I/O.
-/// Never satisfy a store using memory still shared with a fork child.
-pub(super) fn anonymous_resident(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
-    let offset = ptr % PAGE;
-    if len > PAGE - offset || !(BASE..BASE + VM_BYTES).contains(&ptr) {
+// The short PLV3 return path may copy anonymous pages that won't require
+// allocation, COW, a file lookup or a TLB update in chunk(). Never fault here.
+pub(super) fn resident_anon(va: usize, write: bool) -> Option<*mut u8> {
+    with_vm(|vm| {
+        let task = vm.active;
+        let required = if write { 2 } else { 1 };
+        if vm.layouts[task].page_prot(va)? & required == 0 {
+            return None;
+        }
+        let backing = vm.pages[task].get((va - BASE) / PAGE);
+        match backing {
+            Backing::Anon(id) if !write || vm.refs.users(id) == 1 => {}
+            Backing::Zero if !write => {}
+            _ => return None,
+        }
+        let address = backing.address(&vm.refs)?;
+        // SAFETY: the frame remains owned by this VM throughout the copy.
+        Some(unsafe { address.as_ptr().add(va % PAGE) })
+    })
+}
+
+/// Translate a single-page user buffer that is already resident and requires no
+/// COW split, lazy allocation, or VFS file page-in. Returns `None` if the page
+/// needs materialization or `AddressSpace` refresh, leaving state untouched.
+pub(super) fn resident_slice(va: usize, len: usize, write: bool) -> Option<*mut u8> {
+    let offset = va % PAGE;
+    if len == 0 || len > PAGE - offset {
+        return None;
+    }
+    let end = va.checked_add(len)?;
+    if va < BASE || end > BASE + VM_BYTES {
         return None;
     }
     with_vm(|vm| {
-        let index = (ptr - BASE) / PAGE;
+        let task = vm.active;
+        let prot = vm.layouts[task].page_prot(va)?;
         let required = if write { 2 } else { 1 };
-        if vm.layouts[vm.active].page_prot(ptr)? & required == 0 {
+        if prot & required == 0 {
             return None;
         }
-        let Backing::Anon(id) = vm.pages[vm.active].get(index) else {
-            return None;
+        let index = (va - BASE) / PAGE;
+        let base = match vm.pages[task].slots[index] {
+            Backing::Anon(id) if !write || vm.refs.users(id) == 1 => vm.refs.anon_data(id),
+            Backing::Shared(id) | Backing::Shm(id, _) => data(id),
+            Backing::Zero | Backing::Empty if !write => ZERO.0.as_ptr().cast_mut(),
+            _ => return None,
         };
-        if write && vm.refs.users(id) != 1 {
-            return None;
-        }
-        // SAFETY: this is the live per-process backing, not a mapped file.
-        // The caller copies synchronously and does not fault in pages.
-        Some(unsafe { vm.refs.anon_data(id).add(offset) })
+        // SAFETY: `offset + len <= PAGE`, and `base` points to a pinned live frame.
+        Some(unsafe { base.add(offset) })
     })
 }
 

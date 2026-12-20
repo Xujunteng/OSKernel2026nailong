@@ -84,8 +84,74 @@ fn child(f: impl FnOnce(), status: i32) {
     check(status == observed, 18);
 }
 
+// The synthetic image has a writable executable load segment. A pread
+// replaces a previously executed addi without a user fence.i.
+static mut CODE: [u32; 2] = [0x00100513, 0x00008067];
+
+fn resident_retry() {
+    let fd = sys(
+        56,
+        [
+            (-100isize) as usize,
+            c"/tmp/retry".as_ptr() as usize,
+            0x242,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    let base = sys(222, [0, 4 * 4096, 3, 0x22, usize::MAX, 0]);
+    check(fd >= 0 && base > 0, 30);
+    let fd = fd as usize;
+    let p = base as usize + 4096;
+    // Prime both the fd and the zero-page read translation.
+    for _ in 0..2 {
+        check(sys(64, [fd, p, 8, 0, 0, 0]) == 8, 31);
+    }
+    let (mut value, mut sentinel, mut call) = (0x12345678usize, 0x76543210usize, 64usize);
+    // SAFETY: writable private zero leaf. a7 deliberately looks like write.
+    unsafe {
+        asm!("sd a0, 0(a1)", inout("a0") value, in("a1") p, inout("a7") call,
+             inout("t2") sentinel, options(nostack));
+    }
+    check((value, sentinel, call) == (0x12345678, 0x76543210, 64), 32);
+    check(sys(64, [fd, p, 8, 0, 0, 0]) == 8, 33);
+    check(sys(62, [fd, 0, 1, 0, 0, 0]) == 24, 34);
+    let dst = p + 8192 - 3;
+    // SAFETY: materialize both writable destination pages before copyout.
+    unsafe {
+        (dst as *mut u8).write_volatile(1);
+        ((dst + 23) as *mut u8).write_volatile(1);
+    }
+    check(sys(67, [fd, dst, 24, 0, 0, 0]) == 24, 35);
+    // SAFETY: the entire unaligned range is in the live mapping.
+    check(
+        unsafe { (dst as *const [usize; 3]).read_unaligned() } == [0, 0, value],
+        36,
+    );
+    check(sys(64, [fd, dst, 24, 0, 0, 0]) == 24, 37);
+    check(sys(62, [fd, 0, 1, 0, 0, 0]) == 48, 38);
+    let code = (&raw mut CODE) as usize;
+    // SAFETY: both instruction sequences return a small integer in a0.
+    let execute: unsafe extern "C" fn() -> usize = unsafe { core::mem::transmute(code) };
+    check(unsafe { execute() } == 1, 39);
+    let patch = 0x02a00513u32;
+    check(
+        sys(68, [fd, (&raw const patch) as usize, 4, 0, 0, 0]) == 4,
+        40,
+    );
+    check(
+        sys(67, [fd, code, 4, 0, 0, 0]) == 4 && unsafe { execute() } == 42,
+        42,
+    );
+    check(sys(62, [fd, 0, 1, 0, 0, 0]) == 48, 43);
+    check(sys(57, [fd, 0, 0, 0, 0, 0]) == 0, 44);
+    check(sys(215, [base as usize, 4 * 4096, 0, 0, 0, 0]) == 0, 45);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
+    resident_retry();
     let page = sys(222, [0, 4096, 1, 0x22, usize::MAX, 0]);
     check(page > 0, 19);
     let addr = page as usize + 9;

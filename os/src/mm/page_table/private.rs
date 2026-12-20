@@ -36,6 +36,10 @@ impl PageTableEntry {
     }
 
     pub(super) fn resolve_private_store(&mut self) -> bool {
+        self.promote_private(true)
+    }
+
+    fn promote_private(&mut self, reclaim: bool) -> bool {
         if !self.private_write_allowed()
             || !self
                 .flags()
@@ -45,7 +49,7 @@ impl PageTableEntry {
             return false;
         }
         let backing = (self.ppn() != zero_ppn()).then(|| self.ppn());
-        let Some(ppn) = make_private_writable(backing) else {
+        let Some(ppn) = make_private_writable(backing, reclaim) else {
             return false;
         };
         let flags = self.flags() | PTEFlags::W;
@@ -272,7 +276,7 @@ impl PageTable {
     // executable pages, file faults and permission failures take a full trap.
     pub(in crate::mm) fn resolve_zero_store(&self, vpn: VirtPageNum) -> bool {
         self.find_pte(vpn).is_some_and(|pte| {
-            pte.ppn() == zero_ppn() && !pte.executable() && pte.resolve_private_store()
+            pte.ppn() == zero_ppn() && !pte.executable() && pte.promote_private(false)
         })
     }
 

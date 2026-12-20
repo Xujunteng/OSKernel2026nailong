@@ -8,7 +8,7 @@ use crate::{
 use alloc::{vec, vec::Vec};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
-    phy::{Loopback, Medium},
+    phy::Medium,
     socket::udp as datagram,
     time::Instant,
     wire::{
@@ -23,6 +23,8 @@ mod multicast;
 pub(crate) mod tcp;
 #[path = "ipv4/udp_rx.rs"]
 mod udp_rx;
+#[cfg(target_arch = "riscv64")]
+pub(crate) use udp_rx::burst as local_burst;
 
 use multicast::{Memberships, is_group};
 
@@ -30,12 +32,26 @@ const LOCAL: [u8; 4] = [127, 0, 0, 1];
 const NIC: [u8; 4] = [10, 0, 2, 15]; // QEMU user networking default guest address
 const WILDCARD: [u8; 4] = [0; 4];
 const UDP_MAX: usize = 65_535 - 20 - 8;
+// Datagram length and aggregate receive credit are different limits.
+// Allow an unconfigured receiver one additional full datagram. Sender,
+// explicit socket limits, packet count and the shared memory cap stay fixed.
+const UDP_DEFAULT_RX: usize = 2 * UDP_MAX;
 const WIRE_MAX: usize = 1500 - 20 - 8;
 const WIRE_PACKETS: usize = 8;
 const WIRE_BUFFER: usize = 2 * WIRE_MAX;
 const FIRST_PORT: u16 = 49152;
 const MAX_SOCKETS: usize = 32;
 pub(crate) type SocketId = usize;
+
+// Backpressure is a reason to recheck local network descriptors before the
+// next device tick. It never establishes readiness or changes the timeout.
+static PRESSURE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(crate) fn pressure_epoch() -> usize {
+    PRESSURE.load(core::sync::atomic::Ordering::Relaxed)
+}
+fn note_pressure() {
+    PRESSURE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
 type Result<T> = core::result::Result<T, isize>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,15 +223,86 @@ impl Socket {
     }
 }
 
+#[cfg(target_arch = "loongarch64")]
+use local_ip::Loopback;
+#[cfg(not(target_arch = "loongarch64"))]
+use smoltcp::phy::Loopback;
+
+// The kernel's page-aligned buddy allocator can put both the socket ring
+// and an IP packet at identical page indexes in QEMU's translation cache.
+// Offset the packet by a page when this fits the existing allocation class.
+// Give smoltcp exactly the original byte slice in both directions.
+#[cfg(target_arch = "loongarch64")]
+mod local_ip {
+    use alloc::{collections::VecDeque, vec, vec::Vec};
+    use smoltcp::{phy, time::Instant};
+
+    pub(super) struct Packet {
+        storage: Vec<u8>,
+        start: usize,
+    }
+
+    pub(super) struct Loopback(VecDeque<Packet>);
+
+    impl Loopback {
+        pub(super) fn new(medium: phy::Medium) -> Self {
+            debug_assert_eq!(medium, phy::Medium::Ip);
+            Self(VecDeque::new())
+        }
+    }
+
+    impl phy::Device for Loopback {
+        type RxToken<'a> = Packet;
+        type TxToken<'a> = &'a mut Self;
+
+        fn capabilities(&self) -> phy::DeviceCapabilities {
+            phy::Loopback::new(phy::Medium::Ip).capabilities()
+        }
+
+        fn receive(&mut self, _: Instant) -> Option<(Packet, &mut Self)> {
+            Some((self.0.pop_front()?, self))
+        }
+
+        fn transmit(&mut self, _: Instant) -> Option<&mut Self> {
+            Some(self)
+        }
+    }
+
+    impl phy::TxToken for &mut Loopback {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, emit: F) -> R {
+            let page = crate::la::mm::PAGE_SIZE;
+            let start = if len.next_power_of_two() - len >= page {
+                page
+            } else {
+                0
+            };
+            let mut storage = vec![0; len + start];
+            let result = emit(&mut storage[start..]);
+            self.0.push_back(Packet { storage, start });
+            result
+        }
+    }
+
+    impl phy::RxToken for Packet {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, receive: F) -> R {
+            receive(&self.storage[self.start..])
+        }
+    }
+}
+
 struct Network {
     loopback: Loopback,
     iface: Interface,
     sockets: SocketSet<'static>,
     wire: Option<Wire>,
     descriptors: Vec<Socket>,
-    udp_storage: usize,
+    udp_storage: udp_rx::Payloads,
     tcp: tcp::Table,
     next_id: SocketId,
+    #[cfg(target_arch = "riscv64")]
+    local_sender: Option<SocketId>,
+    #[cfg(target_arch = "loongarch64")]
+    udp_turn: Option<(SocketId, SocketId)>,
     next_port: u16,
 }
 impl Network {
@@ -243,9 +330,13 @@ impl Network {
             sockets: SocketSet::new(Vec::new()),
             wire,
             descriptors: Vec::new(),
-            udp_storage: 0,
+            udp_storage: udp_rx::Payloads::default(),
             tcp: tcp::Table::default(),
             next_id: 1,
+            #[cfg(target_arch = "riscv64")]
+            local_sender: None,
+            #[cfg(target_arch = "loongarch64")]
+            udp_turn: None,
             next_port: FIRST_PORT,
         }
     }
@@ -271,7 +362,10 @@ impl Network {
             local: UNBOUND,
             peer: None,
             reuse_address: false,
-            buffers: BufferSizes::new(UDP_MAX),
+            buffers: BufferSizes {
+                rx: UDP_DEFAULT_RX,
+                tx: UDP_MAX,
+            },
             groups: Memberships::default(),
             received: udp_rx::Queue::default(),
             last_wire_poll: None,
@@ -283,7 +377,8 @@ impl Network {
         if let Ok(i) = self.slot(id) {
             self.drain_port(self.descriptors[i].local.port);
             let s = self.descriptors.swap_remove(i);
-            self.udp_storage -= s.received.storage();
+            self.udp_storage
+                .close(&s.received, self.descriptors.is_empty());
             if let Some(h) = s.wire_handle {
                 self.wire.as_mut().unwrap().sockets.remove(h);
             }
@@ -382,8 +477,19 @@ impl Network {
         });
         Ok(())
     }
-    fn send(&mut self, id: SocketId, mut to: Endpoint, data: Vec<u8>) -> Result<udp::Sent> {
+    fn udp_peer(&self, s: &Socket, source: [u8; 4]) -> Endpoint {
+        Endpoint {
+            addr: if s.local.addr == WILDCARD || is_group(s.local.addr) {
+                source
+            } else {
+                s.local.addr
+            },
+            port: s.local.port,
+        }
+    }
+    fn send(&mut self, id: SocketId, to: Option<Endpoint>, data: Vec<u8>) -> Result<udp::Sent> {
         let before = self.get(id)?;
+        let mut to = to.or(before.peer).ok_or(-89isize)?;
         let source = self.udp_source(to)?;
         if to.addr == WILDCARD {
             to.addr = LOCAL;
@@ -396,18 +502,13 @@ impl Network {
         if !is_local && before.local.addr[0] == 127 {
             return Err(-101);
         }
-        if before.local.port == 0 {
+        let s = if before.local.port == 0 {
             self.bind(id, UNBOUND)?;
-        }
-        let s = self.get(id)?;
-        let peer = Endpoint {
-            addr: if s.local.addr == WILDCARD || is_group(s.local.addr) {
-                source
-            } else {
-                s.local.addr
-            },
-            port: s.local.port,
+            self.get(id)?
+        } else {
+            before
         };
+        let peer = self.udp_peer(s, source);
         if multicast {
             return Ok(self.deliver_multicast(id, to, peer, data));
         }
@@ -439,6 +540,13 @@ static NETWORK: UPSafeCell<Option<Network>> = unsafe { UPSafeCell::new(None) };
 fn with<T>(f: impl FnOnce(&mut Network) -> T) -> T {
     f(NETWORK.exclusive_access().get_or_insert_with(Network::new))
 }
+// A hint for one voluntary yield before parking, never proof of readiness.
+// IDs do not repeat. A stale hint can only cost a single retry.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn take_local_turn(id: SocketId) -> bool {
+    with(|n| n.local_sender.take() == Some(id))
+}
+
 /// The local IP device is installed once and has no carrier transitions.
 pub(crate) fn loopback_up() -> bool {
     with(|net| net.iface.has_ip_addr(Ipv4Address::from(LOCAL)))
@@ -458,6 +566,7 @@ pub(crate) fn reset() {
 }
 
 pub(crate) mod udp {
+    pub(crate) use super::udp_rx::{pop_resident, push_resident};
     use super::*;
     pub(crate) fn membership(
         id: SocketId,
@@ -525,6 +634,8 @@ pub(crate) mod udp {
         pub bytes: usize,
         pub readable: Option<SocketId>,
         pub pressure: bool,
+        #[cfg(target_arch = "loongarch64")]
+        pub reply: bool,
     }
     impl Sent {
         pub(super) fn new(bytes: usize) -> Self {
@@ -532,11 +643,24 @@ pub(crate) mod udp {
                 bytes,
                 readable: None,
                 pressure: false,
+                #[cfg(target_arch = "loongarch64")]
+                reply: false,
             }
         }
     }
-    pub(crate) fn send(id: SocketId, to: Endpoint, data: Vec<u8>) -> Result<Sent> {
-        with(|n| n.send(id, to, data))
+    // As with recv, copy is synchronous and must not schedule or re-enter
+    // the network. Publish only a completely overwritten datagram.
+    pub(crate) fn send(
+        id: SocketId,
+        to: Option<Endpoint>,
+        len: usize,
+        copy: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<Sent> {
+        with(|n| {
+            let mut data = n.udp_storage.take(len)?;
+            copy(&mut data)?;
+            n.send(id, to, data)
+        })
     }
     // User ranges have already been checked. The copy runs synchronously
     // on this hart and must not re-enter the network or schedule a task.
@@ -549,33 +673,34 @@ pub(crate) mod udp {
     }
     // A waiter only needs to recheck the local queue before parking.
     // The ordinary timed retry still polls the NIC.
-    #[cfg(target_arch = "riscv64")]
     pub(crate) fn queued(id: SocketId) -> Option<bool> {
         with(|n| n.get(id).ok().map(|s| !s.received.is_empty()))
     }
-    pub(crate) fn readable(id: SocketId) -> bool {
-        with(|n| n.pending(id).is_ok())
-    }
-    pub(crate) fn writable(id: SocketId) -> bool {
+    pub(crate) fn events(id: SocketId, tcp_polled: bool) -> (bool, bool) {
         with(|n| {
-            let Ok(s) = n.get(id) else {
-                return false;
+            let Ok(i) = n.slot(id) else {
+                return (false, false);
             };
+            let read = n.pending(i, tcp_polled).is_ok();
+            let s = &n.descriptors[i];
             // Local delivery has no outstanding transmit queue. Unconnected
             // sockets can choose a local destination even if the NIC is busy.
             if s.peer
                 .is_some_and(|p| p.addr[0] == 127 || p.addr == NIC || is_group(p.addr))
             {
-                return true;
+                return (read, true);
             }
             let unconnected = s.peer.is_none();
             let tx = s.buffers.tx;
             let (Some(h), Some(w)) = (s.wire_handle, n.wire.as_mut()) else {
-                return unconnected;
+                return (read, unconnected);
             };
             let status = w.poll(now());
             let socket = w.sockets.get::<datagram::Socket>(h);
-            unconnected || (status.is_ok() && socket.can_send() && socket.send_queue() < tx)
+            (
+                read,
+                unconnected || (status.is_ok() && socket.can_send() && socket.send_queue() < tx),
+            )
         })
     }
 }

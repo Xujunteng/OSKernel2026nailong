@@ -32,12 +32,13 @@ use core::arch::{asm, global_asm};
 use riscv::interrupt::{Exception, Interrupt, Trap};
 use riscv::register::{mtvec::TrapMode, scause, sie, stval, stvec};
 
-// Values 1 and 2 are reserved for completed ecalls (including a copyout
-// needing fence.i). A store retry must never advance sepc or replace a0.
+// Resident handler ABI. Only completed ecalls replace a0 and advance sepc.
+const COPYOUT_EXEC: usize = 2;
 const RETRY_STORE: usize = 3;
 global_asm!(
     include_str!("trap.S"),
     disk_fp = const cfg!(feature = "disk-suite") as usize,
+    copyout_exec = const COPYOUT_EXEC,
     retry_store = const RETRY_STORE,
 );
 /// initialize CSR `stvec` as the entry of `__alltraps`
@@ -229,11 +230,21 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize, retry_store:
     let query = cx.x[17];
     let shadow = resident::prepare(cx, user);
     let resume = shadow.unwrap_or(user);
-    // Only the arming hint is shared. Each inline path must recheck the
-    // actual trap, its arguments, pending work and the timeout boundary.
+    let socket = !retry_store
+        && matches!(query, 206 | 207)
+        && (1..=crate::config::PAGE_SIZE).contains(&cx.x[10])
+        && crate::ipv4::local_burst(cx.x[10]);
+    // A resolved store or a prior result is only a hint. Large transfers,
+    // EOF and failed calls don't justify copying a root page for the next
+    // ecall. The handler rechecks the actual operation and all arguments.
     let window = retry_store
+        || socket
         || match query {
-            35 | 56 | 57 | 63..=70 | 72 | 79 | 80 | 113 | 115 | 129 | 134 | 135 | 139 | 291 => true,
+            63..=70 => (1..=crate::disk::RESIDENT_FILE_BYTES).contains(&cx.x[10]),
+            35 | 56 | 57 | 62 | 72 | 79 | 80 | 82 | 83 | 113 | 115 | 129 | 134 | 135 | 139
+            | 291 => true,
+            // Thread startup and hand-off often lead directly to signal mask
+            // or robust-list registration. This hint never answers a syscall.
             98 | 99 | 220 | 226 | 435 => (cx.x[10] as isize) >= 0,
             _ => false,
         };
@@ -250,8 +261,14 @@ fn prepare_batch(task: &crate::task::TaskControlBlock, user: usize, retry_store:
         let Some(shadow) = shadow else {
             return user;
         };
-        crate::disk::start_path_window();
-        cx.remaining = 32;
+        let tgid = task.tgid();
+        let pid = task.getpid();
+        let cred = *task.credentials.exclusive_access();
+        let fsize = crate::task::disk_suite::rlimit::fsize_soft_limit();
+        if !crate::disk::prepare_resident_batch(tgid, pid, cred, user, fsize) {
+            return resume;
+        }
+        cx.remaining = if socket { 32 } else { 4096 };
         return shadow;
     }
     drop(inner);

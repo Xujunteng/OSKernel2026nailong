@@ -28,29 +28,74 @@ __alltraps:
     sd t2, 7*8(sp)
     sd a0, 10*8(sp)
     sd a1, 11*8(sp)
-    # Only the resident root can also retry a first write into a zero
-    # leaf. Interrupts and all other faults always take the full handler.
+    # Only a resident root can retry a store page fault.
     rdtime a0
     li a1, 0
     ld t0, 72*8(sp)
     beqz t0, .Lfull_trap
     ld t1, 75*8(sp)
     bgeu a0, t1, .Lfull_trap
-    csrr t1, scause
-    li t2, 8
-    beq t1, t2, .Lcheck_interrupts
-    li t2, 15
-    bne t1, t2, .Lfull_trap
-    ld t1, 70*8(sp)
-    bnez t1, .Lfull_trap
-.Lcheck_interrupts:
     csrr t1, sip
     csrr t2, sie
     and t1, t1, t2
     bnez t1, .Lfull_trap
+    csrr t1, scause
+    li t2, 8
+    beq t1, t2, .Lecall
+    li t2, 15
+    bne t1, t2, .Lfull_trap
+    ld t1, 70*8(sp)
+    bnez t1, .Lfull_trap
+    j .Lresident_go
+.Lecall:
     ld t1, 70*8(sp)
     bnez t1, .Lidentity
-    # A nonblocking resident attempt also saves FP and CSR state.
+    # Signal delivery and sigreturn must see all GPRs, fcsr and FP state.
+    li t1, 129
+    beq a7, t1, .Lsignal_frame
+    li t1, 139
+    bne a7, t1, .Lseek_entry
+.Lsignal_frame:
+    ld a1, 71*8(sp)
+    j .Lsave_all_gp
+.Lseek_entry:
+    # In-trap fast path for batch-cached regular RAM lseek(SEEK_SET | SEEK_CUR).
+    li t1, 62
+    bne a7, t1, .Lresident_go
+    li t1, 1
+    bltu t1, a2, .Lresident_go
+    ld t1, 10*8(sp)
+    ld t2, 76*8(sp)
+    bne t1, t2, .Lresident_go
+    ld t2, 11*8(sp)
+    ld t1, 77*8(sp)
+    beqz t1, .Lresident_go
+    beqz a2, .Lseek_check
+    ld t1, 0(t1)
+    add t2, t2, t1
+    ld t1, 77*8(sp)
+.Lseek_check:
+    bltz t2, .Lresident_go
+    sd t2, 0(t1)
+    addi t0, t0, -1
+    sd t0, 72*8(sp)
+    csrr t1, sepc
+    addi t1, t1, 4
+    csrw sepc, t1
+    ld t1, 73*8(sp)
+    rdtime t0
+    sub t0, t0, a0
+    add t1, t1, t0
+    sd t1, 73*8(sp)
+    mv a0, t2
+    ld a1, 11*8(sp)
+    ld t0, 5*8(sp)
+    ld t1, 6*8(sp)
+    ld t2, 7*8(sp)
+    csrrw sp, sscratch, sp
+    sret
+.Lresident_go:
+    # A nonblocking resident attempt also saves caller-saved GP state.
     ld a1, 71*8(sp)
     j .Lfull_trap
 .Lidentity:
@@ -77,6 +122,102 @@ __alltraps:
     # Keep the actual rdtime in a0, including for relative sleeps. Rust
     # consumes system_ticks separately before dispatching this syscall.
     .endif
+    .if {disk_fp}
+    beqz a1, .Lsave_all_gp
+    # Resident attempt: save only caller-saved GP regs + s0/s1 + sepc/user_sp.
+    # Callee-saved regs (gp, tp, s2..s11) and FP regs are untouched by the
+    # pure-integer extern "C" resident handler and are only saved on a miss.
+    sd x1, 1*8(sp)
+    sd x8, 8*8(sp)
+    sd x9, 9*8(sp)
+    sd x12, 12*8(sp)
+    sd x13, 13*8(sp)
+    sd x14, 14*8(sp)
+    sd x15, 15*8(sp)
+    sd x16, 16*8(sp)
+    sd x17, 17*8(sp)
+    sd x28, 28*8(sp)
+    sd x29, 29*8(sp)
+    sd x30, 30*8(sp)
+    sd x31, 31*8(sp)
+    # Rust runs on the sole hart's S-only stack with interrupts masked.
+    # sepc and sscratch (user_sp) stay live across resident hits.
+    # s0 and s1 are callee-saved. The real entry tick survives a miss.
+    mv s0, sp
+    mv s1, a0
+    mv a0, sp
+    mv a2, s1
+    ld sp, 74*8(sp)
+    # a0 = *mut TrapContext, a1 = handler, a2 = entered_ticks (pass in a1!)
+    mv t0, a1
+    mv a1, a2
+    jalr t0
+    mv sp, s0
+    mv t0, a0
+    mv a0, s1
+    beqz t0, .Lresident_miss
+    li t1, {retry_store}
+    beq t0, t1, .Lretry_store
+    li t1, {copyout_exec}
+    bne t0, t1, .Lskip_fence_i
+    fence.i
+.Lskip_fence_i:
+    csrr t1, sepc
+    addi t1, t1, 4
+    csrw sepc, t1
+    j .Lcharge
+.Lretry_store:
+    csrr t1, stval
+    sfence.vma t1, zero
+.Lcharge:
+    ld t0, 72*8(sp)
+    addi t0, t0, -1
+    sd t0, 72*8(sp)
+    ld t0, 73*8(sp)
+    rdtime t1
+    sub t1, t1, a0
+    add t0, t0, t1
+    sd t0, 73*8(sp)
+    # Restore only caller-saved GP regs + s0/s1 + user sp (sstatus unchanged!).
+    ld x1, 1*8(sp)
+    ld x5, 5*8(sp)
+    ld x6, 6*8(sp)
+    ld x7, 7*8(sp)
+    ld x8, 8*8(sp)
+    ld x9, 9*8(sp)
+    ld x10, 10*8(sp)
+    ld x11, 11*8(sp)
+    ld x12, 12*8(sp)
+    ld x13, 13*8(sp)
+    ld x14, 14*8(sp)
+    ld x15, 15*8(sp)
+    ld x16, 16*8(sp)
+    ld x17, 17*8(sp)
+    ld x28, 28*8(sp)
+    ld x29, 29*8(sp)
+    ld x30, 30*8(sp)
+    ld x31, 31*8(sp)
+    csrrw sp, sscratch, sp
+    sret
+.Lresident_miss:
+    # Complete saving callee-saved GP regs and CSRs before full trap entry.
+    sd x3, 3*8(sp)
+    sd x4, 4*8(sp)
+    .set n, 18
+    .rept 10
+        SAVE_GP %n
+        .set n, n+1
+    .endr
+    csrr t0, sstatus
+    csrr t1, sepc
+    sd t0, 32*8(sp)
+    sd t1, 33*8(sp)
+    csrr t2, sscratch
+    sd t2, 2*8(sp)
+    li a1, 0
+    j .Lsave_fp_and_switch
+.Lsave_all_gp:
+    .endif
     sd x1, 1*8(sp)
     sd x3, 3*8(sp)
     .set n, 4
@@ -95,6 +236,7 @@ __alltraps:
     csrr t2, sscratch
     sd t2, 2*8(sp)
     .if {disk_fp}
+.Lsave_fp_and_switch:
     .option push
     .option arch, +f, +d
     # FS=Off makes FP instructions illegal, including reading fcsr.
@@ -110,30 +252,22 @@ __alltraps:
     sw t2, 69*8(sp)
 1:
     .option pop
-    beqz a1, .Lswitch_root
+beqz a1, .Lswitch_root
     # Rust runs on the sole hart's S-only stack with interrupts masked.
     # s0 and s1 are callee-saved. The real entry tick survives a miss.
     mv s0, sp
     mv s1, a0
     mv a0, sp
     ld sp, 74*8(sp)
-    jalr a1
+    mv t0, a1
+    mv a1, s1
+    jalr t0
     mv sp, s0
     mv t0, a0
     mv a0, s1
     beqz t0, .Lswitch_root
-    li t1, {retry_store}
-    beq t0, t1, .Lretry_store
-    # A successful copyout might have modified executable user bytes.
     fence.i
-    # Rust advanced the ecall or selected the signal continuation.
-    j .Lcharge
-.Lretry_store:
-    # The Sv39 root and all non-leaf entries are unchanged. Publish the
-    # new private leaf before retrying the exact same user instruction.
-    csrr t0, stval
-    sfence.vma t0, zero
-.Lcharge:
+
     ld t0, 72*8(sp)
     addi t0, t0, -1
     sd t0, 72*8(sp)

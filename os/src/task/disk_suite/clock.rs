@@ -107,11 +107,11 @@ fn monotonic() -> Duration {
     tick_time(timer::get_time(), timer::frequency() as u64)
 }
 
-pub(crate) fn resident_read(clock: i32, address: usize) -> Option<usize> {
+pub(crate) fn resident_read(clock: i32, address: usize) -> Option<(usize, bool)> {
     if !matches!(clock, MONOTONIC | MONOTONIC_RAW | BOOTTIME) {
         return None;
     }
-    let page = crate::mm::resident_ptr(
+    let (page, is_exec) = crate::mm::resident_user_slice(
         crate::task::current_user_token(),
         address,
         16,
@@ -121,7 +121,7 @@ pub(crate) fn resident_read(clock: i32, address: usize) -> Option<usize> {
     // SAFETY: one present and user-writable leaf. No dispatch or change
     // of mappings can occur between translation and this unaligned copy.
     unsafe { bytes.as_ptr().copy_to_nonoverlapping(page, bytes.len()) };
-    Some(0)
+    Some((0, is_exec))
 }
 
 pub(crate) fn read(clock: i32, resolution: bool, address: usize) -> isize {

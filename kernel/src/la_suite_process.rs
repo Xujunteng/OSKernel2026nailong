@@ -68,31 +68,339 @@ fn resident(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
     }
 }
 
-fn small_write_source(ptr: usize, len: usize) -> bool {
-    if len <= PAGE_SIZE {
-        return suite_vm::independent_ram_buffer(ptr, len);
+// Only an already backed fragment can participate in inline socket I/O.
+fn socket_buffer(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
+    if len == 0 || len > PAGE_SIZE - ptr % PAGE_SIZE {
+        return None;
     }
-    // Keep the work per trap bounded. A multi-page write may remain
-    // in this dispatch window only for resident, readable and non-file
-    // fragments. Let the ordinary path handle demand faults and short I/O.
-    if len > 4 * PAGE_SIZE {
-        return false;
+    resident(ptr, len, write).or_else(|| suite_vm::resident_anon(ptr, write))
+}
+
+#[inline]
+fn resident_any(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
+    resident(ptr, len, write).or_else(|| suite_vm::resident_slice(ptr, len, write))
+}
+
+// Read and write permissions are independent. Keep both after each has
+// been checked for the same translation in the current batch.
+type InlineTlb = [(usize, *mut u8, u8); 8];
+
+#[inline]
+fn resident_cached(ptr: usize, len: usize, write: bool, tlb: &mut InlineTlb) -> Option<*mut u8> {
+    let offset = ptr & (PAGE_SIZE - 1);
+    if len == 0 || len > PAGE_SIZE - offset {
+        return None;
     }
-    let Some(end) = ptr.checked_add(len) else {
-        return false;
-    };
-    let mut at = ptr;
-    while at < end {
-        let n = (PAGE_SIZE - at % PAGE_SIZE).min(end - at);
-        if resident(at, n, false)
-            .or_else(|| suite_vm::anonymous_resident(at, n, false))
-            .is_none()
-        {
+    let va_page = ptr & !(PAGE_SIZE - 1);
+    let slot = (va_page >> 12) & 7;
+    let entry = tlb[slot];
+    if entry.0 == va_page && entry.2 & (1 << u8::from(write)) != 0 {
+        // SAFETY: `offset + len <= PAGE_SIZE`, cached within this single-hart non-VM batch.
+        return Some(unsafe { entry.1.add(offset) });
+    }
+    resident_cached_fill(ptr, len, offset, va_page, slot, write, tlb)
+}
+
+#[cold]
+#[inline(never)]
+fn resident_cached_fill(
+    ptr: usize,
+    len: usize,
+    offset: usize,
+    va_page: usize,
+    slot: usize,
+    write: bool,
+    tlb: &mut InlineTlb,
+) -> Option<*mut u8> {
+    let raw_ptr = resident_any(ptr, len, write)?;
+    // SAFETY: `raw_ptr` is `offset` bytes inside its resident physical page.
+    let phys_page = unsafe { raw_ptr.sub(offset) };
+    let entry = &mut tlb[slot];
+    if entry.0 != va_page || entry.1 != phys_page {
+        *entry = (va_page, phys_page, 0);
+    }
+    entry.2 |= 1 << u8::from(write);
+    Some(raw_ptr)
+}
+
+fn push_resident_slices(
+    mut base: usize,
+    mut rem: usize,
+    write: bool,
+    tlb: &mut InlineTlb,
+    slices: &mut [(*mut u8, usize)],
+    count: &mut usize,
+) -> bool {
+    while rem > 0 {
+        if *count >= slices.len() {
             return false;
         }
-        at += n;
+        let step = rem.min(PAGE_SIZE - (base & (PAGE_SIZE - 1)));
+        let Some(raw_ptr) = resident_cached(base, step, write, tlb) else {
+            return false;
+        };
+        slices[*count] = (raw_ptr, step);
+        *count += 1;
+        base = match base.checked_add(step) {
+            Some(next) => next,
+            None => return false,
+        };
+        rem -= step;
     }
     true
+}
+
+#[inline]
+fn sync_la_seek_hint(
+    files: &mut crate::vfs::FileState,
+    fast_fd: &crate::vfs::FastRamFd,
+    ctx: &mut Context,
+) {
+    if let Some((fd, ptr)) = files.fast_ram_offset_ptr(fast_fd) {
+        if ctx.seek_fd != fd {
+            ctx.seek_fd = fd;
+            ctx.seek_off_ptr = ptr as usize;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn inline_rw_slow(
+    files: &mut crate::vfs::FileState,
+    fast_fd: &mut crate::vfs::FastRamFd,
+    inline_tlb: &mut InlineTlb,
+    ctx: &mut Context,
+    call: usize,
+    fd: usize,
+    ptr: usize,
+    len: usize,
+    write: bool,
+    off: Option<i64>,
+    fsize_limit: usize,
+    ticks: u64,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    const MAX_INLINE_SLICES: usize = 16;
+    let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_SLICES];
+    let mut count = 0usize;
+    if !push_resident_slices(ptr, len, !write, inline_tlb, &mut slices, &mut count) {
+        return None;
+    }
+    // A single resident slice already tried the scalar RAM operation.
+    if count > 1 {
+        // SAFETY: every slice was validated resident with required permission.
+        let res = unsafe {
+            files.fast_ram_vector_raw(
+                fast_fd,
+                fd,
+                &slices[..count],
+                write,
+                off,
+                fsize_limit,
+                || super::vfs_realtime_at(ticks),
+            )
+        };
+        sync_la_seek_hint(files, fast_fd, ctx);
+        match res {
+            Ok(Some(n)) => return Some(n),
+            Err(e) => return Some(e as usize),
+            Ok(None) => {}
+        }
+    }
+    if !matches!(call, 63 | 64) || !files.resident_device_fd(fd, len, write) {
+        return None;
+    }
+    if !write {
+        for &(dst, n) in &slices[..count] {
+            // SAFETY: all destinations passed writable resident checks above.
+            unsafe { crate::vfs::fast_zero_bytes(dst, n) };
+        }
+    }
+    Some(len)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn inline_iov(
+    files: &mut crate::vfs::FileState,
+    fast_fd: &mut crate::vfs::FastRamFd,
+    inline_tlb: &mut InlineTlb,
+    ctx: &mut Context,
+    call: usize,
+    fsize_limit: usize,
+) -> Option<usize> {
+    const MAX_INLINE_IOV: usize = 8;
+    const MAX_INLINE_SLICES: usize = 16;
+    let [fd, ptr, vectors] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
+    if vectors == 0 || vectors > MAX_INLINE_IOV {
+        return None;
+    }
+    let write = matches!(call, 66 | 70);
+    let off = (call >= 69).then_some(ctx.regs[7] as i64);
+    let iov_bytes = vectors * 16;
+    let mut iov_buf = [0u8; MAX_INLINE_IOV * 16];
+    if let Some(iov_ptr) = resident_cached(ptr, iov_bytes, false, inline_tlb) {
+        // SAFETY: validated readable iovec array in one resident page.
+        unsafe { core::ptr::copy_nonoverlapping(iov_ptr, iov_buf.as_mut_ptr(), iov_bytes) };
+    } else {
+        let mut iov_slices = [(core::ptr::null_mut::<u8>(), 0usize); 2];
+        let mut iov_count = 0usize;
+        if !push_resident_slices(
+            ptr,
+            iov_bytes,
+            false,
+            inline_tlb,
+            &mut iov_slices,
+            &mut iov_count,
+        ) {
+            return None;
+        }
+        let mut copied = 0usize;
+        for &(src, step) in &iov_slices[..iov_count] {
+            // SAFETY: validated readable resident slices totaling `iov_bytes`.
+            unsafe { core::ptr::copy_nonoverlapping(src, iov_buf.as_mut_ptr().add(copied), step) };
+            copied += step;
+        }
+    }
+    let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_SLICES];
+    let mut count = 0usize;
+    for i in 0..vectors {
+        let entry = &iov_buf[i * 16..(i + 1) * 16];
+        let base = usize::from_le_bytes(entry[..8].try_into().unwrap());
+        let part = usize::from_le_bytes(entry[8..16].try_into().unwrap());
+        if part > isize::MAX as usize {
+            return Some(-22isize as usize);
+        }
+        if part != 0
+            && !push_resident_slices(base, part, !write, inline_tlb, &mut slices, &mut count)
+        {
+            return None;
+        }
+    }
+    let ticks = ctx.trap_ticks();
+    // SAFETY: every slice was validated resident with required permission.
+    let res = unsafe {
+        files.fast_ram_vector_raw(
+            fast_fd,
+            fd,
+            &slices[..count],
+            write,
+            off,
+            fsize_limit,
+            || super::vfs_realtime_at(ticks),
+        )
+    };
+    sync_la_seek_hint(files, fast_fd, ctx);
+    match res {
+        Ok(Some(n)) => Some(n),
+        Err(e) => Some(e as usize),
+        Ok(None) => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn inline_other(
+    files: &mut crate::vfs::FileState,
+    fast_fd: &mut crate::vfs::FastRamFd,
+    inline_tlb: &mut InlineTlb,
+    ctx: &mut Context,
+    task_id: ProcessIdentity,
+    tgid: usize,
+    hz: u64,
+    private_actions: bool,
+    signals: &mut Signals,
+    actions: &mut [Actions; LIMIT],
+    group: usize,
+) -> Option<usize> {
+    match ctx.regs[11] {
+        172 => Some(tgid),
+        173 => Some(task_id.parent_pid),
+        178 => Some(task_id.pid),
+        72 => select::resident_ready(files, &ctx.regs[4..10]),
+        134 if private_actions => {
+            let args: [usize; 6] = ctx.regs[4..10].try_into().ok()?;
+            let [_, new, old, ..] = args;
+            if new != 0 {
+                resident(new, 24, false)?;
+            }
+            if old != 0 {
+                resident(old, 24, true)?;
+            }
+            Some(signals.sigaction(
+                // Only group leaders own dispositions. Worker slots may exceed LIMIT.
+                actions.get_mut(group)?,
+                args,
+                |ptr, bytes| {
+                    let src = resident(ptr, bytes.len(), false).ok_or(-14isize)?;
+                    // SAFETY: validated readable resident slice.
+                    unsafe { core::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), bytes.len()) };
+                    Ok(())
+                },
+                |ptr, bytes| {
+                    let dst = resident(ptr, bytes.len(), true).ok_or(-14isize)?;
+                    // SAFETY: validated writable resident slice.
+                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+                    Ok(())
+                },
+            ) as usize)
+        }
+        291 => {
+            // SAFETY: validated 1-byte readable resident slice.
+            if unsafe { resident_cached(ctx.regs[5], 1, false, inline_tlb)?.read() } != 0 {
+                return None;
+            }
+            let out = resident_cached(ctx.regs[8], 256, true, inline_tlb)?;
+            let bytes = files.resident_statx(ctx.regs[4], ctx.regs[6], ctx.regs[7])?;
+            // SAFETY: validated 256-byte writable resident slice.
+            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 256) };
+            Some(0)
+        }
+        79 if ctx.regs[7] == 0x1000 => {
+            // SAFETY: validated 1-byte readable resident slice.
+            if unsafe { resident_cached(ctx.regs[5], 1, false, inline_tlb)?.read() } != 0 {
+                return None;
+            }
+            let out = resident_cached(ctx.regs[6], 128, true, inline_tlb)?;
+            let bytes = files.resident_stat(ctx.regs[4])?;
+            // SAFETY: validated 128-byte writable resident slice.
+            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128) };
+            Some(0)
+        }
+        80 => {
+            let out = resident_cached(ctx.regs[5], 128, true, inline_tlb)?;
+            let bytes = files.resident_stat(ctx.regs[4])?;
+            // SAFETY: validated 128-byte writable resident slice.
+            unsafe { crate::vfs::fast_copy_bytes(bytes.as_ptr(), out, 128) };
+            Some(0)
+        }
+        82 | 83 => match files.fast_ram_sync(fast_fd, ctx.regs[4]) {
+            Ok(Some(v)) => Some(v),
+            Err(e) => Some(e as usize),
+            Ok(None) => None,
+        },
+        169 if ctx.regs[5] == 0 && ctx.regs[4] != 0 => {
+            resident(ctx.regs[4], 16, true)?;
+            Some(crate::linux_time_abi::gettimeofday(
+                [ctx.regs[4], 0, 0],
+                crate::la::rtc::unix_nanoseconds,
+                UserMemory::store,
+            ) as usize)
+        }
+        113 => {
+            let out = resident_cached(ctx.regs[5], 16, true, inline_tlb)?;
+            let ns = clock::sample(ctx.regs[4] as i32, hz)?;
+            // SAFETY: validated 16-byte writable resident slice.
+            unsafe { out.cast::<[u8; 16]>().write_unaligned(clock::timespec(ns)) };
+            Some(0)
+        }
+        _ => None,
+    }
 }
 
 // Fast I/O still uses the regular pipe queue. When a peer might need
@@ -138,10 +446,10 @@ fn pipe_pages(
     to_user: bool,
 ) -> Option<impl FnMut(usize, &mut [u8; PAGE_SIZE])> {
     // The task is stopped until either transfer or fallback. Only
-    // private resident pages can pass, so none alias RAM pipe storage.
+    // resident, non-file pages can pass. None alias RAM pipe storage.
     unsafe {
         crate::user_copy::page_stream(address, len, to_user, move |at, n| {
-            resident(at, n, to_user).or_else(|| suite_vm::anonymous_resident(at, n, to_user))
+            resident_any(at, n, to_user)
         })
     }
 }
@@ -1004,11 +1312,30 @@ impl<'a> Tasks<'a> {
             }
             let ready = match task.state {
                 State::Sleeping(end) => {
-                    end <= now
-                        || task
-                            .select_wait
-                            .as_mut()
-                            .is_some_and(|w| w.local_change(files))
+                    if end > now && task.socket_changed() {
+                        // Queue the TCP peer immediately. A short write need
+                        // not preempt a running ordinary task before its
+                        // quantum ends. FIFO and signal dispatch still apply.
+                        task.make_ready();
+                        continue;
+                    }
+                    if end <= now
+                        && signal_mask == 0
+                        && task.signals.pending.mask == 0
+                        && let Some(wait) = &task.select_wait
+                        && let Some(next) = wait.refresh_network(files, task.id.pid, now)
+                    {
+                        // Keep the refreshed deadline visible to the
+                        // scheduler even when every task is asleep.
+                        task.state = State::Sleeping(next);
+                        false
+                    } else {
+                        end <= now
+                            || task
+                                .select_wait
+                                .as_mut()
+                                .is_some_and(|w| w.local_change(files))
+                    }
                 }
                 State::ClockSleep { deadline, .. } => deadline.ticks <= now,
                 State::Futex { deadline, .. } if deadline.ticks <= now => {
@@ -1985,173 +2312,197 @@ pub(super) fn run(
         if let Some(delay) = cpu_delay {
             deadline = deadline.min(entered_at.saturating_add(delay));
         }
-        // SAFETY: the sole hart owns the active slot, its pages and the timer.
+        // Batch-scoped 8-entry software TLB and 1-slot regular RAM fd cache;
+        // no VM/fd/mount syscall may run here. A first-access fault can
+        // replace a cached read-only zero page. Invalidate both permissions
+        // before the next inline syscall consults the cache.
+        const NO_TRANSLATIONS: InlineTlb = [(usize::MAX, core::ptr::null_mut::<u8>(), 0); 8];
+        let mut inline_tlb = NO_TRANSLATIONS;
+        let mut fast_fd = crate::vfs::FastRamFd::EMPTY;
+        let task_id = task.id;
         let mut paths = crate::vfs::PathWindow::new();
-        let event = unsafe {
-            trap::resume_until(
-                space,
-                &mut task.context,
-                &mut tasks.dispatch_timer,
-                deadline,
-                |ctx| {
-                    if !can_inline {
-                        return None;
-                    }
-                    match ctx.regs[11] {
-                        99 if ctx.regs[5] == 24 => {
-                            task.robust = ctx.regs[4];
-                            Some(0)
+        // SAFETY: the sole hart owns the active slot, its pages and the timer.
+        let event =
+            unsafe {
+                trap::resume_until(
+                    space,
+                    &mut task.context,
+                    &mut tasks.dispatch_timer,
+                    deadline,
+                    |root, va, write| can_inline && suite_vm::first_access(root, va, write),
+                    |space, ctx, changed| {
+                        if !can_inline {
+                            return None;
                         }
-                        129 | 139 if local_signals => sigframe::FrameState {
-                            context: ctx,
-                            signals: &mut task.signals,
-                            altstack: &mut task.altstack,
+                        if changed {
+                            inline_tlb = NO_TRANSLATIONS;
                         }
-                        .resident_call(space, tgid, &tasks.actions[active]),
-                        172 => Some(tgid),
-                        173 => Some(task.id.parent_pid),
-                        178 => Some(task.id.pid),
-                        op @ (35 | 56) => {
-                            let args = ctx.regs[4..10].try_into().ok()?;
-                            let ptr = ctx.regs[5];
-                            let mut bytes = [0u8; 128];
-                            let n = bytes.len().min(PAGE_SIZE - ptr % PAGE_SIZE);
-                            // A live, readable single page. Resolve the full
-                            // pathname normally on a cross-page component.
-                            resident(ptr, n, false)
-                                .or_else(|| suite_vm::anonymous_resident(ptr, n, false))?
-                                .copy_to_nonoverlapping(bytes.as_mut_ptr(), n);
-                            let end = bytes[..n].iter().position(|&b| b == 0)?;
-                            let path = core::str::from_utf8(&bytes[..end]).ok()?;
-                            fs.descriptors.resident_path::<UserMemory>(
-                                &mut paths,
-                                op,
-                                args,
-                                path,
-                                UserMemory::realtime()?,
-                            )
-                        }
-                        57 => fs.descriptors.resident_close(ctx.regs[4]),
-                        72 => select::resident_ready(fs.descriptors, &ctx.regs[4..10]),
-                        134 if private_actions => {
-                            // Only private resident pages, with permissions
-                            // checked separately even if new aliases old.
-                            let args: [usize; 6] = ctx.regs[4..10].try_into().ok()?;
-                            let [_, new, old, ..] = args;
-                            if new != 0 {
-                                resident(new, 24, false)?;
+                        // A close or reopen can recycle a file table entry in this batch.
+                        // Never carry an offset pointer across table changes or sigreturn.
+                        if matches!(ctx.regs[11], 35 | 56 | 57 | 129 | 139) {
+                            fast_fd = crate::vfs::FastRamFd::EMPTY;
+                            ctx.seek_fd = usize::MAX;
+                            ctx.seek_off_ptr = 0;
+                            if matches!(ctx.regs[11], 129 | 139) {
+                                inline_tlb = NO_TRANSLATIONS;
                             }
-                            if old != 0 {
-                                resident(old, 24, true)?;
-                            }
-                            Some(task.signals.sigaction(
-                                &mut tasks.actions[active],
-                                args,
-                                |ptr, bytes| {
-                                    let src = resident(ptr, bytes.len(), false).ok_or(-14isize)?;
-                                    core::ptr::copy_nonoverlapping(
-                                        src,
-                                        bytes.as_mut_ptr(),
-                                        bytes.len(),
-                                    );
-                                    Ok(())
-                                },
-                                |ptr, bytes| {
-                                    let dst = resident(ptr, bytes.len(), true).ok_or(-14isize)?;
-                                    core::ptr::copy_nonoverlapping(
-                                        bytes.as_ptr(),
-                                        dst,
-                                        bytes.len(),
-                                    );
-                                    Ok(())
-                                },
-                            ) as usize)
                         }
-                        // With neither pending signals nor a mask-restoring
-                        // wait, this task can only change its own mask. No
-                        // user fault is allowed during the inline attempt.
-                        135 => {
-                            let args: [usize; 6] = ctx.regs[4..10].try_into().ok()?;
-                            let [_, set, old, ..] = args;
-                            if set != 0 {
-                                resident(set, 8, false)?;
+                        match ctx.regs[11] {
+                            99 if ctx.regs[5] == 24 => {
+                                task.robust = ctx.regs[4];
+                                Some(0)
                             }
-                            if old != 0 {
-                                resident(old, 8, true)?;
+                            129 | 139 if local_signals => sigframe::FrameState {
+                                context: ctx,
+                                signals: &mut task.signals,
+                                altstack: &mut task.altstack,
                             }
-                            Some(
-                                task.signals
-                                    .sigprocmask(args, UserMemory::load, UserMemory::store)
-                                    as usize,
-                            )
-                        }
-                        79 | 80 => {
-                            let ptr = if ctx.regs[11] == 80 {
-                                ctx.regs[5]
-                            } else {
-                                if !matches!(ctx.regs[7], 0x1000 | 0x1800)
-                                    || resident(ctx.regs[5], 1, false)?.read() != 0
+                            .resident_call(space, tgid, &tasks.actions[task.group]),
+                            op @ (35 | 56) => {
+                                let args = ctx.regs[4..10].try_into().ok()?;
+                                let ptr = ctx.regs[5];
+                                let mut bytes = [0u8; 128];
+                                let n = bytes.len().min(PAGE_SIZE - ptr % PAGE_SIZE);
+                                // A live, readable single page. Resolve the full
+                                // pathname normally on a cross-page component.
+                                resident_any(ptr, n, false)?
+                                    .copy_to_nonoverlapping(bytes.as_mut_ptr(), n);
+                                let end = bytes[..n].iter().position(|&b| b == 0)?;
+                                let path = core::str::from_utf8(&bytes[..end]).ok()?;
+                                fs.descriptors.resident_path::<UserMemory>(
+                                    &mut paths,
+                                    op,
+                                    args,
+                                    path,
+                                    UserMemory::realtime()?,
+                                )
+                            }
+                            57 => fs.descriptors.resident_close(ctx.regs[4]),
+                            135 => {
+                                let args: [usize; 6] = ctx.regs[4..10].try_into().ok()?;
+                                let [_, set, old, ..] = args;
+                                if set != 0 {
+                                    resident(set, 8, false)?;
+                                }
+                                if old != 0 {
+                                    resident(old, 8, true)?;
+                                }
+                                Some(task.signals.sigprocmask(
+                                    args,
+                                    UserMemory::load,
+                                    UserMemory::store,
+                                ) as usize)
+                            }
+                            op @ (206 | 207)
+                                if task.socket_wait.is_none() && task.receive_batch.is_none() =>
+                            {
+                                fs.descriptors.resident_socket_io(
+                                    op,
+                                    ctx.regs[4..10].try_into().ok()?,
+                                    socket_buffer,
+                                )
+                            }
+                            call @ (63 | 64 | 67 | 68) => {
+                                let [fd, ptr, len] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
+                                let write = matches!(call, 64 | 68);
+                                let off = (call >= 67).then_some(ctx.regs[7] as i64);
+                                let ticks = ctx.trap_ticks();
+                                if len != 0
+                                    && let Some(raw_ptr) =
+                                        resident_cached(ptr, len, !write, &mut inline_tlb)
                                 {
-                                    return None;
+                                    let res = if write {
+                                        fs.descriptors.fast_ram_write_raw(
+                                            &mut fast_fd,
+                                            fd,
+                                            raw_ptr.cast_const(),
+                                            len,
+                                            off,
+                                            limits.fsize.soft,
+                                            || super::vfs_realtime_at(ticks),
+                                        )
+                                    } else {
+                                        fs.descriptors.fast_ram_read_raw(
+                                            &mut fast_fd,
+                                            fd,
+                                            raw_ptr,
+                                            len,
+                                            off,
+                                            || super::vfs_realtime_at(ticks),
+                                        )
+                                    };
+                                    sync_la_seek_hint(fs.descriptors, &fast_fd, ctx);
+                                    match res {
+                                        Ok(Some(n)) => return Some(n),
+                                        Err(e) => return Some(e as usize),
+                                        Ok(None) => {}
+                                    }
                                 }
-                                ctx.regs[6]
-                            };
-                            let out = resident(ptr, 128, true)?;
-                            let bytes = fs.descriptors.resident_stat(ctx.regs[4])?;
-                            out.cast::<[u8; 128]>().write(bytes);
-                            Some(0)
-                        }
-                        // statx(fd, "", AT_EMPTY_PATH, mask, buf). Ordinary
-                        // paths, unknown flags and reserved masks go to VFS.
-                        291 => {
-                            if resident(ctx.regs[5], 1, false)?.read() != 0 {
-                                return None;
+                                inline_rw_slow(
+                                    fs.descriptors,
+                                    &mut fast_fd,
+                                    &mut inline_tlb,
+                                    ctx,
+                                    call,
+                                    fd,
+                                    ptr,
+                                    len,
+                                    write,
+                                    off,
+                                    limits.fsize.soft,
+                                    ticks,
+                                )
+                                .or_else(|| {
+                                    if matches!(call, 63 | 64)
+                                        && inline_pipes
+                                        && observer
+                                            .is_none_or(|w| w.unrelated_pipe(fs.descriptors, fd))
+                                    {
+                                        short_io(fs.descriptors, fd, ptr, len, write, true)
+                                    } else {
+                                        None
+                                    }
+                                })
                             }
-                            let out = resident(ctx.regs[8], 256, true)?;
-                            let bytes = fs.descriptors.resident_statx(
-                                ctx.regs[4],
-                                ctx.regs[6],
-                                ctx.regs[7],
-                            )?;
-                            out.cast::<[u8; 256]>().write(bytes);
-                            Some(0)
-                        }
-                        169 if ctx.regs[5] == 0 && ctx.regs[4] != 0 => {
-                            resident(ctx.regs[4], 16, true)?;
-                            Some(crate::linux_time_abi::gettimeofday(
-                                [ctx.regs[4], 0, 0],
-                                crate::la::rtc::unix_nanoseconds,
-                                UserMemory::store,
-                            ) as usize)
-                        }
-                        113 => {
-                            let out = resident(ctx.regs[5], 16, true)?;
-                            let ns = clock::sample(ctx.regs[4] as i32, hz)?;
-                            out.cast::<[u8; 16]>().write(clock::timespec(ns));
-                            Some(0)
-                        }
-                        call @ (63 | 64) => {
-                            let [fd, ptr, len] = [ctx.regs[4], ctx.regs[5], ctx.regs[6]];
-                            let write = call == 64;
-                            // Use the same nonblocking RAM write as the full
-                            // path. A miss has no side effects. Leave device
-                            // I/O, mappings and fault handling to their owners.
-                            if write && small_write_source(ptr, len) {
-                                match fs.descriptors.try_ram_write::<UserMemory>(fd, ptr, len) {
-                                    Ok(Some(n)) => return Some(n),
-                                    Err(e) => return Some(e as usize),
-                                    Ok(None) => {}
+                            62 => {
+                                let res = fs.descriptors.fast_ram_lseek(
+                                    &mut fast_fd,
+                                    ctx.regs[4],
+                                    ctx.regs[5] as i64,
+                                    ctx.regs[6],
+                                );
+                                sync_la_seek_hint(fs.descriptors, &fast_fd, ctx);
+                                match res {
+                                    Ok(Some(pos)) => Some(pos),
+                                    Err(e) => Some(e as usize),
+                                    Ok(None) => None,
                                 }
                             }
-                            let pipe = inline_pipes
-                                && observer.is_none_or(|w| w.unrelated_pipe(fs.descriptors, fd));
-                            short_io(fs.descriptors, fd, ptr, len, write, pipe)
+                            call @ (65 | 66 | 69 | 70) => inline_iov(
+                                fs.descriptors,
+                                &mut fast_fd,
+                                &mut inline_tlb,
+                                ctx,
+                                call,
+                                limits.fsize.soft,
+                            ),
+                            _ => inline_other(
+                                fs.descriptors,
+                                &mut fast_fd,
+                                &mut inline_tlb,
+                                ctx,
+                                task_id,
+                                tgid,
+                                hz,
+                                private_actions,
+                                &mut task.signals,
+                                tasks.actions,
+                                task.group,
+                            ),
                         }
-                        _ => None,
-                    }
-                },
-            )
-        };
+                    },
+                )
+            };
         let trapped_at = constant_clock::ticks();
         tasks.turns.entered(active, tasks.rt_window.end);
         let user = task.context.last_user_ticks();
@@ -2249,12 +2600,13 @@ pub(super) fn run(
         } else if let Some(step) = task.try_socket(fs.descriptors, id, args, hz, tgid) {
             match step {
                 socket::Step::Complete => continue,
+                socket::Step::Yield => tasks.slots[active].scheduling.at_tail(),
                 socket::Step::Blocked => {}
                 socket::Step::Batch(datagrams) => {
                     let mut pressure = false;
                     for sent in datagrams {
                         if let Some(receiver) = sent.readable {
-                            tasks.wake_udp_readers(receiver);
+                            tasks.wake_socket_readers(receiver);
                         }
                         pressure |= sent.pressure;
                     }
@@ -2263,16 +2615,25 @@ pub(super) fn run(
                     }
                     tasks.slots[active].scheduling.at_tail();
                 }
-                socket::Step::Datagram(sent) => {
-                    if let Some(receiver) = sent.readable {
-                        tasks.wake_udp_readers(receiver);
-                    }
-                    // Normal reads can run as soon as the sender blocks.
-                    // Under pressure, use the ordinary scheduling boundary.
-                    if !sent.pressure {
+                socket::Step::Reply(receiver) => {
+                    if !tasks.wake_socket_readers(receiver)
+                        || tasks.slots[active].scheduling.priority != 0
+                    {
                         continue;
                     }
-                    tasks.slots[active].scheduling.at_tail();
+                }
+                socket::Step::Datagram(sent) => {
+                    // Always wake actual readers. A reply that woke a blocked
+                    // reader may reschedule before the sender blocks on the
+                    // next request. One-way traffic can keep filling the FIFO.
+                    let woke = sent
+                        .readable
+                        .is_some_and(|id| tasks.wake_socket_readers(id));
+                    if sent.pressure {
+                        tasks.slots[active].scheduling.at_tail();
+                    } else if !sent.reply || !woke || tasks.slots[active].scheduling.priority != 0 {
+                        continue;
+                    }
                 }
             }
         } else {
@@ -2702,7 +3063,7 @@ pub(super) fn run(
                                 tasks.scheduled_at = tasks.scheduled_at.saturating_add(elapsed);
                             }
                             tasks.parked.fill(None);
-                            tasks.actions[active].reset_caught();
+                            tasks.actions[task.group].reset_caught();
                             tasks.posix.remove(task.group);
                             task.signals.after_exec();
                             task.altstack = AltStack::DISABLED;
@@ -2757,11 +3118,43 @@ pub(super) fn run(
                 }
                 _ => {
                     let task_tid = task.id.pid;
-                    if id == 64 {
-                        match fs
-                            .descriptors
-                            .try_ram_write::<UserMemory>(args[0], args[1], args[2])
-                        {
+                    if matches!(id, 62 | 63 | 64 | 67 | 68 | 82 | 83) {
+                        let fast = match id {
+                            62 => fs
+                                .descriptors
+                                .try_ram_lseek(args[0], args[1] as i64, args[2]),
+                            63 => fs.descriptors.try_ram_read_at::<UserMemory>(
+                                args[0],
+                                args[1],
+                                args[2],
+                                None,
+                                super::vfs_realtime,
+                            ),
+                            64 => fs.descriptors.try_ram_write_at::<UserMemory>(
+                                args[0],
+                                args[1],
+                                args[2],
+                                None,
+                                super::vfs_realtime,
+                            ),
+                            67 => fs.descriptors.try_ram_read_at::<UserMemory>(
+                                args[0],
+                                args[1],
+                                args[2],
+                                Some(args[3] as i64),
+                                super::vfs_realtime,
+                            ),
+                            68 => fs.descriptors.try_ram_write_at::<UserMemory>(
+                                args[0],
+                                args[1],
+                                args[2],
+                                Some(args[3] as i64),
+                                super::vfs_realtime,
+                            ),
+                            82 | 83 => fs.descriptors.try_ram_sync(args[0]),
+                            _ => Ok(None),
+                        };
+                        match fast {
                             Ok(Some(n)) => {
                                 task.complete_syscall(n as isize);
                                 continue;

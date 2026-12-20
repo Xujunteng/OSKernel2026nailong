@@ -44,6 +44,9 @@ for arch in "$@"; do
     cat "$tmp/serial"
     grep -Fxq '[contest] finished /ltp_testcode.sh: exit 0' "$tmp/serial"
     grep -Fq "$marker" "$tmp/serial"
+    if [ "${PROBE:-trap}" = trap ]; then
+        grep -Fq 'memory device permissions and inherited dups passed' "$tmp/serial"
+    fi
     grep -Fxq '[contest] finished all 1 scripts' "$tmp/serial"
     if grep -Eiq 'panic|^failed ' "$tmp/serial"; then exit 1; fi
     if grep -Fq '[ltp-budget] expired pid=' "$tmp/serial"; then

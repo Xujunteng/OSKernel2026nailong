@@ -37,9 +37,9 @@ pub(crate) use frame_allocator::{frame_memory, select_exec_text};
 pub use memory_set::remap_test;
 pub use memory_set::{KERNEL_SPACE, MapPermission, MemorySet, TaskAddressSpace};
 pub use page_table::PageTableEntry;
-#[cfg(feature = "disk-suite")]
-pub(crate) use page_table::copy_from_user;
 use page_table::{PTEFlags, PageTable};
+#[cfg(feature = "disk-suite")]
+pub(crate) use page_table::{check_user_range, copy_from_user, resident_user_slice, zero_user};
 pub(crate) use page_table::{
     copy_to_user, read_user_c_string, translated_byte_buffer, writable_user_byte,
 };
@@ -59,6 +59,29 @@ pub(crate) fn copy_core_stack(token: usize, address: usize, output: &mut [u8]) -
     let pte = PageTable::from_token(token).translate(VirtAddr::from(address).floor())?;
     let writable = pte.writable() || pte.private_write_allowed();
     Some(4 | (u32::from(writable) << 1) | u32::from(pte.executable()))
+}
+
+/// One resident socket fragment, valid only on the stopped, owning hart.
+/// A deferred or read-only COW page takes the ordinary fault-capable path.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn socket_fragment(
+    token: usize,
+    ptr: usize,
+    len: usize,
+    access: UserAccess,
+) -> Option<*mut u8> {
+    use crate::config::PAGE_SIZE;
+    let va = VirtAddr::from(ptr);
+    if len == 0 || len > PAGE_SIZE - va.page_offset() {
+        return None;
+    }
+    user_buffer::user_buffer_end(ptr, len)?;
+    let leaf = PageTable::from_token(token).translate(va.floor())?;
+    if !access.allows(leaf.flags().bits()) {
+        return None;
+    }
+    let page: PhysAddr = leaf.ppn().into();
+    Some((usize::from(page) + va.page_offset()) as *mut u8)
 }
 
 /// Direct file I/O must not resolve deferred file pages or write faults
@@ -120,7 +143,6 @@ pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
 #[cfg(feature = "disk-suite")]
 pub(crate) fn inline_zero_store(token: usize, address: usize) -> bool {
     user_buffer::user_buffer_end(address, 1).is_some()
-        && frame_memory().free > 0
         && PageTable::from_token(token).resolve_zero_store(VirtAddr::from(address).floor())
 }
 

@@ -57,6 +57,48 @@ __la_exception:
     csrwr   $t1, 0x32
     csrrd   $t0, 0x30
     ld.d    $t0, $t0, 0
+    # In-trap fast path for batch-cached regular RAM lseek(SEEK_SET | SEEK_CUR).
+    addi.d  $t1, $a7, -62
+    bnez    $t1, .Lfull
+    li.w    $t1, 1
+    bltu    $t1, $a2, .Lfull
+    ld.d    $t1, $t0, {seek_fd}
+    bne     $t1, $a0, .Lfull
+    ld.d    $t1, $t0, {seek_rem}
+    beqz    $t1, .Lfull
+    csrrd   $t1, 0x05
+    bstrpick.d $t1, $t1, 21, 16
+    addi.d  $t1, $t1, -11
+    bnez    $t1, .Lfull
+    csrrd   $t1, 0x05
+    srli.d  $t1, $t1, 11
+    andi    $t1, $t1, 1
+    bnez    $t1, .Lfull
+    st.d    $t2, $t0, 8 * 14
+    ld.d    $t1, $t0, {seek_off_ptr}
+    beqz    $t1, .Lseek_fail
+    move    $t2, $a1
+    beqz    $a2, .Lseek_check
+    ld.d    $t1, $t1, 0
+    add.d   $t2, $t2, $t1
+    ld.d    $t1, $t0, {seek_off_ptr}
+.Lseek_check:
+    blt     $t2, $zero, .Lseek_fail
+    st.d    $t2, $t1, 0
+    ld.d    $t1, $t0, {seek_rem}
+    addi.d  $t1, $t1, -1
+    st.d    $t1, $t0, {seek_rem}
+    csrrd   $t1, 0x06
+    addi.d  $t1, $t1, 4
+    csrwr   $t1, 0x06
+    move    $a0, $t2
+    ld.d    $t2, $t0, 8 * 14
+    csrrd   $t1, 0x32
+    csrrd   $t0, 0x31
+    ertn
+.Lseek_fail:
+    ld.d    $t2, $t0, 8 * 14
+.Lfull:
     .if {account_cpu}
         # Both scratch registers are saved. Exclude register saves and syscall work.
         rdtime.d $t1, $zero

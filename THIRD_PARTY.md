@@ -87,6 +87,28 @@ RISC-V 盘内 UDP 复用 A 的以太帧适配、VirtIO 队列和 MMIO 传输代�
 
 RISC-V 盘内 TCP 沿用同一版本 smoltcp 及上述网卡适配，启用 `socket-tcp`。回环与 VirtIO 使用相同的 TCP 状态机，本地接口为监听队列、文件描述符收发和关闭保留各连接的 smoltcp socket。
 
+2026-12-19，B 在共享 IPv4、RV ch5 文件等待队列和 LA 阻塞调用重试路径实现本机 TCP 握手结果检查、按连接唤醒、按需收发窗口、相邻小写入合并、分段复制与端口保护。回环设备的 TCP_MAXSEG 按本仓 smoltcp 0.12.0 两端 SYN 使用的 IPv4 MTU 和首部长度推导。RV 在内核可执行区中将编译器自带的内存复制等函数集中放在独立跳板之后的页首，TCP 跨环读取直接分段写入目标缓冲。另调整 UDP 队列满时的让出行为、pselect 位图遍历和团队自测。使用 Codex 辅助编写，沿用 GPL-3.0-only，未引入新依赖，未改动 smoltcp、测试盘和判分器。
+
+同日，B 继续用 Codex 辅助改进 RV 用户页校验及 LA 等待线程的描述符复核。LA 跨页传输在权限预检后对齐的整页复用本队已有的页复制函数。本机 TCP 在进入 TIME_WAIT 后保留至多 128 组端点和地址复用标记，与仍在发送数据或 FIN 的连接分开管理。
+
+同日，B 在上述实现上使用 Codex 辅助编写本机 TCP 已建立连接的有界接收队列、UDP 载荷存储复用、RV 本机应答等待及回归测试。队列使用现有 smoltcp 的公开环形缓冲接口，握手、未接收连接、外部网卡和连接关闭仍由原协议栈处理。未修改第三方库或引入外部代码。
+
+同日，B 在团队已有的 RV 和 LA 短系统调用路径中接入本机 TCP、UDP 连续收发。仅复用已验证的驻留页和原收发队列，保留页故障、唤醒和背压处理。LA 对本机 UDP 的相邻反向传递记录一次调度提示，沿用既有 Socket 身份及阻塞读者唤醒，不改变调度优先级。使用 Codex 辅助编写实现和回归用例，沿用 GPL-3.0-only，未增加外部依赖。
+
+2026-12-20，B 在团队已有 smoltcp 协议栈和本机有界接收队列上使用 Codex 辅助，为 RV 和 LA 的标量读实现受检查前缀与后续分段拷贝。LA 在连接双方都曾实际读过数据、短写令队列变为可读时沿用团队 UDP 读者的唤醒方式，以配对的 Socket ID 匹配实际等待者，继续由原调度器选取任务。设计对照了[啥队的用户缓冲复制](https://gitlab.eduxiji.net/T2026104869913069/os-project/-/blob/f21a14a488b30c13d62a1149d024d3627078b4aa/kernel/linux_socket.c#L331)和[cips-1 的环形队列](https://gitlab.eduxiji.net/T2026116539914039/cips-1/-/blob/84fb82275c76087eb416df7451a62edeea32e7c8/kernel/loopback.c)。未引入外队代码或新依赖。
+
+同日，B 对照 [cips-1 的本机载荷传递](https://gitlab.eduxiji.net/T2026116539914039/cips-1/-/blob/84fb82275c76087eb416df7451a62edeea32e7c8/kernel/loopback.c)，在单核同步 Socket 读写中复用本次已验证的至多两段用户页地址。RV 带地址的普通 UDP 收发在等待重试时重新验证描述符和页面。借鉴按接收队列字节计费的做法，将 UDP 单包上限与未设置缓冲区时的接收配额分开，默认接收配额从一个最大报文扩大到两个，按现有伙伴块计费，在多队列接近共享存储上限时及时通知调度。两项均为团队在 Codex 辅助下独立编写，沿用 GPL-3.0-only，未修改依赖或移入外队源码。
+
+同日，B 用 Codex 辅助将本队 RV 带地址 UDP 的普通系统调用页检查复用于 LA。继续使用各自的地址翻译，重试时重新核对端点与所有页，保留原有唤醒和超时处理。无新增依赖。
+
+同日，B 用 Codex 辅助对本队 UDP 载荷回收做独立调整。仅当移除一个更小的空闲块就能放下刚刚消费完的报文时才替换。数据交给新接收者以前仍须完整覆盖，套接字配额、全局上限与包数不变。无新增依赖。
+
+同日，B 用 Codex 辅助依据本队诊断调整 UDP 的空闲块保留量。排队与空闲仍合计限于 LA 512 KiB、RV 2 MiB。仅提高 LA 活跃期可保留的空闲量至 384 KiB，任一 UDP 套接字关闭时清理超过原上限的空闲集合，最后关闭时全部清理。无新增依赖。
+
+LA 本机 IP 设备沿用 [smoltcp 0.12.0 的回环设备](vendor/smoltcp/src/phy/loopback.rs)及其 Device、TxToken、RxToken 接口（0BSD）。仅在原分配块有余量时将大报文起点错开一页，避免收发环与报文缓冲的地址转换缓存冲突。定位时对照本地 QEMU 9.2.1 的 [tlb_index](https://gitlab.com/qemu-project/qemu/-/blob/v9.2.1/accel/tcg/cputlb.c) 及[默认缓存配置](https://gitlab.com/qemu-project/qemu/-/blob/v9.2.1/include/exec/cpu-defs.h)。未移植 QEMU 代码。延续本队 GPL-3.0-only，未修改依赖、外部网卡路径、原盘或判分器。
+
+为核对只读 TCP_MAXSEG 与 TCP_CONGESTION 的职责，查阅了[别急我在自旋队的套接字选项分发](https://gitlab.eduxiji.net/T2026106999912729/oskernel2026-spin/-/blob/32eaebfce521028e0b0289a5561378072c8c83d2/os/src/syscall/net.rs)。仅对照接口边界，没有移植外部代码。网卡对端的协商值未由当前依赖公开，继续报告不支持。
+
 B 的盘内 stat 复用 C 在 #24 提交的 /dev/null 字符设备、设备号编码和原生读写测试。在 B 的 RISC-V 命名空间中将该设备与已有的 /dev/shm 注册到同一个目录；进程有效身份与 ELF 辅助向量使用相同的 UID 和 GID。[C 的原提交](https://github.com/Xujunteng/OSKernel2026nailong/commit/b0271cb93066e250e38626ca53cbe9eeeaac4d7e)
 
 2026-11-29，B 扩展既有 RV 资源限制模块，支持进程级 RLIMIT_NOFILE、fork 继承及线程共享。ABI 对照 [Linux v6.12 kernel/sys.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c) 和 [asm-generic/resource.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/resource.h)，未复制实现。新增独立用户态探针及运行脚本采用 GPL-3.0-only，无新增第三方依赖；比赛原盘与判分器不变。范围和 C 的分配接口见 [B 资源限制交接](docs/b-rlimit-nofile.md)。
@@ -105,6 +127,10 @@ LA 与 RV 共用仓库里的 `fdt 0.2.0-alpha3`（MPL-2.0）解析设备树。QE
 2026-11-29，A 参照 [OASIS VirtIO 1.2 §4.2、§5.4](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 为 QEMU virt 的 RISC-V 平台适配 MMIO 熵设备。驱动沿用团队 #26 的单请求 DMA、短读和超时隔离思路，无新增第三方依赖。
 
 LA musl libctest 的装载、进程资源、线程和信号适配沿用本队的 RV 磁盘内核、LA 页表及用户态切换代码，团队新增部分采用 GPL-3.0-only。LA 套接字复用仓库已有的 smoltcp 0.12.0（0BSD）、buddy_system_allocator 0.6.0（MIT）和团队的 VirtIO PCI 网络驱动。原盘 BusyBox ash、musl 解释器和测试文件由只读镜像提供。Linux 原生 LoongArch 信号帧按用户态 ABI 布局实现。[LoongArch UAPI](https://github.com/torvalds/linux/tree/v6.12/arch/loongarch/include/uapi/asm) · [依赖许可证](docs/dependencies.md)
+
+2026-12-20，B 使用 Codex 辅助，在团队 LA 单核用户态入口和匿名映射管理器上独立实现数据页首次访问重试。设计参考 [cips-1 的单页对失效说明](https://gitlab.eduxiji.net/T2026116539914039/cips-1/-/blob/84fb82275c76087eb416df7451a62edeea32e7c8/DESIGN.md)，指令语义核对 [LoongArch 卷一 §4.2.4.7](https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html) 和 [Linux v6.12 的 LA TLB 处理](https://github.com/torvalds/linux/blob/v6.12/arch/loongarch/mm/tlb.c)。只在同一用户根、单个非全局匿名叶项、原调度期限内重试，保留 VM 普通处理。未移入外队或 Linux 的代码、二进制和依赖，新增实现沿用 GPL-3.0-only。
+
+B 针对合入 #131 后的新主线更新了该路径。LA 首次缺页成功后，在下一次驻留系统调用前丢弃该批次的读写翻译，保留原指令、LSX 上下文和硬件期限。RV 沿用已合并的批内用户根及软件翻译失效机制，只在分配器已有的借用中检查空闲帧。内存压力留给普通缺页路径。使用 Codex 辅助，未新增依赖。
 
 2026-11-29，B 在 RV 磁盘内核原有的 ch5 页表与页框分配器上实现私有匿名零页和 fork 写时复制，使用 Sv39 为内核保留的 RSW 位。System V 共享内存登记、映射和探针为团队新增代码，采用 GPL-3.0-only。接口与结构体布局对照 Linux v6.12，未引入第三方实现。历史盘内的 iozone 3.506 和 musl 仅作只读验证。[Linux shm 实现与 ABI](https://github.com/torvalds/linux/blob/v6.12/ipc/shm.c) · [RISC-V supervisor 规范](https://docs.riscv.org/reference/isa/priv/supervisor.html)
 
@@ -161,6 +187,12 @@ C 第三轮的 tmpfs 和命名 FIFO 自写并复用团队 RAM/VFS 和管道队�
 团队另在 ch5 进程链路分开管理 RV 用户进程号与内核栈映射槽。LA 重新适配团队 `4ec7567`、`9ab7cfc` 的线程栈和私有匿名映射思路，复用已验证的高地址物理内存。文件读取在现有权限检查后复制，未引入旧版绕开检查的 resident_io 入口。无新增第三方依赖。
 
 2026-12-18，A 在上述 rCore ch5 的 RV 磁盘程序链路扩展只读 EXT4 代码页复用，主程序与解释器分别选取映像。在团队已有的常驻陷入路径和 VFS 中共用 RAM 节点属性查询与 stat 编码。新增回归由团队编写，无新增第三方源码或二进制。详见 [RV 回归记录](docs/a-abc-trap-cost.md)。
+
+2026-12-20，C 在 #129 复用本队 B 的 [私有零页检查](https://github.com/Xujunteng/OSKernel2026nailong/commit/a37ec0ed041a0ef0618feecb34faa3b8453937bb) 与 [重试协议](https://github.com/Xujunteng/OSKernel2026nailong/commit/a37bc86ea1db6f36e787664aa4acb452c09388ba)，接入 ch5 的驻留陷入入口，增加批内软件翻译失效和可执行页写出、原指令重试探针。沿用 GPL-3.0-only，无新增依赖。
+
+同日，C 复用本队 B [#128 的 udp_large 探针与 LA 链接地址](https://github.com/Xujunteng/OSKernel2026nailong/tree/8f7844df5d64d215570bbc70ad7ecf423a350c8f)，保持原报文、边界和逐字节断言。LA 上下文与信号帧按交叉工具链的 Linux LoongArch asm/sigcontext.h 中 LSX 布局自写，保存 32 个完整向量。未引入外部实现。
+
+C 同时沿用 #127 的空设备及零设备权限检查（同一 a37bc86e），把跨页预检和实际传输接入 FastRamFd 分派，移除对只读用户源构造可变引用的做法。
 
 ## cyclictest 和 lmbench 的设计参考
 

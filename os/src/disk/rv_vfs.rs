@@ -148,31 +148,188 @@ fn with_process_files<T>(op: impl FnOnce(&mut FileState) -> Result<T, isize>) ->
     let mut files = FILES.exclusive_access();
     // While loading the first task, start_case has selected its fresh table.
     // Each retry must use the caller's fd table, including a detached worker.
-    if let Some(task) = crate::task::current_task() {
-        files.select_task(task.tgid(), task.getpid())?;
-        files.credentials = *task.credentials.exclusive_access();
+    if let Some((tgid, pid, cred)) = crate::task::with_current_task_ref(|task| {
+        (
+            task.tgid(),
+            task.getpid(),
+            *task.credentials.exclusive_access(),
+        )
+    }) {
+        files.select_task(tgid, pid)?;
+        files.credentials = cred;
     }
-    op(&mut files)
+    let pressure = crate::ipv4::pressure_epoch();
+    let before = crate::ipv4::tcp::local_progress();
+    let result = op(&mut files);
+    drop(files);
+    let progress = crate::ipv4::tcp::local_progress() != before;
+    if progress || pressure != crate::ipv4::pressure_epoch() {
+        NETWORK_POLLERS.wake_matching(|wait| wait.changed());
+    }
+    if progress {
+        TCP_WAITERS.wake_matching(|(id, send)| crate::ipv4::tcp::retry_ready(*id, *send));
+    }
+    result
+}
+
+// Batch-scoped 8-entry direct-mapped 16-byte software TLB and cached batch
+// identity for single-hart RV resident calls. Cleared on every
+// prepare_resident_batch(); only resident_zero_store may replace a leaf during a batch.
+#[derive(Clone, Copy)]
+struct ResidentTlbEntry {
+    va_page: usize,
+    // Low 3 bits: bit 0 = read, bit 1 = write, bit 2 = exec; upper bits = phys_page.
+    phys_and_perm: usize,
+}
+
+impl ResidentTlbEntry {
+    const EMPTY: Self = Self {
+        va_page: usize::MAX,
+        phys_and_perm: 0,
+    };
+}
+
+struct ResidentBatch {
+    paths: super::vfs::PathWindow,
+    tlb: [ResidentTlbEntry; 8],
+    fd: super::vfs::FastRamFd,
+    token: usize,
+    fsize_limit: usize,
+    seek_fd: usize,
+    seek_off_ptr: usize,
+}
+
+static mut RESIDENT_BATCH: ResidentBatch = ResidentBatch {
+    paths: super::vfs::PathWindow::new(),
+    tlb: [ResidentTlbEntry::EMPTY; 8],
+    fd: super::vfs::FastRamFd::EMPTY,
+    token: 0,
+    fsize_limit: usize::MAX,
+    seek_fd: usize::MAX,
+    seek_off_ptr: 0,
+};
+
+#[inline]
+pub(crate) fn resident_seek_hint() -> (usize, usize) {
+    // SAFETY: single hart, interrupts masked during resident batch.
+    let batch = unsafe { &*core::ptr::addr_of!(RESIDENT_BATCH) };
+    (batch.seek_fd, batch.seek_off_ptr)
+}
+
+#[inline]
+fn sync_resident_seek_hint(files: &mut FileState, batch: &mut ResidentBatch) {
+    if let Some((fd, ptr)) = files.fast_ram_offset_ptr(&batch.fd) {
+        if batch.seek_fd != fd {
+            batch.seek_fd = fd;
+            batch.seek_off_ptr = ptr as usize;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resident_tlb_fill(
+    batch: &mut ResidentBatch,
+    slot: usize,
+    va_page: usize,
+    start: usize,
+    len: usize,
+    offset: usize,
+    access: UserAccess,
+    need: usize,
+) -> Option<(*mut u8, bool)> {
+    let (raw_ptr, is_exec) = mm::resident_user_slice(batch.token, start, len, access)?;
+    let phys_page = raw_ptr.expose_provenance() - offset;
+    let mut perm = need | if is_exec { 4 } else { 0 };
+    if matches!(access, UserAccess::Write) {
+        // Writable user pages in Linux/Sv39 are also readable in this kernel.
+        perm |= 1;
+    }
+    batch.tlb[slot] = ResidentTlbEntry {
+        va_page,
+        phys_and_perm: phys_page | perm,
+    };
+    Some((raw_ptr, is_exec))
+}
+
+#[inline]
+fn resident_tlb_slice(
+    batch: &mut ResidentBatch,
+    start: usize,
+    len: usize,
+    access: UserAccess,
+) -> Option<(*mut u8, bool)> {
+    const PAGE: usize = crate::config::PAGE_SIZE;
+    let offset = start & (PAGE - 1);
+    if len == 0 || len > PAGE - offset {
+        return None;
+    }
+    let va_page = start & !(PAGE - 1);
+    let slot = (va_page >> 12) & 7;
+    let need = match access {
+        UserAccess::Read => 1usize,
+        UserAccess::Write => 2usize,
+    };
+    let entry = batch.tlb[slot];
+    if entry.va_page == va_page && entry.phys_and_perm & need == need {
+        let phys_page = entry.phys_and_perm & !(PAGE - 1);
+        return Some((
+            core::ptr::with_exposed_provenance_mut(phys_page + offset),
+            entry.phys_and_perm & 4 != 0,
+        ));
+    }
+    resident_tlb_fill(batch, slot, va_page, start, len, offset, access, need)
+}
+
+/// Pre-select the active task, credentials, user page table token and fsize
+/// limit once before entering a single-hart resident batch.
+pub(crate) fn prepare_resident_batch(
+    tgid: usize,
+    pid: usize,
+    cred: crate::linux_credentials::Credentials,
+    token: usize,
+    fsize_limit: usize,
+) -> bool {
+    // SAFETY: single hart, interrupts masked before returning to user mode.
+    unsafe {
+        let batch = &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH);
+        batch.paths.clear();
+        batch.tlb = [ResidentTlbEntry::EMPTY; 8];
+        batch.fd = super::vfs::FastRamFd::EMPTY;
+        batch.token = token;
+        batch.fsize_limit = fsize_limit;
+        batch.seek_fd = usize::MAX;
+        batch.seek_off_ptr = 0;
+    }
+    let mut files = FILES.exclusive_access();
+    if files.select_task(tgid, pid).is_err() {
+        return false;
+    }
+    files.credentials = cred;
+    true
 }
 
 lazy_static! {
     static ref POLL_WAITERS: WaitQueue<super::vfs::LocalFdWait> = WaitQueue::new();
+    static ref TCP_WAITERS: WaitQueue<(crate::ipv4::SocketId, bool)> = WaitQueue::new();
     static ref UDP_READERS: WaitQueue<crate::ipv4::SocketId> = WaitQueue::new();
     static ref PIPE_WAITERS: WaitQueue = WaitQueue::new();
+    static ref NETWORK_POLLERS: WaitQueue<super::vfs::select::SocketWatch> = WaitQueue::new();
 }
 
 fn notify_pipe_change(before: u64, after: u64) {
     if before != after {
         while PIPE_WAITERS.wake_one() {}
-        if !POLL_WAITERS.is_empty() {
-            notify_poll_change();
-        }
+        NETWORK_POLLERS.wake_matching(|_| true);
+        notify_poll_change();
     }
 }
 
 pub(crate) fn discard_group_file_waiters(tgid: usize) {
+    TCP_WAITERS.discard_group(tgid);
     UDP_READERS.discard_group(tgid);
     PIPE_WAITERS.discard_group(tgid);
+    NETWORK_POLLERS.discard_group(tgid);
     POLL_WAITERS.discard_group(tgid);
 }
 
@@ -182,13 +339,25 @@ fn notify_poll_change() {
 }
 
 pub(crate) fn discard_file_waiters() {
+    TCP_WAITERS.clear();
     UDP_READERS.clear();
     PIPE_WAITERS.clear();
+    NETWORK_POLLERS.clear();
     POLL_WAITERS.clear();
 }
 
-pub(crate) fn memory_accounting_active() -> bool {
-    FILES.exclusive_access().cgroup_memory_active()
+// A zero-page store changes the leaf shared by the shadow and user roots.
+// Drop the old read translation too, before another resident write can use it.
+pub(crate) fn resident_zero_store(address: usize) -> bool {
+    // SAFETY: sole hart, interrupts masked, outside any file transfer.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
+    if FILES.exclusive_access().cgroup_memory_active()
+        || !mm::inline_zero_store(batch.token, address)
+    {
+        return false;
+    }
+    batch.tlb[(address / crate::config::PAGE_SIZE) & 7] = ResidentTlbEntry::EMPTY;
+    true
 }
 
 pub(crate) fn sync_current_memcg() {
@@ -201,15 +370,205 @@ pub(crate) fn sync_current_memcg() {
     }
 }
 
+fn socket_lookup(token: usize) -> impl Fn(usize, usize, bool) -> Option<*mut u8> {
+    move |p, n, write| {
+        let access = if write {
+            UserAccess::Write
+        } else {
+            UserAccess::Read
+        };
+        mm::socket_fragment(token, p, n, access)
+    }
+}
+
+pub(crate) fn resident_socket_io(id: usize, args: [usize; 6]) -> Option<usize> {
+    with_process_files(|files| {
+        let token = current_user_token();
+        // SAFETY: Supervisor entry on the single hart.
+        // No user execution or address-space edits in this VFS operation.
+        Ok(unsafe { files.resident_socket_io(id, args, socket_lookup(token)) })
+    })
+    .ok()?
+}
+
+// The full task stack owns the wakeup and any scheduling point. Resolve
+// every user fragment only once the queue can complete the entire request.
+fn page_pipe_io(fd: usize, ptr: usize, len: usize, write: bool) -> Option<usize> {
+    let (before, after, count, turn) = {
+        let mut files = FILES.exclusive_access();
+        let task = crate::task::current_task()?;
+        if !files.selected_task(task.tgid(), task.getpid()) {
+            files.select_task(task.tgid(), task.getpid()).ok()?;
+        }
+        let before = files.pipe_generation();
+        let count = files.page_pipe_io(fd, len, write, || {
+            let token = task.inner_exclusive_access().get_user_token();
+            let access = if write {
+                UserAccess::Read
+            } else {
+                UserAccess::Write
+            };
+            // SAFETY: resolving resident pages never faults or upgrades COW.
+            // The single hart cannot switch or remap them until the callback
+            // finishes. Pipe slots are never exposed through user mappings.
+            unsafe {
+                crate::user_copy::page_stream(ptr, len, !write, move |at, n| {
+                    mm::resident_ptr(token, at, n, access)
+                })
+            }
+        })?;
+        (
+            before,
+            files.pipe_generation(),
+            count,
+            files.pipe_at_boundary(fd, write),
+        )
+    };
+    notify_pipe_change(before, after);
+    if turn {
+        crate::task::yield_at_pipe_boundary();
+    }
+    Some(count)
+}
+
+fn small_io(fd: usize, ptr: usize, len: usize, write: bool) -> Option<usize> {
+    const SMALL: usize = 128;
+    if len == 0 || len > SMALL {
+        return None;
+    }
+    let access = if write {
+        UserAccess::Read
+    } else {
+        UserAccess::Write
+    };
+    let mut scratch = [0u8; SMALL];
+    let buf = &mut scratch[..len];
+    loop {
+        let mut park = None;
+        let (before, after, count) = {
+            // SAFETY: a checked, resident single-page translation with no
+            // switch or VM edit between lookup and copy. Do not alias a
+            // shared file page with the RAM pool while borrowing the VFS.
+            let page = mm::resident_ptr(current_user_token(), ptr, len, access)?;
+            if write {
+                unsafe { page.copy_to_nonoverlapping(buf.as_mut_ptr(), len) };
+            }
+            let mut transfer = |files: &mut FileState| {
+                let before = files.pipe_generation();
+                let count = if files.resident_device_io(fd, buf, write) {
+                    Some(len)
+                } else {
+                    files.resident_pipe_io(fd, buf, write)
+                };
+                if count.is_none() && !write {
+                    park = files.empty_pipe_wait(fd);
+                }
+                (before, files.pipe_generation(), count)
+            };
+            let result = {
+                let mut files = FILES.exclusive_access();
+                let caller = crate::task::current_task()?;
+                if !files.selected_task(caller.tgid(), caller.getpid()) {
+                    files.select_task(caller.tgid(), caller.getpid()).ok()?;
+                }
+                transfer(&mut files)
+            };
+            if !write && let Some(n) = result.2 {
+                // SAFETY: the VFS borrow has ended. The page is still
+                // writable, and peek only initialized the returned prefix.
+                unsafe { buf.as_ptr().copy_to_nonoverlapping(page, n) };
+            }
+            result
+        };
+        if let Some(n) = count {
+            notify_pipe_change(before, after);
+            return Some(n);
+        }
+        let interest = park?;
+        if signals::current_has_deliverable() {
+            return Some(signals::ERESTARTSYS as usize);
+        }
+        park_file_waiter(after, None, Some(interest));
+        // After a wake, repeat both the page walk and the fd lookup.
+    }
+}
+
+pub(crate) fn resident_fs(op: usize, args: [usize; 6]) -> Option<usize> {
+    // Open, unlink and close can invalidate both pinned pages and offset hints.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
+    batch.fd = super::vfs::FastRamFd::EMPTY;
+    batch.seek_fd = usize::MAX;
+    batch.seek_off_ptr = 0;
+    if op == 57 {
+        return FILES.exclusive_access().resident_close(args[0]);
+    }
+    let token = batch.token;
+    let ptr = args[1];
+    let mut bytes = [0u8; 128];
+    let n = bytes
+        .len()
+        .min(crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE);
+    let src = mm::resident_ptr(token, ptr, n, UserAccess::Read)?;
+    // SAFETY: one checked user page, no switch. Take a snapshot before
+    // borrowing the VFS; the source can itself be file-backed.
+    unsafe { src.copy_to_nonoverlapping(bytes.as_mut_ptr(), n) };
+    let end = bytes[..n].iter().position(|&b| b == 0)?;
+    let path = core::str::from_utf8(&bytes[..end]).ok()?;
+    let now = sample_vfs_time(false)?;
+    FILES
+        .exclusive_access()
+        .resident_path::<UserMemory>(&mut batch.paths, op, args, path, now)
+}
+
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     if matches!(id, 63 | 64)
         && let Some(value) = match args[2] {
-            1..=128 => small_io(args[0], args[1], args[2], id == 64, None),
+            1..=128 => small_io(args[0], args[1], args[2], id == 64),
             n if n >= 4096 && n.is_multiple_of(4096) => page_pipe_io(args[0], args[1], n, id == 64),
             _ => None,
         }
     {
         return Some(value as isize);
+    }
+    if matches!(id, 62 | 63 | 64 | 67 | 68 | 82 | 83) {
+        let fast = with_process_files(|files| match id {
+            62 => files.try_ram_lseek(args[0], args[1] as i64, args[2]),
+            63 => files.try_ram_read_at::<UserMemory>(
+                args[0],
+                args[1],
+                args[2],
+                None,
+                UserMemory::realtime,
+            ),
+            64 => files.try_ram_write_at::<UserMemory>(
+                args[0],
+                args[1],
+                args[2],
+                None,
+                UserMemory::realtime,
+            ),
+            67 => files.try_ram_read_at::<UserMemory>(
+                args[0],
+                args[1],
+                args[2],
+                Some(args[3] as i64),
+                UserMemory::realtime,
+            ),
+            68 => files.try_ram_write_at::<UserMemory>(
+                args[0],
+                args[1],
+                args[2],
+                Some(args[3] as i64),
+                UserMemory::realtime,
+            ),
+            82 | 83 => files.try_ram_sync(args[0]),
+            _ => Ok(None),
+        });
+        match fast {
+            Ok(Some(value)) => return Some(value as isize),
+            Err(error) => return Some(error),
+            Ok(None) => {}
+        }
     }
     if matches!(id, 63..=66 | 198 | 200..=212 | 242 | 243 | 269)
         && let Some(value) = socket_call(id, args)
@@ -222,57 +581,49 @@ pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     FileState::handles(id).then(|| file_transfer(id, args).unwrap_or_else(|error| error))
 }
 
-// For read-only descriptor queries and anonymous pipes only. Neither
-// depends on credentials or on the current file-page charge owner. After
-// a task switch the usual path must reselect the table before a transfer.
-fn selected<T>(op: impl FnOnce(&mut FileState) -> Option<T>) -> Option<T> {
-    let mut files = FILES.exclusive_access();
-    let task = crate::task::current_task()?;
-    if files.selected_task(task.tgid(), task.getpid()) {
-        op(&mut files)
-    } else {
-        None
-    }
-}
-
 /// Only a ready, single regular-file set without a mask or nonzero timeout.
 /// The original syscall handles faults, mixed sets and any need to sleep.
+#[inline(never)]
 pub(crate) fn resident_select(
-    token: usize,
     [n, read, write, except, time, sigarg]: [usize; 6],
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     if !(1..=super::vfs::MAX_FDS).contains(&n) || except != 0 || (read == 0) == (write == 0) {
         return None;
     }
-    // SAFETY: each pointer is confined to one checked resident page.
-    // Snapshot inputs before the only store, with no VFS borrow or alias
-    // into the user's mapping alive during copyout. A miss stores nothing.
-    unsafe {
-        if sigarg != 0 {
-            let pair = mm::resident_ptr(token, sigarg, 16, UserAccess::Read)?;
-            if pair.cast::<usize>().read_unaligned() != 0 {
-                return None;
-            }
+    let token = current_user_token();
+    if sigarg != 0 {
+        let (sig_ptr, _) = mm::resident_user_slice(token, sigarg, 16, UserAccess::Read)?;
+        // SAFETY: validated 16-byte readable slice on this stopped hart.
+        let mask_ptr = unsafe { sig_ptr.cast::<usize>().read_unaligned() };
+        if mask_ptr != 0 {
+            return None;
         }
-        let ptr = read | write;
-        let len = n.div_ceil(64) * 8;
-        if time != 0 {
-            let ts = mm::resident_ptr(token, time, 16, UserAccess::Read)?;
-            if (ptr < time.checked_add(16)? && time < ptr.checked_add(len)?)
-                || ts.cast::<[u8; 16]>().read() != [0; 16]
-            {
-                return None;
-            }
-        }
-        let p = mm::resident_ptr(token, ptr, len, UserAccess::Read)?;
-        mm::resident_ptr(token, ptr, len, UserAccess::Write)?;
-        let mut buf = [0; super::vfs::MAX_FDS.div_ceil(64) * 8];
-        let set = &mut buf[..len];
-        p.copy_to_nonoverlapping(set.as_mut_ptr(), len);
-        let ready = selected(|files| files.regular_ready(n, set))?;
-        set.as_ptr().copy_to_nonoverlapping(p, len);
-        Some(ready)
     }
+    let ptr = read | write;
+    let len = n.div_ceil(64) * 8;
+    if time != 0 {
+        // The full path also writes back the remaining duration last.
+        if ptr < time.checked_add(16)? && time < ptr.checked_add(len)? {
+            return None;
+        }
+        let (ts_ptr, _) = mm::resident_user_slice(token, time, 16, UserAccess::Read)?;
+        // SAFETY: validated 16-byte readable slice on this stopped hart.
+        let ts = unsafe { core::slice::from_raw_parts(ts_ptr, 16) };
+        if ts != [0; 16] {
+            return None;
+        }
+    }
+    let (set_ptr, is_exec) = mm::resident_user_slice(token, ptr, len, UserAccess::Write)?;
+    // Verify read permission too (in case of write-only mapping).
+    mm::resident_user_slice(token, ptr, len, UserAccess::Read)?;
+    let mut buf = [0; super::vfs::MAX_FDS.div_ceil(64) * 8];
+    let set = &mut buf[..len];
+    // SAFETY: validated readable/writable slice on this stopped hart.
+    unsafe { core::ptr::copy_nonoverlapping(set_ptr, set.as_mut_ptr(), len) };
+    let ready = FILES.exclusive_access().regular_ready(n, set)?;
+    // SAFETY: validated writable slice on this stopped hart.
+    unsafe { core::ptr::copy_nonoverlapping(set.as_ptr(), set_ptr, len) };
+    Some((ready, is_exec))
 }
 
 fn wait_fds(id: usize, mut args: [usize; 6]) -> Result<isize, isize> {
@@ -397,7 +748,16 @@ fn poll_until(
             let tfd_wake = (timer::get_time() as u128 + ticks).min(usize::MAX as u128) as usize;
             wake_at = Some(wake_at.map_or(tfd_wake, |cur| cur.min(tfd_wake)));
         }
-        park_file_waiter(generation, wake_at, interest);
+        if sockets && let Some(s) = select {
+            let mut watch = super::vfs::select::SocketWatch::default();
+            watch.watch(&FILES.exclusive_access(), s);
+            NETWORK_POLLERS.park_with_interest(watch, wake_at, || {
+                FILES.exclusive_access().pipe_generation() == generation
+                    && !signals::current_has_deliverable()
+            });
+        } else {
+            park_file_waiter(generation, wake_at, interest);
+        }
     }
 }
 
@@ -579,6 +939,23 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
             if let Some(wait) = unix_wait {
                 files.check_unix_wait(wait, id, &args)?;
             }
+            if matches!(id, 206 | 207)
+                && args[4] != 0
+                && (1..=crate::config::PAGE_SIZE).contains(&args[2])
+            {
+                // SAFETY: the current root cannot change until this attempt
+                // has returned and released the file and network borrows.
+                if let Some(done) = unsafe {
+                    files.addressed_datagram(
+                        id,
+                        args,
+                        expected,
+                        socket_lookup(current_user_token()),
+                    )
+                } {
+                    return Ok((done, before, files.pipe_generation()));
+                }
+            }
             let attempt = if id == 243 {
                 files.receive_many::<UserMemory>(
                     args,
@@ -607,6 +984,10 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
         };
         match attempt {
             Attempt::Done(count) => return Some(count as isize),
+            Attempt::Yield(count) => {
+                task::suspend_current_and_run_next();
+                return Some(count as isize);
+            }
             Attempt::Batch(n, datagrams) => {
                 let mut pressure = false;
                 for sent in datagrams {
@@ -639,7 +1020,11 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                 }
                 park_file_waiter(generation, batch.end.map(|t| t as usize), interest);
             }
-            Attempt::Wait { socket, timeout_us } => {
+            Attempt::Wait {
+                socket,
+                tcp_send,
+                timeout_us,
+            } => {
                 let now = timer::get_time();
                 if expected.is_none()
                     && let Some(timeout_us) = timeout_us
@@ -668,9 +1053,31 @@ fn socket_call(id: usize, args: [usize; 6]) -> Option<isize> {
                         task::disk_suite::signals::ERESTARTSYS
                     });
                 }
+                let starting =
+                    id == 203 && expected.is_none() && crate::ipv4::tcp::connecting_locally(socket);
+                let reply = expected.is_none()
+                    && deadline.is_none()
+                    && matches!(id, 63 | 65 | 207 | 212)
+                    && crate::ipv4::take_local_turn(socket);
                 expected = Some(socket);
+                if reply || starting {
+                    // Let another runnable local endpoint make progress once.
+                    // A reply or completed handshake needs an immediate retry.
+                    task::suspend_current_and_run_next();
+                    if reply || !crate::ipv4::tcp::connecting_locally(socket) {
+                        continue;
+                    }
+                }
+                // A SYN still queued after that turn uses the normal TCP
+                // waiter. listen() installs its passive slots before polling.
+                // With no listener the next regular network poll delivers
+                // the RST. Never resubmit a failed active open.
                 let next = network_deadline(deadline);
-                if matches!(id, 63 | 65 | 207 | 212 | 243)
+                if let Some(send) = tcp_send {
+                    TCP_WAITERS.park_with_interest((socket, send), Some(next), || {
+                        !signals::current_has_deliverable()
+                    });
+                } else if matches!(id, 63 | 65 | 207 | 212 | 243)
                     && crate::ipv4::udp::queued(socket).is_some()
                 {
                     // Keep the bounded wake for wire traffic, close and signals.
@@ -862,250 +1269,485 @@ pub(crate) fn read_syslog(action: i32, address: usize, len: i32) -> isize {
     super::syslog::syslog::<UserMemory>(action, address, len, mm::USER_END)
 }
 
-fn sample_vfs_time(refresh: bool) -> Option<u64> {
-    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    static BASE_NS: AtomicU64 = AtomicU64::new(0);
-    static BASE_TICKS: AtomicUsize = AtomicUsize::new(0);
-    static LAST_NS: AtomicU64 = AtomicU64::new(0);
-    static HZ: AtomicUsize = AtomicUsize::new(0);
+struct VfsClock {
+    hz: usize,
+    ns_per_tick: u64,
+    resync: usize,
+    base_ticks: usize,
+    base_sec: u64,
+    base_nsec: u32,
+    last_sec: u64,
+    last_nsec: u32,
+}
 
-    let mut hz = HZ.load(Ordering::Relaxed);
-    if hz == 0 {
-        hz = timer::frequency();
+static mut VFS_CLOCK: VfsClock = VfsClock {
+    hz: 0,
+    ns_per_tick: 0,
+    resync: 1,
+    base_ticks: 0,
+    base_sec: 0,
+    base_nsec: 0,
+    last_sec: 0,
+    last_nsec: 0,
+};
+
+#[cold]
+#[inline(never)]
+fn sample_vfs_time_slow(clk: &mut VfsClock, refresh: bool, now_ticks: usize) -> Option<(i64, u32)> {
+    if clk.hz == 0 {
+        let hz = timer::frequency();
         if hz == 0 {
-            return refresh.then(timer::realtime_ns);
+            let ns = refresh.then(timer::realtime_ns)?;
+            return Some(((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32));
         }
-        HZ.store(hz, Ordering::Relaxed);
-    }
-    let now_ticks = timer::get_time();
-    let base_ns = BASE_NS.load(Ordering::Relaxed);
-    let base_ticks = BASE_TICKS.load(Ordering::Relaxed);
-    let resync = (hz / 20).max(1);
-    if base_ns != 0 && now_ticks >= base_ticks && now_ticks - base_ticks < resync {
-        // The resync interval is 50 ms. Use native division for short
-        // deltas without sacrificing precision on high-frequency clocks.
-        let ticks = (now_ticks - base_ticks) as u64;
-        let delta_ns = match ticks.checked_mul(1_000_000_000) {
-            Some(scaled) => scaled / hz as u64,
-            None => (ticks as u128 * 1_000_000_000 / hz as u128) as u64,
+        clk.hz = hz;
+        clk.ns_per_tick = if 1_000_000_000usize.is_multiple_of(hz) {
+            (1_000_000_000usize / hz) as u64
+        } else {
+            0
         };
-        let est = base_ns.saturating_add(delta_ns);
-        let last = LAST_NS.load(Ordering::Relaxed);
-        let ns = est.max(last);
-        LAST_NS.store(ns, Ordering::Relaxed);
-        return Some(ns);
+        clk.resync = (hz / 20).max(1);
+    }
+    if clk.base_sec != 0 && now_ticks >= clk.base_ticks && now_ticks - clk.base_ticks < clk.resync {
+        let dt = (now_ticks - clk.base_ticks) as u64;
+        let delta_ns = ((u128::from(dt) * 1_000_000_000) / clk.hz as u128) as u64;
+        let mut sec = clk.base_sec;
+        let mut nsec = u64::from(clk.base_nsec) + delta_ns;
+        if nsec >= 1_000_000_000 {
+            sec = sec.saturating_add(1);
+            nsec -= 1_000_000_000;
+        }
+        let nsec = nsec as u32;
+        if (sec, nsec) < (clk.last_sec, clk.last_nsec) {
+            return Some((clk.last_sec as i64, clk.last_nsec));
+        }
+        clk.last_sec = sec;
+        clk.last_nsec = nsec;
+        return Some((sec as i64, nsec));
     }
     let sampled = refresh.then(timer::realtime_ns)?;
-    let last = LAST_NS.load(Ordering::Relaxed);
-    let ns = sampled.max(last);
-    BASE_NS.store(ns, Ordering::Relaxed);
-    BASE_TICKS.store(now_ticks, Ordering::Relaxed);
-    LAST_NS.store(ns, Ordering::Relaxed);
-    Some(ns)
-}
-
-// Use the ordinary ABI encoder only for fully resident RAM metadata.
-pub(crate) fn resident_stat(
-    token: usize,
-    id: usize,
-    [fd, path, arg, mask, out, _]: [usize; 6],
-) -> Option<usize> {
-    // SAFETY: interrupts stay masked and both translations remain pinned
-    // until the result is copied. Read the entire empty path first, so it
-    // can alias the destination. Paths and COW faults use the full VFS.
-    unsafe {
-        if id != 80 && mm::resident_ptr(token, path, 1, UserAccess::Read)?.read() != 0 {
-            return None;
-        }
-        if id == 291 {
-            let dst = mm::resident_ptr(token, out, 256, UserAccess::Write)?;
-            let bytes = selected(|fs| fs.resident_statx(fd, arg, mask))?;
-            dst.cast::<[u8; 256]>().write(bytes);
-        } else {
-            let ptr = match id {
-                80 => path,
-                79 if matches!(mask, 0x1000 | 0x1800) => arg,
-                _ => return None,
-            };
-            let dst = mm::resident_ptr(token, ptr, 128, UserAccess::Write)?;
-            let bytes = selected(|fs| fs.resident_stat(fd))?;
-            dst.cast::<[u8; 128]>().write(bytes);
-        }
-    }
-    Some(0)
-}
-
-// The full task stack owns the wakeup and any scheduling point. Resolve
-// every user fragment only once the queue can complete the entire request.
-fn page_pipe_io(fd: usize, ptr: usize, len: usize, write: bool) -> Option<usize> {
-    let (before, after, count, turn) = {
-        let mut files = FILES.exclusive_access();
-        let task = crate::task::current_task()?;
-        if !files.selected_task(task.tgid(), task.getpid()) {
-            files.select_task(task.tgid(), task.getpid()).ok()?;
-        }
-        let before = files.pipe_generation();
-        let count = files.page_pipe_io(fd, len, write, || {
-            let token = task.inner_exclusive_access().get_user_token();
-            let access = if write {
-                UserAccess::Read
-            } else {
-                UserAccess::Write
-            };
-            // SAFETY: resolving resident pages never faults or upgrades COW.
-            // The single hart cannot switch or remap them until the callback
-            // finishes. Pipe slots are never exposed through user mappings.
-            unsafe {
-                crate::user_copy::page_stream(ptr, len, !write, move |at, n| {
-                    mm::resident_ptr(token, at, n, access)
-                })
-            }
-        })?;
-        (
-            before,
-            files.pipe_generation(),
-            count,
-            files.pipe_at_boundary(fd, write),
-        )
+    let sec = sampled / 1_000_000_000;
+    let nsec = (sampled % 1_000_000_000) as u32;
+    let (sec, nsec) = if (sec, nsec) < (clk.last_sec, clk.last_nsec) {
+        (clk.last_sec, clk.last_nsec)
+    } else {
+        (sec, nsec)
     };
-    notify_pipe_change(before, after);
-    if turn {
-        crate::task::yield_at_pipe_boundary();
-    }
-    Some(count)
+    clk.base_sec = sec;
+    clk.base_nsec = nsec;
+    clk.base_ticks = now_ticks;
+    clk.last_sec = sec;
+    clk.last_nsec = nsec;
+    Some((sec as i64, nsec))
 }
 
-// Keep a single implementation for inline calls and the full kernel
-// stack. Only the latter may wake another task or park the current one.
-fn small_io(
+#[inline]
+fn sample_vfs_time_at(refresh: bool, now_ticks: usize) -> Option<(i64, u32)> {
+    // SAFETY: single hart with interrupts masked during kernel/resident syscalls.
+    let clk = unsafe { &mut *core::ptr::addr_of_mut!(VFS_CLOCK) };
+    if clk.ns_per_tick != 0
+        && clk.base_sec != 0
+        && now_ticks >= clk.base_ticks
+        && now_ticks - clk.base_ticks < clk.resync
+    {
+        let delta_ns = ((now_ticks - clk.base_ticks) as u64).wrapping_mul(clk.ns_per_tick);
+        let mut sec = clk.base_sec;
+        let mut nsec = u64::from(clk.base_nsec) + delta_ns;
+        if nsec >= 1_000_000_000 {
+            sec = sec.saturating_add(1);
+            nsec -= 1_000_000_000;
+        }
+        let nsec = nsec as u32;
+        if (sec, nsec) < (clk.last_sec, clk.last_nsec) {
+            return Some((clk.last_sec as i64, clk.last_nsec));
+        }
+        clk.last_sec = sec;
+        clk.last_nsec = nsec;
+        return Some((sec as i64, nsec));
+    }
+    sample_vfs_time_slow(clk, refresh, now_ticks)
+}
+
+#[inline]
+fn sample_vfs_time(refresh: bool) -> Option<(i64, u32)> {
+    sample_vfs_time_at(refresh, timer::get_time())
+}
+
+// The supervisor window has RAM only. FILES already has the active task and
+// credentials selected by prepare_resident_batch(). Fall back cleanly before
+// touching file state if the timestamp needs RTC or a buffer needs a fault.
+#[inline(never)]
+pub(crate) fn resident_lseek(fd: usize, delta: i64, whence: usize) -> Option<(usize, bool)> {
+    // SAFETY: single hart, interrupts masked; RESIDENT_BATCH cleared on every batch entry.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
+    let mut files = FILES.exclusive_access();
+    let res = files.fast_ram_lseek(&mut batch.fd, fd, delta, whence);
+    sync_resident_seek_hint(&mut files, batch);
+    match res {
+        Ok(Some(pos)) => Some((pos, false)),
+        Err(errno) => Some((errno as usize, false)),
+        Ok(None) => None,
+    }
+}
+
+#[inline(never)]
+pub(crate) fn resident_sync(fd: usize) -> Option<(usize, bool)> {
+    // SAFETY: single hart, interrupts masked; RESIDENT_BATCH cleared on every batch entry.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
+    match FILES.exclusive_access().fast_ram_sync(&mut batch.fd, fd) {
+        Ok(Some(val)) => Some((val, false)),
+        Err(errno) => Some((errno as usize, false)),
+        Ok(None) => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resident_ram_rw_crosspage(
+    batch: &mut ResidentBatch,
     fd: usize,
     ptr: usize,
     len: usize,
+    offset: Option<i64>,
     write: bool,
-    window: Option<usize>,
-) -> Option<usize> {
-    let inline = window.is_some();
-    const SMALL: usize = 128;
-    if len == 0 || len > SMALL {
+    access: UserAccess,
+    now_ticks: usize,
+) -> Option<(usize, bool)> {
+    const MAX_INLINE_SLICES: usize = 16;
+    let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_SLICES];
+    let mut count = 0usize;
+    let mut wrote_exec = false;
+    if !push_resident_slices(
+        batch,
+        ptr,
+        len,
+        access,
+        !write,
+        &mut slices,
+        &mut count,
+        &mut wrote_exec,
+    ) {
         return None;
+    }
+    let now = sample_vfs_time_at(false, now_ticks)?;
+    let fsize = if write { batch.fsize_limit } else { usize::MAX };
+    let mut files = FILES.exclusive_access();
+    // SAFETY: every slice in `slices[..count]` was validated resident with required permission.
+    let res = unsafe {
+        files.fast_ram_vector_raw(
+            &mut batch.fd,
+            fd,
+            &slices[..count],
+            write,
+            offset,
+            fsize,
+            || Some(now),
+        )
+    };
+    sync_resident_seek_hint(&mut files, batch);
+    match res {
+        Ok(Some(n)) => Some((n, wrote_exec)),
+        Err(errno) => Some((errno as usize, false)),
+        Ok(None) if offset.is_none() && files.resident_device_fd(fd, len, write) => {
+            if !write {
+                for &(dst, n) in &slices[..count] {
+                    // SAFETY: all slices were preflighted as writable above.
+                    unsafe { super::vfs::fast_zero_bytes(dst, n) };
+                }
+            }
+            Some((len, wrote_exec))
+        }
+        Ok(None) => None,
+    }
+}
+
+#[inline(never)]
+pub(crate) fn resident_ram_read(
+    fd: usize,
+    ptr: usize,
+    len: usize,
+    offset: Option<i64>,
+    now_ticks: usize,
+) -> Option<(usize, bool)> {
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: single hart, interrupts masked; RESIDENT_BATCH cleared on every batch entry.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
+    let Some((raw_ptr, is_exec)) = resident_tlb_slice(batch, ptr, len, UserAccess::Write) else {
+        return resident_ram_rw_crosspage(
+            batch,
+            fd,
+            ptr,
+            len,
+            offset,
+            false,
+            UserAccess::Write,
+            now_ticks,
+        );
+    };
+    let now = sample_vfs_time_at(false, now_ticks)?;
+    let mut files = FILES.exclusive_access();
+    // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident writable single user page.
+    let res =
+        unsafe { files.fast_ram_read_raw(&mut batch.fd, fd, raw_ptr, len, offset, || Some(now)) };
+    sync_resident_seek_hint(&mut files, batch);
+    match res {
+        Ok(Some(n)) => Some((n, is_exec)),
+        Err(errno) => Some((errno as usize, false)),
+        Ok(None) if offset.is_none() && files.resident_device_fd(fd, len, false) => {
+            // SAFETY: validated writable slice, only /dev/zero reads reach here.
+            unsafe { super::vfs::fast_zero_bytes(raw_ptr, len) };
+            Some((len, is_exec))
+        }
+        Ok(None)
+            if offset.is_none()
+                && len <= 128
+                && PIPE_WAITERS.is_empty()
+                && POLL_WAITERS.is_empty()
+                && NETWORK_POLLERS.is_empty() =>
+        {
+            let mut scratch = [0u8; 128];
+            let buf = &mut scratch[..len];
+            let n = files.resident_pipe_io(fd, buf, false)?;
+            unsafe { buf.as_ptr().copy_to_nonoverlapping(raw_ptr, n) };
+            Some((n, is_exec))
+        }
+        Ok(None) => None,
+    }
+}
+
+#[inline(never)]
+pub(crate) fn resident_ram_write(
+    fd: usize,
+    ptr: usize,
+    len: usize,
+    offset: Option<i64>,
+    now_ticks: usize,
+) -> Option<(usize, bool)> {
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: single hart, interrupts masked; RESIDENT_BATCH cleared on every batch entry.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
+    let Some((raw_ptr, _)) = resident_tlb_slice(batch, ptr, len, UserAccess::Read) else {
+        return resident_ram_rw_crosspage(
+            batch,
+            fd,
+            ptr,
+            len,
+            offset,
+            true,
+            UserAccess::Read,
+            now_ticks,
+        );
+    };
+    let now = sample_vfs_time_at(false, now_ticks)?;
+    let mut files = FILES.exclusive_access();
+    // SAFETY: `raw_ptr..raw_ptr+len` is a validated resident readable single user page.
+    let res = unsafe {
+        files.fast_ram_write_raw(
+            &mut batch.fd,
+            fd,
+            raw_ptr.cast_const(),
+            len,
+            offset,
+            batch.fsize_limit,
+            || Some(now),
+        )
+    };
+    sync_resident_seek_hint(&mut files, batch);
+    match res {
+        Ok(Some(n)) => Some((n, false)),
+        Err(errno) => Some((errno as usize, false)),
+        Ok(None) if offset.is_none() && files.resident_device_fd(fd, len, true) => {
+            Some((len, false))
+        }
+        Ok(None)
+            if offset.is_none()
+                && len <= 128
+                && PIPE_WAITERS.is_empty()
+                && POLL_WAITERS.is_empty()
+                && NETWORK_POLLERS.is_empty() =>
+        {
+            let mut scratch = [0u8; 128];
+            let buf = &mut scratch[..len];
+            unsafe { crate::user_copy::copy(raw_ptr, buf.as_mut_ptr(), len) };
+            files.resident_pipe_io(fd, buf, true).map(|n| (n, false))
+        }
+        Ok(None) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_resident_slices(
+    batch: &mut ResidentBatch,
+    mut base: usize,
+    mut rem: usize,
+    access: UserAccess,
+    track_exec: bool,
+    slices: &mut [(*mut u8, usize)],
+    count: &mut usize,
+    wrote_exec: &mut bool,
+) -> bool {
+    while rem > 0 {
+        if *count >= slices.len() {
+            return false;
+        }
+        let step = rem.min(crate::config::PAGE_SIZE - (base & (crate::config::PAGE_SIZE - 1)));
+        let Some((raw_ptr, is_exec)) = resident_tlb_slice(batch, base, step, access) else {
+            return false;
+        };
+        slices[*count] = (raw_ptr, step);
+        *count += 1;
+        if track_exec && is_exec {
+            *wrote_exec = true;
+        }
+        base = match base.checked_add(step) {
+            Some(next) => next,
+            None => return false,
+        };
+        rem -= step;
+    }
+    true
+}
+
+#[inline(never)]
+pub(crate) fn resident_ram_iov(
+    fd: usize,
+    ptr: usize,
+    vectors: usize,
+    offset: Option<i64>,
+    write: bool,
+    now_ticks: usize,
+) -> Option<(usize, bool)> {
+    const MAX_INLINE_IOV: usize = 8;
+    const MAX_INLINE_SLICES: usize = 16;
+    if vectors == 0 || vectors > MAX_INLINE_IOV {
+        return None;
+    }
+    // SAFETY: single hart, interrupts masked; RESIDENT_BATCH cleared on every batch entry.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
+    let iov_bytes = vectors * 16;
+    let mut iov_buf = [0u8; MAX_INLINE_IOV * 16];
+    if let Some((iov_ptr, _)) = resident_tlb_slice(batch, ptr, iov_bytes, UserAccess::Read) {
+        // SAFETY: validated `iov_bytes` readable iovec array in one resident page.
+        unsafe { core::ptr::copy_nonoverlapping(iov_ptr, iov_buf.as_mut_ptr(), iov_bytes) };
+    } else {
+        // Handle an iovec array spanning a page boundary without faulting.
+        let mut iov_slices = [(core::ptr::null_mut::<u8>(), 0usize); 2];
+        let mut iov_count = 0usize;
+        let mut dummy = false;
+        if !push_resident_slices(
+            batch,
+            ptr,
+            iov_bytes,
+            UserAccess::Read,
+            false,
+            &mut iov_slices,
+            &mut iov_count,
+            &mut dummy,
+        ) {
+            return None;
+        }
+        let mut copied = 0usize;
+        for &(src, step) in &iov_slices[..iov_count] {
+            // SAFETY: validated readable resident slices totaling `iov_bytes`.
+            unsafe { core::ptr::copy_nonoverlapping(src, iov_buf.as_mut_ptr().add(copied), step) };
+            copied += step;
+        }
     }
     let access = if write {
         UserAccess::Read
     } else {
         UserAccess::Write
     };
-    let mut scratch = [0u8; SMALL];
-    let buf = &mut scratch[..len];
-    loop {
-        let mut park = None;
-        let (before, after, count) = {
-            // SAFETY: a checked, resident single-page translation with no
-            // switch or VM edit between lookup and copy. Do not alias a
-            // shared file page with the RAM pool while borrowing the VFS.
-            let page =
-                mm::resident_ptr(window.unwrap_or_else(current_user_token), ptr, len, access)?;
-            if write {
-                unsafe { page.copy_to_nonoverlapping(buf.as_mut_ptr(), len) };
-            }
-            let mut transfer = |files: &mut FileState| {
-                let before = files.pipe_generation();
-                let count = if files.resident_device_io(fd, buf, write) {
-                    Some(len)
-                } else {
-                    files.resident_pipe_io(fd, buf, write)
-                };
-                if count.is_none() && !inline && !write {
-                    park = files.empty_pipe_wait(fd);
-                }
-                (before, files.pipe_generation(), count)
-            };
-            let result = if inline {
-                selected(|files| Some(transfer(files)))?
-            } else {
-                // Only descriptor identity matters for these operations.
-                // Neither anonymous pipe pages nor zero/null charge files.
-                let mut files = FILES.exclusive_access();
-                let caller = crate::task::current_task()?;
-                if !files.selected_task(caller.tgid(), caller.getpid()) {
-                    files.select_task(caller.tgid(), caller.getpid()).ok()?;
-                }
-                transfer(&mut files)
-            };
-            if !write && let Some(n) = result.2 {
-                // SAFETY: the VFS borrow has ended. The page is still
-                // writable, and peek only initialized the returned prefix.
-                unsafe { buf.as_ptr().copy_to_nonoverlapping(page, n) };
-            }
-            result
-        };
-        if inline {
-            return count;
+    let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_INLINE_SLICES];
+    let mut count = 0usize;
+    let mut wrote_exec = false;
+    for i in 0..vectors {
+        let entry = &iov_buf[i * 16..(i + 1) * 16];
+        let base = usize::from_le_bytes(entry[..8].try_into().unwrap());
+        let part = usize::from_le_bytes(entry[8..16].try_into().unwrap());
+        if part > isize::MAX as usize {
+            return Some((-22isize as usize, false)); // EINVAL
         }
-        if let Some(n) = count {
-            notify_pipe_change(before, after);
-            return Some(n);
-        }
-        let interest = park?;
-        if signals::current_has_deliverable() {
-            return Some(signals::ERESTARTSYS as usize);
-        }
-        park_file_waiter(after, None, Some(interest));
-        // After a wake, repeat both the page walk and the fd lookup.
-    }
-}
-
-// One hart. Start a new window after any slow call, fault or dispatch,
-// before the first bounded series of resident syscalls.
-static PATH_WINDOW: UPSafeCell<super::vfs::PathWindow> =
-    unsafe { UPSafeCell::new(super::vfs::PathWindow::new()) };
-
-pub(crate) fn start_path_window() {
-    PATH_WINDOW.exclusive_access().clear();
-}
-
-pub(crate) fn resident_fs(token: usize, op: usize, args: [usize; 6]) -> Option<usize> {
-    if op == 57 {
-        return selected(|files| files.resident_close(args[0]));
-    }
-    let ptr = args[1];
-    let mut bytes = [0u8; 128];
-    let n = bytes
-        .len()
-        .min(crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE);
-    let src = mm::resident_ptr(token, ptr, n, UserAccess::Read)?;
-    // SAFETY: one checked user page, no switch. Take a snapshot before
-    // borrowing the VFS; the source can itself be file-backed.
-    unsafe { src.copy_to_nonoverlapping(bytes.as_mut_ptr(), n) };
-    let end = bytes[..n].iter().position(|&b| b == 0)?;
-    let path = core::str::from_utf8(&bytes[..end]).ok()?;
-    let now = sample_vfs_time(false)?;
-    let timestamp = ((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32);
-    with_process_files(|files| {
-        let mut window = PATH_WINDOW.exclusive_access();
-        Ok(files.resident_path::<UserMemory>(&mut window, op, args, path, timestamp))
-    })
-    .ok()?
-}
-
-pub(crate) fn resident_io(token: usize, op: usize, args: [usize; 6]) -> Option<usize> {
-    let [fd, ptr, len, ..] = args;
-    if matches!(op, 63 | 64) && len <= 128 {
-        if (!PIPE_WAITERS.is_empty() || !POLL_WAITERS.is_empty())
-            && !selected(|files| Some(files.node_descriptor(fd)))?
+        if part != 0
+            && !push_resident_slices(
+                batch,
+                base,
+                part,
+                access,
+                !write,
+                &mut slices,
+                &mut count,
+                &mut wrote_exec,
+            )
         {
             return None;
         }
-        if let Some(n) = small_io(fd, ptr, len, op == 64, Some(token)) {
-            return Some(n);
+    }
+    let now = sample_vfs_time_at(false, now_ticks)?;
+    let fsize = if write { batch.fsize_limit } else { usize::MAX };
+    let mut files = FILES.exclusive_access();
+    // SAFETY: every slice in `slices[..count]` was validated resident with required permission.
+    let res = unsafe {
+        files.fast_ram_vector_raw(
+            &mut batch.fd,
+            fd,
+            &slices[..count],
+            write,
+            offset,
+            fsize,
+            || Some(now),
+        )
+    };
+    sync_resident_seek_hint(&mut files, batch);
+    match res {
+        Ok(Some(n)) => Some((n, wrote_exec)),
+        Err(errno) => Some((errno as usize, false)),
+        Ok(None) => None,
+    }
+}
+
+#[inline(never)]
+pub(crate) fn resident_stat(fd: usize, path: Option<usize>, out: usize) -> Option<(usize, bool)> {
+    // SAFETY: single hart, interrupts masked; RESIDENT_BATCH cleared on every batch entry.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
+    if let Some(addr) = path {
+        let (p, _) = resident_tlb_slice(batch, addr, 1, UserAccess::Read)?;
+        // SAFETY: validated 1-byte readable user slice.
+        if unsafe { p.read() } != 0 {
+            return None;
         }
     }
+    let (dst, is_exec) = resident_tlb_slice(batch, out, 128, UserAccess::Write)?;
+    let bytes = FILES.exclusive_access().resident_stat(fd)?;
+    // SAFETY: validated 128-byte writable user slice.
+    unsafe { super::vfs::fast_copy_bytes(bytes.as_ptr(), dst, 128) };
+    Some((0, is_exec))
+}
 
-    let timestamp = || {
-        let now = sample_vfs_time(false)?;
-        Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
-    };
-    with_process_files(|files| files.resident_ram::<UserMemory>(op, args, timestamp))
-        .unwrap_or_else(|errno| Some(errno as usize))
+#[inline(never)]
+pub(crate) fn resident_statx(
+    fd: usize,
+    path: usize,
+    flags: usize,
+    mask: usize,
+    out: usize,
+) -> Option<(usize, bool)> {
+    // SAFETY: single hart, interrupts masked; RESIDENT_BATCH cleared on every batch entry.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
+    let (p, _) = resident_tlb_slice(batch, path, 1, UserAccess::Read)?;
+    // SAFETY: validated 1-byte readable user slice.
+    if unsafe { p.read() } != 0 {
+        return None;
+    }
+    let (dst, is_exec) = resident_tlb_slice(batch, out, 256, UserAccess::Write)?;
+    let bytes = FILES.exclusive_access().resident_statx(fd, flags, mask)?;
+    // SAFETY: validated 256-byte writable user slice.
+    unsafe { super::vfs::fast_copy_bytes(bytes.as_ptr(), dst, 256) };
+    Some((0, is_exec))
 }
 
 struct UserMemory;
@@ -1134,8 +1776,7 @@ impl User for UserMemory {
         } else {
             UserAccess::Read
         };
-        mm::translated_byte_buffer(current_user_token(), address as *const u8, len, access)
-            .is_some()
+        mm::check_user_range(current_user_token(), address, len, access)
     }
 
     fn load(address: usize, output: &mut [u8]) -> Result<(), isize> {
@@ -1144,6 +1785,10 @@ impl User for UserMemory {
 
     fn store(address: usize, input: &[u8]) -> Result<(), isize> {
         mm::copy_to_user(current_user_token(), address as *mut u8, input).ok_or(-14isize)
+    }
+
+    fn zero_user(address: usize, len: usize) -> Result<(), isize> {
+        mm::zero_user(current_user_token(), address as *mut u8, len).ok_or(-14isize)
     }
 
     fn path(address: usize, output: &mut [u8]) -> Result<&str, isize> {
@@ -1156,8 +1801,7 @@ impl User for UserMemory {
     }
 
     fn realtime() -> Option<(i64, u32)> {
-        let now = sample_vfs_time(true)?;
-        Some(((now / 1_000_000_000) as i64, (now % 1_000_000_000) as u32))
+        sample_vfs_time(true)
     }
 
     fn console_write(bytes: &[u8]) {

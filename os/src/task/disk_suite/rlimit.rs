@@ -29,6 +29,10 @@ impl ProcessLimits {
         Self(Arc::new(unsafe { UPSafeCell::new(value) }))
     }
 
+    pub(crate) fn fsize_soft(&self) -> usize {
+        self.0.exclusive_access().fsize.soft
+    }
+
     pub(super) fn nproc_soft(&self) -> usize {
         self.0.exclusive_access().nproc.soft
     }
@@ -54,7 +58,11 @@ impl ProcessLimits {
     }
 }
 
+#[inline]
 pub(crate) fn fsize_soft_limit() -> usize {
+    if let Some(cached) = crate::task::cached_fsize_limit() {
+        return cached;
+    }
     current_task()
         .expect("file size limit of a running process")
         .resource_limits
@@ -115,10 +123,15 @@ pub(crate) fn syscall(id: usize, args: [usize; 6]) -> isize {
                 &task.credentials.exclusive_access(),
                 caller.tgid() == task.tgid(),
             )?;
-            task.resource_limits
+            let res = task
+                .resource_limits
                 .0
                 .exclusive_access()
-                .apply(resource, change, privileged)
+                .apply(resource, change, privileged);
+            if res.is_ok() && task.tgid() == caller.tgid() {
+                crate::task::set_current_fsize_limit(task.resource_limits.fsize_soft());
+            }
+            res
         },
     );
     if outcome == Err(-38) {

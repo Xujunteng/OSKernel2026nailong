@@ -7,7 +7,12 @@ use super::{TaskStatus, fetch_task};
 use crate::sync::UPSafeCell;
 use crate::trap::TrapContext;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use lazy_static::*;
+
+static ACTIVE_USER_TOKEN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "disk-suite")]
+static ACTIVE_FSIZE_LIMIT: AtomicUsize = AtomicUsize::new(0);
 ///Processor management structure
 pub struct Processor {
     ///The task currently executing on the current processor
@@ -98,7 +103,14 @@ fn dispatch(task: Arc<TaskControlBlock>, _alarm_prepared: bool) {
     }
     #[cfg(feature = "disk-suite")]
     let priority = task_inner.scheduling.priority;
+    let user_token = task_inner.get_user_token();
     drop(task_inner);
+    #[cfg(feature = "disk-suite")]
+    {
+        let fsize = task.resource_limits.fsize_soft();
+        ACTIVE_FSIZE_LIMIT.store(fsize, Ordering::Relaxed);
+    }
+    ACTIVE_USER_TOKEN.store(user_token, Ordering::Relaxed);
     processor.current = Some(task);
     #[cfg(feature = "disk-suite")]
     let slice_armed = processor.slice_armed;
@@ -184,6 +196,9 @@ pub(super) fn arm_slice_for_ready_peer() {
 }
 ///Take the current task,leaving a None in its place
 pub fn take_current_task() -> Option<Arc<TaskControlBlock>> {
+    ACTIVE_USER_TOKEN.store(0, Ordering::Relaxed);
+    #[cfg(feature = "disk-suite")]
+    ACTIVE_FSIZE_LIMIT.store(0, Ordering::Relaxed);
     let task = PROCESSOR.exclusive_access().take_current();
     #[cfg(feature = "disk-suite")]
     if let Some(task) = &task {
@@ -192,13 +207,43 @@ pub fn take_current_task() -> Option<Arc<TaskControlBlock>> {
     }
     task
 }
+/// Update cached active user token after in-place exec image replacement.
+pub(crate) fn set_current_user_token(token: usize) {
+    ACTIVE_USER_TOKEN.store(token, Ordering::Relaxed);
+}
+/// Update cached active RLIMIT_FSIZE soft limit after prlimit/setrlimit.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn set_current_fsize_limit(limit: usize) {
+    ACTIVE_FSIZE_LIMIT.store(limit, Ordering::Relaxed);
+}
+#[cfg(feature = "disk-suite")]
+#[inline]
+pub(crate) fn cached_fsize_limit() -> Option<usize> {
+    let value = ACTIVE_FSIZE_LIMIT.load(Ordering::Relaxed);
+    (value != 0).then_some(value)
+}
+/// Borrow the currently running task without cloning/dropping its Arc.
+#[cfg(feature = "disk-suite")]
+#[inline]
+pub(crate) fn with_current_task_ref<R>(f: impl FnOnce(&TaskControlBlock) -> R) -> Option<R> {
+    let processor = PROCESSOR.exclusive_access();
+    processor.current.as_deref().map(f)
+}
 ///Get running task
 pub fn current_task() -> Option<Arc<TaskControlBlock>> {
     PROCESSOR.exclusive_access().current()
 }
 ///Get token of the address space of current task
+#[inline]
 pub fn current_user_token() -> usize {
-    let task = current_task().unwrap();
+    let cached = ACTIVE_USER_TOKEN.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    // This query neither schedules nor retains the task. The token must
+    // be sampled again after a switch, including a blocking file operation.
+    let processor = PROCESSOR.exclusive_access();
+    let task = processor.current.as_ref().unwrap();
     task.inner_exclusive_access().get_user_token()
 }
 ///Get the mutable reference to trap context of current task

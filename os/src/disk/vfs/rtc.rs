@@ -83,12 +83,17 @@ impl FileState {
         }
     }
 
+    /// Call only after preflighting the complete buffer, including write
+    /// sources ignored by /dev/null. No user references are needed.
     #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64", test))]
+    pub(crate) fn resident_device_fd(&self, fd: usize, len: usize, write: bool) -> bool {
+        self.open_file(fd)
+            .is_ok_and(|(_, file)| self.resident_device_allowed(&file, len, write))
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     pub(crate) fn resident_device_io(&self, fd: usize, buf: &mut [u8], write: bool) -> bool {
-        let Some(file) = self.fd(fd).ok().and_then(|f| self.files[f.slot()].as_ref()) else {
-            return false;
-        };
-        if !self.resident_device_allowed(file, buf.len(), write) {
+        if !self.resident_device_fd(fd, buf.len(), write) {
             return false;
         }
         if !write {

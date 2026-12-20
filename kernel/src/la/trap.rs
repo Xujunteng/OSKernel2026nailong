@@ -18,6 +18,9 @@ global_asm!(include_str!("trap.S"),
     account_cpu = const cfg!(feature = "la-suite") as u8,
     user_enter = const offset_of!(Context, user_enter),
     user_leave = const offset_of!(Context, user_leave),
+    seek_fd = const offset_of!(Context, seek_fd),
+    seek_off_ptr = const offset_of!(Context, seek_off_ptr),
+    seek_rem = const offset_of!(Context, seek_rem),
     user_va_bits = const USER_VA_BITS,
     nx_probe = const cfg!(feature = "la-nx-hit-probe") as u8,
     nx_refill = const cfg!(all(feature = "la-nx-refill", not(feature = "la-nx-guard"))) as u8,
@@ -39,6 +42,9 @@ pub struct Context {
     plv: usize,
     user_enter: u64,
     user_leave: u64,
+    pub(crate) seek_fd: usize,
+    pub(crate) seek_off_ptr: usize,
+    pub(crate) seek_rem: usize,
 }
 
 impl Context {
@@ -56,6 +62,9 @@ impl Context {
             plv: 0,
             user_enter: 0,
             user_leave: 0,
+            seek_fd: usize::MAX,
+            seek_off_ptr: 0,
+            seek_rem: 0,
         }
     }
 
@@ -89,6 +98,31 @@ unsafe extern "C" {
     fn __la_enter(context: *mut Context, prmd: usize);
 }
 
+/// Invalidate a single non-global pair installed in the current ASID.
+/// # Safety
+/// Only the boot hart may call this, with PLV3 paused, the original
+/// PGDL active and exactly one changed non-global data leaf.
+#[cfg(feature = "la-suite")]
+unsafe fn invalidate_pair(va: usize) {
+    let asid: usize;
+    // SAFETY: page-table writes precede the invalidation. Use the full
+    // fallback for an unfamiliar ASID width, as on a normal root change.
+    unsafe {
+        asm!("csrrd {}, 0x18", out(reg) asid, options(nostack));
+        if (asid >> 16) & 0xff == 10 {
+            asm!("dbar 0", "invtlb 0x5, {tag}, {va}", "ibar 0",
+                tag = in(reg) asid & 0x3ff, va = in(reg) va, options(nostack));
+        } else {
+            asm!(
+                "dbar 0",
+                "invtlb 0, $zero, $zero",
+                "ibar 0",
+                options(nostack)
+            );
+        }
+    }
+}
+
 /// Enter PLV3 and return to the kernel caller on the next synchronous trap.
 ///
 /// # Safety
@@ -117,7 +151,7 @@ pub unsafe fn resume_for(
         super::timer::arm(interval);
     }
     // SAFETY: the same entry contract applies. Return on the first syscall.
-    let event = unsafe { enter(space, context, ticks.is_some(), |_| None) };
+    let event = unsafe { enter(space, context, ticks.is_some(), |_, _, _| None) };
     if ticks.is_some() {
         super::timer::stop();
     }
@@ -127,17 +161,21 @@ pub unsafe fn resume_for(
 /// # Safety
 /// As for resume_for. An inline handler must not block, switch tasks, edit
 /// translations or alter interrupt state. None leaves the call untouched.
+/// Only the data fault handler can replace one non-global data leaf. It
+/// must not change any mapping on failure. The inline handler must drop
+/// cached translations before using any of them when its flag is true.
 #[cfg(feature = "la-suite")]
 pub(crate) unsafe fn resume_until(
-    space: &AddressSpace<'_>,
+    space: &mut AddressSpace<'_>,
     context: &mut Context,
     timer: &mut super::timer::DispatchTimer,
     deadline: u64,
-    inline: impl FnMut(&mut Context) -> Option<usize>,
+    fault: impl FnMut(&mut AddressSpace<'_>, usize, bool) -> bool,
+    inline: impl FnMut(&AddressSpace<'_>, &mut Context, bool) -> Option<usize>,
 ) -> Trap {
     timer.arm_until(deadline);
     // SAFETY: the suite owns the timer and mappings through the whole batch.
-    let event = unsafe { enter(space, context, true, inline) };
+    let event = unsafe { enter(space, context, true, fault, inline) };
     // A synchronous exception may also report a pending timer interrupt.
     if event.pending & super::timer::IRQ != 0 {
         timer.cancel();
@@ -148,10 +186,12 @@ pub(crate) unsafe fn resume_until(
 /// # Safety
 /// As for resume_until. The caller arms and acknowledges the timer.
 unsafe fn enter(
-    space: &AddressSpace<'_>,
+    #[cfg(feature = "la-suite")] space: &mut AddressSpace<'_>,
+    #[cfg(not(feature = "la-suite"))] space: &AddressSpace<'_>,
     context: &mut Context,
     timed: bool,
-    mut inline: impl FnMut(&mut Context) -> Option<usize>,
+    #[cfg(feature = "la-suite")] mut fault: impl FnMut(&mut AddressSpace<'_>, usize, bool) -> bool,
+    mut inline: impl FnMut(&AddressSpace<'_>, &mut Context, bool) -> Option<usize>,
 ) -> Trap {
     debug_assert!(space.root().is_multiple_of(PAGE_SIZE));
     // The boot hart is the only ASID owner. PLV0 uses direct windows
@@ -179,32 +219,58 @@ unsafe fn enter(
         #[cfg(feature = "la-nx-guard")]
         asm!("csrwr $zero, 0x33", options(nostack));
         let prmd = if timed { 7 } else { 3 };
-        __la_enter(context, prmd);
         // Preserve the original quantum across short, nonblocking calls.
         // Bound the batch even with no pending interrupt. Charge only the
         // PLV3 intervals as user CPU time and retain the last trap verbatim.
+        // The prebuilt core/alloc (including memset) can use LSX even
+        // with -lsx on this crate. Preserve both halves before any Rust
+        // handler runs, including a fault retry in a vectorized loop.
         if timed && !cfg!(feature = "la-nx-guard") {
+            context.seek_fd = usize::MAX;
+            context.seek_off_ptr = 0;
+            context.seek_rem = 4096;
+            __la_enter(context, prmd);
             let mut elapsed = 0u64;
-            for _ in 0..32 {
-                if context.plv != 3
-                    || (context.estat >> 16) & 63 != 11
-                    || context.estat & super::timer::IRQ != 0
-                {
+            let mut changed = false;
+            #[cfg(feature = "la-suite")]
+            let mut faults = 0;
+            for _ in 0..4096 {
+                if context.plv != 3 || context.estat & super::timer::IRQ != 0 {
                     break;
                 }
-                // Give a synchronous handler the same continuation as a
-                // completed syscall. A miss must replay the original instruction.
-                let pc = context.pc;
-                context.pc += 4;
-                let Some(value) = inline(context) else {
-                    context.pc = pc;
-                    break;
-                };
+                let code = (context.estat >> 16) & 63;
+                match code {
+                    #[cfg(feature = "la-suite")]
+                    1 | 2 | 4 if faults < 32 && fault(space, context.badv, code != 1) => {
+                        // No syscall result, PC advance or register edits on a fault.
+                        // PLV3 can retry only after the old hardware pair is gone.
+                        invalidate_pair(context.badv);
+                        changed = true;
+                        faults += 1;
+                    }
+                    11 => {
+                        // Signal delivery saves the continuation. Sigreturn may
+                        // replace it. Only a miss replays the original syscall.
+                        let pc = context.pc;
+                        context.pc += 4;
+                        let Some(value) = inline(space, context, core::mem::take(&mut changed))
+                        else {
+                            context.pc = pc;
+                            break;
+                        };
+                        context.regs[4] = value;
+                    }
+                    _ => break,
+                }
                 elapsed = elapsed.wrapping_add(context.user_leave.wrapping_sub(context.user_enter));
-                context.regs[4] = value;
                 __la_enter(context, prmd);
             }
+            context.seek_fd = usize::MAX;
+            context.seek_off_ptr = 0;
+            context.seek_rem = 0;
             context.user_enter = context.user_enter.wrapping_sub(elapsed);
+        } else {
+            __la_enter(context, prmd);
         }
         #[cfg(feature = "la-nx-guard")]
         {
@@ -256,7 +322,7 @@ unsafe fn enter(
             && match context.regs[11] {
                 // Straight-line, same-page continuations only. Signal
                 // delivery changes the PC and requires a fresh tag.
-                72 | 73 | 99 | 113 | 134 | 135 | 172 | 178 | 199 | 220 | 260 => {
+                22 | 72 | 73 | 99 | 113 | 134 | 135 | 172 | 178 | 199 | 220 | 260 | 441 => {
                     context.pc % PAGE_SIZE < PAGE_SIZE - 4
                 }
                 35..=38 | 45..=49 | 56..=71 | 78..=83 | 101 | 115 | 285 | 291 => true,

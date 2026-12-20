@@ -2,7 +2,7 @@
 //! User memory checked by both IPv4 and local socket syscalls.
 use super::{EFAULT, EINVAL, Result, User, read_iovec};
 use alloc::vec::Vec;
-const EMSGSIZE: isize = -90;
+pub(super) const EMSGSIZE: isize = -90;
 /// Linux value-result buffers copy only the caller's capacity and return the
 /// full result length, including for a zero-capacity query.
 pub(super) struct Output {
@@ -97,23 +97,50 @@ impl Buffers {
         Ok(bytes)
     }
 
+    /// TCP can accept a prefix of the already validated vector.
     pub(super) fn gather<U: User>(&self, bytes: &mut [u8]) -> Result<()> {
-        let mut cursor = 0;
+        self.gather_at::<U>(0, bytes)
+    }
+
+    pub(super) fn gather_at<U: User>(&self, mut offset: usize, mut bytes: &mut [u8]) -> Result<()> {
+        debug_assert!(offset + bytes.len() <= self.capacity);
         for &(ptr, len) in self.first.iter().chain(&self.rest) {
-            if len != 0 {
-                U::load(ptr, &mut bytes[cursor..cursor + len])?;
+            if offset >= len {
+                offset -= len;
+                continue;
             }
-            cursor += len;
+            let (chunk, rest) = bytes.split_at_mut((len - offset).min(bytes.len()));
+            if !chunk.is_empty() {
+                U::load(ptr.checked_add(offset).ok_or(EFAULT)?, chunk)?;
+            }
+            offset = 0;
+            bytes = rest;
+            if bytes.is_empty() {
+                break;
+            }
+        }
+        // A recycled datagram must never expose a previous payload.
+        if !bytes.is_empty() {
+            return Err(EFAULT);
         }
         Ok(())
     }
 
-    pub(super) fn scatter<U: User>(&self, mut bytes: &[u8]) -> Result<()> {
+    pub(super) fn scatter<U: User>(&self, bytes: &[u8]) -> Result<()> {
+        self.scatter_at::<U>(0, bytes)
+    }
+
+    pub(super) fn scatter_at<U: User>(&self, mut offset: usize, mut bytes: &[u8]) -> Result<()> {
         for &(ptr, len) in self.first.iter().chain(&self.rest) {
-            let (chunk, rest) = bytes.split_at(len.min(bytes.len()));
-            if !chunk.is_empty() {
-                U::store(ptr, chunk)?;
+            if offset >= len {
+                offset -= len;
+                continue;
             }
+            let (chunk, rest) = bytes.split_at((len - offset).min(bytes.len()));
+            if !chunk.is_empty() {
+                U::store(ptr.checked_add(offset).ok_or(EFAULT)?, chunk)?;
+            }
+            offset = 0;
             bytes = rest;
             if bytes.is_empty() {
                 break;
