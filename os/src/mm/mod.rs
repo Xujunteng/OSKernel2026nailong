@@ -97,7 +97,6 @@ pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
 #[cfg(feature = "disk-suite")]
 pub(crate) fn inline_zero_store(token: usize, address: usize) -> bool {
     user_buffer::user_buffer_end(address, 1).is_some()
-        && frame_memory().free > 0
         && PageTable::from_token(token).resolve_zero_store(VirtAddr::from(address).floor())
 }
 

@@ -1168,6 +1168,40 @@ pub(super) fn refresh(space: &mut AddressSpace<'_>) {
     });
 }
 
+/// Try one private first access with the active user root still installed.
+/// Do not enter file or COW code, allocate sparse directories (which may
+/// evict other translations), or change executable mappings. A miss leaves
+/// the fault for the normal signal / VM path. The caller invalidates the
+/// affected pair before re-entry, keeping the full flush on the next switch.
+pub(super) fn first_access(space: &mut AddressSpace<'_>, address: usize, write: bool) -> bool {
+    if !(BASE..BASE + VM_BYTES).contains(&address) || address >= crate::linux_vm::RESERVATION_START
+    {
+        return false;
+    }
+    with_vm(|vm| {
+        let layout = &vm.layouts[vm.active];
+        let index = (address - BASE) / PAGE;
+        let Some(prot @ (1 | 3)) = layout.page_prot(address) else {
+            return false;
+        };
+        if (write && prot & 2 == 0) || layout.page_shared(address) {
+            return false;
+        }
+        match vm.pages[vm.active].get(index) {
+            Backing::Empty => {}
+            Backing::Zero if write => {}
+            _ => return false,
+        }
+        let Some(backing) = vm.materialize(index, write, false) else {
+            return false;
+        };
+        let va = BASE + index * PAGE;
+        let _ = space.unmap_user(va);
+        install(space, va, backing, prot, &vm.refs);
+        true
+    })
+}
+
 /// Retry a permitted missing-page or write-protection fault. Illegal reads,
 /// writes and instruction fetches continue to the existing signal path.
 pub(super) fn resolve_fault(address: usize, ecode: usize, space: &mut AddressSpace<'_>) -> bool {
