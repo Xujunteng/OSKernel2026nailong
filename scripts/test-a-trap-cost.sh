@@ -8,13 +8,16 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/root"
 case ${PROBE:-trap} in
+    lsx) source=a_la_lsx.c; marker='LA LSX signal checks passed'
+        if [ "$#" -eq 0 ]; then set -- la; fi
+        [ "$*" = la ] || { echo "LSX requires la" >&2; exit 2; } ;;
     trap) source=a_trap_cost.c; marker='trap checks passed' ;;
     resident) source=a_resident.c; marker='resident checks passed' ;;
     fork-image) source=a_fork_image.c; marker='fork image checks passed' ;;
     inodes) source=a_inode_space.c; marker='inode space checks passed' ;;
     fileset) source=a_fileset.c; marker='large fileset checks passed' ;;
     fifo) source=a_fifo_load.c; marker='FIFO checks passed' ;;
-    *) echo 'Expected PROBE=trap, resident, fork-image, inodes, fileset or fifo' >&2; exit 2 ;;
+    *) echo 'Expected PROBE=lsx, trap, resident, fork-image, inodes, fileset or fifo' >&2; exit 2 ;;
 esac
 if [ "$#" -eq 0 ]; then set -- rv la; fi
 for arch in "$@"; do

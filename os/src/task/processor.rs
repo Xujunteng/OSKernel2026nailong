@@ -121,7 +121,7 @@ fn dispatch(task: Arc<TaskControlBlock>, _alarm_prepared: bool) {
 }
 
 #[cfg(feature = "disk-suite")]
-fn arm_dispatch_timer(slice_armed: bool, priority: i32) {
+fn dispatch_deadline(slice_armed: bool, priority: i32) -> usize {
     let mut deadline = super::disk_suite::case_deadline();
     if let Some(wake) = super::manager::dispatch_wake(priority) {
         deadline = deadline.min(wake);
@@ -137,7 +137,12 @@ fn arm_dispatch_timer(slice_armed: bool, priority: i32) {
         deadline =
             deadline.min(super::manager::rt_phase(crate::timer::get_time(), priority != 0).1);
     }
-    crate::sbi::dispatch_timer(deadline, priority == 0);
+    deadline
+}
+
+#[cfg(feature = "disk-suite")]
+fn arm_dispatch_timer(slice_armed: bool, priority: i32) {
+    crate::sbi::dispatch_timer(dispatch_deadline(slice_armed, priority), priority == 0);
 }
 
 /// Wakeups of lower/equal priorities do not rotate SCHED_FIFO. Keep
@@ -172,7 +177,10 @@ pub(super) fn arm_slice_for_ready_peer() {
     }
     processor.slice_armed = true;
     drop(processor);
-    arm_dispatch_timer(true, 0);
+    // This is still the same dispatch. wake_due may already have moved
+    // the earliest sleeper to Ready while interrupts were masked. Its
+    // pending IRQ must survive even though it is no longer in next_deadline.
+    crate::sbi::set_timer_earlier(dispatch_deadline(true, 0));
 }
 ///Take the current task,leaving a None in its place
 pub fn take_current_task() -> Option<Arc<TaskControlBlock>> {

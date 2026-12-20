@@ -72,6 +72,23 @@ mod tests {
     }
 
     #[test]
+    fn first_shared_slice_cannot_cancel_a_sleep_irq_on_syscall_return() {
+        for now in [4, 5, 6] {
+            let mut alarm = Alarm::NEW;
+            assert_eq!(alarm.set(0, 5, true), Some(5));
+            // The running task has not yielded. Offering a fresh quantum
+            // before, at or after the sleeper's deadline must not move it.
+            assert_eq!(alarm.shorten(now, now + 10), None);
+            assert_eq!((alarm.armed, alarm.requested), (5, 5));
+            assert_eq!(alarm.early_irq(now.max(5)), None);
+        }
+        // Becoming contended well before the next wake still arms a slice.
+        let mut alarm = Alarm::NEW;
+        alarm.set(0, 100, true);
+        assert_eq!(alarm.shorten(1, 11), Some(11));
+    }
+
+    #[test]
     fn idle_replaces_the_timer_and_overdue_irqs_run_the_scheduler() {
         let mut t = Alarm::NEW;
         t.set(0, 10, false);

@@ -28,7 +28,9 @@ global_asm!(include_str!("trap.S"),
 #[derive(Clone, Copy)]
 pub struct Context {
     pub regs: [usize; 32],
-    pub(crate) fp: [u64; 32],
+    // LSX aliases the scalar FPRs. A handler or a prebuilt library can
+    // overwrite either half even when kernel codegen disables LSX.
+    pub(crate) fp: [[u64; 2]; 32],
     pub(crate) fcc: [u8; 8],
     pub(crate) fcsr: u32,
     pub pc: usize,
@@ -45,7 +47,7 @@ impl Context {
         regs[3] = stack;
         Self {
             regs,
-            fp: [0; 32],
+            fp: [[0; 2]; 32],
             fcc: [0; 8],
             fcsr: 0,
             pc: entry,

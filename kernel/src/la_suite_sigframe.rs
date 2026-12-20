@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! LoongArch64 Linux rt_sigframe and FPU extension. Only userspace register
+//! LoongArch64 Linux rt_sigframe and LSX extension. Only userspace register
 //! state is serialized. Kernel trap metadata and privilege stay kernel-owned.
 use super::*;
 
@@ -8,10 +8,10 @@ const UC_STACK: usize = INFO + 16;
 const MASK: usize = UC_STACK + altstack::WIRE_SIZE;
 const MCONTEXT: usize = INFO + 176;
 const EXT: usize = MCONTEXT + 272;
-const FPU: usize = EXT + 16;
-const END: usize = FPU + 272;
+const LSX: usize = EXT + 16;
+const END: usize = LSX + 528;
 const FRAME: usize = END + 16;
-const FPU_MAGIC: u32 = 0x4650_5501;
+const LSX_MAGIC: u32 = 0x5358_0001;
 pub(super) const RESTORE: usize = STACK_BASE + STACK_BYTES;
 
 #[repr(align(4096))]
@@ -118,13 +118,13 @@ impl FrameState<'_> {
             *out = reg.to_le_bytes();
         }
         frame[MCONTEXT + 264..MCONTEXT + 268].copy_from_slice(&1u32.to_le_bytes()); // SC_USED_FP
-        frame[EXT..EXT + 4].copy_from_slice(&FPU_MAGIC.to_le_bytes());
+        frame[EXT..EXT + 4].copy_from_slice(&LSX_MAGIC.to_le_bytes());
         frame[EXT + 4..EXT + 8].copy_from_slice(&((END - EXT) as u32).to_le_bytes());
-        for (out, reg) in frame[FPU..FPU + 256]
+        for (out, reg) in frame[LSX..LSX + 512]
             .as_chunks_mut::<8>()
             .0
             .iter_mut()
-            .zip(&ctx.fp)
+            .zip(ctx.fp.iter().flatten())
         {
             *out = reg.to_le_bytes();
         }
@@ -133,8 +133,8 @@ impl FrameState<'_> {
             .iter()
             .enumerate()
             .fold(0u64, |bits, (i, b)| bits | (u64::from(*b & 1) << (i * 8)));
-        frame[FPU + 256..FPU + 264].copy_from_slice(&fcc.to_le_bytes());
-        frame[FPU + 264..FPU + 268].copy_from_slice(&ctx.fcsr.to_le_bytes());
+        frame[LSX + 512..LSX + 520].copy_from_slice(&fcc.to_le_bytes());
+        frame[LSX + 520..LSX + 524].copy_from_slice(&ctx.fcsr.to_le_bytes());
         store(addr, &frame)?;
         self.altstack.after_delivery();
         let block = if action.flags & 0x4000_0000 != 0 {
@@ -169,7 +169,7 @@ impl FrameState<'_> {
         let pc = word(MCONTEXT) as usize;
         if pc >= crate::la::mm::USER_END
             || !pc.is_multiple_of(4)
-            || u32_at(EXT) != FPU_MAGIC
+            || u32_at(EXT) != LSX_MAGIC
             || u32_at(EXT + 4) as usize != END - EXT
             || u32_at(END) != 0
             || u32_at(END + 4) != 0
@@ -181,11 +181,11 @@ impl FrameState<'_> {
             *reg = word(MCONTEXT + 8 + i * 8) as usize;
         }
         self.context.pc = pc;
-        for (i, reg) in self.context.fp.iter_mut().enumerate() {
-            *reg = word(FPU + i * 8);
+        for (i, reg) in self.context.fp.iter_mut().flatten().enumerate() {
+            *reg = word(LSX + i * 8);
         }
-        self.context.fcc = word(FPU + 256).to_le_bytes().map(|b| b & 1);
-        self.context.fcsr = u32_at(FPU + 264);
+        self.context.fcc = word(LSX + 512).to_le_bytes().map(|b| b & 1);
+        self.context.fcsr = u32_at(LSX + 520);
         self.signals.restore_mask(word(MASK));
         // Linux sigreturn uses the restored SP and ignores configuration errors
         // in a readable uc_stack, including EPERM when returning to an outer handler.

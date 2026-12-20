@@ -27,10 +27,19 @@ for arch in rv la; do
         PROBE="$probe" sh scripts/test-a-trap-cost.sh "$arch"
     done
 done
+PROBE=lsx sh scripts/test-a-trap-cost.sh la
+rustc --edition=2024 --test os/src/sbi_alarm.rs -o build/test-sbi-alarm
+build/test-sbi-alarm
 python3 -m unittest discover -s tests -p test_a_perf.py
 ```
 
 `fork-image` 用自建小盘做三轮验证。先阻塞 11 个子进程，令下一个子进程改写解除只读映射的页、访问九页栈、再次 fork 并 exec，随后逐个核对退出码和父进程内容。两端都应输出 `fork image checks passed`，脚本退出 0。
+
+### 信号与唤醒专项
+
+- RV 返回原任务时，新出现的普通就绪任务只能缩短已设定的期限。单测在休眠截止前、恰好到期和过期后分别尝试设置新时间片。用 `for i in $(seq 1 30); do PROBE=trap sh scripts/test-a-trap-cost.sh rv || exit 1; done` 串行冷启动，保留原来的 5 ms 休眠和 50,000 次循环上限。
+- LA 的 `lsx` 探针分别使用 tkill、同进程 kill 和跨页栈上的 kill。处理函数改写全部 32 个向量寄存器、FCC 与 FCSR。返回后逐位对照高低两半和栈上保存的值，检查 16 字节对齐、扩展头和结束标记。第三次投递的栈顶位于页内偏移 960，扩大的 1,136 字节帧必须跨页。
+- 双架构 `inodes` 在创建超过 65,535 个文件后保留已删除文件的描述符，重建同名文件，检查旧描述符能读到原内容且写入不会改变新文件。
 
 ## 原盘复现
 
