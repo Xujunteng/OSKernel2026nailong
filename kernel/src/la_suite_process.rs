@@ -2202,6 +2202,12 @@ pub(super) fn run(
         let id = task.context.regs[11];
         let args: [usize; 6] = task.context.regs[4..10].try_into().unwrap();
         if event.is_timer() {
+            // A previous task may have left an earlier one-shot running.
+            // CPU time is already charged. Recheck sleepers, signals and
+            // the current slice before deciding whether to rotate.
+            if trapped_at < deadline {
+                continue;
+            }
             // PC already identifies the interrupted instruction. The common
             // dispatch path wakes due sleepers without advancing that PC.
         } else if resolve_stack_fault(event.badv, event.code, space)
