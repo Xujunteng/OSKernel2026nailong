@@ -1134,36 +1134,39 @@ fn udp_large() {
     let tx = socket(SOCK_DGRAM);
     expect(addr_call(200, rx, 23245), 0, 139);
     expect(addr_call(203, tx, 23245), 0, 140);
-    let map = sys(222, [0, 65536, 3, 0x22, usize::MAX, 0]);
+    const BYTES: usize = 17 * 4096; // Include both guards at offset 31.
+    let map = sys(222, [0, BYTES, 3, 0x22, usize::MAX, 0]);
     if map < 0 {
         finish(141)
     }
     // SAFETY: private writable mmap of the exact slice size, released below.
-    let area = unsafe { core::slice::from_raw_parts_mut(map as *mut u8, 65536) };
-    let p = map as usize + 1;
-    expect(sys(206, [tx, p, MAX + 1, 0x40, 0, 0]), -90, 142);
-    for len in [65535 - 40, MAX] {
-        for (i, b) in area[1..=len].iter_mut().enumerate() {
-            *b = (i ^ (i >> 8)) as u8;
-        }
-        expect(sys(206, [tx, p, len, 0x40, 0, 0]), len as isize, 143);
-        area.fill(0xab);
-        expect(sys(207, [rx, p, 1, 0x62, 0, 0]), len as isize, 144);
-        if area[..3] != [0xab, 0, 0xab] {
-            finish(145)
-        }
-        expect(sys(207, [rx, p, MAX, 0x40, 0, 0]), len as isize, 146);
-        if area[0] != 0xab || area[len + 1] != 0xab {
-            finish(147)
-        }
-        for (i, &b) in area[1..=len].iter().enumerate() {
-            if b != (i ^ (i >> 8)) as u8 {
-                finish(148)
+    let area = unsafe { core::slice::from_raw_parts_mut(map as *mut u8, BYTES) };
+    for offset in [1, 31] {
+        let p = map as usize + offset;
+        expect(sys(206, [tx, p, MAX + 1, 0x40, 0, 0]), -90, 142);
+        for len in [65535 - 40, MAX] {
+            for (i, b) in area[offset..offset + len].iter_mut().enumerate() {
+                *b = (i ^ (i >> 8)) as u8;
             }
+            expect(sys(206, [tx, p, len, 0x40, 0, 0]), len as isize, 143);
+            area.fill(0xab);
+            expect(sys(207, [rx, p, 1, 0x62, 0, 0]), len as isize, 144);
+            if area[offset - 1..=offset + 1] != [0xab, 0, 0xab] {
+                finish(145)
+            }
+            expect(sys(207, [rx, p, MAX, 0x40, 0, 0]), len as isize, 146);
+            if area[offset - 1] != 0xab || area[len + offset] != 0xab {
+                finish(147)
+            }
+            for (i, &b) in area[offset..offset + len].iter().enumerate() {
+                if b != (i ^ (i >> 8)) as u8 {
+                    finish(148)
+                }
+            }
+            expect(sys(207, [rx, p, 1, 0x40, 0, 0]), -11, 149);
         }
-        expect(sys(207, [rx, p, 1, 0x40, 0, 0]), -11, 149);
     }
-    expect(sys(215, [map as usize, 65536, 0, 0, 0, 0]), 0, 150);
+    expect(sys(215, [map as usize, BYTES, 0, 0, 0, 0]), 0, 150);
     close(tx);
     close(rx);
 }

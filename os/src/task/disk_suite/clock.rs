@@ -86,16 +86,42 @@ pub(crate) fn discipline(id: usize, args: [usize; 6]) -> isize {
     result
 }
 
-fn write_timespec(address: usize, value: Duration) -> Result<(), isize> {
+fn timespec(value: Duration) -> [u8; 16] {
     let mut bytes = [0; 16];
     bytes[..8].copy_from_slice(&value.as_secs().to_le_bytes());
     bytes[8..].copy_from_slice(&u64::from(value.subsec_nanos()).to_le_bytes());
+    bytes
+}
+
+fn write_timespec(address: usize, value: Duration) -> Result<(), isize> {
+    let bytes = timespec(value);
     crate::mm::copy_to_user(
         crate::task::current_user_token(),
         address as *mut u8,
         &bytes,
     )
     .ok_or(-14)
+}
+
+fn monotonic() -> Duration {
+    tick_time(timer::get_time(), timer::frequency() as u64)
+}
+
+pub(crate) fn resident_read(clock: i32, address: usize) -> Option<(usize, bool)> {
+    if !matches!(clock, MONOTONIC | MONOTONIC_RAW | BOOTTIME) {
+        return None;
+    }
+    let (page, is_exec) = crate::mm::resident_user_slice(
+        crate::task::current_user_token(),
+        address,
+        16,
+        crate::mm::UserAccess::Write,
+    )?;
+    let bytes = timespec(monotonic());
+    // SAFETY: one present and user-writable leaf. No dispatch or change
+    // of mappings can occur between translation and this unaligned copy.
+    unsafe { bytes.as_ptr().copy_to_nonoverlapping(page, bytes.len()) };
+    Some((0, is_exec))
 }
 
 pub(crate) fn read(clock: i32, resolution: bool, address: usize) -> isize {
@@ -116,7 +142,7 @@ pub(crate) fn read(clock: i32, resolution: bool, address: usize) -> isize {
             hz,
         ),
         // Scheduler clocks are independent of guest wall-time adjustments.
-        (MONOTONIC | MONOTONIC_RAW | BOOTTIME, false) => tick_time(timer::get_time(), hz),
+        (MONOTONIC | MONOTONIC_RAW | BOOTTIME, false) => monotonic(),
         _ => return -22,
     };
     if resolution && address == 0 {
@@ -212,6 +238,12 @@ pub(crate) fn sleep(clock: i32, flags: usize, request: usize, remaining: usize) 
                 return errno;
             }
             return -4; // EINTR; Linux never automatically restarts nanosleep.
+        }
+        if absolute
+            && matches!(clock, MONOTONIC | BOOTTIME)
+            && manager::idle_on_stack(deadline.ticks)
+        {
+            break timer::get_time();
         }
         crate::task::sleep_until_deadline(deadline);
     };

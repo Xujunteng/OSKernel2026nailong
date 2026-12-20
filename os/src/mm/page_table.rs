@@ -54,12 +54,16 @@ pub struct PageTableEntry {
 impl PageTableEntry {
     ///Create a PTE from ppn
     pub fn new(ppn: PhysPageNum, flags: PTEFlags) -> Self {
+        #[cfg(feature = "disk-suite")]
+        crate::trap::translations_changed();
         PageTableEntry {
             bits: ppn.0 << 10 | flags.bits as usize,
         }
     }
     ///Return an empty PTE
     pub fn empty() -> Self {
+        #[cfg(feature = "disk-suite")]
+        crate::trap::translations_changed();
         PageTableEntry { bits: 0 }
     }
     #[cfg(feature = "disk-suite")]
@@ -68,14 +72,17 @@ impl PageTableEntry {
     }
 
     #[cfg(feature = "disk-suite")]
+    fn pending(&self) -> &super::linux_vm_pages::MappedPage {
+        debug_assert!(self.deferred_file());
+        // SAFETY: the owning UserPage survives publication and remains live
+        // for the duration of this non-scheduling, single-hart operation.
+        unsafe { &*core::ptr::with_exposed_provenance(self.ppn().0) }
+    }
+
+    #[cfg(feature = "disk-suite")]
     fn publish_file(&mut self, write: bool) -> bool {
         let address = self.ppn().0;
-        // SAFETY: UserPage owns this stable descriptor until the leaf is
-        // cleared. Both hardware faults and user copies run on one hart.
-        let pending = unsafe {
-            &*core::ptr::with_exposed_provenance::<super::linux_vm_pages::MappedPage>(address)
-        };
-        let Some((ppn, clean)) = pending.load(write) else {
+        let Some((ppn, clean)) = self.pending().load(write) else {
             return false;
         };
         let mut flags = self.flags() | PTEFlags::V;
@@ -315,6 +322,38 @@ impl PageTable {
         assert_eq!(pte.bits, 0, "deferred file replaces a live PTE");
         *pte = PageTableEntry::new(ppn, flags);
         pte.bits |= DEFERRED_FILE;
+    }
+
+    #[cfg(feature = "disk-suite")]
+    pub(super) fn read_fault(&self, vpn: VirtPageNum) -> bool {
+        let Some(leaf) = self.find_pte(vpn) else {
+            return false;
+        };
+        let first = *leaf;
+        if !first.deferred_file()
+            || !first.flags().contains(PTEFlags::U | PTEFlags::R)
+            || !leaf.publish_file(false)
+        {
+            return false;
+        }
+        // Fault around the requested page only on a hardware read. Stop
+        // before a permission, mapping, cache or page-table boundary.
+        let ro = PTEFlags::U | PTEFlags::R;
+        if first.flags() == ro {
+            for distance in 1..32.min(512 - vpn.0 % 512) {
+                let Some(next) = self.find_pte(VirtPageNum(vpn.0 + distance)) else {
+                    break;
+                };
+                if !next.deferred_file() || next.flags() != ro {
+                    break;
+                }
+                let Some(ppn) = next.pending().pin_neighbor(first.pending(), distance) else {
+                    break;
+                };
+                *next = PageTableEntry::new(ppn, ro | PTEFlags::V);
+            }
+        }
+        true
     }
 
     #[cfg(feature = "disk-suite")]

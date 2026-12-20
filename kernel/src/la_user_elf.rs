@@ -283,7 +283,7 @@ impl<'a> Program<'a> {
         )?;
         // SAFETY: the full backing is exclusively borrowed and disjoint
         // from the parsed ELF. install_image initializes every mapped byte.
-        unsafe { self.install_image(&start.mapping, image.as_mut_ptr(), 0..0) };
+        unsafe { self.install_image(&start.mapping, image.as_mut_ptr(), [0..0, 0..0]) };
         Ok(start)
     }
 
@@ -339,7 +339,7 @@ impl<'a> Program<'a> {
         &self,
         mapping: &ImageMapping,
         dst: *mut u8,
-        shared: core::ops::Range<usize>,
+        shared: [core::ops::Range<usize>; 2],
     ) {
         // SAFETY: the caller reserved the validated packed extent.
         let image = unsafe {
@@ -353,7 +353,7 @@ impl<'a> Program<'a> {
             for load in &object.layout.segments[..object.layout.count] {
                 let range = ranges.next().expect("validated image mapping");
                 let end = range.offset + (range.end - range.start);
-                if shared == (range.offset..end) {
+                if range.flags & 2 == 0 && shared.contains(&(range.offset..end)) {
                     continue;
                 }
                 install_segment(
@@ -474,12 +474,23 @@ mod tests {
         assert_eq!(mapping.used_bytes(), 2 * PAGE);
         // SAFETY: this private buffer covers both disjoint slots. The
         // loader's whole segment resides in a separate read-only image.
-        unsafe { program.install_image(&mapping, dst.as_mut_ptr(), PAGE..2 * PAGE) };
+        unsafe { program.install_image(&mapping, dst.as_mut_ptr(), [0..PAGE, PAGE..2 * PAGE]) };
         assert_eq!(&dst[..PAGE], &bytes[..PAGE]);
         assert!(dst[PAGE..].iter().all(|&x| x == 0xa5));
         // An imprecise range is never enough to skip a complete segment.
-        unsafe { program.install_image(&mapping, dst.as_mut_ptr(), PAGE..2 * PAGE - 1) };
+        unsafe { program.install_image(&mapping, dst.as_mut_ptr(), [0..0, PAGE..2 * PAGE - 1]) };
         assert_eq!(&dst[PAGE..2 * PAGE], &bytes[..PAGE]);
+
+        // Only two complete, read-only segments can skip both copies.
+        let mut program = program;
+        program.main.layout.segments[0].flags = 5;
+        let mut mapping = ImageMapping::from_elf(&program.main.layout, program.main.bias).unwrap();
+        let object = program.loader.as_ref().unwrap();
+        mapping.append(&object.layout, object.bias).unwrap();
+        dst.fill(0xa5);
+        // SAFETY: both complete segments are backed separately.
+        unsafe { program.install_image(&mapping, dst.as_mut_ptr(), [0..PAGE, PAGE..2 * PAGE]) };
+        assert!(dst.iter().all(|&x| x == 0xa5));
     }
 
     #[test]

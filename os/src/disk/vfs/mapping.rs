@@ -108,6 +108,16 @@ impl MappingSource {
         (count == expected).then_some(()).ok_or(EIO)
     }
 
+    /// A speculative pin must never perform disk I/O or allocate file data.
+    pub(crate) fn pin_cached_block(&self, offset: usize) -> Option<FilePage> {
+        if !self.is_ram() {
+            return None;
+        }
+        self.ram
+            .borrow_mut()
+            .pin_cached_block(self.backing_inode, offset)
+    }
+
     pub(crate) fn pin_page(
         &self,
         offset: usize,

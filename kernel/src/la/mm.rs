@@ -96,6 +96,65 @@ const TRACKED_TABLES: usize = 32;
 #[cfg(feature = "la-suite")]
 const BLOCK_ENTRIES: usize = ENTRIES / u64::BITS as usize;
 
+// Memory translations never outlive the boot hart's ASID generation.
+// All user leaves are non-global. Each root retains its tag when parked,
+// but a changed PTE or an unexpected PC still requires a cold entry.
+#[cfg(feature = "la-suite")]
+#[derive(Clone, Copy, Default)]
+struct Translation {
+    root: usize,
+    serial: usize,
+    continuation: Option<usize>,
+}
+
+#[cfg(feature = "la-suite")]
+#[derive(Default)]
+pub(super) struct Asids {
+    issued: usize,
+    current: usize,
+}
+
+#[cfg(feature = "la-suite")]
+impl Asids {
+    pub const NEW: Self = Self {
+        issued: 0,
+        current: 0,
+    };
+
+    /// Return the new CSR value, if any, and whether every TLB entry
+    /// must be invalidated before reuse. Reserve ASID 0 for the fallback.
+    pub fn enter(
+        &mut self,
+        space: &AddressSpace<'_>,
+        pc: usize,
+        width: usize,
+    ) -> (Option<usize>, bool) {
+        let mut entry = space.translation.get();
+        let changed = space.needs_flush(entry.root);
+        if width != 10 || self.issued >= usize::MAX - 2 {
+            // An unknown platform or exhausted serial uses no tagged entries.
+            self.current = 0;
+            space.translation.set(Translation::default());
+            return (Some(0), true);
+        }
+        let mut flush = false;
+        if changed || entry.continuation != Some(pc) || entry.serial >> 10 != self.issued >> 10 {
+            self.issued += 1;
+            if self.issued & 1023 == 0 {
+                flush = true;
+                self.issued += 1;
+            }
+            entry.root = space.physical;
+            entry.serial = self.issued;
+        }
+        entry.continuation = None;
+        space.translation.set(entry);
+        let change = self.current != entry.serial;
+        self.current = entry.serial;
+        (change.then_some(entry.serial & 1023), flush)
+    }
+}
+
 /// Tables remain at stable physical addresses in caller-owned low RAM.
 pub struct AddressSpace<'a> {
     tables: &'a mut [Table],
@@ -109,6 +168,8 @@ pub struct AddressSpace<'a> {
     sparse: Option<SparseLeaves>,
     #[cfg(feature = "la-suite")]
     dirty: core::cell::Cell<bool>,
+    #[cfg(feature = "la-suite")]
+    translation: core::cell::Cell<Translation>,
     // Physical frames checked for writable aliases. The executable VA
     // and actual instruction words are still checked on every dispatch.
     #[cfg(feature = "la-nx-guard")]
@@ -139,6 +200,8 @@ impl<'a> AddressSpace<'a> {
             sparse: None,
             #[cfg(feature = "la-suite")]
             dirty: core::cell::Cell::new(true),
+            #[cfg(feature = "la-suite")]
+            translation: core::cell::Cell::default(),
             #[cfg(feature = "la-nx-guard")]
             immutable: core::array::from_fn(|_| core::cell::Cell::new(0)),
         })
@@ -147,6 +210,13 @@ impl<'a> AddressSpace<'a> {
     #[cfg(feature = "la-suite")]
     pub(super) fn needs_flush(&self, previous: usize) -> bool {
         self.dirty.replace(false) || previous != self.physical
+    }
+
+    #[cfg(feature = "la-suite")]
+    pub(super) fn allow_continuation(&self, pc: usize) {
+        let mut entry = self.translation.get();
+        entry.continuation = Some(pc);
+        self.translation.set(entry);
     }
 
     /// Recycle every directory after stopping the previous user context.
@@ -459,6 +529,16 @@ impl<'a> AddressSpace<'a> {
     }
 
     /// Fetch only aligned instructions from executable PLV3 mappings.
+    #[cfg(feature = "la-suite")]
+    pub(crate) fn user_code(&self, pc: usize) -> bool {
+        pc.is_multiple_of(4)
+            && self
+                .leaf_index(pc & !PAGE_MASK)
+                .is_ok_and(|(table, index)| {
+                    self.tables[table].0[index] & (PTE_VALID_USER | PTE_NX) == PTE_VALID_USER
+                })
+    }
+
     #[cfg(feature = "la-nx-guard")]
     pub(super) fn instruction_page(&self, pc: usize) -> Option<NonNull<u8>> {
         let (table, index) = self.leaf_index(pc & !PAGE_MASK).ok()?;
@@ -611,6 +691,8 @@ mod tests {
             sparse: None,
             #[cfg(feature = "la-suite")]
             dirty: core::cell::Cell::new(true),
+            #[cfg(feature = "la-suite")]
+            translation: core::cell::Cell::default(),
             #[cfg(feature = "la-nx-guard")]
             immutable: core::array::from_fn(|_| core::cell::Cell::new(0)),
         }
@@ -757,6 +839,37 @@ mod tests {
         assert_eq!(vm.sparse.as_ref().unwrap().parent, [0; SPARSE_LEAVES]);
         map(&mut vm, low);
         assert!(!vm.contains_user_page(next));
+    }
+
+    #[test]
+    fn tagged_roots_need_continuations_and_never_survive_wrap() {
+        let mut a = [Table::EMPTY];
+        let mut b = [Table::EMPTY];
+        let one = space(&mut a);
+        let mut two = space(&mut b);
+        two.physical += PAGE_SIZE;
+        let mut tags = Asids::NEW;
+        assert_eq!(tags.enter(&one, 100, 10), (Some(1), false));
+        one.allow_continuation(104);
+        assert_eq!(tags.enter(&one, 104, 10), (None, false));
+        one.allow_continuation(108);
+        assert_eq!(tags.enter(&two, 200, 10), (Some(2), false));
+        two.allow_continuation(204);
+        assert_eq!(tags.enter(&one, 108, 10), (Some(1), false));
+        assert_eq!(tags.enter(&one, 108, 10), (Some(3), false));
+        one.allow_continuation(112);
+        assert_eq!(tags.enter(&one, 116, 10), (Some(4), false));
+        two.clear();
+        assert_eq!(tags.enter(&two, 204, 10), (Some(5), false));
+        two.allow_continuation(208);
+        for id in 6..=1023 {
+            assert_eq!(tags.enter(&one, 100, 10), (Some(id), false));
+        }
+        assert_eq!(tags.enter(&one, 100, 10), (Some(1), true));
+        assert_eq!(tags.enter(&two, 208, 10), (Some(2), false));
+        two.allow_continuation(212);
+        assert_eq!(tags.enter(&two, 212, 8), (Some(0), true));
+        assert_eq!(tags.enter(&one, 100, 8), (Some(0), true));
     }
 
     #[test]

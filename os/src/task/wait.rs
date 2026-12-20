@@ -84,6 +84,11 @@ impl<W> WaitQueue<W> {
         }
     }
 
+    #[cfg(feature = "disk-suite")]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blocked.exclusive_access().is_empty()
+    }
+
     /// Removed siblings cannot resume to take themselves off the queue.
     #[cfg(feature = "disk-suite")]
     pub(crate) fn discard_group(&self, tgid: usize) {

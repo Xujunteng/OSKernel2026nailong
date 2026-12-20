@@ -91,7 +91,7 @@ impl FileState {
             .is_ok_and(|(_, file)| self.resident_device_allowed(&file, len, write))
     }
 
-    #[cfg(test)]
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     pub(crate) fn resident_device_io(&self, fd: usize, buf: &mut [u8], write: bool) -> bool {
         if !self.resident_device_fd(fd, buf.len(), write) {
             return false;

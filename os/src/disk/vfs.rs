@@ -122,8 +122,11 @@ impl FastRamFd {
 }
 #[path = "vfs/record_lock.rs"]
 mod record_lock;
+#[path = "vfs/resident_path.rs"]
+mod resident_path;
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 pub(crate) use record_lock::is_blocking_record_lock;
+pub(crate) use resident_path::PathWindow;
 #[path = "vfs/rename.rs"]
 mod rename;
 #[path = "vfs/rtc.rs"]
@@ -717,9 +720,44 @@ pub(crate) struct LocalFdWait {
     closed: u64,
     pipes: u64,
     poll: Option<(i32, u16)>,
+    // An anonymous read endpoint pins its queue until the fd closes.
+    // Check the table epoch before using this hint, including after dup3.
+    pipe_reader: Option<u16>,
 }
 
 impl LocalFdWait {
+    /// A private table cannot be closed or shared while its sole owner
+    /// sleeps. Only single-fd local polls rely on poll_generation alone.
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn independent_poll(&self, files: &FileState) -> bool {
+        self.poll.is_some() && files.tables[self.table].users == 1
+    }
+
+    #[cfg(any(test, target_arch = "loongarch64"))]
+    pub(crate) fn reader_queue(&self) -> Option<u16> {
+        self.pipe_reader
+    }
+
+    /// Resolve both tables and compare queues, not fd numbers. Peers
+    /// sharing the watched pipe, including dup/fork aliases, need a wake.
+    #[cfg(any(test, target_arch = "loongarch64"))]
+    pub(crate) fn unrelated_pipe(&self, files: &FileState, fd: usize) -> bool {
+        let Some((watched, _)) = self.poll else {
+            return false;
+        };
+        let queue = |table, fd| {
+            let slot = files.fd_in(table, fd).ok()?.slot();
+            match files.files[slot]?.object {
+                Object::PipeRead(q) | Object::PipeWrite(q) => Some(q),
+                _ => None,
+            }
+        };
+        self.closed == files.tables[self.table].closed
+            && files.tables[self.table].users == 1
+            && matches!((queue(self.table, watched as usize), queue(files.table_id(), fd)),
+                (Some(a), Some(b)) if a != b)
+    }
+
     pub(crate) fn changed(&mut self, files: &FileState) -> bool {
         if self.closed != files.tables[self.table].closed {
             return true;
@@ -733,6 +771,10 @@ impl LocalFdWait {
             return false;
         }
         self.pipes = generation;
+        if let Some(q) = self.pipe_reader {
+            let (readable, hup) = files.pipes.events(usize::from(q), true);
+            return readable | hup != 0;
+        }
         self.poll.is_none_or(|(fd, requested)| {
             fd >= 0
                 && files
@@ -742,11 +784,34 @@ impl LocalFdWait {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq)]
 struct OpenName {
     parent: u32,
     name: [u8; 255],
     len: u8,
+}
+
+// Scoped to one non-scheduling open. Reuse the checked parent and the
+// negative lookup only for a plain final RAM name, never across syscalls.
+struct OpenLookup {
+    name: OpenName,
+    missing: Option<(Located, usize)>,
+}
+
+impl OpenLookup {
+    const EMPTY: Self = Self {
+        name: OpenName::EMPTY,
+        missing: None,
+    };
+}
+
+// A reused slot can retain bytes beyond len. Compare only the live path.
+impl PartialEq for OpenName {
+    fn eq(&self, other: &Self) -> bool {
+        self.parent == other.parent
+            && self.len == other.len
+            && self.name[..usize::from(self.len)] == other.name[..usize::from(other.len)]
+    }
 }
 
 impl OpenName {
@@ -759,11 +824,15 @@ impl OpenName {
     fn from_parts(parent: u32, name: &[u8]) -> Self {
         let mut entry = Self::EMPTY;
         if name.len() <= entry.name.len() {
-            entry.parent = parent;
-            entry.len = name.len() as u8;
-            entry.name[..name.len()].copy_from_slice(name);
+            entry.set_parts(parent, name);
         }
         entry
+    }
+
+    fn set_parts(&mut self, parent: u32, name: &[u8]) {
+        self.name[..name.len()].copy_from_slice(name);
+        self.parent = parent;
+        self.len = name.len() as u8;
     }
 }
 
@@ -1377,7 +1446,11 @@ impl FileState {
         let size = file.size as usize;
         // FileState::supports keeps synthetic and writable inodes above this
         // bound. Writable VFAT partitions cannot overlap the EXT4 volume.
-        let key = (file.inode <= fs.inode_limit()).then_some((file.inode, size));
+        // Boot runtimes also have disjoint, immutable inodes. A dynamic
+        // loader from kernel rodata can share its read-only text across
+        // fork just like one resolved from the original EXT4 disk.
+        let key = (file.inode <= fs.inode_limit() || self.runtime_file(file.inode).is_some())
+            .then_some((file.inode, size));
         if key.is_some() && key == *cached {
             return Ok(size);
         }
@@ -1503,6 +1576,7 @@ impl FileState {
             closed: self.table().closed,
             pipes: self.pipe_generation(),
             poll: None,
+            pipe_reader: None,
         }
     }
 
@@ -1575,8 +1649,23 @@ impl FileState {
         };
         let mut wait = self.local_fd_wait();
         wait.poll = Some((fd as i32, interest));
+        if let Object::PipeRead(q) = file.object
+            && file.flags & O_PATH == 0
+        {
+            wait.pipe_reader = u16::try_from(q).ok();
+        }
         wait.pipes = self.pipes.poll_generation;
         Some(wait)
+    }
+
+    #[cfg(any(test, target_arch = "loongarch64"))]
+    pub(crate) fn local_poll_generation(&self) -> (u64, Option<u16>) {
+        let generation = self.pipes.poll_generation;
+        let queue = self
+            .pipes
+            .last_transfer
+            .and_then(|(seen, q)| (seen == generation).then_some(q));
+        (generation, queue)
     }
 
     pub(crate) fn pipe_generation(&self) -> u64 {
@@ -2131,12 +2220,25 @@ impl FileState {
         self.close_inner(fd, true)
     }
 
+    fn clear_fd(&mut self, fd: usize, reclaim_empty: bool) {
+        let table = self.table_mut();
+        table.entries.clear(fd, reclaim_empty);
+        table.closed = table.closed.wrapping_add(1);
+    }
+
+    fn retire_slot(&mut self, slot: usize) {
+        self.files[slot] = None;
+        while self.open_end != 0 && self.files[self.open_end - 1].is_none() {
+            self.open_end -= 1;
+        }
+        self.first_free_file = self.first_free_file.min(slot);
+    }
+
     fn close_inner(&mut self, fd: usize, reclaim_empty: bool) -> Result<()> {
         let slot = self.fd(fd)?.slot();
         let id = self.table_id();
-        let table = &mut self.tables[id];
-        table.entries.clear(fd, reclaim_empty);
-        table.closed = table.closed.wrapping_add(1);
+        self.clear_fd(fd, reclaim_empty);
+        let table = &self.tables[id];
         // Only a shared table can have another task waiting on this fd.
         // Final endpoint release publishes its own readiness change below.
         if self
@@ -2195,11 +2297,7 @@ impl FileState {
                 };
                 self.notify_inode_by_slot(slot, inode, mask, is_dir);
             }
-            self.files[slot] = None;
-            while self.open_end != 0 && self.files[self.open_end - 1].is_none() {
-                self.open_end -= 1;
-            }
-            self.first_free_file = self.first_free_file.min(slot);
+            self.retire_slot(slot);
             if locked || leased || ofd_locked {
                 self.notify_lock_release();
             }
@@ -3313,7 +3411,7 @@ impl FileState {
         options: ResolveOptions,
         identity: Option<&mut ExecIdentity>,
         magic_target: Option<&mut Option<MagicTarget>>,
-        open_name: Option<&mut OpenName>,
+        open_name: Option<&mut OpenLookup>,
     ) -> Result<Located> {
         if path.is_empty() {
             return Err(ENOENT);
@@ -3385,7 +3483,25 @@ impl FileState {
                     }
                     dir
                 } else {
-                    self.walk(fs, parent, name)?
+                    match self.walk(fs, parent, name) {
+                        Err(ENOENT) => {
+                            // Without other mounts, a failed final walk is a
+                            // failed lookup in this directory. Leave symlinks,
+                            // missing intermediates and openat2 to the full path.
+                            if end == len
+                                && links == 0
+                                && rflags == 0
+                                && !self.extra_mounts
+                                && parent.inode >= FIRST_INODE
+                                && !matches!(name, b"." | b".." | b"")
+                                && let Some(out) = open_name
+                            {
+                                out.missing = Some((dir, cursor));
+                            }
+                            return Err(ENOENT);
+                        }
+                        other => other?,
+                    }
                 };
             if let Some(expected_fs) = start_fs
                 && meta.mount != expected_fs
@@ -3574,7 +3690,7 @@ impl FileState {
             }
             if end == len {
                 if let Some(open_name) = open_name {
-                    *open_name = OpenName::from_parts(parent.inode, name);
+                    open_name.name = OpenName::from_parts(parent.inode, name);
                 }
                 if let Some(identity) = identity {
                     identity.mount = meta.mount;
@@ -3603,11 +3719,11 @@ impl FileState {
         path: &'a str,
         directory: bool,
         allow_fat: bool,
-    ) -> Result<(PathRef, &'a [u8])> {
+    ) -> Result<(Located, &'a [u8])> {
         let (parent, name) = self.path_parent(fs, fd, path, directory)?;
         self.check_mount_write(parent.mount)?;
         self.check_writable_parent(parent.inode, allow_fat)?;
-        self.require(self.metadata(fs, parent.inode)?, Access::Filesystem, 3)?;
+        self.require(parent.meta, Access::Filesystem, 3)?;
         Ok((parent, name))
     }
 
@@ -3617,7 +3733,7 @@ impl FileState {
         fd: usize,
         path: &'a str,
         directory: bool,
-    ) -> Result<(PathRef, &'a [u8])> {
+    ) -> Result<(Located, &'a [u8])> {
         if path.is_empty() {
             return Err(ENOENT);
         }
@@ -3643,7 +3759,7 @@ impl FileState {
         if name.len() > 255 {
             return Err(ENAMETOOLONG);
         }
-        Ok((parent.path(), name.as_bytes()))
+        Ok((parent, name.as_bytes()))
     }
 
     fn check_writable_parent(&self, inode: u32, allow_fat: bool) -> Result<()> {
@@ -3699,23 +3815,6 @@ impl FileState {
 
     // Only RAM inodes are guaranteed not to require device access. Re-read
     // the live inode, mount and flags for every query, including after unlink.
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
-    pub(crate) fn resident_statx(&self, fd: usize, flags: usize, mask: usize) -> Option<[u8; 256]> {
-        const EMPTY_PATH: usize = 0x1000;
-        const NO_AUTOMOUNT: usize = 0x800;
-        if flags & !NO_AUTOMOUNT != EMPTY_PATH || mask & 0x8000_0000 != 0 {
-            return None;
-        }
-        Some(self.statx_record(self.resident_metadata(fd)?))
-    }
-
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
-    pub(crate) fn resident_stat(&self, fd: usize) -> Option<[u8; 128]> {
-        let node = self.resident_metadata(fd)?;
-        Some(encode_stat(node.meta, self.stat_device(node.inode)))
-    }
-
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", test))]
     fn resident_metadata(&self, fd: usize) -> Option<Located> {
         let file = self.files[self.fd(fd).ok()?.slot()].as_ref()?;
         let Object::Node(inode) = file.object else {
@@ -3724,11 +3823,24 @@ impl FileState {
         if inode < FIRST_INODE {
             return None;
         }
-        let meta = self.ram.borrow().metadata(inode).ok()?;
         Some(Located {
-            meta,
+            meta: self.ram.borrow().metadata(inode).ok()?,
             mount: file.mount,
         })
+    }
+
+    pub(crate) fn resident_stat(&self, fd: usize) -> Option<[u8; 128]> {
+        let node = self.resident_metadata(fd)?;
+        Some(encode_stat(node.meta, self.stat_device(node.inode)))
+    }
+
+    pub(crate) fn resident_statx(&self, fd: usize, flags: usize, mask: usize) -> Option<[u8; 256]> {
+        const EMPTY_PATH: usize = 0x1000;
+        const NO_AUTOMOUNT: usize = 0x800;
+        if flags & !NO_AUTOMOUNT != EMPTY_PATH || mask & 0x8000_0000 != 0 {
+            return None;
+        }
+        Some(self.statx_record(self.resident_metadata(fd)?))
     }
 
     fn statx_attributes(&self, inode: u32) -> (u64, u64) {
@@ -3798,10 +3910,11 @@ impl FileState {
         while inode >= FIRST_INODE
             && self.ram.borrow().unlinked(inode)
             && !self.proc.keeps_image(|image| image == inode)
-            && !self
-                .paths
-                .iter()
-                .any(|p| p.users != 0 && (p.cwd.inode == inode || p.root.inode == inode))
+            // Only directories can be a process root or cwd. Check each
+            // ancestor independently when reclaiming a detached subtree.
+            && !(self.ram.borrow().is_directory(inode)
+                && self.paths.iter()
+                    .any(|p| p.users != 0 && (p.cwd.inode == inode || p.root.inode == inode)))
             && !self.files[..self.open_end]
                 .iter()
                 .flatten()
@@ -3889,7 +4002,7 @@ impl FileState {
         let (parent, name) = self.path_parent(fs, fd, path, true)?;
         self.check_mount_write(parent.mount)?;
         self.check_mutable_directory(parent.inode, true)?;
-        self.require(self.metadata(fs, parent.inode)?, Access::Filesystem, 3)?;
+        self.require(parent.meta, Access::Filesystem, 3)?;
         let parent = parent.inode;
         match self.lookup(fs, parent, name) {
             Ok(_) => Err(EEXIST),
@@ -4086,13 +4199,23 @@ impl FileState {
         if flags & !AT_REMOVEDIR != 0 {
             return Err(EINVAL);
         }
-        let directory = flags == AT_REMOVEDIR;
-        let mut buffer = [0; MAX_PATH];
-        let path = U::path(ptr, &mut buffer)?;
+        with_user_path::<U, _, isize>(ptr, |path| {
+            self.unlink_path::<U, R>(fs, fd, path, flags == AT_REMOVEDIR)
+        })
+    }
+
+    fn unlink_path<U: User, R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        fd: usize,
+        path: &str,
+        directory: bool,
+    ) -> Result<usize> {
         let (parent, name) = self.path_parent(fs, fd, path, directory)?;
         self.check_mount_write(parent.mount)?;
         self.check_mutable_directory(parent.inode, true)?;
-        self.require(self.metadata(fs, parent.inode)?, Access::Filesystem, 3)?;
+        self.require(parent.meta, Access::Filesystem, 3)?;
+        let parent_meta = parent.meta;
         let parent = parent.inode;
         if overlay::contains(parent) {
             self.overlay_unlink(fs, parent, name, directory, U::realtime())?;
@@ -4102,7 +4225,7 @@ impl FileState {
         if meta.is_directory() != directory {
             return Err(if directory { ENOTDIR } else { EISDIR });
         }
-        self.check_sticky(self.metadata(fs, parent)?, meta)?;
+        self.check_sticky(parent_meta, meta)?;
         self.check_unmounted(meta.inode)?;
         if fat::contains(meta.inode) {
             let keep = self.files[..self.open_end]
@@ -4197,10 +4320,29 @@ impl FileState {
             return Err(ENOTEMPTY);
         }
         let entry = self.ram_entry(parent, name)?;
+        self.detach_ram(parent, name, meta, entry, U::realtime())
+    }
+
+    fn detach_ram(
+        &mut self,
+        parent: u32,
+        name: &[u8],
+        meta: Metadata,
+        entry: ram::Entry,
+        now: Option<(i64, u32)>,
+    ) -> Result<usize> {
+        let directory = meta.is_directory();
         {
             let mut ram = self.ram.borrow_mut();
             ram.detach(entry)?;
-            ram.touch_times(parent, true, true, U::realtime());
+            ram.touch_times(parent, true, true, now);
+        }
+        if !self.inotifies.has_watches()
+            && !self.fanotifies.has_marks()
+            && !self.dnotifies.has_watches()
+        {
+            self.collect_dentry(Some(entry), meta.inode);
+            return Ok(0);
         }
         self.notify_node_event(
             meta.inode,
@@ -4709,7 +4851,7 @@ impl FileState {
         let follow = flags & O_NOFOLLOW == 0 && !exclusive;
         let fd = self.next_open_fd::<U>()?;
         let mut magic_target = None;
-        let mut resolved_name = OpenName::EMPTY;
+        let mut found = OpenLookup::EMPTY;
         let result = self.resolve_entry(
             fs,
             base,
@@ -4718,13 +4860,19 @@ impl FileState {
             options,
             None,
             Some(&mut magic_target),
-            Some(&mut resolved_name),
+            Some(&mut found),
         );
+        let mut resolved_name = found.name;
         let (file, created) = match result {
             Ok(_) if exclusive => return Err(EEXIST.into()),
             Ok(file) => (file, false),
             Err(ENOENT) if !path_only && flags & O_CREAT != 0 && !path.is_empty() => {
-                let (parent, name) = if resolve == 0 {
+                let (parent, name) = if let Some((dir, start)) = found.missing {
+                    self.check_mount_write(dir.mount)?;
+                    self.check_writable_parent(dir.inode, true)?;
+                    self.require(dir.meta, Access::Filesystem, 3)?;
+                    (dir, &path.as_bytes()[start..])
+                } else if resolve == 0 {
                     self.parent_and_name(fs, dirfd, path, false, true)?
                 } else {
                     if path.ends_with('/') {
@@ -4753,24 +4901,26 @@ impl FileState {
                     self.check_mount_write(parent_meta.mount)?;
                     self.require(parent_meta.meta, Access::Filesystem, 3)?;
                     self.check_writable_parent(parent_meta.inode, true)?;
-                    (parent_meta.path(), name.as_bytes())
+                    (parent_meta, name.as_bytes())
                 };
                 let mount = parent.mount;
+                let dir = parent.meta;
                 let parent = parent.inode;
                 // A dangling lower symlink may resolve to another parent. This
                 // profile does not create through it; it never shadows the link.
-                match self.lookup(fs, parent, name) {
-                    Ok(_) => return Err(ENOENT.into()),
-                    Err(ENOENT) => (),
-                    Err(error) => return Err(error.into()),
+                if found.missing.is_none() {
+                    match self.lookup(fs, parent, name) {
+                        Ok(_) => return Err(ENOENT.into()),
+                        Err(ENOENT) => (),
+                        Err(error) => return Err(error.into()),
+                    }
                 }
                 let inode = if fat::contains(parent) {
                     self.mount
                         .borrow_mut()
                         .create(&mut self.fat_media()?, parent, name)?
                 } else if ext2::contains(parent) {
-                    let (mode, gid) =
-                        self.creation(self.metadata(fs, parent)?, 0o100000 | mode & 0o7777);
+                    let (mode, gid) = self.creation(dir, 0o100000 | mode & 0o7777);
                     self.ext2_mount.borrow_mut().create_file(
                         &mut self.ext2_media()?,
                         parent,
@@ -4781,20 +4931,12 @@ impl FileState {
                         U::realtime().map_or(0, |t| t.0),
                     )?
                 } else if overlay::contains(parent) {
-                    let (mode, gid) =
-                        self.creation(self.metadata(fs, parent)?, 0o100000 | mode & 0o7777);
+                    let (mode, gid) = self.creation(dir, 0o100000 | mode & 0o7777);
                     let inode = self.overlay_create_file(fs, parent, name, mode, U::realtime())?;
                     self.assign_owner(inode, gid);
                     inode
                 } else {
-                    let (mode, gid) =
-                        self.creation(self.metadata(fs, parent)?, 0o100000 | mode & 0o7777);
-                    let inode = self
-                        .ram
-                        .borrow_mut()
-                        .add(parent, name, mode, U::realtime())?;
-                    self.assign_owner(inode, gid);
-                    inode
+                    self.create_ram(dir, name, mode, U::realtime())?
                 };
                 resolved_name = OpenName::from_parts(parent, name);
                 (
@@ -4994,6 +5136,32 @@ impl FileState {
         } else if file.is_file() && !created {
             self.prepare_file_open::<U, R>(fs, file.inode, flags)?;
         }
+        self.install_open_node(fd, file, status, control, created, resolved_name);
+        Ok(fd)
+    }
+
+    fn create_ram(
+        &self,
+        dir: Metadata,
+        name: &[u8],
+        mode: u16,
+        now: Option<(i64, u32)>,
+    ) -> Result<u32> {
+        let (mode, gid) = self.creation(dir, 0o100000 | mode & 0o7777);
+        let inode = self.ram.borrow_mut().add(dir.inode, name, mode, now)?;
+        self.assign_owner(inode, gid);
+        Ok(inode)
+    }
+
+    fn install_open_node(
+        &mut self,
+        fd: usize,
+        file: Located,
+        status: usize,
+        control: bool,
+        created: bool,
+        resolved_name: OpenName,
+    ) {
         let slot = self.install(fd, Object::Node(file.inode), status);
         if control && status & 3 != 0 {
             self.cgroups.open(
@@ -5019,10 +5187,8 @@ impl FileState {
                 false,
             );
         }
-        if !path_only {
-            self.notify_inode_by_slot(slot, file.inode, inotify::IN_OPEN, file.is_directory());
-        }
-        Ok(fd)
+        // O_PATH returned before this point.
+        self.notify_inode_by_slot(slot, file.inode, inotify::IN_OPEN, file.is_directory());
     }
 
     // Path and handle opens must reject a live image before signalling a
@@ -6167,6 +6333,20 @@ impl FileState {
                 let mut total = 0;
                 while total < target {
                     let step = (target - total).min(buffer.len());
+                    if step == ram::BLOCK
+                        && let Some(dst) = ptr.checked_add(total)
+                        && let Some(result) =
+                            self.pipes.transfer_block::<U>(self.ram, index, dst, false)
+                    {
+                        if let Err(err) = result {
+                            if total == 0 {
+                                return Err(err.into());
+                            }
+                            break;
+                        }
+                        total += step;
+                        continue;
+                    }
                     let nb = nonblock || total != 0;
                     let count =
                         match self
@@ -6207,6 +6387,19 @@ impl FileState {
                     while total < target {
                         let step = (target - total).min(buffer.len());
                         let src = ptr.checked_add(total).ok_or(EFAULT)?;
+                        if step == ram::BLOCK
+                            && let Some(result) =
+                                self.pipes.transfer_block::<U>(self.ram, index, src, true)
+                        {
+                            if let Err(err) = result {
+                                if total == 0 {
+                                    return Err(err.into());
+                                }
+                                break;
+                            }
+                            total += step;
+                            continue;
+                        }
                         if let Err(error) = U::load(src, &mut buffer[..step]) {
                             if total != 0 {
                                 break;

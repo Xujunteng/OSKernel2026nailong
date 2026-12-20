@@ -72,8 +72,6 @@ impl SuiteFiles<'_, '_> {
     }
 }
 
-// The freestanding byte-copy fallback is costly on full pages. Callers
-// supply disjoint aligned RAM pages and stop user execution during the copy.
 #[cfg(feature = "la-suite")]
 unsafe fn copy_private_page(source: *const u8, target: *mut u8) {
     debug_assert!(source.cast::<u64>().is_aligned() && target.cast::<u64>().is_aligned());
@@ -136,6 +134,12 @@ struct View {
     image: *mut u8,
     stack: *mut [u8; STACK_BYTES],
     flags: *mut [u8; PRIVATE_PAGES],
+}
+#[cfg(not(feature = "la-suite"))]
+impl View {
+    fn stack_at(&self, offset: usize) -> *mut u8 {
+        self.stack.cast::<u8>().wrapping_add(offset)
+    }
 }
 #[cfg(not(feature = "la-suite"))]
 fn active_view() -> View {
@@ -419,7 +423,7 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, initial_s
         if access & STACK_RESIDENT != 0 {
             let offset = i * PAGE_SIZE;
             // SAFETY: the stopped group owns this initialized stack page.
-            let page = unsafe { backing.stack.cast::<u8>().add(offset) };
+            let page = backing.stack_at(offset);
             map_stack_page(space, STACK_BASE + offset, page, access);
         }
     }
@@ -480,7 +484,7 @@ fn install_stack_leaf(va: usize, access: u8, space: &mut AddressSpace<'_>) -> bo
     let offset = va - STACK_BASE;
     // SAFETY: the validated offset lies inside the active group's reservation.
     let flags = unsafe { &mut (*backing.flags)[(IMAGE_BYTES + offset) / PAGE_SIZE] };
-    let page = unsafe { backing.stack.cast::<u8>().add(offset) };
+    let page = backing.stack_at(offset);
     populate_stack_page(page, flags);
     map_stack_page(space, va, page, *flags);
     true
@@ -546,17 +550,18 @@ fn mprotect_image(
     let backing = active_view();
     let flags = unsafe { &mut *backing.flags };
     let (read, write, exec) = (prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
-    if write
-        && backing.shared.len != 0
-        && range.clone().step_by(PAGE_SIZE).any(|va| {
-            backing
-                .shared
-                .range()
-                .contains(&mapping.private_offset(va).unwrap())
-        })
-    {
-        image_pool::detach(ACTIVE_GROUP.load(Ordering::Relaxed));
-        let offset = backing.shared.offset;
+    for (index, text) in backing.shared.into_iter().enumerate() {
+        if !write
+            || text.len == 0
+            || !range
+                .clone()
+                .step_by(PAGE_SIZE)
+                .any(|va| text.range().contains(&mapping.private_offset(va).unwrap()))
+        {
+            continue;
+        }
+        image_pool::detach(ACTIVE_GROUP.load(Ordering::Relaxed), index);
+        let offset = text.offset;
         let segment = mapping
             .segments()
             .iter()
@@ -570,8 +575,8 @@ fn mprotect_image(
         unsafe {
             space.map_image_pages(
                 segment.start,
-                NonNull::new(backing.image.add(offset)).unwrap(),
-                &flags[offset / PAGE_SIZE..][..backing.shared.len / PAGE_SIZE],
+                NonNull::new(backing.private_at(offset)).unwrap(),
+                &flags[offset / PAGE_SIZE..][..text.len / PAGE_SIZE],
             )
         }
         .expect("replace text in existing tables");
@@ -777,16 +782,11 @@ fn user_chunk(ptr: usize, write: bool) -> Option<(*mut u8, usize)> {
             let stack_offset = offset - IMAGE_BYTES;
             #[cfg(feature = "la-suite")]
             {
-                let page = unsafe {
-                    backing
-                        .stack
-                        .cast::<u8>()
-                        .add(stack_offset & !(PAGE_SIZE - 1))
-                };
+                let page = backing.stack_at(stack_offset & !(PAGE_SIZE - 1));
                 let flags = unsafe { &mut (*backing.flags)[offset / PAGE_SIZE] };
                 populate_stack_page(page, flags);
             }
-            unsafe { backing.stack.cast::<u8>().add(stack_offset) }
+            backing.stack_at(stack_offset)
         };
         return Some((physical, PAGE_SIZE - offset % PAGE_SIZE));
     }
@@ -960,7 +960,7 @@ impl crate::vfs::User for UserMemory {
         let (first_src, first_avail) = user_chunk(address, false).ok_or(-14isize)?;
         if first_avail >= len {
             // SAFETY: single validated readable user page while PLV3 is stopped.
-            unsafe { first_src.copy_to_nonoverlapping(output.as_mut_ptr(), len) };
+            unsafe { copy_user_bytes(first_src, output.as_mut_ptr(), len) };
             return Ok(());
         }
         const STACK_CHUNKS: usize = 16;

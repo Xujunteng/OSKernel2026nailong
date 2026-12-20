@@ -69,6 +69,40 @@ impl Select {
         self.requested_fds().next().is_some()
     }
 
+    /// A pipe controller can wait on one descriptor while its children
+    /// exchange data on unrelated pipes. Filter notifications against the
+    /// immutable select snapshot without reading the caller's memory again.
+    pub(crate) fn pipe_interest(&self, files: &FileState) -> Option<super::LocalFdWait> {
+        let mut one = None;
+        for fd in 0..self.nfds {
+            let requested = |set: usize| self.requested[set][fd / 8] & (1 << (fd % 8)) != 0;
+            let read = requested(0);
+            let write = requested(1);
+            // Anonymous pipes cannot signal out-of-band data. The same
+            // fd in exceptfds adds no new event; never ignore another fd.
+            if requested(2) && !read && !write {
+                return None;
+            }
+            if read || write {
+                if one.is_some() || read == write {
+                    return None;
+                }
+                let file = files.open_file(fd).ok()?.1;
+                let mask = match (file.object, read) {
+                    (super::Object::PipeRead(_), true) => super::POLLIN | super::POLLRDNORM,
+                    (super::Object::PipeWrite(_), false) => super::POLLOUT | super::POLLWRNORM,
+                    _ => return None,
+                };
+                one = Some((fd as i32, mask));
+            }
+        }
+        Some(super::LocalFdWait {
+            poll: Some(one?),
+            pipes: files.pipes.poll_generation,
+            ..files.local_fd_wait()
+        })
+    }
+
     pub(crate) fn ready<U: User>(
         &self,
         files: &FileState,

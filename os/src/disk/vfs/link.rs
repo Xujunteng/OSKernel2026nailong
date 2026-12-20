@@ -36,12 +36,13 @@ impl FileState {
             return Err(super::EXDEV);
         }
         self.check_mount_write(parent.mount)?;
+        let dir = parent.meta;
         let parent = parent.inode;
         if self.filesystem_id(source.inode) != self.filesystem_id(parent) {
             return Err(-18); // EXDEV
         }
         self.check_writable_parent(parent, true)?;
-        self.require(self.metadata(fs, parent)?, super::Access::Filesystem, 3)?;
+        self.require(dir, super::Access::Filesystem, 3)?;
         if empty_source
             && !self
                 .credentials

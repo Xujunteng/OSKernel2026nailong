@@ -8,6 +8,7 @@ use crate::mm::{copy_from_user, copy_to_user};
 use crate::sync::UPSafeCell;
 use crate::task::task::TaskControlBlockInner;
 use crate::task::{TaskStatus, current_task, manager};
+use crate::trap::TrapContext;
 mod pending;
 use alloc::sync::Arc;
 use pending::{Event, Pending, Slot};
@@ -941,14 +942,14 @@ pub(crate) fn restart_syscall() -> bool {
 /// faults. A handler can repair the mapping, adjust its ucontext or terminate.
 fn install_handler(
     inner: &mut TaskControlBlockInner,
+    inline: Option<&mut TrapContext>,
     signo: usize,
     info: &[u8; 128],
     action: Action,
     restore_mask: u64,
 ) -> Result<(), isize> {
     let restore = (action.flags & SA_RESTORER != 0).then_some(action.restorer);
-    signal_frame::install(
-        inner,
+    signal_frame::FrameState::new(inner, inline).install(
         signo,
         info,
         action.handler,
@@ -985,7 +986,7 @@ pub(crate) fn page_fault(address: usize, access: u8) -> Result<(), usize> {
     info[0..4].copy_from_slice(&(signo as i32).to_ne_bytes());
     info[8..12].copy_from_slice(&code.to_ne_bytes());
     info[16..24].copy_from_slice(&address.to_ne_bytes());
-    install_handler(&mut inner, signo, &info, action, mask).map_err(|_| 11usize)
+    install_handler(&mut inner, None, signo, &info, action, mask).map_err(|_| 11usize)
 }
 
 pub(crate) fn deliver_current() {
@@ -1038,7 +1039,16 @@ pub(crate) fn deliver_current() {
             Some(SavedMask::Poll(old) | SavedMask::Suspend(old)) => old,
             None => blocked,
         };
-        if install_handler(&mut inner, event.signo, &event.info(), action, outer_mask).is_err() {
+        if install_handler(
+            &mut inner,
+            None,
+            event.signo,
+            &event.info(),
+            action,
+            outer_mask,
+        )
+        .is_err()
+        {
             break 11; // invalid handler, return trampoline or user stack
         }
         if event.handoff && inner.scheduling.priority == 0 {
@@ -1050,12 +1060,62 @@ pub(crate) fn deliver_current() {
     super::fatal_signal(fatal);
 }
 
+/// A caught standard signal to a sole thread with empty queues has exactly
+/// one recipient and is delivered before the sender can execute again.
+/// No wakeups, job-control actions, timers or saved masks may be bypassed.
+/// On a miss leave the trapped ecall available to the ordinary signal path.
+pub(crate) fn resident_signal(cx: &mut TrapContext) -> Option<()> {
+    let task = current_task()?;
+    let sender = task.tgid();
+    let mut inner = task.inner_exclusive_access();
+    if !inner.signals.can_batch_queries()
+        || inner.signals.handoff_frame.is_some()
+        || inner.signals.stopped()
+        || Arc::strong_count(&inner.signals.shared) != 1
+        || task.getpid() != sender
+    {
+        return None;
+    }
+    if cx.x[17] == 139 {
+        let mask = signal_frame::FrameState::new(&mut inner, Some(cx))
+            .restore()
+            .ok()?;
+        inner.signals.blocked = mask & !UNMASKABLE;
+        return Some(());
+    }
+    let pid = cx.x[10] as i32;
+    let signo = cx.x[11] as u32 as usize;
+    if pid <= 0 || pid as usize != sender || signo >= 32 || matches!(signo, 9 | SIGALRM | 18..=22) {
+        return None;
+    }
+    if signo == 0 {
+        cx.sepc += 4;
+        cx.x[10] = 0;
+        return Some(());
+    }
+    let action = inner.signals.action(signo);
+    let mask = inner.signals.blocked;
+    if action.handler <= SIG_IGN || action.flags & SA_RESETHAND != 0 || mask & bit(signo) != 0 {
+        return None;
+    }
+    let original = cx.x[10];
+    cx.sepc += 4;
+    cx.x[10] = 0;
+    let info = Event::new(signo, 0, sender).info();
+    if install_handler(&mut inner, Some(cx), signo, &info, action, mask).is_err() {
+        cx.x[10] = original;
+        cx.sepc -= 4;
+        return None;
+    }
+    Some(())
+}
+
 pub(crate) fn sigreturn() -> ! {
     let ok = {
         let t = current_task().unwrap();
         let mut inner = t.inner_exclusive_access();
         let frame = inner.get_trap_cx().x[2];
-        match signal_frame::restore(&mut inner) {
+        match signal_frame::FrameState::new(&mut inner, None).restore() {
             Ok(mask) => {
                 inner.signals.blocked = mask & !UNMASKABLE;
                 if inner.signals.handoff_frame == Some(frame) {

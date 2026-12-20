@@ -83,6 +83,20 @@ impl DirIndex {
         self.nodes[set] = Some(metadata);
     }
 
+    pub(super) fn cached_metadata(&mut self, inode: u32) -> Option<Metadata> {
+        if let Some(file) = self.cached_file(inode) {
+            return Some(file.metadata());
+        }
+        let set = (inode as usize % (NODES / WAYS)) * WAYS;
+        for index in set..set + WAYS {
+            if let Some(metadata) = self.nodes[index].filter(|entry| entry.inode == inode) {
+                self.nodes.swap(set, index);
+                return Some(metadata);
+            }
+        }
+        None
+    }
+
     /// Reuse validated immutable EXT4 inode metadata across path walks and
     /// directory search permission checks.
     pub(super) fn metadata<R: ReadAt>(
@@ -90,15 +104,8 @@ impl DirIndex {
         fs: &mut Ext4<'_, R>,
         inode: u32,
     ) -> Result<Metadata> {
-        if let Some(file) = self.cached_file(inode) {
-            return Ok(file.metadata());
-        }
-        let set = (inode as usize % (NODES / WAYS)) * WAYS;
-        for index in set..set + WAYS {
-            if let Some(metadata) = self.nodes[index].filter(|entry| entry.inode == inode) {
-                self.nodes.swap(set, index);
-                return Ok(metadata);
-            }
+        if let Some(metadata) = self.cached_metadata(inode) {
+            return Ok(metadata);
         }
         let metadata = fs.metadata(inode).map_err(errno)?;
         self.cache_metadata(metadata);
@@ -120,14 +127,7 @@ impl DirIndex {
         Ok(file)
     }
 
-    /// Reuse validated immutable lower entries across path walks, including
-    /// ancestor components in small directories. Overlays are resolved first.
-    pub(super) fn child<R: ReadAt>(
-        &mut self,
-        fs: &mut Ext4<'_, R>,
-        directory: u32,
-        name: &[u8],
-    ) -> Result<Metadata> {
+    pub(super) fn cached_child(&mut self, directory: u32, name: &[u8]) -> Option<Metadata> {
         let set = ((hash(name) as usize ^ directory as usize) % (LOOKUPS / WAYS)) * WAYS;
         for index in set..set + WAYS {
             if let Some(entry) = &self.recent[index]
@@ -136,8 +136,22 @@ impl DirIndex {
             {
                 let metadata = entry.metadata;
                 self.recent.swap(set, index);
-                return Ok(metadata);
+                return Some(metadata);
             }
+        }
+        None
+    }
+
+    /// Reuse validated immutable lower entries across path walks, including
+    /// ancestor components in small directories. Overlays are resolved first.
+    pub(super) fn child<R: ReadAt>(
+        &mut self,
+        fs: &mut Ext4<'_, R>,
+        directory: u32,
+        name: &[u8],
+    ) -> Result<Metadata> {
+        if let Some(metadata) = self.cached_child(directory, name) {
+            return Ok(metadata);
         }
         // A hit already proves the parent was a checked directory. Only a
         // miss needs to inspect it again to decide whether to index a large one.
@@ -158,6 +172,7 @@ impl DirIndex {
                 metadata
             }
         };
+        let set = ((hash(name) as usize ^ directory as usize) % (LOOKUPS / WAYS)) * WAYS;
         if name.len() <= LOOKUP_NAME {
             let mut saved = [0; LOOKUP_NAME];
             saved[..name.len()].copy_from_slice(name);

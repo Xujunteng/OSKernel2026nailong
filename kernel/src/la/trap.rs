@@ -31,6 +31,8 @@ global_asm!(include_str!("trap.S"),
 #[derive(Clone, Copy)]
 pub struct Context {
     pub regs: [usize; 32],
+    // LSX aliases the scalar FPRs. A handler or a prebuilt library can
+    // overwrite either half even when kernel codegen disables LSX.
     pub(crate) fp: [[u64; 2]; 32],
     pub(crate) fcc: [u8; 8],
     pub(crate) fcsr: u32,
@@ -165,15 +167,21 @@ unsafe fn enter(
     // with PGDL detached. Reuse translations only for an unchanged
     // address space. A rebuilt table at the same address starts dirty.
     #[cfg(feature = "la-suite")]
-    static LAST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-    #[cfg(feature = "la-suite")]
-    static NEXT_PC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    static mut TAGS: super::mm::Asids = super::mm::Asids::NEW;
     unsafe {
         #[cfg(feature = "la-suite")]
-        if space.needs_flush(LAST.swap(space.root(), core::sync::atomic::Ordering::Relaxed))
-            || context.pc != NEXT_PC.load(core::sync::atomic::Ordering::Relaxed)
         {
-            asm!("dbar 0", "invtlb 0, $zero, $zero", options(nostack));
+            // Only the boot CPU issues ASIDs, with interrupts masked.
+            let csr: usize;
+            asm!("csrrd {csr}, 0x18",csr=out(reg) csr, options(nostack));
+            let tags = &mut *core::ptr::addr_of_mut!(TAGS);
+            let (tag, flush) = tags.enter(space, context.pc, (csr >> 16) & 0xff);
+            if flush {
+                asm!("dbar 0", "invtlb 0, $zero, $zero", options(nostack));
+            }
+            if let Some(tag) = tag {
+                asm!("dbar 0", "csrwr {tag}, 0x18", tag=inout(reg) tag=>_,options(nostack));
+            }
         }
         asm!("csrwr {root}, 0x19", "dbar 0", "ibar 0",
             root = inout(reg) space.root() => _, options(nostack));
@@ -199,10 +207,16 @@ unsafe fn enter(
                 {
                     break;
                 }
-                let Some(value) = inline(context) else { break };
+                // Give a synchronous handler the same continuation as a
+                // completed syscall. A miss must replay the original instruction.
+                let pc = context.pc;
+                context.pc += 4;
+                let Some(value) = inline(context) else {
+                    context.pc = pc;
+                    break;
+                };
                 elapsed = elapsed.wrapping_add(context.user_leave.wrapping_sub(context.user_enter));
                 context.regs[4] = value;
-                context.pc += 4;
                 __la_enter(context, prmd);
             }
             context.seek_fd = usize::MAX;
@@ -260,19 +274,19 @@ unsafe fn enter(
             && context.plv == 3
             && (context.estat >> 16) & 63 == 11
             && match context.regs[11] {
-                // Only a same-page continuation of an fd wait. A retry at
-                // the syscall PC or delivery to a handler misses NEXT_PC.
-                22 | 72 | 73 | 441 => context.pc % PAGE_SIZE < PAGE_SIZE - 4,
+                // Straight-line, same-page continuations only. Signal
+                // delivery changes the PC and requires a fresh tag.
+                22 | 72 | 73 | 99 | 113 | 134 | 135 | 172 | 178 | 199 | 220 | 260 | 441 => {
+                    context.pc % PAGE_SIZE < PAGE_SIZE - 4
+                }
                 35..=38 | 45..=49 | 56..=71 | 78..=83 | 101 | 115 | 285 | 291 => true,
                 _ => false,
             }
         {
             #[cfg(feature = "la-suite")]
-            NEXT_PC.store(
-                context.pc.wrapping_add(4),
-                core::sync::atomic::Ordering::Relaxed,
-            );
+            space.allow_continuation(context.pc.wrapping_add(4));
         } else {
+            #[cfg(not(feature = "la-suite"))]
             asm!("invtlb 0, $zero, $zero", options(nostack));
         }
     }

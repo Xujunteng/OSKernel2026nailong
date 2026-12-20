@@ -25,6 +25,8 @@ pub(crate) mod sysv_shm;
 pub(crate) use linux_vm_pages::FutexKey;
 mod memory_set;
 mod page_table;
+#[cfg(feature = "disk-suite")]
+pub(crate) mod suite_root;
 mod user_buffer;
 
 pub use address::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
@@ -80,6 +82,27 @@ pub(crate) fn resident_user_buffer(
     })
 }
 
+/// Checked direct-map pointer into one resident user page. The pointer
+/// must not outlive the current non-preemptible operation. Never upgrade
+/// COW, fault in a deferred page, or use this to span two mappings.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn resident_ptr(
+    token: usize,
+    start: usize,
+    len: usize,
+    access: UserAccess,
+) -> Option<*mut u8> {
+    let page = crate::config::PAGE_SIZE;
+    if len == 0 || len > page - start % page {
+        return None;
+    }
+    user_buffer::user_buffer_end(start, len)?;
+    let pte = PageTable::from_token(token).translate(VirtAddr::from(start).floor())?;
+    access
+        .allows(pte.flags().bits())
+        .then(|| (usize::from(pte.ppn()) * page + start % page) as *mut u8)
+}
+
 #[cfg(feature = "disk-suite")]
 pub(crate) fn user_instruction(token: usize, address: usize) -> bool {
     address.is_multiple_of(2)
@@ -101,8 +124,8 @@ pub(crate) fn inline_zero_store(token: usize, address: usize) -> bool {
         && PageTable::from_token(token).resolve_zero_store(VirtAddr::from(address).floor())
 }
 
-/// The guest is stopped and trap.S has already switched to the kernel page
-/// table. __restore performs an sfence.vma before retrying the user store.
+/// The fault handler has switched to the kernel root. __restore performs
+/// an sfence.vma before retrying the user instruction.
 #[cfg(feature = "disk-suite")]
 pub(crate) fn handle_user_page_fault(token: usize, address: usize, access: u8) -> bool {
     if user_buffer::user_buffer_end(address, 1).is_none() {
@@ -111,7 +134,7 @@ pub(crate) fn handle_user_page_fault(token: usize, address: usize, access: u8) -
     let vpn = VirtAddr::from(address).floor();
     let table = PageTable::from_token(token);
     let required = match access {
-        1 => PTEFlags::R,
+        1 => return table.read_fault(vpn),
         2 => PTEFlags::W,
         4 => PTEFlags::X,
         _ => return false,

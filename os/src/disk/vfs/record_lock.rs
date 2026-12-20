@@ -87,6 +87,10 @@ pub(super) struct RecordLocks {
 }
 
 impl RecordLocks {
+    pub(super) fn idle(&self) -> bool {
+        self.held.is_empty() && self.waiters.is_empty()
+    }
+
     pub(super) const fn new() -> Self {
         Self {
             held: Vec::new(),
