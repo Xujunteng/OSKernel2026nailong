@@ -203,7 +203,11 @@ pub(crate) fn sync_current_memcg() {
 
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
     if matches!(id, 63 | 64)
-        && let Some(value) = small_io(args[0], args[1], args[2], id == 64, None)
+        && let Some(value) = match args[2] {
+            1..=128 => small_io(args[0], args[1], args[2], id == 64, None),
+            n if n >= 4096 && n.is_multiple_of(4096) => page_pipe_io(args[0], args[1], n, id == 64),
+            _ => None,
+        }
     {
         return Some(value as isize);
     }
@@ -929,6 +933,46 @@ pub(crate) fn resident_stat(
         }
     }
     Some(0)
+}
+
+// The full task stack owns the wakeup and any scheduling point. Resolve
+// every user fragment only once the queue can complete the entire request.
+fn page_pipe_io(fd: usize, ptr: usize, len: usize, write: bool) -> Option<usize> {
+    let (before, after, count, turn) = {
+        let mut files = FILES.exclusive_access();
+        let task = crate::task::current_task()?;
+        if !files.selected_task(task.tgid(), task.getpid()) {
+            files.select_task(task.tgid(), task.getpid()).ok()?;
+        }
+        let before = files.pipe_generation();
+        let count = files.page_pipe_io(fd, len, write, || {
+            let token = task.inner_exclusive_access().get_user_token();
+            let access = if write {
+                UserAccess::Read
+            } else {
+                UserAccess::Write
+            };
+            // SAFETY: resolving resident pages never faults or upgrades COW.
+            // The single hart cannot switch or remap them until the callback
+            // finishes. Pipe slots are never exposed through user mappings.
+            unsafe {
+                crate::user_copy::page_stream(ptr, len, !write, move |at, n| {
+                    mm::resident_ptr(token, at, n, access)
+                })
+            }
+        })?;
+        (
+            before,
+            files.pipe_generation(),
+            count,
+            files.pipe_at_boundary(fd, write),
+        )
+    };
+    notify_pipe_change(before, after);
+    if turn {
+        crate::task::yield_at_pipe_boundary();
+    }
+    Some(count)
 }
 
 // Keep a single implementation for inline calls and the full kernel

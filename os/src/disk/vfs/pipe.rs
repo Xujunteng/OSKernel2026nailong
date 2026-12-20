@@ -72,10 +72,24 @@ impl super::FileState {
         }
     }
 
+    /// Hint to offer another ordinary task a turn when a bulk transfer
+    /// filled or drained a byte stream. A subsequent identical request
+    /// could not progress until the opposite end ran.
+    pub(crate) fn pipe_at_boundary(&self, fd: usize, write: bool) -> bool {
+        let Some(index) = self.plain_pipe(fd, write) else {
+            return false;
+        };
+        let queue = &self.pipes.queues[index];
+        if write {
+            queue.capacity == queue.count
+        } else {
+            queue.count == 0
+        }
+    }
+
     /// Complete exactly one bounded whole-page transfer. Check the queue
     /// first, then resolve the entire private user range without a RAM borrow.
     /// A miss leaves all bytes for the ordinary blocking/partial I/O path.
-    #[cfg(any(test, target_arch = "loongarch64"))]
     pub(crate) fn page_pipe_io<F>(
         &mut self,
         fd: usize,

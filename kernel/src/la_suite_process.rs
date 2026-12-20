@@ -137,50 +137,13 @@ fn pipe_pages(
     len: usize,
     to_user: bool,
 ) -> Option<impl FnMut(usize, &mut [u8; PAGE_SIZE])> {
-    const PAGE: usize = PAGE_SIZE;
-    if len == 0 || len > 16 * PAGE || !len.is_multiple_of(PAGE) {
-        return None;
+    // The task is stopped until either transfer or fallback. Only
+    // private resident pages can pass, so none alias RAM pipe storage.
+    unsafe {
+        crate::user_copy::page_stream(address, len, to_user, move |at, n| {
+            resident(at, n, to_user).or_else(|| suite_vm::anonymous_resident(at, n, to_user))
+        })
     }
-    let end = address.checked_add(len)?;
-    // 16 blocks can straddle 17 independently backed user pages.
-    let mut pages = [core::ptr::null_mut(); 17];
-    let first = PAGE - address % PAGE;
-    let mut at = address;
-    for slot in &mut pages {
-        let n = (PAGE - at % PAGE).min(end - at);
-        *slot =
-            resident(at, n, to_user).or_else(|| suite_vm::anonymous_resident(at, n, to_user))?;
-        at += n;
-        if at == end {
-            break;
-        }
-    }
-    Some(move |index: usize, buffer: &mut [u8; PAGE]| {
-        assert!(index < len / PAGE);
-        // SAFETY: every fragment passed its own permission check above.
-        // No page can fault, move, be freed or be remapped until this
-        // synchronous callback returns. The pipe owns a distinct RAM page.
-        let move_bytes = |user: *mut u8, bytes: &mut [u8]| unsafe {
-            if to_user {
-                crate::user_copy::copy(bytes.as_ptr(), user, bytes.len());
-            } else {
-                crate::user_copy::copy(user, bytes.as_mut_ptr(), bytes.len());
-            }
-        };
-        // Only the first resolution starts at the exact user pointer.
-        // Every following page pointer starts at its aligned base.
-        let start = if index == 0 {
-            pages[0]
-        } else {
-            // SAFETY: non-final pages are fully resolved up to this
-            // starting offset plus the leading fragment's length.
-            unsafe { pages[index].add(address % PAGE) }
-        };
-        move_bytes(start, &mut buffer[..first]);
-        if first < PAGE {
-            move_bytes(pages[index + 1], &mut buffer[first..]);
-        }
-    })
 }
 
 fn dispatch_pipe(
@@ -2259,6 +2222,12 @@ pub(super) fn run(
             match io {
                 Ok(n) => {
                     task.complete_syscall(n as isize);
+                    if n >= PAGE_SIZE
+                        && task.scheduling.priority == 0
+                        && fs.descriptors.pipe_at_boundary(args[0], id == 64)
+                    {
+                        tasks.reschedule_after_dispatch = true;
+                    }
                     continue;
                 }
                 // Keep the PC and registers on the blocked read. A retry

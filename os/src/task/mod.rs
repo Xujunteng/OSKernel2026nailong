@@ -70,6 +70,17 @@ pub(crate) fn preempt_current() {
     requeue_current_and_run_next(manager::enqueue_preempted);
 }
 
+/// Offer an ordinary turn after bulk I/O fills or drains a pipe. The
+/// byte count is already committed. Never voluntarily rotate a FIFO task.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn yield_at_pipe_boundary() {
+    if manager::has_ready_normal_task()
+        && current_task().is_some_and(|task| task.inner_exclusive_access().scheduling.priority == 0)
+    {
+        suspend_current_and_run_next();
+    }
+}
+
 /// Apply scheduling decisions for tasks woken during a kernel operation.
 #[cfg(feature = "disk-suite")]
 pub(crate) fn schedule_on_user_return() {
