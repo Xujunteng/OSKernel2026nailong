@@ -44,6 +44,14 @@ pub use manager::add_task;
 pub(crate) use manager::wake_sleepers;
 pub use pid::{KernelStack, PidAllocator, PidHandle, pid_alloc};
 pub(crate) use processor::set_current_user_token;
+
+#[cfg(feature = "disk-suite")]
+pub(crate) fn on_tick() {
+    if !processor::keep_fifo_turn() {
+        preempt_current();
+    }
+}
+
 pub use processor::{
     Processor, current_task, current_trap_cx, current_user_token, run_tasks, schedule,
     take_current_task,
@@ -53,12 +61,28 @@ pub(crate) use processor::{cached_fsize_limit, set_current_fsize_limit, with_cur
 pub use wait::WaitQueue;
 /// Suspend the current 'Running' task and run the next task in task list.
 pub fn suspend_current_and_run_next() {
+    // A voluntarily yielding FIFO task goes behind already due peers.
+    #[cfg(feature = "disk-suite")]
+    manager::TASK_MANAGER
+        .exclusive_access()
+        .wake_due(crate::timer::get_time());
     requeue_current_and_run_next(add_task);
 }
 
 #[cfg(feature = "disk-suite")]
 pub(crate) fn preempt_current() {
     requeue_current_and_run_next(manager::enqueue_preempted);
+}
+
+/// Offer an ordinary turn after bulk I/O fills or drains a pipe. The
+/// byte count is already committed. Never voluntarily rotate a FIFO task.
+#[cfg(feature = "disk-suite")]
+pub(crate) fn yield_at_pipe_boundary() {
+    if manager::has_ready_normal_task()
+        && current_task().is_some_and(|task| task.inner_exclusive_access().scheduling.priority == 0)
+    {
+        suspend_current_and_run_next();
+    }
 }
 
 /// Apply scheduling decisions for tasks woken during a kernel operation.
@@ -69,7 +93,16 @@ pub(crate) fn schedule_on_user_return() {
         let mut inner = task.inner_exclusive_access();
         (inner.scheduling.priority, inner.signals.take_yield())
     };
-    let ordinary = manager::rt_phase(crate::timer::get_time()).0 != manager::RtPhase::Realtime;
+    let now = crate::timer::get_time();
+    // A syscall may have finished across a timer deadline. Avoid an
+    // otherwise immediate trap just to preempt for a newly ready FIFO.
+    manager::TASK_MANAGER.exclusive_access().wake_due(now);
+    let (phase, until) = manager::rt_phase(now, priority != 0);
+    if priority != 0 {
+        // A running ordinary task may have just promoted itself.
+        crate::sbi::set_timer_earlier(until);
+    }
+    let ordinary = phase != manager::RtPhase::Realtime;
     if (ordinary && priority != 0 && manager::has_ready_normal_task())
         || ((!ordinary || priority != 0) && manager::has_higher_priority_ready(priority))
     {

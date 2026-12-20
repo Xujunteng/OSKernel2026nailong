@@ -50,6 +50,15 @@ __alltraps:
 .Lecall:
     ld t1, 70*8(sp)
     bnez t1, .Lidentity
+    # Signal delivery and sigreturn must see all GPRs, fcsr and FP state.
+    li t1, 129
+    beq a7, t1, .Lsignal_frame
+    li t1, 139
+    bne a7, t1, .Lseek_entry
+.Lsignal_frame:
+    ld a1, 71*8(sp)
+    j .Lsave_all_gp
+.Lseek_entry:
     # In-trap fast path for batch-cached regular RAM lseek(SEEK_SET | SEEK_CUR).
     li t1, 62
     bne a7, t1, .Lresident_go
@@ -205,6 +214,7 @@ __alltraps:
     sd t1, 33*8(sp)
     csrr t2, sscratch
     sd t2, 2*8(sp)
+    li a1, 0
     j .Lsave_fp_and_switch
 .Lsave_all_gp:
     .endif
@@ -242,25 +252,66 @@ __alltraps:
     sw t2, 69*8(sp)
 1:
     .option pop
+beqz a1, .Lswitch_root
+    # Rust runs on the sole hart's S-only stack with interrupts masked.
+    # s0 and s1 are callee-saved. The real entry tick survives a miss.
+    mv s0, sp
+    mv s1, a0
+    mv a0, sp
+    ld sp, 74*8(sp)
+    mv t0, a1
+    mv a1, s1
+    jalr t0
+    mv sp, s0
+    mv t0, a0
+    mv a0, s1
+    beqz t0, .Lswitch_root
+    fence.i
+
+    ld t0, 72*8(sp)
+    addi t0, t0, -1
+    sd t0, 72*8(sp)
+    ld t0, 73*8(sp)
+    rdtime t1
+    sub t1, t1, a0
+    add t0, t0, t1
+    sd t0, 73*8(sp)
+    csrw sscratch, sp
+    j .Lrestore_state
 .Lswitch_root:
     .endif
     # load kernel_satp into t0
     ld t0, 34*8(sp)
     # load trap_handler into t1
     ld t1, 36*8(sp)
+    .if {disk_fp}
+    # Nonzero inline_sp certifies this scratch root includes the S-only
+    # kernel stack. The original trampoline is used on layout conflicts.
+    ld t2, 74*8(sp)
+    .endif
     # move to kernel_sp
     ld sp, 35*8(sp)
+    .if {disk_fp}
+    bnez t2, .Lhandler
+    .endif
     # switch to kernel space
     csrw satp, t0
     sfence.vma
+.Lhandler:
     # jump to trap_handler
     jr t1
 
 __restore:
     # a0: supervisor-only TrapContext VA for this task; a1: user space token
     # switch to user space
+    .if {disk_fp}
+    # A matching token is possible only for a retained, unmodified root.
+    csrr t0, satp
+    beq t0, a1, .Lsame_root
+    .endif
     csrw satp, a1
     sfence.vma
+.Lsame_root:
     csrw sscratch, a0
     mv sp, a0
     # now sp points to TrapContext in user space, start restoring based on it

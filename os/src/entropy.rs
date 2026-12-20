@@ -127,7 +127,7 @@ impl Device {
     fn open() -> Result<Self, Error> {
         let mut device = (1..=8)
             .map(|slot| Self {
-                base: 0x1000_0000 + slot * PAGE_BYTES,
+                base: crate::board::register(0x1000_0000 + slot * PAGE_BYTES),
                 modern: false,
                 sequence: 0,
                 timeout_ticks: (frequency() / 4).max(1),

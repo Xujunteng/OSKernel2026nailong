@@ -168,6 +168,22 @@ impl MappedPage {
         self.offset as u64 >= self.file.0.size()
     }
 
+    pub(super) fn pin_neighbor(&self, first: &Self, pages: usize) -> Option<PhysPageNum> {
+        if !Arc::ptr_eq(&first.file, &self.file)
+            || first.offset.checked_add(pages * PAGE) != Some(self.offset)
+        {
+            return None;
+        }
+        let mut resident = self.resident.exclusive_access();
+        if resident.is_some() {
+            return None;
+        }
+        let page = FileResidence::Shared(self.file.0.pin_cached_block(self.offset)?);
+        let ppn = page.ppn();
+        *resident = Some(page);
+        Some(ppn)
+    }
+
     /// The second result indicates a private RAM mapping still reading the
     /// cache page. Preserve that coherence until the first write.
     pub(super) fn load(&self, write: bool) -> Option<(PhysPageNum, bool)> {

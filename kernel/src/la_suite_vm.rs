@@ -132,6 +132,9 @@ struct SparsePage {
 struct Pages {
     slots: [Backing; ARENA_PAGES],
     resident: PageBits,
+    // Only backed leaves need PTEs on a context switch. The occupancy
+    // bitmap also includes deferred file mappings for fork and unmap.
+    mapped: PageBits,
     sparse: Vec<SparsePage>,
 }
 
@@ -185,6 +188,7 @@ static mut VM: Manager = Manager {
         Pages {
             slots: [Backing::Empty; ARENA_PAGES],
             resident: PageBits::EMPTY,
+            mapped: PageBits::EMPTY,
             sparse: Vec::new(),
         }
     }; LIMIT],
@@ -441,11 +445,19 @@ impl FramePool {
         mapping
     }
 
-    fn fault_file(&mut self, mapping: u16, index: usize, write: bool) -> Option<Backing> {
+    fn fault_file(
+        &mut self,
+        mapping: u16,
+        index: usize,
+        write: bool,
+        cached_only: bool,
+    ) -> Option<Backing> {
         let slot = vacant_from(&mut self.resident_files, self.first_vacant).ok()?;
         let position = self.mapping(mapping).offset_at(index);
         let file = &self.mapping(mapping).source;
-        let page = if file.shared || (file.is_ram() && !write) {
+        let page = if cached_only {
+            FileResidence::Shared(file.pin_cached_block(position)?)
+        } else if file.shared || (file.is_ram() && !write) {
             FileResidence::Shared(
                 self.mapping(mapping)
                     .source
@@ -635,8 +647,8 @@ impl Pages {
             .map_or(Backing::Empty, |i| self.sparse[i].backing)
     }
 
-    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.resident
+    fn mapped_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.mapped
             .indices()
             .chain(self.sparse.iter().map(|page| page.index))
     }
@@ -658,6 +670,11 @@ impl Pages {
             return;
         }
         self.slots[index] = backing;
+        if matches!(backing, Backing::Empty | Backing::PendingFile(_)) {
+            self.mapped.remove(index);
+        } else {
+            self.mapped.insert(index);
+        }
         if matches!(backing, Backing::Empty) {
             self.resident.remove(index);
         } else {
@@ -698,6 +715,7 @@ impl Pages {
             }
             slot.release(frames.refs, files);
             self.resident.remove(index);
+            self.mapped.remove(index);
         }
     }
 
@@ -819,6 +837,7 @@ impl Manager {
             pages.slots[i].release(&mut self.refs, files);
         }
         pages.resident.clear();
+        pages.mapped.clear();
         for mut page in core::mem::take(&mut pages.sparse) {
             page.backing.release(&mut self.refs, files);
         }
@@ -1061,7 +1080,7 @@ impl Manager {
         }
         let source = match backing {
             Backing::PendingFile(mapping) => {
-                let result = self.refs.fault_file(mapping, index, write)?;
+                let result = self.refs.fault_file(mapping, index, write, false)?;
                 // A child may be the first to execute an inherited library
                 // page. Populate the same pending, read-only disk page in
                 // the inactive parent too. Both slots already own mapping
@@ -1227,11 +1246,33 @@ pub(super) fn resolve_fault(address: usize, ecode: usize, space: &mut AddressSpa
             install(space, BASE + i * PAGE, Backing::Zero, prot, &vm.refs);
             return true;
         }
-        if vm.materialize(i, access == 2, false).is_none() {
+        let Some(backing) = vm.materialize(i, access == 2, false) else {
             return false;
-        }
+        };
         let _ = space.unmap_user(BASE + i * PAGE);
         vm.install_page(i, space);
+        // Keep speculative reads within one read-only, contiguous RAM
+        // mapping. Each pin uses normal fork, invalidation and COW rules.
+        if access == 1
+            && prot == 1
+            && i < ARENA_PAGES
+            && let Backing::ResidentFile(slot) = backing
+        {
+            let mapping = vm.refs.resident(slot).mapping;
+            for index in i + 1..(i + 32).min(ARENA_PAGES) {
+                let va = BASE + index * PAGE;
+                if !matches!(vm.pages[vm.active].get(index), Backing::PendingFile(m) if m == mapping)
+                    || vm.layouts[vm.active].page_prot(va) != Some(1)
+                {
+                    break;
+                }
+                let Some(page) = vm.refs.fault_file(mapping, index, false, true) else {
+                    break;
+                };
+                vm.pages[vm.active].set(index, page);
+                install(space, va, page, 1, &vm.refs);
+            }
+        }
         true
     })
 }
@@ -1464,6 +1505,7 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
             .layouts
             .get_disjoint_mut([parent, child])
             .expect("fork requires distinct VM slots");
+        let inherit_files = src.can_inherit_dense_files();
         src.fork_into(dst);
         vm.pages[child].sparse = tids.sparse;
         vm.shm.fork(parent, child, pid as u32);
@@ -1546,12 +1588,22 @@ pub(super) fn fork(child: usize, pid: usize, tids: ForkTidPages) {
         // word before copying its slots, including the private TID pages.
         let end = vm.pages[parent].resident.end;
         vm.pages[child].resident.end = end;
+        let mapped = vm.pages[parent].mapped.end;
+        vm.pages[child].mapped.end = mapped;
+        for word in 0..mapped {
+            vm.pages[child].mapped.words[word] = vm.pages[parent].mapped.words[word];
+        }
         for word in 0..end {
             let mut bits = vm.pages[parent].resident.words[word];
             vm.pages[child].resident.words[word] = bits;
             while bits != 0 {
                 let index = word * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
+                if inherit_files && let Backing::PendingFile(slot) = vm.pages[parent].slots[index] {
+                    vm.refs.retain_mapping(slot);
+                    vm.pages[child].slots[index] = Backing::PendingFile(slot);
+                    continue;
+                }
                 copy_page(vm, index);
             }
         }
@@ -1586,7 +1638,7 @@ pub(super) fn select(task: usize, space: &mut AddressSpace<'_>) {
         vm.active = task;
         vm.refresh.clear();
         vm.needs_refresh = false;
-        for i in vm.pages[task].indices() {
+        for i in vm.pages[task].mapped_indices() {
             vm.install_page(i, space);
         }
     });
@@ -1617,6 +1669,9 @@ pub(super) fn invalidate_file(change: crate::vfs::FileInvalidation, space: &mut 
             };
             for index in pages.resident.indices() {
                 invalidate(index, &mut pages.slots[index]);
+                if matches!(pages.slots[index], Backing::PendingFile(_)) {
+                    pages.mapped.remove(index);
+                }
             }
             for page in &mut pages.sparse {
                 invalidate(page.index, &mut page.backing);

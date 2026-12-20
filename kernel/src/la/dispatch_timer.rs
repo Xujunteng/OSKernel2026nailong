@@ -9,12 +9,12 @@ pub(crate) struct DispatchTimer {
 }
 
 impl DispatchTimer {
-    /// Reuse the running one-shot only for the same, still-future deadline.
+    /// An earlier one-shot is also valid. It will only force a deadline recheck.
     /// The scheduler still recomputes deadlines after every trap. In
     /// particular, a newly runnable peer can shorten a long sleep deadline.
     pub(crate) fn arm_until(&mut self, deadline: u64) {
         let now = ticks();
-        if self.armed_until == Some(deadline) && now < deadline {
+        if self.armed_until.is_some_and(|t| now < t && t <= deadline) {
             return;
         }
         self.cancel();

@@ -335,6 +335,8 @@ impl Tasks<'_> {
         fs: &mut SuiteFiles<'_, '_>,
     ) {
         let group = self.slots[slot].group;
+        self.quiet.clear(); // Also drops entries for departing thread groups.
+        self.parked.fill(None);
         self.posix.exit_thread(group, self.slots[slot].id.pid);
         // An ordinary exit has its exit code in the high byte. For a fatal
         // signal, set the core flag only after the complete file is visible.

@@ -190,6 +190,7 @@ impl ResidentTlbEntry {
 }
 
 struct ResidentBatch {
+    paths: super::vfs::PathWindow,
     tlb: [ResidentTlbEntry; 8],
     fd: super::vfs::FastRamFd,
     token: usize,
@@ -199,6 +200,7 @@ struct ResidentBatch {
 }
 
 static mut RESIDENT_BATCH: ResidentBatch = ResidentBatch {
+    paths: super::vfs::PathWindow::new(),
     tlb: [ResidentTlbEntry::EMPTY; 8],
     fd: super::vfs::FastRamFd::EMPTY,
     token: 0,
@@ -291,6 +293,7 @@ pub(crate) fn prepare_resident_batch(
     // SAFETY: single hart, interrupts masked before returning to user mode.
     unsafe {
         let batch = &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH);
+        batch.paths.clear();
         batch.tlb = [ResidentTlbEntry::EMPTY; 8];
         batch.fd = super::vfs::FastRamFd::EMPTY;
         batch.token = token;
@@ -388,7 +391,145 @@ pub(crate) fn resident_socket_io(id: usize, args: [usize; 6]) -> Option<usize> {
     .ok()?
 }
 
+// The full task stack owns the wakeup and any scheduling point. Resolve
+// every user fragment only once the queue can complete the entire request.
+fn page_pipe_io(fd: usize, ptr: usize, len: usize, write: bool) -> Option<usize> {
+    let (before, after, count, turn) = {
+        let mut files = FILES.exclusive_access();
+        let task = crate::task::current_task()?;
+        if !files.selected_task(task.tgid(), task.getpid()) {
+            files.select_task(task.tgid(), task.getpid()).ok()?;
+        }
+        let before = files.pipe_generation();
+        let count = files.page_pipe_io(fd, len, write, || {
+            let token = task.inner_exclusive_access().get_user_token();
+            let access = if write {
+                UserAccess::Read
+            } else {
+                UserAccess::Write
+            };
+            // SAFETY: resolving resident pages never faults or upgrades COW.
+            // The single hart cannot switch or remap them until the callback
+            // finishes. Pipe slots are never exposed through user mappings.
+            unsafe {
+                crate::user_copy::page_stream(ptr, len, !write, move |at, n| {
+                    mm::resident_ptr(token, at, n, access)
+                })
+            }
+        })?;
+        (
+            before,
+            files.pipe_generation(),
+            count,
+            files.pipe_at_boundary(fd, write),
+        )
+    };
+    notify_pipe_change(before, after);
+    if turn {
+        crate::task::yield_at_pipe_boundary();
+    }
+    Some(count)
+}
+
+fn small_io(fd: usize, ptr: usize, len: usize, write: bool) -> Option<usize> {
+    const SMALL: usize = 128;
+    if len == 0 || len > SMALL {
+        return None;
+    }
+    let access = if write {
+        UserAccess::Read
+    } else {
+        UserAccess::Write
+    };
+    let mut scratch = [0u8; SMALL];
+    let buf = &mut scratch[..len];
+    loop {
+        let mut park = None;
+        let (before, after, count) = {
+            // SAFETY: a checked, resident single-page translation with no
+            // switch or VM edit between lookup and copy. Do not alias a
+            // shared file page with the RAM pool while borrowing the VFS.
+            let page = mm::resident_ptr(current_user_token(), ptr, len, access)?;
+            if write {
+                unsafe { page.copy_to_nonoverlapping(buf.as_mut_ptr(), len) };
+            }
+            let mut transfer = |files: &mut FileState| {
+                let before = files.pipe_generation();
+                let count = if files.resident_device_io(fd, buf, write) {
+                    Some(len)
+                } else {
+                    files.resident_pipe_io(fd, buf, write)
+                };
+                if count.is_none() && !write {
+                    park = files.empty_pipe_wait(fd);
+                }
+                (before, files.pipe_generation(), count)
+            };
+            let result = {
+                let mut files = FILES.exclusive_access();
+                let caller = crate::task::current_task()?;
+                if !files.selected_task(caller.tgid(), caller.getpid()) {
+                    files.select_task(caller.tgid(), caller.getpid()).ok()?;
+                }
+                transfer(&mut files)
+            };
+            if !write && let Some(n) = result.2 {
+                // SAFETY: the VFS borrow has ended. The page is still
+                // writable, and peek only initialized the returned prefix.
+                unsafe { buf.as_ptr().copy_to_nonoverlapping(page, n) };
+            }
+            result
+        };
+        if let Some(n) = count {
+            notify_pipe_change(before, after);
+            return Some(n);
+        }
+        let interest = park?;
+        if signals::current_has_deliverable() {
+            return Some(signals::ERESTARTSYS as usize);
+        }
+        park_file_waiter(after, None, Some(interest));
+        // After a wake, repeat both the page walk and the fd lookup.
+    }
+}
+
+pub(crate) fn resident_fs(op: usize, args: [usize; 6]) -> Option<usize> {
+    // Open, unlink and close can invalidate both pinned pages and offset hints.
+    let batch = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_BATCH) };
+    batch.fd = super::vfs::FastRamFd::EMPTY;
+    batch.seek_fd = usize::MAX;
+    batch.seek_off_ptr = 0;
+    if op == 57 {
+        return FILES.exclusive_access().resident_close(args[0]);
+    }
+    let token = batch.token;
+    let ptr = args[1];
+    let mut bytes = [0u8; 128];
+    let n = bytes
+        .len()
+        .min(crate::config::PAGE_SIZE - ptr % crate::config::PAGE_SIZE);
+    let src = mm::resident_ptr(token, ptr, n, UserAccess::Read)?;
+    // SAFETY: one checked user page, no switch. Take a snapshot before
+    // borrowing the VFS; the source can itself be file-backed.
+    unsafe { src.copy_to_nonoverlapping(bytes.as_mut_ptr(), n) };
+    let end = bytes[..n].iter().position(|&b| b == 0)?;
+    let path = core::str::from_utf8(&bytes[..end]).ok()?;
+    let now = sample_vfs_time(false)?;
+    FILES
+        .exclusive_access()
+        .resident_path::<UserMemory>(&mut batch.paths, op, args, path, now)
+}
+
 pub(crate) fn file_syscall(id: usize, args: [usize; 6]) -> Option<isize> {
+    if matches!(id, 63 | 64)
+        && let Some(value) = match args[2] {
+            1..=128 => small_io(args[0], args[1], args[2], id == 64),
+            n if n >= 4096 && n.is_multiple_of(4096) => page_pipe_io(args[0], args[1], n, id == 64),
+            _ => None,
+        }
+    {
+        return Some(value as isize);
+    }
     if matches!(id, 62 | 63 | 64 | 67 | 68 | 82 | 83) {
         let fast = with_process_files(|files| match id {
             62 => files.try_ram_lseek(args[0], args[1] as i64, args[2]),
@@ -574,8 +715,15 @@ fn poll_until(
                 } else {
                     None
                 };
-                let interest = (ready.is_none() && !sockets && select.is_none() && args[1] == 1)
-                    .then(|| files.local_poll_wait::<UserMemory>(args[0]));
+                let interest = if ready.is_some() || sockets || is_epoll {
+                    None
+                } else if let Some(set) = select {
+                    set.pipe_interest(files)
+                } else if args[1] == 1 {
+                    Some(files.local_poll_wait::<UserMemory>(args[0]))
+                } else {
+                    None
+                };
                 Ok((
                     ready,
                     sockets,
@@ -1352,6 +1500,19 @@ pub(crate) fn resident_ram_read(
             unsafe { super::vfs::fast_zero_bytes(raw_ptr, len) };
             Some((len, is_exec))
         }
+        Ok(None)
+            if offset.is_none()
+                && len <= 128
+                && PIPE_WAITERS.is_empty()
+                && POLL_WAITERS.is_empty()
+                && NETWORK_POLLERS.is_empty() =>
+        {
+            let mut scratch = [0u8; 128];
+            let buf = &mut scratch[..len];
+            let n = files.resident_pipe_io(fd, buf, false)?;
+            unsafe { buf.as_ptr().copy_to_nonoverlapping(raw_ptr, n) };
+            Some((n, is_exec))
+        }
         Ok(None) => None,
     }
 }
@@ -1401,6 +1562,18 @@ pub(crate) fn resident_ram_write(
         Err(errno) => Some((errno as usize, false)),
         Ok(None) if offset.is_none() && files.resident_device_fd(fd, len, true) => {
             Some((len, false))
+        }
+        Ok(None)
+            if offset.is_none()
+                && len <= 128
+                && PIPE_WAITERS.is_empty()
+                && POLL_WAITERS.is_empty()
+                && NETWORK_POLLERS.is_empty() =>
+        {
+            let mut scratch = [0u8; 128];
+            let buf = &mut scratch[..len];
+            unsafe { crate::user_copy::copy(raw_ptr, buf.as_mut_ptr(), len) };
+            files.resident_pipe_io(fd, buf, true).map(|n| (n, false))
         }
         Ok(None) => None,
     }

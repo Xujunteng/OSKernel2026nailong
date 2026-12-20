@@ -57,12 +57,7 @@ class Ch5Tests(unittest.TestCase):
             self.skipTest("actual RV QEMU required")
         with tempfile.TemporaryDirectory(prefix="nailong-ch5-regression-") as directory:
             root = Path(directory)
-            for name in ("kernel", ".cargo", "os", "user", "vendor", "scripts"):
-                if (ROOT / name).is_dir():
-                    shutil.copytree(ROOT / name, root / name,
-                                    ignore=shutil.ignore_patterns("target", "__pycache__"))
-            for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "Makefile"):
-                shutil.copyfile(ROOT / name, root / name)
+            copy_build_tree(root)
             build_env = qemu_environment()
             build_env.update(CH5_INIT_APP="invalid", SMOKE_PROFILE="ch5-usertests")
             built = subprocess.run(["make", "smoke", "FEATURES="], cwd=root, env=build_env,

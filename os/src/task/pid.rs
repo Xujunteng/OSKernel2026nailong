@@ -1,7 +1,9 @@
 //! Source: rCore-Tutorial-v3/ch5@a55bd5598a19cd5878af9bd8211540cff48dd4d1, GPL-3.0.
 //! Imported/adapted 2026-11-17; modification details in THIRD_PARTY.md.
 //!Implementation of [`PidAllocator`]
-use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE};
+#[cfg(not(feature = "disk-suite"))]
+use crate::config::TRAMPOLINE as STACK_TOP;
+use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE};
 use crate::mm::{KERNEL_SPACE, MapPermission, VirtAddr};
 use crate::sync::UPSafeCell;
 #[cfg(not(feature = "disk-suite"))]
@@ -27,7 +29,14 @@ impl PidAllocator {
     }
 
     fn try_alloc(&mut self) -> Option<PidHandle> {
-        self.ids.alloc().map(|(pid, slot)| PidHandle(pid, slot))
+        let (pid, slot) = self.ids.alloc()?;
+        // The high supervisor stack window is disjoint from the MMIO
+        // window on every board, including the two-root fallback.
+        if crate::mm::suite_root::stack(slot, KERNEL_STACK_SIZE, PAGE_SIZE).is_none() {
+            self.ids.release(pid, slot);
+            return None;
+        }
+        Some(PidHandle(pid, slot))
     }
 }
 
@@ -116,9 +125,16 @@ pub(super) fn try_pid_alloc() -> Result<PidHandle, isize> {
 
 /// Return (bottom, top) of a kernel stack in kernel space.
 pub fn kernel_stack_position(slot: usize) -> (usize, usize) {
-    let top = TRAMPOLINE - slot * (KERNEL_STACK_SIZE + PAGE_SIZE);
-    let bottom = top - KERNEL_STACK_SIZE;
-    (bottom, top)
+    #[cfg(feature = "disk-suite")]
+    {
+        crate::mm::suite_root::stack(slot, KERNEL_STACK_SIZE, PAGE_SIZE)
+            .expect("allocated supervisor stack slot")
+    }
+    #[cfg(not(feature = "disk-suite"))]
+    {
+        let top = STACK_TOP - slot * (KERNEL_STACK_SIZE + PAGE_SIZE);
+        (top - KERNEL_STACK_SIZE, top)
+    }
 }
 ///Kernelstack for app
 pub struct KernelStack {
@@ -130,6 +146,16 @@ impl KernelStack {
     pub fn new(pid_handle: &PidHandle) -> Self {
         let slot = pid_handle.mapping_slot();
         let (kernel_stack_bottom, kernel_stack_top) = kernel_stack_position(slot);
+        #[cfg(feature = "disk-suite")]
+        if (1..=crate::mm::suite_root::WARM_STACKS).contains(&slot) {
+            // SAFETY: the allocator never hands the same live slot to two
+            // tasks. These S-only pages have a fixed mapping in all kernel
+            // roots and never back a user page. Leave the guard unmapped.
+            unsafe {
+                core::ptr::write_bytes(kernel_stack_bottom as *mut u8, 0, KERNEL_STACK_SIZE);
+            }
+            return KernelStack { slot };
+        }
         KERNEL_SPACE.exclusive_access().insert_framed_area(
             kernel_stack_bottom.into(),
             kernel_stack_top.into(),
@@ -159,6 +185,12 @@ impl KernelStack {
 
 impl Drop for KernelStack {
     fn drop(&mut self) {
+        #[cfg(feature = "disk-suite")]
+        if (1..=crate::mm::suite_root::WARM_STACKS).contains(&self.slot) {
+            return;
+        }
+        #[cfg(feature = "disk-suite")]
+        crate::trap::leave_resident();
         let (kernel_stack_bottom, _) = kernel_stack_position(self.slot);
         let kernel_stack_bottom_va: VirtAddr = kernel_stack_bottom.into();
         KERNEL_SPACE

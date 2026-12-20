@@ -40,14 +40,19 @@ fn syscall_returns_do_not_restart_the_slice() {
 }
 
 #[test]
-fn new_peer_and_removal_replace_the_alarm() {
+fn new_peer_advances_but_removal_can_keep_an_earlier_alarm() {
     let mut timer = DispatchTimer::default();
     timer.arm_until(900);
     NOW.set(120);
     timer.arm_until(200);
     assert_eq!(INTERVAL.get(), Some(80));
     timer.arm_until(900);
-    assert_eq!(INTERVAL.get(), Some(780));
+    assert_eq!(INTERVAL.get(), Some(80));
+    assert_eq!(ARMS.get(), 2);
+    // An interrupt pending at the old, earlier deadline cannot be reused.
+    NOW.set(200);
+    timer.arm_until(900);
+    assert_eq!(INTERVAL.get(), Some(700));
     timer.cancel();
     timer.cancel();
     assert_eq!(INTERVAL.get(), None);
@@ -62,6 +67,9 @@ fn clamped_and_past_deadlines_cannot_reuse_an_expired_alarm() {
     let mut timer = DispatchTimer::default();
     timer.arm_until(u64::MAX);
     assert_eq!(INTERVAL.get(), Some(MAX_TICKS));
+    NOW.set(101);
+    timer.arm_until(u64::MAX);
+    assert_eq!(ARMS.get(), 1);
     NOW.set(100 + MAX_TICKS as u64);
     timer.arm_until(u64::MAX);
     assert_eq!(ARMS.get(), 2);

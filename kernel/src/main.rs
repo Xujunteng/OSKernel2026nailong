@@ -108,12 +108,18 @@ mod net_wire_probe;
 #[cfg(target_arch = "loongarch64")]
 #[path = "loongarch64.rs"]
 mod platform;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/rt_window.rs"]
+mod rt_window;
 #[cfg(feature = "la-firstcase")]
 #[path = "../../os/src/sha256.rs"]
 mod sha256;
 #[cfg(feature = "la-suite")]
 #[path = "../../os/src/disk/suite.rs"]
 mod suite;
+#[cfg(feature = "la-suite")]
+#[path = "../../common/user_copy.rs"]
+mod user_copy;
 #[cfg(feature = "la-suite")]
 use la_disk::ext4;
 #[cfg(feature = "la-suite")]

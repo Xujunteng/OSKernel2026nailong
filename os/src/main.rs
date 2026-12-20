@@ -107,6 +107,9 @@ mod net_wire;
 #[cfg(feature = "net-platform")]
 #[path = "../../common/net_wire_probe.rs"]
 mod net_wire_probe;
+#[cfg(feature = "disk-suite")]
+#[path = "../../common/rt_window.rs"]
+mod rt_window;
 mod sbi;
 #[cfg(feature = "disk-firstcase")]
 mod sha256;
@@ -118,6 +121,8 @@ pub mod syscall;
 pub mod task;
 pub mod timer;
 pub mod trap;
+#[path = "../../common/user_copy.rs"]
+mod user_copy;
 
 use core::arch::global_asm;
 

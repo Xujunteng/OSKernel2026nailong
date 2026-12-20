@@ -11,30 +11,16 @@ use alloc::sync::Arc;
 use lazy_static::*;
 
 #[cfg(feature = "disk-suite")]
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum RtPhase {
-    Realtime,
-    LocalOrdinary,
-    GlobalOrdinary,
-}
+pub(super) use crate::rt_window::RtPhase;
 
 #[cfg(feature = "disk-suite")]
-pub(super) fn rt_phase(now: usize) -> (RtPhase, usize) {
-    // Share the single hart with ordinary tasks even while a FIFO task stays
-    // runnable. Reserve 4 ms for companion startup and 2 ms for global ordinary
-    // work in each 20 ms period. Both can fall back to the first runnable task.
-    let local = (timer::frequency() / 500).max(1);
-    let period = 10 * local;
-    let elapsed = now % period;
-    let (phase, end) = if elapsed < 7 * local {
-        (RtPhase::Realtime, 7 * local)
-    } else if elapsed < 9 * local {
-        (RtPhase::LocalOrdinary, 9 * local)
-    } else {
-        (RtPhase::GlobalOrdinary, period)
-    };
-    (phase, now.saturating_add(end - elapsed))
+pub(super) fn rt_phase(now: usize, running: bool) -> (RtPhase, usize) {
+    let mut manager = TASK_MANAGER.exclusive_access();
+    manager.window.running(now as u64, running);
+    let (phase, until) = manager.window.phase(now as u64);
+    (phase, until as usize)
 }
+
 /// A relative or monotonic wait is fully represented by its counter tick.
 /// For an absolute realtime wait that tick only tells us when to resample.
 #[derive(Clone, Copy)]
@@ -88,11 +74,51 @@ impl SleepDeadline {
     }
 }
 
+// Keep the two ordinary rotation hints in queue order. Scanning hundreds
+// of siblings must not touch hundreds of unrelated kernel stacks/TCBs just
+// to find a sleeping FIFO worker's peer. Only the global turn uses queue
+// order unconditionally. A parent change can affect one alternate turn,
+// never eligibility, priority or the decision to honour a stop signal.
+struct Ready {
+    task: Arc<TaskControlBlock>,
+    #[cfg(feature = "disk-suite")]
+    group: usize,
+    #[cfg(feature = "disk-suite")]
+    parent: usize,
+}
+
+impl Ready {
+    fn new(task: Arc<TaskControlBlock>) -> Self {
+        #[cfg(feature = "disk-suite")]
+        let parent = task
+            .inner_exclusive_access()
+            .parent
+            .as_ref()
+            .map_or(0, |p| p.as_ptr() as usize);
+        Self {
+            #[cfg(feature = "disk-suite")]
+            group: task.tgid(),
+            #[cfg(feature = "disk-suite")]
+            parent,
+            task,
+        }
+    }
+}
+
+impl core::ops::Deref for Ready {
+    type Target = Arc<TaskControlBlock>;
+    fn deref(&self) -> &Self::Target {
+        &self.task
+    }
+}
+
 /// A ready queue and a sorted sleep queue.
 pub struct TaskManager {
-    ready_queue: VecDeque<Arc<TaskControlBlock>>,
+    ready_queue: VecDeque<Ready>,
     #[cfg(feature = "disk-suite")]
     alternate: bool,
+    #[cfg(feature = "disk-suite")]
+    window: crate::rt_window::RtWindow,
     sleeping: VecDeque<(SleepDeadline, Arc<TaskControlBlock>)>,
 }
 
@@ -104,6 +130,12 @@ impl TaskManager {
             ready_queue: VecDeque::new(),
             #[cfg(feature = "disk-suite")]
             alternate: false,
+            #[cfg(feature = "disk-suite")]
+            window: crate::rt_window::RtWindow::new(
+                timer::get_time() as u64,
+                timer::frequency() as u64,
+                7,
+            ),
             sleeping: VecDeque::new(),
         }
     }
@@ -114,7 +146,7 @@ impl TaskManager {
             self.enqueue_rt(task, false);
             return;
         }
-        self.ready_queue.push_back(task);
+        self.ready_queue.push_back(Ready::new(task));
     }
     fn park(&mut self, deadline: SleepDeadline, task: Arc<TaskControlBlock>) {
         let index = self
@@ -123,7 +155,7 @@ impl TaskManager {
         self.sleeping.insert(index, (deadline, task));
     }
 
-    fn wake_due(&mut self, now: usize) {
+    pub(super) fn wake_due(&mut self, now: usize) {
         while self
             .sleeping
             .front()
@@ -154,6 +186,33 @@ impl TaskManager {
         self.wake_due(now);
         #[cfg(feature = "disk-suite")]
         {
+            self.window.running(now as u64, false);
+            // Look only at the first sorted waiter. A ready FIFO task must
+            // never be delayed by a sleeping one, including at equal priority.
+            let mut now = now;
+            if self
+                .ready_queue
+                .front()
+                .is_some_and(|t| t.inner_exclusive_access().scheduling.priority == 0)
+                && let Some((d, t)) = self.sleeping.front()
+                && self.window.near(now as u64, d.ticks as u64, u64::MAX)
+                && {
+                    let i = t.inner_exclusive_access();
+                    i.scheduling.priority > 0
+                        && i.task_status == TaskStatus::Sleeping
+                        && i.signals.can_dispatch()
+                }
+                && d.ticks < super::disk_suite::case_deadline()
+                && super::disk_suite::itimer::next().is_none_or(|a| a > d.ticks)
+            {
+                self.window.running(now as u64, true);
+                while now < d.ticks {
+                    core::hint::spin_loop();
+                    now = timer::get_time();
+                }
+                self.window.running(now as u64, false);
+                self.wake_due(now);
+            }
             // Keep ready-but-stopped threads in order. A pipe, futex or timer
             // can wake a stopped thread without letting it run before SIGCONT.
             let mut ready = self
@@ -162,19 +221,19 @@ impl TaskManager {
                 .enumerate()
                 .filter(|(_, task)| task.inner_exclusive_access().signals.can_dispatch());
             let (first, task) = ready.next()?;
-            let (phase, _) = rt_phase(now);
+            let (phase, _) = self.window.phase(now as u64);
             if task.inner_exclusive_access().scheduling.priority == 0 {
                 let slot = self.ordinary_slot(first);
-                return self.ready_queue.remove(slot);
+                return self.ready_queue.remove(slot).map(|entry| entry.task);
             }
             if phase == RtPhase::Realtime {
-                return self.ready_queue.remove(first);
+                return self.ready_queue.remove(first).map(|entry| entry.task);
             }
             let group = task.tgid();
             let mut ordinary =
                 ready.filter(|(_, task)| task.inner_exclusive_access().scheduling.priority == 0);
             let Some((global, task)) = ordinary.next() else {
-                return self.ready_queue.remove(first);
+                return self.ready_queue.remove(first).map(|entry| entry.task);
             };
             // Give companions of the FIFO group a bounded turn for work such
             // as thread startup. The following phase uses the global queue.
@@ -183,10 +242,10 @@ impl TaskManager {
             } else {
                 global
             };
-            self.ready_queue.remove(next)
+            self.ready_queue.remove(next).map(|entry| entry.task)
         }
         #[cfg(not(feature = "disk-suite"))]
-        self.ready_queue.pop_front()
+        self.ready_queue.pop_front().map(|entry| entry.task)
     }
 }
 
@@ -299,6 +358,72 @@ pub(super) fn timed_sleeper(deadline: usize) -> Option<(usize, bool)> {
     .then(|| (task.tgid(), inner.signals.catches_user_signal()))
 }
 
+/// Finish a sole FIFO wait on its own stack instead of switching to
+/// idle and straight back. Refuse ties, active timers and any ready peer.
+/// The counter keeps advancing normally, but idle is not task CPU time.
+#[cfg(feature = "disk-suite")]
+pub(super) fn idle_on_stack(deadline: usize) -> bool {
+    let now = timer::get_time();
+    if deadline.saturating_sub(now) > timer::frequency() / 1000 {
+        return false;
+    }
+    let task = super::current_task().unwrap();
+    let mut inner = task.inner_exclusive_access();
+    if inner.scheduling.priority == 0
+        || !inner.signals.can_batch_queries()
+        || !inner.signals.can_dispatch()
+        || deadline >= super::disk_suite::case_deadline()
+        || !super::disk_suite::itimer::can_batch_queries()
+        || super::disk_suite::itimer::next().is_some_and(|t| t <= deadline)
+    {
+        return false;
+    }
+    let mut manager = TASK_MANAGER.exclusive_access();
+    if !manager.ready_queue.is_empty()
+        || manager
+            .sleeping
+            .front()
+            .is_some_and(|(next, _)| next.ticks <= deadline)
+    {
+        return false;
+    }
+    let start = timer::get_time();
+    inner.charge_kernel_until(start as u64);
+    manager.window.running(start as u64, false);
+    let mut end = start;
+    while end < deadline {
+        core::hint::spin_loop();
+        end = timer::get_time();
+    }
+    inner.cpu_interval_start = end as u64;
+    manager.window.running(end as u64, true);
+    true
+}
+
+/// On the idle hart a short FIFO sleep can finish without another SBI
+/// transition. Still use the sorted wake queue for ties and wall clocks.
+#[cfg(feature = "disk-suite")]
+pub(super) fn idle_fifo(deadline: usize, horizon: usize) -> bool {
+    let manager = TASK_MANAGER.exclusive_access();
+    // An ordinary sleep may expire just before a FIFO sleep. Do not incur
+    // an idle transition that could make both late. Stop at the first event.
+    manager.ready_queue.is_empty()
+        && manager
+            .sleeping
+            .front()
+            .is_some_and(|(d, _)| d.ticks == deadline)
+        && manager
+            .sleeping
+            .iter()
+            .take_while(|(d, _)| d.ticks <= horizon)
+            .any(|(_, task)| {
+                let inner = task.inner_exclusive_access();
+                inner.scheduling.priority > 0
+                    && inner.task_status == TaskStatus::Sleeping
+                    && inner.signals.can_dispatch()
+            })
+}
+
 /// A sole ordinary relative sleeper can have its next SBI timer prepared
 /// during the idle tail. Keep it parked until the real deadline. No other
 /// hart can enqueue work here, and local interrupts remain masked.
@@ -355,6 +480,28 @@ pub(super) fn next_deadline() -> Option<usize> {
     sleep
 }
 
+/// On one hart a sleeping FIFO peer at the same priority cannot preempt
+/// the running task. It enters the ready queue at the next kernel boundary,
+/// in deadline order. Always arm other timers (including futex/signal
+/// waits), the bandwidth boundary and the supervisor limit.
+#[cfg(feature = "disk-suite")]
+pub(super) fn dispatch_wake(priority: i32) -> Option<usize> {
+    if priority == 0 {
+        return next_deadline();
+    }
+    let manager = TASK_MANAGER.exclusive_access();
+    let sleep = manager.sleeping.iter().find_map(|(d, task)| {
+        let inner = task.inner_exclusive_access();
+        (inner.scheduling.priority != priority || inner.task_status != TaskStatus::Sleeping)
+            .then_some(d.ticks)
+    });
+    drop(manager);
+    sleep
+        .into_iter()
+        .chain(super::disk_suite::itimer::next())
+        .min()
+}
+
 /// Discard the previous process family before the suite reuses its PIDs.
 #[cfg(feature = "disk-suite")]
 pub(super) fn discard_case_tasks() {
@@ -374,7 +521,7 @@ impl TaskManager {
             .enumerate()
             .skip(start)
             .find_map(|(i, task)| {
-                (task.tgid() == group && task.inner_exclusive_access().signals.can_dispatch())
+                (task.group == group && task.inner_exclusive_access().signals.can_dispatch())
                     .then_some(i)
             })
     }
@@ -398,23 +545,16 @@ impl TaskManager {
             return slot;
         }
         // Give another family a turn before dispatching hundreds of siblings.
-        let family = |t: &TaskControlBlock| {
-            t.inner_exclusive_access()
-                .parent
-                .as_ref()
-                .map(alloc::sync::Weak::as_ptr)
-        };
-        // Workers have no waitable parent of their own. Never let that
-        // make a thread creator jump its own workers as a different family.
-        let group = self.ready_queue[first].tgid();
-        let head = family(&self.ready_queue[first]);
+        let head = &self.ready_queue[first];
         self.ready_queue
             .iter()
             .enumerate()
             .skip(first + 1)
             .find_map(|(i, t)| {
-                (t.tgid() != group
-                    && family(t) != head
+                // A worker need not have its leader's waitable parent.
+                // Never let the leader jump ahead of its own workers.
+                (t.group != head.group
+                    && t.parent != head.parent
                     && t.inner_exclusive_access().signals.can_dispatch())
                 .then_some(i)
             })
@@ -429,7 +569,7 @@ impl TaskManager {
             let other = other.inner_exclusive_access().scheduling.priority;
             other > priority || (other == priority && !front_of_priority)
         });
-        self.ready_queue.insert(index, task);
+        self.ready_queue.insert(index, Ready::new(task));
     }
 
     fn wake_futex(&mut self, key: &FutexKey, maximum: usize, mask: u32) -> usize {
@@ -548,7 +688,7 @@ pub(super) fn reprioritize(task: &Arc<TaskControlBlock>, old: i32, new: i32) {
         .iter()
         .position(|t| Arc::ptr_eq(t, task))
     {
-        let task = manager.ready_queue.remove(i).unwrap();
+        let task = manager.ready_queue.remove(i).unwrap().task;
         if new == 0 {
             manager.add(task);
         } else {

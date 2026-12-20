@@ -7,6 +7,18 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/root"
+case ${PROBE:-trap} in
+    lsx) source=a_la_lsx.c; marker='LA LSX signal checks passed'
+        if [ "$#" -eq 0 ]; then set -- la; fi
+        [ "$*" = la ] || { echo "LSX requires la" >&2; exit 2; } ;;
+    trap) source=a_trap_cost.c; marker='trap checks passed' ;;
+    resident) source=a_resident.c; marker='resident checks passed' ;;
+    fork-image) source=a_fork_image.c; marker='fork image checks passed' ;;
+    inodes) source=a_inode_space.c; marker='inode space checks passed' ;;
+    fileset) source=a_fileset.c; marker='large fileset checks passed' ;;
+    fifo) source=a_fifo_load.c; marker='FIFO checks passed' ;;
+    *) echo 'Expected PROBE=lsx, trap, resident, fork-image, inodes, fileset or fifo' >&2; exit 2 ;;
+esac
 if [ "$#" -eq 0 ]; then set -- rv la; fi
 for arch in "$@"; do
     case "$arch" in
@@ -20,7 +32,7 @@ for arch in "$@"; do
     esac
     echo "$arch syscall timings"
     "$cc" -O2 -ffreestanding -fno-stack-protector -nostdlib -static $flags \
-        -Wl,-z,noseparate-code "tests/fixtures/a_trap_cost.c" -o "$tmp/root/busybox"
+        -Wl,-z,noseparate-code "tests/fixtures/$source" -o "$tmp/root/busybox"
     echo 'synthetic supervisor' > "$tmp/root/ltp_testcode.sh"
     truncate -s 16M "$tmp/$arch.img"
     mke2fs -F -q -t ext4 -b 4096 -d "$tmp/root" "$tmp/$arch.img"
@@ -31,8 +43,12 @@ for arch in "$@"; do
     tr -d '\r' < "$tmp/log" > "$tmp/serial"
     cat "$tmp/serial"
     grep -Fxq '[contest] finished /ltp_testcode.sh: exit 0' "$tmp/serial"
-    grep -Fq 'memory device permissions and inherited dups passed' "$tmp/serial"
-    grep -Fq 'trap checks passed' "$tmp/serial"
+    grep -Fq "$marker" "$tmp/serial"
+    if [ "${PROBE:-trap}" = trap ]; then
+        grep -Fq 'memory device permissions and inherited dups passed' "$tmp/serial"
+    fi
+    grep -Fxq '[contest] finished all 1 scripts' "$tmp/serial"
+    if grep -Eiq 'panic|^failed ' "$tmp/serial"; then exit 1; fi
     if grep -Fq '[ltp-budget] expired pid=' "$tmp/serial"; then
         exit 1
     fi

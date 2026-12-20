@@ -208,6 +208,15 @@ impl Wait {
             .min(now.saturating_add((self.hz / 1000).max(1)))
     }
 
+    pub(super) fn independent_poll(&self, files: &FileState) -> bool {
+        self.local_events
+            .is_some_and(|wait| wait.independent_poll(files))
+    }
+
+    pub(super) fn local_poll(&self) -> Option<LocalFdWait> {
+        self.local_events
+    }
+
     pub(super) fn local_change(&mut self, files: &FileState) -> bool {
         self.network.changed()
             || self
@@ -264,6 +273,11 @@ impl Task {
                     wait.network.watch(files, &request[0]);
                 }
                 wait.local_events = match &wait.interest {
+                    Interest::Select(request) if !network && request[0].has_fds() => Some(
+                        request[0]
+                            .pipe_interest(files)
+                            .unwrap_or_else(|| files.local_fd_wait()),
+                    ),
                     Interest::Poll { fds, nfds: 1 } if !network => {
                         Some(files.local_poll_wait::<UserMemory>(*fds))
                     }

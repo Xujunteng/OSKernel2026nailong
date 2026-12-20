@@ -114,9 +114,10 @@ impl BlockDevice {
             .map(|slot| 0x1000_0000 + slot * 0x1000)
             .filter(|base| {
                 // SAFETY: these eight QEMU virt MMIO windows always exist.
+                let addr = crate::board::register(*base);
                 unsafe {
-                    read_volatile(*base as *const u32) == 0x7472_6976
-                        && read_volatile((*base + 8) as *const u32) == 2
+                    read_volatile(addr as *const u32) == 0x7472_6976
+                        && read_volatile((addr + 8) as *const u32) == 2
                 }
             })
             .nth(index)
@@ -133,7 +134,7 @@ impl BlockDevice {
             )
         };
         let mut disk = Self {
-            base,
+            base: crate::board::register(base),
             dma,
             capacity: 0,
             completed: 0,
