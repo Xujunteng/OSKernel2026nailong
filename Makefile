@@ -222,6 +222,8 @@ test: test-elf test-la-dispatch-timer
 	build/rv-sbi-alarm-tests
 	rustc --edition=2024 --test kernel/src/la_suite_parked.rs -o build/la-parked-tests
 	build/la-parked-tests
+	rustc --edition=2024 --test kernel/src/la_fork_layout.rs -o build/la-fork-layout-tests
+	build/la-fork-layout-tests
 	rustc --edition=2024 --test common/klog.rs -o build/kernel-log-tests
 	build/kernel-log-tests
 	rustc --edition=2024 --test kernel/src/la/nx_step.rs -o build/la-nx-step-tests

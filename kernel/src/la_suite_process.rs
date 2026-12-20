@@ -61,7 +61,7 @@ fn resident(ptr: usize, len: usize, write: bool) -> Option<*mut u8> {
         if offset < IMAGE_BYTES {
             Some(backing.image_at(offset))
         } else if access & STACK_RESIDENT != 0 {
-            Some(backing.stack.cast::<u8>().add(offset - IMAGE_BYTES))
+            Some(backing.stack_at(offset - IMAGE_BYTES))
         } else {
             None
         }

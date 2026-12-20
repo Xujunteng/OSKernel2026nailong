@@ -117,6 +117,12 @@ struct View {
     flags: *mut [u8; PRIVATE_PAGES],
 }
 #[cfg(not(feature = "la-suite"))]
+impl View {
+    fn stack_at(&self, offset: usize) -> *mut u8 {
+        self.stack.cast::<u8>().wrapping_add(offset)
+    }
+}
+#[cfg(not(feature = "la-suite"))]
 fn active_view() -> View {
     let base = addr_of_mut!(ROOT_BACKING);
     unsafe {
@@ -398,7 +404,7 @@ fn activate_image(space: &mut AddressSpace<'_>, mapping: ImageMapping, initial_s
         if access & STACK_RESIDENT != 0 {
             let offset = i * PAGE_SIZE;
             // SAFETY: the stopped group owns this initialized stack page.
-            let page = unsafe { backing.stack.cast::<u8>().add(offset) };
+            let page = backing.stack_at(offset);
             map_stack_page(space, STACK_BASE + offset, page, access);
         }
     }
@@ -459,7 +465,7 @@ fn install_stack_leaf(va: usize, access: u8, space: &mut AddressSpace<'_>) -> bo
     let offset = va - STACK_BASE;
     // SAFETY: the validated offset lies inside the active group's reservation.
     let flags = unsafe { &mut (*backing.flags)[(IMAGE_BYTES + offset) / PAGE_SIZE] };
-    let page = unsafe { backing.stack.cast::<u8>().add(offset) };
+    let page = backing.stack_at(offset);
     populate_stack_page(page, flags);
     map_stack_page(space, va, page, *flags);
     true
@@ -550,7 +556,7 @@ fn mprotect_image(
         unsafe {
             space.map_image_pages(
                 segment.start,
-                NonNull::new(backing.image.add(offset)).unwrap(),
+                NonNull::new(backing.private_at(offset)).unwrap(),
                 &flags[offset / PAGE_SIZE..][..text.len / PAGE_SIZE],
             )
         }
@@ -757,16 +763,11 @@ fn user_chunk(ptr: usize, write: bool) -> Option<(*mut u8, usize)> {
             let stack_offset = offset - IMAGE_BYTES;
             #[cfg(feature = "la-suite")]
             {
-                let page = unsafe {
-                    backing
-                        .stack
-                        .cast::<u8>()
-                        .add(stack_offset & !(PAGE_SIZE - 1))
-                };
+                let page = backing.stack_at(stack_offset & !(PAGE_SIZE - 1));
                 let flags = unsafe { &mut (*backing.flags)[offset / PAGE_SIZE] };
                 populate_stack_page(page, flags);
             }
-            unsafe { backing.stack.cast::<u8>().add(stack_offset) }
+            backing.stack_at(stack_offset)
         };
         return Some((physical, PAGE_SIZE - offset % PAGE_SIZE));
     }

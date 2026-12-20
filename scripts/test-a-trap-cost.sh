@@ -10,9 +10,10 @@ mkdir "$tmp/root"
 case ${PROBE:-trap} in
     trap) source=a_trap_cost.c; marker='trap checks passed' ;;
     resident) source=a_resident.c; marker='resident checks passed' ;;
+    fork-image) source=a_fork_image.c; marker='fork image checks passed' ;;
     fileset) source=a_fileset.c; marker='large fileset checks passed' ;;
     fifo) source=a_fifo_load.c; marker='FIFO checks passed' ;;
-    *) echo 'Expected PROBE=trap, resident, fileset or fifo' >&2; exit 2 ;;
+    *) echo 'Expected PROBE=trap, resident, fork-image, fileset or fifo' >&2; exit 2 ;;
 esac
 if [ "$#" -eq 0 ]; then set -- rv la; fi
 for arch in "$@"; do

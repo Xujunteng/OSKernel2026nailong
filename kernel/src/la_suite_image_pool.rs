@@ -5,7 +5,10 @@ use super::{
     STACK_RESIDENT,
 };
 use core::ops::Range;
+#[path = "la_fork_layout.rs"]
+mod fork_layout;
 use core::ptr::{addr_of_mut, slice_from_raw_parts_mut};
+use fork_layout::Cluster;
 
 pub(crate) const PROCESSES: usize = 416;
 const LOW_PROCESSES: usize = 8;
@@ -18,6 +21,7 @@ struct Extent {
     first: usize,
     image_pages: usize,
     stack_pages: usize,
+    cluster: Option<Cluster>,
 }
 
 impl Extent {
@@ -25,10 +29,14 @@ impl Extent {
         first: 0,
         image_pages: 0,
         stack_pages: 0,
+        cluster: None,
     };
 
     fn range(self) -> Range<usize> {
-        self.first..self.first + self.image_pages + self.stack_pages
+        self.first..self.first + self.image_pages + self.stack_pages - self.extra().len()
+    }
+    fn extra(self) -> Range<usize> {
+        self.cluster.map_or(0..0, Cluster::pages)
     }
 }
 
@@ -95,6 +103,35 @@ impl Pool {
         Some(START + i * PAGE_SIZE)
     }
 
+    // Fork into a complete allocation before changing its physical order.
+    // The upper run comes from the same bitmap as file-page loans. If it
+    // is unavailable or fragmented, the original image remains usable.
+    fn cluster(&mut self, group: usize, text: Segments) {
+        let extent = self.extents[group];
+        let range = extent.range();
+        let holes = text.map(|seg| {
+            let r = seg.range();
+            r.start / PAGE_SIZE..r.end / PAGE_SIZE
+        });
+        let Some(plan) =
+            Cluster::plan(extent.image_pages, extent.stack_pages, holes, self.file_end)
+        else {
+            return;
+        };
+        let high = plan.pages();
+        if high.start < range.end
+            || high
+                .clone()
+                .any(|p| self.used[p / 64] & (1 << (p % 64)) != 0)
+        {
+            return;
+        }
+        self.mark(range.end - high.len()..range.end, false);
+        self.file_end = high.start;
+        self.mark(high, true);
+        self.extents[group].cluster = Some(plan);
+    }
+
     fn reserve(&mut self, group: usize, mapping: &ImageMapping) -> Result<(), isize> {
         // ImageMapping packs the ELF segments on whole pages and rounds the
         // exec stack to pages, including when RLIMIT_STACK lowers its size.
@@ -102,7 +139,9 @@ impl Pool {
         let stack_pages = mapping.stack_bytes / PAGE_SIZE;
         let needed = image_pages + stack_pages;
         let old = self.extents[group].range();
+        let extra = self.extents[group].extra();
         let first = if needed <= old.len() {
+            self.mark(extra, false);
             self.mark(old.start + needed..old.end, false);
             old.start
         } else {
@@ -117,7 +156,10 @@ impl Pool {
                 self.first_free.min(old.start)
             };
             for index in begin..self.pages {
-                if old.contains(&index) || self.used[index / 64] & (1 << (index % 64)) == 0 {
+                if old.contains(&index)
+                    || extra.contains(&index)
+                    || self.used[index / 64] & (1 << (index % 64)) == 0
+                {
                     count += 1;
                     if count == needed {
                         first = Some(index + 1 - count);
@@ -128,6 +170,7 @@ impl Pool {
                 }
             }
             let first = first.ok_or(-12isize)?;
+            self.mark(extra, false);
             self.mark(old, false);
             self.mark(first..first + needed, true);
             first
@@ -136,6 +179,7 @@ impl Pool {
             first,
             image_pages,
             stack_pages,
+            cluster: None,
         };
         Ok(())
     }
@@ -293,13 +337,14 @@ pub(super) fn detach(group: usize, index: usize) {
         addr_of_mut!(TEXT.0)
             .cast::<u8>()
             .add(text.base)
-            .copy_to_nonoverlapping(view(group).image.add(text.offset), text.len);
+            .copy_to_nonoverlapping(view(group).private_at(text.offset), text.len);
         SHARED[group][index] = SharedText::NONE;
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct View {
+    cluster: Option<Cluster>,
     pub shared: Segments,
     pub image: *mut u8,
     pub stack: *mut [u8],
@@ -307,6 +352,32 @@ pub(super) struct View {
 }
 
 impl View {
+    fn cluster_at(&self, cluster: Cluster, (upper, page): (bool, usize), offset: usize) -> *mut u8 {
+        let base = if upper {
+            (START + cluster.pages().start * PAGE_SIZE) as *mut u8
+        } else {
+            self.image
+        };
+        base.wrapping_add(page * PAGE_SIZE + offset % PAGE_SIZE)
+    }
+
+    /// Always use the original placement, including after detaching text.
+    pub(super) fn private_at(&self, offset: usize) -> *mut u8 {
+        if let Some(c) = self.cluster {
+            self.cluster_at(c, c.image_page(offset / PAGE_SIZE), offset)
+        } else {
+            self.image.wrapping_add(offset)
+        }
+    }
+
+    pub(super) fn stack_at(&self, offset: usize) -> *mut u8 {
+        if let Some(c) = self.cluster {
+            self.cluster_at(c, c.stack_page(offset / PAGE_SIZE), offset)
+        } else {
+            self.stack.cast::<u8>().wrapping_add(offset)
+        }
+    }
+
     pub(super) fn image_at(self, offset: usize) -> *mut u8 {
         if let Some(text) = self
             .shared
@@ -320,7 +391,7 @@ impl View {
                     .add(text.base + offset - text.offset)
             }
         } else {
-            self.image.wrapping_add(offset)
+            self.private_at(offset)
         }
     }
 }
@@ -342,6 +413,7 @@ pub(super) fn view(group: usize) -> View {
         return unsafe {
             View {
                 shared: SHARED[group],
+                cluster: None,
                 image: addr_of_mut!((*base).image).cast(),
                 stack: addr_of_mut!((*base).stack),
                 flags: addr_of_mut!((*base).flags),
@@ -355,9 +427,17 @@ pub(super) fn view(group: usize) -> View {
         let image = START + extent.first * PAGE_SIZE;
         let stack = image + extent.image_pages * PAGE_SIZE;
         View {
+            cluster: extent.cluster,
             shared: SHARED[group],
             image: image as *mut u8,
-            stack: slice_from_raw_parts_mut(stack as *mut u8, extent.stack_pages * PAGE_SIZE),
+            stack: slice_from_raw_parts_mut(
+                stack as *mut u8,
+                if extent.cluster.is_none() {
+                    extent.stack_pages * PAGE_SIZE
+                } else {
+                    0
+                },
+            ),
             flags: addr_of_mut!(FLAGS[group - LOW_PROCESSES]),
         }
     }
@@ -375,6 +455,7 @@ pub(super) fn release(group: usize) {
     // SAFETY: the departing address space can no longer enter PLV3.
     let pool = unsafe { &mut *addr_of_mut!(POOL) };
     let old = core::mem::replace(&mut pool.extents[group], Extent::EMPTY);
+    pool.mark(old.extra(), false);
     pool.mark(old.range(), false);
 }
 
@@ -398,7 +479,14 @@ fn reset() {
 
 pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result<(), isize> {
     let src = view(owner);
-    let dst = ensure_image(group, mapping)?;
+    let mut dst = ensure_image(group, mapping)?;
+    if group >= LOW_PROCESSES {
+        // SAFETY: the new VM has no installed page table or user yet.
+        unsafe {
+            (*addr_of_mut!(POOL)).cluster(group, src.shared);
+        }
+        dst = view(group);
+    }
     // SAFETY: groups own disjoint extents. PLV3 remains stopped.
     unsafe {
         // Inherit the immutable mapping, not uninitialized private bytes.
@@ -416,6 +504,17 @@ pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result
                     let offset = i * PAGE_SIZE;
                     super::copy_private_page(src.image.add(offset), dst.image.add(offset));
                 }
+            }
+        } else if src.cluster.is_some() || dst.cluster.is_some() {
+            // Physical packing preserves each whole PT_LOAD range, even if
+            // a previous mprotect made a once-shared range private again.
+            for segment in mapping.segments() {
+                let offset = segment.offset;
+                if src.shared.iter().any(|s| s.range().contains(&offset)) {
+                    continue;
+                }
+                let len = segment.end - segment.start;
+                super::copy_user_bytes(src.private_at(offset), dst.private_at(offset), len);
             }
         } else {
             // The loader packs whole aligned pages. Move eight words per
@@ -442,10 +541,7 @@ pub(super) fn fork(owner: usize, group: usize, mapping: &ImageMapping) -> Result
         for (i, &flags) in stack_flags.iter().enumerate() {
             if flags & STACK_RESIDENT != 0 {
                 let offset = i * PAGE_SIZE;
-                super::copy_private_page(
-                    src.stack.cast::<u8>().add(offset),
-                    dst.stack.cast::<u8>().add(offset),
-                );
+                super::copy_private_page(src.stack_at(offset), dst.stack_at(offset));
             }
         }
         src.flags.copy_to_nonoverlapping(dst.flags, 1);
